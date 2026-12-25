@@ -85,6 +85,15 @@ class HyperliquidRateLimitError extends Error {
   constructor() { super('Hyperliquid 公开接口触发 429 限流，已进入 60 秒冷却'); }
 }
 
+function isTimeoutReason(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  return (reason as { name?: unknown }).name === 'TimeoutError';
+}
+
+function isTimeoutAbort(signal?: AbortSignal, err?: unknown): boolean {
+  return isTimeoutReason(err) || Boolean(signal?.aborted && isTimeoutReason(signal.reason));
+}
+
 export function classifyHyperliquidCoin(coin: string): ExternalArbStrategy | null {
   const normalized = coin.trim().toLowerCase();
   if (!normalized) return null;
@@ -434,7 +443,13 @@ function parseHlOpenOrders(raw: unknown): { ok: boolean; count: number; restingN
   let restingNotionalUsd = 0;
   for (const item of raw) {
     if (!isObj(item)) return { ok: false, count: 0, restingNotionalUsd: 0 };
-    if (item.reduceOnly === true) continue;
+    if (item.reduceOnly !== undefined && typeof item.reduceOnly !== 'boolean') {
+      return { ok: false, count: 0, restingNotionalUsd: 0 };
+    }
+    if (item.isPositionTpsl !== undefined && typeof item.isPositionTpsl !== 'boolean') {
+      return { ok: false, count: 0, restingNotionalUsd: 0 };
+    }
+    if (item.reduceOnly === true || item.isPositionTpsl === true) continue;
     const px = parseDecimalNum(item.limitPx ?? item.px);
     const sz = parseDecimalNum(item.sz ?? item.origSz);
     if (px === null || sz === null || px < 0 || sz < 0) {
@@ -494,6 +509,19 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
   if (!normalizedAddress) return;
   const wHash = addressHash(normalizedAddress);
   const accountRef = maskEvmAddress(normalizedAddress);
+  const calibrationKey = `hl:calibration:${wHash}`;
+  const isCalibrationDue = () => {
+    if (opts.includeCalibration === false) return false;
+    if (opts.includeCalibration === true) return true;
+    const prevCal = store.getCursor(calibrationKey);
+    const at = now();
+    const fresh = Boolean(prevCal && prevCal.lastAttemptAt <= at && at - prevCal.lastAttemptAt < HL_CALIBRATION_REFRESH_MS);
+    return !fresh;
+  };
+  const downgradeStaleCalibrationIfDue = (reason: string) => {
+    if (!isCalibrationDue()) return;
+    store.markHlCalibrationIncomplete(wHash, reason);
+  };
 
   const checkpoint = (kind: 'fills' | 'funding', prev: SyncCursorRecord | null, from: number,
     through: number, backfill: boolean, count: number) => {
@@ -646,7 +674,12 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       };
     });
 
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      if (isTimeoutAbort(signal)) {
+        downgradeStaleCalibrationIfDue('Hyperliquid 同步总预算超时中断，本轮校准未重算，以下为上次快照（L093）');
+      }
+      return;
+    }
     await sleep(pacing, signal);
 
     // 2. TWAP 切片成交（userTwapSliceFills，必拉：补齐 userFillsByTime 遗漏的 TWAP 盈亏与持仓）
@@ -679,7 +712,12 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       };
     });
 
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      if (isTimeoutAbort(signal)) {
+        downgradeStaleCalibrationIfDue('Hyperliquid 同步总预算超时中断，本轮校准未重算，以下为上次快照（L093）');
+      }
+      return;
+    }
     await sleep(pacing, signal);
 
     // 3. 资金费率（userFunding，500/页同毫秒安全滑窗）
@@ -756,12 +794,19 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       };
     });
 
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      if (isTimeoutAbort(signal)) {
+        downgradeStaleCalibrationIfDue('Hyperliquid 同步总预算超时中断，本轮校准未重算，以下为上次快照（L093）');
+      }
+      return;
+    }
     await sleep(pacing, signal);
 
     // 4. 官方全账户对账锚点（portfolio）
     let masterPortfolioRaw: unknown = null;
     let masterPortfolioFailed = false;
+    const prevPortfolioCursor = store.getCursor(`hl:portfolio:${wHash}`);
+    const masterPortfolioCooling = Boolean(prevPortfolioCursor && prevPortfolioCursor.cooldownUntil > now());
     await runStream(`hl:portfolio:${wHash}`, 'shared', async () => {
       try {
         const raw = await postHl({ type: 'portfolio', user: normalizedAddress }, fetcher, signal);
@@ -775,11 +820,15 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       }
     });
 
-    if (signal?.aborted) return;
+    if (signal?.aborted) {
+      if (isTimeoutAbort(signal)) {
+        downgradeStaleCalibrationIfDue('Hyperliquid 同步总预算超时中断，本轮校准未重算，以下为上次快照（L093）');
+      }
+      return;
+    }
 
     const masterMetrics = parseHlPortfolioMetrics(masterPortfolioRaw);
     // 全树校准按子账户数放大请求权重，同一地址 30 分钟内只尝试一次，不随 10 分钟增量或退避重试放大。
-    const calibrationKey = `hl:calibration:${wHash}`;
     const prevCalibration = store.getCursor(calibrationKey);
     const calibrationAt = now();
     const calibrationFresh = Boolean(prevCalibration && prevCalibration.lastAttemptAt <= calibrationAt
@@ -788,7 +837,14 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       || (opts.includeCalibration !== false && !calibrationFresh
         && (masterPortfolioFailed || Boolean(masterMetrics?.hasEntries)));
 
+    if (!shouldCalibrate && masterPortfolioCooling) {
+      downgradeStaleCalibrationIfDue('Hyperliquid portfolio 处于限流冷却，本轮校准未重算，以下为上次快照（L093）');
+    }
+
     if (shouldCalibrate) {
+      if (prevCalibration && prevCalibration.cooldownUntil > calibrationAt) {
+        store.markHlCalibrationIncomplete(wHash, 'Hyperliquid 校准处于限流冷却，本轮未重算，以下为上次快照（L093）');
+      }
       const subPacing = pacing;
       if (pacing > 0) await sleep(subPacing, signal);
 
@@ -968,18 +1024,30 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             }
           }
 
-          // openOrders（实时马丁挂单炸弹扫描）
-          if (embedded && Array.isArray(embedded.openOrders)) {
-            const oo = parseHlOpenOrders(embedded.openOrders);
-            if (!oo.ok) acctOk = false;
-            else {
-              openOrderCount += oo.count;
-              restingOpenOrdersUsd += oo.restingNotionalUsd;
+          // frontendOpenOrders（实时马丁挂单炸弹扫描：主盘 + HIP-3 xyz/io/para 全子盘，剔除 reduceOnly 减仓单）
+          const openOrderDexes: Array<string | null> = [null, ...HL_HIP3_DEXES];
+          const embeddedHip3Orders = embedded && isObj(embedded.hip3FrontendOpenOrders)
+            ? embedded.hip3FrontendOpenOrders
+            : null;
+          for (const dex of openOrderDexes) {
+            const embeddedList = dex === null
+              ? (embedded && Array.isArray(embedded.frontendOpenOrders) ? embedded.frontendOpenOrders : null)
+              : (embeddedHip3Orders && Array.isArray(embeddedHip3Orders[dex]) ? embeddedHip3Orders[dex] as unknown[] : null);
+            if (embeddedList !== null) {
+              const oo = parseHlOpenOrders(embeddedList);
+              if (!oo.ok) acctOk = false;
+              else {
+                openOrderCount += oo.count;
+                restingOpenOrdersUsd += oo.restingNotionalUsd;
+              }
+              continue;
             }
-          } else {
             if (subPacing > 0) await sleep(subPacing, signal);
             try {
-              const ooRaw = await postHl({ type: 'openOrders', user: userAddr }, fetcher, signal);
+              const payload = dex === null
+                ? { type: 'frontendOpenOrders', user: userAddr }
+                : { type: 'frontendOpenOrders', user: userAddr, dex };
+              const ooRaw = await postHl(payload, fetcher, signal);
               const oo = parseHlOpenOrders(ooRaw);
               if (!oo.ok) acctOk = false;
               else {
@@ -1151,6 +1219,15 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         const martingaleRisk = classifyHlMartingaleRisk(potentialLeverage, restingUsdRounded, equityUsd);
         const completeness: CalibrationCompleteness = incomplete ? 'incomplete' : 'complete';
 
+        if (signal?.aborted) {
+          if (!isTimeoutAbort(signal)) {
+            throw signal.reason ?? new Error('aborted');
+          }
+          if (store.listHlCalibrations().some(r => r.walletHash === wHash)) {
+            throw signal.reason ?? new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          }
+        }
+
         store.upsertHlCalibration({
           walletHash: wHash,
           accountRef,
@@ -1201,9 +1278,17 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
       });
     }
   } catch (error) {
-    if (signal?.aborted || error instanceof HyperliquidRateLimitError) {
+    if (error instanceof HyperliquidRateLimitError) {
+      downgradeStaleCalibrationIfDue('Hyperliquid 本轮同步触发 429 限流，校准未重算，以下为上次快照（L093）');
       return;
     }
+    if (signal?.aborted) {
+      if (isTimeoutAbort(signal, error)) {
+        downgradeStaleCalibrationIfDue(`Hyperliquid 同步超时中断（${errorSummary(error)}），以下为上次快照（L093）`);
+      }
+      return;
+    }
+    downgradeStaleCalibrationIfDue(`Hyperliquid 同步异常中断（${errorSummary(error)}），以下为上次快照（L093）`);
     throw error;
   }
 }

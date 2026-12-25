@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { anySignal } from '../src/any-signal.mjs';
 import { buildExternalArbReport } from '../src/service/analytics/external-arb/attribution.ts';
 import {
   classifyHlMartingaleRisk,
@@ -179,7 +180,8 @@ test('HL 期现合并净利校准：识别 UBTC/UETH/HYPE Spot-Perp 单腿 MTM �
       }
       return jsonResp({ balances: [] });
     }
-    if (body.type === 'openOrders') {
+    assert.notEqual(body.type, 'openOrders', '严禁调用不含 reduceOnly 的旧 openOrders 接口');
+    if (body.type === 'frontendOpenOrders') {
       return jsonResp([]);
     }
     if (body.type === 'spotMetaAndAssetCtxs') {
@@ -296,8 +298,9 @@ test('HL 80 子号全树合并与部分失败 L093 保护：部分子接口 503 
         ['perpAllTime', { pnlHistory: [[NOW_MS, '1000.0']] }],
       ]);
     }
-    if (body.type === 'openOrders') {
-      if (failShards && user === subAddrs[73]) {
+    assert.notEqual(body.type, 'openOrders', '严禁调用不含 reduceOnly 的旧 openOrders 接口');
+    if (body.type === 'frontendOpenOrders') {
+      if (failShards && user === subAddrs[73] && body.dex === 'io') {
         return new Response('Gateway Error', { status: 502 });
       }
       return jsonResp([]);
@@ -431,7 +434,9 @@ test('HL openOrders 马丁格尔挂单炸弹告警：覆盖 35.4x (OpenClaw) 与
         assetPositions: [{ position: { coin: 'ETH', szi: '30', positionValue: '65000.0' } }],
       });
     }
-    if (body.type === 'openOrders') {
+    assert.notEqual(body.type, 'openOrders', '严禁调用不含 reduceOnly 的旧 openOrders 接口');
+    if (body.type === 'frontendOpenOrders') {
+      if (body.dex) return jsonResp([]);
       if (scenario === 'bunny_99x') {
         // 80 张接刀限价买单，每张 $83,799.8625 -> 总计 $6,703,989（98.927x TVL！）
         return jsonResp(Array.from({ length: 80 }, (_, idx) => ({
@@ -440,6 +445,7 @@ test('HL openOrders 马丁格尔挂单炸弹告警：覆盖 35.4x (OpenClaw) 与
           side: 'B',
           limitPx: '83799.8625',
           sz: '1.0',
+          reduceOnly: false,
         })));
       }
       if (scenario === 'openclaw_35x') {
@@ -450,6 +456,7 @@ test('HL openOrders 马丁格尔挂单炸弹告警：覆盖 35.4x (OpenClaw) 与
           side: 'B',
           limitPx: '68259.35',
           sz: '1.0',
+          reduceOnly: false,
         })));
       }
       if (scenario === 'watch_reduce_only') {
@@ -780,7 +787,8 @@ test('HL 校准限流与口径隔离：子树中途 429 写入 incomplete 并进
       if (mode === 'mid429' && user === subs[3]) return new Response('', { status: 429 });
       return jsonResp([['allTime', { pnlHistory: [[NOW_MS, '10']] }]]);
     }
-    if (body.type === 'openOrders') return jsonResp([]);
+    assert.notEqual(body.type, 'openOrders', '严禁调用不含 reduceOnly 的旧 openOrders 接口');
+    if (body.type === 'frontendOpenOrders') return jsonResp([]);
     return jsonResp({ marginSummary: { accountValue: '0' }, assetPositions: [], balances: [] });
   };
   const sync = (at: number) => syncHyperliquidAddress({
@@ -1170,4 +1178,281 @@ test('Variational EIP-1167 PoolCreated 解码、零地址与脏字节剔除、�
   } finally {
     await coord.drainClose();
   }
+});
+
+test('R3 [P1-3a] HL frontendOpenOrders 全子盘扫描：精准剔除主盘/HIP-3 reduceOnly 止损单、汇总 xyz/io/para 马丁网格挂单，且任一子盘失败按 L093 标 incomplete', async t => {
+  const store = makeTmpStore(t);
+  const queriedOpenOrderDexes: string[] = [];
+  let failParaOpenOrders = false;
+
+  const fetcher: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string; user?: string; dex?: string };
+    assert.notEqual(body.type, 'openOrders', '必须全量使用含 reduceOnly 字段的 frontendOpenOrders');
+    if (body.type === 'userFillsByTime' || body.type === 'userTwapSliceFills' || body.type === 'userFunding') {
+      return jsonResp([]);
+    }
+    if (body.type === 'portfolio') {
+      return jsonResp([['allTime', { pnlHistory: [[NOW_MS, '8500.0']] }]]);
+    }
+    if (body.type === 'subAccounts') return jsonResp(null);
+    if (body.type === 'spotClearinghouseState') return jsonResp({ balances: [] });
+    if (body.type === 'clearinghouseState') {
+      if (!body.dex) {
+        return jsonResp({ marginSummary: { accountValue: '60000.0' }, assetPositions: [] });
+      }
+      if (body.dex === 'xyz') {
+        return jsonResp({ marginSummary: { accountValue: '40000.0' }, assetPositions: [] });
+      }
+      return jsonResp({ marginSummary: { accountValue: '0' }, assetPositions: [] });
+    }
+    if (body.type === 'frontendOpenOrders') {
+      queriedOpenOrderDexes.push(body.dex ?? 'main');
+      if (!body.dex) {
+        // 主盘：$20k 新增限价买单 + $800k reduceOnly 止损/止盈单（严禁误计入马丁加仓敞口）
+        return jsonResp([
+          { oid: 9001, coin: 'BTC', side: 'B', limitPx: '80000', sz: '0.25', reduceOnly: false },
+          { oid: 9002, coin: 'BTC', side: 'A', limitPx: '100000', sz: '8.0', reduceOnly: true, isPositionTpsl: true },
+        ]);
+      }
+      if (body.dex === 'xyz') {
+        // HIP-3 xyz 子盘：$320k 马丁网格接刀单 + $150k reduceOnly 平仓单
+        return jsonResp([
+          { oid: 9101, coin: 'xyz:NVDA', side: 'B', limitPx: '160', sz: '2000', reduceOnly: false },
+          { oid: 9102, coin: 'xyz:NVDA', side: 'A', limitPx: '200', sz: '750', reduceOnly: true },
+        ]);
+      }
+      if (body.dex === 'io') {
+        // HIP-3 io 子盘：$80k 新增限价买单
+        return jsonResp([
+          { oid: 9201, coin: 'io:ANTH', side: 'B', limitPx: '1600', sz: '50', reduceOnly: false },
+        ]);
+      }
+      if (body.dex === 'para') {
+        if (failParaOpenOrders) {
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return jsonResp([]);
+      }
+    }
+    return jsonResp([]);
+  };
+
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    now: () => NOW_MS,
+    fetcher,
+    spacingMs: 0,
+    includeCalibration: true,
+  });
+
+  assert.deepEqual(queriedOpenOrderDexes, ['main', 'xyz', 'io', 'para']);
+  const cal = store.listHlCalibrations()[0]!;
+  assert.equal(cal.completeness, 'complete');
+  assert.equal(cal.equityUsd, 100_000);
+  // 仅计入 3 张非 reduceOnly 新增挂单：$20k (main) + $320k (xyz) + $80k (io) = $420,000（剔除 $950k reduceOnly 单）
+  assert.equal(cal.openOrderCount, 3);
+  assert.equal(cal.restingOpenOrdersUsd, 420_000);
+  assert.equal(cal.potentialLeverage, 4.2);
+  assert.equal(cal.martingaleRisk, 'critical');
+
+  // 失败路径：HIP-3 para 子盘 frontendOpenOrders 502 -> 必须置 acctOk=false 并降级为 incomplete（L093）
+  failParaOpenOrders = true;
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    now: () => NOW_MS + 60_000,
+    fetcher,
+    spacingMs: 0,
+    includeCalibration: true,
+  });
+  const degraded = store.listHlCalibrations()[0]!;
+  assert.equal(degraded.completeness, 'incomplete');
+  assert.match(degraded.incompleteReason ?? '', /挂单子接口读取不完整/);
+});
+
+test('R3 [P1-3b] 后续校准轮次 429 / TimeoutError 早退 L093 降级：HL 前置流限流或超时、Lighter /pnl 循环超时中断均须降级旧 complete 快照', async t => {
+  const store = makeTmpStore(t);
+
+  // 1. Hyperliquid：首轮完整校准为 complete -> 超过 30 分钟后常规自动轮次（不传 includeCalibration）在 fills 遇 429 早退，或遇总预算 TimeoutError 早退
+  let hlMode: 'ok' | 'fills429' | 'twapTimeout' = 'ok';
+  const hlFetcher: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+    if (body.type === 'userFillsByTime') {
+      if (hlMode === 'fills429') return new Response('Too Many Requests', { status: 429 });
+      return jsonResp([]);
+    }
+    if (body.type === 'userTwapSliceFills') {
+      if (hlMode === 'twapTimeout') {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('TimeoutError')), { once: true });
+        });
+      }
+      return jsonResp([]);
+    }
+    if (body.type === 'userFunding' || body.type === 'frontendOpenOrders') return jsonResp([]);
+    if (body.type === 'portfolio') {
+      return jsonResp([['allTime', { pnlHistory: [[NOW_MS, '12500.0']] }]]);
+    }
+    if (body.type === 'subAccounts') return jsonResp(null);
+    return jsonResp({ marginSummary: { accountValue: '80000.0' }, assetPositions: [], balances: [] });
+  };
+
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: NOW_MS - 30 * DAY_MS,
+    now: () => NOW_MS,
+    fetcher: hlFetcher,
+    spacingMs: 0,
+  });
+  assert.equal(store.listHlCalibrations()[0]!.completeness, 'complete');
+
+  // 31 分钟后（!calibrationFresh，且不传 includeCalibration 模拟自动后台轮次）：hl:fills 直接 429 早退 -> 必须把旧 complete 降为 incomplete
+  const t1 = NOW_MS + 31 * 60_000;
+  hlMode = 'fills429';
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: t1 - 30 * DAY_MS,
+    now: () => t1,
+    fetcher: hlFetcher,
+    spacingMs: 0,
+  });
+  const hlAfter429 = store.listHlCalibrations()[0]!;
+  assert.equal(hlAfter429.completeness, 'incomplete');
+  assert.match(hlAfter429.incompleteReason ?? '', /429|限流/);
+  assert.equal(hlAfter429.calibratedNetPnlUsd, 12_500, '保留上次快照数值但严禁伪称 complete');
+
+  // 恢复 complete 后，再次过 31 分钟在 twap 阶段命中外层 SYNC_DEADLINE_MS TimeoutError 早退 -> 必须把旧 complete 降为 incomplete
+  const t2 = t1 + 31 * 60_000;
+  hlMode = 'ok';
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: t2 - 30 * DAY_MS,
+    now: () => t2,
+    fetcher: hlFetcher,
+    spacingMs: 0,
+  });
+  assert.equal(store.listHlCalibrations()[0]!.completeness, 'complete');
+
+  const t3 = t2 + 31 * 60_000;
+  hlMode = 'twapTimeout';
+  const hlDeadlineSignal = anySignal([], 25);
+  await syncHyperliquidAddress({
+    store,
+    address: SYNTH_TRADER_A,
+    lookbackStartMs: t3 - 30 * DAY_MS,
+    now: () => t3,
+    fetcher: hlFetcher,
+    spacingMs: 0,
+    signal: hlDeadlineSignal,
+  });
+  const hlAfterTimeout = store.listHlCalibrations()[0]!;
+  assert.equal(hlAfterTimeout.completeness, 'incomplete');
+  assert.match(hlAfterTimeout.incompleteReason ?? '', /超时/);
+
+  // 2. Lighter：首轮主号 + 2^48-k 子号完整校准为 complete -> 超过 30 分钟后在 /pnl 循环第 2 户命中 SYNC_DEADLINE_MS TimeoutError 中断
+  const subIdx = 2 ** 48 - 1234;
+  let lighterTimeoutOnSubPnl = false;
+  const lighterFetcher: typeof fetch = async (url, init) => {
+    const u = new URL(String(url));
+    const path = u.pathname.split('/').at(-1);
+    if (path === 'account') {
+      return jsonResp({
+        code: 200,
+        total: 2,
+        accounts: [
+          {
+            account_index: 1001,
+            account_type: 0,
+            l1_address: SYNTH_TRADER_B,
+            total_asset_value: '50000.00',
+            positions: [],
+          },
+          {
+            account_index: subIdx,
+            account_type: 1,
+            l1_address: SYNTH_TRADER_B,
+            total_asset_value: '10000.00',
+            positions: [],
+          },
+        ],
+      });
+    }
+    if (path === 'pnl') {
+      const idx = Number(u.searchParams.get('value'));
+      if (idx === 1001) {
+        return jsonResp({
+          code: 200,
+          pnl: [{ timestamp: NOW_MS, trade_pnl: '60000.00', staking_pnl: '0' }],
+        });
+      }
+      if (idx === subIdx) {
+        if (lighterTimeoutOnSubPnl) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('TimeoutError')), { once: true });
+          });
+        }
+        return jsonResp({
+          code: 200,
+          pnl: [{ timestamp: NOW_MS, trade_pnl: '-250000.00', staking_pnl: '0' }],
+        });
+      }
+    }
+    return jsonResp({ code: 404 }, 404);
+  };
+
+  await syncLighterAddress({
+    store,
+    address: SYNTH_TRADER_B,
+    venues: ['lighter'],
+    lookbackStartMs: NOW_MS - 90 * DAY_MS,
+    now: () => NOW_MS,
+    fetcher: lighterFetcher,
+    spacingMs: 0,
+  });
+  const ltInitial = store.listLighterCalibrations()[0]!;
+  assert.equal(ltInitial.completeness, 'complete');
+  assert.equal(ltInitial.mergedTradePnlUsd, -190_000);
+  assert.equal(ltInitial.subaccountLossConcealment, true);
+
+  // 31 分钟后（!pnlFresh，不传 includeCalibration）：主号 #1001 /pnl 读完后，在子号 /pnl 遇外层 SYNC_DEADLINE_MS TimeoutError
+  const ltNextAt = NOW_MS + 31 * 60_000;
+  lighterTimeoutOnSubPnl = true;
+  const ltDeadlineSignal = anySignal([], 25);
+  await syncLighterAddress({
+    store,
+    address: SYNTH_TRADER_B,
+    venues: ['lighter'],
+    lookbackStartMs: ltNextAt - 90 * DAY_MS,
+    now: () => ltNextAt,
+    fetcher: lighterFetcher,
+    spacingMs: 0,
+    signal: ltDeadlineSignal,
+  });
+
+  const ltAfterTimeout = store.listLighterCalibrations()[0]!;
+  assert.equal(ltAfterTimeout.completeness, 'incomplete', '超时中断严禁保留旧 complete 状态');
+  assert.match(ltAfterTimeout.incompleteReason ?? '', /超时/);
+  // 且必须保留上次完整快照已识别出的子号藏亏 (-$190,000 / true)，不得被超时前半截主号 (+$60,000) 覆盖洗白！
+  assert.equal(ltAfterTimeout.mergedTradePnlUsd, -190_000);
+  assert.equal(ltAfterTimeout.subaccountLossConcealment, true);
+  assert.equal(store.getCursor(`lighter:pnl:${addressHash(SYNTH_TRADER_B)}`)?.status, 'error');
+
+  const finalReport = buildExternalArbReport({
+    store,
+    storeError: null,
+    range: '30d',
+    nowMs: ltNextAt,
+    inProgress: false,
+    lastRunAt: ltNextAt,
+    globalCooldownUntil: 0,
+    discoveredSources: [],
+    dedupKeys: EMPTY_DEDUP,
+  }).report;
+  assert.equal(finalReport.calibration.hasIncompleteTrees, true);
 });

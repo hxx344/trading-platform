@@ -1,5 +1,5 @@
 import './crossex.css';
-import { koreaPair, supportsMinSpread } from '../../../src/crossex/pair.ts';
+import { koreaPair } from '../../../src/crossex/pair.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -10,7 +10,7 @@ import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
 import { verifiedLeverageNotice } from './crossex-display.ts';
@@ -33,6 +33,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
   const marketHedge = isLegacyExec && usesMarketHedge(draft);
+  const spread = spreadTerms({ ...draft, pair: activePair });
   const hedgeTag = isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A' ? '市价' : 'IOC';
   const rpiSupportedA = isLegacyPair
     ? state.market.gate.rule?.supportRpi !== false
@@ -162,7 +163,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {koreaPair(activePair) && <KoreaConditions vm={vm} state={state} />}
-        {!supportsMinSpread(activePair) ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {spread?.hint && !preview && <small className="muted">{spread.hint}</small>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
           <summary>费率{!live || isLegacyExec ? '与模拟参数' : '假设'}</summary>
@@ -174,10 +176,10 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       </fieldset>
       {emptyAmount ? <small className="muted">填入金额后，按本批深度试算成交均价与费用。</small> : <div className="cx-line cx-estimate">
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>
-        <span>{notionalPair ? '配比偏差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
+        <span>{notionalPair ? '配比偏差' : spread?.admissionOnly ? '挂单时预估价差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
       {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && (!vm.unavailable || vm.reviewing) &&
-        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} IOC 保护价 <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
+        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}

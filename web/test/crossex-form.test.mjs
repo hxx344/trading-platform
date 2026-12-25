@@ -298,6 +298,30 @@ test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原�
     /普通 Maker 挂单价 10，OKX IOC 保护价 9\.99 USDT/);
 });
 
+test('#281 通用 Maker / RPI 双向挂单仅按价差准入，预览与暂停参数一致', () => {
+  const pair = {
+    id: 'btc', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDT', side: 'SHORT' },
+  };
+  const pricing = { next: '10', nextB: '10', gateLimit: '100', shortLimit: '101' };
+  for (const mode of ['maker', 'rpi']) for (const makerLeg of ['A', 'B']) {
+    const plan = { ...DEFAULT_DRAFT, mode, makerLeg, pair, qty: '10', slice: '10', spreadBps: '50' };
+    for (const action of ['open', 'close']) {
+      const text = summary({ ...plan, action });
+      assert.match(text, /挂单准入价差 50 bp/);
+      assert.match(text, /最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛/);
+      assert.doesNotMatch(text, /最低价差/);
+    }
+    assert.match(previewLimits({ plan, pricing }), makerLeg === 'A' ? /IOC 试算限价 101 USDT/ : /IOC 试算限价 100 USDT/);
+    const job = { plan, done: '0' };
+    assert.throws(() => pausedChanges(job, { ...pausedDraft(job), spreadBps: 'abc' }), /挂单准入价差/);
+    assert.match(summary({ ...plan, mode: 'fok' }), /最低价差 50 bp/);
+    assert.match(summary({ ...plan, pair: undefined, makerLeg: 'A' }), /最低价差 50 bp/);
+    assert.match(summary({ ...plan, pair: { ...pair, ratioMode: 'notional' } }), /最低价差不适用/);
+  }
+});
+
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
   for (const patch of [
     { amount: '' }, { amount: '1e5' }, { short: 'OKX' },

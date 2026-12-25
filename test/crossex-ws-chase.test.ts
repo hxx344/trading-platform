@@ -6,6 +6,76 @@ import { analyzeCrossExHistory } from '../src/crossex/history.ts';
 import { conflict } from '../src/crossex/ledger.ts';
 import { type Row, symbol, result, exchange } from './crossex-ws-fixture.ts';
 
+for (const mode of ['maker', 'rpi'] as const) {
+  test('#245 CrossEx ' + mode + ' 重报价后意图已落盘，WS 临发与 REST 回退跨批界均不发送', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    for (const rest of [false, true]) {
+      let reservations = 0, released = 0, repriced = false, pendingText: string | undefined;
+      const f = await exchange(t, undefined, {
+        checkL205(input) {
+          if (!input.reserve) return;
+          if (++reservations === 2) {
+            f.flags.shortBid = '10.04';
+            f.publish('BINANCE');
+            repriced = true;
+          }
+          return () => { released++; };
+        },
+      });
+      f.flags.onMaker = o => {
+        f.push('order', o);
+        if (f.orders.length === 1) t.mock.timers.tick(179_900);
+        else f.fill(o, o.qty);
+      };
+      f.flags.onCancel = o => {
+        f.cancel(o);
+        f.publish('GATE');
+        f.publish('BINANCE');
+        // 私有流在临发检查前读取缓冲区。非空时同一意图改走 REST 发送守卫。
+        Object.defineProperty(f.ws, 'bufferedAmount', { get() {
+          pendingText = f.service.readonlyState().job?.pending?.text;
+          t.mock.timers.tick(rest ? 101 : 100);
+          return rest ? 1 : 0;
+        } });
+      };
+      await f.start({ mode });
+      const s = await f.tick();
+      assert.ok(repriced && pendingText && pendingText !== f.orders[0].text, s.job?.message);
+      assert.equal(reservations, 3);
+      assert.equal(released, reservations);
+      assert.equal(f.dispatched.length, 1);
+      assert.ok(!f.rest.includes('POST orders'));
+      assert.equal(s.job?.pending, null);
+      assert.equal(s.job?.done, '0');
+    }
+  });
+
+  test('#245 CrossEx WS ' + mode + ' 普通续挂只占用剩余 100ms，撤单期间的末笔成交照常对冲', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const start = Date.now(), placed: number[] = [], cancelled: number[] = [];
+    const f = await exchange(t, undefined, { pause: async ms => { if (placed.length > 1) t.mock.timers.tick(ms); } });
+    f.flags.onMaker = o => {
+      placed.push(Date.now() - start);
+      f.push('order', o);
+      if (placed.length === 1) t.mock.timers.tick(179_900);
+    };
+    f.flags.onCancel = o => {
+      cancelled.push(Date.now() - start);
+      if (placed.length === 2 && mode === 'maker') f.fill(o, '2');
+      f.cancel(o);
+      f.publish('GATE');
+      f.publish('BINANCE');
+    };
+    await f.start({ mode });
+    const s = await f.tick();
+    assert.deepEqual(placed, [0, 179_900], s.job?.message);
+    assert.deepEqual(cancelled, [179_900, 180_000]);
+    assert.equal(s.job?.pending, null);
+    assert.deepEqual(f.orders.filter(o => o.time_in_force === 'IOC').map(o => o.qty), mode === 'maker' ? ['2'] : []);
+    assert.equal(s.job?.done, mode === 'maker' ? '2' : '0', s.job?.message);
+  });
+}
+
 test('CrossEx WS 普通 Maker 并列买一保排位，外部买价超过后只多报一档', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);

@@ -1648,6 +1648,14 @@ test('驾驶舱独立打开时从后台行情补价，订单过期后也可复�
   assert.doesNotMatch(JSON.stringify(cached), /positionDetails|bindingFingerprint|accountUid/);
   ctx.advance(90_001);
   assert.equal((await ctx.overview()).risk.totalGrossNotionalUsd, 0);
+  // #263 重启会刷新账户。独立来源再次过期后，新的 readonlyState.now 不能给旧单续期。
+  await ctx.restart();
+  const nextDay = ctx.advance(86_400_000);
+  const stale = (await ctx.overview()).risk;
+  assert.equal(stale.totalGrossNotionalUsd, 0);
+  assert.ok(stale.dataQuality.missingSources.includes('CrossEx 持仓参考价'));
+  ctx.setQuotes([riskQuote('gate', 'BTC_USDT', nextDay, { mark: 200 }), riskQuote('binance', 'BTCUSDT', nextDay, { mark: 205 })]);
+  assert.equal((await ctx.overview()).risk.totalGrossNotionalUsd, 4050);
 });
 
 test('CrossEx 股票标记价冲突时回退到无歧义盘口，两侧任一冲突则等新报价', async () => {

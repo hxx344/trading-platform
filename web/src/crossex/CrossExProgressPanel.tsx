@@ -5,7 +5,7 @@ import type { Job, State } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
   baseCoinOf, canReadOpeningHistory, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
-  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs, supportsMinSpread,
+  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { stamp } from '../labels.ts';
@@ -13,7 +13,7 @@ import { Callout } from '../StateViews.tsx';
 import {
   allUnsettledConflicted, availableToCloseForPair, canArchiveMissing, canHandoffConflict,
   checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, formatDecimal,
-  inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, summary, VENUE,
+  inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, spreadTerms, summary, VENUE,
   editScope, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
 import { OrderRows } from './CrossExOrderRows.tsx';
@@ -64,6 +64,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const pair = resolvePair(plan);
   const isLegacyPair = isLegacyKoruPair(pair);
   const isLegacy = isLegacyExecution(plan);
+  const spread = spreadTerms(plan);
   const makerLeg = resolveMakerLeg(plan);
   const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
@@ -169,9 +170,10 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           {parameter('qty', isLegacy ? '每腿总量' : '主腿总量', unit)}
           <div className="cx-two">{parameter('slice', '每批上限', unit)}{parameter('intervalSec', '批次间隔', '秒')}</div>
           <div className="cx-two">
-            {supportsMinSpread(pair) ? parameter('spreadBps', '最低价差', 'bp') : <span>最低价差不适用</span>}
+            {spread ? parameter('spreadBps', spread.label, 'bp') : <span>最低价差不适用</span>}
             {parameter('slippageBps', usesMarketHedge(plan) ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}
           </div>
+          {spread?.hint && <small className="muted">{spread.hint}</small>}
         </fieldset>
         <div className="cx-line">
           <small>总量含已完成数量。保存后仍暂停。</small>
@@ -238,7 +240,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         <span>{!isLegacy ? `对冲成交 ${job.batches} 笔` : maker ? `${formatLegShort(makerSpec)} 已结成交单 ${job.batches} 笔` : job.batches + ' 批'}</span>
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
-      {!routine && <div className="cx-line">每批最多 {plan.slice} {unit} · 间隔 {plan.intervalSec} 秒{supportsMinSpread(pair) ? ` · 最低价差 ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
+      {!routine && <div className="cx-line">每批最多 {plan.slice} {unit} · 间隔 {plan.intervalSec} 秒{spread ? ` · ${spread.label} ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
       <div className="cx-task-footer">
         {([['order', '委托详情', ReceiptText], ['plan', '执行参数', SlidersHorizontal], ['log', '任务记录', History]] as const).map(([key, label, Icon]) =>
           <button type="button" key={key} aria-expanded={detail === key} onClick={() => setDetail(detail === key ? null : key)}>

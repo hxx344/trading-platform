@@ -1571,6 +1571,7 @@ export function editScope(state: State, now: number) {
 }
 
 export function pausedChanges(job: Job, draft: PausedDraft) {
+  const spread = spreadTerms(job.plan);
   const qty = field(draft.qty, '总量', 0, 1e12);
   const slice = field(draft.slice, '每批上限', 0, 1e12);
   const remaining = new Decimal(qty).minus(job.done);
@@ -1578,7 +1579,7 @@ export function pausedChanges(job: Job, draft: PausedDraft) {
   if (!new Decimal(slice).gt(0) || new Decimal(slice).gt(qty)) throw new Error('每批上限须大于零且不超过总量');
   const fields = {
     qty, slice, intervalSec: Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)),
-    spreadBps: supportsMinSpread(resolvePair(job.plan)) ? field(draft.spreadBps, '最低价差', -10000, 10000) : job.plan.spreadBps,
+    spreadBps: spread ? field(draft.spreadBps, spread.label, -10000, 10000) : job.plan.spreadBps,
     slippageBps: field(draft.slippageBps, '滑点上限', 0, 500),
   };
   if (Object.entries(fields).every(([key, v]) => new Decimal(v).eq(job.plan[key as keyof PausedDraft]))) {
@@ -1882,6 +1883,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     throw new Error(amountMode ? '无法折算股数，请核对标记价、步长与计价币汇率' : '主腿股数必须大于 0');
   }
   const slice = resolveSlice(draft, market, pair, false, account, amountMode, qty);
+  const spread = spreadTerms({ ...draft, pair });
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
   const rules = koreaPair(pair) && draft.conditions ? parseKoreaRules(Object.fromEntries(
     Object.entries(draft.conditions).filter(([, value]) => value.trim() !== '').map(([key, value]) => {
@@ -1899,7 +1901,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     qty,
     slice,
     intervalSec,
-    spreadBps: supportsMinSpread(pair) ? field(draft.spreadBps, '最低价差', -10000, 10000) : '0',
+    spreadBps: spread ? field(draft.spreadBps, spread.label, -10000, 10000) : '0',
     slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: levA,
@@ -2120,11 +2122,19 @@ function recoverySummary(plan: Plan) {
   return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
 }
 
+export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerLeg'>) {
+  if (!supportsMinSpread(resolvePair(plan))) return null;
+  return isMakerMode(plan.mode) && !isLegacyExecution(plan)
+    ? { label: '挂单准入价差', admissionOnly: true, hint: '价差门槛仅用于挂单定价。首腿成交后按最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛。' }
+    : { label: '最低价差', admissionOnly: false, hint: '' };
+}
+
 export function summary(plan: Plan, exitTriggered = false) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
     const p = resolvePair(plan);
+    const spread = spreadTerms(plan);
     const makerLeg = resolveMakerLeg(plan);
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
@@ -2135,7 +2145,8 @@ export function summary(plan: Plan, exitTriggered = false) {
         : '双腿限价 FOK',
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${supportsMinSpread(p) ? `，最低价差 ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
+      ...(spread?.hint ? [spread.hint] : []),
       ...recoverySummary(plan),
     ].join('\n');
   }
@@ -2168,7 +2179,8 @@ export function previewLimits({ plan, pricing }: Preview) {
       const makerQty = makerLeg === 'A' ? pricing.next : (pricing.nextB ?? '—');
       const makerPx = makerLeg === 'A' ? (pricing.gateLimit ?? '—') : (pricing.shortLimit ?? '—');
       const hedgePx = makerLeg === 'A' ? (pricing.shortLimit ?? '—') : (pricing.gateLimit ?? '—');
-      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} IOC 保护价 ${hedgePx} ${qHedge}。`;
+      const limitLabel = spreadTerms(plan)?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价';
+      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} ${limitLabel} ${hedgePx} ${qHedge}。`;
     }
     const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
     const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';

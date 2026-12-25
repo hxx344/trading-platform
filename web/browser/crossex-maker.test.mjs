@@ -3,6 +3,47 @@ import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
+test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'generic-maker-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const ticket = page.locator('.cx-ticket'), dialog = page.getByRole('dialog');
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  await page.goto(site.origin + '/#/crossex');
+  await click('普通 Maker 挂单 + 市价 对冲');
+  assert.equal(await ticket.getByLabel('最低价差').count(), 1);
+  await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
+  await ticket.getByLabel('挂单准入价差').fill('5');
+  await ticket.getByText(/实际成交价差可能低于门槛/).waitFor();
+  await ticket.getByText(/挂单时预估价差/).waitFor();
+  assert.doesNotMatch(await ticket.innerText(), /最低价差|限价最差价差/);
+  await layout(page, '1280-generic-maker-admission');
+  await click('预览实盘开仓');
+  const preview = ticket.locator('.cx-preview');
+  await preview.getByText(/挂单准入价差 5 bp/).waitFor();
+  assert.match(await preview.innerText(), /IOC 试算限价/);
+  await page.setViewportSize(mobile);
+  await layout(page, '390-generic-maker-preview');
+  await click('确认实盘计划');
+  assert.match(await dialog.innerText(), /挂单准入价差 5 bp[\s\S]*实际成交价差可能低于门槛/);
+  await click('确认发送实盘委托');
+  await page.locator('.cx-progress').getByText(/挂单准入价差 5 bp/).waitFor();
+  await click('暂停');
+  await click('确认暂停');
+  await click('修改参数');
+  const editor = page.getByRole('form', { name: '修改暂停任务' });
+  await editor.getByLabel('挂单准入价差').fill('8');
+  await editor.getByText(/实际成交价差可能低于门槛/).waitFor();
+  await click('保存参数');
+  assert.match(await dialog.innerText(), /挂单准入价差 8 bp/);
+  assert.equal(orders.length, 0);
+});
+
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, orders, positions } = await tradingSite(t);
   await service.command('setup', {

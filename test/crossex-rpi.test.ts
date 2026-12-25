@@ -35,6 +35,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
     beforeMaker: () => {}, shortCapacity: null as string | null,
+    onSubscribe: () => {},
     onRead: async () => {}, onHistory: async () => {}, onShort: async (q: Quote) => q,
     onOpenOrders: null as ((active: Order[]) => Order[]) | null,
     onPause: null as ((ms: number) => void | Promise<void>) | null,
@@ -92,6 +93,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
       async subscribe(uid, notify, lost) {
         if (flags.failWs) throw new Error('offline');
         assert.equal(uid, a.uid);
+        flags.onSubscribe();
         Object.assign(flags, { notify, lost, connected: true });
         return () => { flags.connected = false; };
       },
@@ -2519,6 +2521,77 @@ test('批内间隙 readIdleAccount 遇滞留重读收敛、多活单共存零重
 
 function rejectPostOnly(o: Order) {
   Object.assign(o, { terminal: true, status: 'REJECT', rejection: POST_ONLY_REJECTION, rejectionCode: 'ORDER_POC_IMMEDIATE' });
+}
+
+for (const mode of ['maker', 'rpi'] as const) {
+  test('#245 ' + mode + ' 首挂、节流、核仓和取价跨过 180 秒均不新增 Gate 委托', async t => {
+    for (const stage of ['subscribe', 'pace', 'account', 'quote'] as const) {
+      const f = await fixture(t);
+      await f.start({ mode });
+      const start = f.flags.now;
+      let crossed = false;
+      const cross = () => {
+        crossed = true;
+        f.flags.now = start + (stage === 'quote' ? 180_001 : 180_000);
+      };
+      if (stage === 'subscribe') f.flags.onSubscribe = cross;
+      f.flags.placing = o => {
+        if (f.orders.length === 1) f.fill(o, '0', true);
+        else f.fill(o, o.qty);
+      };
+      f.flags.onPause = ms => {
+        if (ms !== 250) return;
+        if (stage === 'pace') return cross();
+        f.flags.now = start + 179_999;
+        if (stage === 'account') f.flags.onAccount = () => { f.flags.onAccount = () => {}; cross(); };
+        if (stage === 'quote') f.flags.onRead = async () => { f.flags.onRead = async () => {}; cross(); };
+      };
+      const s = await f.tick();
+      assert.ok(crossed, stage + ' ' + s.job?.message);
+      assert.equal(f.orders.length, stage === 'subscribe' ? 0 : 1, stage);
+      assert.equal(s.job?.pending, null, stage);
+      assert.equal(s.job?.done, '0', stage);
+    }
+  });
+
+  test('#245 ' + mode + ' 普通续挂 179.9 秒发出，180 秒撤余，按原号核实末笔成交或保留未决', async t => {
+    for (const fill of ['0', '2', 'unknown']) {
+      const f = await fixture(t);
+      await f.start({ mode });
+      const start = f.flags.now;
+      const sent: number[] = [];
+      f.flags.placing = o => {
+        if (o.venue === 'GATE') sent.push(o.at - start);
+        if (f.orders.length === 1) f.fill(o, '0', true);
+      };
+      f.flags.onPause = ms => { if (ms === 250) f.flags.now = start + 179_900; };
+      const cancels: number[] = [], checked: string[] = [];
+      f.flags.onCancel = () => {
+        cancels.push(f.flags.now - start);
+        f.flags.report = o => { if (o.venue === 'GATE') checked.push(o.text); return o; };
+        if (fill === 'unknown') f.flags.noDetail = true;
+        else f.fill(f.maker(), fill);
+      };
+      const s = await f.tick();
+      const last = f.orders[1];
+      assert.deepEqual(sent, [0, 179_900], s.job?.message);
+      assert.deepEqual(cancels, [180_000]);
+      assert.deepEqual(f.orders.filter(o => o.venue === 'BINANCE').map(o => o.qty), fill === '2' ? ['2'] : []);
+      if (fill === 'unknown') {
+        assert.equal(s.job?.status, 'review');
+        assert.equal(s.job.pending?.text, last.text);
+        assert.equal(s.pendingId, last.id);
+        f.restart();
+        await f.tick(5000);
+        assert.equal(f.orders.length, 2);
+        assert.equal(f.service.readonlyState().job?.pending?.text, last.text);
+      } else {
+        assert.ok(checked.includes(last.text));
+        assert.equal(s.job?.pending, null);
+        assert.equal(s.job?.done, fill);
+      }
+    }
+  });
 }
 
 test('Post-Only 连续触价等待 5 秒，按原号复查后刷新实仓和报价，仅重挂本批剩余量', async t => {

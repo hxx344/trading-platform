@@ -283,6 +283,71 @@ test('Gate / Bybit 在意图落盘后跨过有效期，首腿不发，对冲腿�
   }
 });
 
+test('#281 通用 Maker / RPI 以挂单时价差准入，成交后按最新盘口减险，IOC 不足保留残腿', async t => {
+  const pair: PairConfig = {
+    id: 'btc', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDT', side: 'SHORT' },
+  };
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  for (const makerLeg of ['A', 'B'] as const) for (const scenario of ['full', 'stop', 'residual']) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-spread-'));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const mode = scenario === 'stop' ? 'rpi' : 'maker';
+    let clock = 1797759445000;
+    const orders = new Map<string, Order>(), positions = { [a]: '0', [b]: '0' };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = pair;
+      s.job = {
+        id: 'job-spread', plan: {
+          mode, makerLeg, action: 'open', short: 'BINANCE', pair, qty: '10', slice: '10', intervalSec: 60,
+          spreadBps: '50', slippageBps: '10', capital: '100000', gateLeverage: '5', shortLeverage: '2',
+          legALeverage: '5', legBLeverage: '2', feeBps: '5', dividend: '0',
+        },
+        status: 'running', message: '', done: '0', batches: 0, nextAt: clock, createdAt: clock,
+        validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [],
+      };
+    });
+    const read = async () => ({
+      gate: quoteOf('GATE', a, orders.size && makerLeg === 'B' ? '104.99' : '100.01', clock),
+      short: quoteOf('BYBIT', b, orders.size && makerLeg === 'A' ? '95.01' : '100.99', clock),
+    });
+    await executePairBatch({
+      book, market: { read, readPair: read },
+      client: guard => ({
+        async account() { return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '2' } }); },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          assert.equal(book.state.job?.pending?.text, intent.text);
+          guard!();
+          const id = String(orders.size + 1), first = orders.size === 0;
+          const filled = first && scenario === 'stop' ? '4' : !first && scenario === 'residual' ? '3' : intent.qty;
+          const average = first ? intent.price : makerLeg === 'A' ? '95' : '105';
+          orders.set(intent.text, { ...intent, id, at: clock, filled, average, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
+          positions[intent.symbol!] = intent.side === 'BUY' ? filled : '-' + filled;
+          if (first && scenario === 'stop') book.update(s => { s.job!.stopRequested = true; });
+          return id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+      now: () => clock, pause: async ms => { clock += ms; }, stopping: () => false, reads: privateReads(book),
+      async cancelMaker() { assert.fail('替身首单已终态'); },
+    });
+    const job = book.state.job!, [maker, hedge] = [...orders.values()];
+    assert.equal(orders.size, 2, job.message);
+    assert.deepEqual([maker.tif, maker.price], [mode === 'maker' ? 'POC' : 'RPI', makerLeg === 'A' ? '100' : '101']);
+    assert.deepEqual([hedge.tif, hedge.qty, hedge.price], ['IOC', maker.filled, makerLeg === 'A' ? '94.91' : '105.1']);
+    assert.deepEqual(job.lastOrders.map(o => o.average), [hedge.average, maker.average]);
+    assert.equal(job.status, scenario === 'stop' ? 'stopped' : scenario === 'residual' ? 'review' : 'completed', job.message);
+    assert.equal(job.nextAt, null);
+    assert.equal(ownedQtyFor(book.state, a), makerLeg === 'A' ? maker.filled : hedge.filled);
+    assert.equal(ownedQtyFor(book.state, b), '-' + (makerLeg === 'B' ? maker.filled : hedge.filled));
+  }
+});
+
 test('generic-exec 双 FOK、Maker 挂单撤单等待与未知结果不盲重发（保留 beforeSend guard）', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cx-multi-'));
   const book = openLedger(dir, () => {});

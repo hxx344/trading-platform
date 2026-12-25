@@ -894,6 +894,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   };
 
   async function sleepBatch(ms: number) {
+    ms = Math.min(ms, batchDeadline - now());
     if (ms <= 0 || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (fast && !fast.streamHealthy)) return;
     if (!link) {
       await rt.pause(ms);
@@ -1334,6 +1335,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     const changed = (mark: DrainMark) => (more() && requiredFill().gt(mark.floor)) || trades().length > mark.trades;
     async function waitForFill(ms: number, mark?: DrainMark) {
       if (mark ? changed(mark) : needsLookup() || fast?.report('pending')?.terminal) return;
+      // 撤单后的原号查证有独立退避，不能随挂单期限一起截断。
+      if (!mark) {
+        ms = Math.min(ms, deadline - now());
+        if (ms <= 0) return;
+      }
       try {
         const signal = new Promise<void>(resolve => {
           wake = () => {
@@ -1503,6 +1509,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           exposedAt === undefined && !s.job.ioc && !needsLookup() && pace(now())?.catchUp) evaluateLiveMarket();
     };
     const watchdog = setInterval(() => monitor(true), 100);
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
     const identified = (o: Order) => {
       checkCancelRace(o);
@@ -1942,9 +1949,12 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       }
       fast?.beginOrder(maker, orderBasis);
       placedAt = now();
-      deadline = Math.min(placedAt + MAKER_TTL_MS, cooldowns || reconnected || pushChecks ? batchDeadline : job.validUntil);
+      // 首单、普通续挂和恢复单共用同一批界。下单意图落盘前、WS/REST 临发时都要复查。
+      deadline = Math.min(placedAt + MAKER_TTL_MS, batchDeadline);
+      deadlineTimer = setTimeout(monitor, Math.max(0, deadline - now()));
       const ack = await send(rt, 'pending', maker, () => {
         orderGuard();
+        if (now() >= batchDeadline) throw new PauseMaker('已到本批时限，未追加挂单');
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
         }
@@ -2052,7 +2062,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         } else {
           try {
             if (!fetched && fast) {
-              const pushed = await fast.waitReport('pending', !round || needsLookup() ? 65 : 0);
+              const wait = !round || needsLookup() ? Math.min(65, Math.max(0, deadline - now())) : 0;
+              const pushed = await fast.waitReport('pending', wait);
               if (pushed && new D(pushed.filled).gte(requiredFill()) &&
                   (pushed.terminal || more() || now() - pushed.at < 1500)) {
                 fetched = pushed;
@@ -2252,10 +2263,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           nextTrack = now() + trackCadence;
           if (decision.action === 'chase') evaluateLiveMarket(m);
         }
-        if (!withdrawing) {
-          const wait = cooldowns || reconnected ? Math.min(500, deadline - now()) : 500;
-          if (wait > 0) await waitForFill(wait);
-        }
+        if (!withdrawing) await waitForFill(500);
       }
       if (pendingTrack) await pendingTrack;
       if (trackingError) throw trackingError;
@@ -2356,6 +2364,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       orderActive = false;
       clearChase();
       clearInterval(watchdog);
+      clearTimeout(deadlineTimer);
       activeNotify = undefined;
       activeFastSignal = undefined;
       activeWithdraw = undefined;
@@ -2622,7 +2631,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         const paceMs = Math.max(minGapWait, windowWait, bounceWait, recovering ? MAKER_POST_ONLY_COOLDOWN_MS : 0);
         if (paceMs > 0) {
           await sleepBatch(paceMs);
-          if (interrupted()) continue;
+          if (interrupted() || now() >= batchDeadline) continue;
           if (stopBatch || book.state.job?.status !== 'running') {
             await settleAccountBeforeExit(false);
             return { pause: false, message: '余单与两腿已核实，不再追加委托' };
@@ -2772,7 +2781,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           while (priced.kind === 'wait-market' && now() < waitUntil && !stopBatch && !disconnected && !rt.stopping() &&
               book.state.job?.status === 'running' && (!link || fast?.streamHealthy)) {
             await waitBookEvent(Math.min(500, Math.max(1, waitUntil - now())));
-            if (stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (link && !fast?.streamHealthy)) break;
+            if (now() >= waitUntil || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running' || (link && !fast?.streamHealthy)) break;
             fast?.guard();
             try {
               const t = now();
@@ -2856,6 +2865,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           return { pause: true, message: error instanceof ContractError ? error.message : '账户或计划状态已变化，已暂停' };
         }
 
+        if (now() >= batchDeadline) continue;
         const readyPricing = priced.pricing;
         const readySnapshot = snapshot;
         const readyAccount = account;

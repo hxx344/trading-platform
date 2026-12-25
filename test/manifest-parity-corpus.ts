@@ -527,8 +527,34 @@ export function buildManifestParityCorpus(privateKey: KeyObject, assets: ParityA
       sig: null,
       expect: allOf('reject'),
     },
+    {
+      id: 'malformed_row_crlf',
+      origin: 'synthetic-fault',
+      rationale: 'LF 头行通过后，单条摘要行尾含 CR（\\r\\n）时五入口行解析器一致拒绝',
+      mode: 'default',
+      requestedVersion: PARITY_TARGET_VERSION,
+      rejectReasonPattern: '格式无效|格式不正确',
+      sums: buildManifest({
+        rows: PARITY_ASSET_NAMES.map((name, index) =>
+          index === 0 ? `${rowLine(name, digests[name])}\r` : rowLine(name, digests[name]),
+        ),
+      }),
+      sig: null,
+      expect: allOf('reject'),
+    },
 
     // ---- NUL byte & truncation faults (validly signed to reach parser boundary!) ----
+    {
+      id: 'nul_in_header',
+      origin: 'synthetic-fault',
+      rationale: '头行中段嵌入 NUL（0x00）字节时五入口在解析前一致拒绝',
+      mode: 'default',
+      requestedVersion: PARITY_TARGET_VERSION,
+      rejectReasonPattern: '非法字符',
+      sums: buildManifest({ header: `# ${PARITY_REPO}\0 ${PARITY_TARGET_VERSION} ${PARITY_COMMIT}` }),
+      sig: null,
+      expect: allOf('reject'),
+    },
     {
       id: 'nul_in_manifest',
       origin: 'synthetic-fault',

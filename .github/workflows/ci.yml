@@ -103,13 +103,17 @@ jobs:
           if [[ $PARTS == 5 ]]; then parts+=(manifest-parity); fi
           if [[ $PARTS == 8 ]]; then parts+=(backup); fi
           pids=()
+          limits=()
           for part in "${parts[@]}"; do
             if [[ $part == backup ]]; then
               timeout -k 10s 240s bash deploy/test-backup.sh >"$RUNNER_TEMP/install-backup.log" 2>&1 &
+              limits+=(240)
             elif [[ $part == manifest-parity ]]; then
               timeout -k 10s 60s bash deploy/test-manifest-parity.sh >"$RUNNER_TEMP/install-manifest-parity.log" 2>&1 &
+              limits+=(60)
             else
               TMPDIR="$install_tmp" timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+              limits+=(240)
             fi
             pids+=("$!")
           done
@@ -121,7 +125,7 @@ jobs:
             echo "::group::install ($part)"
             cat "$RUNNER_TEMP/install-$part.log"
             echo '::endgroup::'
-            if (( code == 124 || code == 137 )); then echo "::error::install ($part) 超过 240 秒未结束，已中止（日志见上）"; fi
+            if (( code == 124 || code == 137 )); then echo "::error::install ($part) 超过 ${limits[i]} 秒未结束，已中止（日志见上）"; fi
             (( code == 0 )) || rc=1
           done
           exit "$rc"

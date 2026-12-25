@@ -120,7 +120,7 @@ run_bootstrap_case() {
   esac
   local rc=0
   (
-    cd "$sb/site"
+    cd "$sb/site" || exit 1
     PATH="$stub_path" \
       TP_PARITY_CASE="$tmp/corpus/$id" \
       TP_PARITY_ASSETS="$tmp/assets" \

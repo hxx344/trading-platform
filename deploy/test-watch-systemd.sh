@@ -236,6 +236,11 @@ fails 'SHA-256 与校验清单不一致' bash "$release/install-watch.sh"
 [[ -z $(find /opt/main-watch/sources -mindepth 1 -maxdepth 1) ]]
 ci_sign_release "$release" v99.1.1 install-watch.sh
 fails '没有副服务器巡检文件' bash "$release/install-watch.sh"
+fails '测试模式不能以 root 运行' env TP_TEST_MODE=1 \
+  MAIN_WATCH_ROOT="$fixture/test-mode/root" MAIN_WATCH_ETC="$fixture/test-mode/etc" \
+  MAIN_WATCH_SYSTEMD_DIR="$fixture/test-mode/systemd" MAIN_WATCH_BIN="$fixture/test-mode/main-watch" \
+  bash "$release/install-watch.sh" --version v99.1.1
+[[ ! -e "$fixture/test-mode" ]]
 unset MAIN_WATCH_RELEASE_BASE
 cmp -s "$program" /opt/main-watch/main_watch.py
 

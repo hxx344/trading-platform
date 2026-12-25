@@ -472,6 +472,8 @@ test('在线更新助手：共享离线清单语料矩阵与其余四入口验�
   }
   assert.ok(corpus.some(c => c.id === 'sig_oversize_over_72' && (c.sig?.length ?? 0) > RELEASE_SIGNATURE_MAX_BYTES));
   assert.ok(corpus.some(c => c.id === 'sig_trailing_byte_within_72' && (c.sig?.length ?? 0) <= RELEASE_SIGNATURE_MAX_BYTES));
+  assert.ok(corpus.some(c => c.id === 'nul_in_header' && c.sums.includes(0)));
+  assert.ok(corpus.some(c => c.id === 'malformed_row_crlf' && c.sums.includes(13)));
 
   for (const item of corpus) {
     const expected = item.expect['update-helper'];
@@ -551,6 +553,7 @@ test('在线更新助手：共享离线清单语料矩阵与其余四入口验�
   const digest = 'a'.repeat(64);
   assert.equal(checksumOf(`# hxx344/trading-platform v1.0.0 ${'0'.repeat(40)}\n${digest} *install.sh`, 'install.sh'), digest);
   assert.throws(() => checksumOf(`# header\0hidden\n${digest}  install.sh\n`, 'install.sh'), /非法字符/);
+  assert.throws(() => checksumOf(`# header\n${digest}  install.sh\r\n`, 'install.sh'), /格式无效/);
   assert.throws(() => checksumOf(`# header\n${digest}  install.sh\n\n`, 'install.sh'), /格式无效/);
   assert.throws(() => checksumOf(`# header\n${digest}  install.sh\n${'b'.repeat(64)} *install.sh\n`, 'install.sh'), /重复/);
 });

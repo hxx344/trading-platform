@@ -10,8 +10,8 @@ import type { EntropyExecStream } from './entropy-exec.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
 import { cancelByCloidAction, hip3Asset, iocOrderAction, signL1Action } from './hyperliquid.ts';
 import type { LighterPrivateStream } from './lighter-private.ts';
-import type { LighterKey, EntropyKey } from './livekeys.ts';
-import type { LighterSigner } from './lighter-signer.ts';
+import { lighterKeyAccountIndices, type LighterKey, type EntropyKey } from './livekeys.ts';
+import type { LighterSignedTx, LighterSigner } from './lighter-signer.ts';
 import type { MarketSpec } from './model.ts';
 
 export interface VenueOrder {
@@ -23,6 +23,8 @@ export interface VenueOrder {
   /** 数量与限价，已按该市场的精度取整。买单的限价是愿意付的最高价，卖单是最低价。 */ qty: number; limit: number;
   reduceOnly: boolean;
   /** 自编号：本进程内单调递增的正整数（小于 2^48），两个场所都用它查单。 */ clientId: number;
+  /** 可选指定 Lighter 分片子账户编号（减仓/撤单/原号对账时定向路由至绑定分片）。 */
+  accountIndex?: number;
 }
 export interface BatchVenueOrder extends VenueOrder {
   /** 同交易所批量下单时显式指定该笔子单所属 Hyperliquid 子盘，缺省沿用 trader 默认盘。 */
@@ -765,35 +767,386 @@ export const lighterFinal = (status: unknown): status is string => typeof status
 export const isLighterClientRejectCode = (code: number): boolean =>
   Number.isInteger(code) && ((code >= 20_000 && code < 29_000) || code === 400 || code === 422 || code === 429);
 
-export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signer, privateStream = null, wsWaitMs = LIGHTER_WS_WAIT_MS, wsSendTx = false, pause = ms => new Promise<void>(resolve => { setTimeout(resolve, ms); }) }:
-  { venue: 'lighter' | 'rh'; key: LighterKey; fetchImpl: FetchLike; now: () => number; monoNow?: () => number; signer: () => Promise<LighterSigner>; privateStream?: LighterPrivateStream | null; wsWaitMs?: number; wsSendTx?: boolean; pause?: (ms: number) => Promise<void> }): VenueTrader {
+/** Lighter standard 免费零费率档位单子账户每分钟 sendTx 上限（4 子号合计 160 tx/min）。 */
+export const LIGHTER_STANDARD_TX_PER_MIN = 40;
+export const LIGHTER_RATE_WINDOW_MS = 60_000;
+export const LIGHTER_POST_ONLY_EXPIRY_MS = 24 * 3_600_000;
+const MAX_BOUND_ORDERS = 16_384;
+const MAX_CACHED_OIDS = 4_096;
+
+export interface LighterCancelOrderInput {
+  marketIndex: number;
+  orderIndex: number;
+  nonce: number;
+}
+export interface LighterOrderSigner extends LighterSigner {
+  signCancelOrder?(cancel: LighterCancelOrderInput): LighterSignedTx;
+}
+export interface LighterShardStats {
+  shardSlot: number;
+  accountIndex: number;
+  limitPerMin: number | null;
+  usedInWindow: number;
+  availableInWindow: number | null;
+  inFlight: number;
+  dispatched: number;
+  rateLimited: number;
+}
+export interface LighterShardedTrader extends VenueTrader {
+  readonly accountIndices: readonly number[];
+  boundAccountOf(clientId: number): number | null;
+  shardStats(): LighterShardStats[];
+  placePostOnly(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
+  placeAlo(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
+  cancelByCloid(order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend' | 'accountIndex'>, signalFor: () => AbortSignal): Promise<CancelOutcome>;
+  queryOrderStatus(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderStatusInspect>;
+}
+export interface LighterTraderOptions {
+  venue: 'lighter' | 'rh';
+  key: LighterKey;
+  fetchImpl: FetchLike;
+  now: () => number;
+  monoNow?: () => number;
+  signer?: () => Promise<LighterOrderSigner>;
+  signerForAccount?: (accountIndex: number) => Promise<LighterOrderSigner>;
+  privateStream?: LighterPrivateStream | null;
+  privateStreamForAccount?: (accountIndex: number) => LighterPrivateStream | null;
+  wsWaitMs?: number;
+  wsSendTx?: boolean;
+  /** 单分片每分钟 sendTx 令牌上限；配置了 accountIndices 分片或使用 createShardedLighterTrader 时默认 40（4 子号 = 160 tx/min），传 null 关闭本地限频。 */
+  txPerMinutePerShard?: number | null;
+  /** 被动 Post-Only 限价挂单有效期（毫秒，默认 24h）。 */
+  postOnlyExpiryMs?: number;
+  /** 发单前同步落盘 clientId -> accountIndex 绑定（抛错即中止发单，L095/L212）。 */
+  onBindOrderAccount?: (clientId: number, accountIndex: number) => void;
+  /** 读取已落盘的 clientId -> accountIndex 绑定（进程重启恢复后查撤路由回原分片，L039/L212）。 */
+  resolveOrderAccount?: (clientId: number) => number | null | undefined;
+  pause?: (ms: number) => Promise<void>;
+}
+
+class LighterRateBucket {
+  private readonly limit: number | null;
+  private readonly stamps: number[] = [];
+  private throttledCount = 0;
+
+  constructor(limitPerMin: number | null) {
+    this.limit = limitPerMin !== null && Number.isFinite(limitPerMin) && limitPerMin > 0
+      ? Math.floor(limitPerMin)
+      : null;
+  }
+
+  private prune(nowMono: number): void {
+    while (this.stamps.length > 0) {
+      const head = this.stamps[0]!;
+      if (nowMono < head) {
+        this.stamps[0] = nowMono;
+        break;
+      }
+      if (nowMono - head >= LIGHTER_RATE_WINDOW_MS) this.stamps.shift();
+      else break;
+    }
+  }
+
+  limitPerMin(): number | null {
+    return this.limit;
+  }
+
+  used(nowMono: number): number {
+    this.prune(nowMono);
+    return this.stamps.length;
+  }
+
+  available(nowMono: number): number | null {
+    if (this.limit === null) return null;
+    this.prune(nowMono);
+    return Math.max(0, this.limit - this.stamps.length);
+  }
+
+  canAcquire(nowMono: number): boolean {
+    if (this.limit === null) return true;
+    this.prune(nowMono);
+    return this.stamps.length < this.limit;
+  }
+
+  noteRateLimited(): void {
+    this.throttledCount++;
+  }
+
+  rateLimited(): number {
+    return this.throttledCount;
+  }
+
+  tryAcquire(nowMono: number): (() => void) | null {
+    if (!this.canAcquire(nowMono)) {
+      this.throttledCount++;
+      return null;
+    }
+    const stamp = nowMono;
+    this.stamps.push(stamp);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const idx = this.stamps.lastIndexOf(stamp);
+      if (idx >= 0) this.stamps.splice(idx, 1);
+    };
+  }
+}
+
+export function createShardedLighterTrader(options: LighterTraderOptions): LighterShardedTrader {
+  return createLighterTrader({
+    ...options,
+    txPerMinutePerShard: options.txPerMinutePerShard === undefined ? LIGHTER_STANDARD_TX_PER_MIN : options.txPerMinutePerShard,
+  });
+}
+
+export function createLighterTrader({
+  venue,
+  key,
+  fetchImpl,
+  now,
+  monoNow,
+  signer,
+  signerForAccount,
+  privateStream = null,
+  privateStreamForAccount,
+  wsWaitMs = LIGHTER_WS_WAIT_MS,
+  wsSendTx = false,
+  txPerMinutePerShard,
+  postOnlyExpiryMs = LIGHTER_POST_ONLY_EXPIRY_MS,
+  onBindOrderAccount,
+  resolveOrderAccount,
+  pause = ms => new Promise<void>(resolve => { setTimeout(resolve, ms); }),
+}: LighterTraderOptions): LighterShardedTrader {
+  if (!signer && !signerForAccount) throw new Error('Lighter 下单连接器需要提供 signer 或 signerForAccount');
+  // 单一 signer 只按凭据主账户编号签名：未注入按分片签名的 signerForAccount 时只启用主分片，绝不让主账户签名器替其他子账户签单（防串号）。
+  const accountIndices = signerForAccount ? lighterKeyAccountIndices(key) : [key.accountIndex];
+  if (accountIndices.length === 0) throw new Error('Lighter 凭据缺少有效子账户');
+  const effectiveLimit = txPerMinutePerShard !== undefined
+    ? txPerMinutePerShard
+    : accountIndices.length > 1
+      ? LIGHTER_STANDARD_TX_PER_MIN
+      : null;
   const rest = LIGHTER_ENDPOINTS[venue].rest;
   const mono = () => (monoNow ? monoNow() : (now !== Date.now ? now() : performance.now()));
-  let nonce: number | null = null, queue: Promise<unknown> = Promise.resolve();
-  let auth: { token: string; monoAt: number } | null = null;
-  /** 同一个 API 密钥的交易按 nonce 排队，一次只发一笔。 */
-  const serial = <T>(job: () => Promise<T>): Promise<T> => { const next = queue.then(job, job); queue = next.catch(() => undefined); return next; };
-  async function nextNonce(signal: AbortSignal): Promise<number> {
-    if (nonce !== null) return nonce;
-    const { status, body } = await call(fetchImpl, `${rest}/nextNonce?account_index=${key.accountIndex}&api_key_index=${key.apiKeyIndex}`, { headers: { accept: 'application/json' }, signal });
-    const value = status === 200 && isRecord(body) && body.code === 200 ? body.nonce : null;
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('读不到下一个 nonce');
-    return nonce = value;
+  const boundAccounts = new Map<number, number>();
+
+  interface ShardRuntime {
+    readonly slot: number;
+    readonly accountIndex: number;
+    readonly bucket: LighterRateBucket;
+    readonly stream: LighterPrivateStream | null;
+    readonly oidByClientId: Map<number, number>;
+    nonce: number | null;
+    inFlight: number;
+    dispatched: number;
+    auth: { token: string; monoAt: number } | null;
+    serial<T>(job: () => Promise<T>): Promise<T>;
+    getSigner(): Promise<LighterOrderSigner>;
+    nextNonce(signal: AbortSignal): Promise<number>;
+    token(): Promise<string>;
+    rememberOid(clientId: number, oid: number | null): void;
   }
-  async function token(): Promise<string> {
-    const m = mono();
-    if (auth) {
-      const elapsed = m - auth.monoAt;
-      if (elapsed >= 0 && elapsed < AUTH_RENEW_MS) return auth.token;
+
+  const shards: ShardRuntime[] = accountIndices.map((accountIndex, slot) => {
+    let queue: Promise<unknown> = Promise.resolve();
+    const oidByClientId = new Map<number, number>();
+    const stream = privateStreamForAccount
+      ? privateStreamForAccount(accountIndex)
+      : (slot === 0 ? privateStream : null);
+    const shard: ShardRuntime = {
+      slot,
+      accountIndex,
+      bucket: new LighterRateBucket(effectiveLimit),
+      stream,
+      oidByClientId,
+      nonce: null,
+      inFlight: 0,
+      dispatched: 0,
+      auth: null,
+      serial<T>(job: () => Promise<T>): Promise<T> {
+        shard.inFlight++;
+        const run = async () => {
+          try { return await job(); }
+          finally { shard.inFlight = Math.max(0, shard.inFlight - 1); }
+        };
+        const next = queue.then(run, run);
+        queue = next.catch(() => undefined);
+        return next;
+      },
+      getSigner(): Promise<LighterOrderSigner> {
+        if (signerForAccount) return signerForAccount(accountIndex);
+        return signer!();
+      },
+      async nextNonce(signal: AbortSignal): Promise<number> {
+        if (shard.nonce !== null) return shard.nonce;
+        const { status, body } = await call(fetchImpl, `${rest}/nextNonce?account_index=${accountIndex}&api_key_index=${key.apiKeyIndex}`, { headers: { accept: 'application/json' }, signal });
+        const value = status === 200 && isRecord(body) && body.code === 200 ? body.nonce : null;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('读不到下一个 nonce');
+        return shard.nonce = value;
+      },
+      async token(): Promise<string> {
+        const m = mono();
+        if (shard.auth) {
+          const elapsed = m - shard.auth.monoAt;
+          if (elapsed >= 0 && elapsed < AUTH_RENEW_MS) return shard.auth.token;
+        }
+        const value = (await shard.getSigner()).createAuthToken(Math.floor(now() / 1000) + AUTH_TTL_SEC);
+        shard.auth = { token: value, monoAt: mono() };
+        return value;
+      },
+      rememberOid(clientId: number, oid: number | null): void {
+        if (oid === null || !Number.isSafeInteger(oid) || oid < 0) return;
+        if (oidByClientId.has(clientId)) oidByClientId.delete(clientId);
+        oidByClientId.set(clientId, oid);
+        while (oidByClientId.size > MAX_CACHED_OIDS) {
+          const oldest = oidByClientId.keys().next().value;
+          if (oldest === undefined) break;
+          oidByClientId.delete(oldest);
+        }
+      },
+    };
+    return shard;
+  });
+
+  const shardByAccount = new Map<number, ShardRuntime>(shards.map(s => [s.accountIndex, s]));
+  let rrCursor = 0;
+
+  function recordBinding(clientId: number, accountIndex: number, invokeCallback: boolean): void {
+    const existing = boundAccounts.get(clientId) ?? resolveOrderAccount?.(clientId) ?? null;
+    if (existing !== null && existing !== accountIndex) {
+      throw new Error('同一自编号已绑定另一 Lighter 子账户分片，禁止串号发单');
     }
-    const value = (await signer()).createAuthToken(Math.floor(now() / 1000) + AUTH_TTL_SEC);
-    auth = { token: value, monoAt: mono() };
-    return value;
+    if (invokeCallback) onBindOrderAccount?.(clientId, accountIndex);
+    if (boundAccounts.has(clientId)) boundAccounts.delete(clientId);
+    boundAccounts.set(clientId, accountIndex);
+    while (boundAccounts.size > MAX_BOUND_ORDERS) {
+      const oldest = boundAccounts.keys().next().value;
+      if (oldest === undefined) break;
+      boundAccounts.delete(oldest);
+    }
   }
-  /** 按自编号查单：先核身份与查重，区分 done / absent（查无此单）/ unknown（非终态、身份冲突或重号）；没读成抛错。 */
-  async function lookup(order: VenueOrder, signal: AbortSignal): Promise<ResolveOutcome> {
-    const { status, body } = await call(fetchImpl, `${rest}/accountOrders?account_index=${key.accountIndex}&client_order_indexes=${order.clientId}`, { headers: { accept: 'application/json', authorization: await token() }, signal });
-    if (status === 401 || status === 403) { auth = null; throw new Error(`查单鉴权失败（HTTP ${status}）`); }
+
+  function boundAccountOf(clientId: number): number | null {
+    const mem = boundAccounts.get(clientId);
+    if (mem !== undefined) return mem;
+    const ext = resolveOrderAccount?.(clientId);
+    if (ext !== null && ext !== undefined) return ext;
+    return shards.length === 1 ? shards[0]!.accountIndex : null;
+  }
+
+  function resolveBoundShard(clientId: number, explicitAccountIndex?: number):
+    | { kind: 'ok'; shard: ShardRuntime }
+    | { kind: 'conflict'; reason: string }
+    | { kind: 'unbound'; reason: string } {
+    const bound = boundAccounts.get(clientId) ?? resolveOrderAccount?.(clientId) ?? null;
+    if (explicitAccountIndex !== undefined) {
+      if (bound !== null && bound !== explicitAccountIndex) {
+        return { kind: 'conflict', reason: '请求的 Lighter 子账户分片与原委托绑定分片冲突' };
+      }
+      const shard = shardByAccount.get(explicitAccountIndex);
+      if (!shard) return { kind: 'conflict', reason: '请求的 Lighter 子账户分片不在当前配置中' };
+      return { kind: 'ok', shard };
+    }
+    if (bound !== null) {
+      const shard = shardByAccount.get(bound);
+      if (!shard) return { kind: 'conflict', reason: '原委托绑定的 Lighter 子账户分片已不在当前配置中' };
+      return { kind: 'ok', shard };
+    }
+    if (shards.length === 1) return { kind: 'ok', shard: shards[0]! };
+    return { kind: 'unbound', reason: '多分片模式下未找到原委托绑定的 Lighter 子账户分片' };
+  }
+
+  function acquireShardForPlace(order: VenueOrder):
+    | { kind: 'acquired'; shard: ShardRuntime; releaseToken: () => void; newlyBound: boolean }
+    | { kind: 'error'; error: Error; rateLimited?: boolean } {
+    if (!Number.isSafeInteger(order.clientId) || order.clientId <= 0) {
+      return { kind: 'error', error: new Error('委托自编号无效') };
+    }
+    const existingBound = boundAccounts.get(order.clientId) ?? resolveOrderAccount?.(order.clientId) ?? null;
+    const nowMono = mono();
+    if (order.accountIndex !== undefined) {
+      if (existingBound !== null && existingBound !== order.accountIndex) {
+        return { kind: 'error', error: new Error('委托指定的子账户与已绑定的原子账户冲突') };
+      }
+      const shard = shardByAccount.get(order.accountIndex);
+      if (!shard) return { kind: 'error', error: new Error('指定的 Lighter 子账户不在已配置分片内') };
+      const release = shard.bucket.tryAcquire(nowMono);
+      if (!release) return { kind: 'error', error: new Error('指定 Lighter 子账户分片本分钟发单限额已满'), rateLimited: true };
+      try {
+        recordBinding(order.clientId, shard.accountIndex, existingBound === null);
+      } catch (error) {
+        release();
+        return { kind: 'error', error: error instanceof Error ? error : new Error(String(error)) };
+      }
+      return { kind: 'acquired', shard, releaseToken: release, newlyBound: existingBound === null };
+    }
+    if (existingBound !== null) {
+      const shard = shardByAccount.get(existingBound);
+      if (!shard) return { kind: 'error', error: new Error('委托已绑定的 Lighter 子账户不在已配置分片内') };
+      const release = shard.bucket.tryAcquire(nowMono);
+      if (!release) return { kind: 'error', error: new Error('绑定 Lighter 子账户分片本分钟发单限额已满'), rateLimited: true };
+      return { kind: 'acquired', shard, releaseToken: release, newlyBound: false };
+    }
+    let chosen: ShardRuntime | null = null;
+    // 第一轮优先挑令牌充足且当前 serial 队列空闲的分片，彻底消除跨分片 Nonce 串行排队阻塞。
+    for (let offset = 0; offset < shards.length; offset++) {
+      const candidate = shards[(rrCursor + offset) % shards.length]!;
+      if (candidate.inFlight === 0 && candidate.bucket.canAcquire(nowMono)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (!chosen) {
+      let minInFlight = Infinity;
+      for (let offset = 0; offset < shards.length; offset++) {
+        const candidate = shards[(rrCursor + offset) % shards.length]!;
+        if (candidate.bucket.canAcquire(nowMono) && candidate.inFlight < minInFlight) {
+          chosen = candidate;
+          minInFlight = candidate.inFlight;
+        }
+      }
+    }
+    if (!chosen) {
+      for (const s of shards) s.bucket.noteRateLimited();
+      return { kind: 'error', error: new Error('所有 Lighter 子账户分片本分钟发单配额已满'), rateLimited: true };
+    }
+    const release = chosen.bucket.tryAcquire(nowMono);
+    if (!release) return { kind: 'error', error: new Error('所有 Lighter 子账户分片本分钟发单配额已满'), rateLimited: true };
+    try {
+      recordBinding(order.clientId, chosen.accountIndex, true);
+    } catch (error) {
+      release();
+      return { kind: 'error', error: error instanceof Error ? error : new Error(String(error)) };
+    }
+    // 只有绑定落盘成功才推进轮转游标，落盘失败的尝试不占用轮转位次。
+    rrCursor = (chosen.slot + 1) % shards.length;
+    return { kind: 'acquired', shard: chosen, releaseToken: release, newlyBound: true };
+  }
+
+  type RawShardLookup =
+    | { kind: 'absent'; reason: string }
+    | { kind: 'conflict'; reason: string }
+    | {
+        kind: 'found';
+        status: string;
+        working: boolean;
+        terminalCanceled: boolean;
+        filledQty: number;
+        origQty: number | null;
+        avgPrice: number | null;
+        oid: number | null;
+        placeChainAt: number | null;
+        statusChainAt: number | null;
+      };
+
+  async function lookupRawOnShard(shard: ShardRuntime, order: Pick<VenueOrder, 'market' | 'side' | 'qty' | 'clientId' | 'verifyIdentity'>, signal: AbortSignal): Promise<RawShardLookup> {
+    const { status, body } = await call(
+      fetchImpl,
+      `${rest}/accountOrders?account_index=${shard.accountIndex}&client_order_indexes=${order.clientId}`,
+      { headers: { accept: 'application/json', authorization: await shard.token() }, signal },
+    );
+    if (status === 401 || status === 403) { shard.auth = null; throw new Error(`查单鉴权失败（HTTP ${status}）`); }
     if (status !== 200 || !isRecord(body) || body.code !== 200 || !Array.isArray(body.orders)) throw new Error(`查单应答读不懂（HTTP ${status}）`);
     const matches: Record<string, unknown>[] = [];
     for (const item of body.orders as unknown[]) {
@@ -802,25 +1155,63 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
       if (cid === null || !Number.isSafeInteger(cid)) throw new Error('查单应答包含缺少自编号的订单记录');
       if (cid === order.clientId) matches.push(item);
     }
-    if (matches.length === 0) return absent('交易所查无此单');
-    if (matches.length > 1) return unknown('查单应答存在多笔同自编号订单', { conflict: true });
+    if (matches.length === 0) return { kind: 'absent', reason: '交易所查无此单' };
+    if (matches.length > 1) return { kind: 'conflict', reason: '查单应答存在多笔同自编号订单' };
     const found = matches[0]!;
-    if (order.verifyIdentity && (numberOf(found.market_index) !== order.market.id || numberOf(found.owner_account_index) !== key.accountIndex
-      || found.is_ask !== (order.side === 'sell') || numberOf(found.initial_base_amount) !== order.qty)) {
-      return unknown('查单应答与原账户、市场或委托不符', { conflict: true });
+    const ownerAcc = found.owner_account_index === undefined ? shard.accountIndex : numberOf(found.owner_account_index);
+    if (ownerAcc !== shard.accountIndex) {
+      return { kind: 'conflict', reason: '查单应答所属子账户与绑定分片不符' };
     }
-    if (!lighterFinal(found.status)) {
-      if (found.status === 'open' || found.status === 'pending' || found.status === 'in-progress') {
+    if (order.verifyIdentity && (numberOf(found.market_index) !== order.market.id
+      || found.is_ask !== (order.side === 'sell') || numberOf(found.initial_base_amount) !== order.qty)) {
+      return { kind: 'conflict', reason: '查单应答与原账户、市场或委托不符' };
+    }
+    const statusText = typeof found.status === 'string' ? found.status : '';
+    const terminalDone = lighterFinal(statusText) || statusText === 'rejected';
+    const terminalCanceled = statusText.startsWith('canceled');
+    const working = !terminalDone;
+    const filled = numberOf(found.filled_base_amount);
+    const quote = numberOf(found.filled_quote_amount);
+    const origQty = numberOf(found.initial_base_amount);
+    if (!working && (filled === null || filled < 0)) throw new Error('查单应答缺少成交数量');
+    const filledQty = filled !== null && filled >= 0 ? filled : 0;
+    if (origQty !== null && (origQty < 0 || filledQty > origQty + 1e-9)) throw new Error('查单应答成交数量越界');
+    const avgPrice = filledQty > 0 && quote !== null && quote > 0 ? quote / filledQty : null;
+    const rawOid = numberOf(found.order_index ?? found.order_id);
+    const oid = rawOid !== null && Number.isSafeInteger(rawOid) && rawOid >= 0 ? rawOid : null;
+    shard.rememberOid(order.clientId, oid);
+    const rawPlaceAt = numberOf(found.created_at ?? found.timestamp);
+    const rawStatusAt = numberOf(found.updated_at ?? found.timestamp);
+    return {
+      kind: 'found',
+      status: statusText,
+      working,
+      terminalCanceled,
+      filledQty,
+      origQty,
+      avgPrice,
+      oid,
+      placeChainAt: rawPlaceAt !== null && rawPlaceAt > 0 ? rawPlaceAt : null,
+      statusChainAt: rawStatusAt !== null && rawStatusAt > 0 ? rawStatusAt : null,
+    };
+  }
+
+  /** 按自编号在绑定分片查单：先核身份与查重，区分 done / absent（查无此单）/ unknown（非终态、身份冲突或重号）；没读成抛错。 */
+  async function lookup(shard: ShardRuntime, order: VenueOrder, signal: AbortSignal): Promise<ResolveOutcome> {
+    const res = await lookupRawOnShard(shard, order, signal);
+    if (res.kind === 'absent') return absent(res.reason);
+    if (res.kind === 'conflict') return unknown(res.reason, { conflict: true });
+    if (res.working) {
+      if (res.status === 'open' || res.status === 'pending' || res.status === 'in-progress') {
         return unknown('这笔单还挂着', { active: true });
       }
       return unknown('交易所尚未确认订单终态', { active: true });
     }
-    const filled = numberOf(found.filled_base_amount), quote = numberOf(found.filled_quote_amount);
-    if (filled === null || filled < 0) throw new Error('查单应答缺少成交数量');
-    return done(filled, filled > 0 && quote !== null && quote > 0 ? quote / filled : null, found.status === 'filled' ? '已成交' : `交易所撤销：${scrub(found.status)}`);
+    return done(res.filledQty, res.avgPrice, res.status === 'filled' ? '已成交' : `交易所撤销：${scrub(res.status)}`);
   }
+
   /** 查几次：有最终结果或重号/身份冲突立即返回；曾观测到 active 反证时不被后续 absent 或临时错覆盖（L039/L093/L212）。 */
-  async function poll(order: VenueOrder, signalFor: () => AbortSignal, tries: number, initialPauseMs = 0): Promise<ResolveOutcome> {
+  async function poll(shard: ShardRuntime, order: VenueOrder, signalFor: () => AbortSignal, tries: number, initialPauseMs = 0): Promise<ResolveOutcome> {
     let last: ResolveOutcome = unknown('还没有查');
     let sawActive: ResolveOutcome | null = null;
     for (let attempt = 0; attempt < tries; attempt++) {
@@ -832,7 +1223,7 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
         if (sig.aborted) break;
       }
       try {
-        const outcome = await lookup(order, sig);
+        const outcome = await lookup(shard, order, sig);
         if (outcome.kind === 'done') return { ...outcome, confirmAt: now(), confirmSource: 'rest' };
         if (outcome.kind === 'unknown' && outcome.conflict) return outcome;
         if (outcome.kind === 'unknown' && outcome.active) sawActive = outcome;
@@ -841,192 +1232,620 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
     }
     return sawActive ?? last;
   }
-  return {
-    warm: signalFor => serial(async () => {
-      try { await signer(); } catch { /* 预热不报错 */ }
-      try { await token(); } catch { /* 预热不报错 */ }
-      try { await nextNonce(signalFor()); } catch { /* 预热不报错 */ }
-    }),
-    place: async (order, signalFor) => {
-      const t0 = monoNow ? monoNow() : 0;
-      type SerialSubmission =
-        | { settled: OrderOutcome }
-        | {
-            waiter: ReturnType<LighterPrivateStream['prepareWait']> | null;
-            ackAt: number;
-            prepMs: number;
-            httpMs: number;
-            submitTransport: OrderSubmitTransport;
-            includeTransport: boolean;
-            wsStartedSubscribed: boolean;
-          };
-      // serial() 仅串行化 nextNonce -> 签名 -> sendTx -> 更新 nonce，确认等待移出队列消除队头阻塞（L084）。
-      const submitted = await serial<SerialSubmission>(async () => {
-        const includeTransport = Boolean(monoNow || wsSendTx);
-        const sizeDecimals = order.market.sizeDecimals, priceDecimals = order.market.priceDecimals;
-        if (
-          sizeDecimals === null || sizeDecimals === undefined || !Number.isInteger(sizeDecimals) || sizeDecimals < 0 || sizeDecimals > 12
-          || priceDecimals === null || priceDecimals === undefined || !Number.isInteger(priceDecimals) || priceDecimals < 0 || priceDecimals > 12
-        ) {
-          return { settled: notSent(new Error('市场缺少有效数量或价格精度'), t0, monoNow) };
-        }
-        const rawBaseAmount = order.qty * 10 ** sizeDecimals;
-        const rawPrice = order.limit * 10 ** priceDecimals;
-        const baseAmount = Math.round(rawBaseAmount);
-        const price = Math.round(rawPrice);
-        if (
-          !Number.isSafeInteger(baseAmount) || baseAmount <= 0 || Math.abs(baseAmount - rawBaseAmount) > 1e-4
-          || !Number.isSafeInteger(price) || price <= 0 || Math.abs(price - rawPrice) > 1e-4
-        ) {
-          return { settled: notSent(new Error('委托数量或限价偏离市场步长精度'), t0, monoNow) };
-        }
-        let used: number;
-        let signedTxType: number, signedTxInfo: string;
-        try {
-          used = await nextNonce(signalFor());
-          const signed = (await signer()).signCreateOrder({
-            marketIndex: order.market.id, clientOrderIndex: order.clientId, baseAmount, price,
-            isAsk: order.side === 'sell', orderType: 1, timeInForce: 0, reduceOnly: order.reduceOnly, triggerPrice: 0, orderExpiry: 0, nonce: used,
-          });
-          signedTxType = signed.txType;
-          signedTxInfo = signed.txInfo;
-        } catch (error) {
-          nonce = null;
-          return { settled: notSent(error, t0, monoNow) };
-        }
-        const waiter = privateStream?.prepareWait(order.clientId) ?? null;
-        const cancelUnsent = (error: unknown): SerialSubmission => {
+
+  function validateOrderUnits(order: VenueOrder): { ok: true; baseAmount: number; price: number } | { ok: false; error: Error } {
+    const sizeDecimals = order.market.sizeDecimals, priceDecimals = order.market.priceDecimals;
+    if (
+      sizeDecimals === null || sizeDecimals === undefined || !Number.isInteger(sizeDecimals) || sizeDecimals < 0 || sizeDecimals > 12
+      || priceDecimals === null || priceDecimals === undefined || !Number.isInteger(priceDecimals) || priceDecimals < 0 || priceDecimals > 12
+    ) {
+      return { ok: false, error: new Error('市场缺少有效数量或价格精度') };
+    }
+    const rawBaseAmount = order.qty * 10 ** sizeDecimals;
+    const rawPrice = order.limit * 10 ** priceDecimals;
+    const baseAmount = Math.round(rawBaseAmount);
+    const price = Math.round(rawPrice);
+    if (
+      !Number.isSafeInteger(baseAmount) || baseAmount <= 0 || Math.abs(baseAmount - rawBaseAmount) > 1e-4
+      || !Number.isSafeInteger(price) || price <= 0 || Math.abs(price - rawPrice) > 1e-4
+    ) {
+      return { ok: false, error: new Error('委托数量或限价偏离市场步长精度') };
+    }
+    return { ok: true, baseAmount, price };
+  }
+
+  async function submitSignedTxOnShard(
+    shard: ShardRuntime,
+    t0: number,
+    signWithNonce: (s: LighterOrderSigner, usedNonce: number) => LighterSignedTx,
+    signalFor: () => AbortSignal,
+    beforeSend: (() => void) | undefined,
+    prepareWaiter?: (stream: LighterPrivateStream) => { cancel(): void },
+  ): Promise<
+    | { kind: 'notSent'; error: unknown; prepMs: number; totalMs: number }
+    | { kind: 'rejected'; code: number; message: string; sendAt: number; ackAt: number; prepMs: number; httpMs: number; totalMs: number; submitTransport: OrderSubmitTransport; includeTransport: boolean }
+    | { kind: 'unknown'; reason: string; sendAt: number; prepMs: number; totalMs: number; submitTransport: OrderSubmitTransport; includeTransport: boolean }
+    | { kind: 'accepted'; waiter: { cancel(): void } | null; sendAt: number; ackAt: number; prepMs: number; httpMs: number; totalMs: number; submitTransport: OrderSubmitTransport; includeTransport: boolean; wsStartedSubscribed: boolean }
+  > {
+    return shard.serial(async () => {
+      const includeTransport = Boolean(monoNow || wsSendTx);
+      const stream = shard.stream;
+      let used: number;
+      let signedTxType: number, signedTxInfo: string;
+      try {
+        used = await shard.nextNonce(signalFor());
+        const signed = signWithNonce(await shard.getSigner(), used);
+        signedTxType = signed.txType;
+        signedTxInfo = signed.txInfo;
+      } catch (error) {
+        shard.nonce = null;
+        const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+        return { kind: 'notSent', error, prepMs: totalMs, totalMs };
+      }
+      const waiter = stream && prepareWaiter ? prepareWaiter(stream) : null;
+      let tSendStart: number | null = null;
+      let sendWallAt: number | null = null;
+      let sendStart = t0;
+      let prepMs = 0;
+      let accepted = false, submitTransport: OrderSubmitTransport = 'http', ackHttpEnd = t0;
+      if (wsSendTx && stream && stream.canSendTx()) {
+        let signal: AbortSignal;
+        try { signal = signalFor(); } catch (error) {
           waiter?.cancel();
-          nonce = null;
-          return { settled: notSent(error, t0, monoNow) };
-        };
-        let tSendStart: number | null = null;
-        let sendStart = t0;
-        let prepMs = 0;
-        let accepted = false, submitTransport: OrderSubmitTransport = 'http', ackHttpEnd = t0;
-        let rejectedResult: OrderOutcome | null = null, unknownResult: OrderOutcome | null = null;
-        if (wsSendTx && privateStream) {
-          if (privateStream.canSendTx()) {
-            let signal: AbortSignal;
-            try { signal = signalFor(); } catch (error) { return cancelUnsent(error); }
-            const tPreWs = monoNow ? monoNow() : 0;
-            const wsRes = await privateStream.sendTx(signedTxType, signedTxInfo, signal, () => {
-              signal.throwIfAborted();
-              order.beforeSend?.();
-              signal.throwIfAborted();
-              if (monoNow) tSendStart = monoNow();
-            });
-            if (wsRes.kind === 'notSent') return cancelUnsent(wsRes.reason);
-            if (wsRes.kind !== 'unavailable') {
-              submitTransport = 'ws';
-              ackHttpEnd = monoNow ? monoNow() : 0;
-              sendStart = tSendStart ?? tPreWs;
-              prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
-              if (wsRes.kind === 'accepted') {
-                accepted = true;
-              } else if (wsRes.kind === 'rejected') {
-                waiter?.cancel();
-                nonce = null;
-                const ackAt = now();
-                rejectedResult = {
-                  ...done(0, null, `交易所拒绝（${wsRes.code}）：${scrub(wsRes.message)}`, {
-                    ackAt, confirmAt: ackAt, confirmSource: 'sync',
-                    ...(monoNow ? { prepMs, httpMs: elapsedMs(sendStart, ackHttpEnd), totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-                    submitTransport: 'ws',
-                  }),
-                  rejected: true,
-                };
-              } else {
-                waiter?.cancel();
-                nonce = null;
-                unknownResult = monoNow
-                  ? unknown(wsRes.reason, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'ws' })
-                  : unknown(wsRes.reason, { submitTransport: 'ws' });
-              }
-            }
-          }
+          shard.nonce = null;
+          const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+          return { kind: 'notSent', error, prepMs: totalMs, totalMs };
         }
-        if (rejectedResult) return { settled: rejectedResult };
-        if (unknownResult) return { settled: unknownResult };
-        if (!accepted) {
-          tSendStart = null;
-          let request: RequestInit;
-          try {
-            const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
-            const signal = signalFor();
-            request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
-            signal.throwIfAborted();
-            order.beforeSend?.();
-            signal.throwIfAborted();
-            if (monoNow) tSendStart = monoNow();
-          } catch (error) { return cancelUnsent(error); }
-          sendStart = tSendStart ?? (monoNow ? monoNow() : 0);
-          prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
-          let answer: { status: number; body: unknown };
-          try {
-            const response = call(fetchImpl, `${rest}/sendTx`, request);
-            if (wsSendTx) privateStream?.noteWsSendFallback();
-            answer = await response;
-          } catch (error) {
-            waiter?.cancel(); nonce = null;
-            if (monoNow) return { settled: unknown(`请求没有应答：${reasonOf(error)}`, { prepMs, totalMs: elapsedMs(t0, monoNow()), ...(includeTransport ? { submitTransport: 'http' } : {}) }) };
-            return { settled: unknown(`请求没有应答：${reasonOf(error)}`, includeTransport ? { submitTransport: 'http' } : undefined) };
-          }
+        const tPreWs = monoNow ? monoNow() : 0;
+        const wsRes = await stream.sendTx(signedTxType, signedTxInfo, signal, () => {
+          signal.throwIfAborted();
+          beforeSend?.();
+          signal.throwIfAborted();
+          if (monoNow) tSendStart = monoNow();
+          sendWallAt = now();
+        });
+        if (wsRes.kind === 'notSent') {
+          waiter?.cancel();
+          shard.nonce = null;
+          const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+          return { kind: 'notSent', error: wsRes.reason, prepMs: totalMs, totalMs };
+        }
+        if (wsRes.kind !== 'unavailable') {
+          submitTransport = 'ws';
           ackHttpEnd = monoNow ? monoNow() : 0;
-          const body = answer.body;
-          if (answer.status === 200 && isRecord(body) && body.code === 200) {
+          const ackAt = now();
+          const sendAt = sendWallAt ?? ackAt;
+          sendStart = tSendStart ?? tPreWs;
+          prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
+          const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
+          const totalMs = monoNow ? elapsedMs(t0, ackHttpEnd) : 0;
+          if (wsRes.kind === 'accepted') {
             accepted = true;
-          } else {
-            waiter?.cancel();
-            nonce = null;
-            // 仅白名单明确客户端拒单码且非 408/499 且未回传 tx_hash 时判定未执行，其余一律 unknown（L039/L212）。
-            const hasTxHash = isRecord(body) && typeof body.tx_hash === 'string' && body.tx_hash.trim() !== '';
-            if (
-              answer.status >= 200 && answer.status < 500
-              && answer.status !== 408 && answer.status !== 499
-              && isRecord(body) && typeof body.code === 'number' && isLighterClientRejectCode(body.code)
-              && !hasTxHash
-            ) {
-              const ackAt = now();
-              const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
-              return {
-                settled: {
-                  ...done(0, null, `交易所拒绝（${body.code}）：${scrub(typeof body.message === 'string' ? body.message : '')}`, {
-                    ackAt, confirmAt: ackAt, confirmSource: 'sync',
-                    ...(monoNow ? { prepMs, httpMs, totalMs: elapsedMs(t0, ackHttpEnd) } : {}),
-                    ...(includeTransport ? { submitTransport: 'http' } : {}),
-                  }),
-                  rejected: true,
-                },
-              };
-            }
+            shard.dispatched++;
+            shard.nonce = shard.nonce === used ? used + 1 : null;
+            return { kind: 'accepted', waiter, sendAt, ackAt, prepMs, httpMs, totalMs, submitTransport, includeTransport, wsStartedSubscribed: stream.isSubscribed() };
+          }
+          waiter?.cancel();
+          shard.nonce = null;
+          if (wsRes.kind === 'rejected') {
+            return { kind: 'rejected', code: wsRes.code, message: wsRes.message, sendAt, ackAt, prepMs, httpMs, totalMs, submitTransport, includeTransport };
+          }
+          return { kind: 'unknown', reason: wsRes.reason, sendAt, prepMs, totalMs, submitTransport, includeTransport };
+        }
+      }
+      if (!accepted) {
+        tSendStart = null;
+        sendWallAt = null;
+        let request: RequestInit;
+        try {
+          const body = new URLSearchParams({ tx_type: String(signedTxType), tx_info: signedTxInfo }).toString();
+          const signal = signalFor();
+          request = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' }, body, signal };
+          signal.throwIfAborted();
+          beforeSend?.();
+          signal.throwIfAborted();
+          if (monoNow) tSendStart = monoNow();
+          sendWallAt = now();
+        } catch (error) {
+          waiter?.cancel();
+          shard.nonce = null;
+          const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+          return { kind: 'notSent', error, prepMs: totalMs, totalMs };
+        }
+        sendStart = tSendStart ?? (monoNow ? monoNow() : 0);
+        const sendAt = sendWallAt ?? now();
+        prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
+        let answer: { status: number; body: unknown };
+        try {
+          const response = call(fetchImpl, `${rest}/sendTx`, request);
+          if (wsSendTx) stream?.noteWsSendFallback();
+          answer = await response;
+        } catch (error) {
+          waiter?.cancel();
+          shard.nonce = null;
+          const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+          return { kind: 'unknown', reason: `请求没有应答：${reasonOf(error)}`, sendAt, prepMs, totalMs, submitTransport: 'http', includeTransport };
+        }
+        ackHttpEnd = monoNow ? monoNow() : 0;
+        const ackAt = now();
+        const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
+        const totalMs = monoNow ? elapsedMs(t0, ackHttpEnd) : 0;
+        const body = answer.body;
+        if (answer.status === 200 && isRecord(body) && body.code === 200) {
+          shard.dispatched++;
+          shard.nonce = shard.nonce === used ? used + 1 : null;
+          return { kind: 'accepted', waiter, sendAt, ackAt, prepMs, httpMs, totalMs, submitTransport: 'http', includeTransport, wsStartedSubscribed: stream?.isSubscribed() === true };
+        }
+        waiter?.cancel();
+        shard.nonce = null;
+        // 仅白名单明确客户端拒单码且非 408/499 且未回传 tx_hash 时判定未执行，其余一律 unknown（L039/L212）。
+        const hasTxHash = isRecord(body) && typeof body.tx_hash === 'string' && body.tx_hash.trim() !== '';
+        if (
+          answer.status >= 200 && answer.status < 500
+          && answer.status !== 408 && answer.status !== 499
+          && isRecord(body) && typeof body.code === 'number' && isLighterClientRejectCode(body.code)
+          && !hasTxHash
+        ) {
+          return {
+            kind: 'rejected',
+            code: body.code,
+            message: typeof body.message === 'string' ? body.message : '',
+            sendAt, ackAt, prepMs, httpMs, totalMs, submitTransport: 'http', includeTransport,
+          };
+        }
+        return { kind: 'unknown', reason: `应答读不懂（HTTP ${answer.status}）`, sendAt, prepMs, totalMs, submitTransport: 'http', includeTransport };
+      }
+      waiter?.cancel();
+      const totalMs = monoNow ? elapsedMs(t0, monoNow()) : 0;
+      return { kind: 'unknown', reason: '未知发送分支', sendAt: now(), prepMs, totalMs, submitTransport, includeTransport };
+    });
+  }
+
+  async function placePostOnly(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome> {
+    const t0 = monoNow ? monoNow() : 0;
+    const unitsCheck = validateOrderUnits(order);
+    if (!unitsCheck.ok) {
+      const totalMs = monoNow ? elapsedMs(t0, monoNow()) : undefined;
+      return {
+        kind: 'rejected',
+        note: `没有发出：${reasonOf(unitsCheck.error)}`,
+        notSent: true,
+        ...(totalMs !== undefined ? { prepMs: totalMs, totalMs } : {}),
+      };
+    }
+    const acquired = acquireShardForPlace(order);
+    if (acquired.kind === 'error') {
+      const totalMs = monoNow ? elapsedMs(t0, monoNow()) : undefined;
+      return {
+        kind: 'rejected',
+        note: `没有发出：${reasonOf(acquired.error)}`,
+        notSent: true,
+        ...(acquired.rateLimited ? { rateLimited: true } : {}),
+        ...(totalMs !== undefined ? { prepMs: totalMs, totalMs } : {}),
+      };
+    }
+    const { shard, releaseToken, newlyBound } = acquired;
+    let liveWaiter: ReturnType<LighterPrivateStream['prepareLiveWait']> | null = null;
+    const expiryMs = Math.max(60_000, Math.floor(postOnlyExpiryMs));
+    const submitted = await submitSignedTxOnShard(
+      shard,
+      t0,
+      (s, used) => s.signCreateOrder({
+        marketIndex: order.market.id,
+        clientOrderIndex: order.clientId,
+        baseAmount: unitsCheck.baseAmount,
+        price: unitsCheck.price,
+        isAsk: order.side === 'sell',
+        orderType: 0,
+        timeInForce: 2,
+        reduceOnly: order.reduceOnly,
+        triggerPrice: 0,
+        orderExpiry: now() + expiryMs,
+        nonce: used,
+      }),
+      signalFor,
+      order.beforeSend,
+      s => (liveWaiter = s.prepareLiveWait(order.clientId)),
+    );
+    if (submitted.kind === 'notSent') {
+      releaseToken();
+      if (newlyBound) boundAccounts.delete(order.clientId);
+      return {
+        kind: 'rejected',
+        note: `没有发出：${reasonOf(submitted.error)}`,
+        notSent: true,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: submitted.totalMs } : {}),
+      };
+    }
+    if (submitted.kind === 'rejected') {
+      const rateLimited = submitted.code === 429 || submitted.code === 23000;
+      return {
+        kind: 'rejected',
+        note: `交易所拒绝（${submitted.code}）：${scrub(submitted.message)}`,
+        ...(rateLimited ? { rateLimited: true } : {}),
+        sendAt: submitted.sendAt,
+        ackAt: submitted.ackAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, httpMs: submitted.httpMs, totalMs: submitted.totalMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    }
+    if (submitted.kind === 'unknown') {
+      return {
+        kind: 'unknown',
+        reason: submitted.reason,
+        sendAt: submitted.sendAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: submitted.totalMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    }
+
+    const activeWaiter = liveWaiter as ReturnType<LighterPrivateStream['prepareLiveWait']> | null;
+    try {
+      const commonMeta = {
+        sendAt: submitted.sendAt,
+        ackAt: submitted.ackAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, httpMs: submitted.httpMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+      const wsLive = activeWaiter ? await activeWaiter.wait(wsWaitMs, signalFor) : null;
+      const wsIdentityOk = wsLive !== null && (!order.verifyIdentity || (
+        wsLive.marketId === order.market.id
+        && wsLive.ownerAccountIndex === shard.accountIndex
+        && wsLive.isAsk === (order.side === 'sell')
+        && wsLive.origQty === order.qty
+      ));
+      if (wsLive && wsIdentityOk) {
+        shard.rememberOid(order.clientId, wsLive.orderIndex);
+        const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
+        if (wsLive.working) {
+          return { kind: 'resting', oid: wsLive.orderIndex, note: '已挂入簿', ...commonMeta, ...totalMeta };
+        }
+        if (wsLive.filledQty > 0) {
+          return {
+            kind: 'filled',
+            filledQty: wsLive.filledQty,
+            avgPrice: wsLive.avgPrice,
+            oid: wsLive.orderIndex,
+            note: wsLive.status === 'filled' ? '已成交' : `部分成交后撤销：${scrub(wsLive.status)}`,
+            ...commonMeta,
+            ...totalMeta,
+          };
+        }
+        const aloRejected = /post[-_ ]?only/i.test(wsLive.status);
+        return {
+          kind: 'rejected',
+          aloRejected,
+          note: aloRejected ? '未挂入簿：Post-Only 触价被撤' : `未挂入簿：${scrub(wsLive.status)}`,
+          ...commonMeta,
+          ...totalMeta,
+        };
+      }
+
+      shard.stream?.noteRestFallback();
+      const wsCompletedWait = submitted.wsStartedSubscribed && shard.stream?.isSubscribed() === true;
+      const initialPauseMs = wsCompletedWait || now() - submitted.ackAt >= LIGHTER_FIRST_POLL_MS ? 0 : LIGHTER_FIRST_POLL_MS;
+      let lastReason = '尚未查询到订单状态';
+      for (let attempt = 0; attempt < LIGHTER_POLL_TRIES; attempt++) {
+        const sig = signalFor();
+        if (sig.aborted) { lastReason = '查询已中止'; break; }
+        const waitMs = attempt === 0 ? initialPauseMs : LIGHTER_POLL_MS;
+        if (waitMs > 0) {
+          await pause(waitMs);
+          if (sig.aborted) { lastReason = '查询已中止'; break; }
+        }
+        try {
+          const inspected = await lookupRawOnShard(shard, order, sig);
+          if (inspected.kind === 'conflict') {
             return {
-              settled: monoNow
-                ? unknown(`应答读不懂（HTTP ${answer.status}）`, { prepMs, totalMs: elapsedMs(t0, ackHttpEnd), submitTransport: 'http' })
-                : unknown(`应答读不懂（HTTP ${answer.status}）`, includeTransport ? { submitTransport: 'http' } : undefined),
+              kind: 'unknown',
+              reason: inspected.reason,
+              sendAt: submitted.sendAt,
+              ...(monoNow ? { prepMs: submitted.prepMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
+              ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
             };
           }
+          if (inspected.kind === 'found') {
+            const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
+            if (inspected.working) {
+              return { kind: 'resting', oid: inspected.oid, note: '已挂入簿', ...commonMeta, ...totalMeta };
+            }
+            if (inspected.filledQty > 0) {
+              return {
+                kind: 'filled',
+                filledQty: inspected.filledQty,
+                avgPrice: inspected.avgPrice,
+                oid: inspected.oid,
+                note: inspected.status === 'filled' ? '已成交' : `部分成交后撤销：${scrub(inspected.status)}`,
+                ...commonMeta,
+                ...totalMeta,
+              };
+            }
+            const aloRejected = /post[-_ ]?only/i.test(inspected.status);
+            return {
+              kind: 'rejected',
+              aloRejected,
+              note: aloRejected ? '未挂入簿：Post-Only 触价被撤' : `未挂入簿：${scrub(inspected.status)}`,
+              ...commonMeta,
+              ...totalMeta,
+            };
+          }
+          lastReason = inspected.reason;
+        } catch (error) {
+          lastReason = `查单失败：${reasonOf(error)}`;
         }
-        const httpMs = monoNow ? elapsedMs(sendStart, ackHttpEnd) : 0;
-        nonce = nonce === used ? used + 1 : null;
-        return {
-          waiter,
-          ackAt: now(),
-          prepMs,
-          httpMs,
-          submitTransport,
-          includeTransport,
-          wsStartedSubscribed: privateStream?.isSubscribed() === true,
-        };
-      });
-      if ('settled' in submitted) return submitted.settled;
-      const { waiter, ackAt, prepMs, httpMs, submitTransport, includeTransport, wsStartedSubscribed } = submitted;
+      }
+      return {
+        kind: 'unknown',
+        reason: `挂单交易已被接受，尚未确认状态（${lastReason}）`,
+        sendAt: submitted.sendAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    } finally {
+      activeWaiter?.cancel();
+    }
+  }
+
+  async function queryOrderStatus(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderStatusInspect> {
+    const target = resolveBoundShard(order.clientId, order.accountIndex);
+    if (target.kind !== 'ok') return { kind: 'unknown', reason: target.reason };
+    const { shard } = target;
+    try {
+      const inspected = await lookupRawOnShard(shard, order, signalFor());
+      if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
+      if (inspected.kind === 'conflict') return { kind: 'unknown', reason: inspected.reason };
+      if (inspected.origQty === null) return { kind: 'unknown', reason: '查单应答缺少原始委托数量' };
+      return {
+        kind: 'order',
+        status: inspected.status,
+        working: inspected.working,
+        terminalCanceled: inspected.terminalCanceled,
+        filledQty: inspected.filledQty,
+        origQty: inspected.origQty,
+        oid: inspected.oid,
+        placeChainAt: inspected.placeChainAt,
+        statusChainAt: inspected.statusChainAt,
+        note: `查单结果：${scrub(inspected.status || '未知')}`,
+      };
+    } catch (error) {
+      return { kind: 'unknown', reason: `查单失败：${reasonOf(error)}` };
+    }
+  }
+
+  async function cancelByCloid(
+    order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend' | 'accountIndex'>,
+    signalFor: () => AbortSignal,
+  ): Promise<CancelOutcome> {
+    const t0 = monoNow ? monoNow() : 0;
+    const target = resolveBoundShard(order.clientId, order.accountIndex);
+    if (target.kind !== 'ok') {
+      // 多分片下找不到原绑定分片或分片冲突时严禁盲撤其他子账户，保持 unknown 交上层核对（L039/L212）。
+      return { kind: 'unknown', reason: target.reason };
+    }
+    const { shard } = target;
+    let orderIndex = shard.oidByClientId.get(order.clientId) ?? null;
+    const liveCached = shard.stream?.getLiveOrder(order.clientId);
+    if (orderIndex === null && liveCached?.orderIndex !== null && liveCached?.orderIndex !== undefined) {
+      orderIndex = liveCached.orderIndex;
+      shard.rememberOid(order.clientId, orderIndex);
+    }
+    if (orderIndex === null) {
       try {
-        const wsEvent = waiter ? await waiter.wait(wsWaitMs, signalFor) : null;
+        const pre = await lookupRawOnShard(
+          shard,
+          { market: order.market, side: 'buy', qty: 0, clientId: order.clientId, verifyIdentity: false },
+          signalFor(),
+        );
+        if (pre.kind === 'conflict') return { kind: 'unknown', reason: pre.reason };
+        if (pre.kind === 'absent') {
+          // 撤单前查无此单不能直接认定已撤或未成交（可能仍在打包队列），必须保留 unknown 待核（L212）。
+          return { kind: 'unknown', reason: '撤单前交易所查无此单，保留待核状态' };
+        }
+        if (!pre.working) {
+          if (pre.terminalCanceled && pre.filledQty === 0) {
+            return { kind: 'canceled', note: `已处于撤销终态：${scrub(pre.status)}` };
+          }
+          return { kind: 'rejected', note: `委托已达终态（${scrub(pre.status)}，已成 ${pre.filledQty}），请按原号复核成交量` };
+        }
+        orderIndex = pre.oid;
+      } catch (error) {
+        return { kind: 'unknown', reason: `撤单前核单失败：${reasonOf(error)}` };
+      }
+    }
+    const cancelTargetIndex = orderIndex ?? order.clientId;
+    let waiter: ReturnType<LighterPrivateStream['prepareWait']> | null = null;
+    // 撤单属纯减险操作（L084）：不占开仓每分钟令牌桶配额，直接进入对应分片签名队列。
+    const submitted = await submitSignedTxOnShard(
+      shard,
+      t0,
+      (s, used) => {
+        if (typeof s.signCancelOrder !== 'function') {
+          throw new Error('当前签名器不支持 signCancelOrder');
+        }
+        return s.signCancelOrder({
+          marketIndex: order.market.id,
+          orderIndex: cancelTargetIndex,
+          nonce: used,
+        });
+      },
+      signalFor,
+      order.beforeSend,
+      s => (waiter = s.prepareWait(order.clientId)),
+    );
+    if (submitted.kind === 'notSent') {
+      return {
+        kind: 'rejected',
+        note: `撤单没有发出：${reasonOf(submitted.error)}`,
+        notSent: true,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: submitted.totalMs } : {}),
+      };
+    }
+    if (submitted.kind === 'rejected') {
+      const rateLimited = submitted.code === 429 || submitted.code === 23000;
+      return {
+        kind: 'rejected',
+        note: `撤单被拒绝（${submitted.code}）：${scrub(submitted.message)}`,
+        ...(rateLimited ? { rateLimited: true } : {}),
+        sendAt: submitted.sendAt,
+        ackAt: submitted.ackAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, httpMs: submitted.httpMs, totalMs: submitted.totalMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    }
+    if (submitted.kind === 'unknown') {
+      return {
+        kind: 'unknown',
+        reason: submitted.reason,
+        sendAt: submitted.sendAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: submitted.totalMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    }
+
+    const activeWaiter = waiter as ReturnType<LighterPrivateStream['prepareWait']> | null;
+    try {
+      const commonMeta = {
+        sendAt: submitted.sendAt,
+        ackAt: submitted.ackAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, httpMs: submitted.httpMs } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+      const wsEvent = activeWaiter ? await activeWaiter.wait(wsWaitMs, signalFor) : null;
+      if (wsEvent && (wsEvent.ownerAccountIndex === null || wsEvent.ownerAccountIndex === shard.accountIndex)) {
+        const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
+        if (wsEvent.outcome.note === '已成交') {
+          return { kind: 'rejected', note: '撤单到达前委托已全部成交', ...commonMeta, ...totalMeta };
+        }
+        return { kind: 'canceled', note: wsEvent.outcome.filledQty > 0 ? `已撤余单（撤前已成 ${wsEvent.outcome.filledQty}）` : '已撤单', ...commonMeta, ...totalMeta };
+      }
+
+      shard.stream?.noteRestFallback();
+      const wsCompletedWait = submitted.wsStartedSubscribed && shard.stream?.isSubscribed() === true;
+      const initialPauseMs = wsCompletedWait || now() - submitted.ackAt >= LIGHTER_FIRST_POLL_MS ? 0 : LIGHTER_FIRST_POLL_MS;
+      for (let attempt = 0; attempt < LIGHTER_POLL_TRIES; attempt++) {
+        const sig = signalFor();
+        if (sig.aborted) break;
+        const waitMs = attempt === 0 ? initialPauseMs : LIGHTER_POLL_MS;
+        if (waitMs > 0) {
+          await pause(waitMs);
+          if (sig.aborted) break;
+        }
+        try {
+          const post = await lookupRawOnShard(
+            shard,
+            { market: order.market, side: 'buy', qty: 0, clientId: order.clientId, verifyIdentity: false },
+            sig,
+          );
+          if (post.kind === 'conflict') {
+            return { kind: 'unknown', reason: post.reason, sendAt: submitted.sendAt };
+          }
+          // 撤单提交后查无此单绝不当作已撤（L212 撤单查无待核保护），继续轮询或返回 unknown 交上层原号核对。
+          if (post.kind === 'found' && !post.working) {
+            const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
+            if (post.terminalCanceled) {
+              return { kind: 'canceled', note: post.filledQty > 0 ? `已撤余单（撤前已成 ${post.filledQty}）` : '已撤单', ...commonMeta, ...totalMeta };
+            }
+            return { kind: 'rejected', note: `撤单到达前委托已终结（${scrub(post.status)}）`, ...commonMeta, ...totalMeta };
+          }
+        } catch {
+          /* 继续有界轮询 */
+        }
+      }
+      return {
+        kind: 'unknown',
+        reason: '撤单交易已提交，尚未确认终态（查无或仍在簿），保留待核',
+        sendAt: submitted.sendAt,
+        ...(monoNow ? { prepMs: submitted.prepMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
+        ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+      };
+    } finally {
+      activeWaiter?.cancel();
+    }
+  }
+
+  return {
+    accountIndices,
+    boundAccountOf,
+    shardStats: () => {
+      const m = mono();
+      return shards.map(shard => ({
+        shardSlot: shard.slot,
+        accountIndex: shard.accountIndex,
+        limitPerMin: shard.bucket.limitPerMin(),
+        usedInWindow: shard.bucket.used(m),
+        availableInWindow: shard.bucket.available(m),
+        inFlight: shard.inFlight,
+        dispatched: shard.dispatched,
+        rateLimited: shard.bucket.rateLimited(),
+      }));
+    },
+    warm: async signalFor => {
+      await Promise.all(shards.map(shard => shard.serial(async () => {
+        try { await shard.getSigner(); } catch { /* 预热不报错 */ }
+        try { await shard.token(); } catch { /* 预热不报错 */ }
+        try { await shard.nextNonce(signalFor()); } catch { /* 预热不报错 */ }
+      })));
+    },
+    place: async (order, signalFor) => {
+      const t0 = monoNow ? monoNow() : 0;
+      const unitsCheck = validateOrderUnits(order);
+      if (!unitsCheck.ok) return notSent(unitsCheck.error, t0, monoNow);
+      const acquired = acquireShardForPlace(order);
+      if (acquired.kind === 'error') return notSent(acquired.error, t0, monoNow);
+      const { shard, releaseToken, newlyBound } = acquired;
+      let waiter: ReturnType<LighterPrivateStream['prepareWait']> | null = null;
+      // shard.serial() 仅串行化本分片 nextNonce -> 签名 -> sendTx -> 更新 nonce，分片间完全并行且确认等待移出队列消除队头阻塞（L084）。
+      const submitted = await submitSignedTxOnShard(
+        shard,
+        t0,
+        (s, used) => s.signCreateOrder({
+          marketIndex: order.market.id,
+          clientOrderIndex: order.clientId,
+          baseAmount: unitsCheck.baseAmount,
+          price: unitsCheck.price,
+          isAsk: order.side === 'sell',
+          orderType: 1,
+          timeInForce: 0,
+          reduceOnly: order.reduceOnly,
+          triggerPrice: 0,
+          orderExpiry: 0,
+          nonce: used,
+        }),
+        signalFor,
+        order.beforeSend,
+        s => (waiter = s.prepareWait(order.clientId)),
+      );
+      if (submitted.kind === 'notSent') {
+        releaseToken();
+        if (newlyBound) boundAccounts.delete(order.clientId);
+        return notSent(submitted.error, t0, monoNow);
+      }
+      if (submitted.kind === 'rejected') {
+        return {
+          ...done(0, null, `交易所拒绝（${submitted.code}）：${scrub(submitted.message)}`, {
+            ackAt: submitted.ackAt,
+            confirmAt: submitted.ackAt,
+            confirmSource: 'sync',
+            ...(monoNow ? { prepMs: submitted.prepMs, httpMs: submitted.httpMs, totalMs: submitted.totalMs } : {}),
+            ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
+          }),
+          rejected: true,
+        };
+      }
+      if (submitted.kind === 'unknown') {
+        return monoNow
+          ? unknown(submitted.reason, { prepMs: submitted.prepMs, totalMs: submitted.totalMs, submitTransport: submitted.submitTransport })
+          : unknown(submitted.reason, submitted.includeTransport ? { submitTransport: submitted.submitTransport } : undefined);
+      }
+
+      const activeWaiter = waiter as ReturnType<LighterPrivateStream['prepareWait']> | null;
+      try {
+        const { ackAt, prepMs, httpMs, submitTransport, includeTransport, wsStartedSubscribed } = submitted;
+        const wsEvent = activeWaiter ? await activeWaiter.wait(wsWaitMs, signalFor) : null;
         const wsIdentityOk = !order.verifyIdentity || (
           wsEvent !== null
           && wsEvent.marketId === order.market.id
-          && wsEvent.ownerAccountIndex === key.accountIndex
+          && wsEvent.ownerAccountIndex === shard.accountIndex
           && wsEvent.isAsk === (order.side === 'sell')
           && wsEvent.initialBaseAmount === order.qty
         );
@@ -1037,11 +1856,11 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
             ...(includeTransport ? { submitTransport } : {}),
           };
         }
-        privateStream?.noteRestFallback();
-        const wsCompletedWait = wsStartedSubscribed && privateStream?.isSubscribed() === true;
+        shard.stream?.noteRestFallback();
+        const wsCompletedWait = wsStartedSubscribed && shard.stream?.isSubscribed() === true;
         const initialPauseMs = wsCompletedWait || now() - ackAt >= LIGHTER_FIRST_POLL_MS ? 0 : LIGHTER_FIRST_POLL_MS;
         // 交易被接受不等于成交：保证金不足、滑点超限时订单会被撤销，要查成交量。
-        const polled = await poll(order, signalFor, LIGHTER_POLL_TRIES, initialPauseMs);
+        const polled = await poll(shard, order, signalFor, LIGHTER_POLL_TRIES, initialPauseMs);
         if (polled.kind === 'done') {
           return {
             ...polled, ackAt, confirmAt: polled.confirmAt ?? now(), confirmSource: polled.confirmSource ?? 'rest',
@@ -1053,14 +1872,23 @@ export function createLighterTrader({ venue, key, fetchImpl, now, monoNow, signe
           ? unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport })
           : unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, includeTransport ? { submitTransport } : undefined);
       } finally {
-        waiter?.cancel();
+        activeWaiter?.cancel();
       }
     },
+    placeAlo: placePostOnly,
+    placePostOnly,
+    cancelByCloid,
+    queryOrderStatus,
     async resolve(order, _sentAt, signalFor) {
-      nonce = null;
-      const wsEvent = order.verifyIdentity ? null : privateStream?.getRecent(order.clientId);
-      if (wsEvent) return wsEvent.outcome;
-      return poll(order, signalFor, 2, 0);
+      const target = resolveBoundShard(order.clientId, order.accountIndex);
+      if (target.kind !== 'ok') {
+        return unknown(target.reason, target.kind === 'conflict' ? { conflict: true } : undefined);
+      }
+      const { shard } = target;
+      shard.nonce = null;
+      const wsEvent = order.verifyIdentity ? null : shard.stream?.getRecent(order.clientId);
+      if (wsEvent && (wsEvent.ownerAccountIndex === null || wsEvent.ownerAccountIndex === shard.accountIndex)) return wsEvent.outcome;
+      return poll(shard, order, signalFor, 2, 0);
     },
   };
 }

@@ -1,0 +1,1105 @@
+// Lighter 同 L1 1..4 子账户分片（160 tx/min）、litLease/advanced 档位与 LIT 租金缓冲感知、
+// Inventory-Skewed Double-Maker 被动内移配平 + 超时有界 IOC + 双道反马丁硬帽单测与 R3 失败路径测试。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  decodeDexKeysFile,
+  encodeDexKeys,
+  guardedAccounts,
+  lighterAccountIndicesOf,
+  parseDexAccounts,
+  takeDexKeys,
+  DEX_KEYS_ENV,
+} from '../src/dex/keys.ts';
+import {
+  accountHashOf,
+  createLiveKeysStore,
+  effectiveEntropyKey,
+  lighterKeyAccountIndices,
+  LiveKeysError,
+  LIVE_KEYS_FILE,
+  parseLiveKeys,
+} from '../src/varlighter/livekeys.ts';
+import {
+  createLighterPrivateShardPool,
+  LighterPrivateStream,
+} from '../src/varlighter/lighter-private.ts';
+import {
+  createShardedLighterTrader,
+  LIGHTER_RATE_WINDOW_MS,
+  LIGHTER_STANDARD_TX_PER_MIN,
+  ORDER_EXPIRY_MS,
+  type LighterOrderSigner,
+  type VenueOrder,
+  type VenueTrader,
+} from '../src/varlighter/orders.ts';
+import {
+  DEFAULT_LIGHTER_FEE_TIERS,
+  fetchLighterAccountTierStatus,
+  LIGHTER_LIT_STAKING_POOL_INDEX,
+  recognizeLighterAccountTier,
+  summarizeLighterTierDisplay,
+} from '../src/varlighter/lighter-tier.ts';
+import { fetchLighterAccountWithTier } from '../src/varlighter/accounts.ts';
+import {
+  computeInventorySkewBps,
+  createDoubleMakerEngine,
+  DoubleMakerConfigError,
+  evaluateDoubleMakerRiskCaps,
+  parseDoubleMakerConfig,
+  type DoubleMakerOrderIntent,
+  type DoubleMakerPairSpec,
+  type DoubleMakerPersistedState,
+} from '../src/varlighter/double-maker.ts';
+import type { FetchLike, SocketLike } from '../src/varlighter/feeds.ts';
+import type { MarketSpec } from '../src/varlighter/model.ts';
+
+const FAKE_LT_PRIV = 'ab'.repeat(40);
+const FAKE_HL_PRIV = '11'.repeat(32);
+const FAKE_HL_ADDR = '0x00000000000000000000000000000000000000aB';
+const FAKE_HL_SUB = '0x00000000000000000000000000000000000000cD';
+const MAX_ACC = 2 ** 48 - 2;
+
+const LT_MARKET: MarketSpec = {
+  venue: 'lighter',
+  symbol: 'NEAR',
+  name: 'NEAR',
+  id: 7,
+  mark: 5.0,
+  index: 5.0,
+  fundingHourly: 0,
+  sizeDecimals: 2,
+  priceDecimals: 3,
+  minBase: 0.1,
+  minQuote: 1,
+  takerFeeBps: 0,
+};
+
+const HL_MARKET: MarketSpec = {
+  venue: 'xyz',
+  symbol: 'NEAR',
+  name: 'NEAR',
+  id: 3,
+  coin: 'xyz:NEAR',
+  mark: 5.0,
+  index: 5.0,
+  fundingHourly: 0,
+  sizeDecimals: 2,
+  priceDecimals: 3,
+  minBase: 0.1,
+  minQuote: 1,
+  takerFeeBps: 0.864,
+};
+
+const jsonResp = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+test('策略 3B (1)：dex/keys 与 livekeys 向后兼容 1..4 accountIndices 去重校验、可选 hl 地址、L211 私钥拦截与 L207 文件吊销', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'strat4-keys-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. TP_DEX_KEYS 编解码：1..4 分片去重并保持顺序，支持 2^48 - 2 顶界与可选 hl 主盘地址
+  const shards = [40671, MAX_ACC, 40671, MAX_ACC - 1, MAX_ACC - 2];
+  const encoded = encodeDexKeys({
+    lighter: { accountIndex: 40671, accountIndices: shards },
+    hl: { address: FAKE_HL_ADDR },
+  });
+  const decoded = decodeDexKeysFile(encoded);
+  assert.deepEqual(decoded, {
+    lighter: { accountIndex: 40671, accountIndices: [40671, MAX_ACC, MAX_ACC - 1, MAX_ACC - 2] },
+    hl: { address: FAKE_HL_ADDR.toLowerCase() },
+  });
+  assert.deepEqual(lighterAccountIndicesOf(decoded.lighter!), [40671, MAX_ACC, MAX_ACC - 1, MAX_ACC - 2]);
+  assert.deepEqual(lighterAccountIndicesOf({ accountIndex: 999 }), [999]);
+
+  // L211 边界：拒绝超 4 个不同分片、空数组、负数、超 2^48-2、未知字段或夹带 privateKey
+  for (const bad of [
+    { version: 1, lighter: { accountIndices: [] } },
+    { version: 1, lighter: { accountIndices: [1, 2, 3, 4, 5] } },
+    { version: 1, lighter: { accountIndex: 1, accountIndices: [2, 3, 4, 5] } },
+    { version: 1, lighter: { accountIndices: [-1] } },
+    { version: 1, lighter: { accountIndices: [MAX_ACC + 1] } },
+    { version: 1, lighter: { accountIndices: [1.5] } },
+    { version: 1, lighter: { accountIndices: [1], privateKey: FAKE_LT_PRIV } },
+    { version: 1, hl: { address: FAKE_HL_ADDR, privateKey: FAKE_HL_PRIV } },
+    { version: 1, hl: { address: '0x1234' } },
+    { version: 1, unknownVenue: { address: FAKE_HL_ADDR } },
+  ]) {
+    assert.throws(() => parseDexAccounts(bad), `应当拒绝非法配置: ${JSON.stringify(bad)}`);
+  }
+
+  // L207：TP_DEX_KEYS 文件被删除或被篡改后立即停止返回内存中的旧账户
+  const envFile = path.join(dir, 'dex-keys.env');
+  writeFileSync(envFile, encoded);
+  const taken = takeDexKeys({ [DEX_KEYS_ENV]: encoded.trim().slice(DEX_KEYS_ENV.length + 1) });
+  const source = guardedAccounts(taken, envFile);
+  assert.equal(source().problem, null);
+  assert.deepEqual(source().accounts.lighter?.accountIndices?.length, 4);
+  rmSync(envFile);
+  assert.deepEqual(source().accounts, {});
+  assert.match(source().problem ?? '', /已删除/);
+
+  // 2. live-keys.json：支持 1..4 正整数分片与可选 hl（含 master 子账户），拒绝 0 号分片、主钱包私钥与未知字段
+  const store = createLiveKeysStore(dir);
+  store.set('lighter', {
+    accountIndices: ['1001', 1002, 1001, MAX_ACC, 1004],
+    apiKeyIndex: 6,
+    privateKey: FAKE_LT_PRIV,
+  });
+  store.setHl!({
+    address: FAKE_HL_SUB,
+    master: FAKE_HL_ADDR,
+    privateKey: FAKE_HL_PRIV,
+  });
+  const read1 = store.read();
+  assert.equal(read1.problem, null);
+  assert.deepEqual(lighterKeyAccountIndices(read1.keys.lighter!), [1001, 1002, MAX_ACC, 1004]);
+  assert.equal(read1.keys.lighter!.accountIndex, 1001);
+  assert.equal(effectiveEntropyKey('hl', read1.keys)?.address, FAKE_HL_SUB.toLowerCase());
+  assert.equal(effectiveEntropyKey('hl', read1.keys)?.master, FAKE_HL_ADDR.toLowerCase());
+  assert.equal(store.view().lighter, true);
+  assert.equal(store.view().hl, true);
+  assert.ok(!JSON.stringify(store.view()).includes('1001') && !JSON.stringify(store.accounts()).includes(FAKE_LT_PRIV.slice(0, 12)));
+  assert.ok(accountHashOf('hl', store.accounts()));
+  assert.notEqual(
+    accountHashOf('lighter', { lighter: { accountIndex: 1001 } }),
+    accountHashOf('lighter', store.accounts()),
+    '多分片指纹须与单账户区分',
+  );
+
+  for (const badLive of [
+    { version: 1, lighter: { accountIndices: [0, 1001], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV } },
+    { version: 1, lighter: { accountIndices: [1, 2, 3, 4, 5], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV } },
+    { version: 1, lighter: { accountIndices: [1], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV, extra: 1 } },
+  ]) {
+    assert.throws(() => parseLiveKeys(badLive), LiveKeysError);
+  }
+
+  // L207：删除 live-keys.json 立即吊销全部内存缓存凭据
+  rmSync(path.join(dir, LIVE_KEYS_FILE));
+  assert.deepEqual(store.read(), { keys: {}, problem: null });
+  assert.equal(store.view().lighter, false);
+  assert.equal(store.view().hl, undefined);
+});
+
+test('策略 3B (2)：4 子号 160 tx/min 令牌桶轮转、分片独立 serial Nonce 零队头阻塞、原 accountIndex 严格查撤路由与 L084 撤单豁免', async () => {
+  const SHARDS = [1001, 1002, 1003, 1004] as const;
+  let clock = 1_800_000_000_000;
+  let mono = 10_000;
+
+  const sendCountByShard = new Map<number, number>();
+  const queryShardByClientId = new Map<number, number[]>();
+  const cancelShardByClientId = new Map<number, number>();
+  const orderBookByShard = new Map<number, Map<number, { status: string; filled: number; orig: number; oid: number; isAsk: boolean }>>();
+  for (const acc of SHARDS) orderBookByShard.set(acc, new Map());
+
+  const persistedBindings = new Map<number, number>();
+  let failNextBind = false;
+  let gate1001Nonce: Promise<void> | null = null;
+
+  const makeSigner = (accountIndex: number): Promise<LighterOrderSigner> => Promise.resolve({
+    createAuthToken: d => `tok:${d}:${accountIndex}`,
+    signCreateOrder: input => ({
+      txType: 14,
+      txInfo: JSON.stringify({
+        AccountIndex: accountIndex,
+        ClientOrderIndex: input.clientOrderIndex,
+        MarketIndex: input.marketIndex,
+        BaseAmount: input.baseAmount,
+        Price: input.price,
+        IsAsk: input.isAsk ? 1 : 0,
+        Type: input.orderType,
+        TimeInForce: input.timeInForce,
+        Nonce: input.nonce,
+      }),
+      txHash: '0x' + 'aa'.repeat(40),
+    }),
+    signCancelOrder: cancel => ({
+      txType: 15,
+      txInfo: JSON.stringify({
+        AccountIndex: accountIndex,
+        MarketIndex: cancel.marketIndex,
+        Index: cancel.orderIndex,
+        Nonce: cancel.nonce,
+      }),
+      txHash: '0x' + 'bb'.repeat(40),
+    }),
+  });
+
+  const fetchImpl: FetchLike = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/nextNonce')) {
+      const acc = Number(u.searchParams.get('account_index'));
+      if (acc === 1001 && gate1001Nonce) await gate1001Nonce;
+      return jsonResp({ code: 200, nonce: 100 });
+    }
+    if (u.pathname.endsWith('/sendTx')) {
+      const form = new URLSearchParams(String(init?.body ?? ''));
+      const txType = Number(form.get('tx_type'));
+      const info = JSON.parse(form.get('tx_info') ?? '{}') as Record<string, number>;
+      const acc = info.AccountIndex!;
+      if (txType === 14) {
+        sendCountByShard.set(acc, (sendCountByShard.get(acc) ?? 0) + 1);
+        const cid = info.ClientOrderIndex!;
+        const isPostOnly = info.Type === 0 && info.TimeInForce === 2;
+        orderBookByShard.get(acc)!.set(cid, {
+          status: isPostOnly ? 'open' : 'filled',
+          filled: isPostOnly ? 0 : info.BaseAmount! / 100,
+          orig: info.BaseAmount! / 100,
+          oid: 900_000 + cid,
+          isAsk: info.IsAsk === 1,
+        });
+      } else if (txType === 15) {
+        const oidOrCid = info.Index!;
+        for (const [cid, rec] of orderBookByShard.get(acc)!.entries()) {
+          if (rec.oid === oidOrCid || cid === oidOrCid) {
+            rec.status = 'canceled-by-user';
+            cancelShardByClientId.set(cid, acc);
+          }
+        }
+      }
+      return jsonResp({ code: 200, tx_hash: '0x123' });
+    }
+    if (u.pathname.endsWith('/accountOrders')) {
+      const acc = Number(u.searchParams.get('account_index'));
+      const cid = Number(u.searchParams.get('client_order_indexes'));
+      const log = queryShardByClientId.get(cid) ?? [];
+      log.push(acc);
+      queryShardByClientId.set(cid, log);
+      const rec = orderBookByShard.get(acc)?.get(cid);
+      if (!rec) return jsonResp({ code: 200, orders: [] });
+      return jsonResp({
+        code: 200,
+        orders: [{
+          order_index: rec.oid,
+          client_order_index: cid,
+          owner_account_index: acc,
+          market_index: LT_MARKET.id,
+          is_ask: rec.isAsk,
+          initial_base_amount: String(rec.orig),
+          filled_base_amount: String(rec.filled),
+          filled_quote_amount: String(rec.filled * 5.0),
+          status: rec.status,
+        }],
+      });
+    }
+    return jsonResp({}, 404);
+  };
+
+  const trader = createShardedLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: 1001, accountIndices: [...SHARDS], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV },
+    fetchImpl,
+    now: () => clock,
+    monoNow: () => mono,
+    signerForAccount: makeSigner,
+    pause: async () => {},
+    onBindOrderAccount: (cid, acc) => {
+      if (failNextBind) throw new Error('SQLite 写入满，拒绝落盘');
+      persistedBindings.set(cid, acc);
+    },
+    resolveOrderAccount: cid => persistedBindings.get(cid) ?? null,
+  });
+
+  const sigFor = () => new AbortController().signal;
+  const makeOrder = (clientId: number, extra: Partial<VenueOrder> = {}): VenueOrder => ({
+    market: LT_MARKET,
+    side: 'buy',
+    qty: 1.5,
+    limit: 5.0,
+    reduceOnly: false,
+    clientId,
+    verifyIdentity: true,
+    ...extra,
+  });
+
+  // 1) L095：落盘绑定失败时不发出请求，且退还令牌桶配额
+  failNextBind = true;
+  const bindFailed = await trader.place(makeOrder(1), sigFor);
+  assert.ok(bindFailed.kind === 'done' && bindFailed.notSent === true);
+  assert.equal(sendCountByShard.size, 0);
+  assert.equal(trader.shardStats().every(s => s.usedInWindow === 0), true);
+  failNextBind = false;
+
+  // 2) 分片独立 serial Nonce 队列：卡住 1001 的 nextNonce 时，其余 3 个分片并发下单立即完成无队头阻塞
+  let release1001!: () => void;
+  gate1001Nonce = new Promise<void>(r => { release1001 = r; });
+  const slow1001 = trader.place(makeOrder(10), sigFor);
+  await new Promise(r => setImmediate(r));
+  const fastParallel = await Promise.all([
+    trader.place(makeOrder(11), sigFor),
+    trader.place(makeOrder(12), sigFor),
+    trader.place(makeOrder(13), sigFor),
+  ]);
+  for (const res of fastParallel) {
+    assert.equal(res.kind, 'done');
+    if (res.kind === 'done') assert.equal(res.filledQty, 1.5);
+  }
+  assert.deepEqual(
+    [trader.boundAccountOf(11), trader.boundAccountOf(12), trader.boundAccountOf(13)],
+    [1002, 1003, 1004],
+  );
+  release1001();
+  gate1001Nonce = null;
+  const done1001 = await slow1001;
+  assert.equal(done1001.kind, 'done');
+  assert.equal(trader.boundAccountOf(10), 1001);
+
+  // 3) 4 子号 × 40 tx/min = 160 tx/min 满额吞吐（前面已发 4 笔，再发 156 笔其中 4 笔为 Post-Only 挂单，合计 160 笔全部成功）
+  const restingClientIds: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const cid = 100 + i;
+    restingClientIds.push(cid);
+    const po = await trader.placePostOnly(makeOrder(cid), sigFor);
+    assert.equal(po.kind, 'resting');
+  }
+  for (let i = 0; i < 152; i++) {
+    const cid = 200 + i;
+    const out = await trader.place(makeOrder(cid), sigFor);
+    assert.ok(out.kind === 'done' && !out.notSent, `第 ${i + 9} 笔应通过 160 tx/min 分片池`);
+  }
+  for (const acc of SHARDS) {
+    assert.equal(sendCountByShard.get(acc), LIGHTER_STANDARD_TX_PER_MIN, `分片 ${acc} 恰好打满 40 tx`);
+  }
+
+  // 第 161 笔开仓单在同分钟内被本地令牌桶精准拦截，不向交易所多发请求
+  const over161 = await trader.place(makeOrder(999), sigFor);
+  assert.ok(over161.kind === 'done' && over161.notSent === true);
+  assert.match(over161.note, /配额已满/);
+  const overPo = await trader.placePostOnly(makeOrder(998), sigFor);
+  assert.ok(overPo.kind === 'rejected' && overPo.rateLimited === true && overPo.notSent === true);
+
+  // 4) L084 + L039/L212：即便 160/min 开仓桶已满，撤单仍放行且严格路由回各自绑定的原 accountIndex！
+  for (const cid of restingClientIds) {
+    const expectedAcc = persistedBindings.get(cid)!;
+    const inspected = await trader.queryOrderStatus(makeOrder(cid), sigFor);
+    assert.ok(inspected.kind === 'order' && inspected.working === true);
+    const canceled = await trader.cancelByCloid({ market: LT_MARKET, clientId: cid }, sigFor);
+    assert.equal(canceled.kind, 'canceled');
+    assert.equal(cancelShardByClientId.get(cid), expectedAcc, `订单 #${cid} 撤单必须精确路由回原分片 ${expectedAcc}`);
+    assert.ok(queryShardByClientId.get(cid)!.every(a => a === expectedAcc), `订单 #${cid} 查单绝不串到其他分片`);
+  }
+
+  // 5) 模拟重启后新建连接器实例：凭 resolveOrderAccount 仍路由回原分片；未绑定/跨分片冲突严格 fail-closed 返回 unknown
+  const restartedTrader = createShardedLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: 1001, accountIndices: [...SHARDS], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV },
+    fetchImpl,
+    now: () => clock,
+    monoNow: () => mono,
+    signerForAccount: makeSigner,
+    pause: async () => {},
+    resolveOrderAccount: cid => persistedBindings.get(cid) ?? null,
+  });
+  const resolvedAfterRestart = await restartedTrader.resolve(makeOrder(12), clock, sigFor);
+  assert.ok(resolvedAfterRestart.kind === 'done' && resolvedAfterRestart.filledQty === 1.5);
+
+  const wrongShardCancel = await restartedTrader.cancelByCloid({ market: LT_MARKET, clientId: 12, accountIndex: 1001 }, sigFor);
+  assert.equal(wrongShardCancel.kind, 'unknown', '传入与原绑定冲突的 accountIndex 时严禁盲撤');
+  const unboundCancel = await restartedTrader.cancelByCloid({ market: LT_MARKET, clientId: 777_777 }, sigFor);
+  assert.equal(unboundCancel.kind, 'unknown', '多分片下未绑定自编号严禁猜分片盲撤');
+
+  // 6) 推进单调时钟 +60s 后，4 分片 160 tx/min 令牌桶恢复满额
+  mono += LIGHTER_RATE_WINDOW_MS;
+  assert.equal(trader.shardStats().reduce((s, item) => s + (item.availableInWindow ?? 0), 0), 160);
+  const resumed = await trader.place(makeOrder(1000), sigFor);
+  assert.ok(resumed.kind === 'done' && resumed.filledQty === 1.5);
+
+  // 6.5) 防串号：仅注入单一主账户 signer（未提供按分片签名的 signerForAccount）时，只启用主分片且不施加 160 分片限频
+  const singleSignerTrader = createShardedLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: 1001, accountIndices: [...SHARDS], apiKeyIndex: 5, privateKey: FAKE_LT_PRIV },
+    fetchImpl,
+    now: () => clock,
+    monoNow: () => mono,
+    signer: () => makeSigner(1001),
+    pause: async () => {},
+    txPerMinutePerShard: null,
+  });
+  assert.deepEqual(singleSignerTrader.accountIndices, [1001]);
+
+  // 7) LighterPrivateStreamPool 多分片私有流聚合状态脱敏校验
+  const sockets: SocketLike[] = [];
+  const pool = createLighterPrivateShardPool({
+    venue: 'lighter',
+    accountIndices: SHARDS,
+    connect: () => {
+      const sock: SocketLike = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() { sock.readyState = 3; } };
+      sockets.push(sock);
+      return sock;
+    },
+    signerForAccount: acc => () => makeSigner(acc),
+    now: () => clock,
+    monoNow: () => mono,
+  });
+  pool.start();
+  for (let i = 0; i < SHARDS.length; i++) {
+    sockets[i]!.onopen?.({} as never);
+    await new Promise(r => setImmediate(r));
+    sockets[i]!.onmessage?.({ data: JSON.stringify({ type: 'subscribed/account_all_orders', channel: `account_all_orders/${SHARDS[i]}`, orders: {} }) });
+  }
+  const poolStatus = pool.status();
+  assert.equal(poolStatus.shardCount, 4);
+  assert.equal(poolStatus.subscribedShards, 4);
+  assert.equal(poolStatus.subscribed, true);
+  for (const acc of SHARDS) assert.equal(JSON.stringify(poolStatus).includes(String(acc)), false, '聚合状态不暴露子账户编号');
+  pool.close();
+});
+
+test('策略 4A：Lighter standard (300ms) vs litLease/advanced_7 (0.28/1.96bp @ 140ms)、LIT 租金缓冲告警、接口超时降级与多分片 L093 完整度保护', async () => {
+  const T0 = Date.parse('2026-12-25T12:00:00Z');
+
+  // 1) standard 零费率轨（0/0 bps @ 300ms，4 分片 = 160 tx/min）
+  const stdTier = recognizeLighterAccountTier({
+    accountRaw: {
+      code: 200,
+      accounts: [{ account_index: 717961, fee_tier: 'standard', assets: [], shares: [], positions: [] }],
+    },
+    accountIndex: 717961,
+    shardCount: 4,
+    now: T0,
+  });
+  assert.equal(stdTier.track, 'standard');
+  assert.equal(stdTier.unlockSource, 'standard');
+  assert.deepEqual([stdTier.makerFeeBps, stdTier.takerFeeBps, stdTier.takerLatencyMs], [0, 0, 300]);
+  assert.equal(stdTier.effectiveShardedTxPerMin, 160);
+
+  // 2) LT #415333 实证范式：advanced_7 经 litLease 零质押解锁（0.28/1.96 bps @ 140ms，0 质押份额，1,806.68 LIT 现货缓冲充足）
+  const leaseHealthy = recognizeLighterAccountTier({
+    accountRaw: {
+      code: 200,
+      accounts: [{
+        account_index: 415333,
+        fee_tier: 'advanced_7',
+        lit_lease: {
+          active: true,
+          tier: 'advanced_7',
+          leased_lit: 500_000,
+          duration_days: 360,
+          annual_rate_pct: 10,
+          expires_at: T0 + 30 * 86_400_000,
+        },
+        assets: [{ symbol: 'LIT', balance: '1806.68', locked_balance: '0' }],
+        shares: [],
+        positions: [],
+      }],
+    },
+    accountIndex: 415333,
+    now: T0,
+  });
+  assert.equal(leaseHealthy.tierName, 'advanced_7');
+  assert.equal(leaseHealthy.track, 'advanced');
+  assert.equal(leaseHealthy.unlockSource, 'lit_lease');
+  assert.deepEqual([leaseHealthy.makerFeeBps, leaseHealthy.takerFeeBps, leaseHealthy.takerLatencyMs, leaseHealthy.sendTxRateLimit], [0.28, 1.96, 140, 72_000]);
+  assert.equal(leaseHealthy.zeroStakeBetaFree, true);
+  assert.equal(leaseHealthy.lease.active, true);
+  assert.equal(leaseHealthy.lease.bufferLow, false);
+  assert.ok((leaseHealthy.lease.estimatedBufferDays ?? 0) > 12);
+  assert.ok(leaseHealthy.alerts.some(a => a.code === 'lit_lease_zero_beta'));
+
+  // 3) litLease 生效但 LIT 现货租金缓冲不足 & 即将到期 -> 触发醒目错误/警告提醒（并覆盖前端 VarLighterAccounts 卡片模型）
+  const leaseLowBuffer = recognizeLighterAccountTier({
+    accountRaw: {
+      code: 200,
+      accounts: [{
+        account_index: 415333,
+        fee_tier: 'advanced_7',
+        lit_lease: {
+          active: true,
+          leased_lit: 500_000,
+          annual_rate_pct: 18,
+          expires_at: T0 + 12 * 3_600_000,
+        },
+        assets: [{ symbol: 'LIT', balance: '150', locked_balance: '20' }],
+        shares: [],
+        positions: [],
+      }],
+    },
+    accountIndex: 415333,
+    now: T0,
+  });
+  assert.equal(leaseLowBuffer.lease.bufferCritical, true);
+  assert.equal(leaseLowBuffer.lease.expiringSoon, true);
+  assert.ok(leaseLowBuffer.alerts.some(a => a.code === 'lit_lease_buffer_critical' && a.tone === 'bad'));
+  assert.ok(leaseLowBuffer.alerts.some(a => a.code === 'lit_lease_expiring'));
+
+  const cardSummary = summarizeLighterTierDisplay(leaseLowBuffer);
+  assert.equal(cardSummary.badgeTone, 'bad');
+  assert.match(cardSummary.feeLatencyText, /0\.28 \/ 1\.96 bps · 140ms/);
+  assert.match(cardSummary.betaGuidanceText, /零质押 litLease/);
+
+  // 4) LT #11927 自质押 469,796 LIT 未对冲告警 vs 1:1 空单对冲通过
+  const selfStakedUnhedged = recognizeLighterAccountTier({
+    accountRaw: {
+      code: 200,
+      accounts: [{
+        account_index: 11927,
+        shares: [{ public_pool_index: LIGHTER_LIT_STAKING_POOL_INDEX, principal_amount: '469796' }],
+        assets: [],
+        positions: [],
+      }],
+    },
+    accountIndex: 11927,
+    now: T0,
+  });
+  assert.equal(selfStakedUnhedged.unlockSource, 'self_staked');
+  assert.equal(selfStakedUnhedged.tierName, 'advanced_6');
+  assert.equal(selfStakedUnhedged.zeroStakeBetaFree, false);
+  assert.ok(selfStakedUnhedged.alerts.some(a => a.code === 'self_stake_beta_unhedged'));
+
+  const selfStakedHedged = recognizeLighterAccountTier({
+    accountRaw: {
+      code: 200,
+      accounts: [{
+        account_index: 132107,
+        shares: [{ public_pool_index: LIGHTER_LIT_STAKING_POOL_INDEX, principal_amount: '500000' }],
+        assets: [],
+        positions: [{ symbol: 'LIT', sign: -1, position: '500000', position_value: '1000000' }],
+      }],
+    },
+    accountIndex: 132107,
+    now: T0,
+  });
+  assert.equal(selfStakedHedged.tierName, 'advanced_7');
+  assert.ok(selfStakedHedged.alerts.some(a => a.code === 'self_stake_hedged'));
+
+  // 5) R3 失败路径：/feeTiers 超时挂起 + /leaseOptions HTTP 500 优雅降级，不拖死账户读取且脱敏不露账号
+  const degradedFetch: FetchLike = async (url, init) => {
+    if (url.includes('/feeTiers')) {
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('feeTiers timeout for 415333')));
+      });
+    }
+    if (url.includes('/leaseOptions')) return jsonResp({ message: 'internal error' }, 500);
+    return jsonResp({
+      code: 200,
+      accounts: [{
+        account_index: 415333,
+        maker_fee_ticks: 28,
+        taker_fee_ticks: 196,
+        assets: [{ symbol: 'LIT', balance: '2000', locked_balance: '0' }],
+        shares: [],
+        positions: [],
+      }],
+    });
+  };
+  const degradedStatus = await fetchLighterAccountTierStatus({
+    fetchImpl: degradedFetch,
+    venue: 'lighter',
+    accountIndex: 415333,
+    timeoutMs: 120,
+    now: () => T0,
+  });
+  assert.equal(degradedStatus.tierName, DEFAULT_LIGHTER_FEE_TIERS.find(t => t.name === 'advanced_7')!.name);
+  assert.deepEqual(degradedStatus.degradedEndpoints, ['feeTiers', 'leaseOptions']);
+  assert.equal((degradedStatus.degradedReason ?? '').includes('415333'), false, '降级报错文本必须脱敏账户编号');
+
+  // 6) R3 失败路径（L093）：多分片合并读取时任一分片 500 必须显式报错拒绝，绝不把残缺分片静默当成完整净值
+  const partialShardFetch: FetchLike = async url => {
+    if (url.includes('value=1002')) return jsonResp({}, 500);
+    const idx = Number(new URL(url).searchParams.get('value') ?? '1001');
+    return jsonResp({
+      code: 200,
+      accounts: [{ account_index: idx, collateral: '500', available_balance: '400', positions: [], assets: [] }],
+    });
+  };
+  await assert.rejects(
+    fetchLighterAccountWithTier(
+      partialShardFetch,
+      new AbortController().signal,
+      'lighter',
+      { lighter: { accountIndex: 1001, accountIndices: [1001, 1002] } },
+    ),
+    /读取不完整/,
+  );
+});
+
+test('策略 4B (1)：Double-Maker 双边挂单 -> 单腿成交后保留价按净库存偏置内移被动配平 -> maxUnhedgedSec 超时先撤单核清再降级有界 IOC', async () => {
+  let clock = 1_800_000_000_000;
+  const PAIR: DoubleMakerPairSpec = {
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlVenue: 'xyz',
+    lighterVenue: 'lighter',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+    hlMakerFeeBps: -0.05,
+    lighterMakerFeeBps: 0.28,
+  };
+
+  type SimOrder = {
+    order: VenueOrder;
+    kind: 'alo' | 'ioc';
+    working: boolean;
+    terminalCanceled: boolean;
+    filledQty: number;
+    avgPrice: number | null;
+    status: string;
+  };
+  const hlOrders = new Map<number, SimOrder>();
+  const ltOrders = new Map<number, SimOrder>();
+  let ltIocCalls = 0;
+
+  const makeMockTrader = (book: Map<number, SimOrder>, onIoc?: (order: VenueOrder) => void): VenueTrader => ({
+    async placeAlo(order) {
+      book.set(order.clientId, {
+        order,
+        kind: 'alo',
+        working: true,
+        terminalCanceled: false,
+        filledQty: 0,
+        avgPrice: null,
+        status: 'open',
+      });
+      return { kind: 'resting', oid: 10_000 + order.clientId, note: '已挂入簿', sendAt: clock, ackAt: clock };
+    },
+    async cancelByCloid(order) {
+      const rec = book.get(order.clientId);
+      if (!rec) return { kind: 'unknown', reason: '查无此单' };
+      rec.working = false;
+      rec.terminalCanceled = true;
+      rec.status = 'canceled';
+      return { kind: 'canceled', note: '已撤单', sendAt: clock, ackAt: clock };
+    },
+    async queryOrderStatus(order) {
+      const rec = book.get(order.clientId);
+      if (!rec) return { kind: 'absent', reason: '查无此单' };
+      return {
+        kind: 'order',
+        status: rec.status,
+        working: rec.working,
+        terminalCanceled: rec.terminalCanceled,
+        filledQty: rec.filledQty,
+        origQty: rec.order.qty,
+        oid: 10_000 + order.clientId,
+        placeChainAt: clock,
+        statusChainAt: clock,
+        note: rec.status,
+      };
+    },
+    async place(order) {
+      onIoc?.(order);
+      book.set(order.clientId, {
+        order,
+        kind: 'ioc',
+        working: false,
+        terminalCanceled: false,
+        filledQty: order.qty,
+        avgPrice: order.limit,
+        status: 'filled',
+      });
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'IOC 已成交' };
+    },
+    async resolve(order) {
+      const rec = book.get(order.clientId);
+      if (!rec) return { kind: 'absent', reason: '查无此单' };
+      if (rec.working) return { kind: 'unknown', reason: '在簿', active: true };
+      return { kind: 'done', filledQty: rec.filledQty, avgPrice: rec.avgPrice, note: rec.status };
+    },
+  });
+
+  let savedSnapshot: DoubleMakerPersistedState | null = null;
+  const engine = createDoubleMakerEngine({
+    config: {
+      minEdgeBps: 3.0,
+      clipNotionalUsd: 150,
+      baseSkewBps: 2.0,
+      skewSlopeBps: 3.0,
+      minSkewBps: 1.5,
+      maxSkewBps: 8.0,
+      requoteDriftBps: 0.5,
+      maxUnhedgedSec: 15,
+      iocSlippageBps: 20,
+      maxSingleCoinEquityRatio: 0.03,
+      maxPotentialLeverage: 1.25,
+    },
+    hlTrader: makeMockTrader(hlOrders),
+    lighterTrader: makeMockTrader(ltOrders, () => { ltIocCalls++; }),
+    persistence: {
+      load: () => savedSnapshot,
+      save: s => { savedSnapshot = s; },
+    },
+    now: () => clock,
+  });
+
+  const makeCtx = () => ({
+    equityUsd: 20_000, // 3% 单币硬帽 = $600 > 双腿挂单合计 ~$300
+    quotes: {
+      [PAIR.pairKey]: {
+        hl: { bid: 5.010, ask: 5.015, at: clock },
+        lighter: { bid: 4.985, ask: 4.995, at: clock },
+      },
+    },
+  });
+
+  // Step 1：空闲态同时挂出双边被动单（HL Sell Alo + Lighter Buy Post-Only）
+  const st1 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(st1.phase, 'quoting_dual');
+  assert.equal(st1.orders.length, 2);
+  const hlOpen1 = st1.orders.find(o => o.leg === 'hl')!;
+  const ltOpen1 = st1.orders.find(o => o.leg === 'lighter')!;
+  assert.equal(hlOpen1.side, 'sell');
+  assert.equal(ltOpen1.side, 'buy');
+  assert.ok(hlOpen1.limit >= 5.011 && ltOpen1.limit <= 4.994);
+
+  // Step 2：HL 卖单率先成交！验证引擎绝不立刻发 Taker IOC，而是撤销旧买单并将 Lighter 被动买单保留价向盘口内移（提高买价）
+  const hlSim1 = hlOrders.get(hlOpen1.clientId)!;
+  hlSim1.working = false;
+  hlSim1.filledQty = hlOpen1.qty;
+  hlSim1.avgPrice = hlOpen1.limit;
+  hlSim1.status = 'filled';
+
+  clock += 2_000; // 仅过 2s（< maxUnhedgedSec = 15s）
+  const st2 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(ltIocCalls, 0, '未超 maxUnhedgedSec 时严禁立刻吃高价 Taker IOC');
+  assert.equal(st2.phase, 'passive_rebalance');
+  assert.ok(st2.lastSkewBps >= 2.0 && st2.lastSkewBps <= 8.0, `内移库存偏置应处于 [2, 8] bps，实际 ${st2.lastSkewBps}`);
+  const ltRebalanceOrder = st2.orders.find(o => o.leg === 'lighter' && o.status === 'resting')!;
+  assert.ok(ltRebalanceOrder, '对侧已挂出内移保留价被动配平单');
+  assert.equal(ltRebalanceOrder.purpose, 'passive_rebalance');
+  assert.ok(ltRebalanceOrder.limit > ltOpen1.limit, `保留价必须向盘口内移提高买价：新 ${ltRebalanceOrder.limit} > 旧 ${ltOpen1.limit}`);
+  assert.ok(ltRebalanceOrder.limit <= 4.994, '内移后仍严格 < bestAsk (4.995) 保持 Post-Only');
+
+  // Step 3：对侧内移被动单成交配平 -> 零 Taker 完成整轮套利闭环！
+  const ltSimReb = ltOrders.get(ltRebalanceOrder.clientId)!;
+  ltSimReb.working = false;
+  ltSimReb.filledQty = ltRebalanceOrder.qty;
+  ltSimReb.avgPrice = ltRebalanceOrder.limit;
+  ltSimReb.status = 'filled';
+
+  clock += 2_950; // 4.95s 被动配平（对照 ptas2 实盘 NEAR 4.95s 双 Maker 配平）
+  const st3 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(st3.phase, 'idle');
+  assert.equal(st3.completedCycles, 1);
+  assert.equal(ltIocCalls, 0);
+
+  // Step 4：开启第二轮，模拟一腿成交后对侧仅部分成交 10 枚，且持续满 15s (maxUnhedgedSec) 超时 -> 自动撤余单并仅对剩余差额发有界 IOC！
+  clock += 1_000;
+  const st4 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(st4.phase, 'quoting_dual');
+  const activeRound2 = st4.orders.filter(o => o.status === 'resting');
+  const hlOpen2 = activeRound2.find(o => o.leg === 'hl')!;
+  const hlSim2 = hlOrders.get(hlOpen2.clientId)!;
+  hlSim2.working = false;
+  hlSim2.filledQty = hlOpen2.qty; // 例如 29.98 枚
+  hlSim2.avgPrice = hlOpen2.limit;
+  hlSim2.status = 'filled';
+
+  clock += 1_000;
+  const st5 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(st5.phase, 'passive_rebalance');
+  const ltReb2 = st5.orders.find(o => o.leg === 'lighter' && o.status === 'resting')!;
+  // 模拟撤单前该被动配平单已部分成交 10 枚（L212 防重复对冲核验！）
+  const ltSimReb2 = ltOrders.get(ltReb2.clientId)!;
+  ltSimReb2.filledQty = 10;
+
+  clock += 15_500; // 累计未配平 16.5s > maxUnhedgedSec (15s)
+  let lastIocOrder: VenueOrder | null = null;
+  ltIocCalls = 0;
+  const origPlace = engine;
+  assert.ok(origPlace);
+  // 拦截核验 IOC 数量与保护限价
+  const prevLtOrderCount = ltOrders.size;
+  const st6 = await engine.stepPair(PAIR, makeCtx());
+  assert.equal(ltIocCalls, 1, '超时后必须触发恰好 1 笔有界 IOC 兜底配平');
+  assert.equal(ltOrders.size, prevLtOrderCount + 1);
+  for (const rec of ltOrders.values()) {
+    if (rec.kind === 'ioc') lastIocOrder = rec.order;
+  }
+  assert.ok(lastIocOrder);
+  const expectedRemaining = Number((hlOpen2.qty - 10).toFixed(2));
+  assert.equal(lastIocOrder!.qty, expectedRemaining, 'L212：IOC 只能补发扣除撤前部成后的精确差额，绝不双倍对冲');
+  const maxAllowedIocAsk = Number((4.995 * (1 + 20 / 10_000)).toFixed(3)) + 0.001;
+  assert.ok(lastIocOrder!.limit <= maxAllowedIocAsk, 'IOC 限价严格受 iocSlippageBps 保护界限约束');
+  assert.equal(st6.phase, 'idle');
+  assert.equal(st6.completedCycles, 2);
+});
+
+test('策略 4B (2) R3 失败路径：撤单查无待核保护（禁盲发 IOC）、L091 查单后新鲜账户核验归档、L095 落盘失败零发单与 L084 本地否决上限', async () => {
+  let clock = 1_800_000_000_000;
+  const PAIR: DoubleMakerPairSpec = {
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlVenue: 'xyz',
+    lighterVenue: 'lighter',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+  };
+
+  let ltQueryMode: 'open' | 'absent' | 'canceled' = 'open';
+  let absentAfterCancel = false;
+  let ltIocSent = 0;
+  let hlFilled = false;
+
+  const hlTrader: VenueTrader = {
+    async placeAlo(order) {
+      return { kind: 'resting', oid: order.clientId, note: 'resting', sendAt: clock, ackAt: clock };
+    },
+    async cancelByCloid() {
+      return { kind: 'canceled', note: 'ok', sendAt: clock, ackAt: clock };
+    },
+    async queryOrderStatus(order) {
+      return {
+        kind: 'order',
+        status: hlFilled ? 'filled' : 'open',
+        working: !hlFilled,
+        terminalCanceled: false,
+        filledQty: hlFilled ? order.qty : 0,
+        origQty: order.qty,
+        oid: order.clientId,
+        placeChainAt: clock,
+        statusChainAt: clock,
+        note: hlFilled ? 'filled' : 'open',
+      };
+    },
+    async place(order) {
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'ok' };
+    },
+    async resolve(order) {
+      return { kind: 'done', filledQty: hlFilled ? order.qty : 0, avgPrice: order.limit, note: 'ok' };
+    },
+  };
+
+  let forceIocNotSent = false;
+  const ltTrader: VenueTrader = {
+    async placeAlo(order) {
+      return { kind: 'resting', oid: order.clientId, note: 'resting', sendAt: clock, ackAt: clock };
+    },
+    async cancelByCloid() {
+      // 模拟撤单请求返回已提交或 canceled，但紧接着查单却返回 absent（撤单查无！）
+      if (absentAfterCancel) ltQueryMode = 'absent';
+      return { kind: 'canceled', note: 'submitted', sendAt: clock, ackAt: clock };
+    },
+    async queryOrderStatus(order) {
+      if (ltQueryMode === 'absent') return { kind: 'absent', reason: '交易所暂查无此单' };
+      if (ltQueryMode === 'canceled') {
+        return {
+          kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+          filledQty: 0, origQty: order.qty, oid: order.clientId, placeChainAt: clock, statusChainAt: clock, note: 'canceled',
+        };
+      }
+      return {
+        kind: 'order', status: 'open', working: true, terminalCanceled: false,
+        filledQty: 0, origQty: order.qty, oid: order.clientId, placeChainAt: clock, statusChainAt: clock, note: 'open',
+      };
+    },
+    async place(order) {
+      if (forceIocNotSent) {
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: '没有发出：本地模拟拒发', notSent: true };
+      }
+      ltIocSent++;
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: 'IOC ok' };
+    },
+    async resolve() {
+      return { kind: 'absent', reason: 'absent' };
+    },
+  };
+
+  let diskFail = false;
+  let stateSnap: DoubleMakerPersistedState | null = null;
+  let freshAccountFetchedAtOffset = -500; // 模拟早于查单完成时刻的旧快照（L091 应拒绝采信！）
+
+  const engine = createDoubleMakerEngine({
+    config: {
+      minEdgeBps: 2.0,
+      clipNotionalUsd: 100,
+      maxUnhedgedSec: 15,
+      reconcileIntervalMs: 1_000,
+      maxReduceLocalRejects: 3,
+      maxSingleCoinEquityRatio: 0.03,
+      maxPotentialLeverage: 1.25,
+    },
+    hlTrader,
+    lighterTrader: ltTrader,
+    persistence: {
+      load: () => stateSnap,
+      save: s => {
+        if (diskFail) throw new Error('ENOSPC: 磁盘已满');
+        stateSnap = s;
+      },
+    },
+    readFreshAccountAfterQuery: async (_leg, _ord: DoubleMakerOrderIntent) => ({
+      fetchedAt: clock + freshAccountFetchedAtOffset,
+      hasOpenOrderForClientId: false,
+      positionSize: 0,
+    }),
+    now: () => clock,
+  });
+
+  const ctx = () => ({
+    equityUsd: 20_000,
+    quotes: {
+      [PAIR.pairKey]: {
+        hl: { bid: 5.010, ask: 5.015, at: clock },
+        lighter: { bid: 4.985, ask: 4.995, at: clock },
+      },
+    },
+  });
+
+  // 1) L095：发单前持久化写盘抛错，必须中止且零网络发单
+  diskFail = true;
+  await assert.rejects(() => engine.stepPair(PAIR, ctx()), /ENOSPC/);
+  diskFail = false;
+
+  // 正常挂出双边单（落盘失败那次已回滚内存意图，不留幽灵 sending 委托），随后 HL 成交并登记未配平敏口
+  const dual = await engine.stepPair(PAIR, ctx());
+  assert.equal(dual.orders.length, 2, 'L095：落盘失败的意图已回滚，只留本次双边两笔');
+  hlFilled = true;
+  clock += 1_000;
+  await engine.stepPair(PAIR, ctx());
+  // 推进 16s 超时：先撤对侧被动单，撤单后按原号复查却查无此单
+  absentAfterCancel = true;
+  clock += 16_000;
+
+  const pending1 = await engine.stepPair(PAIR, ctx());
+  assert.equal(pending1.phase, 'pending_reconcile', '撤单后查无此单必须挂起进入 pending_reconcile 待核，不得盲目当成已撤');
+  assert.equal(ltIocSent, 0, '待核期间严禁盲发 IOC 兜底单防双倍对冲');
+
+  // 2) L039 + L091：即使推进超过 Lighter 11 分钟有效期并累计 >=3 次查无，若账户快照时间早于查单时刻（offset < 0），仍禁止解除未知态！
+  clock += 2_000;
+  await engine.stepPair(PAIR, ctx());
+  clock += ORDER_EXPIRY_MS.lighter + 5_000;
+  const stillPendingStaleAccount = await engine.stepPair(PAIR, ctx());
+  assert.equal(stillPendingStaleAccount.phase, 'pending_reconcile', 'L091：早于最后一次查单的旧账户快照不得用于解除未知单');
+  assert.equal(ltIocSent, 0);
+
+  // 3) 当查单后读取的新鲜账户快照（fetchedAt >= queryDoneAt）证实无在簿单且零仓无痕后，安全解除未知单并进入 IOC 配平；
+  //    同时验证 L084：IOC 连续 3 次本地 notSent 达到 maxReduceLocalRejects 上限后立即转 attention 人工核对，不无限死循环！
+  freshAccountFetchedAtOffset = +10;
+  forceIocNotSent = true;
+  clock += 2_000;
+  await engine.stepPair(PAIR, ctx()); // 归档过期查无单
+  clock += 500;
+  await engine.stepPair(PAIR, ctx()); // notSent #1
+  clock += 500;
+  await engine.stepPair(PAIR, ctx()); // notSent #2
+  clock += 500;
+  const escalated = await engine.stepPair(PAIR, ctx()); // notSent #3 -> attention!
+  assert.equal(escalated.phase, 'attention', 'L084：减险 IOC 本地未发出达到独立上限后必须转 attention');
+  assert.match(escalated.attentionReason ?? '', /L084/);
+
+  // 人工确认释放 attention 后恢复正常 IOC 配平
+  forceIocNotSent = false;
+  engine.acknowledgeAttention(PAIR.pairKey);
+  clock += 500;
+  const recovered = await engine.stepPair(PAIR, ctx());
+  assert.equal(ltIocSent, 1);
+  assert.equal(recovered.phase, 'idle');
+});
+
+test('策略 4B (3)：单币净值硬帽（2%..5%）与「实仓 + 未成交挂单 <= 1.25x」反马丁硬帽拦截，以及 reduceOnly 平仓豁免（L084）', async () => {
+  // 1) 参数边界强制校验：单币上限拒绝 <2% 或 >5%，总潜在杠杆拒绝 >1.25x（彻底封死 35x-99x 马丁格尔配置）
+  assert.throws(() => parseDoubleMakerConfig({ maxSingleCoinEquityRatio: 0.015 }), DoubleMakerConfigError);
+  assert.throws(() => parseDoubleMakerConfig({ maxSingleCoinEquityRatio: 0.06 }), DoubleMakerConfigError);
+  assert.throws(() => parseDoubleMakerConfig({ maxPotentialLeverage: 1.30 }), DoubleMakerConfigError);
+  assert.throws(() => parseDoubleMakerConfig({ maxPotentialLeverage: 35 }), DoubleMakerConfigError);
+  assert.equal(parseDoubleMakerConfig({ maxSingleCoinEquityRatio: 0.02 }).maxSingleCoinEquityRatio, 0.02);
+  assert.equal(parseDoubleMakerConfig({ maxSingleCoinEquityRatio: 0.05 }).maxSingleCoinEquityRatio, 0.05);
+  assert.equal(computeInventorySkewBps(0, 300, parseDoubleMakerConfig()), 0);
+
+  // 2) 单币 <= 3% 硬帽拦截：$10,000 净值（3% = $300），NEAR 已有 $180 实仓 + $80 挂单 = $260，拟新开 $100（合计 $360 = 3.6% > 3%）被拦截
+  const coinBlocked = evaluateDoubleMakerRiskCaps({
+    equityUsd: 10_000,
+    symbol: 'xyz:NEAR',
+    proposedNotionalUsd: 100,
+    reduceOnly: false,
+    livePositions: [{ symbol: 'NEAR', notionalUsd: 180 }],
+    restingOpenOrders: [{ symbol: 'io:NEAR', notionalUsd: 80 }],
+    config: { maxSingleCoinEquityRatio: 0.03, maxPotentialLeverage: 1.25 },
+  });
+  assert.equal(coinBlocked.allowed, false);
+  assert.equal(coinBlocked.rejectCode, 'single_coin_equity_cap_exceeded');
+
+  // 3) 实仓 + 全部未成交挂单总潜在杠杆 <= 1.25x 反马丁硬帽拦截：
+  //    $10,000 净值，实仓仅 $2,000（0.20x），但盘口埋有 $10,400 未成交限价买单梯队（合计 1.24x），再加 $200 新挂单（1.26x > 1.25x）立即拦截！
+  const martingaleBlocked = evaluateDoubleMakerRiskCaps({
+    equityUsd: 10_000,
+    symbol: 'NVDA',
+    proposedNotionalUsd: 200,
+    reduceOnly: false,
+    livePositions: [{ symbol: 'BTC', notionalUsd: 2_000 }],
+    restingOpenOrders: [{ symbol: 'BTC', notionalUsd: 5_400 }, { symbol: 'ETH', notionalUsd: 5_000 }],
+    config: { maxSingleCoinEquityRatio: 0.05, maxPotentialLeverage: 1.25 },
+  });
+  assert.equal(martingaleBlocked.allowed, false);
+  assert.equal(martingaleBlocked.rejectCode, 'max_potential_leverage_exceeded');
+  assert.ok((martingaleBlocked.projectedPotentialLeverage ?? 0) > 1.25);
+
+  // 4) L084 reduceOnly 豁免：即便账户因行情波动已处于 1.60x 总潜在杠杆且单币达 8%（双双超限），reduceOnly 平仓单依然 100% 放行！
+  const reduceExempt = evaluateDoubleMakerRiskCaps({
+    equityUsd: 10_000,
+    symbol: 'NEAR',
+    proposedNotionalUsd: 400,
+    reduceOnly: true,
+    livePositions: [{ symbol: 'NEAR', notionalUsd: 800 }, { symbol: 'BTC', notionalUsd: 9_200 }],
+    restingOpenOrders: [{ symbol: 'ETH', notionalUsd: 6_000 }],
+    config: { maxSingleCoinEquityRatio: 0.03, maxPotentialLeverage: 1.25 },
+  });
+  assert.equal(reduceExempt.allowed, true);
+  assert.equal(reduceExempt.reduceOnlyExempt, true);
+
+  // 5) 引擎端到端验证：1.50x 超限状态下普通开仓双 Maker 0 发单，而 closeOnly (reduceOnly: true) 双边被动平仓单正常挂入簿！
+  let hlSent: VenueOrder[] = [];
+  let ltSent: VenueOrder[] = [];
+  const recTrader = (arr: VenueOrder[]): VenueTrader => ({
+    async placeAlo(o) { arr.push(o); return { kind: 'resting', oid: o.clientId, note: 'resting' }; },
+    async cancelByCloid() { return { kind: 'canceled', note: 'canceled' }; },
+    async queryOrderStatus(o) {
+      return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: o.qty, oid: o.clientId, placeChainAt: 1, statusChainAt: 1, note: 'open' };
+    },
+    async place(o) { arr.push(o); return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'done' }; },
+    async resolve(o) { return { kind: 'done', filledQty: 0, avgPrice: o.limit, note: 'done' }; },
+  });
+
+  const clock = 1_800_000_000_000;
+  const engine = createDoubleMakerEngine({
+    config: { clipNotionalUsd: 200, maxSingleCoinEquityRatio: 0.03, maxPotentialLeverage: 1.25 },
+    hlTrader: recTrader(hlSent),
+    lighterTrader: recTrader(ltSent),
+    now: () => clock,
+  });
+
+  const overloadedCtx = {
+    equityUsd: 10_000,
+    externalLivePositions: [{ symbol: 'BTC', notionalUsd: 9_000 }, { symbol: 'NEAR', notionalUsd: 500 }],
+    externalRestingOrders: [{ symbol: 'ETH', notionalUsd: 5_500 }], // 合计 $15,000 / $10,000 = 1.50x > 1.25x
+    quotes: {
+      'xyz:NEAR|lighter:NEAR': {
+        hl: { bid: 5.010, ask: 5.015, at: clock },
+        lighter: { bid: 4.985, ask: 4.995, at: clock },
+      },
+      'close:NEAR': {
+        hl: { bid: 5.010, ask: 5.015, at: clock - 30_000 }, // 甚至故意给过期 30s 的盘口，验证 L084 平仓豁免报价新鲜度门禁！
+        lighter: { bid: 4.985, ask: 4.995, at: clock - 30_000 },
+      },
+    },
+  };
+
+  const openAttempt = await engine.stepPair({
+    pairKey: 'xyz:NEAR|lighter:NEAR',
+    symbol: 'NEAR',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+  }, overloadedCtx);
+  assert.equal(hlSent.length, 0);
+  assert.equal(ltSent.length, 0);
+  assert.equal(openAttempt.lastRiskBlock?.rejectCode, 'max_potential_leverage_exceeded');
+
+  const closeAttempt = await engine.stepPair({
+    pairKey: 'close:NEAR',
+    symbol: 'NEAR',
+    hlMarket: HL_MARKET,
+    lighterMarket: LT_MARKET,
+    closeOnly: true,
+    existingHlPositionSize: -50, // HL 持空 -50 -> reduceOnly 买平
+    existingLighterPositionSize: +50, // Lighter 持多 +50 -> reduceOnly 卖平
+  }, overloadedCtx);
+  assert.equal(closeAttempt.phase, 'quoting_dual');
+  assert.equal(hlSent.length, 1);
+  assert.equal(ltSent.length, 1);
+  assert.deepEqual([hlSent[0]!.side, hlSent[0]!.reduceOnly], ['buy', true]);
+  assert.deepEqual([ltSent[0]!.side, ltSent[0]!.reduceOnly], ['sell', true]);
+});

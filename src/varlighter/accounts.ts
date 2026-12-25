@@ -1,10 +1,28 @@
 // 实盘场所账户的只读与历史读取（docs/dexspread.md 第 12、14、15 节）：保证金、权益、可用余额、持仓、成交、资金费与盈亏曲线。
 // 账户余额/持仓及 Entropy 历史均为公开接口，只需要账户编号或地址（Entropy 会按 userAbstraction 区分标准与统一账户）；Lighter 成交、资金费与盈亏需要 API 凭据鉴权令牌。
 // 应答里的账户身份与请求的不一致时按读取失败处理，不采用；错误文本统一经 scrub 脱敏，不泄露编号、地址或密钥。
-import type { DexAccounts } from '../dex/keys.ts';
+import { lighterAccountIndicesOf, type DexAccounts, type LighterAccountConfig } from '../dex/keys.ts';
 import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, XYZ_ENDPOINTS, readJson, type FetchLike } from './feeds.ts';
+import {
+  fetchLighterAccountTierStatus,
+  type LighterAccountTierStatus,
+  type LighterBufferThresholds,
+  type LighterFeeTierSpec,
+  type LighterLeaseOption,
+  type LighterLeaseStatus,
+  type LighterTierAlert,
+} from './lighter-tier.ts';
 import type { LiveVenue } from './model.ts';
 import { scrub } from './orders.ts';
+
+export type {
+  LighterAccountTierStatus,
+  LighterBufferThresholds,
+  LighterFeeTierSpec,
+  LighterLeaseOption,
+  LighterLeaseStatus,
+  LighterTierAlert,
+};
 
 export type AccountVenue = LiveVenue | 'entropy_scalp';
 export const ACCOUNT_VENUES: readonly AccountVenue[] = ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp'];
@@ -39,6 +57,10 @@ export interface AccountSnapshot {
   unrealizedPnl?: number | null;
   assets?: AccountAsset[];
   accountMode?: string | null;
+  /** Lighter 费率与吃单减速带档位、litLease 租借状态及 LIT 现货付息缓冲识别结果（主网 / RH 适用）。 */
+  lighterTier?: LighterAccountTierStatus | null;
+  /** 同 L1 已配置的 Lighter 子账户分片数量（1..4）。 */
+  lighterShardCount?: number;
 }
 export interface AccountTrade {
   id: string;
@@ -458,21 +480,179 @@ export function parseLighterPnl(value: unknown): AccountPnlPoint[] {
   return [...byTime.values()].sort((a, b) => a.at - b.at);
 }
 
+export interface FetchAccountOptions {
+  /** 是否一并拉取 Lighter /feeTiers 与 /leaseOptions 识别档位与 litLease 状态（子接口失败优雅降级）。 */
+  includeLighterTier?: boolean;
+  /** Lighter 档位识别有界超时（毫秒，默认 5000）。 */
+  tierTimeoutMs?: number;
+  /** 自定义 LIT 现货租金缓冲告警阈值。 */
+  tierThresholds?: LighterBufferThresholds;
+  /** 配置了多子账户 accountIndices 时是否并发合并全部分片权益与持仓（任一分片失败即整体报错拒绝残缺净值，L093）。 */
+  aggregateLighterShards?: boolean;
+  now?: () => number;
+}
+
+function mergeLighterShardSnapshots(snapshots: readonly AccountSnapshot[]): AccountSnapshot {
+  let collateral = 0;
+  let available = 0;
+  let equity = 0;
+  let marginUsedSum = 0;
+  let allMarginKnown = true;
+  let unrealizedSum = 0;
+  let allUnrealizedKnown = true;
+  const positions: AccountPosition[] = [];
+  const assetsBySymbol = new Map<string, { balance: number; locked: number }>();
+
+  for (const snap of snapshots) {
+    collateral += snap.collateral;
+    available += snap.available;
+    equity += snap.equity ?? snap.collateral;
+    if (typeof snap.marginUsed === 'number' && Number.isFinite(snap.marginUsed)) marginUsedSum += snap.marginUsed;
+    else allMarginKnown = false;
+    if (typeof snap.unrealizedPnl === 'number' && Number.isFinite(snap.unrealizedPnl)) unrealizedSum += snap.unrealizedPnl;
+    else allUnrealizedKnown = false;
+    for (const pos of snap.positions) positions.push(pos);
+    for (const asset of snap.assets ?? []) {
+      const prev = assetsBySymbol.get(asset.symbol) ?? { balance: 0, locked: 0 };
+      prev.balance += asset.balance;
+      prev.locked += asset.locked;
+      assetsBySymbol.set(asset.symbol, prev);
+    }
+  }
+
+  const assets: AccountAsset[] = [...assetsBySymbol.entries()].map(([symbol, item]) => ({
+    symbol,
+    balance: item.balance,
+    locked: item.locked,
+  }));
+
+  return {
+    collateral,
+    available,
+    positions,
+    equity,
+    marginUsed: allMarginKnown ? marginUsedSum : null,
+    unrealizedPnl: positions.length === 0 ? 0 : (allUnrealizedKnown ? unrealizedSum : null),
+    assets,
+  };
+}
+
+function synthesizeMergedRawAccountForTier(rawPayloads: readonly unknown[], primaryAccountIndex: number): unknown {
+  const records: Record<string, unknown>[] = [];
+  for (const payload of rawPayloads) {
+    if (isRecord(payload) && Array.isArray(payload.accounts) && isRecord(payload.accounts[0])) {
+      records.push(payload.accounts[0]);
+    }
+  }
+  if (records.length <= 1) return rawPayloads[0];
+  const primary = records[0]!;
+  const mergedAssets: unknown[] = [];
+  const mergedShares: unknown[] = [];
+  const mergedPositions: unknown[] = [];
+  for (const rec of records) {
+    if (Array.isArray(rec.assets)) mergedAssets.push(...(rec.assets as unknown[]));
+    if (Array.isArray(rec.shares)) mergedShares.push(...(rec.shares as unknown[]));
+    if (Array.isArray(rec.positions)) mergedPositions.push(...(rec.positions as unknown[]));
+  }
+  return {
+    code: 200,
+    accounts: [{
+      ...primary,
+      account_index: primaryAccountIndex,
+      assets: mergedAssets,
+      shares: mergedShares,
+      positions: mergedPositions,
+    }],
+  };
+}
+
+/**
+ * 读取 Lighter 单分片或 1..4 分片合并账户快照，并可选附带 /feeTiers + /leaseOptions 档位与 litLease 识别。
+ * 多分片合并遵守 L093 完整度硬约束：任一子账户分片读取失败立即抛错，绝不把残缺分片静默当成完整净值。
+ */
+export async function fetchShardedLighterAccount(
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+  venue: 'lighter' | 'rh',
+  account: LighterAccountConfig,
+  options?: FetchAccountOptions,
+): Promise<AccountSnapshot> {
+  const indices = options?.aggregateLighterShards ? lighterAccountIndicesOf(account) : [account.accountIndex];
+  const rest = LIGHTER_ENDPOINTS[venue].rest;
+  const settled = await Promise.allSettled(indices.map(async idx => {
+    const raw = await readJson(fetchImpl, `${rest}/account?by=index&value=${idx}`, signal, ACCOUNT_LIMIT, {});
+    const parsed = parseLighterAccount(raw, idx);
+    return { raw, parsed };
+  }));
+  const failed = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed.length > 0) {
+    const firstErr = failed[0]!.reason;
+    if (indices.length === 1) throw firstErr;
+    throw new Error(`Lighter 分片账户读取不完整（成功 ${indices.length - failed.length}/${indices.length}）：${cleanError(firstErr)}`);
+  }
+  const fulfilled = settled as PromiseFulfilledResult<{ raw: unknown; parsed: AccountSnapshot }>[];
+  const base = fulfilled.length === 1
+    ? fulfilled[0]!.value.parsed
+    : mergeLighterShardSnapshots(fulfilled.map(item => item.value.parsed));
+
+  if (!options?.includeLighterTier) {
+    return indices.length > 1 ? { ...base, lighterShardCount: indices.length } : base;
+  }
+
+  const mergedRaw = synthesizeMergedRawAccountForTier(fulfilled.map(item => item.value.raw), indices[0]!);
+  const lighterTier = await fetchLighterAccountTierStatus({
+    fetchImpl,
+    venue,
+    accountIndex: indices[0]!,
+    shardCount: lighterAccountIndicesOf(account).length,
+    accountRaw: mergedRaw,
+    signal,
+    ...(options.tierTimeoutMs !== undefined ? { timeoutMs: options.tierTimeoutMs } : {}),
+    ...(options.tierThresholds ? { thresholds: options.tierThresholds } : {}),
+    ...(options.now ? { now: options.now } : {}),
+  });
+  return {
+    ...base,
+    lighterTier,
+    lighterShardCount: lighterAccountIndicesOf(account).length,
+  };
+}
+
+export async function fetchLighterAccountWithTier(
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+  venue: 'lighter' | 'rh',
+  accounts: DexAccounts,
+  options?: Omit<FetchAccountOptions, 'includeLighterTier'>,
+): Promise<AccountSnapshot> {
+  return fetchAccount(fetchImpl, signal, venue, accounts, {
+    aggregateLighterShards: true,
+    ...options,
+    includeLighterTier: true,
+  });
+}
+
 /**
  * 只为核对持仓的轻量读取：Entropy / XYZ 只读 clearinghouseState（权重 2），不读账户模式与现货余额，保证金字段在统一账户下不可用；
  * Lighter 本来就只有一个请求，同 fetchAccount。用于实盘关闭时的外部平仓现读（docs/dexspread.md 第 80.5 节）。
  */
-export async function fetchPositions(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
+export async function fetchPositions(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts, options?: FetchAccountOptions): Promise<AccountSnapshot> {
   if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
     const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
     const dex = venue === 'xyz' ? XYZ_ENDPOINTS.dex : ENTROPY_ENDPOINTS.dex;
     return parseEntropyAccount(await readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, ACCOUNT_LIMIT, {}, { type: 'clearinghouseState', user: account.address, dex }));
   }
-  return fetchAccount(fetchImpl, signal, venue, accounts);
+  return fetchAccount(fetchImpl, signal, venue, accounts, options);
 }
 
-export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, venue: AccountVenue, accounts: DexAccounts): Promise<AccountSnapshot> {
+export async function fetchAccount(
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+  venue: AccountVenue,
+  accounts: DexAccounts,
+  options?: FetchAccountOptions,
+): Promise<AccountSnapshot> {
   if (venue === 'entropy' || venue === 'xyz' || venue === 'entropy_scalp') {
     const account = venue === 'entropy_scalp' ? accounts.entropy_scalp : venue === 'xyz' ? (accounts.xyz ?? accounts.entropy) : accounts.entropy;
     if (!account) throw new Error('没有配置账户');
@@ -499,6 +679,9 @@ export async function fetchAccount(fetchImpl: FetchLike, signal: AbortSignal, ve
   }
   const account = accounts[venue];
   if (!account) throw new Error('没有配置账户');
+  if (options?.includeLighterTier || options?.aggregateLighterShards) {
+    return fetchShardedLighterAccount(fetchImpl, signal, venue, account, options);
+  }
   return parseLighterAccount(await readJson(fetchImpl, `${LIGHTER_ENDPOINTS[venue].rest}/account?by=index&value=${account.accountIndex}`, signal, ACCOUNT_LIMIT, {}), account.accountIndex);
 }
 

@@ -7,8 +7,8 @@ import { test } from 'node:test';
 import { recoverAddress } from 'ethers';
 import { addressOf } from '../src/core/secp256k1.ts';
 import { VenueError, type AccountBalanceSnapshot, type NativePositionsSnapshot, type OrderReport, type OrderRequest, type PlaceOptions, type VenueConnector } from '../src/connector.ts';
-import { ContractError, VENUE_SETTLE_ASSET, type AccountBinding, type AccountSnapshot, type Confirm, type Instrument, type Quote, type Venue } from '../src/contracts.ts';
-import { add, cmp, isZero, sub } from '../src/decimal.ts';
+import { ACCOUNT_MODES, accountKey, ContractError, VENUE_SETTLE_ASSET, type AccountBinding, type AccountSnapshot, type Confirm, type Instrument, type Quote, type Venue } from '../src/contracts.ts';
+import { add, cmp, isZero, mul, sub } from '../src/decimal.ts';
 import { createExecutor } from '../src/executor.ts';
 import { AsterClient, POST_ONLY_REJECT_CODE, RequestBudget } from '../src/live/aster-client.ts';
 import { createAsterMarket } from '../src/live/aster-market.ts';
@@ -31,7 +31,11 @@ import { createNativeRules } from '../src/native-spread/rules.ts';
 import { openStore } from '../src/store.ts';
 import { checkNativePreview, makeNativeTicket, nativeFundingSummary, type NativeForm } from '../web/src/native-spread/native-spread-form.ts';
 import { nativePreview } from '../web/src/native-spread/native-spread-requests.ts';
+import { newRequestId, RequestIds } from '../web/src/shared/request-ids.ts';
+import { tradeRequestIdForDomain } from '../src/trade-request.ts';
 import { SESSION } from './harness.ts';
+
+type ConnectorQueryOptions = Parameters<VenueConnector['query']>[2];
 
 const confirm = (previewId: string): Confirm => ({ previewId, requestId: randomUUID(), confirmLive: true });
 
@@ -40,6 +44,9 @@ interface ScriptedDexVenue {
   accountId: string;
   binding: AccountBinding;
   connector: VenueConnector;
+  positionMode: 'one-way' | 'hedge';
+  contractSize: string;
+  accountDelayMs: number;
   bid: string;
   ask: string;
   assetClass: 'crypto' | 'equity';
@@ -53,11 +60,12 @@ interface ScriptedDexVenue {
   shortEntryPrice: string;
   placed: { request: OrderRequest; options: PlaceOptions }[];
   queried: string[];
+  queryOptions: ConnectorQueryOptions[];
   canceled: string[];
   accountReads: number;
   orders: Map<string, OrderReport>;
-  onPlace?: (request: OrderRequest) => OrderReport | Promise<OrderReport>;
-  onQuery?: (request: OrderRequest, remoteId?: string | null) => OrderReport | null | Promise<OrderReport | null>;
+  onPlace?: (request: OrderRequest, options: PlaceOptions) => OrderReport | Promise<OrderReport>;
+  onQuery?: (request: OrderRequest, remoteId?: string | null, options?: ConnectorQueryOptions) => OrderReport | null | Promise<OrderReport | null>;
   onCancel?: (request: OrderRequest, remoteId?: string | null) => OrderReport | Promise<OrderReport>;
 }
 
@@ -65,6 +73,9 @@ function createScriptedDexVenue(
   venue: Venue,
   now: () => number,
   options: {
+    positionMode?: 'one-way' | 'hedge';
+    contractSize?: string;
+    accountDelayMs?: number;
     postOnly?: boolean;
     cancelable?: boolean;
     assetClass?: 'crypto' | 'equity';
@@ -76,12 +87,13 @@ function createScriptedDexVenue(
     minNotional?: string;
   } = {},
 ): ScriptedDexVenue {
+  const positionMode = options.positionMode ?? 'one-way';
   const accountId = `0x${venue.replace(/[^a-z0-9]/gi, '').padEnd(40, 'a').slice(0, 40)}`;
   const binding: AccountBinding = {
     venue,
     environment: 'mainnet',
     accountId,
-    accountMode: 'one-way',
+    accountMode: ACCOUNT_MODES[venue][0]!,
     credentialVersion: 1,
   };
   const settle = VENUE_SETTLE_ASSET[venue];
@@ -90,6 +102,9 @@ function createScriptedDexVenue(
     accountId,
     binding,
     connector: null as unknown as VenueConnector,
+    positionMode,
+    contractSize: options.contractSize ?? '1',
+    accountDelayMs: options.accountDelayMs ?? 0,
     bid: options.bid ?? '3000',
     ask: options.ask ?? '3001',
     assetClass: options.assetClass ?? 'crypto',
@@ -103,6 +118,7 @@ function createScriptedDexVenue(
     shortEntryPrice: '3000',
     placed: [],
     queried: [],
+    queryOptions: [],
     canceled: [],
     accountReads: 0,
     orders: new Map(),
@@ -144,7 +160,7 @@ function createScriptedDexVenue(
         symbol,
         kind: 'linear-perpetual',
         settleAsset: settle,
-        contractSize: '1',
+        contractSize: state.contractSize,
         tickSize: state.tickSize,
         quantityStep: state.quantityStep,
         minQuantity: state.minQuantity,
@@ -170,6 +186,9 @@ function createScriptedDexVenue(
       };
     },
     async account(_b, symbols): Promise<AccountSnapshot> {
+      if (state.accountDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, state.accountDelayMs));
+      }
       state.accountReads += 1;
       const symbol = symbols[0]!;
       const positions = [
@@ -182,17 +201,20 @@ function createScriptedDexVenue(
       return {
         venue,
         accountId,
-        positionModes: Object.fromEntries(symbols.map(s => [s, 'one-way' as const])),
+        positionModes: Object.fromEntries(symbols.map(s => [s, state.positionMode])),
         positions,
         openOrders,
         receivedAt: now(),
       };
     },
     async place(_b, request, placeOpts): Promise<OrderReport> {
+      if (state.positionMode === 'hedge' && placeOpts.positionMode !== 'hedge') {
+        throw new VenueError('not-sent', `${venue} 双向持仓必须传入 positionMode=hedge（实际 ${String(placeOpts.positionMode)}）`);
+      }
       placeOpts.beforeSend();
       state.placed.push({ request, options: placeOpts });
       if (state.onPlace) {
-        const custom = await state.onPlace(request);
+        const custom = await state.onPlace(request, placeOpts);
         const prevFilled = state.orders.get(request.clientOrderId)?.filledQuantity ?? '0';
         if (cmp(custom.filledQuantity, prevFilled) > 0) {
           applyPositionFill(request, sub(custom.filledQuantity, prevFilled));
@@ -262,8 +284,12 @@ function createScriptedDexVenue(
       return filled;
     },
     async query(_b, request, opts): Promise<OrderReport | null> {
+      if (state.positionMode === 'hedge' && opts.positionMode !== 'hedge') {
+        throw new VenueError('not-sent', `${venue} 双向持仓查单必须传入 positionMode=hedge（实际 ${String(opts.positionMode)}）`);
+      }
       state.queried.push(request.clientOrderId);
-      if (state.onQuery) return state.onQuery(request, opts.remoteId);
+      state.queryOptions.push(opts);
+      if (state.onQuery) return state.onQuery(request, opts.remoteId, opts);
       return state.orders.get(request.clientOrderId) ?? null;
     },
     async cancel(_b, request, opts): Promise<OrderReport> {
@@ -288,18 +314,20 @@ function createScriptedDexVenue(
     async nativePositions(): Promise<NativePositionsSnapshot> {
       const rows: NativePositionsSnapshot['positions'] = [];
       if (!isZero(state.longQty)) {
+        const baseLong = mul(state.longQty, state.contractSize);
         rows.push({
           symbol: 'ETHUSDT', venueSymbol: 'ETH', canonicalBase: 'ETH', assetClass: state.assetClass, tradableNative: true,
-          side: 'long', quantity: state.longQty, contracts: state.longQty, contractSize: '1',
-          entryPrice: '3000', markPrice: state.bid, notional: String(Number(state.longQty) * Number(state.bid)),
+          side: 'long', quantity: baseLong, contracts: state.longQty, contractSize: state.contractSize,
+          entryPrice: '3000', markPrice: state.bid, notional: String(Number(baseLong) * Number(state.bid)),
           unrealizedPnl: '0', leverage: '5', liquidationPrice: '2400', updatedAt: now(), quoteCurrency: settle, marginMode: 'cross',
         });
       }
       if (!isZero(state.shortQty)) {
+        const baseShort = mul(state.shortQty, state.contractSize);
         rows.push({
           symbol: 'ETHUSDT', venueSymbol: 'ETH', canonicalBase: 'ETH', assetClass: state.assetClass, tradableNative: true,
-          side: 'short', quantity: state.shortQty, contracts: state.shortQty, contractSize: '1',
-          entryPrice: state.shortEntryPrice, markPrice: state.ask, notional: String(Number(state.shortQty) * Number(state.ask)),
+          side: 'short', quantity: baseShort, contracts: state.shortQty, contractSize: state.contractSize,
+          entryPrice: state.shortEntryPrice, markPrice: state.ask, notional: String(Number(baseShort) * Number(state.ask)),
           unrealizedPnl: state.shortUnrealizedPnl, leverage: '5', liquidationPrice: '3600', updatedAt: now(), quoteCurrency: settle, marginMode: 'cross',
         });
       }
@@ -329,6 +357,7 @@ function makeDexExecutorHarness(venueNames: readonly Venue[], initialClock = Dat
   const quotes = new Map<string, FundingQuoteRow>();
   const store = openStore(file);
   const connectors = [...venues.values()].map(v => v.connector);
+  let liveRules: ReturnType<typeof createNativeRules> | null = null;
 
   const ex = createExecutor({
     store,
@@ -344,11 +373,14 @@ function makeDexExecutorHarness(venueNames: readonly Venue[], initialClock = Dat
       absentSpacingMs: 1_000,
       unresolvedGraceMs: 15_000,
     },
-    nativeRules: (db, hooks) => createNativeRules(db, {
-      ...hooks,
-      monotonicNow: () => clock.mono,
-      funding: pair => fundingSignal(pair, (exchange, symbol) => quotes.get(`${exchange}:${symbol}`), clock.now),
-    }),
+    nativeRules: (db, hooks) => {
+      liveRules = createNativeRules(db, {
+        ...hooks,
+        monotonicNow: () => clock.mono,
+        funding: pair => fundingSignal(pair, (exchange, symbol) => quotes.get(`${exchange}:${symbol}`), clock.now),
+      });
+      return liveRules;
+    },
   });
   assert.equal(ex.acquire(), true);
   for (const v of venues.values()) {
@@ -379,7 +411,7 @@ function makeDexExecutorHarness(venueNames: readonly Venue[], initialClock = Dat
     rmSync(dir, { recursive: true, force: true });
   };
 
-  return { clock, venues, quotes, store, ex, advance, step, dispose };
+  return { clock, venues, quotes, store, ex, rules: () => liveRules!, advance, step, dispose };
 }
 
 function setFundingRow(
@@ -1338,4 +1370,338 @@ test('前后端表单校验、预览一致性与 v0.385.0 回滚降级存储安�
   assert.equal(sw.longVenue, 'lighter', '优先保留原多腿 Lighter、仅切换空腿至 Variational 以减半换仓摩擦');
   assert.equal(sw.shortVenue, 'variational');
   assert.equal(sw.singleLegSwitch, true);
+});
+
+test('R3 P0-3 / P2 回归：双向持仓 hedge + OKX 张数折算 ADL 减仓、jobs $.legs 排除、双腿平仓保留手动多头底仓、并发单飞锁、startNative 拦截、working 规则暂停与已绑定场所换腿过滤', async () => {
+  // 1. [P0-3] ① 双向持仓（positionMode: 'hedge'）+ OKX contractSize='0.1'（1 张 = 0.1 ETH）+ 非终态 acknowledged 原号查单复核
+  const dir1 = mkdtempSync(join(tmpdir(), 'pa-adl-hedge-'));
+  const store1 = openStore(join(dir1, 'executor.sqlite'));
+  const clock1 = { now: Date.UTC(2026, 11, 25, 7, 1, 0) };
+  const okxHedge = createScriptedDexVenue('okx', () => clock1.now, {
+    positionMode: 'hedge',
+    contractSize: '0.1',
+    quantityStep: '1',
+    minQuantity: '1',
+    bid: '2500.0',
+    ask: '2500.5',
+  });
+  const hlShort = createScriptedDexVenue('hyperliquid', () => clock1.now, {
+    bid: '2502.0',
+    ask: '2502.5',
+  });
+  const ex1 = createExecutor({
+    store: store1,
+    environment: 'mainnet',
+    connectors: [okxHedge.connector, hlShort.connector],
+    now: () => clock1.now,
+    nativeRules: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: () => clock1.now }),
+  });
+  try {
+    assert.equal(ex1.acquire(), true);
+    ex1.registerAccount(okxHedge.binding);
+    ex1.registerAccount(hlShort.binding);
+
+    // OKX 多头持有 10 张（1.0 ETH），Hyperliquid 盈利空头从 1.0 ETH 被动 ADL 至 0.4 ETH（需减 OKX 多头 0.6 ETH = 6 张）
+    okxHedge.longQty = '10';
+    hlShort.shortQty = '0.4';
+    hlShort.shortUnrealizedPnl = '420';
+
+    okxHedge.onPlace = (request, opts) => {
+      assert.equal(opts.positionMode, 'hedge', '双向持仓下 place 必须透传真实 positionMode=hedge');
+      assert.equal(request.quantity, '6', '0.6 ETH 必须按 contractSize=0.1 折算为 6 张发单');
+      assert.equal(request.reduceOnly, true);
+      assert.equal(request.side, 'sell');
+      assert.equal(request.positionSide, 'long');
+      return {
+        clientOrderId: request.clientOrderId,
+        remoteId: 'okx-hedge-701',
+        symbol: request.symbol,
+        side: 'sell',
+        quantity: '6',
+        filledQuantity: '0',
+        averagePrice: null,
+        status: 'acknowledged',
+        terminal: false,
+        updatedAt: clock1.now,
+      };
+    };
+    okxHedge.onQuery = (request, remoteId, opts) => {
+      assert.equal(opts?.positionMode, 'hedge', '双向持仓下 query 必须透传真实 positionMode=hedge');
+      assert.equal(remoteId, 'okx-hedge-701');
+      okxHedge.longQty = '4'; // 10 - 6 = 4 张（0.4 ETH）
+      return {
+        clientOrderId: request.clientOrderId,
+        remoteId: 'okx-hedge-701',
+        symbol: request.symbol,
+        side: 'sell',
+        quantity: '6',
+        filledQuantity: '6',
+        averagePrice: request.limitPrice,
+        status: 'filled',
+        terminal: true,
+        updatedAt: clock1.now,
+      };
+    };
+
+    const hedgeRes = await ex1.evaluateNativeAdl({
+      symbol: 'ETHUSDT',
+      shortVenue: 'hyperliquid',
+      longVenue: 'okx',
+      previousShortQuantity: '1',
+      shortProfitable: true,
+      eventTag: 'Auto-Deleveraging',
+    });
+    assert.equal(hedgeRes.triggered, true);
+    assert.equal(hedgeRes.incident?.status, 'completed');
+    assert.equal(hedgeRes.incident?.longPositionMode, 'hedge');
+    assert.equal(hedgeRes.incident?.longContractSize, '0.1');
+    assert.equal(hedgeRes.incident?.targetReduceQuantity, '0.6');
+    assert.equal(hedgeRes.incident?.reducedQuantity, '0.6');
+    assert.equal(hedgeRes.incident?.remainingQuantity, '0');
+    assert.equal(hedgeRes.incident?.attempts[0]?.quantity, '0.6');
+    assert.equal(hedgeRes.incident?.attempts[0]?.orderQuantity, '6');
+    assert.equal(okxHedge.placed.length, 1);
+    assert.equal(okxHedge.queryOptions.length, 1);
+    assert.equal(okxHedge.longQty, '4', 'OKX 多头减至 4 张（0.4 ETH），与空腿 0.4 ETH 精准对齐');
+  } finally {
+    ex1.close();
+    store1.close();
+    rmSync(dir1, { recursive: true, force: true });
+  }
+
+  // 2. [P0-3] ②a & ②b SQLite jobs 表 $.legs[0/1].symbol 在途排除 + 共用账户多余手动多头底仓保护
+  const h2 = makeDexExecutorHarness(['lighter', 'hyperliquid'], Date.UTC(2026, 11, 25, 7, 10, 0));
+  try {
+    const lt = h2.venues.get('lighter')!;
+    const hl = h2.venues.get('hyperliquid')!;
+    lt.longQty = '1.5'; // 1.0 已配对 + 0.5 用户手动多头底仓
+    hl.shortQty = '1';
+    hl.shortUnrealizedPnl = '310';
+
+    // 插入一条无顶层 symbol、仅在 $.legs[0/1].symbol 携带标的的未完结 native 任务（且无 locks 行）
+    const fakeJobId = randomUUID();
+    h2.store.db.prepare(`INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, 'running', 0, 1, ?, ?, ?)`).run(
+      fakeJobId,
+      h2.clock.now,
+      h2.clock.now,
+      JSON.stringify({
+        id: fakeJobId,
+        status: 'running',
+        legs: [
+          { venue: 'lighter', accountKey: accountKey(lt.binding), symbol: 'ETHUSDT' },
+          { venue: 'hyperliquid', accountKey: accountKey(hl.binding), symbol: 'ETHUSDT' },
+        ],
+      }),
+    );
+
+    const blockedByJob = await h2.ex.evaluateNativeAdl({
+      symbol: 'ETHUSDT',
+      shortVenue: 'hyperliquid',
+      longVenue: 'lighter',
+      previousShortQuantity: '1.4',
+      shortProfitable: true,
+      eventTag: 'Auto-Deleveraging',
+    });
+    assert.deepEqual([blockedByJob.triggered, blockedByJob.excludedBy], [false, 'local_inflight'], 'jobs $.legs[0/1] 未完结任务必须 100% 排除误判');
+    assert.equal(lt.placed.length, 0);
+
+    // 清理测试在途任务，建立双腿组合监控基线（多 1.5 / 空 1.0 => 配对基线 1.0，手动余量 0.5）
+    h2.store.db.prepare('DELETE FROM jobs WHERE id = ?').run(fakeJobId);
+    await h2.ex.refreshNativePortfolio();
+    assert.equal(h2.ex.nativeState().adl?.incidents.length ?? 0, 0);
+
+    // 场景 ②b-1：正常双腿同步平仓 0.2 ETH（空 1.0 -> 0.8，多 1.5 -> 1.3），绝不能将 0.5 手动多头余量误判为外部 ADL！
+    h2.advance(3_000);
+    hl.shortQty = '0.8';
+    lt.longQty = '1.3';
+    await h2.ex.refreshNativePortfolio();
+    assert.equal(h2.ex.nativeState().adl?.incidents.length ?? 0, 0, '双腿同步减少时严禁误触发 ADL 侵占手动多头底仓');
+    assert.equal(lt.placed.length, 0);
+    assert.equal(lt.longQty, '1.3');
+
+    // 场景 ②b-2：随后发生真实的单边盈利空腿外部 ADL 0.3 ETH（空 0.8 -> 0.5，多仍为 1.3），仅同步削减 0.3 ETH，完整保留 0.5 手动多头底仓！
+    h2.advance(3_000);
+    hl.shortQty = '0.5';
+    await h2.ex.refreshNativePortfolio();
+    const incidentsAfterAdl = h2.ex.nativeState().adl?.incidents ?? [];
+    assert.equal(incidentsAfterAdl.length, 1);
+    assert.equal(incidentsAfterAdl[0]?.status, 'completed');
+    assert.equal(incidentsAfterAdl[0]?.targetReduceQuantity, '0.3');
+    assert.equal(incidentsAfterAdl[0]?.reducedQuantity, '0.3');
+    assert.equal(lt.placed.length, 1);
+    assert.equal(lt.placed[0]?.request.quantity, '0.3');
+    assert.equal(lt.longQty, '1', '削减后多头 1.0 ETH = 0.5 配对 + 0.5 手动底仓，零超卖');
+  } finally {
+    h2.dispose();
+  }
+
+  // 3. [P0-3] ③ 单飞互斥锁（并发 refreshNativePortfolio + evaluateNativeAdl 不双发）、working 规则暂停 stopping=true、startNative 拦截与 [P2-1] 已绑定场所换腿过滤
+  const h3 = makeDexExecutorHarness(['hyperliquid', 'lighter', 'variational'], Date.UTC(2026, 11, 25, 8, 10, 0));
+  try {
+    const hl = h3.venues.get('hyperliquid')!;
+    const lt = h3.venues.get('lighter')!;
+    // 3a. 并发单飞验证：注入 25ms 异步账户读取延迟，同时发起 refreshNativePortfolio 与两次 evaluateNativeAdl
+    hl.accountDelayMs = 25;
+    lt.accountDelayMs = 25;
+    lt.longQty = '2';
+    hl.shortQty = '2';
+    hl.shortUnrealizedPnl = '500';
+    await h3.ex.refreshNativePortfolio();
+
+    h3.advance(3_000);
+    hl.shortQty = '1.2'; // 单边被动减仓 0.8 ETH
+    const [ , evalA, evalB ] = await Promise.all([
+      h3.ex.refreshNativePortfolio(),
+      h3.ex.evaluateNativeAdl({
+        symbol: 'ETHUSDT', shortVenue: 'hyperliquid', longVenue: 'lighter',
+        previousShortQuantity: '2', shortProfitable: true, eventTag: 'Auto-Deleveraging',
+      }),
+      h3.ex.evaluateNativeAdl({
+        symbol: 'ETHUSDT', shortVenue: 'hyperliquid', longVenue: 'lighter',
+        previousShortQuantity: '2', shortProfitable: true, eventTag: 'Auto-Deleveraging',
+      }),
+    ]);
+    const triggeredCount = [evalA.triggered, evalB.triggered].filter(Boolean).length;
+    assert.ok(triggeredCount <= 1, '单飞队列下并发触发最多仅 1 次新建事件');
+    assert.equal(h3.ex.nativeState().adl?.incidents.length, 1, '严禁并发创建重复 ADL 事件');
+    assert.equal(lt.placed.length, 1, '严禁并发发出双倍 reduceOnly IOC 减仓单');
+    assert.equal(lt.placed[0]?.request.quantity, '0.8');
+    assert.equal(lt.longQty, '1.2');
+
+    // 恢复同步读取速度，归零测试仓位
+    hl.accountDelayMs = 0;
+    lt.accountDelayMs = 0;
+    lt.longQty = '0';
+    hl.shortQty = '0';
+
+    // 3b. [P2-1] 连续负费率退出时，未绑定执行账户的场所（aster 虽有超高费率但未注册在 h3）不得出现在换腿建议中，仅推荐已绑定的 variational
+    hl.bid = '2999.5'; hl.ask = '3000.0';
+    lt.bid = '3003.0'; lt.ask = '3003.5';
+    setFundingRow(h3.quotes, 'hyperliquid', 'ETH', h3.clock.now, -0.00002);
+    setFundingRow(h3.quotes, 'lighter', 'ETH', h3.clock.now, 0.00008);
+    setFundingRow(h3.quotes, 'variational', 'ETH', h3.clock.now, 0.00009);
+    setFundingRow(h3.quotes, 'aster', 'ETHUSDT', h3.clock.now, 0.00035); // 未绑定账户的超高费率干扰项
+
+    const boundRuleTicket = parseNativeTicket({
+      symbol: 'ETHUSDT', longVenue: 'hyperliquid', shortVenue: 'lighter',
+      action: 'open', quantity: '1', slippageBps: 20,
+      automation: {
+        openPercent: '-0.2', closePercent: '-0.5', maxLegUsdt: '5000', rounds: 1,
+        funding: { openAnnPct: 20, closeAnnPct: -5, exitSpreadCapPercent: '0.3', negativeExitPeriods: 2, settlementFreeze: false },
+      },
+    });
+    const boundPlan = await h3.ex.nativePreview(boundRuleTicket, SESSION);
+    const { rule: boundRule } = h3.ex.startNative(confirm(boundPlan.id), SESSION);
+    await h3.step(4);
+    assert.equal(h3.ex.nativeState().rules.find(r => r.id === boundRule.id)?.phase, 'holding');
+
+    hl.bid = '3000.0'; hl.ask = '3000.5';
+    lt.bid = '3000.5'; lt.ask = '3001.0';
+    h3.advance(65_000);
+    setFundingRow(h3.quotes, 'hyperliquid', 'ETH', h3.clock.now, 0.00005);
+    setFundingRow(h3.quotes, 'lighter', 'ETH', h3.clock.now, -0.00005);
+    setFundingRow(h3.quotes, 'variational', 'ETH', h3.clock.now, 0.00009);
+    setFundingRow(h3.quotes, 'aster', 'ETHUSDT', h3.clock.now, 0.00035);
+    await h3.step();
+    h3.advance(65_000);
+    setFundingRow(h3.quotes, 'hyperliquid', 'ETH', h3.clock.now, 0.00005);
+    setFundingRow(h3.quotes, 'lighter', 'ETH', h3.clock.now, -0.00005);
+    setFundingRow(h3.quotes, 'variational', 'ETH', h3.clock.now, 0.00009);
+    setFundingRow(h3.quotes, 'aster', 'ETHUSDT', h3.clock.now, 0.00035);
+    await h3.step(4);
+    const endedBoundRule = h3.ex.nativeState().rules.find(r => r.id === boundRule.id)!;
+    assert.equal(endedBoundRule.phase, 'ended');
+    assert.equal(endedBoundRule.fundingSwitch?.shortVenue, 'variational', '换腿建议必须过滤掉未绑定的 aster，仅推荐已绑定账户的 variational');
+
+    // 3c. working 阶段规则遇 pauseForAdl 时必须标记 stopping=true，且未确认 manual_review ADL 事件必须拦截 startNative
+    hl.bid = '3000.0'; hl.ask = '3000.5';
+    lt.bid = '3005.0'; lt.ask = '3005.5';
+    const workingTicket = parseNativeTicket({
+      symbol: 'ETHUSDT', longVenue: 'hyperliquid', shortVenue: 'lighter',
+      action: 'open', quantity: '1', slippageBps: 20, firstLegMaker: true,
+      automation: { openPercent: '0.1', closePercent: '-0.5', maxLegUsdt: '5000', rounds: 2 },
+    });
+    const workingPlan = await h3.ex.nativePreview(workingTicket, SESSION);
+    const { rule: workingRule } = h3.ex.startNative(confirm(workingPlan.id), SESSION);
+    await h3.step(1); // 首腿 Alo 已挂单未成，规则正处于 phase === 'working'
+    assert.equal(h3.ex.nativeState().rules.find(r => r.id === workingRule.id)?.phase, 'working');
+
+    // 在 BTCUSDT 配对上先获取预览，随后触发一笔停在 manual_review 的 ADL 事件，验证 startNative 被 guardPair 拒绝（native_adl_active）
+    const btcTicket = parseNativeTicket({
+      symbol: 'BTCUSDT', longVenue: 'hyperliquid', shortVenue: 'lighter',
+      action: 'open', quantity: '0.1', slippageBps: 20,
+      automation: { openPercent: '0.1', closePercent: '-0.5', maxLegUsdt: '5000', rounds: 1 },
+    });
+    const btcPlan = await h3.ex.nativePreview(btcTicket, SESSION);
+    lt.onPlace = () => {
+      throw new VenueError('rejected', 'Lighter 只减仓保证金校验拒绝');
+    };
+    // 直接对 h3 活动规则实例调用 pauseForAdl 验证 working 规则置 stopping=true（因为 ETHUSDT 当前持有本机 working job，evaluateNativeAdl 会按 L205 正确排除本机在途任务）
+    const pausedId = h3.rules().pauseForAdl({ symbol: 'ETHUSDT', longVenue: 'hyperliquid', shortVenue: 'lighter' }, '外部 ADL 紧急暂停测试');
+    assert.equal(pausedId, workingRule.id);
+    const pausedWorking = h3.ex.nativeState().rules.find(r => r.id === workingRule.id)!;
+    assert.equal(pausedWorking.stopping, true, 'working 阶段规则遇 ADL 暂停必须标记 stopping=true 防结清后继续下一轮');
+    assert.match(pausedWorking.note, /等待在途任务结清后停止/);
+
+    // #36 [P2-1] 验证：RequestIds.run('adl-ack:' + incidentId, ...) 在网络超时后重试复用同一 requestId，收到 HTTP 应答后才释放
+    const ackIds = new RequestIds(() => tradeRequestIdForDomain('execution', newRequestId()));
+    const seenIds: string[] = [];
+    await assert.rejects(
+      ackIds.run('adl-ack:' + workingRule.id, workingRule.id, async reqId => {
+        seenIds.push(reqId);
+        throw new DOMException('请求超时，结果未知', 'TimeoutError');
+      }),
+      /请求超时/,
+    );
+    await ackIds.run('adl-ack:' + workingRule.id, workingRule.id, async reqId => {
+      seenIds.push(reqId);
+      return { ok: true };
+    });
+    assert.equal(seenIds.length, 2);
+    assert.equal(seenIds[0], seenIds[1], '未知网络超时后重试必须复用原 requestId');
+
+    // 注入一条未确认 manual_review 的 BTCUSDT ADL 记录，验证 startNative 抛 ContractError(409, 'native_adl_active')
+    const manualIncidentId = randomUUID();
+    h3.store.db.prepare(`INSERT INTO native_adl_incidents(id, pair_key, status, created_at, updated_at, json) VALUES (?, ?, 'manual_review', ?, ?, ?)`).run(
+      manualIncidentId,
+      'BTCUSDT:hyperliquid:lighter',
+      h3.clock.now,
+      h3.clock.now,
+      JSON.stringify({
+        id: manualIncidentId,
+        pairKey: 'BTCUSDT:hyperliquid:lighter',
+        symbol: 'BTCUSDT',
+        shortVenue: 'lighter',
+        shortAccountKey: accountKey(lt.binding),
+        shortAccountMasked: '***aaaa',
+        longVenue: 'hyperliquid',
+        longAccountKey: accountKey(hl.binding),
+        longAccountMasked: '***aaaa',
+        previousShortQuantity: '0.5',
+        confirmedShortQuantity: '0.2',
+        targetReduceQuantity: '0.3',
+        reducedQuantity: '0',
+        remainingQuantity: '0.3',
+        sendAttempts: 1,
+        maxSendAttempts: 3,
+        refusalCount: 0,
+        maxRefusals: 3,
+        status: 'manual_review',
+        freezeExempt: true,
+        pausedRuleId: null,
+        attempts: [],
+        lastLongPosition: '0.5',
+        reason: '待人工核对',
+        acknowledgedAt: null,
+        createdAt: h3.clock.now,
+        updatedAt: h3.clock.now,
+      }),
+    );
+    assert.throws(
+      () => h3.ex.startNative(confirm(btcPlan.id), SESSION),
+      (err: unknown) => err instanceof ContractError && err.code === 'native_adl_active' && err.status === 409,
+    );
+  } finally {
+    h3.dispose();
+  }
 });

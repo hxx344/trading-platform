@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
 import { VenueError, type NativePositionRow, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { accountKey, ContractError, exactKeys, isExecutionRequestId, parseAccountSnapshot, parseInstrument, parseQuote, positionOf, reject, text, UUID, VENUE_NAMES, type AccountBinding, type Instrument, type Quote, type Venue } from '../contracts.ts';
-import { add, cmp, floorToStep, fromUnits, isMultiple, isZero, min, sub, units } from '../decimal.ts';
+import { add, cmp, floorToStep, fromUnits, isMultiple, isZero, min, mul, sub, units } from '../decimal.ts';
 import { maskAccountId, type NativeReadSlot } from '../dual-leg/native-portfolio.ts';
 import { hyperliquidPriceValid } from '../live/hyperliquid-market.ts';
 import { isNativeSymbol } from '../live/native-symbols.ts';
@@ -186,7 +186,10 @@ export type NativeAdlPlanResult =
   | {
     ok: true;
     tier: 1 | 2 | 3;
+    /** 本批削减的基础币敞口数量（1:1 标的口径）。 */
     quantity: string;
+    /** 发往交易所的委托张数/数量（contractSize=1 时与 quantity 相同，OKX 等按张折算）。 */
+    orderQuantity: string;
     limitPrice: string;
     reduceOnly: true;
     timeInForce: 'ioc';
@@ -201,6 +204,7 @@ export type NativeAdlPlanResult =
 
 /**
  * 无副作用纯算价与拆批函数：为对侧多头计算三档递进保护限价 `reduceOnly` IOC 参数。
+ * `remainingQuantity` 与 `liveLongQuantity` 均为基础币口径；返回的 `orderQuantity` 已按 `instrument.contractSize` 折算为委托数量。
  */
 export function planNativeAdlReduction({
   venue,
@@ -223,8 +227,8 @@ export function planNativeAdlReduction({
     return { ok: false, reasonCode: 'invalid_book', reason: '对侧多头盘口无效或买卖交叉，暂停发送' };
   }
   const tier = selectNativeAdlTier(attemptIndex);
-  const cappedTarget = min(remainingQuantity, liveLongQuantity);
-  if (cmp(cappedTarget, '0') <= 0) {
+  const cappedBaseTarget = min(remainingQuantity, liveLongQuantity);
+  if (cmp(cappedBaseTarget, '0') <= 0) {
     return { ok: false, reasonCode: 'below_min_quantity', reason: '对侧多头无可继续削减的正向敞口' };
   }
   const bidUnits = units(quote.bid);
@@ -234,26 +238,27 @@ export function planNativeAdlReduction({
     return { ok: false, reasonCode: 'invalid_book', reason: '对侧合约面值或步长无效' };
   }
   const scale = units('1');
+  const targetContracts = fromUnits((units(cappedBaseTarget) * scale) / contractUnits);
   const batchCapUnits = units(tier.batchCapUsd);
   const denom = (bidUnits * contractUnits) / scale;
-  const maxByUsdUnits = denom > 0n ? (batchCapUnits * scale) / denom : units(cappedTarget);
-  const maxVenueQty = cmp(instrument.maxQuantity, '0') > 0 ? instrument.maxQuantity : cappedTarget;
-  const rawBatch = min(min(cappedTarget, fromUnits(maxByUsdUnits)), maxVenueQty);
-  const quantity = floorToStep(rawBatch, instrument.quantityStep);
-  if (cmp(quantity, instrument.minQuantity) < 0) {
-    // 若按美元分批上限截断后不足最小下单量，但总待减量满足最小下单量，则按最小可成交步长尝试；否则停在待人工确认。
-    const totalFloored = floorToStep(min(cappedTarget, maxVenueQty), instrument.quantityStep);
+  const maxByUsdContracts = denom > 0n ? fromUnits((batchCapUnits * scale) / denom) : targetContracts;
+  const maxVenueContracts = cmp(instrument.maxQuantity, '0') > 0 ? instrument.maxQuantity : targetContracts;
+  const rawBatchContracts = min(min(targetContracts, maxByUsdContracts), maxVenueContracts);
+  const batchContracts = floorToStep(rawBatchContracts, instrument.quantityStep);
+  if (cmp(batchContracts, instrument.minQuantity) < 0) {
+    const totalFloored = floorToStep(min(targetContracts, maxVenueContracts), instrument.quantityStep);
     if (cmp(totalFloored, instrument.minQuantity) < 0) {
       return {
         ok: false,
         reasonCode: 'below_min_quantity',
-        reason: `待减敞口 ${cappedTarget} 按步长取整后低于交易所最小下单量 ${instrument.minQuantity}，保留待人工确认`,
+        reason: `待减敞口 ${cappedBaseTarget} 按面值与步长取整后低于交易所最小下单量 ${instrument.minQuantity}，保留待人工确认`,
       };
     }
   }
-  const finalQty = cmp(quantity, instrument.minQuantity) >= 0
-    ? quantity
-    : floorToStep(min(cappedTarget, maxVenueQty), instrument.quantityStep);
+  const orderQuantity = cmp(batchContracts, instrument.minQuantity) >= 0
+    ? batchContracts
+    : floorToStep(min(targetContracts, maxVenueContracts), instrument.quantityStep);
+  const quantity = mul(orderQuantity, instrument.contractSize);
 
   const tickUnits = units(instrument.tickSize);
   if (tickUnits <= 0n) {
@@ -293,7 +298,8 @@ export function planNativeAdlReduction({
   return {
     ok: true,
     tier: tier.tier,
-    quantity: finalQty,
+    quantity,
+    orderQuantity,
     limitPrice,
     reduceOnly: true,
     timeInForce: 'ioc',
@@ -310,6 +316,7 @@ export interface NativeAdlAttemptRecord {
   clientOrderId: string;
   remoteId: string | null;
   quantity: string;
+  orderQuantity?: string;
   limitPrice: string;
   filledQuantity: string;
   averagePrice: string | null;
@@ -331,6 +338,9 @@ export interface NativeAdlIncident {
   longVenue: Venue;
   longAccountKey: string;
   longAccountMasked: string;
+  longPositionMode?: 'one-way' | 'hedge';
+  longContractSize?: string;
+  longGateSpec?: Instrument;
   previousShortQuantity: string;
   confirmedShortQuantity: string;
   targetReduceQuantity: string;
@@ -535,7 +545,8 @@ export interface NativeBoundPositionsSlot {
 interface BaselineSlot {
   shortAccountKey: string;
   longAccountKey: string;
-  shortQuantity: string;
+  rawShortQuantity: string;
+  pairedQuantity: string;
   longQuantity: string;
   shortUnrealizedPnl: string | null;
   shortEntryPrice: string | null;
@@ -552,6 +563,13 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   const byVenue = new Map(deps.connectors.map(item => [item.venue, item]));
   const baselines = new Map<string, BaselineSlot>();
   let tableReady = false;
+  let serialQueue: Promise<unknown> = Promise.resolve();
+
+  function runExclusive<T>(work: () => Promise<T>): Promise<T> {
+    const next = serialQueue.then(work, work);
+    serialQueue = next.catch(() => undefined);
+    return next;
+  }
 
   try {
     db.exec(`CREATE TABLE IF NOT EXISTS native_adl_incidents (
@@ -613,7 +631,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       db.prepare('SELECT 1 FROM locks WHERE resource = ? OR resource = ? LIMIT 1').get(`${shortKey}:${symbol}`, `${longKey}:${symbol}`),
     );
     const hasJob = Boolean(
-      db.prepare("SELECT 1 FROM jobs WHERE final = 0 AND json_extract(json, '$.symbol') = ? LIMIT 1").get(symbol),
+      db.prepare(`SELECT 1 FROM jobs WHERE final = 0 AND (
+        (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
+        OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
+      ) LIMIT 1`).get(symbol, shortKey, longKey, symbol, shortKey, longKey),
     );
     const knownClientIds = new Set<string>();
     const knownRemoteIds = new Set<string>();
@@ -628,21 +649,56 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     return { hasJob, hasLock, knownClientIds, knownRemoteIds };
   }
 
+  function hasLocalSettledJobSince(symbol: string, shortKey: string, longKey: string, sinceMs: number): boolean {
+    return Boolean(
+      db.prepare(`SELECT 1 FROM jobs WHERE final = 1 AND updated_at >= ? AND (
+        (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
+        OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
+      ) LIMIT 1`).get(sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey),
+    );
+  }
+
+  function noteLocalJobSettled(legs: readonly { accountKey: string; symbol: string }[]): void {
+    for (const [pKey, slot] of [...baselines.entries()]) {
+      const [symbol] = pKey.split(':');
+      if (legs.some(leg => leg.symbol === symbol && (leg.accountKey === slot.shortAccountKey || leg.accountKey === slot.longAccountKey))) {
+        baselines.delete(pKey);
+      }
+    }
+  }
+
   async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const signal = anySignal([], callTimeoutMs);
     return work(signal);
   }
 
-  async function readLivePosition(connector: VenueConnector, binding: AccountBinding, symbol: string, side: 'long' | 'short'): Promise<string> {
-    const snapshot = parseAccountSnapshot(await withTimeout(signal => connector.account(binding, [symbol], { signal, refreshMode: true })), binding.venue);
+  interface LiveLegSnapshot {
+    baseQuantity: string;
+    rawContracts: string;
+    positionMode: 'one-way' | 'hedge';
+    instrument: Instrument;
+    hasOpenOrders: boolean;
+  }
+
+  async function readLiveLeg(connector: VenueConnector, binding: AccountBinding, symbol: string, side: 'long' | 'short'): Promise<LiveLegSnapshot> {
+    const [snapshotRaw, instRaw] = await Promise.all([
+      withTimeout(signal => connector.account(binding, [symbol], { signal, refreshMode: true })),
+      withTimeout(signal => connector.instrument(symbol, { signal })),
+    ]);
+    const snapshot = parseAccountSnapshot(snapshotRaw, binding.venue);
     if (snapshot.accountId !== binding.accountId) {
       reject('account_identity', `${VENUE_NAMES[binding.venue]} 账户身份与绑定不符`, 409);
     }
-    return positionOf(snapshot, symbol, side);
+    const instrument = parseInstrument(instRaw, binding.venue, symbol);
+    const positionMode = snapshot.positionModes[symbol] ?? reject('position_mode', `${VENUE_NAMES[binding.venue]} ${symbol} 持仓模式无法确认`, 409);
+    const rawContracts = positionOf(snapshot, symbol, side);
+    const baseQuantity = mul(rawContracts, instrument.contractSize);
+    const hasOpenOrders = snapshot.openOrders.some(order => order.symbol === symbol);
+    return { baseQuantity, rawContracts, positionMode, instrument, hasOpenOrders };
   }
 
   /** 按原客户订单号有界复查未决的只减仓委托，并在最后一次查询后重读现场持仓（L039 / L091）。 */
-  async function reconcileIncident(id: string): Promise<NativeAdlIncident | null> {
+  async function reconcileIncidentInternal(id: string): Promise<NativeAdlIncident | null> {
     assertWriter();
     const current = readIncident(id);
     if (!current || current.status !== 'awaiting_reconcile') return current;
@@ -665,7 +721,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       symbol: current.symbol,
       side: 'sell',
       positionSide: 'long',
-      quantity: op.quantity,
+      quantity: op.orderQuantity ?? op.quantity,
       type: 'limit',
       limitPrice: op.limitPrice,
       timeInForce: 'ioc',
@@ -675,7 +731,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     let queryError: string | null = null;
     try {
       if (longConnector.capabilities.queryByClientOrderId !== false || op.remoteId !== null) {
-        report = await withTimeout(signal => longConnector.query(longBinding, request, { signal, remoteId: op.remoteId }));
+        report = await withTimeout(signal => longConnector.query(longBinding, request, {
+          signal,
+          remoteId: op.remoteId,
+          ...(current.longPositionMode ? { positionMode: current.longPositionMode } : {}),
+          ...(current.longVenue === 'gate' && current.longGateSpec ? { expectedGateSpec: current.longGateSpec } : {}),
+        }));
       } else {
         queryError = `${VENUE_NAMES[current.longVenue]} 不支持按自编号查单且无交易所订单号`;
       }
@@ -685,11 +746,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
     if (report && report.terminal) {
       const orderStatus = report.status === 'filled' ? 'filled' : report.status === 'rejected' ? 'rejected' : 'canceled';
+      const filledBase = mul(report.filledQuantity, current.longContractSize ?? '1');
       const updated = stepNativeAdlIncident(current, {
         type: 'order_terminal',
         clientOrderId: op.clientOrderId,
         remoteId: report.remoteId,
-        filledQuantity: report.filledQuantity,
+        filledQuantity: filledBase,
         averagePrice: report.averagePrice,
         orderStatus,
         reasonCode: report.reasonCode,
@@ -716,7 +778,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
     // L091：原号有界复查耗尽后，重读对侧账户最新现场持仓，绝不盲目重发，停在 manual_review 交人工确认。
     let liveLong: string | null = null;
-    try { liveLong = await readLivePosition(longConnector, longBinding, current.symbol, 'long'); }
+    try { liveLong = (await readLiveLeg(longConnector, longBinding, current.symbol, 'long')).baseQuantity; }
     catch { liveLong = null; }
     const detail = [
       queryError ?? (report ? `委托仍为 ${report.status}` : '多次按原号查无该委托'),
@@ -758,18 +820,19 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         return halted;
       }
 
-      // L091 / L054：每一档发单前重读对侧多头实时持仓、合约规则与最新盘口，绝不超平或反向开空！
+      // L091 / L054：每一档发单前重读对侧多头实时持仓、真实持仓模式（one-way / hedge）、合约规则与最新盘口，绝不超平或反向开空！
       let liveLong: string;
+      let longMode: 'one-way' | 'hedge';
       let instrument: Instrument;
       let quote: Quote;
       try {
-        const [pos, instRaw, quoteRaw] = await Promise.all([
-          readLivePosition(longConnector, longBinding, current.symbol, 'long'),
-          withTimeout(signal => longConnector.instrument(current.symbol, { signal })),
+        const [longLeg, quoteRaw] = await Promise.all([
+          readLiveLeg(longConnector, longBinding, current.symbol, 'long'),
           withTimeout(signal => longConnector.quote(current.symbol, { signal, quantity: current.remainingQuantity })),
         ]);
-        liveLong = pos;
-        instrument = parseInstrument(instRaw, current.longVenue, current.symbol);
+        liveLong = longLeg.baseQuantity;
+        longMode = longLeg.positionMode;
+        instrument = longLeg.instrument;
         quote = parseQuote(quoteRaw, current.longVenue, current.symbol);
       } catch (error) {
         const note = error instanceof Error ? error.message.slice(0, 140) : '对侧账户或盘口读取失败';
@@ -797,6 +860,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (cmp(effectiveRemaining, '0') <= 0) {
         const done: NativeAdlIncident = {
           ...current,
+          longPositionMode: longMode,
+          longContractSize: instrument.contractSize,
           remainingQuantity: '0',
           lastLongPosition: liveLong,
           status: 'completed',
@@ -835,6 +900,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         clientOrderId,
         remoteId: null,
         quantity: plan.quantity,
+        orderQuantity: plan.orderQuantity,
         limitPrice: plan.limitPrice,
         filledQuantity: '0',
         averagePrice: null,
@@ -844,9 +910,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         updatedAt: sentAt,
         note: null,
       };
-      // L212：发单前在同一同步写栅栏内先落盘 clientOrderId 与 sending 状态！
+      // L212：发单前在同一同步写栅栏内先落盘 clientOrderId、真实 positionMode 与 sending 状态！
       const preparedIncident: NativeAdlIncident = {
         ...current,
+        longPositionMode: longMode,
+        longContractSize: instrument.contractSize,
+        ...(current.longVenue === 'gate' ? { longGateSpec: instrument } : {}),
         remainingQuantity: effectiveRemaining,
         lastLongPosition: liveLong,
         sendAttempts: current.sendAttempts + 1,
@@ -860,7 +929,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         symbol: current.symbol,
         side: 'sell',
         positionSide: 'long',
-        quantity: plan.quantity,
+        quantity: plan.orderQuantity,
         type: 'limit',
         limitPrice: plan.limitPrice,
         timeInForce: 'ioc',
@@ -878,12 +947,13 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
             }
           },
           ackOnly: true,
-          positionMode: 'one-way',
+          positionMode: longMode,
+          ...(current.longVenue === 'gate' ? { expectedGateSpec: instrument } : {}),
           ...(instrument.assetClass ? { expectedAssetClass: instrument.assetClass } : {}),
         }));
 
         if (!report.terminal) {
-          // 如 Hyperliquid 部分成交返回 acknowledged，立即按原号查单确认实成量。
+          // 如 Hyperliquid / Bybit / OKX 返回 acknowledged，立即按原号查单确认实成量。
           fence(() => saveIncident({
             ...preparedIncident,
             attempts: preparedIncident.attempts.map(item => item.clientOrderId === clientOrderId ? { ...item, remoteId: report.remoteId } : item),
@@ -896,15 +966,16 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
             at: now(),
           });
           fence(() => saveIncident(uncertain));
-          return reconcileIncident(id);
+          return reconcileIncidentInternal(id);
         }
 
         const orderStatus = report.status === 'filled' ? 'filled' : report.status === 'rejected' ? 'rejected' : 'canceled';
+        const filledBase = mul(report.filledQuantity, instrument.contractSize);
         const progressed = stepNativeAdlIncident(preparedIncident, {
           type: 'order_terminal',
           clientOrderId,
           remoteId: report.remoteId,
-          filledQuantity: report.filledQuantity,
+          filledQuantity: filledBase,
           averagePrice: report.averagePrice,
           orderStatus,
           reasonCode: report.reasonCode,
@@ -949,7 +1020,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
           at: now(),
         });
         fence(() => saveIncident(uncertain));
-        return reconcileIncident(id);
+        return reconcileIncidentInternal(id);
       }
     }
     return readIncident(id);
@@ -961,7 +1032,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
    * 2. 实时重读两所账户持仓核实盈利空腿真实被动减仓与对侧未配平多头敞口（L054）；
    * 3. 暂停同配对自动规则并立即启动三档递进保护限价 `reduceOnly` IOC 同步削减对侧多头。
    */
-  async function evaluateAndGuard(trigger: NativeAdlTriggerInput): Promise<{
+  async function evaluateAndGuardInternal(trigger: NativeAdlTriggerInput): Promise<{
     triggered: boolean;
     excludedBy?: AdlExclusionReason | 'missing_account' | 'incident_active' | 'read_failed';
     incident: NativeAdlIncident | null;
@@ -980,7 +1051,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const existing = activeIncidentForPair(trigger.symbol, [trigger.longVenue, trigger.shortVenue]);
     if (existing) {
       if (existing.status === 'awaiting_reconcile') {
-        const next = await reconcileIncident(existing.id);
+        const next = await reconcileIncidentInternal(existing.id);
         return { triggered: false, excludedBy: 'incident_active', incident: next };
       }
       return { triggered: false, excludedBy: 'incident_active', incident: existing };
@@ -989,27 +1060,41 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const pKey = pairKeyOf(trigger.symbol, trigger.longVenue, trigger.shortVenue);
     const baseSlot = baselines.get(pKey);
     const previousShortQuantity = trigger.previousShortQuantity
-      ?? (baseSlot?.shortAccountKey === shortKey && baseSlot.longAccountKey === longKey ? baseSlot.shortQuantity : '0');
+      ?? (baseSlot?.shortAccountKey === shortKey && baseSlot.longAccountKey === longKey ? baseSlot.rawShortQuantity : '0');
 
     const local = hasLocalExecutorActivity(trigger.symbol, shortKey, longKey, trigger.eventClientOrderId, trigger.eventRemoteId);
     if (local.hasJob || local.hasLock) {
       return { triggered: false, excludedBy: 'local_inflight', incident: null };
     }
 
-    // L054：必须重读两所实时账户持仓核实空腿下降与多腿未配平差额。
-    let liveShortQuantity: string;
-    let liveLongQuantity: string;
+    // L054：必须重读两所实时账户持仓、持仓模式与活动挂单，核实空腿下降与多腿未配平差额。
+    let shortLeg: LiveLegSnapshot;
+    let longLeg: LiveLegSnapshot;
     try {
-      [liveShortQuantity, liveLongQuantity] = await Promise.all([
-        readLivePosition(shortConnector, shortBinding, trigger.symbol, 'short'),
-        readLivePosition(longConnector, longBinding, trigger.symbol, 'long'),
+      [shortLeg, longLeg] = await Promise.all([
+        readLiveLeg(shortConnector, shortBinding, trigger.symbol, 'short'),
+        readLiveLeg(longConnector, longBinding, trigger.symbol, 'long'),
       ]);
     } catch {
       return { triggered: false, excludedBy: 'read_failed', incident: null };
     }
+    const liveShortQuantity = shortLeg.baseQuantity;
+    const liveLongQuantity = longLeg.baseQuantity;
 
-    // 重读期间再次检查本机在途锁，防止与刚刚确认的本地任务竞态（L205 / L091）。
+    // 若非显式 ADL 成交标记且空腿存在活动挂单，排除手工业内挂单减仓竞态。
+    if (!isAdlEventTag(trigger.eventTag) && !isAdlEventTag(trigger.eventClientOrderId) && shortLeg.hasOpenOrders) {
+      return { triggered: false, excludedBy: 'local_inflight', incident: null };
+    }
+
+    // 重读期间再次检查本机在途锁与刚刚结清的本机任务，防止与本地平仓竞态（L205 / L091）。
     const recheckLocal = hasLocalExecutorActivity(trigger.symbol, shortKey, longKey, trigger.eventClientOrderId, trigger.eventRemoteId);
+    const settledSinceBaseline = !isAdlEventTag(trigger.eventTag)
+      && baseSlot !== undefined
+      && hasLocalSettledJobSince(trigger.symbol, shortKey, longKey, baseSlot.observedAt);
+    if (settledSinceBaseline) {
+      return { triggered: false, excludedBy: 'local_inflight', incident: null };
+    }
+
     const classified = classifyExternalAdlEvent({
       symbol: trigger.symbol,
       shortVenue: trigger.shortVenue,
@@ -1054,6 +1139,9 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         longVenue: trigger.longVenue,
         longAccountKey: longKey,
         longAccountMasked: maskAccountId(longBinding.accountId),
+        longPositionMode: longLeg.positionMode,
+        longContractSize: longLeg.instrument.contractSize,
+        ...(trigger.longVenue === 'gate' ? { longGateSpec: longLeg.instrument } : {}),
         previousShortQuantity,
         confirmedShortQuantity: liveShortQuantity,
         targetReduceQuantity: classified.targetReduceQuantity,
@@ -1077,7 +1165,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       baselines.set(pKey, {
         shortAccountKey: shortKey,
         longAccountKey: longKey,
-        shortQuantity: liveShortQuantity,
+        rawShortQuantity: liveShortQuantity,
+        pairedQuantity: min(liveShortQuantity, liveLongQuantity),
         longQuantity: liveLongQuantity,
         shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? null,
         shortEntryPrice: trigger.shortEntryPrice ?? null,
@@ -1088,20 +1177,41 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     });
 
     const settled = await driveReduction(incident.id);
+    if (settled) {
+      const postLongQty = cmp(liveLongQuantity, settled.reducedQuantity) > 0
+        ? sub(liveLongQuantity, settled.reducedQuantity)
+        : '0';
+      if (cmp(liveShortQuantity, '0') > 0 && cmp(postLongQty, '0') > 0) {
+        baselines.set(pKey, {
+          shortAccountKey: shortKey,
+          longAccountKey: longKey,
+          rawShortQuantity: liveShortQuantity,
+          pairedQuantity: min(liveShortQuantity, postLongQty),
+          longQuantity: postLongQty,
+          shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? baseSlot?.shortUnrealizedPnl ?? null,
+          shortEntryPrice: trigger.shortEntryPrice ?? baseSlot?.shortEntryPrice ?? null,
+          shortMarkPrice: trigger.shortMarkPrice ?? baseSlot?.shortMarkPrice ?? null,
+          observedAt: now(),
+        });
+      } else {
+        baselines.delete(pKey);
+      }
+    }
     return { triggered: true, incident: settled ?? incident };
   }
 
   /**
    * 接入 `nativePortfolio` 周期持仓巡检：
    * - 推进所有 `awaiting_reconcile` 未决原单的有界复查；
-   * - 当双所账户完整读取且无本地在途任务时，记录已配对盈利空腿基线；若观测到盈利空腿突降且对侧多头悬空，二次重读账户现场（L054）并触发同步只减仓。
+   * - 当双所账户完整读取且无本地在途任务时，记录已配对盈利空腿基线；
+   * - 扣除本机已结清平仓任务与多腿同步减少量（严防双腿同步平仓后误卖用户手动多头底仓！），仅对单边被动空腿减仓二次重读现场（L054）并触发同步只减仓。
    */
-  async function inspectPortfolio(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
+  async function inspectPortfolioInternal(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!tableReady) return;
     assertWriter();
     for (const item of listIncidents(20)) {
       if (item.status === 'awaiting_reconcile') {
-        await reconcileIncident(item.id);
+        await reconcileIncidentInternal(item.id);
       } else if (item.status === 'reducing') {
         await driveReduction(item.id);
       }
@@ -1138,7 +1248,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       }
     }
 
-    // 检查已有基线中的配对是否出现盈利空腿被动突降（含空腿被全部 ADL 归零的场景）。
+    // 检查已有基线中的配对是否出现单边盈利空腿被动突降（严格排除本机已结清任务与双腿同步平仓！）。
     for (const [pKey, prev] of [...baselines.entries()]) {
       const [symbol, longVenueRaw, shortVenueRaw] = pKey.split(':');
       const longVenue = longVenueRaw as Venue, shortVenue = shortVenueRaw as Venue;
@@ -1150,14 +1260,42 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const curShortQty = shortRow?.quantity ?? '0';
       const curLongQty = longRow?.quantity ?? '0';
       const local = hasLocalExecutorActivity(symbol!, prev.shortAccountKey, prev.longAccountKey);
-      if (!local.hasJob && !local.hasLock
-        && cmp(curShortQty, prev.shortQuantity) < 0
-        && cmp(curLongQty, curShortQty) > 0) {
-        await evaluateAndGuard({
+      if (local.hasJob || local.hasLock) continue;
+
+      // 若自上次基线采样以来本机刚结清过该配对任务，按最新仓位重锚基线，绝不将本机平仓误判为外部 ADL。
+      if (hasLocalSettledJobSince(symbol!, prev.shortAccountKey, prev.longAccountKey, prev.observedAt)) {
+        if (cmp(curShortQty, '0') > 0 && cmp(curLongQty, '0') > 0) {
+          baselines.set(pKey, {
+            shortAccountKey: prev.shortAccountKey,
+            longAccountKey: prev.longAccountKey,
+            rawShortQuantity: curShortQty,
+            pairedQuantity: min(curShortQty, curLongQty),
+            longQuantity: curLongQty,
+            shortUnrealizedPnl: shortRow?.unrealizedPnl ?? null,
+            shortEntryPrice: shortRow?.entryPrice ?? null,
+            shortMarkPrice: shortRow?.markPrice ?? null,
+            observedAt: now(),
+          });
+        } else {
+          baselines.delete(pKey);
+        }
+        continue;
+      }
+
+      // 扣除多腿同步下降量（shortDrop - longDrop）并限制在原已配对额度内，绝不侵占用户预存手动多头余量！
+      const shortDrop = cmp(prev.rawShortQuantity, curShortQty) > 0 ? sub(prev.rawShortQuantity, curShortQty) : '0';
+      const longDrop = cmp(prev.longQuantity, curLongQty) > 0 ? sub(prev.longQuantity, curLongQty) : '0';
+      const unilateralShortDrop = cmp(shortDrop, longDrop) > 0 ? sub(shortDrop, longDrop) : '0';
+      const pairedBroken = cmp(prev.pairedQuantity, curShortQty) > 0 ? sub(prev.pairedQuantity, curShortQty) : '0';
+      const passiveReduceCap = min(unilateralShortDrop, pairedBroken);
+
+      if (cmp(passiveReduceCap, '0') > 0 && cmp(curLongQty, curShortQty) > 0) {
+        await evaluateAndGuardInternal({
           symbol: symbol!,
           shortVenue,
           longVenue,
-          previousShortQuantity: prev.shortQuantity,
+          previousShortQuantity: prev.rawShortQuantity,
+          eventQuantity: passiveReduceCap,
           shortUnrealizedPnl: shortRow?.unrealizedPnl ?? prev.shortUnrealizedPnl,
           shortEntryPrice: shortRow?.entryPrice ?? prev.shortEntryPrice,
           shortMarkPrice: shortRow?.markPrice ?? prev.shortMarkPrice,
@@ -1168,14 +1306,15 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         baselines.set(pKey, {
           shortAccountKey: prev.shortAccountKey,
           longAccountKey: prev.longAccountKey,
-          shortQuantity: min(curShortQty, curLongQty),
+          rawShortQuantity: curShortQty,
+          pairedQuantity: min(curShortQty, curLongQty),
           longQuantity: curLongQty,
           shortUnrealizedPnl: shortRow?.unrealizedPnl ?? null,
           shortEntryPrice: shortRow?.entryPrice ?? null,
           shortMarkPrice: shortRow?.markPrice ?? null,
           observedAt: now(),
         });
-      } else if (cmp(curShortQty, '0') === 0 && cmp(curLongQty, '0') === 0) {
+      } else {
         baselines.delete(pKey);
       }
     }
@@ -1194,7 +1333,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       baselines.set(pKey, {
         shortAccountKey: s.accountKey,
         longAccountKey: l.accountKey,
-        shortQuantity: min(s.quantity, l.quantity),
+        rawShortQuantity: s.quantity,
+        pairedQuantity: min(s.quantity, l.quantity),
         longQuantity: l.quantity,
         shortUnrealizedPnl: s.unrealizedPnl,
         shortEntryPrice: s.entryPrice,
@@ -1250,9 +1390,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   }
 
   return {
-    evaluateAndGuard,
-    inspectPortfolio,
-    reconcileIncident,
+    evaluateAndGuard: (trigger: NativeAdlTriggerInput) => runExclusive(() => evaluateAndGuardInternal(trigger)),
+    inspectPortfolio: (bound: readonly NativeBoundPositionsSlot[]) => runExclusive(() => inspectPortfolioInternal(bound)),
+    reconcileIncident: (id: string) => runExclusive(() => reconcileIncidentInternal(id)),
+    noteLocalJobSettled,
     acknowledge,
     guardPair,
     view,

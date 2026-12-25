@@ -48,6 +48,7 @@ export type NativeRuleBooks = readonly [Quote, Quote];
 export interface NativeRuleHooks extends NativeRuleExecution {
   funding?(pair: NativePair): import('./funding-guard.ts').FundingSignal | null;
   fundingSwitch?(pair: NativePair, currentGapPct: number): import('./funding-guard.ts').FundingSwitchSignal | null;
+  boundVenues?(): readonly Venue[];
   now(): number;
   /** Elapsed milliseconds. The production default is performance.now(). */
   monotonicNow?(): number;

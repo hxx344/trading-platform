@@ -28,7 +28,7 @@ import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, t
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
 import { ladderLines, NativeLadderEditor, NativeLadderSummary } from './NativeLadder.tsx';
-import { newRequestId } from '../shared/request-ids.ts';
+import { newRequestId, RequestIds } from '../shared/request-ids.ts';
 import { tradeRequestIdForDomain } from '../../../src/trade-request.ts';
 import type { NativePairFunding, NativeSpreadFunding } from '../../../src/native-spread/funding.ts';
 
@@ -1025,6 +1025,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const [refreshing, setRefreshing] = useState(false), [refreshError, setRefreshError] = useState('');
   const [prefillNonce, setPrefillNonce] = useState(0);
   const [formLocked, setFormLocked] = useState(false);
+  const [adlAckId, setAdlAckId] = useState<string | null>(null), [adlError, setAdlError] = useState('');
+  const adlAckIds = useRef<RequestIds | null>(null);
   const sessionExpired = useCallback(() => { track(null); setError(''); setRefreshError(''); onExpired(); }, [onExpired]);
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
@@ -1110,7 +1112,6 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       && job.strategyPending === false
     ),
   ).length;
-  const [adlAckId, setAdlAckId] = useState<string | null>(null), [adlError, setAdlError] = useState('');
   const pendingAdlCount = state.adl?.pendingReviewCount ?? 0;
   const attentionTotal = pendingUnmatchedCount + reviewRuleCount + pendingAttentionJobCount + pendingAdlCount;
 
@@ -1118,8 +1119,9 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     if (adlAckId) return;
     setAdlAckId(incidentId); setAdlError('');
     try {
-      const requestId = tradeRequestIdForDomain('execution', newRequestId());
-      await api<Desk>('/api/native-spread/adl/acknowledge', { body: { id: incidentId, requestId } });
+      const ids = (adlAckIds.current ??= new RequestIds(() => tradeRequestIdForDomain('execution', newRequestId())));
+      await ids.run('adl-ack:' + incidentId, incidentId, requestId =>
+        api<Desk>('/api/native-spread/adl/acknowledge', { body: { id: incidentId, requestId } }));
       if (dialog.isAlive()) await refresh();
     } catch (cause) {
       if (!dialog.isAlive()) return;

@@ -156,9 +156,10 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         const quote = saved ? { ...validateHyperliquidHynixQuote(saved), status: saved.status === 'live' ? 'live' as const : 'snapshot' as const } : null;
         return exchanges.quote(p.market, exchange, quote);
       }
-      case 'monitor.perpetual.capabilities': none(input); return { quotePatches: 1 };
+      case 'monitor.perpetual.capabilities': none(input); return { quotePatches: 1, backgroundBooks: 1 };
       case 'monitor.perpetual.fx':
-      case 'monitor.perpetual.books': {
+      case 'monitor.perpetual.books':
+      case 'monitor.perpetual.backgroundBooks': {
         if (!execution) throw Object.assign(new Error('合约价差采集未运行'), { status: 503 });
         if (op.endsWith('.fx')) { none(input); return execution.fx(); }
         const { legs } = fields(input, ['legs']);
@@ -168,7 +169,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
           if (typeof key.exchange !== 'string' || typeof key.symbol !== 'string' || typeof key.identity !== 'string') throw new Error('公开合约身份无效');
           return { exchange: key.exchange, symbol: key.symbol, identity: key.identity };
         });
-        return execution.books(keys);
+        return op.endsWith('.backgroundBooks') ? execution.backgroundBooks(keys) : execution.books(keys);
       }
       case 'monitor.perpetual.metrics': {
         const p = fields(input, ['exchange', 'symbol', 'identity', 'readerState']), market = contract(p, perpetualMetricsIdentity);

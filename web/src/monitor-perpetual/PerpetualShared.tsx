@@ -2,9 +2,10 @@ import { useSyncExternalStore } from 'react';
 import { fundingWindowTotal, type PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import type { OpportunityQuality } from '../../../src/vendor/perpetual-quality.ts';
-import { classifyPerpetualQuote, normalizedFunding8h, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { classifyPerpetualQuote, isQuoteReduceOnly, normalizedFunding8h, quotePriceTime, quoteTopNotionalUsd, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import { SCANNER_COLUMNS, type ScannerColumnId } from './perpetual-scanner.ts';
+import { formatCompactUsd } from './perpetual-truth.ts';
 import type { scannerCapitalMetrics } from './perpetual-capital.ts';
 import type { VarPairMeta } from './perpetual-variational.ts';
 import type { StabilityFilter } from '../var-screener/var-screener.ts';
@@ -14,7 +15,7 @@ export type ScannerRowCapital = { capitalPercent: number | null; reason: string 
 export type ScannerRowRoc = { rocPercent: number | null; fundingRocAnnualizedPercent: number | null; fundingAvailable: boolean; reason: string };
 export type ScannerRowBreakEven = ReturnType<typeof scannerCapitalMetrics>['breakEven'];
 
-export const sortableScannerColumns = new Set<string>(['fundingSpread', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d']);
+export const sortableScannerColumns = new Set<string>(['fundingSpread', 'depth', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d', 'quality']);
 export const primaryColumns: readonly ScannerColumnId[] = ['pair', 'spread', 'fundingSpread', 'quote'];
 export const rankColumns = [
   ...primaryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),
@@ -24,7 +25,7 @@ export const rankColumns = [
 export const emptyQuotes: PerpetualQuote[] = [];
 export const emptyExchanges: PerpetualExchange[] = [];
 export const emptySpreads: PerpetualSpread[] = [];
-export const emptyRanking = { ranking: emptySpreads, equityReviews: [] as string[] };
+export const emptyRanking = { ranking: emptySpreads, equityReviews: [] as string[], anomalyReviews: [] as string[] };
 export const emptyVarMeta = new Map<string, VarPairMeta>();
 export const emptyVarMetrics: Record<string, PerpetualMarketMetricsLeg> = {};
 export const exchangeLabels = { connecting: '连接中', live: '实时', stale: '已过期', error: '连接异常', disabled: '未启用' };
@@ -80,11 +81,19 @@ export function QualityCell({ quality, pairLabel, onInspect }: { quality: Opport
 }
 
 export function DelistingNotice({ quote, now }: { quote: PerpetualQuote; now: number }) {
-  if (!quote.delisting) return null;
+  const reduceOnly = isQuoteReduceOnly(quote, now);
+  if (!quote.delisting && !reduceOnly) return null;
+  if (!quote.delisting && reduceOnly) {
+    const roAt = typeof quote.reduceOnlyAt === 'number' && Number.isFinite(quote.reduceOnlyAt) && quote.reduceOnlyAt > 0 ? quote.reduceOnlyAt : null;
+    return <div className="perp-delisting is-due">
+      <span className="perp-delisting-label">仅平仓 / 只减仓</span>
+      {roAt !== null ? <span className="perp-delisting-time"><time dateTime={new Date(roAt).toISOString()}>{delistingFormat.format(roAt)}</time> <span className="perp-delisting-zone">北京时间</span></span> : null}
+    </div>;
+  }
   const at = typeof quote.delistingAt === 'number' && Number.isFinite(quote.delistingAt) && quote.delistingAt > 0 ? quote.delistingAt : null;
   const due = at !== null && now >= at;
   return <div className={`perp-delisting${due ? ' is-due' : ''}`}>
-    <span className="perp-delisting-label">{due ? '已到下架时间' : '即将下架'}</span>
+    <span className="perp-delisting-label">{due ? '已到下架时间' : reduceOnly ? '只减仓 · 即将下架' : '即将下架'}</span>
     <span className="perp-delisting-time">{at === null ? '下架时间待公布' : <><time dateTime={new Date(at).toISOString()}>{delistingFormat.format(at)}</time> <span className="perp-delisting-zone">北京时间</span></>}</span>
   </div>;
 }
@@ -117,9 +126,11 @@ export function QuoteDetails({ quotes, venues, mode, now, staleAfterMs, standalo
         const fresh = venue?.status === 'live' && freshness === 'fresh';
         const priceTime = quotePriceTime(quote, mode);
         const normalized = normalizedFunding8h(quote, now);
+        const bidTop = quoteTopNotionalUsd(quote, 'sell');
+        const askTop = quoteTopNotionalUsd(quote, 'buy');
         return <tr key={`${quote.exchange}:${quote.symbol}:${quote.quoteCurrency}`} className={fresh ? undefined : 'perp-quote-stale'}>
           <th scope="row" className="perp-quote-identity"><strong>{quote.displayBase ?? quote.base}</strong><span>{venue?.name ?? quote.exchange}</span><small>{quote.symbol} · {quote.quoteCurrency}</small>{quote.comparable === false ? <small className="perp-unit-note">独立合约 · 不参与跨所排行</small> : null}{quote.contractUnit || quote.collateralCurrency ? <small>{quote.contractUnit ? `单位 ${quote.contractUnit}` : ''}{quote.collateralCurrency ? ` · 抵押 ${quote.collateralCurrency}` : ''}</small> : null}<DelistingNotice quote={quote} now={now}/></th>
-          <td data-label="买一 / 卖一">{price(quote.bid)} / {price(quote.ask)}<small>{quote.quoteCurrency}</small></td>
+          <td data-label="买一 / 卖一">{price(quote.bid)} / {price(quote.ask)}<small>{quote.quoteCurrency}{bidTop !== null || askTop !== null ? ` · 一档 ${formatCompactUsd(bidTop)} / ${formatCompactUsd(askTop)}` : ''}</small></td>
           <td data-label="标记价">{price(quote.mark)}<small>{quote.quoteCurrency}</small></td>
           <td data-label="资金费 / 原周期">{normalized === null ? '—' : percent(quote.fundingRate! * 100, 4)}<small>{quote.fundingIntervalHours ? `每 ${quote.fundingIntervalHours}h` : '周期未知'}</small></td>
           <td data-label="折算 / 8h">{normalized === null ? '—' : percent(normalized * 100, 4)}</td>

@@ -20,6 +20,13 @@ export interface PerpetualFilters {
   sortBy?: "gross" | "net" | "funding";
   favoritePairs?: string[];
   blockedPairs?: string[];
+  /** Optional truth/tradability guards (off by default to preserve legacy callers). */
+  excludeDelisting?: boolean;
+  maxLegSpreadPercent?: number | null;
+  maxMarkDeviationPercent?: number | null;
+  minTopBookUsd?: number | null;
+  maxBookAgeMs?: number | null;
+  maxPairSkewMs?: number | null;
 }
 
 export interface PerpetualSpread {
@@ -42,10 +49,18 @@ export interface PerpetualSpread {
   rawSpreadPercent?: number;
   referenceBuyPrice?: number;
   referenceSellPrice?: number;
+  /** Derived L1 microstructure metrics (percentage points / USDT). */
+  longSpreadPct?: number | null;
+  shortSpreadPct?: number | null;
+  longMarkDevPct?: number | null;
+  shortMarkDevPct?: number | null;
+  longTopNotionalUsd?: number | null;
+  shortTopNotionalUsd?: number | null;
+  immediateCrossingCostPct?: number | null;
 }
 
 /** A direction and both contracts identify an opportunity, even within the same base. */
-export const perpetualSpreadKey = (row: Pick<PerpetualSpread, "base" | "long" | "short">): string =>
+export const perpetualSpreadKey = (row: { base: string; long: Pick<PerpetualQuote, "exchange" | "symbol">; short: Pick<PerpetualQuote, "exchange" | "symbol"> }): string =>
   JSON.stringify([row.base, `${row.long.exchange}:${row.long.symbol}`, `${row.short.exchange}:${row.short.symbol}`]);
 
 /** Legacy asset favorites remain active until the user removes them explicitly. */
@@ -59,13 +74,13 @@ const compareLegs = (leftLong: PerpetualQuote, leftShort: PerpetualQuote, rightL
   compareText(leftLong.exchange, rightLong.exchange) || compareText(leftLong.symbol, rightLong.symbol)
   || compareText(leftShort.exchange, rightShort.exchange) || compareText(leftShort.symbol, rightShort.symbol);
 
-export function quotePriceTime(quote: PerpetualQuote, mode: PerpetualPriceMode): number {
+export function quotePriceTime(quote: Pick<PerpetualQuote, "bidAskAt" | "markAt" | "receivedAt">, mode: PerpetualPriceMode): number {
   const priceTime = mode === "book" ? quote.bidAskAt : quote.markAt;
   // A recent funding or ticker message must never make an older order book fresh.
   return typeof priceTime === "number" ? Math.min(priceTime, quote.receivedAt) : NaN;
 }
 
-export function quoteIsFresh(quote: PerpetualQuote, mode: PerpetualPriceMode, now: number, staleAfterMs: number): boolean {
+export function quoteIsFresh(quote: Pick<PerpetualQuote, "bidAskAt" | "markAt" | "receivedAt">, mode: PerpetualPriceMode, now: number, staleAfterMs: number): boolean {
   const timestamp = quotePriceTime(quote, mode);
   return Number.isFinite(timestamp) && Number.isFinite(now) && staleAfterMs > 0 && timestamp > 0 && timestamp <= now + 5_000 && now - timestamp <= staleAfterMs;
 }
@@ -77,12 +92,81 @@ export function normalizedFunding8h(quote: Pick<PerpetualQuote, "fundingRate" | 
   return Number.isFinite(normalized) ? normalized : null;
 }
 
-export function quotePrice(quote: PerpetualQuote, mode: PerpetualPriceMode, side: "buy" | "sell"): number | null {
+export function quotePrice(quote: Pick<PerpetualQuote, "bid" | "ask" | "mark">, mode: PerpetualPriceMode, side: "buy" | "sell"): number | null {
   if (mode === "mark") return positive(quote.mark) ? quote.mark : null;
   // Crossed books indicate an incomplete or invalid upstream update.
   if (positive(quote.bid) && positive(quote.ask) && quote.bid > quote.ask) return null;
   const price = side === "buy" ? quote.ask : quote.bid;
   return positive(price) ? price : null;
+}
+
+export function isQuoteReduceOnly(quote: Pick<PerpetualQuote, "reduceOnly" | "reduceOnlyAt">, now: number): boolean {
+  if (quote.reduceOnly === true) return true;
+  return typeof quote.reduceOnlyAt === "number" && Number.isFinite(quote.reduceOnlyAt) && quote.reduceOnlyAt > 0 && quote.reduceOnlyAt <= now;
+}
+
+export function quoteLegSpreadPercent(quote: Pick<PerpetualQuote, "bid" | "ask">): number | null {
+  if (!positive(quote.bid) || !positive(quote.ask) || quote.ask < quote.bid) return null;
+  const mid = (quote.bid + quote.ask) / 2;
+  return mid > 0 ? ((quote.ask - quote.bid) / mid) * 100 : null;
+}
+
+export function quoteMarkDeviationPercent(
+  quote: PerpetualQuote,
+  side: "buy" | "sell",
+  now: number,
+  staleAfterMs: number,
+): number | null {
+  const execPrice = quotePrice(quote, "book", side);
+  if (execPrice === null || !positive(quote.mark)) return null;
+  if (typeof quote.markAt === "number" && !quoteIsFresh(quote, "mark", now, staleAfterMs)) return null;
+  return (Math.abs(execPrice - quote.mark) / quote.mark) * 100;
+}
+
+export function quoteTopNotionalUsd(
+  quote: Pick<PerpetualQuote, "bid" | "ask" | "bidSize" | "askSize" | "quoteCurrency">,
+  side: "buy" | "sell",
+  fxRate: { bid: number; ask: number } | null = null,
+): number | null {
+  const levelPrice = side === "buy" ? quote.ask : quote.bid;
+  const levelSize = side === "buy" ? quote.askSize : quote.bidSize;
+  if (!positive(levelPrice) || typeof levelSize !== "number" || !Number.isFinite(levelSize) || levelSize <= 0) return null;
+  const rate = quote.quoteCurrency === "USDT" ? 1 : side === "buy" ? fxRate?.ask : fxRate?.bid;
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) return null;
+  const notional = levelPrice * levelSize * rate;
+  return Number.isFinite(notional) && notional > 0 ? notional : null;
+}
+
+const CRYPTO_MARK_CONFLICT_EXEC_RATIO = 1.3;
+const CRYPTO_MARK_CONFLICT_MARK_RATIO = 1.25;
+const CRYPTO_EXTREME_EXEC_RATIO = 2.0;
+
+function cryptoAnomalyReview(
+  base: string,
+  long: PerpetualQuote,
+  short: PerpetualQuote,
+  referenceBuyPrice: number,
+  referenceSellPrice: number,
+  longRate: number,
+  shortRate: number,
+  now: number,
+  staleAfterMs: number,
+): string | null {
+  const execRatio = priceRatio(referenceBuyPrice, referenceSellPrice);
+  if (execRatio < CRYPTO_MARK_CONFLICT_EXEC_RATIO) return null;
+  const names = [`${long.exchange}/${long.symbol}`, `${short.exchange}/${short.symbol}`].sort().join("、");
+  const longMarkFresh = positive(long.mark) && (typeof long.markAt !== "number" || quoteIsFresh(long, "mark", now, staleAfterMs));
+  const shortMarkFresh = positive(short.mark) && (typeof short.markAt !== "number" || quoteIsFresh(short, "mark", now, staleAfterMs));
+  if (longMarkFresh && shortMarkFresh) {
+    const markRatio = priceRatio(long.mark! * longRate, short.mark! * shortRate);
+    if (markRatio >= CRYPTO_MARK_CONFLICT_MARK_RATIO) {
+      return `${base} · ${names} · 两所报价相差 ${execRatio.toFixed(2)} 倍且标记价相差 ${markRatio.toFixed(2)} 倍（疑似同名异币或合约面值口径不同）`;
+    }
+  }
+  if (execRatio >= CRYPTO_EXTREME_EXEC_RATIO) {
+    return `${base} · ${names} · 两所报价相差 ${execRatio.toFixed(2)} 倍（疑似同名异币或异常报价）`;
+  }
+  return null;
 }
 
 function compatiblePair(long: PerpetualExchange, short: PerpetualExchange, mode: PerpetualPairMode): boolean {
@@ -172,20 +256,42 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
   const netSort = filters.sortBy === "net";
   const fundingSort = filters.sortBy === "funding";
   const applyNumericThresholds = filters.applyNumericThresholds !== false;
+  const excludeDelisting = filters.excludeDelisting === true;
+  const maxLegSpreadPercent = typeof filters.maxLegSpreadPercent === "number" && Number.isFinite(filters.maxLegSpreadPercent) && filters.maxLegSpreadPercent > 0 ? filters.maxLegSpreadPercent : null;
+  const maxMarkDeviationPercent = typeof filters.maxMarkDeviationPercent === "number" && Number.isFinite(filters.maxMarkDeviationPercent) && filters.maxMarkDeviationPercent > 0 ? filters.maxMarkDeviationPercent : null;
+  const minTopBookUsd = typeof filters.minTopBookUsd === "number" && Number.isFinite(filters.minTopBookUsd) && filters.minTopBookUsd > 0 ? filters.minTopBookUsd : null;
+  const effectiveStaleMs = typeof filters.maxBookAgeMs === "number" && Number.isFinite(filters.maxBookAgeMs) && filters.maxBookAgeMs > 0
+    ? Math.min(snapshot.staleAfterMs, filters.maxBookAgeMs)
+    : snapshot.staleAfterMs;
+  const effectiveSkewMs = typeof filters.maxPairSkewMs === "number" && Number.isFinite(filters.maxPairSkewMs) && filters.maxPairSkewMs > 0
+    ? Math.min(5_000, filters.maxPairSkewMs)
+    : 5_000;
   const comparableMetric = (value: number | null | undefined) => typeof value === "number" && Number.isFinite(value) ? value : -Infinity;
   const compare = (a: PerpetualSpread, b: PerpetualSpread) =>
     (fundingSort ? comparableMetric(b.fundingSpread8h) - comparableMetric(a.fundingSpread8h) : netSort ? comparableMetric(b.netSpreadPercent) - comparableMetric(a.netSpreadPercent) : b.spreadPercent - a.spreadPercent)
     || compareText(a.base, b.base) || compareLegs(a.long, a.short, b.long, b.short);
-  return { compare, collect(base: string, source: Iterable<PerpetualQuote>, bestPerBase: boolean, reviews?: Set<string>): PerpetualSpread[] {
+  return { compare, collect(base: string, source: Iterable<PerpetualQuote>, bestPerBase: boolean, reviews?: Set<string>, anomalies?: Set<string>): PerpetualSpread[] {
     if (snapshot.status === "unavailable" || (search && !base.includes(search))) return [];
     if (filters.favoritesOnly && !favorites.has(base) && favoritePairs.size === 0) return [];
     const quotes = [];
     for (const quote of source) {
       const venue = venues.get(quote.exchange);
       if (!venue || venue.status !== "live" || quote.comparable === false || (selected && !selected.has(quote.exchange))) continue;
-      if (!quoteIsFresh(quote, filters.priceMode, now, snapshot.staleAfterMs)) continue;
+      if (excludeDelisting && (quote.delisting === true || isQuoteReduceOnly(quote, now))) continue;
+      if (!quoteIsFresh(quote, filters.priceMode, now, effectiveStaleMs)) continue;
+      const quoteFx = filters.crossCurrency || quote.quoteCurrency !== "USDT" ? quoteCurrencyFx(quote.quoteCurrency, fx, now) : null;
       // Resolve each contract once; a venue can participate in many combinations.
-      quotes.push({ quote, venue, time: quotePriceTime(quote, filters.priceMode), buy: quotePrice(quote, filters.priceMode, "buy"), sell: quotePrice(quote, filters.priceMode, "sell"), funding: normalizedFunding8h(quote, now), fee: resolveTakerFee(quote, budget.takerOverrides, now).percent, fx: filters.crossCurrency ? quoteCurrencyFx(quote.quoteCurrency, fx, now) : null });
+      quotes.push({
+        quote, venue, time: quotePriceTime(quote, filters.priceMode),
+        buy: quotePrice(quote, filters.priceMode, "buy"), sell: quotePrice(quote, filters.priceMode, "sell"),
+        funding: normalizedFunding8h(quote, now), fee: resolveTakerFee(quote, budget.takerOverrides, now).percent,
+        fx: quoteFx,
+        legSpreadPct: quoteLegSpreadPercent(quote),
+        buyMarkDevPct: quoteMarkDeviationPercent(quote, "buy", now, snapshot.staleAfterMs),
+        sellMarkDevPct: quoteMarkDeviationPercent(quote, "sell", now, snapshot.staleAfterMs),
+        buyTopUsd: quoteTopNotionalUsd(quote, "buy", quoteFx),
+        sellTopUsd: quoteTopNotionalUsd(quote, "sell", quoteFx),
+      });
     }
     const rows: PerpetualSpread[] = [];
     if (quotes.length < 2) return rows;
@@ -195,28 +301,42 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
       const long = longLeg.quote;
       const buyPrice = longLeg.buy;
       if (buyPrice === null) continue;
+      if (filters.priceMode === "book") {
+        if (maxLegSpreadPercent !== null && (longLeg.legSpreadPct === null || longLeg.legSpreadPct > maxLegSpreadPercent)) continue;
+        if (maxMarkDeviationPercent !== null && longLeg.buyMarkDevPct !== null && longLeg.buyMarkDevPct > maxMarkDeviationPercent) continue;
+        if (minTopBookUsd !== null && (longLeg.buyTopUsd === null || longLeg.buyTopUsd < minTopBookUsd)) continue;
+      }
       for (const shortLeg of quotes) {
         const short = shortLeg.quote;
         if (!compatiblePair(longLeg.venue, shortLeg.venue, filters.pairMode)) continue;
-        if (Math.abs(longLeg.time - shortLeg.time) > 5_000) continue;
+        if (Math.abs(longLeg.time - shortLeg.time) > effectiveSkewMs) continue;
         const crossCurrency = long.quoteCurrency !== short.quoteCurrency;
         if (crossCurrency && (!filters.crossCurrency || !stableQuotes.has(long.quoteCurrency) || !stableQuotes.has(short.quoteCurrency))) continue;
         const sellPrice = shortLeg.sell;
         if (sellPrice === null) continue;
+        if (filters.priceMode === "book") {
+          if (maxLegSpreadPercent !== null && (shortLeg.legSpreadPct === null || shortLeg.legSpreadPct > maxLegSpreadPercent)) continue;
+          if (maxMarkDeviationPercent !== null && shortLeg.sellMarkDevPct !== null && shortLeg.sellMarkDevPct > maxMarkDeviationPercent) continue;
+          if (minTopBookUsd !== null && (shortLeg.sellTopUsd === null || shortLeg.sellTopUsd < minTopBookUsd)) continue;
+        }
         // Never compare unlike currency units directly or silently assume a stablecoin peg.
         if (crossCurrency && (!longLeg.fx || !shortLeg.fx)) continue;
         if (blockedPairs.size || (filters.favoritesOnly && !favorites.has(base))) {
           const key = perpetualSpreadKey({ base, long, short });
           if (blockedPairs.has(key) || (filters.favoritesOnly && !favorites.has(base) && !favoritePairs.has(key))) continue;
         }
+        const longMidRate = crossCurrency ? (longLeg.fx!.bid + longLeg.fx!.ask) / 2 : 1;
+        const shortMidRate = crossCurrency ? (shortLeg.fx!.bid + shortLeg.fx!.ask) / 2 : 1;
         if (base.startsWith("EQUITY:")) {
-          const longRate = crossCurrency ? (longLeg.fx!.bid + longLeg.fx!.ask) / 2 : 1;
-          const shortRate = crossCurrency ? (shortLeg.fx!.bid + shortLeg.fx!.ask) / 2 : 1;
-          const review = equityUnitReview(long, short, filters.priceMode, longRate, shortRate, now);
+          const review = equityUnitReview(long, short, filters.priceMode, longMidRate, shortMidRate, now);
           if (review) { reviews?.add(review); continue; }
         }
         const referenceBuyPrice = crossCurrency ? buyPrice * longLeg.fx!.ask : buyPrice;
         const referenceSellPrice = crossCurrency ? sellPrice * shortLeg.fx!.bid : sellPrice;
+        if (!base.startsWith("EQUITY:")) {
+          const anomaly = cryptoAnomalyReview(base, long, short, referenceBuyPrice, referenceSellPrice, longMidRate, shortMidRate, now, snapshot.staleAfterMs);
+          if (anomaly) { anomalies?.add(anomaly); continue; }
+        }
         const spreadPercent = (referenceSellPrice / referenceBuyPrice - 1) * 100;
         if (!Number.isFinite(spreadPercent)) continue;
         const roundTripFeePercent = longLeg.fee === null || shortLeg.fee === null ? null : 2 * (longLeg.fee + shortLeg.fee);
@@ -231,10 +351,19 @@ function rankingContext(snapshot: PerpetualSnapshot, filters: PerpetualFilters, 
         }
         const orderingMetric = comparableMetric(metric);
         if (best && (orderingMetric < bestMetric || (orderingMetric === bestMetric && compareLegs(long, short, best.long, best.short) >= 0))) continue;
+        const longExitPrice = positive(long.bid) ? (crossCurrency ? long.bid * longLeg.fx!.bid : long.bid) : null;
+        const shortExitPrice = positive(short.ask) ? (crossCurrency ? short.ask * shortLeg.fx!.ask : short.ask) : null;
+        const immediateCrossingCostPct = filters.priceMode === "book" && longExitPrice !== null && shortExitPrice !== null && referenceBuyPrice > 0
+          ? Math.max(0, ((referenceBuyPrice - longExitPrice) + (shortExitPrice - referenceSellPrice)) / referenceBuyPrice * 100)
+          : null;
         const row: PerpetualSpread = { base, long, short, buyPrice, sellPrice, spreadPercent, fundingSpread8h,
           updatedAt: Math.min(longLeg.time, shortLeg.time), crossCurrency, roundTripFeePercent, netSpreadPercent, netUnavailableReason,
           fxAdjusted: crossCurrency, fxAt: crossCurrency ? Math.min(longLeg.fx!.at, shortLeg.fx!.at) : null,
-          rawSpreadPercent: (sellPrice / buyPrice - 1) * 100, referenceBuyPrice, referenceSellPrice };
+          rawSpreadPercent: (sellPrice / buyPrice - 1) * 100, referenceBuyPrice, referenceSellPrice,
+          longSpreadPct: longLeg.legSpreadPct, shortSpreadPct: shortLeg.legSpreadPct,
+          longMarkDevPct: longLeg.buyMarkDevPct, shortMarkDevPct: shortLeg.sellMarkDevPct,
+          longTopNotionalUsd: longLeg.buyTopUsd, shortTopNotionalUsd: shortLeg.sellTopUsd,
+          immediateCrossingCostPct };
         if (bestPerBase) { best = row; bestMetric = orderingMetric; } else rows.push(row);
       }
     }
@@ -329,6 +458,9 @@ function quoteRankingExpiry(quote: PerpetualQuote, mode: PerpetualPriceMode, sta
   }
   deadline(quote.fundingAt, 300_000);
   deadline(quote.takerFeeAt, contractFeeMaxAgeMs);
+  if (typeof quote.reduceOnlyAt === "number" && Number.isFinite(quote.reduceOnlyAt) && quote.reduceOnlyAt > now) {
+    expiry = Math.min(expiry, quote.reduceOnlyAt);
+  }
   return expiry;
 }
 
@@ -349,7 +481,11 @@ export function createPerpetualRankingSelector() {
   let previousNow = 0;
   let result: PerpetualSpread[] = [];
   const reviews = new Map<string, Set<string>>();
+  const anomalies = new Map<string, Set<string>>();
   const select = (snapshot: PerpetualSnapshot, filters: PerpetualFilters, now: number, budget: QualityBudget = defaultQualityBudget, fx: PerpetualFxSnapshot | null = null): PerpetualSpread[] => {
+    const effectiveStaleMs = typeof filters.maxBookAgeMs === "number" && Number.isFinite(filters.maxBookAgeMs) && filters.maxBookAgeMs > 0
+      ? Math.min(snapshot.staleAfterMs, filters.maxBookAgeMs)
+      : snapshot.staleAfterMs;
     const venueKey = snapshot.exchanges.map(exchange => `${exchange.id}:${exchange.kind}:${exchange.status}`).join("|");
     const statusKey = snapshot.status === "unavailable" ? "unavailable" : "available";
     if (filters !== previousFilters || budget !== previousBudget) settingsKey = JSON.stringify([filters, budget]);
@@ -389,15 +525,18 @@ export function createPerpetualRankingSelector() {
       let changedGroupCount = 0;
       for (const base of dirty) {
         reviews.delete(base);
+        anomalies.delete(base);
         const group = groups.get(base);
         if (!group) continue;
         changedGroupCount++;
         const reasons = base.startsWith("EQUITY:") ? new Set<string>() : undefined;
-        group.rows = context.collect(base, group.quotes.values(), false, reasons);
+        const anomalySet = base.startsWith("EQUITY:") ? undefined : new Set<string>();
+        group.rows = context.collect(base, group.quotes.values(), false, reasons, anomalySet);
         if (reasons?.size) reviews.set(base, reasons);
+        if (anomalySet?.size) anomalies.set(base, anomalySet);
         changedRows.push(...group.rows);
         group.nextExpiry = Infinity;
-        for (const quote of group.quotes.values()) group.nextExpiry = Math.min(group.nextExpiry, quoteRankingExpiry(quote, filters.priceMode, snapshot.staleAfterMs, now));
+        for (const quote of group.quotes.values()) group.nextExpiry = Math.min(group.nextExpiry, quoteRankingExpiry(quote, filters.priceMode, effectiveStaleMs, now));
       }
       changedRows.sort(context.compare);
       if (allChanged || changedGroupCount === groups.size) result = changedRows;
@@ -428,7 +567,10 @@ export function createPerpetualRankingSelector() {
     previousStatus = statusKey; previousStaleAfter = snapshot.staleAfterMs; previousNow = now;
     return result;
   };
-  return Object.assign(select, { equityReviews: () => [...reviews.values()].flatMap(reasons => [...reasons]).sort() });
+  return Object.assign(select, {
+    equityReviews: () => [...reviews.values()].flatMap(reasons => [...reasons]).sort(),
+    anomalyReviews: () => [...anomalies.values()].flatMap(reasons => [...reasons]).sort(),
+  });
 }
 
 export const defaultPerpetualFilters: PerpetualFilters = {

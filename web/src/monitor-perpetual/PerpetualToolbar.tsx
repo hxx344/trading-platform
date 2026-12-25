@@ -8,6 +8,10 @@ import {
   defaultScannerPreferences, SCANNER_CATEGORIES, SCANNER_COLUMNS,
   type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
 } from './perpetual-scanner.ts';
+import {
+  countActiveTruthGuards, formatNotionalTag, normalizeTargetNotional,
+  type PerpetualTruthPreferences, type TruthPresetId,
+} from './perpetual-truth.ts';
 import type { VarFundingPreferences } from './perpetual-variational.ts';
 import { FUNDING_HISTORY_WINDOWS } from '../var-screener/var-screener.ts';
 import { exchangeLabels, stamp, VAR_STABILITY_FILTERS } from './PerpetualShared.tsx';
@@ -15,6 +19,8 @@ import { exchangeLabels, stamp, VAR_STABILITY_FILTERS } from './PerpetualShared.
 export interface PerpetualToolbarProps {
   view: 'rank' | 'quotes';
   fundingSort: boolean;
+  crossExAvailable: boolean;
+  truthPrefs: PerpetualTruthPreferences;
   varScreenerAvailable: boolean;
   varPrefs: VarFundingPreferences;
   varModeActive: boolean;
@@ -54,11 +60,15 @@ export interface PerpetualToolbarProps {
   onClearRanges: () => void;
   onCloseRanges: () => void;
   onUpdateVarPrefs: (patch: Partial<VarFundingPreferences>) => void;
+  onApplyPreset: (preset: TruthPresetId) => void;
+  onClearTruthGuards: () => void;
+  onUpdateTruthPrefs: (patch: Partial<PerpetualTruthPreferences>) => void;
+  onToggleCrossExHyperliquid: (checked: boolean) => void;
 }
 
 export function PerpetualToolbar(props: PerpetualToolbarProps) {
   const {
-    view, fundingSort, varScreenerAvailable, varPrefs, varModeActive,
+    view, fundingSort, crossExAvailable, truthPrefs, varScreenerAvailable, varPrefs, varModeActive,
     exchanges, selected, expired, filters, filtersOpen, ranges, rangeInputs,
     scanner, categorySet, favoritesSize, favoritePairsSize,
     varScreenerError, varScreenerLoaded, varSynthesisStale, varMatchedSymbols, varRowCount,
@@ -66,9 +76,20 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
     onChangeOpportunityMode, onChangeView, onToggleIncludeVariational, onUpdateFilters,
     onToggleExchange, onToggleFiltersOpen, onResetColumns, onToggleColumn, onToggleRwa,
     onToggleCategory, onResetCategories, onToggleGrouping, onUpdateRange, onClearRanges,
-    onCloseRanges, onUpdateVarPrefs,
+    onCloseRanges, onUpdateVarPrefs, onApplyPreset, onClearTruthGuards, onUpdateTruthPrefs,
+    onToggleCrossExHyperliquid,
   } = props;
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
+  const truthGuardCount = countActiveTruthGuards(truthPrefs);
+  const totalFilterCount = ranges.active.length + truthGuardCount;
+  const notionalTag = formatNotionalTag(truthPrefs.targetNotional);
+  const presetLabel = truthPrefs.activePreset === 'crossex-funding-20k' && crossExAvailable
+    ? `CrossEx ${notionalTag} 资金费`
+    : truthPrefs.activePreset === 'crossex-spread-20k' && crossExAvailable
+      ? `CrossEx ${notionalTag} 价差`
+      : truthPrefs.activePreset === 'funding-20k'
+        ? `${notionalTag} 资金费`
+        : `预设 · ${notionalTag}`;
 
   return <>
     <div className="scanner-toolbar" role="group" aria-label="行情筛选" id="spread-filters" tabIndex={-1}>
@@ -77,6 +98,24 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         <button type="button" aria-pressed={view === 'rank' && fundingSort} onClick={() => onChangeOpportunityMode(true)}>资金费套利</button>
         <button type="button" aria-pressed={view === 'quotes'} onClick={() => onChangeView('quotes')}>全部报价</button>
       </div>
+      {view === 'rank' ? <ScannerMenu label={presetLabel} className={`scanner-preset-menu${truthPrefs.activePreset || truthGuardCount ? ' is-active' : ''}`}>
+        <div className="scanner-preset-list">
+          {crossExAvailable ? <>
+            <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 资金费<small>4 所全执行 · 过滤宽点差 / 下架 / 短闪</small></button>
+            <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>4 所净价差 · 过滤宽点差与偏离</small></button>
+            <label className="scanner-preset-toggle"><input type="checkbox" checked={truthPrefs.includeHyperliquidInCrossEx} onChange={event => onToggleCrossExHyperliquid(event.target.checked)}/><span>含 Hyperliquid<small>CrossEx 仅市价 · 启用跨币换算</small></span></label>
+          </> : null}
+          <button type="button" className={truthPrefs.activePreset === 'funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('funding-20k')}>全所 · {notionalTag} 资金费<small>全交易所资金费 · 排除下架与闪现</small></button>
+        </div>
+        <div className="scanner-preset-notional">
+          <span>目标单腿规模</span>
+          <div className="scanner-preset-chips">
+            {[20_000, 50_000, 100_000].map(size => <button key={size} type="button" className={truthPrefs.targetNotional === size ? 'is-selected' : ''} onClick={() => onUpdateTruthPrefs({ targetNotional: size })}>{formatNotionalTag(size)}</button>)}
+          </div>
+          <input aria-label="目标单腿规模 USDT" type="number" min={100} max={10000000} step={1000} value={truthPrefs.targetNotional} onChange={event => { const n = event.target.valueAsNumber; if (Number.isFinite(n) && n >= 100) onUpdateTruthPrefs({ targetNotional: normalizeTargetNotional(n) }); }}/>
+        </div>
+        {truthGuardCount > 0 || truthPrefs.activePreset ? <div className="scanner-menu-actions"><button type="button" onClick={onClearTruthGuards}>清除真实性过滤</button></div> : null}
+      </ScannerMenu> : null}
       {view === 'rank' && fundingSort && varScreenerAvailable ? <button type="button" className={`perp-tool-button ${varPrefs.includeVariational ? 'is-selected' : ''}`} aria-pressed={varPrefs.includeVariational} data-var-funding-toggle="" title="将 Variational 永续资金费与 15 分钟桶稳定度并入资金费机会表（不计算实时开仓价差）" onClick={onToggleIncludeVariational}>含 Variational</button> : null}
       <ScannerMenu label={`交易所（${exchanges.filter(exchange => !selected || selected.has(exchange.id)).length} / ${exchanges.length}）`} className="scanner-exchange-menu">
         <div className="scanner-menu-actions"><button type="button" onClick={() => onUpdateFilters({ exchanges: null })}>全选</button><button type="button" onClick={() => onUpdateFilters({ exchanges: [] })}>清空</button></div>
@@ -84,7 +123,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         {!exchanges.length ? <p>正在读取交易所…</p> : null}
       </ScannerMenu>
       <label className="perp-search"><Search size={14} aria-hidden="true"/><input aria-label="搜索币种" placeholder="筛选币种…" value={filters.search} maxLength={40} onChange={event => onUpdateFilters({ search: event.target.value.toUpperCase() })}/>{filters.search ? <button type="button" aria-label="清空搜索" onClick={() => onUpdateFilters({ search: '' })}><X size={13}/></button> : null}</label>
-      <button id="perpetual-filter-toggle" type="button" className={`perp-tool-button ${filtersOpen || ranges.active.length ? 'is-selected' : ''}`} aria-expanded={filtersOpen} aria-controls="perpetual-filters" onClick={onToggleFiltersOpen}><SlidersHorizontal size={14}/>筛选{ranges.active.length ? <span>{ranges.active.length}</span> : null}<ChevronDown size={12}/></button>
+      <button id="perpetual-filter-toggle" type="button" className={`perp-tool-button ${filtersOpen || totalFilterCount ? 'is-selected' : ''}`} aria-expanded={filtersOpen} aria-controls="perpetual-filters" onClick={onToggleFiltersOpen}><SlidersHorizontal size={14}/>筛选{totalFilterCount ? <span>{totalFilterCount}</span> : null}<ChevronDown size={12}/></button>
       {view === 'rank' ? <ScannerMenu label={`显示列（${scanner.columns.length} / ${SCANNER_COLUMNS.length}）`}>
         <div className="scanner-menu-actions"><button type="button" onClick={onResetColumns}>恢复默认列</button></div>
         {SCANNER_COLUMNS.map(column => <label key={column.id}><input type="checkbox" checked={hasColumn(column.id)} onChange={() => onToggleColumn(column.id)}/>{column.label}</label>)}
@@ -99,7 +138,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
       <button type="button" className={`perp-tool-button ${filters.favoritesOnly ? 'is-selected' : ''}`} aria-pressed={filters.favoritesOnly} onClick={() => onUpdateFilters({ favoritesOnly: !filters.favoritesOnly })}><Star size={14}/>自选<span>{favoritePairsSize}{favoritesSize ? ` + ${favoritesSize} 币` : ''}</span></button>
       {view === 'rank' ? <button type="button" className={`perp-tool-button ${scanner.groupByBase ? 'is-selected' : ''}`} aria-pressed={scanner.groupByBase} title="每个币种只显示当前排序下最靠前的组合，其余组合点击币种旁的数量展开" onClick={onToggleGrouping}>按币种聚合</button> : null}
     </div>
-    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} onChange={onUpdateRange} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
+    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} truthPrefs={truthPrefs} onChange={onUpdateRange} onUpdateTruth={onUpdateTruthPrefs} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
     {varModeActive ? <div className="scanner-var-bar" data-scanner-var-bar="" role="region" aria-label="Variational 资金费与稳定度筛选">
       <div className="scanner-var-group">
         <span>稳定度窗口</span>

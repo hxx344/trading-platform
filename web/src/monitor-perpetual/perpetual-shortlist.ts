@@ -1,6 +1,7 @@
+import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { FundingHistoryPairRequest } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
-import { normalizedFunding8h, quoteIsFresh, quotePrice, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { isQuoteReduceOnly, normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, quotePrice, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 
 export function shortlistHistoryFailed(pair: FundingHistoryPairRequest, failedKeys: ReadonlySet<string>, errorWithoutReport: boolean) {
@@ -14,19 +15,34 @@ export interface ShortlistItem {
   cost: number;
   carry8h: number | null;
   bookAt: number;
+  depthEntry?: PerpetualDepthVerifyEntry;
+}
+
+export interface ShortlistOptions {
+  depthReport?: PerpetualDepthVerifyReport | null;
 }
 
 /** Compare all matched directions before grouping or pagination. An equal
  * entry/exit spread has no convergence profit in the funding scenario. */
-export function shortlistOpportunities(rows: readonly PerpetualSpread[], funding: boolean, budget: QualityBudget, now: number, staleAfterMs: number) {
+export function shortlistOpportunities(
+  rows: readonly PerpetualSpread[],
+  funding: boolean,
+  budget: QualityBudget,
+  now: number,
+  staleAfterMs: number,
+  options?: ShortlistOptions,
+) {
   const best = new Map<string, ShortlistItem>();
   let priced = 0, positive = 0;
+  const depthItems = options?.depthReport?.items;
   for (const row of rows) {
     const { long, short } = row;
     if (row.crossCurrency || long.quoteCurrency !== short.quoteCurrency || row.netUnavailableReason
       || long.exchange === 'variational' || short.exchange === 'variational'
-      || [long, short].some(q => q.comparable === false || q.delisting || (q.delistingAt != null && q.delistingAt > 0)
+      || [long, short].some(q => q.comparable === false || q.delisting || (q.delistingAt != null && q.delistingAt > 0) || isQuoteReduceOnly(q, now)
         || !quoteIsFresh(q, 'book', now, staleAfterMs) || !quotePrice(q, 'book', 'buy') || !quotePrice(q, 'book', 'sell'))) continue;
+    const depthEntry = depthItems?.[perpetualSpreadKey(row)];
+    if (depthEntry?.status === 'insufficient') continue;
     const a = quotePriceTime(long, 'book'), b = quotePriceTime(short, 'book');
     if (Math.abs(a - b) > 5000 || !Number.isFinite(row.spreadPercent) || !Number.isFinite(row.roundTripFeePercent)) continue;
     const l = normalizedFunding8h(long, now), s = normalizedFunding8h(short, now);
@@ -52,7 +68,7 @@ export function shortlistOpportunities(rows: readonly PerpetualSpread[], funding
     const bookAt = Math.min(a, b);
     const previous = best.get(row.base);
     if (!previous || net > previous.net || (net === previous.net && bookAt > previous.bookAt)) {
-      best.set(row.base, { row, net, gross, cost, carry8h, bookAt });
+      best.set(row.base, { row, net, gross, cost, carry8h, bookAt, ...(depthEntry ? { depthEntry } : {}) });
     }
   }
   const leaders = [...best.values()].sort((a, b) => b.net - a.net || b.bookAt - a.bookAt || a.row.base.localeCompare(b.row.base)).slice(0, 3);

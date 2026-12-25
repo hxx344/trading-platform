@@ -25,15 +25,17 @@ export interface PerpetualExecutionOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   clock?: () => number;
   WebSocketImpl?: InspectionSocketFactory;
-  maxMarkets?: number; cacheMs?: number;
+  maxMarkets?: number; backgroundMaxMarkets?: number; cacheMs?: number;
 }
+export declare const REST_DEPTH_EXCHANGES: ReadonlySet<string>;
 export interface PerpetualExecutionService {
   books(keys: { exchange: string; symbol: string; identity: string }[]): Promise<import('./perpetual-estimates.mjs').MarketDepthResult[]>;
+  backgroundBooks(keys: { exchange: string; symbol: string; identity: string }[]): Promise<import('./perpetual-estimates.mjs').MarketDepthResult[]>;
   fx(): Promise<PerpetualFxSnapshot>;
   peekFx(): PerpetualFxSnapshot | null;
   depth(input: unknown): Promise<PerpetualDepthEstimate>;
   exit(input: unknown): Promise<PerpetualExitEstimate>;
-  metrics(): { inFlight: number; queued: number; recentRequests: number; blockedUntil: number; cachedMarkets: number; maxMarkets: number; metadataMarkets: number; fxAt: number | null };
+  metrics(): { inFlight: number; queued: number; recentRequests: number; blockedUntil: number; background: { inFlight: number; queued: number; recentRequests: number; blockedUntil: number }; cachedMarkets: number; backgroundCachedMarkets: number; maxMarkets: number; backgroundMaxMarkets: number; metadataMarkets: number; fxAt: number | null };
   stop(): void;
 }
 export declare function createPerpetualExecutionService(options: PerpetualExecutionOptions): PerpetualExecutionService;

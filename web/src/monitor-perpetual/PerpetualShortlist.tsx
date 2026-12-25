@@ -1,15 +1,18 @@
 import { ChevronRight } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
 import { useMemo } from 'react';
+import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
+import { evaluateFundingReadiness, pairQualityHistory, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { percent, QuoteAge } from './PerpetualShared.tsx';
 import { shortlistHistoryFailed, shortlistOpportunities } from './perpetual-shortlist.ts';
+import { DEFAULT_TARGET_NOTIONAL, formatNotionalTag, summarizeDepthEntry } from './perpetual-truth.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 
-export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, onInspect, onExpired }: {
+export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, depthReport, qualityReport, targetNotional = DEFAULT_TARGET_NOTIONAL, onInspect, onExpired }: {
   rows: readonly PerpetualSpread[];
   funding: boolean;
   budget: QualityBudget;
@@ -18,11 +21,14 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
   readNow: () => number;
   staleAfterMs: number;
   pending: number;
+  depthReport?: PerpetualDepthVerifyReport | null;
+  qualityReport?: PerpetualQualityReport | null;
+  targetNotional?: number;
   onInspect: (row: PerpetualSpread) => void;
   onExpired: () => void;
 }) {
-  const { leaders, positive, priced, bases } = useMemo(() => shortlistOpportunities(rows, funding, budget, now, staleAfterMs),
-    [rows, funding, budget, now, staleAfterMs]);
+  const { leaders, positive, priced, bases } = useMemo(() => shortlistOpportunities(rows, funding, budget, now, staleAfterMs, { depthReport }),
+    [rows, funding, budget, now, staleAfterMs, depthReport]);
   const pairs = leaders.map(({ row }) => ({
     base: row.base, longKey: row.long.exchange + ':' + row.long.symbol, shortKey: row.short.exchange + ':' + row.short.symbol,
     longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt,
@@ -50,14 +56,32 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
     </header>
     {leaders.length ? <>
       <div className="spread-picks">
-        {leaders.map(({ row, gross, net, cost, carry8h, bookAt }, i) => {
+        {leaders.map(({ row, gross, net, cost, carry8h, bookAt, depthEntry }, i) => {
           const pair = pairs[i]!;
           const past = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 24, now) : null;
+          const past7d = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 168, now) : null;
           const failed = shortlistHistoryFailed(pair, failedKeys, !report && !!error);
           const comparison = past ? !failed && past.status === 'ready' ? past.netPercent : null : carry8h;
+          const comparison7d = past7d && !failed && past7d.status === 'ready' ? past7d.netPercent : null;
           const covered = comparison !== null && comparison > cost;
           const missing = !past ? '待核实' : failed || past.status === 'error' ? '读取失败' : past.status === 'partial' ? '历史不足'
             : past.status === 'unsupported' ? '不支持' : past.status === 'stale' ? '已过期' : '采集中';
+          const depthView = depthEntry ? summarizeDepthEntry(depthEntry, row, targetNotional, funding, now) : null;
+          const history = pairQualityHistory(row, qualityReport ?? null);
+          const readiness = funding ? evaluateFundingReadiness({
+            row,
+            history,
+            depthStatus: depthEntry?.status ?? null,
+            depthBreakEvenHours: depthView?.breakEvenHours ?? null,
+            depthNet24hPct: depthView?.net24hPct ?? null,
+            funding24hNetPct: comparison,
+            funding7dNetPct: comparison7d,
+            now,
+          }) : null;
+          const st = history?.shortTerm;
+          const stSec = st && st.lastAt !== null && now - st.lastAt <= 15_000
+            ? (funding ? st.continuousPositiveFundingSec : st.continuousPositiveSpreadSec)
+            : null;
           return <button className="perp-pick" key={perpetualSpreadKey(row)} type="button" onClick={() => onInspect(row)}>
             <strong>{row.base}<small>{row.long.quoteCurrency}</small></strong>
             <span className="perp-pick-legs">{([row.long, row.short] as const).map((leg, index) =>
@@ -72,12 +96,17 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
             <span className={comparison !== null && comparison < 0 ? 'spread-carry is-adverse' : 'spread-carry'}><small>{funding ? '24h 已结算费差' : '资金费差 / 8h'}</small>{comparison === null ? missing : percent(comparison, 4)}
               {funding && comparison !== null ? <span className={covered ? 'perp-past-covered' : 'perp-past-short'}>{covered ? '已覆盖成本' : '未覆盖成本'}</span> : null}
             </span>
-            <span className="perp-pick-age"><small>盘口</small><QuoteAge at={bookAt} readNow={readNow}/></span>
+            <span className="perp-pick-age">
+              <small>盘口</small><QuoteAge at={bookAt} readNow={readNow}/>
+              {depthView ? <span className={`perp-pick-tag is-${depthView.tone}`} title={depthView.title}>{depthView.status === 'verified' ? `${formatNotionalTag(targetNotional)}✓ ${depthView.label}` : depthView.sublabel}</span> : null}
+              {stSec !== null && stSec >= 10 ? <span className="perp-pick-tag is-muted" title={`秒级连续保持正方向 ${stSec} 秒`}>连正 {stSec}s</span> : null}
+              {readiness?.spikeWarning ? <span className="perp-pick-tag is-warning" title={readiness.spikeWarning}>疑脉冲</span> : null}
+            </span>
             <span className="perp-pick-check">核对<ChevronRight size={14} aria-hidden="true"/></span>
           </button>;
         })}
       </div>
-      <p className="perp-pick-note">{funding ? '持有 24h，假设费率与价差不变' : '假设价差归零，未计持有期资金费'} · 已扣往返手续费与滑点 · 深度待校验</p>
+      <p className="perp-pick-note">{funding ? '持有 24h，假设费率与价差不变' : '假设价差归零，未计持有期资金费'} · 已扣往返手续费与滑点 · 自动校验 {formatNotionalTag(targetNotional)} 双腿开平深度</p>
     </> : <p>{!rows.length ? '正在核对筛选数据，匹配后自动更新。' : !priced ? '缺少可比较的双边盘口、费用或结算信息。' : funding ? '费后收益尚未覆盖买卖价差，或 8h 费差非正。' : '当前可估算组合的开仓价差均未覆盖成本。'}</p>}
   </section>;
 }

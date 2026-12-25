@@ -33,6 +33,9 @@ export interface PerpetualQuote {
   multiplier?: number;
   bid: number | null;
   ask: number | null;
+  /** Top-of-book sizes normalized per base asset (`rawSize * contractSize * multiplier`); null when venue/channel omits size or unit is unverified. */
+  bidSize?: number | null;
+  askSize?: number | null;
   mark: number | null;
   /** Exchange index/oracle from the public equity contract feed, when supplied. */
   equityIndex?: number | null;
@@ -71,6 +74,9 @@ export interface PerpetualQuote {
   /** Official venue lifecycle metadata, independent of price freshness. */
   delisting?: boolean;
   delistingAt?: number | null;
+  /** Official reduce-only / open-restriction metadata (e.g. Gate delisting_time, Bitget limitOpenTime). */
+  reduceOnly?: boolean;
+  reduceOnlyAt?: number | null;
   /** Public ordinary-account taker metadata; not personal commission rates. */
   takerFeeRate?: number | null;
   takerFeeAt?: number | null;

@@ -136,8 +136,9 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       if (sourceTime !== null && sourceTime < (context.bboTimes.get(market.id) ?? 0)) return [];
       if (sourceTime !== null) context.bboTimes.set(market.id, sourceTime);
       const side = value => price(value?.size) === null ? null : price(value?.price);
+      const sideSize = value => side(value) === null ? null : price(value?.size);
       const us = payload.ticker.last_updated_at ?? payload.last_updated_at;
-      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a) }, us ?? payload.timestamp, us == null ? 'ms' : 'us')];
+      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a), bidSize: sideSize(payload.ticker.b), askSize: sideSize(payload.ticker.a) }, us ?? payload.timestamp, us == null ? 'ms' : 'us')];
     }
     if (!/^market_stats:(?:all|\d+)$/.test(payload.channel ?? '') || !['subscribed/market_stats', 'update/market_stats'].includes(payload.type) || !payload.market_stats) return [];
     const stats = payload.channel === 'market_stats:all' ? Object.values(payload.market_stats) : [payload.market_stats];
@@ -179,7 +180,8 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       if (sourceTime !== null && sourceTime < (context.bboTimes.get(market.id) ?? 0)) return [];
       if (sourceTime !== null) context.bboTimes.set(market.id, sourceTime);
       const side = value => price(value?.sz) === null ? null : price(value?.px);
-      return [quote(market, receivedAt, sourceTime, { bid: side(levels[0]), ask: side(levels[1]) })];
+      const sideSize = value => { const sz = side(value) === null ? null : price(value?.sz); return sz === null ? null : sz * (market.multiplier || 1); };
+      return [quote(market, receivedAt, sourceTime, { bid: side(levels[0]), ask: side(levels[1]), bidSize: sideSize(levels[0]), askSize: sideSize(levels[1]) })];
     }
     if (payload.channel === 'activeAssetCtx' && data.ctx) {
       const fields = {};

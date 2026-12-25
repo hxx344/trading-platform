@@ -18,9 +18,11 @@ import { parseMonitorConfig } from '../src/service/monitor-config.ts';
 import { planMonitor } from '../src/service/import-modules.ts';
 import { closeMonitor, settleMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
-import { EXCHANGES, createSubscriptions, discoverMarkets } from '../src/vendor/perpetual-exchanges.mjs';
+import { EXCHANGES, createSubscriptions, discoverMarkets, parseMessage } from '../src/vendor/perpetual-exchanges.mjs';
+import { reduceOnlyMetadata } from '../src/vendor/perpetual-contracts.mjs';
 import { MAX_CATALOG_BYTES } from '../src/vendor/perpetual-collection-policy.mjs';
-import { createPerpetualChangedPatch, perpetualPriceIdentity, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
+import { createPerpetualChangedPatch, createPerpetualDelta, mergePerpetualQuote, perpetualPriceIdentity, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
+import { createPerpetualRankingSelector, defaultPerpetualFilters, isQuoteReduceOnly, quoteLegSpreadPercent, quoteMarkDeviationPercent, quoteTopNotionalUsd, rankPerpetualSpreads } from '../src/vendor/perpetual-spreads.ts';
 import { disabledNotice } from '../web/src/monitor/monitor-control.ts';
 import { createHarness } from './harness.ts';
 
@@ -992,4 +994,138 @@ test('R3 复审 #104 P2-1：大分片首轮未拆批前断连携带 markTimes �
       data.close();
     }
   }
+});
+
+test('L1 一档量换算、Bybit 增量清旧量、SSE 15% 节流与只减仓元数据', () => {
+  const now = 1_800_000_000_000;
+  // 1. Binance 1000PEPE multiplier scales price down and size up so notional stays exact.
+  const bnPepe: PerpetualMarket = { id: 'binance:1000PEPEUSDT', exchange: 'binance', symbol: '1000PEPEUSDT', base: 'PEPE', quoteCurrency: 'USDT', multiplier: 1000 };
+  const [bnParsed] = parseMessage('binance', { e: 'bookTicker', s: '1000PEPEUSDT', b: '0.01', B: '500000', a: '0.0101', A: '400000', T: now }, [bnPepe], now);
+  assert.ok(bnParsed && bnParsed.bid != null && bnParsed.bidSize != null);
+  assert.ok(Math.abs(bnParsed.bid - 0.00001) < 1e-12);
+  assert.equal(bnParsed.bidSize, 500_000_000);
+  assert.ok(Math.abs(bnParsed.bid * bnParsed.bidSize - 5_000) < 1e-6);
+
+  // 2. OKX verified contractSize vs unverified fail-closed null.
+  const okxVerified: PerpetualMarket = { id: 'okx:BTC-USDT-SWAP', exchange: 'okx', symbol: 'BTC-USDT-SWAP', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, contractSize: 0.01 };
+  const okxUnverified: PerpetualMarket = { id: 'okx:ETH-USDT-SWAP', exchange: 'okx', symbol: 'ETH-USDT-SWAP', base: 'ETH', quoteCurrency: 'USDT', multiplier: 1, contractSize: null };
+  const okxParsed = parseMessage('okx', {
+    arg: { channel: 'tickers', instId: 'BTC-USDT-SWAP' },
+    data: [{ instId: 'BTC-USDT-SWAP', bidPx: '100000', bidSz: '20', askPx: '100010', askSz: '15', ts: String(now) }],
+  }, [okxVerified, okxUnverified], now);
+  assert.ok(okxParsed[0] && okxParsed[0].bidSize != null);
+  assert.ok(Math.abs(okxParsed[0].bidSize - 0.2) < 1e-9);
+  const okxFailClosed = parseMessage('okx', {
+    arg: { channel: 'tickers', instId: 'ETH-USDT-SWAP' },
+    data: [{ instId: 'ETH-USDT-SWAP', bidPx: '3000', bidSz: '20', askPx: '3001', askSz: '15', ts: String(now) }],
+  }, [okxVerified, okxUnverified], now);
+  assert.equal(okxFailClosed[0]?.bidSize, null);
+  assert.equal(okxFailClosed[0]?.askSize, null);
+
+  // 3. Gate quanto_multiplier scales bidSize/askSize.
+  const gateBtc: PerpetualMarket = { id: 'gate:BTC_USDT', exchange: 'gate', symbol: 'BTC_USDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, contractSize: 0.0001 };
+  const [gateParsed] = parseMessage('gate', {
+    event: 'update',
+    channel: 'futures.book_ticker',
+    result: { s: 'BTC_USDT', b: '100000', B: '100', a: '100010', A: '200', t: now },
+  }, [gateBtc], now);
+  assert.ok(gateParsed && gateParsed.bidSize != null && gateParsed.askSize != null);
+  assert.ok(Math.abs(gateParsed.bidSize - 0.01) < 1e-9);
+  assert.ok(Math.abs(gateParsed.askSize - 0.02) < 1e-9);
+
+  // 4. Bybit delta: price-only update clears stale size; size-only update refreshes size.
+  const bybitM: PerpetualMarket = { id: 'bybit:BTCUSDT', exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1 };
+  const [bybitFull] = parseMessage('bybit', { topic: 'tickers.BTCUSDT', ts: now, data: { symbol: 'BTCUSDT', bid1Price: '100', bid1Size: '50', ask1Price: '101', ask1Size: '60' } }, [bybitM], now);
+  const q1 = mergePerpetualQuote(undefined, bybitFull!, now);
+  assert.ok(q1);
+  assert.equal(q1.bidSize, 50);
+  const [bybitPriceOnly] = parseMessage('bybit', { topic: 'tickers.BTCUSDT', ts: now + 100, data: { symbol: 'BTCUSDT', bid1Price: '100.5' } }, [bybitM], now + 100);
+  const q2 = mergePerpetualQuote(q1, bybitPriceOnly!, now + 100);
+  assert.ok(q2);
+  assert.equal(q2.bid, 100.5);
+  assert.equal(q2.bidSize, null);
+  const [bybitSizeOnly] = parseMessage('bybit', { topic: 'tickers.BTCUSDT', ts: now + 200, data: { symbol: 'BTCUSDT', bid1Size: '80' } }, [bybitM], now + 200);
+  const q3 = mergePerpetualQuote(q2, bybitSizeOnly!, now + 200);
+  assert.ok(q3);
+  assert.equal(q3.bidSize, 80);
+
+  // 5. SSE delta 15% relative pacing on bidSize/askSize.
+  const prevMap = new Map<string, PerpetualQuote>([[`${q1.exchange}:${q1.symbol}`, q1]]);
+  const baseSnap = { schemaVersion: 1 as const, monitorId: 'perpetual' as const, status: 'live' as const, generatedAt: now, streamId: 's', sequence: 1, updatedAt: now, staleAfterMs: 30_000, exchanges: [] };
+  const smallSizeChange: PerpetualQuote = { ...q1, bidSize: 55, bidAskAt: now + 500, receivedAt: now + 500 }; // +10% < 15%
+  const snapB = { ...baseSnap, sequence: 2, generatedAt: now + 500, updatedAt: now + 500, quotes: [smallSizeChange] };
+  assert.equal(createPerpetualDelta(snapB, prevMap, 5_000).updates.length, 0);
+  const bigSizeChange: PerpetualQuote = { ...q1, bidSize: 65, bidAskAt: now + 600, receivedAt: now + 600 }; // +30% >= 15%
+  const snapC = { ...baseSnap, sequence: 3, generatedAt: now + 600, updatedAt: now + 600, quotes: [bigSizeChange] };
+  assert.equal(createPerpetualDelta(snapC, prevMap, 5_000).updates.length, 1);
+
+  // 6. reduceOnlyMetadata (Gate & Bitget -1 -> null).
+  assert.equal(reduceOnlyMetadata('gate', { in_delisting: true }, now).reduceOnly, true);
+  assert.equal(reduceOnlyMetadata('gate', { delisting_time: Math.floor((now - 10_000) / 1000) }, now).reduceOnly, true);
+  assert.equal(reduceOnlyMetadata('bitget', { limitOpenTime: '-1' }, now).reduceOnlyAt, null);
+  const bgFuture = reduceOnlyMetadata('bitget', { limitOpenTime: String(now + 60_000) }, now);
+  assert.equal(bgFuture.reduceOnly, false);
+  assert.equal(bgFuture.reduceOnlyAt, now + 60_000);
+  assert.equal(isQuoteReduceOnly(bgFuture, now), false);
+  assert.equal(isQuoteReduceOnly(bgFuture, now + 60_000), true);
+});
+
+test('微观真实性守卫与加密同名异币异常价差熔断', () => {
+  const now = 1_800_000_000_000;
+  const q = (exchange: string, base: string, bid: number, ask: number, mark: number, extra: Record<string, unknown> = {}) => ({
+    exchange, symbol: `${base}USDT`, base, quoteCurrency: 'USDT', assetClass: 'crypto',
+    bid, ask, mark, last: mark, bidSize: 100, askSize: 100,
+    receivedAt: now, bidAskAt: now, markAt: now, fundingAt: now, sourceTime: now,
+    fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: now + 3_600_000,
+    transport: 'ws' as const, comparable: true, ...extra,
+  });
+  const quotes = [
+    // Healthy pair (leg spread 0.05%, mark dev 0.025%, top book $10,000)
+    q('binance', 'OK', 99.95, 100, 99.975),
+    q('bybit', 'OK', 100.3, 100.35, 100.325),
+    // Wide leg spread (1.0%)
+    q('binance', 'WIDE', 99, 100, 99.5),
+    q('bybit', 'WIDE', 100.5, 100.6, 100.55),
+    // High mark deviation (2.0%)
+    q('binance', 'MARKDEV', 100, 100.05, 98),
+    q('bybit', 'MARKDEV', 100.4, 100.45, 100.42),
+    // Thin top-of-book ($200)
+    q('binance', 'THIN', 100, 100.05, 100.02, { bidSize: 2, askSize: 2 }),
+    q('bybit', 'THIN', 100.4, 100.45, 100.42, { bidSize: 2, askSize: 2 }),
+    // ReduceOnly leg
+    q('binance', 'RO', 100, 100.05, 100.02, { reduceOnly: true }),
+    q('bybit', 'RO', 100.8, 100.85, 100.82),
+    // Same-ticker-different-token (>30% price gap & >25% mark gap)
+    q('binance', 'GHOST', 1.0, 1.001, 1.0005),
+    q('gate', 'GHOST', 1.8, 1.802, 1.801),
+  ];
+  const exchanges = [
+    { id: 'binance', name: 'Binance', kind: 'cex' as const, status: 'live' as const, marketCount: 6, quoteCount: 6, lastMessageAt: now, error: null },
+    { id: 'bybit', name: 'Bybit', kind: 'cex' as const, status: 'live' as const, marketCount: 5, quoteCount: 5, lastMessageAt: now, error: null },
+    { id: 'gate', name: 'Gate', kind: 'cex' as const, status: 'live' as const, marketCount: 1, quoteCount: 1, lastMessageAt: now, error: null },
+  ];
+  const snapshot = {
+    schemaVersion: 1 as const, monitorId: 'perpetual' as const, status: 'live' as const, generatedAt: now,
+    updatedAt: now, staleAfterMs: 30_000, exchanges, quotes,
+  };
+
+  assert.ok(Math.abs(quoteLegSpreadPercent(quotes[2]!)! - 1.005025) < 0.02);
+  assert.ok(quoteMarkDeviationPercent(quotes[4]!, 'buy', now, 30_000)! > 1.9);
+  assert.ok(Math.abs(quoteTopNotionalUsd(quotes[6]!, 'buy', null)! - 200.1) < 0.2);
+
+  // Crypto anomaly breaker removes GHOST automatically and surfaces anomalyReviews().
+  const selector = createPerpetualRankingSelector();
+  const baseRows = selector(snapshot, defaultPerpetualFilters, now);
+  assert.ok(!baseRows.some(r => r.base === 'GHOST'));
+  assert.ok(selector.anomalyReviews().some(msg => msg.includes('GHOST')));
+
+  // Truth guards filter out WIDE, MARKDEV, THIN, RO while keeping OK.
+  const guarded = rankPerpetualSpreads(snapshot, {
+    ...defaultPerpetualFilters,
+    excludeDelisting: true,
+    maxLegSpreadPercent: 0.3,
+    maxMarkDeviationPercent: 0.6,
+    minTopBookUsd: 3_000,
+  }, now);
+  assert.deepEqual(guarded.map(r => r.base), ['OK']);
 });

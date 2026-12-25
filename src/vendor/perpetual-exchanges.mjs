@@ -14,7 +14,7 @@ import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS, 
 import { ExchangeResponseError } from './response.mjs';
 import {
   STABLE_QUOTES, activeMarkets, assertArray, classifyMarketIdentity, delistingMetadata, discoverLinearContracts,
-  equityIdentity, listingTime, market, number, request, takerMetadata, timestamp,
+  equityIdentity, listingTime, market, number, reduceOnlyMetadata, request, takerMetadata, timestamp,
 } from './perpetual-contracts.mjs';
 export { classifyMarketIdentity, normalizeUnderlying } from './perpetual-contracts.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
@@ -63,7 +63,10 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
       .map(row => {
         const rawBase = row.ctValCcy || row.instId.split('-')[0], identity = classifyMarketIdentity(exchangeId, rawBase, row);
         const rate = identity.assetClass === 'crypto' && ['4', '5'].includes(String(row.groupId)) ? 0.0005 : null;
-        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now) });
+        // L208: OKX ticker sizes are contract counts; only retain ctVal when linear base-denominated and standard ctMult === 1.
+        const contractSize = row.ctType === 'linear' && row.ctValCcy === row.instId.split('-')[0] && (!row.ctMult || Number(row.ctMult) === 1)
+          ? number(row.ctVal, true) : null;
+        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), contractSize });
       });
   } else if (exchangeId === 'bitget') {
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {
@@ -72,7 +75,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
         // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
         .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : { assetClass: 'crypto', identitySource: `symbolType=${row.symbolType};isRwa=${row.isRwa ?? ''}` }) })).filter(item => item.identity)
-        .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
+        .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     // Publishing the other product alone would retire contracts from the last complete catalog.
     const limited = results.find(result => result.status === 'rejected' && result.reason instanceof ExchangeResponseError && result.reason.code === 'response_limit');
@@ -200,6 +203,13 @@ function bestPrice(value, size) {
   return size !== undefined && number(size, true) === null ? null : value;
 }
 
+function bestSize(value, size) {
+  return number(value, true) === null ? null : number(size, true);
+}
+
+// Exchanges whose BBO sizes are denominated in contracts rather than base coins (L208).
+const CONTRACT_SIZE_EXCHANGES = new Set(['gate', 'okx']);
+
 function checkProtocolError(exchangeId, message) {
   // Unified platform change (not in the workbench): an OKX `notice` (e.g. a port retirement or upgrade warning) is information, not a failed subscription.
   if (exchangeId === 'okx' && message.event === 'notice') return;
@@ -212,6 +222,7 @@ function checkProtocolError(exchangeId, message) {
 
 const ROW_META_KEYS = ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource'];
 const SCALED_PRICE_KEYS = ['bid', 'ask', 'mark', 'equityIndex', 'last'];
+const SCALED_SIZE_KEYS = ['bidSize', 'askSize'];
 const RAW_QUOTE_KEYS = ['fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
 
 function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
@@ -248,6 +259,17 @@ function quote(row, receivedAt, sourceTime, fields, venueTime = sourceTime, unit
     hasFields = true;
     const value = number(raw, true);
     result[key] = value === null ? null : multiplier === 1 ? value : value / multiplier;
+  }
+  const contractSize = CONTRACT_SIZE_EXCHANGES.has(row.exchange) ? number(row.contractSize, true) : 1;
+  for (let i = 0; i < SCALED_SIZE_KEYS.length; i++) {
+    const key = SCALED_SIZE_KEYS[i];
+    if (!Object.hasOwn(fields, key) || fields[key] === undefined) continue;
+    hasFields = true;
+    const raw = fields[key];
+    if (raw === null || contractSize === null) { result[key] = null; continue; }
+    const value = number(raw, true);
+    const scaled = value === null ? null : value * contractSize * multiplier;
+    result[key] = scaled !== null && Number.isFinite(scaled) && scaled > 0 ? scaled : null;
   }
   for (let i = 0; i < RAW_QUOTE_KEYS.length; i++) {
     const key = RAW_QUOTE_KEYS[i];
@@ -342,6 +364,7 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
         const terms = result.value.schedule.get(row.symbol);
         const update = quote(market, now, timestamp(row.ts) ?? result.value.responseTime, {
           bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz),
+          bidSize: bestSize(row.bidPr, row.bidSz), askSize: bestSize(row.askPr, row.askSz),
           mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate,
           fundingIntervalHours: row.fundingRate === undefined ? undefined : terms?.intervalHours ?? market.fundingIntervalHours,
           nextFundingAt: row.nextFundingTime ?? (terms && terms.nextAt > now ? terms.nextAt : undefined),
@@ -364,9 +387,14 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
     if (!market) continue;
     const update = exchangeId === 'bybit'
       ? bybitTickerQuote(market, now, responseTime, row, {
-        bid: bestPrice(row.bid1Price, row.bid1Size), ask: bestPrice(row.ask1Price, row.ask1Size), equityIndex: row.indexPrice,
+        bid: bestPrice(row.bid1Price, row.bid1Size), ask: bestPrice(row.ask1Price, row.ask1Size),
+        bidSize: bestSize(row.bid1Price, row.bid1Size), askSize: bestSize(row.ask1Price, row.ask1Size),
+        equityIndex: row.indexPrice,
       })
-      : quote(market, now, row.time, { bid: bestPrice(row.bidPrice, row.bidQty), ask: bestPrice(row.askPrice, row.askQty) });
+      : quote(market, now, row.time, {
+        bid: bestPrice(row.bidPrice, row.bidQty), ask: bestPrice(row.askPrice, row.askQty),
+        bidSize: bestSize(row.bidPrice, row.bidQty), askSize: bestSize(row.askPrice, row.askQty),
+      });
     if (update) { update.transport = 'rest'; updates.push(update); }
   }
   return updates;
@@ -393,7 +421,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     const data = decoded.stream ? decoded.data : decoded;
     for (const row of Array.isArray(data) ? data : [data]) {
       if (!row || (row.st !== undefined && row.st !== 1)) continue;
-      if (row.e === 'bookTicker') add(row.s, row.T ?? row.E, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) });
+      if (row.e === 'bookTicker') add(row.s, row.T ?? row.E, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A), bidSize: bestSize(row.b, row.B), askSize: bestSize(row.a, row.A) });
       else if (row.e === 'markPriceUpdate') add(row.s, row.E, { mark: row.p, equityIndex: row.i, fundingRate: row.r, nextFundingAt: row.T, fundingIntervalHours: bySymbol.get(row.s)?.fundingIntervalHours });
       else if (row.e === '24hrTicker') add(row.s, row.E, { last: row.c });
     }
@@ -402,23 +430,37 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     if (row && decoded.type === 'snapshot') {
       // Level 1 is snapshot-only; Bybit resends after 3s without book changes.
       // The message timestamp confirms the snapshot, while cts may be older.
-      add(row.s || decoded.topic.slice(12), decoded.ts, { bid: bestPrice(row.b?.[0]?.[0] ?? null, row.b?.[0]?.[1]), ask: bestPrice(row.a?.[0]?.[0] ?? null, row.a?.[0]?.[1]) });
+      add(row.s || decoded.topic.slice(12), decoded.ts, {
+        bid: bestPrice(row.b?.[0]?.[0] ?? null, row.b?.[0]?.[1]), ask: bestPrice(row.a?.[0]?.[0] ?? null, row.a?.[0]?.[1]),
+        bidSize: bestSize(row.b?.[0]?.[0] ?? null, row.b?.[0]?.[1]), askSize: bestSize(row.a?.[0]?.[0] ?? null, row.a?.[0]?.[1]),
+      });
     }
   } else if (exchangeId === 'bybit' && decoded.topic?.startsWith('tickers.')) {
     const row = decoded.data;
     if (row && !Array.isArray(row)) {
       const symbol = row.symbol || decoded.topic.slice(8);
-      const update = bybitTickerQuote(bySymbol.get(symbol), receivedAt, decoded.ts, row, {
-        bid: row.bid1Price === undefined ? undefined : bestPrice(row.bid1Price, row.bid1Size),
-        ask: row.ask1Price === undefined ? undefined : bestPrice(row.ask1Price, row.ask1Size),
+      const tickerFields = {
         mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPrice,
-      });
+      };
+      if (row.bid1Price !== undefined) {
+        tickerFields.bid = bestPrice(row.bid1Price, row.bid1Size);
+        if (row.bid1Size !== undefined) tickerFields.bidSize = bestSize(row.bid1Price, row.bid1Size);
+      } else if (row.bid1Size !== undefined) {
+        tickerFields.bidSize = number(row.bid1Size, true);
+      }
+      if (row.ask1Price !== undefined) {
+        tickerFields.ask = bestPrice(row.ask1Price, row.ask1Size);
+        if (row.ask1Size !== undefined) tickerFields.askSize = bestSize(row.ask1Price, row.ask1Size);
+      } else if (row.ask1Size !== undefined) {
+        tickerFields.askSize = number(row.ask1Size, true);
+      }
+      const update = bybitTickerQuote(bySymbol.get(symbol), receivedAt, decoded.ts, row, tickerFields);
       if (update) out.push(update);
     }
   } else if (exchangeId === 'okx' && Array.isArray(decoded.data)) {
     for (const row of decoded.data) {
       const symbol = row.instId || decoded.arg?.instId;
-      if (decoded.arg?.channel === 'tickers') add(symbol, row.ts, { bid: bestPrice(row.bidPx, row.bidSz), ask: bestPrice(row.askPx, row.askSz), last: row.last });
+      if (decoded.arg?.channel === 'tickers') add(symbol, row.ts, { bid: bestPrice(row.bidPx, row.bidSz), ask: bestPrice(row.askPx, row.askSz), bidSize: bestSize(row.bidPx, row.bidSz), askSize: bestSize(row.askPx, row.askSz), last: row.last });
       else if (decoded.arg?.channel === 'mark-price') add(symbol, row.ts, { mark: row.markPx });
       else if (decoded.arg?.channel === 'funding-rate') {
         const current = timestamp(row.fundingTime), next = timestamp(row.nextFundingTime);
@@ -429,7 +471,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
   } else if (exchangeId === 'bitget' && decoded.arg?.channel === 'ticker' && Array.isArray(decoded.data)) {
     for (const row of decoded.data) {
       const symbol = row.instId || decoded.arg.instId;
-      add(symbol, row.ts ?? decoded.ts, { bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz), mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime, fundingIntervalHours: bySymbol.get(symbol)?.fundingIntervalHours });
+      add(symbol, row.ts ?? decoded.ts, { bid: bestPrice(row.bidPr, row.bidSz), ask: bestPrice(row.askPr, row.askSz), bidSize: bestSize(row.bidPr, row.bidSz), askSize: bestSize(row.askPr, row.askSz), mark: row.markPrice, equityIndex: row.indexPrice, last: row.lastPr, fundingRate: row.fundingRate, nextFundingAt: row.nextFundingTime, fundingIntervalHours: bySymbol.get(symbol)?.fundingIntervalHours });
     }
   } else if (exchangeId === 'gate' && decoded.event === 'update') {
     const entries = Array.isArray(decoded.result) ? decoded.result : [decoded.result];
@@ -437,7 +479,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
       if (!row) continue;
       if (decoded.channel === 'futures.book_ticker') {
         const ms = row.t ?? decoded.time_ms;
-        add(row.s, ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A) }, ms ?? decoded.time, ms == null ? 's' : 'ms');
+        add(row.s, ms, { bid: bestPrice(row.b, row.B), ask: bestPrice(row.a, row.A), bidSize: bestSize(row.b, row.B), askSize: bestSize(row.a, row.A) }, ms ?? decoded.time, ms == null ? 's' : 'ms');
       } else if (decoded.channel === 'futures.tickers') {
         const [time, venueTime, unit] = gateTickerTime(row, decoded);
         add(row.contract, time, { mark: row.mark_price, equityIndex: row.index_price, last: row.last, fundingRate: row.funding_rate, fundingIntervalHours: bySymbol.get(row.contract)?.fundingIntervalHours,
@@ -446,10 +488,10 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     }
   } else if (exchangeId === 'hyperliquid') {
     const row = decoded.data;
-    if (decoded.channel === 'bbo' && row && Array.isArray(row.bbo)) add(row.coin, row.time, { bid: bestPrice(row.bbo[0]?.px ?? null, row.bbo[0]?.sz), ask: bestPrice(row.bbo[1]?.px ?? null, row.bbo[1]?.sz) });
+    if (decoded.channel === 'bbo' && row && Array.isArray(row.bbo)) add(row.coin, row.time, { bid: bestPrice(row.bbo[0]?.px ?? null, row.bbo[0]?.sz), ask: bestPrice(row.bbo[1]?.px ?? null, row.bbo[1]?.sz), bidSize: bestSize(row.bbo[0]?.px ?? null, row.bbo[0]?.sz), askSize: bestSize(row.bbo[1]?.px ?? null, row.bbo[1]?.sz) });
     else if (decoded.channel === 'post' && row?.response?.type === 'info' && row.response.payload?.type === 'l2Book') {
       const book = row.response.payload.data;
-      if (Array.isArray(book?.levels) && book.levels.length === 2) add(book.coin, book.time, { bid: bestPrice(book.levels[0]?.[0]?.px ?? null, book.levels[0]?.[0]?.sz), ask: bestPrice(book.levels[1]?.[0]?.px ?? null, book.levels[1]?.[0]?.sz) });
+      if (Array.isArray(book?.levels) && book.levels.length === 2) add(book.coin, book.time, { bid: bestPrice(book.levels[0]?.[0]?.px ?? null, book.levels[0]?.[0]?.sz), ask: bestPrice(book.levels[1]?.[0]?.px ?? null, book.levels[1]?.[0]?.sz), bidSize: bestSize(book.levels[0]?.[0]?.px ?? null, book.levels[0]?.[0]?.sz), askSize: bestSize(book.levels[1]?.[0]?.px ?? null, book.levels[1]?.[0]?.sz) });
     }
     else if (decoded.channel === 'activeAssetCtx' && row?.ctx) add(row.coin, null, { mark: row.ctx.markPx, fundingRate: row.ctx.funding, fundingIntervalHours: 1, nextFundingAt: Math.floor(receivedAt / HOUR + 1) * HOUR });
   } else if (exchangeId === 'lighter') {
@@ -457,7 +499,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     if (decoded.channel?.startsWith('ticker:') && decoded.ticker) {
       const row = decoded.ticker, m = byMarket.get(decoded.channel.split(':')[1]);
       const us = row.last_updated_at ?? decoded.last_updated_at;
-      if (m && (row.s === undefined || row.s === m.symbol)) add(m.symbol, decoded.timestamp ?? timestamp(us, 'us'), { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size) }, us ?? decoded.timestamp, us == null ? 'ms' : 'us');
+      if (m && (row.s === undefined || row.s === m.symbol)) add(m.symbol, decoded.timestamp ?? timestamp(us, 'us'), { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size), bidSize: bestSize(row.b?.price ?? null, row.b?.size), askSize: bestSize(row.a?.price ?? null, row.a?.size) }, us ?? decoded.timestamp, us == null ? 'ms' : 'us');
     } else if (decoded.channel?.startsWith('market_stats:') && decoded.market_stats) {
       const stats = decoded.market_stats;
       const entries = stats.market_id !== undefined ? [stats] : Object.values(stats);

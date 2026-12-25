@@ -252,3 +252,52 @@ test('Kraken depth checks current directory evidence before opening, after recei
     const result = await cached.service.depth(cached.input); assert.equal(result.complete, false); assert.equal(cached.stats().subscriptions, 1);
   } finally { cached.stop(); }
 });
+
+test('20,000 USDT roundTrip estimates immediate exit, taker fees, funding break-even and exit-insufficient books', () => {
+  const longQ = quote('binance', { fundingRate: 0.0001, fundingIntervalHours: 8, fundingAt: NOW });
+  const shortQ = quote('bybit', { fundingRate: 0.0011, fundingIntervalHours: 8, fundingAt: NOW, takerFeeSource: 'bybit-standard', takerFeeRate: 0.00055, takerFeeAt: NOW });
+  const longBook = book('binance', { asks: [[100, 100], [100.2, 200]], bids: [[99.95, 100], [99.8, 200]] });
+  const shortBook = book('bybit', { bids: [[100.1, 100], [100.0, 200]], asks: [[100.15, 100], [100.25, 200]] });
+
+  const rtResult = estimateDepthPair(longBook, shortBook, 20_000, null, NOW, { quotes: [longQ, shortQ] });
+  assert.equal(rtResult.complete, true);
+  assert.ok(rtResult.roundTrip);
+  assert.equal(rtResult.roundTrip.exitComplete, true);
+  assert.equal(rtResult.roundTrip.complete, true);
+  assert.ok(rtResult.roundTrip.longExit && rtResult.roundTrip.shortExit);
+  assert.ok(rtResult.roundTrip.exitSpreadPct !== null && rtResult.roundTrip.exitSpreadPct < 0);
+  assert.ok(rtResult.roundTrip.exitSlippagePct !== null && rtResult.roundTrip.exitSlippagePct > 0);
+  // Default round-trip fees = 2 * (0.05% + 0.055%) = 0.21%
+  assert.ok(Math.abs(rtResult.roundTrip.roundTripFeePct - 0.21) < 1e-6);
+  assert.ok(rtResult.roundTrip.bookCostPct !== null && rtResult.roundTrip.bookCostPct > 0);
+  assert.ok(Math.abs(rtResult.roundTrip.totalCostPct - (rtResult.roundTrip.bookCostPct + 0.21)) < 1e-6);
+  // Funding spread 8h = (0.0011 - 0.0001) * 100 = 0.10% -> 24h = 0.30%.
+  assert.ok(Math.abs(rtResult.roundTrip.fundingSpread8hPct - 0.1) < 1e-6);
+  assert.ok(rtResult.roundTrip.fundingBreakEvenHours > 0);
+  assert.ok(Math.abs(rtResult.roundTrip.net24hAfterRoundTripPct - (0.3 - rtResult.roundTrip.totalCostPct)) < 1e-6);
+
+  // takerOverrides override exchange fee rates (0.02% each leg -> 0.08% round-trip).
+  const overridden = estimateDepthPair(longBook, shortBook, 20_000, null, NOW, {
+    quotes: [longQ, shortQ],
+    takerOverrides: { binance: 0.02, bybit: 0.02 },
+  });
+  assert.ok(Math.abs(overridden.roundTrip.roundTripFeePct - 0.08) < 1e-6);
+
+  // Exit-insufficient: entry asks/bids suffice for 20k, but exit bid on long leg is too thin.
+  const thinExitLong = book('binance', { asks: [[100, 300]], bids: [[99.9, 50]] });
+  const thinExit = estimateDepthPair(thinExitLong, shortBook, 20_000, null, NOW, { quotes: [longQ, shortQ] });
+  assert.equal(thinExit.complete, true);
+  assert.equal(thinExit.roundTrip.exitComplete, false);
+  assert.equal(thinExit.roundTrip.complete, false);
+  assert.match(thinExit.roundTrip.reasons.join(), /平仓/);
+
+  // Cross-currency USDC/USDT round-trip applies directional FX on both entry and exit.
+  const fx = { baseCurrency: 'USDT', generatedAt: NOW, staleAfterMs: 180_000, rates: { USDC: { bid: 0.999, ask: 1.001, at: NOW, source: 'fixture' } } };
+  const usdcLong = book('hyperliquid', { quoteCurrency: 'USDC', asks: [[100, 300]], bids: [[99.95, 300]] });
+  const crossRt = estimateDepthPair(usdcLong, shortBook, 20_000, fx, NOW, {
+    quotes: [quote('hyperliquid', { quoteCurrency: 'USDC', fundingRate: 0, fundingIntervalHours: 1, fundingAt: NOW, takerFeeRate: 0.00035 }), shortQ],
+  });
+  assert.equal(crossRt.complete, true);
+  assert.equal(crossRt.roundTrip.complete, true);
+  assert.equal(crossRt.roundTrip.crossCurrency, true);
+});

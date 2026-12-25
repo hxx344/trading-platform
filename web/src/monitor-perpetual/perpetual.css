@@ -995,6 +995,7 @@
   border-top: 0;
   border-radius: 0 0 var(--radius-md) var(--radius-md);
   max-height: clamp(480px, 62dvh, 840px);
+  overflow-y: auto;
   scroll-padding-top: 70px;
 }
 .perp-scanner .scanner-split .perp-scanner-table > thead > tr > th:first-child,

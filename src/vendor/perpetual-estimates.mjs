@@ -1,6 +1,7 @@
 // Executed beside the user's paper positions and fee settings; only public contract identities reach the book reader.
 import { quoteCurrencyFx } from './perpetual-fx.ts';
 import { pairTakerFees } from './perpetual-fees.ts';
+import { normalizedFunding8h } from './perpetual-spreads.ts';
 import { calculatePerpetualExitPnl, perpetualExitIdentity, validatePerpetualExitPosition } from './perpetual-exit.ts';
 import { EXCHANGES } from './perpetual-venues.mjs';
 
@@ -11,8 +12,8 @@ export const failure = (message, status = 400) => Object.assign(new Error(messag
 export const validTime = (value, now) => Number.isFinite(Number(value)) && Number(value) >= 1e12 && Number(value) <= now + 5_000 ? Number(value) : null;
 
 /** Budget is a long-leg USDT notional; both legs hold the same underlying amount. */
-export function estimateDepthPair(longBook, shortBook, notional, fx, now = Date.now()) {
-  const base = { notional, notionalCurrency: 'USDT', generatedAt: now, staleAfterMs: MAX_BOOK_AGE, complete: false, estimatedSpreadPct: null, entrySlippagePct: null, quantity: null, long: null, short: null, reasons: [] };
+export function estimateDepthPair(longBook, shortBook, notional, fx, now = Date.now(), options = {}) {
+  const base = { notional, notionalCurrency: 'USDT', generatedAt: now, staleAfterMs: MAX_BOOK_AGE, complete: false, estimatedSpreadPct: null, entrySlippagePct: null, quantity: null, long: null, short: null, reasons: [], roundTrip: null };
   if (!positive(notional) || notional > 10_000_000) throw failure('单腿目标金额需大于 0 且不超过 10,000,000 USDT');
   for (const [name, book] of [['做多', longBook], ['做空', shortBook]]) {
     if (!book || book.reason) base.reasons.push(`${name}腿：${book?.reason || '盘口缺失'}`);
@@ -41,6 +42,68 @@ export function estimateDepthPair(longBook, shortBook, notional, fx, now = Date.
   if (base.complete) {
     base.estimatedSpreadPct = (shortValue / longValue - 1) * 100;
     base.entrySlippagePct = Math.max(0, (bids[0][0] / asks[0][0] - 1) * 100 - base.estimatedSpreadPct);
+  }
+  // Same-snapshot immediate exit simulation: sell long into bids, buy short from asks (zero extra venue calls).
+  if (quantity > 0) {
+    const longExitLevels = longBook.bids.map(([price, size]) => [price * longFx.bid, size]);
+    const shortExitLevels = shortBook.asks.map(([price, size]) => [price * shortFx.ask, size]);
+    const walkQty = (levels, targetQty) => {
+      let rem = targetQty, filledQty = 0, filledVal = 0;
+      for (const [price, size] of levels) {
+        const used = Math.min(size, rem); filledQty += used; filledVal += used * price; rem = Math.max(0, rem - used);
+        if (rem <= targetQty * 1e-10) break;
+      }
+      return { filledQty, filledVal, complete: rem <= targetQty * 1e-8 };
+    };
+    const longExitFill = walkQty(longExitLevels, quantity);
+    const shortExitFill = walkQty(shortExitLevels, quantity);
+    const exitComplete = longExitFill.complete && shortExitFill.complete;
+    const rtReasons = [];
+    if (!longExitFill.complete) rtReasons.push(`做多腿公开 ${longExitLevels.length} 档买盘不足以立即平仓`);
+    if (!shortExitFill.complete) rtReasons.push(`做空腿公开 ${shortExitLevels.length} 档卖盘不足以立即平仓`);
+    const crossCurrency = longBook.quoteCurrency !== shortBook.quoteCurrency;
+    if (crossCurrency) rtReasons.push('跨计价币按现货一档买卖价双向换算，未计换汇深度与滑点');
+    let exitSpreadPct = null, exitSlippagePct = null, bookCostPct = null;
+    if (exitComplete && shortExitFill.filledVal > 0 && longValue > 0) {
+      exitSpreadPct = (longExitFill.filledVal / shortExitFill.filledVal - 1) * 100;
+      const topExitSpreadPct = (longExitLevels[0][0] / shortExitLevels[0][0] - 1) * 100;
+      exitSlippagePct = Math.max(0, topExitSpreadPct - exitSpreadPct);
+      if (base.complete) {
+        bookCostPct = Math.max(0, ((longValue - longExitFill.filledVal) + (shortExitFill.filledVal - shortValue)) / longValue * 100);
+      }
+    }
+    let roundTripFeePct = null, fundingSpread8hPct = null;
+    const quotes = Array.isArray(options?.quotes) && options.quotes.length === 2 ? options.quotes : null;
+    if (quotes) {
+      const fees = pairTakerFees({ long: quotes[0], short: quotes[1] }, options?.takerOverrides ?? {}, now);
+      roundTripFeePct = fees.roundTripPercent;
+      if (roundTripFeePct === null) rtReasons.push('两腿公开 taker 费率不齐全，暂无法计算含费总成本');
+      const longF = normalizedFunding8h(quotes[0], now), shortF = normalizedFunding8h(quotes[1], now);
+      if (longF !== null && shortF !== null) fundingSpread8hPct = (shortF - longF) * 100;
+    }
+    const totalCostPct = bookCostPct !== null && roundTripFeePct !== null ? bookCostPct + roundTripFeePct : null;
+    const fundingBreakEvenHours = totalCostPct !== null && fundingSpread8hPct !== null && fundingSpread8hPct > 0
+      ? (totalCostPct / fundingSpread8hPct) * 8
+      : null;
+    const net24hAfterRoundTripPct = totalCostPct !== null && fundingSpread8hPct !== null
+      ? fundingSpread8hPct * 3 - totalCostPct
+      : null;
+    base.roundTrip = {
+      exitComplete,
+      complete: base.complete && exitComplete,
+      longExit: view(longBook, longExitLevels, longExitFill.filledQty, longExitFill.filledVal, longExitFill.complete),
+      shortExit: view(shortBook, shortExitLevels, shortExitFill.filledQty, shortExitFill.filledVal, shortExitFill.complete),
+      exitSpreadPct,
+      exitSlippagePct,
+      bookCostPct,
+      roundTripFeePct,
+      totalCostPct,
+      fundingSpread8hPct,
+      fundingBreakEvenHours,
+      net24hAfterRoundTripPct,
+      crossCurrency,
+      reasons: rtReasons,
+    };
   }
   return base;
 }
@@ -131,10 +194,11 @@ export function createPerpetualEstimates({ getQuote, books, fx, clock = Date.now
       const legs = selectLegs(input);
       const notional = positive(input?.notional);
       if (!notional || notional > 10_000_000) throw failure('单腿目标金额需大于 0 且不超过 10,000,000 USDT');
+      if (input?.takerOverrides !== undefined && (!input.takerOverrides || typeof input.takerOverrides !== 'object' || Array.isArray(input.takerOverrides))) throw failure('账户手续费设置格式无效');
       // Obtain FX first: depth must not age while waiting for extra FX requests.
       const rates = legs.every(leg => leg.quoteCurrency === 'USDT') ? null : await fx();
       const [longBook, shortBook] = await books(legs);
-      return estimateDepthPair(longBook, shortBook, notional, rates, clock());
+      return estimateDepthPair(longBook, shortBook, notional, rates, clock(), { quotes: legs, takerOverrides: input?.takerOverrides });
     },
   };
 }

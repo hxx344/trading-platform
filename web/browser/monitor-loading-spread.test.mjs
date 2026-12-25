@@ -141,3 +141,58 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
 
 // Exercise the packaged app and the real HTTP body limit, including a 30-pair
 // registration followed by a healthy tail. Only the public market data is synthetic.
+
+test('合约价差 2 万 U 往返深度核验、CrossEx 4/5 所预设与真实性防线（含桌面与手机无溢出）', async t => {
+  const { page, table, row } = await openRanking(t, { crossEx: true });
+
+  // 1. 点击深度列进入按金额校验盘口，默认 20000 USDT，校验后展示往返摩擦成本与回本信息
+  await row.locator('[data-column="depth"] button').click();
+  await table.getByText('按金额校验盘口', { exact: true }).waitFor();
+  assert.equal(await table.locator('.perp-execution-form input[type="number"]').inputValue(), '20000');
+  await table.locator('.perp-execution-form button[type="submit"]').click();
+  await table.getByText('两腿公开盘口可覆盖目标开平数量').waitFor();
+  await table.getByText('立即平仓价差', { exact: true }).waitFor();
+  await table.getByText('往返总摩擦成本', { exact: true }).waitFor();
+  await table.getByText('资金费回本 / 24h 净估算', { exact: true }).waitFor();
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await table.locator('.perp-inspection-bar button').click();
+
+  // 2. 预设菜单应用 CrossEx · 2万U 资金费，并切换含 Hyperliquid，确认筛选器真实性防线生效
+  const presetSummary = page.locator('.scanner-preset-menu summary');
+  await presetSummary.click();
+  await page.locator('.scanner-preset-list').getByRole('button', { name: /CrossEx · 2万U 资金费/ }).click();
+  assert.match(await presetSummary.innerText(), /CrossEx 2万U 资金费/);
+  await page.locator('.scanner-preset-toggle input[type="checkbox"]').check();
+  await presetSummary.click();
+
+  await page.locator('#perpetual-filter-toggle').click();
+  const filtersPanel = page.locator('#perpetual-filters');
+  await filtersPanel.getByText('真实性与流动性防线', { exact: true }).waitFor();
+  assert.equal(await filtersPanel.locator('input[name="truth-target-notional"]').inputValue(), '20000');
+  assert.equal(await filtersPanel.locator('input[name="truth-max-leg-spread"]').inputValue(), '0.25');
+  assert.equal(await filtersPanel.locator('input[name="truth-max-mark-dev"]').inputValue(), '0.6');
+  assert.equal(await filtersPanel.locator('input[name="truth-min-top-book"]').inputValue(), '3000');
+  assert.equal(await filtersPanel.locator('input[name="truth-min-persistence"]').inputValue(), '30');
+  assert.equal(await filtersPanel.getByLabel('排除下架 / 只减仓').isChecked(), true);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize(mobile);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await filtersPanel.locator('.scanner-range-close').click();
+
+  // 清除真实性过滤后恢复
+  await presetSummary.click();
+  await page.locator('.scanner-preset-menu').getByRole('button', { name: '清除真实性过滤' }).click();
+  assert.match(await presetSummary.innerText(), /预设 · 2万U/);
+});
+
+test('未启用 CrossEx 时预设菜单不暴露 CrossEx 文案但保留全所 2 万 U 资金费预设', async t => {
+  const { page } = await openRanking(t, { crossEx: false });
+  await page.locator('.scanner-preset-menu summary').click();
+  await page.locator('.scanner-preset-list').getByRole('button', { name: /全所 · 2万U 资金费/ }).waitFor();
+  assert.equal(await page.locator('.perpetual-panel').getByText(/CrossEx/).count(), 0);
+});

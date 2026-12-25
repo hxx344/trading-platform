@@ -85,10 +85,13 @@ export function parseKrakenMessage(payload, markets, receivedAt = Date.now(), co
   const fields = {};
   // Kraken ticker is a full refresh, but malformed/partial messages must never
   // use a funding or mark update to confirm a cached best bid/ask.
-  if (payload.suspended === true || payload.post_only === true) { fields.bid = null; fields.ask = null; }
+  if (payload.suspended === true || payload.post_only === true) { fields.bid = null; fields.ask = null; fields.bidSize = null; fields.askSize = null; }
   else if (Object.hasOwn(payload, 'bid') && Object.hasOwn(payload, 'ask')) {
-    fields.bid = positive(payload.bid_size) === null ? null : positive(payload.bid);
-    fields.ask = positive(payload.ask_size) === null ? null : positive(payload.ask);
+    const bidSz = positive(payload.bid_size), askSz = positive(payload.ask_size);
+    fields.bid = bidSz === null ? null : positive(payload.bid);
+    fields.ask = askSz === null ? null : positive(payload.ask);
+    fields.bidSize = fields.bid === null ? null : bidSz;
+    fields.askSize = fields.ask === null ? null : askSz;
   }
   if (Object.hasOwn(payload, 'markPrice')) fields.mark = positive(payload.markPrice);
   if (Object.hasOwn(payload, 'last')) fields.last = positive(payload.last);

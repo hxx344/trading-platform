@@ -11,7 +11,7 @@ import { unwrapMarketRead, type MarketRead, type MetricBatch, type FundamentalRo
 import type { Exchange, ExchangeQuote, SpreadMarket } from '../vendor/exchange-comparison.mjs';
 import type { ReadFundingLeg } from '../monitor/funding-archive.ts';
 import { variationalRequestError, type VariationalPublicFunding } from '../vendor/variational-market.mjs';
-import { createPerpetualEstimates } from '../vendor/perpetual-estimates.mjs';
+import { createPerpetualEstimates, type MarketDepthResult } from '../vendor/perpetual-estimates.mjs';
 import { applyIpcPerpetualQuote, perpetualPriceIdentity, type IpcPerpetualQuotePatchTuple, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import type { PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
@@ -33,7 +33,9 @@ export interface RemoteComparison {
 export interface RemotePerpetual {
   subscribe: SubscribeFeed;
   epoch(): string | null;
-  execution: (getQuote: (exchange: string, symbol: string) => PerpetualQuote | undefined) => Pick<PerpetualExecutionService, 'depth' | 'exit' | 'fx' | 'stop'>;
+  execution: (getQuote: (exchange: string, symbol: string) => PerpetualQuote | undefined) => Pick<PerpetualExecutionService, 'depth' | 'exit' | 'fx' | 'stop'> & {
+    backgroundBooks?: (legs: PerpetualQuote[]) => Promise<MarketDepthResult[] | null>;
+  };
   metrics: NonNullable<PerpetualMarketMetricsServiceOptions['reader']>;
   funding: PerpetualFundingReader;
   price: PerpetualPriceReader;
@@ -113,6 +115,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
   funding.bitgetPage = (market, range, cursor, options) =>
     read<BitgetFundingPage>('perpetual.fundingPage', { ...historyContract(market, 'funding'), range, cursor }, options?.signal);
   const assets = new Map<string, FundamentalRow>();
+  let supportsBackgroundBooks = false;
   const pruneExpiredAssets = () => {
     const at = clock();
     for (const [base, row] of assets) if (row.expiresAt <= at) assets.delete(base);
@@ -154,7 +157,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
             const epochBefore = client.epoch();
             let streamOp: 'monitor.perpetual.quotePatches' | 'monitor.perpetual.quotes';
             try {
-              const reply = await client.call<MarketRead<{ quotePatches?: number }>>(
+              const reply = await client.call<MarketRead<{ quotePatches?: number; backgroundBooks?: number }>>(
                 'monitor.perpetual.capabilities',
                 null,
                 life.signal,
@@ -162,9 +165,11 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
               if (life.signal.aborted) return;
               if (!reply.ok && reply.error.message === '未知公开行情操作') {
                 streamOp = 'monitor.perpetual.quotes';
+                supportsBackgroundBooks = false;
               } else {
                 const caps = unwrapMarketRead(reply);
                 streamOp = caps?.quotePatches === 1 ? 'monitor.perpetual.quotePatches' : 'monitor.perpetual.quotes';
+                supportsBackgroundBooks = caps?.backgroundBooks === 1;
               }
             } catch {
               if (life.signal.aborted) return;
@@ -211,6 +216,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
               },
               down() {
                 if (life.signal.aborted || myToken !== streamToken) return;
+                supportsBackgroundBooks = false;
                 hydratedQuotes.clear();
                 cached.clear();
                 retries.clear();
@@ -257,6 +263,20 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
           books: legs => read('perpetual.books', { legs: legs.map(({ exchange, symbol, historyIdentity }) => ({ exchange, symbol, identity: historyIdentity })) }, stop.signal),
           fx: () => read('perpetual.fx', null, stop.signal),
         }),
+        async backgroundBooks(legs) {
+          if (!supportsBackgroundBooks) return null;
+          try {
+            return await read<MarketDepthResult[]>('perpetual.backgroundBooks', {
+              legs: legs.map(({ exchange, symbol, historyIdentity }) => ({ exchange, symbol, identity: historyIdentity })),
+            }, stop.signal);
+          } catch (error) {
+            if (error instanceof Error && error.message === '未知公开行情操作') {
+              supportsBackgroundBooks = false;
+              return null;
+            }
+            throw error;
+          }
+        },
         stop: () => stop.abort(),
       };
     },

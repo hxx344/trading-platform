@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import type { PerpetualDepthVerifyEntry } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
@@ -11,6 +12,7 @@ import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../nat
 import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
 import { metricForQuote } from './perpetual-scanner-filters.ts';
 import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from './perpetual-scanner.ts';
+import { formatCompactUsd, summarizeDepthEntry } from './perpetual-truth.ts';
 import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from './perpetual-variational.ts';
 import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener/var-screener.ts';
 import { finite, percent, price, QualityCell, QuoteAge, stamp, type DetailTab, type ScannerRowBreakEven, type ScannerRowCapital, type ScannerRowRoc } from './PerpetualShared.tsx';
@@ -39,6 +41,9 @@ export interface BuildScannerCellsArgs {
   allVenues: Map<string, PerpetualExchange>;
   filters: PerpetualFilters;
   netSort: boolean;
+  fundingSort: boolean;
+  targetNotional: number;
+  depthEntry: PerpetualDepthVerifyEntry | undefined;
   quality: OpportunityQuality | null;
   history: PairQualityHistory | undefined;
   fundingSpread: number | null;
@@ -61,7 +66,7 @@ export interface BuildScannerCellsArgs {
 export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
   const {
     row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-    staleAfterMs, allVenues, filters, netSort, quality, history, fundingSpread, annualized,
+    staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
     onInspect, onOpenChart,
@@ -77,6 +82,20 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const longMetric = metricForQuote(row.long, effectivePageMetrics?.[historyPair.longKey]);
   const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
+  const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingSort, now);
+  const shortTerm = history?.shortTerm;
+  const shortTermSec = shortTerm && shortTerm.lastAt !== null && now - shortTerm.lastAt <= 15_000
+    ? (fundingSort ? shortTerm.continuousPositiveFundingSec : shortTerm.continuousPositiveSpreadSec)
+    : null;
+  const topBookSummary = row.longTopNotionalUsd != null || row.shortTopNotionalUsd != null
+    ? `一档 ${formatCompactUsd(row.longTopNotionalUsd)} / ${formatCompactUsd(row.shortTopNotionalUsd)}`
+    : null;
+  const microTitle = [
+    row.longSpreadPct != null ? `多腿点差 ${row.longSpreadPct.toFixed(3)}%` : '',
+    row.shortSpreadPct != null ? `空腿点差 ${row.shortSpreadPct.toFixed(3)}%` : '',
+    row.longMarkDevPct != null ? `多偏离标记 ${row.longMarkDevPct.toFixed(2)}%` : '',
+    row.shortMarkDevPct != null ? `空偏离标记 ${row.shortMarkDevPct.toFixed(2)}%` : '',
+  ].filter(Boolean).join(' · ') || undefined;
 
   return {
     tradeEntry: <div className="scanner-trade-entries">
@@ -99,7 +118,7 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
             {price(row.sellPrice)} <small>{row.short.quoteCurrency}{row.short.exchange === VARIATIONAL_EXCHANGE_ID ? ' · 标记' : ''}</small>
           </div>
         </div>
-      : <div className="scanner-stack"><div title={String(row.buyPrice)}>{price(row.buyPrice)} <small>{row.long.quoteCurrency}</small></div><div title={String(row.sellPrice)}>{price(row.sellPrice)} <small>{row.short.quoteCurrency}</small></div>{now - row.updatedAt > staleAfterMs ? <small className="scanner-stale">报价已过期</small> : null}</div>,
+      : <div className="scanner-stack" title={microTitle}><div title={String(row.buyPrice)}>{price(row.buyPrice)} <small>{row.long.quoteCurrency}</small></div><div title={String(row.sellPrice)}>{price(row.sellPrice)} <small>{row.short.quoteCurrency}</small></div>{topBookSummary ? <small className="secondary">{topBookSummary}</small> : null}{now - row.updatedAt > staleAfterMs ? <small className="scanner-stale">报价已过期</small> : null}</div>,
     spread: isVar
       ? <div title="Variational 公开统计为 30–60 秒缓存，不参与实时开仓价差计算"><strong>—</strong><small className="secondary">{varMeta!.varSpread1kBps !== null ? `Var 1k ${formatBps(varMeta!.varSpread1kBps)}` : '无实时盘口'}</small></div>
       : <div className={scannerPolarity(primarySpread)} title={historicalDeviation === null ? undefined : `较 1h 均值 ${historicalDeviation.toFixed(1)} bp`}><strong>{percent(primarySpread)}</strong>{filters.priceMode === 'book' && <small className="secondary">{netSort ? '毛' : '净'} {percent(netSort ? row.spreadPercent : row.netSpreadPercent ?? null)}</small>}</div>,
@@ -122,8 +141,15 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
             </small>
           </div>
         : <span title={varStatsUnsupported ? '当前行情服务暂不支持 Var 历史资金费统计' : '暂无 15 分钟桶历史采样'}>—</span>
-      : stability ? <div className={scannerPolarity(stability.mean)} title={`近 24h 每 5 分钟采样 ${stability.samples} 个，覆盖 ${Math.round(stability.coverage * 100)}%。数值为按 8h 折算的空腿减多腿预估费率均值与最高值，不是已结算收益；连续为正指最近一段未中断的正费差采样${stability.positiveRunCapped ? '，已达到已保留历史的起点，实际可能更长' : ''}。`}><strong>{scannerPercent(stability.mean)}</strong><small className="secondary">高 {scannerPercent(stability.max)}{stability.positiveRunMs === null ? '' : stability.positiveRunMs === 0 ? ' · 当前非正' : ` · 连续为正 ${stability.positiveRunCapped ? '≥' : ''}${formatRunDuration(stability.positiveRunMs)}`}</small></div>
+      : stability ? <div className={scannerPolarity(stability.mean)} title={`近 24h 每 5 分钟采样 ${stability.samples} 个，覆盖 ${Math.round(stability.coverage * 100)}%。数值为按 8h 折算的空腿减多腿预估费率均值与最高值，不是已结算收益；连续为正指最近一段未中断的正费差采样${stability.positiveRunCapped ? '，已达到已保留历史的起点，实际可能更长' : ''}${shortTermSec !== null ? `；秒级连续为正 ${shortTermSec}s` : ''}。`}><strong>{scannerPercent(stability.mean)}</strong><small className="secondary">高 {scannerPercent(stability.max)}{stability.positiveRunMs === null ? '' : stability.positiveRunMs === 0 ? ' · 当前非正' : ` · 连续为正 ${stability.positiveRunCapped ? '≥' : ''}${formatRunDuration(stability.positiveRunMs)}`}</small></div>
+      : shortTermSec !== null ? <div className={shortTermSec > 0 ? 'positive' : ''} title={`秒级连续保持正方向 ${shortTermSec} 秒（近 3 分钟共 ${shortTerm!.samples} 秒采样）；24h 5 分钟统计仍在积累`}><strong>连正 {shortTermSec}s</strong><small className="secondary">秒级持续性</small></div>
       : <span title={row.crossCurrency ? '跨计价币组合暂无同口径费差历史' : '需近 24h 至少 12 个真实 5 分钟样本且最新样本在 10 分钟内；历史积累中或读取暂停时显示 —'}>—</span>,
+    depth: isVar
+      ? <span className="scanner-var-unsupported" title="Variational 无公开 50 档实时深度接口">—</span>
+      : <button type="button" className={`scanner-depth-cell is-${depthView!.tone}`} title={depthView!.title} aria-label={`${pairLabel} 深度核验：${depthView!.label}，${depthView!.sublabel}`} onClick={() => onInspect(row, false, 'execution')}>
+          <strong>{depthView!.label}</strong>
+          <small className="secondary">{depthView!.sublabel}</small>
+        </button>,
     breakEven: isVar
       ? <div className={varMeta!.payback?.hours !== null && varMeta!.payback?.hours !== undefined && Number.isFinite(varMeta!.payback.hours) ? 'positive' : ''} title={varMeta!.payback ? `Var 点差回本（外所吃单口径）：总成本 ${formatBps(varMeta!.payback.totalCostBps)}${varMeta!.payback.missingNote ? ` · ${varMeta!.payback.missingNote}` : ''}` : '仅对当前实时净收资金费的方向估算点差回本'}>
           <strong>{varMeta!.payback ? formatPayback(varMeta!.payback, 'current') : '—'}</strong>

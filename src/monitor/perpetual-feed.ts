@@ -12,7 +12,7 @@ export const PERPETUAL_DISCOVERY_MS = 300_000;
 export const PERPETUAL_OBSERVATION_MS = 1_000;
 const CONNECT_TIMEOUT_MS = 20_000, SNAPSHOT_TIMEOUT_MS = 8_000, DISCOVERY_RETRY_MS = 30_000, DISCOVERY_ERROR = '合约列表获取失败，正在重试。';
 /** Directory fields that reach readers without a new price and without resubscribing (the workbench's catalogFields). */
-const CATALOG_FIELDS = new Set(['delisting', 'delistingAt', 'takerFeeRate', 'takerFeeAt', 'takerFeeSource', 'assetClass', 'identitySource', 'identityVerified']);
+const CATALOG_FIELDS = new Set(['delisting', 'delistingAt', 'reduceOnly', 'reduceOnlyAt', 'takerFeeRate', 'takerFeeAt', 'takerFeeSource', 'assetClass', 'identitySource', 'identityVerified']);
 
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
 interface SocketLike {

@@ -51,12 +51,12 @@ function venues() {
   const fetchImpl = async (url: string) => {
     requests.push(url);
     const now = Date.now();
-    if (url.includes('fapi.binance.com/fapi/v1/depth')) return json({ E: now, bids: [['100', '50']], asks: [['101', '50']] });
-    if (url.includes('api.bybit.com/v5/market/orderbook')) return json({ retCode: 0, result: { s: 'BTCUSDT', ts: now, b: [['102', '50']], a: [['103', '50']] } });
+    if (url.includes('fapi.binance.com/fapi/v1/depth')) return json({ E: now, bids: [['100', '500']], asks: [['101', '500']] });
+    if (url.includes('api.bybit.com/v5/market/orderbook')) return json({ retCode: 0, result: { s: 'BTCUSDT', ts: now, b: [['102', '500']], a: [['103', '500']] } });
     if (url.includes('api.gateio.ws/api/v4/spot/order_book')) return json({ update: now, bids: [['0.9995', '1000']], asks: [['1.0005', '1000']] });
     throw new Error('offline');
   };
-  return { options: createPerpetualOptions({ fetchImpl: fetchImpl as PerpetualOptions['fetchImpl'] }), requests };
+  return { options: createPerpetualOptions({ fetchImpl: fetchImpl as PerpetualOptions['fetchImpl'], depthVerify: { intervalMs: 25 } }), requests };
 }
 const legs = { long: { exchange: 'binance', symbol: 'BTCUSDT' }, short: { exchange: 'bybit', symbol: 'BTCUSDT' } };
 
@@ -107,4 +107,47 @@ test('接口：depth / exit 用 POST、fx 用 GET；拒绝带服务的原因与�
   assert.deepEqual((await call(1, 'fx')).status, 404, '未配置合约价差');
   runtime.control.update('perpetual', { enabled: false, revision: 0 });
   assert.equal((await call(0, 'depth', { ...legs, notional: 1000 })).status, 423, '关闭后');
+}));
+
+test('接口：depth-verify 鉴权、停运 503、参数校验 400、后台 2 万 U 往返验证就绪、GET/未配置 404 与关闭 423', () => withPerpetualHttpPair('tp-perpetual-depth-verify-', venues().options, async ({ runtime, urls, call }) => {
+  const pair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' };
+  const pairKey = JSON.stringify(['BTC', 'binance:BTCUSDT', 'bybit:BTCUSDT']);
+
+  // 401 without cookie
+  assert.equal((await fetch(`${urls[0]}/api/monitor/perpetual/depth-verify`, { method: 'POST', headers: { 'x-pa-executor': '1', 'content-type': 'application/json' }, body: JSON.stringify({ pairs: [pair], notional: 20_000 }) })).status, 401);
+  // 503 while stopped
+  assert.equal((await call(0, 'depth-verify', { pairs: [pair], notional: 20_000 })).status, 503);
+
+  runtime.perpetual!.start();
+  await until(() => runtime.perpetual!.snapshot().quotes.length === 2, '两腿报价');
+
+  // 400 on invalid notional or >12 pairs
+  assert.equal((await call(0, 'depth-verify', { pairs: [pair], notional: 50 })).status, 400);
+  assert.equal((await call(0, 'depth-verify', { pairs: Array.from({ length: 13 }, () => pair), notional: 20_000 })).status, 400);
+
+  // 200 immediate response, then transitions to verified with roundTrip estimate on 25ms tick
+  const first = await call(0, 'depth-verify', { pairs: [pair], notional: 20_000 });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.notional, 20_000);
+  assert.ok(['pending', 'verified'].includes(first.body.items[pairKey]?.status));
+
+  let verifiedBody: Record<string, any> | null = null;
+  await until(async () => {
+    const res = await call(0, 'depth-verify', { pairs: [pair], notional: 20_000 });
+    if (res.status === 200 && res.body.items[pairKey]?.status === 'verified') {
+      verifiedBody = res.body;
+      return true;
+    }
+    return false;
+  }, 'depth-verify 后台 2 万 U 核验完成');
+  assert.equal(verifiedBody!.items[pairKey].estimate.complete, true);
+  assert.equal(verifiedBody!.items[pairKey].estimate.roundTrip.complete, true);
+
+  // 404 on GET and on unconfigured instance
+  assert.equal((await call(0, 'depth-verify')).status, 404);
+  assert.equal((await call(1, 'depth-verify', { pairs: [pair], notional: 20_000 })).status, 404);
+
+  // 423 when disabled
+  runtime.control.update('perpetual', { enabled: false, revision: 0 });
+  assert.equal((await call(0, 'depth-verify', { pairs: [pair], notional: 20_000 })).status, 423);
 }));

@@ -7,7 +7,7 @@ import { SpreadVenue } from '../SpreadDesk.tsx';
 import type { PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import { fundingWindowTotal, fundingTotalIsFresh, type FundingWindowTotal, type PerpetualFundingLeg } from '../../../src/vendor/perpetual-funding-history.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
-import { normalizedFunding8h } from '../../../src/vendor/perpetual-spreads.ts';
+import { isQuoteReduceOnly, normalizedFunding8h } from '../../../src/vendor/perpetual-spreads.ts';
 
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
@@ -22,12 +22,15 @@ export function ScannerMenu({ label, children, className = "" }: { label: string
 
 export function ScannerLeg({ quote, name, side, now }: { quote: PerpetualQuote; name: string; side: "long" | "short"; now: number }) {
   const delistingAt = quote.delistingAt;
-  const notice = quote.delisting ? delistingAt && Number.isFinite(delistingAt) ? `${now >= delistingAt ? "已到下架时间" : "即将下架"}：${dateFormat.format(delistingAt)} 北京时间` : "即将下架，时间待公布" : "";
+  const reduceOnly = isQuoteReduceOnly(quote, now);
+  const notice = quote.delisting
+    ? delistingAt && Number.isFinite(delistingAt) ? `${now >= delistingAt ? "已到下架时间" : "即将下架"}：${dateFormat.format(delistingAt)} 北京时间` : "即将下架，时间待公布"
+    : reduceOnly ? "合约处于仅平仓 / 限制开仓状态" : "";
   return <div className={`scanner-leg perp-${side}`}>
     <span className={`scanner-side ${side}`} title={side === "long" ? "做多 · 买入" : "做空 · 卖出"}>{side === "long" ? "多" : "空"}</span>
     <SpreadVenue venue={quote.exchange} name={name} />
     <strong>{name}</strong><small className="scanner-symbol" title={quote.symbol}>{quote.symbol}</small>
-    {notice ? <span className="scanner-delisting" title={notice}>下架<small>{notice}</small></span> : null}
+    {notice ? <span className="scanner-delisting" title={notice}>{quote.delisting ? "下架" : "只减仓"}<small>{notice}</small></span> : null}
   </div>;
 }
 

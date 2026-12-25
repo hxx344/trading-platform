@@ -1,5 +1,6 @@
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Star } from 'lucide-react';
 import { Fragment, type ReactNode } from 'react';
+import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
@@ -12,6 +13,7 @@ import { scannerCapitalMetrics } from './perpetual-capital.ts';
 import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 import type { ScannerSort, ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
+import { formatNotionalTag } from './perpetual-truth.ts';
 import type { VarFundingPreferences, VarPairMeta } from './perpetual-variational.ts';
 import { PerpetualScannerDetailRow } from './PerpetualScannerDetail.tsx';
 import { buildScannerRowCells } from './PerpetualScannerRowCells.tsx';
@@ -50,6 +52,8 @@ export interface PerpetualScannerTableProps {
   activeVarStaleAfterMs: number;
   nativeSpreadAvailable: boolean;
   crossExAvailable: boolean;
+  depthReport: PerpetualDepthVerifyReport | null;
+  targetNotional: number;
   qualities: Map<string, OpportunityQuality>;
   favoritePairs: ReadonlySet<string>;
   qualityReport: PerpetualQualityReport | null;
@@ -96,6 +100,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     now, readNow, staleAfterMs, dataStatus, dataGeneratedAt, paused, previewOnly, expanded, previewKey,
     visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsUnsupported,
     activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable, crossExAvailable,
+    depthReport, targetNotional,
     qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
     rowGroups, openGroup, openPageGroup, shownChildren, lastShownKey,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
@@ -129,7 +134,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
       return <th scope="col" key={column.id} data-column={column.id} aria-sort={sortable && sorted ? activeSort.direction === 'desc' ? 'descending' : 'ascending' : undefined}>
         {sortable ? <button type="button" className="scanner-sort-column" aria-label={`${label}，${dualLeg ? '多腿，' : ''}点击按${nextDirection()}排序`} onClick={() => onChangeScannerSort(sortable, dualLeg ? 'long' : undefined)}>{label}<span aria-hidden="true">{arrow}</span></button> : label}
         {dualLeg && sortable ? <div className="scanner-sort-legs">{(['long', 'short'] as const).map(leg => <button type="button" key={leg} data-sort-leg={leg} aria-pressed={sorted && activeSort.leg === leg} aria-label={`${label}，${leg === 'long' ? '多腿' : '空腿'}，点击按${nextDirection(leg)}排序`} onClick={() => onChangeScannerSort(sortable, leg)}>{leg === 'long' ? '多' : '空'}{sorted && activeSort.leg === leg ? <span aria-hidden="true">{arrow}</span> : null}</button>)}</div> : null}
-        {column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
+        {column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'depth' ? <small>{formatNotionalTag(targetNotional)} 往返</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
       </th>;
     })}<th scope="col"><span className="perp-sr-only">展开组合详情</span></th></tr></thead>
       <tbody>{rows.map(row => {
@@ -155,7 +160,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const rowGroup = rowGroups.get(rowKey);
         const cells = buildScannerRowCells({
           row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-          staleAfterMs, allVenues, filters, netSort, quality, history, fundingSpread, annualized,
+          staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, fundingSpread, annualized,
           rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
           effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
           onInspect: (target, toggle, tab) => onInspect(target, toggle, tab),

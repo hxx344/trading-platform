@@ -1428,3 +1428,22 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
 ## 合约报价索引和结算检查减负（2026-12-24）
 
 `src/monitor/perpetual.ts` 将随订阅更新的报价索引提供给 `src/vendor/perpetual-{scanner-data,price-history,funding-history,market-metrics}-service.mjs` 的同步校验。兼容原快照来源，保持各入口原有的目录、合约身份和输入限制。筛选和市场指标仍校验下架时间，价格和费率历史沿用原先的校验范围。停止、重置、移除沿用原索引清理，不保留第二份快照。`src/monitor/settlement-collector.ts` 仅记结算条款，`src/vendor/funding-schedule.ts` 和 `perpetual-funding-history.ts` 减少临时数组。保留上市代次、结算窗口、缺口、报价时效和过期语义。错误与缺档仍显示缺失，禁止推断费率为零。不改调度、数据库、交易和告警。随[运行指标更新](observability.md)回滚到 v0.365.1。
+
+## 合约价差真实性筛选、2 万 U 往返深度与秒级持续性（R2，2026-12-25，回滚基线 `v0.381.1`）
+
+针对合约价差机会中常见的薄盘口、宽点差、盘口偏离标记价、下架/只减仓、同名异币假价差与短时脉冲问题，围绕资金费套利与单腿 `>= 20,000 USDT` 场景增加端到端真实性治理，仅涉及只读行情、筛选、内存环与受控后台公共深度，不改动交易执行、账户凭据与 `perpetual-cache.sqlite` 结构：
+
+- **一档量、只减仓与同名异币异常熔断（`perpetual-contracts.mjs`、`perpetual-exchanges.mjs`、`perpetual-kraken.mjs`、`perpetual-additional-exchanges.mjs`、`perpetual-stream.mjs`、`perpetual-spreads.ts`）**：
+  - 全量 11 所实时行情补齐可选一档挂单量 `bidSize` / `askSize` 并统一换算为标的数量（OKX 仅在目录验证 `linear + ctValCcy === base + ctMult === 1` 时换算，否则 fail-closed 为 `null`；Gate 按 `quanto_multiplier`、倍数字母合约按 `multiplier` 换算；Bybit 仅价不带量时清空旧量）。SSE 增量对一档量采用 `15%` 相对变化节流，IPC 无损流保持原样。
+  - 新增 `reduceOnly` / `reduceOnlyAt`（Gate `in_delisting`/`delisting_time`、Bitget `limitOpenTime` 并把 `-1` 归一为 `null`），在筛选、秒级持续性与优先核对中识别只减仓合约。
+  - `perpetual-spreads.ts` 补充单腿点差、标记价偏离、一档金额字段及可选守卫过滤（默认全关保持兼容），并对非美股加密标的引入同名异币异常价差熔断（两所价差与标记价同时显著背离或极端倍差时自动拦截并通过 `anomalyReviews()` 提示）。
+- **同快照往返深度估算与双通道后台 2 万 U 自动复核（`perpetual-estimates.mjs`、`perpetual-depth.mjs`、`perpetual-depth-verify.ts`、`monitor-data.ts`、`remote-monitor.ts`、`monitor/http.ts`）**：
+  - `estimateDepthPair` 在同一次 50 档公开盘口快照上零额外请求模拟立即反向平仓（`roundTrip`），给出平仓价差/滑点、盘口往返损耗、双腿 taker 费、往返总摩擦成本、资金费回本小时数与 24h 扣往返净估算。
+  - `createPerpetualExecutionService` 拆分为 `manual`（保持原 60/min）与隔离的 `background` 通道（20/min、并发 1、2s 间隔、仅限 `REST_DEPTH_EXCHANGES`、绝不后台轮询 WS-only 场所），复用目录已验证 `contractSize` 省去元数据请求，跨通道仅共享成功盘口缓存且绝不复用对方通道失败结果，遇 429 对后台通道至少退避 60 秒。
+  - 新增 `createPerpetualDepthVerifyService` 与 `POST /api/monitor/perpetual/depth-verify`（单次最多 12 对、默认 `20,000 USDT`、内存即答并续租、每轮最多核验 1 对、90s 有效/45s 刷新/不足 120s 冷却/错误 60s–300s 指数退避、CPU 高负载延后），默认自动预热 CrossEx 4 所（`binance`、`bybit`、`okx`、`gate`）前 6 组正资金费机会；IPC 通过 `capabilities.backgroundBooks === 1` 协商并在旧版行情进程上优雅降级。
+- **秒级持续性环与资金费就绪度（`perpetual-persistence.ts`、`perpetual-quality.ts`）**：
+  - `createPerpetualPersistence` 维护有界 1 秒环（最多 300 对 × 180 秒，纯内存无落盘），随 `broadcastTimer` 观测并严格遵守断连/陈旧/超 5 秒偏斜/缺拍/合约换代即断连（L100），通过 `/api/monitor/perpetual/quality` 的 `shortTerm` 暴露给前端。
+  - `evaluateFundingReadiness` 综合目标规模往返深度、秒级持续性、微观盘口健康度及 24h/7d 已实现费差并标注疑似单期脉冲。
+- **前端预设、真实性防线与优先核对（`web/src/monitor-perpetual/`）**：
+  - 新增 `market-monitor:perpetual-truth:v1` 偏好（第 9 项，兼容旧 8 项工作台导入导出）、紧凑预设菜单（`CrossEx · 2万U 资金费/价差` 4 所默认 + `含 Hyperliquid` 5 所跨币切换，未启用 CrossEx 时零泄露并保留 `全所 · 2万U 资金费`）、筛选面板内「真实性与流动性防线」、`深度 / 回本` 列（v3→v4 迁移）与排序、详情页 2 万 U 默认与往返摩擦卡片，以及桌面表格详情区 `overflow-y: auto` 纵向滚动修复。
+- **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-opportunity-truth.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.381.1`。

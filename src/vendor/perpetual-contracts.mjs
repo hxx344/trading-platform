@@ -42,7 +42,7 @@ export function normalizeUnderlying(rawBase, exchange = '') {
 }
 
 function market(exchange, symbol, rawBase, quoteCurrency, extra = {}) {
-  return { id: `${exchange}:${symbol}`, exchange, symbol, rawBase, ...normalizeUnderlying(rawBase, exchange), quoteCurrency, delisting: false, delistingAt: null, ...extra };
+  return { id: `${exchange}:${symbol}`, exchange, symbol, rawBase, ...normalizeUnderlying(rawBase, exchange), quoteCurrency, delisting: false, delistingAt: null, reduceOnly: false, reduceOnlyAt: null, ...extra };
 }
 
 function takerMetadata(value, source, now, scale = 1) {
@@ -90,6 +90,18 @@ function delistingMetadata(exchange, row) {
   if (!Number.isSafeInteger(delistingAt) || delistingAt > 8_640_000_000_000_000
     || (['binance', 'aster'].includes(exchange) && delistingAt === 4_133_404_800_000)) delistingAt = null;
   return { delisting: delistingAt !== null || (exchange === 'gate' && row.in_delisting === true), delistingAt };
+}
+
+/** Explicit reduce-only / open-restriction metadata separate from final delisting deadlines.
+ * Gate delisting_time (seconds) marks reduce-only start; Bitget limitOpenTime (ms, -1 normal) marks open-order halt.
+ */
+function reduceOnlyMetadata(exchange, row, now) {
+  let reduceOnlyAt = null;
+  if (exchange === 'gate') reduceOnlyAt = timestamp(row.delisting_time, 's');
+  else if (exchange === 'bitget') reduceOnlyAt = timestamp(row.limitOpenTime, 'ms');
+  if (!Number.isSafeInteger(reduceOnlyAt) || reduceOnlyAt > 8_640_000_000_000_000) reduceOnlyAt = null;
+  const reduceOnly = (exchange === 'gate' && row.in_delisting === true) || (reduceOnlyAt !== null && reduceOnlyAt <= now);
+  return { reduceOnly, reduceOnlyAt };
 }
 
 /** Symbols are not asset identities. Classified non-crypto contracts are isolated
@@ -255,11 +267,11 @@ export async function discoverLinearContracts(exchangeId, { fetchImpl = fetch, s
       // Keep announced delistings while trading. A true flag with zero open
       // positions is explicitly already delisted in Gate's contract schema.
       .filter(row => row.type === 'direct' && row.name?.endsWith('_USDT') && (!row.status || row.status === 'trading') && !(row.in_delisting === true && number(row.position_size) === 0))
-      .map(row => market(exchangeId, row.name, row.name.slice(0, -5), 'USDT', { ...classifyMarketIdentity(exchangeId, row.name.slice(0, -5), row), ...delistingMetadata(exchangeId, row), contractSize: number(row.quanto_multiplier, true), fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 }));
+      .map(row => market(exchangeId, row.name, row.name.slice(0, -5), 'USDT', { ...classifyMarketIdentity(exchangeId, row.name.slice(0, -5), row), ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), contractSize: number(row.quanto_multiplier, true), fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 }));
   } else {
     throw new Error(`Unsupported exchange: ${exchangeId}`);
   }
   return activeMarkets(rows, now);
 }
 
-export { STABLE_QUOTES, assertArray, delistingMetadata, equityIdentity, listingTime, market, number, request, takerMetadata, timestamp };
+export { STABLE_QUOTES, assertArray, delistingMetadata, equityIdentity, listingTime, market, number, reduceOnlyMetadata, request, takerMetadata, timestamp };

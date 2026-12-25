@@ -75,6 +75,7 @@ export interface MonitorHttpViews {
     depth?(input: unknown): Promise<unknown>; exit?(input: unknown): Promise<unknown>; fx?(): Promise<unknown>; marketMetrics?(input: unknown): Promise<unknown>;
     fundingHistory?(input: unknown): Promise<unknown>; scannerData?(input: unknown): Promise<unknown>; priceHistory?(input: unknown): Promise<unknown>;
     quality?(input: unknown): Promise<unknown>;
+    depthVerify?(input: unknown): Promise<unknown>;
     diagnostics?(): unknown;
     alerts?(): unknown; alertsUpdate?(input: unknown): Promise<unknown>; alertsReview?(input: unknown): Promise<unknown>;
     /** M-5e1: the paper positions' view, and a create / update / close / delete answering the new view; refusals carry an HTTP `status`. */
@@ -181,20 +182,21 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
     // sorting's summary (metrics plus net window totals), of up to 30 pairs each.
     // M-5c: price-history (POST) — the cached hourly trade closes of one pair's two legs for the pair chart.
     // M-5d2: quality (POST) — the collected quality evidence (stability, convergence, fundamentals, long/short) of up to 30 pairs.
-    const inspection = /^\/api\/monitor\/perpetual\/(depth|exit|fx|metrics|funding-history|scanner-data|price-history|quality)$/.exec(url.pathname)?.[1];
+    const inspection = /^\/api\/monitor\/perpetual\/(depth|exit|fx|metrics|funding-history|scanner-data|price-history|quality|depth-verify)$/.exec(url.pathname)?.[1];
     if (inspection && request.method === (inspection === 'fx' ? 'GET' : 'POST')) {
       if (!monitor) return answer(404, { code: 'not_found', message: '本服务没有配置行情监控' });
       const perpetual = monitor.state().markets.includes('perpetual') ? monitor.perpetual?.() : undefined;
       const read = inspection === 'fx' ? perpetual?.fx?.bind(perpetual) : inspection === 'depth' ? perpetual?.depth?.bind(perpetual) : inspection === 'metrics' ? perpetual?.marketMetrics?.bind(perpetual)
         : inspection === 'funding-history' ? perpetual?.fundingHistory?.bind(perpetual) : inspection === 'scanner-data' ? perpetual?.scannerData?.bind(perpetual)
-        : inspection === 'price-history' ? perpetual?.priceHistory?.bind(perpetual) : inspection === 'quality' ? perpetual?.quality?.bind(perpetual) : perpetual?.exit?.bind(perpetual);
+        : inspection === 'price-history' ? perpetual?.priceHistory?.bind(perpetual) : inspection === 'quality' ? perpetual?.quality?.bind(perpetual)
+        : inspection === 'depth-verify' ? perpetual?.depthVerify?.bind(perpetual) : perpetual?.exit?.bind(perpetual);
       if (!read) return answer(404, { code: 'not_found', message: '本服务没有配置合约价差行情监控' });
       const body = inspection === 'fx' ? undefined : await request.readJson();
       try { return answer(200, await read(body)); }
       catch (error) {
         const status = (error as { status?: unknown })?.status;
         const code = status === 429 ? 'rate_limited' : status === 409 ? 'identity_changed' : status === 400 ? 'invalid_request' : status === 503 ? 'unavailable' : status === 500 ? 'internal_error' : 'upstream_error';
-        return answer(typeof status === 'number' && status >= 400 && status < 600 ? status : 502, { code, message: error instanceof Error ? error.message : inspection === 'metrics' ? '市场指标读取失败' : inspection === 'funding-history' ? '历史资金费读取失败' : inspection === 'scanner-data' ? '筛选数据读取失败' : inspection === 'price-history' ? '成交价历史读取失败' : inspection === 'quality' ? '质量资料读取失败' : '盘口查询失败' });
+        return answer(typeof status === 'number' && status >= 400 && status < 600 ? status : 502, { code, message: error instanceof Error ? error.message : inspection === 'metrics' ? '市场指标读取失败' : inspection === 'funding-history' ? '历史资金费读取失败' : inspection === 'scanner-data' ? '筛选数据读取失败' : inspection === 'price-history' ? '成交价历史读取失败' : inspection === 'quality' ? '质量资料读取失败' : inspection === 'depth-verify' ? '自动深度核验失败' : '盘口查询失败' });
       }
     }
     const perpetualAction = /^\/api\/monitor\/perpetual\/(diagnostics|alerts(?:\/reviews)?)$/.exec(url.pathname)?.[1];

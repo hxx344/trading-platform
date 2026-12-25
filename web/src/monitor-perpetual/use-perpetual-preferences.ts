@@ -7,6 +7,7 @@ import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-sc
 import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
 import { defaultScannerPreferences, normalizeScannerPrincipal, parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
 import { defaultVarFundingPreferences, parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
+import { defaultPerpetualTruthPreferences, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';
@@ -141,6 +142,13 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     },
   });
 
+  const [truthPrefs, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
+    key: PERPETUAL_TRUTH_PREFS_KEY,
+    initialValue: defaultPerpetualTruthPreferences,
+    parse: parsePerpetualTruthPreferences,
+    onRestore: resetInspectionAndPage,
+  });
+
   return {
     varPrefs, setVarPrefs,
     filters, setFilters,
@@ -151,5 +159,6 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     rangeInputs, setRangeInputs,
     rangesReady, sortReady,
     qualityBudget, setQualityBudget,
+    truthPrefs, setTruthPrefs,
   };
 }

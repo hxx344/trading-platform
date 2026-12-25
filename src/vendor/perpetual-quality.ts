@@ -41,6 +41,21 @@ export interface QuoteConvergenceHistory {
 export interface OpportunityProfile {
   status: 'positive' | 'negative' | 'mixed' | 'insufficient'; label: string; detail: string;
 }
+export interface PairShortTermStats {
+  windowSec: 180;
+  samples: number;
+  /** Consecutive seconds (ending at latest observation) with positive book spread (> 0%). Resets immediately on gap/disconnect (L100). */
+  continuousPositiveSpreadSec: number;
+  /** Consecutive seconds (ending at latest observation) with positive 8h funding spread (> 0%). Resets immediately on gap/disconnect (L100). */
+  continuousPositiveFundingSec: number;
+  positiveSpreadRatio: number | null;
+  positiveFundingRatio: number | null;
+  minSpreadPct: number | null;
+  medianSpreadPct: number | null;
+  minFundingSpread8hPct: number | null;
+  medianFundingSpread8hPct: number | null;
+  lastAt: number | null;
+}
 export interface PairQualityHistory {
   base: string; longKey: string; shortKey: string;
   identity?: string;
@@ -49,6 +64,8 @@ export interface PairQualityHistory {
   funding: StabilityStats & { longStddev: number | null; shortStddev: number | null; max?: number | null; positiveRunMs?: number | null; positiveRunCapped?: boolean };
   /** A quoted entry-spread narrowing study, not observed exits, trades or realised returns. */
   convergence?: QuoteConvergenceHistory;
+  /** Bounded 1-second persistence over the latest 3 minutes (in-memory only). */
+  shortTerm?: PairShortTermStats;
   /** Requested for one inspected pair only; real minute observations, never interpolated. */
   priceSeries?: Array<[number, number]>;
 }
@@ -71,7 +88,8 @@ export interface OpportunityQuality {
   profiles: { persistence: OpportunityProfile; convergence: OpportunityProfile; funding: OpportunityProfile };
 }
 export const qualityPairKey = perpetualSpreadKey;
-export const qualityHistoryIdentity = (long: PerpetualQuote, short: PerpetualQuote): string => JSON.stringify([long.base, long.quoteCurrency, long.collateralCurrency ?? '', long.multiplier ?? 1, long.contractUnit ?? '', short.base, short.quoteCurrency, short.collateralCurrency ?? '', short.multiplier ?? 1, short.contractUnit ?? '']);
+type QualityIdentityLeg = Pick<PerpetualQuote, 'base' | 'quoteCurrency' | 'collateralCurrency' | 'multiplier' | 'contractUnit'>;
+export const qualityHistoryIdentity = (long: QualityIdentityLeg, short: QualityIdentityLeg): string => JSON.stringify([long.base, long.quoteCurrency, long.collateralCurrency ?? '', long.multiplier ?? 1, long.contractUnit ?? '', short.base, short.quoteCurrency, short.collateralCurrency ?? '', short.multiplier ?? 1, short.contractUnit ?? '']);
 /** Existing history is in one common quote currency; never apply it to an FX-adjusted pair. */
 export function pairQualityHistory(row: PerpetualSpread, report: PerpetualQualityReport | null | undefined): PairQualityHistory | undefined {
   const history = report?.pairs[qualityPairKey(row)];
@@ -146,4 +164,109 @@ export function evaluateOpportunityQuality(row: PerpetualSpread, report: Perpetu
     funding: !fundingReady ? { status: 'insufficient', label: '费差方向待积累', detail: '需要至少12个真实5分钟样本；不同结算周期仅按8h折算比较' } : { status: funding.mean! < 0 ? 'negative' : funding.mean! > 0 && funding.positiveRatio! >= 0.8 && currentFunding !== null && currentFunding >= 0 ? 'positive' : 'mixed', label: funding.mean! < 0 ? '历史平均净支出' : funding.mean! === 0 ? '历史平均持平' : currentFunding !== null && currentFunding < 0 ? '历史收入／当前支出' : '历史平均净收入', detail: `历史平均${funding.mean!.toFixed(4)}% / 8h，净收入占比${(funding.positiveRatio! * 100).toFixed(0)}%；当前预估${currentFunding === null ? '缺失或过期' : `${currentFunding.toFixed(4)}% / 8h`}，非实际结算记录` },
   };
   return { grade, label: ({ strong: '证据较全', watch: '待验证', weak: '条件偏弱', insufficient: '资料不足', reference: '仅供参考' })[grade], score, coverage, dimensions, reasons, netSpreadPercent, fees, profiles };
+}
+
+export interface FundingReadinessInput {
+  row: PerpetualSpread;
+  history: PairQualityHistory | undefined;
+  /** Latest auto or manual round-trip depth result at targetNotional. */
+  depthStatus: 'verified' | 'insufficient' | 'pending' | 'unsupported' | 'error' | 'cooldown' | 'deferred' | null;
+  depthBreakEvenHours: number | null;
+  depthNet24hPct: number | null;
+  funding24hNetPct: number | null;
+  funding7dNetPct: number | null;
+  now: number;
+}
+export interface FundingReadiness {
+  status: 'ready' | 'watch' | 'risk' | 'verifying';
+  label: string;
+  score: number | null;
+  reasons: string[];
+  spikeWarning: string | null;
+}
+
+/** Funding-arbitrage readiness view: evaluates 20k+ round-trip depth, short-term persistence, and 24h/7d realized carry without being blocked by 12h price-convergence cold start. */
+export function evaluateFundingReadiness(input: FundingReadinessInput): FundingReadiness {
+  const { row, history, depthStatus, depthBreakEvenHours, depthNet24hPct, funding24hNetPct, funding7dNetPct, now } = input;
+  const reasons: string[] = [];
+  let spikeWarning: string | null = null;
+  const reduceOnly = (quote: PerpetualQuote) => quote.reduceOnly === true || (typeof quote.reduceOnlyAt === 'number' && Number.isFinite(quote.reduceOnlyAt) && quote.reduceOnlyAt > 0 && quote.reduceOnlyAt <= now);
+  if (row.long.delisting || row.short.delisting || reduceOnly(row.long) || reduceOnly(row.short)) {
+    reasons.push('组合包含下架或只减仓合约');
+    return { status: 'risk', label: '下架/只减仓', score: 0, reasons, spikeWarning };
+  }
+  const current8hPct = row.fundingSpread8h !== null && Number.isFinite(row.fundingSpread8h) ? row.fundingSpread8h * 100 : null;
+  if (current8hPct === null || current8hPct <= 0) {
+    reasons.push('当前 8h 资金费差非正或缺失');
+    return { status: 'risk', label: '无正费差', score: 0, reasons, spikeWarning };
+  }
+  if (depthStatus === 'insufficient') {
+    reasons.push('目标规模公开 50 档开平深度不足');
+    return { status: 'risk', label: '深度不足', score: 10, reasons, spikeWarning };
+  }
+  // Detect one-period funding spikes: current 24h-extrapolated carry >> realized 24h or 7d average.
+  const current24hPct = current8hPct * 3;
+  if (funding24hNetPct !== null && Number.isFinite(funding24hNetPct)) {
+    if (funding24hNetPct <= 0 && current24hPct >= 0.03) {
+      spikeWarning = `近 24h 已结算净费差 ${funding24hNetPct.toFixed(3)}%，当前疑为单期脉冲`;
+    } else if (funding24hNetPct > 0 && current24hPct >= funding24hNetPct * 3 && current24hPct - funding24hNetPct >= 0.06) {
+      spikeWarning = `当前折算 24h 费差显著高于近 24h 已结算（${funding24hNetPct.toFixed(3)}%），注意单期尖峰`;
+    }
+  }
+  if (!spikeWarning && funding7dNetPct !== null && Number.isFinite(funding7dNetPct) && funding7dNetPct <= 0 && current24hPct >= 0.03) {
+    spikeWarning = `近 7d 已结算净费差为负（${funding7dNetPct.toFixed(3)}%），方向持续性待确认`;
+  }
+  if (spikeWarning) reasons.push(spikeWarning);
+
+  let weighted = 0, weightSum = 0;
+  // 1. Round-trip depth at target notional (weight 35)
+  if (depthStatus === 'verified' && depthBreakEvenHours !== null) {
+    const depthScore = depthBreakEvenHours <= 8 ? 100 : depthBreakEvenHours <= 16 ? 85 : depthBreakEvenHours <= 24 ? 70 : depthBreakEvenHours <= 48 ? 45 : 20;
+    weighted += depthScore * 35; weightSum += 35;
+    if (depthNet24hPct !== null && depthNet24hPct <= 0) reasons.push(`按当前费率 24h 尚不足以覆盖往返滑点与手续费（约 ${depthBreakEvenHours.toFixed(1)}h 回本）`);
+  } else if (depthStatus === 'verified') {
+    weighted += 50 * 35; weightSum += 35;
+  } else {
+    reasons.push(depthStatus === 'unsupported' ? '该场所暂不支持后台自动深度，请手动点查盘口' : '目标规模深度正在核验或待复核');
+  }
+  // 2. Short-term 1s persistence (weight 20)
+  const st = history?.shortTerm;
+  const stFresh = st && st.lastAt !== null && now - st.lastAt <= 10_000 && st.samples >= 15;
+  if (stFresh) {
+    const sec = st.continuousPositiveFundingSec;
+    const stScore = sec >= 120 ? 100 : sec >= 60 ? 85 : sec >= 30 ? 65 : sec >= 10 ? 35 : 10;
+    weighted += stScore * 20; weightSum += 20;
+    if (sec < 30) reasons.push(`正费差仅连续维持 ${sec} 秒，防短时抖动`);
+  }
+  // 3. Book microstructure health (weight 15)
+  const maxLegSpread = Math.max(row.longSpreadPct ?? 0, row.shortSpreadPct ?? 0);
+  const maxMarkDev = Math.max(row.longMarkDevPct ?? 0, row.shortMarkDevPct ?? 0);
+  const microScore = clamp(100 - maxLegSpread * 120 - maxMarkDev * 40);
+  weighted += microScore * 15; weightSum += 15;
+  if (maxLegSpread > 0.2) reasons.push(`单腿点差偏宽（${maxLegSpread.toFixed(2)}%）`);
+  if (maxMarkDev > 0.5) reasons.push(`盘口相对标记价偏离 ${maxMarkDev.toFixed(2)}%`);
+  // 4. 24h funding stability (weight 15)
+  const f = history?.funding;
+  if (f && f.samples >= 12 && finite(f.mean) && finite(f.positiveRatio)) {
+    const fScore = f.mean! <= 0 ? 0 : clamp(100 * f.positiveRatio! * (1 - Math.min(0.5, f.signChanges / Math.max(1, f.samples - 1))));
+    weighted += fScore * 15; weightSum += 15;
+    if (f.mean! <= 0) reasons.push('近 24h 预估费差均值为负');
+  }
+  // 5. Realized 24h/7d settled history (weight 15)
+  if (funding24hNetPct !== null && Number.isFinite(funding24hNetPct)) {
+    const realizedScore = funding24hNetPct <= 0 ? 15 : funding7dNetPct !== null && funding7dNetPct > 0 ? 100 : 75;
+    weighted += realizedScore * 15; weightSum += 15;
+  }
+
+  const score = weightSum > 0 ? Math.round(weighted / weightSum) : null;
+  if (depthStatus !== 'verified') {
+    return { status: 'verifying', label: '待深度复核', score, reasons, spikeWarning };
+  }
+  if (score !== null && score >= 75 && !spikeWarning && (depthBreakEvenHours === null || depthBreakEvenHours <= 24) && (!stFresh || st!.continuousPositiveFundingSec >= 30)) {
+    return { status: 'ready', label: '可优先核对', score, reasons, spikeWarning };
+  }
+  if (score !== null && score < 45) {
+    return { status: 'risk', label: '条件偏弱', score, reasons, spikeWarning };
+  }
+  return { status: 'watch', label: '待观察', score, reasons, spikeWarning };
 }

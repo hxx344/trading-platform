@@ -15,6 +15,28 @@ export interface PerpetualDepthLeg {
   capacityQuantity: number;
   capacityNotional: number;
 }
+export interface PerpetualDepthRoundTrip {
+  exitComplete: boolean;
+  complete: boolean;
+  longExit: PerpetualDepthLeg | null;
+  shortExit: PerpetualDepthLeg | null;
+  exitSpreadPct: number | null;
+  exitSlippagePct: number | null;
+  /** Immediate open + close book friction (spread + depth slippage) as % of entry long notional. */
+  bookCostPct: number | null;
+  /** Four-leg taker fee % when both legs' taker fees are known. */
+  roundTripFeePct: number | null;
+  /** bookCostPct + roundTripFeePct (conservative immediate round-trip cost). */
+  totalCostPct: number | null;
+  /** Current 8h funding spread (short - long, in percentage points) when fresh. */
+  fundingSpread8hPct: number | null;
+  /** Hours of current funding needed to cover totalCostPct (null when funding <= 0 or cost unknown). */
+  fundingBreakEvenHours: number | null;
+  /** Conservative 24h funding return minus full immediate round-trip cost. */
+  net24hAfterRoundTripPct: number | null;
+  crossCurrency: boolean;
+  reasons: string[];
+}
 export interface PerpetualDepthEstimate {
   notional: number;
   notionalCurrency: "USDT";
@@ -27,6 +49,7 @@ export interface PerpetualDepthEstimate {
   long: PerpetualDepthLeg | null;
   short: PerpetualDepthLeg | null;
   reasons: string[];
+  roundTrip?: PerpetualDepthRoundTrip | null;
 }
 
 /** A frozen estimate still ages from the older source snapshot, not the UI click. */

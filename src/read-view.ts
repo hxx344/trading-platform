@@ -23,7 +23,7 @@ const displayGets = [
   /^\/api\/native-spread\/symbols$/,
   /^\/api\/ticker-tape$/,
 ];
-const displayPost = /^\/api\/monitor\/perpetual\/(?:metrics|funding-history|scanner-data|quality)$/;
+const displayPost = /^\/api\/monitor\/perpetual\/(?:metrics|funding-history|scanner-data|quality|depth-verify)$/;
 
 export function isDisplayRead(method: string, path: string): boolean {
   if (method === 'GET') return displayGets.some(pattern => pattern.test(path));

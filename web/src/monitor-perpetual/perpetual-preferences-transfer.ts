@@ -5,8 +5,9 @@ import { parseManualPairs } from './perpetual-manual-pairs.ts';
 import { parseScannerPreferences, parseScannerPrincipal } from './perpetual-scanner.ts';
 import { parseScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { parseScannerSort } from './perpetual-scanner-sort.ts';
+import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY } from './perpetual-truth.ts';
 
-const labels = {
+const workbenchLabels = {
   'market-monitor:perpetual:v1': '自选、屏蔽组合与交易所筛选',
   'market-monitor:perpetual-manual-pairs:v1': '手动配对与换算倍数',
   'market-monitor:perpetual-scanner:v1': '显示列、资产类别与分组',
@@ -16,7 +17,12 @@ const labels = {
   'market-monitor:perpetual-principal:v1': '测算本金',
   'market-monitor:perpetual-quality-budget:v1': '手续费与滑点预算',
 } as const;
+const labels = {
+  ...workbenchLabels,
+  [PERPETUAL_TRUTH_PREFS_KEY]: '下单规模与真实性筛选',
+} as const;
 type Key = keyof typeof labels;
+const workbenchKeys = Object.keys(workbenchLabels) as (keyof typeof workbenchLabels)[];
 const keys = Object.keys(labels) as Key[];
 const format = 'perpetual-browser-preferences/v1';
 export const preferenceBackupLimit = 8 * 1024 * 1024;
@@ -43,7 +49,7 @@ function normalized(key: Key, raw: string): string {
       return JSON.stringify({ version: 1, pairs });
     }
     case 'market-monitor:perpetual-scanner:v1':
-      if (data.version !== undefined && data.version !== 1 && data.version !== 2 && data.version !== 3) break;
+      if (data.version !== undefined && data.version !== 1 && data.version !== 2 && data.version !== 3 && data.version !== 4) break;
       return JSON.stringify(parseScannerPreferences(raw));
     case 'market-monitor:perpetual-scanner-ranges:v1':
       return JSON.stringify(parseScannerRangeInputs(data));
@@ -55,6 +61,9 @@ function normalized(key: Key, raw: string): string {
     case 'market-monitor:perpetual-quality-budget:v1':
       if (data.version !== 1 && data.version !== 2) break;
       return JSON.stringify({ version: 2, ...parseQualityBudget(raw) });
+    case PERPETUAL_TRUTH_PREFS_KEY:
+      if (data.version !== 1) break;
+      return JSON.stringify(parsePerpetualTruthPreferences(raw));
   }
   throw new Error(`${labels[key]}的版本或内容无效`);
 }
@@ -77,7 +86,7 @@ export function exportPreferences(storage: LocalStore): string {
 
 // Chrome and Edge DevTools' copy() writes only the inspected origin's eight known preference keys.
 export const workbenchPreferenceScript = `copy((() => {
-  const keys = ${JSON.stringify(keys, null, 2)};
+  const keys = ${JSON.stringify(workbenchKeys, null, 2)};
   const entries = {};
   for (const key of keys) {
     const value = localStorage.getItem(key);

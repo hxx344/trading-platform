@@ -51,7 +51,7 @@ const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 // These directory fields distinguish contracts even when the price-history key is unchanged.
 export const CONTRACT_METADATA_FIELDS = Object.freeze(['rawBase', 'settlementCurrency', 'counterCurrency', 'contractKind']);
 const identityFields = ['assetClass', 'identitySource', 'identityVerified', ...CONTRACT_METADATA_FIELDS];
-const catalogFields = new Set(['listedAt', 'delisting', 'delistingAt', ...feeFields, ...identityFields]);
+const catalogFields = new Set(['listedAt', 'delisting', 'delistingAt', 'reduceOnly', 'reduceOnlyAt', ...feeFields, ...identityFields]);
 const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
 const FIELD_SPECS = fields.map(field => {
   const isPrice = priceFields.has(field);
@@ -98,6 +98,13 @@ function sameEquityEvidence(a, b) {
   return true;
 }
 
+function sizeMateriallyChanged(oldVal, nextVal) {
+  const a = oldVal ?? null, b = nextVal ?? null;
+  if (a === b) return false;
+  if (a === null || b === null) return true;
+  return Math.abs(a - b) / Math.max(a, b) >= 0.15;
+}
+
 function diffPerpetualQuote(old, quote, freshnessMs) {
   const changes = {};
   let hasChanges = false;
@@ -116,6 +123,14 @@ function diffPerpetualQuote(old, quote, freshnessMs) {
   const includeTimes = Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
     || old.historyIdentity !== quote.historyIdentity || old.listedAt !== quote.listedAt
     || CONTRACT_METADATA_FIELDS.some(field => old[field] !== quote[field]);
+  // Pace top-of-book size noise on SSE: push whenever price moves, 5s freshness ticks, presence flips, or size shifts >= 15%.
+  for (const [sizeField, priceField] of [['bidSize', 'bid'], ['askSize', 'ask']]) {
+    const oldVal = old[sizeField] ?? null, nextVal = quote[sizeField] ?? null;
+    if (oldVal !== nextVal && (Object.hasOwn(changes, priceField) || includeTimes || sizeMateriallyChanged(oldVal, nextVal))) {
+      changes[sizeField] = nextVal;
+      hasChanges = true;
+    }
+  }
   const equity = ranksAsEquity(quote);
   // A price change includes its own original timestamp. Unchanged book/mark/rate
   // confirmations stay paced except when their timing is evidence in the equity unit check.
@@ -176,7 +191,7 @@ export function createPerpetualDelta(snapshot, previous, freshnessMs = 5_000) {
   for (const quote of snapshot.quotes) {
     const key = `${quote.exchange}:${quote.symbol}`, old = previous.get(key);
     seen.add(key);
-    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || !sameEquityEvidence(old.equityEvidence, quote.equityEvidence) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
+    if (!old || streamValueFields.some(field => old[field] !== quote[field]) || sizeMateriallyChanged(old.bidSize, quote.bidSize) || sizeMateriallyChanged(old.askSize, quote.askSize) || !sameEquityEvidence(old.equityEvidence, quote.equityEvidence) || Math.floor(quote.receivedAt / freshnessMs) > Math.floor(old.receivedAt / freshnessMs)
       || (ranksAsEquity(quote) && equityUnitTimes.some(field => old[field] !== quote[field]))) {
       updates.push(quote); previous.set(key, quote);
     }
@@ -365,10 +380,34 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
       record(field, { fromUs: range?.[0] ?? old?.fromUs ?? 0, throughUs: range?.[1] ?? old?.throughUs ?? 0, confirmedFromUs: range?.[0] ?? 0,
         row: range ? row : 0, ambiguous: !range && (old?.ambiguous ?? false) });
     } else if (Number.isFinite(next[stamp]) && time < next[stamp]) continue;
+    const prevValue = next[field];
     const target = ensureWritable();
     if (field === 'fundingIntervalHours' && target[field] !== null && value !== target[field] && !rateUpdated) target.fundingRate = null;
     target[field] = value; target[stamp] = price ? time : fundingStamp; changed = true;
+    if (field === 'bid' || field === 'ask') {
+      const sizeField = field === 'bid' ? 'bidSize' : 'askSize';
+      if (value === null) target[sizeField] = null;
+      else if (Object.hasOwn(update, sizeField)) {
+        const rawSz = update[sizeField];
+        target[sizeField] = typeof rawSz === 'number' && Number.isFinite(rawSz) && rawSz > 0 ? rawSz : null;
+      } else if (prevValue !== value) {
+        // Never pair a newly changed best price with a stale size from a previous level.
+        target[sizeField] = null;
+      }
+    }
     if (field === 'fundingRate') rateUpdated = true;
+  }
+  for (const [priceField, sizeField, stampField] of [['bid', 'bidSize', 'bidAt'], ['ask', 'askSize', 'askAt']]) {
+    if (Object.hasOwn(update, priceField) || !Object.hasOwn(update, sizeField)) continue;
+    if (next[priceField] === null) continue;
+    if (Number.isFinite(next[stampField]) && time < next[stampField]) continue;
+    const rawSz = update[sizeField];
+    const sz = typeof rawSz === 'number' && Number.isFinite(rawSz) && rawSz > 0 ? rawSz : null;
+    if ((next[sizeField] ?? null) !== sz) {
+      const target = ensureWritable();
+      target[sizeField] = sz;
+      changed = true;
+    }
   }
   if (!changed) return previous;
   const out = ensureWritable();
@@ -440,14 +479,19 @@ export function withMarketMetadata(quote, market, observedAt = quote.receivedAt)
   quote = classified;
   const delisting = market?.delisting === true;
   const delistingAt = delisting && Number.isSafeInteger(market.delistingAt) && market.delistingAt > 0 && market.delistingAt <= 8.64e15 ? market.delistingAt : null;
-  const sameLifecycle = quote.delisting === delisting && quote.delistingAt === delistingAt;
+  const hasReduceOnly = market?.reduceOnly !== undefined || market?.reduceOnlyAt !== undefined || quote.reduceOnly !== undefined || quote.reduceOnlyAt !== undefined;
+  const reduceOnlyAt = hasReduceOnly && Number.isSafeInteger(market?.reduceOnlyAt) && market.reduceOnlyAt > 0 && market.reduceOnlyAt <= 8.64e15 ? market.reduceOnlyAt : null;
+  const reduceOnly = hasReduceOnly ? (market?.reduceOnly === true || (reduceOnlyAt !== null && reduceOnlyAt <= observedAt)) : undefined;
+  const sameLifecycle = quote.delisting === delisting && quote.delistingAt === delistingAt
+    && (!hasReduceOnly || (quote.reduceOnly === reduceOnly && (quote.reduceOnlyAt ?? null) === reduceOnlyAt));
+  const lifecyclePatch = hasReduceOnly ? { delisting, delistingAt, reduceOnly, reduceOnlyAt } : { delisting, delistingAt };
   // Fee metadata has its own age. It must propagate without a new ticker and
   // never confirm an old book. The normal per-tick path allocates nothing.
   if (market?.takerFeeRate === undefined && market?.takerFeeAt === undefined && market?.takerFeeSource === undefined
-    && quote.takerFeeRate === undefined && quote.takerFeeAt === undefined && quote.takerFeeSource === undefined) return sameLifecycle ? quote : { ...quote, delisting, delistingAt };
+    && quote.takerFeeRate === undefined && quote.takerFeeAt === undefined && quote.takerFeeSource === undefined) return sameLifecycle ? quote : { ...quote, ...lifecyclePatch };
   const takerFeeRate = Number.isFinite(market?.takerFeeRate) && market.takerFeeRate >= 0 && market.takerFeeRate <= 0.1 ? market.takerFeeRate : null;
   const takerFeeAt = takerFeeRate !== null && Number.isSafeInteger(market?.takerFeeAt) && market.takerFeeAt > 0 && market.takerFeeAt <= 8.64e15 ? market.takerFeeAt : null;
   const takerFeeSource = typeof market?.takerFeeSource === 'string' ? market.takerFeeSource : null;
   return sameLifecycle && quote.takerFeeRate === takerFeeRate && quote.takerFeeAt === takerFeeAt && quote.takerFeeSource === takerFeeSource
-    ? quote : { ...quote, delisting, delistingAt, takerFeeRate, takerFeeAt, takerFeeSource };
+    ? quote : { ...quote, ...lifecyclePatch, takerFeeRate, takerFeeAt, takerFeeSource };
 }

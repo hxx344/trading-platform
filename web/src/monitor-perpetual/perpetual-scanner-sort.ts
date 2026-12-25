@@ -1,5 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-sort.ts（提交 c84ba27）。改动：capital-metrics 与资金费历史指向 src/vendor 的副本。
+import type { PerpetualDepthVerifyReport } from "../../../src/monitor/perpetual-depth-verify.ts";
 import type { FundingWindowHours } from "../../../src/vendor/perpetual-funding-history.ts";
+import type { OpportunityQuality } from "../../../src/vendor/perpetual-quality.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS, type CapitalAssumptions } from "../../../src/vendor/capital-metrics.mjs";
 import { scannerCapitalMetrics } from "./perpetual-capital.ts";
 import { delistingDue, scannerAmountValue, scannerCurrencyValue, scannerHistoryValue, type ScannerRangeData, type ScannerRangeValue } from "./perpetual-scanner-filters.ts";
@@ -7,10 +9,10 @@ import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, type PerpetualFilters, type PerpetualSpread } from "../../../src/vendor/perpetual-spreads.ts";
 import { compareVarStabilityMeta, hasVarStabilityScore, type VarPairMeta } from "./perpetual-variational.ts";
 
-export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d";
+export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "depth" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d" | "quality";
 export interface ScannerSort { column: ScannerSortColumn; direction: "asc" | "desc"; leg?: "long" | "short" }
 
-const columns = new Set<string>(["fundingSpread", "fundingStability", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d"]);
+const columns = new Set<string>(["fundingSpread", "fundingStability", "depth", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d", "quality"]);
 const legColumns = new Set<ScannerSortColumn>(["volume", "openInterest", "quote"]);
 const historyWindows: Partial<Record<ScannerSortColumn, FundingWindowHours>> = { history24h: 24, history7d: 168, history30d: 720 };
 
@@ -43,15 +45,33 @@ export function scannerSortRequirements(sort: ScannerSort | null): { metrics: bo
 
 type SortData = ScannerRangeData & {
   net: boolean;
+  fundingMode?: boolean;
   priceMode: PerpetualFilters["priceMode"];
   staleAfterMs: number;
   capital?: CapitalAssumptions;
   varMetaByKey?: ReadonlyMap<string, VarPairMeta>;
+  depthReport?: PerpetualDepthVerifyReport | null;
+  qualities?: ReadonlyMap<string, OpportunityQuality>;
 };
 const finite = (value: number | null | undefined): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 const numeric = (value: ScannerRangeValue): number | null => typeof value === "number" ? finite(value) : null;
 
 function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): number | null {
+  if (sort.column === "depth") {
+    const entry = data.depthReport?.items[perpetualSpreadKey(row)];
+    if (!entry || entry.status !== "verified" || !entry.estimate) return null;
+    if (entry.expiresAt !== null && entry.expiresAt <= data.now) return null;
+    const rt = entry.estimate.roundTrip;
+    if (data.fundingMode) {
+      return finite(rt?.net24hAfterRoundTripPct) ?? (finite(rt?.totalCostPct) !== null ? -rt!.totalCostPct! : null);
+    }
+    const entrySpread = finite(entry.estimate.estimatedSpreadPct);
+    const fee = finite(rt?.roundTripFeePct);
+    return entrySpread === null ? null : fee !== null ? entrySpread - fee : entrySpread;
+  }
+  if (sort.column === "quality") {
+    return finite(data.qualities?.get(perpetualSpreadKey(row))?.score);
+  }
   const hours = historyWindows[sort.column];
   if (hours !== undefined) return numeric(scannerHistoryValue(row, hours, data));
   if (sort.column === "volume" || sort.column === "openInterest") {

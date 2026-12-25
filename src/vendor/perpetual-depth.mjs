@@ -33,6 +33,8 @@ export class NodeWebSocket extends WsCompatibleSocket {
 // https://docs.kraken.com/exchange/api-reference/futures-websocket/book
 // https://docs.kraken.com/api-reference/market-data/get-order-book
 const LEVELS = 50;
+// Background auto-verification only touches REST depth venues; never open periodic one-shot WS connections in background.
+export const REST_DEPTH_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy']);
 
 /** Shared bounded budget for depth, metadata and FX. Errors never grow a queue. */
 export function createInspectionBudget({ clock = Date.now, spacingMs = 500, maxPerMinute = 60, concurrency = 2, maxQueue = 12 } = {}) {
@@ -79,46 +81,54 @@ export function normalizeDepthLevels(rows, { multiplier = 1, contractSize = 1, s
   return [...levels].sort((a, b) => side === 'asks' ? a[0] - b[0] : b[0] - a[0]).slice(0, limit);
 }
 
-export function createPerpetualExecutionService({ getQuote, getMarket = () => null, fetchImpl = fetch, clock = Date.now, WebSocketImpl = NodeWebSocket, budget: suppliedBudget, maxMarkets = 10, cacheMs = 5_000 } = {}) {
+export function createPerpetualExecutionService({ getQuote, getMarket = () => null, fetchImpl = fetch, clock = Date.now, WebSocketImpl = NodeWebSocket, budget: suppliedBudget, backgroundBudget: suppliedBackgroundBudget, maxMarkets = 10, backgroundMaxMarkets = 24, cacheMs = 5_000 } = {}) {
   const budget = suppliedBudget ?? createInspectionBudget({ clock });
-  const books = new Map(), metadata = new Map(), controller = new AbortController();
+  const bgBudget = suppliedBackgroundBudget ?? createInspectionBudget({ clock, spacingMs: 2_000, maxPerMinute: 20, concurrency: 1, maxQueue: 4 });
+  const books = new Map(), bgBooks = new Map(), metadata = new Map(), controller = new AbortController();
   let fxSnapshot = null, fxFlight = null, fxAttemptAt = -Infinity;
-  async function json(url, body) {
-    return budget.run(async () => {
+  function noteRateLimit(ms = 30_000) {
+    budget.backoff(ms);
+    bgBudget.backoff(Math.max(60_000, ms * 2));
+  }
+  async function json(url, body, lane = budget) {
+    return lane.run(async () => {
       const requestSignal = anySignal([controller.signal], 8_000);
       const response = await fetchImpl(url, { signal: requestSignal, headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
       if (!response.ok) {
-        if ([418, 429].includes(response.status)) budget.backoff((positive(response.headers?.get?.('retry-after')) ?? 30) * 1_000);
+        if ([418, 429].includes(response.status)) noteRateLimit((positive(response.headers?.get?.('retry-after')) ?? 30) * 1_000);
         throw failure(`公开接口 HTTP ${response.status}`, 502);
       }
       const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal });
       const code = data?.retCode ?? data?.code;
       if (code !== undefined && !['0', '00000', '200'].includes(String(code))) {
-        if (['429', '10006', '50011', '-1003'].includes(String(code))) budget.backoff();
+        if (['429', '10006', '50011', '-1003'].includes(String(code))) noteRateLimit();
         throw failure(`公开接口返回错误 ${String(code).slice(0, 25)}`, 502);
       }
       return data;
     });
   }
-  async function contractSize(quote) {
+  async function contractSize(quote, market, lane = budget) {
     if (!['gate', 'okx'].includes(quote.exchange)) return 1;
+    // Reuse catalog-verified contractSize (Gate quanto_multiplier / OKX linear ctVal with ctMult === 1) to save REST budget.
+    const catalogSize = positive(market?.contractSize);
+    if (catalogSize && market && perpetualContractIdentity(quote) === perpetualContractIdentity(market)) return catalogSize;
     const key = `${quote.exchange}:${quote.symbol}`, cached = metadata.get(key);
     const identity = perpetualContractIdentity(quote);
     if (cached && cached.identity === identity && clock() - cached.at < 300_000) return cached.value;
     let value;
     if (quote.exchange === 'gate') {
-      const row = await json(`https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(quote.symbol)}`);
+      const row = await json(`https://api.gateio.ws/api/v4/futures/usdt/contracts/${encodeURIComponent(quote.symbol)}`, undefined, lane);
       if (row.name !== quote.symbol || row.type !== 'direct') throw failure('Gate 合约数量单位未确认');
       value = positive(row.quanto_multiplier);
     } else {
-      const data = await json(`https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(quote.symbol)}`);
+      const data = await json(`https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(quote.symbol)}`, undefined, lane);
       const row = data.data?.find(row => row.instId === quote.symbol);
       if (!row || row.ctType !== 'linear' || row.ctValCcy !== quote.symbol.split('-')[0]) throw failure('OKX 合约数量单位未确认');
       value = positive(row.ctVal); // Official linear size × ctVal, quoted in ctValCcy.
       if (row.ctMult && Number(row.ctMult) !== 1) throw failure('OKX 非标准 ctMult 暂不支持盘口金额估算');
     }
     if (!value) throw failure('合约数量乘数缺失');
-    if (metadata.size >= maxMarkets && !metadata.has(key)) metadata.delete(metadata.keys().next().value);
+    if (metadata.size >= Math.max(maxMarkets, backgroundMaxMarkets) && !metadata.has(key)) metadata.delete(metadata.keys().next().value);
     metadata.set(key, { value, identity, at: clock() }); return value;
   }
   function lighterSnapshot(quote, market) {
@@ -183,35 +193,35 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       });
     }));
   }
-  async function loadBook(quote, market) {
+  async function loadBook(quote, market, lane = budget) {
     const { exchange, symbol } = quote, symbolParam = encodeURIComponent(symbol);
     let data, source, sourceTime, bids, asks, transport = 'rest';
-    const unit = await contractSize(quote);
+    const unit = await contractSize(quote, market, lane);
     if (['binance', 'aster'].includes(exchange)) {
       source = `https://fapi.${exchange === 'binance' ? 'binance.com' : 'asterdex.com'}/fapi/v1/depth?symbol=${symbolParam}&limit=${LEVELS}`;
-      data = await json(source); ({ bids, asks } = data); sourceTime = data.E;
+      data = await json(source, undefined, lane); ({ bids, asks } = data); sourceTime = data.E;
     } else if (exchange === 'bybit') {
       source = `https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${symbolParam}&limit=${LEVELS}`;
-      data = (await json(source)).result;
+      data = (await json(source, undefined, lane)).result;
       if (data?.s !== symbol) throw failure('Bybit 返回合约与请求不一致');
       bids = data.b; asks = data.a; sourceTime = data.ts;
     } else if (exchange === 'okx') {
       source = `https://www.okx.com/api/v5/market/books?instId=${symbolParam}&sz=${LEVELS}`;
-      data = (await json(source)).data?.[0]; bids = data?.bids; asks = data?.asks; sourceTime = data?.ts;
+      data = (await json(source, undefined, lane)).data?.[0]; bids = data?.bids; asks = data?.asks; sourceTime = data?.ts;
     } else if (exchange === 'bitget') {
       if (!['USDT', 'USDC'].includes(quote.quoteCurrency)) throw failure('Bitget 该计价币盘口暂未接入');
       source = `https://api.bitget.com/api/v2/mix/market/merge-depth?symbol=${symbolParam}&productType=${quote.quoteCurrency}-FUTURES&limit=${LEVELS}&precision=scale0`;
-      data = (await json(source)).data; bids = data?.bids; asks = data?.asks; sourceTime = data?.ts;
+      data = (await json(source, undefined, lane)).data; bids = data?.bids; asks = data?.asks; sourceTime = data?.ts;
     } else if (exchange === 'gate') {
       source = `https://api.gateio.ws/api/v4/futures/usdt/order_book?contract=${symbolParam}&limit=${LEVELS}`;
-      data = await json(source); ({ bids, asks } = data); sourceTime = Number(data.current) * 1_000;
+      data = await json(source, undefined, lane); ({ bids, asks } = data); sourceTime = Number(data.current) * 1_000;
     } else if (exchange === 'kraken') {
       const result = await krakenSnapshot(quote, market); ({ data, source, transport } = result);
       bids = Array.isArray(data.bids) ? data.bids.slice(0, 250).map(row => [row.price, row.qty]) : null;
       asks = Array.isArray(data.asks) ? data.asks.slice(0, 250).map(row => [row.price, row.qty]) : null;
       sourceTime = data.timestamp;
     } else if (['hyperliquid', 'entropy'].includes(exchange)) {
-      source = 'https://api.hyperliquid.xyz/info'; data = await json(source, { type: 'l2Book', coin: symbol });
+      source = 'https://api.hyperliquid.xyz/info'; data = await json(source, { type: 'l2Book', coin: symbol }, lane);
       if (data.coin !== symbol) throw failure('Hyperliquid 返回合约与请求不一致');
       [bids, asks] = data.levels ?? []; sourceTime = data.time;
     } else if (['lighter', 'rh-lighter'].includes(exchange)) {
@@ -223,18 +233,34 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       bids: normalizeDepthLevels(bids, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'bids' }),
       asks: normalizeDepthLevels(asks, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'asks' }) };
   }
-  function book(quote) {
-    const key = `${quote.exchange}:${quote.symbol}`, cached = books.get(key), now = clock(), market = getMarket(quote.exchange, quote.symbol);
-    const identity = JSON.stringify([perpetualContractIdentity(quote), market?.marketId ?? null, market?.multiplier ?? quote.multiplier ?? 1,
+  function bookIdentity(quote, market) {
+    return JSON.stringify([perpetualContractIdentity(quote), market?.marketId ?? null, market?.multiplier ?? quote.multiplier ?? 1,
       ...(quote.exchange === 'kraken' ? [market ? perpetualContractIdentity(market) : null, market?.contractKind, market?.settlementCurrency, market?.identityVerified, market?.comparable] : [])]);
-    if (cached?.identity === identity && cached.flight) return cached.flight;
-    if (cached?.identity === identity && cached.value && now - cached.at < (cached.value.reason ? 10_000 : cacheMs)) return Promise.resolve(cached.value);
+  }
+  function book(quote, background = false) {
+    if (background && !REST_DEPTH_EXCHANGES.has(quote.exchange)) {
+      return Promise.resolve({ reason: '该交易所仅支持手动单次深度校验' });
+    }
+    const key = `${quote.exchange}:${quote.symbol}`, now = clock(), market = getMarket(quote.exchange, quote.symbol);
+    const identity = bookIdentity(quote, market);
+    const primaryStore = background ? bgBooks : books;
+    const secondaryStore = background ? books : bgBooks;
+    const primaryCap = background ? backgroundMaxMarkets : maxMarkets;
+    const lane = background ? bgBudget : budget;
+    for (const store of [primaryStore, secondaryStore]) {
+      const cached = store.get(key);
+      if (!cached || cached.identity !== identity) continue;
+      if (store === primaryStore && cached.flight) return cached.flight;
+      if (cached.value && (store === primaryStore || !cached.value.reason) && now - cached.at < (cached.value.reason ? 10_000 : cacheMs)) return Promise.resolve(cached.value);
+    }
     // Active market leases prevent many browsers cycling through the whole market.
-    for (const [id, item] of books) if (!item.flight && now - item.at > 30_000) books.delete(id);
-    if (!books.has(key) && books.size >= maxMarkets) return Promise.resolve({ reason: '全站最多同时校验 10 个合约，请 30 秒后重试' });
+    for (const [id, item] of primaryStore) if (!item.flight && now - item.at > 30_000) primaryStore.delete(id);
+    if (!primaryStore.has(key) && primaryStore.size >= primaryCap) {
+      return Promise.resolve({ reason: background ? '后台深度校验队列已满，稍后自动重试' : '全站最多同时校验 10 个合约，请 30 秒后重试' });
+    }
     const entry = { at: now, identity, value: null, flight: null };
-    entry.flight = loadBook(quote, market).catch(error => ({ reason: error.message })).then(value => { entry.value = value; entry.at = clock(); entry.flight = null; return value; });
-    books.set(key, entry); return entry.flight;
+    entry.flight = loadBook(quote, market, lane).catch(error => ({ reason: error.message })).then(value => { entry.value = value; entry.at = clock(); entry.flight = null; return value; });
+    primaryStore.set(key, entry); return entry.flight;
   }
   async function fx() {
     if (fxFlight) return fxFlight;
@@ -277,23 +303,29 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
     })().finally(() => { fxFlight = null; });
     return fxFlight;
   }
-  const booksFor = legs => Promise.all(legs.map(book));
+  const booksFor = legs => Promise.all(legs.map(leg => book(leg, false)));
+  const backgroundBooksFor = legs => Promise.all(legs.map(leg => book(leg, true)));
+  function resolveKeys(keys) {
+    return keys.map(key => {
+      const quote = getQuote(key.exchange, key.symbol);
+      if (!quote || quote.comparable === false || !quote.historyIdentity || quote.historyIdentity !== key.identity) throw failure('查询期间合约身份或数量单位已变化，请重新确认', 409);
+      return quote;
+    });
+  }
   return {
     ...createPerpetualEstimates({ getQuote, books: booksFor, fx, clock }),
     peekFx: () => fxSnapshot,
     async books(keys) {
-      function current() {
-        return keys.map(key => {
-          const quote = getQuote(key.exchange, key.symbol);
-          if (!quote || quote.comparable === false || !quote.historyIdentity || quote.historyIdentity !== key.identity) throw failure('查询期间合约身份或数量单位已变化，请重新确认', 409);
-          return quote;
-        });
-      }
-      const result = await booksFor(current());
-      current();
+      const result = await booksFor(resolveKeys(keys));
+      resolveKeys(keys);
       return result;
     },
-    metrics: () => ({ ...budget.metrics(), cachedMarkets: books.size, maxMarkets, metadataMarkets: metadata.size, fxAt: fxSnapshot?.generatedAt ?? null }),
-    stop() { controller.abort(); if (!suppliedBudget) budget.stop(); books.clear(); metadata.clear(); },
+    async backgroundBooks(keys) {
+      const result = await backgroundBooksFor(resolveKeys(keys));
+      resolveKeys(keys);
+      return result;
+    },
+    metrics: () => ({ ...budget.metrics(), background: bgBudget.metrics(), cachedMarkets: books.size, backgroundCachedMarkets: bgBooks.size, maxMarkets, backgroundMaxMarkets, metadataMarkets: metadata.size, fxAt: fxSnapshot?.generatedAt ?? null }),
+    stop() { controller.abort(); if (!suppliedBudget) budget.stop(); if (!suppliedBackgroundBudget) bgBudget.stop(); books.clear(); bgBooks.clear(); metadata.clear(); },
   };
 }

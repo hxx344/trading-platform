@@ -1,5 +1,6 @@
-// 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-filters.tsx（提交 c84ba27）。改动：导入路径。
+// 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-filters.tsx（提交 c84ba27）。改动：导入路径与真实性防线配置。
 import type { ScannerRangeId, ScannerRangeInputs, CompiledScannerRanges } from "./perpetual-scanner-filters.ts";
+import { normalizeTargetNotional, type PerpetualTruthPreferences } from "./perpetual-truth.ts";
 
 const groups: { title: string; help: string; rows: { id: ScannerRangeId; label: string; accessible: string }[] }[] = [
   { title: "成交额（美元）", help: "两腿各自过去 24 小时的成交金额。非 USD 数据按实时汇率中间价折算，仅用于筛选；表格保留原计价币。", rows: [
@@ -16,13 +17,21 @@ const groups: { title: string; help: string; rows: { id: ScannerRangeId; label: 
   ] },
 ];
 
-export function ScannerRangeFilters({ inputs, compiled, onChange, onClear, onClose }: {
+export function ScannerRangeFilters({ inputs, compiled, truthPrefs, onChange, onUpdateTruth, onClear, onClose }: {
   inputs: ScannerRangeInputs;
   compiled: CompiledScannerRanges;
+  truthPrefs?: PerpetualTruthPreferences;
   onChange: (id: ScannerRangeId, bound: "min" | "max", value: string) => void;
+  onUpdateTruth?: (patch: Partial<PerpetualTruthPreferences>) => void;
   onClear: () => void;
   onClose: () => void;
 }) {
+  const parseOpt = (raw: string, min: number, max: number): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= min && n <= max ? n : null;
+  };
   return <section id="perpetual-filters" className="scanner-range-panel" aria-label="套利组合范围筛选" onKeyDown={event => {
     if (event.key === "Escape") onClose();
   }}>
@@ -38,7 +47,24 @@ export function ScannerRangeFilters({ inputs, compiled, onChange, onClear, onClo
           value={inputs[row.id][bound]} onChange={event => onChange(row.id, bound, event.target.value)}/>)}
         {compiled.errors[row.id] ? <small id={`scanner-range-error-${row.id}`} className="scanner-range-error">{compiled.errors[row.id]}</small> : null}
       </div>)}</div>
-    </fieldset>)}</div>
+    </fieldset>)}
+    {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">
+      <legend><span>真实性与流动性防线</span><details className="scanner-range-help" name="scanner-range-help">
+        <summary aria-label="真实性与流动性防线说明">?</summary><p>按目标单腿规模校验双腿 50 档开平深度，并过滤下架/只减仓、宽点差、盘口偏离标记价、一档过薄与短时闪现机会。</p>
+      </details></legend>
+      <div className="scanner-truth-grid">
+        <label><span>目标规模 (USDT)</span><input name="truth-target-notional" type="number" min={100} max={10000000} step={1000} value={truthPrefs.targetNotional} onChange={event => { const n = event.target.valueAsNumber; if (Number.isFinite(n) && n >= 100) onUpdateTruth({ targetNotional: normalizeTargetNotional(n) }); }}/></label>
+        <label><span>单腿点差上限 (%)</span><input name="truth-max-leg-spread" type="number" min={0} max={50} step={0.05} placeholder="不限" value={truthPrefs.maxLegSpreadPercent ?? ""} onChange={event => onUpdateTruth({ activePreset: null, maxLegSpreadPercent: parseOpt(event.target.value, 0, 50) })}/></label>
+        <label><span>标记偏离上限 (%)</span><input name="truth-max-mark-dev" type="number" min={0} max={50} step={0.1} placeholder="不限" value={truthPrefs.maxMarkDeviationPercent ?? ""} onChange={event => onUpdateTruth({ activePreset: null, maxMarkDeviationPercent: parseOpt(event.target.value, 0, 50) })}/></label>
+        <label><span>最小一档 (USD)</span><input name="truth-min-top-book" type="number" min={0} max={100000000} step={500} placeholder="不限" value={truthPrefs.minTopBookUsd ?? ""} onChange={event => onUpdateTruth({ activePreset: null, minTopBookUsd: parseOpt(event.target.value, 0, 100000000) })}/></label>
+        <label><span>连续稳定下限 (秒)</span><input name="truth-min-persistence" type="number" min={0} max={180} step={5} placeholder="不限" value={truthPrefs.minPersistenceSec ?? ""} onChange={event => onUpdateTruth({ activePreset: null, minPersistenceSec: parseOpt(event.target.value, 0, 180) })}/></label>
+      </div>
+      <div className="scanner-truth-checks">
+        <label><input type="checkbox" checked={truthPrefs.excludeDelisting} onChange={event => onUpdateTruth({ activePreset: null, excludeDelisting: event.target.checked })}/>排除下架 / 只减仓</label>
+        <label><input type="checkbox" checked={truthPrefs.onlyDepthVerified} onChange={event => onUpdateTruth({ activePreset: null, onlyDepthVerified: event.target.checked })}/>仅看深度已通过</label>
+      </div>
+    </fieldset> : null}
+    </div>
     <div className="scanner-range-footer"><div className="scanner-range-notes"><p>金额支持 K / M / B · 留空不限 · 筛选全部组合</p>
       {compiled.needsFx ? <small>金额按实时汇率折算 USD；缺失、过期或尚未采集的数据暂不匹配。</small> : null}
     </div><div className="scanner-range-actions"><button type="button" onClick={onClear}>全部清除</button><button type="button" className="scanner-range-close" onClick={onClose}>收起</button></div></div>

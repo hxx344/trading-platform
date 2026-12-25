@@ -156,3 +156,61 @@
   .spread-monitor.perp-scanner .scanner-status { gap: var(--space-xs) var(--space-sm); }
   .spread-monitor.perp-scanner .scanner-preview-legs > div { gap: var(--space-xs); }
 }
+
+/* 预设菜单、真实性防线、深度核验单元格与优先核对标签 */
+.spread-monitor.perp-scanner .scanner-preset-menu.is-active > summary {
+  color: var(--accent); background: var(--accent-subtle); border-color: var(--accent);
+}
+.spread-monitor.perp-scanner .scanner-preset-menu .scanner-menu-content { min-width: 260px; max-width: min(320px, calc(100vw - 24px)); }
+.spread-monitor .scanner-preset-list { display: flex; flex-direction: column; gap: var(--space-xs); }
+.spread-monitor .scanner-preset-list > button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  padding: var(--space-xs) var(--space-sm); text-align: left;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--text-primary); font-size: .8125rem; cursor: pointer;
+}
+.spread-monitor .scanner-preset-list > button small,
+.spread-monitor .scanner-preset-toggle small { display: block; color: var(--text-secondary); font-size: .6875rem; font-weight: 400; }
+.spread-monitor .scanner-preset-list > button:is(:hover,.is-selected) { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent); }
+.spread-monitor .scanner-preset-toggle { display: flex; align-items: flex-start; gap: var(--space-xs); padding: var(--space-xs); font-size: .75rem; color: var(--text-primary); cursor: pointer; }
+.spread-monitor .scanner-preset-notional { margin-top: var(--space-sm); padding-top: var(--space-sm); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--space-xs); font-size: .75rem; color: var(--text-secondary); }
+.spread-monitor .scanner-preset-chips { display: flex; gap: var(--space-xs); flex-wrap: wrap; }
+.spread-monitor .scanner-preset-chips button {
+  flex: 1 1 auto; padding: 4px var(--space-xs); font-size: .75rem;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--text-primary); cursor: pointer;
+}
+.spread-monitor .scanner-preset-chips button.is-selected { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent); }
+.spread-monitor .scanner-preset-notional input {
+  width: 100%; box-sizing: border-box; padding: 5px var(--space-xs);
+  background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  font-size: .8125rem; font-variant-numeric: tabular-nums;
+}
+.spread-monitor .scanner-truth-fieldset { grid-column: 1 / -1; }
+.spread-monitor .scanner-truth-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: var(--space-xs) var(--space-sm); }
+.spread-monitor .scanner-truth-grid label { display: flex; flex-direction: column; gap: 3px; font-size: .75rem; color: var(--text-secondary); }
+.spread-monitor .scanner-truth-grid input {
+  width: 100%; box-sizing: border-box; padding: 5px var(--space-xs);
+  background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  font-size: .8125rem; font-variant-numeric: tabular-nums;
+}
+.spread-monitor .scanner-truth-checks { display: flex; flex-wrap: wrap; gap: var(--space-sm) var(--space-md); margin-top: var(--space-xs); font-size: .75rem; color: var(--text-primary); }
+.spread-monitor .scanner-truth-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.spread-monitor .scanner-depth-cell {
+  display: inline-flex; flex-direction: column; align-items: flex-end; gap: 1px;
+  background: transparent; border: none; padding: 2px 0; cursor: pointer;
+  color: var(--text-primary); font: inherit; text-align: right;
+}
+.spread-monitor .scanner-depth-cell:hover strong { text-decoration: underline; }
+.spread-monitor .scanner-depth-cell.is-positive strong { color: var(--emerald); }
+.spread-monitor .scanner-depth-cell.is-negative strong { color: var(--error); }
+.spread-monitor .scanner-depth-cell.is-warning strong { color: var(--warning); }
+.spread-monitor .scanner-depth-cell.is-muted strong { color: var(--text-secondary); }
+.spread-picks .perp-pick-age { flex-wrap: wrap; }
+.spread-picks .perp-pick-tag {
+  display: inline-block; padding: 1px 5px; border-radius: var(--radius-sm);
+  font-size: .6875rem; line-height: 1.35; background: var(--surface-2); color: var(--text-secondary);
+}
+.spread-picks .perp-pick-tag.is-positive { color: var(--emerald); }
+.spread-picks .perp-pick-tag.is-negative { color: var(--error); }
+.spread-picks .perp-pick-tag.is-warning { color: var(--warning); }

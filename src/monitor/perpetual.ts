@@ -41,6 +41,9 @@ import { createPerpetualFeed, type FeedEvent, type FeedHealth, type FeedVenue, t
 export { PERPETUAL_DISCOVERY_MS, PERPETUAL_OBSERVATION_MS, type PerpetualSocketFactory } from './perpetual-feed.ts';
 import { createBinanceFundingGuard, type BinanceFundingGuard } from './binance-funding-guard.ts';
 import { createPerpetualExecutionService, type PerpetualExecutionOptions, type PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
+import type { MarketDepthResult } from '../vendor/perpetual-estimates.mjs';
+import { createPerpetualPersistence } from './perpetual-persistence.ts';
+import { createPerpetualDepthVerifyService, type PerpetualDepthVerifyReport } from './perpetual-depth-verify.ts';
 import { createPerpetualMarketMetricsService, type PerpetualContractMetricsStore } from '../vendor/perpetual-market-metrics-service.mjs';
 import { createPerpetualFundingHistoryService, type PerpetualFundingHistoryStore } from '../vendor/perpetual-funding-history-service.mjs';
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
@@ -83,8 +86,10 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
   /** IPC substitutes the complete venue collector and public data readers in the execution service. */
   remote?: RemotePerpetual;
   alerts?: { store?: PerpetualAlertStore; notifications?: OpportunityNotifications; unavailableReason?: string };
-  /** The depth / exit / FX reads' venues (tests and the local preview stand in for them). */
+  /** M-5a: the depth / exit / FX reads' venues (tests and the local preview stand in for them). */
   execution?: Pick<PerpetualExecutionOptions, 'fetchImpl' | 'WebSocketImpl' | 'maxMarkets' | 'cacheMs'>;
+  /** Bounded background 20k+ depth verification cadence (tests override for deterministic ticks). */
+  depthVerify?: { intervalMs?: number };
   /** M-5b1: the market-metrics reads' venues (tests and the local preview stand in for them) and the scheduler tick. */
   metrics?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; intervalMs?: number };
   /** M-5b2: the settled-funding history reads' venues (tests and the local preview stand in for them). */
@@ -174,6 +179,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     switch (event.type) {
       case 'reset':
         archive?.clear();
+        persistence.clear();
+        depthVerifyService.reset();
         feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0;
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
@@ -248,6 +255,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   }
   function disconnected(): void {
     archive?.clear();
+    persistence.clear();
+    depthVerifyService.reset();
     feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); deadMarks.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
     quotesVer++; liveQuotesCache = null;
@@ -256,6 +265,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let legReads: AbortController;
   // A new one per start: stop() aborts its controller for good (the workbench's service is never restarted).
   let execution: Pick<PerpetualExecutionService, 'fx' | 'depth' | 'exit' | 'stop'> | null = null;
+  let bgBooksReader: ((legs: [PerpetualQuote, PerpetualQuote]) => Promise<MarketDepthResult[] | null>) | null = null;
   async function inspect<T>(read: (service: NonNullable<typeof execution>) => Promise<T>): Promise<T> {
     if (!execution) throw new PerpetualInspectionError(503, '合约价差采集未运行，开启后再查询盘口');
     try { return await read(execution); }
@@ -310,18 +320,30 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     marketMetrics, fundingHistory, clock,
   });
-  // Defer fundamentals and ratio reads while the collector's fresh feedHealth reports eventLoopP99Ms > 80 or cpuPercent > 160.
+  // Defer fundamentals, ratios, and background auto-depth while the collector's fresh feedHealth reports eventLoopP99Ms > 80 or cpuPercent > 160.
+  const isAuxiliaryDeferred = () => Boolean(
+    feedHealth && clock() - feedHealth.sampledAt <= 15_000
+    && (feedHealth.eventLoopP99Ms > 80 || feedHealth.cpuPercent > 160),
+  );
+  const persistence = createPerpetualPersistence({ clock, staleAfterMs });
   const qualityFetch = qualityOptions?.fetchImpl ?? fetchImpl;
   const quality = createPerpetualQualityService({
     getSnapshot: () => snapshot(), store: cache, clock,
-    shouldDeferAuxiliary: () => Boolean(
-      feedHealth && clock() - feedHealth.sampledAt <= 15_000
-      && (feedHealth.eventLoopP99Ms > 80 || feedHealth.cpuPercent > 160),
-    ),
+    shouldDeferAuxiliary: isAuxiliaryDeferred,
     fundamentals: remote?.fundamentals ?? qualityOptions?.fundamentals ?? createFundamentalsClient({
       clock, ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}), ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}), ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
     }),
     positioningFetch: remote?.positioning ?? qualityOptions?.positioningFetch ?? (qualityFetch ? (quote, options) => fetchPositioning(quote, { ...options, fetchImpl: qualityFetch }) : fetchPositioning),
+  });
+  const depthVerifyService = createPerpetualDepthVerifyService({
+    getLiveQuotes: () => monitor.liveQuotes(),
+    getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
+    getMarket,
+    readBackgroundBooks: legs => bgBooksReader ? bgBooksReader(legs) : Promise.resolve(null),
+    readFx: () => execution ? execution.fx().catch(() => null) : Promise.resolve(null),
+    clock,
+    shouldDeferAuxiliary: isAuxiliaryDeferred,
+    ...(options.depthVerify?.intervalMs ? { intervalMs: options.depthVerify.intervalMs } : {}),
   });
   // Both book sides must still belong to current, connected subscriptions. Display quotes may remain after one
   // contract's socket was lost while the venue's other sockets are still online.
@@ -493,11 +515,21 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const generation = ++feedRun;
       const subscribe = remote?.subscribe ?? feed!.subscribe;
       unsubscribe = subscribe(event => { if (running && generation === feedRun) receive(event); }, () => { if (running && generation === feedRun) disconnected(); });
-      execution = remote?.execution((exchange, symbol) => quotes.get(`${exchange}:${symbol}`)) ?? createPerpetualExecutionService({
+      const localExec = remote ? null : createPerpetualExecutionService({
         getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`), getMarket,
         clock, ...(fetchImpl ? { fetchImpl } : {}), ...executionOptions,
       });
-      marketMetrics.start(); fundingHistory.start(); priceHistory.start(); quality.start();
+      const remoteExec = remote ? remote.execution((exchange, symbol) => quotes.get(`${exchange}:${symbol}`)) : null;
+      execution = remoteExec ?? localExec;
+      bgBooksReader = remoteExec
+        ? (legs => remoteExec.backgroundBooks ? remoteExec.backgroundBooks(legs) : Promise.resolve(null))
+        : (legs => {
+          if (!legs[0].historyIdentity || !legs[1].historyIdentity) {
+            return Promise.resolve([{ reason: '合约目录尚未确认，稍后重试' }, { reason: '合约目录尚未确认，稍后重试' }]);
+          }
+          return localExec!.backgroundBooks(legs.map(leg => ({ exchange: leg.exchange, symbol: leg.symbol, identity: leg.historyIdentity! })));
+        });
+      marketMetrics.start(); fundingHistory.start(); priceHistory.start(); quality.start(); depthVerifyService.start();
       // A pending import is merged before the paper service starts (the merge starts the rebuilt one); a merge still running
       // from an earlier start starts it too.
       if (!adoptPaper()) paper.start();
@@ -505,6 +537,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       // The workbench checks the paper positions on its broadcast timer too; the service observes at most once a minute.
       let nextWarm = 0, nextHistory = 0;
       broadcastTimer = setInterval(() => {
+        if (running && generation === feedRun) persistence.observe(monitor.liveQuotes(), clock());
         void opportunityAlerts.check().catch(() => undefined);
         // A failed save keeps the broadcast going; the log gets one line when saving starts or stops failing (the page shows it too).
         // A pending import is merged first, in the same chain, so it never runs beside a check.
@@ -545,10 +578,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     stop(): void {
       if (!running) return;
       running = false; legReads.abort(); closeStreams();
-      execution?.stop(); execution = null;
+      execution?.stop(); execution = null; bgBooksReader = null;
+      persistence.clear();
       // A merge in progress is waited for, then the service it built is stopped (unless the collector was started again).
       const paperStopping = adopting ? adopting.then(() => (running ? undefined : paper.stop())) : paper.stop();
-      metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
+      metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), depthVerifyService.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
       quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
@@ -704,9 +738,30 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
      */
     async quality(input: unknown): Promise<PerpetualQualityReport & { storageError?: string }> {
       return cachedRead<PerpetualQualityReport & { storageError?: string }>('合约价差采集未运行，开启后再读取质量资料', () => {
-        try { return quality.read(input); }
-        catch (error) { throw error instanceof Error && QUALITY_INPUT_ERRORS.has(error.message) ? Object.assign(error, { status: 400 }) : error; }
+        try {
+          const report = quality.read(input);
+          const watchedSpecs: { base: string; longKey: string; shortKey: string }[] = [];
+          const enrichedPairs: typeof report.pairs = {};
+          for (const [id, item] of Object.entries(report.pairs)) {
+            watchedSpecs.push({ base: item.base, longKey: item.longKey, shortKey: item.shortKey });
+            const shortTerm = persistence.get(id, report.generatedAt, item.identity);
+            enrichedPairs[id] = shortTerm ? { ...item, shortTerm } : item;
+          }
+          if (watchedSpecs.length) persistence.watch(watchedSpecs, report.generatedAt);
+          return { ...report, pairs: enrichedPairs };
+        } catch (error) {
+          throw error instanceof Error && QUALITY_INPUT_ERRORS.has(error.message) ? Object.assign(error, { status: 400 }) : error;
+        }
       });
+    },
+    /** Bounded background 20k+ round-trip depth verification (cached read + lease renewal; never blocks HTTP on upstream books). */
+    async depthVerify(input: unknown): Promise<PerpetualDepthVerifyReport> {
+      if (!running) throw new PerpetualInspectionError(503, '合约价差采集未运行，开启后再校验深度');
+      try { return depthVerifyService.read(input); }
+      catch (error) {
+        const status = (error as { status?: unknown })?.status;
+        throw new PerpetualInspectionError(status === 400 ? 400 : 500, reason(error));
+      }
     },
     /**
      * M-5e1: the paper positions (the workbench's paper GET): the records, each active one with its estimate from the current
@@ -786,6 +841,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
             markAt: mark ? quote.markAt : undefined,
             bid: book ? quote.bid : null,
             ask: book ? quote.ask : null,
+            bidSize: book ? (quote.bidSize ?? null) : null,
+            askSize: book ? (quote.askSize ?? null) : null,
             bidAskAt: book ? at : undefined,
             fundingRate: funding ? quote.fundingRate : null,
             nextFundingAt: funding ? quote.nextFundingAt : null,

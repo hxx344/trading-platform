@@ -61,7 +61,7 @@ export function fakePerpetualVenues(): PerpetualOptions {
             const rate = (funding.get(key) ?? (Math.random() - 0.4) * 0.0003 * venue.interval / 8) + (Math.random() - 0.5) * 0.00001;
             funding.set(key, rate);
             const hour = 3_600_000 * venue.interval;
-            return { exchange, symbol: market.symbol, base, quoteCurrency: market.quoteCurrency, bid: mid - spread, ask: mid + spread, mark: mid, last: mid,
+            return { exchange, symbol: market.symbol, base, quoteCurrency: market.quoteCurrency, bid: mid - spread, ask: mid + spread, bidSize: 8_000 / mid, askSize: 8_000 / mid, mark: mid, last: mid,
               fundingRate: rate, fundingIntervalHours: venue.interval, nextFundingAt: Math.ceil(Date.now() / hour) * hour, sourceTime: Date.now() };
           });
           this.emit('message', JSON.stringify({ updates }));

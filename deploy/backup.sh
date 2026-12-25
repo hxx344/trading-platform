@@ -23,6 +23,8 @@
 #     --dex-state-dir <目录>     DEX 状态目录（默认 /var/lib/trading-platform-dex）
 #     --market-state-dir <目录>  行情状态目录（默认 /var/lib/trading-platform-market）
 #     --app-dir <目录>           程序目录，用于读取当前版本号（默认 /opt/trading-platform）
+#     --status-dir <目录>        脱敏状态只读交接目录（默认 <app-dir>/backup-status，0755 root:root）
+#     --status-file <文件>       脱敏状态文件路径（默认 <status-dir>/status.json，0644 root:root）
 #     --config <文件>            备份配置文件（指定时必须存在）
 #     --optional-config <文件>   可选备份配置文件（不存在时使用默认参数；默认 /etc/trading-platform-backup/backup.conf）
 #     --keep <份数>              本地保留最近份数（正整数，默认 14）
@@ -57,6 +59,8 @@ RSYNC_SSH_KEY=${TP_BACKUP_RSYNC_SSH_KEY:-}
 RSYNC_KNOWN_HOSTS=${TP_BACKUP_RSYNC_KNOWN_HOSTS:-/etc/trading-platform-backup/known_hosts}
 REMOTE_TIMEOUT=${TP_BACKUP_REMOTE_TIMEOUT:-300}
 WORK_TMPDIR=${TP_BACKUP_WORK_TMPDIR:-}
+BACKUP_STATUS_DIR=${TP_BACKUP_STATUS_DIR:-}
+BACKUP_STATUS_FILE=${TP_BACKUP_STATUS_FILE:-}
 TEST_MODE=${TP_TEST_MODE:-0}
 NO_REMOTE=0
 STAMP_OVERRIDE=''
@@ -66,9 +70,579 @@ cli_keep=''
 cli_exclude_dbs=''
 cli_exclude_set=0
 
+STATUS_ARMED=0
+LOCAL_STATUS_RECORDED=0
+CURRENT_FAIL_REASON='local_backup_failed'
+REMOTE_FAIL_REASON='remote_sync_failed'
+
 log() { printf '[tp-backup] %s\n' "$*" 2>/dev/null || true; }
-fail() { printf '[tp-backup] 备份失败：%s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+read_platform_version() {
+  local raw='' token=''
+  if [[ -f "$APP_DIR/current/VERSION" && ! -L "$APP_DIR/current/VERSION" ]]; then
+    read -r raw <"$APP_DIR/current/VERSION" 2>/dev/null || raw=''
+  fi
+  read -r token _ <<<"$raw"
+  if [[ "$token" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+    printf '%s' "$token"
+  else
+    printf 'unknown'
+  fi
+}
+status_path_safe() {
+  local target_file=$1 target_dir dir_real app_real protected protected_real
+  [[ "$target_file" == /* && "$target_file" != / && "$target_file" != *//* && "$target_file/" != */./* && "$target_file/" != */../* ]] || return 1
+  target_dir=$(dirname -- "$target_file")
+  [[ "$target_dir" == /* && "$target_dir" != / && ! -L "$target_dir" ]] || return 1
+  dir_real=$(realpath -m -- "$target_dir") || return 1
+  app_real=$(realpath -m -- "$APP_DIR") || return 1
+  [[ "$dir_real" != / && "$dir_real" != "$app_real" ]] || return 1
+  local conf_parent='' conf_parent_real=''
+  if [[ -n "$BACKUP_CONF" && "$BACKUP_CONF" == /* ]]; then
+    conf_parent=$(dirname -- "$BACKUP_CONF")
+    conf_parent_real=$(realpath -m -- "$conf_parent") || return 1
+    [[ "$dir_real" != "$conf_parent_real" ]] || return 1
+  fi
+  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "$BACKUP_DIR" /etc/systemd/system; do
+    [[ -n "$protected" && "$protected" == /* ]] || continue
+    protected_real=$(realpath -m -- "$protected") || return 1
+    if [[ "$dir_real" == "$protected_real" || "$dir_real" == "$protected_real/"* || "$protected_real" == "$dir_real/"* ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+write_status_file() {
+  local stage=$1 ok_raw=$2 exit_code=$3 ver=$4 bid=$5 reason_code=$6 extra_json=$7
+  [[ -n "${PYTHON_BIN:-}" && -n "${BACKUP_STATUS_FILE:-}" ]] || return 0
+  if ! status_path_safe "$BACKUP_STATUS_FILE"; then
+    printf '[tp-backup] 警告：脱敏状态路径未通过安全边界校验，已跳过写入（不影响备份结果与退出码）\n' >&2 || true
+    return 0
+  fi
+  if ! (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B - "$BACKUP_STATUS_FILE" "$stage" "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$TEST_MODE" "$extra_json" 9>&- <<'TP_STATUS_PY'
+import datetime
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+BACKUP_ID_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_STATUS_BYTES = 16 * 1024
+
+ALLOWED_REASONS = {
+    "local": frozenset({
+        "config_invalid",
+        "scan_failed",
+        "snapshot_failed",
+        "empty_backup",
+        "pack_failed",
+        "publish_failed",
+        "rotate_failed",
+        "stamp_taken",
+        "local_backup_failed",
+    }),
+    "remote": frozenset({
+        "remote_disabled",
+        "remote_config_invalid",
+        "remote_tool_missing",
+        "remote_sync_failed",
+    }),
+    "drill": frozenset({
+        "verify_failed",
+        "drill_target_invalid",
+        "drill_materialize_failed",
+        "drill_failed",
+    }),
+}
+
+FALLBACK_REASON = {
+    "local": "local_backup_failed",
+    "remote": "remote_sync_failed",
+    "drill": "drill_failed",
+}
+
+
+def is_posix():
+    return os.name == "posix"
+
+
+def is_link(st):
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0
+
+
+def clean_iso(val):
+    return val if isinstance(val, str) and ISO_UTC_RE.match(val) else None
+
+
+def clean_backup_id(val):
+    return val if isinstance(val, str) and BACKUP_ID_RE.match(val) else None
+
+
+def clean_version(val):
+    if not isinstance(val, str):
+        return None
+    parts = val.strip().split()
+    if not parts:
+        return None
+    tok = parts[0]
+    return tok if VERSION_RE.match(tok) else "unknown"
+
+
+def clean_nonneg_int(val):
+    return val if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000 else None
+
+
+def clean_exit_code(val):
+    if val is None or val == "":
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= 255 else None
+
+
+def clean_reason(stage, val):
+    if not isinstance(val, str) or not val:
+        return FALLBACK_REASON[stage]
+    return val if val in ALLOWED_REASONS[stage] else FALLBACK_REASON[stage]
+
+
+def open_status_dir(status_dir, test_mode):
+    if not os.path.isabs(status_dir):
+        raise RuntimeError("状态目录须为绝对路径")
+    if not os.path.exists(status_dir) and not os.path.islink(status_dir):
+        parent = os.path.dirname(status_dir)
+        st_parent = os.lstat(parent)
+        if is_link(st_parent) or not stat.S_ISDIR(st_parent.st_mode):
+            raise RuntimeError("状态父目录无效")
+        if is_posix() and test_mode != "1":
+            if st_parent.st_uid != 0 or (stat.S_IMODE(st_parent.st_mode) & 0o022) != 0:
+                raise RuntimeError("状态父目录须由 root 所有且组和其他人不可写")
+        os.mkdir(status_dir, 0o755)
+        if is_posix():
+            os.chmod(status_dir, 0o755)
+
+    st_before = os.lstat(status_dir)
+    if is_link(st_before) or not stat.S_ISDIR(st_before.st_mode):
+        raise RuntimeError("状态目录不能是符号链接且须为普通目录")
+    if is_posix():
+        expected_uid = os.geteuid()
+        if st_before.st_uid != expected_uid or (stat.S_IMODE(st_before.st_mode) & 0o022) != 0:
+            raise RuntimeError("状态目录属主或权限不安全")
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        dir_fd = os.open(status_dir, flags)
+        try:
+            st_after = os.fstat(dir_fd)
+            if (
+                not stat.S_ISDIR(st_after.st_mode)
+                or st_after.st_dev != st_before.st_dev
+                or st_after.st_ino != st_before.st_ino
+                or st_after.st_uid != expected_uid
+                or (stat.S_IMODE(st_after.st_mode) & 0o022) != 0
+            ):
+                raise RuntimeError("状态目录在打开期间发生变化")
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+    return None
+
+
+def _lstat_at(dir_path, name, dir_fd):
+    if dir_fd is not None:
+        return os.lstat(name, dir_fd=dir_fd)
+    return os.lstat(os.path.join(dir_path, name))
+
+
+def _open_at(dir_path, name, flags, mode, dir_fd):
+    if dir_fd is not None:
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+    return os.open(os.path.join(dir_path, name), flags, mode)
+
+
+def _unlink_at(dir_path, name, dir_fd):
+    if dir_fd is not None:
+        os.unlink(name, dir_fd=dir_fd)
+    else:
+        os.unlink(os.path.join(dir_path, name))
+
+
+def _replace_at(dir_path, src_name, dst_name, dir_fd):
+    if dir_fd is not None:
+        os.replace(src_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    else:
+        os.replace(os.path.join(dir_path, src_name), os.path.join(dir_path, dst_name))
+
+
+def acquire_status_lock(status_dir, dir_fd):
+    if not is_posix() or fcntl is None:
+        return None
+    lock_name = ".status.lock"
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = _open_at(status_dir, lock_name, flags, 0o600, dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            raise RuntimeError("状态锁文件异常")
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("获取状态锁超时")
+                time.sleep(0.05)
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_existing_status(status_dir, name, dir_fd):
+    try:
+        st_before = _lstat_at(status_dir, name, dir_fd)
+    except FileNotFoundError:
+        return {}
+    if is_link(st_before) or not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError("已有状态文件为符号链接或非普通文件")
+    if is_posix() and (st_before.st_nlink != 1 or st_before.st_uid != os.geteuid()):
+        raise RuntimeError("已有状态文件属主或链接数异常")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = _open_at(status_dir, name, flags, 0, dir_fd)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode) or st_after.st_size > MAX_STATUS_BYTES:
+            raise RuntimeError("已有状态文件异常或超限")
+        if is_posix() and (
+            st_after.st_dev != st_before.st_dev
+            or st_after.st_ino != st_before.st_ino
+            or st_after.st_nlink != 1
+            or st_after.st_uid != os.geteuid()
+        ):
+            raise RuntimeError("已有状态文件在读取期间发生变化")
+        raw = os.read(fd, MAX_STATUS_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STATUS_BYTES or b"\x00" in raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) and parsed.get("schemaVersion") == 1 else {}
+
+
+def sanitize_existing_section(name, sec):
+    if not isinstance(sec, dict):
+        return None
+    if name == "local":
+        ok = sec.get("ok")
+        if not isinstance(ok, bool):
+            return None
+        return {
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "firstSuccessAt": clean_iso(sec.get("firstSuccessAt")) or clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok,
+            "exitCode": clean_exit_code(sec.get("exitCode")),
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "entryCount": clean_nonneg_int(sec.get("entryCount")),
+            "reason": None if ok else clean_reason("local", sec.get("reason")),
+        }
+    if name == "remote":
+        enabled = sec.get("enabled")
+        mode = sec.get("mode")
+        if not isinstance(enabled, bool) or mode not in ("off", "rclone", "rsync"):
+            return None
+        ok = sec.get("ok") if isinstance(sec.get("ok"), bool) else None
+        return {
+            "enabled": enabled,
+            "mode": mode,
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok if enabled else None,
+            "exitCode": clean_exit_code(sec.get("exitCode")) if enabled else None,
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "reason": None if (not enabled or ok is True) else (clean_reason("remote", sec.get("reason")) if ok is False else None),
+        }
+    if name == "drill":
+        ok = sec.get("ok")
+        mode = sec.get("mode")
+        if not isinstance(ok, bool) or mode not in ("dry-run", "drill"):
+            return None
+        return {
+            "mode": mode,
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok,
+            "exitCode": clean_exit_code(sec.get("exitCode")),
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "sqliteCount": clean_nonneg_int(sec.get("sqliteCount")),
+            "reason": None if ok else clean_reason("drill", sec.get("reason")),
+        }
+    return None
+
+
+def main():
+    status_file, stage, ok_raw, exit_code_raw, ver_raw, bid_raw, reason_raw, test_mode, extra_raw = sys.argv[1:10]
+    if stage not in ("local", "remote", "drill"):
+        raise RuntimeError("未知状态阶段")
+    status_dir = os.path.dirname(status_file)
+    status_name = os.path.basename(status_file)
+    if not SAFE_NAME_RE.match(status_name):
+        raise RuntimeError("状态文件名无效")
+    extra = json.loads(extra_raw) if extra_raw else {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    now_iso = clean_iso(extra.get("nowIso")) or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ok = True if ok_raw == "1" else (False if ok_raw == "0" else None)
+    exit_code = clean_exit_code(exit_code_raw)
+    version = clean_version(ver_raw)
+    backup_id = clean_backup_id(bid_raw)
+
+    dir_fd = open_status_dir(status_dir, test_mode)
+    lock_fd = None
+    tmp_name = f".status.{secrets.token_hex(6)}.tmp"
+    created_tmp = False
+    try:
+        lock_fd = acquire_status_lock(status_dir, dir_fd)
+        raw_existing = read_existing_status(status_dir, status_name, dir_fd)
+        state = {
+            "schemaVersion": 1,
+            "updatedAt": now_iso,
+            "local": sanitize_existing_section("local", raw_existing.get("local")),
+            "remote": sanitize_existing_section("remote", raw_existing.get("remote")),
+            "drill": sanitize_existing_section("drill", raw_existing.get("drill")),
+        }
+
+        if stage == "local":
+            prev = state["local"] or {}
+            prev_success_at = clean_iso(prev.get("lastSuccessAt"))
+            prev_first_success = clean_iso(prev.get("firstSuccessAt")) or prev_success_at
+            prev_success_bid = clean_backup_id(prev.get("lastSuccessBackupId"))
+            if ok is True:
+                state["local"] = {
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": now_iso,
+                    "firstSuccessAt": prev_first_success or now_iso,
+                    "ok": True,
+                    "exitCode": 0,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": backup_id or prev_success_bid,
+                    "entryCount": clean_nonneg_int(extra.get("entryCount")),
+                    "reason": None,
+                }
+            else:
+                state["local"] = {
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": prev_success_at,
+                    "firstSuccessAt": prev_first_success,
+                    "ok": False,
+                    "exitCode": exit_code if exit_code is not None else 1,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": prev_success_bid,
+                    "entryCount": None,
+                    "reason": clean_reason("local", reason_raw),
+                }
+        elif stage == "remote":
+            prev = state["remote"] or {}
+            prev_attempt_at = clean_iso(prev.get("lastAttemptAt"))
+            prev_success_at = clean_iso(prev.get("lastSuccessAt"))
+            prev_success_bid = clean_backup_id(prev.get("lastSuccessBackupId"))
+            prev_bid = clean_backup_id(prev.get("backupId"))
+            prev_ver = clean_version(prev.get("version"))
+            enabled = bool(extra.get("enabled", False))
+            mode = extra.get("mode") if extra.get("mode") in ("off", "rclone", "rsync") else ("off" if not enabled else "rclone")
+            if not enabled or mode == "off":
+                state["remote"] = {
+                    "enabled": False,
+                    "mode": "off",
+                    "lastAttemptAt": prev_attempt_at,
+                    "lastSuccessAt": prev_success_at,
+                    "ok": None,
+                    "exitCode": None,
+                    "version": prev_ver,
+                    "backupId": prev_bid,
+                    "lastSuccessBackupId": prev_success_bid,
+                    "reason": None,
+                }
+            elif ok is True:
+                state["remote"] = {
+                    "enabled": True,
+                    "mode": mode,
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": now_iso,
+                    "ok": True,
+                    "exitCode": 0,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": backup_id or prev_success_bid,
+                    "reason": None,
+                }
+            else:
+                state["remote"] = {
+                    "enabled": True,
+                    "mode": mode,
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": prev_success_at,
+                    "ok": False,
+                    "exitCode": exit_code if exit_code is not None else 3,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": prev_success_bid,
+                    "reason": clean_reason("remote", reason_raw),
+                }
+        else:
+            prev = state["drill"] or {}
+            prev_success_at = clean_iso(prev.get("lastSuccessAt"))
+            prev_success_bid = clean_backup_id(prev.get("lastSuccessBackupId"))
+            mode = extra.get("mode") if extra.get("mode") in ("dry-run", "drill") else "dry-run"
+            if ok is True:
+                state["drill"] = {
+                    "mode": mode,
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": now_iso,
+                    "ok": True,
+                    "exitCode": 0,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": backup_id or prev_success_bid,
+                    "sqliteCount": clean_nonneg_int(extra.get("sqliteCount")),
+                    "reason": None,
+                }
+            else:
+                state["drill"] = {
+                    "mode": mode,
+                    "lastAttemptAt": now_iso,
+                    "lastSuccessAt": prev_success_at,
+                    "ok": False,
+                    "exitCode": exit_code if exit_code is not None else 1,
+                    "version": version,
+                    "backupId": backup_id,
+                    "lastSuccessBackupId": prev_success_bid,
+                    "sqliteCount": None,
+                    "reason": clean_reason("drill", reason_raw),
+                }
+
+        payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(payload) > MAX_STATUS_BYTES:
+            raise RuntimeError("状态文件大小超限")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = _open_at(status_dir, tmp_name, flags, 0o644, dir_fd)
+        created_tmp = True
+        try:
+            if is_posix():
+                os.fchmod(fd, 0o644)
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            st_dst = _lstat_at(status_dir, status_name, dir_fd)
+            if is_link(st_dst) or not stat.S_ISREG(st_dst.st_mode):
+                raise RuntimeError("目标状态文件为符号链接或非普通文件")
+        except FileNotFoundError:
+            pass
+
+        _replace_at(status_dir, tmp_name, status_name, dir_fd)
+        created_tmp = False
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    except Exception:
+        if created_tmp:
+            try:
+                _unlink_at(status_dir, tmp_name, dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(f"[tp-backup-status] {exc}\n")
+        sys.exit(1)
+TP_STATUS_PY
+  ); then
+    printf '[tp-backup] 警告：更新脱敏状态文件失败（不影响本次备份结果与退出码）\n' >&2 || true
+  fi
+  return 0
+}
+record_local_status() {
+  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 count_raw=${5:-} extra='{}' ver
+  ver=$(read_platform_version)
+  if [[ "$count_raw" =~ ^[0-9]+$ ]]; then
+    extra="{\"entryCount\":$count_raw}"
+  fi
+  write_status_file local "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra"
+}
+record_remote_status() {
+  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 ver extra
+  ver=$(read_platform_version)
+  if [[ "$REMOTE_MODE" == rclone || "$REMOTE_MODE" == rsync ]]; then
+    extra="{\"enabled\":true,\"mode\":\"$REMOTE_MODE\"}"
+  else
+    extra='{"enabled":false,"mode":"off"}'
+  fi
+  write_status_file remote "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$extra"
+}
+fail() {
+  local msg=$*
+  if ((STATUS_ARMED && !LOCAL_STATUS_RECORDED)); then
+    LOCAL_STATUS_RECORDED=1
+    record_local_status 0 1 "${CURRENT_FAIL_REASON:-local_backup_failed}" "${backup_id:-}" "" || true
+  fi
+  printf '[tp-backup] 备份失败：%s\n' "$msg" >&2
+  exit 1
+}
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while (($#)); do
   case "$1" in
@@ -79,6 +653,8 @@ while (($#)); do
     --dex-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DEX_STATE=$2; shift 2 ;;
     --market-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; MARKET_STATE=$2; shift 2 ;;
     --app-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; APP_DIR=$2; shift 2 ;;
+    --status-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_DIR=$2; shift 2 ;;
+    --status-file) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_FILE=$2; shift 2 ;;
     --config) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_CONF=$2; BACKUP_CONF_EXPLICIT=1; shift 2 ;;
     --optional-config) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_CONF=$2; BACKUP_CONF_EXPLICIT=0; shift 2 ;;
     --keep) [[ $# -ge 2 && -n "$2" ]] || usage 2; cli_keep=$2; shift 2 ;;
@@ -101,6 +677,12 @@ for cmd in python3 flock stat realpath install sync; do
 done
 PYTHON_BIN=$(command -v python3)
 CLEAN_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [[ -z "$BACKUP_STATUS_FILE" ]]; then
+  if [[ -z "$BACKUP_STATUS_DIR" ]]; then BACKUP_STATUS_DIR="$APP_DIR/backup-status"; fi
+  BACKUP_STATUS_FILE="$BACKUP_STATUS_DIR/status.json"
+fi
+STATUS_ARMED=1
+CURRENT_FAIL_REASON='config_invalid'
 
 mode_denies_other_writers() {
   local mode
@@ -247,7 +829,10 @@ else
   check_private_root_file "$lock_file" '备份锁文件' || fail "备份锁文件未通过安全校验：$lock_file"
 fi
 exec 9>"$lock_file"
+STATUS_ARMED=0
 flock -n 9 || fail '另一个备份进程正在运行，本次已退出'
+STATUS_ARMED=1
+CURRENT_FAIL_REASON='local_backup_failed'
 
 archive_tmp=''
 sha_tmp=''
@@ -255,7 +840,12 @@ work_base="${WORK_TMPDIR:-${TMPDIR:-/tmp}}"
 work_dir=$(mktemp -d "$work_base/tp-backup-work.XXXXXXXX") || fail "无法在 $work_base 创建私有暂存目录"
 chmod 700 "$work_dir" || fail '无法设置暂存目录权限'
 cleanup() {
+  local rc=$?
   trap '' INT TERM HUP
+  if ((STATUS_ARMED && !LOCAL_STATUS_RECORDED && rc != 0 && rc != 130)); then
+    LOCAL_STATUS_RECORDED=1
+    record_local_status 0 "$rc" "${CURRENT_FAIL_REASON:-local_backup_failed}" "${backup_id:-}" "" || true
+  fi
   if [[ -n "$archive_tmp" ]]; then rm -f -- "$archive_tmp" 2>/dev/null || true; fi
   if [[ -n "$sha_tmp" ]]; then rm -f -- "$sha_tmp" 2>/dev/null || true; fi
   rm -rf -- "$work_dir" 2>/dev/null || true
@@ -1109,7 +1699,9 @@ stamp_taken() {
 }
 if [[ -n "$STAMP_OVERRIDE" ]]; then
   stamp=$STAMP_OVERRIDE
+  CURRENT_FAIL_REASON='stamp_taken'
   if stamp_taken "$stamp"; then fail "备份时间戳已占用：$stamp"; fi
+  CURRENT_FAIL_REASON='local_backup_failed'
 else
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
   while stamp_taken "$stamp"; do
@@ -1155,6 +1747,7 @@ backup_group() {
     else
       uid_spec="0${service_uid:+,$service_uid}"
     fi
+    CURRENT_FAIL_REASON='scan_failed'
     scan_json=$(run_as_root_py scan-group "$src_dir" "$group" "$uid_spec" "$EXCLUDE_DBS") || fail "扫描配置目录失败：$src_dir"
   elif [[ "$group" == dex-conf ]]; then
     if [[ "$TEST_MODE" == 1 ]]; then
@@ -1162,8 +1755,10 @@ backup_group() {
     else
       uid_spec='0'
     fi
+    CURRENT_FAIL_REASON='scan_failed'
     scan_json=$(run_as_root_py scan-group "$src_dir" "$group" "$uid_spec" "$EXCLUDE_DBS") || fail "扫描 DEX 配置目录失败：$src_dir"
   else
+    CURRENT_FAIL_REASON='scan_failed'
     if [[ -z "$owner_uid" || -z "$owner_gid" ]]; then
       fail "目录 $src_dir 存在，但对应的系统账户 $owner_user 不存在"
     fi
@@ -1196,6 +1791,7 @@ with open(warn_file, "a", encoding="utf-8") as fh:
 PARSE_SCAN_PY
 
   local name kind owner_role dst_rel dst_path meta_json
+  CURRENT_FAIL_REASON='snapshot_failed'
   while IFS=$'\t' read -r name kind owner_role; do
     [[ -n "$name" ]] || continue
     dst_rel="$group/$name"
@@ -1259,8 +1855,10 @@ backup_group dex-state "$DEX_STATE" "$DEX_USER" "$dex_uid" "$dex_gid"
 backup_group market-state "$MARKET_STATE" "$MARKET_USER" "$market_uid" "$market_gid"
 
 if [[ ! -s "$entries_jsonl" ]]; then
+  CURRENT_FAIL_REASON='empty_backup'
   fail '未发现任何可备份的配置或数据库文件，已中止以避免生成空归档'
 fi
+CURRENT_FAIL_REASON='pack_failed'
 
 manifest_path="$bundle_dir/manifest.json"
 install -m 600 /dev/null "$manifest_path"
@@ -1341,6 +1939,7 @@ pack_result=$(run_as_root_py pack-archive "$work_dir/stage" "$backup_id" "$archi
 publish_new() {
   mv -Tn -- "$1" "$2" && [[ ! -e "$1" ]]
 }
+CURRENT_FAIL_REASON='publish_failed'
 if ! publish_new "$sha_tmp" "$final_sha"; then
   fail '发布备份校验文件失败'
 fi
@@ -1355,45 +1954,54 @@ if ! sync "$BACKUP_DIR"; then
   fail '同步备份目录失败'
 fi
 
+CURRENT_FAIL_REASON='rotate_failed'
 rotate_result=$(run_as_root_py rotate-backups "$BACKUP_DIR" "$BACKUP_KEEP") || fail '本地备份保留轮换失败'
 sync "$BACKUP_DIR" || true
 
 entry_count=$(wc -l <"$entries_jsonl" | tr -d '[:space:]')
+LOCAL_STATUS_RECORDED=1
+record_local_status 1 0 '' "$backup_id" "$entry_count"
+if [[ "$REMOTE_MODE" == off ]] && ((NO_REMOTE == 0)); then
+  record_remote_status none '' '' ''
+fi
 log "本地备份完成：$final_archive（共 $entry_count 项；保留策略：$BACKUP_KEEP 份）"
 log "校验与轮换摘要：$pack_result $rotate_result"
 
 # Optional remote sync hook (off by default, fail-closed validation, never logs or exposes credentials)
 sync_remote() {
+  REMOTE_FAIL_REASON='remote_sync_failed'
   [[ "$REMOTE_MODE" != off ]] || return 0
-  [[ -n "$REMOTE_DEST" ]] || { printf '[tp-backup] 异地同步失败：未配置 TP_BACKUP_REMOTE_DEST\n' >&2; return 1; }
+  [[ -n "$REMOTE_DEST" ]] || { REMOTE_FAIL_REASON='remote_config_invalid'; printf '[tp-backup] 异地同步失败：未配置 TP_BACKUP_REMOTE_DEST\n' >&2; return 1; }
   [[ "$REMOTE_DEST" != -* && "$REMOTE_DEST" =~ ^[A-Za-z0-9._:@/+-]+$ ]] || {
+    REMOTE_FAIL_REASON='remote_config_invalid'
     printf '[tp-backup] 异地同步失败：TP_BACKUP_REMOTE_DEST 含非法字符或以 - 开头\n' >&2
     return 1
   }
   case "$REMOTE_MODE" in
     rclone)
-      command -v rclone >/dev/null || { printf '[tp-backup] 异地同步失败：缺少 rclone 命令\n' >&2; return 1; }
-      check_private_root_file "$RCLONE_CONFIG" 'rclone 配置文件' || return 1
+      command -v rclone >/dev/null || { REMOTE_FAIL_REASON='remote_tool_missing'; printf '[tp-backup] 异地同步失败：缺少 rclone 命令\n' >&2; return 1; }
+      check_private_root_file "$RCLONE_CONFIG" 'rclone 配置文件' || { REMOTE_FAIL_REASON='remote_config_invalid'; return 1; }
       timeout --kill-after=10 "$REMOTE_TIMEOUT" rclone copy --config "$RCLONE_CONFIG" -- "$final_archive" "$REMOTE_DEST" || return 1
       timeout --kill-after=10 "$REMOTE_TIMEOUT" rclone copy --config "$RCLONE_CONFIG" -- "$final_sha" "$REMOTE_DEST" || return 1
       log "异地同步完成（rclone -> $REMOTE_DEST）"
       ;;
     rsync)
-      command -v rsync >/dev/null || { printf '[tp-backup] 异地同步失败：缺少 rsync 命令\n' >&2; return 1; }
+      command -v rsync >/dev/null || { REMOTE_FAIL_REASON='remote_tool_missing'; printf '[tp-backup] 异地同步失败：缺少 rsync 命令\n' >&2; return 1; }
       local use_ssh=0 ssh_cmd=''
       if [[ -n "$RSYNC_SSH_KEY" ]] || [[ "$REMOTE_DEST" == *:* && "$REMOTE_DEST" != *::* ]]; then
         use_ssh=1
       fi
       if ((use_ssh)); then
         [[ -n "$RSYNC_KNOWN_HOSTS" && "$RSYNC_KNOWN_HOSTS" =~ ^/[A-Za-z0-9._/+-]+$ ]] || {
+          REMOTE_FAIL_REASON='remote_config_invalid'
           printf '[tp-backup] 异地同步失败：TP_BACKUP_RSYNC_KNOWN_HOSTS 须为规范绝对路径\n' >&2
           return 1
         }
-        check_trusted_root_file "$RSYNC_KNOWN_HOSTS" 'rsync known_hosts 文件' || return 1
+        check_trusted_root_file "$RSYNC_KNOWN_HOSTS" 'rsync known_hosts 文件' || { REMOTE_FAIL_REASON='remote_config_invalid'; return 1; }
         ssh_cmd="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RSYNC_KNOWN_HOSTS"
         if [[ -n "$RSYNC_SSH_KEY" ]]; then
-          [[ "$RSYNC_SSH_KEY" =~ ^/[A-Za-z0-9._/+-]+$ ]] || { printf '[tp-backup] 异地同步失败：SSH 私钥路径含非法字符\n' >&2; return 1; }
-          check_private_root_file "$RSYNC_SSH_KEY" 'rsync SSH 私钥' || return 1
+          [[ "$RSYNC_SSH_KEY" =~ ^/[A-Za-z0-9._/+-]+$ ]] || { REMOTE_FAIL_REASON='remote_config_invalid'; printf '[tp-backup] 异地同步失败：SSH 私钥路径含非法字符\n' >&2; return 1; }
+          check_private_root_file "$RSYNC_SSH_KEY" 'rsync SSH 私钥' || { REMOTE_FAIL_REASON='remote_config_invalid'; return 1; }
           ssh_cmd="ssh -i $RSYNC_SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RSYNC_KNOWN_HOSTS"
         fi
         timeout --kill-after=10 "$REMOTE_TIMEOUT" rsync -a --chmod=F600 --timeout=60 \
@@ -1409,7 +2017,9 @@ sync_remote() {
 
 if [[ "$REMOTE_MODE" != off ]]; then
   if ! sync_remote; then
+    record_remote_status 0 3 "${REMOTE_FAIL_REASON:-remote_sync_failed}" "$backup_id"
     printf '[tp-backup] 本地归档已安全保留于 %s，但异地同步（%s）失败，请检查网络或配置\n' "$final_archive" "$REMOTE_MODE" >&2
     exit 3
   fi
+  record_remote_status 1 0 '' "$backup_id"
 fi

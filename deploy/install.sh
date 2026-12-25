@@ -726,6 +726,109 @@ validate_backup_paths() {
     log "备份归档目录 $BACKUP_DIR 与备份配置目录 $BACKUP_CONF_DIR 不得重叠"; return 1
   fi
 }
+ensure_backup_status_dir() {
+  local dir="$APP_DIR/backup-status" expected_uid=0 current_meta current_uid current_mode
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  [[ ! -L "$dir" ]] || { log "备份状态目录不能是符号链接：$dir"; return 1; }
+  if [[ -e "$dir" ]]; then
+    if [[ ! -d "$dir" ]]; then
+      log "备份状态目录路径不是普通目录：$dir"
+      return 1
+    fi
+    current_meta=$(stat -c '%u %a' -- "$dir") || return 1
+    current_uid=${current_meta%% *}
+    current_mode=${current_meta#* }
+    if [[ "$current_uid" != "$expected_uid" ]]; then
+      log "备份状态目录属主不符（须归属当前管理账户）：$dir"
+      return 1
+    fi
+    if [[ ! "$current_mode" =~ ^[0-7]{1,4}$ ]] || (( 8#$current_mode != 8#755 )); then
+      chmod 755 -- "$dir" || return 1
+      changes+=("收紧备份状态目录权限为 0755（$dir）")
+    fi
+    return 0
+  fi
+  as_root_dir "$dir" 755 root root || return 1
+}
+write_backup_schedule_state() {
+  local want_enabled=$1 dir="$APP_DIR/backup-status" expected_uid=0
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  ensure_backup_status_dir || return 1
+  "$NODE_BIN" --input-type=module - "$dir" "$want_enabled" "$expected_uid" <<'JS'
+import { randomBytes } from 'node:crypto';
+import { constants, closeSync, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+
+const [dir, wantRaw, uidRaw] = process.argv.slice(2);
+const wantEnabled = wantRaw === '1';
+const expectedUid = Number(uidRaw);
+const target = join(dir, 'schedule.json');
+const dirStat = lstatSync(dir);
+if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new Error('backup-status 不是普通目录');
+if (dirStat.uid !== expectedUid || (dirStat.mode & 0o022) !== 0) throw new Error('backup-status 属主或权限不符');
+
+let existing = null;
+try {
+  const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.uid !== expectedUid || st.size > 4096) throw new Error('invalid schedule.json');
+    const modeOk = (st.mode & 0o777) === 0o644;
+    const parsed = JSON.parse(readFileSync(fd, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.schemaVersion === 1 && typeof parsed.enabled === 'boolean') {
+      existing = { parsed, modeOk };
+    }
+  } finally { closeSync(fd); }
+} catch (error) {
+  if (error && typeof error === 'object' && error.code === 'ENOENT') {
+    existing = null;
+  } else {
+    let st = null;
+    try { st = lstatSync(target); } catch {}
+    if (st && (st.isSymbolicLink() || !st.isFile())) throw new Error('schedule.json 为符号链接或非普通文件');
+    existing = null;
+  }
+}
+
+const isoRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+if (existing && existing.modeOk && existing.parsed.enabled === wantEnabled) {
+  if (wantEnabled && typeof existing.parsed.enabledAt === 'string' && isoRe.test(existing.parsed.enabledAt)) process.exit(0);
+  if (!wantEnabled && typeof existing.parsed.disabledAt === 'string' && isoRe.test(existing.parsed.disabledAt)) process.exit(0);
+}
+
+const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+const payload = wantEnabled
+  ? { schemaVersion: 1, enabled: true, enabledAt: (existing?.parsed?.enabled && typeof existing.parsed.enabledAt === 'string' && isoRe.test(existing.parsed.enabledAt)) ? existing.parsed.enabledAt : nowIso }
+  : { schemaVersion: 1, enabled: false, disabledAt: nowIso };
+const body = Buffer.from(JSON.stringify(payload) + '\n', 'utf8');
+const tmp = join(dir, `.schedule.${randomBytes(6).toString('hex')}.tmp`);
+const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+try {
+  fchmodSync(fd, 0o644);
+  let off = 0;
+  while (off < body.length) off += writeSync(fd, body, off, body.length - off);
+  fsyncSync(fd);
+} catch (err) {
+  closeSync(fd);
+  try { unlinkSync(tmp); } catch {}
+  throw err;
+}
+closeSync(fd);
+try {
+  let dstSt = null;
+  try { dstSt = lstatSync(target); } catch {}
+  if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isFile())) throw new Error('目标 schedule.json 为符号链接或非普通文件');
+  renameSync(tmp, target);
+} catch (err) {
+  try { unlinkSync(tmp); } catch {}
+  throw err;
+}
+try {
+  const dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(dfd); } finally { closeSync(dfd); }
+} catch {}
+JS
+}
 # systemd may adjust the state directory's ownership at startup. Reserve its path
 # before provisioning another component's directory or a root helper handoff.
 [[ ! -L "$MARKET_STATE" ]] || fail '行情状态目录不能是符号链接。'
@@ -1051,6 +1154,7 @@ fi
 as_root_dir "$CONF_DIR" 750 root "$SERVICE_USER"
 as_root_dir "$DATA_DIR" 700 "$SERVICE_USER" "$SERVICE_USER"
 as_root_dir "$IMPORT_DIR" 770 root "$SERVICE_USER"
+ensure_backup_status_dir || fail '备份状态目录未通过安全校验'
 CONTROL_UID='' CONTROL_GID=''
 if ((split)) || [[ -f "$APP_DIR/control/.control-sha256" ]]; then
   if [[ "$TEST_MODE" == 1 ]]; then CONTROL_UID=$(id -u); CONTROL_GID=$(id -g)
@@ -2566,8 +2670,12 @@ reconcile_backup() {
       fi
       rm -f -- "$UNIT_DIR/$backup_unit.timer" "$UNIT_DIR/$backup_unit.service" || return 1
       if [[ "$TEST_MODE" != 1 ]]; then steady systemctl daemon-reload || return 1; fi
+      write_backup_schedule_state 0 || return 1
       changes+=('已停用并撤下自动备份定时单元（已有备份归档已保留）')
     elif ((req_disable)); then
+      if [[ -e "$APP_DIR/backup-status/schedule.json" || -L "$APP_DIR/backup-status/schedule.json" ]]; then
+        write_backup_schedule_state 0 || return 1
+      fi
       skipped+=('自动备份（本来就未启用）')
     fi
     return 0
@@ -2584,6 +2692,8 @@ reconcile_backup() {
   fi
   validate_backup_paths || return 1
   ensure_private_backup_dir "$BACKUP_DIR" || return 1
+  ensure_backup_status_dir || return 1
+  write_backup_schedule_state 1 || return 1
   if [[ -n "$req_keep" ]]; then
     update_backup_keep_conf || return 1
   fi

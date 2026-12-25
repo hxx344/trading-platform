@@ -9,6 +9,13 @@ import { dexStatus, type DexStatus } from '../dex/ipc.ts';
 import { marketHealth } from '../market/ipc.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
+import {
+  createBackupHealthMonitor,
+  defaultBackupStatusFile,
+  type BackupHealthMonitor,
+  type BackupHealthOptions,
+  type BackupHealthView,
+} from './backup-health.ts';
 import type { IncidentRecorder, NoticeKind } from './dependency-history.ts';
 import { lasted } from './feishu.ts';
 import type { WatchStatus } from './watch.ts';
@@ -31,8 +38,11 @@ const PROBE_TIMEOUT_MS = 3_000;
  */
 export const STARTUP_GRACE_MS = 30_000;
 
-export interface IncidentView { key: string; title: string; subject: string; problem: string; since: number; alerted: boolean }
+export interface IncidentView { key: string; title: string; subject: string; problem: string; since: number; alerted: boolean; eventId?: string }
 type Incident = IncidentView & { sentAt: number | null; owed: boolean; failing: boolean };
+
+/** Persistent keyed notifier for restart-safe deduplication (e.g. backup status incidents). */
+export type KeyedNotifier = (key: string, text: string) => { outboxId?: number | null; deduplicated?: boolean } | number | null | void;
 
 /**
  * Open problems by key. observe() with a problem starts or keeps one, posting it once it has lasted afterMs (and again
@@ -41,21 +51,34 @@ type Incident = IncidentView & { sentAt: number | null; owed: boolean; failing: 
  * was, so the next observe() tries the same post again, and a recovery is never posted for an alert that was not.
  * The recorder (dependency-history.ts) is told what was seen and queued; it never throws into the watch.
  */
-export function createIncidents({ notify, now = Date.now, log = line => process.stderr.write(`${line}\n`), recorder }: { notify: (text: string) => number | null | void; now?: () => number; log?: (line: string) => void; recorder?: IncidentRecorder }) {
+export function createIncidents({ notify, notifyKeyed, now = Date.now, log = line => process.stderr.write(`${line}\n`), recorder }: { notify: (text: string) => number | null | void; notifyKeyed?: KeyedNotifier; now?: () => number; log?: (line: string) => void; recorder?: IncidentRecorder }) {
   const open = new Map<string, Incident>();
   const startedAt = now();
   let recorderFailing = false;
+  let keyedNotifier: KeyedNotifier | undefined = notifyKeyed;
   const record = (write: (target: IncidentRecorder) => void): void => {
     if (!recorder) return;
     try { write(recorder); recorderFailing = false; }
     catch (error) { if (!recorderFailing) log(`依赖故障历史记录出错（巡检照常）：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); recorderFailing = true; }
   };
   // One log line per incident while its posts keep failing (every 10 s otherwise), another once one goes through.
-  const queued = (entry: Incident, text: string, kind: NoticeKind): boolean => {
+  const queued = (entry: Incident, text: string, kind: NoticeKind, dedupKey?: string): boolean => {
     try {
-      const id = notify(text);
+      let outboxId: number | null = null;
+      let deduplicated = false;
+      if (dedupKey && keyedNotifier) {
+        const res = keyedNotifier(dedupKey, text);
+        if (typeof res === 'number') outboxId = res;
+        else if (res && typeof res === 'object') {
+          outboxId = typeof res.outboxId === 'number' ? res.outboxId : null;
+          deduplicated = Boolean(res.deduplicated);
+        }
+      } else {
+        const id = notify(text);
+        outboxId = typeof id === 'number' ? id : null;
+      }
       const at = now();
-      record(target => target.notice(entry.key, kind, at, typeof id === 'number' ? id : null));
+      if (!deduplicated) record(target => target.notice(entry.key, kind, at, outboxId));
       if (entry.failing) log(`依赖巡检告警已恢复入队：${entry.title}，${entry.subject}`);
       entry.failing = false;
       return true;
@@ -66,29 +89,81 @@ export function createIncidents({ notify, now = Date.now, log = line => process.
     }
   };
   return {
+    setKeyedNotifier(next: KeyedNotifier | undefined): void {
+      keyedNotifier = next;
+    },
     /** starting: the problem is only that the dependency has not been tried since this service started. */
-    observe(key: string, title: string, subject: string, problem: string | null, { afterMs, repeatMs, starting = false }: { afterMs: number; repeatMs: number | null; starting?: boolean }): void {
-      const at = now(), entry = open.get(key);
+    observe(
+      key: string,
+      title: string,
+      subject: string,
+      problem: string | null,
+      {
+        afterMs,
+        repeatMs,
+        starting = false,
+        eventId,
+        recoveryKey,
+        recoveryDetail,
+      }: {
+        afterMs: number;
+        repeatMs: number | null;
+        starting?: boolean;
+        eventId?: string;
+        recoveryKey?: string;
+        recoveryDetail?: string;
+      },
+    ): void {
+      const at = now();
+      let entry = open.get(key);
       if (problem === null) {
         record(target => target.healthy(key, at));
         // Kept open until its recovery is queued. An alert that came due but never got queued is posted now with its
         // recovery, so the problem is not lost because it ended before the queue came back.
-        if (entry?.sentAt != null && !queued(entry, `【${title}恢复】${subject}，异常共约 ${lasted(at - entry.since)}`, 'recovery')) return;
-        if (entry?.sentAt === null && entry.owed && !queued(entry, `【${title}（已恢复）】${subject}：${entry.problem}，共约 ${lasted(at - entry.since)}，告警当时未能入队，现已恢复`, 'late-recovery')) return;
+        if (entry?.sentAt != null) {
+          const recoveryText = entry.eventId
+            ? `【${entry.title}恢复】${entry.subject}${recoveryDetail ? `：${recoveryDetail}` : ''}（原事件ID：${entry.eventId}，异常共约 ${lasted(Math.max(0, at - entry.since))}）`
+            : `【${title}恢复】${subject}，异常共约 ${lasted(at - entry.since)}`;
+          const dedupKey = entry.eventId ? `backup-recovery:${entry.eventId}:${recoveryKey ?? 'ok'}` : undefined;
+          if (!queued(entry, recoveryText, 'recovery', dedupKey)) return;
+        } else if (entry?.sentAt === null && entry.owed) {
+          const lateText = entry.eventId
+            ? `【${entry.title}（已恢复）】${entry.subject}：${entry.problem}${recoveryDetail ? `；${recoveryDetail}` : ''}（原事件ID：${entry.eventId}，共约 ${lasted(Math.max(0, at - entry.since))}，告警当时未能入队，现已恢复）`
+            : `【${title}（已恢复）】${subject}：${entry.problem}，共约 ${lasted(at - entry.since)}，告警当时未能入队，现已恢复`;
+          const dedupKey = entry.eventId ? `backup-late-recovery:${entry.eventId}:${recoveryKey ?? 'ok'}` : undefined;
+          if (!queued(entry, lateText, 'late-recovery', dedupKey)) return;
+        }
         if (entry) record(target => target.closed(key, at, 'handoff'));
         open.delete(key);
         return;
       }
-      const current = entry ?? { key, title, subject, problem, since: at, alerted: false, sentAt: null, owed: false, failing: false };
+      // If a keyed episode changes its stable eventId (e.g. recovered and failed again between ticks), start a fresh episode.
+      if (entry && eventId && entry.eventId && entry.eventId !== eventId) {
+        record(target => target.closed(key, at, 'handoff'));
+        open.delete(key);
+        entry = undefined;
+      }
+      const current = entry ?? { key, title, subject, problem, since: at, alerted: false, sentAt: null, owed: false, failing: false, ...(eventId ? { eventId } : {}) };
+      current.title = title;
+      current.subject = subject;
       current.problem = problem;
+      if (eventId) current.eventId = eventId;
       open.set(key, current);
       if (!starting || at - startedAt >= Math.min(STARTUP_GRACE_MS, afterMs)) record(target => target.problem(key, title, subject, problem, current.since, at));
       if (current.sentAt === null) {
         if (at - current.since < afterMs) return;
-        if (!queued(current, `【${title}】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`, 'alert')) { current.owed = true; return; }
+        const duration = at - current.since;
+        const alertText = current.eventId
+          ? `【${title}】${subject}：${problem}${duration > 0 ? `，已持续约 ${lasted(duration)}` : ''}（事件ID：${current.eventId}）`
+          : `【${title}】${subject}：${problem}，已持续约 ${lasted(duration)}`;
+        const dedupKey = current.eventId ? `backup-alert:${current.eventId}` : undefined;
+        if (!queued(current, alertText, 'alert', dedupKey)) { current.owed = true; return; }
         current.sentAt = at; current.alerted = true; current.owed = false;
       } else if (repeatMs !== null && at - current.sentAt >= repeatMs) {
-        if (queued(current, `【${title}仍未恢复】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`, 'repeat')) current.sentAt = at;
+        const repeatText = current.eventId
+          ? `【${title}仍未恢复】${subject}：${problem}，已持续约 ${lasted(at - current.since)}（事件ID：${current.eventId}）`
+          : `【${title}仍未恢复】${subject}：${problem}，已持续约 ${lasted(at - current.since)}`;
+        if (queued(current, repeatText, 'repeat')) current.sentAt = at;
       }
     },
     /** Drops the problems under a key prefix without a recovery post: what they watched was switched off. */
@@ -129,6 +204,10 @@ export interface HealthWatchOptions {
   perpetual?: () => PerpetualStatusView | null;
   /** Queues a message durably and returns its outbox id (null: only logged); throws when it could not (health-watch then tries again on a later tick). */
   notify: (text: string) => number | null | void;
+  /** Optional persistent deduplicating notifier keyed by stable incident ID (e.g. backup status alerts across restarts). */
+  notifyKeyed?: KeyedNotifier;
+  /** Optional read-only disaster-recovery backup status monitor (docs/backup.md #258). Defaults to auto-discovery in installed releases. */
+  backup?: BackupHealthOptions | false;
   /** Keeps the incidents across restarts for the page's timeline (dependency-history.ts); absent: memory only, as before. */
   history?: IncidentRecorder;
   now?: () => number;
@@ -148,8 +227,17 @@ async function probeControlPort(port: number, id: string): Promise<void> {
   await response.body?.cancel();
 }
 
-export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, perpetual, notify, history, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
-  const incidents = createIncidents({ notify, now, log, ...(history ? { recorder: history } : {}) });
+export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort, perpetual, notify, notifyKeyed, backup, history, now = Date.now, log = line => process.stderr.write(`${line}\n`), probeMarket = marketHealth, probeDex = socket => dexStatus(socket), probeControl = probeControlPort }: HealthWatchOptions) {
+  const incidents = createIncidents({ notify, ...(notifyKeyed ? { notifyKeyed } : {}), now, log, ...(history ? { recorder: history } : {}) });
+  const initBackupMonitor = (cfg: BackupHealthOptions | false | undefined): BackupHealthMonitor | null => {
+    if (cfg === false) return null;
+    if (cfg !== undefined) return createBackupHealthMonitor({ ...cfg, now });
+    const discovered = defaultBackupStatusFile();
+    if (!discovered) return null;
+    return createBackupHealthMonitor({ statusFile: discovered.path, requireRootOwner: discovered.requireRootOwner, now });
+  };
+  let backupMonitor: BackupHealthMonitor | null = initBackupMonitor(backup);
+  let backupView: BackupHealthView | null = null;
   /** A market restart seen but not yet queued (retried on the next tick). */
   let restartPending: boolean | 'failing' = false;
   const blank = (): ProcessHealth => ({ ok: null, checkedAt: null, lastOkAt: null, error: null, restarts: 0 });
@@ -259,15 +347,46 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
     }
   }
 
+  async function checkBackup(): Promise<void> {
+    if (!backupMonitor) return;
+    const { view, reports } = await backupMonitor.check();
+    backupView = view;
+    if (view.state === 'disabled') {
+      incidents.forget('backup:');
+      return;
+    }
+    for (const report of reports) {
+      if (report.forget) {
+        incidents.forget(report.key);
+        continue;
+      }
+      incidents.observe(report.key, report.title, report.subject, report.problem, {
+        afterMs: 0,
+        repeatMs: null,
+        ...(report.eventId ? { eventId: report.eventId } : {}),
+        ...(report.recoveryKey ? { recoveryKey: report.recoveryKey } : {}),
+        ...(report.recoveryDetail ? { recoveryDetail: report.recoveryDetail } : {}),
+      });
+    }
+  }
+
   return {
     async tick(): Promise<void> {
-      await Promise.all([checkMarket(), checkDex(), checkControl()]);
+      await Promise.all([checkMarket(), checkDex(), checkControl(), checkBackup()]);
       checkFeeds();
       incidents.flush();
     },
+    configureBackup(config: { backup?: BackupHealthOptions | false; notifyKeyed?: KeyedNotifier }): void {
+      if (config.notifyKeyed !== undefined) incidents.setKeyedNotifier(config.notifyKeyed);
+      if (config.backup !== undefined) {
+        backupMonitor = initBackupMonitor(config.backup);
+        backupView = null;
+        if (!backupMonitor) incidents.forget('backup:');
+      }
+    },
     observeControl,
     counters: () => ({ market: market?.ok ? marketRuntime : null, dex: dex?.ok ? dexRuntime : null, control: controlRuntime }),
-    view: () => ({ market, ...(dex ? { dex } : {}), control, incidents: incidents.view() }),
+    view: () => ({ market, ...(dex ? { dex } : {}), control, ...(backupView ? { backup: backupView } : {}), incidents: incidents.view() }),
     /** What the service is connected to, one line each, for the page's top bar; parts that are not set up are left out. */
     connections(heartbeat: WatchStatus | null): ConnectionView[] {
       const list: ConnectionView[] = [];
@@ -297,6 +416,14 @@ export function createHealthWatch({ marketSocketPath, dexSocketPath, controlPort
         const at = now(), late = heartbeat.lastOkAt === null || at - heartbeat.lastOkAt > HEARTBEAT_LATE_MS;
         list.push({ id: 'heartbeat', label: '副服务器心跳', state: heartbeat.failures === 0 && !late ? 'ok' : heartbeat.lastOkAt === null && heartbeat.failures === 0 ? 'unknown' : late ? 'down' : 'warn',
           detail: heartbeat.failures ? `连续 ${heartbeat.failures} 次推送失败：${clip(heartbeat.lastError ?? '未知原因', 100)}` : heartbeat.lastOkAt === null ? '尚未推送' : `上次送达在 ${lasted(Math.max(0, at - heartbeat.lastOkAt))}前` });
+      }
+      if (backupView && backupView.state !== 'disabled') {
+        list.push({
+          id: 'backup',
+          label: '灾备备份',
+          state: backupView.state === 'error' ? 'down' : backupView.state,
+          detail: clip(backupView.summary, 200),
+        });
       }
       return list;
     },

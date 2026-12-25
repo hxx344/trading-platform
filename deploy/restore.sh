@@ -46,6 +46,8 @@ DEX_STATE=${TP_DEX_STATE:-/var/lib/trading-platform-dex}
 MARKET_STATE=${TP_MARKET_STATE:-/var/lib/trading-platform-market}
 IMPORT_DIR=${TP_IMPORT_DIR:-/var/lib/trading-platform-import}
 UPDATE_DIR=${TP_UPDATE_DIR:-/var/lib/trading-platform-update}
+BACKUP_STATUS_DIR=${TP_BACKUP_STATUS_DIR:-}
+BACKUP_STATUS_FILE=${TP_BACKUP_STATUS_FILE:-}
 TEST_MODE=${TP_TEST_MODE:-0}
 
 MODE=''
@@ -55,9 +57,437 @@ DRILL_DIR=''
 PRE_RESTORE_DIR=''
 CONFIRM_RESTORE=0
 STOP_SERVICES=0
+DRILL_STATUS_ARMED=0
+DRILL_STATUS_RECORDED=0
+DRILL_FAIL_REASON='drill_failed'
+DRILL_BACKUP_ID=''
+DRILL_VERSION=''
 
 log() { printf '[tp-restore] %s\n' "$*" 2>/dev/null || true; }
-fail() { printf '[tp-restore] 恢复/演练失败：%s\n' "$*" >&2; exit 1; }
+drill_status_path_safe() {
+  local target_file=$1 target_dir dir_real app_real protected protected_real
+  [[ "$target_file" == /* && "$target_file" != / && "$target_file" != *//* && "$target_file/" != */./* && "$target_file/" != */../* ]] || return 1
+  target_dir=$(dirname -- "$target_file")
+  [[ "$target_dir" == /* && "$target_dir" != / && ! -L "$target_dir" ]] || return 1
+  dir_real=$(realpath -m -- "$target_dir") || return 1
+  app_real=$(realpath -m -- "$APP_DIR") || return 1
+  [[ "$dir_real" != / && "$dir_real" != "$app_real" ]] || return 1
+  for protected in "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$CONF_DIR" "$DEX_CONF_DIR" /etc/systemd/system; do
+    [[ -n "$protected" && "$protected" == /* ]] || continue
+    protected_real=$(realpath -m -- "$protected") || return 1
+    if [[ "$dir_real" == "$protected_real" || "$dir_real" == "$protected_real/"* || "$protected_real" == "$dir_real/"* ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+record_drill_status() {
+  local ok_raw=$1 exit_code=$2 reason_code=$3 bid=$4 ver=$5 sqlite_cnt=${6:-}
+  [[ "$MODE" == dry-run || "$MODE" == drill ]] || return 0
+  [[ -n "${PYTHON_BIN:-}" && -n "${BACKUP_STATUS_FILE:-}" ]] || return 0
+  if ! drill_status_path_safe "$BACKUP_STATUS_FILE"; then
+    printf '[tp-restore] 警告：脱敏状态路径未通过安全边界校验，已跳过写入（不影响演练结果与退出码）\n' >&2 || true
+    return 0
+  fi
+  local extra="{\"mode\":\"$MODE\""
+  if [[ "$sqlite_cnt" =~ ^[0-9]+$ ]]; then
+    extra+=",\"sqliteCount\":$sqlite_cnt"
+  fi
+  extra+='}'
+  if ! (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B - "$BACKUP_STATUS_FILE" "$ok_raw" "$exit_code" "$ver" "$bid" "$reason_code" "$TEST_MODE" "$extra" <<'TP_RESTORE_STATUS_PY'
+import datetime
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+BACKUP_ID_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_STATUS_BYTES = 16 * 1024
+ALLOWED_LOCAL_REASONS = frozenset({
+    "config_invalid", "scan_failed", "snapshot_failed", "empty_backup",
+    "pack_failed", "publish_failed", "rotate_failed", "stamp_taken", "local_backup_failed",
+})
+ALLOWED_REMOTE_REASONS = frozenset({
+    "remote_disabled", "remote_config_invalid", "remote_tool_missing", "remote_sync_failed",
+})
+ALLOWED_DRILL_REASONS = frozenset({
+    "verify_failed", "drill_target_invalid", "drill_materialize_failed", "drill_failed",
+})
+
+
+def is_posix():
+    return os.name == "posix"
+
+
+def is_link(st):
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0
+
+
+def clean_iso(val):
+    return val if isinstance(val, str) and ISO_UTC_RE.match(val) else None
+
+
+def clean_backup_id(val):
+    return val if isinstance(val, str) and BACKUP_ID_RE.match(val) else None
+
+
+def clean_version(val):
+    if not isinstance(val, str):
+        return None
+    parts = val.strip().split()
+    if not parts:
+        return None
+    tok = parts[0]
+    return tok if VERSION_RE.match(tok) else "unknown"
+
+
+def clean_nonneg_int(val):
+    return val if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 100000 else None
+
+
+def clean_exit_code(val):
+    if val is None or val == "":
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= 255 else None
+
+
+def open_status_dir(status_dir, test_mode):
+    if not os.path.isabs(status_dir):
+        raise RuntimeError("状态目录须为绝对路径")
+    if not os.path.exists(status_dir) and not os.path.islink(status_dir):
+        parent = os.path.dirname(status_dir)
+        st_parent = os.lstat(parent)
+        if is_link(st_parent) or not stat.S_ISDIR(st_parent.st_mode):
+            raise RuntimeError("状态父目录无效")
+        if is_posix() and test_mode != "1":
+            if st_parent.st_uid != 0 or (stat.S_IMODE(st_parent.st_mode) & 0o022) != 0:
+                raise RuntimeError("状态父目录须由 root 所有且组和其他人不可写")
+        os.mkdir(status_dir, 0o755)
+        if is_posix():
+            os.chmod(status_dir, 0o755)
+
+    st_before = os.lstat(status_dir)
+    if is_link(st_before) or not stat.S_ISDIR(st_before.st_mode):
+        raise RuntimeError("状态目录不能是符号链接且须为普通目录")
+    if is_posix():
+        expected_uid = os.geteuid()
+        if st_before.st_uid != expected_uid or (stat.S_IMODE(st_before.st_mode) & 0o022) != 0:
+            raise RuntimeError("状态目录属主或权限不安全")
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        dir_fd = os.open(status_dir, flags)
+        try:
+            st_after = os.fstat(dir_fd)
+            if (
+                not stat.S_ISDIR(st_after.st_mode)
+                or st_after.st_dev != st_before.st_dev
+                or st_after.st_ino != st_before.st_ino
+                or st_after.st_uid != expected_uid
+                or (stat.S_IMODE(st_after.st_mode) & 0o022) != 0
+            ):
+                raise RuntimeError("状态目录在打开期间发生变化")
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+    return None
+
+
+def _lstat_at(dir_path, name, dir_fd):
+    return os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(os.path.join(dir_path, name))
+
+
+def _open_at(dir_path, name, flags, mode, dir_fd):
+    return os.open(name, flags, mode, dir_fd=dir_fd) if dir_fd is not None else os.open(os.path.join(dir_path, name), flags, mode)
+
+
+def _unlink_at(dir_path, name, dir_fd):
+    if dir_fd is not None:
+        os.unlink(name, dir_fd=dir_fd)
+    else:
+        os.unlink(os.path.join(dir_path, name))
+
+
+def _replace_at(dir_path, src_name, dst_name, dir_fd):
+    if dir_fd is not None:
+        os.replace(src_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    else:
+        os.replace(os.path.join(dir_path, src_name), os.path.join(dir_path, dst_name))
+
+
+def acquire_status_lock(status_dir, dir_fd):
+    if not is_posix() or fcntl is None:
+        return None
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = _open_at(status_dir, ".status.lock", flags, 0o600, dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            raise RuntimeError("状态锁文件异常")
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("获取状态锁超时")
+                time.sleep(0.05)
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_existing_status(status_dir, name, dir_fd):
+    try:
+        st_before = _lstat_at(status_dir, name, dir_fd)
+    except FileNotFoundError:
+        return {}
+    if is_link(st_before) or not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError("已有状态文件为符号链接或非普通文件")
+    if is_posix() and (st_before.st_nlink != 1 or st_before.st_uid != os.geteuid()):
+        raise RuntimeError("已有状态文件属主或链接数异常")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = _open_at(status_dir, name, flags, 0, dir_fd)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode) or st_after.st_size > MAX_STATUS_BYTES:
+            raise RuntimeError("已有状态文件异常或超限")
+        if is_posix() and (
+            st_after.st_dev != st_before.st_dev
+            or st_after.st_ino != st_before.st_ino
+            or st_after.st_nlink != 1
+            or st_after.st_uid != os.geteuid()
+        ):
+            raise RuntimeError("已有状态文件在读取期间发生变化")
+        raw = os.read(fd, MAX_STATUS_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STATUS_BYTES or b"\x00" in raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) and parsed.get("schemaVersion") == 1 else {}
+
+
+def sanitize_section(name, sec):
+    if not isinstance(sec, dict):
+        return None
+    if name == "local":
+        ok = sec.get("ok")
+        if not isinstance(ok, bool):
+            return None
+        reason = sec.get("reason")
+        return {
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "firstSuccessAt": clean_iso(sec.get("firstSuccessAt")) or clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok,
+            "exitCode": clean_exit_code(sec.get("exitCode")),
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "entryCount": clean_nonneg_int(sec.get("entryCount")),
+            "reason": None if ok else (reason if isinstance(reason, str) and reason in ALLOWED_LOCAL_REASONS else "local_backup_failed"),
+        }
+    if name == "remote":
+        enabled = sec.get("enabled")
+        mode = sec.get("mode")
+        if not isinstance(enabled, bool) or mode not in ("off", "rclone", "rsync"):
+            return None
+        ok = sec.get("ok") if isinstance(sec.get("ok"), bool) else None
+        reason = sec.get("reason")
+        return {
+            "enabled": enabled,
+            "mode": mode,
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok if enabled else None,
+            "exitCode": clean_exit_code(sec.get("exitCode")) if enabled else None,
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "reason": None if (not enabled or ok is True) else (reason if ok is False and isinstance(reason, str) and reason in ALLOWED_REMOTE_REASONS else ("remote_sync_failed" if ok is False else None)),
+        }
+    if name == "drill":
+        ok = sec.get("ok")
+        mode = sec.get("mode")
+        if not isinstance(ok, bool) or mode not in ("dry-run", "drill"):
+            return None
+        reason = sec.get("reason")
+        return {
+            "mode": mode,
+            "lastAttemptAt": clean_iso(sec.get("lastAttemptAt")),
+            "lastSuccessAt": clean_iso(sec.get("lastSuccessAt")),
+            "ok": ok,
+            "exitCode": clean_exit_code(sec.get("exitCode")),
+            "version": clean_version(sec.get("version")),
+            "backupId": clean_backup_id(sec.get("backupId")),
+            "lastSuccessBackupId": clean_backup_id(sec.get("lastSuccessBackupId")),
+            "sqliteCount": clean_nonneg_int(sec.get("sqliteCount")),
+            "reason": None if ok else (reason if isinstance(reason, str) and reason in ALLOWED_DRILL_REASONS else "drill_failed"),
+        }
+    return None
+
+
+def main():
+    status_file, ok_raw, exit_code_raw, ver_raw, bid_raw, reason_raw, test_mode, extra_raw = sys.argv[1:9]
+    status_dir = os.path.dirname(status_file)
+    status_name = os.path.basename(status_file)
+    if not SAFE_NAME_RE.match(status_name):
+        raise RuntimeError("状态文件名无效")
+    extra = json.loads(extra_raw) if extra_raw else {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    now_iso = clean_iso(extra.get("nowIso")) or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ok = ok_raw == "1"
+    exit_code = clean_exit_code(exit_code_raw)
+    version = clean_version(ver_raw)
+    backup_id = clean_backup_id(bid_raw)
+    mode = extra.get("mode") if extra.get("mode") in ("dry-run", "drill") else "dry-run"
+    reason = None if ok else (reason_raw if reason_raw in ALLOWED_DRILL_REASONS else "drill_failed")
+
+    dir_fd = open_status_dir(status_dir, test_mode)
+    lock_fd = None
+    tmp_name = f".status.{secrets.token_hex(6)}.tmp"
+    created_tmp = False
+    try:
+        lock_fd = acquire_status_lock(status_dir, dir_fd)
+        raw_existing = read_existing_status(status_dir, status_name, dir_fd)
+        state = {
+            "schemaVersion": 1,
+            "updatedAt": now_iso,
+            "local": sanitize_section("local", raw_existing.get("local")),
+            "remote": sanitize_section("remote", raw_existing.get("remote")),
+            "drill": sanitize_section("drill", raw_existing.get("drill")),
+        }
+        prev = state["drill"] or {}
+        prev_success_at = clean_iso(prev.get("lastSuccessAt"))
+        prev_success_bid = clean_backup_id(prev.get("lastSuccessBackupId"))
+        if ok:
+            state["drill"] = {
+                "mode": mode,
+                "lastAttemptAt": now_iso,
+                "lastSuccessAt": now_iso,
+                "ok": True,
+                "exitCode": 0,
+                "version": version,
+                "backupId": backup_id,
+                "lastSuccessBackupId": backup_id or prev_success_bid,
+                "sqliteCount": clean_nonneg_int(extra.get("sqliteCount")),
+                "reason": None,
+            }
+        else:
+            state["drill"] = {
+                "mode": mode,
+                "lastAttemptAt": now_iso,
+                "lastSuccessAt": prev_success_at,
+                "ok": False,
+                "exitCode": exit_code if exit_code is not None else 1,
+                "version": version,
+                "backupId": backup_id,
+                "lastSuccessBackupId": prev_success_bid,
+                "sqliteCount": None,
+                "reason": reason,
+            }
+
+        payload = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(payload) > MAX_STATUS_BYTES:
+            raise RuntimeError("状态文件大小超限")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = _open_at(status_dir, tmp_name, flags, 0o644, dir_fd)
+        created_tmp = True
+        try:
+            if is_posix():
+                os.fchmod(fd, 0o644)
+            view = memoryview(payload)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            st_dst = _lstat_at(status_dir, status_name, dir_fd)
+            if is_link(st_dst) or not stat.S_ISREG(st_dst.st_mode):
+                raise RuntimeError("目标状态文件为符号链接或非普通文件")
+        except FileNotFoundError:
+            pass
+
+        _replace_at(status_dir, tmp_name, status_name, dir_fd)
+        created_tmp = False
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    except Exception:
+        if created_tmp:
+            try:
+                _unlink_at(status_dir, tmp_name, dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(f"[tp-restore-status] {exc}\n")
+        sys.exit(1)
+TP_RESTORE_STATUS_PY
+  ); then
+    printf '[tp-restore] 警告：更新演练脱敏状态文件失败（不影响演练结果与退出码）\n' >&2 || true
+  fi
+  return 0
+}
+fail() {
+  local msg=$*
+  if ((DRILL_STATUS_ARMED && !DRILL_STATUS_RECORDED)); then
+    DRILL_STATUS_RECORDED=1
+    record_drill_status 0 1 "${DRILL_FAIL_REASON:-drill_failed}" "$DRILL_BACKUP_ID" "$DRILL_VERSION" "" || true
+  fi
+  printf '[tp-restore] 恢复/演练失败：%s\n' "$msg" >&2
+  exit 1
+}
 usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 print_guide() {
@@ -117,6 +547,8 @@ while (($#)); do
     --dex-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DEX_STATE=$2; shift 2 ;;
     --market-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; MARKET_STATE=$2; shift 2 ;;
     --app-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; APP_DIR=$2; shift 2 ;;
+    --status-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_DIR=$2; shift 2 ;;
+    --status-file) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_FILE=$2; shift 2 ;;
     --test-mode) TEST_MODE=1; shift ;;
     -h|--help) usage 0 ;;
     -*) printf '未知参数：%s\n' "$1" >&2; usage 2 ;;
@@ -159,6 +591,19 @@ done
 PYTHON_BIN=$(command -v python3)
 CLEAN_PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
+if [[ -z "$BACKUP_STATUS_FILE" ]]; then
+  if [[ -z "$BACKUP_STATUS_DIR" ]]; then BACKUP_STATUS_DIR="$APP_DIR/backup-status"; fi
+  BACKUP_STATUS_FILE="$BACKUP_STATUS_DIR/status.json"
+fi
+if [[ "$MODE" == dry-run || "$MODE" == drill ]]; then
+  DRILL_STATUS_ARMED=1
+  DRILL_FAIL_REASON='verify_failed'
+  archive_base=$(basename -- "$ARCHIVE")
+  if [[ "$archive_base" =~ ^(tp-backup-[0-9]{8}T[0-9]{6}Z)\.tar\.gz$ ]]; then
+    DRILL_BACKUP_ID=${BASH_REMATCH[1]}
+  fi
+fi
+
 if [[ -z "$SHA_FILE" ]]; then
   SHA_FILE="$ARCHIVE.sha256"
 fi
@@ -166,7 +611,12 @@ fi
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/tp-restore-work.XXXXXXXX") || fail '无法创建私有临时目录'
 chmod 700 "$work_dir" || fail '无法设置临时目录权限'
 cleanup() {
+  local rc=$?
   trap '' INT TERM HUP
+  if ((DRILL_STATUS_ARMED && !DRILL_STATUS_RECORDED && rc != 0 && rc != 130)); then
+    DRILL_STATUS_RECORDED=1
+    record_drill_status 0 "$rc" "${DRILL_FAIL_REASON:-drill_failed}" "$DRILL_BACKUP_ID" "$DRILL_VERSION" "" || true
+  fi
   rm -rf -- "$work_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -1118,20 +1568,27 @@ check_no_overlap_with_prod() {
 
 # Step 1 (all modes): verify outer SHA-256, safe tar structure, inner SHA256SUMS, manifest, and SQLite integrity
 extract_dir="$work_dir/verified"
+DRILL_FAIL_REASON='verify_failed'
 verify_json=$(run_py verify-and-extract "$ARCHIVE" "$SHA_FILE" "$extract_dir") || fail '归档校验或 SQLite 完整性检查未通过'
 verify_json_file="$work_dir/verify.json"
 install -m 600 /dev/null "$verify_json_file"
 printf '%s\n' "$verify_json" >"$verify_json_file"
 
-IFS=$'\t' read -r backup_id entry_count sqlite_count bundle_dir < <("$PYTHON_BIN" -I -B - "$verify_json_file" <<'PY'
+IFS=$'\t' read -r backup_id entry_count sqlite_count bundle_dir platform_version < <("$PYTHON_BIN" -I -B - "$verify_json_file" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     d = json.load(fh)
-print(f"{d['backupId']}\t{d['entryCount']}\t{len(d['sqliteChecks'])}\t{d['bundleDir']}")
+ver = str(d.get("platformVersion", "unknown")).strip().split()
+ver_tok = ver[0] if ver else "unknown"
+print(f"{d['backupId']}\t{d['entryCount']}\t{len(d['sqliteChecks'])}\t{d['bundleDir']}\t{ver_tok}")
 PY
 )
+DRILL_BACKUP_ID=$backup_id
+DRILL_VERSION=$platform_version
 
 if [[ "$MODE" == dry-run ]]; then
+  DRILL_STATUS_RECORDED=1
+  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count"
   log "校验通过（dry-run，未触碰任何生产目录）：$backup_id（共 $entry_count 项，已通过 $sqlite_count 个 SQLite 完整性校验）"
   printf '%s\n' "$verify_json"
   print_guide
@@ -1139,9 +1596,13 @@ if [[ "$MODE" == dry-run ]]; then
 fi
 
 if [[ "$MODE" == drill ]]; then
+  DRILL_FAIL_REASON='drill_target_invalid'
   check_no_overlap_with_prod "$DRILL_DIR" '隔离演练目录'
+  DRILL_FAIL_REASON='drill_materialize_failed'
   drill_json=$(run_py materialize-drill "$bundle_dir" "$DRILL_DIR") || fail "隔离恢复演练落盘失败：$DRILL_DIR"
   sync "$DRILL_DIR" || true
+  DRILL_STATUS_RECORDED=1
+  record_drill_status 1 0 '' "$backup_id" "$platform_version" "$sqlite_count"
   log "隔离恢复演练通过（未触碰任何生产目录）：$DRILL_DIR（报告：$DRILL_DIR/drill-report.json）"
   printf '%s\n' "$drill_json"
   exit 0

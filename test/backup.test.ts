@@ -161,10 +161,11 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
     'ProtectProc=invisible',
     'CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH',
     'ConditionPathExists=@APP_DIR@/current/deploy/backup.sh',
-    'ReadWritePaths=@BACKUP_DIR@',
+    'ReadWritePaths=@BACKUP_DIR@ -@APP_DIR@/backup-status',
   ]) {
     assert.ok(svc.includes(directive), `trading-platform-backup.service 缺少加固项：${directive}`);
   }
+  assert.match(svc, /^RestrictAddressFamilies=AF_UNIX$/m);
   assert.match(timer, /OnCalendar=\*-\*-\* \d{2}:\d{2}:\d{2}/);
   assert.match(timer, /RandomizedDelaySec=/);
   assert.match(timer, /Persistent=true/);
@@ -191,6 +192,10 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
     '--backup-dir',
     '--backup-keep',
     'reconcile_backup',
+    'ensure_backup_status_dir',
+    'write_backup_schedule_state',
+    'backup-status',
+    'schedule.json',
     '@BACKUP_DIR@',
     '@BACKUP_CONF_DIR@',
     '# Managed by trading-platform: automated backup v1',
@@ -198,9 +203,25 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
     assert.ok(installSh.includes(token), `deploy/install.sh 缺少 ${token}`);
   }
 
-  // R3 documentation completeness & rollback baseline v0.306.0
+  // #258 status handoff tokens in backup.sh / restore.sh / docs/backup.md
+  assert.match(backupSh, /TP_STATUS_PY/);
+  assert.match(backupSh, /--status-dir/);
+  assert.match(backupSh, /--status-file/);
+  assert.match(backupSh, /status_path_safe/);
+  assert.match(backupSh, /record_local_status/);
+  assert.match(backupSh, /record_remote_status/);
+  assert.match(restoreSh, /TP_RESTORE_STATUS_PY/);
+  assert.match(restoreSh, /--status-dir/);
+  assert.match(restoreSh, /--status-file/);
+  assert.match(restoreSh, /drill_status_path_safe/);
+  assert.match(restoreSh, /record_drill_status/);
+
+  // R3 documentation completeness & rollback baselines v0.306.0 / v0.381.0
   assert.match(doc, /R3/);
   assert.match(doc, /v0\.306\.0/);
+  assert.match(doc, /v0\.381\.0/);
+  assert.match(doc, /#258/);
+  assert.match(doc, /backup-status\/status\.json/);
   assert.match(doc, /用户可见行为/);
   assert.match(doc, /影响面/);
   assert.match(doc, /失败表现与回滚/);
@@ -980,20 +1001,22 @@ test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定�
       'DATA_DIR=/var/lib/tp-test-data IMPORT_DIR=/var/lib/tp-test-import UPDATE_DIR=/var/lib/tp-test-update',
       `BACKUP_DIR=${defaultBkPosix} BACKUP_CONF_DIR=${defaultConfPosix}`,
       extraVars,
-      'changes=() skipped=() keep_called=0',
+      'changes=() skipped=() keep_called=0 status_dir_called=0 schedule_state=""',
       'log() { :; }',
       'is_unit_masked() { return 1; }',
       'mode_denies_other_writers() { return 0; }',
       'owned_backup_unit() { [[ -f "$1" ]] && grep -Fxq "# Managed by trading-platform: automated backup v1" "$1"; }',
       'validate_backup_paths() { return 0; }',
       'ensure_private_backup_dir() { return 0; }',
+      'ensure_backup_status_dir() { status_dir_called=$((status_dir_called + 1)); }',
+      'write_backup_schedule_state() { schedule_state=$1; }',
       'update_backup_keep_conf() { keep_called=1; }',
       'put_file() { cp "$1" "$2"; }',
       'render_to() { sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@CONF_DIR@|$CONF_DIR|g" -e "s|@DEX_CONF_DIR@|$DEX_CONF_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" -e "s|@IMPORT_DIR@|$IMPORT_DIR|g" -e "s|@UPDATE_DIR@|$UPDATE_DIR|g" -e "s|@BACKUP_DIR@|$BACKUP_DIR|g" -e "s|@BACKUP_CONF_DIR@|$BACKUP_CONF_DIR|g" "$1" >"$2"; }',
       pathFn,
       recFn,
       `reconcile_backup ${JSON.stringify(shellPath(prevTarget))} ${mode}`,
-      'printf "%s|%s|%s|%s\\n" "$BACKUP_DIR" "$BACKUP_CONF_DIR" "$keep_called" "$(test -f "$UNIT_DIR/trading-platform-backup.timer" && echo kept || echo gone)"',
+      'printf "%s|%s|%s|%s|%s|%s\\n" "$BACKUP_DIR" "$BACKUP_CONF_DIR" "$keep_called" "$status_dir_called" "$schedule_state" "$(test -f "$UNIT_DIR/trading-platform-backup.timer" && echo kept || echo gone)"',
     ].join('\n') + '\n';
     return spawnSync(bash, ['--noprofile', '--norc', '-s'], {
       input: script,
@@ -1008,7 +1031,7 @@ test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定�
     'enable_backup=0 disable_backup=1 backup_keep_arg=99 backup_dir_explicit=1 backup_conf_explicit=1',
   );
   assert.equal(rb.status, 0, rb.stderr);
-  assert.equal(rb.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|kept`);
+  assert.equal(rb.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|1|1|kept`);
 
   // Routine upgrade without explicit backup overrides also preserves custom BACKUP_DIR and BACKUP_CONF_DIR
   const upg = runReconcile(
@@ -1016,7 +1039,15 @@ test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定�
     'enable_backup=0 disable_backup=0 backup_keep_arg="" backup_dir_explicit=0 backup_conf_explicit=0',
   );
   assert.equal(upg.status, 0, upg.stderr);
-  assert.equal(upg.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|kept`);
+  assert.equal(upg.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|1|1|kept`);
+
+  // Explicit --disable-backup writes schedule_state=0 and removes managed units
+  const dis = runReconcile(
+    'apply',
+    'enable_backup=0 disable_backup=1 backup_keep_arg="" backup_dir_explicit=0 backup_conf_explicit=0',
+  );
+  assert.equal(dis.status, 0, dis.stderr);
+  assert.equal(dis.stdout.trim(), `${defaultBkPosix}|${defaultConfPosix}|0|0|0|gone`);
 });
 
 test('P1-B3: backup.sh / restore.sh 按白名单安全闭环备份、校验、演练、现场快照与恢复 DATA_DIR/perpetual/opportunity-alerts.json', async t => {
@@ -1153,5 +1184,173 @@ test('P1-B4 & P2-9/10/11: 部署脚本回滚保留备份、路径字符集/符�
   for (const rel of ['deploy/install-mev-worker.sh', 'deploy/install-watch.sh', 'deploy/install.sh', 'deploy/backup.sh', 'deploy/restore.sh']) {
     const res: SpawnSyncReturns<string> = spawnSync(bash, ['-n', join(ROOT, rel)], { encoding: 'utf8' });
     assert.equal(res.status, 0, `${rel} bash -n 失败：${res.stderr}`);
+  }
+});
+
+test('#258 脱敏状态原子写入契约（TP_STATUS_PY / TP_RESTORE_STATUS_PY）：失败不刷 lastSuccessAt、三阶段隔离、零敏感泄露与符号链接拒绝', t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const statusPy = join(root, 'backup_status.py');
+  const restoreStatusPy = join(root, 'restore_status.py');
+  writeFileSync(statusPy, extractHeredoc(readUnix('deploy/backup.sh'), 'TP_STATUS_PY'), 'utf8');
+  writeFileSync(restoreStatusPy, extractHeredoc(readUnix('deploy/restore.sh'), 'TP_RESTORE_STATUS_PY'), 'utf8');
+
+  const statusDir = join(root, 'backup-status');
+  const statusFile = join(statusDir, 'status.json');
+  const runBackupStatus = (args: string[]) =>
+    spawnSync(py, ['-I', '-B', statusPy, statusFile, ...args], { encoding: 'utf8' });
+  const runRestoreStatus = (args: string[]) =>
+    spawnSync(py, ['-I', '-B', restoreStatusPy, statusFile, ...args], { encoding: 'utf8' });
+
+  // 1. Local success records lastSuccessAt / firstSuccessAt / lastSuccessBackupId and strips commit hash from version
+  let res = runBackupStatus([
+    'local', '1', '0', 'v0.381.0 a683d204', 'tp-backup-20261224T031500Z', '', '1',
+    JSON.stringify({ entryCount: 11, nowIso: '2026-12-24T03:15:10Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  let doc = JSON.parse(readFileSync(statusFile, 'utf8')) as Record<string, any>;
+  assert.equal(doc.schemaVersion, 1);
+  assert.equal(doc.local.ok, true);
+  assert.equal(doc.local.exitCode, 0);
+  assert.equal(doc.local.version, 'v0.381.0');
+  assert.equal(doc.local.backupId, 'tp-backup-20261224T031500Z');
+  assert.equal(doc.local.lastSuccessAt, '2026-12-24T03:15:10Z');
+  assert.equal(doc.local.firstSuccessAt, '2026-12-24T03:15:10Z');
+  assert.equal(doc.local.lastSuccessBackupId, 'tp-backup-20261224T031500Z');
+  assert.equal(doc.local.entryCount, 11);
+  assert.equal(doc.local.reason, null);
+
+  // 2. Remote success updates remote without clobbering local
+  res = runBackupStatus([
+    'remote', '1', '0', 'v0.381.0', 'tp-backup-20261224T031500Z', '', '1',
+    JSON.stringify({ enabled: true, mode: 'rclone', nowIso: '2026-12-24T03:15:25Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  doc = JSON.parse(readFileSync(statusFile, 'utf8')) as Record<string, any>;
+  assert.equal(doc.local.lastSuccessAt, '2026-12-24T03:15:10Z');
+  assert.equal(doc.remote.enabled, true);
+  assert.equal(doc.remote.mode, 'rclone');
+  assert.equal(doc.remote.ok, true);
+  assert.equal(doc.remote.lastSuccessAt, '2026-12-24T03:15:25Z');
+
+  // 3. Local failure MUST NOT refresh lastSuccessAt / firstSuccessAt / lastSuccessBackupId, and preserves remote
+  res = runBackupStatus([
+    'local', '0', '1', 'v0.381.0', 'tp-backup-20261225T031500Z', 'snapshot_failed', '1',
+    JSON.stringify({ nowIso: '2026-12-25T03:15:12Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  doc = JSON.parse(readFileSync(statusFile, 'utf8')) as Record<string, any>;
+  assert.equal(doc.local.ok, false);
+  assert.equal(doc.local.exitCode, 1);
+  assert.equal(doc.local.lastAttemptAt, '2026-12-25T03:15:12Z');
+  assert.equal(doc.local.lastSuccessAt, '2026-12-24T03:15:10Z', '本地失败绝不刷新 lastSuccessAt');
+  assert.equal(doc.local.firstSuccessAt, '2026-12-24T03:15:10Z');
+  assert.equal(doc.local.lastSuccessBackupId, 'tp-backup-20261224T031500Z');
+  assert.equal(doc.local.reason, 'snapshot_failed');
+  assert.equal(doc.remote.ok, true, '本地失败不得覆盖 remote 段落');
+
+  // 4. Local succeeds on Dec 25, then remote fails (exit 3): local stays ok=true, remote keeps prior lastSuccessAt
+  res = runBackupStatus([
+    'local', '1', '0', 'v0.381.0', 'tp-backup-20261225T032000Z', '', '1',
+    JSON.stringify({ entryCount: 12, nowIso: '2026-12-25T03:20:05Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  res = runBackupStatus([
+    'remote', '0', '3', 'v0.381.0', 'tp-backup-20261225T032000Z', 'remote_sync_failed', '1',
+    JSON.stringify({ enabled: true, mode: 'rclone', nowIso: '2026-12-25T03:20:20Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  doc = JSON.parse(readFileSync(statusFile, 'utf8')) as Record<string, any>;
+  assert.equal(doc.local.ok, true);
+  assert.equal(doc.local.backupId, 'tp-backup-20261225T032000Z');
+  assert.equal(doc.local.firstSuccessAt, '2026-12-24T03:15:10Z', '首次成功时点跨多次成功保持不变');
+  assert.equal(doc.remote.ok, false);
+  assert.equal(doc.remote.exitCode, 3);
+  assert.equal(doc.remote.lastAttemptAt, '2026-12-25T03:20:20Z');
+  assert.equal(doc.remote.lastSuccessAt, '2026-12-24T03:15:25Z', '异地失败绝不刷新 remote.lastSuccessAt');
+  assert.equal(doc.remote.lastSuccessBackupId, 'tp-backup-20261224T031500Z');
+  assert.equal(doc.remote.backupId, 'tp-backup-20261225T032000Z');
+  assert.equal(doc.remote.reason, 'remote_sync_failed');
+
+  // 5. Restore drill (--drill) success -> failure preserves drill.lastSuccessAt & keeps local/remote untouched
+  res = runRestoreStatus([
+    '1', '0', 'v0.381.0', 'tp-backup-20261225T032000Z', '', '1',
+    JSON.stringify({ mode: 'drill', sqliteCount: 4, nowIso: '2026-12-25T04:00:00Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  res = runRestoreStatus([
+    '0', '1', 'v0.381.0', 'tp-backup-20261225T032000Z', 'verify_failed', '1',
+    JSON.stringify({ mode: 'dry-run', nowIso: '2026-12-25T05:00:00Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  doc = JSON.parse(readFileSync(statusFile, 'utf8')) as Record<string, any>;
+  assert.equal(doc.local.ok, true);
+  assert.equal(doc.remote.ok, false);
+  assert.equal(doc.drill.mode, 'dry-run');
+  assert.equal(doc.drill.ok, false);
+  assert.equal(doc.drill.exitCode, 1);
+  assert.equal(doc.drill.lastAttemptAt, '2026-12-25T05:00:00Z');
+  assert.equal(doc.drill.lastSuccessAt, '2026-12-25T04:00:00Z', '演练失败绝不刷新 drill.lastSuccessAt');
+  assert.equal(doc.drill.lastSuccessBackupId, 'tp-backup-20261225T032000Z');
+  assert.equal(doc.drill.reason, 'verify_failed');
+
+  // 6. Strict sanitization: paths, remote URLs, buckets, hosts, tokens are NEVER written into status.json
+  res = runBackupStatus([
+    'remote', '0', '3', 'v0.381.0/etc/secrets', '/var/backups/tp-backup-20261225T032000Z.tar.gz',
+    'https://user:supersecret@s3.example.invalid/private-bucket', '1',
+    JSON.stringify({ enabled: true, mode: 'rclone', nowIso: '2026-12-25T06:00:00Z' }),
+  ]);
+  assert.equal(res.status, 0, res.stderr);
+  const rawAfter = readFileSync(statusFile, 'utf8');
+  for (const forbidden of ['/etc/', '/var/backups', 'https://', 'supersecret', 's3.example.invalid', 'private-bucket']) {
+    assert.equal(rawAfter.includes(forbidden), false, `脱敏状态文件不得包含敏感内容：${forbidden}`);
+  }
+  doc = JSON.parse(rawAfter) as Record<string, any>;
+  assert.equal(doc.remote.version, 'unknown');
+  assert.equal(doc.remote.backupId, null);
+  assert.equal(doc.remote.reason, 'remote_sync_failed');
+
+  // 7. L201 symlink rejection: status directory or status file symlink fails closed without modifying target
+  const victim = join(root, 'victim-dir');
+  mkdirSync(victim);
+  const symDir = join(root, 'sym-status-dir');
+  symlinkSync(victim, symDir, process.platform === 'win32' ? 'junction' : 'dir');
+  const symRes = spawnSync(
+    py,
+    ['-I', '-B', statusPy, join(symDir, 'status.json'), 'local', '1', '0', 'v0.381.0', 'tp-backup-20261225T032000Z', '', '1', '{}'],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(symRes.status, 0, '符号链接状态目录必须拒绝写入');
+  assert.equal(existsSync(join(victim, 'status.json')), false, '符号链接目标目录绝不能被写入');
+
+  // 8. Bash safety wrapper: path inside DATA_DIR is rejected with warning and exit 0 (never alters backup exit code)
+  const bash = nativeBash();
+  if (bash) {
+    const backupSrc = readUnix('deploy/backup.sh');
+    const safeStart = backupSrc.indexOf('status_path_safe() {');
+    const safeEnd = backupSrc.indexOf('\nwrite_status_file() {', safeStart);
+    assert.ok(safeStart > 0 && safeEnd > safeStart);
+    const safeFn = backupSrc.slice(safeStart, safeEnd);
+    const checkSafe = (targetFile: string) => {
+      const script = [
+        'set -euo pipefail',
+        'APP_DIR=/opt/trading-platform DATA_DIR=/var/lib/trading-platform DEX_STATE=/var/lib/trading-platform-dex',
+        'MARKET_STATE=/var/lib/trading-platform-market IMPORT_DIR=/var/lib/trading-platform-import UPDATE_DIR=/var/lib/trading-platform-update',
+        'CONF_DIR=/etc/trading-platform DEX_CONF_DIR=/etc/trading-platform-dex BACKUP_DIR=/var/backups/trading-platform',
+        'BACKUP_CONF=/etc/trading-platform-backup/backup.conf',
+        safeFn,
+        `status_path_safe ${JSON.stringify(targetFile)}`,
+      ].join('\n') + '\n';
+      return spawnSync(bash, ['--noprofile', '--norc', '-s'], { input: script, encoding: 'utf8', env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' } });
+    };
+    assert.equal(checkSafe('/opt/trading-platform/backup-status/status.json').status, 0);
+    assert.notEqual(checkSafe('/var/lib/trading-platform/status.json').status, 0, '禁止写入服务可写 DATA_DIR');
+    assert.notEqual(checkSafe('/var/lib/trading-platform/sub/status.json').status, 0, '禁止写入 DATA_DIR 子目录');
+    assert.notEqual(checkSafe('/var/backups/trading-platform/status.json').status, 0, '禁止写入私有 0700 BACKUP_DIR');
+    assert.notEqual(checkSafe('/opt/trading-platform/status.json').status, 0, '禁止直接写入 APP_DIR 根');
   }
 });

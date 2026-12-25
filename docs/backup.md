@@ -1,5 +1,77 @@
 # 自动化灾备备份与恢复演练
 
+## 脱敏状态文件与执行面只读告警通知（R3，#258）
+
+2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.381.0`。
+
+### R3 变更前对齐（四项）
+
+#### 1. 用户可见行为
+
+- **三阶段最小脱敏状态落盘**：
+  - `deploy/backup.sh` 在本地备份完成（成功或失败）及异地同步完成（成功或失败）两阶段，原子更新 root 专属只读交接目录 `@APP_DIR@/backup-status/status.json`（目录 `0755 root:root`，文件 `0644 root:root`）中的 `local` 与 `remote` 段落。
+  - `deploy/restore.sh` 在 `--dry-run` 与 `--drill` 演练模式结束（成功或失败）后，原子更新同一状态文件中的 `drill` 段落（`--apply` 与 `--guide` 不改写演练段落）。
+  - 状态文件仅含最小脱敏元数据：`schemaVersion`、`updatedAt` 及各阶段的 `lastAttemptAt`、`lastSuccessAt`、`firstSuccessAt`（仅 `local`）、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`entryCount` / `sqliteCount`、`mode`、`enabled` 及固定白名单枚举错误码 `reason`。**严禁写入任何目录路径、远端 URL、bucket/主机名、归档内容或凭据**。
+- **执行面只读巡检与飞书告警**：
+  - 交易执行服务（`trading-platform`）通过 `src/service/backup-health.ts` 与 `src/service/health-watch.ts` 以严格只读方式定期解析 `@APP_DIR@/backup-status/status.json` 与 `@APP_DIR@/backup-status/schedule.json`（支持 `TP_BACKUP_STATUS_FILE` 环境变量或 `--backup-status-file` 覆盖便于离线验证），绝不写入任何备份状态文件。
+  - 明确区分「未启用（`disabled`）」「已启用待首次运行（`unknown`）」「正常（`ok`）」「异地或演练告警（`warn`）」「状态缺失/损坏或本地备份失败/超期（`error`）」。未启用备份的环境默认静默，零误报。
+  - 默认超期阈值：本地备份 `36h`（可通过 `TP_BACKUP_LOCAL_STALE_HOURS` 覆盖）、已启用异地同步 `36h`（`TP_BACKUP_REMOTE_STALE_HOURS`）、恢复演练 `35d`（`TP_BACKUP_DRILL_STALE_DAYS`）。
+  - 告警走既有 `createIncidents` + 飞书持久队列（`notify.sqlite`，类别沿用 `health-outage` / `health-recovery`）：
+    - 本地备份失败或超期发一次告警（`【本地备份异常】`），恢复成功后再发一次恢复通知；
+    - 异地同步失败或超期发一次告警（`【异地备份同步异常】`），明确注明本地备份已成功保留及安全归档 ID，不误报为本地备份不存在；
+    - 恢复演练失败或超期发一次告警（`【灾备演练异常】`），提示人工执行 `restore.sh --dry-run` / `--drill`，绝不自动执行恢复；
+    - 已启用备份但状态文件缺失超窗或损坏/权限异常发一次告警（`【备份状态异常】`）。
+    - 每起异常按阶段与最近成功时点生成稳定事件 ID，通过 `notify.sqlite` 的 `once` 表跨进程重启去重，重启不刷屏且恢复后仍正常发出恢复通知。
+
+#### 2. 影响面与待改文件
+
+- **待改 / 新增文件**：
+  - `deploy/backup.sh`：新增 root 专属只读交接目录安全校验与 `update-status` 原子写入逻辑（同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` 临时文件 + `fchmod 0644` + `fsync` + `os.replace` + 目录 `fsync`，配 `.status.lock` 互斥锁），分别在本地备份与异地同步阶段更新 `local`/`remote`，失败绝不刷新 `lastSuccessAt`。
+  - `deploy/restore.sh`：在 `--dry-run` / `--drill` 模式下原子更新 `drill` 段落，同样严守不刷新 `lastSuccessAt` 与不改退出码不变量。
+  - `deploy/trading-platform-backup.service`：仅在 `ReadWritePaths` 增列 `-@APP_DIR@/backup-status`，不放宽 `PrivateNetwork=yes`、`RestrictAddressFamilies=AF_UNIX`、`UMask=0077`、`ProtectSystem=strict` 或 `CapabilityBoundingSet`。
+  - `deploy/install.sh`：部署与升级时创建并收紧 `@APP_DIR@/backup-status` 为 `0755 root:root`（拒绝符号链接），并在 `reconcile_backup` 中幂等维护只读调度标记 `schedule.json`（`0644 root:root`），`--disable-backup` 或降级撤单时标记 `enabled: false` 并保留历史状态与归档。
+  - `src/service/backup-health.ts`（新增）：只读解析与强校验状态文件/调度标记（`O_NOFOLLOW|O_NONBLOCK`、16 KiB 上限、单链接、非组/他人可写、Linux 生产校验 `uid === 0`、全字段正则/枚举校验、零原始敏感内容回显）及三阶段健康评估。
+  - `src/service/health-watch.ts`：扩展 `createIncidents` 支持稳定 `eventId` 与持久化去重回调 `notifyKeyed`，接入 `checkBackup()` 到 `tick()`、`view()` 与 `connections()`。
+  - `src/service/main.ts`：接入持久化去重通知桥（`alerts.notifier.enqueue`/`notifyOnce`）与可选 `--backup-status-file` 参数。
+  - `test/backup.test.ts`、`test/health-watch.test.ts`（新增）：覆盖脚本与状态契约单测、失败路径测试、重启去重、恢复去重与脱敏零泄露断言。
+  - `docs/backup.md`：R3 变更前对齐与实施后回填。
+- **安全边界（L201 / L211）**：
+  - 严禁把状态文件写入服务账户可写的 `DATA_DIR`、`DEX_STATE`、`MARKET_STATE`、`IMPORT_DIR` 或 `UPDATE_DIR`；脚本写入前强制校验目标目录归属、非符号链接、非组/他人可写及目录不重叠。
+  - 绝不经环境变量或命令行传递任何凭据或远端密钥，状态文件仅使用固定白名单枚举错误码。
+
+#### 3. 失败路径与回滚（基线 `v0.381.0`）
+
+- **状态文件写入失败**：目录缺失、权限不符、遇符号链接或磁盘满时，仅向标准错误打印脱敏警告，**绝不改变 `backup.sh` / `restore.sh` 原有成功/失败判定、退出码（如异地失败仍返回 `3`）或删除任何已有备份归档**。
+- **本地/远端/演练失败**：失败绝不覆盖或刷新对应阶段的 `lastSuccessAt` 与 `lastSuccessBackupId`，且不覆盖其他阶段状态。
+- **状态文件缺失或损坏**：`backup-health.ts` 拒绝符号链接、超限文件、畸形 JSON 或非法字段值；解析异常永不抛出到 `health-watch` 主循环，也不影响交易执行、`/api/ready` 或其他依赖巡检。
+- **通知队列暂不可用**：`notify.sqlite` 写入失败时，`createIncidents` 保留未发送状态并在下一轮自动重试，恢复通知只针对已入队告警发出。
+- **回滚至 `v0.381.0`**：
+  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.381.0` 即可无损回滚。
+  - `v0.381.0` 的安装器会按旧模板重新渲染 `trading-platform-backup.service`（不依赖 `backup-status`），旧版执行服务忽略 `@APP_DIR@/backup-status/` 目录与 `notify.sqlite` 中既有 `once` 记录，无需修改配置或数据库结构，已有备份归档与 `backup.conf` 完整保留。
+
+#### 4. 范围外事项（单独登记）
+
+- **不提供 Web 页面手动触发备份、归档下载或状态文件写入入口**（沿用 1.4 节安全边界）。
+- **不自动触发停服或生产恢复**（演练告警仅提示维护者人工核验）。
+- **不新增 `config.json` 字段或 Web 告警配置页面改动**（阈值提供开箱即用默认值与环境变量覆盖，复用既有 `health-outage` / `health-recovery` 飞书告警开关与 `dependency-history` 时间线）。
+- **不修改 `deploy/bootstrap.sh`、`.github/workflows/ci.yml`、`scripts/test.ts`、`package.json` 或 `web/`**。
+
+### 实际实现与状态契约（已回填）
+
+- **只读交接目录与文件**：
+  - 目录：`@APP_DIR@/backup-status`（默认 `/opt/trading-platform/backup-status`，`0755 root:root`），由 `deploy/install.sh` 在部署/升级阶段与 `reconcile_backup` 中创建并收紧权限（拒绝符号链接与异常属主）。
+  - 调度标记：`@APP_DIR@/backup-status/schedule.json`（`0644 root:root`），由 `deploy/install.sh` 的 `write_backup_schedule_state` 原子写入：`{"schemaVersion":1,"enabled":true,"enabledAt":"..."}` 或 `{"schemaVersion":1,"enabled":false,"disabledAt":"..."}`（同值幂等，重复 `--enable-backup` 无变化，停用后停止超期告警并保留历史 `status.json`）。
+  - 状态文件：`@APP_DIR@/backup-status/status.json`（`0644 root:root`，上限 `16 KiB`），由 `deploy/backup.sh`（`TP_STATUS_PY`）与 `deploy/restore.sh`（`TP_RESTORE_STATUS_PY`）在 `.status.lock` 互斥保护下经同目录 `O_CREAT|O_EXCL|O_NOFOLLOW` 临时文件 + `fchmod 0644` + `fsync` + `os.replace` + 目录 `fsync` 原子更新；单次手工 `--no-remote` 运行不覆盖已配置的 `remote` 段落。
+  - 状态字段严格白名单化：`schemaVersion`（`1`）、`updatedAt`、`local`（`lastAttemptAt`、`lastSuccessAt`、`firstSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`entryCount`、`reason`）、`remote`（`enabled`、`mode`、`lastAttemptAt`、`lastSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`reason`）、`drill`（`mode`、`lastAttemptAt`、`lastSuccessAt`、`ok`、`exitCode`、`version`、`backupId`、`lastSuccessBackupId`、`sqliteCount`、`reason`）；`reason` 仅允许固定 ASCII 枚举码，`backupId` 仅允许 `tp-backup-YYYYMMDDTHHMMSSZ`，`version` 仅取首个安全版本号 token，零路径/零远端 URL/零 bucket/零凭据。
+- **执行面只读接入**：
+  - `src/service/backup-health.ts`：默认在正式安装目录（`<APP_DIR>/releases/<pkg>`）自动定位 `<APP_DIR>/backup-status/status.json`，支持 `TP_BACKUP_STATUS_FILE` 环境变量或 `--backup-status-file` CLI 覆盖；读取采用 `lstat` + `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` + 16 KiB 上限 + 单链接/非组他人可写/Linux 生产 `uid === 0` 强校验；按阶段与 `lastSuccessAt` 生成稳定事件 ID（`bk-<stage>-<8hex>`）。
+  - `src/service/health-watch.ts` & `src/service/main.ts`：`createIncidents` 扩展 `eventId` 与 `notifyKeyed`，在 `main.ts` 中桥接至 `alerts.notifier.enqueue(..., { category: healthCategory(text), onceKey })`（无机器人时走 `notifyOnce`），实现跨进程重启不刷屏与恢复通知去重；告警标题分别为 `【备份状态异常】`、`【本地备份异常】`、`【异地备份同步异常】`、`【灾备演练异常】`（均归入 `health-outage` / P1 橙卡，恢复归入 `health-recovery` / P2 绿卡）。
+- **验证与 Linux CI 待验项**：
+  - Windows 原生已运行：`pnpm check`、`node --test test/backup.test.ts test/health-watch.test.ts test/observability.test.ts test/dependency-history.test.ts`（含 `bash -n` 静态语法检查、`TP_STATUS_PY`/`TP_RESTORE_STATUS_PY` 契约单测与真实 `notify.sqlite` + `dependency-history.sqlite` 重启去重测试）。
+  - 待 Linux CI 验收：真实 Linux `deploy/test-backup.sh`、`deploy/test-install.sh`、systemd `ProtectSystem=strict` + `ReadWritePaths=-@APP_DIR@/backup-status` 沙箱实跑、root `0755`/`0644` 跨 UID 只读访问与 `shellcheck deploy/*.sh`。
+
+---
+
 ## 重复时间戳与发布失败（R3，#260）
 
 在 deploy/backup.sh 持有备份锁期间，指定 --stamp 已存在归档或摘要（包括悬空链接）时拒绝开始备份，自动命名继续避重。最终发布不覆盖已有目标，失败只清理本次成功发布的文件，跳过轮换和异地同步。deploy/test-backup.sh 在隔离目录验证重复时间戳、两步发布和目录同步失败及原归档恢复。不改变快照内容、权限、保留数量与恢复格式。回退 v0.358.0 后请避免手动复用时间戳。
@@ -62,7 +134,7 @@
 - **Web 控制台触发备份或下载归档**：归档包含全量交易私钥与资产凭据，本期严禁通过控制面 HTTP 或只读令牌暴露任何备份读取/触发入口。
 - **自动停服回滚与跨主机一键重建**：受控恢复需管理员在服务器终端显式确认 `--confirm-restore`，避免误操作中断线上持仓与在途订单。
 - **增量/块级去重备份**：本期采用全量一致性快照 + 本地保留轮换，简化恢复演练与灾难重建依赖。
-- **实时飞书告警推送集成**：本期由 systemd 日志（`journalctl -u trading-platform-backup.service`）及退出码暴露状态；后续可在独立需求中接入失败通知钩子。
+- **实时飞书告警推送集成**：首版仅由 systemd 日志（`journalctl -u trading-platform-backup.service`）及退出码暴露状态；现已在上方「脱敏状态文件与执行面只读告警通知（R3，#258）」通过 `@APP_DIR@/backup-status/status.json` 只读交接接入 `health-watch` 与飞书持久告警队列。
 
 ---
 

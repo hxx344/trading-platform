@@ -42,5 +42,5 @@ LockPersonality=yes
 SystemCallArchitectures=native
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
 AmbientCapabilities=
-ReadWritePaths=@BACKUP_DIR@ @DATA_DIR@ -/var/lib/trading-platform-dex -/var/lib/trading-platform-market
+ReadWritePaths=@BACKUP_DIR@ -@APP_DIR@/backup-status @DATA_DIR@ -/var/lib/trading-platform-dex -/var/lib/trading-platform-market
 InaccessiblePaths=-@IMPORT_DIR@ -@UPDATE_DIR@ -/run/trading-platform -/run/trading-platform-dex -/run/trading-platform-market

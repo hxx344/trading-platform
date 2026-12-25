@@ -29,13 +29,14 @@ import { checkSocketOptions, runExecutor } from '../runtime.ts';
 import { openSessionStore, sessionEpoch } from '../sessions.ts';
 import { openStore } from '../store.ts';
 import { createAlertInfra, marketAlertHooks, shouldOpenMonitorOutbox } from './alerts-assembly.ts';
+import type { BackupHealthOptions } from './backup-health.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { activeConfig, formatConfigSummary, isDefaultModuleDisabled, loadServiceConfig, loadServiceSecrets, resolveDexRuntimeMode, urlHost, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { readCrowdSec } from './crowdsec.ts';
 import { assembleDomainRuntimes, type LateDomainRefs } from './domain-assembly.ts';
 import { nativeSpreadExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
 import { assembleExecutorModules, SERVICE_MODULE_KEYS } from './executor-modules.ts';
-import { optionsCategory, type AlertGroup } from './feishu-alerts.ts';
+import { healthCategory, optionsCategory, type AlertGroup } from './feishu-alerts.ts';
 import { createNotifier, type Notifier } from './feishu.ts';
 import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
@@ -170,7 +171,7 @@ export async function wireService(
 }
 
 /** Opens the data directory, wires the executor and runs it with the alerts until shutdown. */
-export async function startService(options: StartOptions): Promise<ReturnType<typeof runExecutor>> {
+export async function startService(options: StartOptions & { backupHealth?: BackupHealthOptions | false }): Promise<ReturnType<typeof runExecutor>> {
   if (options.socketPath !== undefined) checkSocketOptions(options.socketPath, options.port ?? options.config.port);
   // Pin the private executor's component before taking any account locks.
   const executionBuild = options.socketPath !== undefined ? options.executionBuild ?? readComponentBuild(fileURLToPath(new URL('../..', import.meta.url)), 'executor') : undefined;
@@ -194,7 +195,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
 }
 
 async function startWired(
-  options: StartOptions & { marketClient?: MarketClient },
+  options: StartOptions & { marketClient?: MarketClient; backupHealth?: BackupHealthOptions | false },
   logs: ServiceLog | null,
   closeLogs: () => void,
 ): Promise<ReturnType<typeof runExecutor>> {
@@ -398,6 +399,19 @@ async function startWired(
       log: moduleLog,
     });
 
+    domains.health.configureBackup({
+      ...(options.backupHealth !== undefined ? { backup: options.backupHealth } : {}),
+      notifyKeyed: (key, text) => {
+        const category = healthCategory(text);
+        if (secrets.feishu !== null) {
+          const outcome = alerts.notifier.enqueue(text, { category, onceKey: key });
+          return { outboxId: outcome.outboxId, deduplicated: Boolean(outcome.deduplicated) };
+        }
+        const queued = alerts.notifier.notifyOnce(key, text, category);
+        return { outboxId: null, deduplicated: !queued };
+      },
+    });
+
     const oilText = `${oil ? `；原油执行账户 ${oil.config.accounts.length} 个` : ''}${optionsSupervisor ? `；期权账户 1 个${optionsSupervisor.running() ? '' : '（未启动，后台重试）'}` : ''}`;
     alerts.emitStartupNotices(oilText, warnings, earlyFaults);
     notifierRef = alerts.notifier;
@@ -528,7 +542,7 @@ async function runServiceCli(): Promise<void> {
   // Keep the --hash-password option and --check-config branch directly in src/service/main.ts:
   // production install.sh (including older releases) greps 'hash-password' here before --set-password,
   // and deploy/test-install.sh instruments the check-config branch in place.
-  const { values } = parseArgs({ options: { config: { type: 'string' }, 'data-dir': { type: 'string' }, 'import-dir': { type: 'string' }, socket: { type: 'string' }, 'market-socket': { type: 'string' }, 'dex-socket': { type: 'string' }, 'check-config': { type: 'boolean' }, 'hash-password': { type: 'boolean' } } });
+  const { values } = parseArgs({ options: { config: { type: 'string' }, 'data-dir': { type: 'string' }, 'import-dir': { type: 'string' }, socket: { type: 'string' }, 'market-socket': { type: 'string' }, 'dex-socket': { type: 'string' }, 'backup-status-file': { type: 'string' }, 'check-config': { type: 'boolean' }, 'hash-password': { type: 'boolean' } } });
   if (values['hash-password']) {
     // install.sh --set-password: the password arrives on stdin (one line), only the digest leaves on stdout.
     const chunks: Buffer[] = [];
@@ -560,6 +574,8 @@ async function runServiceCli(): Promise<void> {
   if (marketSocketPath !== undefined && !isAbsolute(marketSocketPath)) throw new Error('--market-socket 必须是绝对路径');
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
+  const backupStatusFile = values['backup-status-file'];
+  if (backupStatusFile !== undefined && !isAbsolute(backupStatusFile)) throw new Error('--backup-status-file 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
   await startService({
     config: activeConfig(config),
@@ -571,6 +587,7 @@ async function runServiceCli(): Promise<void> {
     ...(password ? { password } : {}),
     news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, fundingArb: {}, exdivArb: {},
     ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }),
+    ...(backupStatusFile ? { backupHealth: { statusFile: backupStatusFile } } : {}),
   });
 }
 

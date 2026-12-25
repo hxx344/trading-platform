@@ -7,6 +7,7 @@ import type {
   AiEffort,
   AiProposalRecord,
   AiProposalStatus,
+  AiRunRecord,
   AiRunStatus,
   AiSettings,
   AiTrackedGroupSummary,
@@ -330,4 +331,72 @@ export function formatAiSettingsSummary(settings: AiSettings, revision: number):
   const sched = settings.enabled ? `定时 ${settings.intervalMinutes}m` : '定时关';
   const naked = settings.allowNakedShort ? '允许裸卖' : '禁裸卖';
   return `${sched} · ${naked} · 修订 #${revision}`;
+}
+
+/** Resolves effective proposal status accounting for server-side expiry without mutating the stored record. */
+export function effectiveAiProposalStatus(
+  proposal: Pick<AiProposalRecord, 'status' | 'expiresAt'>,
+  serverNow: number,
+): AiProposalStatus {
+  if (proposal.status === 'active' && Number.isFinite(serverNow) && serverNow >= proposal.expiresAt) return 'expired';
+  return proposal.status;
+}
+
+/** Formats a UTC timestamp down to seconds for read-only historical snapshots. */
+export function formatAiUtcSeconds(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return '未记录';
+  return `${new Date(ms).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/** Formats saved BTC index snapshot metadata verbatim without falling back to live market prices. */
+export function formatAiSnapshotSummary(
+  snapshotIndex: number | null,
+  snapshotAt: number | null,
+): { hasSnapshot: boolean; indexText: string; atText: string } {
+  const hasSnapshot = typeof snapshotIndex === 'number' && Number.isFinite(snapshotIndex);
+  return {
+    hasSnapshot,
+    indexText: hasSnapshot
+      ? snapshotIndex.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : '未记录',
+    atText: formatAiUtcSeconds(snapshotAt),
+  };
+}
+
+/** Matches a historical proposal's runId against the currently retained runs list; explicitly flags pruned runs. */
+export function resolveProposalRun(
+  proposal: Pick<AiProposalRecord, 'runId'>,
+  runs: readonly AiRunRecord[],
+): { found: true; run: AiRunRecord } | { found: false; runId: string; missingLabel: '运行记录已清理' } {
+  const run = runs.find(item => item.id === proposal.runId);
+  if (run) return { found: true, run };
+  return { found: false, runId: proposal.runId, missingLabel: '运行记录已清理' };
+}
+
+/** Explains a historical proposal's taskId link honestly (handling close-all partial tracking and zero-fill reopen). */
+export function describeProposalTaskLink(
+  proposal: Pick<AiProposalRecord, 'status' | 'taskId' | 'output'>,
+): { taskId: string | null; note: string } {
+  if (proposal.taskId) {
+    if (proposal.output.action === 'close' && proposal.output.closeGroupId === 'all') {
+      return {
+        taskId: proposal.taskId,
+        note: 'close-all 分次平仓仅记录最后一次提交的任务编号，更早分批平仓请到「组合执行」核对。',
+      };
+    }
+    return {
+      taskId: proposal.taskId,
+      note: '已记录关联执行任务，可点击前往「组合执行」核对委托与成交。',
+    };
+  }
+  if (proposal.output.action === 'hold' || proposal.output.action === 'wait') {
+    return { taskId: null, note: '无执行任务（持有 / 观望提案不触发下单）。' };
+  }
+  if (proposal.status === 'invalid') {
+    return { taskId: null, note: '无执行任务（生成时已被服务端风控拦截，未提交执行）。' };
+  }
+  return {
+    taskId: null,
+    note: '当前无关联任务编号（尚未执行，或曾提交但零成交失败/停止后已恢复；历史尝试请到「组合执行」核对）。',
+  };
 }

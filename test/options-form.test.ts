@@ -763,3 +763,71 @@ test('全工作台审计前端回归（P1-14 / P1-15 / P1-16）：RFQ 单调钟�
   const valid = validateFetchedExpiryRows(targetExp, { expiry: targetExp, rows: [goodRow], error: null });
   assert.equal(valid.ok, true);
 });
+
+test('#160 期权页面表单：planFigures 按被动价与对手价切换保证金、最大亏损、无界标识与超限拒因，兼容旧版无风险字段计划', () => {
+  const openWithTakerRisk: Plan = {
+    ...PLAN,
+    maxLossUsd: 400,
+    taker: {
+      prices: { A: 110 },
+      estimatedGrossUsd: 70,
+      estimatedFeeUsd: 3,
+      estimatedNetUsd: 67,
+      minNetIncomeUsd: 67,
+      maxNetCostUsd: null,
+      thin: [],
+      estimatedMarginUsd: 560,
+      maxLossUsd: 440,
+      unboundedLoss: false,
+      riskRefusal: '执行价使组合最大亏损 440.00 超过上限 420',
+    },
+  };
+  const passiveFig = planFigures(openWithTakerRisk, false);
+  assert.deepEqual(
+    { marginUsd: passiveFig.marginUsd, maxLossUsd: passiveFig.maxLossUsd, unboundedLoss: passiveFig.unboundedLoss, riskRefusal: passiveFig.riskRefusal, riskFallbackPassive: passiveFig.riskFallbackPassive },
+    { marginUsd: 500, maxLossUsd: 400, unboundedLoss: false, riskRefusal: null, riskFallbackPassive: false },
+  );
+  const takerFig = planFigures(openWithTakerRisk, true);
+  assert.deepEqual(
+    { marginUsd: takerFig.marginUsd, maxLossUsd: takerFig.maxLossUsd, unboundedLoss: takerFig.unboundedLoss, riskRefusal: takerFig.riskRefusal, riskFallbackPassive: takerFig.riskFallbackPassive },
+    { marginUsd: 560, maxLossUsd: 440, unboundedLoss: false, riskRefusal: '执行价使组合最大亏损 440.00 超过上限 420', riskFallbackPassive: false },
+  );
+
+  // Unbounded taker plan exposes null maxLossUsd & unboundedLoss=true.
+  const unboundedPlan: Plan = {
+    ...PLAN,
+    mode: 'short_strangle',
+    unboundedLoss: true,
+    maxLossUsd: null,
+    taker: { ...openWithTakerRisk.taker!, estimatedMarginUsd: 1_280, maxLossUsd: null, unboundedLoss: true, riskRefusal: null },
+  };
+  const unboundedTaker = planFigures(unboundedPlan, true);
+  assert.deepEqual(
+    { marginUsd: unboundedTaker.marginUsd, maxLossUsd: unboundedTaker.maxLossUsd, unboundedLoss: unboundedTaker.unboundedLoss, riskRefusal: unboundedTaker.riskRefusal, riskFallbackPassive: unboundedTaker.riskFallbackPassive },
+    { marginUsd: 1_280, maxLossUsd: null, unboundedLoss: true, riskRefusal: null, riskFallbackPassive: false },
+  );
+
+  // Legacy server open plan lacking taker.estimatedMarginUsd falls back to passive margin/loss with explicit flag.
+  const legacyOpenPlan: Plan = {
+    ...PLAN,
+    maxLossUsd: 400,
+    taker: { prices: { A: 110 }, estimatedGrossUsd: 70, estimatedFeeUsd: 3, estimatedNetUsd: 67, minNetIncomeUsd: 67, maxNetCostUsd: null, thin: [] },
+  };
+  const legacyTaker = planFigures(legacyOpenPlan, true);
+  assert.deepEqual(
+    { marginUsd: legacyTaker.marginUsd, maxLossUsd: legacyTaker.maxLossUsd, riskFallbackPassive: legacyTaker.riskFallbackPassive, riskRefusal: legacyTaker.riskRefusal },
+    { marginUsd: 500, maxLossUsd: 400, riskFallbackPassive: true, riskRefusal: null },
+  );
+
+  // Close plan with taker never sets riskFallbackPassive or riskRefusal.
+  const closeTakerPlan: Plan = {
+    ...PLAN,
+    operation: 'close',
+    minNetIncomeUsd: null,
+    maxNetCostUsd: -20,
+    taker: { prices: { A: 110 }, estimatedGrossUsd: 20, estimatedFeeUsd: 2, estimatedNetUsd: 18, minNetIncomeUsd: null, maxNetCostUsd: -18, thin: [] },
+  };
+  const closeFig = planFigures(closeTakerPlan, true);
+  assert.equal(closeFig.riskFallbackPassive, false);
+  assert.equal(closeFig.riskRefusal, null);
+});

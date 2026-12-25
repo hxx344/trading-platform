@@ -342,12 +342,51 @@ export const planLimit = (plan: Plan, taker = false): number | null => {
   if (plan.operation === 'open') return far ? (far.minNetIncomeUsd ?? far.estimatedNetUsd) : plan.minNetIncomeUsd;
   return far ? (far.maxNetCostUsd ?? normalizeZero(-far.estimatedNetUsd)) : plan.maxNetCostUsd;
 };
-/** The prices and amounts the confirmation shows: the passive estimate, or the far-side one when taker is chosen. */
-export function planFigures(plan: Plan, taker: boolean): { price: (symbol: string, passive: number) => number; grossUsd: number; feeUsd: number; netUsd: number } {
+export interface PlanFigures {
+  price: (symbol: string, passive: number) => number;
+  grossUsd: number;
+  feeUsd: number;
+  netUsd: number;
+  marginUsd: number;
+  riskFallbackPassive: boolean;
+  maxLossUsd: number | null;
+  unboundedLoss: boolean;
+  riskRefusal: string | null;
+}
+/** The prices, amounts and opening risk figures the confirmation shows: passive, or far-side when taker is chosen. */
+export function planFigures(plan: Plan, taker: boolean): PlanFigures {
   const far = takerAvailable(plan) && taker ? plan.taker! : null;
-  return far
-    ? { price: (symbol, passive) => far.prices[symbol] ?? passive, grossUsd: far.estimatedGrossUsd, feeUsd: far.estimatedFeeUsd, netUsd: far.estimatedNetUsd }
-    : { price: (_symbol, passive) => passive, grossUsd: plan.estimatedGrossUsd, feeUsd: plan.estimatedFeeUsd, netUsd: plan.estimatedNetUsd };
+  if (!far) {
+    return {
+      price: (_symbol, passive) => passive,
+      grossUsd: plan.estimatedGrossUsd,
+      feeUsd: plan.estimatedFeeUsd,
+      netUsd: plan.estimatedNetUsd,
+      marginUsd: plan.estimatedMarginUsd,
+      riskFallbackPassive: false,
+      maxLossUsd: plan.unboundedLoss ? null : (plan.maxLossUsd ?? null),
+      unboundedLoss: plan.unboundedLoss,
+      riskRefusal: null,
+    };
+  }
+  const hasTakerRisk = plan.operation === 'open' && typeof far.estimatedMarginUsd === 'number' && Number.isFinite(far.estimatedMarginUsd);
+  const unboundedLoss = hasTakerRisk ? (far.unboundedLoss ?? plan.unboundedLoss) : plan.unboundedLoss;
+  const maxLossUsd = unboundedLoss
+    ? null
+    : hasTakerRisk
+      ? (far.maxLossUsd !== undefined ? far.maxLossUsd : (plan.maxLossUsd ?? null))
+      : (plan.maxLossUsd ?? null);
+  return {
+    price: (symbol, passive) => far.prices[symbol] ?? passive,
+    grossUsd: far.estimatedGrossUsd,
+    feeUsd: far.estimatedFeeUsd,
+    netUsd: far.estimatedNetUsd,
+    marginUsd: hasTakerRisk ? far.estimatedMarginUsd! : plan.estimatedMarginUsd,
+    riskFallbackPassive: plan.operation === 'open' && !hasTakerRisk,
+    maxLossUsd,
+    unboundedLoss,
+    riskRefusal: plan.operation === 'open' ? (far.riskRefusal ?? null) : null,
+  };
 }
 
 /**

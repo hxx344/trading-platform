@@ -13,19 +13,24 @@ import {
   aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
+  describeProposalTaskLink,
+  effectiveAiProposalStatus,
   formatAiExpiryRemaining,
   formatAiLegLabel,
   formatAiSettingsSummary,
+  formatAiSnapshotSummary,
+  formatAiUtcSeconds,
   formatDte,
   isPlaceholderNote,
   matchCloseTargetGroups,
   optionsAiIgnorePath,
   optionsAiNoticeText,
   parseAiSettingsDraft,
+  resolveProposalRun,
   summarizeProposalText,
 } from '../web/src/options/options-ai-form.ts';
 import type { Plan } from '../web/src/options/options-types.ts';
-import type { AiSettings, CustomComboEvaluation, OptionsAiNotice } from '../web/src/options/options-ai-types.ts';
+import type { AiRunRecord, AiSettings, CustomComboEvaluation, OptionsAiNotice } from '../web/src/options/options-ai-types.ts';
 import { createResourceStore, type ResourceSnapshot } from '../web/src/live-resource.ts';
 import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, currentOptionsAiNotice } from '../web/src/options/options-ai-notice.ts';
 
@@ -385,4 +390,71 @@ test('提案精简展示辅助函数：占位过滤、长文截断、有效期�
   // formatAiSettingsSummary
   assert.equal(formatAiSettingsSummary(baseSettings, 4), '定时关 · 允许裸卖 · 修订 #4');
   assert.equal(formatAiSettingsSummary({ ...baseSettings, enabled: true, intervalMinutes: 120, allowNakedShort: false }, 9), '定时 120m · 禁裸卖 · 修订 #9');
+});
+
+test('#154 历史提案只读详情辅助函数：有效状态、指数快照、运行记录清理标记与任务关联说明', () => {
+  const now = Date.UTC(2026, 10, 13, 10, 0, 0);
+  // effectiveAiProposalStatus: active past expiry flips to expired; terminal statuses remain verbatim.
+  assert.equal(effectiveAiProposalStatus({ status: 'active', expiresAt: now + 1 }, now), 'active');
+  assert.equal(effectiveAiProposalStatus({ status: 'active', expiresAt: now }, now), 'expired');
+  assert.equal(effectiveAiProposalStatus({ status: 'executed', expiresAt: now - 60_000 }, now), 'executed');
+  assert.equal(effectiveAiProposalStatus({ status: 'ignored', expiresAt: now - 60_000 }, now), 'ignored');
+  assert.equal(effectiveAiProposalStatus({ status: 'superseded', expiresAt: now - 60_000 }, now), 'superseded');
+  assert.equal(effectiveAiProposalStatus({ status: 'invalid', expiresAt: now - 60_000 }, now), 'invalid');
+
+  // formatAiUtcSeconds & formatAiSnapshotSummary: never falls back to live market data when null.
+  assert.equal(formatAiUtcSeconds(now), '2026-11-13 10:00:00 UTC');
+  assert.equal(formatAiUtcSeconds(null), '未记录');
+  assert.deepEqual(formatAiSnapshotSummary(101_234.5, now), {
+    hasSnapshot: true,
+    indexText: '101,234.50',
+    atText: '2026-11-13 10:00:00 UTC',
+  });
+  assert.deepEqual(formatAiSnapshotSummary(null, null), {
+    hasSnapshot: false,
+    indexText: '未记录',
+    atText: '未记录',
+  });
+
+  // resolveProposalRun: matches retained run or explicitly marks pruned run.
+  const retainedRun: AiRunRecord = {
+    id: 'run0000000000001',
+    trigger: 'manual',
+    startedAt: now - 5_000,
+    finishedAt: now,
+    status: 'succeeded',
+    durationMs: 5_000,
+    provider: 'agy',
+    model: 'gemini-2.5-pro',
+    proposalId: 'prop000000000001',
+    error: null,
+    newsCount: 3,
+    chainExpiries: 5,
+  };
+  const found = resolveProposalRun({ runId: 'run0000000000001' }, [retainedRun]);
+  assert.equal(found.found, true);
+  if (found.found) assert.equal(found.run.id, 'run0000000000001');
+  const pruned = resolveProposalRun({ runId: 'run9999999999999' }, [retainedRun]);
+  assert.deepEqual(pruned, { found: false, runId: 'run9999999999999', missingLabel: '运行记录已清理' });
+
+  // describeProposalTaskLink: distinguishes normal task, close-all caveat, hold/wait, invalid, and empty taskId reopen ambiguity.
+  const executed = describeProposalTaskLink({ status: 'executed', taskId: 'task-open-01', output: { action: 'open', closeGroupId: null } as never });
+  assert.equal(executed.taskId, 'task-open-01');
+  assert.match(executed.note, /关联执行任务/);
+
+  const closeAll = describeProposalTaskLink({ status: 'executed', taskId: 'task-close-02', output: { action: 'close', closeGroupId: 'all' } as never });
+  assert.equal(closeAll.taskId, 'task-close-02');
+  assert.match(closeAll.note, /close-all.*最后一次提交/);
+
+  const hold = describeProposalTaskLink({ status: 'superseded', taskId: null, output: { action: 'hold', closeGroupId: null } as never });
+  assert.equal(hold.taskId, null);
+  assert.match(hold.note, /持有 \/ 观望/);
+
+  const invalid = describeProposalTaskLink({ status: 'invalid', taskId: null, output: { action: 'open', closeGroupId: null } as never });
+  assert.equal(invalid.taskId, null);
+  assert.match(invalid.note, /风控拦截/);
+
+  const reopenedOrUnfilled = describeProposalTaskLink({ status: 'active', taskId: null, output: { action: 'open', closeGroupId: null } as never });
+  assert.equal(reopenedOrUnfilled.taskId, null);
+  assert.match(reopenedOrUnfilled.note, /零成交失败\/停止后已恢复/);
 });

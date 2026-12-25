@@ -11,7 +11,7 @@ import { createOptionsClient } from '../src/options/client.ts';
 import { createOptionsEngine, isoWeek, type AutoOpenSettings, type OptionsEngine, type TaskStatus } from '../src/options/engine.ts';
 import { createOptionMarket } from '../src/options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
-import { DEFAULT_ESTIMATES, evaluateCustomCombo, type StrategyMode } from '../src/options/strategy.ts';
+import { DEFAULT_ESTIMATES, evaluateCustomCombo, maximumLoss, reserveCustomRisk, reserveShortMargin, shortOrderMargin, type Estimates, type RiskLeg, type StrategyMode } from '../src/options/strategy.ts';
 import { optionsViews } from '../src/service/options.ts';
 import { optionsTradeRequests } from '../src/options/module-http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
@@ -29,7 +29,7 @@ interface Setup {
   fake: FakeOptions; market: ReturnType<typeof createOptionMarket>; engine: OptionsEngine; now: () => number;
   hooks: { reply?: (url: URL, init: RequestInit) => Response | Promise<Response> | undefined };
   /** Another engine on its own store over the same venue and chain, with other limits. */
-  engineWith(limits: { maxRiskUsd?: number; maxMarginUsd?: number }): OptionsEngine;
+  engineWith(limits: { maxRiskUsd?: number; maxMarginUsd?: number; estimates?: Estimates }): OptionsEngine;
   dispose(): void;
 }
 
@@ -44,13 +44,13 @@ async function setup({ mode = 'iron_condor', base = FRIDAY, autoOpen }: { mode?:
   const market = createOptionMarket(client, { now });
   const dir = mkdtempSync(join(tmpdir(), 'options-taker-'));
   const stores: OptionsStore[] = [];
-  const engineWith = ({ maxRiskUsd = 50_000, maxMarginUsd = 50_000 }: { maxRiskUsd?: number; maxMarginUsd?: number }) => {
+  const engineWith = ({ maxRiskUsd = 50_000, maxMarginUsd = 50_000, estimates = DEFAULT_ESTIMATES }: { maxRiskUsd?: number; maxMarginUsd?: number; estimates?: Estimates }) => {
     const store = openOptionsStore(join(dir, `options-${stores.length}.sqlite`));
     stores.push(store);
     return createOptionsEngine({
       client, market, store, uid: UID, now, notify: () => undefined, log: () => undefined,
       sleep: () => new Promise(resolve => setTimeout(resolve, 2)), pollMs: 20, sampleMs: 40,
-      settings: { maxRiskUsd, maxMarginUsd, legQty: '1', strategyMode: mode, orderTimeoutMs: 600, estimates: DEFAULT_ESTIMATES, ...(autoOpen ? { autoOpen } : {}) },
+      settings: { maxRiskUsd, maxMarginUsd, legQty: '1', strategyMode: mode, orderTimeoutMs: 600, estimates, ...(autoOpen ? { autoOpen } : {}) },
     });
   };
   const engine = engineWith({});
@@ -99,9 +99,13 @@ test('对手价受理前：ai_custom 被动价最大亏损在风险上限内、�
   const taker = plan.taker!;
   assert.deepEqual(taker.thin, [], '第一档数量够');
   assert.deepEqual(taker.prices, Object.fromEntries(plan.legs.map(leg => [leg.symbol, farSide(s, leg)])));
+  assert.equal(taker.unboundedLoss, false);
+  assert.ok(typeof taker.estimatedMarginUsd === 'number' && taker.estimatedMarginUsd > plan.estimatedMarginUsd);
+  assert.ok(typeof taker.maxLossUsd === 'number' && taker.maxLossUsd > cap);
+  assert.match(taker.riskRefusal ?? '', /^执行价使组合最大亏损 [\d.]+ 超过上限 [\d.]+$/);
   const minNetIncomeUsd = taker.estimatedNetUsd - 500;
   await assert.rejects(s.engine.startTask({ planId: plan.planId, requestId: 'taker-risk-0001', confirmLive: true, execution: 'taker', minNetIncomeUsd }),
-    refused('taker_limit', /^按当前对手价：执行价使组合最大亏损 [\d.]+ 超过上限 [\d.]+，未下单$/));
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${taker.riskRefusal}，未下单`);
   nothingSent(s);
   const started = await s.engine.startTask({ planId: plan.planId, requestId: 'taker-risk-0002', confirmLive: true, minNetIncomeUsd });
   await finished(s.engine, started.taskId);
@@ -121,9 +125,13 @@ test('对手价受理前：卖出宽跨被动价保证金在上限内、对手�
   const taker = plan.taker!;
   assert.deepEqual(taker.thin, []);
   assert.ok(plan.legs.every(leg => leg.side === 'Sell' && taker.prices[leg.symbol] === farSide(s, leg)));
+  assert.equal(taker.unboundedLoss, true);
+  assert.equal(taker.maxLossUsd, null);
+  assert.ok(typeof taker.estimatedMarginUsd === 'number' && taker.estimatedMarginUsd > probe.estimatedMarginUsd + 11);
+  assert.match(taker.riskRefusal ?? '', /^执行价使卖腿保证金 [\d.]+ 超过预算 [\d.]+$/);
   const minNetIncomeUsd = taker.estimatedNetUsd - 500;
   await assert.rejects(tight.startTask({ planId: plan.planId, requestId: 'taker-margin-0001', confirmLive: true, execution: 'taker', minNetIncomeUsd }),
-    refused('taker_limit', /^按当前对手价：执行价使卖腿保证金 [\d.]+ 超过预算 [\d.]+，未下单$/));
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${taker.riskRefusal}，未下单`);
   nothingSent(s, tight);
   const started = await tight.startTask({ planId: plan.planId, requestId: 'taker-margin-0002', confirmLive: true, minNetIncomeUsd });
   await finished(tight, started.taskId);
@@ -383,6 +391,10 @@ test('对手价平仓入口：带永续的 M50 对手价平仓只平期权腿并
   s.hooks.reply = undefined;
   const closePlan = await engine.createPlan({ operation: 'close' });
   assert.ok(closePlan.taker);
+  assert.equal(closePlan.taker.estimatedMarginUsd, undefined, '平仓对手价不附带开仓保证金口径');
+  assert.equal(closePlan.taker.maxLossUsd, undefined);
+  assert.equal(closePlan.taker.unboundedLoss, undefined);
+  assert.equal(closePlan.taker.riskRefusal, undefined);
   const closeStarted = await engine.startTask({ planId: closePlan.planId, requestId: 'm50-close-taker-ok', confirmLive: true, execution: 'taker' });
   await finished(engine, closeStarted.taskId);
   const closed = engine.state().tasks[closeStarted.taskId]!;
@@ -391,5 +403,170 @@ test('对手价平仓入口：带永续的 M50 对手价平仓只平期权腿并
   const closeCreate = optionCreates(s).at(-1)!;
   assert.deepEqual([closeCreate.body!.side, closeCreate.body!.timeInForce, closeCreate.body!.reduceOnly], ['Buy', 'IOC', true]);
   assert.ok(notes.some(note => note.includes(closed.id) && note.includes('永续不会自动平仓')));
+});
+
+test('#160 对手价风险预估：铁鹰（常规与组合保证金）预览口径与 maximumLoss / takerPreflight 严格一致，超限时给出相同拒绝原因', async t => {
+  const s = await setup({ mode: 'iron_condor' });
+  t.after(() => s.dispose());
+  const probe = await s.engine.createPlan({ operation: 'open' });
+  const rowsBySym = new Map(s.market.snapshot()!.rows.map(row => [row.symbol, row]));
+  const context = { ...DEFAULT_ESTIMATES, index: s.fake.index };
+  const passiveRiskLegs: Record<string, RiskLeg> = Object.fromEntries(probe.legs.map(leg => {
+    const row = rowsBySym.get(leg.symbol)!;
+    return [leg.symbol, { side: leg.side, optionType: leg.optionType, strike: leg.strike, qty: Number(leg.qty), expiry: row.expiry, mark: row.mark, priceBound: leg.side === 'Buy' ? row.bid : row.ask }];
+  }));
+  const takerRiskLegs: Record<string, RiskLeg> = Object.fromEntries(probe.legs.map(leg => {
+    const base = passiveRiskLegs[leg.symbol]!;
+    const far = farSide(s, leg);
+    return [leg.symbol, { ...base, priceBound: leg.side === 'Buy' ? Math.max(far, base.priceBound) : Math.min(far, base.priceBound) }];
+  }));
+  const expectedPassiveLoss = maximumLoss(passiveRiskLegs);
+  const expectedTakerLoss = maximumLoss(takerRiskLegs);
+  assert.equal(probe.maxLossUsd, expectedPassiveLoss);
+  assert.equal(probe.taker!.maxLossUsd, expectedTakerLoss);
+  assert.equal(probe.taker!.unboundedLoss, false);
+  assert.equal(probe.taker!.riskRefusal, null);
+  assert.ok(expectedTakerLoss > expectedPassiveLoss);
+  const expectedRegularMargin = Object.values(takerRiskLegs).reduce((sum, leg) => {
+    if (leg.side === 'Buy') {
+      const fee = Math.min(context.feeRate * context.index, context.feeCapPct * leg.priceBound) * leg.qty;
+      return sum + leg.priceBound * leg.qty + fee;
+    }
+    return sum + shortOrderMargin(leg, context, leg.priceBound);
+  }, 0);
+  assert.ok(Math.abs(probe.taker!.estimatedMarginUsd! - expectedRegularMargin) < 1e-9);
+
+  // Portfolio margin mode: taker margin equals taker maxLoss * (1 + marginBufferPct).
+  const pmEngine = s.engineWith({ estimates: { ...DEFAULT_ESTIMATES, marginMode: 'PORTFOLIO_MARGIN' } });
+  const pmPlan = await pmEngine.createPlan({ operation: 'open' });
+  assert.equal(pmPlan.taker!.maxLossUsd, expectedTakerLoss);
+  assert.ok(Math.abs(pmPlan.taker!.estimatedMarginUsd! - expectedTakerLoss * (1 + DEFAULT_ESTIMATES.marginBufferPct)) < 1e-9);
+
+  // Portfolio margin with 0 buffer: mark-based maxLoss & margin (both expectedTakerLoss - 40) pass validateRisk, while taker maxLoss breaches cap -> riskRefusal matches takerPreflight.
+  const cap = expectedTakerLoss - 10;
+  const tight = s.engineWith({ maxRiskUsd: cap, estimates: { ...DEFAULT_ESTIMATES, marginMode: 'PORTFOLIO_MARGIN', marginBufferPct: 0 } });
+  const tightPlan = await tight.createPlan({ operation: 'open' });
+  assert.equal(tightPlan.taker!.maxLossUsd, expectedTakerLoss);
+  assert.equal(tightPlan.taker!.riskRefusal, `执行价使组合最大亏损 ${expectedTakerLoss.toFixed(2)} 超过上限 ${cap}`);
+  await assert.rejects(
+    tight.startTask({ planId: tightPlan.planId, requestId: 'ic-taker-risk-01', confirmLive: true, execution: 'taker', minNetIncomeUsd: tightPlan.taker!.estimatedNetUsd - 500 }),
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${tightPlan.taker!.riskRefusal}，未下单`,
+  );
+  nothingSent(s, tight);
+});
+
+test('#160 对手价风险预估：自定义组合覆盖裸卖无界、跨期覆盖超限与跨期裸卖 Put（不误拦 maxRiskUsd），预览与 takerPreflight 一致', async t => {
+  const s = await setup();
+  t.after(() => s.dispose());
+  const FAR_CALL = symbolOf(104_000, 'C', '22NOV26');
+  const NEAR_PUT = symbolOf(98_000, 'P', '15NOV26');
+  const FAR_PUT = symbolOf(96_000, 'P', '22NOV26');
+  const rowsBySym = new Map(s.market.snapshot()!.rows.map(row => [row.symbol, row]));
+  const context = { ...DEFAULT_ESTIMATES, index: s.fake.index };
+
+  // 1) Naked short Call (manual_custom): unboundedLoss=true, maxLossUsd=null, margin refusal matches takerPreflight.
+  const nakedLegs = [{ symbol: SHORT_CALL, side: 'Sell' as const, qty: '1' }];
+  const nakedProbe = await s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: nakedLegs });
+  assert.equal(nakedProbe.unboundedLoss, true);
+  assert.equal(nakedProbe.maxLossUsd, null);
+  assert.equal(nakedProbe.taker!.unboundedLoss, true);
+  assert.equal(nakedProbe.taker!.maxLossUsd, null);
+  assert.equal(nakedProbe.taker!.riskRefusal, null);
+  assert.ok(nakedProbe.taker!.estimatedMarginUsd! > nakedProbe.estimatedMarginUsd);
+  const tightNakedMargin = Math.floor((nakedProbe.estimatedMarginUsd + nakedProbe.taker!.estimatedMarginUsd!) / 2);
+  const tightNakedEngine = s.engineWith({ maxMarginUsd: tightNakedMargin, maxRiskUsd: 50_000 });
+  const nakedPlan = await tightNakedEngine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: nakedLegs });
+  assert.equal(nakedPlan.taker!.unboundedLoss, true);
+  assert.equal(nakedPlan.taker!.maxLossUsd, null);
+  assert.match(nakedPlan.taker!.riskRefusal ?? '', /^执行价使组合保证金 [\d.]+ 超过预算 [\d.]+$/);
+  await assert.rejects(
+    tightNakedEngine.startTask({ planId: nakedPlan.planId, requestId: 'naked-taker-01', confirmLive: true, execution: 'taker', minNetIncomeUsd: nakedPlan.taker!.estimatedNetUsd - 500 }),
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${nakedPlan.taker!.riskRefusal}，未下单`,
+  );
+  nothingSent(s, tightNakedEngine);
+
+  // 2) Cross-expiry calendar_covered (Sell near Call + Buy far Call): crossExpiry=true, unboundedLoss=false, taker maxLoss matches reserveCustomRisk & takerPreflight.
+  const calLegs = [{ symbol: SHORT_CALL, side: 'Sell' as const, qty: '1' }, { symbol: FAR_CALL, side: 'Buy' as const, qty: '1' }];
+  const calProbe = await s.engine.createPlan({ operation: 'open', mode: 'ai_custom', proposalId: '1010101010101010', customLegs: calLegs, customLimits: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, allowNakedShort: false } });
+  assert.equal(calProbe.crossExpiry, true);
+  assert.equal(calProbe.riskType, 'calendar_covered');
+  assert.equal(calProbe.taker!.unboundedLoss, false);
+  const expectedCal = reserveCustomRisk(Object.fromEntries(calProbe.legs.map(leg => {
+    const row = rowsBySym.get(leg.symbol)!;
+    const far = farSide(s, leg);
+    const passive = leg.referencePrice;
+    return [leg.symbol, { side: leg.side, optionType: leg.optionType, strike: leg.strike, qty: Number(leg.qty), expiry: row.expiry, mark: row.mark, priceBound: far, priceFloor: Math.min(far, passive), priceCeiling: Math.max(far, passive) }];
+  })), context);
+  assert.ok(Math.abs(calProbe.taker!.estimatedMarginUsd! - expectedCal.marginUsd) < 1e-9);
+  assert.ok(Math.abs(calProbe.taker!.maxLossUsd! - expectedCal.lossUsd!) < 1e-9);
+  assert.ok(calProbe.taker!.maxLossUsd! > calProbe.maxLossUsd!);
+  const calRiskCap = Math.floor((calProbe.maxLossUsd! + calProbe.taker!.maxLossUsd!) / 2);
+  const calTightPlan = await s.engine.createPlan({ operation: 'open', mode: 'ai_custom', proposalId: '2020202020202020', customLegs: calLegs, customLimits: { maxRiskUsd: calRiskCap, maxMarginUsd: 50_000, allowNakedShort: false } });
+  assert.equal(calTightPlan.taker!.riskRefusal, `执行价使组合最大亏损 ${expectedCal.lossUsd!.toFixed(2)} 超过上限 ${calRiskCap}`);
+  await assert.rejects(
+    s.engine.startTask({ planId: calTightPlan.planId, requestId: 'cal-taker-01', confirmLive: true, execution: 'taker', minNetIncomeUsd: calTightPlan.taker!.estimatedNetUsd - 500 }),
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${calTightPlan.taker!.riskRefusal}，未下单`,
+  );
+  nothingSent(s);
+
+  // 3) Cross-expiry naked short Put (Buy near Put + Sell far Put): riskType='naked_short', unboundedLoss=false, finite maxLossUsd, NOT blocked by maxRiskUsd (only maxMarginUsd).
+  const revPutLegs = [{ symbol: NEAR_PUT, side: 'Buy' as const, qty: '0.1' }, { symbol: FAR_PUT, side: 'Sell' as const, qty: '0.1' }];
+  const revPutPlan = await s.engine.createPlan({ operation: 'open', mode: 'ai_custom', proposalId: '3030303030303030', customLegs: revPutLegs, customLimits: { maxRiskUsd: 500, maxMarginUsd: 50_000, allowNakedShort: true } });
+  assert.equal(revPutPlan.riskType, 'naked_short');
+  assert.equal(revPutPlan.taker!.unboundedLoss, false);
+  assert.ok(typeof revPutPlan.taker!.maxLossUsd === 'number' && revPutPlan.taker!.maxLossUsd > 500);
+  assert.equal(revPutPlan.taker!.riskRefusal, null, '含裸卖腿按保证金上限拦截，不按 maxRiskUsd 拦截');
+  const started = await s.engine.startTask({ planId: revPutPlan.planId, requestId: 'rev-put-taker-01', confirmLive: true, execution: 'taker', minNetIncomeUsd: revPutPlan.taker!.estimatedNetUsd - 500 });
+  await finished(s.engine, started.taskId);
+  assert.equal(s.engine.state().tasks[started.taskId]!.status, 'completed', s.engine.state().tasks[started.taskId]!.error ?? '');
+});
+
+test('#160 对手价风险预估：M50 卖 Put（含独立 BTC 永续）与卖 Call（亏损无上限）预览与 reserveShortMargin / takerPreflight 严格一致', async t => {
+  // 1) M50 Sell Put + 50% BTC perpetual hedge
+  const sPut = await setup({ mode: 'trend_m50' });
+  t.after(() => sPut.dispose());
+  const probe = await sPut.engine.createPlan({ operation: 'open', hedgeRatioPct: 50 });
+  const leg = probe.legs[0]!;
+  assert.equal(leg.optionType, 'Put');
+  assert.ok(probe.hedge && probe.hedge.orderQty === '0.5');
+  assert.equal(probe.unboundedLoss, false);
+  assert.equal(probe.maxLossUsd, leg.strike * Number(leg.qty) - leg.referencePrice * Number(leg.qty));
+  const farPrice = farSide(sPut, leg);
+  assert.equal(probe.taker!.unboundedLoss, false);
+  assert.equal(probe.taker!.maxLossUsd, leg.strike * Number(leg.qty) - farPrice * Number(leg.qty));
+  assert.ok(probe.taker!.maxLossUsd! > probe.maxLossUsd!);
+  const row = sPut.market.snapshot()!.rows.find(item => item.symbol === leg.symbol)!;
+  const expectedMargin = reserveShortMargin({
+    [leg.symbol]: { side: 'Sell', optionType: 'Put', strike: leg.strike, qty: Number(leg.qty), expiry: leg.expiry, mark: row.mark, priceBound: farPrice, priceFloor: Math.min(farPrice, row.ask), priceCeiling: Math.max(farPrice, row.ask) },
+  }, { ...DEFAULT_ESTIMATES, index: sPut.fake.index }, 'trend_m50').total;
+  assert.ok(Math.abs(probe.taker!.estimatedMarginUsd! - expectedMargin) < 1e-9);
+  assert.equal(probe.taker!.riskRefusal, null);
+
+  // Tight maxMarginUsd between passive and taker margin -> riskRefusal matches takerPreflight, perp stays unplaced.
+  const tightCap = Math.floor((probe.estimatedMarginUsd + expectedMargin) / 2);
+  const tightPut = sPut.engineWith({ maxMarginUsd: tightCap });
+  await tightPut.trendTick();
+  const tightPlan = await tightPut.createPlan({ operation: 'open', hedgeRatioPct: 50 });
+  assert.equal(tightPlan.taker!.riskRefusal, `执行价使卖腿保证金 ${expectedMargin.toFixed(2)} 超过预算 ${tightCap}`);
+  await assert.rejects(
+    tightPut.startTask({ planId: tightPlan.planId, requestId: 'm50-taker-margin-01', confirmLive: true, execution: 'taker', minNetIncomeUsd: tightPlan.taker!.estimatedNetUsd - 500 }),
+    error => error instanceof ContractError && error.code === 'taker_limit' && error.message === `按当前对手价：${tightPlan.taker!.riskRefusal}，未下单`,
+  );
+  nothingSent(sPut, tightPut);
+
+  // 2) M50 Sell Call (index <= MA50): unboundedLoss=true, maxLossUsd=null on both passive and taker.
+  const sCall = await setup({ mode: 'trend_m50' });
+  t.after(() => sCall.dispose());
+  sCall.fake.dailyClose = 110_000; // MA50 > index (100k) -> Sell Call
+  const callEngine = sCall.engineWith({});
+  await callEngine.trendTick();
+  const callPlan = await callEngine.createPlan({ operation: 'open' });
+  assert.equal(callPlan.legs[0]!.optionType, 'Call');
+  assert.equal(callPlan.unboundedLoss, true);
+  assert.equal(callPlan.maxLossUsd, null);
+  assert.equal(callPlan.taker!.unboundedLoss, true);
+  assert.equal(callPlan.taker!.maxLossUsd, null);
+  assert.ok(callPlan.taker!.estimatedMarginUsd! > callPlan.estimatedMarginUsd);
+  assert.equal(callPlan.taker!.riskRefusal, null);
 });
 });

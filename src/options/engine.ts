@@ -21,7 +21,7 @@ import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, fill
 import type { OptionsStore } from './store.ts';
 import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
-import { CUSTOM_MAX_EXPIRY_MS, CUSTOM_MIN_EXPIRY_MS, M50_MIN_MS, StrategyError, buildStrategy, evaluateCustomCombo, isCustomMode, legCount, marginBound, maximumLoss, reserveCustomRisk, reserveShortMargin, trendSignal, validateStructure, type CustomComboEvaluation, type CustomLegInput, type CustomRiskType, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TaskStrategyMode, type TrendSignal } from './strategy.ts';
+import { CUSTOM_MAX_EXPIRY_MS, CUSTOM_MIN_EXPIRY_MS, M50_MIN_MS, StrategyError, buildStrategy, evaluateCustomCombo, isCustomMode, legCount, marginBound, maximumLoss, reserveCustomRisk, reserveShortMargin, shortOrderMargin, trendSignal, validateStructure, type CustomComboEvaluation, type CustomLegInput, type CustomRiskType, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TaskStrategyMode, type TrendSignal } from './strategy.ts';
 
 export const PLAN_TTL_MS = 30_000;
 export const POLL_MS = 1_000;
@@ -80,6 +80,11 @@ export interface PlanTaker {
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   /** Legs whose first level holds less than the leg's quantity: the IOC would fill only in part. */
   thin: string[];
+  /** Opening plans only: margin, max loss, unboundedness and upfront limit refusal at the far-side prices (same risk model as takerPreflight). */
+  estimatedMarginUsd?: number;
+  maxLossUsd?: number | null;
+  unboundedLoss?: boolean;
+  riskRefusal?: string | null;
 }
 export interface Plan {
   planId: string; operation: Operation; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
@@ -498,7 +503,27 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const size = leg.side === 'Buy' ? row.askSize : row.bidSize;
     return { price: Number(price), thin: !(size >= Number(leg.qty)) };
   }
-  function takerEstimate(legs: readonly PlanLeg[], context: FeeContext, operation: Operation): PlanTaker | undefined {
+  /** Iron condor margin estimate at bounded leg prices (mirrors buildStrategy for both regular and portfolio margin modes). */
+  function ironCondorMarginEstimate(legs: Record<string, RiskLeg>, context: MarginContext, maxLossUsd: number): number {
+    if (context.marginMode === 'PORTFOLIO_MARGIN') return maxLossUsd * (1 + context.marginBufferPct);
+    let orderIm = 0;
+    for (const leg of Object.values(legs)) {
+      if (leg.side === 'Buy') {
+        const fee = Math.min(context.feeRate * context.index, context.feeCapPct * leg.priceBound) * leg.qty;
+        orderIm += leg.priceBound * leg.qty + fee;
+      } else {
+        orderIm += shortOrderMargin(leg, context, leg.priceBound);
+      }
+    }
+    return orderIm;
+  }
+
+  function takerEstimate(
+    legs: readonly PlanLeg[],
+    context: FeeContext,
+    operation: Operation,
+    opening?: { mode: TaskStrategyMode; risk: NonNullable<Task['risk']> },
+  ): PlanTaker | undefined {
     const prices: Record<string, number> = {}, thin: string[] = [];
     for (const leg of legs) {
       const quote = takerQuote(leg);
@@ -507,11 +532,25 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (quote.thin) thin.push(leg.symbol);
     }
     const { gross, fee, net } = netEstimate(Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, referencePrice: prices[leg.symbol]!, priceBound: prices[leg.symbol]! }])), context);
+    let riskFields: Pick<PlanTaker, 'estimatedMarginUsd' | 'maxLossUsd' | 'unboundedLoss' | 'riskRefusal'> = {};
+    if (operation === 'open' && opening) {
+      const evaluated = evaluateProposedRisk(opening.mode, opening.risk, prices);
+      const estimatedMarginUsd = isCustomMode(opening.mode) || marginBound(opening.mode)
+        ? evaluated.estimatedMarginUsd
+        : ironCondorMarginEstimate(evaluated.patch.legs, marginContext(), evaluated.maxLossUsd!);
+      riskFields = {
+        estimatedMarginUsd,
+        maxLossUsd: evaluated.maxLossUsd,
+        unboundedLoss: evaluated.unboundedLoss,
+        riskRefusal: evaluated.refusal,
+      };
+    }
     return {
       prices, estimatedGrossUsd: gross, estimatedFeeUsd: fee, estimatedNetUsd: net,
       minNetIncomeUsd: operation === 'open' ? net : null,
       maxNetCostUsd: operation === 'close' ? (net === 0 ? 0 : -net) : null,
       thin,
+      ...riskFields,
     };
   }
 
@@ -1037,6 +1076,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       let legs: PlanLeg[], mode: TaskStrategyMode, margin = 0, unbounded: boolean, closeFingerprint: string | null = null, closeGroupId: string | undefined, hedge: PlanHedge | undefined;
       let proposalId: string | undefined, riskType: CustomRiskType | undefined, crossExpiry: boolean | undefined, maxLossUsd: number | null | undefined;
       let customLimits: SavedPlan['customLimits'];
+      let openingRisk: NonNullable<Task['risk']> | undefined;
       const requestedMode: TaskStrategyMode = request.mode ?? settings.strategyMode;
       let signalDay: string | undefined;
       if (request.hedgeRatioPct !== undefined) {
@@ -1071,6 +1111,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           riskType = built.evaluation.riskType;
           crossExpiry = built.evaluation.crossExpiry;
           maxLossUsd = built.evaluation.maxLossUsd;
+          openingRisk = built.risk;
           if (requestedMode === 'manual_custom' && request.customHedge !== undefined) {
             const plannedOptionQty = legs.reduce((sum, leg) => add(sum, leg.qty), '0');
             hedge = await planFixedHedge(request.customHedge.side, request.customHedge.qty, plannedOptionQty);
@@ -1086,6 +1127,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           validateEntry(view);
           if (legs.some(leg => leg.expiry !== view.expiry)) conflict('instrument_changed', '预览的到期日与合约不一致了');
           ({ mode, estimatedMarginUsd: margin, unboundedLoss: unbounded } = view);
+          openingRisk = initialRisk(view);
+          maxLossUsd = unbounded ? null : mode === 'trend_m50'
+            ? Math.max(0, legs[0]!.strike * Number(legs[0]!.qty) - legs[0]!.referencePrice * Number(legs[0]!.qty))
+            : openingRisk.reservedUsd;
           if (request.hedgeRatioPct !== undefined) hedge = await planHedge(request.hedgeRatioPct, legs[0]!);
         }
       } else {
@@ -1097,7 +1142,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const context = feeContext();
       const bounds = Object.fromEntries(legs.map(leg => [leg.symbol, { ...leg, priceBound: leg.referencePrice }]));
       const { gross, fee, net } = netEstimate(bounds, context);
-      const taker = takerEstimate(legs, context, request.operation);
+      const taker = takerEstimate(legs, context, request.operation, request.operation === 'open' && openingRisk ? { mode, risk: openingRisk } : undefined);
       const created = now();
       if (signalDay && signalDay !== m50SignalDay(created)) conflict('signal_changed', 'M50 信号日已变化，请重新核对当天方案。');
       const plan: Plan = {
@@ -1777,21 +1822,32 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     save();
   }
 
-  /** The opening risk at the worst price each leg was ever sent at; a breach blocks the task's remaining orders. */
-  function proposedRisk(task: Task, prices: Record<string, number>): Partial<NonNullable<Task['risk']>> & { legs: Record<string, RiskLeg>; reservedUsd: number } {
-    const saved = task.risk;
+  interface EvaluatedProposedRisk {
+    patch: Partial<NonNullable<Task['risk']>> & { legs: Record<string, RiskLeg>; reservedUsd: number };
+    estimatedMarginUsd: number;
+    maxLossUsd: number | null;
+    unboundedLoss: boolean;
+    refusal: string | null;
+  }
+
+  /**
+   * Evaluates opening risk, margin and limit breach status at `prices` on top of an opening risk baseline (`saved`).
+   * Shared by `proposedRisk` (live reservation & `takerPreflight`) and `takerEstimate` (upfront plan preview) so both
+   * stay strictly identical on the same snapshot.
+   */
+  function evaluateProposedRisk(mode: TaskStrategyMode, saved: Task['risk'], prices: Record<string, number>): EvaluatedProposedRisk {
     if (!saved || Object.keys(prices).some(symbol => !saved.legs[symbol])) throw new Error('开仓任务没有执行价风险界限');
     const proposed = structuredClone(saved.legs);
     for (const [symbol, price] of Object.entries(prices)) {
       if (!Number.isFinite(price) || price <= 0) throw new Error('执行价无效');
       const leg = proposed[symbol]!;
-      if (isCustomMode(task.mode) || marginBound(task.mode)) {
+      if (isCustomMode(mode) || marginBound(mode)) {
         leg.priceFloor = Math.min(price, leg.priceFloor ?? leg.priceBound);
         leg.priceCeiling = Math.max(price, leg.priceCeiling ?? leg.priceBound);
         leg.priceBound = price;
       } else leg.priceBound = leg.side === 'Buy' ? Math.max(price, leg.priceBound) : Math.min(price, leg.priceBound);
     }
-    if (isCustomMode(task.mode)) {
+    if (isCustomMode(mode)) {
       freshSnapshot();
       const current = marginContext();
       const context: MarginContext = { ...saved.context, index: current.index };
@@ -1803,15 +1859,20 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }
       const reserved = reserveCustomRisk(proposed, context);
       const marginBudget = Math.min(settings.maxMarginUsd, saved.budgetUsd);
-      if (reserved.marginUsd > marginBudget) throw new Error(`执行价使组合保证金 ${reserved.marginUsd.toFixed(2)} 超过预算 ${marginBudget}`);
       const monotonicLoss = reserved.lossUsd === null ? null : Math.max(saved.reservedLossUsd ?? 0, reserved.lossUsd);
-      if (!reserved.hasNakedShort && monotonicLoss !== null) {
-        const riskBudget = Math.min(settings.maxRiskUsd, saved.riskBudgetUsd ?? settings.maxRiskUsd);
-        if (monotonicLoss > riskBudget) throw new Error(`执行价使组合最大亏损 ${monotonicLoss.toFixed(2)} 超过上限 ${riskBudget}`);
-      }
-      return { legs: reserved.legs, context, reservedUsd: reserved.marginUsd, ...(monotonicLoss !== null ? { reservedLossUsd: monotonicLoss } : {}), riskType: reserved.riskType };
+      const riskBudget = Math.min(settings.maxRiskUsd, saved.riskBudgetUsd ?? settings.maxRiskUsd);
+      let refusal: string | null = null;
+      if (reserved.marginUsd > marginBudget) refusal = `执行价使组合保证金 ${reserved.marginUsd.toFixed(2)} 超过预算 ${marginBudget}`;
+      else if (!reserved.hasNakedShort && monotonicLoss !== null && monotonicLoss > riskBudget) refusal = `执行价使组合最大亏损 ${monotonicLoss.toFixed(2)} 超过上限 ${riskBudget}`;
+      return {
+        patch: { legs: reserved.legs, context, reservedUsd: reserved.marginUsd, ...(monotonicLoss !== null ? { reservedLossUsd: monotonicLoss } : {}), riskType: reserved.riskType },
+        estimatedMarginUsd: reserved.marginUsd,
+        maxLossUsd: monotonicLoss,
+        unboundedLoss: reserved.unboundedLoss,
+        refusal,
+      };
     }
-    if (marginBound(task.mode)) {
+    if (marginBound(mode)) {
       freshSnapshot();
       const current = marginContext();
       const context: MarginContext = { ...saved.context, index: current.index };
@@ -1822,14 +1883,36 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (!row || row.optionType !== leg.optionType || row.strike !== leg.strike || row.expiry !== leg.expiry) throw new Error('卖腿的保证金行情与原始腿不一致');
         leg.mark = row.mark;
       }
-      const reserved = reserveShortMargin(proposed, context, task.mode);
+      const reserved = reserveShortMargin(proposed, context, mode);
       const budget = Math.min(settings.maxMarginUsd, saved.budgetUsd);
-      if (reserved.total > budget) throw new Error(`执行价使卖腿保证金 ${reserved.total.toFixed(2)} 超过预算 ${budget}`);
-      return { legs: reserved.legs, context, reservedUsd: reserved.total };
+      const refusal = reserved.total > budget ? `执行价使卖腿保证金 ${reserved.total.toFixed(2)} 超过预算 ${budget}` : null;
+      const single = mode === 'trend_m50' ? Object.values(reserved.legs)[0] : undefined;
+      const unboundedLoss = mode === 'short_strangle' || single?.optionType === 'Call';
+      const maxLossUsd = !unboundedLoss && single ? Math.max(0, single.strike * single.qty - (single.priceFloor ?? single.priceBound) * single.qty) : null;
+      return {
+        patch: { legs: reserved.legs, context, reservedUsd: reserved.total },
+        estimatedMarginUsd: reserved.total,
+        maxLossUsd,
+        unboundedLoss,
+        refusal,
+      };
     }
     const loss = maximumLoss(proposed);
-    if (loss > settings.maxRiskUsd) throw new Error(`执行价使组合最大亏损 ${loss.toFixed(2)} 超过上限 ${settings.maxRiskUsd}`);
-    return { legs: proposed, reservedUsd: loss };
+    const refusal = loss > settings.maxRiskUsd ? `执行价使组合最大亏损 ${loss.toFixed(2)} 超过上限 ${settings.maxRiskUsd}` : null;
+    return {
+      patch: { legs: proposed, reservedUsd: loss },
+      estimatedMarginUsd: loss,
+      maxLossUsd: loss,
+      unboundedLoss: false,
+      refusal,
+    };
+  }
+
+  /** The opening risk at the worst price each leg was ever sent at; a breach blocks the task's remaining orders. */
+  function proposedRisk(task: Task, prices: Record<string, number>): Partial<NonNullable<Task['risk']>> & { legs: Record<string, RiskLeg>; reservedUsd: number } {
+    const evaluated = evaluateProposedRisk(task.mode, task.risk, prices);
+    if (evaluated.refusal !== null) throw new Error(evaluated.refusal);
+    return evaluated.patch;
   }
 
   function reservePrice(task: Task, link: string, symbol: string, price: number | null): void {

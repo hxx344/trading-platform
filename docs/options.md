@@ -567,3 +567,21 @@
   - 跟价超时撤单瞬间若交易所已全部成交或 5 次核对仍未知，不覆盖为超时未成交；临近截止的人工停止仍按停止归因；开启 `marketFallback` 的开仓任务若延迟重查读到晚到满成则清除过期超时说明，若读到更高部分成交则按最新成交量刷新超时说明。
   - **回滚版本**：**`v0.332.0`**（基线提交 `7c3d7418`，`sudo bash install.sh --version v0.332.0`）。停新单并核清在途/待核对任务后可直接回退，无需改配置或迁移数据库；旧版兼容读取已结束任务的 `execution`、`kind: 'ioc'`、`reduceOnly: true` 与 `journal.message`，新前端遇旧版平仓计划（无 `plan.taker`）自动隐藏对手价勾选框。
 - **范围外事项**：不开放定时开仓对手价、不做跨档深度吃单、不做 IOC 未满成自动补单/自动回退、不新增平仓 `marketFallback`、不自动平开仓附带的 BTC 永续、不连接真实 Bybit 账户或部署服务器。
+
+## 开仓确认框对手价风险预估与历史 AI 提案只读详情（2026-12-25，#160 R2 / #154 R1，回滚版本 `v0.381.1`）
+
+### #160 开仓确认框对手价口径保证金与最大亏损预估（R2）
+
+- **用户可见行为**：
+  1. `POST /api/options/plans` 对所有手动开仓方案（`iron_condor`、`short_strangle`、`trend_m50`、`ai_custom`、`manual_custom`）在 `plan.taker` 同步附带对手价口径的风险预估字段：`estimatedMarginUsd`、`maxLossUsd`、`unboundedLoss` 与可选 `riskRefusal`；被动 `plan` 同步补全各开仓模式的 `maxLossUsd`（无界模式为 `null`）。平仓计划不附带开仓风险字段。
+  2. 服务端 `evaluateProposedRisk` 统一服务于 `proposedRisk`（含 `takerPreflight` 与下单前风险预留）与 `takerEstimate`（开仓方案预估），使用同一 `snapshot`、`marginContext()` 与既有 `reserveCustomRisk` / `reserveShortMargin` / `maximumLoss` 算子，确保预览数字与 `riskRefusal` 和提交时 `takerPreflight` 口径严格一致；`iron_condor` 另按同口径计算常规/组合保证金预估。服务端 `takerPreflight` 最终拦截语义与 `plan.hedge`（M50 / 自定义组合 BTC 永续）独立口径均保持不变。
+  3. `OptionsPlanDialog` 在勾选「对手价立即成交」时按对手价口径切换展示「预估保证金（对手价）」与「最大亏损 / 保守最大亏损（对手价）」（移除旧「按被动价」退让文案，仅对旧版未返回对手价风险字段的计划保留降级标注），并绑定 `planId` 防止跨方案残留勾选态；当 `riskRefusal` 非空时内联标红提示具体超限原因，同时在含 `plan.hedge` 时明确注明期权保证金与最大亏损估算不含同时下单的 BTC 永续。
+- **影响面与回滚**：涉及 `src/options/engine.ts`、`web/src/options/{options-types.ts,options-form.ts,OptionsPlanDialog.tsx,options.css}`、`test/options-taker-boundary.test.ts`、`test/options-form.test.ts`、`web/browser/options-taker.test.mjs`。无数据库或配置迁移，回滚至 `v0.381.1`（或本分支基线 `v0.381.0`）无需停仓或改配置。
+
+### #154 期权 AI 近期提案表纯前端只读展开完整详情（R1）
+
+- **用户可见行为**：
+  - 零后端接口改动、零新路由、零 SQLite 改动，直接复用 `GET /api/options/ai` 已下发的 `data.proposals` 与 `data.runs`。
+  - 在 `#/options/ai` 底部「运行状态、记忆与历史记录 → 近期提案」表中为每行提供只读「展开 / 收起」按钮，完整展示存档原文（市场判断、核心逻辑、止盈条件、失效/认错条件、风险提示、合约腿与逐腿理由）、生成时 BTC 指数快照与时间、风控拦截原因（`validationErrors`）、平仓目标（`closeGroupId`）以及关联 `taskId` / `runId`（若关联 `runs` 已清理则明确标注「运行记录已清理」，`close-all` 与空 `taskId` 均如实说明可核实范围，不用当前行情或设置回填）。
+  - 展开状态仅存本地 React 状态，轮询刷新不折叠不闪烁，零写入请求，桌面 1280 与手机 390 宽度均无整页横向溢出与 CSP 违例。
+- **影响面与回滚**：仅涉及 `web/src/options/{options-ai-form.ts,OptionsAi.tsx,options-ai.css}`、`test/options-ai-form.test.ts`、`web/browser/options-ai-multi-group.test.mjs`。纯前端只读展示，回滚直接切回上一版本即可。

@@ -2,7 +2,7 @@
 // multi-leg / cross-expiry proposals in a concise decision-first layout, manages schedule & risk guardrails, and
 // hands approved plans to OptionsPage's shared PlanDialog for manual live confirmation (never auto-executes).
 import './options-ai.css';
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { money, normalizeTrackedGroups, payoffAt, payoffCurve, quantityText, signedMoney, strategyName, utcMinute, utcTime } from './options-form.ts';
 import type { PaneRefreshRef, Plan } from './options-types.ts';
@@ -25,13 +25,17 @@ import {
   aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
+  describeProposalTaskLink,
+  effectiveAiProposalStatus,
   formatAiExpiryRemaining,
   formatAiLegLabel,
   formatAiSettingsSummary,
+  formatAiSnapshotSummary,
   isPlaceholderNote,
   matchCloseTargetGroups,
   optionsAiIgnorePath,
   parseAiSettingsDraft,
+  resolveProposalRun,
   summarizeProposalText,
   type AiSettingsDraft,
 } from './options-ai-form.ts';
@@ -125,6 +129,15 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
   const [editor, setEditor] = useState<{ baseRevision: number; baseSettings: AiSettings; draft: AiSettingsDraft } | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsConflict, setSettingsConflict] = useState(false);
+  const [expandedProposals, setExpandedProposals] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleProposal = (proposalId: string) => {
+    setExpandedProposals(prev => {
+      const next = new Set(prev);
+      if (next.has(proposalId)) next.delete(proposalId);
+      else next.add(proposalId);
+      return next;
+    });
+  };
 
   const mountedRef = useRef(true);
   const planRef = useRef<{ controller: AbortController; proposalId: string | null } | null>(null);
@@ -319,7 +332,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
 
   const expiryInfo = proposal ? formatAiExpiryRemaining(proposal.expiresAt, serverNow) : null;
-  const effectiveStatus = proposal && expiryInfo?.expired && proposal.status === 'active' ? 'expired' : proposal?.status ?? null;
+  const effectiveStatus = proposal ? effectiveAiProposalStatus(proposal, serverNow) : null;
   const thesisSum = proposal ? summarizeProposalText(proposal.output.thesis, 110) : null;
   const marketSum = proposal ? summarizeProposalText(proposal.output.marketAssessment, 110) : null;
   const tpSum = proposal ? summarizeProposalText(proposal.output.takeProfitCondition, 64) : null;
@@ -650,16 +663,131 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
         </div>
         <div className="ai-history-block">
           <h4>近期提案</h4>
-          {data.proposals.length ? <div className="ai-table-wrap"><table className="ai-table">
-            <thead><tr><th>时间 · UTC</th><th>动作</th><th>策略</th><th>合约腿</th><th>状态</th><th>任务</th></tr></thead>
-            <tbody>{data.proposals.map(item => <tr key={item.id}>
-              <td className="mono">{utcMinute(item.createdAt)}</td>
-              <td>{AI_ACTION_LABEL[item.output.action]}</td>
-              <td>{item.output.strategyLabel}{item.crossExpiry ? '（跨期）' : ''}</td>
-              <td className="ai-msg-cell mono">{item.output.legs.length ? item.output.legs.map(l => `${l.side === 'Buy' ? 'B' : 'S'} ${l.qty} ${l.symbol}`).join(' / ') : item.output.action === 'close' ? (item.output.closeGroupId === 'all' ? '平仓全部' : item.output.closeGroupId ? `平仓 #${item.output.closeGroupId}` : '平仓') : '--'}</td>
-              <td>{AI_STATUS_LABEL[item.status]}</td>
-              <td className="mono">{item.taskId ?? '--'}</td>
-            </tr>)}</tbody>
+          {data.proposals.length ? <div className="ai-table-wrap"><table className="ai-table ai-proposals-table">
+            <thead><tr><th>时间 · UTC</th><th>动作</th><th>策略</th><th>合约腿</th><th>状态</th><th>任务</th><th>详情</th></tr></thead>
+            <tbody>{data.proposals.map(item => {
+              const expanded = expandedProposals.has(item.id);
+              const detailId = `ai-proposal-detail-${item.id}`;
+              const rowStatus = effectiveAiProposalStatus(item, serverNow);
+              const snapshotInfo = formatAiSnapshotSummary(item.snapshotIndex, item.snapshotAt);
+              const runInfo = resolveProposalRun(item, data.runs);
+              const taskInfo = describeProposalTaskLink(item);
+              const refTime = item.snapshotAt ?? item.createdAt;
+              return <Fragment key={item.id}>
+                <tr className={expanded ? 'ai-history-row is-expanded' : 'ai-history-row'}>
+                  <td className="mono">{utcMinute(item.createdAt)}</td>
+                  <td>{AI_ACTION_LABEL[item.output.action]}</td>
+                  <td>{item.output.strategyLabel}{item.crossExpiry ? '（跨期）' : ''}</td>
+                  <td className="ai-msg-cell mono">{item.output.legs.length ? item.output.legs.map(l => `${l.side === 'Buy' ? 'B' : 'S'} ${l.qty} ${l.symbol}`).join(' / ') : item.output.action === 'close' ? (item.output.closeGroupId === 'all' ? '平仓全部' : item.output.closeGroupId ? `平仓 #${item.output.closeGroupId}` : '平仓') : '--'}</td>
+                  <td>{AI_STATUS_LABEL[rowStatus]}</td>
+                  <td className="mono">{item.taskId ? <a href="#/options/orders">{item.taskId}</a> : '--'}</td>
+                  <td><button type="button" className="ai-history-toggle" aria-expanded={expanded} aria-controls={detailId} aria-label={`${expanded ? '收起' : '展开'}提案 #${item.id} 详情`} onClick={() => toggleProposal(item.id)}>{expanded ? '收起' : '展开'}</button></td>
+                </tr>
+                {expanded ? <tr className="ai-history-detail-row">
+                  <td colSpan={7} className="ai-history-detail-cell">
+                    <div id={detailId} className="ai-history-detail" role="region" aria-label={`历史提案 #${item.id} 完整只读详情`}>
+                      <div className="ai-history-detail-head">
+                        <div className="ai-verdict-row">
+                          <span className={`ai-verdict-badge action-${item.output.action}`}>{AI_ACTION_LABEL[item.output.action]}</span>
+                          <span className={`ai-pill ${rowStatus === 'active' ? 'ok' : rowStatus === 'invalid' || rowStatus === 'expired' ? 'err' : ''}`}>{AI_STATUS_LABEL[rowStatus]}</span>
+                          {item.riskType ? <span className={`ai-pill ${item.riskType === 'naked_short' ? 'warn' : item.riskType === 'calendar_covered' ? 'info' : ''}`}>{AI_RISK_TYPE_LABEL[item.riskType]}</span> : null}
+                          {item.crossExpiry ? <span className="ai-pill info">跨到期日</span> : null}
+                          <span className="ai-pill">{item.trigger === 'scheduled' ? '定时触发' : '手动触发'}</span>
+                          <span className="ai-pill">只读记录</span>
+                        </div>
+                        <h5 className="ai-history-detail-title">{item.output.title || item.output.strategyLabel}</h5>
+                        <p className="ai-submeta">
+                          <b>{item.output.strategyLabel}</b>
+                          <span>{AI_DIRECTION_LABEL[item.output.direction]} · {AI_CONFIDENCE_LABEL[item.output.confidence]}</span>
+                          <span className="mono">#{item.id}</span>
+                          <span>创建 {utcMinute(item.createdAt)} UTC</span>
+                          <span>有效至 {utcMinute(item.expiresAt)} UTC</span>
+                          {item.executedAt ? <span>提交执行 {utcMinute(item.executedAt)} UTC</span> : null}
+                          {item.ignoredAt ? <span>已忽略 {utcMinute(item.ignoredAt)} UTC</span> : null}
+                        </p>
+                      </div>
+
+                      {item.validationErrors.length ? <div className="ai-banner error" role="status">
+                        <strong>生成时风控拦截原因</strong>
+                        <ul>{item.validationErrors.map(err => <li key={err}>{err}</li>)}</ul>
+                      </div> : null}
+
+                      {item.output.action === 'close' ? <div className="ai-history-section">
+                        <h6>平仓目标</h6>
+                        <p>{aiCloseTargetLabel(item.output.closeGroupId)}</p>
+                      </div> : null}
+
+                      <div className="ai-history-detail-grid">
+                        <div className="ai-history-section">
+                          <h6>市场判断</h6>
+                          <p>{item.output.marketAssessment.trim() || '未记录'}</p>
+                        </div>
+                        <div className="ai-history-section">
+                          <h6>核心逻辑</h6>
+                          <p>{item.output.thesis.trim() || '未记录'}</p>
+                        </div>
+                        <div className="ai-history-section">
+                          <h6>止盈条件</h6>
+                          <p>{item.output.takeProfitCondition.trim() || '未记录'}</p>
+                        </div>
+                        <div className="ai-history-section">
+                          <h6>失效 / 认错条件</h6>
+                          <p>{item.output.invalidationCondition.trim() || '未记录'}</p>
+                        </div>
+                        <div className="ai-history-section ai-history-section-wide">
+                          <h6>风险提示</h6>
+                          <p>{item.output.riskNotes.trim() || '未记录'}</p>
+                        </div>
+                      </div>
+
+                      {item.output.legs.length ? <div className="ai-history-section">
+                        <h6>合约腿与理由（{item.output.legs.length} 腿）</h6>
+                        <ul className="ai-history-legs">
+                          {item.output.legs.map(leg => {
+                            const label = formatAiLegLabel(leg.symbol, null, null, refTime);
+                            return <li key={`${item.id}|${leg.symbol}|${leg.side}`}>
+                              <div className="ai-history-leg-head">
+                                <span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span>
+                                <strong className="mono">{quantityText(leg.qty)} BTC</strong>
+                                <span className="mono">{label.title}</span>
+                                {label.subtitle ? <span className="ai-history-leg-sym mono">{label.subtitle}</span> : null}
+                                {label.dte ? <span className="ai-leg-dte">生成时 DTE {label.dte}</span> : null}
+                              </div>
+                              <p className="ai-history-leg-rationale">{leg.rationale.trim() || '未填写理由'}</p>
+                            </li>;
+                          })}
+                        </ul>
+                      </div> : null}
+
+                      <div className="ai-history-provenance">
+                        <div className="ai-history-prov-item">
+                          <span>生成时指数快照</span>
+                          <strong className="mono">{snapshotInfo.hasSnapshot ? `BTC ${snapshotInfo.indexText}` : snapshotInfo.indexText}</strong>
+                          <small>快照时间：{snapshotInfo.atText}（原始盘口与历史上限未单独归档，不以当前行情或设置回填）</small>
+                        </div>
+                        <div className="ai-history-prov-item">
+                          <span>关联执行任务</span>
+                          <strong className="mono">{taskInfo.taskId ? <a href="#/options/orders">{taskInfo.taskId}</a> : '无'}</strong>
+                          <small>{taskInfo.note}</small>
+                        </div>
+                        <div className="ai-history-prov-item">
+                          <span>关联分析运行</span>
+                          <div className="ai-history-run-line">
+                            <strong className="mono">{item.runId}</strong>
+                            {runInfo.found
+                              ? <span className={`ai-pill ${runInfo.run.status === 'succeeded' ? 'ok' : runInfo.run.status === 'failed' || runInfo.run.status === 'auth_expired' ? 'err' : ''}`}>{AI_RUN_STATUS_LABEL[runInfo.run.status]}</span>
+                              : <span className="ai-pill warn">{runInfo.missingLabel}</span>}
+                          </div>
+                          <small>{runInfo.found
+                            ? `${runInfo.run.trigger === 'scheduled' ? '定时' : '手动'} · ${utcMinute(runInfo.run.startedAt)} UTC${runInfo.run.durationMs !== null ? ` · ${(runInfo.run.durationMs / 1000).toFixed(1)}s` : ''} · ${runInfo.run.provider}${runInfo.run.model ? ` / ${runInfo.run.model}` : ''} · 期限 ${runInfo.run.chainExpiries} / 快讯 ${runInfo.run.newsCount}${runInfo.run.error ? ` · ${runInfo.run.error}` : ''}`
+                            : '关联运行记录已从近期运行列表清理，仅保留提案本身已存档字段。'}</small>
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                </tr> : null}
+              </Fragment>;
+            })}</tbody>
           </table></div> : <p className="muted">暂无历史提案</p>}
         </div>
         <div className="ai-history-block">

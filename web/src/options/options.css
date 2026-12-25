@@ -701,6 +701,9 @@
 .options-desk .plan-floor-value.loss{color:var(--negative)}
 .options-desk .plan-floor-value.neutral{color:var(--text)}
 .options-desk .plan-floor-detail{font-size:11px;color:var(--quiet);line-height:1.5;overflow-wrap:anywhere}
+.options-desk .plan-taker-refusal{margin:10px 0 4px;padding:10px 12px;border:1px solid var(--error-border);border-radius:var(--radius-sm);background:var(--error-soft);color:var(--error);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.options-desk .plan-taker-refusal strong{display:block;font-weight:600}
+.options-desk .plan-taker-refusal p{margin:4px 0 0}
 @media (max-width:760px){
   .options-desk #planAllowance{font-size:16px}
   .options-desk .plan-unit-btn,.options-desk .plan-preset-btn{min-height:36px}

@@ -88,6 +88,8 @@ async function assertPassive(dialog, parts, plan) {
   assert.equal(await dialog.locator('.plan-leg small').filter({ hasText: /^对手价 / }).count(), 0);
   assert.ok(await dialog.locator('.plan-leg small').filter({ hasText: /^参考价 / }).count() >= 1);
   assert.equal(await dialog.getByText('预估保证金（按被动价）').count(), 0);
+  assert.equal(await dialog.getByText('预估保证金（对手价）').count(), 0);
+  assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
   assert.doesNotMatch(await note.innerText(), /已选对手价立即成交/);
 }
 
@@ -122,10 +124,17 @@ test('#156 对手价勾选框默认未勾，切换改预估与底线、复位让
   assert.match(await p.floor.innerText(), new RegExp(floorTextFor(plan.taker.minNetIncomeUsd).replace(/[+.$()]/g, '\\$&')), '换成对手价默认底线');
   assert.ok(await dialog.locator('.plan-leg small').filter({ hasText: /^对手价 / }).count() >= 1);
   assert.equal(await dialog.locator('.plan-leg small').filter({ hasText: /^参考价 / }).count(), 0);
-  await dialog.getByText('预估保证金（按被动价）').waitFor();
+  assert.equal(await dialog.getByText('预估保证金（按被动价）').count(), 0, '新方案不再展示按被动价退让文案');
+  await dialog.getByText('预估保证金（对手价）').waitFor();
+  await dialog.getByText('最大亏损（对手价）').waitFor();
+  const amountsText = await dialog.locator('.plan-amounts').innerText();
+  const fmtMoney = (v) => `$${Math.round(v * 100) / 100 === Math.trunc(v) ? Math.trunc(v).toLocaleString('en-US') : Number(v.toFixed(2)).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  assert.ok(amountsText.includes(fmtMoney(plan.taker.estimatedMarginUsd)), `应展示对手价保证金 ${plan.taker.estimatedMarginUsd}：${amountsText}`);
+  assert.ok(amountsText.includes(fmtMoney(plan.taker.maxLossUsd)), `应展示对手价最大亏损 ${plan.taker.maxLossUsd}：${amountsText}`);
   const note = await p.note.innerText();
-  assert.match(note, /已选对手价立即成交：以上价格与金额按当前卖一 \/ 买一估算，比被动挂单少 /);
-  assert.match(note, /服务端按对手价核对上限/);
+  assert.match(note, /已选对手价立即成交：以上价格、金额、保证金与最大亏损均按当前卖一 \/ 买一估算/);
+  assert.match(note, /最终提交时服务端仍按实时对手价核对上限/);
+  assert.match(note, /比被动挂单少 /);
 
   // Switching back restores every passive figure and again drops the confirmation.
   await p.confirm.check();
@@ -594,5 +603,120 @@ test('平仓对手价立即成交与跟价超时展示：弹窗勾选切换底�
   const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
   assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
   void fake;
+});
+
+test('#160 对手价风险预估弹窗：超限内联标红、无界亏损标识、永续独立口径说明及 1280/390 无溢出无 CSP 违例', async t => {
+  const { page, risk, dialog, openPlan, parts } = await desk(t);
+  const cspViolations = [];
+  page.on('console', msg => { if (/Content Security Policy/i.test(msg.text())) cspViolations.push(msg.text()); });
+  await page.evaluate(() => {
+    window.__cspViolations = [];
+    document.addEventListener('securitypolicyviolation', event => { window.__cspViolations.push(event.violatedDirective); });
+  });
+
+  // Inject two opening plan fixtures: (1) M50 with perp hedge + taker riskRefusal, (2) short_strangle unboundedLoss.
+  let planCall = 0;
+  await page.route('**/api/options/plans', async route => {
+    const response = await route.fetch();
+    const basePlan = await response.json();
+    planCall += 1;
+    if (planCall === 1) {
+      await route.fulfill({
+        response,
+        json: {
+          ...basePlan,
+          planId: '1'.repeat(32),
+          estimatedMarginUsd: 1_950,
+          maxLossUsd: 97_000,
+          unboundedLoss: false,
+          hedge: {
+            ratioPct: 50, symbol: 'BTCUSDT', side: 'Sell', targetQty: '0.5', heldQty: '0', orderQty: '0.5',
+            referencePrice: '99900', notionalUsd: 49_950, note: null,
+          },
+          taker: {
+            ...basePlan.taker,
+            estimatedMarginUsd: 2_120.5,
+            maxLossUsd: 97_020,
+            unboundedLoss: false,
+            riskRefusal: '执行价使卖腿保证金 2120.50 超过预算 2000',
+          },
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      response,
+      json: {
+        ...basePlan,
+        planId: '2'.repeat(32),
+        mode: 'short_strangle',
+        estimatedMarginUsd: 3_400,
+        maxLossUsd: null,
+        unboundedLoss: true,
+        taker: {
+          ...basePlan.taker,
+          estimatedMarginUsd: 3_620,
+          maxLossUsd: null,
+          unboundedLoss: true,
+          riskRefusal: null,
+        },
+      },
+    });
+  });
+
+  await risk.check();
+  await openPlan();
+  const p = parts();
+  // Passive view: passive margin/loss shown, no refusal banner, M50 perp disclaimer present.
+  await visibleText(dialog.locator('.plan-amounts'), /\$1,950/);
+  await visibleText(dialog.locator('.plan-amounts'), /\$97,000/);
+  assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
+  await visibleText(p.note, /以上期权保证金与最大亏损估算不含同时下的 BTC 永续/);
+
+  // Enable taker -> switches to taker figures & displays inline red riskRefusal alert.
+  await p.taker.check();
+  await visibleText(dialog.locator('.plan-amounts'), /预估保证金（对手价）/);
+  await visibleText(dialog.locator('.plan-amounts'), /\$2,120\.5/);
+  await visibleText(dialog.locator('.plan-amounts'), /\$97,020/);
+  const refusalBox = dialog.locator('#planTakerRefusal');
+  await refusalBox.waitFor();
+  assert.equal(await refusalBox.getAttribute('role'), 'alert');
+  await visibleText(refusalBox, /执行价使卖腿保证金 2120\.50 超过预算 2000/);
+
+  // 1280px & 390px viewport checks with refusal alert visible.
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const metrics = await dialog.evaluate(el => ({
+      dialogOverflow: el.scrollWidth - el.clientWidth,
+      pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    assert.ok(metrics.dialogOverflow <= 1, `${width}px 对手价超限弹窗不应横向溢出：${metrics.dialogOverflow}`);
+    assert.ok(metrics.pageOverflow <= 1, `${width}px 页面不应横向溢出：${metrics.pageOverflow}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 844 });
+
+  // Uncheck taker -> refusal alert clears immediately and passive figures return.
+  await p.taker.uncheck();
+  assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
+  await visibleText(dialog.locator('.plan-amounts'), /\$1,950/);
+
+  // Close and open second plan (short_strangle unbounded): taker resets to unchecked, unbounded shows 无上限 cleanly.
+  await p.taker.check();
+  await refusalBox.waitFor();
+  await dialog.getByRole('button', { name: '关闭' }).click();
+  await dialog.waitFor({ state: 'hidden' });
+
+  await openPlan();
+  assert.equal(await p.taker.isChecked(), false, '新计划默认回到被动价且不残留上一计划的拒因');
+  assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
+  await visibleText(dialog.locator('.plan-amounts'), /无上限/);
+  await visibleText(dialog.locator('.plan-amounts'), /\$3,400/);
+  await p.taker.check();
+  await visibleText(dialog.locator('.plan-amounts'), /\$3,620/);
+  await visibleText(dialog.locator('.plan-amounts'), /无上限/);
+  assert.equal(await dialog.locator('#planTakerRefusal').count(), 0);
+
+  const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
+  assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
 });
 });

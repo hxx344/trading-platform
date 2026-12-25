@@ -531,4 +531,152 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await visibleText(expPage.locator('.ai-verdict-row'), /已过期/);
     assert.equal(await expPage.getByRole('button', { name: '带入确认框新增开仓' }).isDisabled(), true, '过期提案禁止点击开仓');
   });
+
+  test('#154 近期提案表只读展开完整详情：保留原文、拦截原因、运行清理标记与 close-all 提示，零写入且 1280/390 无溢出无 CSP 违例', async t => {
+    const { site, at, group1Id } = await setupMultiGroupSite(t, 'close_all');
+    const page = await openPage(t, browser, site, viewport);
+    await freeze(page, new Date(at).toISOString());
+    const cspViolations = [];
+    page.on('console', msg => { if (/Content Security Policy/i.test(msg.text())) cspViolations.push(msg.text()); });
+    await page.evaluate(() => {
+      window.__cspViolations = [];
+      document.addEventListener('securitypolicyviolation', event => { window.__cspViolations.push(event.violatedDirective); });
+    });
+
+    const writeRequests = [];
+    page.on('request', req => {
+      if (req.method() !== 'GET' && req.method() !== 'HEAD') writeRequests.push(`${req.method()} ${req.url()}`);
+    });
+
+    // Augment GET /api/options/ai with rich historical proposals (executed + retained run, ignored + pruned run, invalid + validationErrors, close-all executed).
+    await page.route('**/api/options/ai', async route => {
+      const response = await route.fetch();
+      const view = await response.json();
+      view.runs = [
+        {
+          id: 'run1111111111111', trigger: 'manual', startedAt: at - 65_000, finishedAt: at - 60_000,
+          status: 'succeeded', durationMs: 5_000, provider: 'fake-agy', model: 'gemini-2.5-pro',
+          proposalId: '1111111111111111', error: null, newsCount: 4, chainExpiries: 6,
+        },
+      ];
+      view.proposals = [
+        ...view.proposals,
+        {
+          id: '9999999999999999', runId: 'run-pruned-00001', createdAt: at - 120_000, expiresAt: at - 10_000,
+          trigger: 'scheduled', status: 'ignored', fingerprint: 'fp-ignored-hist',
+          output: {
+            action: 'open', closeGroupId: null, title: '被忽略的历史铁鹰提案', strategyLabel: '卖近买远日历',
+            direction: 'neutral', confidence: 'medium',
+            marketAssessment: '历史快照下近月 IV 偏高 4.2%，远月流动性良好。',
+            thesis: '完整历史核心逻辑：利用近月到期前加速衰减获取时间价值，同时用远月买腿封顶风险。',
+            takeProfitCondition: '组合净浮盈达到权利金 45% 时分批止盈',
+            invalidationCondition: 'BTC 现货有效突破 108,500 USD 或跌破 91,500 USD 立即认错',
+            riskNotes: '近月到期后若继续持有远月存在二次波动路径风险',
+            legs: [
+              { symbol: G1_NEAR, side: 'Sell', qty: '0.1', rationale: '卖出近月高 IV 合约收取时间价值' },
+              { symbol: G1_FAR, side: 'Buy', qty: '0.1', rationale: '买入远月同向合约提供期限保护' },
+            ],
+          },
+          snapshotIndex: 99_420.5, snapshotAt: at - 120_000, riskType: 'calendar_covered', crossExpiry: true,
+          validationErrors: [], taskId: null, ignoredAt: at - 90_000, executedAt: null,
+        },
+        {
+          id: 'aaaaaaaaaaaaaaaa', runId: 'run-pruned-00002', createdAt: at - 180_000, expiresAt: at - 60_000,
+          trigger: 'manual', status: 'invalid', fingerprint: 'fp-invalid-hist',
+          output: {
+            action: 'open', closeGroupId: null, title: '风控拦截的历史提案', strategyLabel: '裸卖宽跨',
+            direction: 'volatility', confidence: 'low',
+            marketAssessment: '历史隐波飙升。', thesis: '尝试双卖收高权利金。',
+            takeProfitCondition: '回落 30% 平仓', invalidationCondition: '单边涨跌超 5%', riskNotes: '上方亏损无上限',
+            legs: [{ symbol: G3_CALL, side: 'Sell', qty: '1', rationale: '高波卖 Call' }],
+          },
+          snapshotIndex: null, snapshotAt: null, riskType: 'naked_short', crossExpiry: false,
+          validationErrors: ['AI 提案设置当前禁止包含未对冲卖出腿的组合', '预留保证金超过账户上限'],
+          taskId: null, ignoredAt: null, executedAt: null,
+        },
+        {
+          id: 'bbbbbbbbbbbbbbbb', runId: 'run-pruned-00003', createdAt: at - 240_000, expiresAt: at - 120_000,
+          trigger: 'manual', status: 'executed', fingerprint: 'fp-closeall-hist',
+          output: {
+            action: 'close', closeGroupId: 'all', title: '历史全平提案', strategyLabel: '全部止盈',
+            direction: 'neutral', confidence: 'high',
+            marketAssessment: '事件前降敞口。', thesis: '分批平掉全部持仓。',
+            takeProfitCondition: '已达目标', invalidationCondition: '无', riskNotes: '逐组确认',
+            legs: [],
+          },
+          snapshotIndex: 100_800, snapshotAt: at - 240_000, riskType: null, crossExpiry: false,
+          validationErrors: [], taskId: group1Id, ignoredAt: null, executedAt: at - 200_000,
+        },
+      ];
+      await route.fulfill({ response, json: view });
+    });
+
+    await page.goto(site.origin + '/#/options/ai');
+    const historyDetails = page.locator('details.ai-details').filter({ hasText: '运行状态、记忆与历史记录' });
+    await historyDetails.locator('> summary').click();
+    const proposalsTable = historyDetails.locator('table.ai-proposals-table');
+    await proposalsTable.waitFor();
+
+    // 1) Expand executed proposal with retained run (1111111111111111)
+    const toggle1 = proposalsTable.getByRole('button', { name: '展开提案 #1111111111111111 详情' });
+    await toggle1.click();
+    const detail1 = proposalsTable.locator('#ai-proposal-detail-1111111111111111');
+    await detail1.waitFor();
+    await visibleText(detail1, /近月偏高/);
+    await visibleText(detail1, /卖近买远/);
+    await visibleText(detail1, /浮盈 40%/);
+    await visibleText(detail1, /跌破 95k/);
+    await visibleText(detail1, /run1111111111111/);
+    await visibleText(detail1, /gemini-2\.5-pro/);
+    await visibleText(detail1, new RegExp(group1Id));
+    assert.equal(await detail1.getByText('运行记录已清理').count(), 0);
+
+    // 2) Expand ignored proposal with pruned run (9999999999999999)
+    await proposalsTable.getByRole('button', { name: '展开提案 #9999999999999999 详情' }).click();
+    const detailIgnored = proposalsTable.locator('#ai-proposal-detail-9999999999999999');
+    await detailIgnored.waitFor();
+    await visibleText(detailIgnored, /历史快照下近月 IV 偏高 4\.2%/);
+    await visibleText(detailIgnored, /利用近月到期前加速衰减获取时间价值/);
+    await visibleText(detailIgnored, /BTC 现货有效突破 108,500 USD/);
+    await visibleText(detailIgnored, /卖出近月高 IV 合约收取时间价值/);
+    await visibleText(detailIgnored, /BTC 99,420\.50/);
+    await visibleText(detailIgnored, /run-pruned-00001/);
+    await visibleText(detailIgnored, /运行记录已清理/);
+    await visibleText(detailIgnored, /零成交失败\/停止后已恢复/);
+
+    // 3) Expand invalid proposal (aaaaaaaaaaaaaaaa) -> validationErrors & missing snapshot
+    await proposalsTable.getByRole('button', { name: '展开提案 #aaaaaaaaaaaaaaaa 详情' }).click();
+    const detailInvalid = proposalsTable.locator('#ai-proposal-detail-aaaaaaaaaaaaaaaa');
+    await detailInvalid.waitFor();
+    await visibleText(detailInvalid, /生成时风控拦截原因/);
+    await visibleText(detailInvalid, /禁止包含未对冲卖出腿/);
+    await visibleText(detailInvalid, /未记录/);
+    await visibleText(detailInvalid, /运行记录已清理/);
+
+    // 4) Expand close-all executed proposal (bbbbbbbbbbbbbbbb) -> close-all caveat
+    await proposalsTable.getByRole('button', { name: '展开提案 #bbbbbbbbbbbbbbbb 详情' }).click();
+    const detailCloseAll = proposalsTable.locator('#ai-proposal-detail-bbbbbbbbbbbbbbbb');
+    await detailCloseAll.waitFor();
+    await visibleText(detailCloseAll, /close-all 分次平仓仅记录最后一次提交的任务编号/);
+
+    // 5) Background poll preserves expanded state without collapsing or triggering any write
+    await page.clock.fastForward(10_500);
+    await detailIgnored.waitFor({ state: 'visible' });
+    await detailInvalid.waitFor({ state: 'visible' });
+    assert.deepEqual(writeRequests, [], '只读展开与轮询不得触发任何写入请求');
+
+    // 6) Verify 1280px & 390px viewports have zero page-level horizontal overflow and zero CSP violations
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflow <= 1, `${width}px 下展开历史提案详情不应整页横向溢出（overflow=${overflow}）`);
+    }
+
+    // 7) Collapse cleanly restores button state
+    await proposalsTable.getByRole('button', { name: '收起提案 #9999999999999999 详情' }).click();
+    await detailIgnored.waitFor({ state: 'detached' });
+    assert.deepEqual(writeRequests, []);
+    const runtimeViolations = await page.evaluate(() => window.__cspViolations ?? []);
+    assert.deepEqual([...cspViolations, ...runtimeViolations], [], '零 CSP 违例');
+  });
 });

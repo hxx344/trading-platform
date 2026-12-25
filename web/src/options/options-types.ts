@@ -97,12 +97,17 @@ export interface CustomPreviewView {
 }
 
 export interface PlanLeg { symbol: string; side: Side; qty: string; expiry: number; strike: number; optionType: OptionType; referencePrice: number }
+export interface PlanTaker {
+  prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number;
+  minNetIncomeUsd: number | null; maxNetCostUsd?: number | null; thin: string[];
+  estimatedMarginUsd?: number; maxLossUsd?: number | null; unboundedLoss?: boolean; riskRefusal?: string | null;
+}
 export interface Plan {
   planId: string; operation: 'open' | 'close'; mode: TaskStrategyMode; createdAt: number; expiresAt: number; legs: PlanLeg[];
   estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; estimatedMarginUsd: number; unboundedLoss: boolean;
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null;
   /** Manual opening or closing: the estimate when each leg is sent once as an IOC at the far side of the book. */
-  taker?: { prices: Record<string, number>; estimatedGrossUsd: number; estimatedFeeUsd: number; estimatedNetUsd: number; minNetIncomeUsd: number | null; maxNetCostUsd?: number | null; thin: string[] };
+  taker?: PlanTaker;
   /** M50 opening with the BTC perpetual asked for: what would be sent if the option leg fills in full. */
   hedge?: PlanHedge;
   proposalId?: string;

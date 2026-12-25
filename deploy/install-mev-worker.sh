@@ -238,9 +238,11 @@ read_worker_state() {
   done <<<"$snapshot"
   service_active_state=$active
   if [[ $load == not-found && $active == inactive && ( -z $enabled || $enabled == not-found ) && ! -e $UNIT_FILE && ! -L $UNIT_FILE ]]; then
+    # EXIT 回滚时明确返回本次核对状态，不让安装命令的失败状态成为回读结果。
+    [[ $rc == 0 || $rc == 4 ]] || return 1
     service_running=0
     service_enabled=not-found
-    [[ $rc == 0 || $rc == 4 ]]; return
+    return 0
   fi
   [[ $rc == 0 && $load == loaded && -f $UNIT_FILE ]] || return 1
   case $active in active) service_running=1 ;; inactive|failed) service_running=0 ;; *) return 1 ;; esac
@@ -296,7 +298,13 @@ rollback_worker() {
       fi
     fi
     if ((activation_started)); then
-      read_worker_state && [[ $service_running == "$was_active" && $service_enabled == "$was_enabled" ]] || restore_failed=1
+      if ! read_worker_state; then
+        log "回滚重载后无法读取 $SERVICE 的服务状态。"
+        restore_failed=1
+      elif [[ $service_running != "$was_active" || $service_enabled != "$was_enabled" ]]; then
+        log "回滚后 $SERVICE 运行状态或启用方式不符，请核对服务。"
+        restore_failed=1
+      fi
     fi
   fi
   return "$restore_failed"

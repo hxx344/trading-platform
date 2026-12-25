@@ -824,6 +824,10 @@ test('R3 #90 / #277: install-mev-worker.sh 首次失败先停止并禁用再删 
   assert.match(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return \$\?; fi/);
   assert.doesNotMatch(script, /if \[\[ ! -f "\$src" \]\]; then rm -f -- "\$dst"; return 0; fi/);
 
+  // 脚本安装失败后仍在 EXIT 处理器中回读，not-found 明确区分正常缺失和查询报错。
+  const readState = script.match(/read_worker_state\(\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(readState, /\[\[ \$rc == 0 \|\| \$rc == 4 \]\] \|\| return 1[\s\S]*service_enabled=not-found\s+return 0/);
+
   // 2) 首次安装没有持久链接。停服和移除候选链接都必须早于删除 unit，不能在删除后再 disable。
   //    deploy/test-install.sh 第 8 部分另外核对首次安装、六种原状态的重启与健康检查故障。
   const fnMatch = script.match(/rollback_worker\(\)\s*\{[\s\S]*?\n\}/);

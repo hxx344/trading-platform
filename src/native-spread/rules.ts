@@ -593,9 +593,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         periodKey: signal.periodKey,
       });
       if (advanceStreak) {
+        const candidates = hooks.boundVenues?.();
         const switchCandidate = streak.shouldExit
           ? (hooks.fundingSwitch?.(rule.ticket, signal.gapPct)
-            ?? (hooks.funding ? detectFundingLegSwitchFromSignal(rule.ticket, signal.gapPct, guard, hooks.funding) : null))
+            ?? (hooks.funding ? detectFundingLegSwitchFromSignal(rule.ticket, signal.gapPct, guard, hooks.funding, candidates) : null))
           : undefined;
         const switchInfo = switchCandidate ? {
           longVenue: switchCandidate.longVenue, shortVenue: switchCandidate.shortVenue,
@@ -744,6 +745,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
   }
   function pauseForAdl(pair: NativePair, reason: string): string | null {
+    let pausedId: string | null = null;
     for (const rule of active()) {
       if (!sameNativePair(pair, rule.ticket)) continue;
       if (rule.phase === 'waiting' || rule.phase === 'holding') {
@@ -758,10 +760,18 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         lastVarPollAt.delete(rule.id);
         openChecks.delete(rule.id);
         sources.delete(rule.id);
-        return rule.id;
+        pausedId ??= rule.id;
+      } else if (rule.phase === 'working' && !rule.stopping) {
+        rule.stopping = true;
+        rule.positionVerified = false;
+        rule.note = `等待在途任务结清后停止：${reason}`;
+        update(rule);
+        openChecks.delete(rule.id);
+        sources.delete(rule.id);
+        pausedId ??= rule.id;
       }
     }
-    return null;
+    return pausedId;
   }
   return { guard, start, stop, pauseForAdl, resetOpenObservations,
     readPublic: (id: string) => view(read(id)),

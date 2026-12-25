@@ -165,6 +165,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
       const hooks = {
         now, fence: pairExecution.fence, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkPairBooks,
+        boundVenues: () => activeNativeBindings().map(binding => binding.venue),
         async preview(...args: Parameters<typeof prepareNative>) {
           const { plan, quoteEvidence } = await prepareNative(...args);
           return { ...plan, quoteEvidence };
@@ -319,6 +320,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const plan = currentPreview(id, session);
       if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
       checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
+      adlGuard?.guardPair(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
       pairExecution.checkPreviewLegs(plan.legs);
       return plan as PairPreview;
     });
@@ -540,6 +542,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     accountChanged() { nativePortfolioDirty = true; },
     jobFinalized(job: Job) {
       if (job.market !== 'native') return;
+      adlGuard?.noteLocalJobSettled(job.legs.map(leg => ({ accountKey: leg.accountKey, symbol: leg.symbol })));
       nativePortfolioDirty = true;
       if (listening && job.legs[0].nativeLead?.automatic) rulesWake.push(job.id);
     },

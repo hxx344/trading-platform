@@ -4047,13 +4047,27 @@ export function createLiveTrader(deps: LiveDeps) {
       const preparedClosedVersion = store.liveClosedVersion?.() ?? null;
       const preparedKeys = hotMemo.keys?.keys ?? null;
       const snapQuote = (q: ReturnType<LiveDeps['quote']>) =>
-        q ? { bid: q.bid, ask: q.ask, at: q.at, changedAt: q.changedAt, src: q.src ?? null, deliveryLagMs: q.deliveryLagMs ?? null, streamLagMs: q.streamLagMs ?? null } : null;
+        q
+          ? {
+              bid: q.bid,
+              ask: q.ask,
+              bidSz: q.bidSz ?? null,
+              askSz: q.askSz ?? null,
+              at: q.at,
+              changedAt: q.changedAt,
+              src: q.src ?? null,
+              deliveryLagMs: q.deliveryLagMs ?? null,
+              streamLagMs: q.streamLagMs ?? null,
+            }
+          : null;
       const sameQuote = (a: ReturnType<typeof snapQuote>, b: ReturnType<LiveDeps['quote']>) =>
         a === null
           ? b === null
           : (b !== null
             && a.bid === b.bid
             && a.ask === b.ask
+            && a.bidSz === (b.bidSz ?? null)
+            && a.askSz === (b.askSz ?? null)
             && a.at === b.at
             && a.changedAt === b.changedAt
             && a.src === (b.src ?? null)

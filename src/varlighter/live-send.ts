@@ -26,7 +26,7 @@ export function startCommittedOrders<T extends CommittedOrder>(
     signalFor: () => AbortSignal;
     batchGuard: () => () => void;
     beforeSend: (entry: T) => void;
-    /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；batch 触发 1 次，individual 逐腿触发（最多各 1 次，调用方自行防重）。 */
+    /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；batch 及 individual 全部腿均发出后仅触发 1 次（若任一腿未发出则交由调用方 `finally` 兜底）。 */
     onDispatched?: () => void;
   },
 ): OrderDispatch {
@@ -42,12 +42,23 @@ export function startCommittedOrders<T extends CommittedOrder>(
     }));
     return { mode: 'batch', response: trader.placeBatch(batch, options.signalFor, options.batchGuard(), options.onDispatched) };
   }
-  const responses = orders.map(async entry => {
+  const dispatched = options.onDispatched ? new Set<number>() : null;
+  let fired = false;
+  const responses = orders.map(async (entry, index) => {
     const trader = options.traderFor(entry.venue);
+    const onLegDispatched = dispatched && options.onDispatched
+      ? () => {
+          dispatched.add(index);
+          if (!fired && dispatched.size === orders.length) {
+            fired = true;
+            options.onDispatched!();
+          }
+        }
+      : undefined;
     const outcome = await trader.place({
       ...pendingVenueOrder(entry.pend, entry.info),
       beforeSend: () => options.beforeSend(entry),
-      ...(options.onDispatched ? { onDispatched: options.onDispatched } : {}),
+      ...(onLegDispatched ? { onDispatched: onLegDispatched } : {}),
     }, options.signalFor);
     if (entry.pend.accountIndex === undefined) {
       const bound = (trader as { boundAccountOf?: (clientId: number) => number | null }).boundAccountOf?.(entry.pend.clientId);

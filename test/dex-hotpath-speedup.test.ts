@@ -27,7 +27,9 @@ import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from 
 import { BaselineTracker, LIVE_BASELINE_GAP_MS } from '../src/varlighter/stats.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
-import { createWarmRunner, type WarmWorkerLike } from '../src/varlighter/warm-worker.ts';
+import { startCommittedOrders } from '../src/varlighter/live-send.ts';
+import { createEntropyTrader } from '../src/varlighter/orders.ts';
+import { createWarmRunner, runWarmTrackerJob, type WarmWorkerLike } from '../src/varlighter/warm-worker.ts';
 
 const T0 = Date.parse('2026-11-23T15:00:00Z'); // 周一纽约 10:00（盘中）
 const DAY = 86_400_000;
@@ -1229,8 +1231,8 @@ test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof
     guard!();
   }
 
-  // 3) live.ts：runSyncFastGuard 拦截 deadlineAt / deadlineMono / stateEpoch；sameSyncPrepare 拦截 snapshot 引用替换 / externalBlock / venueProblem。
-  for (const caseName of ['deadlineAt', 'deadlineMono', 'stateEpoch', 'snapshotRef', 'externalBlock', 'venueProblem'] as const) {
+  // 3) live.ts：runSyncFastGuard 拦截 deadlineAt / deadlineMono / stateEpoch；sameSyncPrepare 拦截 snapshot 引用替换 / quoteSize(bidSz) / externalBlock / venueProblem。
+  for (const caseName of ['deadlineAt', 'deadlineMono', 'stateEpoch', 'snapshotRef', 'quoteSize', 'externalBlock', 'venueProblem'] as const) {
     const { dir, closing } = tempDir(t);
     const store = openVarLighterStore(path.join(dir, `guard-${caseName}.sqlite`));
     closing(() => store.close());
@@ -1243,6 +1245,7 @@ test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof
 
     let clock = T0;
     let mono = 1_000;
+    let bidSz = 100;
     let extBlock: { reason: string; attention: boolean } | null = null;
     let extBlockCalls = 0;
     let venueErr: string | null = null;
@@ -1273,7 +1276,7 @@ test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof
       verifyEntropySync: () => () => {},
       verifyEntropy: async () => () => {},
       pairOf: key => (key === PAIR ? LIGHTER_ENTROPY_PAIR : undefined),
-      quote: info => ({ bid: (info.venue === 'lighter' ? 101 : 100) - 0.01, ask: (info.venue === 'lighter' ? 101 : 100) + 0.01, at: clock, changedAt: clock }),
+      quote: info => ({ bid: (info.venue === 'lighter' ? 101 : 100) - 0.01, ask: (info.venue === 'lighter' ? 101 : 100) + 0.01, bidSz, askSz: 100, at: clock, changedAt: clock }),
       takerFeeBps: () => 0,
       account: () => ({ at: clock, snapshot: snap }),
       readAccount: async () => snap,
@@ -1287,6 +1290,7 @@ test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof
     assert.equal(typeof commit, 'function', `case=${caseName} 初始 prepare 须通过`);
 
     if (caseName === 'snapshotRef') snap = { collateral: 1000, available: 1000, positions: [{ symbol: 'BTC', size: 1, valueUsd: 100 }] };
+    if (caseName === 'quoteSize') bidSz = 50;
     if (caseName === 'externalBlock') extBlock = { reason: '外部模块占仓', attention: false };
     if (caseName === 'venueProblem') venueErr = '签名器暂不可用';
 
@@ -1297,18 +1301,18 @@ test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof
       assert.equal(placed, 0, `runSyncFastGuard 须拦截 case=${caseName}`);
     } else if (caseName === 'externalBlock' || caseName === 'venueProblem') {
       assert.equal(placed, 0, `sameSyncPrepare 须复核并拦截 case=${caseName}`);
-    } else if (caseName === 'snapshotRef') {
-      // 同 at/available 但更换了 snapshot 对象引用：必须退出 sameSyncPrepare 并重新触发 resolveBlocker/externalBlock。
-      assert.ok(extBlockCalls >= 2, `snapshotRef 更换引用必须重新走 commit 完整复核（extBlockCalls=${extBlockCalls}）`);
+    } else if (caseName === 'snapshotRef' || caseName === 'quoteSize') {
+      // 同 at/available/price 但更换了 snapshot 引用或 bidSz：必须退出 sameSyncPrepare 并重新触发 resolveBlocker/externalBlock。
+      assert.ok(extBlockCalls >= 2, `${caseName} 变化必须重新走 commit 完整复核（extBlockCalls=${extBlockCalls}）`);
     }
   }
 });
 
-test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多在途 terminate 全量等待、reply.op 失配拒绝、引擎 L089/lastLiveAt/追平与有界退避', async t => {
-  // 1) createWarmRunner 可控 Worker：短 idleMs 自动退出、reply.op 失配拒绝、多在途 terminate 全量等待。
+test('warm-worker 可控与直接作业验证：短 idleMs 退出、超时强杀+多在途 terminate 全量等待、ok/!ok reply.op 失配拒绝、runWarmTrackerJob lastLiveAt 回填与引擎还原', async t => {
+  // 1) createWarmRunner 可控 Worker：短 idleMs 自动退出、ok 与 !ok 的 reply.op 失配拒绝、多在途 terminate 全量等待。
   {
     const workers: Array<EventEmitter & WarmWorkerLike & { finishTerminate: () => void }> = [];
-    let mode: 'normal' | 'wrongOp' | 'hang' = 'normal';
+    let mode: 'normal' | 'wrongOp' | 'wrongErrOp' | 'hang' = 'normal';
     const makeWorker = () => {
       let resolveTerm!: () => void;
       const w = Object.assign(new EventEmitter(), {
@@ -1317,6 +1321,10 @@ test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多
           const msg = raw as { id: number; op: string; req: { pairKey: string; kind: 'crypto' | 'equity'; windowMs: number; scanWindowMs: number; minSamples: number; gapMs: number; time: number } };
           if (mode === 'hang') return;
           queueMicrotask(() => {
+            if (mode === 'wrongErrOp') {
+              w.emit('message', { id: msg.id, ok: false, op: 'arb', message: '后台错误' });
+              return;
+            }
             w.emit('message', {
               id: msg.id,
               ok: true,
@@ -1364,13 +1372,19 @@ test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多
     assert.equal(idleExited, true, '空闲满 idleMs 后应自动退出 Worker');
     await idleRunner.close();
 
-    // b) reply.op !== entry.op 必须拒绝
+    // b) ok: true 且 reply.op !== entry.op 必须拒绝
     mode = 'wrongOp';
     const opRunner = createWarmRunner(':memory:', { createWorker: makeWorker });
     await assert.rejects(() => opRunner.buildTracker(req), /op|不匹配|类型/);
     await opRunner.close();
 
-    // c) 超时挂起 Worker 0 退出期间拉起 Worker 1，close() 须等全部在途 terminate 完成
+    // c) ok: false 且 reply.op !== entry.op 同样必须拒绝
+    mode = 'wrongErrOp';
+    const errOpRunner = createWarmRunner(':memory:', { createWorker: makeWorker });
+    await assert.rejects(() => errOpRunner.buildTracker(req), /不匹配|类型/);
+    await errOpRunner.close();
+
+    // d) 超时挂起 Worker 0 退出期间拉起 Worker 1，close() 须等全部在途 terminate 完成
     mode = 'hang';
     const startIdx = workers.length;
     const raceRunner = createWarmRunner(':memory:', { timeoutMs: 30, createWorker: makeWorker });
@@ -1395,7 +1409,9 @@ test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多
     assert.equal(closeDone, true);
   }
 
-  // 2) 引擎级真实 Worker 验证：lastLiveAt 补齐、latestSample.t > result.time 追平、损坏/删库失败触发有界退避。
+  // 2) 直接验证 runWarmTrackerJob 的 readLastLiveAt 回填，以及引擎黑盒文件库 + loop() 真实 Worker 还原。
+  // 注：不改 src/varlighter/engine.ts 时，引擎未暴露 createWarmRunner 注入钩子，
+  // 因此 trackerDroppedAt/warmArbSnapshotAsync 在途 L089 交错与退避时钟阶梯未在此注入（已由静态审查核对，且 sync 队列与 Worker 行为分别见 dex-spread-hotpath / dex-arb-adaptive）。
   {
     const { dir, closing } = tempDir(t);
     const file = path.join(dir, 'warm-extra.sqlite');
@@ -1409,8 +1425,21 @@ test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多
       combos: ['rh|lighter'],
       pairs: [],
     }, T0);
-    seed.addSamples(Array.from({ length: 14 }, (_, i) => sample(WARM_PAIR, T0 - (14 - i) * 60_000, 100 + (i % 2 === 0 ? 0.1 : -0.1))));
+    const seeded = Array.from({ length: 14 }, (_, i) => sample(WARM_PAIR, T0 - (14 - i) * 60_000, 100 + (i % 2 === 0 ? 0.1 : -0.1)));
+    seed.addSamples(seeded);
     seed.close();
+
+    const jobResult = runWarmTrackerJob(file, {
+      pairKey: WARM_PAIR,
+      kind: 'equity',
+      windowMs: 24 * 3_600_000,
+      scanWindowMs: 24 * 3_600_000,
+      minSamples: 10,
+      gapMs: LIVE_BASELINE_GAP_MS,
+      time: T0,
+      readLastLiveAt: true,
+    });
+    assert.equal(jobResult.lastLiveAt, seeded.at(-1)!.t, 'readLastLiveAt 须准确回填最新样本时刻');
 
     const store = openVarLighterStore(file);
     closing(() => store.close());
@@ -1451,5 +1480,139 @@ test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多
       await loopPromise;
       engine.close();
     }
+  }
+});
+
+test('onDispatched 分发契约（P2）：individual 双腿仅末腿触发 1 次、placeBatch 透传 1 次、HTTP call 发起后触发且同步抛错不触发', async () => {
+  // 1) startCommittedOrders individual 模式（跨场所双腿 Lighter + Entropy）：首腿重复调用不触发，末腿发出后（含重复）恰触发 1 次。
+  {
+    const callbacks: Array<() => void> = [];
+    let dispatchedCount = 0;
+    const entryA = {
+      venue: 'lighter' as const,
+      info: LIGHTER_ENTROPY_PAIR.a,
+      pend: { role: 'openA' as const, leg: 'a' as const, accountHash: 'hash-l', purpose: 'open' as const, side: 'sell' as const, qty: 1, limit: 100, reduceOnly: false, clientId: 101, sentAt: T0, expectedPrice: 100 },
+    };
+    const entryB = {
+      venue: 'entropy' as const,
+      info: LIGHTER_ENTROPY_PAIR.b,
+      pend: { role: 'openB' as const, leg: 'b' as const, accountHash: 'hash-e', purpose: 'open' as const, side: 'buy' as const, qty: 1, limit: 100, reduceOnly: false, clientId: 102, sentAt: T0, expectedPrice: 100 },
+    };
+    const dispatch = startCommittedOrders([entryA, entryB], {
+      keys: ALL_KEYS,
+      traderFor: () => ({
+        async place(order) {
+          callbacks.push(() => order.onDispatched?.());
+          return { kind: 'done' as const, filledQty: 1, avgPrice: 100, note: '' };
+        },
+        async resolve() { return { kind: 'absent' as const, reason: '' }; },
+      }),
+      signalFor: () => AbortSignal.timeout(1_000),
+      batchGuard: () => () => {},
+      beforeSend: () => {},
+      onDispatched: () => { dispatchedCount++; },
+    });
+    assert.equal(dispatch.mode, 'individual');
+    await Promise.all(dispatch.responses);
+    assert.equal(callbacks.length, 2);
+    callbacks[0]!();
+    callbacks[0]!();
+    assert.equal(dispatchedCount, 0, '首腿发出（含重复回调）不得抢先触发 onDispatched');
+    callbacks[1]!();
+    callbacks[1]!();
+    assert.equal(dispatchedCount, 1, '双腿均发出后（含重复回调）须恰好触发 1 次');
+  }
+
+  // 2) startCommittedOrders placeBatch 模式（同签名器 Entropy + XYZ）：第 4 参数透传且触发 1 次。
+  {
+    const xyzPair = pairOf(leg('entropy', 'BTC', 3), { ...leg('xyz', 'BTC', 4), market: { ...leg('xyz', 'BTC', 4).market, coin: 'xyz:BTC' } });
+    const sharedHash = accountHashOf('entropy', ALL_KEYS)!;
+    const xyzHash = accountHashOf('xyz', ALL_KEYS)!;
+    let batchOnDispatched: (() => void) | undefined;
+    let dispatchedCount = 0;
+    const dispatch = startCommittedOrders([
+      { venue: 'entropy' as const, info: xyzPair.a, pend: { role: 'openA' as const, leg: 'a' as const, accountHash: sharedHash, purpose: 'open' as const, side: 'sell' as const, qty: 1, limit: 100, reduceOnly: false, clientId: 201, sentAt: T0, expectedPrice: 100 } },
+      { venue: 'xyz' as const, info: xyzPair.b, pend: { role: 'openB' as const, leg: 'b' as const, accountHash: xyzHash, purpose: 'open' as const, side: 'buy' as const, qty: 1, limit: 100, reduceOnly: false, clientId: 202, sentAt: T0, expectedPrice: 100 } },
+    ], {
+      keys: ALL_KEYS,
+      traderFor: () => ({
+        async place() { throw new Error('应走 placeBatch'); },
+        async placeBatch(_orders, _sig, _guard, onDispatched) {
+          batchOnDispatched = onDispatched;
+          return [
+            { kind: 'done' as const, filledQty: 1, avgPrice: 100, note: '' },
+            { kind: 'done' as const, filledQty: 1, avgPrice: 100, note: '' },
+          ];
+        },
+        async resolve() { return { kind: 'absent' as const, reason: '' }; },
+      }),
+      signalFor: () => AbortSignal.timeout(1_000),
+      batchGuard: () => () => {},
+      beforeSend: () => {},
+      onDispatched: () => { dispatchedCount++; },
+    });
+    assert.equal(dispatch.mode, 'batch');
+    assert.equal(typeof batchOnDispatched, 'function');
+    batchOnDispatched!();
+    assert.equal(dispatchedCount, 1);
+    await dispatch.response;
+  }
+
+  // 3) createEntropyTrader HTTP 路径：fetchImpl 发起后、等待响应前触发 onDispatched；fetchImpl 同步抛错时不触发。
+  {
+    const order: string[] = [];
+    let throwOnExchange = false;
+    let releaseHttp!: () => void;
+    let httpGate = new Promise<void>(resolve => { releaseHttp = resolve; });
+    const trader = createEntropyTrader({
+      key: ALL_KEYS.entropy!,
+      now: () => T0,
+      fetchImpl: (url, init) => {
+        if (String(url).endsWith('/exchange')) {
+          order.push('fetch:exchange');
+          if (throwOnExchange) throw new Error('模拟 fetchImpl 同步异常');
+          return httpGate.then(() => {
+            order.push('reply:exchange');
+            return Response.json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { totalSz: '1', avgPx: '100', oid: 1 } }] } } });
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+        if (body.type === 'perpDexs') return Promise.resolve(Response.json([null, { name: 'io' }]));
+        if (body.type === 'userRole') return Promise.resolve(Response.json({ role: 'agent', data: { user: ENTROPY_ADDR } }));
+        if (body.type === 'extraAgents') return Promise.resolve(Response.json([{ address: ENTROPY_AGENT, name: 'http', validUntil: T0 + 60_000 }]));
+        return Promise.resolve(Response.json({}));
+      },
+    });
+    const pOk = trader.place({
+      market: { ...LIGHTER_ENTROPY_PAIR.b.market, coin: 'io:BTC' },
+      side: 'buy',
+      qty: 1,
+      limit: 100,
+      reduceOnly: false,
+      clientId: 301,
+      onDispatched: () => order.push('onDispatched'),
+    }, () => AbortSignal.timeout(2_000));
+    await waitUntil(() => order.includes('onDispatched'), 1_000, 10);
+    assert.deepEqual(order, ['fetch:exchange', 'onDispatched'], 'HTTP onDispatched 须在 fetchImpl 发起后、回包前触发');
+    releaseHttp();
+    const okRes = await pOk;
+    assert.equal(okRes.kind, 'done');
+    assert.deepEqual(order, ['fetch:exchange', 'onDispatched', 'reply:exchange']);
+
+    // fetchImpl 同步抛错：不得触发 onDispatched
+    order.length = 0;
+    throwOnExchange = true;
+    httpGate = new Promise<void>(() => {});
+    const errRes = await trader.place({
+      market: { ...LIGHTER_ENTROPY_PAIR.b.market, coin: 'io:BTC' },
+      side: 'buy',
+      qty: 1,
+      limit: 100,
+      reduceOnly: false,
+      clientId: 302,
+      onDispatched: () => order.push('onDispatched'),
+    }, () => AbortSignal.timeout(2_000));
+    assert.equal(errRes.kind, 'unknown');
+    assert.deepEqual(order, ['fetch:exchange'], 'fetchImpl 同步抛错时不得触发 onDispatched');
   }
 });

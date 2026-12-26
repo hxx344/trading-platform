@@ -108,7 +108,7 @@ type WarmRequest =
 type WarmReply =
   | { id: number; ok: true; op: 'tracker'; result: WarmTrackerResult }
   | { id: number; ok: true; op: 'arb'; result: WarmArbSnapshotResult }
-  | { id: number; ok: false; message: string };
+  | { id: number; ok: false; op?: 'tracker' | 'arb'; message: string };
 
 type RollingWindowShape = SerializedRollingWindow;
 interface BaselineTrackerShape {
@@ -330,7 +330,7 @@ if (!isMainThread && parentPort && workerData?.type === 'dex-warm') {
         port.postMessage({ id: msg.id, ok: true, op: 'arb', result: runWarmArbSnapshotJob(msg.file, msg.req) } satisfies WarmReply);
       }
     } catch (error) {
-      port.postMessage({ id: msg.id, ok: false, message: error instanceof Error ? error.message : String(error) } satisfies WarmReply);
+      port.postMessage({ id: msg.id, ok: false, op: msg.op, message: error instanceof Error ? error.message : String(error) } satisfies WarmReply);
     }
   });
 }
@@ -458,12 +458,10 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
       if (!entry) return;
       managed.inflight.delete(reply.id);
       clearTimeout(entry.timer);
-      if (reply.ok) {
-        if (reply.op !== entry.op) {
-          entry.reject(new Error(`预热工作线程应答类型不匹配：预期 ${entry.op}，收到 ${reply.op}`));
-        } else {
-          entry.resolve(reply.result);
-        }
+      if (reply.op !== undefined && reply.op !== entry.op) {
+        entry.reject(new Error(`预热工作线程应答类型不匹配：预期 ${entry.op}，收到 ${reply.op}`));
+      } else if (reply.ok) {
+        entry.resolve(reply.result);
       } else {
         entry.reject(new Error(reply.message));
       }

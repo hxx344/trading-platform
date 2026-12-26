@@ -636,6 +636,27 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 后台循环在跑：页面要用而还没预热的基线排在这里，由循环分批预热（判断开平仓要用的仍当场预热）。 */
   let looping = false;
   const warmQueue = new Set<string>(), trackerDroppedAt = new Map<string, number>();
+  const WARM_BACKOFF_BASE_MS = 5_000, WARM_BACKOFF_MAX_MS = 60_000;
+  const warmBackoff = new Map<string, { attempts: number; retryAt: number }>();
+  const warmBackoffKey = (kind: 'tracker' | 'arb', pairKey: string) => `${kind}:${pairKey}`;
+  const isWarmBackedOff = (kind: 'tracker' | 'arb', pairKey: string): boolean => {
+    const entry = warmBackoff.get(warmBackoffKey(kind, pairKey));
+    return entry !== undefined && monoNow() < entry.retryAt;
+  };
+  const noteWarmFailure = (kind: 'tracker' | 'arb', pairKey: string): void => {
+    const k = warmBackoffKey(kind, pairKey);
+    const attempts = (warmBackoff.get(k)?.attempts ?? 0) + 1;
+    const delay = Math.min(WARM_BACKOFF_MAX_MS, WARM_BACKOFF_BASE_MS * 2 ** Math.min(4, attempts - 1));
+    warmBackoff.set(k, { attempts, retryAt: monoNow() + delay });
+  };
+  const clearWarmFailure = (kind: 'tracker' | 'arb', pairKey: string): void => {
+    warmBackoff.delete(warmBackoffKey(kind, pairKey));
+  };
+  const hasRunnableWarm = (): boolean => {
+    for (const key of warmQueue) if (!isWarmBackedOff('tracker', key)) return true;
+    for (const key of arbWarmQueue) if (!isWarmBackedOff('arb', key)) return true;
+    return false;
+  };
   let warmRunner: WarmRunner | null = null;
   const getWarmRunner = (): WarmRunner | null => {
     if (!looping || !running || store.file === ':memory:') return null;
@@ -1336,12 +1357,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return { verified, current, superseded };
     }
     const refreshProof = (key: EntropyKey) => {
-      if (agentProofs.needsRefresh(key)) void startCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).verified.catch(() => {});
+      try {
+        if (agentProofs.needsRefresh(key)) void startCheck(key, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)).verified.catch(() => {});
+      } catch {
+        // 后台补核同步异常不阻断当前下单热路径。
+      }
     };
     const check = (key: EntropyKey, signal: AbortSignal) =>
       agentProofs.acquire(key, () => startCheck(key, signal).verified, () => refreshProof(key), signal);
     const tryCheckSync = (key: EntropyKey): (() => void) | null =>
-      agentProofs.tryAcquireSync(key, () => refreshProof(key));
+      agentProofs.tryAcquireSync(key, () => {
+        try { refreshProof(key); } catch { /* 后台补核同步异常不阻断同步快路径 */ }
+      });
     const problem = (): string | null => {
       const key = currentKey();
       if (!agentFailure || !sameAgent(key, agentFailure.key)) return null;
@@ -4122,7 +4149,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function queueActiveBaselines(): void {
     for (const key of activeKeys()) {
       const pair = pairOf(key);
-      if (!pair || trackerValidFor(pair, trackers.get(key))) continue;
+      if (!pair || trackerValidFor(pair, trackers.get(key)) || isWarmBackedOff('tracker', key)) continue;
       warmQueue.add(key);
     }
   }
@@ -4130,7 +4157,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const l2Mode = arbConfig.profile === 'l2_band';
     for (const key of arbActiveKeys()) {
       const pair = pairOf(key);
-      if (!pair || pair.a.venue === 'var' || pair.b.venue === 'var' || pair.identity === 'mismatch') continue;
+      if (!pair || pair.a.venue === 'var' || pair.b.venue === 'var' || pair.identity === 'mismatch' || isWarmBackedOff('arb', key)) continue;
       const cache = arbSnapshotCacheHit(pair, time, l2Mode);
       const ttlMs = arbRefreshTtlMs(pair.key, arbConfig.refreshSec);
       const leadMs = Math.min(30_000, Math.floor(ttlMs * 0.2));
@@ -4179,10 +4206,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         readLastLiveAt,
       });
     } catch (error) {
-      if (!stopped() && running) log(`varlighter: 后台预热基线失败 ${pairKey}：${message(error)}`);
+      if (!stopped() && running) {
+        noteWarmFailure('tracker', pairKey);
+        warmQueue.add(pairKey);
+        log(`varlighter: 后台预热基线失败 ${pairKey}：${message(error)}`);
+      }
       return;
     }
-    if (!result || stopped() || !running) return;
+    if (!result) {
+      if (!stopped() && running) {
+        noteWarmFailure('tracker', pairKey);
+        warmQueue.add(pairKey);
+      }
+      return;
+    }
+    if (stopped() || !running) return;
     // L089 代次校验：任一影响基线口径的元数据或 dropTracker 代次在途变化，丢弃迟到结果。
     const pairNow = pairOf(pairKey);
     if (!pairNow || pairNow.kind !== sentKind || arbPairSignature(pairNow) !== sentPairSig) return;
@@ -4199,15 +4237,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     try {
       built = restoreBaselineTracker(result.tracker);
     } catch (error) {
+      noteWarmFailure('tracker', pairKey);
+      warmQueue.add(pairKey);
       log(`varlighter: 后台预热基线还原失败 ${pairKey}：${message(error)}`);
       return;
     }
+    // 追平 Worker 扫描起点之后主线程已落库的新样本；若在途超过 1 条，gapMs 下仅补最新 1 条，避免主线程回扫数据库（其余由后续推送/采样与 minGapMs 门控维持）。
     const latestSample = latest.get(pairKey);
     if (latestSample && latestSample.t > result.time) built.push(latestSample);
     if (result.l2Warmed) l2WarmedTrackers.add(built);
     if (readLastLiveAt && !lastLiveAt.has(pairKey) && result.lastLiveAt !== null) {
       lastLiveAt.set(pairKey, result.lastLiveAt);
     }
+    clearWarmFailure('tracker', pairKey);
     touchTracker(pairKey, built);
     trimInactiveTrackers();
     warmQueue.delete(pairKey);
@@ -4240,10 +4282,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         bucket: sentBucket,
       });
     } catch (error) {
-      if (!stopped() && running) log(`varlighter: 后台预热自适应参数失败 ${pairKey}：${message(error)}`);
+      if (!stopped() && running) {
+        noteWarmFailure('arb', pairKey);
+        arbWarmQueue.add(pairKey);
+        log(`varlighter: 后台预热自适应参数失败 ${pairKey}：${message(error)}`);
+      }
       return;
     }
-    if (!result || stopped() || !running) return;
+    if (!result) {
+      if (!stopped() && running) {
+        noteWarmFailure('arb', pairKey);
+        arbWarmQueue.add(pairKey);
+      }
+      return;
+    }
+    if (stopped() || !running) return;
     // L089 代次校验：任一配置/设置/费率/规格/时段/时钟回拨变化，丢弃迟到结果，不覆盖新快照。
     const pairNow = pairOf(pairKey);
     const nowTime = now();
@@ -4293,19 +4346,22 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       pairSig: cacheNow.pairSig,
       snapshot,
     });
+    clearWarmFailure('arb', pairNow.key);
     arbWarmQueue.delete(pairNow.key);
     recordArbSpark(pairNow.key, snapshot);
   }
-  /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；文件库且循环中走只读 Worker 隔离主循环。 */
+  /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；文件库且循环中走只读 Worker 隔离主循环并尊重失败退避。 */
   async function warmBackground(stopped: () => boolean): Promise<void> {
     while ((warmQueue.size || arbWarmQueue.size) && !stopped()) {
       const runner = getWarmRunner();
       const active = activeKeys();
       const arbActive = arbActiveKeys();
       let delayMs = 0;
+      let progressed = false;
       let baselineKey: string | null = null;
-      for (const candidate of warmQueue) if (active.has(candidate)) { baselineKey = candidate; break; }
+      for (const candidate of warmQueue) if (active.has(candidate) && !isWarmBackedOff('tracker', candidate)) { baselineKey = candidate; break; }
       if (baselineKey !== null) {
+        progressed = true;
         warmQueue.delete(baselineKey);
         const pair = pairOf(baselineKey);
         if (pair && !trackerValidFor(pair, trackers.get(baselineKey))) {
@@ -4314,8 +4370,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         }
       } else {
         let arbKey: string | null = null;
-        for (const candidate of arbWarmQueue) if (arbActive.has(candidate)) { arbKey = candidate; break; }
+        for (const candidate of arbWarmQueue) if (arbActive.has(candidate) && !isWarmBackedOff('arb', candidate)) { arbKey = candidate; break; }
         if (arbKey !== null) {
+          progressed = true;
           arbWarmQueue.delete(arbKey);
           const pair = pairOf(arbKey);
           if (pair && pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch') {
@@ -4329,30 +4386,39 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               delayMs = ARB_WARM_YIELD_MS;
             }
           }
-        } else if (warmQueue.size) {
-          const key = warmQueue.values().next().value!;
-          warmQueue.delete(key);
-          const pair = pairOf(key);
-          if (pair && !trackerValidFor(pair, trackers.get(key))) {
-            if (runner) await warmTrackerAsync(pair, runner, stopped);
-            else buildTracker(pair);
-          }
-        } else if (arbWarmQueue.size) {
-          const key = arbWarmQueue.values().next().value!;
-          arbWarmQueue.delete(key);
-          const pair = pairOf(key);
-          if (pair && pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch') {
-            const t = now();
-            const cache = arbSnapshotCacheHit(pair, t, arbConfig.profile === 'l2_band');
-            if (!cache.fresh) {
-              if (runner) await warmArbSnapshotAsync(pair, runner, t, stopped);
-              else arbSnapshotFor(pair, t, true);
-              delayMs = ARB_WARM_YIELD_MS;
+        } else {
+          let coldBaselineKey: string | null = null;
+          for (const candidate of warmQueue) if (!isWarmBackedOff('tracker', candidate)) { coldBaselineKey = candidate; break; }
+          if (coldBaselineKey !== null) {
+            progressed = true;
+            warmQueue.delete(coldBaselineKey);
+            const pair = pairOf(coldBaselineKey);
+            if (pair && !trackerValidFor(pair, trackers.get(coldBaselineKey))) {
+              if (runner) await warmTrackerAsync(pair, runner, stopped);
+              else buildTracker(pair);
+            }
+          } else {
+            let coldArbKey: string | null = null;
+            for (const candidate of arbWarmQueue) if (!isWarmBackedOff('arb', candidate)) { coldArbKey = candidate; break; }
+            if (coldArbKey !== null) {
+              progressed = true;
+              arbWarmQueue.delete(coldArbKey);
+              const pair = pairOf(coldArbKey);
+              if (pair && pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch') {
+                const t = now();
+                const cache = arbSnapshotCacheHit(pair, t, arbConfig.profile === 'l2_band');
+                if (!cache.fresh) {
+                  if (runner) await warmArbSnapshotAsync(pair, runner, t, stopped);
+                  else arbSnapshotFor(pair, t, true);
+                  delayMs = ARB_WARM_YIELD_MS;
+                }
+              }
             }
           }
         }
       }
-      if ((warmQueue.size || arbWarmQueue.size) && !stopped()) {
+      if (!progressed) break;
+      if (hasRunnableWarm() && !stopped()) {
         await yieldAfterWarm(delayMs);
       }
     }
@@ -5095,10 +5161,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   const open = liveTrader.active();
                   const effectiveGlobal = liveRiskGlobal();
                   const spreadCost = rawSpread.buyA - rawSpread.sellA;
+                  const sampleDay = dayStart(sample.t);
+                  const dailyNetUsd = liveTrader.todayNetUsd?.(sampleDay) ?? store.liveNetSince(sampleDay);
                   const blockMsg = openBlocker(sample, flipRules, effectiveGlobal, {
                     openPositions: open.length,
                     openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
-                    dailyNetUsd: liveTrader.todayNetUsd?.(dayStart(sample.t)) ?? store.liveNetSince(dayStart(sample.t)),
+                    dailyNetUsd,
                     cooldownUntil: cooldown[pair.key] ?? 0,
                     eligible: eligible(pair),
                     legBusy: legBusy(pair, open.map(item => item.symbol)),
@@ -5108,7 +5176,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                     expectedNetBps: Math.max(effectiveGlobal.minNetBps, rawPlan.vwapNetEdgeBps),
                     costBps: spreadCost,
                   });
-                  if (blockMsg || liveTrader.blocker(pair, revNotionalUsd, undefined, arbClipPolicyFor(false, l2ShortVolCapFor(snap)), oppDir, targetIds)) {
+                  const memo: BlockerMemo = { venues: new Map(), todayNet: { day: sampleDay, value: dailyNetUsd } };
+                  if (blockMsg || liveTrader.blocker(pair, revNotionalUsd, memo, arbClipPolicyFor(false, l2ShortVolCapFor(snap)), oppDir, targetIds)) {
                     revAllowed = false;
                   }
                 }
@@ -8061,7 +8130,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         jobs.add(promise);
       };
       try {
-        if ((warmQueue.size || arbWarmQueue.size) && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
+        if (hasRunnableWarm() && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
         while (!context.stopped()) {
           const time = now();
           const mono = monoNow();
@@ -8185,7 +8254,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             }
           }
           queueActiveArbSnapshots(time);
-          if ((warmQueue.size || arbWarmQueue.size) && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
+          if (hasRunnableWarm() && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
           if (mono >= nextLive) { nextLive = mono + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }
           if (mono >= nextPrune && !busy.has('prune')) { nextPrune = mono + PRUNE_MS; background('prune', () => pruneSamples(time, () => context.stopped())); }
           if (mono >= nextCheckpoint) {

@@ -18,6 +18,8 @@ export interface VenueOrder {
   market: MarketSpec; side: 'buy' | 'sell';
   /** 检查等待签名、nonce 或 WS 后，凭据仍属于本次实际发送。 */
   beforeSend?: () => void;
+  /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；抛错会被隔离。 */
+  onDispatched?: () => void;
   /** 对旧意图作审计核对时，只接受包含原市场、自编号等字段的回报。 */
   verifyIdentity?: boolean;
   /** 数量与限价，已按该市场的精度取整。买单的限价是愿意付的最高价，卖单是最低价。 */ qty: number; limit: number;
@@ -92,7 +94,7 @@ export type OrderStatusInspect =
 export interface VenueTrader {
   place(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderOutcome>;
   /** 可选同所批量下单：在一次签名、一次请求内原子发多笔单并逐笔返回结果。 */
-  placeBatch?(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, beforeSend?: () => void): Promise<OrderOutcome[]>;
+  placeBatch?(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, beforeSend?: () => void, onDispatched?: () => void): Promise<OrderOutcome[]>;
   /** 可选远价 Post-Only（ALO）挂单（供 Entropy 下单测速使用）。 */
   placeAlo?(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
   /** 可选按自编号撤单（cancelByCloid，供 Entropy 下单测速使用）。 */
@@ -130,9 +132,16 @@ const unknown = (reason: string, meta?: { active?: true; conflict?: true; prepMs
   meta ? { kind: 'unknown', reason, ...meta } : { kind: 'unknown', reason };
 const absent = (reason: string): { kind: 'absent'; reason: string } => ({ kind: 'absent', reason });
 
+function notifyDispatched(callback?: () => void): void {
+  if (!callback) return;
+  try { callback(); } catch { /* 观测回调绝不抛入发包主链路 */ }
+}
+
 /** 发一个请求并读回 JSON：返回 HTTP 状态与应答体（不是 JSON 时 body 为 null）。网络错误与超时照常抛出。 */
-async function call(fetchImpl: FetchLike, url: string, init: RequestInit): Promise<{ status: number; body: unknown }> {
-  const response = await fetchImpl(url, init);
+async function call(fetchImpl: FetchLike, url: string, init: RequestInit, onDispatched?: () => void): Promise<{ status: number; body: unknown }> {
+  const responsePromise = fetchImpl(url, init);
+  notifyDispatched(onDispatched);
+  const response = await responsePromise;
   try {
     const body = await readJsonResponse(response, { maxBytes: RESPONSE_LIMIT, ...(init.signal ? { signal: init.signal } : {}) });
     return { status: response.status, body };
@@ -311,7 +320,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     buildAction: (dexMap: Map<string, number>) => Parameters<typeof signL1Action>[0],
     signalFor: () => AbortSignal,
     extraBeforeSend?: () => void,
-    options?: { skipAgentVerify?: boolean },
+    options?: { skipAgentVerify?: boolean; onDispatched?: () => void },
   ): Promise<L1SendResult> {
     const t0 = monoNow ? monoNow() : 0;
     const includeTransport = Boolean(monoNow || execStream);
@@ -350,7 +359,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     };
     if (execStream && execStream.isReady()) {
       const tPreWs = monoNow ? monoNow() : 0;
-      const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
+      const wsRes = await execStream.postAction(payload, sendSignal, beforeSend, options?.onDispatched);
       if (wsRes.kind === 'notSent') {
         if (!monoNow) return { kind: 'notSent', error: wsRes.reason };
         const totalMs = elapsedMs(t0, monoNow());
@@ -399,7 +408,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     const prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
     let answer: { status: number; body: unknown };
     try {
-      const response = call(fetchImpl, EXCHANGE_URL, request);
+      const response = call(fetchImpl, EXCHANGE_URL, request, options?.onDispatched);
       execStream?.noteHttpFallback();
       answer = await response;
     } catch (error) {
@@ -424,8 +433,14 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       ...(includeTransport ? { submitTransport: 'http' } : {}),
     };
   }
-  async function submitOrders(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, batchBeforeSend?: () => void): Promise<OrderOutcome[]> {
+  async function submitOrders(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, batchBeforeSend?: () => void, batchOnDispatched?: () => void): Promise<OrderOutcome[]> {
     if (orders.length === 0) return [];
+    const onDispatched = batchOnDispatched || orders.some(order => order.onDispatched)
+      ? () => {
+          notifyDispatched(batchOnDispatched);
+          for (const order of orders) notifyDispatched(order.onDispatched);
+        }
+      : undefined;
     const sent = await sendL1Action(
       orders.map(order => order.dex ?? dex),
       dexMap => iocOrderAction(orders.map(order => ({
@@ -441,6 +456,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
         batchBeforeSend?.();
         for (const order of orders) order.beforeSend?.();
       },
+      { onDispatched },
     );
     if (sent.kind === 'notSent') {
       const note = `没有发出：${reasonOf(sent.error)}`;
@@ -494,6 +510,7 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       }], 'Alo'),
       signalFor,
       order.beforeSend,
+      { onDispatched: order.onDispatched },
     );
     if (sent.kind === 'notSent') {
       return {
@@ -733,8 +750,8 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     async place(order, signalFor) {
       return (await submitOrders([order], signalFor))[0]!;
     },
-    placeBatch(orders, signalFor, beforeSend) {
-      return submitOrders(orders, signalFor, beforeSend);
+    placeBatch(orders, signalFor, beforeSend, onDispatched) {
+      return submitOrders(orders, signalFor, beforeSend, onDispatched);
     },
     placeAlo,
     cancelByCloid,
@@ -1274,6 +1291,7 @@ export function createLighterTrader({
     signalFor: () => AbortSignal,
     beforeSend: (() => void) | undefined,
     prepareWaiter?: (stream: LighterPrivateStream) => { cancel(): void },
+    onDispatched?: () => void,
   ): Promise<
     | { kind: 'notSent'; error: unknown; prepMs: number; totalMs: number }
     | { kind: 'rejected'; code: number; message: string; sendAt: number; ackAt: number; prepMs: number; httpMs: number; totalMs: number; submitTransport: OrderSubmitTransport; includeTransport: boolean }
@@ -1316,7 +1334,7 @@ export function createLighterTrader({
           signal.throwIfAborted();
           if (monoNow) tSendStart = monoNow();
           sendWallAt = now();
-        });
+        }, onDispatched);
         if (wsRes.kind === 'notSent') {
           waiter?.cancel();
           shard.nonce = null;
@@ -1370,7 +1388,7 @@ export function createLighterTrader({
         prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
         let answer: { status: number; body: unknown };
         try {
-          const response = call(fetchImpl, `${rest}/sendTx`, request);
+          const response = call(fetchImpl, `${rest}/sendTx`, request, onDispatched);
           if (wsSendTx) stream?.noteWsSendFallback();
           answer = await response;
         } catch (error) {
@@ -1459,6 +1477,7 @@ export function createLighterTrader({
       signalFor,
       order.beforeSend,
       s => (liveWaiter = s.prepareLiveWait(order.clientId)),
+      order.onDispatched,
     );
     if (submitted.kind === 'notSent') {
       releaseToken();
@@ -1827,6 +1846,7 @@ export function createLighterTrader({
         signalFor,
         order.beforeSend,
         s => (waiter = s.prepareWait(order.clientId)),
+        order.onDispatched,
       );
       if (submitted.kind === 'notSent') {
         releaseToken();

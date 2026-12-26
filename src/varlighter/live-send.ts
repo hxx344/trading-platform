@@ -26,6 +26,8 @@ export function startCommittedOrders<T extends CommittedOrder>(
     signalFor: () => AbortSignal;
     batchGuard: () => () => void;
     beforeSend: (entry: T) => void;
+    /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；batch 触发 1 次，individual 逐腿触发（最多各 1 次，调用方自行防重）。 */
+    onDispatched?: () => void;
   },
 ): OrderDispatch {
   const signerKeys = orders.map(entry => normalizedHlSignerKey(entry.venue, options.keys));
@@ -38,13 +40,14 @@ export function startCommittedOrders<T extends CommittedOrder>(
       ...pendingVenueOrder(entry.pend, entry.info),
       dex: hyperliquidDexOf(entry.venue as HyperliquidVenue),
     }));
-    return { mode: 'batch', response: trader.placeBatch(batch, options.signalFor, options.batchGuard()) };
+    return { mode: 'batch', response: trader.placeBatch(batch, options.signalFor, options.batchGuard(), options.onDispatched) };
   }
   const responses = orders.map(async entry => {
     const trader = options.traderFor(entry.venue);
     const outcome = await trader.place({
       ...pendingVenueOrder(entry.pend, entry.info),
       beforeSend: () => options.beforeSend(entry),
+      ...(options.onDispatched ? { onDispatched: options.onDispatched } : {}),
     }, options.signalFor);
     if (entry.pend.accountIndex === undefined) {
       const bound = (trader as { boundAccountOf?: (clientId: number) => number | null }).boundAccountOf?.(entry.pend.clientId);

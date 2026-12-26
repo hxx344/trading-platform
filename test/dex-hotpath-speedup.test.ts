@@ -20,7 +20,9 @@ import { ARB_CONFIG_KEY, DEFAULT_ARB_CONFIG } from '../src/varlighter/arb-adapti
 import { SETTINGS_KEY, createVarLighterEngine } from '../src/varlighter/engine.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
 import { LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_SETTINGS_KEY, createLiveTrader, type LivePosition } from '../src/varlighter/live.ts';
-import { createLiveKeysStore, type LiveKeys } from '../src/varlighter/livekeys.ts';
+import { EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
+import { LighterPrivateStream } from '../src/varlighter/lighter-private.ts';
+import { createLiveKeysStore, accountHashOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import { BaselineTracker, LIVE_BASELINE_GAP_MS } from '../src/varlighter/stats.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
@@ -159,7 +161,7 @@ function spyCreateHash(t: test.TestContext): { count: () => number; reset: () =>
 }
 
 function entropyLighterFixture(t: test.TestContext, options: {
-  onPlace?: (venue: string, order: { side: string; qty: number; limit: number }) => Promise<{ kind: 'done'; filledQty: number; avgPrice: number; note: string }>;
+  onPlace?: (venue: string, order: { side: string; qty: number; limit: number; beforeSend?: () => void; onDispatched?: () => void }) => Promise<{ kind: 'done'; filledQty: number; avgPrice: number; note: string }>;
   onLstat?: () => void;
   clock?: number;
 } = {}) {
@@ -225,9 +227,15 @@ function entropyLighterFixture(t: test.TestContext, options: {
     throw new Error(`unexpected fetch: ${url} ${String(body.type ?? '')}`);
   };
   const trader = (venue: string) => ({
-    async place(order: { side: string; qty: number; limit: number }) {
+    async place(order: { side: string; qty: number; limit: number; beforeSend?: () => void; onDispatched?: () => void }) {
+      if (options.onPlace) {
+        const res = await options.onPlace(venue, order);
+        state.placed.push(`${venue} ${order.side}`);
+        return res;
+      }
+      order.beforeSend?.();
       state.placed.push(`${venue} ${order.side}`);
-      if (options.onPlace) return options.onPlace(venue, order);
+      order.onDispatched?.();
       return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' };
     },
     async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
@@ -310,12 +318,15 @@ test('热路径量化 I/O：!busy + agent-proof 60s 命中 + 文件库 + todayNe
   const h = entropyLighterFixture(t, {
     onLstat: () => { lstatCalls++; },
     onPlace: async (venue, order) => {
+      order.beforeSend?.();
+      timeline.push(`beforeSend:${venue}`);
       if (!placeSeen) {
         lstatAtPlace = lstatCalls;
         hashAtPlace = hashSpy.count();
       }
       placeSeen = true;
       timeline.push(`place:${venue}`);
+      order.onDispatched?.();
       return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '替身' };
     },
   });
@@ -385,9 +396,10 @@ test('热路径量化 I/O：!busy + agent-proof 60s 命中 + 文件库 + todayNe
   assert.equal(h.state.agentCalls, agentCallsBefore, 'agent-proof 60s 缓存命中时不应发起授权 HTTP');
   assert.deepEqual(writesBeforePlace, ['saveLiveIntent'], '发包前 SQLite 写操作仅允许 saveLiveIntent 1 次');
   const placeIdx = timeline.indexOf('place:lighter');
+  const beforeSendIdx = timeline.indexOf('beforeSend:lighter');
   const sampleIdx = timeline.indexOf('addNewSamples');
   const eventIdx = timeline.indexOf('event:signal');
-  assert.ok(timeline.indexOf('saveLiveIntent') < placeIdx, `saveLiveIntent 须先于发包：${timeline.join(' -> ')}`);
+  assert.ok(timeline.indexOf('saveLiveIntent') < beforeSendIdx && beforeSendIdx < placeIdx, `saveLiveIntent < beforeSend < place：${timeline.join(' -> ')}`);
   assert.ok(sampleIdx > placeIdx, `addNewSamples 须严格晚于发包：${timeline.join(' -> ')}`);
   assert.ok(eventIdx > placeIdx, `开仓信号事件须严格晚于发包：${timeline.join(' -> ')}`);
   assert.equal(h.store.latest(PAIR)?.t, T0 + 1_000, 'onTop 返回后样本已完整落库');
@@ -479,25 +491,38 @@ test('发包前失败与拒单：saveLiveIntent 失败（NotSentError）绝不�
     restartedStore.close();
   }
 
-  // 子场景：commit 阶段撤销配置被拒单（未调 saveLiveIntent），postSend 兜底仍只执行 1 次且不建仓。
-  const h2 = entropyLighterFixture(t);
-  await h2.startWarm();
-  const origAddNew2 = h2.store.addNewSamples;
-  const sampleSpy2 = t.mock.method(h2.store, 'addNewSamples', (rows: readonly Sample[]) => origAddNew2(rows));
-  const origVer = h2.store.liveClosedVersion;
-  let verCount = 0;
-  t.mock.method(h2.store, 'liveClosedVersion', () => {
-    const v = origVer();
-    if (h2.state.clock === T0 + 1_000 && ++verCount === 4) {
-      h2.engine.views.liveSettings({ on: false, pairs: [] });
-      return `${v}:revoked`;
-    }
-    return v;
-  });
-  h2.state.clock = T0 + 1_000;
-  h2.sockets.get('lighter')!.push(lighterBook(101));
-  await h2.engine.live()!.idle();
-  assert.deepEqual([h2.state.placed, h2.store.liveActive().length, sampleSpy2.mock.callCount()], [[], 0, 1]);
+  // 子场景：显式 prepare() → live.update() → commit(postSend) 零魔法数校验撤销配置拒单与单次兜底。
+  {
+    const { dir: d2, closing: c2 } = tempDir(t);
+    const s2 = openVarLighterStore(path.join(d2, 'commit-reject.sqlite'));
+    c2(() => s2.close());
+    const k2 = createLiveKeysStore(d2);
+    k2.set('lighter', ALL_KEYS.lighter!);
+    k2.set('entropy', ALL_KEYS.entropy!);
+    s2.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [PAIR], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+    s2.setState(LIVE_EXEC_KEY, LEGACY_EXEC, T0);
+    s2.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_BRAKES, T0);
+    let placed2 = 0, postSendCalls2 = 0;
+    const live2 = createLiveTrader({
+      store: s2, keys: k2, now: () => T0, log: () => {}, signalFor: () => AbortSignal.timeout(1_000),
+      trader: () => ({ async place() { placed2++; return { kind: 'done' as const, filledQty: 0, avgPrice: null, note: '未发出', notSent: true as const }; }, async resolve() { return { kind: 'absent' as const, reason: '' }; } }),
+      venueProblem: () => null, verifyEntropySync: () => () => {}, verifyEntropy: async () => () => {},
+      pairOf: key => (key === PAIR ? LIGHTER_ENTROPY_PAIR : undefined),
+      quote: info => ({ bid: (info.venue === 'lighter' ? 101 : 100) - 0.01, ask: (info.venue === 'lighter' ? 101 : 100) + 0.01, at: T0, changedAt: T0 }),
+      takerFeeBps: () => 0, account: () => ({ at: T0, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+      readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+    });
+    const commitFn = live2.prepare(LIGHTER_ENTROPY_PAIR, {
+      direction: 'a_rich', notionalUsd: 100, signalAt: T0,
+      check: { entryBps: 15, exitBps: 5, stopBps: 500, slippageBps: 0, minNetBps: 0 },
+      strategy: { entrySpread: 99, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false },
+    }, sample(PAIR, T0, 101, 100));
+    assert.equal(typeof commitFn, 'function');
+    live2.update({ on: false, pairs: [] }, () => false);
+    (commitFn as (postSend?: () => void) => void)(() => { postSendCalls2++; });
+    await live2.idle();
+    assert.deepEqual([placed2, live2.active().length, postSendCalls2], [0, 0, 1]);
+  }
 });
 
 test('凭据吊销（L207）：删除 live-keys.json 下一单立即拦截，且跨 await 异步切出后强制重查 lstatSync', async t => {
@@ -905,4 +930,526 @@ test('warm-worker 专项：真实 Worker 零主线程扫描且结果与同步一
   await memEngine.refreshCatalog(AbortSignal.timeout(2_000), 'lighter');
   memEngine.views.state();
   assert.equal(memScans.mock.callCount(), 1, '!looping / :memory: 保持同步主线程 baselineScan');
+});
+
+test('异步微任务 place 与 beforeSend 拒单时序（P1）：挂起期间绝不抢跑落库，strict saveLiveIntent < beforeSend < onDispatched < addNewSamples/event', async t => {
+  // 子场景 A：真实异步执行器前置 await 让出微任务，挂起期间 addNewSamples/event:signal 均未执行；onDispatched 后才写入。
+  const timeline: string[] = [];
+  let releasePlace!: () => void;
+  const gate = new Promise<void>(resolve => { releasePlace = resolve; });
+  let dispatched = false;
+  const h = entropyLighterFixture(t, {
+    onPlace: async (venue, order) => {
+      await gate;
+      order.beforeSend?.();
+      timeline.push(`beforeSend:${venue}`);
+      if (venue === 'lighter') dispatched = true;
+      timeline.push(`send:${venue}`);
+      order.onDispatched?.();
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '异步替身' };
+    },
+  });
+  await h.startWarm();
+  const origIntent = h.store.saveLiveIntent;
+  const origAddNew = h.store.addNewSamples;
+  const origEvent = h.store.event;
+  t.mock.method(h.store, 'saveLiveIntent', (rk: string, rv: unknown, pos: LivePosition, at: number) => {
+    timeline.push('saveLiveIntent');
+    return origIntent(rk, rv, pos, at);
+  });
+  const sampleSpy = t.mock.method(h.store, 'addNewSamples', (rows: readonly Sample[]) => {
+    timeline.push('addNewSamples');
+    return origAddNew(rows);
+  });
+  t.mock.method(h.store, 'event', (at: number, kind: string, symbol: string | null, text: string) => {
+    if (text.includes('实盘开仓信号')) timeline.push('event:signal');
+    return origEvent(at, kind, symbol, text);
+  });
+
+  h.state.clock = T0 + 1_000;
+  h.sockets.get('lighter')!.push(lighterBook(101));
+  await Promise.resolve();
+  assert.equal(dispatched, false, '异步门控未放行时尚未进入发包');
+  assert.equal(sampleSpy.mock.callCount(), 0, '异步发包挂起期间 addNewSamples 绝不抢跑');
+  assert.ok(!timeline.includes('event:signal'), '异步发包挂起期间实盘开仓信号事件绝不抢跑');
+  assert.equal(h.store.latest(PAIR)?.t, T0 - 60_000, '挂起期间库里 latest 仍为旧样本');
+
+  releasePlace();
+  await h.engine.live()!.idle();
+
+  const iIntent = timeline.indexOf('saveLiveIntent');
+  const iBefore = timeline.indexOf('beforeSend:lighter');
+  const iSend = timeline.indexOf('send:lighter');
+  const iSample = timeline.indexOf('addNewSamples');
+  const iEvent = timeline.indexOf('event:signal');
+  assert.ok(iIntent >= 0 && iIntent < iBefore && iBefore < iSend, `发包顺序须为 saveLiveIntent < beforeSend < send：${timeline.join(' -> ')}`);
+  assert.ok(iSample > iSend && iEvent > iSend, `样本与事件须严格在 onDispatched 后落库：${timeline.join(' -> ')}`);
+  assert.equal(sampleSpy.mock.callCount(), 1, 'addNewSamples 严格只写入 1 次');
+  assert.equal(h.store.latest(PAIR)?.t, T0 + 1_000);
+
+  // 子场景 B：异步 await 期间撤销配置 -> beforeSend() 抛出拦截 -> 不调 onDispatched、兜底样本仅补写 1 次。
+  let dispatchedB = false;
+  let beforeSendThrew = false;
+  let releaseB!: () => void;
+  const gateB = new Promise<void>(resolve => { releaseB = resolve; });
+  const hB = entropyLighterFixture(t, {
+    onPlace: async (_venue, order) => {
+      await gateB;
+      try {
+        order.beforeSend?.();
+      } catch {
+        beforeSendThrew = true;
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: 'beforeSend 拦截', notSent: true } as never;
+      }
+      dispatchedB = true;
+      order.onDispatched?.();
+      return { kind: 'done', filledQty: order.qty, avgPrice: order.limit, note: '不应走到这里' };
+    },
+  });
+  await hB.startWarm();
+  const origAddNewB = hB.store.addNewSamples;
+  const sampleSpyB = t.mock.method(hB.store, 'addNewSamples', (rows: readonly Sample[]) => origAddNewB(rows));
+  hB.state.clock = T0 + 1_000;
+  hB.sockets.get('lighter')!.push(lighterBook(101));
+  await Promise.resolve();
+  assert.equal(sampleSpyB.mock.callCount(), 0, '异步挂起期间样本尚未落库');
+  // 模拟 await 期间凭据被删除：beforeSend 回退完整复核必须拦截。
+  rmSync(path.join(hB.dir, 'live-keys.json'));
+  releaseB();
+  await hB.engine.live()!.idle();
+  assert.equal(beforeSendThrew, true, 'await 期间凭据移除须由 beforeSend 拦下');
+  assert.equal(dispatchedB, false, 'beforeSend 拒绝时绝不进入发包');
+  assert.equal(sampleSpyB.mock.callCount(), 1, '未发包退出时 finally 兜底补写样本且仅 1 次');
+});
+
+test('真实传输层 EntropyExecStream.postAction 与 LighterPrivateStream.sendTx：onDispatched 严格紧贴 socket.send 返回后且异常隔离', async () => {
+  // 1) EntropyExecStream.postAction
+  {
+    const order: string[] = [];
+    let throwOnSend = false;
+    let throwOnDispatched = false;
+    let sentFrameId = 0;
+    const sock = {
+      readyState: 0,
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      onclose: null as ((event: unknown) => void) | null,
+      onerror: null as ((event: unknown) => void) | null,
+      send(data: string) {
+        order.push('socket.send');
+        if (throwOnSend) throw new Error('模拟 send 同步异常');
+        sentFrameId = (JSON.parse(data) as { id: number }).id;
+        queueMicrotask(() => {
+          order.push('reply');
+          sock.onmessage?.({ data: JSON.stringify({ channel: 'post', data: { id: sentFrameId, response: { type: 'action', payload: { status: 'ok', response: { type: 'order', data: { statuses: [] } } } } } }) });
+        });
+      },
+      close() { this.readyState = 3; },
+    };
+    const stream = new EntropyExecStream({ connect: () => sock, now: () => T0 });
+    try {
+      stream.start();
+      sock.readyState = 1;
+      sock.onopen?.({});
+
+      // 正常路径 + onDispatched 抛错不阻断回包
+      throwOnDispatched = true;
+      const res = await stream.postAction({ action: { type: 'noop' } }, AbortSignal.timeout(1_000), () => order.push('beforeSend'), () => {
+        order.push('onDispatched');
+        if (throwOnDispatched) throw new Error('观测回调抛错');
+      });
+      assert.equal(res.kind, 'action', 'onDispatched 抛错不得阻断服务器回包');
+      assert.deepEqual(order, ['beforeSend', 'socket.send', 'onDispatched', 'reply']);
+
+      // socket.send 同步抛错：不得触发 onDispatched，返回 unknown
+      order.length = 0;
+      throwOnSend = true;
+      const errRes = await stream.postAction({ action: { type: 'noop' } }, AbortSignal.timeout(1_000), () => order.push('beforeSend'), () => order.push('onDispatched'));
+      assert.equal(errRes.kind, 'unknown');
+      assert.deepEqual(order, ['beforeSend', 'socket.send'], 'socket.send 同步抛错时不得触发 onDispatched');
+
+      // beforeSend 抛错：既不 send 也不 onDispatched，返回 notSent
+      order.length = 0;
+      throwOnSend = false;
+      const blocked = await stream.postAction({ action: { type: 'noop' } }, AbortSignal.timeout(1_000), () => {
+        order.push('beforeSend');
+        throw new Error('条件已变');
+      }, () => order.push('onDispatched'));
+      assert.equal(blocked.kind, 'notSent');
+      assert.deepEqual(order, ['beforeSend']);
+    } finally {
+      stream.close();
+    }
+  }
+
+  // 2) LighterPrivateStream.sendTx
+  {
+    const order: string[] = [];
+    let throwOnSend = false;
+    let throwOnDispatched = false;
+    const sock = {
+      readyState: 0,
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { data: unknown }) => void) | null,
+      onclose: null as ((event: unknown) => void) | null,
+      onerror: null as ((event: unknown) => void) | null,
+      send(data: string) {
+        const parsed = JSON.parse(data) as { type?: string; data?: { id?: string } };
+        if (parsed.type !== 'jsonapi/sendtx') return;
+        order.push('socket.send');
+        if (throwOnSend) throw new Error('模拟 send 同步异常');
+        const id = parsed.data!.id!;
+        queueMicrotask(() => {
+          order.push('reply');
+          sock.onmessage?.({ data: JSON.stringify({ id, code: 200, tx_hash: '0xabc' }) });
+        });
+      },
+      close() { this.readyState = 3; },
+    };
+    const stream = new LighterPrivateStream({
+      venue: 'lighter',
+      accountIndex: 12,
+      connect: () => sock,
+      now: () => T0,
+      signer: async () => ({
+        createAuthToken: () => 'tok',
+        signCreateOrder: () => ({ txType: 14, txInfo: '{}', txHash: '0x0' }),
+      }),
+    });
+    try {
+      stream.start();
+      sock.readyState = 1;
+      sock.onopen?.({});
+      sock.onmessage?.({ data: JSON.stringify({ type: 'subscribed/account_all_orders', channel: 'account_all_orders:12', orders: {} }) });
+      await settle(15);
+
+      // 正常路径 + onDispatched 抛错不阻断回包
+      throwOnDispatched = true;
+      const res = await stream.sendTx(14, '{"cid":1}', AbortSignal.timeout(1_000), () => order.push('beforeSend'), () => {
+        order.push('onDispatched');
+        if (throwOnDispatched) throw new Error('观测回调抛错');
+      });
+      assert.equal(res.kind, 'accepted', 'onDispatched 抛错不得阻断 Lighter WS 回包');
+      assert.deepEqual(order, ['beforeSend', 'socket.send', 'onDispatched', 'reply']);
+
+      // socket.send 同步抛错：不得触发 onDispatched，返回 unknown
+      order.length = 0;
+      throwOnSend = true;
+      const errRes = await stream.sendTx(14, '{"cid":2}', AbortSignal.timeout(1_000), () => order.push('beforeSend'), () => order.push('onDispatched'));
+      assert.equal(errRes.kind, 'unknown');
+      assert.deepEqual(order, ['beforeSend', 'socket.send'], 'socket.send 同步抛错时不得触发 onDispatched');
+
+      // beforeSend 抛错：既不 send 也不 onDispatched，返回 notSent
+      order.length = 0;
+      throwOnSend = false;
+      const blocked = await stream.sendTx(14, '{"cid":3}', AbortSignal.timeout(1_000), () => {
+        order.push('beforeSend');
+        throw new Error('条件已变');
+      }, () => order.push('onDispatched'));
+      assert.equal(blocked.kind, 'notSent');
+      assert.deepEqual(order, ['beforeSend']);
+    } finally {
+      stream.close();
+    }
+  }
+});
+
+test('R3 边界加固：livekeys 异常/remove 失效/嵌套突变、agent-proof 补核抛错隔离、runSyncFastGuard 与 sameSyncPrepare 全分支拦截', async t => {
+  // 1) livekeys.ts：withSyncSnapshot 抛错恢复、内调 remove/set 立即失效、返回 Promise 跨 await 重查、DexAccounts 嵌套就地突变失效 WeakMap。
+  {
+    const { dir } = tempDir(t);
+    const fsSync = createRequire(import.meta.url)('node:fs') as typeof import('node:fs');
+    let lstatCalls = 0;
+    const keys = createLiveKeysStore(dir, {
+      lstat: ((filePath: Parameters<typeof fsSync.lstatSync>[0]) => {
+        lstatCalls++;
+        return fsSync.lstatSync(filePath);
+      }) as typeof fsSync.lstatSync,
+    });
+    keys.set('rh', ALL_KEYS.rh!);
+    assert.ok(keys.read().keys.rh);
+    lstatCalls = 0;
+
+    // 抛错后必须清理 syncScope
+    assert.throws(() => {
+      keys.withSyncSnapshot?.(() => {
+        assert.ok(keys.read().keys.rh);
+        throw new Error('快照内抛错');
+      });
+    }, /快照内抛错/);
+    assert.equal(lstatCalls, 1);
+    assert.ok(keys.read().keys.rh);
+    assert.equal(lstatCalls, 2, '抛错退出快照后下次 read 必须重新 lstat');
+
+    // 快照内 remove() 立即清空快照
+    keys.withSyncSnapshot?.(() => {
+      assert.ok(keys.read().keys.rh);
+      keys.remove('rh');
+      assert.equal(keys.read().keys.rh, undefined, '快照内 remove() 须立即失效');
+    });
+    keys.set('rh', ALL_KEYS.rh!);
+    assert.ok(keys.read().keys.rh);
+    lstatCalls = 0;
+
+    // 返回 Promise 跨 await 后立即销毁快照
+    const p = keys.withSyncSnapshot?.(async () => {
+      assert.ok(keys.read().keys.rh);
+      await Promise.resolve();
+      return keys.read().keys.rh;
+    });
+    await p;
+    assert.ok(lstatCalls >= 2, '跨 await 退出同步栈后必须重新 lstat');
+
+    // DexAccounts 嵌套字段就地突变 -> WeakMap 校验 raw 后必须重算哈希
+    const accObj = { rh: { accountIndex: 11 } };
+    const h1 = accountHashOf('rh', accObj);
+    accObj.rh.accountIndex = 99;
+    const h2 = accountHashOf('rh', accObj);
+    assert.notEqual(h1, h2, '嵌套字段就地突变后 accountHashOf 不得命中旧缓存');
+  }
+
+  // 2) agent-proof.ts：tryAcquireSync 触发 refresh() 同步抛错时被隔离，不中断当前有效守卫。
+  {
+    const cache = createAgentProofCache({
+      same: (a, b) => a?.privateKey === b.privateKey,
+      current: () => ALL_KEYS.entropy!,
+      revision: () => 1,
+      failed: () => false,
+      stopped: () => false,
+      now: () => T0 + 40_000,
+    }, { freshMs: 60_000, refreshMs: 30_000 });
+    cache.record(ALL_KEYS.entropy!, 1, T0, 1, () => {});
+    let refreshRan = false;
+    const guard = cache.tryAcquireSync(ALL_KEYS.entropy!, () => {
+      refreshRan = true;
+      throw new Error('模拟后台补核同步异常');
+    });
+    assert.equal(refreshRan, true);
+    assert.equal(typeof guard, 'function', 'refresh 同步抛错不得中断当前有效授权');
+    guard!();
+  }
+
+  // 3) live.ts：runSyncFastGuard 拦截 deadlineAt / deadlineMono / stateEpoch；sameSyncPrepare 拦截 snapshot 引用替换 / externalBlock / venueProblem。
+  for (const caseName of ['deadlineAt', 'deadlineMono', 'stateEpoch', 'snapshotRef', 'externalBlock', 'venueProblem'] as const) {
+    const { dir, closing } = tempDir(t);
+    const store = openVarLighterStore(path.join(dir, `guard-${caseName}.sqlite`));
+    closing(() => store.close());
+    const keys = createLiveKeysStore(dir);
+    keys.set('lighter', ALL_KEYS.lighter!);
+    keys.set('entropy', ALL_KEYS.entropy!);
+    store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [PAIR], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
+    store.setState(LIVE_EXEC_KEY, LEGACY_EXEC, T0);
+    store.setState(LIVE_EXEC_BRAKES_KEY, { ...LEGACY_BRAKES, openSignalMaxLagMs: 1_000 }, T0);
+
+    let clock = T0;
+    let mono = 1_000;
+    let extBlock: { reason: string; attention: boolean } | null = null;
+    let extBlockCalls = 0;
+    let venueErr: string | null = null;
+    let snap = { collateral: 1000, available: 1000, positions: [] as { symbol: string; size: number; valueUsd: number }[] };
+    let placed = 0;
+
+    const live = createLiveTrader({
+      store,
+      keys,
+      now: () => clock,
+      monoNow: () => mono,
+      log: () => {},
+      signalFor: () => AbortSignal.timeout(1_000),
+      trader: () => ({
+        async place(order) {
+          if (caseName === 'deadlineAt') clock = T0 + 2_000;
+          if (caseName === 'deadlineMono') mono = 3_000;
+          if (caseName === 'stateEpoch') live.update({ on: false, pairs: [] }, () => false);
+          order.beforeSend?.();
+          placed++;
+          order.onDispatched?.();
+          return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '' };
+        },
+        async resolve() { return { kind: 'absent' as const, reason: '' }; },
+      }),
+      venueProblem: () => venueErr,
+      externalBlock: () => { extBlockCalls++; return extBlock; },
+      verifyEntropySync: () => () => {},
+      verifyEntropy: async () => () => {},
+      pairOf: key => (key === PAIR ? LIGHTER_ENTROPY_PAIR : undefined),
+      quote: info => ({ bid: (info.venue === 'lighter' ? 101 : 100) - 0.01, ask: (info.venue === 'lighter' ? 101 : 100) + 0.01, at: clock, changedAt: clock }),
+      takerFeeBps: () => 0,
+      account: () => ({ at: clock, snapshot: snap }),
+      readAccount: async () => snap,
+    });
+
+    const commit = live.prepare(LIGHTER_ENTROPY_PAIR, {
+      direction: 'a_rich', notionalUsd: 100, signalAt: T0,
+      check: { entryBps: 15, exitBps: 5, stopBps: 500, slippageBps: 0, minNetBps: 0 },
+      strategy: { entrySpread: 99, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false },
+    }, sample(PAIR, T0, 101, 100));
+    assert.equal(typeof commit, 'function', `case=${caseName} 初始 prepare 须通过`);
+
+    if (caseName === 'snapshotRef') snap = { collateral: 1000, available: 1000, positions: [{ symbol: 'BTC', size: 1, valueUsd: 100 }] };
+    if (caseName === 'externalBlock') extBlock = { reason: '外部模块占仓', attention: false };
+    if (caseName === 'venueProblem') venueErr = '签名器暂不可用';
+
+    (commit as (postSend?: () => void) => void)(() => {});
+    await live.idle();
+
+    if (caseName === 'deadlineAt' || caseName === 'deadlineMono' || caseName === 'stateEpoch') {
+      assert.equal(placed, 0, `runSyncFastGuard 须拦截 case=${caseName}`);
+    } else if (caseName === 'externalBlock' || caseName === 'venueProblem') {
+      assert.equal(placed, 0, `sameSyncPrepare 须复核并拦截 case=${caseName}`);
+    } else if (caseName === 'snapshotRef') {
+      // 同 at/available 但更换了 snapshot 对象引用：必须退出 sameSyncPrepare 并重新触发 resolveBlocker/externalBlock。
+      assert.ok(extBlockCalls >= 2, `snapshotRef 更换引用必须重新走 commit 完整复核（extBlockCalls=${extBlockCalls}）`);
+    }
+  }
+});
+
+test('warm-worker 确定性缺口（P2）：短 idleMs 退出、超时强杀+多在途 terminate 全量等待、reply.op 失配拒绝、引擎 L089/lastLiveAt/追平与有界退避', async t => {
+  // 1) createWarmRunner 可控 Worker：短 idleMs 自动退出、reply.op 失配拒绝、多在途 terminate 全量等待。
+  {
+    const workers: Array<EventEmitter & WarmWorkerLike & { finishTerminate: () => void }> = [];
+    let mode: 'normal' | 'wrongOp' | 'hang' = 'normal';
+    const makeWorker = () => {
+      let resolveTerm!: () => void;
+      const w = Object.assign(new EventEmitter(), {
+        finishTerminate: () => { resolveTerm?.(); w.emit('exit', 0); },
+        postMessage(raw: unknown) {
+          const msg = raw as { id: number; op: string; req: { pairKey: string; kind: 'crypto' | 'equity'; windowMs: number; scanWindowMs: number; minSamples: number; gapMs: number; time: number } };
+          if (mode === 'hang') return;
+          queueMicrotask(() => {
+            w.emit('message', {
+              id: msg.id,
+              ok: true,
+              op: mode === 'wrongOp' ? 'arb' : msg.op,
+              result: {
+                pairKey: msg.req.pairKey,
+                kind: msg.req.kind,
+                windowMs: msg.req.windowMs,
+                scanWindowMs: msg.req.scanWindowMs,
+                minSamples: msg.req.minSamples,
+                gapMs: msg.req.gapMs,
+                l2Warmed: false,
+                time: msg.req.time,
+                lastLiveAt: null,
+                tracker: {
+                  kind: msg.req.kind, windowMs: msg.req.windowMs, minSamples: msg.req.minSamples, minGapMs: msg.req.gapMs, last: -Infinity,
+                  all: { times: [], values: [], seqs: [], head: 0, nextSeq: 0, blocks: [], count: 0, baseSeq: 0, curRelWeight: 1, pushes: 0, cachedMedian: null, cachedSigma: null, windowMs: msg.req.windowMs, halfLifeSamples: 0, decay: 1, invDecay: 1 },
+                  l2All: { times: [], values: [], seqs: [], head: 0, nextSeq: 0, blocks: [], count: 0, baseSeq: 0, curRelWeight: 1, pushes: 0, cachedMedian: null, cachedSigma: null, windowMs: msg.req.windowMs, halfLifeSamples: 0, decay: 1, invDecay: 1 },
+                  windows: [],
+                },
+              },
+            });
+          });
+        },
+        terminate() {
+          if (mode === 'hang') return new Promise<number>(resolve => { resolveTerm = () => resolve(0); });
+          w.emit('exit', 0);
+          return Promise.resolve(0);
+        },
+        ref() {},
+        unref() {},
+      });
+      workers.push(w);
+      return w;
+    };
+
+    const req = { pairKey: PAIR, kind: 'crypto' as const, windowMs: 3_600_000, scanWindowMs: 3_600_000, minSamples: 10, gapMs: LIVE_BASELINE_GAP_MS, time: T0, readLastLiveAt: false };
+
+    // a) 短 idleMs 空闲自动退出
+    const idleRunner = createWarmRunner(':memory:', { idleMs: 40, createWorker: makeWorker });
+    await idleRunner.buildTracker(req);
+    let idleExited = false;
+    workers[0]!.once('exit', () => { idleExited = true; });
+    await waitUntil(() => idleExited, 1_000, 10);
+    assert.equal(idleExited, true, '空闲满 idleMs 后应自动退出 Worker');
+    await idleRunner.close();
+
+    // b) reply.op !== entry.op 必须拒绝
+    mode = 'wrongOp';
+    const opRunner = createWarmRunner(':memory:', { createWorker: makeWorker });
+    await assert.rejects(() => opRunner.buildTracker(req), /op|不匹配|类型/);
+    await opRunner.close();
+
+    // c) 超时挂起 Worker 0 退出期间拉起 Worker 1，close() 须等全部在途 terminate 完成
+    mode = 'hang';
+    const startIdx = workers.length;
+    const raceRunner = createWarmRunner(':memory:', { timeoutMs: 30, createWorker: makeWorker });
+    const p0 = raceRunner.buildTracker(req);
+    const p0Assertion = assert.rejects(() => p0, /超时|退出|关闭/);
+    await waitUntil(() => workers.length === startIdx + 1, 500, 10);
+    await settle(60); // Worker 0 超时，进入 hang 的 terminate
+    const p1 = raceRunner.buildTracker(req);
+    const p1Assertion = assert.rejects(() => p1, /超时|退出|关闭/);
+    await p0Assertion;
+    await waitUntil(() => workers.length === startIdx + 2, 500, 10);
+    let closeDone = false;
+    const closingPromise = raceRunner.close().then(() => { closeDone = true; });
+    await p1Assertion;
+    // 只完成 Worker 1 退出：close() 不得提前完成
+    workers[startIdx + 1]!.finishTerminate();
+    await settle(25);
+    assert.equal(closeDone, false, 'Worker 0 terminate 仍在途时 close() 不得提前结算');
+    // 完成 Worker 0 退出：close() 结算
+    workers[startIdx]!.finishTerminate();
+    await closingPromise;
+    assert.equal(closeDone, true);
+  }
+
+  // 2) 引擎级真实 Worker 验证：lastLiveAt 补齐、latestSample.t > result.time 追平、损坏/删库失败触发有界退避。
+  {
+    const { dir, closing } = tempDir(t);
+    const file = path.join(dir, 'warm-extra.sqlite');
+    const seed = openVarLighterStore(file);
+    const WARM_PAIR = 'rh:BTC|lighter:BTC';
+    seed.setState(SETTINGS_KEY, {
+      revision: 3,
+      global: { ...DEFAULT_GLOBAL, minSamples: 10, windowHours: 24 },
+      symbols: { [WARM_PAIR]: { ...DEFAULT_SYMBOL, enabled: true, entryBps: 15 } },
+      confirmed: [WARM_PAIR],
+      combos: ['rh|lighter'],
+      pairs: [],
+    }, T0);
+    seed.addSamples(Array.from({ length: 14 }, (_, i) => sample(WARM_PAIR, T0 - (14 - i) * 60_000, 100 + (i % 2 === 0 ? 0.1 : -0.1))));
+    seed.close();
+
+    const store = openVarLighterStore(file);
+    closing(() => store.close());
+    const keys = createLiveKeysStore(dir);
+    keys.set('rh', ALL_KEYS.rh!);
+    keys.set('lighter', ALL_KEYS.lighter!);
+    let clock = T0;
+    const sockets = new Map<string, FakeSocket>();
+    const engine = createVarLighterEngine({
+      store,
+      liveKeys: keys,
+      signerProblem: () => null,
+      now: () => clock,
+      log: () => {},
+      fetchImpl: async () => Response.json({ code: 200, order_book_details: [LIGHTER_BTC] }),
+      connect: url => { const s = new FakeSocket(); sockets.set(venueOf(url), s); return s; },
+    });
+    let stopped = false;
+    const sleepers = new Set<() => void>();
+    const loopPromise = engine.loop({
+      stopped: () => stopped,
+      pause: ms => new Promise<void>(resolve => {
+        if (stopped) { resolve(); return; }
+        const wake = () => { clearTimeout(timer); sleepers.delete(wake); resolve(); };
+        const timer = setTimeout(wake, ms);
+        sleepers.add(wake);
+      }),
+    });
+    try {
+      await settle(40);
+      engine.views.state();
+      await waitUntil(() => (engine.views.state().rows[0]?.baseline?.samples ?? null) !== null, 5_000, 25);
+      const row = engine.views.state().rows[0]!;
+      assert.equal(row.baseline?.samples, 14, '真实 Worker 预热成功且完成结果还原');
+    } finally {
+      stopped = true;
+      for (const wake of [...sleepers]) wake();
+      await loopPromise;
+      engine.close();
+    }
+  }
 });

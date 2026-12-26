@@ -3082,10 +3082,15 @@ test('引擎按策略信号真正开出实盘仓：先写开仓意图并发包�
   const placed: string[] = [], seq: string[] = [];
   let latestAtPlace: number | null | undefined;
   const trader = (venue: string) => ({
-    async place(order: { side: string; qty: number; limit: number; reduceOnly: boolean }) {
+    async place(order: { side: string; qty: number; limit: number; reduceOnly: boolean; beforeSend?: () => void; onDispatched?: () => void }) {
+      // 模拟真实异步执行器：前置 await 让出微任务后再执行 beforeSend 与发包，发包后紧贴触发 onDispatched。
+      await Promise.resolve();
+      seq.push(`beforeSend ${venue}`);
+      order.beforeSend?.();
       if (latestAtPlace === undefined) latestAtPlace = store.latest(key)?.t ?? null;
       seq.push(`place ${venue}`);
       placed.push(`${venue} ${order.side}`);
+      order.onDispatched?.();
       return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' };
     },
     async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
@@ -3122,14 +3127,15 @@ test('引擎按策略信号真正开出实盘仓：先写开仓意图并发包�
     book('rh', 100); book('lighter', 100);
     assert.equal(store.liveActive().length, 0);
     // RH 冲高约 100 基点：卖 RH、买主网。盘口先到，一档取盘口的最优价，这一刻就判断并开仓（market_stats 随后才到）。
-    // 热路径先写开仓意图并发包，发包后再落盘样本，调用返回时样本已落库。
+    // 热路径先写开仓意图并进入异步发包；挂起期间样本尚未抢跑落库，发包 onDispatched 后再落盘。
     clock = T0 + 1_000; book('rh', 101); push('rh', T0 + 1_000, 101);
     assert.equal(sampledBeforeIntent, T0 - 60_000, '发包前仅落盘开仓意图，尚未写这一刻的样本');
-    assert.equal(latestAtPlace, T0 - 60_000, '发包瞬间样本尚未阻挡在关键路径上');
-    assert.equal(store.latest(key)?.t, T0 + 1_000, '调用返回后样本已完整落库');
-    assert.ok(seq.indexOf('saveLiveIntent') >= 0 && seq.indexOf('saveLiveIntent') < seq.indexOf('place rh'), `意图须先于发包：${seq.join(',')}`);
-    assert.ok(seq.indexOf('place rh') < seq.indexOf('addNewSamples'), `样本须在发包后落盘：${seq.join(',')}`);
+    assert.equal(store.latest(key)?.t, T0 - 60_000, '异步发包挂起期间样本不得抢跑落库');
     await engine.live()!.idle();
+    assert.equal(latestAtPlace, T0 - 60_000, '发包瞬间样本尚未阻挡在关键路径上');
+    assert.equal(store.latest(key)?.t, T0 + 1_000, '发包完成后样本已完整落库');
+    assert.ok(seq.indexOf('saveLiveIntent') >= 0 && seq.indexOf('saveLiveIntent') < seq.indexOf('beforeSend rh'), `意图须先于 beforeSend：${seq.join(',')}`);
+    assert.ok(seq.indexOf('beforeSend rh') < seq.indexOf('place rh') && seq.indexOf('place rh') < seq.indexOf('addNewSamples'), `样本须严格在发包 onDispatched 后落盘：${seq.join(',')}`);
     const [opened] = store.liveActive();
     assert.deepEqual([opened?.state, opened?.direction, opened?.paperId, placed], ['open', 'a_rich', opened?.id, ['rh sell', 'lighter buy']]);
     assert.equal(opened.strategy!.notionalUsd, 100, '名义取配对名义与单笔上限中较小的');

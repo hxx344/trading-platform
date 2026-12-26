@@ -459,7 +459,14 @@ export function createLiveTrader(deps: LiveDeps) {
   let lastClientId = Math.max(0, safeRuntimeLastId, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]).filter(id => id <= LIVE_CLIENT_ID_MAX));
   let sequence = 0, busy = false, dirty = false, reschedulePending = false, stateEpoch = 0, lastSkip: { at: number; symbol: string; reason: string } | null = null;
   const bumpStateEpoch = () => { stateEpoch++; };
-  interface PostSendHook { signalEvent?: () => void; eventFired: boolean; callback?: () => void; callbackFired: boolean }
+  interface PostSendHook {
+    signalEvent?: () => void;
+    eventFired: boolean;
+    callback?: () => void;
+    callbackFired: boolean;
+    inFlightDispatch: boolean;
+    deferred: boolean;
+  }
   const positionPostSend = new WeakMap<LivePosition, PostSendHook>();
   const flushPostSend = (hook: PostSendHook | undefined): void => {
     if (!hook) return;
@@ -1131,6 +1138,7 @@ export function createLiveTrader(deps: LiveDeps) {
       position.finishPending = { reason, note: note || position.note, at: time, cooldownUntil: time + duration };
       position.note = FINISH_WAIT_NOTE;
       unsavedFinishes.add(position);
+      bumpStateEpoch();
     }
     const { finishPending, partialClose: _partialClose, rollingUnwindBounds: _rub, ...record } = position;
     const closed: LivePosition = { ...record, state: 'closed', closedAt: finishPending.at, updatedAt: time,
@@ -1173,6 +1181,7 @@ export function createLiveTrader(deps: LiveDeps) {
         delete position.finishPending;
         position.note = previousNote;
         position.updatedAt = previousUpdatedAt;
+        bumpStateEpoch();
         return false;
       }
       position.retryAt = time + RETRY_MS;
@@ -1288,6 +1297,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const markSettleFinishPending = (noteText: string) => {
       position.finishPending ??= { reason, note: noteText, at: time, cooldownUntil };
       position.retryAt = time + RETRY_MS;
+      bumpStateEpoch();
     };
 
     if (isZeroExec || !targetPositions.length) {
@@ -1644,6 +1654,7 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   function stuck(position: LivePosition, reason: string): void {
     position.state = 'stuck'; position.note = reason.slice(0, 200);
+    bumpStateEpoch();
     // 落库失败也要停下并告警（告警在内存里，库坏了也发得出去）。
     try { save(position); } catch (error) { log(`varlighter: 实盘 ${position.symbol} 转人工时保存失败：${message(error)}`); }
     event(position.symbol, `实盘持仓需要人工处理：${reason}`);
@@ -1759,7 +1770,11 @@ export function createLiveTrader(deps: LiveDeps) {
     });
     runtime.lastClientId = lastClientId;
     const beforePending = position.pending, beforePendingB = position.pendingB ?? null, beforeUpdated = position.updatedAt;
+    const epochBeforeCommit = stateEpoch;
     beforeCommit?.();
+    if (batchFast && epochBeforeCommit === batchFast.epoch && stateEpoch !== epochBeforeCommit) {
+      batchFast.epoch = stateEpoch;
+    }
     for (const entry of committed) position[entry.slot] = entry.pend;
     position.updatedAt = at;
     try {
@@ -1817,6 +1832,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const runSyncFastGuard = (fast: SyncOpenFastPath, openGuards: readonly (typeof committed[number])[]) => {
       if (deps.stopped?.()) throw new Error('服务正在停止');
       if (fast.epoch !== stateEpoch || active.get(position.id) !== position) throw new Error('发送前交易状态已变化');
+      // 同栈 withSyncSnapshot 边界（L207）：同进程 write()/set()/remove() 会立即失效并返回新对象；跨进程删文件在下一次同步栈边界生效。
       if (deps.keys.read().keys !== fast.keys) throw new Error('发送前交易凭据已变化');
       if (fast.deadlineAt !== null && now() > fast.deadlineAt) {
         throw new Error(signalLagProblem(openGuards[0]?.pend.signalAt ?? position.openedAt) ?? '开仓信号已超过有效期');
@@ -1827,109 +1843,124 @@ export function createLiveTrader(deps: LiveDeps) {
       for (const entry of openGuards) entry.requireHedgeAgent?.();
     };
     let anyPassedBeforeSend = false;
-    const dispatch = startCommittedOrders(committed, {
-      keys,
-      traderFor: venue => deps.trader(venue, keys),
-      signalFor: deps.signalFor,
-      batchGuard() {
-        const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
-        return () => {
-          // 仅同一同步直通栈内允许零 I/O 轻量守卫；一旦跨 await/排队则自动回退完整实时复核（L091/L100/L207）。
+    // 发包前意图已落库；置位 inFlightDispatch 告知 commit() 的 finally 不得在异步执行器前置 await 挂起前抢跑补写。
+    // 注：真实异步执行器（orders.ts / entropy-exec.ts / lighter-private.ts）在 beforeSend 前存在前置 await（如 indexOfDex / verifyAgent / nextNonce / getSigner），
+    // 故 kick() 返回后 syncOpenFast 已置 yielded=true，真实异步路径的 batchGuard/beforeSend 会 fail-safe 回退为完整实时复核（L091/L100/L207）。
+    const hookForDispatch = positionPostSend.get(position);
+    if (hookForDispatch) hookForDispatch.inFlightDispatch = true;
+    let dispatch: ReturnType<typeof startCommittedOrders<typeof committed[number]>>;
+    try {
+      dispatch = startCommittedOrders(committed, {
+        keys,
+        traderFor: venue => deps.trader(venue, keys),
+        signalFor: deps.signalFor,
+        onDispatched: () => flushPostSendFor(position),
+        batchGuard() {
+          const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
+          return () => {
+            // 仅同一同步直通栈内允许零 I/O 轻量守卫；一旦跨 await/排队则自动回退完整实时复核（L091/L100/L207）。
+            if (batchFast && !batchFast.yielded && syncOpenFast === batchFast) {
+              runSyncFastGuard(batchFast, openEntries);
+              return;
+            }
+            const current = deps.keys.read().keys;
+            if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
+            for (const entry of committed) {
+              const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+              if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) {
+                throw new Error('发送前交易凭据已变化');
+              }
+            }
+            if (deps.stopped?.()) throw new Error('服务正在停止');
+            guardRollingUnwind();
+            if (firstOpen) {
+              for (const entry of openEntries) {
+                if (isHyperliquidVenue(entry.venue)) {
+                  const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+                  if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
+                }
+                entry.requireHedgeAgent?.();
+              }
+              const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+              if (changed) throw new Error(changed);
+            }
+          };
+        },
+        beforeSend(entry) {
           if (batchFast && !batchFast.yielded && syncOpenFast === batchFast) {
-            runSyncFastGuard(batchFast, openEntries);
+            runSyncFastGuard(batchFast, entry.openGuard ? [entry] : []);
+            anyPassedBeforeSend = true;
             return;
           }
           const current = deps.keys.read().keys;
-          if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
-          for (const entry of committed) {
-            const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
-            if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) {
-              throw new Error('发送前交易凭据已变化');
-            }
-          }
+          const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
+          if (bindingProblem(position, current) || prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前交易凭据已变化');
           if (deps.stopped?.()) throw new Error('服务正在停止');
-          guardRollingUnwind();
-          if (firstOpen) {
-            for (const entry of openEntries) {
-              if (isHyperliquidVenue(entry.venue)) {
-                const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
-                if (prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-              }
-              entry.requireHedgeAgent?.();
+          if (!anyPassedBeforeSend) guardRollingUnwind();
+          if (entry.openGuard) {
+            for (const venue of [position.a.venue, position.b.venue]) {
+              if (!isHyperliquidVenue(venue)) continue;
+              const hlPrev = keyVenueOf(venue, keys), hlNext = keyVenueOf(venue, current);
+              if (hlPrev !== hlNext || current[hlNext]?.privateKey !== keys[hlPrev]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
             }
-            const changed = signalLagProblem(firstOpen.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
-            if (changed) throw new Error(changed);
+            entry.requireHedgeAgent?.();
+            if (!anyPassedBeforeSend) {
+              const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
+              if (changed) throw new Error(changed);
+            }
           }
-        };
-      },
-      beforeSend(entry) {
-        if (batchFast && !batchFast.yielded && syncOpenFast === batchFast) {
-          runSyncFastGuard(batchFast, entry.openGuard ? [entry] : []);
           anyPassedBeforeSend = true;
-          return;
-        }
-        const current = deps.keys.read().keys;
-        const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
-        if (bindingProblem(position, current) || prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前交易凭据已变化');
-        if (deps.stopped?.()) throw new Error('服务正在停止');
-        if (!anyPassedBeforeSend) guardRollingUnwind();
-        if (entry.openGuard) {
-          for (const venue of [position.a.venue, position.b.venue]) {
-            if (!isHyperliquidVenue(venue)) continue;
-            const hlPrev = keyVenueOf(venue, keys), hlNext = keyVenueOf(venue, current);
-            if (hlPrev !== hlNext || current[hlNext]?.privateKey !== keys[hlPrev]?.privateKey) throw new Error('发送前 Hyperliquid 授权凭据已变化');
-          }
-          entry.requireHedgeAgent?.();
-          if (!anyPassedBeforeSend) {
-            const changed = signalLagProblem(entry.pend.signalAt ?? position.openedAt) ?? firstLegProblem(position);
-            if (changed) throw new Error(changed);
-          }
-        }
-        anyPassedBeforeSend = true;
-      },
-    });
+        },
+      });
+    } catch (error) {
+      flushPostSendFor(position);
+      throw error;
+    }
     linkOrders();
-    // 诊断事件与样本补写严格放在 socket.send 与订单关联之后、等待回包前，并隔离失败不阻断结清（L212）。
-    flushPostSendFor(position);
     let anyUnknown = false;
-    if (dispatch.mode === 'batch') {
-      try {
-        const rawOutcomes = await dispatch.response;
-        if (!Array.isArray(rawOutcomes) || rawOutcomes.length !== committed.length) {
-          anyUnknown = true;
-          log(`varlighter: 实盘 ${position.symbol} 批量下单回报数量不符（按结果未知处理）`);
-        } else {
-          for (const [index, entry] of committed.entries()) {
-            const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
-            if (outcome.kind === 'unknown') {
-              anyUnknown = true;
-              log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
-              continue;
+    try {
+      if (dispatch.mode === 'batch') {
+        try {
+          const rawOutcomes = await dispatch.response;
+          if (!Array.isArray(rawOutcomes) || rawOutcomes.length !== committed.length) {
+            anyUnknown = true;
+            log(`varlighter: 实盘 ${position.symbol} 批量下单回报数量不符（按结果未知处理）`);
+          } else {
+            for (const [index, entry] of committed.entries()) {
+              const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
+              if (outcome.kind === 'unknown') {
+                anyUnknown = true;
+                log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
+                continue;
+              }
+              apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
             }
-            apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
           }
-        }
-      } catch (error) {
-        anyUnknown = true;
-        log(`varlighter: 实盘 ${position.symbol} 批量下单异常（按结果未知处理）：${message(error)}`);
-      }
-    } else {
-      const settled = await Promise.allSettled(dispatch.responses);
-      for (const [index, result] of settled.entries()) {
-        const entry = committed[index]!;
-        if (result.status === 'rejected') {
+        } catch (error) {
           anyUnknown = true;
-          log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 下单异常（按结果未知处理）：${message(result.reason)}`);
-          continue;
+          log(`varlighter: 实盘 ${position.symbol} 批量下单异常（按结果未知处理）：${message(error)}`);
         }
-        const outcome = result.value;
-        if (outcome.kind === 'unknown') {
-          anyUnknown = true;
-          log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
-          continue;
+      } else {
+        const settled = await Promise.allSettled(dispatch.responses);
+        for (const [index, result] of settled.entries()) {
+          const entry = committed[index]!;
+          if (result.status === 'rejected') {
+            anyUnknown = true;
+            log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 下单异常（按结果未知处理）：${message(result.reason)}`);
+            continue;
+          }
+          const outcome = result.value;
+          if (outcome.kind === 'unknown') {
+            anyUnknown = true;
+            log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
+            continue;
+          }
+          apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
         }
-        apply(position, entry.slot, entry.pend, outcome, entry.info, 'sync', prePlaceMs);
       }
+    } finally {
+      // 兜底：若替身未调 onDispatched、beforeSend 拦截或 socket.send 同步抛错，在结清前仍补写且至多一次（L212）。
+      flushPostSendFor(position);
     }
     if (anyUnknown) {
       for (const entry of committed) {
@@ -2167,6 +2198,7 @@ export function createLiveTrader(deps: LiveDeps) {
             delete position.partialClose;
             delete position.rollingUnwindBounds;
           }
+          bumpStateEpoch();
           save(position);
         }
         const keysForBinding = deps.keys.read().keys;
@@ -2290,6 +2322,7 @@ export function createLiveTrader(deps: LiveDeps) {
             item.pos.closingBy = position.id;
             item.pos.updatedAt = at;
           }
+          bumpStateEpoch();
         };
         const rollbackTargetLock = () => {
           if (!lockSnapshots) return;
@@ -2300,6 +2333,7 @@ export function createLiveTrader(deps: LiveDeps) {
             else item.pos.closingBy = item.closingBy;
             item.pos.updatedAt = item.updatedAt;
           }
+          bumpStateEpoch();
         };
         const parallel = position.openMode === 'parallel_ioc';
         // 顺序开仓：默认 A 先 B 后（position.first 为 b 时反过来）；并发 IOC：a 步同时发两腿，settle 步按较大持仓一侧对称对冲或回补。
@@ -2435,8 +2469,10 @@ export function createLiveTrader(deps: LiveDeps) {
                 if (syncGuard) {
                   verifiedByCred.set(cred, syncGuard);
                 } else if (deps.verifyEntropy) {
-                  // 未命中同步缓存即将 await：立即作废直通标志，恢复异步返回后的完整复核（L091/L100）。
+                  // 未命中同步缓存即将 await：立即作废直通标志并延后 postSend 至实际发包/退出，恢复异步返回后的完整复核（L091/L100）。
                   invalidateSyncFast();
+                  const pendingHook = positionPostSend.get(position);
+                  if (pendingHook) pendingHook.deferred = true;
                   try { verifiedByCred.set(cred, await deps.verifyEntropy(key, deps.signalFor())); }
                   catch (error) {
                     if (meta) settleL2NetExec(position, scrub(message(error)));
@@ -2504,6 +2540,8 @@ export function createLiveTrader(deps: LiveDeps) {
               requireHedgeAgent = syncGuard;
             } else if (deps.verifyEntropy) {
               invalidateSyncFast();
+              const pendingHook = positionPostSend.get(position);
+              if (pendingHook) pendingHook.deferred = true;
               try { requireHedgeAgent = await deps.verifyEntropy(key, deps.signalFor()); }
               catch (error) {
                 if (meta) settleL2NetExec(position, scrub(message(error)));
@@ -2810,6 +2848,7 @@ export function createLiveTrader(deps: LiveDeps) {
         }
         const prevTries = position.tries, prevWaitSince = position.waitSince;
         position.state = 'open'; position.tries = 0; position.waitSince = null;
+        bumpStateEpoch();
         try {
           save(position);
         } catch (error) {
@@ -2817,6 +2856,7 @@ export function createLiveTrader(deps: LiveDeps) {
           position.state = 'opening';
           position.tries = prevTries;
           position.waitSince = prevWaitSince;
+          bumpStateEpoch();
           throw error;
         }
         event(position.symbol, `实盘开仓${parallel ? '（并发 IOC）' : ''}：${VENUE_NAMES[position.a.venue]} ${position.a.side === 'buy' ? '买' : '卖'} ${fmt(remainingOf(position.a), 6)}，${VENUE_NAMES[position.b.venue]} ${position.b.side === 'buy' ? '买' : '卖'} ${fmt(remainingOf(position.b), 6)}${position.singleLeg ? (parallel ? '（对冲腿只成交了一部分，多出的已平掉）' : '（第二腿只成交了一部分，多出的已平掉）') : ''}`);
@@ -2985,6 +3025,10 @@ export function createLiveTrader(deps: LiveDeps) {
       }
     }
     } finally {
+      const pendingHook = positionPostSend.get(position);
+      if (pendingHook && pendingHook.deferred && !pendingHook.inFlightDispatch) {
+        flushPostSendFor(position);
+      }
       if (active.get(position.id) === position && unsavedDrafts.has(position) && !position.finishPending && position.state !== 'closed') {
         try { save(position); } catch { /* 留待下一轮保存 */ }
       }
@@ -4003,9 +4047,18 @@ export function createLiveTrader(deps: LiveDeps) {
       const preparedClosedVersion = store.liveClosedVersion?.() ?? null;
       const preparedKeys = hotMemo.keys?.keys ?? null;
       const snapQuote = (q: ReturnType<LiveDeps['quote']>) =>
-        q ? { bid: q.bid, ask: q.ask, at: q.at, changedAt: q.changedAt } : null;
-      const sameQuote = (a: { bid: number; ask: number; at: number; changedAt: number } | null, b: ReturnType<LiveDeps['quote']>) =>
-        a === null ? b === null : (b !== null && a.bid === b.bid && a.ask === b.ask && a.at === b.at && a.changedAt === b.changedAt);
+        q ? { bid: q.bid, ask: q.ask, at: q.at, changedAt: q.changedAt, src: q.src ?? null, deliveryLagMs: q.deliveryLagMs ?? null, streamLagMs: q.streamLagMs ?? null } : null;
+      const sameQuote = (a: ReturnType<typeof snapQuote>, b: ReturnType<LiveDeps['quote']>) =>
+        a === null
+          ? b === null
+          : (b !== null
+            && a.bid === b.bid
+            && a.ask === b.ask
+            && a.at === b.at
+            && a.changedAt === b.changedAt
+            && a.src === (b.src ?? null)
+            && a.deliveryLagMs === (b.deliveryLagMs ?? null)
+            && a.streamLagMs === (b.streamLagMs ?? null));
       const preparedQa = snapQuote(deps.quote(pair.a));
       const preparedQb = snapQuote(deps.quote(pair.b));
       const sameDepthSnap = (
@@ -4023,16 +4076,25 @@ export function createLiveTrader(deps: LiveDeps) {
       const preparedDepthB = parallel && !l2Band ? (deps.depth?.(pair.b) ?? null) : null;
       const snapAcct = (venue: LiveVenue) => {
         const read = deps.account(venue);
-        return read ? { at: read.at, avail: read.snapshot.available } : null;
+        return read
+          ? { at: read.at, snapshot: read.snapshot, avail: read.snapshot.available, accountMode: read.snapshot.accountMode, positions: read.snapshot.positions }
+          : null;
       };
-      const sameAcct = (a: { at: number; avail: number } | null, venue: LiveVenue) => {
+      const sameAcct = (a: ReturnType<typeof snapAcct>, venue: LiveVenue) => {
         const read = deps.account(venue);
-        return a === null ? read === null : (read !== null && a.at === read.at && a.avail === read.snapshot.available);
+        return a === null
+          ? read === null
+          : (read !== null
+            && a.at === read.at
+            && a.snapshot === read.snapshot
+            && a.avail === read.snapshot.available
+            && a.accountMode === read.snapshot.accountMode
+            && a.positions === read.snapshot.positions);
       };
       const preparedAcctA = isLiveVenue(pair.a.venue) ? snapAcct(pair.a.venue) : null;
       const preparedAcctB = isLiveVenue(pair.b.venue) ? snapAcct(pair.b.venue) : null;
       return (postSend?: () => void) => {
-        const hook: PostSendHook = { eventFired: false, callback: postSend, callbackFired: false };
+        const hook: PostSendHook = { eventFired: false, callback: postSend, callbackFired: false, inFlightDispatch: false, deferred: false };
         let positionRef: LivePosition | null = null;
         try {
           withKeysSnapshot(() => {
@@ -4052,6 +4114,12 @@ export function createLiveTrader(deps: LiveDeps) {
             };
             const commitMemo: BlockerMemo = { venues: new Map() };
             const { keys, problem: keysProblem } = (commitMemo.keys = deps.keys.read());
+            const checkVenueOk = (venue: LiveVenue) => {
+              let missing = commitMemo.venues.get(venue);
+              if (missing === undefined) { missing = deps.venueProblem(venue); commitMemo.venues.set(venue, missing); }
+              return !missing;
+            };
+            // 注：prepare()/commit() 的 checkOpen 传入 draft=undefined，deps.strategyProblem 不会在此调用（仅在非直通 firstLegProblem 中触发）。
             const sameSyncPrepare = !busy
               && time === preparedAt
               && stateEpoch === preparedEpoch
@@ -4065,8 +4133,12 @@ export function createLiveTrader(deps: LiveDeps) {
               && sameQuote(preparedQa, deps.quote(pair.a))
               && sameQuote(preparedQb, deps.quote(pair.b))
               && (!parallel || l2Band || (sameDepthSnap(preparedDepthA, deps.depth?.(pair.a) ?? null) && sameDepthSnap(preparedDepthB, deps.depth?.(pair.b) ?? null)))
-              && (!isLiveVenue(pair.a.venue) || sameAcct(preparedAcctA, pair.a.venue))
-              && (!isLiveVenue(pair.b.venue) || sameAcct(preparedAcctB, pair.b.venue));
+              && (!isLiveVenue(pair.a.venue) || (sameAcct(preparedAcctA, pair.a.venue) && checkVenueOk(pair.a.venue)))
+              && (!isLiveVenue(pair.b.venue) || (sameAcct(preparedAcctB, pair.b.venue) && checkVenueOk(pair.b.venue)))
+              && (isCrossUnwindMode() || !deps.externalBlock || (
+                (!isLiveVenue(pair.a.venue) || !deps.externalBlock(pair.a.venue, pair.a.symbol, { reduceOnly: false }))
+                && (!isLiveVenue(pair.b.venue) || !deps.externalBlock(pair.b.venue, pair.b.symbol, { reduceOnly: false }))
+              ));
             if (!sameSyncPrepare) {
               const lateLag = signalLagProblem(decisionAt) ?? (netMeta ? checkTargetsAndCooldown(commitMemo) : null);
               if (lateLag) { skip(pair.key, lateLag); return; }
@@ -4177,14 +4249,18 @@ export function createLiveTrader(deps: LiveDeps) {
               positionPostSend.set(position, hook);
               const refSignalAt = position.strategy?.signalBbo?.at ?? position.openedAt;
               const lagLimit = execSettings.openSignalMaxLagMs;
-              const deadlineAt = lagLimit > 0 ? refSignalAt + lagLimit : null;
+              const intentDeadlineAt = position.openedAt + INTENT_MAX_AGE_MS;
+              // 对齐 prepare() 的 signal.signalAt 与发单前 signalBbo.at，并始终兜底 INTENT_MAX_AGE_MS（L100）。
+              const deadlineAt = lagLimit > 0
+                ? Math.min(Math.min(decisionAt, refSignalAt) + lagLimit, intentDeadlineAt)
+                : intentDeadlineAt;
               const commitMono = deps.monoNow?.() ?? null;
-              const fastToken: SyncOpenFastPath | null = (!deps.stopped?.() && (deadlineAt === null || time <= deadlineAt))
+              const fastToken: SyncOpenFastPath | null = (!deps.stopped?.() && time <= deadlineAt)
                 ? {
                     position,
                     epoch: stateEpoch,
                     deadlineAt,
-                    deadlineMono: deadlineAt !== null && commitMono !== null
+                    deadlineMono: commitMono !== null
                       ? commitMono + Math.max(0, deadlineAt - time)
                       : null,
                     keys,
@@ -4202,8 +4278,10 @@ export function createLiveTrader(deps: LiveDeps) {
             }
           });
         } finally {
-          if (positionRef) positionPostSend.delete(positionRef);
-          flushPostSend(hook);
+          if (!hook.inFlightDispatch && !hook.deferred) {
+            if (positionRef) positionPostSend.delete(positionRef);
+            flushPostSend(hook);
+          }
         }
       };
       });

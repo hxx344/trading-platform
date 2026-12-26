@@ -393,7 +393,7 @@ export class LighterPrivateStream {
   }
 
   /** 通过已鉴权私有 WS 提交签名交易；本地取消不回退，尝试发送后的异常一律 unknown（L039/L212）。 */
-  async sendTx(txType: number, txInfo: string, signal: AbortSignal, beforeSend?: () => void): Promise<LighterWsSendResult> {
+  async sendTx(txType: number, txInfo: string, signal: AbortSignal, beforeSend?: () => void, onDispatched?: () => void): Promise<LighterWsSendResult> {
     if (signal.aborted) return { kind: 'notSent', reason: 'WS 发单超时或被中止' };
     if (!this.canSendTx()) return { kind: 'unavailable' };
     const socket = this.socket;
@@ -439,6 +439,7 @@ export class LighterPrivateStream {
         finish(sendAttempted ? { kind: 'unknown', reason: `WS 发单异常：${reason}` } : { kind: 'notSent', reason });
         return;
       }
+      if (onDispatched) { try { onDispatched(); } catch { /* 观测回调绝不抛入发包主链路 */ } }
       if (signal.aborted) onAbort();
     });
   }

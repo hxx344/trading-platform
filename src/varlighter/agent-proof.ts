@@ -67,7 +67,13 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
      */
     tryAcquireSync(key: K, refresh?: () => void): (() => void) | null {
       if (!usable(key)) return null;
-      if (refresh && needsRefresh(key)) refresh();
+      if (refresh && needsRefresh(key)) {
+        try {
+          refresh();
+        } catch {
+          // 后台补核同步异常不得中断当前仍有效的授权守卫；若补核已调 clear()/deny()，后续 guard() 会照常拦截。
+        }
+      }
       return guard(key);
     },
     /**

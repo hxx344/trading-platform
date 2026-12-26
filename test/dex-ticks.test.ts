@@ -12,7 +12,7 @@ import { Worker } from 'node:worker_threads';
 import { varLighterViews, routePage } from '../src/dex/host.ts';
 import { SETTINGS_KEY, TICKS_PAGE_MAX, VAR_POLL_MS, createVarLighterEngine, type EngineOptions } from '../src/varlighter/engine.ts';
 import { HyperliquidStream, MAX_DEPTH_MARKETS, type SocketLike } from '../src/varlighter/feeds.ts';
-import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY } from '../src/varlighter/live.ts';
+import { LIVE_EXEC_BRAKES_KEY, LIVE_SETTINGS_KEY, createLiveTrader } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { comboPairs, lighterMarket, parseHyperliquidMarkets, parseRhMarkets, varMarket, type Sample } from '../src/varlighter/model.ts';
 import { DEFAULT_RECORD_SETTINGS, RECORD_SETTINGS_KEY, RECORD_VENUES, SIGNAL_REPEAT_MS, TICK_KEYFRAME_MS, TICK_RESPAWN_MS, TICK_SRC_MAX_SKEW_MS, createTickRecorder, directTickSink, normalizeRecordSettings, readRecordSettings, workerTickSink, type TickSink, type TickSinkHandlers, type TopQuote } from '../src/varlighter/recorder.ts';
@@ -803,7 +803,12 @@ function recordingEngine(t: test.TestContext, at = T0, tickSink?: Parameters<typ
   store.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 }, at);
   const state = { clock: at, placed: [] as string[], logs: [] as string[] };
   const trader = (venue: string) => ({
-    async place(order: { side: string; qty: number; limit: number }) { state.placed.push(`${venue} ${order.side}`); return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' }; },
+    async place(order: { side: string; qty: number; limit: number; beforeSend?: () => void; onDispatched?: () => void }) {
+      order.beforeSend?.();
+      state.placed.push(`${venue} ${order.side}`);
+      order.onDispatched?.();
+      return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' };
+    },
     async resolve() { return { kind: 'absent' as const, reason: '替身' }; },
   });
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
@@ -910,13 +915,14 @@ test('引擎通过真实 Worker 录制提交取消与定时采样开仓，主循
   try {
     const add = h.store.addNewSamples;
     const sampleSpy = t.mock.method(h.store, 'addNewSamples', (rows: readonly Sample[]) => add(rows));
+    // 注：不改 src/varlighter/engine.ts 时黑盒 recordingEngine 未暴露 prepare→commit 注入钩子，
+    // 这里在 liveClosedVersion 切到 commit 边界（见下方显式 prepare→update→commit 零魔法数断言）模拟撤销勾选。
     const readClosedVersion = h.store.liveClosedVersion;
     let closedVersionCalls = 0, withdrawn = false, samplesAtCommit = -1;
     t.mock.method(h.store, 'liveClosedVersion', () => {
       const version = readClosedVersion();
       if (h.state.clock === at + 1_000 && !withdrawn) {
         closedVersionCalls++;
-        // 第 4 次读取位于 commit() 入口的 sameSyncPrepare 检查（prepare 已通过、尚未发包），模拟在此边界撤销勾选。
         if (closedVersionCalls === 4) {
           samplesAtCommit = sampleSpy.mock.callCount();
           withdrawn = true;
@@ -930,6 +936,35 @@ test('引擎通过真实 Worker 录制提交取消与定时采样开仓，主循
     h.state.clock = at + 1_000;
     h.sockets.get('rh')!.push(bookOf(101));
     assert.deepEqual([withdrawn, samplesAtCommit, sampleSpy.mock.callCount(), h.state.placed, h.engine.views.live().lastSkip?.reason], [true, 0, 1, [], '这个配对没有开实盘']);
+
+    // 显式 prepare() → live.update() → commit(postSend) 零魔法数校验：撤销配置后必拦单且 postSend 兜底仅 1 次。
+    {
+      const { dir: d2, closing: c2 } = tempDir(t);
+      const s2 = openVarLighterStore(path.join(d2, 'explicit.sqlite'));
+      c2(() => s2.close());
+      const k2 = createLiveKeysStore(d2);
+      k2.set('rh', { accountIndex: 11, apiKeyIndex: 5, privateKey: 'cd'.repeat(40) });
+      k2.set('lighter', { accountIndex: 12, apiKeyIndex: 5, privateKey: 'ab'.repeat(40) });
+      s2.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [LIVE_BTC], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, at);
+      s2.setState(LIVE_EXEC_BRAKES_KEY, { hedgeQuietMs: 0, openQuoteMaxAgeMs: 0, openSignalMaxLagMs: 0, volatilityPauseBps: 0, missPauseCount: 0, momentumBlockBps: 0 }, at);
+      const mkLeg = (venue: 'rh' | 'lighter', id: number) => ({ venue, symbol: 'BTC', market: { venue, symbol: 'BTC', name: 'BTC', id, mark: 100, index: null, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 } });
+      const pair = { key: LIVE_BTC, a: mkLeg('rh', 1), b: mkLeg('lighter', 2), ratio: 1, symbol: 'BTC', name: 'BTC', kind: 'crypto' as const, identity: 'verified' as const, gapBps: 0, custom: false, note: '' };
+      let placed2 = 0, postSendCalls = 0;
+      const live2 = createLiveTrader({
+        store: s2, keys: k2, now: () => at, log: () => {}, signalFor: () => AbortSignal.timeout(1_000),
+        trader: () => ({ async place() { placed2++; return { kind: 'done' as const, filledQty: 0, avgPrice: null, note: '未发出', notSent: true as const }; }, async resolve() { return { kind: 'absent' as const, reason: '' }; } }),
+        venueProblem: () => null, pairOf: key => (key === LIVE_BTC ? pair : undefined),
+        quote: info => ({ bid: (info.venue === 'rh' ? 101 : 100) - 0.01, ask: (info.venue === 'rh' ? 101 : 100) + 0.01, at, changedAt: at }),
+        takerFeeBps: () => 0, account: () => ({ at, snapshot: { collateral: 1000, available: 1000, positions: [] } }),
+        readAccount: async () => ({ collateral: 1000, available: 1000, positions: [] }),
+      });
+      const commitFn = live2.prepare(pair, { direction: 'a_rich', notionalUsd: 100, strategy: { entrySpread: 99, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false } }, sample(LIVE_BTC, at, 101));
+      assert.equal(typeof commitFn, 'function');
+      live2.update({ pairs: [] }, () => false);
+      (commitFn as (postSend?: () => void) => void)(() => { postSendCalls++; });
+      await live2.idle();
+      assert.deepEqual([placed2, postSendCalls, live2.active().length, live2.view().lastSkip?.reason], [0, 1, 0, '这个配对没有开实盘']);
+    }
 
     h.state.clock = at + 6_000;
     h.sockets.get('lighter')!.push(bookOf(100)); h.sockets.get('rh')!.push(bookOf(101));

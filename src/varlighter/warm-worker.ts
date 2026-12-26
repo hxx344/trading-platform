@@ -358,6 +358,7 @@ export interface WarmRunner {
 }
 
 type PendingWarm = {
+  op: 'tracker' | 'arb';
   resolve: (result: WarmTrackerResult | WarmArbSnapshotResult) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -377,7 +378,7 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
   const idleMs = Math.max(10, options?.idleMs ?? WARM_WORKER_IDLE_MS);
   const createWorker = options?.createWorker;
   let shared: ManagedWarmWorker | null = null;
-  let lastTerminate: Promise<void> | null = null;
+  const pendingTerminations = new Set<Promise<void>>();
   let closed = false;
   let reqSeq = 0;
 
@@ -403,7 +404,7 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
     if (shared === managed) shared = null;
     rejectManaged(managed, err);
     if (!managed.terminatePromise) {
-      managed.terminatePromise = (async () => {
+      const promise = (async () => {
         try {
           await managed.worker.terminate();
         } catch {
@@ -411,7 +412,9 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
         }
         await managed.exitPromise;
       })();
-      lastTerminate = managed.terminatePromise;
+      managed.terminatePromise = promise;
+      pendingTerminations.add(promise);
+      promise.finally(() => { pendingTerminations.delete(promise); });
     }
     return managed.terminatePromise;
   }
@@ -455,8 +458,15 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
       if (!entry) return;
       managed.inflight.delete(reply.id);
       clearTimeout(entry.timer);
-      if (reply.ok) entry.resolve(reply.result);
-      else entry.reject(new Error(reply.message));
+      if (reply.ok) {
+        if (reply.op !== entry.op) {
+          entry.reject(new Error(`预热工作线程应答类型不匹配：预期 ${entry.op}，收到 ${reply.op}`));
+        } else {
+          entry.resolve(reply.result);
+        }
+      } else {
+        entry.reject(new Error(reply.message));
+      }
       if (managed.inflight.size === 0) scheduleIdleClose(managed);
     });
     worker.on('error', err => { lastError = err; });
@@ -484,6 +494,7 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
       }, timeoutMs);
       timer.unref?.();
       managed.inflight.set(id, {
+        op,
         resolve: value => resolve(value as T),
         reject,
         timer,
@@ -509,11 +520,10 @@ export function createWarmRunner(file: string, options?: WarmRunnerOptions): War
     async close(): Promise<void> {
       closed = true;
       const current = shared;
-      if (current) {
-        await terminateManaged(current, new Error('预热工作线程已关闭'));
-        return;
+      if (current) void terminateManaged(current, new Error('预热工作线程已关闭'));
+      while (pendingTerminations.size > 0) {
+        await Promise.allSettled([...pendingTerminations]);
       }
-      if (lastTerminate) await lastTerminate;
     },
   };
 }

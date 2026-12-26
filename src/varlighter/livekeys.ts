@@ -256,6 +256,12 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
     }
     return readUncached();
   }
+  /**
+   * 同轮同步只读快照作用域（L207 边界说明）：
+   * - 仅在同一同步调用栈内复用首次真实 lstatSync + read() 结果，finally 同步立即销毁（严禁跨轮/跨 await 存活）；
+   * - 同进程 write()/set()/remove()/setHl()/removeHl() 会立即清空 cache 与 syncScope.hasResult；
+   * - 跨进程直接删除或替换 live-keys.json 在退出本同步栈后的下一次调用边界立即生效。
+   */
   function withSyncSnapshot<T>(fn: () => T): T {
     const prev = syncScope;
     syncScope = prev ?? { hasResult: false, result: { keys: {}, problem: null } };

@@ -208,7 +208,7 @@ export class EntropyExecStream {
     this.drop(null);
   }
 
-  async postAction(payload: unknown, signal: AbortSignal, beforeSend?: () => void): Promise<EntropyWsPostResult> {
+  async postAction(payload: unknown, signal: AbortSignal, beforeSend?: () => void, onDispatched?: () => void): Promise<EntropyWsPostResult> {
     if (signal.aborted) return { kind: 'notSent', reason: '请求超时或被中止' };
     if (!this.isReady()) return { kind: 'unavailable' };
     const socket = this.socket;
@@ -248,6 +248,7 @@ export class EntropyExecStream {
         finish(sendAttempted ? { kind: 'unknown', reason: `WS 发送异常：${reason}` } : { kind: 'notSent', reason });
         return;
       }
+      notifyDispatched(onDispatched);
       if (signal.aborted) onAbort();
     });
   }
@@ -413,8 +414,15 @@ export interface CreateHyperliquidAloTraderOptions {
   infoUrl?: string;
 }
 
-async function callJson(fetchImpl: FetchLike, url: string, init: RequestInit): Promise<{ status: number; body: unknown }> {
-  const response = await fetchImpl(url, init);
+function notifyDispatched(callback?: () => void): void {
+  if (!callback) return;
+  try { callback(); } catch { /* 观测回调绝不抛入发包主链路 */ }
+}
+
+async function callJson(fetchImpl: FetchLike, url: string, init: RequestInit, onDispatched?: () => void): Promise<{ status: number; body: unknown }> {
+  const responsePromise = fetchImpl(url, init);
+  notifyDispatched(onDispatched);
+  const response = await responsePromise;
   try {
     const body = await readJsonResponse(response, { maxBytes: RESPONSE_LIMIT, ...(init.signal ? { signal: init.signal } : {}) });
     return { status: response.status, body };
@@ -527,7 +535,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     buildAction: (asset: number) => Parameters<typeof signL1Action>[0],
     signalFor: () => AbortSignal,
     extraBeforeSend?: () => void,
-    opts?: { skipAgentVerify?: boolean },
+    opts?: { skipAgentVerify?: boolean; onDispatched?: () => void },
   ): Promise<L1SendResult> {
     const t0 = monoNow ? monoNow() : 0;
     const includeTransport = Boolean(monoNow || execStream);
@@ -560,7 +568,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     };
     if (execStream && execStream.isReady()) {
       const tPreWs = monoNow ? monoNow() : 0;
-      const wsRes = await execStream.postAction(payload, sendSignal, beforeSend);
+      const wsRes = await execStream.postAction(payload, sendSignal, beforeSend, opts?.onDispatched);
       if (wsRes.kind === 'notSent') {
         if (!monoNow) return { kind: 'notSent', error: wsRes.reason };
         const totalMs = elapsedMs(t0, monoNow());
@@ -613,7 +621,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     const prepMs = monoNow ? elapsedMs(t0, sendStart) : 0;
     let answer: { status: number; body: unknown };
     try {
-      const response = callJson(fetchImpl, exchangeUrl, request);
+      const response = callJson(fetchImpl, exchangeUrl, request, opts?.onDispatched);
       execStream?.noteHttpFallback();
       answer = await response;
     } catch (error) {
@@ -652,6 +660,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
       }], 'Alo'),
       signalFor,
       order.beforeSend,
+      { onDispatched: order.onDispatched },
     );
     if (sent.kind === 'notSent') {
       return {
@@ -912,6 +921,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
       }], 'Ioc'),
       signalFor,
       order.beforeSend,
+      { onDispatched: order.onDispatched },
     );
     if (sent.kind === 'notSent') {
       return { kind: 'done', filledQty: 0, avgPrice: null, note: `没有发出：${reasonOf(sent.error)}`, notSent: true };

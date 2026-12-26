@@ -1446,10 +1446,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         if (!view.reduceOnly && !new D(account.leverage[view.venue]).eq(view.account.leverage[view.venue])) {
           throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
         }
-        const freshPricing = priceBalance(targetQuote, {
+        const feeBps = book.state.job!.plan.feeBps;
+        const priceNow = () => priceBalance(targetQuote, {
           strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
-          slippageBps: view.slippageBps, feeBps: book.state.job!.plan.feeBps,
+          slippageBps: view.slippageBps, feeBps,
         }, now(), account);
+        const freshPricing = priceNow();
         if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
           throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
         }
@@ -1498,6 +1500,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
               throw conflict('一键平衡状态已变化，拒绝重复发单');
             }
             requireOwned(book.state, account, now());
+            // 落盘和网络排队可能跨过盘口、规则、标记价或增仓容量的截止时间，按读取时的原始时戳再验一次。
+            const current = priceNow();
+            if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+              || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
+              throw conflict('盘口条件已变化，请重新预览一键平衡');
+            }
           };
           const outcome = await executeAcceptedBalance(runtime, view, intent, beforeBalance, guardDispatch, msg => {
             book.rejectAccepted(cmd.requestId, msg, draft => {

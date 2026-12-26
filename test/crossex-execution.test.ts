@@ -41,7 +41,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   const flags = {
     now: Date.now(), unknown: false, missing: false, externalLock: false, locked: false, setCalls: 0, setting: 'ok',
     seen: 0, delayed: false, rejectHedge: false, gateFill: '', shortBid: '10.01', stale: false, expired: false,
-    accountAge: 0, markAge: 0, dispatchDelay: 0, onAccount: undefined as (() => Promise<void>) | undefined,
+    accountAge: 0, markAge: 0, bookAge: 0, ruleAge: 0, capacityAge: 0, dispatchDelay: 0, onAccount: undefined as (() => Promise<void>) | undefined,
     shortCapacity: null as string | null, cancelMaker: undefined as ((order: Order) => void) | undefined,
     onPause: undefined as ((ms: number) => void) | undefined,
     onBeforePlace: undefined as ((intent: Intent) => Promise<void>) | undefined,
@@ -61,9 +61,9 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
-      venue, at: flags.now - (flags.stale ? 9000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
-      mark: '10', markAt: flags.now - flags.markAge, capacity: venue === 'GATE' ? null : flags.shortCapacity, capacityAt: flags.now, capacityError: null,
-      funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
+      venue, at: flags.now - (flags.stale ? 9000 : flags.bookAge), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
+      mark: '10', markAt: flags.now - flags.markAge, capacity: venue === 'GATE' ? null : flags.shortCapacity, capacityAt: flags.now - flags.capacityAge, capacityError: null,
+      funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now - flags.ruleAge, error: null,
       rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
     };
@@ -95,7 +95,12 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
       },
       ...(flags.reads.historyPage ? { historyPage: flags.reads.historyPage } : {}),
       async place(intent: Intent) {
-        guard!();
+        flags.now += flags.dispatchDelay;
+        try { guard!(); }
+        catch (error) {
+          if (flags.dispatchDelay) throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
+          throw error;
+        }
         assert.ok(flags.locked);
         await flags.onBeforePlace?.(intent);
         if (flags.absent) throw new Error('request never arrived');
@@ -165,6 +170,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   await setup(credentials);
   return {
     a, send, read, flags, orders, dir, tick, start, control, setup, get service() { return service; },
+    setBookCurrent(current: boolean) { opts.market!.isBookCurrent = () => current; },
     adlMarket() {
       opts.market!.readPair = async p => ({
         gate: { ...quote(p.legA.venue), symbol: p.legA.symbol },
@@ -3336,6 +3342,68 @@ test('CrossEx 一键平衡边界：平仓残腿、FOK 0成交可重试、同步�
   const sentOrder = fDrift.orders.at(-1)!;
   assert.equal(sentOrder.venue, 'BINANCE');
   assert.ok(Number(sentOrder.price) > Number(bpTight.limitPrice), '有利行情应向安全方向收紧限价');
+});
+
+test('CrossEx 一键平衡落盘后跨过盘口、规则、标记价或增仓容量截止时零发单，明确未发即释放配额', async t => {
+  let reserved = 0;
+  const checkL205: ServiceOptions['checkL205'] = input => {
+    if (!input.reserve) return;
+    reserved++;
+    return () => { reserved--; };
+  };
+  const residual = async () => {
+    const f = await fixture(t, { checkL205 });
+    f.flags.onPlace = async () => { if (f.orders.length === 1) f.flags.shortBid = '9.0'; };
+    await f.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+    await f.tick();
+    await f.control('pause');
+    f.flags.shortBid = '10.01';
+    return f;
+  };
+  const cases = [
+    ['hedge', 'bookAge', 5900], ['hedge', 'ruleAge', 29_900], ['hedge', 'markAge', 11_900], ['hedge', 'capacityAge', 5900],
+    ['reduce', 'bookAge', 5900], ['reduce', 'ruleAge', 29_900], ['reduce', 'markAge', 11_900],
+  ] as const;
+  for (const [strategy, field, age] of cases) {
+    const label = `${strategy}/${field}`, f = await residual();
+    const { previewId } = await f.service.balancePreview({ strategy, slippageBps: '10' }, subject);
+    f.flags[field] = age;
+    f.flags.dispatchDelay = 150;
+    await assert.rejects(f.send('balance', { previewId }, 'bal-expired'), /请求未发出/, label);
+    assert.equal(f.orders.length, 1, label);
+    assert.equal(f.service.status('balance', 'bal-expired', subject).state, 'rejected', label);
+    assert.equal((await f.read()).job!.pending, null, label);
+    assert.equal(reserved, 0, label);
+
+    f.flags.dispatchDelay = 50;
+    const retry = await f.service.balancePreview({ strategy, slippageBps: '10' }, subject);
+    await f.send('balance', { previewId: retry.previewId }, 'bal-fresh');
+    assert.equal(f.orders.length, 2, label + ' 有效期内只发一次');
+    assert.equal(reserved, 0, label);
+  }
+
+  // 只减平仓不依赖开仓容量，容量过期不能挡住减险。
+  const f = await residual();
+  const { previewId } = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
+  f.flags.capacityAge = 60_000;
+  f.flags.dispatchDelay = 150;
+  await f.send('balance', { previewId });
+  assert.equal(f.orders.length, 2);
+});
+
+test('CrossEx 一键平衡临发时合约规格已变化则零发单', async t => {
+  const f = await fixture(t);
+  f.flags.onPlace = async () => { if (f.orders.length === 1) f.flags.shortBid = '9.0'; };
+  await f.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await f.tick();
+  await f.control('pause');
+  f.flags.shortBid = '10.01';
+  const { previewId } = await f.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  f.setBookCurrent(false);
+  f.flags.dispatchDelay = 1;
+  await assert.rejects(f.send('balance', { previewId }), /请求未发出/);
+  assert.equal(f.orders.length, 1);
+  assert.equal((await f.read()).job!.pending, null);
 });
 
 test('CrossEx R3 复核回归：L205 配额不泄漏、postHedge 读失败不撕裂状态、同步 422 流动性拒单走退避、连续 10 次盘口故障封顶', async t => {

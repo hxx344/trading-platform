@@ -81,15 +81,8 @@ function checkBookDepthWithinLimit(
   return { ok: rem.isZero() && worst !== null, worst, fillable };
 }
 
-export const emptyRebalanceState = (): RebalanceState => ({
-  config: { ...DEFAULT_REBALANCE_CONFIG },
-  lastAutoNyDate: null,
-  lastAutoAt: null,
-  lastResult: null,
-  pending: null,
-  cooldownUntil: null,
-  consecutiveZeroFills: 0,
-});
+import { emptyRebalanceState } from './portfolio-ledger.ts';
+export { emptyRebalanceState };
 
 export function parseRebalanceConfig(raw: unknown, current: RebalanceConfig = DEFAULT_REBALANCE_CONFIG): RebalanceConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {

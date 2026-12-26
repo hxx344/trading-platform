@@ -27,7 +27,7 @@ import {
   type StepUpFailure,
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
-import { matchesPortfolio, portfolioOccupied, type PortfolioChange } from './portfolio-form.ts';
+import { handoffReady, heldRows, matchesPortfolio, portfolioOccupied, sameHandoff, showAccountHandoff, type PortfolioChange } from './portfolio-form.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
@@ -54,7 +54,6 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const entryMain = initialPair && [initialPair.legA, initialPair.legB].find(leg => leg.venue === 'HYPERLIQUID');
   const mainSymbol = entryMain && [activePair.legA, activePair.legB].some(leg => leg.symbol === entryMain.symbol)
     ? entryMain.symbol : undefined;
-  const marketOnly = !isTradingPair(activePair) || !!mainSymbol;
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair, true);
@@ -81,6 +80,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const now = serverNow(clock);
   const stale = !receivedAt || clock - receivedAt > 12000;
   const switchingPair = !!state && !matchesPortfolio(state, activeKey);
+  const portfolioFull = !switchingPair && !!state?.portfolio?.full &&
+    !state.portfolio.pairs.some(row => row.key === activeKey && row.revision > 0);
+  const marketOnly = !isTradingPair(activePair) || !!mainSymbol || portfolioFull;
   const pairScope = state?.portfolio ? { portfolioKey: activeKey } : {};
   const account = state?.account ?? null;
   const job = switchingPair ? null : state?.job;
@@ -488,7 +490,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       return;
     }
     if (unavailable) return;
-    if (change.action === 'limits') {
+    if (change.action === 'handoff-flat') {
+      if (!showAccountHandoff(state)) return;
+      const question = [identity + ' · 整户交接',
+        ...heldRows(state).map(r => formatPairLabel(r.pair) + ' · 本组 A / B ' + r.ownedA + ' / ' + r.ownedB),
+        '仅在已人工平掉整户所有仓位、撤清所有挂单且任务停稳满 10 秒后确认。若只平了其中一组，请在该组任务中交接。',
+        '服务将间隔 3 秒核对两次全户实仓。全户均为空仓后才会清除所有持仓归属并终止对应计划。不会下单。',
+      ].join('\n');
+      if (!await dialog.confirm(question, { title: '整户外部全平交接', confirmLabel: '确认整户全平并交接', tone: 'danger' })) return;
+      const current = latest.current.state;
+      if (!current || !sameHandoff(state, current) || !showAccountHandoff(current)) throw new Error('组合或账户已变化，请重新核对');
+    } else if (change.action === 'limits') {
       const { limits } = change;
       const amount = (v: string) => new Decimal(v).isZero() ? '未另设' : v + ' USD';
       const question = [
@@ -717,7 +729,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (action === 'resume' && !resume) throw new Error('请重新核实账户和剩余数量');
     const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, serverNow()) : null;
     if (action === 'resume-hedge' && !resumeHedge) throw new Error('请重新核实账户、残腿股数与杠杆状态');
-    const body = resume
+    const groupHandoff = action === 'handoff' && state?.portfolio && heldRows(state).length > 1;
+    if (groupHandoff && !handoffReady(state!)) throw new Error('请先停止全部任务，关闭自动保护并核清原单、杠杆和在途委托');
+    const body = groupHandoff
+      ? { action, jobId: job.id, version: state!.portfolio!.version, bindingVersion: state!.bindingVersion, revision: state!.revision }
+      : resume
       ? { action, jobId: job.id, ...resume }
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
@@ -733,12 +749,14 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const what = job.autoResume && action === 'pause' && job.status !== 'running' ? '停止自动恢复。未决委托和单腿须人工核对，核清后可继续。'
       : resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered, { portfolio: state?.portfolio })
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (canAutoResume(job.plan) ? '补齐并核清后自动继续剩余批次。' : maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
+        : groupHandoff ? formatPairLabel(jobPair) + '\n仅在已人工平掉本组份额、全部任务停稳满 10 秒且没有挂单后确认。共享合约请保留其他组的持仓。服务将间隔 3 秒核对两次全户实仓，仅清除本组归属并终止本组计划。不会下单。'
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
             : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
-      title: 'CrossEx · ' + label, confirmLabel: action === 'handoff' ? '确认已全平并交接' : '确认' + label,
+      title: 'CrossEx · ' + (groupHandoff ? '本组外部平仓交接' : label),
+      confirmLabel: groupHandoff ? '确认仅交接本组' : action === 'handoff' ? '确认已全平并交接' : '确认' + label,
       tone: action === 'resume' || action === 'resume-hedge' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
     });
     // 自动恢复会在确认期间切换任务状态。暂停和停止对这几种状态的含义相同，由服务端复核。
@@ -754,6 +772,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     } else if (await confirm()) {
       const current = latest.current;
       if (current.unavailable || !current.state || !same(current.state)) throw new Error('任务状态已变化，请重新核对');
+      if (action === 'handoff' && (!state || !sameHandoff(state, current.state) ||
+        (groupHandoff && !handoffReady(current.state)))) throw new Error('组合或账户已变化，请重新核对');
       if (resume) {
         const fresh = resumeScope(current.state, current.serverNow());
         if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
@@ -817,8 +837,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       'CrossEx 账户 ' + uid + ' · 任务 ' + job.id,
       '冲突原号：' + texts,
-      '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将三个 KORU 合约全部平至 0 股且满 120 秒观察期后继续。',
-      '服务将间隔 3 秒做两次空仓复核，通过后清空本模块持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
+      heldRows(state).length > 1
+        ? '仅在原委托无法按终态结清、已撤清挂单且本组份额已平至 0 股并满 120 秒观察期后继续。共享合约须保留其他组合份额。'
+        : '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将三个 KORU 合约全部平至 0 股且满 120 秒观察期后继续。',
+      '服务将间隔 3 秒做两次空仓复核，通过后清空本组持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
     ].join('\n');
     if (!await dialog.confirm(text, { title: '冲突已在外部全平交接', confirmLabel: '确认已全平并交接', tone: 'danger' })) return;
     const current = latest.current;
@@ -836,7 +858,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    activeKey, switchingPair, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
+    activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
     toggleAdl, reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,

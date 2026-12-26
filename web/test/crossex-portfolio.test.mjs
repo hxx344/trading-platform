@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
 import { DEFAULT_DRAFT, jobRecovery, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
-import { matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote } from '../src/crossex/portfolio-form.ts';
+import { handoffReady, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
+  sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
 
 test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {
   const draft = { concurrency: '8', maxTotalUsd: '1000000000000.00', maxPairUsd: '0.00' };
@@ -94,7 +95,7 @@ test('CrossEx 收藏组合只有空闲且空仓才可移除，过期或无时刻
   assert.equal(portfolioOccupied(row), false);
   assert.equal(portfolioOccupied({ ...row, job: { status: 'stopped' } }), false);
   for (const patch of [{ ownedA: '0.00001' }, { ownedB: '-5' }, { reservedUsd: '1' }, { adl: true }, { rebalance: true },
-    { residual: true }, { pending: true }, { job: { status: 'completed', ioc: {} } }, { job: { status: 'stopped', pendingHedge: {} } },
+    { residual: true }, { pendingLeverage: true }, { pending: true }, { job: { status: 'completed', ioc: {} } }, { job: { status: 'stopped', pendingHedge: {} } },
     ...['running', 'paused', 'review'].map(status => ({ job: { status } }))]) {
     assert.equal(portfolioOccupied({ ...row, ...patch }), true);
   }
@@ -104,6 +105,28 @@ test('CrossEx 收藏组合只有空闲且空仓才可移除，过期或无时刻
   assert.equal(portfolioQuote(row, 19000), 'fresh');
   assert.equal(portfolioQuote({ ...row, at: null }, 20000), 'missing');
   assert.equal(portfolioQuote({ ...row, spreadBps: null }, 20000), 'missing');
+});
+
+test('CrossEx 整户交接只展示给现场异常的多持仓组，复核期间不可换会话、绑定或异组版本', () => {
+  const pairs = PAIR_PRESETS.slice(0, 2).map((pair, i) => ({
+    key: pairKey(pair), pair, revision: i + 1, ownedA: '1', ownedB: '-1', reservedUsd: '0',
+    job: { id: 'group-' + i, status: 'completed' },
+  }));
+  const state = { sessionScope: 's', bindingVersion: 'b', revision: 1, account: null, accountError: '实仓异常',
+    portfolio: { version: 10, pairs }, activePair: pairs[0].pair };
+  assert.ok(showAccountHandoff(state));
+  assert.ok(sameHandoff(state, structuredClone(state)));
+  const healthy = { ...state, accountError: null, account: { positions: { GATE: '1', BINANCE: '-1', OKX: '0' }, openOrders: [] } };
+  assert.equal(showAccountHandoff(healthy), false);
+  assert.equal(showAccountHandoff({ ...state, portfolio: { pairs: pairs.slice(1) } }), false);
+  for (const patch of [{ pendingLeverage: true }, { pending: true }, { adl: true }, { rebalance: true },
+    { job: { status: 'running' } }, { reservedUsd: '0.01' }]) {
+    assert.equal(handoffReady({ ...state, portfolio: { pairs: [pairs[0], { ...pairs[1], ...patch }] } }), false);
+  }
+  for (const patch of [{ sessionScope: 's2' }, { bindingVersion: 'c' }, { revision: 3 },
+    { portfolio: { version: 11, pairs } }, { portfolio: { version: 10, pairs: [pairs[0], { ...pairs[1], revision: 3 }] } }]) {
+    assert.equal(sameHandoff(state, { ...state, ...patch }), false);
+  }
 });
 
 test('CrossEx 多组合拒绝只匹配 409 预设文案，不回显附加内容', () => {

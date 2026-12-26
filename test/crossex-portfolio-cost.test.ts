@@ -6,7 +6,7 @@ import test from 'node:test';
 import { emptyEvidence, flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair, ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
-import { groupPnlUsd, recordRebalanceCost, trackCosts } from '../src/crossex/portfolio-cost.ts';
+import { groupPnlUsd, markSharedPositions, recordRebalanceCost, trackCosts } from '../src/crossex/portfolio-cost.ts';
 import { emptyRebalanceState } from '../src/crossex/rebalance.ts';
 import type { Account, Intent, Order } from '../src/crossex/types.ts';
 
@@ -66,6 +66,32 @@ test('共腿两组不同成本按已核实成交与同一标记价分开计价�
   assert.equal(groupPnlUsd(right, account(gate, '-15'), gate), null);
   assert.equal(groupPnlUsd(right, { ...raw, uid: '20' }, gate), null);
   assert.equal(groupPnlUsd(right, { ...raw, assetPrices: { USDT: '0' } }, gate), null);
+});
+
+test('共享历史按腿留存到本组归零，孤立余仓缺成本时不得使用交易所的合仓收益', () => {
+  const first = fresh(), second = fresh(), third = fresh();
+  setOwnedSymbol(first, gate, '2');
+  setOwnedSymbol(first, short, '-2');
+  setOwnedSymbol(second, gate, '3');
+  setOwnedSymbol(third, short, '-4');
+  markSharedPositions([first, second, third]);
+  assert.deepEqual(first.sharedSymbols, [short, gate]);
+  assert.deepEqual(second.sharedSymbols, [gate]);
+  assert.deepEqual(third.sharedSymbols, [short]);
+  setOwnedSymbol(second, gate, '0.0');
+  setOwnedSymbol(third, short, '0');
+  setOwnedSymbol(first, short, '-1');
+  markSharedPositions([first, second, third]);
+  assert.equal(second.sharedSymbols, undefined);
+  assert.equal(third.sharedSymbols, undefined);
+  assert.deepEqual(first.sharedSymbols, [short, gate]);
+  assert.equal(groupPnlUsd(first, account(short, '-1'), short), null);
+  setOwnedSymbol(first, short, '0');
+  markSharedPositions([first]);
+  assert.deepEqual(first.sharedSymbols, [gate]);
+  setOwnedSymbol(first, short, '-1');
+  markSharedPositions([first]);
+  assert.equal(groupPnlUsd(first, account(short, '-1'), short), '75.75');
 });
 
 test('Maker 首个已入账增量保留开仓基数，原号终态累计量复算不重记，跨重启且允许对冲单穿插', () => {

@@ -55,6 +55,7 @@ const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
 const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
 const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
+export const MAX_GENERIC_REPRICES = 8;
 
 // Written with the first intent. The starting positions and confirmed fills
 // are independent of the display tail and survive lost replies and restarts.
@@ -139,11 +140,23 @@ export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?:
   return true;
 }
 
-function applyGenericTerminal(s: Ledger, order: Order, now: number) {
+function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false) {
   const job = s.job!;
   const pair = resolvePair(job.plan);
   const sym = intentSymbol(order);
   const filled = new D(order.filled);
+  // Retire the grant with the terminal report. A restart before the following
+  // batch transition must not grant another repost of this zero-fill maker.
+  if (repricing && filled.isZero() && isMakerTif(order.tif) && isGenericFirstText(order.text) && order.status === 'CANCELLED') {
+    job.chaseCount = (job.chaseCount ?? 0) + 1;
+    if (job.chaseCount > MAX_GENERIC_REPRICES) {
+      delete job.autoResume;
+      // markRestart can grant a running task a new recovery even without a saved grant.
+      if (job.status === 'running') job.status = 'paused';
+      job.nextAt = null;
+      job.message = '连续追价已达上限，请复核';
+    }
+  }
   const repair = job.genericRepair;
   const rollback = !!repair && order.text.startsWith('cx-br-' + repair.batch + '-');
   if (repair) {
@@ -195,6 +208,7 @@ async function resolvePendingOrder(
     waitMs?: number;
     cancelBy?: number;
     cancelNow?: boolean;
+    repricing?: () => boolean;
     shouldStop?: () => boolean;
     sleep?: (ms: number) => Promise<void>;
     pollSleep?: (ms: number) => Promise<void>;
@@ -258,7 +272,9 @@ async function resolvePendingOrder(
         if (order.terminal) {
           await runtime.reads.settle(watch.intent.text, () => {
             validateReport(book, order);
-            book.update(s => applyGenericTerminal(s, order, now()), undefined, order);
+            // A recovered maker has lost the in-memory reason for its cancellation.
+            const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
+            book.update(s => applyGenericTerminal(s, order, now(), repricing), undefined, order);
           });
           return order;
         }
@@ -338,7 +354,7 @@ async function submitAndWait(
   guard: () => void,
   opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; start?: GenericRepair; secondTarget?: string;
-    reduction?: boolean },
+    reduction?: boolean; repricing?: () => boolean },
 ): Promise<Order> {
   const { book, now, client } = runtime;
   // P2-28: 先校验连接与构造客户端再落盘 pending，避免凭据/锁失效造成确定未发单被误留 pending。
@@ -734,6 +750,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         } : undefined,
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
         cancelBy: opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
+        repricing: () => {
+          if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= pricing.expiresAt) reprice = true;
+          return reprice;
+        },
         firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
           maxA: pricing.next, targetB: pricing.nextB! } : undefined,
         shouldStop: () => notRunning() || reprice || streamLost,
@@ -784,14 +804,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           waitForMarket(POST_ONLY_REJECTION, true)) return {};
       const normalCancel = confirmed && receipts.cancelled === orderFirst.id &&
         orderFirst.status === 'CANCELLED' && orderFirst.makerZero === 'cancel';
-      if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= pricing.expiresAt) reprice = true;
       book.update(s => {
         const stopped = wantStopped();
-        const chase = (job.chaseCount ?? 0) + 1;
-        const paused = s.job!.status === 'paused' || stopSignal || streamLost || (reprice && chase > 8) ||
+        const paused = s.job!.status === 'paused' || stopSignal || streamLost ||
           (!!receipts && !normalCancel);
         if (korea) delete s.job!.hedgeCheck;
-        if (korea || link) s.job!.chaseCount = reprice ? chase : 0;
+        if ((korea || link) && !reprice) s.job!.chaseCount = 0;
         const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
         s.inBatch = false;
         s.job!.status = nextStatus;
@@ -1176,6 +1194,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     : up(new D(q.bid!).times(new D(1).minus(slip)), rule.tick);
   let expires = account.at + 6000;
   let reserve: number | undefined;
+  let singleMargin: string | undefined;
   if (add) {
     // Reprice the entire affected pair conservatively, including both sides'
     // margin, tiers, capacity and FX. Only the still-missing quantity is sent.
@@ -1205,6 +1224,14 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     }
     reserve = Number(qty.times(D.max(limit, q.mark!, q.bid!)).times(fx).toFixed(2, D.ROUND_UP));
     if (!runtime.checkL205BeforeOpen || !Number.isFinite(reserve) || reserve <= 0) throw conflict('自动补齐额度无法核实');
+    const needed = requiredMarginForGenericLeg({
+      side, shares: qty, markUsd: new D(q.mark!).times(fx), limitUsd: limit.times(fx),
+      held: riskHeld(account, leg.symbol, new D(ownedQtyFor(s, leg.symbol)).abs()),
+      leverage: new D(accountLevFor(account, leg.symbol)!), tiers: accountRisksFor(account, leg.symbol) ?? rule.tiers,
+      feeBps: plan.feeBps,
+    });
+    singleMargin = needed?.toFixed() ?? String(reserve);
+    if (new D(account.available).lt(singleMargin)) throw conflict('自动补齐可用保证金不足');
     runtime.priceRisk?.(pricing, quotes, account);
     expires = Math.min(expires, pricing.expiresAt);
   }
@@ -1216,7 +1243,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
     orderType: 'LIMIT', tif: 'FOK', text: (rollback ? 'cx-br-' : 'cx-h-') + batch.batch + '-' + randomBytes(8).toString('hex'),
   };
-  const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true) : undefined;
+  const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin) : undefined;
   try {
     const order = await submitAndWait(runtime, intent, () => {
       authorize();

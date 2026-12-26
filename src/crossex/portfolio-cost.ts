@@ -25,6 +25,22 @@ export function recordRebalanceCost(draft: Ledger, order: Order) {
   rebalanceReports.set(draft, order);
 }
 
+// An exchange keeps the blended basis and accumulated fees after a partial
+// exit. Each participant must keep its own basis until its leg is flat.
+export function markSharedPositions(states: Ledger[]) {
+  const counts = new Map<string, number>();
+  const held = states.map(s => Object.entries(ownedSymbolMap(s.owned, s.ownedBySymbol))
+    .filter(([, qty]) => !new D(qty).isZero()).map(([symbol]) => symbol));
+  for (const symbols of held) {
+    for (const symbol of symbols) counts.set(symbol, (counts.get(symbol) ?? 0) + 1);
+  }
+  states.forEach((s, index) => {
+    const shared = held[index].filter(symbol => counts.get(symbol)! > 1 || s.sharedSymbols?.includes(symbol));
+    if (shared.length) s.sharedSymbols = shared.sort();
+    else delete s.sharedSymbols;
+  });
+}
+
 function number(value: string | null | undefined) {
   if (typeof value !== 'string' || !/^-?\d{1,80}(?:\.\d{1,200})?$/.test(value)) return;
   return new D(value);
@@ -175,7 +191,7 @@ export function groupPnlUsd(s: Readonly<Ledger>, account: Account, symbol: strin
       account.at < (s.costs?.legs?.[symbol]?.at ?? 0) ||
       own.times(actual).lte(0) || own.abs().gt(actual.abs())) return null;
     const part = groupDetail(s, symbol, { ...detail, qty: own.toFixed() });
-    const standalone = own.eq(actual) && !account.peerPositionsBySymbol?.[symbol];
+    const standalone = own.eq(actual) && !account.peerPositionsBySymbol?.[symbol] && !s.sharedSymbols?.includes(symbol);
     const pnl = part ? number(part.unrealizedPnl) : standalone ? number(detail.unrealizedPnl) : undefined;
     return pnl?.times(fx).toFixed() ?? null;
   } catch { return null; }

@@ -4,7 +4,7 @@ import {
   projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
 } from './client.ts';
 import type { Ledger } from './ledger.ts';
-import { intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, parseSymbolInfo, resolvePair } from './pair.ts';
+import { accountPosFor, intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, parseSymbolInfo, resolvePair } from './pair.ts';
 import { adlPeerOwned } from './portfolio-adl.ts';
 import { groupDetail } from './portfolio-cost.ts';
 import type { PrivatePush } from './private-stream.ts';
@@ -184,16 +184,17 @@ function projectPositions(source: Positions, scope: Ownership, adl = false): Pos
 }
 
 function projectDetails<K extends string>(self: Source, details: Partial<Record<K, PositionDetail>> | undefined,
-  symbol: (key: K) => string, result: Positions) {
+  symbol: (key: K) => string, result: Account) {
   if (!details) return;
   const projected = { ...details };
   for (const key of Object.keys(details) as K[]) {
     const sym = symbol(key), detail = details[key];
-    if (!detail || !result.peerPositionsBySymbol?.[sym]) continue;
-    const qty = result.positionsBySymbol![sym];
-    const total = quantity(qty).plus(result.peerPositionsBySymbol[sym]);
+    const peer = result.peerPositionsBySymbol?.[sym];
+    if (!detail || (!peer && !self.sharedSymbols?.includes(sym))) continue;
+    const qty = accountPosFor(result, sym);
+    const total = quantity(qty).plus(peer ?? '0');
     requireFact(total.eq(detail.qty), mismatch);
-    if (qty === '0') { delete projected[key]; continue; }
+    if (quantity(qty).isZero()) { delete projected[key]; continue; }
     // A common exchange position has one blended entry and one PnL. Neither
     // identifies each group's cost, paid fees or realized funding.
     const part: PositionDetail = { qty };
@@ -233,10 +234,10 @@ export function projectAccount(raw: Account, context: PortfolioAccountContext, a
     requireFact(Object.entries(positions.positionsBySymbol ?? {}).every(([s, qty]) => qty === '0' || allowed.has(s)),
       '发现非本任务合约或无法核实的外部仓位，positions.position_qty 非零或无效');
   }
-  if (positions === raw && openOrders === raw.openOrders && available === raw.available) return raw;
+  if (positions === raw && openOrders === raw.openOrders && available === raw.available && !scope.self.sharedSymbols?.length) return raw;
   const next = { ...raw, ...positions, openOrders, available };
-  if (raw.positionDetails) next.positionDetails = projectDetails(scope.self, raw.positionDetails, legacyKoruSymbol, positions);
-  if (raw.positionDetailsBySymbol) next.positionDetailsBySymbol = projectDetails(scope.self, raw.positionDetailsBySymbol, key => key, positions) as Record<string, PositionDetail>;
+  if (raw.positionDetails) next.positionDetails = projectDetails(scope.self, raw.positionDetails, legacyKoruSymbol, next);
+  if (raw.positionDetailsBySymbol) next.positionDetailsBySymbol = projectDetails(scope.self, raw.positionDetailsBySymbol, key => key, next) as Record<string, PositionDetail>;
   projectAccountEvidence(raw, next);
   return next;
 }

@@ -18,13 +18,14 @@ export const legs = (p: PairConfig) => [p.legA, p.legB];
 const overlaps = (a: PairConfig, b: PairConfig) => legs(a).some(x => legs(b).some(y => x.symbol === y.symbol));
 const fresh = (at: number, now: number) => at <= now && at > now - 6000;
 type Amount = InstanceType<typeof D>;
-type Reservation = NonNullable<Ledger['reservation']>;
 type Release = (() => void) & { renew?: () => boolean; reservationId?: string };
 interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amount }
 
 export function portfolioRisk(store: LedgerStore, now: () => number) {
   const prices = new Map<string, Market>();
   const running = new Map<string, PairConfig>();
+  const sending = new Set<string>();
+  const queued = new Set<() => void>();
   const quotes = new Map<string, Snapshot>();
   const balances = new Map<string, Account>();
   // A peer may finish between two reads. A quote based on the older balance
@@ -34,9 +35,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   let last: Account | undefined;
   const primary = () => store.rows.get('primary')!.state;
   const config = () => primary().portfolio ?? { version: 0, limits: defaultLimits, saved: [] };
-  const version = () => Number.parseInt(digest(JSON.stringify([config().version, [...store.rows].map(([id, {state}]) =>
-    [id, state.job?.id, state.job?.status, state.job?.validUntil, state.rebalance?.config.enabled,
-      state.adl?.arm?.since]).sort()])).slice(0, 12), 16);
+  const version = () => Number.parseInt(digest(JSON.stringify([config().version,
+    [...store.rows].map(([id, row]) => [id, row.revision]).sort()])).slice(0, 12), 16);
   const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
   const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
   const total = (except: string, field: 'margin' | 'usd') => {
@@ -119,8 +119,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   function enter(id: string, s: Ledger) {
     const p = currentPair(s);
     if (!p) return true;
-    const opening = s.job?.status === 'running' && s.job.plan.action === 'open' && !unsettled(s);
-    if (running.has(id) || (opening && running.size >= config().limits.concurrency)) return false;
+    if (running.has(id)) return false;
     for (const [other, pair] of running) if (other !== id && overlaps(pair, p)) return false;
     for (const [, { state: peer }] of peers(id)) {
       const other = currentPair(peer);
@@ -128,6 +127,22 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     }
     running.set(id, p);
     return true;
+  }
+  function wakeQueue() { for (const notify of [...queued]) notify(); }
+  // 行情、账户和查单不占发单名额。第一张单临发时拿到名额，批内后续对冲沿用。
+  function dispatch(id: string, intent: Intent, cancelled: () => boolean): void | Promise<void> {
+    if (sending.has(id) || intent.text.startsWith('cx-reb-adl-') || /^(?:cx|koru)-(?:i|h)-/.test(intent.text)) return;
+    if (sending.size < config().limits.concurrency) { sending.add(id); return; }
+    return new Promise<void>((resolve, reject) => {
+      const check = () => {
+        if (!cancelled() && sending.size >= config().limits.concurrency) return;
+        queued.delete(check);
+        if (cancelled()) { reject(conflict(error.changed)); return; }
+        sending.add(id);
+        resolve();
+      };
+      queued.add(check);
+    });
   }
   function release(id: string) {
     const hold = holds.get(id);
@@ -142,18 +157,21 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   }
   function leave(id: string) {
     running.delete(id);
+    sending.delete(id);
+    wakeQueue();
     quotes.delete(id);
     const state = store.rows.get(id)?.state;
     if (!state || !unsettled(state)) release(id);
   }
-  function renew() {
-    for (const hold of holds.values()) {
+  function renew(interrupt: (id: string) => void) {
+    for (const [id, hold] of holds) {
       if (!hold.release.renew || hold.lost || now() - hold.renewedAt < 15_000) continue;
       try { hold.lost = !hold.release.renew(); } catch { hold.lost = true; }
       hold.renewedAt = now();
+      if (hold.lost) interrupt(id);
     }
   }
-  function reserve(id: string, pair: PairConfig, amount: number | null, take: boolean, acquire: () => Release | void) {
+  function reserve(id: string, pair: PairConfig, amount: number | null, take: boolean, acquire: () => Release | void, singleMargin?: string) {
     if (!take) return acquire();
     if (!amount || !Number.isFinite(amount) || amount <= 0) throw conflict(error.unknown);
     const s = store.rows.get(id)?.state;
@@ -165,8 +183,10 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     }
     const quote = quotes.get(id);
     const known = quote && fresh(quote.at, now()) ? quote : undefined;
-    const gross = D.max(known?.gross ?? 0, new D(amount).times(isLegacyKoruPair(pair) ? 2 : 1));
-    const margin = D.max(known?.margin ?? gross, 0);
+    const single = singleMargin !== undefined;
+    const gross = single ? new D(amount) : D.max(known?.gross ?? 0, new D(amount).times(isLegacyKoruPair(pair) ? 2 : 1));
+    const margin = single ? new D(singleMargin) : D.max(known?.margin ?? gross, 0);
+    if (!margin.isFinite() || margin.lte(0)) throw conflict(error.unknown);
     const { maxTotalUsd, maxPairUsd } = config().limits;
     if (+maxTotalUsd > 0 || +maxPairUsd > 0) {
       const held = s ? exposure(s) : new D(0);
@@ -207,14 +227,14 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) throw conflict(error.shared);
       if (!intent.reduceOnly && state.leverage) throw conflict(error.unknown);
     }
-    if (!intent.reduceOnly && holds.get(id)?.lost) throw conflict(error.unknown);
+    if (!intent.reduceOnly && holds.get(id)?.lost && !/^(?:cx|koru)-(?:i|h)-/.test(intent.text)) throw conflict(error.unknown);
   }
   function view(): PortfolioView {
     const { limits, saved } = config();
     const groups = new Map(saved.map(pair => [pairKey(pair), pair]));
     for (const {state} of store.rows.values()) {
       const p = currentPair(state);
-      if (p && (occupied(state) || state.job?.status === 'completed' || state.job?.status === 'stopped')) groups.set(pairKey(p), p);
+      if (p) groups.set(pairKey(p), p);
     }
     const pairs: PortfolioRow[] = [];
     for (const [key, pair] of groups) {
@@ -242,15 +262,18 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       }
       pairs.push({ key, pair, saved: saved.some(p => pairKey(p) === key), revision: row?.[1].revision ?? 0,
         ownedA, ownedB, job: s?.job ?? null, residual: !!s && !isPairCleanlyMatched(s, pair), pending: !!s && unsettled(s),
+        pendingLeverage: !!s?.leverage,
         adl: !!s?.adl?.arm, rebalance: !!s?.rebalance?.config.enabled, reservedUsd: row && reservation(row[0])?.margin || '0',
         exposureUsd: s ? exposure(s)?.toFixed(2) ?? null : '0', pnlUsd: pnl?.toFixed(2) ?? null, spreadBps, at,
         ...(s?.costs && { realizedByCoin: s.costs.incompleteRealized ? null : s.costs.realizedByCoin,
           feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
         notice: s?.notice ?? null });
     }
-    return { version: version(), limits, pairs, exposureUsd: aggregate()?.toFixed(2) ?? null, reservedUsd: total('', 'margin').toFixed(2) };
+    return { version: version(), limits, pairs, full: store.rows.size >= 32 && !!currentPair(primary()),
+      exposureUsd: aggregate()?.toFixed(2) ?? null, reservedUsd: total('', 'margin').toFixed(2) };
   }
   return { observe, config, version, record, priceRisk, reserve, guardOrder, enter, leave, renew, canShare, view, peers,
+    dispatch, wakeQueue, release,
     pendingQuotas: () => [...store.rows.values()].flatMap(({state}) => {
       const q = state.reservation;
       if (!q || !state.binding || !unsettled(state)) return [];

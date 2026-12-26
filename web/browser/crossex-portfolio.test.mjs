@@ -7,6 +7,83 @@ import { layout, tradingSite } from './crossex-fixture.mjs';
 const [binance, okx, ewy] = PAIR_PRESETS;
 const portfolioWrite = '/api/trade-requests/v1/write/crossex/portfolio';
 
+test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本交接外部平仓', { timeout: 30000 }, async t => {
+  const { page, panel, button, confirm, open, orders } = await desk(t);
+  let leverage = true, revision = 20;
+  const writes = [];
+  await page.route('**/api/crossex/state?*', async route => {
+    const pair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
+    const s = await (await route.fetch()).json();
+    s.activePair = pair;
+    const row = (p, n) => ({
+      saved: n === 1, revision: n === 1 ? 10 : revision, pair: p, key: pairKey(p),
+      ownedA: leverage ? '0' : '2', ownedB: leverage ? '0' : '-2', pendingLeverage: leverage && n === 1,
+      reservedUsd: '0', exposureUsd: '0', pnlUsd: null, adl: false, rebalance: false, pending: false,
+      residual: false, spreadBps: null, at: null, notice: null,
+      job: leverage ? null : {
+        id: 'held-' + n, status: 'stopped', message: '已停止', pending: null, done: '2', batches: 1,
+        nextAt: null, createdAt: s.now - 60000, updatedAt: s.now - 20000, validUntil: s.now + 60000, lastOrders: [],
+        plan: { pair: p, short: 'OKX', action: 'open', qty: '2', slice: '2', intervalSec: 60,
+          capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '7.5', dividend: '0' },
+      },
+    });
+    s.portfolio = { ...s.portfolio, version: 8, full: true, pairs: [row(okx, 1), row({ ...okx, ratio: '2' }, 2)] };
+    const selected = s.portfolio.pairs.find(r => r.key === pairKey(pair));
+    if (!leverage) {
+      s.account = null;
+      s.accountError = '共享仓位与组合归属不符';
+      if (selected) {
+        s.job = selected.job;
+        s.owned = { GATE: '2', BINANCE: '0', OKX: '-2' };
+        s.ownedPair = pair;
+        s.revision = selected.revision;
+      }
+    }
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/trade-requests/v1/write/crossex/*', async route => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    await route.fulfill({ json: { message: '已确认替身操作 ' + body.action } });
+  });
+  await open();
+  await page.getByText(/在线组合已满 32 组/).waitFor();
+  assert.equal(await button('预览实盘开仓').count(), 0);
+  await panel.getByText(/杠杆未决/).waitFor();
+  await button('全部急停').click();
+  await confirm('确认全部急停');
+  await page.getByText('已确认替身操作 halt').waitFor();
+  await panel.getByRole('button', { name: '切换', exact: true }).first().click();
+  await button('预览实盘开仓').waitFor();
+  assert.ok(await button('移除组合').isDisabled());
+  assert.equal(await button('整户已在外部全平').count(), 0);
+  await panel.getByRole('button', { name: '切换', exact: true }).click();
+  await button('移除组合').click();
+  await confirm('取消');
+  await panel.getByRole('button', { name: '切换', exact: true }).click();
+  await panel.locator('tr[data-selected=true]').getByText(/杠杆未决/).waitFor();
+  leverage = false;
+  await button('整户已在外部全平').click();
+  revision++;
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') &&
+    (await r.json()).portfolio.pairs[1].revision === revision);
+  await confirm('确认整户全平并交接');
+  await page.getByText(/组合或账户已变化/).waitFor();
+  assert.equal(writes.length, 1);
+  await button('本组已在外部平仓').click();
+  await page.getByRole('dialog').getByText(/共享合约请保留其他组的持仓/).waitFor();
+  await confirm('确认仅交接本组');
+  await page.getByText('已确认替身操作 handoff', { exact: true }).waitFor();
+  await button('整户已在外部全平').click();
+  await confirm('确认整户全平并交接');
+  await page.getByText('已确认替身操作 handoff-flat', { exact: true }).waitFor();
+  assert.deepEqual(writes.map(w => w.action), ['halt', 'handoff', 'handoff-flat']);
+  assert.equal(writes[1].revision, 10);
+  assert.equal(writes[1].portfolioKey, pairKey(okx));
+  for (const w of writes) assert.ok(w.bindingVersion && w.sessionScope && w.version === 8 && w.requestId);
+  assert.deepEqual(orders, []);
+});
+
 async function desk(t) {
   const { site, service, orders } = await tradingSite(t);
   await service.command('setup', {

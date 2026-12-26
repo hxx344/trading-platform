@@ -6,13 +6,13 @@ import { clock } from '../labels.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { currentTaskAccount, taskPercent } from './crossex-display.ts';
 import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
-import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, type LimitsDraft } from './portfolio-form.ts';
+import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
 import './crossex-portfolio.css';
 
 const statusText = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
-const attention = (row: PortfolioRow) => row.residual || row.pending || row.job?.status === 'review';
+const attention = (row: PortfolioRow) => row.pendingLeverage || row.residual || row.pending || row.job?.status === 'review';
 const usd = (value: string | null | undefined) => formatDecimal(value, 2);
 const cap = (value: string) => Number(value) === 0 ? '未另设' : usd(value);
 
@@ -66,7 +66,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
   const title = [pair.legA, pair.legB].map(leg => formatLegShort(leg) + '/' + quoteCoinOf(leg.symbol)).join('、') +
     ' ' + (pair.ratioMode === 'qty' ? '数量' : '名义') + ' 1:' + pair.ratio;
   const protection = [row.adl && 'ADL', row.rebalance && '自动调仓'].filter(Boolean).join(' · ');
-  const issue = [row.pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
+  const issue = [row.pendingLeverage && '杠杆未决', row.pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
   const stale = vm.unavailable || quote === 'stale';
   function inspect() {
     if (!selected) return vm.selectPair(pair);
@@ -140,7 +140,7 @@ export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portf
   const alerts = pairs.filter(attention);
   const items = filter === 'running' ? running : filter === 'attention' ? alerts : pairs;
   const occupied = current && portfolioOccupied(current);
-  const remove = current?.saved;
+  const remove = current?.saved || (portfolio.full && current && current.revision > 0 && !occupied);
   const locked = vm.busy || vm.unavailable;
   return <section className="panel cx-portfolio" aria-label="组合工作台">
     <div className="panel-heading">
@@ -149,13 +149,15 @@ export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portf
         {alerts.length > 0 && <small className="cx-warn">需关注 {alerts.length}</small>}
       </h2>
       <div className="toolbar">
-        {!vm.marketOnly && <button type="button" className="button secondary" disabled={locked || !!(remove && occupied)}
+        {(!vm.marketOnly || remove) && <button type="button" className="button secondary" disabled={locked || !!(remove && occupied)}
           title={remove && occupied ? '仅可移除空仓且没有任务、未决和自动保护的组合' : undefined}
           onClick={() => void vm.changePortfolio({ action: remove ? 'remove' : 'save', pair: vm.activePair })}>
           <Star size={14} aria-hidden="true" />{remove ? '移除组合' : '收藏当前组合'}
         </button>}
         <button type="button" className="button secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>
           <Settings2 size={14} aria-hidden="true" />组合限额</button>
+        {showAccountHandoff(state) && <button type="button" className="button danger" disabled={locked}
+          onClick={() => void vm.changePortfolio({ action: 'handoff-flat' })}>整户已在外部全平</button>}
         <button type="button" className="button secondary" disabled={vm.stopBusy}
           onClick={() => void vm.changePortfolio({ action: 'pause-opens' })}><Pause size={14} aria-hidden="true" />暂停全部开仓</button>
         <button type="button" className="button danger" disabled={vm.stopBusy}

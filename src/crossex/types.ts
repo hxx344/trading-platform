@@ -660,6 +660,7 @@ export interface Job {
 }
 export interface PortfolioLimits { concurrency: number; maxTotalUsd: string; maxPairUsd: string }
 export interface PortfolioRow {
+  pendingLeverage?: boolean;
   key: string;
   pair: PairConfig;
   saved: boolean;
@@ -681,6 +682,7 @@ export interface PortfolioRow {
   notice: string | null;
 }
 export interface PortfolioView {
+  full?: boolean;
   version: number;
   limits: PortfolioLimits;
   reservedUsd: string;

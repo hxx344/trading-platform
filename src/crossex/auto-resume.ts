@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
+import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, limitIdleBalance, validIdentity } from './maker-state.ts';
@@ -30,6 +30,7 @@ const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
 export function grantAutoResume(job: Job) {
+  if (job.chaseCount !== undefined) job.chaseCount = 0;
   if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil,
     ...(!isLegacyExecution(job.plan) && { generic: true as const }) };
   else delete job.autoResume;
@@ -42,6 +43,7 @@ export function grantAutoResume(job: Job) {
 export function autoResumeJob(s: Ledger): Job | undefined {
   const job = s.job, io = s.iocEvidence, adl = s.adl?.incident?.status;
   if (!job?.autoResume || job.autoResume.until !== job.validUntil ||
+      ((job.chaseCount ?? 0) > MAX_GENERIC_REPRICES && !job.pending && !job.ioc) ||
       !['paused', 'review'].includes(job.status) || job.stopRequested ||
       (s.pendingConflict && !canCheckMakerConflict(s)) || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||
       s.rebalance?.pending || adl === 'checking' || adl === 'pending') return;
@@ -80,7 +82,7 @@ interface Deps {
   runtime: Runtime;
   lock: () => Promise<void>;
   checkLock: () => void;
-  guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig) => (() => void) | void;
+  guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string) => (() => void) | void;
   notify?: (key: string, text: string) => void;
 }
 
@@ -309,8 +311,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         throw conflict(quoted.errors[0] ?? '无法生成单腿处理报价');
       }
       if (strategy === 'hedge') {
-        const amount = Number(new D(quoted.estimatedNotional).toFixed(2));
-        release = guardL205(plan.short, Number.isFinite(amount) && amount > 0 ? amount : null, true);
+        const worst = D.max(quoted.limitPrice, quote.mark!, target.side === 'BUY' ? quote.ask! : quote.bid!);
+        const amount = Number(worst.times(quoted.qty).toFixed(2, D.ROUND_UP));
+        if (!Number.isFinite(amount) || amount <= 0) throw conflict('自动补齐额度无法核实');
+        release = guardL205(plan.short, amount, true, undefined, quoted.requiredMargin ?? String(amount));
       }
       view = {
         previewId: randomUUID(), expiresAt: now(), revision: book.revision, strategy, venue: target.venue, side: target.side,

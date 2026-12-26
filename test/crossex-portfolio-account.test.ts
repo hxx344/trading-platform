@@ -5,11 +5,13 @@ import {
   makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable, verifiedAssets,
 } from '../src/crossex/client.ts';
 import { requireOwned, requirePlan } from '../src/crossex/guards.ts';
+import { EWY, koreaView } from '../src/crossex/korea.ts';
 import { emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import type { Market, Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, legacyKoruSymbol, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { computePairPricing, pairWaitRisk } from '../src/crossex/pair-pricing.ts';
 import { portfolioClient, projectAccount, type PortfolioAccountContext } from '../src/crossex/portfolio-account.ts';
+import { markSharedPositions } from '../src/crossex/portfolio-cost.ts';
 import { checkMarketHedge, koruWaitRisk, makerReservation, pricePlan } from '../src/crossex/pricing.ts';
 import type { PrivatePush } from '../src/crossex/private-stream.ts';
 import { computeRebalanceMetrics, DEFAULT_REBALANCE_CONFIG } from '../src/crossex/rebalance.ts';
@@ -90,6 +92,33 @@ test('单组快照保持原引用。共享腿按已核实份额扣减，全户�
   assert.equal(a.positionDetailsBySymbol?.[x], undefined);
   assert.throws(() => requirePlan(self, a, { ...plan, action: 'close', qty: '5' }, now), /超出本模块可平/);
   requirePlan(self, a, { ...plan, action: 'close', qty: '4' }, now);
+});
+
+test('共用 Binance 空腿的另一组已退出，剩余 KORU/EWY 不得用合仓盈亏和费用触发止盈', () => {
+  const pair: PairConfig = { id: 'korea', ratio: '3', ratioMode: 'notional', legA: koru.legB,
+    legB: { ...koru.legA, symbol: EWY } };
+  const self = ledger(pair, '-4', '12'), peer = ledger(koru, '6', '-6');
+  self.costs = { binding: self.bindingVersion, legs: { [b]: { qty: '-4', value: '36', at: now } },
+    realizedByCoin: {}, feesByCoin: {} };
+  markSharedPositions([self, peer]);
+  setOwnedSymbol(peer, b, '0');
+  setOwnedSymbol(peer, g, '0');
+  markSharedPositions([self, peer]);
+  const detail = { qty: '-4', entryPrice: '15', markPrice: '10', unrealizedPnl: '20', tradingFee: '1', fundingFee: '2' };
+  const ewy = { qty: '12', markPrice: '10', unrealizedPnl: '0', tradingFee: '0', fundingFee: '0' };
+  const raw = snapshot({ positions: { ...flat(), BINANCE: '-4' }, positionsBySymbol: { [b]: '-4', [EWY]: '12' },
+    positionDetails: { BINANCE: detail }, positionDetailsBySymbol: { [b]: detail, [EWY]: ewy } });
+  const market = { gate: quote('BINANCE'), short: { ...quote('GATE'), symbol: EWY } };
+  assert.equal(koreaView(market, now, raw, '-4', '12')?.net?.toFixed(), '21');
+  const projected = projectAccount(raw, scope(self, []).ctx);
+  assert.deepEqual(projected.positionDetails?.BINANCE, { qty: '-4', markPrice: '10', entryPrice: '9', unrealizedPnl: '-4' });
+  assert.deepEqual(projected.positionDetailsBySymbol?.[b], projected.positionDetails?.BINANCE);
+  assert.deepEqual(projected.positionDetailsBySymbol?.[EWY], ewy);
+  assert.equal(koreaView(market, now, projected, '-4', '12')?.net, null);
+  delete self.costs;
+  const legacy = projectAccount({ ...raw, positionsBySymbol: undefined }, scope(self, []).ctx);
+  assert.deepEqual(legacy.positionDetails?.BINANCE, { qty: '-4', markPrice: '10' });
+  assert.equal(raw.positionDetails?.BINANCE?.unrealizedPnl, '20');
 });
 
 test('共享合约总量不足、反向、超额、账户代次不符和未知仓位都不能作为清洁现场', () => {

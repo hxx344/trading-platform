@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createPortfolio, type EngineHooks } from './portfolio.ts';
+import { applyPortfolioStop } from './portfolio-ledger.ts';
 import {
   ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl,
   createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
@@ -266,6 +267,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   hooks.register(book);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   let killFence = 0;
+  let openPauseFence = 0;
   let commandDone: (() => void) | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
@@ -280,7 +282,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     }
     return book.state.activePair ?? defaultPair();
   };
-  let automaticCheck = false, halted = false;
+  let automaticCheck = false, halted = false, stopPending = false;
   const blocked = () => halted || book.blocked;
   let nextCheck = 0, nextHedgeAt = 0, consecutiveQuoteErrors = 0;
   type StateSnapshot = {
@@ -389,7 +391,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const p = parseSymbolInfo(sym);
     return p ? `${p.base}${p.quote}` : 'KORUUSDT';
   };
-  const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig): (() => void) | void => {
+  const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string): (() => void) | void => {
     if (reserve && (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd <= 0)) {
       throw conflict('L205 配额预留名义金额须为正有限数');
     }
@@ -398,7 +400,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const syms = [...new Set([normL205Sym(activeP.legA.symbol), normL205Sym(activeP.legB.symbol)])];
     const vs = [...new Set<Venue>([activeP.legA.venue, activeP.legB.venue])];
     return hooks.reserve(activeP, notionalUsd, reserve, () =>
-      checkL205?.({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }));
+      checkL205?.({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }), singleMargin);
   };
   const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
   const reads = privateReads(book);
@@ -495,7 +497,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     stopping: () => stopping || Boolean(context?.stopped()),
     killFence: () => killFence,
     priceRisk: hooks.priceRisk,
-    checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan)),
+    checkL205BeforeOpen: (plan, notionalUsd, reserve = true, singleMargin) =>
+      guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan), singleMargin),
     // During drain only this exact cancellation is authorized. The writer and account lock
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
@@ -639,7 +642,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       async function privateView(): Promise<State['account']> {
         try {
           if (!binding && !readCredentials(dir)) return null;
-          const api = client(undefined, [viewPair.legA, viewPair.legB].filter(l => isTradingVenue(l.venue)).map(l => l.symbol)), read = reads.begin(), watch = read?.watch;
+          const symbols = [viewPair.legA, viewPair.legB].filter(l => isTradingVenue(l.venue)).map(l => l.symbol);
+          if (loadHistory) symbols.push(...hooks.historySymbols());
+          const api = client(undefined, symbols), read = reads.begin(), watch = read?.watch;
           const readBindingVersion = book.state.bindingVersion;
           try {
             const accountTask = api.account(watch).then(value => {
@@ -750,7 +755,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       executions: recentExecs.rows,
       executionsTruncated: recentExecs.truncated,
     }) : undefined;
-    const rebState = s.rebalance ?? emptyRebalanceState();
+    const rebState = { ...(s.rebalance ?? emptyRebalanceState()), daily: book.rebalanceDaily(viewPair) };
     const rebMetrics = s.binding && isTradingPair(viewPair) ? computeRebalanceMetrics({
       pair: viewPair,
       owned: s.owned,
@@ -784,6 +789,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
 
   async function preview(raw: unknown, subject: string, mandate?: Job['plan']['dividendMandate']): Promise<Preview> {
     const fence = killFence;
+    const pauseFence = openPauseFence;
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
     const revision = book.revision, plan = parsePlan(raw);
@@ -827,7 +833,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (!pricing.gateLimit || !pricing.shortLimit || !pricing.nextB) throw conflict('预览失效，请重新核对账户和计划');
       mandate.confirmed = { limitA: pricing.gateLimit, limitB: pricing.shortLimit, qtyB: pricing.nextB };
     }
-    if (fence !== killFence) throw conflict('账户或任务有变更，请重新预览');
+    if (fence !== killFence || (plan.action === 'open' && pauseFence !== openPauseFence)) throw conflict('账户或任务有变更，请重新预览');
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
@@ -867,7 +873,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     ]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或持仓已变更，请重新预览');
     requireOwned(book.state, account, now());
-    const rebState = book.state.rebalance ?? emptyRebalanceState();
+    const rebState = { ...(book.state.rebalance ?? emptyRebalanceState()), daily: book.rebalanceDaily(pair) };
     const metrics = computeRebalanceMetrics({
       pair,
       owned: book.state.owned,
@@ -1008,6 +1014,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
 
   async function command(operation: Operation, raw: unknown, subject: string): Promise<Receipt> {
     const entryFence = killFence;
+    const entryOpenPause = openPauseFence;
     await ready;
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
     const extra = action === 'edit-plan'
@@ -1068,8 +1075,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       operation === 'rebalance' ||
       operation === 'leverage' ||
       (operation === 'control' && (action === 'edit-plan' || action === 'resume' || action === 'resume-hedge'));
+    const affectsOpening = operation === 'start' ? previews.get(String(body.previewId))?.view.plan.action === 'open'
+      : operation === 'control' && book.state.job?.plan.action === 'open';
     const assertNotPreempted = () => {
-      if (isRiskWrite && killFence !== entryFence) {
+      if (isRiskWrite && (killFence !== entryFence || (affectsOpening && entryOpenPause !== openPauseFence))) {
         throw conflict('服务正在停止，禁止追加委托');
       }
     };
@@ -1477,8 +1486,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
         let releaseL205Quota: (() => void) | undefined;
         if (!view.reduceOnly) {
-          const est = Number(new D(view.qty).times(actualLimit).toFixed(2));
-          const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true);
+          const est = Number(new D(view.qty).times(D.max(actualLimit, targetQuote.mark ?? 0, targetQuote.bid ?? 0)).toFixed(2, D.ROUND_UP));
+          const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true,
+            undefined, freshPricing.requiredMargin ?? String(est));
           if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
         }
         const jobId = book.state.job!.id;
@@ -1564,7 +1574,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           nextPair = undefined;
         }
         if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
-        if (nextConfig.enabled && (s.adl || koreaPair(nextPair ?? currentActivePair())) &&
+        const versioned = hooks.id !== 'primary' || body.portfolioKey !== undefined || !!s.portfolioStopEpoch ||
+          body.revision !== undefined || body.bindingVersion !== undefined;
+        if (nextConfig.enabled && (versioned || s.adl || koreaPair(nextPair ?? currentActivePair())) &&
             (!s.binding || !nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
@@ -1609,7 +1621,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             positionVersion: item.positionVersion,
             onDispatched: () => { dispatched = true; },
             assertCanSend: assertNotPreempted,
-            checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
+            checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n)),
           });
           const receipt: Receipt = { message: msg };
           book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
@@ -1809,6 +1821,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const levLabel = isLegacyLev ? venue : requestedSymbol;
       const notice = levLabel + ' 调整至 ' + target + ' 倍已受理，结果待核对。未调整其他合约';
       const receipt = accept({ message: notice }, draft => {
+        if (!draft.activePair && !draft.job && body.portfolioKey !== undefined) draft.activePair = hooks.selection();
         draft.leverage = { venue, ...(isLegacyLev ? {} : { symbol: requestedSymbol }), target, requestedAt: now(), requestId: cmd.requestId };
         draft.notice = notice;
       });
@@ -1855,7 +1868,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           } else if (s.rebalance?.pending) {
             s.notice = '执行账本已恢复，存在待核调仓委托，请核对后再操作';
           }
+          if (stopPending) applyPortfolioStop(s, now(), hooks.id === 'primary');
         });
+        if (stopPending) { book.clearPortfolioStop(); stopPending = false; }
         automaticCheck = false;
         halted = false;
       } else if (automaticCheck && job?.status === 'review') {
@@ -2042,7 +2057,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
                     throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
                   }
                 },
-                checkL205: (notionalUsd, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', notionalUsd, reserve, p),
+                checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n)),
               });
               const result = book.state.rebalance?.lastResult;
               if (koreaPair(autoPair) && result && result.status !== 'aligned') warn('drift', '调仓后仍有偏离或未获成交，请检查持仓、当日限额与流动性');
@@ -2382,6 +2397,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
 
   function historyTargetSymbols(): string[] {
     const syms = new Set<string>(venues.map(legacyKoruSymbol));
+    for (const symbol of hooks.historySymbols()) syms.add(symbol);
     const activeP = currentActivePair();
     syms.add(activeP.legA.symbol);
     syms.add(activeP.legB.symbol);
@@ -2780,7 +2796,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             }
           }
         }
-        const acct = latestAccount();
+        const live = hooks.latest();
+        const acct = live && live.uid === binding.uid ? { account: live, updatedAt: live.at } : latestAccount();
         const checkedAt = now();
         // Only cold start and refresh advance loadedAt; loadMore preserves the original snapshot timestamp (L049).
         const loadedAt = baseCache ? baseCache.loadedAt : checkedAt;
@@ -2793,7 +2810,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           truncatedTailByVenue,
           truncatedTailBySymbol,
           openOrders,
-          makerJob: isMakerMode(book.state.job?.plan.mode),
+          makerJob: [...hooks.store.rows.values()].some(r => isMakerMode(r.state.job?.plan.mode)),
         });
         const nextCache: HistoryCache = {
           bindingVersion: currentBindingVersion,
@@ -2866,12 +2883,39 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   }
 
   return {
-    book, ready, wake, acquireRecoveryLock,
+    book, ready, wake, acquireRecoveryLock, dispatchBlocked: blocked,
+    forceStop() {
+      stopPending = halted = true;
+      book.holdPortfolioStop();
+      try {
+        book.update(s => applyPortfolioStop(s, now(), hooks.id === 'primary'));
+        book.clearPortfolioStop();
+        stopPending = halted = false;
+      } catch { /* 未落盘证据恢复时再原子停用，重启由停止标记接管。 */ }
+      wake();
+    },
+    handoffAccount: async () => {
+      await ready;
+      assertActive();
+      const key = connected();
+      return clientFactory(key, undefined, undefined, book.state.binding!.uid, undefined, () => ['*']).account();
+    },
+    interruptQuota() {
+      if (book.state.job?.status === 'running' && book.state.job.plan.action === 'open') {
+        runtime.stopMaker?.();
+        try { book.update(s => {
+          delete s.job!.autoResume;
+          transition(s, 'paused', '配额续期失败，已暂停开仓，仍须核清在途委托', now());
+        }); } catch { halted = true; }
+        wake();
+      }
+    },
     hasPreview: () => [previews, balancePreviews, rebalancePreviews].some(cache =>
       [...cache.values()].some(item => item.revision === book.revision && item.view.expiresAt > now())),
     interruptOpen() {
+      // 暂停只撤销开仓确认与首腿，不触碰平仓、已成量对冲和 ADL 的急停代际。
+      openPauseFence++;
       for (const [id, p] of previews) if (p.view.plan.action === 'open') previews.delete(id);
-      killFence++;
       if (book.state.job?.plan.action === 'open') {
         runtime.stopMaker?.();
         wake();

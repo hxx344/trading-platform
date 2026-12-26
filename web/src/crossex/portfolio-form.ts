@@ -1,11 +1,11 @@
-import { pairKey, resolvePair } from '../../../src/crossex/pair.ts';
+import { accountPosFor, pairKey, resolvePair } from '../../../src/crossex/pair.ts';
 import type { PairConfig, PortfolioLimits, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 
 export type PortfolioChange =
   | { action: 'save' | 'remove'; pair: PairConfig }
   | { action: 'limits'; limits: PortfolioLimits }
-  | { action: 'pause-opens' | 'halt' };
+  | { action: 'pause-opens' | 'halt' | 'handoff-flat' };
 export type LimitsDraft = Omit<PortfolioLimits, 'concurrency'> & { concurrency: string };
 
 export function parsePortfolioLimits(draft: LimitsDraft): { limits: PortfolioLimits } | { error: string } {
@@ -31,10 +31,36 @@ export function matchesPortfolio(state: State, key: string): boolean {
 }
 
 export function portfolioOccupied(row: PortfolioRow) {
-  return row.pending || row.residual || row.adl || row.rebalance ||
+  return row.pendingLeverage || row.pending || row.residual || row.adl || row.rebalance ||
     Boolean(row.job && (['running', 'paused', 'review'].includes(row.job.status) ||
       row.job.pending || row.job.ioc || row.job.pendingHedge)) ||
     [row.ownedA, row.ownedB, row.reservedUsd].some(q => !new Decimal(q).isZero());
+}
+
+export const heldRows = (state: State) => state.portfolio?.pairs.filter(row =>
+  !new Decimal(row.ownedA).isZero() || !new Decimal(row.ownedB).isZero()) ?? [];
+
+export function handoffReady(state: State) {
+  return !state.pendingConflict && !state.iocConflict && !state.pendingLeverage && !state.autoRecovering &&
+    !state.account?.openOrders.length && !state.portfolio?.pairs.some(row => row.job?.status === 'running' ||
+      row.pending || row.pendingLeverage || row.adl || row.rebalance ||
+      row.job?.pending || row.job?.ioc || row.job?.pendingHedge || !new Decimal(row.reservedUsd).isZero());
+}
+
+export function showAccountHandoff(state: State) {
+  const held = heldRows(state);
+  if (held.length < 2 || !handoffReady(state)) return false;
+  return !!state.accountError || !state.account || held.some(row => row.residual || row.job?.status === 'review' ||
+    (row.key === (state.activePair && pairKey(state.activePair)) &&
+      [row.pair.legA, row.pair.legB].every(leg => new Decimal(accountPosFor(state.account!, leg.symbol)).isZero())));
+}
+
+export function sameHandoff(before: State, after: State | null) {
+  return !!after && before.sessionScope === after.sessionScope && before.bindingVersion === after.bindingVersion &&
+    before.revision === after.revision && before.portfolio?.version === after.portfolio?.version &&
+    before.portfolio?.pairs.length === after.portfolio?.pairs.length &&
+    (before.portfolio?.pairs.every(r => after.portfolio?.pairs.some(p => p.key === r.key && p.revision === r.revision &&
+      p.ownedA === r.ownedA && p.ownedB === r.ownedB && p.job?.id === r.job?.id)) ?? true);
 }
 
 export function portfolioQuote(row: PortfolioRow, now: number) {

@@ -135,6 +135,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
     ...(snap.portfolio && { portfolio: {
       reservedUsd: snap.portfolio.reservedUsd, exposureUsd: snap.portfolio.exposureUsd,
       pairs: snap.portfolio.pairs.map(row => ({
+        sideA: row.pair.legA.side, sideB: row.pair.legB.side, ratio: row.pair.ratio, ratioMode: row.pair.ratioMode,
         legA: row.pair.legA.symbol, legB: row.pair.legB.symbol, ownedA: row.ownedA, ownedB: row.ownedB,
         status: row.job?.status ?? null, done: row.job?.done ?? null, pending: row.pending, residual: row.residual,
         adl: row.adl, rebalance: row.rebalance, exposureUsd: row.exposureUsd, pnlUsd: row.pnlUsd,

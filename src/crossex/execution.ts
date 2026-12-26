@@ -50,7 +50,7 @@ export interface Runtime {
     markUnsafe(text: string): void;
   };
   /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
-  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean) => (() => void) | void;
+  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean, singleMargin?: string) => (() => void) | void;
 }
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {

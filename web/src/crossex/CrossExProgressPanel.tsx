@@ -20,6 +20,7 @@ import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
 import { routineMaker } from './crossex-display.ts';
+import { handoffReady, heldRows } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
 const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
@@ -69,6 +70,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const { makerSpec } = resolveRoleSpecs(pair, makerLeg);
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
+  const multiHeld = heldRows(state).length > 1;
   const recovering = Boolean(state.autoRecovering);
   const recovery = jobRecovery(job, vm.now, recovering);
   const review = status === 'review' && !recovering;
@@ -163,7 +165,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}><Square size={12} aria-hidden="true" />停止任务</button>}
         {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review && !allConflicted || (!recovering && !vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
-        {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
+        {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger"
+          disabled={locked || (multiHeld && !handoffReady(state))} onClick={() => void vm.control('handoff')}>
+          {multiHeld ? '本组已在外部平仓' : '已在外部全平'}</button>}
         {canClose && <button type="button" className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>
@@ -210,8 +214,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       </Callout>}
       {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
       {paused && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
-      {review && !unsettled && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，确认无未决后「核实归属并停止」再修复持仓，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
-      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在组合工作台交接整户。</Callout>}
+      {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，确认无未决后「核实归属并停止」再修复持仓，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={(conflict && !recovering) || review ? 'error' : 'warning'}>
         {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
         <MakerProgress job={job} state={state} />
@@ -235,7 +240,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         })}
       </div>}
       {!recovering && allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
-        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。</span>
+        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{multiHeld ? '本组份额' : isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。{multiHeld && '共享合约须保留其他组合份额。'}</span>
         <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
           onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>
       </div>}

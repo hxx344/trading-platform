@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
-import { grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
-import type { Runtime } from '../src/crossex/execution.ts';
+import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
-import { ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
+import { legacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { portfolioClient } from '../src/crossex/portfolio-account.ts';
 import { adlPeerOwned, portfolioAdlHistory, registerPortfolioAdl } from '../src/crossex/portfolio-adl.ts';
 import type { Account, AdlOrder, CrossExClient, Job, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
@@ -44,6 +44,7 @@ function fixture(t: TestContext) {
   const assertWriter = () => { if (!writer) throw new Error('lost writer'); };
   const positions: Record<string, string> = { [hit]: '16', [x]: '-6', [y]: '-10' };
   const orders: Order[] = [], events: AdlOrder[] = [], lookups: string[] = [];
+  const reservations: [number | null, string | undefined][] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
     onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
   const quote = (leg: LegSpec): Quote => ({
@@ -85,7 +86,11 @@ function fixture(t: TestContext) {
       const runtime: Runtime = {
         book, reads: privateReads(book), now, market: { read: readPair, readPair },
         pause: async ms => { time += ms; }, stopping: () => false, cancelMaker: async () => { assert.fail(); },
-        checkL205BeforeOpen() { flags.quota++; if (flags.blocked) throw new Error('no quota'); },
+        checkL205BeforeOpen(_plan, amount, _take, margin) {
+          flags.quota++;
+          reservations.push([amount, margin]);
+          if (flags.blocked) throw new Error('no quota');
+        },
         client(guard) {
           const raw: CrossExClient = {
             account: async () => account(),
@@ -130,7 +135,7 @@ function fixture(t: TestContext) {
   t.after(() => { session.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
     get a() { return session.a; }, get b() { return session.b; }, get interrupts() { return session.interrupts; },
-    orders, events, positions, flags, lookups, writer(ok: boolean) { writer = ok; },
+    orders, events, positions, flags, lookups, reservations, writer(ok: boolean) { writer = ok; },
     restart() { session.close(); session = connect(false); },
     fire(qty: string) {
       events.push({ id: String(events.length + 900), symbol: hit, side: 'SELL', filled: qty, created: time - 5, at: time });
@@ -162,6 +167,8 @@ function fixture(t: TestContext) {
 
 test('共享 ADL 首次跨两组分摊原始 8.5，重开 SQLite 按原号各减 6 和 2.5，重放不再减', async t => {
   const f = fixture(t);
+  assert.deepEqual(f.a.book.state.sharedSymbols, [hit]);
+  assert.deepEqual(f.b.book.state.sharedSymbols, [hit]);
   f.fire('8.5');
   await Promise.all([f.b.monitor.poll(), f.a.monitor.poll()]);
   assert.deepEqual(f.interrupts.sort(), ['primary', secondary].sort());
@@ -181,6 +188,8 @@ test('共享 ADL 首次跨两组分摊原始 8.5，重开 SQLite 按原号各减
   assert.deepEqual(f.orders.map(o => [o.symbol, o.qty, o.reduceOnly]), [[y, '2.5', true], [x, '6', true]]);
   assert.deepEqual(f.positions, { [hit]: '7.5', [x]: '0', [y]: '-7.5' });
   f.restart();
+  assert.equal(f.a.book.state.sharedSymbols, undefined);
+  assert.deepEqual(f.b.book.state.sharedSymbols, [hit]);
   await f.b.monitor.poll();
   assert.equal(f.b.monitor.delay(), Infinity);
   assert.equal(f.a.book.state.portfolioAdl!.events.length, 1);
@@ -270,8 +279,37 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
     assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
     assert.equal(f.orders.length, 3);
     assert.equal(f.flags.quota, close ? 0 : 2);
+    if (!close) assert.deepEqual(f.reservations[1], maker === 'A' ? [700, '142.44895'] : [701.47, '142.816205']);
     assert.equal(ownedQtyFor(f.b.book.state, hit), '10');
   }
+});
+
+test('KORU 仅按七股缺口预留，卖出保护价低于标记价不低估名义，额度否决不得发送', async t => {
+  const f = fixture(t), { book, runtime } = f.a;
+  const pair = legacyKoruPair('BINANCE');
+  const api = runtime.client(), account = await api.account();
+  book.update(s => {
+    delete s.adl;
+    delete s.ownedBySymbol;
+    s.activePair = pair;
+    s.owned = { ...flat(), GATE: '10', BINANCE: '-3' };
+    s.job = makeJob(pair, runtime.now());
+    s.job.plan.mode = 'fok';
+    s.job.status = 'review';
+    s.job.done = '10';
+    grantAutoResume(s.job);
+  });
+  runtime.client = () => ({ ...api, account: async () => ({ ...account, positions: book.state.owned,
+    positionsBySymbol: undefined, peerPositionsBySymbol: undefined }) });
+  const quotes = await runtime.market.read('BINANCE', true);
+  runtime.market.read = async () => ({ gate: { ...quotes.gate, symbol: pair.legA.symbol },
+    short: { ...quotes.short, symbol: pair.legB.symbol } });
+  let args: unknown[] | undefined;
+  await runAutoResume({ runtime, lock: async () => {}, checkLock() {},
+    guardL205(...values) { args = values; throw new Error('no quota'); } });
+  assert.deepEqual(args, ['BINANCE', 700, true, undefined, '142.44895'], book.state.job?.message);
+  assert.equal(f.orders.length, 0);
+  assert.equal(book.state.job?.pending, null);
 });
 
 test('通用残腿补齐受额度否决后只减本批实多，回退 A 进度，不改同合约其他组份额', async t => {
@@ -319,7 +357,7 @@ test('通用残腿保护回执丢失只查原号，未核、授权撤销、外�
   }
 });
 
-test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核实零成后重挂并经同一连接发 IOC', async t => {
+async function repricingFixture(t: TestContext, zeroFills: number) {
   const f = fixture(t);
   f.generic();
   const { runtime, book } = f.a;
@@ -345,31 +383,70 @@ test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核�
     };
     return api;
   };
-  f.flags.fill = o => f.orders.length === 0 ? '0' : o.qty;
+  f.flags.fill = o => f.orders.length < zeroFills ? '0' : o.qty;
   f.flags.onPlace = o => {
-    if (f.orders.length === 1) {
+    if (f.orders.length <= zeroFills) {
       Object.assign(o, { status: 'OPEN', terminal: false });
       update!('GATE');
     }
   };
   let cancelled = 0;
   runtime.cancelMaker = async (intent, id) => {
-    assert.equal(id, f.orders[0]!.id);
-    assert.equal(intent.text, f.orders[0]!.text);
+    assert.equal(id, f.orders.at(-1)!.id);
+    assert.equal(intent.text, f.orders.at(-1)!.text);
     assert.equal(book.evidence.pendingId, id);
     cancelled++;
-    Object.assign(f.orders[0]!, { status: 'CANCELLED', terminal: true, makerZero: 'cancel' });
+    Object.assign(f.orders.at(-1)!, { status: 'CANCELLED', terminal: true, makerZero: 'cancel' });
   };
+  return { f, runtime, book, sent, get update() { return update; }, get cancelled() { return cancelled; } };
+}
+
+test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核实零成后重挂并经同一连接发 IOC', async t => {
+  const setup = await repricingFixture(t, 1);
+  const { f, runtime, book, sent } = setup;
   await executePairBatch(runtime);
-  assert.equal(cancelled, 1);
+  assert.equal(setup.cancelled, 1);
   assert.equal(book.state.job!.chaseCount, 1, book.state.job!.message);
   assert.equal(book.state.job!.pending, null);
   assert.equal(book.state.job!.status, 'running');
-  assert.equal(update, undefined);
+  assert.equal(setup.update, undefined);
   await executePairBatch(runtime);
   assert.deepEqual(sent, ['POC', 'POC', 'IOC']);
   assert.notEqual(f.orders[0]!.text, f.orders[1]!.text);
   assert.equal(book.state.job!.done, '10');
   assert.equal(book.state.job!.chaseCount, 0);
-  assert.equal(update, undefined);
+  assert.equal(setup.update, undefined);
+});
+
+test('通用 Maker 只允许追价八次，第九张零成撤单撤销授权，重启仍须手动继续', async t => {
+  const setup = await repricingFixture(t, 9);
+  const { f, runtime, book } = setup;
+  const settle = runtime.reads.settle;
+  const reports: Job[] = [];
+  runtime.reads.settle = async (text, commit) => {
+    const result = await settle(text, commit);
+    reports.push(structuredClone(book.state.job!));
+    return result;
+  };
+  for (let i = 1; i <= 9; i++) {
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.chaseCount, i, book.state.job!.message);
+    assert.equal(book.state.job!.status, i === 9 ? 'paused' : 'running');
+    assert.equal(!!book.state.job!.autoResume, i < 9);
+  }
+  assert.equal(setup.cancelled, 9);
+  assert.equal(reports[8].status, 'paused');
+  assert.equal(reports[8].autoResume, undefined);
+  assert.equal(reports[8].pending, null);
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  assert.equal(f.a.book.state.job!.autoResume, undefined);
+  assert.equal(autoResumeAt(f.a.book.state), null);
+  assert.equal(autoResumeAt({ ...f.a.book.state, job: { ...reports[8], autoResume: reports[7].autoResume } }), null);
+  assert.equal(f.orders.length, 9);
+  f.a.book.update(s => {
+    grantAutoResume(s.job!);
+    assert.ok(s.job!.autoResume?.generic);
+  });
+  assert.equal(f.a.book.state.job!.chaseCount, 0);
 });

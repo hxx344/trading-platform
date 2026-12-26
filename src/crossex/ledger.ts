@@ -3,11 +3,14 @@ import { existsSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
+import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
-import { trackCosts, type PortfolioCost } from './portfolio-cost.ts';
+import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
+import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
+import { portfolioErrors } from './portfolio-policy.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -45,6 +48,8 @@ export const emptyEvidence = (): PendingEvidence => ({
 });
 export interface Ledger extends PendingEvidence {
   costs?: PortfolioCost;
+  sharedSymbols?: string[];
+  portfolioStopEpoch?: number;
   portfolio?: { version: number; limits: import('./types.ts').PortfolioLimits; saved: PairConfig[] };
   portfolioAdl?: import('./portfolio-adl.ts').PortfolioAdlJournal;
   /** 批次预留与第一笔原号一起写盘。终态核清前一直保留。 */
@@ -94,12 +99,15 @@ interface PreparedStatements {
 interface Entry { state: Ledger; revision: number }
 interface StoredRoot extends Ledger {
   _portfolio?: { primaryRevision: number; groups: Record<string, Entry>; sequence: number };
+  _rebalanceBudgets?: DailyBudgets;
 }
 type ChangeAll = (groups: Record<string, Ledger>) => void;
 /** 所有组合共用一个 sqlite 连接，只有根版本参与跨写者 CAS。 */
 export function ledgerStore() {
   return {
     sequence: 0,
+    portfolioActive: false,
+    budgets: {} as DailyBudgets,
     rows: new Map<string, Entry>(),
     listeners: new Map<string, (entry: Entry) => void>(),
     blocked: new Map<string, () => boolean>(),
@@ -129,6 +137,21 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let stmts: PreparedStatements | null = null;
   const primary = id === 'primary';
   const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
+  const stopMarker = () => marker(JSON.stringify(['portfolio-stop', state.bindingVersion, id]));
+  function holdPortfolioStop() {
+    try {
+      assertOpen();
+      assertWriter();
+      writeFileSync(stopMarker(), '', { flag: 'wx', mode: 0o600, flush: true });
+    } catch { /* An earlier marker may exist. Runtime remains halted even if both writes fail. */ }
+  }
+  function clearPortfolioStop() {
+    try {
+      assertOpen();
+      assertWriter();
+      unlinkSync(stopMarker());
+    } catch { /* A surviving marker stops this group again on restart. */ }
+  }
   const adlMarker = () => state.adl?.arm?.idle
     ? marker(JSON.stringify(['adl-stop', state.bindingVersion, state.adl.arm.job, state.adl.arm.since])) : undefined;
   function holdAdlRestart() {
@@ -249,6 +272,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     order?: Order,
     reject?: { requestId: string; rejection: string },
     changeAll?: ChangeAll,
+    forceRevisions = false,
   ) {
     assertOpen();
     const previous = state;
@@ -259,6 +283,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     } else if (store.reservations.has(id)) draft.reservation = store.reservations.get(id);
     const next = new Map(store.rows);
     next.set(id, { state: draft, revision: revision + 1 });
+    if (next.size > 32) throw conflict(portfolioErrors.full);
     const bindingChanged = primary && draft.bindingVersion !== previous.bindingVersion;
     if (bindingChanged && !draft.binding) {
       delete draft.portfolio;
@@ -285,7 +310,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           if (other.rebalance) other.rebalance.config.enabled = false;
           disarmAdl(other, '账户连接已变化，请重新核实');
         }
-        if (JSON.stringify(old.state) !== JSON.stringify(other)) {
+        if (forceRevisions || JSON.stringify(old.state) !== JSON.stringify(other)) {
           if (store.blocked.get(key)?.()) throw conflict('委托证据尚未落盘，暂停变更');
           trackCosts(old.state, other);
           if (other.adl) settleAdlStatus(old.state, other, now());
@@ -295,9 +320,35 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
     trackCosts(previous, draft, order);
     if (draft.adl) settleAdlStatus(previous, draft, now());
+    const date = nyDateYmd(now());
+    const budgets = Object.fromEntries(Object.entries(store.budgets).filter(([, value]) => value.date === date));
+    let positionsChanged = false;
+    for (const [key, row] of next) {
+      const old = store.rows.get(key);
+      if (old === row) continue;
+      const before = key === id ? previous : old!.state;
+      syncBudget(budgets, row.state, date, before);
+      if (JSON.stringify(before.owned) !== JSON.stringify(row.state.owned) ||
+          JSON.stringify(before.ownedBySymbol) !== JSON.stringify(row.state.ownedBySymbol)) positionsChanged = true;
+    }
+    if (positionsChanged && (next.size > 1 || draft.sharedSymbols)) {
+      // Unchanged peers may have undurable evidence. Only copy their committed
+      // state and change the accounting marker, keeping their execution revision.
+      const copies = [...next].map(([key, row]) => store.rows.get(key) === row ? structuredClone(row.state) : row.state);
+      markSharedPositions(copies);
+      let i = 0;
+      for (const [key, row] of next) {
+        const copy = copies[i++]!;
+        if (copy !== row.state && JSON.stringify(copy.sharedSymbols) !== JSON.stringify(row.state.sharedSymbols)) {
+          next.set(key, { state: copy, revision: row.revision });
+        }
+      }
+    }
     const main = next.get('primary')!;
     const saved: StoredRoot = { ...main.state };
-    if (next.size > 1 || main.state.portfolio) {
+    if (Object.keys(budgets).length) saved._rebalanceBudgets = budgets;
+    // Keep the upgraded-writer guard even after the last secondary exits.
+    if (next.size > 1 || main.state.portfolio || (store.portfolioActive && main.state.binding)) {
       saved._portfolio = { primaryRevision: main.revision, sequence: store.sequence + 1,
         groups: Object.fromEntries([...next].filter(([key]) => key !== 'primary')) };
     }
@@ -319,6 +370,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');
+      store.portfolioActive = !!saved._portfolio;
+      store.budgets = budgets;
       if (order || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
       store.sequence++;
       for (const key of store.rows.keys()) if (!next.has(key)) store.rows.delete(key);
@@ -434,11 +487,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         store.sequence = Number(row.revision);
         const root = JSON.parse(String(row.payload)) as StoredRoot;
         const portfolio = root._portfolio;
+        store.portfolioActive = !!portfolio;
+        store.budgets = root._rebalanceBudgets ?? {};
+        delete root._rebalanceBudgets;
         delete root._portfolio;
         revision = portfolio?.primaryRevision ?? store.sequence;
         state = root;
         if (portfolio) {
           if (portfolio.sequence !== store.sequence) throw conflict('执行账本已由其他实例接手');
+          if (Object.keys(portfolio.groups).length >= 32) throw conflict(portfolioErrors.full);
           for (const [key, entry] of Object.entries(portfolio.groups)) {
             if (!/^[a-f0-9]{64}$/.test(key) || entry.state.bindingVersion !== root.bindingVersion ||
                 entry.state.binding?.uid !== root.binding?.uid || entry.state.binding?.fingerprint !== root.binding?.fingerprint) {
@@ -447,12 +504,27 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
             store.rows.set(key, entry);
           }
         }
+        const states = [root, ...[...store.rows.values()].map(entry => entry.state)];
+        const date = nyDateYmd(now());
+        for (const group of states) {
+          importBudgets(store.budgets, group);
+          syncBudget(store.budgets, group, date);
+        }
+        if (states.length > 1) markSharedPositions(states);
       } else {
         const existing = store.rows.get(id), main = store.rows.get('primary')!.state;
         if (existing) { state = existing.state; revision = existing.revision; }
-        else { state.binding = main.binding; state.bindingVersion = main.bindingVersion; state.activePair = pair; }
+        else {
+          revision = main.portfolioStopEpoch ?? 0;
+          state.binding = main.binding; state.bindingVersion = main.bindingVersion; state.activePair = pair;
+          syncBudget(store.budgets, state, nyDateYmd(now()));
+        }
       }
       if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
+      if (lstatSync(stopMarker(), { throwIfNoEntry: false })) {
+        update(draft => applyPortfolioStop(draft, now(), primary));
+        clearPortfolioStop();
+      }
       const adlStop = adlMarker();
       if (adlStop && lstatSync(adlStop, { throwIfNoEntry: false })) {
         update(draft => {
@@ -513,10 +585,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   if (primary && !store.rows.has(id)) store.rows.set(id, { state, revision });
   return {
-    updateAll(change: ChangeAll, result?: Decision) {
+    updateAll(change: ChangeAll, result?: Decision, forceRevisions = false) {
       if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
-      commit(() => {}, result, undefined, undefined, change);
+      commit(() => {}, result, undefined, undefined, change, forceRevisions);
     },
+    rebalanceDaily(pair: PairConfig) { return readBudget(store.budgets, state.binding?.uid, pair, nyDateYmd(now())); },
     get state() { return state; }, get revision() { return revision; },
     performanceOrders() {
       assertOpen();
@@ -564,7 +637,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
-    saveEvidence, recover, rejectAccepted, holdAdlRestart,
+    saveEvidence, recover, rejectAccepted, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
     replay, status, decision, refuse, update, close,
   };
 }

@@ -821,10 +821,6 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const finishedAt = now();
     // 仅首次有效观测达标改变释放斜率。官方先更新时以它的快照为锚，重启或 TVL 回落不缩池。
     const { startMs, maturityMs, expandedCapPool, expansionTvlUsd } = CAP_YT_CAMPAIGN;
-    if (expandedAt !== null && expandedAt > finishedAt) {
-      expandedAt = null;
-      savedExpansionAt = undefined;
-    }
     if (expandedAt === null && capYtFreshAt(startedAt, finishedAt, staleAfterMs)) {
       const official = capRes.ok && (nextCampaign.capTotal ?? 0) >= expandedCapPool
         && Number.isFinite(epoch) && epoch >= startMs && epoch < maturityMs && epoch <= finishedAt ? epoch : null;
@@ -836,7 +832,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       expandedAt = official ?? crossing;
     }
     // 读取失败时每轮重试。先前已有记录时保留原时间，写入失败保留内存观测。
-    if (savedExpansionAt !== expandedAt) {
+    // 回拨期间暂停使用和写入未来时间，不能丢失尚未落盘的首次达标观测。
+    if (savedExpansionAt !== expandedAt && (expandedAt === null || expandedAt <= finishedAt)) {
       savedExpansionAt = syncExpansion(finishedAt, expandedAt ?? undefined);
       expandedAt = savedExpansionAt ?? expandedAt;
     }

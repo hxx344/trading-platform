@@ -649,16 +649,29 @@ test('TVL 独立采集，等于 $65M 时扩容，回落、断流和重启保持�
       assert.equal(before.campaign.currentPoolCap, 15e6);
       tvl = 65e6;
       clock += 300_000;
-      const expanded = await feed.pollOnce();
+      // 首次写入失败，随后 TVL 已回落且时钟短暂回拨，恢复后仍应落盘原始观测。
+      const fault = new DatabaseSync(join(dir, 'cap-yt.sqlite'));
+      let expanded;
+      try {
+        fault.exec("CREATE TRIGGER reject_expansion BEFORE INSERT ON cap_yt_expansion BEGIN SELECT RAISE(ABORT, 'offline'); END");
+        expanded = await feed.pollOnce();
+        assert.match(expanded.storage.error ?? '', /扩容时间保存失败/);
+        fault.exec('DROP TRIGGER reject_expansion');
+        tvl = 20e6;
+        clock = epoch + 9 * 60_000;
+        assert.equal((await feed.pollOnce()).campaign.currentPoolCap, null);
+        assert.equal(fault.prepare('SELECT * FROM cap_yt_expansion').get(), undefined);
+        clock = expanded.generatedAt;
+      } finally { fault.close(); }
       const prior = allocated + 15e6 * (clock - epoch) / (maturityMs - startMs);
       const rate = (25e6 - prior) * day / (maturityMs - clock);
       assert.equal(expanded.campaign.progressToExpansionPct, 100);
       assert.equal(expanded.campaign.currentPoolCap, 25e6);
       assert.ok(Math.abs(expanded.campaign.cumulativeCapAllocated! - prior) < .01);
       assert.ok(Math.abs(expanded.campaign.dailyEmissionCap! - rate) < .0001);
-      tvl = 20e6;
       clock += 300_000;
       const later = await feed.pollOnce();
+      assert.equal(later.storage.error, null);
       assert.equal(later.campaign.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
       assert.ok(Math.abs(later.position.accruedCap - expanded.position.accruedCap - .05 * rate * 300_000 / day) < .01);
       // 官方只更新总池，整点快照没变。+20 分钟才观测到的达标时间不能回写到整点。

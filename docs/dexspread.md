@@ -3739,53 +3739,69 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
   - 不自动执行跨链桥提币或链外资金划转；
   - 服务器生产部署由用户自行更新。
 
-## 96. 下单热路径提速改造（onTop → socket.send，R3 事前设计）
+## 96. 下单热路径提速改造（onTop → socket.send，R3）
 
-状态：实施前设计（回填阶段补充实测结果、审查结论与提交号）｜风险等级：R3｜回滚版本：`v0.390.1`（`origin/main` `7a2dfed8`）
+状态：已实施验收，待变基 `origin/main`（`v0.390.2` / `bb720039`）发布 **`v0.390.3`**｜风险等级：R3｜上线后回滚版本：**`v0.390.2`**（原设计基线 `v0.390.1` / `7a2dfed8`）
 
-针对 `onTop → socket.send` 下单触发链路中的四类主线程与重复开销（后台 72h 预热阻塞主事件循环、发单前重复读库与非关键写库阻断、单轮开仓重复 `lstatSync` / SHA256、`agent-proof` 微任务切出及同 tick 重复校验），在动代码前明确 R3 四要素如下：
+针对 `onTop → socket.send` 下单触发链路中的四类主线程与重复开销（后台 72h 预热阻塞主事件循环、发单前重复读库与非关键写库阻断、单轮开仓重复 `lstatSync` / SHA256、`agent-proof` 微任务切出及同 tick 重复校验），实际落地做法、确认边界、量化指标与审查结论如下：
 
 ### 96.1 用户可见行为
 
 - **触发延迟降低**：
   1. 消除后台 72h 预热（`warmBackground`）单配对约 `230–280 ms` 的主事件循环阻塞（下放至只读 `worker_threads` 线程执行 SQLite 读取与重算）。
-  2. 发单前零重复读库：当日净盈亏优先复用带完整失效边界的缓存，不再绕过缓存直查 `store.liveNetSince`；开仓前样本落盘（`saveSamples`）与「实盘开仓信号」等非关键事件写入后移至 `post-send`，仅保留 `saveLiveIntent` 唯一一次发前 `synchronous=FULL` fsync 落盘。
-  3. `liveKeys.read()` 的 `lstatSync` 与 `accountHashOf` SHA256 在同轮开仓热路径内收敛到 `1` 次快照复用（现状单次完整 `onTop` 开仓累计约 `25–42+` 次 `lstatSync`、约 `20` 次 SHA256），不跨轮保留存在性缓存。
-  4. `agent-proof` 缓存命中且 `!busy` 时同步直通 `advance() → sendBatch() → socket.send`，减少微任务切出与同 tick 多轮重复校验；未命中或排队时自动回退原有异步路径。
+  2. 发单前零重复读库：当日净盈亏优先复用带完整失效边界的缓存，不再绕过缓存直查 `store.liveNetSince`；开仓前样本落盘（`saveSamples`）与「实盘开仓信号」等非关键事件写入后移至 `post-send`（传输层 `onDispatched`），仅保留 `saveLiveIntent` 唯一一次发前 `synchronous=FULL` fsync 落盘。
+  3. `liveKeys.read()` 的 `lstatSync` 与 `accountHashOf` SHA256 在同轮开仓热路径内收敛到单次快照复用（改造前单次完整 `onTop` 开仓累计约 `25–42+` 次 `lstatSync`、约 `20` 次 SHA256），不跨轮保留存在性缓存。
+  4. `agent-proof` 缓存命中且 `!busy` 时同步直通 `advance() → sendBatch()`，减少微任务切出与同 tick 多轮重复校验；未命中、排队或进入真实异步执行器前置 `await` 时自动回退完整复核。
 - **极端强杀窗口语义**：在 `socket.send` 已发出后的 `1–2 ms` 内发生 `SIGKILL` 等不可捕获强杀时，仅可能少一条「实盘开仓信号」事件或当次触发采样点；发前 `saveLiveIntent` 已原子落盘「已发结果不明」意图与客户号，**绝不丢单、不重发**，重启后仍按原单号核对恢复。
 - **保持不变**：所有风控阈值、行情订阅分层（含未开实盘 300 市场 `market_stats`）、前端页面、回测、`MakerEngine`、`entropy_scalp`、`recording` 行为均不改变。
 
-### 96.2 影响面与待改文件
+### 96.2 影响面、实际改动文件与确认边界
 
-- **代码与测试范围（严格限定）**：
-  - `src/varlighter/*`：新增 `warm-worker.ts`（及按需拆分纯计算模块 `warm-calc.ts`）；修改 `livekeys.ts`、`agent-proof.ts`、`store.ts`、`engine.ts`、`live.ts`、`live-send.ts`。
-  - `test/architecture.test.ts`：在静态 Worker 入口白名单（L164–183）登记 `warm-worker.ts`。
-  - 新增 `test/dex-hotpath-speedup.test.ts`（及视时序契约核对必要时微调现有测试，禁止放宽既有安全断言）。`scripts/test.ts` `UNIT_PATTERNS` 自动发现 `test/*.test.ts`；`deploy/component-digests.mjs` 自动将未被 `src/service/main.ts` 引用的 `src/varlighter/*` 归入 `dex` 指纹。
+- **实际改动文件**（`7a2dfed8..ff771d87`，变基前）：
+  - `src/varlighter/*`（10 个文件）：新增 `warm-worker.ts`（未拆 `warm-calc.ts`）；修改 `agent-proof.ts`、`engine.ts`、`entropy-exec.ts`、`lighter-private.ts`、`live-send.ts`、`live.ts`、`livekeys.ts`、`orders.ts`、`store.ts`。
+  - 测试（6 个文件）：新增 `test/dex-hotpath-speedup.test.ts`；登记 `test/architecture.test.ts` 静态 Worker 入口白名单；同步更新 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-ticks.test.ts`、`test/varlighter.test.ts`。`scripts/test.ts` `UNIT_PATTERNS` 自动发现 `test/*.test.ts`；`deploy/component-digests.mjs` 仅 `dex` 指纹变更（`112 -> 113`），`control` / `executor` / `market` / `mev-worker` 全不变。
   - 文档与审查：`docs/dexspread.md`、`docs/reviews/2026-12-26-dexspread-hotpath-speedup.md`。
 - **四大改造点与零破坏红线**：
-  1. **`warmBackground` → 只读 `worker_threads`**：覆盖 `engine.ts` `warmBackground`（L4137–4187）、`buildTracker`（L4088–4101）、`arbSnapshotFor`（L3763–3809），由 `loop()`（L7870/L7994）驱动、`finally`（L8028–8030）与 `close()`（L8054）回收。参照 `history-worker.ts` / `arb-history-worker.ts` / `query-worker.ts` / `checkpoint-worker.ts`，以 `readOnly: true`、`PRAGMA busy_timeout=2000; PRAGMA query_only=ON; BEGIN...COMMIT` 读取并在纯 JS 计算前立即 `db.close()`，隔离选项设 `env: {}`、`execArgv: []`、`resourceLimits: { maxOldGenerationSizeMb: 256 }` 并 `unref()`。非 `looping` 或 `:memory:` 保持同步兼容；主线程回填前核对 `pairSig`/`kind`/`l2Warmed`/settings 窗口参数/`trackerDroppedAt`/`arbConfigRev`/`settings.revision`/`feeKey`/`regime`/`time >= sentAt`，并补回 `lastLiveAt`、`latestSample`、`telemetry`、`touchTracker`、`trimInactiveTrackers`、`recordArbSpark`。
-  2. **零读库当日盈亏与 `post-send` 非关键写库**：`store.ts` 补齐 `deleteLive`（L1103）对 `liveClosedVersion()`（L1122）的失效（与 `saveLive` L1101 对齐）；`engine.ts` `tradeDecision`（L5477）复用当日盈亏缓存而非绕过直查 `store.liveNetSince`，同时保留 `live.ts` `todayNetCache`（L711）与不传 `memo` 时的直查语义；将 `engine.ts` `evaluatePushPair`（L5412）的 `saveSamples`、`live.ts`（L3970）的「实盘开仓信号」事件及 `engine.ts`（L5468）的平仓信号事件移至 `post-send`（对齐 `live-send.ts:41-47`、`live.ts:1730` `linkOrders()` 与 WS 发送点 `entropy-exec.ts:244`、`lighter-private.ts:436`），发前仅保留 `live.ts:1706` `saveLiveIntent` 的唯一一次 `synchronous=FULL` fsync 落盘。
-  3. **`LiveKeysStore` 单轮快照复用与哈希缓存**：`livekeys.ts` 在 `cache` 项或 `WeakMap<LiveKeys, ...>` 缓存 `accountHashOf`（L52–63），并在同轮开仓热路径内复用单份 `read()`（L206–226）快照，收敛 `engine.ts`（L1269/L1386/L1512/L1559）、`live.ts`（L1671/L1764/L1788/L2081/L2324/L2374/L3162/L3664/L3907）、`live-send.ts`（L33）与 `orders.ts`（L343–345）的重复 `lstatSync` / SHA256；绝不做跨轮/跨秒存在性缓存。
-  4. **`agent-proof` 同步快路径与 `!busy` 同步直通**：`agent-proof.ts`（L17/L25–31/L66）在 `usable(key)` 为真时同步返回 `guard(key)`（`needsRefresh` 触发异步后台补核 `refresh()`），消除 `live.ts:2332/2377` 的微任务切出；仅在 `!busy` 且同一次同步调用栈未发生异步切出时消除 `prepare()`（L3654–3852）、commit（L3854–3971）、`firstLegProblem()`（L1997–2055）与 `sendBatch()` `batchGuard`/`beforeSend`（L1763–1806）之间的 3–4 轮重复校验，临发 `beforeSend` 仍保留最终实时守卫，发生异步切出或排队时恢复完整复核。
-  - **零破坏红线**：`L039`（未知终态有界核验禁盲重发）、`L049`（调度周期≠缓存有效期与主循环隔离）、`L054`（事件后现场证明与未入网失败不得记 `unknown`）、`L084`（减险单独立条件与预算）、`L089`（代次防迟到旧结果覆写）、`L091`（异步等待后重读现场）、`L095`（发前原子落盘进度失败即停）、`L100`（双腿同窗新鲜度与临发复核）、`L206`（长驻进程禁直接 `AbortSignal.any()`、退出 Promise 只订阅一次）、`L207`（删 `live-keys.json` 入口核对与立即吊销）、`L209`（`deniedSeq` 拦截旧授权成功回写）、`L211`（Worker `env: {}` 禁传入私钥）、`L212`（`saveLiveIntent` 发前原子落库失败禁发单，非关键诊断失败不阻塞查撤结清）。
-  - **敏感契约基线**：实施与审查须重点核对 `test/dex-live.test.ts`（L1811、L2461–2478 不传 `memo` 每次调 `liveNetSince`、L3375/L3416/L3490）、`test/dex-spread-hotpath.test.ts`（L435、L558–644 `liveClosedVersion` 与跨 UTC 零点失效）、`test/varlighter.test.ts`（L2607–2608/L2860、L2748/L2769/L2907/L2915/L3381）、`test/dex-ticks.test.ts`（L911–912）、`test/dex-livekeys.test.ts`（L470–477/L619–662）、`test/architecture.test.ts`（L164–183）及 `test/dex-fast-pipeline.test.ts`（L133/L263–287/L584/L736）。
+  1. **`warmBackground` → 只读 `worker_threads`**：`warm-worker.ts` 以 `readOnly: true`、`PRAGMA busy_timeout=2000; PRAGMA query_only=ON; BEGIN...COMMIT` 读取并在纯 JS 计算前立即 `db.close()`，隔离选项设 `env: {}`、`execArgv: []`、`resourceLimits: { maxOldGenerationSizeMb: 256 }` 并 `unref()`。非 `looping` 或 `:memory:` 保持同步兼容；主线程回填前核对 `pairSig`/`kind`/`l2Warmed`/settings 窗口参数/`trackerDroppedAt`/`arbConfigRev`/`settings.revision`/`feeKey`/`regime`/`time >= sentAt`，并补回 `lastLiveAt`、`latestSample`、`telemetry`、`touchTracker`、`trimInactiveTrackers`、`recordArbSpark`。
+  2. **零读库当日盈亏与 `post-send` 非关键写库**：`store.ts` 补齐 `deleteLive` 对 `liveClosedVersion()` 的失效（与 `saveLive` 对齐）；`engine.ts` `tradeDecision` 复用当日盈亏缓存（并给 `cross_zero_flip` `blocker()` 传入 `memo`），保留 `live.ts` `todayNetCache` 与不传 `memo` 时的直查语义；将 `saveSamples` 与「实盘开仓信号」/平仓信号事件后移至 `onDispatched`，发前仅保留 `saveLiveIntent` 的唯一一次 `synchronous=FULL` fsync 落盘。
+  3. **`LiveKeysStore` 单轮快照复用与哈希缓存**：`livekeys.ts` 以 `WeakMap` 缓存 `accountHashOf`（现算原始值比对，覆盖嵌套字段就地突变），并在同轮同步调用栈 `withSyncSnapshot` 内复用单份 `read()` 快照，绝不做跨轮/跨秒存在性缓存。
+  4. **`agent-proof` 同步快路径与 `!busy` 同步直通**：`agent-proof.ts` `tryAcquireSync` 在 `usable(key)` 为真时同步返回 `guard(key)`（`needsRefresh` 触发异步后台补核且 `try/catch` 隔离同步异常）；仅在 `!busy` 且同一次同步调用栈未发生异步切出时消除 `prepare()`、`commit()`、`firstLegProblem()` 与 `sendBatch()` 之间的重复校验；`sameSyncPrepare` 核对 `snapshot` 引用、`accountMode`、`positions`、`bidSz`/`askSz`、`externalBlock`、`venueProblem` 等完整等价条件，`stateEpoch` 补齐 6 处状态变更点。
+- **三项确认边界**：
+  1. **真实异步执行器下 `onDispatched` 与 `beforeSend` 行为**：真实执行器（`orders.ts`、`entropy-exec.ts`、`lighter-private.ts`）在 `beforeSend` 前有前置 `await`（如 `indexOfDex` / `verifyAgent` / `resolveAssetId` / `shard.serial` / `nextNonce` / `getSigner`），故 `postSend` 通过 `onDispatched` 严格后置到 `socket.send` / `fetchImpl` 实际发出之后（`individual` 双腿模式延至末腿发出后触发一次，不插入两腿之间；未发包/拦截/抛错由 `finally` 兜底且抛错已隔离），同时真实异步执行器下 `beforeSend` 自动 fail-safe 回退完整复核。
+  2. **`withSyncSnapshot` 失效边界**：同进程 `write` / `set` / `remove` 在同同步栈内立即失效，`finally` 恢复外层作用域；跨进程直接删除 `live-keys.json` 在退出本同步栈后的下一次调用边界生效。
+  3. **`warm-worker.ts` 退避与回收边界**：失败按单调时钟 `5s → 10s → 20s → 40s → 60s` 有界指数退避（L089 代次失配取消不计失败、到期重入、成功清零），`pendingTerminations` `Set` 在 `close()` 全量等待所有在途终止，`reply.op` 双覆盖 `ok: true` 与 `ok: false` 失配拒绝（兼容未传 `op` 的旧替身）。
+- **零破坏红线**：`L039`、`L049`、`L054`、`L084`、`L089`、`L091`、`L095`、`L100`、`L206`、`L207`、`L209`、`L211`、`L212`。
+- **敏感契约基线**：已核对 `test/dex-live.test.ts`（不传 `memo` 每次调 `liveNetSince`、`saveLiveIntent` 失败边界）、`test/dex-spread-hotpath.test.ts`（`liveClosedVersion` 与跨 UTC 零点失效）、`test/varlighter.test.ts`、`test/dex-ticks.test.ts`、`test/dex-livekeys.test.ts`、`test/architecture.test.ts` 及 `test/dex-fast-pipeline.test.ts`。
 
-### 96.3 失败路径与回滚版本
+### 96.3 量化实测、审查结论与登记项
 
-1. **`warm-worker` 异常、代次失配与关闭回收**：Worker 报错、超时或返回时发现配置/元数据/`pairSig`/代次已变更（`L089`），丢弃旧结果并记录有界退避，不覆写新状态；停服或 `close()` 显式 `terminate()` 回收且单次订阅退出事件（`L206`）；非 `looping` 或 `:memory:` 自动回退同步模式。
+- **量化实测指标**（`test/dex-hotpath-speedup.test.ts` 离线替身基线）：
+  - `onTop -> place` 热路径：`liveNetSince=0`、`lstatAtPlace=1`、`sha256AtPlace=0`、`writesBeforePlace=1`（`saveLiveIntent`），`syncMs=16.80ms`（前两轮 `14.17ms–20.67ms`）。
+  - 外围 `onDepth` 链存在 `lstatAfterOnDepth=9` / `sha256AfterOnDepth=2`，本次未扩范围，留待后续评估。
+- **三轮独立 R3 审查结果（变基前锚点）**：
+  - `R1_SHA=9e2fc470`（`CHANGES_REQUIRED`，P0=0 / P1=1 / P2=6 / P3=5）→ `FIX1_SHA=8c4388ef`（`PASS_WITH_P2`，P0=0 / P1=0 / P2=2 / P3=4）→ `FIX2_SHA=ff771d87`（**`PASS`**，P0=0 / P1=0 / P2=0 / P3=3，其中原文档同步 P3 已随本节更新闭合）。
+  - 独立审查记录：[docs/reviews/2026-12-26-dexspread-hotpath-speedup.md](reviews/2026-12-26-dexspread-hotpath-speedup.md)。
+- **登记的非阻塞 P3 与测试边界**：
+  1. `src/varlighter/live.ts:1773-1777`：`sendBatch` 以 `stateEpoch` 覆盖 `batchFast.epoch`（当前 3 处 `applyTargetLock` 无外部副作用，安全；未来若 `beforeCommit` 引入外部回调须改由 `applyTargetLock` 显式推进代次）。
+  2. `src/varlighter/live.ts:4274`：`saveLiveIntent` 抛 `NotSentError` 回滚草稿后，`finally` 仍写「实盘开仓信号」事件（与改前一致，排查易混淆）。
+  3. 测试黑盒限制：`test/dex-hotpath-speedup.test.ts` 未向 `engine.ts` 注入 `createWarmRunner` 钩子，因此 `trackerDroppedAt` / `warmArbSnapshotAsync` 在途 L089 交错与退避时钟阶梯未在引擎黑盒层直接注入覆盖。
+
+### 96.4 失败路径与回滚版本
+
+1. **`warm-worker` 异常、代次失配与关闭回收**：Worker 报错、超时或返回时发现配置/元数据/`pairSig`/代次已变更（`L089`），丢弃旧结果并按 `5s → 10s → 20s → 40s → 60s` 有界指数退避（L089 取消不计失败），不覆写新状态；停服或 `close()` 通过 `pendingTerminations` `Set` 显式全量等待回收且单次订阅退出事件（`L206`）；非 `looping` 或 `:memory:` 自动回退同步模式。
 2. **`todayNetCache` 失效与直查兼容**：跨 UTC 零点、`saveLive`（closed）、`deleteLive` 或跨连接 `PRAGMA data_version` 变化均触发缓存失效重算；外部调用方不传 `memo` 时保持直查 `store.liveNetSince`，确保既有并发风控与单测契约不退化。
 3. **`post-send` 补写 `samples` / `events` 失败隔离**：补写失败仅记录告警并隔离，**绝不阻断**在途订单查撤、对账与结清（`L212`），且不误推进 `lastLiveAt` 游标或伪造已落盘状态，避免重复补开仓或错误推进基线（`L054`）。
-4. **`live-keys.json` 吊销与快照边界**：删除或替换 `live-keys.json` 后，下一次取用立即清缓存并拒绝发单（`L207`）；同轮复用快照严禁跨越任何 `await` 或异步边界复用。
-5. **`verifyEntropy` 未命中或 `busy` 排队**：`usable(key)` 未命中（含 `deniedSeq` 拒绝 `L209`）、过期或 `busy` 排队时自动回退原有 `async` 路径，并在等待结束后恢复 `firstLegProblem` / `beforeSend` 的完整二次实时复核（`L091`/`L100`）。
+4. **`live-keys.json` 吊销与快照边界**：同进程 `write` / `set` / `remove` 在 `withSyncSnapshot` 同栈立即失效；跨进程直接删除 `live-keys.json` 在退出本同步栈后的下一次调用边界生效并拒绝发单（`L207`）；快照严禁跨越任何 `await` 或异步边界复用。
+5. **`verifyEntropy` 未命中或 `busy` 排队**：`usable(key)` 未命中（含 `deniedSeq` 拒绝 `L209`）、过期或 `busy` 排队时自动回退原有 `async` 路径，并在等待结束后恢复 `firstLegProblem` / `beforeSend` 的完整二次实时复核（`L091`/`L100`）；真实异步执行器因前置 `await` 同样自动回退完整复核。
 6. **`saveLiveIntent` 落盘失败**：发前 `synchronous=FULL` 写入失败立即抛 `NotSentError` 并回滚 `unsavedDrafts`，**绝不调用 `socket.send`**，且不得标记为 `unknown`（`L054`/`L095`/`L212`）。
 
-- **回滚版本**：**`v0.390.1`**（当前 `origin/main` `7a2dfed8`）。本次不涉及数据库结构迁移或配置格式变更，发现异常可直接切回 `v0.390.1`。
+- **回滚版本**：上线后回滚版本 **`v0.390.2`**（原设计基线 **`v0.390.1`** / `7a2dfed8`）。本次不涉及数据库结构迁移或配置格式变更，发现异常可直接切回 **`v0.390.2`**。
 
-### 96.4 范围外事项
+### 96.5 范围外事项
 
 - 不触碰 `oil`、`native-spread`、`apyx`、`options`、`crossex`、`exdiv-arb`、`monitor`、`asset`、`src/service/*`。
 - 不退订未开实盘 300 市场 `market_stats`。
 - 不放宽任何风控条件（`MarginGuardian`、10× `requireGrowthMode`、`checkOffHoursIsolatedLeverage`、滑点限价与数量步长、`l2QuoteLagProblem`、`dailyLossUsd`、`bindingProblem`）。
 - 不做跨轮/跨秒 `live-keys.json` 存在性缓存。
 - 不改变 `saveLiveIntent` 的 `synchronous=FULL` 语义。
-- 不改动前端页面，不涉及实盘探测或服务器部署。
+- 不改动前端页面，不涉及实盘探测或服务器部署；外围 `onDepth` 链 `lstat`/`sha256` 优化留待后续评估。

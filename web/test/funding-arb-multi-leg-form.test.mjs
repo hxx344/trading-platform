@@ -7,19 +7,25 @@ import {
   parseMultiLegSearchParams,
 } from '../../src/funding-arb/multi-leg-types.ts';
 import {
+  adlRiskLabel,
+  adlRiskTone,
+  assetTierLabel,
   buildFundingArbMultiLegPath,
   buildMultiLegNativeLinks,
   buildMultiLegScorePillars,
   clampMeterValue,
   draftFromMultiLegQuery,
+  fmtCompactUsd,
   fmtCorr,
   fmtLeverage,
   fmtScore,
   fmtSigma,
   fmtUsd,
   formatCompactSubScores,
+  formatCrossExComparison,
   formatMultiLegCandidateSummary,
   formatMultiLegScoreBreakdown,
+  formatQualitySummary,
   formatVenueHedgeSummary,
   formatWearStatusNote,
   FUNDING_ARB_MULTI_LEG_PREFS_KEY,
@@ -107,6 +113,14 @@ test('buildFundingArbMultiLegPath 与后端 parseMultiLegSearchParams(rejectUnkn
   assert.equal(MULTI_LEG_NATIVE_VENUES.some(v => v.id === 'hl-spot' || v.id === 'hl-staked'), false);
   const spotFallbackUrl = buildFundingArbMultiLegPath({ venue: 'hl-spot' });
   assert.equal(new URL(`http://127.0.0.1${spotFallbackUrl}`).searchParams.get('venue'), null);
+
+  // 新增 capacityDesc 排序键前后端同源往返
+  const capSortUrl = buildFundingArbMultiLegPath({ sort: 'capacityDesc' });
+  const parsedCapSort = parseMultiLegSearchParams(new URL(`http://127.0.0.1${capSortUrl}`).searchParams, { rejectUnknownKeys: true });
+  assert.equal(parsedCapSort.ok, true);
+  if (parsedCapSort.ok) {
+    assert.equal(parsedCapSort.value.sort, 'capacityDesc');
+  }
 });
 
 test('参数表单校验与锚定标的类别冲突拦截', () => {
@@ -271,7 +285,8 @@ test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（�
   );
 
   const score = {
-    total: 80.5,
+    total: 83.2,
+    capacity: 94,
     utilization: 88,
     yield: 82,
     wear: 75,
@@ -279,12 +294,73 @@ test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（�
     weights: MULTI_LEG_SCORE_WEIGHTS,
   };
   const pillars = buildMultiLegScorePillars(score);
-  assert.equal(pillars.length, 4);
-  assert.equal(pillars[0].weightPct, 30);
-  assert.equal(pillars[0].meterValue, 88);
-  assert.equal(formatCompactSubScores(score), '用 88 · 益 82 · 磨 75 · 稳 73');
-  assert.match(formatMultiLegScoreBreakdown(score, true), /综合 80\.5 = 资金利用率\(30%\) 88\.0/);
-  assert.match(formatMultiLegScoreBreakdown(score, false), /磨损缺项已折价限幅/);
+  assert.equal(pillars.length, 5);
+  assert.equal(pillars[0].key, 'capacity');
+  assert.equal(pillars[0].weightPct, 25);
+  assert.equal(pillars[0].meterValue, 94);
+  assert.equal(pillars[1].key, 'utilization');
+  assert.equal(pillars[1].weightPct, 25);
+  assert.equal(pillars[2].key, 'stability');
+  assert.equal(pillars[2].weightPct, 22);
+  assert.equal(pillars[3].key, 'yield');
+  assert.equal(pillars[3].weightPct, 16);
+  assert.equal(pillars[4].key, 'wear');
+  assert.equal(pillars[4].weightPct, 12);
+  assert.equal(formatCompactSubScores(score), '容 94 · 用 88 · 稳 73 · 益 82 · 磨 75');
+  assert.match(formatMultiLegScoreBreakdown(score, true, false), /综合 83\.2 = 大容量与抗ADL\(25%\) 94\.0 \+ 资金利用率\(25%\) 88\.0/);
+  assert.match(formatMultiLegScoreBreakdown(score, true, true), /低于 CrossEx 利用率已封顶后置/);
+  assert.match(formatMultiLegScoreBreakdown(score, false, true), /磨损缺项已折价限幅/);
+
+  // 紧凑美元、ADL 风险徽章与 CrossEx 对比文案辅助函数
+  assert.equal(fmtCompactUsd(1_850_000_000_000), '$1.85T');
+  assert.equal(fmtCompactUsd(350_000_000_000), '$350B');
+  assert.equal(fmtCompactUsd(82_500_000), '$82.5M');
+  assert.equal(fmtCompactUsd(null), '—');
+  assert.equal(adlRiskLabel('low'), '低ADL');
+  assert.equal(adlRiskLabel('high'), '高ADL');
+  assert.equal(adlRiskTone('low'), 'ok');
+  assert.equal(adlRiskTone('high'), 'err');
+  assert.equal(assetTierLabel('bluechip'), '蓝筹高容');
+  assert.deepEqual(
+    formatCrossExComparison({
+      effectiveSingleSideLeverage: 5.49,
+      crossExMode: 'full',
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 1.28,
+      belowCrossEx: false,
+    }),
+    { text: 'vs CrossEx 4.30× (1.28×)', tone: 'ok' },
+  );
+  assert.deepEqual(
+    formatCrossExComparison({
+      effectiveSingleSideLeverage: 1.52,
+      crossExMode: 'full',
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 0.35,
+      belowCrossEx: true,
+    }),
+    { text: '低于 CrossEx 4.30×', tone: 'warn' },
+  );
+  assert.deepEqual(
+    formatCrossExComparison({
+      effectiveSingleSideLeverage: 2.8,
+      crossExMode: 'none',
+      crossExEffectiveLeverage: null,
+      vsCrossExRatio: null,
+      belowCrossEx: false,
+    }),
+    { text: 'CrossEx 未覆盖双腿', tone: 'muted' },
+  );
+  assert.equal(
+    formatQualitySummary({
+      assetTier: 'bluechip',
+      minFdvUsd: 350_000_000_000,
+      bottleneckOiUsd: 2_800_000_000,
+      minAssetTotalOiUsd: 11_000_000_000,
+      antiAdlScore: 93.2,
+    }),
+    '短板FDV $350B · 短板OI $2.8B · 抗ADL 93',
+  );
 
   // 磨损缺项提示：costComplete === false 时必须显式输出缺项原因，不能返回 null
   assert.equal(
@@ -310,11 +386,11 @@ test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（�
     topology: 'dual_venue',
     topologyLabel: '4腿·双所对冲',
     symbols: ['BTC', 'ETH'],
-    utilization: { effectiveSingleSideLeverage: 5.2, worstVenueVolReductionPct: 61.5 },
+    utilization: { effectiveSingleSideLeverage: 5.2, crossExEffectiveLeverage: 4.3, worstVenueVolReductionPct: 61.5 },
     yield: { netRoeAnn: null, grossRoeAnn: 0.48 },
     wear: { costComplete: false, missingCostNote: 'Kraken 缺费率', execMode: 'taker', totalWearBps: null, paybackDays: null },
   });
-  assert.match(summary, /4腿·双所对冲 \[BTC \+ ETH\][\s\S]*5\.20×[\s\S]*磨损未齐（Kraken 缺费率）/);
+  assert.match(summary, /4腿·双所对冲 \[BTC \+ ETH\][\s\S]*5\.20×（CrossEx 4\.30×）[\s\S]*磨损未齐（Kraken 缺费率）/);
 });
 
 test('逐对腿原生跨所跳转链接严格复用 fundingArbNativeHref 过滤规则并校验快照陈旧态', () => {

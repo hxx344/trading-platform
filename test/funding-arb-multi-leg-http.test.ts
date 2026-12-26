@@ -66,11 +66,28 @@ function makeSampleCandidateRow(overrides: Partial<MultiLegCandidateRow> = {}): 
     costComplete: true,
     score: {
       total: 82.5,
+      capacity: 88,
       utilization: 80,
       yield: 85,
       wear: 84,
       stability: 81,
-      weights: { utilization: 0.3, yield: 0.3, wear: 0.2, stability: 0.2 },
+      weights: { capacity: 0.25, utilization: 0.25, stability: 0.22, yield: 0.16, wear: 0.12 },
+    },
+    quality: {
+      assetTier: 'bluechip',
+      isBlueChip: true,
+      minFdvUsd: 350_000_000_000,
+      weightedFdvUsd: 805_000_000_000,
+      fdvComplete: true,
+      bottleneckOiUsd: 1_500_000_000,
+      minAssetTotalOiUsd: 9_000_000_000,
+      bottleneckVolume24hUsd: 4_200_000_000,
+      liquidityComplete: true,
+      maxNotionalToOiPct: 0.001,
+      maxLegSpreadBps: 2,
+      maxAbsLegAnn: 0.22,
+      antiAdlScore: 91,
+      adlRiskLevel: 'low',
     },
     utilization: {
       capitalBudgetUsd: 10_000,
@@ -86,6 +103,12 @@ function makeSampleCandidateRow(overrides: Partial<MultiLegCandidateRow> = {}): 
       avgVenueVolReductionPct: 44.0,
       minVenueSafetySigma: 3.2,
       maxVenueStress3SigmaPct: 36.0,
+      crossExMode: 'full',
+      crossExCoveragePct: 100,
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 1.16,
+      belowCrossEx: false,
+      crossExSource: 'live_catalog',
     },
     yield: {
       basisUsed: 'hist',
@@ -123,6 +146,9 @@ function makeSampleCandidateRow(overrides: Partial<MultiLegCandidateRow> = {}): 
       spanHours: 24,
       meanNetAnn: 0.26,
       stdNetAnn: 0.04,
+      iqrNetAnn: 0.05,
+      p10NetAnn: 0.20,
+      maxPairStdAnn: 0.04,
       sharpeRatio: 6.5,
       sameDirPct: 96.8,
       flips: 0,
@@ -220,6 +246,15 @@ function makeSampleCandidateRow(overrides: Partial<MultiLegCandidateRow> = {}): 
         costComplete: true,
         missingCostNote: null,
         dailyVol: 0.03,
+        fdvUsd: 1_850_000_000_000,
+        marketCapUsd: 1_800_000_000_000,
+        totalOiUsd: 18_000_000_000,
+        minLegOiUsd: 4_500_000_000,
+        minLegVolume24hUsd: 9_000_000_000,
+        pairStdAnn: 0.035,
+        crossExAvailable: true,
+        crossExEffectiveLeverage: 4.3,
+        crossExSupportCross: true,
       },
     ],
     notes: [],
@@ -749,6 +784,106 @@ test('GET /api/funding-arb/multi-leg：缓存命中复用、多查询并存、L2
   assert.equal(emptyView.rows.length, 0);
   assert.equal(emptyView.totalFiltered, 0);
   assert.equal(emptyView.diagnostics.degradedReason, '无有效新鲜行情');
+
+  // 4) 跨模块内存快照修订号与 L208 过期边界（fundamentalsRevision / crossExCatalog.at / tokenRegimeMetrics.revision）
+  const dir2 = makeTempDir('tp-multi-leg-ext-rev-');
+  let clock2 = START;
+  let fundRev = 1;
+  let fundExp = START + 3_000;
+  let cxAt = START - 1_000;
+  let trRev = 10;
+  let extSolveCalls = 0;
+  const feed2 = createFundingArbFeed({
+    dir: dir2,
+    now: () => clock2,
+    asyncHydrate: false,
+    enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makeQuote({ exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', fundingAt: clock2 - 1_000, bidAskAt: clock2 - 500 }, clock2),
+        makeQuote({ exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', fundingAt: clock2 - 1_000, bidAskAt: clock2 - 500 }, clock2),
+      ],
+      peekFundamentals: () => ({ marketCapUsd: 1_800e9, fdvUsd: 1_850e9, updatedAt: clock2 - 1_000 }),
+      fundamentalsExpiresAt: () => fundExp,
+      fundamentalsRevision: () => fundRev,
+    }),
+    crossExCatalog: () => ({
+      at: cxAt,
+      items: [{ venue: 'BINANCE', base: 'BTC', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '10', supportCross: true }],
+    }),
+    tokenRegimeMetrics: (at = clock2) => ({
+      revision: trRev,
+      validUntil: at + 60_000,
+      byBase: new Map([['BTC', {
+        symbol: 'BTC',
+        totalOiUsd: 20e9,
+        totalVolume24hUsd: 40e9,
+        venueOiUsd: { binance: 8e9 },
+        venueVolume24hUsd: { binance: 15e9 },
+        fdvUsd: 1_850e9,
+        marketCapUsd: 1_800e9,
+      }]]),
+    }),
+    multiLegSolver: (snapshot, rawQuery, opts) => {
+      extSolveCalls++;
+      // 触发 lookupAssetMetrics 以绑定 fundamentalsExpiresAt 上界
+      opts?.lookupAssetMetrics?.('crypto:BTC', 'BTC', 'crypto');
+      const q = { ...DEFAULT_MULTI_LEG_QUERY, ...(rawQuery ?? {}) };
+      return {
+        generatedAt: opts?.now ?? clock2,
+        capturedAt: snapshot.capturedAt,
+        solveElapsedMs: 0.2,
+        monitorSource: snapshot.monitorSource,
+        varSource: snapshot.varSource,
+        venues: snapshot.venues,
+        historyMeta: { ...EMPTY_MULTI_LEG_HISTORY_META },
+        query: q,
+        kpi: {
+          totalCandidates: 1, count4Leg: 1, count6Leg: 0, count8Leg: 0,
+          bestNetRoeAnn: 0.5, bestNetRoeLabel: null, bestVolReductionPct: null,
+          bestEffectiveLeverage: null, bestUtilizationLabel: null, fastestPaybackDays: null, fastestPaybackLabel: null,
+        },
+        totalFiltered: 1,
+        totalPages: 1,
+        rows: [makeSampleCandidateRow()],
+        diagnostics: {
+          eligibleAssets: 1, returnReadyAssets: 1, commonReturnSamplesCrypto: 0, commonReturnSamplesEquity: 0,
+          evaluatedTopologies: 1, prunedByCorrelation: 0, prunedByVolReduction: 0, degradedReason: null,
+        },
+        storageAvailable: true,
+        storageError: null,
+      };
+    },
+    log: () => {},
+  });
+  t.after(() => {
+    feed2.close();
+    rmSync(dir2, { recursive: true, force: true });
+  });
+  await feed2.sampleOnce();
+
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 1);
+  clock2 = START + 500;
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 1, '未变化且未过期时复用缓存');
+
+  fundRev++;
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 2, 'CoinGecko 估值缓存修订号递增须立即失效重算');
+
+  cxAt = START + 400;
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 3, 'CrossEx 目录刷新须立即失效重算');
+
+  trRev++;
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 4, 'TokenRegime 批量 OI/成交额刷新须立即失效重算');
+
+  clock2 = START + 3_001; // 越过 fundExp = START + 3_000（早于 5s 视图 TTL）
+  feed2.multiLegView({ legCount: 4 });
+  assert.equal(extSolveCalls, 5, '越过基本面缓存真实过期时刻时须立即失效重算');
 });
 
 test('openFundingArb -> fundingArbModule -> HTTP 端到端真实求解：4/6/8 腿筛选、anchorSymbol、多所环路、单所减震不变量与只读令牌一致性', async (t) => {
@@ -927,12 +1062,17 @@ test('openFundingArb -> fundingArbModule -> HTTP 端到端真实求解：4/6/8 �
   assert.equal(missingAnchor.rows.length, 0);
   assert.ok(missingAnchor.diagnostics.degradedReason?.includes('DOESNOTEXIST'));
 
-  // 3) public 只读令牌读取真实求解结果与会话结果逐字段一致
-  const pubRes = await fetch(`${base}/api/funding-arb/multi-leg?window=24h&legCount=4`, {
+  // 3) public 只读令牌读取真实求解结果与会话结果逐字段一致（含新增 sort=capacityDesc、五维评分与 CrossEx 对标字段）
+  const pubRes = await fetch(`${base}/api/funding-arb/multi-leg?window=24h&legCount=4&sort=capacityDesc`, {
     headers: { authorization: `Bearer ${pubTok}` },
   });
   assert.equal(pubRes.status, 200);
   const pubBody = await pubRes.json() as FundingArbMultiLegView;
-  const sessBody = await getMultiLeg('window=24h&legCount=4');
+  const sessBody = await getMultiLeg('window=24h&legCount=4&sort=capacityDesc');
+  assert.equal(sessBody.query.sort, 'capacityDesc');
+  assert.ok(sessBody.rows.length > 0);
+  assert.equal(typeof sessBody.rows[0]!.score.capacity, 'number');
+  assert.equal(typeof sessBody.rows[0]!.quality.antiAdlScore, 'number');
+  assert.equal(typeof sessBody.rows[0]!.utilization.belowCrossEx, 'boolean');
   assert.deepEqual(pubBody, sessBody);
 });

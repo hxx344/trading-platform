@@ -374,6 +374,9 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       heldContracts: asset?.cachedFundingContracts,
       varDirectory: () => varDirectory?.allDetails() ?? null,
       readVarScreener,
+      crossExCatalog: () => refs.crossEx?.peekCatalog() ?? null,
+      warmCrossExCatalog: () => refs.crossEx ? refs.crossEx.catalog({ limit: 1 }) : Promise.resolve(null),
+      tokenRegimeMetrics: at => refs.tokenRegime?.peekMarketMetrics(at) ?? null,
       ...fundingArbOptions,
     }, {
       log,

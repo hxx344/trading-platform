@@ -4,6 +4,7 @@ import {
   createTokenRegimeFeed,
   type TokenRegimeFeedOptions,
   type TokenRegimeLoopContext,
+  type TokenRegimeMarketMetricsSnapshot,
 } from '../token-regime/feed.ts';
 import type { TokenRegimeViews } from '../token-regime/http.ts';
 
@@ -19,6 +20,7 @@ export interface TokenRegimeServiceHooks {
 
 export interface TokenRegimeManager {
   radarUsage(): { symbols: number; points: number; bytes: number };
+  peekMarketMetrics(at?: number): TokenRegimeMarketMetricsSnapshot;
   views: TokenRegimeViews;
   loop(context: TokenRegimeLoopContext): Promise<void>;
   shutdown(): void;
@@ -42,6 +44,7 @@ export function openTokenRegime(
 
   return {
     radarUsage: feed.radarUsage,
+    peekMarketMetrics: at => feed.peekMarketMetrics(at),
     views: {
       state: opts => feed.stateView(opts),
       overviewStatus: () => feed.overviewStatus(),

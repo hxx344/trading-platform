@@ -16,16 +16,20 @@ import {
   parseMultiLegSearchParams,
   validateMultiLegNumberParam,
   type FundingArbMultiLegView,
+  type MultiLegAdlRiskLevel,
+  type MultiLegAssetTier,
   type MultiLegCandidateRow,
   type MultiLegCompositeScore,
   type MultiLegCountFilter,
   type MultiLegNumericParamKey,
   type MultiLegPairBreakdown,
   type MultiLegPairRole,
+  type MultiLegQualityMetrics,
   type MultiLegQuery,
   type MultiLegSortKey,
   type MultiLegStabilityMetrics,
   type MultiLegTopologyFilter,
+  type MultiLegUtilizationMetrics,
   type MultiLegVenueRiskBreakdown,
   type MultiLegWearMetrics,
 } from '../../../src/funding-arb/multi-leg-types.ts';
@@ -303,6 +307,79 @@ export function fmtUsd(usd: number | null | undefined, signed = false, cents = f
   return `$${formatted}`;
 }
 
+/** 格式化大容量 FDV / OI / 成交额紧凑美元文案（如 `$1.85T`、`$350B`、`$82.5M`）。 */
+export function fmtCompactUsd(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined || !Number.isFinite(usd) || usd <= 0) return '—';
+  if (usd >= 1e12) return `$${(usd / 1e12).toFixed(2)}T`;
+  if (usd >= 1e9) return `$${(usd / 1e9).toFixed(usd >= 100e9 ? 0 : 1)}B`;
+  if (usd >= 1e6) return `$${(usd / 1e6).toFixed(usd >= 100e6 ? 0 : 1)}M`;
+  if (usd >= 1e3) return `$${(usd / 1e3).toFixed(0)}K`;
+  return `$${Math.round(usd)}`;
+}
+
+export function adlRiskLabel(level: MultiLegAdlRiskLevel | null | undefined): string {
+  switch (level) {
+    case 'low': return '低ADL';
+    case 'medium': return '中ADL';
+    case 'high': return '高ADL';
+    default: return '—';
+  }
+}
+
+export function adlRiskTone(level: MultiLegAdlRiskLevel | null | undefined): 'ok' | 'warn' | 'err' {
+  switch (level) {
+    case 'low': return 'ok';
+    case 'medium': return 'warn';
+    case 'high': return 'err';
+    default: return 'warn';
+  }
+}
+
+export function assetTierLabel(tier: MultiLegAssetTier | null | undefined): string {
+  switch (tier) {
+    case 'bluechip': return '蓝筹高容';
+    case 'large': return '主流大市值';
+    case 'mid': return '中市值';
+    case 'small': return '小市值长尾';
+    default: return '—';
+  }
+}
+
+export function formatCrossExComparison(
+  util: Pick<
+    MultiLegUtilizationMetrics,
+    'effectiveSingleSideLeverage' | 'crossExMode' | 'crossExEffectiveLeverage' | 'vsCrossExRatio' | 'belowCrossEx'
+  >,
+): { text: string; tone: 'ok' | 'warn' | 'muted' } {
+  if (!util.crossExMode || util.crossExMode === 'none' || util.crossExEffectiveLeverage === null) {
+    return { text: 'CrossEx 未覆盖双腿', tone: 'muted' };
+  }
+  if (util.belowCrossEx) {
+    return { text: `低于 CrossEx ${fmtLeverage(util.crossExEffectiveLeverage)}`, tone: 'warn' };
+  }
+  const ratioText = util.vsCrossExRatio !== null ? ` (${util.vsCrossExRatio.toFixed(2)}×)` : '';
+  return {
+    text: `vs CrossEx ${fmtLeverage(util.crossExEffectiveLeverage)}${ratioText}`,
+    tone: 'ok',
+  };
+}
+
+export function formatQualitySummary(quality: MultiLegQualityMetrics | null | undefined): string {
+  if (!quality) return '';
+  const parts: string[] = [];
+  if (quality.minFdvUsd !== null) {
+    parts.push(`短板FDV ${fmtCompactUsd(quality.minFdvUsd)}`);
+  } else {
+    parts.push(assetTierLabel(quality.assetTier));
+  }
+  const oi = quality.bottleneckOiUsd ?? quality.minAssetTotalOiUsd;
+  if (oi !== null) {
+    parts.push(`短板OI ${fmtCompactUsd(oi)}`);
+  }
+  parts.push(`抗ADL ${Math.round(quality.antiAdlScore)}`);
+  return parts.join(' · ');
+}
+
 export function fmtLeverage(lev: number | null | undefined): string {
   if (lev === null || lev === undefined || !Number.isFinite(lev) || lev <= 0) return '—';
   const digits = lev >= 10 ? 1 : 2;
@@ -395,7 +472,7 @@ export function formatWearStatusNote(wear: Pick<MultiLegWearMetrics, 'costComple
 }
 
 export interface MultiLegScorePillarItem {
-  key: 'utilization' | 'yield' | 'wear' | 'stability';
+  key: 'capacity' | 'utilization' | 'stability' | 'yield' | 'wear';
   label: string;
   weightPct: number;
   subScore: number;
@@ -406,11 +483,14 @@ export interface MultiLegScorePillarItem {
 
 export function buildMultiLegScorePillars(score: MultiLegCompositeScore): MultiLegScorePillarItem[] {
   const weights = score.weights ?? MULTI_LEG_SCORE_WEIGHTS;
+  const capWeight = typeof weights.capacity === 'number' ? weights.capacity : MULTI_LEG_SCORE_WEIGHTS.capacity;
+  const capScore = typeof score.capacity === 'number' ? score.capacity : 0;
   const defs = [
+    ['capacity', '大容量与抗ADL', capWeight, capScore],
     ['utilization', '资金利用率', weights.utilization, score.utilization],
+    ['stability', '低波与相关性', weights.stability, score.stability],
     ['yield', '保证金净收益', weights.yield, score.yield],
     ['wear', '低开平磨损', weights.wear, score.wear],
-    ['stability', '费差与相关稳定度', weights.stability, score.stability],
   ] as const;
 
   return defs.map(([key, label, weight, subScore]) => ({
@@ -425,23 +505,27 @@ export function buildMultiLegScorePillars(score: MultiLegCompositeScore): MultiL
 }
 
 /**
- * 生成四维综合评分可读拆解文案（含各维子分、权重与成本残缺限幅提示）。
+ * 生成五维综合评分可读拆解文案（含各维子分、权重、CrossEx 劣势封顶与成本残缺限幅提示）。
  */
 export function formatMultiLegScoreBreakdown(
   score: MultiLegCompositeScore,
   costComplete: boolean,
+  belowCrossEx = false,
 ): string {
   const pillars = buildMultiLegScorePillars(score);
   const parts = pillars.map(p => `${p.label}(${p.weightPct}%) ${fmtScore(p.subScore)}`);
   const base = `综合 ${fmtScore(score.total)} = ${parts.join(' + ')}`;
-  return costComplete ? base : `${base}（磨损缺项已折价限幅）`;
+  if (!costComplete) return `${base}（磨损缺项已折价限幅）`;
+  if (belowCrossEx) return `${base}（低于 CrossEx 利用率已封顶后置）`;
+  return base;
 }
 
 /**
- * 生成列表行单行紧凑子分摘要，如 `用 86 · 益 82 · 磨 74 · 稳 79`。
+ * 生成列表行单行紧凑子分摘要，如 `容 94 · 用 86 · 稳 84 · 益 68 · 磨 72`。
  */
 export function formatCompactSubScores(score: MultiLegCompositeScore): string {
-  return `用 ${Math.round(score.utilization)} · 益 ${Math.round(score.yield)} · 磨 ${Math.round(score.wear)} · 稳 ${Math.round(score.stability)}`;
+  const cap = typeof score.capacity === 'number' ? Math.round(score.capacity) : 0;
+  return `容 ${cap} · 用 ${Math.round(score.utilization)} · 稳 ${Math.round(score.stability)} · 益 ${Math.round(score.yield)} · 磨 ${Math.round(score.wear)}`;
 }
 
 /**
@@ -453,7 +537,10 @@ export function formatMultiLegCandidateSummary(row: MultiLegCandidateRow): strin
   const wear = row.wear.costComplete
     ? `磨损 ${fmtBps(row.wear.totalWearBps, false)} / 回本 ${fmtDays(row.wear.paybackDays)}`
     : `磨损未齐（${formatWearStatusNote(row.wear)}）`;
-  return `${badge} [${row.symbols.join(' + ')}] · 单边有效杠杆 ${fmtLeverage(row.utilization.effectiveSingleSideLeverage)} · 最差减震 ${fmtPctDirect(row.utilization.worstVenueVolReductionPct, false, 1)} · ${roe} · ${wear}`;
+  const cx = row.utilization.crossExEffectiveLeverage !== null
+    ? `（CrossEx ${fmtLeverage(row.utilization.crossExEffectiveLeverage)}）`
+    : '';
+  return `${badge} [${row.symbols.join(' + ')}] · 单边有效杠杆 ${fmtLeverage(row.utilization.effectiveSingleSideLeverage)}${cx} · 最差减震 ${fmtPctDirect(row.utilization.worstVenueVolReductionPct, false, 1)} · ${roe} · ${wear}`;
 }
 
 // ============ 各对腿一键跳转 #/native-spread/... 链接生成（严格复用 fundingArbNativeHref） ============

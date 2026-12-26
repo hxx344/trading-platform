@@ -41,6 +41,8 @@ import { solveMultiLegFundingArb } from './multi-leg-solver.ts';
 import {
   normalizeMultiLegQuery,
   type FundingArbMultiLegView,
+  type MultiLegAssetMetricsHint,
+  type MultiLegCrossExCatalogItem,
   type MultiLegQuery,
   type MultiLegSolverFn,
 } from './multi-leg-types.ts';
@@ -110,6 +112,16 @@ export const FUNDING_ARB_WATCH_ALERT_MS = 5_000;
 export const FUNDING_ARB_ALERT_FAILURE_LOG_MS = 10 * 60_000;
 /** 每次读取最多为当页前几行登记流动性指标。 */
 const LIQUIDITY_PAGE_ROWS = 15;
+/** CrossEx 内存合约目录快照的最大信任寿命（30 分钟，遵循 L208 真实源时间判龄）。 */
+const CROSSEX_CATALOG_STALE_MS = 30 * 60_000;
+/** 后台采样预热 CrossEx 合约目录的最短间隔（10 分钟，绝不在 GET 路由或只读令牌热路径触发）。 */
+const CROSSEX_CATALOG_WARM_GAP_MS = 10 * 60_000;
+
+export interface FundingArbExternalMarketMetricsSnapshot {
+  readonly revision: number;
+  readonly validUntil: number;
+  readonly byBase: ReadonlyMap<string, MultiLegAssetMetricsHint>;
+}
 
 export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader {
   running(): boolean;
@@ -131,6 +143,10 @@ export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader 
     expected?: string,
     listedAt?: number | null,
   ) => Promise<{ time: number; rate: number }[]>;
+  /** 可选：零网络同步读取内存中的 CoinGecko 估值缓存（市值 / FDV）。 */
+  peekFundamentals?: (base: string) => { marketCapUsd: number | null; fdvUsd: number | null; updatedAt: number | null } | null;
+  fundamentalsExpiresAt?: (base: string) => number | null;
+  fundamentalsRevision?: () => number;
 }
 
 export interface FundingArbFeedOptions {
@@ -155,6 +171,12 @@ export interface FundingArbFeedOptions {
   alertOutboxAvailable?: boolean;
   alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[], renderPending?: RenderPendingAlerts) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
+  /** 可选：零网络读取 CrossEx 内存合约目录快照（供多腿求解器做同口径资金利用率对比）。 */
+  crossExCatalog?: () => { readonly at: number; readonly items: readonly MultiLegCrossExCatalogItem[] } | null | undefined;
+  /** 可选：后台低频预热 CrossEx 合约目录（仅在 sampleOnce 非阻塞触发，绝不在 GET 路由触发）。 */
+  warmCrossExCatalog?: () => Promise<unknown>;
+  /** 可选：零网络读取 TokenRegime 内存批量 OI / 24h 成交额 / CoinGecko 估值快照。 */
+  tokenRegimeMetrics?: (at?: number) => FundingArbExternalMarketMetricsSnapshot | null | undefined;
   /** 可选自定义多腿求解函数（默认使用 solveMultiLegFundingArb；支持确定性缓存/降级集成测试注入）。 */
   multiLegSolver?: MultiLegSolverFn;
 }
@@ -307,6 +329,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
   let lastTestAlertAt = 0;
+  let lastCrossExWarmAt = 0;
   let wakeWaiter: (() => void) | null = null;
   let wakePending = false;
   const wakeLoop = () => {
@@ -693,6 +716,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     if (!perp?.running() && enableFallback) {
       fallbackCollector.touch();
     }
+    if (enableFallback && options.warmCrossExCatalog) {
+      const tsWarm = now();
+      const curCx = options.crossExCatalog?.() ?? null;
+      const cxFresh = curCx !== null && curCx.at <= tsWarm + 5_000 && tsWarm - curCx.at < CROSSEX_CATALOG_WARM_GAP_MS;
+      if (!cxFresh && tsWarm - lastCrossExWarmAt >= CROSSEX_CATALOG_WARM_GAP_MS) {
+        lastCrossExWarmAt = tsWarm;
+        void options.warmCrossExCatalog().catch(() => {});
+      }
+    }
     const varDir = options.varDirectory?.() ?? null;
     let varScreenerFallback: VarScreenerView | null = null;
     if (!varDir && options.readVarScreener) {
@@ -964,10 +996,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const perp = options.perpetual?.();
     const perpRunning = Boolean(perp?.running());
     const rawSnapshot = readOnlyMultiLegSnapshot();
-    const canCache = !perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function';
+    const canCache = (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function')
+      && (!perp?.peekFundamentals || typeof perp.fundamentalsRevision === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
+    const fundRev = perpRunning ? (perp?.fundamentalsRevision?.() ?? 0) : 0;
+    const liqRev = liquidity.revision();
+    const rawCx = options.crossExCatalog?.() ?? null;
+    const freshCx = rawCx && rawCx.at <= ts + 5_000 && ts - rawCx.at <= CROSSEX_CATALOG_STALE_MS ? rawCx : null;
+    const cxAtKey = freshCx ? freshCx.at : 0;
+    const trSnap = options.tokenRegimeMetrics?.(ts) ?? null;
+    const trRev = trSnap ? trSnap.revision : 0;
     const queryKey = `${query.legCount}|${query.topology}|${query.category}|${query.venue}|${query.anchorSymbol}|${query.window}|${query.capitalUsd}|${query.maxLeverage}|${query.safetySigma}|${query.bufferPct}|${query.minVolReductionPct}|${query.holdingHours}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.slippageBps}|${query.minLegUsd}|${query.sort}|${query.page}|${query.pageSize}`;
-    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     if (canCache) {
       const hit = cachedMultiLegViews.get(cacheKey);
       if (hit && hit.snapshot === rawSnapshot && ts >= hit.evalTs && ts <= hit.validUntil) {
@@ -980,6 +1020,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const snapshot = reageSnapshot(rawSnapshot, ts);
     const SAMPLED_STALE_MS = 30 * 60_000;
     let sampledValidUntil = Infinity;
+    let fundamentalsValidUntil = Infinity;
     const boundSampled = (latestAt: number) => {
       if (!Number.isFinite(latestAt) || latestAt <= 0) return;
       let edge: number | null = null;
@@ -1014,6 +1055,59 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       return stability;
     };
 
+    const lookupAssetMetrics = (
+      _assetKey: string,
+      symbol: string,
+      category: 'crypto' | 'equity',
+    ): MultiLegAssetMetricsHint | null => {
+      if (category !== 'crypto') return null;
+      const base = symbol.toUpperCase();
+      const cg = perpRunning ? (perp?.peekFundamentals?.(base) ?? null) : null;
+      if (cg) {
+        const exp = perp?.fundamentalsExpiresAt?.(base) ?? null;
+        if (exp !== null && Number.isFinite(exp) && exp >= ts && exp < fundamentalsValidUntil) {
+          fundamentalsValidUntil = exp;
+        }
+      }
+      const tr = trSnap?.byBase.get(base) ?? null;
+      const fdvUsd = cg?.fdvUsd ?? tr?.fdvUsd ?? null;
+      const marketCapUsd = cg?.marketCapUsd ?? tr?.marketCapUsd ?? null;
+      const totalOiUsd = tr?.totalOiUsd ?? null;
+      const totalVolume24hUsd = tr?.totalVolume24hUsd ?? null;
+      const venueOiUsd = tr?.venueOiUsd ?? null;
+      const venueVolume24hUsd = tr?.venueVolume24hUsd ?? null;
+      if (
+        fdvUsd === null
+        && marketCapUsd === null
+        && totalOiUsd === null
+        && totalVolume24hUsd === null
+        && !venueOiUsd
+        && !venueVolume24hUsd
+      ) {
+        return null;
+      }
+      return { fdvUsd, marketCapUsd, totalOiUsd, totalVolume24hUsd, venueOiUsd, venueVolume24hUsd };
+    };
+
+    const lookupLegLiquidity = (leg: FundingArbVenueLeg) => {
+      const cached = liquidity.leg(leg);
+      let openInterestUsd = cached.openInterestUsd;
+      let volume24hUsd = cached.volume24hUsd;
+      if ((openInterestUsd === null || volume24hUsd === null) && trSnap && parseAssetKey(leg.assetKey)?.category === 'crypto') {
+        const base = (leg.monitorBase || parseAssetKey(leg.assetKey)?.symbol || '').toUpperCase();
+        const tr = base ? (trSnap.byBase.get(base) ?? null) : null;
+        if (tr) {
+          if (openInterestUsd === null && tr.venueOiUsd && Number.isFinite(tr.venueOiUsd[leg.venue])) {
+            openInterestUsd = tr.venueOiUsd[leg.venue]!;
+          }
+          if (volume24hUsd === null && tr.venueVolume24hUsd && Number.isFinite(tr.venueVolume24hUsd[leg.venue])) {
+            volume24hUsd = tr.venueVolume24hUsd[leg.venue]!;
+          }
+        }
+      }
+      return { openInterestUsd, volume24hUsd };
+    };
+
     const solver = options.multiLegSolver ?? solveMultiLegFundingArb;
     const solved = solver(snapshot, query, {
       now: ts,
@@ -1021,6 +1115,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       getLegSeries,
       lookupSettled: history.lookup(ts),
       lookupStability,
+      lookupAssetMetrics,
+      lookupLegLiquidity,
+      crossExCatalog: freshCx,
       historyMeta: store.meta(),
       storageAvailable: store.isAvailable(),
       storageError: store.storageError(),
@@ -1028,11 +1125,24 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const built = markImmutableView<FundingArbMultiLegView>(solved);
     if (canCache) {
       const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
+      let cxValidUntil = Infinity;
+      if (freshCx) {
+        cxValidUntil = Math.max(ts, freshCx.at + CROSSEX_CATALOG_STALE_MS);
+      } else if (rawCx && rawCx.at > ts + 5_000) {
+        cxValidUntil = Math.max(ts, rawCx.at - 5_001);
+      }
+      const trValidUntil = trSnap && Number.isFinite(trSnap.validUntil) && trSnap.validUntil >= ts
+        ? trSnap.validUntil
+        : Infinity;
       const validUntil = Math.min(
         ts + FUNDING_ARB_MULTI_LEG_CACHE_TTL_MS,
         snapshotExpiryAt(rawSnapshot, ts, query.holdingHours),
         sampledValidUntil,
         history.earliestExpiryAt(ts),
+        liquidity.earliestExpiryAt(ts),
+        fundamentalsValidUntil,
+        cxValidUntil,
+        trValidUntil,
         nextBucket,
       );
       if (cachedMultiLegViews.size >= MAX_MULTI_LEG_CACHE_ENTRIES) {

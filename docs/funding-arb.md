@@ -1,5 +1,22 @@
 # 跨所资金费套利监控（fundingArb）
 
+## 多腿求解 CrossEx 资金利用率对标、抗剪枝与大容量低 ADL 五维优先排序（2026-12-26，R2，回滚版本 v0.390.5）
+
+针对原生多腿组合中部分高波动脉冲妖币（如 `EDEN + INIT`、`INIT + JELLYJELLY + EDEN`）虽然毛费差极高，但单边有效杠杆远低于 CrossEx 同口径基准（如 `1.52× < 4.30×`）且存在高 ADL、低 FDV、高费率波动风险却排在榜首的问题，将多腿求解器升级为**同口径对比 CrossEx 资金利用率、劣势组合封顶后置、双通道高容量抗剪枝留边与五维综合评分优先排序**。
+
+- **用户可见行为**：
+  1. **CrossEx 同口径资金利用率对比与劣势后置**：列表「资金利用率」列新增与 CrossEx 同杠杆上限/保证金缓冲/安全距离参数下的单边有效杠杆直接对比（`vs CrossEx X.XX× (比值×)` / `低于 CrossEx X.XX×` / `CrossEx 未覆盖双腿`）；经 L210 防抖滞回判定单边有效杠杆低于 CrossEx 基准（`belowCrossEx = true`，要求覆盖率 `>= 50%` 且 `effSingleLev + 0.05 < crossExLev * 0.98`）时，显著标记「`低于CrossEx`」徽章，综合评分封顶 `54.9`，并在默认「综合评分（`scoreDesc`）」「大容量 / 低 ADL / 高 FDV（`capacityDesc`）」与「资金利用率（对比 CrossEx，`utilizationDesc`）」排序下严格排在非劣势组合之后（`costComplete = false` 磨损缺项组合仍封顶 `49.9` 排在最末）。
+  2. **五维综合评分与大容量低 ADL 优先**：综合评分支柱升级为透明五维（权重合计 `1.0`）——**大容量与抗 ADL（`25%`）+ 资金利用率（`25%`）+ 低波与相关性（`22%`）+ 保证金净收益（`16%`）+ 低开平磨损（`12%`）**（列表紧凑摘要为 `容 · 用 · 稳 · 益 · 磨`，展开详情展示 5 卡片拆解）；排序下拉新增 `capacityDesc`（`大容量 / 低 ADL / 高 FDV`）；列表与展开详情展示 `低ADL / 中ADL / 高ADL` 徽章、短板 FDV / 短板 OI / 抗 ADL 分、费差标准差 `费差σ` 及逐对 FDV / 腿 OI / 单对 `σ` / CrossEx 基准。
+- **求解与跨模块零网络快照口径**：
+  1. **抗剪枝双通道留边与对数阻尼效用**：上游有向边效用对高毛费差采用 `log1p` 对数阻尼，叠加标的容量先验与单边极端费率（`|ann| > 80%`）拥挤惩罚；场所对边池（`byVenuePair`）、单所出边池（`outgoingByVenue`）与拓扑候选束（`selectBeamEdges`）均设立独立高容量保底槽位（+ 锚定保底槽位），防止 10+ 个脉冲妖币在未填锚定标的时把 `BTC`、`ETH` 等稳健蓝筹挤出拓扑生成池。
+  2. **CrossEx 基准与抗 ADL / 估值诚实降级**：对齐 `src/crossex/pair-pricing.ts` 全仓互抵与逐仓（如 `hl-xyz` `supportCross = false`）保证金口径及 `0.1%` 预留率；无固定供应上限币种（如 `ETH`）在 `fdvUsd` 为空时自动回退采用真实流通市值 `marketCapUsd`，外部估值或单腿 OI 缺失时诚实输出 `null`（绝不伪造美元数值），真实低 FDV（`< $500M`）强制归入 `small` 层级防止老小币冒充大市值；抗 ADL 分（`0~100`）综合惩罚单腿极端费率拥挤度、高日波动、建议名义占单腿 OI 比与宽盘口点差。
+  3. **纯内存零网络聚合与 L208 缓存失效**：`buildMultiLegView` 纯同步读取 `perpetual.peekFundamentals`（CoinGecko 内存估值）、`tokenRegime.peekMarketMetrics`（全网及单所 OI / 24h 成交额）与 `crossex.peekCatalog`（内存合约目录，未就绪或超龄回退静态保守规则；仅由后台 `sampleOnce` 在开启外部回退时以 `>= 10min` 间隔非阻塞预热）。`GET /api/funding-arb/multi-leg`（含已登录会话与 `public` 只读令牌）严格保持 **0 外部网络请求**，并将基本面/流动性/CrossEx/TokenRegime 内存修订号与真实源过期时刻纳入缓存键与 `validUntil`。
+- **影响文件与回滚版本**：
+  - 跨模块只读快照：`src/vendor/perpetual-fundamentals.{mjs,d.mts}`、`src/service/remote-monitor.ts`、`src/monitor/perpetual.ts`、`src/crossex/service.ts`、`src/token-regime/feed.ts`、`src/service/token-regime.ts`、`src/service/domain-assembly.ts`；
+  - 多腿求解与只读令牌：`src/funding-arb/{multi-leg-types,multi-leg-solver,feed}.ts`、`src/read-token.ts`；
+  - 前端与测试：`web/src/funding-arb/{funding-arb-multi-leg-form.ts,FundingArbMultiLeg.tsx,funding-arb.css}`、`test/funding-arb-multi-leg-{solver,http}.test.ts`、`web/test/funding-arb-multi-leg-form.test.mjs`、`web/browser/funding-arb-multi-leg.test.mjs`。
+  - **回滚版本**：**`v0.390.5`**（`99925bc4`），零 SQLite schema 变更与配置迁移。
+
 ## 原生跨所 4/6/8 腿资金费率套利求解器（2026-12-26，R2，回滚版本 v0.389.1）
 
 针对部分高息或权益类标的在 CrossEx 杠杆受限的场景，在 `#/funding-arb` 内新增纯只读 **「多腿求解」** 工作区与 `GET /api/funding-arb/multi-leg` 接口，跨全市场原生永续场所求解 **4 腿、6 腿或 8 腿**（2~4 个同命名空间对冲标的对、跨 2~4 家原生永续场所）组合，通过**在每一个参与交易所内部同时持有多空相关标的**抑制单所保证金波动、提升原生跨所资金利用率，并按 **资金利用率、收益、开平仓价差手续费磨损、稳定性** 四大支柱综合评分排序。

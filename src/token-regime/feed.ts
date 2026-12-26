@@ -114,10 +114,27 @@ export interface TokenRegimeOverviewStatus {
   kpis: { watchedCount: number };
 }
 
+export interface TokenRegimeBulkAssetMetric {
+  symbol: string;
+  totalOiUsd: number | null;
+  totalVolume24hUsd: number | null;
+  venueOiUsd: Readonly<Record<string, number>>;
+  venueVolume24hUsd: Readonly<Record<string, number>>;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+}
+
+export interface TokenRegimeMarketMetricsSnapshot {
+  revision: number;
+  validUntil: number;
+  byBase: ReadonlyMap<string, TokenRegimeBulkAssetMetric>;
+}
+
 export interface TokenRegimeFeed {
   stateView(options?: { touch?: boolean }): TokenRegimeStateView;
   radarUsage(): { symbols: number; points: number; bytes: number };
   overviewStatus(): TokenRegimeOverviewStatus;
+  peekMarketMetrics(at?: number): TokenRegimeMarketMetricsSnapshot;
   detailView(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   refreshNow(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
@@ -337,6 +354,14 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   const ringBySymbol = new Map<string, RadarHistory>();
   // 最新公开批量 REST 衍生品快照（按 base 索引）
   let bulkRowsByBase = new Map<string, BulkMarketVenueRow[]>();
+  let marketMetricsRevision = 0;
+  let cachedMarketMetrics: {
+    revision: number;
+    writeEpoch: number;
+    evalAt: number;
+    validUntil: number;
+    snapshot: TokenRegimeMarketMetricsSnapshot;
+  } | null = null;
   let perpSourceMode: 'monitor_perpetual' | 'public_rest_fallback' = 'public_rest_fallback';
   let radarRows: RadarRowView[] = [];
   let sourceHealth: SourceHealthItem[] = [];
@@ -1268,6 +1293,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       nextBulk.set(r.base, arr);
     }
     bulkRowsByBase = nextBulk;
+    marketMetricsRevision++;
 
     const liveCount = (options.perpetualQuotes?.() ?? []).filter(q =>
       q.comparable !== false && q.delisting !== true && isFreshPerpTime(q.receivedAt, now())).length;
@@ -1457,6 +1483,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
             tvlFdvRatio,
             source: valRes.fdvUsd === null && fdvUsd !== null ? `${valRes.source} · FDV 来自总供应量 × 价格` : valRes.source,
           });
+          marketMetricsRevision++;
         }
         rt.lastValuationAt = valuationRequestedAt;
       }
@@ -1598,6 +1625,124 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         samplingEnabled: store.samplingEnabled(),
         kpis: { watchedCount: store.listWatchedTokens().length },
       };
+    },
+
+    peekMarketMetrics(at = now()): TokenRegimeMarketMetricsSnapshot {
+      if (
+        cachedMarketMetrics
+        && cachedMarketMetrics.revision === marketMetricsRevision
+        && cachedMarketMetrics.writeEpoch === writeEpoch
+        && at >= cachedMarketMetrics.evalAt
+        && at <= cachedMarketMetrics.validUntil
+      ) {
+        return cachedMarketMetrics.snapshot;
+      }
+      const PERP_FRESH_WINDOW_MS = 5 * 60_000;
+      const FUTURE_SKEW_MS = 5_000;
+      let validUntil = at + 15_000;
+      const mutable = new Map<string, {
+        symbol: string;
+        oiSum: number;
+        hasOi: boolean;
+        volSum: number;
+        hasVol: boolean;
+        venueOiUsd: Record<string, number>;
+        venueVolume24hUsd: Record<string, number>;
+        fdvUsd: number | null;
+        marketCapUsd: number | null;
+      }>();
+
+      const ensureEntry = (sym: string) => {
+        let entry = mutable.get(sym);
+        if (!entry) {
+          entry = {
+            symbol: sym,
+            oiSum: 0,
+            hasOi: false,
+            volSum: 0,
+            hasVol: false,
+            venueOiUsd: {},
+            venueVolume24hUsd: {},
+            fdvUsd: null,
+            marketCapUsd: null,
+          };
+          mutable.set(sym, entry);
+        }
+        return entry;
+      };
+
+      for (const [base, rows] of bulkRowsByBase) {
+        const clean = normalizeSymbol(base);
+        if (!clean) continue;
+        for (const r of rows) {
+          if (!isFreshPerpTime(r.updatedAt, at)) continue;
+          const edge = r.updatedAt + PERP_FRESH_WINDOW_MS;
+          if (edge >= at && edge < validUntil) validUntil = edge;
+          const entry = ensureEntry(clean);
+          const ex = r.exchange.toLowerCase();
+          if (r.oiUsd !== null && Number.isFinite(r.oiUsd) && r.oiUsd >= 0) {
+            if (!(ex in entry.venueOiUsd) || r.oiUsd > entry.venueOiUsd[ex]!) {
+              const prev = entry.venueOiUsd[ex] ?? 0;
+              entry.venueOiUsd[ex] = r.oiUsd;
+              entry.oiSum += r.oiUsd - prev;
+              entry.hasOi = true;
+            }
+          }
+          if (r.volume24hUsd !== null && Number.isFinite(r.volume24hUsd) && r.volume24hUsd >= 0) {
+            if (!(ex in entry.venueVolume24hUsd) || r.volume24hUsd > entry.venueVolume24hUsd[ex]!) {
+              const prev = entry.venueVolume24hUsd[ex] ?? 0;
+              entry.venueVolume24hUsd[ex] = r.volume24hUsd;
+              entry.volSum += r.volume24hUsd - prev;
+              entry.hasVol = true;
+            }
+          }
+        }
+      }
+
+      if (!store.status().degraded) {
+        for (const token of store.listWatchedTokens()) {
+          const clean = normalizeSymbol(token.symbol);
+          if (!clean) continue;
+          const val = store.getLatestValuationSample(token.id);
+          if (!val) continue;
+          if (val.sampledAt > at + FUTURE_SKEW_MS || at - val.sampledAt > VALUATION_FRESH_MS) continue;
+          const edge = val.sampledAt + VALUATION_FRESH_MS;
+          if (edge >= at && edge < validUntil) validUntil = edge;
+          const hasFdv = val.fdvUsd !== null && Number.isFinite(val.fdvUsd) && val.fdvUsd > 0;
+          const hasMcap = val.mcapUsd !== null && Number.isFinite(val.mcapUsd) && val.mcapUsd > 0;
+          if (!hasFdv && !hasMcap) continue;
+          const entry = ensureEntry(clean);
+          if (hasFdv) entry.fdvUsd = val.fdvUsd;
+          if (hasMcap) entry.marketCapUsd = val.mcapUsd;
+        }
+      }
+
+      const byBase = new Map<string, TokenRegimeBulkAssetMetric>();
+      for (const [sym, e] of mutable) {
+        byBase.set(sym, {
+          symbol: sym,
+          totalOiUsd: e.hasOi ? e.oiSum : null,
+          totalVolume24hUsd: e.hasVol ? e.volSum : null,
+          venueOiUsd: e.venueOiUsd,
+          venueVolume24hUsd: e.venueVolume24hUsd,
+          fdvUsd: e.fdvUsd,
+          marketCapUsd: e.marketCapUsd,
+        });
+      }
+      const rev = marketMetricsRevision * 1024 + (writeEpoch & 1023);
+      const snapshot: TokenRegimeMarketMetricsSnapshot = {
+        revision: rev,
+        validUntil,
+        byBase,
+      };
+      cachedMarketMetrics = {
+        revision: marketMetricsRevision,
+        writeEpoch,
+        evalAt: at,
+        validUntil,
+        snapshot,
+      };
+      return snapshot;
     },
 
     detailView(id, range, interval, opts) {

@@ -39,11 +39,28 @@ function buildFixtureCandidates(query) {
     costComplete: true,
     score: {
       total: 86.4,
+      capacity: 94,
       utilization: 90,
       yield: 85,
       wear: 82,
       stability: 87,
       weights: MULTI_LEG_SCORE_WEIGHTS,
+    },
+    quality: {
+      assetTier: 'bluechip',
+      isBlueChip: true,
+      minFdvUsd: 350_000_000_000,
+      weightedFdvUsd: 805_000_000_000,
+      fdvComplete: true,
+      bottleneckOiUsd: 2_800_000_000,
+      minAssetTotalOiUsd: 11_000_000_000,
+      bottleneckVolume24hUsd: 6_200_000_000,
+      liquidityComplete: true,
+      maxNotionalToOiPct: 0.001,
+      maxLegSpreadBps: 1.4,
+      maxAbsLegAnn: 0.17,
+      antiAdlScore: 93,
+      adlRiskLevel: 'low',
     },
     utilization: {
       capitalBudgetUsd: query.capitalUsd,
@@ -59,6 +76,12 @@ function buildFixtureCandidates(query) {
       avgVenueVolReductionPct: 64.1,
       minVenueSafetySigma: 3.4,
       maxVenueStress3SigmaPct: 48.2,
+      crossExMode: 'full',
+      crossExCoveragePct: 100,
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 1.28,
+      belowCrossEx: false,
+      crossExSource: 'live_catalog',
     },
     yield: {
       basisUsed: query.paybackBasis === 'current' ? 'current' : 'settled',
@@ -96,6 +119,9 @@ function buildFixtureCandidates(query) {
       spanHours: 72,
       meanNetAnn: 0.18,
       stdNetAnn: 0.032,
+      iqrNetAnn: 0.04,
+      p10NetAnn: 0.14,
+      maxPairStdAnn: 0.032,
       sharpeRatio: 5.62,
       sameDirPct: 98,
       flips: 0,
@@ -185,6 +211,9 @@ function buildFixtureCandidates(query) {
         openSpreadBps: 1.2, closeSpreadBps: -1.4,
         longSpreadBps: 0.6, shortSpreadBps: 0.5, longFeeBps: 1.5, shortFeeBps: 2.0,
         wearBps: 3.8, wearUsd: 9.5 * capScale, costComplete: true, missingCostNote: null, dailyVol: 0.031,
+        fdvUsd: 1_850_000_000_000, marketCapUsd: 1_800_000_000_000, totalOiUsd: 24_000_000_000,
+        minLegOiUsd: 3_600_000_000, minLegVolume24hUsd: 8_200_000_000, pairStdAnn: 0.028,
+        crossExAvailable: true, crossExEffectiveLeverage: 4.3, crossExSupportCross: true,
       },
       {
         assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto',
@@ -200,6 +229,9 @@ function buildFixtureCandidates(query) {
         openSpreadBps: 0.8, closeSpreadBps: -1.1,
         longSpreadBps: 0.5, shortSpreadBps: 0.7, longFeeBps: 2.0, shortFeeBps: 1.5,
         wearBps: 4.2, wearUsd: 8.5 * capScale, costComplete: true, missingCostNote: null, dailyVol: 0.038,
+        fdvUsd: 350_000_000_000, marketCapUsd: 350_000_000_000, totalOiUsd: 11_000_000_000,
+        minLegOiUsd: 2_800_000_000, minLegVolume24hUsd: 6_200_000_000, pairStdAnn: 0.032,
+        crossExAvailable: true, crossExEffectiveLeverage: 4.3, crossExSupportCross: true,
       },
     ],
     notes: ['双所内部 BTC/ETH 高相关性对冲，单所日波动减震 >62%'],
@@ -207,16 +239,36 @@ function buildFixtureCandidates(query) {
 
   const row6Cycle = {
     ...row4Dual,
-    id: 'ml-6-cycle-btc-eth-sol',
+    id: 'ml-6-cycle-init-jelly-eden',
     legCount: 6,
     pairCount: 3,
     venueCount: 3,
     topology: 'multi_venue',
     topologyLabel: '6腿·3所环路',
     venues: ['hyperliquid', 'binance', 'lighter'],
-    symbols: ['BTC', 'ETH', 'SOL'],
-    hasAnchor: ['BTC', 'ETH', 'SOL'].some(s => query.anchorSymbol.includes(s)),
-    score: { total: 81.2, utilization: 84, yield: 83, wear: 76, stability: 80, weights: MULTI_LEG_SCORE_WEIGHTS },
+    symbols: ['INIT', 'JELLYJELLY', 'EDEN'],
+    hasAnchor: ['INIT', 'JELLYJELLY', 'EDEN'].some(s => query.anchorSymbol.includes(s)),
+    score: { total: 52.4, capacity: 18, utilization: 33, yield: 96, wear: 73, stability: 44, weights: MULTI_LEG_SCORE_WEIGHTS },
+    quality: {
+      ...row4Dual.quality,
+      assetTier: 'small',
+      isBlueChip: false,
+      minFdvUsd: 85_000_000,
+      weightedFdvUsd: 110_000_000,
+      bottleneckOiUsd: 1_900_000,
+      minAssetTotalOiUsd: 5_200_000,
+      maxAbsLegAnn: 6.4,
+      antiAdlScore: 28,
+      adlRiskLevel: 'high',
+    },
+    utilization: {
+      ...row4Dual.utilization,
+      effectiveSingleSideLeverage: 1.52,
+      effectiveGrossLeverage: 3.04,
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 0.35,
+      belowCrossEx: true,
+    },
     venueBreakdown: [
       ...row4Dual.venueBreakdown,
       {
@@ -265,7 +317,7 @@ function buildFixtureCandidates(query) {
     symbols: ['BTC', 'ETH', 'SOL', 'CAP'],
     hasAnchor: ['BTC', 'ETH', 'SOL', 'CAP'].some(s => query.anchorSymbol.includes(s)),
     costComplete: false,
-    score: { total: 58.5, utilization: 78, yield: 72, wear: 25, stability: 70, weights: MULTI_LEG_SCORE_WEIGHTS },
+    score: { total: 48.5, capacity: 64, utilization: 78, yield: 72, wear: 25, stability: 70, weights: MULTI_LEG_SCORE_WEIGHTS },
     yield: {
       ...row4Dual.yield,
       netRoeAnn: null,
@@ -312,6 +364,14 @@ function buildFixtureCandidates(query) {
     venues: ['variational', 'rh-lighter'],
     symbols: ['KORU', 'AAPL'],
     hasAnchor: query.anchorSymbol.includes('KORU') || query.anchorSymbol.includes('AAPL'),
+    utilization: {
+      ...row4Dual.utilization,
+      crossExMode: 'none',
+      crossExCoveragePct: 0,
+      crossExEffectiveLeverage: null,
+      vsCrossExRatio: null,
+      belowCrossEx: false,
+    },
     venueBreakdown: [
       {
         ...row4Dual.venueBreakdown[0],
@@ -563,18 +623,24 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await incompleteRow.waitFor();
     assert.match(await incompleteRow.innerText(), /磨损数据未齐[\s\S]*Kraken PF_XBTUSD 缺少公开 Taker 费率/);
 
-    // 展开首行「4腿·双所对冲」，核验单所保证金压力表 + 逐对拆解原生跨所跳转链接 + 零内联 style=
-    const firstRow = table.locator('tbody tr', { hasText: 'BTC + ETH' }).first();
+    // 展开首行「4腿·双所对冲（BTC + ETH）」，核验五维评分拆解、CrossEx 利用率对比、低 ADL/高 FDV 标签、单所保证金压力表 + 逐对拆解原生跨所跳转链接 + 零内联 style=
+    const firstRow = table.locator('tbody tr').first();
+    assert.match(await firstRow.innerText(), /低ADL[\s\S]*BTC \+ ETH[\s\S]*短板FDV \$350B[\s\S]*容 94 · 用 90 · 稳 87 · 益 85 · 磨 82[\s\S]*vs CrossEx 4\.30× \(1\.28×\)/);
+    // 核验低于 CrossEx 资金利用率的高息小币组合显式标记「低于CrossEx」「高ADL」并排在 BTC + ETH 之后
+    const belowCxRow = table.locator('tbody tr', { hasText: 'INIT + JELLYJELLY + EDEN' });
+    assert.match(await belowCxRow.innerText(), /高ADL[\s\S]*INIT \+ JELLYJELLY \+ EDEN[\s\S]*低于CrossEx[\s\S]*单边 1\.52×[\s\S]*低于 CrossEx 4\.30×/);
+
     await firstRow.getByRole('button', { name: '保证金与拆解' }).click();
     const detailBox = region.getByRole('region', { name: /ml-4-dual-btc-eth 单所保证金护盾与逐腿拆解/ });
     await detailBox.waitFor();
+    assert.match(await detailBox.innerText(), /五维综合评分拆解（86\.4 \/ 100）[\s\S]*大容量与抗ADL（权重 25%）[\s\S]*CrossEx 同口径基准 4\.30×/);
 
     const venueTable = detailBox.getByRole('table', { name: '单所保证金压力与配资建议表' });
     assert.match(await venueTable.innerText(), /Hyperliquid[\s\S]*多[\s\S]*BTC[\s\S]*空[\s\S]*ETH[\s\S]*减震 62\.4%/);
     assert.match(await venueTable.innerText(), /Binance[\s\S]*多[\s\S]*ETH[\s\S]*空[\s\S]*BTC[\s\S]*减震 65\.8%/);
 
     const pairTable = detailBox.getByRole('table', { name: '逐标的跨所对拆解表' });
-    assert.match(await pairTable.innerText(), /双向收息[\s\S]*保证金护盾/);
+    assert.match(await pairTable.innerText(), /双向收息[\s\S]*FDV \$1\.85T[\s\S]*CrossEx 4\.30×[\s\S]*保证金护盾/);
     assert.ok(await pairTable.locator('a[href="#/native-spread/BTCUSDT/hyperliquid/binance"]').isVisible());
     assert.ok(await pairTable.locator('a[href="#/native-spread/ETHUSDT/binance/hyperliquid"]').isVisible());
     await assertCleanMultiLegLayout(page, '桌面 1280 展开单所保证金详情');
@@ -600,10 +666,13 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length === 1);
     assert.match(await table.innerText(), /含锚定[\s\S]*KORU \+ AAPL[\s\S]*Variational[\s\S]*rh-Lighter/);
 
+    await region.getByLabel('多腿排序方式').selectOption('capacityDesc');
+    await page.waitForFunction(() => true);
     await region.getByLabel('目标本金 ($)').fill('20000');
     await region.getByRole('button', { name: '重新求解' }).click();
     await region.getByText(/本金 \$20,000/).waitFor();
     assert.equal(multiLegRequests.at(-1).capitalUsd, 20_000);
+    assert.equal(multiLegRequests.at(-1).sort, 'capacityDesc');
 
     // 离线保留旧快照并显著标陈旧
     await page.context().setOffline(true);

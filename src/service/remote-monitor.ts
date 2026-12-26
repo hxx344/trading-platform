@@ -287,20 +287,26 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     metrics,
     funding,
     price: (market, range, options) => read('perpetual.price', { ...historyContract(market, 'price'), range }, options?.signal),
-    fundamentals: {
-      async refresh(bases, options) {
-        const rows = await read<FundamentalRow[]>('perpetual.fundamentals', { bases }, options?.signal);
-        assets.clear();
-        for (const row of rows) assets.set(row.description.base, row);
-      },
-      get(base) { const row = assets.get(base); return row && row.expiresAt > clock() ? row.value : null; },
-      describe(base) {
-        const row = assets.get(base);
-        if (!row) return { base, coinId: null, status: 'pending', reason: '等待基本面数据' };
-        if (row.description.status === 'ready' && row.expiresAt <= clock()) return { ...row.description, status: 'stale', reason: '基本面缓存已过期' };
-        return row.description;
-      },
-    },
+    fundamentals: (() => {
+      let fundamentalsRev = 0;
+      return {
+        async refresh(bases: string[], options?: { signal?: AbortSignal }) {
+          const rows = await read<FundamentalRow[]>('perpetual.fundamentals', { bases }, options?.signal);
+          assets.clear();
+          for (const row of rows) assets.set(row.description.base, row);
+          fundamentalsRev++;
+        },
+        get(base: string) { const row = assets.get(base); return row && row.expiresAt > clock() ? row.value : null; },
+        expiresAt(base: string) { const row = assets.get(base); return row ? row.expiresAt : null; },
+        revision: () => fundamentalsRev,
+        describe(base: string) {
+          const row = assets.get(base);
+          if (!row) return { base, coinId: null, status: 'pending' as const, reason: '等待基本面数据' };
+          if (row.description.status === 'ready' && row.expiresAt <= clock()) return { ...row.description, status: 'stale' as const, reason: '基本面缓存已过期' };
+          return row.description;
+        },
+      };
+    })(),
     positioning: (quote, options) => read('perpetual.positioning', { exchange: quote.exchange, symbol: quote.symbol, identity: quote.historyIdentity }, options?.signal),
   };
   return { rounds, perpetual, comparison,

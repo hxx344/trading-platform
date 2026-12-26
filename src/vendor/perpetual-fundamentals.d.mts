@@ -11,6 +11,7 @@ export interface FundamentalsClient {
   refresh(bases: string[], options?: { signal?: AbortSignal }): Promise<unknown>;
   get(base: string): TokenFundamentals | null | undefined;
   expiresAt?(base: string): number | null;
+  revision?(): number;
   describe(base: string): FundamentalsDescription;
 }
 export interface FundamentalsClientOptions {

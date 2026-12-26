@@ -36,18 +36,23 @@ import {
   stabilityGradeTone,
 } from './funding-arb-form.ts';
 import {
+  adlRiskLabel,
+  adlRiskTone,
   buildFundingArbMultiLegPath,
   buildMultiLegScorePillars,
   clampMeterValue,
   DEFAULT_MULTI_LEG_QUERY,
   draftFromMultiLegQuery,
+  fmtCompactUsd,
   fmtCorr,
   fmtLeverage,
   fmtScore,
   fmtSigma,
   fmtUsd,
   formatCompactSubScores,
+  formatCrossExComparison,
   formatMultiLegScoreBreakdown,
+  formatQualitySummary,
   formatWearStatusNote,
   FUNDING_ARB_MULTI_LEG_POLL_MS,
   FUNDING_ARB_MULTI_LEG_TIMEOUT_MS,
@@ -108,8 +113,10 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
     <div className="funding-arb-ml-detail-box" role="region" aria-label={`${row.id} 单所保证金护盾与逐腿拆解`}>
       <div className="funding-arb-ml-score-strip">
         <div className="funding-arb-ml-score-head">
-          <strong>四维综合评分拆解（{fmtScore(row.score.total)} / 100）</strong>
-          <span className="muted">{formatMultiLegScoreBreakdown(row.score, row.costComplete)}</span>
+          <strong>五维综合评分拆解（{fmtScore(row.score.total)} / 100）</strong>
+          <span className="muted">
+            {formatMultiLegScoreBreakdown(row.score, row.costComplete, row.utilization.belowCrossEx)}
+          </span>
         </div>
         <div className="funding-arb-ml-score-grid">
           {pillars.map(p => (
@@ -140,6 +147,9 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
           <h3>(a) 单所保证金压力与配资建议表（每所内部多空相关对冲减震）</h3>
           <span className="muted">
             总建议保证金 {fmtUsd(row.utilization.requiredMarginUsd)} · 未对冲双腿基线 {fmtUsd(row.utilization.baselineMarginUsd)} · 节约 {fmtPctDirect(row.utilization.marginSavedPct, false, 1)}（{fmtUsd(row.utilization.marginSavedUsd)}）
+            {row.utilization.crossExEffectiveLeverage !== null
+              ? ` · CrossEx 同口径基准 ${fmtLeverage(row.utilization.crossExEffectiveLeverage)}`
+              : ' · CrossEx 未覆盖双腿'}
           </span>
         </div>
         <div className="table-wrap">
@@ -274,6 +284,15 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
                         </div>
                         <span className="funding-arb-cell-sub">
                           {pair.category === 'equity' ? '股票 / ETF' : '加密永续'} · 1d 波动 {(pair.dailyVol * 100).toFixed(2)}%
+                          {pair.fdvUsd !== null ? ` · FDV ${fmtCompactUsd(pair.fdvUsd)}` : ''}
+                          {pair.minLegOiUsd !== null
+                            ? ` · 腿OI ${fmtCompactUsd(pair.minLegOiUsd)}`
+                            : pair.totalOiUsd !== null
+                              ? ` · 全网OI ${fmtCompactUsd(pair.totalOiUsd)}`
+                              : ''}
+                          {pair.crossExAvailable && pair.crossExEffectiveLeverage !== null
+                            ? ` · CrossEx ${fmtLeverage(pair.crossExEffectiveLeverage)}`
+                            : ' · CrossEx未覆盖'}
                         </span>
                       </div>
                     </td>
@@ -304,6 +323,7 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
                         <span className="funding-arb-cell-sub">
                           实时 {fmtAnnPct(pair.netAnn)}
                           {pair.historyMeanAnn !== null ? ` · 历史 ${fmtAnnPct(pair.historyMeanAnn)}` : ''}
+                          {pair.pairStdAnn !== null ? ` · σ ${(pair.pairStdAnn * 100).toFixed(1)}%` : ''}
                         </span>
                       </div>
                     </td>
@@ -369,6 +389,8 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
   const badge = multiLegTopologyBadge(row);
   const wearNote = formatWearStatusNote(row.wear);
   const tone = scoreTone(row.score.total);
+  const cxCmp = formatCrossExComparison(row.utilization);
+  const qualitySummary = formatQualitySummary(row.quality);
 
   return (
     <Fragment>
@@ -378,12 +400,20 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
             <div className="funding-arb-pair-label">
               <span className="funding-arb-badge accent">{badge}</span>
               <span className="funding-arb-badge">{row.category === 'equity' ? '股票ETF' : '加密'}</span>
+              {row.quality ? (
+                <span className={`funding-arb-badge ${adlRiskTone(row.quality.adlRiskLevel)}`}>
+                  {adlRiskLabel(row.quality.adlRiskLevel)}
+                </span>
+              ) : null}
               {row.hasAnchor ? <span className="funding-arb-badge warn">含锚定</span> : null}
             </div>
             <strong>{row.symbols.join(' + ')}</strong>
             <span className="funding-arb-cell-sub">
               {row.venueCount} 家交易所 · {row.pairCount} 组对冲标的
             </span>
+            {qualitySummary ? (
+              <span className="funding-arb-cell-sub">{qualitySummary}</span>
+            ) : null}
           </div>
         </td>
         <td>
@@ -407,7 +437,11 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
           <div className="funding-arb-cell-stack">
             <div className="funding-arb-pair-label">
               <strong>{fmtScore(row.score.total)}</strong>
-              {!row.costComplete ? <span className="funding-arb-badge warn">限幅</span> : null}
+              {!row.costComplete ? (
+                <span className="funding-arb-badge warn">限幅</span>
+              ) : row.utilization.belowCrossEx ? (
+                <span className="funding-arb-badge warn">低于CrossEx</span>
+              ) : null}
             </div>
             <progress
               className={`funding-arb-ml-meter ${tone}`}
@@ -423,11 +457,15 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
             <strong>
               单边 {fmtLeverage(row.utilization.effectiveSingleSideLeverage)}
             </strong>
-            <span className="funding-arb-cell-sub funding-arb-pos">
-              最差减震 {fmtPctDirect(row.utilization.worstVenueVolReductionPct, false, 1)} · 省保 {fmtPctDirect(row.utilization.marginSavedPct, false, 1)}
+            <span
+              className={`funding-arb-cell-sub ${
+                cxCmp.tone === 'ok' ? 'funding-arb-pos' : cxCmp.tone === 'warn' ? 'funding-arb-warn' : ''
+              }`}
+            >
+              {cxCmp.text}
             </span>
             <span className="funding-arb-cell-sub">
-              需保 {fmtUsd(row.utilization.requiredMarginUsd)} · 安全 ≥{fmtSigma(row.utilization.minVenueSafetySigma)}
+              最差减震 {fmtPctDirect(row.utilization.worstVenueVolReductionPct, false, 1)} · 需保 {fmtUsd(row.utilization.requiredMarginUsd)} · 安全 ≥{fmtSigma(row.utilization.minVenueSafetySigma)}
             </span>
           </div>
         </td>
@@ -475,8 +513,9 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
               所内 ρ≥{fmtCorr(row.stability.minIntraVenueCorr)}（均 {fmtCorr(row.stability.avgIntraVenueCorr)}）
             </span>
             <span className="funding-arb-cell-sub">
+              {row.stability.stdNetAnn !== null ? `费差σ ${(row.stability.stdNetAnn * 100).toFixed(1)}% · ` : ''}
               同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
-              {' · '}翻转 {row.stability.flips} · 收益样本 {row.stability.returnSamples}
+              {' · '}翻转 {row.stability.flips}
             </span>
           </div>
         </td>
@@ -980,7 +1019,7 @@ export function FundingArbMultiLeg({
         </form>
 
         <p className="funding-arb-returns-guide">
-          硬约束：每个标的多空名义全局 1:1 配平（净敞口 = 0），且每一个参与交易所内部均同时持有多腿与空腿对冲相关性波动，替代 CrossEx 低杠杆受限单仓。点击「保证金与拆解」查看各所建议配资额与逐对原生跨所入口。
+          硬约束：每个标的多空名义全局 1:1 配平（净敞口 = 0），且每所内部同时持有多空对冲相关性波动；默认优先排大容量、低 ADL 风险、高 FDV、低费率波动组合，并将单边有效杠杆低于 CrossEx 同口径基准的组合自动降权后置。
         </p>
 
         {view.rows.length === 0 ? (
@@ -998,7 +1037,7 @@ export function FundingArbMultiLeg({
                   <th>资金利用率</th>
                   <th>收益（净 ROE & 净额）</th>
                   <th>开平磨损 & 回本</th>
-                  <th>稳定性 & 所内相关性</th>
+                  <th>稳定性 & 费率波动</th>
                   <th>详情拆解</th>
                 </tr>
               </thead>

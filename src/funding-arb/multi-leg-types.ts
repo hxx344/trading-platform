@@ -23,6 +23,7 @@ import {
   type FundingArbVarTier,
   type FundingArbVenueHealth,
   type FundingArbVenueId,
+  type FundingArbVenueLeg,
   type FundingArbWindow,
   type PairSettledLookup,
   type PairStabilityLookup,
@@ -46,6 +47,7 @@ export type MultiLegTopologyFilter = typeof MULTI_LEG_TOPOLOGY_FILTERS[number];
 
 export const MULTI_LEG_SORT_KEYS = [
   'scoreDesc',
+  'capacityDesc',
   'utilizationDesc',
   'netRoeDesc',
   'netUsdDesc',
@@ -70,19 +72,21 @@ export const MULTI_LEG_TOPOLOGY_LABELS: Readonly<Record<MultiLegTopology, string
 
 export const MULTI_LEG_SORT_LABELS: Readonly<Record<MultiLegSortKey, string>> = Object.freeze({
   scoreDesc: '综合评分',
-  utilizationDesc: '资金利用率（有效杠杆）',
+  capacityDesc: '大容量 / 低 ADL / 高 FDV',
+  utilizationDesc: '资金利用率（对比 CrossEx）',
   netRoeDesc: '保证金净年化（ROE）',
   netUsdDesc: '持有期净收益',
   paybackAsc: '开平磨损 / 回本天数',
-  stabilityDesc: '稳定性 / 单所减震',
+  stabilityDesc: '稳定性 / 低费率波动',
 });
 
-/** 四维综合评分透明权重（合计 1.0）。 */
+/** 五维综合评分透明权重（合计 1.0）。 */
 export const MULTI_LEG_SCORE_WEIGHTS = Object.freeze({
-  utilization: 0.30,
-  yield: 0.30,
-  wear: 0.20,
-  stability: 0.20,
+  capacity: 0.25,
+  utilization: 0.25,
+  stability: 0.22,
+  yield: 0.16,
+  wear: 0.12,
 });
 
 export interface MultiLegQuery {
@@ -493,6 +497,38 @@ export interface MultiLegVenueMarginSpec {
   equityMmr: number;
 }
 
+export type MultiLegCrossExMode = 'full' | 'partial' | 'none';
+export type MultiLegCrossExSource = 'live_catalog' | 'static_fallback';
+export type MultiLegAssetTier = 'bluechip' | 'large' | 'mid' | 'small';
+export type MultiLegAdlRiskLevel = 'low' | 'medium' | 'high';
+
+export interface MultiLegAssetMetricsHint {
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  totalOiUsd: number | null;
+  totalVolume24hUsd: number | null;
+  venueOiUsd?: Readonly<Record<string, number>> | null;
+  venueVolume24hUsd?: Readonly<Record<string, number>> | null;
+}
+
+export interface MultiLegLegLiquidityHint {
+  openInterestUsd: number | null;
+  volume24hUsd: number | null;
+}
+
+export interface MultiLegCrossExCatalogItem {
+  venue: string;
+  base: string;
+  quote?: string;
+  tag?: string;
+  maxLimit: string | null;
+  maxMarket: string | null;
+  defaultLeverage: string;
+  /** 可选显式最大杠杆上限（未提供时按同场所同标的档位杠杆与用户上限取 min）。 */
+  maxLeverage?: string | number | null;
+  supportCross: boolean;
+}
+
 export interface MultiLegSolverOptions {
   now?: number;
   alreadyAged?: boolean;
@@ -502,6 +538,19 @@ export interface MultiLegSolverOptions {
   lookupSettled?: PairSettledLookup;
   /** 可选：复用双腿本地采样稳定度缓存。 */
   lookupStability?: PairStabilityLookup;
+  /** 可选：零网络读取内存中的标的估值与全网 OI / 成交额指标（CoinGecko 基本面 + TokenRegime 批量行情）。 */
+  lookupAssetMetrics?: (
+    assetKey: string,
+    symbol: string,
+    category: FundingArbCategory,
+  ) => MultiLegAssetMetricsHint | null | undefined;
+  /** 可选：零网络读取内存中的单腿 OI / 24h 成交额指标。 */
+  lookupLegLiquidity?: (leg: FundingArbVenueLeg) => MultiLegLegLiquidityHint | null | undefined;
+  /** 可选：零网络传入 CrossEx 内存合约目录快照（未就绪或过期时自动回退静态保守场所规则）。 */
+  crossExCatalog?: {
+    readonly at: number;
+    readonly items: readonly MultiLegCrossExCatalogItem[];
+  } | null;
   /** 历史索引元信息（透传至视图返回）。 */
   historyMeta?: FundingArbHistoryMeta;
   storageAvailable?: boolean;
@@ -510,20 +559,23 @@ export interface MultiLegSolverOptions {
   venueSpecOverrides?: Readonly<Partial<Record<FundingArbVenueId, Partial<MultiLegVenueMarginSpec>>>>;
 }
 
-// ============ 四维评分与组合风险/收益/磨损/稳定度输出结构 ============
+// ============ 五维评分与组合容量/风险/收益/磨损/稳定度输出结构 ============
 
 export interface MultiLegCompositeScore {
-  /** 综合评分（0–100，costComplete=false 时施加残缺折价上限以防虚高排前）。 */
+  /** 综合评分（0–100，belowCrossEx 时封顶 54.9，costComplete=false 时封顶 49.9）。 */
   total: number;
-  /** 资金利用率子分（0–100）。 */
+  /** 大容量、高 FDV 与低 ADL 风险子分（0–100）。 */
+  capacity: number;
+  /** 资金利用率与相对 CrossEx 优势子分（0–100）。 */
   utilization: number;
   /** 保证金净收益子分（0–100）。 */
   yield: number;
   /** 低开平磨损与快回本子分（0–100）。 */
   wear: number;
-  /** 费差与相关性稳定度子分（0–100）。 */
+  /** 费差低波动与相关性稳定度子分（0–100）。 */
   stability: number;
   weights: {
+    capacity: number;
     utilization: number;
     yield: number;
     wear: number;
@@ -558,6 +610,18 @@ export interface MultiLegUtilizationMetrics {
   minVenueSafetySigma: number;
   /** 最重压力交易所的 3σ 极端日波动占该所分配保证金比例（%）。 */
   maxVenueStress3SigmaPct: number;
+  /** CrossEx 覆盖模式：full=全部标的可在 CrossEx 对冲，partial=部分可建，none=均不可在 CrossEx 对冲。 */
+  crossExMode: MultiLegCrossExMode;
+  /** 组合单边名义中可在 CrossEx 建立同标的跨所对冲的百分比（%，0–100）。 */
+  crossExCoveragePct: number;
+  /** 同杠杆上限/缓冲/安全距离参数下的 CrossEx 单边有效杠杆基准（crossExMode='none' 时为 null）。 */
+  crossExEffectiveLeverage: number | null;
+  /** 原生单边有效杠杆 ÷ CrossEx 有效杠杆比值（>= 1 表示利用率不逊于或优于 CrossEx；不可对冲时为 null）。 */
+  vsCrossExRatio: number | null;
+  /** 含 L210 防抖滞回后判定资金利用率显著低于 CrossEx 同口径基准（命中时总分封顶 54.9 并后置）。 */
+  belowCrossEx: boolean;
+  /** CrossEx 基准目录来源：live_catalog=实时内存目录，static_fallback=静态保守场所规则。 */
+  crossExSource: MultiLegCrossExSource;
 }
 
 export interface MultiLegYieldMetrics {
@@ -621,6 +685,12 @@ export interface MultiLegStabilityMetrics {
   meanNetAnn: number | null;
   /** 共同时间桶上加权组合净费差标准差（小数）。 */
   stdNetAnn: number | null;
+  /** 共同时间桶上加权组合净费差四分位距 P75 - P25（小数；样本不足时为 null）。 */
+  iqrNetAnn: number | null;
+  /** 共同时间桶上加权组合净费差第 10 百分位下分位保护值（小数；样本不足时为 null）。 */
+  p10NetAnn: number | null;
+  /** 各组成跨所对在共同时间桶上的最大单对净费差标准差（小数；样本不足时为 null）。 */
+  maxPairStdAnn: number | null;
   /** 组合费差均值/标准差比（meanNetAnn / stdNetAnn）。 */
   sharpeRatio: number | null;
   /** 组合净费差与主导方向同向占比（%，0–100）。 */
@@ -744,6 +814,55 @@ export interface MultiLegPairBreakdown {
   missingCostNote: string | null;
   /** 该标的 1 日对数收益波动率（小数）。 */
   dailyVol: number;
+  /** 完全稀释估值 FDV（USD；缺失真实外部估值时为 null）。 */
+  fdvUsd: number | null;
+  /** 流通市值（USD；缺失真实外部估值时为 null）。 */
+  marketCapUsd: number | null;
+  /** 全网聚合永续未平仓量 OI（USD；缺失时为 null）。 */
+  totalOiUsd: number | null;
+  /** 该对多空两腿最低单腿 OI（USD；任一腿未知且无可用读数时为 null）。 */
+  minLegOiUsd: number | null;
+  /** 该对多空两腿最低单腿 24h 成交额（USD；缺失时为 null）。 */
+  minLegVolume24hUsd: number | null;
+  /** 该对在组合共同时间桶上的净费差标准差（小数；无足够共同样本时为 null）。 */
+  pairStdAnn: number | null;
+  /** 该标的是否可在 CrossEx（>=2 家可交易场所）建立同标的跨所对冲。 */
+  crossExAvailable: boolean;
+  /** 该标的对在同参数下的 CrossEx 单边有效杠杆基准（不可建时为 null）。 */
+  crossExEffectiveLeverage: number | null;
+  /** CrossEx 对标的两腿是否均支持全仓互抵（supportCross）。 */
+  crossExSupportCross: boolean;
+}
+
+export interface MultiLegQualityMetrics {
+  /** 组合木桶短板资产层级（bluechip > large > mid > small）。 */
+  assetTier: MultiLegAssetTier;
+  /** 是否全部组成标的均为头部蓝筹大容量标的（如 BTC + ETH）。 */
+  isBlueChip: boolean;
+  /** 各组成标的最低真实估值 FDV（USD；任一标的缺失外部估值时诚实置 null）。 */
+  minFdvUsd: number | null;
+  /** 按单边名义权重加权的几何均值真实估值 FDV（USD；全部缺失外部估值时为 null）。 */
+  weightedFdvUsd: number | null;
+  /** 全部组成标的是否均具备真实外部估值读数。 */
+  fdvComplete: boolean;
+  /** 已采集单腿中的最低单腿 OI（USD；无单腿 OI 读数时为 null）。 */
+  bottleneckOiUsd: number | null;
+  /** 各组成标的最低全网聚合 OI（USD；缺失时为 null）。 */
+  minAssetTotalOiUsd: number | null;
+  /** 已采集单腿中的最低 24h 成交额（USD；无单腿成交额读数时为 null）。 */
+  bottleneckVolume24hUsd: number | null;
+  /** 全部 4/6/8 腿是否均已具备单腿 OI 或成交额读数。 */
+  liquidityComplete: boolean;
+  /** 单腿建议名义额占对应 OI 的最大比例（%；无 OI 读数时为 null）。 */
+  maxNotionalToOiPct: number | null;
+  /** 全部腿中的最大单腿实时买卖点差（bp；缺盘口时为 null）。 */
+  maxLegSpreadBps: number | null;
+  /** 全部腿中的最大单腿资金费年化绝对值 max |ann|（小数，衡量单边拥挤与 ADL 暴露）。 */
+  maxAbsLegAnn: number;
+  /** 抗 ADL 综合安全分（0–100，越高越不易触发自动减仓）。 */
+  antiAdlScore: number;
+  /** ADL 风险等级：low（>=72）、medium（45–71.9）、high（<45）。 */
+  adlRiskLevel: MultiLegAdlRiskLevel;
 }
 
 export interface MultiLegCandidateRow {
@@ -760,6 +879,7 @@ export interface MultiLegCandidateRow {
   hasAnchor: boolean;
   costComplete: boolean;
   score: MultiLegCompositeScore;
+  quality: MultiLegQualityMetrics;
   utilization: MultiLegUtilizationMetrics;
   yield: MultiLegYieldMetrics;
   wear: MultiLegWearMetrics;

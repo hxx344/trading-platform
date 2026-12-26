@@ -2845,6 +2845,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       return { ...book.performanceOrders(), account: account?.uid === book.state.binding?.uid ? account : undefined };
     },
     catalog: (q: CatalogQuery) => catalogSvc.search(q),
+    peekCatalog: () => catalogSvc.peek(),
     async dividendFx() {
       const binding = book.state.binding;
       if (!binding || stopping || blocked()) return null;

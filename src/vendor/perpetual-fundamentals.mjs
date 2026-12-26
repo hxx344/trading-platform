@@ -45,7 +45,7 @@ function requestError(status, message, name = 'Error') {
 export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiKey = '', clock = Date.now } = {}) {
   const explicitIds = new Map(Object.entries({ ...DEFAULT_COIN_IDS, ...coinIds }).map(([base, id]) => [baseKey(base), id]));
   const cache = new Map();
-  let directory = null, directoryAt = null, queue = Promise.resolve();
+  let directory = null, directoryAt = null, queue = Promise.resolve(), revision = 0;
 
   async function request(path, signal) {
     const requestSignal = anySignal([signal], REQUEST_TIMEOUT_MS);
@@ -86,6 +86,7 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     if (!byId.size) throw requestError(502, 'CoinGecko returned an empty asset directory');
     directory = { byId, bySymbol };
     directoryAt = clock();
+    revision++;
   }
 
   function resolve(base) {
@@ -146,6 +147,7 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
       }
       // Cache missing rows too, so an unsupported coin cannot trigger a retry storm.
       for (const id of batch) cache.set(id, { fetchedAt, value: results.get(id) ?? null });
+      if (batch.length > 0) revision++;
       if (cache.size > 4000) {
         const oldest = [...cache].sort((a, b) => a[1].fetchedAt - b[1].fetchedAt);
         for (const [id] of oldest.slice(0, cache.size - 4000)) cache.delete(id);
@@ -165,5 +167,5 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     const entry = cache.get(resolve(baseKey(base)).coinId);
     return entry ? entry.fetchedAt + MARKETS_TTL_MS : null;
   };
-  return { refresh, get, describe, expiresAt };
+  return { refresh, get, describe, expiresAt, revision: () => revision };
 }

@@ -14,6 +14,7 @@ import {
 import {
   DEFAULT_MULTI_LEG_QUERY,
   MULTI_LEG_BOOK_TIME_BIAS,
+  MULTI_LEG_SCORE_WEIGHTS,
   MULTI_LEG_SORT_KEYS,
   normalizeMultiLegQuery,
   parseAnchorSymbolInput,
@@ -167,8 +168,8 @@ function makeLeg(overrides: Partial<FundingArbVenueLeg> & {
           : null),
     takerFeeBps: rest.takerFeeBps !== undefined ? rest.takerFeeBps : (isVar || rest.venue === 'lighter' ? 0 : 4.5),
     marketStatus: rest.marketStatus ?? 'open',
-    volume24hUsd: rest.volume24hUsd ?? 50_000_000,
-    openInterestUsd: rest.openInterestUsd ?? 20_000_000,
+    volume24hUsd: rest.volume24hUsd !== undefined ? rest.volume24hUsd : 50_000_000,
+    openInterestUsd: rest.openInterestUsd !== undefined ? rest.openInterestUsd : 20_000_000,
     scaled: rest.scaled ?? false,
   };
 }
@@ -280,6 +281,21 @@ function assertCandidateInvariants(row: MultiLegCandidateRow, minVolReductionPct
     assert.equal(row.yield.expectedNetUsd, null);
     assert.equal(row.yield.netRoeAnn, null);
     assert.ok(Boolean(row.wear.missingCostNote));
+    assert.ok(row.score.total <= 49.9 + 1e-6, `缺成本组合评分须封顶 49.9，实际 ${row.score.total}`);
+  }
+
+  // 4) 五维权重归一化、抗 ADL 指标范围与 CrossEx 劣势封顶不变量
+  const w = row.score.weights;
+  assert.ok(
+    Math.abs(w.capacity + w.utilization + w.stability + w.yield + w.wear - 1) <= 1e-6,
+    '五维评分权重之和须严格为 1.0',
+  );
+  assert.deepEqual(w, MULTI_LEG_SCORE_WEIGHTS);
+  assert.ok(row.quality.antiAdlScore >= 0 && row.quality.antiAdlScore <= 100);
+  assert.ok(['low', 'medium', 'high'].includes(row.quality.adlRiskLevel));
+  assert.ok(['full', 'partial', 'none'].includes(row.utilization.crossExMode));
+  if (row.utilization.belowCrossEx) {
+    assert.ok(row.score.total <= 54.9 + 1e-6, `低于 CrossEx 利用率的组合评分须封顶 54.9，实际 ${row.score.total}`);
   }
 }
 
@@ -1252,6 +1268,273 @@ test('锚定标的抗剪枝回归：当锚定标的（如 ETH）单对费差排�
       `非锚定标的费率微幅跳动后，原最优 ETH 锚定组合 ${topIdBefore} 不得被候选束剪枝挤丢`,
     );
   }
+});
+
+test('CrossEx 资金利用率对比与大容量优先排序：高息低利用率妖币（如 EDEN+INIT）被封顶后置，BTC+ETH 在未设锚定时亦不被剪枝且稳居榜首', () => {
+  const rng = createRng(20261228);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 18, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 30_000;
+  const steps = 128;
+
+  const venues = ['binance', 'okx'] as const;
+  const smallCaps = ['EDEN', 'INIT', 'JELLYJELLY', ...Array.from({ length: 11 }, (_, i) => `MEME${String(i + 1).padStart(2, '0')}`)];
+  const symbols = ['BTC', 'ETH', ...smallCaps];
+  const prices: number[] = symbols.map(sym => (sym === 'BTC' ? 96_000 : sym === 'ETH' ? 3_500 : 0.45));
+
+  const ptsByKey = new Map<string, SyntheticSeriesPoint[]>();
+  for (const sym of symbols) {
+    for (const v of venues) {
+      ptsByKey.set(`crypto:${sym}\0${v}`, []);
+    }
+  }
+
+  for (let s = 0; s < steps; s++) {
+    const t = refBucket - (steps - 1 - s) * FUNDING_ARB_STEP_MS;
+    const btcFactor = s > 0 ? nextGaussian(rng) * 0.0020 : 0;
+    const memeFactor = s > 0 ? nextGaussian(rng) * 0.0120 : 0;
+    for (let idx = 0; idx < symbols.length; idx++) {
+      const sym = symbols[idx]!;
+      const isMajor = sym === 'BTC' || sym === 'ETH';
+      if (s > 0) {
+        if (isMajor) {
+          // BTC / ETH：低日波动（~2.0%/d）、高相关性（~0.94），单边有效杠杆可达 ~4.35x >= CrossEx 4.30x
+          const idio = nextGaussian(rng) * 0.0006;
+          prices[idx] = prices[idx]! * Math.exp(btcFactor + idio);
+        } else {
+          // 妖币：高日波动（~16%~20%/d），3σ 安全距离迫使有效单边杠杆跌至 ~1.5x < CrossEx 4.30x
+          const idio = nextGaussian(rng) * 0.0135;
+          prices[idx] = prices[idx]! * Math.exp(0.85 * memeFactor + idio);
+        }
+      }
+      const p = prices[idx]!;
+      // 费率特征：BTC/ETH 稳健低波动收息（+16%~+20% APR）；妖币脉冲暴涨暴跌高 APR（均值 +220%~+1800% APR 且剧烈抖动）
+      const pulse = Math.sin(s * 0.6 + idx) * 1.4;
+      for (const v of venues) {
+        let ann: number;
+        if (sym === 'BTC') {
+          ann = v === 'binance' ? -0.04 : 0.16 + Math.sin(s * 0.15) * 0.006;
+        } else if (sym === 'ETH') {
+          ann = v === 'okx' ? -0.03 : 0.15 + Math.cos(s * 0.15) * 0.006;
+        } else if (idx % 2 === 0) {
+          const baseCarry = sym === 'EDEN' || sym === 'JELLYJELLY' ? 24.0 : 3.0 + idx * 0.35;
+          ann = v === 'binance' ? -0.15 : Math.max(0.4, baseCarry + pulse);
+        } else {
+          const baseCarry = sym === 'INIT' ? 25.0 : 2.8 + idx * 0.35;
+          ann = v === 'okx' ? -0.15 : Math.max(0.4, baseCarry + pulse);
+        }
+        ptsByKey.get(`crypto:${sym}\0${v}`)!.push({ bucketAt: t, annRate: ann, mid: p });
+      }
+    }
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>();
+  for (const [k, pts] of ptsByKey) {
+    seriesMap.set(k, makeCompactSeries(pts, k));
+  }
+
+  const legs: FundingArbVenueLeg[] = [];
+  for (let idx = 0; idx < symbols.length; idx++) {
+    const sym = symbols[idx]!;
+    const isMajor = sym === 'BTC' || sym === 'ETH';
+    for (const v of venues) {
+      const lastPt = ptsByKey.get(`crypto:${sym}\0${v}`)!.at(-1)!;
+      legs.push(makeLeg({
+        assetKey: `crypto:${sym}`,
+        symbol: sym,
+        category: 'crypto',
+        venue: v,
+        annualized: lastPt.annRate,
+        now: evalNow,
+        midPrice: prices[idx]!,
+        spreadBps: isMajor ? 1.0 : 12.0,
+        takerFeeBps: 4.0,
+      }));
+    }
+  }
+
+  const crossExCatalog = {
+    at: evalNow - 5_000,
+    items: symbols.flatMap(base => [
+      { venue: 'BINANCE', base, quote: 'USDT', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '10', supportCross: true },
+      { venue: 'OKX', base, quote: 'USDT', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '10', supportCross: true },
+    ]),
+  };
+
+  const solveWithSort = (sort: 'scoreDesc' | 'capacityDesc' | 'utilizationDesc') => solveMultiLegFundingArb(
+    makeSnapshot(legs, evalNow),
+    {
+      legCount: 'all',
+      topology: 'dual_venue',
+      maxLeverage: 10,
+      safetySigma: 3,
+      bufferPct: 15,
+      minVolReductionPct: 20,
+      window: '24h',
+      sort,
+      pageSize: 100,
+    },
+    {
+      now: evalNow,
+      getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+      crossExCatalog,
+      lookupAssetMetrics: (_ak, sym) => {
+        if (sym === 'BTC') return { fdvUsd: 1_900_000_000_000, marketCapUsd: 1_850_000_000_000, totalOiUsd: 24_000_000_000, totalVolume24hUsd: 45_000_000_000 };
+        if (sym === 'ETH') return { fdvUsd: null, marketCapUsd: 360_000_000_000, totalOiUsd: 11_000_000_000, totalVolume24hUsd: 22_000_000_000 };
+        return { fdvUsd: 95_000_000, marketCapUsd: 28_000_000, totalOiUsd: 6_000_000, totalVolume24hUsd: 14_000_000 };
+      },
+      lookupLegLiquidity: (leg) => {
+        if (leg.symbol === 'BTC' || leg.symbol === 'ETH') {
+          return { openInterestUsd: 3_200_000_000, volume24hUsd: 6_500_000_000 };
+        }
+        return { openInterestUsd: 1_800_000, volume24hUsd: 4_200_000 };
+      },
+    },
+  );
+
+  for (const sort of ['scoreDesc', 'capacityDesc', 'utilizationDesc'] as const) {
+    const view = solveWithSort(sort);
+    assert.ok(view.rows.length >= 2, `sort=${sort} 应同时产出蓝筹组合与小币组合`);
+    for (const r of view.rows) assertCandidateInvariants(r, 20);
+
+    const btcEthIdx = view.rows.findIndex(r => r.legCount === 4 && r.symbols.includes('BTC') && r.symbols.includes('ETH'));
+    assert.notEqual(btcEthIdx, -1, `sort=${sort} 未设锚定时 BTC+ETH 不得被 14 个高 APR 妖币上游剪枝挤丢`);
+    const btcEth = view.rows[btcEthIdx]!;
+    assert.equal(btcEth.utilization.belowCrossEx, false);
+    assert.equal(btcEth.utilization.crossExSource, 'live_catalog');
+    assert.equal(btcEth.quality.isBlueChip, true);
+    assert.equal(btcEth.quality.adlRiskLevel, 'low');
+    // ETH fdvUsd=null 时回退采用 marketCapUsd=360B 作为有效估值短板
+    assert.equal(btcEth.quality.minFdvUsd, 360_000_000_000);
+    assert.equal(btcEth.quality.fdvComplete, true);
+
+    const edenInitIdx = view.rows.findIndex(r => r.symbols.includes('EDEN') && r.symbols.includes('INIT'));
+    assert.notEqual(edenInitIdx, -1, '应包含 EDEN+INIT 对照组合');
+    const edenInit = view.rows[edenInitIdx]!;
+    assert.ok(
+      edenInit.utilization.effectiveSingleSideLeverage < (edenInit.utilization.crossExEffectiveLeverage ?? 0),
+      `高波动妖币单边有效杠杆 (${edenInit.utilization.effectiveSingleSideLeverage}) 应低于 CrossEx 基准 (${edenInit.utilization.crossExEffectiveLeverage})`,
+    );
+    assert.equal(edenInit.utilization.belowCrossEx, true);
+    assert.ok(edenInit.score.total <= 54.9 + 1e-6);
+    assert.equal(edenInit.quality.adlRiskLevel, 'high');
+    assert.equal(btcEthIdx, 0, `sort=${sort} 下大容量高稳定 BTC+ETH 须排第一`);
+    assert.ok(btcEthIdx < edenInitIdx, `sort=${sort} 下 BTC+ETH 须排在低于 CrossEx 利用率的 EDEN+INIT 之前`);
+  }
+});
+
+test('CrossEx 逐仓受限对比与无外部估值/非 CrossEx 场所诚实降级', () => {
+  const rng = createRng(20261229);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 19, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 20_000;
+  const steps = 64;
+
+  // 1) 非 CrossEx 场所股票组合（variational + rh-lighter）：crossExMode='none'，估值缺失保持 null
+  const eqSymbols = ['KORU', 'SOXL'] as const;
+  const eqVenues = ['variational', 'rh-lighter'] as const;
+  const eqPrices = [48, 32];
+  const eqSeries = new Map<string, MultiLegSampleSeries>();
+  const eqPts = new Map<string, SyntheticSeriesPoint[]>();
+  for (const sym of eqSymbols) {
+    for (const v of eqVenues) eqPts.set(`equity:${sym}\0${v}`, []);
+  }
+  for (let s = 0; s < steps; s++) {
+    const t = refBucket - (steps - 1 - s) * FUNDING_ARB_STEP_MS;
+    const shock = s > 0 ? nextGaussian(rng) * 0.003 : 0;
+    for (let i = 0; i < eqSymbols.length; i++) {
+      if (s > 0) eqPrices[i] = eqPrices[i]! * Math.exp(shock + nextGaussian(rng) * 0.0007);
+      for (const v of eqVenues) {
+        const ann = (i === 0 ? v === 'rh-lighter' : v === 'variational') ? 0.22 : -0.02;
+        eqPts.get(`equity:${eqSymbols[i]}\0${v}`)!.push({ bucketAt: t, annRate: ann, mid: eqPrices[i]! });
+      }
+    }
+  }
+  for (const [k, pts] of eqPts) eqSeries.set(k, makeCompactSeries(pts, k));
+
+  const eqSnap = makeSnapshot(
+    eqSymbols.flatMap((sym, i) => eqVenues.map(v => makeLeg({
+      assetKey: `equity:${sym}`,
+      symbol: sym,
+      category: 'equity',
+      venue: v,
+      annualized: (i === 0 ? v === 'rh-lighter' : v === 'variational') ? 0.22 : -0.02,
+      now: evalNow,
+      midPrice: eqPrices[i]!,
+      spreadBps: 2,
+      takerFeeBps: 0,
+      openInterestUsd: null,
+      volume24hUsd: null,
+    }))),
+    evalNow,
+  );
+  const eqView = solveMultiLegFundingArb(eqSnap, { legCount: 4, window: '24h' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => eqSeries.get(`${ak}\0${v}`) ?? null,
+    crossExCatalog: { at: evalNow - 1_000, items: [] },
+  });
+  assert.equal(eqView.rows.length, 1);
+  const eqRow = eqView.rows[0]!;
+  assertCandidateInvariants(eqRow, 20);
+  assert.equal(eqRow.utilization.crossExMode, 'none');
+  assert.equal(eqRow.utilization.crossExEffectiveLeverage, null);
+  assert.equal(eqRow.utilization.vsCrossExRatio, null);
+  assert.equal(eqRow.utilization.belowCrossEx, false);
+  assert.equal(eqRow.quality.minFdvUsd, null, '缺失外部估值时严禁伪造美元数值');
+  assert.equal(eqRow.quality.fdvComplete, false);
+  assert.equal(eqRow.quality.bottleneckOiUsd, null);
+
+  // 2) CrossEx 对某腿仅支持逐仓且限制 maxLeverage=3（如 hl-xyz / 受限合约）时，原生多腿护盾 vsCrossExRatio > 1
+  const crSymbols = ['BTC', 'ETH'] as const;
+  const crVenues = ['binance', 'gate'] as const;
+  const crPrices = [95_000, 3_400];
+  const crSeries = new Map<string, MultiLegSampleSeries>();
+  const crPts = new Map<string, SyntheticSeriesPoint[]>();
+  for (const sym of crSymbols) {
+    for (const v of crVenues) crPts.set(`crypto:${sym}\0${v}`, []);
+  }
+  for (let s = 0; s < steps; s++) {
+    const t = refBucket - (steps - 1 - s) * FUNDING_ARB_STEP_MS;
+    const shock = s > 0 ? nextGaussian(rng) * 0.0022 : 0;
+    for (let i = 0; i < crSymbols.length; i++) {
+      if (s > 0) crPrices[i] = crPrices[i]! * Math.exp(shock + nextGaussian(rng) * 0.0005);
+      for (const v of crVenues) {
+        const ann = (i === 0 ? v === 'gate' : v === 'binance') ? 0.18 : -0.03;
+        crPts.get(`crypto:${crSymbols[i]}\0${v}`)!.push({ bucketAt: t, annRate: ann, mid: crPrices[i]! });
+      }
+    }
+  }
+  for (const [k, pts] of crPts) crSeries.set(k, makeCompactSeries(pts, k));
+
+  const crSnap = makeSnapshot(
+    crSymbols.flatMap((sym, i) => crVenues.map(v => makeLeg({
+      assetKey: `crypto:${sym}`,
+      symbol: sym,
+      category: 'crypto',
+      venue: v,
+      annualized: (i === 0 ? v === 'gate' : v === 'binance') ? 0.18 : -0.03,
+      now: evalNow,
+      midPrice: crPrices[i]!,
+      spreadBps: 1,
+      takerFeeBps: 3,
+    }))),
+    evalNow,
+  );
+  const crView = solveMultiLegFundingArb(crSnap, { legCount: 4, maxLeverage: 10, window: '24h' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => crSeries.get(`${ak}\0${v}`) ?? null,
+    crossExCatalog: {
+      at: evalNow - 1_000,
+      items: crSymbols.flatMap(base => [
+        { venue: 'BINANCE', base, maxLimit: '1000', maxMarket: '1000', defaultLeverage: '3', maxLeverage: '3', supportCross: false },
+        { venue: 'GATE', base, maxLimit: '1000', maxMarket: '1000', defaultLeverage: '3', maxLeverage: '3', supportCross: false },
+      ]),
+    },
+  });
+  assert.equal(crView.rows.length, 1);
+  const crRow = crView.rows[0]!;
+  assertCandidateInvariants(crRow, 20);
+  assert.equal(crRow.utilization.crossExMode, 'full');
+  assert.equal(crRow.utilization.belowCrossEx, false);
+  assert.ok((crRow.utilization.vsCrossExRatio ?? 0) > 1.5, `CrossEx 受限逐仓 3x 时原生多腿应显著占优，实际比值 ${crRow.utilization.vsCrossExRatio}`);
 });
 
 

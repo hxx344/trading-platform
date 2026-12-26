@@ -20,6 +20,7 @@ import {
   round2,
   round4,
   round6,
+  selectLegSpreadBps,
   stabilityGradeRank,
   venueDisplayName,
   venueIndexOf,
@@ -42,13 +43,19 @@ import {
   normalizeMultiLegQuery,
   parseAnchorSymbolInput,
   type FundingArbMultiLegView,
+  type MultiLegAdlRiskLevel,
+  type MultiLegAssetTier,
   type MultiLegCandidateRow,
   type MultiLegCompositeScore,
   type MultiLegCount,
+  type MultiLegCrossExCatalogItem,
+  type MultiLegCrossExMode,
+  type MultiLegCrossExSource,
   type MultiLegKpiSummary,
   type MultiLegPairBreakdown,
   type MultiLegPairCount,
   type MultiLegPairRole,
+  type MultiLegQualityMetrics,
   type MultiLegQuery,
   type MultiLegSampleSeries,
   type MultiLegSolverDiagnostics,
@@ -79,8 +86,316 @@ const MIN_GUARANTEED_PROPOSALS = 30;
 const MIN_INTRA_VENUE_HEDGE_CORR = 0.10;
 /** 作为保证金护盾腿允许容忍的最低单对年化费差（-20% APR），总体组合毛费差仍须严格 > 0。 */
 const MIN_SHIELD_EDGE_ANN = -0.20;
+/** CrossEx 合约目录缓存有效寿命（30 分钟，遵循 L208 真实源时间判龄）。 */
+const CROSSEX_CATALOG_STALE_MS = 30 * 60_000;
+/** CrossEx 保证金预留率（与 src/crossex/pair-pricing.ts RESERVE_RATE = 0.001 对齐）。 */
+const CROSSEX_RESERVE_RATE = 0.001;
+/** CrossEx 支持建仓对冲的 5 家底层场所映射到 fundingArb 场所 ID。 */
+const CROSSEX_STATIC_VENUES: ReadonlySet<FundingArbVenueId> = new Set<FundingArbVenueId>([
+  'gate',
+  'binance',
+  'okx',
+  'bybit',
+  'hyperliquid',
+  'hl-xyz',
+]);
+
+const BLUECHIP_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set(['BTC', 'ETH']);
+const LARGE_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set([
+  'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'TRX', 'LINK', 'AVAX', 'LTC', 'BCH', 'TON', 'SUI', 'HYPE',
+]);
+const ESTABLISHED_MID_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set([
+  'DOT', 'NEAR', 'APT', 'ARB', 'OP', 'UNI', 'AAVE', 'ETC', 'XLM', 'HBAR', 'ICP', 'FIL',
+  'INJ', 'SEI', 'TIA', 'LDO', 'JUP', 'ENA', 'WLD', 'ONDO', 'TAO', 'RENDER', 'PYTH',
+  'PENDLE', 'ATOM', 'MNT', 'CRO',
+]);
+const BLUECHIP_EQUITY_SYMBOLS: ReadonlySet<string> = new Set([
+  'SPY', 'QQQ', 'NVDA', 'AAPL', 'MSFT', 'AMZN', 'GOOGL', 'GOOG', 'META', 'TSLA',
+]);
+const LARGE_EQUITY_SYMBOLS: ReadonlySet<string> = new Set([
+  'AMD', 'NFLX', 'AVGO', 'COIN', 'MSTR', 'PLTR', 'TQQQ', 'SQQQ', 'SOXL', 'SOXS', 'EWY', 'KORU', 'IWM', 'GLD',
+]);
+const ASSET_TIER_RANK: Readonly<Record<MultiLegAssetTier, number>> = Object.freeze({
+  bluechip: 3,
+  large: 2,
+  mid: 1,
+  small: 0,
+});
 
 const nowPerf = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+const clamp01 = (v: number): number => (!Number.isFinite(v) ? 0 : Math.max(0, Math.min(1, v)));
+const posFinite = (v: number | null | undefined): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+
+interface AssetCapacityProfile {
+  tier: MultiLegAssetTier;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  /** 估值计算口径 = fdvUsd ?? marketCapUsd（兼容 ETH/DOGE 等无固定上限币种；两者均缺失时严格为 null）。 */
+  effectiveValUsd: number | null;
+  totalOiUsd: number | null;
+  totalVolume24hUsd: number | null;
+  isHighCapacity: boolean;
+  capacityPrior: number;
+}
+
+interface CrossExVenueEntry {
+  venue: FundingArbVenueId;
+  supportCross: boolean;
+  defaultLeverage: number;
+  explicitMaxLeverage: number | null;
+}
+
+interface CrossExBenchmarkContext {
+  source: MultiLegCrossExSource;
+  byAssetIdx: ReadonlyArray<ReadonlyMap<FundingArbVenueId, CrossExVenueEntry>>;
+}
+
+function normalizeFdvLogScore(valUsd: number): number {
+  // $50M (10^7.7) -> 0，$500B (10^11.7) -> 1.0
+  return clamp01((Math.log10(Math.max(1, valUsd)) - 7.7) / 4.0);
+}
+
+function buildAssetCapacityProfiles(
+  universe: CategoryReturnUniverse,
+  options: MultiLegSolverOptions,
+): AssetCapacityProfile[] {
+  const { profiles } = universe;
+  const out = new Array<AssetCapacityProfile>(profiles.length);
+  for (let idx = 0; idx < profiles.length; idx++) {
+    const p = profiles[idx]!;
+    const sym = p.symbol.toUpperCase();
+    const hint = options.lookupAssetMetrics?.(p.assetKey, p.symbol, p.category) ?? null;
+    const fdvUsd = posFinite(hint?.fdvUsd);
+    const marketCapUsd = posFinite(hint?.marketCapUsd);
+    const effectiveValUsd = fdvUsd ?? marketCapUsd;
+    const totalOiUsd = posFinite(hint?.totalOiUsd);
+    const totalVolume24hUsd = posFinite(hint?.totalVolume24hUsd);
+
+    let tier: MultiLegAssetTier = 'small';
+    if (p.category === 'crypto') {
+      if (effectiveValUsd !== null && effectiveValUsd < 500_000_000) {
+        tier = 'small';
+      } else if (
+        (BLUECHIP_CRYPTO_SYMBOLS.has(sym) && (effectiveValUsd === null || effectiveValUsd >= 20_000_000_000))
+        || (effectiveValUsd !== null && effectiveValUsd >= 80_000_000_000 && (totalOiUsd === null || totalOiUsd >= 200_000_000))
+      ) {
+        tier = 'bluechip';
+      } else if (
+        (LARGE_CRYPTO_SYMBOLS.has(sym) && (effectiveValUsd === null || effectiveValUsd >= 2_000_000_000))
+        || (effectiveValUsd !== null && effectiveValUsd >= 8_000_000_000)
+        || (effectiveValUsd === null && totalOiUsd !== null && totalOiUsd >= 150_000_000)
+      ) {
+        tier = 'large';
+      } else if (
+        (ESTABLISHED_MID_CRYPTO_SYMBOLS.has(sym) && (effectiveValUsd === null || effectiveValUsd >= 500_000_000))
+        || (effectiveValUsd !== null && effectiveValUsd >= 1_000_000_000)
+        || (effectiveValUsd === null && totalOiUsd !== null && totalOiUsd >= 25_000_000)
+      ) {
+        tier = 'mid';
+      } else {
+        tier = 'small';
+      }
+    } else {
+      if (effectiveValUsd !== null && effectiveValUsd < 500_000_000) {
+        tier = 'small';
+      } else if (BLUECHIP_EQUITY_SYMBOLS.has(sym) || (effectiveValUsd !== null && effectiveValUsd >= 100_000_000_000)) {
+        tier = 'bluechip';
+      } else if (LARGE_EQUITY_SYMBOLS.has(sym) || (effectiveValUsd !== null && effectiveValUsd >= 10_000_000_000)) {
+        tier = 'large';
+      } else if (p.standaloneDailyVol <= 0.08) {
+        tier = 'mid';
+      } else {
+        tier = 'small';
+      }
+    }
+
+    const isHighCapacity = tier === 'bluechip'
+      || tier === 'large'
+      || (effectiveValUsd !== null && effectiveValUsd >= 5_000_000_000)
+      || (totalOiUsd !== null && totalOiUsd >= 100_000_000);
+    const valBase = effectiveValUsd !== null
+      ? normalizeFdvLogScore(effectiveValUsd)
+      : (tier === 'bluechip' ? 0.90 : tier === 'large' ? 0.72 : tier === 'mid' ? 0.44 : 0.12);
+    const lowVolBase = Math.exp(-Math.max(0, p.standaloneDailyVol - 0.03) / 0.16);
+    const capacityPrior = clamp01(0.72 * valBase + 0.28 * lowVolBase);
+
+    out[idx] = {
+      tier,
+      fdvUsd,
+      marketCapUsd,
+      effectiveValUsd,
+      totalOiUsd,
+      totalVolume24hUsd,
+      isHighCapacity,
+      capacityPrior,
+    };
+  }
+  return out;
+}
+
+function mapCrossExCatalogVenue(item: MultiLegCrossExCatalogItem): FundingArbVenueId | null {
+  const v = item.venue.trim().toUpperCase();
+  if (v === 'GATE') return 'gate';
+  if (v === 'BINANCE') return 'binance';
+  if (v === 'OKX') return 'okx';
+  if (v === 'BYBIT') return 'bybit';
+  if (v === 'HYPERLIQUID') return item.tag === 'xyz' ? 'hl-xyz' : 'hyperliquid';
+  return null;
+}
+
+function buildCrossExBenchmarkContext(
+  universe: CategoryReturnUniverse,
+  evalNow: number,
+  options: MultiLegSolverOptions,
+): CrossExBenchmarkContext {
+  const rawCat = options.crossExCatalog ?? null;
+  const hasLive = rawCat !== null
+    && Number.isFinite(rawCat.at)
+    && rawCat.at <= evalNow + 5_000
+    && evalNow - rawCat.at <= CROSSEX_CATALOG_STALE_MS;
+
+  const byAssetIdx: Array<Map<FundingArbVenueId, CrossExVenueEntry>> = new Array(universe.profiles.length);
+
+  if (hasLive && rawCat) {
+    const byBase = new Map<string, CrossExVenueEntry[]>();
+    for (const item of rawCat.items) {
+      if (!item.maxLimit || !item.maxMarket) continue;
+      const mappedVenue = mapCrossExCatalogVenue(item);
+      if (!mappedVenue) continue;
+      const defLev = Number(item.defaultLeverage);
+      if (!Number.isFinite(defLev) || defLev < 1) continue;
+      const rawMax = item.maxLeverage !== undefined && item.maxLeverage !== null && String(item.maxLeverage).trim() !== ''
+        ? Number(item.maxLeverage)
+        : Number.NaN;
+      const explicitMaxLeverage = Number.isFinite(rawMax) && rawMax >= 1 ? rawMax : null;
+      const normBase = item.base.replace(/^[A-Z0-9]+:/i, '').trim().toUpperCase();
+      if (!normBase) continue;
+      let list = byBase.get(normBase);
+      if (!list) {
+        list = [];
+        byBase.set(normBase, list);
+      }
+      list.push({
+        venue: mappedVenue,
+        supportCross: Boolean(item.supportCross),
+        defaultLeverage: defLev,
+        explicitMaxLeverage,
+      });
+    }
+
+    for (let idx = 0; idx < universe.profiles.length; idx++) {
+      const p = universe.profiles[idx]!;
+      const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
+      const matches = byBase.get(p.symbol.toUpperCase()) ?? [];
+      for (const entry of matches) {
+        if (p.category === 'crypto' && entry.venue === 'hl-xyz') continue;
+        const prev = map.get(entry.venue);
+        if (
+          !prev
+          || (!prev.supportCross && entry.supportCross)
+          || (prev.supportCross === entry.supportCross && entry.defaultLeverage > prev.defaultLeverage)
+        ) {
+          map.set(entry.venue, entry);
+        }
+      }
+      byAssetIdx[idx] = map;
+    }
+    return { source: 'live_catalog', byAssetIdx };
+  }
+
+  for (let idx = 0; idx < universe.profiles.length; idx++) {
+    const p = universe.profiles[idx]!;
+    const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
+    for (const leg of p.legs) {
+      if (!CROSSEX_STATIC_VENUES.has(leg.venue)) continue;
+      if (p.category === 'crypto' && leg.venue === 'hl-xyz') continue;
+      map.set(leg.venue, {
+        venue: leg.venue,
+        supportCross: leg.venue !== 'hl-xyz',
+        defaultLeverage: 10,
+        explicitMaxLeverage: null,
+      });
+    }
+    byAssetIdx[idx] = map;
+  }
+  return { source: 'static_fallback', byAssetIdx };
+}
+
+function evaluatePairCrossExBenchmark(
+  cxCtx: CrossExBenchmarkContext,
+  assetIdx: number,
+  category: FundingArbCategory,
+  symbol: string,
+  longVenue: FundingArbVenueId,
+  shortVenue: FundingArbVenueId,
+  dailyVolP: number,
+  query: MultiLegQuery,
+  options: MultiLegSolverOptions,
+): {
+  available: boolean;
+  unitReqCx: number | null;
+  effectiveLeverage: number | null;
+  supportCross: boolean;
+} {
+  const venueMap = cxCtx.byAssetIdx[assetIdx];
+  if (!venueMap || venueMap.size < 2) {
+    return { available: false, unitReqCx: null, effectiveLeverage: null, supportCross: false };
+  }
+  const ordered = [...venueMap.values()].sort((a, b) => (b.supportCross ? 1 : 0) - (a.supportCross ? 1 : 0));
+  let legA: CrossExVenueEntry;
+  let legB: CrossExVenueEntry;
+  if (venueMap.has(longVenue) && venueMap.has(shortVenue) && longVenue !== shortVenue) {
+    legA = venueMap.get(longVenue)!;
+    legB = venueMap.get(shortVenue)!;
+  } else if (venueMap.has(longVenue)) {
+    legA = venueMap.get(longVenue)!;
+    legB = ordered.find(item => item.venue !== legA.venue) ?? ordered[0]!;
+  } else if (venueMap.has(shortVenue)) {
+    legB = venueMap.get(shortVenue)!;
+    legA = ordered.find(item => item.venue !== legB.venue) ?? ordered[0]!;
+  } else {
+    legA = ordered[0]!;
+    legB = ordered[1]!;
+  }
+
+  const mA = resolveVenueLegMargin(legA.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides);
+  const mB = resolveVenueLegMargin(legB.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides);
+  const capA = legA.explicitMaxLeverage !== null
+    ? legA.explicitMaxLeverage
+    : Math.max(legA.defaultLeverage, mA.physicalMaxLeverage);
+  const capB = legB.explicitMaxLeverage !== null
+    ? legB.explicitMaxLeverage
+    : Math.max(legB.defaultLeverage, mB.physicalMaxLeverage);
+  const effLevA = Math.max(1, Math.min(query.maxLeverage, capA));
+  const effLevB = Math.max(1, Math.min(query.maxLeverage, capB));
+
+  const imA = 1 / effLevA + CROSSEX_RESERVE_RATE;
+  const imB = 1 / effLevB + CROSSEX_RESERVE_RATE;
+  const mmA = mA.mmr + CROSSEX_RESERVE_RATE;
+  const mmB = mB.mmr + CROSSEX_RESERVE_RATE;
+  const bufferFactor = 1 + query.bufferPct / 100;
+  const bothCross = legA.supportCross && legB.supportCross;
+
+  let unitReqCx: number;
+  if (bothCross) {
+    const basisVol = Math.max(0.004, 0.18 * dailyVolP);
+    unitReqCx = Math.max((mmA + mmB) + query.safetySigma * basisVol, (imA + imB) * bufferFactor);
+  } else {
+    const reqA = Math.max(mmA + query.safetySigma * dailyVolP, imA * bufferFactor);
+    const reqB = Math.max(mmB + query.safetySigma * dailyVolP, imB * bufferFactor);
+    unitReqCx = reqA + reqB;
+  }
+  if (!Number.isFinite(unitReqCx) || unitReqCx <= 0) {
+    return { available: false, unitReqCx: null, effectiveLeverage: null, supportCross: false };
+  }
+  return {
+    available: true,
+    unitReqCx,
+    effectiveLeverage: round2(1 / unitReqCx),
+    supportCross: bothCross,
+  };
+}
 
 interface DirectedPairEdge {
   edgeId: number;
@@ -115,7 +430,9 @@ interface DirectedPairEdge {
   shortEffMaxLev: number;
   longMmr: number;
   shortMmr: number;
-  /** 启发式质量分（兼顾收息、低磨损与完整成本）。 */
+  /** 是否属于高容量 / 蓝筹主流标的边（用于双通道保底留边，防止被脉冲高息小币挤出候选束）。 */
+  isHighCapacity: boolean;
+  /** 启发式质量分（兼顾对数饱和收息、大容量先验、低磨损与完整成本）。 */
   edgeScore: number;
 }
 
@@ -282,6 +599,7 @@ function projectSimplexBounded(weights: Float64Array, minShare: number, maxShare
  */
 function buildDirectedEdges(
   universe: CategoryReturnUniverse,
+  assetCaps: readonly AssetCapacityProfile[],
   query: MultiLegQuery,
   evalNow: number,
   options: MultiLegSolverOptions,
@@ -407,8 +725,17 @@ function buildDirectedEdges(
 
         const wearAnnPenalty = wearBps !== null ? (wearBps / 10_000) * holdFactor : 0.15;
         const effLevHint = 2 / (1 / longMargin.effectiveMaxLeverage + 1 / shortMargin.effectiveMaxLeverage);
-        const edgeScore = (previewEffectiveAnn - wearAnnPenalty) * (1 + 0.04 * Math.min(effLevHint, 15))
-          - (costComplete ? 0 : 0.25);
+        const capProf = assetCaps[assetIdx]!;
+        const netPreview = previewEffectiveAnn - wearAnnPenalty;
+        const dampedCarry = netPreview >= 0
+          ? Math.log1p(netPreview / 0.15) * 0.28
+          : netPreview * 1.15;
+        const maxLegAbsAnn = Math.max(Math.abs(longLeg.annualized), Math.abs(shortLeg.annualized));
+        const crowdingPenalty = Math.min(0.45, Math.max(0, maxLegAbsAnn - 0.60) * 0.12);
+        const edgeScore = dampedCarry * (1 + 0.03 * Math.min(effLevHint, 15))
+          + 0.52 * capProf.capacityPrior
+          - crowdingPenalty
+          - (costComplete ? 0 : 0.35);
 
         const edge: DirectedPairEdge = {
           edgeId: nextEdgeId++,
@@ -442,6 +769,7 @@ function buildDirectedEdges(
           shortEffMaxLev: shortMargin.effectiveMaxLeverage,
           longMmr: longMargin.mmr,
           shortMmr: shortMargin.mmr,
+          isHighCapacity: capProf.isHighCapacity,
           edgeScore,
         };
 
@@ -481,36 +809,65 @@ function buildDirectedEdges(
   }
 
   for (const list of byVenuePair.values()) {
-    capEdgesPreservingAnchor(list, 10, anchorAssetIdx, 1);
+    capEdgesDualChannel(list, 14, 5, anchorAssetIdx, 2);
   }
   for (const list of outgoingByVenue.values()) {
-    capEdgesPreservingAnchor(list, 24, anchorAssetIdx, 6);
+    capEdgesDualChannel(list, 28, 10, anchorAssetIdx, 6);
   }
 
   return { allEdges, byVenuePair, outgoingByVenue };
 }
 
-function capEdgesPreservingAnchor(
+/**
+ * 双通道保底留边：
+ * 1) 优先保底最多 minHighCap 条高容量（BTC/ETH/大市值/高 OI）候选边，防止被 10+ 个高脉冲妖币挤出拓扑搜索池；
+ * 2) 其余槽位按 edgeScore 择优补齐至 cap；
+ * 3) 若指定了 anchorAssetIdx 且锚定边在 cap 之外，额外追加最多 maxExtraAnchor 条锚定边。
+ */
+function capEdgesDualChannel(
   list: DirectedPairEdge[],
   cap: number,
+  minHighCap: number,
   anchorAssetIdx: number | null,
   maxExtraAnchor: number,
 ): void {
   list.sort((a, b) => b.edgeScore - a.edgeScore);
   if (list.length <= cap) return;
-  if (anchorAssetIdx === null || maxExtraAnchor <= 0) {
-    list.length = cap;
-    return;
-  }
-  const extras: DirectedPairEdge[] = [];
-  for (let i = cap; i < list.length && extras.length < maxExtraAnchor; i++) {
-    if (list[i]!.assetIdx === anchorAssetIdx) {
-      extras.push(list[i]!);
+
+  const picked = new Set<number>();
+  const kept: DirectedPairEdge[] = [];
+
+  for (let i = 0; i < list.length && kept.length < minHighCap; i++) {
+    const e = list[i]!;
+    if (e.isHighCapacity) {
+      kept.push(e);
+      picked.add(e.edgeId);
     }
   }
-  list.length = cap;
-  for (let i = 0; i < extras.length; i++) {
-    list.push(extras[i]!);
+  for (let i = 0; i < list.length && kept.length < cap; i++) {
+    const e = list[i]!;
+    if (!picked.has(e.edgeId)) {
+      kept.push(e);
+      picked.add(e.edgeId);
+    }
+  }
+  kept.sort((a, b) => b.edgeScore - a.edgeScore);
+
+  if (anchorAssetIdx !== null && maxExtraAnchor > 0) {
+    let addedAnchor = 0;
+    for (let i = 0; i < list.length && addedAnchor < maxExtraAnchor; i++) {
+      const e = list[i]!;
+      if (e.assetIdx === anchorAssetIdx && !picked.has(e.edgeId)) {
+        kept.push(e);
+        picked.add(e.edgeId);
+        addedAnchor++;
+      }
+    }
+  }
+
+  list.length = 0;
+  for (let i = 0; i < kept.length; i++) {
+    list.push(kept[i]!);
   }
 }
 
@@ -520,11 +877,30 @@ function selectBeamEdges(
   anchorAssetIdx: number | null,
 ): readonly DirectedPairEdge[] {
   if (list.length <= cap) return list;
-  const base = list.slice(0, cap);
-  if (anchorAssetIdx === null) return base;
-  for (let i = cap; i < list.length; i++) {
-    if (list[i]!.assetIdx === anchorAssetIdx) {
-      base.push(list[i]!);
+  const minHighCap = Math.min(3, Math.ceil(cap * 0.45));
+  const picked = new Set<number>();
+  const base: DirectedPairEdge[] = [];
+  for (let i = 0; i < list.length && base.length < minHighCap; i++) {
+    const e = list[i]!;
+    if (e.isHighCapacity) {
+      base.push(e);
+      picked.add(e.edgeId);
+    }
+  }
+  for (let i = 0; i < list.length && base.length < cap; i++) {
+    const e = list[i]!;
+    if (!picked.has(e.edgeId)) {
+      base.push(e);
+      picked.add(e.edgeId);
+    }
+  }
+  if (anchorAssetIdx !== null) {
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i]!;
+      if (e.assetIdx === anchorAssetIdx && !picked.has(e.edgeId)) {
+        base.push(e);
+        picked.add(e.edgeId);
+      }
     }
   }
   return base;
@@ -1072,8 +1448,20 @@ function generateTopologyProposals(
 interface HomogeneousHistoryEvaluation {
   basisUsed: FundingArbMetricBasis;
   pairHistoryAnn: (number | null)[];
+  pairStdAnn: (number | null)[];
   pairHistorySource: FundingArbStabilitySource | null;
   stability: MultiLegStabilityMetrics;
+}
+
+function quantileSorted(sorted: Float64Array, q: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  if (n === 1) return sorted[0]!;
+  const pos = Math.max(0, Math.min(n - 1, q * (n - 1)));
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, lo + 1);
+  const frac = pos - lo;
+  return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
 }
 
 /**
@@ -1136,6 +1524,10 @@ function evaluatePortfolioHistoryAndStability(
   // 2) 在 2K 条单腿 15m 序列的全体共同时间桶上合成加权多腿费率序列（复用类别内单腿 15m 网格缓存，消除跨候选重复解码）
   let sampledStab: ReturnType<typeof computePairStabilityFromArrays> = null;
   let sampledPairMeans: number[] | null = null;
+  let pairStdAnn: (number | null)[] = new Array<number | null>(k).fill(null);
+  let iqrNetAnn: number | null = null;
+  let p10NetAnn: number | null = null;
+  let maxPairStdAnn: number | null = null;
   if (options.getLegSeries) {
     const { cutoff, refBucketAt } = universe;
     const { gridLen, wordCount } = evalCache;
@@ -1163,7 +1555,9 @@ function evaluatePortfolioHistoryAndStability(
       const ats: number[] = [];
       const portLongAnns: number[] = [];
       const portShortAnns: number[] = [];
+      const portNetDiffs: number[] = [];
       const pairSums = new Float64Array(k);
+      const pairSumSq = new Float64Array(k);
 
       for (let w = 0; w < wordCount; w++) {
         let word = commonBucketMask[w]!;
@@ -1180,12 +1574,15 @@ function evaluatePortfolioHistoryAndStability(
             const lRate = legRateRows[2 * p]![slot]!;
             const sRate = legRateRows[2 * p + 1]![slot]!;
             const wp = weights[p]!;
+            const diffP = sRate - lRate;
             wLong += wp * lRate;
             wShort += wp * sRate;
-            pairSums[p] += sRate - lRate;
+            pairSums[p] += diffP;
+            pairSumSq[p] += diffP * diffP;
           }
           portLongAnns.push(wLong);
           portShortAnns.push(wShort);
+          portNetDiffs.push(wShort - wLong);
         }
       }
 
@@ -1203,7 +1600,21 @@ function evaluatePortfolioHistoryAndStability(
           currentWeightedNetAnn,
         );
         if (sampledStab?.sufficient) {
-          sampledPairMeans = Array.from(pairSums, s => round6(s / ats.length));
+          const n = ats.length;
+          sampledPairMeans = Array.from(pairSums, s => round6(s / n));
+          const sortedDiffs = Float64Array.from(portNetDiffs);
+          sortedDiffs.sort();
+          iqrNetAnn = round6(Math.max(0, quantileSorted(sortedDiffs, 0.75) - quantileSorted(sortedDiffs, 0.25)));
+          p10NetAnn = round6(quantileSorted(sortedDiffs, 0.10));
+          let worstPairStd = 0;
+          pairStdAnn = new Array<number | null>(k);
+          for (let p = 0; p < k; p++) {
+            const meanP = pairSums[p]! / n;
+            const stdP = round6(Math.sqrt(Math.max(0, pairSumSq[p]! / n - meanP * meanP)));
+            pairStdAnn[p] = stdP;
+            if (stdP > worstPairStd) worstPairStd = stdP;
+          }
+          maxPairStdAnn = round6(worstPairStd);
         }
       }
     }
@@ -1255,6 +1666,7 @@ function evaluatePortfolioHistoryAndStability(
   return {
     basisUsed,
     pairHistoryAnn,
+    pairStdAnn,
     pairHistorySource,
     stability: {
       window,
@@ -1265,6 +1677,9 @@ function evaluatePortfolioHistoryAndStability(
       spanHours: sampledStab?.spanHours ?? 0,
       meanNetAnn,
       stdNetAnn,
+      iqrNetAnn,
+      p10NetAnn,
+      maxPairStdAnn,
       sharpeRatio,
       sameDirPct: sampledStab?.sameDirPct ?? null,
       flips: sampledStab?.flips ?? 0,
@@ -1283,6 +1698,8 @@ function evaluatePortfolioHistoryAndStability(
 function optimizeAndEvaluateProposal(
   proposal: TopologyProposal,
   universe: CategoryReturnUniverse,
+  assetCaps: readonly AssetCapacityProfile[],
+  cxCtx: CrossExBenchmarkContext,
   query: MultiLegQuery,
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
@@ -1903,7 +2320,7 @@ function optimizeAndEvaluateProposal(
     };
   }
 
-  // 组装逐标的跨所对拆解表（兼容 NativeJumpInput）
+  // 组装逐标的跨所对拆解表（兼容 NativeJumpInput），同时聚合 CrossEx 同口径杠杆基准与容量/抗 ADL 指标
   let maxPairEffAnn = -Infinity;
   for (let p = 0; p < k; p++) {
     const pHist = historyEval.pairHistoryAnn[p]!;
@@ -1911,7 +2328,32 @@ function optimizeAndEvaluateProposal(
     if (pEff > maxPairEffAnn) maxPairEffAnn = pEff;
   }
 
+  let worstAssetTier: MultiLegAssetTier = 'bluechip';
+  let allPairsHaveFdv = true;
+  let minFdvVal = Infinity;
+  let weightedLogFdvSum = 0;
+  let weightedLogFdvWeight = 0;
+  let bottleneckOiVal = Infinity;
+  let hasAnyLegOi = false;
+  let minAssetTotalOiVal = Infinity;
+  let hasAllAssetTotalOi = true;
+  let bottleneckVolVal = Infinity;
+  let hasAnyLegVol = false;
+  let allLegsHaveLiq = true;
+  let maxNotionalToOiPctVal = 0;
+  let hasAnyNotionalToOi = false;
+  let maxLegSpreadBpsVal = 0;
+  let hasAllLegSpreads = true;
+  let maxAbsLegAnn = 0;
+  let maxPairDailyVol = 0;
+
+  let cxCoveredCount = 0;
+  let cxCoveredWeight = 0;
+  let cxCoveredUnitReq = 0;
+
   const pairs: MultiLegPairBreakdown[] = new Array(k);
+  const pairFallbackFdvScores = new Float64Array(k);
+
   for (let p = 0; p < k; p++) {
     const edge = edges[p]!;
     const wp = weights[p]!;
@@ -1924,6 +2366,112 @@ function optimizeAndEvaluateProposal(
       : (pEff <= 0.02 || pEff < maxPairEffAnn * 0.25)
         ? 'margin_shield'
         : 'primary_carry';
+
+    const capProf = assetCaps[edge.assetIdx]!;
+    if (ASSET_TIER_RANK[capProf.tier] < ASSET_TIER_RANK[worstAssetTier]) {
+      worstAssetTier = capProf.tier;
+    }
+    if (capProf.effectiveValUsd !== null) {
+      if (capProf.effectiveValUsd < minFdvVal) minFdvVal = capProf.effectiveValUsd;
+      weightedLogFdvSum += wp * Math.log(capProf.effectiveValUsd);
+      weightedLogFdvWeight += wp;
+      pairFallbackFdvScores[p] = normalizeFdvLogScore(capProf.effectiveValUsd);
+    } else {
+      allPairsHaveFdv = false;
+      pairFallbackFdvScores[p] = capProf.tier === 'bluechip'
+        ? 0.86
+        : capProf.tier === 'large'
+          ? 0.66
+          : capProf.tier === 'mid'
+            ? 0.42
+            : 0.12;
+    }
+
+    if (capProf.totalOiUsd !== null) {
+      if (capProf.totalOiUsd < minAssetTotalOiVal) minAssetTotalOiVal = capProf.totalOiUsd;
+    } else {
+      hasAllAssetTotalOi = false;
+    }
+
+    const longLiq = options.lookupLegLiquidity?.(edge.longLeg) ?? null;
+    const shortLiq = options.lookupLegLiquidity?.(edge.shortLeg) ?? null;
+    const longOi = posFinite(longLiq?.openInterestUsd) ?? (edge.longLeg.venue === 'variational' ? posFinite(edge.longLeg.openInterestUsd) : null);
+    const shortOi = posFinite(shortLiq?.openInterestUsd) ?? (edge.shortLeg.venue === 'variational' ? posFinite(edge.shortLeg.openInterestUsd) : null);
+    const longVol = posFinite(longLiq?.volume24hUsd) ?? (edge.longLeg.venue === 'variational' ? posFinite(edge.longLeg.volume24hUsd) : null);
+    const shortVol = posFinite(shortLiq?.volume24hUsd) ?? (edge.shortLeg.venue === 'variational' ? posFinite(edge.shortLeg.volume24hUsd) : null);
+
+    if (longOi === null || shortOi === null) {
+      if (longVol === null || shortVol === null) allLegsHaveLiq = false;
+    }
+    if (longOi !== null) {
+      hasAnyLegOi = true;
+      if (longOi < bottleneckOiVal) bottleneckOiVal = longOi;
+      const pct = (pNotional / longOi) * 100;
+      if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
+      hasAnyNotionalToOi = true;
+    }
+    if (shortOi !== null) {
+      hasAnyLegOi = true;
+      if (shortOi < bottleneckOiVal) bottleneckOiVal = shortOi;
+      const pct = (pNotional / shortOi) * 100;
+      if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
+      hasAnyNotionalToOi = true;
+    }
+    if (longOi === null && shortOi === null && capProf.totalOiUsd !== null) {
+      const openVenues = Math.max(2, universe.profiles[edge.assetIdx]!.legs.length);
+      const estVenueOi = capProf.totalOiUsd / openVenues;
+      if (estVenueOi > 0) {
+        const pct = (pNotional / estVenueOi) * 100;
+        if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
+        hasAnyNotionalToOi = true;
+      }
+    }
+    if (longVol !== null) {
+      hasAnyLegVol = true;
+      if (longVol < bottleneckVolVal) bottleneckVolVal = longVol;
+    }
+    if (shortVol !== null) {
+      hasAnyLegVol = true;
+      if (shortVol < bottleneckVolVal) bottleneckVolVal = shortVol;
+    }
+
+    const minLegOiUsd = longOi !== null && shortOi !== null
+      ? round2(Math.min(longOi, shortOi))
+      : (longOi !== null ? round2(longOi) : (shortOi !== null ? round2(shortOi) : null));
+    const minLegVolume24hUsd = longVol !== null && shortVol !== null
+      ? round2(Math.min(longVol, shortVol))
+      : (longVol !== null ? round2(longVol) : (shortVol !== null ? round2(shortVol) : null));
+
+    const rawLongSpread = selectLegSpreadBps(edge.longLeg, query.varTier);
+    const rawShortSpread = selectLegSpreadBps(edge.shortLeg, query.varTier);
+    if (rawLongSpread === null || rawShortSpread === null) {
+      hasAllLegSpreads = false;
+    }
+    if (rawLongSpread !== null && rawLongSpread > maxLegSpreadBpsVal) maxLegSpreadBpsVal = rawLongSpread;
+    if (rawShortSpread !== null && rawShortSpread > maxLegSpreadBpsVal) maxLegSpreadBpsVal = rawShortSpread;
+
+    const absL = Math.abs(edge.longAnn);
+    const absS = Math.abs(edge.shortAnn);
+    if (absL > maxAbsLegAnn) maxAbsLegAnn = absL;
+    if (absS > maxAbsLegAnn) maxAbsLegAnn = absS;
+    if (dailyVol[p]! > maxPairDailyVol) maxPairDailyVol = dailyVol[p]!;
+
+    const cxBench = evaluatePairCrossExBenchmark(
+      cxCtx,
+      edge.assetIdx,
+      edge.category,
+      edge.symbol,
+      edge.longVenue,
+      edge.shortVenue,
+      dailyVol[p]!,
+      query,
+      options,
+    );
+    if (cxBench.available && cxBench.unitReqCx !== null) {
+      cxCoveredCount++;
+      cxCoveredWeight += wp;
+      cxCoveredUnitReq += wp * cxBench.unitReqCx;
+    }
 
     pairs[p] = {
       assetKey: edge.assetKey,
@@ -1961,12 +2509,96 @@ function optimizeAndEvaluateProposal(
       costComplete: edge.costComplete,
       missingCostNote: edge.missingCostNote,
       dailyVol: round4(dailyVol[p]!),
+      fdvUsd: capProf.effectiveValUsd !== null ? round2(capProf.effectiveValUsd) : null,
+      marketCapUsd: capProf.marketCapUsd !== null ? round2(capProf.marketCapUsd) : null,
+      totalOiUsd: capProf.totalOiUsd !== null ? round2(capProf.totalOiUsd) : null,
+      minLegOiUsd,
+      minLegVolume24hUsd,
+      pairStdAnn: historyEval.pairStdAnn[p] ?? null,
+      crossExAvailable: cxBench.available,
+      crossExEffectiveLeverage: cxBench.effectiveLeverage,
+      crossExSupportCross: cxBench.supportCross,
     };
   }
 
   const effSingleLev = singleSideNotionalUsd / marginDenom;
   const worstVolRedPct = round2(worstVolReductionRatio * 100);
   const avgVolRedPct = round2((sumVolReductionRatio / eCount) * 100);
+
+  let crossExMode: MultiLegCrossExMode = 'none';
+  let crossExCoveragePct = 0;
+  let crossExEffectiveLeverage: number | null = null;
+  let vsCrossExRatio: number | null = null;
+  let belowCrossEx = false;
+  if (cxCoveredCount > 0 && cxCoveredUnitReq > 0) {
+    crossExMode = cxCoveredCount === k ? 'full' : 'partial';
+    crossExCoveragePct = round2(cxCoveredWeight * 100);
+    const cxEffLevRaw = cxCoveredWeight / cxCoveredUnitReq;
+    crossExEffectiveLeverage = round2(cxEffLevRaw);
+    vsCrossExRatio = round2(effSingleLev / cxEffLevRaw);
+    // L210 防跨档边界抖动：要求原生杠杆显著低于 CrossEx 基准（+0.05 绝对余量 & 0.98 比例余量）且 CrossEx 可覆盖 >=50% 权重
+    belowCrossEx = crossExCoveragePct >= 50 && (effSingleLev + 0.05 < cxEffLevRaw * 0.98);
+  }
+
+  const minFdvUsd = allPairsHaveFdv && Number.isFinite(minFdvVal) ? round2(minFdvVal) : null;
+  const weightedFdvUsd = weightedLogFdvWeight > 0
+    ? round2(Math.exp(weightedLogFdvSum / weightedLogFdvWeight))
+    : null;
+  const bottleneckOiUsd = hasAnyLegOi && Number.isFinite(bottleneckOiVal) ? round2(bottleneckOiVal) : null;
+  const minAssetTotalOiUsd = hasAllAssetTotalOi && Number.isFinite(minAssetTotalOiVal) ? round2(minAssetTotalOiVal) : null;
+  const bottleneckVolume24hUsd = hasAnyLegVol && Number.isFinite(bottleneckVolVal) ? round2(bottleneckVolVal) : null;
+  const maxNotionalToOiPct = hasAnyNotionalToOi ? round4(maxNotionalToOiPctVal) : null;
+  const maxLegSpreadBps = hasAllLegSpreads || maxLegSpreadBpsVal > 0 ? round2(maxLegSpreadBpsVal) : null;
+
+  // 抗 ADL 安全分（0–100）：惩罚单腿极端拥挤费率、高日波动、高持仓占 OI 比与宽点差薄盘口
+  const crowdingPart = maxAbsLegAnn <= 0.30
+    ? 35
+    : 35 * Math.exp(-(maxAbsLegAnn - 0.30) / 0.85);
+  const lowVolAdlPart = 30 * Math.exp(-Math.max(0, maxPairDailyVol - 0.025) / 0.065);
+  const tierBasePart = worstAssetTier === 'bluechip'
+    ? 10
+    : worstAssetTier === 'large'
+      ? 7.5
+      : worstAssetTier === 'mid'
+        ? 4.5
+        : 1.5;
+  const oiFootprintPart = maxNotionalToOiPct !== null
+    ? 10 * Math.exp(-Math.max(0, maxNotionalToOiPct - 0.05) / 0.45)
+    : (worstAssetTier === 'bluechip' ? 6.5 : worstAssetTier === 'large' ? 5.0 : worstAssetTier === 'mid' ? 3.0 : 1.5);
+  const spreadAdlPart = hasAllLegSpreads && maxLegSpreadBps !== null
+    ? 15 * Math.exp(-Math.max(0, maxLegSpreadBps - 2.0) / 12)
+    : 2;
+  const antiAdlScore = clamp100(crowdingPart + lowVolAdlPart + tierBasePart + oiFootprintPart + spreadAdlPart);
+  const adlRiskLevel: MultiLegAdlRiskLevel = antiAdlScore >= 72
+    ? 'low'
+    : antiAdlScore >= 45
+      ? 'medium'
+      : 'high';
+
+  let minFallbackFdvScore = 1;
+  let weightedFallbackFdvScore = 0;
+  for (let p = 0; p < k; p++) {
+    const s = pairFallbackFdvScores[p]!;
+    if (s < minFallbackFdvScore) minFallbackFdvScore = s;
+    weightedFallbackFdvScore += weights[p]! * s;
+  }
+
+  const quality: MultiLegQualityMetrics = {
+    assetTier: worstAssetTier,
+    isBlueChip: worstAssetTier === 'bluechip',
+    minFdvUsd,
+    weightedFdvUsd: allPairsHaveFdv ? weightedFdvUsd : null,
+    fdvComplete: allPairsHaveFdv,
+    bottleneckOiUsd,
+    minAssetTotalOiUsd,
+    bottleneckVolume24hUsd,
+    liquidityComplete: allLegsHaveLiq,
+    maxNotionalToOiPct,
+    maxLegSpreadBps: hasAllLegSpreads ? maxLegSpreadBps : null,
+    maxAbsLegAnn: round4(maxAbsLegAnn),
+    antiAdlScore,
+    adlRiskLevel,
+  };
 
   const utilization: MultiLegUtilizationMetrics = {
     capitalBudgetUsd: query.capitalUsd,
@@ -1982,6 +2614,12 @@ function optimizeAndEvaluateProposal(
     avgVenueVolReductionPct: avgVolRedPct,
     minVenueSafetySigma: round2(minVenueSafetySigma),
     maxVenueStress3SigmaPct: round2(maxVenueStress3SigmaPct),
+    crossExMode,
+    crossExCoveragePct,
+    crossExEffectiveLeverage,
+    vsCrossExRatio,
+    belowCrossEx,
+    crossExSource: cxCtx.source,
   };
 
   const yieldMetrics: MultiLegYieldMetrics = {
@@ -2013,10 +2651,24 @@ function optimizeAndEvaluateProposal(
     paybackHours,
   };
 
-  const score = computeCompositeScore(utilization, yieldMetrics, wear, historyEval.stability);
+  const score = computeCompositeScore(
+    quality,
+    utilization,
+    yieldMetrics,
+    wear,
+    historyEval.stability,
+    minFallbackFdvScore,
+    weightedFallbackFdvScore,
+  );
 
   const notes: string[] = [];
   if (!costComplete && wear.missingCostNote) notes.push(`磨损未完整核实：${wear.missingCostNote}`);
+  if (belowCrossEx && crossExEffectiveLeverage !== null) {
+    notes.push(`单边有效杠杆 ${round2(effSingleLev)}× 低于 CrossEx 同口径基准 ${crossExEffectiveLeverage}×，已降权后置`);
+  }
+  if (adlRiskLevel === 'high') {
+    notes.push('包含高波动或极端费率拥挤标的，自动减仓（ADL）暴露较高');
+  }
   if (query.execMode === 'maker') notes.push('挂单模式按零吃单摩擦测算，仅供参考');
   if (historyEval.basisUsed === 'current' && query.paybackBasis === 'hist') {
     notes.push('部分腿历史覆盖不足，已回退实时费差口径');
@@ -2044,6 +2696,7 @@ function optimizeAndEvaluateProposal(
     hasAnchor: anchorAssetIdx !== null && pairs.some(p => p.isAnchor),
     costComplete,
     score,
+    quality,
     utilization,
     yield: yieldMetrics,
     wear,
@@ -2060,70 +2713,143 @@ function clamp100(v: number): number {
 }
 
 function computeCompositeScore(
+  quality: MultiLegQualityMetrics,
   utilization: MultiLegUtilizationMetrics,
   yieldMetrics: MultiLegYieldMetrics,
   wear: MultiLegWearMetrics,
   stability: MultiLegStabilityMetrics,
+  minFallbackFdvScore: number,
+  weightedFallbackFdvScore: number,
 ): MultiLegCompositeScore {
-  const levPart = 40 * Math.min(
+  // 1) 容量、FDV 与低 ADL 风险支柱（0–100，权重 0.25）
+  const fdvPart = quality.fdvComplete && quality.minFdvUsd !== null && quality.weightedFdvUsd !== null
+    ? 40 * (0.65 * normalizeFdvLogScore(quality.minFdvUsd) + 0.35 * normalizeFdvLogScore(quality.weightedFdvUsd))
+    : 40 * (0.65 * minFallbackFdvScore + 0.35 * weightedFallbackFdvScore);
+  const oiDepthPart = quality.bottleneckOiUsd !== null
+    ? 14 * clamp01((Math.log10(Math.max(1, quality.bottleneckOiUsd)) - 5.5) / 3.5)
+    : quality.minAssetTotalOiUsd !== null
+      ? 11 * clamp01((Math.log10(Math.max(1, quality.minAssetTotalOiUsd)) - 6.0) / 3.5)
+      : (quality.assetTier === 'bluechip' ? 9.5 : quality.assetTier === 'large' ? 7.0 : quality.assetTier === 'mid' ? 4.5 : 1.8);
+  const volDepthPart = quality.bottleneckVolume24hUsd !== null
+    ? 8 * clamp01((Math.log10(Math.max(1, quality.bottleneckVolume24hUsd)) - 6.0) / 3.5)
+    : (quality.assetTier === 'bluechip' ? 5.5 : quality.assetTier === 'large' ? 4.0 : quality.assetTier === 'mid' ? 2.5 : 1.0);
+  const spreadDepthPart = quality.maxLegSpreadBps !== null
+    ? 8 * Math.exp(-Math.max(0, quality.maxLegSpreadBps - 1.5) / 10)
+    : 0;
+  const adlPart = 0.30 * quality.antiAdlScore;
+  const capacityScore = clamp100(fdvPart + oiDepthPart + volDepthPart + spreadDepthPart + adlPart);
+
+  // 2) 资金利用率与相对 CrossEx 优势支柱（0–100，权重 0.25）
+  const levPart = 35 * Math.min(
     1,
     Math.log1p(Math.max(0, utilization.effectiveSingleSideLeverage - 0.5)) / Math.log1p(9.5),
   );
-  const volRedPart = 35 * Math.min(1, Math.max(0, utilization.worstVenueVolReductionPct) / 65);
-  const savedPart = 25 * Math.min(1, Math.max(0, utilization.marginSavedPct) / 50);
-  const utilScore = clamp100(levPart + volRedPart + savedPart);
+  let vsCxPart: number;
+  if (utilization.vsCrossExRatio !== null) {
+    const r = Math.max(0, utilization.vsCrossExRatio);
+    vsCxPart = r >= 1
+      ? 26 + 14 * Math.min(1, (r - 1) / 0.45)
+      : 26 * Math.pow(r, 2.2);
+  } else {
+    vsCxPart = 18 + 22 * Math.min(1, Math.max(0, utilization.marginSavedPct) / 45);
+  }
+  const shieldPart = 17 * Math.min(1, Math.max(0, utilization.worstVenueVolReductionPct) / 60)
+    + 8 * Math.min(1, Math.max(0, utilization.marginSavedPct) / 45);
+  let utilScoreRaw = levPart + vsCxPart + shieldPart;
+  if (utilization.belowCrossEx) {
+    const penaltyFactor = Math.max(0.25, Math.min(0.75, Math.pow(Math.max(0, utilization.vsCrossExRatio ?? 0.5), 1.5)));
+    utilScoreRaw = Math.min(45, utilScoreRaw * penaltyFactor);
+  }
+  const utilScore = clamp100(utilScoreRaw);
 
+  // 3) 收益支柱（0–100，权重 0.16）：采用保守毛费差口径并对高息区做对数阻尼，杜绝脉冲费率拉满权重
   let yieldScoreRaw: number;
   if (wear.costComplete && yieldMetrics.netRoeAnn !== null) {
-    const roe = yieldMetrics.netRoeAnn;
-    yieldScoreRaw = roe <= 0
-      ? Math.max(0, 15 + roe * 50)
-      : 15 + 85 * (1 - Math.exp(-roe / 0.45));
+    const reqMargin = Math.max(1, utilization.requiredMarginUsd);
+    const conservativeGrossRoe = (utilization.singleSideNotionalUsd * yieldMetrics.grossConservativeAnn) / reqMargin;
+    const wearRoeDrag = wear.totalWearUsd !== null
+      ? (wear.totalWearUsd / reqMargin) * (8760 / Math.max(1, yieldMetrics.holdingHours))
+      : 0;
+    const conservativeNetRoe = Math.min(yieldMetrics.netRoeAnn, conservativeGrossRoe - wearRoeDrag);
+    if (conservativeNetRoe <= 0) {
+      yieldScoreRaw = Math.max(0, 12 + conservativeNetRoe * 45);
+    } else {
+      yieldScoreRaw = 12 + 88 * Math.min(
+        1,
+        Math.log1p(conservativeNetRoe / 0.18) / Math.log1p(3.5 / 0.18),
+      );
+    }
+    if (!stability.sufficient) {
+      yieldScoreRaw = Math.min(55, yieldScoreRaw);
+    }
   } else {
-    // 缺磨损证据时封顶收益子分，绝不把未扣磨损的毛收益当作高净 ROE
     yieldScoreRaw = Math.min(
-      45,
-      45 * (1 - Math.exp(-Math.max(0, yieldMetrics.grossConservativeAnn) / 0.50)),
+      40,
+      40 * (1 - Math.exp(-Math.max(0, yieldMetrics.grossConservativeAnn) / 0.50)),
     );
   }
   const yieldScore = clamp100(yieldScoreRaw);
 
+  // 4) 磨损支柱（0–100，权重 0.12）：70% 看绝对低往返磨损，30% 看封顶 80% APR 下的保守回本天数（防妖币借高息掩盖宽点差）
   let wearScoreRaw = 0;
   if (wear.costComplete && wear.totalWearBps !== null) {
-    const bpsPart = 50 * Math.exp(-Math.max(0, wear.totalWearBps) / 35);
+    const bpsPart = 70 * Math.exp(-Math.max(0, wear.totalWearBps) / 28);
     const holdDays = Math.max(0.5, yieldMetrics.holdingHours / 24);
-    const pbPart = wear.paybackDays !== null
-      ? 50 * Math.exp(-Math.max(0, wear.paybackDays) / (holdDays * 0.6))
+    const cappedAnnForWear = Math.min(Math.max(0, yieldMetrics.grossConservativeAnn), 0.80);
+    const normPaybackDays = wear.totalWearBps === 0
+      ? 0
+      : (cappedAnnForWear > 1e-6 ? ((wear.totalWearBps / 10_000) / (cappedAnnForWear / 8760)) / 24 : Infinity);
+    const pbPart = Number.isFinite(normPaybackDays)
+      ? 30 * Math.exp(-Math.max(0, normPaybackDays) / (holdDays * 0.6))
       : 0;
     wearScoreRaw = bpsPart + pbPart;
   }
   const wearScore = clamp100(wearScoreRaw);
 
+  // 5) 稳定性与低费率波动支柱（0–100，权重 0.22）：直接奖励低绝对费率标准差/IQR、正下分位 P10 与高所内相关性
   const gradeBase = stability.grade === 'high'
-    ? 45
+    ? 28
     : stability.grade === 'medium'
-      ? 31
+      ? 19
       : stability.grade === 'low'
-        ? 16
-        : 6;
-  const gradePart = stability.directionFlipped ? gradeBase * 0.25 : gradeBase;
-  const dirPart = 15 * Math.max(0, ((stability.sameDirPct ?? 50) - 50) / 50);
-  const sharpePart = 10 * Math.min(1, Math.max(0, stability.sharpeRatio ?? 0) / 3);
-  const corrPart = 30
+        ? 9
+        : 4;
+  const gradePart = stability.directionFlipped ? gradeBase * 0.20 : gradeBase;
+  let lowRateVolPart = 5;
+  if (stability.sufficient && stability.stdNetAnn !== null) {
+    const worstVolAnn = Math.max(
+      stability.stdNetAnn,
+      (stability.iqrNetAnn ?? 0) * 0.7413,
+      (stability.maxPairStdAnn ?? 0) * 0.85,
+    );
+    lowRateVolPart = 27 * Math.exp(-Math.max(0, worstVolAnn - 0.06) / 0.30);
+  }
+  const dirPart = 10 * Math.max(0, ((stability.sameDirPct ?? 50) - 50) / 50) * Math.exp(-stability.flips / 6);
+  const tailPart = stability.sufficient && stability.p10NetAnn !== null
+    ? (stability.p10NetAnn >= 0 ? 10 : Math.max(0, 10 + stability.p10NetAnn * 40))
+    : 2;
+  const corrPart = 25
     * Math.min(1, Math.max(0, stability.minIntraVenueCorr) / 0.85)
     * Math.min(1, stability.returnSamples / 48);
-  const stabScore = clamp100(gradePart + dirPart + sharpePart + corrPart);
+  const stabScore = clamp100(gradePart + lowRateVolPart + dirPart + tailPart + corrPart);
 
-  const rawTotal = MULTI_LEG_SCORE_WEIGHTS.utilization * utilScore
+  const rawTotal = MULTI_LEG_SCORE_WEIGHTS.capacity * capacityScore
+    + MULTI_LEG_SCORE_WEIGHTS.utilization * utilScore
     + MULTI_LEG_SCORE_WEIGHTS.yield * yieldScore
     + MULTI_LEG_SCORE_WEIGHTS.wear * wearScore
     + MULTI_LEG_SCORE_WEIGHTS.stability * stabScore;
 
-  // 缺成本组合总分施加 49.9 上限，并在比较器中排于完整成本组合之后
-  const total = wear.costComplete ? clamp100(rawTotal) : Math.min(49.9, clamp100(rawTotal));
+  // 缺成本组合总分封顶 49.9；资金利用率低于 CrossEx 基准组合总分封顶 54.9
+  let total = clamp100(rawTotal);
+  if (!wear.costComplete) {
+    total = Math.min(49.9, total);
+  } else if (utilization.belowCrossEx) {
+    total = Math.min(54.9, total);
+  }
 
   return {
     total,
+    capacity: capacityScore,
     utilization: utilScore,
     yield: yieldScore,
     wear: wearScore,
@@ -2137,13 +2863,21 @@ export function compareMultiLegCandidates(
   b: MultiLegCandidateRow,
   sort: MultiLegSortKey,
 ): number {
-  // 硬守卫：任何排序模式下，成本完整且未发生费差方向反转的可执行组合优先于缺成本组合（严防缺成本静默当 0 磨损排前）
+  // 硬守卫 1：任何排序模式下，成本完整组合严格优先于缺成本组合（严防缺成本静默当 0 磨损排前）
   if (a.costComplete !== b.costComplete) {
     return a.costComplete ? -1 : 1;
   }
 
+  const belowCxDiff = (): number => (
+    a.utilization.belowCrossEx === b.utilization.belowCrossEx
+      ? 0
+      : (a.utilization.belowCrossEx ? 1 : -1)
+  );
+
   const tieBreak = (): number => (
-    b.score.total - a.score.total
+    belowCxDiff()
+    || b.score.total - a.score.total
+    || b.score.capacity - a.score.capacity
     || (b.yield.netRoeAnn ?? b.yield.grossRoeAnn) - (a.yield.netRoeAnn ?? a.yield.grossRoeAnn)
     || b.utilization.worstVenueVolReductionPct - a.utilization.worstVenueVolReductionPct
     || a.id.localeCompare(b.id)
@@ -2152,8 +2886,18 @@ export function compareMultiLegCandidates(
   if (sort === 'scoreDesc') {
     return tieBreak();
   }
+  if (sort === 'capacityDesc') {
+    return belowCxDiff()
+      || b.score.capacity - a.score.capacity
+      || b.quality.antiAdlScore - a.quality.antiAdlScore
+      || (b.quality.minFdvUsd ?? -1) - (a.quality.minFdvUsd ?? -1)
+      || b.score.stability - a.score.stability
+      || tieBreak();
+  }
   if (sort === 'utilizationDesc') {
-    return b.utilization.effectiveSingleSideLeverage - a.utilization.effectiveSingleSideLeverage
+    return belowCxDiff()
+      || b.utilization.effectiveSingleSideLeverage - a.utilization.effectiveSingleSideLeverage
+      || (b.utilization.vsCrossExRatio ?? 1) - (a.utilization.vsCrossExRatio ?? 1)
       || b.utilization.worstVenueVolReductionPct - a.utilization.worstVenueVolReductionPct
       || b.utilization.marginSavedPct - a.utilization.marginSavedPct
       || tieBreak();
@@ -2182,7 +2926,9 @@ export function compareMultiLegCandidates(
   const aFlip = a.stability.directionFlipped ? 1 : 0;
   const bFlip = b.stability.directionFlipped ? 1 : 0;
   if (aFlip !== bFlip) return aFlip - bFlip;
-  return b.utilization.worstVenueVolReductionPct - a.utilization.worstVenueVolReductionPct
+  return b.score.stability - a.score.stability
+    || (a.stability.stdNetAnn ?? Infinity) - (b.stability.stdNetAnn ?? Infinity)
+    || b.utilization.worstVenueVolReductionPct - a.utilization.worstVenueVolReductionPct
     || b.stability.minIntraVenueCorr - a.stability.minIntraVenueCorr
     || tieBreak();
 }
@@ -2312,8 +3058,11 @@ export function solveMultiLegFundingArb(
       }
 
       const evalCache = createCategoryEvalCache(universe, options.getLegSeries);
+      const assetCaps = buildAssetCapacityProfiles(universe, options);
+      const cxCtx = buildCrossExBenchmarkContext(universe, evalNow, options);
       const { byVenuePair, outgoingByVenue } = buildDirectedEdges(
         universe,
+        assetCaps,
         query,
         evalNow,
         options,
@@ -2338,6 +3087,8 @@ export function solveMultiLegFundingArb(
         const row = optimizeAndEvaluateProposal(
           proposals[i]!,
           universe,
+          assetCaps,
+          cxCtx,
           query,
           anchorIdx,
           diagnostics,

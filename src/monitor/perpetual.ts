@@ -329,12 +329,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   );
   const persistence = createPerpetualPersistence({ clock, staleAfterMs });
   const qualityFetch = qualityOptions?.fetchImpl ?? fetchImpl;
+  const fundamentalsClient: FundamentalsClient = remote?.fundamentals ?? qualityOptions?.fundamentals ?? createFundamentalsClient({
+    clock, ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}), ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}), ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
+  });
   const quality = createPerpetualQualityService({
     getSnapshot: () => snapshot(), store: cache, clock,
     shouldDeferAuxiliary: isAuxiliaryDeferred,
-    fundamentals: remote?.fundamentals ?? qualityOptions?.fundamentals ?? createFundamentalsClient({
-      clock, ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}), ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}), ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
-    }),
+    fundamentals: fundamentalsClient,
     positioningFetch: remote?.positioning ?? qualityOptions?.positioningFetch ?? (qualityFetch ? (quote, options) => fetchPositioning(quote, { ...options, fetchImpl: qualityFetch }) : fetchPositioning),
   });
   let lastFx: PerpetualFxSnapshot | null = null;
@@ -876,6 +877,16 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     },
     legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string, listedAt?: number | null) {
       return readLeg(priceReader, exchange, symbol, range, signal, expected, listedAt);
+    },
+    /** 纯内存只读查询已缓存的 CoinGecko 基本面（市值 / FDV），零外部网络请求；未运行或过期时返回 null。 */
+    peekFundamentals(base: string) {
+      return running ? (fundamentalsClient.get(base) ?? null) : null;
+    },
+    fundamentalsExpiresAt(base: string): number | null {
+      return running ? (fundamentalsClient.expiresAt?.(base) ?? null) : null;
+    },
+    fundamentalsRevision(): number {
+      return running ? (fundamentalsClient.revision?.() ?? 0) : 0;
     },
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,

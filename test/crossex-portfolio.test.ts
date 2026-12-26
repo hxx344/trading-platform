@@ -296,6 +296,32 @@ test('历史在途读遇组合新增不共用旧结果，次组活单不能充�
   assert.equal(result.unmatched[0]?.reason,'non-terminal');
 });
 
+test('预热历史后异模式等待期间新增组合，普通读与已到底的加载更多都拒绝返回旧缓存', async t => {
+  const f = await fixture(t);
+  await f.launch(btc); await f.svc.tick();
+  await f.svc.history({}, 'mock');
+  f.flags.reads.length = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  f.flags.onHistory = () => barrier;
+  const refresh = f.svc.history({ refresh: true }, 'mock');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.flags.reads.length);
+  const waiting = Promise.allSettled([refresh, f.svc.history({}, 'mock'), f.svc.history({ loadMore: true }, 'mock')]);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    await f.launch(eth); await f.svc.tick();
+  } finally { release(); }
+  for (const result of await waiting) {
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.reason.status, 409);
+    assert.match(result.reason.message, /变化/);
+  }
+  assert.ok(!f.flags.reads.includes('trades:' + eth.legA.symbol));
+  await f.svc.history({}, 'mock');
+  assert.ok(f.flags.reads.includes('trades:' + eth.legA.symbol));
+});
+
 test('编号组合指令执行二验分类，拒绝只读和跨会话回执，双腿同符号异配比可区分', async t => {
   const f = await fixture(t);
   for (const path of ['/api/crossex/portfolio','/api/trade-requests/v1/write/crossex/portfolio']) {
@@ -465,6 +491,25 @@ test('仅推进批次不改变停发目标，交接和任务授权仍有严格�
   assert.equal(f.svc.readonlyState().job?.status,'stopped');
 });
 
+test('多组冲突交接须绑定确认时的全组版本，另一组变化即拒绝进入原号核对', async t => {
+  const f = await fixture(t);
+  await f.launch(btc); await f.launch(eth); await f.svc.tick();
+  const s = await f.state(btc);
+  const other = await f.state(eth);
+  const request = { action:'handoff-conflict', jobId:s.job!.id, uid:f.a.uid, portfolioKey:pairKey(btc), revision:s.revision };
+  await f.command('rebalance-config', {portfolioKey:pairKey(eth),activePair:eth,bindingVersion:other.bindingVersion,
+    revision:other.revision,config:{enabled:false}});
+  const fresh = await f.state(btc);
+  assert.equal(s.revision, fresh.revision);
+  assert.notEqual(s.portfolio!.handoffVersion, fresh.portfolio!.handoffVersion);
+  for (const jobId of [request.jobId,'rebalance']) {
+    await assert.rejects(f.command('control',{...request, jobId}), /组合、持仓或账户已变化/);
+    await assert.rejects(f.command('control',{...request, jobId, version:s.portfolio!.handoffVersion}), /组合、持仓或账户已变化/);
+  }
+  await assert.rejects(f.command('control',{...request,version:fresh.portfolio!.handoffVersion}), /全部未决委托均处于冲突态/);
+  assert.equal((await f.state(btc)).revision,s.revision);
+});
+
 test('急停写库失败后纯浏览次组不可用旧版本启用，恢复后必须确认新授权代次', async t => {
   const f = await fixture(t);
   await f.launch(btc);
@@ -506,6 +551,62 @@ test('急停后主次组都被移除，旧组的授权即使碰巧等于新主�
   await assert.rejects(f.command('rebalance-config',request));
   await assert.rejects(f.command('rebalance-config',{...request,authorizationEpoch:s.portfolio!.authorizationEpoch}));
   assert.equal((await f.state(eth)).rebalance?.config.enabled,false);
+});
+
+test('部分调仓更新按生效开关验权，移除重建后同版本的旧确认不能清掉新组日限额', async t => {
+  const f = await fixture(t);
+  const config = async (p:PairConfig) => {
+    const s = await f.state(p);
+    return {portfolioKey:pairKey(p),activePair:p,bindingVersion:s.bindingVersion,revision:s.revision,
+      authorizationEpoch:s.portfolio!.authorizationEpoch};
+  };
+  await f.command('rebalance-config',{...await config(btc),config:{enabled:false}});
+  const r = (await f.state(btc)).revision;
+  for (let i=0;i<r+4;i++) await f.command('rebalance-config',{...await config(eth),config:{enabled:false}});
+  const old = await config(eth);
+  await f.manage('halt');
+  await f.manage('remove',{pair:eth}); await f.manage('remove',{pair:btc});
+  await f.command('rebalance-config',{...await config(eth),config:{enabled:true,maxDailyAddUsd:200}});
+  const current = await config(eth);
+  assert.equal(current.revision,old.revision);
+  assert.notEqual(current.authorizationEpoch,old.authorizationEpoch);
+  for (const authorizationEpoch of [undefined, old.authorizationEpoch]) {
+    await assert.rejects(f.command('rebalance-config',{...old,authorizationEpoch,config:{maxDailyAddUsd:null}}),/重新确认/);
+    const s = await f.state(eth);
+    assert.equal(s.rebalance?.config.enabled,true);
+    assert.equal(s.rebalance?.config.maxDailyAddUsd,200);
+    assert.equal(s.revision,current.revision);
+  }
+  await assert.rejects(f.command('rebalance-config',{...current,config:{enabled:1}}),/布尔值/);
+  await f.command('rebalance-config',{...current,config:{maxDailyAddUsd:150}});
+  assert.equal((await f.state(eth)).rebalance?.config.maxDailyAddUsd,150);
+  await f.command('rebalance-config',{...old,config:{enabled:false}});
+  assert.equal((await f.state(eth)).rebalance?.config.enabled,false);
+});
+
+test('另一组原单证据未落盘时，启用中的部分调仓修改保留原日限额，仍可明确关闭', async t => {
+  const f = await fixture(t);
+  await f.launch(btc);
+  const request = async (config:object) => {
+    const s = await f.state(eth);
+    return f.command('rebalance-config',{portfolioKey:pairKey(eth),activePair:eth,bindingVersion:s.bindingVersion,
+      revision:s.revision,authorizationEpoch:s.portfolio!.authorizationEpoch, config});
+  };
+  await request({enabled:true,maxDailyAddUsd:200});
+  const db = new DatabaseSync(join(f.dir,'crossex-koru.sqlite'));
+  try {
+    f.flags.before=async sym=>{
+      assert.equal(sym,btc.legA.symbol);
+      db.exec("CREATE TRIGGER fail_evidence BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;");
+    };
+    await f.svc.tick();
+    db.exec('DROP TRIGGER fail_evidence');
+    assert.equal(f.svc.readonlyState().ledgerBlocked,true);
+    await assert.rejects(request({maxDailyAddUsd:null}),/全户风险或持仓归属尚未核实/);
+    assert.equal((await f.state(eth)).rebalance?.config.maxDailyAddUsd,200);
+    await request({enabled:false});
+    assert.equal((await f.state(eth)).rebalance?.config.enabled,false);
+  } finally { db.close(); }
 });
 
 test('排队首腿在急停或续租失败后立即明确未发，另一组无回执也不阻塞原号释放', async t => {
@@ -617,6 +718,38 @@ test('补齐只占新增单腿额度，续租丢失后阻断新增委托并保�
     risk.leave('primary');
     assert.equal(releases,1);
   } finally { b.close(); }
+});
+
+test('调仓增仓无开仓任务，入队前或排队中续租失败均立即退队并释放预留', async t => {
+  for (const before of [true,false]) {
+    const f = await fixture(t);
+    f.svc.close();
+    const store = ledgerStore();
+    const b = openLedger(f.dir, () => {}, undefined, Date.now, undefined, store);
+    try {
+      b.update(s => {
+        s.activePair = koru;
+        s.portfolio = {version:1,limits:{concurrency:1,maxPairUsd:'0',maxTotalUsd:'0'},saved:[]};
+      });
+      assert.equal(b.state.job,null);
+      const risk = portfolioRisk(store,() => f.a.at);
+      const intent = {venue:'BINANCE' as const,side:'SELL' as const,qty:'10',price:'10',reduceOnly:false,text:'cx-reb-test'};
+      assert.equal(risk.dispatch('other', intent, () => false),undefined);
+      let releases = 0, outcome = 'waiting';
+      const release = risk.reserve('primary',koru,100,true,() => Object.assign(() => { releases++; },{renew:()=>false}),'20');
+      const lose = () => { f.a.at+=16_000; risk.renew(id => assert.equal(id,'primary')); };
+      if (before) lose();
+      const send = async () => risk.dispatch('primary',intent,()=>false);
+      const waiting = send().then(() => { outcome='sent'; }, err => { outcome=err.message; }).finally(() => release?.());
+      if (!before) lose();
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.match(outcome,/未核实/);
+        assert.equal(releases,1);
+        assert.equal(Number(risk.view().reservedUsd),0);
+      } finally { risk.leave('other'); await waiting; }
+    } finally { b.close(); }
+  }
 });
 
 test('平台额度以预留组原号去重，短期租约过期后未决批次仍按模块和账户占额', () => {

@@ -133,19 +133,24 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     return true;
   }
   function wakeQueue() { for (const notify of [...queued]) notify(); }
+  const isHedge = (intent: Intent) => /^(?:cx|koru)-(?:i|h)-/.test(intent.text);
+  const lostQuota = (id: string, intent: Intent) => !intent.reduceOnly && !isHedge(intent) && holds.get(id)?.lost;
   // 行情、账户和查单不占发单名额。第一张单临发时拿到名额，批内后续对冲沿用。
   function dispatch(id: string, intent: Intent, cancelled: () => boolean): void | Promise<void> {
-    if (sending.has(id) || intent.text.startsWith('cx-reb-adl-') || /^(?:cx|koru)-(?:i|h)-/.test(intent.text)) return;
+    if (sending.has(id) || intent.text.startsWith('cx-reb-adl-') || isHedge(intent)) return;
+    if (lostQuota(id, intent)) throw conflict(error.unknown);
     if (sending.size < config().limits.concurrency) { sending.add(id); return; }
     return new Promise<void>((resolve, reject) => {
       const check = () => {
-        if (!cancelled() && sending.size >= config().limits.concurrency) return;
+        const refusal = lostQuota(id, intent) ? error.unknown : cancelled() ? error.changed : null;
+        if (!refusal && sending.size >= config().limits.concurrency) return;
         queued.delete(check);
-        if (cancelled()) { reject(conflict(error.changed)); return; }
+        if (refusal) { reject(conflict(refusal)); return; }
         sending.add(id);
         resolve();
       };
       queued.add(check);
+      check();
     });
   }
   function release(id: string) {
@@ -231,7 +236,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) throw conflict(error.shared);
       if (!intent.reduceOnly && state.leverage) throw conflict(error.unknown);
     }
-    if (!intent.reduceOnly && holds.get(id)?.lost && !/^(?:cx|koru)-(?:i|h)-/.test(intent.text)) throw conflict(error.unknown);
+    if (lostQuota(id, intent)) throw conflict(error.unknown);
   }
   function view(): PortfolioView {
     const { limits, saved } = config();

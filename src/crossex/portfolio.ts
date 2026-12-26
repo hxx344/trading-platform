@@ -30,7 +30,7 @@ export interface EngineHooks {
   wrap(client: CrossExClient, book: Book): CrossExClient;
   priceRisk(pricing: Pricing, market: Market, account: Account): void;
   reserve(pair: PairConfig, amount: number | null, reserve: boolean, acquire: () => (() => void) | void, singleMargin?: string): (() => void) | void;
-  validate(op: Operation, body: Record<string, unknown>): void;
+  validate(op: Operation, body: Record<string, unknown>, authorizesAutomation: boolean): void;
   enter(state: Ledger): boolean;
   waiting(): boolean;
   leave(): void;
@@ -170,16 +170,15 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       },
       waiting: () => waiting,
       leave: () => risk.leave(id),
-      validate(op, body) {
+      validate(op, body, authorizesAutomation) {
         if (!store.rows.has(id) && store.rows.size >= MAX_PAIRS) throw conflict(error.full);
-        const config = op === 'rebalance-config' ? record(body.config) : {};
-        if (config.enabled === true || config.adl === true) {
-          if ((body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
-            throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
-          }
+        if (authorizesAutomation && (body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
+          throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
-        if ((op === 'start' || op === 'leverage' || config.enabled === true || config.adl === true) &&
+        if ((op === 'start' || op === 'leverage' || authorizesAutomation) &&
             all().some(e => e.dispatchBlocked() && e !== engine)) throw conflict(error.unknown);
+        if (op === 'control' && body.action === 'handoff-conflict' && (store.rows.size > 1 || body.version !== undefined) &&
+            body.version !== risk.handoffVersion()) throw conflict(error.changed);
         if (body.portfolioKey !== undefined && engineForKey(body.portfolioKey) !== engine) throw conflict(error.changed);
         if (op === 'start') {
           const v = typeof body.previewId === 'string' && engine.previewFor(body.previewId);

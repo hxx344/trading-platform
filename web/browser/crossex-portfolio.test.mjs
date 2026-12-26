@@ -103,6 +103,7 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
     await page.getByText('已确认替身操作 handoff-conflict', { exact: true }).waitFor();
     const write = writes.at(-1);
     assert.equal(write.jobId, target);
+    assert.equal(write.version, 21);
     assert.equal(write.uid, '31415');
     assert.equal(write.revision, 10);
     assert.equal(write.pendingText, target === 'rebalance' ? 'cx-reb-test' : 'cx-f-test');

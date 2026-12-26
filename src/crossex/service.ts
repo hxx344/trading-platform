@@ -1038,7 +1038,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       : operation === 'settle-leverage' ? ['revision', 'positionVersion']
         : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
           : action === 'resolve-conflict' ? ['positionVersion']
-            : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
+            : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
@@ -1077,8 +1077,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     commanding = cmd;
     const adlConfig = operation === 'rebalance-config' && body.config && typeof body.config === 'object' &&
       Object.hasOwn(body.config, 'adl') ? body.config as Record<string, unknown> : undefined;
-    const isRiskWrite =
-      (operation === 'rebalance-config' && (adlConfig?.adl === true || (body.config as { enabled?: unknown })?.enabled === true)) ||
+    let isRiskWrite =
       operation === 'start' ||
       operation === 'balance' ||
       operation === 'rebalance' ||
@@ -1096,7 +1095,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const accept = (receipt: Receipt, change: (s: Ledger) => void, order?: Order) => {
       assertActive();
       assertNotPreempted();
-      if (action === 'handoff-conflict' && hooks.store.rows.size > 1 && conflictVersion !== hooks.store.sequence) {
+      if (action === 'handoff-conflict' && (body.version !== undefined || hooks.store.rows.size > 1) &&
+          conflictVersion !== hooks.store.sequence) {
         throw conflict('账户或任务状态已变化，请刷新后重新确认');
       }
       book.update(change, { ...cmd, at: now(), receipt, rejection: null }, order);
@@ -1146,9 +1146,18 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       return receipt;
     };
     try {
-      assertNotPreempted();
-      hooks.validate(operation, body);
       const s = book.state;
+      // 只解析一次。省略 enabled 的局部更新也可能保留增仓授权。
+      const rules = operation === 'rebalance-config' && !adlConfig;
+      const protectedNav = rules && (dividendPosition(s)?.dividendMandate?.navQtyRatio ||
+        (active(s) && s.job?.plan.dividendMandate?.navQtyRatio));
+      const nextConfig = !rules ? undefined : protectedNav && (body.config as { enabled?: unknown })?.enabled === false
+        ? { ...emptyRebalanceState().config, enabled: false }
+        : parseRebalanceConfig(body.config, s.rebalance?.config);
+      const authorizesAutomation = adlConfig?.adl === true || nextConfig?.enabled === true;
+      isRiskWrite ||= authorizesAutomation;
+      assertNotPreempted();
+      hooks.validate(operation, body, authorizesAutomation);
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       if (adlConfig) {
         const { adl: enable, pair, positionVersion, restoreIdle } = adlConfig;
@@ -1179,6 +1188,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         requireMonitoring();
         const snapshot = await client().adlAccount!();
         const checkedAt = requireMonitoring();
+        hooks.validate(operation, body, authorizesAutomation);
         if (!positionVersion || positionVersion !== snapshot.account.positionVersion || body.revision !== book.revision) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
@@ -1566,13 +1576,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           }
         }
       }
-      if (operation === 'rebalance-config') {
-        const protectedNav = dividendPosition(s)?.dividendMandate?.navQtyRatio ||
-          (active(s) && s.job?.plan.dividendMandate?.navQtyRatio);
-        const disableNav = protectedNav && (body.config as { enabled?: unknown })?.enabled === false;
-        const nextConfig = disableNav
-          ? { ...emptyRebalanceState().config, enabled: false }
-          : parseRebalanceConfig(body.config, s.rebalance?.config);
+      if (nextConfig) {
         let nextPair: PairConfig | undefined;
         if (body.activePair !== undefined) {
           try { nextPair = parsePairConfig(body.activePair); }
@@ -2526,13 +2530,18 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const targetSyms = historyTargetSymbols();
     const symbolsKey = [...targetSyms].sort().join(',');
     if (historyInflight && historyInflight.symbolsKey !== symbolsKey) clearAccountHistory();
+    const assertHistoryScope = (expectedEpoch: number) => {
+      if (stopping || context?.stopped() || expectedEpoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion ||
+          historyTargetSymbols().sort().join(',') !== symbolsKey) {
+        throw conflict('账户连接或服务状态已变化，请重试');
+      }
+    };
     const reqMode: 'initial' | 'refresh' | 'loadMore' = refresh ? 'refresh' : loadMore ? 'loadMore' : 'initial';
     // Wait out an in-flight batch of a different mode so refresh never reuses loadMore and loadMore never inherits refresh's 502.
     while (historyInflight && historyInflight.bindingVersion === currentBindingVersion && historyInflight.epoch === historyEpoch && historyInflight.mode !== reqMode) {
-      await historyInflight.promise.catch(() => {});
-      if (stopping || context?.stopped() || book.state.bindingVersion !== currentBindingVersion) {
-        throw conflict('账户连接或服务状态已变化，请重试');
-      }
+      const priorFlight = historyInflight;
+      await priorFlight.promise.catch(() => {});
+      assertHistoryScope(priorFlight.epoch);
     }
     const cached = readValidHistoryCache(binding, currentBindingVersion, symbolsKey);
     if (cached && !refresh && !loadMore) {
@@ -2756,9 +2765,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           }
         };
         await Promise.all(Array.from({ length: Math.min(HISTORY_MAX_CONCURRENCY, tasks.length) }, worker));
-        if (stopping || context?.stopped() || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion) {
-          throw conflict('账户连接或服务状态已变化，请重试');
-        }
+        assertHistoryScope(epoch);
         if (authError) {
           clearHistoryCache();
           throw new ContractError(502, 'crossex_auth_failed', (authError as ReadFailure).message);
@@ -2840,10 +2847,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           openOrdersIncluded,
           analysis,
         };
-        if (epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion || stopping ||
-            historyTargetSymbols().sort().join(',') !== symbolsKey) {
-          throw conflict('账户连接或服务状态已变化，请重试');
-        }
+        assertHistoryScope(epoch);
         historyCache = nextCache;
         return nextCache;
       })().finally(() => {
@@ -2853,10 +2857,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       historyInflight = activeFlight;
     }
     await activeFlight.promise;
-    if (epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion || stopping ||
-        historyTargetSymbols().sort().join(',') !== symbolsKey) {
-      throw conflict('账户连接或服务状态已变化，请重试');
-    }
+    assertHistoryScope(epoch);
     const activeCache = readValidHistoryCache(binding, currentBindingVersion, symbolsKey);
     if (!activeCache) throw conflict('账户连接或服务状态已变化，请重试');
     if (activeCache === historyCache) activeCache.lastAccessAt = now();

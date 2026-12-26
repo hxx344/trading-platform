@@ -863,6 +863,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
     await write('control', {
       action: 'handoff-conflict', jobId, uid, revision: rev,
+      ...(state.portfolio && { version: handoffVersion(state) }),
       ...(pendingText !== undefined ? { pendingText } : {}),
       ...(iocText !== undefined ? { iocText } : {}),
     });

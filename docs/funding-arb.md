@@ -18,9 +18,9 @@
      - 单所所需保证金：$\text{Req}_e = \max(\text{MM}_e + \text{safetySigma} \cdot \sigma_e,\; \text{IM}_e \cdot (1 + \text{bufferPct}))$，其中 $\text{IM}_e = \sum_{l \in e} |x_{e,l}| / \min(L_{\text{userCap}}, L_{\max}(e,l))$；总所需保证金 $\text{Req}_{\text{total}} = \sum_e \text{Req}_e$，据此对比未对冲双腿基线保证金输出保证金节约率 `marginSavedPct` 与有效杠杆。
   3. **四维评分支柱（0~100）**：
      - **资金利用率（`utilization`）**：有效杠杆、保证金节约率、最差单所减震率与各所安全距离；
-     - **收益（`yield`）**：保证金净年化 ROE（持有期预期毛资金费扣除开平往返磨损后年化 $\div \sum_e \text{Req}_e$）、毛费差年化与持有期 `holdingHours` 预期净收益 `expectedNetUsd`（兼容双向收息与高息主腿 + 低成本相关性护盾腿）；
+     - **收益（`yield`）**：保证金净年化 ROE（持有期预期毛资金费扣除开平往返磨损后年化 $\div \sum_e \text{Req}_e$）、毛费差年化与持有期 `holdingHours` 预期净收益 `expectedNetUsd`（兼容双向收息与高息主腿 + 低成本相关性护盾腿；历史口径下当全组合所有对在共同截止时刻均具备已结算累计年化时统一采用 `settled`，否则统一回落本地 15m 采样均值 `sampled`，严守 L230 全腿同源原则）；
      - **开平磨损（`wear`）**：全部 4/6/8 腿加权开平点差/基差 + Taker/Maker 手续费（`totalWearBps`、`totalWearUsd`、`paybackDays`）；任一腿缺失新鲜盘口点差或公开 Taker 费率时严格置 `costComplete = false` 并附 `missingCostNote`，严禁在排序中静默当作 `0` 排到最前；
-     - **稳定性（`stability`）**：按共同时间桶合成加权组合净资金费序列，输出均值、标准差、均值标准差比、同向占比 `sameDirPct`、翻号 `flips`、评级 `grade` 与来源（`settled` / `sampled`，严守 L230 同源原则），并附所内对冲最低相关系数与共同收益样本数。
+     - **稳定性（`stability`）**：统一同源由全组合全部腿共同覆盖的 15m 本地采样（`sampled`）时间桶合成加权净资金费序列（不将 `settled` 累计均值与 `sampled` 波动/翻号跨源混算，采样不足或存在超限缺口时不伪造评级），输出均值、标准差、均值标准差比、同向占比 `sameDirPct`、翻号 `flips`、双向死区反转 `directionFlipped`、评级 `grade` 与来源（`sampled` / `null`），并附所内对冲最低相关系数与共同收益样本数。
 - **影响面与改动文件**：
   - 求解内核：`src/funding-arb/{multi-leg-types,multi-leg-returns,multi-leg-solver}.ts`；
   - 存储、服务与 HTTP 接线：`src/funding-arb/{store,feed,http,module}.ts`、`src/service/funding-arb.ts`、`scripts/dev-funding-arb.ts`、`src/read-token.ts`（`GET /api/funding-arb/multi-leg` 纳入 `public` 只读令牌白名单与显式字段白名单投影，`touch: false`、零外网请求、零私有自选或持仓泄露）；

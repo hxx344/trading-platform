@@ -123,8 +123,18 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     ...(cashExpired ? { cash: null, netCostUsd: null, costPerCapUsd: null, cashIssue: '等待持仓和历史流水更新' } : {}),
     lockedPnlUsd: null, recoverySurplusUsd: null, remainingCostPerCapUsd: null,
   };
-  const settlement = settle?.hold && (pendleExpired || !sources.positions.ok || cashExpired || !priceOk)
-    ? { ...settle, hold: pendleExpired || !sources.positions.ok || cashExpired ? null : { ...settle.hold, netPnlUsd: null } }
+  // 奖励数量独立于底息、空单和币价。只撤下依赖过期输入的金额和配对结果。
+  const hold = settle?.hold;
+  const settlement = hold && (pendleExpired || !sources.positions.ok || cashExpired || !priceOk)
+    ? { ...settle, hold: {
+      ...hold,
+      ...(pendleExpired ? { futureYieldUsd: null } : {}),
+      ...(pendleExpired || cashExpired ? { netCostUsd: null, costPerCapUsd: null } : {}),
+      ...(!sources.positions.ok ? { matchedCap: null, matchedValueUsd: null, excessShortCap: null } : {}),
+      ...(pendleExpired || !sources.positions.ok || cashExpired
+        ? { matchedPnlUsd: null, recoverySurplusUsd: null, remainingCostPerCapUsd: null } : {}),
+      netPnlUsd: null,
+    } }
     : settle;
   const expiredClaims = !balancesOk && (data.settlement?.ytNetCostUsd ?? data.settlement?.netCostUsd) != null;
   const upbitOk = sources.upbit?.ok ?? false;

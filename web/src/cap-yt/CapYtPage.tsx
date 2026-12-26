@@ -717,9 +717,9 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       </Callout>
     ) : null}
 
-    {storage.degraded ? (
+    {storage.degraded || storage.error ? (
       <Callout tone="warning">
-        <strong>本地持久化库当前降级</strong>
+        <strong>{storage.degraded ? '本地持久化库当前降级' : '本地记录待核实'}</strong>
         <span>{storage.error ?? '无法保存投入成本与手动对冲，只读监控仍正常显示'}</span>
       </Callout>
     ) : null}
@@ -777,7 +777,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             <span className="capyt-prog-label">Total TVL 扩容门槛 · $65M</span>
           </div>
           <strong className="capyt-prog-metric num">
-             {campaign.progressToExpansionPct === null ? 'TVL 暂缺 · 沿用已知池'
+             {campaign.progressToExpansionPct === null ? (campaign.currentPoolCap === null ? 'TVL 暂缺' : 'TVL 暂缺 · 沿用已知池')
               : `${fmtCompactUsd(market.totalTvlUsd)} / ${fmtCompactUsd(campaign.expansionThresholdUsd)}（${fmtPct(campaign.progressToExpansionPct, 1)}）`}
           </strong>
         </div>
@@ -788,7 +788,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           aria-label={`全网扩容门槛进度 ${fmtPct(campaign.progressToExpansionPct, 1)}`}
         />
         <div className="capyt-prog-foot">
-          <span className="num">{campaign.currentPoolCap >= campaign.expandedPoolCap ? '已扩容' : '当前池'} {fmtCompactNum(campaign.currentPoolCap, 0)} CAP</span>
+          <span className="num">{campaign.currentPoolCap === null ? '等待核实奖励池'
+            : `${campaign.currentPoolCap >= campaign.expandedPoolCap ? '已扩容' : '当前池'} ${fmtCompactNum(campaign.currentPoolCap, 0)} CAP`}</span>
           <span className="num">参与 {campaign.holders !== null ? `${campaign.holders} 户` : '—'}</span>
           <span className="num">合格占比 {fmtPct(campaign.ytEligibleRatioPct, 1)}</span>
         </div>

@@ -25,7 +25,8 @@ export function capRewardSchedule(input: {
   if (asOf >= maturityAt) return { pool, allocated, added: 0, daily: 0, valid: true };
 
   const oldRate = (expanded ? baseCapPool : officialPool) / (maturityAt - startAt);
-  const change = officialPool >= expandedCapPool ? asOf : expandedAt !== null ? Math.max(asOf, expandedAt) : end;
+  // 已知触发点优先。只有快照越过触发点，才直接按新累计量重算余池。
+  const change = expanded ? Math.max(asOf, expandedAt ?? asOf) : end;
   const before = Math.min(Math.max(0, (expanded ? baseCapPool : pool) - allocated), oldRate * (change - asOf));
   const left = Math.max(0, pool - allocated - before);
   const rate = expanded ? remainingRate(left, maturityAt - change) : oldRate;

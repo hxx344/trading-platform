@@ -170,8 +170,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const morphoMinIntervalMs = options.morphoMinIntervalMs ?? CAP_YT_MORPHO_MIN_INTERVAL_MS;
 
   const store = options.store ?? createCapYtStore({ dir: options.dir, log });
-  let expandedAt = store.expansionAt(CAP_YT_CAMPAIGN.startMs);
-  let savedExpansionAt = expandedAt;
+  let savedExpansionAt = store.expansionAt(CAP_YT_CAMPAIGN.startMs);
+  let expandedAt = savedExpansionAt ?? null;
   const clients = options.clients ?? createCapYtClients({ now });
   const assetEnabled = Boolean(options.readEvmWallets);
 
@@ -281,6 +281,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       positionsError: collected.sources.positions.error,
       campaign: collected.campaign,
       expandedAt,
+      expansionUnavailable: savedExpansionAt === undefined && expandedAt === null,
       onchainTotalSupply: collected.onchainTotalSupply,
       market: collected.market,
       wallets,
@@ -293,7 +294,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       dump: dumpView,
       sources: collected.sources,
       storage: costMap === null ? { degraded: true, error: '读取成本与底息失败，等待本地库恢复' }
-        : manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
+        : manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' }
+        : savedExpansionAt === undefined ? { degraded: false, error: expandedAt === null
+          ? '扩容记录读取失败，暂停奖励预测，等待重试' : '扩容时间保存失败，暂按本次观测估算，等待重试' }
+        : store.status(),
     });
     snapshot.saleReference = store.saleReference(snapshotAt);
     return markImmutableView(snapshot);
@@ -811,19 +815,20 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const finishedAt = now();
     // 仅首次有效观测达标改变释放斜率。官方先更新时以它的快照为锚，重启或 TVL 回落不缩池。
     const { startMs, maturityMs, expandedCapPool, expansionTvlUsd } = CAP_YT_CAMPAIGN;
-    if (capYtFreshAt(startedAt, finishedAt, staleAfterMs)) {
+    if (expandedAt === null && capYtFreshAt(startedAt, finishedAt, staleAfterMs)) {
       const official = capRes.ok && (nextCampaign.capTotal ?? 0) >= expandedCapPool
         && Number.isFinite(epoch) && epoch >= startMs && epoch < maturityMs && epoch <= finishedAt ? epoch : null;
       const tvl = nextMarket.totalTvlUsd;
       const observed = nextMarket.totalTvlAt;
       const crossing = tvl !== null && Number.isFinite(tvl) && tvl >= expansionTvlUsd
         && observed != null && observed >= startMs && observed < maturityMs && observed <= finishedAt ? observed : null;
-      const change = official ?? crossing;
-      if (change !== null) expandedAt = Math.min(expandedAt ?? change, change);
+      // 总池更新可能早于下一次资格快照，不能用旧 asOf 覆盖已知的小时内达标时刻。
+      expandedAt = official ?? crossing;
     }
-    if (expandedAt !== null && savedExpansionAt !== expandedAt) {
-      savedExpansionAt = store.expansionAt(startMs, expandedAt);
-      if (savedExpansionAt !== null) expandedAt = savedExpansionAt;
+    // 读取失败时每轮重试。先前已有记录时保留原时间，写入失败保留内存观测。
+    if (savedExpansionAt !== expandedAt) {
+      savedExpansionAt = store.expansionAt(startMs, expandedAt ?? undefined);
+      expandedAt = savedExpansionAt ?? expandedAt;
     }
     const dumpRpcOk = rpcRes.ok && !badBlock;
     alerts.syncDumpOnchainWallets(rpcRes.ok ? rpcRes.value.dumpWallets : undefined, dumpRpcOk);

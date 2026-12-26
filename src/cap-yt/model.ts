@@ -346,7 +346,7 @@ export interface CapYtSnapshotView {
     basePoolCap: number;
     expandedPoolCap: number;
     expansionThresholdUsd: number;
-    currentPoolCap: number;
+    currentPoolCap: number | null;
     ytTotal: number | null;
     onchainTotalSupply: number | null;
     ytEligibleRatioPct: number | null;
@@ -630,6 +630,7 @@ export type CapYtDilutionPresetId = (typeof CAP_YT_DILUTION_SCENARIOS)[number]['
 
 export interface BuildCapYtSnapshotInput {
   expandedAt?: number | null;
+  expansionUnavailable?: boolean;
   now: number;
   staleAfterMs: number;
   assetEnabled: boolean;
@@ -675,13 +676,17 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const expandedAt = known != null && known >= startAt && known < maturityAt && known <= now ? known
     : totalTvlUsd !== null && totalTvlUsd >= expansionTvlUsd && totalTvlAt !== null && totalTvlAt >= startAt
       && totalTvlAt < maturityAt ? totalTvlAt : null;
+  const officialPool = finiteNonNeg(campaign.capTotal) ?? baseCapPool;
+  const poolUnknown = input.expansionUnavailable && expandedAt === null && officialPool < expandedCapPool;
+  const confirmedGlobal = finiteNonNeg(campaign.cumulativeCapAllocated);
   const schedule = capRewardSchedule({
     startAt, maturityAt, now, asOf: epoch,
-    allocated: finiteNonNeg(campaign.cumulativeCapAllocated),
-    officialPool: finiteNonNeg(campaign.capTotal) ?? baseCapPool,
+    allocated: poolUnknown ? null : confirmedGlobal,
+    officialPool,
     expandedAt,
   });
-  const { pool: currentPoolCap, allocated: cumulativeCapAllocated, daily: dailyEmissionCap } = schedule;
+  const { pool: currentPoolCap, daily: dailyEmissionCap } = schedule;
+  const cumulativeCapAllocated = poolUnknown ? confirmedGlobal : schedule.allocated;
   const remainingFor = (pool: number) => matured ? 0 : schedule.valid && cumulativeCapAllocated !== null
     ? Math.max(0, pool - cumulativeCapAllocated) : null;
   const remainingCapPool = remainingFor(currentPoolCap);
@@ -963,7 +968,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   // 多档稀释情景矩阵
   const scenarioSpecs: Array<{ id: string; label: string; yt: number; pool: number }> = [];
-  if (ytTotal !== null && ytTotal > 0) {
+  if (!poolUnknown && ytTotal !== null && ytTotal > 0) {
     scenarioSpecs.push({
       id: 'current',
       label: `当前规模 · ${((projectedTotal ?? ytTotal) / 1_000_000).toFixed(2)}M YT`,
@@ -971,7 +976,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       pool: currentPoolCap,
     });
   }
-  for (const preset of CAP_YT_DILUTION_SCENARIOS) {
+  for (const preset of poolUnknown ? [] : CAP_YT_DILUTION_SCENARIOS) {
     const pool = matured ? currentPoolCap : capPoolAtTvl(currentPoolCap, preset.tvlUsd, expansionTvlUsd, expandedCapPool);
     if (preset.tvlUsd !== null && pool === currentPoolCap) continue;
     if (projectedTotal !== null && pool === currentPoolCap && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
@@ -1114,7 +1119,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       basePoolCap: CAP_YT_CAMPAIGN.baseCapPool,
       expandedPoolCap: CAP_YT_CAMPAIGN.expandedCapPool,
       expansionThresholdUsd: expansionTvlUsd,
-      currentPoolCap,
+      currentPoolCap: poolUnknown ? null : currentPoolCap,
       ytTotal: roundNum(ytTotal, 2),
       onchainTotalSupply: roundNum(onchainTotalSupply, 2),
       ytEligibleRatioPct: roundNum(ytEligibleRatioPct, 2),

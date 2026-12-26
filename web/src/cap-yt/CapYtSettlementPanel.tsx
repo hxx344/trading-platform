@@ -35,6 +35,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
   const hold = s?.hold;
   const surplus = hold?.recoverySurplusUsd ?? null;
   if (s && !hold) notes.push('等待有效的奖励池和全网份额');
+  if (hold && hold.futureYieldUsd === null) notes.push('等待 Pendle 底层 APY 更新后估算后续底息与到期成本');
   if (hold?.excessShortCap) notes.push(`到期预计仍有 ${fmtCapQty(hold.excessShortCap, 4)} CAP 超额空单`);
   return <section className="panel capyt-panel" aria-label="当前锁定盈亏与 CAP 成本">
     <div className="section-head">

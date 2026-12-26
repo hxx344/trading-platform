@@ -33,7 +33,8 @@ export interface CapYtStore extends CapYtAlertPersistence {
   listManualHedges(): CapYtManualHedgeRecord[] | null;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }, now: number): CapYtManualHedgeRecord;
   deleteManualHedge(id: string): boolean;
-  expansionAt(startAt: number, observedAt?: number): number | null;
+  /** null 表示没有记录，undefined 表示读写失败，需重试。 */
+  expansionAt(startAt: number, observedAt?: number): number | null | undefined;
   recordSample(point: CapYtHistoryPoint): void;
   querySamples(fromMs: number, toMs: number): CapYtHistoryPoint[];
   recordExitSample(point: CapYtExitSample): void;
@@ -286,18 +287,22 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       }
     },
     expansionAt(startAt, observedAt) {
-      if (!db || degraded || closed) return null;
+      if (!db || degraded || closed) return undefined;
       try {
         if (observedAt !== undefined) {
           db.prepare(`INSERT INTO cap_yt_expansion (start_at, observed_at) VALUES (?, ?)
-            ON CONFLICT(start_at) DO UPDATE SET observed_at = min(observed_at, excluded.observed_at)`).run(startAt, observedAt);
+            ON CONFLICT(start_at) DO NOTHING`).run(startAt, observedAt);
         }
         const row = db.prepare('SELECT observed_at FROM cap_yt_expansion WHERE start_at = ?').get(startAt);
-        return typeof row?.observed_at === 'number' ? row.observed_at : null;
+        if (!row) return null;
+        if (typeof row.observed_at !== 'number' || !Number.isSafeInteger(row.observed_at) || row.observed_at < startAt) {
+          throw new Error('扩容记录时间无效');
+        }
+        return row.observed_at;
       } catch (error) {
-        lastError = sanitizeCapYtError(error, '记录扩容时间失败');
+        lastError = sanitizeCapYtError(error, '读写扩容时间失败');
         log?.(lastError);
-        return null;
+        return undefined;
       }
     },
     recordSample(point) {

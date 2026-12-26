@@ -49,7 +49,7 @@ export interface CapYtHedgePlanInput {
   myYt: number;
   ytTotal: number | null;
   cumulativeCapAllocated: number | null;
-  currentPoolCap: number;
+  currentPoolCap: number | null;
   basePoolCap: number;
   expandedPoolCap: number;
   expansionThresholdUsd: number;
@@ -621,12 +621,12 @@ interface StressPoint {
  * 币价变为 multiple 倍并维持到到期时的静态情景：全网合格 YT 按弹性迁移到新均衡，
  * 越过扩容门槛或已扩容则剩余奖励池按扩容池计算，剩余池按新规模均摊给本组 YT。
  */
-function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, tvl: number | null, allocated: number, multiple: number): StressPoint {
+function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, tvl: number | null, currentPool: number, multiple: number): StressPoint {
   // 价格压力假设两者按同一弹性变化，各自从独立的基准起算。单改合格 YT 不动 TVL。
   const scale = Math.pow(multiple, multiple > 1 ? CAP_YT_TVL_ELASTICITY_UP : CAP_YT_TVL_ELASTICITY_DOWN);
   const scaled = Math.max(input.myYt, ytTotal * scale);
   const tvlUsd = tvl === null ? null : tvl * scale;
-  const currentPool = Math.max(input.basePoolCap, input.currentPoolCap);
+  const allocated = input.cumulativeCapAllocated!;
   const poolCap = input.daysLeft > 0
     ? capPoolAtTvl(currentPool, tvl === null ? null : Math.max(tvl, tvl * scale), input.expansionThresholdUsd, input.expandedPoolCap)
     : currentPool;
@@ -643,7 +643,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
   const gamma = normalizeExpiryGamma(params.gamma);
   if (!finitePos(input.ytTotal) || !finitePos(input.capPriceUsd) || !finiteNonNeg(input.cumulativeCapAllocated)) return null;
   if (!finiteNonNeg(input.accruedCap) || !finiteNonNeg(input.myYt) || !finiteNonNeg(input.hedgedCap)) return null;
-  if (!finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdUsd)) return null;
+  if (!finitePos(input.currentPoolCap) || !finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdUsd)) return null;
   if (!Number.isFinite(input.daysLeft) || !Number.isFinite(k) || k <= 1) return null;
 
   const hasExplicitTarget = params.targetYtTotal !== null && params.targetYtTotal !== undefined;
@@ -659,7 +659,8 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
   const tvl = params.targetTvlUsd ?? input.totalTvlUsd;
   if (tvl !== null && !finiteNonNeg(tvl)) return null;
   const thresholdMultiple = tvl && tvl > 0 ? input.expansionThresholdUsd / tvl : null;
-  const at = (m: number) => stressPoint(input, ytTotal, tvl, allocated, m);
+  const currentPool = Math.max(input.basePoolCap, input.currentPoolCap);
+  const at = (m: number) => stressPoint(input, ytTotal, tvl, currentPool, m);
 
   const base = at(1);
   const pumped = at(k);
@@ -673,8 +674,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     balancedFutureCap = base.futureCap * BALANCED_SHARE_AFTER_EXPANSION;
   } else {
     // 最差静态情景：规模停在扩容门槛下方、始终不触发扩容。
-    const basePool = Math.max(input.basePoolCap, input.currentPoolCap);
-    const remainingBase = input.daysLeft > 0 ? Math.max(0, basePool - allocated) : 0;
+    const remainingBase = input.daysLeft > 0 ? Math.max(0, currentPool - allocated) : 0;
     balancedFutureCap = thresholdMultiple !== null ? remainingBase * input.myYt / (ytTotal * thresholdMultiple) : 0;
   }
 

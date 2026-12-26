@@ -47,7 +47,10 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
 function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string, sourceNow?: () => number, filter?: FundingStabilityFilter) {
   const currentFilter = useRef(filter);
   currentFilter.current = filter;
-  const [report, setReport] = useState<ScannerBrowserReport | null>(null);
+  const [received, setReceived] = useState<{ streamId?: string; report: ScannerBrowserReport } | null>(null);
+  // The first render in a new stream precedes layout-effect cleanup of the
+  // previous subscription. Never combine its results with the new baseline.
+  const report = received && received.streamId === streamId ? received.report : null;
   const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
   const expired = useRef(onExpired);
@@ -56,7 +59,7 @@ function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRe
   const registrations = useMemo(() => requirements.metrics && !requirements.historyHours.length
     ? metricRegistrationPairs(pairs, new Set<string>(JSON.parse(rejected))) : pairs, [pairs, requirements, rejected]);
   useLayoutEffect(() => {
-    setReport(null); setError(''); setLoading(false);
+    setReceived(null); setError(''); setLoading(false);
     const feed = startPerpetualScannerDataFeed({
       load: async (request, signal) => {
         try {
@@ -66,7 +69,7 @@ function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRe
           throw cause;
         }
       },
-      onData: setReport, onLoading: setLoading, onError: setError, sourceNow, readFilter: () => currentFilter.current,
+      onData: report => setReceived({ streamId, report }), onLoading: setLoading, onError: setError, sourceNow, readFilter: () => currentFilter.current,
     }, streamId, requirements.metrics);
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };

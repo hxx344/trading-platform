@@ -74,13 +74,22 @@ interface PreviewInput {
   report: PerpetualScannerDataReport | null;
 }
 
-function savePreview(input: PreviewInput, scope: string) {
+function stillEligible(preview: Preview, candidates: PerpetualSpread[]) {
+  const bases = new Set(preview.rows.map(row => row.base));
+  const current = new Set(candidates.filter(row => bases.has(row.base)).map(contract));
+  return preview.rows.every(row => current.has(row.contract));
+}
+
+function savePreview(input: PreviewInput, scope: string, savedAt: number) {
   const { data, criteria, total, matched, pending, now, report } = input;
   if (!data?.streamId || criteria === null || scannerScope() !== scope) return;
   try {
+    const prior = readPreview();
+    if (prior && (prior.savedAt > savedAt || prior.generatedAt > data.generatedAt)) return;
     if (!matched) {
-      const prior = readPreview();
-      if (!pending && prior?.criteria === criteria && prior.generatedAt <= data.generatedAt) localStorage.removeItem(RANKING_PREVIEW_KEY);
+      if (prior && (prior.stream !== data.streamId || (prior.criteria === criteria && (!pending || !stillEligible(prior, input.candidates))))) {
+        localStorage.removeItem(RANKING_PREVIEW_KEY);
+      }
       return;
     }
     const names = new Map(data.exchanges.map(e => [e.id, e.name]));
@@ -92,7 +101,7 @@ function savePreview(input: PreviewInput, scope: string) {
       return { base: row.base, long: title(row.long), short: title(row.short), contract: contract(row),
         spread: rate === null ? null : rate * 100, net30: ready?.netPercent ?? null, positive: ready?.metrics?.positiveRatio ?? null };
     });
-    const saved: Preview = { scope, stream: data.streamId, generatedAt: data.generatedAt, criteria, savedAt: Date.now(), total, matched, pending, rows };
+    const saved: Preview = { scope, stream: data.streamId, generatedAt: data.generatedAt, criteria, savedAt, total, matched, pending, rows };
     const payload = JSON.stringify(saved);
     localStorage.setItem(RANKING_PREVIEW_KEY, JSON.stringify({ payload, check: checksum(payload) }));
   } catch { /* The live table works without local storage. */ }
@@ -103,13 +112,13 @@ function savePreview(input: PreviewInput, scope: string) {
 export function useCachedRanking(input: PreviewInput) {
   const [scope, setScope] = useState(() => scannerScope(true));
   const [preview, setPreview] = useState(readPreview);
-  const last = useRef<{ criteria: number; at: number; matched: number } | null>(null);
-  const latest = useRef<PreviewInput | null>(null);
+  const last = useRef<{ criteria: number; stream?: string; at: number; matched: number } | null>(null);
+  const latest = useRef<{ input: PreviewInput; at: number } | null>(null);
   const { criteria, data, interrupted, now, matched, pending } = input;
   const live = !!data && (data.status === 'live' || data.status === 'partial') && now > 0 && now - data.generatedAt <= data.staleAfterMs;
   useEffect(() => {
     const reset = () => { latest.current = null; setScope(null); setPreview(null); };
-    const flush = () => { if (scope && latest.current) savePreview(latest.current, scope); };
+    const flush = () => { if (scope && latest.current) savePreview(latest.current.input, scope, latest.current.at); };
     window.addEventListener(SCANNER_RESET, reset);
     window.addEventListener('pagehide', flush);
     return () => {
@@ -131,25 +140,29 @@ export function useCachedRanking(input: PreviewInput) {
   }, [preview, live]);
   useEffect(() => {
     if (!scope || criteria === null || interrupted || !live) { latest.current = null; return; }
-    latest.current = input;
     const at = Date.now();
-    if (last.current?.criteria === criteria && last.current.matched === matched && at - last.current.at < 5_000) return;
-    last.current = { criteria, at, matched };
-    savePreview(input, scope);
+    latest.current = { input, at };
+    if (last.current?.criteria === criteria && last.current.stream === data.streamId && last.current.matched === matched && at - last.current.at < 5_000) return;
+    last.current = { criteria, stream: data.streamId, at, matched };
+    savePreview(input, scope, at);
   }, [input, scope, criteria, interrupted, live, matched]);
 
   // Until current quotes arrive only the time-stamped read-only view can
   // appear. Once known, a withdrawn/relisted leader invalidates that view.
   const waiting = !data || (data.streamId === preview?.stream && live && !matched && pending > 0 && !interrupted);
-  let visible = !!preview && criteria === preview.criteria && waiting;
-  if (visible && preview && data) {
-    const bases = new Set(preview.rows.map(row => row.base));
-    const current = new Set(input.candidates.filter(row => bases.has(row.base)).map(contract));
-    visible = preview.rows.every(row => current.has(row.contract));
-  }
+  const visible = !!preview && criteria === preview.criteria && waiting && (!data || stillEligible(preview, input.candidates));
   useEffect(() => {
+    if (preview && data && (data.streamId !== preview.stream || (live && criteria === preview.criteria && !matched && !stillEligible(preview, input.candidates)))) {
+      // Retire only the preview we actually saw. Another tab may already
+      // have replaced it with a newer one while this page was connecting.
+      const stored = readPreview();
+      if (stored && stored.stream === preview.stream && stored.scope === preview.scope && stored.criteria === preview.criteria
+        && stored.savedAt === preview.savedAt && stored.generatedAt === preview.generatedAt) {
+        try { localStorage.removeItem(RANKING_PREVIEW_KEY); } catch { /* Optional. */ }
+      }
+    }
     if (preview && (data && !waiting || criteria !== null && !visible)) setPreview(null);
-  }, [preview, data, waiting, visible, criteria]);
+  }, [preview, data, waiting, visible, criteria, live, matched, input.candidates]);
   return visible ? preview : null;
 }
 

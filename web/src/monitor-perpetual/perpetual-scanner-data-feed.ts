@@ -80,7 +80,7 @@ interface Entry {
   pair: ScannerDataPair;
   identity: string;
   lastUsed: number;
-  metrics?: Timed<Record<string, PerpetualMarketMetricsLeg>> & { round: number; missing?: Set<string> };
+  metrics?: Timed<Record<string, PerpetualMarketMetricsLeg>> & { round: number; restoredAt?: number; missing?: Set<string> };
   history: Map<FundingWindowHours, HistorySlot>;
   windows?: PerpetualScannerDataReport['history'][string];
   deferred: boolean;
@@ -282,7 +282,8 @@ function restoreEntry(payload: string, key: string, entry: Entry, now: number, s
       const due = deadline(saved.metrics.nextReadAt, PERPETUAL_MARKET_METRICS_REFRESH_MS);
       if (due > now && [longKey, shortKey].every(k => metrics[k]?.status === 'ready' && !metrics[k].error
         && !metrics[k].volume24h.error && !metrics[k].openInterest.error && !predatesListing(metrics[k], k === longKey ? longListedAt : shortListedAt))) {
-        entry.metrics = { value: metrics, nextReadAt: due, terminal: true, round: 0 };
+        entry.metrics = { value: metrics, nextReadAt: due, terminal: true, round: 0,
+          restoredAt: saved.metrics.nextReadAt - PERPETUAL_MARKET_METRICS_REFRESH_MS };
       }
     }
     return entry.history.size || entry.metrics ? saved.generatedAt : 0;
@@ -468,7 +469,8 @@ export class PerpetualScannerDataCache {
   private rebuild() {
     this.cancel(this.publishTimer); this.publishTimer = undefined;
     this.lastBuild = this.now();
-    const metrics: PerpetualScannerDataReport['metrics'] = Object.create(null), history: PerpetualScannerDataReport['history'] = Object.create(null), priorities = new Map<string, number>();
+    const metrics: PerpetualScannerDataReport['metrics'] = Object.create(null), history: PerpetualScannerDataReport['history'] = Object.create(null);
+    const priorities = new Map<string, { priority: number; restoredAt: number }>();
     const demands = this.demands(false), progress = { total: 0, completed: 0, pending: 0, deferred: 0 };
     const issues = new Map<string, Entry>();
     const rejectedMetrics: string[] = [];
@@ -487,7 +489,13 @@ export class PerpetualScannerDataCache {
         // Within one read round a real leg beats a synthetic failure. A later
         // failed refresh still invalidates that older evidence.
         const priority = entry.metrics.isolated ? -1 : 2 * entry.metrics.round + (entry.metrics.missing?.has(legKey) ? 0 : 1);
-        if (priority >= (priorities.get(legKey) ?? -1)) { metrics[legKey] = leg; priorities.set(legKey, priority); }
+        // Restored pairs share round zero, and a shared leg may have been
+        // refreshed in a different pair. Never let iteration order undo it.
+        const previous = priorities.get(legKey), restoredAt = entry.metrics.restoredAt ?? 0;
+        if (!previous || priority > previous.priority || (priority === previous.priority && restoredAt >= previous.restoredAt)) {
+          metrics[legKey] = leg;
+          priorities.set(legKey, { priority, restoredAt });
+        }
       }
       if (entry.history.size) {
         if (!entry.windows) {

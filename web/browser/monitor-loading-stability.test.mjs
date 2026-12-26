@@ -184,7 +184,9 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   }
   await page.addInitScript(() => { window.EventSource = class { close() {} }; });
   await page.goto(site.origin + '/#/monitor');
-  return { page, requests, catalog, rotate: () => { streamId += '-new'; } };
+  return { page, requests, catalog, rotate: () => { streamId += '-new'; }, stall() {
+    for (const leg of fundingLegs.values()) Object.assign(leg, { status: 'pending', coverage: null, records: [], backfillComplete: false });
+  } };
 }
 
 test('重开先显示上次匹配的只读排行，随后只补待回补及换代合约', async t => {
@@ -269,6 +271,28 @@ test('完整历史刷新零请求，换行情流或禁用本地数据库回退�
   try { await preview.waitFor(); } finally { reject.resolve(); }
   await preview.waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+});
+
+test('切流后全部待补时撤销磁盘快照，再次重开不复现旧匹配', async t => {
+  const { page, rotate, stall } = await openStabilityWorkspace(t);
+  const key = 'market-monitor:funding-preview:v1';
+  const live = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
+  await live.waitFor();
+  await page.waitForFunction(key => !!localStorage.getItem(key), key);
+  rotate();
+  stall();
+  await page.getByRole('button', { name: '刷新', exact: true }).first().click();
+  await page.getByLabel('全量筛选状态').getByText(/30天稳健待补齐 4/).waitFor();
+  assert.equal(await live.count(), 0);
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+  const hold = Promise.withResolvers();
+  await page.route('**/api/monitor/perpetual/quote', async route => { await hold.promise; await route.continue(); });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  try {
+    await page.locator('[data-funding-stability-toggle][aria-pressed=true]').waitFor();
+    assert.equal(await page.getByRole('region', { name: '上次资金费排行' }).count(), 0);
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+  } finally { hold.resolve(); }
 });
 
 test('全目录前 180 对待回补，成交额筛选和历史分开读取，尾部合格组合直接入榜', async t => {

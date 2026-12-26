@@ -1262,3 +1262,39 @@ test('结算周期或相位变化停止复用原计划，按周期滚动和价�
   assert.notEqual(read({ nextFundingAt: NOW + 7 * HOUR })[0].identity, first[0].identity);
   assert.notEqual(read({ fundingIntervalHours: 1 })[0].identity, first[0].identity);
 });
+
+test('共享腿重开按原读取时间选择新指标，后遍历的旧组合不能覆盖它', async t => {
+  const time = runtime(), store = memoryStore();
+  const ab = pair(2), ac = { ...ab, shortKey: 'c:C2', identity: 'ac' };
+  const amountOnly = { metrics: true, historyHours: [] };
+  const open = pairs => {
+    const f = fixture(async request => {
+      const result = response(request);
+      result.generatedAt = time.now();
+      result.metrics[ab.longKey].volume24h = amount(time.now() === NOW ? 100 : 300, time.now());
+      return result;
+    }, { time, cache: new PerpetualScannerDataCache(undefined, store) });
+    t.after(() => f.feed.stop());
+    f.feed.setSelection(metricRegistrationPairs(pairs), amountOnly, true);
+    f.feed.setActive(true);
+    return f;
+  };
+  const volume = f => f.reports.at(-1).metrics[ab.longKey].volume24h.value;
+  const initial = open([ac]);
+  await settle();
+  assert.equal(volume(initial), 100);
+  await time.advance(10_000);
+  const selection = metricRegistrationPairs([ac, ab]);
+  assert.deepEqual(selection, [ab, ac]);
+  initial.feed.setSelection(selection, amountOnly, true);
+  await settle();
+  assert.equal(volume(initial), 300);
+  initial.feed.stop();
+  const restored = open([ab, ac]);
+  await settle();
+  assert.equal(restored.requests.length, 0);
+  assert.equal(volume(restored), 300);
+  await time.advance(20_000);
+  assert.deepEqual(restored.requests.map(r => r.request.pairs), [[{ base: ac.base, longKey: ac.longKey, shortKey: ac.shortKey }]]);
+  assert.equal(volume(restored), 300);
+});

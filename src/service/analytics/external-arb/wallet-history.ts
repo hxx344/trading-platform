@@ -4,7 +4,7 @@ import { blockAt, classifyAndBuildOnchainTxs, explorerProviders, explorerResult,
   readWalletWindow, sleep, type EthereumSyncOptions } from './ethereum-sync.ts';
 import { DEBT_TOPICS, readDebtEvent } from './morpho-interest.ts';
 import { receipts, resolvePosition } from './wallet-receipts.ts';
-import { runWalletStream, emptyWalletRow, verifyBoundary, type Page } from './wallet-page.ts';
+import { runWalletStream, emptyWalletRow, carryEvidence, type Page } from './wallet-page.ts';
 import { type OnchainTxRow, type SyncCursorRecord } from './types.ts';
 import { syncBridgeHistory } from './bsc-history.ts';
 
@@ -57,16 +57,15 @@ async function debtPage(opts: EthereumSyncOptions, from: number, head: number): 
     byTx.set(ev.txHash, row);
   }
   const rows = [...byTx.values()];
-  const boundary = (block: number) => found.filter(e => e.blockNumber === block).map(e => addressHash(JSON.stringify(e)));
-  verifyBoundary(opts.store.historyResume('eth:debt:' + addressHash(opts.address))?.boundaryKeys ?? [], boundary(from));
-  return { rows, from, last, firstMs: rows[0]?.tsMs ?? 0, more: last < head, boundary: boundary(last + 1) };
+  const boundary = carryEvidence(opts.store.historyResume('eth:debt:' + addressHash(opts.address))?.boundaryKeys ?? [],
+    found.map(e => e.blockNumber + ':' + addressHash(JSON.stringify(e))), last, head);
+  return { rows, from, last, firstMs: rows[0]?.tsMs ?? 0, more: last < head, boundary };
 }
 
 async function ethPage(opts: EthereumSyncOptions, from: number, head: number): Promise<Page> {
   if (opts.store.hasLegacyAfter(addressHash(opts.address), head + 20)) throw new Error('浏览器区块早于已知钱包历史');
   const batch = await readWalletWindow(opts, from, head, true);
   if (batch.nftFailed) throw new Error('NFT 流水缺失');
-  verifyBoundary(opts.store.historyResume('eth:wallet:' + addressHash(opts.address))?.boundaryKeys ?? [], batch.boundary(from));
   let last = batch.truncated ? batch.nextCursorBlock : head;
   // 早期的单边建仓可能在首次代币转账之前，不能按当前页内的活跃期丢弃。
   const built = classifyAndBuildOnchainTxs({
@@ -89,7 +88,9 @@ async function ethPage(opts: EthereumSyncOptions, from: number, head: number): P
     }
   }
   const rows = built.filter(r => r.blockNumber <= last);
-  return { rows, from, last, firstMs, more: batch.truncated || last < head, boundary: batch.boundary(last + 1) };
+  const boundary = carryEvidence(opts.store.historyResume('eth:wallet:' + addressHash(opts.address))?.boundaryKeys ?? [],
+    batch.evidence(), last, head);
+  return { rows, from, last, firstMs, more: batch.truncated || last < head, boundary };
 }
 
 export async function syncWalletHistory(opts: EthereumSyncOptions): Promise<void> {

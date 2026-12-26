@@ -158,8 +158,8 @@ export async function syncBridgeHistory(opts: EthereumSyncOptions, endMs: number
         opts.store.saveHistoryResume(prev.streamKey, null);
         throw new Error('BSC 增量缺少旧交易');
       }
-      // 同一批固定的索引按哈希续读，避免密集成交反复卡在最后 50 块。
-      if (r.tsMs < since || prev.truncated && !prev.cursorMs || r.blockNumber < prev.cursorBlock - 50) rows.set(r.txHash, r);
+      // 索引重叠区核对哈希和时间，复用已验证的回执。密集成交不会反复占用下一批预算。
+      rows.set(r.txHash, r);
     }
     const missing = [...times].filter(([h]) => !rows.has(h)).sort((a, b) => a[1] - b[1]);
     const batch = missing.slice(0, 80);

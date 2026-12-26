@@ -711,6 +711,11 @@ export function classifyAndBuildOnchainTxs(input: {
         || (to === ETH_ARB_CONTRACTS.morphoBlue && !tx?.methodId
           && /^(supply|withdraw|supplyCollateral|withdrawCollateral|liquidate)\s*\(/.test(tx?.functionName ?? ''));
       action = nonDebt ? 'non_debt' : usdcDelta > 0 ? 'borrow' : usdcDelta < 0 ? 'repay' : 'collateral';
+      // usdcDelta 汇总两种稳定币，不能据此把另一市场的直接 USDT 借还当成缺失的 USDC 日志。
+      if (input.replay && to === ETH_ARB_CONTRACTS.morphoBlue && hasStableFlow
+        && list.every(e => e.contractAddress === ETH_ARB_CONTRACTS.usdt
+          && (e.from === ETH_ARB_CONTRACTS.morphoBlue && e.to === wallet
+            || e.from === wallet && e.to === ETH_ARB_CONTRACTS.morphoBlue))) action = 'other_market';
     } else if (
       to === ETH_ARB_CONTRACTS.unlockReceipt
       || list.some(e => e.from === ETH_ARB_CONTRACTS.unlockReceipt || e.to === ETH_ARB_CONTRACTS.unlockReceipt)
@@ -972,17 +977,19 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
   const truncated = incomplete.length > 0 || nftFailed;
   const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
     : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
-  const boundary = (block: number) => {
+  const evidence = () => {
     const keys: string[] = [];
     for (const [action, result] of [['tokentx', tokenRes], ['txlist', txRes], ['tokennfttx', nftRes]] as const) {
-      for (const raw of result.rows) if (isObj(raw) && Number(raw.blockNumber) === block) {
-        keys.push(addressHash(JSON.stringify([action, raw.hash, raw.from, raw.to, raw.contractAddress,
-          raw.tokenID, raw.value, raw.timeStamp, raw.transactionIndex])));
+      for (const raw of result.rows) if (isObj(raw)) {
+        const identity = [action, raw.hash, raw.from, raw.to, raw.contractAddress, raw.tokenID, raw.value,
+          raw.timeStamp, raw.transactionIndex, raw.logIndex, raw.tokenDecimal];
+        if (action === 'txlist') identity.push(raw.gasUsed, raw.gasPrice, raw.isError, raw.methodId ?? String(raw.input ?? '').slice(0, 10));
+        keys.push(Number(raw.blockNumber) + ':' + addressHash(JSON.stringify(identity.map(v => String(v ?? '')))));
       }
     }
     return keys;
   };
-  return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg, boundary };
+  return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg, evidence };
 }
 
 export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<void> {

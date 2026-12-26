@@ -58,7 +58,7 @@ export function readWalletLedger(store: ExternalArbStore, streams: readonly Sync
       if (r.chain !== 'ethereum' || relevant.has(r.txHash) || touchesCore(r)) return true;
       if (r.lpPositionKey) return positions.has(r.lpPositionKey);
       // 其他空投、无关贷款和通用路由不因钱包被观察就变为 Apyx 盈亏。
-      if (r.protocol === 'merkl_reward') return false;
+      if (r.protocol === 'merkl_reward' || r.action === 'other_market') return false;
       return active && (r.protocol === 'morpho_blue' || r.ccipFlagged || r.action === 'lp_ambiguous');
     });
     if (!debt?.cursorMs || debt.status !== 'ok' || debt.cursorBlock !== s.cursorBlock) debtGaps.add(wallet);

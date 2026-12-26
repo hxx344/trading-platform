@@ -832,6 +832,13 @@ export class ExternalArbStore {
         const fresh = incoming.get(old.txHash);
         if (!fresh || old.blockNumber !== fresh.blockNumber || old.tsMs !== fresh.tsMs
           || old.txStatus !== fresh.txStatus || old.usdcDelta !== fresh.usdcDelta
+          || old.txIndex !== undefined && old.txIndex !== fresh.txIndex
+          || old.toAddress !== null && old.toAddress !== fresh.toAddress
+          || old.methodId !== null && old.methodId.toLowerCase() !== fresh.methodId?.toLowerCase()
+          || old.ethGasEth > 0 && old.ethGasEth !== fresh.ethGasEth
+          || old.lpVerified && !fresh.lpVerified
+          || old.chain === 'ethereum' && (old.action !== fresh.action || old.protocol !== fresh.protocol
+            || old.ccipFlagged !== fresh.ccipFlagged)
           || old.apxDelta !== fresh.apxDelta || old.apyDelta !== fresh.apyDelta
           || old.lpPositionKey !== fresh.lpPositionKey || old.lpLiquidityDelta !== fresh.lpLiquidityDelta
           || JSON.stringify(old.debtEvents) !== JSON.stringify(fresh.debtEvents)

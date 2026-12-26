@@ -26,6 +26,23 @@ export function verifyBoundary(known: readonly string[], received: readonly stri
   }
 }
 
+// 各数据源可能相差许多块。提交区间必须复现所有已见证据，远端区间逐项保留历次最大出现次数。
+export function carryEvidence(known: readonly string[], observed: readonly string[], last: number, head: number) {
+  const height = (key: string) => Number(key.split(':', 1)[0]);
+  const pending = observed.filter(key => height(key) > last);
+  const counts = new Map<string, number>();
+  for (const key of observed) counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (const key of known) {
+    const block = height(key);
+    if (!Number.isSafeInteger(block) || block > head) throw new Error('区块早于已读证据');
+    const remaining = counts.get(key) ?? 0;
+    if (remaining > 0) counts.set(key, remaining - 1);
+    else if (block <= last) throw new Error('回补缺少已读流水');
+    else pending.push(key);
+  }
+  return pending;
+}
+
 export async function runWalletStream(opts: EthereumSyncOptions, name: 'eth:wallet' | 'eth:debt' | 'bsc:wallet',
   endMs: number, read: (prev: SyncCursorRecord) => Promise<Page | null>) {
   const walletHash = addressHash(opts.address), streamKey = name + ':' + walletHash;

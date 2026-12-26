@@ -1140,4 +1140,118 @@ test('P1-1 稳定度同源与失败路径回归：settled 收益口径下不跨�
   assert.ok(rowC.notes.some(n => n.includes('反转')));
 });
 
+test('锚定标的抗剪枝回归：当锚定标的（如 ETH）单对费差排在 12+ 个高息小币种之后时，6/8 腿双所与多所拓扑仍稳定保留锚定组合', () => {
+  const rng = createRng(20261227);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 16, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 60_000;
+  const steps = 128;
+
+  // 构造 ETH（低费差护盾锚定标的：Gate 多 -2% -> Lighter 空 +9%，单对毛费差仅 +11%）
+  // 以及 14 个同场高相关高息标的 ALT01..ALT14（单对毛费差 +38% ~ +95%，在 Gate>Lighter 与 Lighter>Gate 均远高于 ETH）
+  const venues = ['gate', 'lighter', 'binance', 'hyperliquid'] as const;
+  const symbols = ['ETH', ...Array.from({ length: 14 }, (_, idx) => `ALT${String(idx + 1).padStart(2, '0')}`)];
+  const prices = symbols.map((_, idx) => (idx === 0 ? 3_400 : 10 + idx * 3));
+  const ptsByKey = new Map<string, SyntheticSeriesPoint[]>();
+  for (const sym of symbols) {
+    for (const v of venues) {
+      ptsByKey.set(`crypto:${sym}\0${v}`, []);
+    }
+  }
+
+  const rateFor = (symIdx: number, venue: typeof venues[number]): number => {
+    if (symIdx === 0) {
+      // ETH：单对费差较低（约 6%~11%），若无锚定保底会被 14 个高息 ALT 全部挤出 top-10 / top-6 / top-3
+      switch (venue) {
+        case 'gate': return -0.02;
+        case 'lighter': return 0.09;
+        case 'binance': return 0.01;
+        case 'hyperliquid': return 0.07;
+      }
+    }
+    const boost = 0.35 + symIdx * 0.035;
+    if (symIdx % 2 === 1) {
+      // 奇数 ALT：Gate / Binance 低费率，Lighter / Hyperliquid 高正费率
+      return venue === 'lighter' || venue === 'hyperliquid' ? boost : -0.03;
+    }
+    // 偶数 ALT：Lighter / Hyperliquid 负费率，Gate / Binance 正费率（形成双向高息边）
+    return venue === 'gate' || venue === 'binance' ? boost * 0.55 : -boost * 0.55;
+  };
+
+  for (let s = 0; s < steps; s++) {
+    const t = refBucket - (steps - 1 - s) * FUNDING_ARB_STEP_MS;
+    const marketShock = s > 0 ? nextGaussian(rng) * 0.005 : 0;
+    for (let idx = 0; idx < symbols.length; idx++) {
+      if (s > 0) {
+        const idio = nextGaussian(rng) * 0.0014;
+        prices[idx] = prices[idx]! * Math.exp((idx === 0 ? 1.0 : 1.15) * marketShock + idio);
+      }
+      const sym = symbols[idx]!;
+      const p = prices[idx]!;
+      for (const v of venues) {
+        ptsByKey.get(`crypto:${sym}\0${v}`)!.push({
+          bucketAt: t,
+          annRate: rateFor(idx, v),
+          mid: p,
+        });
+      }
+    }
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>();
+  for (const [k, pts] of ptsByKey) {
+    seriesMap.set(k, makeCompactSeries(pts, k));
+  }
+
+  const buildSnap = (altTickDelta = 0) => makeSnapshot(
+    symbols.flatMap((sym, idx) => venues.map(v => makeLeg({
+      assetKey: `crypto:${sym}`,
+      symbol: sym,
+      category: 'crypto',
+      venue: v,
+      annualized: rateFor(idx, v) + (idx > 0 ? altTickDelta : 0),
+      now: evalNow,
+      midPrice: prices[idx]!,
+      spreadBps: 1.5,
+      takerFeeBps: 3.5,
+    }))),
+    evalNow,
+  );
+
+  // 验证 8 腿双所对冲与多所拓扑在 14 个竞争高息小币种存在及费率微幅跳动前后均能稳定求解出含 ETH 的组合
+  for (const topology of ['dual_venue', 'multi_venue'] as const) {
+    const vBefore = solveMultiLegFundingArb(buildSnap(0), {
+      legCount: 8,
+      topology,
+      anchorSymbol: 'ETH',
+      minVolReductionPct: 20,
+      window: '24h',
+    }, {
+      now: evalNow,
+      getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+    });
+    assert.ok(vBefore.rows.length > 0, `topology=${topology} 应稳定产出含锚定 ETH 的 8 腿组合`);
+    for (const row of vBefore.rows) {
+      assertCandidateInvariants(row, 20);
+      assert.equal(row.hasAnchor, true);
+      assert.ok(row.pairs.some(p => p.symbol === 'ETH' && p.isAnchor));
+    }
+
+    const topIdBefore = vBefore.rows[0]!.id;
+    const vAfterTick = solveMultiLegFundingArb(buildSnap(0.004), {
+      legCount: 8,
+      topology,
+      anchorSymbol: 'ETH',
+      minVolReductionPct: 20,
+      window: '24h',
+    }, {
+      now: evalNow,
+      getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+    });
+    assert.ok(
+      vAfterTick.rows.some(r => r.id === topIdBefore),
+      `非锚定标的费率微幅跳动后，原最优 ETH 锚定组合 ${topIdBefore} 不得被候选束剪枝挤丢`,
+    );
+  }
+});
+
 

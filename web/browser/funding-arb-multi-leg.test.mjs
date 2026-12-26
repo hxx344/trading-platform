@@ -13,7 +13,7 @@ import { openFundingArbStore } from '../../src/funding-arb/store.ts';
 import { FUNDING_ARB_STEP_MS, fundingArbBucketFloor } from '../../src/funding-arb/types.ts';
 import { legIdentity } from '../../src/funding-arb/tracking.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => {
@@ -426,7 +426,7 @@ function buildMultiLegResponse(rawQuery, clock) {
   };
 }
 
-async function startMultiLegSite(t, size) {
+async function startMultiLegSite(t, size, options = {}) {
   const clock = Date.UTC(2026, 11, 20, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const multiLegRequests = [];
@@ -467,7 +467,8 @@ async function startMultiLegSite(t, size) {
 
     const multiLegHandler = q => {
       multiLegRequests.push(q);
-      return buildMultiLegResponse(q, clock);
+      const base = buildMultiLegResponse(q, clock);
+      return options.transformMultiLeg ? options.transformMultiLeg(base, q) : base;
     };
 
     const viewsTarget = {
@@ -518,8 +519,12 @@ async function startMultiLegSite(t, size) {
   });
 
   const page = await openPage(t, browser, site, size);
-  await page.clock.setFixedTime(new Date(clock));
-  return { site, page, multiLegRequests };
+  if (options.installClock) {
+    await page.clock.install({ time: new Date(clock) });
+  } else {
+    await page.clock.setFixedTime(new Date(clock));
+  }
+  return { site, page, multiLegRequests, clock };
 }
 
 async function assertCleanMultiLegLayout(page, label) {
@@ -770,5 +775,90 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
 
     await page.setViewportSize(mobile);
     await assertCleanMultiLegLayout(page, '真实后端联调 390×844');
+  });
+
+  test('展开详情防自动刷新冲刷：在途轮询晚到、8s 周期推进与切后台恢复均保留已展开拆解表，手动刷新原地更新，收起后恢复轮询', async t => {
+    let phase = 'initial';
+    const { site, page, multiLegRequests, clock: baseClock } = await startMultiLegSite(t, viewport, {
+      installClock: true,
+      transformMultiLeg(resp) {
+        if (phase === 'churned') {
+          const remaining = resp.rows.filter(r => r.id !== 'ml-4-dual-btc-eth');
+          return { ...resp, rows: remaining, totalFiltered: remaining.length };
+        }
+        if (phase === 'manual_updated') {
+          const updated = resp.rows.map(r => (r.id === 'ml-4-dual-btc-eth'
+            ? { ...r, yield: { ...r.yield, netRoeAnn: 0.886 } }
+            : r));
+          return { ...resp, rows: updated };
+        }
+        return resp;
+      },
+    });
+    await page.goto(`${site.origin}/#/funding-arb`);
+    await page.getByRole('navigation', { name: '资金费套利工作区' }).getByRole('button', { name: '多腿求解' }).click();
+
+    const region = page.getByRole('region', { name: '原生跨所 4/6/8 腿资金费率套利求解器' });
+    await region.waitFor();
+    const table = region.getByRole('table', { name: '多腿资金费套利组合排行榜' });
+    const btcEthRow = table.locator('tbody tr', { hasText: 'BTC + ETH' }).first();
+    await btcEthRow.waitFor();
+    assert.equal(await region.getByText('自动刷新已暂停 · 收起恢复').count(), 0);
+
+    // 1) 拦截下一次 8s 自动轮询使其处于在途状态，随后用户点开「保证金与拆解」，再放行不含该组合的晚到响应
+    const inflight = await nextRequest(page, '**/api/funding-arb/multi-leg*');
+    await page.clock.fastForward(8_200);
+    const heldRoute = await inflight.taken;
+
+    await btcEthRow.getByRole('button', { name: '保证金与拆解' }).click();
+    const detailBox = region.getByRole('region', { name: /ml-4-dual-btc-eth 单所保证金护盾与逐腿拆解/ });
+    await detailBox.waitFor();
+    await region.getByText('自动刷新已暂停 · 收起恢复').waitFor();
+
+    phase = 'churned';
+    const churnedBody = buildMultiLegResponse(normalizeMultiLegQuery({}), baseClock);
+    churnedBody.rows = churnedBody.rows.filter(r => r.id !== 'ml-4-dual-btc-eth');
+    churnedBody.totalFiltered = churnedBody.rows.length;
+    await lateReply(heldRoute, churnedBody);
+
+    // 晚到在途响应不得刷掉已展开的详情拆解表
+    assert.ok(await detailBox.isVisible(), '晚到在途轮询不得刷掉已展开的详情拆解');
+    assert.ok(await btcEthRow.getByRole('button', { name: '收起详情' }).isVisible());
+
+    // 2) 继续推进 20 秒（超过两个 8s 轮询周期），期间零新增自动轮询请求，且双视口零溢出
+    const countWhilePaused = multiLegRequests.length;
+    await page.clock.fastForward(20_000);
+    assert.equal(multiLegRequests.length, countWhilePaused, '详情展开期间后台 8s 自动轮询须暂停');
+    assert.ok(await detailBox.isVisible());
+
+    // 3) 切到后台标签页再切回前台：展开项依然保留不被刷掉
+    await hidden(page, true);
+    await hidden(page, false);
+    assert.ok(await detailBox.isVisible(), '切后台再切回前台后已展开详情仍须保留');
+    await assertCleanMultiLegLayout(page, '桌面 1280 展开暂停态');
+    await page.setViewportSize(mobile);
+    await assertCleanMultiLegLayout(page, '移动 390 展开暂停态');
+    await page.setViewportSize(viewport);
+
+    // 4) 展开期间用户主动点击「刷新求解」：允许原地刷新该展开组合的最新数值并继续保持展开暂停态
+    phase = 'manual_updated';
+    await region.getByRole('button', { name: '刷新求解' }).click();
+    await table.locator('tbody tr', { hasText: '+88.6%' }).first().waitFor();
+    assert.ok(await detailBox.isVisible(), '主动点击刷新求解后仍存在的展开行须原地更新并保持展开');
+    assert.ok(await region.getByText('自动刷新已暂停 · 收起恢复').isVisible());
+
+    // 5) 用户点击「收起详情」：暂停徽章消失，自动轮询立即恢复并在下个周期刷新为最新列表
+    phase = 'churned';
+    await btcEthRow.getByRole('button', { name: '收起详情' }).click();
+    assert.equal(await detailBox.count(), 0);
+    assert.equal(await region.getByText('自动刷新已暂停 · 收起恢复').count(), 0);
+
+    const beforeResumePoll = multiLegRequests.length;
+    await page.clock.fastForward(8_500);
+    await page.waitForFunction(() => {
+      const tbl = document.querySelector('.funding-arb-ml-table');
+      return Boolean(tbl) && !tbl.textContent?.includes('+88.6%') && tbl.querySelectorAll('tbody tr').length === 3;
+    });
+    assert.ok(multiLegRequests.length > beforeResumePoll, '收起详情后应恢复 8s 自动轮询并更新列表');
   });
 });

@@ -23,6 +23,7 @@ import {
   formatVenueHedgeSummary,
   formatWearStatusNote,
   FUNDING_ARB_MULTI_LEG_PREFS_KEY,
+  isMultiLegAutoRefreshPaused,
   isMultiLegViewStale,
   loadMultiLegPrefs,
   MULTI_LEG_NATIVE_VENUES,
@@ -33,9 +34,13 @@ import {
   pairRoleLabel,
   pairRoleTone,
   parseMultiLegPrefs,
+  reconcileMultiLegIncomingSnapshot,
+  requestMultiLegManualRefresh,
   resolveMultiLegCategoryChange,
+  resolveMultiLegDisplayView,
   saveMultiLegPrefs,
   scoreTone,
+  toggleMultiLegExpandedRow,
   validateMultiLegAnchorInput,
   validateMultiLegParamsDraft,
 } from '../src/funding-arb/funding-arb-multi-leg-form.ts';
@@ -389,4 +394,193 @@ test('逐对腿原生跨所跳转链接严格复用 fundingArbNativeHref 过滤�
   assert.equal(isMultiLegViewStale({ capturedAt: now - 5_000 }, now, { status: 'offline' }), true);
   assert.equal(isMultiLegViewStale({ capturedAt: now - 5_000 }, now, { hasError: true }), true);
   assert.equal(isMultiLegViewStale({ capturedAt: now - 5_000 }, now, { resuming: true }), true);
+});
+
+test('展开详情快照冻结与刷新状态机：屏蔽后台轮询冲刷、支持手动刷新原地更新与失败恢复、路径切换防串缓存及 401/403 立即撤销', () => {
+  const pathA = buildFundingArbMultiLegPath({ capitalUsd: 10_000, anchorSymbol: 'ETH' });
+  const pathB = buildFundingArbMultiLegPath({ capitalUsd: 20_000, anchorSymbol: 'ETH' });
+  const pathEquity = buildFundingArbMultiLegPath({ category: 'equity' });
+
+  const makeMockView = (ids, tag = 'v0') => ({
+    generatedAt: 1_700_000_000_000,
+    capturedAt: 1_700_000_000_000,
+    tag,
+    rows: ids.map(id => ({ id })),
+  });
+
+  const view0 = makeMockView(['row-eth-8leg', 'row-btc-4leg'], 'v0');
+  const view1Churn = makeMockView(['row-sol-4leg'], 'v1-churn'); // 自动刷新后原 row-eth-8leg 掉出当页
+
+  // 1) 初始未展开：不暂停自动刷新
+  let expandedIds = new Set();
+  let pinned = null;
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathA), false);
+
+  // 2) 点击展开 row-eth-8leg：立即锁定 view0 并暂停自动轮询
+  ({ expandedIds, pinned } = toggleMultiLegExpandedRow({
+    id: 'row-eth-8leg',
+    expandedIds,
+    pinned,
+    currentPath: pathA,
+    displayView: view0,
+    liveData: view0,
+    liveReceivedAt: 1000,
+    liveError: null,
+  }));
+  assert.deepEqual([...expandedIds], ['row-eth-8leg']);
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathA), true);
+
+  // 3) 在途后台轮询晚到（view1Churn 不含 row-eth-8leg）：展示视图与展开态纹丝不动
+  const afterInflight = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathA,
+    liveData: view1Churn,
+    liveReceivedAt: 1200,
+    liveStatus: 'ready',
+    liveError: null,
+    clearableError: false,
+  });
+  assert.equal(afterInflight.expandedIds, expandedIds);
+  assert.equal(afterInflight.pinned, pinned);
+  assert.equal(
+    resolveMultiLegDisplayView({
+      pinned,
+      currentPath: pathA,
+      liveData: view1Churn,
+      liveReceivedAt: 1200,
+      lastView: view1Churn,
+      clearableError: false,
+    }),
+    view0,
+  );
+
+  // 4) 用户主动点击「刷新求解」，但本次手动刷新网络报错：保留原展开快照并恢复暂停态，不被后续轮询刷掉
+  pinned = requestMultiLegManualRefresh(pinned, pathA, view1Churn, 1200, null);
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathA), false);
+  const netErr = new Error('HTTP 502');
+  ({ expandedIds, pinned } = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathA,
+    liveData: view1Churn,
+    liveReceivedAt: 1200,
+    liveStatus: 'error',
+    liveError: netErr,
+    clearableError: false,
+  }));
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathA), true);
+  assert.equal(pinned.view, view0);
+
+  // 5) 用户再次点击「刷新求解」并成功返回包含 row-eth-8leg 的新快照 view2：原地更新为 view2 且继续保持展开与暂停
+  pinned = requestMultiLegManualRefresh(pinned, pathA, view1Churn, 1200, netErr);
+  const view2Updated = makeMockView(['row-eth-8leg', 'row-sol-4leg'], 'v2-updated');
+  assert.equal(
+    resolveMultiLegDisplayView({
+      pinned,
+      currentPath: pathA,
+      liveData: view2Updated,
+      liveReceivedAt: 2000,
+      lastView: view2Updated,
+      clearableError: false,
+    }),
+    view2Updated,
+  );
+  ({ expandedIds, pinned } = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathA,
+    liveData: view2Updated,
+    liveReceivedAt: 2000,
+    liveStatus: 'ready',
+    liveError: null,
+    clearableError: false,
+  }));
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathA), true);
+  assert.equal(pinned.view, view2Updated);
+  assert.deepEqual([...expandedIds], ['row-eth-8leg']);
+
+  // 6) 用户切换本金参数至 pathB（加载中 liveData=null）：此时展开另一行不会把旧路径快照伪标为 pathB 冻结态
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathB), false);
+  const midSwitch = toggleMultiLegExpandedRow({
+    id: 'row-sol-4leg',
+    expandedIds,
+    pinned,
+    currentPath: pathB,
+    displayView: view2Updated,
+    liveData: null,
+    liveReceivedAt: null,
+    liveError: null,
+  });
+  assert.equal(isMultiLegAutoRefreshPaused(midSwitch.pinned, pathB), false);
+  expandedIds = midSwitch.expandedIds;
+  pinned = midSwitch.pinned;
+
+  // pathB 返回新结果（仅 row-eth-8leg 仍存在）：自动清理不存在的 row-sol-4leg 并锁定 pathB 新快照
+  const viewB = makeMockView(['row-eth-8leg'], 'vB-20k');
+  ({ expandedIds, pinned } = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathB,
+    liveData: viewB,
+    liveReceivedAt: 3000,
+    liveStatus: 'ready',
+    liveError: null,
+    clearableError: false,
+  }));
+  assert.deepEqual([...expandedIds], ['row-eth-8leg']);
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathB), true);
+  assert.equal(pinned.view, viewB);
+
+  // 7) 切换到完全不含该行的类别 pathEquity：新结果到达后自动清空展开集并恢复自动轮询
+  const viewEq = makeMockView(['row-koru-aapl'], 'v-equity');
+  ({ expandedIds, pinned } = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathEquity,
+    liveData: viewEq,
+    liveReceivedAt: 4000,
+    liveStatus: 'ready',
+    liveError: null,
+    clearableError: false,
+  }));
+  assert.equal(expandedIds.size, 0);
+  assert.equal(pinned, null);
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathEquity), false);
+
+  // 8) 展开后若遭遇 401/403/404/423 鉴权/停用拒绝（clearableError=true）：立即撤销冻结快照与展开状态
+  ({ expandedIds, pinned } = toggleMultiLegExpandedRow({
+    id: 'row-koru-aapl',
+    expandedIds,
+    pinned,
+    currentPath: pathEquity,
+    displayView: viewEq,
+    liveData: viewEq,
+    liveReceivedAt: 4000,
+    liveError: null,
+  }));
+  assert.equal(isMultiLegAutoRefreshPaused(pinned, pathEquity), true);
+  ({ expandedIds, pinned } = reconcileMultiLegIncomingSnapshot({
+    expandedIds,
+    pinned,
+    currentPath: pathEquity,
+    liveData: null,
+    liveReceivedAt: 4500,
+    liveStatus: 'error',
+    liveError: new Error('401'),
+    clearableError: true,
+  }));
+  assert.equal(expandedIds.size, 0);
+  assert.equal(pinned, null);
+  assert.equal(
+    resolveMultiLegDisplayView({
+      pinned,
+      currentPath: pathEquity,
+      liveData: null,
+      liveReceivedAt: 4500,
+      lastView: viewEq,
+      clearableError: true,
+    }),
+    null,
+  );
 });

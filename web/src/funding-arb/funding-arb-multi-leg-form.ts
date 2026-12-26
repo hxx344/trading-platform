@@ -516,6 +516,224 @@ export function isMultiLegViewStale(
     || view.capturedAt > now + FUNDING_ARB_MULTI_LEG_FUTURE_SKEW_MS;
 }
 
+// ============ 展开详情态快照冻结与手动刷新协调（纯函数，防止 8s 自动轮询刷掉/重排正在查看的详情行） ============
+
+export interface MultiLegPinnedState {
+  readonly path: string;
+  readonly view: FundingArbMultiLegView;
+  readonly awaitingManualRefresh: boolean;
+  readonly baselineData: FundingArbMultiLegView | null;
+  readonly baselineReceivedAt: number | null;
+  readonly baselineError: Error | null;
+}
+
+export function isMultiLegAutoRefreshPaused(
+  pinned: MultiLegPinnedState | null,
+  currentPath: string,
+): boolean {
+  return pinned !== null && pinned.path === currentPath && !pinned.awaitingManualRefresh;
+}
+
+export function resolveMultiLegDisplayView(params: {
+  pinned: MultiLegPinnedState | null;
+  currentPath: string;
+  liveData: FundingArbMultiLegView | null;
+  liveReceivedAt: number | null;
+  lastView: FundingArbMultiLegView | null;
+  clearableError: boolean;
+}): FundingArbMultiLegView | null {
+  const { pinned, currentPath, liveData, liveReceivedAt, lastView, clearableError } = params;
+  if (clearableError) return null;
+  if (pinned && pinned.path === currentPath) {
+    if (
+      pinned.awaitingManualRefresh
+      && liveData !== null
+      && (liveData !== pinned.baselineData || liveReceivedAt !== pinned.baselineReceivedAt)
+    ) {
+      return liveData;
+    }
+    return pinned.view;
+  }
+  return liveData ?? pinned?.view ?? lastView;
+}
+
+export function toggleMultiLegExpandedRow(params: {
+  id: string;
+  expandedIds: ReadonlySet<string>;
+  pinned: MultiLegPinnedState | null;
+  currentPath: string;
+  displayView: FundingArbMultiLegView | null;
+  liveData: FundingArbMultiLegView | null;
+  liveReceivedAt: number | null;
+  liveError: Error | null;
+}): { expandedIds: ReadonlySet<string>; pinned: MultiLegPinnedState | null } {
+  const {
+    id,
+    expandedIds,
+    pinned,
+    currentPath,
+    displayView,
+    liveData,
+    liveReceivedAt,
+    liveError,
+  } = params;
+  if (!displayView) {
+    return {
+      expandedIds: expandedIds.size === 0 ? expandedIds : new Set(),
+      pinned: null,
+    };
+  }
+  const presentIds = new Set(displayView.rows.map(r => r.id));
+  const next = new Set<string>();
+  for (const existing of expandedIds) {
+    if (presentIds.has(existing)) next.add(existing);
+  }
+  if (next.has(id)) {
+    next.delete(id);
+  } else if (presentIds.has(id)) {
+    next.add(id);
+  }
+  if (next.size === 0) {
+    return { expandedIds: next, pinned: null };
+  }
+  const belongsToCurrentPath = (pinned !== null && pinned.path === currentPath) || liveData !== null;
+  if (!belongsToCurrentPath) {
+    return {
+      expandedIds: next,
+      pinned: pinned && pinned.path !== currentPath ? pinned : null,
+    };
+  }
+  const nextPinned: MultiLegPinnedState = pinned && pinned.path === currentPath
+    ? pinned
+    : {
+        path: currentPath,
+        view: displayView,
+        awaitingManualRefresh: false,
+        baselineData: liveData,
+        baselineReceivedAt: liveReceivedAt,
+        baselineError: liveError,
+      };
+  return { expandedIds: next, pinned: nextPinned };
+}
+
+export function requestMultiLegManualRefresh(
+  pinned: MultiLegPinnedState | null,
+  currentPath: string,
+  liveData: FundingArbMultiLegView | null,
+  liveReceivedAt: number | null,
+  liveError: Error | null,
+): MultiLegPinnedState | null {
+  if (!pinned || pinned.path !== currentPath) return pinned;
+  if (pinned.awaitingManualRefresh) return pinned;
+  return {
+    ...pinned,
+    awaitingManualRefresh: true,
+    baselineData: liveData,
+    baselineReceivedAt: liveReceivedAt,
+    baselineError: liveError,
+  };
+}
+
+export function reconcileMultiLegIncomingSnapshot(params: {
+  expandedIds: ReadonlySet<string>;
+  pinned: MultiLegPinnedState | null;
+  currentPath: string;
+  liveData: FundingArbMultiLegView | null;
+  liveReceivedAt: number | null;
+  liveStatus: string;
+  liveError: Error | null;
+  clearableError: boolean;
+}): { expandedIds: ReadonlySet<string>; pinned: MultiLegPinnedState | null } {
+  const {
+    expandedIds,
+    pinned,
+    currentPath,
+    liveData,
+    liveReceivedAt,
+    liveStatus,
+    liveError,
+    clearableError,
+  } = params;
+
+  if (clearableError) {
+    return {
+      expandedIds: expandedIds.size === 0 ? expandedIds : new Set(),
+      pinned: null,
+    };
+  }
+
+  if (!pinned && expandedIds.size === 0) {
+    return { expandedIds, pinned };
+  }
+
+  // 展开态且查询路径未变、未发起手动刷新：冻结当前快照，屏蔽在途轮询晚到响应与标签页切回重刷
+  if (pinned && pinned.path === currentPath && !pinned.awaitingManualRefresh) {
+    return { expandedIds, pinned };
+  }
+
+  const adoptLiveSnapshot = (snapshot: FundingArbMultiLegView) => {
+    const present = new Set<string>();
+    for (const row of snapshot.rows) {
+      if (expandedIds.has(row.id)) present.add(row.id);
+    }
+    if (present.size === 0) {
+      return {
+        expandedIds: expandedIds.size === 0 ? expandedIds : new Set<string>(),
+        pinned: null,
+      };
+    }
+    const sameSet = present.size === expandedIds.size && [...present].every(k => expandedIds.has(k));
+    const nextExpanded = sameSet ? expandedIds : present;
+    if (
+      pinned
+      && pinned.path === currentPath
+      && pinned.view === snapshot
+      && !pinned.awaitingManualRefresh
+      && pinned.baselineData === snapshot
+      && pinned.baselineReceivedAt === liveReceivedAt
+    ) {
+      return { expandedIds: nextExpanded, pinned };
+    }
+    return {
+      expandedIds: nextExpanded,
+      pinned: {
+        path: currentPath,
+        view: snapshot,
+        awaitingManualRefresh: false,
+        baselineData: snapshot,
+        baselineReceivedAt: liveReceivedAt,
+        baselineError: liveError,
+      },
+    };
+  };
+
+  if (pinned && pinned.path === currentPath && pinned.awaitingManualRefresh) {
+    const freshArrived = liveData !== null
+      && (liveData !== pinned.baselineData || liveReceivedAt !== pinned.baselineReceivedAt);
+    if (freshArrived) {
+      return adoptLiveSnapshot(liveData);
+    }
+    if (liveStatus === 'offline' || (liveStatus === 'error' && liveError !== pinned.baselineError)) {
+      return {
+        expandedIds,
+        pinned: {
+          ...pinned,
+          awaitingManualRefresh: false,
+          baselineError: liveError,
+        },
+      };
+    }
+    return { expandedIds, pinned };
+  }
+
+  // 查询参数已切换（pinned.path !== currentPath）或存在待对齐展开项：新路径快照到达后原地保留仍存在的展开行，否则解除冻结
+  if (liveData !== null) {
+    return adoptLiveSnapshot(liveData);
+  }
+
+  return { expandedIds, pinned };
+}
+
 export {
   DEFAULT_MULTI_LEG_QUERY,
   MULTI_LEG_QUERY_BOUNDS,

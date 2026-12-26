@@ -286,6 +286,7 @@ function buildDirectedEdges(
   evalNow: number,
   options: MultiLegSolverOptions,
   evalCache: CategoryEvalCache,
+  anchorAssetIdx: number | null = null,
 ): {
   allEdges: DirectedPairEdge[];
   byVenuePair: Map<string, DirectedPairEdge[]>;
@@ -449,13 +450,17 @@ function buildDirectedEdges(
       }
     }
 
-    // 单标的剪枝：保留最优收息边 + 低成本反向护盾边，控制组合扇出并保证高息与护盾兼备
+    // 单标的剪枝：保留最优收息边 + 低成本反向护盾边，控制组合扇出并保证高息与护盾兼备；
+    // 若用户显式指定锚定标的，保留该锚定标的的全部有效跨所边，避免护盾型锚定边被其他高息标的挤出候选束。
     positiveEdgesForAsset.sort((a, b) => b.edgeScore - a.edgeScore);
     shieldEdgesForAsset.sort((a, b) => b.edgeScore - a.edgeScore);
-    const kept = [
-      ...positiveEdgesForAsset.slice(0, 10),
-      ...shieldEdgesForAsset.slice(0, 6),
-    ];
+    const isAnchorAsset = anchorAssetIdx !== null && assetIdx === anchorAssetIdx;
+    const kept = isAnchorAsset
+      ? [...positiveEdgesForAsset, ...shieldEdgesForAsset]
+      : [
+          ...positiveEdgesForAsset.slice(0, 10),
+          ...shieldEdgesForAsset.slice(0, 6),
+        ];
     for (const e of kept) {
       allEdges.push(e);
       const vpKey = `${e.longVenue}>${e.shortVenue}`;
@@ -476,15 +481,53 @@ function buildDirectedEdges(
   }
 
   for (const list of byVenuePair.values()) {
-    list.sort((a, b) => b.edgeScore - a.edgeScore);
-    if (list.length > 10) list.length = 10;
+    capEdgesPreservingAnchor(list, 10, anchorAssetIdx, 1);
   }
   for (const list of outgoingByVenue.values()) {
-    list.sort((a, b) => b.edgeScore - a.edgeScore);
-    if (list.length > 24) list.length = 24;
+    capEdgesPreservingAnchor(list, 24, anchorAssetIdx, 6);
   }
 
   return { allEdges, byVenuePair, outgoingByVenue };
+}
+
+function capEdgesPreservingAnchor(
+  list: DirectedPairEdge[],
+  cap: number,
+  anchorAssetIdx: number | null,
+  maxExtraAnchor: number,
+): void {
+  list.sort((a, b) => b.edgeScore - a.edgeScore);
+  if (list.length <= cap) return;
+  if (anchorAssetIdx === null || maxExtraAnchor <= 0) {
+    list.length = cap;
+    return;
+  }
+  const extras: DirectedPairEdge[] = [];
+  for (let i = cap; i < list.length && extras.length < maxExtraAnchor; i++) {
+    if (list[i]!.assetIdx === anchorAssetIdx) {
+      extras.push(list[i]!);
+    }
+  }
+  list.length = cap;
+  for (let i = 0; i < extras.length; i++) {
+    list.push(extras[i]!);
+  }
+}
+
+function selectBeamEdges(
+  list: readonly DirectedPairEdge[],
+  cap: number,
+  anchorAssetIdx: number | null,
+): readonly DirectedPairEdge[] {
+  if (list.length <= cap) return list;
+  const base = list.slice(0, cap);
+  if (anchorAssetIdx === null) return base;
+  for (let i = cap; i < list.length; i++) {
+    if (list[i]!.assetIdx === anchorAssetIdx) {
+      base.push(list[i]!);
+    }
+  }
+  return base;
 }
 
 function computeQuickPairSampledMean(
@@ -629,15 +672,15 @@ function generateTopologyProposals(
         // 6 腿双所：(2 条 u->v + 1 条 v->u) 或 (1 条 u->v + 2 条 v->u)
         if (want6) {
           const build6Dual = (majors: readonly DirectedPairEdge[], minors: readonly DirectedPairEdge[]) => {
-            const mMaj = Math.min(majors.length, 7);
-            const mMin = Math.min(minors.length, 7);
-            for (let i = 0; i < mMaj; i++) {
-              const e1 = majors[i]!;
-              for (let j = i + 1; j < mMaj; j++) {
-                const e2 = majors[j]!;
+            const majBeam = selectBeamEdges(majors, 7, anchorAssetIdx);
+            const minBeam = selectBeamEdges(minors, 7, anchorAssetIdx);
+            for (let i = 0; i < majBeam.length; i++) {
+              const e1 = majBeam[i]!;
+              for (let j = i + 1; j < majBeam.length; j++) {
+                const e2 = majBeam[j]!;
                 if (e1.assetIdx === e2.assetIdx) continue;
-                for (let k = 0; k < mMin; k++) {
-                  const e3 = minors[k]!;
+                for (let k = 0; k < minBeam.length; k++) {
+                  const e3 = minBeam[k]!;
                   if (e3.assetIdx === e1.assetIdx || e3.assetIdx === e2.assetIdx) continue;
                   if (anchorAssetIdx !== null
                     && e1.assetIdx !== anchorAssetIdx
@@ -675,18 +718,18 @@ function generateTopologyProposals(
 
         // 8 腿双所：2 条 u->v + 2 条 v->u（多空均衡 2v2 对冲篮子）
         if (want8 && uvEdges.length >= 2 && vuEdges.length >= 2) {
-          const mU = Math.min(uvEdges.length, 6);
-          const mV = Math.min(vuEdges.length, 6);
-          for (let i1 = 0; i1 < mU; i1++) {
-            const e1 = uvEdges[i1]!;
-            for (let i2 = i1 + 1; i2 < mU; i2++) {
-              const e2 = uvEdges[i2]!;
+          const uBeam = selectBeamEdges(uvEdges, 6, anchorAssetIdx);
+          const vBeam = selectBeamEdges(vuEdges, 6, anchorAssetIdx);
+          for (let i1 = 0; i1 < uBeam.length; i1++) {
+            const e1 = uBeam[i1]!;
+            for (let i2 = i1 + 1; i2 < uBeam.length; i2++) {
+              const e2 = uBeam[i2]!;
               if (e1.assetIdx === e2.assetIdx) continue;
-              for (let j1 = 0; j1 < mV; j1++) {
-                const e3 = vuEdges[j1]!;
+              for (let j1 = 0; j1 < vBeam.length; j1++) {
+                const e3 = vBeam[j1]!;
                 if (e3.assetIdx === e1.assetIdx || e3.assetIdx === e2.assetIdx) continue;
-                for (let j2 = j1 + 1; j2 < mV; j2++) {
-                  const e4 = vuEdges[j2]!;
+                for (let j2 = j1 + 1; j2 < vBeam.length; j2++) {
+                  const e4 = vBeam[j2]!;
                   if (e4.assetIdx === e1.assetIdx || e4.assetIdx === e2.assetIdx || e4.assetIdx === e3.assetIdx) {
                     continue;
                   }
@@ -747,9 +790,10 @@ function generateTopologyProposals(
           if (e1.shortVIdx <= uIdx) continue;
           const outV = outgoingByVenue.get(v);
           if (!outV?.length) continue;
+          const outVBeam = selectBeamEdges(outV, 14, anchorAssetIdx);
 
-          for (let j = 0; j < outV.length && j < 14; j++) {
-            const e2 = outV[j]!;
+          for (let j = 0; j < outVBeam.length; j++) {
+            const e2 = outVBeam[j]!;
             const w = e2.shortVenue;
             if (e2.shortVIdx <= uIdx || w === v || e2.assetIdx === e1.assetIdx) continue;
             if (filterVenue && u !== filterVenue && v !== filterVenue && w !== filterVenue) continue;
@@ -762,8 +806,9 @@ function generateTopologyProposals(
 
             const wuEdges = byVenuePair.get(`${w}>${u}`);
             if (!wuEdges?.length) continue;
-            for (let k = 0; k < wuEdges.length && k < 7; k++) {
-              const e3 = wuEdges[k]!;
+            const wuBeam = selectBeamEdges(wuEdges, 7, anchorAssetIdx);
+            for (let k = 0; k < wuBeam.length; k++) {
+              const e3 = wuBeam[k]!;
               if (e3.assetIdx === e1.assetIdx || e3.assetIdx === e2.assetIdx) continue;
               if (anchorAssetIdx !== null
                 && e1.assetIdx !== anchorAssetIdx
@@ -811,13 +856,15 @@ function generateTopologyProposals(
         for (const u of sortedVenues) {
           const outU = outgoingByVenue.get(u);
           if (!outU?.length) continue;
-          for (let i = 0; i < outU.length && i < 12; i++) {
-            const e1 = outU[i]!;
+          const outUBeam = selectBeamEdges(outU, 12, anchorAssetIdx);
+          for (let i = 0; i < outUBeam.length; i++) {
+            const e1 = outUBeam[i]!;
             const v = e1.shortVenue;
             const outV = outgoingByVenue.get(v);
             if (!outV?.length) continue;
-            for (let j = 0; j < outV.length && j < 10; j++) {
-              const e2 = outV[j]!;
+            const outVBeam = selectBeamEdges(outV, 10, anchorAssetIdx);
+            for (let j = 0; j < outVBeam.length; j++) {
+              const e2 = outVBeam[j]!;
               const w = e2.shortVenue;
               if (w === u || w === v || e2.assetIdx === e1.assetIdx) continue;
               const c12 = pairCorr(e1.assetIdx, e2.assetIdx);
@@ -834,7 +881,21 @@ function generateTopologyProposals(
         }
         for (const list of pathsByEnds.values()) {
           list.sort((a, b) => b.score - a.score);
-          if (list.length > 8) list.length = 8;
+          if (list.length > 8) {
+            const extras: TwoHopPath[] = [];
+            if (anchorAssetIdx !== null) {
+              for (let i = 8; i < list.length && extras.length < 4; i++) {
+                const p = list[i]!;
+                if (p.e1.assetIdx === anchorAssetIdx || p.e2.assetIdx === anchorAssetIdx) {
+                  extras.push(p);
+                }
+              }
+            }
+            list.length = 8;
+            for (let i = 0; i < extras.length; i++) {
+              list.push(extras[i]!);
+            }
+          }
         }
 
         for (let ui = 0; ui < sortedVenues.length; ui++) {
@@ -925,19 +986,23 @@ function generateTopologyProposals(
               if (!uw?.length || !wu?.length) continue;
 
               const cap = 3;
-              for (let i1 = 0; i1 < Math.min(uv.length, cap); i1++) {
-                const e1 = uv[i1]!;
-                for (let i2 = 0; i2 < Math.min(vu.length, cap); i2++) {
-                  const e2 = vu[i2]!;
+              const uvBeam = selectBeamEdges(uv, cap, anchorAssetIdx);
+              const vuBeam = selectBeamEdges(vu, cap, anchorAssetIdx);
+              const uwBeam = selectBeamEdges(uw, cap, anchorAssetIdx);
+              const wuBeam = selectBeamEdges(wu, cap, anchorAssetIdx);
+              for (let i1 = 0; i1 < uvBeam.length; i1++) {
+                const e1 = uvBeam[i1]!;
+                for (let i2 = 0; i2 < vuBeam.length; i2++) {
+                  const e2 = vuBeam[i2]!;
                   if (e2.assetIdx === e1.assetIdx) continue;
                   const c12 = pairCorr(e1.assetIdx, e2.assetIdx);
                   if (!Number.isFinite(c12) || c12 < MIN_INTRA_VENUE_HEDGE_CORR) continue;
 
-                  for (let j1 = 0; j1 < Math.min(uw.length, cap); j1++) {
-                    const e3 = uw[j1]!;
+                  for (let j1 = 0; j1 < uwBeam.length; j1++) {
+                    const e3 = uwBeam[j1]!;
                     if (e3.assetIdx === e1.assetIdx || e3.assetIdx === e2.assetIdx) continue;
-                    for (let j2 = 0; j2 < Math.min(wu.length, cap); j2++) {
-                      const e4 = wu[j2]!;
+                    for (let j2 = 0; j2 < wuBeam.length; j2++) {
+                      const e4 = wuBeam[j2]!;
                       if (e4.assetIdx === e1.assetIdx || e4.assetIdx === e2.assetIdx || e4.assetIdx === e3.assetIdx) {
                         continue;
                       }
@@ -2253,6 +2318,7 @@ export function solveMultiLegFundingArb(
         evalNow,
         options,
         evalCache,
+        anchorIdx,
       );
       if (byVenuePair.size < 2) continue;
 

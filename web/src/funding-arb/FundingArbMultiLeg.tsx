@@ -51,6 +51,7 @@ import {
   formatWearStatusNote,
   FUNDING_ARB_MULTI_LEG_POLL_MS,
   FUNDING_ARB_MULTI_LEG_TIMEOUT_MS,
+  isMultiLegAutoRefreshPaused,
   isMultiLegViewStale,
   loadMultiLegPrefs,
   MULTI_LEG_ADVANCED_PARAM_FIELDS,
@@ -66,12 +67,17 @@ import {
   multiLegTopologyBadge,
   pairRoleLabel,
   pairRoleTone,
+  reconcileMultiLegIncomingSnapshot,
+  requestMultiLegManualRefresh,
   resolveMultiLegCategoryChange,
+  resolveMultiLegDisplayView,
   saveMultiLegPrefs,
   scoreTone,
+  toggleMultiLegExpandedRow,
   validateMultiLegAnchorInput,
   validateMultiLegParamsDraft,
   type MultiLegParamsDraft,
+  type MultiLegPinnedState,
 } from './funding-arb-multi-leg-form.ts';
 
 const ANCHOR_DEBOUNCE_MS = 250;
@@ -514,6 +520,7 @@ export function FundingArbMultiLeg({
   const [anchorInput, setAnchorInput] = useState(() => query.anchorSymbol);
   const [anchorError, setAnchorError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pinned, setPinned] = useState<MultiLegPinnedState | null>(null);
   const anchorTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -525,30 +532,79 @@ export function FundingArbMultiLeg({
   }, []);
 
   const multiLegPath = useMemo(() => buildFundingArbMultiLegPath(query), [query]);
+  const autoRefreshPaused = isMultiLegAutoRefreshPaused(pinned, multiLegPath);
   const multiLegRes = useLiveResource<FundingArbMultiLegView>(multiLegPath, {
-    intervalMs: FUNDING_ARB_MULTI_LEG_POLL_MS,
+    intervalMs: autoRefreshPaused ? null : FUNDING_ARB_MULTI_LEG_POLL_MS,
     timeoutMs: FUNDING_ARB_MULTI_LEG_TIMEOUT_MS,
     enabled: active,
     onExpired,
   });
 
+  const clearableError = isClearableReadError(multiLegRes.error);
   const [lastView, setLastView] = useState<FundingArbMultiLegView | null>(null);
   useEffect(() => {
     if (multiLegRes.data) {
       setLastView(multiLegRes.data);
-    } else if (isClearableReadError(multiLegRes.error)) {
+    } else if (clearableError) {
       setLastView(null);
     }
-  }, [multiLegRes.data, multiLegRes.error]);
+  }, [multiLegRes.data, clearableError]);
+
+  useEffect(() => {
+    const reconciled = reconcileMultiLegIncomingSnapshot({
+      expandedIds,
+      pinned,
+      currentPath: multiLegPath,
+      liveData: multiLegRes.data,
+      liveReceivedAt: multiLegRes.receivedAt,
+      liveStatus: multiLegRes.status,
+      liveError: multiLegRes.error,
+      clearableError,
+    });
+    if (reconciled.expandedIds !== expandedIds) {
+      setExpandedIds(reconciled.expandedIds);
+    }
+    if (reconciled.pinned !== pinned) {
+      setPinned(reconciled.pinned);
+    }
+  }, [
+    expandedIds,
+    pinned,
+    multiLegPath,
+    multiLegRes.data,
+    multiLegRes.receivedAt,
+    multiLegRes.status,
+    multiLegRes.error,
+    clearableError,
+  ]);
 
   const now = useCoarseNow(2_000, multiLegRes.receivedAt);
-  const view = isClearableReadError(multiLegRes.error) ? null : (multiLegRes.data ?? lastView);
-  const queryLoading = multiLegRes.data === null && multiLegRes.status === 'loading' && lastView !== null;
+  const view = resolveMultiLegDisplayView({
+    pinned,
+    currentPath: multiLegPath,
+    liveData: multiLegRes.data,
+    liveReceivedAt: multiLegRes.receivedAt,
+    lastView,
+    clearableError,
+  });
+  const queryLoading = (multiLegRes.data === null && multiLegRes.status === 'loading' && (pinned !== null || lastView !== null))
+    || Boolean(pinned?.path === multiLegPath && pinned.awaitingManualRefresh && multiLegRes.status === 'loading');
   const stale = isMultiLegViewStale(view, now, {
     status: multiLegRes.status,
     hasError: Boolean(multiLegRes.error),
     resuming: multiLegRes.resuming,
   });
+
+  const handleManualRefresh = useCallback(() => {
+    setPinned(prev => requestMultiLegManualRefresh(
+      prev,
+      multiLegPath,
+      multiLegRes.data,
+      multiLegRes.receivedAt,
+      multiLegRes.error,
+    ));
+    void multiLegRes.refresh();
+  }, [multiLegPath, multiLegRes]);
 
   const updateQuery = useCallback((patch: Partial<MultiLegQuery>) => {
     setQuery(prev => ({
@@ -607,8 +663,18 @@ export function FundingArbMultiLeg({
     }
     setParamsError(null);
     setAnchorError(null);
-    updateQuery({ ...res.value, anchorSymbol: anchorRes.anchorSymbol });
-  }, [anchorInput, paramsDraft, query.category, updateQuery]);
+    const nextQuery: MultiLegQuery = {
+      ...query,
+      ...res.value,
+      anchorSymbol: anchorRes.anchorSymbol,
+      page: 1,
+    };
+    const nextPath = buildFundingArbMultiLegPath(nextQuery);
+    setQuery(nextQuery);
+    if (nextPath === multiLegPath) {
+      handleManualRefresh();
+    }
+  }, [anchorInput, handleManualRefresh, multiLegPath, paramsDraft, query]);
 
   const resetAll = useCallback(() => {
     if (anchorTimerRef.current !== undefined) {
@@ -618,18 +684,32 @@ export function FundingArbMultiLeg({
     setAnchorInput('');
     setAnchorError(null);
     setParamsError(null);
+    setExpandedIds(new Set());
+    setPinned(null);
     setParamsDraft(draftFromMultiLegQuery(DEFAULT_MULTI_LEG_QUERY));
     setQuery({ ...DEFAULT_MULTI_LEG_QUERY });
   }, []);
 
+  const handlePageChange = useCallback((nextPage: number) => {
+    setExpandedIds(new Set());
+    setPinned(null);
+    updateQuery({ page: nextPage });
+  }, [updateQuery]);
+
   const toggleExpanded = useCallback((id: string) => {
-    setExpandedIds(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
+    const next = toggleMultiLegExpandedRow({
+      id,
+      expandedIds,
+      pinned,
+      currentPath: multiLegPath,
+      displayView: view,
+      liveData: multiLegRes.data,
+      liveReceivedAt: multiLegRes.receivedAt,
+      liveError: multiLegRes.error,
     });
-  }, []);
+    setExpandedIds(next.expandedIds);
+    setPinned(next.pinned);
+  }, [expandedIds, pinned, multiLegPath, view, multiLegRes.data, multiLegRes.receivedAt, multiLegRes.error]);
 
   if (!view && multiLegRes.status === 'loading') {
     return <StatePanel kind="loading" title="正在求解原生跨所 4/6/8 腿资金费率套利组合…" />;
@@ -715,7 +795,12 @@ export function FundingArbMultiLeg({
             <span className="muted">
               耗时 {view.solveElapsedMs.toFixed(1)} ms · 评估 {view.diagnostics.evaluatedTopologies} 拓扑 · 序列就绪 {view.diagnostics.returnReadyAssets}/{view.diagnostics.eligibleAssets} 标的 · 快照 {fmtAge(view.capturedAt, now)}
             </span>
-            <button type="button" className="funding-arb-mini-btn" onClick={() => void multiLegRes.refresh()}>
+            {autoRefreshPaused ? (
+              <span className="funding-arb-badge info" role="status">
+                自动刷新已暂停 · 收起恢复
+              </span>
+            ) : null}
+            <button type="button" className="funding-arb-mini-btn" onClick={handleManualRefresh}>
               <RefreshCw size={12} aria-hidden="true" />
               刷新求解
             </button>
@@ -942,7 +1027,7 @@ export function FundingArbMultiLeg({
               type="button"
               className="funding-arb-mini-btn"
               disabled={view.query.page <= 1}
-              onClick={() => updateQuery({ page: Math.max(1, view.query.page - 1) })}
+              onClick={() => handlePageChange(Math.max(1, view.query.page - 1))}
             >
               上一页
             </button>
@@ -950,7 +1035,7 @@ export function FundingArbMultiLeg({
               type="button"
               className="funding-arb-mini-btn"
               disabled={view.query.page >= view.totalPages}
-              onClick={() => updateQuery({ page: Math.min(view.totalPages, view.query.page + 1) })}
+              onClick={() => handlePageChange(Math.min(view.totalPages, view.query.page + 1))}
             >
               下一页
             </button>

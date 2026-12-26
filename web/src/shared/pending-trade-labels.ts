@@ -13,6 +13,7 @@ export const DOMAIN_OPERATION_LABELS: Readonly<Record<ManagedDomain, Readonly<Re
     balance: '一键平衡',
     rebalance: 'CrossEx 比例调仓',
     'rebalance-config': '自动调仓设置',
+    portfolio: 'CrossEx 组合管理',
   },
   'exdiv-arb': {
     settings: '除息风控设置',

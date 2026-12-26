@@ -260,12 +260,13 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
 });
 
 test('旧版无法接管多组账本，回退须人工核实并移除连接', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.392.0');
-  const p = report('v0.392.0', 'v0.391.3', facts({dataFiles:{...emptyFiles(),'crossex-koru.sqlite':true}}));
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.392.1');
+  assert.equal(evaluateRollback({current:'v0.392.1',target:'v0.392.0',facts:facts(),now:123}).supported,false);
+  const p = report('v0.392.1', 'v0.391.3', facts({dataFiles:{...emptyFiles(),'crossex-koru.sqlite':true}}));
   assert.equal(item(p, 'crossex-portfolio').verdict,'unknown');
   assert.match(item(p, 'crossex-portfolio').steps.join(' '), /空仓/);
   assert.match(item(p, 'crossex-portfolio').steps.join(' '), /下一个纽约交易日/);
-  assert.equal(item(report('v0.392.0','v0.391.0'),'crossex-portfolio').verdict,'compatible');
+  assert.equal(item(report('v0.392.1','v0.391.0'),'crossex-portfolio').verdict,'compatible');
 });
 
 test('回退到不支持压缩历史的版本前，按两库存在性要求人工核实', () => {

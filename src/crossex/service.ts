@@ -2530,9 +2530,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const targetSyms = historyTargetSymbols();
     const symbolsKey = [...targetSyms].sort().join(',');
     if (historyInflight && historyInflight.symbolsKey !== symbolsKey) clearAccountHistory();
+    const historySourceChanged = (expectedEpoch: number) => stopping || Boolean(context?.stopped()) ||
+      expectedEpoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion;
     const assertHistoryScope = (expectedEpoch: number) => {
-      if (stopping || context?.stopped() || expectedEpoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion ||
-          historyTargetSymbols().sort().join(',') !== symbolsKey) {
+      if (historySourceChanged(expectedEpoch) || historyTargetSymbols().sort().join(',') !== symbolsKey) {
         throw conflict('账户连接或服务状态已变化，请重试');
       }
     };
@@ -2599,8 +2600,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         let authError: ReadFailure | null = null;
         let totalSuccessPages = 0;
         let firstNonAuthError: string | null = null;
-        const staleRun = () =>
-          abortAll || stopping || Boolean(context?.stopped()) || epoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion;
+        const staleRun = () => abortAll || historySourceChanged(epoch);
         let cursor = 0;
         const runStream = async (stream: HistoryStreamCache<Order> | HistoryStreamCache<Trade>) => {
           for (let step = 0; step < HISTORY_BATCH_PAGES; step++) {
@@ -2765,11 +2765,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           }
         };
         await Promise.all(Array.from({ length: Math.min(HISTORY_MAX_CONCURRENCY, tasks.length) }, worker));
-        assertHistoryScope(epoch);
-        if (authError) {
+        // 鉴权依据是当前绑定和代次。合约集合变更不能让鉴权失败的缓存重新生效。
+        if (authError && !historySourceChanged(epoch)) {
           clearHistoryCache();
           throw new ContractError(502, 'crossex_auth_failed', (authError as ReadFailure).message);
         }
+        assertHistoryScope(epoch);
         let creds: ReturnType<typeof readCredentials>;
         try { creds = readCredentials(dir); } catch {
           clearHistoryCache();

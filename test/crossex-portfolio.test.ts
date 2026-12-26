@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey } from '../src/crossex/pair.ts';
 import { flat, openLedger, ledgerStore, digest } from '../src/crossex/ledger.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
+import { ReadFailure } from '../src/crossex/client.ts';
+import { ContractError } from '../src/contracts.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { readTokenAllows, readTokenCrossExStateView } from '../src/read-token.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
@@ -26,7 +28,7 @@ const plan = (p: PairConfig, action: 'open' | 'close' = 'open'): Plan => ({
   qty: '10', slice: '10', intervalSec: 10, slippageBps: '5', spreadBps: '-50', capital: '10000',
   gateLeverage: '5', shortLeverage: '5', legALeverage: '5', legBLeverage: '5', feeBps: '5', dividend: '0',
 });
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-portfolio-'));
   const a: Account = { uid: '12345', at: Date.now(), available: '10000', equity: '10000', initialMargin: '0',
     positions: flat(), positionsBySymbol: {}, openOrders: [], risks: {}, openBlocked: null,
@@ -61,6 +63,17 @@ async function fixture(t: TestContext) {
       return Object.assign(() => { flags.released++; }, {renew() { flags.renewals++; return !flags.loseQuota; }});
     },
     clientFactory: (_c, _f, guard) => ({
+      ...(onAdlRead && {
+        adlOrders: async () => [],
+        adlRank: async () => null,
+        adlAccount: async () => {
+          const account = structuredClone(a);
+          const positions = Object.fromEntries(Object.keys(account.positionsBySymbol!).map(symbol =>
+            [symbol, {identity:symbol,updated:account.at}]));
+          await onAdlRead();
+          return {account,positions};
+        },
+      }),
       account: async () => { await flags.onRead?.(); return structuredClone(a); }, history: async () => ({ orders, trades: [] }),
       historyPage: (async (kind, _v, _page, symbol) => {
         flags.reads.push(kind + ':' + symbol);
@@ -320,6 +333,33 @@ test('预热历史后异模式等待期间新增组合，普通读与已到底�
   assert.ok(!f.flags.reads.includes('trades:' + eth.legA.symbol));
   await f.svc.history({}, 'mock');
   assert.ok(f.flags.reads.includes('trades:' + eth.legA.symbol));
+});
+
+test('历史刷新鉴权失败与合约集合变化同时发生，移除新增组后不可重新命中失效缓存', async t => {
+  const f = await fixture(t);
+  await f.launch(btc); await f.svc.tick();
+  await f.svc.history({}, 'mock');
+  f.flags.reads.length = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  f.flags.onHistory = async () => { await barrier; throw new ReadFailure('鉴权失败',true); };
+  const flight = f.svc.history({refresh:true}, 'mock');
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(f.flags.reads.length);
+    const s = await f.state(eth);
+    await f.command('rebalance-config',{portfolioKey:pairKey(eth),activePair:eth,bindingVersion:s.bindingVersion,
+      revision:s.revision,config:{enabled:false}});
+  } finally { release(); }
+  const result = await flight.catch((err:unknown) => err);
+  await f.manage('remove',{pair:eth});
+  f.flags.onHistory = undefined;
+  f.flags.reads.length = 0;
+  await f.svc.history({}, 'mock');
+  assert.ok(f.flags.reads.includes('trades:' + btc.legA.symbol), '凭据失效后再次读取必须重新查询');
+  assert.ok(result instanceof ContractError);
+  assert.equal(result.status,502);
+  assert.equal(result.code,'crossex_auth_failed');
 });
 
 test('编号组合指令执行二验分类，拒绝只读和跨会话回执，双腿同符号异配比可区分', async t => {
@@ -607,6 +647,36 @@ test('另一组原单证据未落盘时，启用中的部分调仓修改保留�
     await request({enabled:false});
     assert.equal((await f.state(eth)).rebalance?.config.enabled,false);
   } finally { db.close(); }
+});
+
+test('开启 ADL 等待实仓时另一组证据落盘失败，本组版本和仓位未变化也拒绝授权', async t => {
+  let release!: () => void, reads = 0;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const f = await fixture(t,async () => { reads++; await barrier; });
+  await f.launch(eth); await f.svc.tick();
+  f.a.positionVersion = 'eth-position';
+  await f.launch(btc);
+  await f.svc.pollAdl();
+  const s = await f.state(eth);
+  const enable = f.command('rebalance-config',{portfolioKey:pairKey(eth),bindingVersion:s.bindingVersion,
+    revision:s.revision,authorizationEpoch:s.portfolio!.authorizationEpoch,
+    config:{adl:true,pair:pairKey(eth),positionVersion:f.a.positionVersion}});
+  const db = new DatabaseSync(join(f.dir,'crossex-koru.sqlite'));
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(reads,1);
+    f.flags.before=async sym=>{
+      assert.equal(sym,btc.legA.symbol);
+      db.exec("CREATE TRIGGER fail_evidence BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;");
+    };
+    await f.svc.tick();
+    db.exec('DROP TRIGGER fail_evidence');
+    assert.equal(f.svc.readonlyState().ledgerBlocked,true);
+  } finally { db.close(); release(); }
+  await assert.rejects(enable,/全户风险或持仓归属尚未核实/);
+  const after = await f.state(eth);
+  assert.equal(after.revision,s.revision);
+  assert.equal(after.adl?.enabled,false);
 });
 
 test('排队首腿在急停或续租失败后立即明确未发，另一组无回执也不阻塞原号释放', async t => {

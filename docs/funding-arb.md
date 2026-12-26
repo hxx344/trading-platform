@@ -1,5 +1,38 @@
 # 跨所资金费套利监控（fundingArb）
 
+## 原生跨所 4/6/8 腿资金费率套利求解器（2026-12-26，R2，回滚版本 v0.389.0）
+
+针对部分高息或权益类标的在 CrossEx 杠杆受限的场景，在 `#/funding-arb` 内新增纯只读 **「多腿求解」** 工作区与 `GET /api/funding-arb/multi-leg` 接口，跨全市场原生永续场所求解 **4 腿、6 腿或 8 腿**（2~4 个同命名空间对冲标的对、跨 2~4 家原生永续场所）组合，通过**在每一个参与交易所内部同时持有多空相关标的**抑制单所保证金波动、提升原生跨所资金利用率，并按 **资金利用率、收益、开平仓价差手续费磨损、稳定性** 四大支柱综合评分排序。
+
+- **用户可见行为**：
+  1. `#/funding-arb` 顶部工作区页签栏新增 **「多腿求解」** 页签（不增加左侧栏 30 项顶层菜单），仅在该页签激活且页面可见时轮询 `GET /api/funding-arb/multi-leg`，切走即停，离线或读取失败保留上次有效快照并标明陈旧。
+  2. 支持按腿数（`all | 4 | 6 | 8`）、拓扑（全部 / 双所对冲篮子 / 3~4 所环路与平衡图）、资产类别（`all | crypto | equity`，严禁 `crypto:*` 与 `equity:*` 跨命名空间混配）、可选**锚定标的（`anchorSymbol`）**、目标本金/单边名义、最大杠杆上限、安全距离 `safetySigma`（默认 $3\sigma$）、最低单所波动减震率 `minVolReduction`（默认 `20%`）、持有期 `holdingHours`、执行方式（`taker | maker`）、费差口径（`hist | current`）与排序维度筛选求解。
+  3. 顶部 4 格 KPI 展示可行多腿组合数（4/6/8 腿分布）、最高保证金净年化 ROE、最优单所波动减震率与有效杠杆、最快回本天数；排行榜每行展示拓扑徽章、各参与所多空权重、0~100 综合分与四维子分；展开行展示 **(a) 单所保证金压力与配资建议表**（逐所多空腿、建议配资额与占比、未对冲 1d 波动 → 对冲后 1d 波动及减震率、维持保证金 MM、安全距离 $\sigma$ 倍数、$3\sigma$ 压力回撤占比）与 **(b) 逐标的跨所对拆解表**（角色标签 `双向收息` vs `保证金护盾`、单对费差/基差/磨损及支持场所的一键跳转 `#/native-spread/...` 入口）。
+- **4/6/8 腿单所保证金对冲求解口径与公式**：
+  1. **拓扑与全局零净敞口硬约束**：
+     - 每个标的跨所多头名义与空头名义严格相等（全局净敞口 = 0）；排除合成现货腿（`hl-spot` / `hl-staked`）、休市腿（`marketStatus !== 'open'`）与未对齐倍率腿（`scaled === true`）。
+     - **每个参与交易所内部**必须同时包含至少 1 条多腿与 1 条空腿（杜绝单所单边裸奔），且对冲后单所波动严格小于未对冲单腿波动和（$\sigma_e < \sigma_{e,\text{raw}}$）。
+  2. **对齐收益协方差与单所保证金减震**：
+     - 从 `store.ts` 内存 7 天 15 分钟单腿紧凑索引（14 字节 `books` 缓冲，零拷贝只读 `legSeries`，仅采纳 `bookOffset !== 0` 的开市有效盘口，过滤 L208 过期报价、休市冻结平线及跨所中价比超出 `[0.5, 2.0]` 的异常样本）提取全部涉及标的共同有效时间点的对数收益，计算半正定日化协方差矩阵 $\Sigma$ 与相关矩阵。
+     - 对参与场所 $e$ 的带符号敞口向量 $x_e$，对冲后单所 1 日波动金额 $\sigma_e = \sqrt{x_e^\top \Sigma x_e}$，未对冲单腿波动和 $\sigma_{e,\text{raw}} = \sum_{l \in e} |x_{e,l}| \sigma_l$，单所减震率 $\text{volReduction}_e = 1 - \sigma_e / \sigma_{e,\text{raw}}$，要求最差单所减震率 $\min_e \text{volReduction}_e \ge \text{minVolReduction}$。
+     - 单所所需保证金：$\text{Req}_e = \max(\text{MM}_e + \text{safetySigma} \cdot \sigma_e,\; \text{IM}_e \cdot (1 + \text{bufferPct}))$，其中 $\text{IM}_e = \sum_{l \in e} |x_{e,l}| / \min(L_{\text{userCap}}, L_{\max}(e,l))$；总所需保证金 $\text{Req}_{\text{total}} = \sum_e \text{Req}_e$，据此对比未对冲双腿基线保证金输出保证金节约率 `marginSavedPct` 与有效杠杆。
+  3. **四维评分支柱（0~100）**：
+     - **资金利用率（`utilization`）**：有效杠杆、保证金节约率、最差单所减震率与各所安全距离；
+     - **收益（`yield`）**：保证金净年化 ROE（持有期预期毛资金费扣除开平往返磨损后年化 $\div \sum_e \text{Req}_e$）、毛费差年化与持有期 `holdingHours` 预期净收益 `expectedNetUsd`（兼容双向收息与高息主腿 + 低成本相关性护盾腿）；
+     - **开平磨损（`wear`）**：全部 4/6/8 腿加权开平点差/基差 + Taker/Maker 手续费（`totalWearBps`、`totalWearUsd`、`paybackDays`）；任一腿缺失新鲜盘口点差或公开 Taker 费率时严格置 `costComplete = false` 并附 `missingCostNote`，严禁在排序中静默当作 `0` 排到最前；
+     - **稳定性（`stability`）**：按共同时间桶合成加权组合净资金费序列，输出均值、标准差、均值标准差比、同向占比 `sameDirPct`、翻号 `flips`、评级 `grade` 与来源（`settled` / `sampled`，严守 L230 同源原则），并附所内对冲最低相关系数与共同收益样本数。
+- **影响面与改动文件**：
+  - 求解内核：`src/funding-arb/{multi-leg-types,multi-leg-returns,multi-leg-solver}.ts`；
+  - 存储、服务与 HTTP 接线：`src/funding-arb/{store,feed,http,module}.ts`、`src/service/funding-arb.ts`、`scripts/dev-funding-arb.ts`、`src/read-token.ts`（`GET /api/funding-arb/multi-leg` 纳入 `public` 只读令牌白名单与显式字段白名单投影，`touch: false`、零外网请求、零私有自选或持仓泄露）；
+  - 前端工作区：`web/src/funding-arb/{funding-arb-multi-leg-form.ts,FundingArbMultiLeg.tsx,FundingArbPage.tsx,funding-arb.css}`；
+  - 测试与登记：`test/funding-arb-multi-leg-solver.test.ts`、`test/funding-arb-multi-leg-http.test.ts`、`web/test/funding-arb-multi-leg-form.test.mjs`、`web/browser/funding-arb-multi-leg.test.mjs`、`scripts/test.ts`。
+- **失败降级、性能边界与回滚版本**：
+  - 严格执行 L208 真实源时间判龄；行情为空、单腿历史恢复中（`503 history_warming`）、有效共同收益样本不足、休市或无满足减震门槛的组合时，安全降级返回空列表与诊断原因，不伪造零波动或零成本推荐。
+  - 候选剪枝 / Beam Search 限制单次全市场搜索上界（不阻塞 Node 事件循环），`feed.ts` 按快照对象、存储/历史修订号、规范化查询键与最早过期时刻缓存只读求解结果；**零新增外部交易所请求、零额外 SQLite 写操作**。
+  - **回滚版本**：**`v0.389.0`**（`954ed3bc`）。零 SQLite schema 变更与配置迁移，直接切回 `v0.389.0` 即可无损恢复。
+- **范围外事项**：
+  - 本功能仅提供纯只读多腿组合求解、单所保证金压力模拟与 `#/native-spread/...` 跳转辅助，**不自动发单、不自动划转资金、不自动修改交易所账户杠杆或保证金模式**，不接触任何私有交易凭据；服务器生产部署由用户自行更新。
+
 ## 详情矩阵保留暂停场所（2026-12-26，R2，回滚 v0.386.1）
 
 单币详情保留曾有报价的场所。费率断流、过期或盘口不可用时，矩阵在原位显示灰行、合约和原因，暂停选腿和实时组合测算。收到有效行情后重新参与排序。失效时不自动替换用户指定的腿，历史数据仍可查看。
@@ -351,6 +384,7 @@ sudo -u trading-platform node /opt/trading-platform/current/src/service/sqlite-m
 全部路由均要求已登录网页会话（`request.access === 'session'`，否则 `403 read_only`）；所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
 
 - `GET /api/funding-arb/state`：查询全市场筛选结果（`viewMode=bestPerAsset|allPairs`、`window=24h|3d|7d`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`category=all|crypto|equity`、`venue`、`stability=all|high|medium_plus|sufficient`、`minGap`、`maxPaybackDays`、`search`、`sort=netDesc|gapDesc|histGapDesc|paybackAsc|stabilityDesc|openSpreadDesc`、`page`、`pageSize`）、12 所健康度、KPI 汇总与全部自选对实时评估（参与 `displayGets` 增量缓存）；
+- `GET /api/funding-arb/multi-leg`：只读求解原生跨所 4/6/8 腿单所保证金对冲组合（支持 `legCount=all|4|6|8`、`topology=all|dual_venue|multi_venue`、`category=all|crypto|equity`、`venue`、`anchorSymbol`、`window=24h|3d|7d`、`capitalUsd`、`maxLeverage`、`safetySigma`、`bufferPct`、`minVolReductionPct`、`holdingHours`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`slippageBps`、`minLegUsd`、`sort=scoreDesc|utilizationDesc|netRoeDesc|netUsdDesc|paybackAsc|stabilityDesc`、`page`、`pageSize`；未知或重复查询参数返回 `400 invalid_input`），复用内存行情快照、7 天单腿 15m 盘口/费率紧凑索引与已结算缓存（**0 新增外部请求、0 SQLite 写操作**，带 5s 短 TTL、快照指纹与最早到期边界缓存；同时在 `READ_TOKEN_ROUTES` 对 `public` 只读令牌开放 `touch: false` 显式白名单投影，零私有自选或持仓泄露）；
 - `GET /api/funding-arb/detail` 查询 12 所单标的对比、历史曲线、换腿建议和已结算校验。11 所的已核实合约可参与。窗口不完整时保留单腿累计，组合年化置 `null`。
 - `GET /api/funding-arb/backfill` 按 `venue`、`filter` 和 `page` 查询诊断，正常每页最多 10 份，每份最多 5 段。单份缺口续页传具体交易所、`filter=gaps&page=1`、`symbol` 和 `gapPage`。
 - `POST /api/funding-arb/backfill/retry` 接受 `venue`、`symbol`、失败任务的随机 `token` 和 `requestId`，成功只代表已排队。合约换代、任务变化或重复排队返回 409。两个接口均仅登录网页会话可用。

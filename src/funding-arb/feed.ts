@@ -37,6 +37,13 @@ import {
 } from './hl-spot.ts';
 import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
 import { createVenueMatrix, matrixPauseReason, matrixValidUntil } from './venue-matrix.ts';
+import { solveMultiLegFundingArb } from './multi-leg-solver.ts';
+import {
+  normalizeMultiLegQuery,
+  type FundingArbMultiLegView,
+  type MultiLegQuery,
+  type MultiLegSolverFn,
+} from './multi-leg-types.ts';
 import {
   openFundingArbStore,
   type FundingArbStore,
@@ -94,6 +101,9 @@ export const FUNDING_ARB_SAMPLE_MS = 60_000;
 export const FUNDING_ARB_REFRESH_COOLDOWN_MS = 10_000;
 /** 页面读取时快照的最长寿命。落盘与全市场机会告警仍按采样周期。 */
 export const FUNDING_ARB_VIEW_SNAPSHOT_MS = 5_000;
+/** 多腿求解视图缓存的最长 TTL（受快照真实来源最早过期边界约束，L208）。 */
+export const FUNDING_ARB_MULTI_LEG_CACHE_TTL_MS = 5_000;
+const MAX_MULTI_LEG_CACHE_ENTRIES = 16;
 /** 自选告警的评估周期。 */
 export const FUNDING_ARB_WATCH_ALERT_MS = 5_000;
 /** 告警进不了发送队列时，同一规则记一次失败历史的最短间隔。 */
@@ -145,6 +155,8 @@ export interface FundingArbFeedOptions {
   alertOutboxAvailable?: boolean;
   alertNotify?: (text: string, card?: FeishuCard, eventKeys?: readonly string[], renderPending?: RenderPendingAlerts) => boolean;
   alertSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
+  /** 可选自定义多腿求解函数（默认使用 solveMultiLegFundingArb；支持确定性缓存/降级集成测试注入）。 */
+  multiLegSolver?: MultiLegSolverFn;
 }
 
 export interface FundingArbLoopContext {
@@ -175,6 +187,7 @@ export interface FundingArbFeed {
   fundingIssues(query: BackfillQuery): BackfillDetails;
   retryFunding(input: BackfillRetry): BackfillRetryResult;
   stateView(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  multiLegView(query?: Partial<MultiLegQuery>, options?: { touch?: boolean }): FundingArbMultiLegView;
   historyUsage(): { hydrating: boolean; series: number };
   overviewStatus(): FundingArbOverviewStatus;
   detailView(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
@@ -282,6 +295,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     validUntil: number;
     view: FundingArbStateView;
   } | null = null;
+  let lastMultiLegSnapshot: FundingArbMarketSnapshot | null = null;
+  let lastMultiLegCheckAt = 0;
+  const cachedMultiLegViews = new Map<string, {
+    snapshot: FundingArbMarketSnapshot;
+    evalTs: number;
+    validUntil: number;
+    view: FundingArbMultiLegView;
+  }>();
   const alertFailureLoggedAt = new Map<string, number>();
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
@@ -331,7 +352,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     history.sync(snapshot, store.listWatchlist());
     latestSnapshot = snapshot;
     lastViewCheckAt = ts;
+    lastMultiLegSnapshot = snapshot;
+    lastMultiLegCheckAt = ts;
     cachedStateView = null;
+    cachedMultiLegViews.clear();
     return snapshot;
   }
 
@@ -372,7 +396,47 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     history.sync(next, store.listWatchlist());
     latestSnapshot = next;
     lastViewCheckAt = ts;
+    lastMultiLegSnapshot = next;
+    lastMultiLegCheckAt = ts;
     cachedStateView = null;
+    cachedMultiLegViews.clear();
+    return next;
+  }
+
+  /** 纯只读内存快照获取：零 SQLite 写入（不触发 bindWatchlist / trackingTargets）、零外网与历史调度唤醒。 */
+  function readOnlyMultiLegSnapshot(): FundingArbMarketSnapshot {
+    const ts = now();
+    if (latestSnapshot && ts >= lastViewCheckAt && ts - lastViewCheckAt < FUNDING_ARB_VIEW_SNAPSHOT_MS && ts >= latestSnapshot.capturedAt) {
+      return latestSnapshot;
+    }
+    if (lastMultiLegSnapshot && ts >= lastMultiLegCheckAt && ts - lastMultiLegCheckAt < FUNDING_ARB_VIEW_SNAPSHOT_MS && ts >= lastMultiLegSnapshot.capturedAt) {
+      return lastMultiLegSnapshot;
+    }
+    const perp = options.perpetual?.() ?? null;
+    const monitorRunning = Boolean(perp?.running());
+    const monitorQuotes = monitorRunning && perp ? perp.liveQuotes() : [];
+    const fallbackExternal = !monitorRunning && enableFallback ? fallbackCollector.snapshot() : null;
+    const varDir = options.varDirectory?.() ?? null;
+    const hlSpotQuotes = options.hlSpot?.() ?? lastHlSpotQuotes;
+    const next = buildFundingArbSnapshot({
+      now: ts,
+      monitorRunning,
+      monitorQuotes,
+      fallbackExternal,
+      varDirectory: varDir,
+      varScreenerView: varDir ? null : lastVarScreener,
+      hlSpotQuotes,
+      stakedHypeAprPct: defaultStakedAprPct,
+    });
+    const prior = lastMultiLegSnapshot ?? latestSnapshot;
+    if (prior && snapshotsDataEqual(next, prior)) {
+      lastMultiLegSnapshot = prior;
+      lastMultiLegCheckAt = ts;
+      return prior;
+    }
+    lastMultiLegSnapshot = next;
+    lastMultiLegCheckAt = ts;
+    cachedMultiLegViews.clear();
     return next;
   }
 
@@ -890,8 +954,101 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     return built;
   }
 
+  function buildMultiLegView(
+    partialQuery?: Partial<MultiLegQuery>,
+    _viewOpts?: { touch?: boolean },
+  ): FundingArbMultiLegView {
+    store.requireHydrated();
+    const query = normalizeMultiLegQuery(partialQuery);
+    const ts = now();
+    const perp = options.perpetual?.();
+    const perpRunning = Boolean(perp?.running());
+    const rawSnapshot = readOnlyMultiLegSnapshot();
+    const canCache = !perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function';
+    const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
+    const queryKey = `${query.legCount}|${query.topology}|${query.category}|${query.venue}|${query.anchorSymbol}|${query.window}|${query.capitalUsd}|${query.maxLeverage}|${query.safetySigma}|${query.bufferPct}|${query.minVolReductionPct}|${query.holdingHours}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.slippageBps}|${query.minLegUsd}|${query.sort}|${query.page}|${query.pageSize}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    if (canCache) {
+      const hit = cachedMultiLegViews.get(cacheKey);
+      if (hit && hit.snapshot === rawSnapshot && ts >= hit.evalTs && ts <= hit.validUntil) {
+        cachedMultiLegViews.delete(cacheKey);
+        cachedMultiLegViews.set(cacheKey, hit);
+        return hit.view;
+      }
+    }
+
+    const snapshot = reageSnapshot(rawSnapshot, ts);
+    const SAMPLED_STALE_MS = 30 * 60_000;
+    let sampledValidUntil = Infinity;
+    const boundSampled = (latestAt: number) => {
+      if (!Number.isFinite(latestAt) || latestAt <= 0) return;
+      let edge: number | null = null;
+      if (latestAt <= ts + 5_000 && ts - latestAt <= SAMPLED_STALE_MS) edge = latestAt + SAMPLED_STALE_MS;
+      else if (latestAt > ts + 5_000) edge = latestAt - 5_001;
+      if (edge !== null && edge >= ts && edge < sampledValidUntil) sampledValidUntil = edge;
+    };
+
+    const getLegSeries = (assetKey: string, venue: FundingArbVenueId) => {
+      const leg = snapshot.byAsset.get(assetKey)?.find(item => item.venue === venue);
+      if (!leg || leg.historyIdentity === null) return null;
+      const series = store.legSeries(assetKey, venue, legIdentity(leg));
+      if (series && series.length > 0) boundSampled(series.lastAt());
+      return series;
+    };
+
+    const lookupStability = (
+      assetKey: string,
+      longVenue: FundingArbVenueId,
+      shortVenue: FundingArbVenueId,
+      window: FundingArbWindow,
+    ) => {
+      const legs = snapshot.byAsset.get(assetKey);
+      const longLeg = legs?.find(item => item.venue === longVenue);
+      const shortLeg = legs?.find(item => item.venue === shortVenue);
+      if (!longLeg || !shortLeg || longLeg.historyIdentity === null || shortLeg.historyIdentity === null) return null;
+      if (!store.legSeries(assetKey, longVenue, legIdentity(longLeg)) || !store.legSeries(assetKey, shortVenue, legIdentity(shortLeg))) {
+        return null;
+      }
+      const stability = store.pairStability(assetKey, longVenue, shortVenue, window, ts);
+      if (stability) boundSampled(stability.latestAt);
+      return stability;
+    };
+
+    const solver = options.multiLegSolver ?? solveMultiLegFundingArb;
+    const solved = solver(snapshot, query, {
+      now: ts,
+      alreadyAged: true,
+      getLegSeries,
+      lookupSettled: history.lookup(ts),
+      lookupStability,
+      historyMeta: store.meta(),
+      storageAvailable: store.isAvailable(),
+      storageError: store.storageError(),
+    });
+    const built = markImmutableView<FundingArbMultiLegView>(solved);
+    if (canCache) {
+      const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
+      const validUntil = Math.min(
+        ts + FUNDING_ARB_MULTI_LEG_CACHE_TTL_MS,
+        snapshotExpiryAt(rawSnapshot, ts, query.holdingHours),
+        sampledValidUntil,
+        history.earliestExpiryAt(ts),
+        nextBucket,
+      );
+      if (cachedMultiLegViews.size >= MAX_MULTI_LEG_CACHE_ENTRIES) {
+        const oldestKey = cachedMultiLegViews.keys().next().value;
+        if (oldestKey !== undefined) cachedMultiLegViews.delete(oldestKey);
+      }
+      cachedMultiLegViews.set(cacheKey, { snapshot: rawSnapshot, evalTs: ts, validUntil, view: built });
+    } else {
+      cachedMultiLegViews.clear();
+    }
+    return built;
+  }
+
   return {
     stateView: buildStateView,
+    multiLegView: buildMultiLegView,
     historyUsage() {
       const { hydrating, legSeriesCount } = store.meta();
       return { hydrating, series: legSeriesCount };

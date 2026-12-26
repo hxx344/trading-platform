@@ -10,6 +10,7 @@
 | 交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
+| 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、四维评分与单所波动减震；R2，回滚 `v0.389.0`） | [docs/funding-arb.md](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03890)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |
 | 五大中性套利升级（RWA 休市日历/1:1 映射/`onlyIsolated` 逐仓护栏，资金费 `dualPositive`/`varZeroRwa`/`91-9` 期现腿/`50-50` 双所分仓，原生跨所 DEX `automation.funding`/首腿 `Alo-PostOnly+IOC`/`:00..:04` 防踩踏，DEX M2 泛化 HL `Alo` + Lighter `1..4` 子号 `160 tx/min` + BBO 微切片 + `:58:30–:01:30` 防毒 + `litLease` 双 Maker 反马丁硬帽，双端 ADL 极速只减、HyperEVM `HyperLend` E-Mode + `Spot USDC` 热备盾双层告警与 `external-arb` 期现校准/全子号合并/马丁标注/Variational `SettlementPool` 自动发现；R3，回滚 `v0.385.0`） | [docs/dexspread.md](dexspread.md#95-中性套利微观执行升级rwa-休市日历与逐仓护栏m2-泛化-hl-alo--lighter-多子号分片整点防毒护盾litlease-双-maker-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/funding-arb.md](funding-arb.md#双边正费率var-0-rwa-专筛919-期现合成腿与双-dex-5050-抗-adl-分仓2026-12-25r3回滚版本-v03850)、[docs/native-spread.md](native-spread.md#dex-自动资金费规则整点防踩踏首腿-alopost-onlyioc-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/asset.md](asset.md#hyperevm-hyperlend-e-mode-健康度与-spot-usdc-热备盾双层告警2026-12-25r3回滚版本-v03850)、[docs/analytics.md](analytics.md#外部套利期现净利校准全子号树合并马丁挂单标注与-variational-结算池自动发现2026-12-25r3回滚版本-v03850) |
 | 四腿经典账户增仓保证金、双组对冲额度、核单释放与 Hyperliquid 成交页完整性 | [docs/exdiv-arb.md](exdiv-arb.md) |
 | CrossEx Maker 批次截止、通用组合价差准入与总览估值 | [docs/crossex.md](crossex.md) |
@@ -47,7 +48,7 @@
 | 通用 DEX 价差（Var/Lighter 推广为任意两腿、Entropy 等新场所、自定义配对与乘数） | [docs/dexspread.md](dexspread.md)、[docs/varlighter.md](varlighter.md) |
 | MEV 套利（Base 同链 DEX 原子套利：执行合约、热钱包、发送与结清、页面启用与 `--set-mev`） | [docs/mev.md](mev.md) |
 | 资金费组合（多所多账户资金费套利：采集、求解、路径规划、模拟盘） | [docs/fundingbook.md](fundingbook.md) |
-| 跨所资金费套利监控（全市场 12 所任意两腿稳定度、回本天数、开平仓基差、自选跟踪与飞书告警） | [docs/funding-arb.md](funding-arb.md) |
+| 跨所资金费套利监控（全市场 12 所任意两腿稳定度、回本天数、开平仓基差、4/6/8 腿单所保证金对冲求解器、自选跟踪与飞书告警） | [docs/funding-arb.md](funding-arb.md) |
 | 行情监控（含合约价差双腿视图与优先核对、海力士溢价监控与告警） | [docs/monitor.md](monitor.md) |
 | Apyx 监控与 CoW Swap 实盘执行（`apxUSD`/`apyUSD` 监控、24/7 理论 CR、以太坊主网 CoW 限价单与 Binance `STRCUSDT` 对冲） | [docs/apyx.md](apyx.md) |
 | Cap Pendle `YT-stcUSD` 监控（复用资产 EVM 地址、官方累计 `$CAP`、Pendle 钱包历史与底息回执核验、Binance 空单历史净收支、Total TVL 达标扩容与分段释放、现在卖出锁定利润与持有到期预计奖励、盈亏和成本、持有到期的 CAP 持平价与全网 YT 临界规模、逐日卖出净收益与最高点、24 小时套保覆盖率、到期稀释测算、资金费率与 `#/cap-yt/dump` 主力充币 Upbit 进度/盘面监控） | [docs/cap-yt.md](cap-yt.md) |

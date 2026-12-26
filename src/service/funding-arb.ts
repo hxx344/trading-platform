@@ -5,7 +5,7 @@ import {
   type FundingArbFeedOptions,
   type FundingArbLoopContext,
 } from '../funding-arb/feed.ts';
-import type { FundingArbViews } from '../funding-arb/http.ts';
+import { fundingArbViews, type FundingArbViews } from '../funding-arb/http.ts';
 
 export type FundingArbServiceOptions = Omit<FundingArbFeedOptions, 'dir' | 'log'>;
 
@@ -42,19 +42,7 @@ export function openFundingArb(
 
   return {
     historyUsage: feed.historyUsage,
-    views: {
-      fundingIssues: feed.fundingIssues,
-      retryFunding: feed.retryFunding,
-      state: (query, opts) => feed.stateView(query, opts),
-      overviewStatus: () => feed.overviewStatus(),
-      detail: (assetKey, opts) => feed.detailView(assetKey, opts),
-      refresh: signal => feed.refreshNow(signal),
-      saveWatchlist: input => feed.saveWatchlist(input),
-      deleteWatchlist: id => feed.deleteWatchlist(id),
-      alertsView: () => feed.alertsView(),
-      saveAlerts: body => feed.saveAlerts(body),
-      testAlert: () => feed.testAlert(),
-    },
+    views: fundingArbViews(feed),
     loop: context => feed.loop(context),
     shutdown: () => feed.shutdown(),
     close: () => feed.close(),

@@ -1,11 +1,21 @@
 // 跨所资金费套利监控（fundingArb）HTTP 路由（docs/funding-arb.md 第 7 节、docs/mcp.md）。
-// - GET /api/funding-arb/{state,detail,backfill} 允许 public 只读令牌访问（touch: false / noFetch: true，0 外网请求；非 portfolio 隐藏私有自选与自选追踪；backfill 剥离重试写令牌）；
+// - GET /api/funding-arb/{state,multi-leg,detail,backfill} 允许 public 只读令牌访问（touch: false / noFetch: true，0 外网请求；非 portfolio 隐藏私有自选与自选追踪；backfill 剥离重试写令牌）；
 // - /api/funding-arb/alerts*、自选变更与全部写操作仅限已登录网页会话（只读令牌返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
-import { readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView } from '../read-token.ts';
+import {
+  readTokenFundingArbBackfillView,
+  readTokenFundingArbDetailView,
+  readTokenFundingArbMultiLegView,
+  readTokenFundingArbStateView,
+} from '../read-token.ts';
 import type { FundingArbAlertsView } from './alerts.ts';
 import type { FundingArbDetailOptions, FundingArbFeed } from './feed.ts';
+import {
+  parseMultiLegSearchParams,
+  type FundingArbMultiLegView,
+  type MultiLegQuery,
+} from './multi-leg-types.ts';
 import type { SaveWatchlistPairInput } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
@@ -37,6 +47,7 @@ import {
 
 export interface FundingArbViews extends Pick<FundingArbFeed, 'fundingIssues' | 'retryFunding'> {
   state(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  multiLeg?(query?: Partial<MultiLegQuery>, options?: { touch?: boolean }): FundingArbMultiLegView;
   overviewStatus?(): { storageAvailable: boolean; kpi: { watchlistCount: number } };
   detail(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refresh(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
@@ -45,6 +56,23 @@ export interface FundingArbViews extends Pick<FundingArbFeed, 'fundingIssues' | 
   alertsView(): FundingArbAlertsView;
   saveAlerts(body: unknown): FundingArbAlertsView;
   testAlert(): Promise<{ ok: true; robot: string; sentAt: number }>;
+}
+
+export function fundingArbViews(feed: FundingArbFeed): FundingArbViews {
+  return {
+    fundingIssues: feed.fundingIssues,
+    retryFunding: feed.retryFunding,
+    state: (query, opts) => feed.stateView(query, opts),
+    multiLeg: (query, opts) => feed.multiLegView(query, opts),
+    overviewStatus: () => feed.overviewStatus(),
+    detail: (assetKey, opts) => feed.detailView(assetKey, opts),
+    refresh: signal => feed.refreshNow(signal),
+    saveWatchlist: input => feed.saveWatchlist(input),
+    deleteWatchlist: id => feed.deleteWatchlist(id),
+    alertsView: () => feed.alertsView(),
+    saveAlerts: body => feed.saveAlerts(body),
+    testAlert: () => feed.testAlert(),
+  };
 }
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -371,6 +399,22 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
             return { status: 200, body: readTokenFundingArbStateView(view, includePortfolio) };
           }
           return { status: 200, body: views.state(query, { touch: true }) };
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/funding-arb/multi-leg',
+        handle(request) {
+          if (!views?.multiLeg) return missing();
+          const parsed = parseMultiLegSearchParams(request.url.searchParams, { rejectUnknownKeys: true });
+          if (!parsed.ok) {
+            throw new ContractError(400, 'invalid_input', parsed.error);
+          }
+          if (request.access === 'read-token') {
+            const view = views.multiLeg(parsed.value, { touch: false });
+            return { status: 200, body: readTokenFundingArbMultiLegView(view) };
+          }
+          return { status: 200, body: views.multiLeg(parsed.value, { touch: true }) };
         },
       },
       {

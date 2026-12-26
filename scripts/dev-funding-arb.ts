@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
-import { fundingArbHttp } from '../src/funding-arb/http.ts';
+import { fundingArbHttp, fundingArbViews } from '../src/funding-arb/http.ts';
 import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
 import { legIdentity } from '../src/funding-arb/tracking.ts';
 import { openFundingArbStore } from '../src/funding-arb/store.ts';
@@ -236,18 +236,7 @@ const running = await runExecutor({
   app,
   startedMessage: `跨所资金费套利离线预览已启动（127.0.0.1:${port}）`,
   ...demoHttp(executor, {
-    modules: [fundingArbHttp({
-      fundingIssues: feed.fundingIssues,
-      retryFunding: feed.retryFunding,
-      state: (q, opts) => feed.stateView(q, opts),
-      detail: (key, opts) => feed.detailView(key, opts),
-      refresh: signal => feed.refreshNow(signal),
-      saveWatchlist: input => feed.saveWatchlist(input),
-      deleteWatchlist: id => feed.deleteWatchlist(id),
-      alertsView: () => feed.alertsView(),
-      saveAlerts: body => feed.saveAlerts(body),
-      testAlert: () => feed.testAlert(),
-    })],
+    modules: [fundingArbHttp(fundingArbViews(feed))],
     flags: { fundingArb: true, nativeSpread: true },
   }),
   log: line => process.stderr.write(`${line}\n`),

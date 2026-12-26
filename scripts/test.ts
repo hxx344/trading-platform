@@ -18,6 +18,7 @@ export const UNIT_PATTERNS = ['test/*.test.ts', 'web/test/*.test.ts', 'web/test/
 export const NEUTRAL_ARB_STRATEGY_TESTS = [
   'test/varlighter-rwa-isolated.test.ts',
   'test/funding-arb-strategies.test.ts',
+  'test/funding-arb-multi-leg-http.test.ts',
   'test/native-spread-dex-funding-alo.test.ts',
   'test/varlighter-m2-alo-shield.test.ts',
   'test/varlighter-lighter-shards-double-maker.test.ts',

@@ -206,7 +206,24 @@ type HydrateRow = [
 ];
 
 // 来源时间相对观测允许 -60s 到 +5s，编码为 1..65001，0 表示无有效盘口。
-const BOOK_TIME_BIAS = 60_001;
+export const BOOK_TIME_BIAS = 60_001;
+
+export interface FundingArbLegBookBuffers {
+  readonly mid: Float64Array;
+  readonly observedOffset: Uint32Array;
+  readonly bookOffset: Uint16Array;
+}
+
+export interface FundingArbLegSeriesView {
+  readonly identity: string | null;
+  readonly length: number;
+  at(index: number): number;
+  rate(index: number): number;
+  lastAt(): number;
+  lowerBound(targetAt: number): number;
+  upperBound(targetAt: number): number;
+  readonly books: FundingArbLegBookBuffers | null;
+}
 
 function bookBuffers(capacity: number) {
   return {
@@ -269,6 +286,8 @@ export interface FundingArbStore {
   whenHydrated(): Promise<void>;
   requireHydrated(): void;
   recordBuckets(samples: readonly LegBucketSample[], at: number): number;
+  /** 零拷贝只读访问当前合约连续同代次的 7 天单腿 15m 费率与盘口中价序列（零 SQLite 读写、零数组复制）。 */
+  legSeries(assetKey: string, venue: FundingArbVenueId, expectedIdentity?: string | null): FundingArbLegSeriesView | null;
   pairBasis(long: FundingArbVenueLeg, short: FundingArbVenueLeg, window: FundingArbWindow, now: number): FundingArbBasisHistory;
   pairStability(
     assetKey: string,
@@ -1182,6 +1201,17 @@ export function openFundingArbStore({
     },
 
     pairStability: computePairStabilityCached,
+
+    legSeries(assetKey: string, venue: FundingArbVenueId, expectedIdentity?: string | null): FundingArbLegSeriesView | null {
+      if (hydrating) requireHydrated();
+      if (expectedIdentity !== undefined) {
+        if (!expectedIdentity) return null;
+        const series = legsByAsset.get(assetKey)?.get(venue);
+        if (!series || series.observedIdentity !== series.identity || series.identity !== expectedIdentity) return null;
+        return series;
+      }
+      return activeSeries(assetKey, venue) ?? null;
+    },
 
     pairBasis(long, short, window, currentNow) {
       const rule = FUNDING_ARB_WINDOW_RULES[window];

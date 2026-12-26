@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { createScannerDataPairSelector, scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
@@ -45,6 +45,7 @@ function readPreview(): Preview | null {
     if (!saved.scope || saved.scope !== scannerScope() || typeof saved.stream !== 'string' || !saved.stream
       || ![saved.savedAt, saved.generatedAt, saved.criteria, saved.total, saved.pending, saved.matched].every(n => Number.isSafeInteger(n) && n >= 0)
       || saved.generatedAt > 8.64e15 || saved.savedAt > Date.now() || Date.now() - saved.savedAt >= MAX_RETENTION_MS
+      || predatesWithdrawal(saved.savedAt, saved.generatedAt)
       || saved.total < saved.matched + saved.pending || !Array.isArray(saved.rows) || !saved.rows.length
       || saved.rows.length > Math.min(30, saved.matched)) return null;
     return saved.rows.every(row => Number.isInteger(row.contract)
@@ -94,7 +95,7 @@ function predatesWithdrawal(savedAt: number, generatedAt: number) {
     const retired = JSON.parse(localStorage.getItem(PREVIEW_RETIRED_KEY) ?? 'null');
     const age = Date.now() - retired?.at;
     return Number.isSafeInteger(retired?.at) && Number.isSafeInteger(retired?.generatedAt)
-      && age >= 0 && age < MAX_RETENTION_MS && (savedAt < retired.at || generatedAt < retired.generatedAt);
+      && age >= 0 && age < MAX_RETENTION_MS && (savedAt <= retired.at || generatedAt < retired.generatedAt);
   } catch { return false; }
 }
 
@@ -123,6 +124,7 @@ function savePreview(input: PreviewInput, scope: string, savedAt: number, flush 
     });
     const saved: Preview = { scope, stream: data.streamId, generatedAt: data.generatedAt, criteria, savedAt, total, matched, pending, rows };
     const payload = JSON.stringify(saved);
+    if (scannerScope() !== scope || predatesWithdrawal(savedAt, data.generatedAt)) return;
     localStorage.setItem(RANKING_PREVIEW_KEY, JSON.stringify({ payload, check: checksum(payload) }));
   } catch { /* The live table works without local storage. */ }
 }
@@ -135,6 +137,9 @@ export function useCachedRanking(input: PreviewInput) {
   const last = useRef<{ criteria: number; stream?: string; at: number; matched: number } | null>(null);
   const latest = useRef<{ input: PreviewInput; at: number } | null>(null);
   const { criteria, data, interrupted, now, matched, pending } = input;
+  // A clock tick or a pagehide is not new evidence. In particular, two
+  // tabs can have the same quote timestamp but different history reports.
+  const observedAt = useMemo(() => Date.now(), [data?.streamId, data?.generatedAt, input.report?.generatedAt]);
   const live = !!data && (data.status === 'live' || data.status === 'partial') && now > 0 && now - data.generatedAt <= data.staleAfterMs;
   useEffect(() => {
     const reset = () => { latest.current = null; setScope(null); setPreview(null); };
@@ -169,11 +174,11 @@ export function useCachedRanking(input: PreviewInput) {
   useEffect(() => {
     if (!scope || criteria === null || interrupted || !live) { latest.current = null; return; }
     const at = Date.now();
-    latest.current = { input, at };
+    latest.current = { input, at: observedAt };
     if (matched && last.current?.criteria === criteria && last.current.stream === data.streamId && last.current.matched === matched && at - last.current.at < 5_000) return;
     last.current = { criteria, stream: data.streamId, at, matched };
-    savePreview(input, scope, at);
-  }, [input, scope, criteria, interrupted, live, matched]);
+    savePreview(input, scope, observedAt);
+  }, [input, scope, criteria, interrupted, live, matched, observedAt]);
 
   // Until current quotes arrive only the time-stamped read-only view can
   // appear. Once known, a withdrawn/relisted leader invalidates that view.

@@ -286,6 +286,8 @@ test('切流后全部待补时撤销磁盘快照，再次重开不复现旧匹�
   await other.goto(page.url());
   await other.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor({ timeout: 6000 });
   await other.route('**/api/monitor/perpetual/quote', route => route.abort());
+  const delayed = await other.evaluate(key => localStorage.getItem(key), key);
+  assert.ok(delayed);
   rotate();
   stall();
   await page.getByRole('button', { name: '刷新', exact: true }).first().click();
@@ -295,13 +297,16 @@ test('切流后全部待补时撤销磁盘快照，再次重开不复现旧匹�
   await other.goto('about:blank');
   await other.close();
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null, '旧标签页 pagehide 不得写回已撤销的排行');
+  // Model a writer that passed its checks before retirement and committed
+  // afterwards. A new document must still reject those exact bytes.
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, delayed]);
   const hold = Promise.withResolvers();
   await page.route('**/api/monitor/perpetual/quote', async route => { await hold.promise; await route.continue(); });
   await page.reload({ waitUntil: 'domcontentloaded' });
   try {
     await page.locator('[data-funding-stability-toggle][aria-pressed=true]').waitFor();
     assert.equal(await page.getByRole('region', { name: '上次资金费排行' }).count(), 0);
-    assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), key), delayed);
   } finally { hold.resolve(); }
 });
 

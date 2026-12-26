@@ -38,6 +38,7 @@ function harness(saved: DoubleMakerPersistedState | null = null) {
     hlFillOnPlace: 0,
     loseReply: { hl: false, lt: false },
     absent: { hl: false, lt: false },
+    rejectLt: false,
     cancelNotSent: false,
     cancelUnknown: false,
     /** 撤单到达前首腿先成交的数量。 */
@@ -50,6 +51,7 @@ function harness(saved: DoubleMakerPersistedState | null = null) {
       h.clock += h.signDelay[key];
       try { order.beforeSend?.(); }
       catch (error) { return { kind: 'rejected', notSent: true, note: `没有发出：${(error as Error).message}` }; }
+      if (key === 'lt' && h.rejectLt) return { kind: 'rejected', notSent: true, note: '分片额度已满' };
       const filled = key === 'hl' ? h.hlFillOnPlace : 0;
       h[key].set(order.clientId, { order, status: filled >= order.qty ? 'filled' : 'open', filled });
       const sendAt = h.clock;
@@ -314,6 +316,88 @@ test('停止开仓时撤掉在簿开仓单并把已有敞口配平，不再新�
   await second.stepPair(PAIR, exposed.ctx(4_900));
   await second.stepPair(PAIR, { ...exposed.ctx(), haltOpens: true });
   assert.deepEqual([...exposed.h.lt.values()].map(row => [row.order.side, row.order.qty]), [['buy', 5]]);
+});
+
+test('第二腿连续挂不上时按次数冷却并告警一次，减险不受冷却限制，挂上后恢复', async () => {
+  const { h, start, ctx } = harness();
+  h.rejectLt = true;
+  let engine = start();
+  const run = async (seconds: number) => {
+    for (let i = 0; i < seconds; i++) { await engine.stepPair(PAIR, ctx()); h.clock += 1_000; }
+  };
+  await run(5);
+  assert.equal(h.hl.size, 1, '冷却 5 秒内不再挂首腿');
+  await run(300);
+  assert.equal(h.hl.size, 8, '5、10、20、40 秒后每 60 秒重试一次');
+  assert.ok([...h.hl.values()].every(row => row.status === 'canceled'));
+  const keys = doubleMakerAlerts(h.state, h.clock).map(alert => alert.key);
+  assert.deepEqual(keys, [`dm:second-leg:${START}:${PAIR.pairKey}`]);
+  engine = start();
+  await run(1);
+  assert.equal(h.hl.size, 8, '重启后冷却仍在');
+
+  h.clock += 60_000;
+  h.fillBeforeCancel = 5;
+  await engine.stepPair(PAIR, ctx());
+  h.rejectLt = false;
+  await engine.stepPair(PAIR, ctx());
+  assert.deepEqual([...h.lt.values()].map(row => [row.order.side, row.order.qty]), [['buy', 5]], '冷却期内照常补对冲');
+  Object.assign([...h.lt.values()][0]!, { status: 'filled', filled: 5 });
+  h.clock += 60_000;
+  for (let i = 0; i < 3; i++) await engine.stepPair(PAIR, ctx());
+  assert.deepEqual([h.state!.pairs[PAIR.pairKey]!.secondLegFailure, alertKinds(h)], [undefined, []]);
+});
+
+test('双边平仓的一腿未核清时撤掉另一腿，只够抵减已确认敞口的平仓单保留', async () => {
+  const pair = { ...PAIR, closeOnly: true, existingHlPositionSize: -10, existingLighterPositionSize: 10 };
+  const { h, start, ctx } = harness();
+  h.loseReply.lt = h.absent.lt = true;
+  await start().stepPair(pair, ctx());
+  assert.deepEqual([...h.hl.values()].map(row => row.status), ['canceled']);
+
+  const reducing = harness();
+  const engine = reducing.start();
+  await engine.stepPair(pair, reducing.ctx());
+  const hl = reducing.h.state!.pairs[pair.pairKey]!.orders.find(o => o.leg === 'hl')!;
+  const lt = reducing.h.state!.pairs[pair.pairKey]!.orders.find(o => o.leg === 'lighter')!;
+  Object.assign(lt, { status: 'unknown', filledQty: lt.qty });
+  reducing.h.absent.lt = true;
+  assert.equal(hl.status, 'resting');
+  await reducing.start().stepPair(pair, reducing.ctx());
+  assert.deepEqual([...reducing.h.hl.values()].map(row => row.status), ['open']);
+});
+
+test('撤单超过 1 分钟仍未完成会告警，撤成后消失', async () => {
+  const { h, start, ctx } = harness();
+  h.rejectLt = h.cancelNotSent = true;
+  const engine = start();
+  await engine.stepPair(PAIR, ctx());
+  assert.deepEqual(alertKinds(h), []);
+  h.clock += 61_000;
+  await engine.stepPair(PAIR, ctx());
+  assert.deepEqual(alertKinds(h), ['cancel']);
+  h.cancelNotSent = false;
+  await engine.stepPair(PAIR, ctx());
+  assert.deepEqual(alertKinds(h), []);
+});
+
+test('待人工期间实仓继续变化，告警 key 不变', async () => {
+  const { h, engine, step } = await lostLighter();
+  for (let i = 0; i < 3; i++) await step(2_000);
+  await step(12 * 60_000);
+  engine.acknowledgeAttention(PAIR.pairKey);
+  let position = 3;
+  h.evidence = () => clean(h, position);
+  const attentionKey = async () => {
+    await step(25 * 3_600_000);
+    return doubleMakerAlerts(h.state, h.clock).find(alert => alert.key.startsWith('dm:attention'));
+  };
+  const first = await attentionKey();
+  position = 7;
+  const second = await attentionKey();
+  assert.ok(first && second);
+  assert.notEqual(first.text, second.text);
+  assert.equal(first.key, second.key);
 });
 
 test('Hyperliquid 原号查无但成交记录齐全时按原号入账；数量或实仓对不上仍转人工', async () => {

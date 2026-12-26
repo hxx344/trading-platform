@@ -423,6 +423,8 @@ export interface DoubleMakerOrderIntent {
   absentEscalated?: boolean;
   /** 最近一次读取账户证据的时刻，用于限频。 */
   evidenceAt?: number;
+  /** 首次撤单未完成的时刻，撤成前保留，用于告警。 */
+  cancelPendingAt?: number;
   note: string;
 }
 
@@ -453,6 +455,8 @@ export interface DoubleMakerPairRuntimeState {
   lastLtMidPx?: number;
   /** 本引擎最近一次确认成交或周期结算的毫秒时刻（用于宿主区分成交前滞后账户快照与成交后新鲜快照）。 */
   lastSettleAt?: number;
+  /** 双边开仓第二腿连续挂不上的冷却，只拦新开仓；第二腿挂上后清除。 */
+  secondLegFailure?: { count: number; since: number; retryAt: number };
   orders: DoubleMakerOrderIntent[];
 }
 
@@ -603,6 +607,10 @@ const SEND_DELAY_MARGIN_MS = 60_000;
 /** 证据要读三个账户接口，人工待核期间也持续核对，限频避免占满场所额度。 */
 const EVIDENCE_INTERVAL_MS = 10_000;
 const UNRESOLVED_ALERT_MS = 60_000;
+/** 第二腿挂不上时每轮都会挂撤一次首腿，按次数翻倍冷却，避免反复暴露单边成交并占用场所额度。 */
+const SECOND_LEG_COOLDOWN_BASE_MS = 5_000;
+const SECOND_LEG_COOLDOWN_MAX_MS = 60_000;
+const SECOND_LEG_ALERT_COUNT = 5;
 /** 不短于 maxUnhedgedSec 的上限，正常等待配平不告警。 */
 const UNHEDGED_ALERT_MS = 5 * 60_000;
 
@@ -620,20 +628,26 @@ function isOrderActiveOrPending(status: DoubleMakerOrderIntent['status']): boole
   return status === 'sending' || status === 'resting' || status === 'canceling' || status === 'unknown';
 }
 
-/** 需要人工处理的双边挂单告警，按落盘状态推导；同一委托、同一原因的 key 不变，由执行服务去重。 */
+/** 需要人工处理的双边挂单告警，按落盘状态推导；同一委托、同一原因的 key 不变（原因里的实时数值不参与），由执行服务去重。 */
 export function doubleMakerAlerts(state: DoubleMakerPersistedState | null, at: number): { key: string; text: string }[] {
   const out: { key: string; text: string }[] = [];
   for (const [pairKey, st] of Object.entries(state?.pairs ?? {})) {
     const lastId = st.orders.reduce((max, ord) => Math.max(max, ord.clientId), 0);
     if (st.phase === 'attention') {
       const reason = st.attentionReason ?? '原因未记录';
-      const digest = createHash('sha256').update(reason).digest('hex').slice(0, 10);
+      const digest = createHash('sha256').update(reason.replace(/（[^）]*）|：.*$/g, '')).digest('hex').slice(0, 10);
       out.push({ key: `dm:attention:${lastId}:${digest}:${pairKey}`, text: `【双边挂单待人工】${pairKey}：${reason}` });
     }
     if (st.phase !== 'attention' && st.unhedgedSinceAt !== null && at - st.unhedgedSinceAt >= UNHEDGED_ALERT_MS) {
       out.push({ key: `dm:unhedged:${st.unhedgedSinceAt}:${pairKey}`, text: `【双边挂单单边敞口】${pairKey}：已成交部分超过 5 分钟仍未配平，请核对双腿持仓` });
     }
+    if (st.secondLegFailure && st.secondLegFailure.count >= SECOND_LEG_ALERT_COUNT) {
+      out.push({ key: `dm:second-leg:${st.secondLegFailure.since}:${pairKey}`, text: `【双边挂单第二腿挂不上】${pairKey}：连续 ${st.secondLegFailure.count} 次，已放慢开仓重试，请检查 Lighter 限额与签名` });
+    }
     for (const ord of st.orders) {
+      if ((ord.status === 'resting' || ord.status === 'canceling') && ord.cancelPendingAt !== undefined && at - ord.cancelPendingAt >= UNRESOLVED_ALERT_MS) {
+        out.push({ key: `dm:cancel:${ord.clientId}:${pairKey}`, text: `【双边挂单撤单未完成】${pairKey}：委托 #${ord.clientId} 超过 1 分钟仍未撤掉，可能继续成交，请到交易所核对。${ord.note}` });
+      }
       if (ord.status !== 'unknown' && ord.status !== 'sending') continue;
       if (st.orders.some(other => other !== ord && other.filledQty > 0)) {
         out.push({ key: `dm:exposed:${ord.clientId}:${pairKey}`, text: `【双边挂单可能单边】${pairKey}：委托 #${ord.clientId} 未核清，同轮已有成交，核清前不会自动补对冲，请到交易所核对` });
@@ -1293,6 +1307,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       // 撤单未离开进程：保持原挂单状态或下一轮重试，不能伪造已撤！
       ord.status = 'resting';
       ord.note = cancelRes.note;
+      ord.cancelPendingAt ??= now();
       flush();
       return 'pending';
     }
@@ -1320,6 +1335,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       }
       ord.status = 'canceling';
       ord.note = '撤单后委托仍在簿，等待下一轮确认';
+      ord.cancelPendingAt ??= verifiedAt;
       flush();
       return 'pending';
     }
@@ -1332,13 +1348,28 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     return 'pending';
   }
 
-  /** 双边开仓只有两条腿都确认在簿时才保留；缺腿、对侧未核清、待人工或停止开仓时撤掉在簿的腿。 */
-  async function cancelUnpairedOpenQuotes(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, haltOpens = false): Promise<void> {
+  /**
+   * 双边开仓只有两条腿都确认在簿时才保留；缺腿、对侧未核清、待人工或停止开仓时撤掉在簿的腿。
+   * 双边平仓在对侧未核清或待人工时也撤，否则一腿先平会把已对冲仓位变成单边；只够抵减已确认敞口的平仓单保留。
+   */
+  async function cancelUnpairedQuotes(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, haltOpens = false): Promise<void> {
     const active = st.orders.filter(o => isOrderActiveOrPending(o.status));
     const attention = st.phase === 'attention';
-    if (!attention && !haltOpens && active.length > 1 && active.every(o => o.status === 'resting')) return;
+    if (!attention && !haltOpens && active.length > 1 && active.every(o => o.status === 'resting')) {
+      for (const ord of active) delete ord.cancelPendingAt;
+      return;
+    }
+    const unresolved = active.some(o => o.status === 'unknown' || o.status === 'sending');
     for (const ord of active) {
-      if (ord.purpose !== 'dual_open' || (ord.status !== 'resting' && ord.status !== 'canceling')) continue;
+      if (ord.status !== 'resting' && ord.status !== 'canceling') continue;
+      if (ord.purpose === 'dual_close') {
+        if (!attention && !unresolved) continue;
+        const net = computeConfirmedNetInventory(pair, st).netUnhedgedBase;
+        const remaining = (ord.side === 'buy' ? 1 : -1) * (ord.qty - ord.filledQty) * (ord.leg === 'hl' ? 1 : pair.ratio ?? 1);
+        if (Math.sign(remaining) === -Math.sign(net) && Math.abs(remaining) <= Math.abs(net) + 1e-9) continue;
+      } else if (ord.purpose !== 'dual_open') {
+        continue;
+      }
       await cancelAndVerifyRestingOrder(pair, st, ord);
     }
     if (attention) {
@@ -1631,14 +1662,14 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     await reconcileActiveOrders(pair, st);
     if (st.phase === 'attention') {
       flush();
-      await cancelUnpairedOpenQuotes(pair, st);
+      await cancelUnpairedQuotes(pair, st);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
     const hasUnknown = st.orders.some(o => o.status === 'unknown' || o.status === 'sending');
     if (hasUnknown) {
       st.phase = 'pending_reconcile';
       flush();
-      await cancelUnpairedOpenQuotes(pair, st);
+      await cancelUnpairedQuotes(pair, st);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
 
@@ -1865,7 +1896,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     if (st.orders.some(o => isOrderActiveOrPending(o.status))) {
       st.phase = 'quoting_dual';
       flush();
-      await cancelUnpairedOpenQuotes(pair, st, ctx.haltOpens);
+      await cancelUnpairedQuotes(pair, st, ctx.haltOpens);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
     if (st.orders.length > 0) {
@@ -1881,7 +1912,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     }
 
     const isCloseOnly = Boolean(pair.closeOnly);
-    if (ctx.haltOpens && !isCloseOnly) {
+    if (!isCloseOnly && (ctx.haltOpens || currentNow < (st.secondLegFailure?.retryAt ?? 0))) {
       st.phase = 'idle';
       flush();
       return cloneState(runtime).pairs[pair.pairKey]!;
@@ -2012,7 +2043,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
 
-    await placePassiveLegOrder(pair, st, {
+    const ltPlaced = await placePassiveLegOrder(pair, st, {
       leg: 'lighter',
       side: ltSide,
       qty: ltQty,
@@ -2023,7 +2054,21 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       ...(closeLighterAccountIndex !== undefined ? { accountIndex: closeLighterAccountIndex } : {}),
     });
 
-    await cancelUnpairedOpenQuotes(pair, st);
+    if (!isCloseOnly) {
+      if (ltPlaced?.status === 'resting' || ltPlaced?.status === 'filled') {
+        delete st.secondLegFailure;
+      } else if (!ltPlaced || ltPlaced.status === 'not_sent' || ltPlaced.status === 'rejected') {
+        const count = (st.secondLegFailure?.count ?? 0) + 1;
+        const failedAt = now();
+        st.secondLegFailure = {
+          count,
+          since: st.secondLegFailure?.since ?? failedAt,
+          retryAt: failedAt + Math.min(SECOND_LEG_COOLDOWN_MAX_MS, SECOND_LEG_COOLDOWN_BASE_MS * 2 ** Math.min(count - 1, 10)),
+        };
+      }
+      flush();
+    }
+    await cancelUnpairedQuotes(pair, st);
     const postDualInv = computeConfirmedNetInventory(pair, st);
     if (postDualInv.netUnhedgedBase !== 0 && (st.phase as DoubleMakerPhase) === 'quoting_dual') {
       st.unhedgedSinceAt ??= currentNow;

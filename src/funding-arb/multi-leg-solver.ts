@@ -466,7 +466,7 @@ function createCategoryEvalCache(
   const { cutoff, refBucketAt } = universe;
   const gridLen = Math.floor((refBucketAt - cutoff) / FUNDING_ARB_STEP_MS) + 1;
   const wordCount = (gridLen + 31) >>> 5;
-  const legGrids = new Map<string, CachedLegRateGrid | null>();
+  const legGrids = new Map<string, Map<FundingArbVenueId, CachedLegRateGrid | null>>();
   const tupleCovs = new Map<string, TuplePsdCovariance | null>();
 
   return {
@@ -474,11 +474,13 @@ function createCategoryEvalCache(
     wordCount,
     getLegRateGrid(assetKey: string, venue: FundingArbVenueId): CachedLegRateGrid | null {
       if (!getLegSeries) return null;
-      const key = `${assetKey}\0${venue}`;
-      if (legGrids.has(key)) return legGrids.get(key) ?? null;
+      let byVenue = legGrids.get(assetKey);
+      if (!byVenue) legGrids.set(assetKey, byVenue = new Map());
+      const cached = byVenue.get(venue);
+      if (cached !== undefined) return cached;
       const series = getLegSeries(assetKey, venue);
       if (!series || series.length === 0) {
-        legGrids.set(key, null);
+        byVenue.set(venue, null);
         return null;
       }
       const row = new Float64Array(gridLen);
@@ -502,7 +504,7 @@ function createCategoryEvalCache(
         }
       }
       const built: CachedLegRateGrid = { row, mask, gridAligned };
-      legGrids.set(key, built);
+      byVenue.set(venue, built);
       return built;
     },
     getTupleCov(assetIndices: readonly number[]): TuplePsdCovariance | null {
@@ -955,58 +957,95 @@ function computeQuickPairSampledMean(
   return round6(sum / n);
 }
 
-function isHighCapProposal(p: TopologyProposal): boolean {
-  for (let i = 0; i < p.edges.length; i++) {
-    if (!p.edges[i]!.isHighCapacity) return false;
+function isHighCapEdges(edges: readonly DirectedPairEdge[]): boolean {
+  for (let i = 0; i < edges.length; i++) {
+    if (!edges[i]!.isHighCapacity) return false;
   }
-  return p.edges.length > 0;
+  return edges.length > 0;
 }
 
-function pushBoundedProposal(pool: TopologyProposal[], item: TopologyProposal, cap: number): void {
-  if (pool.length < cap) {
-    pool.push(item);
-    return;
-  }
-  const highCapQuota = Math.max(4, Math.ceil(cap * 0.32));
-  const itemHighCap = isHighCapProposal(item);
-  let highCapCount = 0;
-  for (let i = 0; i < pool.length; i++) {
-    if (isHighCapProposal(pool[i]!)) highCapCount++;
+/**
+ * 有界候选池。双通道保底：高容量组合未满配额时优先淘汰最低分的非高容量候选；非高容量候选禁止挤占配额内的高容量槽位。
+ * 最低分槽位只在池内容变化后重算，同分时取最靠前的槽位。
+ */
+class BoundedProposalPool {
+  readonly items: TopologyProposal[] = [];
+  readonly #cap: number;
+  readonly #highCapQuota: number;
+  readonly #highCap: boolean[] = [];
+  #highCapCount = 0;
+  #worstIdx = -1;
+  #worstLowCapIdx = -1;
+  #stale = true;
+
+  constructor(cap: number) {
+    this.#cap = cap;
+    this.#highCapQuota = Math.max(4, Math.ceil(cap * 0.32));
   }
 
-  // 双通道保底：高容量组合未满配额时优先淘汰最低分的非高容量候选；非高容量候选禁止挤占配额内的高容量槽位
-  if (itemHighCap && highCapCount < highCapQuota) {
-    let victimIdx = -1;
-    let victimScore = Infinity;
-    for (let i = 0; i < pool.length; i++) {
-      const cur = pool[i]!;
-      if (!isHighCapProposal(cur) && cur.heuristicScore < victimScore) {
-        victimScore = cur.heuristicScore;
-        victimIdx = i;
+  get length(): number {
+    return this.items.length;
+  }
+
+  push(item: TopologyProposal): void {
+    const highCap = isHighCapEdges(item.edges);
+    if (this.items.length < this.#cap) {
+      this.items.push(item);
+      this.#highCap.push(highCap);
+      if (highCap) this.#highCapCount++;
+      this.#stale = true;
+      return;
+    }
+    if (this.#stale) this.#refreshWorst();
+    if (highCap && this.#highCapCount < this.#highCapQuota) {
+      if (this.#worstLowCapIdx !== -1) this.#replace(this.#worstLowCapIdx, item, highCap);
+      return;
+    }
+    const victim = !highCap && this.#highCapCount <= this.#highCapQuota ? this.#worstLowCapIdx : this.#worstIdx;
+    if (victim !== -1 && item.heuristicScore > this.items[victim]!.heuristicScore) this.#replace(victim, item, highCap);
+  }
+
+  #replace(idx: number, item: TopologyProposal, highCap: boolean): void {
+    if (this.#highCap[idx] !== highCap) this.#highCapCount += highCap ? 1 : -1;
+    this.items[idx] = item;
+    this.#highCap[idx] = highCap;
+    this.#stale = true;
+  }
+
+  #refreshWorst(): void {
+    let worst = -1;
+    let worstLowCap = -1;
+    let worstScore = Infinity;
+    let worstLowCapScore = Infinity;
+    for (let i = 0; i < this.items.length; i++) {
+      const score = this.items[i]!.heuristicScore;
+      if (score < worstScore) {
+        worstScore = score;
+        worst = i;
+      }
+      if (!this.#highCap[i] && score < worstLowCapScore) {
+        worstLowCapScore = score;
+        worstLowCap = i;
       }
     }
-    if (victimIdx !== -1) {
-      pool[victimIdx] = item;
-    }
-    return;
-  }
-
-  const protectHighCap = !itemHighCap && highCapCount <= highCapQuota;
-  let worstIdx = -1;
-  let worstScore = Infinity;
-  for (let i = 0; i < pool.length; i++) {
-    const cur = pool[i]!;
-    if (protectHighCap && isHighCapProposal(cur)) continue;
-    if (cur.heuristicScore < worstScore) {
-      worstScore = cur.heuristicScore;
-      worstIdx = i;
-    }
-  }
-  if (worstIdx !== -1 && item.heuristicScore > worstScore) {
-    pool[worstIdx] = item;
+    this.#worstIdx = worst;
+    this.#worstLowCapIdx = worstLowCap;
+    this.#stale = false;
   }
 }
 
+/** 同一轮求解内各环路会反复截取相同边表；边表在生成候选期间不变，按边表与上限复用结果。 */
+function createBeamSelector(anchorAssetIdx: number | null): (list: readonly DirectedPairEdge[], cap: number) => readonly DirectedPairEdge[] {
+  const cache = new Map<readonly DirectedPairEdge[], Map<number, readonly DirectedPairEdge[]>>();
+  return (list, cap) => {
+    if (list.length <= cap) return list;
+    let byCap = cache.get(list);
+    if (!byCap) cache.set(list, byCap = new Map());
+    let beam = byCap.get(cap);
+    if (!beam) byCap.set(cap, beam = selectBeamEdges(list, cap, anchorAssetIdx));
+    return beam;
+  };
+}
 /**
  * 在单一资产类别内按 Beam Search 生成满足全部拓扑不变量（每所至少 1 多 + 1 空、连通、标的不重复、所内多空正相关）
  * 的 4/6/8 腿候选拓扑。
@@ -1039,11 +1078,12 @@ function generateTopologyProposals(
   }
   const sortedVenues = [...activeVenues].sort((a, b) => venueIndexOf(a) - venueIndexOf(b));
 
-  const pool4: TopologyProposal[] = [];
-  const pool6Dual: TopologyProposal[] = [];
-  const pool6Multi: TopologyProposal[] = [];
-  const pool8Dual: TopologyProposal[] = [];
-  const pool8Multi: TopologyProposal[] = [];
+  const selectBeam = createBeamSelector(anchorAssetIdx);
+  const pool4 = new BoundedProposalPool(90);
+  const pool6Dual = new BoundedProposalPool(65);
+  const pool6Multi = new BoundedProposalPool(75);
+  const pool8Dual = new BoundedProposalPool(55);
+  const pool8Multi = new BoundedProposalPool(55);
 
   // 1) 双所对冲篮子（2 Venues, 4 / 6 / 8 腿）
   if (wantDual) {
@@ -1077,7 +1117,7 @@ function generateTopologyProposals(
                 continue;
               }
               const hScore = 0.5 * (e1.edgeScore + e2.edgeScore) + 0.35 * c12;
-              pushBoundedProposal(pool4, {
+              pool4.push({
                 legCount: 4,
                 pairCount: 2,
                 topology: 'dual_venue',
@@ -1085,7 +1125,7 @@ function generateTopologyProposals(
                 edges: [e1, e2],
                 venues: [u, v],
                 heuristicScore: hScore,
-              }, 90);
+              });
             }
           }
         }
@@ -1093,8 +1133,8 @@ function generateTopologyProposals(
         // 6 腿双所：(2 条 u->v + 1 条 v->u) 或 (1 条 u->v + 2 条 v->u)
         if (want6) {
           const build6Dual = (majors: readonly DirectedPairEdge[], minors: readonly DirectedPairEdge[]) => {
-            const majBeam = selectBeamEdges(majors, 7, anchorAssetIdx);
-            const minBeam = selectBeamEdges(minors, 7, anchorAssetIdx);
+            const majBeam = selectBeam(majors, 7);
+            const minBeam = selectBeam(minors, 7);
             for (let i = 0; i < majBeam.length; i++) {
               const e1 = majBeam[i]!;
               for (let j = i + 1; j < majBeam.length; j++) {
@@ -1120,7 +1160,7 @@ function generateTopologyProposals(
                     continue;
                   }
                   const hScore = (e1.edgeScore + e2.edgeScore + e3.edgeScore) / 3 + 0.30 * Math.min(c13, c23);
-                  pushBoundedProposal(pool6Dual, {
+                  pool6Dual.push({
                     legCount: 6,
                     pairCount: 3,
                     topology: 'dual_venue',
@@ -1128,7 +1168,7 @@ function generateTopologyProposals(
                     edges: [e1, e2, e3],
                     venues: [u, v],
                     heuristicScore: hScore,
-                  }, 65);
+                  });
                 }
               }
             }
@@ -1139,8 +1179,8 @@ function generateTopologyProposals(
 
         // 8 腿双所：2 条 u->v + 2 条 v->u（多空均衡 2v2 对冲篮子）
         if (want8 && uvEdges.length >= 2 && vuEdges.length >= 2) {
-          const uBeam = selectBeamEdges(uvEdges, 6, anchorAssetIdx);
-          const vBeam = selectBeamEdges(vuEdges, 6, anchorAssetIdx);
+          const uBeam = selectBeam(uvEdges, 6);
+          const vBeam = selectBeam(vuEdges, 6);
           for (let i1 = 0; i1 < uBeam.length; i1++) {
             const e1 = uBeam[i1]!;
             for (let i2 = i1 + 1; i2 < uBeam.length; i2++) {
@@ -1176,7 +1216,7 @@ function generateTopologyProposals(
                   }
                   const hScore = 0.25 * (e1.edgeScore + e2.edgeScore + e3.edgeScore + e4.edgeScore)
                     + 0.30 * minCrossCorr;
-                  pushBoundedProposal(pool8Dual, {
+                  pool8Dual.push({
                     legCount: 8,
                     pairCount: 4,
                     topology: 'dual_venue',
@@ -1184,7 +1224,7 @@ function generateTopologyProposals(
                     edges: [e1, e2, e3, e4],
                     venues: [u, v],
                     heuristicScore: hScore,
-                  }, 55);
+                  });
                 }
               }
             }
@@ -1211,7 +1251,7 @@ function generateTopologyProposals(
           if (e1.shortVIdx <= uIdx) continue;
           const outV = outgoingByVenue.get(v);
           if (!outV?.length) continue;
-          const outVBeam = selectBeamEdges(outV, 14, anchorAssetIdx);
+          const outVBeam = selectBeam(outV, 14);
 
           for (let j = 0; j < outVBeam.length; j++) {
             const e2 = outVBeam[j]!;
@@ -1227,7 +1267,7 @@ function generateTopologyProposals(
 
             const wuEdges = byVenuePair.get(`${w}>${u}`);
             if (!wuEdges?.length) continue;
-            const wuBeam = selectBeamEdges(wuEdges, 7, anchorAssetIdx);
+            const wuBeam = selectBeam(wuEdges, 7);
             for (let k = 0; k < wuBeam.length; k++) {
               const e3 = wuBeam[k]!;
               if (e3.assetIdx === e1.assetIdx || e3.assetIdx === e2.assetIdx) continue;
@@ -1247,7 +1287,7 @@ function generateTopologyProposals(
                 continue;
               }
               const hScore = (e1.edgeScore + e2.edgeScore + e3.edgeScore) / 3 + 0.35 * minC;
-              pushBoundedProposal(pool6Multi, {
+              pool6Multi.push({
                 legCount: 6,
                 pairCount: 3,
                 topology: 'multi_venue',
@@ -1255,7 +1295,7 @@ function generateTopologyProposals(
                 edges: [e1, e2, e3],
                 venues: [u, v, w],
                 heuristicScore: hScore,
-              }, 75);
+              });
             }
           }
         }
@@ -1277,13 +1317,13 @@ function generateTopologyProposals(
         for (const u of sortedVenues) {
           const outU = outgoingByVenue.get(u);
           if (!outU?.length) continue;
-          const outUBeam = selectBeamEdges(outU, 12, anchorAssetIdx);
+          const outUBeam = selectBeam(outU, 12);
           for (let i = 0; i < outUBeam.length; i++) {
             const e1 = outUBeam[i]!;
             const v = e1.shortVenue;
             const outV = outgoingByVenue.get(v);
             if (!outV?.length) continue;
-            const outVBeam = selectBeamEdges(outV, 10, anchorAssetIdx);
+            const outVBeam = selectBeam(outV, 10);
             for (let j = 0; j < outVBeam.length; j++) {
               const e2 = outVBeam[j]!;
               const w = e2.shortVenue;
@@ -1382,7 +1422,7 @@ function generateTopologyProposals(
                 }
                 const hScore = 0.25 * (p1.e1.edgeScore + p1.e2.edgeScore + p2.e1.edgeScore + p2.e2.edgeScore)
                   + 0.35 * minC;
-                pushBoundedProposal(pool8Multi, {
+                pool8Multi.push({
                   legCount: 8,
                   pairCount: 4,
                   topology: 'multi_venue',
@@ -1390,7 +1430,7 @@ function generateTopologyProposals(
                   edges: [p1.e1, p1.e2, p2.e1, p2.e2],
                   venues: [u, p1.midVenue, w, p2.midVenue],
                   heuristicScore: hScore,
-                }, 55);
+                });
               }
             }
           }
@@ -1417,10 +1457,10 @@ function generateTopologyProposals(
               if (!uw?.length || !wu?.length) continue;
 
               const cap = 3;
-              const uvBeam = selectBeamEdges(uv, cap, anchorAssetIdx);
-              const vuBeam = selectBeamEdges(vu, cap, anchorAssetIdx);
-              const uwBeam = selectBeamEdges(uw, cap, anchorAssetIdx);
-              const wuBeam = selectBeamEdges(wu, cap, anchorAssetIdx);
+              const uvBeam = selectBeam(uv, cap);
+              const vuBeam = selectBeam(vu, cap);
+              const uwBeam = selectBeam(uw, cap);
+              const wuBeam = selectBeam(wu, cap);
               for (let i1 = 0; i1 < uvBeam.length; i1++) {
                 const e1 = uvBeam[i1]!;
                 for (let i2 = 0; i2 < vuBeam.length; i2++) {
@@ -1462,7 +1502,7 @@ function generateTopologyProposals(
                       }
                       const hScore = 0.25 * (e1.edgeScore + e2.edgeScore + e3.edgeScore + e4.edgeScore)
                         + 0.30 * Math.min(c12, c34);
-                      pushBoundedProposal(pool8Multi, {
+                      pool8Multi.push({
                         legCount: 8,
                         pairCount: 4,
                         topology: 'multi_venue',
@@ -1470,7 +1510,7 @@ function generateTopologyProposals(
                         edges: [e1, e2, e3, e4],
                         venues: [u, v, w],
                         heuristicScore: hScore,
-                      }, 55);
+                      });
                     }
                   }
                 }
@@ -1482,7 +1522,7 @@ function generateTopologyProposals(
     }
   }
 
-  const activePools = [pool4, pool6Dual, pool6Multi, pool8Dual, pool8Multi].filter(p => p.length > 0);
+  const activePools = [pool4, pool6Dual, pool6Multi, pool8Dual, pool8Multi].map(p => p.items).filter(p => p.length > 0);
   for (const p of activePools) {
     p.sort((a, b) => b.heuristicScore - a.heuristicScore);
   }
@@ -1607,40 +1647,47 @@ function evaluatePortfolioHistoryAndStability(
     }
 
     if (seriesOk) {
-      const ats: number[] = [];
-      const portLongAnns: number[] = [];
-      const portShortAnns: number[] = [];
-      const portNetDiffs: number[] = [];
-      const pairSums = new Float64Array(k);
-      const pairSumSq = new Float64Array(k);
-
+      const slots = new Int32Array(gridLen);
+      let slotCount = 0;
       for (let w = 0; w < wordCount; w++) {
         let word = commonBucketMask[w]!;
-        if (word === 0) continue;
         const base = w << 5;
         while (word !== 0) {
           const lsb = word & -word;
-          const slot = base + (31 - Math.clz32(lsb));
+          slots[slotCount++] = base + (31 - Math.clz32(lsb));
           word ^= lsb;
-          ats.push(cutoff + slot * FUNDING_ARB_STEP_MS);
-          let wLong = 0;
-          let wShort = 0;
-          for (let p = 0; p < k; p++) {
-            const lRate = legRateRows[2 * p]![slot]!;
-            const sRate = legRateRows[2 * p + 1]![slot]!;
-            const wp = weights[p]!;
-            const diffP = sRate - lRate;
-            wLong += wp * lRate;
-            wShort += wp * sRate;
-            pairSums[p] += diffP;
-            pairSumSq[p] += diffP * diffP;
-          }
-          portLongAnns.push(wLong);
-          portShortAnns.push(wShort);
-          portNetDiffs.push(wShort - wLong);
         }
       }
+      const ats = new Float64Array(slotCount);
+      const portLongAnns = new Float64Array(slotCount);
+      const portShortAnns = new Float64Array(slotCount);
+      const portNetDiffs = new Float64Array(slotCount);
+      const pairSums = new Float64Array(k);
+      const pairSumSq = new Float64Array(k);
 
+      for (let p = 0; p < k; p++) {
+        const longRow = legRateRows[2 * p]!;
+        const shortRow = legRateRows[2 * p + 1]!;
+        const wp = weights[p]!;
+        let sum = 0;
+        let sumSq = 0;
+        for (let i = 0; i < slotCount; i++) {
+          const slot = slots[i]!;
+          const lRate = longRow[slot]!;
+          const sRate = shortRow[slot]!;
+          const diffP = sRate - lRate;
+          portLongAnns[i]! += wp * lRate;
+          portShortAnns[i]! += wp * sRate;
+          sum += diffP;
+          sumSq += diffP * diffP;
+        }
+        pairSums[p] = sum;
+        pairSumSq[p] = sumSq;
+      }
+      for (let i = 0; i < slotCount; i++) {
+        ats[i] = cutoff + slots[i]! * FUNDING_ARB_STEP_MS;
+        portNetDiffs[i] = portShortAnns[i]! - portLongAnns[i]!;
+      }
       if (ats.length > 0) {
         sampledStab = attachCurrentDirectionFlip(
           computePairStabilityFromArrays(

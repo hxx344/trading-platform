@@ -335,23 +335,31 @@ function extractAssetReturnProfile(
       logPrices[s] = Math.log(scratch[0]!);
       continue;
     }
-    const sub = scratch.subarray(0, m);
-    sub.sort();
+    // 每桶最多十余家场所，插入排序免去 TypedArray 视图分配与通用排序开销
+    for (let i = 1; i < m; i++) {
+      const val = scratch[i]!;
+      let j = i - 1;
+      while (j >= 0 && scratch[j]! > val) {
+        scratch[j + 1] = scratch[j]!;
+        j--;
+      }
+      scratch[j + 1] = val;
+    }
     if (m === 2) {
-      const ratio = sub[1]! / sub[0]!;
+      const ratio = scratch[1]! / scratch[0]!;
       if (!Number.isFinite(ratio) || ratio < FUNDING_ARB_MID_RATIO_MIN || ratio > FUNDING_ARB_MID_RATIO_MAX) {
         continue;
       }
-      logPrices[s] = 0.5 * (Math.log(sub[0]!) + Math.log(sub[1]!));
+      logPrices[s] = 0.5 * (Math.log(scratch[0]!) + Math.log(scratch[1]!));
     } else {
       const midIdx = m >>> 1;
-      const anchor = (m & 1) === 1 ? sub[midIdx]! : 0.5 * (sub[midIdx - 1]! + sub[midIdx]!);
+      const anchor = (m & 1) === 1 ? scratch[midIdx]! : 0.5 * (scratch[midIdx - 1]! + scratch[midIdx]!);
       let logSum = 0;
       let kept = 0;
       for (let k = 0; k < m; k++) {
-        const ratio = sub[k]! / anchor;
+        const ratio = scratch[k]! / anchor;
         if (ratio >= FUNDING_ARB_MID_RATIO_MIN && ratio <= FUNDING_ARB_MID_RATIO_MAX) {
-          logSum += Math.log(sub[k]!);
+          logSum += Math.log(scratch[k]!);
           kept++;
         }
       }

@@ -22,11 +22,13 @@ import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type MarketTrade, type TopPoint } from './feeds.ts';
 import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrader } from './entropy-exec.ts';
 import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
+import { readHyperliquidAbsentEvidence, readLighterAbsentEvidence } from './double-maker-evidence.ts';
 import {
   DEFAULT_DOUBLE_MAKER_CONFIG,
   DOUBLE_MAKER_CLIENT_ID_MAX,
   DOUBLE_MAKER_CLIENT_ID_MIN,
   createDoubleMakerEngine,
+  doubleMakerAlerts,
   normalizeRiskSymbol,
   parseDoubleMakerConfig,
   type DoubleMakerConfig,
@@ -1950,6 +1952,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return next;
   })();
   const doubleMakerEngines = new Map<string, { id: string; engine: DoubleMakerEngine }>();
+  const doubleMakerStepErrors = new Map<string, { error: string; since: number }>();
   const doubleMakerSnapAtLastSettle = new Map<string, { hlSnap: AccountSnapshot | null; ltSnap: AccountSnapshot | null }>();
   function parseDoubleMakerVenues(pairKeyStr: string): { hlVenue: 'entropy' | 'xyz'; lighterVenue: 'lighter' | 'rh' } | null {
     const parsed = parsePairKey(pairKeyStr);
@@ -2094,33 +2097,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       now,
       signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
       readFreshAccountAfterQuery: async (leg, order, sigFor) => {
-        const targetVenue: LiveVenue = leg === 'hl' ? hlVenue : lighterVenue;
         const { accounts, problem } = accountSource();
         if (problem) return null;
         if (leg === 'hl') {
           const addr = effectiveEntropyKey(hlVenue, keys)?.address;
           if (!addr) return null;
           const dex = hlVenue === 'xyz' ? 'xyz' : 'io';
-          const fresh = await fetchHyperliquidClearinghousePositions({ fetchImpl, user: addr, dex, now, signal: sigFor() });
-          if (!fresh) return null;
           const coin = hyperliquidCoinOf(hlVenue, normalizeRiskSymbol(order.symbol));
-          return {
-            fetchedAt: fresh.at,
-            hasOpenOrderForClientId: false,
-            positionSize: fresh.byCoin.get(coin) ?? 0,
-          };
+          return readHyperliquidAbsentEvidence({ fetchImpl, user: addr, dex, coin, order, now, signalFor: sigFor });
         }
         const acc = accounts[lighterVenue];
-        const multi = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
-        const fetchedAt = now();
-        const snap = await fetchPositions(fetchImpl, sigFor(), targetVenue, accounts, multi ? { aggregateLighterShards: true, now } : undefined);
-        const norm = normalizeRiskSymbol(order.symbol);
-        const posSize = snap.positions.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
-        return {
-          fetchedAt,
-          hasOpenOrderForClientId: false,
-          positionSize: posSize,
-        };
+        const multiShard = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
+        return readLighterAbsentEvidence({ fetchImpl, venue: lighterVenue, accounts, multiShard, order, now, signalFor: sigFor });
       },
     });
     doubleMakerEngines.set(cacheKey, { id, engine: dm });
@@ -2377,6 +2365,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
   }
 
+  function doubleMakerInFlight(pairKey: string): boolean {
+    const st = doubleMakerPersisted?.pairs[pairKey];
+    return Boolean(st && (st.orders.length > 0 || st.phase !== 'idle'));
+  }
   async function stepDoubleMakerPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext) {
     const parsedVenues = parseDoubleMakerVenues(pair.pairKey);
     if (!parsedVenues) {
@@ -2402,9 +2394,15 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (isCloseOnly && (pair.existingHlPositionSize !== undefined) !== (pair.existingLighterPositionSize !== undefined)) {
       return reject('invalid_params', 'closeOnly 显式指定待平持仓时须同时提供双腿数量', 400);
     }
+    // 开仓被拦截时，已有委托仍须继续撤单、核对和减险。
+    const inFlight = doubleMakerInFlight(pair.pairKey);
+    let haltOpens = ctx.haltOpens === true;
     for (const v of [hlVenue, lighterVenue] as const) {
-      const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: isCloseOnly });
-      if (!g.allowed) return reject('blocked', g.reason ?? '保证金守卫已拦截新开挂单', 409);
+      const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: isCloseOnly || haltOpens });
+      if (!g.allowed) {
+        if (!inFlight) return reject('blocked', g.reason ?? '保证金守卫已拦截新开挂单', 409);
+        haltOpens = true;
+      }
       const benchTarget = v === 'xyz' ? (liveKeys?.read().keys.xyz ? null : 'entropy') : v;
       const bBlock = benchTarget ? orderBencher?.liveBlock(benchTarget, v === hlVenue ? pair.hlMarket.symbol : pair.lighterMarket.symbol) : null;
       if (bBlock) return reject('busy', bBlock.reason, 409);
@@ -2419,7 +2417,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return reject('busy', `剥头皮实盘正在占用 Entropy ${norm}`, 409);
     }
     const stepNow = now();
-    if (!isCloseOnly) {
+    if (!isCloseOnly && !haltOpens) {
       const pairKind: AssetKind = pairsByKey.get(pair.pairKey)?.kind ?? 'equity';
       const maxLev = Math.max(liveTrader?.exec().maxLeverage ?? 1, ctx.equityUsd > 0 ? (doubleMakerCfg.clipNotionalUsd / ctx.equityUsd) : 1);
       for (const spec of [pair.hlMarket, pair.lighterMarket]) {
@@ -2431,7 +2429,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             leverage: maxLev,
             reduceOnly: false,
           });
-          if (!iso.allowed) return reject('blocked', `${spec.symbol}：${iso.reason ?? '休市逐仓杠杆超限'}`, 409);
+          if (!iso.allowed) {
+            if (!inFlight) return reject('blocked', `${spec.symbol}：${iso.reason ?? '休市逐仓杠杆超限'}`, 409);
+            haltOpens = true;
+          }
         }
       }
     }
@@ -2547,6 +2548,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       : ctx.equityUsd;
     const effectiveCtx: DoubleMakerStepContext = {
       ...ctx,
+      haltOpens,
       equityUsd: resolvedEquityUsd,
       externalLivePositions: ctx.externalLivePositions !== undefined
         ? [...ctx.externalLivePositions, ...riskCtx.externalLivePositions]
@@ -2565,6 +2567,61 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!hadXyzBeforeStep && xyzConfigured()) scheduleImmediateAccountsRefresh();
     syncPrivateStreams();
     return res;
+  }
+  /** 停用只禁止新开仓：有委托或未结清的配对继续撤单、核对和减险。 */
+  const doubleMakerDueKeys = () => Object.keys(doubleMakerPersisted?.pairs ?? {}).filter(pk => doubleMakerCfg.enabled || doubleMakerInFlight(pk));
+  function noteDoubleMakerStep(pairKey: string, error: string | null): void {
+    if (error === null) { doubleMakerStepErrors.delete(pairKey); return; }
+    const prev = doubleMakerStepErrors.get(pairKey);
+    if (prev?.error !== error) log(`varlighter: 双边挂单 ${pairKey} 推进失败：${error}`);
+    doubleMakerStepErrors.set(pairKey, { error, since: prev?.since ?? now() });
+  }
+  function doubleMakerLiveAlerts(): { key: string; text: string }[] {
+    const stuck = [...doubleMakerStepErrors]
+      .filter(([pk, item]) => doubleMakerInFlight(pk) && now() - item.since >= 60_000)
+      .map(([pk, item]) => ({ key: `dm:stuck:${item.since}:${pk}`, text: `【双边挂单无法推进】${pk} 仍有委托或敞口，但已超过 1 分钟无法核对或撤单：${item.error}` }));
+    return [...stuck, ...doubleMakerAlerts(doubleMakerPersisted, now())];
+  }
+  async function advanceDoubleMakers(stopped: () => boolean = () => false): Promise<void> {
+    for (const pk of doubleMakerDueKeys()) {
+      if (stopped()) break;
+      const pairInfo = pairsByKey.get(pk);
+      const venues = parseDoubleMakerVenues(pk);
+      if (!pairInfo || !venues) {
+        noteDoubleMakerStep(pk, '配对不在当前行情目录');
+        continue;
+      }
+      const riskCtx = buildDoubleMakerRiskContext(venues.hlVenue, venues.lighterVenue, now());
+      const hasInFlight = doubleMakerInFlight(pk);
+      // L093：双腿任一账户未读取、报错或超过 ACCOUNT_STALE_MS 时，无在途委托直接跳过开仓；有在途委托传 equityUsd=0 仅推进对账与 reduceOnly 配平。
+      if (!riskCtx.fresh && !hasInFlight) continue;
+      if (riskCtx.fresh && !(riskCtx.equityUsd > 0) && !hasInFlight) continue;
+      const hlLeg = pairInfo.a.venue === venues.hlVenue ? pairInfo.a : pairInfo.b;
+      const ltLeg = pairInfo.a.venue === venues.lighterVenue ? pairInfo.a : pairInfo.b;
+      const hlDepth = live.get(venues.hlVenue)?.stream?.depth(hlLeg.market.id, 0) ?? null;
+      const ltDepth = live.get(venues.lighterVenue)?.stream?.depth(ltLeg.market.id, 0) ?? null;
+      await stepDoubleMakerPair(
+        {
+          pairKey: pk,
+          symbol: hlLeg.symbol,
+          hlVenue: venues.hlVenue,
+          lighterVenue: venues.lighterVenue,
+          hlMarket: hlLeg.market,
+          lighterMarket: ltLeg.market,
+          ratio: pairInfo.ratio,
+        },
+        {
+          equityUsd: riskCtx.fresh ? riskCtx.equityUsd : 0,
+          haltOpens: !doubleMakerCfg.enabled,
+          quotes: {
+            [pk]: {
+              hl: hlDepth ? { bid: hlDepth.bid, ask: hlDepth.ask, at: hlDepth.at } : null,
+              lighter: ltDepth ? { bid: ltDepth.bid, ask: ltDepth.ask, at: ltDepth.at } : null,
+            },
+          },
+        },
+      ).then(() => noteDoubleMakerStep(pk, null), error => noteDoubleMakerStep(pk, message(error)));
+    }
   }
   function acknowledgeDoubleMaker(input: string | unknown, command?: DexCommandWrite): { ok: true; pairKey: string } {
     const pairKeyStr = typeof input === 'string'
@@ -7996,6 +8053,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       updateConfig: updateDoubleMakerConfig,
       stepPair: stepDoubleMakerPair,
       acknowledge: acknowledgeDoubleMaker,
+      /** 测试用：执行一轮后台推进。 */
+      advance: advanceDoubleMakers,
     },
     syncEntropyCost: () => entropyCost.sync(true),
     /** 测试用：按下单路径取现用 Entropy 凭据的发送守卫（缓存命中不再核对，docs/dexspread.md 第 34 节）。 */
@@ -8210,49 +8269,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           liveTrader?.tick();
           scalpTrader?.tick();
           makerEngine.tick(time);
-          if (doubleMakerCfg.enabled && doubleMakerPersisted?.pairs && !busy.has('double-maker')) {
-            const dmKeys = Object.keys(doubleMakerPersisted.pairs);
-            if (dmKeys.length > 0) {
-              background('double-maker', async () => {
-                for (const pk of dmKeys) {
-                  if (context.stopped()) break;
-                  const pairInfo = pairsByKey.get(pk);
-                  const venues = parseDoubleMakerVenues(pk);
-                  if (!pairInfo || !venues) continue;
-                  const riskCtx = buildDoubleMakerRiskContext(venues.hlVenue, venues.lighterVenue, now());
-                  const pairSt = doubleMakerPersisted?.pairs[pk];
-                  const hasInFlight = Boolean(pairSt && (pairSt.orders.length > 0 || pairSt.phase !== 'idle'));
-                  // L093：双腿任一账户未读取、报错或超过 ACCOUNT_STALE_MS 时，无在途委托直接跳过开仓；有在途委托传 equityUsd=0 仅推进对账与 reduceOnly 配平。
-                  if (!riskCtx.fresh && !hasInFlight) continue;
-                  if (riskCtx.fresh && !(riskCtx.equityUsd > 0) && !hasInFlight) continue;
-                  const hlLeg = pairInfo.a.venue === venues.hlVenue ? pairInfo.a : pairInfo.b;
-                  const ltLeg = pairInfo.a.venue === venues.lighterVenue ? pairInfo.a : pairInfo.b;
-                  const hlDepth = live.get(venues.hlVenue)?.stream?.depth(hlLeg.market.id, 0) ?? null;
-                  const ltDepth = live.get(venues.lighterVenue)?.stream?.depth(ltLeg.market.id, 0) ?? null;
-                  await stepDoubleMakerPair(
-                    {
-                      pairKey: pk,
-                      symbol: hlLeg.symbol,
-                      hlVenue: venues.hlVenue,
-                      lighterVenue: venues.lighterVenue,
-                      hlMarket: hlLeg.market,
-                      lighterMarket: ltLeg.market,
-                      ratio: pairInfo.ratio,
-                    },
-                    {
-                      equityUsd: riskCtx.fresh ? riskCtx.equityUsd : 0,
-                      quotes: {
-                        [pk]: {
-                          hl: hlDepth ? { bid: hlDepth.bid, ask: hlDepth.ask, at: hlDepth.at } : null,
-                          lighter: ltDepth ? { bid: ltDepth.bid, ask: ltDepth.ask, at: ltDepth.at } : null,
-                        },
-                      },
-                    },
-                  ).catch(() => undefined);
-                }
-              });
-            }
-          }
+          if (!busy.has('double-maker') && doubleMakerDueKeys().length > 0) background('double-maker', () => advanceDoubleMakers(() => context.stopped()));
           queueActiveArbSnapshots(time);
           if (hasRunnableWarm() && !busy.has('warm')) background('warm', () => warmBackground(() => context.stopped()));
           if (mono >= nextLive) { nextLive = mono + LIVE_TICK_MS; try { sampleLive(); } catch (error) { log(`varlighter: 行情流配对采样失败：${message(error)}`); } }
@@ -8308,10 +8325,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
     },
     /**
-     * 实盘、剥头皮与下单测速告警。执行服务每轮只转发前若干条：保证金守卫排最前，其余三个来源各自最新在前、
+     * 实盘、剥头皮、下单测速与双边挂单告警。执行服务每轮只转发前若干条：保证金守卫与双边挂单排最前，其余三个来源各自最新在前、
      * 按「测速 → 实盘 → 剥头皮」逐条轮转，任一来源写满 20 条也挤不掉另两个来源最新的告警。
      */
-    liveAlerts: () => mergeLiveAlerts(marginGuardian.alerts(arbConfig), [orderBencher?.alerts() ?? [], liveTrader?.alerts() ?? [], scalpTrader?.alerts() ?? []]),
+    liveAlerts: () => mergeLiveAlerts([...marginGuardian.alerts(arbConfig), ...doubleMakerLiveAlerts()], [orderBencher?.alerts() ?? [], liveTrader?.alerts() ?? [], scalpTrader?.alerts() ?? []]),
     accounts: () => accountSource(),
     live: () => liveTrader,
     scalp: () => scalpTrader,

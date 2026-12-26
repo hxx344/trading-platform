@@ -20,6 +20,7 @@
 | 日报和期权 AI 停服清理，独立 MEV Worker 安装失败回滚 | [docs/daily-report.md](daily-report.md)、[docs/mev.md](mev.md) |
 | CrossEx KORU 普通 Maker 满成已配平后的挂单回报冲突自动核对与续批 | [docs/crossex.md](crossex.md#koru-已满成挂单冲突自动复核2026-12-24r3) |
 | CrossEx KORU 只减平仓单腿遭合约规则拒绝后的复查间隔与限制提示 | [docs/crossex.md](crossex.md#koru-平仓单腿规则拒绝后快速复查2026-12-24r3) |
+| DEX 双边被动挂单临发重验盘口、查无委托按签名期限与账户证据归档 | [docs/dexspread.md](dexspread.md#97-双边被动挂单临发重验盘口与查无委托归档2026-12-27r3回滚版本-v03912) |
 | CrossEx 一键平衡发送前重验盘口、规则、标记价与开仓容量 | [docs/crossex.md](crossex.md#一键平衡发送前重验2026-12-27r3回滚版本-v03910) |
 | CrossEx 持仓区各腿保险基金池容量、Gate 同池推断与同池压力（只读） | [docs/crossex.md](crossex.md#adl-池子容量展示2026-12-23r2) |
 | CrossEx 双腿一档开平价差、中间价差与小时收盘走势 | [docs/crossex.md](crossex.md#双腿价差走势2026-12-23r2)、[docs/monitor.md](monitor.md#m-5c-小时收盘缓存与缺口回补) |

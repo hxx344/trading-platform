@@ -31,6 +31,7 @@ import {
   createShardedLighterTrader,
   LIGHTER_RATE_WINDOW_MS,
   LIGHTER_STANDARD_TX_PER_MIN,
+  LIGHTER_POST_ONLY_EXPIRY_MS,
   ORDER_EXPIRY_MS,
   type LighterOrderSigner,
   type VenueOrder,
@@ -933,6 +934,7 @@ test('策略 4B (2) R3 失败路径：撤单查无待核保护（禁盲发 IOC�
     readFreshAccountAfterQuery: async (_leg, _ord: DoubleMakerOrderIntent) => ({
       fetchedAt: clock + freshAccountFetchedAtOffset,
       hasOpenOrderForClientId: false,
+      hasFillForClientId: false,
       positionSize: 0,
     }),
     now: () => clock,
@@ -967,10 +969,13 @@ test('策略 4B (2) R3 失败路径：撤单查无待核保护（禁盲发 IOC�
   assert.equal(pending1.phase, 'pending_reconcile', '撤单后查无此单必须挂起进入 pending_reconcile 待核，不得盲目当成已撤');
   assert.equal(ltIocSent, 0, '待核期间严禁盲发 IOC 兜底单防双倍对冲');
 
-  // 2) L039 + L091：即使推进超过 Lighter 11 分钟有效期并累计 >=3 次查无，若账户快照时间早于查单时刻（offset < 0），仍禁止解除未知态！
+  // 2) L039 + L091：过 11 分钟仍在 24 小时签名期限内，先提醒人工；期限过后累计 >=3 次查无，若账户快照时间早于查单时刻（offset < 0），仍禁止解除未知态！
   clock += 2_000;
   await engine.stepPair(PAIR, ctx());
   clock += ORDER_EXPIRY_MS.lighter + 5_000;
+  assert.equal((await engine.stepPair(PAIR, ctx())).phase, 'attention');
+  engine.acknowledgeAttention(PAIR.pairKey);
+  clock += LIGHTER_POST_ONLY_EXPIRY_MS;
   const stillPendingStaleAccount = await engine.stepPair(PAIR, ctx());
   assert.equal(stillPendingStaleAccount.phase, 'pending_reconcile', 'L091：早于最后一次查单的旧账户快照不得用于解除未知单');
   assert.equal(ltIocSent, 0);
@@ -979,7 +984,7 @@ test('策略 4B (2) R3 失败路径：撤单查无待核保护（禁盲发 IOC�
   //    同时验证 L084：IOC 连续 3 次本地 notSent 达到 maxReduceLocalRejects 上限后立即转 attention 人工核对，不无限死循环！
   freshAccountFetchedAtOffset = +10;
   forceIocNotSent = true;
-  clock += 2_000;
+  clock += 11_000;
   await engine.stepPair(PAIR, ctx()); // 归档过期查无单
   clock += 500;
   await engine.stepPair(PAIR, ctx()); // notSent #1
@@ -1393,6 +1398,65 @@ test('R3 Track-A [P0-1] & [P0-2] & [P1-2]：五执行器 clientId 号段严格�
     ),
     /逐仓|3/,
   );
+  // 已有开仓挂单时，开仓门禁拒绝不能连撤单也停掉
+  const strandedKey = 'xyz:NVDA|lighter:NVDA';
+  const strandedOrder = (leg: 'hl' | 'lighter', clientId: number): DoubleMakerOrderIntent => ({
+    clientId, pairKey: strandedKey, leg, venue: leg === 'hl' ? 'xyz' : 'lighter', symbol: 'NVDA', side: leg === 'hl' ? 'sell' : 'buy',
+    qty: 1, limit: 140, reduceOnly: false, purpose: 'dual_open', status: 'resting', filledQty: 0, avgPrice: null, oid: clientId,
+    createdAt: sundayClosedTs, sentAt: sundayClosedTs, lastQueryAt: null, absentChecks: 0, note: '',
+  });
+  const strandedDir = mkdtempSync(path.join(tmpdir(), 'tp-dm-stranded-'));
+  const strandedStore = openVarLighterStore(path.join(strandedDir, 'vl.sqlite'));
+  strandedStore.setState('doubleMakerConfig', { enabled: false, clipNotionalUsd: 4_000 }, sundayClosedTs);
+  strandedStore.setState('doubleMakerState', {
+    nextClientId: 0xc000_0000_0010,
+    pairs: {
+      [strandedKey]: {
+        pairKey: strandedKey, symbol: 'NVDA', phase: 'quoting_dual', unhedgedSinceAt: null, lastSkewBps: 0, iocAttempts: 0, reduceLocalRejects: 0,
+        attentionReason: null, lastRiskBlock: null, completedCycles: 0, settledHlBase: 0, settledLtBase: 0,
+        orders: [strandedOrder('hl', 0xc000_0000_0001), strandedOrder('lighter', 0xc000_0000_0002)],
+      },
+    },
+  } satisfies DoubleMakerPersistedState, sundayClosedTs);
+  const strandedKeys = createLiveKeysStore(strandedDir);
+  strandedKeys.set('lighter', { accountIndex: 101, apiKeyIndex: 4, privateKey: FAKE_LT_PRIV });
+  strandedKeys.set('entropy', { address: FAKE_HL_ADDR, privateKey: `0x${FAKE_HL_PRIV}` });
+  const canceled = new Set<number>();
+  let strandedSent = 0;
+  let strandedClock = sundayClosedTs;
+  const strandedEngine = createVarLighterEngine({
+    store: strandedStore, liveKeys: strandedKeys, now: () => strandedClock, monoNow: () => strandedClock, log: () => {},
+    quoter: { quote: async () => ({ bid: 1, ask: 1, t: strandedClock }) } as never,
+    traders: () => ({
+      async placeAlo() { strandedSent++; return { kind: 'resting', oid: 1, note: '' }; },
+      async place() { strandedSent++; return { kind: 'done', filledQty: 0, avgPrice: null, note: '' }; },
+      async cancelByCloid(o: VenueOrder) { canceled.add(o.clientId); return { kind: 'canceled', note: '' }; },
+      async queryOrderStatus(o: VenueOrder) {
+        const done = canceled.has(o.clientId);
+        return { kind: 'order', status: done ? 'canceled' : 'open', working: !done, terminalCanceled: done, filledQty: 0, origQty: o.qty, oid: o.clientId, placeChainAt: null, statusChainAt: null, note: '' };
+      },
+      async resolve() { return { kind: 'absent', reason: '' }; },
+    }) as VenueTrader,
+    fetchImpl: async () => Response.json({ listings: [] }),
+  });
+  t.after(() => {
+    strandedEngine.close();
+    try { strandedStore.close(); } catch { /* 引擎已关库 */ }
+    rmSync(strandedDir, { recursive: true, force: true });
+  });
+  const stuckKeys = () => strandedEngine.liveAlerts().filter(alert => alert.key.startsWith('dm:stuck:')).length;
+  await strandedEngine.doubleMaker.advance();
+  assert.equal(stuckKeys(), 0);
+  strandedClock += 61_000;
+  await strandedEngine.doubleMaker.advance();
+  assert.equal(stuckKeys(), 1, '停用后仍推进在途配对，推进不了要告警');
+  const stranded = await strandedEngine.doubleMaker.stepPair(
+    { pairKey: strandedKey, symbol: 'NVDA', hlVenue: 'xyz', lighterVenue: 'lighter', hlMarket: isoMarket, lighterMarket: { ...LT_MARKET, symbol: 'NVDA' } },
+    { equityUsd: 1_000, quotes: { [strandedKey]: { hl: { bid: 140.5, ask: 140.6, at: strandedClock }, lighter: { bid: 139.9, ask: 140.0, at: strandedClock } } } },
+  );
+  assert.deepEqual([canceled.size, strandedSent], [2, 0], '休市杠杆门禁拦截开仓时照常撤掉在簿开仓单');
+  assert.ok(stranded.orders.every(o => o.status === 'canceled'));
+
   // 同一休市时刻 closeOnly: true 必须豁免休市杠杆拦截（L084）
   const closeIsoRes = await vlEngine.doubleMaker.stepPair(
     {

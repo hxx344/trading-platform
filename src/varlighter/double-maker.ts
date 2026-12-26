@@ -4,8 +4,11 @@
 // - 未配平敞口持续超过 maxUnhedgedSec（默认 15s）或逆向偏离触及 stopLossBps 时，先撤对侧在簿挂单并按原号确认终态（L212 防重复对冲），再降级派发有界保护限价 IOC 兜底配平；
 // - 发单前先同步落盘意图与进度（L095/L212），撤单查无或发单异常保持 pending_reconcile 原号复查，过期判定要求最后一次查单后现读新鲜账户核验无痕（L039/L091）；
 // - 强制执行两道反马丁硬帽：① 单币（实仓 + 挂单）占账户净值 <= 2%..5%（默认 3%）；② 全户（|Live Gross Position USD| + ∑ Resting Open Orders Notional USD）/ Equity <= 1.25x（仅放行 reduceOnly 平仓/减险配平单，L084）。
+import { createHash } from 'node:crypto';
+
 import { IDENTITY_MAX_GAP_BPS, pairUnitProblem, type MarketSpec } from './model.ts';
 import {
+  LIGHTER_POST_ONLY_EXPIRY_MS,
   ORDER_EXPIRY_MS,
   scrub,
   type AloPlaceOutcome,
@@ -414,6 +417,12 @@ export interface DoubleMakerOrderIntent {
   sentAt: number;
   lastQueryAt: number | null;
   absentChecks: number;
+  /** 按实际单种与签名期限算出的最晚可能生效时刻，过后才允许查无归档。旧记录没有时按单种推算。 */
+  liveUntil?: number;
+  /** 已因长时间查无提醒过人工，确认后不再重复提醒。 */
+  absentEscalated?: boolean;
+  /** 最近一次读取账户证据的时刻，用于限频。 */
+  evidenceAt?: number;
   note: string;
 }
 
@@ -461,8 +470,13 @@ export interface DoubleMakerFreshAccountEvidence {
   /** 账户快照实际发起并完成读取的时刻（须 >= 最后一次查单完成时刻，L091）。 */
   fetchedAt: number;
   hasOpenOrderForClientId: boolean;
-  /** 该标的当前账户实仓带符号数量（正多负空）。 */
+  /** 成交记录里是否有这笔委托。 */
+  hasFillForClientId: boolean;
+  /** 本单成交按成交编号去重后的合计；只有成交窗口读全时才给。 */
+  ownFill?: { qty: number; avgPrice: number };
+  /** 该标的当前实仓带符号数量（正多负空）。给出 accountIndex 时只含该 Lighter 子账户。 */
   positionSize: number;
+  accountIndex?: number;
 }
 
 export interface DoubleMakerPairSpec {
@@ -496,6 +510,8 @@ export interface DoubleMakerStepContext {
   externalLivePositions?: readonly RiskExposureItem[];
   /** 账户当前外部在簿挂单（引擎自身活跃挂单会自动去重并计入总潜在杠杆，绝不漏算在途单）。 */
   externalRestingOrders?: readonly RiskExposureItem[];
+  /** 停止新开仓：撤掉在簿开仓单，只继续核对与减险。 */
+  haltOpens?: boolean;
 }
 
 export interface DoubleMakerEngineOptions {
@@ -582,8 +598,52 @@ function inferPairVenues(pairKey: string): { hlVenue?: 'entropy' | 'xyz'; lighte
   };
 }
 
+/** 首次落盘到实际发送之间的余量；收到真实发送时刻后按它重算。 */
+const SEND_DELAY_MARGIN_MS = 60_000;
+/** 证据要读三个账户接口，人工待核期间也持续核对，限频避免占满场所额度。 */
+const EVIDENCE_INTERVAL_MS = 10_000;
+const UNRESOLVED_ALERT_MS = 60_000;
+/** 不短于 maxUnhedgedSec 的上限，正常等待配平不告警。 */
+const UNHEDGED_ALERT_MS = 5 * 60_000;
+
+/** v0.391.x 及以前按一整步容差、未核在簿挂单就归档的委托备注。 */
+const LEGACY_ABSENT_ARCHIVE_NOTE = '已过订单有效期且多次查无，经查单后新鲜账户核验无痕归档';
+
+function orderLifetimeMs(ord: Pick<DoubleMakerOrderIntent, 'venue' | 'purpose'>, postOnlyExpiryMs?: number): number {
+  const base = ORDER_EXPIRY_MS[ord.venue];
+  if (ord.purpose === 'ioc_fallback' || ord.venue === 'entropy' || ord.venue === 'xyz') return base;
+  // 签名时刻可能晚于落盘时刻，再留出交易排队打包的时间。
+  return (postOnlyExpiryMs ?? LIGHTER_POST_ONLY_EXPIRY_MS) + base;
+}
+
 function isOrderActiveOrPending(status: DoubleMakerOrderIntent['status']): boolean {
   return status === 'sending' || status === 'resting' || status === 'canceling' || status === 'unknown';
+}
+
+/** 需要人工处理的双边挂单告警，按落盘状态推导；同一委托、同一原因的 key 不变，由执行服务去重。 */
+export function doubleMakerAlerts(state: DoubleMakerPersistedState | null, at: number): { key: string; text: string }[] {
+  const out: { key: string; text: string }[] = [];
+  for (const [pairKey, st] of Object.entries(state?.pairs ?? {})) {
+    const lastId = st.orders.reduce((max, ord) => Math.max(max, ord.clientId), 0);
+    if (st.phase === 'attention') {
+      const reason = st.attentionReason ?? '原因未记录';
+      const digest = createHash('sha256').update(reason).digest('hex').slice(0, 10);
+      out.push({ key: `dm:attention:${lastId}:${digest}:${pairKey}`, text: `【双边挂单待人工】${pairKey}：${reason}` });
+    }
+    if (st.phase !== 'attention' && st.unhedgedSinceAt !== null && at - st.unhedgedSinceAt >= UNHEDGED_ALERT_MS) {
+      out.push({ key: `dm:unhedged:${st.unhedgedSinceAt}:${pairKey}`, text: `【双边挂单单边敞口】${pairKey}：已成交部分超过 5 分钟仍未配平，请核对双腿持仓` });
+    }
+    for (const ord of st.orders) {
+      if (ord.status !== 'unknown' && ord.status !== 'sending') continue;
+      if (st.orders.some(other => other !== ord && other.filledQty > 0)) {
+        out.push({ key: `dm:exposed:${ord.clientId}:${pairKey}`, text: `【双边挂单可能单边】${pairKey}：委托 #${ord.clientId} 未核清，同轮已有成交，核清前不会自动补对冲，请到交易所核对` });
+      }
+      if (at - ord.sentAt >= UNRESOLVED_ALERT_MS) {
+        out.push({ key: `dm:unresolved:${ord.clientId}:${pairKey}`, text: `【双边挂单待核】${pairKey}：委托 #${ord.clientId} 超过 1 分钟仍未核清，该配对暂停开仓。${ord.note}` });
+      }
+    }
+  }
+  return out;
 }
 
 function cloneState(state: DoubleMakerPersistedState): DoubleMakerPersistedState {
@@ -643,6 +703,11 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     let hasUnknown = false;
     for (const ord of pair.orders) {
       if (ord.status === 'sending') ord.status = 'unknown';
+      if (ord.status === 'canceled' && ord.note === LEGACY_ABSENT_ARCHIVE_NOTE) {
+        ord.status = 'unknown';
+        ord.absentChecks = 0;
+        ord.note = '旧版本查无归档的委托，重新核对';
+      }
       if (ord.status === 'unknown') hasUnknown = true;
     }
     if (hasUnknown && pair.phase !== 'attention') pair.phase = 'pending_reconcile';
@@ -840,7 +905,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       : (pair.lighterVenue ?? inferred.lighterVenue ?? 'lighter');
   }
 
-  function toVenueOrder(pair: DoubleMakerPairSpec, intent: DoubleMakerOrderIntent, verifyIdentity = true): VenueOrder {
+  function toVenueOrder(pair: DoubleMakerPairSpec, intent: DoubleMakerOrderIntent, verifyIdentity = true, beforeSend?: () => void): VenueOrder {
     return {
       market: marketOf(pair, intent.leg),
       side: intent.side,
@@ -849,6 +914,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       reduceOnly: intent.reduceOnly,
       clientId: intent.clientId,
       verifyIdentity,
+      ...(beforeSend ? { beforeSend } : {}),
       ...(intent.accountIndex !== undefined ? { accountIndex: intent.accountIndex } : {}),
     };
   }
@@ -1146,25 +1212,50 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       ord.status = 'unknown';
       ord.absentChecks++;
       ord.note = `查无待核（第 ${ord.absentChecks} 次）：${scrub(res.reason)}`;
-      const expiryMs = ORDER_EXPIRY_MS[ord.venue];
-      if (afterQueryAt - ord.sentAt >= expiryMs && ord.absentChecks >= 3 && options.readFreshAccountAfterQuery) {
-        const evidence = await options.readFreshAccountAfterQuery(ord.leg, ord, defaultSignalFor);
-        // L091：最终判定所用现场必须在最后一次查单（afterQueryAt）之后读取！
-        if (evidence && evidence.fetchedAt >= afterQueryAt && !evidence.hasOpenOrderForClientId) {
-          const expectedPos = expectedLegPositionSize(pair, st, ord.leg);
-          const stepTol = sizeStepOf(marketOf(pair, ord.leg));
-          if (Math.abs(evidence.positionSize - expectedPos) <= stepTol + 1e-9) {
-            ord.status = 'canceled';
-            ord.note = '已过订单有效期且多次查无，经查单后新鲜账户核验无痕归档';
-          } else {
-            st.phase = 'attention';
-            st.attentionReason = `过期未知单 #${ord.clientId} 查无，但账户实仓（${evidence.positionSize}）与已知成交（${expectedPos}）不符`;
-          }
+      if (ord.absentChecks < 3 || !options.readFreshAccountAfterQuery) continue;
+      const liveUntil = ord.liveUntil ?? ord.sentAt + orderLifetimeMs(ord, traderOf(ord.leg).postOnlyExpiryMs);
+      if (afterQueryAt < liveUntil) {
+        if (!ord.absentEscalated && afterQueryAt - ord.sentAt >= ORDER_EXPIRY_MS[ord.venue]) {
+          ord.absentEscalated = true;
+          st.phase = 'attention';
+          st.attentionReason = `委托 #${ord.clientId} 持续查无，但签名期限未过，仍可能在簿或成交，请到交易所核对`;
         }
+        continue;
+      }
+      if (ord.evidenceAt !== undefined && afterQueryAt - ord.evidenceAt < EVIDENCE_INTERVAL_MS) continue;
+      ord.evidenceAt = afterQueryAt;
+      let evidence: DoubleMakerFreshAccountEvidence | null = null;
+      try { evidence = await options.readFreshAccountAfterQuery(ord.leg, ord, defaultSignalFor); }
+      catch (error) { ord.note = `查无待核，账户证据读取失败：${scrub(error instanceof Error ? error.message : String(error))}`; }
+      // L091：最终判定所用现场必须在最后一次查单（afterQueryAt）之后读取！
+      if (!evidence || evidence.fetchedAt < afterQueryAt) continue;
+      const expectedPos = evidence.accountIndex === undefined
+        ? expectedLegPositionSize(pair, st, ord.leg)
+        : lighterShardPositionsOf(pair, st).get(evidence.accountIndex) ?? 0;
+      const halfStep = 0.5 * sizeStepOf(marketOf(pair, ord.leg));
+      const fill = evidence.ownFill;
+      const credit = fill && !evidence.hasOpenOrderForClientId ? (ord.side === 'buy' ? 1 : -1) * (fill.qty - ord.filledQty) : null;
+      if (
+        fill && credit !== null && fill.qty >= ord.filledQty - 1e-9 && fill.qty <= ord.qty + 1e-9
+        && Math.abs(evidence.positionSize - expectedPos - credit) < halfStep
+      ) {
+        ord.filledQty = fill.qty;
+        ord.avgPrice = fill.avgPrice;
+        ord.status = fill.qty >= ord.qty - 1e-9 ? 'filled' : 'canceled';
+        ord.note = '原号查无，按本单成交记录入账，实仓已核对';
+        st.lastSettleAt = afterQueryAt;
+      } else if (evidence.hasOpenOrderForClientId || evidence.hasFillForClientId) {
+        st.phase = 'attention';
+        st.attentionReason = `委托 #${ord.clientId} 原号查无，但账户里仍有它的${evidence.hasOpenOrderForClientId ? '挂单' : '成交'}，请人工核对`;
+      } else if (Math.abs(evidence.positionSize - expectedPos) < halfStep) {
+        ord.status = 'canceled';
+        ord.note = '已过签名期限且多次查无，挂单、成交与实仓均已核对，按未成交归档';
+      } else {
+        st.phase = 'attention';
+        st.attentionReason = `过期未知单 #${ord.clientId} 查无，但账户实仓（${evidence.positionSize}）与已知成交（${expectedPos}）不符`;
       }
     }
   }
-
   function expectedLegPositionSize(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, leg: DoubleMakerLegId): number {
     if (pair.closeOnly) ensureCloseAnchorsLatched(pair, st);
     const baseAnchor = st.closeAnchored
@@ -1241,6 +1332,21 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     return 'pending';
   }
 
+  /** 双边开仓只有两条腿都确认在簿时才保留；缺腿、对侧未核清、待人工或停止开仓时撤掉在簿的腿。 */
+  async function cancelUnpairedOpenQuotes(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState, haltOpens = false): Promise<void> {
+    const active = st.orders.filter(o => isOrderActiveOrPending(o.status));
+    const attention = st.phase === 'attention';
+    if (!attention && !haltOpens && active.length > 1 && active.every(o => o.status === 'resting')) return;
+    for (const ord of active) {
+      if (ord.purpose !== 'dual_open' || (ord.status !== 'resting' && ord.status !== 'canceling')) continue;
+      await cancelAndVerifyRestingOrder(pair, st, ord);
+    }
+    if (attention) {
+      st.phase = 'attention';
+      flush();
+    }
+  }
+
   function lighterShardPositionsOf(pair: DoubleMakerPairSpec, st: DoubleMakerPairRuntimeState): Map<number, number> {
     if (pair.closeOnly) ensureCloseAnchorsLatched(pair, st);
     return shardPositionsOfState(st);
@@ -1298,6 +1404,8 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       reduceOnly: boolean;
       purpose: DoubleMakerOrderIntent['purpose'];
       accountIndex?: number;
+      /** 增仓单的盘口截止时刻，实际发送前再核一次；减险与平仓单不传。 */
+      quoteDeadline?: number;
     },
   ): Promise<DoubleMakerOrderIntent | null> {
     const trader = traderOf(params.leg);
@@ -1340,6 +1448,8 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       note: '准备发被动挂单',
       ...(resolvedAccountIndex !== undefined ? { accountIndex: resolvedAccountIndex } : {}),
     };
+    const lifetimeMs = orderLifetimeMs(intent, trader.postOnlyExpiryMs);
+    intent.liveUntil = createdAt + lifetimeMs + SEND_DELAY_MARGIN_MS;
     // L095 / L212：发单前同步落盘意图与进度；落盘失败抛错即中止发单并回滚内存意图。
     try {
       persistIntentOrRollback(st, intent);
@@ -1348,12 +1458,19 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       throw error;
     }
 
-    const outcome: AloPlaceOutcome = await trader.placeAlo(toVenueOrder(pair, intent, true), defaultSignalFor);
+    const { quoteDeadline } = params;
+    const beforeSend = quoteDeadline === undefined ? undefined : () => {
+      if (now() > quoteDeadline) throw new Error('盘口已过有效期');
+    };
+    const outcome: AloPlaceOutcome = await trader.placeAlo(toVenueOrder(pair, intent, true, beforeSend), defaultSignalFor);
     if (params.leg === 'lighter' && options.lighterTrader.boundAccountOf) {
       const bound = options.lighterTrader.boundAccountOf(clientId);
       if (bound !== null) intent.accountIndex = bound;
     }
-    if (outcome.sendAt !== undefined) intent.sentAt = outcome.sendAt;
+    if (outcome.sendAt !== undefined) {
+      intent.sentAt = outcome.sendAt;
+      intent.liveUntil = outcome.sendAt + lifetimeMs;
+    }
 
     if (outcome.kind === 'resting') {
       intent.status = 'resting';
@@ -1433,6 +1550,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       note: '超时/止损降级有界 IOC 配平',
       ...(resolvedAccountIndex !== undefined ? { accountIndex: resolvedAccountIndex } : {}),
     };
+    intent.liveUntil = createdAt + orderLifetimeMs(intent) + SEND_DELAY_MARGIN_MS;
     const prevPhase = st.phase;
     st.phase = 'ioc_hedging';
     try {
@@ -1507,18 +1625,20 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     if (preQuotes?.lighter && preQuotes.lighter.bid > 0 && preQuotes.lighter.ask >= preQuotes.lighter.bid) {
       st.lastLtMidPx = 0.5 * (preQuotes.lighter.bid + preQuotes.lighter.ask);
     }
-    if (st.phase === 'attention') return cloneState(runtime).pairs[pair.pairKey]!;
+    if (st.phase === 'attention' && !st.orders.some(o => isOrderActiveOrPending(o.status))) return cloneState(runtime).pairs[pair.pairKey]!;
 
     // 1. 先核对全部在途/在簿/未知委托。
     await reconcileActiveOrders(pair, st);
-    if ((st.phase as DoubleMakerPhase) === 'attention') {
+    if (st.phase === 'attention') {
       flush();
+      await cancelUnpairedOpenQuotes(pair, st);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
     const hasUnknown = st.orders.some(o => o.status === 'unknown' || o.status === 'sending');
     if (hasUnknown) {
       st.phase = 'pending_reconcile';
       flush();
+      await cancelUnpairedOpenQuotes(pair, st);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
 
@@ -1745,6 +1865,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     if (st.orders.some(o => isOrderActiveOrPending(o.status))) {
       st.phase = 'quoting_dual';
       flush();
+      await cancelUnpairedOpenQuotes(pair, st, ctx.haltOpens);
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
     if (st.orders.length > 0) {
@@ -1760,6 +1881,11 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     }
 
     const isCloseOnly = Boolean(pair.closeOnly);
+    if (ctx.haltOpens && !isCloseOnly) {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
     // 开仓要求双侧盘口严格在有效期内；closeOnly 平仓减险按 L084 豁免报价新鲜度拦截。
     if (!isCloseOnly && (currentNow - hlQuote.at > cfg.maxQuoteAgeMs || currentNow - ltQuote.at > cfg.maxQuoteAgeMs)) {
       st.phase = 'idle';
@@ -1865,6 +1991,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     st.lastRiskBlock = null;
 
     const purpose: DoubleMakerOrderIntent['purpose'] = isCloseOnly ? 'dual_close' : 'dual_open';
+    const quoteDeadline = isCloseOnly ? undefined : Math.min(hlQuote.at, ltQuote.at) + cfg.maxQuoteAgeMs;
     st.phase = 'quoting_dual';
     const hlPlaced = await placePassiveLegOrder(pair, st, {
       leg: 'hl',
@@ -1873,6 +2000,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       limit: hlPassivePx,
       reduceOnly: isCloseOnly,
       purpose,
+      quoteDeadline,
     });
     // 若首腿挂单后进入 unknown 待核或 attention，立即暂停发第二腿避免双边状态失步。
     if (!hlPlaced || (st.phase as DoubleMakerPhase) === 'pending_reconcile' || (st.phase as DoubleMakerPhase) === 'attention') {
@@ -1891,9 +2019,11 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       limit: ltPassivePx,
       reduceOnly: isCloseOnly,
       purpose,
+      quoteDeadline,
       ...(closeLighterAccountIndex !== undefined ? { accountIndex: closeLighterAccountIndex } : {}),
     });
 
+    await cancelUnpairedOpenQuotes(pair, st);
     const postDualInv = computeConfirmedNetInventory(pair, st);
     if (postDualInv.netUnhedgedBase !== 0 && (st.phase as DoubleMakerPhase) === 'quoting_dual') {
       st.unhedgedSinceAt ??= currentNow;

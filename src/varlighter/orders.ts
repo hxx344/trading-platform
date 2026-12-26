@@ -97,6 +97,8 @@ export interface VenueTrader {
   placeBatch?(orders: readonly BatchVenueOrder[], signalFor: () => AbortSignal, beforeSend?: () => void, onDispatched?: () => void): Promise<OrderOutcome[]>;
   /** 可选远价 Post-Only（ALO）挂单（供 Entropy 下单测速使用）。 */
   placeAlo?(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
+  /** 被动挂单签名里写入的有效期；没有签名期限的场所不提供。 */
+  readonly postOnlyExpiryMs?: number;
   /** 可选按自编号撤单（cancelByCloid，供 Entropy 下单测速使用）。 */
   cancelByCloid?(order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend'>, signalFor: () => AbortSignal): Promise<CancelOutcome>;
   /** 可选详细查单：返回订单当前状态、成交量及链上挂单/终态时间戳。 */
@@ -947,6 +949,7 @@ export function createLighterTrader({
   const rest = LIGHTER_ENDPOINTS[venue].rest;
   const mono = () => (monoNow ? monoNow() : (now !== Date.now ? now() : performance.now()));
   const boundAccounts = new Map<number, number>();
+  const signedPostOnlyExpiryMs = Math.max(60_000, Math.floor(postOnlyExpiryMs));
 
   interface ShardRuntime {
     readonly slot: number;
@@ -1457,7 +1460,6 @@ export function createLighterTrader({
     }
     const { shard, releaseToken, newlyBound } = acquired;
     let liveWaiter: ReturnType<LighterPrivateStream['prepareLiveWait']> | null = null;
-    const expiryMs = Math.max(60_000, Math.floor(postOnlyExpiryMs));
     const submitted = await submitSignedTxOnShard(
       shard,
       t0,
@@ -1471,7 +1473,7 @@ export function createLighterTrader({
         timeInForce: 2,
         reduceOnly: order.reduceOnly,
         triggerPrice: 0,
-        orderExpiry: now() + expiryMs,
+        orderExpiry: now() + signedPostOnlyExpiryMs,
         nonce: used,
       }),
       signalFor,
@@ -1909,6 +1911,7 @@ export function createLighterTrader({
       }
     },
     placeAlo: placePostOnly,
+    postOnlyExpiryMs: signedPostOnlyExpiryMs,
     placePostOnly,
     cancelByCloid,
     queryOrderStatus,

@@ -705,6 +705,18 @@ export interface FundingArbVenueMatrixRow {
   fundingAt: number;
   bidAskAt: number | null;
   scaled: boolean;
+  /** 费率仍可核对，但盘口或市场状态不支持实时选腿。 */
+  pauseReason?: string;
+  validUntil?: number;
+}
+
+/** 仅供详情矩阵定位，不含可复用的行情数据。 */
+export interface FundingArbPausedVenue {
+  venue: FundingArbVenueId;
+  contractSymbol: string;
+  quoteCurrency: string;
+  position: number;
+  reason: string;
 }
 
 export interface FundingArbDetailView {
@@ -721,6 +733,7 @@ export interface FundingArbDetailView {
   varTier: FundingArbVarTier;
   paybackBasis: FundingArbPaybackBasis;
   legs: FundingArbVenueMatrixRow[];
+  pausedVenues?: FundingArbPausedVenue[];
   selectedPair: FundingArbOpportunityRow | null;
   betterLeg: FundingArbBetterLegRecommendation | null;
   history: {

@@ -300,6 +300,8 @@ export function createPerpetualFeed({
     const context = structuredClone(spec.context ?? {});
     const pollHost = new URL(spec.url).host;
     let pollCursor = 0;
+    // Only acknowledged snapshot polls use this state. It belongs to this socket generation.
+    let awaitingSnapshot = false;
     const polledAt = new Map<string, number>();
     if (spec.poll && !pollBudgets.has(pollHost)) pollBudgets.set(pollHost, { startedAt: clock(), sent: 0, nextAt: 0, blockedUntil: 0, failures: 0 });
     const clear = () => { for (const timer of connection.timers) { clearTimeout(timer); clearInterval(timer); timers.delete(timer); } connections.delete(connection); polledAt.clear(); };
@@ -363,6 +365,7 @@ export function createPerpetualFeed({
       if (running) later(() => connect(exchange, spec, attempt + 1), Math.min(60_000, retryMs * 2 ** Math.min(attempt, 4)) + Math.floor(Math.random() * retryMs / 4));
     };
     const acceptUpdates = (updates: PerpetualUpdate[], now: number, transport: 'ws' | 'rest' = 'ws') => {
+      let accepted = false;
       for (const update of updates) {
         if (update.exchange !== exchange) continue;
         if (Number.isFinite(update.sourceTime)) {
@@ -403,11 +406,13 @@ export function createPerpetualFeed({
           }
           pendingQuotes.set(key, withMarketMetadata(next, market, now));
           pendingCatalogRevs.set(key, state.catalogRev);
+          accepted = true;
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0; venuesDirty = true;
           if (observationIntervalMs <= 0) observe();
         }
       }
+      return accepted;
     };
     const requestSnapshot = async () => {
       const controller = new AbortController(); connection.snapshotController = controller;
@@ -460,6 +465,7 @@ export function createPerpetualFeed({
           const message = messages[picked]!;
           const symbol = message.request?.payload?.coin;
           try {
+            if (plan.afterSnapshot && remaining === 0) awaitingSnapshot = true;
             send(connection, message); budget.sent++;
             if (symbol && plan.staleBookAfterMs) polledAt.set(symbol, now);
             if (plan.maxPerMinute) budget.nextAt = now + Math.ceil(60_000 / plan.maxPerMinute);
@@ -468,7 +474,7 @@ export function createPerpetualFeed({
         if (remaining > 0) {
           const wait = plan.maxPerMinute ? Math.max(plan.sendIntervalMs ?? 100, budget.nextAt - now) : (plan.sendIntervalMs ?? 100);
           scheduleTask(next, wait);
-        } else {
+        } else if (!plan.afterSnapshot) {
           scheduleTask(poll, Math.max(plan.sendIntervalMs ?? 100, (plan.intervalMs ?? 10_000) - (clock() - started)));
         }
       };
@@ -486,7 +492,8 @@ export function createPerpetualFeed({
         (spec.subscribe ?? []).forEach((message, index) => scheduleTask(() => {
           try { send(connection, message); } catch { fail('WebSocket 订阅失败，正在重连。'); }
         }, index * (spec.sendIntervalMs ?? 100)));
-        if (spec.poll) scheduleTask(poll, ((spec.subscribe?.length ?? 0) + 1) * (spec.sendIntervalMs ?? 100));
+        if (spec.poll?.afterSnapshot) awaitingSnapshot = true;
+        else if (spec.poll) scheduleTask(poll, ((spec.subscribe?.length ?? 0) + 1) * (spec.sendIntervalMs ?? 100));
         if (spec.snapshot) scheduleTask(() => { void requestSnapshot(); }, 500);
         if (spec.heartbeat) {
           const heartbeat = setInterval(() => { try { send(connection, spec.heartbeat); } catch { fail('WebSocket 心跳失败，正在重连。'); } }, spec.heartbeatMs ?? 20_000);
@@ -533,11 +540,24 @@ export function createPerpetualFeed({
           if (spec.poll && post?.channel === 'post' && post.data?.response?.type === 'info') pollBudgets.get(pollHost)!.failures = 0;
           const reply = control(exchange, payload);
           if (reply != null) send(connection, reply);
-          acceptUpdates(parse(exchange, payload, spec.markets ?? [], now, context), now);
+          const accepted = acceptUpdates(parse(exchange, payload, spec.markets ?? [], now, context), now);
+          if (accepted && awaitingSnapshot && spec.poll?.afterSnapshot
+            && (payload as { type?: string } | null)?.type === spec.poll.afterSnapshot) {
+            awaitingSnapshot = false;
+            scheduleTask(poll, spec.poll.intervalMs ?? 10_000);
+          }
         } catch (error) { state.lastProtocolError = reason(error).slice(0, 300); fail('行情消息无效，正在重新订阅。'); }
       });
-      socket.addEventListener('error', () => fail('WebSocket 暂不可用，正在重连。'));
-      socket.addEventListener('close', () => fail('WebSocket 已断开，正在重连。'));
+      socket.addEventListener('error', (event?: unknown) => {
+        const message = (event as { message?: unknown } | undefined)?.message;
+        const status = typeof message === 'string' && /握手失败：HTTP ([1-5]\d{2})\b/.exec(message)?.[1];
+        fail(status ? `WebSocket 握手失败（HTTP ${status}），正在重连。` : 'WebSocket 暂不可用，正在重连。');
+      });
+      socket.addEventListener('close', (event?: unknown) => {
+        const code = (event as { code?: unknown } | undefined)?.code;
+        const suffix = typeof code === 'number' && Number.isInteger(code) && code >= 1000 && code < 5000 ? `（关闭码 ${code}）` : '';
+        fail(`WebSocket 已断开${suffix}，正在重连。`);
+      });
     } catch { fail('无法建立 WebSocket，正在重试。'); }
   }
 

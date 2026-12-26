@@ -47,6 +47,7 @@ import {
   buildFundingArbDetailPath,
   buildFundingArbPlotData,
   buildFundingArbStatePath,
+  detailMatrixRows,
   draftFromOpportunity,
   draftFromWatchlistRecord,
   fmtAge,
@@ -612,10 +613,18 @@ function FundingArbDetailViewPanel({
   }, [assetKey, detailRes.data, detailRes.error]);
 
   const now = useCoarseNow(1000, detailRes.receivedAt);
-  const detail = detailRes.data ?? (lastDetail?.assetKey === assetKey ? lastDetail : null);
-  const pair = detail?.selectedPair ?? null;
-  const activeLong = longVenue ?? pair?.longVenue ?? null;
-  const activeShort = shortVenue ?? pair?.shortVenue ?? null;
+  const detail = isClearableReadError(detailRes.error) ? null
+    : detailRes.data ?? (lastDetail?.assetKey === assetKey ? lastDetail : null);
+  const readFailure = detailRes.status === 'offline' ? '网络离线'
+    : detailRes.error ? '行情读取失败' : detailRes.resuming || !detailRes.data ? '正在核对行情' : undefined;
+  const matrix = useMemo(() => detail ? detailMatrixRows(detail, now, readFailure) : [], [detail, now, readFailure]);
+  const availableVenues = useMemo(() => matrix.filter(item => item.leg).map(item => item.venue), [matrix]);
+  const selected = detail?.selectedPair;
+  const pair = selected && availableVenues.includes(selected.longVenue) && availableVenues.includes(selected.shortVenue) ? selected : null;
+  const activeLong = longVenue ?? selected?.longVenue ?? null;
+  const activeShort = shortVenue ?? selected?.shortVenue ?? null;
+  const canSwap = !!activeLong && !!activeShort && availableVenues.includes(activeLong)
+    && availableVenues.includes(activeShort) && !isSyntheticSpotVenue(activeLong);
 
   const plotData = useMemo(
     () => (detail ? buildFundingArbPlotData(detail.history.points, detail.hours) : null),
@@ -625,18 +634,17 @@ function FundingArbDetailViewPanel({
   const nativeHref = hasNativeSpread ? fundingArbNativeHref(pair) : null;
 
   const swapLegs = useCallback(() => {
-    if (!activeLong || !activeShort || isSyntheticSpotVenue(activeLong)) return;
+    if (!canSwap) return;
     setLongVenue(activeShort);
     setShortVenue(activeLong);
-  }, [activeLong, activeShort]);
+  }, [activeLong, activeShort, canSwap]);
 
   const pickLeg = useCallback((side: 'long' | 'short', venue: FundingArbVenueId) => {
-    const availableVenues = (detail?.legs ?? []).map(l => l.venue);
     const next = resolveDetailLegPick({ side, venue, activeLong, activeShort, availableVenues });
     if (!next) return;
     setLongVenue(next.longVenue);
     setShortVenue(next.shortVenue);
-  }, [activeLong, activeShort, detail]);
+  }, [activeLong, activeShort, availableVenues]);
 
   const handleSaveWatchlist = useCallback(async () => {
     if (!wlDraft || wlSavingRef.current) return;
@@ -695,7 +703,8 @@ function FundingArbDetailViewPanel({
             </a>
             <h1>{detail.symbol} 跨所资金费详情</h1>
             <span className="funding-arb-badge">{detail.category === 'equity' ? '股票 / ETF' : '加密永续'}</span>
-            <span className="funding-arb-badge info">{detail.legs.length} 家在线报价</span>
+            <span className="funding-arb-badge info">{availableVenues.length} 家在线报价</span>
+            {matrix.length > availableVenues.length && <span className="funding-arb-badge">{matrix.length - availableVenues.length} 家暂停</span>}
           </div>
           <p className="funding-arb-subtitle">
             标的键 <span className="mono">{detail.assetKey}</span>
@@ -759,9 +768,10 @@ function FundingArbDetailViewPanel({
               onChange={e => pickLeg('long', e.target.value as FundingArbVenueId)}
             >
               {activeLong === null ? <option value="" disabled>请选择做多场所</option> : null}
-              {detail.legs.map(leg => (
-                <option key={leg.venue} value={leg.venue}>
-                  {leg.venueName} ({fmtAnnPct(leg.annualized)})
+              {activeLong && !matrix.some(item => item.venue === activeLong) && <option disabled value={activeLong}>{venueLabel(activeLong)}（暂无报价）</option>}
+              {matrix.map(({ venue, leg, reason }) => (
+                <option key={venue} value={venue} disabled={!leg}>
+                  {venueLabel(venue)} ({leg ? fmtAnnPct(leg.annualized) : reason})
                 </option>
               ))}
             </select>
@@ -769,7 +779,7 @@ function FundingArbDetailViewPanel({
           <button
             type="button"
             className="funding-arb-mini-btn"
-            disabled={!activeLong || !activeShort || isSyntheticSpotVenue(activeLong)}
+            disabled={!canSwap}
             onClick={swapLegs}
             title="互换做多与做空方向"
           >
@@ -785,9 +795,10 @@ function FundingArbDetailViewPanel({
               onChange={e => pickLeg('short', e.target.value as FundingArbVenueId)}
             >
               {activeShort === null ? <option value="" disabled>请选择做空场所</option> : null}
-              {detail.legs.filter(leg => !isSyntheticSpotVenue(leg.venue)).map(leg => (
-                <option key={leg.venue} value={leg.venue}>
-                  {leg.venueName} ({fmtAnnPct(leg.annualized)})
+              {activeShort && !matrix.some(item => item.venue === activeShort) && <option disabled value={activeShort}>{venueLabel(activeShort)}（暂无报价）</option>}
+              {matrix.filter(item => !isSyntheticSpotVenue(item.venue)).map(({ venue, leg, reason }) => (
+                <option key={venue} value={venue} disabled={!leg}>
+                  {venueLabel(venue)} ({leg ? fmtAnnPct(leg.annualized) : reason})
                 </option>
               ))}
             </select>
@@ -881,9 +892,11 @@ function FundingArbDetailViewPanel({
               </div>
             </div>
 
-            {detail.adlSplitPlan ? <AdlSplitBanner plan={detail.adlSplitPlan} /> : null}
+            {detail.adlSplitPlan && [detail.adlSplitPlan.longVenue, detail.adlSplitPlan.hlLeg.venue, detail.adlSplitPlan.lighterLeg.venue]
+              .every(id => availableVenues.some(venue => venue === id))
+              ? <AdlSplitBanner plan={detail.adlSplitPlan} /> : null}
 
-            {detail.betterLeg ? (
+            {detail.betterLeg && availableVenues.includes(detail.betterLeg.targetLongVenue) && availableVenues.includes(detail.betterLeg.targetShortVenue) ? (
               <div className="funding-arb-better-banner">
                 <span>
                   <strong>同币种更优腿建议：</strong>
@@ -905,7 +918,9 @@ function FundingArbDetailViewPanel({
             ) : null}
           </div>
         ) : (
-          <TableEmpty>当前标的少于 2 家有效报价场所，无法构成跨所组合。</TableEmpty>
+          <TableEmpty>{readFailure || activeLong && !availableVenues.includes(activeLong) || activeShort && !availableVenues.includes(activeShort)
+            ? '所选场所行情暂不可用，已暂停套利测算。行情恢复后将自动更新。'
+            : '当前标的少于 2 家有效报价场所，无法构成跨所组合。'}</TableEmpty>
         )}
       </section>
 
@@ -1027,9 +1042,9 @@ function FundingArbDetailViewPanel({
       <section className="panel" aria-label="12 所横向对比矩阵">
         <div className="panel-heading">
           <h2>全场所横向对比矩阵（点击快速切换做多 / 做空腿）</h2>
-          <span className="muted">按年化资金费率由高到低排列</span>
+          <span className="muted">按年化资金费率从低到高排列{matrix.length > availableVenues.length ? ' · 灰色场所暂停参与套利测算' : ''}</span>
         </div>
-        {detail.legs.length === 0 ? (
+        {matrix.length === 0 ? (
           <TableEmpty>当前没有可用报价。</TableEmpty>
         ) : (
           <div className="table-wrap">
@@ -1049,7 +1064,23 @@ function FundingArbDetailViewPanel({
                 </tr>
               </thead>
               <tbody>
-                {detail.legs.map(leg => {
+                {matrix.map(({ leg, venue, contractSymbol, quoteCurrency, reason }) => {
+                  if (!leg) return (
+                    <tr key={venue} className="funding-arb-matrix-paused" aria-disabled="true">
+                      <td><div className="funding-arb-cell-stack">
+                        <strong>{venueLabel(venue)}</strong>
+                        <span className="funding-arb-cell-sub">{reason}</span>
+                      </div></td>
+                      <td className="mono"><div className="funding-arb-cell-stack">
+                        <span>{contractSymbol}</span><span className="funding-arb-cell-sub">{quoteCurrency}</span>
+                      </div></td>
+                      {Array.from({ length: 7 }, (_, i) => <td key={i} className="num">—</td>)}
+                      <td><div className="funding-arb-row-actions">
+                        <button type="button" className="funding-arb-mini-btn" disabled>{venue === activeLong ? '当前做多' : '设为做多'}</button>
+                        {!isSyntheticSpotVenue(venue) && <button type="button" className="funding-arb-mini-btn" disabled>{venue === activeShort ? '当前做空' : '设为做空'}</button>}
+                      </div></td>
+                    </tr>
+                  );
                   const isLong = leg.venue === activeLong;
                   const isShort = leg.venue === activeShort;
                   const rowCls = isLong ? 'funding-arb-matrix-row-long' : isShort ? 'funding-arb-matrix-row-short' : '';

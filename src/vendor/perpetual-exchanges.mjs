@@ -175,11 +175,11 @@ export function createSubscriptions(exchangeId, inputMarkets) {
   }
   if (exchangeId === 'lighter') {
     // Request unchanged real BBOs with room for a 5s pair-time gap.
-    // Two client messages every 3s use 40/minute, below the 200/minute IP cap.
-    return [connection('wss://mainnet.zklighter.elliot.ai/stream', markets,
+    // Public data only. Do not interrupt a slow initial snapshot with a timed unsubscribe.
+    return [connection('wss://mainnet.zklighter.elliot.ai/stream?readonly=true', markets,
       [{ type: 'subscribe', channel: 'market_stats/all' }],
       { heartbeat: { type: 'ping' }, heartbeatMs: 30_000, sendIntervalMs: 400,
-        poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 400 } })];
+        poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 10, afterSnapshot: 'subscribed/market_stats' } })];
   }
   throw new Error(`Unsupported exchange: ${exchangeId}`);
 }

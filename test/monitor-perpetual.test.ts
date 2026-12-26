@@ -452,6 +452,68 @@ test('配置与导入：perpetual 不带设置；从工作台导入补上 perpet
   assert.match(disabledNotice('perpetual'), /报价只在内存中，不保留/);
 });
 
+test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳不触发退订，真断线撤销费率', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.UTC(2026, 11, 26) });
+  const { sockets, options } = fakeVenues();
+  const feed = createPerpetualFeed({
+    exchanges: [{ id: 'lighter', name: 'Lighter', kind: 'dex' }],
+    discover: async () => [{ id: 'lighter:ETH', exchange: 'lighter', symbol: 'ETH', base: 'ETH', marketId: 0, quoteCurrency: 'USDC' }],
+    WebSocketImpl: options.WebSocketImpl, observationIntervalMs: 0, retryMs: 20,
+  });
+  let error: string | null = null;
+  t.after(feed.subscribe(e => { if (e.type === 'venues') error = e.venues[0]!.error; }));
+  await settle();
+  const tick = (ms: number) => t.mock.timers.tick(ms);
+  tick(0);
+  const socket = sockets[0]!;
+  assert.equal(socket.url, 'wss://mainnet.zklighter.elliot.ai/stream?readonly=true');
+  const sub = { type: 'subscribe', channel: 'market_stats/all' };
+  const frame = () => ({ type: 'subscribed/market_stats', channel: 'market_stats:all', timestamp: Date.now(),
+    market_stats: { 0: { symbol: 'ETH', market_id: 0, best_bid_price: '1510', best_ask_price: '1511', current_funding_rate: '0.001' } } });
+  tick(1200);
+  socket.emit('message', { type: 'pong' });
+  socket.emit('message', { ...frame(), market_stats: {} });
+  tick(4000);
+  assert.deepEqual(socket.sent, [sub]);
+  socket.emit('message', frame());
+  assert.ok(feed.isFundingLive('lighter:ETH'));
+  tick(500);
+  socket.emit('message', frame());
+  tick(2499);
+  assert.deepEqual(socket.sent, [sub]);
+  tick(1);
+  tick(10);
+  assert.deepEqual(socket.sent, [sub, { ...sub, type: 'unsubscribe' }, sub]);
+  tick(6000);
+  assert.equal(socket.sent.length, 3);
+  socket.emit('message', frame());
+  tick(3000);
+  assert.equal(socket.sent.length, 4);
+  const closed = { data: null, code: 1008, reason: 'arbitrary details' };
+  socket.listeners.get('close')![0]!(closed);
+  assert.match(String(error), /关闭码 1008/);
+  assert.doesNotMatch(String(error), /arbitrary/);
+  assert.equal(feed.isFundingLive('lighter:ETH'), false);
+  tick(30);
+  assert.equal(socket.sent.length, 4, '旧连接的重订任务已清理');
+  assert.equal(sockets.length, 2);
+  socket.emit('message', frame());
+  assert.equal(feed.isFundingLive('lighter:ETH'), false);
+  const retry = sockets[1]!;
+  retry.emit('message', frame());
+  assert.ok(feed.isFundingLive('lighter:ETH'));
+  const failed = { data: null, message: 'WebSocket 握手失败：HTTP 400 more' };
+  retry.listeners.get('error')![0]!(failed);
+  assert.match(String(error), /HTTP 400/);
+  assert.doesNotMatch(String(error), /more/);
+  tick(40);
+  const silent = sockets[2]!;
+  tick(40_000);
+  silent.emit('message', { type: 'pong' });
+  tick(10_000);
+  assert.ok(silent.closed, '只有心跳仍须超时重连');
+});
+
 test('照搬的交易所模块：11 家交易所，订阅计划可由合约目录生成', () => {
   assert.equal(EXCHANGES.length, 11);
   assert.ok(EXCHANGES.every(exchange => exchange.kind === 'cex' || exchange.kind === 'dex'));

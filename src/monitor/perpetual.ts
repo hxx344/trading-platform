@@ -493,6 +493,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const monitor = {
     running: (): boolean => running,
     quotesVersion: (): number => quotesVer,
+    venueOnline: (venue: string): boolean => running && venueLive(venue),
     ...(archive ? { fundingArchive: archive.fundingArchive, fundingArchiveVersion: archive.version, fundingPriority: archive.fundingPriority,
       fundingIssues: archive.fundingIssues, retryFunding: archive.retryFunding } : {}),
     /**

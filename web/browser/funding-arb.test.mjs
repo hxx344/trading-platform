@@ -58,6 +58,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress, { 
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const sentTests = [];
+  const disconnected = new Set();
   const diagnostics = mockIssues(clock);
   let feedRef;
 
@@ -96,6 +97,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress, { 
         fundingIssues: diagnostics.fundingIssues,
         retryFunding: diagnostics.retryFunding,
         running: () => true,
+        venueOnline: exchange => !disconnected.has(exchange),
         liveQuotes: () => [
           { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.82 / 1095, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.4125, ask: 0.4127, mark: 0.4126, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.14 / 1095, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.4119, ask: 0.4121, mark: 0.4120, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 2_000, takerFeeSource: 'bybit-standard' },
@@ -106,7 +108,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress, { 
           { exchange: 'binance', symbol: 'PENDUSDT', base: 'PEND', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 1.0, ask: 1.0004, mark: 1.0002, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'bybit', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0003, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
-        ],
+        ].filter(q => !disconnected.has(q.exchange)),
         fundingProgress,
         async fundingHistory({ pairs }) {
           // 已结算净年化为 70%（Lighter / Binance）、40%（Bybit / Binance），与本地及实时费差明显不同；
@@ -200,7 +202,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress, { 
 
   const page = await openPage(t, browser, site, size);
   await page.clock.setFixedTime(new Date(clock));
-  return { site, page, sentTests, feed: feedRef, diagnostics };
+  return { site, page, sentTests, feed: feedRef, diagnostics, disconnected };
 }
 
 async function captureFundingArb(page, name) {
@@ -208,6 +210,7 @@ async function captureFundingArb(page, name) {
   await page.screenshot({
     path: join(process.env.TP_FUNDING_ARB_SHOTS, `${name}-${page.viewportSize().width}.png`),
     fullPage: true,
+    caret: 'initial', // Playwright 默认隐藏插入符会在输入框留下空 style 属性。
     animations: 'disabled',
   });
 }
@@ -264,6 +267,50 @@ function mockIssues(at) {
 }
 
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`矩阵断线保留灰行，禁用选腿与测算，恢复后不重复 ${size.width}`, async t => {
+    const { site, page, feed, disconnected } = await startFundingArbSite(t, size);
+    await page.goto(`${site.origin}/#/funding-arb/crypto/CAP`);
+    const table = page.getByRole('region', { name: '12 所横向对比矩阵' });
+    const lighter = table.getByRole('row').filter({ hasText: 'Lighter' });
+    const buy = page.getByLabel('详情做多场所');
+    const sell = page.getByLabel('详情做空场所');
+    await lighter.waitFor();
+    await buy.selectOption('lighter');
+    await page.locator('.funding-arb-kpi-grid').waitFor();
+    const original = await table.locator('tbody tr strong:first-child').allTextContents();
+    const position = await lighter.evaluate(row => row.rowIndex);
+    const refresh = async () => {
+      await feed.sampleOnce();
+      await page.getByRole('button', { name: '刷新详情' }).click();
+    };
+    disconnected.add('lighter');
+    disconnected.add('bybit');
+    await refresh();
+    await lighter.getByText('行情连接中断').waitFor();
+    assert.equal(await lighter.evaluate(row => row.rowIndex), position);
+    assert.equal(await table.locator('tbody tr').count(), 4);
+    assert.equal(await table.locator('tr[aria-disabled=true]').count(), 2);
+    assert.equal(await lighter.locator('button:disabled').count(), 2);
+    assert.doesNotMatch(await lighter.innerText(), /%|0\.4118/);
+    assert.equal(await buy.inputValue(), 'lighter');
+    for (const select of [buy, sell]) assert.equal(await select.locator('option[value=lighter]:disabled').count(), 1);
+    assert.ok(await page.getByRole('button', { name: '互换方向' }).isDisabled());
+    assert.equal(await page.locator('.funding-arb-kpi-grid').count(), 0);
+    await page.getByText(/所选场所行情暂不可用/).waitFor();
+    await assertCleanLayout(page, '暂停场所');
+    await table.scrollIntoViewIfNeeded();
+    await captureFundingArb(page, 'paused');
+    await page.reload();
+    await lighter.getByText('行情连接中断').waitFor();
+    assert.equal(await table.locator('tbody tr').count(), 4);
+    disconnected.clear();
+    await refresh();
+    await lighter.locator('button:enabled').first().waitFor();
+    assert.equal(await table.locator('tr[aria-disabled=true]').count(), 0);
+    assert.deepEqual(await table.locator('tbody tr strong:first-child').allTextContents(), original);
+    assert.equal(await lighter.count(), 1);
+    await assertCleanLayout(page, '行情恢复');
+  });
   for (const size of [viewport, mobile]) test(`#234 行情队列不可用时保留机器人名称并禁用测试卡片 ${size.width}`, async t => {
     const { site, page, sentTests } = await startFundingArbSite(t, size, marketProgress, { alertOutboxAvailable: false });
     await page.goto(`${site.origin}/#/funding-arb`);
@@ -384,7 +431,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.match(await amounts.innerText(), /资金费 \+3\.29 U[\s\S]*成本 3\.27 U/);
     assert.match(await amounts.innerText(), /维持当前\s+0\.00 U[\s\S]*回归零\s+\+1\.46 U[\s\S]*历史均值\s+\+0\.72 U/);
     assert.equal(new Set(await amounts.locator('strong').allTextContents()).size, 3);
-    if (process.env.TP_FUNDING_ARB_SHOTS) await best.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'row-1280.png') });
+    if (process.env.TP_FUNDING_ARB_SHOTS) await best.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'row-1280.png'), caret: 'initial' });
     assert.equal(await page.getByLabel('机会榜排序').inputValue(), 'netDesc');
     const progress = page.getByRole('region', { name: '全市场回补进度' });
     assert.equal(await progress.locator('#funding-arb-backfill-detail tr').count(), 12);
@@ -405,7 +452,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.match(await summary.innerText(), /回补中 · 1 个待重试[\s\S]*581\/601[\s\S]*剩 20[\s\S]*仅 2 份 · 约 5 分钟[\s\S]*579\/601[\s\S]*451\/601[\s\S]*剩 150[\s\S]*仅 128 份 · 约 2\.1 小时/);
     assert.equal(await progress.getByRole('progressbar', { name: '全市场 近 32 天回补进度' }).getAttribute('max'), '601');
     if (process.env.TP_FUNDING_ARB_SHOTS) {
-      await progress.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-1280.png') });
+      await progress.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-1280.png'), caret: 'initial' });
     }
     await captureFundingArb(page, 'overview');
     await progress.getByRole('button', { name: '收起明细' }).click();

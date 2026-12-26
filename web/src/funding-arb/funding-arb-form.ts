@@ -36,6 +36,7 @@ import {
   venueDisplayName,
   type FundingArbAdlSplitPlan,
   type FundingArbCategory,
+  type FundingArbDetailView,
   type FundingArbEconomicsParams,
   type FundingArbExecMode,
   type FundingArbHistoryPoint,
@@ -48,6 +49,7 @@ import {
   type FundingArbStrategyParams,
   type FundingArbVarTier,
   type FundingArbVenueId,
+  type FundingArbVenueMatrixRow,
   type FundingArbWindow,
   type WatchlistPairEvalView,
   type WatchlistPairRecord,
@@ -177,13 +179,37 @@ export interface DetailLegPickResult {
   shortVenue: FundingArbVenueId | null;
 }
 
+type MatrixItem = Pick<FundingArbVenueMatrixRow, 'venue' | 'contractSymbol' | 'quoteCurrency'> & {
+  reason: string | undefined;
+  leg: FundingArbVenueMatrixRow | null;
+};
+
+/** 仅有效行带可操作的报价。失效行按上次位置穿插，不参与排序或选腿。 */
+export function detailMatrixRows(detail: FundingArbDetailView, now: number, readFailure?: string): MatrixItem[] {
+  const paused = readFailure ?? (!detail.capturedAt || detail.capturedAt > now + 5_000 || now - detail.capturedAt > 90_000
+    ? '行情快照已过期' : undefined);
+  const rows: MatrixItem[] = detail.legs.map(leg => {
+    const { venue, contractSymbol, quoteCurrency } = leg;
+    const reason = paused ?? leg.pauseReason ?? (leg.validUntil != null && now > leg.validUntil ? '行情已过期' : undefined);
+    return { venue, contractSymbol, quoteCurrency, reason, leg: reason ? null : leg };
+  });
+  for (const slot of detail.pausedVenues ?? []) {
+    if (rows.some(item => item.venue === slot.venue)) continue;
+    rows.splice(slot.position, 0, { ...slot, reason: paused ?? slot.reason, leg: null });
+  }
+  return rows;
+}
+
 /**
  * 单币详情页切换做多/做空腿纯状态机：
  * - 严禁将合成期现腿（hl-spot / hl-staked）设为做空腿；
  * - 当当前做多腿为合成期现腿且用户将当前做空腿切换为做多腿时，自动选取另一非现货在线场所作为新做空腿（无可用对手空腿时置 null），防止产生 longVenue === shortVenue 触发 HTTP 400。
  */
 export function resolveDetailLegPick(input: DetailLegPickInput): DetailLegPickResult | null {
-  const { side, venue, activeLong, activeShort, availableVenues } = input;
+  const { side, venue, availableVenues } = input;
+  if (!availableVenues.includes(venue)) return null;
+  const activeLong = input.activeLong && availableVenues.includes(input.activeLong) ? input.activeLong : null;
+  const activeShort = input.activeShort && availableVenues.includes(input.activeShort) ? input.activeShort : null;
   const pickReplacementShort = (excludeLong: FundingArbVenueId): FundingArbVenueId | null => {
     for (let i = availableVenues.length - 1; i >= 0; i--) {
       const cand = availableVenues[i]!;

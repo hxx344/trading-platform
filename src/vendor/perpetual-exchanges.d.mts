@@ -8,7 +8,7 @@ export type { PerpetualRequestOptions };
 export interface PerpetualSpec {
   url: string; markets: PerpetualMarket[]; subscribe?: unknown[]; context?: Record<string, unknown>; headers?: Record<string, string>;
   sendIntervalMs?: number; startDelayMs?: number; heartbeat?: unknown; heartbeatMs?: number;
-  poll?: { messages: { request?: { payload?: { coin?: string } } }[]; intervalMs?: number; sendIntervalMs?: number; staleBookAfterMs?: number; maxPerMinute?: number };
+  poll?: { messages: { request?: { payload?: { coin?: string } } }[]; intervalMs?: number; sendIntervalMs?: number; staleBookAfterMs?: number; maxPerMinute?: number; afterSnapshot?: string };
   snapshot?: (options: PerpetualRequestOptions) => Promise<PerpetualUpdate[]>; snapshotIntervalMs?: number;
 }
 

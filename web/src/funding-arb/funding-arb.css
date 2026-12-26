@@ -580,6 +580,15 @@
   background: var(--accent-subtle);
 }
 
+.aster-desk .funding-arb-matrix-paused td {
+  color: var(--text-tertiary);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-matrix-paused .funding-arb-cell-sub {
+  color: var(--text-secondary);
+}
+
 /* 飞书告警配置面板 */
 .aster-desk .funding-arb-alerts-body {
   display: flex;

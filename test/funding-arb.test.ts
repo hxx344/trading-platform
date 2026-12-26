@@ -1109,7 +1109,7 @@ test('换腿前后按共同截止比较，共用空腿多出的两笔结算不�
     perpetual: () => ({
       running: () => true,
       liveQuotes: () => [old, alt, shared].map(leg => makeQuote({
-        exchange: leg.exchange, symbol: leg.symbol, fundingAt: START - 1_000,
+        exchange: leg.exchange, symbol: leg.symbol, fundingAt: START - 1_000, bidAskAt: START - 1_000,
         fundingRate: leg === shared ? 0.0005 : 0, fundingIntervalHours: leg === old ? 8 : 1,
       })),
       async fundingHistory() {
@@ -1710,6 +1710,7 @@ test('#232 读取时按各字段来源 TTL 重新判龄：5 秒缓存跨 TTL、T
   assert.equal(pastDetail.selectedPair, null, 'detail 不得返回已过期的实时组合');
   assert.equal(pastDetail.betterLeg, null);
   assert.deepEqual(pastDetail.legs.map(l => l.venue), ['bybit'], '仅保留资金费未过期的腿');
+  assert.equal(pastDetail.pausedVenues?.find(row => row.venue === 'binance')?.reason, '资金费已过期');
   assert.equal(pastDetail.legs[0]!.bid, null, 'bybit 盘口超 60s 须同步剥离');
   assert.equal(pastDetail.legs[0]!.spreadBps, null);
   assert.ok(pastDetail.history.points.length >= 20, '历史统计保留原语义');
@@ -1817,10 +1818,98 @@ test('#232 读取时按各字段来源 TTL 重新判龄：5 秒缓存跨 TTL、T
   assert.equal(awaited.tracking, null, 'detail await 跨过资金费 TTL 后 tracking 必须按重判龄后的 legs 返回 null（P2-2）');
   assert.equal(awaited.betterLeg, null);
   assert.deepEqual(awaited.legs.map(l => l.venue), ['bybit'], 'detail legs 矩阵须按 settledTs 剔除过期腿');
+  assert.equal(awaited.pausedVenues?.find(row => row.venue === 'binance')?.reason, '资金费已过期');
   assert.equal(awaited.legs[0]!.bid, null, 'detail legs 矩阵须按 settledTs 剥离过期盘口');
   assert.ok(awaited.settled, 'detail 已结算历史保留');
   assert.ok(awaited.history.points.length >= 20, 'detail 本地历史保留');
   assert.equal(extRequests, 0, '全程零额外外部 HTTP 请求');
+});
+
+test('详情等待中收到行情撤销即暂停，换约仍拒绝旧结果，整表断流继续保留已知行', async t => {
+  let ver = 0;
+  const quote = (exchange: string, identity: string) => makeQuote({ exchange, historyIdentity: identity, fundingAt: START, bidAskAt: START });
+  const bn = quote('binance', 'bn');
+  let quotes = [bn, quote('bybit', 'a')];
+  const feed = createFundingArbFeed({
+    now: () => START, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({ running: () => true, quotesVersion: () => ver, liveQuotes: () => quotes }),
+  });
+  t.after(() => feed.close());
+  const read = () => feed.detailView('crypto:CAP', { longVenue: 'binance', shortVenue: 'bybit', noFetch: true });
+  const pending = read();
+  quotes = [];
+  ver++;
+  const lost = await pending;
+  assert.equal(lost.selectedPair, null);
+  assert.equal(lost.settled, null);
+  assert.equal(lost.legs.length, 0);
+  assert.equal(lost.pausedVenues?.length, 2);
+  quotes = [bn, quote('bybit', 'a')];
+  ver++;
+  const changing = read();
+  quotes = [bn, quote('bybit', 'b')];
+  ver++;
+  await assert.rejects(changing, /查询期间合约变更/);
+  assert.deepEqual((await read()).pausedVenues, []);
+});
+
+test('矩阵按币种保留断线场所，多轮缺失不带回旧行情，选中腿中断时不自动替换，恢复后重新排序', async t => {
+  let clock = START;
+  let online = true, stale = false, noBook = false, retired = false;
+  const feed = createFundingArbFeed({
+    now: () => clock, enableExternalFallback: false, asyncHydrate: false,
+    perpetual: () => ({
+      running: () => true, venueOnline: id => id !== 'lighter' || online,
+      quotesVersion: () => Number(online),
+      liveQuotes: () => ['binance', 'lighter', 'rh-lighter', 'bybit']
+        .filter(exchange => online || exchange !== 'lighter')
+        .map((exchange, i) => makeQuote({
+          exchange, symbol: exchange.includes('lighter') ? 'ETH' : 'ETHUSDT', base: 'ETH',
+          quoteCurrency: exchange === 'lighter' ? 'USDC' : exchange === 'rh-lighter' ? 'USDG' : 'USDT',
+          fundingAt: stale && exchange === 'bybit' ? clock - 300_001 : clock,
+          fundingRate: exchange === 'lighter' && clock !== START ? 0 : (i + 1) * 0.0001,
+          bidAskAt: noBook && exchange === 'binance' ? clock - 60_001 : clock,
+          delisting: retired && exchange === 'bybit',
+        })),
+    }),
+  });
+  t.after(() => feed.close());
+  const read = () => feed.detailView('crypto:ETH', { longVenue: 'binance', shortVenue: 'lighter', noFetch: true });
+  const live = await read();
+  assert.equal(live.selectedPair?.shortVenue, 'lighter');
+  assert.equal(live.legs[1]?.venue, 'lighter');
+  online = false;
+  stale = true;
+  for (let i = 0; i < 3; i++) {
+    clock += i === 0 ? 100 : 8000; // 首次断连落在 5 秒快照缓存内
+    if (i === 1) await feed.sampleOnce();
+    const down = await read();
+    assert.deepEqual(down.legs.map(l => l.venue), ['binance', 'rh-lighter']);
+    assert.deepEqual(down.pausedVenues, [
+      { venue: 'lighter', contractSymbol: 'ETH', quoteCurrency: 'USDC', position: 1, reason: '行情连接中断' },
+      { venue: 'bybit', contractSymbol: 'ETHUSDT', quoteCurrency: 'USDT', position: 3, reason: '资金费已过期' },
+    ]);
+    assert.equal(down.selectedPair, null);
+    assert.equal(down.betterLeg, null);
+    assert.equal(down.adlSplitPlan, null);
+    assert.ok(feed.stateView().rows.every(row => ![row.longVenue, row.shortVenue].includes('lighter')));
+    assert.deepEqual((await feed.detailView('crypto:BTC')).pausedVenues, []);
+  }
+  clock += 8000;
+  online = true;
+  noBook = true;
+  retired = true;
+  const bookLost = await read();
+  assert.deepEqual(bookLost.pausedVenues, []);
+  assert.equal(bookLost.legs[0]?.venue, 'lighter');
+  assert.equal(bookLost.legs[0]?.rate, 0);
+  assert.match(bookLost.legs.find(l => l.venue === 'binance')!.pauseReason!, /盘口/);
+  assert.equal(bookLost.selectedPair, null);
+  assert.equal(bookLost.betterLeg, null);
+  assert.equal((await feed.detailView('crypto:ETH')).selectedPair?.shortVenue, 'rh-lighter');
+  noBook = false;
+  clock += 8000;
+  assert.equal((await read()).selectedPair?.shortVenue, 'lighter');
 });
 
 test('buildFundingArbSnapshot 忽略过期 Var WS livePrice 并回退新鲜 REST markPrice（#77 §六 P1-4 联动）', () => {

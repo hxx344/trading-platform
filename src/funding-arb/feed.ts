@@ -36,6 +36,7 @@ import {
   type HlSpotQuoteInput,
 } from './hl-spot.ts';
 import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
+import { createVenueMatrix, matrixPauseReason, matrixValidUntil } from './venue-matrix.ts';
 import {
   openFundingArbStore,
   type FundingArbStore,
@@ -103,6 +104,7 @@ const LIQUIDITY_PAGE_ROWS = 15;
 export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
+  venueOnline?(venue: string): boolean;
   quotesVersion?(): number;
   fundingProgress?: () => PerpetualFundingProgress | null;
   fundingIssues?: (query: BackfillQuery) => BackfillDetails;
@@ -241,6 +243,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   const stopController = new AbortController();
   let latestSnapshot: FundingArbMarketSnapshot | null = null;
+  const matrix = createVenueMatrix();
+  let lastQuotesVersion: number | undefined;
   let lastViewCheckAt = 0;
   let lastVarScreener: VarScreenerView | null = null;
   let lastHlSpotQuotes: readonly HlSpotQuoteInput[] | null = null;
@@ -320,6 +324,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       hlSpotQuotes,
       stakedHypeAprPct: defaultStakedAprPct,
     });
+    lastQuotesVersion = perp?.quotesVersion?.();
+    matrix.observe(latestSnapshot, snapshot, monitorQuotes);
     store.bindWatchlist(snapshot);
     history.setTracking(store.trackingTargets(snapshot.capturedAt));
     history.sync(snapshot, store.listWatchlist());
@@ -330,13 +336,16 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   }
 
   /** 页面和自选告警用的快照：超过 5 秒就从内存行情重取，不等下一轮采样；若行情与时间戳均未变化则保持原快照与 capturedAt。 */
-  function viewSnapshot(): FundingArbMarketSnapshot {
+  function viewSnapshot(checkLive = false): FundingArbMarketSnapshot {
     const current = latestSnapshot;
     const ts = now();
-    if (current && ts >= lastViewCheckAt && ts - lastViewCheckAt < FUNDING_ARB_VIEW_SNAPSHOT_MS && ts >= current.capturedAt) {
+    const perp = options.perpetual?.() ?? null;
+    // 详情读取和等待历史期间可能刚收到断线撤销事件，不能被 5 秒缓存遮住。
+    const changed = checkLive && (lastQuotesVersion !== perp?.quotesVersion?.()
+      || Boolean(perp?.running()) !== (current?.monitorSource === 'monitor'));
+    if (!changed && current && ts >= lastViewCheckAt && ts - lastViewCheckAt < FUNDING_ARB_VIEW_SNAPSHOT_MS && ts >= current.capturedAt) {
       return current;
     }
-    const perp = options.perpetual?.() ?? null;
     const monitorRunning = Boolean(perp?.running());
     const monitorQuotes = monitorRunning && perp ? perp.liveQuotes() : [];
     const fallbackExternal = !monitorRunning && enableFallback ? fallbackCollector.snapshot() : null;
@@ -352,6 +361,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       hlSpotQuotes,
       stakedHypeAprPct: defaultStakedAprPct,
     });
+    lastQuotesVersion = perp?.quotesVersion?.();
+    matrix.observe(current, next, monitorQuotes);
     if (current && snapshotsDataEqual(next, current)) {
       lastViewCheckAt = ts;
       return current;
@@ -920,10 +931,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       if (detailOpts.touch && !detailOpts.noFetch && !options.perpetual?.()?.running() && enableFallback) {
         fallbackCollector.touch();
       }
-      const rawSnapshot = viewSnapshot();
+      const rawSnapshot = viewSnapshot(true);
       const strategyParams = normalizeStrategyParams(detailOpts);
       const snapshot = applyStakedHypeAprOverride(reageSnapshot(rawSnapshot, ts), strategyParams.stakedHypeAprPct);
-      const assetLegs = snapshot.byAsset.get(parsed.assetKey) ?? [];
+      const available = (leg: FundingArbVenueLeg) => !matrixPauseReason(leg, varTier);
+      const assetLegs = (snapshot.byAsset.get(parsed.assetKey) ?? []).filter(available);
       if (detailOpts.touch && !detailOpts.noFetch) liquidity.request(assetLegs);
 
       const watchlistAll = matchingWatches(snapshot);
@@ -955,8 +967,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       });
 
       if (chosenLongVenue && chosenShortVenue && chosenLongVenue !== chosenShortVenue) {
-        longLeg = assetLegs.find(l => l.venue === chosenLongVenue);
-        shortLeg = assetLegs.find(l => l.venue === chosenShortVenue);
+        // 盘口失效时，指定合约仍可核对已结算历史。实时计算只用复核后的可用腿。
+        const contracts = snapshot.byAsset.get(parsed.assetKey) ?? [];
+        longLeg = contracts.find(l => l.venue === chosenLongVenue);
+        shortLeg = contracts.find(l => l.venue === chosenShortVenue);
       } else if (chosenLongVenue && !chosenShortVenue) {
         const fixedLong = assetLegs.find(l => l.venue === chosenLongVenue);
         if (fixedLong) {
@@ -1012,16 +1026,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const notional = detailOpts.notional ?? DEFAULT_FUNDING_ARB_QUERY.notional;
       const [settled] = await Promise.all([
         longLeg && shortLeg ? history.detail(longLeg, shortLeg, detailOpts.signal, detailOpts.noFetch ? { noFetch: true } : undefined) : null,
-        detailOpts.touch && !detailOpts.noFetch && longLeg && shortLeg ? depth.inspect(longLeg, shortLeg, notional) : undefined,
+        detailOpts.touch && !detailOpts.noFetch && longLeg && shortLeg && available(longLeg) && available(shortLeg)
+          ? depth.inspect(longLeg, shortLeg, notional) : undefined,
       ]);
-      if (latestSnapshot !== rawSnapshot && [longLeg, shortLeg].some(leg => leg
-        && !latestSnapshot?.byAsset.get(leg.assetKey)?.some(next => legIdentity(leg) === legIdentity(next)))) {
+      const postRawSnapshot = viewSnapshot(true);
+      if (postRawSnapshot !== rawSnapshot && [longLeg, shortLeg].some(leg => leg
+        && postRawSnapshot.byAsset.get(leg.assetKey)?.some(next => next.venue === leg.venue && legIdentity(leg) !== legIdentity(next)))) {
         throw new ContractError(409, 'stale_pair', '查询期间合约变更，请刷新');
       }
       const settledTs = now();
-      const postRawSnapshot = latestSnapshot ?? rawSnapshot;
       const postSnapshot = applyStakedHypeAprOverride(reageSnapshot(postRawSnapshot, settledTs), strategyParams.stakedHypeAprPct);
-      const postAssetLegs = postSnapshot.byAsset.get(parsed.assetKey) ?? [];
+      const matrixLegs = postSnapshot.byAsset.get(parsed.assetKey) ?? [];
+      const postAssetLegs = matrixLegs.filter(available);
       const agedLong = longLeg
         ? postAssetLegs.find(l => l.venue === longLeg!.venue && legIdentity(l) === legIdentity(longLeg!))
         : undefined;
@@ -1029,7 +1045,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         ? postAssetLegs.find(l => l.venue === shortLeg!.venue && legIdentity(l) === legIdentity(shortLeg!))
         : undefined;
 
-      const legs: FundingArbVenueMatrixRow[] = postAssetLegs
+      const legs: FundingArbVenueMatrixRow[] = matrixLegs
         .map(leg => ({
           venue: leg.venue,
           venueName: VENUE_META_MAP.get(leg.venue)?.name ?? leg.venue,
@@ -1051,6 +1067,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           ...liquidity.leg(leg),
           fundingAt: leg.fundingAt,
           bidAskAt: leg.bidAskAt,
+          pauseReason: matrixPauseReason(leg, varTier),
+          validUntil: matrixValidUntil(leg),
           scaled: leg.scaled,
         }))
         .sort((a, b) => a.annualized - b.annualized);
@@ -1160,6 +1178,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         varTier,
         paybackBasis,
         legs,
+        pausedVenues: matrix.paused(parsed.assetKey, postRawSnapshot, legs, settledTs, options.perpetual?.()),
         selectedPair,
         depth: agedLong && agedShort ? depth.lookup(agedLong, agedShort, notional) : null,
         tracking: agedLong && agedShort ? store.trackingDetail(agedLong, agedShort, hours, settledTs, history.records, notional) : null,
@@ -1170,7 +1189,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           points: histData.points,
           stability: selectedPair?.stability ?? histData.stability,
         },
-        settled,
+        settled: postRawSnapshot === rawSnapshot || [longLeg, shortLeg].every(leg => leg && matrixLegs.some(l => l.venue === leg.venue))
+          ? settled : null,
         watchlistMatches: postWatchlistMatches,
         strategyParams,
         adlSplitPlan,

@@ -5,6 +5,7 @@ import { scannerDataStabilityForRow } from '../../../src/vendor/perpetual-scanne
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { isQuoteReduceOnly, normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, quotePrice, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import { keepPositions, rankingKey } from './perpetual-ranking-order.ts';
 import type { ScannerHistoryTotals } from './perpetual-scanner-filters.ts';
 import { evaluateFundingStabilityFilter, type FundingStabilityFilter } from './perpetual-truth.ts';
 
@@ -29,6 +30,7 @@ export interface ShortlistOptions {
   depthReport?: PerpetualDepthVerifyReport | null;
   scannerHistory?: ScannerHistoryTotals;
   fundingStabilityFilter?: FundingStabilityFilter | null;
+  displayed?: ReadonlyMap<string, string>;
 }
 
 /** Compare all matched directions before grouping or pagination. An equal
@@ -42,6 +44,7 @@ export function shortlistOpportunities(
   options?: ShortlistOptions,
 ) {
   const best = new Map<string, ShortlistItem>();
+  const displayed = options?.displayed;
   let priced = 0, positive = 0;
   const depthItems = options?.depthReport?.items;
   const stabilityFilter = funding && options?.fundingStabilityFilter?.enabled ? options.fundingStabilityFilter : null;
@@ -94,7 +97,12 @@ export function shortlistOpportunities(
     positive++;
     const bookAt = Math.min(a, b);
     const previous = best.get(row.base);
-    const better = !previous
+    // Retain a card only after rechecking every eligibility gate above.
+    // A previously shown pair can now be outside the top three, or even
+    // behind another direction of the same coin.
+    const preferred = displayed?.get(row.base);
+    if (preferred && previous && rankingKey(previous.row) === preferred) continue;
+    const better = !previous || (preferred && rankingKey(row) === preferred)
       || (stabilityFilter
         ? (stabilityScore! > (previous.stabilityScore ?? -Infinity)
           || (stabilityScore === previous.stabilityScore && (net > previous.net || (net === previous.net && bookAt > previous.bookAt))))
@@ -109,9 +117,10 @@ export function shortlistOpportunities(
       });
     }
   }
-  const leaders = [...best.values()].sort((a, b) => (stabilityFilter
+  const ranked = [...best.values()].sort((a, b) => (stabilityFilter
     ? ((b.stabilityScore ?? -Infinity) - (a.stabilityScore ?? -Infinity))
     : 0)
-    || b.net - a.net || b.bookAt - a.bookAt || a.row.base.localeCompare(b.row.base)).slice(0, 3);
+    || b.net - a.net || b.bookAt - a.bookAt || a.row.base.localeCompare(b.row.base));
+  const leaders = (displayed ? keepPositions(ranked, [...displayed.values()], item => rankingKey(item.row)) : ranked).slice(0, 3);
   return { leaders, priced, positive, bases: best.size };
 }

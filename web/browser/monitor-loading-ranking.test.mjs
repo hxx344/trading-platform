@@ -3,6 +3,87 @@ import { test } from 'node:test';
 import { mobile } from './fixture.mjs';
 import { openRanking } from './monitor-loading-fixture.mjs';
 
+test('资金费行情连续反超时卡片、排行和首行预览同批换位，固定期间仍更新和撤销', async t => {
+  const { page, preview, table, row, seriesReads } = await openRanking(t, { shortlist: true });
+  await page.clock.install();
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor(url) { if (url.endsWith('/perpetual/stream')) window.quoteStream = this; }
+      close() {}
+    };
+  });
+  const [quote] = await Promise.all([page.waitForResponse('**/api/monitor/perpetual/quote'), page.reload()]);
+  const snapshot = await quote.json();
+  await page.getByRole('button', { name: '资金费套利', exact: true }).click();
+  const order = page.getByRole('group', { name: '卡片与排行顺序' });
+  const cards = page.locator('.perp-pick > strong:first-child');
+  const checkLead = async base => {
+    await preview.locator('h2').filter({ hasText: base }).waitFor();
+    assert.match(await cards.first().textContent(), new RegExp('^' + base));
+    assert.match(await row.locator('.perp-base-cell').innerText(), new RegExp(base));
+    assert.equal(await table.locator('tbody tr').first().getAttribute('data-preview'), 'true');
+  };
+  async function publish(rates, remove = '') {
+    snapshot.sequence++;
+    await page.evaluate(({ snapshot, rates, remove }) => {
+      const generatedAt = Date.now();
+      const quotes = snapshot.quotes.filter(q => q.base !== remove).map(q => ({
+        ...q, receivedAt: generatedAt, bidAskAt: generatedAt, bidAt: generatedAt, askAt: generatedAt, fundingAt: generatedAt,
+        fundingRate: q.exchange === 'bybit' ? rates[q.base] ?? q.fundingRate : q.fundingRate,
+      }));
+      window.quoteStream.onmessage({ data: JSON.stringify({ ...snapshot, generatedAt, quotes }) });
+    }, { snapshot, rates, remove });
+    await page.clock.fastForward(250);
+  }
+  await checkLead('BNB');
+  const original = await cards.allTextContents();
+  const value = preview.locator('.scanner-preview-value strong');
+  await publish({ DOGE: .009, BNB: .0029 });
+  await value.getByText('+0.2800%', { exact: true }).waitFor();
+  await checkLead('BNB');
+  assert.deepEqual(await cards.allTextContents(), original);
+  await page.clock.fastForward(7800);
+  await publish({ DOGE: .009, ETH: .007, BNB: .0016 });
+  await value.getByText('+0.1500%', { exact: true }).waitFor();
+  await checkLead('BNB');
+  assert.deepEqual(await cards.allTextContents(), original);
+  await page.clock.fastForward(7800);
+  await checkLead('DOGE');
+  await order.getByRole('button', { name: '固定顺序' }).click();
+  await publish({ ETH: .008, DOGE: .007 });
+  for (const rate of [.006, .005, .004]) {
+    await page.clock.fastForward(6000);
+    await publish({ ETH: .008, DOGE: rate });
+  }
+  await value.getByText('+0.3900%', { exact: true }).waitFor();
+  await checkLead('DOGE');
+  assert.equal(seriesReads(), 0);
+  await preview.getByRole('button', { name: '收藏当前组合' }).click();
+  await preview.getByRole('button', { name: '移除当前组合自选' }).waitFor();
+  await checkLead('DOGE');
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    await order.scrollIntoViewIfNeeded();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.TP_RANKING_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/order-' + size.width + '.png' });
+  }
+  await order.getByRole('button', { name: '立即重排' }).click();
+  await checkLead('ETH');
+  assert.equal(await order.getByRole('button', { name: '固定顺序' }).getAttribute('aria-pressed'), 'true');
+  await publish({ XRP: .01, DOGE: .004 }, 'ETH');
+  await table.locator('tbody tr').filter({ hasText: 'ETH' }).waitFor({ state: 'detached' });
+  assert.equal(await cards.filter({ hasText: 'ETH' }).count(), 0);
+  await order.getByRole('button', { name: '每 15 秒重排' }).click();
+  await checkLead('XRP');
+  await publish({ BNB: .012, XRP: .006, DOGE: .004 });
+  await value.getByText('+0.5900%', { exact: true }).waitFor();
+  await checkLead('XRP');
+  await row.getByRole('button', { name: /暂停列表并查看 XRP/ }).click();
+  await preview.getByText('列表已暂停').waitFor();
+  assert.match(await preview.locator('h2').innerText(), /XRP/);
+  assert.equal(await order.count(), 0);
+});
+
 test('合约排行和稳定度图共同排除缺一笔结算的窗口，完整日仍可核对', async t => {
   const { page, row } = await openRanking(t, { settlementGap: true });
   const cell = row.locator('[data-history-hours="24"]');

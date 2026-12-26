@@ -1,7 +1,5 @@
 import { ChevronRight } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
-import { useMemo } from 'react';
-import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { fundingTotalIsFresh, fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 import { scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
@@ -10,20 +8,19 @@ import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/pe
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { percent, QuoteAge } from './PerpetualShared.tsx';
 import type { ScannerHistoryTotals } from './perpetual-scanner-filters.ts';
-import { shortlistHistoryFailed, shortlistOpportunities } from './perpetual-shortlist.ts';
+import { shortlistHistoryFailed, type shortlistOpportunities } from './perpetual-shortlist.ts';
 import { DEFAULT_TARGET_NOTIONAL, formatNotionalTag, summarizeDepthEntry, type FundingStabilityFilter } from './perpetual-truth.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 
-export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, depthReport, qualityReport, scannerHistory, scannerHistoryHours, fundingStabilityFilter, targetNotional = DEFAULT_TARGET_NOTIONAL, onInspect, onExpired }: {
-  rows: readonly PerpetualSpread[];
+export function PerpetualShortlist({ shortlist, rowCount, funding, budget, venues, now, readNow, pending, qualityReport, scannerHistory, scannerHistoryHours, fundingStabilityFilter, targetNotional = DEFAULT_TARGET_NOTIONAL, onInspect, onExpired }: {
+  shortlist: ReturnType<typeof shortlistOpportunities>;
+  rowCount: number;
   funding: boolean;
   budget: QualityBudget;
   venues: Map<string, PerpetualExchange>;
   now: number;
   readNow: () => number;
-  staleAfterMs: number;
   pending: number;
-  depthReport?: PerpetualDepthVerifyReport | null;
   qualityReport?: PerpetualQualityReport | null;
   scannerHistory?: ScannerHistoryTotals;
   scannerHistoryHours?: readonly number[];
@@ -33,10 +30,7 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
   onExpired: () => void;
 }) {
   const stabilityActive = Boolean(funding && fundingStabilityFilter?.enabled);
-  const { leaders, positive, priced, bases } = useMemo(
-    () => shortlistOpportunities(rows, funding, budget, now, staleAfterMs, { depthReport, scannerHistory, fundingStabilityFilter }),
-    [rows, funding, budget, now, staleAfterMs, depthReport, scannerHistory, fundingStabilityFilter],
-  );
+  const { leaders, positive, priced, bases } = shortlist;
   const pairs = leaders.map(({ row }) => ({
     base: row.base, longKey: row.long.exchange + ':' + row.long.symbol, shortKey: row.short.exchange + ':' + row.short.symbol,
     longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt,
@@ -45,7 +39,7 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
     ? { history: scannerHistory } : null;
   const { report, error, failedKeys } = usePerpetualFundingHistory(pairs, funding && !!pairs.length && !totals, onExpired);
   const name = (id: string) => venues.get(id)?.name ?? id;
-  if (!rows.length && !pending) return null;
+  if (!rowCount && !pending) return null;
   return <section className="perp-picks" aria-label="优先核对">
     <header>
       <h2>{funding ? (stabilityActive ? '稳定资金费' : '资金费') : '价差'} · 优先核对</h2>
@@ -54,10 +48,10 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
         <button className="spread-shortcut" type="button" onClick={() => focusSpreadSection('spread-results')}>去排行</button>
       </div>
       <span>{positive ? <><b>{bases} 币种</b> · {positive} 个组合入选</> : '暂无入选组合'}</span>
-      <span>已估算 {priced} / {rows.length} 组{pending > 0 ? ' · 筛选仍在补齐' : ''}</span>
+      <span>已估算 {priced} / {rowCount} 组{pending > 0 ? ' · 筛选仍在补齐' : ''}</span>
       <details>
         <summary>入选条件</summary>
-        <p>仅比较已匹配、同计价币、双边盘口有效且相差不超过 5 秒的在市合约。每币保留最优方向，最多展示 3 个币种。成本含双腿往返 taker 手续费和 {budget.slippagePercent.toFixed(3)}% 滑点预算。</p>
+        <p>仅比较已匹配、同计价币、双边盘口有效且相差不超过 5 秒的在市合约。重排时每币取最优方向，最多展示 3 个币种。重排前保留仍符合条件的组合。成本含双腿往返 taker 手续费和 {budget.slippagePercent.toFixed(3)}% 滑点预算。</p>
         <p>{stabilityActive
           ? '按 30 天实际已结算资金费稳健度排序：要求完整 30 天结算达标（正收益日占比、连续负收益与累计回撤均过线，7 天与当前 8h 费差均为正），且 30 天实结净费高于往返手续费、滑点与买卖价差。'
           : funding
@@ -137,6 +131,6 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
         })}
       </div>
       <p className="perp-pick-note">{stabilityActive ? '按 30 天完整已结算资金费稳健度排序' : funding ? '持有 24h，假设费率与价差不变' : '假设价差归零，未计持有期资金费'} · 已扣往返手续费与滑点 · 自动校验 {formatNotionalTag(targetNotional)} 双腿开平深度</p>
-    </> : <p>{!rows.length ? '正在核对筛选数据，匹配后自动更新。' : !priced ? '缺少可比较的双边盘口、费用或结算信息。' : stabilityActive ? '暂无同时满足 30 天稳健门槛、双边盘口与 30 天实结覆盖往返成本的组合。' : funding ? '费后收益尚未覆盖买卖价差，或 8h 费差非正。' : '当前可估算组合的开仓价差均未覆盖成本。'}</p>}
+    </> : <p>{!rowCount ? '正在核对筛选数据，匹配后自动更新。' : !priced ? '缺少可比较的双边盘口、费用或结算信息。' : stabilityActive ? '暂无同时满足 30 天稳健门槛、双边盘口与 30 天实结覆盖往返成本的组合。' : funding ? '费后收益尚未覆盖买卖价差，或 8h 费差非正。' : '当前可估算组合的开仓价差均未覆盖成本。'}</p>}
   </section>;
 }

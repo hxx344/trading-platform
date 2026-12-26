@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { perpetualSpreadKey } from '../../../src/vendor/perpetual-spreads.ts';
 import { shortlistOpportunities } from '../../src/monitor-perpetual/perpetual-shortlist.ts';
+import { keepPositions, rankingKey } from '../../src/monitor-perpetual/perpetual-ranking-order.ts';
 import { defaultStrictFundingStabilityFilter } from '../../src/monitor-perpetual/perpetual-truth.ts';
 import { scannerHistoryPairKey } from '../../src/monitor-perpetual/perpetual-scanner-filters.ts';
 import { pendingScannerSortCount } from '../../src/monitor-perpetual/perpetual-scanner-sort.ts';
@@ -15,6 +17,47 @@ const row = (base, fee, spread = 0.5) => {
     netSpreadPercent: spread - 0.3, roundTripFeePercent: 0.2, updatedAt: now, crossCurrency: false };
 };
 const picks = (rows, funding = true) => shortlistOpportunities(rows, funding, budget, now, 30000);
+
+test('ranking keeps live objects in their slots as history batches arrive, including both directions of one base', () => {
+  const a = row('ETH', .003), b = row('BTC', .002);
+  const reverse = { ...a, long: a.short, short: a.long };
+  const keys = [a, b, reverse].map(rankingKey);
+  const next = row('ETH', .0008), backfill = row('NEW', .008);
+  const live = [backfill, reverse, b, next];
+  const ordered = keepPositions(live, keys, rankingKey);
+  assert.deepEqual(ordered, [next, b, reverse, backfill]);
+  assert.equal(ordered[0], next);
+  assert.equal(live[0], backfill);
+  assert.deepEqual(keepPositions([reverse, backfill, next], keys, rankingKey), [next, backfill, reverse]);
+  assert.deepEqual(keepPositions([reverse, b], keys, rankingKey), [reverse, b]);
+  assert.deepEqual(keepPositions([backfill, reverse, b], [...keys, rankingKey(backfill)], rankingKey, 2), [reverse, b, backfill]);
+  // A new pair for BTC cannot take over its existing lead when ETH drops out.
+  const other = { ...b, long: b.short, short: b.long };
+  assert.deepEqual(keepPositions([other, b], keys, rankingKey, 0), [b, other]);
+  assert.deepEqual(keepPositions([], keys, rankingKey), []);
+  const relisted = { ...next, long: { ...next.long, listedAt: now } };
+  assert.deepEqual(keepPositions([backfill, relisted, b, reverse], keys, rankingKey), [backfill, b, reverse, relisted]);
+});
+
+test('a reading slot retains an eligible pair outside the top three, never a stale, rejected or relisted pair', () => {
+  const a = row('ETH', .008), b = row('BTC', .005), c = row('SOL', .004);
+  const displayed = new Map([a, b, c].map(r => [r.base, rankingKey(r)]));
+  const next = row('ETH', .0018), other = row('ETH', .012), extra = row('NEW', .009);
+  Object.assign(other.short, { exchange: 'okx', takerFeeRate: .0005, takerFeeSource: 'okx-standard', takerFeeAt: now });
+  const current = [other, extra, c, b, next];
+  const retained = (rows, options = {}) => shortlistOpportunities(rows, true, budget, now, 30000,
+    { displayed, ...options }).leaders.map(item => item.row);
+  assert.deepEqual(retained(current), [next, b, c]);
+  assert.deepEqual(retained(current.toReversed()), [next, b, c]);
+  assert.deepEqual(picks(current).leaders.map(item => item.row), [other, extra, b]);
+  for (const patch of [{ bidAskAt: now - 6000 }, { reduceOnly: true }, { listedAt: now }, { fundingRate: 0 }]) {
+    const changed = { ...next, short: { ...next.short, ...patch } };
+    assert.deepEqual(retained([changed, extra, b, c]), [extra, b, c], JSON.stringify(patch));
+  }
+  assert.deepEqual(retained([extra, b, c, next], {
+    depthReport: { items: { [perpetualSpreadKey(next)]: { status: 'insufficient' } } },
+  }), [extra, b, c]);
+});
 
 test('shortlist compares every matched direction, one per base, without moving manual rankings', () => {
   const rows = Array.from({ length: 40 }, (_, i) => row('S' + i, 0.0001, 0.1));

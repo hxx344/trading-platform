@@ -6,6 +6,7 @@ import type { CompiledScannerRanges } from './perpetual-scanner-filters.ts';
 import type { ScannerSort } from './perpetual-scanner-sort.ts';
 import { SCANNER_COLUMNS } from './perpetual-scanner.ts';
 import { stamp } from './PerpetualShared.tsx';
+import { RANKING_INTERVAL_SECONDS } from './use-perpetual-ranking-order.ts';
 
 export interface PerpetualStatusNoticesProps {
   paused: boolean;
@@ -16,6 +17,7 @@ export interface PerpetualStatusNoticesProps {
   dataGeneratedAt: number | undefined;
   dataStorageError: string | null | undefined;
   statusText: string;
+  order: { fixed: boolean; changeFixed: (fixed: boolean) => void; reorder: () => void } | null;
   transportText: string;
   totalItems: number;
   view: 'rank' | 'quotes';
@@ -88,6 +90,13 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
       <span><b>{totalItems}</b> {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'}</span>
       <span><b>{liveExchanges} / {exchangesLength}</b> 平台在线</span>
       <span>更新 {stamp(dataGeneratedAt)} 北京时间</span>
+      {props.order && <div className="perp-price-mode" role="group" aria-label="卡片与排行顺序" title="报价继续更新，失效组合及时移除">
+        <button type="button" className={!props.order.fixed ? 'active' : ''} aria-pressed={!props.order.fixed}
+          onClick={() => props.order?.changeFixed(false)}>每 {RANKING_INTERVAL_SECONDS} 秒重排</button>
+        <button type="button" className={props.order.fixed ? 'active' : ''} aria-pressed={props.order.fixed}
+          onClick={() => props.order?.changeFixed(true)}>固定顺序</button>
+        <button type="button" onClick={props.order.reorder}>立即重排</button>
+      </div>}
       <span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span>
     </div>
     {props.children}

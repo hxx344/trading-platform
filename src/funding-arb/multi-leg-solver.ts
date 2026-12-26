@@ -73,6 +73,8 @@ import {
 
 /** 全市场求解软时间上限（ms），确保在任何负载下均远低于 60ms，绝不阻塞 Node 事件循环。 */
 const SOLVE_TIME_BUDGET_MS = 45;
+/** 软时间预算生效前按拓扑池轮转保底评估的最少候选数，防止高并发 CPU 抢占导致单一腿数池被整批饿死。 */
+const MIN_GUARANTEED_PROPOSALS = 30;
 /** 所内多空对冲腿之间的最低正相关门槛，杜绝负相关/无关腿伪造对冲。 */
 const MIN_INTRA_VENUE_HEDGE_CORR = 0.10;
 /** 作为保证金护盾腿允许容忍的最低单对年化费差（-20% APR），总体组合毛费差仍须严格 > 0。 */
@@ -127,6 +129,111 @@ interface TopologyProposal {
   heuristicScore: number;
 }
 
+interface CachedLegRateGrid {
+  readonly row: Float64Array;
+  readonly mask: Uint32Array;
+  readonly gridAligned: boolean;
+}
+
+interface CategoryEvalCache {
+  readonly gridLen: number;
+  readonly wordCount: number;
+  getLegRateGrid(assetKey: string, venue: FundingArbVenueId): CachedLegRateGrid | null;
+  getTupleCov(assetIndices: readonly number[]): TuplePsdCovariance | null;
+}
+
+function createCategoryEvalCache(
+  universe: CategoryReturnUniverse,
+  getLegSeries: MultiLegSolverOptions['getLegSeries'],
+): CategoryEvalCache {
+  const { cutoff, refBucketAt } = universe;
+  const gridLen = Math.floor((refBucketAt - cutoff) / FUNDING_ARB_STEP_MS) + 1;
+  const wordCount = (gridLen + 31) >>> 5;
+  const legGrids = new Map<string, CachedLegRateGrid | null>();
+  const tupleCovs = new Map<string, TuplePsdCovariance | null>();
+
+  return {
+    gridLen,
+    wordCount,
+    getLegRateGrid(assetKey: string, venue: FundingArbVenueId): CachedLegRateGrid | null {
+      if (!getLegSeries) return null;
+      const key = `${assetKey}\0${venue}`;
+      if (legGrids.has(key)) return legGrids.get(key) ?? null;
+      const series = getLegSeries(assetKey, venue);
+      if (!series || series.length === 0) {
+        legGrids.set(key, null);
+        return null;
+      }
+      const row = new Float64Array(gridLen);
+      const mask = new Uint32Array(wordCount);
+      const start = series.lowerBound(cutoff);
+      const end = series.upperBound(refBucketAt);
+      let gridAligned = true;
+      for (let idx = start; idx < end; idx++) {
+        const bucketTs = series.at(idx);
+        const offsetMs = bucketTs - cutoff;
+        if (offsetMs < 0 || offsetMs % FUNDING_ARB_STEP_MS !== 0) {
+          gridAligned = false;
+          continue;
+        }
+        const slot = offsetMs / FUNDING_ARB_STEP_MS;
+        if (slot >= 0 && slot < gridLen) {
+          row[slot] = series.rate(idx);
+          mask[slot >>> 5]! |= (1 << (slot & 31));
+        } else {
+          gridAligned = false;
+        }
+      }
+      const built: CachedLegRateGrid = { row, mask, gridAligned };
+      legGrids.set(key, built);
+      return built;
+    },
+    getTupleCov(assetIndices: readonly number[]): TuplePsdCovariance | null {
+      const key = assetIndices.join(',');
+      if (tupleCovs.has(key)) return tupleCovs.get(key) ?? null;
+      const built = computeTuplePsdCovariance(universe, assetIndices);
+      tupleCovs.set(key, built);
+      return built;
+    },
+  };
+}
+
+function computeGridPairSampledMean(
+  gLong: CachedLegRateGrid,
+  gShort: CachedLegRateGrid,
+  cutoff: number,
+  wordCount: number,
+  window: FundingArbWindow,
+): number | null {
+  const minSamples = FUNDING_ARB_WINDOW_RULES[window].minSamples;
+  let n = 0;
+  let sum = 0;
+  let firstSlot = -1;
+  let lastSlot = -1;
+  const rowL = gLong.row;
+  const rowS = gShort.row;
+  for (let w = 0; w < wordCount; w++) {
+    let word = gLong.mask[w]! & gShort.mask[w]!;
+    if (word === 0) continue;
+    const base = w << 5;
+    while (word !== 0) {
+      const lsb = word & -word;
+      const slot = base + (31 - Math.clz32(lsb));
+      word ^= lsb;
+      if (n === 0) firstSlot = slot;
+      lastSlot = slot;
+      sum += rowS[slot]! - rowL[slot]!;
+      n++;
+    }
+  }
+  if (n < minSamples) return null;
+  if (((lastSlot - firstSlot) * FUNDING_ARB_STEP_MS) / 3_600_000 < FUNDING_ARB_WINDOW_RULES[window].minSpanHours) {
+    return null;
+  }
+  void cutoff;
+  return round6(sum / n);
+}
+
 function pairShareBounds(pairCount: MultiLegPairCount): { minShare: number; maxShare: number } {
   if (pairCount === 2) return { minShare: 0.20, maxShare: 0.80 };
   if (pairCount === 3) return { minShare: 0.16, maxShare: 0.65 };
@@ -178,11 +285,13 @@ function buildDirectedEdges(
   query: MultiLegQuery,
   evalNow: number,
   options: MultiLegSolverOptions,
+  evalCache: CategoryEvalCache,
 ): {
   allEdges: DirectedPairEdge[];
   byVenuePair: Map<string, DirectedPairEdge[]>;
   outgoingByVenue: Map<FundingArbVenueId, DirectedPairEdge[]>;
 } {
+  void evalNow;
   const { profiles } = universe;
   const holdFactor = 8760 / query.holdingHours;
   const allEdges: DirectedPairEdge[] = [];
@@ -197,12 +306,49 @@ function buildDirectedEdges(
     const positiveEdgesForAsset: DirectedPairEdge[] = [];
     const shieldEdgesForAsset: DirectedPairEdge[] = [];
 
+    const legMargins = new Array<ReturnType<typeof resolveVenueLegMargin>>(n);
+    const legCosts = new Array<ReturnType<typeof computeLegRoundTripCostBps>>(n);
+    for (let k = 0; k < n; k++) {
+      const leg = legs[k]!;
+      legMargins[k] = resolveVenueLegMargin(
+        leg.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides,
+      );
+      legCosts[k] = computeLegRoundTripCostBps(leg, query.execMode, query.varTier);
+    }
+
+    let pairQuickMeans: (number | null | undefined)[] | null = null;
+    const getQuickSampledMean = (iIdx: number, jIdx: number): number | null => {
+      if (!options.getLegSeries) return null;
+      if (!pairQuickMeans) pairQuickMeans = new Array<number | null | undefined>(n * n);
+      const cached = pairQuickMeans[iIdx * n + jIdx];
+      if (cached !== undefined) return cached;
+      const lLeg = legs[iIdx]!;
+      const sLeg = legs[jIdx]!;
+      const gL = evalCache.getLegRateGrid(assetKey, lLeg.venue);
+      const gS = evalCache.getLegRateGrid(assetKey, sLeg.venue);
+      let mean: number | null;
+      if (!gL || !gS) {
+        mean = null;
+      } else if (gL.gridAligned && gS.gridAligned) {
+        mean = computeGridPairSampledMean(gL, gS, universe.cutoff, evalCache.wordCount, query.window);
+      } else {
+        mean = computeQuickPairSampledMean(
+          options.getLegSeries(assetKey, lLeg.venue),
+          options.getLegSeries(assetKey, sLeg.venue),
+          universe.cutoff,
+          universe.refBucketAt,
+          query.window,
+        );
+      }
+      pairQuickMeans[iIdx * n + jIdx] = mean;
+      pairQuickMeans[jIdx * n + iIdx] = mean === null ? null : (mean === 0 ? 0 : round6(-mean));
+      return mean;
+    };
+
     for (let i = 0; i < n; i++) {
       const longLeg = legs[i]!;
-      const longMargin = resolveVenueLegMargin(
-        longLeg.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides,
-      );
-      const longCost = computeLegRoundTripCostBps(longLeg, query.execMode, query.varTier);
+      const longMargin = legMargins[i]!;
+      const longCost = legCosts[i]!;
 
       for (let j = 0; j < n; j++) {
         if (i === j) continue;
@@ -215,10 +361,8 @@ function buildDirectedEdges(
           if (!Number.isFinite(markRatio) || markRatio < 0.5 || markRatio > 2.0) continue;
         }
 
-        const shortMargin = resolveVenueLegMargin(
-          shortLeg.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides,
-        );
-        const shortCost = computeLegRoundTripCostBps(shortLeg, query.execMode, query.varTier);
+        const shortMargin = legMargins[j]!;
+        const shortCost = legCosts[j]!;
 
         const currentNetAnn = round6(shortLeg.annualized - longLeg.annualized);
         const settled = query.paybackBasis === 'hist'
@@ -229,13 +373,7 @@ function buildDirectedEdges(
           const st = options.lookupStability?.(assetKey, longLeg.venue, shortLeg.venue, query.window) ?? null;
           if (st?.sufficient) sampledMeanAnn = st.meanDiff;
           else if (!st && options.getLegSeries) {
-            sampledMeanAnn = computeQuickPairSampledMean(
-              options.getLegSeries(assetKey, longLeg.venue),
-              options.getLegSeries(assetKey, shortLeg.venue),
-              universe.cutoff,
-              universe.refBucketAt,
-              query.window,
-            );
+            sampledMeanAnn = getQuickSampledMean(i, j);
           }
         }
 
@@ -446,7 +584,7 @@ function generateTopologyProposals(
   // 1) 双所对冲篮子（2 Venues, 4 / 6 / 8 腿）
   if (wantDual) {
     for (let ui = 0; ui < sortedVenues.length; ui++) {
-      if (nowPerf() > deadlineMs) break;
+      if (ui >= 3 && pool4.length >= 16 && nowPerf() > deadlineMs) break;
       const u = sortedVenues[ui]!;
       for (let vi = ui + 1; vi < sortedVenues.length; vi++) {
         const v = sortedVenues[vi]!;
@@ -597,7 +735,7 @@ function generateTopologyProposals(
     // 2a) 6 腿 3 所有向环路：u -> v -> w -> u（以 u 为最小 venueIndex 唯一去重）
     if (want6) {
       for (let ui = 0; ui < sortedVenues.length; ui++) {
-        if (nowPerf() > deadlineMs) break;
+        if (ui >= 2 && pool6Multi.length >= 16 && nowPerf() > deadlineMs) break;
         const u = sortedVenues[ui]!;
         const uIdx = venueIndexOf(u);
         const outU = outgoingByVenue.get(u);
@@ -661,7 +799,7 @@ function generateTopologyProposals(
     // 2b) 8 腿多所（4 所有向环路 u->v->w->z->u + 3 所枢纽双环 u<->v & u<->w）
     if (want8) {
       // (i) 4 所连通有向环路：预建 2 跳路径 u -> v -> w，再在 (u, w) 间拼接
-      if (sortedVenues.length >= 4 && nowPerf() <= deadlineMs) {
+      if (sortedVenues.length >= 4) {
         interface TwoHopPath {
           e1: DirectedPairEdge;
           e2: DirectedPairEdge;
@@ -700,7 +838,7 @@ function generateTopologyProposals(
         }
 
         for (let ui = 0; ui < sortedVenues.length; ui++) {
-          if (nowPerf() > deadlineMs) break;
+          if (ui >= 2 && pool8Multi.length >= 12 && nowPerf() > deadlineMs) break;
           const u = sortedVenues[ui]!;
           const uIdx = venueIndexOf(u);
           for (let wi = 0; wi < sortedVenues.length; wi++) {
@@ -768,7 +906,7 @@ function generateTopologyProposals(
       }
 
       // (ii) 3 所 8 腿枢纽平衡图：枢纽所 u 同时对所 v 做双腿闭环、对所 w 做双腿闭环（u 持 2多+2空，v/w 各持 1多+1空）
-      if (nowPerf() <= deadlineMs) {
+      if (pool8Multi.length < 12 || nowPerf() <= deadlineMs) {
         for (let ui = 0; ui < sortedVenues.length; ui++) {
           const u = sortedVenues[ui]!;
           for (let vi = 0; vi < sortedVenues.length; vi++) {
@@ -848,14 +986,21 @@ function generateTopologyProposals(
     }
   }
 
-  const combined = [
-    ...pool4,
-    ...pool6Dual,
-    ...pool6Multi,
-    ...pool8Dual,
-    ...pool8Multi,
-  ];
-  combined.sort((a, b) => b.heuristicScore - a.heuristicScore);
+  const activePools = [pool4, pool6Dual, pool6Multi, pool8Dual, pool8Multi].filter(p => p.length > 0);
+  for (const p of activePools) {
+    p.sort((a, b) => b.heuristicScore - a.heuristicScore);
+  }
+  const combined: TopologyProposal[] = [];
+  let maxPoolLen = 0;
+  for (const p of activePools) {
+    if (p.length > maxPoolLen) maxPoolLen = p.length;
+  }
+  for (let rank = 0; rank < maxPoolLen; rank++) {
+    for (let pi = 0; pi < activePools.length; pi++) {
+      const item = activePools[pi]![rank];
+      if (item !== undefined) combined.push(item);
+    }
+  }
   return combined;
 }
 
@@ -882,6 +1027,7 @@ function evaluatePortfolioHistoryAndStability(
   avgIntraVenueCorr: number,
   currentWeightedNetAnn: number,
   options: MultiLegSolverOptions,
+  evalCache: CategoryEvalCache,
 ): HomogeneousHistoryEvaluation {
   const k = edges.length;
   const window = query.window;
@@ -922,14 +1068,12 @@ function evaluatePortfolioHistoryAndStability(
     }
   }
 
-  // 2) 在 2K 条单腿 15m 序列的全体共同时间桶上合成加权多腿费率序列
+  // 2) 在 2K 条单腿 15m 序列的全体共同时间桶上合成加权多腿费率序列（复用类别内单腿 15m 网格缓存，消除跨候选重复解码）
   let sampledStab: ReturnType<typeof computePairStabilityFromArrays> = null;
   let sampledPairMeans: number[] | null = null;
-  const getLegSeries = options.getLegSeries;
-  if (getLegSeries) {
+  if (options.getLegSeries) {
     const { cutoff, refBucketAt } = universe;
-    const gridLen = Math.floor((refBucketAt - cutoff) / FUNDING_ARB_STEP_MS) + 1;
-    const wordCount = (gridLen + 31) >>> 5;
+    const { gridLen, wordCount } = evalCache;
     const commonBucketMask = new Uint32Array(wordCount);
     const fullWords = gridLen >>> 5;
     for (let w = 0; w < fullWords; w++) commonBucketMask[w] = 0xffffffff;
@@ -939,32 +1083,15 @@ function evaluatePortfolioHistoryAndStability(
     let seriesOk = true;
     for (let p = 0; p < k; p++) {
       const e = edges[p]!;
-      const pairLegs = [e.longLeg, e.shortLeg] as const;
-      for (let side = 0; side < 2; side++) {
-        const leg = pairLegs[side]!;
-        const series: MultiLegSampleSeries | null | undefined = getLegSeries(e.assetKey, leg.venue);
-        if (!series || series.length === 0) {
-          seriesOk = false;
-          break;
-        }
-        const row = new Float64Array(gridLen);
-        const mask = new Uint32Array(wordCount);
-        const start = series.lowerBound(cutoff);
-        const end = series.upperBound(refBucketAt);
-        for (let idx = start; idx < end; idx++) {
-          const bucketTs = series.at(idx);
-          const offsetMs = bucketTs - cutoff;
-          if (offsetMs < 0 || offsetMs % FUNDING_ARB_STEP_MS !== 0) continue;
-          const slot = offsetMs / FUNDING_ARB_STEP_MS;
-          if (slot >= 0 && slot < gridLen) {
-            row[slot] = series.rate(idx);
-            mask[slot >>> 5]! |= (1 << (slot & 31));
-          }
-        }
-        for (let w = 0; w < wordCount; w++) commonBucketMask[w]! &= mask[w]!;
-        legRateRows[2 * p + side] = row;
+      const gLong = evalCache.getLegRateGrid(e.assetKey, e.longLeg.venue);
+      const gShort = evalCache.getLegRateGrid(e.assetKey, e.shortLeg.venue);
+      if (!gLong || !gShort) {
+        seriesOk = false;
+        break;
       }
-      if (!seriesOk) break;
+      for (let w = 0; w < wordCount; w++) commonBucketMask[w]! &= gLong.mask[w]! & gShort.mask[w]!;
+      legRateRows[2 * p] = gLong.row;
+      legRateRows[2 * p + 1] = gShort.row;
     }
 
     if (seriesOk) {
@@ -1095,6 +1222,7 @@ function optimizeAndEvaluateProposal(
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
   options: MultiLegSolverOptions,
+  evalCache: CategoryEvalCache,
 ): MultiLegCandidateRow | null {
   const { edges, venues, legCount, pairCount, topology, topologyLabel } = proposal;
   const k = edges.length;
@@ -1103,7 +1231,7 @@ function optimizeAndEvaluateProposal(
   const assetIndices = new Array<number>(k);
   for (let p = 0; p < k; p++) assetIndices[p] = edges[p]!.assetIdx;
 
-  const tupleCov = computeTuplePsdCovariance(universe, assetIndices);
+  const tupleCov = evalCache.getTupleCov(assetIndices);
   if (!tupleCov) return null;
 
   const { cov, corr, dailyVol } = tupleCov;
@@ -1509,6 +1637,7 @@ function optimizeAndEvaluateProposal(
     avgIntraVenueCorr,
     grossCurrentAnn,
     options,
+    evalCache,
   );
 
   let grossHistoryAnn: number | null = null;
@@ -2092,8 +2221,9 @@ export function solveMultiLegFundingArb(
   } else if (!options.getLegSeries) {
     diagnostics.degradedReason = '缺少 15 分钟盘口历史采样序列，暂无法估计跨标的收益协方差与单所保证金波动减震率';
   } else {
-    for (const cat of categories) {
-      if (nowPerf() > deadlineMs) break;
+    for (let catIdx = 0; catIdx < categories.length; catIdx++) {
+      const cat = categories[catIdx]!;
+      if (catIdx > 0 && dedupedCandidates.size > 0 && nowPerf() > deadlineMs) break;
       const universe = buildCategoryReturnUniverse(agedSnapshot, cat, query.window, {
         now: evalNow,
         alreadyAged: true,
@@ -2116,7 +2246,14 @@ export function solveMultiLegFundingArb(
         anchorMatchedInAnyCategory = true;
       }
 
-      const { byVenuePair, outgoingByVenue } = buildDirectedEdges(universe, query, evalNow, options);
+      const evalCache = createCategoryEvalCache(universe, options.getLegSeries);
+      const { byVenuePair, outgoingByVenue } = buildDirectedEdges(
+        universe,
+        query,
+        evalNow,
+        options,
+        evalCache,
+      );
       if (byVenuePair.size < 2) continue;
 
       const proposals = generateTopologyProposals(
@@ -2130,7 +2267,7 @@ export function solveMultiLegFundingArb(
       );
 
       for (let i = 0; i < proposals.length; i++) {
-        if ((i & 15) === 15 && nowPerf() > deadlineMs) break;
+        if (i >= MIN_GUARANTEED_PROPOSALS && (i & 15) === 15 && nowPerf() > deadlineMs) break;
         diagnostics.evaluatedTopologies++;
         const row = optimizeAndEvaluateProposal(
           proposals[i]!,
@@ -2139,6 +2276,7 @@ export function solveMultiLegFundingArb(
           anchorIdx,
           diagnostics,
           options,
+          evalCache,
         );
         if (!row) continue;
         const prev = dedupedCandidates.get(row.id);

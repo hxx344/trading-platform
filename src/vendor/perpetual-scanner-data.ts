@@ -52,6 +52,12 @@ interface ScannerDataSelectionEntry {
   seen: number;
 }
 
+// A cadence change can move a complete archive's next read forward. Use the
+// settlement phase so ordinary rolls to the following slot keep their identity.
+function settlementPhase(quote: PerpetualQuote) {
+  const minutes = Math.round((quote.fundingIntervalHours ?? 0) * 60);
+  return minutes > 0 && quote.nextFundingAt ? Math.floor(quote.nextFundingAt / 60_000) % minutes : null;
+}
 function sameScannerDataLegIdentity(left: PerpetualQuote, right: PerpetualQuote): boolean {
   return left.base === right.base && left.quoteCurrency === right.quoteCurrency
     && (left.marketId ?? null) === (right.marketId ?? null) && (left.multiplier ?? 1) === (right.multiplier ?? 1)
@@ -59,6 +65,7 @@ function sameScannerDataLegIdentity(left: PerpetualQuote, right: PerpetualQuote)
     && (left.collateralCurrency ?? null) === (right.collateralCurrency ?? null)
     && (left.settlementCurrency ?? null) === (right.settlementCurrency ?? null)
     && (left.metricsIdentity ?? null) === (right.metricsIdentity ?? null)
+    && (left.fundingIntervalHours ?? null) === (right.fundingIntervalHours ?? null) && settlementPhase(left) === settlementPhase(right)
     && (left.historyIdentity ?? null) === (right.historyIdentity ?? null);
 }
 
@@ -77,7 +84,8 @@ export function createScannerDataPairSelector() {
       return previous;
     }
     const identity = JSON.stringify([key, quote.base, quote.quoteCurrency, quote.marketId ?? null, quote.multiplier ?? 1,
-      quote.contractUnit ?? null, quote.collateralCurrency ?? null, quote.settlementCurrency ?? null, quote.historyIdentity ?? null, quote.metricsIdentity ?? null]);
+      quote.contractUnit ?? null, quote.collateralCurrency ?? null, quote.settlementCurrency ?? null, quote.historyIdentity ?? null, quote.metricsIdentity ?? null,
+      quote.fundingIntervalHours ?? null, settlementPhase(quote)]);
     const next = { key, quote, identity, listedAt, seen: revision };
     legs.set(key, next);
     return next;
@@ -156,7 +164,7 @@ export function scannerWindowMatches(value: FundingWindowTotal, forward: boolean
     && !listingChanged(short, forward ? value.shortListedAt : value.longListedAt);
 }
 /** Consumers never need to infer which direction a cached canonical sum uses. */
-export function scannerDataHistoryForPair(report: PerpetualScannerDataReport | null | undefined, pair: FundingHistoryPairRequest, hours: FundingWindowHours): FundingWindowTotal | undefined {
+export function scannerDataHistoryForPair(report: Pick<PerpetualScannerDataReport, 'history'> | null | undefined, pair: FundingHistoryPairRequest, hours: FundingWindowHours): FundingWindowTotal | undefined {
   const value = report?.history[scannerDataPairKey(pair)]?.[hours];
   if (!value) return undefined;
   const forward = pair.longKey < pair.shortKey;

@@ -56,6 +56,7 @@ function stabilityPattern(kind) {
 }
 
 async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0 } = {}) {
+  let streamId = 'stability-fixture';
   const bases = [...Array.from({ length: cold }, (_, i) => 'A' + i), 'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
   const venues = ['binance', 'bybit'];
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
@@ -94,7 +95,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
       }, resolvedMarket, liveNow);
     });
     return {
-      schemaVersion: 1, monitorId: 'perpetual', streamId: 'stability-fixture', sequence: 1, status: 'live',
+      schemaVersion: 1, monitorId: 'perpetual', streamId, sequence: 1, status: 'live',
       generatedAt: liveNow, staleAfterMs: 60_000, exchanges, quotes,
     };
   };
@@ -175,16 +176,100 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   const monitor = { state: () => ({ markets: ['perpetual'], anthropic: null }), perpetual: () => collector };
   const site = await serve(t, () => ({ views: { ...homeViews('nonempty'), monitor } }));
   const page = await openPage(t, browser, site), requests = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/perpetual/scanner-data')) requests.push(request.postDataJSON());
+  });
   if (cold) {
-    page.on('request', request => {
-      if (request.url().endsWith('/perpetual/scanner-data')) requests.push(request.postDataJSON());
-    });
     await page.addInitScript(() => localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' } })));
   }
   await page.addInitScript(() => { window.EventSource = class { close() {} }; });
   await page.goto(site.origin + '/#/monitor');
-  return { page, requests };
+  return { page, requests, catalog, rotate: () => { streamId += '-new'; } };
 }
+
+test('重开先显示上次匹配的只读排行，随后只补待回补及换代合约', async t => {
+  const { page, requests, catalog } = await openStabilityWorkspace(t, { cold: 1 });
+  const live = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
+  await live.waitFor();
+  const rawReads = [];
+  page.on('request', request => { if (request.url().endsWith('/perpetual/funding-history')) rawReads.push(request.url()); });
+  await page.waitForFunction(() => localStorage.getItem('market-monitor:funding-preview:v1'));
+  const hold = Promise.withResolvers();
+  const quote = '**/api/monitor/perpetual/quote';
+  await page.route(quote, async route => { await hold.promise; await route.continue(); });
+  requests.length = 0;
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const preview = page.getByRole('region', { name: '上次资金费排行' });
+  try {
+    await preview.waitFor();
+    assert.match(await preview.innerText(), /上次匹配 1 \/ 10 组/);
+    assert.match(await preview.innerText(), /北京时间.*只读快照/);
+    assert.match(await preview.innerText(), /STEADY[\s\S]*Binance[\s\S]*Bybit[\s\S]*\+0\.0250%[\s\S]*90%/);
+    assert.equal(await preview.locator('button, a, input').count(), 0);
+    assert.equal(await live.count(), 0);
+    assert.equal(requests.length, 0);
+    for (const size of [{ width: 1280, height: 800 }, mobile]) {
+      await page.setViewportSize(size);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    }
+  } finally { hold.resolve(); }
+  await live.waitFor();
+  await preview.waitFor({ state: 'detached' });
+  assert.match(await live.locator('[data-history-hours="24"]').innerText(), /%/);
+  assert.equal(rawReads.length, 0);
+  await page.unroute(quote);
+  assert.ok(requests.some(r => r.pairs.some(p => p.base === 'A0')));
+  assert.ok(requests.every(r => !r.metrics && r.pairs.every(p => p.base === 'A0')), JSON.stringify(requests));
+  // A new document in the same browser has no in-memory scanner instance.
+  const next = await page.context().newPage();
+  await next.addInitScript(() => { window.EventSource = class { close() {} }; });
+  const changed = catalog.get('bybit:CAPUSDT');
+  changed.listedAt += DAY;
+  const calls = [];
+  next.on('request', req => { if (req.url().endsWith('/perpetual/scanner-data')) calls.push(req.postDataJSON()); });
+  await next.goto(page.url());
+  await next.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor({ timeout: 6000 });
+  assert.ok(calls.some(r => r.metrics && r.pairs.some(p => p.base === 'CAP')));
+  assert.ok(calls.some(r => !r.metrics && r.pairs.some(p => p.base === 'CAP')));
+  assert.ok(calls.every(r => r.pairs.every(p => ['A0', 'CAP'].includes(p.base))));
+});
+
+test('完整历史刷新零请求，换行情流或禁用本地数据库回退正常读取，旧偏好和拒读撤下快照', async t => {
+  const { page, requests, rotate } = await openStabilityWorkspace(t);
+  const row = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
+  const preview = page.getByRole('region', { name: '上次资金费排行' });
+  const key = 'market-monitor:funding-preview:v1';
+  await row.waitFor();
+  await page.waitForFunction(key => !!localStorage.getItem(key), key);
+  assert.equal(requests.length, 1);
+  requests.length = 0;
+  await page.reload();
+  await row.waitFor();
+  assert.equal(requests.length, 0);
+  rotate();
+  await page.reload();
+  await row.waitFor();
+  assert.equal(requests.length, 1);
+  const quote = '**/api/monitor/perpetual/quote';
+  const hold = Promise.withResolvers();
+  await page.route(quote, async route => { await hold.promise; await route.continue(); });
+  await page.evaluate(() => localStorage.setItem('market-monitor:perpetual-scanner-sort:v1', JSON.stringify({ column: 'fundingSpread', direction: 'asc' })));
+  await page.addInitScript(() => Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('Blocked', 'SecurityError'); } }));
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  try {
+    await page.locator('[data-funding-stability-toggle][aria-pressed=true]').waitFor();
+    assert.equal(await preview.count(), 0);
+  } finally { hold.resolve(); }
+  await row.waitFor();
+  assert.equal(requests.length, 2);
+  await page.unroute(quote);
+  const reject = Promise.withResolvers();
+  await page.route(quote, async route => { await reject.promise; await route.fulfill({ status: 403, json: { message: '入口不可用' } }); });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  try { await preview.waitFor(); } finally { reject.resolve(); }
+  await preview.waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+});
 
 test('全目录前 180 对待回补，成交额筛选和历史分开读取，尾部合格组合直接入榜', async t => {
   const { page, requests } = await openStabilityWorkspace(t, { cold: 180 });

@@ -9,6 +9,10 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
+const scannerKeys = ['market-monitor:scanner-scope:v1', 'market-monitor:funding-preview:v1'];
+const seedScanner = page => page.evaluate(keys => keys.forEach(key => localStorage.setItem(key, 'cached')), scannerKeys);
+const scannerValues = page => page.evaluate(keys => keys.map(key => localStorage.getItem(key)), scannerKeys);
+
 async function logout(page, all) {
   const panel = page.getByRole('region', { name: '登录会话' });
   const button = panel.getByRole('button', { name: all ? '注销全部设备' : '退出登录' });
@@ -38,6 +42,7 @@ for (const all of [false, true]) for (const first401 of [true, false]) {
     const status = page.getByRole('region', { name: '登录会话' });
     await visibleText(status, /共 1 个会话/);
     broken = true;
+    await seedScanner(page);
     const path = all ? '/api/session/logout-all' : '/api/session/logout';
     const writes = [];
     page.on('request', req => { if (new URL(req.url()).pathname === path) writes.push(req.method()); });
@@ -59,6 +64,7 @@ for (const all of [false, true]) for (const first401 of [true, false]) {
     await req.fulfill({ response: result });
     const warning = page.getByRole('dialog', { name: '会话提示' });
     await visibleText(warning, /当前服务中已失效.*服务重启后可能恢复/);
+    assert.deepEqual(await scannerValues(page), [null, null]);
     if (!first401) await poll();
     assert.deepEqual(writes, ['POST']);
     assert.equal(new URL(page.url()).hash, '#/settings');
@@ -74,9 +80,11 @@ for (const all of [false, true]) for (const first401 of [true, false]) {
     await page.goto(site.origin + '/#/settings');
     await visibleText(status, /共 1 个会话/);
     const success = page.waitForResponse(res => new URL(res.url()).pathname === path);
+    await seedScanner(page);
     await logout(page, all);
     assert.equal((await success).status(), 200);
     await page.waitForURL(site.origin + '/');
+    assert.deepEqual(await scannerValues(page), [null, null]);
     assert.equal(writes.length, 2);
   });
 }
@@ -86,14 +94,17 @@ test('#85 普通网络失败可重试，注销请求 401 显示会话过期', as
   const page = await openPage(t, browser, site);
   await page.goto(site.origin + '/#/settings');
   const target = '**/api/session/logout';
+  await seedScanner(page);
   await page.route(target, route => route.abort('failed'), { times: 1 });
   const panel = await logout(page, false);
   await panel.getByRole('alert').waitFor();
+  assert.deepEqual(await scannerValues(page), ['cached', 'cached']);
   assert.equal(await page.getByRole('dialog').count(), 0);
   assert.ok(await panel.getByRole('button', { name: '退出登录' }).isEnabled());
   await page.route(target, route => json(route, { message: '替身会话已失效' }, 401), { times: 1 });
   await logout(page, false);
   await visibleText(panel.getByRole('alert'), /替身会话已失效/);
+  assert.deepEqual(await scannerValues(page), [null, null]);
   await page.getByText(/会话已失效，请刷新页面重新登录/).waitFor();
 });
 });

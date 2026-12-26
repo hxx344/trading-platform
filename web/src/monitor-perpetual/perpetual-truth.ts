@@ -3,6 +3,7 @@ import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } f
 import { scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
+import { matchesSettledDays } from './perpetual-stability-match.ts';
 
 export const PERPETUAL_TRUTH_PREFS_KEY = 'market-monitor:perpetual-truth:v1';
 export const DEFAULT_TARGET_NOTIONAL = 20_000;
@@ -203,11 +204,8 @@ export function evaluateFundingStabilityFilter(
   if (!s30 || s30.status === 'pending') return 'pending';
   if (s30.status !== 'ready' || !s30.metrics || s30.validDays !== 30) return 'missing';
 
-  const m30 = s30.metrics;
   if (filter.requirePositiveNet30d && (s30.netPercent === null || s30.netPercent <= 0)) return 'reject';
-  if (filter.minPositiveRatio30d !== null && m30.positiveRatio * 100 + 1e-9 < filter.minPositiveRatio30d) return 'reject';
-  if (filter.maxLongestNegativeDays30d !== null && m30.longestNegativeDays > filter.maxLongestNegativeDays30d) return 'reject';
-  if (filter.maxDrawdown30dPercent !== null && m30.maxDrawdownPercent > filter.maxDrawdown30dPercent + 1e-9) return 'reject';
+  if (!matchesSettledDays(s30.metrics, 30, filter)) return 'reject';
 
   const need7d = filter.minPositiveRatio7d !== null || filter.requirePositiveNet7d;
   if (need7d) {
@@ -215,7 +213,7 @@ export function evaluateFundingStabilityFilter(
     if (!s7 || s7.status === 'pending') return 'pending';
     if (s7.status !== 'ready' || !s7.metrics || s7.validDays !== 7) return 'missing';
     if (filter.requirePositiveNet7d && (s7.netPercent === null || s7.netPercent <= 0)) return 'reject';
-    if (filter.minPositiveRatio7d !== null && s7.metrics.positiveRatio * 100 + 1e-9 < filter.minPositiveRatio7d) return 'reject';
+    if (!matchesSettledDays(s7.metrics, 7, filter)) return 'reject';
   }
   return 'match';
 }

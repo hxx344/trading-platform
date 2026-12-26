@@ -120,6 +120,9 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
       if (funding) for (const [key, pair] of requested) {
         const long = funding[pair.longKey], short = funding[pair.shortKey];
         const problem = [long, short].find(leg => leg?.error || leg?.status === 'error');
+        const scheduled = fullArchive && !problem && !errors.size && [long, short].every(leg =>
+          leg?.status === 'ready' && leg.backfillComplete === true && leg.schedule
+          && Number.isSafeInteger(leg.nextRefreshAt) && leg.nextRefreshAt > now);
         const canCache = Boolean(long && short && long.coverage && short.coverage);
         const byShort = canCache ? pairCache.get(long) : undefined;
         const cachedEntry = byShort?.get(short);
@@ -166,6 +169,11 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
                 ...(fixStability ? { stability: { ...total.stability, status: 'error', reason } } : {}),
               };
             }
+          }
+          // Read the live deadlines, never cache them in the pair's WeakMap.
+          if (scheduled && total.status === 'ready' && (!withStability || total.stability?.status === 'ready')) {
+            const due = Math.min(long.nextRefreshAt, short.nextRefreshAt, total.freshUntil);
+            if (Number.isSafeInteger(due) && due > now) total = { ...total, nextRefreshAt: due };
           }
           return [hours, total];
         }));

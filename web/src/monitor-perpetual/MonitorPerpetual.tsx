@@ -67,6 +67,7 @@ import { PerpetualToolbar } from './PerpetualToolbar.tsx';
 import { PerpetualShortlist } from './PerpetualShortlist.tsx';
 import { PerpetualStatusNotices } from './PerpetualStatusNotices.tsx';
 import { PerpetualScannerTable } from './PerpetualScannerTable.tsx';
+import { CachedRanking, criteriaId, useCachedRanking } from './PerpetualCachedRanking.tsx';
 import { PerpetualAdvancedFilters, PerpetualMethodology } from './PerpetualAdvancedTools.tsx';
 
 const PerpetualHealth = lazy(() => import('./PerpetualHealth.tsx'));
@@ -87,8 +88,9 @@ const PerpetualVarQuoteBanner = lazy(() => import('./PerpetualVarDetail.tsx').th
 
 // Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
 
-export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, crossExAvailable = false, varScreenerAvailable = false }: {
+export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable = false, crossExAvailable = false, varScreenerAvailable = false }: {
   onExpired: () => void;
+  cacheRevision?: number | null;
   nativeSpreadAvailable?: boolean;
   crossExAvailable?: boolean;
   varScreenerAvailable?: boolean;
@@ -316,6 +318,9 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       hours.push(168);
     }
     if (scanner.columns.includes("fundingStability30d")) hours.push(72);
+    // The common stability view already reads both legs. Include the visible
+    // 24h total so returning to the table needs no raw settlement records.
+    if (scanner.columns.includes("history24h")) hours.push(24);
     return hours;
   }, [needsStabilityData, effectiveScannerSort?.column, truthPrefs.fundingStability.minPositiveRatio7d, truthPrefs.fundingStability.requirePositiveNet7d, scanner.columns]);
   const scannerRequirements = useMemo<ScannerDataRequirements>(() => {
@@ -353,7 +358,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     }
     return selectScannerPairs(hydrated);
   }, [selectScannerPairs, scannerPartition.backendPairs, scannerCandidates, quoteByKey]);
-  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && truthReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId);
+  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && truthReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId, readNow, truthPrefs.fundingStability);
   const effectiveScannerMetrics = useMemo(
     () => varModeActive || activeVarMetaByKey.size
       ? mergeEffectiveMetrics(scannerData?.metrics, activeVarMetrics, scannerPartition.unsupportedExtKeys)
@@ -518,6 +523,14 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
   }, [opportunitiesActive, quoteSelection, filters.priceMode, now, data?.staleAfterMs]);
   const groups = useMemo(() => view === "rank" && scanner.groupByBase ? groupScannerRows(ranking) : null, [view, scanner.groupByBase, ranking]);
   const itemPageSize = groups ? SCANNER_GROUP_PAGE_SIZE : 30;
+  const cacheable = opportunitiesActive && view === "rank" && fundingSort && !varModeActive && !paused && rangesReady
+    && sortReady && truthReady && ranges.valid && search === filters.search;
+  const criteria = useMemo(() => cacheable ? criteriaId({ cacheRevision, rankingFilters, scanner, rangeInputs, activeSort,
+    truthPrefs, qualityBudget, capitalAssumptions, hubPair }) : null,
+  [cacheable, cacheRevision, rankingFilters, scanner, rangeInputs, activeSort, truthPrefs, qualityBudget, capitalAssumptions, hubPair]);
+  const cachedRanking = useCachedRanking({ criteria, data, now, interrupted: !!error || connection === 'error' || !!scannerError,
+    total: categoryRanking.length, matched: ranking.length, pending: rangeSelection.pending + stabilitySelection.pending + truthSelection.pending,
+    candidates: candidateRanking, leaders: groups ? groups.slice(0, itemPageSize).map(group => group.lead) : ranking.slice(0, itemPageSize), report: scannerData });
   const totalItems = view === "rank" ? groups ? groups.length : ranking.length : quoteSelection.keys.length;
   const totalPages = Math.max(1, Math.ceil(totalItems / itemPageSize));
   const visiblePage = Math.max(1, Math.min(paused ? inspection.page : page, totalPages));
@@ -546,7 +559,14 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
   const lastShownKey = openPageGroup ? perpetualSpreadKey(shownChildren ? openPageGroup.others[shownChildren - 1] : openPageGroup.lead) : null;
   const pageFundingHistoryPairs = useMemo(() => rows.flatMap(row => isVariationalRow(row) ? [] : [{ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`,
     longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt }]), [rows]);
-  const { report: fundingHistoryReport, error: fundingHistoryError } = usePerpetualFundingHistory(pageFundingHistoryPairs, opportunitiesActive && view === "rank" && pageFundingHistoryPairs.length > 0 && (scanner.columns.some(column => column === "history24h" || column === "history7d" || column === "history30d" || column === "fundingStability30d") || paused), onExpired);
+  const needPageHistory = paused || scanner.columns.some(column => {
+    const hours = scannerRequirements.historyHours;
+    if (column === "fundingStability30d") return !scannerRequirements.stability || !hours.includes(72) || !hours.includes(168) || !hours.includes(720);
+    return (column === "history24h" && !hours.includes(24)) || (column === "history7d" && !hours.includes(168))
+      || (column === "history30d" && !hours.includes(720));
+  });
+  const { report: fundingHistoryReport, error: fundingHistoryError } = usePerpetualFundingHistory(pageFundingHistoryPairs,
+    opportunitiesActive && view === "rank" && pageFundingHistoryPairs.length > 0 && needPageHistory, onExpired);
   const pageMetricPartition = useMemo(() => {
     const eligibleRows = rows.filter(row => !delistingDue(row.long, now) && !delistingDue(row.short, now));
     const rawPairs = eligibleRows.map(row => ({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` }));
@@ -865,6 +885,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       onToggleCrossExHyperliquid={toggleCrossExHyperliquid}
       onToggleFundingStability={toggleFundingStability}
     />
+    {cachedRanking ? <CachedRanking preview={cachedRanking} interrupted={!!error || connection === 'error'}/> : <>
     <PerpetualStatusNotices
       paused={paused || connection === 'paused'}
       interrupted={connection === 'error'}
@@ -923,6 +944,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
         ? <PerpetualShortlist rows={truthSelection.matching} funding={fundingSort} budget={qualityBudget}
             venues={venues} now={now} readNow={readNow} staleAfterMs={data.staleAfterMs} pending={rangeSelection.pending + stabilitySelection.pending + truthSelection.pending}
             depthReport={depthReport} qualityReport={qualityReport} scannerHistory={scannerRequirements.stability ? scannerData?.history : undefined}
+            scannerHistoryHours={scannerRequirements.historyHours}
             fundingStabilityFilter={stabilityFilterActive ? truthPrefs.fundingStability : null} targetNotional={truthPrefs.targetNotional}
             onInspect={row => inspect(row, false, 'execution', false, true)} onExpired={onExpired}/> : null}
     </PerpetualStatusNotices>
@@ -1037,7 +1059,8 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
         onFocusGroupSearch={base => { updateFilters({ search: base }); setOpenGroup(base); }}
       />
     </div>
-    {view === "rank" ? <p className="scanner-data-note">点行看 K 线，勾选行首暂停列表并查看组合。点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，历史每 5 分钟更新，首次回补期间显示采集状态。展开组合可查看双腿累计与成本估算。</p> : null}
+    </>}
+    {view === "rank" ? <p className="scanner-data-note">点行看 K 线，勾选行首暂停列表并查看组合。点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，完整归档按下次结算更新，其他历史通常每 5 分钟复查。重开时先显示上次匹配快照，实时排行只采用当前有效数据。展开组合可查看双腿累计与成本估算。</p> : null}
     <details className="scanner-tools" open={toolsOpen} onToggle={event => { const open = event.currentTarget.open; setToolsOpen(open); if (open) setToolsVisited(true); }}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
       <PerpetualAdvancedFilters
         filters={filters}

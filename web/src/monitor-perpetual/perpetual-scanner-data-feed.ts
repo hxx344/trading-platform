@@ -1,9 +1,13 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-data-feed.ts（提交 c84ba27）。改动：资金费历史、市场指标与
 // 汇总数据的类型和函数指向 src/vendor 的副本。
-import type { FundingWindowHours, FundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
+import { fundingTotalIsFresh, type FundingWindowHours, type FundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 import { confirmedListing } from '../../../src/vendor/perpetual-price-history.ts';
 import { readAccessDenied } from '../live-resource.ts';
 import { READ_SESSION_EXPIRED } from '../shared/read-cache-events.ts';
+import { resetScannerStorage, SCANNER_RESET } from '../shared/scanner-cache-scope.ts';
+import { MAX_RETENTION_MS, scannerStore, type ScannerStore } from './perpetual-scanner-store.ts';
+import { restoreSettledDecisions, settledDecisions } from './perpetual-stability-match.ts';
+import type { FundingStabilityFilter } from './perpetual-truth.ts';
 import { backgroundReadDelay } from '../shared/read-activity.ts';
 import { pairReadBudget, readPairBatches } from './perpetual-pair-batches.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
@@ -59,6 +63,7 @@ export function isPerpetualScannerDataReport(input: unknown): input is Perpetual
         if (!HOURS.includes(Number(hours) as FundingWindowHours) || !object(raw) || raw.hours !== Number(hours)
           || !['ready', 'pending', 'partial', 'stale', 'error', 'unsupported'].includes(String(raw.status)) || typeof raw.reason !== 'string'
           || [raw.longListedAt, raw.shortListedAt].some(at => at != null && !confirmedListing(at, generatedAt))
+          || (raw.nextRefreshAt !== undefined && (!timestamp(raw.nextRefreshAt) || !timestamp(raw.freshUntil) || Number(raw.nextRefreshAt) > Number(raw.freshUntil)))
           || (raw.asOf !== null && !timestamp(raw.asOf)) || (raw.freshUntil !== undefined && !timestamp(raw.freshUntil)) || !timestamp(raw.longCount) || !timestamp(raw.shortCount)) return false;
         return ['longPercent', 'shortPercent', 'netPercent'].every(field => raw[field] === null || (typeof raw[field] === 'number' && Number.isFinite(raw[field])))
           && (raw.status !== 'ready' || (raw.asOf !== null && raw.longPercent !== null && raw.shortPercent !== null && raw.netPercent !== null))
@@ -98,6 +103,8 @@ export interface ScannerDataFeedOptions {
   onLoading: (loading: boolean) => void;
   cache?: PerpetualScannerDataCache;
   now?: () => number;
+  sourceNow?: () => number;
+  readFilter?: () => FundingStabilityFilter | undefined;
   schedule?: (callback: () => void, delay: number) => unknown;
   cancel?: (timer: unknown) => void;
   /** Defaults cover a full 500-contract host rotation before yielding a stall. */
@@ -219,11 +226,78 @@ export function metricRegistrationPairs(pairs: ScannerDataPair[], rejected?: Rea
   return result;
 }
 
+function historyDelay(value: FundingWindowTotal, generatedAt: number) {
+  const due = value.nextRefreshAt;
+  if (value.status !== 'ready' || !due || due <= generatedAt || due - generatedAt > MAX_RETENTION_MS) return HISTORY_REFRESH_MS;
+  return Math.max(POLL_MS, due - generatedAt);
+}
+
+/** Keep only finished public window/amount values. A miss, withdrawal or
+ * failed refresh must replace an earlier success on disk as well. */
+function encodeEntry(entry: Entry, generatedAt: number, now: number, filter?: FundingStabilityFilter): string | null {
+  if (!entry.identity || !generatedAt) return null;
+  const history = [...entry.history.values()].flatMap(slot => {
+    const value = slot.value;
+    if (!slot.terminal || slot.failure || slot.nextReadAt <= now || !value
+      || !['ready', 'partial', 'unsupported'].includes(value.status)
+      || (value.stability && !['ready', 'partial', 'unsupported'].includes(value.stability.status))) return [];
+    return [{ value, nextReadAt: slot.nextReadAt, decisions: settledDecisions(value, filter) }];
+  });
+  const slot = entry.metrics;
+  const metrics = slot?.terminal && !slot.failure && slot.nextReadAt > now && slot.value
+    && Object.values(slot.value).every(leg => leg.status === 'ready' && !leg.error && !leg.volume24h.error && !leg.openInterest.error)
+    ? { value: slot.value, nextReadAt: slot.nextReadAt } : undefined;
+  if (!history.length && !metrics) return null;
+  return JSON.stringify({ identity: entry.identity, long: entry.pair.longListedAt ?? null, short: entry.pair.shortListedAt ?? null,
+    generatedAt, writtenAt: now, history, metrics });
+}
+
+function restoreEntry(payload: string, key: string, entry: Entry, now: number, sourceNow: number): number {
+  try {
+    const saved = JSON.parse(payload);
+    const { longKey, shortKey, longListedAt, shortListedAt } = entry.pair;
+    if (!entry.identity || saved.identity !== entry.identity || saved.long !== (longListedAt ?? null) || saved.short !== (shortListedAt ?? null)
+      || !timestamp(saved.writtenAt) || saved.writtenAt > now || now - saved.writtenAt > MAX_RETENTION_MS
+      || !timestamp(saved.generatedAt) || saved.generatedAt > sourceNow + 5000
+      || !Array.isArray(saved.history) || saved.history.length > HOURS.length) return 0;
+    const windows: PerpetualScannerDataReport['history'][string] = {};
+    for (const { value } of saved.history) windows[value.hours as FundingWindowHours] = value;
+    const metrics = saved.metrics?.value ?? {};
+    if (!isPerpetualScannerDataReport({ schemaVersion: 1, generatedAt: saved.generatedAt, history: { [key]: windows }, metrics })) return 0;
+    // Respect both clocks. Reopening, reading another window, or a local clock
+    // change cannot turn a previously scheduled refresh into a new full TTL.
+    const deadline = (next: number, delay: number) => Math.min(next, now + saved.generatedAt + delay - sourceNow);
+    for (const { value, nextReadAt, decisions } of saved.history) {
+      const delay = historyDelay(value, saved.generatedAt);
+      const due = deadline(nextReadAt, delay);
+      if (!timestamp(nextReadAt) || due <= now || nextReadAt > saved.writtenAt + MAX_RETENTION_MS
+        || !['ready', 'partial', 'unsupported'].includes(value.status)
+        || (value.stability && !['ready', 'partial', 'unsupported'].includes(value.stability.status))
+        || (value.status === 'ready' && !fundingTotalIsFresh(value, sourceNow))
+        || !scannerWindowMatches(value, true, longListedAt, shortListedAt)) continue;
+      restoreSettledDecisions(value, decisions);
+      entry.history.set(value.hours, { value, nextReadAt: due, terminal: true, stabilityAttempted: !!value.stability });
+    }
+    if (saved.metrics && timestamp(saved.metrics.nextReadAt) && Object.keys(metrics).length === 2) {
+      const due = deadline(saved.metrics.nextReadAt, PERPETUAL_MARKET_METRICS_REFRESH_MS);
+      if (due > now && [longKey, shortKey].every(k => metrics[k]?.status === 'ready' && !metrics[k].error
+        && !metrics[k].volume24h.error && !metrics[k].openInterest.error && !predatesListing(metrics[k], k === longKey ? longListedAt : shortListedAt))) {
+        entry.metrics = { value: metrics, nextReadAt: due, terminal: true, round: 0 };
+      }
+    }
+    return entry.history.size || entry.metrics ? saved.generatedAt : 0;
+  } catch { return 0; }
+}
+
 /** One in-flight read per browser cache, independent retry clocks per pair. */
 export class PerpetualScannerDataCache {
   private historyBatch?: PerpetualScannerDataReport['historyBatch'];
   private peer?: PerpetualScannerDataCache;
-  constructor(peer?: PerpetualScannerDataCache) {
+  private store?: ScannerStore;
+  private restoring = false;
+  private restored?: Map<string, string>;
+  constructor(peer?: PerpetualScannerDataCache, store?: ScannerStore) {
+    this.store = store;
     if (peer) { this.peer = peer; peer.peer = this; }
   }
   private entries = new Map<string, Entry>();
@@ -248,6 +322,22 @@ export class PerpetualScannerDataCache {
   private lastReadAt = -Infinity;
   private idleSince?: number;
   private now = () => this.environment?.now?.() ?? Date.now();
+  private restore(key: string, entry: Entry, sourceNow: number) {
+    const payload = this.restored?.get(key);
+    if (!payload) return;
+    this.restored!.delete(key);
+    this.generatedAt = Math.max(this.generatedAt, restoreEntry(payload, key, entry, this.now(), sourceNow));
+  }
+  private persist(batch: Batch) {
+    if (!this.store) return;
+    const changes = new Map<string, string | null>();
+    const now = this.now();
+    const filter = [...this.subscribers].find(s => s.active)?.options.readFilter?.();
+    for (const [key, item] of batch.items) {
+      if (this.entries.get(key) === item.entry) changes.set(key, encodeEntry(item.entry, this.generatedAt, now, filter));
+    }
+    this.store.write(changes);
+  }
   private schedule = (callback: () => void, delay: number) => this.environment?.schedule?.(callback, delay) ?? setTimeout(callback, delay);
   private cancel = (timer: unknown) => {
     if (timer === undefined) return;
@@ -321,7 +411,11 @@ export class PerpetualScannerDataCache {
       const reset = relisted || predatesListing(previous.metrics?.value?.[leg], at) || [...previous.history.values()].some(({ value }) =>
         value && !scannerWindowMatches(value, true, pair.longListedAt, pair.shortListedAt));
       // Never coalesce a withdrawal with later successful additions.
-      if (reset) this.lastBuild = -Infinity;
+      if (reset) {
+        this.lastBuild = -Infinity;
+        this.restored?.delete(key);
+        this.store?.write(new Map([[key, null]]));
+      }
       const entry: Entry = reset
         ? { pair, identity: previous.identity, lastUsed: previous.lastUsed, history: new Map(), deferred: false }
         : { ...previous, pair, windows: undefined };
@@ -428,7 +522,7 @@ export class PerpetualScannerDataCache {
     for (const subscriber of this.subscribers) if (subscriber.active) {
       if (this.report && subscriber.delivered !== this.report) { subscriber.delivered = this.report; subscriber.options.onData(this.report); }
       subscriber.options.onError(this.failure || subscriber.warning || '');
-      subscriber.options.onLoading(Boolean(this.request || this.waiting.size));
+      subscriber.options.onLoading(Boolean(this.restoring || this.request || this.waiting.size));
     }
   }
   private needs(entry: Entry, requirements: ScannerDataRequirements): ScannerDataRequirements {
@@ -458,6 +552,23 @@ export class PerpetualScannerDataCache {
   private pump = () => {
     this.cancel(this.timer); this.timer = undefined;
     if (this.pauseIfUnused()) { if (this.publishTimer !== undefined) this.rebuild(); this.publish(); return; }
+    if (this.store && !this.restored) {
+      if (!this.restoring) {
+        this.restoring = true;
+        const store = this.store;
+        void store.read().catch(() => new Map<string, string>()).then(rows => {
+          if (this.store !== store) return;
+          this.restored = rows;
+          this.restoring = false;
+          const sourceNow = [...this.subscribers].find(s => s.active)?.options.sourceNow?.() ?? this.now();
+          for (const [key, entry] of this.entries) this.restore(key, entry, sourceNow);
+          this.rebuild();
+          this.pump();
+        });
+      }
+      this.publish();
+      return;
+    }
     if (this.request) { this.publish(); return; }
     const wait = this.lastReadAt + backgroundReadDelay(0) - this.now();
     if (wait > 0) { if (this.publishTimer !== undefined) this.rebuild(); this.timer = this.schedule(this.pump, wait); this.publish(); return; }
@@ -638,7 +749,7 @@ export class PerpetualScannerDataCache {
             terminal,
             stabilityAttempted: wantStability || merged.stability !== undefined,
             failure: window ? undefined : '历史窗口未返回',
-            nextReadAt: now + (!window ? FAILURE_MS : terminal ? HISTORY_REFRESH_MS : historyPoll),
+            nextReadAt: now + (!window ? FAILURE_MS : terminal ? historyDelay(window, report.generatedAt) : historyPoll),
           });
         }
         const effective = currentDemands.get(key)?.requirements ?? emptyRequirements();
@@ -685,7 +796,7 @@ export class PerpetualScannerDataCache {
     } catch (cause) {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
       if (readAccessDenied(cause)) {
-        if (this === browserCache || this === metricsCache) { browserCache?.clear(); metricsCache?.clear(); }
+        if (this === browserCache || this === metricsCache) resetScannerStorage();
         else this.clear();
         return;
       }
@@ -699,10 +810,15 @@ export class PerpetualScannerDataCache {
       this.batch = null; this.rebuild();
     } finally {
       this.cancel(request.timeout);
-      if (this.request === request) { this.request = null; this.batch = null; this.publish(); queueMicrotask(this.pump); }
+      if (this.request === request) {
+        this.persist(batch);
+        this.request = null; this.batch = null; this.publish(); queueMicrotask(this.pump);
+      }
     }
   }
   clear() {
+    this.store?.close?.();
+    this.store = undefined; this.restored = undefined; this.restoring = false;
     const request = this.request;
     this.request = null;
     if (request) { this.cancel(request.timeout); request.controller.abort(); }
@@ -722,7 +838,7 @@ export class PerpetualScannerDataCache {
     }
     // Idle tabs own no clocks or network requests. Expire lazily, before
     // binding a new selection. Existing slots keep their original deadlines.
-    if (this.idleSince !== undefined && (this.now() < this.idleSince || this.now() - this.idleSince >= HISTORY_REFRESH_MS)) this.clear();
+    if (this.idleSince !== undefined && (this.now() < this.idleSince || (!this.store && this.now() - this.idleSince >= HISTORY_REFRESH_MS))) this.clear();
     this.idleSince = undefined;
     const subscriber: Subscriber = { options, pairs: new Map(), requirements: emptyRequirements(), active: false, delivered: null };
     this.subscribers.add(subscriber);
@@ -738,6 +854,7 @@ export class PerpetualScannerDataCache {
         selectionKey = nextSelection; requirementsKey = nextRequirements;
         subscriber.requirements = JSON.parse(nextRequirements) as ScannerDataRequirements;
         subscriber.pairs = new Map((ranked ? pairs : JSON.parse(nextSelection) as ScannerDataPair[]).map(pair => [scannerDataPairKey(pair), pair]));
+        const sourceNow = options.sourceNow?.() ?? this.now();
         for (const [key, pair] of subscriber.pairs) {
           const entry = this.entries.get(key), identity = pair.identity ?? '';
           if (!entry || entry.identity !== identity) {
@@ -746,6 +863,7 @@ export class PerpetualScannerDataCache {
           } else entry.lastUsed = ++this.order;
           this.observeListing(pair.longKey, pair.longListedAt);
           this.observeListing(pair.shortKey, pair.shortListedAt);
+          if (!entry) this.restore(key, this.entries.get(key)!, sourceNow);
         }
         this.publishListingChanges();
         this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
@@ -778,6 +896,7 @@ export function clearPerpetualScannerDataCache() {
   currentStream = undefined;
 }
 globalThis.addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualScannerDataCache);
+globalThis.addEventListener?.(SCANNER_RESET, clearPerpetualScannerDataCache);
 
 export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, streamId?: string, metricsOnly = false) {
   if (options.cache || typeof window === 'undefined' || !streamId) {
@@ -787,8 +906,8 @@ export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, s
     clearPerpetualScannerDataCache();
     currentStream = streamId;
   }
-  metricsCache ??= createPerpetualScannerDataCache();
+  metricsCache ??= new PerpetualScannerDataCache(undefined, scannerStore('metrics', streamId));
   if (metricsOnly) return metricsCache.subscribe(options);
-  browserCache ??= new PerpetualScannerDataCache(metricsCache);
+  browserCache ??= new PerpetualScannerDataCache(metricsCache, scannerStore('history', streamId));
   return browserCache.subscribe(options);
 }

@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { resetScannerStorage } from '../shared/scanner-cache-scope.ts';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { CredentialReusePanel } from './CredentialReusePanel.tsx';
@@ -101,8 +102,10 @@ function SessionSettings({ onExpired }: { onExpired: () => void }) {
       if (all && !await dialog.confirm(`注销全部 ${data?.count ?? ''} 个登录会话？所有浏览器（包括本页）都要重新登录。`, { title: '注销全部设备', confirmLabel: '全部注销', tone: 'danger' })) return;
       if (!dialog.isAlive()) return;
       await api(all ? '/api/session/logout-all' : '/api/session/logout', { body: {} });
+      resetScannerStorage();
       window.location.assign('/');
     } catch (failure) {
+      if (failure instanceof ApiError && failure.code === 'session_not_persisted') resetScannerStorage();
       if (!dialog.isAlive()) return;
       // Gone from the running service but not from disk: the cookie is already cleared, so the page would soon fall back
       // to the login form and hide an inline message. Say it before leaving.

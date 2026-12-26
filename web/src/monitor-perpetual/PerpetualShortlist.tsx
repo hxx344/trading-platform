@@ -3,7 +3,8 @@ import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
 import { useMemo } from 'react';
 import type { PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
-import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
+import { fundingTotalIsFresh, fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
+import { scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { evaluateFundingReadiness, isShortTermFresh, pairQualityHistory, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
@@ -13,7 +14,7 @@ import { shortlistHistoryFailed, shortlistOpportunities } from './perpetual-shor
 import { DEFAULT_TARGET_NOTIONAL, formatNotionalTag, summarizeDepthEntry, type FundingStabilityFilter } from './perpetual-truth.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 
-export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, depthReport, qualityReport, scannerHistory, fundingStabilityFilter, targetNotional = DEFAULT_TARGET_NOTIONAL, onInspect, onExpired }: {
+export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow, staleAfterMs, pending, depthReport, qualityReport, scannerHistory, scannerHistoryHours, fundingStabilityFilter, targetNotional = DEFAULT_TARGET_NOTIONAL, onInspect, onExpired }: {
   rows: readonly PerpetualSpread[];
   funding: boolean;
   budget: QualityBudget;
@@ -25,6 +26,7 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
   depthReport?: PerpetualDepthVerifyReport | null;
   qualityReport?: PerpetualQualityReport | null;
   scannerHistory?: ScannerHistoryTotals;
+  scannerHistoryHours?: readonly number[];
   fundingStabilityFilter?: FundingStabilityFilter | null;
   targetNotional?: number;
   onInspect: (row: PerpetualSpread) => void;
@@ -39,8 +41,9 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
     base: row.base, longKey: row.long.exchange + ':' + row.long.symbol, shortKey: row.short.exchange + ':' + row.short.symbol,
     longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt,
   }));
-  // Share the existing leg cache. Only the three visible leaders need history.
-  const { report, error, failedKeys } = usePerpetualFundingHistory(pairs, funding && !!pairs.length, onExpired);
+  const totals = scannerHistory && scannerHistoryHours?.includes(24) && scannerHistoryHours.includes(168)
+    ? { history: scannerHistory } : null;
+  const { report, error, failedKeys } = usePerpetualFundingHistory(pairs, funding && !!pairs.length && !totals, onExpired);
   const name = (id: string) => venues.get(id)?.name ?? id;
   if (!rows.length && !pending) return null;
   return <section className="perp-picks" aria-label="优先核对">
@@ -66,9 +69,15 @@ export function PerpetualShortlist({ rows, funding, budget, venues, now, readNow
       <div className="spread-picks">
         {leaders.map(({ row, gross, net, cost, carry8h, bookAt, depthEntry, stability30d, stability7d }, i) => {
           const pair = pairs[i]!;
-          const past = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 24, now) : null;
-          const past7d = funding ? fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], 168, now) : null;
-          const failed = shortlistHistoryFailed(pair, failedKeys, !report && !!error);
+          const windowFor = (hours: 24 | 168) => {
+            if (!totals) return fundingWindowTotal(report?.legs[pair.longKey], report?.legs[pair.shortKey], hours, now);
+            const total = scannerDataHistoryForPair(totals, pair, hours);
+            if (!total) return fundingWindowTotal(undefined, undefined, hours, now);
+            return total.status === 'ready' && !fundingTotalIsFresh(total, now) ? { ...total, status: 'stale' } : total;
+          };
+          const past = funding ? windowFor(24) : null;
+          const past7d = funding ? windowFor(168) : null;
+          const failed = !totals && shortlistHistoryFailed(pair, failedKeys, !report && !!error);
           const comparison = past ? !failed && past.status === 'ready' ? past.netPercent : null : carry8h;
           const comparison7d = past7d && !failed && past7d.status === 'ready' ? past7d.netPercent : null;
           const covered = comparison !== null && comparison > cost;

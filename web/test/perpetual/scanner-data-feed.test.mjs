@@ -1132,3 +1132,133 @@ test('首个上市日迟于已取得的成交额，撤回旧指标，重新返�
   assert.equal(amounts.reports.at(-1).metrics[p.longKey].volume24h.value, null);
   assert.equal(amounts.reports.at(-1).metrics[p.shortKey].status, 'ready');
 });
+
+function memoryStore() {
+  const rows = new Map(), writes = [];
+  return { rows, writes, read: async () => new Map(rows), write(changes) {
+    writes.push([...changes.keys()]);
+    for (const [key, value] of changes) {
+      if (value) rows.set(key, value);
+      else rows.delete(key);
+    }
+  } };
+}
+
+test('独立页面恢复 14,542 个方向的稳定度，保留原定时，之后仅写入变动项', async t => {
+  const { defaultStrictFundingStabilityFilter: strict, evaluateFundingStabilityFilter } = await import('../../src/monitor-perpetual/perpetual-truth.ts');
+  const time = runtime(), disk = memoryStore(), pairs = [];
+  const requirements = { metrics: false, historyHours: [72, 168, 720], stability: true };
+  for (let i = 0; i < 317; i++) {
+    const base = 'X' + i, count = i < 88 ? 8 : 7;
+    for (let a = 0; a < count; a++) for (let b = a + 1; b < count && pairs.length < 7271; b++) {
+      pairs.push({ base, longKey: 'v' + a + ':' + base, shortKey: 'v' + b + ':' + base, identity: base + ':' + a + ':' + b });
+    }
+  }
+  assert.equal(pairs.length, 7271);
+  const open = async () => {
+    const f = fixture(async request => {
+      const report = response(request);
+      report.historyBatch = 'archive';
+      report.generatedAt = time.now();
+      for (const [key, windows] of Object.entries(report.history)) for (const value of Object.values(windows)) {
+        value.freshUntil = NOW + 2 * HOUR;
+        value.nextRefreshAt = NOW + (key === scannerDataPairKey(pairs[1]) ? 600_000 : HOUR);
+        const days = value.hours / 24;
+        const metric = { positiveDays: days, positiveRatio: 1, worstDayPercent: 0, longestNegativeDays: 0, maxDrawdownPercent: 0.05, meanDayPercent: 0.1 };
+        value.stability = { days, totalDays: days, validDays: days, status: 'ready', reason: '', forward: metric, reverse: { ...metric, positiveDays: 0, positiveRatio: 0 } };
+      }
+      return report;
+    }, { cache: new PerpetualScannerDataCache(undefined, disk), time, readFilter: () => strict });
+    t.after(() => f.feed.stop());
+    f.feed.setSelection(pairs, requirements, true);
+    f.feed.setActive(true);
+    await settle();
+    await time.advance(200);
+    return f;
+  };
+  const first = await open();
+  assert.equal(first.requests.length, 32);
+  assert.equal(disk.rows.size, 7271);
+  const saved = JSON.parse(disk.rows.get(scannerDataPairKey(pairs[0])));
+  assert.deepEqual(saved.history.find(item => item.value.hours === 720).decisions.map(d => d.pass), [true, false]);
+  first.feed.stop();
+  await time.advance(320_000);
+  disk.writes.length = 0;
+  const second = await open();
+  assert.equal(second.requests.length, 0);
+  assert.equal(disk.writes.length, 0);
+  const current = second.reports.at(-1);
+  assert.equal(current.progress.completed, 7271);
+  const row = { base: 'X0', long: { exchange: 'v0', symbol: 'X0' }, short: { exchange: 'v1', symbol: 'X0' } };
+  const filter = { ...strict, requirePositiveCurrent8h: false };
+  const check = (row, f, now = time.now()) => evaluateFundingStabilityFilter(row, f, current, now);
+  assert.equal(check(row, filter), 'match');
+  assert.equal(check(row, { ...filter, maxDrawdown30dPercent: 0.04 }), 'reject');
+  assert.equal(check(row, strict), 'reject');
+  assert.equal(check({ ...row, long: row.short, short: row.long }, filter), 'reject');
+  assert.equal(check(row, filter, NOW + 2 * HOUR + 1), 'missing');
+  await time.advance(NOW + 600_000 - time.now());
+  assert.deepEqual(second.requests.map(r => r.request.pairs.map(scannerDataPairKey)), [[scannerDataPairKey(pairs[1])]]);
+  assert.deepEqual(disk.writes, [[scannerDataPairKey(pairs[1])]]);
+  second.feed.stop();
+  pairs[8] = { ...pairs[8], identity: 'changed' };
+  pairs[3] = { ...pairs[3], longListedAt: NOW - 800 * HOUR };
+  disk.rows.set(scannerDataPairKey(pairs[10]), '{');
+  const third = await open();
+  // All seven pairs sharing v0:X0 must be retired on discovery of its listing.
+  assert.deepEqual(third.requests.flatMap(r => r.request.pairs.map(scannerDataPairKey)),
+    [...pairs.slice(0, 7), pairs[8], pairs[10]].map(scannerDataPairKey));
+});
+
+test('恢复不能续期指标或错误窗口，失效、读取失败和旧异步返回均不会覆盖新状态', async t => {
+  const time = runtime(), store = memoryStore(), p = pair(0), key = scannerDataPairKey(p);
+  const open = (s = store, load = undefined, options = {}) => {
+    const cache = new PerpetualScannerDataCache(undefined, s);
+    const f = fixture(load, { cache, time, ...options });
+    t.after(() => f.feed.stop());
+    f.feed.setSelection([p], all);
+    f.feed.setActive(true);
+    return { ...f, cache };
+  };
+  const initial = open();
+  await settle(); initial.feed.stop();
+  const saved = store.rows.get(key);
+  await time.advance(29_000);
+  const restored = open();
+  await settle();
+  assert.equal(restored.requests.length, 0);
+  await time.advance(1000);
+  assert.deepEqual(restored.requests[0].request.historyHours, []);
+  assert.equal(restored.requests[0].request.metrics, true);
+  restored.feed.stop();
+  await time.advance(270_000);
+  const failure = open(store, async () => { throw new Error('offline'); });
+  await settle();
+  assert.equal(store.rows.has(key), false);
+  failure.feed.stop();
+  const broken = open({ ...store, read: async () => { throw new Error('no storage'); } });
+  await settle();
+  assert.equal(broken.requests.length, 1);
+  broken.feed.stop();
+  const future = open(store, undefined, { sourceNow: () => NOW + 2 * HOUR });
+  await settle();
+  assert.equal(future.requests.length, 1);
+  future.feed.stop();
+  const hold = Promise.withResolvers();
+  const late = open({ ...store, read: () => hold.promise });
+  late.cache.clear();
+  hold.resolve(new Map([[key, saved]]));
+  await settle();
+  assert.equal(late.requests.length, 0);
+  assert.equal(late.reports.at(-1).history[key], undefined);
+});
+
+test('结算周期或相位变化停止复用原计划，按周期滚动和价格变化不影响缓存', () => {
+  const select = createScannerDataPairSelector();
+  const long = { exchange: 'a', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR };
+  const read = patch => select([{ base: 'BTC', long: { ...long, ...patch }, short: { ...long, exchange: 'b' } }]);
+  const first = read({});
+  assert.equal(read({ bid: 1, nextFundingAt: NOW + 16 * HOUR }), first);
+  assert.notEqual(read({ nextFundingAt: NOW + 7 * HOUR })[0].identity, first[0].identity);
+  assert.notEqual(read({ fundingIntervalHours: 1 })[0].identity, first[0].identity);
+});

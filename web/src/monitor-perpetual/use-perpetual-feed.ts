@@ -5,6 +5,8 @@
 // - paused（M-5a，照工作台）：展开组合详情时停掉连接，时钟照走，保留的报价按时过期。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
+import { readAccessDenied } from '../live-resource.ts';
+import { resetScannerStorage } from '../shared/scanner-cache-scope.ts';
 import { createPerpetualClock, parsePerpetualSnapshot, PerpetualRequestError, startPerpetualFeed, type PerpetualConnection } from './perpetual-feed.ts';
 import { createPerpetualDisplay, PERPETUAL_DISPLAY_INTERVAL_MS, PERPETUAL_SNAPSHOT_POLL_MS } from './perpetual-display.ts';
 import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
@@ -19,6 +21,7 @@ export async function readServiceSnapshot(signal: AbortSignal, onExpired: () => 
   try { value = await api<unknown>(PERPETUAL_QUOTE_PATH, { signal, timeoutMs: 12_000 }); }
   catch (error) {
     if (signal.aborted) throw error;
+    if (readAccessDenied(error) && !(error instanceof ApiError && error.status === 401)) resetScannerStorage();
     if (error instanceof ApiError && error.status === 401) { onExpired(); throw new PerpetualRequestError('登录已过期，请重新登录。'); }
     throw new PerpetualRequestError(error instanceof ApiError ? error.message : '无法读取合约行情，请检查网络与服务。');
   }

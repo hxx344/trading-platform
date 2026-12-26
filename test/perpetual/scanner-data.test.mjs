@@ -264,3 +264,30 @@ test('紧凑历史整批先验目录，限组合、腿数与窗口，复用同�
   row.long = { ...row.long, listedAt: NOW - 99 * HOUR };
   assert.equal(read(), undefined);
 });
+
+test('只有完整归档的有效窗口随较早一腿刷新，重新读取时截止时间按当次状态投影', () => {
+  const legs = Object.fromEntries(markets.map(({ exchange }, i) => [exchange + ':BTCUSDT', {
+    status: 'ready', records: records(0.0001 * (i + 1)), coverage: { from: NOW - 768 * HOUR, to: NOW },
+    schedule: { interval: HOUR, anchor: NOW }, freshUntil: NOW + HOUR, nextRefreshAt: NOW + (i ? 900_000 : HOUR),
+    error: '', backfillComplete: true,
+  }]));
+  const make = fullArchive => createPerpetualScannerDataService({ clock: () => NOW, fullArchive,
+    getSnapshot: () => ({ quotes: markets }), getMarket: exchange => markets.find(m => m.exchange === exchange), fundingHistory: { read: () => ({ legs }) } });
+  const service = make(true);
+  const read = (api = service) => api.read({ pairs: [pair], metrics: false, historyHours: [720], stability: true }).history[scannerDataPairKey(pair)][720];
+  assert.equal(read().nextRefreshAt, NOW + 900_000);
+  assert.equal(read(make(false)).nextRefreshAt, undefined);
+  const short = legs[pair.shortKey];
+  short.nextRefreshAt += 600_000;
+  assert.equal(read().nextRefreshAt, NOW + 1_500_000);
+  short.freshUntil = NOW + 60_000;
+  assert.equal(read().nextRefreshAt, NOW + 60_000);
+  short.backfillComplete = false;
+  assert.equal(read().nextRefreshAt, undefined);
+  short.backfillComplete = true;
+  short.error = '读取失败';
+  assert.equal(read().nextRefreshAt, undefined);
+  short.error = '';
+  short.schedule = null;
+  assert.equal(read().nextRefreshAt, undefined);
+});

@@ -46,6 +46,8 @@ export interface FundingWindowTotal {
   shortListedAt?: number;
   asOf: number | null;
   freshUntil?: number;
+  /** Earliest scheduled reread for two complete archive legs, on the server clock. */
+  nextRefreshAt?: number;
   longPercent: number | null;
   shortPercent: number | null;
   netPercent: number | null;

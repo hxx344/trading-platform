@@ -3,6 +3,7 @@
 // use-perpetual-market-metrics.ts 同一做法；read-activity 为独立页版。
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
+import type { FundingStabilityFilter } from './perpetual-truth.ts';
 import { metricRegistrationPairs, startPerpetualScannerDataFeed, type ScannerBrowserReport } from './perpetual-scanner-data-feed.ts';
 import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
 import { scannerDataWireRequest, type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
@@ -24,14 +25,14 @@ export function groupScannerHistory(pairs: ScannerDataPair[]) {
   return pairs.slice(0, 30).concat(...groups.values());
 }
 
-export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string) {
+export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string, sourceNow?: () => number, filter?: FundingStabilityFilter) {
   const hasHistory = requirements.historyHours.length > 0;
   const historyPairs = useMemo(() => hasHistory ? groupScannerHistory(pairs) : noPairs, [pairs, hasHistory]);
   const windows = useMemo(() => ({ ...requirements, metrics: false }), [requirements]);
   // Amounts are per contract, even when a 30-day pair sort is active. Never let
   // pending histories hold up their independent 30-second refresh clock.
-  const amounts = useScannerChannel(requirements.metrics ? pairs : noPairs, metricsOnly, active && requirements.metrics, onExpired, streamId);
-  const history = useScannerChannel(historyPairs, windows, active && hasHistory, onExpired, streamId);
+  const amounts = useScannerChannel(requirements.metrics ? pairs : noPairs, metricsOnly, active && requirements.metrics, onExpired, streamId, sourceNow);
+  const history = useScannerChannel(historyPairs, windows, active && hasHistory, onExpired, streamId, sourceNow, filter);
   const report = useMemo(() => {
     if (!hasHistory) return amounts.report;
     if (!requirements.metrics || !amounts.report) return history.report;
@@ -43,7 +44,9 @@ export function usePerpetualScannerData(pairs: ScannerDataPair[], requirements: 
   return { report, loading: amounts.loading || history.loading, error: [...new Set([amounts.error, history.error].filter(Boolean))].join(' ') };
 }
 
-function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string) {
+function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRequirements, active: boolean, onExpired: () => void, streamId?: string, sourceNow?: () => number, filter?: FundingStabilityFilter) {
+  const currentFilter = useRef(filter);
+  currentFilter.current = filter;
   const [report, setReport] = useState<ScannerBrowserReport | null>(null);
   const [loading, setLoading] = useState(false), [error, setError] = useState('');
   const controls = useRef<ReturnType<typeof startPerpetualScannerDataFeed> | null>(null);
@@ -63,11 +66,11 @@ function useScannerChannel(pairs: ScannerDataPair[], requirements: ScannerDataRe
           throw cause;
         }
       },
-      onData: setReport, onLoading: setLoading, onError: setError,
+      onData: setReport, onLoading: setLoading, onError: setError, sourceNow, readFilter: () => currentFilter.current,
     }, streamId, requirements.metrics);
     controls.current = feed;
     return () => { feed.stop(); controls.current = null; };
-  }, [streamId, requirements.metrics]);
+  }, [streamId, requirements.metrics, sourceNow]);
   useLayoutEffect(() => { controls.current?.setSelection(registrations, requirements, true); }, [registrations, requirements, streamId]);
   useLayoutEffect(() => {
     const synchronize = () => controls.current?.setActive(readsAllowed(active));

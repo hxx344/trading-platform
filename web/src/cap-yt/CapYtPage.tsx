@@ -128,9 +128,9 @@ function loadHedgePlanDrafts(): StoredHedgePlanDrafts {
 }
 
 /** 按当前日增速率逐秒外推的 $CAP 数量（复用父页 1s 粗时钟，以收到快照的本地时刻为基准，避开时钟偏差）。 */
-function LiveCapQty({ value, perDay, receivedAt, now, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; now: number; digits: number }) {
+function LiveCapQty({ value, perDay, receivedAt, now, digits, remainingMs }: { remainingMs: number; value: number | null; perDay: number | null | undefined; receivedAt: number; now: number; digits: number }) {
   if (value === null) return <>{fmtCapQty(null, digits)}</>;
-  const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, now - receivedAt));
+  const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, remainingMs), Math.max(0, now - receivedAt));
   const extra = typeof perDay === 'number' && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
   return <>{fmtCapQty(value + extra, digits)}</>;
 }
@@ -292,7 +292,6 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
   const plot = useMemo(() => (history ? buildCapYtPlotData(history, chartTab) : null), [history, chartTab]);
   const xTick = useMemo(() => chartXTick(range), [range]);
-  const ytRefs = useMemo(() => [{ y: 65, color: 'var(--warning)', dash: '4 4' }], []);
   const capRefs = useMemo(() => [{ y: 15, color: 'var(--emerald)', dash: '4 4' }], []);
   // 100% = 每日时间衰减恰好等于每日 CAP 奖励价值
   const decayRefs = useMemo(() => [{ y: 100, color: 'var(--danger)', dash: '4 4' }], []);
@@ -336,6 +335,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         mode: hedgeParsed.params.mode,
         gamma: hedgeParsed.params.gamma,
         targetYtTotal: hedgeParsed.params.targetYtTotal,
+        targetTvlUsd: hedgeParsed.params.targetTvlUsd,
       })
       : null),
     [hedgeInput, hedgeParsed, hedgeTolerance, hedgeWaiting, hedgeDilutionError],
@@ -639,7 +639,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   };
 
   const hedgeDilutionTag = hedgePlan && hedgePlan.isDilutedBaseline && hedgeInput
-    ? formatCapYtDilutionTag(hedgePlan.effectiveYtTotal, hedgeInput.expansionThresholdYt)
+    ? formatCapYtDilutionTag(hedgePlan.effectiveYtTotal, hedgePlan.expanded)
     : null;
   const hedgeDilutionTitle = hedgePlan && hedgePlan.isDilutedBaseline && hedgeDilutionTag
     ? `当前对冲建议按假设全网 ${hedgeDilutionTag}（${formatCapYtScaleM(hedgePlan.effectivePoolCap)} CAP 池）稀释口径测算`
@@ -774,10 +774,11 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       <div className="capyt-prog-block" role="region" aria-label="全网扩容门槛进度">
         <div className="capyt-prog-head">
           <div className="capyt-prog-title">
-            <span className="capyt-prog-label">$65M 扩容门槛（15M → 25M $CAP）</span>
+            <span className="capyt-prog-label">Total TVL 扩容门槛 · $65M</span>
           </div>
           <strong className="capyt-prog-metric num">
-            {fmtCompactNum(campaign.ytTotal, 2)} / 65.00M（{fmtPct(campaign.progressToExpansionPct, 1)}）
+             {campaign.progressToExpansionPct === null ? 'TVL 暂缺 · 沿用已知池'
+              : `${fmtCompactUsd(market.totalTvlUsd)} / ${fmtCompactUsd(campaign.expansionThresholdUsd)}（${fmtPct(campaign.progressToExpansionPct, 1)}）`}
           </strong>
         </div>
         <progress
@@ -787,7 +788,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           aria-label={`全网扩容门槛进度 ${fmtPct(campaign.progressToExpansionPct, 1)}`}
         />
         <div className="capyt-prog-foot">
-          <span className="num">当前池 {fmtCompactNum(campaign.currentPoolCap, 0)} CAP</span>
+          <span className="num">{campaign.currentPoolCap >= campaign.expandedPoolCap ? '已扩容' : '当前池'} {fmtCompactNum(campaign.currentPoolCap, 0)} CAP</span>
           <span className="num">参与 {campaign.holders !== null ? `${campaign.holders} 户` : '—'}</span>
           <span className="num">合格占比 {fmtPct(campaign.ytEligibleRatioPct, 1)}</span>
         </div>
@@ -814,7 +815,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           {accrualPct !== null ? <span className="capyt-badge info num">进度 {fmtPct(accrualPct, 1)}</span> : null}
         </div>
         <strong className="capyt-kpi-val num">
-          <LiveCapQty value={position.accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} now={now} digits={1} /> CAP
+          <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
         </strong>
         <div className="capyt-kpi-sub">
           <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
@@ -902,7 +903,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
       {wallets.length ? <CapYtExitPanel
-        data={display.settlement === data.settlement ? data : { ...data, settlement: display.settlement }}
+        data={display.settlement === data.settlement && display.market.totalTvlUsd === data.market.totalTvlUsd ? data : display}
         now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
       <section className="panel capyt-pulse-strip" aria-label="市场关键指标速览">
         <div className="capyt-pulse-cell">
@@ -1090,7 +1091,6 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         setDrafts={setHedgePlanDrafts}
         capPrice={hedgeCapPrice}
         currentYtTotal={hedgeCurrentYtTotal}
-        expansionThresholdYt={hedgeInput?.expansionThresholdYt ?? CAP_YT_CAMPAIGN.expansionYtThreshold}
         waiting={hedgeWaiting}
         dilutionError={hedgeDilutionError}
         daysLeft={hedgeDaysLeft}
@@ -1380,6 +1380,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             <span className="capyt-meta" title="合格 YT、参与地址数来自 Cap 官方整点快照，每小时更新；累计已发与剩余池按释放速率实时外推；链上总供应实时读取">官方整点快照 {fmtIsoShort(campaign.asOf)} · 已发按速率实时外推</span>
           </div>
           <dl className="capyt-kv-grid">
+            <div><dt>Pendle Total TVL</dt><dd className="num">{fmtCompactUsd(market.totalTvlUsd)}</dd></div>
             <div><dt>全网参与计奖 YT</dt><dd className="num">{fmtCompactNum(campaign.ytTotal, 2)}</dd></div>
             <div><dt>链上 YT 总供应</dt><dd className="num">{fmtCompactNum(campaign.onchainTotalSupply, 2)}（合格 {fmtPct(campaign.ytEligibleRatioPct, 1)}）</dd></div>
             <div><dt>参与地址数</dt><dd className="num">{campaign.holders !== null ? campaign.holders : '—'}</dd></div>
@@ -1442,14 +1443,14 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
               yTick={CHART_META[chartTab].yTick}
               xTick={xTick}
               layers={CHART_META[chartTab].layers}
-              references={chartTab === 'yt' ? ytRefs : chartTab === 'cap' ? capRefs : decayRefs}
+              references={chartTab === 'yt' ? undefined : chartTab === 'cap' ? capRefs : decayRefs}
               margin={PLOT_MARGIN}
               label={CHART_META[chartTab].label}
               height={240}
               tooltip={renderTooltip}
             />
           ) : (
-            <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error instanceof Error ? histRes.error.message : String(histRes.error)}` : chartTab === 'decay' ? '暂无含 YT / CAP 价格的本地采样（每 5 分钟采样一次）' : '暂无历史曲线数据'}</TableEmpty>
+            <TableEmpty>{histRes.error ? `历史曲线读取失败：${histRes.error instanceof Error ? histRes.error.message : String(histRes.error)}` : chartTab === 'decay' ? '暂无同轮价格与释放速率采样（每 5 分钟采样一次）' : '暂无历史曲线数据'}</TableEmpty>
           )}
         </div>
       </section>

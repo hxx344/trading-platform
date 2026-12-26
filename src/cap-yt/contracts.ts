@@ -53,7 +53,7 @@ export const CAP_YT_CAMPAIGN = {
   maturityMs: Date.parse('2027-03-18T00:00:00.000Z'),
   baseCapPool: 15_000_000,
   expandedCapPool: 25_000_000,
-  expansionYtThreshold: 65_000_000,
+  expansionTvlUsd: 65_000_000,
   pendleYieldFee: 0.05,
   capTotalSupply: 10_000_000_000,
 } as const;
@@ -62,6 +62,7 @@ export const CAP_YT_URLS = {
   capApiBase: 'https://api.cap.app/v1/pendle-campaign/1',
   pendleTransactions: 'https://api-v2.pendle.finance/core/v1/pnl/transactions',
   ethereumEvents: 'https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api',
+  pendleTvlUrl: `https://api-v2.pendle.finance/core/v2/markets/all?ids=1-${CAP_YT_CONTRACTS.market}`,
   pendleMarketUrl: `https://api-v2.pendle.finance/core/v1/1/markets/${CAP_YT_CONTRACTS.market}`,
   defiLlamaPriceUrl: `https://coins.llama.fi/prices/current/ethereum:${CAP_YT_CONTRACTS.capToken}`,
   binanceOpenInterestUrl: 'https://fapi.binance.com/fapi/v1/openInterest',

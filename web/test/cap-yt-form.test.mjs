@@ -116,7 +116,7 @@ test('迟到的较新写应答不让服务器时间回退，持仓过期后仍�
   let local = 5_000;
   const receiver = createCapYtSnapshotReceiver(() => local);
   const first = {
-    generatedAt: 89_000, staleAfterMs: 180_000, sources: { positions: { ok: true, at: 1000 } },
+    generatedAt: 89_000, market: {}, staleAfterMs: 180_000, sources: { positions: { ok: true, at: 1000 } },
     funding: [], scenarios: [], hedge: { positions: [] },
   };
   receiver.observe(first);
@@ -225,7 +225,7 @@ test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {
 
 test('buildCapYtPlotData decay 页签用本地采样计算 YT 日衰减占每日 CAP 奖励百分比', () => {
   const at = Date.parse('2026-12-11T00:00:00.000Z');
-  const sample = { at, ytTotal: 18_760_000, holders: 65, cumulativeCapAllocated: null, ytPriceUsd: 0.03067, capPriceUsd: 0.10027, myEffectiveYt: null, myAccruedCap: null };
+  const sample = { at, dailyEmissionCap: 15e6 / 111.625, ytTotal: 18_760_000, holders: 65, cumulativeCapAllocated: null, ytPriceUsd: 0.03067, capPriceUsd: 0.10027, myEffectiveYt: null, myAccruedCap: null };
   const plot = buildCapYtPlotData({
     generatedAt: at,
     range: '7d',
@@ -248,8 +248,10 @@ test('buildCapYtPlotData decay 页签用本地采样计算 YT 日衰减占每日
   assert.equal(noPrice.decayPct, null);
   assert.ok(plot.yDomain[0] <= 44 && plot.yDomain[1] >= 44.1);
 
-  const expanded = capYtDecayRow({ ...sample, ytTotal: 65_000_000 });
-  assert.ok(Math.abs(expanded.rewardUsdPerDay - 25_000_000 / 111.625 * 0.10027) < 1e-6);
+  assert.equal(capYtDecayRow({ ...sample, ytTotal: 65_000_000 }).rewardUsdPerDay, reward);
+  const expanded = capYtDecayRow({ ...sample, dailyEmissionCap: (25e6 - 2e6) / 97 });
+  assert.ok(Math.abs(expanded.rewardUsdPerDay - 23e6 / 97 * 0.10027) < 1e-6);
+  assert.equal(capYtDecayRow({ ...sample, dailyEmissionCap: null }).decayPct, null);
 });
 
 test('parseCostBasisDraft 与 parseManualHedgeDraft 校验边界并拦截 42 位以太坊地址', () => {

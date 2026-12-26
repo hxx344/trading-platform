@@ -165,6 +165,7 @@ export interface CapYtClients {
   fetchCapCampaign(signal?: AbortSignal): Promise<CapYtCampaignInput>;
   fetchCapAccount(address: string, signal?: AbortSignal, snapshotMs?: number): Promise<CapAccountApiResult>;
   fetchCapTimeseries(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryPoint[]>;
+  fetchPendleTvl?(signal?: AbortSignal): Promise<number | null>;
   fetchPendleMarket(signal?: AbortSignal): Promise<Omit<CapYtMarketInput, 'capPriceUsd' | 'capPriceSource'>>;
   fetchCapPriceAndFunding(platformQuotes: readonly CapPerpetualQuoteInput[], signal?: AbortSignal): Promise<CapPriceFundingResult>;
   fetchMorphoMarkets?(onchainCore: CapYtMorphoMarketInput | null, signal?: AbortSignal): Promise<CapYtMorphoFetchOutcome>;
@@ -957,6 +958,20 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     return points;
   }
 
+  // V1 报价没有 Total TVL。V2 的 timestamp 是建池时间，按本轮采集时间判鲜。
+  async function fetchPendleTvl(signal?: AbortSignal): Promise<number | null> {
+    const raw = await fetchJson(fetcher, CAP_YT_URLS.pendleTvlUrl, {
+      signal, timeoutMs: httpTimeoutMs, maxBytes: 128 * 1024, label: 'Pendle Total TVL',
+    });
+    if (!isRecord(raw) || !Array.isArray(raw.results) || raw.results.length !== 1) return null;
+    const market = raw.results[0];
+    if (!isRecord(market) || market.chainId !== 1
+      || typeof market.address !== 'string' || market.address.toLowerCase() !== CAP_YT_CONTRACTS.market
+      || typeof market.yt !== 'string' || market.yt.toLowerCase() !== `1-${CAP_YT_CONTRACTS.yt}`
+      || !isRecord(market.details)) return null;
+    return toNonNeg(market.details.totalTvl);
+  }
+
   async function fetchPendleMarket(signal?: AbortSignal): Promise<Omit<CapYtMarketInput, 'capPriceUsd' | 'capPriceSource'>> {
     const raw = await fetchJson(fetcher, CAP_YT_URLS.pendleMarketUrl, {
       signal,
@@ -969,7 +984,6 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const syPriceUsd = isRecord(raw.sy) && isRecord(raw.sy.price) ? toPos(raw.sy.price.usd) : null;
     const liquidityUsd = isRecord(raw.liquidity) ? toNonNeg(raw.liquidity.usd) : null;
     const volume24hUsd = isRecord(raw.tradingVolume) ? toNonNeg(raw.tradingVolume.usd) : null;
-    const totalTvlUsd = toNonNeg(raw.totalTvl);
     const impliedApy = toFinite(raw.impliedApy);
     const underlyingApy = toFinite(raw.underlyingApy);
     if (ytPriceUsd === null && impliedApy === null) {
@@ -983,7 +997,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       underlyingApy,
       liquidityUsd,
       volume24hUsd,
-      totalTvlUsd,
+      totalTvlUsd: null,
     };
   }
 
@@ -1898,6 +1912,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     fetchCapAccount,
     fetchCapTimeseries,
     fetchPendleMarket,
+    fetchPendleTvl,
     fetchCapPriceAndFunding,
     fetchMorphoMarkets,
     fetchPtTransfers,

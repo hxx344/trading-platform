@@ -40,7 +40,7 @@ async function assertCleanLayout(page, label) {
   }
 }
 
-async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0), installClock = false, seedExit = false, seedCosts = false, useImpliedQuote = false } = {}) {
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 11, 21, 8, 0, 0), installClock = false, seedExit = false, seedCosts = false, useImpliedQuote = false } = {}) {
   let clock = initialClock;
   let sourceMode = 'live';
   const allocationAt = () => (sourceMode === 'delayed' ? initialClock : clock) - 600_000;
@@ -391,7 +391,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(await sale.locator('svg').count(), 0);
     await sale.getByText('CAP 持平价 · 全网 YT 不变').waitFor();
     await sale.getByText('全网 YT 临界规模 · CAP 现价').waitFor();
-    assert.equal(await grid.locator('tbody tr').count(), 7);
+    assert.equal(await grid.locator('tbody tr').count(), 6);
     assert.equal(await page.getByText(/更新延迟/).count(), 0);
     await refreshWith('delayed', 76 * 60_000);
     const stamp = await page.evaluate(() => {
@@ -482,9 +482,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(await sale.locator('svg').count(), 0);
     await endPrice.fill('0.02');
     await sale.getByLabel('到期全网合格 YT').fill('70');
-    await sale.getByText(/达到扩容门槛/).waitFor();
+    assert.equal(await sale.getByText(/达到扩容门槛/).count(), 0, '只调整全网 YT 不能扩容');
     assert.equal(await grid.innerText(), current, '逐日情景的终点不改变临界点基准');
     await sale.getByRole('button', { name: '套保与费用假设' }).click();
+    await sale.getByLabel('到期 Total TVL').fill('100');
+    await sale.getByText(/Total TVL 达到扩容门槛/).waitFor();
+    assert.notEqual(await grid.innerText(), current, '独立 TVL 假设应同时改变持有临界测算');
+    await sale.getByLabel('到期 Total TVL').fill('');
     await sale.getByLabel('逐日补空比例').fill('50');
     await sale.getByText(/每日补空未覆盖新增的 50/).waitFor();
     assert.notEqual(await grid.innerText(), current);
@@ -645,8 +649,17 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
       }
     }
     await page.setViewportSize(viewport);
-    await panel.getByText(/超额空单 231,750 CAP/).waitFor();
-    await panel.getByText('$0.036695', { exact: true }).waitFor();
+    await panel.getByText(/现在卖出将有 231,750 CAP 超额空单/).waitFor();
+    const held = panel.locator('dl[aria-label="持有 YT 至到期"]');
+    const holdValue = label => held.locator('div').filter({ has: page.getByText(label, { exact: true }) }).locator('dd').innerText();
+    const qty = async label => Number((await holdValue(label)).replaceAll(',', ''));
+    const total = await qty('预计到期 CAP 总量');
+    assert.equal(await qty('官方已分配 CAP'), 148250);
+    assert.ok(total > 380000);
+    assert.ok(Math.abs(total - 148250 - await qty('快照后至到期预计新增 CAP')) < .02);
+    assert.match(await holdValue('预计配对 CAP / 配对金额'), /^380,000 \//);
+    assert.notEqual(await holdValue('预计 CAP 净成本价'), '$0.036695');
+    assert.notEqual(await holdValue('预计 CAP 净成本价'), '—');
     const override = page.getByLabel('主力钱包 补录已领底息 USD');
     await override.fill('0');
     await save(0);
@@ -691,7 +704,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.deepEqual(consoleErrors.filter(s => !s.includes('404')), []);
   });
   test('桌面 1280×800：4 分区路由、双进度条、健康抽屉、成本编辑、对冲方案与空单、告警 L089 与 R3 时效保护', async t => {
-    const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, bumpAlertsOnServer, refreshWith } = await startCapYtPage(t, viewport);
+    const { page, site, consoleErrors, failedUrls, sentTests, getAlertsPollCount, getHistoryPollCount, bumpAlertsOnServer, refreshWith, advanceServerAndPoll } = await startCapYtPage(t, viewport, {
+      initialClock: Date.UTC(2026, 10, 21, 8),
+    });
 
     // 1) 首屏「仓位与收益」持久框架 + 市场速览 + 情景矩阵 + 钱包仓位
     const bodyText = await page.evaluate(() => document.body.innerText);
@@ -713,9 +728,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(Number(await maturityRegion.locator('progress').getAttribute('value')), 0);
 
     const expansionRegion = page.getByRole('region', { name: '全网扩容门槛进度' });
-    await expansionRegion.getByText(/15\.97M \/ 65\.00M/).waitFor();
+    await expansionRegion.getByText(/\$18\.20M \/ \$65\.00M/).waitFor();
     const expVal = Number(await expansionRegion.locator('progress').getAttribute('value'));
-    assert.ok(expVal > 24 && expVal < 25, `扩容门槛进度异常: ${expVal}`);
+    assert.ok(expVal === 28, `扩容门槛进度异常: ${expVal}`);
 
     // 页头数据源健康按钮：默认收起，点击展开与收起
     const healthBtn = page.getByRole('button', { name: /数据源 .* 正常/ });
@@ -732,6 +747,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     // 立即刷新 -> 触发 10 秒冷却提示
     await page.getByRole('button', { name: '立即刷新' }).click();
     await page.getByText(/冷却中/).waitFor();
+    // 进入活动期，后续情景有有效的官方累计快照。
+    await advanceServerAndPoll(Date.UTC(2026, 11, 21, 8));
+    await page.getByRole('button', { name: '立即刷新' }).click();
+    await maturityRegion.getByText(/已过/).first().waitFor();
 
     // 钱包成本编辑并持久化（W1 录入 $42,500 + W2 150k YT 回退现值 $6,675 = 混合基准 $49,175）
     const costInput = page.locator('.capyt-inline-edit input').first();
@@ -802,6 +821,8 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const dilutedHeroQty = Number((await heroVal.innerText()).replace(/[^0-9.]/g, ''));
     assert.ok(dilutedHeroQty > baselineHeroQty, `50M 稀释后进度抬升，建议空单应高于当前规模（${dilutedHeroQty} > ${baselineHeroQty}）`);
 
+    await dilutionSelect.selectOption('65m');
+    await dilutionBar.getByText(/假设全网 65M YT（15M 池）/).waitFor();
     await dilutionSelect.selectOption('65m_25m');
     await dilutionBar.getByText(/假设全网 65M YT（25M 池）/).waitFor();
     await planPanel.locator('.capyt-verdict-hero .capyt-tag.warn', { hasText: '假设 65M 扩容' }).waitFor();
@@ -1226,7 +1247,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   });
 
   test('Cap YT 快照刷新失败 503（#235）：保留旧快照显式告警、超 300s 清除旧未平仓量与合计行，恢复 200 后正常刷新', async t => {
-    const t0 = Date.UTC(2026, 10, 21, 8, 0, 0);
+    const t0 = Date.UTC(2026, 11, 21, 8, 0, 0);
     const { page, consoleErrors, failedUrls, advanceServerAndPoll } = await startCapYtPage(t, viewport, {
       initialClock: t0,
       installClock: true,

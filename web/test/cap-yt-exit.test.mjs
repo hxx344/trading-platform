@@ -21,7 +21,7 @@ function snapshot() {
     position: { totalOnchainYt: 10_000, totalEligibleYt: 10_000, dailyAccrualCapNow: 60, accruedCap: 120 },
     campaign: { asOf: new Date(now - 900_000).toISOString(), startAt: now - 28 * day, maturityAt: now + 84 * day,
       dailyEmissionCap: 132_000, ytTotal: 22_000_000, remainingCapPool: 11_088_000, cumulativeCapAllocated: 3_912_000 },
-    market: { ytPriceUsd: .0267, capPriceUsd: .08, impliedApyPct: 12.46, underlyingApyPct: 3.86 },
+    market: { totalTvlUsd: 20e6, ytPriceUsd: .0267, capPriceUsd: .08, impliedApyPct: 12.46, underlyingApyPct: 3.86 },
     hedge: { totalHedgedCap: 100, positions: [], weightedEntryPriceUsd: .09 },
     settlement: { confirmedCap: 100, matchedCap: 100 },
   };
@@ -29,7 +29,7 @@ function snapshot() {
 
 function portfolio() {
   const s = snapshot();
-  Object.assign(s.campaign, { expansionThresholdYt: 65e6, currentPoolCap: 15e6, expandedPoolCap: 25e6 });
+  Object.assign(s.campaign, { expansionThresholdUsd: 65e6, currentPoolCap: 15e6, expandedPoolCap: 25e6 });
   Object.assign(s.settlement, { missingCosts: 0, missingClaims: 0, netCostUsd: 275, claimedYieldUsd: 25 });
   s.position.totalCostUsd = 300;
   s.hedge.positions = [{ qty: 100, entryPriceUsd: .09 }];
@@ -53,13 +53,13 @@ test('临界条件逐格对照原逐日模型的未舍入到期差额，含末�
   const s = portfolio();
   s.campaign.maturityAt -= day / 3;
   s.saleReference = { at: now - 4 * day, capPriceUsd: .1, ytTotal: 20e6 };
-  const fees = { extraPct: '43', carryPct: '-9', salePct: '1.5' };
+  const fees = { endTvlMillions: '96', extraPct: '43', carryPct: '-9', salePct: '1.5' };
   const r = stress(s, { ...targets(.13, 80), ...fees });
   assert.equal(r.price, .08);
   assert.equal(r.total, 22e6);
   assert.equal(r.limit, 220e6);
-  assert.equal(r.rows.length, 7);
-  assert.ok(r.rows.some(row => row.size === 65e6));
+  assert.equal(r.rows.length, 6);
+  assert.ok(r.expansion > 0 && r.expansion < 84);
   assert.notEqual(r.base, stress(s).base);
   const at = (price, size) => project(s, { ...targets(price, size / 1e6), ...fees }).last.delta;
   close(r.base, at(.08, 22e6));
@@ -80,12 +80,13 @@ test('临界条件逐格对照原逐日模型的未舍入到期差额，含末�
   assert.equal(typeof stress(s), 'string');
 });
 
-test('全网 YT 扩容前后出现三次反转，分段求交并核对各临界点两侧', () => {
+test('单调高 YT 不触发扩容，各临界点两侧与逐日曲线一致', () => {
   const s = portfolio();
   s.market.capPriceUsd = .06578;
   const r = stress(s);
-  assert.deepEqual(r.crossings.map(c => c.ahead), [false, true, false]);
-  assert.ok(r.crossings[0].size < 65e6 && r.crossings[1].size > 65e6);
+  assert.deepEqual(r.crossings.map(c => c.ahead), [false]);
+  assert.equal(r.expansion, null);
+  assert.equal(project(s, targets(.06578, 90)).expansion, null);
   const at = size => project(s, targets(.06578, size / 1e6)).last.delta;
   for (const { size, ahead } of r.crossings) {
     close(at(size), 0);
@@ -182,11 +183,16 @@ test('逐日卖出按每一段的合格份额积分，不用到期规模重算�
   const r = project(s, targets(.08, 44));
   close(r.last.rewards, 60 * 84 * Math.log(2));
   close(r.rows[42].rewards, 60 * 84 * Math.log(1.5));
-  s.campaign.expansionThresholdYt = 33e6;
-  const expanded = project(s, targets(.08, 44));
+  const expanded = project(s, { ...targets(.08, 44), endTvlMillions: '110' });
   close(expanded.expansion, 42);
   close(expanded.rows[42].rewards, r.rows[42].rewards);
-  close(expanded.last.rewards, r.rows[42].rewards + 25e6 / 112 * 84 * 10_000 / 22e6 * Math.log(44 / 33));
+  close(expanded.last.rewards, r.rows[42].rewards + (25e6 - 3_912_000 - 42 * 132_000) / 42 * 84 * 10_000 / 22e6 * Math.log(44 / 33));
+  const fixed = project(s, { endTvlMillions: '98' });
+  close(fixed.last.rewards, (25e6 - 3_912_000) * 10_000 / 22e6);
+  assert.equal(project(s, { endTvlMillions: '65' }).expansion, null);
+  assert.equal(project(s, { endTvlMillions: '-1' }).includes('TVL'), true);
+  s.market.totalTvlUsd = null;
+  assert.match(project(s, { endTvlMillions: '100' }), /等待当前 Total TVL/);
   s.campaign.remainingCapPool = 66_000;
   close(project(s).last.rewards, 30);
 });
@@ -408,6 +414,30 @@ test('现在卖出只用官方已分配量与配对入场金额，扣全额剩�
   assert.equal(s.settlement.lockedPnlUsd, -23993.25);
   assert.equal(s.settlement.costPerCapUsd, .34186867);
   assert.ok(s.position.accruedCap > s.settlement.confirmedCap);
+  // 同一组头寸持有至到期，按完整余池计入新增奖励，历史净收支只抵扣一次。
+  const h = s.settlement.hold;
+  const total = 110000.51 + (15e6 - 4e6) * amt / 22e6;
+  const income = amt * (1.0386 ** ((campaign.maturityMs - now) / day / 365) - 1) * .95;
+  const net = 40000 - 1120.177123 - income - 1274.095;
+  const entry = 99000 * .0982256234567;
+  const cents = x => Number(x.toFixed(2));
+  assert.equal(cents(h.totalCap), cents(total));
+  assert.equal(cents(h.addedCap), cents(total - s.settlement.confirmedCap));
+  assert.equal(cents(h.totalCap), s.position.expectedTotalCap);
+  assert.equal(h.matchedCap, 99000);
+  assert.equal(h.matchedValueUsd, cents(entry));
+  assert.equal(h.futureYieldUsd, cents(income));
+  assert.equal(h.netCostUsd, cents(net));
+  close(h.costPerCapUsd, net / total);
+  close(h.remainingCostPerCapUsd, (net - entry) / (total - 99000));
+  assert.equal(h.matchedPnlUsd, cents(entry - (net + 1274.095) * 99000 / total + 1274.095));
+  assert.equal(h.recoverySurplusUsd, cents(entry - net));
+  assert.equal(h.netPnlUsd, cents(entry + (total - 99000) * .08 - net));
+  assert.equal(h.netPnlUsd, s.scenarios[0].hedgedNetPnlUsd);
+  assert.equal(capYtDisplayAt(s, now + 90000).settlement.hold, null);
+  const noPrice = capYtDisplayAt({ ...s, sources: { ...s.sources, price: { ok: false, at: now } } }, now);
+  assert.equal(noPrice.settlement.hold.netPnlUsd, null);
+  assert.equal(noPrice.settlement.hold.totalCap, h.totalCap);
   close(calc('1.5').locked, v.locked - .015 * v.proceeds);
   close(calc('1.5').proceeds, project(s, { salePct: '1.5' }).today.proceeds);
   for (const loss of ['', 'abc', '-1', '100', 'Infinity']) assert.equal(typeof calc(loss), 'string');

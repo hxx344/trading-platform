@@ -1,5 +1,6 @@
 import { exitAllocationTiming, type capYtExitWindow } from '../../../src/cap-yt/exit.ts';
 import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, computeYtExpectedCashYieldUsd, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { remainingRate } from '../../../src/cap-yt/rewards.ts';
 
 const DAY = 86_400_000;
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
@@ -10,12 +11,13 @@ export type SaleInputs = {
   mode: 'recent' | 'flat' | 'custom';
   endPrice: string;
   endMillions: string;
+  endTvlMillions: string;
   extraPct: string;
   carryPct: string;
   salePct: string;
 };
 export const defaultSaleInputs: SaleInputs = {
-  mode: 'recent', endPrice: '', endMillions: '', extraPct: '0', carryPct: '0', salePct: '0',
+  mode: 'recent', endPrice: '', endMillions: '', endTvlMillions: '', extraPct: '0', carryPct: '0', salePct: '0',
 };
 
 function saleLoss(text: string) {
@@ -84,7 +86,12 @@ export function salePath(data: CapYtSnapshotView, w: Window, input: SaleInputs) 
     || ![extra, carry].every(Number.isFinite) || extra < 0 || extra > 1 || sale === null) {
     return '请填写有效的成本和比例。补空比例为 0–100%，卖出损耗为 0 至低于 100%。';
   }
-  return { price, total, endPrice, endTotal, recent, extra, carry, sale };
+  const tvl = data.market.totalTvlUsd ?? null;
+  const target = input.endTvlMillions?.trim();
+  const endTvl = target ? Number(target) * 1e6 : tvl;
+  if (target && !positive(endTvl)) return '到期 Total TVL 须为有限正数。';
+  if (target && tvl === null) return '等待当前 Total TVL 更新后再测算 TVL 路径。';
+  return { price, total, endPrice, endTotal, tvl, endTvl, recent, extra, carry, sale };
 }
 
 // S 在段内线性变化，对份额 q/S 积分，不把退出日的规模倒套给此前每一天。
@@ -112,7 +119,7 @@ function saleRows(data: CapYtSnapshotView, w: Window, path: SalePath, onlyMaturi
   const implied = m.impliedApyPct, underlying = m.underlyingApyPct;
   if (!positive(days) || days > 366 || !positive(implied) || !positive(m.ytPriceUsd)
     || underlying == null || !Number.isFinite(underlying) || underlying < 0
-    || !positive(c.expansionThresholdYt) || !positive(c.expandedPoolCap) || !positive(c.currentPoolCap)
+    || !positive(c.expansionThresholdUsd) || !positive(c.expandedPoolCap) || !positive(c.currentPoolCap)
     || !positive(c.maturityAt - c.startAt) || !positive(c.dailyEmissionCap)
     || c.remainingCapPool == null || !Number.isFinite(c.remainingCapPool) || c.remainingCapPool < 0) {
     return '期限、奖励池或 APY 与有效 YT 报价不匹配，暂停逐日测算。';
@@ -136,9 +143,10 @@ function saleRows(data: CapYtSnapshotView, w: Window, path: SalePath, onlyMaturi
   const todayNet = missing.length ? null : todayProceeds + accrued * path.price + todayShort! - (data.saleBasis?.adjusted ?? s!.netCostUsd!);
   const priceAt = (t: number) => t === days ? path.endPrice : path.price + (path.endPrice - path.price) * t / days;
   const sizeAt = (t: number) => t === days ? path.endTotal : path.total + (path.endTotal - path.total) * t / days;
-  const expansion = path.total < c.expansionThresholdYt && path.endTotal >= c.expansionThresholdYt
-    && c.expandedPoolCap > c.currentPoolCap
-    ? days * (c.expansionThresholdYt - path.total) / (path.endTotal - path.total) : null;
+  // 只按独立的美元 TVL 路径确定触发时刻。恰好到期触线没有剩余释放时间。
+  const expansion = path.tvl !== null && path.endTvl !== null && path.tvl < c.expansionThresholdUsd
+    && path.endTvl > c.expansionThresholdUsd && c.expandedPoolCap > c.currentPoolCap
+    ? days * (c.expansionThresholdUsd - path.tvl) / (path.endTvl - path.tvl) : null;
   const rows: SalePoint[] = [];
   let remaining = c.remainingCapPool, emission = c.dailyEmissionCap;
   let rewards = 0, extraQty = 0, extraNotional = 0, carry = 0;
@@ -156,7 +164,7 @@ function saleRows(data: CapYtSnapshotView, w: Window, path: SalePath, onlyMaturi
       if (expansion !== null && prev < expansion && expansion <= t) {
         distribute(prev, expansion);
         remaining += c.expandedPoolCap - c.currentPoolCap;
-        emission = c.expandedPoolCap * DAY / (c.maturityAt - c.startAt);
+        emission = remainingRate(remaining, days - expansion);
         distribute(expansion, t);
       } else distribute(prev, t);
       // 在每一天末补当日可覆盖的新奖励，先用掉未被存量占用的空单。旧空成本从现在起算。
@@ -212,10 +220,7 @@ export function saleStress(data: CapYtSnapshotView, w: Window | string, input: S
     return typeof trial === 'string' ? trial : trial.rows[0]!.delta;
   };
   const limit = total * maxScale;
-  const { expansionThresholdYt: threshold, currentPoolCap, expandedPoolCap } = data.campaign;
-  const expansion = expandedPoolCap > currentPoolCap && threshold > total && threshold <= limit ? threshold : null;
   const scales = new Set([total, total * 1.5, total * 2, total * 3, total * 4, limit]);
-  if (expansion !== null) scales.add(expansion);
   const rows = [];
   for (const size of [...scales].sort((a, b) => a - b)) {
     const values: number[] = [];
@@ -230,8 +235,7 @@ export function saleStress(data: CapYtSnapshotView, w: Window | string, input: S
     rows.push({ size, values, boundary });
   }
 
-  // 扩容可能先恢复持有优势，再因稀释失去优势。加入门槛本身，按现有规模的
-  // 5% 步长找出变号区间，各自求交。未命中只能说明采样范围内未观察到。
+  // 所有 YT 档位共享同一 TVL 路径。按当前规模的 5% 步长寻找变号区间。
   const samples = new Set(scales);
   for (let i = 21; i < maxScale * 20; i++) samples.add(total * (i / 20));
   const base = baseline.delta;
@@ -255,5 +259,5 @@ export function saleStress(data: CapYtSnapshotView, w: Window | string, input: S
     }
     prevSize = size;
   }
-  return { price, total, expansion, rows, base, crossings, limit, path: flat, knownEntry: baseline.hedgePnl !== null };
+  return { price, total, expansion: reference.expansion, rows, base, crossings, limit, path: flat, knownEntry: baseline.hedgePnl !== null };
 }

@@ -73,9 +73,9 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
 }) {
   const [detail, setDetail] = useState(false);
   const [curve, setCurve] = useState(false);
-  const { extraPct, carryPct, salePct } = input;
-  const stress = useMemo(() => saleStress(data, assessment, { ...defaultSaleInputs, extraPct, carryPct, salePct }),
-    [data, assessment, extraPct, carryPct, salePct]);
+  const { extraPct, carryPct, salePct, endTvlMillions } = input;
+  const stress = useMemo(() => saleStress(data, assessment, { ...defaultSaleInputs, extraPct, carryPct, salePct, endTvlMillions }),
+    [data, assessment, extraPct, carryPct, salePct, endTvlMillions]);
   const result = useMemo(() => !curve ? null : typeof assessment === 'string' ? assessment : projectSale(data, assessment, input),
     [curve, data, assessment, input]);
   const r = typeof result === 'string' ? null : result;
@@ -101,6 +101,7 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
     {detail ? <div className="capyt-form-grid">
       {field('extraPct', '逐日补空比例（%）')}{field('carryPct', '空单年净成本（%，收入填负）')}
       {field('salePct', 'YT 卖出手续费与滑点（%）')}
+      {field('endTvlMillions', '到期 Total TVL（百万美元，留空不变）')}
       <div className="capyt-form-actions"><button type="button" className="button secondary xs" onClick={() => setInput(defaultSaleInputs)}>恢复默认情景</button></div>
     </div> : null}
     <CapYtSaleStress result={stress}/>
@@ -142,7 +143,7 @@ export const CapYtSalePanel = memo(function CapYtSalePanel({ data, assessment, i
           {r.path.recent ? '按 ' + shortDate(r.path.recent.at) + ' 至今的涨跌幅线性变化一次，期限不足时按比例缩短。'
             : input.mode === 'recent' ? '缺少 24 小时至 7 天前的参考行情，暂按现值不变。'
               : input.mode === 'custom' ? '从现值线性过渡至到期值。' : '价格与规模保持不变。'}
-          {r.expansion !== null ? '情景于 ' + shortDate(r.today.time + r.expansion * 86_400_000) + ' 达到扩容门槛。' : ''}
+          {r.expansion !== null ? '情景于 ' + shortDate(r.today.time + r.expansion * 86_400_000) + ' Total TVL 达到扩容门槛。' : ''}
         </p>
       </> : typeof result === 'string' && result !== stress && <p className="capyt-note err">{result}</p>}
       <p className="capyt-footnote">

@@ -24,6 +24,7 @@ export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt)
     || hedge.positions.some(h => h.markDependentQty) || settlement?.matchedCap === null) {
     return '等待完整的固定数量空单记录';
   }
+  if (c.dailyEmissionCap == null || c.remainingCapPool == null) return '等待合格 YT 和剩余奖励池更新';
   if (!settlement || !sources.asset.ok || !sources.rpc.ok || !data.wallets.length
     || data.assetStatus.evmWalletCount !== data.wallets.length || p.dailyAccrualCapNow == null) {
     return '等待链上余额与官方资格核对';
@@ -37,7 +38,7 @@ export function capYtExitWindow(data: CapYtSnapshotView, now = data.generatedAt)
   const total = c.ytTotal;
   // 资格只在整点重算。本组转账不改变总量，净加仓仍需等下一次官方确认。
   const eligible = Math.min(p.totalEligibleYt, qty);
-  if (!total || eligible <= 0 || total < eligible || !(c.dailyEmissionCap > 0) || c.remainingCapPool == null
+  if (!total || eligible <= 0 || total < eligible || !(c.dailyEmissionCap > 0)
     || c.cumulativeCapAllocated == null || !Number.isFinite(c.cumulativeCapAllocated) || c.cumulativeCapAllocated < 0) {
     return '等待合格 YT 和剩余奖励池更新';
   }

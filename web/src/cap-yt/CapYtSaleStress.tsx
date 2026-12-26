@@ -69,7 +69,7 @@ export function CapYtSaleStress({ result }: { result: Stress | string }) {
         </tr></thead>
         <tbody>{rows.map(row => <tr key={row.size}>
           <th scope="row" className="num">{fmtCompactNum(row.size)}
-            <span>{row.size === total ? '当前规模' : change(row.size, total)}{row.size === expansion ? ' · 扩容' : ''}</span>
+            <span>{row.size === total ? '当前规模' : change(row.size, total)}</span>
           </th>
           <td className="num">{boundaryText(row)}
             {row.boundary.price !== null && <span>{change(row.boundary.price, price)}{row.boundary.direction < 0 ? ' · 高于少得' : ''}</span>}
@@ -83,7 +83,9 @@ export function CapYtSaleStress({ result }: { result: Stress | string }) {
     <p className="capyt-footnote">
       价格和全网合格 YT 从现值线性变到各档到期值。临界点为估算，百分比相对现值。
       全网 YT 每增加当前规模的 5% 采样一次，测至 10 倍，采样间可能另有转折。
-      {expansion !== null && '达到 ' + fmtCompactNum(expansion) + ' YT 后按扩容池释放。'}
+      {result.path.tvl === null ? 'Total TVL 暂缺，沿用已知池。'
+        : `各档 Total TVL 从 $${fmtCompactNum(result.path.tvl)} 线性变到 $${fmtCompactNum(result.path.endTvl)}。`}
+      {expansion !== null && `约 ${expansion.toFixed(2)} 天后 TVL 达 $65M，扩容后的余池按剩余时间分配。`}
     </p>
   </>;
 }

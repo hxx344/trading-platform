@@ -170,6 +170,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const morphoMinIntervalMs = options.morphoMinIntervalMs ?? CAP_YT_MORPHO_MIN_INTERVAL_MS;
 
   const store = options.store ?? createCapYtStore({ dir: options.dir, log });
+  let expandedAt = store.expansionAt(CAP_YT_CAMPAIGN.startMs);
+  let savedExpansionAt = expandedAt;
   const clients = options.clients ?? createCapYtClients({ now });
   const assetEnabled = Boolean(options.readEvmWallets);
 
@@ -278,6 +280,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       positionsStatus: collected.positionsStatus,
       positionsError: collected.sources.positions.error,
       campaign: collected.campaign,
+      expandedAt,
       onchainTotalSupply: collected.onchainTotalSupply,
       market: collected.market,
       wallets,
@@ -323,6 +326,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       }
     };
     if (at < campaign.startMs) bound(campaign.startMs - 1);
+    boundFresh(collected.market.totalTvlAt, staleAfterMs);
     const priceMaxAge = Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS);
     const sourceBounds: readonly (readonly [typeof collected.sources.cap, number])[] = [
       [collected.sources.cap, staleAfterMs],
@@ -471,7 +475,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       error => ({ ok: false as const, error }),
     );
     const eligibility = campaignRequest.then(res => Date.parse((res.ok ? res.value.asOf : collected.campaign.asOf) ?? ''));
-    const [rpcRes, capRes, pendleRes, priceRes, upbitRes, accountResults] = await Promise.all([
+    const [rpcRes, capRes, pendleRes, tvlRes, priceRes, upbitRes, accountResults] = await Promise.all([
       clients.fetchOnchainYt(validAddresses, pollSignal, eligibility).then(
         value => ({ ok: true as const, value, receivedAt: now() }),
         error => ({ ok: false as const, error }),
@@ -480,6 +484,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       clients.fetchPendleMarket(pollSignal).then(
         value => ({ ok: true as const, value }),
         error => ({ ok: false as const, error }),
+      ),
+      clients.fetchPendleTvl?.(pollSignal).then(
+        value => ({ value, observedAt: now() }), () => ({ value: null, observedAt: now() }),
       ),
       clients.fetchCapPriceAndFunding(platformQuotes, pollSignal).then(
         value => ({ ok: true as const, value }),
@@ -636,8 +643,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         underlyingApy: collected.market.underlyingApy,
         liquidityUsd: collected.market.liquidityUsd,
         volume24hUsd: collected.market.volume24hUsd,
-        totalTvlUsd: collected.market.totalTvlUsd,
       }),
+      totalTvlUsd: tvlRes ? tvlRes.value : pendleRes.ok ? pendleRes.value.totalTvlUsd : null,
+      totalTvlAt: capYtFreshAt(startedAt, readAt, staleAfterMs) ? tvlRes?.observedAt ?? startedAt : null,
       capPriceUsd: validPrice ? price : null,
       capPriceSource: validPrice ? quote?.capPriceSource ?? null : null,
     };
@@ -801,6 +809,22 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
     // L089：rebuildSnapshot 始终现读最新 SQLite cost/manualHedges，因此本轮在途轮询绝不覆写并发提交的写入。
     const finishedAt = now();
+    // 仅首次有效观测达标改变释放斜率。官方先更新时以它的快照为锚，重启或 TVL 回落不缩池。
+    const { startMs, maturityMs, expandedCapPool, expansionTvlUsd } = CAP_YT_CAMPAIGN;
+    if (capYtFreshAt(startedAt, finishedAt, staleAfterMs)) {
+      const official = capRes.ok && (nextCampaign.capTotal ?? 0) >= expandedCapPool
+        && Number.isFinite(epoch) && epoch >= startMs && epoch < maturityMs && epoch <= finishedAt ? epoch : null;
+      const tvl = nextMarket.totalTvlUsd;
+      const observed = nextMarket.totalTvlAt;
+      const crossing = tvl !== null && Number.isFinite(tvl) && tvl >= expansionTvlUsd
+        && observed != null && observed >= startMs && observed < maturityMs && observed <= finishedAt ? observed : null;
+      const change = official ?? crossing;
+      if (change !== null) expandedAt = Math.min(expandedAt ?? change, change);
+    }
+    if (expandedAt !== null && savedExpansionAt !== expandedAt) {
+      savedExpansionAt = store.expansionAt(startMs, expandedAt);
+      if (savedExpansionAt !== null) expandedAt = savedExpansionAt;
+    }
     const dumpRpcOk = rpcRes.ok && !badBlock;
     alerts.syncDumpOnchainWallets(rpcRes.ok ? rpcRes.value.dumpWallets : undefined, dumpRpcOk);
     collected = {
@@ -906,6 +930,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         ytTotal: capRes.ok ? cachedSnapshot.campaign.ytTotal : null,
         holders: capRes.ok ? cachedSnapshot.campaign.holders : null,
         cumulativeCapAllocated: capRes.ok ? cachedSnapshot.campaign.cumulativeCapAllocated : null,
+        dailyEmissionCap: cachedSnapshot.sources.cap.ok ? cachedSnapshot.campaign.dailyEmissionCap : null,
         ytPriceUsd: pendleRes.ok ? cachedSnapshot.market.ytPriceUsd : null,
         capPriceUsd: validPrice ? cachedSnapshot.market.capPriceUsd : null,
         myEffectiveYt: walletsLoaded && rpcFresh ? cachedSnapshot.position.totalEffectiveYt : null,

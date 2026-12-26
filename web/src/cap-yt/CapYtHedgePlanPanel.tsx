@@ -53,7 +53,6 @@ export interface CapYtHedgePlanProps {
   setDrafts: Dispatch<SetStateAction<StoredHedgePlanDrafts>>;
   capPrice: number | null;
   currentYtTotal: number | null;
-  expansionThresholdYt: number;
   waiting: string | null;
   dilutionError: string | null;
   daysLeft: number;
@@ -84,7 +83,6 @@ export function CapYtHedgePlanPanel({
   setDrafts,
   capPrice,
   currentYtTotal,
-  expansionThresholdYt,
   waiting,
   dilutionError,
   daysLeft,
@@ -140,7 +138,7 @@ export function CapYtHedgePlanPanel({
   const currentScaleText = plan ? formatCapYtScaleM(plan.currentYtTotal) : null;
   const poolScaleText = plan ? formatCapYtScaleM(plan.effectivePoolCap) : null;
   const dilutionTag = plan && plan.isDilutedBaseline
-    ? formatCapYtDilutionTag(plan.effectiveYtTotal, expansionThresholdYt)
+    ? formatCapYtDilutionTag(plan.effectiveYtTotal, plan.expanded)
     : null;
   const dilutionHint = plan === null || !plan.isDilutedBaseline
     ? ''
@@ -171,6 +169,7 @@ export function CapYtHedgePlanPanel({
         <thead>
           <tr>
             <th>CAP 价格情景</th>
+            <th className="num">Total TVL（USD）</th>
             <th className="num">全网 YT</th>
             <th className="num">未来奖励</th>
             <th className="num">奖励估值</th>
@@ -186,6 +185,7 @@ export function CapYtHedgePlanPanel({
                 <strong>{fmtMultiple(row.multiple)}</strong> {fmtPriceUsd(row.capPriceUsd, 4)}
                 {row.expanded ? <span className="capyt-tag info">扩容池</span> : null}
               </td>
+              <td className="num">{fmtCompactNum(row.tvlUsd, 2)}</td>
               <td className="num">{fmtCompactNum(row.ytTotal, 1)}</td>
               <td className="num">{fmtCapQty(row.futureCap, 0)}</td>
               <td className="num">{fmtUsd(row.rewardValueUsd, 0)}</td>
@@ -198,7 +198,7 @@ export function CapYtHedgePlanPanel({
       </table>
     </div>
     <p className="capyt-footnote">
-      压力表后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；{plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? `在假设全网规模 ${dilutionScaleText} YT（${poolScaleText} 池）基础上，` : ''}上涨时全网 YT 随币价同比例流入、越过扩容门槛按扩容池，下跌时按 0.3 的弹性流出；奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 从现价起算（不计现有空单的开仓均价与浮盈亏），实际以交易所为准。
+      压力表后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；{plan.isDilutedBaseline && dilutionScaleText && poolScaleText ? `在假设全网规模 ${dilutionScaleText} YT（${poolScaleText} 池）基础上，` : ''}价格压力情景假设 Total TVL 和合格 YT 各自随币价同比上涨，下跌弹性为 0.3。只有 TVL 达 $65M 才扩容。奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 从现价起算（不计现有空单的开仓均价与浮盈亏），实际以交易所为准。
     </p>
   </> : null;
 
@@ -261,7 +261,7 @@ export function CapYtHedgePlanPanel({
           </option>
           {CAP_YT_DILUTION_SCENARIOS.map(item => (
             <option key={item.id} value={item.id}>
-              {formatCapYtScaleM(item.yt)} YT · {item.id === '65m_25m' ? '触发 25M 扩容' : item.label.split(' · ')[0]}
+              {formatCapYtScaleM(item.yt)} YT · {item.label.split(' · ')[0]}
             </option>
           ))}
           <option value="custom">自定义目标 YT</option>
@@ -342,7 +342,8 @@ export function CapYtHedgePlanPanel({
       {plan.isDilutedBaseline && dilutionScaleText && currentScaleText && poolScaleText ? (
         <div className="capyt-dilution-bar" role="status">
           <span>
-            当前按假设全网 <strong>{dilutionScaleText} YT</strong>（{poolScaleText} 池）测算，实时全网 {currentScaleText} YT{dilutionHint}
+            当前按假设全网 <strong>{dilutionScaleText} YT</strong>（{poolScaleText} 池）测算，实时全网 {currentScaleText} YT{dilutionHint}。
+            {parsed.ok && parsed.params.targetTvlUsd !== null ? '假设 Total TVL 立即达 $65M。' : '单改 YT 不改变 Total TVL。'}
           </span>
           <button
             type="button"

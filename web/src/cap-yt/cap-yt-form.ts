@@ -1,7 +1,7 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
 import { expireDumpMonitorAt } from '../../../src/cap-yt/dump-model.ts';
-import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, capYtVenueAt, upbitTickersAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import { CAP_YT_CASH_MAX_AGE_MS, capYtFreshAt, capYtSourcesAt, capYtTotalTvlAt, capYtVenueAt, upbitTickersAt, type CapYtFundingVenueView, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -114,14 +114,19 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const balancesOk = rpcOk && sources.cap.ok && sources.asset.ok;
   const cash = data.settlement?.cash;
   const cashExpired = cash && (!sources.positions.ok || !capYtFreshAt(cash.at, at, CAP_YT_CASH_MAX_AGE_MS));
-  const settlement = !balancesOk || !data.settlement ? null : sources.positions.ok && !cashExpired ? data.settlement : {
+  const totalTvlUsd = capYtTotalTvlAt(data, at);
+  const tvlExpired = data.market.totalTvlUsd != null && totalTvlUsd === null;
+  const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
+  const settle = !balancesOk || !data.settlement ? null : sources.positions.ok && !cashExpired ? data.settlement : {
     ...data.settlement,
     ...(!sources.positions.ok ? { matchedCap: null, matchedValueUsd: null, excessShortCap: null } : {}),
     ...(cashExpired ? { cash: null, netCostUsd: null, costPerCapUsd: null, cashIssue: '等待持仓和历史流水更新' } : {}),
     lockedPnlUsd: null, recoverySurplusUsd: null, remainingCostPerCapUsd: null,
   };
+  const settlement = settle?.hold && (pendleExpired || !sources.positions.ok || cashExpired || !priceOk)
+    ? { ...settle, hold: pendleExpired || !sources.positions.ok || cashExpired ? null : { ...settle.hold, netPnlUsd: null } }
+    : settle;
   const expiredClaims = !balancesOk && (data.settlement?.ytNetCostUsd ?? data.settlement?.netCostUsd) != null;
-  const pendleExpired = data.sources.pendle !== undefined && !sources.pendle.ok;
   const upbitOk = sources.upbit?.ok ?? false;
   const bybitQuote = funding.find(
     f => f.venue.trim().toLowerCase() === 'bybit' && f.markPriceUsd !== null && f.markPriceUsd > 0,
@@ -149,7 +154,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     || origDumpRefPriceUsd !== dumpRefPriceUsd
     || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
   );
-  if (priceOk && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims && !cashExpired) return { ...data, settlement, sources, funding };
+  if (priceOk && !tvlExpired && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims && !cashExpired) return { ...data, settlement, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
         ? expireDumpMonitorAt(dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
@@ -173,6 +178,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   return {
     ...data,
     settlement,
+    ...(tvlExpired ? { campaign: { ...data.campaign, progressToExpansionPct: null } } : {}),
     sources,
     funding,
     ...(nextDump !== undefined ? { dump: nextDump } : {}),
@@ -186,8 +192,8 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
         underlyingApyPct: null,
         liquidityUsd: null,
         volume24hUsd: null,
-        totalTvlUsd: null,
       } : {}),
+      totalTvlUsd,
       ...(!priceOk ? { capPriceUsd: null, capPriceSource: null } : {}),
     },
     position: {
@@ -483,21 +489,18 @@ function posNum(v: number | null): number | null {
 
 /**
  * YT 线性衰减到到期归零：全网每日衰减价值 = 全网 YT × YT 价格 / 剩余天数；
- * 全网每日奖励价值 = 当期奖励池 / 活动总天数 × $CAP 价格（池子口径与快照 dailyEmissionCap 一致，达扩容门槛按扩容池）。
+ * 使用同轮记录的日释放量。老桶无证据时留空，不能按 YT 数量推测历史池。
  */
 export function capYtDecayRow(p: CapYtHistoryPoint): CapYtPlotRow {
   const ytTotal = posNum(p.ytTotal);
   const ytPrice = posNum(p.ytPriceUsd);
   const capPrice = posNum(p.capPriceUsd);
   const daysLeft = (CAP_YT_CAMPAIGN.maturityMs - p.at) / DAY_MS;
-  const totalDays = (CAP_YT_CAMPAIGN.maturityMs - CAP_YT_CAMPAIGN.startMs) / DAY_MS;
   let decayUsdPerDay: number | null = null;
   let rewardUsdPerDay: number | null = null;
   if (ytTotal !== null && ytPrice !== null && daysLeft > 0) decayUsdPerDay = ytTotal * ytPrice / daysLeft;
-  if (ytTotal !== null && capPrice !== null) {
-    const pool = ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold ? CAP_YT_CAMPAIGN.expandedCapPool : CAP_YT_CAMPAIGN.baseCapPool;
-    rewardUsdPerDay = pool / totalDays * capPrice;
-  }
+  const daily = posNum(p.dailyEmissionCap ?? null);
+  if (daysLeft > 0 && daily !== null && capPrice !== null) rewardUsdPerDay = daily * capPrice;
   return {
     time: p.at,
     ytM: ytTotal !== null ? ytTotal / 1_000_000 : null,

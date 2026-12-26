@@ -37,7 +37,8 @@ const BASE = {
   currentPoolCap: 15_000_000,
   basePoolCap: 15_000_000,
   expandedPoolCap: 25_000_000,
-  expansionThresholdYt: 65_000_000,
+  expansionThresholdUsd: 65_000_000,
+  totalTvlUsd: 20_630_000,
   daysLeft: 93.6,
   capPriceUsd: 0.127,
   hedgedCap: 0,
@@ -151,7 +152,7 @@ test('parseHedgePlanDrafts 校验倍数、预算、锚定价、稀释情景与�
       mode: CAP_YT_HEDGE_MODE_DEFAULT,
       gamma: CAP_YT_EXPIRY_GAMMA_DEFAULT,
       dilution: CAP_YT_DILUTION_SCENARIO_DEFAULT,
-      targetYtTotal: null,
+      targetYtTotal: null, targetTvlUsd: null,
       baseMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT,
       anchor: 'relative',
       anchorPriceUsd: null,
@@ -164,7 +165,7 @@ test('parseHedgePlanDrafts 校验倍数、预算、锚定价、稀释情景与�
       mode: 'pump',
       gamma: 0.5,
       dilution: '50m',
-      targetYtTotal: 50_000_000,
+      targetYtTotal: 50_000_000, targetTvlUsd: null,
       baseMultiple: 8,
       anchor: 'relative',
       anchorPriceUsd: null,
@@ -188,7 +189,7 @@ test('parseHedgePlanDrafts 校验倍数、预算、锚定价、稀释情景与�
     mode: 'expiry',
     gamma: 1,
     dilution: 'current',
-    targetYtTotal: null,
+    targetYtTotal: null, targetTvlUsd: null,
     baseMultiple: 10,
     anchor: 'absolute',
     anchorPriceUsd: 0.127,
@@ -309,14 +310,14 @@ test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换
     position: { accruedCap: 5, totalEffectiveYt: 7, totalEligibleYt: 4, expectedRemainingCap: 1 },
     campaign: {
       ytTotal: 11, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15, expandedPoolCap: 25,
-      expansionThresholdYt: 65, daysLeft: 3,
+      expansionThresholdUsd: 65, daysLeft: 3,
     },
     market: { capPriceUsd: 0.1 },
     hedge: { totalHedgedCap: 2 },
   };
   assert.deepEqual(capYtHedgePlanInputFromSnapshot(snap), {
     accruedCap: 5, myYt: 7, ytTotal: 14, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15,
-    expandedPoolCap: 25, expansionThresholdYt: 65, daysLeft: 3, capPriceUsd: 0.1, hedgedCap: 2,
+    expandedPoolCap: 25, expansionThresholdUsd: 65, totalTvlUsd: null, daysLeft: 3, capPriceUsd: 0.1, hedgedCap: 2,
   });
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, campaign: { ...snap.campaign, ytTotal: null } }).ytTotal, null);
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, expectedRemainingCap: null } }).ytTotal, null, '快照判定预测不可用时不出方案');
@@ -703,11 +704,11 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   for (const preset of CAP_YT_DILUTION_SCENARIOS) {
     const scenarioRow = snap.scenarios.find(s => s.id === preset.id);
     assert.ok(scenarioRow && scenarioRow.expectedTotalCap !== null, `快照应含情景 ${preset.id}`);
-    const plan = buildCapYtHedgePlan(input, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: preset.yt });
+    const plan = buildCapYtHedgePlan(input, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: preset.yt, targetTvlUsd: preset.tvlUsd });
     assert.ok(plan, `情景 ${preset.id} 应生成方案`);
     assert.equal(plan.isDilutedBaseline, true);
     assert.equal(plan.effectiveYtTotal, preset.yt);
-    assert.equal(plan.effectivePoolCap, preset.pool);
+    assert.equal(plan.effectivePoolCap, scenarioRow.poolCap);
     near(plan.futureCapNow, scenarioRow.expectedRemainingCap, 0.02, `${preset.id} 未来奖励与情景矩阵一致`);
     near(plan.totalExpectedCap, scenarioRow.expectedTotalCap, 0.02, `${preset.id} 预期总奖励与情景矩阵一致`);
   }
@@ -755,8 +756,8 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   near(g30Dil.accruedCap, BASE.accruedCap + diluted50m.futureCapNow * (BASE.daysLeft - 30) / BASE.daysLeft, 1e-6, '双维度表 30 天行按 50M 稀释外推');
   assert.ok(g30Dil.accruedCap < g30Cur.accruedCap && g30Dil.cells[1].requiredMarginUsd < g30Cur.cells[1].requiredMarginUsd, '稀释后双维度表未来累计与保证金同步下降');
 
-  // 3) 65M 扩容档与自定义 80M 扩容档：激活 25M 扩容池；pump 模式下 50M 扩容临界点为 65/50=1.3×，65M 全程 expanded
-  const expanded65m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 65_000_000 });
+  // 3) 仅显式指定 TVL 达标才扩容。合格 YT 只影响稀释。
+  const expanded65m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 65_000_000, targetTvlUsd: 65e6 });
   const custom80m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'expiry', gamma: 1, targetYtTotal: 80_000_000 });
   const pump50m = buildCapYtHedgePlan(BASE, { pumpMultiple: 10, marginBudgetUsd: null, mode: 'pump', targetYtTotal: 50_000_000 });
   assert.ok(expanded65m && custom80m && pump50m);
@@ -764,9 +765,9 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   near(expanded65m.futureCapNow, (25_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 65_000_000, 1e-6, '65M 扩容池未来奖励');
   near(expanded65m.pumpSafeFutureCap, 0, 1e-6, '65M 已扩容无容错未来层');
   assert.ok(expanded65m.stress.every(r => r.expanded), '65M 扩容档压力表全程扩容池');
-  assert.equal(custom80m.effectivePoolCap, 25_000_000);
-  near(custom80m.futureCapNow, (25_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 80_000_000, 1e-6, '自定义 80M 扩容未来奖励');
-  near(pump50m.worstPumpMultiple, 65_000_000 / 50_000_000, 1e-6, '50M 基准下扩容前临界点为 1.3×');
+  assert.equal(custom80m.effectivePoolCap, 15_000_000);
+  near(custom80m.futureCapNow, (15_000_000 - BASE.cumulativeCapAllocated) * BASE.myYt / 80_000_000, 1e-6, '自定义 80M 不扩容');
+  near(pump50m.worstPumpMultiple, 65_000_000 / BASE.totalTvlUsd, 1e-6, '50M YT 不影响 TVL 触发倍数');
   near(pump50m.stress.find(r => r.multiple === 10).recommendedNetUsd, 0, 1e-6, '50M 基准 10× 处不反亏');
 
   // 4) 官方池已扩容至 25M 时选 50M 不缩池；流出情景（myYt <= target < current）合法且正常计算
@@ -810,6 +811,6 @@ test('固定目标全网 YT 稀释情景：与情景矩阵同口径联动 expiry
   assert.equal(formatCapYtScaleM(50_000_000), '50M');
   assert.equal(formatCapYtScaleM(20_630_000), '20.63M');
   assert.equal(formatCapYtScaleM(5_000), '0.005M');
-  assert.equal(formatCapYtDilutionTag(50_000_000, 65_000_000), '50M');
-  assert.equal(formatCapYtDilutionTag(65_000_000, 65_000_000), '65M 扩容');
+  assert.equal(formatCapYtDilutionTag(50_000_000, false), '50M');
+  assert.equal(formatCapYtDilutionTag(65_000_000, true), '65M 扩容');
 });

@@ -10,6 +10,8 @@ import { createAssetStore } from '../src/asset/store.ts';
 import type { HubPositions } from '../src/asset/positions-types.ts';
 import {
   CAP_YT_CAMPAIGN,
+  CAP_YT_CONTRACTS,
+  CAP_YT_URLS,
   isCapPerpSymbol,
   sanitizeCapYtError,
 } from '../src/cap-yt/contracts.ts';
@@ -65,7 +67,7 @@ test('sanitizeCapYtError 剥离 42 位以太坊地址与 URL', () => {
 });
 
 test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、扩容情景与对冲覆盖', () => {
-  const now = Date.UTC(2026, 10, 18, 0, 0, 0); // 120 days before 2027-03-18
+  const now = Date.UTC(2026, 11, 18, 0, 0, 0); // 活动期内
   const daysLeft = (CAP_YT_CAMPAIGN.maturityMs - now) / 86_400_000;
   const yieldUsd = computeYtExpectedCashYieldUsd(1_000_000, 0.08, daysLeft);
   assert.ok(yieldUsd !== null);
@@ -267,6 +269,30 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.ok(Math.abs((snap.campaign.cumulativeCapAllocated ?? 0) - cumulative) < 0.01);
   assert.ok(Math.abs((snap.campaign.remainingCapPool ?? 0) - (15_000_000 - cumulative)) < 0.01);
 
+  // 整点后一刻钟才触发，旧段只按 15M 发，新段按扣清旧账的余池除以到期前的时长。
+  const change = asOfMs + elapsed / 2;
+  const atChange = 2e6 + perMs * elapsed / 2;
+  const newRate = (25e6 - atChange) / (CAP_YT_CAMPAIGN.maturityMs - change);
+  const atNow = atChange + newRate * elapsed / 2;
+  const crossed = buildCapYtSnapshot({ ...input, expandedAt: change, onchainTotalSupply: 24e6 });
+  assert.equal(crossed.campaign.currentPoolCap, 25e6);
+  assert.ok(Math.abs(crossed.campaign.dailyEmissionCap! - newRate * 86_400_000) < 1e-6);
+  assert.ok(Math.abs(crossed.campaign.remainingCapPool! - (25e6 - atNow)) < .01);
+  assert.ok(Math.abs(crossed.position.accruedCap - (200 + .05 * (atNow - 2e6))) < .01);
+  assert.ok(Math.abs(crossed.position.expectedRemainingCap! - (25e6 - atNow) * 2.5 / 21.5) < .01);
+  assert.ok(Math.abs(crossed.position.liveAccrualCapPerDay - .05 * newRate * 86_400_000) < .01);
+  assert.equal(crossed.wallets[1]!.accruedCap, 0);
+  assert.equal(crossed.settlement!.confirmedCap, 200);
+  assert.equal(crossed.settlement!.hold!.totalCap.toFixed(2), crossed.position.expectedTotalCap!.toFixed(2));
+  const expired = buildCapYtSnapshot({ ...input, market: { ...input.market, totalTvlUsd: 65e6, totalTvlAt: now - 180001 } });
+  assert.equal(expired.campaign.currentPoolCap, 15e6);
+  assert.equal(expired.campaign.progressToExpansionPct, null);
+  const missing = buildCapYtSnapshot({ ...input, expandedAt: change, campaign: { ...input.campaign, cumulativeCapAllocated: null } });
+  assert.equal(missing.campaign.dailyEmissionCap, null);
+  assert.equal(missing.campaign.remainingCapPool, null);
+  assert.equal(missing.position.expectedTotalCap, null);
+  assert.equal(missing.settlement!.hold, null);
+
   // asOf 缺失时不外推
   const noAsOf = buildCapYtSnapshot({ ...input, campaign: { ...input.campaign, asOf: null }, wallets: input.wallets.map(w => ({ ...w, asOf: null })) });
   assert.equal(noAsOf.wallets[0]!.accruedCap, 200);
@@ -274,8 +300,7 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   // 到期后停止外推，全网累计不超过奖励池
   const after = CAP_YT_CAMPAIGN.maturityMs + 86_400_000;
   const afterMaturity = buildCapYtSnapshot({ ...input, now: after, sources: { ...input.sources, cap: { ok: true, at: after, error: null } } });
-  const toMaturity = CAP_YT_CAMPAIGN.maturityMs - asOfMs;
-  assert.ok(Math.abs((afterMaturity.wallets[0]!.accruedCap ?? 0) - (200 + 0.05 * perMs * toMaturity)) < 1e-3);
+  assert.ok(Math.abs((afterMaturity.wallets[0]!.accruedCap ?? 0) - (200 + 0.05 * (15_000_000 - 2_000_000))) < 1e-3);
   assert.equal(afterMaturity.campaign.cumulativeCapAllocated, 15_000_000);
 
   // A group transfer changes the recipient, never the group's total future entitlement.
@@ -286,8 +311,8 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   const projected = buildCapYtSnapshot(expanding);
   assert.equal(projected.campaign.currentPoolCap, 15_000_000);
   assert.equal(projected.scenarios[0]!.targetYtTotal, 65_100_000);
-  assert.equal(projected.scenarios[0]!.poolCap, 25_000_000);
-  const forecast = (25_000_000 - projected.campaign.cumulativeCapAllocated!) * 200_000 / 65_100_000;
+  assert.equal(projected.scenarios[0]!.poolCap, 15_000_000);
+  const forecast = (15_000_000 - projected.campaign.cumulativeCapAllocated!) * 200_000 / 65_100_000;
   assert.ok(Math.abs(projected.position.expectedRemainingCap! - forecast) < 0.01);
   assert.equal(projected.position.expectedRemainingCap, projected.wallets[0]!.expectedRemainingCap);
   assert.equal(projected.position.expectedRemainingCap, projected.scenarios[0]!.expectedRemainingCap);
@@ -324,16 +349,16 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   };
   const beforeTransfer = exitAfterTransfer(0);
   assert.notEqual(typeof beforeTransfer, 'string');
-  assert.match(String(exitAfterTransfer(0, null)), /剩余奖励池/, '即使其他视图有按时间估算的剩余池也不计算退出 K');
+  assert.match(String(exitAfterTransfer(0, null)), /剩余奖励池/, '缺失全网累计时不按时间猜测剩余池');
   for (const moved of [0, 25, 100]) {
     assert.deepEqual(exitAfterTransfer(moved), beforeTransfer, '组内转账不能改变退出 K');
     const current = buildCapYtSnapshot(transfer(moved));
     assert.equal(current.position.totalEffectiveYt, 100);
     assert.equal(current.scenarios[0]!.mySharePct, 100);
-    assert.equal(current.position.expectedRemainingCap, current.campaign.remainingCapPool);
+    assert.ok(Math.abs(current.position.expectedRemainingCap! - current.campaign.remainingCapPool!) < 0.005);
     assert.equal(current.scenarios[0]!.expectedRemainingCap, current.position.expectedRemainingCap);
     assert.ok(Math.abs(current.wallets.reduce((sum, w) => sum + w.expectedRemainingCap!, 0) - current.position.expectedRemainingCap!) < 0.011);
-    assert.ok(current.scenarios.every(s => s.mySharePct! <= 100 && s.expectedRemainingCap! <= s.remainingPoolCap));
+    assert.ok(current.scenarios.every(s => s.mySharePct! <= 100 && s.remainingPoolCap !== null && s.expectedRemainingCap! <= s.remainingPoolCap));
   }
   const infeasible = buildCapYtSnapshot(transfer(0, 30_000_000)).scenarios.find(s => s.id === '25m')!;
   assert.equal(infeasible.mySharePct, null);
@@ -562,6 +587,93 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
     } finally {
       degraded.close();
     }
+  });
+});
+
+test('只读指定链、市场和 YT 的 Pendle Total TVL，拒绝混入其他市场或流动性', async () => {
+  const market = { chainId: 1, address: CAP_YT_CONTRACTS.market, yt: '1-' + CAP_YT_CONTRACTS.yt,
+    details: { totalTvl: 65e6, liquidity: { usd: 5e6 } } };
+  const read = (results: unknown[]) => createCapYtClients({ fetchImpl: async url => {
+    assert.equal(String(url), CAP_YT_URLS.pendleTvlUrl);
+    return Response.json({ results });
+  } }).fetchPendleTvl!();
+  assert.equal(await read([market]), 65e6);
+  for (const bad of [[], [market, market], [{ ...market, chainId: 10 }], [{ ...market, address: market.yt }],
+    [{ ...market, yt: '1-' + market.address }], ...[undefined, null, -1, 'Infinity'].map(totalTvl =>
+      [{ ...market, details: { totalTvl, liquidity: { usd: 90e6 } } }])]) {
+    assert.equal(await read(bad), null);
+  }
+});
+
+test('TVL 独立采集，等于 $65M 时扩容，回落、断流和重启保持原分段速率，官方新快照重新校准', async () => {
+  await withTempDir('tp-cap-yt-tvl-', async dir => {
+    const day = 86_400_000, { startMs, maturityMs } = CAP_YT_CAMPAIGN;
+    let epoch = startMs + 14 * day, clock = epoch + 600_000;
+    let tvl: number | null = null, allocated = 2e6;
+    const clients: CapYtClients = {
+      async fetchOnchainYt(addresses) {
+        return { endpointLabel: 'mock', totalSupply: 22e6, blockTimestamp: clock,
+          balances: new Map(addresses.map(a => [a, 1e6])) };
+      },
+      async fetchCapCampaign() {
+        return { startMs, maturityMs, asOf: new Date(epoch).toISOString(), capTotal: 15e6,
+          ytTotal: 20e6, holders: 100, cumulativeCapAllocated: allocated };
+      },
+      async fetchCapAccount() {
+        return { asOf: new Date(epoch).toISOString(), ytBalance: 1e6, ytTotal: 20e6, allocatedShare: .05, cumulativeCapAllocated: 100e3 };
+      },
+      async fetchCapTimeseries() { return []; },
+      async fetchPendleMarket() {
+        return { ytPriceUsd: .04, ptPriceUsd: .96, syPriceUsd: 1, impliedApy: .12, underlyingApy: .04,
+          liquidityUsd: 75e6, volume24hUsd: 1e6, totalTvlUsd: null };
+      },
+      async fetchPendleTvl() { if (tvl === null) throw new Error('unavailable'); return tvl; },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: .1, capPriceAt: clock, capPriceSource: 'mock', funding: [], errors: [] }; },
+    };
+    const open = () => createCapYtFeed({ dir, clients, now: () => clock,
+      readEvmWallets: async () => ({ imported: true, wallets: [{ id: W1_ID, name: 'A', label: '1a2b', address: W1_ADDR, unreadable: false }] }),
+      readAssetPositions: async () => ({ schemaVersion: 1, generatedAt: new Date(clock).toISOString(), exchanges: [] }) });
+    let feed = open();
+    try {
+      const down = await feed.pollOnce();
+      assert.equal(down.market.ytPriceUsd, .04);
+      assert.equal(down.campaign.progressToExpansionPct, null);
+      assert.equal(down.campaign.currentPoolCap, 15e6);
+      tvl = 65e6 - .001;
+      clock += 300_000;
+      const before = await feed.pollOnce();
+      assert.equal(before.campaign.currentPoolCap, 15e6);
+      tvl = 65e6;
+      clock += 300_000;
+      const expanded = await feed.pollOnce();
+      const prior = allocated + 15e6 * (clock - epoch) / (maturityMs - startMs);
+      const rate = (25e6 - prior) * day / (maturityMs - clock);
+      assert.equal(expanded.campaign.progressToExpansionPct, 100);
+      assert.equal(expanded.campaign.currentPoolCap, 25e6);
+      assert.ok(Math.abs(expanded.campaign.cumulativeCapAllocated! - prior) < .01);
+      assert.ok(Math.abs(expanded.campaign.dailyEmissionCap! - rate) < .0001);
+      tvl = 20e6;
+      clock += 300_000;
+      const later = await feed.pollOnce();
+      assert.equal(later.campaign.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
+      assert.ok(Math.abs(later.position.accruedCap - expanded.position.accruedCap - .05 * rate * 300_000 / day) < .01);
+      feed.close();
+      feed = open();
+      tvl = null;
+      clock += 300_000;
+      const restored = await feed.pollOnce();
+      assert.equal(restored.campaign.currentPoolCap, 25e6);
+      assert.equal(restored.campaign.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
+      const samples = (await feed.history('7d')).localSamples;
+      assert.equal(samples.find(row => row.at === before.generatedAt)?.dailyEmissionCap, before.campaign.dailyEmissionCap);
+      assert.equal(samples.find(row => row.at === expanded.generatedAt)?.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
+      allocated = 2.3e6;
+      epoch += 3_600_000;
+      clock = epoch;
+      const next = await feed.pollOnce();
+      assert.ok(Math.abs(next.campaign.dailyEmissionCap! - (25e6 - allocated) * day / (maturityMs - epoch)) < .0001);
+      assert.equal(next.position.accruedCap, 100e3);
+    } finally { feed.close(); }
   });
 });
 

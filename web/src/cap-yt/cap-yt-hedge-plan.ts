@@ -3,9 +3,11 @@
 import {
   CAP_YT_DILUTION_SCENARIOS,
   capYtSourcesAt,
+  capYtTotalTvlAt,
   type CapYtDilutionPresetId,
   type CapYtSnapshotView,
 } from '../../../src/cap-yt/model.ts';
+import { capPoolAtTvl } from '../../../src/cap-yt/rewards.ts';
 
 /** CAP 上涨时全网合格 YT 对币价的弹性：2026-12-08 至 12-11 CAP +53%、全网 YT 三天 +74%，按 1 取整。 */
 export const CAP_YT_TVL_ELASTICITY_UP = 1;
@@ -50,7 +52,8 @@ export interface CapYtHedgePlanInput {
   currentPoolCap: number;
   basePoolCap: number;
   expandedPoolCap: number;
-  expansionThresholdYt: number;
+  expansionThresholdUsd: number;
+  totalTvlUsd: number | null;
   daysLeft: number;
   capPriceUsd: number | null;
   hedgedCap: number | null;
@@ -64,6 +67,7 @@ export interface CapYtHedgePlanParams {
   gamma?: CapYtExpiryGamma;
   /** 固定目标全网 YT 稀释情景（枚）；未传或 null 时按当前实时全网规模。 */
   targetYtTotal?: number | null;
+  targetTvlUsd?: number | null;
 }
 
 export interface CapYtHedgeStressRow {
@@ -71,6 +75,7 @@ export interface CapYtHedgeStressRow {
   capPriceUsd: number;
   ytTotal: number;
   expanded: boolean;
+  tvlUsd: number | null;
   futureCap: number;
   rewardValueUsd: number;
   /** 相对币价不变时的净变动 = 奖励估值变动 + 空单盈亏（不含资金费）。 */
@@ -90,6 +95,7 @@ export interface CapYtHedgePlan {
   effectiveYtTotal: number;
   /** 本次测算基准对应的奖励池（基础池或 25M 扩容池）。 */
   effectivePoolCap: number;
+  expanded: boolean;
   /** 是否启用了固定目标全网 YT 稀释情景（非「当前规模」）。 */
   isDilutedBaseline: boolean;
   accruedCap: number;
@@ -153,7 +159,8 @@ export function capYtHedgePlanInputFromSnapshot(snap: CapYtSnapshotView, now = s
     currentPoolCap: snap.campaign.currentPoolCap,
     basePoolCap: snap.campaign.basePoolCap,
     expandedPoolCap: snap.campaign.expandedPoolCap,
-    expansionThresholdYt: snap.campaign.expansionThresholdYt,
+    expansionThresholdUsd: snap.campaign.expansionThresholdUsd,
+    totalTvlUsd: capYtTotalTvlAt(snap, now),
     daysLeft: snap.campaign.daysLeft,
     capPriceUsd: sources.price.ok ? snap.market.capPriceUsd : null,
     hedgedCap: !snap.storage.degraded && sources.positions.ok && !snap.assetStatus.positionsError
@@ -187,6 +194,7 @@ export interface CapYtParsedHedgePlanParams extends CapYtToleranceParams {
   dilution: CapYtDilutionScenarioId;
   /** 固定目标全网 YT（枚）；选择「当前规模」时为 null。 */
   targetYtTotal: number | null;
+  targetTvlUsd: number | null;
 }
 
 export interface CapYtHedgePlanDrafts {
@@ -284,9 +292,9 @@ export function formatCapYtScaleM(yt: number): string {
   return `${Number(m.toFixed(4))}M`;
 }
 
-export function formatCapYtDilutionTag(effectiveYtTotal: number, expansionThresholdYt: number): string {
+export function formatCapYtDilutionTag(effectiveYtTotal: number, expanded: boolean): string {
   const scale = formatCapYtScaleM(effectiveYtTotal);
-  return effectiveYtTotal >= expansionThresholdYt ? `${scale} 扩容` : scale;
+  return expanded ? `${scale} 扩容` : scale;
 }
 
 /** 校验显式稀释目标是否小于本组持仓（禁止静默抬高目标规模导致失真）。 */
@@ -366,6 +374,7 @@ export function parseHedgePlanDrafts(
       gamma: normalizeExpiryGamma(drafts.gamma),
       dilution,
       targetYtTotal,
+      targetTvlUsd: CAP_YT_DILUTION_SCENARIOS.find(item => item.id === dilution)?.tvlUsd ?? null,
       baseMultiple: multiple,
       anchor: drafts.anchor === 'absolute' ? 'absolute' : 'relative',
       anchorPriceUsd,
@@ -603,6 +612,7 @@ export function buildCapYtExpirySchedule(
 interface StressPoint {
   ytTotal: number;
   expanded: boolean;
+  tvlUsd: number | null;
   poolCap: number;
   futureCap: number;
 }
@@ -611,18 +621,19 @@ interface StressPoint {
  * 币价变为 multiple 倍并维持到到期时的静态情景：全网合格 YT 按弹性迁移到新均衡，
  * 越过扩容门槛或已扩容则剩余奖励池按扩容池计算，剩余池按新规模均摊给本组 YT。
  */
-function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, allocated: number, multiple: number): StressPoint {
-  const alreadyExpanded = input.currentPoolCap >= input.expandedPoolCap || ytTotal >= input.expansionThresholdYt;
-  const elasticity = multiple > 1 ? CAP_YT_TVL_ELASTICITY_UP : CAP_YT_TVL_ELASTICITY_DOWN;
-  // 本组不随行情进出，其余参与者按弹性迁移；规模不会小于本组持仓。
-  const scaled = Math.max(input.myYt, ytTotal * Math.pow(multiple, elasticity));
-  const expanded = alreadyExpanded || scaled >= input.expansionThresholdYt;
-  const poolCap = expanded
-    ? Math.max(input.expandedPoolCap, input.currentPoolCap)
-    : Math.max(input.basePoolCap, input.currentPoolCap);
+function stressPoint(input: CapYtHedgePlanInput, ytTotal: number, tvl: number | null, allocated: number, multiple: number): StressPoint {
+  // 价格压力假设两者按同一弹性变化，各自从独立的基准起算。单改合格 YT 不动 TVL。
+  const scale = Math.pow(multiple, multiple > 1 ? CAP_YT_TVL_ELASTICITY_UP : CAP_YT_TVL_ELASTICITY_DOWN);
+  const scaled = Math.max(input.myYt, ytTotal * scale);
+  const tvlUsd = tvl === null ? null : tvl * scale;
+  const currentPool = Math.max(input.basePoolCap, input.currentPoolCap);
+  const poolCap = input.daysLeft > 0
+    ? capPoolAtTvl(currentPool, tvl === null ? null : Math.max(tvl, tvl * scale), input.expansionThresholdUsd, input.expandedPoolCap)
+    : currentPool;
+  const expanded = poolCap >= input.expandedPoolCap;
   const remaining = input.daysLeft > 0 ? Math.max(0, poolCap - allocated) : 0;
   const futureCap = scaled > 0 ? remaining * input.myYt / scaled : 0;
-  return { ytTotal: scaled, expanded, poolCap, futureCap };
+  return { ytTotal: scaled, tvlUsd, expanded, poolCap, futureCap };
 }
 
 /** 输入缺失（无全网规模、无价格或活动数据异常）或显式稀释目标小于本组持仓时返回 null，页面显示等待或校验提示。 */
@@ -632,7 +643,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
   const gamma = normalizeExpiryGamma(params.gamma);
   if (!finitePos(input.ytTotal) || !finitePos(input.capPriceUsd) || !finiteNonNeg(input.cumulativeCapAllocated)) return null;
   if (!finiteNonNeg(input.accruedCap) || !finiteNonNeg(input.myYt) || !finiteNonNeg(input.hedgedCap)) return null;
-  if (!finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdYt)) return null;
+  if (!finitePos(input.basePoolCap) || !finitePos(input.expandedPoolCap) || !finitePos(input.expansionThresholdUsd)) return null;
   if (!Number.isFinite(input.daysLeft) || !Number.isFinite(k) || k <= 1) return null;
 
   const hasExplicitTarget = params.targetYtTotal !== null && params.targetYtTotal !== undefined;
@@ -645,7 +656,10 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
   const ytTotal = hasExplicitTarget ? params.targetYtTotal! : currentYtTotal;
   const allocated = input.cumulativeCapAllocated;
   const A = input.accruedCap;
-  const at = (m: number) => stressPoint(input, ytTotal, allocated, m);
+  const tvl = params.targetTvlUsd ?? input.totalTvlUsd;
+  if (tvl !== null && !finiteNonNeg(tvl)) return null;
+  const thresholdMultiple = tvl && tvl > 0 ? input.expansionThresholdUsd / tvl : null;
+  const at = (m: number) => stressPoint(input, ytTotal, tvl, allocated, m);
 
   const base = at(1);
   const pumped = at(k);
@@ -661,7 +675,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     // 最差静态情景：规模停在扩容门槛下方、始终不触发扩容。
     const basePool = Math.max(input.basePoolCap, input.currentPoolCap);
     const remainingBase = input.daysLeft > 0 ? Math.max(0, basePool - allocated) : 0;
-    balancedFutureCap = remainingBase * input.myYt / Math.max(ytTotal, input.expansionThresholdYt);
+    balancedFutureCap = thresholdMultiple !== null ? remainingBase * input.myYt / (ytTotal * thresholdMultiple) : 0;
   }
 
   let recommendedFutureCap: number;
@@ -699,9 +713,9 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     if (net < worstPumpNetUsd) { worstPumpNetUsd = net; worstPumpMultiple = m; }
   };
   for (let i = 1; i <= DRAWDOWN_GRID_STEPS; i += 1) probe(Math.pow(k, i / DRAWDOWN_GRID_STEPS));
-  if (!base.expanded) {
+  if (!base.expanded && thresholdMultiple !== null) {
     // 扩容前一刻是分段函数的低点，单独取一次。
-    const edge = Math.pow(input.expansionThresholdYt / ytTotal, 1 / CAP_YT_TVL_ELASTICITY_UP) * (1 - 1e-9);
+    const edge = Math.pow(thresholdMultiple, 1 / CAP_YT_TVL_ELASTICITY_UP) * (1 - 1e-9);
     if (edge > 1 && edge < k) probe(edge);
   }
 
@@ -713,6 +727,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
       capPriceUsd: price * m,
       ytTotal: rec.point.ytTotal,
       expanded: rec.point.expanded,
+      tvlUsd: rec.point.tvlUsd,
       futureCap: rec.point.futureCap,
       rewardValueUsd: rec.rewardValueUsd,
       recommendedNetUsd: rec.net,
@@ -735,6 +750,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     currentYtTotal,
     effectiveYtTotal: ytTotal,
     effectivePoolCap: base.poolCap,
+    expanded: base.expanded,
     isDilutedBaseline: hasExplicitTarget,
     accruedCap: A,
     futureCapNow: base.futureCap,

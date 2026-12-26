@@ -33,6 +33,7 @@ export interface CapYtStore extends CapYtAlertPersistence {
   listManualHedges(): CapYtManualHedgeRecord[] | null;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }, now: number): CapYtManualHedgeRecord;
   deleteManualHedge(id: string): boolean;
+  expansionAt(startAt: number, observedAt?: number): number | null;
   recordSample(point: CapYtHistoryPoint): void;
   querySamples(fromMs: number, toMs: number): CapYtHistoryPoint[];
   recordExitSample(point: CapYtExitSample): void;
@@ -73,6 +74,14 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         entry_price_usd REAL,
         note TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_expansion (
+        start_at INTEGER PRIMARY KEY,
+        observed_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cap_yt_emissions (
+        bucket_at INTEGER PRIMARY KEY,
+        daily_cap REAL
       );
       CREATE TABLE IF NOT EXISTS cap_yt_samples (
         bucket_at INTEGER PRIMARY KEY,
@@ -276,10 +285,26 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         return [];
       }
     },
+    expansionAt(startAt, observedAt) {
+      if (!db || degraded || closed) return null;
+      try {
+        if (observedAt !== undefined) {
+          db.prepare(`INSERT INTO cap_yt_expansion (start_at, observed_at) VALUES (?, ?)
+            ON CONFLICT(start_at) DO UPDATE SET observed_at = min(observed_at, excluded.observed_at)`).run(startAt, observedAt);
+        }
+        const row = db.prepare('SELECT observed_at FROM cap_yt_expansion WHERE start_at = ?').get(startAt);
+        return typeof row?.observed_at === 'number' ? row.observed_at : null;
+      } catch (error) {
+        lastError = sanitizeCapYtError(error, '记录扩容时间失败');
+        log?.(lastError);
+        return null;
+      }
+    },
     recordSample(point) {
       if (!db || degraded || closed) return;
       const bucketAt = Math.floor(point.at / CAP_YT_SAMPLE_BUCKET_MS) * CAP_YT_SAMPLE_BUCKET_MS;
       try {
+        db.exec('BEGIN IMMEDIATE');
         db.prepare(
           `INSERT INTO cap_yt_samples (bucket_at, yt_total, holders, cumulative_cap, yt_price_usd, cap_price_usd, my_effective_yt, my_accrued_cap)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -301,10 +326,18 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           point.myEffectiveYt,
           point.myAccruedCap,
         );
+        // 旧行情桶可能按列跨轮合并。只为同轮完整的价、量、释放速率保留衰减依据。
+        const daily = point.ytTotal !== null && point.ytPriceUsd !== null && point.capPriceUsd !== null
+          ? point.dailyEmissionCap ?? null : null;
+        db.prepare(`INSERT INTO cap_yt_emissions (bucket_at, daily_cap) VALUES (?, ?)
+          ON CONFLICT(bucket_at) DO UPDATE SET daily_cap = excluded.daily_cap`).run(bucketAt, daily);
         const cutoff = bucketAt - CAP_YT_SAMPLE_RETENTION_MS;
+        db.prepare('DELETE FROM cap_yt_emissions WHERE bucket_at < ?').run(cutoff);
         db.prepare('DELETE FROM cap_yt_samples WHERE bucket_at < ?').run(cutoff);
+        db.exec('COMMIT');
         lastError = null;
       } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
         lastError = sanitizeCapYtError(error, '写入采样失败');
       }
     },
@@ -325,8 +358,8 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       if (!db || degraded || closed) return [];
       try {
         const rows = db.prepare(
-          `SELECT bucket_at, yt_total, holders, cumulative_cap, yt_price_usd, cap_price_usd, my_effective_yt, my_accrued_cap
-           FROM cap_yt_samples
+          `SELECT bucket_at, yt_total, holders, cumulative_cap, yt_price_usd, cap_price_usd, my_effective_yt, my_accrued_cap, daily_cap
+           FROM cap_yt_samples LEFT JOIN cap_yt_emissions USING (bucket_at)
            WHERE bucket_at >= ? AND bucket_at <= ?
            ORDER BY bucket_at ASC`,
         ).all(fromMs, toMs) as Array<{
@@ -338,6 +371,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           cap_price_usd: number | null;
           my_effective_yt: number | null;
           my_accrued_cap: number | null;
+          daily_cap: number | null;
         }>;
         return rows.map(r => ({
           at: r.bucket_at,
@@ -348,6 +382,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           capPriceUsd: r.cap_price_usd,
           myEffectiveYt: r.my_effective_yt,
           myAccruedCap: r.my_accrued_cap,
+          dailyEmissionCap: r.daily_cap,
         }));
       } catch (error) {
         lastError = sanitizeCapYtError(error, '查询本地样本失败');

@@ -1,5 +1,6 @@
 // Cap Pendle YT-stcUSD 纯计算模型与视图契约（无 I/O，docs/cap-yt.md）。
 // 遵循 L208：链上 18 位精度余额在客户端层通过 BigInt 缩放后进入本模型；所有数值均做有限性保护。
+import { capPoolAtTvl, capRewardSchedule } from './rewards.ts';
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol, shortHex } from './contracts.ts';
 import {
   CAP_DUMP_UPBIT_MAX_AGE_MS,
@@ -187,7 +188,7 @@ export interface CapYtScenarioRow {
   label: string;
   targetYtTotal: number;
   poolCap: number;
-  remainingPoolCap: number;
+  remainingPoolCap: number | null;
   mySharePct: number | null;
   expectedRemainingCap: number | null;
   expectedTotalCap: number | null;
@@ -218,6 +219,7 @@ export interface CapYtMarketInput {
   liquidityUsd: number | null;
   volume24hUsd: number | null;
   totalTvlUsd: number | null;
+  totalTvlAt?: number | null;
   capPriceUsd: number | null;
   capPriceSource: string | null;
 }
@@ -283,7 +285,23 @@ export interface CapYtAlertsSummary {
   lastAlertAt: number | null;
 }
 
+interface CapYtHoldForecast {
+  totalCap: number;
+  addedCap: number;
+  futureYieldUsd: number | null;
+  netCostUsd: number | null;
+  costPerCapUsd: number | null;
+  matchedCap: number | null;
+  matchedValueUsd: number | null;
+  excessShortCap: number | null;
+  matchedPnlUsd: number | null;
+  recoverySurplusUsd: number | null;
+  remainingCostPerCapUsd: number | null;
+  netPnlUsd: number | null;
+}
+
 export interface CapYtSettlement {
+  hold: CapYtHoldForecast | null;
   cash?: CapCash | null;
   cashIssue?: string | null;
   ytNetCostUsd?: number | null;
@@ -327,7 +345,7 @@ export interface CapYtSnapshotView {
     totalDays: number;
     basePoolCap: number;
     expandedPoolCap: number;
-    expansionThresholdYt: number;
+    expansionThresholdUsd: number;
     currentPoolCap: number;
     ytTotal: number | null;
     onchainTotalSupply: number | null;
@@ -335,7 +353,7 @@ export interface CapYtSnapshotView {
     holders: number | null;
     cumulativeCapAllocated: number | null;
     remainingCapPool: number | null;
-    dailyEmissionCap: number;
+    dailyEmissionCap: number | null;
     progressToExpansionPct: number | null;
     capPerMillionYtPerDay: number | null;
   };
@@ -348,6 +366,7 @@ export interface CapYtSnapshotView {
     liquidityUsd: number | null;
     volume24hUsd: number | null;
     totalTvlUsd: number | null;
+    totalTvlAt?: number | null;
     capPriceUsd: number | null;
     capPriceSource: string | null;
   };
@@ -417,7 +436,14 @@ export interface CapYtRefreshResult {
   snapshot: CapYtSnapshotView;
 }
 
+export function capYtTotalTvlAt(data: CapYtSnapshotView, at: number) {
+  const { totalTvlAt, totalTvlUsd } = data.market;
+  const time = totalTvlAt === undefined && data.sources.pendle?.ok ? data.sources.pendle.at : totalTvlAt;
+  return capYtFreshAt(time, at, data.staleAfterMs) ? finiteNonNeg(totalTvlUsd) : null;
+}
+
 export interface CapYtHistoryPoint {
+  dailyEmissionCap?: number | null;
   at: number;
   ytTotal: number | null;
   holders: number | null;
@@ -592,16 +618,18 @@ export function readCapHedges(positions: HubPositions, now: number) {
 }
 
 export const CAP_YT_DILUTION_SCENARIOS = [
-  { id: '25m', label: '轻度稀释 · 2,500 万 YT', yt: 25_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
-  { id: '35m', label: '中度稀释 · 3,500 万 YT', yt: 35_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
-  { id: '50m', label: '重度稀释 · 5,000 万 YT', yt: 50_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
-  { id: '60m', label: '扩容前临界 · 6,000 万 YT', yt: 60_000_000, pool: CAP_YT_CAMPAIGN.baseCapPool },
-  { id: '65m_25m', label: '触发扩容 · 6,500 万 YT (2,500 万 CAP)', yt: 65_000_000, pool: CAP_YT_CAMPAIGN.expandedCapPool },
+  { id: '25m', label: '轻度稀释 · 2,500 万 YT', yt: 25_000_000, tvlUsd: null },
+  { id: '35m', label: '中度稀释 · 3,500 万 YT', yt: 35_000_000, tvlUsd: null },
+  { id: '50m', label: '重度稀释 · 5,000 万 YT', yt: 50_000_000, tvlUsd: null },
+  { id: '60m', label: '重度稀释 · 6,000 万 YT', yt: 60_000_000, tvlUsd: null },
+  { id: '65m', label: '仅稀释 · 6,500 万 YT', yt: 65_000_000, tvlUsd: null },
+  { id: '65m_25m', label: '假设 TVL 达 $65M · 6,500 万 YT', yt: 65_000_000, tvlUsd: CAP_YT_CAMPAIGN.expansionTvlUsd },
 ] as const;
 
 export type CapYtDilutionPresetId = (typeof CAP_YT_DILUTION_SCENARIOS)[number]['id'];
 
 export interface BuildCapYtSnapshotInput {
+  expandedAt?: number | null;
   now: number;
   staleAfterMs: number;
   assetEnabled: boolean;
@@ -636,37 +664,33 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
   const ytTotal = finiteNonNeg(campaign.ytTotal);
   const onchainTotalSupply = finiteNonNeg(input.onchainTotalSupply);
-  const apiPool = finiteNonNeg(campaign.capTotal);
-  // Cap 官方接口只给整点快照；官网按快照时持有的 YT 线性外推到当前（"ticking since"）。
-  // 这里同口径外推，否则已累计 $CAP 最多滞后 1 小时的释放量。
-  const emittingPool = apiPool ?? CAP_YT_CAMPAIGN.baseCapPool;
-  const emissionPerMs = emittingPool / Math.max(1, maturityAt - startAt);
-  const accrualEnd = Math.min(now, maturityAt);
-  const msSinceSnapshot = (asOf: string | null): number => {
-    const t = asOf ? Date.parse(asOf) : Number.NaN;
-    return Number.isFinite(t) ? Math.max(0, accrualEnd - Math.max(t, startAt)) : 0;
-  };
-  const snapshotCumulative = finiteNonNeg(campaign.cumulativeCapAllocated);
-  const cumulativeCapAllocated = snapshotCumulative !== null
-    ? Math.min(Math.max(emittingPool, snapshotCumulative), snapshotCumulative + emissionPerMs * msSinceSnapshot(campaign.asOf))
-    : null;
-  const currentPoolCap = ytTotal !== null && ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
-    ? Math.max(apiPool ?? CAP_YT_CAMPAIGN.baseCapPool, CAP_YT_CAMPAIGN.expandedCapPool)
-    : (apiPool ?? CAP_YT_CAMPAIGN.baseCapPool);
-  const matured = now >= maturityAt;
-  const remainingFor = (pool: number) => matured ? 0 : cumulativeCapAllocated !== null
-    ? Math.max(0, pool - cumulativeCapAllocated)
-    : pool * (daysLeft / totalDays);
-  const remainingCapPool = remainingFor(currentPoolCap);
-  const dailyEmissionCap = matured ? 0 : currentPoolCap / totalDays;
-  const progressToExpansionPct = ytTotal !== null ? (ytTotal / CAP_YT_CAMPAIGN.expansionYtThreshold) * 100 : null;
-  const ytEligibleRatioPct = ytTotal !== null && onchainTotalSupply !== null && onchainTotalSupply > 0
-    ? Math.min(100, (ytTotal / onchainTotalSupply) * 100)
-    : null;
-  const capPerMillionYtPerDay = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (1_000_000 / ytTotal) : null;
-
   const sources = capYtSourcesAt(input.sources, now, staleAfterMs);
   const pendleOk = sources.pendle.ok;
+  const totalTvlAt = market.totalTvlAt === undefined ? (pendleOk ? sources.pendle.at : null) : market.totalTvlAt;
+  const totalTvlUsd = capYtFreshAt(totalTvlAt, now, staleAfterMs) ? finiteNonNeg(market.totalTvlUsd) : null;
+  const { expansionTvlUsd, expandedCapPool, baseCapPool } = CAP_YT_CAMPAIGN;
+  const matured = now >= maturityAt;
+  const epoch = Date.parse(campaign.asOf ?? '');
+  const known = input.expandedAt;
+  const expandedAt = known != null && known >= startAt && known < maturityAt && known <= now ? known
+    : totalTvlUsd !== null && totalTvlUsd >= expansionTvlUsd && totalTvlAt !== null && totalTvlAt >= startAt
+      && totalTvlAt < maturityAt ? totalTvlAt : null;
+  const schedule = capRewardSchedule({
+    startAt, maturityAt, now, asOf: epoch,
+    allocated: finiteNonNeg(campaign.cumulativeCapAllocated),
+    officialPool: finiteNonNeg(campaign.capTotal) ?? baseCapPool,
+    expandedAt,
+  });
+  const { pool: currentPoolCap, allocated: cumulativeCapAllocated, daily: dailyEmissionCap } = schedule;
+  const remainingFor = (pool: number) => matured ? 0 : schedule.valid && cumulativeCapAllocated !== null
+    ? Math.max(0, pool - cumulativeCapAllocated) : null;
+  const remainingCapPool = remainingFor(currentPoolCap);
+  const progressToExpansionPct = totalTvlUsd === null ? null : totalTvlUsd / expansionTvlUsd * 100;
+  const ytEligibleRatioPct = ytTotal !== null && onchainTotalSupply !== null && onchainTotalSupply > 0
+    ? Math.min(100, (ytTotal / onchainTotalSupply) * 100) : null;
+  const capPerMillionYtPerDay = ytTotal !== null && ytTotal > 0 && dailyEmissionCap !== null
+    ? dailyEmissionCap * (1_000_000 / ytTotal) : null;
+
   const ytPriceUsd = pendleOk ? finiteNonNeg(market.ytPriceUsd) : null;
   const ptPriceUsd = pendleOk ? finiteNonNeg(market.ptPriceUsd) : null;
   const syPriceUsd = pendleOk ? finiteNonNeg(market.syPriceUsd) : null;
@@ -675,10 +699,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const underlyingApy = pendleOk ? finiteNum(market.underlyingApy) : null;
   const liquidityUsd = pendleOk ? finiteNonNeg(market.liquidityUsd) : null;
   const volume24hUsd = pendleOk ? finiteNonNeg(market.volume24hUsd) : null;
-  const totalTvlUsd = pendleOk ? finiteNonNeg(market.totalTvlUsd) : null;
-
   const stale = !sources.cap.ok;
-  const epoch = Date.parse(campaign.asOf ?? '');
   const walletErrors = input.wallets.map(w => {
     if (w.error) return w.error;
     if (w.unreadable || !input.sources.asset.ok) return '钱包读取失败';
@@ -697,14 +718,12 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
   const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
     ? adjustedTotal : null;
-  // 不以预测倒推官方整点累计，也不让已扩容的池子在规模回落时缩回。
-  const projectedPool = !matured && projectedTotal !== null && projectedTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
-    ? Math.max(currentPoolCap, CAP_YT_CAMPAIGN.expandedCapPool) : currentPoolCap;
-  const projectedRemaining = remainingFor(projectedPool);
+  // 本组实时持仓只改变预测份额，不能改变市场 TVL 或奖励池。
+  const projectedRemaining = remainingCapPool;
 
   const totalEffectiveYt = balanceSum;
   let totalAccruedCap = 0;
-  let liveAccrualPerMs = 0;
+  let liveAccrualPerDay = 0;
   let costSum = 0;
   let hasAnyCost = false;
 
@@ -713,10 +732,9 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const onchain = finiteNonNeg(w.onchainYt);
     const eligible = finiteNonNeg(w.eligibleYt);
     const accruedSnapshot = finiteNonNeg(w.accruedCap);
-    const rate = !error && eligible !== null && ytTotal !== null && ytTotal > 0
-      ? Math.min(1, eligible / ytTotal) * emissionPerMs : 0;
-    const accrued = accruedSnapshot === null ? null : accruedSnapshot + rate * msSinceSnapshot(w.asOf);
-    if (now < maturityAt) liveAccrualPerMs += rate;
+    const share = !error && eligible !== null && ytTotal !== null && ytTotal > 0 ? Math.min(1, eligible / ytTotal) : 0;
+    const accrued = accruedSnapshot === null ? null : accruedSnapshot + share * schedule.added;
+    liveAccrualPerDay += share * (dailyEmissionCap ?? 0);
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
     const effectiveYt = onchain ?? 0;
     const costUsd = finiteNonNeg(w.costUsd);
@@ -730,7 +748,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
     const currentValueUsd = ytPriceUsd !== null ? effectiveYt * ytPriceUsd : null;
     const expectedYieldUsd = computeYtExpectedCashYieldUsd(effectiveYt, underlyingApy, daysLeft);
-    const expectedRemainingCap = projectedTotal === null ? null : projectedRemaining * (effectiveYt / projectedTotal);
+    const expectedRemainingCap = projectedTotal === null || projectedRemaining === null ? null : projectedRemaining * (effectiveYt / projectedTotal);
     const expectedTotalCap = expectedRemainingCap !== null && accrued !== null ? accrued + expectedRemainingCap : null;
 
     return {
@@ -805,7 +823,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const cashReturn = expectedYieldUsd === null ? null : expectedYieldUsd + (netCost !== null ? claimedYieldUsd! : 0);
   const netBurnUsd = basisUsd !== null && cashReturn !== null ? basisUsd - cashReturn : null;
 
-  const expectedRemainingCap = projectedTotal === null ? null : projectedRemaining * (totalEffectiveYt / projectedTotal);
+  const expectedRemainingCap = projectedTotal === null || projectedRemaining === null ? null : projectedRemaining * (totalEffectiveYt / projectedTotal);
   const expectedTotalCap = expectedRemainingCap !== null ? totalAccruedCap + expectedRemainingCap : null;
   const expectedCapValueUsd = expectedTotalCap !== null && capPriceUsd !== null ? expectedTotalCap * capPriceUsd : null;
   const netPnlUsd = expectedCapValueUsd !== null && netBurnUsd !== null
@@ -815,7 +833,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
     ? Math.max(0, netBurnUsd) / expectedTotalCap
     : null;
-  const dailyAccrualCapNow = projectedTotal === null ? null : matured ? 0 : projectedPool / totalDays * (totalEffectiveYt / projectedTotal);
+  const dailyAccrualCapNow = projectedTotal === null || dailyEmissionCap === null ? null : dailyEmissionCap * (totalEffectiveYt / projectedTotal);
   const dailyAccrualUsdNow = dailyAccrualCapNow !== null && capPriceUsd !== null ? dailyAccrualCapNow * capPriceUsd : null;
 
   // 合并自动与手动 CAP 永续空单对冲
@@ -898,7 +916,34 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const surplus = matchedValue !== null && adjusted !== null ? matchedValue - adjusted : null;
   // 小于空单数量展示精度的尾差不能充当剩余单价的分母。
   const unmatched = matched === null ? null : confirmed - matched;
+  // 持有情景沿用当前规模预测。重新配对现有固定数量空单，不能把预计新增奖励当成今天已锁定的收入。
+  const holdForecast = (total: number): CapYtHoldForecast => {
+    const futureYield = matured || totalEffectiveYt === 0 ? 0 : expectedYieldUsd;
+    const cost = adjusted !== null && futureYield !== null ? adjusted - futureYield : null;
+    const pairs = fixedShorts ? Math.min(total, totalHedgedCap) : null;
+    const value = pairs === null ? null : pairs === 0 ? 0
+      : completeEntry && weightedEntryPriceUsd !== null ? pairs * weightedEntryPriceUsd : null;
+    const balance = value !== null && cost !== null ? value - cost : null;
+    const unpaired = pairs !== null ? total - pairs : null;
+    const pnl = fixedShorts && completeEntry && cost !== null && lockedCapValueUsd !== null
+      && (capPriceUsd !== null || total === totalHedgedCap)
+      ? lockedCapValueUsd + (total - totalHedgedCap) * (capPriceUsd ?? 0) - cost : null;
+    return {
+      totalCap: roundNum(total, 4)!, addedCap: roundNum(total - confirmed, 4)!,
+      futureYieldUsd: roundNum(futureYield, 2), netCostUsd: roundNum(cost, 2),
+      costPerCapUsd: roundNum(cost !== null && total > 0 ? cost / total : null, 8),
+      matchedCap: roundNum(pairs, 4), matchedValueUsd: roundNum(value, 2),
+      excessShortCap: fixedShorts ? roundNum(Math.max(0, totalHedgedCap - total), 4) : null,
+      matchedPnlUsd: roundNum(pairs !== null && pairs > 0 && value !== null && cost !== null && settled !== null
+        ? value - (cost + settled) * (pairs / total) + settled : null, 2),
+      recoverySurplusUsd: roundNum(balance, 2),
+      remainingCostPerCapUsd: roundNum(balance !== null && unpaired !== null && (roundNum(unpaired, 4) ?? 0) > 0
+        ? -balance / unpaired : null, 8),
+      netPnlUsd: roundNum(pnl, 2),
+    };
+  };
   const settlement: CapYtSettlement | null = canSettle ? {
+    hold: expectedTotalCap !== null && Number.isFinite(expectedTotalCap) ? holdForecast(expectedTotalCap) : null,
     confirmedCap: roundNum(confirmed, 4) ?? 0, missingCosts, missingClaims,
     ...(input.capCash ? { cash: cashValid ? cash : null,
       cashIssue: cashValid ? null : (input.capCash.issue ?? '部分持仓未就绪或历史流水已过期，等待更新'),
@@ -923,21 +968,22 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       id: 'current',
       label: `当前规模 · ${((projectedTotal ?? ytTotal) / 1_000_000).toFixed(2)}M YT`,
       yt: projectedTotal ?? ytTotal,
-      pool: projectedPool,
+      pool: currentPoolCap,
     });
   }
   for (const preset of CAP_YT_DILUTION_SCENARIOS) {
-    const pool = Math.max(preset.pool, currentPoolCap);
-    if (projectedTotal !== null && pool === projectedPool && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
+    const pool = matured ? currentPoolCap : capPoolAtTvl(currentPoolCap, preset.tvlUsd, expansionTvlUsd, expandedCapPool);
+    if (preset.tvlUsd !== null && pool === currentPoolCap) continue;
+    if (projectedTotal !== null && pool === currentPoolCap && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
     scenarioSpecs.push({ ...preset, pool });
   }
 
   const scenarios: CapYtScenarioRow[] = scenarioSpecs.map(spec => {
     const remPool = remainingFor(spec.pool);
-    if (!balancesValid || (spec.id === 'current' && projectedTotal === null) || spec.yt < totalEffectiveYt) {
+    if (remPool === null || !balancesValid || (spec.id === 'current' && projectedTotal === null) || spec.yt < totalEffectiveYt) {
       return {
         id: spec.id, label: spec.label + (!hasWallets ? ' · 等待配置钱包' : spec.yt < totalEffectiveYt ? ' · 规模不足' : ' · 数据不一致'),
-        targetYtTotal: spec.yt, poolCap: spec.pool, remainingPoolCap: roundNum(remPool, 2) ?? 0,
+        targetYtTotal: spec.yt, poolCap: spec.pool, remainingPoolCap: roundNum(remPool, 2),
         mySharePct: null, expectedRemainingCap: null, expectedTotalCap: null, expectedCapValueUsd: null,
         expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null,
       };
@@ -960,7 +1006,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       label: spec.label,
       targetYtTotal: spec.yt,
       poolCap: spec.pool,
-      remainingPoolCap: roundNum(remPool, 2) ?? 0,
+      remainingPoolCap: roundNum(remPool, 2),
       mySharePct: roundNum(share * 100, 4),
       expectedRemainingCap: roundNum(remCap, 2),
       expectedTotalCap: roundNum(totCap, 2),
@@ -1063,19 +1109,19 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       startAt,
       maturityAt,
       daysElapsed: roundNum(daysElapsed, 2) ?? 0,
-      daysLeft: roundNum(daysLeft, 2) ?? 0,
+      daysLeft,
       totalDays: roundNum(totalDays, 3) ?? 0,
       basePoolCap: CAP_YT_CAMPAIGN.baseCapPool,
       expandedPoolCap: CAP_YT_CAMPAIGN.expandedCapPool,
-      expansionThresholdYt: CAP_YT_CAMPAIGN.expansionYtThreshold,
+      expansionThresholdUsd: expansionTvlUsd,
       currentPoolCap,
       ytTotal: roundNum(ytTotal, 2),
       onchainTotalSupply: roundNum(onchainTotalSupply, 2),
       ytEligibleRatioPct: roundNum(ytEligibleRatioPct, 2),
       holders: campaign.holders,
-      cumulativeCapAllocated: roundNum(cumulativeCapAllocated, 2),
-      remainingCapPool: roundNum(remainingCapPool, 2),
-      dailyEmissionCap: roundNum(dailyEmissionCap, 2) ?? 0,
+      cumulativeCapAllocated,
+      remainingCapPool,
+      dailyEmissionCap,
       progressToExpansionPct: roundNum(progressToExpansionPct, 2),
       capPerMillionYtPerDay: roundNum(capPerMillionYtPerDay, 2),
     },
@@ -1087,7 +1133,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       underlyingApyPct: underlyingApy !== null ? roundNum(underlyingApy * 100, 2) : null,
       liquidityUsd: roundNum(liquidityUsd, 2),
       volume24hUsd: roundNum(volume24hUsd, 2),
-      totalTvlUsd: roundNum(totalTvlUsd, 2),
+      totalTvlUsd, totalTvlAt,
       capPriceUsd: roundNum(capPriceUsd, 5),
       capPriceSource: capPriceUsd !== null ? market.capPriceSource : null,
     },
@@ -1110,7 +1156,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       breakevenCapPriceUsd: roundNum(breakevenCapPriceUsd, 5),
       dailyAccrualCapNow: roundNum(dailyAccrualCapNow, 2),
       dailyAccrualUsdNow: roundNum(dailyAccrualUsdNow, 2),
-      liveAccrualCapPerDay: roundNum(liveAccrualPerMs * 86_400_000, 4) ?? 0,
+      liveAccrualCapPerDay: roundNum(liveAccrualPerDay, 4) ?? 0,
     },
     hedge: {
       autoShortCap: roundNum(autoShortCap, 4) ?? 0,

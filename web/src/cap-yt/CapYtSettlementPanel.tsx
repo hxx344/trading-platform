@@ -31,9 +31,11 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
       ? '空单含随标记价变化的折算数量，暂停锁价核算' : '等待空单持仓更新');
     else if (!hasMatch && s.matchedCap === 0 && s.confirmedCap) notes.push('当前没有空单可配对');
     else if (s.matchedValueUsd === null) notes.push('部分空单缺少开仓价');
-    if (s.excessShortCap) notes.push(`超额空单 ${fmtCapQty(s.excessShortCap, 4)} CAP 未计入锁定，仍有价格风险`);
   }
-  const surplus = s?.recoverySurplusUsd ?? null;
+  const hold = s?.hold;
+  const surplus = hold?.recoverySurplusUsd ?? null;
+  if (s && !hold) notes.push('等待有效的奖励池和全网份额');
+  if (hold?.excessShortCap) notes.push(`到期预计仍有 ${fmtCapQty(hold.excessShortCap, 4)} CAP 超额空单`);
   return <section className="panel capyt-panel" aria-label="当前锁定盈亏与 CAP 成本">
     <div className="section-head">
       <div className="capyt-head-title-row">
@@ -60,19 +62,25 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
         按 {fmtPriceUsd(estimate.price, 7)} 卖出全部 YT，扣除手续费与滑点 {fmtPct(estimate.loss * 100)}。
         预计锁定利润 = 配对金额 − 剩余净投入，不计未配对 CAP 市值、未来资金费和交割费用。
       </p> : <p className="capyt-note err">{typeof sale === 'string' ? sale : null}</p>}
-      <h3 className="capyt-hold-title">持有 YT 至到期 · 按当前已分配量</h3>
+      <p className="capyt-note">
+        按 {fmtIsoShort(campaign.asOf)} 官方已分配 {fmtCapQty(s.confirmedCap, 2)} CAP 核算。
+        {s.excessShortCap ? <span className="capyt-warn-text">现在卖出将有 {fmtCapQty(s.excessShortCap, 4)} CAP 超额空单。</span> : null}
+        {s.lockedPnlUsd !== null && <span>当前{hasMatch ? '已配对部分净盈亏' : '已清仓净收支'} <strong>{fmtSignedUsd(s.lockedPnlUsd)}</strong>。</span>}
+      </p>
+      <h3 className="capyt-hold-title">持有 YT 至到期 · 按当前全网规模估算</h3>
       <dl className="capyt-kv-grid capyt-settlement num" aria-label="持有 YT 至到期">
-        <div>
-          <dt>{!hasMatch && s.matchedCap === 0 && s.lockedPnlUsd !== null ? '已清仓净收支' : '锁定净盈亏'}</dt>
-          <dd><strong className={s.lockedPnlUsd === null ? '' : s.lockedPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(s.lockedPnlUsd)}</strong></dd>
-        </div>
-        <div><dt>已分配 CAP 净成本价</dt><dd>{fmtUsd(s.costPerCapUsd, 6)}</dd></div>
-        <div><dt>{surplus === null ? '全额回本差额' : surplus < 0 ? '距收回全部投入还差' : '覆盖全部投入后结余'}</dt><dd>{fmtUsd(surplus === null ? null : Math.abs(surplus))}</dd></div>
-        <div><dt>未配对 CAP 剩余成本价</dt><dd>{fmtUsd(s.remainingCostPerCapUsd, 6)}</dd></div>
+        <div><dt>预计到期 CAP 总量</dt><dd>{fmtCapQty(hold?.totalCap ?? null, 2)}</dd></div>
+        <div><dt>官方已分配 CAP</dt><dd>{fmtCapQty(s.confirmedCap, 2)}</dd></div>
+        <div><dt>快照后至到期预计新增 CAP</dt><dd>{fmtCapQty(hold?.addedCap ?? null, 2)}</dd></div>
+        <div><dt>预计到期净盈亏 · CAP 现价</dt><dd><strong className={hold?.netPnlUsd == null ? '' : hold.netPnlUsd >= 0 ? 'capyt-pos' : 'capyt-neg'}>{fmtSignedUsd(hold?.netPnlUsd ?? null)}</strong></dd></div>
+        <div><dt>预计 CAP 净成本价</dt><dd>{fmtUsd(hold?.costPerCapUsd ?? null, 6)}</dd></div>
+        <div><dt>预计配对部分净盈亏</dt><dd>{fmtSignedUsd(hold?.matchedPnlUsd ?? null)}</dd></div>
+        <div><dt>{surplus === null ? '全额回本差额' : surplus < 0 ? '仅靠配对还差' : '仅靠配对结余'}</dt><dd>{fmtUsd(surplus === null ? null : Math.abs(surplus))}</dd></div>
+        <div><dt>未配对 CAP 预计剩余成本价</dt><dd>{fmtUsd(hold?.remainingCostPerCapUsd ?? null, 6)}</dd></div>
         <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : verified ? ' · Pendle 回执' : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
-        <div><dt>扣除底息与空单净收入后投入</dt><dd>{fmtUsd(s.netCostUsd)}</dd></div>
-        <div><dt>已配对 / 官方已分配 CAP</dt><dd>{fmtCapQty(s.matchedCap, 2)} / {fmtCapQty(s.confirmedCap, 2)}</dd></div>
-        <div><dt>配对金额 / 空单均价</dt><dd>{fmtUsd(s.matchedValueUsd)} / {fmtPriceUsd(s.matchedValueUsd != null && hasMatch ? hedge.weightedEntryPriceUsd : null, 6)}</dd></div>
+        <div><dt>预计后续 YT 底息</dt><dd>{fmtUsd(hold?.futureYieldUsd ?? null)}</dd></div>
+        <div><dt>预计到期净投入</dt><dd>{fmtUsd(hold?.netCostUsd ?? null)}</dd></div>
+        <div><dt>预计配对 CAP / 配对金额</dt><dd>{fmtCapQty(hold?.matchedCap ?? null, 2)} / {fmtUsd(hold?.matchedValueUsd ?? null)}</dd></div>
         {s.cash !== undefined && <>
           <div><dt>已结算资金费</dt><dd>{fmtSignedUsd(s.cash?.fundingUsd ?? null)}</dd></div>
           <div><dt>成交手续费</dt><dd>{fmtSignedUsd(s.cash?.feesUsd ?? null)}</dd></div>
@@ -87,8 +95,10 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
       {notes.length ? <p className="capyt-note"><span className="capyt-badge warn">{notes.join(' · ')}</span></p> : null}
       <p className="capyt-footnote">
         {finalizedAt != null ? `底息链上已确认至 ${fmtDateTime(finalizedAt)}，之后领取的部分待确认。` : ''}
-        两种成本价均按 {fmtIsoShort(campaign.asOf)} 官方分配量平摊。持有到期锁定净盈亏 = 配对金额 − 配对部分的 YT 净投入 + 全部空单历史净收支。
-        YT 净投入为原始投入减已领底息。到期口径不含未领息、剩余 YT 市值、浮盈及未来费用。
+        按当前奖励池和全网规模持有至到期，预计新增含官方快照后的外推。净投入扣除已领和预计后续底息、空单历史净收支。
+        {data.wallets.some(w => w.pendingEligibility) && '未来份额假设当前链上持仓均取得资格。'}
+        {hold?.matchedValueUsd != null && hold.matchedValueUsd > 0 && <>按现有空单均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd, 6)} 配对，配对盈亏按数量分摊扣息后的投入并计入全部历史净收支。</>}
+        到期净盈亏按 CAP 现价估值未配对部分及超额空单，不计未来费用和基差。预计奖励尚未锁定。
       </p>
     </>}
   </section>;

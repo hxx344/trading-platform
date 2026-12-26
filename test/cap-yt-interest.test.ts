@@ -266,7 +266,12 @@ test('锁价使用官方已分配量、自动与手动加权均价，底息在�
   const base = input();
   const snap = buildCapYtSnapshot(base);
   assert.ok(snap.position.accruedCap > 100_000);
-  assert.deepEqual(snap.settlement, {
+  const { hold, ...confirmed } = snap.settlement!;
+  assert.equal(hold!.totalCap, 750_000);
+  assert.equal(hold!.addedCap, 650_000);
+  assert.equal(hold!.matchedValueUsd, 2200);
+  assert.equal(hold!.netPnlUsd, snap.scenarios[0]!.hedgedNetPnlUsd);
+  assert.deepEqual(confirmed, {
     confirmedCap: 100_000, missingCosts: 0, missingClaims: 0, claimedYieldUsd: 500, netCostUsd: 4000, costPerCapUsd: 0.04,
     matchedCap: 40_000, excessShortCap: 0, matchedValueUsd: 2200, lockedPnlUsd: 600, recoverySurplusUsd: -1800, remainingCostPerCapUsd: 0.03,
   });
@@ -281,11 +286,18 @@ test('锁价使用官方已分配量、自动与手动加权均价，底息在�
   base.wallets[0]!.claimedYieldOverrideUsd = null;
   base.market.capPriceUsd = null;
   base.market.underlyingApy = null;
-  assert.deepEqual(buildCapYtSnapshot(base).settlement, snap.settlement);
+  const { hold: unavailable, ...stillConfirmed } = buildCapYtSnapshot(base).settlement!;
+  assert.deepEqual(stillConfirmed, confirmed);
+  assert.equal(unavailable!.totalCap, hold!.totalCap);
+  assert.equal(unavailable!.netPnlUsd, null);
+  assert.equal(unavailable!.costPerCapUsd, null);
   base.wallets[0]!.onchainYt = 0;
   base.manualHedges[0]!.qty = 120_000;
   const over = buildCapYtSnapshot(base).settlement!;
   assert.equal(over.excessShortCap, 50_000);
+  assert.ok(over.hold!.excessShortCap! < over.excessShortCap);
+  assert.equal(over.hold!.matchedCap, over.hold!.totalCap);
+  assert.equal(over.hold!.remainingCostPerCapUsd, null);
   assert.equal(over.lockedPnlUsd, 400);
   assert.equal(over.remainingCostPerCapUsd, null);
 });

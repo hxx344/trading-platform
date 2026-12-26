@@ -354,13 +354,22 @@ export function formatCrossExComparison(
   if (!util.crossExMode || util.crossExMode === 'none' || util.crossExEffectiveLeverage === null) {
     return { text: 'CrossEx 未覆盖双腿', tone: 'muted' };
   }
+  const isPartial = util.crossExMode === 'partial';
   if (util.belowCrossEx) {
-    return { text: `低于 CrossEx ${fmtLeverage(util.crossExEffectiveLeverage)}`, tone: 'warn' };
+    return {
+      text: `低于 CrossEx ${fmtLeverage(util.crossExEffectiveLeverage)}${isPartial ? '（部分覆盖）' : ''}`,
+      tone: 'warn',
+    };
   }
-  const ratioText = util.vsCrossExRatio !== null ? ` (${util.vsCrossExRatio.toFixed(2)}×)` : '';
+  const ratio = util.vsCrossExRatio;
+  const suffix = isPartial ? '·部分覆盖' : '';
+  const ratioText = ratio !== null
+    ? ` (${ratio.toFixed(2)}×${suffix})`
+    : (isPartial ? '（部分覆盖）' : '');
+  const tone: 'ok' | 'muted' = !isPartial && ratio !== null && ratio >= 1 ? 'ok' : 'muted';
   return {
     text: `vs CrossEx ${fmtLeverage(util.crossExEffectiveLeverage)}${ratioText}`,
-    tone: 'ok',
+    tone,
   };
 }
 

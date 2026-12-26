@@ -355,9 +355,11 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   // 最新公开批量 REST 衍生品快照（按 base 索引）
   let bulkRowsByBase = new Map<string, BulkMarketVenueRow[]>();
   let marketMetricsRevision = 0;
+  let marketMetricsSnapshotSeq = 0;
   let cachedMarketMetrics: {
     revision: number;
     writeEpoch: number;
+    storeRevision: number;
     evalAt: number;
     validUntil: number;
     snapshot: TokenRegimeMarketMetricsSnapshot;
@@ -1628,10 +1630,12 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     },
 
     peekMarketMetrics(at = now()): TokenRegimeMarketMetricsSnapshot {
+      const storeRev = store.revision();
       if (
         cachedMarketMetrics
         && cachedMarketMetrics.revision === marketMetricsRevision
         && cachedMarketMetrics.writeEpoch === writeEpoch
+        && cachedMarketMetrics.storeRevision === storeRev
         && at >= cachedMarketMetrics.evalAt
         && at <= cachedMarketMetrics.validUntil
       ) {
@@ -1650,6 +1654,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         venueVolume24hUsd: Record<string, number>;
         fdvUsd: number | null;
         marketCapUsd: number | null;
+        valSampledAt: number;
       }>();
 
       const ensureEntry = (sym: string) => {
@@ -1665,6 +1670,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
             venueVolume24hUsd: {},
             fdvUsd: null,
             marketCapUsd: null,
+            valSampledAt: -1,
           };
           mutable.set(sym, entry);
         }
@@ -1701,6 +1707,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
       if (!store.status().degraded) {
         for (const token of store.listWatchedTokens()) {
+          if (!token.enabled) continue;
+          // 排除未绑定公开协议标识且手工自定义 totalSupply 的链上小币，防止同名冲突污染永续标的估值
+          if (token.totalSupply !== null && !token.llamaSlug) continue;
           const clean = normalizeSymbol(token.symbol);
           if (!clean) continue;
           const val = store.getLatestValuationSample(token.id);
@@ -1712,8 +1721,12 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           const hasMcap = val.mcapUsd !== null && Number.isFinite(val.mcapUsd) && val.mcapUsd > 0;
           if (!hasFdv && !hasMcap) continue;
           const entry = ensureEntry(clean);
-          if (hasFdv) entry.fdvUsd = val.fdvUsd;
-          if (hasMcap) entry.marketCapUsd = val.mcapUsd;
+          // 仅在整组估值样本时间更新时原子替换，避免跨多条同 symbol 观察记录半边拼合 fdvUsd 与 marketCapUsd
+          if (val.sampledAt > entry.valSampledAt) {
+            entry.valSampledAt = val.sampledAt;
+            entry.fdvUsd = hasFdv ? val.fdvUsd : null;
+            entry.marketCapUsd = hasMcap ? val.mcapUsd : null;
+          }
         }
       }
 
@@ -1729,7 +1742,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           marketCapUsd: e.marketCapUsd,
         });
       }
-      const rev = marketMetricsRevision * 1024 + (writeEpoch & 1023);
+      const rev = ++marketMetricsSnapshotSeq;
       const snapshot: TokenRegimeMarketMetricsSnapshot = {
         revision: rev,
         validUntil,
@@ -1738,6 +1751,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       cachedMarketMetrics = {
         revision: marketMetricsRevision,
         writeEpoch,
+        storeRevision: storeRev,
         evalAt: at,
         validUntil,
         snapshot,

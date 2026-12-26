@@ -351,6 +351,27 @@ test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（�
     }),
     { text: 'CrossEx 未覆盖双腿', tone: 'muted' },
   );
+  // 部分覆盖且比值 < 1 或处于 L210 滞回带内（< 1.0x 但未触发 belowCrossEx）时不得误标绿色 ok，并显式注明部分覆盖
+  assert.deepEqual(
+    formatCrossExComparison({
+      effectiveSingleSideLeverage: 1.8,
+      crossExMode: 'partial',
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 0.42,
+      belowCrossEx: false,
+    }),
+    { text: 'vs CrossEx 4.30× (0.42×·部分覆盖)', tone: 'muted' },
+  );
+  assert.deepEqual(
+    formatCrossExComparison({
+      effectiveSingleSideLeverage: 4.18,
+      crossExMode: 'full',
+      crossExEffectiveLeverage: 4.3,
+      vsCrossExRatio: 0.97,
+      belowCrossEx: false,
+    }),
+    { text: 'vs CrossEx 4.30× (0.97×)', tone: 'muted' },
+  );
   assert.equal(
     formatQualitySummary({
       assetTier: 'bluechip',

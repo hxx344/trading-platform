@@ -1155,3 +1155,66 @@ test('P1-20 OKX/Bybit 严格校验业务码与结构化 notListed，临时业务
     }
   });
 });
+
+test('peekMarketMetrics 忽略已禁用与无公开协议标识的自定义总量链上小币，且多条同符号记录按最新 sampledAt 原子选取不半边拼合', t => {
+  const store = createTokenRegimeStore();
+  let clock = start;
+  const feed = createTokenRegimeFeed({ store, clients: fixture().clients, now: () => clock });
+  t.after(() => feed.close());
+
+  // 1) 已禁用观察币：即使有新鲜估值也不得导出
+  const disabledTok = store.saveWatchedToken({ id: 'dis-eth', symbol: 'ETH', llamaSlug: 'ethereum', enabled: false, chains: [] }, clock);
+  store.upsertValuationSample({
+    tokenId: disabledTok.id,
+    bucketAt: bucket,
+    sampledAt: clock - 1_000,
+    tvlUsd: null,
+    fdvUsd: 999_000_000_000,
+    mcapUsd: 999_000_000_000,
+    tvlFdvRatio: null,
+    source: 'coingecko',
+  });
+  assert.equal(feed.peekMarketMetrics(clock).byBase.has('ETH'), false);
+
+  // 2) 自定义手工 totalSupply 且无 llamaSlug 的链上小币：防止同名冲突污染永续估值
+  const customChainTok = store.saveWatchedToken({ id: 'custom-eden', symbol: 'EDEN', totalSupply: 1_000_000_000, llamaSlug: null, enabled: true, chains: [] }, clock);
+  store.upsertValuationSample({
+    tokenId: customChainTok.id,
+    bucketAt: bucket,
+    sampledAt: clock - 500,
+    tvlUsd: null,
+    fdvUsd: 50_000_000_000,
+    mcapUsd: null,
+    tvlFdvRatio: null,
+    source: 'dex-custom',
+  });
+  assert.equal(feed.peekMarketMetrics(clock).byBase.has('EDEN'), false);
+
+  // 3) 两条启用的同符号记录：旧记录同时有 fdvUsd 与 mcapUsd，新记录仅有 mcapUsd（fdvUsd=null），必须整组原子采用新记录（fdvUsd 归 null，绝不借用旧记录 fdvUsd）
+  const olderEth = store.saveWatchedToken({ id: 'eth-old', symbol: 'ETH', llamaSlug: 'ethereum', enabled: true, chains: [] }, clock);
+  const newerEth = store.saveWatchedToken({ id: 'eth-new', symbol: 'ETH', llamaSlug: 'ethereum-v2', enabled: true, chains: [] }, clock);
+  store.upsertValuationSample({
+    tokenId: olderEth.id,
+    bucketAt: bucket,
+    sampledAt: clock - 5_000,
+    tvlUsd: null,
+    fdvUsd: 420_000_000_000,
+    mcapUsd: 410_000_000_000,
+    tvlFdvRatio: null,
+    source: 'defillama',
+  });
+  store.upsertValuationSample({
+    tokenId: newerEth.id,
+    bucketAt: bucket,
+    sampledAt: clock - 1_000,
+    tvlUsd: null,
+    fdvUsd: null,
+    mcapUsd: 360_000_000_000,
+    tvlFdvRatio: null,
+    source: 'coingecko',
+  });
+  const ethMetric = feed.peekMarketMetrics(clock).byBase.get('ETH');
+  assert.ok(ethMetric);
+  assert.equal(ethMetric.marketCapUsd, 360_000_000_000);
+  assert.equal(ethMetric.fdvUsd, null, '不得跨同符号记录拼合旧记录的 fdvUsd');
+});

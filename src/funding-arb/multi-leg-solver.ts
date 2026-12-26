@@ -88,8 +88,8 @@ const MIN_INTRA_VENUE_HEDGE_CORR = 0.10;
 const MIN_SHIELD_EDGE_ANN = -0.20;
 /** CrossEx 合约目录缓存有效寿命（30 分钟，遵循 L208 真实源时间判龄）。 */
 const CROSSEX_CATALOG_STALE_MS = 30 * 60_000;
-/** CrossEx 保证金预留率（与 src/crossex/pair-pricing.ts RESERVE_RATE = 0.001 对齐）。 */
-const CROSSEX_RESERVE_RATE = 0.001;
+/** CrossEx 保证金预留率（与 src/crossex/pair-pricing.ts RESERVE_RATE = 0.00075 即 0.075% 对齐）。 */
+const CROSSEX_RESERVE_RATE = 0.00075;
 /** CrossEx 支持建仓对冲的 5 家底层场所映射到 fundingArb 场所 ID。 */
 const CROSSEX_STATIC_VENUES: ReadonlySet<FundingArbVenueId> = new Set<FundingArbVenueId>([
   'gate',
@@ -724,7 +724,15 @@ function buildDirectedEdges(
         }
 
         const wearAnnPenalty = wearBps !== null ? (wearBps / 10_000) * holdFactor : 0.15;
-        const effLevHint = 2 / (1 / longMargin.effectiveMaxLeverage + 1 / shortMargin.effectiveMaxLeverage);
+        const staticLevHint = 2 / (1 / longMargin.effectiveMaxLeverage + 1 / shortMargin.effectiveMaxLeverage);
+        const avgMmr = 0.5 * (longMargin.mmr + shortMargin.mmr);
+        const bufScale = 1 + query.bufferPct / 100;
+        // 纳入单标的 1d 波动率与 safetySigma 对实际有效杠杆的压缩，消除高波动妖币的静态 10x 虚假杠杆加成
+        const unitReqHint = 2 * Math.max(
+          avgMmr + query.safetySigma * profile.standaloneDailyVol * 0.55,
+          (1 / Math.max(1, staticLevHint)) * bufScale,
+        );
+        const effLevHint = Math.min(staticLevHint, 1 / Math.max(0.02, unitReqHint));
         const capProf = assetCaps[assetIdx]!;
         const netPreview = previewEffectiveAnn - wearAnnPenalty;
         const dampedCarry = netPreview >= 0
@@ -732,9 +740,12 @@ function buildDirectedEdges(
           : netPreview * 1.15;
         const maxLegAbsAnn = Math.max(Math.abs(longLeg.annualized), Math.abs(shortLeg.annualized));
         const crowdingPenalty = Math.min(0.45, Math.max(0, maxLegAbsAnn - 0.60) * 0.12);
-        const edgeScore = dampedCarry * (1 + 0.03 * Math.min(effLevHint, 15))
+        const approxCxLev = Math.min(staticLevHint, 10) / (2 * bufScale);
+        const lowUtilPenalty = effLevHint + 0.1 < approxCxLev * 0.85 ? 0.28 : 0;
+        const edgeScore = dampedCarry * (1 + 0.035 * Math.min(effLevHint, 15))
           + 0.52 * capProf.capacityPrior
           - crowdingPenalty
+          - lowUtilPenalty
           - (costComplete ? 0 : 0.35);
 
         const edge: DirectedPairEdge = {
@@ -944,20 +955,54 @@ function computeQuickPairSampledMean(
   return round6(sum / n);
 }
 
+function isHighCapProposal(p: TopologyProposal): boolean {
+  for (let i = 0; i < p.edges.length; i++) {
+    if (!p.edges[i]!.isHighCapacity) return false;
+  }
+  return p.edges.length > 0;
+}
+
 function pushBoundedProposal(pool: TopologyProposal[], item: TopologyProposal, cap: number): void {
   if (pool.length < cap) {
     pool.push(item);
     return;
   }
-  let worstIdx = 0;
-  let worstScore = pool[0]!.heuristicScore;
-  for (let i = 1; i < pool.length; i++) {
-    if (pool[i]!.heuristicScore < worstScore) {
-      worstScore = pool[i]!.heuristicScore;
+  const highCapQuota = Math.max(4, Math.ceil(cap * 0.32));
+  const itemHighCap = isHighCapProposal(item);
+  let highCapCount = 0;
+  for (let i = 0; i < pool.length; i++) {
+    if (isHighCapProposal(pool[i]!)) highCapCount++;
+  }
+
+  // 双通道保底：高容量组合未满配额时优先淘汰最低分的非高容量候选；非高容量候选禁止挤占配额内的高容量槽位
+  if (itemHighCap && highCapCount < highCapQuota) {
+    let victimIdx = -1;
+    let victimScore = Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const cur = pool[i]!;
+      if (!isHighCapProposal(cur) && cur.heuristicScore < victimScore) {
+        victimScore = cur.heuristicScore;
+        victimIdx = i;
+      }
+    }
+    if (victimIdx !== -1) {
+      pool[victimIdx] = item;
+    }
+    return;
+  }
+
+  const protectHighCap = !itemHighCap && highCapCount <= highCapQuota;
+  let worstIdx = -1;
+  let worstScore = Infinity;
+  for (let i = 0; i < pool.length; i++) {
+    const cur = pool[i]!;
+    if (protectHighCap && isHighCapProposal(cur)) continue;
+    if (cur.heuristicScore < worstScore) {
+      worstScore = cur.heuristicScore;
       worstIdx = i;
     }
   }
-  if (item.heuristicScore > worstScore) {
+  if (worstIdx !== -1 && item.heuristicScore > worstScore) {
     pool[worstIdx] = item;
   }
 }
@@ -1259,13 +1304,23 @@ function generateTopologyProposals(
           list.sort((a, b) => b.score - a.score);
           if (list.length > 8) {
             const extras: TwoHopPath[] = [];
-            if (anchorAssetIdx !== null) {
-              for (let i = 8; i < list.length && extras.length < 4; i++) {
-                const p = list[i]!;
-                if (p.e1.assetIdx === anchorAssetIdx || p.e2.assetIdx === anchorAssetIdx) {
-                  extras.push(p);
-                }
+            let highCapKept = 0;
+            for (let i = 0; i < 8; i++) {
+              const p = list[i]!;
+              if (p.e1.isHighCapacity && p.e2.isHighCapacity) highCapKept++;
+            }
+            for (let i = 8; i < list.length; i++) {
+              const p = list[i]!;
+              const isAnchorPath = anchorAssetIdx !== null
+                && (p.e1.assetIdx === anchorAssetIdx || p.e2.assetIdx === anchorAssetIdx);
+              const isHighCapPath = p.e1.isHighCapacity && p.e2.isHighCapacity;
+              if (isAnchorPath && extras.length < 6) {
+                extras.push(p);
+              } else if (isHighCapPath && highCapKept < 3) {
+                extras.push(p);
+                highCapKept++;
               }
+              if (extras.length >= 6 && highCapKept >= 3) break;
             }
             list.length = 8;
             for (let i = 0; i < extras.length; i++) {
@@ -2334,14 +2389,13 @@ function optimizeAndEvaluateProposal(
   let weightedLogFdvSum = 0;
   let weightedLogFdvWeight = 0;
   let bottleneckOiVal = Infinity;
-  let hasAnyLegOi = false;
+  let allLegsHaveOi = true;
   let minAssetTotalOiVal = Infinity;
   let hasAllAssetTotalOi = true;
   let bottleneckVolVal = Infinity;
-  let hasAnyLegVol = false;
-  let allLegsHaveLiq = true;
+  let allLegsHaveVol = true;
   let maxNotionalToOiPctVal = 0;
-  let hasAnyNotionalToOi = false;
+  let allLegsHaveOiOrTotalEstimate = true;
   let maxLegSpreadBpsVal = 0;
   let hasAllLegSpreads = true;
   let maxAbsLegAnn = 0;
@@ -2400,47 +2454,56 @@ function optimizeAndEvaluateProposal(
     const longVol = posFinite(longLiq?.volume24hUsd) ?? (edge.longLeg.venue === 'variational' ? posFinite(edge.longLeg.volume24hUsd) : null);
     const shortVol = posFinite(shortLiq?.volume24hUsd) ?? (edge.shortLeg.venue === 'variational' ? posFinite(edge.shortLeg.volume24hUsd) : null);
 
-    if (longOi === null || shortOi === null) {
-      if (longVol === null || shortVol === null) allLegsHaveLiq = false;
-    }
+    const conservativeEstVenueOi = capProf.totalOiUsd !== null
+      ? capProf.totalOiUsd / Math.max(4, universe.profiles[edge.assetIdx]!.legs.length * 2)
+      : null;
+
     if (longOi !== null) {
-      hasAnyLegOi = true;
       if (longOi < bottleneckOiVal) bottleneckOiVal = longOi;
       const pct = (pNotional / longOi) * 100;
       if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
-      hasAnyNotionalToOi = true;
+    } else {
+      allLegsHaveOi = false;
+      if (conservativeEstVenueOi !== null && conservativeEstVenueOi > 0) {
+        const pct = (pNotional / conservativeEstVenueOi) * 100;
+        if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
+      } else {
+        allLegsHaveOiOrTotalEstimate = false;
+      }
     }
+
     if (shortOi !== null) {
-      hasAnyLegOi = true;
       if (shortOi < bottleneckOiVal) bottleneckOiVal = shortOi;
       const pct = (pNotional / shortOi) * 100;
       if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
-      hasAnyNotionalToOi = true;
-    }
-    if (longOi === null && shortOi === null && capProf.totalOiUsd !== null) {
-      const openVenues = Math.max(2, universe.profiles[edge.assetIdx]!.legs.length);
-      const estVenueOi = capProf.totalOiUsd / openVenues;
-      if (estVenueOi > 0) {
-        const pct = (pNotional / estVenueOi) * 100;
+    } else {
+      allLegsHaveOi = false;
+      if (conservativeEstVenueOi !== null && conservativeEstVenueOi > 0) {
+        const pct = (pNotional / conservativeEstVenueOi) * 100;
         if (pct > maxNotionalToOiPctVal) maxNotionalToOiPctVal = pct;
-        hasAnyNotionalToOi = true;
+      } else {
+        allLegsHaveOiOrTotalEstimate = false;
       }
     }
+
     if (longVol !== null) {
-      hasAnyLegVol = true;
       if (longVol < bottleneckVolVal) bottleneckVolVal = longVol;
+    } else {
+      allLegsHaveVol = false;
     }
     if (shortVol !== null) {
-      hasAnyLegVol = true;
       if (shortVol < bottleneckVolVal) bottleneckVolVal = shortVol;
+    } else {
+      allLegsHaveVol = false;
     }
 
+    // 任一腿缺失单腿 OI / 成交额时严格置 null，禁止把已知长板腿当作单对木桶短板（与 liquidity.ts 口径一致）
     const minLegOiUsd = longOi !== null && shortOi !== null
       ? round2(Math.min(longOi, shortOi))
-      : (longOi !== null ? round2(longOi) : (shortOi !== null ? round2(shortOi) : null));
+      : null;
     const minLegVolume24hUsd = longVol !== null && shortVol !== null
       ? round2(Math.min(longVol, shortVol))
-      : (longVol !== null ? round2(longVol) : (shortVol !== null ? round2(shortVol) : null));
+      : null;
 
     const rawLongSpread = selectLegSpreadBps(edge.longLeg, query.varTier);
     const rawShortSpread = selectLegSpreadBps(edge.shortLeg, query.varTier);
@@ -2544,10 +2607,10 @@ function optimizeAndEvaluateProposal(
   const weightedFdvUsd = weightedLogFdvWeight > 0
     ? round2(Math.exp(weightedLogFdvSum / weightedLogFdvWeight))
     : null;
-  const bottleneckOiUsd = hasAnyLegOi && Number.isFinite(bottleneckOiVal) ? round2(bottleneckOiVal) : null;
+  const bottleneckOiUsd = allLegsHaveOi && Number.isFinite(bottleneckOiVal) ? round2(bottleneckOiVal) : null;
   const minAssetTotalOiUsd = hasAllAssetTotalOi && Number.isFinite(minAssetTotalOiVal) ? round2(minAssetTotalOiVal) : null;
-  const bottleneckVolume24hUsd = hasAnyLegVol && Number.isFinite(bottleneckVolVal) ? round2(bottleneckVolVal) : null;
-  const maxNotionalToOiPct = hasAnyNotionalToOi ? round4(maxNotionalToOiPctVal) : null;
+  const bottleneckVolume24hUsd = allLegsHaveVol && Number.isFinite(bottleneckVolVal) ? round2(bottleneckVolVal) : null;
+  const maxNotionalToOiPct = allLegsHaveOiOrTotalEstimate ? round4(maxNotionalToOiPctVal) : null;
   const maxLegSpreadBps = hasAllLegSpreads || maxLegSpreadBpsVal > 0 ? round2(maxLegSpreadBpsVal) : null;
 
   // 抗 ADL 安全分（0–100）：惩罚单腿极端拥挤费率、高日波动、高持仓占 OI 比与宽点差薄盘口
@@ -2592,7 +2655,7 @@ function optimizeAndEvaluateProposal(
     bottleneckOiUsd,
     minAssetTotalOiUsd,
     bottleneckVolume24hUsd,
-    liquidityComplete: allLegsHaveLiq,
+    liquidityComplete: allLegsHaveOi && allLegsHaveVol,
     maxNotionalToOiPct,
     maxLegSpreadBps: hasAllLegSpreads ? maxLegSpreadBps : null,
     maxAbsLegAnn: round4(maxAbsLegAnn),

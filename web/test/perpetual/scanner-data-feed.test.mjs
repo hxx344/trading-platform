@@ -1083,3 +1083,52 @@ test('历史先发现合约重新上市，独立指标通道丢弃上一代在�
   releases.shift()(); await settle();
   assert.equal(amounts.reports.at(-1).metrics[p.longKey].status, 'ready');
 });
+
+for (const notifyMetrics of [true, false]) test('切换筛选时，另一通道确认重新上市后，缺上市日重入不复用旧' + (notifyMetrics ? '指标' : '历史'), async t => {
+  const time = runtime(), metrics = createPerpetualScannerDataCache(), history = new PerpetualScannerDataCache(metrics);
+  const amounts = { metrics: true, historyHours: [] }, windows = { metrics: false, historyHours: [24] };
+  const targetReq = notifyMetrics ? amounts : windows, sourceReq = notifyMetrics ? windows : amounts;
+  const target = fixture(async request => response(request, target.requests.length === 1 ? 'ready' : 'pending'),
+    { cache: notifyMetrics ? metrics : history, time });
+  const source = fixture(undefined, { cache: notifyMetrics ? history : metrics, time });
+  t.after(() => { target.feed.stop(); source.feed.stop(); });
+  const select = createScannerDataPairSelector();
+  const row = listedAt => ({ base: 'C0', long: { exchange: 'a', symbol: 'C0', quoteCurrency: 'USDT', listedAt },
+    short: { exchange: 'b', symbol: 'C0', quoteCurrency: 'USDT' } });
+  const original = select([row(NOW - 1000 * HOUR)]);
+  target.feed.setSelection(original, targetReq); target.feed.setActive(true); await settle();
+  target.feed.setSelection([], targetReq); target.feed.setActive(false);
+  source.feed.setSelection(select([row(NOW - HOUR)]), sourceReq); source.feed.setActive(true); await settle();
+  source.feed.setSelection(select([]), sourceReq);
+  const reentered = select([row(undefined)]);
+  target.feed.setSelection(reentered, targetReq); target.feed.setActive(true); await settle();
+  assert.equal(target.requests.length, 2);
+  assert.equal(target.requests[1].request.pairs[0].longListedAt, NOW - HOUR);
+  const latest = target.reports.at(-1);
+  if (notifyMetrics) assert.equal(latest.metrics[original[0].longKey].status, 'pending');
+  else assert.equal(scannerDataHistoryForPair(latest, reentered[0], 24)?.status, 'pending');
+});
+
+test('首个上市日迟于已取得的成交额，撤回旧指标，重新返回的早期观测也不能入榜', async t => {
+  const time = runtime(), p = pair(0), metrics = createPerpetualScannerDataCache(), history = new PerpetualScannerDataCache(metrics);
+  const amounts = fixture(async request => {
+    const report = response(request);
+    report.metrics[p.longKey].volume24h.observedAt = NOW - 8000;
+    return report;
+  }, { cache: metrics, time });
+  const windows = fixture(async request => {
+    const report = response(request, 'pending');
+    report.history[scannerDataPairKey(p)][24].longListedAt = NOW - 4000;
+    return report;
+  }, { cache: history, time });
+  t.after(() => { amounts.feed.stop(); windows.feed.stop(); });
+  amounts.feed.setSelection([p], { metrics: true, historyHours: [] });
+  amounts.feed.setActive(true); await settle();
+  assert.equal(amounts.reports.at(-1).metrics[p.longKey].status, 'ready');
+  windows.feed.setSelection([p], { metrics: false, historyHours: [24] });
+  windows.feed.setActive(true); await settle();
+  assert.equal(amounts.requests.length, 2);
+  assert.equal(amounts.reports.at(-1).metrics[p.longKey].status, 'error');
+  assert.equal(amounts.reports.at(-1).metrics[p.longKey].volume24h.value, null);
+  assert.equal(amounts.reports.at(-1).metrics[p.shortKey].status, 'ready');
+});

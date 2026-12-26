@@ -702,3 +702,18 @@ test('重连未收到目录时不启动历史读取，空月窗退避后改查�
   assert.equal(retried.coverage.to - retried.coverage.from, 96 * HOUR);
   assert.equal(retried.backfillComplete, false);
 });
+
+test('按需首采遗漏恰好一个结算周期时，按月初真实间隔续读，不能用当前较长的周期认定已补齐', async t => {
+  const listedAt = NOW - 721 * HOUR;
+  const quotes = ['binance', 'bybit'].map(id => quote(id, 'BTCUSDT', { listedAt, fundingIntervalHours: 8 }));
+  const reader = Object.assign(async (_m, range) => within(range).slice(range.to === NOW ? 1 : 0), { wideHistory: true });
+  const f = fixture(t, { quotes, service: { reader } });
+  f.read(); await turn();
+  const before = f.read().legs['bybit:BTCUSDT'];
+  assert.equal(before.coverage.from, listedAt + HOUR);
+  assert.equal(before.backfillComplete, false);
+  f.advance(1000); await f.service.collect();
+  const after = f.read().legs['bybit:BTCUSDT'];
+  assert.equal(after.records[0].time, listedAt);
+  assert.equal(after.backfillComplete, true);
+});

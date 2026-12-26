@@ -990,3 +990,22 @@ test('多主机首采在下一秒前补入空位，同主机仍只发一次，�
   assert.equal(calls.length, 6);
   assert.ok(all.every(m => f.progress(m)?.covered30d));
 });
+
+test('上市后首两笔少于一天也不能跳过，重启从首笔实际记录向前补回 30 天左锚点', async t => {
+  const listedAt = NOW - 30 * DAY - 8 * HOUR;
+  const m = { ...market('bybit'), listedAt }, calls: FundingHistoryRange[] = [];
+  const reader: PerpetualFundingReader = async (_m, range) => {
+    calls.push(range);
+    return rows(range).slice(calls.length === 1 ? 2 : 0);
+  };
+  reader.wideHistory = true;
+  const f = fixture(t, reader);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.equal(f.saved(m)?.state.from, listedAt + 16 * HOUR);
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: null, covered30d: false, remaining: 16 * HOUR });
+  await f.restart();
+  await f.tick();
+  assert.deepEqual(calls[1], { from: listedAt, to: listedAt + 16 * HOUR });
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', covered30d: true, records: 92 });
+});

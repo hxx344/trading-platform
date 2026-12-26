@@ -124,6 +124,10 @@ function mergeLeg(previous: PerpetualMarketMetricsLeg | undefined, incoming: Per
   };
   return { ...incoming, volume24h: keep('volume24h'), openInterest: keep('openInterest') };
 }
+function predatesListing(leg: PerpetualMarketMetricsLeg | undefined, at?: number | null) {
+  return leg && at != null && [leg.volume24h, leg.openInterest].some(field =>
+    field.value !== null && (field.observedAt ?? 0) < at);
+}
 function mergeWindow(previous: FundingWindowTotal | undefined, incoming: FundingWindowTotal): FundingWindowTotal {
   if (previous && previous.netPercent !== null && incoming.status !== 'unsupported' && incoming.status !== 'partial'
     && scannerWindowMatches(previous, true, incoming.longListedAt, incoming.shortListedAt)
@@ -218,8 +222,10 @@ export function metricRegistrationPairs(pairs: ScannerDataPair[], rejected?: Rea
 /** One in-flight read per browser cache, independent retry clocks per pair. */
 export class PerpetualScannerDataCache {
   private historyBatch?: PerpetualScannerDataReport['historyBatch'];
-  private metricsPeer?: PerpetualScannerDataCache;
-  constructor(metricsPeer?: PerpetualScannerDataCache) { this.metricsPeer = metricsPeer; }
+  private peer?: PerpetualScannerDataCache;
+  constructor(peer?: PerpetualScannerDataCache) {
+    if (peer) { this.peer = peer; peer.peer = this; }
+  }
   private entries = new Map<string, Entry>();
   private listings = new Map<string, LegListing>();
   private subscribers = new Set<Subscriber>();
@@ -281,14 +287,17 @@ export class PerpetualScannerDataCache {
   }
   private link(leg: string, key: string) {
     let listing = this.listings.get(leg);
-    if (!listing) this.listings.set(leg, listing = { pairs: new Set() });
+    if (!listing) {
+      const other = this.peer?.listings.get(leg);
+      this.listings.set(leg, listing = { pairs: new Set(), at: other?.at, quoteAt: other?.quoteAt });
+    }
     listing.pairs.add(key);
     return listing.at;
   }
   /** The same contract may occur on either side of active and inactive pairs.
    * Replace their entry objects to retire old batches, even on first discovery
    * if an unbound request is still in flight. */
-  private observeListing(leg: string, at?: number | null, report?: PerpetualScannerDataReport, fromHistoryPeer = false) {
+  private observeListing(leg: string, at?: number | null, report?: PerpetualScannerDataReport, fromPeer = false) {
     if (at == null) return;
     const listing = this.listings.get(leg)!;
     if (!report) {
@@ -297,9 +306,11 @@ export class PerpetualScannerDataCache {
       if (listing.quoteAt === at) return;
       listing.quoteAt = at;
     }
+    // A quote or history response can arrive while the other channel has no
+    // subscribers. Its inactive pairs and outstanding reads must retire too.
+    if (!fromPeer && this.peer?.listings.has(leg)) this.peer.observeListing(leg, at, report, true);
     if (listing.at === at) return;
-    // A listing learned from history retires in-flight metric reads too.
-    if (report && this.metricsPeer?.listings.has(leg)) this.metricsPeer.observeListing(leg, at, report, true);
+    if (fromPeer) this.lastBuild = -Infinity;
     const relisted = listing.at != null;
     listing.at = at;
     this.invalidateDemands();
@@ -307,7 +318,7 @@ export class PerpetualScannerDataCache {
       const previous = this.entries.get(key)!;
       const field = previous.pair.longKey === leg ? 'longListedAt' : 'shortListedAt';
       const pair = { ...previous.pair, [field]: at };
-      const reset = relisted || [...previous.history.values()].some(({ value }) =>
+      const reset = relisted || predatesListing(previous.metrics?.value?.[leg], at) || [...previous.history.values()].some(({ value }) =>
         value && !scannerWindowMatches(value, true, pair.longListedAt, pair.shortListedAt));
       // Never coalesce a withdrawal with later successful additions.
       if (reset) this.lastBuild = -Infinity;
@@ -319,10 +330,16 @@ export class PerpetualScannerDataCache {
       }
       this.entries.set(key, entry);
       const item = this.batch?.items.get(key);
-      if (!item || item.entry !== previous || !report || fromHistoryPeer) continue;
+      if (!item || item.entry !== previous || !report || fromPeer) continue;
       // Only this response's explicitly bound windows may finish the new entry.
       const windows = Object.values(report.history[key] ?? {});
       if (windows.length && windows.every(window => window[field] === at)) item.entry = entry;
+    }
+  }
+  private publishListingChanges() {
+    if (this.peer?.lastBuild === -Infinity) {
+      this.peer.rebuild();
+      this.peer.pump();
     }
   }
   private historyNeedsUpgrade(slot: HistorySlot | undefined, hours: FundingWindowHours, wantStability?: boolean): boolean {
@@ -573,9 +590,7 @@ export class PerpetualScannerDataCache {
         }
       }
       const now = this.now(), currentDemands = this.demands(true);
-      if (this.metricsPeer?.lastBuild === -Infinity) {
-        this.metricsPeer.rebuild(); this.metricsPeer.pump();
-      }
+      this.publishListingChanges();
       // Avoid hammering an unchanged full-market backlog. Small selections
       // keep their 3s poll; a broad archive sweep retries within 20s.
       const historyPoll = this.historyBatch === 'archive' ? Math.min(20_000, Math.max(POLL_MS, currentDemands.size)) : POLL_MS;
@@ -597,7 +612,10 @@ export class PerpetualScannerDataCache {
           const missing = new Set(keys.filter(key => !report.metrics[key]));
           const failure = missing.size ? '合约指标未返回' : undefined;
           const legs = keys.map(legKey => {
-            if (report.metrics[legKey]) return report.metrics[legKey];
+            const leg = report.metrics[legKey];
+            const at = entry.pair.longKey === legKey ? entry.pair.longListedAt : entry.pair.shortListedAt;
+            if (predatesListing(leg, at)) return failedLeg(legKey, '合约指标早于当前上市时间');
+            if (leg) return leg;
             return failedLeg(legKey, '接口未返回该合约指标', entry.metrics?.value?.[legKey]);
           });
           const terminal = legs.every(leg => leg.status !== 'pending' || Boolean(leg.error));
@@ -729,6 +747,7 @@ export class PerpetualScannerDataCache {
           this.observeListing(pair.longKey, pair.longListedAt);
           this.observeListing(pair.shortKey, pair.shortListedAt);
         }
+        this.publishListingChanges();
         this.invalidateDemands(); this.prune(); this.rebuild(); this.pump();
       },
       setActive: (active: boolean) => {

@@ -1,7 +1,7 @@
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { FundingHistoryPairRequest } from '../../../src/vendor/perpetual-funding-history.ts';
 import { fundingStabilityRankScore, type DirectedFundingStability } from '../../../src/vendor/perpetual-funding-stability.ts';
-import { scannerDataStabilityForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { scannerDataStabilityForRow } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { isQuoteReduceOnly, normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, quotePrice, quotePriceTime, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
@@ -64,15 +64,8 @@ export function shortlistOpportunities(
     let stability7d: DirectedFundingStability | undefined;
     let stabilityScore: number | undefined;
     if (funding && historyReport) {
-      const pair = {
-        base: row.base,
-        longKey: `${long.exchange}:${long.symbol}`,
-        shortKey: `${short.exchange}:${short.symbol}`,
-        longListedAt: long.listedAt,
-        shortListedAt: short.listedAt,
-      };
-      stability30d = scannerDataStabilityForPair(historyReport, pair, 720, now);
-      stability7d = scannerDataStabilityForPair(historyReport, pair, 168, now);
+      stability30d = scannerDataStabilityForRow(historyReport, row, 720, now);
+      stability7d = scannerDataStabilityForRow(historyReport, row, 168, now);
     }
     if (stabilityFilter) {
       if (evaluateFundingStabilityFilter(row, stabilityFilter, historyReport, now) !== 'match') continue;

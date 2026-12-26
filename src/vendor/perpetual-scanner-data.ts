@@ -17,10 +17,32 @@ export interface PerpetualScannerDataReport {
   /** The lexical first contract is the long leg in each canonical result. */
   history: Record<string, Partial<Record<FundingWindowHours, FundingWindowTotal>>>;
   storageError?: string;
+  /** Advertised only by servers supporting compact history-only batches. */
+  historyBatch?: 'archive' | 'bounded';
   /** Browser queue progress for the entire subscribed candidate set. */
   progress?: { total: number; completed: number; pending: number; deferred: number };
 }
 export interface ScannerDataRequest extends ScannerDataRequirements { pairs: ScannerDataPair[] }
+
+export const SCANNER_HISTORY_BATCH = 240;
+export const SCANNER_HISTORY_LEGS = 120;
+export function fitsScannerHistoryBatch(pairs: FundingHistoryPairRequest[]) {
+  if (pairs.length <= SCANNER_HISTORY_LEGS / 2) return true;
+  const keys = new Set<string>();
+  for (const pair of pairs) {
+    keys.add(pair.longKey); keys.add(pair.shortKey);
+    if (keys.size > SCANNER_HISTORY_LEGS) return false;
+  }
+  return true;
+}
+
+/** Listing timestamps come from the verified catalog. The browser still binds each
+ * response to its original entry and checks both timestamps before reuse. */
+export function scannerDataWireRequest(request: ScannerDataRequest) {
+  if (request.metrics || request.pairs.length <= 30) return request;
+  const { pairs, ...requirements } = request;
+  return { ...requirements, historyKeys: pairs.map(p => [p.base, p.longKey, p.shortKey]) };
+}
 
 interface ScannerDataLegIdentity { key: string; quote: PerpetualQuote; identity: string; listedAt?: number | null; seen: number }
 interface ScannerDataSelectionEntry {
@@ -112,8 +134,8 @@ export function canonicalScannerDataPair(pair: ScannerDataPair): ScannerDataPair
   return { base: pair.base, longKey, shortKey, ...(pair.identity === undefined ? {} : { identity: pair.identity }), ...listings };
 }
 export function scannerDataPairKey(pair: FundingHistoryPairRequest): string {
-  const [first, second] = [pair.longKey, pair.shortKey].sort();
-  return JSON.stringify([pair.base, first, second]);
+  const { base, longKey, shortKey } = pair;
+  return JSON.stringify(longKey < shortKey ? [base, longKey, shortKey] : [base, shortKey, longKey]);
 }
 export function scannerDataSelectionKey(pairs: ScannerDataPair[]): string {
   const unique = new Map(pairs.map(pair => [scannerDataPairKey(pair), canonicalScannerDataPair(pair)]));
@@ -153,6 +175,25 @@ export function scannerDataHistoryForPair(report: PerpetualScannerDataReport | n
   };
 }
 
+// Filtering, ranking, progress and the shortlist visit the same immutable row.
+// Cache only its identity, never the projected result or its live freshness.
+const rowKeys = new WeakMap<PerpetualSpread, { pair: FundingHistoryPairRequest; key: string }>();
+export function scannerDataStabilityForRow(
+  report: Pick<PerpetualScannerDataReport, 'history'> | null | undefined,
+  row: PerpetualSpread, hours: 72 | 168 | 720, now: number,
+) {
+  if (!report) return undefined;
+  const longKey = `${row.long.exchange}:${row.long.symbol}`, shortKey = `${row.short.exchange}:${row.short.symbol}`;
+  let cached = rowKeys.get(row);
+  if (!cached || cached.pair.base !== row.base || cached.pair.longKey !== longKey || cached.pair.shortKey !== shortKey
+    || cached.pair.longListedAt !== row.long.listedAt || cached.pair.shortListedAt !== row.short.listedAt) {
+    const pair = { base: row.base, longKey, shortKey, longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt };
+    cached = { pair, key: scannerDataPairKey(pair) };
+    rowKeys.set(row, cached);
+  }
+  return directedStability(report.history[cached.key]?.[hours], cached.pair, hours, now);
+}
+
 /** Direction-safe stability projection for a pair with live freshness verification (L049).
  * Returns undefined when the pair/window has not returned stability yet or its listing changed. */
 export function scannerDataStabilityForPair(
@@ -161,7 +202,10 @@ export function scannerDataStabilityForPair(
   hours: 72 | 168 | 720,
   now: number,
 ): DirectedFundingStability | undefined {
-  const value = report?.history[scannerDataPairKey(pair)]?.[hours];
+  return directedStability(report?.history[scannerDataPairKey(pair)]?.[hours], pair, hours, now);
+}
+function directedStability(value: FundingWindowTotal | undefined, pair: FundingHistoryPairRequest, hours: 72 | 168 | 720,
+  now: number): DirectedFundingStability | undefined {
   if (!value?.stability) return undefined;
   const forward = pair.longKey < pair.shortKey;
   if (!scannerWindowMatches(value, forward, pair.longListedAt, pair.shortListedAt)) return undefined;

@@ -659,3 +659,46 @@ test('持续新合约涌入下按 8:1 让位给旧合约深回补，防止饥饿
   assert.equal(order[8], 'OLD0USDT', '第 9 拍按 8:1 让位给旧合约深回补');
   assert.ok(order[9].startsWith('NEW'), '让位 1 拍后恢复服务剩余新合约首段 4 天');
 });
+
+test('无全目录归档也能整月首采，截短首包只认实际左界，403 冷却不被快速调度跳过', async t => {
+  const calls = [];
+  const reader = Object.assign(async (m, range) => {
+    calls.push({ exchange: m.exchange, ...range });
+    if (m.exchange === 'binance' && calls.length === 1) throw Object.assign(Error(), { status: 403 });
+    if (m.exchange === 'bybit' && calls.length === 2) return within({ from: NOW - 72 * HOUR, to: NOW });
+    return within(range);
+  }, { wideHistory: true });
+  const f = fixture(t, { service: { reader } });
+  f.read(); await turn();
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(r => r.to - r.from === 32 * 24 * HOUR));
+  assert.equal(f.read().legs['bybit:BTCUSDT'].coverage.from, NOW - 72 * HOUR);
+  f.advance(60_000); await f.service.collect();
+  assert.equal(f.read().legs['bybit:BTCUSDT'].backfillComplete, true);
+  assert.equal(calls.filter(c => c.exchange === 'binance').length, 1);
+  f.advance(240_000); await f.service.collect();
+  const binance = calls.filter(c => c.exchange === 'binance');
+  assert.equal(binance.length, 2);
+  assert.equal(binance[1].to - binance[1].from, 96 * HOUR);
+});
+
+test('重连未收到目录时不启动历史读取，空月窗退避后改查四天且不虚增覆盖', async t => {
+  let ready = false;
+  const calls = [];
+  const reader = Object.assign(async (_m, range) => {
+    calls.push(range);
+    return range.to - range.from > 96 * HOUR ? [] : within(range);
+  }, { wideHistory: true });
+  const f = fixture(t, { service: { reader, catalogReady: () => ready } });
+  f.read(); await turn();
+  assert.equal(calls.length, 0);
+  ready = true;
+  await f.service.collect();
+  const empty = f.read().legs['binance:BTCUSDT'];
+  assert.equal(empty.status, 'error');
+  assert.equal(empty.coverage, null);
+  f.advance(60_000); await f.service.collect();
+  const retried = f.read().legs['binance:BTCUSDT'];
+  assert.equal(retried.coverage.to - retried.coverage.from, 96 * HOUR);
+  assert.equal(retried.backfillComplete, false);
+});

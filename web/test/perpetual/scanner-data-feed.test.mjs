@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
-import { metricRegistrationPairs, createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/monitor-perpetual/perpetual-scanner-data-feed.ts';
+import { metricRegistrationPairs, createPerpetualScannerDataCache, isPerpetualScannerDataReport, PerpetualScannerDataCache, startPerpetualScannerDataFeed } from '../../src/monitor-perpetual/perpetual-scanner-data-feed.ts';
 import { createScannerDataPairSelector, scannerDataPairKey, scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { scannerHistoryValue } from '../../src/monitor-perpetual/perpetual-scanner-filters.ts';
 import { createPerpetualScannerDataService } from '../../../src/vendor/perpetual-scanner-data-service.mjs';
@@ -979,4 +979,107 @@ test('stabilityAttempted resets when a newer non-stability refresh drops stabili
   assert.equal(errWin.stability?.days, 30);
   assert.equal(errWin.stability?.forward, null);
   failing.feed.stop();
+});
+
+test('14,542 个组合在 50ms 往返下扫完已就绪历史，前 180 对阻塞也能读到尾项，重新进入只补缺项', async t => {
+  const { scannerDataWireRequest } = await import('../../../src/vendor/perpetual-scanner-data.ts');
+  const { readJson } = await import('../../../src/http-public.ts');
+  const { Readable } = await import('node:stream');
+  const time = runtime(), cache = createPerpetualScannerDataCache(), pairs = [];
+  for (let i = 0; pairs.length < 14542; i++) {
+    const base = 'F' + i;
+    for (let a = 0; a < 11; a++) for (let b = a + 1; b < 11 && pairs.length < 14542; b++) {
+      pairs.push({ base, longKey: 'venue' + a + ':' + base, shortKey: 'venue' + b + ':' + base });
+    }
+  }
+  const requirements = { metrics: false, historyHours: [72, 168, 720], stability: true };
+  const blocked = new Set(pairs.slice(0, 180).map(scannerDataPairKey));
+  const load = async request => {
+    const bytes = Buffer.from(JSON.stringify(scannerDataWireRequest(request)));
+    const stream = Readable.from([bytes]);
+    stream.headers = { 'content-length': bytes.length };
+    const body = await readJson(stream);
+    assert.ok(bytes.length <= 16384);
+    assert.equal((body.historyKeys ?? body.pairs).length, request.pairs.length);
+    const report = response(request);
+    report.historyBatch = 'archive';
+    for (const key of Object.keys(report.history)) {
+      for (const hours of request.historyHours) {
+        const days = hours / 24, status = blocked.has(key) ? 'pending' : 'ready';
+        const metric = { positiveDays: 0, positiveRatio: 0, worstDayPercent: 0, longestNegativeDays: 0, maxDrawdownPercent: 0, meanDayPercent: 0 };
+        report.history[key][hours] = { ...total(hours, status), stability: { days, totalDays: days, validDays: status === 'ready' ? days : 0, status, reason: '',
+          forward: status === 'ready' ? metric : null, reverse: status === 'ready' ? metric : null } };
+      }
+    }
+    return new Promise(resolve => time.schedule(() => resolve(report), 50));
+  };
+  const open = () => {
+    const f = fixture(load, { cache, time });
+    t.after(() => f.feed.stop());
+    f.feed.setSelection(pairs, requirements, true);
+    f.feed.setActive(true);
+    return f;
+  };
+  const first = open();
+  await settle(); await time.advance(3100);
+  assert.equal(first.requests.length, 62);
+  assert.equal(first.requests[0].request.pairs.length, 30);
+  const result = first.reports.at(-1);
+  assert.equal(result.progress.completed, pairs.length - 180);
+  assert.equal(result.history[scannerDataPairKey(pairs.at(-1))][720].status, 'ready');
+  first.feed.stop();
+  const next = open();
+  assert.equal(next.requests.length, 0);
+  assert.equal(next.reports.at(-1).progress.completed, pairs.length - 180);
+  blocked.clear();
+  await time.advance(20_000);
+  assert.equal(next.reports.at(-1).progress.completed, pairs.length);
+  assert.equal(next.requests.flatMap(r => r.request.pairs).length, 180);
+  next.feed.stop();
+  const warm = open();
+  assert.equal(warm.requests.length, 0);
+  assert.equal(warm.reports.at(-1).progress.completed, pairs.length);
+});
+
+test('按需采集只占用 360 条不同待补合约，密集组合复用额度，旧服务仍走 30 对', async () => {
+  const pairs = [];
+  for (let i = 0; i < 45; i++) {
+    const base = 'P' + i;
+    for (let a = 0; a < 10; a++) for (let b = a + 1; b < 10; b++) {
+      pairs.push({ base, longKey: a + ':' + base, shortKey: b + ':' + base });
+    }
+  }
+  const f = fixture(async request => ({ ...response(request, 'pending'), historyBatch: 'bounded' }));
+  f.feed.setSelection(pairs, { metrics: false, historyHours: [720] }, true);
+  f.feed.setActive(true); await settle();
+  const sent = f.requests.flatMap(x => x.request.pairs);
+  assert.ok(sent.length > 1000 && sent.length < pairs.length);
+  assert.ok(new Set(sent.flatMap(p => [p.longKey, p.shortKey])).size <= 360);
+  assert.ok(f.requests.every(x => new Set(x.request.pairs.flatMap(p => [p.longKey, p.shortKey])).size <= 120));
+  f.feed.stop();
+});
+
+test('历史先发现合约重新上市，独立指标通道丢弃上一代在途响应', async t => {
+  const time = runtime(), p = { ...pair(1), longListedAt: NOW - 10 * HOUR }, key = scannerDataPairKey(p);
+  const metrics = createPerpetualScannerDataCache(), history = new PerpetualScannerDataCache(metrics);
+  const releases = [];
+  const amounts = fixture(request => new Promise(resolve => releases.push(() => resolve(response(request)))), { cache: metrics, time });
+  const windows = fixture(async request => {
+    const result = response(request);
+    result.history[key][24].longListedAt = NOW - HOUR;
+    return result;
+  }, { cache: history, time });
+  t.after(() => { amounts.feed.stop(); windows.feed.stop(); });
+  amounts.feed.setSelection([p], { metrics: true, historyHours: [] });
+  amounts.feed.setActive(true);
+  windows.feed.setSelection([p], { metrics: false, historyHours: [24] });
+  windows.feed.setActive(true);
+  await settle();
+  assert.equal(windows.reports.at(-1).history[key][24].longListedAt, NOW - HOUR);
+  releases.shift()(); await settle();
+  assert.equal(amounts.reports.at(-1).metrics[p.longKey], undefined);
+  assert.equal(amounts.requests.length, 2);
+  assert.equal(amounts.requests[1].request.pairs[0].longListedAt, NOW - HOUR);
+  releases.shift()(); await settle();
+  assert.equal(amounts.reports.at(-1).metrics[p.longKey].status, 'ready');
 });

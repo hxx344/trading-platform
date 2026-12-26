@@ -12,7 +12,7 @@ const MAX_BYTES = 16 * 1024;
 export const pairReadBudget = () => ({ bytes: MAX_BYTES });
 type PairResult<R> = { report: R } | { error: string; isolated: boolean };
 
-/** One serial tree per <=30 pair registration, under its original deadline.
+/** One serial tree per bounded registration, under its original deadline.
  * Never fan out a rate limit, outage or access denial. Keep replies separate:
  * a shared leg may have changed listing between two successful subreads. */
 export async function readPairBatches<R>(
@@ -20,6 +20,7 @@ export async function readPairBatches<R>(
   body: (part: FundingHistoryPairRequest[]) => unknown,
   read: (part: FundingHistoryPairRequest[]) => Promise<R>,
   valid: (report: R) => boolean, budget: ReturnType<typeof pairReadBudget>,
+  fits?: (pairs: FundingHistoryPairRequest[]) => boolean,
 ) {
   const results = new Map<FundingHistoryPairRequest, PairResult<R>>();
   const queue = [pairs];
@@ -34,7 +35,7 @@ export async function readPairBatches<R>(
       let status: number | undefined;
       try {
         signal.throwIfAborted();
-        if (bytes > MAX_BYTES || (part.length > 1 && bytes > budget.bytes)) status = 413;
+        if (bytes > MAX_BYTES || (part.length > 1 && bytes > budget.bytes) || (fits && !fits(part))) status = 413;
         else {
           const report = await Promise.race([read(part), aborted]);
           if (!valid(report)) throw Error('Invalid pair report');

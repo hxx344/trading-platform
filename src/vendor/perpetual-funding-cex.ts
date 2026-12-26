@@ -11,6 +11,7 @@ type ReaderOptions = {
   /** Server-owned exact contracts from a validated market directory. Oil callers omit this. */
   contracts?: Partial<Record<CexFundingExchange, readonly string[]>>;
   bitgetProductType?: 'USDT-FUTURES' | 'USDC-FUTURES';
+  binanceSafePages?: boolean;
   /** Optional contiguous progress for the owning durable contract cache. */
   onProgress?: (progress: { coverage: FundingHistoryRange; records: SettledFundingRecord[] }) => void;
 };
@@ -108,14 +109,15 @@ export async function readBitgetFundingPage(request: ReaderOptions['request'], s
 }
 
 /** Read the complete requested settlement interval; transport owns HTTP checks/timeouts. */
-export function createCexFundingHistoryReader({ request, clock = Date.now, contracts = symbols, bitgetProductType = 'USDT-FUTURES', onProgress }: ReaderOptions) {
+export function createCexFundingHistoryReader({ request, clock = Date.now, contracts = symbols, bitgetProductType = 'USDT-FUTURES', binanceSafePages = false, onProgress }: ReaderOptions) {
   return async (exchange: CexFundingExchange, symbol: string, range?: FundingHistoryRange): Promise<SettledFundingRecord[]> => {
     validateContract(exchange, symbol, contracts);
     const now = timestamp(clock());
     const from = timestamp(range?.from ?? now - HISTORY_WINDOW_MS), to = timestamp(range?.to ?? now);
     if (from > to || to > now) throw new Error('Invalid CEX funding history range');
     if (exchange === 'bitget') return collectBitgetPages({ from, to }, cursor => readBitgetFundingPage(request, symbol, bitgetProductType, { from, to }, now, cursor), onProgress);
-    const pageSize = PAGE_SIZES[exchange], records = new Map<number, number>();
+    // Page here so each continuation observes the same spacing, empty-page checks and IP guard.
+    const pageSize = exchange === 'binance' && binanceSafePages ? 200 : PAGE_SIZES[exchange], records = new Map<number, number>();
     const forward = exchange === 'binance' || exchange === 'aster';
     let cursor = forward ? from : exchange === 'okx' ? to + 1 : to;
     let previousOldest = Infinity;

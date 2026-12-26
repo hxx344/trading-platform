@@ -134,6 +134,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
         if (bootstrapWatch) { clearInterval(bootstrapWatch); bootstrapWatch = null; }
       };
       const clearInner = () => {
+        funding.wideHistory = false;
         ++streamToken;
         clearWatch();
         const prev = stopInner;
@@ -155,9 +156,10 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
         try {
           while (!life.signal.aborted && !stopInner) {
             const epochBefore = client.epoch();
+            let wideHistory = false;
             let streamOp: 'monitor.perpetual.quotePatches' | 'monitor.perpetual.quotes';
             try {
-              const reply = await client.call<MarketRead<{ quotePatches?: number; backgroundBooks?: number }>>(
+              const reply = await client.call<MarketRead<{ quotePatches?: number; backgroundBooks?: number; fundingWindows?: number }>>(
                 'monitor.perpetual.capabilities',
                 null,
                 life.signal,
@@ -170,6 +172,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                 const caps = unwrapMarketRead(reply);
                 streamOp = caps?.quotePatches === 1 ? 'monitor.perpetual.quotePatches' : 'monitor.perpetual.quotes';
                 supportsBackgroundBooks = caps?.backgroundBooks === 1;
+                wideHistory = caps?.fundingWindows === 1;
               }
             } catch {
               if (life.signal.aborted) return;
@@ -181,6 +184,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
               await waitRetry();
               continue;
             }
+            funding.wideHistory = wideHistory;
             hydratedQuotes.clear();
             let gotFrame = false;
             let downDuringOpen = false;

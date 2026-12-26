@@ -2,13 +2,13 @@
 // perpetual-scanner-data.ts 混淆），只改导入路径；扩展双向 3/7/30 天稳定度汇总与只读缓存。
 import { fundingTotalIsFresh, fundingWindowTotal, KRAKEN_TAIL_REASON, SETTLEMENT_GAP_REASON } from './perpetual-funding-history.ts';
 import { analyzeFundingStabilityPair } from './perpetual-funding-stability.ts';
-import { canonicalScannerDataPair, scannerDataPairKey } from './perpetual-scanner-data.ts';
+import { canonicalScannerDataPair, fitsScannerHistoryBatch, SCANNER_HISTORY_BATCH, scannerDataPairKey } from './perpetual-scanner-data.ts';
 
 const HOURS = new Set([24, 72, 168, 720]);
 const STABILITY_HOURS = new Set([72, 168, 720]);
 const IDENTITY_FIELDS = ['exchange', 'symbol', 'base', 'rawBase', 'quoteCurrency', 'marketId', 'multiplier', 'contractSize', 'dex', 'contractUnit', 'collateralCurrency', 'settlementCurrency', 'counterCurrency', 'productType', 'contractKind', 'assetClass'];
 const keyOf = market => `${market.exchange}:${market.symbol}`;
-const invalid = () => Object.assign(Error('筛选数据请求必须包含至多 30 个有效的当前合约组合及有效窗口'), { status: 400 });
+const invalid = () => Object.assign(Error('请核对当前合约组合和筛选窗口，普通请求至多 30 对，批量历史至多 240 对且不超过 120 份合约'), { status: 400 });
 
 function legSnapshotMatches(leg, snap) {
   return leg === snap.leg
@@ -61,16 +61,26 @@ function projectFreshness(base, now) {
 
 /** This endpoint reads and registers bounded batches in the existing durable
  * collectors. Complete validation precedes either collector's registration. */
-export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, getMarket, marketMetrics, fundingHistory, clock = Date.now }) {
+export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, getMarket, marketMetrics, fundingHistory, fullArchive = false, clock = Date.now }) {
   // WeakMap memoization keyed on immutable leg objects (with inline field verification for mutating test stubs).
   const pairCache = new WeakMap();
   return {
     read(input) {
-      if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30 || typeof input.metrics !== 'boolean'
+      if (!input || typeof input.metrics !== 'boolean'
         || (input.stability !== undefined && typeof input.stability !== 'boolean')
         || !Array.isArray(input.historyHours) || input.historyHours.length > 4 || input.historyHours.some(hours => !HOURS.has(hours))) throw invalid();
+      let candidates = input.pairs;
+      if (input.historyKeys !== undefined) {
+        if (candidates !== undefined || input.metrics || !input.historyHours.length || !Array.isArray(input.historyKeys)
+          || input.historyKeys.length > SCANNER_HISTORY_BATCH) throw invalid();
+        candidates = input.historyKeys.map(tuple => {
+          if (!Array.isArray(tuple) || tuple.length !== 3) throw invalid();
+          return { base: tuple[0], longKey: tuple[1], shortKey: tuple[2] };
+        });
+        if (!fitsScannerHistoryBatch(candidates)) throw invalid();
+      } else if (!Array.isArray(candidates) || candidates.length > 30) throw invalid();
       const now = clock(), quotes = quoteIndex ?? new Map((getSnapshot()?.quotes ?? []).map(quote => [keyOf(quote), quote])), requested = new Map();
-      for (const pair of input.pairs) {
+      for (const pair of candidates) {
         if (!pair || typeof pair.base !== 'string' || !pair.base || pair.base.length > 100
           || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160
           || (pair.identity !== undefined && (typeof pair.identity !== 'string' || pair.identity.length > 4096))) throw invalid();
@@ -88,11 +98,27 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
       const pairs = [...requested.values()], historyHours = [...new Set(input.historyHours)];
       const wantStability = input.stability === true;
       const metrics = input.metrics && pairs.length ? marketMetrics.read({ pairs }) : null;
-      const funding = historyHours.length && pairs.length ? fundingHistory.read({ pairs }, { clone: false }) : null;
+      const funding = historyHours.length && pairs.length ? Object.create(null) : null;
+      const errors = new Set(metrics?.storageError ? [metrics.storageError] : []);
+      if (funding) {
+        // Resolve each distinct contract once. The underlying public registration
+        // contract remains limited to 30 genuine, already validated pairs.
+        const covered = new Set(), registrations = [];
+        for (const pair of pairs) {
+          if (covered.has(pair.longKey) && covered.has(pair.shortKey)) continue;
+          covered.add(pair.longKey); covered.add(pair.shortKey);
+          registrations.push(pair);
+        }
+        for (let start = 0; start < registrations.length; start += 30) {
+          const report = fundingHistory.read({ pairs: registrations.slice(start, start + 30) }, { clone: false });
+          Object.assign(funding, report.legs);
+          if (report.storageError) errors.add(report.storageError);
+        }
+      }
       // Only reuse gaps within this response (and WeakMap-cached pair totals across unchanged legs).
       const history = Object.create(null), gapCache = new Map();
       if (funding) for (const [key, pair] of requested) {
-        const long = funding.legs[pair.longKey], short = funding.legs[pair.shortKey];
+        const long = funding[pair.longKey], short = funding[pair.shortKey];
         const problem = [long, short].find(leg => leg?.error || leg?.status === 'error');
         const canCache = Boolean(long && short && long.coverage && short.coverage);
         const byShort = canCache ? pairCache.get(long) : undefined;
@@ -144,8 +170,9 @@ export function createPerpetualScannerDataService({ quoteIndex, getSnapshot, get
           return [hours, total];
         }));
       }
-      const storageError = [...new Set([metrics?.storageError, funding?.storageError].filter(Boolean))].join(' ');
-      return { schemaVersion: 1, generatedAt: now, metrics: metrics?.legs ?? Object.create(null), history, ...(storageError ? { storageError } : {}) };
+      const storageError = [...errors].join(' ');
+      return { schemaVersion: 1, generatedAt: now, metrics: metrics?.legs ?? Object.create(null), history,
+        ...(funding ? { historyBatch: fullArchive ? 'archive' : 'bounded' } : {}), ...(storageError ? { storageError } : {}) };
     },
   };
 }

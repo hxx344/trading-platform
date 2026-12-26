@@ -4,6 +4,36 @@ export const MAX_FUNDING_PAGES = 32;
 /** Same lower bound as confirmedListing, including the first pre-2020 perpetuals. */
 export const FUNDING_HISTORY_START = Date.UTC(2000, 0, 1);
 export const BITGET_WINDOW_MS = 32 * 86_400_000;
+
+const DAY = 86_400_000;
+export const FUNDING_TICK_MS = 200;
+
+/** Throttle idle scans by timer ticks, independently of exchange timestamps.
+ * Wake for the next host slot, or within one second even if the clock stalls. */
+export function fundingIdleTicks(now: number, deadlines: Iterable<number>) {
+  let wait = 1000;
+  for (const at of deadlines) if (at > now) wait = Math.min(wait, at - now);
+  return Math.ceil(wait / FUNDING_TICK_MS) - 1;
+}
+
+/** Only readers supporting the larger, paginated public history windows opt in.
+ * Keep hourly Lighter (including its extra anchor) and HL below their page caps. */
+export function fundingBackfillWindow(exchange: string, wide = false) {
+  if (exchange === 'kraken' || exchange === 'bitget') return 32 * DAY;
+  if (wide) switch (exchange) {
+    case 'binance': case 'bybit': case 'okx': case 'aster': case 'gate': return 32 * DAY;
+    case 'lighter': case 'rh-lighter': case 'hyperliquid': case 'entropy': return 16 * DAY;
+  }
+  return 4 * DAY;
+}
+
+/** A short response cannot certify the unobserved left edge of a wide read.
+ * Keep the ordinary four-day probe for an empty response. */
+export function checkedBackfillRange(range: FundingHistoryRange, rows: readonly SettledFundingRecord[]) {
+  const first = rows[0]?.time;
+  if (range.to - range.from <= 4 * DAY || (first !== undefined && first - range.from <= DAY)) return range;
+  return { from: first ?? range.to - 4 * DAY, to: range.to };
+}
 export interface BitgetCursor { page: number; before: number }
 /** One numbered page. Coverage assumes all preceding pages were accepted in order.
  * An empty result provides no coverage, and a short last page only proves its own records. */

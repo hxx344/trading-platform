@@ -913,3 +913,80 @@ test('read(clone:false) preserves immutable leg reference while default read clo
   assert.equal(rawA.legs[m1.id].records.length, beforeLen);
   assert.notEqual(after.legs[m1.id], rawA.legs[m1.id]);
 });
+
+test('整月首采一次提交 32 天，查询复用已校验记录，重启不重拉，缺口仍分段复核', async t => {
+  const calls: FundingHistoryRange[] = [];
+  const m = market('binance', 'BTCUSDT', 32);
+  const missing = NOW - 9 * DAY;
+  const reader: PerpetualFundingReader = async (_m, range) => {
+    calls.push(range);
+    return rows(range).filter(row => calls.length > 1 || row.time !== missing);
+  };
+  reader.wideHistory = true;
+  const f = fixture(t, reader);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.deepEqual(calls, [{ from: NOW - 32 * DAY, to: NOW }]);
+  assert.partialDeepStrictEqual(f.progress(m)!, { remaining: 0, gap: true, covered30d: false, records: 96 });
+  const reads = t.mock.method(f.store, 'records');
+  const before = f.service.fundingArchive(m.id, true)!;
+  assert.equal(f.service.fundingArchive(m.id, true), before);
+  assert.equal(reads.mock.callCount(), 0);
+  await f.restart();
+  await f.tick(1000);
+  assert.equal(calls.length, 1);
+  await f.tick(HOUR);
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].from <= missing && calls[1].to >= missing && calls[1].to - calls[1].from < 4 * DAY);
+  assert.partialDeepStrictEqual(f.progress(m)!, { covered30d: true, gap: false, records: 97 });
+  assert.equal(before.records.length, 96);
+  assert.equal(f.service.fundingArchive(m.id, true)!.records.length, 97);
+});
+
+test('扩窗响应左侧被截短时继续追溯，空页复查切回四天，不能直接认定已到上市日', async t => {
+  const calls: FundingHistoryRange[] = [], m = market('bybit', 'BTCUSDT', 32);
+  const reader: PerpetualFundingReader = async (_m, range) => {
+    calls.push(range);
+    if (calls.length === 1) return rows(range).filter(row => row.time >= NOW - 3 * DAY);
+    return calls.length === 2 ? [] : rows(range);
+  };
+  reader.wideHistory = true;
+  const f = fixture(t, reader);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.equal(f.saved(m)?.state.from, NOW - 3 * DAY);
+  assert.equal(f.progress(m)?.boundary, null);
+  await f.tick();
+  assert.equal(f.saved(m)?.state.from, NOW - 3 * DAY);
+  assert.equal(f.progress(m)?.covered30d, false);
+  await f.tick(60_000);
+  assert.deepEqual(calls[2], { from: NOW - 7 * DAY, to: NOW - 3 * DAY });
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', covered30d: true, records: 97 });
+});
+
+test('多主机首采在下一秒前补入空位，同主机仍只发一次，短窗口按两段接回', async t => {
+  const calls: string[] = [];
+  const reader: PerpetualFundingReader = async (m, range) => {
+    calls.push(m.exchange);
+    return rows(range);
+  };
+  reader.wideHistory = true;
+  const f = fixture(t, reader);
+  // First dispatch advances the clock by 200ms. Keep the other listings
+  // inside the first window so this test has no older archive work.
+  const all = ['binance', 'bybit', 'okx', 'aster', 'lighter'].map(id => market(id, 'BTCUSDT', id === 'lighter' ? 40 : 31));
+  all[4].marketId = 21;
+  for (const m of all) f.catalog(m.exchange, [m]);
+  await f.restored();
+  f.advance(200); t.mock.timers.tick(200); await turn();
+  assert.equal(calls.length, 3);
+  f.advance(200); t.mock.timers.tick(200); await turn();
+  assert.equal(new Set(calls).size, 5);
+  assert.equal(f.progress(all[4])?.remaining, 16 * DAY);
+  await f.tick(500);
+  assert.equal(calls.length, 5);
+  await f.tick(500);
+  assert.equal(calls.length, 6);
+  assert.ok(all.every(m => f.progress(m)?.covered30d));
+});

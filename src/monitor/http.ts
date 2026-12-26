@@ -180,7 +180,7 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
     // M-5a: the workbench's depth / exit (POST) and fx (GET) actions — one public read each, refused with the venue's reason.
     // M-5b1: metrics (POST) — the cached 24h volume and open interest of up to 30 pairs, registered for the 30 s refresh.
     // M-5b2: funding-history and scanner-data (POST) — the cached settled-funding histories, and the range filters' and full
-    // sorting's summary (metrics plus net window totals), of up to 30 pairs each.
+    // sorting's summary. Legacy reads allow 30 pairs. Compact history-only requests also bound distinct legs.
     // M-5c: price-history (POST) — the cached hourly trade closes of one pair's two legs for the pair chart.
     // M-5d2: quality (POST) — the collected quality evidence (stability, convergence, fundamentals, long/short) of up to 30 pairs.
     const inspection = /^\/api\/monitor\/perpetual\/(depth|exit|fx|metrics|funding-history|scanner-data|price-history|quality|depth-verify)$/.exec(url.pathname)?.[1];

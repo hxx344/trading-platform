@@ -1,6 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-funding-history.mjs（提交 c84ba27；改名免得与同目录的
 // perpetual-funding-history.ts 混淆）。按历史结算周期补缺，并独立核对上市时间。
 import { createPerpetualFundingReader } from './perpetual-funding-reader.mjs';
+import { checkedBackfillRange, fundingBackfillWindow, fundingIdleTicks, FUNDING_TICK_MS } from './perpetual-funding-pages.ts';
 import { PERPETUAL_FUNDING_REFRESH_MS, PERPETUAL_FUNDING_STALE_MS, PERPETUAL_FUNDING_LOOKBACK_MS, settlementGaps } from './perpetual-funding-history.ts';
 import { FUNDING_PUBLICATION_GRACE_MS, settlementSchedule, settlementSlot } from './funding-schedule.ts';
 import { confirmedListing, listingChanged, perpetualPriceIdentity as identityOf } from './perpetual-price-history.ts';
@@ -39,8 +40,8 @@ export function validateFundingPairs(input, quotes, getMarket) {
 
 /** One durable history per contract. HTTP reads return caches; the scheduler owns
  * incremental refresh and resumable, contiguous backfill independently of tabs. */
-export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
-  reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
+export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, getMarket = () => null, getQuote, catalogReady, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
+  reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs, wideHistory: true });
   const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set(), hostStreaks = new Map();
   const hostCooldown = new Map(), advances = new Map();
   let pendingSince = new Map();
@@ -213,7 +214,7 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     const previous = entry.value.coverage;
     // Bitget has page numbers only. Read its initial window once and publish
     // safe page progress; other venues use bounded time chunks.
-    const chunk = entry.market.exchange === 'bitget' ? PERPETUAL_FUNDING_LOOKBACK_MS : CHUNK_MS;
+    const chunk = fundingBackfillWindow(entry.market.exchange, reader.wideHistory && !entry.failures);
     const listedAt = entry.value.listedAt ?? 0;
     if (!previous || previous.to < Math.max(listedAt, now - PERPETUAL_FUNDING_LOOKBACK_MS)) return { priority: 1, dueAt: entry.backfillDueAt, reset: true, range: { from: Math.max(listedAt, now - chunk), to: now } };
     const target = Math.max(listedAt, previous.to - PERPETUAL_FUNDING_LOOKBACK_MS);
@@ -230,6 +231,13 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
   }
   function accept(entry, records, range, replace = false, repaired = false) {
     const incoming = normalize(records, range), previous = replace ? null : entry.value.coverage;
+    if (entry.market.exchange !== 'bitget' && entry.market.exchange !== 'kraken') {
+      if (!incoming.length && range.to - range.from > CHUNK_MS) throw Error('历史结算大窗口未返回记录');
+      range = checkedBackfillRange(range, incoming);
+      // A truncated response containing only the previous anchor cannot
+      // advance the left edge. Use the regular probe after backoff.
+      if (previous && range.from === range.to && range.to === previous.from) throw Error('历史结算回补未前进');
+    }
     if (previous && (range.from > previous.to || range.to < previous.from)) throw Error('历史结算覆盖存在空档');
     const coverage = previous ? { from: Math.min(previous.from, range.from), to: Math.max(previous.to, range.to) } : { ...range };
     const combined = new Map((previous ? entry.value.records : []).map(row => [row.time, row.rate]));
@@ -251,7 +259,7 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
   }
   function bandOf(entry, task) {
     if (entry.failures > 0) return 5;
-    if (task.priority === 1) return 0; // healthy initial 4d chunk
+    if (task.priority === 1) return 0; // healthy initial window
     if (task.priority === 0) return 1; // healthy incremental refresh
     if (task.priority === 2) {
       const cov = entry.value.coverage;
@@ -282,8 +290,11 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     }
     hostStreaks.set(host, streak);
   }
+  let idleTicks = 0;
   async function collect() {
-    if (!running) return;
+    // A disconnected feed retains its last snapshot until the next reset.
+    // Do not spend retry budget on that directory during the IPC handshake.
+    if (!running || catalogReady?.() === false) return;
     const now = clock(), byHost = new Map(), pending = new Map();
     const quotes = !getQuote && cache.size ? snapshotQuotes() : null;
     for (const entry of cache.values()) {
@@ -309,6 +320,7 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     for (const [host, list] of byHost) winners.push(pickHostWinner(host, list));
     winners.sort((a, b) => a.band - b.band || a.dueAt - b.dueAt || a.entry.lastScheduled - b.entry.lastScheduled);
     const launched = [];
+    idleTicks = winners.length ? 0 : fundingIdleTicks(now, hostUntil.values());
     for (const { entry, task, host, band } of winners) {
       if (jobs.size >= maxConcurrent) break;
       if (busyHosts.has(host) || clock() < (hostUntil.get(host) ?? 0)) continue;
@@ -316,7 +328,9 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
       entry.controller = controller; entry.lastScheduled = ++order;
       if (task.priority !== 0) entry.backfillDueAt = clock();
       noteHostLaunch(host, band);
-      busyHosts.add(host); hostUntil.set(host, clock() + hostSpacingMs);
+      const wide = task.range.to - task.range.from > CHUNK_MS;
+      const spacing = wide && host === 'hyperliquid' ? 2500 : host === 'binance' && reader.wideHistory ? 1000 : 0;
+      busyHosts.add(host); hostUntil.set(host, clock() + Math.max(hostSpacingMs, spacing));
       let progressed = false;
       const current = () => {
         if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || entry.identity !== identity) return false;
@@ -336,8 +350,9 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
         const unsupported = error?.code === 'UNSUPPORTED';
         entry.value = { ...entry.value, status: unsupported ? 'unsupported' : 'error', error: unsupported ? error.message : '本合约历史读取失败，保留已完成记录并稍后重试', cacheUpdatedAt: clock() };
         entry.retryAt = clock() + (unsupported ? 3_600_000 : Math.min(300_000, 60_000 * 2 ** Math.min(entry.failures++, 3)));
-        if (error?.status === 429 || error?.status === 418) {
-          const retry = Number.isFinite(error.retryAfterMs) ? Math.max(60_000, Math.min(900_000, error.retryAfterMs)) : 60_000;
+        if (error?.status === 429 || error?.status === 418 || error?.status === 403) {
+          const minimum = error.status === 403 ? 300_000 : 60_000;
+          const retry = Number.isFinite(error.retryAfterMs) ? Math.max(minimum, Math.min(900_000, error.retryAfterMs)) : minimum;
           entry.hostRetryAt = Math.max(hostUntil.get(host) ?? 0, clock() + retry); deferHost(host, entry.hostRetryAt);
         }
         entry.dirty = true; persist(entry);
@@ -347,7 +362,16 @@ export function createPerpetualFundingHistoryService({ quoteIndex, getSnapshot, 
     await Promise.all(launched);
   }
   return {
-    start() { if (running) return; running = true; timer = setInterval(() => { void collect(); }, 1000); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
+    start() {
+      if (running) return;
+      running = true;
+      timer = setInterval(() => {
+        if (idleTicks > 0) idleTicks--;
+        else if (jobs.size < maxConcurrent) void collect();
+      }, FUNDING_TICK_MS);
+      timer.unref?.();
+      queueMicrotask(() => { void collect(); });
+    },
     async stop() { running = false; clearInterval(timer); hostStreaks.clear(); advances.clear(); pendingSince.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
     collect, progress,
     read(input, options) {

@@ -59,7 +59,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
   const source = (fetcher = fetchImpl) => ({ clock: now, ...(fetcher ? { fetchImpl: fetcher } : {}) });
   const metric = createPerpetualMetricsReader(source(options.metrics?.fetchImpl));
   const fundingFetch = fundingGuard.wrapFetch(options.fundingHistory?.fetchImpl ?? fetchImpl ?? fetch, { priority: 'background', mode: 'response' });
-  const funding = createPerpetualFundingReader({ clock: now, fetchImpl: fundingFetch, requestSpacingMs: 350 });
+  const funding = createPerpetualFundingReader({ clock: now, fetchImpl: fundingFetch, requestSpacingMs: 350, wideHistory: true });
   const price = createPerpetualPriceReader({ ...source(options.priceHistory?.fetchImpl), requestSpacingMs: 350 });
   const aux = options.quality;
   const fundamentals = aux?.fundamentals ?? createFundamentalsClient({ ...source(aux?.fetchImpl), ...perpetualQualityEnv(env, log) });
@@ -156,7 +156,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         const quote = saved ? { ...validateHyperliquidHynixQuote(saved), status: saved.status === 'live' ? 'live' as const : 'snapshot' as const } : null;
         return exchanges.quote(p.market, exchange, quote);
       }
-      case 'monitor.perpetual.capabilities': none(input); return { quotePatches: 1, backgroundBooks: 1 };
+      case 'monitor.perpetual.capabilities': none(input); return { quotePatches: 1, backgroundBooks: 1, fundingWindows: 1 };
       case 'monitor.perpetual.fx':
       case 'monitor.perpetual.books':
       case 'monitor.perpetual.backgroundBooks': {

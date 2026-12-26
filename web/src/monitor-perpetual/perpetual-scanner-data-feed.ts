@@ -8,7 +8,7 @@ import { backgroundReadDelay } from '../shared/read-activity.ts';
 import { pairReadBudget, readPairBatches } from './perpetual-pair-batches.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
-import { scannerDataPairKey, scannerDataRequirementsKey, scannerDataSelectionKey, scannerWindowMatches,
+import { fitsScannerHistoryBatch, SCANNER_HISTORY_BATCH, scannerDataPairKey, scannerDataRequirementsKey, scannerDataSelectionKey, scannerDataWireRequest, scannerWindowMatches,
   type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequest, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 
 const HISTORY_REFRESH_MS = 300_000, POLL_MS = 3_000, FAILURE_MS = 60_000, NO_PROGRESS_MS = 20 * 60_000;
@@ -46,7 +46,8 @@ function isCanonicalWindowStability(raw: unknown, hours: number): boolean {
 
 export function isPerpetualScannerDataReport(input: unknown): input is PerpetualScannerDataReport {
   if (!object(input) || input.schemaVersion !== 1 || !timestamp(input.generatedAt) || !object(input.history)
-    || Object.keys(input.history).length > 30 || (input.storageError !== undefined && typeof input.storageError !== 'string')
+    || (input.historyBatch !== undefined && input.historyBatch !== 'archive' && input.historyBatch !== 'bounded')
+    || Object.keys(input.history).length > (input.historyBatch ? SCANNER_HISTORY_BATCH : 30) || (input.storageError !== undefined && typeof input.storageError !== 'string')
     || !isPerpetualMarketMetricsReport({ schemaVersion: 1, generatedAt: input.generatedAt, legs: input.metrics })) return false;
   const generatedAt = Number(input.generatedAt);
   return Object.entries(input.history).every(([key, windows]) => {
@@ -76,6 +77,7 @@ interface Entry {
   lastUsed: number;
   metrics?: Timed<Record<string, PerpetualMarketMetricsLeg>> & { round: number; missing?: Set<string> };
   history: Map<FundingWindowHours, HistorySlot>;
+  windows?: PerpetualScannerDataReport['history'][string];
   deferred: boolean;
 }
 interface Subscriber {
@@ -215,6 +217,9 @@ export function metricRegistrationPairs(pairs: ScannerDataPair[], rejected?: Rea
 
 /** One in-flight read per browser cache, independent retry clocks per pair. */
 export class PerpetualScannerDataCache {
+  private historyBatch?: PerpetualScannerDataReport['historyBatch'];
+  private metricsPeer?: PerpetualScannerDataCache;
+  constructor(metricsPeer?: PerpetualScannerDataCache) { this.metricsPeer = metricsPeer; }
   private entries = new Map<string, Entry>();
   private listings = new Map<string, LegListing>();
   private subscribers = new Set<Subscriber>();
@@ -264,7 +269,7 @@ export class PerpetualScannerDataCache {
   private prune() {
     // Hidden/offline subscribers retain their full candidate set for re-entry.
     const protectedKeys = this.demands(false), inactive = [...this.entries].filter(([key]) => !protectedKeys.has(key)).sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
-    const limit = this.environment?.inactiveLimit ?? 12_000;
+    const limit = this.environment?.inactiveLimit ?? (this.historyBatch ? 20_000 : 12_000);
     for (const [key, { pair }] of inactive.slice(0, Math.max(0, inactive.length - limit))) {
       this.entries.delete(key);
       for (const leg of [pair.longKey, pair.shortKey]) {
@@ -283,7 +288,7 @@ export class PerpetualScannerDataCache {
   /** The same contract may occur on either side of active and inactive pairs.
    * Replace their entry objects to retire old batches, even on first discovery
    * if an unbound request is still in flight. */
-  private observeListing(leg: string, at?: number | null, report?: PerpetualScannerDataReport) {
+  private observeListing(leg: string, at?: number | null, report?: PerpetualScannerDataReport, fromHistoryPeer = false) {
     if (at == null) return;
     const listing = this.listings.get(leg)!;
     if (!report) {
@@ -293,6 +298,8 @@ export class PerpetualScannerDataCache {
       listing.quoteAt = at;
     }
     if (listing.at === at) return;
+    // A listing learned from history retires in-flight metric reads too.
+    if (report && this.metricsPeer?.listings.has(leg)) this.metricsPeer.observeListing(leg, at, report, true);
     const relisted = listing.at != null;
     listing.at = at;
     this.invalidateDemands();
@@ -306,13 +313,13 @@ export class PerpetualScannerDataCache {
       if (reset) this.lastBuild = -Infinity;
       const entry: Entry = reset
         ? { pair, identity: previous.identity, lastUsed: previous.lastUsed, history: new Map(), deferred: false }
-        : { ...previous, pair };
+        : { ...previous, pair, windows: undefined };
       if (!reset) for (const slot of entry.history.values()) {
         if (slot.value) slot.value = rememberListings(slot.value, pair);
       }
       this.entries.set(key, entry);
       const item = this.batch?.items.get(key);
-      if (!item || item.entry !== previous || !report) continue;
+      if (!item || item.entry !== previous || !report || fromHistoryPeer) continue;
       // Only this response's explicitly bound windows may finish the new entry.
       const windows = Object.values(report.history[key] ?? {});
       if (windows.length && windows.every(window => window[field] === at)) item.entry = entry;
@@ -371,8 +378,14 @@ export class PerpetualScannerDataCache {
         const priority = entry.metrics.isolated ? -1 : 2 * entry.metrics.round + (entry.metrics.missing?.has(legKey) ? 0 : 1);
         if (priority >= (priorities.get(legKey) ?? -1)) { metrics[legKey] = leg; priorities.set(legKey, priority); }
       }
-      const windows = Object.fromEntries([...entry.history].flatMap(([hours, slot]) => slot.value ? [[hours, slot.value]] : []));
-      if (Object.keys(windows).length) history[key] = windows;
+      if (entry.history.size) {
+        if (!entry.windows) {
+          const windows: PerpetualScannerDataReport['history'][string] = {};
+          for (const [hours, slot] of entry.history) if (slot.value) windows[hours] = slot.value;
+          entry.windows = windows;
+        }
+        history[key] = entry.windows;
+      }
     }
     for (const subscriber of this.subscribers) {
       let failed = 0, deferred = false;
@@ -432,9 +445,17 @@ export class PerpetualScannerDataCache {
     const wait = this.lastReadAt + backgroundReadDelay(0) - this.now();
     if (wait > 0) { if (this.publishTimer !== undefined) this.rebuild(); this.timer = this.schedule(this.pump, wait); this.publish(); return; }
     const demands = this.demands(true), now = this.now();
+    // The full archive owns the entire directory independently of page requests.
+    // Only its pending pairs can safely yield their registration slots immediately.
+    const sweep = this.historyBatch && ![...this.subscribers].some(s => s.active && s.requirements.metrics);
+    const archive = sweep && this.historyBatch === 'archive';
+    const limit = archive ? Infinity : Math.min(180, Math.max(30, this.environment?.maxPendingPairs ?? 180));
+    const batchSize = sweep ? Math.min(SCANNER_HISTORY_BATCH, limit) : 30;
     // A full cold request may need many polls. Keep its own progress clocks,
     // but let other requests use the idle time until those fields are due.
     const items = new Map<string, BatchItem>();
+    const overdue: [string, BatchItem][] = [];
+    const pendingLegs = sweep && !archive ? new Set<string>() : null;
     let next = Infinity;
     for (const [key, item] of this.waiting) {
       const demand = demands.get(key);
@@ -442,13 +463,22 @@ export class PerpetualScannerDataCache {
         this.waiting.delete(key);
         continue;
       }
+      pendingLegs?.add(item.entry.pair.longKey);
+      pendingLegs?.add(item.entry.pair.shortKey);
       const due = this.nextDueAt(item.entry, demand.requirements);
       next = Math.min(next, due);
-      if (due <= now && items.size < 30) items.set(key, item);
+      if (due <= now && items.size < batchSize) {
+        if (archive && items.size >= batchSize / 2) {
+          if (overdue.length < batchSize / 2) overdue.push([key, item]);
+        } else items.set(key, item);
+      }
     }
-    const limit = Math.min(180, Math.max(30, this.environment?.maxPendingPairs ?? 180));
-    const reserve = this.waiting.size <= 10 || limit === 30 ? this.waiting.size : items.size;
-    const capacity = Math.min(30 - reserve, limit - this.waiting.size);
+    const renew = !sweep && (this.waiting.size <= 10 || limit === 30);
+    const reserve = renew ? this.waiting.size : items.size;
+    // The small collector stores legs. Dense groups can safely register more
+    // pairs without exceeding the same 360-contract pending budget.
+    const occupied = pendingLegs ? Math.ceil(pendingLegs.size / 2) : this.waiting.size;
+    const capacity = Math.min(batchSize - reserve, limit - occupied);
     if (capacity > 0) {
       const first: [string, Entry][] = [], refresh: [string, Entry, number][] = [];
       for (const [key, { entry, requirements }] of demands) {
@@ -468,6 +498,7 @@ export class PerpetualScannerDataCache {
         items.set(key, { entry, progressAt: now, fingerprint: '' });
       }
     }
+    for (const [key, item] of overdue) if (items.size < batchSize) items.set(key, item);
     if (!items.size) {
       if (this.publishTimer !== undefined) this.rebuild();
       if (Number.isFinite(next)) this.timer = this.schedule(this.pump, Math.max(1, next - now));
@@ -475,8 +506,8 @@ export class PerpetualScannerDataCache {
     }
     // When space permits, renew all outstanding registrations together on
     // small collectors. Never resend an entire blocked batch with every read.
-    if (this.waiting.size <= 10 || limit === 30) {
-      for (const [key, item] of this.waiting) if (items.size < 30) items.set(key, item);
+    if (renew) {
+      for (const [key, item] of this.waiting) if (items.size < batchSize) items.set(key, item);
     }
     this.batch = { items };
     void this.load(this.batch, demands);
@@ -489,6 +520,7 @@ export class PerpetualScannerDataCache {
       .map(leg => [leg, failedLeg(leg, reason, entry.metrics?.value?.[leg])])) };
     for (const hours of needed.historyHours) {
       const wantStability = Boolean(needed.stability && STABILITY_HOURS.has(hours));
+      entry.windows = undefined;
       entry.history.set(hours, {
         ...state,
         stabilityAttempted: wantStability || entry.history.get(hours)?.stabilityAttempted,
@@ -521,8 +553,8 @@ export class PerpetualScannerDataCache {
     this.request = request; this.publish();
     try {
       const body = (pairs: ScannerDataPair[]) => ({ pairs, ...requirements });
-      const results = await readPairBatches(pairs, controller.signal, body,
-        part => owner.options.load(body(part), controller.signal), isPerpetualScannerDataReport, this.budget);
+      const results = await readPairBatches(pairs, controller.signal, part => scannerDataWireRequest(body(part)),
+        part => owner.options.load(body(part), controller.signal), isPerpetualScannerDataReport, this.budget, fitsScannerHistoryBatch);
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
       const byKey = new Map([...results].map(([pair, result]) => [scannerDataPairKey(pair), result]));
       const storageErrors = new Set<string>();
@@ -532,6 +564,7 @@ export class PerpetualScannerDataCache {
         const result = byKey.get(key);
         if (!result || !('report' in result)) continue;
         const { report } = result;
+        if (requirements.historyHours.length) this.historyBatch = report.historyBatch;
         this.generatedAt = Math.max(this.generatedAt, report.generatedAt);
         if (report.storageError) storageErrors.add(report.storageError);
         for (const value of Object.values(report.history[key] ?? {})) {
@@ -540,6 +573,12 @@ export class PerpetualScannerDataCache {
         }
       }
       const now = this.now(), currentDemands = this.demands(true);
+      if (this.metricsPeer?.lastBuild === -Infinity) {
+        this.metricsPeer.rebuild(); this.metricsPeer.pump();
+      }
+      // Avoid hammering an unchanged full-market backlog. Small selections
+      // keep their 3s poll; a broad archive sweep retries within 20s.
+      const historyPoll = this.historyBatch === 'archive' ? Math.min(20_000, Math.max(POLL_MS, currentDemands.size)) : POLL_MS;
       this.storageError = [...storageErrors].join(' ');
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
@@ -575,12 +614,13 @@ export class PerpetualScannerDataCache {
           const terminal = incoming.status !== 'pending' && (!wantStability || incoming.stability?.status !== 'pending');
           if (previous?.value?.status === 'ready' && incoming.status !== 'ready') this.lastBuild = -Infinity;
           const merged = rememberListings(mergeWindow(previous?.value, incoming), entry.pair);
+          entry.windows = undefined;
           entry.history.set(hours, {
             value: merged,
             terminal,
             stabilityAttempted: wantStability || merged.stability !== undefined,
             failure: window ? undefined : '历史窗口未返回',
-            nextReadAt: now + (!window ? FAILURE_MS : terminal ? HISTORY_REFRESH_MS : POLL_MS),
+            nextReadAt: now + (!window ? FAILURE_MS : terminal ? HISTORY_REFRESH_MS : historyPoll),
           });
         }
         const effective = currentDemands.get(key)?.requirements ?? emptyRequirements();
@@ -614,7 +654,7 @@ export class PerpetualScannerDataCache {
         if (!entry.deferred || (effective.metrics && entry.metrics && !entry.metrics.terminal && entry.metrics.nextReadAt <= now + POLL_MS)
           || effective.historyHours.some(hours => {
             const slot = entry.history.get(hours);
-            return slot && !this.historyTerminal(slot, hours, effective.stability) && (this.historyNeedsUpgrade(slot, hours, effective.stability) || slot.nextReadAt <= now + POLL_MS);
+            return slot && !this.historyTerminal(slot, hours, effective.stability) && (this.historyNeedsUpgrade(slot, hours, effective.stability) || slot.nextReadAt <= now + historyPoll);
           })) {
           this.waiting.set(key, item);
         }
@@ -626,7 +666,11 @@ export class PerpetualScannerDataCache {
       }
     } catch (cause) {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
-      if (readAccessDenied(cause)) { this.clear(); return; }
+      if (readAccessDenied(cause)) {
+        if (this === browserCache || this === metricsCache) { browserCache?.clear(); metricsCache?.clear(); }
+        else this.clear();
+        return;
+      }
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
         if (!entry || entry !== item.entry) continue;
@@ -647,6 +691,7 @@ export class PerpetualScannerDataCache {
     this.cancel(this.timer); this.timer = undefined;
     this.batch = null; this.waiting.clear(); this.entries.clear(); this.listings.clear();
     this.budget = pairReadBudget();
+    this.historyBatch = undefined;
     this.failure = '筛选数据不可用，重新进入后核对。';
     this.generatedAt = 0; this.storageError = ''; this.lastReadAt = -Infinity;
     this.invalidateDemands(); this.rebuild(); this.publish();
@@ -704,15 +749,18 @@ export class PerpetualScannerDataCache {
 
 export const createPerpetualScannerDataCache = () => new PerpetualScannerDataCache();
 let browserCache: PerpetualScannerDataCache | undefined;
+let metricsCache: PerpetualScannerDataCache | undefined;
 let currentStream: string | undefined;
 export function clearPerpetualScannerDataCache() {
   browserCache?.clear();
+  metricsCache?.clear();
   browserCache = undefined;
+  metricsCache = undefined;
   currentStream = undefined;
 }
 globalThis.addEventListener?.(READ_SESSION_EXPIRED, clearPerpetualScannerDataCache);
 
-export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, streamId?: string) {
+export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, streamId?: string, metricsOnly = false) {
   if (options.cache || typeof window === 'undefined' || !streamId) {
     return (options.cache ?? createPerpetualScannerDataCache()).subscribe(options);
   }
@@ -720,6 +768,8 @@ export function startPerpetualScannerDataFeed(options: ScannerDataFeedOptions, s
     clearPerpetualScannerDataCache();
     currentStream = streamId;
   }
-  browserCache ??= createPerpetualScannerDataCache();
+  metricsCache ??= createPerpetualScannerDataCache();
+  if (metricsOnly) return metricsCache.subscribe(options);
+  browserCache ??= new PerpetualScannerDataCache(metricsCache);
   return browserCache.subscribe(options);
 }

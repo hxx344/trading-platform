@@ -5,9 +5,10 @@ import type { PerpetualMarket } from './perpetual-stream.mjs';
 
 export interface PerpetualFundingReaderOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
-  clock?: () => number; requestSpacingMs?: number;
+  clock?: () => number; requestSpacingMs?: number; wideHistory?: boolean;
 }
 export interface PerpetualFundingReader {
+  wideHistory?: boolean;
   (market: PerpetualMarket, range: FundingHistoryRange, options?: {
     signal?: AbortSignal; onProgress?: (progress: { coverage: FundingHistoryRange; records: SettledFundingRecord[] }) => void;
   }): Promise<SettledFundingRecord[]>;

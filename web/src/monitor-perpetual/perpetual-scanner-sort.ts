@@ -2,7 +2,7 @@
 import type { PerpetualDepthVerifyReport } from "../../../src/monitor/perpetual-depth-verify.ts";
 import type { FundingWindowHours } from "../../../src/vendor/perpetual-funding-history.ts";
 import { fundingStabilityRankScore } from "../../../src/vendor/perpetual-funding-stability.ts";
-import { scannerDataStabilityForPair } from "../../../src/vendor/perpetual-scanner-data.ts";
+import { scannerDataStabilityForRow } from "../../../src/vendor/perpetual-scanner-data.ts";
 import type { OpportunityQuality } from "../../../src/vendor/perpetual-quality.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS, type CapitalAssumptions } from "../../../src/vendor/capital-metrics.mjs";
 import { scannerCapitalMetrics } from "./perpetual-capital.ts";
@@ -64,17 +64,10 @@ const numeric = (value: ScannerRangeValue): number | null => typeof value === "n
 function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): number | null {
   if (sort.column === "fundingStability30d") {
     if (row.long.exchange === "variational" || row.short.exchange === "variational") return null;
-    const pair = {
-      base: row.base,
-      longKey: `${row.long.exchange}:${row.long.symbol}`,
-      shortKey: `${row.short.exchange}:${row.short.symbol}`,
-      longListedAt: row.long.listedAt,
-      shortListedAt: row.short.listedAt,
-    };
     const report = data.history ? { history: data.history } : null;
-    const s30 = scannerDataStabilityForPair(report, pair, 720, data.now);
+    const s30 = scannerDataStabilityForRow(report, row, 720, data.now);
     if (!s30 || s30.status !== "ready" || !s30.metrics || s30.validDays !== 30) return null;
-    const s7 = scannerDataStabilityForPair(report, pair, 168, data.now);
+    const s7 = scannerDataStabilityForRow(report, row, 168, data.now);
     return finite(fundingStabilityRankScore(s30.metrics, s7?.status === "ready" && s7.validDays === 7 ? s7.metrics : null));
   }
   if (sort.column === "depth") {
@@ -124,13 +117,7 @@ export function pendingScannerSortCount(rows: readonly PerpetualSpread[], sort: 
     for (const row of rows) {
       if (row.long.exchange === 'variational' || row.short.exchange === 'variational') continue;
       if (delistingDue(row.long, data.now) || delistingDue(row.short, data.now)) continue;
-      const s30 = scannerDataStabilityForPair(report, {
-        base: row.base,
-        longKey: `${row.long.exchange}:${row.long.symbol}`,
-        shortKey: `${row.short.exchange}:${row.short.symbol}`,
-        longListedAt: row.long.listedAt,
-        shortListedAt: row.short.listedAt,
-      }, 720, data.now);
+      const s30 = scannerDataStabilityForRow(report, row, 720, data.now);
       if (!s30 || s30.status === 'pending') count++;
     }
     return count;

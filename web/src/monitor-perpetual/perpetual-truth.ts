@@ -1,6 +1,6 @@
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
-import { scannerDataStabilityForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 
@@ -199,14 +199,7 @@ export function evaluateFundingStabilityFilter(
     const short8h = normalizedFunding8h(row.short, now);
     if (long8h === null || short8h === null || short8h - long8h <= 0) return 'reject';
   }
-  const pair = {
-    base: row.base,
-    longKey: `${row.long.exchange}:${row.long.symbol}`,
-    shortKey: `${row.short.exchange}:${row.short.symbol}`,
-    longListedAt: row.long.listedAt,
-    shortListedAt: row.short.listedAt,
-  };
-  const s30 = scannerDataStabilityForPair(scannerData, pair, 720, now);
+  const s30 = scannerDataStabilityForRow(scannerData, row, 720, now);
   if (!s30 || s30.status === 'pending') return 'pending';
   if (s30.status !== 'ready' || !s30.metrics || s30.validDays !== 30) return 'missing';
 
@@ -218,7 +211,7 @@ export function evaluateFundingStabilityFilter(
 
   const need7d = filter.minPositiveRatio7d !== null || filter.requirePositiveNet7d;
   if (need7d) {
-    const s7 = scannerDataStabilityForPair(scannerData, pair, 168, now);
+    const s7 = scannerDataStabilityForRow(scannerData, row, 168, now);
     if (!s7 || s7.status === 'pending') return 'pending';
     if (s7.status !== 'ready' || !s7.metrics || s7.validDays !== 7) return 'missing';
     if (filter.requirePositiveNet7d && (s7.netPercent === null || s7.netPercent <= 0)) return 'reject';

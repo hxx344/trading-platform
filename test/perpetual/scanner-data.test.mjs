@@ -222,3 +222,45 @@ test('stability=true attaches bidirectional 3/7/30d stability, validates boolean
   assert.equal(guardedAhead.status, 'stale');
   assert.equal(guardedAhead.metrics, null);
 });
+
+test('紧凑历史整批先验目录，限组合、腿数与窗口，复用同一腿，正反方向与普通读取一致', async () => {
+  const { scannerDataWireRequest, scannerDataStabilityForRow } = await import('../../src/vendor/perpetual-scanner-data.ts');
+  const quotes = Array.from({ length: 11 }, (_, i) => ({ ...markets[0], exchange: 'v' + i }));
+  const keys = quotes.map(q => q.exchange + ':' + q.symbol);
+  const quoteIndex = new Map(quotes.map((q, i) => [keys[i], q]));
+  const legs = new Map(keys.map((key, i) => [key, { key, status: 'ready', listedAt: NOW - 800 * HOUR,
+    coverage: { from: NOW - 768 * HOUR, to: NOW }, records: records(i * 0.0001).reverse(), error: '', backfillComplete: true }]));
+  const pairs = keys.flatMap((longKey, i) => keys.slice(i + 1).map(shortKey => ({ base: 'BTC', longKey, shortKey })));
+  let count = 0;
+  const service = createPerpetualScannerDataService({ quoteIndex, getMarket: (e, s) => quoteIndex.get(e + ':' + s),
+    fullArchive: true, clock: () => NOW, fundingHistory: { read({ pairs }, options) {
+      assert.equal(options.clone, false);
+      assert.ok(pairs.length <= 30);
+      count += pairs.length;
+      return { legs: Object.fromEntries(pairs.flatMap(p => [p.longKey, p.shortKey]).map(key => [key, legs.get(key)])) };
+    } } });
+  const request = { pairs, metrics: false, stability: true, historyHours: [72, 168, 720] };
+  const wire = scannerDataWireRequest(request);
+  assert.equal(wire.historyKeys.length, 55);
+  for (const bad of [{ ...wire, metrics: true }, { ...wire, pairs }, { ...wire, historyHours: [] },
+    { ...wire, historyKeys: Array(241).fill(wire.historyKeys[0]) }, { ...wire, historyKeys: [['BTC', keys[0]]] },
+    { ...wire, historyKeys: [...wire.historyKeys, ['BTC', keys[0], 'gone']] },
+    { ...wire, historyKeys: Array.from({ length: 61 }, (_, i) => ['BTC', 'a:' + i, 'b:' + i]) }]) {
+    assert.throws(() => service.read(bad), { status: 400 });
+  }
+  assert.equal(count, 0);
+  const report = service.read(wire);
+  assert.equal(report.historyBatch, 'archive');
+  assert.equal(count, 10);
+  assert.equal(Object.keys(report.history).length, 55);
+  assert.deepEqual(report.history, { ...service.read({ ...request, pairs: pairs.slice(0, 30) }).history,
+    ...service.read({ ...request, pairs: pairs.slice(30) }).history, __proto__: null });
+  const row = { base: 'BTC', long: quotes[0], short: quotes[1] };
+  const read = (now = NOW) => scannerDataStabilityForRow(report, row, 720, now);
+  assert.equal(read().metrics.positiveDays, 30);
+  assert.equal(read(NOW + PERPETUAL_FUNDING_STALE_MS + 1).status, 'stale');
+  [row.long, row.short] = [row.short, row.long];
+  assert.equal(read().metrics.positiveDays, 0);
+  row.long = { ...row.long, listedAt: NOW - 99 * HOUR };
+  assert.equal(read(), undefined);
+});

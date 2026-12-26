@@ -9,7 +9,7 @@
 // contracts a page has read, refreshed every 30 s; built once, started and stopped with the collector, cached in
 // perpetual-cache.sqlite (src/monitor/perpetual-cache.ts) so a restart or a switch-off keeps the figures.
 // M-5b2 adds the workbench's settled-funding history (perpetual-funding-history.mjs: the same life and cache as the metrics,
-// 30 days per contract, backfilled in 4-day chunks) and its scanner-data summary (perpetual-scanner-data.mjs: one validated
+// 30 days per contract, backfilled in venue-specific windows) and its scanner-data summary (perpetual-scanner-data.mjs: one validated
 // batch registered with both services, answering metrics and net window totals for range filters and full sorting).
 // M-5c adds the workbench's hourly trade-close history (perpetual-price-history.mjs: one pair per read, the selected legs
 // leased for 10 minutes, 3 days first then 30 days in 7-day pages; same life and cache file) for the pair chart.
@@ -287,12 +287,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const guardedFundingFetch = localFundingGuard
     ? localFundingGuard.wrapFetch(fundingFetch ?? fetch, { priority: 'background', mode: 'response' })
     : fundingFetch;
-  const fundingReader = remote?.funding ?? createPerpetualFundingReader({ clock, requestSpacingMs: 350, ...(guardedFundingFetch ? { fetchImpl: guardedFundingFetch } : {}) });
+  const fundingReader = remote?.funding ?? createPerpetualFundingReader({ clock, requestSpacingMs: 350, wideHistory: true, ...(guardedFundingFetch ? { fetchImpl: guardedFundingFetch } : {}) });
   const archive = options.settlements ? createSettlementCollector({
     store: options.settlements, cache, reader: fundingReader, clock, quotes, getMarket,
   }) : undefined;
   const fundingHistory = archive ?? createPerpetualFundingHistoryService({
     quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
+    catalogReady: () => !remote || (!!feedEpoch && feedEpoch === remote.epoch()),
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     store: cache, clock, reader: fundingReader,
   });
@@ -319,7 +320,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   });
   const scannerData = createPerpetualScannerDataService({
     quoteIndex: quotes, getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
-    marketMetrics, fundingHistory, clock,
+    marketMetrics, fundingHistory, fullArchive: Boolean(archive), clock,
   });
   // Defer fundamentals, ratios, and background auto-depth while the collector's fresh feedHealth reports eventLoopP99Ms > 80 or cpuPercent > 160.
   const isAuxiliaryDeferred = () => Boolean(
@@ -722,8 +723,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       return progress && options.settlementError ? { ...progress, storageError: options.settlementError } : progress;
     },
     /**
-     * M-5b2: the range filters' and full sorting's data for up to 30 current pairs (the workbench's scanner-data action):
-     * metrics and the requested net window totals, registering the legs with both services. 503 / 400 as above.
+     * M-5b2: up to 30 pairs for metrics and totals, or a compact history-only
+     * batch of up to 240 pairs and 120 distinct contracts. 503 / 400 as above.
      */
     async scannerData(input: unknown): Promise<PerpetualScannerDataReport> {
       return cachedRead('合约价差采集未运行，开启后再读取筛选数据', () => scannerData.read(input));

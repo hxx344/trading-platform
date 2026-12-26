@@ -595,3 +595,51 @@ test('Bitget 单页续读通过行情 IPC 校验身份与上市日，常规跨�
   assert.deepEqual(page.records, [{ time: NOW - 3_201 * HOUR, rate: -0.000125 }]);
   assert.deepEqual(calls, ['33']);
 });
+
+test('扩窗 Binance 保留每页 200 条和严格续页，32 天小时结算完整，空续页整次拒绝', async () => {
+  const from = NOW - 32 * 24 * HOUR;
+  const all = Array.from({ length: 769 }, (_, i) => cexRow('binance', from + i * HOUR));
+  let calls = 0, truncate = false;
+  const read = createPerpetualFundingReader({ wideHistory: true, clock: () => NOW, fetchImpl: async raw => {
+    const query = new URL(raw).searchParams;
+    assert.equal(query.get('limit'), '200');
+    calls++;
+    const start = Number(query.get('startTime'));
+    return response(truncate && start > from ? [] : all.filter(r => r.fundingTime >= start).slice(0, 200));
+  } });
+  assert.equal((await read(market('binance'), { from, to: NOW })).length, 769);
+  assert.equal(calls, 4);
+  truncate = true;
+  await assert.rejects(read(market('binance'), { from, to: NOW }), /empty continuation/);
+  for (const id of ['binance', 'aster', 'bybit', 'okx', 'gate']) {
+    await assert.rejects(read(market(id), { from: from - 1, to: NOW }), /查询区间/);
+  }
+  for (const id of ['lighter', 'rh-lighter', 'hyperliquid', 'entropy']) {
+    await assert.rejects(read(market(id), { from: NOW - 16 * 24 * HOUR - 1, to: NOW }), /查询区间/);
+  }
+  assert.equal(calls, 6);
+});
+
+test('行情 IPC 只在同代协商成功后放开扩窗，掉线或降级马上回退', async () => {
+  const { createRemoteMonitor } = await import('../../src/service/remote-monitor.ts');
+  const { setImmediate: turn } = await import('node:timers/promises');
+  let caps = { fundingWindows: 1 }, stream;
+  const remote = createRemoteMonitor({
+    epoch: () => 'market-1',
+    call: async op => {
+      assert.equal(op, 'monitor.perpetual.capabilities');
+      return { ok: true, value: caps };
+    },
+    stream: (_op, _body, handlers) => { stream = handlers; return () => {}; },
+  }).perpetual;
+  const stop = remote.subscribe(() => {}, () => {});
+  try {
+    await turn();
+    assert.equal(remote.funding.wideHistory, true);
+    caps = {};
+    stream.down();
+    assert.equal(remote.funding.wideHistory, false);
+    await turn();
+    assert.equal(remote.funding.wideHistory, false);
+  } finally { stop(); }
+});

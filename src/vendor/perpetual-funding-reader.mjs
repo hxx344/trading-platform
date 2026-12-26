@@ -1,17 +1,15 @@
 // 源自工作台 perpetual-funding-reader.mjs（c84ba27）。信号组合和同一主机的并发请求间隔复用本地实现。
 // CEX 分页读取见 perpetual-funding-cex.ts，Lighter 解析见 exchange-funding-history.mjs。
 import { createCexFundingHistoryReader, readBitgetFundingPage } from './perpetual-funding-cex.ts';
-import { BITGET_WINDOW_MS, FUNDING_HISTORY_START } from './perpetual-funding-pages.ts';
+import { FUNDING_HISTORY_START, fundingBackfillWindow } from './perpetual-funding-pages.ts';
 import { parseLighterFundingPage } from './exchange-funding-history.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 import { canonicalBase } from './asset-identity.mjs';
 import { perpetualPriceIdentity } from './perpetual-price-history.ts';
-import { PERPETUAL_FUNDING_LOOKBACK_MS } from './perpetual-funding-history.ts';
 import { readBoundedJson } from './perpetual-contracts.mjs';
 
 const HOUR = 3_600_000;
-const MAX_RANGE_MS = 4 * 24 * HOUR;
 const MAX_PAGES = 32;
 const CEX_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'bitget', 'aster']);
 const LIGHTER_HOSTS = { lighter: 'https://mainnet.zklighter.elliot.ai', 'rh-lighter': 'https://api.rh.lighter.xyz' };
@@ -151,7 +149,7 @@ function createKrakenHistory() {
 /** Public histories for exact directory-verified contracts. Returned rates are
  * decimal amounts at their actual settlement timestamps, in inclusive bounds.
  * The owning service controls market authorization, host budgets and caching. */
-export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.now, requestSpacingMs = 0 } = {}) {
+export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.now, requestSpacingMs = 0, wideHistory = false } = {}) {
   const waitForHost = createHistoryRequestSpacing(requestSpacingMs);
   const kraken = createKrakenHistory();
   async function read(market, range, { signal, onProgress, page } = {}) {
@@ -159,8 +157,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     const now = milliseconds(clock());
     const from = milliseconds(range?.from), to = milliseconds(range?.to);
     // A single numbered page costs one request regardless of the archive's lower bound.
-    const maxRange = market.exchange === 'bitget' ? BITGET_WINDOW_MS
-      : market.exchange === 'kraken' ? PERPETUAL_FUNDING_LOOKBACK_MS : MAX_RANGE_MS;
+    const maxRange = fundingBackfillWindow(market.exchange, wideHistory);
     if (from > to || to > now || (!page && to - from > maxRange)) throw Error('历史资金费查询区间无效');
     range = { from, to };
     signal?.throwIfAborted();
@@ -188,13 +185,15 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     if (CEX_EXCHANGES.has(market.exchange)) {
       // The optional exact allowlist is created only from the server's verified
       // market. Existing oil readers retain their fixed BZ/CL allowlist.
-      const read = createCexFundingHistoryReader({ request, clock: () => now, contracts: { [market.exchange]: [market.symbol] }, bitgetProductType: market.quoteCurrency === 'USDC' ? 'USDC-FUTURES' : 'USDT-FUTURES', onProgress: market.exchange === 'bitget' ? onProgress : undefined });
+      const read = createCexFundingHistoryReader({ request, clock: () => now, contracts: { [market.exchange]: [market.symbol] },
+        binanceSafePages: wideHistory, bitgetProductType: market.quoteCurrency === 'USDC' ? 'USDC-FUTURES' : 'USDT-FUTURES',
+        onProgress: market.exchange === 'bitget' ? onProgress : undefined });
       return read(market.exchange, market.symbol, range);
     }
     const records = new Map();
     if (Object.hasOwn(LIGHTER_HOSTS, market.exchange)) {
       // count_back overrides start_timestamp when nonzero. Ask for the entire
-      // hourly window (<100 rows in four days), with one preceding hour because
+      // hourly window (at most 16 days), with one preceding hour because
       // this API uses candle-style start boundaries. Filter exact bounds below.
       // RH has its own deployment and market ids; never send them to mainnet.
       // https://apidocs.rh.lighter.xyz/reference/fundings
@@ -256,5 +255,5 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     }
     throw Error('Hyperliquid 历史资金费分页超限，不能返回截断记录');
   }
-  return Object.assign(read, { bitgetPage: (market, range, cursor, options = {}) => read(market, range, { ...options, page: { cursor } }) });
+  return Object.assign(read, { wideHistory, bitgetPage: (market, range, cursor, options = {}) => read(market, range, { ...options, page: { cursor } }) });
 }

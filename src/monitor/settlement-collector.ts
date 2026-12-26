@@ -16,7 +16,7 @@ import { fundingWindowTotal, PERPETUAL_FUNDING_LOOKBACK_MS as MONTH, PERPETUAL_F
 import { FUNDING_PUBLICATION_GRACE_MS, settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
 import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
 import type { PerpetualMarket, PerpetualQuote } from '../vendor/perpetual-stream.mjs';
-import type { BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
+import { checkedBackfillRange, fundingBackfillWindow, fundingIdleTicks, FUNDING_TICK_MS, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
 import { blankCheckpoint, CHUNK, DAY, EARLIEST, SettlementConflict, verifiedRecords,
   type Repair, type SettlementCheckpoint, type SettlementStore } from './settlement-store.ts';
 
@@ -64,6 +64,7 @@ const validMarket = (m: PerpetualMarket, now: number) =>
 const settlementError = '历史结算读取失败，稍后重试';
 const storageError = '永久归档读写失败，保留已提交的记录和进度，稍后重试';
 const resetRetry = () => ({ at: 0, failures: 0 });
+const MONTH_CACHE_ROWS = 768_000;
 const needsRestart = (s: SettlementCheckpoint, now: number) =>
   !s.to || now - s.to > MONTH || ((s.head.failures > 0 || !!s.head.empty) && now - s.to > CHUNK);
 const recentLeft = (e: Entry, now: number, s = e.state) => {
@@ -83,9 +84,22 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
   };
 }
 
-// 最近 9 天作为机会榜的共同输入。只有复盘、趋势和明细需要展开整月。
-export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 512 }: Options) {
+// 机会榜用 9 天投影，30 天排行、复盘和明细共用展开结果。按记录数及合约数同时限容。
+export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 4096 }: Options) {
   const entries = new Map<string, Entry>(), restore = new Set<Entry>(), full = new Map<Entry, PerpetualFundingLeg>();
+  let fullRows = 0;
+  function forgetMonth(e: Entry) {
+    const previous = full.get(e);
+    if (!previous) return;
+    full.delete(e);
+    fullRows -= previous.records.length;
+  }
+  function rememberMonth(e: Entry, data: PerpetualFundingLeg) {
+    forgetMonth(e);
+    full.set(e, data);
+    fullRows += data.records.length;
+    while (full.size && (full.size > cacheLimit || fullRows > MONTH_CACHE_ROWS)) forgetMonth(full.keys().next().value!);
+  }
   const listings = new Map<string, number>();
   const busy = new Set<string>(), spacing = new Map<string, number>();
   const hostGuard = createHttpGuard({
@@ -116,7 +130,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     e.controller?.abort();
     entries.delete(e.key);
     restore.delete(e);
-    full.delete(e);
+    forgetMonth(e);
     archiveVer++;
   }
   function clear() {
@@ -188,7 +202,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       || records[0]!.time > to - 30 * DAY));
     e.covered = !failed && !e.late && total?.status === 'ready';
     e.data = { ...data, records: records.filter(r => r.time >= to - 9 * DAY) };
-    full.delete(e);
+    const space = full.size < cacheLimit && fullRows + records.length <= MONTH_CACHE_ROWS;
+    if (s.to - s.from > 9 * DAY && (space || full.has(e) || e.requestedUntil > clock())) {
+      rememberMonth(e, data);
+    } else forgetMonth(e);
     archiveVer++;
   }
   function month(e: Entry) {
@@ -214,11 +231,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     try {
       syncTerms(e);
       if (!expanded || !e.state.to || e.state.from >= e.state.to - 9 * DAY) return e.data;
-      let data = full.get(e);
-      if (data) full.delete(e);
-      else data = { ...e.data, records: month(e) };
-      full.set(e, data);
-      if (full.size > cacheLimit) full.delete(full.keys().next().value!);
+      const data = full.get(e) ?? { ...e.data, records: month(e) };
+      rememberMonth(e, data);
       return data;
     } catch { fault(e); return; }
   }
@@ -324,7 +338,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
 
   function work(e: Entry, now: number, prefer?: Lane): Work | undefined {
     const s = e.state, floor = e.listedAt ?? EARLIEST, bitget = e.market.exchange === 'bitget';
-    // Kraken 单包返回整个可查范围，按月切片以复用同一份应答。
+    // 仅首采与连续近月回补扩窗。恢复旧档、相邻空窗探测、日常增量和修洞保持原步长。
     const chunk = e.market.exchange === 'kraken' ? MONTH : CHUNK;
     const due = !s.to || (now > s.to && now >= (e.data.nextRefreshAt ?? 0));
     const head = due && now >= s.head.at;
@@ -334,8 +348,9 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const restart = needsRestart(s, now);
     if (head && (prefer === 'head' || (!prefer && (restart || e.selected % 4 !== 3 || (!back && !repair))))) {
       if (now < firstDue(e)) return;
-      const from = restart ? Math.max(now - chunk, floor) : Math.max(floor, e.late ?? s.to);
-      return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + chunk) },
+      const span = !s.to && !bitget && !s.head.empty && !s.head.failures ? fundingBackfillWindow(e.market.exchange, reader.wideHistory) : chunk;
+      const from = restart ? Math.max(now - span, floor) : Math.max(floor, e.late ?? s.to);
+      return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + span) },
         ...(bitget && restart ? { page: null } : {}) };
     }
     if (e.hole && repair && (prefer === 'repair' || (!prefer && (!back || e.selected % 2 === 1)))) {
@@ -347,8 +362,11 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       // 空读只移动探测窗口，不移动归档断点。先原窗再查一次，再向更早的相邻窗探测。
       const offset = bitget ? 0 : Math.max(0, s.empty - 1) * chunk;
       const to = Math.max(floor, s.from - offset);
-      return { entry: e, band: recentLeft(e, now) ? 2 : 4, lane: 'back',
-        range: { from: Math.max(floor, to - chunk), to },
+      const remaining = recentLeft(e, now);
+      const span = !bitget && remaining > chunk && !s.previous && !s.empty && !s.back.failures && !s.boundary
+        ? Math.min(remaining, fundingBackfillWindow(e.market.exchange, reader.wideHistory)) : chunk;
+      return { entry: e, band: remaining ? 2 : 4, lane: 'back',
+        range: { from: Math.max(floor, to - span), to },
         ...(bitget ? { page: s.page } : {}) };
     }
   }
@@ -410,6 +428,9 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const next = { ...s, [lane]: resetRetry() };
     const floor = e.listedAt ?? EARLIEST;
     let { from, to } = item.range;
+    if (item.page === undefined && e.market.exchange !== 'kraken' && to - from > CHUNK) {
+      from = checkedBackfillRange(item.range, rows).from;
+    }
     if (item.page !== undefined) {
       if (lane === 'repair') {
         // 归档缺口可能已经在第 32 页以前。每拍只查一页，落盘重定位游标。
@@ -527,6 +548,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     } finally { controller.abort(); }
   }
 
+  let idleTicks = 0;
   async function collect() {
     if (!running || clock() < ioRetry) return;
     void hydrate();
@@ -552,6 +574,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     }
     // 各主机独立轮转，不能让前三个繁忙交易所耗尽全部并发。
     const winners = [...hosts.values()].sort((a, b) => (hostLast.get(a.entry.host) ?? 0) - (hostLast.get(b.entry.host) ?? 0));
+    // Refill free slots across hosts during backfill. Keep the idle scan at 1 Hz.
+    idleTicks = winners.length ? 0 : fundingIdleTicks(now, spacing.values());
     const launched: Promise<void>[] = [];
     for (const item of winners) {
       if (jobs.size >= 3 || clock() < ioRetry) break;
@@ -563,7 +587,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       const controller = e.controller = new AbortController();
       e.active = item.lane;
       busy.add(host);
-      spacing.set(host, now + 350);
+      spacing.set(host, now + (host === 'hyperliquid' && item.range.to - item.range.from > CHUNK ? 2500 : 1000));
       const job = collectOne(item, controller).finally(() => {
         e.controller = undefined;
         e.active = undefined;
@@ -704,7 +728,11 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       if (running) return;
       running = true;
       void hydrate();
-      timer = setInterval(() => { void collect(); }, 1000);
+      idleTicks = 0;
+      timer = setInterval(() => {
+        if (idleTicks > 0) idleTicks--;
+        else void collect();
+      }, FUNDING_TICK_MS);
       timer.unref();
     },
     async stop() {

@@ -55,8 +55,8 @@ function stabilityPattern(kind) {
   return Array.from({ length: 12 }, () => 0.09);
 }
 
-async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false } = {}) {
-  const bases = ['STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
+async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0 } = {}) {
+  const bases = [...Array.from({ length: cold }, (_, i) => 'A' + i), 'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
   const venues = ['binance', 'bybit'];
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
   const listedOld = now - 120 * DAY;
@@ -100,15 +100,15 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   };
 
   // Precompute deterministic settled funding legs per base.
-  const fundingLegs = new Map();
+  const fundingLegs = new Map(), original = new Map(snapshot().quotes.map(q => [q.exchange + ':' + q.symbol, q]));
   for (const base of bases) {
     const pattern = stabilityPattern(base);
     const { longRecords, shortRecords, coverage } = buildLegRecords(now, pattern, pattern.length);
     for (const exchange of venues) {
       const key = `${exchange}:${base}USDT`;
       const market = catalog.get(key);
-      const liveSnap = snapshot().quotes.find(q => `${q.exchange}:${q.symbol}` === key);
-      const isPending = allPending;
+      const liveSnap = original.get(key);
+      const isPending = allPending || base.startsWith('A');
       fundingLegs.set(key, {
         key, exchange, symbol: market.symbol, identity: liveSnap.historyIdentity, listedAt: market.listedAt,
         status: isPending ? 'pending' : 'ready',
@@ -159,6 +159,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
     getSnapshot: snapshot,
     getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
     marketMetrics,
+    fullArchive: cold > 0,
     fundingHistory: scannerFundingHistory,
   });
   const collector = {
@@ -173,11 +174,33 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   };
   const monitor = { state: () => ({ markets: ['perpetual'], anthropic: null }), perpetual: () => collector };
   const site = await serve(t, () => ({ views: { ...homeViews('nonempty'), monitor } }));
-  const page = await openPage(t, browser, site);
+  const page = await openPage(t, browser, site), requests = [];
+  if (cold) {
+    page.on('request', request => {
+      if (request.url().endsWith('/perpetual/scanner-data')) requests.push(request.postDataJSON());
+    });
+    await page.addInitScript(() => localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' } })));
+  }
   await page.addInitScript(() => { window.EventSource = class { close() {} }; });
   await page.goto(site.origin + '/#/monitor');
-  return { page };
+  return { page, requests };
 }
+
+test('全目录前 180 对待回补，成交额筛选和历史分开读取，尾部合格组合直接入榜', async t => {
+  const { page, requests } = await openStabilityWorkspace(t, { cold: 180 });
+  const table = page.locator('.scanner-table-wrap');
+  await table.locator('tbody tr').filter({ hasText: 'STEADY' }).first().waitFor({ timeout: 12_000 });
+  const status = await page.getByLabel('全量筛选状态').innerText();
+  assert.match(status, /30天稳健待补齐 180/);
+  assert.match(status, /未满30天或历史缺失 1/);
+  assert.ok(requests.some(r => r.historyKeys?.length > 30 && r.stability && !r.metrics));
+  assert.ok(requests.some(r => r.metrics && !r.historyHours.length));
+  assert.ok(!requests.some(r => r.metrics && r.historyHours.length));
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  }
+});
 
 test('全新浏览器默认进入资金费套利与30天稳健严格门槛，支持调参放宽、跳30天图、30天短名单及双视口无溢出', async t => {
   const { page } = await openStabilityWorkspace(t);

@@ -335,10 +335,14 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
     return map;
   }, [quotes]);
   const scannerPartition = useMemo(() => {
+    // Ordinary ranking rows already carry the current catalog legs. Only synthetic
+    // pairs and frozen inspections need to be resolved against the live directory.
+    if (!paused && !varModeActive) return { backendPairs: null, unsupportedExtKeys: new Set<string>() };
     const rawPairs = scannerCandidates.map(row => ({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}` }));
     return partitionMetricPairsForBackend(scannerCandidates, rawPairs, data, { now, includeVarHelpers: scannerRequirements.metrics });
-  }, [scannerCandidates, data, now, scannerRequirements.metrics]);
+  }, [scannerCandidates, data, now, scannerRequirements.metrics, paused, varModeActive]);
   const scannerPairs = useMemo(() => {
+    if (!scannerPartition.backendPairs) return selectScannerPairs(scannerCandidates);
     const hydrated: PerpetualSpread[] = [];
     for (const pair of scannerPartition.backendPairs) {
       const longQuote = quoteByKey.get(pair.longKey);
@@ -348,7 +352,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, cross
       }
     }
     return selectScannerPairs(hydrated);
-  }, [selectScannerPairs, scannerPartition.backendPairs, quoteByKey]);
+  }, [selectScannerPairs, scannerPartition.backendPairs, scannerCandidates, quoteByKey]);
   const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && truthReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId);
   const effectiveScannerMetrics = useMemo(
     () => varModeActive || activeVarMetaByKey.size

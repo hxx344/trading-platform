@@ -11,6 +11,7 @@ export interface PerpetualScannerDataServiceOptions {
   getMarket: (exchange: string, symbol: string) => PerpetualMarket | undefined | null;
   marketMetrics: Pick<PerpetualMarketMetricsService, 'read'>;
   fundingHistory: Pick<PerpetualFundingHistoryService, 'read'>;
+  fullArchive?: boolean;
   clock?: () => number;
 }
 export interface PerpetualScannerDataService {

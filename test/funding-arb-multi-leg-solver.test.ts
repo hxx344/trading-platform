@@ -966,3 +966,123 @@ test('L208 时效守卫：资金费过期单腿自动撤下，仅盘口过期单
   assert.ok(okxRow.wear.missingCostNote?.includes('OKX'));
 });
 
+test('P1-1 稳定度同源与失败路径回归：settled 收益口径下不跨源混算夏普、短样本不伪造 medium 评级、双向 ±0.005 反转均准确检出', () => {
+  const rng = createRng(20261227);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 27, 0, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 10_000;
+
+  // (a) 充足采样（80 个 15m 桶）+ 已结算 lookupSettled 就绪，且 settled 均值 (+0.36) 与 sampled 均值 (~+0.18) 明显不同：
+  //     yield 须采用 settled (+0.36)，而 stability.{source,meanNetAnn,stdNetAnn,sharpeRatio} 须 100% 同源来自 sampled！
+  const fullSteps = 80;
+  let pBtc = 96_000;
+  let pEth = 3_450;
+  const btcBinFull: SyntheticSeriesPoint[] = [];
+  const btcOkxFull: SyntheticSeriesPoint[] = [];
+  const ethBinFull: SyntheticSeriesPoint[] = [];
+  const ethOkxFull: SyntheticSeriesPoint[] = [];
+
+  for (let i = 0; i < fullSteps; i++) {
+    const t = refBucket - (fullSteps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) {
+      const m = nextGaussian(rng) * 0.0045;
+      pBtc *= Math.exp(m + nextGaussian(rng) * 0.001);
+      pEth *= Math.exp(1.05 * m + nextGaussian(rng) * 0.001);
+    }
+    const wave = Math.sin(i * 0.35) * 0.04; // 产生非零 stdNetAnn
+    btcBinFull.push({ bucketAt: t, annRate: 0.02, mid: pBtc });
+    btcOkxFull.push({ bucketAt: t, annRate: 0.20 + wave, mid: pBtc });
+    ethBinFull.push({ bucketAt: t, annRate: 0.20 + wave, mid: pEth });
+    ethOkxFull.push({ bucketAt: t, annRate: 0.02, mid: pEth });
+  }
+
+  const fullSeries = new Map<string, MultiLegSampleSeries>([
+    ['crypto:BTC\0binance', makeCompactSeries(btcBinFull)],
+    ['crypto:BTC\0okx', makeCompactSeries(btcOkxFull)],
+    ['crypto:ETH\0binance', makeCompactSeries(ethBinFull)],
+    ['crypto:ETH\0okx', makeCompactSeries(ethOkxFull)],
+  ]);
+
+  const settled36: PairSettledLookup = () => ({ ann: 0.36, asOf: refBucket });
+
+  const normalSnap = makeSnapshot([
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'binance', annualized: 0.02, now: evalNow, midPrice: pBtc }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'okx', annualized: 0.22, now: evalNow, midPrice: pBtc }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'binance', annualized: 0.22, now: evalNow, midPrice: pEth }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'okx', annualized: 0.02, now: evalNow, midPrice: pEth }),
+  ], evalNow);
+
+  const viewHomogeneous = solveMultiLegFundingArb(normalSnap, { legCount: 4, window: '3d', paybackBasis: 'hist' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => fullSeries.get(`${ak}\0${v}`) ?? null,
+    lookupSettled: settled36,
+  });
+  assert.equal(viewHomogeneous.rows.length, 1);
+  const rowA = viewHomogeneous.rows[0]!;
+  assert.equal(rowA.yield.basisUsed, 'settled');
+  assert.ok(Math.abs((rowA.yield.grossHistoryAnn ?? 0) - 0.36) <= 1e-4);
+  assert.equal(rowA.stability.source, 'sampled');
+  assert.ok(rowA.stability.meanNetAnn !== null && Math.abs(rowA.stability.meanNetAnn - 0.18) <= 0.02);
+  assert.ok(rowA.stability.stdNetAnn !== null && rowA.stability.stdNetAnn > 0);
+  const expectedSharpe = round2(Math.max(-20, Math.min(20, rowA.stability.meanNetAnn! / rowA.stability.stdNetAnn!)));
+  assert.equal(rowA.stability.sharpeRatio, expectedSharpe);
+
+  // (b) 短样本（仅 20 个 15m 桶：满足协方差 >=16 收益步门槛，但低于 3d 资金费稳定度 minSamples=48）：
+  //     即便 settled 高达 +0.36，也严禁伪造 grade='medium' 或 sufficient=true！
+  const shortSteps = 21;
+  const shortSeries = new Map<string, MultiLegSampleSeries>([
+    ['crypto:BTC\0binance', makeCompactSeries(btcBinFull.slice(-shortSteps))],
+    ['crypto:BTC\0okx', makeCompactSeries(btcOkxFull.slice(-shortSteps))],
+    ['crypto:ETH\0binance', makeCompactSeries(ethBinFull.slice(-shortSteps))],
+    ['crypto:ETH\0okx', makeCompactSeries(ethOkxFull.slice(-shortSteps))],
+  ]);
+
+  const viewShort = solveMultiLegFundingArb(normalSnap, { legCount: 4, window: '3d', paybackBasis: 'hist' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => shortSeries.get(`${ak}\0${v}`) ?? null,
+    lookupSettled: settled36,
+  });
+  assert.equal(viewShort.rows.length, 1);
+  const rowB = viewShort.rows[0]!;
+  assert.equal(rowB.yield.basisUsed, 'settled');
+  assert.equal(rowB.stability.source, 'sampled');
+  assert.equal(rowB.stability.sufficient, false);
+  assert.equal(rowB.stability.grade, 'insufficient');
+
+  // (c) 反向方向反转：settled 历史为正 (+0.25 > +0.005)，而当前实时毛费差跌至负值 (-0.015 <= -0.005，仍 > -0.02 观察线)，
+  //     即便本地采样处于短样本（sampledStab.meanDiff 近 0 为 flat），也必须通过 settled 双向死区准确标出 directionFlipped = true！
+  const flatRateShortSeries = new Map<string, MultiLegSampleSeries>([
+    ['crypto:BTC\0binance', makeCompactSeries(btcBinFull.slice(-shortSteps).map(p => ({ ...p, annRate: 0.01 })))],
+    ['crypto:BTC\0okx', makeCompactSeries(btcOkxFull.slice(-shortSteps).map(p => ({ ...p, annRate: 0.01 })))],
+    ['crypto:ETH\0binance', makeCompactSeries(ethBinFull.slice(-shortSteps).map(p => ({ ...p, annRate: 0.01 })))],
+    ['crypto:ETH\0okx', makeCompactSeries(ethOkxFull.slice(-shortSteps).map(p => ({ ...p, annRate: 0.01 })))],
+  ]);
+  const flippedLiveSnap = makeSnapshot([
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'binance', annualized: 0.035, now: evalNow, midPrice: pBtc }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'okx', annualized: 0.020, now: evalNow, midPrice: pBtc }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'binance', annualized: 0.020, now: evalNow, midPrice: pEth }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'okx', annualized: 0.035, now: evalNow, midPrice: pEth }),
+  ], evalNow);
+  // 注意：为确保 solver 选择与 settled (+0.25) 相同的方向 (BTC: binance->okx, ETH: okx->binance)，仅给该有向对返回 +0.25，反向对返回 -0.25
+  const directionalSettled: PairSettledLookup = (longLeg, shortLeg) => {
+    if (longLeg.symbol === 'BTC' && longLeg.venue === 'binance' && shortLeg.venue === 'okx') {
+      return { ann: 0.25, asOf: refBucket };
+    }
+    if (longLeg.symbol === 'ETH' && longLeg.venue === 'okx' && shortLeg.venue === 'binance') {
+      return { ann: 0.25, asOf: refBucket };
+    }
+    return { ann: -0.25, asOf: refBucket };
+  };
+
+  const viewFlipped = solveMultiLegFundingArb(flippedLiveSnap, { legCount: 4, window: '3d', paybackBasis: 'hist' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => flatRateShortSeries.get(`${ak}\0${v}`) ?? null,
+    lookupSettled: directionalSettled,
+  });
+  assert.equal(viewFlipped.rows.length, 1);
+  const rowC = viewFlipped.rows[0]!;
+  assert.ok(rowC.yield.grossCurrentAnn <= -0.005, `实时毛费差应 <= -0.005，实际 ${rowC.yield.grossCurrentAnn}`);
+  assert.equal(rowC.stability.directionFlipped, true);
+  assert.ok(rowC.notes.some(n => n.includes('反转')));
+});
+
+

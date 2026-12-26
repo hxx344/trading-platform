@@ -6,6 +6,7 @@
 //    压降各所 1d 组合波动 σ_e < σ_{e,raw} 并最大化风险调整保证金净年化 ROE；
 // 3) 严格执行 L208 时效、L230 同源历史结算对齐、[0.5, 2.0] 中价防护、crypto/equity 命名空间隔离与磨损缺项显式降级。
 import {
+  FUNDING_ARB_FLIP_DEADBAND_ABS,
   FUNDING_ARB_STEP_MS,
   FUNDING_ARB_WINDOW_RULES,
   attachCurrentDirectionFlip,
@@ -1037,28 +1038,25 @@ function evaluatePortfolioHistoryAndStability(
     settledWeightedMean = round6(acc);
   }
 
-  const stabSource: FundingArbStabilitySource | null = allSettledAligned
-    ? 'settled'
-    : sampledStab
-      ? 'sampled'
-      : null;
-
-  const meanNetAnn = allSettledAligned
-    ? settledWeightedMean
-    : (sampledStab ? sampledStab.meanDiff : null);
+  // PairSettledLookup 仅提供窗口累计年化标量而不含跨 K 对逐期结算序列；
+  // 故 yield 历史均值优先使用 commonAsOf 对齐的 settled，而时间序列稳定度指标（source/grade/sufficient/均值/标准差/夏普/翻号）
+  // 严格同源取自 2K 腿共同 15m 采样序列 sampledStab，绝不跨源混算或对短样本伪造 medium 评级（L230 / P1-1）。
+  const stabSource: FundingArbStabilitySource | null = sampledStab ? 'sampled' : null;
+  const meanNetAnn = sampledStab ? sampledStab.meanDiff : null;
   const stdNetAnn = sampledStab?.stdDiff ?? null;
   const sharpeRatio = meanNetAnn !== null && stdNetAnn !== null && stdNetAnn > 1e-6
     ? round2(Math.max(-20, Math.min(20, meanNetAnn / stdNetAnn)))
     : null;
 
-  let grade: FundingArbStabilityGrade = sampledStab?.grade ?? 'insufficient';
-  let sufficient = Boolean(sampledStab?.sufficient);
+  const grade: FundingArbStabilityGrade = sampledStab?.grade ?? 'insufficient';
+  const sufficient = Boolean(sampledStab?.sufficient);
   let directionFlipped = Boolean(sampledStab?.directionFlipped);
   if (allSettledAligned && settledWeightedMean !== null) {
-    if (settledWeightedMean <= 0 && currentWeightedNetAnn > 0.005) directionFlipped = true;
-    if (!sampledStab?.sufficient && settledWeightedMean >= 0.05 && !directionFlipped) {
-      sufficient = true;
-      grade = 'medium';
+    if (
+      (settledWeightedMean >= FUNDING_ARB_FLIP_DEADBAND_ABS && currentWeightedNetAnn <= -FUNDING_ARB_FLIP_DEADBAND_ABS)
+      || (settledWeightedMean <= -FUNDING_ARB_FLIP_DEADBAND_ABS && currentWeightedNetAnn >= FUNDING_ARB_FLIP_DEADBAND_ABS)
+    ) {
+      directionFlipped = true;
     }
   }
 
@@ -1908,7 +1906,7 @@ function computeCompositeScore(
   const wearScore = clamp100(wearScoreRaw);
 
   const gradeBase = stability.grade === 'high'
-    ? (stability.source === 'settled' ? 45 : 42)
+    ? 45
     : stability.grade === 'medium'
       ? 31
       : stability.grade === 'low'

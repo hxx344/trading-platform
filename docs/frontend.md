@@ -1554,7 +1554,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **回补诊断（R3，回滚 v0.299.0）**　沿用机会榜的进度表与模块样式。点击全市场或场所的任务数量展开一个明细区，15 秒刷新，切换范围或停采取消旧请求。手机逐项排列，缺口和重试时间以 UTC 显示，汇总时间沿用本地时间。跨计价币复盘显示空减多的已结算费率差（%），没有汇率依据时不展示模拟净额。
 
-- **原生跨所 4/6/8 腿单所保证金对冲求解器（2026-12-26，R2，回滚 v0.389.0）**　工作台无同功能页面；挂载在 `#/funding-arb` 页内顶部 `section` 页签栏（「多腿求解」），不改动 `web/src/workspace-nav.ts` 全站 30 个顶层导航项与首屏包体积预算。组件 `web/src/funding-arb/FundingArbMultiLeg.tsx`、无 DOM 纯函数 `web/src/funding-arb/funding-arb-multi-leg-form.ts` 与 `.aster-desk .funding-arb-*` 作用域样式随本页按需懒加载，零内联 `style=`、零 `<style>`/`<script>`，宽表包裹 `.table-wrap` 内部横向滚动；使用 `useLiveResource` 仅在「多腿求解」页签激活时轮询 `GET /api/funding-arb/multi-leg`，切走即停，离线或失败保留上次快照并标明陈旧。提供 4/6/8 腿与双所/多所环路筛选、锚定标的 `anchorSymbol` 定向护盾求解、4 格 KPI、四维评分（资金利用率 / 收益 / 开平磨损 / 稳定性）排行榜及可展开的「单所保证金压力与配资建议表 + 逐标的跨所对拆解与 `#/native-spread/...` 跳转」。详见 [原生跨所 4/6/8 腿资金费率套利求解器](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03890)。
+- **原生跨所 4/6/8 腿单所保证金对冲求解器（2026-12-26，R2，回滚 v0.389.1）**　工作台无同功能页面；挂载在 `#/funding-arb` 页内顶部 `section` 页签栏（「多腿求解」），不改动 `web/src/workspace-nav.ts` 全站 30 个顶层导航项与首屏包体积预算。组件 `web/src/funding-arb/FundingArbMultiLeg.tsx`、无 DOM 纯函数 `web/src/funding-arb/funding-arb-multi-leg-form.ts` 与 `.aster-desk .funding-arb-*` 作用域样式随本页按需懒加载，零内联 `style=`、零 `<style>`/`<script>`，宽表包裹 `.table-wrap` 内部横向滚动；使用 `useLiveResource` 仅在「多腿求解」页签激活时轮询 `GET /api/funding-arb/multi-leg`，切走即停，离线或失败保留上次快照并标明陈旧。提供 4/6/8 腿与双所/多所环路筛选、锚定标的 `anchorSymbol` 定向护盾求解、4 格 KPI、四维评分（资金利用率 / 收益 / 开平磨损 / 稳定性）排行榜及可展开的「单所保证金压力与配资建议表 + 逐标的跨所对拆解与 `#/native-spread/...` 跳转」。详见 [原生跨所 4/6/8 腿资金费率套利求解器](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03891)。
 
 ## CrossEx KORU / EWY 名义组合（2026-12-21，R3，回滚 v0.343.0）
 

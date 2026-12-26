@@ -983,7 +983,8 @@ test('多主机首采在下一秒前补入空位，同主机仍只发一次，�
   assert.equal(calls.length, 3);
   f.advance(200); t.mock.timers.tick(200); await turn();
   assert.equal(new Set(calls).size, 5);
-  assert.equal(f.progress(all[4])?.remaining, 16 * DAY);
+  // The first physical record follows the requested left edge by 8h - 400ms.
+  assert.equal(f.progress(all[4])?.remaining, 16 * DAY + 8 * HOUR - 400);
   await f.tick(500);
   assert.equal(calls.length, 5);
   await f.tick(500);
@@ -1008,4 +1009,27 @@ test('上市后首两笔少于一天也不能跳过，重启从首笔实际记�
   await f.tick();
   assert.deepEqual(calls[1], { from: listedAt, to: listedAt + 16 * HOUR });
   assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', covered30d: true, records: 92 });
+});
+
+test('首笔前周期由 4h 变为 8h，归档必须再次探查上市日至真实首笔间的短窗', async t => {
+  const anchor = NOW - 30 * DAY, listedAt = anchor - HOUR;
+  const m = { ...market('bybit'), listedAt, nextFundingAt: NOW + 4 * HOUR };
+  const calls: FundingHistoryRange[] = [];
+  const reader: PerpetualFundingReader = async (_m, range) => {
+    calls.push(range);
+    const data = [];
+    if (calls.length > 1 && range.from <= anchor && range.to >= anchor) data.push({ time: anchor, rate: 0.0001 });
+    for (let time = anchor + 4 * HOUR; time <= range.to; time += 8 * HOUR) {
+      if (time >= range.from) data.push({ time, rate: 0.0001 });
+    }
+    return data;
+  };
+  reader.wideHistory = true;
+  const f = fixture(t, reader);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: null, remaining: 5 * HOUR, covered30d: false });
+  await f.tick();
+  assert.deepEqual(calls[1], { from: listedAt, to: anchor + 4 * HOUR });
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', covered30d: true, records: 91 });
 });

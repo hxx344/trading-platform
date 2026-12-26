@@ -1,5 +1,4 @@
 import type { FundingHistoryRange, SettledFundingRecord } from './exchange-funding-history.mjs';
-import { settlementSchedule } from './funding-schedule.ts';
 
 export const MAX_FUNDING_PAGES = 32;
 /** Same lower bound as confirmedListing, including the first pre-2020 perpetuals. */
@@ -28,15 +27,12 @@ export function fundingBackfillWindow(exchange: string, wide = false) {
   return 4 * DAY;
 }
 
-/** Only cover a leading partial interval if the first four actual settlements
- * agree on the cadence and the preceding settlement falls outside the request.
- * Today's terms can differ from that cadence after an interval change. */
+/** A wide response proves no coverage before its first actual settlement.
+ * The interval may have changed immediately before that settlement. Leave
+ * the prefix for the next read. Empty windows keep the usual 4-day probe. */
 export function checkedBackfillRange(range: FundingHistoryRange, rows: readonly SettledFundingRecord[]) {
-  const first = rows[0]?.time;
-  if (range.to - range.from <= 4 * DAY || first === range.from) return range;
-  const cadence = settlementSchedule(rows.slice(0, 4));
-  if (first !== undefined && cadence && first - cadence.interval < range.from) return range;
-  return { from: first ?? range.to - 4 * DAY, to: range.to };
+  if (range.to - range.from <= 4 * DAY) return range;
+  return { from: rows[0]?.time ?? range.to - 4 * DAY, to: range.to };
 }
 export interface BitgetCursor { page: number; before: number }
 /** One numbered page. Coverage assumes all preceding pages were accepted in order.

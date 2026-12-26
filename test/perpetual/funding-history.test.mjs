@@ -717,3 +717,20 @@ test('按需首采遗漏恰好一个结算周期时，按月初真实间隔续�
   assert.equal(after.records[0].time, listedAt);
   assert.equal(after.backfillComplete, true);
 });
+
+test('月初 4h 改 8h 且首包少左锚点，按需采集不得用后续间隔反推覆盖', async t => {
+  const anchor = NOW - 720 * HOUR, listedAt = anchor - HOUR;
+  const quotes = ['binance', 'bybit'].map(id => quote(id, 'BTCUSDT', { listedAt, fundingIntervalHours: 8, nextFundingAt: NOW + 4 * HOUR }));
+  const reader = Object.assign(async (_m, range) => within(range).filter(row =>
+    (row.time === anchor && range.to < NOW) || (row.time - anchor) % (8 * HOUR) === 4 * HOUR), { wideHistory: true });
+  const f = fixture(t, { quotes, service: { reader } });
+  f.read(); await turn();
+  const { legs } = f.read();
+  assert.equal(legs['bybit:BTCUSDT'].coverage.from, anchor + 4 * HOUR);
+  assert.equal(legs['bybit:BTCUSDT'].backfillComplete, false);
+  assert.equal(fundingWindowTotal(legs['binance:BTCUSDT'], legs['bybit:BTCUSDT'], 720, NOW).status, 'pending');
+  f.advance(1000); await f.service.collect();
+  const after = f.read().legs;
+  assert.equal(after['bybit:BTCUSDT'].records[0].time, anchor);
+  assert.equal(fundingWindowTotal(after['binance:BTCUSDT'], after['bybit:BTCUSDT'], 720, NOW).status, 'ready');
+});

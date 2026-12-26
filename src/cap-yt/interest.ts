@@ -23,6 +23,8 @@ export class InterestUnavailable extends Error {
 
 export interface InterestScan {
   source?: 'pendle' | 'blocks';
+  /** Internal only, like amounts. Do not serialize wallet keys. */
+  byAddress?: ReadonlyMap<string, { source: 'pendle' | 'blocks'; through: number }>;
   through: number;
   head: number;
   finalizedBlock: number;
@@ -266,9 +268,10 @@ function createGroupScanner(cache?: InterestCache) {
 // Existing wallets resume from their own evidence. Importing a wallet must not force a new history
 // lookup for all other wallets. Cohorts naturally converge to the same finalized block.
 export function createInterestScanner(cache?: InterestCache) {
-  const scan = createGroupScanner(cache);
-  if (!cache) return scan;
-  return async (...args: Parameters<typeof scan>): Promise<InterestScan> => {
+  if (!cache) return createGroupScanner();
+  type Scan = ReturnType<typeof createGroupScanner>;
+  let scanners = new Map<string, Scan>();
+  return async (...args: Parameters<Scan>): Promise<InterestScan> => {
     const [rpc, addresses, height, at, hash, signal, maxBlocks, history] = args;
     if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
       throw new Error('底息钱包无效');
@@ -281,17 +284,27 @@ export function createInterestScanner(cache?: InterestCache) {
       group.push(address);
       groups.set(key, group);
     }
+    // Keep the adaptive log span across polls for each active group. Forget groups that have
+    // split, merged or left. A tight RPC limit must not restart the same six failed attempts.
+    const active = [...groups.values()].map(group => {
+      const key = createHash('sha256').update(group.sort().join(',')).digest('hex');
+      return { key, group, scan: scanners.get(key) ?? createGroupScanner(cache) };
+    });
+    scanners = new Map(active.map(({ key, scan }) => [key, scan]));
     const amounts = new Map<string, number>();
+    const byAddress = new Map<string, { source: 'blocks' | 'pendle'; through: number }>();
     let result: InterestScan | undefined;
-    for (const group of groups.values()) {
+    for (const { group, scan } of active) {
       signal.throwIfAborted();
       const part = await scan(rpc, group, height, at, hash, signal, maxBlocks, history);
+      for (const address of group) byAddress.set(address, { source: part.source ?? 'blocks', through: part.through });
       if (result && (result.finalizedBlock !== part.finalizedBlock || result.finalizedAt !== part.finalizedAt || result.finalizedHash !== part.finalizedHash)) {
         throw new Error('底息最终确认块已变化');
       }
       if (!result || part.through < result.through) result = part;
       if (part.amounts) for (const [address, amount] of part.amounts) amounts.set(address, amount);
     }
-    return { ...result!, amounts: amounts.size === addresses.length ? amounts : null };
+    const source = [...byAddress.values()].every(p => p.source === 'pendle') ? 'pendle' : 'blocks';
+    return { ...result!, source, byAddress, amounts: amounts.size === addresses.length ? amounts : null };
   };
 }

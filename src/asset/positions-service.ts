@@ -314,20 +314,27 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     // Restore only into a freshly authorized entry. Keep the real accounting timestamp and never
     // replace a more recent pending/conflicting read with a previously successful result.
     if (!last) {
-      const hit = restoreCapCash(history, other, positions, at, capEvidence.proof, scope);
-      if (hit && hit.at > generation.deniedAt) {
-        entry.capResult = { signature, at: hit.at, generation, value: { cash: hit, issue: null } };
+      try {
+        const hit = restoreCapCash(history, other, positions, at, capEvidence.proof, scope);
+        if (hit && hit.at > generation.deniedAt) {
+          entry.capResult = { signature, at: hit.at, generation, value: { cash: hit, issue: null } };
+          return;
+        }
+      } catch {
+        save(pendingCash('Binance 流水缓存暂不可核对，稍后重试'));
         return;
       }
     }
+    const onDenied = (error: PositionsPermissionError) => {
+      if (generation.permissionCurrent() && current(database, account, entry.revision)) generation.deny(error);
+    };
     entry.capJob = abort;
-    entry.capPromise = readCapCash(ctx, scope, positions, at, history, bnbPrices(signal), { proof: capEvidence.proof, other }).then(cash => {
+    entry.capPromise = readCapCash(ctx, scope, positions, at, history, bnbPrices(signal), { proof: capEvidence.proof, other, onDenied }).then(cash => {
       history.check();
       save({ cash, issue: null });
     }).catch(error => {
-      if (error instanceof PositionsPermissionError) {
-        if (generation.permissionCurrent() && current(database, account, entry.revision)) generation.deny(error);
-      } else save(pendingCash(error instanceof CashPending ? error.message : 'Binance 成交或资金费账单暂不可用，稍后重试'));
+      if (error instanceof PositionsPermissionError) onDenied(error);
+      else save(pendingCash(error instanceof CashPending ? error.message : 'Binance 成交或资金费账单暂不可用，稍后重试'));
     }).finally(() => { entry.capJob = undefined; entry.capPromise = undefined; }).catch(() => { entry.capResult = undefined; });
   }
 

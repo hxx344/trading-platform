@@ -377,3 +377,89 @@ test('增量跨过稳定边界不重复收费，新仓变动重算，尾部成�
   assert.equal(restoreCapCash(reloaded('um'), reloaded('pm-um'), [{ ...held('10'), entryPrice: '0.1' }],
     initial + 125_000, new CapCashEvidence(), 'um'), null);
 });
+
+function closedRound(time: number, id: number) {
+  return ['SELL', 'BUY'].map((side, i) => ({
+    symbol: 'CAPUSDT', positionSide: 'SHORT', side, time: time + i, id: id + i,
+    qty: '10', price: '0.1', realizedPnl: i ? '8' : '0', commission: '1', commissionAsset: 'USDT',
+  }));
+}
+
+function ledgerFixture() {
+  const db = openAssetDb(':memory:');
+  const access = () => historyGeneration(() => db, 'binance', 'fixture');
+  const account = (scope: string) => accountHistory(() => db, 'binance', 'fixture', scope, () => true, access());
+  const starts: number[] = [];
+  const read = (at: number, rows: ReturnType<typeof closedRound>, scope = 'um') => readCapCash({
+    now: () => at, get: async (path, params) => {
+      starts.push(Number(params.startTime));
+      return path.endsWith('/income') ? [] : rows.filter(row => row.time >= Number(params.startTime) && row.time <= Number(params.endTime ?? at));
+    },
+  }, scope, [], at, account(scope), noBnb, { proof: new CapCashEvidence(), other: account(scope === 'um' ? 'pm-um' : 'um') });
+  const restore = (at: number) => restoreCapCash(account('um'), account('pm-um'), [], at, new CapCashEvidence(), 'um');
+  return { db, access, starts, account, read, restore };
+}
+
+test('只有最近十分钟内的平仓也需保留证据，重启后空页不得冲销，包含活动刚开始时', async t => {
+  for (const initial of [start + 100_000, start + 3_600_000]) {
+    const f = ledgerFixture(); t.after(() => f.db.close());
+    await f.access().verify(async () => {});
+    const rows = closedRound(initial - 90_000, 1);
+    const cash = await f.read(initial, rows);
+    assert.equal(cash.netUsd, 6);
+    assert.deepEqual(f.restore(initial + 5000), cash);
+    await assert.rejects(f.read(initial + 90_000, []), /记录缺失/);
+    assert.equal((await f.read(initial + 120_000, rows)).netUsd, 6);
+  }
+});
+
+test('重启换保证金模式时，两边已核实的近期记录必须都在当期返回，不跨模式拼金额', async t => {
+  const f = ledgerFixture(); t.after(() => f.db.close());
+  await f.access().verify(async () => {});
+  const clock = start + 3_600_000;
+  const stable = closedRound(start, 1), both = stable.concat(closedRound(clock - 90_000, 3));
+  assert.equal((await f.read(clock, both)).netUsd, 12);
+  await assert.rejects(f.read(clock + 90_000, stable, 'pm-um'), /记录缺失/);
+  assert.equal((await f.read(clock + 120_000, both, 'pm-um')).netUsd, 12);
+  const more = both.concat(closedRound(clock + 125_000, 5));
+  assert.equal((await f.read(clock + 135_000, more, 'um')).netUsd, 18);
+  assert.equal((await f.read(clock + 145_000, more.concat(closedRound(clock + 139_000, 7)), 'pm-um')).netUsd, 24);
+  assert.equal(f.restore(clock + 150_000), null, '旧模式的缓存缺另一模式已核实的最近一轮');
+});
+
+test('并发第一路先拒权，另一路即使满页也不能翻页，拒权先于两路收束', async t => {
+  const f = ledgerFixture(); t.after(() => f.db.close());
+  const access = f.access();
+  await access.verify(async () => {});
+  let queries = 0, currentBeforeEnd: boolean | undefined;
+  const refusal = new PositionsPermissionError(POSITIONS_FAILED);
+  const read = readCapCash({ now: () => at, get: async path => {
+    if (path.endsWith('/userTrades')) throw refusal;
+    if (++queries > 1) return [];
+    await new Promise(resolve => setImmediate(resolve));
+    currentBeforeEnd = access.current();
+    return Array.from({ length: 1000 }, (_, i) => ({ time: start + i, symbol: 'CAPUSDT', income: '1',
+      asset: 'USDT', tranId: i + 1, incomeType: 'FUNDING_FEE' }));
+  } }, 'um', [], at, f.account('um'), noBnb, { proof: new CapCashEvidence(), other: f.account('pm-um'), onDenied: access.deny });
+  await assert.rejects(read, e => e === refusal);
+  assert.equal(currentBeforeEnd, false);
+  assert.equal(queries, 1);
+});
+
+test('成交争议清理遇只读锁时禁用汇总，恢复写入后先清理再重核原始区间', async t => {
+  const f = ledgerFixture(); t.after(() => f.db.close());
+  await f.access().verify(async () => {});
+  const clock = start + 3_600_000, rows = closedRound(start, 1);
+  assert.equal((await f.read(clock, rows)).netUsd, 6);
+  f.db.prepare('PRAGMA query_only=ON').run();
+  invalidateHistory(f.db, 'binance', 'fixture', { scope: 'um', slot: 'um',
+    records: [{ symbol: 'CAPUSDT', time: new Date(start + 1).toISOString() }] });
+  assert.throws(() => f.restore(clock + 5000), /仓位读取失败/);
+  await assert.rejects(f.read(clock + 90_000, rows), /仓位读取失败/);
+  f.db.prepare('PRAGMA query_only=OFF').run();
+  f.starts.length = 0;
+  const corrected = closedRound(start, 1);
+  corrected[1]!.realizedPnl = '10';
+  assert.equal((await f.read(clock + 95_000, corrected)).netUsd, 8);
+  assert.equal(f.starts.includes(start), true);
+});

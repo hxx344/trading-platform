@@ -251,6 +251,13 @@ export class CapCashEvidence {
   private point: CashCheckpoint | null = null;
 
   checkpoint(history: AccountHistory, other: AccountHistory, scope: string, at: number) {
+    // Recent trades have no stable raw window yet. Both margin modes must account for every
+    // previously observed event, even if a round opened and closed entirely in the overlap.
+    const previous = loadCashCheckpoint(other, scope === 'um' ? 'pm-um' : 'um', at);
+    if (previous) {
+      for (const key of previous.keys) this.known.add(key);
+      for (const key of previous.recent) this.known.add(key);
+    }
     const point = this.point?.scope === scope ? this.point : loadCashCheckpoint(history, scope, at);
     if (!point || point.cash.at > at) return null;
     if (cashStamp(history, other, scope, point.through) !== point.stamp) {
@@ -309,12 +316,23 @@ export function restoreCapCash(history: AccountHistory, other: AccountHistory, p
 
 export async function readCapCash(ctx: HistoryContext, scope: string, positions: Position[], at: number,
   history: AccountHistory | undefined, bnbPrice: BnbPrice,
-  evidence?: { proof: CapCashEvidence; other: AccountHistory }) {
+  evidence?: { proof: CapCashEvidence; other: AccountHistory; onDenied?: (error: PositionsPermissionError) => void }) {
   if (!['um', 'pm-um'].includes(scope) || at < CAP_YT_CAMPAIGN.startMs) throw new CashPending('等待本期 Binance 合约流水');
   // Beyond the guaranteed lookback only already-covered local segments are authoritative, even if an API returns [].
-  const bounded: HistoryContext = { now: ctx.now, get(path, params) {
+  let refused: PositionsPermissionError | undefined;
+  const bounded: HistoryContext = { now: ctx.now, async get(path, params) {
+    if (refused) throw refused;
     if (Number(params.startTime) < ctx.now() - CYCLE_LOOKBACK_MS) throw new CashPending('本期早期 Binance 流水存在缺口，已超出安全回溯期');
-    return ctx.get(path, params);
+    try { return await ctx.get(path, params); }
+    catch (error) {
+      // Revoke before the sibling request settles. Its abort and any further pagination are
+      // independent of how quickly the transport reports a cancellation.
+      if (error instanceof PositionsPermissionError && !refused) {
+        refused = error;
+        evidence?.onDenied?.(error);
+      }
+      throw error;
+    }
   } };
   const point = history && evidence ? evidence.proof.checkpoint(history, evidence.other, scope, at) : null;
   const start = point ? point.through + 1 : CAP_YT_CAMPAIGN.startMs;
@@ -360,7 +378,7 @@ export async function readCapCash(ctx: HistoryContext, scope: string, positions:
     const remember = evidence?.proof.check(all, scope, evidence.other, at, point);
     if (history) progress.commit(history, scope, all, start);
     remember?.();
-    if (history && evidence && ids.size) {
+    if (history && evidence && (ids.size || tail.length)) {
       const stamp = cashStamp(history, evidence.other, scope, through);
       if (stamp) {
         const next: CashCheckpoint = { scope, through, cash, state, stamp, signature: capSignature(positions),

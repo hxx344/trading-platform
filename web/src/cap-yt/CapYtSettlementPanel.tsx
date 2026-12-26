@@ -16,7 +16,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
   const hasPrevious = waiting.length > 0 && waiting.every(w => w.lastClaimedYieldUsd != null && w.lastInterestAt != null);
   const previous = hasPrevious ? wallets.reduce((sum, w) => sum + (w.claimedYieldUsd ?? w.lastClaimedYieldUsd ?? 0), 0) : null;
   const previousAt = hasPrevious ? Math.min(...waiting.map(w => w.lastInterestAt!)) : null;
-  const verified = wallets.some(w => w.interestSource === 'pendle');
+  const verified = wallets.length > 0 && wallets.every(w => w.interestSource === 'pendle');
   const hasMatch = (data.saleBasis?.matchedValue ?? s?.matchedCap ?? 0) > 0;
   const notes: string[] = [];
   if (s) {

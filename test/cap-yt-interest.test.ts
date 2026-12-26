@@ -610,3 +610,34 @@ test('底息中断仅记已核进度，未追平保留上次完整金额，分�
     assert.equal(corrupt.load(a), null);
   } finally { store.close(); }
 });
+
+test('已有钱包与新增钱包分开追平，节点限幅跨轮保留，换序不改变各自的来源', async t => {
+  const store = createCapYtStore(); t.after(() => store.close());
+  const cache = createInterestCache(store);
+  const { rpc } = mockChain();
+  const head = 15_000;
+  cache.advance(a, { number: head, hash: word(head), at: blockAt(head), amount: String(146n * sy / 10n), indexed: true }, true);
+  const scan = createInterestScanner(cache);
+  const read = (addresses: string[]) => scan(async (method, params) => {
+    if (method === 'eth_getLogs') {
+      const range = params[0] as { fromBlock: string; toBlock: string };
+      if (Number(range.toBlock) - Number(range.fromBlock) >= 100) throw new Error('range limit exceeded');
+    }
+    return rpc(method, params);
+  }, addresses, head, blockAt(head), word(head), new AbortController().signal);
+  const first = await read([a, b]);
+  assert.equal(first.through, 999);
+  assert.equal(first.amounts, null);
+  const second = await read([b, a]);
+  assert.ok(second.through > first.through);
+  assert.deepEqual(second.byAddress?.get(a), { source: 'pendle', through: head });
+  assert.deepEqual(second.byAddress?.get(b), { source: 'blocks', through: second.through });
+  let done = second;
+  for (let round = 0; !done.amounts && round < 60; round++) done = await read([a, b]);
+  assert.equal(done.amounts?.get(a), 14.6);
+  assert.equal(done.amounts?.get(b), 2.2);
+  const reversed = await read([b, a]);
+  assert.equal(reversed.source, done.source);
+  assert.deepEqual(reversed.byAddress, done.byAddress);
+  assert.deepEqual(reversed.byAddress?.get(b), { source: 'blocks', through: head });
+});

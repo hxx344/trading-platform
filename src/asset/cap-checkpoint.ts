@@ -19,13 +19,13 @@ export type CashCheckpoint = {
 };
 
 export function cashBoundary(at: number) {
-  return at - HISTORY_OVERLAP - 1;
+  return Math.max(START - 1, at - HISTORY_OVERLAP - 1);
 }
 
 // Reuse the replay only while both ledgers still contain the same underlying data. Compare raw
 // segments without parsing / replaying each historical fill. Gaps are never certified by a summary.
 export function cashStamp(history: AccountHistory, other: AccountHistory, scope: string, through: number) {
-  if (through < START) return null;
+  if (through < START - 1) return null;
   const hash = createHash('sha256');
   for (const ledger of [history, other]) {
     const classic = ledger === history ? scope === 'um' : scope !== 'um';
@@ -58,8 +58,8 @@ export function loadCashCheckpoint(history: AccountHistory, scope: string, at: n
     if (typeof payload !== 'string' || createHash('sha256').update(payload).digest('hex') !== digest) return null;
     const point = JSON.parse(payload) as CashCheckpoint;
     const { state, cash, ids, keys, recent, through } = point;
-    if (point.scope !== scope || cash.from !== START || !Number.isSafeInteger(cash.at) || cash.at > at
-      || through !== cashBoundary(cash.at) || through < START || typeof point.signature !== 'string'
+    if (point.scope !== scope || cash.from !== START || !Number.isSafeInteger(cash.at) || cash.at < START || cash.at > at
+      || through !== cashBoundary(cash.at) || through < START - 1 || typeof point.signature !== 'string'
       || ![cash.feesUsd, cash.fundingUsd, cash.realizedUsd, cash.netUsd].every(Number.isFinite)
       || Math.abs(cash.netUsd - (cash.feesUsd + cash.fundingUsd + cash.realizedUsd)) > 1e-6
       || ![cash.trades, cash.fundingEvents, state.trades, state.fundingEvents].every(n => Number.isSafeInteger(n) && n >= 0)

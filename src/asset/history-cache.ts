@@ -94,6 +94,27 @@ export function historyGeneration(database: DatabaseSource, account: string, rev
 export type HistoryGeneration = ReturnType<typeof historyGeneration>;
 
 type Dispute = { scope: string; slot: string; records: readonly { symbol: string; time: string }[] };
+// A write lock can leave old rows on disk after the readers have been invalidated. Keep just
+// the affected CAP timestamps for this database/revision, and retry before another CAP read.
+type CapDispute = { scope: string; slot: string; at: number };
+const pendingCap = new WeakMap<Database, Map<string, Map<string, CapDispute>>>();
+function retryCapCleanup(file: Database, revision: string) {
+  const pending = pendingCap.get(file)?.get(revision);
+  if (!pending?.size) return;
+  try {
+    file.transaction(() => {
+      file.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND instrument=? AND source=?')
+        .bind('binance', revision, 'CAPUSDT', CAP_CASH_SOURCE).run();
+      for (const { scope, slot, at } of pending.values()) {
+        file.prepare('DELETE FROM fill_cache WHERE account=? AND revision=? AND scope=?').bind('binance', revision, slot).run();
+        file.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND scope=? AND instrument=? AND start<=? AND end>=?')
+          .bind('binance', revision, scope, 'CAPUSDT', at, at).run();
+      }
+    });
+    pendingCap.get(file)!.delete(revision);
+  } catch { throw new Error(POSITIONS_FAILED); }
+}
+
 /** Cancel readers started before a permission denial or an immutable fill conflict. For a conflict only the
  * display slot and the raw segments containing the disputed timestamps need to be read again. */
 export function invalidateHistory(database: Database | null, account: string, revision: string, dispute?: Dispute, at = Date.now()) {
@@ -129,8 +150,19 @@ export function invalidateHistory(database: Database | null, account: string, re
           .bind(account, revision, dispute.scope, record.symbol, at, at).run();
       }
     });
+    if (account === 'binance' && !dispute) pendingCap.get(database)?.delete(revision);
   }
   catch {
+    if (account === 'binance' && dispute) {
+      const { scope, slot } = dispute;
+      for (const record of dispute.records) if (record.symbol === 'CAPUSDT') {
+        const byRevision = pendingCap.get(database) ?? new Map<string, Map<string, CapDispute>>();
+        const pending = byRevision.get(revision) ?? new Map<string, CapDispute>();
+        pending.set(scope + '/' + record.time, { scope, slot, at: Date.parse(record.time) });
+        byRevision.set(revision, pending);
+        pendingCap.set(database, byRevision);
+      }
+    }
     // 只读、锁冲突等导致整笔清理回滚时，不能让进程重启恢复共享账户的旧空仓证据。
     if (!dispute && account === 'binance') database.invalidateStrc?.(at);
   }
@@ -143,6 +175,7 @@ export function accountHistory(database: DatabaseSource, account: string, revisi
   function load(stream: Stream, start: number, end: number): Segment[] {
     if (end < start) return [];
     check();
+    if (account === 'binance' && stream.instrument === 'CAPUSDT') retryCapCleanup(file!, revision);
     try {
       return file!.prepare(`SELECT start,end,data FROM asset_history_windows WHERE ${KEY} AND start>=? AND start<=? AND end>=? ORDER BY start`)
         .bind(account, revision, scope, stream.instrument, stream.source, Math.floor(start / DAY) * DAY, end, start).rows<Segment>();

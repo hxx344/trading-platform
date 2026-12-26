@@ -855,16 +855,18 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           && interest.through === interest.finalizedBlock && interest.finalizedBlock <= currentBlock
           && blockAt != null && interest.finalizedAt <= blockAt
           ? interest.amounts?.get(address) ?? null : null;
-        const last = address && interestAddresses.includes(address) ? interestCache.load(address)?.complete : null;
+        const tracked = address && interestAddresses.includes(address);
+        const last = tracked ? interestCache.load(address)?.complete : null;
+        const progress = tracked ? interest?.byAddress?.get(address) : null;
         return {
           ...wallet, autoClaimedYieldUsd,
           lastClaimedYieldUsd: last && last.at <= finishedAt ? Number(BigInt(last.amount)) / 1e18 : autoClaimedYieldUsd,
           lastInterestAt: last && last.at <= finishedAt ? last.at : autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
           interestIssue,
-          interestSource: address && interestAddresses.includes(address) ? interest?.source ?? null : null,
+          interestSource: tracked ? progress?.source ?? interest?.source ?? null : null,
           interestFinalizedAt: autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
-          interestPendingBlocks: interest && address && interestAddresses.includes(address)
-            ? Math.max(0, interest.finalizedBlock - interest.through) : null,
+          interestPendingBlocks: interest && tracked
+            ? Math.max(0, interest.finalizedBlock - (progress?.through ?? interest.through)) : null,
         };
       }),
       autoHedges,

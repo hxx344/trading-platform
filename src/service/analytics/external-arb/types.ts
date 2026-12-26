@@ -37,6 +37,7 @@ export const ONCHAIN_PROTOCOLS = [
   'unlock_receipt',
   'merkl_reward',
   'ccip_bridge',
+  'bsc_swap',
   'transfer',
   'other_apx',
 ] as const;
@@ -125,6 +126,8 @@ export interface SyncCursorRecord {
   credentialRev?: string | null;
   /** 仅新校验流程逐片核实的 STRC 流可续用历史覆盖。 */
   strcVerified?: boolean;
+  /** First activity seen while scanning from genesis. Zero means no activity yet. */
+  walletFirstMs?: number;
 }
 
 export interface VenueFillRow {
@@ -177,7 +180,29 @@ export interface VenueAccountSnapshotRow {
   observedAt: number;
 }
 
+export interface MorphoEvent {
+  kind: 'borrow' | 'repay' | 'liquidate';
+  assets: string;
+  shares: string;
+  logIndex: number;
+}
+
+export interface BridgeProof {
+  messageId: string;
+  ethHash: string;
+  token: 'apxUSD' | 'apyUSD' | 'sUSDat';
+  raw: string;
+  toBsc: boolean;
+}
+
 export interface OnchainTxRow {
+  chain?: 'ethereum' | 'bsc';
+  txIndex?: number;
+  /** Only populated from checked logs for this wallet in the apyUSD / USDC market. */
+  debtEvents?: MorphoEvent[];
+  bridge?: BridgeProof;
+  lpLiquidityDelta?: string;
+  lpVerified?: boolean;
   walletHash: string;
   txHash: string;
   walletRef: string;
@@ -256,6 +281,7 @@ export interface OnchainProtocolBreakdown {
   gasEth: number;
   gasUsd: number | null;
   isolated: boolean;
+  partial?: boolean;
   note: string | null;
 }
 
@@ -455,12 +481,18 @@ export interface ExternalArbReport {
       netApxUsd: number;
       netApyUsd: number;
       netSusdat: number;
+      carriedCount?: number;
+      carriedUsd?: number;
     };
     morphoStatus: {
       borrowedUsdc: number;
       repaidUsdc: number;
       openDebtUsdc: number;
       closedInterestCostUsd: number | null;
+      pendingCount?: number;
+      closedCycles?: number;
+      openCycles?: number;
+      cycles?: Array<{ wallet: string; openedAt: number; closedAt: number | null; borrowed: number; repaid: number; interest: number | null }>;
     };
     unmatchedSellCount: number;
     excludedAutomatedTxCount: number;

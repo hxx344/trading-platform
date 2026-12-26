@@ -30,6 +30,22 @@ const SYNTH_WALLET_A = '0x1111111111111111111111111111111111111111';
 const SYNTH_WALLET_B = '0x2222222222222222222222222222222222222222';
 const SYNTH_AUTO_WALLET = '0x3333333333333333333333333333333333333333';
 
+// 测试专用。显式提供原始债务份额，旧净收付记录本身不能作为借还证据。
+function withDebtEvidence(store: ExternalArbStore, events: [string, 'borrow' | 'repay', number, number][], address = SYNTH_WALLET_A) {
+  const walletHash = addressHash(address);
+  const rows = store.queryOnchainTxsUpTo(NOW_MS).filter(r => r.walletHash === walletHash);
+  const cursor = {
+    walletHash, accountRef: 'fixture', strategy: 'apyx-onchain-arb' as const, venue: 'ethereum',
+    walletFirstMs: rows[0]!.tsMs, cursorBlock: 5000, cursorMs: NOW_MS, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS,
+    cooldownUntil: 0, status: 'ok' as const, truncated: false, recordCount: 0, errorSummary: null,
+  };
+  store.saveWalletPage({ ...cursor, streamKey: 'eth:wallet:' + walletHash }, 0, rows);
+  store.saveWalletPage({ ...cursor, streamKey: 'eth:debt:' + walletHash }, 0, events.map(([hash, kind, assets, shares]) => ({
+    ...rows.find(r => r.txHash === hash)!,
+    debtEvents: [{ kind, assets: String(assets * 1e6), shares: String(shares), logIndex: 1 }],
+  })));
+}
+
 const EMPTY_DEDUP: ExternalArbDedupKeys = {
   walletAddresses: new Set(),
   txHashes: new Set(),
@@ -331,6 +347,10 @@ test('以太坊主网同步与归因：单边 USDC UniV4 LP NFT 串联、加权�
     fetcher,
     spacingMs: 0,
   });
+  const cycle: Parameters<typeof withDebtEvidence>[1] = [
+    ['0xtx_morpho_borrow', 'borrow', 10000, 9999], ['0xtx_morpho_repay', 'repay', 10045, 9999],
+  ];
+  withDebtEvidence(store, cycle);
 
   const built = buildExternalArbReport({
     store,
@@ -412,6 +432,7 @@ test('以太坊主网同步与归因：单边 USDC UniV4 LP NFT 串联、加权�
     automatedSource: null,
     txStatus: 1,
   }]);
+  withDebtEvidence(store, [...cycle, ['0xtx_morpho_open', 'borrow', 5000, 3800]]);
   const openDebtReport = buildExternalArbReport({
     store,
     storeError: null,
@@ -425,7 +446,7 @@ test('以太坊主网同步与归因：单边 USDC UniV4 LP NFT 串联、加权�
   });
   assert.equal(openDebtReport.report.apyxOnchainArb.morphoStatus.closedInterestCostUsd, 45);
   assert.equal(openDebtReport.report.apyxOnchainArb.morphoStatus.openDebtUsdc, 5000);
-  assert.match(openDebtReport.report.warnings.join(''), /估算.*\$5000\.00 本金未匹配还款.*未核验实时负债/);
+  assert.match(openDebtReport.report.warnings.join(''), /尚未结清.*\$5000\.00.*未核验实时负债/);
   assert.deepEqual(openDebtReport.report.warningsByStrategy['ant-arb'], []);
 
   // 仅有未结清借款周期（无任何已平清轮次）时：closedInterestCostUsd 必须严格为 null
@@ -476,6 +497,9 @@ test('以太坊主网同步与归因：单边 USDC UniV4 LP NFT 串联、加权�
       txStatus: 1,
     },
   ]);
+  withDebtEvidence(openOnlyStore, [
+    [openOnlyStore.queryOnchainTxsUpTo(NOW_MS)[0]!.txHash, 'borrow', 5000, 3800], ['0xtx_partial_repay', 'repay', 2000, 1500],
+  ], SYNTH_WALLET_B);
   const openOnlyRep = buildExternalArbReport({
     store: openOnlyStore,
     storeError: null,
@@ -1206,9 +1230,16 @@ test('Morpho 直接提取 8 万存款和存入稳定币均不进借还周期，�
       return jsonResp({ status: '1', result });
     },
   });
+  const before = read().apyxOnchainArb;
+  assert.equal(before.morphoStatus.closedInterestCostUsd, null);
+  assert.equal(before.morphoStatus.pendingCount, 2);
+  assert.equal(before.summary.netPnlUsd, null);
+  withDebtEvidence(store, [['0xnew0', 'borrow', 5000, 4289], ['0xnew3', 'repay', 5015, 4289]]);
   const report = read();
-  assert.deepEqual(report.apyxOnchainArb.morphoStatus,
-    { borrowedUsdc: 5000, repaidUsdc: 5015, openDebtUsdc: 0, closedInterestCostUsd: 15 });
+  const { cycles, ...totals } = report.apyxOnchainArb.morphoStatus;
+  assert.equal(cycles?.[0]?.interest, 15);
+  assert.deepEqual(totals,
+    { borrowedUsdc: 5000, repaidUsdc: 5015, openDebtUsdc: 0, closedInterestCostUsd: 15, openCycles: 0, closedCycles: 1, pendingCount: 0 });
   assert.equal(report.apyxOnchainArb.summary.netPnlUsd, -15);
   assert.match(report.apyxOnchainArb.onchainProtocols[0]!.note!, /3 笔非借还操作/);
   assert.deepEqual(report.warnings, []);
@@ -1410,6 +1441,7 @@ test('R3 回归：Curve 直接卖出、多 NFT LP 仓位隔离、无本金 LP �
     baseRow({ txHash: '0xe16', blockNumber: 24, tsMs: NOW_MS - 2 * DAY_MS, protocol: 'aggregator_swap', action: 'swap', usdcDelta: 1200, apxDelta: -1200 }),
   ]);
 
+  withDebtEvidence(store, [['0xe8', 'borrow', 10000, 8000], ['0xe9', 'repay', 10045, 8000]]);
   const built = buildExternalArbReport({
     store,
     storeError: null,
@@ -1427,14 +1459,14 @@ test('R3 回归：Curve 直接卖出、多 NFT LP 仓位隔离、无本金 LP �
   // - Curve 卖出 +140
   // - UniV4 nft:2 平仓 +50（nft:1 仍有 $980 成本在仓，nft:9999 无本金未计利）
   // - 已有 100 apxUSD 卖出 +10；unlock_claim 仅 50% 有本金（600 apxUSD / $500）卖出 @ 1.00 => +100
-  // - 总毛利 = 140 + 50 + 10 + 100 = 300；Morpho 跨窗口结清利息 = $45（非 $10,045）-> 净盈亏 = 255
+  // - A 钱包跨窗口结清利息 $45，B 钱包流水缺少债务事件，费用和净额留空。
   assert.equal(apyx.summary.grossPnlUsd, 300);
   assert.equal(apyx.morphoStatus.closedInterestCostUsd, 45);
-  assert.equal(apyx.summary.feesUsd, 45);
-  assert.equal(apyx.summary.netPnlUsd, 255);
+  assert.equal(apyx.summary.feesUsd, null);
+  assert.equal(apyx.summary.netPnlUsd, null);
   assert.equal(apyx.unmatchedSellCount, 1);
   assert.ok(built.report.warnings.some(w => w.includes('LP 撤出/领费缺少对应建仓本金')));
-  assert.ok(built.report.warnings.some(w => w.includes('缺少前置借款基数')));
+  assert.ok(built.report.warnings.some(w => w.includes('缺少完整借还事件')));
 });
 
 test('R3 回归：作用域过滤、同步中 409 拦截、按作用域保留自动发现缓存、导出防重、drainClose 与 HTTP 路由集成', async t => {
@@ -2914,6 +2946,7 @@ test('#271 #272 同一 NFT 全退出实现损益，净额在 CSV 和 JSON 只扣
   const morpho = (id: string, days: number, amount: number) => ({ ...row(id, days, amount, amount > 0 ? 'borrow' : 'repay', '', 3),
     protocol: 'morpho_blue' as const, lpPositionKey: null });
   store.upsertOnchainTxs([morpho('0x6', 2, 1000), morpho('0x7', 1, -1010)]);
+  withDebtEvidence(store, [['0x6', 'borrow', 1000, 700], ['0x7', 'repay', 1010, 700]]);
   const view = report();
   const { rows } = JSON.parse(formatAnalyticsExport(view, 'external-arb', 'json').body);
   assert.equal(rows.length, 2);

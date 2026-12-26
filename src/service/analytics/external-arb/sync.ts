@@ -9,7 +9,7 @@ import type { RunContext } from '../../../executor-module.ts';
 import { boundedLocalRead, errorSummary, sanitizeNote, windowBounds, type StrategyAttributionRow } from '../types.ts';
 import { buildExternalArbReport } from './attribution.ts';
 import { syncBinanceExternalArb } from './binance-sync.ts';
-import { syncEthereumAddress } from './ethereum-sync.ts';
+import { syncWalletHistory } from './wallet-history.ts';
 import { syncHyperliquidAddress } from './hyperliquid-sync.ts';
 import { syncLighterAddress } from './lighter-sync.ts';
 import { syncVariationalSettlementPool } from './variational-pool-sync.ts';
@@ -302,12 +302,6 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
           });
         }
       }
-      if (strategies.has('apyx-onchain-arb')) for (const address of targets.evm) {
-        const walletHash = addressHash(address);
-        queueHistoryStart(db, `eth:mainnet:${walletHash}`, lookbackStartMs, {
-          walletHash, accountRef: maskEvmAddress(address), strategy: 'apyx-onchain-arb', venue: 'ethereum',
-        });
-      }
       if (strategies.has('ant-arb')) for (const address of targets.lighter) {
         const walletHash = addressHash(address);
         queueHistoryStart(db, `rh-lighter:account:${walletHash}`, lookbackStartMs, {
@@ -404,11 +398,10 @@ export function createExternalArbCoordinator(opts: ExternalArbCoordinatorOptions
         const blockCache = new Map<number, number>();
         for (const addr of rotate('ethereum', targets.evm)) {
           if (signal.aborted || closed) return;
-          await syncEthereumAddress({
+          await syncWalletHistory({
             store: db,
             address: addr,
             dedupKeys,
-            lookbackStartMs,
             blockCache,
             getEthPriceUsd: opts.getEthPriceUsd ?? undefined,
             etherscanApiKey,

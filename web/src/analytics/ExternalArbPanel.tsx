@@ -73,6 +73,11 @@ const SYNC_POLL_MS = 2_000;
 type Stream = ExternalArbReport['syncState']['streams'][number];
 
 function streamCoverage(s: Stream): string {
+  if (s.walletFirstMs !== undefined && s.lastSuccessAt) {
+    if (s.truncated) return s.cursorBlock ? '回补至区块 ' + s.cursorBlock : '首笔回补中';
+    const start = s.walletFirstMs ? '首笔 ' + stamp(s.walletFirstMs) : '未见相关记录';
+    return start + ' 至 ' + stamp(s.cursorMs);
+  }
   if (s.rhBackfillFrontierMs) return `倒序回补至 ${stamp(s.rhBackfillFrontierMs)}，尚未读完`;
   if (!s.lastSuccessAt || !s.cursorMs || s.status === 'idle') return '—';
   if (s.coveredFromMs) return `${stamp(s.coveredFromMs)} 至 ${stamp(s.cursorMs)}`;
@@ -81,6 +86,9 @@ function streamCoverage(s: Stream): string {
 }
 
 function streamLabel(s: Stream): string {
+  if (s.streamKey.startsWith('eth:wallet:')) return 'Ethereum · ' + s.accountRef;
+  if (s.streamKey.startsWith('eth:debt:')) return 'Morpho 借还 · ' + s.accountRef;
+  if (s.streamKey.startsWith('bsc:wallet:')) return 'BSC / CCIP · ' + s.accountRef;
   if (s.venue !== 'rh-lighter' || s.strategy !== 'ant-arb') return s.streamKey;
   const [, kind, ...parts] = s.streamKey.split(':');
   const ref = parts.pop()?.slice(-6);
@@ -548,7 +556,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
       const reply = await api<{ startedAt: number }>('/api/analytics/external-arb/sync', { body: payload });
       if (!mountedRef.current) return;
       pendingSyncRefreshRef.current = reply.startedAt;
-      setFeedback({ kind: 'sync', text: `已触发外部套利后台同步（回看 ${LOOKBACK_LABELS[lookbackDays]}），完成后将自动刷新汇总。` });
+      setFeedback({ kind: 'sync', text: `已触发外部套利后台同步。钱包从首笔续查，交易所回看${LOOKBACK_LABELS[lookbackDays]}。完成后自动刷新汇总。` });
       await refresh();
     } catch (err) {
       pendingSyncRefreshRef.current = null;
@@ -708,7 +716,7 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
             data-ext-sync-btn=""
           >
             <RefreshCw size={13} aria-hidden="true" />
-            {inProgress || busyAction === 'sync' ? '同步中…' : `立即同步 ${lookbackDays} 天`}
+            {inProgress || busyAction === 'sync' ? '同步中…' : `同步钱包全历史 · 交易所 ${lookbackDays} 天`}
           </button>
           <a
             className="an-export-btn"
@@ -882,22 +890,50 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                     </span>
                   </article>
                   <article className="an-ext-stat">
-                    <span className="an-ext-stat-label">Morpho 估算利息</span>
+                    <span className="an-ext-stat-label">Morpho 已结清利息 · apyUSD / USDC</span>
                     <span className="an-ext-stat-val">
-                      {formatUsd(data.apyxOnchainArb.morphoStatus.closedInterestCostUsd)}
+                      {data.apyxOnchainArb.morphoStatus.pendingCount ? '待核' :
+                        formatUsd(data.apyxOnchainArb.morphoStatus.closedInterestCostUsd)}
                     </span>
                     <span className="an-ext-stat-sub">
-                      期内借入 {formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}
-                      {' · '}归还 {formatUsd(data.apyxOnchainArb.morphoStatus.repaidUsdc)}
+                      {data.apyxOnchainArb.morphoStatus.pendingCount
+                        ? <>{data.apyxOnchainArb.morphoStatus.pendingCount} 笔待核 · 费用与净额留空</>
+                        : <>期内借入 {formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}
+                          {' · '}归还 {formatUsd(data.apyxOnchainArb.morphoStatus.repaidUsdc)}
+                          {' · '}结清 {data.apyxOnchainArb.morphoStatus.closedCycles ?? 0} 个周期</>}
                     </span>
                   </article>
                 </div>
 
+                {data.apyxOnchainArb.morphoStatus.cycles?.length ? (
+                  <details data-ext-debt-cycles="">
+                    <summary>查看 Morpho 借还明细（每个钱包按份额归零结算，最多展示 50 个周期）</summary>
+                    <div className="table-wrap">
+                      <table className="data an-ext-proto-table">
+                        <thead><tr>
+                          <th>钱包</th><th>首次借入</th><th>结清时间</th>
+                          <th className="num">周期借入 (USDC)</th><th className="num">周期归还 (USDC)</th>
+                          <th className="num">已结清利息 (USDC)</th>
+                        </tr></thead>
+                        <tbody>{data.apyxOnchainArb.morphoStatus.cycles.map((cycle, i) => (
+                          <tr key={i}>
+                            <td>{cycle.wallet}</td><td>{stamp(cycle.openedAt)}</td>
+                            <td>{cycle.closedAt ? stamp(cycle.closedAt) : '尚未结清'}</td>
+                            <td className="num">{formatQty(cycle.borrowed, 2)}</td>
+                            <td className="num">{formatQty(cycle.repaid, 2)}</td>
+                            <td className="num">{cycle.interest == null ? '—' : formatQty(cycle.interest, 2)}</td>
+                          </tr>
+                        ))}</tbody>
+                      </table>
+                    </div>
+                  </details>
+                ) : null}
                 <div className="an-ext-subhead">
-                  <h3>链上协议拆解（以太坊主网 apxUSD / apyUSD / sUSDat）</h3>
+                  <h3>链上协议拆解（Ethereum 与 BSC）</h3>
                   {data.apyxOnchainArb.ccipIsolation.txCount > 0 ? (
                     <span className="an-pill partial" data-ext-ccip-badge="">
-                      CCIP 跨链已隔离 {data.apyxOnchainArb.ccipIsolation.txCount} 笔（不计收益）
+                      跨链 {data.apyxOnchainArb.ccipIsolation.txCount} 笔 · 已结转 {data.apyxOnchainArb.ccipIsolation.carriedCount ?? 0} 笔
+                      {' '}{formatUsd(data.apyxOnchainArb.ccipIsolation.carriedUsd ?? 0)} 成本
                     </span>
                   ) : null}
                 </div>

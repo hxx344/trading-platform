@@ -201,7 +201,7 @@ function seedExternalArbDb(dir) {
   ext.close();
 }
 
-async function buildAnalyticsFixture() {
+async function buildAnalyticsFixture(verified = false) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-analytics-web-'));
   seedExternalArbDb(dir);
   const store = openStore(join(dir, 'executor-live.sqlite'));
@@ -408,6 +408,21 @@ async function buildAnalyticsFixture() {
   await analytics.externalArb.waitForIdle();
   const pending = new ExternalArbStore(join(dir, EXTERNAL_ARB_DB_FILE));
   try {
+    if (verified) {
+      const walletHash = addressHash(SYNTH_WATCH_A);
+      const rows = pending.queryOnchainTxsUpTo(NOW_MS);
+      const base = rows.find(r => r.protocol === 'morpho_blue');
+      const cursor = { walletHash, accountRef: base.walletRef, strategy: 'apyx-onchain-arb', venue: 'ethereum',
+        walletFirstMs: base.tsMs, cursorBlock: 2000, cursorMs: NOW_MS, lastAttemptAt: NOW_MS, lastSuccessAt: NOW_MS,
+        cooldownUntil: 0, status: 'ok', truncated: false, recordCount: 0, errorSummary: null };
+      const event = (kind, n, amount, days) => ({ ...base, txHash: '0xcycle' + n, blockNumber: 1100 + n,
+        tsMs: NOW_MS - days * DAY_MS, usdcDelta: kind === 'borrow' ? amount : -amount,
+        debtEvents: [{ kind, shares: '1000000', assets: String(amount * 1e6), logIndex: n }] });
+      pending.saveWalletPage({ ...cursor, streamKey: 'eth:wallet:' + walletHash }, 0, rows);
+      pending.saveWalletPage({ ...cursor, streamKey: 'eth:debt:' + walletHash }, 0, [
+        event('borrow', 1, 10000, 40), event('repay', 2, 10003, 2), event('borrow', 3, 500, 1),
+      ]);
+    }
     const funding = pending.listCursors().find(s => s.streamKey.startsWith('rh-lighter:positionFunding:'));
     assert.ok(funding);
     pending.upsertCursor({ ...funding, status: 'partial', truncated: true, errorSummary: '本轮页数已用完，下轮继续回补' });
@@ -425,7 +440,7 @@ async function buildAnalyticsFixture() {
 }
 
 async function openAnalyticsSite(t, size) {
-  const fixture = await buildAnalyticsFixture();
+  const fixture = await buildAnalyticsFixture(size === mobile);
   const site = await serve(t, () => ({
     views: homeViews('nonempty', NOW_MS),
     moduleHttp: registerModuleHttp([fixture.analytics.module.http]),
@@ -509,7 +524,7 @@ describe('analytics page', { concurrency: 2 }, () => {
 
     // 验证外部与链上套利深度拆解面板：CCIP 隔离徽章、STRC TWAP 切片、页签切换与只读观察地址增删
     await page.locator('[data-external-arb-panel]').waitFor();
-    assert.match(await page.locator('[data-ext-auto-sync]').innerText(), /后台每 10 分钟自动同步 · 下次/);
+    assert.match(await page.locator('[data-ext-auto-sync]').innerText(), /后台每 10 分钟自动同步 · 部分来源等待重试 · 下次/);
     await page.locator('[data-ext-proto-row="ccip_bridge"]').waitFor();
     assert.equal(await page.locator('[data-ext-ccip-badge]').count(), 1);
     assert.match(await page.locator('[data-ext-proto-row="ccip_bridge"]').innerText(), /-0\.000123/);
@@ -535,6 +550,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-ext-wallet-form]').waitFor();
     await checkWarnings(page, /Lighter RH.*CCIP.*Morpho/, /L093/);
     assert.match(await page.locator('[data-ext-stream-table]').innerText(), /覆盖范围.*[\s\S]*Lighter RH · ANT 资金费/);
+    assert.match(await page.locator('[data-ext-stream-table]').innerText(), /Ethereum 流水或 LP 回执未核全/);
     await page.locator('[data-ext-addr-input]').fill(SYNTH_WATCH_B);
     await page.locator('[data-ext-label-input]').fill('浏览器新增观察地址');
     const addDone = page.waitForResponse(r => r.url().includes('/api/analytics/external-arb/wallets') && r.request().method() === 'POST' && r.status() === 201);
@@ -558,12 +574,14 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(await windowSelect.inputValue(), '30');
     assert.equal(await oldHedge.count(), 0);
     const summary = page.locator('[data-ext-panel="apyx-onchain-arb"] .an-ext-summary-grid');
-    assert.match(await summary.innerText(), /期内借入 \$0\.00/);
+    assert.match(await summary.innerText(), /1 笔待核/);
     await windowSelect.selectOption('365');
     await oldHedge.waitFor();
     assert.match(await oldHedge.innerText(), /待核|未完整核验/);
     assert.doesNotMatch(await oldHedge.innerText(), /\+\$16\.00/);
-    assert.match(await summary.innerText(), /期内借入 \$80,000\.00/);
+    assert.match(await summary.innerText(), /1 笔待核/);
+    assert.doesNotMatch(await summary.innerText(), /期内借入 \$80,000/);
+    assert.match(await page.locator('[data-ext-sync-btn]').innerText(), /钱包全历史.*交易所 365 天/);
     assert.equal(await page.locator('[data-analytics-range="30d"]').getAttribute('aria-pressed'), 'true');
     await captureRhPanel(page, 'apyx-365.png');
     const [wideDownload] = await Promise.all([
@@ -665,6 +683,11 @@ describe('analytics page', { concurrency: 2 }, () => {
     await page.locator('[data-external-arb-panel]').waitFor();
     await page.locator('[data-ext-auto-sync]').filter({ hasText: '后台每 10 分钟自动同步' }).waitFor();
     await checkWarnings(page, /CCIP.*Morpho/, /Lighter RH/);
+    const cycles = page.locator('[data-ext-debt-cycles]');
+    await cycles.locator('summary').click();
+    assert.match(await cycles.innerText(), /尚未结清/);
+    assert.match(await cycles.innerText(), /10,000\.00\s+10,003\.00\s+3\.00/);
+    assert.ok(!((await cycles.innerText()).includes(SYNTH_WATCH_A)));
     await captureRhPanel(page, 'apyx-mobile.png');
     await page.locator('[data-leg-details] summary').click();
     assert.equal(await page.locator('[data-efficiency-table] tbody tr').count(), 2);

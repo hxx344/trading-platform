@@ -73,7 +73,7 @@ export function recordStreamFailures(
     if (stream.status !== 'error' && stream.status !== 'rate_limited' && stream.status !== 'partial') continue;
     const mapped = stream.venue === 'rh-lighter'
       ? 'lighter'
-      : stream.venue === 'variational'
+      : stream.venue === 'variational' || stream.venue === 'bsc'
         ? 'ethereum'
         : stream.venue;
     const source = SOURCES.find(s => s === mapped);

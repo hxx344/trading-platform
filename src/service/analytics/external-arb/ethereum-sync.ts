@@ -125,11 +125,12 @@ const CCIP_POOLS = new Set<string>([
 const PENDLE_CORE_SYMBOL_RE = /^(?:PT|YT|SY)-(?:apxUSD|apyUSD|sUSDat|USDat)/i;
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 
-class ExplorerRateLimitError extends Error {
+export class ExplorerRateLimitError extends Error {
   constructor() { super('Ethereum 区块浏览器接口触发限流，已进入 60 秒冷却'); }
 }
 
 interface RawTokenTransfer {
+  transactionIndex?: number;
   hash: string;
   blockNumber: number;
   timeStamp: number;
@@ -142,6 +143,7 @@ interface RawTokenTransfer {
 }
 
 interface RawNormalTx {
+  transactionIndex?: number;
   hash: string;
   blockNumber: number;
   timeStamp: number;
@@ -155,6 +157,8 @@ interface RawNormalTx {
 }
 
 interface RawNftTransfer {
+  transactionIndex?: number;
+  timeStamp?: number;
   hash: string;
   blockNumber: number;
   contractAddress: string;
@@ -163,7 +167,7 @@ interface RawNftTransfer {
   to: string;
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error('aborted')); return; }
@@ -219,7 +223,7 @@ function explorerRowKey(action: 'tokentx' | 'txlist' | 'tokennfttx', raw: unknow
   return `${action}:${hash}:${contract}:${from}:${to}:${extra}`;
 }
 
-async function explorerResult(
+export async function explorerResult(
   baseUrl: string,
   params: URLSearchParams,
   fetcher: typeof fetch,
@@ -247,15 +251,15 @@ async function explorerResult(
     if (msg.includes('rate limit') || resText.includes('rate limit') || resText.includes('max calls per sec')) {
       throw new ExplorerRateLimitError();
     }
-    if (payload.status === '1' || Array.isArray(payload.result)) return payload.result;
-    if (payload.status === '0' && (msg.includes('no transactions') || msg.includes('no token') || msg.includes('no record'))) {
+    if (payload.status === '1') return payload.result;
+    if (payload.status === '0' && (msg.includes('no transactions') || msg.includes('no token') || msg.includes('no record') || msg.includes('no logs found'))) {
       return [];
     }
     throw new Error(`Explorer 错误：${String(payload.message ?? 'unknown').slice(0, 80)}`);
   });
 }
 
-function explorerProviders(etherscanApiKey?: string) {
+export function explorerProviders(etherscanApiKey?: string) {
   const providers: Array<{ base: string; extra: Record<string, string> }> = [];
   if (etherscanApiKey?.trim()) {
     providers.push({ base: ETHERSCAN_V2_ETH_API, extra: { chainid: '1', apikey: etherscanApiKey.trim() } });
@@ -265,7 +269,7 @@ function explorerProviders(etherscanApiKey?: string) {
 }
 
 // 用窗口起点之前的最近块覆盖时间边界。解析失败时保留缺口，避免退回创世块重扫。
-async function blockAt(ms: number, opts: EthereumSyncOptions): Promise<number> {
+export async function blockAt(ms: number, opts: EthereumSyncOptions): Promise<number> {
   let throttled = false;
   for (const provider of explorerProviders(opts.etherscanApiKey)) {
     opts.signal?.throwIfAborted();
@@ -294,6 +298,7 @@ async function fetchExplorerAction(
   etherscanApiKey: string | undefined,
   signal?: AbortSignal,
   endBlock = 99_999_999,
+  strict = false,
 ): Promise<{ rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number }> {
   const providers = explorerProviders(etherscanApiKey);
 
@@ -325,9 +330,16 @@ async function fetchExplorerAction(
         });
         const batch = await explorerResult(provider.base, params, fetcher, signal);
         if (!Array.isArray(batch)) throw new Error('Explorer 流水格式异常');
+        if (strict && iter && !batch.length) throw new Error('钱包满页后缺少边界记录');
         let pageMaxBlock = 0;
         for (const item of batch) {
           const bn = isObj(item) ? Number(item.blockNumber ?? 0) : 0;
+          if (strict && (!isObj(item) || !Number.isSafeInteger(bn) || bn < currentStartBlock || bn > endBlock
+            || bn < pageMaxBlock || !/^0x[\da-f]{64}$/i.test(String(item.hash)) || !(Number(item.timeStamp) > 0)
+            || ![item.from, item.to].some(v => String(v).toLowerCase() === address.toLowerCase())
+            || (action !== 'txlist' && !/^0x[\da-f]{40}$/i.test(String(item.contractAddress)))
+            || (action === 'tokennfttx' && !/^\d+$/.test(String(item.tokenID)))
+            || (action === 'tokentx' && !/^\d{1,78}$/.test(String(item.value))))) throw new Error('钱包流水块高、身份或金额无效');
           if (Number.isFinite(bn) && bn > pageMaxBlock) pageMaxBlock = Math.trunc(bn);
         }
         const nextBoundaryCounts = new Map<string, number>();
@@ -350,6 +362,7 @@ async function fetchExplorerAction(
             nextBoundaryCounts.set(rk, (nextBoundaryCounts.get(rk) ?? 0) + 1);
           }
         }
+        if (strict && [...prevBoundaryCounts.values()].some(n => n > 0)) throw new Error('钱包分页边界缺失');
         if (pageMaxBlock > maxBlock) maxBlock = pageMaxBlock;
         if (batch.length < PAGE_SIZE) {
           safeMaxBlock = maxBlock;
@@ -357,6 +370,7 @@ async function fetchExplorerAction(
         }
         if (iter === MAX_PAGES - 1 || pageMaxBlock <= currentStartBlock) {
           truncated = true;
+          if (strict && pageMaxBlock <= currentStartBlock) throw new Error('钱包单块满页，无法确定完整边界');
           safeMaxBlock = Math.max(startBlock, pageMaxBlock > currentStartBlock ? pageMaxBlock - 1 : currentStartBlock);
           break;
         }
@@ -423,6 +437,7 @@ export function classifyAndBuildOnchainTxs(input: {
   ethPriceUsd: number | null;
   dedupKeys: ExternalArbDedupKeys;
   priorHasHistory?: boolean;
+  replay?: boolean;
   priorLpNftKeys?: ReadonlySet<string>;
   outDiscoveredNfts?: Array<{ nftKey: string; protocol: string; blockNumber: number }>;
 }): OnchainTxRow[] {
@@ -533,7 +548,7 @@ export function classifyAndBuildOnchainTxs(input: {
   }
   for (const nft of input.nftTransfers) {
     const { contractAddress: manager, tokenID, blockNumber } = nft;
-    if (!coreNftKeys.has(`${manager}:${tokenID}`)) continue;
+    if (!coreNftKeys.has(`${manager}:${tokenID}`) && !(input.replay && LP_NFT_CONTRACTS.has(manager))) continue;
     includedHashes.add(nft.hash);
     if (hasPrior || manager === ETH_ARB_CONTRACTS.unlockReceipt || nft.from === nft.to) continue;
     if (nft.to === wallet) lpEvents.push({ manager, tokenID, blockNumber, direction: 1 });
@@ -577,10 +592,10 @@ export function classifyAndBuildOnchainTxs(input: {
     const lpTransfers = nfts.filter(n => LP_NFT_CONTRACTS.has(n.contractAddress) && n.contractAddress !== ETH_ARB_CONTRACTS.unlockReceipt);
     const to = tx?.to ?? '';
     const manager = lpManagerOf(to, list);
-    const blockNumber = tx?.blockNumber ?? list[0]?.blockNumber ?? 0;
-    const tsSec = tx?.timeStamp ?? list[0]?.timeStamp ?? 0;
+    const blockNumber = tx?.blockNumber ?? list[0]?.blockNumber ?? nfts[0]?.blockNumber ?? 0;
+    const tsSec = tx?.timeStamp ?? list[0]?.timeStamp ?? nfts[0]?.timeStamp ?? 0;
     const tsMs = tsSec * 1000;
-    if (tsMs <= 0) continue;
+    if (!Number.isSafeInteger(tsMs) || tsMs <= 0) continue;
 
     let stable = new TokenAmount(0), apx = new TokenAmount(0), apy = new TokenAmount(0), susdat = new TokenAmount(0);
     const otherFlows: Record<string, number> = {};
@@ -745,12 +760,19 @@ export function classifyAndBuildOnchainTxs(input: {
     }
 
     // 不能用按符号合并、舍入后的附加流水证明只收付了稳定币。保留可定位的 NFT 编号供成本待核。
+    if (input.replay && nftLp && lpTransfers.length === 1) {
+      const nft = lpTransfers[0]!;
+      if (nft.from === ZERO_ADDR && nft.to === wallet) action = 'lp_mint';
+      else if (nft.from !== ZERO_ADDR && nft.to !== ZERO_ADDR) action = 'lp_ambiguous';
+    }
     if (nftLp && (lpTransfers.length > 1 || (action !== 'swap' && hasOtherTransfer))) {
       action = 'lp_ambiguous';
     }
     results.push({
       walletHash: wHash,
       txHash: hash,
+      ...(input.replay ? { chain: 'ethereum' as const } : {}),
+      txIndex: tx?.transactionIndex ?? list[0]?.transactionIndex ?? nfts[0]?.transactionIndex,
       walletRef,
       blockNumber,
       tsMs,
@@ -811,9 +833,114 @@ export interface EthereumSyncOptions {
   signal?: AbortSignal;
 }
 
-export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<void> {
-  const { store, address, dedupKeys, now, fetcher, signal } = opts;
+export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: number, endBlock?: number, strict = false) {
+  const { address, fetcher, signal } = opts;
   const pacingMs = opts.spacingMs ?? SPACING_MS;
+  const read = (action: 'tokentx' | 'txlist' | 'tokennfttx') =>
+    fetchExplorerAction(action, address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal, endBlock, strict);
+  const tokenRes = await read('tokentx');
+  signal?.throwIfAborted();
+  await sleep(pacingMs, signal);
+  const txRes = await read('txlist');
+  signal?.throwIfAborted();
+  await sleep(pacingMs, signal);
+  let nftRes: { rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number } = {
+    rows: [],
+    truncated: false,
+    maxBlock: startBlock,
+    safeMaxBlock: startBlock,
+  };
+  let nftFailed = false;
+  let nftErrorMsg: string | null = null;
+  try {
+    nftRes = await read('tokennfttx');
+  } catch (nftErr) {
+    signal?.throwIfAborted();
+    if (nftErr instanceof ExplorerRateLimitError) throw nftErr;
+    nftFailed = true;
+    nftErrorMsg = errorSummary(nftErr);
+  }
+  signal?.throwIfAborted();
+  // 三类接口的分页边界可能不同，只合并全部已读到的区块。
+  const incomplete = [tokenRes, txRes, nftRes].filter(result => result.truncated);
+  const safeEnd = incomplete.length ? Math.min(...incomplete.map(result => result.safeMaxBlock)) : Infinity;
+  const tokenTransfers: RawTokenTransfer[] = [];
+  for (const r of tokenRes.rows) {
+    if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
+    const hash = strOrNull(r.hash)?.toLowerCase();
+    const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
+    if (!hash || !contractAddress) continue;
+    const blockNumber = Number(r.blockNumber ?? 0);
+    const timeStamp = Number(r.timeStamp ?? 0);
+    if (strict && (STABLE_TOKEN_ADDRESSES.has(contractAddress)
+      || [ETH_ARB_CONTRACTS.apxUsd, ETH_ARB_CONTRACTS.apyUsd, ETH_ARB_CONTRACTS.susdat].includes(contractAddress))
+      && Number(r.tokenDecimal) !== (STABLE_TOKEN_ADDRESSES.has(contractAddress) ? 6 : 18)) {
+      throw new Error('核心代币精度不符');
+    }
+    tokenTransfers.push({
+      hash,
+      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
+      timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
+      from: (strOrNull(r.from) ?? '').toLowerCase(),
+      to: (strOrNull(r.to) ?? '').toLowerCase(),
+      contractAddress,
+      tokenSymbol: strOrNull(r.tokenSymbol) ?? '',
+      tokenDecimal: Number(r.tokenDecimal ?? 18),
+      value: parseTokenAmount(r.value, r.tokenDecimal),
+    });
+  }
+  const normalTxs: RawNormalTx[] = [];
+  for (const r of txRes.rows) {
+    if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
+    const hash = strOrNull(r.hash)?.toLowerCase();
+    if (!hash) continue;
+    const blockNumber = Number(r.blockNumber ?? 0);
+    const timeStamp = Number(r.timeStamp ?? 0);
+    const gasUsed = Number(r.gasUsed ?? 0);
+    const gasPrice = Number(r.gasPrice ?? 0);
+    normalTxs.push({
+      hash,
+      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
+      timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
+      from: (strOrNull(r.from) ?? '').toLowerCase(),
+      to: (strOrNull(r.to) ?? '').toLowerCase(),
+      methodId: (strOrNull(r.methodId)?.match(/^0x[\da-f]{8}$/i)
+        ?? strOrNull(r.input)?.match(/^0x[\da-f]{8}/i))?.[0] ?? null,
+      functionName: strOrNull(r.functionName) ?? '',
+      gasUsed: Number.isFinite(gasUsed) && gasUsed >= 0 ? gasUsed : 0,
+      gasPrice: Number.isFinite(gasPrice) && gasPrice >= 0 ? gasPrice : 0,
+      isError: Number(r.isError ?? 0) !== 0 ? 1 : 0,
+    });
+  }
+  const nftTransfers: RawNftTransfer[] = [];
+  for (const r of nftRes.rows) {
+    if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
+    const hash = strOrNull(r.hash)?.toLowerCase();
+    const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
+    const tokenID = strOrNull(r.tokenID) ?? (typeof r.tokenID === 'number' ? String(r.tokenID) : null);
+    if (!hash || !contractAddress || !tokenID) continue;
+    const blockNumber = Number(r.blockNumber ?? 0);
+    nftTransfers.push({
+      timeStamp: Number(r.timeStamp),
+      hash,
+      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
+      contractAddress,
+      tokenID,
+      from: (strOrNull(r.from) ?? '').toLowerCase(),
+      to: (strOrNull(r.to) ?? '').toLowerCase(),
+    });
+  }
+  const truncated = incomplete.length > 0 || nftFailed;
+  const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
+    : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
+  return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg };
+}
+
+export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<void> {
+  const { store, address, dedupKeys, now, signal } = opts;
   const wHash = addressHash(address);
   const accountRef = maskEvmAddress(address);
   const streamKey = `eth:mainnet:${wHash}`;
@@ -830,104 +957,7 @@ export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<vo
     return block;
   };
 
-  const readWindow = async (startBlock: number, endBlock?: number) => {
-    const read = (action: 'tokentx' | 'txlist' | 'tokennfttx') =>
-      fetchExplorerAction(action, address, startBlock, fetcher, pacingMs, opts.etherscanApiKey, signal, endBlock);
-    const tokenRes = await read('tokentx');
-    signal?.throwIfAborted();
-    await sleep(pacingMs, signal);
-    const txRes = await read('txlist');
-    signal?.throwIfAborted();
-    await sleep(pacingMs, signal);
-    let nftRes: { rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number } = {
-      rows: [],
-      truncated: false,
-      maxBlock: startBlock,
-      safeMaxBlock: startBlock,
-    };
-    let nftFailed = false;
-    let nftErrorMsg: string | null = null;
-    try {
-      nftRes = await read('tokennfttx');
-    } catch (nftErr) {
-      signal?.throwIfAborted();
-      if (nftErr instanceof ExplorerRateLimitError) throw nftErr;
-      nftFailed = true;
-      nftErrorMsg = errorSummary(nftErr);
-    }
-
-    signal?.throwIfAborted();
-    // 三类接口的分页边界可能不同，只合并全部已读到的区块。
-    const incomplete = [tokenRes, txRes, nftRes].filter(result => result.truncated);
-    const safeEnd = incomplete.length ? Math.min(...incomplete.map(result => result.safeMaxBlock)) : Infinity;
-    const tokenTransfers: RawTokenTransfer[] = [];
-    for (const r of tokenRes.rows) {
-      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
-      const hash = strOrNull(r.hash)?.toLowerCase();
-      const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
-      if (!hash || !contractAddress) continue;
-      const blockNumber = Number(r.blockNumber ?? 0);
-      const timeStamp = Number(r.timeStamp ?? 0);
-      tokenTransfers.push({
-        hash,
-        blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
-        timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
-        from: (strOrNull(r.from) ?? '').toLowerCase(),
-        to: (strOrNull(r.to) ?? '').toLowerCase(),
-        contractAddress,
-        tokenSymbol: strOrNull(r.tokenSymbol) ?? '',
-        tokenDecimal: Number(r.tokenDecimal ?? 18),
-        value: parseTokenAmount(r.value, r.tokenDecimal),
-      });
-    }
-
-    const normalTxs: RawNormalTx[] = [];
-    for (const r of txRes.rows) {
-      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
-      const hash = strOrNull(r.hash)?.toLowerCase();
-      if (!hash) continue;
-      const blockNumber = Number(r.blockNumber ?? 0);
-      const timeStamp = Number(r.timeStamp ?? 0);
-      const gasUsed = Number(r.gasUsed ?? 0);
-      const gasPrice = Number(r.gasPrice ?? 0);
-      normalTxs.push({
-        hash,
-        blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
-        timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
-        from: (strOrNull(r.from) ?? '').toLowerCase(),
-        to: (strOrNull(r.to) ?? '').toLowerCase(),
-        methodId: (strOrNull(r.methodId)?.match(/^0x[\da-f]{8}$/i)
-          ?? strOrNull(r.input)?.match(/^0x[\da-f]{8}/i))?.[0] ?? null,
-        functionName: strOrNull(r.functionName) ?? '',
-        gasUsed: Number.isFinite(gasUsed) && gasUsed >= 0 ? gasUsed : 0,
-        gasPrice: Number.isFinite(gasPrice) && gasPrice >= 0 ? gasPrice : 0,
-        isError: Number(r.isError ?? 0) !== 0 ? 1 : 0,
-      });
-    }
-
-    const nftTransfers: RawNftTransfer[] = [];
-    for (const r of nftRes.rows) {
-      if (!isObj(r) || Number(r.blockNumber) > safeEnd) continue;
-      const hash = strOrNull(r.hash)?.toLowerCase();
-      const contractAddress = strOrNull(r.contractAddress)?.toLowerCase();
-      const tokenID = strOrNull(r.tokenID) ?? (typeof r.tokenID === 'number' ? String(r.tokenID) : null);
-      if (!hash || !contractAddress || !tokenID) continue;
-      const blockNumber = Number(r.blockNumber ?? 0);
-      nftTransfers.push({
-        hash,
-        blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
-        contractAddress,
-        tokenID,
-        from: (strOrNull(r.from) ?? '').toLowerCase(),
-        to: (strOrNull(r.to) ?? '').toLowerCase(),
-      });
-    }
-
-    const truncated = incomplete.length > 0 || nftFailed;
-    const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
-      : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
-    return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg };
-  };
+  const readWindow = (start: number, end?: number) => readWalletWindow(opts, start, end);
 
   // 近期的单边 USDC 流水、LP NFT 归属可能依赖本轮才发现的早期记录。抓取顺序不决定入账顺序。
   const saveWindow = (batch: Awaited<ReturnType<typeof readWindow>>) => {

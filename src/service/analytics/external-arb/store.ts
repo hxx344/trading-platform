@@ -244,7 +244,7 @@ export class ExternalArbStore {
       )`);
       // v1 仅追加列。旧程序仍可按原列写入，但不能凭旧游标复用未按新规范核验的 STRC 流水。
       for (const [table, columns] of [
-        ['sync_cursors', ['strc_checked_from_ms INTEGER', 'strc_checked_until_ms INTEGER']],
+        ['sync_cursors', ['strc_checked_from_ms INTEGER', 'strc_checked_until_ms INTEGER', 'wallet_first_ms INTEGER']],
         ['venue_fills', ['position_side TEXT', 'strc_verified INTEGER']],
         ['venue_funding', ['strc_verified INTEGER']],
       ] as const) {
@@ -253,6 +253,13 @@ export class ExternalArbStore {
           if (!existing.has(column.split(' ')[0])) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
         }
       }
+      // 旧版按时段截取的交易不能证明钱包起点。新流水和旧缓存隔离，随观察来源一起删除。
+      db.exec(`CREATE TABLE IF NOT EXISTS wallet_events_v2 (
+        stream_key TEXT NOT NULL REFERENCES sync_cursors(stream_key) ON DELETE CASCADE,
+        block_number INTEGER NOT NULL, tx_hash TEXT NOT NULL, ts_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY(stream_key, tx_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_ext_wallet_range ON wallet_events_v2(stream_key, block_number);`);
       // 完整的同账户 STRC 空仓样本才有记录，旧库不得凭覆盖时间补造。
       db.exec(`CREATE TABLE IF NOT EXISTS binance_strc_zero_anchors (
         credential_rev TEXT NOT NULL, account_ref TEXT NOT NULL,
@@ -477,7 +484,7 @@ export class ExternalArbStore {
     try {
       this.db.prepare('DELETE FROM watch_addresses WHERE id = ?').run(id);
       if (!activeDiscoveredScopeHashes.evm.has(wHash)) {
-        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('ethereum', 'variational')").run(wHash);
+        this.db.prepare("DELETE FROM sync_cursors WHERE wallet_hash = ? AND venue IN ('ethereum', 'bsc', 'variational')").run(wHash);
         this.db.prepare('DELETE FROM onchain_txs WHERE wallet_hash = ?').run(wHash);
         this.db.prepare('DELETE FROM wallet_lp_nfts WHERE wallet_hash = ?').run(wHash);
         this.db.prepare('DELETE FROM variational_pools WHERE wallet_hash = ?').run(wHash);
@@ -547,6 +554,7 @@ export class ExternalArbStore {
       cursorMs: legacy ? 0 : Number(row.cursor_ms ?? 0),
       coveredFromMs: legacy ? 0 : Number(row.covered_from_ms ?? 0),
       ...(strc ? { strcVerified: verified } : {}),
+      ...(row.wallet_first_ms != null ? { walletFirstMs: Number(row.wallet_first_ms) } : {}),
       cursorBlock: Number(row.cursor_block ?? 0),
       lastAttemptAt: Number(row.last_attempt_at ?? 0),
       lastSuccessAt: legacy || row.last_success_at === null || row.last_success_at === undefined ? null : Number(row.last_success_at),
@@ -564,8 +572,8 @@ export class ExternalArbStore {
       INSERT INTO sync_cursors(
         stream_key, strategy, venue, account_ref, wallet_hash, cursor_ms, covered_from_ms, cursor_block,
         last_attempt_at, last_success_at, cooldown_until, status, truncated, record_count,
-        error_summary, credential_rev, strc_checked_from_ms, strc_checked_until_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        error_summary, credential_rev, strc_checked_from_ms, strc_checked_until_ms, wallet_first_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(stream_key) DO UPDATE SET
         strategy = excluded.strategy,
         venue = excluded.venue,
@@ -583,7 +591,8 @@ export class ExternalArbStore {
         error_summary = excluded.error_summary,
         credential_rev = excluded.credential_rev,
         strc_checked_from_ms = excluded.strc_checked_from_ms,
-        strc_checked_until_ms = excluded.strc_checked_until_ms
+        strc_checked_until_ms = excluded.strc_checked_until_ms,
+        wallet_first_ms = excluded.wallet_first_ms
     `).run(
       cursor.streamKey,
       cursor.strategy,
@@ -603,6 +612,7 @@ export class ExternalArbStore {
       cursor.credentialRev ?? null,
       cursor.strcVerified ? cursor.coveredFromMs ?? null : null,
       cursor.strcVerified ? cursor.cursorMs : null,
+      cursor.walletFirstMs ?? null,
     );
   }
 
@@ -808,6 +818,38 @@ export class ExternalArbStore {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw error;
     }
+  }
+
+  // 仅替换三类流水和必要回执均已读完的区块。游标和行同事务发布，回滚不损坏旧窗口。
+  saveWalletPage(cursor: SyncCursorRecord, from: number, rows: readonly OnchainTxRow[]): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const key = cursor.streamKey;
+      this.upsertCursor(cursor);
+      this.db.prepare('DELETE FROM wallet_events_v2 WHERE stream_key = ? AND block_number >= ?').run(key, from);
+      const insert = this.db.prepare('INSERT INTO wallet_events_v2 VALUES (?, ?, ?, ?, ?)');
+      for (const row of rows) {
+        if (row.walletHash !== cursor.walletHash || row.blockNumber < from || row.blockNumber > cursor.cursorBlock) {
+          throw new Error('钱包流水超出已核对区块');
+        }
+        insert.run(key, row.blockNumber, row.txHash, row.tsMs, JSON.stringify(row));
+      }
+      this.db.prepare(`UPDATE sync_cursors SET record_count = (
+        SELECT COUNT(*) FROM wallet_events_v2 WHERE stream_key = ?) WHERE stream_key = ?`).run(key, key);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  hasLegacyAfter(hash: string, head: number) {
+    return Boolean(this.db.prepare('SELECT 1 FROM onchain_txs WHERE wallet_hash = ? AND block_number > ? LIMIT 1').get(hash, head));
+  }
+
+  walletEvents(key: string, until = Number.MAX_SAFE_INTEGER): OnchainTxRow[] {
+    return this.db.prepare(`SELECT payload FROM wallet_events_v2 WHERE stream_key = ? AND ts_ms <= ?
+      ORDER BY block_number`).all(key, until).map(r => JSON.parse(String(r.payload)) as OnchainTxRow);
   }
 
   upsertOnchainTxs(rows: readonly OnchainTxRow[]): number {
@@ -1414,6 +1456,7 @@ export class ExternalArbStore {
         OR EXISTS(SELECT 1 FROM venue_funding LIMIT 1)
         OR EXISTS(SELECT 1 FROM venue_account_snapshots LIMIT 1)
         OR EXISTS(SELECT 1 FROM onchain_txs LIMIT 1)
+        OR EXISTS(SELECT 1 FROM wallet_events_v2 LIMIT 1)
       ) AS has_any
     `).get() as { has_any?: number } | undefined;
     return Number(row?.has_any ?? 0) !== 0;

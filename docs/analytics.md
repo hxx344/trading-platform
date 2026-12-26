@@ -1,5 +1,15 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
+## 钱包起点回补与 Apyx 成本重算（2026-12-26，R2，回滚 v0.388.1）
+
+- 绩效归因从钱包最早的相关历史重采 Ethereum 流水，核对 BSC 对端。统计时段只筛选入账事件。交易所的可用历史和钱包分开提示。保留现有 React 卡片、同步进度表和本地导出，1280 与 390 宽度用替身页面核对，无新增浏览器外连。
+- 旧版本对每个钱包合并稳定币净收付，清偿后的转出也能继续增加利息。改按 Morpho Blue 主网 apyUSD / USDC 市场的借还事件、钱包和份额核算，未闭合或证据不足的周期不出具利息。按管理合约和 NFT 关联 LP 调整，跨链需用同钱包的 CCIP 双边交易核对，转移本身不确认利润。
+- 涉及 `src/service/analytics/external-arb/` 的只读同步、隔离库、归因及类型，`export.ts`、`web/src/analytics/` 和相关测试。重采使用独立证据与进度，首次请求量增加，分页未完、限流和读源失败保留待核。旧缓存不得充当事件凭据。只对已授权的观察范围查询，不改变执行、账户授权、交易所限制、交易库或服务器配置。
+- 升级后自动或手动同步都会启动。以太坊按地址从区块 0 升序读普通交易、代币及 NFT 转移，取共同安全边界，每轮最多 64 笔 LP 回执。后续从安全块续读或重放末尾 20 块。钱包首次活动以读到的最早记录为准。各来源进度见「观察地址与同步」。`wallet_events_v2`、`wallet_first_ms` 与旧库的时间窗口分开，新采集不把旧版起点 0 当作完整证据。下文按 365 天回补的旧流程对交易所仍有效。
+- [Morpho 事件定义](https://github.com/morpho-org/morpho-blue/blob/main/src/libraries/EventsLib.sol)决定借款人字段。按区块、交易和日志序号重放 Borrow、Repay，命中清算、超额归还份额、自动化归属冲突或缺失必要证据时保留待核。页面借还卡只算 USDC 市场，展示最近 50 个结清或在途周期。整周期的利息归入结清时段。旧净收付、存取款及本金不再作为利息。未接入实时负债。
+- [Apyx 合约](https://github.com/apyx-labs)与 sUSDat 使用合约地址白名单。以太坊有跨链记录时，按钱包从 [BNB Chain 地址历史](https://github.com/EverexIO/Ethplorer/wiki/Ethplorer-API#get-address-history) 找交易编号，核对 BSC 回执与 [CCIP 成功消息](https://docs.chain.link/ccip/tools/api/get-messages)。同钱包、双端交易和原始数量必须唯一匹配，兑换使用钱包实际增减。结转额逐次累计，往返各算一笔，桥接本身不产生利润。BSC 未折算 BNB Gas。多币混合、不同钱包、数量不符、第三链及非 CCIP 桥继续隔离。接口限流或不可用时自动重试。
+- V3/Pancake 取管理器事件中的 NFT 编号，V4 取 PositionManager 的 ModifyLiquidity 事件 salt。能确定仓位和流动性份额的部分撤回按比例转出本金，多仓、未计价或成本不全保留待核。可按原流程退回 v0.388.1，旧程序忽略新增证据，旧版估算利息不应用于对账。
+
 ## 外部套利期现净利校准、全子号树合并、马丁挂单标注与 Variational 结算池自动发现（2026-12-25，R3，回滚版本 v0.385.0）
 
 针对外部观察钱包归因在链上实证中暴露的会计幻觉与跨所盲区（Hyperliquid 期现单腿 `perpAllTime` MTM 虚高、80+ 子账户与 Lighter `2^48 - k` 子号分片藏雷、Lighter `staking_pnl` 质押币价波动混入交易收益与公开池 TVL 字段语义差异、`openOrders` 隐藏马丁格尔接刀梯队、以及 Variational 专属 EIP-1167 `SettlementPool` 跨所资金流漏配），实际落地做法与边界如下：

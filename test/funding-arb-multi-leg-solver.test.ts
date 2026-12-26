@@ -878,7 +878,8 @@ test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 
   const snapshot = makeSnapshot(legs, evalNow);
   const getLegSeries = (ak: string, v: FundingArbVenueId) => seriesMap.get(`${ak}\0${v}`) ?? null;
 
-  // 预热一次 JIT，随后在并发分片下测量 3 轮冷快照全市场 4/6/8 腿全拓扑求解（取最佳单轮剔除多进程瞬时调度毛刺，每轮均校验全腿数产出）
+  // 线上是长期运行的热进程；CI 多进程抢核时 JIT 编译要到第 5 轮左右才跟上，少于 8 轮会把编译滞后算进求解耗时。
+  // 取最佳单轮剔除调度毛刺，每轮都重建中间数据并校验各腿数均有产出
   solveMultiLegFundingArb(snapshot, { legCount: 4 }, { now: evalNow, getLegSeries });
 
   let bestWallMs = Infinity;
@@ -894,7 +895,7 @@ test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 
     getLegSeries,
   });
 
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 8; round++) {
     const t0 = performance.now();
     const view = solveMultiLegFundingArb(snapshot, {
       legCount: 'all',

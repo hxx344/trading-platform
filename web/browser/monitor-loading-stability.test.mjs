@@ -184,7 +184,9 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   }
   await page.addInitScript(() => { window.EventSource = class { close() {} }; });
   await page.goto(site.origin + '/#/monitor');
-  return { page, requests, catalog, rotate: () => { streamId += '-new'; }, stall() {
+  return { page, requests, catalog, rotate: () => { streamId += '-new'; }, removeCarry() {
+    fundingLegs.get('bybit:STEADYUSDT').records = fundingLegs.get('binance:STEADYUSDT').records;
+  }, stall() {
     for (const leg of fundingLegs.values()) Object.assign(leg, { status: 'pending', coverage: null, records: [], backfillComplete: false });
   } };
 }
@@ -279,12 +281,20 @@ test('切流后全部待补时撤销磁盘快照，再次重开不复现旧匹�
   const live = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
   await live.waitFor();
   await page.waitForFunction(key => !!localStorage.getItem(key), key);
+  const other = await page.context().newPage();
+  await other.addInitScript(() => { window.EventSource = class { close() {} }; });
+  await other.goto(page.url());
+  await other.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor({ timeout: 6000 });
+  await other.route('**/api/monitor/perpetual/quote', route => route.abort());
   rotate();
   stall();
   await page.getByRole('button', { name: '刷新', exact: true }).first().click();
   await page.getByLabel('全量筛选状态').getByText(/30天稳健待补齐 4/).waitFor();
   assert.equal(await live.count(), 0);
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+  await other.goto('about:blank');
+  await other.close();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null, '旧标签页 pagehide 不得写回已撤销的排行');
   const hold = Promise.withResolvers();
   await page.route('**/api/monitor/perpetual/quote', async route => { await hold.promise; await route.continue(); });
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -293,6 +303,37 @@ test('切流后全部待补时撤销磁盘快照，再次重开不复现旧匹�
     assert.equal(await page.getByRole('region', { name: '上次资金费排行' }).count(), 0);
     assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
   } finally { hold.resolve(); }
+});
+
+test('同流待补变为零匹配要即时撤销快照，切页后重开也不再显示旧结果', async t => {
+  const { page, removeCarry } = await openStabilityWorkspace(t);
+  const key = 'market-monitor:funding-preview:v1';
+  await page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
+  await page.waitForFunction(key => !!localStorage.getItem(key), key);
+  removeCarry();
+  await page.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined }));
+  const hold = Promise.withResolvers();
+  const requested = page.waitForRequest('**/api/monitor/perpetual/scanner-data');
+  await page.route('**/api/monitor/perpetual/scanner-data', async route => {
+    await hold.promise;
+    await route.continue();
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const preview = page.getByRole('region', { name: '上次资金费排行' });
+  try {
+    await requested;
+    await preview.waitFor();
+    assert.match(await preview.innerText(), /STEADY/);
+  } finally { hold.resolve(); }
+  await page.getByLabel('全量筛选状态').getByText('匹配 0', { exact: true }).waitFor();
+  await page.getByLabel('全量筛选状态').getByText(/未满30天或历史缺失 1/).waitFor();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+  await page.getByRole('button', { name: '全部报价', exact: true }).click();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
+  await page.reload();
+  await page.locator('[data-funding-stability-toggle][aria-pressed=true]').waitFor();
+  assert.equal(await preview.count(), 0);
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
 });
 
 test('全目录前 180 对待回补，成交额筛选和历史分开读取，尾部合格组合直接入榜', async t => {

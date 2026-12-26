@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { createScannerDataPairSelector, scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
-import { RANKING_PREVIEW_KEY, SCANNER_RESET, scannerScope } from '../shared/scanner-cache-scope.ts';
+import { PREVIEW_RETIRED_KEY, RANKING_PREVIEW_KEY, SCANNER_RESET, scannerScope } from '../shared/scanner-cache-scope.ts';
 import { checksum, MAX_RETENTION_MS } from './perpetual-scanner-store.ts';
 import { fundingDifference } from './PerpetualShared.tsx';
 import { scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
@@ -80,15 +80,35 @@ function stillEligible(preview: Preview, candidates: PerpetualSpread[]) {
   return preview.rows.every(row => current.has(row.contract));
 }
 
-function savePreview(input: PreviewInput, scope: string, savedAt: number) {
+function retirePreview(data: PerpetualSnapshot) {
+  // Leave only a time boundary. A pagehide from an older tab must not
+  // repopulate the empty slot after another tab has withdrawn its leaders.
+  try {
+    localStorage.setItem(PREVIEW_RETIRED_KEY, JSON.stringify({ at: Date.now(), generatedAt: data.generatedAt }));
+  } catch { /* A full storage area can still remove the old preview. */ }
+  try { localStorage.removeItem(RANKING_PREVIEW_KEY); } catch { /* Optional. */ }
+}
+
+function predatesWithdrawal(savedAt: number, generatedAt: number) {
+  try {
+    const retired = JSON.parse(localStorage.getItem(PREVIEW_RETIRED_KEY) ?? 'null');
+    const age = Date.now() - retired?.at;
+    return Number.isSafeInteger(retired?.at) && Number.isSafeInteger(retired?.generatedAt)
+      && age >= 0 && age < MAX_RETENTION_MS && (savedAt < retired.at || generatedAt < retired.generatedAt);
+  } catch { return false; }
+}
+
+function savePreview(input: PreviewInput, scope: string, savedAt: number, flush = false) {
   const { data, criteria, total, matched, pending, now, report } = input;
   if (!data?.streamId || criteria === null || scannerScope() !== scope) return;
   try {
     const prior = readPreview();
+    if (flush && (!prior || prior.stream !== data.streamId || prior.criteria !== criteria)) return;
+    if (predatesWithdrawal(savedAt, data.generatedAt)) return;
     if (prior && (prior.savedAt > savedAt || prior.generatedAt > data.generatedAt)) return;
     if (!matched) {
       if (prior && (prior.stream !== data.streamId || (prior.criteria === criteria && (!pending || !stillEligible(prior, input.candidates))))) {
-        localStorage.removeItem(RANKING_PREVIEW_KEY);
+        retirePreview(data);
       }
       return;
     }
@@ -118,12 +138,20 @@ export function useCachedRanking(input: PreviewInput) {
   const live = !!data && (data.status === 'live' || data.status === 'partial') && now > 0 && now - data.generatedAt <= data.staleAfterMs;
   useEffect(() => {
     const reset = () => { latest.current = null; setScope(null); setPreview(null); };
-    const flush = () => { if (scope && latest.current) savePreview(latest.current.input, scope, latest.current.at); };
+    const flush = () => { if (scope && latest.current) savePreview(latest.current.input, scope, latest.current.at, true); };
+    const withdrawn = (event: StorageEvent) => {
+      if (event.key === RANKING_PREVIEW_KEY && event.newValue === null) {
+        latest.current = null;
+        setPreview(null);
+      }
+    };
     window.addEventListener(SCANNER_RESET, reset);
     window.addEventListener('pagehide', flush);
+    window.addEventListener('storage', withdrawn);
     return () => {
       window.removeEventListener(SCANNER_RESET, reset);
       window.removeEventListener('pagehide', flush);
+      window.removeEventListener('storage', withdrawn);
       flush();
     };
   }, [scope]);
@@ -142,7 +170,7 @@ export function useCachedRanking(input: PreviewInput) {
     if (!scope || criteria === null || interrupted || !live) { latest.current = null; return; }
     const at = Date.now();
     latest.current = { input, at };
-    if (last.current?.criteria === criteria && last.current.stream === data.streamId && last.current.matched === matched && at - last.current.at < 5_000) return;
+    if (matched && last.current?.criteria === criteria && last.current.stream === data.streamId && last.current.matched === matched && at - last.current.at < 5_000) return;
     last.current = { criteria, stream: data.streamId, at, matched };
     savePreview(input, scope, at);
   }, [input, scope, criteria, interrupted, live, matched]);
@@ -158,7 +186,7 @@ export function useCachedRanking(input: PreviewInput) {
       const stored = readPreview();
       if (stored && stored.stream === preview.stream && stored.scope === preview.scope && stored.criteria === preview.criteria
         && stored.savedAt === preview.savedAt && stored.generatedAt === preview.generatedAt) {
-        try { localStorage.removeItem(RANKING_PREVIEW_KEY); } catch { /* Optional. */ }
+        retirePreview(data);
       }
     }
     if (preview && (data && !waiting || criteria !== null && !visible)) setPreview(null);

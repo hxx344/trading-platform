@@ -55,17 +55,83 @@ async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit'
     reads.push({ name: response.url().split('/').pop(), status: response.status(), bytes: req.postDataBuffer().length, pairs: req.postDataJSON().pairs });
   });
   await page.addInitScript(() => {
-    window.EventSource = class { close() {} };
+    window.EventSource = class {
+      constructor(url) { if (url.endsWith('/perpetual/stream')) window.quoteStream = this; }
+      close() {}
+    };
     localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'funding' }));
     localStorage.setItem('market-monitor:perpetual-scanner-sort:v1', JSON.stringify({ column: 'roc', direction: 'desc' }));
     localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' }, shortVolume: { min: '1' } }));
   });
   await page.goto(site.origin + '/#/monitor');
-  return { page, reads, replace() {
+  return { page, reads, snapshot, replace() {
     amount = 1000;
     for (const [key, market] of catalog) catalog.set(key, { ...market, contractSize: 10 });
   } };
 }
+
+test('固定排行第二页保留展开币种，代表腿撤销后预览、暂停和核验使用新组合', async t => {
+  const { page, snapshot } = await scannerPage(t, 24, undefined, undefined, ['binance', 'bybit', 'okx']);
+  const matches = count => page.getByLabel('全量筛选状态').getByText('匹配 ' + count, { exact: true }).waitFor();
+  await matches(144);
+  await page.getByRole('button', { name: '立即重排' }).click();
+  await page.getByRole('button', { name: '固定顺序' }).click();
+  await page.getByRole('button', { name: '下一页' }).click();
+  const rows = page.locator('.scanner-table-wrap tbody tr.scanner-chart-row');
+  const preview = page.getByRole('complementary', { name: '组合快速查看' });
+  const children = page.locator('.scanner-table-wrap tr.scanner-group-child');
+  await rows.first().getByRole('button', { name: '展开 T020 的其他 5 个组合' }).click();
+  await children.nth(4).waitFor();
+  assert.match(await preview.innerText(), /T020[\s\S]*binance/);
+
+  // Lose one entire group on page one and the Bybit leg on page two.
+  // Binance/OKX remains verified across the change.
+  const frame = snapshot();
+  frame.quotes = frame.quotes.filter(q => q.base !== 'T000' && !(q.base === 'T020' && q.exchange === 'bybit'));
+  await page.evaluate(data => window.quoteStream.onmessage({ data: JSON.stringify(data) }), frame);
+  await matches(134);
+  assert.equal(await rows.count(), 4);
+  assert.equal(await children.count(), 1);
+  assert.match(await rows.first().innerText(), /T020/);
+  assert.equal(await rows.first().getAttribute('data-preview'), 'true');
+  assert.match(await preview.innerText(), /T020/);
+  assert.doesNotMatch(await preview.innerText(), /bybit/);
+  const label = await children.locator('.scanner-preview-toggle').getAttribute('aria-label');
+  const [, long, short] = label.match(/做多 (binance|okx) T020USDT，做空 (binance|okx) T020USDT/);
+  const series = page.waitForRequest(req => req.url().endsWith('/perpetual/quality') && req.postDataJSON().pairs.some(p => p.includeSeries));
+  await children.locator('.scanner-preview-toggle').click();
+  await preview.getByText('列表已暂停').waitFor();
+  assert.equal(await children.getAttribute('data-preview'), 'true');
+  assert.deepEqual(await preview.locator('.scanner-leg').allTextContents().then(legs => legs.map(s => s.match(/binance|okx/)?.[0])), [long, short]);
+  const selected = (await series).postDataJSON().pairs.filter(p => p.includeSeries);
+  assert.deepEqual(selected.map(p => [p.longKey, p.shortKey]), [[long + ':T020USDT', short + ':T020USDT']]);
+  await preview.getByRole('button', { name: '恢复列表' }).click();
+  await matches(144);
+  await preview.getByText('本页首行').waitFor();
+  assert.match(await preview.innerText(), /T020[\s\S]*binance/);
+  assert.doesNotMatch(await preview.innerText(), /bybit/);
+  assert.equal(await rows.first().getAttribute('data-preview'), 'true');
+  assert.equal(await children.count(), 5);
+
+  // Losing Binance instead requires a new registration for Bybit/OKX.
+  // During that read neither direction may be retained as an eligible row.
+  await page.getByRole('button', { name: '立即重排' }).click();
+  await preview.getByText('bybit', { exact: true }).waitFor();
+  const hold = Promise.withResolvers();
+  await page.route('**/perpetual/scanner-data', async route => { await hold.promise; await route.continue(); });
+  const pending = snapshot();
+  pending.quotes = pending.quotes.filter(q => q.base !== 'T000' && !(q.base === 'T020' && q.exchange === 'binance'));
+  try {
+    await page.evaluate(data => window.quoteStream.onmessage({ data: JSON.stringify(data) }), pending);
+    await matches(132);
+    assert.equal(await rows.filter({ hasText: 'T020' }).count(), 0);
+    assert.doesNotMatch(await preview.innerText(), /T020/);
+  } finally { hold.resolve(); }
+  await matches(134);
+  assert.equal(await rows.filter({ hasText: 'T020' }).count(), 2);
+  assert.equal(await rows.first().getAttribute('data-preview'), 'true');
+  assert.doesNotMatch(await rows.filter({ hasText: 'T020' }).first().innerText(), /binance/);
+});
 
 for (const size of [undefined, mobile]) test('满批筛选、尾批、清除与合约换代 ' + (size?.width ?? 1280), async t => {
   const { page, reads, replace } = await scannerPage(t, 31, size);

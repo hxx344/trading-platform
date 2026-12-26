@@ -16,13 +16,13 @@ interface ReadingOrder {
 /** A batch of quotes, a scanner backfill and a depth result can all change
  * rank independently. Give them one clock, independent of their arrival rate. */
 export function usePerpetualRankingOrder(
-  current: PerpetualSpread[], grouped: boolean, page: number, scope: object | null,
+  current: PerpetualSpread[], grouped: boolean, page: number, scope: object | null, paused: boolean,
   selectCards: (displayed?: ReadonlyMap<string, string>) => ReturnType<typeof shortlistOpportunities>,
 ) {
   const [fixed, setFixed] = useState(false);
   const [revision, reorder] = useReducer(value => value + 1, 0);
   const round = useMemo(() => ({}), [scope, revision]);
-  const active = scope !== null && current.length > 0;
+  const active = !paused && scope !== null && current.length > 0;
   useEffect(() => {
     if (!active || fixed) return;
     const timer = window.setTimeout(reorder, RANKING_INTERVAL_SECONDS * 1000);
@@ -40,13 +40,16 @@ export function usePerpetualRankingOrder(
   }, [current, grouped, page, active, round, selectCards]);
   // A deferred render that React discarded must never set the next reading order.
   useLayoutEffect(() => {
+    // Inspection may pin a card on page one. Never replace a manually fixed
+    // order with that temporary arrangement. On return only live matches apply.
+    if (paused && fixed) return;
     committed.current = active ? {
       round,
       rows: result.ranking.map(rankingKey),
       bases: result.groups?.map(group => group.base) ?? [],
       cards: new Map(result.shortlist.leaders.map(({ row }) => [row.base, rankingKey(row)])),
     } : null;
-  }, [active, round, result]);
+  }, [active, round, result, paused, fixed]);
 
   function changeFixed(next: boolean) {
     setFixed(next);

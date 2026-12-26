@@ -428,7 +428,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       varMetaByKey: activeVarMetaByKey, depthReport, qualities: sortQualities,
     });
   }, [paused, rangeSelection.matching, effectiveScannerSort, sortUsesAsyncTruth, truthSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, depthReport, sortQualities]);
-  const liveResults = opportunitiesActive && view === "rank" && !paused && !expired
+  const liveResults = opportunitiesActive && view === "rank" && !expired
     && !error && connection !== "error" && (data?.status === "live" || data?.status === "partial")
     && ranges.valid && search === filters.search;
   // Starring a row outside the favorites view should not move it.
@@ -437,14 +437,14 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const readingScope = useMemo(() => liveResults ? {} : null, [liveResults, data?.streamId, ranges, orderFilters,
     activeSort, scanner.groupByBase, scanner.categories, qualityBudget, truthPrefs, capitalAssumptions, varModeActive, varPrefs, hubPair]);
   const selectCards = useCallback((displayed?: ReadonlyMap<string, string>) => shortlistOpportunities(
-    readingScope && filters.priceMode === "book" ? truthSelection.matching : emptySpreads,
+    !paused && readingScope && filters.priceMode === "book" ? truthSelection.matching : emptySpreads,
     fundingSort, qualityBudget, now, data?.staleAfterMs ?? 30_000, {
       displayed, depthReport,
       scannerHistory: scannerRequirements.stability ? scannerData?.history : undefined,
       fundingStabilityFilter: stabilityFilterActive ? truthPrefs.fundingStability : null,
-    }), [readingScope, filters.priceMode, truthSelection.matching, fundingSort, qualityBudget, now, data?.staleAfterMs,
+    }), [paused, readingScope, filters.priceMode, truthSelection.matching, fundingSort, qualityBudget, now, data?.staleAfterMs,
     depthReport, scannerRequirements.stability, scannerData?.history, stabilityFilterActive, truthPrefs.fundingStability]);
-  const order = usePerpetualRankingOrder(liveRanking, view === "rank" && scanner.groupByBase, page, readingScope, selectCards);
+  const order = usePerpetualRankingOrder(liveRanking, view === "rank" && scanner.groupByBase, page, readingScope, paused, selectCards);
   const { ranking, groups, shortlist } = order;
   const sortPending = useMemo(() => paused || !effectiveScannerSort ? 0 : pendingScannerSortCount(ranking, effectiveScannerSort, {
     metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now,
@@ -915,7 +915,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       dataGeneratedAt={data?.generatedAt}
       dataStorageError={data?.storageError}
       statusText={statusText}
-      order={readingScope ? order : null}
+      order={!paused && readingScope ? order : null}
       transportText={transportText}
       totalItems={totalItems}
       view={view}
@@ -960,7 +960,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       marketMetricsError={marketMetricsError}
       now={now}
     >
-      {readingScope && filters.priceMode === 'book'
+      {!paused && readingScope && filters.priceMode === 'book'
         ? <PerpetualShortlist shortlist={shortlist} rowCount={truthSelection.matching.length} funding={fundingSort} budget={qualityBudget}
             venues={venues} now={now} readNow={readNow} pending={rangeSelection.pending + stabilitySelection.pending + truthSelection.pending}
             qualityReport={qualityReport} scannerHistory={scannerRequirements.stability ? scannerData?.history : undefined}

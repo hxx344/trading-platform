@@ -7,7 +7,7 @@ import { eventTopic } from '../src/mev/codec.ts';
 import { MORPHO_APY_USDC_MARKET_ID } from '../src/apyx/contracts.ts';
 import { formatAnalyticsExport } from '../src/service/analytics/export.ts';
 import { buildExternalArbReport } from '../src/service/analytics/external-arb/attribution.ts';
-import { ETH_ARB_CONTRACTS as ETH, type EthereumSyncOptions } from '../src/service/analytics/external-arb/ethereum-sync.ts';
+import { classifyAndBuildOnchainTxs, ETH_ARB_CONTRACTS as ETH, type EthereumSyncOptions } from '../src/service/analytics/external-arb/ethereum-sync.ts';
 import { DEBT_TOPICS, morphoInterest, readDebtEvent } from '../src/service/analytics/external-arb/morpho-interest.ts';
 import { addressHash, ExternalArbStore } from '../src/service/analytics/external-arb/store.ts';
 import { syncWalletHistory } from '../src/service/analytics/external-arb/wallet-history.ts';
@@ -111,6 +111,9 @@ test('Morpho 拒绝错市场、错借款人、撤销、清算和超额份额，�
   const calc = (...rows: OnchainTxRow[]) => morphoInterest(rows, null, new Set());
   assert.equal(calc(borrow, partial).closedInterestCostUsd, null);
   assert.equal(calc(borrow, partial).openCycles, 1);
+  const gap = { ...emptyWalletRow(opts, id(8), 8, NOW), methodId: '0x50d8cd4b', usdcDelta: 50, action: 'borrow' };
+  assert.equal(calc(borrow, gap, partial, closed).closedCycles, 0);
+  assert.equal(calc(borrow, gap, partial, closed).closedInterestCostUsd, null);
   assert.equal(calc(borrow, partial, closed, { ...emptyWalletRow(opts, id(4), 4, NOW), usdcDelta: -80000 }).closedInterestCostUsd, 2);
   assert.equal(calc(borrow, event('repay', 4, 101, 1002n)).closedInterestCostUsd, null);
   assert.equal(calc(borrow, event('liquidate', 2, 1, 1n), partial, closed).closedInterestCostUsd, null);
@@ -132,8 +135,8 @@ test('全历史分批重启安全续读，单块满页、NFT 失败、旧库误�
     if (action !== 'tokentx') return ok([]);
     const start = Number(q.get('startblock'));
     starts.push(start);
-    if (phase >= 2) return ok([]);
-    return ok(Array.from({ length: 1000 }, (_, i) => {
+    if (phase === 2 || phase === 3) return ok([]);
+    return ok(Array.from({ length: phase === 4 ? 1 : 1000 }, (_, i) => {
       const n = Math.max(start, 1) + (phase ? i : 0);
       return { hash: id(n), from: other, to: wallet, contractAddress: ETH.apxUsd, tokenDecimal: 18, value: '1000000000000000000',
         timeStamp: seconds(600) + n, transactionIndex: '1', blockNumber: n };
@@ -161,8 +164,12 @@ test('全历史分批重启安全续读，单块满页、NFT 失败、旧库误�
   await syncWalletHistory({ ...opts(), signal: AbortSignal.abort() });
   assert.equal(store.getCursor(main)?.cursorMs, 0);
   await syncWalletHistory(opts());
+  assert.equal(store.getCursor(main)?.status, 'error', '第 1999 块已有证据，跨轮空读不能宣称完整');
+  assert.equal(store.getCursor(main)?.cursorBlock, 1998);
+  phase++;
+  await syncWalletHistory(opts());
   assert.equal(store.getCursor(main)?.status, 'ok');
-  assert.equal(store.getCursor(main)?.recordCount, 1998);
+  assert.equal(store.getCursor(main)?.recordCount, 1999);
   assert.equal(starts.at(-1), 1999);
 });
 
@@ -281,14 +288,175 @@ test('Ethereum → BSC 兑换 → Ethereum，CCIP 跨两条消息原价结转，
   }
   const rows = [...store.walletEvents(main), ...store.walletEvents(bsc)];
   assert.equal(bridgePairs([...rows, ...store.walletEvents(bsc)]).size, 0);
+  const send = rows.find(r => r.txHash === id(2))!;
+  for (const extra of [
+    [{ contractAddress: other, tokenSymbol: 'DAI', from: other, to: wallet, value: 10000 }],
+    [{ contractAddress: ETH.usdc, tokenSymbol: 'USDC', from: wallet, to: other, value: 10 },
+      { contractAddress: ETH.usdt, tokenSymbol: 'USDT', from: other, to: wallet, value: 10 }],
+  ]) {
+    const mixed = classifyAndBuildOnchainTxs({ walletAddress: wallet, priorHasHistory: true, dedupKeys,
+      ethPriceUsd: null, nftTransfers: [], normalTxs: [], tokenTransfers: [
+        { contractAddress: ETH.apxUsd, tokenSymbol: 'apxUSD', from: wallet, to: ETH.ccipApxPool, value: 100 }, ...extra,
+      ].map(r => ({ ...r, hash: id(2), blockNumber: 2, timeStamp: send.tsMs / 1000, tokenDecimal: 18 })) })[0]!;
+    assert.equal(mixed.action, 'ambiguous');
+    assert.equal(bridgePairs([mixed, ...store.walletEvents(bsc)]).size, 0);
+  }
+  const bscSale = store.walletEvents(bsc).find(r => r.txHash === id(4))!;
+  const bscCursor = store.getCursor(bsc)!;
+  const sell = { ...bscSale, txHash: id(44), blockNumber: 9, tsMs: NOW - DAY, apxDelta: -1, apyDelta: 0, usdcDelta: 1 };
+  store.saveWalletPage({ ...bscCursor, cursorBlock: 9 }, 9, [sell]);
+  assert.equal(report(store, '7d').apyxOnchainArb.summary.dataQuality, 'partial');
+  assert.ok(report(store, '7d').warnings.some(s => s.includes('BNB Gas')));
   assert.equal(bridgePairs(rows.map(r => r.chain === 'bsc' ? { ...r, walletHash: addressHash(other) } : r)).size, 0);
   bad = true;
   await syncWalletHistory(opts);
   assert.equal(report(store).apyxOnchainArb.unmatchedSellCount, 1);
-  assert.equal(report(store).apyxOnchainArb.ccipIsolation.carriedCount, 1);
+  assert.equal(store.getCursor(bsc)?.status, 'error', '两次消息数量相差 1 wei 时保留旧证据并隔离');
+  assert.equal(report(store).apyxOnchainArb.ccipIsolation.carriedCount, 0);
   store.deleteWatchWallet(w.id);
   for (const key of [main, debt, bsc]) {
     assert.equal(store.getCursor(key), null);
     assert.deepEqual(store.walletEvents(key), []);
   }
+});
+
+test('稳定币部分退出按已撤份额释放本金，同一 NFT 分两次结清的损益归入实际时段', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const pool = ETH.uniV4PoolManager;
+  const flows = [transfer(ETH.usdc, wallet, other, 1, 100, 20), transfer(ETH.apxUsd, other, wallet, 1, 100, 20),
+    transfer(ETH.apxUsd, wallet, pool, 2, 100, 15), transfer(ETH.usdc, pool, wallet, 3, 60, 12),
+    transfer(ETH.usdc, pool, wallet, 4, 40, 1)];
+  const opts = options(store, async (url, init) => {
+    if (init?.method === 'POST') return rpc(init.body, {
+      [id(2)]: [v4Change(100, 1)], [id(3)]: [v4Change(-50, 1)], [id(4)]: [v4Change(-50, 1)],
+    });
+    const action = new URL(String(url)).searchParams.get('action');
+    if (action === 'getblocknobytime') return ok(12);
+    if (action === 'tokennfttx') return ok([{ ...flows[2], contractAddress: ETH.uniV4PosManager,
+      tokenID: '1', from: zero, to: wallet }]);
+    return ok(action === 'tokentx' ? flows : []);
+  });
+  await syncWalletHistory(opts);
+  assert.equal(report(store).apyxOnchainArb.summary.netPnlUsd, 0);
+  assert.equal(report(store, '7d').apyxOnchainArb.summary.netPnlUsd, -10);
+});
+
+test('直接 apx 换 apy 保留成本，借还落在相同兑换哈希仍有独立费用行，限流与空读不抹除旧利息', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  let phase = 0;
+  const logs = [log('borrow', 1, 9, 100e6, 10n), log('repay', 5, 5, 103e6, 10n)];
+  const swaps = [transfer(ETH.usdc, wallet, other, 2, 100), transfer(ETH.apxUsd, other, wallet, 2, 100),
+    transfer(ETH.apxUsd, wallet, ETH.apyUsd, 3, 100), transfer(ETH.apyUsd, zero, wallet, 3, 90),
+    transfer(ETH.apyUsd, wallet, other, 5, 90), transfer(ETH.usdc, other, wallet, 5, 110)];
+  const opts = options(store, async url => {
+    const q = new URL(String(url)).searchParams;
+    if (q.get('action') === 'getblocknobytime') return ok(12 + phase);
+    if (q.get('action') === 'getLogs') {
+      if (phase === 2) return Response.json({}, { status: 429 });
+      return ok(phase ? [] : logs.filter(l => l.topics[0] === q.get('topic0')));
+    }
+    return ok(q.get('action') === 'tokentx' ? swaps : []);
+  });
+  await syncWalletHistory(opts);
+  const view = report(store, '7d');
+  assert.equal(view.apyxOnchainArb.summary.netPnlUsd, 7);
+  const exported = JSON.parse(formatAnalyticsExport(view, 'external-arb', 'json').body).rows;
+  assert.equal(exported.find((r: { venue_or_protocol: string }) => r.venue_or_protocol === 'morpho_blue').net_pnl_usd, -3);
+  for (phase = 1; phase <= 2; phase++) {
+    await syncWalletHistory(opts);
+    const partial = report(store).apyxOnchainArb;
+    assert.equal(partial.morphoStatus.closedInterestCostUsd, 3);
+    assert.equal(partial.morphoStatus.pendingWallets, 1);
+    assert.equal(store.walletEvents(debt).length, 2);
+    assert.equal(partial.summary.netPnlUsd, null);
+    assert.equal(partial.summary.feesUsd, null);
+  }
+});
+
+test('BSC 同块密集 81 笔跨轮按交易续读，翻页缺重叠拒收', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const operations = Array.from({ length: 101 }, (_, i) => ({ transactionHash: id(101 - i),
+    timestamp: seconds(5) - i, tokenInfo: { address: BSC_TOKENS.apxUSD } }));
+  let phase = 0;
+  let n = 0;
+  const opts = options(store, async (url, init) => {
+    const u = new URL(String(url));
+    if (u.hostname === 'api.binplorer.com') {
+      if (phase === 0) return Response.json({ operations: operations.slice(0, 100) });
+      if (phase === 1) return Response.json({ operations: operations.slice(100) });
+      return Response.json({ operations: operations.slice(99) });
+    }
+    if (u.hostname === 'api.ccip.chain.link') return Response.json({ data: [], pagination: { hasNextPage: false } });
+    if (init?.method === 'POST') return Response.json(JSON.parse(String(init.body)).map((q: { id: number; params: string[] }) => {
+      n++;
+      const hash = q.params[0]!;
+      const base = { transactionHash: hash, blockHash: id(555), blockNumber: Math.ceil(Number(hash) / 3), transactionIndex: Number(hash) % 3 };
+      return { id: q.id, result: { ...base, status: '0x1', logs: [{ ...base, logIndex: 0, address: BSC_TOKENS.apxUSD,
+        topics: [eventTopic('Transfer(address,address,uint256)'), topic(other), topic(wallet)], data: id(5) }] } };
+    }));
+    const action = u.searchParams.get('action');
+    if (action === 'getblocknobytime') return ok(12);
+    return ok(action === 'tokentx' ? [transfer(ETH.apxUsd, wallet, ETH.ccipApxPool, 1, 1)] : []);
+  });
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(bsc)?.status, 'error');
+  phase++;
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(bsc)?.status, 'error', '缺少重叠秒，不得跳页');
+  phase++;
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(bsc)?.status, 'partial');
+  assert.equal(n, 80);
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(bsc)?.status, 'ok');
+  assert.equal(n, 101);
+  assert.equal(store.getCursor(bsc)?.recordCount, 101);
+});
+
+test('拒绝同页有编号的重复转账、跨源区块冲突，保留无编号同额拆单和重叠区间的旧证据', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const base = transfer(ETH.apxUsd, other, wallet, 1, 50);
+  const buy = transfer(ETH.usdc, wallet, other, 1, 100);
+  const sale = [transfer(ETH.apxUsd, wallet, other, 2, 100), transfer(ETH.usdc, other, wallet, 2, 110)];
+  let phase = 0;
+  const opts = options(store, async url => {
+    const action = new URL(String(url)).searchParams.get('action');
+    if (action === 'getblocknobytime') return ok(12);
+    if (action === 'txlist' && phase === 1) return ok([{ ...base, blockNumber: 2 }]);
+    if (action !== 'tokentx') return ok([]);
+    const item = phase === 0 ? { ...base, logIndex: 18 } : base;
+    return ok([buy, item, item, ...phase === 3 ? [] : sale]);
+  });
+  for (phase = 0; phase < 2; phase++) {
+    await syncWalletHistory(opts);
+    assert.equal(store.getCursor(main)?.status, 'error');
+    assert.equal(store.getCursor(main)?.cursorMs, 0);
+  }
+  await syncWalletHistory(opts);
+  assert.equal(report(store).apyxOnchainArb.summary.netPnlUsd, 10);
+  phase++;
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(main)?.status, 'error');
+  assert.equal(store.walletEvents(main).length, 2);
+  assert.equal(report(store).apyxOnchainArb.summary.dataQuality, 'partial');
+});
+
+test('没有目标资产的钱包不能把无关 Merkl 奖励或 USDT 借款归到 Apyx', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const opts = options(store, async url => {
+    const action = new URL(String(url)).searchParams.get('action');
+    if (action === 'getblocknobytime') return ok(120);
+    if (action === 'txlist') return ok([{ from: wallet, to: ETH.morphoBlue, blockNumber: 2, hash: id(2), timeStamp: seconds(8), methodId: '0x50d8cd4b' }]);
+    return ok(action === 'tokentx' ? [transfer(ETH.usdc, ETH.merklDistributor, wallet, 1, 19500),
+      { ...transfer(ETH.usdt, ETH.morphoBlue, wallet, 2, 50), tokenDecimal: 6 }] : []);
+  });
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(main)?.status, 'ok');
+  assert.equal(report(store).apyxOnchainArb.summary.enabled, false);
+  assert.equal(report(store).apyxOnchainArb.morphoStatus.pendingCount, 0);
 });

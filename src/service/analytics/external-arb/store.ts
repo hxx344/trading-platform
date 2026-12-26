@@ -821,11 +821,33 @@ export class ExternalArbStore {
   }
 
   // 仅替换三类流水和必要回执均已读完的区块。游标和行同事务发布，回滚不损坏旧窗口。
-  saveWalletPage(cursor: SyncCursorRecord, from: number, rows: readonly OnchainTxRow[]): void {
+  saveWalletPage(cursor: SyncCursorRecord, from: number, rows: readonly OnchainTxRow[], boundary?: string[]): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const key = cursor.streamKey;
+      const incoming = new Map(rows.map(r => [r.txHash, r]));
+      const previous = this.db.prepare('SELECT payload FROM wallet_events_v2 WHERE stream_key = ? AND block_number >= ?');
+      for (const item of previous.iterate(key, from)) {
+        const old = JSON.parse(String(item.payload)) as OnchainTxRow;
+        const fresh = incoming.get(old.txHash);
+        if (!fresh || old.blockNumber !== fresh.blockNumber || old.tsMs !== fresh.tsMs
+          || old.txStatus !== fresh.txStatus || old.usdcDelta !== fresh.usdcDelta
+          || old.apxDelta !== fresh.apxDelta || old.apyDelta !== fresh.apyDelta
+          || old.lpPositionKey !== fresh.lpPositionKey || old.lpLiquidityDelta !== fresh.lpLiquidityDelta
+          || JSON.stringify(old.debtEvents) !== JSON.stringify(fresh.debtEvents)
+          || (old.bridge && JSON.stringify(old.bridge) !== JSON.stringify(fresh.bridge))
+          || old.otherTokenFlowsJson !== fresh.otherTokenFlowsJson) throw new Error('历史重读缺少既有证据或发生冲突');
+        fresh.automatedSource ??= old.automatedSource;
+        if (fresh.gasUsd == null && old.gasUsd != null) {
+          fresh.gasUsd = old.gasUsd;
+          fresh.ethPriceUsd = old.ethPriceUsd;
+        }
+      }
       this.upsertCursor(cursor);
+      if (!cursor.truncated) this.saveHistoryResume(key, null);
+      else if (boundary) this.saveHistoryResume(key, {
+        fromMs: 0, untilMs: 0, frontier: cursor.cursorBlock + 1, page: 'wallet', boundaryKeys: boundary,
+      });
       this.db.prepare('DELETE FROM wallet_events_v2 WHERE stream_key = ? AND block_number >= ?').run(key, from);
       const insert = this.db.prepare('INSERT INTO wallet_events_v2 VALUES (?, ?, ?, ?, ?)');
       for (const row of rows) {

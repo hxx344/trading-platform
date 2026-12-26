@@ -4,7 +4,8 @@ import { readJsonResponse } from '../../../vendor/response.mjs';
 import { isObj } from '../types.ts';
 import { ETH_ARB_CONTRACTS as ETH, type EthereumSyncOptions, ExplorerRateLimitError, sleep, TokenAmount } from './ethereum-sync.ts';
 import { receipts, type Receipt } from './wallet-receipts.ts';
-import { emptyWalletRow, runWalletStream } from './wallet-page.ts';
+import { addressHash } from './store.ts';
+import { emptyWalletRow, runWalletStream, verifyBoundary } from './wallet-page.ts';
 import type { BridgeProof, OnchainTxRow, SyncCursorRecord } from './types.ts';
 
 // https://github.com/apyx-labs · https://bscscan.com/token/0x9cd57d3685e6868cacaa8bdcaaf52cbdebf4fa25
@@ -86,8 +87,9 @@ async function bscIndex(opts: EthereumSyncOptions, prev: SyncCursorRecord, endMs
   const times = new Map<string, number>();
   for (const key of saved?.boundaryKeys ?? []) times.set(key.slice(0, 66), Number(key.slice(67)));
   let frontier = saved?.frontier ?? Math.floor(until / 1000) + 1;
+  let boundary: string[] = saved?.page ? JSON.parse(saved.page) : [];
   const persist = () => opts.store.saveHistoryResume(prev.streamKey, {
-    fromMs: since, untilMs: until, frontier, page: 'bsc', boundaryKeys: [...times].map(([h, t]) => h + ':' + t),
+    fromMs: since, untilMs: until, frontier, page: JSON.stringify(boundary), boundaryKeys: [...times].map(([h, t]) => h + ':' + t),
   });
   for (let i = 0; frontier && i < 6; i++) {
     await sleep(opts.spacingMs ?? 650, opts.signal);
@@ -95,6 +97,10 @@ async function bscIndex(opts: EthereumSyncOptions, prev: SyncCursorRecord, endMs
     url.search = new URLSearchParams({ apiKey: 'freekey', limit: '100', timestamp: String(frontier) }).toString();
     const { operations } = await json(opts, url);
     if (!Array.isArray(operations) || operations.length > 100) throw new Error('BSC 格式不符');
+    const key = (op: typeof operations[number]) => addressHash(JSON.stringify([
+      op.transactionHash, op.timestamp, op.tokenInfo?.address, op.from, op.to, op.rawValue ?? op.value,
+    ]));
+    verifyBoundary(boundary, operations.map(key));
     let oldest = frontier;
     for (const op of operations) {
       const time = Number(op?.timestamp);
@@ -106,7 +112,7 @@ async function bscIndex(opts: EthereumSyncOptions, prev: SyncCursorRecord, endMs
       times.set(hash, time * 1000);
     }
     if (operations.length === 100 && oldest + 1 >= frontier) throw new Error('BSC 单秒满页');
-    if (saved?.frontier && !operations.length || i > 0 && !operations.length) throw new Error('BSC 缺少重叠页');
+    boundary = operations.filter(op => Number(op.timestamp) === oldest).map(key);
     frontier = operations.length < 100 || oldest * 1000 < since ? 0 : oldest + 1;
     persist();
   }
@@ -116,12 +122,13 @@ async function bscIndex(opts: EthereumSyncOptions, prev: SyncCursorRecord, endMs
 export function bscRow(opts: EthereumSyncOptions, hash: string, tsMs: number, proof: Receipt) {
   const owner = '0x' + opts.address.toLowerCase().slice(2).padStart(64, '0');
   const amounts = { apxUSD: 0n, apyUSD: 0n, sUSDat: 0n, stable: 0n };
-  let other = false;
+  let other = false, stableFlow = false;
   for (const { address, topics, data } of proof.logs) {
     if (topics[0] !== TRANSFER || topics[1] === topics[2] || topics[1] !== owner && topics[2] !== owner) continue;
     const token = STABLE.has(address) ? 'stable' : CORE.find(k => BSC_TOKENS[k] === address);
     if (!token) { other = true; continue; }
     if (data.length !== 66 || topics.length !== 3) throw new Error('BSC 代币日志不符');
+    if (token === 'stable' && BigInt(data)) stableFlow = true;
     amounts[token] += BigInt(data) * (topics[1] === owner ? -1n : 1n);
   }
   const exact = (n: bigint) => new TokenAmount(n.toString()).div('1e18').toFixed();
@@ -132,7 +139,7 @@ export function bscRow(opts: EthereumSyncOptions, hash: string, tsMs: number, pr
   row.chain = 'bsc';
   row.txIndex = proof.txIndex;
   row.protocol = swap ? 'bsc_swap' : 'transfer';
-  row.action = swap ? 'swap' : other ? 'ambiguous' : 'transfer';
+  row.action = swap ? 'swap' : other || stableFlow ? 'ambiguous' : 'transfer';
   row.usdcDelta = Number(bridgeAmounts.stable);
   row.apxDelta = Number(bridgeAmounts.apx);
   row.apyDelta = Number(bridgeAmounts.apy);
@@ -147,7 +154,12 @@ export async function syncBridgeHistory(opts: EthereumSyncOptions, endMs: number
     const links = await messages(opts);
     const rows = new Map<string, OnchainTxRow>();
     for (const r of opts.store.walletEvents(prev.streamKey)) {
-      if (r.tsMs < since || times.get(r.txHash) === r.tsMs && r.blockNumber < prev.cursorBlock - 50) rows.set(r.txHash, r);
+      if (r.tsMs >= since && times.get(r.txHash) !== r.tsMs) {
+        opts.store.saveHistoryResume(prev.streamKey, null);
+        throw new Error('BSC 增量缺少旧交易');
+      }
+      // 同一批固定的索引按哈希续读，避免密集成交反复卡在最后 50 块。
+      if (r.tsMs < since || prev.truncated && !prev.cursorMs || r.blockNumber < prev.cursorBlock - 50) rows.set(r.txHash, r);
     }
     const missing = [...times].filter(([h]) => !rows.has(h)).sort((a, b) => a[1] - b[1]);
     const batch = missing.slice(0, 80);
@@ -158,6 +170,7 @@ export async function syncBridgeHistory(opts: EthereumSyncOptions, endMs: number
       last = Math.max(last, row.blockNumber);
       firstMs = Math.min(firstMs || Infinity, row.tsMs);
       row.bridge = links.get(row.txHash);
+      if (row.bridge && row.protocol === 'bsc_swap') { row.protocol = 'transfer'; row.action = 'ambiguous'; }
     }
     return { from: 0, last, firstMs, rows: [...rows.values()], more: missing.length > batch.length, endMs: until };
   });

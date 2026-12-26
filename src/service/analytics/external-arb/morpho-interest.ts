@@ -51,19 +51,19 @@ export function morphoInterest(rows: readonly OnchainTxRow[], start: number | nu
     if (row.txStatus !== 1 || row.chain === 'bsc' || (row.protocol !== 'morpho_blue' && !row.debtEvents?.length)) continue;
     const inWindow = start === null || row.tsMs >= start;
     const automated = row.automatedSource !== null || excluded.has(row.txHash.toLowerCase());
-    if (!row.debtEvents?.length) {
-      if (automated) continue;
-      if (row.debtEvents || row.action === 'non_debt') {
-        if (inWindow) nonDebt++;
-      } else if (row.usdcDelta !== 0 || row.action !== 'collateral') {
-        pendingCount++;
-      }
-      continue;
-    }
     const w = wallets.get(row.walletHash) ?? {
       shares: 0n, principal: 0n, borrowed: 0n, openedAt: row.tsMs, wallet: row.walletRef, blocked: false,
     };
     wallets.set(row.walletHash, w);
+    if (!row.debtEvents?.length) {
+      if (row.debtEvents || row.action === 'non_debt') {
+        if (inWindow) nonDebt++;
+      } else if (row.usdcDelta !== 0 || row.action !== 'collateral') {
+        w.blocked = true;
+        if (!automated) pendingCount++;
+      }
+      continue;
+    }
     for (const e of row.debtEvents) {
       const assets = BigInt(e.assets), shares = BigInt(e.shares);
       if (automated || e.kind === 'liquidate' || (e.kind === 'repay' && shares > w.shares)) w.blocked = true;

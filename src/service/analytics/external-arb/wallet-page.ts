@@ -13,7 +13,18 @@ export function emptyWalletRow(opts: EthereumSyncOptions, txHash: string, blockN
   };
 }
 
-export type Page = { from: number; last: number; firstMs: number; rows: OnchainTxRow[]; more: boolean; endMs?: number };
+export type Page = { from: number; last: number; firstMs: number; rows: OnchainTxRow[]; more: boolean; endMs?: number; boundary?: string[] };
+
+// 按多重集核对，避免无 logIndex 的同额拆单被误判为重复。
+export function verifyBoundary(known: readonly string[], received: readonly string[]) {
+  const counts = new Map<string, number>();
+  for (const value of received) counts.set(value, (counts.get(value) ?? 0) + 1);
+  for (const value of known) {
+    const available = counts.get(value) ?? 0;
+    if (!available) throw new Error('回补缺少上一页边界');
+    counts.set(value, available - 1);
+  }
+}
 
 export async function runWalletStream(opts: EthereumSyncOptions, name: 'eth:wallet' | 'eth:debt' | 'bsc:wallet',
   endMs: number, read: (prev: SyncCursorRecord) => Promise<Page | null>) {
@@ -35,7 +46,8 @@ export async function runWalletStream(opts: EthereumSyncOptions, name: 'eth:wall
         errorSummary: '正在按时间倒序核对 BSC 历史，下一轮继续' });
       return;
     }
-    if (page.last < prev.cursorBlock || page.more && page.last === prev.cursorBlock || endMs < prev.cursorMs)
+    const added = name === 'bsc:wallet' && page.rows.length > prev.recordCount;
+    if (page.last < prev.cursorBlock || page.more && page.last === prev.cursorBlock && !added || endMs < prev.cursorMs)
       throw new Error('钱包回补未前进');
     const first = Math.min(prev.walletFirstMs || Infinity, page.firstMs || Infinity);
     opts.store.saveWalletPage({
@@ -43,8 +55,7 @@ export async function runWalletStream(opts: EthereumSyncOptions, name: 'eth:wall
       walletFirstMs: Number.isFinite(first) ? first : 0, lastSuccessAt: opts.now(), cooldownUntil: 0,
       status: page.more ? 'partial' : 'ok', truncated: page.more,
       errorSummary: page.more ? '已从首笔回补至区块 ' + page.last + '，下轮继续' : null,
-    }, page.from, page.rows);
-    if (!page.more) opts.store.saveHistoryResume(streamKey, null);
+    }, page.from, page.rows, page.boundary);
   } catch (error) {
     if (opts.signal?.aborted && opts.signal.reason?.name !== 'TimeoutError') return;
     const limited = error instanceof ExplorerRateLimitError;

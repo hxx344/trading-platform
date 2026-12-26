@@ -100,7 +100,8 @@ function buildTable(
         // 页面以负数展示已结清利息。导出沿用汇总的费用口径，仅扣一次。
         const interest = p.protocol === 'morpho_blue' ? externalArb.apyxOnchainArb.morphoStatus.closedInterestCostUsd : null;
         const gross = interest === null ? p.matchedRealizedUsd : 0;
-        const debtPending = p.protocol === 'morpho_blue' && externalArb.apyxOnchainArb.morphoStatus.pendingCount;
+        const debt = externalArb.apyxOnchainArb.morphoStatus;
+        const debtPending = p.protocol === 'morpho_blue' && (debt.pendingCount || debt.pendingWallets);
         const costs = p.gasUsd === null || debtPending ? null : round2(p.gasUsd + (interest ?? 0));
         const net = gross === null || costs === null ? null : round2(gross - costs);
         rows.push({

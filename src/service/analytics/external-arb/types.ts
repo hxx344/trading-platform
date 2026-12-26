@@ -490,6 +490,7 @@ export interface ExternalArbReport {
       openDebtUsdc: number;
       closedInterestCostUsd: number | null;
       pendingCount?: number;
+      pendingWallets?: number;
       closedCycles?: number;
       openCycles?: number;
       cycles?: Array<{ wallet: string; openedAt: number; closedAt: number | null; borrowed: number; repaid: number; interest: number | null }>;

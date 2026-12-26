@@ -892,13 +892,15 @@ export const ExternalArbPanel = memo(function ExternalArbPanel({
                   <article className="an-ext-stat">
                     <span className="an-ext-stat-label">Morpho 已结清利息 · apyUSD / USDC</span>
                     <span className="an-ext-stat-val">
-                      {data.apyxOnchainArb.morphoStatus.pendingCount ? '待核' :
+                      {data.apyxOnchainArb.morphoStatus.pendingCount || data.apyxOnchainArb.morphoStatus.pendingWallets ? '待核' :
                         formatUsd(data.apyxOnchainArb.morphoStatus.closedInterestCostUsd)}
                     </span>
                     <span className="an-ext-stat-sub">
                       {data.apyxOnchainArb.morphoStatus.pendingCount
                         ? <>{data.apyxOnchainArb.morphoStatus.pendingCount} 笔待核 · 费用与净额留空</>
-                        : <>期内借入 {formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}
+                        : data.apyxOnchainArb.morphoStatus.pendingWallets
+                          ? <>借还事件未与钱包同步 · 费用与净额留空</>
+                          : <>期内借入 {formatUsd(data.apyxOnchainArb.morphoStatus.borrowedUsdc)}
                           {' · '}归还 {formatUsd(data.apyxOnchainArb.morphoStatus.repaidUsdc)}
                           {' · '}结清 {data.apyxOnchainArb.morphoStatus.closedCycles ?? 0} 个周期</>}
                     </span>

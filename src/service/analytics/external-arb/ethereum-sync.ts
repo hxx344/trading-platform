@@ -599,7 +599,7 @@ export function classifyAndBuildOnchainTxs(input: {
 
     let stable = new TokenAmount(0), apx = new TokenAmount(0), apy = new TokenAmount(0), susdat = new TokenAmount(0);
     const otherFlows: Record<string, number> = {};
-    let hasOtherTransfer = false;
+    let hasOtherTransfer = false, hasStableFlow = false;
 
     for (const ev of list) {
       // 自转交易（from === to === wallet）净变化为 0，严禁错算为单边净流入
@@ -608,6 +608,7 @@ export function classifyAndBuildOnchainTxs(input: {
       if (sign === 0) continue;
       const signedVal = new TokenAmount(ev.value).times(sign);
       if (STABLE_TOKEN_ADDRESSES.has(ev.contractAddress)) {
+        if (!signedVal.isZero()) hasStableFlow = true;
         stable = stable.plus(signedVal);
       } else if (ev.contractAddress === ETH_ARB_CONTRACTS.apxUsd) {
         apx = apx.plus(signedVal);
@@ -760,6 +761,7 @@ export function classifyAndBuildOnchainTxs(input: {
     }
 
     // 不能用按符号合并、舍入后的附加流水证明只收付了稳定币。保留可定位的 NFT 编号供成本待核。
+    if (ccipFlagged && (hasOtherTransfer || hasStableFlow)) action = 'ambiguous';
     if (input.replay && nftLp && lpTransfers.length === 1) {
       const nft = lpTransfers[0]!;
       if (nft.from === ZERO_ADDR && nft.to === wallet) action = 'lp_mint';
@@ -862,6 +864,40 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
   }
   signal?.throwIfAborted();
   // 三类接口的分页边界可能不同，只合并全部已读到的区块。
+  if (strict) {
+    const seenLogs = new Set<string>(), seenTx = new Set<string>();
+    const identities = new Map<string, { block: number; ts: number; index?: number }>();
+    const blocks = new Map<number, Map<string, number | undefined>>();
+    for (const source of [tokenRes, txRes, nftRes]) for (const row of source.rows) {
+      if (!isObj(row)) throw new Error('钱包流水格式有误');
+      const hash = String(row.hash).toLowerCase(), block = Number(row.blockNumber), ts = Number(row.timeStamp);
+      const index = row.transactionIndex == null ? undefined : Number(row.transactionIndex);
+      const prev = identities.get(hash);
+      if (!Number.isSafeInteger(ts) || (index !== undefined && (!Number.isSafeInteger(index) || index < 0))
+        || (prev && (prev.block !== block || prev.ts !== ts
+          || index !== undefined && prev.index !== undefined && prev.index !== index))) throw new Error('同一交易的区块或顺序不符');
+      identities.set(hash, { block, ts, index: index ?? prev?.index });
+      const orders = blocks.get(block) ?? new Map<string, number | undefined>();
+      orders.set(hash, index ?? prev?.index);
+      blocks.set(block, orders);
+      if (source === txRes) {
+        if (seenTx.has(hash)) throw new Error('重复普通交易');
+        seenTx.add(hash);
+      } else if (row.logIndex != null) {
+        const n = Number(row.logIndex), key = block + ':' + n;
+        if (!Number.isSafeInteger(n) || n < 0 || seenLogs.has(key)) throw new Error('重复或无效日志序号');
+        seenLogs.add(key);
+      }
+    }
+    for (const orders of blocks.values()) {
+      if (orders.size > 1 && (new Set(orders.values()).size !== orders.size || [...orders.values()].includes(undefined))) {
+        throw new Error('同块交易顺序不明');
+      }
+    }
+    for (const source of [tokenRes, txRes, nftRes]) for (const row of source.rows) {
+      if (isObj(row)) row.transactionIndex ??= identities.get(String(row.hash).toLowerCase())?.index;
+    }
+  }
   const incomplete = [tokenRes, txRes, nftRes].filter(result => result.truncated);
   const safeEnd = incomplete.length ? Math.min(...incomplete.map(result => result.safeMaxBlock)) : Infinity;
   const tokenTransfers: RawTokenTransfer[] = [];
@@ -936,7 +972,17 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
   const truncated = incomplete.length > 0 || nftFailed;
   const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
     : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
-  return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg };
+  const boundary = (block: number) => {
+    const keys: string[] = [];
+    for (const [action, result] of [['tokentx', tokenRes], ['txlist', txRes], ['tokennfttx', nftRes]] as const) {
+      for (const raw of result.rows) if (isObj(raw) && Number(raw.blockNumber) === block) {
+        keys.push(addressHash(JSON.stringify([action, raw.hash, raw.from, raw.to, raw.contractAddress,
+          raw.tokenID, raw.value, raw.timeStamp, raw.transactionIndex])));
+      }
+    }
+    return keys;
+  };
+  return { tokenTransfers, normalTxs, nftTransfers, nextCursorBlock, truncated, nftFailed, nftErrorMsg, boundary };
 }
 
 export async function syncEthereumAddress(opts: EthereumSyncOptions): Promise<void> {

@@ -10,6 +10,7 @@ import Decimal from '../../../vendor/decimal.mjs';
 import { errorSummary, isObj, round4, strOrNull } from '../types.ts';
 import { addressHash, type ExternalArbStore } from './store.ts';
 import { queueHistoryStart, savePrefix } from './time-windows.ts';
+import { methodSelector, sourceKey, WalletFacts } from './wallet-evidence.ts';
 import {
   maskEvmAddress,
   type ExternalArbDedupKeys,
@@ -299,7 +300,7 @@ async function fetchExplorerAction(
   signal?: AbortSignal,
   endBlock = 99_999_999,
   strict = false,
-): Promise<{ rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number }> {
+): Promise<{ rows: unknown[]; overlaps?: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number }> {
   const providers = explorerProviders(etherscanApiKey);
 
   let lastError: unknown = new Error('无可用 Ethereum 浏览器源');
@@ -307,7 +308,7 @@ async function fetchExplorerAction(
   for (const provider of providers) {
     if (signal?.aborted) throw signal.reason ?? new Error('aborted');
     try {
-      const all: unknown[] = [];
+      const all: unknown[] = [], overlaps: unknown[] = [];
       let prevBoundaryCounts = new Map<string, number>();
       let truncated = false;
       let currentStartBlock = Math.max(0, startBlock);
@@ -346,12 +347,13 @@ async function fetchExplorerAction(
         for (const item of batch) {
           const rawBn = isObj(item) ? Number(item.blockNumber ?? 0) : 0;
           const bn = Number.isFinite(rawBn) ? Math.trunc(rawBn) : 0;
-          const rk = explorerRowKey(action, item);
+          const rk = strict && isObj(item) ? sourceKey(action, item) : explorerRowKey(action, item);
           if (iter > 0) {
             if (bn < currentStartBlock) continue;
             if (bn === currentStartBlock && rk) {
               const rem = prevBoundaryCounts.get(rk) ?? 0;
               if (rem > 0) {
+                if (strict) overlaps.push(item); // 重叠行只合并已知属性，不重计原始流水
                 prevBoundaryCounts.set(rk, rem - 1);
                 continue;
               }
@@ -378,7 +380,7 @@ async function fetchExplorerAction(
         currentStartBlock = pageMaxBlock;
         prevBoundaryCounts = nextBoundaryCounts;
       }
-      return { rows: all, truncated, maxBlock, safeMaxBlock };
+      return { rows: all, overlaps, truncated, maxBlock, safeMaxBlock };
     } catch (error) {
       if (signal?.aborted) throw error;
       if (error instanceof ExplorerRateLimitError) {
@@ -840,7 +842,8 @@ export interface EthereumSyncOptions {
   signal?: AbortSignal;
 }
 
-export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: number, endBlock?: number, strict = false) {
+export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: number, endBlock?: number, strict = false,
+  prior: readonly string[] = []) {
   const { address, fetcher, signal } = opts;
   const pacingMs = opts.spacingMs ?? SPACING_MS;
   const read = (action: 'tokentx' | 'txlist' | 'tokennfttx') =>
@@ -851,7 +854,7 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
   const txRes = await read('txlist');
   signal?.throwIfAborted();
   await sleep(pacingMs, signal);
-  let nftRes: { rows: unknown[]; truncated: boolean; maxBlock: number; safeMaxBlock: number } = {
+  let nftRes: typeof tokenRes = {
     rows: [],
     truncated: false,
     maxBlock: startBlock,
@@ -868,22 +871,30 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
     nftErrorMsg = errorSummary(nftErr);
   }
   signal?.throwIfAborted();
-  // 三类接口的分页边界可能不同，只合并全部已读到的区块。
-  if (strict) {
+  // 原始来源的多重集和跨来源的交易属性分开。观察完整批次后才投影到普通交易、转账与 NFT。
+  const facts = strict ? new WalletFacts(prior) : null;
+  const blocks = new Map<number, Map<string, number | undefined>>();
+  const keys: string[] = [];
+  if (facts) {
     const seenLogs = new Set<string>(), seenTx = new Set<string>();
-    const identities = new Map<string, { block: number; ts: number; index?: number }>();
-    const blocks = new Map<number, Map<string, number | undefined>>();
-    for (const source of [tokenRes, txRes, nftRes]) for (const row of source.rows) {
+    const identities = new Map<string, { block: number; ts: number }>();
+    const sources = [['tokentx', tokenRes], ['txlist', txRes], ['tokennfttx', nftRes]] as const;
+    for (const [action, source] of sources) {
+      for (const row of [...source.rows, ...(source.overlaps ?? [])]) {
+        if (!isObj(row)) throw new Error('钱包流水格式有误');
+        facts.observe(row, action === 'txlist');
+      }
+    }
+    for (const [action, source] of sources) for (const row of source.rows) {
       if (!isObj(row)) throw new Error('钱包流水格式有误');
+      keys.push(sourceKey(action, row));
       const hash = String(row.hash).toLowerCase(), block = Number(row.blockNumber), ts = Number(row.timeStamp);
-      const index = row.transactionIndex == null ? undefined : Number(row.transactionIndex);
       const prev = identities.get(hash);
-      if (!Number.isSafeInteger(ts) || (index !== undefined && (!Number.isSafeInteger(index) || index < 0))
-        || (prev && (prev.block !== block || prev.ts !== ts
-          || index !== undefined && prev.index !== undefined && prev.index !== index))) throw new Error('同一交易的区块或顺序不符');
-      identities.set(hash, { block, ts, index: index ?? prev?.index });
+      if (!Number.isSafeInteger(ts) || prev && (prev.block !== block || prev.ts !== ts))
+        throw new Error('同一交易的区块或时间不符');
+      identities.set(hash, { block, ts });
       const orders = blocks.get(block) ?? new Map<string, number | undefined>();
-      orders.set(hash, index ?? prev?.index);
+      orders.set(hash, facts.index(row));
       blocks.set(block, orders);
       if (source === txRes) {
         if (seenTx.has(hash)) throw new Error('重复普通交易');
@@ -894,15 +905,10 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
         seenLogs.add(key);
       }
     }
-    for (const orders of blocks.values()) {
-      if (orders.size > 1 && (new Set(orders.values()).size !== orders.size || [...orders.values()].includes(undefined))) {
-        throw new Error('同块交易顺序不明');
-      }
-    }
-    for (const source of [tokenRes, txRes, nftRes]) for (const row of source.rows) {
-      if (isObj(row)) row.transactionIndex ??= identities.get(String(row.hash).toLowerCase())?.index;
-    }
+    keys.push(...facts.keys());
   }
+  const transactionIndex = (r: Record<string, unknown>) => facts ? facts.index(r)
+    : r.transactionIndex == null ? undefined : Number(r.transactionIndex);
   const incomplete = [tokenRes, txRes, nftRes].filter(result => result.truncated);
   const safeEnd = incomplete.length ? Math.min(...incomplete.map(result => result.safeMaxBlock)) : Infinity;
   const tokenTransfers: RawTokenTransfer[] = [];
@@ -920,7 +926,7 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
     }
     tokenTransfers.push({
       hash,
-      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      transactionIndex: transactionIndex(r),
       blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
       timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
       from: (strOrNull(r.from) ?? '').toLowerCase(),
@@ -942,13 +948,12 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
     const gasPrice = Number(r.gasPrice ?? 0);
     normalTxs.push({
       hash,
-      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      transactionIndex: transactionIndex(r),
       blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
       timeStamp: Number.isFinite(timeStamp) ? timeStamp : 0,
       from: (strOrNull(r.from) ?? '').toLowerCase(),
       to: (strOrNull(r.to) ?? '').toLowerCase(),
-      methodId: (strOrNull(r.methodId)?.match(/^0x[\da-f]{8}$/i)
-        ?? strOrNull(r.input)?.match(/^0x[\da-f]{8}/i))?.[0] ?? null,
+      methodId: facts ? facts.method(r) : methodSelector(r, false),
       functionName: strOrNull(r.functionName) ?? '',
       gasUsed: Number.isFinite(gasUsed) && gasUsed >= 0 ? gasUsed : 0,
       gasPrice: Number.isFinite(gasPrice) && gasPrice >= 0 ? gasPrice : 0,
@@ -966,7 +971,7 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
     nftTransfers.push({
       timeStamp: Number(r.timeStamp),
       hash,
-      transactionIndex: r.transactionIndex == null ? undefined : Number(r.transactionIndex),
+      transactionIndex: transactionIndex(r),
       blockNumber: Number.isFinite(blockNumber) ? blockNumber : 0,
       contractAddress,
       tokenID,
@@ -977,15 +982,11 @@ export async function readWalletWindow(opts: EthereumSyncOptions, startBlock: nu
   const truncated = incomplete.length > 0 || nftFailed;
   const nextCursorBlock = nftFailed ? 0 : incomplete.length ? safeEnd
     : Math.max(tokenRes.maxBlock, txRes.maxBlock, nftRes.maxBlock);
-  const evidence = () => {
-    const keys: string[] = [];
-    for (const [action, result] of [['tokentx', tokenRes], ['txlist', txRes], ['tokennfttx', nftRes]] as const) {
-      for (const raw of result.rows) if (isObj(raw)) {
-        const identity = [action, raw.hash, raw.from, raw.to, raw.contractAddress, raw.tokenID, raw.value,
-          raw.timeStamp, raw.transactionIndex, raw.logIndex, raw.tokenDecimal];
-        if (action === 'txlist') identity.push(raw.gasUsed, raw.gasPrice, raw.isError, raw.methodId ?? String(raw.input ?? '').slice(0, 10));
-        keys.push(Number(raw.blockNumber) + ':' + addressHash(JSON.stringify(identity.map(v => String(v ?? '')))));
-      }
+  const evidence = (last: number) => {
+    for (const [block, orders] of blocks) {
+      if (block > last || orders.size < 2) continue;
+      if (new Set(orders.values()).size !== orders.size || [...orders.values()].includes(undefined))
+        throw new Error('同块交易顺序不明');
     }
     return keys;
   };

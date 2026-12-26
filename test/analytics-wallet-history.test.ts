@@ -566,3 +566,80 @@ test('LP 64 笔预算跨多轮截断，丢掉更远区块的普通交易时不�
   }
   assert.equal(store.walletEvents(main).at(-1)?.ethGasEth, 0.001);
 });
+
+function fullPage(start: number, normal: boolean) {
+  return Array.from({ length: 1000 }, (_, i) => {
+    const n = Math.max(start, 1) + i;
+    const base = { hash: id(n), from: other, to: wallet, blockNumber: n, timeStamp: seconds(20) + n };
+    return normal ? base : { ...base, contractAddress: other, tokenDecimal: 18, value: '1' };
+  });
+}
+
+test('普通交易稍后补出同块序号，先读到的无序号转账仍能续读，已知值和拆单数量不能改', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  let phase = 0;
+  const a = { ...transfer(ETH.apxUsd, other, wallet, 2001, 1, 1), transactionIndex: '' };
+  const b = { ...a, hash: id(2002), transactionIndex: '3' };
+  const opts = options(store, async url => {
+    const q = new URL(String(url)).searchParams, action = q.get('action');
+    if (action === 'getblocknobytime') return ok(2100);
+    if (action === 'txlist') {
+      if (!phase) return ok(fullPage(Number(q.get('startblock')), true));
+      return ok([fullPage(1999, true)[0], { ...a, transactionIndex: 1 }, { ...b, transactionIndex: phase === 1 ? 4 : 3 }]);
+    }
+    return ok(action === 'tokentx' ? phase === 2 ? [a, b] : [a, a, b] : []);
+  });
+  for (const expected of ['partial', 'error', 'error', 'ok']) {
+    await syncWalletHistory(opts);
+    assert.equal(store.getCursor(main)?.status, expected);
+    assert.equal(store.getCursor(main)?.cursorBlock, phase === 3 ? 2100 : 1998);
+    phase++;
+  }
+  assert.deepEqual(store.walletEvents(main).map(r => [r.txIndex, r.apxDelta]), [[1, 2], [3, 1]]);
+});
+
+test('空 methodId 按 input 识别，跨轮方法冲突或同笔两种方法不得入账，大小写不同的相同方法可续读', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const flow = transfer(ETH.apxUsd, other, wallet, 2001, 1, 1);
+  let phase = 0;
+  const opts = options(store, async url => {
+    const q = new URL(String(url)).searchParams;
+    if (q.get('action') === 'getblocknobytime') return ok(2100);
+    if (q.get('action') === 'tokentx') return ok(phase ? [fullPage(1999, false)[0], flow] : fullPage(Number(q.get('startblock')), false));
+    if (q.get('action') === 'txlist') return ok([{ ...flow, methodId: phase >= 2 ? '0xaabbccdd' : '',
+      input: phase === 0 ? '0xAABBCCDD00' : phase === 3 ? '0x' : '0x22222222' }]);
+    return ok([]);
+  });
+  for (const expected of ['partial', 'error', 'error', 'ok']) {
+    await syncWalletHistory(opts);
+    assert.equal(store.getCursor(main)?.status, expected);
+    assert.equal(store.getCursor(main)?.cursorBlock, phase === 3 ? 2100 : 1998);
+    phase++;
+  }
+  assert.equal(store.walletEvents(main)[0]?.methodId, '0xaabbccdd');
+});
+
+test('同轮重叠块复核方法，第二页可补属性，拒绝覆盖已知方法', async t => {
+  const store = new ExternalArbStore(':memory:');
+  t.after(() => store.close());
+  const tx = { hash: id(1000), blockNumber: 1000, timeStamp: seconds(20) + 1000, from: other, to: wallet, methodId: '' };
+  let conflict = true;
+  const opts = options(store, async url => {
+    const q = new URL(String(url)).searchParams;
+    if (q.get('action') === 'getblocknobytime') return ok(1100);
+    if (q.get('action') === 'tokentx') return ok([{ ...tx, value: '1', tokenDecimal: 18, contractAddress: ETH.apxUsd }]);
+    if (q.get('action') !== 'txlist') return ok([]);
+    if (q.get('startblock') === '0') return ok([...fullPage(0, true).slice(0, 999), { ...tx, input: '0x11111111' }]);
+    return ok([{ ...tx, input: conflict ? '0x22222222' : '0x11111111', transactionIndex: 2 }]);
+  });
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(main)?.status, 'error');
+  assert.equal(store.getCursor(main)?.cursorBlock, 0);
+  conflict = false;
+  await syncWalletHistory(opts);
+  assert.equal(store.getCursor(main)?.status, 'ok');
+  assert.equal(store.walletEvents(main)[0]?.txIndex, 2);
+  assert.equal(store.walletEvents(main)[0]?.methodId, '0x11111111');
+});

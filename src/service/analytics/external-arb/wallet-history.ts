@@ -64,7 +64,8 @@ async function debtPage(opts: EthereumSyncOptions, from: number, head: number): 
 
 async function ethPage(opts: EthereumSyncOptions, from: number, head: number): Promise<Page> {
   if (opts.store.hasLegacyAfter(addressHash(opts.address), head + 20)) throw new Error('浏览器区块早于已知钱包历史');
-  const batch = await readWalletWindow(opts, from, head, true);
+  const prior = opts.store.historyResume('eth:wallet:' + addressHash(opts.address))?.boundaryKeys ?? [];
+  const batch = await readWalletWindow(opts, from, head, true, prior);
   if (batch.nftFailed) throw new Error('NFT 流水缺失');
   let last = batch.truncated ? batch.nextCursorBlock : head;
   // 早期的单边建仓可能在首次代币转账之前，不能按当前页内的活跃期丢弃。
@@ -88,8 +89,7 @@ async function ethPage(opts: EthereumSyncOptions, from: number, head: number): P
     }
   }
   const rows = built.filter(r => r.blockNumber <= last);
-  const boundary = carryEvidence(opts.store.historyResume('eth:wallet:' + addressHash(opts.address))?.boundaryKeys ?? [],
-    batch.evidence(), last, head);
+  const boundary = carryEvidence(prior, batch.evidence(last), last, head);
   return { rows, from, last, firstMs, more: batch.truncated || last < head, boundary };
 }
 

@@ -460,7 +460,7 @@ export function stepNativeAdlIncident(current: NativeAdlIncident, event: NativeA
     op.note = event.note;
     if (event.liveLongQuantity !== null) next.lastLongPosition = event.liveLongQuantity;
     next.status = 'manual_review';
-    next.reason = `原单 ${op.clientOrderId} 有界复查仍未确认终态（${event.note}），已重读现场持仓并停机待人工确认`;
+    next.reason = `原单 ${unresolvedAttempts(next).map(item => item.clientOrderId).join('、')} 有界复查仍未确认终态（${event.note}），已重读现场持仓并停机待人工确认`;
     return next;
   }
 
@@ -649,8 +649,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   function recoverLegacyUnresolved(): void {
     if (legacyRecovered) return;
     const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('completed','manual_review')").all() as { json: string }[];
+    legacyRecovered = true;
+    let failure: unknown = null;
     for (const row of rows) {
-      const item = JSON.parse(row.json) as NativeAdlIncident;
+      let item: NativeAdlIncident;
+      try { item = JSON.parse(row.json) as NativeAdlIncident; }
+      catch (error) { failure ??= error; continue; }
       const open = unresolvedAttempts(item);
       const stranded = item.status === 'completed'
         ? open.length > 0
@@ -665,7 +669,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         updatedAt: now(),
       }));
     }
-    legacyRecovered = true;
+    if (failure !== null) throw failure;
   }
 
   function listOpenIncidents(): NativeAdlIncident[] {
@@ -795,7 +799,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     assertWriter();
     const current = readIncident(id);
     if (!current || current.status !== 'awaiting_reconcile') return current;
-    const op = [...current.attempts].reverse().find(item => item.state === 'unknown' || item.state === 'sending');
+    const open = unresolvedAttempts(current).reverse();
+    const op = open.find(item => item.reconcileChecks < maxReconcileChecks) ?? open[0];
     if (!op) return current;
     const longBinding = boundAccount(current.longVenue);
     const longConnector = byVenue.get(current.longVenue);
@@ -856,8 +861,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       return updated;
     }
 
-    const checksDone = op.reconcileChecks + 1;
-    if (checksDone < maxReconcileChecks && longConnector.capabilities.queryByClientOrderId !== false) {
+    const queryable = longConnector.capabilities.queryByClientOrderId !== false;
+    const checksDone = queryable ? op.reconcileChecks + 1 : maxReconcileChecks;
+    // 一笔查到上限后先核完其余原单，否则更早的成交会一直漏记。
+    if (checksDone < maxReconcileChecks || open.some(item => item !== op && item.reconcileChecks < maxReconcileChecks)) {
       const waiting: NativeAdlIncident = {
         ...current,
         updatedAt: now(),
@@ -937,7 +944,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
             throw new Error(`${VENUE_NAMES[current.shortVenue]} 空腿账户不可用或已更换`);
           }
           const liveShort = (await readLiveLeg(shortConnector, shortBinding, current.symbol, 'short')).baseQuantity;
-          // 空腿被补回时少减；空腿再次下降属于新的减仓事件，不借旧事件扩大减仓。
+          // 空腿被补回时少减。空腿再次下降时不借旧事件扩大减仓，停机期间新增的敞口须人工核对。
           if (cmp(liveShort, confirmedShort) > 0) confirmedShort = liveShort;
         }
         const [longLeg, quoteRaw] = await Promise.all([
@@ -1035,6 +1042,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         longPositionMode: longMode,
         longContractSize: instrument.contractSize,
         ...(current.longVenue === 'gate' ? { longGateSpec: instrument } : {}),
+        // 现场上限小于剩余量时同步收紧目标。成交后剩余量按目标重算，不收紧就会在快照滞后时按旧目标多减。
+        targetReduceQuantity: add(current.reducedQuantity, effectiveRemaining),
         remainingQuantity: effectiveRemaining,
         lastLongPosition: liveLong,
         sendAttempts: current.sendAttempts + 1,

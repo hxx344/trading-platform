@@ -214,7 +214,13 @@ test('45 条未决事件多轮推进无饥饿、不派单，坏记录不挡后�
     ids.push(item.id);
     h.put({ ...item, attempts: [h.attempt(item.id, 0, { state: 'unknown' })] });
   }
-  for (let round = 0; round < 3; round++) await guard.inspectPortfolio([]).catch(error => assert.ok(error instanceof SyntaxError));
+  for (let round = 0; round < 3; round++) {
+    const from = h.long.state.calls.length;
+    await guard.inspectPortfolio([]).catch(error => assert.ok(error instanceof SyntaxError));
+    const batch = h.long.state.calls.slice(from).filter(call => call.startsWith('query:'));
+    assert.ok(batch.length <= 20);
+    assert.equal(new Set(batch).size, batch.length, '同一轮不重复查同一原单');
+  }
   const queried = new Set(h.long.state.calls.filter(call => call.startsWith('query:')).map(call => call.slice(6)));
   assert.deepEqual(ids.filter(id => !queried.has(adlClientOrderId(id, 0))), []);
   assert.equal(h.long.state.placed.length, 0);
@@ -250,4 +256,58 @@ test('明确未发送后仍可在上限内继续，不会卡在待核', async ()
     symbol: 'ETHUSDT', shortVenue: SHORT, longVenue: LONG, previousShortQuantity: '10', shortProfitable: true, eventTag: 'Auto-Deleveraging',
   });
   assert.deepEqual([result.incident?.status, result.incident?.reducedQuantity, h.long.state.placed.length], ['completed', '2', 1]);
+});
+
+test('现场上限已收紧时，成交后快照滞后也不按旧目标多减', async () => {
+  // 空腿补回到 9；以及用户已手动把多头减到 9。两种情况都只应减 1。
+  for (const [long, short, age] of [['10', '9', 3_600_000], ['9', '8', 0]] as const) {
+    const h = harness();
+    const guard = h.start();
+    h.long.state.long = long;
+    h.short.state.short = short;
+    const item = h.incident({ createdAt: START - age });
+    h.put(item);
+    h.long.state.onPlace = request => report(request, 'filled', request.quantity, h.clock.now);
+    await guard.inspectPortfolio([]);
+    assert.deepEqual(h.long.state.placed.map(order => order.quantity), ['1']);
+    assert.deepEqual([h.read(item.id).status, h.read(item.id).reducedQuantity], ['completed', '1']);
+  }
+});
+
+test('最新原单查无到上限后仍核完较早原单，再转人工并列出未核清的单号', async () => {
+  const h = harness();
+  const guard = h.start();
+  const base = h.incident({ status: 'awaiting_reconcile', sendAttempts: 2 });
+  h.put({ ...base, attempts: [h.attempt(base.id, 0), h.attempt(base.id, 1, { state: 'unknown' })] });
+  h.long.state.onQuery = request => request.clientOrderId === adlClientOrderId(base.id, 0) ? report(request, 'filled', '2', h.clock.now) : null;
+  for (let i = 0; i < 6; i++) await guard.inspectPortfolio([]);
+  const settled = h.read(base.id);
+  assert.deepEqual([settled.status, settled.reducedQuantity, settled.attempts.map(item => item.state)], ['manual_review', '2', ['filled', 'unknown']]);
+  assert.ok(settled.reason.includes(adlClientOrderId(base.id, 1)) && !settled.reason.includes(`${adlClientOrderId(base.id, 0)} `));
+  assert.equal(h.long.state.placed.length, 0);
+
+  h.long.state.calls.length = 0;
+  await h.start().inspectPortfolio([]);
+  assert.deepEqual(h.long.state.calls, [], '重启后不再反复打扰');
+});
+
+test('坏的历史记录不挡旧库补核，旧事件推进失败也不挡新减仓的识别', async () => {
+  const h = harness();
+  h.start();
+  h.db.prepare("INSERT INTO native_adl_incidents(id,pair_key,status,created_at,updated_at,json) VALUES ('bad','x','completed',0,0,'{')").run();
+  const old = h.incident({ symbol: 'BTCUSDT', status: 'completed', remainingQuantity: '0' });
+  h.put({ ...old, attempts: [h.attempt(old.id, 0)] });
+  h.long.state.onQuery = request => report(request, 'filled', '2', h.clock.now);
+  h.long.state.long = '10';
+  h.short.state.short = '10';
+  const slots = () => ([[h.long, 'long'], [h.short, 'short']] as const).map(([venue, side]) => ({
+    binding: venue.state.binding,
+    positions: { data: [{ symbol: 'ETHUSDT', tradableNative: true, side, quantity: venue.state[side], unrealizedPnl: '100', entryPrice: '3100', markPrice: '3000' }], error: null },
+  })) as unknown as Parameters<ReturnType<typeof h.start>['inspectPortfolio']>[0];
+  const guard = h.start();
+  await assert.rejects(guard.inspectPortfolio(slots()), SyntaxError);
+  assert.equal(h.read(old.id).attempts[0]?.state, 'filled');
+  h.short.state.short = '8';
+  await guard.inspectPortfolio(slots());
+  assert.deepEqual(h.long.state.placed.map(order => [order.symbol, order.quantity]), [['ETHUSDT', '2']]);
 });

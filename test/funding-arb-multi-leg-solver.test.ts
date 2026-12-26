@@ -1,0 +1,968 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  FUNDING_ARB_STEP_MS,
+  FUNDING_ARB_VENUES,
+  round2,
+  type FundingArbCategory,
+  type FundingArbMarketSnapshot,
+  type FundingArbVenueHealth,
+  type FundingArbVenueId,
+  type FundingArbVenueLeg,
+  type PairSettledLookup,
+} from '../src/funding-arb/types.ts';
+import {
+  DEFAULT_MULTI_LEG_QUERY,
+  MULTI_LEG_BOOK_TIME_BIAS,
+  MULTI_LEG_SORT_KEYS,
+  normalizeMultiLegQuery,
+  parseAnchorSymbolInput,
+  parseMultiLegSearchParams,
+  type MultiLegCandidateRow,
+  type MultiLegSampleSeries,
+} from '../src/funding-arb/multi-leg-types.ts';
+import {
+  buildCategoryReturnUniverse,
+  computeTuplePsdCovariance,
+  filterEligibleAssetLegs,
+  resolveVenueLegMargin,
+} from '../src/funding-arb/multi-leg-returns.ts';
+import {
+  compareMultiLegCandidates,
+  solveMultiLegFundingArb,
+} from '../src/funding-arb/multi-leg-solver.ts';
+
+/** 确定性 LCG 伪随机数生成器，保证离线单测与性能基准 100% 可复现。 */
+function createRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+function nextGaussian(rng: () => number): number {
+  const u1 = Math.max(1e-9, rng());
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+interface SyntheticSeriesPoint {
+  bucketAt: number;
+  annRate: number;
+  mid: number | null;
+  observedAt?: number;
+  bookAt?: number;
+}
+
+/** 构造与 store.ts CompactLegSeries 完全同构的零拷贝测试序列。 */
+function makeCompactSeries(
+  points: readonly SyntheticSeriesPoint[],
+  identity: string | null = 'id-v1',
+): MultiLegSampleSeries {
+  const n = points.length;
+  const buckets = new Float64Array(n);
+  const rates = new Float64Array(n);
+  const mid = new Float64Array(n);
+  const observedOffset = new Uint32Array(n);
+  const bookOffset = new Uint16Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const p = points[i]!;
+    buckets[i] = p.bucketAt;
+    rates[i] = p.annRate;
+    if (p.mid !== null && Number.isFinite(p.mid) && p.mid > 0) {
+      const obs = p.observedAt ?? (p.bucketAt + 5_000);
+      const bk = p.bookAt ?? (obs - 500);
+      mid[i] = p.mid;
+      observedOffset[i] = Math.max(0, obs - p.bucketAt);
+      bookOffset[i] = Math.max(1, bk - obs + MULTI_LEG_BOOK_TIME_BIAS);
+    } else {
+      bookOffset[i] = 0;
+    }
+  }
+
+  return {
+    length: n,
+    identity,
+    books: { mid, observedOffset, bookOffset },
+    at(index: number): number {
+      return buckets[index]!;
+    },
+    rate(index: number): number {
+      return rates[index]!;
+    },
+    lastAt(): number {
+      return n > 0 ? buckets[n - 1]! : -Infinity;
+    },
+    lowerBound(targetAt: number): number {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const m = (lo + hi) >>> 1;
+        if (buckets[m]! < targetAt) lo = m + 1;
+        else hi = m;
+      }
+      return lo;
+    },
+    upperBound(targetAt: number): number {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const m = (lo + hi) >>> 1;
+        if (buckets[m]! <= targetAt) lo = m + 1;
+        else hi = m;
+      }
+      return lo;
+    },
+  };
+}
+
+function makeLeg(overrides: Partial<FundingArbVenueLeg> & {
+  assetKey: string;
+  symbol: string;
+  category: FundingArbCategory;
+  venue: FundingArbVenueId;
+  annualized: number;
+  now: number;
+  midPrice?: number;
+}): FundingArbVenueLeg {
+  const { now, midPrice = 100, ...rest } = overrides;
+  const spreadBps = rest.spreadBps !== undefined ? rest.spreadBps : 2;
+  const halfSpread = spreadBps !== null ? (spreadBps / 20_000) : 0;
+  const bid = rest.bid !== undefined ? rest.bid : (midPrice > 0 ? midPrice * (1 - halfSpread) : null);
+  const ask = rest.ask !== undefined ? rest.ask : (midPrice > 0 ? midPrice * (1 + halfSpread) : null);
+  const isVar = rest.venue === 'variational';
+  return {
+    assetKey: rest.assetKey,
+    symbol: rest.symbol,
+    category: rest.category,
+    venue: rest.venue,
+    contractSymbol: rest.contractSymbol ?? (rest.venue === 'okx' ? `${rest.symbol}-USDT-SWAP` : `${rest.symbol}USDT`),
+    quoteCurrency: rest.quoteCurrency ?? (isVar || rest.venue === 'hyperliquid' || rest.venue === 'lighter' ? 'USDC' : 'USDT'),
+    historyIdentity: rest.historyIdentity !== undefined ? rest.historyIdentity : `${rest.venue}:${rest.symbol}:v1`,
+    listedAt: rest.listedAt ?? (now - 180 * 86_400_000),
+    annualized: rest.annualized,
+    rate: rest.rate !== undefined ? rest.rate : (rest.annualized * 8) / 8760,
+    intervalHours: rest.intervalHours !== undefined ? rest.intervalHours : 8,
+    nextFundingAt: rest.nextFundingAt !== undefined ? rest.nextFundingAt : (now + 2 * 3_600_000),
+    fundingAt: rest.fundingAt ?? (now - 10_000),
+    bid,
+    ask,
+    mark: rest.mark !== undefined ? rest.mark : midPrice,
+    bidAskAt: rest.bidAskAt !== undefined ? rest.bidAskAt : (now - 2_000),
+    spreadAt: rest.spreadAt !== undefined ? rest.spreadAt : (now - 2_000),
+    markAt: rest.markAt !== undefined ? rest.markAt : (now - 2_000),
+    spreadBps,
+    spread1kBps: rest.spread1kBps !== undefined ? rest.spread1kBps : (isVar ? spreadBps : null),
+    spread100kBps: rest.spread100kBps !== undefined ? rest.spread100kBps : (isVar ? spreadBps : null),
+    varQuotes: rest.varQuotes !== undefined
+      ? rest.varQuotes
+      : (isVar && bid !== null && ask !== null && spreadBps !== null
+          ? {
+              base: { bid, ask, spreadBps },
+              size1k: { bid, ask, spreadBps },
+              size100k: { bid, ask, spreadBps },
+            }
+          : null),
+    takerFeeBps: rest.takerFeeBps !== undefined ? rest.takerFeeBps : (isVar || rest.venue === 'lighter' ? 0 : 4.5),
+    marketStatus: rest.marketStatus ?? 'open',
+    volume24hUsd: rest.volume24hUsd ?? 50_000_000,
+    openInterestUsd: rest.openInterestUsd ?? 20_000_000,
+    scaled: rest.scaled ?? false,
+  };
+}
+
+function makeSnapshot(legs: readonly FundingArbVenueLeg[], now: number): FundingArbMarketSnapshot {
+  const byAsset = new Map<string, FundingArbVenueLeg[]>();
+  const counts = new Map<FundingArbVenueId, number>();
+  for (const leg of legs) {
+    let list = byAsset.get(leg.assetKey);
+    if (!list) {
+      list = [];
+      byAsset.set(leg.assetKey, list);
+    }
+    list.push(leg);
+    counts.set(leg.venue, (counts.get(leg.venue) ?? 0) + 1);
+  }
+  const venues: FundingArbVenueHealth[] = FUNDING_ARB_VENUES
+    .filter(v => v.corePerp || counts.has(v.id))
+    .map(v => ({
+      id: v.id,
+      name: v.name,
+      kind: v.kind,
+      ok: (counts.get(v.id) ?? 0) > 0,
+      source: 'monitor',
+      count: counts.get(v.id) ?? 0,
+      updatedAt: (counts.get(v.id) ?? 0) > 0 ? now : null,
+      error: null,
+    }));
+  return {
+    capturedAt: now,
+    monitorSource: 'monitor',
+    varSource: counts.has('variational') ? 'var_directory' : 'none',
+    venues,
+    byAsset,
+  };
+}
+
+/** 对任意输出组合执行 D1 全量数学与金融不变量断言。 */
+function assertCandidateInvariants(row: MultiLegCandidateRow, minVolReductionPct: number): void {
+  assert.ok(row.legCount === 4 || row.legCount === 6 || row.legCount === 8);
+  assert.equal(row.pairs.length * 2, row.legCount);
+  assert.equal(row.pairCount * 2, row.legCount);
+  assert.equal(row.venueBreakdown.length, row.venueCount);
+  assert.ok(row.venueCount >= 2 && row.venueCount <= 4);
+
+  // 1) 每个标的跨所多空名义严格相等（全局净敞口 === 0），且严禁跨命名空间混配
+  const netByAsset = new Map<string, number>();
+  let totalLegsCounted = 0;
+  for (const v of row.venueBreakdown) {
+    assert.ok(v.longLegs.length >= 1, `场所 ${v.venue} 缺少多头腿（不允许单边裸奔）`);
+    assert.ok(v.shortLegs.length >= 1, `场所 ${v.venue} 缺少空头腿（不允许单边裸奔）`);
+    assert.ok(v.longGrossUsd > 0 && v.shortGrossUsd > 0);
+    // 单所波动严格小于未对冲单腿波动线性之和
+    assert.ok(
+      v.hedgedDailyVolUsd < v.rawDailyVolUsd,
+      `场所 ${v.venue} 对冲后波动 (${v.hedgedDailyVolUsd}) 未严格小于未对冲波动和 (${v.rawDailyVolUsd})`,
+    );
+    assert.ok(
+      v.volReductionPct + 1e-6 >= minVolReductionPct,
+      `场所 ${v.venue} 减震率 ${v.volReductionPct}% 低于门槛 ${minVolReductionPct}%`,
+    );
+    assert.ok(v.minIntraVenueCorr >= 0.10 - 1e-4, `场所 ${v.venue} 所内相关性过低: ${v.minIntraVenueCorr}`);
+
+    for (const l of v.longLegs) {
+      assert.ok(l.assetKey.startsWith(`${row.category}:`), `跨命名空间混配: ${l.assetKey} vs ${row.category}`);
+      netByAsset.set(l.assetKey, round2((netByAsset.get(l.assetKey) ?? 0) + l.notionalUsd));
+      totalLegsCounted++;
+    }
+    for (const s of v.shortLegs) {
+      assert.ok(s.assetKey.startsWith(`${row.category}:`), `跨命名空间混配: ${s.assetKey} vs ${row.category}`);
+      netByAsset.set(s.assetKey, round2((netByAsset.get(s.assetKey) ?? 0) - s.notionalUsd));
+      totalLegsCounted++;
+    }
+  }
+  assert.equal(totalLegsCounted, row.legCount);
+  for (const [ak, net] of netByAsset) {
+    assert.equal(net, 0, `标的 ${ak} 全局多空净敞口不为 0: ${net}`);
+  }
+
+  // 2) 单边名义与双边总名义 2 倍关系、保证金求和与有效杠杆一致性
+  assert.equal(row.utilization.grossNotionalUsd, round2(2 * row.utilization.singleSideNotionalUsd));
+  assert.ok(
+    Math.abs(row.utilization.effectiveGrossLeverage - 2 * row.utilization.effectiveSingleSideLeverage) <= 0.02,
+  );
+  const sumVenueReq = row.venueBreakdown.reduce((acc, v) => acc + v.requiredMarginUsd, 0);
+  assert.ok(
+    Math.abs(sumVenueReq - row.utilization.requiredMarginUsd) <= 0.05,
+    `各所保证金之和 ${sumVenueReq} 与总保证金 ${row.utilization.requiredMarginUsd} 不一致`,
+  );
+  assert.ok(row.utilization.requiredMarginUsd <= row.utilization.baselineMarginUsd + 0.02);
+
+  // 3) 收益、持有期、8760h/365d 与磨损自洽性
+  if (row.costComplete) {
+    assert.notEqual(row.wear.totalWearBps, null);
+    assert.notEqual(row.wear.totalWearUsd, null);
+    assert.notEqual(row.yield.expectedNetUsd, null);
+    assert.notEqual(row.yield.netRoeAnn, null);
+    const expectedNetCheck = round2(row.yield.grossFundingUsd - row.wear.totalWearUsd!);
+    assert.ok(Math.abs(row.yield.expectedNetUsd! - expectedNetCheck) <= 0.03);
+    const roeCheck = (row.yield.expectedNetUsd! / row.utilization.requiredMarginUsd) * (8760 / row.yield.holdingHours);
+    assert.ok(Math.abs(row.yield.netRoeAnn! - roeCheck) <= 1e-3);
+    if (row.wear.paybackDays !== null && row.wear.paybackHours !== null) {
+      assert.ok(Math.abs(row.wear.paybackHours - 24 * row.wear.paybackDays) <= 0.25);
+    }
+  } else {
+    assert.equal(row.wear.totalWearBps, null);
+    assert.equal(row.wear.totalWearUsd, null);
+    assert.equal(row.wear.paybackDays, null);
+    assert.equal(row.yield.expectedNetUsd, null);
+    assert.equal(row.yield.netRoeAnn, null);
+    assert.ok(Boolean(row.wear.missingCostNote));
+  }
+}
+
+test('参数校验契约：支持默认查询、锚定标的规范化，并严格拒绝冲突类别、现货合成场所与越界参数', () => {
+  const def = parseMultiLegSearchParams(new URLSearchParams(), { rejectUnknownKeys: true });
+  assert.equal(def.ok, true);
+  if (def.ok) {
+    assert.deepEqual(def.value, DEFAULT_MULTI_LEG_QUERY);
+  }
+
+  const custom = parseMultiLegSearchParams(new URLSearchParams({
+    legCount: '6',
+    topology: 'multi_venue',
+    category: 'equity',
+    anchorSymbol: 'koru',
+    capitalUsd: '25000',
+    maxLeverage: '8',
+    safetySigma: '3.5',
+    minVolReductionPct: '25',
+    holdingHours: '120',
+    execMode: 'taker',
+    sort: 'netRoeDesc',
+  }), { rejectUnknownKeys: true });
+  assert.equal(custom.ok, true);
+  if (custom.ok) {
+    assert.equal(custom.value.legCount, 6);
+    assert.equal(custom.value.topology, 'multi_venue');
+    assert.equal(custom.value.anchorSymbol, 'KORU');
+    assert.equal(custom.value.capitalUsd, 25_000);
+    assert.equal(custom.value.holdingHours, 120);
+  }
+
+  // 分类冲突：category=crypto 但 anchorSymbol=equity:KORU
+  const catConflict = parseMultiLegSearchParams(new URLSearchParams({
+    category: 'crypto',
+    anchorSymbol: 'equity:KORU',
+  }));
+  assert.equal(catConflict.ok, false);
+
+  // 拒绝合成现货场所 hl-spot
+  const spotVenue = parseMultiLegSearchParams(new URLSearchParams({ venue: 'hl-spot' }));
+  assert.equal(spotVenue.ok, false);
+
+  // 拒绝非整数 holdingHours 与未知参数键
+  const badHours = parseMultiLegSearchParams(new URLSearchParams({ holdingHours: '12.5' }));
+  assert.equal(badHours.ok, false);
+  const badKey = parseMultiLegSearchParams(new URLSearchParams({ unknownField: '1' }), { rejectUnknownKeys: true });
+  assert.equal(badKey.ok, false);
+
+  assert.equal(parseAnchorSymbolInput('  equity:tsla ')?.assetKey, 'equity:TSLA');
+  assert.equal(normalizeMultiLegQuery({ legCount: 8, capitalUsd: -5 }).capitalUsd, DEFAULT_MULTI_LEG_QUERY.capitalUsd);
+  assert.equal(resolveVenueLegMargin('binance', 'crypto', 'BTC', 12).effectiveMaxLeverage, 12);
+  assert.equal(resolveVenueLegMargin('variational', 'equity', 'AAPL', 30).effectiveMaxLeverage, 10);
+});
+
+test('4 腿双所对冲与锚定护盾：高相关多空有效压降单所 1d 波动并满足全部收益/磨损/杠杆恒等式', () => {
+  const rng = createRng(20261226);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 12, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 120_000;
+  const steps = 160; // 40 小时 15m 序列
+
+  // 构造高相关共同市场因子：SOL（波动较高，主收息锚定腿）与 BTC（低成本相关性护盾腿）
+  let pBtc = 95_000;
+  let pSol = 190;
+  const btcBinancePts: SyntheticSeriesPoint[] = [];
+  const btcLighterPts: SyntheticSeriesPoint[] = [];
+  const solBinancePts: SyntheticSeriesPoint[] = [];
+  const solLighterPts: SyntheticSeriesPoint[] = [];
+
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) {
+      const marketFactor = nextGaussian(rng) * 0.0045;
+      const btcIdio = nextGaussian(rng) * 0.0012;
+      const solIdio = nextGaussian(rng) * 0.0018;
+      pBtc *= Math.exp(marketFactor + btcIdio);
+      pSol *= Math.exp(1.35 * marketFactor + solIdio);
+    }
+    // SOL 在 Lighter 高正费率 (+46%)、Binance 低费率 (+4%) => Long Binance / Short Lighter 净收 +42%
+    // BTC 在 Lighter (+9%)、Binance (+11%) => Long Lighter / Short Binance 护盾方向轻微付息 -2%，但大幅对冲两所单边波动！
+    solBinancePts.push({ bucketAt: t, annRate: 0.04, mid: pSol });
+    solLighterPts.push({ bucketAt: t, annRate: 0.46, mid: pSol * 1.0002 });
+    btcBinancePts.push({ bucketAt: t, annRate: 0.11, mid: pBtc });
+    btcLighterPts.push({ bucketAt: t, annRate: 0.09, mid: pBtc * 0.9999 });
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>([
+    ['crypto:SOL\0binance', makeCompactSeries(solBinancePts, 'bin:SOL')],
+    ['crypto:SOL\0lighter', makeCompactSeries(solLighterPts, 'lt:SOL')],
+    ['crypto:BTC\0binance', makeCompactSeries(btcBinancePts, 'bin:BTC')],
+    ['crypto:BTC\0lighter', makeCompactSeries(btcLighterPts, 'lt:BTC')],
+  ]);
+
+  const snapshot = makeSnapshot([
+    makeLeg({ assetKey: 'crypto:SOL', symbol: 'SOL', category: 'crypto', venue: 'binance', annualized: 0.04, now: evalNow, midPrice: pSol, spreadBps: 1.5, takerFeeBps: 4 }),
+    makeLeg({ assetKey: 'crypto:SOL', symbol: 'SOL', category: 'crypto', venue: 'lighter', annualized: 0.46, now: evalNow, midPrice: pSol, spreadBps: 2.0, takerFeeBps: 0 }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'binance', annualized: 0.11, now: evalNow, midPrice: pBtc, spreadBps: 1.0, takerFeeBps: 4 }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'lighter', annualized: 0.09, now: evalNow, midPrice: pBtc, spreadBps: 1.2, takerFeeBps: 0 }),
+  ], evalNow);
+
+  const view = solveMultiLegFundingArb(snapshot, {
+    legCount: 4,
+    anchorSymbol: 'SOL',
+    capitalUsd: 10_000,
+    maxLeverage: 12,
+    safetySigma: 3,
+    minVolReductionPct: 30,
+    holdingHours: 120,
+    window: '3d',
+  }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+  });
+
+  assert.equal(view.rows.length, 1);
+  const row = view.rows[0]!;
+  assertCandidateInvariants(row, 30);
+  assert.equal(row.hasAnchor, true);
+  assert.equal(row.topology, 'dual_venue');
+  assert.equal(row.legCount, 4);
+  assert.ok(row.utilization.worstVenueVolReductionPct >= 40, `预期显著减震 >=40%，实际 ${row.utilization.worstVenueVolReductionPct}%`);
+  assert.ok(row.utilization.marginSavedPct > 15, `预期节约保证金 >15%，实际 ${row.utilization.marginSavedPct}%`);
+  assert.ok((row.yield.netRoeAnn ?? 0) > 0.20, `预期高净 ROE >20%，实际 ${row.yield.netRoeAnn}`);
+
+  const solPair = row.pairs.find(p => p.symbol === 'SOL')!;
+  const btcPair = row.pairs.find(p => p.symbol === 'BTC')!;
+  assert.equal(solPair.isAnchor, true);
+  assert.equal(solPair.longVenue, 'binance');
+  assert.equal(solPair.shortVenue, 'lighter');
+  assert.equal(btcPair.longVenue, 'lighter');
+  assert.equal(btcPair.shortVenue, 'binance');
+  assert.equal(btcPair.role, 'margin_shield');
+});
+
+test('6 腿 3 所环路与 8 腿 4 所环路/双所篮子：多所闭环严格配平且每所均持多空', () => {
+  const rng = createRng(8848);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 15, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 60_000;
+  const steps = 140;
+
+  const symbols = ['BTC', 'ETH', 'SOL', 'BNB'] as const;
+  const venues: readonly FundingArbVenueId[] = ['binance', 'bybit', 'hyperliquid', 'lighter'];
+  const basePrices: Record<typeof symbols[number], number> = { BTC: 96_000, ETH: 3_400, SOL: 195, BNB: 690 };
+  // 设计环路最优费率矩阵：
+  // BTC: Long binance (-0.05) -> Short bybit (+0.28)
+  // ETH: Long bybit (-0.04) -> Short hyperliquid (+0.30)
+  // SOL: Long hyperliquid (-0.02) -> Short lighter (+0.34) (及 Short binance +0.26 供 3 所环路闭合)
+  // BNB: Long lighter (-0.03) -> Short binance (+0.29)
+  const rateTable: Record<typeof symbols[number], Record<string, number>> = {
+    BTC: { binance: -0.05, bybit: 0.28, hyperliquid: 0.12, lighter: 0.10 },
+    ETH: { binance: 0.24, bybit: -0.04, hyperliquid: 0.30, lighter: 0.11 },
+    SOL: { binance: 0.26, bybit: 0.10, hyperliquid: -0.02, lighter: 0.34 },
+    BNB: { binance: 0.29, bybit: 0.25, hyperliquid: 0.08, lighter: -0.03 },
+  };
+
+  const prices = { ...basePrices };
+  const seriesPoints = new Map<string, SyntheticSeriesPoint[]>();
+  for (const sym of symbols) {
+    for (const v of venues) seriesPoints.set(`crypto:${sym}\0${v}`, []);
+  }
+
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) {
+      const common = nextGaussian(rng) * 0.005;
+      prices.BTC *= Math.exp(0.95 * common + nextGaussian(rng) * 0.0012);
+      prices.ETH *= Math.exp(1.10 * common + nextGaussian(rng) * 0.0014);
+      prices.SOL *= Math.exp(1.25 * common + nextGaussian(rng) * 0.0018);
+      prices.BNB *= Math.exp(0.90 * common + nextGaussian(rng) * 0.0013);
+    }
+    for (const sym of symbols) {
+      for (const v of venues) {
+        seriesPoints.get(`crypto:${sym}\0${v}`)!.push({
+          bucketAt: t,
+          annRate: rateTable[sym][v]!,
+          mid: prices[sym],
+        });
+      }
+    }
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>();
+  const liveLegs: FundingArbVenueLeg[] = [];
+  for (const sym of symbols) {
+    for (const v of venues) {
+      const key = `crypto:${sym}\0${v}`;
+      seriesMap.set(key, makeCompactSeries(seriesPoints.get(key)!, `${v}:${sym}`));
+      liveLegs.push(makeLeg({
+        assetKey: `crypto:${sym}`,
+        symbol: sym,
+        category: 'crypto',
+        venue: v,
+        annualized: rateTable[sym][v]!,
+        now: evalNow,
+        midPrice: prices[sym],
+      }));
+    }
+  }
+  const snapshot = makeSnapshot(liveLegs, evalNow);
+  const opts = { now: evalNow, getLegSeries: (ak: string, v: FundingArbVenueId) => seriesMap.get(`${ak}\0${v}`) ?? null };
+
+  // 1) 6 腿 3 所环路
+  const view6Multi = solveMultiLegFundingArb(snapshot, { legCount: 6, topology: 'multi_venue', minVolReductionPct: 25 }, opts);
+  assert.ok(view6Multi.rows.length >= 1, '应找到 6 腿 3 所环路组合');
+  for (const r of view6Multi.rows) {
+    assert.equal(r.legCount, 6);
+    assert.equal(r.topology, 'multi_venue');
+    assert.equal(r.venueCount, 3);
+    assertCandidateInvariants(r, 25);
+  }
+
+  // 2) 8 腿 4 所环路 / 3 所平衡
+  const view8Multi = solveMultiLegFundingArb(snapshot, { legCount: 8, topology: 'multi_venue', minVolReductionPct: 25 }, opts);
+  assert.ok(view8Multi.rows.length >= 1, '应找到 8 腿多所平衡组合');
+  assert.ok(view8Multi.rows.some(r => r.venueCount === 4), '应包含 8 腿 4 所连通环路');
+  for (const r of view8Multi.rows) {
+    assert.equal(r.legCount, 8);
+    assert.equal(r.topology, 'multi_venue');
+    assertCandidateInvariants(r, 25);
+  }
+
+  // 3) 8 腿双所对冲
+  const view8Dual = solveMultiLegFundingArb(snapshot, { legCount: 8, topology: 'dual_venue', minVolReductionPct: 25 }, opts);
+  assert.ok(view8Dual.rows.length >= 1, '应找到 8 腿双所对冲组合');
+  for (const r of view8Dual.rows) {
+    assert.equal(r.legCount, 8);
+    assert.equal(r.venueCount, 2);
+    assertCandidateInvariants(r, 25);
+  }
+
+  // 4) 4 腿 + multi_venue 拓扑明确降级提示
+  const view4Multi = solveMultiLegFundingArb(snapshot, { legCount: 4, topology: 'multi_venue' }, opts);
+  assert.equal(view4Multi.rows.length, 0);
+  assert.ok(view4Multi.diagnostics.degradedReason?.includes('4 腿'));
+});
+
+test('风险模型防线：半正定协方差、股票休市平线过滤、零未来函数泄露、crypto/equity 命名空间隔离与 [0.5, 2.0] 中价防护', () => {
+  const rng = createRng(424242);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 18, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 30_000;
+  const steps = 80;
+
+  // 1) 股票休市平线过滤：equity:FLAT 连续 70 个桶价格完全静止（仅最后 8 个桶波动 < 16 有效样本），必须被拒绝进入波动模型
+  const flatPtsA: SyntheticSeriesPoint[] = [];
+  const flatPtsB: SyntheticSeriesPoint[] = [];
+  const spyPtsA: SyntheticSeriesPoint[] = [];
+  const spyPtsB: SyntheticSeriesPoint[] = [];
+  const qqqPtsA: SyntheticSeriesPoint[] = [];
+  const qqqPtsB: SyntheticSeriesPoint[] = [];
+  let pSpy = 600;
+  let pQqq = 520;
+  let pFlat = 150;
+
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    // 模拟中间有一段休市（i ∈ [25, 35] 休市无盘口 mid = null），其余时段正常开市波动
+    const closedGap = i >= 25 && i <= 35;
+    if (i > 0 && !closedGap) {
+      const m = nextGaussian(rng) * 0.0035;
+      pSpy *= Math.exp(m + nextGaussian(rng) * 0.0008);
+      pQqq *= Math.exp(1.2 * m + nextGaussian(rng) * 0.0010);
+    }
+    if (i > steps - 8) {
+      pFlat *= Math.exp(nextGaussian(rng) * 0.002);
+    }
+    spyPtsA.push({ bucketAt: t, annRate: 0.01, mid: closedGap ? null : pSpy });
+    spyPtsB.push({ bucketAt: t, annRate: 0.25, mid: closedGap ? null : pSpy });
+    qqqPtsA.push({ bucketAt: t, annRate: 0.24, mid: closedGap ? null : pQqq });
+    qqqPtsB.push({ bucketAt: t, annRate: 0.01, mid: closedGap ? null : pQqq });
+    // FLAT 即使上传了非空 mid，因连续 >1 步零收益冻结平线也须被剥离
+    flatPtsA.push({ bucketAt: t, annRate: 0.00, mid: pFlat });
+    flatPtsB.push({ bucketAt: t, annRate: 0.50, mid: pFlat });
+  }
+
+  // 注入未来桶（t > evalNow）以核验零未来函数泄露
+  const futurePoints: SyntheticSeriesPoint[] = [
+    { bucketAt: refBucket + FUNDING_ARB_STEP_MS, annRate: -0.99, mid: pSpy * 1.45 },
+    { bucketAt: refBucket + 2 * FUNDING_ARB_STEP_MS, annRate: -0.99, mid: pSpy * 0.60 },
+  ];
+
+  // 同时注入同名碰撞标的 crypto:COIN 与 equity:COIN
+  const coinCryptoA: SyntheticSeriesPoint[] = [];
+  const coinCryptoB: SyntheticSeriesPoint[] = [];
+  let pCoinCrypto = 2.5;
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) pCoinCrypto *= Math.exp(nextGaussian(rng) * 0.008);
+    coinCryptoA.push({ bucketAt: t, annRate: 0.02, mid: pCoinCrypto });
+    coinCryptoB.push({ bucketAt: t, annRate: 0.35, mid: pCoinCrypto });
+  }
+
+  const baseSeries = new Map<string, MultiLegSampleSeries>([
+    ['equity:SPY\0hl-xyz', makeCompactSeries(spyPtsA)],
+    ['equity:SPY\0variational', makeCompactSeries(spyPtsB)],
+    ['equity:QQQ\0hl-xyz', makeCompactSeries(qqqPtsA)],
+    ['equity:QQQ\0variational', makeCompactSeries(qqqPtsB)],
+    ['equity:FLAT\0hl-xyz', makeCompactSeries(flatPtsA)],
+    ['equity:FLAT\0variational', makeCompactSeries(flatPtsB)],
+    ['equity:COIN\0hl-xyz', makeCompactSeries(qqqPtsA.map(p => ({ ...p, mid: p.mid ? p.mid * 0.5 : null })))],
+    ['equity:COIN\0variational', makeCompactSeries(qqqPtsB.map(p => ({ ...p, mid: p.mid ? p.mid * 0.5 : null })))],
+    ['crypto:COIN\0binance', makeCompactSeries(coinCryptoA)],
+    ['crypto:COIN\0bybit', makeCompactSeries(coinCryptoB)],
+  ]);
+
+  const futureContaminatedSeries = new Map<string, MultiLegSampleSeries>(baseSeries);
+  futureContaminatedSeries.set('equity:SPY\0hl-xyz', makeCompactSeries([...spyPtsA, ...futurePoints]));
+  futureContaminatedSeries.set('equity:SPY\0variational', makeCompactSeries([...spyPtsB, ...futurePoints]));
+
+  const legs: FundingArbVenueLeg[] = [
+    makeLeg({ assetKey: 'equity:SPY', symbol: 'SPY', category: 'equity', venue: 'hl-xyz', annualized: 0.01, now: evalNow, midPrice: pSpy }),
+    makeLeg({ assetKey: 'equity:SPY', symbol: 'SPY', category: 'equity', venue: 'variational', annualized: 0.25, now: evalNow, midPrice: pSpy }),
+    makeLeg({ assetKey: 'equity:QQQ', symbol: 'QQQ', category: 'equity', venue: 'hl-xyz', annualized: 0.24, now: evalNow, midPrice: pQqq }),
+    makeLeg({ assetKey: 'equity:QQQ', symbol: 'QQQ', category: 'equity', venue: 'variational', annualized: 0.01, now: evalNow, midPrice: pQqq }),
+    makeLeg({ assetKey: 'equity:FLAT', symbol: 'FLAT', category: 'equity', venue: 'hl-xyz', annualized: 0.0, now: evalNow, midPrice: pFlat }),
+    makeLeg({ assetKey: 'equity:FLAT', symbol: 'FLAT', category: 'equity', venue: 'variational', annualized: 0.50, now: evalNow, midPrice: pFlat }),
+    // marketStatus === 'closed' 的休市腿必须直接拦截
+    makeLeg({ assetKey: 'equity:NVDA', symbol: 'NVDA', category: 'equity', venue: 'hl-xyz', annualized: 0.0, now: evalNow, midPrice: 135, marketStatus: 'closed' }),
+    makeLeg({ assetKey: 'equity:NVDA', symbol: 'NVDA', category: 'equity', venue: 'variational', annualized: 0.60, now: evalNow, midPrice: 135, marketStatus: 'closed' }),
+    // 同名跨命名空间 crypto:COIN vs equity:COIN
+    makeLeg({ assetKey: 'equity:COIN', symbol: 'COIN', category: 'equity', venue: 'hl-xyz', annualized: 0.22, now: evalNow, midPrice: 260 }),
+    makeLeg({ assetKey: 'equity:COIN', symbol: 'COIN', category: 'equity', venue: 'variational', annualized: 0.02, now: evalNow, midPrice: 260 }),
+    makeLeg({ assetKey: 'crypto:COIN', symbol: 'COIN', category: 'crypto', venue: 'binance', annualized: 0.02, now: evalNow, midPrice: pCoinCrypto }),
+    makeLeg({ assetKey: 'crypto:COIN', symbol: 'COIN', category: 'crypto', venue: 'bybit', annualized: 0.35, now: evalNow, midPrice: pCoinCrypto }),
+    // [0.5, 2.0] 跨所价格比异常（两腿差 100 倍）
+    makeLeg({ assetKey: 'crypto:BADRATIO', symbol: 'BADRATIO', category: 'crypto', venue: 'binance', annualized: 0.01, now: evalNow, midPrice: 10 }),
+    makeLeg({ assetKey: 'crypto:BADRATIO', symbol: 'BADRATIO', category: 'crypto', venue: 'bybit', annualized: 0.80, now: evalNow, midPrice: 1000 }),
+  ];
+
+  // 验证 [0.5, 2.0] 实时价格比异常整组剔除
+  const badRatioFiltered = filterEligibleAssetLegs(
+    legs.filter(l => l.assetKey === 'crypto:BADRATIO'),
+    evalNow,
+    '1k',
+  );
+  assert.equal(badRatioFiltered.length, 0);
+
+  const snapshot = makeSnapshot(legs, evalNow);
+  const eqUniverse = buildCategoryReturnUniverse(snapshot, 'equity', '3d', {
+    now: evalNow,
+    varTier: '1k',
+    getLegSeries: (ak, v) => baseSeries.get(`${ak}\0${v}`) ?? null,
+  });
+
+  // FLAT（平线死盘）与 NVDA（closed）与 crypto:COIN 均不得进入 equity 收益模型
+  assert.equal(eqUniverse.indexByAssetKey.has('equity:FLAT'), false);
+  assert.equal(eqUniverse.indexByAssetKey.has('equity:NVDA'), false);
+  assert.equal(eqUniverse.indexByAssetKey.has('crypto:COIN'), false);
+  assert.equal(eqUniverse.indexByAssetKey.has('equity:SPY'), true);
+  assert.equal(eqUniverse.indexByAssetKey.has('equity:QQQ'), true);
+
+  // 验证共同时间点协方差矩阵对 200 组随机持仓向量严格半正定 (x^T Σ x >= 0)
+  const indices = eqUniverse.profiles.map((_, idx) => idx);
+  const psd = computeTuplePsdCovariance(eqUniverse, indices);
+  assert.ok(psd !== null);
+  const m = indices.length;
+  for (let trial = 0; trial < 200; trial++) {
+    const x = new Float64Array(m);
+    for (let a = 0; a < m; a++) x[a] = (rng() - 0.5) * 10_000;
+    let qForm = 0;
+    for (let a = 0; a < m; a++) {
+      for (let b = 0; b < m; b++) {
+        qForm += x[a]! * x[b]! * psd.cov[a * m + b]!;
+      }
+    }
+    assert.ok(qForm >= -1e-12, `检测到非半正定负方差: ${qForm}`);
+  }
+
+  // 验证未来数据注入对当前时刻求解结果零影响（零未来函数泄露）
+  const cleanView = solveMultiLegFundingArb(snapshot, { category: 'all', window: '3d' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => baseSeries.get(`${ak}\0${v}`) ?? null,
+  });
+  const futureView = solveMultiLegFundingArb(snapshot, { category: 'all', window: '3d' }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => futureContaminatedSeries.get(`${ak}\0${v}`) ?? null,
+  });
+  assert.ok(cleanView.rows.length >= 1);
+  assert.deepEqual(
+    cleanView.rows.map(r => ({ id: r.id, score: r.score, utilization: r.utilization, yield: r.yield })),
+    futureView.rows.map(r => ({ id: r.id, score: r.score, utilization: r.utilization, yield: r.yield })),
+  );
+
+  // 验证任何组合绝不混配 crypto:COIN 与 equity:*
+  for (const r of cleanView.rows) {
+    assertCandidateInvariants(r, DEFAULT_MULTI_LEG_QUERY.minVolReductionPct);
+  }
+});
+
+test('磨损完整性守卫与 L230 同源历史对齐：缺盘口点差/费率严格置 costComplete=false 且在全部排序下排在完整组合之后', () => {
+  const rng = createRng(9901);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 20, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 10_000;
+  const steps = 100;
+
+  let p1 = 100;
+  let p2 = 200;
+  let p3 = 50;
+  const pts1: SyntheticSeriesPoint[] = [];
+  const pts2: SyntheticSeriesPoint[] = [];
+  const pts3: SyntheticSeriesPoint[] = [];
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) {
+      const f = nextGaussian(rng) * 0.005;
+      p1 *= Math.exp(f + nextGaussian(rng) * 0.001);
+      p2 *= Math.exp(f + nextGaussian(rng) * 0.001);
+      p3 *= Math.exp(f + nextGaussian(rng) * 0.001);
+    }
+    pts1.push({ bucketAt: t, annRate: 0.05, mid: p1 });
+    pts2.push({ bucketAt: t, annRate: 0.05, mid: p2 });
+    pts3.push({ bucketAt: t, annRate: 0.05, mid: p3 });
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>();
+  const liveAnnByKey: Record<string, number> = {
+    'crypto:BTC\0binance': 0.02,
+    'crypto:BTC\0okx': 0.27,
+    'crypto:BTC\0gate': 0.02,
+    'crypto:ETH\0binance': 0.26,
+    'crypto:ETH\0okx': 0.01,
+    'crypto:ETH\0gate': 0.26,
+    'crypto:LINK\0binance': 0.92,
+    'crypto:LINK\0okx': 0.15,
+    'crypto:LINK\0gate': 0.01,
+  };
+  for (const [ak, pts] of [['crypto:BTC', pts1], ['crypto:ETH', pts2], ['crypto:LINK', pts3]] as const) {
+    for (const v of ['binance', 'okx', 'gate'] as const) {
+      const k = `${ak}\0${v}`;
+      const ann = liveAnnByKey[k] ?? 0.05;
+      seriesMap.set(k, makeCompactSeries(pts.map(p => ({ ...p, annRate: ann }))));
+    }
+  }
+
+  // BTC + ETH 在 binance <-> okx 具有完整点差与费率（毛费差约 25%）
+  // LINK 在 gate 故意缺失实时盘口点差（bid=null, ask=null, spreadBps=null），但毛费差高达 90%！
+  const snapshot = makeSnapshot([
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'binance', annualized: 0.02, now: evalNow, midPrice: p1 }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'okx', annualized: 0.27, now: evalNow, midPrice: p1 }),
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'gate', annualized: 0.02, now: evalNow, midPrice: p1 }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'binance', annualized: 0.26, now: evalNow, midPrice: p2 }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'okx', annualized: 0.01, now: evalNow, midPrice: p2 }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'gate', annualized: 0.26, now: evalNow, midPrice: p2 }),
+    makeLeg({ assetKey: 'crypto:LINK', symbol: 'LINK', category: 'crypto', venue: 'binance', annualized: 0.92, now: evalNow, midPrice: p3 }),
+    makeLeg({
+      assetKey: 'crypto:LINK',
+      symbol: 'LINK',
+      category: 'crypto',
+      venue: 'gate',
+      annualized: 0.01,
+      now: evalNow,
+      bid: null,
+      ask: null,
+      bidAskAt: null,
+      spreadAt: null,
+      spreadBps: null,
+      takerFeeBps: null,
+      mark: p3,
+    }),
+  ], evalNow);
+
+  // L230 已结算同源窗口测试：BTC 最新 asOf = evalNow（虚高 0.80），但与 ETH 共同覆盖截止时刻 commonAsOf = evalNow - 3600_000 为 0.22
+  const commonAsOf = evalNow - 3_600_000;
+  const lookupSettled: PairSettledLookup = (longLeg, shortLeg, _win, through) => {
+    if (longLeg.venue === 'gate' || shortLeg.venue === 'gate') return null; // gate 无已结算数据
+    if (longLeg.symbol === 'BTC' && longLeg.venue === 'binance' && shortLeg.venue === 'okx') {
+      if (through !== undefined && through <= commonAsOf) {
+        return { ann: 0.22, asOf: commonAsOf };
+      }
+      return { ann: 0.80, asOf: evalNow };
+    }
+    if (longLeg.symbol === 'ETH' && longLeg.venue === 'okx' && shortLeg.venue === 'binance') {
+      return { ann: 0.24, asOf: commonAsOf };
+    }
+    return null;
+  };
+
+  for (const sort of MULTI_LEG_SORT_KEYS) {
+    const view = solveMultiLegFundingArb(snapshot, { legCount: 4, sort, paybackBasis: 'hist' }, {
+      now: evalNow,
+      getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+      lookupSettled,
+    });
+    assert.ok(view.rows.length >= 2);
+
+    // 所有 costComplete=true 的组合必须严格排在 costComplete=false 之前
+    let seenIncomplete = false;
+    for (const r of view.rows) {
+      assertCandidateInvariants(r, DEFAULT_MULTI_LEG_QUERY.minVolReductionPct);
+      if (!r.costComplete) seenIncomplete = true;
+      if (seenIncomplete) {
+        assert.equal(r.costComplete, false, `排序模式 ${sort} 下缺成本组合越过了完整成本组合`);
+      }
+    }
+
+    const completeRow = view.rows.find(r => r.venues.includes('binance') && r.venues.includes('okx'))!;
+    assert.equal(completeRow.costComplete, true);
+    // L230 验证：BTC 对必须对齐到 ETH 的 commonAsOf（0.22），绝不能用未对齐的 0.80！
+    assert.equal(completeRow.yield.basisUsed, 'settled');
+    const btcPair = completeRow.pairs.find(p => p.symbol === 'BTC')!;
+    assert.equal(btcPair.historyMeanAnn, 0.22);
+    assert.equal(btcPair.historySource, 'settled');
+
+    const incompleteRow = view.rows.find(r => r.symbols.includes('LINK') && r.venues.includes('gate'))!;
+    assert.equal(incompleteRow.costComplete, false);
+    assert.equal(incompleteRow.wear.totalWearBps, null);
+    assert.equal(incompleteRow.wear.paybackDays, null);
+    assert.ok(incompleteRow.wear.missingCostNote?.includes('Gate'));
+    // Gate 无 settled，故该组合即使另一对有 settled 也必须按 L230 全组合同源回退 sampled！
+    assert.notEqual(incompleteRow.yield.basisUsed, 'settled');
+    assert.ok(compareMultiLegCandidates(completeRow, incompleteRow, sort) < 0);
+  }
+});
+
+test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 4/6/8 腿联合求解耗时严格 < 60ms', () => {
+  const rng = createRng(20260417);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 22, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 15_000;
+  const steps = 289; // 完整 3d = 288 个 15m 收益槽位
+
+  const venues: readonly FundingArbVenueId[] = [
+    'binance', 'bybit', 'okx', 'bitget', 'gate', 'hyperliquid',
+    'lighter', 'aster', 'kraken', 'rh-lighter', 'entropy', 'variational',
+  ];
+  const symbols = [
+    'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'ADA', 'DOGE', 'AVAX',
+    'LINK', 'DOT', 'SUI', 'NEAR', 'APT', 'ARB', 'OP', 'INJ',
+    'TIA', 'SEI', 'AAVE', 'UNI', 'LTC', 'BCH', 'ATOM', 'FIL',
+    'ETC', 'RENDER', 'FET', 'TAO', 'WLD', 'PENDLE', 'ENA', 'JUP',
+  ];
+
+  // 生成 3 个市场行业因子，模拟真实多板块相关性结构
+  const f1 = new Float64Array(steps);
+  const f2 = new Float64Array(steps);
+  for (let s = 1; s < steps; s++) {
+    f1[s] = nextGaussian(rng) * 0.0042;
+    f2[s] = nextGaussian(rng) * 0.0030;
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>();
+  const legs: FundingArbVenueLeg[] = [];
+
+  for (let a = 0; a < symbols.length; a++) {
+    const sym = symbols[a]!;
+    const assetKey = `crypto:${sym}`;
+    const beta1 = 0.7 + (a % 5) * 0.15;
+    const beta2 = (a % 3 === 0 ? 0.6 : -0.2);
+    const mids = new Float64Array(steps);
+    mids[0] = 10 + a * 25;
+    for (let s = 1; s < steps; s++) {
+      const r = beta1 * f1[s]! + beta2 * f2[s]! + nextGaussian(rng) * 0.0018;
+      mids[s] = mids[s - 1]! * Math.exp(r);
+    }
+
+    // 每个标的随机上线 6~9 家原生永续场所
+    for (let vIdx = 0; vIdx < venues.length; vIdx++) {
+      if ((a + vIdx) % 3 === 0 && vIdx >= 4) continue;
+      const venue = venues[vIdx]!;
+      const baseAnn = ((a * 7 + vIdx * 13) % 45 - 12) / 100; // -12% ~ +32%
+      const pts: SyntheticSeriesPoint[] = new Array(steps);
+      for (let s = 0; s < steps; s++) {
+        pts[s] = {
+          bucketAt: refBucket - (steps - 1 - s) * FUNDING_ARB_STEP_MS,
+          annRate: baseAnn + Math.sin(s * 0.1 + a) * 0.01,
+          mid: mids[s]!,
+        };
+      }
+      seriesMap.set(`${assetKey}\0${venue}`, makeCompactSeries(pts, `${venue}:${sym}`));
+      legs.push(makeLeg({
+        assetKey,
+        symbol: sym,
+        category: 'crypto',
+        venue,
+        annualized: baseAnn,
+        now: evalNow,
+        midPrice: mids[steps - 1]!,
+      }));
+    }
+  }
+
+  const snapshot = makeSnapshot(legs, evalNow);
+  const getLegSeries = (ak: string, v: FundingArbVenueId) => seriesMap.get(`${ak}\0${v}`) ?? null;
+
+  // 预热一次 JIT，随后测量冷快照全市场 4/6/8 腿全拓扑求解耗时
+  solveMultiLegFundingArb(snapshot, { legCount: 4 }, { now: evalNow, getLegSeries });
+
+  const t0 = performance.now();
+  const view = solveMultiLegFundingArb(snapshot, {
+    legCount: 'all',
+    topology: 'all',
+    window: '3d',
+    minVolReductionPct: 20,
+    pageSize: 50,
+  }, {
+    now: evalNow,
+    getLegSeries,
+  });
+  const wallElapsedMs = performance.now() - t0;
+
+  assert.ok(
+    wallElapsedMs < 60 && view.solveElapsedMs < 60,
+    `全市场 12 所 32 标的求解耗时超标: wall=${wallElapsedMs.toFixed(2)}ms, view=${view.solveElapsedMs}ms (上限 60ms)`,
+  );
+  assert.ok(view.kpi.count4Leg > 0, '全市场应包含 4 腿可行组合');
+  assert.ok(view.kpi.count6Leg > 0, '全市场应包含 6 腿可行组合');
+  assert.ok(view.kpi.count8Leg > 0, '全市场应包含 8 腿可行组合');
+
+  for (const row of view.rows) {
+    assertCandidateInvariants(row, 20);
+  }
+});
+
+test('L208 时效守卫：资金费过期单腿自动撤下，仅盘口过期单腿自动剥离点差并降级为 costComplete=false', () => {
+  const rng = createRng(77208);
+  const refBucket = Math.floor(Date.UTC(2026, 11, 26, 23, 0, 0) / FUNDING_ARB_STEP_MS) * FUNDING_ARB_STEP_MS;
+  const evalNow = refBucket + 10_000;
+  const steps = 80;
+
+  let pBtc = 95_000;
+  let pEth = 3_400;
+  const btcPts: SyntheticSeriesPoint[] = [];
+  const ethPts: SyntheticSeriesPoint[] = [];
+  for (let i = 0; i < steps; i++) {
+    const t = refBucket - (steps - 1 - i) * FUNDING_ARB_STEP_MS;
+    if (i > 0) {
+      const m = nextGaussian(rng) * 0.004;
+      pBtc *= Math.exp(m + nextGaussian(rng) * 0.001);
+      pEth *= Math.exp(1.1 * m + nextGaussian(rng) * 0.001);
+    }
+    btcPts.push({ bucketAt: t, annRate: 0.05, mid: pBtc });
+    ethPts.push({ bucketAt: t, annRate: 0.05, mid: pEth });
+  }
+
+  const seriesMap = new Map<string, MultiLegSampleSeries>([
+    ['crypto:BTC\0binance', makeCompactSeries(btcPts.map(p => ({ ...p, annRate: 0.02 })))],
+    ['crypto:BTC\0okx', makeCompactSeries(btcPts.map(p => ({ ...p, annRate: 0.32 })))],
+    ['crypto:BTC\0bybit', makeCompactSeries(btcPts.map(p => ({ ...p, annRate: 0.35 })))],
+    ['crypto:ETH\0binance', makeCompactSeries(ethPts.map(p => ({ ...p, annRate: 0.30 })))],
+    ['crypto:ETH\0okx', makeCompactSeries(ethPts.map(p => ({ ...p, annRate: 0.02 })))],
+    ['crypto:ETH\0bybit', makeCompactSeries(ethPts.map(p => ({ ...p, annRate: 0.01 })))],
+  ]);
+
+  const snapshot = makeSnapshot([
+    makeLeg({ assetKey: 'crypto:BTC', symbol: 'BTC', category: 'crypto', venue: 'binance', annualized: 0.02, now: evalNow, midPrice: pBtc }),
+    // bybit 的资金费时间戳已过期 305 秒 (> 300s)，L208 必须整腿剔除
+    makeLeg({
+      assetKey: 'crypto:BTC',
+      symbol: 'BTC',
+      category: 'crypto',
+      venue: 'bybit',
+      annualized: 0.35,
+      now: evalNow,
+      fundingAt: evalNow - 305_000,
+      midPrice: pBtc,
+    }),
+    // okx 资金费新鲜，但盘口时间戳已过期 65 秒 (> 60s)，L208 必须剥离点差置 costComplete=false
+    makeLeg({
+      assetKey: 'crypto:BTC',
+      symbol: 'BTC',
+      category: 'crypto',
+      venue: 'okx',
+      annualized: 0.32,
+      now: evalNow,
+      bidAskAt: evalNow - 65_000,
+      spreadAt: evalNow - 65_000,
+      midPrice: pBtc,
+    }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'binance', annualized: 0.30, now: evalNow, midPrice: pEth }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'okx', annualized: 0.02, now: evalNow, midPrice: pEth }),
+    makeLeg({ assetKey: 'crypto:ETH', symbol: 'ETH', category: 'crypto', venue: 'bybit', annualized: 0.01, now: evalNow, midPrice: pEth }),
+  ], evalNow);
+
+  const view = solveMultiLegFundingArb(snapshot, { legCount: 4 }, {
+    now: evalNow,
+    getLegSeries: (ak, v) => seriesMap.get(`${ak}\0${v}`) ?? null,
+  });
+
+  // bybit 因 BTC 资金费过期被剔除，不得出现在任何 4 腿组合中
+  assert.equal(view.rows.some(r => r.venues.includes('bybit')), false);
+  // okx 组合保留但因盘口过期被剥离点差，costComplete 必须为 false
+  const okxRow = view.rows.find(r => r.venues.includes('okx'));
+  assert.ok(okxRow !== undefined);
+  assert.equal(okxRow.costComplete, false);
+  assert.equal(okxRow.wear.totalWearBps, null);
+  assert.ok(okxRow.wear.missingCostNote?.includes('OKX'));
+});
+

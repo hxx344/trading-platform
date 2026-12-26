@@ -41,6 +41,7 @@ import {
 import { api, ApiError } from '../api.ts';
 import { FundingArbAlertsPanel } from './FundingArbAlertsPanel.tsx';
 import { BackfillPanel } from './FundingArbBackfill.tsx';
+import { FundingArbMultiLeg } from './FundingArbMultiLeg.tsx';
 import { FundingArbPortfolio } from './FundingArbPortfolio.tsx';
 import { dollars, DraftButton, estimateExpired, Projection, ReplayCharts, ReturnCell, ScenarioControls, TrackingPanel, Trend } from './FundingArbReturns.tsx';
 import {
@@ -1312,7 +1313,7 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
   const [query, setQuery] = useState<FundingArbStateQuery>(() => loadFundingArbPrefs());
   const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
-  const [section, setSection] = useState<'market' | 'watch' | 'portfolio' | 'report'>('market');
+  const [section, setSection] = useState<'market' | 'multileg' | 'watch' | 'portfolio' | 'report'>('market');
   const [minGapInput, setMinGapInput] = useState(() => query.minGapAnnPct === null ? '' : String(query.minGapAnnPct));
   const [maxPaybackInput, setMaxPaybackInput] = useState(() => query.maxPaybackDays === null ? '' : String(query.maxPaybackDays));
   const [minGapError, setMinGapError] = useState<string | null>(null);
@@ -1661,11 +1662,18 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
       ) : null}
 
       <nav className="funding-arb-nav" aria-label="资金费套利工作区">
-        {([['market', '机会榜'], ['watch', `自选 ${data.watchlist.length}`], ['portfolio', '持仓与分配'], ['report', '机会复盘']] as const).map(([id, title]) =>
+        {([['market', '机会榜'], ['multileg', '多腿求解'], ['watch', `自选 ${data.watchlist.length}`], ['portfolio', '持仓与分配'], ['report', '机会复盘']] as const).map(([id, title]) =>
           <button type="button" key={id} aria-pressed={section === id} onClick={() => setSection(id)}>{title}</button>)}
       </nav>
-      {stale && <Callout tone="warning">当前为旧快照，暂停生成自动规则草稿。</Callout>}
+      {stale && section !== 'multileg' && <Callout tone="warning">当前为旧快照，暂停生成自动规则草稿。</Callout>}
       {showAlerts && <FundingArbAlertsPanel onExpired={onExpired} onClose={() => setShowAlerts(false)} />}
+      {section === 'multileg' && (
+        <FundingArbMultiLeg
+          hasNativeSpread={hasNativeSpread}
+          onExpired={onExpired}
+          onOpenDetail={openDetailWithLegs}
+        />
+      )}
       {section === 'report' && <TrackingPanel report={data.tracking} />}
       {section === 'portfolio' && <FundingArbPortfolio data={data} hasNativeSpread={hasNativeSpread} onExpired={onExpired} stale={stale} onOpenDetail={openDetailWithLegs} />}
       <div className="funding-arb-kpi-grid funding-arb-overview" hidden={section !== 'market'}>

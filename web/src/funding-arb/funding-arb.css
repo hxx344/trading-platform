@@ -1064,3 +1064,229 @@
   .aster-desk .funding-arb-backfill-meter { grid-template-columns: minmax(0,1fr) auto; }
   .aster-desk .funding-arb-backfill-meter span { grid-column: 1 / -1; text-align: left; }
 }
+
+/* ============ 原生跨所 4/6/8 腿资金费率套利求解器（FundingArbMultiLeg.tsx） ============ */
+.aster-desk .funding-arb-nav {
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-multileg {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-multileg .funding-arb-seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-ml-anchor-input {
+  width: 220px;
+}
+
+.aster-desk .funding-arb-ml-venue-list {
+  gap: 4px;
+}
+
+.aster-desk .funding-arb-ml-venue-chip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--surface-4);
+  background: var(--surface-1);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.aster-desk .funding-arb-ml-short-tag {
+  color: var(--accent);
+}
+
+.aster-desk .funding-arb-ml-sep {
+  color: var(--text-tertiary);
+}
+
+.aster-desk .funding-arb-ml-meter {
+  appearance: none;
+  display: block;
+  width: 100%;
+  min-width: 68px;
+  height: 5px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-5);
+  overflow: hidden;
+}
+
+.aster-desk .funding-arb-ml-meter::-webkit-progress-bar {
+  background: var(--surface-5);
+}
+
+.aster-desk .funding-arb-ml-meter::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.aster-desk .funding-arb-ml-meter::-moz-progress-bar {
+  background: var(--accent);
+}
+
+.aster-desk .funding-arb-ml-meter.ok::-webkit-progress-value {
+  background: var(--emerald);
+}
+
+.aster-desk .funding-arb-ml-meter.ok::-moz-progress-bar {
+  background: var(--emerald);
+}
+
+.aster-desk .funding-arb-ml-meter.warn::-webkit-progress-value {
+  background: var(--warning);
+}
+
+.aster-desk .funding-arb-ml-meter.warn::-moz-progress-bar {
+  background: var(--warning);
+}
+
+.aster-desk .funding-arb-ml-meter.err::-webkit-progress-value {
+  background: var(--error);
+}
+
+.aster-desk .funding-arb-ml-meter.err::-moz-progress-bar {
+  background: var(--error);
+}
+
+.aster-desk .funding-arb-ml-row-expanded {
+  background: var(--surface-3);
+}
+
+.aster-desk .funding-arb-ml-detail-row > td {
+  padding: 0;
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-ml-detail-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-1);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-ml-score-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-ml-score-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.75rem;
+}
+
+.aster-desk .funding-arb-ml-score-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.aster-desk .funding-arb-ml-score-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-ml-score-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.aster-desk .funding-arb-ml-score-card-top strong {
+  color: var(--text-primary);
+}
+
+.aster-desk .funding-arb-ml-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-ml-subpanel > .table-wrap {
+  margin-top: 2px;
+}
+
+.aster-desk .funding-arb-ml-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-ml-subhead h3 {
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+
+.aster-desk .funding-arb-ml-leg-line {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 0.73rem;
+}
+
+@media (max-width: 1080px) {
+  .aster-desk .funding-arb-ml-score-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .aster-desk .funding-arb-ml-anchor-field {
+    flex: 1 1 100%;
+  }
+
+  .aster-desk .funding-arb-ml-anchor-input {
+    width: 100%;
+    flex: 1 1 140px;
+  }
+
+  .aster-desk .funding-arb-ml-score-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .aster-desk .funding-arb-ml-table {
+    min-width: 820px;
+  }
+
+  .aster-desk .funding-arb-ml-subtable {
+    min-width: 680px;
+  }
+}
+

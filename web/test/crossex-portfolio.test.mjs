@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
-import { DEFAULT_DRAFT, jobRecovery, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
-import { handoffReady, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
+import { canHandoffConflict, DEFAULT_DRAFT, jobRecovery, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
+import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
   sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
 
 test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {
@@ -116,6 +116,18 @@ test('CrossEx 整户交接只展示给现场异常的多持仓组，复核期间
     portfolio: { version: 10, pairs }, activePair: pairs[0].pair };
   assert.ok(showAccountHandoff(state));
   assert.ok(sameHandoff(state, structuredClone(state)));
+  assert.equal(handoffVersion(state), 10);
+  const strict = { ...state, portfolio: { ...state.portfolio, handoffVersion: 0 } };
+  assert.equal(handoffVersion(strict), 0);
+  assert.equal(sameHandoff(strict, { ...strict, portfolio: { ...strict.portfolio, handoffVersion: 1 } }), false);
+  const stopped = { ...pairs[0], pending: true, reservedUsd: '1', job: { status: 'review', stopRequested: true,
+    plan: { short: 'BINANCE' }, pendingHedge: { gateFilled: '2' } } };
+  const apply = patch => handoffReady({ ...state, portfolio: { pairs: [pairs[1], { ...stopped, job: { ...stopped.job, ...patch } }] } });
+  assert.ok(apply({}));
+  assert.equal(handoffReady({ ...state, portfolio: { pairs: [pairs[1], stopped] } }, pairs[1].key), false);
+  for (const patch of [{ status: 'running' }, { stopRequested: false }, { autoResume: {} }, { ioc: {} }, { pending: {} }, { pendingHedge: null }]) {
+    assert.equal(apply(patch), false);
+  }
   const healthy = { ...state, accountError: null, account: { positions: { GATE: '1', BINANCE: '-1', OKX: '0' }, openOrders: [] } };
   assert.equal(showAccountHandoff(healthy), false);
   assert.equal(showAccountHandoff({ ...state, portfolio: { pairs: pairs.slice(1) } }), false);
@@ -127,6 +139,22 @@ test('CrossEx 整户交接只展示给现场异常的多持仓组，复核期间
     { portfolio: { version: 11, pairs } }, { portfolio: { version: 10, pairs: [pairs[0], { ...pairs[1], revision: 3 }] } }]) {
     assert.equal(sameHandoff(state, { ...state, ...patch }), false);
   }
+});
+
+test('CrossEx 分组快照缺失只凭本组冲突授权申请交接，仍需原号、期限和版本', () => {
+  const state = { account: null, configured: true, accountError: '分组读取失败', portfolio: { pairs: [] },
+    revision: 10, conflictUid: '31415', conflictHandoffAfter: 120000, iocConflict: true,
+    job: { status: 'review', ioc: { text: 'cx-ioc' } } };
+  assert.ok(canHandoffConflict(state, 120000));
+  assert.equal(canHandoffConflict(state, 119999), false);
+  for (const patch of [{ conflictUid: undefined }, { configured: false }, { portfolio: undefined }, { iocConflict: false },
+    { revision: -1 }, { autoRecovering: true }, { job: null }, { account: { uid: '31415' } }]) {
+    assert.equal(canHandoffConflict({ ...state, ...patch }, 120000), false);
+  }
+  const rebalance = { pending: { conflict: true, clientOrderId: 'cx-reb' } };
+  assert.equal(canHandoffConflict({ ...state, rebalance }, 120000, true), false);
+  assert.ok(canHandoffConflict({ ...state, job: null, rebalance }, 120000, true));
+  assert.equal(canHandoffConflict({ ...state, job: null, rebalance }, 119999, true), false);
 });
 
 test('CrossEx 多组合拒绝只匹配 409 预设文案，不回显附加内容', () => {

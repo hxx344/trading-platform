@@ -9,14 +9,15 @@ const portfolioWrite = '/api/trade-requests/v1/write/crossex/portfolio';
 
 test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本交接外部平仓', { timeout: 30000 }, async t => {
   const { page, panel, button, confirm, open, orders } = await desk(t);
-  let leverage = true, revision = 20;
+  let leverage = true, handoffVersion = 20, conflict = '';
+  const conflictAfter = Date.now() - 1000;
   const writes = [];
   await page.route('**/api/crossex/state?*', async route => {
     const pair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
     const s = await (await route.fetch()).json();
     s.activePair = pair;
     const row = (p, n) => ({
-      saved: n === 1, revision: n === 1 ? 10 : revision, pair: p, key: pairKey(p),
+      saved: n === 1, revision: n === 1 ? 10 : 20, pair: p, key: pairKey(p),
       ownedA: leverage ? '0' : '2', ownedB: leverage ? '0' : '-2', pendingLeverage: leverage && n === 1,
       reservedUsd: '0', exposureUsd: '0', pnlUsd: null, adl: false, rebalance: false, pending: false,
       residual: false, spreadBps: null, at: null, notice: null,
@@ -27,7 +28,7 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
           capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '7.5', dividend: '0' },
       },
     });
-    s.portfolio = { ...s.portfolio, version: 8, full: true, pairs: [row(okx, 1), row({ ...okx, ratio: '2' }, 2)] };
+    s.portfolio = { ...s.portfolio, version: 8, handoffVersion, full: true, pairs: [row(okx, 1), row({ ...okx, ratio: '2' }, 2)] };
     const selected = s.portfolio.pairs.find(r => r.key === pairKey(pair));
     if (!leverage) {
       s.account = null;
@@ -37,6 +38,18 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
         s.owned = { GATE: '2', BINANCE: '0', OKX: '-2' };
         s.ownedPair = pair;
         s.revision = selected.revision;
+        if (conflict) {
+          s.conflictUid = '31415';
+          s.conflictHandoffAfter = conflictAfter;
+          selected.pending = true;
+          if (conflict === 'rebalance') {
+            s.rebalance.pending = { clientOrderId: 'cx-reb-test', conflict: true, qty: '2', symbol: pair.legB.symbol, side: 'SELL' };
+          } else {
+            s.pendingConflict = true;
+            s.job.status = 'review';
+            s.job.pending = { text: 'cx-f-test', venue: 'GATE', qty: '2', price: '10', side: 'BUY', tif: 'FOK' };
+          }
+        }
       }
     }
     await route.fulfill({ json: s });
@@ -64,9 +77,9 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
   await panel.locator('tr[data-selected=true]').getByText(/杠杆未决/).waitFor();
   leverage = false;
   await button('整户已在外部全平').click();
-  revision++;
+  handoffVersion++;
   await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') &&
-    (await r.json()).portfolio.pairs[1].revision === revision);
+    (await r.json()).portfolio.handoffVersion === handoffVersion);
   await confirm('确认整户全平并交接');
   await page.getByText(/组合或账户已变化/).waitFor();
   assert.equal(writes.length, 1);
@@ -80,7 +93,23 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
   assert.deepEqual(writes.map(w => w.action), ['halt', 'handoff', 'handoff-flat']);
   assert.equal(writes[1].revision, 10);
   assert.equal(writes[1].portfolioKey, pairKey(okx));
-  for (const w of writes) assert.ok(w.bindingVersion && w.sessionScope && w.version === 8 && w.requestId);
+  assert.deepEqual(writes.map(w => w.version), [8, 21, 21]);
+  for (const target of ['held-1', 'rebalance']) {
+    conflict = target;
+    await page.locator('.cx-header').getByRole('button', { name: '刷新', exact: true }).click();
+    await button((target === 'rebalance' ? '调仓' : '') + '冲突已在外部全平交接').click();
+    await page.getByRole('dialog').getByText(/账户分仓读数不可用/).waitFor();
+    await confirm('确认已全平并交接');
+    await page.getByText('已确认替身操作 handoff-conflict', { exact: true }).waitFor();
+    const write = writes.at(-1);
+    assert.equal(write.jobId, target);
+    assert.equal(write.uid, '31415');
+    assert.equal(write.revision, 10);
+    assert.equal(write.pendingText, target === 'rebalance' ? 'cx-reb-test' : 'cx-f-test');
+    assert.equal(write.portfolioKey, pairKey(okx));
+  }
+  for (const w of writes.slice(0, 3)) assert.ok(w.bindingVersion);
+  for (const w of writes) assert.ok(w.sessionScope && w.requestId);
   assert.deepEqual(orders, []);
 });
 
@@ -98,6 +127,48 @@ async function desk(t) {
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
   return { service, orders, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
 }
+
+test('CrossEx 自动调仓和 ADL 共用授权代次，确认期间变化中止，兼容旧投影', { timeout: 30000 }, async t => {
+  const { page, button, confirm, open } = await desk(t);
+  let epoch = 0;
+  const writes = [];
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    state.portfolio.authorizationEpoch = epoch;
+    state.ownedPair = binance;
+    state.adl = { ...state.adl, enabled: true, symbols: [] };
+    await route.fulfill({ json: state });
+  });
+  await page.route('**/write/crossex/rebalance-config', async route => {
+    writes.push(route.request().postDataJSON());
+    await route.fulfill({ json: { message: '已确认测试规则 ' + writes.length } });
+  });
+  await open();
+  await button('展开详情').click();
+  const toggle = page.locator('.cx-rebalance-actions input[type="checkbox"]');
+  await toggle.click();
+  await confirm('确认开启自动调仓');
+  await page.getByText('已确认测试规则 1').waitFor();
+  assert.equal(writes[0].authorizationEpoch, 0);
+  await button('停用 ADL 自动只减').click();
+  epoch = 3;
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') &&
+    (await r.json()).portfolio.authorizationEpoch === epoch);
+  await confirm('确认停用');
+  await page.getByText(/自动保护授权已变化/).waitFor();
+  assert.equal(writes.length, 1);
+  await button('停用 ADL 自动只减').click();
+  await confirm('确认停用');
+  await page.getByText('已确认测试规则 2').waitFor();
+  assert.equal(writes[1].config.adl, false);
+  assert.equal(writes[1].authorizationEpoch, 3);
+  epoch = undefined;
+  await page.reload();
+  await button('停用 ADL 自动只减').click();
+  await confirm('确认停用');
+  await page.getByText('已确认测试规则 3').waitFor();
+  assert.equal('authorizationEpoch' in writes[2], false);
+});
 
 test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除', { timeout: 30000 }, async t => {
   const { page, panel, button, confirm, open, service, orders } = await desk(t);

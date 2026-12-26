@@ -27,7 +27,7 @@ import {
   type StepUpFailure,
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
-import { handoffReady, heldRows, matchesPortfolio, portfolioOccupied, sameHandoff, showAccountHandoff, type PortfolioChange } from './portfolio-form.ts';
+import { handoffReady, handoffVersion, heldRows, matchesPortfolio, portfolioOccupied, sameHandoff, showAccountHandoff, type PortfolioChange } from './portfolio-form.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
@@ -273,8 +273,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!dialog.isAlive()) return;
     if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
     const scoped = !!state?.portfolio && operation !== 'setup' && operation !== 'portfolio';
+    const authorizationEpoch = operation === 'rebalance-config' ? state?.portfolio?.authorizationEpoch : undefined;
     const checkScope = () => {
       const { state: current, activeKey: selected } = latest.current;
+      if (operation === 'rebalance-config' && current?.portfolio?.authorizationEpoch !== authorizationEpoch) {
+        throw new Error('自动保护授权已变化，请刷新后重新确认');
+      }
       if (scoped && (!current?.portfolio || selected !== activeKey || current.bindingVersion !== state?.bindingVersion ||
           !matchesPortfolio(current, activeKey))) throw new Error('组合或账户已变化，请重新确认');
     };
@@ -291,7 +295,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {
-          ...body, ...(scoped ? pairScope : {}), requestId, sessionScope, confirm: true,
+          ...body, ...(scoped ? pairScope : {}), ...(authorizationEpoch !== undefined && { authorizationEpoch }),
+          requestId, sessionScope, confirm: true,
         }, { timeoutMs: 30000 });
       } catch (error) {
         return await handleCrossExSendError({
@@ -471,7 +476,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const same = (current: State | null) => dialog.isAlive() && current?.configured === true &&
       current.sessionScope === sessionScope && current.bindingVersion === bindingVersion &&
       current.portfolio?.version === version;
-    const body = { ...change, version, bindingVersion };
+    const body = { ...change, version: action === 'handoff-flat' ? handoffVersion(state) : version, bindingVersion };
     if (action === 'pause-opens' || action === 'halt') {
       const halt = action === 'halt';
       const label = halt ? '全部急停' : '暂停全部开仓';
@@ -730,9 +735,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, serverNow()) : null;
     if (action === 'resume-hedge' && !resumeHedge) throw new Error('请重新核实账户、残腿股数与杠杆状态');
     const groupHandoff = action === 'handoff' && state?.portfolio && heldRows(state).length > 1;
-    if (groupHandoff && !handoffReady(state!)) throw new Error('请先停止全部任务，关闭自动保护并核清原单、杠杆和在途委托');
+    if (groupHandoff && !handoffReady(state!, activeKey)) throw new Error('请先停止全部任务，关闭自动保护并核清原单、杠杆和在途委托');
     const body = groupHandoff
-      ? { action, jobId: job.id, version: state!.portfolio!.version, bindingVersion: state!.bindingVersion, revision: state!.revision }
+      ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
       : resume
       ? { action, jobId: job.id, ...resume }
       : resumeHedge
@@ -773,7 +778,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const current = latest.current;
       if (current.unavailable || !current.state || !same(current.state)) throw new Error('任务状态已变化，请重新核对');
       if (action === 'handoff' && (!state || !sameHandoff(state, current.state) ||
-        (groupHandoff && !handoffReady(current.state)))) throw new Error('组合或账户已变化，请重新核对');
+        (groupHandoff && !handoffReady(current.state, activeKey)))) throw new Error('组合或账户已变化，请重新核对');
       if (resume) {
         const fresh = resumeScope(current.state, current.serverNow());
         if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
@@ -827,31 +832,37 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     });
   });
 
-  const handoffConflict = () => perform(async () => {
-    if (unavailable || !state || !job || !account || !canHandoffConflict(state, serverNow())) return;
-    const pendingText = job.pending?.text;
-    const iocText = job.ioc?.text;
-    const uid = account.uid;
+  const handoffConflict = (rebalance = false) => perform(async () => {
+    if (unavailable || !state || !canHandoffConflict(state, serverNow(), rebalance)) return;
+    const pendingText = rebalance ? state.rebalance?.pending?.clientOrderId : job?.pending?.text;
+    const iocText = rebalance ? undefined : job?.ioc?.text;
+    const jobId = rebalance ? 'rebalance' : job?.id;
+    const uid = account ? account.uid : state.conflictUid;
+    if (!uid || !jobId || (!pendingText && !iocText)) return;
     const rev = state.revision;
     const texts = [pendingText, iocText].filter(Boolean).join(' / ');
     const text = [
-      'CrossEx 账户 ' + uid + ' · 任务 ' + job.id,
+      'CrossEx 账户 ' + uid + (rebalance ? ' · 调仓委托' : ' · 任务 ' + jobId),
       '冲突原号：' + texts,
-      heldRows(state).length > 1
+      ...(!account ? ['账户分仓读数不可用。请先在 CrossEx 核实本组平仓结果及其他组合应保留的份额。'] : []),
+      state.conflictUid || heldRows(state).length > 1
         ? '仅在原委托无法按终态结清、已撤清挂单且本组份额已平至 0 股并满 120 秒观察期后继续。共享合约须保留其他组合份额。'
-        : '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将三个 KORU 合约全部平至 0 股且满 120 秒观察期后继续。',
+        : '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将全部归属合约平至 0 股且满 120 秒观察期后继续。',
       '服务将间隔 3 秒做两次空仓复核，通过后清空本组持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
     ].join('\n');
     if (!await dialog.confirm(text, { title: '冲突已在外部全平交接', confirmLabel: '确认已全平并交接', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || !current.state || current.state.bindingVersion !== state.bindingVersion ||
-        current.state.job?.id !== job.id || current.state.revision !== rev ||
-        current.state.account?.uid !== uid || current.state.job.pending?.text !== pendingText ||
-        current.state.job.ioc?.text !== iocText || !canHandoffConflict(current.state, current.serverNow())) {
+    const fresh = current.state;
+    if (current.unavailable || !fresh || !sameHandoff(state, fresh) || fresh.job?.id !== job?.id ||
+        fresh.conflictHandoffAfter !== state.conflictHandoffAfter || fresh.conflictUid !== state.conflictUid ||
+        fresh.account?.uid !== account?.uid ||
+        (rebalance ? fresh.rebalance?.pending?.clientOrderId !== pendingText :
+          fresh.job?.pending?.text !== pendingText || fresh.job?.ioc?.text !== iocText) ||
+        !canHandoffConflict(fresh, current.serverNow(), rebalance)) {
       throw new Error('账户、任务或冲突状态已变化，请重新核对');
     }
     await write('control', {
-      action: 'handoff-conflict', jobId: job.id, uid, revision: rev,
+      action: 'handoff-conflict', jobId, uid, revision: rev,
       ...(pendingText !== undefined ? { pendingText } : {}),
       ...(iocText !== undefined ? { iocText } : {}),
     });

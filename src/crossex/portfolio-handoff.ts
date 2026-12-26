@@ -1,9 +1,9 @@
 import Decimal from '../vendor/decimal.mjs';
 import { autoResumeJob } from './auto-resume.ts';
 import { transition } from './execution.ts';
-import { requireCurrent } from './guards.ts';
+import { requireCurrent, residualInfo } from './guards.ts';
 import { conflict, flat, venues, type Ledger } from './ledger.ts';
-import { intentSymbol, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
+import { intentSymbol, isLegacyExecution, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { unsettled } from './portfolio-risk.ts';
 import type { Account } from './types.ts';
@@ -32,23 +32,37 @@ function quantities(legacy: Ledger['owned'], symbols: Ledger['ownedBySymbol']) {
   return result;
 }
 
-export async function verifyPortfolioHandoff(input: {
-  states: () => Map<string, Ledger>;
-  target?: string;
-  account: () => Promise<Account>;
-  now: () => number;
-  pause: (ms: number) => Promise<void>;
-}): Promise<(groups: Record<string, Ledger>) => void> {
-  const { states, target, account, now, pause } = input;
-  const before = states();
+// 已停止的待补计划仍有批次标记和预留。只剔除本批这两个等待状态，
+// 真实在途原单、冲突证据与其他组的待补计划仍然阻断。
+function stoppedHedge(s: Ledger) {
+  const job = s.job, hedge = job?.pendingHedge;
+  if (!job || !hedge || !isLegacyExecution(job.plan) || !job.stopRequested ||
+      !['review', 'stopped'].includes(job.status) || job.autoResume || job.pending || job.ioc) return false;
+  const info = residualInfo(s.owned, job.plan.short);
+  const open = job.plan.action === 'open';
+  return info.kind === 'residual' && info.shortVenue === job.plan.short &&
+    info.residualSide === (open ? 'long' : 'short') && qty(hedge.hedgedQty).gte(0) &&
+    qty(hedge.gateFilled).minus(hedge.hedgedQty).eq(info.residualQty) && qty(hedge.gateAvgPrice).gt(0) &&
+    job.lastOrders.some(o => o.venue === 'GATE' && o.terminal && o.side === (open ? 'BUY' : 'SELL') &&
+      o.reduceOnly === !open && qty(o.filled).gt(0) && o.average !== null && qty(o.average).eq(hedge.gateAvgPrice));
+}
+
+function ownership(before: Map<string, Ledger>, target: string | undefined, at: number, conflictRead: boolean) {
   const root = before.get('primary');
   check(root?.binding?.uid && root.binding.fingerprint && root.bindingVersion, portfolioErrors.changed);
+  check(target === undefined || before.has(target), portfolioErrors.changed);
   const { uid, fingerprint } = root.binding;
   const expected = new Map<string, Decimal>();
   const signs = new Map<string, string>();
   const clearing = new Set<string>();
   const originals = new Set<string>();
-  const at = now();
+  if (conflictRead && target !== undefined) {
+    const self = before.get(target)!;
+    for (const intent of [self.job?.pending, self.job?.ioc, self.rebalance?.pending?.intent]) {
+      if (intent) originals.add(intent.text);
+    }
+  }
+  let waiting = false;
   function settled(time: number) {
     check(Number.isSafeInteger(time) && time > 0 && at - time >= 10000, '成交或任务刚有变化，请等待至少 10 秒再交接');
   }
@@ -56,11 +70,22 @@ export async function verifyPortfolioHandoff(input: {
     const { job, rebalance, adl } = s;
     check(s.binding?.uid === uid && s.binding.fingerprint === fingerprint &&
       s.bindingVersion === root.bindingVersion, portfolioErrors.changed);
-    check(!unsettled(s) && !s.reservation && !s.leverage && !adl?.arm && !rebalance?.config.enabled &&
+    if (conflictRead && id === target) continue; // 本组由原号冲突交接流程单独核验。
+    const hedge = !conflictRead && (target === undefined || target === id) && stoppedHedge(s);
+    if (hedge) {
+      check(!waiting);
+      waiting = true;
+      settled(job!.pendingHedge!.startedAt);
+    }
+    check((hedge ? !unsettled({ ...s, inBatch: false, job: { ...job!, pendingHedge: null } })
+      : !unsettled(s) && !s.reservation) && !s.leverage && !adl?.arm && !rebalance?.config.enabled &&
+      !s.pendingReads && (!conflictRead || (adl?.incident?.status !== 'review' && rebalance?.lastResult?.status !== 'unknown')) &&
       !s.pendingConflict && !s.pendingIdentityConflict && !s.pendingOrderRegressed && !s.pendingPositive &&
       !s.pendingId && s.pendingAt == null && !s.orderEvidence && !s.iocEvidence && qty(s.pendingFill).isZero() &&
       !s.costs?.maker && !autoResumeJob(s) && job?.status !== 'running' && !job?.hedgeCheck &&
       !s.portfolioAdl?.events.some(e => e.uid === uid && e.conflict));
+    const amounts = quantities(s.owned, s.ownedBySymbol);
+    if (conflictRead && [...amounts.values()].every(amount => amount.isZero())) continue;
     const pair = s.activePair ?? (job && resolvePair(job.plan));
     if (job) {
       check(job.id && pair && pairKey(resolvePair(job.plan)) === pairKey(pair));
@@ -80,7 +105,7 @@ export async function verifyPortfolioHandoff(input: {
     }
     if (rebalance?.lastResult) settled(rebalance.lastResult.at);
     if (adl?.incident) settled(adl.incident.completedAt ?? adl.incident.at);
-    for (const [symbol, amount] of quantities(s.owned, s.ownedBySymbol)) {
+    for (const [symbol, amount] of amounts) {
       if (amount.isZero()) continue;
       const leg = pair && [pair.legA, pair.legB].find(l => l.symbol === symbol);
       check(job && leg && amount.gt(0) === (leg.side === 'LONG') &&
@@ -90,6 +115,44 @@ export async function verifyPortfolioHandoff(input: {
       else expected.set(symbol, amount.plus(expected.get(symbol) ?? 0));
     }
   }
+  return { uid, expected, clearing };
+}
+
+function verifyRemaining(raw: Account, expected: Map<string, Decimal>) {
+  const actual = quantities(raw.positions, raw.positionsBySymbol);
+  for (const key of new Set([...actual.keys(), ...expected.keys()])) {
+    check((actual.get(key) ?? new D(0)).eq(expected.get(key) ?? 0), mismatch);
+  }
+}
+
+/** 仅供已进入原号冲突交接的双读使用。保留全部挂单供证据记录及原有空仓门禁检查。 */
+export function conflictAccount(raw: Account, states: Map<string, Ledger>, target: string, now: number): Account {
+  const { uid, expected } = ownership(states, target, now, true);
+  check(raw.uid === uid && raw.peerPositionsBySymbol === undefined, portfolioErrors.changed);
+  if (!expected.size) return raw;
+  const self = states.get(target)!;
+  const own = quantities(self.owned, self.ownedBySymbol);
+  for (const [symbol, held] of expected) {
+    const local = own.get(symbol);
+    check(!local || local.times(held).gte(0), mismatch);
+  }
+  verifyRemaining(raw, expected);
+  return {
+    ...raw, positions: flat(), positionsBySymbol: {}, positionDetails: {}, positionDetailsBySymbol: {},
+    peerPositionsBySymbol: Object.fromEntries([...expected].map(([symbol, amount]) => [symbol, amount.toFixed()])),
+  };
+}
+
+export async function verifyPortfolioHandoff(input: {
+  states: () => Map<string, Ledger>;
+  target?: string;
+  account: () => Promise<Account>;
+  now: () => number;
+  pause: (ms: number) => Promise<void>;
+}): Promise<(groups: Record<string, Ledger>) => void> {
+  const { states, target, account, now, pause } = input;
+  const before = states();
+  const { uid, expected, clearing } = ownership(before, target, now(), false);
   check(clearing.size, portfolioErrors.changed);
   const baseline = new Map([...before].map(([id, s]) => [id, JSON.stringify(s)]));
   function unchanged(groups: Map<string, Ledger>) {
@@ -102,10 +165,7 @@ export async function verifyPortfolioHandoff(input: {
     const a = await account();
     requireCurrent(a, now());
     check(a.uid === uid && a.peerPositionsBySymbol === undefined && a.at >= start, portfolioErrors.changed);
-    const actual = quantities(a.positions, a.positionsBySymbol);
-    for (const key of new Set([...actual.keys(), ...expected.keys()])) {
-      check((actual.get(key) ?? new D(0)).eq(expected.get(key) ?? 0), mismatch);
-    }
+    verifyRemaining(a, expected);
     return { at: a.at, version: a.positionVersion };
   }
   const first = await read();
@@ -124,6 +184,9 @@ export async function verifyPortfolioHandoff(input: {
       const s = groups[id]!;
       s.owned = flat();
       s.ownedBySymbol = {};
+      s.inBatch = false;
+      s.job!.pendingHedge = null;
+      delete s.reservation;
       delete s.dividendPosition;
       if (s.rebalance) delete s.rebalance.authorization;
       delete s.job!.autoResume;

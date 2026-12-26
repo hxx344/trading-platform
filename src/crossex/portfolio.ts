@@ -145,8 +145,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         });
         const place = client.place.bind(client);
         client.place = async (intent, ...args) => {
+          const job = book.state.job, fence = engine.dispatchFence();
           const cancelled = () => stopping || !!context?.stopped() || binding !== root().bindingVersion ||
-            !root().binding || !primary.lockReady(root().binding!.uid) || engine.dispatchBlocked();
+            !root().binding || !primary.lockReady(root().binding!.uid) || engine.dispatchBlocked() ||
+            engine.dispatchFence() !== fence || (job?.status === 'running' &&
+              (book.state.job?.id !== job.id || book.state.job.status !== 'running'));
           try {
             const queued = risk.dispatch(id, intent, cancelled);
             if (queued) await queued;
@@ -169,6 +172,14 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       leave: () => risk.leave(id),
       validate(op, body) {
         if (!store.rows.has(id) && store.rows.size >= MAX_PAIRS) throw conflict(error.full);
+        const config = op === 'rebalance-config' ? record(body.config) : {};
+        if (config.enabled === true || config.adl === true) {
+          if ((body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
+            throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
+          }
+        }
+        if ((op === 'start' || op === 'leverage' || config.enabled === true || config.adl === true) &&
+            all().some(e => e.dispatchBlocked() && e !== engine)) throw conflict(error.unknown);
         if (body.portfolioKey !== undefined && engineForKey(body.portfolioKey) !== engine) throw conflict(error.changed);
         if (op === 'start') {
           const v = typeof body.previewId === 'string' && engine.previewFor(body.previewId);
@@ -279,6 +290,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       result.leverageBlocked = '其他组合杠杆调整待核实，请到对应组合处理';
       if (result.account) result.account = { ...result.account, openBlocked: result.leverageBlocked };
     }
+    if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict ||
+        engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
     result.portfolio = risk.view();
     return result;
   }
@@ -361,7 +374,9 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const receipt = { message };
     try { primary.book.updateAll(groups => {
       groups[PRIMARY]!.portfolio = next;
-      if (act === 'halt') groups[PRIMARY]!.portfolioStopEpoch = Math.max(root().portfolioStopEpoch ?? 0, now()) + 1;
+      if (act === 'halt' || removed) {
+        groups[PRIMARY]!.portfolioStopEpoch = Math.max(root().portfolioStopEpoch ?? 0, now()) + 1;
+      }
       if (removed) {
         if (removed !== primary) delete groups[idOf(removed)];
         else {
@@ -378,11 +393,12 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     }, { ...cmd, receipt, rejection: null, at: now() }, act === 'halt'); }
     catch (err) {
       if (act === 'halt') for (const [key, e] of engines) if (store.rows.has(key)) e.forceStop();
-      risk.wakeQueue();
       throw err;
-    }
-    if (act === 'halt') for (const [key, e] of engines) {
-      if (!store.rows.has(key) && !e.currentCommand()) retire(key, e);
+    } finally {
+      if (act === 'halt') for (const [key, e] of engines) {
+        if (!store.rows.has(key) && !e.currentCommand()) retire(key, e);
+      }
+      risk.wakeQueue();
     }
     if (removed === primary) {
       primarySelection = undefined;
@@ -391,7 +407,6 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       }
     }
     else if (removed) retire(idOf(removed), removed);
-    risk.wakeQueue();
     for (const e of all()) e.wake();
     return receipt;
   }
@@ -405,7 +420,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const replayed = primary.book.replay(cmd);
     if (replayed) return replayed;
     const check = () => {
-      if (!root().binding || root().bindingVersion !== b.bindingVersion || b.version !== risk.version() ||
+      if (!root().binding || root().bindingVersion !== b.bindingVersion || b.version !== risk.handoffVersion() ||
           stopping || context?.stopped() || all().some(e => e.currentCommand() || e.readonlyState().working || e.dispatchBlocked()) ||
           (single && (engineForKey(b.portfolioKey) !== engine || engine.book.state.job?.id !== b.jobId ||
             b.revision !== engine.book.revision))) throw conflict(error.changed);
@@ -420,6 +435,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       check();
       const receipt = { message: single ? '已核实本组外部平仓，保留其他组归属' : '已核实全户空仓并完成交接' };
       primary.book.updateAll(change, { ...cmd, at: now(), receipt, rejection: null });
+      for (const [id, row] of store.rows) if (!unsettled(row.state)) risk.release(id);
       return receipt;
     } catch (err) {
       const message = err instanceof ContractError ? err.message : error.unknown;
@@ -443,7 +459,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     if (op === 'portfolio' && !portfolioHandoff) return portfolio(raw, subject);
     const engine = op === 'setup' || op === 'portfolio' ? primary : route(raw);
     const exclusive = portfolioHandoff || op === 'setup' || op === 'leverage' || op === 'settle-leverage' ||
-      (op === 'control' && body.action === 'handoff');
+      (op === 'control' && (body.action === 'handoff' || body.action === 'handoff-conflict'));
     const dispatch = op === 'rebalance' || op === 'balance';
     const id = idOf(engine);
     if (accountWrite || (exclusive && inflight.size > 0)) {
@@ -459,6 +475,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const before = root().bindingVersion;
     let locked = false;
     try {
+      if (op === 'control' && body.action === 'handoff-conflict' &&
+          all().some(e => e !== engine && (e.readonlyState().working || e.dispatchBlocked()))) throw conflict(error.busy);
       if (portfolioHandoff && (op === 'portfolio' || op === 'control')) return await handoff(op, raw, subject, engine);
       if (dispatch && !primary.book.decision(request)) {
         locked = risk.enter(id, engine.book.state);

@@ -929,11 +929,18 @@ export function resolveConflictTargets(state: State, now: number): ResolveConfli
   return out;
 }
 
-export function canHandoffConflict(state: State, now: number): boolean {
+export function canHandoffConflict(state: State, now: number, rebalance = false): boolean {
   const { account, conflictHandoffAfter } = state;
-  if (!allUnsettledConflicted(state)) return false;
+  if (state.autoRecovering) return false;
+  if (rebalance) {
+    const pending = state.rebalance?.pending;
+    if (!pending?.conflict || !pending.clientOrderId || state.job?.status === 'running' || state.job?.pending || state.job?.ioc) return false;
+  } else if (!allUnsettledConflicted(state) || state.rebalance?.pending ||
+      (state.job?.pending && !state.job.pending.text) || (state.job?.ioc && !state.job.ioc.text)) return false;
   if (!Number.isSafeInteger(state.revision) || state.revision < 0) return false;
   if (conflictHandoffAfter == null || !Number.isFinite(conflictHandoffAfter) || now < conflictHandoffAfter) return false;
+  // 共享仓位已外部平掉时分组读数可能不可得。绑定 UID 只用于显式申请交接，空仓由服务端重新双读。
+  if (!account) return Boolean(state.configured && state.portfolio && state.conflictUid);
   if (!account?.uid || state.accountError) return false;
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return false;
   if (account.at < conflictHandoffAfter) return false;

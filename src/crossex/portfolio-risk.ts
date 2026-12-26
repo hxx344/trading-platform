@@ -35,7 +35,11 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   let last: Account | undefined;
   const primary = () => store.rows.get('primary')!.state;
   const config = () => primary().portfolio ?? { version: 0, limits: defaultLimits, saved: [] };
-  const version = () => Number.parseInt(digest(JSON.stringify([config().version,
+  // 同一任务推进批次不改变停发目标。外部交接另行绑定每一组的严格版本。
+  const version = () => Number.parseInt(digest(JSON.stringify([config().version, primary().portfolioStopEpoch,
+    [...store.rows].map(([id, {state:s}]) => [id, s.job?.id, s.job?.validUntil,
+      !!s.rebalance?.config.enabled, s.adl?.arm?.since]).sort()])).slice(0, 12), 16);
+  const handoffVersion = () => Number.parseInt(digest(JSON.stringify([config().version,
     [...store.rows].map(([id, row]) => [id, row.revision]).sort()])).slice(0, 12), 16);
   const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
   const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
@@ -168,7 +172,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       if (!hold.release.renew || hold.lost || now() - hold.renewedAt < 15_000) continue;
       try { hold.lost = !hold.release.renew(); } catch { hold.lost = true; }
       hold.renewedAt = now();
-      if (hold.lost) interrupt(id);
+      if (hold.lost) { interrupt(id); wakeQueue(); }
     }
   }
   function reserve(id: string, pair: PairConfig, amount: number | null, take: boolean, acquire: () => Release | void, singleMargin?: string) {
@@ -269,11 +273,12 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
           feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
         notice: s?.notice ?? null });
     }
-    return { version: version(), limits, pairs, full: store.rows.size >= 32 && !!currentPair(primary()),
+    return { version: version(), handoffVersion: handoffVersion(), authorizationEpoch: primary().portfolioStopEpoch ?? 0,
+      limits, pairs, full: store.rows.size >= 32 && !!currentPair(primary()),
       exposureUsd: aggregate()?.toFixed(2) ?? null, reservedUsd: total('', 'margin').toFixed(2) };
   }
   return { observe, config, version, record, priceRisk, reserve, guardOrder, enter, leave, renew, canShare, view, peers,
-    dispatch, wakeQueue, release,
+    dispatch, wakeQueue, release, handoffVersion,
     pendingQuotas: () => [...store.rows.values()].flatMap(({state}) => {
       const q = state.reservation;
       if (!q || !state.binding || !unsettled(state)) return [];

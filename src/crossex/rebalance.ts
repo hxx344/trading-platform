@@ -734,7 +734,7 @@ export async function verifyMissingRebalance({ book, now, client, pause }: Runti
   };
 }
 
-export async function verifyHandoffRebalanceConflict({ book, now, client, pause }: Runtime, input: Record<string, unknown>) {
+export async function verifyHandoffRebalanceConflict({ book, now, client, pause, conflictAccount }: Runtime, input: Record<string, unknown>) {
   const { binding } = book.state;
   const p = book.state.rebalance?.pending;
   const after = rebalanceConflictHandoffAfter(book.state);
@@ -754,7 +754,7 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
     throw conflict('存在未决委托，请先核对订单与持仓');
   }
   const expectedRevision = book.revision;
-  const api = client();
+  const api = conflictAccount ? { account: conflictAccount } : client();
   const flatRead = async () => {
     const watch = watchRebalanceEvidence(book);
     const snapshot = await api.account(watch);
@@ -764,11 +764,12 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
     if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
     if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict('尚未核实全部合约已空仓');
-    return snapshot.at;
+    return { at: snapshot.at, version: snapshot.positionVersion, peers: JSON.stringify(snapshot.peerPositionsBySymbol) };
   };
-  const first = await flatRead();
+  const { at: first, version, peers } = await flatRead();
   await pause(3000);
-  const second = await flatRead();
+  const { at: second, version: nextVersion, peers: nextPeers } = await flatRead();
+  if (peers !== nextPeers || (peers && version !== nextVersion)) throw conflict('核实期间委托或账本已变化，请重新核对');
   if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
   const message = `已人工确认冲突调仓委托（${p.intent.text}）外部全平并交接，两次空仓复核 ${first} / ${second}`;
   return {

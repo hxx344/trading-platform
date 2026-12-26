@@ -166,7 +166,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review && !allConflicted || (!recovering && !vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
         {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger"
-          disabled={locked || (multiHeld && !handoffReady(state))} onClick={() => void vm.control('handoff')}>
+          disabled={locked || (multiHeld && !handoffReady(state, vm.activeKey))} onClick={() => void vm.control('handoff')}>
           {multiHeld ? '本组已在外部平仓' : '已在外部全平'}</button>}
         {canClose && <button type="button" className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
@@ -240,7 +240,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         })}
       </div>}
       {!recovering && allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
-        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{multiHeld ? '本组份额' : isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。{multiHeld && '共享合约须保留其他组合份额。'}</span>
+        <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{multiHeld || state.conflictUid ? '本组份额' : isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。{(multiHeld || state.conflictUid) && '共享合约须保留其他组合份额。'}</span>
         <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
           onClick={() => void vm.handoffConflict()}>冲突已在外部全平交接</button>
       </div>}

@@ -7,7 +7,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
-  adlPhaseLabel, adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canSettleLeverage, closeSwitchPatch,
+  adlPhaseLabel, adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canHandoffConflict, canSettleLeverage, closeSwitchPatch,
   formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
@@ -623,6 +623,13 @@ export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: Stat
         {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
         {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> {parseSymbolInfo(sym)?.base ?? '标的单位'}</span>)}
       </div>}
+      {state.rebalance?.pending?.conflict && state.conflictHandoffAfter != null && <Callout tone="warning">
+        <div className="cx-line">
+          <span>调仓原号 <code>{state.rebalance.pending.clientOrderId}</code> 有冲突。{stamp(state.conflictHandoffAfter)} 起，可在撤清挂单、外部平掉本组份额后申请交接。共享合约须保留其他组份额。</span>
+          <button type="button" className="button danger" disabled={vm.busy || vm.unavailable || !canHandoffConflict(state, vm.now, true)}
+            onClick={() => void vm.handoffConflict(true)}>调仓冲突已在外部全平交接</button>
+        </div>
+      </Callout>}
       {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
     </div>
   </section>;

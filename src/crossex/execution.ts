@@ -14,7 +14,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
-import type { Account, BalancePreview, CrossExClient, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
+import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<LegacyVenue, string>, b: Record<LegacyVenue, string>) =>
   venues.every(v => new D(a[v]).eq(b[v]));
@@ -35,6 +35,8 @@ export interface Runtime {
   reads: ReturnType<typeof privateReads>;
   market: MarketFeed;
   client: (guard?: () => void) => CrossExClient;
+  /** 仅供冲突交接双读。普通核单不得扣除外部平仓造成的归属差异。 */
+  conflictAccount?: (watch?: EvidenceWatch) => Promise<Account>;
   now: () => number;
   pause: (ms: number) => Promise<void>;
   cancelMaker: (intent: Intent, orderId: string) => Promise<void>;
@@ -533,19 +535,26 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
   }
   if (book.state.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
   const expectedRevision = book.revision;
-  const api = client();
+  const api = runtime.conflictAccount ? { account: runtime.conflictAccount } : client();
   const flatRead = async () => {
-    const snapshot = await api.account();
+    const pending = runtime.conflictAccount && watchEvidence(book);
+    const ioc = runtime.conflictAccount && watchEvidence(book, 'ioc');
+    const snapshot = await api.account(pending ?? ioc);
+    if (snapshot.uid === binding.uid && snapshot.openOrders.length) {
+      rememberEvidence(pending, snapshot.openOrders);
+      rememberEvidence(ioc, snapshot.openOrders);
+    }
     requireCurrent(snapshot, now());
     if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
     if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
     if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict(nonFlatMessage(snapshot.positionsBySymbol));
-    return snapshot.at;
+    return { at: snapshot.at, version: snapshot.positionVersion, peers: JSON.stringify(snapshot.peerPositionsBySymbol) };
   };
-  const first = await flatRead();
+  const { at: first, version, peers } = await flatRead();
   await pause(3000);
-  const second = await flatRead();
+  const { at: second, version: nextVersion, peers: nextPeers } = await flatRead();
+  if (peers !== nextPeers || (peers && version !== nextVersion)) throw conflict('核实期间委托或账本已变化，请重新核对');
   if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
   const texts = [wantPending, wantIoc].filter((t): t is string => Boolean(t)).join(' / ');
   const message = '已人工确认冲突委托（' + texts + '）外部全平并交接，两次空仓复核 ' + first + ' / ' + second;

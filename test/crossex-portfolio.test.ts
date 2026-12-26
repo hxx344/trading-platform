@@ -12,7 +12,7 @@ import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { readTokenAllows, readTokenCrossExStateView } from '../src/read-token.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, LegSpec, Order, PairConfig, Plan } from '../src/crossex/types.ts';
+import type { Account, CrossExClient, LegSpec, Order, PairConfig, Plan, Trade } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
 
 const pair = (asset: string, venue: 'BINANCE' | 'OKX' = 'BINANCE'): PairConfig => ({
@@ -47,20 +47,28 @@ async function fixture(t: TestContext) {
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[],
-    onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>) };
+    onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
+    onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
+    loseQuota: false, renewals: 0, released: 0 };
   const opts: ServiceOptions = {
     dir, now: () => a.at, assertWriter() {}, holdLocks: async () => {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
       return { release() { flags.locked = false; } };
     },
     pause: async ms => { a.at += ms; }, market: { read: async short => quotes(legacyKoruPair(short)), readPair: quotes },
+    checkL205(input) {
+      if (!input.reserve) return;
+      return Object.assign(() => { flags.released++; }, {renew() { flags.renewals++; return !flags.loseQuota; }});
+    },
     clientFactory: (_c, _f, guard) => ({
       account: async () => { await flags.onRead?.(); return structuredClone(a); }, history: async () => ({ orders, trades: [] }),
-      async historyPage(kind, _v, _page, symbol) {
+      historyPage: (async (kind, _v, _page, symbol) => {
         flags.reads.push(kind + ':' + symbol);
-        return {rows:[],rawCount:0,foreignVenueCount:0,nonKoruCount:0,
-          headers:{total:0,offset:0,limit:100,headerInvalid:false,hasContentRange:false}};
-      },
+        await flags.onHistory?.();
+        const rows = kind === 'trades' ? flags.trades.filter(o => o.symbol === symbol) : [];
+        return {rows,rawCount:rows.length,foreignVenueCount:0,nonKoruCount:0,
+          headers:{total:rows.length,offset:0,limit:100,headerInvalid:false,hasContentRange:false}};
+      }) as CrossExClient['historyPage'],
       async place(intent) {
         guard!();
         const sym = intentSymbol(intent);
@@ -91,7 +99,8 @@ async function fixture(t: TestContext) {
   const state = (p: PairConfig) => svc.state('BINANCE', subject, {pair: p});
   const manage = (action: string, rest: object = {}) => {
     const s = svc.readonlyState();
-    return command('portfolio', {action, bindingVersion:s.bindingVersion, version:s.portfolio!.version, ...rest});
+    const version = action === 'handoff-flat' ? s.portfolio!.handoffVersion : s.portfolio!.version;
+    return command('portfolio', {action, bindingVersion:s.bindingVersion, version, ...rest});
   };
   return { dir, a, flags, orders, command, launch, state, manage, get svc() { return svc; },
     restart() { svc.close(); svc = openCrossEx(opts); } };
@@ -265,6 +274,28 @@ test('全户历史覆盖次组和已平仓合约，急停前在网络延迟的�
   assert.ok(f.flags.reads.includes('trades:' + eth.legB.symbol));
 });
 
+test('历史在途读遇组合新增不共用旧结果，次组活单不能充当终态配对', async t => {
+  const f = await fixture(t);
+  await f.launch(btc); await f.svc.tick();
+  let release!:()=>void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  f.flags.onHistory = () => pending;
+  const old = assert.rejects(f.svc.history({},'mock'),/变化/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(f.flags.reads.length);
+  await f.launch(eth); await f.svc.tick();
+  const o = f.orders.find(x=>x.symbol===eth.legA.symbol)!;
+  f.a.openOrders = [{...o, status:'OPEN', terminal:false, filled:'1'}];
+  f.flags.trades.push({id:'991',venue:'GATE',symbol:eth.legA.symbol,orderId:o.id,side:'BUY',qty:'1',price:'10',at:f.a.at});
+  await f.state(eth);
+  const latest = f.svc.history({view:'unmatched'},'mock');
+  release(); await old;
+  const result = await latest;
+  assert.ok(f.flags.reads.includes('trades:' + eth.legB.symbol));
+  assert.equal(result.openOrdersIncluded,true);
+  assert.equal(result.unmatched[0]?.reason,'non-terminal');
+});
+
 test('编号组合指令执行二验分类，拒绝只读和跨会话回执，双腿同符号异配比可区分', async t => {
   const f = await fixture(t);
   for (const path of ['/api/crossex/portfolio','/api/trade-requests/v1/write/crossex/portfolio']) {
@@ -291,7 +322,7 @@ test('共享仓交接需全户两轮原始实仓恰好等于其余组，全部�
     const s = await f.state(koru);
     f.a.at += 12_000;
     const handoff = () => all ? f.manage('handoff-flat') : f.command('control', {action:'handoff',
-      portfolioKey:pairKey(koru),jobId:s.job!.id,bindingVersion:s.bindingVersion,revision:s.revision,version:s.portfolio!.version});
+      portfolioKey:pairKey(koru),jobId:s.job!.id,bindingVersion:s.bindingVersion,revision:s.revision,version:s.portfolio!.handoffVersion});
     await assert.rejects(handoff());
     f.a.positions.GATE = f.a.positionsBySymbol![koru.legA.symbol] = all ? '0' : '10';
     f.a.positions.BINANCE = f.a.positionsBySymbol![koru.legB.symbol] = '0';
@@ -420,6 +451,90 @@ test('并发设为一组时慢行情让出名额，两组平仓发单串行', as
     assert.equal(f.orders.length,opening?4:8);
   }
   assert.ok(f.orders.slice(4).every(o => o.reduceOnly));
+});
+
+test('仅推进批次不改变停发目标，交接和任务授权仍有严格版本', async t => {
+  const f = await fixture(t);
+  await f.launch(btc,'open',{slice:'5'});
+  const before = f.svc.readonlyState();
+  await f.svc.tick();
+  const after = f.svc.readonlyState();
+  assert.equal(before.portfolio!.version,after.portfolio!.version);
+  assert.notEqual(before.portfolio!.handoffVersion,after.portfolio!.handoffVersion);
+  await f.command('portfolio',{action:'halt',version:before.portfolio!.version,bindingVersion:before.bindingVersion});
+  assert.equal(f.svc.readonlyState().job?.status,'stopped');
+});
+
+test('急停写库失败后纯浏览次组不可用旧版本启用，恢复后必须确认新授权代次', async t => {
+  const f = await fixture(t);
+  await f.launch(btc);
+  const before = await f.state(eth);
+  const request = {portfolioKey:pairKey(eth),activePair:eth,bindingVersion:before.bindingVersion,
+    revision:before.revision,authorizationEpoch:before.portfolio!.authorizationEpoch, config:{...DEFAULT_REBALANCE_CONFIG,enabled:true}};
+  const db = new DatabaseSync(join(f.dir,'crossex-koru.sqlite'));
+  try {
+    db.exec("CREATE TRIGGER fail_stop BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;");
+    assert.throws(() => f.svc.haltPortfolio('fault-to-stop','mock'));
+    db.exec('DROP TRIGGER fail_stop');
+    await assert.rejects(f.command('rebalance-config',request));
+  } finally { db.close(); }
+  await f.svc.tick();
+  await assert.rejects(f.command('rebalance-config',request));
+  const current = await f.state(eth);
+  assert.notEqual(current.portfolio!.authorizationEpoch,request.authorizationEpoch);
+  await f.command('rebalance-config',{...request,revision:current.revision,authorizationEpoch:current.portfolio!.authorizationEpoch});
+  assert.equal((await f.state(eth)).rebalance?.config.enabled,true);
+});
+
+test('急停后主次组都被移除，旧组的授权即使碰巧等于新主组版本也不能启用', async t => {
+  const f = await fixture(t);
+  const disabled = async (p:PairConfig) => {
+    const s = await f.state(p);
+    return f.command('rebalance-config',{portfolioKey:pairKey(p),activePair:p,bindingVersion:s.bindingVersion,
+      revision:s.revision,config:{...DEFAULT_REBALANCE_CONFIG,enabled:false}});
+  };
+  await disabled(btc);
+  const r = (await f.state(btc)).revision;
+  for (let i=0;i<r+3;i++) await disabled(eth);
+  const s = await f.state(eth);
+  await f.manage('halt');
+  await f.manage('remove',{pair:eth}); await f.manage('remove',{pair:btc});
+  const fresh = await f.state(eth);
+  assert.equal(s.revision,fresh.revision);
+  const request = {portfolioKey:pairKey(eth),activePair:eth,bindingVersion:s.bindingVersion,revision:s.revision,
+    config:{...DEFAULT_REBALANCE_CONFIG,enabled:true}};
+  await assert.rejects(f.command('rebalance-config',request));
+  await assert.rejects(f.command('rebalance-config',{...request,authorizationEpoch:s.portfolio!.authorizationEpoch}));
+  assert.equal((await f.state(eth)).rebalance?.config.enabled,false);
+});
+
+test('排队首腿在急停或续租失败后立即明确未发，另一组无回执也不阻塞原号释放', async t => {
+  for (const lost of [false,true]) {
+    const f=await fixture(t);
+    await f.manage('limits',{limits:{concurrency:1,maxPairUsd:'0',maxTotalUsd:'0'}});
+    await f.launch(btc); await f.launch(eth);
+    let release!:()=>void, sent='';
+    const barrier = new Promise<void>(resolve=>{release=resolve;});
+    f.flags.before=async sym=>{sent=sym;await barrier;};
+    const tick=f.svc.tick();
+    try {
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(f.flags.calls,1);
+      const id=pairKey(sent===btc.legA.symbol?eth:btc);
+      const waiting=()=>f.svc.readonlyState().portfolio!.pairs.find(p=>p.key===id)!;
+      assert.ok(waiting().job?.pending);
+      if (lost) {
+        f.flags.loseQuota=true; f.a.at+=16_000; await f.svc.tick();
+        assert.equal(f.flags.renewals,2);
+      } else await f.manage('halt');
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(waiting().job?.pending,null);
+      assert.equal(waiting().pending,false);
+      assert.equal(Number(waiting().reservedUsd),0);
+      assert.equal(f.flags.released,1);
+      assert.equal(f.flags.calls,1);
+    } finally { f.flags.before=undefined;release();await tick; }
+  }
 });
 
 test('全户急停写库失败仍断发，标记保留至存储恢复和重启，旧授权不能续跑', async t => {

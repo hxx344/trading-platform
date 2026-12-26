@@ -7,7 +7,7 @@ import { applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
-import { executePairBatch } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -46,6 +46,7 @@ function fixture(t: TestContext) {
   const orders: Order[] = [], events: AdlOrder[] = [], lookups: string[] = [];
   const reservations: [number | null, string | undefined][] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
+    changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account) => {},
     onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
   const quote = (leg: LegSpec): Quote => ({
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
@@ -82,7 +83,12 @@ function fixture(t: TestContext) {
         update: change => a.updateAll(groups => change(groups, groups.primary!.portfolioAdl ??= { events: [] })),
       });
       const pair = book.state.activePair!;
-      const readPair = async () => ({ gate: quote(pair.legA), short: quote(pair.legB) });
+      const readPair = async () => {
+        const gate = quote(pair.legA), short = quote(pair.legB);
+        flags.changeQuote(gate);
+        flags.changeQuote(short);
+        return { gate, short };
+      };
       const runtime: Runtime = {
         book, reads: privateReads(book), now, market: { read: readPair, readPair },
         pause: async ms => { time += ms; }, stopping: () => false, cancelMaker: async () => { assert.fail(); },
@@ -93,7 +99,11 @@ function fixture(t: TestContext) {
         },
         client(guard) {
           const raw: CrossExClient = {
-            account: async () => account(),
+            account: async () => {
+              const a = account();
+              flags.changeAccount(a);
+              return a;
+            },
             adlOrders: async () => structuredClone(events),
             adlRank: async () => null,
             adlDetail: async id => {
@@ -269,6 +279,21 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
     assert.equal(f.orders.length, 2, f.a.book.state.job?.message);
     assert.equal(f.a.book.state.job?.genericRepair?.hedged, '3');
     f.restart();
+    if (!close) {
+      f.flags.changeAccount = a => { a.available = '200'; };
+      f.flags.changeQuote = q => {
+        const done = q.symbol === (maker === 'A' ? hit : x);
+        q.capacity = done ? '0' : maker === 'A' ? '700' : '701.47';
+        q.bids[0][1] = q.asks[0][1] = done ? '0.1' : '7';
+        q.rule!.maxLimit = '7';
+        // The Gate leg also has ten shares owned by the other group.
+        q.rule!.tiers[0].max = q.symbol === hit ? '2601.47' : '1600';
+      };
+      f.a.runtime.priceRisk = p => {
+        assert.deepEqual([p.next, p.nextB], maker === 'A' ? ['0', '7'] : ['7', '0']);
+        assert.equal(p.requiredMargin, maker === 'A' ? '142.44895' : '142.816205');
+      };
+    }
     await f.recover();
     assert.equal(f.orders.length, 3, f.a.book.state.job?.message);
     const o = f.orders[2]!;
@@ -281,6 +306,48 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
     assert.equal(f.flags.quota, close ? 0 : 2);
     if (!close) assert.deepEqual(f.reservations[1], maker === 'A' ? [700, '142.44895'] : [701.47, '142.816205']);
     assert.equal(ownedQtyFor(f.b.book.state, hit), '10');
+  }
+});
+
+test('重启后补七股仍须核实两腿报价、配比、实际杠杆、全户档位和增量保护条件', async t => {
+  for (const maker of ['A', 'B'] as const) {
+    const f = fixture(t);
+    f.generic(maker);
+    f.flags.fill = o => o.text.startsWith('cx-i-') ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    f.restart();
+    const leg = maker === 'A' ? x : hit, lead = maker === 'A' ? hit : x;
+    const available = maker === 'A' ? '142.44894' : '142.816204';
+    const cases: [string, (q: Quote) => void, (a: Account) => void][] = [
+      ['缺腿标记过期', q => { if (q.symbol === leg) q.markAt -= 12_000; }, () => {}],
+      ['首腿标记过期', q => { if (q.symbol === lead) q.markAt -= 12_000; }, () => {}],
+      ['盘口不同步', q => { if (q.symbol === lead) q.at -= 2001; }, () => {}],
+      ['缺腿容量过期', q => { if (q.symbol === leg) q.capacityAt -= 6000; }, () => {}],
+      ['首腿步长已变', q => { if (q.symbol === lead) q.rule!.step = '3'; }, () => {}],
+      ['容量不足', q => { if (q.symbol === leg) q.capacity = maker === 'A' ? '699.99' : '701.46'; }, () => {}],
+      ['保护价内深度不足', q => { if (q.symbol === leg) q.bids[0][1] = q.asks[0][1] = '6.9'; }, () => {}],
+      ['价差未达标', q => {
+        if (q.symbol !== leg) return;
+        if (maker === 'A') q.bid = q.bids[0][0] = '99.79';
+        else q.ask = q.asks[0][0] = '100.22';
+      }, () => {}],
+      ['增量超档', q => { if (q.symbol === leg) q.rule!.tiers[0].max = maker === 'A' ? '1599.99' : '2601.46'; }, () => {}],
+      ['档位杠杆', q => { if (q.symbol === leg) q.rule!.tiers[0].leverage = '4'; }, () => {}],
+      ['增量保证金不足', () => {}, a => { a.available = available; }],
+      ['首腿杠杆变化', () => {}, a => { a.leverageBySymbol![lead] = '4'; }],
+      ['缺腿杠杆变化', () => {}, a => { a.leverageBySymbol![leg] = '4'; }],
+      ['持仓杠杆上限收紧', () => {}, a => { a.positionMaxLeverageBySymbol = { [leg]: '4' }; }],
+      ['首腿实仓上限收紧', () => {}, a => { a.positionMaxLeverageBySymbol = { [lead]: '4' }; }],
+      ['折算率无效', () => {}, a => { a.assetPrices = { USDT: '0' }; }],
+    ];
+    for (const [problem, changeQuote, changeAccount] of cases) {
+      f.flags.changeQuote = changeQuote;
+      f.flags.changeAccount = changeAccount;
+      await assert.rejects(repairGenericResidual(f.a.runtime, () => {}, false, 3), problem);
+      assert.equal(f.orders.length, 2, problem);
+      assert.equal(f.reservations.length, 1, problem);
+      assert.equal(f.a.book.state.job?.genericRepair?.hedged, '3', problem);
+    }
   }
 });
 

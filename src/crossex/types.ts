@@ -682,6 +682,8 @@ export interface PortfolioRow {
   notice: string | null;
 }
 export interface PortfolioView {
+  authorizationEpoch?: number;
+  handoffVersion?: number;
   full?: boolean;
   version: number;
   limits: PortfolioLimits;
@@ -690,6 +692,8 @@ export interface PortfolioView {
   pairs: PortfolioRow[];
 }
 export interface State {
+  /** 仅供已登录页面的跨组冲突交接，不能替代实盘读数。 */
+  conflictUid?: string;
   portfolio?: PortfolioView;
   adl?: AdlView;
   now: number;

@@ -1196,22 +1196,40 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   let reserve: number | undefined;
   let singleMargin: string | undefined;
   if (add) {
-    // Reprice the entire affected pair conservatively, including both sides'
-    // margin, tiers, capacity and FX. Only the still-missing quantity is sent.
-    const wholeA = (aFirst ? filled : target!).toFixed();
+    // Current holdings already include the first fill and any partial hedge.
+    // Verify the original ratio, but price only the missing FOK increment.
+    const leadQuote = aFirst ? quotes.gate : quotes.short;
     if (account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
         quotes.gate.venue !== legA.venue || quotes.short.venue !== legB.venue ||
+        !leadQuote.rule || leadQuote.halted || quoteErrors(leadQuote, now(), false).length ||
+        !new D(leadQuote.mark!).gt(0) || !new D(leadQuote.ask!).gt(leadQuote.bid!) || !new D(leadQuote.bid!).gt(0) ||
+        Math.abs(quotes.gate.at - quotes.short.at) > 2000 ||
+        (plan.mode === 'rpi' && leadQuote.rule.supportRpi !== true) ||
         !new D(accountLevFor(account, legA.symbol) ?? '0').eq(plan.legALeverage ?? plan.gateLeverage) ||
         !new D(accountLevFor(account, legB.symbol) ?? '0').eq(plan.legBLeverage ?? plan.shortLeverage)) {
-      throw conflict('自动补齐时账户、合约或杠杆已变化');
+      throw conflict('自动补齐时账户、合约、行情或杠杆已变化');
     }
-    const pricing = computePairPricing(quotes, { ...plan, qty: wholeA, slice: wholeA }, account,
-      ownedSymbolMap(s.owned, s.ownedBySymbol), now());
-    const leadFx = fxRateForCoin(quoteCoinOf(lead.symbol), account.assetPrices);
-    const fx = fxRateForCoin(quoteCoinOf(other.symbol), account.assetPrices);
-    if (pricing.errors.length || pricing.waitForSpread || !pricing.nextB || !pricing.requiredMargin || !leadFx || !fx ||
-        !new D(pricing.next).eq(wholeA) || !new D(pricing.nextB).eq(aFirst ? target! : filled)) {
-      throw conflict(pricing.errors[0] ?? '自动补齐时配比、价差或保证金条件不符');
+    const leadCoin = quoteCoinOf(lead.symbol), coin = quoteCoinOf(other.symbol);
+    const leadFx = fxRateForCoin(leadCoin, account.assetPrices), fx = fxRateForCoin(coin, account.assetPrices);
+    const missingCoin = (c: string | null) => c && c !== 'USDT' && account.assetCoins?.length && !account.assetCoins.includes(c);
+    if (!leadFx || !fx || (rule.supportCross === false && missingCoin(coin)) ||
+        (leadQuote.rule.supportCross === false && missingCoin(leadCoin))) {
+      throw conflict('自动补齐缺少计价币汇率或保证金币种');
+    }
+    const leadHeld = riskHeld(account, lead.symbol, new D(ownedQtyFor(s, lead.symbol)).abs());
+    const leadMax = accountMaxLevFor(account, lead.symbol);
+    const leadTier = pickTierForNotional(accountRisksFor(account, lead.symbol) ?? leadQuote.rule.tiers,
+      leadHeld.times(leadQuote.mark!).times(leadFx));
+    const leadLeverage = new D(accountLevFor(account, lead.symbol)!);
+    if (!leadTier || leadMax === null || !leadLeverage.gt(0) ||
+        leadLeverage.gt(D.min(leadTier.maxLeverage, leadMax ?? Infinity))) {
+      throw conflict('自动补齐时首腿持仓杠杆超限');
+    }
+    const wholeA = aFirst ? filled : target!, wholeB = aFirst ? target! : filled;
+    const expected = computeLegBTargetQty(pair, wholeA, new D(quotes.gate.mark!), new D(quotes.short.mark!),
+      new D(aFirst ? leadFx : fx), new D(aFirst ? fx : leadFx), quotes.short.rule!.step);
+    if (!wholeA.mod(quotes.gate.rule!.step).isZero() || !expected.eq(wholeB)) {
+      throw conflict('自动补齐时原批次配比已变化');
     }
     if (pair.ratioMode === 'qty' && lead.side !== other.side) {
       const anchor = new D(first.average ?? first.price).times(leadFx).div(fx);
@@ -1222,18 +1240,36 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
       throw conflict('自动补齐数量低于最小名义额');
     }
-    reserve = Number(qty.times(D.max(limit, q.mark!, q.bid!)).times(fx).toFixed(2, D.ROUND_UP));
+    const held = riskHeld(account, leg.symbol, new D(ownedQtyFor(s, leg.symbol)).abs());
+    const leverage = new D(accountLevFor(account, leg.symbol)!);
+    const maxLev = held.gt(0) ? accountMaxLevFor(account, leg.symbol) : undefined;
+    const tiers = accountRisksFor(account, leg.symbol) ?? rule.tiers;
+    const markUsd = new D(q.mark!).times(fx);
+    const increment = qty.times(D.max(limit, q.mark!, q.bid!)).times(fx);
+    const baseTier = pickTierForNotional(tiers, held.plus(qty).times(markUsd));
+    const worstTier = pickTierForNotional(tiers, held.times(markUsd).plus(increment));
+    if (!baseTier || !worstTier || maxLev === null || !leverage.gt(0) ||
+        leverage.gt(D.min(baseTier.maxLeverage, worstTier.maxLeverage, maxLev ?? Infinity))) {
+      throw conflict('自动补齐超出持仓或风险档位杠杆上限');
+    }
+    if (q.capacity !== null && increment.gt(q.capacity)) throw conflict('自动补齐剩余开仓容量不足');
+    reserve = Number(increment.toFixed(2, D.ROUND_UP));
     if (!runtime.checkL205BeforeOpen || !Number.isFinite(reserve) || reserve <= 0) throw conflict('自动补齐额度无法核实');
     const needed = requiredMarginForGenericLeg({
-      side, shares: qty, markUsd: new D(q.mark!).times(fx), limitUsd: limit.times(fx),
-      held: riskHeld(account, leg.symbol, new D(ownedQtyFor(s, leg.symbol)).abs()),
-      leverage: new D(accountLevFor(account, leg.symbol)!), tiers: accountRisksFor(account, leg.symbol) ?? rule.tiers,
-      feeBps: plan.feeBps,
+      side, shares: qty, markUsd, limitUsd: limit.times(fx), held, leverage, tiers, feeBps: plan.feeBps,
     });
     singleMargin = needed?.toFixed() ?? String(reserve);
     if (new D(account.available).lt(singleMargin)) throw conflict('自动补齐可用保证金不足');
-    runtime.priceRisk?.(pricing, quotes, account);
-    expires = Math.min(expires, pricing.expiresAt);
+    expires = Math.min(expires, q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, q.capacityAt + 6000,
+      leadQuote.at + 6000, leadQuote.ruleAt + 30_000, leadQuote.markAt + 12_000);
+    runtime.priceRisk?.({
+      errors: [], waitForSpread: false, expiresAt: expires, batches: 1, step: rule.step,
+      next: aFirst ? '0' : qty.toFixed(), nextB: aFirst ? qty.toFixed() : '0',
+      gateLimit: aFirst ? first.price : limit.toFixed(), shortLimit: aFirst ? limit.toFixed() : first.price,
+      requiredMargin: singleMargin, shortEstimate: null, worstBps: null, open: null, close: null,
+      gate: null, short: null, orderIM: null, positionIM: null, positionMM: null,
+      roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
+    }, quotes, account);
   }
   const depth = walkBook(buy ? q.asks : q.bids, qty);
   if (!limit.gt(0) || !depth || (buy ? depth.last.gt(limit) : depth.last.lt(limit))) {

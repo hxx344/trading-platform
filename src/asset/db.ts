@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { QueryDatabase, QueryStatement, QueryValue } from './query.ts';
 import { HISTORY_TABLE } from './history-cache.ts';
+import { capDisputeJournal } from './cap-disputes.ts';
 import { POSITION_SNAPSHOT_TABLE } from './position-snapshots.ts';
 
 export const ASSET_DB_FILE = 'asset.sqlite';
@@ -125,6 +126,7 @@ export interface AssetDb extends QueryDatabase {
   checkpointPassive(): void;
   /** 资产库无法清理时，仅记录 STRC 旧证据的作废时间，不修改只读 SQLite 连接。 */
   invalidateStrc?: (at: number) => void;
+  capDisputes?: ReturnType<typeof capDisputeJournal>;
   close(): void;
 }
 
@@ -220,6 +222,7 @@ export function openAssetDb(file: string, { readOnly = false, mode = readOnly ? 
     replace: write => transaction(write),
     checkpointPassive,
     invalidateStrc: at => invalidateStrc(file, at),
+    capDisputes: capDisputeJournal(file),
     close: () => { if (!closed) { closed = true; statements.clear(); connection.close(); } },
   };
 }

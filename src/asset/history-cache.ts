@@ -1,6 +1,7 @@
 // A covered interval and its complete exchange rows live in the same SQLite record.
 // UTC day boundaries keep both appending a small tail and an 85-day replay bounded.
 import type { AssetDb } from './db.ts';
+import type { CapDispute } from './cap-disputes.ts';
 import { CYCLE_LOOKBACK_MS } from './positions-cycle.ts';
 import { POSITIONS_FAILED, POSITIONS_INVALID, PositionsPermissionError } from './positions-values.ts';
 
@@ -10,7 +11,7 @@ export const HISTORY_OVERLAP = 10 * 60_000;
 export type HistoryRow = Record<string, unknown>;
 type Range = { start: number; end: number };
 type Segment = Range & { data: string };
-type Database = Pick<AssetDb, 'prepare' | 'transaction' | 'invalidateStrc'>;
+type Database = Pick<AssetDb, 'prepare' | 'transaction' | 'invalidateStrc' | 'capDisputes'>;
 type DatabaseSource = () => Database | null;
 type Stream = { instrument: string; source: string };
 
@@ -96,22 +97,25 @@ export type HistoryGeneration = ReturnType<typeof historyGeneration>;
 type Dispute = { scope: string; slot: string; records: readonly { symbol: string; time: string }[] };
 // A write lock can leave old rows on disk after the readers have been invalidated. Keep just
 // the affected CAP timestamps for this database/revision, and retry before another CAP read.
-type CapDispute = { scope: string; slot: string; at: number };
 const pendingCap = new WeakMap<Database, Map<string, Map<string, CapDispute>>>();
 function retryCapCleanup(file: Database, revision: string) {
   const pending = pendingCap.get(file)?.get(revision);
-  if (!pending?.size) return;
   try {
+    const markers = file.capDisputes?.read(revision) ?? [];
+    if (!pending?.size && !markers.length) return;
+    const todo = new Map(pending);
+    for (const item of markers) todo.set(item.scope + '/' + item.slot + '/' + item.at, item);
     file.transaction(() => {
       file.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND instrument=? AND source=?')
         .bind('binance', revision, 'CAPUSDT', CAP_CASH_SOURCE).run();
-      for (const { scope, slot, at } of pending.values()) {
+      for (const { scope, slot, at } of todo.values()) {
         file.prepare('DELETE FROM fill_cache WHERE account=? AND revision=? AND scope=?').bind('binance', revision, slot).run();
         file.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND scope=? AND instrument=? AND start<=? AND end>=?')
           .bind('binance', revision, scope, 'CAPUSDT', at, at).run();
       }
     });
-    pendingCap.get(file)!.delete(revision);
+    for (const marker of markers) marker.done();
+    pendingCap.get(file)?.delete(revision);
   } catch { throw new Error(POSITIONS_FAILED); }
 }
 
@@ -158,7 +162,13 @@ export function invalidateHistory(database: Database | null, account: string, re
       for (const record of dispute.records) if (record.symbol === 'CAPUSDT') {
         const byRevision = pendingCap.get(database) ?? new Map<string, Map<string, CapDispute>>();
         const pending = byRevision.get(revision) ?? new Map<string, CapDispute>();
-        pending.set(scope + '/' + record.time, { scope, slot, at: Date.parse(record.time) });
+        const item = { scope, slot, at: Date.parse(record.time) };
+        const key = scope + '/' + slot + '/' + item.at;
+        if (!pending.has(key)) {
+          try { database.capDisputes?.record(revision, item); }
+          catch { /* A fully read-only data directory can only retain the in-process guard. */ }
+          pending.set(key, item);
+        }
         byRevision.set(revision, pending);
         pendingCap.set(database, byRevision);
       }

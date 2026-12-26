@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { join } from 'node:path';
+import { readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { withTempDir } from './helpers/temp-dir.ts';
 import { CAP_YT_CAMPAIGN } from '../src/cap-yt/contracts.ts';
 import { CapCashEvidence, createBnbPriceReader, readCapCash, replayCapCash, restoreCapCash } from '../src/asset/cap-history.ts';
 import type { HistoryEvent, HistoryTrade } from '../src/asset/history-records.ts';
@@ -385,8 +389,8 @@ function closedRound(time: number, id: number) {
   }));
 }
 
-function ledgerFixture() {
-  const db = openAssetDb(':memory:');
+function ledgerFixture(file = ':memory:') {
+  const db = openAssetDb(file);
   const access = () => historyGeneration(() => db, 'binance', 'fixture');
   const account = (scope: string) => accountHistory(() => db, 'binance', 'fixture', scope, () => true, access());
   const starts: number[] = [];
@@ -462,4 +466,59 @@ test('成交争议清理遇只读锁时禁用汇总，恢复写入后先清理�
   corrected[1]!.realizedPnl = '10';
   assert.equal((await f.read(clock + 95_000, corrected)).netUsd, 8);
   assert.equal(f.starts.includes(start), true);
+});
+
+test('只读锁下的成交争议跨库连接隔离，重开后清理原始窗并用更正金额替换旧值', async () => {
+  await withTempDir('cap-disputed-', async dir => {
+    const path = join(dir, 'asset.sqlite'), clock = start + 3_600_000;
+    const before = ledgerFixture(path);
+    try {
+      await before.access().verify(async () => {});
+      assert.equal((await before.read(clock, closedRound(start, 1))).netUsd, 6);
+      before.db.prepare('PRAGMA query_only=ON').run();
+      invalidateHistory(before.db, 'binance', 'fixture', { scope: 'um', slot: 'um',
+        records: [{ symbol: 'CAPUSDT', time: new Date(start + 1).toISOString() }] });
+    } finally { before.db.close(); }
+    const after = ledgerFixture(path);
+    try {
+      await after.access().verify(async () => {});
+      assert.equal(after.restore(clock + 5000), null);
+      const corrected = closedRound(start, 1);
+      corrected[1]!.realizedPnl = '10';
+      const fresh = await after.read(clock + 95_000, corrected);
+      assert.ok(after.starts.includes(start));
+      assert.equal(fresh.netUsd, 8);
+      assert.deepEqual(after.restore(clock + 96_000), fresh);
+      assert.ok(readdirSync(dir).every(name => !name.includes('fixture')));
+    } finally { after.db.close(); }
+    const clean = ledgerFixture(path);
+    try {
+      await clean.access().verify(async () => {});
+      assert.equal(clean.restore(clock + 97_000)?.netUsd, 8);
+    } finally { clean.db.close(); }
+  });
+});
+
+test('争议标记目录异常时禁止读缓存，目录恢复后另一个连接重试清理，不能覆盖同名文件', async () => {
+  await withTempDir('cap-marker-', async dir => {
+    const path = join(dir, 'asset.sqlite'), clock = start + 3_600_000;
+    const marker = path + '.cap-disputed-' + createHash('sha256').update('fixture').digest('hex');
+    const before = ledgerFixture(path);
+    try {
+      await before.access().verify(async () => {});
+      await before.read(clock, closedRound(start, 1));
+      writeFileSync(marker, 'occupied', { flag: 'wx' });
+      before.db.prepare('PRAGMA query_only=ON').run();
+      invalidateHistory(before.db, 'binance', 'fixture', { scope: 'um', slot: 'um',
+        records: [{ symbol: 'CAPUSDT', time: new Date(start + 1).toISOString() }] });
+    } finally { before.db.close(); }
+    const after = ledgerFixture(path);
+    try {
+      await after.access().verify(async () => {});
+      assert.throws(() => after.restore(clock + 5000), /仓位读取失败/);
+      unlinkSync(marker);
+      assert.equal(after.restore(clock + 6000), null);
+      assert.deepEqual(readdirSync(marker), []);
+    } finally { after.db.close(); }
+  });
 });

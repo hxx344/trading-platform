@@ -473,6 +473,8 @@ test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳
   tick(1200);
   socket.emit('message', { type: 'pong' });
   socket.emit('message', { ...frame(), market_stats: {} });
+  socket.emit('message', { ...frame(), market_stats: { 0: { market_id: 0 } } });
+  assert.equal(feed.quote('lighter', 'ETH'), undefined);
   tick(4000);
   assert.deepEqual(socket.sent, [sub]);
   socket.emit('message', frame());
@@ -512,6 +514,21 @@ test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳
   silent.emit('message', { type: 'pong' });
   tick(10_000);
   assert.ok(silent.closed, '只有心跳仍须超时重连');
+  tick(100);
+  const partial = sockets[3]!;
+  partial.emit('message', frame());
+  tick(3000);
+  tick(10);
+  partial.emit('message', { ...frame(), market_stats: { 0: { market_id: 0, current_funding_rate: null } } });
+  assert.equal(feed.isFundingLive('lighter:ETH'), false, '显式清空不能充当有效快照');
+  for (let i = 0; i < 50; i++) {
+    partial.emit('message', { ...frame(), type: 'update/market_stats' });
+    tick(1000);
+    if (partial.closed) break;
+  }
+  assert.equal(partial.sent.filter(m => (m as { type: string }).type === 'subscribe').length, 2);
+  assert.ok(partial.closed, '活跃合约增量不能掩盖其他合约一直收不到重订快照');
+  assert.match(String(error), /全量快照超时/);
 });
 
 test('照搬的交易所模块：11 家交易所，订阅计划可由合约目录生成', () => {

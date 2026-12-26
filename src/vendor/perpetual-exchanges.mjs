@@ -507,6 +507,8 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
         if (!row || typeof row !== 'object') continue;
         const m = byMarket.get(String(row.market_id));
         if (!m || (row.symbol !== undefined && row.symbol !== m.symbol)) continue;
+        if (row.current_funding_rate === undefined && row.best_bid_price === undefined && row.best_ask_price === undefined
+          && row.mark_price === undefined && row.last_trade_price === undefined && row.index_price === undefined) continue;
         // Stats rates are percentage points, hourly. Last paid funding_rate is
         // intentionally not substituted for estimated current_funding_rate.
         const rate = number(row.current_funding_rate);

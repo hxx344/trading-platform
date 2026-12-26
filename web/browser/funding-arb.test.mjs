@@ -267,6 +267,31 @@ function mockIssues(at) {
 }
 
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
+  test('断网恢复首包前保留灰行，旧报价不能选腿或恢复测算', async t => {
+    const { site, page } = await startFundingArbSite(t, viewport);
+    await page.goto(`${site.origin}/#/funding-arb/crypto/CAP`);
+    const table = page.getByRole('region', { name: '12 所横向对比矩阵' });
+    const lighter = table.getByRole('row').filter({ hasText: 'Lighter' });
+    const kpi = page.locator('.funding-arb-kpi-grid');
+    await kpi.waitFor();
+    await page.context().setOffline(true);
+    await lighter.getByText('网络离线').waitFor();
+    const held = await nextRequest(page, '**/api/funding-arb/detail*');
+    await page.context().setOffline(false);
+    const firstRead = await held.taken;
+    try {
+      await lighter.getByText('正在核对行情').waitFor({ timeout: 4000 });
+      assert.equal(await table.locator('tr[aria-disabled=true]').count(), 4);
+      assert.equal(await table.locator('button:enabled').count(), 0);
+      assert.ok(await page.getByRole('button', { name: '互换方向' }).isDisabled());
+      assert.equal(await kpi.count(), 0);
+    } finally {
+      await firstRead.continue();
+    }
+    await kpi.waitFor();
+    assert.equal(await table.locator('tr[aria-disabled=true]').count(), 0);
+  });
+
   for (const size of [viewport, mobile]) test(`矩阵断线保留灰行，禁用选腿与测算，恢复后不重复 ${size.width}`, async t => {
     const { site, page, feed, disconnected } = await startFundingArbSite(t, size);
     await page.goto(`${site.origin}/#/funding-arb/crypto/CAP`);

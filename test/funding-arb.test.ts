@@ -493,11 +493,13 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   const pubDetailText = await pubDetail.text();
   assert.equal(pubDetailText.includes('PRIVATE-WATCH-NOTE-SECRET'), false);
   const pubDetailJson = JSON.parse(pubDetailText) as {
+    pausedVenues: unknown[];
     selectedPair: Record<string, unknown> | null;
     watchlistMatches?: unknown;
     watchlistMatchCount?: unknown;
   };
   assert.equal('watchlistMatches' in pubDetailJson, false, 'public 令牌 detail 不得包含 watchlistMatches');
+  assert.deepEqual(pubDetailJson.pausedVenues, []);
   assert.equal('watchlistMatchCount' in pubDetailJson, false, 'public 令牌 detail 不得包含 watchlistMatchCount');
   assert.equal(pubDetailJson.selectedPair !== null && 'watchedId' in pubDetailJson.selectedPair, false, 'public 令牌 detail selectedPair 不得包含 watchedId');
   assert.equal(legFundingCalls, callsBeforeRead, '只读令牌 state/detail 须保持 noFetch=true（0 外部拉取）');
@@ -1851,6 +1853,11 @@ test('详情等待中收到行情撤销即暂停，换约仍拒绝旧结果，�
   ver++;
   await assert.rejects(changing, /查询期间合约变更/);
   assert.deepEqual((await read()).pausedVenues, []);
+  quotes = [bn, { ...quote('bybit', 'b'), delisting: true }];
+  await feed.sampleOnce();
+  quotes = [bn];
+  await feed.sampleOnce();
+  assert.deepEqual((await read()).pausedVenues, [], '无人查看期间的下架通知也清除旧行');
 });
 
 test('矩阵按币种保留断线场所，多轮缺失不带回旧行情，选中腿中断时不自动替换，恢复后重新排序', async t => {
@@ -1901,15 +1908,17 @@ test('矩阵按币种保留断线场所，多轮缺失不带回旧行情，选�
   retired = true;
   const bookLost = await read();
   assert.deepEqual(bookLost.pausedVenues, []);
-  assert.equal(bookLost.legs[0]?.venue, 'lighter');
-  assert.equal(bookLost.legs[0]?.rate, 0);
+  assert.deepEqual(bookLost.legs.map(l => l.venue), ['binance', 'lighter', 'rh-lighter'], '盘口失效的 Binance 保留原位');
+  assert.equal(bookLost.legs[1]?.rate, 0);
   assert.match(bookLost.legs.find(l => l.venue === 'binance')!.pauseReason!, /盘口/);
   assert.equal(bookLost.selectedPair, null);
   assert.equal(bookLost.betterLeg, null);
   assert.equal((await feed.detailView('crypto:ETH')).selectedPair?.shortVenue, 'rh-lighter');
   noBook = false;
   clock += 8000;
-  assert.equal((await read()).selectedPair?.shortVenue, 'lighter');
+  const recovered = await read();
+  assert.equal(recovered.selectedPair?.shortVenue, 'lighter');
+  assert.equal(recovered.legs[0]?.venue, 'lighter', '盘口恢复后重新排序');
 });
 
 test('buildFundingArbSnapshot 忽略过期 Var WS livePrice 并回退新鲜 REST markPrice（#77 §六 P1-4 联动）', () => {

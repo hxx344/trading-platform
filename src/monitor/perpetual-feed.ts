@@ -301,7 +301,7 @@ export function createPerpetualFeed({
     const pollHost = new URL(spec.url).host;
     let pollCursor = 0;
     // Only acknowledged snapshot polls use this state. It belongs to this socket generation.
-    let awaitingSnapshot = false;
+    let awaitingSnapshotSince: number | null = null;
     const polledAt = new Map<string, number>();
     if (spec.poll && !pollBudgets.has(pollHost)) pollBudgets.set(pollHost, { startedAt: clock(), sent: 0, nextAt: 0, blockedUntil: 0, failures: 0 });
     const clear = () => { for (const timer of connection.timers) { clearTimeout(timer); clearInterval(timer); timers.delete(timer); } connections.delete(connection); polledAt.clear(); };
@@ -406,9 +406,14 @@ export function createPerpetualFeed({
           }
           pendingQuotes.set(key, withMarketMetadata(next, market, now));
           pendingCatalogRevs.set(key, state.catalogRev);
-          accepted = true;
-          if (transport === 'ws') connection.lastQuoteAt = now;
-          state.lastMessageAt = now; state.error = null; attempt = 0; venuesDirty = true;
+          // 显式 null 仍须清退旧值，只有真实行情能确认快照。周期、下次结算和心跳均不能续期。
+          if (!spec.poll?.afterSnapshot || (update.fundingRate != null && next.fundingAt === stamped)
+            || (update.bid != null && next.bidAt === stamped) || (update.ask != null && next.askAt === stamped)
+            || (update.mark != null && next.markAt === stamped) || (update.last != null && next.lastAt === stamped)) {
+            accepted = true;
+            if (transport === 'ws') connection.lastQuoteAt = now;
+            state.lastMessageAt = now; state.error = null; attempt = 0; venuesDirty = true;
+          }
           if (observationIntervalMs <= 0) observe();
         }
       }
@@ -465,7 +470,7 @@ export function createPerpetualFeed({
           const message = messages[picked]!;
           const symbol = message.request?.payload?.coin;
           try {
-            if (plan.afterSnapshot && remaining === 0) awaitingSnapshot = true;
+            if (plan.afterSnapshot && remaining === 0) awaitingSnapshotSince = now;
             send(connection, message); budget.sent++;
             if (symbol && plan.staleBookAfterMs) polledAt.set(symbol, now);
             if (plan.maxPerMinute) budget.nextAt = now + Math.ceil(60_000 / plan.maxPerMinute);
@@ -492,7 +497,7 @@ export function createPerpetualFeed({
         (spec.subscribe ?? []).forEach((message, index) => scheduleTask(() => {
           try { send(connection, message); } catch { fail('WebSocket 订阅失败，正在重连。'); }
         }, index * (spec.sendIntervalMs ?? 100)));
-        if (spec.poll?.afterSnapshot) awaitingSnapshot = true;
+        if (spec.poll?.afterSnapshot) awaitingSnapshotSince = clock();
         else if (spec.poll) scheduleTask(poll, ((spec.subscribe?.length ?? 0) + 1) * (spec.sendIntervalMs ?? 100));
         if (spec.snapshot) scheduleTask(() => { void requestSnapshot(); }, 500);
         if (spec.heartbeat) {
@@ -502,6 +507,9 @@ export function createPerpetualFeed({
         const watchdog = setInterval(() => {
           if (clock() - connection.lastMessageAt > quoteTimeoutMs) fail('WebSocket 未收到数据，正在重连。');
           else if (clock() - connection.lastQuoteAt > quoteTimeoutMs) fail('WebSocket 只有心跳，未收到有效行情，正在重订阅。');
+          else if (awaitingSnapshotSince !== null && (clock() < awaitingSnapshotSince || clock() - awaitingSnapshotSince > quoteTimeoutMs)) {
+            fail('WebSocket 等待订阅全量快照超时，正在重连。');
+          }
         }, watchdogIntervalMs);
         watchdog.unref?.(); connection.timers.add(watchdog);
       });
@@ -541,9 +549,9 @@ export function createPerpetualFeed({
           const reply = control(exchange, payload);
           if (reply != null) send(connection, reply);
           const accepted = acceptUpdates(parse(exchange, payload, spec.markets ?? [], now, context), now);
-          if (accepted && awaitingSnapshot && spec.poll?.afterSnapshot
+          if (accepted && awaitingSnapshotSince !== null && spec.poll?.afterSnapshot
             && (payload as { type?: string } | null)?.type === spec.poll.afterSnapshot) {
-            awaitingSnapshot = false;
+            awaitingSnapshotSince = null;
             scheduleTask(poll, spec.poll.intervalMs ?? 10_000);
           }
         } catch (error) { state.lastProtocolError = reason(error).slice(0, 300); fail('行情消息无效，正在重新订阅。'); }

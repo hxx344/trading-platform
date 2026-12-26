@@ -30,18 +30,32 @@ function slot({ venue, contractSymbol, quoteCurrency, fundingAt, historyIdentity
   return { venue, contractSymbol, quoteCurrency, fundingAt, historyIdentity, listedAt };
 }
 
-function reasonForMissing(row: Slot, raw: FundingArbMarketSnapshot, quotes: readonly FundingArbRawPerpetualQuote[],
-  now: number, monitor?: Monitor | null): string | null {
-  const { venue, contractSymbol } = row;
+function previousOrder(previous: Slot[] | undefined, source: FundingArbVenueLeg[]): Slot[] {
+  const rows = [...(previous ?? [])];
+  for (const [index, item] of [...source].sort((a, b) => a.annualized - b.annualized).entries()) {
+    const position = rows.findIndex(row => row.venue === item.venue);
+    if (position < 0) rows.splice(index, 0, slot(item));
+    else rows[position] = slot(item);
+  }
+  return rows;
+}
+
+function retired(row: Slot, q: FundingArbRawPerpetualQuote | undefined): boolean {
+  return !!q && (q.delisting === true || q.comparable === false
+    || (!!q.quoteCurrency && q.quoteCurrency !== row.quoteCurrency)
+    || (!!q.historyIdentity && !!row.historyIdentity && q.historyIdentity !== row.historyIdentity)
+    || (!!q.listedAt && !!row.listedAt && q.listedAt !== row.listedAt));
+}
+
+function reasonForMissing(row: Slot, raw: FundingArbMarketSnapshot, q: FundingArbRawPerpetualQuote | undefined,
+  now: number, monitor?: Monitor | null): string {
+  const { venue } = row;
   const exchange = venue === 'hl-xyz' ? 'hyperliquid' : venue;
   const expired = now - row.fundingAt > legFundingStaleMs(venue);
   if (row.fundingAt > now + FUNDING_ARB_MAX_FUTURE_SKEW_MS) return '行情时间超前';
   if (isSyntheticSpotVenue(venue)) return expired ? '现货行情已过期' : '现货行情中断';
   if (venue === 'variational') return expired ? '资金费已过期' : '暂无有效资金费';
-  const q = quotes.find(item => item.symbol === contractSymbol && (item.exchange === exchange || item.exchange === venue));
   if (q) {
-    if (q.delisting || q.comparable === false || (q.historyIdentity && row.historyIdentity && q.historyIdentity !== row.historyIdentity)
-      || (q.listedAt && row.listedAt && q.listedAt !== row.listedAt)) return null;
     if (isExternalQuoteClosedOrFrozen(q)) return '市场休市或报价冻结';
     if (q.fundingAt && q.fundingAt > now + FUNDING_ARB_MAX_FUTURE_SKEW_MS) return '资金费时间超前';
     if (!q.fundingAt || q.fundingRate == null) return '暂无有效资金费';
@@ -57,7 +71,8 @@ function reasonForMissing(row: Slot, raw: FundingArbMarketSnapshot, quotes: read
 /** 只在详情显示时合并位置。旧槽位不保留价格和费率，也绝不写回 byAsset。 */
 export function createVenueMatrix() {
   const slots = new Map<string, Slot[]>();
-  let quotes: readonly FundingArbRawPerpetualQuote[] = [];
+  const quotes = new Map<string, FundingArbRawPerpetualQuote>();
+  const quoteFor = (row: Slot) => quotes.get(`${row.venue}:${row.contractSymbol}`);
   function remember(key: string, rows: Slot[]) {
     slots.delete(key);
     if (rows.length) slots.set(key, rows);
@@ -65,46 +80,51 @@ export function createVenueMatrix() {
   }
   return {
     observe(previous: FundingArbMarketSnapshot | null, next: FundingArbMarketSnapshot, input: readonly FundingArbRawPerpetualQuote[]) {
-      quotes = input;
+      quotes.clear();
       if (!previous) return;
       // 即使两次打开详情之间经历了多次后台采样，也能找回此前的场所。
       for (const [key, before] of previous.byAsset) {
         const after = next.byAsset.get(key);
         if (before.some(old => !after?.some(item => item.venue === old.venue))) {
-          const rows = [...before].sort((a, b) => a.annualized - b.annualized).map(slot);
-          for (const [index, prior] of (slots.get(key) ?? []).entries()) {
-            if (!rows.some(row => row.venue === prior.venue)) rows.splice(index, 0, prior);
-          }
-          remember(key, rows);
+          remember(key, previousOrder(slots.get(key), before));
         }
+      }
+      if (!slots.size) return;
+      for (const q of input) {
+        const venue = q.exchange === 'hyperliquid' && q.symbol.startsWith('xyz:') ? 'hl-xyz' : q.exchange;
+        quotes.set(`${venue}:${q.symbol}`, q);
+      }
+      // 下架通知可能只出现一轮，必须在采样时清除，不能等用户下次打开详情。
+      for (const [key, rows] of slots) {
+        const kept = rows.filter(row => !retired(row, quoteFor(row)));
+        if (!kept.length) slots.delete(key);
+        else if (kept.length !== rows.length) slots.set(key, kept);
       }
     },
-    paused(key: string, raw: FundingArbMarketSnapshot, live: FundingArbVenueMatrixRow[], now: number, monitor?: Monitor | null) {
+    arrange(key: string, raw: FundingArbMarketSnapshot, live: FundingArbVenueMatrixRow[], now: number, monitor?: Monitor | null) {
       const source = raw.byAsset.get(key) ?? [];
-      const before = [...(slots.get(key) ?? [])];
-      // 首次打开详情或同一缓存窗口内跨过有效期也要保留该腿。
-      if (source.length !== live.length) {
-        for (const [index, item] of [...source].sort((a, b) => a.annualized - b.annualized).entries()) {
-          if (!before.some(row => row.venue === item.venue)) before.splice(index, 0, slot(item));
-        }
-      }
-      const current = live.map(row => slot(source.find(item => item.venue === row.venue)!));
+      const before = previousOrder(slots.get(key), source);
+      const current = live.filter(row => !row.pauseReason).map(row => before.find(item => item.venue === row.venue)!);
       const paused: FundingArbPausedVenue[] = [];
       for (const [index, old] of before.entries()) {
         if (current.some(item => item.venue === old.venue)) continue;
+        const position = Math.min(index, current.length);
+        // 盘口失效时仍有费率，但不应随费率变动或其他场所掉线而移位。
+        if (live.some(item => item.venue === old.venue)) {
+          current.splice(position, 0, old);
+          continue;
+        }
         const leg = source.find(item => item.venue === old.venue);
-        const row = leg ? slot(leg) : old;
         const reason = leg && !isLegFundingFresh(leg, now)
           ? (leg.fundingAt > now ? '资金费时间超前' : '资金费已过期')
-          : reasonForMissing(old, raw, quotes, now, monitor);
-        if (!reason) continue;
-        const { venue, contractSymbol, quoteCurrency } = row;
-        const position = Math.min(index, current.length);
-        current.splice(position, 0, row);
+          : reasonForMissing(old, raw, quoteFor(old), now, monitor);
+        const { venue, contractSymbol, quoteCurrency } = old;
+        current.splice(position, 0, old);
         paused.push({ venue, contractSymbol, quoteCurrency, position, reason });
       }
       remember(key, current);
-      return paused;
+      const legs = current.flatMap(item => live.find(row => row.venue === item.venue) ?? []);
+      return { legs, pausedVenues: paused };
     },
   };
 }

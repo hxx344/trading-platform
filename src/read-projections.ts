@@ -595,6 +595,8 @@ export function readTokenFundingArbDetailView(view: FundingArbDetailView, includ
     varTier: view.varTier,
     paybackBasis: view.paybackBasis,
     legs: view.legs,
+    pausedVenues: view.pausedVenues?.map(({ venue, contractSymbol, quoteCurrency, position, reason }) =>
+      ({ venue, contractSymbol, quoteCurrency, position, reason })),
     selectedPair,
     betterLeg: view.betterLeg,
     history: view.history,

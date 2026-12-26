@@ -616,7 +616,8 @@ function FundingArbDetailViewPanel({
   const detail = isClearableReadError(detailRes.error) ? null
     : detailRes.data ?? (lastDetail?.assetKey === assetKey ? lastDetail : null);
   const readFailure = detailRes.status === 'offline' ? '网络离线'
-    : detailRes.error ? '行情读取失败' : detailRes.resuming || !detailRes.data ? '正在核对行情' : undefined;
+    : detailRes.error ? '行情读取失败'
+    : detailRes.status !== 'ready' || detailRes.resuming || !detailRes.data ? '正在核对行情' : undefined;
   const matrix = useMemo(() => detail ? detailMatrixRows(detail, now, readFailure) : [], [detail, now, readFailure]);
   const availableVenues = useMemo(() => matrix.filter(item => item.leg).map(item => item.venue), [matrix]);
   const selected = detail?.selectedPair;

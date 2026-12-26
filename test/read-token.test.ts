@@ -1939,11 +1939,14 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     generatedAt: 1, capturedAt: 1, assetKey: 'BTC', symbol: 'BTCUSDT', category: 'major',
     hours: 24, window: '24h', execMode: 'taker', varTier: 'default', paybackBasis: 'open',
     legs: [], selectedPair: { assetKey: 'BTC', watchedId: 'w-secret-2' }, betterLeg: null,
+    pausedVenues: [{ venue: 'lighter', contractSymbol: 'BTC', quoteCurrency: 'USDC', position: 0, reason: '资金费已过期', extra: PRIVATE_SECRET }],
     history: null, settled: null, depth: null, tracking: null,
     watchlistMatches: [{ id: 'w-secret-2', assetKey: 'BTC', longVenue: 'binance', shortVenue: 'bybit', alertEnabled: true, minGapAnnPct: 10, note: 'SECRET-DETAIL-NOTE' }],
     extra: PRIVATE_SECRET,
   } as never, false);
   CHECK('funding-arb-detail-public', publicFundingDetail, ['w-secret-2', 'SECRET-DETAIL-NOTE', 'watchedId', 'watchlistMatchCount', 'watchlistMatches']);
+  assert.deepEqual((publicFundingDetail as { pausedVenues: unknown[] }).pausedVenues,
+    [{ venue: 'lighter', contractSymbol: 'BTC', quoteCurrency: 'USDC', position: 0, reason: '资金费已过期' }]);
 
   // 6) Token-regime detail: custom endpointLabel & holder labels/addresses redacted; dex/valuation whitelisted; 0 public alias pollution
   const tokenRegimeDetailInput = {

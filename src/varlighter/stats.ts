@@ -20,6 +20,44 @@ interface SortedBlock {
   removals: number;
 }
 
+export interface SerializedSortedBlock {
+  vals: number[];
+  seqs: number[];
+  rws: number[];
+  relWeightSum: number;
+  removals: number;
+}
+
+export interface SerializedRollingWindow {
+  times: number[];
+  values: number[];
+  seqs: number[];
+  head: number;
+  nextSeq: number;
+  blocks: SerializedSortedBlock[];
+  count: number;
+  baseSeq: number;
+  curRelWeight: number;
+  pushes: number;
+  cachedMedian: number | null;
+  cachedSigma: number | null;
+  windowMs: number;
+  halfLifeSamples: number;
+  decay: number;
+  invDecay: number;
+}
+
+export interface SerializedBaselineTracker {
+  kind: AssetKind;
+  windowMs: number;
+  minSamples: number;
+  minGapMs: number;
+  last: number;
+  all: SerializedRollingWindow;
+  l2All: SerializedRollingWindow;
+  windows: Array<[Regime, SerializedRollingWindow]>;
+}
+
 /** 基线指数衰减半衰期（按窗口内活跃分钟样本数计）：24h 窗口对应 60 活跃分钟，限在 15 到 180 之间。 */
 export const baselineHalfLifeSamples = (windowMs: number): number =>
   Math.min(180, Math.max(15, Math.round(windowMs / 3_600_000 * 2.5)));
@@ -118,8 +156,8 @@ export class RollingWindow {
   private cachedSigma: number | null = null;
   private readonly windowMs: number;
   private readonly halfLifeSamples: number;
-  private readonly decay: number;
-  private readonly invDecay: number;
+  private decay: number;
+  private invDecay: number;
   constructor(windowMs: number, halfLifeSamples = 0) {
     this.windowMs = windowMs;
     const finiteHalfLife = halfLifeSamples > 0 && Number.isFinite(halfLifeSamples) ? halfLifeSamples : 0;
@@ -443,6 +481,61 @@ export class RollingWindow {
     }
     return this.cachedSigma;
   }
+  snapshot(): SerializedRollingWindow {
+    const head = this.head;
+    return {
+      times: head > 0 ? this.times.slice(head) : [...this.times],
+      values: head > 0 ? this.values.slice(head) : [...this.values],
+      seqs: head > 0 ? this.seqs.slice(head) : [...this.seqs],
+      head: 0,
+      nextSeq: this.nextSeq,
+      blocks: this.blocks.map(block => ({
+        vals: [...block.vals],
+        seqs: [...block.seqs],
+        rws: [...block.rws],
+        relWeightSum: block.relWeightSum,
+        removals: block.removals,
+      })),
+      count: this.count,
+      baseSeq: this.baseSeq,
+      curRelWeight: this.curRelWeight,
+      pushes: this.pushes,
+      cachedMedian: this.cachedMedian,
+      cachedSigma: this.cachedSigma,
+      windowMs: this.windowMs,
+      halfLifeSamples: this.halfLifeSamples,
+      decay: this.decay,
+      invDecay: this.invDecay,
+    };
+  }
+  static fromSnapshot(state: SerializedRollingWindow): RollingWindow {
+    const window = new RollingWindow(state.windowMs, state.halfLifeSamples);
+    const start = state.head > 0 ? state.head : 0;
+    for (let i = start; i < state.times.length; i++) window.times.push(state.times[i]!);
+    for (let i = start; i < state.values.length; i++) window.values.push(state.values[i]!);
+    for (let i = start; i < state.seqs.length; i++) window.seqs.push(state.seqs[i]!);
+    window.head = 0;
+    window.nextSeq = state.nextSeq;
+    for (let i = 0; i < state.blocks.length; i++) {
+      const block = state.blocks[i]!;
+      window.blocks.push({
+        vals: [...block.vals],
+        seqs: [...block.seqs],
+        rws: [...block.rws],
+        relWeightSum: block.relWeightSum,
+        removals: block.removals,
+      });
+    }
+    window.count = state.count;
+    window.baseSeq = state.baseSeq;
+    window.curRelWeight = state.curRelWeight;
+    window.pushes = state.pushes;
+    window.cachedMedian = state.cachedMedian;
+    window.cachedSigma = state.cachedSigma;
+    window.decay = state.decay;
+    window.invDecay = state.invDecay;
+    return window;
+  }
 }
 
 export interface Baseline { regime: Regime; median: number; sigma: number; samples: number; since: number | null; fallback: boolean }
@@ -456,8 +549,8 @@ export const LIVE_BASELINE_GAP_MS = 55_000;
  */
 export class BaselineTracker {
   private readonly windows = new Map<Regime, RollingWindow>();
-  private readonly all: RollingWindow;
-  private readonly l2All: RollingWindow;
+  private all: RollingWindow;
+  private l2All: RollingWindow;
   readonly kind: AssetKind;
   private readonly minSamples: number;
   private readonly minGapMs: number;
@@ -503,6 +596,41 @@ export class BaselineTracker {
       since: this.l2All.oldest,
       fallback: false,
     };
+  }
+  snapshot(windowMs: number): SerializedBaselineTracker {
+    const windows: Array<[Regime, SerializedRollingWindow]> = [];
+    for (const [regime, win] of this.windows) {
+      windows.push([regime, win.snapshot()]);
+    }
+    return {
+      kind: this.kind,
+      windowMs,
+      minSamples: this.minSamples,
+      minGapMs: this.minGapMs,
+      last: this.last,
+      all: this.all.snapshot(),
+      l2All: this.l2All.snapshot(),
+      windows,
+    };
+  }
+  static fromSnapshot(state: SerializedBaselineTracker): BaselineTracker {
+    const tracker = new BaselineTracker(
+      state.kind,
+      state.windowMs,
+      state.minSamples,
+      state.minGapMs,
+      state.all.halfLifeSamples,
+    );
+    tracker.last = state.last;
+    tracker.all = RollingWindow.fromSnapshot(state.all);
+    tracker.l2All = RollingWindow.fromSnapshot(state.l2All);
+    for (const [regime, winState] of state.windows) {
+      if (!tracker.windows.has(regime)) {
+        throw new Error(`BaselineTracker 目标结构不兼容：缺少时段 ${regime}`);
+      }
+      tracker.windows.set(regime, RollingWindow.fromSnapshot(winState));
+    }
+    return tracker;
   }
 }
 

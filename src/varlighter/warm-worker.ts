@@ -3,7 +3,14 @@
 import { DatabaseSync } from 'node:sqlite';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { midBasis, type AssetKind, type BaselinePoint, type Regime, type SizeBucket } from './model.ts';
-import { BaselineTracker, targetRegimeStats, type RegimeStats } from './stats.ts';
+import {
+  BaselineTracker,
+  targetRegimeStats,
+  type RegimeStats,
+  type SerializedBaselineTracker,
+  type SerializedRollingWindow,
+  type SerializedSortedBlock,
+} from './stats.ts';
 import {
   prepareBaselineScan,
   prepareLatestSampleTime,
@@ -11,43 +18,7 @@ import {
   prepareSampleRange,
 } from './store.ts';
 
-export interface SerializedSortedBlock {
-  vals: number[];
-  seqs: number[];
-  rws: number[];
-  relWeightSum: number;
-  removals: number;
-}
-
-export interface SerializedRollingWindow {
-  times: number[];
-  values: number[];
-  seqs: number[];
-  head: number;
-  nextSeq: number;
-  blocks: SerializedSortedBlock[];
-  count: number;
-  baseSeq: number;
-  curRelWeight: number;
-  pushes: number;
-  cachedMedian: number | null;
-  cachedSigma: number | null;
-  windowMs: number;
-  halfLifeSamples: number;
-  decay: number;
-  invDecay: number;
-}
-
-export interface SerializedBaselineTracker {
-  kind: AssetKind;
-  windowMs: number;
-  minSamples: number;
-  minGapMs: number;
-  last: number;
-  all: SerializedRollingWindow;
-  l2All: SerializedRollingWindow;
-  windows: Array<[Regime, SerializedRollingWindow]>;
-}
+export type { SerializedBaselineTracker, SerializedRollingWindow, SerializedSortedBlock };
 
 export interface WarmTrackerRequest {
   pairKey: string;
@@ -110,128 +81,19 @@ type WarmReply =
   | { id: number; ok: true; op: 'arb'; result: WarmArbSnapshotResult }
   | { id: number; ok: false; op?: 'tracker' | 'arb'; message: string };
 
-type RollingWindowShape = SerializedRollingWindow;
-interface BaselineTrackerShape {
-  windows: Map<Regime, RollingWindowShape>;
-  all: RollingWindowShape;
-  l2All: RollingWindowShape;
-  kind: AssetKind;
-  minSamples: number;
-  minGapMs: number;
-  last: number;
-}
-
 const L2_BASELINE_WINDOW_MS = 72 * 3_600_000;
 const WARM_WORKER_IDLE_MS = 5 * 60_000;
 export const WARM_TIMEOUT_MS = 30_000;
-
-const WINDOW_REQUIRED_KEYS: ReadonlyArray<keyof SerializedRollingWindow> = [
-  'times', 'values', 'seqs', 'head', 'nextSeq', 'blocks', 'count', 'baseSeq',
-  'curRelWeight', 'pushes', 'cachedMedian', 'cachedSigma', 'windowMs',
-  'halfLifeSamples', 'decay', 'invDecay',
-];
-
-function snapshotRollingWindow(raw: RollingWindowShape): SerializedRollingWindow {
-  for (const key of WINDOW_REQUIRED_KEYS) {
-    if (!(key in raw)) throw new Error(`BaselineTracker 内部结构不兼容：缺少 ${key}`);
-  }
-  const head = raw.head;
-  return {
-    times: head > 0 ? raw.times.slice(head) : [...raw.times],
-    values: head > 0 ? raw.values.slice(head) : [...raw.values],
-    seqs: head > 0 ? raw.seqs.slice(head) : [...raw.seqs],
-    head: 0,
-    nextSeq: raw.nextSeq,
-    blocks: raw.blocks.map(block => ({
-      vals: [...block.vals],
-      seqs: [...block.seqs],
-      rws: [...block.rws],
-      relWeightSum: block.relWeightSum,
-      removals: block.removals,
-    })),
-    count: raw.count,
-    baseSeq: raw.baseSeq,
-    curRelWeight: raw.curRelWeight,
-    pushes: raw.pushes,
-    cachedMedian: raw.cachedMedian,
-    cachedSigma: raw.cachedSigma,
-    windowMs: raw.windowMs,
-    halfLifeSamples: raw.halfLifeSamples,
-    decay: raw.decay,
-    invDecay: raw.invDecay,
-  };
-}
-
-function restoreRollingWindow(target: RollingWindowShape, state: SerializedRollingWindow): void {
-  for (const key of WINDOW_REQUIRED_KEYS) {
-    if (!(key in target)) throw new Error(`BaselineTracker 目标结构不兼容：缺少 ${key}`);
-  }
-  target.times = state.head > 0 ? state.times.slice(state.head) : [...state.times];
-  target.values = state.head > 0 ? state.values.slice(state.head) : [...state.values];
-  target.seqs = state.head > 0 ? state.seqs.slice(state.head) : [...state.seqs];
-  target.head = 0;
-  target.nextSeq = state.nextSeq;
-  target.blocks = state.blocks.map(block => ({
-    vals: [...block.vals],
-    seqs: [...block.seqs],
-    rws: [...block.rws],
-    relWeightSum: block.relWeightSum,
-    removals: block.removals,
-  }));
-  target.count = state.count;
-  target.baseSeq = state.baseSeq;
-  target.curRelWeight = state.curRelWeight;
-  target.pushes = state.pushes;
-  target.cachedMedian = state.cachedMedian;
-  target.cachedSigma = state.cachedSigma;
-  target.windowMs = state.windowMs;
-  target.halfLifeSamples = state.halfLifeSamples;
-  target.decay = state.decay;
-  target.invDecay = state.invDecay;
-}
 
 export function snapshotBaselineTracker(
   tracker: BaselineTracker,
   windowMs: number,
 ): SerializedBaselineTracker {
-  const shape = tracker as unknown as BaselineTrackerShape;
-  if (!(shape.windows instanceof Map) || !shape.all || !shape.l2All) {
-    throw new Error('BaselineTracker 内部结构不兼容：缺少窗口容器');
-  }
-  const windows: Array<[Regime, SerializedRollingWindow]> = [];
-  for (const [regime, win] of shape.windows) {
-    windows.push([regime, snapshotRollingWindow(win)]);
-  }
-  return {
-    kind: shape.kind,
-    windowMs,
-    minSamples: shape.minSamples,
-    minGapMs: shape.minGapMs,
-    last: shape.last,
-    all: snapshotRollingWindow(shape.all),
-    l2All: snapshotRollingWindow(shape.l2All),
-    windows,
-  };
+  return tracker.snapshot(windowMs);
 }
 
 export function restoreBaselineTracker(state: SerializedBaselineTracker): BaselineTracker {
-  const tracker = new BaselineTracker(
-    state.kind,
-    state.windowMs,
-    state.minSamples,
-    state.minGapMs,
-    state.all.halfLifeSamples,
-  );
-  const shape = tracker as unknown as BaselineTrackerShape;
-  shape.last = state.last;
-  restoreRollingWindow(shape.all, state.all);
-  restoreRollingWindow(shape.l2All, state.l2All);
-  for (const [regime, winState] of state.windows) {
-    const target = shape.windows.get(regime);
-    if (!target) throw new Error(`BaselineTracker 目标结构不兼容：缺少时段 ${regime}`);
-    restoreRollingWindow(target, winState);
-  }
-  return tracker;
+  return BaselineTracker.fromSnapshot(state);
 }
 
 function withReadOnlyDb<T>(file: string, read: (db: DatabaseSync) => T): T {

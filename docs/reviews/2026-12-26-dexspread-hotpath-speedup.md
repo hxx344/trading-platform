@@ -1,10 +1,10 @@
 # DEX 价差下单热路径提速改造审查
 
-2026-12-26，R3。变基前审查范围 `7a2dfed8..ff771d87`（`R1_SHA=9e2fc470` → `FIX1_SHA=8c4388ef` → `FIX2_SHA=ff771d87`）。三轮独立只读 R3 审查已达成 **`PASS`（P0=0，P1=0，P2=0）**。目标在变基 `origin/main`（`v0.390.2` / `bb720039`）后发布 **`v0.390.3`**。上线后回滚版本：**`v0.390.2`**（原设计基线 **`v0.390.1`** / `7a2dfed8`），无数据库结构迁移与配置格式变更。
+2026-12-26，R3。变基前审查范围 `7a2dfed8..ff771d87`（`R1_SHA=9e2fc470` → `FIX1_SHA=8c4388ef` → `FIX2_SHA=ff771d87`；变基至 `bb720039` 后对应 `dd55eb9a` → `e91e3d3a` → `49a40cb7` → `e1f30fda` → `77e2a517`）。三轮独立只读 R3 审查已达成 **`PASS`（P0=0，P1=0，P2=0）**。`v0.390.3`（`77e2a517`）主线 CI 仅因 `warm-worker.ts` 2 处 `as unknown as` 触发 `pnpm lint:ts` 而未完成正式发布，`v0.390.4`（`d956ae86`）被并行 `funding-arb` 会话占用且基于 `77e2a517` 继承同一阻断；补修已在 `src/varlighter/stats.ts` 原生下沉 `snapshot()` / `static fromSnapshot()` 消除全部强转，经终轮审查 **`PASS`** 后并按 P2 消除 `.push(...arr)` 展开栈风险（本地全绿），目标发布版本更新为 **`v0.390.5`**。上线后回滚版本仍为 **`v0.390.2`**（`bb720039`；原设计基线 **`v0.390.1`** / `7a2dfed8`），无数据库结构迁移与配置格式变更。
 
 ## 涉及路径与风险
 
-- 源码（仅限 `src/varlighter/*`，10 个文件）：新增 `warm-worker.ts`；修改 `agent-proof.ts`、`engine.ts`、`entropy-exec.ts`、`lighter-private.ts`、`live-send.ts`、`live.ts`、`livekeys.ts`、`orders.ts`、`store.ts`。
+- 源码（仅限 `src/varlighter/*`，11 个文件）：新增 `warm-worker.ts`；修改 `agent-proof.ts`、`engine.ts`、`entropy-exec.ts`、`lighter-private.ts`、`live-send.ts`、`live.ts`、`livekeys.ts`、`orders.ts`、`stats.ts`、`store.ts`。
 - 测试（6 个文件）：新增 `test/dex-hotpath-speedup.test.ts`；登记 `test/architecture.test.ts` 静态 Worker 白名单；同步更新 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-ticks.test.ts`、`test/varlighter.test.ts`。
 - 文档：[docs/dexspread.md](../dexspread.md) §96 与本文件。
 - 风险红线（均已核对未破坏）：`L039`、`L049`、`L054`、`L084`、`L089`、`L091`、`L095`、`L100`、`L206`、`L207`、`L209`、`L211`、`L212`。未放宽风控阈值，未改变未开实盘 300 市场 `market_stats` 订阅分层、`saveLiveIntent` 的 `synchronous=FULL` 语义、前端页面、回测、`MakerEngine`、`entropy_scalp` 及 `recording` 行为。
@@ -60,9 +60,10 @@
   - `R1_SHA`（`9e2fc470`）：`pnpm check` 通过（`tsc` 0 错误、`architecture.test.ts` 5/5）；`pnpm build:web` 通过（`2453 modules`，`1.13s`）；46 个受影响测试文件 **855 通过 / 7 跳过 / 0 失败**（`dex-hotpath-speedup.test.ts` 修复 TS 后复跑 8/8 通过）。
   - `FIX1_SHA`（`8c4388ef`）：`pnpm check` 通过；复用 `R1` `pnpm build:web`（`web/` 未改）；12 个 R3 关联测试文件 **406/406 通过**（0 失败 / 0 跳过）。
   - `FIX2_SHA`（`ff771d87`）：`pnpm check` 通过（exit 0，`architecture.test.ts` 5/5）；复用 `R1` `pnpm build:web`（`web/` 未改）；`test/dex-orders.test.ts` 与 `test/dex-low-latency-ws.test.ts` **51/51 通过**；`test/dex-hotpath-speedup.test.ts` 与 `test/dex-live.test.ts` **127/127 通过**（`31.79s`）。
-- **未运行**：
-  - Linux 全量 `pnpm test` CI（发布前以主线 CI 结果为准）。
-  - 真实交易所接口、实盘服务入口、探针与服务器部署（本次全程使用离线替身与隔离数据验收）。
+- **未运行 / CI 阻断与补修验证**：
+  - `v0.390.3`（`77e2a517`）主线 CI（`51955205289`）中 `platform-plan`、`watch (fresh/upgrade)`、`install (1+3+4/2+7+9/5/6/8)`、`test (1/3/4/5)`、`web-browser (1–5)` 及 Release（`51955205083`）的 `build` 全绿；仅 `check`（`TypeScript 静态质量门禁`）与 `test (2)`（`test/lint-ts.test.ts:276`）因同一根因 `src/varlighter/warm-worker.ts:197,225` 的 2 处 `as unknown as`（基线上限 `0`）失败，Release 随 `wait-ci.ts` 退出未完成正式发布。
+  - `v0.390.5` 补修与终轮审查 **`PASS`**（`#72` / `#75`）：将 `SerializedSortedBlock` / `SerializedRollingWindow` / `SerializedBaselineTracker` 与 `snapshot()` / `static fromSnapshot()` 原生下沉至 `src/varlighter/stats.ts`（`stats.ts:22-56,484-535,597-631`），`warm-worker.ts` 移除内部强转与重复映射，净删 `138` 行（`+11/-149`；终轮前 `stats.ts` `+129/-4`、两文件净 `-13`；补循环追加后 `stats.ts` `+132/-4`、两文件合计 `+143/-153` 净 `-10`），零 `as unknown as` / `as any` / `@ts-ignore`、未放宽基线。终轮只读复审 `#72` 结论 **`PASS`**（P0=0 / P1=0 / P2=1 / P3=3），其 P2（`stats.ts:514-527` 4 处 `.push(...arr)` 展开栈风险）已按 `#75` 改为循环追加；实测 `150_000` 元素 `RollingWindow.snapshot()/fromSnapshot()` 冒烟通过（`STACK_150K_OK 150000 0 35.5824`），本地 `pnpm lint:ts`（生产 1367 / 测试 629，0 违规，`as unknown as 15/15`，遗留 `any 1/1`）、`pnpm check`（5/5）与 `node --test test/lint-ts.test.ts test/dex-hotpath-speedup.test.ts`（**20/20 通过**；前版 4 文件联合回归 **45/45 通过**）。
+  - 未运行：真实交易所接口、实盘服务入口、探针与服务器部署（本次全程使用离线替身与隔离数据验收）；`v0.390.5` 主线全量 CI 与正式签名 Release 待推送后验收。
 
 ## 登记 P3 与测试限制
 
@@ -72,5 +73,5 @@
 
 ## 回滚说明
 
-- 远端主线已推进至 `v0.390.2`（`bb720039`，`cap-yt`）。本批变基发布 `v0.390.3` 后，**上线后回滚版本为 `v0.390.2`**（原设计基线为 `v0.390.1` / `7a2dfed8`）。
+- 远端主线已推进至 `v0.390.2`（`bb720039`，`cap-yt`）、未过 CI 的 `v0.390.3`（`77e2a517`）及并行 `funding-arb` 占用且基于 `77e2a517` 的 `v0.390.4`（`d956ae86`）。遵循 `docs/release.md` 不强推、不移动或删除已推送标签 `v0.390.3` / `v0.390.4`。本批以新版本 **`v0.390.5`** 原子推送发布，**上线后回滚版本仍为 `v0.390.2`**（`bb720039`；原设计基线为 `v0.390.1` / `7a2dfed8`），`v0.390.3` 与 `v0.390.4` 不可作为回滚基准。
 - 本次改动不涉及 SQLite 表结构迁移或配置格式变更，若异常可直接回退至 `v0.390.2`。

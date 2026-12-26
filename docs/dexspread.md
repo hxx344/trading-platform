@@ -3741,7 +3741,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 ## 96. 下单热路径提速改造（onTop → socket.send，R3）
 
-状态：已实施验收，待变基 `origin/main`（`v0.390.2` / `bb720039`）发布 **`v0.390.3`**｜风险等级：R3｜上线后回滚版本：**`v0.390.2`**（原设计基线 `v0.390.1` / `7a2dfed8`）
+状态：已实施验收，待发布 **`v0.390.5`**（`v0.390.3` / `77e2a517` 因 `warm-worker.ts` 2 处 `as unknown as` 未过 `pnpm lint:ts`；`v0.390.4` / `d956ae86` 被并行 `funding-arb` 会话占用且基于 `77e2a517` 继承同一阻断；现已在 `stats.ts` 消除强转与展开栈风险并本地全绿）｜风险等级：R3｜上线后回滚版本：**`v0.390.2`**（`bb720039`；原设计基线 `v0.390.1` / `7a2dfed8`）
 
 针对 `onTop → socket.send` 下单触发链路中的四类主线程与重复开销（后台 72h 预热阻塞主事件循环、发单前重复读库与非关键写库阻断、单轮开仓重复 `lstatSync` / SHA256、`agent-proof` 微任务切出及同 tick 重复校验），实际落地做法、确认边界、量化指标与审查结论如下：
 
@@ -3757,8 +3757,8 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 
 ### 96.2 影响面、实际改动文件与确认边界
 
-- **实际改动文件**（`7a2dfed8..ff771d87`，变基前）：
-  - `src/varlighter/*`（10 个文件）：新增 `warm-worker.ts`（未拆 `warm-calc.ts`）；修改 `agent-proof.ts`、`engine.ts`、`entropy-exec.ts`、`lighter-private.ts`、`live-send.ts`、`live.ts`、`livekeys.ts`、`orders.ts`、`store.ts`。
+- **实际改动文件**（含变基至 `bb720039` 后的 `stats.ts` 收敛修复）：
+  - `src/varlighter/*`（11 个文件）：新增 `warm-worker.ts`（未拆 `warm-calc.ts`）；修改 `agent-proof.ts`、`engine.ts`、`entropy-exec.ts`、`lighter-private.ts`、`live-send.ts`、`live.ts`、`livekeys.ts`、`orders.ts`、`stats.ts`、`store.ts`。
   - 测试（6 个文件）：新增 `test/dex-hotpath-speedup.test.ts`；登记 `test/architecture.test.ts` 静态 Worker 入口白名单；同步更新 `test/dex-arb-adaptive.test.ts`、`test/dex-spread-hotpath.test.ts`、`test/dex-ticks.test.ts`、`test/varlighter.test.ts`。`scripts/test.ts` `UNIT_PATTERNS` 自动发现 `test/*.test.ts`；`deploy/component-digests.mjs` 仅 `dex` 指纹变更（`112 -> 113`），`control` / `executor` / `market` / `mev-worker` 全不变。
   - 文档与审查：`docs/dexspread.md`、`docs/reviews/2026-12-26-dexspread-hotpath-speedup.md`。
 - **四大改造点与零破坏红线**：
@@ -3778,8 +3778,9 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **量化实测指标**（`test/dex-hotpath-speedup.test.ts` 离线替身基线）：
   - `onTop -> place` 热路径：`liveNetSince=0`、`lstatAtPlace=1`、`sha256AtPlace=0`、`writesBeforePlace=1`（`saveLiveIntent`），`syncMs=16.80ms`（前两轮 `14.17ms–20.67ms`）。
   - 外围 `onDepth` 链存在 `lstatAfterOnDepth=9` / `sha256AfterOnDepth=2`，本次未扩范围，留待后续评估。
-- **三轮独立 R3 审查结果（变基前锚点）**：
-  - `R1_SHA=9e2fc470`（`CHANGES_REQUIRED`，P0=0 / P1=1 / P2=6 / P3=5）→ `FIX1_SHA=8c4388ef`（`PASS_WITH_P2`，P0=0 / P1=0 / P2=2 / P3=4）→ `FIX2_SHA=ff771d87`（**`PASS`**，P0=0 / P1=0 / P2=0 / P3=3，其中原文档同步 P3 已随本节更新闭合）。
+- **三轮独立 R3 审查与 `v0.390.3` CI 补修**：
+  - 变基前审查锚点：`R1_SHA=9e2fc470`（`CHANGES_REQUIRED`，P0=0 / P1=1 / P2=6 / P3=5）→ `FIX1_SHA=8c4388ef`（`PASS_WITH_P2`，P0=0 / P1=0 / P2=2 / P3=4）→ `FIX2_SHA=ff771d87`（**`PASS`**，P0=0 / P1=0 / P2=0 / P3=3，其中原文档同步 P3 已随本节更新闭合）。变基至 `bb720039` 后对应 `dd55eb9a` → `e91e3d3a` → `49a40cb7` → `e1f30fda` → `77e2a517`（`v0.390.3`）。
+  - `v0.390.3`（`77e2a517`）主线 CI 仅因 `warm-worker.ts`（L197/L225）2 处 `as unknown as` 触发 `pnpm lint:ts`（`check` 与 `test (2)` `test/lint-ts.test.ts:276`）而未完成正式发布，其余 Linux `platform-plan` / `install` / `test 1/3/4/5` / `web-browser 1-5` / `watch` 与 Release `build` 全绿；随后并行 `funding-arb` 会话占用 `v0.390.4`（`d956ae86`，基于 `77e2a517` 继承同一 `lint:ts` 阻断）。按发布规范不强推或移动 `v0.390.3` / `v0.390.4` 标签；后续补修将 `snapshot()` / `static fromSnapshot()` 原生下沉 `src/varlighter/stats.ts`（`RollingWindow` / `BaselineTracker`，`stats.ts:484-535`、`597-631`），消除全部强转并使 `warm-worker.ts` `+11/-149`（净删 `138` 行；两文件合计 `+143/-153`，净 `-10` 行；终审前净 `-13` 行），经终轮只读复审 **`PASS`** 并按 P2 将 `stats.ts:514-527` 的 4 处 `.push(...arr)` 改为循环追加（`150_000` 元素冒烟通过），本地 `pnpm lint:ts`、`pnpm check` 及 `20/20`（前版 `45/45`）关联测试全绿，目标发布版本更新为 **`v0.390.5`**。
   - 独立审查记录：[docs/reviews/2026-12-26-dexspread-hotpath-speedup.md](reviews/2026-12-26-dexspread-hotpath-speedup.md)。
 - **登记的非阻塞 P3 与测试边界**：
   1. `src/varlighter/live.ts:1773-1777`：`sendBatch` 以 `stateEpoch` 覆盖 `batchFast.epoch`（当前 3 处 `applyTargetLock` 无外部副作用，安全；未来若 `beforeCommit` 引入外部回调须改由 `applyTargetLock` 显式推进代次）。
@@ -3795,7 +3796,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 5. **`verifyEntropy` 未命中或 `busy` 排队**：`usable(key)` 未命中（含 `deniedSeq` 拒绝 `L209`）、过期或 `busy` 排队时自动回退原有 `async` 路径，并在等待结束后恢复 `firstLegProblem` / `beforeSend` 的完整二次实时复核（`L091`/`L100`）；真实异步执行器因前置 `await` 同样自动回退完整复核。
 6. **`saveLiveIntent` 落盘失败**：发前 `synchronous=FULL` 写入失败立即抛 `NotSentError` 并回滚 `unsavedDrafts`，**绝不调用 `socket.send`**，且不得标记为 `unknown`（`L054`/`L095`/`L212`）。
 
-- **回滚版本**：上线后回滚版本 **`v0.390.2`**（原设计基线 **`v0.390.1`** / `7a2dfed8`）。本次不涉及数据库结构迁移或配置格式变更，发现异常可直接切回 **`v0.390.2`**。
+- **回滚版本**：上线后回滚版本仍为 **`v0.390.2`**（`bb720039`；原设计基线 **`v0.390.1`** / `7a2dfed8`）。`v0.390.3`（未过 CI）与 `v0.390.4`（并行 `funding-arb` 占用且继承 `77e2a517` `lint:ts` 阻断）不作为回滚基准；本次不涉及数据库结构迁移或配置格式变更，发现异常可直接切回 **`v0.390.2`**。
 
 ### 96.5 范围外事项
 

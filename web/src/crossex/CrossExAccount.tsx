@@ -317,8 +317,9 @@ function RiskThermometer({
 
 export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: State; onExpired: () => void }) {
   const { account } = state;
-  const [expanded, setExpanded] = useState(false);
-  const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(null);
+  const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(() =>
+    state.portfolio ? vm.rebalanceDrafts.get(vm.activeKey) ?? null : null);
+  const [expanded, setExpanded] = useState(!!rebalanceDraft?.dirty);
   const prevFlatQuietRef = useRef<boolean | null>(null);
   const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
   const thermo = useMemo(() => account ? positionRiskThermometer(account) : null, [account]);
@@ -467,6 +468,7 @@ export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: Stat
       <CrossExAdlPools held={state.adl?.symbols ?? []} pair={[pair.legA.symbol, pair.legB.symbol]} onExpired={onExpired} />
     </LazyBoundary>
     <div className="panel-body">
+      {state.portfolio && !vm.marketOnly && <small className="muted">本组实仓已扣除其他组合归属的数量，可用保证金已扣除其他组预留。净值和保证金率按全户计算。</small>}
       {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
       {account ? <>
         <div className="cx-metrics cx-positions-metrics">
@@ -607,7 +609,13 @@ export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: Stat
               state={state}
               pair={pair}
               persistedDraft={rebalanceDraft}
-              onPersistedDraftChange={setRebalanceDraft}
+              onPersistedDraftChange={next => {
+                if (state.portfolio) {
+                  if (next) vm.rebalanceDrafts.set(vm.activeKey, next);
+                  else vm.rebalanceDrafts.delete(vm.activeKey);
+                }
+                setRebalanceDraft(next);
+              }}
             />
           </Suspense>
         </LazyBoundary>

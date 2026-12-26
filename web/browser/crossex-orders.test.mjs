@@ -139,6 +139,7 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
   for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isEnabled());
   const pausedOkxGate = Promise.withResolvers();
+  const portfolio = await page.locator('.cx-portfolio').isVisible();
   await page.route('**/api/crossex/state?short=OKX*', async route => {
     const reply = await route.fetch();
     await pausedOkxGate.promise;
@@ -147,10 +148,14 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   try {
     await click('OKX');
     await page.locator('.cx-header').getByText('切换中…').waitFor();
-    for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
+    if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
+    else for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
   } finally { pausedOkxGate.resolve(); }
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
-  await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
+  if (portfolio) {
+    assert.equal(await page.locator('.cx-progress').count(), 0);
+    await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('开仓 · 已暂停').waitFor();
+  } else await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
   await click('Binance');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   flags.accountOffline = true;
@@ -242,7 +247,8 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   try {
     await click('OKX');
     await page.locator('.cx-header').getByText('切换中…').waitFor();
-    for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isDisabled());
+    if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
+    else for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isDisabled());
   } finally { reviewOkxGate.resolve(); }
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   await click('Binance');

@@ -10,7 +10,7 @@ import { isValidCrossExSymbol, isVenue, PAIR_PRESETS, parsePairConfig } from './
 import type { CrossExService, Operation } from './service.ts';
 import type { HistoryVenueFilter, HistoryView, PairConfig } from './types.ts';
 
-const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance', 'rebalance', 'rebalance-config'];
+const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance', 'rebalance', 'rebalance-config', 'portfolio'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
 
 function parsePairParam(raw: string | null): PairConfig | undefined {

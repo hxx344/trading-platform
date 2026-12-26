@@ -27,6 +27,7 @@ const BALANCE_REDUCE = /^koru-br-/;
 const BALANCE_HEDGE = /^koru-bh-/;
 
 export interface Runtime {
+  priceRisk?(pricing: import('./pricing.ts').Pricing, market: import('./market.ts').Market, account: import('./types.ts').Account): void;
   checkDividend?: (plan: Job['plan'], market: import('./market.ts').Market, account: Account) => void;
   link?: MakerLink;
   prepareMaker?: () => Promise<void>;
@@ -1151,6 +1152,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       throw error;
     }
     const price = pricePlan(snapshot, plan, now(), account, job.done, base);
+    if (!closing) runtime.priceRisk?.(price, snapshot, account);
     if (price.waitForSpread) {
       book.update(s => transition(s, 'running', '等待最低价差，下次按间隔复查', now()));
       return {};

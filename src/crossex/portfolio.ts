@@ -1,0 +1,514 @@
+import { ContractError, exactSecretKeys } from '../contracts.ts';
+import type { RunContext } from '../executor-module.ts';
+import { validTradeRequestId } from '../trade-request.ts';
+import { disarmAdl } from './adl-outcome.ts';
+import { transition } from './execution.ts';
+import { active, D, isFlat, parsePlan } from './guards.ts';
+import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
+import { createMarket, type Market } from './market.ts';
+import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
+  legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
+import { registerPortfolioAdl } from './portfolio-adl.ts';
+import { portfolioClient } from './portfolio-account.ts';
+import { portfolioErrors as error } from './portfolio-policy.ts';
+import { currentPair, legs, occupied, portfolioRisk, unsettled } from './portfolio-risk.ts';
+import type { Pricing } from './pricing.ts';
+import type { CrossExL205Snapshot, CrossExLocalSnapshot, Engine, Operation, ServiceOptions } from './service.ts';
+import type { Account, CrossExClient, PairConfig, PortfolioLimits, Receipt, ShortVenue } from './types.ts';
+
+export interface EngineHooks {
+  store: LedgerStore;
+  id: string;
+  pair?: PairConfig;
+  register(book: Book): void;
+  tracked(): string[];
+  wrap(client: CrossExClient, book: Book): CrossExClient;
+  priceRisk(pricing: Pricing, market: Market, account: Account): void;
+  reserve(pair: PairConfig, amount: number | null, reserve: boolean, acquire: () => (() => void) | void): (() => void) | void;
+  validate(op: Operation, body: Record<string, unknown>): void;
+  enter(state: Ledger): boolean;
+  waiting(): boolean;
+  leave(): void;
+}
+type Factory = (opts: ServiceOptions, hooks: EngineHooks) => Engine;
+const PRIMARY = 'primary';
+const MAX_PAIRS = 32;
+function parseLimits(raw: unknown): PortfolioLimits {
+  const p = exactSecretKeys(raw, ['concurrency', 'maxPairUsd', 'maxTotalUsd']);
+  if (typeof p.concurrency !== 'number' || !Number.isInteger(p.concurrency) || p.concurrency < 1 || p.concurrency > 8) throw conflict(error.limit);
+  function amount(value: unknown) {
+    if (typeof value !== 'string' || !/^\d{1,13}(?:\.\d{1,2})?$/.test(value) || new D(value).gt('1000000000000')) throw conflict(error.limit);
+    return new D(value).toFixed();
+  }
+  return { concurrency: p.concurrency, maxPairUsd: amount(p.maxPairUsd), maxTotalUsd: amount(p.maxTotalUsd) };
+}
+function parsePair(raw: unknown) {
+  try { return parsePairConfig(raw); } catch { throw conflict(error.changed); }
+}
+function record(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+}
+function canonical(raw: unknown) {
+  return JSON.stringify(raw, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+}
+function stoppingChange(s: Ledger, halt: boolean, at: number) {
+  const job = s.job;
+  if (halt) {
+    if (s.rebalance?.config.enabled) s.rebalance.config.enabled = false;
+    disarmAdl(s, '急停已生效，请人工核查 ADL');
+  }
+  if (!job || (!halt && job.plan.action !== 'open')) return;
+  delete job.autoResume;
+  if (job.status !== 'running' && !(halt && job.status === 'paused')) return;
+  if (halt) job.stopRequested = true;
+  transition(s, halt ? (job.pendingHedge ? 'review' : 'stopped') : 'paused',
+    halt ? '已停止，在途批次仍须核对' : '已暂停，在途批次仍须核对', at);
+}
+
+/** 一个绑定、写者和订单命名空间。每个任务有独立的等待器、授权和证据。 */
+export function createPortfolio(options: ServiceOptions, make: Factory) {
+  const store = ledgerStore(), now = options.now ?? Date.now;
+  const risk = portfolioRisk(store, now);
+  const market = options.market ?? createMarket();
+  const engines = new Map<string, Engine>();
+  const runs = new Map<Engine, Promise<void>>();
+  const inflight = new Map<string, { op: Operation; subject: string; engine: Engine; hash: string }>();
+  const viewed = new Map<string, PairConfig>();
+  let primary: Engine;
+  let primarySelection: PairConfig | undefined;
+  let context: RunContext | undefined;
+  let stopping = false;
+  let accountWrite: Operation | undefined;
+  let generation = 0;
+  const all = () => [...engines.values()];
+  const root = () => primary.book.state;
+  const idOf = (e: Engine) => e === primary ? PRIMARY : digest(pairKey(e.book.state.activePair!));
+  const selected = (e: Engine) => currentPair(e.book.state) ?? (e === primary ? primarySelection : undefined);
+  const engineForKey = (key: unknown) => typeof key === 'string'
+    ? all().find(e => selected(e) && pairKey(selected(e)!) === key) : undefined;
+  const engineForJob = (jobId: unknown) => typeof jobId === 'string' ? all().find(e => e.book.state.job?.id === jobId) : undefined;
+  const engineForPreview = (preview: unknown) => typeof preview === 'string' ? all().find(e => e.previewFor(preview)) : undefined;
+  const scopes = () => Object.fromEntries([...store.rows].map(([id, row]) => [id, row.state]));
+  function launch(engine: Engine) {
+    if (!context || runs.has(engine)) return;
+    const run = engine.run(context);
+    runs.set(engine, run);
+    void run.catch(() => beginStop());
+  }
+  function build(id: string, pair?: PairConfig) {
+    let waiting = false;
+    let engine: Engine;
+    const hooks: EngineHooks = {
+      id, store, pair,
+      register(book) {
+        registerPortfolioAdl(book, {
+          id, root: store,
+          read: () => ({ groups: scopes(), journal: store.rows.get(PRIMARY)?.state.portfolioAdl }),
+          update: change => primary.book.updateAll(groups => change(groups, groups[PRIMARY]!.portfolioAdl ??= { events: [] })),
+        });
+      },
+      tracked() {
+        const syms = new Set<string>();
+        for (const [, {state}] of risk.peers(id)) {
+          for (const sym of activeOwnedSymbols(state)) syms.add(sym);
+          const p = currentPair(state);
+          if (p && active(state)) for (const leg of legs(p)) syms.add(leg.symbol);
+        }
+        return [...syms];
+      },
+      wrap(raw, book) {
+        const binding = book.state.bindingVersion;
+        const client = portfolioClient(raw, {
+          self: () => book.state,
+          peers: () => risk.peers(id).map(([,row]) => row.state),
+          observe(a) { if (root().bindingVersion === binding) risk.observe(id, a); },
+          availableDebit: () => risk.availableDebit(id),
+        });
+        const place = client.place.bind(client);
+        client.place = async (intent, ...args) => {
+          if (binding !== root().bindingVersion || !primary.lockReady(root().binding!.uid)) throw conflict(error.changed);
+          risk.guardOrder(id, book.state, intent);
+          return place(intent, ...args);
+        };
+        return client;
+      },
+      priceRisk: (p, m, a) => risk.priceRisk(id, p, m, a),
+      reserve: (p, n, take, acquire) => risk.reserve(id, p, n, take, acquire),
+      enter(s) {
+        waiting = !!accountWrite || !risk.enter(id, s);
+        return !waiting;
+      },
+      waiting: () => waiting,
+      leave: () => risk.leave(id),
+      validate(op, body) {
+        if (body.portfolioKey !== undefined && engineForKey(body.portfolioKey) !== engine) throw conflict(error.changed);
+        if (op === 'start') {
+          const v = typeof body.previewId === 'string' && engine.previewFor(body.previewId);
+          if (v && 'plan' in v) {
+            const pair = resolvePair(v.plan);
+            const owner = engineForKey(pairKey(pair));
+            if ((owner && owner !== engine) || (id !== PRIMARY && owner !== engine)) throw conflict(error.changed);
+            risk.canShare(id, pair, !!v.plan.dividendMandate);
+          }
+        }
+        if (op === 'rebalance-config' && body.activePair !== undefined) {
+          const target = parsePair(body.activePair);
+          const owner = engineForKey(pairKey(target));
+          if ((owner && owner !== engine) || (id !== PRIMARY && owner !== engine)) throw conflict(error.changed);
+        }
+        if (op === 'leverage') {
+          const symbol = typeof body.symbol === 'string' ? body.symbol :
+            isLegacyVenue(body.venue) ? legacyKoruSymbol(body.venue) : '';
+          if (risk.peers(id).some(([,r]) => activeOwnedSymbols(r.state).includes(symbol) || active(r.state))) throw conflict(error.shared);
+        }
+        if (op === 'setup') {
+          for (const e of all()) {
+            if (e === primary) continue;
+            const s = e.book.state;
+            if (e.currentCommand() || e.readonlyState().working || s.job?.status === 'running' ||
+                (body.credentials === null && occupied(s))) throw conflict(error.occupied);
+          }
+        }
+      },
+    };
+    engine = make({ ...options, market, now, ...(id === PRIMARY ? {} : {
+      notifyOnce: options.notifyOnce ? (key: string, message: string) => options.notifyOnce!(
+        'cx-' + id.slice(0, 16) + '-' + key, pair!.legA.symbol + ' / ' + pair!.legB.symbol + ' · ' + message) : undefined,
+      holdLocks: async targets => {
+        await primary.ready;
+        if (engines.has(id) && !primary.lockReady(targets[0]!.accountId)) await primary.acquireRecoveryLock(stopping);
+        if (targets.length !== 1 || !primary.lockReady(targets[0]!.accountId)) throw conflict(error.changed);
+        return { release() {} };
+      },
+    }) }, hooks);
+    engines.set(id, engine);
+    return engine;
+  }
+  primary = build(PRIMARY);
+  try {
+    for (const [id, row] of store.rows) {
+      if (id === PRIMARY) continue;
+      const p = currentPair(row.state);
+      if (!p || digest(pairKey(p)) !== id || !isTradingPair(p) || engineForKey(pairKey(p))) throw conflict(error.changed);
+      build(id, p);
+    }
+  } catch (err) { for (const e of all().reverse()) e.close(); throw err; }
+
+  function retire(id: string, e: Engine) {
+    e.beginStop();
+    engines.delete(id);
+    const run = runs.get(e);
+    if (run) {
+      runs.delete(e);
+      void run.then(e.close, e.close);
+    } else e.close();
+  }
+
+  function select(pair: PairConfig, claim = false) {
+    const key = pairKey(pair), known = engineForKey(key);
+    if (known) return known;
+    if (!root().binding || (!selected(primary) && !occupied(root()))) {
+      if (claim && root().binding && isTradingPair(pair)) primarySelection = pair;
+      return primary;
+    }
+    if (!selected(primary) && occupied(root())) return primary;
+    if (!isTradingPair(pair)) return primary;
+    if (engines.size >= MAX_PAIRS) {
+      const disposable = [...engines].find(([id, e]) => id !== PRIMARY && !store.rows.has(id) && !runs.has(e) &&
+        !e.currentCommand() && ![...inflight.values()].some(v => v.engine === e) && !e.hasPreview());
+      if (!disposable) throw conflict(error.full);
+      retire(...disposable);
+    }
+    return build(digest(key), pair);
+  }
+
+  async function state(short: ShortVenue, subject = '', opts: { history?: boolean; pair?: PairConfig } = {}, retry = true) {
+    const pair = opts.pair;
+    const engine = pair ? select(pair) : primary;
+    const binding = root().bindingVersion;
+    const result = await engine.state(short, subject, opts, retry);
+    if (binding !== root().bindingVersion) throw conflict(error.changed);
+    if (result.activePair) {
+      risk.record(result.activePair, result.market);
+      if (viewed.size >= 128) viewed.delete(viewed.keys().next().value!);
+      viewed.set(pairKey(result.activePair), result.activePair);
+    }
+    if (pair && !isTradingPair(pair)) {
+      result.job = null;
+      delete result.ownedPair;
+    }
+    result.portfolio = risk.view();
+    return result;
+  }
+  async function preview(raw: unknown, subject: string) {
+    const plan = parsePlan(raw), pair = resolvePair(plan);
+    // 旧客户端只传 short，不具备跨组合确认与分仓展示能力。
+    const engine = !plan.pair && occupied(root()) ? primary : select(pair, true);
+    risk.canShare(idOf(engine), pair);
+    return engine.preview(raw, subject);
+  }
+  function route(raw: unknown) {
+    const b = record(raw);
+    const hint = typeof b.portfolioKey === 'string' ? viewed.get(b.portfolioKey) ??
+      risk.config().saved.find(p => pairKey(p) === b.portfolioKey) : undefined;
+    return engineForPreview(b.previewId) ?? engineForJob(b.jobId) ??
+      (b.pendingRequestId ? all().find(e => e.book.state.leverage?.requestId === b.pendingRequestId) : undefined) ??
+      engineForKey(b.portfolioKey) ?? (b.activePair ? select(parsePair(b.activePair), true) : hint && select(hint, true)) ?? primary;
+  }
+  function previewRoute(raw: unknown) {
+    const {portfolioKey, ...rest} = record(raw);
+    const p = rest.pair === undefined ? undefined : parsePair(rest.pair);
+    const engine = p ? (portfolioKey === undefined && occupied(root()) && !engineForKey(pairKey(p))
+      ? primary : select(p, true)) : engineForKey(portfolioKey) ?? primary;
+    if (portfolioKey !== undefined && (typeof portfolioKey !== 'string' || engineForKey(portfolioKey) !== engine)) throw conflict(error.changed);
+    return { engine, rest };
+  }
+  function preemptInFlight() {
+    const rows = all().map(e => e.preemptInFlight());
+    return { preempted: rows.some(r => r.preempted), working: rows.some(r => r.working), commanding: rows.some(r => r.commanding) };
+  }
+  function portfolio(raw: unknown, subject: string): Receipt {
+    const b = exactSecretKeys(raw, ['requestId','confirm','bindingVersion','version','action'], ['sessionScope','pair','limits']);
+    if (!validTradeRequestId(b.requestId) || b.confirm !== true || !subject ||
+      (b.sessionScope !== undefined && b.sessionScope !== digest('crossex:page:' + subject))) throw conflict(error.changed);
+    const cmd = { requestId: b.requestId, operation: 'portfolio', hash: digest(canonical(b)), subject: digest(subject) };
+    const replayed = primary.book.replay(cmd);
+    if (replayed) return replayed;
+    try { return changePortfolio(b, cmd); }
+    catch (err) {
+      if (err instanceof ContractError && !primary.book.decision(cmd.requestId)) primary.book.refuse(cmd, err.message, now());
+      throw err;
+    }
+  }
+  function changePortfolio(b: Record<string, unknown>, cmd: Command): Receipt {
+    const config = risk.config();
+    const act = b.action;
+    if (!root().binding || b.bindingVersion !== root().bindingVersion || b.version !== risk.version() ||
+        !['save','remove','limits','pause-opens','halt'].includes(String(act))) throw conflict(error.changed);
+    let message: string;
+    let removed: Engine | undefined;
+    const next = structuredClone(config);
+    next.version++;
+    if (act === 'save' || act === 'remove') {
+      const pair = parsePair(b.pair);
+      if (!isTradingPair(pair)) throw conflict(error.changed);
+      const key = pairKey(pair), e = engineForKey(key);
+      if (act === 'remove' && e) {
+        if (occupied(e.book.state) || e.currentCommand() || e.readonlyState().working || e.hasPreview() ||
+            [...inflight.values()].some(item => item.engine === e)) throw conflict(error.occupied);
+        removed = e;
+      }
+      next.saved = next.saved.filter(p => pairKey(p) !== key);
+      if (act === 'save') {
+        if (next.saved.length >= MAX_PAIRS) throw conflict(error.full);
+        next.saved.push(pair);
+        message = '已保存配对';
+      } else message = '已移除空闲配对';
+    } else if (act === 'limits') {
+      next.limits = parseLimits(b.limits);
+      message = '已更新全户配额';
+    } else if (act === 'pause-opens' || act === 'halt') {
+      message = act === 'halt' ? '已停止全部计划，仍须按原号核对在途委托' : '已暂停全部开仓计划';
+      for (const e of all()) {
+        if (act === 'halt') e.preemptInFlight();
+        else e.interruptOpen();
+      }
+    } else throw conflict(error.changed);
+    const receipt = { message };
+    primary.book.updateAll(groups => {
+      groups[PRIMARY]!.portfolio = next;
+      if (removed) {
+        if (removed !== primary) delete groups[idOf(removed)];
+        else {
+          const main = groups[PRIMARY]!;
+          main.job = null;
+          delete main.activePair;
+          delete main.adl;
+          delete main.costs;
+        }
+      }
+      if (act === 'halt' || act === 'pause-opens') {
+        for (const s of Object.values(groups)) stoppingChange(s, act === 'halt', now());
+      }
+    }, { ...cmd, receipt, rejection: null, at: now() });
+    if (removed === primary) primarySelection = undefined;
+    else if (removed) retire(idOf(removed), removed);
+    for (const e of all()) e.wake();
+    return receipt;
+  }
+  async function command(op: Operation, raw: unknown, subject: string): Promise<Receipt> {
+    const body = record(raw), request = body.requestId;
+    if (stopping || context?.stopped()) throw conflict(error.changed);
+    if (!validTradeRequestId(request)) throw conflict('须携带请求编号并明确确认操作');
+    const prior = inflight.get(request), hash = digest(canonical(raw));
+    if (prior) {
+      if (prior.op !== op || prior.subject !== subject || hash !== prior.hash) {
+        throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
+      }
+      throw new ContractError(503, 'busy', '原请求仍在处理中，请稍候核对');
+    }
+    if (op === 'portfolio') return portfolio(raw, subject);
+    const engine = op === 'setup' ? primary : route(raw);
+    const exclusive = op === 'setup' || op === 'leverage' || op === 'settle-leverage';
+    const dispatch = op === 'rebalance' || op === 'balance';
+    const id = idOf(engine);
+    if (accountWrite || (exclusive && inflight.size > 0)) {
+      if (!engine.currentCommand()) throw conflict(error.busy);
+      return engine.command(op, raw, subject);
+    }
+    if (op !== 'setup' && body.portfolioKey !== undefined && !selected(engine) && engine === primary) {
+      const p = viewed.get(String(body.portfolioKey)) ?? risk.config().saved.find(pair => pairKey(pair) === body.portfolioKey);
+      if (p) primarySelection = p;
+    }
+    if (exclusive) accountWrite = op;
+    inflight.set(request, { op, subject, engine, hash });
+    const before = root().bindingVersion;
+    let locked = false;
+    try {
+      if (dispatch && !primary.book.decision(request)) {
+        locked = risk.enter(id, engine.book.state);
+        if (!locked) throw conflict(error.busy);
+      }
+      const receipt = await engine.command(op, raw, subject);
+      if (op === 'setup' && root().bindingVersion !== before) {
+        viewed.clear();
+        risk.reset();
+        if (!root().binding) primarySelection = undefined;
+        for (const [key, e] of engines) if (key !== PRIMARY && !store.rows.has(key)) retire(key, e);
+      }
+      return receipt;
+    } finally {
+      inflight.delete(request);
+      if (exclusive) accountWrite = undefined;
+      if (locked) risk.leave(id);
+      if (store.rows.has(id)) launch(engine);
+    }
+  }
+  function seal(raw: unknown, subject: string) {
+    const b = record(raw);
+    const prior = typeof b.requestId === 'string' && inflight.get(b.requestId);
+    if (prior) {
+      if (prior.op !== b.operation || prior.subject !== subject) throw conflict('不可核对其他会话或操作');
+      throw conflict('原请求仍在处理中，暂不能封存');
+    }
+    return primary.seal(raw, subject);
+  }
+  function readonlyState(): CrossExLocalSnapshot {
+    const rows = all().map(e => e.readonlyState());
+    const base = rows.find(s => s.dividendPosition && !isFlat(s.owned, s.ownedBySymbol)) ??
+      rows.find(s => s.job?.status === 'running') ?? rows.find(s => s.inBatch || s.job?.status === 'review') ??
+      rows.find(s => s.job?.status === 'paused') ?? rows.find(s => !isFlat(s.owned, s.ownedBySymbol)) ?? rows[0]!;
+    const owned = { ...base.owned };
+    const ownedBySymbol: Record<string,string> = {};
+    for (const row of rows) {
+      for (const [sym, qty] of Object.entries(ownedSymbolMap(row.owned, row.ownedBySymbol))) {
+        ownedBySymbol[sym] = new D(ownedBySymbol[sym] ?? '0').plus(qty).toFixed();
+      }
+    }
+    for (const v of ['GATE','BINANCE','OKX'] as const) owned[v] = ownedBySymbol[legacyKoruSymbol(v)] ?? '0';
+    return { ...base, portfolio: risk.view(), owned, ownedBySymbol,
+      residualOwned: rows.some(s => s.residualOwned),
+      working: rows.some(s => s.working), commanding: rows.some(s => s.commanding),
+      inBatch: rows.some(s => s.inBatch || s.job?.pending || s.job?.ioc || s.rebalance?.pending),
+      pendingConflict: rows.some(s => s.pendingConflict), iocConflict: rows.some(s => s.iocConflict),
+      ledgerBlocked: rows.some(s => s.ledgerBlocked), pendingLeverage: rows.find(s => s.pendingLeverage)?.pendingLeverage ?? null };
+  }
+  function l205Claims(): CrossExL205Snapshot {
+    const rows = all().map(e => e.l205Claims());
+    const base = rows.find(s => s.blocked || s.lockMissing) ?? rows.find(s => s.busy) ?? rows[0]!;
+    return { ...base, busy: rows.some(s => s.busy), blocked: rows.some(s => s.blocked),
+      lockMissing: rows.some(s => s.lockMissing), venues: [...new Set(rows.flatMap(s => s.venues))],
+      symbols: [...new Set(rows.flatMap(s => s.symbols ?? []))].sort() };
+  }
+  function latestAccount() {
+    const latest = risk.latest();
+    if (latest && primary.readCredentialsForReuse() && latest.uid === root().binding?.uid) {
+      return { account: latest, bindingFingerprint: root().binding!.fingerprint, updatedAt: latest.at };
+    }
+    return primary.latestAccount();
+  }
+  function beginStop() {
+    stopping = true;
+    generation++;
+    for (const e of all()) e.beginStop();
+  }
+  async function run(ctx: RunContext) {
+    context = ctx;
+    for (const [id, e] of engines) if (store.rows.has(id)) launch(e);
+    const timer = setInterval(risk.renew, 5000);
+    timer.unref();
+    try { await runs.get(primary); }
+    finally {
+      beginStop();
+      await Promise.allSettled(runs.values());
+      clearInterval(timer);
+      context = undefined;
+    }
+  }
+  let lastPoll = 0;
+  let cursor = 0;
+  async function refreshMarkets() {
+    if (now() - lastPoll < 1000 || stopping) return;
+    lastPoll = now();
+    const pairs = risk.view().pairs.filter(row => row.saved || !row.at || now() - row.at >= 1500).map(row => row.pair);
+    const token = generation;
+    if (!pairs.length) return;
+    await Promise.allSettled(Array.from({length: Math.min(4, pairs.length)}, async () => {
+      const pair = pairs[cursor++ % pairs.length]!;
+      const m = market.readPair ? await market.readPair(pair, false) :
+        await market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', false);
+      if (!stopping && generation === token) risk.record(pair, m);
+    }));
+  }
+  let poll: Promise<void> | undefined;
+  const refresh = () => {
+    poll ??= refreshMarkets().catch(() => {}).finally(() => { poll = undefined; });
+  };
+  return {
+    state: async (...args: Parameters<typeof state>) => {
+      const value = await state(...args);
+      if (value.portfolio && (value.portfolio.pairs.length > 1 || value.portfolio.pairs.some(row => row.saved))) refresh();
+      return value;
+    },
+    preview, async previewDividend(...args: Parameters<Engine['previewDividend']>) {
+      const pair = resolvePair(parsePlan(args[0]));
+      const e = select(pair, true);
+      risk.canShare(idOf(e), pair, true);
+      return e.previewDividend(...args);
+    },
+    dividendFx: primary.dividendFx, dividendQuote: primary.dividendQuote,
+    history: primary.history, catalog: primary.catalog, peekCatalog: primary.peekCatalog,
+    openingHistory: (...args: Parameters<Engine['openingHistory']>) => (engineForJob(args[0]) ?? primary).openingHistory(...args),
+    balancePreview: async (raw: unknown, subject: string) => { const {engine, rest} = previewRoute(raw); return engine.balancePreview(rest, subject); },
+    rebalancePreview: async (raw: unknown, subject: string) => { const {engine, rest} = previewRoute(raw); return engine.rebalancePreview(rest, subject); },
+    command, seal, status(operation: string, request: string, subject: string) {
+      return inflight.has(request) ? {state: 'unknown'} as const : primary.status(operation, request, subject);
+    },
+    latestAccount, readCredentialsForReuse: primary.readCredentialsForReuse,
+    performanceOrders() {
+      const original = primary.performanceOrders(), s = readonlyState();
+      return { ...original, owned: s.ownedBySymbol!, pending: original.pending || s.inBatch || s.ledgerBlocked, account: latestAccount()?.account };
+    },
+    readonlyState, l205Claims, preemptInFlight, pendingQuotas: risk.pendingQuotas,
+    haltPortfolio(requestId: string, subject: string) {
+      if (!root().binding) { preemptInFlight(); return 0; }
+      const count = all().filter(e => ['running','paused'].includes(e.book.state.job?.status ?? '')).length;
+      const prior = primary.book.decision(requestId);
+      if (prior && (prior.operation !== 'portfolio' || prior.subject !== digest(subject) || prior.rejection ||
+        prior.receipt?.message !== '已停止全部计划，仍须按原号核对在途委托' || count)) throw conflict(error.changed);
+      if (!prior) portfolio({ requestId, confirm: true, action: 'halt', bindingVersion: root().bindingVersion,
+        version: risk.version() }, subject);
+      return count;
+    },
+    busy: () => [...new Set(all().flatMap(e => e.busy()))],
+    tick: async () => {
+      risk.renew();
+      const entries = [...engines].filter(([id]) => store.rows.has(id));
+      entries.sort(([,a],[,b]) => Number(unsettled(b.book.state)) - Number(unsettled(a.book.state)));
+      await Promise.all(entries.map(([,e]) => e.tick()));
+    },
+    pollAdl: async () => { await Promise.all(all().map(e => e.pollAdl())); },
+    run, beginStop, close() { stopping = true; generation++; for (const e of all().reverse()) e.close(); },
+  };
+}

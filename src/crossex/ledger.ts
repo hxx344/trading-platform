@@ -7,6 +7,7 @@ import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
+import { trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -43,6 +44,11 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
+  costs?: PortfolioCost;
+  portfolio?: { version: number; limits: import('./types.ts').PortfolioLimits; saved: PairConfig[] };
+  portfolioAdl?: import('./portfolio-adl.ts').PortfolioAdlJournal;
+  /** 批次预留与第一笔原号一起写盘。终态核清前一直保留。 */
+  reservation?: { usd: string; margin: string; notionalUsd: number; reservationId?: string };
   adl?: import('./adl.ts').AdlState;
   iocEvidence?: PendingEvidence;
   binding: { uid: string; fingerprint: string } | null;
@@ -61,12 +67,14 @@ export interface Ledger extends PendingEvidence {
   pendingAt: number | null;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
-type StoredExecution = Order & { _performanceBinding?: string };
+type StoredExecution = Order & { _performanceBinding?: string; _scope?: string };
 function readExecution(payload: string) {
   const parsed = JSON.parse(payload) as StoredExecution;
   const binding = parsed._performanceBinding;
+  const scope = parsed._scope ?? 'primary';
+  delete parsed._scope;
   delete parsed._performanceBinding;
-  return { order: parsed as Order, binding };
+  return { order: parsed as Order, binding, scope };
 }
 export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order }
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
@@ -83,8 +91,27 @@ interface PreparedStatements {
   pruneExecs: Stmt;
 }
 
+interface Entry { state: Ledger; revision: number }
+interface StoredRoot extends Ledger {
+  _portfolio?: { primaryRevision: number; groups: Record<string, Entry>; sequence: number };
+}
+type ChangeAll = (groups: Record<string, Ledger>) => void;
+/** 所有组合共用一个 sqlite 连接，只有根版本参与跨写者 CAS。 */
+export function ledgerStore() {
+  return {
+    sequence: 0,
+    rows: new Map<string, Entry>(),
+    listeners: new Map<string, (entry: Entry) => void>(),
+    blocked: new Map<string, () => boolean>(),
+    reservations: new Map<string, NonNullable<Ledger['reservation']>>(),
+    recent: undefined as undefined | { limit: number; groups: Map<string, ExecutionRecord[]>; truncated: boolean },
+    open: undefined as undefined | (() => { db: DatabaseSync; stmts: PreparedStatements }),
+  };
+}
+export type LedgerStore = ReturnType<typeof ledgerStore>;
+
 export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void, now = Date.now,
-  notify?: (key: string, message: string) => void) {
+  notify?: (key: string, message: string) => void, store = ledgerStore(), id = 'primary', pair?: PairConfig) {
   assertWriter();
   const dbPath = join(dir, 'crossex-koru.sqlite');
   let revision = 0;
@@ -100,6 +127,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let commits = 0;
   let db: DatabaseSync | null = null;
   let stmts: PreparedStatements | null = null;
+  const primary = id === 'primary';
   const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
   const adlMarker = () => state.adl?.arm?.idle
     ? marker(JSON.stringify(['adl-stop', state.bindingVersion, state.adl.arm.job, state.adl.arm.since])) : undefined;
@@ -121,11 +149,21 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const handle = db;
     db = null;
     stmts = null;
-    handle?.close();
+    if (store.blocked.get(id) === blocked) {
+      store.listeners.delete(id);
+      store.blocked.delete(id);
+    }
+    if (primary) handle?.close();
   }
   function ensureDb(): { db: DatabaseSync; stmts: PreparedStatements } {
     assertOpen();
     if (db && stmts) return { db, stmts };
+    if (!primary) {
+      const shared = store.open!();
+      db = shared.db;
+      stmts = shared.stmts;
+      return shared;
+    }
     const handle = new DatabaseSync(dbPath);
     try {
       handle.exec(`
@@ -136,6 +174,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
         CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_executions_jobId ON executions(jobId);
+        CREATE TRIGGER IF NOT EXISTS portfolio_writer_guard BEFORE UPDATE ON ledger
+        WHEN json_type(OLD.payload, '$._portfolio') IS NOT NULL AND
+          (json_type(NEW.payload, '$.binding') IS NOT 'null' OR json_type(NEW.payload, '$._portfolio') IS NOT NULL) AND
+          json_extract(NEW.payload, '$._portfolio.sequence') IS NOT OLD.revision + 1
+        BEGIN SELECT RAISE(ABORT, 'CrossEx portfolio requires an upgraded writer'); END;
       `);
       handle.prepare('INSERT OR IGNORE INTO ledger VALUES(1,0,?)').run(JSON.stringify(state));
       const prepared: PreparedStatements = {
@@ -150,7 +193,9 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           )
         `),
         pruneExecs: handle.prepare(`
-          DELETE FROM executions WHERE jobId IS NOT ? AND rowid NOT IN (
+          DELETE FROM executions WHERE jobId IS NOT ? AND jobId NOT IN
+            (SELECT json_extract(j.value, '$.state.job.id') FROM ledger l, json_each(l.payload, '$._portfolio.groups') j
+            WHERE json_extract(j.value, '$.state.job.id') IS NOT NULL) AND rowid NOT IN (
             SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1000
           )
         `),
@@ -203,17 +248,64 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     result?: Decision,
     order?: Order,
     reject?: { requestId: string; rejection: string },
+    changeAll?: ChangeAll,
   ) {
     assertOpen();
     const previous = state;
     const draft = structuredClone(state);
     change(draft);
+    if (!draft.inBatch && !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending && !draft.job?.pendingHedge) {
+      delete draft.reservation;
+    } else if (store.reservations.has(id)) draft.reservation = store.reservations.get(id);
+    const next = new Map(store.rows);
+    next.set(id, { state: draft, revision: revision + 1 });
+    const bindingChanged = primary && draft.bindingVersion !== previous.bindingVersion;
+    if (bindingChanged && !draft.binding) {
+      delete draft.portfolio;
+      delete draft.portfolioAdl;
+      delete draft.activePair;
+    }
+    if (changeAll || bindingChanged) {
+      const drafts = Object.fromEntries([...next].map(([key, row]) => [key, key === id ? draft : structuredClone(row.state)]));
+      changeAll?.(drafts);
+      for (const key of next.keys()) {
+        if (key !== 'primary' && (!drafts[key] || (bindingChanged && !draft.binding))) {
+          if (store.blocked.get(key)?.()) throw conflict('委托证据尚未落盘，暂停变更');
+          next.delete(key);
+          delete drafts[key];
+        }
+      }
+      for (const [key, other] of Object.entries(drafts)) {
+        if (key === id) continue;
+        const old = next.get(key)!;
+        if (bindingChanged) {
+          other.binding = draft.binding;
+          other.bindingVersion = draft.bindingVersion;
+          if (other.job) delete other.job.autoResume;
+          if (other.rebalance) other.rebalance.config.enabled = false;
+          disarmAdl(other, '账户连接已变化，请重新核实');
+        }
+        if (JSON.stringify(old.state) !== JSON.stringify(other)) {
+          if (store.blocked.get(key)?.()) throw conflict('委托证据尚未落盘，暂停变更');
+          trackCosts(old.state, other);
+          if (other.adl) settleAdlStatus(old.state, other, now());
+          next.set(key, { state: other, revision: old.revision + 1 });
+        }
+      }
+    }
+    trackCosts(previous, draft, order);
     if (draft.adl) settleAdlStatus(previous, draft, now());
+    const main = next.get('primary')!;
+    const saved: StoredRoot = { ...main.state };
+    if (next.size > 1 || main.state.portfolio) {
+      saved._portfolio = { primaryRevision: main.revision, sequence: store.sequence + 1,
+        groups: Object.fromEntries([...next].filter(([key]) => key !== 'primary')) };
+    }
     assertWriter();
     const { db: handle, stmts: s } = ensureDb();
     handle.exec('BEGIN IMMEDIATE');
     try {
-      if (s.updateLedger.run(JSON.stringify(draft), revision).changes !== 1) throw conflict('执行账本已由其他实例接手');
+      if (s.updateLedger.run(JSON.stringify(saved), store.sequence).changes !== 1) throw conflict('执行账本已由其他实例接手');
       if (result) s.insertCmd.run(
         result.requestId, result.operation, result.subject, result.hash, result.at,
         result.receipt ? JSON.stringify(result.receipt) : null, result.rejection,
@@ -221,14 +313,20 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       if (reject && s.updateCmdReject.run(reject.rejection, reject.requestId).changes !== 1) {
         throw conflict('未找到待更新的命令记录');
       }
-      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion }));
+      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion, ...(!primary && { _scope: id }) }));
       if ((commits + 1) % 64 === 0) {
-        s.pruneCmds.run(draft.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
-        s.pruneExecs.run(draft.job?.id ?? null);
+        s.pruneCmds.run([...next.values()].find(row => row.state.leverage)?.state.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
+        s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');
-      state = draft;
-      revision++;
+      if (order || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
+      store.sequence++;
+      for (const key of store.rows.keys()) if (!next.has(key)) store.rows.delete(key);
+      for (const [key, entry] of next) {
+        if (store.rows.get(key) === entry) continue;
+        store.rows.set(key, entry);
+        store.listeners.get(key)?.(entry);
+      }
       commits++;
     } catch (error) {
       try { if (handle.isTransaction) handle.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -325,12 +423,36 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     unsavedIoc = undefined;
     unsavedRebalance = undefined;
   }
-  if (existsSync(dbPath)) {
+  if (primary) store.open = ensureDb;
+  store.listeners.set(id, entry => { state = entry.state; revision = entry.revision; });
+  store.blocked.set(id, blocked);
+  if (!primary || existsSync(dbPath)) {
     try {
       const { db: handle } = ensureDb();
-      const row = handle.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
-      revision = Number(row.revision);
-      state = JSON.parse(String(row.payload)) as Ledger;
+      if (primary) {
+        const row = handle.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
+        store.sequence = Number(row.revision);
+        const root = JSON.parse(String(row.payload)) as StoredRoot;
+        const portfolio = root._portfolio;
+        delete root._portfolio;
+        revision = portfolio?.primaryRevision ?? store.sequence;
+        state = root;
+        if (portfolio) {
+          if (portfolio.sequence !== store.sequence) throw conflict('执行账本已由其他实例接手');
+          for (const [key, entry] of Object.entries(portfolio.groups)) {
+            if (!/^[a-f0-9]{64}$/.test(key) || entry.state.bindingVersion !== root.bindingVersion ||
+                entry.state.binding?.uid !== root.binding?.uid || entry.state.binding?.fingerprint !== root.binding?.fingerprint) {
+              throw conflict('账户身份已变化');
+            }
+            store.rows.set(key, entry);
+          }
+        }
+      } else {
+        const existing = store.rows.get(id), main = store.rows.get('primary')!.state;
+        if (existing) { state = existing.state; revision = existing.revision; }
+        else { state.binding = main.binding; state.bindingVersion = main.bindingVersion; state.activePair = pair; }
+      }
+      if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
       const adlStop = adlMarker();
       if (adlStop && lstatSync(adlStop, { throwIfNoEntry: false })) {
         update(draft => {
@@ -389,7 +511,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       throw error;
     }
   }
+  if (primary && !store.rows.has(id)) store.rows.set(id, { state, revision });
   return {
+    updateAll(change: ChangeAll, result?: Decision) {
+      if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
+      commit(() => {}, result, undefined, undefined, change);
+    },
     get state() { return state; }, get revision() { return revision; },
     performanceOrders() {
       assertOpen();
@@ -416,22 +543,23 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       return db.prepare('SELECT payload FROM executions WHERE jobId=? ORDER BY rowid LIMIT ?')
         .all(state.job.id, limit).map(row => readExecution(String(row.payload)).order);
     },
-    recentExecutions(limit: number): { rows: ExecutionRecord[]; truncated: boolean } {
+    recentExecutions(limit: number) {
       assertOpen();
-      if (!db || limit <= 0) return { rows: [], truncated: false };
-      const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
-        .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
-      const truncated = raw.length > limit;
-      const sliced = truncated ? raw.slice(0, limit) : raw;
-      sliced.reverse();
-      return {
-        rows: sliced.map(row => ({
-          rowid: Number(row.rowid),
-          jobId: row.jobId === null ? null : String(row.jobId),
-          order: readExecution(String(row.payload)).order,
-        })),
-        truncated,
-      };
+      if (!db || limit <= 0) return { rows: [], groups: new Map<string, ExecutionRecord[]>(), truncated: false };
+      if (store.recent?.limit !== limit) {
+        const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
+          .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
+        const groups = new Map<string, ExecutionRecord[]>();
+        for (const row of raw.slice(0, limit).reverse()) {
+          const { scope, order } = readExecution(row.payload);
+          const entries = groups.get(scope) ?? [];
+          entries.push({ rowid: Number(row.rowid), jobId: row.jobId, order });
+          groups.set(scope, entries);
+        }
+        store.recent = { limit, groups, truncated: raw.length > limit };
+      }
+      const { groups, truncated } = store.recent;
+      return { rows: groups.get(id) ?? [], groups, truncated };
     },
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },

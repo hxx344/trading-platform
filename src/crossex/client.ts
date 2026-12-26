@@ -85,6 +85,7 @@ type ReadVeto = {
   failedRead?: Pick<ReadFailure, 'source' | 'reason' | 'transient'>;
   available?: string; risks: Account['risks']; risksBySymbol?: Account['risksBySymbol'];
   positions?: PositionIds; positionVersion?: string; assetIssue?: AssetIssue; onlyBalanceMissing: boolean;
+  peerPositionsBySymbol?: Account['peerPositionsBySymbol'];
 };
 const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
 export const readVeto = (error: ReadFailure) => readVetoes.get(error);
@@ -390,6 +391,10 @@ function exactMissReason(reason: unknown, tif: unknown) {
 // Preserve protocol vetoes from the actual response, including open_orders
 // and delayed duplicates. Never persist exchange payloads or error text.
 const cleanReports = new WeakSet<Order>();
+// parseOrder deliberately omits FOK and unverified fields from the public view.
+// Keep the original protocol verdict for cross-portfolio ownership checks.
+const accountOrderChecks = new WeakMap<Order, boolean>();
+export const accountOrderVerified = (order: Order) => accountOrderChecks.get(order) !== false;
 export const cleanMakerReport = (order: Order) => cleanReports.has(order);
 export function cleanMakerFields(row: Row) {
   return absent(row.error) && absent(row.label) && absent(row.reason);
@@ -462,6 +467,9 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   };
   if ((verifiedLimit || verifiedMarket) && !paramConflict(row, order, false) &&
       cleanMakerFields(row) && order.at <= Date.now() + 1000) cleanReports.add(order);
+  accountOrderChecks.set(order, cleanReports.has(order) || (row.type === 'LIMIT' && common && tif === 'FOK' &&
+    (absent(row.position_mode) || row.position_mode === 'SINGLE') && !paramConflict(row, order, false) &&
+    cleanMakerFields(row) && order.at <= Date.now() + 1000));
   return order;
 }
 
@@ -591,6 +599,12 @@ const makerBases = new WeakMap<Account, {
 const positionRows = new WeakMap<Account, unknown[]>();
 const adlTerminalSnapshots = new WeakMap<TerminalOpenOrdersError, AdlSnapshot>();
 export const adlTerminalSnapshot = (error: TerminalOpenOrdersError) => adlTerminalSnapshots.get(error);
+export function projectedTerminalError(error: TerminalOpenOrdersError, account: Account) {
+  const projected = new TerminalOpenOrdersError(error.uid, account.openOrders, account);
+  const adl = adlTerminalSnapshots.get(error);
+  if (adl) adlTerminalSnapshots.set(projected, { account, positions: adl.positions });
+  return projected;
+}
 export function adlPositions(account: Account, uid: string | undefined, tracked: readonly string[], allowStaleOpen = false) {
   const raw = positionRows.get(account);
   check(raw && !truncatedPositions.has(raw) && completeOpenOrderList(account.openOrders) && (allowStaleOpen || !account.openOrders.length));
@@ -601,7 +615,8 @@ export function adlPositions(account: Account, uid: string | undefined, tracked:
     check(info && row.user_id === uid && row.position_side === 'NONE' && cleanMakerFields(row) &&
       (absent(row.margin_mode) || row.margin_mode === 'CROSS') &&
       (absent(row.isolated_margin) || amount(row.isolated_margin) === '0') &&
-      account.positionsBySymbol?.[info.symbol] === amount(row.position_qty) && !positions[info.symbol]);
+      account.positionsBySymbol?.[info.symbol] === new AssetDecimal(amount(row.position_qty))
+        .minus(account.peerPositionsBySymbol?.[info.symbol] ?? 0).toFixed() && !positions[info.symbol]);
     const updated = timestamp(row.update_time), created = timestamp(row.create_time);
     check(updated >= created);
     const identity = createHash('sha256').update(JSON.stringify([info.symbol, id(row.position_id), created])).digest('hex');
@@ -621,8 +636,53 @@ export function tightenAccountAvailable(account: Account, available: string): Ac
   const next = { ...account, available };
   const meta = makerBases.get(account);
   if (meta) makerBases.set(next, meta);
+  const rows = positionRows.get(account);
+  if (rows) positionRows.set(next, rows);
   if (completeOpenOrderLists.has(account.openOrders)) completeOpenOrderLists.add(next.openOrders);
   return next;
+}
+
+// Restoring a projected view never upgrades incomplete source evidence.
+// The raw position rows remain private, including their original identity and timestamps.
+export function projectAccountEvidence(source: Account, target: Account) {
+  const rows = positionRows.get(source);
+  if (rows) {
+    checkAccount(!truncatedPositions.has(rows) && completeOpenOrderList(source.openOrders),
+      'CrossEx 挂单或持仓列表不完整，无法核实组合归属');
+    positionRows.set(target, rows);
+  }
+  if (completeOpenOrderList(source.openOrders)) completeOpenOrderLists.add(target.openOrders);
+  const watch = capturedLists.get(source.openOrders);
+  if (watch) capturedLists.set(target.openOrders, watch);
+  const meta = makerBase(source);
+  if (!meta) return;
+  const positions = { ...meta.positions }, positionUpdates = { ...meta.positionUpdates };
+  const positionsBySymbol = { ...meta.positionsBySymbol };
+  for (const key of Object.keys(target.peerPositionsBySymbol ?? {})) {
+    if (target.positionsBySymbol?.[key] !== '0') continue;
+    delete positionsBySymbol[key];
+    const venue = LEGACY_VENUES.find(v => symbol(v) === key);
+    if (venue) {
+      delete positions[venue];
+      delete positionUpdates[venue];
+    }
+  }
+  makerBases.set(target, { ...meta, positions, positionUpdates, positionsBySymbol });
+  setPositionVersion(target, positions, positionsBySymbol);
+}
+
+// Only the internal client consumes these per-read callbacks. In particular a
+// partial GET is checked in its original error path, never promoted to Account.
+type AccountOptions = NonNullable<Parameters<CrossExClient['account']>[2]>;
+interface PortfolioRead {
+  orders(orders: Order[], uid: string): Order[];
+  positions(observed: PositionFields, uid: string): Pick<Account, 'positions' | 'positionsBySymbol' | 'peerPositionsBySymbol'>;
+}
+const portfolioReads = new WeakMap<AccountOptions, PortfolioRead>();
+export function portfolioReadOptions(options: AccountOptions | undefined, projection: PortfolioRead) {
+  const opts = { ...options };
+  portfolioReads.set(opts, projection);
+  return opts;
 }
 
 function parseBalance(account: Row, uid?: string) {
@@ -653,7 +713,7 @@ function parseBalance(account: Row, uid?: string) {
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
   open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>,
-  auditMaker = false, skipLeverage = false, allowTerminalRisk = false): Account {
+  auditMaker = false, skipLeverage = false, allowTerminalRisk = false, portfolio = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -694,6 +754,8 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   if (Array.isArray(open) && !truncatedOpenOrders.has(open) && open.length === result.openOrders.length) {
     completeOpenOrderLists.add(result.openOrders);
   }
+  if (portfolio) checkAccount(completeOpenOrderList(result.openOrders) && Array.isArray(positions) && !truncatedPositions.has(positions),
+    'CrossEx 挂单或持仓列表不完整，无法核实组合归属');
   const terminal = result.openOrders.find(order => order.terminal);
   // A split maker must retain vetoes even alongside a stale terminal.
   // Other paths only keep a snapshot for a lone zero-fill cancellation,
@@ -703,7 +765,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     throw new TerminalOpenOrdersError(user, result.openOrders);
   }
   const { identities, positionUpdates, identitiesBySymbol } =
-    parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol, auditMaker);
+    parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol, auditMaker, portfolio);
   return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker);
 }
 
@@ -717,17 +779,18 @@ const positionAmounts = {
 };
 const flatAmounts = ['isolated_margin', ...Object.values(positionAmounts).flat()];
 function parsePositions(result: PositionFields, positions: unknown, user: string, effectiveAllowed: ReadonlySet<string>,
-  leverageBySymbol: Record<string, string>, auditMaker = false) {
+  leverageBySymbol: Record<string, string>, auditMaker = false, portfolio = false) {
   const seenSyms = new Set<string>();
   const identities: Partial<Record<LegacyVenue, [string, string]>> = {};
   const positionUpdates: Partial<Record<LegacyVenue, number>> = {};
   const identitiesBySymbol: Record<string, [string, string]> = {};
   for (const row of rows(positions, 9999)) {
     const info = contractInfo(row, user, effectiveAllowed);
+    if (portfolio && !info) checkAccount(amount(row.position_qty) === '0', '发现未识别的外部仓位，无法核实组合归属');
     if (auditMaker) {
       const outside = !info || (info.symbol !== symbol('GATE') && info.symbol !== symbol('BINANCE'));
       const flat = usable(() => amount(row.position_qty)) === '0';
-      checkAccount(!outside || flat, '发现非本任务合约或无法核实的外部仓位，positions.position_qty 非零或无效');
+      checkAccount(!outside || flat || (portfolio && info), '发现非本任务合约或无法核实的外部仓位，positions.position_qty 非零或无效');
       if (flat) {
         const field = flatAmounts.find(key => !absent(row[key]) && usable(() => amount(row[key])) !== '0');
         if (field) throw new AccountDataError('CrossEx 返回数据缺失或异常，无法确认结果',
@@ -1148,9 +1211,7 @@ function inspectPrimary(asset: Row, user: string, equity: string, initial: strin
   return rowIssue(conflicts, missing);
 }
 
-function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
-  identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
-  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean) {
+function setPositionVersion(result: Account, identities: PositionIds, identitiesBySymbol: Record<string, [string, string]>) {
   // Stable across row reordering, price updates and partial closes. Do not expose exchange position IDs.
   if (Object.keys(identitiesBySymbol).length) {
     const keys = Object.keys(identitiesBySymbol).sort();
@@ -1159,7 +1220,13 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
         ? LEGACY_VENUES.map(v => identities[v])
         : keys.map(k => [k, identitiesBySymbol[k]]),
     )).digest('hex');
-  }
+  } else delete result.positionVersion;
+}
+
+function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
+  identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
+  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean) {
+  setPositionVersion(result, identities, identitiesBySymbol);
   // 提取账户全部币种及折 USD 估值价（USDC 等跨币种计价严格依赖此价格，不盲按 1:1 折算）
   if (Array.isArray(account.assets) && account.assets.length <= 128) {
     const prices: Record<string, string> = {};
@@ -1709,10 +1776,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     return data;
   };
   // 余额读取失败时，列表里唯一的挂单若逐项符合正在跟踪的原单，就不是外部委托。仍不据此记账或授权下单。
-  function ownLiveMaker(open: unknown[], watch: ReadWatch | undefined) {
-    if (!watch || !('intent' in watch) || !watch.orderId || open.length !== 1 || truncatedOpenOrders.has(open)) return false;
+  function ownLiveMaker(open: readonly Order[], watch: ReadWatch | undefined) {
+    if (!watch || !('intent' in watch) || !watch.orderId || open.length !== 1) return false;
     try {
-      const [order] = readList(open, id(uid), 1, parseOrder, new Set(resolveTracked()));
+      const [order] = open;
       if (!order || order.terminal || order.id !== watch.orderId) return false;
       bound(watch, order, order.id);
       return true;
@@ -1734,6 +1801,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       if (balance.status === 'rejected') throw balance.reason;
       if (open.status === 'rejected') throw open.reason;
+      if (Array.isArray(open.value.data) && isTruncated(open.value.data.length, open.value.headers, 1000)) {
+        truncatedOpenOrders.add(open.value.data);
+      }
       return [accountData(open.value, auditMaker), balance.value];
     } finally {
       if ('capture' in watch) watch.openOrdersDone();
@@ -1980,12 +2050,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async account(watch, expected, opts) {
       bound(watch);
       const at = Date.now();
+      const portfolio = opts && portfolioReads.get(opts);
       const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
       const skipLev = Boolean(opts?.skipLeverage && !expected);
       const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
-      const trackedSet = new Set(isWildcardTracked() ? ['*'] : leverageSyms);
+      const trackedSet = new Set(portfolio || isWildcardTracked() ? ['*'] : leverageSyms);
       const candidate = watch && !uid;
       const orders = candidate ? undefined : openList(watch, auditMaker);
       const funds = candidate ? undefined : readBalance(auditMaker);
@@ -2005,10 +2076,16 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             positions.status === 'fulfilled' && limits.status === 'fulfilled',
         };
         if (open.status === 'fulfilled') {
-          check(Array.isArray(open.value) && (!open.value.length || (auditMaker && ownLiveMaker(open.value, watch))),
-            'CrossEx 仍有挂单，请先核对');
-          if (expected && truncatedOpenOrders.has(open.value)) {
+          check(Array.isArray(open.value), 'CrossEx 仍有挂单，请先核对');
+          if ((expected || portfolio) && truncatedOpenOrders.has(open.value)) {
             throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'open_orders', 'pagination');
+          }
+          if (open.value.length) {
+            check(auditMaker || portfolio, 'CrossEx 仍有挂单，请先核对');
+            const orders = readList(open.value, id(uid), 999, parseOrder, trackedSet);
+            check(orders.length === open.value.length, 'CrossEx 仍有挂单，请先核对');
+            const retained = portfolio ? portfolio.orders(orders, id(uid)) : orders;
+            check(!retained.length || (auditMaker && ownLiveMaker(retained, watch)), 'CrossEx 仍有挂单，请先核对');
           }
         }
         if (balance.status === 'fulfilled') {
@@ -2025,9 +2102,19 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             checkAccount(cmp(available, '0') > 0, 'CrossEx accounts.available_margin 不足');
           }
         }
+        if (portfolio && positions.status === 'fulfilled' && Array.isArray(positions.value) && truncatedPositions.has(positions.value)) {
+          throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
+        }
         if (positions.status === 'fulfilled' && expected) {
           const p = expected.plan;
           const pairCfg = resolvePair(p);
+          const project = (observed: PositionFields) => {
+            if (!portfolio) return;
+            const result = portfolio.positions(observed, id(uid));
+            observed.positions = result.positions;
+            observed.positionsBySymbol = result.positionsBySymbol;
+            veto.peerPositionsBySymbol = result.peerPositionsBySymbol;
+          };
           if (isLegacyKoruPair(pairCfg)) {
             const leverage = { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage };
             const observed: PositionFields = {
@@ -2035,7 +2122,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
               risks: veto.risks, risksBySymbol: {},
             };
             veto.positions = parsePositions(observed, positions.value, id(uid), trackedSet,
-              { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }, auditMaker).identities;
+              { [symbol('GATE')]: p.gateLeverage, [symbol(p.short)]: p.shortLeverage }, auditMaker, !!portfolio).identities;
+            project(observed);
+            for (const v of LEGACY_VENUES) {
+              if (veto.peerPositionsBySymbol?.[symbol(v)] && observed.positions[v] === '0') delete veto.positions[v];
+            }
             if (auditMaker) {
               veto.positionVersion = Object.keys(veto.positions).length
                 ? createHash('sha256').update(JSON.stringify(LEGACY_VENUES.map(v => veto.positions![v]))).digest('hex')
@@ -2043,6 +2134,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
             }
             for (const v of LEGACY_VENUES) {
               check(cmp(observed.positions[v], expected.owned[v]) === 0, '实际持仓与本模块成交不符，禁止操作外部仓位');
+              if (portfolio && v !== 'GATE' && v !== p.short && veto.peerPositionsBySymbol?.[symbol(v)]) continue;
               const max = observed.positionMaxLeverage?.[v];
               check(max === undefined || (max !== null && cmp(max, leverage[v]) >= 0));
               const tiers = observed.risks[v];
@@ -2058,7 +2150,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
               leverage: { GATE: p.gateLeverage, BINANCE: p.shortLeverage, OKX: p.shortLeverage },
               risks: veto.risks, risksBySymbol: veto.risksBySymbol,
             };
-            parsePositions(observed, positions.value, id(uid), trackedSet, symLevs);
+            parsePositions(observed, positions.value, id(uid), trackedSet, symLevs, false, !!portfolio);
+            project(observed);
             const expectedMap = ownedSymbolMap(expected.owned, expected.ownedBySymbol);
             const checkSyms = new Set([...Object.keys(expectedMap), ...Object.keys(observed.positionsBySymbol!), pairCfg.legA.symbol, pairCfg.legB.symbol]);
             for (const sym of checkSyms) {
@@ -2093,7 +2186,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev, allowTerminalRisk);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev, allowTerminalRisk, !!portfolio);
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
           if (watch) capturedLists.set(error.openOrders, watch);

@@ -111,6 +111,7 @@ export interface CockpitWiringInput {
   crossEx?: () => {
     readonlyState(): unknown;
     latestAccount?(): CrossExLiveAccountSnapshot | null;
+    haltPortfolio?(requestId: string, subject: string): number;
     command(operation: 'control', body: unknown, subject: string): Promise<unknown>;
     preemptInFlight?(): {
       preempted: boolean;
@@ -525,6 +526,18 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     enabled: () => Boolean(input.crossEx?.()),
     async execute(ctx): Promise<KillSwitchModuleOutcome> {
       const svc = input.crossEx!()!;
+      if (svc.haltPortfolio) {
+        const count = svc.haltPortfolio(ctx.deriveUuid('stop'), ctx.sessionId);
+        const after = svc.readonlyState();
+        if (!isObj(after) || after.ledgerBlocked) return { status: 'failed', message: 'CrossEx 账本阻塞，无法确认停止', error: 'ledger_blocked' };
+        if (after.working || after.commanding || after.inBatch || after.pendingLeverage || after.pendingConflict || after.iocConflict ||
+            (isObj(after.portfolio) && Array.isArray(after.portfolio.pairs) && after.portfolio.pairs.some(row =>
+              row.pending || row.adl || row.rebalance || row.job?.status === 'running' || row.job?.status === 'paused'))) {
+          return { status: 'unknown', pausedCount: count, message: '已抢占全部 CrossEx 组合，仍有在途或待核操作', error: 'in_flight_batch' };
+        }
+        return count ? { status: 'cancelled', pausedCount: count, cancelledCount: count, message: '已停止全部 CrossEx 计划' } :
+          { status: 'idle', message: '无运行中的 CrossEx 执行计划' };
+      }
       const preemptRes = svc.preemptInFlight?.();
       const preempted = preemptRes?.preempted === true;
       const raw = svc.readonlyState();

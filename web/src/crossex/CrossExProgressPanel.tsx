@@ -14,7 +14,7 @@ import {
   allUnsettledConflicted, availableToCloseForPair, canArchiveMissing, canHandoffConflict,
   checkRemainingMargin, computeRemainingMargin, conflictResolveBarrier, formatDecimal,
   inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, spreadTerms, summary, VENUE,
-  editScope, pausedDraft, type PausedDraft, type ConflictSlot,
+  editScope, genericResidualRule, jobRecovery, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
 import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
@@ -70,6 +70,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
   const recovering = Boolean(state.autoRecovering);
+  const recovery = jobRecovery(job, vm.now, recovering);
   const review = status === 'review' && !recovering;
   const paused = status === 'paused' && !recovering;
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
@@ -88,7 +89,15 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
   const canResume = paused ? resumeScope(state, vm.now) : null;
   const editable = paused && editScope(state, vm.now);
-  const [editing, setEditing] = useState<{ key: string; values: PausedDraft } | null>(null);
+  const [editing, updateEditing] = useState<{ key: string; values: PausedDraft } | null>(() =>
+    state.portfolio ? vm.pausedDrafts.get(vm.activeKey) ?? null : null);
+  function setEditing(next: typeof editing) {
+    if (state.portfolio) {
+      if (next) vm.pausedDrafts.set(vm.activeKey, next);
+      else vm.pausedDrafts.delete(vm.activeKey);
+    }
+    updateEditing(next);
+  }
   const editKey = JSON.stringify([state.sessionScope, state.bindingVersion, job.id, state.revision]);
   const draft = paused && editing?.key === editKey ? editing.values : null;
   const left = draft && /^\d{1,12}(?:\.\d{1,8})?$/.test(draft.qty.trim()) ? new Decimal(draft.qty.trim()).minus(job.done) : null;
@@ -183,6 +192,12 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           </div>
         </div>
       </form>}
+      {recovery === 'generic' && <small className="muted">
+        {job.genericRepair?.first && '本批首腿成交已核实，后续委托及剩余差额待核对。'}{genericResidualRule(plan)}
+      </small>}
+      {state.portfolio && !isLegacy && recovery === 'prior' && <small className="muted">
+        当前沿用原授权，出现单腿转人工。暂停并重新确认继续后才启用本批自动补差。
+      </small>}
       {recovering && !conflict && <Callout tone="warning">
         <p>系统正在按原号核清委托和两腿持仓，通过后自动继续。{!isLegacy || unsettled || residual.isZero() ? ''
           : `当前有${residual.gt(0) ? '多' : '空'}头单腿 ${residual.abs().toFixed()} 股，${job.pendingHedge?.manual ? '核清后继续等价差补对冲。'
@@ -254,7 +269,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           {!routine && unsettled && <p>当前未决委托和核对方式见上方提示。</p>}
           <OrderRows rows={job.lastOrders} />
         </>}
-        {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered)}</p>}
+        {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered, { portfolio: state.portfolio, recovery })}</p>}
         {detail === 'log' && <>
           <p>任务 {job.id}</p>
           <p>创建于 {stamp(job.createdAt)} · 更新于 {stamp(job.updatedAt)}</p>

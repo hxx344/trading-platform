@@ -31,7 +31,7 @@ function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
     }}>
       <label>Gate API Key<input name="key" required type="password" maxLength={256} autoComplete="new-password" onChange={() => setInputError(null)} /></label>
       <label>Gate API Secret<input name="secret" required type="password" maxLength={256} autoComplete="new-password" onChange={() => setInputError(null)} /></label>
-      <button type="submit" className="button primary" disabled={vm.busy || vm.unavailable || vm.state?.job?.status === 'running'}>{vm.state?.configured ? '验证并更换' : '验证并连接'}</button>
+      <button type="submit" className="button primary" disabled={vm.busy || vm.unavailable || vm.anyRunning}>{vm.state?.configured ? '验证并更换' : '验证并连接'}</button>
     </form>
     {inputError && <p className="err" role="alert">{inputError}</p>}
   </>;
@@ -55,7 +55,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
   }, [vm.activePair, ownedMap, account?.positionsBySymbol]);
   const effectiveSym = levOptions.includes(selectedSymbol) ? selectedSymbol : levOptions[0] ?? 'GATE_FUTURE_KORU_USDT';
   const venue: Venue = parseSymbolInfo(effectiveSym)?.venue ?? 'GATE';
-  const removeLocked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
+  const removeLocked = vm.anyOccupied || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
   const exposure = account && (account.openOrders.length > 0 ||
     VENUES.some(v => !new Decimal(account.positions[v]).isZero()) ||
     Object.values(account.positionsBySymbol ?? {}).some(q => !new Decimal(q).isZero()));
@@ -74,13 +74,13 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
     </div>
     <div className="panel-body">
       {account && <>
-        <div className="cx-line">
+        {!vm.switchingPair && <div className="cx-line">
           <span>账户净值 <b>{num(account.equity, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>初始保证金 <b>{num(account.initialMargin, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>可用保证金 <b>{num(account.available, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>读取于 {stamp(account.at)}</span>
-        </div>
-        <div className="cx-positions">
+        </div>}
+        {!vm.switchingPair && <div className="cx-positions">
           {levOptions.slice(0, 6).map(sym => {
             const p = parseSymbolInfo(sym);
             const pos = accountPosFor(account, sym);
@@ -90,7 +90,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             const label = isLegSym && p ? `${VENUE[p.venue]} · ${lev}× · 实仓 / 本模块（股）` : `${p ? `${VENUE[p.venue]} ${p.base}` : sym} · ${lev}× · 实仓 / 本模块`;
             return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
           })}
-        </div>
+        </div>}
         {!vm.marketOnly && <><form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
@@ -112,13 +112,13 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
           <button type="submit" className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>
         </form>
         <div className="cx-line" role="status">
-          {change.detail && <span>{change.detail}</span>}
+          {!vm.switchingPair && change.detail && <span>{change.detail}</span>}
           <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || '只调整所选合约，不改变持仓股数。'}</span>
         </div></>}
       </>}
       <details>
         <summary>更换密钥 · 只允许同一 UID 重新验证，原任务和归属不变</summary>
-        {state.job?.status === 'running' ? <small>更换密钥前请先暂停任务。</small> : <CredentialsForm vm={vm} version={version} />}
+        {vm.anyRunning ? <small>更换密钥前请先暂停任务。</small> : <CredentialsForm vm={vm} version={version} />}
       </details>
     </div>
   </section>;

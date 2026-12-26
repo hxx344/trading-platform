@@ -9,6 +9,8 @@ import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evide
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
 import { requiredMarginForGenericLeg } from './pair-pricing.ts';
+import { riskHeld } from './pricing.ts';
+import { recordRebalanceCost } from './portfolio-cost.ts';
 import { pickTierForNotional, readAccountAfterGenericSettled } from './generic-exec.ts';
 import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireTradingPair } from './guards.ts';
 import { conflict, flat, type Book, type Ledger } from './ledger.ts';
@@ -278,7 +280,8 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const tiersB = (account ? accountRisksFor(account, pair.legB.symbol) : undefined) ?? market.short.rule?.tiers;
   const posMaxB = account ? accountMaxLevFor(account, pair.legB.symbol) : undefined;
   const tierCap = computeSafeTierCapUsd(tiersB, levB, posMaxB);
-  const tierHeadroom = tierCap ? D.max(0, tierCap.minus(legBNotional)) : null;
+  const accountBNotional = riskHeld(account, pair.legB.symbol, absB).times(markB).times(fxB);
+  const tierHeadroom = tierCap ? D.max(0, tierCap.minus(accountBNotional)) : null;
 
   const absDelta = deltaB.abs();
   const absDrift = driftPct.abs();
@@ -351,7 +354,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   let cappedReason: string | null = null;
   if (korea) {
     const spent = input.daily?.date === closeInfo.nyDate ? input.daily.added : '0';
-    ewyRoom = D.min(config.maxEwyUsd == null ? Infinity : new D(config.maxEwyUsd).minus(legBNotional),
+    ewyRoom = D.min(config.maxEwyUsd == null ? Infinity : new D(config.maxEwyUsd).minus(accountBNotional),
       config.maxDailyAddUsd == null ? Infinity : new D(config.maxDailyAddUsd).minus(spent));
     if (ewyRoom.lt(maxSafeAddUsd)) {
       cappedByRisk = true;
@@ -362,7 +365,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   if (maxSafeAddUsd.gt(tierHeadroom)) {
     maxSafeAddUsd = tierHeadroom;
     cappedByRisk = true;
-    const tierInfo = pickTierForNotional(tiersB, targetBNotional);
+    const tierInfo = pickTierForNotional(tiersB, accountBNotional.plus(deltaB));
     cappedReason = tierInfo
       ? `加满将进入第 ${tierInfo.tier} 档（上限 ${tierInfo.maxLeverage}×，当前 ${levB}×），已按安全缓冲封顶`
       : '触及单腿杠杆降档红线，已安全封顶';
@@ -439,12 +442,13 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const px = side === 'BUY'
     ? down(new D(market.short.ask).times(new D(1).plus(slip)), ruleB.tick)
     : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick);
-  const unit = pair.navQtyRatio ? D.max(markB, px, market.short.bid) : korea ? D.max(markB, px) : markB;
+  const shared = !accountBNotional.eq(legBNotional);
+  const unit = pair.navQtyRatio || shared ? D.max(markB, px, market.short.bid) : korea ? D.max(markB, px) : markB;
   const targetQty = absDelta.div(markB.times(fxB));
   const room = korea || pair.navQtyRatio ? D.max(0, D.min(ewyRoom, tierHeadroom, marginCapUsd, market.short.capacity ?? Infinity,
     account.openBlocked ? 0 : Infinity)) : maxSafeAddUsd;
   const rawQty = D.min(targetQty, room.div(unit.times(fxB)));
-  if ((korea || pair.navQtyRatio) && rawQty.lt(targetQty) && !cappedByRisk) {
+  if ((korea || pair.navQtyRatio || shared) && rawQty.lt(targetQty) && !cappedByRisk) {
     cappedByRisk = true;
     cappedReason = '已按保护价和可用额度封顶';
   }
@@ -463,7 +467,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
       cappedReason: cappedReason ?? `封顶后可加量 ${orderQty.toFixed()} 低于最小下单量 ${minB.toFixed()}`,
     };
   }
-  if (korea || pair.navQtyRatio) {
+  if (korea || pair.navQtyRatio || shared) {
     const issue = addRisk(input, market.short, orderQty, px, absB, side, korea);
     if (issue) return { ...filled, ready: false, blockedReason: issue };
   }
@@ -486,7 +490,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   };
 }
 
-function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: Decimal, held: Decimal,
+function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: Decimal, own: Decimal,
   side: 'BUY' | 'SELL', ewy: boolean) {
   const { account, config, now, market, daily } = input;
   if (!account || !q.symbol || !q.rule || !q.mark || !market || account.openBlocked || q.capacityError
@@ -498,6 +502,7 @@ function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: De
   const rate = fxRateForCoin(quoteCoin, account.assetPrices);
   if (!rate) return `缺少 ${quoteCoin ?? '计价币'} 估值`;
   const worst = D.max(q.mark, limit, q.bid ?? 0).times(qty).times(rate);
+  const held = riskHeld(account, q.symbol, own);
   const total = held.times(q.mark).times(rate).plus(worst);
   if (!lev || !cap || total.gt(cap) || (q.capacity != null && worst.gt(q.capacity))) return '最坏成交额超过档位或开仓容量';
   const needed = requiredMarginForGenericLeg({ side, markUsd: new D(q.mark).mul(rate), limitUsd: limit.mul(rate), shares: qty,
@@ -807,6 +812,7 @@ export async function verifyHandoffRebalanceConflict({ book, now, client, pause 
 }
 
 function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: Order, now: number, auto: boolean, keepArmForAdl = false) {
+  recordRebalanceCost(draft, order);
   const sym = pending.intent.symbol ?? '';
   const filled = new D(order.filled);
   if (filled.gt(0) && sym) {

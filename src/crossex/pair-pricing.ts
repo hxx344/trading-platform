@@ -17,7 +17,7 @@ import {
   resolveMakerLeg,
   resolvePair,
 } from './pair.ts';
-import { marketIssue, quoteErrors, type Margin, type Pricing } from './pricing.ts';
+import { marketIssue, quoteErrors, riskHeld, type Margin, type Pricing } from './pricing.ts';
 import { isMakerMode, type Account, type PairConfig, type Plan } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
@@ -566,8 +566,8 @@ export function computePairPricing(
   const levB = account ? (accountLevFor(account, legB.symbol) ?? plan.legBLeverage ?? plan.shortLeverage) : (plan.legBLeverage ?? plan.shortLeverage);
   const tiersA = (account ? accountRisksFor(account, legA.symbol) : undefined) ?? qA.rule.tiers;
   const tiersB = (account ? accountRisksFor(account, legB.symbol) : undefined) ?? qB.rule.tiers;
-  const existingA = ownedA;
-  const existingB = ownedB;
+  const existingA = riskHeld(account, legA.symbol, ownedA);
+  const existingB = riskHeld(account, legB.symbol, ownedB);
   let remainingB: Decimal;
   if (opening) {
     remainingB = (fxA && fxB) || pair.ratioMode === 'qty'
@@ -667,8 +667,8 @@ export function computePairPricing(
       result.errors.push('首腿本批名义额超过未对冲上限，请降低每批上限');
     }
     if (opening) {
-      const target = existingA.plus(nextA).mul(qA.mark).mul(3);
-      const actual = existingB.plus(nextB).mul(qB.mark);
+      const target = ownedA.plus(nextA).mul(qA.mark).mul(3);
+      const actual = ownedB.plus(nextB).mul(qB.mark);
       if (actual.minus(target).abs().mul(100).gt(target.mul(driftLimitPct))) {
         result.errors.push('本批后名义偏离超过 2%，请调整数量或先对齐持仓');
       }
@@ -695,7 +695,7 @@ export function pairWaitRisk(
   account: Account | null,
   ownedMap: Readonly<Record<string, string>>,
   done: string,
-  partial?: { available?: string; risks: Account['risks']; risksBySymbol?: Account['risksBySymbol'] },
+  partial?: { available?: string; risks: Account['risks']; risksBySymbol?: Account['risksBySymbol']; peerPositionsBySymbol?: Account['peerPositionsBySymbol'] },
 ): string | undefined {
   const pair = resolvePair(plan);
   const { legA, legB } = pair;
@@ -747,8 +747,8 @@ export function pairWaitRisk(
     (isLegacyVenue(legB.venue) && legB.symbol === legacyKoruSymbol(legB.venue) ? partial?.risks[legB.venue] : undefined);
   const tiersA = (account ? accountRisksFor(account, legA.symbol) : undefined) ?? partialTierA ?? qA.rule.tiers;
   const tiersB = (account ? accountRisksFor(account, legB.symbol) : undefined) ?? partialTierB ?? qB.rule.tiers;
-  const existingA = new D(ownedMap[legA.symbol] ?? '0').abs();
-  const existingB = new D(ownedMap[legB.symbol] ?? '0').abs();
+  const existingA = riskHeld(account ?? partial, legA.symbol, new D(ownedMap[legA.symbol] ?? '0').abs());
+  const existingB = riskHeld(account ?? partial, legB.symbol, new D(ownedMap[legB.symbol] ?? '0').abs());
   const posMaxA = account && existingA.gt(0) ? accountMaxLevFor(account, legA.symbol) : undefined;
   const posMaxB = account && existingB.gt(0) ? accountMaxLevFor(account, legB.symbol) : undefined;
   if (posMaxA === null || posMaxB === null) return '持仓杠杆上限无效，请刷新后核对';

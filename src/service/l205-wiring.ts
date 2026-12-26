@@ -298,7 +298,15 @@ interface OilRulesViewShape {
 }
 
 export function wireL205Arbiter(sources: L205WiringSources, options: L205ArbiterOptions = {}): L205Wiring {
-  const arbiter = createL205Arbiter({ ...options, readExecutorQuotas: () => readExecutorQuotas(sources.executorDb()) });
+  const arbiter = createL205Arbiter({ ...options, readExecutorQuotas: () => {
+    const entries = readExecutorQuotas(sources.executorDb());
+    for (const q of sources.crossEx()?.pendingQuotas?.() ?? []) {
+      if (!Number.isFinite(q.notionalUsd) || q.notionalUsd <= 0) throw new Error('CrossEx 未决批次额度无效');
+      entries.push({ module: 'crossex', notionalUsd: q.notionalUsd, reservationId: q.reservationId,
+        accounts: new Set(['gate', 'gate-crossex'].map(v => normalizeL205AccountKey(v, q.uid))) });
+    }
+    return entries;
+  } });
   const bitgetKoruQuotaReservations = new Map<string, string>();
   const bitgetKoruAccountKey = (venue: string, uid: string, environment?: string): string => {
     const trimmed = uid.trim();
@@ -1172,7 +1180,8 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         reason: 'CrossEx 开仓批次',
       });
       if (!r.ok) throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
-      return () => { arbiter.releaseQuota(r.reservationId); };
+      return Object.assign(() => { arbiter.releaseQuota(r.reservationId); },
+        { renew: () => arbiter.extendQuota(r.reservationId), reservationId: r.reservationId });
     }
     const q = arbiter.checkOrderQuota({
       module: 'crossex',

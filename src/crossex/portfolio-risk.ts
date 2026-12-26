@@ -1,0 +1,261 @@
+import { active, D, isFlat } from './guards.ts';
+import { conflict, digest, type Ledger, type LedgerStore } from './ledger.ts';
+import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
+  pairKey, quoteCoinOf, resolvePair, signedFactor, supportsMinSpread } from './pair.ts';
+import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
+import type { Account, Intent, PairConfig, PortfolioRow, PortfolioView } from './types.ts';
+import type { Market } from './market.ts';
+import type { Pricing } from './pricing.ts';
+import { isPairCleanlyMatched } from './generic-exec.ts';
+import { groupPnlUsd } from './portfolio-cost.ts';
+
+export const currentPair = (s: Ledger) => s.activePair ?? (s.job ? resolvePair(s.job.plan) : undefined);
+export const unsettled = (s: Ledger) => Boolean(s.inBatch || s.job?.pending || s.job?.ioc || s.job?.pendingHedge ||
+  s.rebalance?.pending || s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending');
+export const occupied = (s: Ledger) => !!(active(s) || unsettled(s) || s.leverage || s.adl?.arm ||
+  s.rebalance?.config.enabled || !isFlat(s.owned, s.ownedBySymbol));
+export const legs = (p: PairConfig) => [p.legA, p.legB];
+const overlaps = (a: PairConfig, b: PairConfig) => legs(a).some(x => legs(b).some(y => x.symbol === y.symbol));
+const fresh = (at: number, now: number) => at <= now && at > now - 6000;
+type Amount = InstanceType<typeof D>;
+type Reservation = NonNullable<Ledger['reservation']>;
+type Release = (() => void) & { renew?: () => boolean; reservationId?: string };
+interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amount }
+
+export function portfolioRisk(store: LedgerStore, now: () => number) {
+  const prices = new Map<string, Market>();
+  const running = new Map<string, PairConfig>();
+  const quotes = new Map<string, Snapshot>();
+  const balances = new Map<string, Account>();
+  // A peer may finish between two reads. A quote based on the older balance
+  // cannot consume that peer's just-released margin before a post-fill read.
+  const settled = new Map<string, { at: number; amount: Amount }>();
+  const holds = new Map<string, { release: Release; renewedAt: number; lost: boolean }>();
+  let last: Account | undefined;
+  const primary = () => store.rows.get('primary')!.state;
+  const config = () => primary().portfolio ?? { version: 0, limits: defaultLimits, saved: [] };
+  const version = () => Number.parseInt(digest(JSON.stringify([config().version, [...store.rows].map(([id, {state}]) =>
+    [id, state.job?.id, state.job?.status, state.job?.validUntil, state.rebalance?.config.enabled,
+      state.adl?.arm?.since]).sort()])).slice(0, 12), 16);
+  const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
+  const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
+  const total = (except: string, field: 'margin' | 'usd') => {
+    let value = new D(0);
+    for (const key of new Set([...store.rows.keys(), ...store.reservations.keys()])) {
+      if (key !== except) value = value.plus(reservation(key)?.[field] ?? '0');
+    }
+    return value;
+  };
+  function observe(id: string, account: Account) {
+    if (account.uid !== primary().binding?.uid || !fresh(account.at, now())) return;
+    balances.set(id, account);
+    if (!last || last.at <= account.at) last = account;
+  }
+  function record(pair: PairConfig, m: Market) {
+    if (!m.gate || !m.short || (m.gate.symbol && m.gate.symbol !== pair.legA.symbol) ||
+        (m.short.symbol && m.short.symbol !== pair.legB.symbol)) return;
+    const key = pairKey(pair);
+    if (prices.size >= 128 && !prices.has(key)) prices.delete(prices.keys().next().value!);
+    prices.set(key, m);
+  }
+  function priceRisk(id: string, p: Pricing, m: Market, account: Account) {
+    const s = store.rows.get(id)?.state;
+    const pair = s && currentPair(s);
+    quotes.delete(id);
+    if (!pair) return;
+    record(pair, m);
+    if (!p.requiredMargin || !p.next || !p.gateLimit || !(p.shortLimit ?? p.shortEstimate ?? m.short.mark)) return;
+    const a = fxRateForCoin(quoteCoinOf(pair.legA.symbol), account.assetPrices);
+    const b = fxRateForCoin(quoteCoinOf(pair.legB.symbol), account.assetPrices);
+    if (!a || !b) return;
+    const left = new D(p.next).times(D.max(p.gateLimit, m.gate.mark ?? '0')).times(a);
+    const right = new D(p.nextB ?? p.next).times(D.max(p.shortLimit ?? p.shortEstimate ?? '0', m.short.mark ?? '0')).times(b);
+    quotes.set(id, { at: account.at, margin: new D(p.requiredMargin), gross: left.plus(right), available: new D(account.available) });
+  }
+  function mark(symbol: string, p: PairConfig) {
+    const a = last && fresh(last.at, now()) ? last : undefined;
+    const fx = fxRateForCoin(quoteCoinOf(symbol), a?.assetPrices);
+    if (!fx) return null;
+    const m = prices.get(pairKey(p));
+    const q = p.legA.symbol === symbol ? m?.gate : m?.short;
+    const price = q && q.mark && fresh(q.markAt, now()) ? q.mark : a && accountDetailFor(a, symbol)?.markPrice;
+    if (!price || !new D(price).gt(0)) return null;
+    return new D(price).times(fx);
+  }
+  function exposure(s: Ledger): Amount | null {
+    let sum = new D(0);
+    const pair = currentPair(s);
+    for (const [sym, qty] of Object.entries(ownedSymbolMap(s.owned, s.ownedBySymbol))) {
+      if (new D(qty).isZero()) continue;
+      if (!pair || !legs(pair).some(l => l.symbol === sym)) return null;
+      const price = mark(sym, pair);
+      if (!price) return null;
+      sum = sum.plus(price.times(qty).abs());
+    }
+    return sum;
+  }
+  function aggregate() {
+    let sum = new D(0);
+    for (const { state } of store.rows.values()) {
+      const value = exposure(state);
+      if (value === null) return null;
+      sum = sum.plus(value);
+    }
+    return sum;
+  }
+  function canShare(id: string, pair: PairConfig, dividend = false) {
+    for (const [, { state: s }] of peers(id)) {
+      if (dividend || s.dividendPosition || (active(s) && s.job?.plan.dividendMandate)) throw conflict(error.exclusive);
+      const other = currentPair(s);
+      if (!other) throw conflict(error.unknown);
+      if (pairKey(pair) === pairKey(other)) throw conflict(error.shared);
+      if (legs(pair).some(x => legs(other).some(y => x.symbol === y.symbol && x.side !== y.side))) throw conflict(error.shared);
+      if (Object.entries(ownedSymbolMap(s.owned, s.ownedBySymbol)).some(([sym, qty]) =>
+        !new D(qty).isZero() && !legs(other).some(l => l.symbol === sym && new D(qty).times(signedFactor(l.side)).gt(0)))) {
+        throw conflict(error.unknown);
+      }
+    }
+  }
+  function enter(id: string, s: Ledger) {
+    const p = currentPair(s);
+    if (!p) return true;
+    const opening = s.job?.status === 'running' && s.job.plan.action === 'open' && !unsettled(s);
+    if (running.has(id) || (opening && running.size >= config().limits.concurrency)) return false;
+    for (const [other, pair] of running) if (other !== id && overlaps(pair, p)) return false;
+    for (const [, { state: peer }] of peers(id)) {
+      const other = currentPair(peer);
+      if (other && overlaps(other, p) && unsettled(peer) && !unsettled(s)) return false;
+    }
+    running.set(id, p);
+    return true;
+  }
+  function release(id: string) {
+    const hold = holds.get(id);
+    const taken = store.reservations.get(id);
+    if (taken && peers(id).length) {
+      const prior = settled.get(id);
+      settled.set(id, { at: now(), amount: new D(taken.margin).plus(prior && fresh(prior.at, now()) ? prior.amount : 0) });
+    }
+    holds.delete(id);
+    store.reservations.delete(id);
+    hold?.release();
+  }
+  function leave(id: string) {
+    running.delete(id);
+    quotes.delete(id);
+    const state = store.rows.get(id)?.state;
+    if (!state || !unsettled(state)) release(id);
+  }
+  function renew() {
+    for (const hold of holds.values()) {
+      if (!hold.release.renew || hold.lost || now() - hold.renewedAt < 15_000) continue;
+      try { hold.lost = !hold.release.renew(); } catch { hold.lost = true; }
+      hold.renewedAt = now();
+    }
+  }
+  function reserve(id: string, pair: PairConfig, amount: number | null, take: boolean, acquire: () => Release | void) {
+    if (!take) return acquire();
+    if (!amount || !Number.isFinite(amount) || amount <= 0) throw conflict(error.unknown);
+    const s = store.rows.get(id)?.state;
+    const peersNow = peers(id);
+    canShare(id, pair, Boolean(s?.job?.plan.dividendMandate));
+    if (peersNow.some(([key, {state}]) => state.leverage || store.blocked.get(key)?.() || holds.get(key)?.lost ||
+        (unsettled(state) && !reservation(key) && !state.rebalance?.pending?.intent.reduceOnly && state.job?.plan.action !== 'close'))) {
+      throw conflict(error.unknown);
+    }
+    const quote = quotes.get(id);
+    const known = quote && fresh(quote.at, now()) ? quote : undefined;
+    const gross = D.max(known?.gross ?? 0, new D(amount).times(isLegacyKoruPair(pair) ? 2 : 1));
+    const margin = D.max(known?.margin ?? gross, 0);
+    const { maxTotalUsd, maxPairUsd } = config().limits;
+    if (+maxTotalUsd > 0 || +maxPairUsd > 0) {
+      const held = s ? exposure(s) : new D(0);
+      const all = aggregate();
+      if (held === null || (+maxTotalUsd && all === null)) throw conflict(error.unknown);
+      if ((+maxPairUsd && held.plus(gross).gt(maxPairUsd)) ||
+          (+maxTotalUsd && all!.plus(total(id, 'usd')).plus(gross).gt(maxTotalUsd))) throw conflict(error.quota);
+    }
+    const snapshot = balances.get(id);
+    let debit = total(id, 'margin');
+    for (const [key, recent] of settled) {
+      if (key !== id && fresh(recent.at, now()) && recent.at >= Math.min(snapshot?.at ?? 0, known?.at ?? Infinity)) {
+        debit = debit.plus(recent.amount);
+      }
+    }
+    if (peersNow.length && (!snapshot || !fresh(snapshot.at, now()) || !last || !fresh(last.at, now()) ||
+      margin.plus(debit).gt(D.min(snapshot.available, last.available)) || known?.available.lt(margin))) throw conflict(error.reserve);
+    if (holds.has(id)) throw conflict(error.busy);
+    const releaseQuota = acquire();
+    if (releaseQuota) holds.set(id, { release: releaseQuota, renewedAt: now(), lost: false });
+    store.reservations.set(id, { usd: gross.toFixed(), margin: margin.toFixed(), notionalUsd: amount,
+      ...(releaseQuota?.reservationId ? { reservationId: releaseQuota.reservationId } : {}) });
+    return () => {
+      const current = store.rows.get(id)?.state;
+      if (!current?.job?.pending && !current?.job?.ioc && !current?.rebalance?.pending) release(id);
+    };
+  }
+  function guardOrder(id: string, s: Ledger, intent: Intent) {
+    const p = currentPair(s);
+    if (!p) throw conflict(error.changed);
+    const sym = intentSymbol(intent);
+    const leg = legs(p).find(x => x.symbol === sym);
+    if (!leg || (intent.side === 'BUY') !== ((leg.side === 'LONG') !== intent.reduceOnly)) throw conflict(error.changed);
+    if (intent.reduceOnly && new D(intent.qty).gt(new D(ownedQtyFor(s, sym)).abs())) throw conflict(error.shared);
+    for (const [key, other] of running) if (key !== id && overlaps(other, p)) throw conflict(error.shared);
+    for (const [, {state}] of peers(id)) {
+      const other = currentPair(state);
+      if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) throw conflict(error.shared);
+      if (!intent.reduceOnly && state.leverage) throw conflict(error.unknown);
+    }
+    if (!intent.reduceOnly && holds.get(id)?.lost) throw conflict(error.unknown);
+  }
+  function view(): PortfolioView {
+    const { limits, saved } = config();
+    const groups = new Map(saved.map(pair => [pairKey(pair), pair]));
+    for (const {state} of store.rows.values()) {
+      const p = currentPair(state);
+      if (p && (occupied(state) || state.job?.status === 'completed' || state.job?.status === 'stopped')) groups.set(pairKey(p), p);
+    }
+    const pairs: PortfolioRow[] = [];
+    for (const [key, pair] of groups) {
+      const row = [...store.rows].find(([,r]) => currentPair(r.state) && pairKey(currentPair(r.state)!) === key);
+      const s = row?.[1].state;
+      const m = prices.get(key);
+      const at = m && Math.abs(m.gate.at - m.short.at) <= 2000 ? Math.min(m.gate.at, m.short.at) : null;
+      let spreadBps: string | null = null;
+      if (m && at && fresh(at, now()) && fresh(m.gate.at, now()) && fresh(m.short.at, now()) && supportsMinSpread(pair) &&
+          quoteCoinOf(pair.legA.symbol) === quoteCoinOf(pair.legB.symbol)) {
+        const buy = pair.legA.side === 'LONG' ? m.gate.ask : m.short.ask;
+        const sell = pair.legA.side === 'SHORT' ? m.gate.bid : m.short.bid;
+        if (buy && sell && +buy > 0 && +sell > 0) spreadBps = new D(sell).div(buy).minus(1).times(10000).toFixed(2);
+      }
+      const ownedA = s ? ownedQtyFor(s, pair.legA.symbol) : '0', ownedB = s ? ownedQtyFor(s, pair.legB.symbol) : '0';
+      let pnl: Amount | null = new D(0);
+      for (const l of legs(pair)) {
+        const qty = l === pair.legA ? ownedA : ownedB;
+        if (!+qty) continue;
+        const held = [...store.rows.values()].reduce((sum, row) => sum.plus(ownedQtyFor(row.state, l.symbol)), new D(0));
+        const part = s && last && fresh(last.at, now()) && held.eq(accountPosFor(last, l.symbol))
+          ? groupPnlUsd(s, last, l.symbol) : null;
+        if (part == null) { pnl = null; break; }
+        pnl = pnl.plus(part);
+      }
+      pairs.push({ key, pair, saved: saved.some(p => pairKey(p) === key), revision: row?.[1].revision ?? 0,
+        ownedA, ownedB, job: s?.job ?? null, residual: !!s && !isPairCleanlyMatched(s, pair), pending: !!s && unsettled(s),
+        adl: !!s?.adl?.arm, rebalance: !!s?.rebalance?.config.enabled, reservedUsd: row && reservation(row[0])?.margin || '0',
+        exposureUsd: s ? exposure(s)?.toFixed(2) ?? null : '0', pnlUsd: pnl?.toFixed(2) ?? null, spreadBps, at,
+        ...(s?.costs && { realizedByCoin: s.costs.incompleteRealized ? null : s.costs.realizedByCoin,
+          feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
+        notice: s?.notice ?? null });
+    }
+    return { version: version(), limits, pairs, exposureUsd: aggregate()?.toFixed(2) ?? null, reservedUsd: total('', 'margin').toFixed(2) };
+  }
+  return { observe, config, version, record, priceRisk, reserve, guardOrder, enter, leave, renew, canShare, view, peers,
+    pendingQuotas: () => [...store.rows.values()].flatMap(({state}) => {
+      const q = state.reservation;
+      if (!q || !state.binding || !unsettled(state)) return [];
+      return [{ uid: state.binding.uid, notionalUsd: q.notionalUsd, reservationId: q.reservationId }];
+    }),
+    availableDebit: (id: string) => total(id, 'margin').toFixed(),
+    latest: () => last, reset() { last = undefined; quotes.clear(); balances.clear(); settled.clear(); } };
+}

@@ -1,0 +1,351 @@
+import Decimal from '../vendor/decimal.mjs';
+import {
+  accountOrderVerified, AccountDataError, classify, cleanMakerFields, makerBase, portfolioReadOptions,
+  projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
+} from './client.ts';
+import type { Ledger } from './ledger.ts';
+import { intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, parseSymbolInfo, resolvePair } from './pair.ts';
+import { adlPeerOwned } from './portfolio-adl.ts';
+import { groupDetail } from './portfolio-cost.ts';
+import type { PrivatePush } from './private-stream.ts';
+import { isMakerTif, isMarketOrder, LEGACY_VENUES, type Account, type CrossExClient, type Intent, type Order, type PositionDetail } from './types.ts';
+
+export interface PortfolioAccountContext {
+  self: () => Readonly<Ledger>;
+  peers: () => readonly Readonly<Ledger>[];
+  availableDebit: () => string;
+  observe: (account: Account) => void;
+}
+
+const D = Decimal.clone({ precision: 144 });
+type Positions = Pick<Account, 'positions' | 'positionsBySymbol' | 'peerPositionsBySymbol'>;
+type Pending = {
+  intent: Intent; id: string | null; credited: string; floor: string;
+  conflict: boolean; sentAt: number | null;
+};
+type Source = Readonly<Ledger>;
+type Row = Record<string, unknown>;
+const mismatch = 'CrossEx 共享仓位与组合归属不符，请先核实实仓和原单';
+const inconsistent = 'CrossEx 组合委托身份或成交证据冲突，请按原号核实';
+
+function requireFact(value: unknown, message: string): asserts value {
+  if (!value) throw new AccountDataError(message);
+}
+
+function quantity(value: unknown) {
+  requireFact(typeof value === 'string' && /^-?\d{1,30}(?:\.\d{1,36})?$/.test(value), mismatch);
+  return new D(value);
+}
+
+function pending(s: Source): Pending[] {
+  const items: Pending[] = [];
+  const { job, iocEvidence: ioc } = s;
+  if (job?.pending) items.push({
+    intent: job.pending, id: s.pendingId, sentAt: s.pendingAt,
+    credited: isMakerTif(job.pending.tif) ? job.makerFilled ?? '0' : '0',
+    floor: s.pendingFill, conflict: !!(s.pendingConflict || s.pendingIdentityConflict || s.pendingOrderRegressed),
+  });
+  if (job?.ioc) items.push({
+    intent: job.ioc, id: ioc?.pendingId ?? null, sentAt: s.pendingAt,
+    credited: '0', floor: ioc?.pendingFill ?? '0',
+    conflict: !ioc || !!(ioc.pendingConflict || ioc.pendingIdentityConflict || ioc.pendingOrderRegressed),
+  });
+  const reb = s.rebalance?.pending;
+  if (reb) items.push({
+    intent: reb.intent, id: reb.orderId, sentAt: reb.sentAt,
+    credited: '0', floor: reb.filled, conflict: reb.conflict || !!reb.orderRegressed,
+  });
+  return items;
+}
+
+function signFor(s: Source, key: string) {
+  const pair = s.activePair ?? (s.job ? resolvePair(s.job.plan) : undefined);
+  const leg = pair && [pair.legA, pair.legB].find(l => l.symbol === key);
+  return leg && (leg.side === 'LONG' ? 1 : -1);
+}
+
+function ownership(context: PortfolioAccountContext, uid: string, adl = false) {
+  const self = context.self(), peers = context.peers();
+  const held = new Map<string, Decimal>();
+  const moving = new Map<string, Pending>();
+  const ownOrders = pending(self);
+  const active: Pending[] = [];
+  const settled: Order[] = [];
+  for (const peer of peers) {
+    requireFact(peer !== self && peer.binding?.uid === uid && self.binding?.uid === uid &&
+      peer.binding.fingerprint === self.binding.fingerprint && peer.bindingVersion === self.bindingVersion,
+    'CrossEx 组合账户身份或连接代次不一致');
+    for (const [key, value] of Object.entries(ownedSymbolMap(peer.owned, peer.ownedBySymbol))) {
+      const amount = quantity(adl ? adlPeerOwned(peer, key) : value);
+      if (amount.isZero()) continue;
+      const other = held.get(key) ?? new D(0);
+      const sign = signFor(peer, key);
+      requireFact(sign && other.times(amount).gte(0) && amount.times(sign).gt(0), mismatch);
+      held.set(key, other.plus(amount));
+    }
+    for (const item of pending(peer)) {
+      const { intent, conflict } = item;
+      const key = intentSymbol(intent);
+      const side = (intent.side === 'BUY' ? 1 : -1) * (intent.reduceOnly ? -1 : 1);
+      const owned = quantity(ownedQtyFor(peer, key));
+      requireFact(!conflict && peer.inBatch && intent.text && !moving.has(key) &&
+        parseSymbolInfo(key)?.venue === intent.venue && signFor(peer, key) === side &&
+        quantity(intent.qty).gt(0) && quantity(item.credited).gte(0) && quantity(item.credited).lte(intent.qty) &&
+        (!intent.reduceOnly || quantity(intent.qty).minus(item.credited).lte(owned.abs())) &&
+        quantity(item.floor).gte(0) && quantity(item.floor).lte(intent.qty), inconsistent);
+      active.push(item);
+      moving.set(key, item);
+    }
+    if (peer.job) settled.push(...peer.job.lastOrders);
+  }
+  return { self, held, moving, ownOrders, active, settled };
+}
+type Ownership = ReturnType<typeof ownership>;
+
+function sameOrder(order: Order, item: Pending) {
+  const { intent, id, credited, floor, sentAt } = item;
+  const samePrice = isMarketOrder(intent) ? order.price === '' && intent.price === '' :
+    quantity(order.price).gt(0) && quantity(order.price).eq(intent.price);
+  if (!accountOrderVerified(order) || !samePrice || order.terminal || !order.id || order.id !== id ||
+      !order.text || order.text !== intent.text || intentSymbol(order) !== intentSymbol(intent) ||
+      order.venue !== intent.venue || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly ||
+      (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
+      !quantity(order.qty).eq(intent.qty) || !Number.isSafeInteger(order.at) || order.at <= 0 ||
+      (sentAt && order.at < sentAt - 1000) || order.rejection || order.rejectionCode) return false;
+  const filled = quantity(order.filled);
+  if (filled.lt(credited) || filled.lt(floor) || filled.gte(intent.qty)) return false;
+  if (filled.isZero()) return (order.status === 'NEW' || order.status === 'OPEN') && order.average === null;
+  return order.status === 'PARTIALLY_FILLED' && quantity(order.average).gt(0) && (isMarketOrder(intent) ||
+    (order.side === 'BUY' ? new D(order.average!).lte(intent.price) : new D(order.average!).gte(intent.price)));
+}
+
+// Never drop a second record sharing either identifier, even on another symbol.
+function retainOrders(orders: Order[], scope: Ownership) {
+  if (!orders.length || !scope.active.length) return orders;
+  const ids = new Set<string>(), texts = new Set<string>();
+  const result = orders.filter(order => {
+    const hits = scope.active.filter(p => order.id === p.id || order.text === p.intent.text);
+    if (!hits.length) return true;
+    requireFact(hits.length === 1 && !ids.has(order.id) && !texts.has(order.text) &&
+      !scope.ownOrders.some(p => order.id === p.id || order.text === p.intent.text) &&
+      !scope.self.job?.lastOrders.some(p => p.id === order.id || p.text === order.text) &&
+      sameOrder(order, hits[0]), inconsistent);
+    ids.add(order.id);
+    texts.add(order.text);
+    return false;
+  });
+  return result.length === orders.length ? orders : result;
+}
+
+function share(key: string, actual: Decimal, scope: Ownership, adl: boolean) {
+  const { self, held, moving } = scope;
+  const peer = held.get(key) ?? new D(0);
+  const own = quantity(ownedQtyFor(self, key));
+  const live = moving.get(key);
+  if (live) {
+    // A disjoint in-flight leg can move within the uncredited balance of its
+    // exact persisted order. This is an exclusion only, never a fill credit.
+    const { intent, id, credited } = live;
+    const delta = quantity(intent.qty).minus(credited).times(intent.side === 'BUY' ? 1 : -1);
+    const end = peer.plus(delta);
+    requireFact(own.isZero() && !scope.ownOrders.some(p => intentSymbol(p.intent) === key) &&
+      peer.times(end).gte(0) && (actual.eq(peer) || (id && actual.gte(D.min(peer, end)) && actual.lte(D.max(peer, end)))), mismatch);
+    return actual;
+  }
+  requireFact(peer.times(own).gte(0) && actual.times(peer).gt(0) && actual.abs().gte(peer.abs()), mismatch);
+  const remaining = actual.minus(peer);
+  if (!remaining.eq(own) && !adl) {
+    const local = scope.ownOrders.find(p => intentSymbol(p.intent) === key);
+    // A pending maker can be ahead of the last credited fill. Its own order
+    // handler still needs the real position to detect that situation.
+    requireFact(local && !local.conflict, mismatch);
+    const delta = quantity(local.intent.qty).minus(local.credited).times(local.intent.side === 'BUY' ? 1 : -1);
+    const end = own.plus(delta);
+    requireFact(remaining.gte(D.min(own, end)) && remaining.lte(D.max(own, end)), mismatch);
+  }
+  return peer;
+}
+
+function projectPositions(source: Positions, scope: Ownership, adl = false): Positions {
+  if (!scope.held.size && !scope.moving.size) return source;
+  const positions = { ...source.positions }, positionsBySymbol = { ...source.positionsBySymbol };
+  const peerPositionsBySymbol: Record<string, string> = {};
+  for (const key of new Set([...scope.held.keys(), ...scope.moving.keys()])) {
+    const venue = LEGACY_VENUES.find(v => legacyKoruSymbol(v) === key);
+    const actual = quantity(positionsBySymbol[key] ?? (venue ? positions[venue] : '0'));
+    if (venue) requireFact(actual.eq(positions[venue]), mismatch);
+    const other = share(key, actual, scope, adl);
+    if (other.isZero()) continue;
+    peerPositionsBySymbol[key] = other.toFixed();
+    positionsBySymbol[key] = actual.minus(other).toFixed();
+    if (venue) positions[venue] = positionsBySymbol[key];
+  }
+  return { positions, positionsBySymbol, peerPositionsBySymbol };
+}
+
+function projectDetails<K extends string>(self: Source, details: Partial<Record<K, PositionDetail>> | undefined,
+  symbol: (key: K) => string, result: Positions) {
+  if (!details) return;
+  const projected = { ...details };
+  for (const key of Object.keys(details) as K[]) {
+    const sym = symbol(key), detail = details[key];
+    if (!detail || !result.peerPositionsBySymbol?.[sym]) continue;
+    const qty = result.positionsBySymbol![sym];
+    const total = quantity(qty).plus(result.peerPositionsBySymbol[sym]);
+    requireFact(total.eq(detail.qty), mismatch);
+    if (qty === '0') { delete projected[key]; continue; }
+    // A common exchange position has one blended entry and one PnL. Neither
+    // identifies each group's cost, paid fees or realized funding.
+    const part: PositionDetail = { qty };
+    if (detail.markPrice !== undefined) part.markPrice = detail.markPrice;
+    if (detail.liqPrice !== undefined) part.liqPrice = detail.liqPrice;
+    if (detail.notional !== undefined) part.notional = new D(detail.notional).times(qty).div(total).toFixed();
+    projected[key] = { ...part, ...groupDetail(self, sym, part) };
+  }
+  return projected;
+}
+
+function reservation(amount: string) {
+  const cost = new D(amount);
+  requireFact(cost.isFinite() && cost.gte(0), 'CrossEx 组合保证金预留无法核实');
+  return cost;
+}
+
+// The remote balance can predate a reservation released during this read.
+function readContext(context: PortfolioAccountContext): PortfolioAccountContext {
+  const start = reservation(context.availableDebit());
+  return { ...context, availableDebit: () => D.max(start, reservation(context.availableDebit())).toFixed() };
+}
+
+function debit(value: string, amount: string) {
+  const cost = reservation(amount);
+  return cost.isZero() ? value : new D(value).minus(cost).toFixed();
+}
+
+export function projectAccount(raw: Account, context: PortfolioAccountContext, adl = false): Account {
+  context.observe(raw);
+  const scope = ownership(context, raw.uid, adl);
+  const available = debit(raw.available, context.availableDebit());
+  const openOrders = retainOrders(raw.openOrders, scope);
+  const positions = projectPositions(raw, scope, adl);
+  if (makerBase(raw)?.auditMaker) {
+    const allowed = new Set([legacyKoruSymbol('GATE'), legacyKoruSymbol('BINANCE')]);
+    requireFact(Object.entries(positions.positionsBySymbol ?? {}).every(([s, qty]) => qty === '0' || allowed.has(s)),
+      '发现非本任务合约或无法核实的外部仓位，positions.position_qty 非零或无效');
+  }
+  if (positions === raw && openOrders === raw.openOrders && available === raw.available) return raw;
+  const next = { ...raw, ...positions, openOrders, available };
+  if (raw.positionDetails) next.positionDetails = projectDetails(scope.self, raw.positionDetails, legacyKoruSymbol, positions);
+  if (raw.positionDetailsBySymbol) next.positionDetailsBySymbol = projectDetails(scope.self, raw.positionDetailsBySymbol, key => key, positions) as Record<string, PositionDetail>;
+  projectAccountEvidence(raw, next);
+  return next;
+}
+
+function isPeerReport(row: Row, trade: boolean, uid: string, scope: Ownership) {
+  if (row.user_id !== uid || !cleanMakerFields(row) || (row.attribute != null && row.attribute !== 'COMMON') || !row.order_id) return false;
+  const text = row.text || row.client_order_id;
+  const matches = (id: string | null, intent: Intent) => row.order_id === id || text === intent.text;
+  if (scope.ownOrders.some(p => matches(p.id, p.intent)) || scope.self.job?.lastOrders.some(o => matches(o.id, o))) return false;
+  const active = scope.active.filter(p => matches(p.id, p.intent));
+  const settled = scope.settled.filter(o => o.terminal && matches(o.id, o));
+  if (active.length + settled.length !== 1) return false;
+  const final = settled[0];
+  const { id, intent } = active[0] ?? { id: final.id, intent: final };
+  if (!id || id !== row.order_id || intentSymbol(intent) !== row.symbol || row.side !== intent.side) return false;
+  const watch = { uid, intent, orderId: id, record() {} };
+  if (!trade) {
+    const parsed = pushedOrder(row, watch);
+    if (!accountOrderVerified(parsed)) return false;
+    if (!final) {
+      const { credited, floor, sentAt } = active[0];
+      return (!sentAt || parsed.at >= sentAt - 1000) && quantity(parsed.filled).gte(D.max(credited, floor));
+    }
+    return parsed.at <= final.at && quantity(parsed.filled).lte(final.filled) &&
+      (!parsed.terminal || (parsed.status === final.status && quantity(parsed.filled).eq(final.filled))) &&
+      (!quantity(parsed.filled).eq(final.filled) || (parsed.average === null ? final.average === null :
+        final.average !== null && quantity(parsed.average).eq(final.average)));
+  }
+  const { seen, conflict, other } = classify(watch, [{ row, trade }]);
+  const fact = seen[0];
+  return !conflict && !other && seen.length === 1 && !!fact.tradeId && !!fact.tradePrice && !!fact.at &&
+    !!fact.filled && quantity(fact.filled).gt(0) && !fact.conflict &&
+    (!active[0]?.sentAt || fact.at >= active[0].sentAt - 1000) &&
+    (!final || (fact.at <= final.at && quantity(fact.filled).lte(final.filled)));
+}
+
+function scopedPush(context: PortfolioAccountContext, notify: PrivatePush): PrivatePush {
+  return (channel, row, time) => {
+    const uid = context.self().binding?.uid;
+    if (!uid || !context.peers().length || channel === 'asset' || row.user_id !== uid || row.attribute === 'ADL') {
+      return notify(channel, row, time);
+    }
+    let projected = row;
+    try {
+      const scope = ownership(context, uid);
+      if (channel === 'position' && typeof row.symbol === 'string') {
+        const key = row.symbol;
+        if (scope.held.has(key) || scope.moving.has(key)) {
+          const actual = quantity(row.position_qty);
+          const own = actual.minus(share(key, actual, scope, false));
+          const venue = parseSymbolInfo(key)?.venue;
+          const sameContract = venue && (!row.exchange_type || row.exchange_type === venue) &&
+            (!row.business_type || row.business_type === 'FUTURE') && row.position_side === 'NONE' &&
+            (!row.position_mode || row.position_mode === 'SINGLE') && row.margin_mode === 'CROSS' && cleanMakerFields(row);
+          requireFact(sameContract, mismatch);
+          if (!signFor(scope.self, key) && own.isZero()) return;
+          projected = { ...row, position_qty: own.toFixed() };
+          if (!actual.isZero() && row.position_value != null) {
+            projected.position_value = quantity(row.position_value).times(own).div(actual).toFixed();
+          }
+        }
+      } else if ((channel === 'order' || channel === 'usertrades') && isPeerReport(row, channel === 'usertrades', uid, scope)) return;
+    } catch {
+      // Keep unverified order evidence intact. A conflicting shared quantity
+      // cannot be passed off as the local quantity even if the numbers match.
+      if (channel === 'position') projected = { ...row, position_qty: '' };
+    }
+    notify(channel, projected, time);
+  };
+}
+
+function projectError(error: unknown, context: PortfolioAccountContext, adl = false): never {
+  if (error instanceof TerminalOpenOrdersError && error.riskSnapshot) {
+    const next = projectAccount(error.riskSnapshot, context, adl);
+    if (next !== error.riskSnapshot) throw projectedTerminalError(error, next);
+  }
+  if (error instanceof ReadFailure) {
+    const veto = readVeto(error);
+    if (veto?.available !== undefined) veto.available = debit(veto.available, context.availableDebit());
+    if (veto && !veto.peerPositionsBySymbol && context.peers().length) {
+      const scope = ownership(context, context.self().binding?.uid ?? '');
+      veto.peerPositionsBySymbol = Object.fromEntries([...scope.held].map(([key, value]) => [key, value.toFixed()]));
+    }
+  }
+  throw error;
+}
+
+export function portfolioClient(raw: CrossExClient, context: PortfolioAccountContext): CrossExClient {
+  const client: CrossExClient = Object.create(raw);
+  client.account = async (watch, expected, options) => {
+    const current = readContext(context);
+    const opts = context.peers().length ? portfolioReadOptions(options, {
+      orders: (orders, uid) => retainOrders(orders, ownership(context, uid)),
+      positions: (observed, uid) => projectPositions(observed, ownership(context, uid)),
+    }) : options;
+    let account: Account;
+    try { account = await raw.account(watch, expected, opts); }
+    catch (error) { return projectError(error, current); }
+    return projectAccount(account, current);
+  };
+  if (raw.adlAccount) client.adlAccount = async opts => {
+    const current = readContext(context);
+    const multi = !!context.peers().length;
+    const snapshot = await raw.adlAccount!(multi ? { ...opts, allowStaleOpen: true } : opts)
+      .catch(error => projectError(error, current, true));
+    const account = projectAccount(snapshot.account, current, true);
+    if (multi && !opts?.allowStaleOpen && account.openOrders.length) throw new AccountDataError('CrossEx 仍有挂单，请先核对');
+    return account === snapshot.account ? snapshot : { ...snapshot, account };
+  };
+  if (raw.openMaker) client.openMaker = (notify, lost) => raw.openMaker!(scopedPush(context, notify), lost);
+  return client;
+}

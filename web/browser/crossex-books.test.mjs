@@ -102,7 +102,12 @@ test('CrossEx 双腿价差走势跟随 KORU 空腿，一档采样、过期断线
   await chart.getByText('KORU · 多 Gate / 空 OKX', { exact: true }).waitFor();
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   await send('OKX', 22, 20);
-  assert.equal((await path('open')).split('M').length, 2);
+  // 切组后可先看到 OKX 的 REST 首帧。模拟 WS 已在 22 秒后，应断线，不能带入 Binance 曲线。
+  const freshPath = await path('open');
+  assert.ok([1, 2].includes(freshPath.split('M').length - 1));
+  for (const segment of freshPath.split('M').slice(1)) {
+    assert.equal(new Set(segment.split('L')).size, 1, '每个孤立报价只能绘一个点');
+  }
   await range('30 天').click();
   await chart.getByText('有效 71 / 720 小时').waitFor();
   assert.equal(history.at(-1).pair.shortKey, 'okx:KORU-USDT-SWAP');
@@ -192,6 +197,9 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   flags.stale = false;
   await Promise.all([subscribed('OKX'), books.closed('BINANCE'), button('OKX').click()]);
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
+  await page.getByLabel('每腿参考金额').fill('500000');
+  await page.getByLabel('每批上限').fill('1518');
   assert.match(await cell('买一', 1).innerText(), /—/);
   assert.doesNotMatch(await cell('买一', 2).innerText(), /10\.03/);
   books.push('OKX', { ...snapshot(), hedge: book('10.09', '10.10') });

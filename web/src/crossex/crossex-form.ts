@@ -1,4 +1,5 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
+import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
@@ -27,13 +28,13 @@ export const VENUE: Record<Venue, string> = {
   KRAKEN: 'Kraken',
 };
 export const LEGACY_VENUE_LIST: readonly LegacyVenue[] = LEGACY_VENUES;
-export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig) => {
+export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig, explicitPair = false) => {
   const qs = new URLSearchParams({ short });
   if (!history) qs.set('history', '0');
   if (pair) {
     const active = isLegacyKoruPair(pair) ? legacyKoruPair(short) : pair;
     const preset = PAIR_PRESETS.find(p => samePair(p, active));
-    qs.set('pair', preset ? preset.id : JSON.stringify(active));
+    qs.set('pair', preset && !explicitPair ? preset.id : JSON.stringify(active));
   }
   return '/api/crossex/state?' + qs.toString();
 };
@@ -254,6 +255,7 @@ for (const message of [
   '资金费组合账本异常（L205 fail-closed）',
   'L205 配额检查模块键非法', 'L205 配额检查名义金额须为正有限数', 'L205 配额检查策略名义金额须为正有限数',
   'L205 配额预留模块键非法', 'L205 配额预留名义金额须为正有限数', 'L205 配额预留策略名义金额须为正有限数',
+  ...Object.values(portfolioErrors),
 ]) refusalHints.set(message, message + '。');
 
 // 有限枚举：杠杆调整被交易所/发送前检查明确拒绝（service.ts:855）及单腿行情错误（pricing.ts:62-70 + market.ts:273-283）。
@@ -729,6 +731,22 @@ export function availableToClose(state: Pick<State, 'owned'>, short: ShortVenue)
 
 export function ownershipError(state: State, plan: Plan) {
   const pair = resolvePair(plan);
+  if (state.portfolio) {
+    if (!state.activePair || !samePair(state.activePair, pair) || (state.ownedPair && !samePair(state.ownedPair, pair))) {
+      return '持仓归属与当前组合不符，请先核对';
+    }
+    // state 已按本组投影。第三合约余量和共享腿分量不符都必须保留，不能自行扣减或认领。
+    const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
+    const positions = state.account?.positionsBySymbol ?? {};
+    const symbols = new Set([...Object.keys(owned), ...Object.keys(state.ownedBySymbol ?? {}), ...Object.keys(positions)]);
+    for (const symbol of symbols) {
+      const qty = new Decimal(owned[symbol] ?? '0');
+      const recorded = state.ownedBySymbol?.[symbol];
+      if (recorded != null && !qty.eq(recorded)) return '本组合约归属数量不一致，请先核对';
+      if (symbol !== pair.legA.symbol && symbol !== pair.legB.symbol && !qty.isZero()) return '本组仍有其他合约持仓，请核对归属';
+      if (positions[symbol] != null && !qty.eq(positions[symbol])) return '实仓与本组持仓不符，请先核对';
+    }
+  }
   if (!isLegacyKoruPair(pair)) return genericOwnershipError(state, pair, plan.action, plan.qty);
   const { account, owned } = state;
   if (!account) return null;
@@ -1853,7 +1871,7 @@ function resolveSlice(
   return Decimal.min(slice, qty).toFixed();
 }
 
-export function toPlan(draft: Draft, market: State['market'], account: Account | null): Plan {
+export function toPlan(draft: Draft, market: State['market'], account: Account | null, explicitPair = false): Plan {
   const { action, short } = draft;
   const { pair, isLegacy, error } = marketMatchesDraft(draft, market);
   if (error) throw new Error(error);
@@ -1866,7 +1884,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     const slice = resolveSlice(draft, market, pair, true, account, amountMode, qty);
     const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
     return {
-      action, short, ...confirmMode(draft), qty, slice, intervalSec,
+      action, short, ...(explicitPair ? { pair } : {}), ...confirmMode(draft), qty, slice, intervalSec,
       spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
       slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
       capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
@@ -2115,9 +2133,24 @@ export function historyModeLabel(pair: {
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
-function recoverySummary(plan: Plan) {
-  if (!canAutoResume(plan)) return [];
-  const residual = !isLegacyExecution(plan) ? '出现单腿时停下转人工。'
+type RecoveryMode = 'generic' | 'prior' | 'none';
+
+// 旧任务的自动核对授权不包含通用残腿处理。展示已有任务时只认本次确认窗口的授权。
+export function jobRecovery(job: Job, now: number, recovering: boolean): RecoveryMode {
+  if ((!recovering && job.status !== 'running') || job.stopRequested || !job.autoResume ||
+      job.autoResume.until !== job.validUntil || !(now < job.validUntil) || !canAutoResume(job.plan)) return 'none';
+  return !isLegacyExecution(job.plan) && job.autoResume.generic === true ? 'generic' : 'prior';
+}
+
+export function genericResidualRule(plan: Plan) {
+  return '按原号核清本批实际成交，' + (plan.action === 'open'
+    ? '优先补差。连续至少 3 次补差失败且持续至少 3 秒后，只减本批多出的份额。'
+    : '平仓补差只减仓。') + '证据不全转人工核对。';
+}
+
+function recoverySummary(plan: Plan, mode: RecoveryMode) {
+  if (mode === 'none' || !canAutoResume(plan)) return [];
+  const residual = !isLegacyExecution(plan) ? mode === 'generic' ? genericResidualRule(plan) : '出现单腿时停下转人工。'
     : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '出现单腿时只减仓平掉。';
   return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
 }
@@ -2129,7 +2162,8 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
     : { label: '最低价差', admissionOnly: false, hint: '' };
 }
 
-export function summary(plan: Plan, exitTriggered = false) {
+export function summary(plan: Plan, exitTriggered = false,
+  { portfolio, recovery = portfolio ? 'generic' : 'prior' }: { portfolio?: State['portfolio']; recovery?: RecoveryMode } = {}) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -2138,16 +2172,18 @@ export function summary(plan: Plan, exitTriggered = false) {
     const makerLeg = resolveMakerLeg(plan);
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
+    const chase = !plan.dividendMandate && (koreaPair(p) || portfolio)
+      ? '（私有 WS 监测成交，撤余核清后对冲，核实零成交后最多追价 8 次）' : '（单笔最长 45 秒）';
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker
-        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲${koreaPair(p) ? '（WS 成交撤余，核清后对冲，最多追价 8 次）' : '（45 秒挂单，无批内 WS 追价）'}`
+        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲${chase}`
         : '双腿限价 FOK',
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
       `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
       ...(spread?.hint ? [spread.hint] : []),
-      ...recoverySummary(plan),
+      ...recoverySummary(plan, recovery),
     ].join('\n');
   }
   const marketHedge = usesMarketHedge(plan);
@@ -2163,7 +2199,7 @@ export function summary(plan: Plan, exitTriggered = false) {
     ...(usesQueuePricing(plan) ? [
       `优先在${opening ? '买一上方' : '卖一下方'}一档排队，未成交时 ${makerQueueWaitMs(plan) / 1000} 秒后重估追价。Binance 原生最优价可提前触发保护撤单。`,
     ] : []),
-    ...recoverySummary(plan),
+    ...recoverySummary(plan, recovery),
   ].join('\n');
 }
 

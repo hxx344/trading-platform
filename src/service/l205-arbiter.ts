@@ -282,6 +282,7 @@ export type L205QuotaCheckResult =
     };
 
 export interface L205ExecutorQuota {
+  readonly reservationId?: string | undefined;
   readonly module: L205ModuleKey;
   readonly notionalUsd: number;
   readonly accounts: ReadonlySet<string>;
@@ -589,6 +590,7 @@ interface QuotaStoreStatements {
   sumByAccountExcl: StatementSync;
   sumByModuleAccountExcl: StatementSync;
   countActiveReservations: StatementSync;
+  liveCrossExGroup: StatementSync;
 }
 
 export class L205Arbiter {
@@ -690,6 +692,7 @@ export class L205Arbiter {
         sumByAccountExcl: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?`),
         sumByModuleAccountExcl: db.prepare(`SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE module_key = ? AND account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?`),
         countActiveReservations: db.prepare(`SELECT COUNT(DISTINCT group_id) AS cnt FROM ${reservations} WHERE expires_at > ?`),
+        liveCrossExGroup: db.prepare("SELECT 1 FROM l205_reservations WHERE module_key = 'crossex' AND group_id = ? AND expires_at > ? LIMIT 1"),
       };
     } catch (error) {
       managed?.close();
@@ -966,10 +969,14 @@ export class L205Arbiter {
     return { managed: this.managed, db: this.db, stmts: this.stmts };
   }
 
-  private executorUsage(): ExecutorUsage {
+  private executorUsage(at = this.now()): ExecutorUsage {
     const byScope: ExecutorUsage['byScope'] = new Map();
     const jobs = this.readExecutorQuotas?.() ?? [];
+    let count = 0;
     for (const job of jobs) {
+      // CrossEx 先取短期预留再落原单。按同一时点去重，超时或重启仍由未决账本占额。
+      if (job.module === 'crossex' && job.reservationId && this.stmts?.liveCrossExGroup.get(job.reservationId, at)) continue;
+      count++;
       const add = (scope: string) => {
         const usage = byScope.get(scope) ?? { used: 0, count: 0 };
         usage.used += job.notionalUsd;
@@ -982,7 +989,7 @@ export class L205Arbiter {
         add(`module_account:${job.module}:${account}`);
       }
     }
-    return { count: jobs.length, byScope };
+    return { count, byScope };
   }
 
   private readScopeUsage(
@@ -1068,7 +1075,7 @@ export class L205Arbiter {
       } {
     let tightestRemaining: number | null = null;
     let tightestScopeId: string | null = null;
-    const jobs = this.executorUsage();
+    const jobs = this.executorUsage(at);
     const checkOneCap = (cap: QuotaRow, requestedUsd: number) => {
       const { used } = this.readScopeUsage(stmts, cap, at, jobs, excludeReservationId);
       const remaining = Math.max(0, cap.maxNotionalUsd - used);
@@ -1309,7 +1316,7 @@ export class L205Arbiter {
     let tightestRemaining: number | null = null;
     let tightestScopeId: string | null = null;
     try {
-      const jobs = this.executorUsage();
+      const jobs = this.executorUsage(at);
       for (const item of items) {
         if (!isL205ModuleKey(item.module) || typeof item.notionalUsd !== 'number' || !Number.isFinite(item.notionalUsd) || item.notionalUsd <= 0) {
           return {
@@ -1610,7 +1617,7 @@ export class L205Arbiter {
   setQuota(input: L205SetQuotaInput): L205QuotaMutationResult {
     const { managed, stmts } = this.requireStore();
     const at = this.now();
-    const jobs = this.executorUsage();
+    const jobs = this.executorUsage(at);
 
     if (input.maxNotionalUsd !== null) {
       if (
@@ -1783,7 +1790,7 @@ export class L205Arbiter {
       this.stmts.purgeExpired.run(at);
       const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
         .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));
-      const jobs = this.executorUsage();
+      const jobs = this.executorUsage(at);
       return rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), at, jobs));
     } catch (error) {
       this.log(`l205-arbiter: 读取配额列表失败：${sanitizeL205Reason(error)}`);
@@ -1877,7 +1884,7 @@ export class L205Arbiter {
       try {
         // 纯只读快照不执行 DELETE 写盘；countActiveReservations 与 readScopeUsage 均带 expires_at > ? 过滤。
         const cntRow = this.stmts.countActiveReservations.get(updatedAt) as Record<string, unknown> | undefined;
-        const jobs = this.executorUsage();
+        const jobs = this.executorUsage(updatedAt);
         activeReservationCount = (cntRow ? Math.max(0, Math.trunc(rowNum(cntRow, 'cnt'))) : 0) + jobs.count;
         const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
           .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));

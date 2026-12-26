@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, reconcileGenericPending } from './generic-exec.ts';
+import { isPairCleanlyMatched, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, limitIdleBalance, validIdentity } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { canAutoResume, isLegacyExecution, resolvePair, splitKoruOpen } from './pair.ts';
+import { canAutoResume, isLegacyExecution, ownedQtyFor, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
 import { usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
 
@@ -30,7 +30,8 @@ const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
 export function grantAutoResume(job: Job) {
-  if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil };
+  if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil,
+    ...(!isLegacyExecution(job.plan) && { generic: true as const }) };
   else delete job.autoResume;
 }
 
@@ -47,11 +48,16 @@ export function autoResumeJob(s: Ledger): Job | undefined {
   return job;
 }
 
-const hasResidual = (s: Ledger) => Boolean(s.job && isLegacyExecution(s.job.plan) && !s.job.pending && !s.job.ioc &&
-  residualInfo(s.owned, s.job.plan.short).kind === 'residual');
+const hasResidual = (s: Ledger) => Boolean(s.job && !s.job.pending && !s.job.ioc && (isLegacyExecution(s.job.plan)
+  ? residualInfo(s.owned, s.job.plan.short).kind === 'residual'
+  : s.job.genericRepair?.first && !isPairCleanlyMatched(s, resolvePair(s.job.plan))));
 
 const urgent = (s: Ledger) => hasResidual(s) || Boolean(s.job?.pending || s.job?.ioc);
-const residualKey = (s: Ledger) => hasResidual(s) ? s.owned.GATE + '/' + s.owned[s.job!.plan.short] : undefined;
+function residualKey(s: Ledger) {
+  if (!hasResidual(s)) return;
+  const pair = resolvePair(s.job!.plan);
+  return ownedQtyFor(s, pair.legA.symbol) + '/' + ownedQtyFor(s, pair.legB.symbol);
+}
 // 新出现或数量变化的单腿重新计次，不继承同一进度上一次的退避档位。减仓次数仍按任务进度累计。
 const used = (s: Ledger) => {
   const auto = s.job!.autoResume!, key = residualKey(s);
@@ -435,7 +441,27 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     } else {
       await reconcileGenericPending(runtime);
       if (!alive()) return;
-      if (!isPairCleanlyMatched(book.state, resolvePair(plan))) return giveUp('当前组合存在单腿，暂不支持自动处理');
+      if (!isPairCleanlyMatched(book.state, resolvePair(plan))) {
+        const allow = () => {
+          checkLock();
+          if (!alive()) throw conflict('自动修复期间任务、账户或授权已变化');
+        };
+        const reduce = plan.action === 'close' || (book.state.job!.autoResume!.tries ?? 0) >= TRIES_PER_STRATEGY;
+        try {
+          const result = await repairGenericResidual(runtime, allow, reduce, MAX_REDUCES);
+          if (!result) return giveUp('当前组合存在单腿，合约归属、原批次或剩余修复额度无法确认');
+          if (!alive()) return;
+          book.update(s => {
+            const a = s.job!.autoResume!;
+            a.nextAt = now() + (result === 'reduced' ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
+            s.job!.message = result === 'reduced' ? '已只减本批多出的一腿，等待自动复核' : '已补齐本批差额，等待自动复核';
+          });
+          return;
+        } catch (error) {
+          if (!reduce && alive() && !book.state.job!.pending) countTry();
+          throw error;
+        }
+      }
     }
     const settled = book.state.job!;
     if (settled.status === 'completed' || settled.status === 'stopped') return;

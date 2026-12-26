@@ -1,7 +1,7 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, Market, Quote, Rule, Tier } from './market.ts';
-import { isLegacyVenue } from './pair.ts';
+import { isLegacyVenue, legacyKoruSymbol } from './pair.ts';
 import { isFokMode, isMakerMode, usesMarketHedge, usesQueuePricing, type Account, type BalanceStrategy, type LegacyVenue, type Plan, type Venue } from './types.ts';
 
 export interface Trade {
@@ -30,6 +30,11 @@ export interface PricingBase {
 }
 
 const D = Decimal.clone({ precision: 120 });
+// 可平量、配比与任务进度只用本组。保证金和档位按该合约在全户的总敞口计算。
+export function riskHeld(account: Pick<Account, 'peerPositionsBySymbol'> | null | undefined, symbol: string, held: Decimal): Decimal {
+  const peer = account?.peerPositionsBySymbol?.[symbol];
+  return peer && held.gte(0) ? held.plus(new D(peer).abs()) : held;
+}
 const reserve = new D('0.00075');
 const down = (value: Decimal, step: string) => value.div(step).floor().times(step);
 const up = (value: Decimal, step: string) => value.div(step).ceil().times(step);
@@ -362,7 +367,7 @@ export function leverageCheck(market: Market | Quote, account: Account, venue: V
   if (quote.venue !== venue) return deny('请先切换到目标合约对应的空腿行情');
   if (account.at > now || stale(account.at, now, 6000)) return deny('账户现场已过期，请重新核对');
   if (!quote.rule || stale(quote.ruleAt, now, 30_000)) return deny('合约规则或风险档位缺失或过期');
-  const shares = new D(account.positions[venue]).abs();
+  const shares = riskHeld(account, legacyKoruSymbol(venue), new D(account.positions[venue]).abs());
   let value = new D(0);
   if (!shares.isZero()) {
     if (account.openBlocked) return deny('账户保证金率不足，暂不能带仓调整杠杆');
@@ -416,7 +421,8 @@ function requiredForMarketShort(q: Quote, refPrice: Decimal, shares: Decimal, he
 }
 
 function margin(q: Quote, limit: string | null, plan: Plan, account: Account | null,
-  remaining: Decimal, errors: string[], prior = new D(0), marketRef?: string | null): Margin | null {
+  remaining: Decimal, errors: string[], prior = new D(0), marketRef?: string | null,
+  portfolio: Pick<Account, 'peerPositionsBySymbol'> | null = account): Margin | null {
   if (!q.rule || !q.mark) return null;
   if (!isLegacyVenue(q.venue)) {
     if (plan.action === 'open') errors.push(q.venue + ' 须使用通用双腿定价');
@@ -425,7 +431,7 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
   const venue: LegacyVenue = q.venue;
   const opening = plan.action === 'open';
   const orderShares = new D(plan.qty);
-  const totalShares = opening ? prior.plus(orderShares) : orderShares;
+  const totalShares = riskHeld(portfolio, legacyKoruSymbol(venue), opening ? prior.plus(orderShares) : orderShares);
   const value = totalShares.times(q.mark);
   const tiers = account?.risks[venue] ?? q.rule.tiers;
   const index = tierAt(tiers, value);
@@ -440,7 +446,7 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
     if (opening) errors.push(venue + ' 杠杆无效');
     return null;
   }
-  const hasPosition = !!account && !new D(account.positions[venue]).isZero();
+  const hasPosition = !!account && !riskHeld(account, legacyKoruSymbol(venue), new D(account.positions[venue]).abs()).isZero();
   const positionMax = hasPosition ? account.positionMaxLeverage?.[venue] : undefined;
   if (opening && positionMax === null) errors.push(q.venue + ' 持仓杠杆上限无效，请刷新后核对');
   const maxLeverage = positionMax ? D.min(tier.leverage, positionMax).toFixed() : tier.leverage;
@@ -471,9 +477,10 @@ type MarginCheck = Pick<Pricing, 'gateLimit' | 'shortLimit' | 'shortEstimate' | 
   Partial<Pick<Pricing, 'gate' | 'short' | 'orderIM' | 'positionIM' | 'positionMM' | 'requiredMargin'>>;
 
 function checkMargin(result: MarginCheck, market: Market, plan: Plan, account: Account | null, remaining: Decimal, prior = new D(0),
-  budget: string | null = account ? account.available : plan.capital) {
-  const gate = result.gate = margin(market.gate, result.gateLimit, plan, account, remaining, result.errors, prior);
-  const short = result.short = margin(market.short, result.shortLimit, plan, account, remaining, result.errors, prior, result.shortEstimate);
+  budget: string | null = account ? account.available : plan.capital,
+  portfolio: Pick<Account, 'peerPositionsBySymbol'> | null = account) {
+  const gate = result.gate = margin(market.gate, result.gateLimit, plan, account, remaining, result.errors, prior, undefined, portfolio);
+  const short = result.short = margin(market.short, result.shortLimit, plan, account, remaining, result.errors, prior, result.shortEstimate, portfolio);
   if (!gate || !short) return;
   result.positionIM = new D(gate.positionIM).plus(short.positionIM).toFixed();
   result.positionMM = new D(gate.positionMM).plus(short.positionMM).toFixed();
@@ -481,18 +488,19 @@ function checkMargin(result: MarginCheck, market: Market, plan: Plan, account: A
   result.orderIM = new D(gate.orderIM).plus(short.orderIM).toFixed();
   if (plan.action === 'close') return;
   const held = prior.plus(plan.qty).minus(remaining);
+  const shortHeld = riskHeld(portfolio, legacyKoruSymbol(plan.short), held);
   const longNeed = requiredForLeg(
-    market.gate, new D(result.gateLimit!), remaining, held, new D(gate.leverage),
+    market.gate, new D(result.gateLimit!), remaining, riskHeld(portfolio, legacyKoruSymbol('GATE'), held), new D(gate.leverage),
     account?.risks.GATE ?? market.gate.rule!.tiers, plan.feeBps,
   );
   const shortTiers = (isLegacyVenue(market.short.venue) ? account?.risks[market.short.venue] : undefined) ?? market.short.rule!.tiers;
   const shortNeed = usesMarketHedge(plan)
     ? requiredForMarketShort(
-      market.short, new D(result.shortEstimate!), remaining, held, new D(short.leverage),
+      market.short, new D(result.shortEstimate!), remaining, shortHeld, new D(short.leverage),
       shortTiers, plan.feeBps, plan.slippageBps,
     )
     : requiredForLeg(
-      market.short, new D(result.shortLimit!), remaining, held, new D(short.leverage),
+      market.short, new D(result.shortLimit!), remaining, shortHeld, new D(short.leverage),
       shortTiers, plan.feeBps,
     );
   if (!longNeed || !shortNeed) {
@@ -507,7 +515,7 @@ function checkMargin(result: MarginCheck, market: Market, plan: Plan, account: A
 // A quote failure can short-circuit normal pricing before it computes margin.
 // Use the visible prices and marks as a veto only. Never derive an executable price here.
 export function koruWaitRisk(market: Market, plan: Plan, account: Account | null, done: string, base = '0',
-  partial?: { available?: string; risks: Account['risks'] }) {
+  partial?: { available?: string; risks: Account['risks']; peerPositionsBySymbol?: Account['peerPositionsBySymbol'] }) {
   const { gate, short } = market;
   if (gate.venue !== 'GATE' || short.venue !== plan.short || !gate.mark || !short.mark ||
       !gate.rule || !short.rule || [gate, short].some(q => q.halted || (q.error && !q.bookUnavailable) ||
@@ -523,7 +531,7 @@ export function koruWaitRisk(market: Market, plan: Plan, account: Account | null
     return tiers ? { ...q, rule: { ...q.rule!, tiers } } : q;
   };
   checkMargin(risk, { gate: withTiers(gate, 'GATE'), short: withTiers({ ...short, bid }, plan.short) },
-    plan, account, new D(plan.qty).minus(done), new D(base), account?.available ?? partial?.available ?? null);
+    plan, account, new D(plan.qty).minus(done), new D(base), account?.available ?? partial?.available ?? null, account ?? partial ?? null);
   return risk.errors[0] ?? (risk.requiredMargin == null ? '无法核实剩余计划保证金' : undefined);
 }
 
@@ -694,7 +702,8 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
     // Only the live order IM has been frozen. Reserve any excess needed on conversion
     // to a position (fees, mark loss, tier change) before testing the hedge budget.
     const leverage = new D(account.leverage.GATE);
-    const need = requiredForLeg(gate, currentPrice, outstanding, held, leverage, account.risks.GATE ?? gate.rule.tiers, plan.feeBps);
+    const need = requiredForLeg(gate, currentPrice, outstanding, riskHeld(account, legacyKoruSymbol('GATE'), held),
+      leverage, account.risks.GATE ?? gate.rule.tiers, plan.feeBps);
     if (!need) return withdraw('risk');
     const extra = D.max(0, need.minus(orderIM(outstanding.times(currentPrice), leverage)));
     hedgeAccount = { ...account, available: new D(account.available).minus(extra).toFixed() };
@@ -743,7 +752,8 @@ export function evaluateMaker(market: Market, plan: Plan, now: number, account: 
       return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
     }
     const leverage = new D(rawAccount.leverage.GATE);
-    const nextNeed = requiredForLeg(gate, target, outstanding, held, leverage, rawAccount.risks.GATE ?? gate.rule.tiers, plan.feeBps);
+    const nextNeed = requiredForLeg(gate, target, outstanding, riskHeld(rawAccount, legacyKoruSymbol('GATE'), held),
+      leverage, rawAccount.risks.GATE ?? gate.rule.tiers, plan.feeBps);
     if (!nextNeed) return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
     const nextExtra = D.max(0, nextNeed.minus(orderIM(outstanding.times(currentPrice), leverage)));
     const nextAccount = { ...rawAccount, available: new D(rawAccount.available).minus(nextExtra).toFixed() };
@@ -945,7 +955,7 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
     const worst = shares.times(D.max(q.mark, q.bid, limit));
     if (q.capacity !== null && worst.gt(q.capacity)) errors.push('对冲腿开仓容量不足');
     // 只计算已持有空仓 + 本次首腿实际成交量，未来批次不能阻止当前批次减险。
-    const held = account ? new D(account.positions[plan.short]).neg() : new D(0);
+    const held = riskHeld(account, legacyKoruSymbol(plan.short), account ? new D(account.positions[plan.short]).neg() : new D(0));
     const multiple = new D(account ? account.leverage[plan.short] : plan.shortLeverage);
     const tiers = account?.risks[plan.short] ?? q.rule.tiers;
     const positionMax = account && !held.isZero() ? account.positionMaxLeverage?.[plan.short] : undefined;
@@ -966,7 +976,7 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
 }
 
 // A reservation cannot satisfy requireOwned or settle a batch.
-export type MarketHedgeRisk = Pick<Account, 'openBlocked' | 'leverage' | 'positions' | 'risks' | 'positionMaxLeverage' | 'available'>;
+export type MarketHedgeRisk = Pick<Account, 'openBlocked' | 'leverage' | 'positions' | 'risks' | 'positionMaxLeverage' | 'available' | 'peerPositionsBySymbol'>;
 
 export function makerOrderIM(qty: string, price: string, leverage: string): string {
   return orderIM(new D(qty).times(price), new D(leverage)).toFixed();
@@ -975,7 +985,7 @@ export function makerOrderIM(qty: string, price: string, leverage: string): stri
 export function makerFilledGateCost(gate: Quote, plan: Plan, account: Account, price: string, filledQty: string): string | null {
   if (plan.action === 'close') return '0';
   if (gate.venue !== 'GATE' || !gate.rule || !gate.mark) return null;
-  const shares = new D(filledQty), held = new D(account.positions.GATE), leverage = new D(account.leverage.GATE);
+  const shares = new D(filledQty), held = riskHeld(account, legacyKoruSymbol('GATE'), new D(account.positions.GATE)), leverage = new D(account.leverage.GATE);
   const tiers = account.risks.GATE ?? gate.rule.tiers;
   return requiredForLeg(gate, new D(price), shares, held, leverage, tiers, plan.feeBps)?.toFixed() ?? null;
 }
@@ -984,7 +994,7 @@ export function makerReservation(gate: Quote, plan: Plan, account: Account, limi
   if (plan.action === 'close') return '0';
   if (!usesMarketHedge(plan) || gate.venue !== 'GATE' || !gate.rule || !gate.mark) return null;
   // Include the full maker even when the original position was flat.
-  const shares = new D(remaining), held = new D(account.positions.GATE), leverage = new D(account.leverage.GATE);
+  const shares = new D(remaining), held = riskHeld(account, legacyKoruSymbol('GATE'), new D(account.positions.GATE)), leverage = new D(account.leverage.GATE);
   const tiers = account.risks.GATE ?? gate.rule.tiers;
   const first = tierAt(tiers, held.times(gate.mark));
   const last = tierAt(tiers, held.times(gate.mark).plus(shares.times(D.max(limit, gate.mark))));
@@ -997,7 +1007,8 @@ export function makerReservation(gate: Quote, plan: Plan, account: Account, limi
 export function reserveChange(m: Market, base: Account, priorGate: string, lowShort: string, heldShort: string) {
   let loss = new D(0);
   for (const [q, prior, shares] of [
-    [m.gate, priorGate, new D(base.positions.GATE)], [m.short, lowShort, new D(heldShort).neg()],
+    [m.gate, priorGate, riskHeld(base, legacyKoruSymbol('GATE'), new D(base.positions.GATE))],
+    [m.short, lowShort, riskHeld(base, legacyKoruSymbol('BINANCE'), new D(heldShort).neg())],
   ] as const) {
     if (shares.isZero()) continue;
     if (!q.mark || !q.rule || shares.lt(0) || !isLegacyVenue(q.venue)) return null;
@@ -1018,7 +1029,7 @@ export function marketHedgeDebit(q: Quote, plan: Plan, risk: MarketHedgeRisk, qt
   if (plan.action === 'close') return '0';
   const shares = new D(qty), depth = fill(q.bids, shares);
   if (!average || !depth || !q.mark || !q.bid || !q.rule) return null;
-  const held = new D(risk.positions.BINANCE).neg(), leverage = new D(risk.leverage.BINANCE);
+  const held = riskHeld(risk, legacyKoruSymbol('BINANCE'), new D(risk.positions.BINANCE).neg()), leverage = new D(risk.leverage.BINANCE);
   const tiers = risk.risks.BINANCE ?? q.rule.tiers;
   // High sale prices increase notional, low ones increase loss at the mark.
   return requiredForMarketShort({ ...q, bid: D.max(q.bid, average).toFixed() }, D.min(depth.last, average),
@@ -1057,7 +1068,7 @@ export function checkMarketHedge(market: Market | Quote, plan: Plan, now: number
     const refPrice = value?.last ?? new D(q.bid);
     const worst = shares.times(D.max(q.mark, q.bid, refPrice));
     if (q.capacity !== null && worst.gt(q.capacity)) errors.push('对冲腿开仓容量不足');
-    const held = account ? new D(account.positions[plan.short]).neg() : new D(0);
+    const held = riskHeld(account, legacyKoruSymbol(plan.short), account ? new D(account.positions[plan.short]).neg() : new D(0));
     const multiple = new D(account ? account.leverage[plan.short] : plan.shortLeverage);
     const tiers = account?.risks[plan.short] ?? q.rule.tiers;
     const positionMax = account && !held.isZero() ? account.positionMaxLeverage?.[plan.short] : undefined;
@@ -1292,7 +1303,7 @@ export function priceBalance(
     if (held.lt(qty)) errors.push('实际可平仓位不足');
   } else {
     if (account.openBlocked) errors.push(account.openBlocked);
-    const held = venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[venue]).neg();
+    const held = riskHeld(account, legacyKoruSymbol(venue), venue === 'GATE' ? new D(account.positions.GATE) : new D(account.positions[venue]).neg());
     const multiple = new D(account.leverage[venue]);
     const tiers = account.risks[venue] ?? q.rule.tiers;
     const positionMax = !held.isZero() ? account.positionMaxLeverage?.[venue] : undefined;

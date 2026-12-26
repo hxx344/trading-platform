@@ -256,11 +256,18 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['funding-history-blocks', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['funding-history-blocks', 'crossex-portfolio', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+});
+
+test('旧版无法接管多组账本，回退须人工核实并移除连接', () => {
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.392.0');
+  const p = report('v0.392.0', 'v0.391.0', facts({dataFiles:{...emptyFiles(),'crossex-koru.sqlite':true}}));
+  assert.equal(item(p, 'crossex-portfolio').verdict,'unknown');
+  assert.match(item(p, 'crossex-portfolio').steps.join(' '), /空仓/);
+  assert.equal(item(report('v0.392.0','v0.391.0'),'crossex-portfolio').verdict,'compatible');
 });
 
 test('回退到不支持压缩历史的版本前，按两库存在性要求人工核实', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.367.0');
   for (const name of ['funding-arb.sqlite', 'funding-settlements.sqlite']) {
     const preview = report('v0.367.0', 'v0.366.0', facts({ dataFiles: { ...emptyFiles(), [name]: true } }));
     const history = item(preview, 'funding-history-blocks');

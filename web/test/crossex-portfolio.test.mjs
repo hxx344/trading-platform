@@ -1,0 +1,115 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
+import { DEFAULT_DRAFT, jobRecovery, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
+import { matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote } from '../src/crossex/portfolio-form.ts';
+
+test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {
+  const draft = { concurrency: '8', maxTotalUsd: '1000000000000.00', maxPairUsd: '0.00' };
+  assert.deepEqual(parsePortfolioLimits(draft), { limits: { concurrency: 8, maxTotalUsd: '1000000000000', maxPairUsd: '0' } });
+  assert.deepEqual(parsePortfolioLimits({ ...draft, concurrency: '1', maxPairUsd: ' 150.20 ' }).limits.maxPairUsd, '150.2');
+  for (const concurrency of ['', '0', '-1', '1.1', '9', '10', 'Infinity']) {
+    assert.match(parsePortfolioLimits({ ...draft, concurrency }).error, /组数/);
+  }
+  for (const name of ['maxTotalUsd', 'maxPairUsd']) {
+    for (const raw of ['', ' ', '1.', '1.111', '1000000000000.01', '1e3', '-1', 'NaN', 'Infinity', '1,000']) {
+      assert.match(parsePortfolioLimits({ ...draft, [name]: raw }).error, /名义限额/);
+    }
+  }
+});
+
+test('CrossEx 投影必须与合约、方向、配比和任务匹配，旧接口可保留独立任务', () => {
+  const activePair = PAIR_PRESETS[0], key = pairKey(activePair);
+  const state = { portfolio: {}, activePair, job: { plan: { short: 'BINANCE' } } };
+  assert.equal(matchesPortfolio(state, key), true);
+  for (const other of [PAIR_PRESETS[1], { ...activePair, ratio: '2' }, { ...activePair, ratioMode: 'notional' },
+    { ...activePair, legB: { ...activePair.legB, side: 'LONG' } }]) {
+    assert.equal(matchesPortfolio({ ...state, activePair: other }, key), false);
+    assert.equal(matchesPortfolio({ ...state, job: { plan: { pair: other } } }, key), false);
+  }
+  assert.equal(matchesPortfolio({ ...state, activePair: undefined }, key), false);
+  assert.equal(matchesPortfolio({ ...state, portfolio: undefined }, pairKey(PAIR_PRESETS[1])), true);
+});
+
+test('CrossEx 分组 KORU 查询和预览传完整双腿，保留原单组预览参数', () => {
+  for (const pair of PAIR_PRESETS.slice(0, 2)) {
+    const short = pair.legB.venue;
+    const qs = new URL(STATE_PATH(short, false, pair, true), 'http://localhost').searchParams;
+    assert.deepEqual(JSON.parse(qs.get('pair')), pair);
+    assert.equal(qs.get('history'), '0');
+    const draft = { ...DEFAULT_DRAFT, short, unit: 'quantity', qty: '1', timed: false };
+    const market = { gate: pair.legA, short: pair.legB };
+    assert.deepEqual(toPlan(draft, market, null, true).pair, pair);
+    assert.equal(toPlan(draft, market, null).pair, undefined);
+  }
+});
+
+test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已失效及只减平仓', () => {
+  const portfolio = {};
+  const pair = PAIR_PRESETS[0];
+  const plan = { ...DEFAULT_DRAFT, pair, mode: 'maker', makerLeg: 'B', qty: '10', slice: '2' };
+  const job = { plan, status: 'running', validUntil: 20000, autoResume: { generic: true, until: 20000 } };
+  const mode = patch => jobRecovery({ ...job, ...patch }, 19999, false);
+  assert.equal(mode({}), 'generic');
+  assert.equal(mode({ autoResume: { until: 20000 } }), 'prior');
+  assert.equal(mode({ plan: { ...plan, makerLeg: 'A' } }), 'prior');
+  assert.equal(mode({ validUntil: 20001 }), 'none');
+  assert.equal(mode({ stopRequested: true }), 'none');
+  assert.equal(mode({ status: 'paused' }), 'none');
+  assert.equal(jobRecovery({ ...job, status: 'review' }, 19999, true), 'generic');
+  assert.equal(jobRecovery(job, 20000, false), 'none');
+  const preview = summary(plan, false, { portfolio });
+  assert.match(preview, /私有 WS.*核实零成交后最多追价 8 次/);
+  assert.match(preview, /按原号核清本批实际成交.*优先补差.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
+  assert.match(summary(plan, false, { portfolio, recovery: 'prior' }), /出现单腿时停下转人工/);
+  assert.doesNotMatch(summary(plan, false, { portfolio, recovery: 'none' }), /补差|自动继续/);
+  const close = summary({ ...plan, action: 'close' }, false, { portfolio });
+  assert.match(close, /平仓补差只减仓/);
+  assert.doesNotMatch(close, /优先补差/);
+  for (const patch of [{ slice: '10' }, { pair: PAIR_PRESETS[2] }, { dividendMandate: {} }]) {
+    assert.equal(mode({ plan: { ...plan, ...patch } }), 'none');
+    assert.doesNotMatch(summary({ ...plan, ...patch }, false, { portfolio }), /优先补差/);
+  }
+  assert.doesNotMatch(summary({ ...plan, dividendMandate: {} }, false, { portfolio }), /追价/);
+});
+
+test('CrossEx 分组 KORU 只平本组已确认数量，拒绝残留的其他合约、实仓和错误归属', () => {
+  const activePair = PAIR_PRESETS[0];
+  const owned = { GATE: '3', BINANCE: '-3', OKX: '0' };
+  const state = { activePair, portfolio: { pairs: [{ pair: PAIR_PRESETS[1], ownedA: '6' }] }, owned, account: { positions: owned } };
+  const plan = { action: 'close', qty: '3', short: 'BINANCE' };
+  assert.equal(ownershipError(state, plan), null);
+  assert.match(ownershipError(state, { ...plan, qty: '3.1' }), /超出/);
+  assert.match(ownershipError({ ...state, ownedPair: PAIR_PRESETS[1] }, plan), /归属/);
+  assert.match(ownershipError({ ...state, ownedBySymbol: { [activePair.legA.symbol]: '1' } }, plan), /归属/);
+  assert.match(ownershipError({ ...state, ownedBySymbol: { GATE_FUTURE_EWY_USDT: '0.01' } }, plan), /其他合约/);
+  for (const symbol of ['GATE_FUTURE_EWY_USDT', activePair.legA.symbol]) {
+    assert.match(ownershipError({ ...state, account: { positions: owned, positionsBySymbol: { [symbol]: '9' } } }, plan), /实仓/);
+  }
+});
+
+test('CrossEx 收藏组合只有空闲且空仓才可移除，过期或无时刻的价差不可用', () => {
+  const row = { ownedA: '0', ownedB: '0', reservedUsd: '0', spreadBps: '0', at: 20000 };
+  assert.equal(portfolioOccupied(row), false);
+  assert.equal(portfolioOccupied({ ...row, job: { status: 'stopped' } }), false);
+  for (const patch of [{ ownedA: '0.00001' }, { ownedB: '-5' }, { reservedUsd: '1' }, { adl: true }, { rebalance: true },
+    { residual: true }, { pending: true }, { job: { status: 'completed', ioc: {} } }, { job: { status: 'stopped', pendingHedge: {} } },
+    ...['running', 'paused', 'review'].map(status => ({ job: { status } }))]) {
+    assert.equal(portfolioOccupied({ ...row, ...patch }), true);
+  }
+  assert.equal(portfolioQuote(row, 25999), 'fresh');
+  assert.equal(portfolioQuote(row, 26000), 'stale');
+  assert.equal(portfolioQuote(row, 18999), 'stale');
+  assert.equal(portfolioQuote(row, 19000), 'fresh');
+  assert.equal(portfolioQuote({ ...row, at: null }, 20000), 'missing');
+  assert.equal(portfolioQuote({ ...row, spreadBps: null }, 20000), 'missing');
+});
+
+test('CrossEx 多组合拒绝只匹配 409 预设文案，不回显附加内容', () => {
+  for (const text of Object.values(portfolioErrors)) {
+    assert.equal(refusalHint(409, 'precondition_failed', text), text + '。');
+    assert.equal(refusalHint(409, 'precondition_failed', text + ' unrelated'), undefined);
+    assert.equal(refusalHint(403, 'precondition_failed', text), undefined);
+  }
+});

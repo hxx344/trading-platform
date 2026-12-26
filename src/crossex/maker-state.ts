@@ -1391,6 +1391,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     return {
       positions: { ...owned }, leverage: risk.leverage, risks: risk.risks, openBlocked: risk.openBlocked,
       positionMaxLeverage: risk.positionMaxLeverage, available: budget.toFixed(),
+      ...(risk.peerPositionsBySymbol && { peerPositionsBySymbol: risk.peerPositionsBySymbol }),
     };
   }
   // estimatePending 只用于判断活单能否等下一次读取，按待核推送的不利差额收紧，不能用于发单。

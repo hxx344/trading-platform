@@ -19,6 +19,7 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   assert.equal(await ticket.getByLabel('最低价差').count(), 1);
   await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
   await ticket.getByLabel('挂单准入价差').fill('5');
+  await ticket.getByText(/私有 WS 监测成交，核实零成交后最多追价 8 次/).waitFor();
   await ticket.getByText(/实际成交价差可能低于门槛/).waitFor();
   await ticket.getByText(/挂单时预估价差/).waitFor();
   assert.doesNotMatch(await ticket.innerText(), /最低价差|限价最差价差/);
@@ -27,18 +28,29 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   const preview = ticket.locator('.cx-preview');
   await preview.getByText(/挂单准入价差 5 bp/).waitFor();
   assert.match(await preview.innerText(), /IOC 试算限价/);
+  assert.match(await preview.innerText(), /核实零成交后最多追价 8 次[\s\S]*优先补差/);
   await page.setViewportSize(mobile);
   await layout(page, '390-generic-maker-preview');
   await click('确认实盘计划');
   assert.match(await dialog.innerText(), /挂单准入价差 5 bp[\s\S]*实际成交价差可能低于门槛/);
+  assert.match(await dialog.innerText(), /按原号核清本批实际成交.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
   await click('确认发送实盘委托');
   await page.locator('.cx-progress').getByText(/挂单准入价差 5 bp/).waitFor();
+  await page.locator('.cx-progress').getByText(/优先补差/).waitFor();
   await click('暂停');
   await click('确认暂停');
+  await click('继续执行');
+  assert.match(await dialog.innerText(), /核实零成交后最多追价 8 次[\s\S]*优先补差/);
+  await click('取消');
   await click('修改参数');
   const editor = page.getByRole('form', { name: '修改暂停任务' });
   await editor.getByLabel('挂单准入价差').fill('8');
   await editor.getByText(/实际成交价差可能低于门槛/).waitFor();
+  await click('OKX');
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await click('Binance');
+  await editor.waitFor();
+  assert.equal(await editor.getByLabel('挂单准入价差').inputValue(), '8');
   await click('保存参数');
   assert.match(await dialog.innerText(), /挂单准入价差 8 bp/);
   assert.equal(orders.length, 0);
@@ -276,6 +288,12 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   flags.supportRpi = true;
   await click('OKX');
   assert.equal(await button('RPI 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
+  if (await page.locator('.cx-portfolio').isVisible()) {
+    assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
+    await click('按股数');
+    await page.getByLabel('每腿总股数').fill('5');
+    await click('单次');
+  }
   await page.locator('.cx-ticket').getByText(/OKX KORU 空 IOC 保护价/).waitFor();
   await page.route('**/api/crossex/preview', async route => {
     const body = await (await route.fetch()).json();

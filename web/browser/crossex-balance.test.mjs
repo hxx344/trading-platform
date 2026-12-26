@@ -8,7 +8,7 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 import { quote, mockBooks, layout, tradingSite } from './crossex-fixture.mjs';
 
-test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿拦截与合并档位提示，1280 / 390', { timeout: 30000 }, async t => {
+test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿持仓隔离与合并档位提示，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, positions } = await tradingSite(t);
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'add-open');
   await send('setup', {
@@ -71,11 +71,20 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   assert.deepEqual(positions, { GATE: '3000', BINANCE: '-3000', OKX: '0' });
   await page.locator('.cx-risk').getByText(/含已有 3,000 股 · 两腿相加 · USDT/).waitFor();
 
-  // 切换至异空腿 OKX 时，清晰提示并禁用开仓预览
+  // 多组合接口仅能平掉当前组合已确认的数量，旧版仍须阻止换腿后开仓。
   await button('OKX').click();
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
-  await page.locator('.cx-ticket').getByText('当前持有 Binance 空腿持仓，请切回 Binance 或先平仓').waitFor();
-  assert.ok(await button('预览实盘开仓').isDisabled());
+  if (beforeBump.portfolio) {
+    await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('+3,000 / -3,000').waitFor();
+    assert.equal(await page.locator('.cx-progress').count(), 0);
+    assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
+    await button('只减平仓').click();
+    assert.equal(await page.getByLabel('每腿总股数').inputValue(), '');
+    assert.ok(await button('预览实盘平仓').isDisabled());
+  } else {
+    await page.locator('.cx-ticket').getByText('当前持有 Binance 空腿持仓，请切回 Binance 或先平仓').waitFor();
+    assert.ok(await button('预览实盘开仓').isDisabled());
+  }
 
   await layout(page, '1280-add-open');
   await page.setViewportSize(mobile);

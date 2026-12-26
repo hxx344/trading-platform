@@ -115,7 +115,7 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
   const legacy = isLegacyKoruPair(pair);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
   if (legacy) {
-    if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
+    if (hasNonLegacyOwned(state) || !matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
   } else {
     if (!matchedPairPositions(ownedMap, pair)) {
       throw conflict('当前持仓与目标组合不匹配，请先平仓或切换回原组合');

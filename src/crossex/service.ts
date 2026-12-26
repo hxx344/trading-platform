@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createPortfolio, type EngineHooks } from './portfolio.ts';
 import {
   ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl,
   createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
@@ -162,6 +163,7 @@ export const sessionScope = (subject: string) => digest('crossex:page:' + subjec
 const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)/.test(error.message)
   ? error.message : 'CrossEx 请求失败，请核对账户、权限与网络';
 const options = {
+  portfolio: ['bindingVersion', 'version', 'action'],
   setup: ['credentials', 'bindingVersion'], leverage: ['venue', 'leverage', 'uid', 'expectedLeverage'],
   'settle-leverage': ['pendingRequestId', 'uid', 'observed'], start: ['previewId'], control: ['jobId', 'action'],
   balance: ['previewId'], rebalance: ['previewId'], 'rebalance-config': ['config'],
@@ -207,6 +209,7 @@ export interface ServiceOptions {
   autoResume?: boolean;
 }
 export interface CrossExLocalSnapshot {
+  readonly portfolio?: import('./types.ts').PortfolioView;
   readonly now: number;
   readonly revision: number;
   readonly configured: boolean;
@@ -240,7 +243,11 @@ export interface CrossExLocalSnapshot {
   readonly notice: string | null;
 }
 
-export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions) {
+export function openCrossEx(options: ServiceOptions) {
+  return createPortfolio(options, openEngine);
+}
+
+function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
   const allowAutoResume = (job: Job) => { if (autoResume) grantAutoResume(job); };
   const alerts = new Map<string, number>();
   const warn = (key: string, detail: string) => {
@@ -255,7 +262,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     wakeup?.();
     wakeup = undefined;
   }
-  const book = openLedger(dir, assertWriter, wake, now, notifyOnce);
+  const book = openLedger(dir, assertWriter, wake, now, notifyOnce, hooks.store, hooks.id, hooks.pair);
+  hooks.register(book);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   let killFence = 0;
   let commandDone: (() => void) | undefined;
@@ -288,13 +296,12 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   };
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
-  let recentExecsCache: { revision: number; rows: ExecutionRecord[]; truncated: boolean } | null = null;
-  function readRecentExecutions() {
-    const rev = book.revision;
-    if (recentExecsCache && recentExecsCache.revision === rev) return recentExecsCache;
-    const loaded = book.recentExecutions(10_000);
-    recentExecsCache = { revision: rev, ...loaded };
-    return recentExecsCache;
+  function readRecentExecutions() { return book.recentExecutions(10_000); }
+  // 账户记录覆盖全部组合，按各自的结算顺序核对补单。单组持仓校准只取本组 rows。
+  function repairs(groups: Map<string, ExecutionRecord[]>, orders: readonly Order[]) {
+    const links: Record<string, string> = {};
+    for (const rows of groups.values()) Object.assign(links, historyRepairBatches(rows, orders));
+    return links;
   }
   let historyEpoch = 0;
   let openingCache: {
@@ -370,20 +377,19 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         ...(book.state.job?.ioc ? [intentSymbol(book.state.job.ioc)] : []),
         ...(extraSymbols ?? []),
       ];
-      return collectRequiredSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol, extras);
+      return collectRequiredSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol, [...extras, ...hooks.tracked()]);
     };
-    return clientFactory(credentials, undefined, () => {
+    return hooks.wrap(clientFactory(credentials, undefined, () => {
       assertActive();
       if (blocked() || !guard || generation !== adlFence || fingerprint(connected()) !== fingerprint(credentials)) throw conflict('连接或执行授权已变化');
       guard();
-    }, book.state.binding!.uid, undefined, tracked);
+    }, book.state.binding!.uid, undefined, tracked), book);
   }
   const normL205Sym = (sym: string) => {
     const p = parseSymbolInfo(sym);
     return p ? `${p.base}${p.quote}` : 'KORUUSDT';
   };
   const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig): (() => void) | void => {
-    if (!checkL205) return;
     if (reserve && (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd <= 0)) {
       throw conflict('L205 配额预留名义金额须为正有限数');
     }
@@ -391,7 +397,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     const activeP = pair ?? legacyKoruPair(short);
     const syms = [...new Set([normL205Sym(activeP.legA.symbol), normL205Sym(activeP.legB.symbol)])];
     const vs = [...new Set<Venue>([activeP.legA.venue, activeP.legB.venue])];
-    return checkL205({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve });
+    return hooks.reserve(activeP, notionalUsd, reserve, () =>
+      checkL205?.({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }));
   };
   const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
   const reads = privateReads(book);
@@ -487,7 +494,8 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     pause: pause ?? (ms => (context && !stopping && !context.stopped()) ? context.pause(ms) : realPause(ms)),
     stopping: () => stopping || Boolean(context?.stopped()),
     killFence: () => killFence,
-    ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan)) } : {}),
+    priceRisk: hooks.priceRisk,
+    checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan)),
     // During drain only this exact cancellation is authorized. The writer and account lock
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
@@ -763,7 +771,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
       ...(recentExecs && historyLoaded && !blocked()
-        ? { historyRepairBatches: historyRepairBatches(recentExecs.rows, orders) } : {}),
+        ? { historyRepairBatches: repairs(recentExecs.groups, orders) } : {}),
       owned: s.owned, ownedBySymbol: ownedMap,
       ...(pnlCalibrations ? { pnlCalibrations } : {}),
       activePair: viewPair, ownedPair: s.activePair,
@@ -775,6 +783,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   }
 
   async function preview(raw: unknown, subject: string, mandate?: Job['plan']['dividendMandate']): Promise<Preview> {
+    const fence = killFence;
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
     const revision = book.revision, plan = parsePlan(raw);
@@ -818,6 +827,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       if (!pricing.gateLimit || !pricing.shortLimit || !pricing.nextB) throw conflict('预览失效，请重新核对账户和计划');
       mandate.confirmed = { limitA: pricing.gateLimit, limitB: pricing.shortLimit, qtyB: pricing.nextB };
     }
+    if (fence !== killFence) throw conflict('账户或任务有变更，请重新预览');
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
@@ -881,6 +891,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   }
 
   async function balancePreview(raw: unknown, subject: string): Promise<BalancePreview> {
+    const fence = killFence;
     await ready;
     if (blocked() || commanding || working) throw conflict('请先等待当前操作或恢复账本');
     const body = exactSecretKeys(raw, ['strategy', 'slippageBps'], ['short']);
@@ -946,6 +957,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     };
     for (const [id, item] of balancePreviews) if (item.subject === subject || item.view.expiresAt <= now()) balancePreviews.delete(id);
     if (balancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
+    if (fence !== killFence) throw conflict('账户或任务有变更，请重新预览');
     balancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view) });
     return view;
   }
@@ -1012,7 +1024,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
+    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
@@ -1114,6 +1126,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     };
     try {
       assertNotPreempted();
+      hooks.validate(operation, body);
       const s = book.state;
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       if (adlConfig) {
@@ -1642,7 +1655,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         const isLegacy = isLegacyExecution(item.view.plan);
         if (item.view.plan.action === 'open') {
           if (isLegacy) {
-            if (!matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
+            if (hasNonLegacyOwned(s) || !matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
               throw conflict('持仓状态已变化，请重新预览');
             }
           } else {
@@ -1824,6 +1837,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   async function tick() {
     await adlReady;
     if (stopping || commanding || working) return;
+    if (!hooks.enter(book.state)) return;
     const { job, leverage } = book.state;
     batchAdlFence = adlFence;
     working = true;
@@ -2081,7 +2095,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
       // The scheduler must outlive a transient SQLite failure. Fence dispatch in memory
       // until the protective transition itself has committed successfully.
       halted = true;
-    } finally { working = false; retireIdleLink(); }
+    } finally { working = false; hooks.leave(); retireIdleLink(); }
   }
   let genericRecoveryText = '';
   let genericRecoveryAttempts = 0;
@@ -2151,6 +2165,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     }
   }
   function nextDelay() {
+    if (hooks.waiting()) return 150;
     if (blocked()) return 3000;
     if (commanding || working) return 500;
     const { job, leverage } = book.state;
@@ -2772,7 +2787,7 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
         const openOrdersIncluded = Boolean(acct && acct.updatedAt <= checkedAt && checkedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
         const openOrders = openOrdersIncluded && acct ? acct.account.openOrders : [];
         const analysis = analyzeCrossExHistory(mergedOrders, mergedTrades, {
-          repairBatches: blocked() ? undefined : historyRepairBatches(readRecentExecutions().rows, mergedOrders),
+          repairBatches: blocked() ? undefined : repairs(readRecentExecutions().groups, mergedOrders),
           ordersTruncated,
           tradesTruncated,
           truncatedTailByVenue,
@@ -2816,6 +2831,10 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
 
   function preemptInFlight() {
     killFence += 1;
+    previews.clear();
+    rebalanceReads.clear();
+    rebalancePreviews.clear();
+    balancePreviews.clear();
     idleGrant = undefined;
     if (book.state.adl?.arm) {
       orderStream.close();
@@ -2847,6 +2866,20 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
   }
 
   return {
+    book, ready, wake, acquireRecoveryLock,
+    hasPreview: () => [previews, balancePreviews, rebalancePreviews].some(cache =>
+      [...cache.values()].some(item => item.revision === book.revision && item.view.expiresAt > now())),
+    interruptOpen() {
+      for (const [id, p] of previews) if (p.view.plan.action === 'open') previews.delete(id);
+      killFence++;
+      if (book.state.job?.plan.action === 'open') {
+        runtime.stopMaker?.();
+        wake();
+      }
+    },
+    lockReady: (uid: string) => held?.uid === uid,
+    previewFor: (id: string) => previews.get(id)?.view ?? balancePreviews.get(id)?.view ?? rebalancePreviews.get(id)?.view,
+    currentCommand: () => commanding,
     state, history, openingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
     performanceOrders() {
       const account = latestAccount()?.account;
@@ -2991,4 +3024,5 @@ export function openCrossEx({ dividendDesk, dir, assertWriter, now = Date.now, m
     close() { stopping = true; wakeAdlMonitor = undefined; orderStream.close(); clearHistoryCache(); wake(); release(); book.close(); },
   };
 }
+export type Engine = ReturnType<typeof openEngine>;
 export type CrossExService = ReturnType<typeof openCrossEx>;

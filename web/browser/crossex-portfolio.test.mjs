@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { lateReply, launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { layout, tradingSite } from './crossex-fixture.mjs';
+
+const [binance, okx, ewy] = PAIR_PRESETS;
+const portfolioWrite = '/api/trade-requests/v1/write/crossex/portfolio';
+
+async function desk(t) {
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const panel = page.getByRole('region', { name: '组合工作台' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  return { service, orders, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
+}
+
+test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除', { timeout: 30000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders } = await desk(t);
+  const writes = [];
+  page.on('request', req => {
+    if (new URL(req.url()).pathname === portfolioWrite) writes.push(req.postDataJSON());
+  });
+  await open();
+  await button('收藏当前组合').click();
+  await panel.locator('tbody tr[data-selected=true]').waitFor();
+  assert.equal(pairKey(writes[0].pair), pairKey(binance));
+  await button('组合限额').click();
+  const save = button('保存限额');
+  const singleCap = panel.getByLabel(/单组名义限额/);
+  await singleCap.fill('0.');
+  await singleCap.pressSequentially('01');
+  assert.equal(await singleCap.inputValue(), '0.01');
+  await panel.getByLabel(/同时发单组数/).fill('4');
+  await panel.getByLabel(/全户名义限额/).fill('125000');
+  await panel.getByLabel(/单组名义限额/).fill('20000.125');
+  assert.ok(await save.isDisabled());
+  await panel.getByLabel(/单组名义限额/).fill('20000.25');
+  await save.click();
+  await page.getByRole('dialog').getByText(/单组名义限额.*20000\.25 USD/).waitFor();
+  await confirm('取消');
+  assert.equal(writes.length, 1);
+  await save.click();
+  await confirm('确认保存限额');
+  await panel.getByText('20,000.25', { exact: true }).waitFor();
+  await page.reload();
+  await panel.getByText('4 组', { exact: true }).waitFor();
+  assert.deepEqual((await service.state('BINANCE')).portfolio.limits,
+    { concurrency: 4, maxTotalUsd: '125000', maxPairUsd: '20000.25' });
+  await button('移除组合').click();
+  await confirm('确认移除组合');
+  await panel.getByText(/收藏当前组合后/).waitFor();
+  assert.deepEqual(writes.map(body => body.action), ['save', 'limits', 'remove']);
+  assert.equal(new Set(writes.map(body => body.requestId)).size, 3);
+  for (const body of writes) {
+    assert.ok(body.confirm && body.requestId && body.bindingVersion && Number.isSafeInteger(body.version));
+    assert.match(body.sessionScope, /^[a-f0-9]{64}$/);
+  }
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 共享 Gate 的两组计划独立启动和暂停，全部停发与急停经原路由生效', { timeout: 30000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders } = await desk(t);
+  const rows = panel.locator('tbody tr');
+  const row = pair => panel.locator('tbody tr[data-pair="' + pairKey(pair) + '"]');
+  const progress = page.locator('.cx-progress');
+  const start = async qty => {
+    await button('按股数').click();
+    await page.getByLabel('每腿总股数').fill(qty);
+    await page.getByLabel('每批上限').fill('2');
+    await button('预览实盘开仓').click();
+    await button('确认实盘计划').click();
+    await confirm('确认发送实盘委托');
+    await progress.getByText('执行中', { exact: true }).waitFor();
+  };
+  await open();
+  await start('6');
+  await button('OKX').click();
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await start('10');
+  assert.equal(await rows.count(), 2);
+  await row(binance).getByText(/配对 0 \/ 6 股/).waitFor();
+  await row(okx).getByText(/配对 0 \/ 10 股/).waitFor();
+  await row(binance).getByRole('button', { name: '切换', exact: true }).click();
+  await progress.getByText(/已配对 0 \/ 6 股/).waitFor();
+  await button('暂停本组').click();
+  await confirm('确认暂停');
+  await row(binance).getByText('开仓 · 已暂停').waitFor();
+  await row(okx).getByText('开仓 · 执行中').waitFor();
+  await button('暂停全部开仓').click();
+  await confirm('确认暂停全部开仓');
+  await row(okx).getByText('开仓 · 已暂停').waitFor();
+  await button('全部急停').click();
+  await confirm('确认全部急停');
+  await row(okx).getByText('开仓 · 已停止').waitFor();
+  const jobs = (await service.state('BINANCE')).portfolio.pairs.map(row => row.job);
+  assert.equal(new Set(jobs.map(job => job.id)).size, 2);
+  assert.ok(jobs.every(job => job.status === 'stopped' && !job.autoResume));
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 多组合状态与草稿隔离、迟到回包、逐组控制、全部停发与急停，1280 / 390', { timeout: 40000 }, async t => {
+  const { page, panel, button, confirm, open, orders } = await desk(t);
+  const row = pair => panel.locator('tbody tr[data-pair="' + pairKey(pair) + '"]');
+  const select = pair => row(pair).getByRole('button', { name: '切换', exact: true }).click();
+  const writes = [];
+  let version = 4;
+  const delayed = Promise.withResolvers();
+  let delayOkx = true;
+  await page.route('**/api/crossex/state?*', async route => {
+    const pair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
+    const state = await (await route.fetch()).json();
+    const now = state.now;
+    const job = {
+      id: 'portfolio-bn', status: 'running', message: '正在等待第一组价差', pending: null,
+      done: '2', batches: 1, nextAt: now + 20000, createdAt: now - 10000, updatedAt: now,
+      validUntil: now + 3600000, lastOrders: [],
+      plan: { pair: binance, short: 'BINANCE', action: 'open', qty: '8', slice: '2', intervalSec: 60,
+        capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '7.5', dividend: '0' },
+    };
+    const idle = {
+      saved: true, revision: state.revision, job: null, ownedA: '0', ownedB: '0', reservedUsd: '0', exposureUsd: '0', pnlUsd: '0',
+      adl: false, rebalance: false, pending: false, residual: false, spreadBps: '25', at: now, notice: null,
+    };
+    const pairs = [
+      { ...idle, pair: binance, key: pairKey(binance), job, ownedA: '2', ownedB: '-2', reservedUsd: '15', exposureUsd: '40', pnlUsd: '1.25' },
+      { ...idle, pair: okx, key: pairKey(okx), at: now - 7000, spreadBps: '9999' },
+      { ...idle, pair: ewy, key: pairKey(ewy), pending: true, residual: true, ownedA: '-1', exposureUsd: null,
+        pnlUsd: null, at: null, spreadBps: null, notice: '需核对此组对冲委托' },
+    ];
+    state.portfolio = { version, limits: { concurrency: version, maxTotalUsd: '20000', maxPairUsd: '0' },
+      reservedUsd: '15', exposureUsd: null, pairs };
+    state.activePair = pair;
+    state.historyLoaded = true;
+    if (pairKey(pair) === pairKey(binance)) {
+      state.job = job;
+      state.ownedPair = pair;
+      state.owned = state.account.positions = { GATE: '2', BINANCE: '-2', OKX: '0' };
+      state.ownedBySymbol = state.account.positionsBySymbol = { [binance.legA.symbol]: '2', [binance.legB.symbol]: '-2' };
+    }
+    if (delayOkx && pairKey(pair) === pairKey(okx)) {
+      delayOkx = false;
+      delayed.resolve({ route, state });
+      return;
+    }
+    await route.fulfill({ json: state });
+  });
+  await page.route('**/api/trade-requests/v1/write/crossex/*', async route => {
+    const body = route.request().postDataJSON();
+    writes.push({ op: new URL(route.request().url()).pathname.split('/').at(-1), ...body });
+    await route.fulfill({ json: { message: '已确认替身操作 ' + (body.action ?? 'start') } });
+  });
+  await open();
+  await page.locator('.cx-progress').getByText('正在等待第一组价差').waitFor();
+  await row(binance).getByText(/25%/).waitFor();
+  await row(okx).getByText('待刷新').waitFor();
+  await row(ewy).getByText(/未决 · 残腿/).waitFor();
+  assert.doesNotMatch(await panel.innerText(), /9,999|9999/);
+  assert.ok(await button('移除组合').isDisabled());
+  assert.ok(await button('切换组合').isEnabled());
+  await layout(page, 'portfolio-1280');
+  await page.setViewportSize(mobile);
+  await layout(page, 'portfolio-390');
+  assert.ok(await panel.locator('table').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.ok(await row(binance).locator('.cx-portfolio-name button').evaluate(el => el.clientWidth >= 200 && el.clientHeight <= 90));
+  assert.ok(await row(binance).evaluate(el => el.clientHeight < 340));
+  const amount = page.getByLabel('每腿参考金额');
+  await amount.fill('1100');
+  await select(okx);
+  const slow = await delayed.promise;
+  assert.equal(await page.locator('.cx-progress').count(), 0);
+  assert.ok(await button('预览实盘开仓').isDisabled());
+  await select(binance);
+  await page.locator('.cx-progress').getByText('正在等待第一组价差').waitFor();
+  await lateReply(slow.route, slow.state);
+  assert.equal(await amount.inputValue(), '1100');
+  await select(okx);
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  assert.equal(await amount.inputValue(), '');
+  await amount.fill('2200');
+  await button('单次').click();
+  const preview = page.waitForRequest('**/api/crossex/preview');
+  await button('预览实盘开仓').click();
+  assert.equal(pairKey((await preview).postDataJSON().plan.pair), pairKey(okx));
+  await page.locator('.cx-ticket .cx-preview').waitFor();
+  await select(binance);
+  await page.locator('.cx-progress').getByText('正在等待第一组价差').waitFor();
+  assert.equal(await page.locator('.cx-preview').count(), 0);
+  assert.equal(await amount.inputValue(), '1100');
+  await button('暂停本组').click();
+  await confirm('确认暂停');
+  await page.getByText('已确认替身操作 pause', { exact: true }).waitFor();
+  assert.equal(writes[0].portfolioKey, pairKey(binance));
+  assert.equal(writes[0].jobId, 'portfolio-bn');
+  await select(okx);
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  assert.equal(await amount.inputValue(), '2200');
+  assert.equal(await page.locator('.cx-preview').count(), 0);
+  await button('预览实盘开仓').click();
+  await button('确认实盘计划').click();
+  await confirm('确认发送实盘委托');
+  await page.getByText('已确认替身操作 start').waitFor();
+  assert.equal(writes[1].portfolioKey, pairKey(okx));
+  await button('暂停全部开仓').click();
+  await page.getByRole('dialog').getByText(/平仓计划和自动调仓设置不变/).waitFor();
+  version++;
+  await panel.getByText('5 组', { exact: true }).waitFor();
+  await confirm('确认暂停全部开仓');
+  await page.getByText(/停发目标已变化/).waitFor();
+  assert.equal(writes.length, 2);
+  await button('暂停全部开仓').click();
+  await confirm('确认暂停全部开仓');
+  await page.getByText('已确认替身操作 pause-opens').waitFor();
+  await button('全部急停').click();
+  await page.getByRole('dialog').getByText(/关闭自动调仓和 ADL 自动只减/).waitFor();
+  await confirm('确认全部急停');
+  await page.getByText('已确认替身操作 halt').waitFor();
+  assert.deepEqual(writes.map(w => w.op), ['control', 'start', 'portfolio', 'portfolio']);
+  assert.deepEqual(writes.slice(2).map(w => [w.action, w.version]), [['pause-opens', 5], ['halt', 5]]);
+  assert.equal(new Set(writes.map(w => w.requestId)).size, writes.length);
+  assert.deepEqual(orders, []);
+});

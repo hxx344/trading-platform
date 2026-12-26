@@ -166,6 +166,8 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await confirm('确认按现场杠杆结清');
   await button('核实未决杠杆').waitFor({ state: 'hidden' });
   assert.equal(changed, 1);
+  assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
+  await page.getByLabel('每腿参考金额').fill('500000');
   await click('预览实盘开仓');
   await click('确认实盘计划');
   await confirm('确认发送实盘委托');

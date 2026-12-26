@@ -18,7 +18,7 @@ import { readAccessDenied } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  confirmedRefusal, confirmMode, conflictResolveBarrier, entryDraft, type ConflictSlot, type Draft,
+  confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
   leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
@@ -27,14 +27,17 @@ import {
   type StepUpFailure,
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
+import { matchesPortfolio, portfolioOccupied, type PortfolioChange } from './portfolio-form.ts';
 
-type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config';
+type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
 export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false, initialPair?: PairConfig) {
   const [draft, updateDraft] = useState(() => entryDraft(initialPair));
+  // 只在本页、同一绑定和会话内保留输入值，绝不缓存预览或批准结果。
+  const drafts = useRef(new Map<string, Draft>());
   const [banner, setBanner] = useState<Banner | null>(null);
   const [writing, setWriting] = useState(false);
   const [halting, setHalting] = useState(false);
@@ -47,16 +50,21 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
+  const activeKey = pairKey(activePair);
   const entryMain = initialPair && [initialPair.legA, initialPair.legB].find(leg => leg.venue === 'HYPERLIQUID');
   const mainSymbol = entryMain && [activePair.legA, activePair.legB].some(leg => leg.symbol === entryMain.symbol)
     ? entryMain.symbol : undefined;
   const marketOnly = !isTradingPair(activePair) || !!mainSymbol;
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
-  const path = STATE_PATH(draft.short, wantHistory, activePair);
+  const path = STATE_PATH(draft.short, wantHistory, activePair, true);
   const readFence = useRef(createWriteReadFence());
   const readState = useCallback((signal: AbortSignal) =>
-    readFence.current.read(s => api<State>(path, { signal: s, timeoutMs: 15000 }), signal), [path]);
+    readFence.current.read(async s => {
+      const snapshot = await api<State>(path, { signal: s, timeoutMs: 15000 });
+      if (!matchesPortfolio(snapshot, activeKey)) throw new Error('返回的组合或任务与所选双腿不符，请重新读取');
+      return snapshot;
+    }, signal), [path, activeKey]);
   const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState });
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
@@ -72,15 +80,19 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
   const now = serverNow(clock);
   const stale = !receivedAt || clock - receivedAt > 12000;
+  const switchingPair = !!state && !matchesPortfolio(state, activeKey);
+  const pairScope = state?.portfolio ? { portfolioKey: activeKey } : {};
   const account = state?.account ?? null;
-  const job = state?.job;
+  const job = switchingPair ? null : state?.job;
   const accountId = account?.uid;
   const busyJob = active(job);
+  const anyRunning = job?.status === 'running' || !!state?.portfolio?.pairs.some(row => row.job?.status === 'running');
+  const anyOccupied = busyJob || !!state?.portfolio?.pairs.some(portfolioOccupied);
   const needBusyHistory = busyJob && state?.historyLoaded === false && !state.historyError;
   useEffect(() => {
     setLastBusyOrReview(current => (!busyJob ? false : current || needBusyHistory));
   }, [busyJob, needBusyHistory]);
-  const switchingShort = Boolean(state && (isLegacyPair
+  const switchingShort = switchingPair || Boolean(state && (isLegacyPair
     ? state.market.short.venue !== draft.short ||
       (state.market.gate.symbol && state.market.gate.symbol !== legacyKoruSymbol('GATE')) ||
       (state.market.short.symbol && state.market.short.symbol !== legacyKoruSymbol(draft.short))
@@ -88,20 +100,30 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const loadingHistory = Boolean(!resource.data && fallback && !switchingShort);
   const switching = switchingShort || loadingHistory;
   const sessionScope = state?.sessionScope;
-  const unavailable = retired || status !== 'ready' || stale || !validSessionScope(sessionScope);
+  const rebalanceDrafts = useMemo(() => new Map<string, RebalanceDraftEnvelope>(), [sessionScope, state?.bindingVersion]);
+  const pausedDrafts = useMemo(() => new Map<string, { key: string; values: PausedDraft }>(), [sessionScope, state?.bindingVersion]);
+  const unavailable = retired || switchingPair || status !== 'ready' || stale || !validSessionScope(sessionScope);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
   const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const previousScope = useRef(sessionScope);
+  const previousBinding = useRef(state?.bindingVersion);
   useLayoutEffect(() => {
-    if (!sessionScope || sessionScope === previousScope.current) return;
+    if (!sessionScope || (sessionScope === previousScope.current && state?.bindingVersion === previousBinding.current)) return;
+    if (previousScope.current && state?.portfolio) {
+      drafts.current.clear();
+      updateDraft(entryDraft(activePair));
+    }
+    previousBinding.current = state?.bindingVersion;
+    const sessionChanged = sessionScope !== previousScope.current;
     previousScope.current = sessionScope;
+    if (!sessionChanged) return;
     revision.current++;
     setBanner(null);
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
-  }, [sessionScope]);
+  }, [sessionScope, state?.bindingVersion]);
   useEffect(() => {
     setPreview(null);
     setBalancePreview(null);
@@ -126,8 +148,22 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   function selectPair(nextPair: PairConfig) {
     if (lock.current || stopLock.current) return;
+    if (state?.portfolio && samePair(nextPair, activePair)) return;
+    revision.current++;
+    setBanner(null);
     setPreview(null);
+    setBalancePreview(null);
     setRebalancePreview(null);
+    if (state?.portfolio) {
+      drafts.current.set(activeKey, draft);
+      const saved = drafts.current.get(pairKey(nextPair));
+      const next = saved ?? entryDraft(nextPair);
+      // 没有操作过的初始试算保留既有默认值。手填金额、数量和条件只属于原组合。
+      if (!saved && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
+      if (!saved && isLegacyPair && isLegacyKoruPair(nextPair)) next.mode = draft.mode;
+      updateDraft(next);
+      return;
+    }
     updateDraft(current => {
       if (isLegacyKoruPair(nextPair)) {
         const short = nextPair.legB.venue as ShortVenue;
@@ -163,22 +199,22 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const liveRebalancePreview = !marketOnly && rebalancePreview && rebalancePreview.revision === state?.revision &&
     samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
   const ownedMap = useMemo(() => state ? ownedSymbolMap(state.owned, state.ownedBySymbol) : {}, [state]);
-  const draftBase = !account || draft.action !== 'open' ? '0'
+  const draftBase = !account || switchingPair || draft.action !== 'open' ? '0'
     : !isLegacyExec ? (ownedMap[activePair.legA.symbol] ?? '0')
       : livePreview ? livePreview.account.positions.GATE
         : (matchedBase(state!.owned, draft.short) ?? '0');
   const existingQty = !new Decimal(draftBase).isZero() ? new Decimal(draftBase).abs().toFixed() : null;
   const baseEstimate = useMemo(() => {
-    if (!state || marketOnly) return null;
+    if (!state || marketOnly || switchingPair) return null;
     try {
-      const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
+      const plan = livePreview?.plan ?? toPlan(draft, state.market, account, !!state.portfolio);
       if (!isLegacyExec) {
         return { plan, base: null, error: ownershipError(state, plan) };
       }
       const base = computePricing(state.market, plan, account, '0', draftBase);
       return { plan, base, error: ownershipError(state, plan) };
     } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview, draftBase, isLegacyExec, marketOnly]);
+  }, [draft, state, account, livePreview, draftBase, isLegacyExec, marketOnly, switchingPair]);
   const estimate = useMemo(() => {
     if (!baseEstimate || !state) return null;
     if (!baseEstimate.plan) return { plan: null, pricing: null, error: baseEstimate.error };
@@ -208,7 +244,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const currentView = { state, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  const currentView = { state, activeKey, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
   const latest = useRef(currentView);
   latest.current = currentView;
 
@@ -234,16 +270,27 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop) {
     if (!dialog.isAlive()) return;
     if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
+    const scoped = !!state?.portfolio && operation !== 'setup' && operation !== 'portfolio';
+    const checkScope = () => {
+      const { state: current, activeKey: selected } = latest.current;
+      if (scoped && (!current?.portfolio || selected !== activeKey || current.bindingVersion !== state?.bindingVersion ||
+          !matchesPortfolio(current, activeKey))) throw new Error('组合或账户已变化，请重新确认');
+    };
+    checkScope();
     const token = revision.current;
     setPreview(null);
     setBalancePreview(null);
+    setRebalancePreview(null);
     let sent = '', hint: string | undefined, stepUp: StepUpFailure | undefined;
     const send = async (requestId: string) => {
       if (latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
+      checkScope();
       sent = requestId;
       readFence.current.bump();
       try {
-        return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, { ...body, requestId, sessionScope, confirm: true }, { timeoutMs: 30000 });
+        return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {
+          ...body, ...(scoped ? pairScope : {}), requestId, sessionScope, confirm: true,
+        }, { timeoutMs: 30000 });
       } catch (error) {
         return await handleCrossExSendError({
           error,
@@ -285,9 +332,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (deny || !estimate?.plan || !account) return;
     const token = revision.current;
     const response = await api<Preview>('/api/crossex/preview', { body: { plan: estimate.plan }, timeoutMs: 25000 });
-    if (token !== revision.current) return;
+    if (token !== revision.current || latest.current.unavailable) return;
     if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
         latest.current.state?.bindingVersion !== state?.bindingVersion ||
+        latest.current.state?.revision !== state?.revision || latest.current.activeKey !== activeKey ||
         !samePair(response.plan.pair ?? activePairOfDraft({ short: response.plan.short }), activePair) ||
         response.plan.action !== draft.action ||
         (response.plan.mode ?? 'fok') !== draft.mode ||
@@ -309,7 +357,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const unit = sizeLabel(baseCoinOf(planPair.legA.symbol) ?? '标的单位');
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
-      summary(plan),
+      summary(plan, false, { portfolio: state?.portfolio }),
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' ' + unit + (isLegacyKoruPair(planPair) ? '，完成后每腿合计 ' : '，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' ' + unit + '。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
@@ -318,7 +366,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
             ? '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
             : '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
           : koreaPair(planPair) ? '部分成交后撤余单，按原号核清后限价 IOC 对冲，未足额可能留下残腿。'
-          : '单笔挂单最长 45 秒，超时或停止自动撤单；成交后立即按限价 IOC 对冲（REST 轮询核单，无批内 WS 追价）。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
+          : '单笔挂单最长 45 秒，超时或停止时撤余核单。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
@@ -342,7 +390,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const normalizedSlippage = new Decimal(trimmed).toFixed();
     const token = revision.current;
     const response = await api<BalancePreview>('/api/crossex/balance-preview', {
-      body: { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short },
+      body: { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short, ...pairScope },
       timeoutMs: 25000,
     });
     if (token !== revision.current || latest.current.unavailable) return;
@@ -395,31 +443,85 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   const setup = (credentials: Credentials | null, bindingVersion: string) => perform(async () => {
-    if (!state || unavailable || job?.status === 'running' || ((busyJob || state.pendingLeverage) && !credentials)) return;
+    if (!state || unavailable || anyRunning || ((anyOccupied || state.pendingLeverage) && !credentials)) return;
     if (!bindingVersion || bindingVersion !== state.bindingVersion) throw new Error('连接已变化，请重新填写并确认');
     const save = !!credentials;
     const rotating = save && state.configured;
     const question = save
       ? (rotating ? '只允许同一 UID 重新验证，原任务和归属不变。' : '') +
-        '将专用 API Key 和 Secret 保存到此服务的执行目录，用于读取账户及执行后续确认的实盘委托。请确保没有其他终端操作这三个合约。'
+        '将专用 API Key 和 Secret 保存到此服务的执行目录，用于读取账户及执行后续确认的实盘委托。请确保没有其他终端操作该专户。'
       : '移除此服务保存的 CrossEx 连接。不会撤销交易所 API Key，也不会平仓。';
     if (!await dialog.confirm(question, { title: rotating ? '更换 CrossEx 密钥' : save ? '连接 Gate CrossEx' : '移除 CrossEx 连接', confirmLabel: rotating ? '确认更换' : save ? '确认连接' : '确认移除', tone: 'danger' })) return;
     const current = latest.current.state;
     if (latest.current.unavailable || current?.bindingVersion !== bindingVersion || current.configured !== state.configured ||
-        current.account?.uid !== accountId || (!credentials && current.pendingLeverage)) throw new Error('账户状态已变化，请重新核对');
+        current.account?.uid !== accountId || current.portfolio?.pairs.some(row => row.job?.status === 'running') ||
+        (!credentials && (current.pendingLeverage || current.portfolio?.pairs.some(portfolioOccupied)))) throw new Error('账户状态已变化，请重新核对');
     await write('setup', { credentials, bindingVersion });
   });
+
+  const changePortfolio = (change: PortfolioChange) => perform(async () => {
+    const portfolio = state?.portfolio;
+    if (!state?.configured || !portfolio || !validSessionScope(sessionScope)) return;
+    const { action } = change;
+    const { bindingVersion } = state;
+    const { version } = portfolio;
+    const identity = 'CrossEx 专户' + (accountId ? ' ' + accountId : '');
+    const same = (current: State | null) => dialog.isAlive() && current?.configured === true &&
+      current.sessionScope === sessionScope && current.bindingVersion === bindingVersion &&
+      current.portfolio?.version === version;
+    const body = { ...change, version, bindingVersion };
+    if (action === 'pause-opens' || action === 'halt') {
+      const halt = action === 'halt';
+      const label = halt ? '全部急停' : '暂停全部开仓';
+      const what = halt
+        ? '停止全部组合的开仓与平仓计划，关闭自动调仓和 ADL 自动只减。'
+        : '暂停全部组合当前的开仓任务。平仓计划和自动调仓设置不变。';
+      const question = [identity, what, '服务将停止追加相应批次并尝试撤销余单。已成交部分仍可能触发对冲，未决委托保留原号待核。已有持仓不会自动平仓。'].join('\n');
+      await write('portfolio', body, {
+        target: action + '/' + bindingVersion, confirmFirst: true,
+        visible: () => same(latest.current.state),
+        current: async () => same(await api<State>(latest.current.path)),
+        confirm: original => dialog.confirm(scopedStopQuestion(original, question), {
+          title: 'CrossEx · ' + label, confirmLabel: '确认' + label, tone: 'danger',
+        }),
+      });
+      return;
+    }
+    if (unavailable) return;
+    if (change.action === 'limits') {
+      const { limits } = change;
+      const amount = (v: string) => new Decimal(v).isZero() ? '未另设' : v + ' USD';
+      const question = [
+        identity + ' · 所有组合',
+        '同时发单组数 ' + portfolio.limits.concurrency + ' → ' + limits.concurrency,
+        '全户名义限额 ' + amount(portfolio.limits.maxTotalUsd) + ' → ' + amount(limits.maxTotalUsd),
+        '单组名义限额 ' + amount(portfolio.limits.maxPairUsd) + ' → ' + amount(limits.maxPairUsd),
+        '名义按两腿绝对值之和计算。修改限额不会自动平仓。',
+      ].join('\n');
+      if (!await dialog.confirm(question, { title: '确认修改组合限额', confirmLabel: '确认保存限额', tone: 'danger' })) return;
+    } else if (change.action === 'remove') {
+      const row = portfolio.pairs.find(r => r.key === pairKey(change.pair));
+      if (!row || portfolioOccupied(row)) throw new Error('请先核清任务与持仓，关闭自动调仓和 ADL 保护');
+      if (!await dialog.confirm([identity, formatPairLabel(change.pair), '只移除空仓且空闲的组合，不会下单或平仓。'].join('\n'),
+        { title: '移除组合', confirmLabel: '确认移除组合' })) return;
+    } else if (change.action !== 'save' || marketOnly || !samePair(change.pair, activePair)) return;
+    if (!same(latest.current.state) || latest.current.unavailable || latest.current.activeKey !== activeKey) {
+      throw new Error('组合或账户已变化，请重新核对');
+    }
+    await write('portfolio', body);
+  }, change.action === 'pause-opens' || change.action === 'halt');
 
   const getRebalancePreview = (pair: PairConfig, repair?: 'reduce' | 'hedge') => perform(async () => {
     if (!state || !account || unavailable || !isTradingPair(pair)) return;
     setRebalancePreview(null);
     const token = revision.current;
     const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
-      body: { pair, repair },
+      body: { pair, repair, ...pairScope },
       timeoutMs: 25_000,
     });
     if (token !== revision.current || latest.current.unavailable) return;
     if (!res?.previewId || res.revision !== latest.current.state?.revision || !Number.isFinite(res.expiresAt) ||
+        latest.current.state?.bindingVersion !== state.bindingVersion || latest.current.state?.account?.uid !== account.uid ||
         !res.metrics || !samePair(res.metrics.pair, pair) || res.metrics.repair !== repair ||
         (repair && res.metrics.reduceOnly !== (repair === 'reduce'))) {
       throw new Error('调仓预览已过期或状态变化，请重新预览');
@@ -474,9 +576,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         ? '按指数价计算目标数量。变更计价方式需重新授权。' : '按两腿标记价折算名义敞口。变更计价方式需重新授权。') : '',
       enable ? '逐笔核实授权后的 ADL 原单和双腿实仓，同侧最多合并 50 笔，按三档护栏拆批对多余一腿发送保护限价只减单（LIMIT/IOC），以限价封顶替代无保护市价扫穿。'
         : '停用后仍监测 ADL。在途保护单仍须按原号核对。',
+      state.portfolio ? '授权仅对本组生效。共享合约的 ADL 按各组当前任务创建时间从早到晚分摊。原号不明或分摊涉及的任一组未授权，相关组合转人工核对。' : '',
       enable ? '护栏：首单 90 秒内准入，1/2/3 档单批上限 10,000 / 20,000 / 30,000 USD（扫单冲击限 12 / 25 / 50 bp，保护缓冲 5 / 8 / 15 bp，且不超合约 maxLimit 与安全深度 85%），最多 100 批，执行窗 300 秒（单事件 360 秒，同侧合并上限 50 笔 / 600 秒）；盘口点差与最优价偏离标记价限 100 bp。' : '',
       enable ? '空闲保护重启超过 30 秒也会复核。账户、历史委托和双腿持仓一致后自动恢复授权。停机期间发现新 ADL 转人工。正在处理的 ADL 仅在重启间隔 ≤30 秒、续接 ≤2 次且核实无冲突时继续。' : '',
-      enable ? '韧性策略：深度不足或 IOC 未成交时自动升档/缩批（不留碎余量），满成自动回落 1 档控滑点；订单 WS 毫秒级重连与满成快结，兼容全平零仓行与 L234 挂单短暂滞留，瞬时盘口/行情/滞后/部分成交与原单核清后短退避续跑。仅在双侧 ADL、冲突证据、外部挂单、致命拒单、急停或超恢复预算时硬停转人工，绝不补仓、不重启原任务。' : '',
+      enable ? '深度不足或 IOC 未成交时自动升档或缩批，满成后回落 1 档控制滑点。订单 WS 断线重连，短暂的行情滞后、挂单滞留或部分成交将按原号核清后续跑。双侧 ADL、冲突证据、外部挂单、致命拒单、急停或超恢复预算时停下转人工。不会补仓或重启原任务。' : '',
     ].filter(Boolean).join('\n');
     if (!await dialog.confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
@@ -579,8 +682,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       '账户 ' + scope.uid + ' · 任务 ' + job.id,
       '已完成 ' + job.done + '，剩余 ' + scope.remaining + ' → ' + remaining,
-      '原计划\n' + summary(job.plan, job.exitTriggered),
-      '修改后\n' + summary({ ...job.plan, ...fields }, job.exitTriggered),
+      '原计划\n' + summary(job.plan, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
+      '修改后\n' + summary({ ...job.plan, ...fields }, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
       '保存后保持暂停，继续实盘需另行确认。',
     ].join('\n\n');
     if (!await dialog.confirm(text, { title: 'CrossEx · 核对任务参数', confirmLabel: '确认保存', tone: 'danger' })) return;
@@ -628,7 +731,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
     const what = job.autoResume && action === 'pause' && job.status !== 'running' ? '停止自动恢复。未决委托和单腿须人工核对，核清后可继续。'
-      : resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered)
+      : resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered, { portfolio: state?.portfolio })
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (canAutoResume(job.plan) ? '补齐并核清后自动继续剩余批次。' : maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
@@ -640,6 +743,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     });
     // 自动恢复会在确认期间切换任务状态。暂停和停止对这几种状态的含义相同，由服务端复核。
     const same = (current: State | null) => dialog.isAlive() && current?.job?.id === job.id &&
+      current.bindingVersion === state?.bindingVersion && current.sessionScope === sessionScope && matchesPortfolio(current, activeKey) &&
       (current.job.status === job.status || (Boolean(job.autoResume) && (action === 'pause' || action === 'stop') &&
         ['running', 'paused', 'review'].includes(current.job.status)));
     if (action === 'stop' || action === 'pause') {
@@ -732,6 +836,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
+    activeKey, switchingPair, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
     toggleAdl, reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,

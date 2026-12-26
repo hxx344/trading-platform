@@ -71,6 +71,7 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/crossex/start',
   '/api/crossex/rebalance',
   '/api/crossex/rebalance-config',
+  '/api/crossex/portfolio',
   '/api/exdiv-arb/open',
   '/api/exdiv-arb/rebalance',
   '/api/exdiv-arb/settings',

@@ -73,6 +73,7 @@ test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时�
     await service.pollAdl();
     await enable.click();
     await page.locator('#tp-dialog-message').getByText(/开启保护不会自动恢复开仓/).waitFor();
+    await page.locator('#tp-dialog-message').getByText(/授权仅对本组生效.*当前任务创建时间.*任一组未授权.*转人工/).waitFor();
     await button('确认开启实盘保护').click();
     await button('停用 ADL 自动只减').waitFor();
     await service.tick();

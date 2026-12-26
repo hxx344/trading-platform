@@ -15,6 +15,10 @@ import {
 import { emptyRebalanceState, hasRebalanceEvidence, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
 import { AccountDataError, adlPositions, adlTerminalSnapshot, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure, TerminalOpenOrdersError } from './client.ts';
 import { classifyOpenOrders, STALE_SETTLED_OPEN_WINDOW_MS, type SettledOrder } from './rpi.ts';
+import {
+  checkAdlStep, hasAdlShares, observePortfolioAdl, outstandingAdlTime, portfolioAdlHistory, reportPortfolioAdl, sameAdlOrder as sameOrder,
+  type AdlObservation,
+} from './portfolio-adl.ts';
 import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
@@ -102,9 +106,6 @@ const positiveDec = (raw: string | null | undefined): Decimal | null => {
     return val.isFinite() && val.gt(0) ? val : null;
   } catch { return null; }
 };
-
-const sameOrder = (x: AdlOrder, y: AdlOrder) => x.id === y.id && x.symbol === y.symbol && x.side === y.side &&
-  x.at === y.at && x.created === y.created && new D(x.filled).eq(y.filled);
 
 const isTransientReadError = (err: unknown): err is ReadFailure =>
   err instanceof ReadFailure && err.transient && !err.auth;
@@ -841,8 +842,9 @@ export async function verifyIdleAdl(rt: Runtime, arm: AdlArm, guard: () => void,
   const relevant = (o: AdlOrder) => symbols.includes(o.symbol) && o.created >= job.createdAt;
   const seen = s.adl.seen.filter(relevant);
   const history = async (from: number, to: number) => {
-    const orders = await api.adlOrders!(from, to, symbols);
+    const rows = await api.adlOrders!(from, to, symbols);
     current();
+    const orders = portfolioAdlHistory(book, rows);
     if (!coversKnownAdl(s.adl!, symbols, job.createdAt, orders, from, to)) {
       throw new IdleAdlHistoryError(true);
     }
@@ -1208,7 +1210,7 @@ export async function protectAdl(
     const appliedSet = new Set(adl.appliedEventIds ?? (firstBatch ? [] : [event.id]));
     const absDeadline = adlAbsDeadline(adl);
     const totalAdlFilled = totalFilledOf(allEvents);
-    const latestEventAt = maxEventAtOf(allEvents);
+    const latestEventAt = Math.max(maxEventAtOf(allEvents), outstandingAdlTime(book, event.symbol));
 
     const guard = () => {
       if (rt.stopping() || rt.killFence?.() !== fence || book.blocked ||
@@ -1232,7 +1234,7 @@ export async function protectAdl(
         before.rebalance?.config.enabled) throw conflict('任务状态已变化');
     const targetSymbol = event.symbol === pair.legA.symbol ? pair.legB.symbol : pair.legA.symbol;
     const targetLegKey: 'legA' | 'legB' = targetSymbol === pair.legA.symbol ? 'legA' : 'legB';
-    const needBothMarks = needBothMarksFor(pair, arm.index);
+    const needBothMarks = needBothMarksFor(pair, arm.index) || hasAdlShares(allEvents);
 
     const hitLeg = event.symbol === pair.legA.symbol ? pair.legA : pair.legB;
     const targetLeg = targetSymbol === pair.legA.symbol ? pair.legA : pair.legB;
@@ -1334,7 +1336,10 @@ export async function protectAdl(
       throw new AdlRetryError('conflict', '检测到新的同侧 ADL，先合并核实', 'merging', 'merge');
     };
 
-    const reconcileHistory = (history: AdlOrder[]): 'ok' | 'stopped' => {
+    const reconcileHistory = (rows: AdlOrder[]): 'ok' | 'stopped' => {
+      if (hasAdlShares(allEvents)) opts?.onHistory?.(rows);
+      outstandingAdlTime(book, event.symbol, rows);
+      let history = portfolioAdlHistory(book, rows);
       if (allEvents.some(ev => !history.some(o => sameOrder(o, ev)))) {
         throw new AdlStopError('conflict', 'ADL 历史发生变化，已停批请人工核对');
       }
@@ -1344,7 +1349,8 @@ export async function protectAdl(
       if (!opts?.onHistory) {
         throw new AdlStopError('conflict', 'ADL 历史发生变化，已停批请人工核对');
       }
-      opts.onHistory(history);
+      opts.onHistory(rows);
+      history = portfolioAdlHistory(book, rows);
       const liveAdl = book.state.adl;
       if (!liveAdl?.arm || liveAdl.arm.since !== arm.since || liveAdl.event?.id !== event.id ||
           liveAdl.incident?.status !== 'checking') {
@@ -1403,8 +1409,14 @@ export async function protectAdl(
             if (result.status === 'rejected') {
               if (!isTransientReadError(result.reason)) throw result.reason;
               retry = true;
-            } else if (!sameOrder(result.value, group[index]!)) {
-              throw new AdlStopError('conflict', 'ADL 原号不符，已停批请人工核对');
+            } else {
+              const expected = group[index]!;
+              if (hasAdlShares([expected]) && result.value.symbol === expected.symbol && result.value.id === expected.id) {
+                opts?.onHistory?.([result.value]);
+              }
+              if (!portfolioAdlHistory(book, [result.value]).some(o => sameOrder(o, expected))) {
+                throw new AdlStopError('conflict', 'ADL 原号不符，已停批请人工核对');
+              }
             }
           }
         }
@@ -1486,6 +1498,14 @@ export async function protectAdl(
       if (snapshot.account.at - first.account.at < ADL_MIN_DOUBLE_READ_GAP_MS) {
         throw new AdlRetryError('book', '双读间隔不足 ' + ADL_MIN_DOUBLE_READ_GAP_MS + 'ms，短暂等待后重读', 'waiting-lag', 'lag',
           Math.max(30, ADL_MIN_DOUBLE_READ_GAP_MS + 10 - Math.max(0, snapshot.account.at - first.account.at)));
+      }
+      if (hasAdlShares(unapplied)) {
+        const hit = targetLegKey === 'legA' ? quotes?.short : quotes?.gate;
+        if (hit?.symbol !== event.symbol || hit.venue !== hitLeg.venue || !Number.isSafeInteger(hit.ruleAt) ||
+            hit.ruleAt > now() + ADL_CLOCK_SKEW_MS || now() - hit.ruleAt >= 30_000 ||
+            !checkAdlStep(unapplied, hit.rule?.step)) {
+          throw new AdlStopError('conflict', '共享 ADL 原单或分摊量与合约步长不符，已停批请人工核对');
+        }
       }
 
       // Commit verified queued same-side merges, L054 post-check completion, and arm position lower bounds atomically.
@@ -2033,8 +2053,8 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
   const key = () => book.state.bindingVersion + ':' + book.state.job?.id;
   const symbols = () => activeOwnedSymbols(book.state);
   // A fill and the ADL that follows it may reach us in reverse order.
-  const monitored = () => {
-    const s = book.state, owned = symbols();
+  const monitored = (s = book.state) => {
+    const owned = activeOwnedSymbols(s);
     if (!s.job || (!s.inBatch && s.job.status !== 'running')) return owned;
     const p = resolvePair(s.job.plan);
     return [...new Set([...owned, p.legA.symbol, p.legB.symbol])];
@@ -2089,9 +2109,9 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
     }
     interrupt();
   }
-  function observe(list: AdlOrder[]) {
-    const s = book.state, prior = s.adl, job = s.job;
-    const owned = monitored();
+  function stageObservation(s: Ledger, list: AdlOrder[]): AdlObservation | undefined {
+    const prior = s.adl, job = s.job;
+    const owned = monitored(s);
     const relevant = list.filter(o => owned.includes(o.symbol) && o.created >= (job?.createdAt ?? 0));
     const unseen = relevant.filter(o => !prior?.seen.some(old => sameOrder(old, o)));
     if (!unseen.length) return;
@@ -2128,7 +2148,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       const mergeMsg = prior!.incident!.status === 'pending'
         ? '保护单核对中，已排队同侧新增 ADL（待核清原单与实仓后合并）'
         : '收到同侧新增 ADL，将在核实原单与实仓后合并续减';
-      book.update(draft => {
+      const change = (draft: Ledger) => {
         const adl = draft.adl ??= { seen: [] };
         const keepIds = new Set([
           ...activeMergedEvents(adl).map(o => o.id),
@@ -2150,11 +2170,8 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         r.lastReason = mergeMsg;
         syncIncidentRecovery(adl, r);
         adl.incident!.message = mergeMsg;
-      });
-      nextAttempt = 0;
-      softInterrupt();
-      alert(event.id, event.symbol + ' 同侧追加减仓 ' + totalFilledOf(unseen) + '，' + mergeMsg);
-      return;
+      };
+      return { change, soft: true, id: event.id, message: event.symbol + ' 同侧追加减仓 ' + totalFilledOf(unseen) + '，' + mergeMsg };
     }
 
     // Anchor the entire incident to the oldest fill, independent of REST page order.
@@ -2173,7 +2190,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       : isDoubleSide ? '双侧同时发生 ADL 或方向冲突，已停批请人工核对原单与两腿实仓'
         : collision ? '多笔或冲突 ADL，请核对原单与两腿实仓'
           : '未获本次自动只减授权，请核对原单和两腿敞口');
-    book.update(draft => {
+    const change = (draft: Ledger) => {
       const adl = draft.adl ??= { seen: [] };
       const keepIds = new Set([
         ...(adl.event ? [adl.event.id] : []),
@@ -2219,10 +2236,24 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         notionalCapUsd: ADL_MAX_BATCH_NOTIONAL_USD,
         ...(stopReason ? { stopReason } : {}) };
       if (automatic) syncIncidentRecovery(adl, adl.recovery);
-    });
+    };
+    return { change, id: event.id, message: event.symbol + ' 减仓 ' + initialQty + '，' + message };
+  }
+  function report(action: AdlObservation) {
     nextAttempt = 0;
-    interrupt();
-    alert(event.id, event.symbol + ' 减仓 ' + initialQty + '，' + message);
+    if (action.soft) softInterrupt();
+    else interrupt();
+    alert(action.id, action.message);
+  }
+  reportPortfolioAdl(book, report);
+  function observe(list: AdlOrder[]) {
+    const owned = monitored();
+    const relevant = list.filter(o => owned.includes(o.symbol) && o.created >= (book.state.job?.createdAt ?? 0));
+    if (observePortfolioAdl(book, relevant, now(), stageObservation)) return;
+    const action = stageObservation(book.state, relevant);
+    if (!action) return;
+    book.update(action.change);
+    report(action);
   }
   async function scan() {
     const start = now(), source = key(), targets = symbols();
@@ -2252,7 +2283,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
         if (adl && idle && job && !book.state.inBatch && job.status !== 'running' && !book.state.rebalance?.pending &&
             (!adl.incident || adl.incident.status === 'done') &&
             start - idle.checkedAt >= DAY / 2 && qFrom <= idle.checkedAt &&
-            coversKnownAdl(adl, targets, job.createdAt, list, qFrom, start)) {
+            coversKnownAdl(adl, targets, job.createdAt, portfolioAdlHistory(book, list), qFrom, start)) {
           book.update(s => { s.adl!.arm!.idle!.checkedAt = start; });
         }
       }

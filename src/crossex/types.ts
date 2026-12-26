@@ -331,6 +331,8 @@ export interface PositionPnlCalibration {
   reason?: string;
 }
 export interface Account {
+  /** 账户内其他组合已核实的带符号份额，仅用于全户档位和风险核算。 */
+  peerPositionsBySymbol?: Record<string, string>;
   uid: string;
   at: number;
   equity: string;
@@ -629,12 +631,13 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  genericRepair?: import('./generic-exec.ts').GenericRepair;
   /** Display only. Never used to authorize execution or reconcile an order. */
   pushChecks?: { at: number; reason: string; result: string; count?: number }[];
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number; checkingConflict?: true };
+  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number; checkingConflict?: true; generic?: true };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;
@@ -655,7 +658,37 @@ export interface Job {
   stopRequested?: boolean;
   lastOrders: Order[];
 }
+export interface PortfolioLimits { concurrency: number; maxTotalUsd: string; maxPairUsd: string }
+export interface PortfolioRow {
+  key: string;
+  pair: PairConfig;
+  saved: boolean;
+  revision: number;
+  ownedA: string;
+  ownedB: string;
+  job: Job | null;
+  residual: boolean;
+  pending: boolean;
+  adl: boolean;
+  rebalance: boolean;
+  reservedUsd: string;
+  exposureUsd: string | null;
+  pnlUsd: string | null;
+  realizedByCoin?: Record<string, string> | null;
+  feesByCoin?: Record<string, string> | null;
+  spreadBps: string | null;
+  at: number | null;
+  notice: string | null;
+}
+export interface PortfolioView {
+  version: number;
+  limits: PortfolioLimits;
+  reservedUsd: string;
+  exposureUsd: string | null;
+  pairs: PortfolioRow[];
+}
 export interface State {
+  portfolio?: PortfolioView;
   adl?: AdlView;
   now: number;
   sessionScope: string;

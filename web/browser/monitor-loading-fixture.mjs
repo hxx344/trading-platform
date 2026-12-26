@@ -15,6 +15,7 @@ function perpetualVenues(listedAt, shortlist = false, hyperliquid = false) {
   const funding = { ETH: 0.0025, BNB: 0.003, XRP: 0.0018, DOGE: 0.0001 };
   const selected = row => shortlist ? Object.hasOwn(funding, row.base) : row.base === 'ETH';
   const fake = fakePerpetualVenues();
+  const nextFundingAt = Date.now() + 3_600_000;
   return { ...fake,
     exchanges: fake.exchanges.filter(venue => ['binance', hyperliquid ? 'hyperliquid' : 'bybit'].includes(venue.id)),
     discover: async (...args) => (await fake.discover(...args)).filter(selected)
@@ -25,7 +26,7 @@ function perpetualVenues(listedAt, shortlist = false, hyperliquid = false) {
       return fake.parse(exchange, ...args).filter(selected).map(quote => ({
         ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: exchange === 'bybit' ? (shortlist ? funding[quote.base] : 0.0004) : 0.0001,
         ...(exchange === 'hyperliquid' ? { quoteCurrency: 'USDT', fundingRate: -0.001 } : {}),
-        ...(shortlist ? { nextFundingAt: Date.now() + 3_600_000 } : {}),
+        ...(shortlist ? { nextFundingAt } : {}),
       }));
     },
   };

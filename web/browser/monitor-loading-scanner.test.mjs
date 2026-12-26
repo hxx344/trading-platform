@@ -10,6 +10,7 @@ async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit'
   const exchanges = venues.map(id => ({ id, name: id, kind: 'cex', status: 'live',
     marketCount: count, quoteCount: count, lastMessageAt: Date.now(), error: null }));
   const catalog = new Map(), listedAt = Date.now() - 100 * 86_400_000;
+  const nextFundingAt = Date.now() + 3_600_000;
   let sequence = 0, amount = 100;
   for (let i = 0; i < count; i++) for (const { id: exchange } of exchanges) {
     const base = 'T' + String(i).padStart(3, '0'), symbol = base + 'USDT';
@@ -22,7 +23,7 @@ async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit'
       const bybit = market.exchange === 'bybit', mid = bybit ? 101 : 100;
       return withMarketMetadata({ ...market, bid: mid - .01, ask: mid + .01, mark: mid, last: mid, bidAskAt: now,
         bidAt: now, askAt: now, markAt: now, receivedAt: now, sourceTime: now, transport: 'ws',
-        fundingRate: bybit ? .003 : .0001, fundingAt: now, nextFundingAt: now + 3600000, fundingIntervalHours: 8,
+        fundingRate: bybit ? .003 : .0001, fundingAt: now, nextFundingAt, fundingIntervalHours: 8,
         ...(bybit ? { takerFeeRate: .00055, takerFeeSource: 'bybit-standard', takerFeeAt: now } : {}) }, market, now);
     });
     return { schemaVersion: 1, monitorId: 'perpetual', streamId: 'fixture', sequence: ++sequence, status: 'live',

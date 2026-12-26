@@ -60,6 +60,9 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   const bases = [...Array.from({ length: cold }, (_, i) => 'A' + i), 'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
   const venues = ['binance', 'bybit'];
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
+  // The quote observation advances on every read. The published settlement
+  // slot must remain fixed even if the test crosses a minute boundary.
+  const nextFundingAt = Date.now() + HOUR;
   const listedOld = now - 120 * DAY;
   const listedNew = now - 15 * DAY;
   const exchanges = venues.map(id => ({
@@ -91,7 +94,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
         receivedAt: liveNow, sourceTime: liveNow, transport: 'ws',
         // Current 8h funding spread = +0.025% (~0.075%/24h, intentionally < 0.30% round-trip cost so 30d shortlist horizon is tested).
         fundingRate: bybit ? 0.00035 : 0.0001,
-        fundingAt: liveNow, nextFundingAt: liveNow + 3_600_000, fundingIntervalHours: 8,
+        fundingAt: liveNow, nextFundingAt, fundingIntervalHours: 8,
       }, resolvedMarket, liveNow);
     });
     return {

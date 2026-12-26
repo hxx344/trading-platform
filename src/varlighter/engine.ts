@@ -41,6 +41,7 @@ import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
 import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
 import { EpochTtlCache, HistoryWindowCache, createConcurrencyGate, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
 import { closeCheckpointWorker } from './checkpoint-worker.ts';
+import { createWarmRunner, restoreBaselineTracker, type WarmRunner } from './warm-worker.ts';
 import { capArbHistory, minOrderFloorUsd, replayArbHistory, toArbReplayPair, toArbSparkPoint } from './arb-history.ts';
 import { createMarginGuardian } from './margin-guardian.ts';
 import { createLeadTester } from './lead-streams.ts';
@@ -635,6 +636,17 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 后台循环在跑：页面要用而还没预热的基线排在这里，由循环分批预热（判断开平仓要用的仍当场预热）。 */
   let looping = false;
   const warmQueue = new Set<string>(), trackerDroppedAt = new Map<string, number>();
+  let warmRunner: WarmRunner | null = null;
+  const getWarmRunner = (): WarmRunner | null => {
+    if (!looping || !running || store.file === ':memory:') return null;
+    if (!warmRunner) warmRunner = createWarmRunner(store.file);
+    return warmRunner;
+  };
+  const closeWarmRunner = (): Promise<void> => {
+    const current = warmRunner;
+    warmRunner = null;
+    return current ? current.close() : Promise.resolve();
+  };
   /** 各配对最近一次到了入场线却没开成的时刻与原因（服务启动以来）。 */
   const lastBlockedByPair = new Map<string, { at: number; reason: string }>();
   let cooldown = Object.fromEntries(Object.entries(store.state<Record<string, number>>(COOLDOWN_KEY) ?? {}).filter(([key, until]) => parsePairKey(key) && Number.isFinite(until)));
@@ -1328,6 +1340,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const check = (key: EntropyKey, signal: AbortSignal) =>
       agentProofs.acquire(key, () => startCheck(key, signal).verified, () => refreshProof(key), signal);
+    const tryCheckSync = (key: EntropyKey): (() => void) | null =>
+      agentProofs.tryAcquireSync(key, () => refreshProof(key));
     const problem = (): string | null => {
       const key = currentKey();
       if (!agentFailure || !sameAgent(key, agentFailure.key)) return null;
@@ -1336,7 +1350,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const clearProofs = () => { agentProofs.clear(); };
     const stop = () => { clearFailure(); agentProofs.clear(); };
-    return { retry, startCheck, refreshProof, check, problem, clearFailure, clearProofs, stop };
+    return { retry, startCheck, refreshProof, check, tryCheckSync, problem, clearFailure, clearProofs, stop };
   }
   const entropySlot = createHlAgentSlot('entropy');
   const xyzSlot = createHlAgentSlot('xyz');
@@ -1446,6 +1460,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (current.xyz && sameAgent(current.xyz, key)) return xyzSlot.check(key, signal);
       return checkEntropy(key, signal);
     },
+    verifyEntropySync: key => {
+      const current = liveKeys.read().keys;
+      if (current.xyz && sameAgent(current.xyz, key)) return xyzSlot.tryCheckSync(key);
+      return entropySlot.tryCheckSync(key);
+    },
     pairOf: key => pairsByKey.get(key),
     strategyProblem: (pair, position, time, dailyNetUsd) => {
       const fees = feesOf(pair), saved = position.strategy;
@@ -1509,7 +1528,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return err && err !== '未订阅盘口' ? { pending: err } : null;
     },
     takerFeeBps: leg => legFeeBps(settings.global, leg.venue, leg.market.takerFeeBps) ?? 0,
-    account: venue => { const read = accountReads.get(venue); return read && read.hash === accountHashOf(venue, liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
+    account: venue => { const read = accountReads.get(venue); return read && read.hash === (liveKeys.accountHash ? liveKeys.accountHash(venue) : accountHashOf(venue, liveKeys.read().keys)) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null; },
     readAccount: (venue, signal, accounts) => {
       const acc = (venue === 'lighter' || venue === 'rh') ? accounts[venue] : undefined;
       const multi = Boolean(acc && lighterAccountIndicesOf(acc).length > 1);
@@ -4133,9 +4152,154 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     warmQueue.add(pair.key);
     return null;
   }
-  /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；每算完一个自适应快照让出定时器给 HTTP 与行情推送。 */
+  async function warmTrackerAsync(pair: PairInfo, runner: WarmRunner, stopped: () => boolean): Promise<void> {
+    const pairKey = pair.key;
+    const sentKind = pair.kind;
+    const sentPairSig = arbPairSignature(pair);
+    const sentWindowHours = settings.global.windowHours;
+    const sentMinSamples = settings.global.minSamples;
+    const windowMs = sentWindowHours * 3_600_000;
+    const sentGap = bothLive(pairKey) ? LIVE_BASELINE_GAP_MS : 0;
+    const sentL2 = usesL2Baseline(pairKey);
+    const scanWindowMs = sentL2 ? Math.max(windowMs, L2_BASELINE_WINDOW_MS) : windowMs;
+    const sentL2Warmed = scanWindowMs >= L2_BASELINE_WINDOW_MS;
+    const sentDroppedAt = trackerDroppedAt.get(pairKey) ?? -Infinity;
+    const sentTime = now();
+    const readLastLiveAt = bothLive(pairKey) && !lastLiveAt.has(pairKey);
+    let result;
+    try {
+      result = await runner.buildTracker({
+        pairKey,
+        kind: sentKind,
+        windowMs,
+        scanWindowMs,
+        minSamples: sentMinSamples,
+        gapMs: sentGap,
+        time: sentTime,
+        readLastLiveAt,
+      });
+    } catch (error) {
+      if (!stopped() && running) log(`varlighter: 后台预热基线失败 ${pairKey}：${message(error)}`);
+      return;
+    }
+    if (!result || stopped() || !running) return;
+    // L089 代次校验：任一影响基线口径的元数据或 dropTracker 代次在途变化，丢弃迟到结果。
+    const pairNow = pairOf(pairKey);
+    if (!pairNow || pairNow.kind !== sentKind || arbPairSignature(pairNow) !== sentPairSig) return;
+    const gapNow = bothLive(pairKey) ? LIVE_BASELINE_GAP_MS : 0;
+    if (
+      settings.global.windowHours !== sentWindowHours
+      || settings.global.minSamples !== sentMinSamples
+      || gapNow !== sentGap
+      || (trackerDroppedAt.get(pairKey) ?? -Infinity) !== sentDroppedAt
+      || (usesL2Baseline(pairKey) && !sentL2Warmed)
+      || trackerValidFor(pairNow, trackers.get(pairKey))
+    ) return;
+    let built: BaselineTracker;
+    try {
+      built = restoreBaselineTracker(result.tracker);
+    } catch (error) {
+      log(`varlighter: 后台预热基线还原失败 ${pairKey}：${message(error)}`);
+      return;
+    }
+    const latestSample = latest.get(pairKey);
+    if (latestSample && latestSample.t > result.time) built.push(latestSample);
+    if (result.l2Warmed) l2WarmedTrackers.add(built);
+    if (readLastLiveAt && !lastLiveAt.has(pairKey) && result.lastLiveAt !== null) {
+      lastLiveAt.set(pairKey, result.lastLiveAt);
+    }
+    touchTracker(pairKey, built);
+    trimInactiveTrackers();
+    warmQueue.delete(pairKey);
+  }
+  async function warmArbSnapshotAsync(pair: PairInfo, runner: WarmRunner, sentAt: number, stopped: () => boolean): Promise<void> {
+    const pairKey = pair.key;
+    const sentL2Mode = arbConfig.profile === 'l2_band';
+    const cache = arbSnapshotCacheHit(pair, sentAt, sentL2Mode);
+    const sentConfigRev = arbConfigRev;
+    const sentSettingsRev = settings.revision;
+    const sentFeeKey = cache.feeKey;
+    const sentPairSig = cache.pairSig;
+    const sentRegime = cache.regime;
+    const sentGap = bothLive(pairKey) ? LIVE_BASELINE_GAP_MS : 0;
+    const sentAutoHours = sentL2Mode ? L2_BASELINE_WINDOW_HOURS : Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS);
+    const sentFrom = sentAt - sentAutoHours * 3_600_000;
+    const sentRefEntry = storedOf(pairKey).entryBps;
+    const sentBucket: SizeBucket = arbConfig.clipUsd <= 1_000 ? '1k' : '100k';
+    let result;
+    try {
+      result = await runner.buildArbSnapshot({
+        pairKey,
+        kind: pair.kind,
+        l2Mode: sentL2Mode,
+        regime: sentRegime,
+        from: sentFrom,
+        to: sentAt,
+        gapMs: sentGap,
+        refEntryBps: sentRefEntry,
+        bucket: sentBucket,
+      });
+    } catch (error) {
+      if (!stopped() && running) log(`varlighter: 后台预热自适应参数失败 ${pairKey}：${message(error)}`);
+      return;
+    }
+    if (!result || stopped() || !running) return;
+    // L089 代次校验：任一配置/设置/费率/规格/时段/时钟回拨变化，丢弃迟到结果，不覆盖新快照。
+    const pairNow = pairOf(pairKey);
+    const nowTime = now();
+    if (
+      !pairNow
+      || pairNow.a.venue === 'var'
+      || pairNow.b.venue === 'var'
+      || pairNow.identity === 'mismatch'
+      || nowTime < sentAt
+      || arbConfigRev !== sentConfigRev
+      || settings.revision !== sentSettingsRev
+      || (arbConfig.profile === 'l2_band') !== sentL2Mode
+    ) return;
+    const cacheNow = arbSnapshotCacheHit(pairNow, nowTime, sentL2Mode);
+    if (
+      cacheNow.feeKey !== sentFeeKey
+      || cacheNow.pairSig !== sentPairSig
+      || cacheNow.regime !== sentRegime
+    ) return;
+    const sample = latest.get(pairNow.key) ?? null;
+    const telemetry = viewArbTelemetry(pairNow.key, nowTime);
+    const limits = liveTrader?.settings().limits;
+    const snapshot = computeAdaptiveParams({
+      config: arbConfig,
+      pair: pairNow,
+      regime: sentRegime,
+      stats: result.regimeStats,
+      allStats: result.allStats,
+      minSamples: settings.global.minSamples,
+      fees: cacheNow.currentFees,
+      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
+      liveLimitsSlippageBps: limits?.slippageBps ?? settings.global.slippageBps,
+      livePerTradeUsd: limits?.perTradeUsd ?? arbConfig.clipUsd,
+      funding: { aHourly: sample?.aFunding ?? pairNow.a.market.fundingHourly, bHourly: sample?.bFunding ?? pairNow.b.market.fundingHourly },
+      latestSample: sample,
+      telemetry,
+      previous: cacheNow.prevValid ? (cacheNow.hit?.snapshot ?? null) : null,
+      now: nowTime,
+    });
+    const expiresAt = sentAt + arbRefreshTtlMs(pairNow.key, arbConfig.refreshSec);
+    arbSnapshots.set(cacheNow.cacheKey, {
+      at: sentAt,
+      expiresAt,
+      configRev: arbConfigRev,
+      settingsRev: settings.revision,
+      feeKey: cacheNow.feeKey,
+      pairSig: cacheNow.pairSig,
+      snapshot,
+    });
+    arbWarmQueue.delete(pairNow.key);
+    recordArbSpark(pairNow.key, snapshot);
+  }
+  /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；文件库且循环中走只读 Worker 隔离主循环。 */
   async function warmBackground(stopped: () => boolean): Promise<void> {
     while ((warmQueue.size || arbWarmQueue.size) && !stopped()) {
+      const runner = getWarmRunner();
       const active = activeKeys();
       const arbActive = arbActiveKeys();
       let delayMs = 0;
@@ -4144,7 +4308,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (baselineKey !== null) {
         warmQueue.delete(baselineKey);
         const pair = pairOf(baselineKey);
-        if (pair && !trackerValidFor(pair, trackers.get(baselineKey))) buildTracker(pair);
+        if (pair && !trackerValidFor(pair, trackers.get(baselineKey))) {
+          if (runner) await warmTrackerAsync(pair, runner, stopped);
+          else buildTracker(pair);
+        }
       } else {
         let arbKey: string | null = null;
         for (const candidate of arbWarmQueue) if (arbActive.has(candidate)) { arbKey = candidate; break; }
@@ -4157,7 +4324,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const ttlMs = arbRefreshTtlMs(pair.key, arbConfig.refreshSec);
             const leadMs = Math.min(30_000, Math.floor(ttlMs * 0.2));
             if (!cache.fresh || cache.hit!.expiresAt - t <= leadMs) {
-              arbSnapshotFor(pair, t, true);
+              if (runner) await warmArbSnapshotAsync(pair, runner, t, stopped);
+              else arbSnapshotFor(pair, t, true);
               delayMs = ARB_WARM_YIELD_MS;
             }
           }
@@ -4165,7 +4333,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           const key = warmQueue.values().next().value!;
           warmQueue.delete(key);
           const pair = pairOf(key);
-          if (pair && !trackerValidFor(pair, trackers.get(key))) buildTracker(pair);
+          if (pair && !trackerValidFor(pair, trackers.get(key))) {
+            if (runner) await warmTrackerAsync(pair, runner, stopped);
+            else buildTracker(pair);
+          }
         } else if (arbWarmQueue.size) {
           const key = arbWarmQueue.values().next().value!;
           arbWarmQueue.delete(key);
@@ -4174,7 +4345,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             const t = now();
             const cache = arbSnapshotCacheHit(pair, t, arbConfig.profile === 'l2_band');
             if (!cache.fresh) {
-              arbSnapshotFor(pair, t, true);
+              if (runner) await warmArbSnapshotAsync(pair, runner, t, stopped);
+              else arbSnapshotFor(pair, t, true);
               delayMs = ARB_WARM_YIELD_MS;
             }
           }
@@ -4926,7 +5098,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                   const blockMsg = openBlocker(sample, flipRules, effectiveGlobal, {
                     openPositions: open.length,
                     openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
-                    dailyNetUsd: store.liveNetSince(dayStart(sample.t)),
+                    dailyNetUsd: liveTrader.todayNetUsd?.(dayStart(sample.t)) ?? store.liveNetSince(dayStart(sample.t)),
                     cooldownUntil: cooldown[pair.key] ?? 0,
                     eligible: eligible(pair),
                     legBusy: legBusy(pair, open.map(item => item.symbol)),
@@ -5400,33 +5572,55 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (!steps.length) return clips.length || pendingSignal ? 'other' : 'none';
       const prevT = Math.max(latest.get(pair.key)?.t ?? -Infinity, lastLiveAt.get(pair.key) ?? -Infinity);
       const sameMsSample = sample.t === prevT;
-      const resolved = steps.map(step => ({ step, apply: tradeDecision(step) }));
-      const blockedStep = resolved.find(item => typeof item.apply === 'string');
-      if (resolved.length === 1 && blockedStep) {
-        const reason = blockedStep.apply as string;
-        pushStats.lastBlocked = { at: time, symbol: pair.key, reason }; noteBlocked(pair.key, time, reason);
-        recording.signal(blockedStep.step, 'blocked', reason);
-        return clips.length && !openStep ? 'other' : 'blocked';
-      }
-      // 同毫秒（与 sampleLive() 碰撞）该刻样本已落库，不因主键冲突丢弃本次止损/减仓评估。
-      if (!sameMsSample && !saveSamples([sample], lastLiveAt)) return clips.length && !openStep ? 'other' : 'blocked';
-      let opened = false;
-      for (const { step, apply } of resolved) {
-        if (typeof apply === 'string') {
-          pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply);
-          recording.signal(step, 'blocked', apply);
-          continue;
+      const runWithKeys = <T>(fn: () => T): T => liveKeys?.withSyncSnapshot ? liveKeys.withSyncSnapshot(fn) : fn();
+      return runWithKeys(() => {
+        const resolved = steps.map(step => ({ step, apply: tradeDecision(step) }));
+        const blockedStep = resolved.find(item => typeof item.apply === 'string');
+        if (resolved.length === 1 && blockedStep) {
+          const reason = blockedStep.apply as string;
+          pushStats.lastBlocked = { at: time, symbol: pair.key, reason }; noteBlocked(pair.key, time, reason);
+          recording.signal(blockedStep.step, 'blocked', reason);
+          return clips.length && !openStep ? 'other' : 'blocked';
         }
-        const countBefore = (heldByPair().get(pair.key) ?? []).length;
-        apply();
-        if (step.decision.kind === 'open') {
-          opened = (heldByPair().get(pair.key) ?? []).length > countBefore;
+        // 仅当本轮命中单个实盘开仓候选且非同毫秒样本时，将样本落盘延迟到 socket.send() 后的 postSend 回调（L212）。
+        // 非开仓、平仓分支、混合步骤、同毫秒或未发出场景保持原有同步 saveSamples 时机与错误拦截语义。
+        const deferSampleSave = !sameMsSample && resolved.length === 1 && resolved[0]!.step.decision.kind === 'open' && typeof resolved[0]!.apply === 'function' && liveTrader !== null;
+        if (deferSampleSave) {
+          const { step, apply } = resolved[0]!;
+          let sampleSaved = false;
+          const postSendSave = () => {
+            if (sampleSaved) return;
+            sampleSaved = true;
+            try { saveSamples([sample], lastLiveAt); }
+            catch (error) { log(`varlighter: 发单后样本写入失败 ${pair.key}：${message(error)}`); }
+          };
+          const countBefore = (heldByPair().get(pair.key) ?? []).length;
+          (apply as (postSend?: () => void) => void)(postSendSave);
+          const opened = (heldByPair().get(pair.key) ?? []).length > countBefore;
           recording.signal(step, opened ? 'opened' : 'unsent', null);
+          pushStats.trades++; pushStats.lastTradeAt = time;
+          return opened ? 'traded' : 'blocked';
         }
-      }
-      pushStats.trades++; pushStats.lastTradeAt = time;
-      if (!openStep) return 'other';
-      return opened ? 'traded' : 'blocked';
+        // 同毫秒（与 sampleLive() 碰撞）该刻样本已落库，不因主键冲突丢弃本次止损/减仓评估。
+        if (!sameMsSample && !saveSamples([sample], lastLiveAt)) return clips.length && !openStep ? 'other' : 'blocked';
+        let opened = false;
+        for (const { step, apply } of resolved) {
+          if (typeof apply === 'string') {
+            pushStats.lastBlocked = { at: time, symbol: pair.key, reason: apply }; noteBlocked(pair.key, time, apply);
+            recording.signal(step, 'blocked', apply);
+            continue;
+          }
+          const countBefore = (heldByPair().get(pair.key) ?? []).length;
+          apply();
+          if (step.decision.kind === 'open') {
+            opened = (heldByPair().get(pair.key) ?? []).length > countBefore;
+            recording.signal(step, opened ? 'opened' : 'unsent', null);
+          }
+        }
+        pushStats.trades++; pushStats.lastTradeAt = time;
+        if (!openStep) return 'other';
+        return opened ? 'traded' : 'blocked';
+      });
     } catch (error) {
       dropTracker(pair.key, time); // 与定时采样出错时一样，下次用到时从库里重建基线。
       if (time - (pushErrorAt.get(pair.key) ?? -Infinity) >= PUSH_ERROR_LOG_MS) { pushErrorAt.set(pair.key, time); log(`varlighter: 按行情流推送判断 ${pair.key} 失败：${message(error)}`); }
@@ -5453,7 +5647,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
    * 复核两腿并决定是否开平仓（第 18、19 节）：平仓信号交给实盘两腿并发只减仓平掉；开仓过了策略风控（读数取实盘持仓与实盘当日已实现）后，
    * 再过实盘自己的检查。返回不开的原因，或只负责提交的操作（样本落盘后才调用）。
    */
-  function tradeDecision({ pair, sample, params, position, closeTarget, adaptive, baseline, decision, signalAt, l2Plan, partialTarget, bookAt, l2NetExec }: SampleStep): string | (() => void) {
+  function tradeDecision({ pair, sample, params, position, closeTarget, adaptive, baseline, decision, signalAt, l2Plan, partialTarget, bookAt, l2NetExec }: SampleStep): string | ((postSend?: () => void) => void) {
     if (decision.kind === 'close' && position) {
       sample.decisionAt = now();
       const mark = markToMarket(position, decision.spread);
@@ -5478,7 +5672,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const isCrossUnwind = l2NetExec?.mode === 'cross_unwind';
     const risk = {
       openPositions: open.length, openNotionalUsd: open.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0),
-      dailyNetUsd: store.liveNetSince(dayStart(sample.t)), cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(item => item.symbol)),
+      dailyNetUsd: liveTrader.todayNetUsd?.(dayStart(sample.t)) ?? store.liveNetSince(dayStart(sample.t)), cooldownUntil: cooldown[pair.key] ?? 0, eligible: eligible(pair), legBusy: legBusy(pair, open.map(item => item.symbol)),
       feeUnknown: !fees, fallbackBaseline: l2Band ? false : baseline.fallback, autoPending: adaptive ? false : autoPending(pair.key),
     };
     sample.decisionAt = now();
@@ -5564,10 +5758,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const commit = liveTrader.prepare(pair, request, sample);
     if (typeof commit === 'string') return commit;
-    return () => {
+    return (postSend?: () => void) => {
       clearPendingSignal(pair.key);
       const beforeCount = liveTrader.active().length;
-      commit();
+      commit(postSend);
       if (bookAt !== undefined && bookAt !== null && liveTrader.active().length > beforeCount) {
         lastTradedBookAt.set(pair.key, bookAt);
       }
@@ -8026,6 +8220,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           orderBencher.idle(),
           'idle' in leadTester ? leadTester.idle() : Promise.resolve(),
           recording.close(),
+          closeWarmRunner(),
           ...(replayWorker ? [replayWorker.terminate()] : []),
           ...[...historyWorkers].map(w => w.terminate()),
         ]);
@@ -8059,6 +8254,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       void scalpTrader?.idle();
       void orderBencher.idle(true);
       void recording.close();
+      void closeWarmRunner();
       if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }
       closeAllSigners();
       closeCheckpointWorker();

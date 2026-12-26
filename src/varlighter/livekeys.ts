@@ -51,21 +51,32 @@ export const effectiveEntropyKey = (venue: 'entropy' | 'xyz' | 'hl', keys: LiveK
 /** 提取 Lighter 凭据生效的子账户分片数组（1..4 个）：未配置 accountIndices 时回退为 [accountIndex]。 */
 export const lighterKeyAccountIndices = (key: Pick<LighterKey, 'accountIndex' | 'accountIndices'>): readonly number[] =>
   lighterAccountIndicesOf(key);
+export type AccountHashVenue = LiveVenue | 'entropy_scalp' | 'hl';
+const ACCOUNT_HASH_VENUES: readonly AccountHashVenue[] = ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp', 'hl'];
+const accountHashByObject = new WeakMap<DexAccounts, Partial<Record<AccountHashVenue, { raw: string | number | undefined; hash: string | null }>>>();
+
+function accountHashRaw(venue: AccountHashVenue, accounts: DexAccounts): string | number | undefined {
+  if (venue === 'entropy_scalp') return accounts.entropy_scalp?.address.toLowerCase();
+  if (venue === 'hl') return (accounts.hl?.address ?? accounts.entropy?.address)?.toLowerCase();
+  if (venue === 'xyz') return (accounts.xyz?.address ?? accounts.entropy?.address)?.toLowerCase();
+  if (venue === 'entropy') return accounts.entropy?.address.toLowerCase();
+  const acc = accounts[venue];
+  if (!acc) return undefined;
+  const shards = lighterAccountIndicesOf(acc);
+  return shards.length > 1 ? shards.join(',') : acc.accountIndex;
+}
+
 /** 指纹只跟随实际账户和场所，同账户更换 API 密钥或密钥编号不改变它。未配独立 XYZ 或 HL 时复用主 Entropy 地址并带独立前缀。 */
-export function accountHashOf(venue: LiveVenue | 'entropy_scalp' | 'hl', accounts: DexAccounts): string | null {
-  let raw: string | number | undefined;
-  if (venue === 'entropy_scalp') raw = accounts.entropy_scalp?.address.toLowerCase();
-  else if (venue === 'hl') raw = (accounts.hl?.address ?? accounts.entropy?.address)?.toLowerCase();
-  else if (venue === 'xyz') raw = (accounts.xyz?.address ?? accounts.entropy?.address)?.toLowerCase();
-  else if (venue === 'entropy') raw = accounts.entropy?.address.toLowerCase();
-  else {
-    const acc = accounts[venue];
-    if (acc) {
-      const shards = lighterAccountIndicesOf(acc);
-      raw = shards.length > 1 ? shards.join(',') : acc.accountIndex;
-    }
-  }
-  return raw === undefined ? null : createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
+export function accountHashOf(venue: AccountHashVenue, accounts: DexAccounts): string | null {
+  const raw = accountHashRaw(venue, accounts);
+  if (raw === undefined) return null;
+  let perVenue = accountHashByObject.get(accounts);
+  const hit = perVenue?.[venue];
+  if (hit && hit.raw === raw) return hit.hash;
+  const hash = createHash('sha256').update(`${venue}:${raw}`).digest('hex').slice(0, 16);
+  if (!perVenue) { perVenue = {}; accountHashByObject.set(accounts, perVenue); }
+  perVenue[venue] = { raw, hash };
+  return hash;
 }
 /** 页面能看到的：每个场所是否已配置，不带任何标识。 */
 export type LiveKeysView = Record<Exclude<KeyVenue, 'xyz'>, boolean> & { xyz?: boolean; hl?: boolean };
@@ -158,6 +169,10 @@ export interface LiveKeysStore {
   view(): LiveKeysView;
   /** 只读用的账户标识（不含私钥）。 */
   accounts(): DexAccounts;
+  /** 按文件 Mark 绑定缓存的场所账户指纹（不含私钥）；仍遵守每次核对文件或当前同步快照作用域。 */
+  accountHash?(venue: AccountHashVenue): string | null;
+  /** 同轮同步只读快照作用域：仅在同一同步调用栈内缓存第一次真实 lstat + read 结果，finally 中同步立即销毁（严禁跨异步/await 存活）。 */
+  withSyncSnapshot?<T>(fn: () => T): T;
   /** 录入或替换一个场所的凭据。 */
   set(venue: KeyVenue, value: unknown): void;
   remove(venue: KeyVenue): void;
@@ -189,7 +204,13 @@ export interface LiveKeysStoreOptions {
 export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions): LiveKeysStore {
   const file = join(dir, LIVE_KEYS_FILE);
   const lstat = options?.lstat ?? lstatSync;
-  let cache: { mark: Mark; keys: LiveKeys } | null = null;
+  let cache: { mark: Mark; keys: LiveKeys; hashes: Record<AccountHashVenue, string | null> } | null = null;
+  let syncScope: { hasResult: boolean; result: { keys: LiveKeys; problem: string | null } } | null = null;
+  const computeHashes = (keys: LiveKeys): Record<AccountHashVenue, string | null> => {
+    const hashes = {} as Record<AccountHashVenue, string | null>;
+    for (const venue of ACCOUNT_HASH_VENUES) hashes[venue] = accountHashOf(venue, keys);
+    return hashes;
+  };
   const markOf = (): { kind: 'missing' } | { kind: 'file'; mark: Mark } | { kind: 'problem'; problem: string } => {
     let info: ReturnType<typeof lstatSync>;
     try {
@@ -204,7 +225,7 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
     return { kind: 'file', mark: { ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs } };
   };
   const same = (a: Mark, b: Mark) => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
-  function read(): { keys: LiveKeys; problem: string | null } {
+  function readUncached(): { keys: LiveKeys; problem: string | null } {
     const state = markOf();
     if (state.kind === 'missing') { cache = null; return { keys: {}, problem: null }; }
     if (state.kind === 'problem') { cache = null; return { keys: {}, problem: state.problem }; }
@@ -214,7 +235,9 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
       const keys = parseLiveKeys(JSON.parse(readFileSync(file, 'utf8')));
       // 读完再看一眼：读的过程中被换过就下次再读。
       const after = markOf();
-      if (after.kind === 'file' && same(after.mark, mark)) cache = { mark, keys };
+      if (after.kind === 'file' && same(after.mark, mark)) {
+        cache = { mark, keys, hashes: computeHashes(keys) };
+      }
       return { keys, problem: null };
     } catch (error) {
       cache = null;
@@ -223,8 +246,28 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
       return { keys: {}, problem: `实盘凭据文件读不懂，未使用：${error instanceof LiveKeysError ? error.message : '不是有效的 JSON'}` };
     }
   }
+  function read(): { keys: LiveKeys; problem: string | null } {
+    if (syncScope) {
+      if (!syncScope.hasResult) {
+        syncScope.result = readUncached();
+        syncScope.hasResult = true;
+      }
+      return syncScope.result;
+    }
+    return readUncached();
+  }
+  function withSyncSnapshot<T>(fn: () => T): T {
+    const prev = syncScope;
+    syncScope = prev ?? { hasResult: false, result: { keys: {}, problem: null } };
+    try {
+      return fn();
+    } finally {
+      syncScope = prev;
+    }
+  }
   function write(keys: LiveKeys): void {
     cache = null;
+    if (syncScope) syncScope.hasResult = false;
     if (!KEY_VENUES.some(venue => keys[venue] !== undefined) && keys.hl === undefined) {
       rmSync(file, { force: true });
       fsyncParentDir(file);
@@ -246,6 +289,13 @@ export function createLiveKeysStore(dir: string, options?: LiveKeysStoreOptions)
   const current = (): LiveKeys => { const { keys, problem } = read(); if (problem) fail(`${problem}。请先在服务器上删除 ${LIVE_KEYS_FILE} 再重新录入`); return keys; };
   return {
     read,
+    withSyncSnapshot,
+    accountHash: venue => {
+      const { keys, problem } = read();
+      if (problem) return null;
+      if (cache && cache.keys === keys) return cache.hashes[venue];
+      return accountHashOf(venue, keys);
+    },
     view: () => {
       const { keys } = read();
       return {

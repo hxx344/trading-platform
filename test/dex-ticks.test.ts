@@ -909,15 +909,27 @@ test('引擎通过真实 Worker 录制提交取消与定时采样开仓，主循
   const loop = h.engine.loop({ stopped: () => stopped, pause: () => paused });
   try {
     const add = h.store.addNewSamples;
-    const withdraw = t.mock.method(h.store, 'addNewSamples', (rows: readonly Sample[]) => {
-      const written = add(rows);
-      h.engine.views.liveSettings({ pairs: [] });
-      return written;
-    }, { times: 1 });
-    // 预演已通过，样本写入后撤销勾选，真实提交闭包必须拒绝这一笔。
+    const sampleSpy = t.mock.method(h.store, 'addNewSamples', (rows: readonly Sample[]) => add(rows));
+    const readClosedVersion = h.store.liveClosedVersion;
+    let closedVersionCalls = 0, withdrawn = false, samplesAtCommit = -1;
+    t.mock.method(h.store, 'liveClosedVersion', () => {
+      const version = readClosedVersion();
+      if (h.state.clock === at + 1_000 && !withdrawn) {
+        closedVersionCalls++;
+        // 第 4 次读取位于 commit() 入口的 sameSyncPrepare 检查（prepare 已通过、尚未发包），模拟在此边界撤销勾选。
+        if (closedVersionCalls === 4) {
+          samplesAtCommit = sampleSpy.mock.callCount();
+          withdrawn = true;
+          h.engine.views.liveSettings({ pairs: [] });
+          return `${version}:revoked`;
+        }
+      }
+      return version;
+    });
+    // 预演已通过，addNewSamples 不再挡在发包前；在 prepare→commit 边界撤销勾选，真实提交闭包仍必须拒绝这一笔。
     h.state.clock = at + 1_000;
     h.sockets.get('rh')!.push(bookOf(101));
-    assert.deepEqual([withdraw.mock.callCount(), h.state.placed, h.engine.views.live().lastSkip?.reason], [1, [], '这个配对没有开实盘']);
+    assert.deepEqual([withdrawn, samplesAtCommit, sampleSpy.mock.callCount(), h.state.placed, h.engine.views.live().lastSkip?.reason], [true, 0, 1, [], '这个配对没有开实盘']);
 
     h.state.clock = at + 6_000;
     h.sockets.get('lighter')!.push(bookOf(100)); h.sockets.get('rh')!.push(bookOf(101));

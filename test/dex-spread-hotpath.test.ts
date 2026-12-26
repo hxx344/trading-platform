@@ -370,9 +370,9 @@ test('一次总览读数里各配对共用实盘检查的读数：签名器检�
   assert.equal(state.signerChecks - before, 2, '两个配对、RH 与 Lighter 各查一次（不共用时是四次）');
 });
 
-test('基线预热排队中改了基线窗口：之后的按新窗口建，已建的作废重排；循环停下时没做完的，之后用到时当场补', async t => {
-  const { dir, closing } = tempDir(t), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
-  closing(() => store.close());
+test('基线预热排队中改了基线窗口（内存库同步队列）：之后的按新窗口建，已建的作废重排；循环停下时没做完的，之后用到时当场补', async t => {
+  const store = openVarLighterStore(':memory:');
+  t.after(() => { try { store.close(); } catch { /* 引擎已经关过 */ } });
   store.setState(SETTINGS_KEY, settingsOf({}, { ...DEFAULT_GLOBAL, minSamples: 10, windowHours: 24 }, ['rh|lighter']), T0);
   store.addSamples([LIVE_BTC, LIVE_ETH].flatMap(key => Array.from({ length: 12 }, (_, index) => sample(key, T0 - (12 - index) * 60_000 - 5_000, 100))));
   const scan = store.baselineScan, built: [string, number][] = [];
@@ -495,8 +495,13 @@ test('基线预热：不会开仓的配对采样时不预热；后台循环在�
     assert.deepEqual(rows.map(item => [item.key, item.baseline, item.baselineWarming]), [[LIVE_BTC, null, true]], '目录读到后配对已建好，基线标预热中');
     assert.equal(loopScans.mock.callCount(), 0, '页面请求里不读库');
     await tick();
-    const warmed = looped.engine.views.state().rows[0]!;
-    assert.deepEqual([warmed.baseline?.samples, warmed.baselineWarming, loopScans.mock.callCount()], [13, undefined, 1], '循环的下一轮补上');
+    // 文件库 + 后台循环在跑时预热迁入 warm-worker.ts 只读线程，主线程 store.baselineScan 始终为 0。
+    let warmed = looped.engine.views.state().rows[0]!;
+    for (let waited = 0; warmed.baseline === null && waited < 5_000; waited += 25) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      warmed = looped.engine.views.state().rows[0]!;
+    }
+    assert.deepEqual([warmed.baseline?.samples, warmed.baselineWarming, loopScans.mock.callCount()], [13, undefined, 0], 'Worker 线程完成预热，主线程不调用 baselineScan');
   } finally {
     stopped = true;
     for (const wake of [...sleepers]) wake();

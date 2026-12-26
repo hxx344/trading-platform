@@ -210,6 +210,17 @@ function* mergedRange<T>(selectRange: RangeStatement, oldRange: RangeStatement, 
   } finally { newer?.return?.(); older?.return?.(); }
 }
 // Both the DEX writer and the read-only replay worker must resolve duplicate timestamps the same way.
+const spacedRows = (symbol: string, from: number, to: number, seek: RangeStatement, oldSeek: RangeStatement, takeNew: (row: LegRow) => number | null, takeOld: (row: LegRow) => number | null): void => {
+  const old = legacyKeyOf(symbol);
+  for (let cursor = from; cursor <= to;) {
+    const fresh = seek.get(symbol, cursor, to) as LegRow | undefined, older = old ? oldSeek.get(old, cursor, to) as LegRow | undefined : undefined;
+    const useNew = fresh !== undefined && (older === undefined || Number(fresh.t) <= Number(older.t)), row = useNew ? fresh : older;
+    if (!row) return;
+    const step = useNew ? takeNew(row) : takeOld(row);
+    if (step === null) return;
+    cursor = Number(row.t) + Math.max(1, step);
+  }
+};
 export function prepareSampleRange(db: DatabaseSync) {
   const selectRange = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
   const oldRange = db.prepare(`SELECT ${OLD_COLUMNS.join(', ')} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
@@ -224,6 +235,46 @@ export function prepareSampleAfterAt(db: DatabaseSync) {
     const b = old ? (oldNext.get(old, after) as { next: number | null } | undefined)?.next : null;
     if (typeof a === 'number' && typeof b === 'number') return Math.min(a, b);
     return typeof a === 'number' ? a : typeof b === 'number' ? b : null;
+  };
+}
+export function prepareLatestSampleTime(db: DatabaseSync) {
+  const selectLatest = db.prepare('SELECT t FROM leg_samples WHERE symbol = ? ORDER BY t DESC LIMIT 1');
+  const oldLatest = db.prepare('SELECT t FROM samples WHERE symbol = ? ORDER BY t DESC LIMIT 1');
+  return (symbol: string): number | null => {
+    const newer = (selectLatest.get(symbol) as { t: number } | undefined)?.t;
+    const old = legacyKeyOf(symbol);
+    const older = old ? (oldLatest.get(old) as { t: number } | undefined)?.t : undefined;
+    if (typeof newer === 'number' && typeof older === 'number') return Math.max(newer, older);
+    return typeof newer === 'number' ? newer : typeof older === 'number' ? older : null;
+  };
+}
+// 双流配对只存在于 leg_samples。每次沿主键找上一行 + gap 以后的第一行；不把中间样本或整行成交字段送到 JS。
+export function prepareLiveRecommendationSamples(db: DatabaseSync) {
+  const livePrices = db.prepare(`WITH RECURSIVE chosen(t) AS (
+    SELECT min(t) FROM leg_samples WHERE symbol = :symbol AND t BETWEEN :start AND :end
+    UNION ALL
+    SELECT (SELECT min(s.t) FROM leg_samples s WHERE s.symbol = :symbol AND s.t BETWEEN chosen.t + :gap AND :end)
+      FROM chosen WHERE t IS NOT NULL
+  ) SELECT s.t, s.regime, s.ratio, s.a_bid0 AS aBid0, s.a_ask0 AS aAsk0, s.b_bid0 AS bBid0, s.b_ask0 AS bAsk0,
+      s.a_bid1k AS aBid1k, s.a_ask1k AS aAsk1k, s.b_bid1k AS bBid1k, s.b_ask1k AS bAsk1k,
+      s.a_bid100k AS aBid100k, s.a_ask100k AS aAsk100k, s.b_bid100k AS bBid100k, s.b_ask100k AS bAsk100k
+    FROM chosen CROSS JOIN leg_samples s WHERE s.symbol = :symbol AND s.t = chosen.t ORDER BY chosen.t`);
+  livePrices.setReturnArrays(true);
+  // StatementSync 按列名逐行创建的对象会拖慢大批统计。只在这个固定投影按列序读，
+  // 再以普通对象交回同一份 PriceSample，保留两侧缺档的 null。
+  return (symbol: string, from: number, to: number, gapMs: number): PriceSample[] => {
+    const rows: readonly unknown[] = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) });
+    return rows.map(decodePriceSampleTuple);
+  };
+}
+export function prepareBaselineScan(db: DatabaseSync) {
+  const baselineRange = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
+  const oldBaselineRange = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
+  const seekBaseline = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
+  const oldSeekBaseline = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
+  return (symbol: string, from: number, to: number, gapMs: number, each: (point: BaselinePoint) => boolean): void => {
+    if (gapMs > 0) spacedRows(symbol, from, to, seekBaseline, oldSeekBaseline, row => each(baselineFromLeg(row)) ? gapMs : 1, row => each(baselineFromOld(row)) ? gapMs : 1);
+    else for (const point of mergedRange(baselineRange, oldBaselineRange, symbol, from, to, baselineFromLeg, baselineFromOld)) each(point);
   };
 }
 
@@ -450,23 +501,10 @@ export function openVarLighterStore(file: string) {
     try { rebateTables = openRebateLedgerTables(db); } catch (error) { rebateTablesError = error instanceof Error ? error.message : String(error); }
   const insertSample = db.prepare(`INSERT OR IGNORE INTO leg_samples(${LEG_COLUMNS.join(', ')}) VALUES (${LEG_COLUMNS.map(() => '?').join(', ')})`);
   const sampleRange = prepareSampleRange(db);
-  // 双流配对只存在于 leg_samples。每次沿主键找上一行 + gap 以后的第一行；不把中间样本或整行成交字段送到 JS。
-  const livePrices = db.prepare(`WITH RECURSIVE chosen(t) AS (
-    SELECT min(t) FROM leg_samples WHERE symbol = :symbol AND t BETWEEN :start AND :end
-    UNION ALL
-    SELECT (SELECT min(s.t) FROM leg_samples s WHERE s.symbol = :symbol AND s.t BETWEEN chosen.t + :gap AND :end)
-      FROM chosen WHERE t IS NOT NULL
-  ) SELECT s.t, s.regime, s.ratio, s.a_bid0 AS aBid0, s.a_ask0 AS aAsk0, s.b_bid0 AS bBid0, s.b_ask0 AS bAsk0,
-      s.a_bid1k AS aBid1k, s.a_ask1k AS aAsk1k, s.b_bid1k AS bBid1k, s.b_ask1k AS bAsk1k,
-      s.a_bid100k AS aBid100k, s.a_ask100k AS aAsk100k, s.b_bid100k AS bBid100k, s.b_ask100k AS bAsk100k
-    FROM chosen CROSS JOIN leg_samples s WHERE s.symbol = :symbol AND s.t = chosen.t ORDER BY chosen.t`);
-  livePrices.setReturnArrays(true);
-  const baselineRange = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
-  const oldBaselineRange = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t`);
+  const liveRecommendationSamples = prepareLiveRecommendationSamples(db);
+  const baselineScan = prepareBaselineScan(db);
   const seekSample = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
   const oldSeekSample = db.prepare(`SELECT ${OLD_COLUMNS.join(', ')} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
-  const seekBaseline = db.prepare(`SELECT ${BASELINE_COLUMNS} FROM leg_samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
-  const oldSeekBaseline = db.prepare(`SELECT ${OLD_BASELINE_COLUMNS} FROM samples WHERE symbol = ? AND t >= ? AND t <= ? ORDER BY t LIMIT 1`);
   const selectAfter = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? AND t > ? ORDER BY t LIMIT ?`);
   const selectLatest = db.prepare(`SELECT ${LEG_COLUMNS.join(', ')} FROM leg_samples WHERE symbol = ? ORDER BY t DESC LIMIT 1`);
   const countSince = db.prepare('SELECT COUNT(*) AS n FROM leg_samples WHERE symbol = ? AND t >= ?');
@@ -951,17 +989,7 @@ export function openVarLighterStore(file: string) {
   /**
    * 逐条定位着读：从 from 起每次取新旧两表里时刻最早的一行（同一时刻以新表为准）交给 take，take 返回下一次从这行之后多久开始找（毫秒，至少 1），返回 null 就停。
    */
-  const spaced = (symbol: string, from: number, to: number, seek: RangeStatement, oldSeek: RangeStatement, takeNew: (row: LegRow) => number | null, takeOld: (row: LegRow) => number | null): void => {
-    const old = legacyKeyOf(symbol);
-    for (let cursor = from; cursor <= to;) {
-      const fresh = seek.get(symbol, cursor, to) as LegRow | undefined, older = old ? oldSeek.get(old, cursor, to) as LegRow | undefined : undefined;
-      const useNew = fresh !== undefined && (older === undefined || Number(fresh.t) <= Number(older.t)), row = useNew ? fresh : older;
-      if (!row) return;
-      const step = useNew ? takeNew(row) : takeOld(row);
-      if (step === null) return;
-      cursor = Number(row.t) + Math.max(1, step);
-    }
-  };
+  const spaced = spacedRows;
   const legacy = (key: string, read: (old: string) => unknown[]): Sample[] => {
     const old = legacyKeyOf(key);
     return old ? (read(old) as OldRow[]).map(row => fromOldRow(row, key)) : [];
@@ -984,12 +1012,7 @@ export function openVarLighterStore(file: string) {
     samples(symbol: string, from: number, to: number): Sample[] {
       return [...sampleRange(symbol, from, to)];
     },
-    liveRecommendationSamples(symbol: string, from: number, to: number, gapMs: number): PriceSample[] {
-      // StatementSync 按列名逐行创建的对象会拖慢大批统计。只在这个固定投影按列序读，
-      // 再以普通对象交回同一份 PriceSample，保留两侧缺档的 null。
-      const rows: readonly unknown[] = livePrices.all({ symbol, start: from, end: to, gap: Math.max(1, gapMs) });
-      return rows.map(decodePriceSampleTuple);
-    },
+    liveRecommendationSamples,
     /**
      * 按间隔抽稀的样本（至多 limit 条）：[from, to] 里的第一条，之后每次取「上一条的时刻 + gapMs」以后的第一条，走主键逐条定位、不读中间的。
      * 结果与按时间顺序逐条看、离上一条取用的不足 gapMs 就跳过相同。要接着读就把 from 换成最后一条的时刻 + gapMs。
@@ -1003,10 +1026,7 @@ export function openVarLighterStore(file: string) {
      * 预热基线用：[from, to] 里只带基线用到的列，按时刻升序逐条交给 each，返回这条有没有被采用。
      * gapMs 大于 0 时逐条定位着读：被采用的下一条从它的时刻 + gapMs 以后找，没被采用的从它之后紧接着找（与逐条全读的结果相同）。
      */
-    baselineScan(symbol: string, from: number, to: number, gapMs: number, each: (point: BaselinePoint) => boolean): void {
-      if (gapMs > 0) spaced(symbol, from, to, seekBaseline, oldSeekBaseline, row => each(baselineFromLeg(row)) ? gapMs : 1, row => each(baselineFromOld(row)) ? gapMs : 1);
-      else for (const point of mergedRange(baselineRange, oldBaselineRange, symbol, from, to, baselineFromLeg, baselineFromOld)) each(point);
-    },
+    baselineScan,
     /** 某配对 after 之后（不含）按时刻升序的至多 limit 条样本，走主键；只读导出（docs/mcp.md 第 8.3 节）用。 */
     samplesAfter(symbol: string, after: number, limit: number): Sample[] {
       return mergeByTime(legacy(symbol, old => oldAfter.all(old, after, limit)), fresh(selectAfter.all(symbol, after, limit))).slice(0, limit);
@@ -1101,7 +1121,9 @@ export function openVarLighterStore(file: string) {
       if (position.state === 'closed') closedLiveRev++;
     },
     deleteLive(id: string): void {
-      durableTransaction(() => { deleteLiveStmt.run(id); });
+      let deleted = 0;
+      durableTransaction(() => { deleted = Number(deleteLiveStmt.run(id).changes); });
+      if (deleted > 0) closedLiveRev++;
     },
     saveLiveState(key: string, value: unknown, at: number): void { durableTransaction(() => { writeState.run(key, JSON.stringify(value), at); }); },
     saveLiveIntent(runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number): void {

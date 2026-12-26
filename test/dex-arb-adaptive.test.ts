@@ -4145,25 +4145,29 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
 
   const loopPromise = engine.loop({ stopped: () => stopped, pause });
   t.after(async () => { stop(); await loopPromise; engine.close(); removeTempDir(dir); });
-  // 条件等待启动期的活跃配对（NVDA）后台预热落稳（避免固定 sleep 在高负载 CI 下抖动）
+  // 文件库 + looping 下后台预热已迁入 warm-worker.ts，主线程 store.liveRecommendationSamples 恒为 0；
+  // 通过 warmArbSnapshotAsync 落地时调用的 liveArbClosedForSymbolSince 等待活跃配对 NVDA 预热完成（避免调用 arbView 提前把冷候选入队）。
   const spaced = t.mock.method(store, 'liveRecommendationSamples');
-  await waitUntil(() => spaced.mock.callCount() >= 1, '启动期活跃配对 NVDA 预热');
-  const callsAfterStartup = spaced.mock.callCount();
+  const telemetry = t.mock.method(store, 'liveArbClosedForSymbolSince');
+  await waitUntil(() => telemetry.mock.callCount() >= 1, '启动期活跃配对 NVDA 预热');
+  assert.equal(spaced.mock.callCount(), 0, 'looping + 文件库下主线程不调用 liveRecommendationSamples');
 
   // 1) 首次 arbView：活跃配对 NVDA 已热命中（0 次同步扫库），冷候选 AAPL/TSLA 非阻塞返回 null 并入队
   const coldView = engine.views.arb();
-  assert.equal(spaced.mock.callCount(), callsAfterStartup, 'looping 模式下冷候选不阻塞 arbView 同步扫库');
+  assert.equal(spaced.mock.callCount(), 0, 'looping 模式下冷候选不阻塞 arbView 同步扫库');
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[0])!.adaptive?.ready, true);
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[1])!.adaptive, null);
   assert.equal(coldView.candidates.find(c => c.key === pairKeys[2])!.adaptive, null);
 
   // 2) 推进一轮循环后，后台串行预热队列完成 AAPL & TSLA，后续 arbView 全量命中
   tick();
-  await waitUntil(() => spaced.mock.callCount() >= callsAfterStartup + 2, '冷候选 AAPL/TSLA 后台预热');
-  const afterWarmCalls = spaced.mock.callCount();
-  assert.equal(afterWarmCalls, callsAfterStartup + 2, '后台预热完成 2 个冷候选');
+  await waitUntil(() => {
+    const view = engine.views.arb();
+    return view.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready === true
+      && view.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready === true;
+  }, '冷候选 AAPL/TSLA 后台预热');
   const warmView = engine.views.arb();
-  assert.equal(spaced.mock.callCount(), afterWarmCalls, '预热完成后 arbView 0 次同步扫库');
+  assert.equal(spaced.mock.callCount(), 0, 'Worker 预热完成后 arbView 与主线程均 0 次同步扫库');
   assert.equal(warmView.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, true);
   assert.equal(warmView.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true);
 
@@ -4173,25 +4177,23 @@ test('第 78 节：looping 模式冷候选非阻塞返回 null、后台串行预
   const afterMetaFlip = engine.views.arb();
   assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[1])!.adaptive, null, 'growthMode 变更后冷候选不展示旧快照');
   assert.equal(afterMetaFlip.candidates.find(c => c.key === pairKeys[2])!.adaptive?.ready, true, '未变更的冷候选 TSLA 仍保持命中');
-  const beforeRewarmCalls = spaced.mock.callCount();
   tick();
-  await waitUntil(() => spaced.mock.callCount() >= beforeRewarmCalls + 1, 'AAPL 翻转后后台重热');
+  await waitUntil(() => engine.views.arb().candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready === false, 'AAPL 翻转后后台重热');
   const rewarmed = engine.views.arb();
   assert.equal(rewarmed.candidates.find(c => c.key === pairKeys[1])!.adaptive?.ready, false, '后台重热后 AAPL 正确显示受阻');
+  assert.equal(spaced.mock.callCount(), 0, '元数据重热仍由 Worker 线程执行');
 
   // 4) 活跃配对临期主动预刷新：在到期前推进时钟并 tick，NVDA 在后台提前刷新，不拖慢随后 arbView
   const nvdaInitialAt = rewarmed.candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
-  const beforeProactiveCalls = spaced.mock.callCount();
-  for (let step = 0; step < 14 && spaced.mock.callCount() === beforeProactiveCalls; step++) {
+  for (let step = 0; step < 14 && engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!.at === nvdaInitialAt; step++) {
     clock += 20_000;
     tick();
-    await new Promise<void>(resolve => setTimeout(resolve, 15));
+    await new Promise<void>(resolve => setTimeout(resolve, 25));
   }
-  await waitUntil(() => spaced.mock.callCount() > beforeProactiveCalls, '活跃配对临期主动预刷新');
+  await waitUntil(() => engine.views.arb().candidates.find(c => c.key === pairKeys[0])!.adaptive!.at > nvdaInitialAt, '活跃配对临期主动预刷新');
   // 此时 clock 仍在 300s 基准之内，但已跨过任意 [240s, 300s] TTL 的 30s 预刷新窗口
-  const callsBeforeCheck = spaced.mock.callCount();
   const proactiveView = engine.views.arb();
-  assert.equal(spaced.mock.callCount(), callsBeforeCheck, '临期预刷新后活跃配对读取 0 次同步扫库');
+  assert.equal(spaced.mock.callCount(), 0, '临期预刷新后活跃配对读取 0 次同步扫库');
   const nvdaRefreshedAt = proactiveView.candidates.find(c => c.key === pairKeys[0])!.adaptive!.at;
   assert.ok(nvdaRefreshedAt > nvdaInitialAt, '活跃配对在后台完成临期主动预刷新');
 

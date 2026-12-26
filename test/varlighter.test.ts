@@ -3068,7 +3068,7 @@ test('Entropy 默认单边 0.2 基点（往返 0.4）与总览成本列；老库
   } finally { removeTempDir(dir); }
 });
 
-test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓意图，名义取较小值，手动参数不带平仓规则，入场价差按实际成交（docs/dexspread.md 第 18 节）', async t => {
+test('引擎按策略信号真正开出实盘仓：先写开仓意图并发包，发包后再落盘样本，名义取较小值，手动参数不带平仓规则，入场价差按实际成交（docs/dexspread.md 第 18 节）', async t => {
   const key = 'rh:BTC|lighter:BTC', dir = makeTempDir('tp-live-open-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);
   // 假值私钥，不对应任何真实账户。
@@ -3079,9 +3079,12 @@ test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓�
   store.setState(LIVE_SETTINGS_KEY, { on: true, pairs: [key], limits: { perTradeUsd: 100, maxOpen: 1, dailyLossUsd: 20, slippageBps: 30 } }, T0);
   store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_OPEN_BRAKES, T0);
   let clock = T0;
-  const placed: string[] = [];
+  const placed: string[] = [], seq: string[] = [];
+  let latestAtPlace: number | null | undefined;
   const trader = (venue: string) => ({
     async place(order: { side: string; qty: number; limit: number; reduceOnly: boolean }) {
+      if (latestAtPlace === undefined) latestAtPlace = store.latest(key)?.t ?? null;
+      seq.push(`place ${venue}`);
       placed.push(`${venue} ${order.side}`);
       return { kind: 'done' as const, filledQty: order.qty, avgPrice: order.limit, note: '替身' };
     },
@@ -3099,9 +3102,17 @@ test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓�
     sockets.get(venue)!.push({ type: `${type}/market_stats`, channel: 'market_stats:all', market_stats: { 1: { market_id: 1, best_bid_price: String(mid - 0.01), best_ask_price: String(mid + 0.01), mark_price: String(mid) } } });
   };
   const book = (venue: string, mid: number) => sockets.get(venue)!.push({ type: 'subscribed/order_book', channel: 'order_book:1', order_book: { code: 0, bids: [{ price: String(mid - 0.01), size: '1000' }], asks: [{ price: String(mid + 0.01), size: '1000' }] } });
-  const saveLive = store.saveLive;
+  const saveLiveIntent = store.saveLiveIntent, addNewSamples = store.addNewSamples;
   let sampledBeforeIntent: number | null | undefined;
-  t.mock.method(store, 'saveLive', (position: LivePosition) => { if (sampledBeforeIntent === undefined) sampledBeforeIntent = store.latest(key)?.t ?? null; return saveLive(position); });
+  t.mock.method(store, 'saveLiveIntent', (runtimeKey: string, runtimeValue: unknown, position: LivePosition, at: number) => {
+    if (sampledBeforeIntent === undefined) sampledBeforeIntent = store.latest(key)?.t ?? null;
+    seq.push('saveLiveIntent');
+    return saveLiveIntent(runtimeKey, runtimeValue, position, at);
+  });
+  t.mock.method(store, 'addNewSamples', (rows: readonly Sample[]) => {
+    seq.push('addNewSamples');
+    return addNewSamples(rows);
+  });
   try {
     engine.startStreams();
     for (const socket of sockets.values()) socket.open();
@@ -3111,8 +3122,13 @@ test('引擎按策略信号真正开出实盘仓：样本先落盘再写开仓�
     book('rh', 100); book('lighter', 100);
     assert.equal(store.liveActive().length, 0);
     // RH 冲高约 100 基点：卖 RH、买主网。盘口先到，一档取盘口的最优价，这一刻就判断并开仓（market_stats 随后才到）。
+    // 热路径先写开仓意图并发包，发包后再落盘样本，调用返回时样本已落库。
     clock = T0 + 1_000; book('rh', 101); push('rh', T0 + 1_000, 101);
-    assert.equal(sampledBeforeIntent, T0 + 1_000, '写开仓意图前这一刻的样本已经落盘');
+    assert.equal(sampledBeforeIntent, T0 - 60_000, '发包前仅落盘开仓意图，尚未写这一刻的样本');
+    assert.equal(latestAtPlace, T0 - 60_000, '发包瞬间样本尚未阻挡在关键路径上');
+    assert.equal(store.latest(key)?.t, T0 + 1_000, '调用返回后样本已完整落库');
+    assert.ok(seq.indexOf('saveLiveIntent') >= 0 && seq.indexOf('saveLiveIntent') < seq.indexOf('place rh'), `意图须先于发包：${seq.join(',')}`);
+    assert.ok(seq.indexOf('place rh') < seq.indexOf('addNewSamples'), `样本须在发包后落盘：${seq.join(',')}`);
     await engine.live()!.idle();
     const [opened] = store.liveActive();
     assert.deepEqual([opened?.state, opened?.direction, opened?.paperId, placed], ['open', 'a_rich', opened?.id, ['rh sell', 'lighter buy']]);

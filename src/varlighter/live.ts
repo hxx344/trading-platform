@@ -263,6 +263,7 @@ export interface LiveDeps {
   /** 某场所当前凭据对应的下单连接器。 */ trader(venue: LiveVenue, keys: LiveKeys): VenueTrader;
   /** 签名器等前置条件缺什么（null 为齐全）。 */ venueProblem(venue: LiveVenue): string | null;
   verifyEntropy?(key: EntropyKey, signal: AbortSignal): Promise<() => void>;
+  verifyEntropySync?(key: EntropyKey): (() => void) | null;
   pairOf(key: string): PairInfo | undefined;
   strategyProblem?(pair: PairInfo, position: LivePosition, time: number, dailyNetUsd: number): string | null;
   /** 一条腿此刻的一档：at 是最近确认、changedAt 是最近变价的本机接收时刻（太旧时为 null）。 */
@@ -456,7 +457,44 @@ export function createLiveTrader(deps: LiveDeps) {
   const alerts: LiveAlert[] = [];
   const safeRuntimeLastId = typeof runtime.lastClientId === 'number' && Number.isSafeInteger(runtime.lastClientId) && runtime.lastClientId > 0 && runtime.lastClientId <= LIVE_CLIENT_ID_MAX ? runtime.lastClientId : 0;
   let lastClientId = Math.max(0, safeRuntimeLastId, ...[...active.values()].flatMap(position => [position.pending?.clientId ?? 0, position.pendingB?.clientId ?? 0]).filter(id => id <= LIVE_CLIENT_ID_MAX));
-  let sequence = 0, busy = false, dirty = false, reschedulePending = false, lastSkip: { at: number; symbol: string; reason: string } | null = null;
+  let sequence = 0, busy = false, dirty = false, reschedulePending = false, stateEpoch = 0, lastSkip: { at: number; symbol: string; reason: string } | null = null;
+  const bumpStateEpoch = () => { stateEpoch++; };
+  interface PostSendHook { signalEvent?: () => void; eventFired: boolean; callback?: () => void; callbackFired: boolean }
+  const positionPostSend = new WeakMap<LivePosition, PostSendHook>();
+  const flushPostSend = (hook: PostSendHook | undefined): void => {
+    if (!hook) return;
+    if (hook.signalEvent && !hook.eventFired) {
+      hook.eventFired = true;
+      try { hook.signalEvent(); } catch (error) { log(`varlighter: 实盘开仓信号事件写入失败：${message(error)}`); }
+    }
+    if (hook.callback && !hook.callbackFired) {
+      hook.callbackFired = true;
+      try { hook.callback(); } catch (error) { log(`varlighter: 实盘发包后回调失败：${message(error)}`); }
+    }
+  };
+  const flushPostSendFor = (position: LivePosition): void => {
+    const hook = positionPostSend.get(position);
+    if (!hook) return;
+    positionPostSend.delete(position);
+    flushPostSend(hook);
+  };
+  interface SyncOpenFastPath {
+    position: LivePosition;
+    epoch: number;
+    deadlineAt: number | null;
+    deadlineMono: number | null;
+    keys: LiveKeys;
+    yielded: boolean;
+  }
+  let syncOpenFast: SyncOpenFastPath | null = null;
+  const invalidateSyncFast = (): void => {
+    if (syncOpenFast) {
+      syncOpenFast.yielded = true;
+      syncOpenFast = null;
+    }
+  };
+  const withKeysSnapshot = <T>(fn: () => T): T =>
+    deps.keys.withSyncSnapshot ? deps.keys.withSyncSnapshot(fn) : fn();
   const unsavedDrafts = new WeakSet<LivePosition>();
   const parallelDepthTier = new WeakMap<LivePosition, 'both' | 'partial' | 'unverified'>();
   const unsavedFinishes = new WeakSet<LivePosition>();
@@ -709,6 +747,17 @@ export function createLiveTrader(deps: LiveDeps) {
   })();
   let closedCache: { version: string | undefined; trades: LivePosition[]; tradedMore: LivePosition[] | undefined } | null = null;
   let todayNetCache: { version: string; day: number; value: number } | null = null;
+  /** 读取自 sinceMs 起的已实现净盈亏；支持 liveClosedVersion() 时按版本与起始时刻共用缓存（跨连接 data_version 与跨 UTC 零点自动失效）。 */
+  function readTodayNetUsd(sinceMs: number): number {
+    const ver = store.liveClosedVersion?.();
+    if (ver !== undefined) {
+      if (!todayNetCache || todayNetCache.version !== ver || todayNetCache.day !== sinceMs) {
+        todayNetCache = { version: ver, day: sinceMs, value: store.liveNetSince(sinceMs) };
+      }
+      return todayNetCache.value;
+    }
+    return store.liveNetSince(sinceMs);
+  }
   let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, blindSince: number | null = null;
   const mismatches = new PositionMismatchTracker();
   /**
@@ -735,7 +784,7 @@ export function createLiveTrader(deps: LiveDeps) {
   const finishAlert = (position: LivePosition) => alert(`finish:${position.id}`, `【DEX 价差实盘】${position.symbol} 等待保存结算，仍占用持仓名额。系统只重试写库，请检查存储`);
   function halt(reason: string): void {
     if (runtime.halt) return;
-    runtime.halt = reason.slice(0, 200); runtime.haltSeq = (runtime.haltSeq ?? 0) + 1; saveRuntime();
+    runtime.halt = reason.slice(0, 200); runtime.haltSeq = (runtime.haltSeq ?? 0) + 1; bumpStateEpoch(); saveRuntime();
     event(null, `实盘已停止开新仓：${reason}`);
     haltAlert(runtime.halt);
   }
@@ -979,6 +1028,7 @@ export function createLiveTrader(deps: LiveDeps) {
     mutate();
     try {
       writeDexChange(command, position.id, () => save(position));
+      bumpStateEpoch();
       afterSave?.();
     } catch (error) {
       position.state = prevState;
@@ -1105,6 +1155,7 @@ export function createLiveTrader(deps: LiveDeps) {
         writeDexChange(command, position.id, () => save(position));
         unsavedFinishes.delete(position);
       }
+      flushPostSendFor(position);
       store.writeLiveTransaction(() => {
         store.saveLive(closed);
         if (nextRuntime !== runtime) store.setState(LIVE_RUNTIME_KEY, nextRuntime, time);
@@ -1133,6 +1184,7 @@ export function createLiveTrader(deps: LiveDeps) {
     Object.assign(position, closed);
     delete position.finishPending;
     active.delete(position.id);
+    bumpStateEpoch();
     hedgeFailSince.delete(position.id);
     revertCooldownUntil.delete(position.id);
     noteFirstLegMiss(position);
@@ -1143,7 +1195,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (pause) alert(`paused:${symbol}:${position.id}`, `【DEX 价差实盘】${symbol} 连续两次单腿，已暂停这个配对的实盘；在实盘页恢复`);
     try { deps.onFinished?.(position, cooldown); } catch (error) { log(`varlighter: 实盘结束后的状态刷新失败：${message(error)}`); }
     try {
-      const day = dayStart(now()), today = store.liveNetSince(day);
+      const day = dayStart(now()), today = readTodayNetUsd(day);
       if (today <= -settings.limits.dailyLossUsd) alert(`loss:${day}`, `【DEX 价差实盘】当日已实现亏损 ${fmt(-today, 2)} 美元，达到上限 ${fmt(settings.limits.dailyLossUsd, 0)} 美元，今天不再开新仓`);
     } catch (error) { log(`varlighter: 实盘结算后读取当日盈亏失败：${message(error)}`); }
     return true;
@@ -1244,6 +1296,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const unlocked = lockedTargets.map(item => (isManual && lockedTargets.length > 0 ? fallbackToClosing(item.pos) : unlockCopy(item.pos)));
       const skipOpenStats = isManual && !traded;
       if ((noOrdersEverSent || skipOpenStats) && store.deleteLive) {
+        flushPostSendFor(position);
         try {
           store.writeLiveTransaction(() => {
             for (const copy of unlocked) store.saveLive(copy);
@@ -1264,6 +1317,7 @@ export function createLiveTrader(deps: LiveDeps) {
         delete position.finishPending;
         for (const copy of unlocked) active.set(copy.id, copy);
         active.delete(position.id);
+        bumpStateEpoch();
         hedgeFailSince.delete(position.id);
         revertCooldownUntil.delete(position.id);
         if (isManual && unlocked.length > 0) {
@@ -1299,6 +1353,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const pause = closed.singleLeg && nextRuntime.singles[symbol] >= 2;
       if (pause) nextRuntime.paused[symbol] = '连续两次单腿';
       let cooldown: Record<string, number> = {};
+      flushPostSendFor(position);
       try {
         store.writeLiveTransaction(() => {
           for (const copy of unlocked) store.saveLive(copy);
@@ -1325,6 +1380,7 @@ export function createLiveTrader(deps: LiveDeps) {
       runtime = nextRuntime;
       for (const copy of unlocked) active.set(copy.id, copy);
       active.delete(position.id);
+      bumpStateEpoch();
       hedgeFailSince.delete(position.id);
       revertCooldownUntil.delete(position.id);
       if (!skipOpenStats) noteFirstLegMiss(closed);
@@ -1518,6 +1574,7 @@ export function createLiveTrader(deps: LiveDeps) {
         }
       : null;
 
+    flushPostSendFor(position);
     try {
       store.writeLiveTransaction(() => {
         for (const copy of updatedTargets) store.saveLive(copy);
@@ -1570,6 +1627,7 @@ export function createLiveTrader(deps: LiveDeps) {
     } else {
       active.delete(position.id);
     }
+    bumpStateEpoch();
     if (isManual && openedTargets.length > 0) {
       dirty = true;
       kick();
@@ -1579,7 +1637,7 @@ export function createLiveTrader(deps: LiveDeps) {
     pairStaggerCloseAt.set(symbol, time);
     if (pause) alert(`paused:${symbol}:${position.id}`, `【DEX 价差实盘】${symbol} 连续两次单腿，已暂停这个配对的实盘；在实盘页恢复`);
     try {
-      const day = dayStart(now()), today = store.liveNetSince(day);
+      const day = dayStart(now()), today = readTodayNetUsd(day);
       if (today <= -settings.limits.dailyLossUsd) alert(`loss:${day}`, `【DEX 价差实盘】当日已实现亏损 ${fmt(-today, 2)} 美元，达到上限 ${fmt(settings.limits.dailyLossUsd, 0)} 美元，今天不再开新仓`);
     } catch (error) { log(`varlighter: 实盘结算后读取当日盈亏失败：${message(error)}`); }
     return true;
@@ -1668,12 +1726,15 @@ export function createLiveTrader(deps: LiveDeps) {
   /** 原子持久化一到两笔意图后发出（平仓或并发 IOC 开仓双腿并发，顺序开仓单腿发送）；任一腿返回 unknown 时保留对应槽位等下一轮查单。 */
   async function sendBatch(position: LivePosition, specs: readonly SendSpec[], beforeCommit?: () => void, rollback?: () => void, extraPositions?: readonly LivePosition[]): Promise<boolean> {
     const tBatchStart = deps.monoNow?.();
-    const keys = deps.keys.read().keys;
-    const binding = bindingProblem(position, keys);
-    if (binding) { stuck(position, binding); return false; }
-    for (const spec of specs) {
-      const venue = position[spec.order.leg].venue;
-      if (!keys[keyVenueOf(venue, keys)]) throw new NotSentError(`${VENUE_NAMES[venue]} 的凭据已不在`);
+    const batchFast = syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch ? syncOpenFast : null;
+    const keys = batchFast ? batchFast.keys : deps.keys.read().keys;
+    if (!batchFast) {
+      const binding = bindingProblem(position, keys);
+      if (binding) { stuck(position, binding); return false; }
+      for (const spec of specs) {
+        const venue = position[spec.order.leg].venue;
+        if (!keys[keyVenueOf(venue, keys)]) throw new NotSentError(`${VENUE_NAMES[venue]} 的凭据已不在`);
+      }
     }
     // 服务正在停止：不落意图、不发（信号已经中止，发出去也只会被记成结果未知）。
     if (deps.stopped?.()) throw new NotSentError('服务正在停止');
@@ -1753,6 +1814,18 @@ export function createLiveTrader(deps: LiveDeps) {
         ?? quoteProblem(b.info, b.pend.side, b.pend.limit);
       if (problem) throw new Error(problem);
     };
+    const runSyncFastGuard = (fast: SyncOpenFastPath, openGuards: readonly (typeof committed[number])[]) => {
+      if (deps.stopped?.()) throw new Error('服务正在停止');
+      if (fast.epoch !== stateEpoch || active.get(position.id) !== position) throw new Error('发送前交易状态已变化');
+      if (deps.keys.read().keys !== fast.keys) throw new Error('发送前交易凭据已变化');
+      if (fast.deadlineAt !== null && now() > fast.deadlineAt) {
+        throw new Error(signalLagProblem(openGuards[0]?.pend.signalAt ?? position.openedAt) ?? '开仓信号已超过有效期');
+      }
+      if (fast.deadlineMono !== null && deps.monoNow && deps.monoNow() > fast.deadlineMono) {
+        throw new Error('开仓信号已超过有效期');
+      }
+      for (const entry of openGuards) entry.requireHedgeAgent?.();
+    };
     let anyPassedBeforeSend = false;
     const dispatch = startCommittedOrders(committed, {
       keys,
@@ -1761,6 +1834,11 @@ export function createLiveTrader(deps: LiveDeps) {
       batchGuard() {
         const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
         return () => {
+          // 仅同一同步直通栈内允许零 I/O 轻量守卫；一旦跨 await/排队则自动回退完整实时复核（L091/L100/L207）。
+          if (batchFast && !batchFast.yielded && syncOpenFast === batchFast) {
+            runSyncFastGuard(batchFast, openEntries);
+            return;
+          }
           const current = deps.keys.read().keys;
           if (bindingProblem(position, current)) throw new Error('发送前交易凭据已变化');
           for (const entry of committed) {
@@ -1785,6 +1863,11 @@ export function createLiveTrader(deps: LiveDeps) {
         };
       },
       beforeSend(entry) {
+        if (batchFast && !batchFast.yielded && syncOpenFast === batchFast) {
+          runSyncFastGuard(batchFast, entry.openGuard ? [entry] : []);
+          anyPassedBeforeSend = true;
+          return;
+        }
         const current = deps.keys.read().keys;
         const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
         if (bindingProblem(position, current) || prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前交易凭据已变化');
@@ -1806,6 +1889,8 @@ export function createLiveTrader(deps: LiveDeps) {
       },
     });
     linkOrders();
+    // 诊断事件与样本补写严格放在 socket.send 与订单关联之后、等待回包前，并隔离失败不阻断结清（L212）。
+    flushPostSendFor(position);
     let anyUnknown = false;
     if (dispatch.mode === 'batch') {
       try {
@@ -2057,9 +2142,15 @@ export function createLiveTrader(deps: LiveDeps) {
   /** 推进一笔持仓，直到要等（结果未知、没有报价、等重试）或到了稳定状态。 */
   async function advance(position: LivePosition): Promise<void> {
     try {
+      const isSyncFastEntry = Boolean(
+        syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch,
+      );
       for (let guard = 0; guard < 40; guard++) {
         if (deps.stopped?.()) return;
         if (active.get(position.id) !== position) return;
+        const isSyncFast = guard === 0 && isSyncFastEntry && Boolean(
+          syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch,
+        );
         if (position.finishPending) {
           if (position.l2NetExec) settleL2NetExec(position, position.finishPending.note);
           else finish(position, position.finishPending.reason, position.finishPending.note);
@@ -2078,7 +2169,10 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           save(position);
         }
-        const binding = bindingProblem(position, deps.keys.read().keys);
+        const keysForBinding = deps.keys.read().keys;
+        const binding = isSyncFast && syncOpenFast && keysForBinding === syncOpenFast.keys
+          ? null
+          : bindingProblem(position, keysForBinding);
         if (binding) {
           if (binding === '交易凭据已不在，无法继续下单' && !isManualCrossUnwind(position) && position.state === 'opening' && position.step === 'a' && !position.pending && !position.pendingB && !position.orders?.length && !position.a.qty && !position.b.qty && position.a.accountHash && position.b.accountHash) {
             if (position.l2NetExec) settleL2NetExec(position, '凭据已不在，没有下单');
@@ -2320,8 +2414,8 @@ export function createLiveTrader(deps: LiveDeps) {
           if (parallel) {
             let requireAgentA: (() => void) | undefined;
             let requireAgentB: (() => void) | undefined;
-            if (deps.verifyEntropy) {
-              const keysNow = deps.keys.read().keys;
+            if (deps.verifyEntropy || deps.verifyEntropySync) {
+              const keysNow = isSyncFast && syncOpenFast ? syncOpenFast.keys : deps.keys.read().keys;
               const verifiedByCred = new Map<KeyVenue, () => void>();
               for (const legInfoItem of [a, b]) {
                 if (!isHyperliquidVenue(legInfoItem.venue)) continue;
@@ -2329,18 +2423,41 @@ export function createLiveTrader(deps: LiveDeps) {
                 if (verifiedByCred.has(cred)) continue;
                 const key = effectiveEntropyKey(legInfoItem.venue, keysNow);
                 if (!key) { stuck(position, `${VENUE_NAMES[legInfoItem.venue]} 原账户凭据已移除`); return; }
-                try { verifiedByCred.set(cred, await deps.verifyEntropy(key, deps.signalFor())); }
-                catch (error) {
-                  if (meta) settleL2NetExec(position, scrub(message(error)));
-                  else finish(position, 'not_filled', scrub(message(error)));
+                let syncGuard: (() => void) | null = null;
+                if (deps.verifyEntropySync) {
+                  try { syncGuard = deps.verifyEntropySync(key); }
+                  catch (error) {
+                    if (meta) settleL2NetExec(position, scrub(message(error)));
+                    else finish(position, 'not_filled', scrub(message(error)));
+                    return;
+                  }
+                }
+                if (syncGuard) {
+                  verifiedByCred.set(cred, syncGuard);
+                } else if (deps.verifyEntropy) {
+                  // 未命中同步缓存即将 await：立即作废直通标志，恢复异步返回后的完整复核（L091/L100）。
+                  invalidateSyncFast();
+                  try { verifiedByCred.set(cred, await deps.verifyEntropy(key, deps.signalFor())); }
+                  catch (error) {
+                    if (meta) settleL2NetExec(position, scrub(message(error)));
+                    else finish(position, 'not_filled', scrub(message(error)));
+                    return;
+                  }
+                  if (deps.stopped?.()) return;
+                } else {
+                  invalidateSyncFast();
+                  if (meta) settleL2NetExec(position, 'Entropy 授权核对不可用');
+                  else finish(position, 'not_filled', 'Entropy 授权核对不可用');
                   return;
                 }
-                if (deps.stopped?.()) return;
               }
               if (isHyperliquidVenue(a.venue)) requireAgentA = verifiedByCred.get(keyVenueOf(a.venue, keysNow));
               if (isHyperliquidVenue(b.venue)) requireAgentB = verifiedByCred.get(keyVenueOf(b.venue, keysNow));
             }
-            const spreadReason = firstLegProblem(position);
+            const stillSyncFast = isSyncFast && Boolean(
+              syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch,
+            );
+            const spreadReason = stillSyncFast ? null : firstLegProblem(position);
             if (spreadReason && !tryDowngradeFlipInAdvance(position)) {
               skip(position.symbol, spreadReason);
               if (meta) settleL2NetExec(position, spreadReason);
@@ -2370,19 +2487,41 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           // 先发其他场所时，也应先证实此后能用原 Hyperliquid 账户对冲，再重新看报价。
           let requireHedgeAgent: (() => void) | undefined;
-          if (isHyperliquidVenue(hedge.venue) && deps.verifyEntropy) {
-            const keysNow = deps.keys.read().keys;
+          if (isHyperliquidVenue(hedge.venue) && (deps.verifyEntropy || deps.verifyEntropySync)) {
+            const keysNow = isSyncFast && syncOpenFast ? syncOpenFast.keys : deps.keys.read().keys;
             const key = effectiveEntropyKey(hedge.venue, keysNow);
             if (!key) { stuck(position, `${VENUE_NAMES[hedge.venue]} 原账户凭据已移除`); return; }
-            try { requireHedgeAgent = await deps.verifyEntropy(key, deps.signalFor()); }
-            catch (error) {
-              if (meta) settleL2NetExec(position, scrub(message(error)));
-              else finish(position, 'not_filled', scrub(message(error)));
+            let syncGuard: (() => void) | null = null;
+            if (deps.verifyEntropySync) {
+              try { syncGuard = deps.verifyEntropySync(key); }
+              catch (error) {
+                if (meta) settleL2NetExec(position, scrub(message(error)));
+                else finish(position, 'not_filled', scrub(message(error)));
+                return;
+              }
+            }
+            if (syncGuard) {
+              requireHedgeAgent = syncGuard;
+            } else if (deps.verifyEntropy) {
+              invalidateSyncFast();
+              try { requireHedgeAgent = await deps.verifyEntropy(key, deps.signalFor()); }
+              catch (error) {
+                if (meta) settleL2NetExec(position, scrub(message(error)));
+                else finish(position, 'not_filled', scrub(message(error)));
+                return;
+              }
+              if (deps.stopped?.()) return;
+            } else {
+              invalidateSyncFast();
+              if (meta) settleL2NetExec(position, 'Entropy 授权核对不可用');
+              else finish(position, 'not_filled', 'Entropy 授权核对不可用');
               return;
             }
-            if (deps.stopped?.()) return;
           }
-          const spreadReason = firstLegProblem(position);
+          const stillSyncFast = isSyncFast && Boolean(
+            syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch,
+          );
+          const spreadReason = stillSyncFast ? null : firstLegProblem(position);
           if (spreadReason && !tryDowngradeFlipInAdvance(position)) {
             skip(position.symbol, spreadReason);
             if (meta) settleL2NetExec(position, spreadReason);
@@ -3289,7 +3428,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (countOpenLimitSlots(open, pair.key, clipPolicy) >= settings.limits.maxOpen) return wait(`实盘持仓已到上限 ${settings.limits.maxOpen} 笔`);
     if (open.some(position => position.finishPending)) return act(FINISH_BLOCK);
     const today = dayStart(now());
-    if (memo && memo.todayNet?.day !== today) memo.todayNet = { day: today, value: store.liveNetSince(today) };
+    if (memo && memo.todayNet?.day !== today) memo.todayNet = { day: today, value: readTodayNetUsd(today) };
     const todayNet = memo ? memo.todayNet!.value : store.liveNetSince(today);
     if (todayNet <= -settings.limits.dailyLossUsd) return act(`当日已实现亏损达到上限 ${fmt(settings.limits.dailyLossUsd, 0)} 美元`);
     const strategy = draft && deps.strategyProblem?.(pair, draft, now(), todayNet);
@@ -3303,6 +3442,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (!current) return null;
     if (now() >= current.until) {
       autoBrakes.delete(symbol);
+      bumpStateEpoch();
       event(symbol, `开仓自动暂停已恢复：${current.reason}`);
       return null;
     }
@@ -3312,6 +3452,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (autoBrakes.get(symbol) && autoBrakes.get(symbol)!.until > now()) return;
     const until = now() + durationSec * 1000;
     autoBrakes.set(symbol, { reason, until });
+    bumpStateEpoch();
     event(symbol, `开仓自动暂停 ${Math.round(durationSec)} 秒：${reason}`);
   }
   function noteFirstLegMiss(position: LivePosition): void {
@@ -3428,8 +3569,8 @@ export function createLiveTrader(deps: LiveDeps) {
   const requestRecheck = (symbol: string) => (leftMs: number): void => {
     try { deps.recheck?.(symbol, leftMs); } catch (error) { log(`varlighter: 实盘 ${symbol} 静默期满复判没有排上：${message(error)}`); }
   };
-  function resolveBlocker(pair: PairInfo, requestedUsd: number, clipPolicy?: ArbClipPolicy, direction?: Direction, l2Targets?: ReadonlySet<string>): string | { notionalUsd: number } {
-    const checked = checkOpen(pair, requestedUsd, undefined, undefined, clipPolicy, direction, l2Targets);
+  function resolveBlocker(pair: PairInfo, requestedUsd: number, clipPolicy?: ArbClipPolicy, direction?: Direction, l2Targets?: ReadonlySet<string>, memo?: BlockerMemo): string | { notionalUsd: number } {
+    const checked = checkOpen(pair, requestedUsd, memo, undefined, clipPolicy, direction, l2Targets);
     return 'reason' in checked ? checked.reason : checked;
   }
 
@@ -3566,6 +3707,7 @@ export function createLiveTrader(deps: LiveDeps) {
         revertCooldownUntil.delete(position.id);
         if ((reason === 'revert' || reason === 'rolling_unwind') && isRollingPosition(position)) {
           pairStaggerCloseAt.set(position.symbol, now());
+          bumpStateEpoch();
         }
       }, command);
       return true;
@@ -3637,6 +3779,7 @@ export function createLiveTrader(deps: LiveDeps) {
         if (next.on !== settings.on) resetExternalProbe();
         settings = next;
         execSettings = nextExec;
+        bumpStateEpoch();
         pruneBrakeHistory();
         if (hasBase) event(null, `实盘设置已更新：总开关${next.on ? '开' : '关'}，配对 ${next.pairs.length} 个，单笔 ${fmt(next.limits.perTradeUsd, 0)} 美元、最多 ${next.limits.maxOpen} 笔、当日亏损上限 ${fmt(next.limits.dailyLossUsd, 0)} 美元`);
         if (hasExec) event(null, `实盘执行优化已更新：第一腿滑点 ${nextExec.openLegASlippageBps} bps、信号确认 ${nextExec.confirmMs} ms、未成冷却 ${nextExec.notFilledCooldownSec} s、倍率上限 ${nextExec.maxLeverage}×、余额缩量${nextExec.autoSizeByBalance ? '开' : '关'}、先发${nextExec.firstLeg === 'entropy' ? ' Entropy 腿' : ' A 腿'}、第二腿等待 ${nextExec.hedgeWaitSec} s（间隔 ${nextExec.hedgeRetryMs} ms、不利 ${nextExec.hedgeAbortBps} bps 放弃、经济边界 ${nextExec.hedgeEdgeBps} bps）、回归平仓保利 ${nextExec.revertMinNetBps} bps、对冲腿静默 ${nextExec.hedgeQuietMs} ms、开仓报价年龄 ${nextExec.openQuoteMaxAgeMs} ms、信号延迟 ${nextExec.openSignalMaxLagMs} ms、波幅暂停 ${nextExec.volatilityPauseBps} bps/${nextExec.volatilityPauseSec} s、漏单暂停 ${nextExec.missPauseCount} 次/${nextExec.missPauseSec} s、动量过滤 ${nextExec.momentumBlockBps} bps、止损确认 ${nextExec.stopConfirmMs} ms`);
@@ -3651,21 +3794,24 @@ export function createLiveTrader(deps: LiveDeps) {
      * 策略给出开仓信号：实盘检查（总开关、勾选、凭据、余额按 95% 缩量、限额、预演、两腿此刻的报价与实时价差）都通过时返回提交开仓的函数，否则返回不开的原因。
      * 检查与提交分开：引擎先把这一刻的样本落盘，再提交。
      */
-    prepare(pair: PairInfo, signal: LiveSignal, sample: Sample): string | (() => void) {
+    prepare(pair: PairInfo, signal: LiveSignal, sample: Sample): string | ((postSend?: () => void) => void) {
+      return withKeysSnapshot(() => {
+      const hotMemo: BlockerMemo = { venues: new Map() };
       const decisionAt = signal.signalAt ?? now();
       const l2Band = Boolean(signal.l2Band || signal.clipPolicy?.profile === 'l2_band');
       const netMeta = signal.l2NetExec;
       const isCrossUnwind = netMeta?.mode === 'cross_unwind';
       const isCrossFlip = netMeta?.mode === 'cross_zero_flip';
       const targetIdSet = netMeta ? new Set(netMeta.targets.map(item => item.id)) : undefined;
-      const checkTargetsAndCooldown = (): string | null => {
+      const checkTargetsAndCooldown = (memo?: BlockerMemo): string | null => {
         if (!netMeta) return null;
         if (!isLiveVenue(pair.a.venue) || !isLiveVenue(pair.b.venue)) return '带 Var 腿的配对不上实盘';
-        const { keys, problem } = deps.keys.read();
+        const { keys, problem } = memo ? (memo.keys ??= deps.keys.read()) : deps.keys.read();
         if (problem) return problem;
         for (const venue of [pair.a.venue, pair.b.venue]) {
           if (!keys[keyVenueOf(venue, keys)]) return `${VENUE_NAMES[venue]} 还没有录入凭据`;
-          const vErr = deps.venueProblem(venue);
+          let vErr = memo?.venues.get(venue);
+          if (vErr === undefined) { vErr = deps.venueProblem(venue); memo?.venues.set(venue, vErr); }
           if (vErr) return vErr;
         }
         const samePair = [...active.values()].filter(pos => pos.symbol === pair.key);
@@ -3762,10 +3908,10 @@ export function createLiveTrader(deps: LiveDeps) {
       const requestedUsd = signal.exactPlan
         ? Math.min(signal.exactPlan.notionalUsd, signal.notionalUsd, settings.limits.perTradeUsd)
         : Math.min(signal.notionalUsd, settings.limits.perTradeUsd);
-      let reason: string | null = signalLagProblem(decisionAt) ?? (netMeta ? checkTargetsAndCooldown() : null);
+      let reason: string | null = signalLagProblem(decisionAt) ?? (netMeta ? checkTargetsAndCooldown(hotMemo) : null);
       let checked: string | { notionalUsd: number } = isCrossUnwindMode()
         ? { notionalUsd: requestedUsd }
-        : resolveBlocker(pair, revCheckUsd ?? requestedUsd, signal.clipPolicy, signal.direction, targetIdSet);
+        : resolveBlocker(pair, revCheckUsd ?? requestedUsd, signal.clipPolicy, signal.direction, targetIdSet, hotMemo);
       if (!reason && isCrossFlipMode() && (typeof checked === 'string' || (revCheckUsd !== null && checked.notionalUsd < revCheckUsd))) {
         activeMode = 'cross_unwind';
         checked = { notionalUsd: settings.limits.perTradeUsd };
@@ -3852,123 +3998,215 @@ export function createLiveTrader(deps: LiveDeps) {
       const shrunkByDepth = depthCheck?.kind === 'sized' && (depthCheck.shrunk || effectiveNotionalUsd < notionalUsd - 1e-6);
       let activePlan = plan;
       let activeNotionalUsd = effectiveNotionalUsd;
-      return () => {
-        const time = now();
-        const tryCommitDowngrade = (fallbackMsg: string): boolean => {
-          if (!isCrossFlipMode() || !signal.exactPlan || !netMeta) { skip(pair.key, fallbackMsg); return false; }
-          activeMode = 'cross_unwind';
-          const rebuilt = buildPlanFromExact(signal.exactPlan, settings.limits.perTradeUsd, true);
-          if ('error' in rebuilt) { skip(pair.key, rebuilt.error); return false; }
-          const qErr = quoteProblem(pair.a, rebuilt.plan.legs[0].side, Number(rebuilt.plan.legs[0].limit))
-            ?? quoteProblem(pair.b, rebuilt.plan.legs[1].side, Number(rebuilt.plan.legs[1].limit))
-            ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
-          if (qErr) { skip(pair.key, qErr); return false; }
-          activePlan = rebuilt.plan;
-          activeNotionalUsd = rebuilt.notionalUsd;
-          return true;
-        };
-        const lateLag = signalLagProblem(decisionAt) ?? (netMeta ? checkTargetsAndCooldown() : null);
-        if (lateLag) { skip(pair.key, lateLag); return; }
-        // 提交前再看一次：两次调用之间别处可能已在这个配对或这条腿上开了仓；翻仓新开受限时自动降级为纯减仓。
-        const late = isCrossUnwindMode()
-          ? { notionalUsd: activeNotionalUsd }
-          : resolveBlocker(pair, revCheckUsd ?? requestedUsd, signal.clipPolicy, signal.direction, targetIdSet);
-        if (typeof late === 'string') {
-          if (!tryCommitDowngrade(late)) return;
-        } else if (isCrossFlipMode() && revCheckUsd !== null && late.notionalUsd < revCheckUsd) {
-          if (!tryCommitDowngrade('翻仓新增反向可用额度不足，退回纯减仓')) return;
-        } else if (!isCrossFlipMode() && late.notionalUsd < activeNotionalUsd) {
-          skip(pair.key, '可用余额变化，放弃本次机会');
-          return;
+      const preparedAt = now();
+      const preparedEpoch = stateEpoch;
+      const preparedClosedVersion = store.liveClosedVersion?.() ?? null;
+      const preparedKeys = hotMemo.keys?.keys ?? null;
+      const snapQuote = (q: ReturnType<LiveDeps['quote']>) =>
+        q ? { bid: q.bid, ask: q.ask, at: q.at, changedAt: q.changedAt } : null;
+      const sameQuote = (a: { bid: number; ask: number; at: number; changedAt: number } | null, b: ReturnType<LiveDeps['quote']>) =>
+        a === null ? b === null : (b !== null && a.bid === b.bid && a.ask === b.ask && a.at === b.at && a.changedAt === b.changedAt);
+      const preparedQa = snapQuote(deps.quote(pair.a));
+      const preparedQb = snapQuote(deps.quote(pair.b));
+      const sameDepthSnap = (
+        a: DepthSnapshot | { pending: string } | null,
+        b: DepthSnapshot | { pending: string } | null,
+      ): boolean => {
+        if (a === b) return true;
+        if (!a || !b) return false;
+        if ('pending' in a || 'pending' in b) {
+          return 'pending' in a && 'pending' in b && a.pending === b.pending;
         }
-        if (parallel && !l2Band) {
-          const [pA, pB] = activePlan.legs;
-          const depthProblem = parallelDepthProblem(pair, signal.direction, activeNotionalUsd, time, Number(pA.qty), Number(pB.qty), depthTier);
-          if (depthProblem) {
-            skip(pair.key, depthProblem);
-            return;
-          }
-        }
-        let [legA, legB] = activePlan.legs;
-        const lateQuote = quoteProblem(pair.a, legA.side, Number(legA.limit))
-          ?? quoteProblem(pair.b, legB.side, Number(legB.limit))
-          ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
-        if (lateQuote) { skip(pair.key, lateQuote); return; }
-        if (!isCrossUnwindMode()) {
-          const checkLateSpread = shouldCheckLiveSpread(l2Band, signal.clipPolicy);
-          const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
-          const openLateGuard = (signal.check && checkLateSpread ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: activeNotionalUsd, check: signal.check, ...(l2Band && { l2Band: true }) }) : null)
-            ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? legA.side : legB.side, requestRecheck(pair.key), signal.clipPolicy?.l2ShortVolCapBps);
-          if (openLateGuard) {
-            if (!tryCommitDowngrade(openLateGuard)) return;
-            [legA, legB] = activePlan.legs;
-          }
-        }
-        const keys = deps.keys.read().keys;
-        if (!accountHashOf(pair.a.venue as LiveVenue, keys) || !accountHashOf(pair.b.venue as LiveVenue, keys)) { skip(pair.key, '交易凭据已变化'); return; }
-        let inheritedShardA: number | undefined;
-        let inheritedShardB: number | undefined;
-        if (netMeta?.targets.length) {
-          const targetItems = netMeta.targets.map(t => active.get(t.id)).filter((p): p is LivePosition => Boolean(p));
-          const shardsA = new Set(targetItems.map(p => p.a.accountIndex));
-          const shardsB = new Set(targetItems.map(p => p.b.accountIndex));
-          if (shardsA.size > 1 || shardsB.size > 1) {
-            skip(pair.key, '跨子账户分片持仓不支持单笔汇总跨片减仓，改走按分片独立减仓');
-            return;
-          }
-          inheritedShardA = targetItems[0]?.a.accountIndex;
-          inheritedShardB = targetItems[0]?.b.accountIndex;
-        }
-        const leg = (info: LegInfo, side: Side, accountIndex?: number): LiveLeg => ({
-          venue: info.venue as LiveVenue,
-          accountHash: accountHashOf(info.venue as LiveVenue, keys)!,
-          ...(accountIndex !== undefined ? { accountIndex } : {}),
-          symbol: positionSymbol(info),
-          side,
-          qty: 0,
-          entryQuote: 0,
-          exitQty: 0,
-          exitQuote: 0,
-          feesUsd: 0,
-          estimated: false,
-          market: info.market,
-          code: info.symbol,
-        });
-        const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
-        const position: LivePosition = {
-          // paperId 取自己的编号：本版本不读它；回滚到 v0.111.2 时旧版本找不到这个编号的模拟持仓，会立即只减仓平掉（docs/dexspread.md 18.3）。
-          id, paperId: id, symbol: pair.key, direction: signal.direction, ratio: pair.ratio, state: 'opening', step: 'a',
-          ...(parallel && { openMode: 'parallel_ioc' }),
-          openedAt: time, updatedAt: time, closedAt: null, a: leg(pair.a, legA.side, inheritedShardA), b: leg(pair.b, legB.side, inheritedShardB),
-          ...(!parallel && first === 'b' && { first }),
-          plan: { qty: Number(legA.qty), limit: Number(legA.limit), bLimit: Number(legB.limit), expected: legA.expected, ...((parallel || first === 'b' || l2Band || Boolean(netMeta)) && { bQty: Number(legB.qty), bExpected: legB.expected }) },
-          pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
-          ...(netMeta && activeMode && { l2NetExec: { ...netMeta, mode: activeMode, phase: 'executing' } }),
-          strategy: {
-            ...signal.strategy,
-            notionalUsd: activeNotionalUsd,
-            ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }),
-            ...(signal.check && { check: signal.check }),
-            ...(signal.clipPolicy?.isArb && { arb: true }),
-            ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }),
-            ...(l2Band && { l2Band: true, l2IocSlippageBps: iocSlip, ...(wideSeqIoc && { l2HedgeSlippageBps: wideSeqSlip }) }),
-          },
-        };
-        if (parallel && !l2Band) parallelDepthTier.set(position, depthTier);
-        if (busy) {
-          store.saveLive(position);
-          active.set(position.id, position);
-          dirty = true;
-        } else {
-          active.set(position.id, position);
-          // 延迟首笔落库至 sendBatch 的 saveLiveIntent 单次事务：开仓热路径只跑一次同步 fsync。
-          unsavedDrafts.add(position);
-          kick();
-        }
-        const depthNote = shrunkByDepth ? `（实时盘口缩量：A ${depthCheck.aAvailUsd !== null ? fmt(depthCheck.aAvailUsd, 0) : '?'} / B ${depthCheck.bAvailUsd !== null ? fmt(depthCheck.bAvailUsd, 0) : '?'} 美元）` : '';
-        const actionText = isCrossFlipMode() ? '一枪跨零翻仓信号' : isCrossUnwindMode() ? '跨片减仓信号' : '实盘开仓信号';
-        event(pair.key, `${actionText}：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${l2Band ? '（L2 穿档）' : ''}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(activeNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
+        return a.at === b.at && a.bids === b.bids && a.asks === b.asks;
       };
+      const preparedDepthA = parallel && !l2Band ? (deps.depth?.(pair.a) ?? null) : null;
+      const preparedDepthB = parallel && !l2Band ? (deps.depth?.(pair.b) ?? null) : null;
+      const snapAcct = (venue: LiveVenue) => {
+        const read = deps.account(venue);
+        return read ? { at: read.at, avail: read.snapshot.available } : null;
+      };
+      const sameAcct = (a: { at: number; avail: number } | null, venue: LiveVenue) => {
+        const read = deps.account(venue);
+        return a === null ? read === null : (read !== null && a.at === read.at && a.avail === read.snapshot.available);
+      };
+      const preparedAcctA = isLiveVenue(pair.a.venue) ? snapAcct(pair.a.venue) : null;
+      const preparedAcctB = isLiveVenue(pair.b.venue) ? snapAcct(pair.b.venue) : null;
+      return (postSend?: () => void) => {
+        const hook: PostSendHook = { eventFired: false, callback: postSend, callbackFired: false };
+        let positionRef: LivePosition | null = null;
+        try {
+          withKeysSnapshot(() => {
+            const time = now();
+            const tryCommitDowngrade = (fallbackMsg: string): boolean => {
+              if (!isCrossFlipMode() || !signal.exactPlan || !netMeta) { skip(pair.key, fallbackMsg); return false; }
+              activeMode = 'cross_unwind';
+              const rebuilt = buildPlanFromExact(signal.exactPlan, settings.limits.perTradeUsd, true);
+              if ('error' in rebuilt) { skip(pair.key, rebuilt.error); return false; }
+              const qErr = quoteProblem(pair.a, rebuilt.plan.legs[0].side, Number(rebuilt.plan.legs[0].limit))
+                ?? quoteProblem(pair.b, rebuilt.plan.legs[1].side, Number(rebuilt.plan.legs[1].limit))
+                ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
+              if (qErr) { skip(pair.key, qErr); return false; }
+              activePlan = rebuilt.plan;
+              activeNotionalUsd = rebuilt.notionalUsd;
+              return true;
+            };
+            const commitMemo: BlockerMemo = { venues: new Map() };
+            const { keys, problem: keysProblem } = (commitMemo.keys = deps.keys.read());
+            const sameSyncPrepare = !busy
+              && time === preparedAt
+              && stateEpoch === preparedEpoch
+              && !deps.stopped?.()
+              && !keysProblem
+              && preparedKeys !== null
+              && keys === preparedKeys
+              && preparedClosedVersion !== null
+              && (store.liveClosedVersion?.() ?? null) === preparedClosedVersion
+              && signalLagProblem(decisionAt) === null
+              && sameQuote(preparedQa, deps.quote(pair.a))
+              && sameQuote(preparedQb, deps.quote(pair.b))
+              && (!parallel || l2Band || (sameDepthSnap(preparedDepthA, deps.depth?.(pair.a) ?? null) && sameDepthSnap(preparedDepthB, deps.depth?.(pair.b) ?? null)))
+              && (!isLiveVenue(pair.a.venue) || sameAcct(preparedAcctA, pair.a.venue))
+              && (!isLiveVenue(pair.b.venue) || sameAcct(preparedAcctB, pair.b.venue));
+            if (!sameSyncPrepare) {
+              const lateLag = signalLagProblem(decisionAt) ?? (netMeta ? checkTargetsAndCooldown(commitMemo) : null);
+              if (lateLag) { skip(pair.key, lateLag); return; }
+              // 提交前再看一次：两次调用之间别处可能已在这个配对或这条腿上开了仓；翻仓新开受限时自动降级为纯减仓。
+              const late = isCrossUnwindMode()
+                ? { notionalUsd: activeNotionalUsd }
+                : resolveBlocker(pair, revCheckUsd ?? requestedUsd, signal.clipPolicy, signal.direction, targetIdSet, commitMemo);
+              if (typeof late === 'string') {
+                if (!tryCommitDowngrade(late)) return;
+              } else if (isCrossFlipMode() && revCheckUsd !== null && late.notionalUsd < revCheckUsd) {
+                if (!tryCommitDowngrade('翻仓新增反向可用额度不足，退回纯减仓')) return;
+              } else if (!isCrossFlipMode() && late.notionalUsd < activeNotionalUsd) {
+                skip(pair.key, '可用余额变化，放弃本次机会');
+                return;
+              }
+              if (parallel && !l2Band) {
+                const [pA, pB] = activePlan.legs;
+                const depthProblem = parallelDepthProblem(pair, signal.direction, activeNotionalUsd, time, Number(pA.qty), Number(pB.qty), depthTier);
+                if (depthProblem) {
+                  skip(pair.key, depthProblem);
+                  return;
+                }
+              }
+              let [chkA, chkB] = activePlan.legs;
+              const lateQuote = quoteProblem(pair.a, chkA.side, Number(chkA.limit))
+                ?? quoteProblem(pair.b, chkB.side, Number(chkB.limit))
+                ?? (l2Band ? l2QuoteLagProblem(pair.a, pair.b) : null);
+              if (lateQuote) { skip(pair.key, lateQuote); return; }
+              if (!isCrossUnwindMode()) {
+                const checkLateSpread = shouldCheckLiveSpread(l2Band, signal.clipPolicy);
+                const leadInfo = first === 'a' ? pair.a : pair.b, hedgeInfo = first === 'a' ? pair.b : pair.a;
+                const openLateGuard = (signal.check && checkLateSpread ? liveSpreadProblem(pair.a, pair.b, pair.ratio, signal.direction, { ...signal.strategy, notionalUsd: activeNotionalUsd, check: signal.check, ...(l2Band && { l2Band: true }) }) : null)
+                  ?? marketBrakeProblem(pair.key, pair.a, pair.b, leadInfo, hedgeInfo, first === 'a' ? chkA.side : chkB.side, requestRecheck(pair.key), signal.clipPolicy?.l2ShortVolCapBps);
+                if (openLateGuard) {
+                  if (!tryCommitDowngrade(openLateGuard)) return;
+                }
+              }
+            }
+            const [legA, legB] = activePlan.legs;
+            const hashA = accountHashOf(pair.a.venue as LiveVenue, keys);
+            const hashB = accountHashOf(pair.b.venue as LiveVenue, keys);
+            if (!hashA || !hashB) { skip(pair.key, '交易凭据已变化'); return; }
+            let inheritedShardA: number | undefined;
+            let inheritedShardB: number | undefined;
+            if (netMeta?.targets.length) {
+              const targetItems = netMeta.targets.map(t => active.get(t.id)).filter((p): p is LivePosition => Boolean(p));
+              const shardsA = new Set(targetItems.map(p => p.a.accountIndex));
+              const shardsB = new Set(targetItems.map(p => p.b.accountIndex));
+              if (shardsA.size > 1 || shardsB.size > 1) {
+                skip(pair.key, '跨子账户分片持仓不支持单笔汇总跨片减仓，改走按分片独立减仓');
+                return;
+              }
+              inheritedShardA = targetItems[0]?.a.accountIndex;
+              inheritedShardB = targetItems[0]?.b.accountIndex;
+            }
+            const leg = (info: LegInfo, side: Side, accountHash: string, accountIndex?: number): LiveLeg => ({
+              venue: info.venue as LiveVenue,
+              accountHash,
+              ...(accountIndex !== undefined ? { accountIndex } : {}),
+              symbol: positionSymbol(info),
+              side,
+              qty: 0,
+              entryQuote: 0,
+              exitQty: 0,
+              exitQuote: 0,
+              feesUsd: 0,
+              estimated: false,
+              market: info.market,
+              code: info.symbol,
+            });
+            const id = `l${time.toString(36)}-${(++sequence).toString(36)}`;
+            const position: LivePosition = {
+              // paperId 取自己的编号：本版本不读它；回滚到 v0.111.2 时旧版本找不到这个编号的模拟持仓，会立即只减仓平掉（docs/dexspread.md 18.3）。
+              id, paperId: id, symbol: pair.key, direction: signal.direction, ratio: pair.ratio, state: 'opening', step: 'a',
+              ...(parallel && { openMode: 'parallel_ioc' }),
+              openedAt: time, updatedAt: time, closedAt: null, a: leg(pair.a, legA.side, hashA, inheritedShardA), b: leg(pair.b, legB.side, hashB, inheritedShardB),
+              ...(!parallel && first === 'b' && { first }),
+              plan: { qty: Number(legA.qty), limit: Number(legA.limit), bLimit: Number(legB.limit), expected: legA.expected, ...((parallel || first === 'b' || l2Band || Boolean(netMeta)) && { bQty: Number(legB.qty), bExpected: legB.expected }) },
+              pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: null, note: '',
+              ...(netMeta && activeMode && { l2NetExec: { ...netMeta, mode: activeMode, phase: 'executing' } }),
+              strategy: {
+                ...signal.strategy,
+                notionalUsd: activeNotionalUsd,
+                ...(execSettings.maxLeverage > 1 && { maxLeverage: execSettings.maxLeverage }),
+                ...(signal.check && { check: signal.check }),
+                ...(signal.clipPolicy?.isArb && { arb: true }),
+                ...(signal.clipPolicy && { clipPolicy: signal.clipPolicy }),
+                ...(l2Band && { l2Band: true, l2IocSlippageBps: iocSlip, ...(wideSeqIoc && { l2HedgeSlippageBps: wideSeqSlip }) }),
+              },
+            };
+            const depthNote = shrunkByDepth ? `（实时盘口缩量：A ${depthCheck.aAvailUsd !== null ? fmt(depthCheck.aAvailUsd, 0) : '?'} / B ${depthCheck.bAvailUsd !== null ? fmt(depthCheck.bAvailUsd, 0) : '?'} 美元）` : '';
+            const actionText = isCrossFlipMode() ? '一枪跨零翻仓信号' : isCrossUnwindMode() ? '跨片减仓信号' : '实盘开仓信号';
+            hook.signalEvent = () => {
+              event(pair.key, `${actionText}：${signal.direction === 'a_rich' ? '卖 A 买 B' : '买 A 卖 B'}${l2Band ? '（L2 穿档）' : ''}${parallel ? '（双腿并发 IOC）' : first === 'b' ? '（先发 B 腿）' : ''}，名义 ${fmt(activeNotionalUsd, 0)} 美元，信号价差 ${fmt(signal.strategy.entrySpread, 1)} 基点，基线 ${fmt(signal.strategy.entryBaseline, 1)}${depthNote}`);
+            };
+            if (parallel && !l2Band) parallelDepthTier.set(position, depthTier);
+            if (busy) {
+              store.saveLive(position);
+              active.set(position.id, position);
+              bumpStateEpoch();
+              dirty = true;
+            } else {
+              active.set(position.id, position);
+              bumpStateEpoch();
+              positionRef = position;
+              // 延迟首笔落库至 sendBatch 的 saveLiveIntent 单次事务：开仓热路径只跑一次同步 fsync。
+              unsavedDrafts.add(position);
+              positionPostSend.set(position, hook);
+              const refSignalAt = position.strategy?.signalBbo?.at ?? position.openedAt;
+              const lagLimit = execSettings.openSignalMaxLagMs;
+              const deadlineAt = lagLimit > 0 ? refSignalAt + lagLimit : null;
+              const commitMono = deps.monoNow?.() ?? null;
+              const fastToken: SyncOpenFastPath | null = (!deps.stopped?.() && (deadlineAt === null || time <= deadlineAt))
+                ? {
+                    position,
+                    epoch: stateEpoch,
+                    deadlineAt,
+                    deadlineMono: deadlineAt !== null && commitMono !== null
+                      ? commitMono + Math.max(0, deadlineAt - time)
+                      : null,
+                    keys,
+                    yielded: false,
+                  }
+                : null;
+              const prevFast = syncOpenFast;
+              syncOpenFast = fastToken;
+              try {
+                kick();
+              } finally {
+                if (fastToken) fastToken.yielded = true;
+                syncOpenFast = prevFast;
+              }
+            }
+          });
+        } finally {
+          if (positionRef) positionPostSend.delete(positionRef);
+          flushPostSend(hook);
+        }
+      };
+      });
     },
     /** 查询当前仓位是否因回归保利或冷却被挡下（引擎侧用于避免无效刷事件与写样本）。 */
     closeBlock(id: string, reason: string): string | null {
@@ -4141,6 +4379,7 @@ export function createLiveTrader(deps: LiveDeps) {
           active.set(copy.id, copy);
           revertCooldownUntil.delete(copy.id);
         }
+        bumpStateEpoch();
         kick();
         return { ok: true, count: nextCopies.length };
       };
@@ -4288,6 +4527,7 @@ export function createLiveTrader(deps: LiveDeps) {
         revertCooldownUntil.delete(copy.id);
       }
       active.set(carrier.id, carrier);
+      bumpStateEpoch();
       kick();
       return { ok: true, count: lockedCopies.length, carrierId };
     },
@@ -4356,6 +4596,7 @@ export function createLiveTrader(deps: LiveDeps) {
           try { deps.onFinished?.(c, {}); } catch (error) { log(`varlighter: 实盘人工结清后的状态刷新失败：${message(error)}`); }
         }
         active.delete(position.id);
+        bumpStateEpoch();
         hedgeFailSince.delete(position.id);
         revertCooldownUntil.delete(position.id);
         const coordRow = summaryRowOf(closedCoord);
@@ -4380,6 +4621,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const next = { ...runtime, halt: null, paused: {}, singles: {} };
       command?.(() => (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, next, now()), 'live/runtime');
       runtime = next;
+      bumpStateEpoch();
       autoBrakes.clear(); missHistory.clear(); mismatches.reset(); nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
       if (!command) saveRuntime();
       event(null, '实盘已恢复');
@@ -4407,6 +4649,8 @@ export function createLiveTrader(deps: LiveDeps) {
       }
       return used;
     },
+    /** 读取自 sinceMs 起的当日已实现净盈亏（与 view() 共用 todayNetCache，供引擎开仓热路径复用）。 */
+    todayNetUsd: (sinceMs: number): number => readTodayNetUsd(sinceMs),
     view() {
       const time = now(), today = dayStart(time);
       if (skipStats.day !== today) skipStats = { day: today, total: 0, byReason: {} };
@@ -4415,16 +4659,7 @@ export function createLiveTrader(deps: LiveDeps) {
         if (!autoBrakeReason(symbol)) continue;
         brakes[symbol] = autoBrakes.get(symbol)!;
       }
-      const ver = store.liveClosedVersion?.();
-      let todayNetUsd: number;
-      if (ver !== undefined) {
-        if (!todayNetCache || todayNetCache.version !== ver || todayNetCache.day !== today) {
-          todayNetCache = { version: ver, day: today, value: store.liveNetSince(today) };
-        }
-        todayNetUsd = todayNetCache.value;
-      } else {
-        todayNetUsd = store.liveNetSince(today);
-      }
+      const todayNetUsd = readTodayNetUsd(today);
       return {
         now: time, settings, exec: execSettings, halt: runtime.halt, haltSeq: runtime.haltSeq ?? 0, paused: runtime.paused, brakes, lastSkip, skipStats,
         privateStreams: deps.privateStreams?.() ?? {},

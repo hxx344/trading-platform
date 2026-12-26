@@ -15,7 +15,7 @@ export interface AgentProofContext<K> {
   now(): number;
 }
 
-interface Proof<K> { key: K; revision: number | undefined; at: number; requireValid: () => void }
+interface Proof<K> { key: K; revision: number | undefined; at: number; seq: number; requireValid: () => void }
 
 export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, refreshMs }: { freshMs: number; refreshMs: number }) {
   let proof: Proof<K> | null = null;
@@ -26,7 +26,7 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
   function usable(key: K): Proof<K> | null {
     const hit = proof;
     if (!hit || ctx.stopped() || !ctx.same(hit.key, key) || !ctx.same(ctx.current(), key)) return null;
-    if (hit.revision !== ctx.revision() || ctx.failed(key)) return null;
+    if (hit.revision !== ctx.revision() || ctx.failed(key) || hit.seq <= deniedSeq) return null;
     const age = ctx.now() - hit.at;
     return age >= 0 && age < freshMs ? hit : null;
   }
@@ -46,7 +46,7 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
   return {
     /** 现用凭据一次成功的核对；at 是那次核对发出前的时刻，seq 是它的发出序号（单调递增）。 */
     record(key: K, revision: number | undefined, at: number, seq: number, requireValid: () => void): void {
-      proof = seq <= deniedSeq ? null : { key, revision, at, requireValid };
+      proof = seq <= deniedSeq ? null : { key, revision, at, seq, requireValid };
     },
     clear(): void { proof = null; flight = null; },
     /** 观测到明确拒绝：清掉记住的结果与在途核对；序号不大于 seq（此刻已发出）的核对即使随后成功也不再记下。 */
@@ -61,6 +61,15 @@ export function createAgentProofCache<K>(ctx: AgentProofContext<K>, { freshMs, r
     usable: (key: K) => usable(key) !== null,
     guard,
     needsRefresh,
+    /**
+     * 同步快路径取守卫：仅在已有可用核对结果时立即返回 guard(key)（满 refreshMs 时顺带触发不阻塞的后台补核）；
+     * 否则返回 null，由调用方回退原异步 acquire()。
+     */
+    tryAcquireSync(key: K, refresh?: () => void): (() => void) | null {
+      if (!usable(key)) return null;
+      if (refresh && needsRefresh(key)) refresh();
+      return guard(key);
+    },
     /**
      * 下单要的守卫：结果可用就直接给（满 refreshMs 时顺带 refresh 一次），否则等同一凭据在途的那次，再否则 start 当场核对。
      */

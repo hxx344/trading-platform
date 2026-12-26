@@ -649,7 +649,6 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   function recoverLegacyUnresolved(): void {
     if (legacyRecovered) return;
     const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('completed','manual_review')").all() as { json: string }[];
-    legacyRecovered = true;
     let failure: unknown = null;
     for (const row of rows) {
       let item: NativeAdlIncident;
@@ -669,6 +668,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         updatedAt: now(),
       }));
     }
+    // 坏记录不再重试，写库失败会在上面抛出并于下一轮重来。
+    legacyRecovered = true;
     if (failure !== null) throw failure;
   }
 

@@ -311,3 +311,17 @@ test('坏的历史记录不挡旧库补核，旧事件推进失败也不挡新�
   await guard.inspectPortfolio(slots());
   assert.deepEqual(h.long.state.placed.map(order => [order.symbol, order.quantity]), [['ETHUSDT', '2']]);
 });
+
+test('旧库补核写库失败后，下一轮继续补核', async () => {
+  const h = harness();
+  h.start();
+  const old = h.incident({ status: 'completed', remainingQuantity: '0' });
+  h.put({ ...old, attempts: [h.attempt(old.id, 0)] });
+  h.long.state.onQuery = request => report(request, 'filled', '2', h.clock.now);
+  h.db.exec("CREATE TRIGGER busy BEFORE INSERT ON native_adl_incidents BEGIN SELECT RAISE(ABORT, 'busy'); END; CREATE TRIGGER busy2 BEFORE UPDATE ON native_adl_incidents BEGIN SELECT RAISE(ABORT, 'busy'); END;");
+  const guard = h.start();
+  await assert.rejects(guard.inspectPortfolio([]), /busy/);
+  h.db.exec('DROP TRIGGER busy; DROP TRIGGER busy2;');
+  await guard.inspectPortfolio([]);
+  assert.equal(h.read(old.id).attempts[0]?.state, 'filled');
+});

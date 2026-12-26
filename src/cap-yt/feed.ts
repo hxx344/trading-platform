@@ -170,7 +170,12 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   const morphoMinIntervalMs = options.morphoMinIntervalMs ?? CAP_YT_MORPHO_MIN_INTERVAL_MS;
 
   const store = options.store ?? createCapYtStore({ dir: options.dir, log });
-  let savedExpansionAt = store.expansionAt(CAP_YT_CAMPAIGN.startMs);
+  // 不能让损坏记录或校时产生的未来时间阻止采集，也不能据此判为未扩容。
+  function syncExpansion(at: number, observedAt?: number) {
+    const saved = store.expansionAt(CAP_YT_CAMPAIGN.startMs, observedAt);
+    return saved != null && (saved > at || saved >= CAP_YT_CAMPAIGN.maturityMs) ? undefined : saved;
+  }
+  let savedExpansionAt = syncExpansion(now());
   let expandedAt = savedExpansionAt ?? null;
   const clients = options.clients ?? createCapYtClients({ now });
   const assetEnabled = Boolean(options.readEvmWallets);
@@ -272,6 +277,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       refPriceUsd,
       priceOk: refPriceFresh,
     });
+    const expansionUnavailable = expandedAt === null ? savedExpansionAt === undefined : expandedAt > snapshotAt;
     const snapshot = buildCapYtSnapshot({
       now: snapshotAt,
       staleAfterMs,
@@ -281,7 +287,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       positionsError: collected.sources.positions.error,
       campaign: collected.campaign,
       expandedAt,
-      expansionUnavailable: savedExpansionAt === undefined && expandedAt === null,
+      expansionUnavailable,
       onchainTotalSupply: collected.onchainTotalSupply,
       market: collected.market,
       wallets,
@@ -295,7 +301,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       sources: collected.sources,
       storage: costMap === null ? { degraded: true, error: '读取成本与底息失败，等待本地库恢复' }
         : manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' }
-        : savedExpansionAt === undefined ? { degraded: false, error: expandedAt === null
+        : expansionUnavailable || savedExpansionAt === undefined ? { degraded: false, error: expansionUnavailable
           ? '扩容记录读取失败，暂停奖励预测，等待重试' : '扩容时间保存失败，暂按本次观测估算，等待重试' }
         : store.status(),
     });
@@ -815,6 +821,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const finishedAt = now();
     // 仅首次有效观测达标改变释放斜率。官方先更新时以它的快照为锚，重启或 TVL 回落不缩池。
     const { startMs, maturityMs, expandedCapPool, expansionTvlUsd } = CAP_YT_CAMPAIGN;
+    if (expandedAt !== null && expandedAt > finishedAt) {
+      expandedAt = null;
+      savedExpansionAt = undefined;
+    }
     if (expandedAt === null && capYtFreshAt(startedAt, finishedAt, staleAfterMs)) {
       const official = capRes.ok && (nextCampaign.capTotal ?? 0) >= expandedCapPool
         && Number.isFinite(epoch) && epoch >= startMs && epoch < maturityMs && epoch <= finishedAt ? epoch : null;
@@ -827,7 +837,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     }
     // 读取失败时每轮重试。先前已有记录时保留原时间，写入失败保留内存观测。
     if (savedExpansionAt !== expandedAt) {
-      savedExpansionAt = store.expansionAt(startMs, expandedAt ?? undefined);
+      savedExpansionAt = syncExpansion(finishedAt, expandedAt ?? undefined);
       expandedAt = savedExpansionAt ?? expandedAt;
     }
     const dumpRpcOk = rpcRes.ok && !badBlock;

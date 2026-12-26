@@ -689,6 +689,15 @@ test('TVL 独立采集，等于 $65M 时扩容，回落、断流和重启保持�
           assert.match(waiting.storage.error ?? '', /扩容/);
         }
         db.exec('ALTER TABLE unavailable_expansion RENAME TO cap_yt_expansion');
+        const changeTime = db.prepare('UPDATE cap_yt_expansion SET observed_at = ? WHERE start_at = ?');
+        for (const invalid of [clock + 60_000, maturityMs]) {
+          changeTime.run(invalid, startMs);
+          const invalidTime = await feed.pollOnce();
+          assert.equal(invalidTime.campaign.currentPoolCap, null, '未来或到期后的扩容记录不能让池额静默退回 15M');
+          assert.equal(invalidTime.position.expectedTotalCap, null);
+          assert.match(invalidTime.storage.error ?? '', /扩容/);
+        }
+        changeTime.run(expanded.generatedAt, startMs);
       } finally { db.close(); }
       tvl = null;
       clock += 300_000;
@@ -696,6 +705,11 @@ test('TVL 独立采集，等于 $65M 时扩容，回落、断流和重启保持�
       assert.equal(restored.storage.error, null);
       assert.equal(restored.campaign.currentPoolCap, 25e6);
       assert.equal(restored.campaign.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
+      const checkedAt = clock;
+      clock = epoch + 9 * 60_000; // 使用独立采样桶，保留门槛前后的速率证据。
+      assert.equal((await feed.pollOnce()).campaign.currentPoolCap, null, '系统校时后暂缓使用未来观测');
+      clock = checkedAt;
+      assert.equal((await feed.pollOnce()).campaign.dailyEmissionCap, expanded.campaign.dailyEmissionCap);
       const samples = (await feed.history('7d')).localSamples;
       assert.equal(samples.find(row => row.at === before.generatedAt)?.dailyEmissionCap, before.campaign.dailyEmissionCap);
       assert.equal(samples.find(row => row.at === expanded.generatedAt)?.dailyEmissionCap, expanded.campaign.dailyEmissionCap);

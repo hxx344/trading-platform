@@ -1921,6 +1921,36 @@ test('矩阵按币种保留断线场所，多轮缺失不带回旧行情，选�
   assert.equal(recovered.legs[0]?.venue, 'lighter', '盘口恢复后重新排序');
 });
 
+test('新场所加入时不挤动暂停行，自选换腿只考虑盘口有效的场所', async t => {
+  const quote = (exchange: string, fundingRate: number, expired = false) => makeQuote({
+    exchange, fundingRate, fundingAt: START, bidAskAt: START - (expired ? 60_001 : 0), historyIdentity: exchange,
+  });
+  const active = [quote('binance', 0), quote('bybit', 0.0002)];
+  let quotes = [quote('okx', -0.001), ...active];
+  const feed = createFundingArbFeed({
+    now: () => START, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({ running: () => true, liveQuotes: () => quotes }),
+  });
+  t.after(() => feed.close());
+  const read = () => feed.detailView('crypto:CAP', { noFetch: true });
+  await feed.sampleOnce();
+  assert.equal((await read()).legs[0]?.venue, 'okx');
+  const saved = feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'binance', shortVenue: 'bybit' });
+  assert.equal(saved.watchlist[0]!.betterLeg?.targetLongVenue, 'okx');
+  quotes = [quote('okx', -0.001, true), ...active];
+  await feed.sampleOnce();
+  assert.ok((await read()).legs[0]?.pauseReason);
+  assert.equal(feed.stateView().watchlist[0]!.betterLeg, null);
+  quotes.push(quote('gate', -0.002));
+  await feed.sampleOnce();
+  assert.deepEqual((await read()).legs.map(l => l.venue), ['okx', 'gate', 'binance', 'bybit']);
+  assert.equal(feed.stateView().watchlist[0]!.betterLeg?.targetLongVenue, 'gate');
+  quotes = [quote('bybit', 0.0002), quote('binance', 0, true), quote('gate', -0.002), quote('bitget', -0.003)];
+  await feed.sampleOnce();
+  assert.equal((await read()).pausedVenues?.[0]?.position, 0);
+  assert.equal(feed.stateView().watchlist[0]!.betterLeg, null, '原组合失效也不能推荐换腿');
+});
+
 test('buildFundingArbSnapshot 忽略过期 Var WS livePrice 并回退新鲜 REST markPrice（#77 §六 P1-4 联动）', () => {
   const now = Date.UTC(2026, 11, 18, 12, 0, 0);
   const staleLiveDetail = makeVarDetail(

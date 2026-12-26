@@ -474,8 +474,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
       const status: WatchlistPairEvalView['status'] = opportunity.anyClosed ? 'closed' : 'ok';
       const statusNote = opportunity.anyClosed ? '存在休市腿，暂不触发新机会或异动重武装' : null;
-      const betterLeg = status === 'ok'
-        ? evaluateBetterLegRecommendation(longLeg, shortLeg, legs, {
+      const available = legs.filter(leg => !matrixPauseReason(leg, optionsEval.varTier));
+      const betterLeg = status === 'ok' && available.includes(longLeg) && available.includes(shortLeg)
+        ? evaluateBetterLegRecommendation(longLeg, shortLeg, available, {
             now: ts,
             window: optionsEval.window,
             execMode: optionsEval.execMode,

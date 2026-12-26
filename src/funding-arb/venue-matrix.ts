@@ -32,9 +32,10 @@ function slot({ venue, contractSymbol, quoteCurrency, fundingAt, historyIdentity
 
 function previousOrder(previous: Slot[] | undefined, source: FundingArbVenueLeg[]): Slot[] {
   const rows = [...(previous ?? [])];
-  for (const [index, item] of [...source].sort((a, b) => a.annualized - b.annualized).entries()) {
+  for (const item of [...source].sort((a, b) => a.annualized - b.annualized)) {
     const position = rows.findIndex(row => row.venue === item.venue);
-    if (position < 0) rows.splice(index, 0, slot(item));
+    // 新场所不占用旧行的位置。arrange 会按费率把可用场所排进未暂停的位置。
+    if (position < 0) rows.push(slot(item));
     else rows[position] = slot(item);
   }
   return rows;

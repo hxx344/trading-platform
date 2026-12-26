@@ -1,3 +1,6 @@
+import { createInterestCache } from '../../src/cap-yt/interest-cache.ts';
+import { createCapYtStore } from '../../src/cap-yt/store.ts';
+import { CAP_CASH_LOADING } from '../../src/cap-yt/cash.ts';
 import { InterestUnavailable } from '../../src/cap-yt/interest.ts';
 // Cap Pendle YT-stcUSD 监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP，5 分区子路由）。
 import assert from 'node:assert/strict';
@@ -51,8 +54,14 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
   let activeFeed;
   const sentTests = [];
   const site = await serve(t, async h => {
+    const store = createCapYtStore({ dir: h.dir });
+    const history = createInterestCache(store);
+    for (const addr of [W1_ADDR, W2_ADDR]) {
+      history.advance(addr, { number: block - 60, at: clock - 720_000, hash: '0x' + 'b'.repeat(64),
+        indexed: true, amount: String((addr === W1_ADDR ? 500n : 0n) * 10n ** 18n) }, true);
+    }
     const feed = createCapYtFeed({
-      dir: h.dir,
+      store, dir: h.dir,
       now: () => clock,
       alertRobotName: '测试飞书机器人',
       alertNotify: () => true,
@@ -263,7 +272,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
             ],
           },
       readAssetPositions: async () => ({
-        capCash: () => sourceMode === 'cashMissing' ? { cash: null, issue: '等待 Binance 流水' } : {
+        capCash: () => sourceMode === 'cashChecking' ? { cash: null, issue: CAP_CASH_LOADING } : sourceMode === 'cashMissing' ? { cash: null, issue: '等待 Binance 流水' } : {
           cash: { at: clock, from: CAP_YT_CAMPAIGN.startMs, fundingUsd: 17, feesUsd: -5, realizedUsd: 48,
             netUsd: 60, trades: 19, fundingEvents: 22, bnbEstimated: false }, issue: null },
         schemaVersion: 1,
@@ -371,6 +380,7 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         config: { ...current.config, impliedApyHighPct },
       });
     },
+    completeCash() { sourceMode = 'live'; },
     async refreshWith(mode, elapsed = 30_000) {
       sourceMode = mode;
       clock += elapsed;
@@ -571,7 +581,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   });
 
   test('已领底息自动回溯、累计覆盖与清空，配对锁价独立于现价，持仓过期撤下', async t => {
-    const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, {
+    const { page, consoleErrors, refreshWith, completeCash } = await startCapYtPage(t, viewport, {
       initialClock: Date.UTC(2026, 11, 22), useImpliedQuote: true,
     });
     const panel = page.getByRole('region', { name: '当前锁定盈亏与 CAP 成本' });
@@ -686,10 +696,25 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.setViewportSize(viewport);
     await refreshWith('historyMissing');
     await panel.getByText(/历史汇率待核/).waitFor();
+    await panel.getByText('累计已领 YT 底息 · 待更新').waitFor();
+    assert.equal(await holdValue('累计已领 YT 底息 · 待更新'), '$500.00');
+    for (const size of [viewport, mobile]) {
+      await page.setViewportSize(size);
+      await assertCleanLayout(page, '上次核实底息 ' + size.width);
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '底息核实时间和待更新原因必须换行可见');
+      if (process.env.CAP_YT_SCREENSHOT_DIR) {
+        await panel.screenshot({ caret: 'initial', path: process.env.CAP_YT_SCREENSHOT_DIR + '/last-verified-' + size.width + '.png' });
+      }
+    }
+    await page.setViewportSize(viewport);
     assert.equal(await nowPanel.locator('dd').nth(1).innerText(), '—');
     await sale.getByText('仅比较差额').waitFor();
     assert.equal(await panel.getByText('+$905.10', { exact: true }).count(), 0);
     await panel.getByText('+$60.00', { exact: true }).waitFor();
+    await refreshWith('cashChecking');
+    await panel.getByText(CAP_CASH_LOADING, { exact: false }).waitFor();
+    completeCash();
+    await panel.getByText('+$905.10', { exact: true }).waitFor({ timeout: 5000 });
     await refreshWith('cashMissing');
     await panel.getByText(/等待 Binance 流水/).waitFor();
     assert.equal(await nowPanel.locator('dd').first().innerText(), '—');

@@ -17,7 +17,7 @@ import { BINANCE_OPTIONS_SCOPE, POSITIONS_CATALOG } from './positions-catalog.ts
 import type { PositionsExchangeId, ScopeDefinition } from './positions-catalog.ts';
 import type { HubPositions, Position, PositionCycle, PositionsScope } from './positions-types.ts';
 import { CAP_CASH_TTL, pendingCash, type CapCashRead } from '../cap-yt/cash.ts';
-import { CapCashEvidence, CashPending, capSignature, createBnbPriceReader, readCapCash } from './cap-history.ts';
+import { CapCashEvidence, CashPending, capSignature, createBnbPriceReader, readCapCash, restoreCapCash } from './cap-history.ts';
 import { historyContext } from './positions-history.ts';
 import type { SnapshotScope } from './daily-positions.ts';
 import { POSITIONS_FAILED, PositionsPermissionError } from './positions-values.ts';
@@ -296,7 +296,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     const last = entry.capResult;
     if (last?.generation.current() && last.signature === signature && at >= last.at
       && at - last.at < (last.value.cash ? 60_000 : 20_000)) return;
-    const abort = entry.capJob = new AbortController();
+    const abort = new AbortController();
     const signal = anySignal([abort.signal, generation.signal], CYCLE_DEADLINE);
     const valid = () => !signal.aborted && entries.get(key) === entry && current(database, account, entry.revision)
       && entry.scope.status === 'live' && capSignature(entry.scope.positions) === signature;
@@ -311,6 +311,16 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     // The data signal identifies one verified database/account/revision generation, even with independent database getters.
     if (capEvidence?.signal !== generation.signal) capEvidence = { signal: generation.signal, proof: new CapCashEvidence() };
     const other = accountHistory(database, account.key, entry.revision, scope === 'um' ? 'pm-um' : 'um', valid, generation);
+    // Restore only into a freshly authorized entry. Keep the real accounting timestamp and never
+    // replace a more recent pending/conflicting read with a previously successful result.
+    if (!last) {
+      const hit = restoreCapCash(history, other, positions, at, capEvidence.proof, scope);
+      if (hit && hit.at > generation.deniedAt) {
+        entry.capResult = { signature, at: hit.at, generation, value: { cash: hit, issue: null } };
+        return;
+      }
+    }
+    entry.capJob = abort;
     entry.capPromise = readCapCash(ctx, scope, positions, at, history, bnbPrices(signal), { proof: capEvidence.proof, other }).then(cash => {
       history.check();
       save({ cash, issue: null });
@@ -396,7 +406,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         }
         entry.scope = { ...entry.scope, positions: observedAt === previousObservation ? entry.scope.positions : positions,
           status: 'live', refreshing: false, fetchedAt: observedAt, error: null };
-        if (c.exchange === 'binance' && !restored && !options.read && now() - capRequestedAt <= 45_000) {
+        // A restored snapshot passed the same permission check and is younger than the position TTL.
+        // Always use its actual start as the upper bound, never the time of restoration.
+        if (c.exchange === 'binance' && !options.read && now() - capRequestedAt <= 45_000) {
           scheduleCapCash(database, account, entry, key, c, startedAt, generation);
         }
         if (cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
@@ -475,7 +487,11 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           if (triggerRefresh) entry.touchedAt = now();
           checkRestored(entry);
           const sessionRotatedAfterError = Boolean(account.sharedVar && entry.scope.status === 'error' && entry.sessionRevision !== account.sharedVar.sessionRevision);
-          if (triggerRefresh && !entry.pending && (sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
+          // The asset page may have obtained the fresh position just before the Cap page opened.
+          // Reuse it through the normal verified reader instead of waiting an entire Cap poll.
+          const firstCapRead = account.exchange === 'binance' && (scope.id === 'um' || scope.id === 'pm-um')
+            && now() - capRequestedAt <= 45_000 && !entry.capResult && !entry.capJob && entry.scope.status === 'live' && !options.read;
+          if (triggerRefresh && !entry.pending && (firstCapRead || sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
           if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current, clear: true });

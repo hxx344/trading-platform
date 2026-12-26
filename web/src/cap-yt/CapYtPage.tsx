@@ -1,3 +1,4 @@
+import { CAP_CASH_LOADING } from '../../../src/cap-yt/cash.ts';
 // Cap Pendle YT-stcUSD 独立监控页（#/cap-yt、#/cap-yt/hedge、#/cap-yt/market、#/cap-yt/dump、#/cap-yt/alerts，docs/cap-yt.md）：
 // - 顶部持久概览区（页头 + 折叠数据源健康抽屉、双进度细条、4 关键 KPI、5 URL 子页签导航）；
 // - 复用资产模块 EVM 钱包地址（仅显示名称与末 4 位，严禁暴露完整 42 位地址）；
@@ -217,12 +218,22 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
   // 每个页面实例的轮询、手动刷新和保存应答共用同一个快照接收器。
   const [receiver] = useState(() => createCapYtSnapshotReceiver());
+  const [checkingCash, setCheckingCash] = useState(false);
   const snapRes = useLiveResource<CapYtSnapshotView>(CAP_YT_SNAPSHOT_PATH, {
-    intervalMs: CAP_YT_POLL_MS,
+    intervalMs: checkingCash ? 1000 : CAP_YT_POLL_MS,
     timeoutMs: CAP_YT_READ_TIMEOUT_MS,
     parse: receiver.parse,
     onExpired,
   });
+
+  // 只加快读取已有服务端快照，不触发交易所刷新。限制在一次后台核对的时限内。
+  const cashWaiting = snapRes.data?.settlement?.cashIssue === CAP_CASH_LOADING;
+  useEffect(() => {
+    setCheckingCash(cashWaiting);
+    if (!cashWaiting) return;
+    const timer = window.setTimeout(() => setCheckingCash(false), 45_000);
+    return () => window.clearTimeout(timer);
+  }, [cashWaiting]);
 
   // 历史曲线仅在「全网与市场」页签轮询，切离即停
   const histPath = `${CAP_YT_HISTORY_PATH}?range=${range}`;
@@ -1028,7 +1039,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                     <td className="num">{fmtCapQty(w.expectedTotalCap, 0)}</td>
                     <td className="num">{fmtUsd(w.expectedYieldUsd)}</td>
                     <td className="num">
-                      {fmtUsd(w.claimedYieldUsd)}
+                      {fmtUsd(w.claimedYieldUsd ?? w.lastClaimedYieldUsd ?? null)}
+                      {w.claimedYieldUsd == null && w.lastClaimedYieldUsd != null && <span className="capyt-cell-sub capyt-warn-text">
+                        上次核实 {fmtDateTime(w.lastInterestAt ?? null)} · 待更新
+                      </span>}
                       <span className="capyt-cell-sub">
                         {w.claimedYieldOverrideUsd != null ? '手动覆盖' : w.claimedYieldUsd != null ? (w.interestSource === 'pendle' ? 'Pendle · 回执核验' : '链上折算')
                           : !display.sources.rpc.ok ? '余额区块待核'

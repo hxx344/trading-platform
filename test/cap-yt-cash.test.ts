@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CAP_YT_CAMPAIGN } from '../src/cap-yt/contracts.ts';
-import { CapCashEvidence, createBnbPriceReader, readCapCash, replayCapCash } from '../src/asset/cap-history.ts';
+import { CapCashEvidence, createBnbPriceReader, readCapCash, replayCapCash, restoreCapCash } from '../src/asset/cap-history.ts';
 import type { HistoryEvent, HistoryTrade } from '../src/asset/history-records.ts';
-import { position } from '../src/asset/positions-values.ts';
+import { position, PositionsPermissionError, POSITIONS_FAILED } from '../src/asset/positions-values.ts';
 import { openAssetDb } from '../src/asset/db.ts';
-import { accountHistory, historyGeneration } from '../src/asset/history-cache.ts';
+import { accountHistory, historyGeneration, invalidateHistory } from '../src/asset/history-cache.ts';
 import { BINANCE_LATEST_WINDOW_MS, WEEK } from '../src/asset/positions-history.ts';
 
 const start = CAP_YT_CAMPAIGN.startMs;
@@ -268,4 +268,112 @@ test('并行稳定段取代暂存后，已移除的暂存记录不占回放限�
   cache.save(stream, start, at, rows, row => Number(row.time), at);
   assert.deepEqual(cache.load(stream, start, at), [stable]);
   assert.doesNotThrow(() => cache.save(stream, start + 1001, at, rows, row => Number(row.time), at));
+});
+
+test('成交和资金费并行但两路都收束，后到的拒权优先于网络错误', async () => {
+  const calls: string[] = [];
+  const refusal = new PositionsPermissionError(POSITIONS_FAILED);
+  await assert.rejects(readCapCash({ now: () => at, get: async path => {
+    calls.push(path);
+    if (path.endsWith('/userTrades')) throw new Error('timeout');
+    await new Promise(resolve => setImmediate(resolve));
+    throw refusal;
+  } }, 'um', [], at, undefined, noBnb), error => error === refusal);
+  assert.equal(calls.length, 2);
+});
+
+test('批量补价按准确分钟匹配，缺少所需分钟或冲突重复不能插值', async () => {
+  const first = start, last = start + 239 * 60_000;
+  const events = [fill(1, 'sell', '5', '0', { time: first, feeCurrency: 'BNB' }),
+    fill(2, 'sell', '5', '0', { time: last, feeCurrency: 'BNB' })];
+  let calls = 0;
+  const read = (rows: unknown[]) => replayCapCash(events, [held('10')], last + 1,
+    createBnbPriceReader(async input => {
+      calls++;
+      const url = new URL(String(input));
+      assert.equal(url.searchParams.get('limit'), '240');
+      return Response.json(rows);
+    })(new AbortController().signal));
+  assert.equal((await read([[first, '600'], [last, '701']])).feesUsd, -1301);
+  assert.equal(calls, 1);
+  await assert.rejects(read([[first, '600'], [last - 60000, '701']]), /汇率/);
+  await assert.rejects(read([[first, '600'], [first, '701'], [last, '701']]), /汇率/);
+});
+
+test('同账户同仓位重启直读核实结果，后续只回放尾部，历史冲突、同量换仓或撤权时失效', async t => {
+  const db = openAssetDb(':memory:'); t.after(() => db.close());
+  const generation = historyGeneration(() => db, 'binance', 'test');
+  await generation.verify(async () => {});
+  const account = (scope: string) => accountHistory(() => db, 'binance', 'test', scope, () => true, generation);
+  const history = account('um'), other = account('pm-um');
+  const pos = { ...held('10'), entryPrice: '0.1', sourceUpdatedAt: new Date(start).toISOString() };
+  const calls: number[] = [];
+  let clock = start + 30 * 86400000, proof = new CapCashEvidence(), bnb = 0;
+  const initial = clock;
+  const trade = { symbol: 'CAPUSDT', side: 'SELL', positionSide: 'SHORT', id: 1, time: start,
+    qty: '10', price: '0.1', realizedPnl: '0', commission: '0.001', commissionAsset: 'BNB' };
+  const query = () => readCapCash({ now: () => clock, get: async (path, p) => {
+    const from = Number(p.startTime), to = Number(p.endTime ?? clock);
+    calls.push(from);
+    if (path.endsWith('/userTrades')) return from === start ? [trade] : [];
+    return from <= initial + 10_000 && to >= initial + 10_000
+      ? [{ time: initial + 10_000, symbol: 'CAPUSDT', income: '2', asset: 'USDT', tranId: 2, incomeType: 'FUNDING_FEE' }] : [];
+  } }, 'um', [pos], clock, history, async () => { bnb++; return 700; }, { proof, other });
+  const cold = await query();
+  assert.equal(cold.netUsd, -.7);
+  assert.equal(bnb, 1);
+  proof = new CapCashEvidence();
+  clock += 5000;
+  const restore = (position = pos) => restoreCapCash(history, other, [position], clock, proof, 'um');
+  assert.deepEqual(restore(), cold);
+  assert.equal(restore({ ...pos, sourceUpdatedAt: new Date(start + 1).toISOString() }), null);
+  assert.equal(restore({ ...pos, entryPrice: '0.2' }), null);
+  assert.equal(restore({ ...pos, quantityUnit: 'BNB' }), null);
+  clock = initial + 60_000;
+  assert.equal(restore(), null);
+  calls.length = 0;
+  const fresh = await query();
+  assert.equal(fresh.netUsd, 1.3);
+  assert.equal(fresh.trades, 1);
+  assert.equal(fresh.fundingEvents, 1);
+  assert.equal(bnb, 1, '旧手续费已在已核分段内，不再查价或重算');
+  assert.deepEqual(calls, [initial - 600_000, initial - 600_000]);
+  history.save({ instrument: 'CAPUSDT', source: '/fapi/v1/userTrades' }, start, start, [{ ...trade, commission: '0.1' }], r => Number(r.time), clock);
+  assert.equal(restore(), null);
+  await assert.rejects(query(), /记录缺失/);
+  generation.deny();
+  assert.throws(() => restore());
+});
+
+test('增量跨过稳定边界不重复收费，新仓变动重算，尾部成交争议撤销持久汇总', async t => {
+  const db = openAssetDb(':memory:'); t.after(() => db.close());
+  const generation = historyGeneration(() => db, 'binance', 'fixture');
+  await generation.verify(async () => {});
+  const account = (scope: string) => accountHistory(() => db, 'binance', 'fixture', scope, () => true, generation);
+  const history = account('um'), other = account('pm-um');
+  const initial = start + 3_600_000;
+  const trades = [start, initial - 600_000, initial + 30_000].map((time, i) => ({
+    symbol: 'CAPUSDT', positionSide: 'SHORT', id: i + 1, time, qty: '10', price: '0.1', commissionAsset: 'USDT',
+    side: i === 2 ? 'BUY' : 'SELL', realizedPnl: i === 2 ? '5' : '0', commission: '1',
+  }));
+  const query = async (clock: number, quantity: string) => {
+    const proof = new CapCashEvidence();
+    const pos = [{ ...held(quantity), entryPrice: '0.1' }];
+    const cash = await readCapCash({ now: () => clock, get: async (path, p) => path.endsWith('/income') ? []
+      : trades.filter(e => e.time >= Number(p.startTime) && e.time <= Number(p.endTime ?? clock)) },
+    'um', pos, clock, history, noBnb, { proof, other });
+    assert.deepEqual(restoreCapCash(history, other, pos, clock, new CapCashEvidence(), 'um'), cash);
+    return cash;
+  };
+  assert.equal((await query(initial, '20')).netUsd, -2);
+  const advanced = await query(initial + 60_000, '10');
+  assert.equal(advanced.trades, 3);
+  assert.equal(advanced.netUsd, 2);
+  assert.deepEqual(await query(initial + 120_000, '10'), { ...advanced, at: initial + 120_000 });
+  invalidateHistory(db, 'binance', 'fixture', { scope: 'um', slot: 'um',
+    records: [{ symbol: 'CAPUSDT', time: new Date(initial + 30_000).toISOString() }] });
+  assert.throws(() => history.check());
+  const reloaded = (scope: string) => accountHistory(() => db, 'binance', 'fixture', scope, () => true);
+  assert.equal(restoreCapCash(reloaded('um'), reloaded('pm-um'), [{ ...held('10'), entryPrice: '0.1' }],
+    initial + 125_000, new CapCashEvidence(), 'um'), null);
 });

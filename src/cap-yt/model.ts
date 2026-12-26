@@ -97,6 +97,8 @@ export interface CapYtWalletInput {
   claimedYieldOverrideUsd?: number | null;
   interestPendingBlocks?: number | null;
   interestIssue?: InterestIssue | null;
+  lastClaimedYieldUsd?: number | null;
+  lastInterestAt?: number | null;
   interestSource?: 'pendle' | 'blocks' | null;
   interestFinalizedAt?: number | null;
   error: string | null;
@@ -119,6 +121,8 @@ export interface CapYtWalletView {
   claimedYieldOverrideUsd: number | null;
   interestPendingBlocks: number | null;
   interestIssue?: InterestIssue | null;
+  lastClaimedYieldUsd?: number | null;
+  lastInterestAt?: number | null;
   interestSource?: 'pendle' | 'blocks' | null;
   interestFinalizedAt: number | null;
   currentValueUsd: number | null;
@@ -776,6 +780,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       interestSource: override === null && sources.rpc.ok ? w.interestSource ?? null : null,
       interestPendingBlocks: override === null && sources.rpc.ok ? w.interestPendingBlocks ?? null : null,
       interestIssue: claimed === null ? (sources.rpc.ok ? w.interestIssue ?? null : '余额区块待核') : null,
+      lastClaimedYieldUsd: override === null && !w.unreadable ? roundNum(finiteNonNeg(w.lastClaimedYieldUsd), 6) : null,
+      lastInterestAt: override === null && !w.unreadable ? w.lastInterestAt ?? null : null,
       interestFinalizedAt: override === null && claimed !== null ? w.interestFinalizedAt ?? null : null,
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),

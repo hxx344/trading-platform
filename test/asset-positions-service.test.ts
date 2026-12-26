@@ -906,7 +906,7 @@ test('Cap YT 在空仓读取完整历史，普通持仓入口不触发或泄漏�
   await service.read(() => f.database, f.unseal, { wait: true });
   await service.idle();
   assert.equal(calls, 0);
-  clock += 6_000;
+  // 其他页面刚读取了同一账户，Cap 首次打开应立刻复用该样本发起历史核对。
   const snap = await read();
   await service.idle();
   assert.equal(snap.capCash().cash?.netUsd, 6);
@@ -923,6 +923,50 @@ test('Cap YT 在空仓读取完整历史，普通持仓入口不触发或泄漏�
   assert.equal(snap.capCash().cash, null);
   await f.save();
   assert.equal(renewed.capCash().cash, null);
+});
+
+test('Cap YT 重建服务先验权，同一仓位只恢复原核算时刻，满一分钟只补尾部', async t => {
+  const f = fixture(); await f.save();
+  const start = Date.parse('2026-11-26T09:00:00Z'), initial = start + 3_600_000;
+  let clock = initial, checks = 0, denied = false;
+  const starts: number[] = [];
+  const open = () => createPositionsService({ now: () => clock, cycle: null,
+    permission: async () => {
+      checks++;
+      if (denied) throw new PositionsPermissionError(POSITIONS_FAILED);
+    },
+    fetcher: async input => {
+      const url = new URL(String(input));
+      if (url.hostname === 'papi.binance.com') throw new Error('classic only');
+      if (url.pathname.endsWith('/positionRisk') || url.pathname.endsWith('/position')) return Response.json([]);
+      const from = Number(url.searchParams.get('startTime'));
+      starts.push(from);
+      if (url.pathname.endsWith('/income') || from > start) return Response.json([]);
+      return Response.json(['SELL', 'BUY'].map((side, i) => ({ symbol: 'CAPUSDT', positionSide: 'SHORT', side,
+        time: start + i, qty: '100', price: '0.09', id: i + 1, realizedPnl: i ? '5' : '0', commission: '1', commissionAsset: 'USDT' })));
+    },
+  });
+  let service = open();
+  t.after(() => { service.close(); f.database.close(); });
+  const read = async () => {
+    const snap = await service.readForCapYt(() => f.database, f.unseal);
+    await service.idle();
+    return snap.capCash().cash;
+  };
+  const cold = await read();
+  assert.equal(cold?.netUsd, 3);
+  assert.deepEqual(starts, [start, start]);
+  const before = checks;
+  service.close(); clock += 10_000; service = open();
+  assert.deepEqual(await read(), cold);
+  assert.ok(checks > before);
+  assert.equal(starts.length, 2);
+  clock = initial + 60_000;
+  assert.deepEqual(await read(), { ...cold, at: clock });
+  assert.deepEqual(starts.slice(2), [initial - 600_000, initial - 600_000]);
+  service.close(); clock += 10_000; denied = true; service = open();
+  assert.equal(await read(), null);
+  assert.equal(starts.length, 4);
 });
 
 test('Cap YT 同一服务改用独立数据库 getter，旧库未完成的回补不得写入新库', async t => {

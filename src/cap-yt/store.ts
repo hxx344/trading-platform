@@ -19,6 +19,7 @@ import {
   type CapYtAlertSeverity,
 } from './alerts.ts';
 import { CAP_YT_DB_FILE, sanitizeCapYtError } from './contracts.ts';
+import type { InterestStorage } from './interest-cache.ts';
 import { EXIT_BUCKET_MS } from './exit.ts';
 import type { CapYtExitSample, CapYtHistoryPoint, CapYtManualHedgeRecord } from './model.ts';
 
@@ -26,7 +27,7 @@ export const CAP_YT_SAMPLE_BUCKET_MS = EXIT_BUCKET_MS;
 export const CAP_YT_MAX_MANUAL_HEDGES = 30;
 const CAP_YT_SAMPLE_RETENTION_MS = 180 * 86_400_000;
 
-export interface CapYtStore extends CapYtAlertPersistence {
+export interface CapYtStore extends CapYtAlertPersistence, InterestStorage {
   status(): { degraded: boolean; error: string | null };
   listCostBasis(): ReadonlyMap<string, { costUsd: number | null; claimedYieldOverrideUsd: number | null }> | null;
   saveCostBasis(walletId: string, costUsd: number | null | undefined, now: number, claimedYieldOverrideUsd?: number | null): void;
@@ -76,6 +77,11 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         note TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS cap_yt_interest (
+        wallet_key TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        touched INTEGER NOT NULL
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS cap_yt_expansion (
         start_at INTEGER PRIMARY KEY,
         observed_at INTEGER NOT NULL
@@ -285,6 +291,23 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         lastError = sanitizeCapYtError(error, '查询退出评估采样失败');
         return [];
       }
+    },
+    readInterest(key) {
+      if (!db || degraded || closed) return null;
+      try {
+        const row = db.prepare('SELECT data FROM cap_yt_interest WHERE wallet_key = ?').get(key);
+        return typeof row?.data === 'string' ? row.data : null;
+      } catch { lastError = '读取底息记录失败，重新核验'; return null; }
+    },
+    writeInterest(key, data) {
+      if (!db || degraded || closed || !/^[a-f0-9]{64}$/.test(key)) return;
+      try {
+        if (data === null) db.prepare('DELETE FROM cap_yt_interest WHERE wallet_key = ?').run(key);
+        else {
+          db.prepare('INSERT OR REPLACE INTO cap_yt_interest (wallet_key, data, touched) VALUES (?, ?, ?)').run(key, data, Date.now());
+          db.prepare('DELETE FROM cap_yt_interest WHERE wallet_key IN (SELECT wallet_key FROM cap_yt_interest ORDER BY touched DESC LIMIT -1 OFFSET 512)').run();
+        }
+      } catch { lastError = '底息进度暂未保存，沿用内存记录'; }
     },
     expansionAt(startAt, observedAt) {
       if (!db || degraded || closed) return undefined;

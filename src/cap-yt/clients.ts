@@ -176,6 +176,7 @@ export interface CapYtClients {
 }
 
 export interface CapYtClientsOptions {
+  interestCache?: import('./interest-cache.ts').InterestCache;
   fetchImpl?: EthFetchImpl;
   rpcUrls?: readonly string[];
   now?: () => number;
@@ -406,7 +407,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
   const rpcCooldownUntil = new Map<string, number>();
   const logCooldownUntil = new Map<string, number>();
   const oiCooldownUntil = new Map<string, number>();
-  const scanInterest = createInterestScanner();
+  const scanInterest = createInterestScanner(options.interestCache);
   // 仅调整底息的初始读取顺序。公开节点里优先使用可查历史状态的节点，保留自定义节点优先。
   const interestUrls = resolvedRpc.urls;
   let interestProvider = options.rpcUrls?.length || resolvedRpc.customUrl ? 0 : Math.max(0, interestUrls.indexOf(INTEREST_HISTORY_RPC));

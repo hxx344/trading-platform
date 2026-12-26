@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { InterestCache } from './interest-cache.ts';
 import { verifiedHistory, type HistoryReader } from './interest-history.ts';
 import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS } from './contracts.ts';
 
@@ -25,6 +26,7 @@ export interface InterestScan {
   through: number;
   head: number;
   finalizedBlock: number;
+  finalizedHash?: string;
   finalizedAt: number;
   /** Only a complete scan can report zero. Never serialize this address-keyed map. */
   amounts: ReadonlyMap<string, number> | null;
@@ -126,7 +128,7 @@ async function valueLogs(rpc: Rpc, logs: unknown[], end: Block, owners: Readonly
 }
 
 /** 单飞采集器私有的内存游标。只有整段日志和历史汇率都核清才提交该段。 */
-export function createInterestScanner() {
+function createGroupScanner(cache?: InterestCache) {
   let group = '';
   let cursor: Block | null = null;
   let indexed = false;
@@ -146,6 +148,16 @@ export function createInterestScanner() {
       group = key;
       totals.clear();
       cursor = null;
+      indexed = false;
+      if (cache) {
+        for (const [i, address] of ordered.entries()) {
+          const saved = cache.load(address)?.progress;
+          if (!saved) continue;
+          cursor = { number: saved.number, hash: saved.hash, at: saved.at };
+          totals.set(String(i), BigInt(saved.amount));
+          indexed ||= saved.indexed;
+        }
+      }
       span = 10_000;
       successes = 0;
     }
@@ -161,11 +173,21 @@ export function createInterestScanner() {
     const canonical = head === balanceHeight ? balance : await interestBlock(rpc, head);
     if (canonical.hash !== headHash || canonical.at !== headAt) throw new Error('底息最终确认块不一致');
     // 同高复用已核对的最终确认块，避免再次读取时切到另一分叉。
-    if (cursor && (cursor.number === head ? tip : await interestBlock(rpc, cursor.number)).hash !== cursor.hash) {
-      // A reorg invalidates all later results, including previously empty ranges.
-      totals.clear();
-      cursor = null;
+    if (cursor) {
+      const prior = cursor.number === head ? tip : await interestBlock(rpc, cursor.number);
+      if (prior.hash !== cursor.hash || prior.at !== cursor.at) {
+        // A reorg invalidates all later results, including previously empty ranges.
+        for (const address of ordered) cache?.clear(address);
+        totals.clear();
+        cursor = null;
+      }
     }
+    const persist = (end: Block) => {
+      if (!cache || end.at < CAP_YT_CAMPAIGN.startMs) return;
+      for (const [i, address] of ordered.entries()) {
+        cache.advance(address, { ...end, indexed, amount: String(totals.get(String(i)) ?? 0n) }, end.number === head && end.hash === headHash);
+      }
+    };
     if (!cursor) {
       // 主网每个 12 秒时隙最多 1 块。验证下界确实早于活动，遗漏时隙不会截去起点。
       const before = head - Math.ceil((headAt - CAP_YT_CAMPAIGN.startMs) / 12_000) - 1;
@@ -177,7 +199,8 @@ export function createInterestScanner() {
     const owners = new Map(ordered.map((a, i) => ['0x' + a.slice(2).padStart(64, '0'), String(i)]));
     const initialHeight = cursor.number;
     // Replace only the still-unread prefix. A failed lookup never advances the scanner or adds a partial credit.
-    const reader = !indexed && head - cursor.number > 96 ? history?.(group) : null;
+    // A long pause can leave a large gap even after the initial indexed import.
+    const reader = head - cursor.number > (indexed ? 2400 : 96) ? history?.(group) : null;
     if (reader) {
       try {
         const { end, logs } = await verifiedHistory(reader, owners, REDEEM_INTEREST_TOPIC, cursor, tip,
@@ -192,6 +215,7 @@ export function createInterestScanner() {
         for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
         cursor = end;
         indexed = true;
+        persist(end);
       } catch {
         signal.throwIfAborted();
       }
@@ -218,6 +242,7 @@ export function createInterestScanner() {
         signal.throwIfAborted();
         for (const [addr, amount] of delta) totals.set(addr, (totals.get(addr) ?? 0n) + amount);
         cursor = end;
+        persist(end);
         if (to - from + 1 === span && ++successes >= 3) {
           span = Math.min(10_000, span * 2);
           successes = 0;
@@ -227,12 +252,46 @@ export function createInterestScanner() {
       // 已提交部分区间后用尽本轮预算，仍可报告已核实进度。中断的区间留给下轮重读。
       if (!signal.aborted || cursor.number <= initialHeight) throw error;
     }
+    if (cursor.number === head) persist(cursor);
     return {
       source: indexed ? 'pendle' : 'blocks',
-      through: cursor.number, head: balanceHeight, finalizedBlock: head, finalizedAt: headAt,
+      through: cursor.number, head: balanceHeight, finalizedBlock: head, finalizedHash: headHash, finalizedAt: headAt,
       amounts: cursor.number === head && cursor.hash === headHash
         ? new Map(ordered.map((a, i) => [a, Number(totals.get(String(i)) ?? 0n) / 1e18]))
         : null,
     };
+  };
+}
+
+// Existing wallets resume from their own evidence. Importing a wallet must not force a new history
+// lookup for all other wallets. Cohorts naturally converge to the same finalized block.
+export function createInterestScanner(cache?: InterestCache) {
+  const scan = createGroupScanner(cache);
+  if (!cache) return scan;
+  return async (...args: Parameters<typeof scan>): Promise<InterestScan> => {
+    const [rpc, addresses, height, at, hash, signal, maxBlocks, history] = args;
+    if (!addresses.length || new Set(addresses).size !== addresses.length || addresses.some(a => !/^0x[a-f0-9]{40}$/.test(a))) {
+      throw new Error('底息钱包无效');
+    }
+    const groups = new Map<string, string[]>();
+    for (const address of addresses) {
+      const point = cache.load(address)?.progress;
+      const key = point ? [point.number, point.hash, point.at, point.indexed].join('/') : '';
+      const group = groups.get(key) ?? [];
+      group.push(address);
+      groups.set(key, group);
+    }
+    const amounts = new Map<string, number>();
+    let result: InterestScan | undefined;
+    for (const group of groups.values()) {
+      signal.throwIfAborted();
+      const part = await scan(rpc, group, height, at, hash, signal, maxBlocks, history);
+      if (result && (result.finalizedBlock !== part.finalizedBlock || result.finalizedAt !== part.finalizedAt || result.finalizedHash !== part.finalizedHash)) {
+        throw new Error('底息最终确认块已变化');
+      }
+      if (!result || part.through < result.through) result = part;
+      if (part.amounts) for (const [address, amount] of part.amounts) amounts.set(address, amount);
+    }
+    return { ...result!, amounts: amounts.size === addresses.length ? amounts : null };
   };
 }

@@ -5,6 +5,7 @@ import { CYCLE_LOOKBACK_MS } from './positions-cycle.ts';
 import { POSITIONS_FAILED, POSITIONS_INVALID, PositionsPermissionError } from './positions-values.ts';
 
 const DAY = 86_400_000;
+export const CAP_CASH_SOURCE = 'cap-yt:cash:v1';
 export const HISTORY_OVERLAP = 10 * 60_000;
 export type HistoryRow = Record<string, unknown>;
 type Range = { start: number; end: number };
@@ -117,6 +118,11 @@ export function invalidateHistory(database: Database | null, account: string, re
         return;
       }
       database.prepare('DELETE FROM fill_cache WHERE account=? AND revision=? AND scope=?').bind(account, revision, dispute.slot).run();
+      // A derived Cap result is keyed at campaign start, even for a disputed fill in the open tail.
+      if (account === 'binance' && dispute.records.some(r => r.symbol === 'CAPUSDT')) {
+        database.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND instrument=? AND source=?')
+          .bind(account, revision, 'CAPUSDT', CAP_CASH_SOURCE).run();
+      }
       for (const record of dispute.records) {
         const at = Date.parse(record.time);
         database.prepare('DELETE FROM asset_history_windows WHERE account=? AND revision=? AND scope=? AND instrument=? AND start<=? AND end>=?')

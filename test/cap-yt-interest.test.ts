@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
+import { withTempDir } from './helpers/temp-dir.ts';
+import { createCapYtStore } from '../src/cap-yt/store.ts';
+import { createInterestCache } from '../src/cap-yt/interest-cache.ts';
 import { createCapYtClients } from '../src/cap-yt/clients.ts';
 import { CAP_YT_CAMPAIGN as campaign, CAP_YT_CONTRACTS } from '../src/cap-yt/contracts.ts';
 import { createInterestScanner, InterestUnavailable, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
@@ -378,7 +383,7 @@ test('10 万 CAP 的实际开仓价格保留交易所精度，配对金额最后
   assert.equal(buildCapYtSnapshot({ ...base, autoHedges: hedges, manualHedges: [] }).settlement?.matchedValueUsd, 9783.55);
 });
 
-function indexedHistory(mode = 'ok', advance?: () => void) {
+function indexedHistory(mode = 'ok', advance?: () => void, interestCache?: ReturnType<typeof createInterestCache>) {
   const { rpc, state } = mockChain();
   state.finalized = 1500;
   const history: string[] = [], ranges: number[][] = [];
@@ -393,6 +398,7 @@ function indexedHistory(mode = 'ok', advance?: () => void) {
   const empty = '0x' + '3'.repeat(40);
   let receipts = 0;
   const clients = createCapYtClients({
+    interestCache,
     rpcUrls: ['https://fixture.invalid'],
     fetchImpl: async (endpoint, init) => {
       const url = new URL(endpoint);
@@ -423,6 +429,10 @@ function indexedHistory(mode = 'ok', advance?: () => void) {
         assert.equal(action, 'getLogs');
         assert.equal(url.searchParams.get('fromBlock'), '1000');
         assert.equal(url.searchParams.get('toBlock'), '1400');
+        if (mode === 'paged') {
+          const first = Array.from({ length: 1000 }, (_, i) => event(1000, 10 + i, '0x' + '4'.repeat(40), 1n));
+          return Response.json({ status: '1', message: 'OK', result: url.searchParams.get('page') === '1' ? first : old });
+        }
         const rows = mode === 'truncated' ? old.slice(1) : mode === 'overflow' ? Array(1000).fill(old[0]) : old;
         return Response.json({ status: '1', message: 'OK', result: rows });
       }
@@ -534,4 +544,69 @@ test('慢索引耗尽首轮剩余时间后，同组下一轮保留完整预算�
   await assert.rejects(read(b), InterestUnavailable);
   await assert.rejects(read(a), InterestUnavailable);
   assert.equal(reads, 3);
+});
+
+test('市场满页继续核对，重启只读末段，换序或移除钱包不重拉交易且不保存原地址', async () => {
+  await withTempDir('cap-yt-verified-', async dir => {
+    const store = createCapYtStore({ dir });
+    try {
+      const reader = indexedHistory('paged', undefined, createInterestCache(store));
+      const first = await reader.read();
+      assert.equal(first.source, 'pendle');
+      assert.equal(first.amounts?.get(a), 14.6);
+      assert.equal(reader.receipts(), 1);
+      assert.deepEqual(reader.ranges, [[1401, 1500]]);
+    } finally { store.close(); }
+    const db = new DatabaseSync(join(dir, 'cap-yt.sqlite'));
+    try {
+      const rows = db.prepare('SELECT wallet_key, data FROM cap_yt_interest').all();
+      assert.equal(rows.length, 3);
+      for (const address of [a, b]) assert.equal(JSON.stringify(rows).includes(address), false);
+    } finally { db.close(); }
+    const restored = createCapYtStore({ dir });
+    try {
+      const cache = createInterestCache(restored);
+      const reader = indexedHistory('offline', undefined, cache);
+      assert.equal((await reader.read([b, a])).amounts?.get(a), 14.6);
+      assert.deepEqual(reader.ranges, []);
+      reader.state.finalized = 1501;
+      assert.equal((await reader.read([a])).amounts?.get(a), 15.8);
+      assert.deepEqual(reader.ranges, [[1501, 1501]]);
+      assert.equal((await reader.read([b, a])).amounts?.get(b), 2.2);
+      assert.deepEqual(reader.ranges, [[1501, 1501], [1501, 1501]]);
+      assert.equal(reader.receipts(), 0);
+      assert.equal(reader.history.length, 0);
+      assert.equal(cache.load(a)?.complete?.amount, String(158n * sy / 10n));
+    } finally { restored.close(); }
+  });
+});
+
+test('底息中断仅记已核进度，未追平保留上次完整金额，分叉作废并拒绝损坏记录', async () => {
+  const store = createCapYtStore();
+  try {
+    const { state, rpc } = mockChain();
+    const read = (n: number, max = 10_000) => createInterestScanner(createInterestCache(store))(
+      rpc, [a], n, blockAt(n), word(n + state.fork), new AbortController().signal, max);
+    assert.equal((await read(1000)).amounts?.get(a), 11);
+    const partial = await read(1100, 1);
+    assert.equal(partial.amounts, null);
+    const last = () => createInterestCache(store).load(a);
+    assert.equal(last()?.progress.number, partial.through);
+    assert.equal(last()?.complete?.number, 1000);
+    assert.equal(last()?.complete?.amount, String(11n * sy));
+    state.invalid = true;
+    await assert.rejects(read(1100), /不完整/);
+    assert.equal(last()?.progress.number, partial.through);
+    state.invalid = false;
+    assert.equal((await read(1100)).amounts?.get(a), 14.6);
+    assert.deepEqual(state.ranges.at(-1), [partial.through + 1, 1100]);
+    state.fork = 1;
+    state.ratesMissing = true;
+    await assert.rejects(read(1101), /历史汇率/);
+    assert.equal(last(), null);
+    state.ratesMissing = false;
+    assert.equal((await read(1101)).amounts?.get(a), 9.1);
+    const corrupt = createInterestCache({ readInterest: () => '{', writeInterest() {} });
+    assert.equal(corrupt.load(a), null);
+  } finally { store.close(); }
 });

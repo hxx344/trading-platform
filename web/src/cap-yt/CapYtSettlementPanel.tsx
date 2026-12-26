@@ -12,6 +12,10 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
   const overrides = wallets.filter(w => w.claimedYieldOverrideUsd != null).length;
   const pending = Math.max(0, ...wallets.map(w => w.interestPendingBlocks ?? 0));
   const finalizedAt = wallets.find(w => w.interestFinalizedAt != null)?.interestFinalizedAt;
+  const waiting = wallets.filter(w => w.claimedYieldUsd == null);
+  const hasPrevious = waiting.length > 0 && waiting.every(w => w.lastClaimedYieldUsd != null && w.lastInterestAt != null);
+  const previous = hasPrevious ? wallets.reduce((sum, w) => sum + (w.claimedYieldUsd ?? w.lastClaimedYieldUsd ?? 0), 0) : null;
+  const previousAt = hasPrevious ? Math.min(...waiting.map(w => w.lastInterestAt!)) : null;
   const verified = wallets.some(w => w.interestSource === 'pendle');
   const hasMatch = (data.saleBasis?.matchedValue ?? s?.matchedCap ?? 0) > 0;
   const notes: string[] = [];
@@ -34,6 +38,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
   }
   const hold = s?.hold;
   const surplus = hold?.recoverySurplusUsd ?? null;
+  if (hasPrevious) notes.push(`底息待更新，沿用上次核实金额展示（${fmtDateTime(previousAt)}），暂不计入本次盈亏`);
   if (s && !hold) notes.push('等待有效的奖励池和全网份额');
   if (hold && hold.futureYieldUsd === null) notes.push('等待 Pendle 底层 APY 更新后估算后续底息与到期成本');
   if (hold?.excessShortCap) notes.push(`到期预计仍有 ${fmtCapQty(hold.excessShortCap, 4)} CAP 超额空单`);
@@ -50,6 +55,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
         table?.querySelector<HTMLInputElement>('input:not(:disabled)')?.focus();
       }}>填写投入与底息</button>
     </div>
+    {!s && hasPrevious && <p className="capyt-note capyt-warn-text">底息上次核实 {fmtUsd(previous)} · {fmtDateTime(previousAt)} · 待更新</p>}
     {!s ? <p className="capyt-note">{storage.degraded ? '等待本地记录恢复' : '等待钱包、链上余额和官方奖励快照核对完成'}</p> : <>
       <dl className="capyt-kv-grid capyt-settlement capyt-now num" aria-label="现在卖出 YT 测算">
         <div><dt>CAP 净成本价</dt><dd>{fmtUsd(estimate?.cost ?? null, 6)}</dd></div>
@@ -78,7 +84,7 @@ export function CapYtSettlementPanel({ data, ready, now, salePct, delayNote }: {
         <div><dt>预计配对部分净盈亏</dt><dd>{fmtSignedUsd(hold?.matchedPnlUsd ?? null)}</dd></div>
         <div><dt>{surplus === null ? '全额回本差额' : surplus < 0 ? '仅靠配对还差' : '仅靠配对结余'}</dt><dd>{fmtUsd(surplus === null ? null : Math.abs(surplus))}</dd></div>
         <div><dt>未配对 CAP 预计剩余成本价</dt><dd>{fmtUsd(hold?.remainingCostPerCapUsd ?? null, 6)}</dd></div>
-        <div><dt>累计已领 YT 底息{overrides ? ` · ${overrides} 户补录` : verified ? ' · Pendle 回执' : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd)}</dd></div>
+        <div><dt>累计已领 YT 底息{hasPrevious ? ' · 待更新' : overrides ? ` · ${overrides} 户补录` : verified ? ' · Pendle 回执' : ' · 链上'}</dt><dd>{fmtUsd(s.claimedYieldUsd ?? previous)}</dd></div>
         <div><dt>预计后续 YT 底息</dt><dd>{fmtUsd(hold?.futureYieldUsd ?? null)}</dd></div>
         <div><dt>预计到期净投入</dt><dd>{fmtUsd(hold?.netCostUsd ?? null)}</dd></div>
         <div><dt>预计配对 CAP / 配对金额</dt><dd>{fmtCapQty(hold?.matchedCap ?? null, 2)} / {fmtUsd(hold?.matchedValueUsd ?? null)}</dd></div>

@@ -49,28 +49,52 @@ export async function verifiedHistory(reader: HistoryReader, owners: ReadonlyMap
   if (owners.size > 12) return invalid();
   const users = [...owners.keys()];
   const histories = new Map<string, Map<string, number>>();
-  for (let i = 0; i < users.length; i += 3) {
-    reader.signal.throwIfAborted();
-    await Promise.all(users.slice(i, i + 3).map(async user => {
-      histories.set(user, await walletHistory(reader, '0x' + user.slice(-40)));
-    }));
-  }
-
   const api = CAP_YT_URLS.ethereumEvents + '?';
-  const indexed = await reader.get(api + 'module=proxy&action=eth_blockNumber');
+  const [index, wallets] = await Promise.allSettled([
+    reader.get(api + 'module=proxy&action=eth_blockNumber'),
+    (async () => {
+      for (let i = 0; i < users.length; i += 3) {
+        reader.signal.throwIfAborted();
+        await Promise.all(users.slice(i, i + 3).map(async user => {
+          histories.set(user, await walletHistory(reader, '0x' + user.slice(-40)));
+        }));
+      }
+    })(),
+  ]);
+  if (wallets.status === 'rejected' || index.status === 'rejected') return invalid();
+  const indexed = index.value;
   if (!record(indexed)) return invalid();
   const last = Math.min(uint(indexed.result), tip.number) - 96;
   if (last <= start.number) return invalid();
+  // A full first page is not evidence of a complete range. Page only the public market
+  // events, never send a wallet to the independent index. Repeated/truncated pages fail closed.
+  async function marketEvents() {
+    const all: Row[] = [];
+    const seen = new Set<string>();
+    for (let page = 1; page <= 8; page++) {
+      reader.signal.throwIfAborted();
+      const events = await reader.get(api + 'module=logs&action=getLogs&fromBlock=' + (start.number + 1) + '&toBlock=' + last
+        + '&address=' + contracts.yt + '&topic0=' + topic + '&page=' + page + '&offset=1000');
+      if (!record(events) || events.status !== '1' || events.message !== 'OK' || !Array.isArray(events.result)
+        || !events.result.length || events.result.length > 1000) return invalid();
+      for (const row of events.result) {
+        if (!record(row)) return invalid();
+        const key = uint(row.blockNumber) + '/' + uint(row.logIndex);
+        if (seen.has(key)) return invalid();
+        seen.add(key);
+        all.push(row);
+      }
+      if (events.result.length < 1000) return all;
+    }
+    return invalid();
+  }
   const [end, marker, events] = await Promise.all([
     block(last),
     reader.get(api + 'module=proxy&action=eth_getBlockByNumber&tag=0x' + last.toString(16) + '&boolean=false'),
-    reader.get(api + 'module=logs&action=getLogs&fromBlock=' + (start.number + 1) + '&toBlock=' + last
-      + '&address=' + contracts.yt + '&topic0=' + topic + '&page=1&offset=1000'),
+    marketEvents(),
   ]);
   if (end.at <= start.at || end.at >= tip.at || !record(marker) || !record(marker.result)
-    || uint(marker.result.number) !== last || marker.result.hash !== end.hash || uint(marker.result.timestamp) * 1000 !== end.at
-    || !record(events) || events.status !== '1' || events.message !== 'OK' || !Array.isArray(events.result)
-    || !events.result.length || events.result.length >= 1000) return invalid();
+    || uint(marker.result.number) !== last || marker.result.hash !== end.hash || uint(marker.result.timestamp) * 1000 !== end.at) return invalid();
 
   const expected = new Set<string>();
   const transactions = new Map<string, number>();
@@ -84,7 +108,7 @@ export async function verifiedHistory(reader: HistoryReader, owners: ReadonlyMap
   }
   if (transactions.size > 24) return invalid();
   const indexedEvents = new Set<string>();
-  for (const row of events.result) {
+  for (const row of events) {
     if (!record(row) || row.address !== contracts.yt || !Array.isArray(row.topics) || row.topics[0] !== topic
       || row.removed === true || uint(row.blockNumber) <= start.number || uint(row.blockNumber) > last) return invalid();
     const key = eventKey(row);

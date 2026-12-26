@@ -13,6 +13,7 @@ import type { FeishuCard } from '../service/feishu-card.ts';
 import { createCapYtAlertEngine, type CapYtAlertsView } from './alerts.ts';
 import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
 import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
+import { createInterestCache } from './interest-cache.ts';
 import { InterestUnavailable, type InterestIssue } from './interest.ts';
 import {
   buildUpbitMarketView,
@@ -177,7 +178,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
   }
   let savedExpansionAt = syncExpansion(now());
   let expandedAt = savedExpansionAt ?? null;
-  const clients = options.clients ?? createCapYtClients({ now });
+  const interestCache = createInterestCache(store);
+  const clients = options.clients ?? createCapYtClients({ now, interestCache });
   const assetEnabled = Boolean(options.readEvmWallets);
 
   const stopController = new AbortController();
@@ -853,8 +855,11 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           && interest.through === interest.finalizedBlock && interest.finalizedBlock <= currentBlock
           && blockAt != null && interest.finalizedAt <= blockAt
           ? interest.amounts?.get(address) ?? null : null;
+        const last = address && interestAddresses.includes(address) ? interestCache.load(address)?.complete : null;
         return {
           ...wallet, autoClaimedYieldUsd,
+          lastClaimedYieldUsd: last && last.at <= finishedAt ? Number(BigInt(last.amount)) / 1e18 : autoClaimedYieldUsd,
+          lastInterestAt: last && last.at <= finishedAt ? last.at : autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
           interestIssue,
           interestSource: address && interestAddresses.includes(address) ? interest?.source ?? null : null,
           interestFinalizedAt: autoClaimedYieldUsd !== null ? interest?.finalizedAt ?? null : null,
@@ -963,6 +968,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     if (collected.capCash && cachedSnapshot.settlement) {
       const latest = cashRead();
       if (latest?.cash !== cachedSnapshot.settlement.cash && (latest?.cash || cachedSnapshot.settlement.cash)) return commitSnapshot(at);
+      if (latest?.issue && latest.issue !== cachedSnapshot.settlement.cashIssue) return commitSnapshot(at);
     }
     if (
       cachedSnapshotValidUntil !== null

@@ -4,4 +4,5 @@ export type CapCash = {
   trades: number; fundingEvents: number; bnbEstimated: boolean;
 };
 export type CapCashRead = { cash: CapCash; issue: null } | { cash: null; issue: string };
-export const pendingCash = (issue = '正在核对 Binance CAPUSDT 历史流水'): CapCashRead => ({ cash: null, issue });
+export const CAP_CASH_LOADING = '正在核对 Binance CAPUSDT 历史流水';
+export const pendingCash = (issue = CAP_CASH_LOADING): CapCashRead => ({ cash: null, issue });

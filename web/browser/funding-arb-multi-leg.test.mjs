@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { createFundingArbFeed } from '../../src/funding-arb/feed.ts';
-import { fundingArbHttp } from '../../src/funding-arb/http.ts';
+import { fundingArbHttp, fundingArbViews } from '../../src/funding-arb/http.ts';
 import {
   EMPTY_MULTI_LEG_HISTORY_META,
   MULTI_LEG_SCORE_WEIGHTS,
@@ -583,8 +583,15 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await legGroup.getByRole('button', { name: '全部' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length >= 4);
 
-    // 锚定标的输入 KORU + 参数表单提交
-    await region.getByLabel('锚定标的代码').fill('KORU');
+    // 锚定标的类别冲突 -> 切换类别至「股票ETF」立即重验清除报错并生效；再提交参数表单
+    const catGroup = region.getByRole('group', { name: '多腿资产类别' });
+    await catGroup.getByRole('button', { name: '加密' }).click();
+    await region.getByLabel('锚定标的代码').fill('equity:KORU');
+    const alertBox = region.getByRole('alert');
+    await alertBox.waitFor();
+    assert.match(await alertBox.innerText(), /冲突/);
+    await catGroup.getByRole('button', { name: '股票ETF' }).click();
+    assert.equal(await alertBox.count(), 0, '切换到兼容类别后须立即重验并清除锚定冲突报错');
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length === 1);
     assert.match(await table.innerText(), /含锚定[\s\S]*KORU \+ AAPL[\s\S]*Variational[\s\S]*rh-Lighter/);
 
@@ -632,5 +639,136 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await region.locator('.funding-arb-ml-table tbody tr').first().getByRole('button', { name: '保证金与拆解' }).click();
     await region.getByText(/暂不支持直跳/).waitFor();
     await assertCleanMultiLegLayout(page, '移动端 390 展开 8 腿磨损缺项详情');
+  });
+
+  test('真实后端全链路联调（fundingArbHttp(fundingArbViews(feed)) -> solveMultiLegFundingArb）：4/6/8 腿、多所环路、锚定 SOL 与双视口零溢出', async t => {
+    const STEP = FUNDING_ARB_STEP_MS;
+    const BUCKETS = 64;
+    const BASE = fundingArbBucketFloor(Date.UTC(2026, 11, 26, 18, 0, 0));
+    let clock = BASE - (BUCKETS - 1) * STEP + 2_000;
+
+    const assets = [
+      { base: 'BTC', symbol: 'BTCUSDT', p0: 95_000, vol: 0.0045 },
+      { base: 'ETH', symbol: 'ETHUSDT', p0: 3_400, vol: 0.0052 },
+      { base: 'SOL', symbol: 'SOLUSDT', p0: 190, vol: 0.0060 },
+      { base: 'ARB', symbol: 'ARBUSDT', p0: 1.10, vol: 0.0065 },
+    ];
+    const venues = ['binance', 'bybit', 'hyperliquid', 'lighter'];
+    const annMatrix = {
+      binance: { BTC: -0.08, ETH: 0.42, SOL: -0.06, ARB: 0.38 },
+      bybit: { BTC: 0.40, ETH: -0.07, SOL: 0.35, ARB: -0.05 },
+      hyperliquid: { BTC: 0.36, ETH: 0.34, SOL: -0.09, ARB: -0.08 },
+      lighter: { BTC: -0.05, ETH: -0.06, SOL: 0.44, ARB: 0.41 },
+    };
+
+    const currentMids = { BTC: 95_000, ETH: 3_400, SOL: 190, ARB: 1.10 };
+    let lcg = 20261226 >>> 0;
+    const rand = () => {
+      lcg = (Math.imul(1664525, lcg) + 1013904223) >>> 0;
+      return lcg / 0x100000000;
+    };
+
+    let currentQuotes = [];
+    const buildQuotesAt = ts => {
+      const out = [];
+      for (const a of assets) {
+        const mid = currentMids[a.base];
+        const halfSpread = mid * 0.0001;
+        for (const v of venues) {
+          const ann = annMatrix[v][a.base];
+          out.push({
+            exchange: v,
+            symbol: a.symbol,
+            base: a.base,
+            quoteCurrency: 'USDT',
+            assetClass: 'crypto',
+            comparable: true,
+            delisting: false,
+            historyIdentity: `${v}-${a.base}-v1`,
+            listedAt: Date.UTC(2025, 0, 1),
+            fundingRate: ann / 1095,
+            fundingIntervalHours: 8,
+            nextFundingAt: ts + 4 * 3_600_000,
+            fundingAt: ts - 1_000,
+            bid: mid - halfSpread,
+            ask: mid + halfSpread,
+            mark: mid,
+            bidAskAt: ts - 500,
+            markAt: ts - 500,
+            receivedAt: ts - 500,
+          });
+        }
+      }
+      return out;
+    };
+
+    const site = await serve(t, async h => {
+      const feed = createFundingArbFeed({
+        dir: h.dir,
+        now: () => clock,
+        asyncHydrate: false,
+        enableExternalFallback: false,
+        perpetual: () => ({ running: () => true, venueOnline: () => true, liveQuotes: () => currentQuotes }),
+        log: () => {},
+      });
+      t.after(() => feed.close());
+
+      for (let b = 0; b < BUCKETS; b++) {
+        const bucketTs = BASE - (BUCKETS - 1 - b) * STEP + 2_000;
+        clock = bucketTs;
+        const marketShock = (rand() - 0.5) * 2.4;
+        for (const a of assets) {
+          const idio = (rand() - 0.5) * 0.35;
+          const ret = a.vol * (0.92 * marketShock + 0.08 * idio);
+          currentMids[a.base] = Math.max(0.05, currentMids[a.base] * Math.exp(ret));
+        }
+        currentQuotes = buildQuotesAt(bucketTs);
+        await feed.sampleOnce();
+      }
+
+      // 直连真实 fundingArbHttp(fundingArbViews(feed))，零 mock 覆盖
+      return {
+        moduleHttp: registerModuleHttp([fundingArbHttp(fundingArbViews(feed))]),
+        shell: () => ({ modules: { fundingArb: true, nativeSpread: true }, monitor: {} }),
+      };
+    });
+
+    const page = await openPage(t, browser, site, viewport);
+    await page.clock.setFixedTime(new Date(clock));
+    await page.goto(`${site.origin}/#/funding-arb`);
+    await page.getByRole('navigation', { name: '资金费套利工作区' }).getByRole('button', { name: '多腿求解' }).click();
+
+    const region = page.getByRole('region', { name: '原生跨所 4/6/8 腿资金费率套利求解器' });
+    await region.waitFor();
+    await region.getByRole('group', { name: '多腿统计窗口' }).getByRole('button', { name: '24h' }).click();
+
+    const table = region.getByRole('table', { name: '多腿资金费套利组合排行榜' });
+    await table.locator('tbody tr').first().waitFor();
+
+    const kpiText = await region.getByLabel('多腿求解 KPI 摘要').innerText();
+    assert.match(kpiText, /4腿 [1-9]\d* · 6腿 [1-9]\d* · 8腿 [1-9]\d*/);
+
+    // 切换至「多所环路」验证真实求解器产出的 3~4 所环路/平衡图方案在前端渲染与展开
+    await region.getByRole('group', { name: '多腿拓扑结构' }).getByRole('button', { name: '多所环路' }).click();
+    await page.waitForFunction(() => {
+      const rows = [...document.querySelectorAll('.funding-arb-ml-table tbody tr')];
+      return rows.length > 0 && rows.every(r => !r.textContent.includes('双所对冲') && (r.textContent.includes('环路') || r.textContent.includes('3所平衡')));
+    });
+
+    // 锚定 SOL 展开首行核验真实单所保证金减震与逐对拆解
+    await region.getByLabel('锚定标的代码').fill('SOL');
+    await region.locator('.funding-arb-ml-table tbody tr', { hasText: '含锚定' }).first().waitFor();
+    const solRow = region.locator('.funding-arb-ml-table tbody tr').first();
+    await solRow.getByRole('button', { name: '保证金与拆解' }).click();
+
+    const venueTable = region.getByRole('table', { name: '单所保证金压力与配资建议表' });
+    await venueTable.waitFor();
+    assert.match(await venueTable.innerText(), /减震 \d+\.\d+%/);
+    const pairTable = region.getByRole('table', { name: '逐标的跨所对拆解表' });
+    assert.match(await pairTable.innerText(), /SOL[\s\S]*锚定标的/);
+    await assertCleanMultiLegLayout(page, '真实后端联调 1280×800');
+
+    await page.setViewportSize(mobile);
+    await assertCleanMultiLegLayout(page, '真实后端联调 390×844');
   });
 });

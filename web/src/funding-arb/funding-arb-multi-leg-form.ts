@@ -201,6 +201,22 @@ export function validateMultiLegAnchorInput(
   return { ok: true, anchorSymbol: parsed.normalized };
 }
 
+/**
+ * 切换类别筛选（全部 / 加密 / 股票ETF）时同步重验当前锚定标的输入：
+ * - 若新类别不再冲突（如从 crypto 切到 equity/all 时输入框内为 equity:KORU），立即清除错误并激活该锚定标的；
+ * - 若新类别产生冲突（如输入框为 crypto:BTC 时切到 equity），将查询 anchorSymbol 置空防 400 并提示冲突原因。
+ */
+export function resolveMultiLegCategoryChange(
+  anchorInput: string,
+  nextCategory: 'all' | FundingArbCategory,
+): { anchorSymbol: string; anchorError: string | null } {
+  const check = validateMultiLegAnchorInput(anchorInput, nextCategory);
+  if (check.ok) {
+    return { anchorSymbol: check.anchorSymbol, anchorError: null };
+  }
+  return { anchorSymbol: '', anchorError: check.error };
+}
+
 // ============ 本地浏览器偏好存储（不记临时锚定标的与页码） ============
 
 function prefsStorage(): Storage | null {

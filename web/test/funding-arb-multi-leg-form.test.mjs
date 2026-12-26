@@ -33,6 +33,7 @@ import {
   pairRoleLabel,
   pairRoleTone,
   parseMultiLegPrefs,
+  resolveMultiLegCategoryChange,
   saveMultiLegPrefs,
   scoreTone,
   validateMultiLegAnchorInput,
@@ -147,6 +148,23 @@ test('参数表单校验与锚定标的类别冲突拦截', () => {
   assert.deepEqual(validateMultiLegAnchorInput('equity:koru', 'equity'), { ok: true, anchorSymbol: 'equity:KORU' });
   assert.equal(validateMultiLegAnchorInput('crypto:BTC', 'equity').ok, false);
   assert.equal(validateMultiLegAnchorInput('bad symbol spaces', 'all').ok, false);
+
+  // 切换类别时重验当前锚定标的输入：解除冲突立即清除错误并激活，产生冲突则置空查询 anchorSymbol 并返回提示
+  assert.deepEqual(
+    resolveMultiLegCategoryChange('equity:koru', 'crypto'),
+    {
+      anchorSymbol: '',
+      anchorError: '锚定标的类别 (股票ETF) 与当前类别筛选 (加密) 冲突',
+    },
+  );
+  assert.deepEqual(
+    resolveMultiLegCategoryChange('equity:koru', 'equity'),
+    { anchorSymbol: 'equity:KORU', anchorError: null },
+  );
+  assert.deepEqual(
+    resolveMultiLegCategoryChange('equity:koru', 'all'),
+    { anchorSymbol: 'equity:KORU', anchorError: null },
+  );
 });
 
 test('本机偏好记忆：保留风控参数与排序筛选，不记页码与临时锚定标的，异常存储零崩溃', () => {

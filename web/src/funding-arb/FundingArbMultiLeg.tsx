@@ -66,6 +66,7 @@ import {
   multiLegTopologyBadge,
   pairRoleLabel,
   pairRoleTone,
+  resolveMultiLegCategoryChange,
   saveMultiLegPrefs,
   scoreTone,
   validateMultiLegAnchorInput,
@@ -550,25 +551,27 @@ export function FundingArbMultiLeg({
   });
 
   const updateQuery = useCallback((patch: Partial<MultiLegQuery>) => {
-    setQuery(prev => {
-      const nextCategory = patch.category ?? prev.category;
-      let nextAnchor = patch.anchorSymbol ?? prev.anchorSymbol;
-      if (patch.category !== undefined && nextAnchor) {
-        const check = validateMultiLegAnchorInput(nextAnchor, nextCategory);
-        if (!check.ok) {
-          nextAnchor = '';
-          setAnchorInput('');
-          setAnchorError(null);
-        }
-      }
-      return {
-        ...prev,
-        ...patch,
-        anchorSymbol: nextAnchor,
-        page: patch.page ?? 1,
-      };
-    });
+    setQuery(prev => ({
+      ...prev,
+      ...patch,
+      page: patch.page ?? 1,
+    }));
   }, []);
+
+  const handleCategoryChange = useCallback((nextCategory: 'all' | FundingArbCategory) => {
+    if (anchorTimerRef.current !== undefined) {
+      clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = undefined;
+    }
+    const resolved = resolveMultiLegCategoryChange(anchorInput, nextCategory);
+    setAnchorError(resolved.anchorError);
+    setQuery(prev => ({
+      ...prev,
+      category: nextCategory,
+      anchorSymbol: resolved.anchorSymbol,
+      page: 1,
+    }));
+  }, [anchorInput]);
 
   const handleAnchorChange = useCallback((raw: string) => {
     setAnchorInput(raw);
@@ -756,7 +759,7 @@ export function FundingArbMultiLeg({
                   key={opt.id}
                   type="button"
                   aria-pressed={query.category === opt.id}
-                  onClick={() => updateQuery({ category: opt.id })}
+                  onClick={() => handleCategoryChange(opt.id)}
                 >
                   {opt.label}
                 </button>

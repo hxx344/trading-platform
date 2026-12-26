@@ -37,6 +37,8 @@ export const NATIVE_ADL_TIERS: readonly [NativeAdlTier, NativeAdlTier, NativeAdl
 export const NATIVE_ADL_DEFAULT_MAX_SEND_ATTEMPTS = 3;
 export const NATIVE_ADL_DEFAULT_MAX_REFUSALS = 3;
 export const NATIVE_ADL_DEFAULT_MAX_RECONCILE_CHECKS = 3;
+/** 事件超过这个时长后续发，立案时确认的空腿数量不再可信，须一并重读。 */
+const CONFIRMED_SHORT_TTL_MS = 60_000;
 
 export function selectNativeAdlTier(attemptIndex: number): NativeAdlTier {
   if (attemptIndex <= 0) return NATIVE_ADL_TIERS[0];
@@ -358,8 +360,14 @@ export interface NativeAdlIncident {
   lastLongPosition: string | null;
   reason: string;
   acknowledgedAt: number | null;
+  /** 旧库遗留事件只核对原单，不再续发：事件结束后同配对已放开，持仓可能早已变化。 */
+  reconcileOnly?: true;
   createdAt: number;
   updatedAt: number;
+}
+
+function unresolvedAttempts(incident: NativeAdlIncident): NativeAdlAttemptRecord[] {
+  return incident.attempts.filter(item => item.state === 'sending' || item.state === 'unknown');
 }
 
 export type NativeAdlStepEvent =
@@ -446,6 +454,7 @@ export function stepNativeAdlIncident(current: NativeAdlIncident, event: NativeA
   }
 
   if (event.type === 'reconcile_exhausted') {
+    op.state = 'unknown';
     op.reconcileChecks += 1;
     op.updatedAt = event.at;
     op.note = event.note;
@@ -475,6 +484,19 @@ export function stepNativeAdlIncident(current: NativeAdlIncident, event: NativeA
     ? sub(next.targetReduceQuantity, next.reducedQuantity)
     : '0';
 
+  const unresolved = unresolvedAttempts(next);
+  if (unresolved.length > 0) {
+    next.status = 'awaiting_reconcile';
+    next.reason = `原单 ${op.clientOrderId} 已核清，仍有 ${unresolved.length} 笔原单未决，继续按原号核对，禁止重发`;
+    return next;
+  }
+
+  if (cmp(totalReduced, next.targetReduceQuantity) > 0) {
+    next.status = 'manual_review';
+    next.reason = `核清全部原单后累计减仓 ${totalReduced}，超过目标 ${next.targetReduceQuantity}，请核对双腿持仓`;
+    return next;
+  }
+
   if (isZero(next.remainingQuantity)) {
     next.status = 'completed';
     next.reason = `已按第 ${op.tier} 档保护限价 reduceOnly IOC 同步减仓 ${next.reducedQuantity}，双腿敞口已重新对齐`;
@@ -485,6 +507,12 @@ export function stepNativeAdlIncident(current: NativeAdlIncident, event: NativeA
   if (nonPriceRejection) {
     next.status = 'manual_review';
     next.reason = `对侧 ${VENUE_NAMES[next.longVenue]} 拒绝只减仓委托（${event.note ?? '非价格原因'}），剩余 ${next.remainingQuantity} 停在待人工确认`;
+    return next;
+  }
+
+  if (next.reconcileOnly) {
+    next.status = 'manual_review';
+    next.reason = `历史原单已核清，累计减仓 ${next.reducedQuantity}、目标剩余 ${next.remainingQuantity}；持仓可能已变化，不自动续发，请人工确认`;
     return next;
   }
 
@@ -565,6 +593,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   const byVenue = new Map(deps.connectors.map(item => [item.venue, item]));
   const baselines = new Map<string, BaselineSlot>();
   let tableReady = false;
+  let legacyRecovered = false;
+  let advanceCursor = 0;
   let serialQueue: Promise<unknown> = Promise.resolve();
 
   function runExclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -603,13 +633,52 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     return rows.map(row => JSON.parse(row.json) as NativeAdlIncident);
   }
 
-  function activeIncidentForPair(symbol: string, venues: readonly Venue[]): NativeAdlIncident | null {
-    if (!tableReady) return null;
-    const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('reducing','awaiting_reconcile','manual_review') ORDER BY updated_at DESC").all() as { json: string }[];
+  /** 推进查询只看未决事件，按 rowid 轮转：每轮有界，且单条反复失败也不会挤掉后面的事件。 */
+  function nextAdvanceBatch(limit = 20): string[] {
+    const page = db.prepare("SELECT rowid AS seq, id FROM native_adl_incidents WHERE status IN ('reducing','awaiting_reconcile') AND rowid > ? ORDER BY rowid LIMIT ?");
+    let rows = page.all(advanceCursor, limit) as { seq: number; id: string }[];
+    if (rows.length < limit && advanceCursor > 0) {
+      const seen = new Set(rows.map(row => row.id));
+      rows = [...rows, ...(page.all(0, limit - rows.length) as { seq: number; id: string }[]).filter(row => !seen.has(row.id))];
+    }
+    advanceCursor = rows.at(-1)?.seq ?? 0;
+    return rows.map(row => row.id);
+  }
+
+  /** 旧版本可能在原单未核清时把事件记为完成，或在 sending 未查证时转人工；每次启动后补核一次，已人工确认的不再打扰。 */
+  function recoverLegacyUnresolved(): void {
+    if (legacyRecovered) return;
+    const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('completed','manual_review')").all() as { json: string }[];
     for (const row of rows) {
       const item = JSON.parse(row.json) as NativeAdlIncident;
+      const open = unresolvedAttempts(item);
+      const stranded = item.status === 'completed'
+        ? open.length > 0
+        : item.acknowledgedAt === null && open.some(attempt => attempt.state === 'sending');
+      if (!stranded) continue;
+      fence(() => saveIncident({
+        ...item,
+        status: 'awaiting_reconcile',
+        reconcileOnly: true,
+        acknowledgedAt: null,
+        reason: `历史事件仍有 ${open.length} 笔原单未核清，按原号补核，不自动续发`,
+        updatedAt: now(),
+      }));
+    }
+    legacyRecovered = true;
+  }
+
+  function listOpenIncidents(): NativeAdlIncident[] {
+    if (!tableReady) return [];
+    const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('reducing','awaiting_reconcile','manual_review') ORDER BY updated_at DESC, rowid DESC").all() as { json: string }[];
+    return rows
+      .map(row => JSON.parse(row.json) as NativeAdlIncident)
+      .filter(item => item.status !== 'manual_review' || item.acknowledgedAt === null);
+  }
+
+  function activeIncidentForPair(symbol: string, venues: readonly Venue[]): NativeAdlIncident | null {
+    for (const item of listOpenIncidents()) {
       if (item.symbol !== symbol) continue;
-      if (item.status === 'manual_review' && item.acknowledgedAt !== null) continue;
       if (venues.includes(item.longVenue) || venues.includes(item.shortVenue)) return item;
     }
     return null;
@@ -831,6 +900,16 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     for (let guardStep = 0; guardStep < maxSendAttempts + maxRefusals; guardStep++) {
       const current = readIncident(id);
       if (!current || current.status !== 'reducing') return current;
+      const unresolved = unresolvedAttempts(current);
+      if (unresolved.length > 0) {
+        fence(() => saveIncident({
+          ...current,
+          status: 'awaiting_reconcile',
+          reason: `仍有 ${unresolved.length} 笔原单未决，先按原号核对，禁止重发`,
+          updatedAt: now(),
+        }));
+        return reconcileIncidentInternal(id);
+      }
       const longBinding = boundAccount(current.longVenue);
       const longConnector = byVenue.get(current.longVenue);
       if (!longBinding || accountKey(longBinding) !== current.longAccountKey || !longConnector) {
@@ -849,7 +928,18 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       let longMode: 'one-way' | 'hedge';
       let instrument: Instrument;
       let quote: Quote;
+      let confirmedShort = current.confirmedShortQuantity;
       try {
+        if (now() - current.createdAt > CONFIRMED_SHORT_TTL_MS) {
+          const shortBinding = boundAccount(current.shortVenue);
+          const shortConnector = byVenue.get(current.shortVenue);
+          if (!shortBinding || accountKey(shortBinding) !== current.shortAccountKey || !shortConnector) {
+            throw new Error(`${VENUE_NAMES[current.shortVenue]} 空腿账户不可用或已更换`);
+          }
+          const liveShort = (await readLiveLeg(shortConnector, shortBinding, current.symbol, 'short')).baseQuantity;
+          // 空腿被补回时少减；空腿再次下降属于新的减仓事件，不借旧事件扩大减仓。
+          if (cmp(liveShort, confirmedShort) > 0) confirmedShort = liveShort;
+        }
         const [longLeg, quoteRaw] = await Promise.all([
           readLiveLeg(longConnector, longBinding, current.symbol, 'long'),
           withTimeout(signal => longConnector.quote(current.symbol, { signal, quantity: current.remainingQuantity })),
@@ -881,8 +971,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const reducibleLong = subtractManualLong(liveLong, manualLong);
 
       // 若可减配对多头已小于等于空头确认持仓，说明敞口已对齐，无需再发单。
-      const liveUnhedged = cmp(reducibleLong, current.confirmedShortQuantity) > 0
-        ? sub(reducibleLong, current.confirmedShortQuantity)
+      const liveUnhedged = cmp(reducibleLong, confirmedShort) > 0
+        ? sub(reducibleLong, confirmedShort)
         : '0';
       const effectiveRemaining = min(min(current.remainingQuantity, liveUnhedged), reducibleLong);
       if (cmp(effectiveRemaining, '0') <= 0) {
@@ -893,7 +983,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
           remainingQuantity: '0',
           lastLongPosition: liveLong,
           status: 'completed',
-          reason: `重读确认对侧可减多头持仓 ${reducibleLong}（总多头 ${liveLong}，手动保护 ${manualLong}）已与空腿 ${current.confirmedShortQuantity} 对齐，无需继续减仓`,
+          reason: `重读确认对侧可减多头持仓 ${reducibleLong}（总多头 ${liveLong}，手动保护 ${manualLong}）已与空腿 ${confirmedShort} 对齐，无需继续减仓`,
           updatedAt: now(),
         };
         fence(() => saveIncident(done));
@@ -938,7 +1028,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         updatedAt: sentAt,
         note: null,
       };
-      // L212：发单前在同一同步写栅栏内先落盘 clientOrderId、真实 positionMode 与 sending 状态！
+      // L212：发单前在同一同步写栅栏内先落盘 clientOrderId、真实 positionMode 与 sending 状态，并直接进入待核：
+      // 此后任何时点崩溃，重启都只能先按原号核对，不能从 reducing 续发。
       const preparedIncident: NativeAdlIncident = {
         ...current,
         longPositionMode: longMode,
@@ -948,6 +1039,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         lastLongPosition: liveLong,
         sendAttempts: current.sendAttempts + 1,
         attempts: [...current.attempts, attemptRecord],
+        status: 'awaiting_reconcile',
+        reason: `第 ${plan.tier} 档只减仓委托 ${clientOrderId} 已落盘，等待交易所回报`,
         updatedAt: sentAt,
       };
       fence(() => saveIncident(preparedIncident));
@@ -1243,13 +1336,28 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   async function inspectPortfolioInternal(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!tableReady) return;
     assertWriter();
-    for (const item of listIncidents(20)) {
-      if (item.status === 'awaiting_reconcile') {
-        await reconcileIncidentInternal(item.id);
-      } else if (item.status === 'reducing') {
-        await driveReduction(item.id);
+    let advanceError: unknown = null;
+    try { recoverLegacyUnresolved(); }
+    catch (error) {
+      if (error instanceof WriterLostError) throw error;
+      advanceError = error;
+    }
+    for (const id of nextAdvanceBatch()) {
+      try {
+        const item = readIncident(id);
+        if (item?.status === 'awaiting_reconcile') await reconcileIncidentInternal(id);
+        else if (item?.status === 'reducing') await driveReduction(id);
+      } catch (error) {
+        if (error instanceof WriterLostError) throw error;
+        advanceError ??= error;
       }
     }
+    // 旧事件推进失败不能挡住新减仓的识别，先巡检再上报。
+    await inspectBaselines(bound);
+    if (advanceError !== null) throw advanceError;
+  }
+
+  async function inspectBaselines(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!bound.length || bound.some(slot => slot.positions.data === null || slot.positions.error !== null)) return;
 
     type LegRow = {
@@ -1423,13 +1531,13 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   }
 
   function view() {
-    const incidents = listIncidents(20).map(({ shortAccountKey: _sk, longAccountKey: _lk, ...publicRow }) => publicRow);
-    const pendingReviewCount = incidents.filter(item =>
-      item.status === 'reducing' || item.status === 'awaiting_reconcile' || (item.status === 'manual_review' && item.acknowledgedAt === null),
-    ).length;
+    const recent = listIncidents(20);
+    const open = listOpenIncidents();
+    const openIds = new Set(open.map(item => item.id));
+    const incidents = [...open.slice(0, 100), ...recent.filter(item => !openIds.has(item.id))].map(({ shortAccountKey: _sk, longAccountKey: _lk, ...publicRow }) => publicRow);
     return {
       enabled: tableReady,
-      pendingReviewCount,
+      pendingReviewCount: open.length,
       incidents,
     };
   }

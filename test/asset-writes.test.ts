@@ -40,14 +40,18 @@ function imported(t: TestContext) {
   return { root, file, dataDir, store, clock, load, peek, snapshot, locks };
 }
 /** The snapshot as the workbench's snapshot() computes it from the ledger read back after the write. */
-async function expectedSnapshot(w: ReturnType<typeof imported>, at = NOW) {
+async function expectedSnapshot(w: ReturnType<typeof imported>, scopes: [] | null = []) {
   const database = openAssetDb(w.file, { readOnly: true });
-  try { return dailySnapshot(await readLedger(database, false), at).data; } finally { database.close(); }
+  try { return dailySnapshot(await readLedger(database, false), NOW, scopes).data; } finally { database.close(); }
 }
 const row = (rows: Asset[], id: string) => rows.find(asset => asset.id === id)!;
 
-test('资产写入：编辑手动行，返回与 GET 账本相同的新视图，并写当天日快照（不带 positions）', async t => {
+test('资产写入：编辑手动行，返回与 GET 账本相同的新视图，旧库目录不可读时日快照不带 positions', async t => {
   const w = imported(t);
+  // Reproduce an existing invalid directory explicitly. New imports reject this ID.
+  const db = new DatabaseSync(w.file);
+  try { db.exec("UPDATE settings SET value=json_set(value, '$[0].id', 'aster-1') WHERE key='aster-accounts'"); }
+  finally { db.close(); }
   assert.equal(w.snapshot(), null, '导入的快照只到昨天');
   const answer = await w.store.editAsset({ id: 'row-3', quantity: 2_500, price: 1 });
   assert.deepEqual(answer, await w.store.ledger(), '同一连接，写后立刻读到');
@@ -55,11 +59,21 @@ test('资产写入：编辑手动行，返回与 GET 账本相同的新视图，
   assert.deepEqual([edited.quantity, edited.price, edited.value, edited.status, edited.updatedAt], [2_500, 1, 2_500, '手动估值', new Date(NOW).toISOString()]);
   assert.equal(answer.summary!.valuation.total, 24_250 - 500);
   const stored = JSON.parse(w.snapshot()!.data);
-  assert.deepEqual(stored, await expectedSnapshot(w));
+  assert.deepEqual(stored, await expectedSnapshot(w, null));
   assert.equal(stored.id, 'daily-' + TODAY);
   assert.equal(stored.total, 24_250 - 500, '六行资产（含原表出金行）之和');
   assert.equal('positions' in stored, false);
   assert.equal(w.locks(), 0, '写完释放锁');
+});
+
+test('资产写入：合法目录无已连接账户时，空范围与无法读取必须区分', async t => {
+  const w = imported(t);
+  await w.store.editAsset({ id: 'row-3', quantity: 2_500, price: 1 });
+  const stored = JSON.parse(w.snapshot()!.data);
+  assert.deepEqual(stored, await expectedSnapshot(w));
+  assert.deepEqual(stored.positions, { capturedAt: new Date(NOW).toISOString(), scopeCoverage: 'configured', scopes: [] });
+  assert.equal(stored.total, 23_750);
+  assert.equal(w.locks(), 0);
 });
 
 test('资产写入：market 行只改数量（单价沿用行情），交易所行、未知行与缺单价被拒且不写入', async t => {

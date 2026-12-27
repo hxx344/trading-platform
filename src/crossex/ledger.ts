@@ -293,11 +293,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (!draft.inBatch || draft.job?.id !== previous.job?.id) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
     // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
-    const clearedRestore = previous.job?.plan.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
+    const clearedRestore = previous.job?.plan?.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
       previous.owned.GATE === draft.owned.GATE;
     if (idleOrders && (clearedRestore || (!draft.inBatch && !draft.job?.pendingHedge))) {
       delete draft.reservation;
-    } else if (store.reservations.has(id) && !(idleOrders && draft.job?.plan.action === 'close')) {
+    } else if (store.reservations.has(id) && !(idleOrders && draft.job?.plan?.action === 'close')) {
       draft.reservation = store.reservations.get(id);
     }
     const next = new Map(store.rows);

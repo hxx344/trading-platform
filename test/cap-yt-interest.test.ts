@@ -267,6 +267,28 @@ function input(): BuildCapYtSnapshotInput {
   };
 }
 
+test('空单美元合计按列核对全部来源，单笔缺失或手动账本失效不能冒充完整总额', () => {
+  const base = input();
+  const auto = base.autoHedges[0]!;
+  const partial = buildCapYtSnapshot({ ...base, autoHedges: [{ ...auto, notionalUsd: null }] });
+  assert.equal(partial.hedge.hedgedNotionalUsd, null);
+  assert.equal(partial.hedge.hedgedUnrealizedPnlUsd, -300); // 300 + (0.04 - 0.1) × 10000
+  assert.equal(partial.hedge.weightedEntryPriceUsd, 0.055);
+  for (const snap of [
+    buildCapYtSnapshot({ ...base, storage: { degraded: true, error: '离线' } }),
+    buildCapYtSnapshot({ ...base, positionsStatus: 'unavailable' }),
+  ]) {
+    assert.equal(snap.hedge.weightedEntryPriceUsd, null);
+    assert.equal(snap.hedge.hedgedNotionalUsd, null);
+    assert.equal(snap.hedge.hedgedUnrealizedPnlUsd, null);
+    assert.equal(snap.hedge.lockedCapValueUsd, null);
+    assert.equal(snap.hedge.coverageAccruedPct, null);
+    assert.equal(snap.hedge.coverageExpectedPct, null);
+    assert.equal(snap.hedge.netUnhedgedCap, null);
+    assert.ok(snap.scenarios.length && snap.scenarios.every(row => row.hedgedNetPnlUsd === null));
+  }
+});
+
 test('锁价使用官方已分配量、自动与手动加权均价，底息在各到期情景只计一次', () => {
   const base = input();
   const snap = buildCapYtSnapshot(base);

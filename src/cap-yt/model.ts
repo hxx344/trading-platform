@@ -505,6 +505,16 @@ const parseAnyDec = (raw: string | null | undefined): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
+// 反向合约的盈亏、名义价值可能按 CAP 返回。只能用该仓当前标记价折算币额。
+function capAmountUsd(amount: number | null, currency: string | null, mark: number | null): number | null {
+  if (amount === null) return null;
+  switch (currency?.trim().toUpperCase()) {
+    case 'USD': case 'USDT': case 'USDC': return amount;
+    case 'CAP': return mark === null ? null : finiteNum(amount * mark);
+    default: return null;
+  }
+}
+
 /** 扣 5% Pendle 收益费后的到期现金息（计价资产 cUSD ≈ $1）。 */
 export function computeYtExpectedCashYieldUsd(
   ytQty: number,
@@ -595,8 +605,9 @@ export function readCapHedges(positions: HubPositions, now: number) {
             error = '部分 CAP 空单数量无法换算';
             continue;
           }
-          const notional = parsePosDec(pos.notional) ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
-          const upnl = parseAnyDec(pos.unrealizedPnl);
+          const notional = capAmountUsd(parsePosDec(pos.notional), pos.notionalCurrency, mark)
+            ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
+          const upnl = capAmountUsd(parseAnyDec(pos.unrealizedPnl), pos.pnlCurrency, mark);
           const parsedUpdated = pos.sourceUpdatedAt ? Date.parse(pos.sourceUpdatedAt) : (scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN);
           out.push({
             id: `asset:${exchange.id}:${account.id}:${scope.id}:${pos.id}`,
@@ -875,41 +886,36 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const autoShortCap = activeAutoHedges.reduce((acc, item) => acc + item.qty, 0);
   const manualShortCap = manualViews.reduce((acc, item) => acc + item.qty, 0);
   const totalHedgedCap = autoShortCap + manualShortCap;
+  const hedgeSourcesOk = autoPositionsOk && !input.storage.degraded;
+  const completeEntry = allHedges.every(h => h.entryPriceUsd !== null && h.entryPriceUsd > 0);
 
-  let weightedPriceNum = 0;
-  let weightedPriceDen = 0;
   let lockedCapValueSum = 0;
   let missingLockedPrice = false;
   let hedgedNotionalSum = 0;
-  let hasNotional = false;
+  let completeNotional = hedgeSourcesOk && allHedges.length > 0;
   let upnlSum = 0;
-  let hasUpnl = false;
+  let completeUpnl = hedgeSourcesOk && allHedges.length > 0;
   for (const h of allHedges) {
     if (h.entryPriceUsd !== null && h.entryPriceUsd > 0) {
-      weightedPriceNum += h.qty * h.entryPriceUsd;
-      weightedPriceDen += h.qty;
       lockedCapValueSum += h.qty * h.entryPriceUsd;
     } else if (capPriceUsd !== null) {
       lockedCapValueSum += h.qty * capPriceUsd;
     } else {
       missingLockedPrice = true;
     }
-    if (h.notionalUsd !== null) {
-      hedgedNotionalSum += h.notionalUsd;
-      hasNotional = true;
-    }
-    if (h.unrealizedPnlUsd !== null) {
-      upnlSum += h.unrealizedPnlUsd;
-      hasUpnl = true;
-    }
+    if (h.notionalUsd === null) completeNotional = false;
+    else hedgedNotionalSum += h.notionalUsd;
+    if (h.unrealizedPnlUsd === null) completeUpnl = false;
+    else upnlSum += h.unrealizedPnlUsd;
   }
-  const weightedEntryPriceUsd = weightedPriceDen > 0 ? weightedPriceNum / weightedPriceDen : null;
-  const lockedCapValueUsd = autoPositionsOk
+  // 缺入场价时允许情景按现价估值，但不能发布估算的开仓均价或半份浮盈合计。
+  const weightedEntryPriceUsd = hedgeSourcesOk && completeEntry && totalHedgedCap > 0 ? lockedCapValueSum / totalHedgedCap : null;
+  const lockedCapValueUsd = hedgeSourcesOk
     ? (totalHedgedCap > 0 ? (missingLockedPrice ? null : lockedCapValueSum) : 0)
     : null;
-  const coverageAccruedPct = autoPositionsOk && totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
-  const coverageExpectedPct = autoPositionsOk && expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
-  const netUnhedgedCap = autoPositionsOk && expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
+  const coverageAccruedPct = hedgeSourcesOk && totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
+  const coverageExpectedPct = hedgeSourcesOk && expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
+  const netUnhedgedCap = hedgeSourcesOk && expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
 
   // 锁价只配官方已分配量，剔除 ticking、预期底息、未对冲市值与反向合约按标记价折出的数量。
   const confirmed = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.accruedCap) ?? 0), 0);
@@ -922,10 +928,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const settled = cashValid ? cash.netUsd : input.capCash ? null : 0;
   const adjusted = netCost !== null && settled !== null ? netCost - settled : null;
   const unitCost = adjusted !== null && confirmed > 0 ? adjusted / confirmed : null;
-  const fixedShorts = sources.positions.ok && input.positionsStatus !== 'unavailable'
-    && !allHedges.some(h => h.markDependentQty);
+  const fixedShorts = hedgeSourcesOk && !allHedges.some(h => h.markDependentQty);
   const matched = fixedShorts ? Math.min(confirmed, totalHedgedCap) : null;
-  const completeEntry = allHedges.every(h => h.entryPriceUsd !== null && h.entryPriceUsd > 0);
   const matchedValue = matched === null ? null : matched === 0 ? 0
     : completeEntry && weightedEntryPriceUsd !== null ? matched * weightedEntryPriceUsd : null;
   const surplus = matchedValue !== null && adjusted !== null ? matchedValue - adjusted : null;
@@ -1178,8 +1182,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       manualShortCap: roundNum(manualShortCap, 4) ?? 0,
       totalHedgedCap: roundNum(totalHedgedCap, 4) ?? 0,
       weightedEntryPriceUsd: roundNum(weightedEntryPriceUsd, 6),
-      hedgedNotionalUsd: hasNotional ? roundNum(hedgedNotionalSum, 2) : null,
-      hedgedUnrealizedPnlUsd: hasUpnl ? roundNum(upnlSum, 2) : null,
+      hedgedNotionalUsd: completeNotional ? roundNum(hedgedNotionalSum, 2) : null,
+      hedgedUnrealizedPnlUsd: completeUpnl ? roundNum(upnlSum, 2) : null,
       coverageAccruedPct: roundNum(coverageAccruedPct, 2),
       coverageExpectedPct: roundNum(coverageExpectedPct, 2),
       netUnhedgedCap: roundNum(netUnhedgedCap, 2),

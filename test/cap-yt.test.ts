@@ -185,6 +185,8 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.equal(snap.hedge.autoShortCap, 300_000);
   assert.equal(snap.hedge.manualShortCap, 100_000);
   assert.equal(snap.hedge.totalHedgedCap, 400_000);
+  assert.equal(snap.hedge.hedgedUnrealizedPnlUsd, 2_000); // 自动 +3000 与手动 (0.04 - 0.05) × 100000
+  assert.equal(snap.hedge.hedgedNotionalUsd, 20_000);
   assert.ok(Math.abs((snap.hedge.weightedEntryPriceUsd ?? 0) - 0.055) < 1e-6);
   // Locked value = 300k*0.06 + 100k*0.04 = $22,000
   assert.ok(Math.abs((snap.hedge.lockedCapValueUsd ?? 0) - 22_000) < 1e-4);
@@ -221,6 +223,9 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.equal(mixedHedgeSnap.position.basisUsd, null);
   // 300k * 0.06 + 100k * 0.05 = 18,000 + 5,000 = 23,000（绝非 400k * 0.06 = 24,000）
   assert.equal(mixedHedgeSnap.hedge.lockedCapValueUsd, 23_000);
+  assert.equal(mixedHedgeSnap.hedge.weightedEntryPriceUsd, null, '缺一笔开仓价时不可把其余空单均价当成整仓均价');
+  assert.equal(mixedHedgeSnap.hedge.hedgedUnrealizedPnlUsd, null, '缺一笔浮盈时不可只报自动空单的 3000 美元');
+  assert.equal(mixedHedgeSnap.hedge.hedgedNotionalUsd, 20_000, '市值独立可核');
 
   // Scenarios include current + 65M -> 25M expansion milestone
   const expanded = snap.scenarios.find(s => s.poolCap === 25_000_000);
@@ -460,6 +465,22 @@ test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与
   assert.equal(hedges[0]!.qty, 50_000);
   assert.equal(hedges[1]!.qty, 20_000);
   assert.equal(hedges[2]!.qty, 25_000);
+  assert.equal(hedges[2]!.notionalUsd, 1_000);
+  assert.equal(hedges[2]!.unrealizedPnlUsd, 2, 'OKX 币本位浮盈 50 CAP × 0.04 USD/CAP');
+  const scope = positions.exchanges[1]!.accounts[0]!.scopes[0]!;
+  const inverse = scope.positions[2]!;
+  scope.positions = [{
+    ...inverse, quantity: '1000', quantityUnit: 'USD', contractSize: '1',
+    notional: '25000', notionalCurrency: 'CAP', unrealizedPnl: '-50',
+  }];
+  const bybit = extractCapShortHedgesFromAsset(positions).at(-1)!;
+  assert.equal(bybit.notionalUsd, 1_000, '按币返回的合约价值 25000 CAP × 0.04');
+  assert.equal(bybit.unrealizedPnlUsd, -2);
+  scope.positions[0]!.markPrice = null;
+  assert.equal(extractCapShortHedgesFromAsset(positions).at(-1)!.unrealizedPnlUsd, null, '缺标记价不能用入场价折算盈亏');
+  scope.positions[0]!.markPrice = '0.04';
+  scope.positions[0]!.pnlCurrency = 'ETH';
+  assert.equal(extractCapShortHedgesFromAsset(positions).at(-1)!.unrealizedPnlUsd, null, '不能混入其他币种金额');
 });
 
 test('AssetStore.evmWalletAddresses 端到端解封真实 EVM 地址并隔离损坏密文', async () => {

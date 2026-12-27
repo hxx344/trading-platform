@@ -19,6 +19,7 @@ import {
   checkAdlStep, hasAdlShares, observePortfolioAdl, outstandingAdlTime, portfolioAdlHistory, reportPortfolioAdl, sameAdlOrder as sameOrder,
   type AdlObservation,
 } from './portfolio-adl.ts';
+import { lighterOrderIssue } from './lighter-rules.ts';
 import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
@@ -630,6 +631,8 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
       qty.mul(div).gt(cap) || qty.mul(initialHitPrior).gt(propRem)) {
     throw new AdlStopError('dust', '可减数量不符合合约规则或护栏上限，已停批请人工处理');
   }
+  const issue = lighterOrderIssue(input.q, qty.toFixed(), limitPrice.toFixed(), true);
+  if (issue) throw new AdlStopError('unsupported', issue);
   return { target, side, qty: qty.toFixed(), price: limitPrice.toFixed(), tier, worst: worst.toFixed(), best: best.toFixed(),
     exact: qty.mul(div).eq(gap), moreBatches: totalStep.gt(qty), remainingAfter: totalStep.minus(qty).toFixed(),
     depthShrunk };

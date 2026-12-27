@@ -52,8 +52,23 @@ export function parseSymbolInfo(symbol: unknown): ParsedSymbol | null {
   return { symbol, venue, base: match[2], quote: match[3] };
 }
 
+export function isTradingSymbol(venue: Venue, symbol: string): boolean {
+  const info = parseSymbolInfo(symbol);
+  return isTradingVenue(venue) && info?.venue === venue && supportsQuote(info);
+}
+
 export function isTradingPair(pair: PairConfig): boolean {
-  return [pair.legA, pair.legB].every(leg => isTradingVenue(leg.venue) && parseSymbolInfo(leg.symbol)?.venue === leg.venue);
+  return [pair.legA, pair.legB].every(leg => isTradingSymbol(leg.venue, leg.symbol));
+}
+
+export const hasLighter = (pair: PairConfig) => pair.legA.venue === 'LIGHTER' || pair.legB.venue === 'LIGHTER';
+
+export function lighterModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: MakerLeg) {
+  if (!hasLighter(pair)) return;
+  if (!isMakerMode(mode)) return 'Lighter 不支持双 FOK，请使用 Maker + IOC';
+  if (mode === 'rpi' && (makerLeg === 'B' ? pair.legB : pair.legA).venue === 'LIGHTER') {
+    return 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿';
+  }
 }
 
 export const READ_ONLY_MARKET = '仅供查看行情，未开放交易';

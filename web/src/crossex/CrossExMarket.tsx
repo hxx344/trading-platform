@@ -222,10 +222,13 @@ export function Risk({ market, pricing, now, live, busyJob, existingQty, pair, m
     ['持仓 IM / MM', q => num(risk(q)?.positionIM, 2) + ' / ' + num(risk(q)?.positionMM, 2)],
     ['可开额度', q => capacity(q, now)],
     ['单笔限价上限 · ' + unit, q => num(q.rule?.maxLimit, 8)],
-    ['单笔市价上限 · ' + unit, q => num(q.rule?.maxMarket, 8)],
+    ['单笔市价上限 · ' + unit, q => q.venue === 'LIGHTER' ? '不支持' : num(q.rule?.maxMarket, 8)],
     ['最小数量 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + num(q.rule?.tick, 8)],
   ];
+  if (gate.venue === 'LIGHTER' || short.venue === 'LIGHTER') {
+    rows.push(['单笔名义上限 · USDC', q => num(q.bookSpec?.lighter?.maxQuote, 6)]);
+  }
   return <section className="panel cx-risk">
     <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">{existingQty ? '含已有 ' + num(existingQty, 8) + ' ' + mainUnit : '草稿总量'} · 两腿相加 · {marginUnit}</small></div>
     <div className="cx-metrics">

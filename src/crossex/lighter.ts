@@ -1,4 +1,5 @@
 // Lighter 主网 USDC 永续。REST 是逐单剩余量，WS 是合并后的绝对档量。
+import { nativeLimits } from './lighter-rules.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Book, BookSpec } from './market.ts';
 import { bookDepth, decimal, requireData, row, timestamp, unique, type Load, type PublicAdapter, type Row } from './public-adapter.ts';
@@ -301,7 +302,8 @@ export const lighter: PublicAdapter = {
     const { item, spec } = await details(load, info.base);
     requireData(decimal(rule.lot_size) === spec.step && decimal(rule.tick_size) === spec.tick
       && decimal(rule.min_size) === decimal(item.min_base_amount));
-    return spec;
+    const limits = nativeLimits(item);
+    return limits ? { ...spec, lighter: limits } : spec;
   },
   async quote(q, spec, load) {
     const native = spec.native!;

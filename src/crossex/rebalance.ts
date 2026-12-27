@@ -8,6 +8,7 @@ import { beforeRebalanceWindow, cleanMakerReport, isFatalOrderRejection, makerBa
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
+import { lighterOrderIssue } from './lighter-rules.ts';
 import { requiredMarginForGenericLeg } from './pair-pricing.ts';
 import { riskHeld } from './pricing.ts';
 import { recordRebalanceCost } from './portfolio-cost.ts';
@@ -186,6 +187,16 @@ export function closeWindow(pair: PairConfig, config: RebalanceConfig, now: numb
 }
 
 export function computeRebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
+  const metrics = rebalanceMetrics(input);
+  if (metrics.ready && metrics.orderQty && metrics.limitPrice && input.market && metrics.targetLeg) {
+    const quote = metrics.targetLeg === 'legA' ? input.market.gate : input.market.short;
+    const issue = lighterOrderIssue(quote, metrics.orderQty, metrics.limitPrice, metrics.reduceOnly);
+    if (issue) return { ...metrics, ready: false, blockedReason: issue };
+  }
+  return metrics;
+}
+
+function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
   const { pair, owned, ownedBySymbol, account, market, config, now } = input;
   const closeInfo = nyseMarketCloseInfo(now);
   const inCloseWindow = closeWindow(pair, config, now);
@@ -1309,6 +1320,9 @@ export async function executeRebalance(
       limitPriceStr = tightenedLimit.toFixed();
     }
 
+    const issue = lighterOrderIssue(metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short,
+      orderQtyStr, limitPriceStr, metrics.reduceOnly);
+    if (issue) throw conflict(issue);
     let releaseQuota: (() => void) | void = undefined;
     if (!metrics.reduceOnly && opts.checkL205) {
       const targetMark = metrics.targetLeg === 'legA' ? freshMarket.gate.mark : freshMarket.short.mark;

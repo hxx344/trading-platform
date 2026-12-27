@@ -1,5 +1,14 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## Lighter USDC 永续双腿交易（2026-12-28，R3，回滚版本 v0.393.1）
+
+- **用户可见行为**　在 CrossEx 自定义及价差入口可选择 Lighter USDC 永续作任一腿，沿用原专户、预览与二次确认。含 Lighter 的组合默认普通 Maker 限价挂单，成交后由另一腿限价 IOC 对冲。可互换挂单方，只有明确支持 RPI 的对侧可挂 RPI。禁用双 FOK，支持按量或按金额分批、只减平仓及既有账户和调整入口。
+- **影响范围**　修改 `src/crossex/` 的 types、pair、catalog、market、lighter、lighter-rules、book-spec、guards、pair-pricing、generic-exec、client、service、rebalance、adl，及 `web/src/crossex/` 的草稿、切换、规则和委托展示。核验原生合约、步长、时间、最小量、最小金额及单笔报价币上限，叠加 CrossEx 规则、档位、方向容量、账户汇率与保证金检查。只用替身验证交易和浏览器入口。
+- **失败与回滚**　身份、规格、盘口、风控证据缺失或冲突时停止相应发送。委托原号和进度先落盘，IOC 部分成交只记实际量，未核清时保留待核。残腿补差或只减回退若目标为 Lighter，采用有保护价的 IOC 并按原批次累计。回退前停新任务与自动操作，核清在途、未决、残腿并处理完所有 Lighter 仓位，移除空闲组合后保留账本回到 v0.393.1。旧版只能查看 Lighter 行情。
+- **范围外**　不新增原生钱包、签名器、划转或独立账户，不调整同 UID 锁、持仓归属和全户限额。Deribit、Aster 和 Kraken 保持只读。无实盘验证或服务器部署。
+
+依据 [Gate CrossEx 下单规则](https://www.gate.com/docs/developers/crossex/zh_CN/) 和 [Lighter 永续市场字段](https://github.com/elliottech/lighter-python/blob/main/docs/PerpsOrderBookDetail.md)，按 `LIGHTER_FUTURE_{Base}_USDC` 核对唯一的活跃主网合约。Gate 目录的 `max_limit_size` 可为 null，此时仍校验[原生编码边界](https://pkg.go.dev/github.com/elliottech/lighter-go@v1.0.16/types/txtypes)与 `order_quote_limit`，实际限价乘数量按 USDC 比较。若 Gate 明示更低的数量上限则同时遵守。开仓最小名义取两处较大值。原生只减时不增仓，缺交易规格保留行情。原生 REST 盘口按请求时间和 Date/Age 收紧，原生推送与执行器使用各自的行情校验。
+
 ## 一键平衡发送前重验（2026-12-27，R3，回滚版本 v0.391.0）
 
 修复 [#295](https://github.com/hxx344/trading-platform/issues/295)。

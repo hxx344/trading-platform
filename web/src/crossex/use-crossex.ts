@@ -4,7 +4,7 @@ import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  hasLighter, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -161,7 +161,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const saved = drafts.current.get(pairKey(nextPair));
       const next = saved ?? entryDraft(nextPair);
       // 没有操作过的初始试算保留既有默认值。手填金额、数量和条件只属于原组合。
-      if (!saved && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
+      if (!saved && !hasLighter(nextPair) && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
       if (!saved && isLegacyPair && isLegacyKoruPair(nextPair)) next.mode = draft.mode;
       updateDraft(next);
       return;
@@ -184,7 +184,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         pair: nextPair, conditions: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
-        mode: current.mode === 'rpi' ? 'fok' : current.mode,
+        mode: hasLighter(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
         ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
       };
     });

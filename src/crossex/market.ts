@@ -6,6 +6,7 @@ import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQ
 import { isTradingVenue, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
 import { aster, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
+import { lighterRule, type LighterLimits } from './lighter-rules.ts';
 import { lighter } from './lighter.ts';
 import { bookDepth, decimal, requireData, row, timestamp, unique, type Load, type PublicAdapter, type Row, type Result } from './public-adapter.ts';
 export { bookDepth, marketDecimal } from './public-adapter.ts';
@@ -40,6 +41,7 @@ export interface BookFrame {
   gate: Book | null; rpi: Book | null; hedge: Book | null;
 }
 export interface BookSpec {
+  lighter?: LighterLimits;
   at: number; value: string; decimalSize?: boolean; native?: string; validAfter?: number; step?: string; tick?: string;
 }
 export interface Quote extends Book {
@@ -115,16 +117,18 @@ function liveContract(targetSymbol: string, contracts: unknown) {
   if (parsed.venue === 'HYPERLIQUID') requireData(parsed.quote === 'USDC' && isHyperliquidTag(info.tag));
   return info;
 }
-function ruleOfSymbol(targetSymbol: string, contracts: unknown, risks: unknown): Rule {
+function ruleOfSymbol(targetSymbol: string, contracts: unknown, risks: unknown, spec?: BookSpec): Rule {
   requireData(isTradingVenue(parseSymbolInfo(targetSymbol)?.venue));
   const info = liveContract(targetSymbol, contracts);
   const match = (r: Row) => r.symbol === targetSymbol;
   return {
-    supportRpi: info.support_rpi === 'true' || info.support_rpi === true,
     supportCross: info.support_cross === 'true' || info.support_cross === true,
     step: decimal(info.lot_size), tick: decimal(info.tick_size), min: decimal(info.min_size),
-    minNotional: info.min_notional === null ? null : decimal(info.min_notional, 'nonnegative'),
-    maxLimit: decimal(info.max_limit_size), maxMarket: decimal(info.max_market_size),
+    ...(info.exchange_type === 'LIGHTER' ? lighterRule(info, spec) : {
+      supportRpi: info.support_rpi === 'true' || info.support_rpi === true,
+      minNotional: info.min_notional === null ? null : decimal(info.min_notional, 'nonnegative'),
+      maxLimit: decimal(info.max_limit_size), maxMarket: decimal(info.max_market_size),
+    }),
     defaultLeverage: decimal(info.default_leverage), tiers: parseTiers(unique(risks, match).tiers),
   };
 }
@@ -251,7 +255,7 @@ async function publicSpec(info: ParsedSymbol, catalog: Result | null, load: Load
 export async function loadBookMultiplier(venue: Venue, fetchImpl: typeof fetch, sym: string, load = marketLoader(fetchImpl)): Promise<BookSpec> {
   const parsed = parseSymbolInfo(sym);
   requireData(parsed && parsed.venue === venue);
-  if (!isTradingVenue(venue)) {
+  if (publicAdapter(venue)) {
     return publicSpec(parsed, await load(`${GATE}/crossex/rule/symbols?symbols=${sym}`, 0), load);
   }
   const [meta, catalog] = await Promise.all([
@@ -413,12 +417,12 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
   }
 }
 
-function parseRule(targetSymbol: string, catalog: Result | null, tiers: Result | null, meta?: Result | null): { rule: Rule | null; ruleAt: number } {
+function parseRule(targetSymbol: string, catalog: Result | null, tiers: Result | null, meta?: Result | null, spec?: BookSpec): { rule: Rule | null; ruleAt: number } {
   try {
     requireData(catalog && tiers);
     return {
-      rule: ruleOfSymbol(targetSymbol, catalog.data, tiers.data),
-      ruleAt: Math.min(catalog.at, tiers.at, meta?.at ?? Infinity),
+      rule: ruleOfSymbol(targetSymbol, catalog.data, tiers.data, spec),
+      ruleAt: Math.min(catalog.at, tiers.at, meta?.at ?? Infinity, spec?.at ?? Infinity),
     };
   } catch {
     return { rule: null, ruleAt: 0 };
@@ -461,18 +465,27 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   const load = marketLoader(fetchImpl);
   const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
-  async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>, fresh = false) {
+  async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>, specLoad: Load = load) {
     const parsed = parseSymbolInfo(symbol);
     if (!parsed || !needsBookSpec(parsed.venue)) return;
     const record = specs.begin(symbol);
-    if (!isTradingVenue(parsed.venue)) {
-      try { return record(await publicSpec(parsed, await contracts, fresh ? url => get(fetchImpl, url) : load)); }
+    if (publicAdapter(parsed.venue)) {
+      try { return record(await publicSpec(parsed, await contracts, specLoad)); }
       catch { return record(); }
     }
     const needsCatalog = parsed.venue === 'HYPERLIQUID' || (parsed.venue === 'OKX' && parsed.quote === 'USDC');
     const [info, catalog] = await Promise.all([meta, needsCatalog ? contracts : null]);
     try { return record(bookSpecFor(symbol, info, catalog)); }
     catch { return record(); }
+  }
+
+  function readCapacity(q: Quote, symbol: string, side: LegSide, cap: Result | null) {
+    q.capacityAt = cap?.at ?? 0;
+    try { q.capacity = capacityOfSymbol(symbol, side, cap?.data); }
+    catch {
+      q.capacityError = '开仓容量不可用';
+      if (cap === unavailable) q.capacityUnavailable = true;
+    }
   }
 
   async function quoteSymbol(
@@ -502,14 +515,19 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
 
     const adapter = publicAdapter(venue);
     if (adapter) {
-      q.bookSpec = await observeSpec(targetSymbol, null, contracts, ttl === 0);
+      // 同一次读取中规格与报价共用一份 Lighter 目录，实盘新读不复用前一次缓存。
+      let details: Promise<Result | null> | undefined;
+      const adapterLoad: Load = (url, age) => venue === 'LIGHTER' && url.endsWith('/orderBookDetails')
+        ? details ??= load(url, ttl ? age : 0)
+        : load(url, ttl ? age : 0);
+      q.bookSpec = await observeSpec(targetSymbol, null, contracts, adapterLoad);
       if (!q.bookSpec) {
         q.withdrawnAt = Date.now() + 1000;
         errors.push('原生合约或数量规格不可用');
       }
       else {
         try {
-          await adapter.quote(q, q.bookSpec, (url, age) => load(url, ttl ? age : 0));
+          await adapter.quote(q, q.bookSpec, adapterLoad);
         } catch { /* 深度、标记及费率可分别缺失 */ }
         const now = Date.now();
         const recent = (at: number) => at > 0 && at <= now + 1000 && now - at < 6000;
@@ -527,7 +545,15 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
           delete q.fundingAt;
         }
       }
-      q.error = [...errors, READ_ONLY_MARKET].join('、');
+      if (isTradingVenue(venue)) {
+        const [catalog, tiers, cap] = await Promise.all([contracts, risks, capacity]);
+        const parsedRule = parseRule(targetSymbol, catalog, tiers, null, q.bookSpec);
+        Object.assign(q, parsedRule);
+        if (!q.bookSpec?.lighter) errors.push('Lighter 单笔限额不可用，仅供查看行情');
+        else if (!q.rule) errors.push('全仓合约规则或风险档位不可用');
+        if (capacity !== null) readCapacity(q, targetSymbol, side, cap);
+        q.error = errors.join('、') || null;
+      } else q.error = [...errors, READ_ONLY_MARKET].join('、');
       return q;
     }
 
@@ -592,7 +618,6 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       [catalog, tiers, cap] = await Promise.all([contracts, risks, capacity]);
     }
 
-    q.capacityAt = cap?.at ?? 0;
     const parsedRule = parseRule(targetSymbol, catalog, tiers, venue === 'GATE' ? mark : meta);
     if (parsedRule.rule) {
       q.rule = parsedRule.rule;
@@ -602,13 +627,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       errors.push(hlContract && (hlContract.max_limit_size == null || hlContract.max_market_size == null)
         ? '缺少单笔上限，仅供查看行情' : '全仓合约规则或风险档位不可用');
     }
-    if (capacity !== null) {
-      try { q.capacity = capacityOfSymbol(targetSymbol, side, cap?.data); }
-      catch {
-        q.capacityError = '开仓容量不可用';
-        if (cap === unavailable) q.capacityUnavailable = true;
-      }
-    }
+    if (capacity !== null) readCapacity(q, targetSymbol, side, cap);
     if (isTradingVenue(venue)) {
       let missingMark = false;
       try { readMark(q, targetSymbol, mark, funding); }
@@ -651,12 +670,12 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       contracts,
       get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`),
       opening ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, 0) : null,
-      observeSpec(pair.legA.symbol, instrument(pair.legA), contracts),
-      observeSpec(pair.legB.symbol, instrument(pair.legB), contracts),
+      observeSpec(pair.legA.symbol, instrument(pair.legA), contracts, url => get(fetchImpl, url)),
+      observeSpec(pair.legB.symbol, instrument(pair.legB), contracts, url => get(fetchImpl, url)),
     ]);
     // Check both legs before either can short-circuit on a transient capacity read.
-    const gateRule = parseRule(pair.legA.symbol, catalog, tiers);
-    const shortRule = parseRule(pair.legB.symbol, catalog, tiers);
+    const gateRule = parseRule(pair.legA.symbol, catalog, tiers, null, a);
+    const shortRule = parseRule(pair.legB.symbol, catalog, tiers, null, b);
     if (!gateRule.rule || !shortRule.rule) throw new InvalidOpenProtection('全仓合约规则或风险档位不可用');
     function base(leg: PairConfig['legA'], rule: ReturnType<typeof parseRule>, bookSpec?: BookSpec): Quote {
       let capacity: string | null = null;
@@ -765,11 +784,14 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     async readRuleBySymbol(targetSymbol, fresh) {
       if (!isTradingVenue(parseSymbolInfo(targetSymbol)?.venue)) return { rule: null, ruleAt: 0 };
       const ruleTtl = fresh ? 0 : 15_000;
-      const [catalog, tiers] = await Promise.all([
-        load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl),
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
+      const [catalog, tiers, spec] = await Promise.all([
+        contracts,
         load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl),
+        parseSymbolInfo(targetSymbol)?.venue === 'LIGHTER'
+          ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : null,
       ]);
-      return parseRule(targetSymbol, catalog, tiers);
+      return parseRule(targetSymbol, catalog, tiers, null, spec ?? undefined);
     },
   };
 }

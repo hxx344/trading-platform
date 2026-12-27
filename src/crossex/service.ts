@@ -57,6 +57,7 @@ import {
   pairKey,
   parsePairConfig,
   isTradingPair,
+  isTradingSymbol,
   READ_ONLY_MARKET,
   parseSymbolInfo,
   quoteCoinOf,
@@ -1799,7 +1800,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const target = body.leverage;
       const requestedSymbol = body.symbol === undefined && venue && isLegacyVenue(venue)
         ? legacyKoruSymbol(venue) : typeof body.symbol === 'string' ? body.symbol : undefined;
-      if (!venue || !requestedSymbol || parseSymbolInfo(requestedSymbol)?.venue !== venue ||
+      if (!venue || !requestedSymbol || !isTradingSymbol(venue, requestedSymbol) ||
           typeof target !== 'string' || !/^[1-9]\d{0,2}$/.test(target) || !s.binding || body.uid !== s.binding.uid) {
         throw conflict('杠杆参数、合约或账户身份无效');
       }
@@ -1831,7 +1832,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         } else {
           const q = 'short' in targetQuote ? (venue === 'GATE' ? targetQuote.gate : targetQuote.short) : targetQuote;
           if (account.at > at || at >= account.at + 6000) throw conflict('账户现场已过期，请重新核对');
-          if (!q.rule || q.ruleAt > at + 1000 || at >= q.ruleAt + 30_000) throw conflict('合约规则或风险档位缺失或过期');
+          if (!q.rule || q.ruleAt > at + 1000 || at >= q.ruleAt + 30_000 ||
+              (venue === 'LIGHTER' && (q.symbol !== requestedSymbol || q.venue !== venue || !q.bookSpec?.lighter ||
+                market.isBookCurrent?.(q) === false))) throw conflict('合约规则或风险档位缺失或过期');
           const shares = new D(livePos).abs();
           let notionalUsd = new D(0);
           if (!shares.isZero()) {

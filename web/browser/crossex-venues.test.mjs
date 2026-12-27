@@ -206,6 +206,82 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await layout(page, '390-multi-pair-custom');
 });
 
+test('CrossEx Lighter 多与 Bybit 空，限价预览、挂单方切换及逐腿确认，1280 / 390', { timeout: 35000 }, async t => {
+  const { site, service, flags, orders } = await tradingSite(t, { GATE: '5', BINANCE: '5', OKX: '5' });
+  await service.command('setup', {
+    confirm: true, requestId: 'lighter-trump-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const items = ['LIGHTER', 'BYBIT'].map(venue => ({
+    venue, symbol: venue + '_FUTURE_TRUMP_USDC', base: 'TRUMP', quote: 'USDC', defaultLeverage: '5',
+    supportCross: true, supportRpi: venue === 'BYBIT', maxLimit: venue === 'BYBIT' ? '13000' : null,
+    maxMarket: venue === 'BYBIT' ? '2600' : null,
+  }));
+  flags.assetPrices = { USDC: '1' };
+  flags.positionsBySymbol = Object.fromEntries(items.map(item => [item.symbol, '0']));
+  await page.route('**/api/crossex/catalog*', async route => {
+    const venue = new URL(route.request().url()).searchParams.get('venue');
+    await route.fulfill({ json: { updatedAt: Date.now(), stale: false, error: null, items: items.filter(it => it.venue === venue) } });
+  });
+  flags.readPair = pair => {
+    const at = Date.now() - 100;
+    const get = leg => {
+      const q = { ...quote(leg.venue === 'LIGHTER' ? 'GATE' : leg.venue, at), symbol: leg.symbol, venue: leg.venue };
+      q.rule.supportRpi = leg.venue === 'BYBIT';
+      if (leg.venue === 'LIGHTER') q.bookSpec = { at, native: 'TRUMP:15', step: '0.1', tick: '0.001', value: '1',
+        lighter: { minQuote: '10', maxQuote: '100000', maxBase: '100000', maxPrice: '10000', reduceOnly: false } };
+      return q;
+    };
+    return { gate: get(pair.legA), short: get(pair.legB) };
+  };
+  const btn = name => page.getByRole('button', { name, exact: true });
+  await page.goto(site.origin + '/#/crossex');
+  await btn('自定义').click();
+  for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
+    await page.getByLabel(title + ' 交易所').selectOption(items[i].venue);
+    await page.getByLabel(title + ' 搜索合约').fill('TRUMP');
+    const select = page.getByLabel(title + ' 合约');
+    await select.selectOption(items[i].symbol);
+    assert.doesNotMatch(await select.locator('option:checked').innerText(), /仅供查看行情/);
+  }
+  await btn('应用组合').click();
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByText(/Lighter 永续支持普通挂单/).waitFor();
+  assert.equal(await btn('双 FOK').isDisabled(), true);
+  assert.equal(await btn('普通 Maker 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
+  await btn('RPI 挂单 + IOC 对冲').click();
+  assert.equal(await btn('Lighter TRUMP 多').isDisabled(), true);
+  assert.equal(await btn('Bybit TRUMP 空').getAttribute('aria-pressed'), 'true');
+  await btn('普通 Maker 挂单 + IOC 对冲').click();
+  await btn('Lighter TRUMP 多').click();
+  await btn('按数量').click();
+  await btn('单次').click();
+  await ticket.getByLabel('主腿总数量').fill('100');
+  await layout(page, '1280-lighter-bybit');
+  await btn('预览实盘开仓').click();
+  await ticket.locator('.cx-preview').getByText(/IOC 试算限价/).waitFor();
+  await page.setViewportSize(mobile);
+  await layout(page, '390-lighter-bybit');
+  await btn('确认实盘计划').click();
+  const confirm = await page.getByRole('dialog').innerText();
+  assert.match(confirm, /Lighter/);
+  assert.match(confirm, /Bybit/);
+  assert.equal(orders.length, 0);
+  await btn('确认发送实盘委托').click();
+  await page.locator('.cx-progress').waitFor();
+  const progress = page.locator('.cx-progress');
+  await service.tick();
+  await btn('刷新').click();
+  assert.equal(orders.length, 2, service.readonlyState().job?.message);
+  await progress.getByText('已完成', { exact: true }).waitFor();
+  assert.deepEqual(orders.map(o => [o.symbol, o.side, o.tif, o.qty]), [
+    [items[0].symbol, 'BUY', 'POC', '100'], [items[1].symbol, 'SELL', 'IOC', '100'],
+  ]);
+});
+
 test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复，只读组合无交易入口，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, flags, orders, changes, books } = await tradingSite(t);
   await service.command('setup', {
@@ -251,7 +327,8 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await page.getByLabel(title + ' 搜索合约').fill(item.base);
     const legs = page.getByLabel(title + ' 合约');
     await legs.selectOption(item.symbol);
-    if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
+    if (item.venue === 'LIGHTER') assert.match(await legs.locator('option:checked').innerText(), /限价交易/);
+    else if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
   }
   const btn = name => page.getByRole('button', { name, exact: true });
   await page.goto(site.origin + '/#/crossex');
@@ -285,7 +362,8 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       await page.getByText(/未查询只读腿仓位/).waitFor();
       await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
       assert.equal(await btn('一键立即对齐').count(), 0);
-      assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE|LIGHTER_FUTURE/).count(), 0);
+      assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE/).count(), 0);
+      await page.locator('.cx-pos-table tr').filter({ hasText: b.symbol }).getByText('0 / 0 BTC').waitFor();
       await btn('收起详情').click();
       await btn('账户与杠杆').click();
       await page.locator('.cx-setup').waitFor();

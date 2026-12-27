@@ -1,5 +1,6 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
+import { lighterOrderIssue } from './lighter-rules.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
@@ -21,6 +22,8 @@ import {
   formatLegShort,
   fxRateForCoin,
   intentSymbol,
+  hasLighter,
+  lighterModeIssue,
   koreaPair,
   isLegacyKoruPair,
   splitOpenPlan,
@@ -865,6 +868,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const ruleSecond = qSecondAfter.rule;
     const markFirst = qFirstAfter.mark;
     const markSecond = qSecondAfter.mark;
+    if (hasLighter(pair) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
+        qFirstAfter.symbol !== firstLeg.symbol || qFirstAfter.venue !== firstLeg.venue || qSecondAfter.error || qSecondAfter.halted)) {
+      return failHedge('首腿已成交，对冲盘口或合约不可用，请核对持仓');
+    }
     if (!ruleSecond || !markFirst || !markSecond || !new D(markFirst).gt(0) || !new D(markSecond).gt(0) ||
         !qSecondAfter.bid || !qSecondAfter.ask ||
         staleAt(qFirstAfter.markAt, tCheck, 12_000) ||
@@ -945,6 +952,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (!limitSecond.mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
     }
     const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
+    const limitIssue = lighterOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing);
+    if (limitIssue) return failHedge(`${firstLabel} 已成交，${limitIssue}，请核对持仓`);
     const minSecond = opening && ruleSecond.minNotional !== null
       ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
       : new D(ruleSecond.min);
@@ -1131,6 +1140,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') return;
   const { plan } = job, pair = resolvePair(plan);
   requireTradingPair(pair);
+  if (lighterModeIssue(pair, plan.mode, plan.makerLeg)) return;
   const opening = plan.action === 'open', maker = resolveMakerLeg(plan), aFirst = maker === 'A';
   const { makerSpec: lead, hedgeSpec: other } = resolveRoleSpecs(pair, maker);
   const { legA, legB } = pair;
@@ -1197,7 +1207,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   let singleMargin: string | undefined;
   if (add) {
     // Current holdings already include the first fill and any partial hedge.
-    // Verify the original ratio, but price only the missing FOK increment.
+    // Verify the original ratio, but price only the missing increment.
     const leadQuote = aFirst ? quotes.gate : quotes.short;
     if (account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
         quotes.gate.venue !== legA.venue || quotes.short.venue !== legB.venue ||
@@ -1275,9 +1285,14 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (!limit.gt(0) || !depth || (buy ? depth.last.gt(limit) : depth.last.lt(limit))) {
     throw conflict('自动修复保护价内深度不足');
   }
+  const issue = lighterOrderIssue(q, qty.toFixed(), limit.toFixed(), !add);
+  if (issue) throw conflict(issue);
+  // IOC 可部分成交。补差沿用 cx-i 归入已对冲量，回退保留 cx-br 并单独累计已减量。
+  const ioc = leg.venue === 'LIGHTER';
   const intent: Intent = {
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
-    orderType: 'LIMIT', tif: 'FOK', text: (rollback ? 'cx-br-' : 'cx-h-') + batch.batch + '-' + randomBytes(8).toString('hex'),
+    orderType: 'LIMIT', tif: ioc ? 'IOC' : 'FOK',
+    text: (rollback ? 'cx-br-' : ioc ? 'cx-i-' : 'cx-h-') + batch.batch + '-' + randomBytes(8).toString('hex'),
   };
   const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin) : undefined;
   try {
@@ -1300,6 +1315,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     requireOwned(book.state, after, now());
     book.update(d => { d.inBatch = false; });
     if (!new D(order.filled).gt(0)) throw conflict('自动修复委托未成交，继续复核');
+    if (ioc && !new D(order.filled).eq(qty)) throw conflict('自动修复部分成交，按原批次剩余量重新核对');
     return rollback ? 'reduced' as const : 'hedged' as const;
   } finally {
     if (release && !book.state.job?.pending && !book.state.job?.ioc) release();

@@ -977,6 +977,33 @@ const makerRow = { ...order, text: maker.text, time_in_force: 'RPI', state: 'PAR
 const ack = { text: maker.text, order_id: order.order_id };
 const byId = 'orders/' + ack.order_id;
 
+test('CrossEx Lighter 只发同合约 POC 和限价 IOC，回退须只减，拒单不自动切模式', async () => {
+  const symbol = 'LIGHTER_FUTURE_TRUMP_USDC';
+  const target: Intent = { ...ordinary, venue: 'LIGHTER', symbol, text: 'cx-m-' + uuid, price: '0.751', qty: '100' };
+  const rollback = 'cx-br-' + uuid + '-0123456789abcdef';
+  for (const next of [target, { ...target, tif: 'IOC' as const, text: 'cx-i-' + uuid + '-0123456789abcdef' },
+    { ...target, side: 'SELL' as const, tif: 'IOC' as const, text: rollback, reduceOnly: true }]) {
+    const { client, calls } = fixture({ orders: { ...ack, text: next.text } }, () => {}, '19');
+    assert.equal(await client.place(next), ack.order_id);
+    assert.deepEqual(JSON.parse(calls[0].body), { symbol, text: next.text, side: next.side, qty: '100',
+      price: '0.751', type: 'LIMIT', time_in_force: next.tif, position_side: 'NONE', reduce_only: String(next.reduceOnly) });
+  }
+  const { client, calls } = fixture({}, () => {}, '19');
+  for (const patch of [{ symbol: 'LIGHTER_FUTURE_TRUMP_USDT' }, { symbol: 'BYBIT_FUTURE_TRUMP_USDC' },
+    { tif: 'FOK', text: 'cx-f-' + uuid }, { tif: undefined, text: 'cx-f-' + uuid }, { tif: 'RPI', text: 'cx-r-' + uuid },
+    { tif: 'IOC', text: rollback }, { tif: 'IOC', text: rollback.slice(0, -1), reduceOnly: true }] as const) {
+    await assert.rejects(client.place({ ...target, ...patch }), OrderRejected);
+  }
+  await assert.rejects(client.setLeverage('LIGHTER', '2', 'LIGHTER_FUTURE_TRUMP_USDT'), OrderRejected);
+  assert.equal(calls.length, 0);
+  const limited = fixture({ orders: Response.json({ label: 'TRADE_LIGHTER_ORDER_LIMIT_ERROR' }, { status: 400 }) }, () => {}, '19');
+  await assert.rejects(limited.client.place(target), (e: unknown) => e instanceof OrderRejected && e.fatal && /请求额度不足/.test(e.message));
+  assert.equal(limited.calls.length, 1);
+  const leverage = fixture({ 'positions/leverage': { symbol, leverage: '2' } }, () => {}, '19');
+  await leverage.client.setLeverage('LIGHTER', '2', symbol);
+  assert.deepEqual(JSON.parse(leverage.calls[0].body), { symbol, leverage: '2' });
+});
+
 test('CrossEx signs Gate POC/RPI and short-leg IOC only for their own directions, including both reduce-only exits', async () => {
   for (const base of [ordinary, maker, hedge, { ...hedge, venue: 'BINANCE' as const }]) {
     for (const reduceOnly of [false, true]) {
@@ -2835,7 +2862,7 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
     }
   }
 
-  // 非交易场所禁止 cx-reb-adl-* 市价只减
+  // 只读场所和仅限价执行的 Lighter 均禁止 cx-reb-adl-* 市价只减
   for (const [venue, symbol] of [
     ['DERIBIT', 'DERIBIT_FUTURE_BTC_USD'],
     ['LIGHTER', 'LIGHTER_FUTURE_ETH_USDC'],

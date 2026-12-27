@@ -1,5 +1,5 @@
 import './crossex.css';
-import { koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
+import { hasLighter, koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -30,6 +30,7 @@ type TextField = Exclude<keyof Draft, 'conditions' | 'timed' | 'unit' | 'action'
 function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
+  const lighter = hasLighter(activePair);
   const maker = isMakerMode(draft.mode);
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
@@ -39,8 +40,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const hedgeTag = isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A' ? '市价' : 'IOC';
   const rpiSupportedA = isLegacyPair
     ? state.market.gate.rule?.supportRpi !== false
-    : state.market.gate.rule?.supportRpi === true;
-  const rpiSupportedB = state.market.short.rule?.supportRpi === true;
+    : activePair.legA.venue !== 'LIGHTER' && state.market.gate.rule?.supportRpi === true;
+  const rpiSupportedB = activePair.legB.venue !== 'LIGHTER' && state.market.short.rule?.supportRpi === true;
   const anyRpiSupported = isLegacyPair || rpiSupportedA || rpiSupportedB;
   const makerRpiSupported = makerLeg === 'A' ? rpiSupportedA : rpiSupportedB;
   const rpiHint = !anyRpiSupported
@@ -128,10 +129,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         </div>}
         {isolatedLeg && <Callout tone="warning">所选组合含逐仓合约，仅逐仓、不与全仓互抵保证金。</Callout>}
         <div className="cx-seg cx-modes" role="group" aria-label="执行模式">
-          <button type="button" aria-pressed={draft.mode === 'fok'} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
+          <button type="button" aria-pressed={draft.mode === 'fok'} disabled={lighter} title={lighter ? 'Lighter 永续不支持 FOK' : undefined} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
           <button type="button" aria-pressed={draft.mode === 'maker'} aria-label={'普通 Maker 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'maker' })}>Maker + {hedgeTag}</button>
           <button type="button" aria-pressed={draft.mode === 'rpi'} disabled={!anyRpiSupported} title={anyRpiSupported ? undefined : '当前组合两条腿均不支持 RPI 挂单'} aria-label={'RPI 挂单 + ' + hedgeTag + ' 对冲'} onClick={selectRpi}>RPI + {hedgeTag}</button>
         </div>
+        {lighter && <small className="muted">Lighter 永续支持普通挂单和限价 IOC 对冲，不支持双 FOK。</small>}
         {maker && <div className="cx-line">
           <b>挂单腿（Maker）</b>
           <div className="cx-seg" role="group" aria-label="挂单腿">

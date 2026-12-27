@@ -1141,7 +1141,7 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
     requests++;
     throw new Error('unexpected network');
   });
-  for (const v of ['DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN'] as const) {
+  for (const v of ['DERIBIT', 'ASTER', 'KRAKEN'] as const) {
     const symbol = v + '_FUTURE_BTC_' + (v === 'KRAKEN' ? 'USD' : v === 'ASTER' ? 'USDT' : 'USDC');
     const leg = { venue: v, symbol, side: 'LONG' as const };
     const pair = parsePairConfig({ ...EWY_PAIR, legB: leg });
@@ -1161,6 +1161,21 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
       side: 'BUY', tif: 'FOK', reduceOnly: false }), OrderRejected);
   }
   assert.equal(requests, 0);
+
+  const lighter = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' } as const;
+  const bybit = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' } as const;
+  for (const [legA, legB] of [[lighter, bybit], [bybit, lighter]] as const) {
+    const pair = parsePairConfig({ ...EWY_PAIR, legA, legB, ratio: '1', ratioMode: 'qty' });
+    for (const action of ['open', 'close'] as const) {
+      for (const mode of [undefined, 'fok'] as const) {
+        assert.throws(() => parsePlan(basePlan({ pair, action, mode })), /Lighter 不支持双 FOK/);
+      }
+      assert.equal(parsePlan(basePlan({ pair, action, mode: 'maker' })).mode, 'maker');
+      const makerLeg = legA.venue === 'LIGHTER' ? 'A' : 'B';
+      assert.throws(() => parsePlan(basePlan({ pair, action, mode: 'rpi', makerLeg })), /Lighter 不支持 RPI/);
+      assert.equal(parsePlan(basePlan({ pair, action, mode: 'rpi', makerLeg: makerLeg === 'A' ? 'B' : 'A' })).mode, 'rpi');
+    }
+  }
 
   // P1-14: estimatePairBatchUsd 对同标的 1:1 (qty) 返回单边 1x（修复 makerLeg='B' 2x 双扣）
   const singleSide = estimatePairBatchUsd(LEGACY_PAIR, '10', '100', '100', '1', '1');

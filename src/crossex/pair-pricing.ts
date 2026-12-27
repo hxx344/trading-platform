@@ -1,7 +1,8 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
-import { koreaPair } from './pair.ts';
+import { lighterOrderIssue } from './lighter-rules.ts';
+import { hasLighter, lighterModeIssue, koreaPair } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
@@ -255,6 +256,10 @@ export function computePairPricing(
     roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
   };
 
+  const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
+  if (modeIssue) result.errors.push(modeIssue);
+  if (hasLighter(pair) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
+      qB.symbol !== legB.symbol || qB.venue !== legB.venue)) result.errors.push('盘口与所选合约不匹配');
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
     result.errors.push('原生合约与除息授权不一致');
   quoteErrors(qA, now, opening, result, labelA);
@@ -463,6 +468,13 @@ export function computePairPricing(
     result.gateLimit = limitA.toFixed();
     result.shortLimit = limitB.toFixed();
     result.shortEstimate = fillB?.last.toFixed() ?? null;
+  }
+
+  for (const [q, qty, limit] of [[qA, nextA, result.gateLimit], [qB, nextB, result.shortLimit]] as const) {
+    if (limit && q.venue === 'LIGHTER') {
+      const issue = lighterOrderIssue(q, qty.toFixed(), limit, !opening);
+      if (issue) result.errors.push(issue);
+    }
   }
 
   if ((!makerMode || makerLeg === 'B') && fillA) {

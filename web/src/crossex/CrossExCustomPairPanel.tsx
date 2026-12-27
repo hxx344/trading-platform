@@ -96,7 +96,7 @@ function LegPicker({
       {!value.symbol && <option value="">请选择合约…</option>}
       {items.map(it => (
         <option key={it.symbol} value={it.symbol}>
-          {it.base}/{it.quote} · {it.symbol}{!isTradingVenue(it.venue) ? ' · 仅供查看行情' : ` · ${it.defaultLeverage}×${it.supportCross ? ' · 全仓' : ' · 仅逐仓'}${it.supportRpi ? ' · RPI' : ''}${!it.maxLimit || !it.maxMarket ? ' · 缺少单笔上限，仅供查看行情' : ''}`}
+          {it.base}/{it.quote} · {it.symbol}{!isTradingVenue(it.venue) ? ' · 仅供查看行情' : ` · ${it.defaultLeverage}×${it.supportCross ? ' · 全仓' : ' · 仅逐仓'}${it.supportRpi ? ' · RPI' : ''}${it.venue === 'LIGHTER' ? ' · 限价交易' : !it.maxLimit || !it.maxMarket ? ' · 缺少单笔上限，仅供查看行情' : ''}`}
         </option>
       ))}
     </select>
@@ -184,6 +184,6 @@ export function CrossExCustomPairPanel({
       <button type="button" className="button primary" onClick={applyCustom}>应用组合</button>
     </div>
     {customErr && <small className="cx-warn" role="alert">{customErr}</small>}
-    <small className="muted">目录来自 Gate CrossEx 永续清单，已接入 {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Lighter、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
+    <small className="muted">目录来自 Gate CrossEx 永续清单，已接入 {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
   </div>;
 }

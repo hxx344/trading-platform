@@ -37,7 +37,18 @@ function makeJob(pair: PairConfig, at: number): Job {
   };
 }
 
-function fixture(t: TestContext) {
+const defaultPair = left;
+const lighterPair: PairConfig = {
+  id: 'lighter-trump', ratioMode: 'qty', ratio: '1',
+  legA: { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' },
+  legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' },
+};
+
+function fixture(t: TestContext, left = defaultPair) {
+  const right: PairConfig = { ...left, id: 'b', legB: left === defaultPair
+    ? { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' }
+    : { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_TRUMP_USDT', side: 'SHORT' } };
+  const hit = left.legA.symbol, x = left.legB.symbol, y = right.legB.symbol, secondary = digest(pairKey(right));
   const dir = mkdtempSync(join(tmpdir(), 'cx-portfolio-adl-'));
   let time = 1_800_000_000_000, writer = true;
   const now = () => time;
@@ -52,12 +63,15 @@ function fixture(t: TestContext) {
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
     ask: '100.01', bid: '99.99', asks: [['100.01', '200']], bids: [['99.99', '200']], funding: null,
     nextFunding: null, ruleAt: time, capacityAt: time, capacity: null, capacityError: null, error: null,
+    ...(leg.venue === 'LIGHTER' ? { bookSpec: { at: time, native: 'TRUMP:15', value: '1',
+      lighter: { minQuote: '10', maxQuote: '2000', maxPrice: '100000', maxBase: '1000', reduceOnly: false } } } : {}),
     rule: { tick: '0.01', min: '0.1', step: flags.invalidStep && leg.symbol === hit ? '3' : '0.1',
       minNotional: '5', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '5', supportRpi: true,
       tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.01', deduction: '0' }] },
   });
   const account = (): Account => ({
     at: time, uid, positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {},
+    ...(left === lighterPair ? { assetPrices: { USDC: '1' } } : {}),
     initialMargin: '10', equity: '100000', available: '90000', openBlocked: null,
     leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [hit]: '5', [x]: '5', [y]: '5' },
   });
@@ -267,6 +281,85 @@ test('共享 ADL 写入失败不留下分配或唤醒，冲突、超额、反向
     assert.equal(f.a.book.state.adl?.incident?.status, 'review', problem);
     assert.equal(ownedQtyFor(f.a.book.state, hit), '6');
     assert.equal(f.orders.length, 0);
+  }
+});
+
+test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原批差额，保留共享仓位', async t => {
+  for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {
+    const f = fixture(t, lighterPair);
+    f.generic(maker, close);
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    const a = lighterPair.legA.symbol, b = lighterPair.legB.symbol;
+    assert.deepEqual(f.orders.map(o => [o.symbol, o.tif, o.reduceOnly, o.filled]),
+      [[maker === 'A' ? a : b, 'POC', close, '10'], [maker === 'A' ? b : a, 'IOC', close, '3']], f.a.book.state.job?.message);
+    f.restart();
+    f.flags.fill = o => o.qty;
+    await f.recover();
+    const last = f.orders.at(-1)!;
+    assert.deepEqual([last.symbol, last.qty, last.reduceOnly, last.tif],
+      [maker === 'A' ? b : a, '7', close, maker === 'A' ? 'FOK' : 'IOC'], f.a.book.state.job?.message);
+    assert.equal(f.a.book.state.job?.done, '10');
+    assert.equal(f.a.book.state.job?.batches, 1);
+    assert.equal(ownedQtyFor(f.b.book.state, a), '10');
+    await f.recover();
+    assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('Lighter 只减回退使用专属批号，部分补差再次重启后按原进度，丢回执不重发', async t => {
+  for (const problem of ['rollback', 'lost', 'partial'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic(problem === 'rollback' ? 'A' : 'B');
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    f.flags.hidden = problem === 'lost';
+    f.flags.blocked = problem === 'rollback';
+    f.flags.fill = o => problem === 'partial' ? '2' : o.qty;
+    for (let i = 0; i < 4 && f.orders.length < 3; i++) await f.recover();
+    const o = f.orders[2]!;
+    assert.ok(o, f.a.book.state.job?.message);
+    assert.deepEqual([o.venue, o.tif, o.qty], ['LIGHTER', 'IOC', '7']);
+    if (problem === 'rollback') {
+      assert.match(o.text, /^cx-br-/);
+      assert.ok(o.reduceOnly);
+      assert.equal(f.a.book.state.job!.done, '3');
+      assert.equal(ownedQtyFor(f.b.book.state, o.symbol!), '10');
+    } else {
+      f.restart();
+      f.flags.fill = next => next.qty;
+      for (let i = 0; i < 4; i++) await f.recover();
+      if (problem === 'lost') {
+        assert.equal(f.orders.length, 3);
+        assert.equal(f.a.book.state.job!.pending?.text, o.text);
+        assert.ok(f.lookups.slice(-4).every(text => text === o.text));
+      } else {
+        assert.deepEqual(f.orders.slice(2).map(next => next.qty), ['7', '5']);
+        assert.equal(f.a.book.state.job!.done, '10');
+      }
+    }
+  }
+});
+
+test('Lighter 规格、汇率或容量失效不得发首单，对冲前新限额不足则保留残腿', async t => {
+  for (const problem of ['fx', 'cap', 'spec', 'reduce', 'hedge'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('B');
+    if (problem === 'fx') f.flags.changeAccount = a => { delete a.assetPrices; };
+    f.flags.changeQuote = q => {
+      if (q.venue !== 'LIGHTER') return;
+      if (problem === 'cap') q.capacity = '0';
+      if (problem === 'spec') delete q.bookSpec;
+      if (problem === 'reduce') q.bookSpec!.lighter!.reduceOnly = true;
+      if (problem === 'hedge' && f.orders.length) q.bookSpec!.lighter!.maxQuote = '1';
+    };
+    await executePairBatch(f.a.runtime);
+    assert.equal(f.orders.length, problem === 'hedge' ? 1 : 0, problem);
+    if (problem === 'hedge') {
+      assert.equal(f.a.book.state.job?.status, 'review');
+      assert.equal(f.a.book.state.job?.genericRepair?.first?.filled, '10');
+    }
   }
 });
 

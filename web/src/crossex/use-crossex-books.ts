@@ -97,15 +97,15 @@ export function newestChange(now: number, ...observations: (SeenChange | undefin
 export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
-  const marketOnly = rest?.venue && !isTradingVenue(rest.venue);
+  const nativeSpec = rest?.venue && (rest.venue === 'LIGHTER' || !isTradingVenue(rest.venue));
   const validSpec = (s?: BookSpec) => s?.native && s.at <= now + 1000 && now - s.at < 30_000;
   if ((ws?.native && expected?.native && ws.native !== expected.native)
-    || (marketOnly && ws && (!validSpec(spec) || ws.native !== spec?.native))
-    || (marketOnly && recent && expected && !sameSpec(recent, expected))
+    || (nativeSpec && ws && (!validSpec(spec) || ws.native !== spec?.native))
+    || (nativeSpec && recent && expected && !sameSpec(recent, expected))
     || (spec && expected && !sameSpec(spec, expected) && now - spec.at < 30_000)) {
     return { book: null, source: '规格待确认', at: undefined };
   }
-  if (marketOnly && (!validSpec(rest?.bookSpec) || rest?.halted)) {
+  if (nativeSpec && (!validSpec(rest?.bookSpec) || rest?.halted)) {
     return { book: null, source: rest?.halted ? '暂停交易' : '规格不可用', at: rest?.withdrawnAt };
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
@@ -116,8 +116,8 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
     && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
-  const allowRest = !marketOnly || validSpec(rest?.bookSpec);
-  if (rest && (rest.venue === 'HYPERLIQUID' || (marketOnly && allowRest && !rest.bookTimeSource))
+  const allowRest = !nativeSpec || validSpec(rest?.bookSpec);
+  if (rest && (rest.venue === 'HYPERLIQUID' || (nativeSpec && allowRest && !rest.bookTimeSource))
     && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
     return { book: rest, source: 'REST 更新', at: rest.at };
   }

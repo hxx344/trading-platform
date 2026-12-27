@@ -10,7 +10,7 @@ import { historyRowKey } from './history.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { canRestoreClose, intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
+import { canRestoreClose, intentSymbol, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { ALL_VENUES, isAdlRebalanceOrderText, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -346,6 +346,9 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
       case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return { message: 'CrossEx 当前场所或合约不支持 RPI，未切换模式', fatal: true, code: label };
       case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true, code: label };
     }
+  }
+  if (label === 'TRADE_LIGHTER_ORDER_LIMIT_ERROR') {
+    return { message: 'Lighter 下单请求额度不足，请等待额度恢复后重新核对', fatal: true, code: label };
   }
   if (isMakerTif(tif) && POST_ONLY_LABELS.has(label)) return { message: POST_ONLY_REJECTION, fatal: true, code: label };
   if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false, code: label };
@@ -1260,6 +1263,9 @@ function validIntent(intent: Intent): void {
   check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
   check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (intent.venue === 'LIGHTER') {
+    check(parsed.quote === 'USDC' && intent.text.startsWith('cx-') && !isMarketOrder(intent) && (intent.tif === 'IOC' || intent.tif === 'POC'));
+  }
   if (intent.text.startsWith('cx-reb-adl-')) {
     check(isAdlRebalanceOrderText(intent.text) && isTradingVenue(intent.venue)
       && intent.reduceOnly === true && intent.tif === 'IOC');
@@ -1292,7 +1298,8 @@ function validIntent(intent: Intent): void {
   }
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
-  else check(intent.tif === 'IOC' && iocBatch(intent.text));
+  else check(intent.tif === 'IOC' && (iocBatch(intent.text) ||
+    (intent.venue === 'LIGHTER' && intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}$/.test(intent.text))));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }
@@ -2367,7 +2374,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw new OrderRejected('CrossEx 杠杆参数无效');
       }
       const targetSym = symbolOverride ?? (isLegacyVenue(venue) ? symbol(venue) : undefined);
-      if (!targetSym || parseSymbolInfo(targetSym)?.venue !== venue) {
+      if (!targetSym || !isTradingSymbol(venue, targetSym)) {
         throw new OrderRejected('CrossEx 合约参数无效');
       }
       const result = await post('positions/leverage', { symbol: targetSym, leverage });

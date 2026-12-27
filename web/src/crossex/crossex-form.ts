@@ -8,7 +8,7 @@ import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qty
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
+  hasLighter, isTradingSymbol, lighterModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -44,6 +44,9 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig,
 const refusalHints = new Map([
   ...[
     '除息实仓不能与普通任务混合开仓', '除息服务不可用', '除息任务归属已变化', '净值配平仅能由除息计划授权', '收盘配平授权或时段失效',
+    'Lighter 下单请求额度不足，请等待额度恢复后重新核对',
+    'Lighter 不支持双 FOK，请使用 Maker + IOC', 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
+    'Lighter 低于开仓最低名义额', 'Lighter 单笔限额不可用', 'Lighter 当前仅允许减仓', 'Lighter 限价或数量超出合约规格',
     '等待收盘净值', '收盘净值已变化', '除息授权不可用或已执行',
   ].map((s): [string, string] => [s, s + '。']),
   [READ_ONLY_MARKET, '当前组合仅供查看行情，未开放交易。'],
@@ -498,7 +501,7 @@ export const sizeLabel = (base: string) => shareUnit(base) ? '股' : base;
 export function entryDraft(pair?: PairConfig): Draft {
   if (!pair) return DEFAULT_DRAFT;
   const short = pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE';
-  return { ...DEFAULT_DRAFT, pair, short, shortLeverage: short === 'OKX' ? '12' : '20', amount: '' };
+  return { ...DEFAULT_DRAFT, pair, short, mode: hasLighter(pair) ? 'maker' : DEFAULT_DRAFT.mode, shortLeverage: short === 'OKX' ? '12' : '20', amount: '' };
 }
 
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
@@ -780,7 +783,7 @@ export function leverageBarrier(state: State, now: number) {
 }
 
 export function leverageDraft(state: State, venue: Venue, target: string, now: number, symbol?: string) {
-  if (!isTradingVenue(venue) || (symbol !== undefined && parseSymbolInfo(symbol)?.venue !== venue)) {
+  if (!isTradingVenue(venue) || (symbol !== undefined && !isTradingSymbol(venue, symbol))) {
     return { error: '该合约不支持调整杠杆', detail: '', request: null };
   }
   const { account, market, revision } = state;
@@ -1662,6 +1665,8 @@ function marketMatchesDraft(
   const pair = activePairOfDraft(draft);
   const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   if (!isTradingPair(pair)) return { pair, isLegacy, error: READ_ONLY_MARKET };
+  const modeIssue = lighterModeIssue(pair, draft.mode, draft.makerLeg);
+  if (modeIssue) return { pair, isLegacy, error: modeIssue };
   if (isLegacy) {
     if (market.short.venue !== draft.short || market.gate.venue !== 'GATE' ||
         (market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE')) ||

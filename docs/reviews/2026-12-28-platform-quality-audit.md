@@ -1,6 +1,6 @@
 # 全平台深度审查、体验升级与性能优化独立审查记录
 
-2026-12-28，R3。审查范围 `a12624ee..ed1e534f`（初审与三轮增量复核在 `0866969b..440fd8e5` 完成，发版前零冲突变基对齐至最新主线 `a12624ee` / `v0.393.1` 并复跑重叠区全套检查；共 16 笔功能修复、性能优化、跨切片集成与审查闭环提交，覆盖服务安全基础设施、DEX / VarLighter 执行风控、CEX 跨所 / 原生 / 除息执行器、量化链上与绩效归因、全局前端壳层与监控、交易与链上工作台共 6 大域）。回滚到 [v0.393.1](https://github.com/hxx344/trading-platform/releases/tag/v0.393.1)（亦兼容 `v0.392.2` / `v0.392.1` / `v0.391.2`）。全程无 SQLite 表结构变更或 `user_version` 迁移（仅非破坏性 `CREATE INDEX IF NOT EXISTS` 与连接级 `journal_size_limit`），无 `config.json` / `secrets.json` 顶层契约破坏。
+2026-12-28，R3。审查范围 `066fcea9..8945062b`（初审与三轮增量复核在 `0866969b..440fd8e5` 完成，预验修复与第四轮增量复审在 `a12624ee..96d7abf0` 完成，发版前变基对齐至最新主线 `066fcea9` / `v0.394.1` 并复跑 CrossEx Lighter 与回退规则全套检查；共 18 笔功能修复、性能优化、跨切片集成与审查闭环代码提交，覆盖服务安全基础设施、DEX / VarLighter 执行风控、CEX 跨所 / 原生 / 除息执行器、量化链上与绩效归因、全局前端壳层与监控、交易与链上工作台共 6 大域）。回滚到 [v0.394.1](https://github.com/hxx344/trading-platform/releases/tag/v0.394.1)（亦兼容 `v0.393.1` / `v0.392.2` / `v0.392.1` / `v0.391.2`）。全程无 SQLite 表结构变更或 `user_version` 迁移（仅非破坏性 `CREATE INDEX IF NOT EXISTS` 与连接级 `journal_size_limit`），无 `config.json` / `secrets.json` 顶层契约破坏。
 
 ## 涉及路径与风险
 
@@ -12,9 +12,9 @@
 
 ## 审查方式与结论
 
-采用作者上下文完全隔离的独立只读审查：在功能集成基线 `R1_SHA`（`91fe8609`，变基后 `5daa792b`）上按域并行投入 3 名独立只读审查员（`rev-r2-web`、`rev-r3-quant-infra`、`rev-r3-exec`），随后对增量修复依次执行 3 轮全新上下文隔离复核（`rev-inc-1`、`rev-inc-2`、`rev-inc-3`），满足 `docs/code-review.md` 第 6 节全部门槛后收口。
+采用作者上下文完全隔离的独立只读审查：在功能集成基线 `R1_SHA`（`91fe8609`，变基后 `e6d4673c`）上按域并行投入 3 名独立只读审查员（`rev-r2-web`、`rev-r3-quant-infra`、`rev-r3-exec`），随后对增量修复依次执行多轮全新上下文隔离复核（`rev-inc-1`、`rev-inc-2`、`rev-inc-3`、`rev-inc-4`），满足 `docs/code-review.md` 第 6 节全部门槛后收口。
 
-### 1. 首轮三路独立审查（`0866969b..91fe8609`，变基对应 `a12624ee..5daa792b`）
+### 1. 首轮三路独立审查（`0866969b..91fe8609`，变基对应 `066fcea9..e6d4673c`）
 
 合计检出 **P0 2 项、P1 1 项、P2 4 项、P3 2 项**：
 
@@ -33,18 +33,22 @@
 
 首审同时核实通过的关键不变量：Lighter WASM 撤单签名回验与 `orderIndex === null -> unknown`、主流 CEX `403/408/418/429` 归 `unknown -> uncertain` 防重发、Gate 小数张定点解析、平台 L205 `subOwner` 跨库互锁与停用 `oil` 只读围栏、全局急停对 DEX 双边/M2 的完整覆盖、审计日志单调哈希链与滚动锚点校验、`backup.sh`/`restore.sh` 双锁与 `dir_fd + O_NOFOLLOW` 降权归档、`ReadView` 会话隔离与只读令牌独立脱敏缓存、前端零内联样式与首屏安全弹窗同步静态导入、预览倒计时过期锁及四腿防误停契约。
 
-### 2. 三轮增量修复与隔离复核闭环链
+### 2. 多轮增量修复与隔离复核闭环链
 
-1. **第一轮修复 `a6f957dc`（变基后 `c00bb46c`，`FIX1_SHA`）与独立复审 `rev-inc-1`**：
+1. **第一轮修复 `a6f957dc`（变基后 `2b79d432`，`FIX1_SHA`）与独立复审 `rev-inc-1`**：
    - `a6f957dc` 逐项修复首审全部 9 项发现并补齐 7 个测试文件的失败路径回归。
    - `rev-inc-1` 独立复审 `91fe8609..a6f957dc`：**核销 8/9 项（P0=0, P2=0, P3=0）**，检出 **P1 1 项**：`clearLiveAttention` 在 `hasSlowOpenOrder` 与 `Promise.all([readSlowPosition, readHedgePosition])` 两段网络 `await` 期间未持有 `pairActionLocks.add(pairKey)`，且返回后写盘前未复验现场基线。
-2. **第二轮修复 `f2524461`（变基后 `068349d5`，`FIX2_SHA`）与独立复审 `rev-inc-2`**：
+2. **第二轮修复 `f2524461`（变基后 `6cf85256`，`FIX2_SHA`）与独立复审 `rev-inc-2`**：
    - `f2524461` 为 `clearLiveAttention` 补齐 `trackLiveTask` 排空管理、`pairActionLocks` 跨 `await` 互斥锁、写盘前基线复验及 4 组并发失败路径断言。
    - `rev-inc-2` 独立复审 `a6f957dc..f2524461`：**核销 `#110 P1` 跨 `await` 持锁与基线复验**，检出 `f2524461` 为兼容 L091 待核单新增的 `isZeroFillPendingReconcile` 豁免分支存在 **P0 1 项**（未向远端强验 `queryOrderStatus` / `fetchSlowFillsWindow` 零成交终态且保留未终结单在队，存在迟到查回成交盲发裸 IOC 与带底仓 `preOrderSlowPosQty` 无限重锁风险）。
-3. **状态机对齐方案与第三轮修复 `440fd8e5`（变基后 `ed1e534f`，`FIX3_SHA`）及高深度终审 `rev-inc-3`**：
+3. **状态机对齐方案与第三轮修复 `440fd8e5`（变基后 `68a43a84`，`FIX3_SHA`）及高深度复审 `rev-inc-3`**：
    - 按 `docs/code-review.md` 第 6 节停下对齐核心状态机不变式：`clearLiveAttention(pairKey)` 成功移除 `attentionByPair[pairKey]` 后，`liveOrdersByCloid` 中该配对必须 **100% 清空归档（零残留未终结单）**；任何无法在持锁期内（且严守 L091 先查单/查成交/查活跃列表、最后现读双腿实仓顺序）向远端证明权威零成交终态的未终结单，一律 `409` fail-closed 拒绝。
    - `440fd8e5` 纳入 `cancel:<cloid>` 锁检查与 `reconcileSingleLiveOrderBody` 非 `force` 定时分支遇锁让路，实现持锁期远端零成交终态强制取证与提交事务内 `finalizeLiveOrderIfSettled` 原子归档出队，并补齐 `cancel` 锁、在簿 `working: true`、崩溃恢复远端已成交零裸 IOC 及带非零底仓缩放归档回归测试。
-   - `rev-inc-3` 高深度独立终审 `f2524461..440fd8e5`：**终审通过（`P0=0, P1=0, P2=0, P3=0`）**，首审 9/9 项与两轮增量问题 100% 闭环，零新回归，无挂起未修 P2。
+   - `rev-inc-3` 高深度独立复审 `f2524461..440fd8e5`：**通过（`P0=0, P1=0, P2=0, P3=0`）**。
+4. **首轮云端预验 CI 修复 `96d7abf0`（变基后 `a7163001`，`FIX4_SHA`）、第四轮独立复审 `rev-inc-4` 与第五轮修复 `8945062b`（`FIX5_SHA`）**：
+   - 云端预验 Run `52151863972`（`install_full=true`）一次通过 `install (all)`、`watch`、5 片 `web-browser` 与全部 9 组 `platform-systemd`，并在 `check` 及全量单测分片检出 `as-unknown-as-baseline`、极简旧库缺 `jobs.created_at` 列、`#259` 无号候选与 `#106 P1` 直接证据区分、`native-spread/details` 300ms 微缓存禁负缓存与虚拟时钟门控及 3 处测试边界对齐问题；`96d7abf0`（变基后 `a7163001`）予以逐项修复。
+   - `rev-inc-4` 独立复审 `eae9ef64..96d7abf0`：核实 8 项改动无回归，检出 **P1 1 项**（`maker-engine.ts` `loadPersistedLiveState` 逐字段构造 `LiveInFlightUnwind` 时 `slowVenue` 漏掉 `'xyz'` 导致重启后 L205 场所锁漂移为 `'entropy'`）与 **P2 1 项**（`rebalance.ts` `resolvePendingRebalance` 满 120s 兜底未排除本轮 `lookup()` 查回合法非终态 `OPEN` 活单），并提醒对齐最新主线 `v0.394.1`（`066fcea9`）的 `rollback-rules.ts`。
+   - `8945062b`（`FIX5_SHA`）通过 `isMakerSlowVenue` + `normalizeMakerSlowVenue` + `parseMakerPairKey` 完整保留 `'xyz' | 'hl' | 'entropy'` 未决强平场所锁（并收紧 `Number.isSafeInteger(u.slowClientId)`），在 `resolvePendingRebalance` 增加 `!sawNonTerminal` 保护合法非终态活单，补充两项 R3 单测，并变基合入 `origin/main` `v0.394.1`（`ROLLBACK_KNOWN_RELEASES_THROUGH = 'v0.394.1'`、`ROLLBACK_UNPUBLISHED_TAGS` 收录 `'v0.393.0,v0.394.0'`，保留 CrossEx Lighter `publicAdapter` / `lighterOrderIssue` 与本批 `supportsQuote` / `rebalancePositionVersion` 全套契约）。
 
 ## 验收
 

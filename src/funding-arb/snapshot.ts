@@ -3,6 +3,7 @@
 // 以及未开行情监控时的 4 所公开 REST 回退（src/var-screener/external-funding.ts）。
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import {
@@ -108,6 +109,7 @@ export interface FundingArbRawPerpetualQuote {
   fundingRate: number | null;
   fundingIntervalHours: number | null;
   nextFundingAt?: number | null;
+  nextFundingAtUpdatedAt?: number;
   fundingAt?: number | null;
   bid?: number | null;
   ask?: number | null;
@@ -204,6 +206,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       if (isExternalQuoteClosedOrFrozen({ ...quote, exchange: normalizedExchange })) continue;
       if (!isTimestampFresh(quote.fundingAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
       if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
+      if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) continue;
       const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
       if (annualized === null) continue;
       const quoteForKey = normalizedExchange === quote.exchange ? quote : { ...quote, exchange: normalizedExchange };
@@ -245,6 +248,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         rate: quote.fundingRate,
         intervalHours: roundInterval(quote.fundingIntervalHours),
         nextFundingAt,
+        ...(quote.nextFundingAtUpdatedAt === undefined ? {} : { nextFundingAtUpdatedAt: quote.nextFundingAtUpdatedAt }),
         fundingAt: quote.fundingAt!,
         bid: validBook ? bid : null,
         ask: validBook ? ask : null,
@@ -285,8 +289,9 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       for (const item of list) {
         if (!isFundingArbVenueId(item.venue) || item.venue === 'variational') continue;
         const vStatus = statusByVenue.get(item.venue);
-        const obsAt = vStatus ? vStatus.updatedAt : ext.summary.updatedAt;
+        const obsAt = item.observedAt ?? (vStatus ? vStatus.updatedAt : ext.summary.updatedAt);
         if (!isTimestampFresh(obsAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
+        if (now >= fundingRateExpiresAt(obsAt, item.intervalHours, item.nextAt)) continue;
         const restSpreadFresh = isTimestampFresh(obsAt, now, EXTERNAL_BOOK_STALE_MS);
         const restSpreadBps = restSpreadFresh ? item.spreadBps ?? null : null;
         const leg: FundingArbVenueLeg = {
@@ -559,6 +564,7 @@ export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number
     for (const leg of legs) {
       const isVar = leg.venue === 'variational';
       const fundingTtl = isVar ? VAR_SNAPSHOT_STALE_MS : EXTERNAL_FUNDING_STALE_MS;
+      bound(fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt) - 1);
       if (leg.fundingAt <= now + 5_000 && now - leg.fundingAt <= fundingTtl) bound(leg.fundingAt + fundingTtl);
       else if (leg.fundingAt > now + 5_000) bound(leg.fundingAt - 5_001);
       if (leg.bidAskAt !== null) {
@@ -623,7 +629,7 @@ export function snapshotsDataEqual(a: FundingArbMarketSnapshot, b: FundingArbMar
       if (
         x.venue !== y.venue || x.contractSymbol !== y.contractSymbol || x.quoteCurrency !== y.quoteCurrency
         || x.annualized !== y.annualized || x.rate !== y.rate || x.intervalHours !== y.intervalHours
-        || x.nextFundingAt !== y.nextFundingAt || x.fundingAt !== y.fundingAt
+        || x.nextFundingAt !== y.nextFundingAt || x.nextFundingAtUpdatedAt !== y.nextFundingAtUpdatedAt || x.fundingAt !== y.fundingAt
         || x.bid !== y.bid || x.ask !== y.ask || x.mark !== y.mark
         || x.bidAskAt !== y.bidAskAt || x.spreadAt !== y.spreadAt || x.markAt !== y.markAt
         || x.spreadBps !== y.spreadBps || x.spread1kBps !== y.spread1kBps || x.spread100kBps !== y.spread100kBps

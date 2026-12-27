@@ -13,6 +13,7 @@ import {
 import { canonicalBase } from '../vendor/asset-identity.mjs';
 import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import { contractFeeMaxAgeMs, resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import { isImmutableQuotesSnapshot } from '../monitor/perpetual.ts';
 import { ExchangeResponseError, readJsonResponse } from '../vendor/response.mjs';
 import type {
@@ -86,6 +87,7 @@ export interface ExternalFundingQuote {
   fundingRate: number | null;
   fundingIntervalHours: number | null;
   nextFundingAt: number | null;
+  nextFundingAtUpdatedAt?: number;
   fundingAt?: number | null;
   comparable?: boolean | null;
   assetClass?: string | null;
@@ -265,6 +267,7 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
     if (typeof quote.fundingAt !== 'number' || !Number.isFinite(quote.fundingAt) || quote.fundingAt <= 0) continue;
     if (now - quote.fundingAt > EXTERNAL_FUNDING_STALE_MS || quote.fundingAt > now + 5_000) continue;
     if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
+    if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) continue;
     const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
     if (annualized === null) continue;
     const key = monitorQuoteKey(quote);
@@ -365,7 +368,7 @@ export function parseBinanceBulkFunding(
     if (nextAt === null) continue;
     if (row.time !== undefined && row.time !== null) {
       const rowTime = positiveMs(row.time);
-      if (rowTime === null || rowTime > now + 10_000 || now - rowTime > EXTERNAL_FUNDING_STALE_MS) continue;
+      if (!isTimestampFresh(rowTime, now, EXTERNAL_FUNDING_STALE_MS)) continue;
     }
     const intervalHours = fundingInfo.get(row.symbol) ?? 8;
     const rate = decimal(row.lastFundingRate);
@@ -385,6 +388,7 @@ export function parseBinanceBulkFunding(
       funding: {
         venue: 'binance',
         symbol: row.symbol,
+        ...(row.time == null ? {} : { observedAt }),
         annualized,
         rate,
         intervalHours: roundInterval(intervalHours),
@@ -812,6 +816,8 @@ export function createExternalFundingCollector({
     inflightController = batch;
     try {
       await Promise.allSettled(FALLBACK_VENUE_IDS.map(id => pollOneVenue(id, batch.signal)));
+      // The synchronous history callback below calls snapshot() and must see this batch, even on a warm cache.
+      cachedFallback = null;
       if (!batch.signal.aborted && !closedController.signal.aborted && !isMonitorRunning()) {
         const at = now();
         let anyUpdated = false;
@@ -861,6 +867,7 @@ export function createExternalFundingCollector({
     const bound = (edge: number) => { if (edge >= currentNow && edge < validUntil) validUntil = edge; };
     for (const q of quotes) {
       if (typeof q.fundingAt === 'number' && Number.isFinite(q.fundingAt)) {
+          bound(fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt) - 1);
         if (q.fundingAt <= currentNow + MAX_FUTURE_SKEW_MS && currentNow - q.fundingAt <= EXTERNAL_FUNDING_STALE_MS) {
           bound(q.fundingAt + EXTERNAL_FUNDING_STALE_MS);
         } else if (q.fundingAt > currentNow + MAX_FUTURE_SKEW_MS) {
@@ -997,27 +1004,26 @@ export function createExternalFundingCollector({
         }
         if (fresh) {
           anyAttempted = true;
-          if (bookFresh) {
-            freshMaps.push(state.entries);
-          } else {
-            // 超过 60s 盘口新鲜度后剥离旧一档点差，仅保留 5 分钟内有效的资金费率。
-            const stripped = new Map<string, ExternalVenueFunding>();
-            for (const [k, item] of state.entries) {
-              if (item.spreadBps !== undefined) {
-                const { spreadBps: _dropped, ...rest } = item;
-                stripped.set(k, rest);
-              } else {
-                stripped.set(k, item);
-              }
-            }
-            freshMaps.push(stripped);
+          // A recent batch may contain a nearly expired contract. A stale book only strips the spread.
+          const visible = new Map<string, ExternalVenueFunding>();
+          for (const [k, item] of state.entries) {
+            const source = item.observedAt ?? state.updatedAt!;
+            const end = fundingRateExpiresAt(source, item.intervalHours, item.nextAt);
+            if (source > currentNow + MAX_FUTURE_SKEW_MS) boundFb(source - MAX_FUTURE_SKEW_MS - 1);
+            if (!isTimestampFresh(source, currentNow, EXTERNAL_FUNDING_STALE_MS) || currentNow >= end) continue;
+            boundFb(Math.min(end - 1, source + EXTERNAL_FUNDING_STALE_MS));
+            if (!bookFresh && item.spreadBps !== undefined) {
+              const { spreadBps: _dropped, ...rest } = item;
+              visible.set(k, rest);
+            } else visible.set(k, item);
           }
+          freshMaps.push(visible);
           if (updatedAt === null || state.updatedAt! > updatedAt) updatedAt = state.updatedAt;
           venues.push({
             id: meta.id,
             name: meta.name,
             ok: state.error === null,
-            count: state.entries.size,
+            count: visible.size,
             updatedAt: state.updatedAt,
             error: state.error,
           });

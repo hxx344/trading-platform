@@ -2,6 +2,7 @@
 import type { EquityPriceField, PerpetualExchange, PerpetualPairMode, PerpetualPriceMode, PerpetualQuote, PerpetualSnapshot } from "./perpetual-types.ts";
 import { contractFeeMaxAgeMs, defaultQualityBudget, resolveTakerFee, validFeePercent, type QualityBudget } from "./perpetual-fees.ts";
 import { quoteCurrencyFx, type PerpetualFxSnapshot } from "./perpetual-fx.ts";
+import { fundingRateExpiresAt } from "./perpetual-funding-period.ts";
 
 export interface PerpetualFilters {
   search: string;
@@ -85,9 +86,13 @@ export function quoteIsFresh(quote: Pick<PerpetualQuote, "bidAskAt" | "markAt" |
   return Number.isFinite(timestamp) && Number.isFinite(now) && staleAfterMs > 0 && timestamp > 0 && timestamp <= now + 5_000 && now - timestamp <= staleAfterMs;
 }
 
-export function normalizedFunding8h(quote: Pick<PerpetualQuote, "fundingRate" | "fundingIntervalHours" | "fundingAt">, now?: number): number | null {
+export function normalizedFunding8h(
+  quote: Pick<PerpetualQuote, "fundingRate" | "fundingIntervalHours" | "fundingAt"> & { nextFundingAt?: number | null; nextFundingAtUpdatedAt?: number },
+  now?: number,
+): number | null {
   if (quote.fundingRate === null || !Number.isFinite(quote.fundingRate) || !positive(quote.fundingIntervalHours) || quote.fundingIntervalHours > 168) return null;
   if (now !== undefined && (!Number.isFinite(now) || typeof quote.fundingAt !== "number" || !Number.isFinite(quote.fundingAt) || quote.fundingAt <= 0 || now - quote.fundingAt > 300_000 || quote.fundingAt > now + 5_000)) return null;
+  if (now !== undefined && now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) return null;
   const normalized = quote.fundingRate * 8 / quote.fundingIntervalHours;
   return Number.isFinite(normalized) ? normalized : null;
 }

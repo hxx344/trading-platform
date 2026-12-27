@@ -1,6 +1,7 @@
 // 跨所资金费套利监控（fundingArb）共享类型、口径与纯计算模块（docs/funding-arb.md）。
 // 零 node:* 依赖：供服务端采集/告警与前端懒加载页面共享类型与纯数学逻辑。
 import type { FundingArbBasisProjection } from './basis.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import {
   DEFAULT_FUNDING_ARB_ECONOMICS,
   computeFundingArbEconomics,
@@ -267,6 +268,7 @@ export interface FundingArbVenueLeg {
   rate: number | null;
   intervalHours: number | null;
   nextFundingAt: number | null;
+  nextFundingAtUpdatedAt?: number;
   fundingAt: number;
   bid: number | null;
   ask: number | null;
@@ -1378,7 +1380,8 @@ export function legBookStaleMs(venue: FundingArbVenueId): number {
 }
 
 export function isLegFundingFresh(leg: FundingArbVenueLeg, now: number): boolean {
-  return isFundingArbTimestampFresh(leg.fundingAt, now, legFundingStaleMs(leg.venue));
+  return isFundingArbTimestampFresh(leg.fundingAt, now, legFundingStaleMs(leg.venue))
+    && (isSyntheticSpotVenue(leg.venue) || now < fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt));
 }
 
 export function legBookTimestamp(leg: FundingArbVenueLeg): number | null {

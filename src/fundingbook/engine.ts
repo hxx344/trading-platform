@@ -9,6 +9,7 @@ import { DAY, fundingStats, HOUR, riskAnchor, riskModel, type FundingRecord, typ
 import { matchesContract, missingFunding } from './history.ts';
 import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
 import { confirmedListing, perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
+import { normalizedFunding8h } from '../vendor/perpetual-spreads.ts';
 import { markImmutableView } from '../read-view-server.ts';
 import type { Coverage, FundingBookStore } from './store.ts';
 import type { BookView, LegView, RoundAccount, RoundBase, RoundSummary, RoundView, StateView } from './views.ts';
@@ -18,6 +19,7 @@ export interface SourceQuote {
   exchange: string; symbol: string; base: string; quoteCurrency: string;
   bid: number | null; ask: number | null; mark: number | null; last: number | null;
   fundingRate: number | null; fundingIntervalHours: number | null;
+  fundingAt?: number; nextFundingAtUpdatedAt?: number;
   comparable?: boolean; delisting?: boolean;
   historyIdentity?: string | null; marketId?: number; multiplier?: number; contractUnit?: string; collateralCurrency?: string;
   nextFundingAt?: number | null; listedAt?: number | null;
@@ -92,6 +94,10 @@ const quotePrice = (quote: SourceQuote): number | null => {
   const value = quote.mark ?? (quote.bid !== null && quote.ask !== null ? (quote.bid + quote.ask) / 2 : quote.last);
   return value !== null && Number.isFinite(value) && value > 0 ? value : null;
 };
+function currentFundingApr(quote: SourceQuote, at: number): number | null {
+  const rate = normalizedFunding8h(quote, at);
+  return rate === null || !Number.isFinite(rate * 1095) ? null : rate * 1095;
+}
 const legKey = (venue: string, symbol: string): string => `${venue}:${symbol}`;
 
 type HistoryQuote = SourceQuote & { historyIdentity: string };
@@ -257,9 +263,9 @@ export function createFundingBookEngine(options: EngineOptions) {
     return result;
   }
 
-  function historySources(pick: QuoteLookup): string {
+  function historySources(pick: QuoteLookup, selected = selectedLegs(pick)): string {
     const identity = (quote: HistoryQuote | null) => quote && [quote.historyIdentity, quote.listedAt];
-    return JSON.stringify([[...selectedLegs(pick).values()].map(leg => identity(leg.quote)),
+    return JSON.stringify([[...selected.values()].map(leg => identity(leg.quote)),
       riskBases().map(base => identity(referenceQuote(pick, base)))]);
   }
 
@@ -484,7 +490,7 @@ export function createFundingBookEngine(options: EngineOptions) {
         : due ? `到期结算尚未核实${coverage.error ? `：${coverage.error}` : ''}`
         : !stats ? (hole !== null && hole > at - settings.shortDays * DAY ? '短窗口内有待回补的资金费结算' : '资金费历史还没有覆盖短窗口')
         : !model.bases.includes(base) ? '价格样本不足，没进风险模型' : null;
-      const currentApr = quote.fundingRate !== null && quote.fundingIntervalHours ? quote.fundingRate / quote.fundingIntervalHours * 8760 : null;
+      const currentApr = currentFundingApr(quote, at);
       result.set(id, { key, stats, usable: note === null, view: {
         venue, base, symbol: quote.symbol, price, currentApr, shortApr: stats?.shortApr ?? null, longApr: stats?.longApr ?? null, adjustedApr: stats?.adjustedApr ?? null,
         settlements: stats?.count ?? 0, coverageDays: stats?.coverageDays ?? 0, note,
@@ -752,18 +758,30 @@ export function createFundingBookEngine(options: EngineOptions) {
     state(): StateView {
       const market = source(), running = market?.running() ?? false;
       const pick = !recovery.settings && !recovery.book && running && market ? index(market) : null;
-      if (market && pick && (risk || lastRound) && historySources(pick) !== viewSources) refreshViews(market, pick);
+      const selected = pick && (risk || lastRound) ? selectedLegs(pick) : null;
+      if (market && pick && selected && historySources(pick, selected) !== viewSources) refreshViews(market, pick);
       const problem = recoveryError(), unavailable = problem ?? heldRiskError(risk) ?? heldPriceError(pick) ?? roundError
         ?? (lastRound && store.historyReplanPending() ? '合约身份或参考来源已变化，等待重新采集规划' : null);
       const liveClock = !problem && settings.enabled && running;
       const checkedAt = liveClock ? now() : (lastUpdatedAt ?? (lastUpdatedAt = now()));
+      // The historical statistics belong to the last collection. Live columns use the same contract as the current book.
+      const byLeg = new Map<string, HistoryQuote | null>();
+      if (liveClock && selected) for (const leg of selected.values()) byLeg.set(leg.id, leg.quote);
+      const currentLegs = () => legsView.map(leg => {
+        const quote = byLeg.get(`${leg.venue}|${leg.base}|${leg.symbol}`);
+        const price = quote ? quotePrice(quote) : null;
+        const currentApr = quote ? currentFundingApr(quote, checkedAt) : null;
+        if (price === leg.price && currentApr === leg.currentApr) return leg;
+        return { ...leg, price, currentApr, note: price === null ? leg.note ?? '没有价格'
+          : leg.note === '没有价格' ? '报价已恢复，等待重新采集' : leg.note };
+      });
       if (!liveClock && !book) {
         const key = `${stateVersion}|${running ? 1 : 0}|${solving ? 1 : 0}|${unavailable ?? ''}|${checkedAt}`;
         if (cachedIdleState && cachedIdleState.key === key) return cachedIdleState.value;
         const value = markImmutableView<StateView>({
           running, settings, venues: VENUE_SPECS, collect, roundError: unavailable, recovery: { ...recovery }, solving,
           lastRoundAt: lastRound?.at ?? null, nextRoundAt: null,
-          legs: legsView, risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
+          legs: currentLegs(), risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
           round: unavailable ? null : lastRound, rounds, book: null, checkedAt,
         });
         cachedIdleState = { key, value };
@@ -772,7 +790,7 @@ export function createFundingBookEngine(options: EngineOptions) {
       return markImmutableView<StateView>({
         running, settings, venues: VENUE_SPECS, collect, roundError: unavailable, recovery: { ...recovery }, solving,
         lastRoundAt: lastRound?.at ?? null, nextRoundAt: liveClock ? nextRoundAt : null,
-        legs: legsView, risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
+        legs: currentLegs(), risk: risk ? { bases: risk.bases, vol: risk.vol, corr: risk.corr, samples: risk.samples } : null,
         round: unavailable ? null : lastRound, rounds, book: recovery.book ? null : bookView(pick), checkedAt,
       });
     },

@@ -11,6 +11,7 @@ import { untilAborted } from '../until-aborted.ts';
 import { createOnchainTracker, HEAD_FRESH_MS, ONCHAIN_HEAD_FUTURE_SKEW_MS, transferTags } from './onchain.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { annualizedFundingPct, isFreshPerpTime, normalizeFunding } from './perp.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import {
   createTokenRegimeAlertEngine,
   type TokenRegimeAlertEvalInput,
@@ -439,7 +440,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       // 目录和历史按合约取数，避免为同所 USDC 合约附上 USDT 的持仓和费率。
       const rest = rows.find(r => r.exchange === q.exchange);
       if (rest && rest.symbol !== q.symbol && q.exchange !== 'hyperliquid') continue;
-      const funding = normalizeFunding(q.fundingRate, q.fundingIntervalHours, 'monitor', q.fundingAt, at);
+      const funding = normalizeFunding(q.fundingRate, q.fundingIntervalHours, 'monitor', q.fundingAt, at, q.nextFundingAt, q.nextFundingAtUpdatedAt);
       const existing = byVenue.get(q.exchange);
       if (existing && (existing.fundingRate8h !== null || funding.fundingRate8h === null)) continue;
       // 增量推送中价格和费率分别更新。新费率不会延长旧标记价或盘口的寿命。
@@ -472,7 +473,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const existing = byVenue.get(row.exchange);
       // REST 原值、周期、折算结果和观察时刻必须整组使用；来源不完整时不反推原值或周期。
       const fundingAt = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;
-      const fresh = isFreshPerpTime(fundingAt, at);
+      const fresh = isFreshPerpTime(fundingAt, at)
+        && at < fundingRateExpiresAt(fundingAt, row.fundingIntervalHours ?? null, row.nextFundingAt);
       const fundingRate8h = fresh ? row.fundingRate8h : null;
       const quote: LiveVenueFundingQuote = existing ?? {
         exchange: row.exchange,

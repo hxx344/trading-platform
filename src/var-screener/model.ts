@@ -33,6 +33,8 @@ export interface ExternalVenueFunding {
   rate: number;
   intervalHours: number;
   nextAt: number | null;
+  /** REST 批量应答中的单行来源时间。缺失时使用场所快照的保守时间。 */
+  observedAt?: number;
   /** 外所当前一档买卖点差（bp），盘口缺失或超过新鲜度窗口时省略或为 null。 */
   spreadBps?: number | null;
   /** 外所已核实的单边公开普通档 taker 手续费（bp），未核实时省略或为 null。 */

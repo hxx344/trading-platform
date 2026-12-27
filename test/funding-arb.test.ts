@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
 import { fundingArbHttp } from '../src/funding-arb/http.ts';
-import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
+import { buildFundingArbSnapshot, snapshotExpiryAt, type FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
 import { legIdentity } from '../src/funding-arb/tracking.ts';
 import { FUNDING_ARB_DB_FILE, openFundingArbStore } from '../src/funding-arb/store.ts';
 import {
@@ -22,6 +22,7 @@ import {
   filterAndPaginateOpportunities,
   fundingArbBucketFloor,
   queryStateOpportunities,
+  reageSnapshot,
   type FundingArbSortKey,
   type FundingArbStateQuery,
   type FundingArbVenueLeg,
@@ -97,6 +98,35 @@ function makeVarDetail(overrides: Partial<VarListingDetail['listing']> = {}, ext
     ...extra,
   };
 }
+
+test('资金费快照与缓存同一毫秒跨期，倒计时先到不沿用旧费率，费率先到保留真实零', () => {
+  const start = 1_760_000_000_000, due = start + 1_000;
+  const quote = makeQuote({ fundingAt: start, fundingIntervalHours: 1, nextFundingAt: due + 3_600_000, nextFundingAtUpdatedAt: start + 1 });
+  const build = (now: number) => buildFundingArbSnapshot({ now, monitorRunning: true, monitorQuotes: [quote] });
+  const before = build(due - 1);
+  assert.equal(before.byAsset.get('crypto:CAP')![0]!.annualized, 4.38);
+  assert.equal(snapshotExpiryAt(before, due - 1), due - 1);
+  assert.equal(reageSnapshot(before, due).byAsset.size, 0);
+  assert.equal(build(due).byAsset.size, 0);
+  Object.assign(quote, { fundingAt: due, fundingRate: 0, nextFundingAt: due });
+  assert.equal(build(due).byAsset.get('crypto:CAP')![0]!.annualized, 0);
+});
+
+test('公开资金费回退按合约原时刻判龄，不让本批抓取时间给旧行续期', () => {
+  const now = 1_760_000_000_000, observedAt = now - 299_999;
+  const build = (at: number) => buildFundingArbSnapshot({
+    now: at, monitorRunning: false, monitorQuotes: [],
+    fallbackExternal: {
+      summary: { source: 'public_rest', updatedAt: now, matchedSymbols: 1, venues: [] },
+      byKey: new Map([['crypto:ETH', [{
+        venue: 'binance', symbol: 'ETHUSDT', annualized: 1.095, rate: 0.001,
+        observedAt, intervalHours: 8, nextAt: now + 3_600_000,
+      }]]]),
+    },
+  });
+  assert.equal(build(now + 1).byAsset.get('crypto:ETH')![0]!.fundingAt, observedAt);
+  assert.equal(build(now + 2).byAsset.size, 0);
+});
 
 test('快照归一化：12 所兼容、crypto/equity 严格隔离、计价优先级、L208 新鲜度与 Var 回退', () => {
   const now = 1_760_000_000_000;

@@ -18,6 +18,7 @@ import { createKeepAlivePool, type EthFetchImpl, type KeepAliveHttpPool } from '
 import { discoverLinearContracts } from '../vendor/perpetual-contracts.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { isFreshPerpTime, normalizeFunding } from './perp.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import { logScanPlan } from './onchain.ts';
 import {
   CHAIN_RPC_URLS,
@@ -52,6 +53,7 @@ export interface BulkMarketVenueRow {
   fundingRate8h: number | null;
   fundingAnnualizedPct: number | null;
   fundingAt?: number | null;
+  nextFundingAt?: number | null;
   fundingRateRaw?: number | null;
   fundingIntervalHours?: number | null;
   fundingSource?: string | null;
@@ -422,7 +424,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
   type BinanceFunding = Map<string, ReturnType<typeof normalizeFunding>>;
   const fundingByPoll = new WeakMap<AbortSignal, BinanceFunding>();
   async function fetchBinanceFunding(signal?: AbortSignal, symbol?: string): Promise<BinanceFunding> {
-    type Premium = { symbol?: string; lastFundingRate?: string; time?: number };
+    type Premium = { symbol?: string; lastFundingRate?: string; time?: number; nextFundingTime?: number };
     const [prem, info] = await Promise.all([
       fetchJson<Premium | Premium[]>(
         'https://fapi.binance.com/fapi/v1/premiumIndex' + (symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''),
@@ -441,7 +443,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       const contract = row?.symbol ?? symbol;
       if (!contract || (symbol && symbol !== contract)) continue;
       rates.set(contract, normalizeFunding(
-        toNum(row.lastFundingRate), hours.get(contract), 'binance_funding_info', toNum(row.time), now(),
+        toNum(row.lastFundingRate), hours.get(contract), 'binance_funding_info', toNum(row.time), now(), toNum(row.nextFundingTime),
       ));
     }
     return rates;
@@ -552,6 +554,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
               price24hPcnt?: string;
               fundingRate?: string;
               fundingIntervalHour?: string;
+              nextFundingTime?: string;
               singleOpenInterest?: string;
               singleOpenInterestValue?: string;
               openInterest?: string;
@@ -585,7 +588,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             base,
             price,
             change24hPct: pcnt !== null ? pcnt * 100 : null,
-            ...normalizeFunding(fr, hours, hasTickerHours ? 'bybit_ticker' : 'bybit_instruments', observedAt, now()),
+            ...normalizeFunding(fr, hours, hasTickerHours ? 'bybit_ticker' : 'bybit_instruments', observedAt, now(), toNum(item.nextFundingTime)),
             oiCoin,
             oiUsd,
             volume24hUsd: toNum(item.turnover24h),
@@ -853,7 +856,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           && Math.floor(liveOi.observedAt / step) * step === activeBucket ? liveOi.oiCoin : null;
         const latestOiCoin = currentOi ?? (bars.at(-1)?.bucketTs === activeBucket ? bars.at(-1)?.oiCoin ?? null : null);
         const current = funding?.get(bnSym);
-        const latestFunding8h = current && isFreshPerpTime(current.fundingAt, now()) ? current.fundingRate8h : null;
+        const when = now();
+        const latestFunding8h = current && isFreshPerpTime(current.fundingAt, when)
+          && when < fundingRateExpiresAt(current.fundingAt, current.fundingIntervalHours, current.nextFundingAt) ? current.fundingRate8h : null;
         if (bars.length > 0) {
           const lastBar = bars[bars.length - 1]!;
           if (lastBar.bucketTs === activeBucket && lastBar.oiCoin === null) lastBar.oiCoin = currentOi;

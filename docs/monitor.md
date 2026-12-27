@@ -1,5 +1,9 @@
 # Monitor 模块：实施方案 v1.0
 
+## 结算切换时的费率时效（2026-12-28，R2）
+
+合约价差和资金费排行按费率与结算倒计时各自的源时间判断。已知结算时刻一到，上期费率退出当前差值和排行。仅倒计时前移不刷新费率，新费率先到也不用等待倒计时跟上。零费率有效。无明确结算时刻时仍按原时效判断。历史回看不拿当前时间重判。涉及 `src/vendor/perpetual-{spreads,funding-period}.ts`，不改私有下单保护或持久化格式。回退版本为 v0.396.0。
+
 ## 行情流式 IPC 预检退避、深度复核信号透传与会话/跨稳定币修复（2026-12-27，R2）
 
 - **流式 IPC 预检与首帧前断流退避**（`src/market/server.ts`、`src/market/ipc.ts`、`src/service/remote-monitor.ts`）：`createMarketServer` 在完成 `group.stream` 存在性校验与同步占锁预检后再刷出 `200` 响应头（`system.epoch` 保持立即刷头），使 `400/404/409/503` 以真实 HTTP 状态码与 JSON 返回；`ipc.ts` 对非 `200` 响应不置 `online`；`remote-monitor.ts` 在未收首帧即断流（含同步 `downDuringOpen`）时统一经 `waitRetry()` 指数退避（200ms–3000ms）后再重连。

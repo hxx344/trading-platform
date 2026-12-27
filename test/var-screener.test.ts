@@ -58,6 +58,7 @@ import {
   HYPERLIQUID_INFO_URL,
   annualizeFunding,
   computeBookSpreadBps,
+  createExternalFundingCollector,
   indexMonitorQuotes,
   listingLookupKey,
   normalizeCryptoBase,
@@ -932,6 +933,65 @@ test('外所资金费：年化换算、越界保护、命名空间隔离、monit
   assert.equal(mcdList[0]!.venue, 'gate');
   assert.equal(indexed.byKey.get('crypto:PEPE'), undefined, 'delisting 被过滤');
   assert.equal(indexed.byKey.get('crypto:NVDA'), undefined, 'HIP-3 命名空间不归并');
+});
+
+test('外所监控复用同版缓存时按结算边界撤销旧行，允许费率先于时间表恢复', t => {
+  let clock = T0, version = 1;
+  const due = T0 + 1_000;
+  const quote: ExternalFundingQuote = { exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+    fundingRate: 0.001, fundingIntervalHours: 1, fundingAt: T0, nextFundingAt: due };
+  const source = { running: () => true, quotes: () => [quote], quotesVersion: () => version };
+  const collector = createExternalFundingCollector({ source: () => source, now: () => clock });
+  t.after(() => collector.close());
+  const row = () => collector.snapshot().byKey.get('crypto:BTC')?.[0];
+  assert.equal(row()?.annualized, 8.76);
+  clock = due;
+  assert.equal(row(), undefined);
+  Object.assign(quote, { nextFundingAt: due + 3_600_000, nextFundingAtUpdatedAt: due });
+  version++;
+  assert.equal(row(), undefined);
+  Object.assign(quote, { nextFundingAt: due, fundingAt: due, fundingRate: 0 });
+  version++;
+  assert.equal(row()?.annualized, 0);
+});
+
+test('外所 REST 本轮历史回调读到当前批次，单行来源到龄或结算时仅撤该行', async t => {
+  let clock = T0, rate = '0.001';
+  const sampled: Array<number | undefined> = [];
+  let done = () => {};
+  const collector = createExternalFundingCollector({
+    now: () => clock, log: () => {},
+    fetchImpl: async url => {
+      if (url === BINANCE_FUNDING_INFO_URL) return Response.json([]);
+      if (url !== BINANCE_PREMIUM_INDEX_URL) return new Response('', { status: 503 });
+      return Response.json([
+        { symbol: 'ETHUSDT', lastFundingRate: '0.001', nextFundingTime: T0 + 3_600_000, time: T0 - 299_999 },
+        { symbol: 'ADAUSDT', lastFundingRate: '0.001', nextFundingTime: T0 + 5, time: T0 },
+        { symbol: 'BTCUSDT', lastFundingRate: rate, nextFundingTime: T0 + 3_600_000, time: clock },
+      ]);
+    },
+    onFallbackUpdated: () => {
+      sampled.push(collector.snapshot().byKey.get('crypto:BTC')?.[0]?.rate);
+      done();
+    },
+  });
+  t.after(() => collector.close());
+  const poll = () => new Promise<void>(resolve => { done = resolve; collector.touch(); });
+  assert.equal(collector.snapshot().byKey.size, 0);
+  await poll();
+  assert.deepEqual(sampled, [0.001]);
+  assert.equal(collector.snapshot().byKey.get('crypto:ETH')?.[0]?.observedAt, T0 - 299_999);
+  clock++;
+  assert.equal(collector.snapshot().byKey.size, 3);
+  clock++;
+  assert.equal(collector.snapshot().byKey.size, 2, 'BTC 更新不能给 ETH 续期');
+  clock = T0 + 5;
+  assert.deepEqual([...collector.snapshot().byKey.keys()], ['crypto:BTC']);
+  assert.equal(collector.snapshot().summary.venues.find(v => v.id === 'binance')?.count, 1);
+  rate = '-0.001';
+  clock += EXTERNAL_POLL_MS;
+  await poll();
+  assert.deepEqual(sampled, [0.001, -0.001], '历史回调不能复用上批正费率');
 });
 
 test('外所资金费 REST 解析：Binance 周期缺失不猜 8h、Bybit/Gate/Hyperliquid 过滤规则', () => {

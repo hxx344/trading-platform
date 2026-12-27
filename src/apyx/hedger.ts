@@ -30,6 +30,7 @@ import {
   ApyxPeerOrderPendingError,
   computeSafeCloseShortCap,
   currentStrcSnapshot,
+  strcGtxCancelEvidence,
   unattributedCloseOrderIssue,
   type ApyxL205Coordinator,
   type ApyxL205KnownOrder,
@@ -1382,12 +1383,12 @@ export class ApyxStrcHedger {
             }
             await this.sleep(GTX_MAKER_WAIT_MS, signal);
             // P1-4（L084/P1-8）：即使等待期 signal 已中止，仍用独立 3s 未中止控制器尽责撤销静置 LIMIT_GTX 挂单，防残留挂单触发 L205/停机
-            let canceledTerminal: OrderReport | null = null;
+            let cancelReport: OrderReport | null = null;
             const cancelCtrl = new AbortController();
             const cancelTimer = setTimeout(() => cancelCtrl.abort(new DOMException('GTX Maker 撤单超时', 'TimeoutError')), 3_000);
             cancelTimer.unref?.();
             try {
-              canceledTerminal = await this.binance.cancel(this.binding, gtxReq, {
+              cancelReport = await this.binance.cancel(this.binding, gtxReq, {
                 signal: cancelCtrl.signal,
                 remoteId: resting.remoteId,
                 expectedAssetClass: 'equity',
@@ -1396,30 +1397,23 @@ export class ApyxStrcHedger {
             } catch { /* fall through to reconcile */ } finally {
               clearTimeout(cancelTimer);
             }
-            if (canceledTerminal?.terminal) {
+            if (cancelReport) {
               const cAt = this.now();
-              const cFilled = canceledTerminal.filledQuantity;
-              const cAvg = canceledTerminal.averagePrice ?? resting.avgPrice;
-              const cFee = !isZero(cFilled) && cAvg ? estimatedStrcFeeUsd(mul(cFilled, cAvg)) : resting.feeUsd;
-              const st: ApyxHedgeRecord['status'] = canceledTerminal.status === 'filled' ? 'filled'
-                : !isZero(cFilled) ? 'partial' : 'canceled';
-              let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
               try {
-                saved = this.store.saveHedgeAndAccruePosition({
-                  ...resting, filledQty: cFilled, avgPrice: cAvg, feeUsd: cFee, status: st, remoteId: canceledTerminal.remoteId, ackAt: cAt, error: null,
-                }, cAt);
+                resting = this.store.saveHedgeAndAccruePosition({
+                  ...resting, ...strcGtxCancelEvidence(resting, cancelReport, cAt),
+                }, cAt).hedge;
               } catch (dbErr) {
-                const reason = this.handleDbWriteFailure(clientOrderId, `GTX 撤单终态回执(filled=${cFilled})`, dbErr);
+                const reason = this.handleDbWriteFailure(clientOrderId, 'GTX 撤单回执', dbErr);
                 return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
               }
-              countOrder(saved.hedge);
+            }
+            if (cancelReport?.terminal || signal.aborted) {
+              countOrder(resting);
               if (signal.aborted) {
                 return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
               }
             } else {
-              if (signal.aborted) {
-                return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
-              }
               const recov = await this.reconcileUnknownHedge(resting, gtxReq, positionId, signal, false, true);
               countOrder(recov.hedge);
               if (signal.aborted) {
@@ -1444,13 +1438,13 @@ export class ApyxStrcHedger {
                   return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
                 }
               } else {
-                let canceledTerminal: OrderReport | null = null;
+                let cancelReport: OrderReport | null = null;
                 if (typeof this.binance.cancel === 'function') {
                   const cancelCtrl = new AbortController();
                   const cancelTimer = setTimeout(() => cancelCtrl.abort(new DOMException('GTX Maker 中止尽责撤单超时', 'TimeoutError')), 3_000);
                   cancelTimer.unref?.();
                   try {
-                    canceledTerminal = await this.binance.cancel(this.binding, gtxReq, {
+                    cancelReport = await this.binance.cancel(this.binding, gtxReq, {
                       signal: cancelCtrl.signal,
                       remoteId: null,
                       expectedAssetClass: 'equity',
@@ -1460,20 +1454,16 @@ export class ApyxStrcHedger {
                     clearTimeout(cancelTimer);
                   }
                 }
-                if (canceledTerminal?.terminal) {
+                if (cancelReport) {
                   const cAt = this.now();
-                  const cFilled = canceledTerminal.filledQuantity;
-                  const cAvg = canceledTerminal.averagePrice ?? gtxRec.avgPrice;
-                  const cFee = !isZero(cFilled) && cAvg ? estimatedStrcFeeUsd(mul(cFilled, cAvg)) : gtxRec.feeUsd;
-                  const st: ApyxHedgeRecord['status'] = canceledTerminal.status === 'filled' ? 'filled'
-                    : !isZero(cFilled) ? 'partial' : canceledTerminal.status === 'rejected' ? 'rejected' : 'canceled';
                   let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
                   try {
+                    const latest = this.store.getHedge(clientOrderId) ?? gtxRec;
                     saved = this.store.saveHedgeAndAccruePosition({
-                      ...gtxRec, filledQty: cFilled, avgPrice: cAvg, feeUsd: cFee, status: st, remoteId: canceledTerminal.remoteId, ackAt: cAt, error: null,
+                      ...latest, ...strcGtxCancelEvidence(latest, cancelReport, cAt),
                     }, cAt);
                   } catch (dbErr) {
-                    const reason = this.handleDbWriteFailure(clientOrderId, `GTX 中止撤单终态(filled=${cFilled})`, dbErr);
+                    const reason = this.handleDbWriteFailure(clientOrderId, 'GTX 中止撤单回执', dbErr);
                     return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
                   }
                   countOrder(saved.hedge);
@@ -2076,33 +2066,17 @@ export class ApyxStrcHedger {
             } catch { /* next query will re-check */ } finally {
               clearTimeout(cancelTimer);
             }
-            if (cancelRep?.terminal) {
+            if (cancelRep) {
               const ct = this.now();
-              const cFilled = cancelRep.filledQuantity;
-              const cAvg = cancelRep.averagePrice ?? current.avgPrice;
-              const cFee = !isZero(cFilled) && cAvg ? estimatedStrcFeeUsd(mul(cFilled, cAvg)) : current.feeUsd;
-              const cStatus: ApyxHedgeRecord['status'] =
-                cancelRep.status === 'filled' ? 'filled'
-                  : !isZero(cFilled) ? 'partial'
-                    : cancelRep.status === 'rejected' ? 'rejected'
-                      : 'canceled';
-              let settledGtx: { hedge: ApyxHedgeRecord; deltaQty: string };
               try {
-                settledGtx = this.store.saveHedgeAndAccruePosition({
-                  ...current,
-                  filledQty: cFilled,
-                  avgPrice: cAvg,
-                  feeUsd: cFee,
-                  status: cStatus,
-                  remoteId: cancelRep.remoteId,
-                  ackAt: ct,
-                  error: null,
-                }, ct);
+                current = this.store.saveHedgeAndAccruePosition({
+                  ...current, ...strcGtxCancelEvidence(current, cancelRep, ct),
+                }, ct).hedge;
               } catch (dbErr) {
-                const reason = this.handleDbWriteFailure(current.clientOrderId, `核查 GTX 撤单终态(filled=${cFilled})`, dbErr);
+                const reason = this.handleDbWriteFailure(current.clientOrderId, '核查 GTX 撤单回执', dbErr);
                 return { settled: false, hedge: current, reason };
               }
-              return { settled: true, hedge: settledGtx.hedge, reason: null };
+              if (cancelRep.terminal) return { settled: true, hedge: current, reason: null };
             }
           }
           continue;

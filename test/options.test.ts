@@ -508,6 +508,57 @@ test('期权 IOC 兜底：撤单时或等待期间晚到的逐笔先于委托更
   });
 });
 
+test('期权 IOC 兜底：同号实成一张但缺费的逐笔随后消失，空页与重启均不放行，原编号明细补齐后只记一张', async () => {
+  const s = setup({ marketFallback: true, orderTimeoutMs: 600 });
+  const symbol = symbolOf(116000, 'C'), key = `${symbol}|Buy`;
+  s.fake.modes.set(symbol, 'rest');
+  const original = () => [...s.fake.orders.values()].find(order => order.symbol === symbol)!;
+  let badReads = 0;
+  s.hooks.reply = (url, init) => {
+    const order = original();
+    if (!order) return;
+    if (url.pathname === '/v5/order/cancel' && String(init.body).includes(order.link) && order.status === 'New') {
+      s.fake.fillRemaining(order);
+      Object.assign(order, { status: 'Cancelled', cumExecQty: '0' });
+    }
+    if (url.pathname !== '/v5/execution/list' || url.searchParams.get('orderLinkId') !== order.link) return;
+    const fill = s.fake.executions.find(row => row.orderLinkId === order.link);
+    const list = fill && badReads++ === 0 ? [{ ...fill, execFee: undefined }] : [];
+    return ok({ category: 'option', list, nextPageCursor: '' });
+  };
+  try {
+    const { started } = await open(s, { minNetIncomeUsd: 0 });
+    await finished(s, started.taskId);
+    const order = original();
+    assert.ok(badReads >= 2, '第一轮明细缺费，后续明细为空');
+    assert.equal(s.fake.positions.get(key)?.size, 1);
+    assert.equal(s.fake.creates, 2, '不补买，不卖出');
+    assert.equal(s.store.executions().some(row => row.orderLinkId === order.link), false);
+    const seen = s.fake.executions.find(row => row.orderLinkId === order.link)!;
+    assert.deepEqual((s.store.load() as OptionsState).journal[order.link]!.incompleteExecutions, [{ execId: seen.execId, execQty: 1 }]);
+    assert.equal(s.engine.state().journal[order.link]!.terminal, false);
+    assert.equal(s.engine.state().tasks[started.taskId]!.status, 'recovery_needed');
+    await s.engine.close();
+    const restarted = s.make(s.store);
+    try {
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().journal[order.link]!.terminal, false);
+      await assert.rejects(restarted.createPlan({ operation: 'open' }), refused('orders_unresolved'));
+      Object.assign(order, { status: 'Filled', cumExecQty: '1' });
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().journal[order.link]!.terminal, false, '缺失的已见逐笔仍须核清');
+      s.hooks.reply = undefined;
+      await restarted.reconcileOnce();
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().journal[order.link]!.terminal, true);
+      assert.equal((s.store.load() as OptionsState).journal[order.link]!.incompleteExecutions, undefined);
+      assert.equal(restarted.state().tracked.sizes[key], '1');
+      assert.deepEqual(s.store.executions().filter(row => row.orderLinkId === order.link).map(row => row.execQty), [1]);
+      assert.equal(s.fake.creates, 2);
+    } finally { await restarted.close(); }
+  } finally { await s.engine.close(); s.dispose(); }
+});
+
 test('期权 IOC 兜底：原单逐笔尾页失败或部分明细未齐时不补单，核清后按原号记入半张', async t => {
   for (const missing of [false, true]) await t.test(missing ? '缺失半张明细' : '尾页读取失败', async () => {
     const s = setup({ marketFallback: true, orderTimeoutMs: 1_000 });
@@ -675,7 +726,9 @@ test('期权恢复：成交多次 503 前已保存委托累计 0.5，重启拒�
     await assert.rejects(restarted.createPlan({ operation: 'open' }), refused('orders_unresolved'));
     Object.assign(order, { status: 'PartiallyFilledCanceled', cumExecQty: '0.5' });
     let reads = 0;
+    const trace: string[] = [];
     s.hooks.reply = url => {
+      if (url.searchParams.get('orderLinkId') === order.link) trace.push(url.pathname);
       if (url.pathname === '/v5/execution/list' && url.searchParams.get('orderLinkId') === order.link) {
         reads++;
         return response.then(() => ok({ category: 'option', list: s.fake.executions.filter(row => row.orderLinkId === order.link), nextPageCursor: '' }));
@@ -688,14 +741,65 @@ test('期权恢复：成交多次 503 前已保存委托累计 0.5，重启拒�
     const nextSampler = restarted.performanceTick();
     await new Promise(resolve => setTimeout(resolve, 35)); // longer than five of the fake reconciliation polls
     assert.equal(restarted.state().journal[order.link]!.terminal, false);
+    assert.equal(reads, 1, '并发采样只能有一次在途请求');
+    const after = trace.length;
     release();
     await Promise.all([sampler, nextSampler, recovery]);
-    assert.equal(reads, 1);
+    assert.equal(reads, 2, '在途采样收齐后独立复核一次');
+    assert.deepEqual(trace.slice(after), ['/v5/order/realtime', '/v5/order/history', '/v5/execution/list']);
     const confirmed = restarted.state().journal[order.link]!;
     assert.deepEqual([confirmed.terminal, confirmed.status, confirmed.filledQty], [true, 'partial', '0.5']);
     assert.equal(restarted.state().tracked.sizes[key], '0.5');
     assert.equal(restarted.state().tasks[started.taskId]!.status, 'partial');
     await restarted.close();
+  } finally { release(); await s.engine.close(); s.dispose(); }
+});
+
+test('期权恢复：撤前在途的空成交页不能证明撤后零成交，原号复查捕获迟到的一张', async () => {
+  const s = setup({ orderTimeoutMs: 600 });
+  const symbol = symbolOf(116000, 'C'), key = `${symbol}|Buy`;
+  s.fake.modes.set(symbol, 'rest');
+  const original = () => [...s.fake.orders.values()].find(order => order.symbol === symbol)!;
+  s.hooks.reply = (url, init) => {
+    if (url.pathname === '/v5/order/cancel' && String(init.body).includes(symbol)) return fail(10016, 503);
+    if (url.pathname.startsWith('/v5/order/') && url.searchParams.get('symbol') === symbol) return ok({ category: 'option', list: [], nextPageCursor: '' });
+  };
+  let release = () => {};
+  const stale = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const { started } = await open(s, { minNetIncomeUsd: 0 });
+    await finished(s, started.taskId);
+    await s.engine.close();
+    const order = original(), restarted = s.make(s.store);
+    let reads = 0;
+    s.hooks.reply = (url, init) => {
+      if (url.pathname === '/v5/order/cancel' && String(init.body).includes(order.link) && order.status === 'New') {
+        s.fake.fillRemaining(order);
+        Object.assign(order, { status: 'Cancelled', cumExecQty: '0' });
+      }
+      if (url.pathname === '/v5/execution/list' && url.searchParams.get('orderLinkId') === order.link && ++reads === 1) {
+        return stale.then(() => ok({ category: 'option', list: [], nextPageCursor: '' }));
+      }
+    };
+    try {
+      const sample = restarted.performanceTick();
+      await until(() => reads === 1);
+      const offset = s.fake.calls.length, recovery = restarted.reconcileOnce();
+      await until(() => s.fake.calls.slice(offset).some(call => call.path === '/v5/order/history' && call.params.get('orderLinkId') === order.link));
+      assert.equal(s.fake.positions.get(key)?.size, 1);
+      assert.equal(reads, 1);
+      release();
+      await Promise.all([sample, recovery]);
+      assert.equal(restarted.state().journal[order.link]!.terminal, false, '旧页不能解除任务');
+      assert.ok(reads >= 2);
+      assert.deepEqual(s.store.executions().filter(row => row.orderLinkId === order.link).map(row => row.execQty), [1]);
+      await assert.rejects(restarted.createPlan({ operation: 'open' }), refused('orders_unresolved'));
+      Object.assign(order, { status: 'Filled', cumExecQty: '1' });
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().tracked.sizes[key], '1');
+      assert.equal(restarted.state().tasks[started.taskId]!.status, 'partial');
+      assert.equal(s.fake.creates, 2);
+    } finally { release(); await restarted.close(); }
   } finally { release(); await s.engine.close(); s.dispose(); }
 });
 

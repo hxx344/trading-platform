@@ -148,6 +148,8 @@ export interface JournalEntry {
   orderSeen?: true;
   conflictingOrderId?: string;
   conflictingExecutionId?: string;
+  /** Identified trades not yet safely archived. Never count them as fills or lose them to a later empty page. */
+  incompleteExecutions?: { execId: string; execQty: number | null }[];
 }
 interface ArchivedFills { qty: bigint; orderId: string; conflict: boolean }
 /**
@@ -1988,6 +1990,11 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (keepPending && !advances) return;
       const archive = archivedByOrder().get(link);
       const id = outcome.orderId || entry.orderId;
+      if (!keepPending && entry.incompleteExecutions?.some(({ execId, execQty }) => {
+        const fill = ledger.get(execId);
+        return !fill || fill.orderLinkId !== link || !matchesJournal(fill, entry)
+          || (fill.execType !== 'Trade' && fill.execType !== 'BlockTrade') || (execQty !== null && fill.execQty !== execQty);
+      })) throw new Error('已见的期权逐笔成交尚未按原编号核清');
       if (entry.conflictingOrderId || entry.conflictingExecutionId || archive?.conflict || (id && archive?.orderId && archive.orderId !== id)
         || cmp(outcome.filledQty, entry.filledQty) < 0 || exact(outcome.filledQty) < (archive?.qty ?? 0n)) {
         throw new Error('委托终态与已见订单号或累计成交数量不一致');
@@ -2020,6 +2027,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const orderIdChanged = next.orderId !== entry.orderId;
     const delta = sub(filled, entry.filledQty);
     Object.assign(entry, next, { updatedAt: now() });
+    if (outcome.terminal) delete entry.incompleteExecutions;
     if (clearMessage) delete entry.message;
     const task = state.tasks[entry.taskId];
     if (cmp(delta, '0') > 0 && task) {
@@ -2540,6 +2548,22 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return archivedQuantities = totals;
   }
 
+  function rememberIncompleteExecution(link: string, entry: JournalEntry, row: Row): void {
+    if (entry.terminal || entry.kind === 'rfq' || (row.orderLinkId !== link && (!entry.orderId || row.orderId !== entry.orderId))
+      || (row.execType && row.execType !== 'Trade' && row.execType !== 'BlockTrade')) return;
+    // A matching link is already evidence, even if a fee, the id or other fields are missing. Without a stable
+    // execution id the row cannot safely be matched by quantity alone and needs manual reconciliation.
+    const execId = typeof row.execId === 'string' ? row.execId : '';
+    const qty = Number(row.execQty), execQty = Number.isFinite(qty) && qty > 0 ? qty : null;
+    const pending = entry.incompleteExecutions ??= [];
+    if (!pending.some(fill => fill.execId === execId && fill.execQty === execQty)) {
+      pending.push({ execId, execQty });
+      entry.orderSeen = true;
+      save();
+    }
+    if (typeof row.orderId === 'string' && row.orderId) orderSeen(link, row.orderId);
+  }
+
   function archiveExecutionPage(link: string, entry: JournalEntry, rows: Row[]): void {
     const records = new Map<string, ExecutionRecord>();
     let issue: unknown;
@@ -2566,11 +2590,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         const chainPrice = baseline?.chainPrice ?? null;
         const chainPriceDiff = chainPrice !== null && baseline ? (baseline.side === 'Sell' ? 1 : -1) * (record.execPrice - chainPrice) * record.execQty : null;
         records.set(record.execId, { ...record, reduceOnly, taskId: task?.id ?? null, openingGroup: task?.openingGroup ?? null, chainPrice, chainPriceDiff });
-      } catch (error) { issue = error; }
+      } catch (error) {
+        issue = error;
+        try { rememberIncompleteExecution(link, entry, row); } catch (failure) { issue = failure; }
+      }
     }
     const changed = [...records.values()].filter(record => sortedJson(ledger.get(record.execId)) !== sortedJson(record));
     if (changed.length) {
-      store.saveExecutions(changed);
+      try { store.saveExecutions(changed); }
+      catch (error) {
+        for (const record of changed) rememberIncompleteExecution(link, entry, { ...record });
+        throw error;
+      }
       performanceRevision++;
       for (const record of changed) {
         const prior = ledger.get(record.execId);
@@ -2686,14 +2717,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   // ---- reconciliation --------------------------------------------------------------------------------------------
   async function confirmTerminal(link: string, entry: JournalEntry, outcome: OrderOutcome): Promise<void> {
     // A full order has no remainder. A late fill during the fallback delay can contradict a prior terminal receipt.
-    if (cmp(outcome.filledQty, entry.qty) === 0) { recordOrder(link, outcome); return; }
+    if (cmp(outcome.filledQty, entry.qty) === 0 && !entry.incompleteExecutions) { recordOrder(link, outcome); return; }
     if (entry.terminal) saveOrderOutcome(link, entry, { orderId: entry.orderId, status: 'unknown', terminal: false, filledQty: entry.filledQty });
     recordOrder(link, outcome, true);
-    // The live sampler can have started before the cancel. Retry the order after it drains. During recovery
-    // no new order can be sent, so the existing bounded read can be joined as before.
-    if (workers.has(entry.taskId) && executionReads.has(link)) throw new Error('原单成交明细仍在读取，待复核终态');
     confirmingTerminal.add(link);
     try {
+      const pending = executionReads.get(link);
+      if (pending) {
+        // A sampler can have captured the pre-cancel book. Drain it, then use the next bounded order poll and
+        // a new execution read. A live worker must stay interruptible and retries while the sampler drains.
+        if (!workers.has(entry.taskId)) await pending;
+        throw new Error('需在先前的成交采样结束后重新核对委托终态与逐笔');
+      }
       await readExecutions(link, entry);
       if (exact(outcome.filledQty) !== (archivedByOrder().get(link)?.qty ?? 0n)) throw new Error('委托终态与逐笔成交量未对齐');
       recordOrder(link, outcome);
@@ -2702,7 +2737,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   function canSettleMissing(link: string, entry: JournalEntry): boolean {
     const at = now(), age = at - entry.createdAt, sinceSend = at - (entry.lastPossibleSendAt ?? entry.createdAt);
-    return state.journal[link] === entry && !entry.terminal && !entry.orderId && !entry.orderSeen && !entry.conflictingOrderId && !entry.conflictingExecutionId && isZero(entry.filledQty)
+    return state.journal[link] === entry && !entry.terminal && !entry.orderId && !entry.orderSeen && !entry.conflictingOrderId && !entry.conflictingExecutionId && !entry.incompleteExecutions && isZero(entry.filledQty)
       && age >= 0 && age <= MISSING_SETTLE_MAX_AGE_MS && sinceSend >= missingSettleMs && !archivedByOrder().has(link);
   }
 

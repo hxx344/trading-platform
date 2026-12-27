@@ -1,6 +1,6 @@
 # 可观测性：崩溃兜底、依赖巡检与服务器状态
 
-## 日志证据与检索（2026-12-28，R2，回退 v0.396.0）
+## 日志证据与检索（2026-12-28，R2，回退 v0.401.0）
 
 协议切换重置序号，无实例标识的来源独立记住上一次成功读取的环。聚合器自身重启没有旧游标，仍可能回灌存活进程的环内消息，不能用页面行数记账。每分钟本地与远端共用信息 1200、问题 240、告警 120 行预算。同级批量超额时优先保留最近行，已采集数只计进入写入缓冲的行。控制面有数据也单独提示主查询失败。时钟回拨越过查询起点会重建分页。合并导出裁剪后按服务端原编号顺序保守续读，时钟错序可能重叠。首行即被挤出时不提供续页编号，应缩小范围重新导出。
 
@@ -174,4 +174,3 @@ node --expose-gc scripts/measure-runtime-memory.ts ring
   - CSV 导出强制中和公式注入（前导 `=`、`+`、`-`、`@`、`\t`、`\r` 及前导空格后公式字符一律加 `'` 并按 RFC 4180 转义引用，内嵌换行折叠为空格防伪造新行）。
 - **日志页升级（`web/src/LogsPage.tsx`、`web/src/logs-page.css`）**：随 `LogsPage` 懒加载独立 CSS（`index.css` 0 增量、0 内联 `style=`），在登录会话下同步拉取 `GET /api/logs/control`（独立控制面部署返回 `available: true` 时平滑合并到进程状态条、检索列表、Trace 链路与 CSV/JSON 导出；单进程或旧版平滑降级），提供进程来源筛选、关键词搜索、时间预设与自定义起止窗、点击/输入 `traceId` 一键进入按时间正序与相对耗时标注的「Trace 跨进程链路视图」及 CSV/JSON 导出按钮。
 - **验证**：单元测试见 [metrics-and-logs.test.ts](../test/metrics-and-logs.test.ts) 与 [logs.test.ts](../test/logs.test.ts)；双视口（1280 / 390）浏览器验收见 [observability-logs.test.mjs](../web/browser/observability-logs.test.mjs)。
-

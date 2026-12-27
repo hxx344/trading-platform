@@ -946,13 +946,57 @@ test('超过最长执行时间：撤销未成交挂单，任务失败', () => wi
   assert.equal(view.legs[0].operation?.state, 'canceled');
 }));
 
-for (const staleFill of ['0', '0.4']) {
+for (const mode of ['撤后活动', '撤前活动', '撤单证据首写中断'] as const) {
+  test(`活动回报抬高撤单时标，接管后不得采信中间旧终态（${mode}）`, () => withHarness(async h => {
+    bindAccounts(h.ex);
+    const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69', timeoutMs: 30_000 }));
+    await h.ex.tick();
+    h.advance(31_000);
+    const t = h.clock.now, query = h.binance.query.bind(h.binance), cancel = h.binance.cancel.bind(h.binance);
+    const floor = mode === '撤单证据首写中断' ? t : t + 100;
+    let receipt!: OrderReport, interrupted = 0;
+    h.binance.query = async (...args) => ({ ...(await query(...args))!, updatedAt: mode === '撤前活动' ? floor : t - 1 });
+    h.binance.cancel = async (binding, request, options) => {
+      if (receipt) return { ...receipt, updatedAt: floor - 1 };
+      receipt = await cancel(binding, request, options);
+      if (mode === '撤单证据首写中断') {
+        h.store.db.function('fail_once', () => Number(interrupted++ === 0));
+        h.store.db.exec(`CREATE TEMP TRIGGER cancel_write_failure BEFORE UPDATE ON operations
+          WHEN json_extract(NEW.json,'$.cancelEvidence.updatedAt')=${floor} AND fail_once()
+          BEGIN SELECT RAISE(ABORT, '单次写入中断'); END`);
+      }
+      return verifyZeroFillCancellation(receipt, async () => mode === '撤后活动'
+        ? { ...receipt, status: 'new', terminal: false, updatedAt: floor } : null, options.onCancelEvidence);
+    };
+    await h.ex.tick();
+    if (mode === '撤单证据首写中断') assert.ok(interrupted > 0);
+    assert.equal(opState(h, jobId, 0), 'open');
+    h.ex.close();
+    assert.equal(h.restart().acquire(), true);
+    h.binance.query = async () => ({ ...receipt, updatedAt: floor - 1 });
+    await h.ex.tick();
+    assert.equal(opState(h, jobId, 0), 'open');
+    assert.equal(h.ex.jobView(jobId).locked, true);
+    h.binance.query = async () => ({ ...receipt, updatedAt: floor + 1 });
+    assert.equal((await settle(h, jobId)).legs[0].operation?.state, 'canceled');
+    assert.deepEqual([h.binance.calls.place, h.bybit.calls.place], [1, 0]);
+  }));
+}
+
+for (const staleFill of ['0', '0.4', '0.3']) {
   test(`撤单跨接管保留交易所时标和过时正量 ${staleFill}，新终态仅按实量补对冲`, () => withHarness(async h => {
     bindAccounts(h.ex);
     const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69', timeoutMs: 30_000 }));
     await h.ex.tick();
     const cancel = h.binance.cancel.bind(h.binance);
     let receipt!: OrderReport;
+    let interrupted = 0;
+    if (staleFill === '0.3') {
+      h.store.db.function('fail_floor_once', () => Number(interrupted++ === 0));
+      h.store.db.exec(`CREATE TEMP TRIGGER floor_failure BEFORE UPDATE ON operations
+        WHEN json_extract(NEW.json,'$.cancelEvidence.filledQuantity')='0.3' AND fail_floor_once()
+        BEGIN SELECT RAISE(ABORT, '成交下限写入中断'); END`);
+    }
     h.binance.cancel = async (binding, request, options) => {
       if (receipt) return { ...receipt, updatedAt: receipt.updatedAt - 1 };
       receipt = await cancel(binding, request, options);
@@ -961,6 +1005,7 @@ for (const staleFill of ['0', '0.4']) {
     };
     h.advance(31_000);
     await h.ex.tick();
+    if (staleFill === '0.3') assert.ok(interrupted > 0);
     assert.equal(opState(h, jobId, 0), 'open');
     h.binance.query = async () => ({ ...receipt, updatedAt: receipt.updatedAt - 1 });
     h.ex.close();

@@ -2724,11 +2724,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   /** 无本地仓位时，实时回报可能晚于本次历史取样，也可能属于上一仓。等同一原单的首笔源时。 */
   function deferOpeningAdl(order: LiveManagedOrder, fill: HlUserFillEvent): boolean {
-    if (order.record.role !== 'open' || (!openingWindowReads.has(order) && !order.pendingOpeningAdls?.length)
-      || livePositionsByPair.has(order.record.pairKey) || fill.slowVenue !== order.slowVenue
+    if (order.record.role !== 'open' || fill.slowVenue !== order.slowVenue
       || fill.coin !== order.slowCoin || fill.side === order.record.side
       || accountIdOf(order.slowVenue) !== order.slowAccountId) return false;
     const waiting = order.pendingOpeningAdls ?? [];
+    // 暂存后即使 IOC 先落账建仓，也只有原单完整窗口能认领事件，不能经普通 ADL 入口抢先处理。
+    if (!waiting.length && (!openingWindowReads.has(order) || livePositionsByPair.has(order.record.pairKey))) return false;
     if (waiting.some(e => e.tid === fill.tid)) return true;
     if (waiting.length >= PROCESSED_ADL_TIDS_LIMIT) return false; // 已满则走原有人工交接，不挤掉旧证据。
     const { tid, coin, slowVenue, symbol, side, time, isSnapshot, isAdl, adlReducedQty, receivedAt } = fill;
@@ -3594,10 +3595,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
   async function handleHlAdlFill(fill: HlUserFillEvent, replayed = false): Promise<void> {
     if (!fill.isAdl || !(fill.adlReducedQty > QTY_EPS)) return;
     if (liveState.processedAdlTids.includes(fill.tid)) return;
-    if (!replayed && !fill.isSnapshot) {
+    if (!fill.isSnapshot) {
       for (const order of liveOrdersByCloid.values()) {
-        if (deferOpeningAdl(order, fill)) return;
-        handOffOpeningAdls(order, [fill]);
+        if ((!replayed || order.pendingOpeningAdls?.length) && deferOpeningAdl(order, fill)) return;
+        if (!replayed) handOffOpeningAdls(order, [fill]);
       }
       if (liveState.processedAdlTids.includes(fill.tid)) return;
     }

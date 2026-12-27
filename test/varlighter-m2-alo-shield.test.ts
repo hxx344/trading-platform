@@ -2378,13 +2378,17 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
-  for (const path of ['逐笔无回放', '逐笔重复回放', '聚合无回放', '聚合旧事件'] as const) {
+  for (const path of [
+    '逐笔无回放', '逐笔重复回放', '聚合无回放', '聚合旧事件',
+    '聚合旧事件截断', '聚合旧事件实时重复', '逐笔重复回放截断', '聚合实时重复截断',
+  ] as const) {
     test(`取窗交叉核验：先发快腿在等待中建仓，${path}按源时归属`, async () => {
       const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] }), gate = pauseRequest(), hedge = pauseRequest();
       const issued: number[] = [];
       try {
         const { fill, update, status } = await twoUnitOrder(rig);
-        const old = path === '聚合旧事件';
+        const old = path.includes('旧事件'), truncated = path.endsWith('截断');
+        let fetched = 0;
         const a = fill(96911, 100, 0.5), event = { ...adlFill(rig, 0.2), tid: 96912, time: a.time + (old ? -50 : 20) };
         const b = { ...fill(96913, 120, 0.5), time: a.time + 30 };
         rig.setQueryStatusImpl(async () => status(old ? 1 : 0.5));
@@ -2395,6 +2399,7 @@ describe('M2 Maker 待核下界', () => {
         });
         rig.setFetchFillsImpl(async () => {
           await gate.wait();
+          if (truncated && ++fetched === 1) return { fills: [event, a], complete: false, truncated: true, pages: 1, error: null };
           return { fills: old ? [event, a, b] : path === '逐笔重复回放' ? [a, event] : [a],
             complete: true, truncated: false, pages: 1, error: null };
         });
@@ -2407,9 +2412,16 @@ describe('M2 Maker 待核下界', () => {
         hedge.release();
         await placing;
         assert.equal(snapshot(rig).positions[0]?.qty, 0.5);
+        if (path.includes('实时重复')) await rig.engine.onHlUserFill(event);
         gate.release();
         await reading;
         await rig.engine.waitLiveIdle();
+        if (truncated) {
+          const during = snapshot(rig);
+          assert.deepEqual(during.orders[0]?.pendingOpeningAdls?.map(e => e.tid), [event.tid]);
+          assert.deepEqual(during.adlIncidents, []);
+          assert.deepEqual(issued, [0.5]);
+        }
         await rig.engine.reconcileLive();
         const s = snapshot(rig);
         if (old) {

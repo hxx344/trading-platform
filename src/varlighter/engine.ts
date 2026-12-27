@@ -2787,6 +2787,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           };
         },
         accountIdOf: makerAccountIdOf,
+        hedgeAccountIndices: venue => {
+          const { accounts, problem } = accountSource();
+          return problem || !accounts[venue] ? null : lighterAccountIndicesOf(accounts[venue]!);
+        },
         externalBlocker: check => {
           const isReduceOnly = check.reduceOnly === true;
           for (const v of [check.slowVenue, check.hedgeVenue] as const) {
@@ -2910,10 +2914,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             if (!snap.lighterShardPositions) return null;
             const norm = normalizeRiskSymbol(symbol);
             const out: Record<number, number> = {};
-            for (const [k, list] of Object.entries(snap.lighterShardPositions)) {
-              const accIdx = Number(k);
+            for (const accIdx of indices) {
+              const list = snap.lighterShardPositions[accIdx];
+              if (!list) return null;
               const signed = list.filter(p => normalizeRiskSymbol(p.symbol) === norm).reduce((s, p) => s + p.size, 0);
-              if (Number.isSafeInteger(accIdx) && Math.abs(signed) > 1e-12) out[accIdx] = signed;
+              if (!Number.isSafeInteger(accIdx) || !Number.isFinite(signed)) return null;
+              out[accIdx] = signed; // 交接时须区分零仓与漏读该分片。
             }
             return out;
           } catch {

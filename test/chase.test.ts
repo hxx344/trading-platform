@@ -262,6 +262,21 @@ test('追价请求丢失：观察窗前、有运行中或时段内已结束的�
   assert.equal((await settle(h, next.jobId)).status, 'completed');
 }));
 
+test('追价确认未创建：策略列表为空但账户模式已变，保留待核并允许原号重新核对', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  h.advance(121_000);
+  const input = { jobId, requestId: randomUUID() };
+  h.bybit.setPositionMode('BY2002', 'CLUSDT', 'hedge');
+  await assert.rejects(h.ex.confirmNotCreated(input, SESSION), code('position_mode'));
+  assert.equal(lead(h, jobId).state, 'unknown');
+  assert.equal(h.ex.jobView(jobId).locked, true);
+  h.bybit.setPositionMode('BY2002', 'CLUSDT', 'one-way');
+  assert.equal((await h.ex.confirmNotCreated(input, SESSION)).legs[0].operation?.state, 'not-created');
+  assert.deepEqual(sends(h), [1, 0, 0]);
+}));
+
 test('追价接管：发送中崩溃记为未知并立即转人工，不重发；按交易所策略编号认领后结清', () => withHarness(async h => {
   const { jobId } = await previewAndConfirm(h, chaseIntent());
   await h.ex.tick();

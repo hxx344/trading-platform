@@ -1026,6 +1026,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function checkAccountFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): void {
     if (!accountSnapshotFresh(snapshot, at, maxAgeMs)) reject('venue_read_failed', `${VENUE_NAMES[snapshot.venue]} 账户快照已失去时效，未使用`, 409);
   }
+  /** A flat snapshot from before the final lookup, or for another position mode, cannot corroborate absence. */
+  function checkAbsenceSnapshot(leg: PlannedLeg, snapshot: AccountSnapshot, afterLookup: number): void {
+    bindingStillValid(leg);
+    checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
+    if (snapshot.receivedAt < afterLookup) reject('venue_read_failed', '账户快照早于原单核对，不能确认未创建', 409);
+    if (snapshot.positionModes[leg.symbol] !== leg.positionMode) reject('position_mode', '当前持仓模式缺失或与原委托不一致，不能确认未创建', 409);
+  }
   async function readInstrument(venue: Venue, symbol: string, parentSignal?: AbortSignal, refresh = false): Promise<Instrument> {
     try {
       return parseInstrument(await callVenue('read', signal => connectorFor(venue).instrument(symbol, {
@@ -1610,8 +1617,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (candidates.some(item => item.status !== 'terminal')) reject('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`, 409);
       if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) reject('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`, 409);
       // The account is read after the listing so the decision uses the latest evidence (L091).
+      const afterLookup = now();
       const snapshot = await readPairAccount(binding, leg.symbol, undefined, true);
-      checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
+      checkAbsenceSnapshot(leg, snapshot, afterLookup);
       if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
         reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
       }
@@ -1619,8 +1627,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (replayedCommand(db, requestId, kind, payload, session)) return false;
         const curJob = readJob(jobId), current = readOp(op.id);
         if (curJob.status !== 'attention' || !isOrphanStrategy(current)) reject('operation_changed', '待核对委托已变化，请刷新后重试', 409);
-        const curLeg = legAt(curJob, current.leg), curRow = accountFor(curLeg.venue);
-        if (!curRow || curRow.account_key !== curLeg.accountKey) reject('binding_changed', `${VENUE_NAMES[curLeg.venue]} 账户绑定已变化，暂不能核对`, 409);
+        checkAbsenceSnapshot(legAt(curJob, current.leg), snapshot, afterLookup);
         recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
         Object.assign(current, { state: 'not-created', note: '人工确认：观察窗后交易所无对应追价策略，持仓与挂单无痕迹，判定未创建', lastCheckedAt: now() });
         saveOp(current);
@@ -2281,6 +2288,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
+    const queryStartedAt = now();
     const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding, legacyVarCreateWindow(op));
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
@@ -2328,15 +2336,19 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const counted = write(() => {
       const current = readOp(op.id);
       if (current.state !== 'unknown' || readJob(job.id).acknowledgedAt != null) return null;
-      if (now() < createSettledAt(current)) { current.absentChecks = 0; current.lastCheckedAt = now(); saveOp(current); return null; }
-      if (current.absentAt !== null && now() - current.absentAt < budgets.absentSpacingMs) return null;
-      current.absentChecks += 1; current.absentAt = now(); current.lastCheckedAt = now(); saveOp(current);
+      const at = now();
+      if (queryStartedAt < createSettledAt(current) || at < queryStartedAt) {
+        current.absentChecks = 0; current.absentAt = null; current.lastCheckedAt = at; saveOp(current); return null;
+      }
+      if (current.absentAt !== null && queryStartedAt - current.absentAt < budgets.absentSpacingMs) return null;
+      current.absentChecks += 1; current.absentAt = at; current.lastCheckedAt = at; saveOp(current);
       return current.absentChecks >= budgets.absentChecks ? current : null;
     });
     if (!counted) return;
     // The account read happens after the order query so the decision uses the latest evidence (L091).
+    const afterLookup = now();
     let snapshot: AccountSnapshot;
-    try { snapshot = await readAccount(binding, leg.symbol); }
+    try { snapshot = await readPairAccount(binding, leg.symbol, undefined, true); }
     catch (error) {
       if (error instanceof WriterLostError) throw error;
       write(() => { const current = readOp(op.id); if (current.state !== 'unknown') return; current.note = `查无原委托，但账户读取失败，无法确认无痕迹：${error instanceof Error ? error.message.slice(0, 120) : '未知'}`; saveOp(current); });
@@ -2351,6 +2363,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (current.positionMismatchAt == null) { current.positionMismatchAt = now(); event(job.id, 'operation-mismatch', { op: op.id }); }
         current.note = '查无原委托，但曾观测到持仓或挂单与已知成交不一致，保留待核对'; saveOp(current); return;
       }
+      checkAbsenceSnapshot(leg, snapshot, afterLookup);
       Object.assign(current, { state: 'not-created', note: '超过请求有效窗口后多次按客户订单号查询均不存在，且持仓与挂单无痕迹，判定未送达' });
       saveOp(current); event(job.id, 'operation-not-created', { op: op.id });
     });

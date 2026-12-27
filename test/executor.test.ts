@@ -338,6 +338,55 @@ test('C05 请求未到达交易所：过有效窗口、间隔多次查无且账�
   assert.deepEqual([h.binance.calls.place, h.binance.arrived.place, h.bybit.calls.place], [1, 0, 0]);
 }));
 
+for (const fault of ['过期', '早于查单', '慢读', '未来', '模式缺失', '模式变化'] as const) {
+  test(`查无后账户证据无效（${fault}）：已成交首腿保留原号，恢复后只对冲一次`, () => withHarness(async h => {
+    bindAccounts(h.ex);
+    h.binance.inject({ operation: 'place', mode: 'lost-response' });
+    h.binance.inject({ operation: 'query', mode: 'not-found', times: 2 });
+    const { jobId } = await previewAndConfirm(h);
+    await h.ex.tick();
+    assert.equal(h.binance.position('BN1001', 'CLUSDT', 'long'), '1');
+    const read = h.binance.account.bind(h.binance);
+    h.binance.account = async (...args) => {
+      const snapshot = await read(...args);
+      if (fault === '慢读') h.advance(10_001);
+      return {
+        ...snapshot, positions: [],
+        receivedAt: h.clock.now + (fault === '过期' ? -30_000 : fault === '早于查单' ? -1 : fault === '未来' ? 1_001 : 0),
+        positionModes: fault === '模式缺失' ? {} : fault === '模式变化' ? { CLUSDT: 'hedge' as const } : snapshot.positionModes,
+      };
+    };
+    h.advance(121_000); await h.ex.tick();
+    h.advance(5_000); await h.ex.tick();
+    assert.equal(opState(h, jobId, 0), 'unknown');
+    assert.equal(h.ex.jobView(jobId).locked, true);
+    assert.equal(h.bybit.calls.place, 0);
+    h.binance.account = read;
+    assert.equal((await settle(h, jobId)).status, 'completed');
+    assert.deepEqual([h.binance.calls.place, h.bybit.calls.place, h.bybit.position('BY2002', 'CLUSDT', 'short')], [1, 1, '1']);
+  }));
+}
+
+test('查无原号的请求发起时仍在观察窗内，迟到空答不能计入窗外两次查无', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  h.binance.inject({ operation: 'place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  const query = h.binance.query.bind(h.binance);
+  h.binance.query = async (...args) => {
+    const result = await query(...args);
+    h.advance(1_000);
+    h.binance.query = query;
+    return result;
+  };
+  h.advance(119_000); await h.ex.tick();
+  h.advance(5_000); await h.ex.tick();
+  assert.equal(opState(h, jobId, 0), 'unknown');
+  h.advance(5_000); await h.ex.tick();
+  assert.equal(opState(h, jobId, 0), 'not-created');
+  assert.equal(h.binance.calls.place, 1);
+}));
+
 test('C05 查无原委托但账户有不明仓位：不判定未创建；超过观察窗加宽限仍不明则转人工并保留锁', () => withHarness(async h => {
   bindAccounts(h.ex);
   h.binance.inject({ operation: 'place', mode: 'lost-request' });

@@ -900,7 +900,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   });
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity, tickReaderLastMono = -Infinity;
   const TICK_READER_IDLE_MS = 5 * 60_000;
-  const INACTIVE_TRACKER_LIMIT = 48;
+  // 对齐 MAX_SAVED_SYMBOLS (500) 上界，消除 >48 非活跃配对循环扫描 0% 命中率与后台 warm-worker 反复驱逐预热死循环（#38 Perf #1）。
+  const INACTIVE_TRACKER_LIMIT = 512;
+  const STATE_VIEW_CACHE_TTL_MS = 1_000;
+  let stateViewRev = 0;
   const traderCache = new Map<AccountVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterShardSignerCache = new Map<string, { id: string; signer: Promise<LighterSigner> }>();
@@ -4234,6 +4237,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const leg of [pair.a, pair.b]) { const key = `${leg.venue}:${leg.market.id}`; pushPairs.set(key, [...pushPairs.get(key) ?? [], pair]); }
     }
     // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Hyperliquid 要订阅的市场。
+    stateViewRev++;
     makerEngine?.rebuildCandidates();
     syncMakerFeedTargets();
     updateDepth();
@@ -4282,6 +4286,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     touchTracker(pair.key, built);
     trimInactiveTrackers();
     warmQueue.delete(pair.key);
+    stateViewRev++;
     return built;
   }
   function queueActiveBaselines(): void {
@@ -4391,6 +4396,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     touchTracker(pairKey, built);
     trimInactiveTrackers();
     warmQueue.delete(pairKey);
+    stateViewRev++;
   }
   async function warmArbSnapshotAsync(pair: PairInfo, runner: WarmRunner, sentAt: number, stopped: () => boolean): Promise<void> {
     const pairKey = pair.key;
@@ -4487,6 +4493,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     clearWarmFailure('arb', pairNow.key);
     arbWarmQueue.delete(pairNow.key);
     recordArbSpark(pairNow.key, snapshot);
+    stateViewRev++;
   }
   /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；文件库且循环中走只读 Worker 隔离主循环并尊重失败退避。 */
   async function warmBackground(stopped: () => boolean): Promise<void> {
@@ -4566,6 +4573,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (Math.abs(time - (trackerDroppedAt.get(key) ?? -Infinity)) < TRACKER_REBUILD_MS) return;
     trackerDroppedAt.set(key, time);
     trackers.delete(key);
+    stateViewRev++;
   }
   function noteBlocked(key: string, at: number, reason: string): void {
     lastBlockedByPair.delete(key);
@@ -5696,6 +5704,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       cursors.set(sample.symbol, Math.max(sample.t, latest.get(sample.symbol)?.t ?? 0));
     }
+    stateViewRev++;
     return inserted.length;
   }
 
@@ -6027,6 +6036,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     await pruneBatches(() => store.pruneMakerOrders(time, PRUNE_BATCH));
     await pruneBatches(() => store.pruneMakerTrades(time, PRUNE_BATCH));
     firsts.clear(); firstSample = undefined;
+    stateViewRev++;
   }
   function firstOf(key: string): number | null {
     if (!firsts.has(key)) firsts.set(key, store.firstAt(key));
@@ -6276,8 +6286,123 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }));
   }
 
+  let cachedStateView: {
+    at: number;
+    monoAt: number;
+    sig: string;
+    nextCooldownExpiry: number;
+    view: StateView;
+  } | null = null;
+
+  function stateCacheSignature(time: number, used: Set<VenueId>, allOpen: readonly LivePosition[]): string {
+    refreshDepth();
+    const ltSettings = liveTrader?.settings() ?? null;
+    const tok = quoter?.view() ?? null;
+    const rec = recording.view();
+    let venuePart = '';
+    for (const rt of live.values()) {
+      const st = rt.stream?.status(isHyperliquidVenue(rt.venue) ? (rt.stream as HyperliquidStream).marketCount : rt.markets.length) ?? null;
+      let depthPart = '';
+      for (const [k, d] of rt.depth) depthPart += `${k}@${d.at ?? ''}:${d.error ?? ''},`;
+      venuePart += `${rt.venue}:${used.has(rt.venue) ? 1 : 0}:${rt.markets.length}:${rt.catalog.at ?? ''}:${rt.catalog.ok ?? ''}:${rt.catalog.error ?? ''}:${st ? `${st.connected ? 1 : 0}:${st.connectedAt ?? ''}:${st.reconnects}:${st.markets}:${st.lastError ?? ''}` : 'n'}:[${depthPart}];`;
+    }
+    let openPart = '';
+    for (const pos of allOpen) {
+      openPart += `${pos.id}:${pos.state}:${pos.updatedAt}:${pos.a.exitQty}:${pos.b.exitQty},`;
+    }
+    let acctPart = '';
+    for (const [v, ar] of accountReads) {
+      acctPart += `${v}:${ar.at ?? ''}:${ar.error ?? ''},`;
+    }
+    return [
+      stateViewRev,
+      settings.revision,
+      arbConfigRev,
+      trackers.size,
+      arbSnapshots.size,
+      autoStats.size,
+      Math.floor(time / 60_000),
+      store.liveClosedVersion?.() ?? '',
+      store.entropyFillVersion?.() ?? '',
+      varSource.at ?? '',
+      varSource.ok ?? '',
+      varSource.error ?? '',
+      varSource.count,
+      lastPoll?.at ?? '',
+      lastLive?.at ?? '',
+      ages.length,
+      pushStats.checks,
+      pushStats.trades,
+      pushStats.lastTradeAt ?? '',
+      pushStats.lastBlocked?.at ?? '',
+      pushStats.recheck?.scheduled ?? 0,
+      pushStats.recheck?.traded ?? 0,
+      pushStats.recheck?.gone ?? 0,
+      pushStats.recheck?.blocked ?? 0,
+      pushStats.stopConfirm?.pending ?? 0,
+      pushStats.stopConfirm?.confirmed ?? 0,
+      pushStats.stopConfirm?.recovered ?? 0,
+      tok ? `${tok.status}:${tok.okAt ?? ''}:${tok.expiresAt ?? ''}:${tok.error ?? ''}:${tok.lagMs ?? ''}` : '',
+      JSON.stringify(rec),
+      ltSettings ? `${ltSettings.on ? 1 : 0}:${ltSettings.pairs.join(',')}` : '',
+      openPart,
+      acctPart,
+      venuePart,
+    ].join('#');
+  }
+
   function state(): StateView {
-    const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
+    const time = now(), mono = monoNow();
+    const used = usedVenues();
+    const allOpen = liveTrader?.active() ?? [];
+    const sig = stateCacheSignature(time, used, allOpen);
+    if (
+      cachedStateView !== null
+      && cachedStateView.sig === sig
+      && mono >= cachedStateView.monoAt
+      && mono - cachedStateView.monoAt < STATE_VIEW_CACHE_TTL_MS
+      && time >= cachedStateView.at
+      && time - cachedStateView.at < STATE_VIEW_CACHE_TTL_MS
+      && time < cachedStateView.nextCooldownExpiry
+    ) {
+      const activeSet = twoLegActiveKeys();
+      if (activeSet.size === 0) {
+        return time === cachedStateView.at ? cachedStateView.view : { ...cachedStateView.view, now: time };
+      }
+      // 存在启用、自适应或实盘持仓活跃配对时，100% 复用大批量非活跃配对行，仅实时重算活跃配对 gate/position/orphans，绝不返回跨操作的陈旧实盘态。
+      const openByPair = heldByPair();
+      const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+      const todayNetUsd = viewTodayNetUsd(time);
+      const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
+      const nextRows = cachedStateView.view.rows.map((prevRow, idx) => {
+        const pair = pairs[idx];
+        if (!pair || pair.key !== prevRow.key || !activeSet.has(pair.key)) return prevRow;
+        const sample = latest.get(pair.key) ?? null, params = paramsOf(pair.key);
+        const arb = isArbPair(pair.key);
+        const snap = arb ? arbSnapshotFor(pair, time) : null;
+        const clips = openByPair.get(pair.key);
+        const track = trackerForView(pair), baseline = baselineValueFor(track, pair, time, clips);
+        return {
+          ...prevRow,
+          cooldownUntil: cooldown[pair.key] > time ? cooldown[pair.key] : null,
+          entryBps: snap?.ready ? Math.min(snap.entryBpsRich, snap.entryBpsCheap) : params.entryBps,
+          exitBps: snap?.ready ? Math.min(snap.exitBpsRich, snap.exitBpsCheap) : params.exitBps,
+          position: positionSummary(clips, sample),
+          gate: (params.enabled || arb) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time, []) : null,
+          ...(snap && { arb: true, arbReady: snap.ready, entryBpsRich: snap.ready ? snap.entryBpsRich : null, entryBpsCheap: snap.ready ? snap.entryBpsCheap : null }),
+          ...(!track && { baselineWarming: true }),
+        };
+      });
+      return {
+        ...cachedStateView.view,
+        now: time,
+        rows: nextRows,
+        orphans: orphans(),
+        trading: { on: liveTrader?.settings().on ?? false, pairs: liveTrader?.settings().pairs ?? [], open: allOpen.length, openNotionalUsd, todayNetUsd },
+      };
+    }
+
+    const openByPair = heldByPair();
     const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = viewTodayNetUsd(time);
     const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
     const rows = pairs.map((pair): StateRow => {
@@ -6315,10 +6440,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         ...(!track && { baselineWarming: true }),
       };
     });
-    const used = usedVenues();
     const venues = venueStatusList(used);
     const sortedAges = [...ages].sort((a, b) => a - b);
-    return {
+    const builtView: StateView = {
       now: time, startedAt,
       sources: {
         var: { ...varSource, enabled: used.has('var'), poll: lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
@@ -6335,6 +6459,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       regimeNames: REGIME_NAMES,
       venueNames: VENUE_NAMES,
     };
+    let nextCooldownExpiry = Infinity;
+    for (const until of Object.values(cooldown)) {
+      if (typeof until === 'number' && until > time && until < nextCooldownExpiry) nextCooldownExpiry = until;
+    }
+    const postSig = stateCacheSignature(time, used, allOpen);
+    cachedStateView = {
+      at: time,
+      monoAt: mono,
+      sig: postSig,
+      nextCooldownExpiry,
+      view: builtView,
+    };
+    return builtView;
   }
 
   const lastSample = (key: string) => latest.get(key) ?? store.latest(key);
@@ -6489,6 +6626,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     arbWarmQueue.delete(key);
     historyEpochByPair.set(key, (historyEpochByPair.get(key) ?? 0) + 1);
     arbHistoryCache.deleteByKey(key);
+    stateViewRev++;
   }
   function clearArbCaches(): void {
     arbSnapshots.clear();
@@ -6496,6 +6634,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     arbWarmQueue.clear();
     arbHistoryCache.clear();
     historyEpochAll++;
+    stateViewRev++;
     if (looping) queueActiveArbSnapshots(now());
   }
   function serializeArbClosed(pairKey: string, closedPositions: readonly LivePosition[]): { closed: ArbTelemetryPosition[]; sig: string } {

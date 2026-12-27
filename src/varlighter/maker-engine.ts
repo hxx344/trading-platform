@@ -2493,6 +2493,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   async function reconcileSingleLiveOrderBody(managed: LiveManagedOrder, force = false): Promise<void> {
     if (!liveOrdersByCloid.has(managed.cloid)) return;
+    if (!force && pairActionLocks.has(managed.record.pairKey)) return;
     const t = now();
     if (!force && managed.lastReconcileAt !== null && t - managed.lastReconcileAt < RECONCILE_MIN_INTERVAL_MS) {
       return;
@@ -2518,7 +2519,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       reason: scrubHlPrivate(error instanceof Error ? error.message : String(error)),
     }));
 
-    if (!liveOrdersByCloid.has(managed.cloid)) return;
+    if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
 
     if (statusOut.kind === 'order') {
       managed.absentStreak = 0;
@@ -2562,6 +2563,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           knownOwnCloids: knownOwnCloids(),
           signal: liveSignalFor(),
         }).catch(() => null);
+        if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (fillsRes) {
           fillsComplete = fillsRes.complete;
           for (const fill of fillsRes.fills) {
@@ -2592,6 +2594,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       // 4) 在上述查单与查成交全部返回之后，现读最新真实慢腿账户持仓（readSlowPosition），与发单前预期持仓一致！
       if (options.live?.hasSlowOpenOrder) {
         const stillOpen = await options.live.hasSlowOpenOrder(managed.slowVenue, managed.cloid, managed.oid, liveSignalFor()).catch(() => null);
+        if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (stillOpen === true) {
           managed.absentStreak = 0;
           managed.lastAbsentCheckAt = null;
@@ -2626,6 +2629,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         && managed.preOrderSlowPosQty !== null
       ) {
         const freshSlowPos = await options.live.readSlowPosition(managed.slowVenue, managed.slowSymbol, liveSignalFor()).catch(() => null);
+        if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (freshSlowPos !== null && Math.abs(freshSlowPos.qty - managed.preOrderSlowPosQty) <= 1e-9) {
           managed.slowTerminal = true;
           managed.record.note = '原号连续查无 + 完整成交窗 0 成交 + 查后现读持仓一致，安全核销';
@@ -4581,7 +4585,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (
           pairActionLocks.has(pairKey)
           || pairActionLocks.has(`unwind:${pairKey}`)
-          || pairOrders.some(o => hedgeLoopPromises.has(o.cloid))
+          || pairOrders.some(o => pairActionLocks.has(`cancel:${o.cloid}`) || hedgeLoopPromises.has(o.cloid))
           || liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status === 'reducing')
         ) {
           throw new VarLighterError(409, 'pair_busy', '该配对仍有挂撤单、快腿对冲或 ADL 减仓动作在途，请等待收口后再解除关注');
@@ -4647,6 +4651,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               ref: o,
               status: o.record.status,
               slowTerminal: o.slowTerminal,
+              absentStreak: o.absentStreak,
               cumFilledQty: o.cumFilledQty,
               hedgedQty: o.hedgedQty,
               inflightClientId: o.inFlightHedge?.clientId ?? null,
@@ -4662,9 +4667,96 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
         pairActionLocks.add(pairKey);
         try {
-          if (options.live?.hasSlowOpenOrder && pairOrders.length > 0) {
+          const resolvedOidByCloid = new Map<string, number | null>();
+          if (pairOrders.length > 0) {
+            if (!options.live?.hasSlowOpenOrder) {
+              throw new VarLighterError(
+                409,
+                'slow_order_open_or_unverified',
+                '缺少远端活跃挂单列表核验接口，无法确认零挂单以解除人工关注',
+              );
+            }
             for (const ord of pairOrders) {
-              const stillOpen = await options.live.hasSlowOpenOrder(ord.slowVenue, ord.cloid, ord.oid, liveSignalFor()).catch(() => null);
+              if (!ord.slowTerminal) {
+                const slowTrader = options.live.getSlowTrader(ord.slowVenue);
+                const slowSpec = getSlowMarket(ord.slowVenue, ord.slowSymbol);
+                if (!slowTrader || !slowSpec) {
+                  throw new VarLighterError(
+                    409,
+                    'order_still_active',
+                    '缺少慢腿远端查单接口或市场规格，无法确认待核委托已零成交终结',
+                  );
+                }
+                const venueOrder: VenueOrder = {
+                  market: slowSpec,
+                  side: ord.record.side,
+                  qty: ord.record.qty,
+                  limit: ord.record.quotePrice,
+                  reduceOnly: ord.reduceOnly,
+                  clientId: ord.clientId,
+                  verifyIdentity: true,
+                };
+                const statusOut = await slowTrader.queryOrderStatus(venueOrder, () => liveSignalFor()).catch(error => ({
+                  kind: 'unknown' as const,
+                  reason: scrubHlPrivate(error instanceof Error ? error.message : String(error)),
+                }));
+                if (statusOut.kind === 'unknown') {
+                  throw new VarLighterError(
+                    409,
+                    'order_still_active',
+                    `待核慢腿委托原号状态暂不可读（${statusOut.reason}），禁止解除人工关注`,
+                  );
+                }
+                if (statusOut.kind === 'order') {
+                  if (statusOut.working || statusOut.filledQty > QTY_EPS) {
+                    throw new VarLighterError(
+                      409,
+                      'order_still_active',
+                      statusOut.working
+                        ? '远端查单显示待核慢腿委托仍在簿，请先撤单并核清终态后再解除关注'
+                        : `远端查单显示待核慢腿委托存在已成交量（${statusOut.filledQty}），请先完成原单对账入账后再解除关注`,
+                    );
+                  }
+                  resolvedOidByCloid.set(ord.cloid, statusOut.oid ?? ord.oid);
+                } else {
+                  // statusOut.kind === 'absent'：必须同时满足 L039/L091/L093 零成交核销四要件
+                  const expiryMs = options.live.absentClearExpiryMs ?? DEFAULT_ABSENT_CLEAR_EXPIRY_MS;
+                  const ageOk = now() - ord.record.createdAt >= expiryMs;
+                  if (ord.absentStreak < 3 || !ageOk || !options.live.fetchSlowFillsWindow) {
+                    throw new VarLighterError(
+                      409,
+                      'order_still_active',
+                      `待核慢腿委托原号查无尚未满足连续查无与最短观察期核销门槛（streak=${ord.absentStreak}），请等待对账满期后再解除关注`,
+                    );
+                  }
+                  const fillsRes = await options.live.fetchSlowFillsWindow({
+                    venue: ord.slowVenue,
+                    startTime: Math.max(0, ord.record.createdAt - 5_000),
+                    endTime: now() + 5_000,
+                    knownOwnCloids: knownOwnCloids(),
+                    signal: liveSignalFor(),
+                  }).catch(() => null);
+                  if (!fillsRes || !fillsRes.complete) {
+                    throw new VarLighterError(
+                      409,
+                      'order_still_active',
+                      '慢腿历史成交窗口未完整读回（L093），无法证明待核委托零成交，禁止解除人工关注',
+                    );
+                  }
+                  const hasMatchedFill = fillsRes.fills.some(
+                    fill => (fill.cloid?.toLowerCase() === ord.cloid || (ord.oid !== null && fill.oid === ord.oid)) && fill.sz > 0,
+                  );
+                  if (hasMatchedFill) {
+                    throw new VarLighterError(
+                      409,
+                      'order_still_active',
+                      '慢腿历史成交窗口检出该待核委托存在成交记录，请先等待原单对账入账后再解除关注',
+                    );
+                  }
+                }
+              }
+              const effectiveOid = resolvedOidByCloid.has(ord.cloid) ? resolvedOidByCloid.get(ord.cloid)! : ord.oid;
+              const stillOpen = await options.live.hasSlowOpenOrder(ord.slowVenue, ord.cloid, effectiveOid, liveSignalFor()).catch(() => null);
               if (stillOpen !== false) {
                 throw new VarLighterError(
                   409,
@@ -4714,6 +4806,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               || b.ref !== o
               || o.record.status !== b.status
               || o.slowTerminal !== b.slowTerminal
+              || o.absentStreak !== b.absentStreak
               || (!o.slowTerminal && !isZeroFillPendingReconcile(o))
               || o.inFlightHedge?.status === 'sending'
               || Math.abs(o.cumFilledQty - b.cumFilledQty) > QTY_EPS
@@ -4737,7 +4830,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           );
           if (
             pairActionLocks.has(`unwind:${pairKey}`)
-            || curOrders.some(o => hedgeLoopPromises.has(o.cloid))
+            || curOrders.some(o => pairActionLocks.has(`cancel:${o.cloid}`) || hedgeLoopPromises.has(o.cloid))
             || unwindChanged
             || ordersChanged
             || posChanged
@@ -4806,7 +4899,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }
           const settledRecords: MakerOrderRecord[] = [];
           for (const ord of curOrders) {
-            if (!ord.slowTerminal) continue;
+            const resolvedOid = resolvedOidByCloid.get(ord.cloid);
+            if (resolvedOid !== undefined && resolvedOid !== null && ord.oid === null) {
+              ord.oid = resolvedOid;
+            }
+            if (!ord.slowTerminal) {
+              ord.slowTerminal = true;
+              ord.reconcileNote = '人工核实双腿实仓配平 + 远端确认零成交终态，安全归档';
+              ord.record.note = ord.reconcileNote;
+            }
             ord.inFlightHedge = null;
             ord.hedgedQty = ord.cumFilledQty;
             ord.hedgeRetries = 0;

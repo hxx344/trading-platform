@@ -234,6 +234,7 @@ interface LiveRigOptions {
   hedgeTraders?: Partial<Record<MakerHedgeVenue, MakerLiveHedgeTrader | null>>;
   accountIdOf?: (venue: CanonicalMakerSlowVenue | MakerHedgeVenue) => string | null;
   externalBlocker?: MakerLiveExecutionDeps['externalBlocker'];
+  hasSlowOpenOrder?: MakerLiveExecutionDeps['hasSlowOpenOrder'];
   fetchSlowFillsWindow?: MakerLiveExecutionDeps['fetchSlowFillsWindow'];
   readSlowPosition?: MakerLiveExecutionDeps['readSlowPosition'];
   readHedgePosition?: MakerLiveExecutionDeps['readHedgePosition'];
@@ -337,6 +338,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
     rh: opts?.hedgeTraders && 'rh' in opts.hedgeTraders ? opts.hedgeTraders.rh! : makeDefaultHedgeTrader('rh'),
   };
 
+  let hasSlowOpenOrderImpl = opts?.hasSlowOpenOrder;
   let fetchFillsImpl = opts?.fetchSlowFillsWindow;
   let readSlowPosImpl = opts?.readSlowPosition;
   let readHedgePosImpl = opts?.readHedgePosition;
@@ -374,6 +376,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
       getHedgeTrader: v => hedgeTraders[v],
       accountIdOf: opts?.accountIdOf,
       externalBlocker: opts?.externalBlocker,
+      hasSlowOpenOrder: (v, cloid, oid, sig) => (hasSlowOpenOrderImpl ? hasSlowOpenOrderImpl(v, cloid, oid, sig) : Promise.resolve(false)),
       fetchSlowFillsWindow: req => (fetchFillsImpl ? fetchFillsImpl(req) : Promise.resolve({ fills: [], complete: true, truncated: false, pages: 1, error: null })),
       readSlowPosition: (v, s, sig) => (readSlowPosImpl ? readSlowPosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
       readHedgePosition: (v, s, sig) => (readHedgePosImpl ? readHedgePosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
@@ -463,6 +466,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
     setSlowIocImpl: (fn: typeof slowIocImpl) => { slowIocImpl = fn; },
     setHedgePlaceImpl: (fn: typeof hedgePlaceImpl) => { hedgePlaceImpl = fn; },
     setHedgeResolveImpl: (fn: typeof hedgeResolveImpl) => { hedgeResolveImpl = fn; },
+    setHasSlowOpenOrderImpl: (fn: typeof hasSlowOpenOrderImpl) => { hasSlowOpenOrderImpl = fn; },
     setFetchFillsImpl: (fn: typeof fetchFillsImpl) => { fetchFillsImpl = fn; },
     setReadSlowPosImpl: (fn: typeof readSlowPosImpl) => { readSlowPosImpl = fn; },
     setReadHedgePosImpl: (fn: typeof readHedgePosImpl) => { readHedgePosImpl = fn; },

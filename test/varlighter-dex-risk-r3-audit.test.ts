@@ -2231,3 +2231,338 @@ test('#110 P1: clearLiveAttention 远端核验挂起窗口持有 pairActionLocks
     }
   });
 });
+
+test('#114 P0: clearLiveAttention 对 pending_reconcile 待核单强制远端 0 成交终态取证（拦截在簿/已成交/未满期查无/cancel 锁），且带底仓配平通过后原子归档出队不重锁不盲发裸 IOC', async () => {
+  await withTempStore('tp-r3-114-p0-', async (_dir, store) => {
+    let nowMs = Date.UTC(2026, 6, 16, 14, 20, 0);
+    const entSpec = makeSpec('entropy', 1, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const ltSpec = makeSpec('lighter', 101, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const books = {
+      entropy: makeDepth(199.90, 200.00, nowMs),
+      lighter: makeDepth(200.25, 200.35, nowMs),
+    };
+    const makeStream = (venue: 'entropy' | 'lighter'): LiveStream => ({
+      venue,
+      start() {},
+      close() {},
+      top: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      topAt: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      depth: () => books[venue],
+      subscribeDepth() {},
+      segmentAliveAt: () => nowMs,
+      status: () => ({ venue, connected: true, connectedAt: nowMs, lastMessageAt: nowMs, reconnects: 0, markets: 1, quoted: 1, bytes: 0, bytesSince: nowMs, lastError: null }),
+    } as unknown as LiveStream);
+
+    const aloPlaced: VenueOrder[] = [];
+    const hedgePlaced: VenueOrder[] = [];
+    let slowPosQty = 0;
+    let hedgePosQty = 0;
+    let slowOpenOrderExists: boolean | null = false;
+    let cancelGate: (() => Promise<CancelOutcome>) | null = null;
+    let queryStatusImpl: (ord: VenueOrder) => Promise<OrderStatusInspect> = async ord => ({
+      kind: 'order',
+      status: 'open',
+      working: true,
+      terminalCanceled: false,
+      filledQty: 0,
+      origQty: ord.qty,
+      oid: 9701,
+      placeChainAt: nowMs,
+      statusChainAt: nowMs,
+      note: 'open',
+    });
+    let fillsWindowImpl = async () => ({
+      fills: [] as ReturnType<typeof parseHlUserFillItem>[],
+      complete: true,
+      truncated: false,
+      pages: 1,
+      error: null as string | null,
+    });
+
+    const build = () => createMakerEngine({
+      store,
+      now: () => nowMs,
+      monoNow: () => nowMs,
+      log: () => {},
+      getVenueMarkets: (v: LiveVenue) => (v === 'entropy' ? [entSpec] : v === 'lighter' ? [ltSpec] : []),
+      getVenueMarket: (v: LiveVenue, s: string) => (s !== 'NVDA' ? undefined : v === 'entropy' ? entSpec : v === 'lighter' ? ltSpec : undefined),
+      getStream: (v: LiveVenue) => (v === 'entropy' || v === 'lighter' ? makeStream(v) : null),
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      live: {
+        getSlowTrader: () => ({
+          placeAlo: async ord => {
+            aloPlaced.push(ord);
+            return { kind: 'resting', oid: 9700 + aloPlaced.length, note: 'resting', sendAt: nowMs, ackAt: nowMs } satisfies AloPlaceOutcome;
+          },
+          cancelByCloid: async () => (cancelGate ? cancelGate() : ({ kind: 'unknown', reason: 'cancel rpc timeout', sendAt: nowMs } satisfies CancelOutcome)),
+          queryOrderStatus: ord => queryStatusImpl(ord),
+          place: async ord => ({ kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'ok' }),
+        }),
+        getHedgeTrader: () => ({
+          place: async ord => {
+            hedgePlaced.push(ord);
+            return { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'ok', confirmAt: nowMs };
+          },
+          resolve: async () => ({ kind: 'unknown', reason: 'still queued' }),
+          boundAccountOf: () => 101,
+        }),
+        accountIdOf: v => `acc-${v}`,
+        hasSlowOpenOrder: async () => slowOpenOrderExists,
+        fetchSlowFillsWindow: async () => {
+          const res = await fillsWindowImpl();
+          return {
+            ...res,
+            fills: res.fills.filter((f): f is NonNullable<typeof f> => f !== null),
+          };
+        },
+        readSlowPosition: async () => ({ qty: slowPosQty, at: nowMs }),
+        readHedgePosition: async () => ({ qty: hedgePosQty, at: nowMs }),
+        absentClearExpiryMs: 5_000,
+        hedgeMaxSlippageBps: 35,
+      },
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 1.5,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => ({ bid: 200.18, ask: 200.26, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }),
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY' }),
+        streamAliveAt: t => t,
+        status: () => ({ catalogAt: nowMs, catalogOkAt: nowMs, catalogError: null, connected: true, lastMessageAt: nowMs, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1 }) as never,
+      },
+      onConfigOrStateChanged: () => {},
+    });
+
+    const pairKey = 'lighter:NVDA|entropy:NVDA';
+    let mk = build();
+    mk.rebuildCandidates();
+    try {
+      mk.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, bboClip: true } },
+      });
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 1);
+      const ord1 = aloPlaced[0]!;
+
+      // (1) cancel:<cloid> 锁在途时调用 clearLiveAttention -> 409 pair_busy
+      let enteredCancel!: () => void;
+      const cancelEntered = new Promise<void>(r => { enteredCancel = r; });
+      let releaseCancel!: (out: CancelOutcome) => void;
+      cancelGate = () => {
+        enteredCancel();
+        return new Promise<CancelOutcome>(r => { releaseCancel = r; });
+      };
+      const stopPromise = mk.updateConfig({ on: false, sessionId: mk.runtime().sessionId, mode: 'live' });
+      await cancelEntered;
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'pair_busy',
+      );
+      cancelGate = null;
+      releaseCancel({ kind: 'unknown', reason: 'cancel timeout', sendAt: nowMs });
+      await stopPromise;
+      await mk.waitLiveIdle();
+      assert.equal(mk.view({ touch: false }).activeOrders[0]?.status, 'pending_reconcile');
+
+      // (2) pending_reconcile（本地 cumFilledQty=0）但远端 queryOrderStatus 仍返回 working: true -> 即使双腿实仓 0/0 且 hasSlowOpenOrder=false 也必须 409 order_still_active！
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      slowOpenOrderExists = false;
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+
+      // (3) 模拟进程崩溃重启恢复（resting 单恢复为 pending_reconcile, cumFilledQty=0），远端实际已满成（filledQty=ord1.qty）且操作员已手动将双腿平至 0/0：
+      // clearLiveAttention 必须 409 order_still_active 拒绝！绝不允许提前删 attention 后被下一轮 reconcileLive 读回成交向 0/0 账户盲发裸 IOC！
+      mk.close();
+      mk = build();
+      mk.rebuildCandidates();
+      queryStatusImpl = async () => ({ kind: 'absent', reason: 'unknownOid' });
+      // 先推进 3 次查无且满期，在第三次 L091 读到慢腿曾有异动锁入 attentionByPair
+      for (let i = 0; i < 3; i++) {
+        nowMs += 2_500;
+        slowPosQty = i === 2 ? 1.5 : 0;
+        await mk.reconcileLive();
+        await mk.waitLiveIdle();
+      }
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey));
+      // 操作员手动将双腿平回 0/0，但此时远端查单/成交历史迟到反映原单实际成交了 ord1.qty！
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      queryStatusImpl = async ord => ({
+        kind: 'order',
+        status: 'filled',
+        working: false,
+        terminalCanceled: false,
+        filledQty: ord.qty,
+        origQty: ord.qty,
+        oid: 9701,
+        placeChainAt: nowMs - 5_000,
+        statusChainAt: nowMs,
+        note: 'filled',
+      });
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey), '远端存在未入账成交时严禁移除 attention');
+      // 下一轮 reconcileLive 读回 1.50 成交并置 slowTerminal=true，因 attentionByPair 仍在，严禁盲发任何快腿裸 IOC！
+      nowMs += 2_500;
+      await mk.reconcileLive();
+      await mk.waitLiveIdle();
+      assert.equal(hedgePlaced.length, 0, '保留 attention 期间后台对账查回迟到成交严禁向已归零账户发裸 IOC');
+      // 原单已终结（slowTerminal=true）后，操作员再次调用 clearLiveAttention 即可安全对齐结清出队，后续 tick 零补发！
+      await mk.clearLiveAttention(pairKey);
+      assert.equal(mk.view({ touch: false }).activeOrders.length, 0);
+      for (let i = 0; i < 4; i++) {
+        nowMs += 500;
+        mk.tick(nowMs);
+        await mk.waitLiveIdle();
+      }
+      assert.equal(hedgePlaced.length, 0);
+
+      // (4) 带非零底仓（1.50 / -1.50）下第 2 笔待核单查无（测试 absent 未满期/未满 3 次/complete:false/窗口含成交均 409 拦截；满足 L039/L091 零成交证明且底仓配平缩放后原子归档出队，后续对账不重锁 attention、不盲发裸单）
+      nowMs += 5_000;
+      books.entropy = makeDepth(199.90, 200.00, nowMs);
+      books.lighter = makeDepth(200.25, 200.35, nowMs);
+      mk.updateConfig({
+        on: true,
+        mode: 'live',
+        limits: { ...mk.config().limits, maxNotionalUsd: 5_000 },
+        pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, bboClip: true } },
+      });
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 2);
+      const ordBase = aloPlaced[1]!;
+      const dir = ordBase.side === 'buy' ? 1 : -1;
+      slowPosQty = dir * ordBase.qty;
+      hedgePosQty = -slowPosQty;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9711,
+        oid: 9702,
+        cloid: cloidOf(ordBase.clientId).toLowerCase(),
+        coin: 'io:NVDA',
+        px: String(ordBase.limit),
+        sz: String(ordBase.qty),
+        side: ordBase.side === 'buy' ? 'B' : 'A',
+        time: nowMs + 10,
+        dir: ordBase.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      assert.equal(mk.positions()[0]?.qty, ordBase.qty);
+      const hedgeCountAfterBase = hedgePlaced.length;
+
+      // 在底仓 ordBase.qty 之上推动被动平仓边际挂出第 2 笔委托 ord2（preOrderSlowPosQty = dir * ordBase.qty 非零！）
+      nowMs += 2_000;
+      if (ordBase.side === 'buy') {
+        books.entropy = makeDepth(200.30, 200.36, nowMs);
+        books.lighter = makeDepth(199.90, 199.96, nowMs);
+        mk.onBinanceTick('NVDAUSDT', { bid: 200.10, ask: 200.16, bidQty: 10, askQty: 40, at: nowMs, src: nowMs - 5 }, nowMs);
+      } else {
+        books.entropy = makeDepth(199.80, 199.86, nowMs);
+        books.lighter = makeDepth(200.30, 200.36, nowMs);
+        mk.onBinanceTick('NVDAUSDT', { bid: 200.28, ask: 200.34, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }, nowMs);
+      }
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 3);
+      const ord2 = aloPlaced[2]!;
+      const cloid2 = cloidOf(ord2.clientId).toLowerCase();
+
+      // 撤单超时转入 pending_reconcile，查单返回 absent（此时 absentStreak=1 < 3 且未满 5s）
+      queryStatusImpl = async () => ({ kind: 'absent', reason: 'unknownOid' });
+      mk.updateConfig({ on: false, sessionId: mk.runtime().sessionId, mode: 'live' });
+      await mk.waitLiveIdle();
+      assert.equal(mk.view({ touch: false }).activeOrders[0]?.status, 'pending_reconcile');
+
+      // (4a) absentStreak < 3 / 未满 absentClearExpiryMs -> 409 order_still_active
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+
+      // 推进满足 absentStreak >= 3 且 age >= 5s，同时慢腿实仓变为 2.50 触发 L091 attention，操作员在快腿配平至 -2.50
+      const targetScaledQty = Number((ordBase.qty + 1.0).toFixed(2));
+      slowPosQty = dir * targetScaledQty;
+      hedgePosQty = -slowPosQty;
+      for (let i = 0; i < 3; i++) {
+        nowMs += 2_500;
+        await mk.reconcileLive();
+        await mk.waitLiveIdle();
+      }
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey));
+
+      // (4b) fetchSlowFillsWindow 分页截断（complete: false）-> 409 order_still_active
+      fillsWindowImpl = async () => ({ fills: [], complete: false, truncated: true, pages: 6, error: 'truncated' });
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+
+      // (4c) fetchSlowFillsWindow 检出本单有成交记录 -> 409 order_still_active
+      fillsWindowImpl = async () => ({
+        fills: [parseHlUserFillItem({
+          tid: 9799,
+          oid: 9703,
+          cloid: cloid2,
+          coin: 'io:NVDA',
+          px: String(ord2.limit),
+          sz: '1.00',
+          side: ord2.side === 'buy' ? 'B' : 'A',
+          time: nowMs - 1_000,
+          dir: ord2.side === 'buy' ? 'Open Long' : 'Open Short',
+          startPosition: String(dir * ordBase.qty),
+        }, nowMs)!],
+        complete: true,
+        truncated: false,
+        pages: 1,
+        error: null,
+      });
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+
+      // (4d) 恢复完整 0 成交证明后，clearLiveAttention 放行：缩放底仓至 2.50，且将 ord2 原子归档为 canceled 移出活跃队列！
+      fillsWindowImpl = async () => ({ fills: [], complete: true, truncated: false, pages: 1, error: null });
+      await mk.clearLiveAttention(pairKey);
+      assert.equal(mk.positions()[0]?.qty, targetScaledQty);
+      assert.equal(mk.view({ touch: false }).activeOrders.length, 0, '解除关注后该配对活跃队列必须 100% 清空归档');
+      assert.equal(mk.view({ touch: false }).recentOrders[0]?.status, 'canceled');
+
+      // 后续连续 reconcileLive / tick 及迟到重复 WS 成交推送：绝不因旧 preOrderSlowPosQty 重锁 attention，亦绝不补发裸 IOC！
+      for (let i = 0; i < 3; i++) {
+        nowMs += 2_500;
+        await mk.reconcileLive();
+        mk.tick(nowMs);
+        await mk.waitLiveIdle();
+      }
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9800,
+        oid: 9703,
+        cloid: cloid2,
+        coin: 'io:NVDA',
+        px: String(ord2.limit),
+        sz: '1.00',
+        side: ord2.side === 'buy' ? 'B' : 'A',
+        time: nowMs,
+        dir: ord2.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: String(dir * ordBase.qty),
+      }, nowMs)!);
+      await mk.waitLiveIdle();
+      assert.equal(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey), false, '带底仓归档后不得重锁 attention');
+      assert.equal(hedgePlaced.length, hedgeCountAfterBase, '已归档待核单不得触发迟到裸 IOC 对冲');
+    } finally {
+      cancelGate = null;
+      mk.close();
+    }
+  });
+});

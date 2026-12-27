@@ -1,5 +1,15 @@
 # 跨所资金费套利监控（fundingArb）
 
+## 多腿求解的配比和达标筛选
+
+2026-12-28，R2，只读测算，回滚到 [v0.397.0](https://github.com/hxx344/trading-platform/releases/tag/v0.397.0)。沿用 `#/funding-arb` 的「多腿求解」页签。每个标的仍跨所等名义配平，每个参与所仍须同时有多腿和空腿并满足减震要求。没有新增行情请求、账户读取、下单、划转或数据库迁移。
+
+- **候选怎么选**　成本齐全的方向优先保留。建池时先比较成本是否齐全、等权下所选费差与实时费差能否覆盖往返成本，再比较启发分。每个拓扑池交替精算大容量和常规组合，同组标的的换所变体稍后评估。高容量保留名额只给成本齐全的方向。相关性只在搜索用到时计算，两个方向复用同一结果，最终仍按组合共同桶重算协方差。45 ms 是软预算，包含准备时间，超时仍保留首批评估。单选腿数时，双所搜索只检查启用的腿数是否已达到保底数量。8 腿三所枢纽每换一个枢纽所就复核预算。页面标记「已限时截断」时，仅代表本轮评估到的候选，不能断言其余标的没有机会。
+- **本金怎么分**　历史优先时，先将所有对的已结算费差对齐到共同截止时刻。任一对不可用时整组改用所有腿共同覆盖的 15 分钟采样，采样不足则整组回到实时。历史与成本齐全时，分别按同一组权重汇总历史、实时费差，取两者较低的净费差，结合所需保证金和最差减震选择权重。实时模式仍按实时费差分配。两种模式都保留所选口径的持有期净额。4 腿搜索逐个配比检查单腿最低名义额，6/8 腿调整权重时连同未调仓的腿一起检查。初始风险平价配比不够单腿下限时改从等权尝试，最终仍按全部所需保证金复算并逐腿校验。
+- **保守净额**　单边名义 × 实时与历史组合毛费差年化的较低值 × 持有小时数 ÷ 8760，再扣一次往返成本。年化以小数代入，金额以美元计，按分显示。缺成本或缺同窗历史时 `yield.conservativeNetUsd` 为 `null`。Maker 沿用零摩擦模拟，不代表实际成交成本。费率外推不含未来基差变化或成交深度保证。
+- **如何看榜**　「全部」保留观察组合。「净额为正」要求成本齐全且所选口径的持有期净额大于零。「仅达标」还要求保守净额为正、稳定度样本充足且评级中或高、未反转、ADL 估计不为高、未触发下文的 CrossEx 劣势标记。无可比基准时标明未覆盖，不据此认定优于 CrossEx。单腿 OI 不足时单独标全网 OI 或未知。综合、容量和利用率榜先遵守成本与 CrossEx 顺序，再按达标、保守净额为正且无高 ADL 与反转、其他净额为正、净额非正分层。收益、回本和稳定性专项排序保留指标顺序，缺成本始终排后。
+- **统计和筛选**　`GET /api/funding-arb/multi-leg` 增加 `screen=all|positive|qualified`，默认 `all`，沿用浏览器偏好。可缓存时，同一快照、修订号和求解参数在 5 秒内复用同一轮候选，数据源提前过期则提前失效。`screen`、`sort`、`page`、`pageSize` 只决定当前页，每组候选只缓存最近一页。按腿数等条件求解完成后，先汇总候选总数、各腿数组数、正净额数和达标数，再应用 `screen` 并分页。摘要极值仅取达标组合，无达标时留空。公共令牌仍经原只读路径显式投影，新增的均为公开测算结果。
+
 ## 多腿求解 CrossEx 资金利用率对标、抗剪枝与大容量低 ADL 五维优先排序（2026-12-26，R2，回滚版本 v0.390.5）
 
 针对原生多腿组合中部分高波动脉冲妖币（如 `EDEN + INIT`、`INIT + JELLYJELLY + EDEN`）虽然毛费差极高，但单边有效杠杆远低于 CrossEx 同口径基准（如 `1.52× < 4.30×`）且存在高 ADL、低 FDV、高费率波动风险却排在榜首的问题，将多腿求解器升级为**同口径对比 CrossEx 资金利用率、劣势组合封顶后置、双通道高容量抗剪枝留边与五维综合评分优先排序**。
@@ -398,10 +408,10 @@ sudo -u trading-platform node /opt/trading-platform/current/src/service/sqlite-m
 
 ## 7. HTTP 接口契约
 
-全部路由均要求已登录网页会话（`request.access === 'session'`，否则 `403 read_only`）；所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
+写入要求已登录网页会话（`request.access === 'session'`）。只读令牌的 GET 范围见 `src/read-token.ts`。所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
 
 - `GET /api/funding-arb/state`：查询全市场筛选结果（`viewMode=bestPerAsset|allPairs`、`window=24h|3d|7d`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`category=all|crypto|equity`、`venue`、`stability=all|high|medium_plus|sufficient`、`minGap`、`maxPaybackDays`、`search`、`sort=netDesc|gapDesc|histGapDesc|paybackAsc|stabilityDesc|openSpreadDesc`、`page`、`pageSize`）、12 所健康度、KPI 汇总与全部自选对实时评估（参与 `displayGets` 增量缓存）；
-- `GET /api/funding-arb/multi-leg`：只读求解原生跨所 4/6/8 腿单所保证金对冲组合（支持 `legCount=all|4|6|8`、`topology=all|dual_venue|multi_venue`、`category=all|crypto|equity`、`venue`、`anchorSymbol`、`window=24h|3d|7d`、`capitalUsd`、`maxLeverage`、`safetySigma`、`bufferPct`、`minVolReductionPct`、`holdingHours`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`slippageBps`、`minLegUsd`、`sort=scoreDesc|utilizationDesc|netRoeDesc|netUsdDesc|paybackAsc|stabilityDesc`、`page`、`pageSize`；未知或重复查询参数返回 `400 invalid_input`），复用内存行情快照、7 天单腿 15m 盘口/费率紧凑索引与已结算缓存（**0 新增外部请求、0 SQLite 写操作**，带 5s 短 TTL、快照指纹与最早到期边界缓存；同时在 `READ_TOKEN_ROUTES` 对 `public` 只读令牌开放 `touch: false` 显式白名单投影，零私有自选或持仓泄露）；
+- `GET /api/funding-arb/multi-leg`：只读求解原生跨所 4/6/8 腿单所保证金对冲组合（支持 `legCount=all|4|6|8`、`topology=all|dual_venue|multi_venue`、`category=all|crypto|equity`、`venue`、`anchorSymbol`、`window=24h|3d|7d`、`capitalUsd`、`maxLeverage`、`safetySigma`、`bufferPct`、`minVolReductionPct`、`holdingHours`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`slippageBps`、`minLegUsd`、`screen=all|positive|qualified`、`sort=scoreDesc|capacityDesc|utilizationDesc|netRoeDesc|netUsdDesc|paybackAsc|stabilityDesc`、`page`、`pageSize`；未知或重复查询参数返回 `400 invalid_input`），复用内存行情快照、7 天单腿 15m 盘口/费率紧凑索引与已结算缓存（**0 新增外部请求、0 SQLite 写操作**，带 5s 短 TTL、快照指纹与最早到期边界缓存；同时在 `READ_TOKEN_ROUTES` 对 `public` 只读令牌开放 `touch: false` 显式白名单投影，零私有自选或持仓泄露）；
 - `GET /api/funding-arb/detail` 查询 12 所单标的对比、历史曲线、换腿建议和已结算校验。11 所的已核实合约可参与。窗口不完整时保留单腿累计，组合年化置 `null`。
 - `GET /api/funding-arb/backfill` 按 `venue`、`filter` 和 `page` 查询诊断，正常每页最多 10 份，每份最多 5 段。单份缺口续页传具体交易所、`filter=gaps&page=1`、`symbol` 和 `gapPage`。
 - `POST /api/funding-arb/backfill/retry` 接受 `venue`、`symbol`、失败任务的随机 `token` 和 `requestId`，成功只代表已排队。合约换代、任务变化或重复排队返回 409。两个接口均仅登录网页会话可用。

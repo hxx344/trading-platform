@@ -1013,6 +1013,21 @@ test('MEV 失联、协议不兼容或完整状态过期时，旧快照不再进�
   }
 });
 
+test('MEV 降级时仍计入未过期的完整快照', async () => {
+  const collectors = {
+    now: () => NOW_MS,
+    mevState: () => ({
+      setup: { stage: 'ready', remote: true }, worker: { status: 'degraded', stale: false },
+      tokens: [{ symbol: 'WETH', priceUsd: 3_000 }],
+      transactions: [{ createdAt: NOW_MS - 1000, status: 'success', profitUsd: 10, feeEth: 0.001, bribeEth: 0 }],
+    }),
+  };
+  const attr = await collectPnlAttribution(collectors, '7d');
+  const quality = await collectExecutionQuality(collectors, '7d');
+  assert.equal(attr.modules.find(m => m.module === 'mev')!.netPnlUsd, 7);
+  assert.equal(quality.modules.find(m => m.module === 'mev')!.orderCount, 1);
+});
+
 test('MEV 账单缺项只撤下相关字段，零金额仍是有效证据', async () => {
   async function report(feeEth: unknown, bribeEth: unknown, status = 'success') {
     const result = await collectPnlAttribution({

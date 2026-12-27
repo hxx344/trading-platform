@@ -615,7 +615,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const display = capYtDisplayAt(data, sourceNow);
   const { campaign, position, hedge, wallets, scenarios, assetStatus, storage, sources, market, funding } = display;
   const autoOk = sources.positions.ok && assetStatus.positionsStatus !== 'unavailable';
-  const positionsOk = autoOk && !storage.degraded;
+  const positionsOk = autoOk && !storage.degraded && hedge.totalHedgedCapComplete !== false;
+  const accruedCap = sources.cap.ok && sources.asset.ok && position.accruedCapComplete !== false ? position.accruedCap : null;
   const manualLabel = storage.degraded ? '手动记录不可用' : `手动登记 ${fmtCapQty(hedge.manualShortCap, 0)} CAP`;
   const morpho = display.morpho ?? { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] };
   const alertsSummary = display.alertsSummary;
@@ -629,8 +630,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const hedgeTotals = summarizeCapYtHedgePositions(hedge, positionsOk);
   const fundingOi = summarizeCapYtFundingOi(funding, data.funding);
   const pendingWalletCount = wallets.filter(w => w.pendingEligibility).length;
-  const accrualPct = position.expectedTotalCap !== null && position.expectedTotalCap > 0
-    ? Math.min(100, (position.accruedCap / position.expectedTotalCap) * 100)
+  const accrualPct = accruedCap !== null && position.expectedTotalCap !== null && position.expectedTotalCap > 0
+    ? Math.min(100, (accruedCap / position.expectedTotalCap) * 100)
     : null;
 
   const renderTooltip = (row: { time: number }) => {
@@ -830,10 +831,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             {accrualPct !== null ? <span className="capyt-badge info num">进度 {fmtPct(accrualPct, 1)}</span> : null}
           </div>
           <strong className="capyt-kpi-val num">
-            <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
+            {accruedCap === null ? '等待钱包核对' : <><LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} now={now} digits={1} /> CAP</>}
           </strong>
           <div className="capyt-kpi-sub">
-            <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
+            <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(accruedCap !== null && market.capPriceUsd !== null ? accruedCap * market.capPriceUsd : null)}</span>
             <span>当前日增 {fmtCapQty(position.dailyAccrualCapNow, 0)} CAP/天（{fmtUsd(position.dailyAccrualUsdNow)}/天）</span>
           </div>
         </article>
@@ -868,7 +869,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           <strong className="capyt-kpi-val num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
           <div className="capyt-kpi-sub">
             {positionsOk ? <>
-              <span>覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
+              <span>覆盖已累计 {fmtPct(accruedCap === null ? null : hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
               <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
             </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
           </div>
@@ -897,7 +898,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         <span className="capyt-summary-item">
           <span>已累计</span>
           <strong className="num">
-            <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
+            <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} now={now} digits={1} /> CAP
           </strong>
         </span>
         <span className="capyt-summary-item">
@@ -1009,6 +1010,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             基准成本：{position.basisMode === 'cost' ? `已录入投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `已录入 + 现值折算 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mark' ? `按当前市值 ${fmtUsd(position.basisUsd)}` : '未持仓'} · $CAP 现价 {fmtPriceUsd(market.capPriceUsd)}
             {(display.settlement?.ytNetCostUsd ?? display.settlement?.netCostUsd) != null ? ` · 含已领底息 ${fmtUsd(display.settlement?.claimedYieldUsd ?? null)}` : ' · 未计已领底息'}
             {display.settlement?.cash ? ' · 对冲情景已计 Binance 空单净收支' : ''}
+            {positionsOk && market.capPriceUsd !== null && hedge.positions.some(pos => pos.entryPriceUsd === null)
+              && <span className="warn-text"> · 部分空单缺开仓价，含对冲情景按现价估算该部分成本</span>}
           </span>
         </div>
         <div className="capyt-table-wrap">
@@ -1348,7 +1351,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                         {fmtSignedUsd(hedgeTotals.totalUnrealizedPnlUsd)}
                       </td>
                       <td className="capyt-note-text">
-                        覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)}
+                        覆盖已累计 {fmtPct(accruedCap === null ? null : hedge.coverageAccruedPct, 1)}
                       </td>
                     </tr>
                   </tfoot>

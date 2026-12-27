@@ -427,10 +427,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     let matched: Record<string, unknown> | null = null;
     for (const item of orders) {
       const row = record(item, '委托');
-      if (exactInt(row.client_order_index) === clientOrderIndex) {
-        if (matched !== null) throw new ShapeError('同一 client_order_index 返回多笔委托');
-        matched = row;
-      }
+      if (exactInt(row.client_order_index) !== clientOrderIndex) throw new ShapeError('精确查单返回的客户订单序号缺失或与原号不符');
+      if (matched !== null) throw new ShapeError('同一 client_order_index 返回多笔委托');
+      matched = row;
     }
     return matched;
   }

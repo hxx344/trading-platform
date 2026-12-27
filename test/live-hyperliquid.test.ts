@@ -112,6 +112,14 @@ function setup(current: () => HyperliquidKey | null = () => key()) {
 }
 const filledReply = (oid: number, totalSz: string, avgPx: string) => () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid, totalSz, avgPx } }] } } });
 
+for (const body of [{ status: 'unknownOid', order: { oid: 7 } }]) {
+  test(`原号证据 Hyperliquid：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.queueInfo('orderStatus', () => json(body));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('Hyperliquid 自编号：执行器订单号可逆映射，补单序号保留，其他格式不认', () => {
   assert.equal(toCloid(CLIENT_ID), CLOID);
   assert.equal(fromCloid(CLOID), CLIENT_ID);

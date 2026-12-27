@@ -95,6 +95,14 @@ test('Binance 只把原委托纯 HTTP 400 -2027 识别为杠杆限额，网关�
   assert.equal(venue.count('POST /fapi/v1/order'), 3);
 });
 
+for (const body of [null, { code: -2013, msg: 'No order', orderId: 7, executedQty: '1' }]) {
+  test(`原号证据 Binance：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.script('GET /fapi/v1/order', () => json(body, body === null ? 200 : 400));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('Binance 连接器：合约规则按目录解析（TRADIFI 永续、市价数量上限、取较大的最小数量），60 秒内复用；规则不完整时读取失败', async () => {
   const { venue, connector } = setup();
   const instrument = parseInstrument(await connector.instrument('CLUSDT', { signal: signal() }), 'binance', 'CLUSDT');

@@ -954,6 +954,24 @@ test('nativePositions() 排除 CL/BZ/XAU 且双场所 USDC / USDG 币种分离�
   }
 });
 
+for (const row of [{}, { client_order_index: 'bad' }, { client_order_index: 7 }]) {
+  test(`原号证据 Lighter：精确查单返回无效或无关客户号时不算查无 ${JSON.stringify(row)}`, async () => {
+    const connector = createLighterConnector({
+      venue: 'lighter', credentials: () => keyOf('lighter'), now: () => NOW_MS,
+      signerFactory: async cfg => createStubSigner(cfg), signerProblem: () => null,
+      fetchImpl: async url => {
+        if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+        if (url.includes('/accountOrders?')) return jsonResponse({ code: 200, orders: [row] });
+        return jsonResponse({}, 404);
+      },
+    });
+    await assert.rejects(connector.query(bindingOf('lighter'), {
+      clientOrderId: 'pa1-eeeeeeeeeeeeeeeeeeeeeeee-0', symbol: 'BTCUSDT', side: 'buy', positionSide: 'long',
+      quantity: '0.5', type: 'market', limitPrice: null, timeInForce: 'ioc', reduceOnly: false,
+    }, { signal: AbortSignal.timeout(5_000) }), error => error instanceof VenueError && error.kind === 'read-failed');
+  });
+}
+
 test('查单异常结构拒判查无、成交游标循环拒信，以及方向/数量身份冲突报 read-failed', async () => {
   const req: OrderRequest = {
     clientOrderId: 'pa1-eeeeeeeeeeeeeeeeeeeeeeee-0',

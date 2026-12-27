@@ -211,7 +211,12 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
     const byId = remoteId != null && /^[1-9]\d{0,15}$/.test(remoteId) && Number.isSafeInteger(Number(remoteId));
     try {
       const body = record(await market.info({ type: 'orderStatus', user: key.address, oid: byId ? Number(remoteId) : cloid }, signal, 64 * 1024), '查单应答');
-      if (body.status === 'unknownOid') return null;
+      if (body.status === 'unknownOid') {
+        if (Object.keys(body).some(key => key !== 'status' && !(key === 'order' && body.order === null))) {
+          throw new ShapeError('查无委托的应答带有其他信息，无法确认结果');
+        }
+        return null;
+      }
       if (body.status !== 'order') throw new ShapeError('查单应答状态无法识别');
       const wrapper = record(body.order, '委托'), inner = record(wrapper.order, '委托');
       const id = checkedOrderId(inner.oid, byId ? remoteId : null);

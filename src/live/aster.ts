@@ -71,8 +71,9 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
   async function signedRead(key: AsterKey, path: string, params: Record<string, string>, weight: number, signal: AbortSignal): Promise<unknown> {
     const reply = await client.signed(key, { method: 'GET', path, params, weight, priority: 'normal', withUser: true }, { signal });
     const failure = classify(reply, NATIVE_ORDER_REJECTIONS, client.requestBudget, path);
-    if (failure?.kind === 'not-found') return null;
+    if (failure?.kind === 'not-found' && isPlainCodeMsgRefusal(reply.data, { clientOrderId: params.origClientOrderId, symbol: params.symbol })) return null;
     if (failure) throw new VenueError('read-failed', failure.message);
+    if (reply.data === null) throw new VenueError('read-failed', 'Aster 读取成功但应答为空，无法确认结果');
     return reply.data;
   }
 

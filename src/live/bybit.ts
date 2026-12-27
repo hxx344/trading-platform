@@ -353,7 +353,8 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     let rows = await reading(() => pages(binding, '/v5/order/realtime', params, 'nextPageCursor', signal, 'linear'));
     if (rows.length === 0) rows = await reading(() => pages(binding, '/v5/order/history', params, 'nextPageCursor', signal, 'linear'));
     if (rows.length > 1) throw new VenueError('read-failed', 'Bybit 同一客户订单号返回了多笔委托');
-    return rows[0] ?? null;
+    if (rows.length === 1 && !isRecord(rows[0])) throw new VenueError('read-failed', 'Bybit 查单应答含无效委托记录');
+    return rows.length === 0 ? null : rows[0];
   }
 
   function strategyReport(value: unknown, children: unknown[] | null): StrategyReport {

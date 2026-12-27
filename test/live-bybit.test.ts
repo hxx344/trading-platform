@@ -18,6 +18,14 @@ function setup(options: { timeoutMs?: number } = {}) {
   return { venue, connector };
 }
 
+for (const body of [null]) {
+  test(`原号证据 Bybit：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.script('GET /v5/order/realtime', () => ok({ category: 'linear', list: [body] }));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('Bybit 连接器：合约规则与盘口按 V5 字段解析，规则 60 秒内复用；不可交易或规则缺字段时读取失败', async () => {
   const { venue, connector } = setup();
   const instrument = parseInstrument(await connector.instrument('CLUSDT', { signal: signal() }), 'bybit', 'CLUSDT');

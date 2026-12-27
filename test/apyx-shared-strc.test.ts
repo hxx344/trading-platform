@@ -91,6 +91,50 @@ function sharedBinance() {
 }
 
 type Exchange = ReturnType<typeof sharedBinance>;
+
+for (const evidence of ['兄弟引擎读到受理号', '首笔成交入账', '无新证据'] as const) {
+  test(`循环贷校时重试前${evidence}，只允许未受理的同一意图更新发送时间`, async () => {
+    await withTempDir('apyx-retry-clock-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        recordLoopOpen(engines.loop, exchange.now());
+        const place = exchange.connector.place, store = engines.loop.store;
+        let client = '', remote: string | null = null, firstSent = 0;
+        exchange.connector.place = async (acc, req, opts) => {
+          opts.beforeSend();
+          client = req.clientOrderId;
+          const initial = store.getHedge(client)!;
+          firstSent = initial.sentAt;
+          if (evidence === '兄弟引擎读到受理号') {
+            remote = exchange.fill(req, '0', false).remoteId;
+            await engines.coordinator.verifyAccount({ engineId: 'cow', binance: exchange.connector, binding, signal });
+            exchange.unindexed.add(client);
+          } else if (evidence === '首笔成交入账') {
+            store.saveHedgeAndAccruePosition({ ...initial, filledQty: '1', avgPrice: '100' }, exchange.now());
+            exchange.state.shortQty = '1';
+          }
+          await exchange.sleep(500);
+          return place(acc, req, opts); // 校时后再次触发 beforeSend
+        };
+        const result = await loopHedger(engines).hedgePosition('loop', DEFAULT_FLASH_LOOP_CONFIG, signal);
+        const saved = store.getHedge(client)!;
+        assert.ok(firstSent > 0);
+        const retry = evidence === '无新证据';
+        assert.equal(exchange.placed.length, retry ? 1 : 0);
+        assert.equal(result.ok, retry);
+        assert.equal(saved.sentAt, firstSent + (retry ? 500 : 0));
+        if (!retry) {
+          assert.equal(saved.remoteId, remote);
+          assert.equal(saved.filledQty, evidence === '首笔成交入账' ? '1' : '0');
+          assert.equal(saved.status, 'unknown');
+          assert.ok(exchange.queries.length > 0 && exchange.queries.every(q => q.remote === remote));
+        }
+      } finally { engines.close(); }
+    });
+  });
+}
+
 function openEngines(dir: string, exchange: Exchange) {
   const common = {
     dataDir: dir, binance: exchange.connector, binanceBinding: binding, now: exchange.now, sleep: exchange.sleep,

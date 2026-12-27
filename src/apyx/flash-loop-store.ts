@@ -679,6 +679,8 @@ export class ApyxFlashLoopStore {
         ON CONFLICT(client_order_id) DO UPDATE SET
           sent_at = excluded.sent_at
         WHERE fl_hedges.status = 'inflight'
+          AND fl_hedges.remote_id IS NULL AND fl_hedges.filled_qty = '0'
+          AND NOT EXISTS (SELECT 1 FROM fl_meta WHERE key = 'strc_evidence:' || fl_hedges.client_order_id)
           AND fl_hedges.position_id = excluded.position_id
           AND fl_hedges.binance_account_key IS excluded.binance_account_key
       `),

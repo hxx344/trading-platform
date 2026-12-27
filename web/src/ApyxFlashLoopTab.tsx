@@ -1746,6 +1746,35 @@ export function ApyxFlashLoopTab({
       </div>
     </div>
 
+    <nav className="apyx-jump-strip" aria-label="循环贷快捷定位">
+      <span className="apyx-jump-label">定位</span>
+      {([
+        ['vault', '金库与冷钱包'],
+        ['quotes', '实时比价'],
+        ['trial', '实盘试单'],
+        ['control', '运行控制'],
+        ['params', '策略参数'],
+        ['positions', '当前持仓'],
+        ['unlocks', '解锁凭证'],
+        ['txs', '执行回执'],
+        ['history', '历史记录'],
+      ] as const).map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          className="apyx-seg-btn"
+          onClick={() => {
+            const el = document.getElementById(`fl-${id}`);
+            if (!el) return;
+            if (el instanceof HTMLDetailsElement && !el.open) el.open = true;
+            el.scrollIntoView({ block: 'start' });
+          }}
+        >
+          {label}
+        </button>
+      ))}
+    </nav>
+
     {/* 顶层告警提示区 */}
     {liveError ? <Callout tone="error">状态轮询失败：{liveError}</Callout> : null}
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
@@ -1848,34 +1877,36 @@ export function ApyxFlashLoopTab({
     </div>
 
     {/* 区块 2：通用循环贷金库接入与冷钱包操作台（本机 5 元组核对 key 仅挂在已配置态 FlashLoopOwnerConsole，避免未配置部署期间跨标签页 storage 同步销毁内存热私钥） */}
-    <ApyxLoopVaultPanel
-      state={state}
-      binding={binding}
-      otherModuleOperators={otherModuleOperators}
-      deploySession={deploySession}
-      onDeploySessionChange={onDeploySessionChange}
-      onDeployedProfile={profileFile => {
-        setDeployedProfile(profileFile);
-        setNotice({
-          tone: 'info',
-          text: `循环贷金库已部署并自动绑定（${shortHex(profileFile.vaultAddress, 10, 8)}），本机身份已锁定。请在下方 Owner 操作台注入本金，并给 Operator 热钱包转入少量 ETH 作 Gas。`,
-        });
-      }}
-      offlineEmergency={Boolean(binding && forceOfflineConsole)}
-      onOfflineEmergencyChange={setForceOfflineConsole}
-      onRememberBinding={rememberBinding}
-      onRotationPinSaved={setBinding}
-      onClearBinding={() => { setDeployedProfile(null); clearBinding(); }}
-      liveError={liveError}
-      latestQuote={quoteResult}
-      onRefresh={onRefresh}
-      onCommit={onCommit}
-      onExpired={onExpired}
-      onCopy={copyTextSafe}
-    />
+    <div id="fl-vault">
+      <ApyxLoopVaultPanel
+        state={state}
+        binding={binding}
+        otherModuleOperators={otherModuleOperators}
+        deploySession={deploySession}
+        onDeploySessionChange={onDeploySessionChange}
+        onDeployedProfile={profileFile => {
+          setDeployedProfile(profileFile);
+          setNotice({
+            tone: 'info',
+            text: `循环贷金库已部署并自动绑定（${shortHex(profileFile.vaultAddress, 10, 8)}），本机身份已锁定。请在下方 Owner 操作台注入本金，并给 Operator 热钱包转入少量 ETH 作 Gas。`,
+          });
+        }}
+        offlineEmergency={Boolean(binding && forceOfflineConsole)}
+        onOfflineEmergencyChange={setForceOfflineConsole}
+        onRememberBinding={rememberBinding}
+        onRotationPinSaved={setBinding}
+        onClearBinding={() => { setDeployedProfile(null); clearBinding(); }}
+        liveError={liveError}
+        latestQuote={quoteResult}
+        onRefresh={onRefresh}
+        onCommit={onCommit}
+        onExpired={onExpired}
+        onCopy={copyTextSafe}
+      />
+    </div>
 
     {/* 区块 3A：ParaSwap V6.2 / Pendle V4 实时比价（附 Direct 只读参考基准） */}
-    <section className="apyx-card" aria-label="ParaSwap / Pendle 实时比价（附 Direct 只读参考）">
+    <section id="fl-quotes" className="apyx-card" aria-label="ParaSwap / Pendle 实时比价（附 Direct 只读参考）">
       <div className="apyx-card-head">
         <div>
           <h3><Route size={15} aria-hidden="true" /> ParaSwap / Pendle 实时比价</h3>
@@ -2014,6 +2045,7 @@ export function ApyxFlashLoopTab({
 
     {/* 区块 3A-2：主网实盘试单（开仓 / 平仓闭环） */}
     <section
+      id="fl-trial"
       ref={liveTestCardRef}
       className="apyx-card"
       aria-label="主网实盘试单开仓与平仓闭环"
@@ -2479,7 +2511,7 @@ export function ApyxFlashLoopTab({
     </section>
 
     {/* 区块 3B：运行控制与单块手动执行台 */}
-    <section className="apyx-card" aria-label="单块循环贷运行控制">
+    <section id="fl-control" className="apyx-card" aria-label="单块循环贷运行控制">
       <div className="apyx-card-head">
         <h3><Zap size={15} aria-hidden="true" /> 运行控制</h3>
         <span className={`apyx-pill ${FLASH_LOOP_STATUS_TONES[state.status]}`}>
@@ -2610,7 +2642,7 @@ export function ApyxFlashLoopTab({
     </section>
 
     {/* 区块 3C：策略参数配置表单（带 L089 乐观锁 + 实时防周末陈旧 CR 杠杆/HF 预演） */}
-    <section className="apyx-card" aria-label="循环贷策略参数配置">
+    <section id="fl-params" className="apyx-card" aria-label="循环贷策略参数配置">
       <div className="apyx-card-head">
         <div>
           <h3><Sliders size={15} aria-hidden="true" /> 策略参数</h3>
@@ -2643,7 +2675,13 @@ export function ApyxFlashLoopTab({
           >
             应用当前市场推荐
           </button>
-          <button type="button" className="button primary" disabled={busy !== null || !draftState.dirty} onClick={() => void handleSaveConfig()}>
+          <button
+            type="button"
+            className="button primary"
+            disabled={busy !== null || !draftState.dirty}
+            title={!draftState.dirty ? '参数未修改' : busy !== null ? '当前有操作进行中' : undefined}
+            onClick={() => void handleSaveConfig()}
+          >
             <Save size={14} aria-hidden="true" /> {busy === 'fl-config' ? '保存中…' : '保存参数'}
           </button>
         </div>
@@ -2919,7 +2957,7 @@ export function ApyxFlashLoopTab({
     </section>
 
     {/* 区块 4A：活动持仓表 */}
-    <section className="apyx-card" aria-label="循环贷活动持仓">
+    <section id="fl-positions" className="apyx-card" aria-label="循环贷活动持仓">
       <div className="apyx-card-head">
         <h3>当前持仓（{state.activePositions.length}）</h3>
       </div>
@@ -3033,7 +3071,7 @@ export function ApyxFlashLoopTab({
     </section>
 
     {/* 区块 4B：UnlockReceipt 3–20 天解锁凭证追踪表 */}
-    <section className="apyx-card" aria-label="UnlockReceipt 解锁凭证追踪">
+    <section id="fl-unlocks" className="apyx-card" aria-label="UnlockReceipt 解锁凭证追踪">
       <div className="apyx-card-head">
         <div>
           <h3>赎回解锁凭证（{state.unlocks.length}）</h3>
@@ -3107,7 +3145,7 @@ export function ApyxFlashLoopTab({
     </section>
 
     {/* 区块 4C：近期单块交易与多 Builder 扇出回执表 */}
-    <section className="apyx-card" aria-label="单块执行与多 Builder 回执">
+    <section id="fl-txs" className="apyx-card" aria-label="单块执行与多 Builder 回执">
       <div className="apyx-card-head">
         <h3>近期执行回执（{state.recentTxs.length}）</h3>
       </div>
@@ -3165,6 +3203,7 @@ export function ApyxFlashLoopTab({
 
     {/* 折叠：历史仓位与执行归档查询 */}
     <details
+      id="fl-history"
       className="apyx-details"
       onToggle={e => {
         if ((e.currentTarget as HTMLDetailsElement).open && !historyData && !historyLoading) {

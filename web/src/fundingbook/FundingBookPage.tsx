@@ -14,8 +14,8 @@ import { Badge, EquityChart, Metric, useWrite } from '../varlighter/parts.tsx';
 import { FundingBookHoldings } from './FundingBookHoldings.tsx';
 import type { RoundView, StateView } from '../../../src/fundingbook/views.ts';
 import {
-  FUNDINGBOOK_BASE, FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, annualizedProfitRate, capitalRequiredShareText, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
-  settingsChanged, settingsForm, settingsRequest, signedUsd, stamp, stepText, tone, usd, type FundingBookTab, type SettingsForm, venueDefaults,
+  FUNDINGBOOK_BASE, FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, addAccountBlocker, annualizedProfitRate, capitalRequiredShareText, fundingBookHref, multiple, newAccount, notice, parseState, percent, planBlocker, price, quantity, resetConfirmText,
+  saveSettingsBlocker, settingsChanged, settingsForm, settingsRequest, signedUsd, stamp, stepText, tone, usd, type FundingBookTab, type SettingsForm, venueDefaults,
 } from './fundingbook-form.ts';
 
 const STATE_PATH = `${FUNDINGBOOK_BASE}/state`;
@@ -179,13 +179,14 @@ function PlanTab({ view, write, onWrite, onExpired }: { view: StateView; write: 
   const chosen = picked !== null && picked !== latest?.id ? picked : null;
   const detail = useLiveResource<RoundView>(`${FUNDINGBOOK_BASE}/round?id=${chosen ?? 0}`, { intervalMs: null, enabled: chosen !== null, onExpired });
   const shown = chosen === null ? latest : detail.data;
+  const planReason = planBlocker(view, write.busy);
   const plan = () => { void write.run('plan', () => onWrite(() => api(`${FUNDINGBOOK_BASE}/plan`, { body: {} })), () => { setPicked(null); return '已排入下一轮规划，这一遍采集结束后开始'; }); };
   return <>
     <section className="panel" aria-label="路径规划">
       <div className="panel-heading"><h2>{chosen !== null ? '历史规划' : '路径规划'}{shown ? ` · 第 ${shown.id} 轮` : ''}</h2><span className="muted">{shown ? `${stamp(shown.at)} · ${shown.applied ? '已记入模拟盘' : '只出规划，模拟盘未动'}` : ''}</span></div>
       <div className="vl-toolbar">
         <span className="muted">先减仓放出保证金，再在账户之间划转，最后加仓。只是规划：不向任何交易所发单。</span><span className="grow" />
-        <button type="button" className="button secondary" disabled={write.busy !== null || !view.settings.enabled || !view.running || !!view.recovery.settings || !!view.recovery.book} onClick={plan}>{write.busy === 'plan' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}立即规划</button>
+        <button type="button" className="button secondary" disabled={planReason !== null} title={planReason ?? undefined} onClick={plan}>{write.busy === 'plan' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}立即规划</button>
       </div>
       {shown ? <>
         <div className="vl-metrics inset">
@@ -266,7 +267,7 @@ function PaperTab({ view, write, onWrite }: { view: StateView; write: Write; onW
         ])}</tbody></table></div>
         : <TableEmpty>{view.recovery.book ? '原账本不可读，持仓和现金未知。' : '还没有模拟盘。启用后第一轮规划时按本金建立。'}</TableEmpty>}
       <div className="vl-actions vl-pause">
-        <button type="button" className="button secondary" disabled={write.busy !== null || (!book && !view.recovery.book)} onClick={reset}>{write.busy === 'reset' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />}重置模拟盘</button>
+        <button type="button" className="button secondary" disabled={write.busy !== null || (!book && !view.recovery.book)} title={write.busy === 'reset' ? '正在重置模拟盘' : write.busy !== null ? '另一项操作进行中' : !book && !view.recovery.book ? '当前还没有建立模拟盘' : undefined} onClick={reset}>{write.busy === 'reset' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />}重置模拟盘</button>
       </div>
       <p className="vl-note">模拟盘按规划价成交，每次成交扣账户的吃单费率加滑点；资金费按各腿已结算的记录逐笔计入，名义金额用计入时的价格近似。它不反映排队、部分成交、划转在途与各所的保证金档位。</p>
     </section>
@@ -287,6 +288,9 @@ function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; 
   const edit = (change: (current: SettingsForm) => SettingsForm) => { editSeqRef.current += 1; setTouched(true); setForm(change); };
   const editAccount = (index: number, patch: Partial<SettingsForm['accounts'][number]>) => edit(current => ({ ...current, accounts: current.accounts.map((account, at) => at === index ? { ...account, ...patch } : account) }));
   const dirty = settingsChanged(form, view.settings);
+  const addReason = addAccountBlocker(form.accounts.length, view.venues.length, write.busy);
+  const saveReason = saveSettingsBlocker(dirty, !!view.recovery.settings, write.busy);
+  const revertReason = write.busy !== null ? '另一项操作进行中' : !dirty ? '尚未修改参数' : null;
   const save = async () => {
     const request = settingsRequest(form);
     if (!request.ok) { setProblem(request.message); return; }
@@ -337,9 +341,9 @@ function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; 
     <p className="vl-note">账户只是模拟盘里的记账单位，不对应任何 API 密钥。维持保证金率填这个账户规模下所在档位的数值（各所按持仓规模递增）；同一场所可以有多个账户。删掉在模拟盘里还有资金或持仓的账户会被拒绝，先重置模拟盘。</p>
     <div className="vl-actions">
       {problem ? <Callout tone="error">{problem}</Callout> : null}
-      <button type="button" className="button secondary" disabled={write.busy !== null || form.accounts.length >= 8 || !view.venues[0]} onClick={() => edit(current => ({ ...current, accounts: [...current.accounts, newAccount(current, view.venues)] }))}><Plus size={14} aria-hidden="true" />添加账户</button>
-      <button type="button" className="button" disabled={(!dirty && !view.recovery.settings) || write.busy !== null} onClick={save}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}{view.recovery.settings ? '保存恢复参数' : '保存参数'}</button>
-      <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={() => { editSeqRef.current += 1; setTouched(false); setProblem(null); setForm(settingsForm(view.settings)); }}>撤销修改</button>
+      <button type="button" className="button secondary" disabled={addReason !== null} title={addReason ?? undefined} onClick={() => edit(current => ({ ...current, accounts: [...current.accounts, newAccount(current, view.venues)] }))}><Plus size={14} aria-hidden="true" />添加账户</button>
+      <button type="button" className="button primary" disabled={saveReason !== null} title={saveReason ?? undefined} onClick={save}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}{view.recovery.settings ? '保存恢复参数' : '保存参数'}</button>
+      <button type="button" className="button secondary" disabled={revertReason !== null} title={revertReason ?? undefined} onClick={() => { editSeqRef.current += 1; setTouched(false); setProblem(null); setForm(settingsForm(view.settings)); }}>撤销修改</button>
     </div>
   </section>;
 }

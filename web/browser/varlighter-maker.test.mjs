@@ -101,6 +101,21 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
     await checkMakerLayout(page, `${label}:route-alias`);
 
     if (label === 'desktop-1280') {
+      const saveAllBtn = page.getByRole('button', { name: '保存全部配置' });
+      assert.equal(await saveAllBtn.isDisabled(), true);
+      assert.equal(await saveAllBtn.getAttribute('title'), '当前配置尚无未保存的修改');
+      const makerTableCheck = await page.evaluate(() => {
+        const tables = [...document.querySelectorAll('.vl-table table')];
+        return {
+          tableCount: tables.length,
+          tablesMissingNum: tables.filter(tbl => tbl.querySelectorAll('th.num').length === 0).length,
+          nonRightNumTh: [...document.querySelectorAll('.vl-table th.num')].filter(th => getComputedStyle(th).textAlign !== 'right').length,
+        };
+      });
+      assert.equal(makerTableCheck.tableCount, 5, '预测挂单页 5 张表均应存在');
+      assert.equal(makerTableCheck.tablesMissingNum, 0, '预测挂单页全部 5 张表均须包含 .num 数值列');
+      assert.equal(makerTableCheck.nonRightNumTh, 0, '预测挂单页全部 th.num 须右对齐');
+
       await page.getByRole('tab', { name: '1 小时' }).click();
       await page.getByLabel('按配对筛选遥测').selectOption('lighter:NVDA|entropy:NVDA');
       assert.equal(await page.getByLabel('按配对筛选遥测').inputValue(), 'lighter:NVDA|entropy:NVDA');
@@ -147,7 +162,21 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
       assert.equal(saveBody.input?.sessionId, newSession, '表单停机必须附带当前 sessionId 与后端 assertConfigStopSession 对齐');
       await page.getByText('已验证会话停机并保存预测挂单配置').first().waitFor();
       assert.equal(holder.engine.views.maker({ touch: false }).config.on, false, '表单停机后后端总开关应为 false');
+      const stopBtn = page.getByRole('button', { name: '立即停机撤单' });
+      assert.equal(await stopBtn.isDisabled(), true);
+      assert.equal(await stopBtn.getAttribute('title'), '策略总开关当前已关闭，无需停机撤单');
       await checkMakerLayout(page, `${label}:form-stop-ok`);
+
+      // 验证 #/varlighter/settings 低频录制白名单默认折叠与禁用保存按钮 title
+      await page.goto(`${site.origin}/#/varlighter/settings`);
+      await page.getByRole('heading', { name: '基线与成本参数' }).waitFor();
+      const globalSaveBtn = page.getByRole('region', { name: '基线与成本参数' }).getByRole('button', { name: '保存' });
+      assert.equal(await globalSaveBtn.isDisabled(), true);
+      assert.equal(await globalSaveBtn.getAttribute('title'), '基线与成本参数尚无未保存的修改');
+      const recordWhitelistDetails = page.locator('details.vl-help').filter({ hasText: '录制币种白名单明细' });
+      if (await recordWhitelistDetails.count() > 0) {
+        assert.equal(await recordWhitelistDetails.evaluate(el => el.open), false, '录制币种白名单明细默认收起');
+      }
     }
   }
 });

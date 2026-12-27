@@ -5,6 +5,8 @@ import { optionsViews } from '../../src/service/options.ts';
 import { api } from '../src/api.ts';
 import {
   customPreviewBody,
+  deskCloseBlocker,
+  deskOpenBlocker,
   fallbackStrategyExpiry,
   hedgePlanLines,
   hedgeTaskLine,
@@ -15,12 +17,19 @@ import {
   payoffCurve,
   planBody,
   resolveChainRequestExpiry,
+  rfqCancelProblem,
   rfqCreateProblem,
   rfqStrategyLabel,
   strategyName,
   sumCustomOptionQty,
   validateCustomDraft,
 } from '../src/options/options-form.ts';
+import {
+  aiPlanAccess,
+  aiProposalPlanBlocker,
+  aiRefreshBlocker,
+  aiSettingsSaveBlocker,
+} from '../src/options/options-ai-form.ts';
 
 function capturedViews() {
   const calls = [];
@@ -342,4 +351,71 @@ test('/api/options/custom-preview 在请求层按只读查询处理（超时提�
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('P2-15 期权执行台、组合询价与 AI 提案禁用按钮动态阻断原因与可点态严格一致', () => {
+  const readyOpen = {
+    preparing: null,
+    busy: false,
+    marketStale: false,
+    stateProblem: null,
+    marketReadProblem: null,
+    riskChecked: true,
+    isManualCustom: false,
+    customSyncProblem: null,
+    customDraftError: null,
+    customMarketIssue: null,
+    customPreviewLoading: false,
+    customPreviewError: null,
+    customRiskProblem: null,
+    hasCustomPreview: false,
+    hasPreview: true,
+    previewReadIssue: null,
+    riskProblem: null,
+    hasValidQuantity: true,
+    trackedGroupCount: 0,
+    hedgeWanted: false,
+    hasValidHedgeRatio: false,
+  };
+  assert.equal(deskOpenBlocker(readyOpen), null);
+  assert.match(deskOpenBlocker({ ...readyOpen, riskChecked: false }) ?? '', /风险核对确认/);
+  assert.match(deskOpenBlocker({ ...readyOpen, riskProblem: '只在周五（UTC）开仓', riskChecked: false }) ?? '', /只在周五.*风险核对确认/);
+  assert.match(deskOpenBlocker({ ...readyOpen, trackedGroupCount: 1 }) ?? '', /已有跟踪持仓/);
+  assert.match(deskOpenBlocker({ ...readyOpen, hedgeWanted: true, hasValidHedgeRatio: false }) ?? '', /1 到 100 的整数/);
+  assert.match(deskOpenBlocker({ ...readyOpen, isManualCustom: true, customDraftError: '请添加 1 到 4 条合约腿' }) ?? '', /1 到 4 条合约腿/);
+  assert.equal(deskOpenBlocker({ ...readyOpen, isManualCustom: true, hasCustomPreview: true }), null);
+
+  assert.equal(deskCloseBlocker({ preparing: null, busy: false, trackedGroupCount: 1, stateProblem: null, marketStale: false, marketReadProblem: null }), null);
+  assert.match(deskCloseBlocker({ preparing: null, busy: false, trackedGroupCount: 0, stateProblem: null, marketStale: false, marketReadProblem: null }) ?? '', /没有已跟踪的持仓/);
+  assert.match(deskCloseBlocker({ preparing: null, busy: true, trackedGroupCount: 1, stateProblem: null, marketStale: false, marketReadProblem: null }) ?? '', /未结束/);
+  assert.match(deskCloseBlocker({ preparing: null, busy: false, trackedGroupCount: 1, stateProblem: null, marketStale: true, marketReadProblem: null }) ?? '', /行情已过期/);
+
+  const activeRfq = { rfqId: 'rfq-1', status: 'Active', selectedQuoteId: null };
+  assert.equal(rfqCancelProblem({ rfq: activeRfq, canceling: false, sending: false, offline: false }), null);
+  assert.match(rfqCancelProblem({ rfq: null, canceling: false, sending: false, offline: false }) ?? '', /没有可取消/);
+  assert.match(rfqCancelProblem({ rfq: { ...activeRfq, selectedQuoteId: 'q-1' }, canceling: false, sending: false, offline: false }) ?? '', /不能撤回/);
+  assert.match(rfqCancelProblem({ rfq: activeRfq, canceling: false, sending: false, offline: true }) ?? '', /离线/);
+
+  assert.equal(aiRefreshBlocker({ stale: false, staleReason: '', busyAction: null, available: true, storeError: null, marketStale: false }), null);
+  assert.match(aiRefreshBlocker({ stale: false, staleReason: '', busyAction: null, available: false, storeError: 'readonly', marketStale: true }) ?? '', /存储不可用.*期权行情已过期/);
+
+  const aiReady = {
+    available: true,
+    requestedAt: 1_000,
+    now: 1_000,
+    account: { busy: false },
+    latest: {
+      proposal: { id: 'p1', status: 'active', expiresAt: 10_000, validationErrors: [] },
+      live: { executable: true, blockers: [] },
+    },
+  };
+  assert.equal(aiPlanAccess(aiReady, false, 2_000).canStart, true);
+  assert.equal(aiProposalPlanBlocker(aiReady, false, '', 2_000, null), null);
+  assert.match(aiProposalPlanBlocker(aiReady, false, '', 12_000, null) ?? '', /已过期/);
+  const blockedLive = { ...aiReady, latest: { ...aiReady.latest, live: { executable: false, blockers: ['超出保证金上限'] } } };
+  assert.equal(aiPlanAccess(blockedLive, false, 2_000).canStart, false);
+  assert.equal(aiProposalPlanBlocker(blockedLive, false, '', 2_000, null), '超出保证金上限');
+
+  assert.equal(aiSettingsSaveBlocker({ stale: false, staleReason: '', dirty: false, busyAction: null, available: true }), '尚未修改设置');
+  assert.equal(aiSettingsSaveBlocker({ stale: false, staleReason: '', dirty: true, busyAction: null, available: true }), null);
 });

@@ -747,130 +747,171 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
       </Callout>
     ) : null}
 
-    {/* 持久顶部区 2：单行双进度细条（原生 <progress>，零内联 style） */}
-    <div className="panel capyt-dual-progress">
-      <div className="capyt-prog-block" role="region" aria-label="YT 到期进度">
-        <div className="capyt-prog-head">
-          <div className="capyt-prog-title">
-            <span className="capyt-prog-label">YT 到期进度</span>
-            {maturity.status === 'matured'
-              ? <span className="capyt-badge ok">已到期</span>
-              : maturity.status === 'before_start'
-                ? <span className="capyt-badge info">活动未开始</span>
-                : <span className="capyt-meta num">已过 {fmtPct(maturity.elapsedPct, 1)} · 剩 {fmtPct(maturity.remainingPct, 1)}</span>}
+    {/* 持久顶部区 2 & 3：总览页展示完整双进度条 + 4 KPI，非总览子页签收为紧凑单行摘要条 */}
+    {tab === 'overview' ? <>
+      <div className="panel capyt-dual-progress">
+        <div className="capyt-prog-block" role="region" aria-label="YT 到期进度">
+          <div className="capyt-prog-head">
+            <div className="capyt-prog-title">
+              <span className="capyt-prog-label">YT 到期进度</span>
+              {maturity.status === 'matured'
+                ? <span className="capyt-badge ok">已到期</span>
+                : maturity.status === 'before_start'
+                  ? <span className="capyt-badge info">活动未开始</span>
+                  : <span className="capyt-meta num">已过 {fmtPct(maturity.elapsedPct, 1)} · 剩 {fmtPct(maturity.remainingPct, 1)}</span>}
+            </div>
+            <strong className={`capyt-prog-metric num${maturity.status === 'matured' ? ' done' : ''}`}>
+              {maturity.status === 'matured' ? '已到期' : `距到期还剩 ${fmtDurationLeft(maturity.remainingMs)}`}
+            </strong>
           </div>
-          <strong className={`capyt-prog-metric num${maturity.status === 'matured' ? ' done' : ''}`}>
-            {maturity.status === 'matured' ? '已到期' : `距到期还剩 ${fmtDurationLeft(maturity.remainingMs)}`}
-          </strong>
-        </div>
-        <progress
-          className={`capyt-progress${maturity.status === 'matured' ? ' done' : ''}`}
-          max={100}
-          value={maturity.elapsedPct}
-          aria-label={`YT 到期进度 ${fmtPct(maturity.elapsedPct, 1)}`}
-        />
-        <div className="capyt-prog-foot">
-          <span className="num">起息 {fmtUtcDateShort(maturity.startAt)}</span>
-          <span className="num">
-            {maturity.status === 'before_start'
-              ? `距开始 ${fmtDurationLeft(maturity.untilStartMs)} · 总期 ${fmtDays(maturity.totalDays)}`
-              : maturity.status === 'matured'
-                ? `已满 ${fmtDays(maturity.totalDays)}（100.0%）`
-                : `已过 ${fmtDays(maturity.elapsedDays)} / 总 ${fmtDays(maturity.totalDays)}`}
-          </span>
-          <span className="num">到期 {fmtUtcDateShort(maturity.maturityAt)}</span>
-        </div>
-      </div>
-
-      <div className="capyt-prog-block" role="region" aria-label="全网扩容门槛进度">
-        <div className="capyt-prog-head">
-          <div className="capyt-prog-title">
-            <span className="capyt-prog-label">Total TVL 扩容门槛 · $65M</span>
-          </div>
-          <strong className="capyt-prog-metric num">
-             {campaign.progressToExpansionPct === null ? (campaign.currentPoolCap === null ? 'TVL 暂缺' : 'TVL 暂缺 · 沿用已知池')
-              : `${fmtCompactUsd(market.totalTvlUsd)} / ${fmtCompactUsd(campaign.expansionThresholdUsd)}（${fmtPct(campaign.progressToExpansionPct, 1)}）`}
-          </strong>
-        </div>
-        <progress
-          className="capyt-progress capyt-progress-expansion"
-          max={100}
-          value={expansionPct}
-          aria-label={`全网扩容门槛进度 ${fmtPct(campaign.progressToExpansionPct, 1)}`}
-        />
-        <div className="capyt-prog-foot">
-          <span className="num">{campaign.currentPoolCap === null ? '等待核实奖励池'
-            : `${campaign.currentPoolCap >= campaign.expandedPoolCap ? '已扩容' : '当前池'} ${fmtCompactNum(campaign.currentPoolCap, 0)} CAP`}</span>
-          <span className="num">参与 {campaign.holders !== null ? `${campaign.holders} 户` : '—'}</span>
-          <span className="num">合格占比 {fmtPct(campaign.ytEligibleRatioPct, 1)}</span>
-        </div>
-      </div>
-    </div>
-
-    {/* 持久顶部区 3：4 关键 KPI 卡 */}
-    <div className="capyt-kpis">
-      <article className="panel capyt-kpi">
-        <div className="capyt-kpi-top">
-          <span className="capyt-kpi-label">我的 YT-stcUSD 仓位</span>
-          {pendingWalletCount > 0 ? <span className="capyt-badge warn">{pendingWalletCount} 钱包待计入</span> : null}
-        </div>
-        <strong className="capyt-kpi-val num">{fmtCompactNum(position.totalEffectiveYt, 2)} YT</strong>
-        <div className="capyt-kpi-sub">
-          <span>链上 {fmtCompactNum(position.totalOnchainYt, 2)} · 官方计奖 {fmtCompactNum(position.totalEligibleYt, 2)}</span>
-          <span>预计剩余息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `混合成本 ${fmtUsd(position.basisUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
-        </div>
-      </article>
-
-      <article className="panel capyt-kpi">
-        <div className="capyt-kpi-top">
-          <span className="capyt-kpi-label">已累计 $CAP 奖励</span>
-          {accrualPct !== null ? <span className="capyt-badge info num">进度 {fmtPct(accrualPct, 1)}</span> : null}
-        </div>
-        <strong className="capyt-kpi-val num">
-          <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
-        </strong>
-        <div className="capyt-kpi-sub">
-          <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
-          <span>当前日增 {fmtCapQty(position.dailyAccrualCapNow, 0)} CAP/天（{fmtUsd(position.dailyAccrualUsdNow)}/天）</span>
-        </div>
-      </article>
-
-      <article className="panel capyt-kpi">
-        <div className="capyt-kpi-top">
-          <span className="capyt-kpi-label">预期净盈亏（当前规模）</span>
-          {position.roiPct !== null ? (
-            <span className={`capyt-badge ${position.roiPct >= 0 ? 'ok' : 'err'} num`}>
-              ROI {fmtSignedPct(position.roiPct, 1)}
+          <progress
+            className={`capyt-progress${maturity.status === 'matured' ? ' done' : ''}`}
+            max={100}
+            value={maturity.elapsedPct}
+            aria-label={`YT 到期进度 ${fmtPct(maturity.elapsedPct, 1)}`}
+          />
+          <div className="capyt-prog-foot">
+            <span className="num">起息 {fmtUtcDateShort(maturity.startAt)}</span>
+            <span className="num">
+              {maturity.status === 'before_start'
+                ? `距开始 ${fmtDurationLeft(maturity.untilStartMs)} · 总期 ${fmtDays(maturity.totalDays)}`
+                : maturity.status === 'matured'
+                  ? `已满 ${fmtDays(maturity.totalDays)}（100.0%）`
+                  : `已过 ${fmtDays(maturity.elapsedDays)} / 总 ${fmtDays(maturity.totalDays)}`}
             </span>
-          ) : null}
+            <span className="num">到期 {fmtUtcDateShort(maturity.maturityAt)}</span>
+          </div>
         </div>
-        <strong className={`capyt-kpi-val num ${signClass(position.netPnlUsd)}`}>
-          {fmtSignedUsd(position.netPnlUsd)}
-        </strong>
-        <div className="capyt-kpi-sub">
-          <span>未对冲保本价 {fmtPriceUsd(position.breakevenCapPriceUsd)} · {(display.settlement?.ytNetCostUsd ?? display.settlement?.netCostUsd) != null ? '含已领息' : '未计已领息'}</span>
-          <span>$CAP 现价 {fmtPriceUsd(market.capPriceUsd)}{market.capPriceSource ? ` (${market.capPriceSource})` : ''}</span>
-        </div>
-      </article>
 
-      <article className="panel capyt-kpi">
-        <div className="capyt-kpi-top">
-          <span className="capyt-kpi-label">已对冲 CAP 永续空单</span>
+        <div className="capyt-prog-block" role="region" aria-label="全网扩容门槛进度">
+          <div className="capyt-prog-head">
+            <div className="capyt-prog-title">
+              <span className="capyt-prog-label">Total TVL 扩容门槛 · $65M</span>
+            </div>
+            <strong className="capyt-prog-metric num">
+               {campaign.progressToExpansionPct === null ? (campaign.currentPoolCap === null ? 'TVL 暂缺' : 'TVL 暂缺 · 沿用已知池')
+                : `${fmtCompactUsd(market.totalTvlUsd)} / ${fmtCompactUsd(campaign.expansionThresholdUsd)}（${fmtPct(campaign.progressToExpansionPct, 1)}）`}
+            </strong>
+          </div>
+          <progress
+            className="capyt-progress capyt-progress-expansion"
+            max={100}
+            value={expansionPct}
+            aria-label={`全网扩容门槛进度 ${fmtPct(campaign.progressToExpansionPct, 1)}`}
+          />
+          <div className="capyt-prog-foot">
+            <span className="num">{campaign.currentPoolCap === null ? '等待核实奖励池'
+              : `${campaign.currentPoolCap >= campaign.expandedPoolCap ? '已扩容' : '当前池'} ${fmtCompactNum(campaign.currentPoolCap, 0)} CAP`}</span>
+            <span className="num">参与 {campaign.holders !== null ? `${campaign.holders} 户` : '—'}</span>
+            <span className="num">合格占比 {fmtPct(campaign.ytEligibleRatioPct, 1)}</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="capyt-kpis">
+        <article className="panel capyt-kpi">
+          <div className="capyt-kpi-top">
+            <span className="capyt-kpi-label">我的 YT-stcUSD 仓位</span>
+            {pendingWalletCount > 0 ? <span className="capyt-badge warn">{pendingWalletCount} 钱包待计入</span> : null}
+          </div>
+          <strong className="capyt-kpi-val num">{fmtCompactNum(position.totalEffectiveYt, 2)} YT</strong>
+          <div className="capyt-kpi-sub">
+            <span>链上 {fmtCompactNum(position.totalOnchainYt, 2)} · 官方计奖 {fmtCompactNum(position.totalEligibleYt, 2)}</span>
+            <span>预计剩余息(扣5%费) {fmtUsd(position.expectedYieldUsd)} · {position.basisMode === 'cost' ? `投入 ${fmtUsd(position.basisUsd)}` : position.basisMode === 'mixed' ? `混合成本 ${fmtUsd(position.basisUsd)}` : `现值 ${fmtUsd(position.currentValueUsd)}`}</span>
+          </div>
+        </article>
+
+        <article className="panel capyt-kpi">
+          <div className="capyt-kpi-top">
+            <span className="capyt-kpi-label">已累计 $CAP 奖励</span>
+            {accrualPct !== null ? <span className="capyt-badge info num">进度 {fmtPct(accrualPct, 1)}</span> : null}
+          </div>
+          <strong className="capyt-kpi-val num">
+            <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
+          </strong>
+          <div className="capyt-kpi-sub">
+            <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(position.accruedCap !== null && market.capPriceUsd !== null ? position.accruedCap * market.capPriceUsd : null)}</span>
+            <span>当前日增 {fmtCapQty(position.dailyAccrualCapNow, 0)} CAP/天（{fmtUsd(position.dailyAccrualUsdNow)}/天）</span>
+          </div>
+        </article>
+
+        <article className="panel capyt-kpi">
+          <div className="capyt-kpi-top">
+            <span className="capyt-kpi-label">预期净盈亏（当前规模）</span>
+            {position.roiPct !== null ? (
+              <span className={`capyt-badge ${position.roiPct >= 0 ? 'ok' : 'err'} num`}>
+                ROI {fmtSignedPct(position.roiPct, 1)}
+              </span>
+            ) : null}
+          </div>
+          <strong className={`capyt-kpi-val num ${signClass(position.netPnlUsd)}`}>
+            {fmtSignedUsd(position.netPnlUsd)}
+          </strong>
+          <div className="capyt-kpi-sub">
+            <span>未对冲保本价 {fmtPriceUsd(position.breakevenCapPriceUsd)} · {(display.settlement?.ytNetCostUsd ?? display.settlement?.netCostUsd) != null ? '含已领息' : '未计已领息'}</span>
+            <span>$CAP 现价 {fmtPriceUsd(market.capPriceUsd)}{market.capPriceSource ? ` (${market.capPriceSource})` : ''}</span>
+          </div>
+        </article>
+
+        <article className="panel capyt-kpi">
+          <div className="capyt-kpi-top">
+            <span className="capyt-kpi-label">已对冲 CAP 永续空单</span>
+            {kpi4ActionText !== null && hedgeAction !== null ? (
+              <a href={capYtHref('hedge')} className={`capyt-badge ${hedgeAction.tone} capyt-kpi-action num`} title={hedgeDilutionTitle}>
+                {kpi4ActionText}
+              </a>
+            ) : null}
+          </div>
+          <strong className="capyt-kpi-val num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
+          <div className="capyt-kpi-sub">
+            {positionsOk ? <>
+              <span>覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
+              <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
+            </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
+          </div>
+        </article>
+      </div>
+    </> : (
+      <div className="panel capyt-summary-strip" role="region" aria-label="核心仓位与进度摘要">
+        <span className="capyt-summary-item">
+          <span>到期</span>
+          <strong className="num">
+            {maturity.status === 'matured' ? '已到期' : `${fmtPct(maturity.elapsedPct, 1)}（剩 ${fmtDays(maturity.daysLeft)}）`}
+          </strong>
+        </span>
+        <span className="capyt-summary-item">
+          <span>扩容 $65M</span>
+          <strong className="num">
+            {campaign.progressToExpansionPct === null
+              ? (campaign.currentPoolCap === null ? 'TVL 暂缺' : `${fmtCompactNum(campaign.currentPoolCap, 0)} CAP`)
+              : `${fmtCompactUsd(market.totalTvlUsd)}（${fmtPct(campaign.progressToExpansionPct, 1)}）`}
+          </strong>
+        </span>
+        <span className="capyt-summary-item">
+          <span>仓位</span>
+          <strong className="num">{fmtCompactNum(position.totalEffectiveYt, 2)} YT</strong>
+        </span>
+        <span className="capyt-summary-item">
+          <span>已累计</span>
+          <strong className="num">
+            <LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={position.accruedCap} perDay={sources.cap.ok ? position.liveAccrualCapPerDay : null} receivedAt={receivedAt} now={now} digits={1} /> CAP
+          </strong>
+        </span>
+        <span className="capyt-summary-item">
+          <span>净盈亏</span>
+          <strong className={`num ${signClass(position.netPnlUsd)}`}>{fmtSignedUsd(position.netPnlUsd)}</strong>
+        </span>
+        <span className="capyt-summary-item">
+          <span>已对冲</span>
+          <strong className="num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
           {kpi4ActionText !== null && hedgeAction !== null ? (
             <a href={capYtHref('hedge')} className={`capyt-badge ${hedgeAction.tone} capyt-kpi-action num`} title={hedgeDilutionTitle}>
               {kpi4ActionText}
             </a>
           ) : null}
-        </div>
-        <strong className="capyt-kpi-val num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
-        <div className="capyt-kpi-sub">
-          {positionsOk ? <>
-            <span>覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
-            <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
-          </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
-        </div>
-      </article>
-    </div>
+        </span>
+      </div>
+    )}
 
     {/* 持久顶部区 4：URL Hash 子页签导航 */}
     <nav className="capyt-tabs" aria-label="Cap YT 分区导航">
@@ -1147,7 +1188,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             </button>
           </div>
           <p className="capyt-note">仅同步资产实时持仓支持的场所。Gate、Bitget 等场所的空单可点右上角手动登记。</p>
-          {!autoOk ? <p className="capyt-note err">{sources.positions.error ?? '等待自动持仓'}，自动明细仅供参考</p> : null}
+          {!autoOk ? <p className="capyt-note err">{sources.positions.error ?? '等待自动持仓'}，过期或不可用的自动空单已撤下</p> : null}
           {hedgeError ? <p className="capyt-note err">{hedgeError}</p> : null}
 
           {hedgeFormOpen ? (

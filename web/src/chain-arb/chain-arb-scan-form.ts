@@ -115,3 +115,11 @@ export function backgroundBands(sample: TimedBackground | null, samplingOnly: bo
   history.sort((a, b) => b.at - a.at || b.netBps - a.netBps);
   return { live, history: history.slice(0, HISTORY_DISPLAY_LIMIT), nextDeadline };
 }
+
+/** 后台扫描「保存设置」禁用阻断原因；可提交时返回 null。 */
+export function scanSaveBlocker(input: { changed: boolean; saving: boolean; conflict: boolean }): string | null {
+  if (input.saving) return '正在保存扫描设置';
+  if (input.conflict) return '其他页面已更新扫描条件，请先载入最新设置';
+  if (!input.changed) return '尚未修改扫描设置';
+  return null;
+}

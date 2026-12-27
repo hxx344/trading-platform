@@ -4,7 +4,7 @@ import { ALL_SCAN_VENUES, type BackgroundView } from '../../../src/chain-arb/bac
 import type { ScanRow, ScanView } from '../../../src/chain-arb/scan-model.ts';
 import { api, ApiError } from '../api.ts';
 import { chainNames } from './chain-arb-form.ts';
-import { backgroundBands, backgroundDraft, HISTORY_DISPLAY_LIMIT, readTimedScan, saveBackgroundDraft, toggleScanVenue, venueScanForm,
+import { backgroundBands, backgroundDraft, HISTORY_DISPLAY_LIMIT, readTimedScan, saveBackgroundDraft, scanSaveBlocker, toggleScanVenue, venueScanForm,
   type BackgroundDraft, type ScanForm, type VerifiedScanRow } from './chain-arb-scan-form.ts';
 import { clock } from '../labels.ts';
 import { readFailure } from '../live-resource.ts';
@@ -76,6 +76,7 @@ function ScanSettings({ view, assetEnabled, saving, form, edit, apply, reset, ch
       onChange={e => edit({ fees: { ...form.fees, [venue]: { ...override, [key]: e.target.value } } })} /></label>;
   }
   const robot = view.robot === 'feishuMonitor' ? '行情监控飞书机器人' : view.robot === 'feishu' ? '通用飞书机器人' : '未配置飞书机器人';
+  const saveReason = scanSaveBlocker({ changed, saving, conflict });
   return <section className="panel">
     <div className="section-head"><div><h2>后台扫描</h2><p>服务器持续分批询价，关闭页面后仍按已保存的条件运行。</p></div>
       <span className="status-line">{view.settings.enabled ? '已启用' : '已关闭'}</span></div>
@@ -108,7 +109,7 @@ function ScanSettings({ view, assetEnabled, saving, form, edit, apply, reset, ch
         {conflict ? <Callout tone="warning">其他页面已更新扫描条件。载入最新设置后可重新编辑。</Callout> : null}
         {error ? <Callout tone="error">{error}</Callout> : null}
         <div className="toolbar">
-          <button className="button primary" disabled={saving || conflict} type="submit">{saving ? '正在保存…'
+          <button className="button primary" disabled={saveReason !== null} title={saveReason ?? undefined} type="submit">{saving ? '正在保存…'
             : form.enabled === view.settings.enabled ? '保存设置' : form.enabled ? '保存并启动扫描' : '保存并停止扫描'}</button>
           {changed || conflict ? <button className="button secondary" type="button" onClick={reset}>{conflict ? '载入最新设置' : '放弃修改'}</button> : null}
           <small className="muted" role="status">{changed ? '有未保存的修改' : saved ? '设置已保存' : ''}</small>
@@ -157,7 +158,7 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
   }
   async function apply(event: FormEvent) {
     event.preventDefault();
-    if (saving || conflict) return;
+    if (draft === null || saving || conflict) return;
     setError(''); setSaved(false);
     let settings;
     try { settings = saveBackgroundDraft(form); }

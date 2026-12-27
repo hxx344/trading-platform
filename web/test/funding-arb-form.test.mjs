@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import { DEFAULT_FUNDING_ARB_ALERT_CONFIG } from '../../src/funding-arb/alerts.ts';
 import { DEFAULT_FUNDING_ARB_QUERY, FUNDING_ARB_STEP_MS } from '../../src/funding-arb/types.ts';
 import {
+  accountSlotCapitalUsd,
+  accountUsedCapitalUsd,
   alertConfigDraftDirty,
+  backfillHasErrors,
   buildFundingArbDetailPath,
   buildFundingArbPlotData,
   buildFundingArbStatePath,
@@ -22,11 +25,14 @@ import {
   fundingArbNativeHref,
   fundingArbXTick,
   FUNDING_ARB_PREFS_KEY,
+  FUNDING_ARB_SECTION_KEY,
   loadFundingArbPrefs,
+  loadFundingArbSection,
   parseAlertConfigDraft,
   parseFundingArbPrefs,
   parseWatchlistDraft,
   saveFundingArbPrefs,
+  saveFundingArbSection,
   stabilityGradeLabel,
   stabilityGradeTone,
 } from '../src/funding-arb/funding-arb-form.ts';
@@ -362,4 +368,78 @@ test('机会榜参数在本机记忆：不记搜索与页码，坏值回落默�
   assert.deepEqual(loadFundingArbPrefs(broken), { ...DEFAULT_FUNDING_ARB_QUERY });
   assert.doesNotThrow(() => saveFundingArbPrefs(query, broken));
   assert.deepEqual(loadFundingArbPrefs(null), { ...DEFAULT_FUNDING_ARB_QUERY });
+});
+
+test('accountSlotCapitalUsd 与 accountUsedCapitalUsd：合成现货按 spotUsdcBufferPct、永续按对应杠杆拆分占用', () => {
+  const params = {
+    notional: 10000,
+    leverage: 5,
+    bufferPct: 20,
+    perpLeverage: 10,
+    spotUsdcBufferPct: 12,
+  };
+  assert.equal(accountSlotCapitalUsd('hl-spot', params), 11200);
+  assert.equal(accountSlotCapitalUsd('hl-staked', params), 11200);
+  assert.equal(accountSlotCapitalUsd('hyperliquid', params, { spotPerpShort: true }), 1000);
+  assert.equal(accountSlotCapitalUsd('hyperliquid', { ...params, strategy: 'spotPerp' }), 1000);
+  assert.equal(accountSlotCapitalUsd('binance', params), 2400);
+
+  // leverage=1, bufferPct=50 时，合成现货户仍按 10000*(1+12%) = 11200，绝不误算为 15000
+  const lowLevParams = { ...params, leverage: 1, bufferPct: 50 };
+  assert.equal(accountSlotCapitalUsd('hl-staked', lowLevParams), 11200);
+  assert.equal(accountSlotCapitalUsd('binance', lowLevParams), 15000);
+  assert.equal(accountSlotCapitalUsd('hyperliquid', lowLevParams, { spotPerpShort: true }), 1000);
+
+  // 同一永续账户同时承担 1 组期现空腿 + 1 组双永续空腿时按每组实际杠杆求和
+  const spotAcc = { id: 'spot-1', venue: 'hl-staked' };
+  const perpAcc = { id: 'perp-1', venue: 'binance' };
+  const peerAcc = { id: 'perp-2', venue: 'bybit' };
+  const allocations = [
+    { long: spotAcc, short: perpAcc },
+    { long: peerAcc, short: perpAcc },
+  ];
+  assert.equal(accountUsedCapitalUsd(spotAcc, 1, allocations, params), 11200);
+  assert.equal(accountUsedCapitalUsd(perpAcc, 2, allocations, params), 1000 + 2400);
+  assert.equal(accountUsedCapitalUsd(peerAcc, 1, allocations, params), 2400);
+  assert.equal(accountUsedCapitalUsd(perpAcc, 0, allocations, params), 0);
+  assert.equal(accountSlotCapitalUsd('binance', { ...params, notional: 0 }), 0);
+});
+
+test('backfillHasErrors 与子工作区 sessionStorage 记忆', () => {
+  const healthyVenue = {
+    id: 'binance', market: 64, queued: 64, scanned: 64, covered30d: 64,
+    scannedWithout30d: 0, failed: 0, unsupported: 0, progress: 1,
+    status: 'incremental', etaMs: null, unavailable: 0,
+  };
+  const unsupportedVenue = {
+    ...healthyVenue, id: 'variational', market: 30, unsupported: 30, status: 'unsupported',
+  };
+  assert.equal(backfillHasErrors({
+    available: true,
+    venues: [healthyVenue, unsupportedVenue],
+    total: healthyVenue,
+  }), false);
+  assert.equal(backfillHasErrors({
+    available: true,
+    storageError: 'SQLITE_BUSY',
+    venues: [healthyVenue],
+  }), true);
+  assert.equal(backfillHasErrors({
+    available: true,
+    catalogs: { received: 1, expected: 2, missing: ['bybit'] },
+    venues: [healthyVenue],
+  }), true);
+  assert.equal(backfillHasErrors({
+    available: true,
+    venues: [{ ...healthyVenue, failed: 1 }],
+  }), true);
+
+  const mem = new Map();
+  const storage = { getItem: k => mem.get(k) ?? null, setItem: (k, v) => { mem.set(k, v); } };
+  assert.equal(loadFundingArbSection(storage), 'market');
+  saveFundingArbSection('multileg', storage);
+  assert.equal(mem.get(FUNDING_ARB_SECTION_KEY), 'multileg');
+  assert.equal(loadFundingArbSection(storage), 'multileg');
+  mem.set(FUNDING_ARB_SECTION_KEY, 'unknown');
+  assert.equal(loadFundingArbSection(storage), 'market');
 });

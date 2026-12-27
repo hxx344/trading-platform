@@ -159,7 +159,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
             <button type="button" aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, preview)); }}>{equityUnits ? '按股数' : '按数量'}</button>
-          </div> : <button type="button" className="button secondary" disabled={!canClose} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
+          </div> : <button type="button" className="button secondary" disabled={!canClose} title={!canClose ? '当前无可平持仓' : undefined} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
           <div className="cx-seg">
             <button type="button" aria-pressed={!draft.timed} onClick={() => edit({ timed: false })}>单次</button>
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
@@ -205,9 +205,20 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>}
         <div className="toolbar">
           <button type="button" className="button secondary" disabled={busy} onClick={vm.clearPreview}>返回修改</button>
-          <button type="button" className="button danger" disabled={busy || !!deny || remaining <= 0} onClick={() => void vm.start()}>确认实盘计划</button>
+          <button
+            type="button"
+            className="button danger"
+            disabled={busy || !!deny || remaining <= 0}
+            title={busy ? '请求处理中，请稍候' : deny ? deny : remaining <= 0 ? '实盘预览已失效，请返回重新生成预览' : undefined}
+            onClick={() => void vm.start()}
+          >确认实盘计划</button>
         </div>
-      </div> : <button type="submit" className="button primary" disabled={busy || !!deny}>
+      </div> : <button
+        type="submit"
+        className="button primary"
+        disabled={busy || !!deny}
+        title={busy ? '请求处理中，请稍候' : deny ?? undefined}
+      >
         预览实盘{opening ? '开仓' : '平仓'}
       </button>}
     </form>

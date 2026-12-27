@@ -6,8 +6,7 @@ import {
   formatSignedPct, formatUsd4, koruRebalanceOutcomeLabel, type KoruRebalanceConfigDraft,
 } from './exdiv-arb-form.ts';
 import { Callout } from '../StateViews.tsx';
-import { useCoarseNow } from '../use-live-resource.ts';
-import type { LocalRebalancePreview } from './shared.tsx';
+import { type LocalRebalancePreview, useActiveCoarseNow } from './shared.tsx';
 
 export interface KoruMonitorCardProps {
   monitor: KoruMonitorView;
@@ -26,18 +25,20 @@ export interface KoruMonitorCardProps {
   onCancelRebalancePreview: () => void;
   busyKey: string | null;
   pollBlocked: boolean;
+  active?: boolean;
 }
 
 function ExDivRebalancePreviewBox({
-  preview, busyKey, pollBlocked, onSubmitRebalance, onCancelRebalancePreview,
+  preview, active, busyKey, pollBlocked, onSubmitRebalance, onCancelRebalancePreview,
 }: {
   preview: LocalRebalancePreview;
+  active: boolean;
   busyKey: string | null;
   pollBlocked: boolean;
   onSubmitRebalance: () => void;
   onCancelRebalancePreview: () => void;
 }) {
-  const nowMs = useCoarseNow(1_000);
+  const nowMs = useActiveCoarseNow(1_000, active);
   const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
   const expired = remainSec <= 0;
   return (
@@ -107,7 +108,7 @@ function ExDivRebalancePreviewBox({
 export function KoruMonitorCard({
   monitor, mode, koruRebalance, configDraft, configDirty, showConfig, onToggleConfig,
   onChangeConfigDraft, onReloadLatestConfig, onSaveConfig, rebalancePreview,
-  onPreviewRebalance, onSubmitRebalance, onCancelRebalancePreview, busyKey, pollBlocked,
+  onPreviewRebalance, onSubmitRebalance, onCancelRebalancePreview, busyKey, pollBlocked, active = true,
 }: KoruMonitorCardProps) {
   const { holdings, valuation, market, rebalance } = monitor;
   const freshness = formatKoruFreshness(monitor);
@@ -327,6 +328,7 @@ export function KoruMonitorCard({
         <ExDivRebalancePreviewBox
           key={rebalancePreview.previewId}
           preview={rebalancePreview}
+          active={active}
           busyKey={busyKey}
           pollBlocked={pollBlocked}
           onSubmitRebalance={onSubmitRebalance}

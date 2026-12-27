@@ -29,8 +29,8 @@ export interface IvTermPoint {
   put25Iv: number | null;
   rr25: number | null;
   bf25: number | null;
-  openInterest: number;
-  volumeUsd: number;
+  openInterest: number | null;
+  volumeUsd: number | null;
   contractCount: number;
 }
 
@@ -55,8 +55,8 @@ export interface IvCandidate {
   askUsd: number | null;
   markUsd: number | null;
   spreadPct: number | null;
-  openInterest: number;
-  volumeUsd: number;
+  openInterest: number | null;
+  volumeUsd: number | null;
 }
 
 export interface IvStraddleCandidate {
@@ -73,7 +73,7 @@ export interface IvStraddleCandidate {
   markUsd: number | null;
   breakevenMovePct: number | null;
   spreadPct: number | null;
-  totalOi: number;
+  totalOi: number | null;
 }
 
 export interface IvHistoryPoint {

@@ -151,3 +151,126 @@ export function describeFourLegIntent<S extends string>(
   const pair = (index: number) => `${VENUE_LABEL[intent.legs[index]!.venue]} ${intent.legs.slice(index, index + 2).find(leg => leg.symbol === primarySymbol)?.side === 'long' ? '做多' : '做空'}${spreadWord}`;
   return `${intent.action === 'open' ? '开仓' : '平仓'}四腿 ${pair(0)} / ${pair(2)}`;
 }
+
+export const PREVIEW_EXPIRED_TITLE = '预览已过期，请返回重新生成预览';
+
+/** 1s countdown state for live order/rebalance preview cards: <=5s turns amber, <=0ms marks expired. */
+export function previewCountdown(
+  expiresAt: number,
+  now: number,
+): { expired: boolean; remainSec: number; urgent: boolean; text: string } {
+  const remainingMs = expiresAt - now;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return { expired: true, remainSec: 0, urgent: true, text: '已过期' };
+  }
+  const remainSec = Math.ceil(remainingMs / 1_000);
+  return { expired: false, remainSec, urgent: remainSec <= 5, text: `剩余 ${remainSec}s` };
+}
+
+/** Confirm button disabled/title state: expired previews block confirmation unless reconciling an unanswered requestId. */
+export function previewConfirmState({
+  busy, expired, unknown,
+}: {
+  busy: boolean; expired: boolean; unknown: boolean;
+}): { disabled: boolean; title: string | undefined } {
+  const blockedByExpiry = expired && !unknown;
+  return {
+    disabled: busy || blockedByExpiry,
+    title: blockedByExpiry ? PREVIEW_EXPIRED_TITLE : undefined,
+  };
+}
+
+/** Whether TwoLegInputs renders 4+ columns (per-leg quantity inputs or local-chase extra bound/timeout input). */
+export function needsPerLegInputs({
+  hasQuantity, leadOrderType, hedgeOrderType,
+}: {
+  hasQuantity: boolean; leadOrderType: OilLeadType; hedgeOrderType: OilHedgeType;
+}): boolean {
+  return hasQuantity || leadOrderType === 'local-chase' || hedgeOrderType === 'local-chase';
+}
+
+export interface DualLegStripMetric {
+  text: string;
+  tone: 'positive' | 'negative' | null;
+}
+
+export interface DualLegPnlSummary {
+  unrealizedPnl?: string | null;
+  fundingPnl?: string | null;
+}
+
+const STRIP_MONEY_FMT = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
+function formatStripUsdt(raw: string | null | undefined, signed = false): DualLegStripMetric {
+  if (raw == null || raw.trim() === '') return { text: '—', tone: null };
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return { text: '—', tone: null };
+  const normalized = Math.abs(num) < 0.00005 ? 0 : num;
+  const tone = normalized > 0 ? 'positive' : normalized < 0 ? 'negative' : null;
+  const prefix = signed && normalized > 0 ? '+' : '';
+  return { text: `${prefix}${STRIP_MONEY_FMT.format(normalized)} USDT`, tone };
+}
+
+function sumOptionalStrings(values: readonly (string | null | undefined)[]): string | null {
+  let total = 0;
+  let count = 0;
+  for (const item of values) {
+    if (item == null || item.trim() === '') continue;
+    const num = Number(item);
+    if (!Number.isFinite(num)) return null;
+    total += num;
+    count++;
+  }
+  return count > 0 ? String(total) : null;
+}
+
+/** Top compact account/margin/uPnL summary strip data derived strictly from existing page state/pnl fields. */
+export function summarizeDualLegAccountStrip({
+  accounts,
+  positionAccounts,
+  pnl,
+  accountModeLabels,
+}: {
+  accounts: readonly { venue: string; accountMode: string; accountId: string }[];
+  positionAccounts: readonly {
+    venue: string;
+    openOrders: number | null;
+    availableMargin?: string | null;
+    equity?: string | null;
+    unrealizedPnl?: string | null;
+    fundingPnl?: string | null;
+  }[];
+  pnl?: DualLegPnlSummary | null;
+  accountModeLabels: Readonly<Record<string, string>>;
+}): {
+  accountsText: string;
+  marginEquityText: string;
+  unrealizedPnl: DualLegStripMetric;
+  fundingPnl: DualLegStripMetric;
+  openOrdersText: string;
+} {
+  const accountsText = accounts.length
+    ? accounts.map(item => `${VENUE_LABEL[item.venue as OilVenue] ?? item.venue}（${accountModeLabels[item.accountMode] ?? item.accountMode}）`).join(' · ')
+    : '未配置';
+  const marginParts = positionAccounts.flatMap(item => {
+    const avail = item.availableMargin != null && item.availableMargin.trim() !== '' ? formatStripUsdt(item.availableMargin).text.replace(/ USDT$/, '') : null;
+    const eq = item.equity != null && item.equity.trim() !== '' ? formatStripUsdt(item.equity).text.replace(/ USDT$/, '') : null;
+    if (avail === null && eq === null) return [];
+    const venue = VENUE_LABEL[item.venue as OilVenue] ?? item.venue;
+    return [`${venue} ${avail ?? '—'} / ${eq ?? '—'} USDT`];
+  });
+  const marginEquityText = marginParts.length ? marginParts.join(' · ') : '—';
+  const rawUnrealized = pnl?.unrealizedPnl !== undefined ? pnl.unrealizedPnl : sumOptionalStrings(positionAccounts.map(item => item.unrealizedPnl));
+  const rawFunding = pnl?.fundingPnl !== undefined ? pnl.fundingPnl : sumOptionalStrings(positionAccounts.map(item => item.fundingPnl));
+  const knownOrders = positionAccounts.filter(item => typeof item.openOrders === 'number' && Number.isFinite(item.openOrders));
+  const openOrdersText = knownOrders.length
+    ? `${knownOrders.reduce((acc, item) => acc + (item.openOrders ?? 0), 0)} 笔${knownOrders.length < positionAccounts.length ? '（部分未读）' : ''}`
+    : '—';
+  return {
+    accountsText,
+    marginEquityText,
+    unrealizedPnl: formatStripUsdt(rawUnrealized, true),
+    fundingPnl: formatStripUsdt(rawFunding, true),
+    openOrdersText,
+  };
+}

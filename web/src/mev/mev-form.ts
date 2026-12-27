@@ -468,3 +468,67 @@ export function resetConfirmText(setup: MevSetupView): string {
   const pending = setup.deploy ? '\n部署交易已经发出、还没有结果：它之后仍可能上链并花掉这笔 gas。服务器会记下合约地址，重新录入同一把私钥与收款地址时沿用；换了收款地址则需要重新部署。' : '';
   return `移除热钱包 ${setup.operator}？\n服务器上的私钥会被删除。链上的执行合约与钱包里的余额不受影响；余额要用你自己保存的私钥取回，移除前请确认私钥另有备份。${pending}`;
 }
+
+export const MEV_REFRESH_FAILED_BLOCKER = '主平台状态刷新失败或网络离线，等待恢复后再操作';
+
+/** 远端 Worker 或主平台离线导致不能下发写操作时的阻断原因；可写时返回 null。 */
+export function mevWriteBlocker(
+  worker: Pick<MevWorkerView, 'mode' | 'status' | 'stale'>,
+  refreshFailed: boolean,
+): string | null {
+  if (refreshFailed) return MEV_REFRESH_FAILED_BLOCKER;
+  if (worker.status === 'incompatible') return '远端 Worker 协议版本不兼容，请先升级主平台或节点 Worker';
+  if (worker.mode === 'remote' && (worker.status === 'offline' || worker.stale)) {
+    return '远端以太坊节点 Worker 离线或状态已过期，恢复在线前不能修改';
+  }
+  return null;
+}
+
+export function mevStartActionBlocker(view: MevStateView, refreshFailed: boolean, busy: string | null): string | null {
+  if (busy === 'start') return '正在开启实盘';
+  if (busy !== null) return '另一项操作进行中';
+  return refreshFailed ? MEV_REFRESH_FAILED_BLOCKER : startBlocker(view);
+}
+
+export function mevStopActionBlocker(worker: Pick<MevWorkerView, 'status'>, busy: string | null): string | null {
+  if (busy === 'stop') return '正在停止实盘';
+  if (busy !== null) return '另一项操作进行中';
+  if (worker.status === 'incompatible') return '远端 Worker 协议版本不兼容，请先升级主平台或节点 Worker';
+  return null;
+}
+
+export function mevSettingsSaveBlocker(input: {
+  dirty: boolean;
+  busy: string | null;
+  worker: Pick<MevWorkerView, 'mode' | 'status' | 'stale'>;
+  refreshFailed: boolean;
+}): string | null {
+  if (input.busy === 'settings') return '正在保存参数';
+  if (input.busy !== null) return '另一项操作进行中';
+  const writeReason = mevWriteBlocker(input.worker, input.refreshFailed);
+  if (writeReason) return writeReason;
+  if (!input.dirty) return '尚未修改参数';
+  return null;
+}
+
+export function mevTokenAddBlocker(input: {
+  address: string;
+  busy: string | null;
+  worker: Pick<MevWorkerView, 'mode' | 'status' | 'stale'>;
+  refreshFailed: boolean;
+}): string | null {
+  if (input.busy === 'token:add') return '正在加入白名单';
+  if (input.busy !== null) return '另一项操作进行中';
+  const writeReason = mevWriteBlocker(input.worker, input.refreshFailed);
+  if (writeReason) return writeReason;
+  const trimmed = input.address.trim();
+  if (!trimmed) return '请先输入 0x 开头的 40 位十六进制代币地址';
+  if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) return '代币地址须为 0x 开头的 40 位十六进制地址';
+  return null;
+}
+
+export function mevDeployActionBlocker(setup: MevSetupView, refreshFailed: boolean, busy: string | null): string | null {
+  if (busy === 'deploy') return '正在提交部署请求';
+  if (busy !== null) return '另一项操作进行中';
+  return refreshFailed ? MEV_REFRESH_FAILED_BLOCKER : deployBlocker(setup);
+}

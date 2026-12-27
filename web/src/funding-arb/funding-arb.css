@@ -234,6 +234,7 @@
   font-weight: 600;
 }
 
+.aster-desk .aster-module .funding-arb-field,
 .aster-desk .funding-arb-field {
   display: inline-flex;
   align-items: center;
@@ -243,9 +244,13 @@
   min-width: 0;
 }
 
+.aster-desk .aster-module .funding-arb-page input.funding-arb-input:not([type='checkbox']):not([type='radio']),
+.aster-desk .aster-module input.funding-arb-input:not([type='checkbox']):not([type='radio']),
 .aster-desk .funding-arb-input,
 .aster-desk .funding-arb-select {
+  height: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 3px 8px;
   border: 1px solid var(--surface-5);
   border-radius: var(--radius-sm);
@@ -478,6 +483,7 @@
   color: var(--text-tertiary);
 }
 
+.aster-desk .aster-module .funding-arb-check-label,
 .aster-desk .funding-arb-check-label {
   display: inline-flex;
   align-items: center;
@@ -485,6 +491,10 @@
   font-size: 0.75rem;
   color: var(--text-primary);
   cursor: pointer;
+}
+
+.aster-desk .aster-module .funding-arb-check-label input {
+  margin: 0;
 }
 
 /* 详情页：走势图与 12 所矩阵 */
@@ -776,6 +786,12 @@
 .aster-desk .funding-arb-replay .svg-plot { height: 178px; }
 .aster-desk .funding-arb-report details { margin-top: 14px; }
 .aster-desk .funding-arb-report summary { cursor: pointer; color: var(--accent); }
+.aster-desk .funding-arb-page table.data th.num,
+.aster-desk .funding-arb-page table.data td.num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
 .aster-desk .funding-arb-market table.data :is(th,td) { padding: 8px 6px; }
 .aster-desk .funding-arb-market table.data td { min-width: 78px; }
 .aster-desk .funding-arb-market table.data td:nth-child(5) { min-width: 205px; }

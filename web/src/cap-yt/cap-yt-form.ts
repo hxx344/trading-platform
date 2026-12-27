@@ -113,6 +113,8 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
   const rpcOk = sources.rpc?.ok ?? false;
   const balancesOk = rpcOk && sources.cap.ok && sources.asset.ok;
   const cash = data.settlement?.cash;
+  const positionsExpired = (data.sources.positions !== undefined && !sources.positions.ok)
+    || data.assetStatus?.positionsStatus === 'unavailable';
   const cashExpired = cash && (!sources.positions.ok || !capYtFreshAt(cash.at, at, CAP_YT_CASH_MAX_AGE_MS));
   const totalTvlUsd = capYtTotalTvlAt(data, at);
   const tvlExpired = data.market.totalTvlUsd != null && totalTvlUsd === null;
@@ -164,15 +166,18 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
     || origDumpRefPriceUsd !== dumpRefPriceUsd
     || (data.dump.upbit.ok && data.dump.upbit.refPriceSource !== dumpRefPriceSource)
   );
-  if (priceOk && !tvlExpired && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims && !cashExpired) return { ...data, settlement, sources, funding };
+  if (priceOk && !tvlExpired && !pendleExpired && !dumpNeedsExpire && rpcOk && !expiredClaims && !cashExpired && !positionsExpired) return { ...data, settlement, sources, funding };
   const nextDump = data.dump !== undefined
     ? (dumpNeedsExpire
         ? expireDumpMonitorAt(dump, upbitOk, dumpPriceOk, dumpRefPriceUsd, dumpRefPriceSource, rpcOk)
         : data.dump)
     : undefined;
+  const basePositions = positionsExpired
+    ? data.hedge.positions.filter(row => row.source !== 'asset')
+    : data.hedge.positions;
   const positions = priceOk
-    ? data.hedge.positions
-    : data.hedge.positions.map(row => row.source === 'manual'
+    ? basePositions
+    : basePositions.map(row => row.source === 'manual'
       ? {
         ...row,
         markPriceUsd: null,
@@ -184,9 +189,20 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
       : row);
   const hasManual = positions.some(row => row.source === 'manual');
   const hasMissingEntry = positions.some(row => row.entryPriceUsd == null);
+  const manualShortCap = data.hedge.manualShortCap
+    ?? Math.round(positions.reduce((acc, row) => acc + (row.source === 'manual' && typeof row.qty === 'number' ? row.qty : 0), 0) * 10_000) / 10_000;
   const basisNeedsMark = pendleExpired && data.position.basisMode !== 'cost';
   return {
     ...data,
+    ...(data.assetStatus && positionsExpired
+      ? {
+          assetStatus: {
+            ...data.assetStatus,
+            positionsStatus: 'unavailable' as const,
+            positionsError: sources.positions.error ?? data.assetStatus.positionsError,
+          },
+        }
+      : {}),
     settlement,
     ...(tvlExpired ? { campaign: { ...data.campaign, progressToExpansionPct: null } } : {}),
     sources,
@@ -233,18 +249,33 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
       : {}),
     scenarios: data.scenarios.map(row => ({
       ...row,
-      ...(cashExpired ? { hedgedNetPnlUsd: null } : {}),
+      ...(cashExpired || positionsExpired ? { hedgedNetPnlUsd: null } : {}),
       ...(pendleExpired || expiredClaims ? { expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null } : {}),
       ...(!priceOk ? { expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null } : {}),
     })),
-    hedge: priceOk
-      ? data.hedge
-      : {
+    hedge: positionsExpired
+      ? {
         ...data.hedge,
-        hedgedUnrealizedPnlUsd: hasManual ? null : data.hedge.hedgedUnrealizedPnlUsd,
-        lockedCapValueUsd: hasMissingEntry ? null : data.hedge.lockedCapValueUsd,
+        autoShortCap: 0,
+        manualShortCap,
+        totalHedgedCap: manualShortCap,
+        weightedEntryPriceUsd: null,
+        hedgedNotionalUsd: null,
+        hedgedUnrealizedPnlUsd: null,
+        coverageAccruedPct: null,
+        coverageExpectedPct: null,
+        netUnhedgedCap: null,
+        lockedCapValueUsd: null,
         positions,
-      },
+      }
+      : priceOk
+        ? data.hedge
+        : {
+          ...data.hedge,
+          hedgedUnrealizedPnlUsd: hasManual ? null : data.hedge.hedgedUnrealizedPnlUsd,
+          lockedCapValueUsd: hasMissingEntry ? null : data.hedge.lockedCapValueUsd,
+          positions,
+        },
   };
 }
 

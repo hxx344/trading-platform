@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
-import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { freeze, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const venues = ['binance', 'bybit'];
 const symbol = 'BTCUSDT';
@@ -325,4 +325,77 @@ test('原生跨所断网保留旧价差，等恢复请求返回再显示正常�
   }
   await check('每 5 秒更新', false, '+0.2000%');
   await layout(page, 'offline-recovered', panel);
+});
+
+test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击自动回切清空、dd.mono 保持等宽、预览 1s 倒计时与过期禁用', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const now = 1_800_000_000_000;
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  await freeze(page, new Date(now).toISOString());
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0.05', []), jobs: [], transport: 'live', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.route('**/api/native-spread/preview', async route => {
+    const input = route.request().postDataJSON();
+    const browserNow = await page.evaluate(() => Date.now());
+    return json(route, {
+      id: randomUUID(),
+      expiresAt: browserNow + 8_000,
+      intent: { native: input },
+      notional: '3000',
+      legs: venues.map((venue, i) => ({
+        venue, symbol, accountId: '***1234', side: i ? 'short' : 'long',
+        orderSide: i ? 'buy' : 'sell', reduceOnly: true, quantity: input.quantity,
+        instrument: { contractSize: '1' }, priceBound: books[i].ask,
+        quote: { ...books[i], receivedAt: browserNow },
+      })),
+    });
+  });
+
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  await page.locator('.ns-kv-grid dd.mono').first().waitFor();
+
+  // P2-3：dd.mono 等宽字体未被 .ns-kv-grid dd 覆盖回无衬线
+  const monoFont = await page.locator('.ns-kv-grid dd.mono').first().evaluate(el => getComputedStyle(el).fontFamily);
+  assert.match(monoFont, /Cascadia Mono|Consolas|monospace/i);
+
+  // P1-6：切到自动开平仓并勾选“同时使用资金费条件”，下方“带入平仓”不误锁，点击后自动切回手动平仓并清空 funding
+  await page.getByRole('button', { name: '自动开平仓' }).click();
+  const fundingCheck = page.getByLabel(/同时使用资金费条件/);
+  await fundingCheck.check();
+  await page.getByLabel(/开仓年化费差/).fill('25');
+  const prefillBtn = page.getByRole('button', { name: '带入平仓' });
+  assert.equal(await prefillBtn.isDisabled(), false, '勾选资金费条件未预览时不应误锁带入平仓');
+  assert.equal(await prefillBtn.getAttribute('title'), null);
+
+  await prefillBtn.click();
+  assert.equal(await page.getByRole('button', { name: '手动平仓' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByLabel(/开仓年化费差/).count(), 0, '点击带入平仓后应清空资金费条件表单');
+  assert.equal(await page.getByLabel('每腿数量（BTC）').inputValue(), '0.05');
+
+  // P1-3：预览 1s 倒计时、<=5s 琥珀色告警与过期禁用 title
+  await page.getByRole('button', { name: '预览双腿委托' }).click();
+  const review = page.getByRole('region', { name: '原生交易预览' });
+  const timer = review.locator('[role="timer"]');
+  await timer.waitFor();
+  assert.match(await timer.innerText(), /剩余 [678]s/);
+  assert.equal(await timer.evaluate(el => el.classList.contains('warning')), false);
+  const confirmBtn = review.getByRole('button', { name: '确认双腿委托' });
+  assert.equal(await confirmBtn.isDisabled(), false);
+
+  await page.clock.fastForward(4_000);
+  assert.match(await timer.innerText(), /剩余 [1-5]s/);
+  assert.equal(await timer.evaluate(el => el.classList.contains('warning')), true);
+
+  await page.clock.fastForward(5_000);
+  assert.match(await timer.innerText(), /已过期/);
+  const expiredBtn = review.getByRole('button', { name: '预览已过期' });
+  assert.equal(await expiredBtn.isDisabled(), true);
+  assert.equal(await expiredBtn.getAttribute('title'), '预览已过期，请返回重新生成预览');
+  await layout(page, '1280-p1-3-p1-6', review);
 });

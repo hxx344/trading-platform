@@ -1854,3 +1854,31 @@ export function formatBitgetKoruErrorHint(err: unknown): string {
   }
   return message || '操作失败，请刷新状态核对后再试。';
 }
+
+export const BITGET_KORU_SHORTCUTS = [
+  ['settlement', '持仓与对账'],
+  ['capital-calc', '收益与压力'],
+  ['market', '盘口'],
+  ['controls', '分时委托'],
+  ['terms', '派息条款'],
+  ['jobs', '委托记录'],
+  ['accounts', '账户与凭据'],
+] as const;
+
+export const BITGET_KORU_IDLE_STOP_TITLE = '当前无进行中或在途提交的分批任务';
+
+export function bitgetKoruStopButtonState(input: {
+  activeJob: BitgetKoruJob | null | undefined;
+  busyKey: string | null;
+  pollBlocked: boolean;
+  stopping: boolean;
+}): { canStop: boolean; disabled: boolean; title: string | undefined } {
+  const canStop = Boolean(input.activeJob) || Boolean(input.busyKey?.startsWith('exec-')) || input.pollBlocked;
+  const disabled = input.stopping || !canStop;
+  const title = !canStop
+    ? BITGET_KORU_IDLE_STOP_TITLE
+    : input.stopping
+      ? '正在发出停止续批指令，请稍候'
+      : undefined;
+  return { canStop, disabled, title };
+}

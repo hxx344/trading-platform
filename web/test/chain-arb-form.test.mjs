@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chainArbQuery, initialChainArbForm, readTimedChainArb } from '../src/chain-arb/chain-arb-form.ts';
+import { chainArbQuery, initialChainArbForm, isChainArbFormDirty, readTimedChainArb } from '../src/chain-arb/chain-arb-form.ts';
 import { parseChainArb } from '../../src/chain-arb/model.ts';
 
 test('normalizes pasted token identifiers, preserves the budget, and distinguishes blank costs from zero', () => {
@@ -46,4 +46,16 @@ test('every refresh uses its own request start and does not renew the preceding 
   assert.equal(first.deadline, 300);
   assert.equal(second.deadline, 10_300);
   assert.equal(second.deadline - elapsed, 150);
+});
+
+test('P2-13 单币测算草稿比对：修改字段或切换自动 Gas 标为脏态，回退原值后恢复干净且保留报价上下文', () => {
+  const active = { form: initialChainArbForm, autoGas: false };
+  assert.equal(isChainArbFormDirty(initialChainArbForm, false, null), false);
+  assert.equal(isChainArbFormDirty({ ...initialChainArbForm }, false, active), false);
+  assert.equal(isChainArbFormDirty({ ...initialChainArbForm, venue: 'gate' }, false, active), false);
+  assert.equal(isChainArbFormDirty({ ...initialChainArbForm, amount: '2000' }, false, active), true);
+  assert.equal(isChainArbFormDirty({ ...initialChainArbForm, venue: 'binance' }, false, active), true);
+  assert.equal(isChainArbFormDirty(initialChainArbForm, true, active), true);
+  const fromScan = { form: { ...initialChainArbForm, source: 'scan' }, autoGas: true };
+  assert.equal(isChainArbFormDirty({ ...initialChainArbForm }, true, fromScan), true);
 });

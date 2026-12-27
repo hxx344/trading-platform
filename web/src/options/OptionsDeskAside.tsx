@@ -19,6 +19,8 @@ export interface OptionsExecutionPanelProps extends CustomStrategyFieldsProps {
   riskChecked: boolean;
   canOpen: boolean;
   canClose: boolean;
+  openBlockedReason: string | null;
+  closeBlockedReason: string | null;
   preparing: 'open' | 'close' | null;
   busy: boolean;
   trackedGroups: readonly TrackedGroupView[];
@@ -41,7 +43,7 @@ export function OptionsExecutionPanel(props: OptionsExecutionPanelProps) {
   const {
     strategy, isManualCustom, schedule, preview, customPreview, customHasHedge,
     preset, custom, quantityInput, hedgePreset, hedgeCustom, hedgeWanted, hedgeRatio,
-    riskChecked, canOpen, canClose, preparing, busy, trackedGroups, effectiveCloseGroupId,
+    riskChecked, canOpen, canClose, openBlockedReason, closeBlockedReason, preparing, busy, trackedGroups, effectiveCloseGroupId,
     m50Configured, m50, toggling,
     onSelectMode, onPresetChange, onCustomQtyChange, onHedgePresetChange, onHedgeCustomChange,
     onRiskCheckedChange, onPrepare, onSelectCloseGroup, onToggleAutoOpen,
@@ -68,20 +70,20 @@ export function OptionsExecutionPanel(props: OptionsExecutionPanelProps) {
         </>}
       </div>
       <label className="confirm"><input type="checkbox" checked={riskChecked} onChange={event => onRiskCheckedChange(event.target.checked)} /><span>{strategy === 'short_strangle' ? '我已核对两腿、报价和保证金上限，了解亏损无上限' : strategy === 'trend_m50' ? `我已核对信号方向、合约、报价和保证金上限，了解无保护腿${preview?.unboundedLoss ? '、亏损无上限' : ''}` : isManualCustom ? `我已核对自定义合约腿、盘口报价与风控上限${customPreview?.unboundedLoss ? '，了解含裸卖腿亏损无上限' : customPreview?.hasNakedShort ? '，了解含未对冲卖出腿风险' : ''}${customHasHedge ? '及同步 BTC 永续对冲' : ''}` : '我已核对四腿、报价和风险上限'}</span></label>
-      <button type="button" className="button primary" disabled={!canOpen} data-busy={preparing === 'open' ? '' : undefined} onClick={() => onPrepare('open')}>{preparing === 'open' ? '正在生成方案…' : `实盘开仓${legWord(strategy)}`}</button>
+      <button type="button" className="button primary" disabled={!canOpen} title={openBlockedReason ?? undefined} data-busy={preparing === 'open' ? '' : undefined} onClick={() => onPrepare('open')}>{preparing === 'open' ? '正在生成方案…' : `实盘开仓${legWord(strategy)}`}</button>
       {trackedGroups.length > 1 ? <div className="close-group-field">
         <label htmlFor="optionsCloseGroup">选择平仓组合</label>
         <select id="optionsCloseGroup" value={effectiveCloseGroupId ?? ''} disabled={busy || preparing !== null} onChange={event => onSelectCloseGroup(event.target.value)}>
           {trackedGroups.map(group => <option key={group.groupId} value={group.groupId}>#{group.groupId} · {strategyName(group.mode)}（{group.legs.length} 腿）</option>)}
         </select>
       </div> : null}
-      <button type="button" className="button close-button" disabled={!canClose} data-busy={preparing === 'close' ? '' : undefined} onClick={() => onPrepare('close', effectiveCloseGroupId)}>{preparing === 'close' ? '正在生成方案…' : trackedGroups.length > 1 && effectiveCloseGroupId ? `实盘平仓组合 #${effectiveCloseGroupId}` : '实盘平仓已跟踪持仓'}</button>
+      <button type="button" className="button close-button" disabled={!canClose} title={closeBlockedReason ?? undefined} data-busy={preparing === 'close' ? '' : undefined} onClick={() => onPrepare('close', effectiveCloseGroupId)}>{preparing === 'close' ? '正在生成方案…' : trackedGroups.length > 1 && effectiveCloseGroupId ? `实盘平仓组合 #${effectiveCloseGroupId}` : '实盘平仓已跟踪持仓'}</button>
       <p className="microcopy">{busy ? '有任务或订单未结束，结束前不能开始新的开仓或平仓。' : trackedGroups.length > 0 ? `当前有 ${trackedGroups.length} 组跟踪策略：传统策略须先平清或在交易所平掉后才能再开仓；自定义组合与 AI 提案支持并发新增不重叠组合。` : strategy === 'trend_m50' ? '开仓与平仓先核对固定方案，再独立确认提交。M50 按当天信号开仓；换边须先平仓再开仓。' : isManualCustom ? '开仓与平仓先核对固定方案，再独立确认提交；自定义组合不限制周五开仓，并支持多组不重叠并发持仓。' : '开仓与平仓先核对固定方案，再独立确认提交。实盘开仓只在周五（UTC）。'}</p>
     </div>
     {strategy === 'trend_m50' || m50Configured ? <div className="schedule m50-signal" role="status"><span>M50 信号 <small>{m50.signal}</small></span>
       <span className="schedule-side"><strong>{m50.action}</strong></span></div> : null}
     {schedule && schedule.applicable === false ? <div className="schedule"><span>计划开仓 <small>M50 模式下周五定时开仓不执行</small></span><span className="schedule-side"><strong>每日信号 · 手动</strong></span></div> : <div className="schedule"><span>计划开仓 <small>{!schedule ? '读取中' : schedule.enabled ? schedule.waiting ? schedule.lastError ? '窗口中 · 本周未能开仓' : '窗口中 · 正在开仓' : `下次 ${utcTime(schedule.nextAt)} UTC` : schedule.source === 'page' && schedule.configEnabled ? '已在页面关闭（覆盖配置）' : '定时开仓已关闭'}</small></span>
       <span className="schedule-side"><strong>{schedule?.enabled ? `${scheduleTime(schedule)} · 自动` : '周五 · 手动'}</strong>
-        <button type="button" className="link-button" disabled={!schedule || toggling} data-busy={toggling ? '' : undefined} onClick={() => onToggleAutoOpen(!schedule?.enabled)}>{toggling ? '提交中…' : schedule?.enabled ? '关闭定时' : '打开定时'}</button></span></div>}
+        <button type="button" className="link-button" disabled={!schedule || toggling} title={!schedule ? '正在读取定时开仓配置' : toggling ? '正在提交定时开仓设置' : undefined} data-busy={toggling ? '' : undefined} onClick={() => onToggleAutoOpen(!schedule?.enabled)}>{toggling ? '提交中…' : schedule?.enabled ? '关闭定时' : '打开定时'}</button></span></div>}
   </aside>;
 }

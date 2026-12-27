@@ -91,7 +91,13 @@ function GlobalPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       <button type="button" className="button secondary" disabled={write.busy === 'save'} onClick={() => setDraft(null)}>放弃草稿</button>
     </Callout> : null}
     <div className="vl-actions">
-      <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={() => parsed.ok && submit(parsed.value, '基线与成本参数已保存', true)}>{write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存</button>
+      <button
+        type="button"
+        className="button primary"
+        disabled={!parsed.ok || !dirty || write.busy !== null}
+        title={write.busy !== null ? '基线与成本参数保存中，请稍候' : !parsed.ok ? parsed.error : !dirty ? '基线与成本参数尚无未保存的修改' : undefined}
+        onClick={() => parsed.ok && submit(parsed.value, '基线与成本参数已保存', true)}
+      >{write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : null}
       {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
     </div>
@@ -188,7 +194,13 @@ function PairsPanel({ view, markets, onChanged }: { view: StateView; markets: Re
       <label className="vl-field">备注<input value={form.note} maxLength={80} onChange={event => set({ note: event.target.value })} /></label>
     </div>
     <div className="vl-actions">
-      <button type="button" className="button primary" disabled={!parsed.ok || write.busy !== null} onClick={add}>{write.busy === 'pairs' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}添加</button>
+      <button
+        type="button"
+        className="button primary"
+        disabled={!parsed.ok || write.busy !== null}
+        title={write.busy !== null ? '手动配对提交中，请稍候' : !parsed.ok ? parsed.error : undefined}
+        onClick={add}
+      >{write.busy === 'pairs' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}添加</button>
       {!parsed.ok && (form.aSymbol || form.bSymbol) ? <Callout tone="warning" role="status">{parsed.error}</Callout> : null}
     </div>
     {pairs.length ? <div className="vl-table"><table>
@@ -224,7 +236,7 @@ function SourcesPanel({ view }: { view: StateView }) {
         {token.okAt === null ? ' · 还没有成功过' : ` · 最近成功 ${age(token.okAt, now)}${token.lagMs === null ? '' : `，收到时距 Var 报价时刻 ${plain(token.lagMs / 1000, 1)} 秒`}`}
         {poll ? <small>上次：成功 {poll.tokenOk ?? 0}，失败 {poll.tokenFailed ?? 0}，未询 {poll.tokenSkipped ?? 0}{token.expiresAt === null ? '' : `；token 到期 ${new Date(token.expiresAt).toLocaleString('zh-CN', { hour12: false })}`}</small> : null}
         {token.error ? <small className="vl-down">{token.error}</small> : null}
-        {token.status === 'ready' ? null : <small>token 在「行情监控 → 原油」页的 Var token 表单里保存；没有可用 token 时开平仓只按公开报价。</small>}</td></tr> : null}
+        {token.status === 'ready' ? null : <small>会话可在 <a href="#/native-accounts/variational">交易账户 → Variational</a>（或「行情监控 → 原油」页的 Var token 表单）里保存；没有可用 token 时开平仓只按公开报价。</small>}</td></tr> : null}
       {venues.map(status => <VenueRow key={status.venue} status={status} now={now} />)}
     </tbody></table></div>
     <p className="vl-note">Lighter、Entropy 与 XYZ 的行情全部走 WebSocket：Lighter 订阅全部市场的一档价、标记价与资金费，Entropy 与 XYZ 只订阅配对用到的市场（bbo 一档，长时间无变化时用 l2Book 确认；activeAssetCtx 标记价、预言机价与资金费）；已启用、自适应套利选中或有持仓的配对的腿另订阅完整盘口（Lighter order_book、Hyperliquid l2Book），每个场所最多 10 条腿。目录每 10 分钟取一次，只用于规格与手续费。流量按解码后的文本折算（线上有压缩）。有可用的 Var token 时带 Var 腿的同一批配对各询一次价。</p>

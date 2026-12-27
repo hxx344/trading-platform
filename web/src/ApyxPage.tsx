@@ -507,7 +507,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
   return <section className="panel apyx-panel" aria-label="Apyx 监控与执行" data-apyx>
     <div className="section-head apyx-head">
       <div>
-        <h2>Apyx</h2>
+        <h1>Apyx</h1>
       </div>
       <div className="apyx-head-right">
         <div className="apyx-health-strip" role="status" aria-label="数据源与执行状态">

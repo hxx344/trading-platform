@@ -35,3 +35,18 @@ export async function readTimedChainArb(read: () => Promise<ChainArbView>, now =
 export function quoteExpiryDelay(deadline: number, visible: boolean, now: number): number | null {
   return visible && Number.isFinite(deadline) ? Math.max(1, Math.ceil(deadline - now)) : null;
 }
+
+const CHAIN_ARB_TEXT_KEYS = ['chain', 'symbol', 'address', 'amount', 'spotFeeBps', 'perpFeeBps', 'spotCosts', 'perpCosts'] as const;
+
+/** Whether the single-token estimate draft differs from the parameters backing the currently shown quote. */
+export function isChainArbFormDirty(
+  form: ChainArbForm,
+  autoGas: boolean,
+  active: { form: ChainArbForm; autoGas: boolean } | null,
+): boolean {
+  if (!active) return false;
+  if (autoGas !== active.autoGas) return true;
+  if ((form.venue ?? 'gate') !== (active.form.venue ?? 'gate')) return true;
+  if (form.source !== active.form.source) return true;
+  return CHAIN_ARB_TEXT_KEYS.some(key => form[key] !== active.form[key]);
+}

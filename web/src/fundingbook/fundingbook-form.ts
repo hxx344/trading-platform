@@ -211,3 +211,36 @@ export function sourceTime(iso: string | null | undefined): string {
   const at = iso ? Date.parse(iso) : NaN;
   return Number.isFinite(at) ? sourceTimeFormat.format(new Date(at)) : '—';
 }
+
+export const MAX_FUNDINGBOOK_ACCOUNTS = 8;
+
+/** 立即规划按钮的禁用阻断原因；可点击时返回 null。 */
+export function planBlocker(
+  view: Pick<StateView, 'settings' | 'running' | 'recovery'>,
+  busy: string | null,
+): string | null {
+  if (busy === 'plan') return '正在排入下一轮规划';
+  if (busy !== null) return '另一项操作进行中';
+  const reasons: string[] = [];
+  if (view.recovery.settings) reasons.push('参数记录异常，请先在「设置」页签核对并保存恢复参数');
+  if (view.recovery.book) reasons.push('模拟账本不可读，请先在「模拟盘」页签重置模拟盘');
+  if (!view.settings.enabled) reasons.push('模块尚未启用，请先在「设置」页签开启启用并保存');
+  if (!view.running) reasons.push('合约价差监控未运行，请先到「行情监控」页开启合约价差');
+  return reasons.length ? reasons.join('；') : null;
+}
+
+/** 添加模拟账户按钮的禁用阻断原因；可点击时返回 null。 */
+export function addAccountBlocker(accountCount: number, venueCount: number, busy: string | null): string | null {
+  if (busy !== null) return '另一项操作进行中';
+  if (venueCount <= 0) return '暂无可用场所配置，无法添加模拟账户';
+  if (accountCount >= MAX_FUNDINGBOOK_ACCOUNTS) return `模拟账户最多添加 ${MAX_FUNDINGBOOK_ACCOUNTS} 个`;
+  return null;
+}
+
+/** 保存参数按钮的禁用阻断原因；可点击时返回 null。 */
+export function saveSettingsBlocker(dirty: boolean, recovering: boolean, busy: string | null): string | null {
+  if (busy === 'settings') return '正在保存参数';
+  if (busy !== null) return '另一项操作进行中';
+  if (!dirty && !recovering) return '尚未修改参数';
+  return null;
+}

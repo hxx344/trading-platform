@@ -34,7 +34,7 @@ function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; lon
 }
 
 function top(level?: [string, string], unit = '股') {
-  return level ? <><b>{formatDecimal(level[0], 18)}</b><small>{formatDecimal(level[1], 18)} {unit}</small></> : '—';
+  return level ? <><b>{formatDecimal(level[0], 18)}</b> <small>{formatDecimal(level[1], 18)} {unit}</small></> : '—';
 }
 
 function bookTime(at?: number) {
@@ -155,31 +155,33 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
     <div className="panel-body">
       {!marketOnly && !bbo && <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} {a.unit}{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} ${b.unit}` : ''}</b>
         <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : '同量'}）` : ''}</span></div>}
-      <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
-        <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit, rest }) =>
-          <th key={name} scope="col"><b>{name}</b>
-            <small className={feed.source === 'WS' || feed.source === 'REST 更新' ? 'muted' : 'cx-warn'}>{feed.source}{feed.source === 'WS' && feed.book && ' · ' + (limit ?? Math.min(feed.book.bids.length, feed.book.asks.length)) + ' 档'}</small>
-            <small>{feed.book === rest && rest.bookTimeSource === 'request' && '请求 '}{bookTime(feed.at)}</small>
-          </th>)}</tr></thead>
-        <tbody>
-          {(['asks', 'bids'] as const).map(side => Array.from({ length: levels }, (_, row) => {
-            const i = side === 'asks' ? levels - row - 1 : row;
-            return <tr key={side + i} className={'cx-' + side}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
-              {columns.map(({ name, feed, unit }) => <td key={name}>{top(feed.book?.[side][i], unit)}</td>)}
-            </tr>;
-          }))}
-          <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
-          {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
-            <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
-              {columns.map(({ name, depth, qty }) => <td key={name}>
-                {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
-              </td>)}
-            </tr>)}
-          {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>
-            <td colSpan={columns.length}><b>{!switching && !expired && pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>
-          </tr>}
-        </tbody>
-      </table>
+      <div className="table-wrap">
+        <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
+          <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit, rest }) =>
+            <th key={name} scope="col"><b>{name}</b>
+              <small className={feed.source === 'WS' || feed.source === 'REST 更新' ? 'muted' : 'cx-warn'}>{feed.source}{feed.source === 'WS' && feed.book && ' · ' + (limit ?? Math.min(feed.book.bids.length, feed.book.asks.length)) + ' 档'}</small>
+              <small>{feed.book === rest && rest.bookTimeSource === 'request' && '请求 '}{bookTime(feed.at)}</small>
+            </th>)}</tr></thead>
+          <tbody>
+            {(['asks', 'bids'] as const).map(side => Array.from({ length: levels }, (_, row) => {
+              const i = side === 'asks' ? levels - row - 1 : row;
+              return <tr key={side + i} className={'cx-' + side}><th scope="row">{side === 'bids' ? '买' : '卖'}{'一二三四五'[i]}</th>
+                {columns.map(({ name, feed, unit }) => <td key={name}>{top(feed.book?.[side][i], unit)}</td>)}
+              </tr>;
+            }))}
+            <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
+            {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
+              <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
+                {columns.map(({ name, depth, qty }) => <td key={name}>
+                  {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
+                </td>)}
+              </tr>)}
+            {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>
+              <td colSpan={columns.length}><b>{!switching && !expired && pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>
+            </tr>}
+          </tbody>
+        </table>
+      </div>
       {(skew || gateSkew) && <small className="cx-warn">{skew ? '两腿相差超过 2 秒，已隐藏对应价差。' : ''}{gateSkew ? '两套 Gate 盘口相差超过 2 秒。' : ''}</small>}
       {mixed && <small className="muted">两腿计价币不同，原生盘口仅显示各腿价格与深度。</small>}
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}

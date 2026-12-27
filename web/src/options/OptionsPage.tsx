@@ -5,7 +5,7 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import {
-  autoOpenConfirm, customPreviewBody, fallbackStrategyExpiry, isActive, isOptionsMarketStale, marketPath, monotonicNow, normalizeTrackedGroups, optionsReadProblem, parseCustomStrategyJson, parseHedgeRatio, money, planBody, parseQuantity,
+  autoOpenConfirm, customPreviewBody, deskCloseBlocker, deskOpenBlocker, fallbackStrategyExpiry, isActive, isOptionsMarketStale, marketPath, monotonicNow, normalizeTrackedGroups, optionsReadProblem, parseCustomStrategyJson, parseHedgeRatio, money, planBody, parseQuantity,
   resolveChainRequestExpiry, resolveViewingExpiry, startBody, sumCustomOptionQty, STATUS_TEXT, stickyStrategyExpiry, scheduleTime, m50Summary, utcDate, utcTime, validateCustomDraft, validateFetchedExpiryRows,
   type AllowanceUnit,
 } from './options-form.ts';
@@ -654,11 +654,40 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
   const effectiveCloseGroupId = trackedGroups.length === 0 ? null : trackedGroups.some(group => group.groupId === selectedCloseGroup) ? selectedCloseGroup : trackedGroups[0]!.groupId;
   const activePreview = isManualCustom ? customPreview : preview;
-  const canOpen = !busy && !marketStale && stateProblem === null && preparing === null && riskChecked && (isManualCustom
-    ? customSyncProblem === null && customDraft.error === null && customMarketIssue === null && customPreview !== null && !customPreviewView?.riskProblem && !customPreviewState.loading && !customPreviewError
-    : preview !== null && previewReadIssue === null && !riskProblem && quantity !== null && trackedGroups.length === 0 && (!hedgeWanted || hedgeRatio !== null));
+  const openBlockedReason = deskOpenBlocker({
+    preparing,
+    busy,
+    marketStale,
+    stateProblem,
+    marketReadProblem,
+    riskChecked,
+    isManualCustom,
+    customSyncProblem,
+    customDraftError: customDraft.error,
+    customMarketIssue,
+    customPreviewLoading: customPreviewState.loading,
+    customPreviewError,
+    customRiskProblem: customPreviewView?.riskProblem ?? null,
+    hasCustomPreview: customPreview !== null,
+    hasPreview: preview !== null,
+    previewReadIssue,
+    riskProblem,
+    hasValidQuantity: quantity !== null,
+    trackedGroupCount: trackedGroups.length,
+    hedgeWanted,
+    hasValidHedgeRatio: hedgeRatio !== null,
+  });
+  const canOpen = openBlockedReason === null;
   const closeBlockedReason = busy ? '有任务或订单未结束' : stateProblem ?? (marketStale ? (marketReadProblem ?? '行情已过期或同步中断，请先等待行情恢复') : null);
-  const canClose = !busy && preparing === null && trackedGroups.length > 0 && closeBlockedReason === null;
+  const deskCloseBlockedReason = deskCloseBlocker({
+    preparing,
+    busy,
+    trackedGroupCount: trackedGroups.length,
+    stateProblem,
+    marketStale,
+    marketReadProblem,
+  });
+  const canClose = deskCloseBlockedReason === null;
   const plannedCustomTotal = sumCustomOptionQty(customLegs);
   const anyOffline = state.status === 'offline' || (activeTab === 'desk' && market.status === 'offline');
   const anyReadError = Boolean(state.error || (activeTab === 'desk' && (marketData?.error || market.error)));
@@ -760,6 +789,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
               riskChecked={riskChecked}
               canOpen={canOpen}
               canClose={canClose}
+              openBlockedReason={openBlockedReason}
+              closeBlockedReason={deskCloseBlockedReason}
               preparing={preparing}
               busy={busy}
               trackedGroups={trackedGroups}

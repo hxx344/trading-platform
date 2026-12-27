@@ -4,17 +4,16 @@ import {
   type AutoRuleDraft, formatBp, formatCutoffUtc8, formatFundingNet, formatUsd, PATH_LABELS,
 } from './exdiv-arb-form.ts';
 import { Callout } from '../StateViews.tsx';
-import { useCoarseNow } from '../use-live-resource.ts';
-import { dividendLabel, DividendWindow, type LocalExDivPreview, yieldLabel } from './shared.tsx';
+import { dividendLabel, DividendWindow, type LocalExDivPreview, useActiveCoarseNow, yieldLabel } from './shared.tsx';
 
 function ExDivOpenPreviewBox({
-  preview, busy, pollBlocked, openBlocked, confirmUnverified,
+  preview, active, busy, pollBlocked, openBlocked, confirmUnverified,
   onConfirmUnverifiedChange, onSubmit, onCancel,
 }: {
-  preview: LocalExDivPreview; busy: boolean; pollBlocked: boolean; openBlocked: boolean; confirmUnverified: boolean;
+  preview: LocalExDivPreview; active: boolean; busy: boolean; pollBlocked: boolean; openBlocked: boolean; confirmUnverified: boolean;
   onConfirmUnverifiedChange: (checked: boolean) => void; onSubmit: () => void; onCancel: () => void;
 }) {
-  const nowMs = useCoarseNow(1_000);
+  const nowMs = useActiveCoarseNow(1_000, active);
   const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
   const expired = remainSec <= 0;
   return (
@@ -84,15 +83,16 @@ export interface ExDivDeskTabProps {
   onDeleteAutoRule: () => void;
   busy: boolean;
   pollBlocked: boolean;
+  active?: boolean;
 }
 
 export function ExDivDeskTab({
   events, selectedEventId, onSelectedEventIdChange, selectedRow,
-  openNotional, onOpenNotionalChange, openMode, onOpenModeChange,
+  openNotional, onOpenNotionalChange,
   openBlocked, openPreview, confirmUnverified, onConfirmUnverifiedChange,
   onPreviewOpen, onSubmitOpen, onCancelOpenPreview,
   ruleDraft, onUpdateRuleDraft, ruleDirty, ruleTermsChanged,
-  onSaveAutoRule, onDeleteAutoRule, busy, pollBlocked,
+  onSaveAutoRule, onDeleteAutoRule, busy, pollBlocked, active = true,
 }: ExDivDeskTabProps) {
   const patchRule = (patch: Partial<AutoRuleDraft>) => {
     onUpdateRuleDraft(d => ({ ...d, ...patch }));
@@ -137,17 +137,23 @@ export function ExDivDeskTab({
               <span>Leg 1 名义金额（USD）</span>
               <input value={openNotional} onChange={e => onOpenNotionalChange(e.target.value)} />
             </label>
-            <label className="exdiv-field">
+            <div className="exdiv-field">
               <span>执行模式</span>
-              <select value={openMode} onChange={e => onOpenModeChange(e.target.value as 'shadow' | 'live')}>
-                <option value="shadow">Shadow 模拟盘（零真实下单）</option>
-
-              </select>
-            </label>
+              <div className="exdiv-form-actions">
+                <span className="exdiv-pill mode-shadow" data-testid="exdiv-desk-mode-pill">Shadow 模拟盘（零真实下单）</span>
+                <a className="exdiv-pill" href="#/crossex">实盘前往 CrossEx →</a>
+              </div>
+            </div>
           </div>
 
           <div className="exdiv-form-actions">
-            <button type="button" className="button primary" disabled={busy || pollBlocked || !selectedEventId || openBlocked} onClick={onPreviewOpen}>
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy || pollBlocked || !selectedEventId || openBlocked}
+              title={busy ? '请求处理中，请稍候' : pollBlocked ? '状态轮询异常，已暂停操作' : !selectedEventId ? '请先选择除息事件' : openBlocked ? (selectedRow?.pricing.blockReasons.join(' · ') || '当前事件不可开仓') : undefined}
+              onClick={onPreviewOpen}
+            >
               生成双腿预览
             </button>
           </div>
@@ -156,6 +162,7 @@ export function ExDivDeskTab({
             <ExDivOpenPreviewBox
               key={openPreview.previewId}
               preview={openPreview}
+              active={active}
               busy={busy}
               pollBlocked={pollBlocked}
               openBlocked={openBlocked}
@@ -261,7 +268,13 @@ export function ExDivDeskTab({
             <Callout tone="warning">最近异常：{selectedRow.autoRule.lastError}</Callout>
           ) : null}
           <div className="exdiv-form-actions">
-            <button type="button" className="button primary" disabled={busy || pollBlocked || !selectedEventId || (ruleDraft.enabled && ruleTermsChanged)} onClick={onSaveAutoRule}>
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy || pollBlocked || !selectedEventId || (ruleDraft.enabled && ruleTermsChanged)}
+              title={busy ? '请求处理中，请稍候' : pollBlocked ? '状态轮询异常，已暂停操作' : !selectedEventId ? '请先选择除息事件' : (ruleDraft.enabled && ruleTermsChanged) ? '事件条件已变更，请先点击上方「已核对新条件」' : undefined}
+              onClick={onSaveAutoRule}
+            >
               保存自动规则
             </button>
             {selectedRow?.autoRule ? (

@@ -7,7 +7,9 @@ import type { Account } from '../shared/types.ts';
 import { LEVEL_LABEL, LEVEL_TONE, METHOD_LABEL, balanceAlertBody, balanceAlertConfirmText, contractName, crossOffsetSummary, effectiveAlertEnabled, followsServer, legParts, netText, percent2, rebalanceConfirmText, rebalanceIntent, sameSettings, settingsFormError, sideName, suggestionText, suggestionUsable, usdt2, venueLabel, type AlertOverride, type SettingsForm } from './hynix-balance.ts';
 import type { HynixBalanceLeg, HynixBalanceRow, HynixBalanceSettings, HynixBalanceView, HynixRebalancePreview, OilConfirmResult, OilJob, RebalanceMethod } from './oil-types.ts';
 import { ACCOUNT_MODE, JOB_STATUS, errorText, operation } from './trading-shared.tsx';
+import { previewConfirmState, previewCountdown } from './dual-leg-form-shared.ts';
 import { acceptedJobText, executeOrderConfirm, leaveOrderPreview } from './order-confirm.ts';
+import { useCoarseNow } from '../use-live-resource.ts';
 
 // The H2 panel of the hynix page (docs/hynix.md section 7): each venue's two legs by USDT notional, the net exposure and
 // its level, the thresholds (saved to the service) and the one-click rebalance (preview, then confirm). Laid out with the
@@ -123,7 +125,7 @@ function SettingsPanel({ balance, alertEnabled, receivedAt, onSaved }: { balance
         </div>
         <p className="execution-help">净敞口不超过调平线，或差额低于最小差额，为正常；超过调平线为建议调平，超过硬上限或两腿不成对为尽快处理。0.1 ≤ 调平线 &lt; 硬上限 ≤ 50，最多两位小数。</p>
         <div className="execution-actions">
-          <button className="button primary" type="submit" id="hynixBalanceSave" disabled={busy || !balance.settingsAvailable}>{busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}保存</button>
+          <button className="button primary" type="submit" id="hynixBalanceSave" disabled={busy || !balance.settingsAvailable} title={!balance.settingsAvailable ? (balance.settingsError ?? '设置库不可用，暂不可保存') : busy ? '正在保存阈值，请稍候' : undefined}>{busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}保存</button>
           {dirty ? <span className="execution-help">有未保存的修改</span> : null}
           {message ? <span id="hynixBalanceSettingsMsg" className={messageClass(message)} role="status">{message.text}</span> : null}
         </div>
@@ -137,10 +139,13 @@ function RebalanceReview({ preview, busy, unknown, onConfirm, onCancel }: { prev
   const action = method === 'reduce' ? 'close' : 'open';
   const item = preview.legs?.[0];
   const before = preview.rebalance?.before, after = preview.rebalance?.after, counter = preview.rebalance?.counter;
-  const expired = Date.now() > preview.expiresAt;
+  const now = useCoarseNow(1_000, preview.expiresAt);
+  const countdown = previewCountdown(preview.expiresAt, now);
+  const expired = countdown.expired;
+  const confirmBtn = previewConfirmState({ busy, expired, unknown });
   const net = (gap: string | undefined, side: 'long' | 'short' | null | undefined): string => gap === undefined ? '—' : side === undefined ? usdt2(gap) : netText(gap, side);
   return <section className="execution-review" id="hynixRebalancePreview" aria-labelledby="hynix-rebalance-title" tabIndex={-1}>
-    <div className="execution-review-title"><div><h3 id="hynix-rebalance-title">确认{METHOD_LABEL[method]} · {venueLabel(item?.venue ?? preview.intent?.venue)}</h3><p>预览有效至 {clock(preview.expiresAt)}（北京时间）</p></div><span className="execution-badge attention">实盘下单</span></div>
+    <div className="execution-review-title"><div><h3 id="hynix-rebalance-title">确认{METHOD_LABEL[method]} · {venueLabel(item?.venue ?? preview.intent?.venue)}</h3><p>预览有效至 {clock(preview.expiresAt)}（北京时间） · <span className={`execution-countdown${countdown.urgent ? ' warning' : ''}`} role="timer" aria-live="off">{countdown.text}</span></p></div><span className="execution-badge attention">实盘下单</span></div>
     {item ? <div className="execution-review-accounts"><p><strong>{venueLabel(item.venue)}</strong> {label(ACCOUNT_MODE, item.accountMode)} · 账户 {item.accountId}</p></div> : null}
     <dl className="execution-review-settings">
       <div><dt>调平前多头名义</dt><dd>{usdt2(before?.longNotional)}</dd></div>
@@ -166,7 +171,7 @@ function RebalanceReview({ preview, busy, unknown, onConfirm, onCancel }: { prev
     {unknown ? <p className="execution-warning">上次确认没有收到应答，可能已受理：请先再点“确认并实盘调平”核对（沿用同一请求编号，不会重复下单）。</p>
       : expired ? <p className="execution-warning" role="status">预览已过期，确认会被执行器拒绝；请取消后重新调平。</p> : null}
     <div className="execution-actions">
-      <button className="button primary" type="button" id="hynixRebalanceConfirm" disabled={busy} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘调平</button>
+      <button className="button primary" type="button" id="hynixRebalanceConfirm" disabled={confirmBtn.disabled} title={confirmBtn.title} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘调平</button>
       <button className="button secondary" type="button" disabled={busy} onClick={onCancel}>取消</button>
     </div>
   </section>;

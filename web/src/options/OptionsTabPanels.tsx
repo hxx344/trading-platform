@@ -46,7 +46,7 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
   return <article className="execution-card" data-active={String(active)}>
     <div className="execution-card-head"><div><h3>{task.scheduled ? <span className="lock-badge scheduled-tag">定时</span> : null}{task.aiProposalId ? <span className="lock-badge scheduled-tag" title={`来自 AI 提案 ${task.aiProposalId}`}>AI 提案</span> : null}{task.execution === 'taker' ? <span className="lock-badge scheduled-tag" title="确认时选了对手价立即成交：每腿一张 IOC">对手价</span> : null}{task.rfq ? <span className="lock-badge scheduled-tag" title={`询价 ${task.rfq.rfqId} · 报价 ${task.rfq.quoteId}`}>询价 · {task.rfq.deskCode || '做市商'}</span> : null}{task.type === 'close' ? '平仓组合' : '开仓组合'} · {strategyName(task.mode)}</h3><span className="execution-status">{STATUS_TEXT[task.status]}{unknown ? ' · 成交待核对' : ''}</span></div>
       {finishedElapsed === null ? <ActiveElapsed acceptedAt={task.acceptedAt} /> : <span>耗时 {Math.floor(finishedElapsed / 60)}分 {finishedElapsed % 60}秒</span>}
-      {active ? <button type="button" className="button stop-execution" disabled={stopped || stopping} onClick={() => onStop(task)}>{stopped ? '已请求停止 · 等待终态' : stopping ? '停止请求待核对…' : '停止执行'}</button> : null}</div>
+      {active ? <button type="button" className="button stop-execution" disabled={stopped || stopping} title={stopped ? '已请求停止，正在等待终态' : stopping ? '停止请求待核对' : undefined} onClick={() => onStop(task)}>{stopped ? '已请求停止 · 等待终态' : stopping ? '停止请求待核对…' : '停止执行'}</button> : null}</div>
     <div className="execution-progress"><span>{summary.ratio === null ? `共 ${summary.totalLegs} 腿` : `完成 ${summary.completedLegs} / ${summary.totalLegs} 腿`}</span><span>{summary.ratio === null ? '进度待核对' : `${Math.round(summary.ratio * 100)}%`}</span><progress max={1} value={summary.ratio ?? undefined} aria-label="组合成交进度" /></div>
     <div className="execution-amounts"><div><span>累计成交净额（未扣费）</span><strong>{amount(summary.gross)}</strong></div><div><span>手续费</span><strong>{amount(-summary.fee)}</strong></div><div><span>累计成交净额（含费）</span><strong>{amount(summary.net)}</strong></div></div>
     {message ? <p className="execution-caveat">{message}</p> : null}
@@ -93,7 +93,7 @@ export function OptionsPositionsTab({ data, trackedGroups, totalTrackedLegs, bus
             {group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
             {group.acceptedAt ? <span>{utcTime(group.acceptedAt)} UTC</span> : null}
           </div>
-          <button type="button" className="button close-button tracked-group-close" disabled={busy || preparing !== null || closeBlockedReason !== null} title={closeBlockedReason ?? undefined} onClick={() => onPrepareClose(group.groupId)}>平仓此组</button>
+          <button type="button" className="button close-button tracked-group-close" disabled={busy || preparing !== null || closeBlockedReason !== null} title={(closeBlockedReason ?? (preparing !== null ? (preparing === 'close' ? '正在生成平仓方案' : '正在生成开仓方案') : null)) ?? undefined} onClick={() => onPrepareClose(group.groupId)}>平仓此组</button>
         </div>
         <div className="positions">{group.legs.map(leg => <div className="position-row" key={`${group.groupId}|${leg.symbol}|${leg.side}`}><strong>{leg.symbol}</strong><span>{leg.side} · {quantityText(leg.size)}</span><span className="muted">跟踪数量</span></div>)}</div>
       </div>)}</div> : <div className="empty">没有跟踪中的策略</div>}

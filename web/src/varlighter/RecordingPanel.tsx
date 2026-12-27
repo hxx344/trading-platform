@@ -180,44 +180,60 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
           })}
         </div>
         {settings.enabled && settings.venues.var ? <p className="vl-note">Var 腿按 60 秒轮询时间戳写入：已启用配对的币种优先用按量询价，其余用公开一档。</p> : null}
-        {listed ? <div className={settings.enabled ? 'vl-record-symbols' : 'vl-record-symbols off'} role="group" aria-label="按币种录制开关">
-          <div className="vl-record-symbols-head">
-            <strong>录制币种</strong>
-            <span className="muted">{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个 · 取消勾选即停录这个币种 · Lighter 两个场所各最多 10 个盘口名额，实盘优先，其余按名单先后；排不上的用全市场行情（滞后数秒）</span>
-          </div>
-          {symbolRows.length ? <ul className="vl-record-symbol-list">
-            {symbolRows.map(row => <li key={row.symbol}>
-              <label className="vl-check on">
-                <input type="checkbox" checked disabled={!canToggle} onChange={() => { void toggleSymbol(row.symbol, false); }} />
-                <span>{row.symbol}</span>
-                {write.busy === `symbol:${row.symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
-              </label>
-              <span className="vl-record-modes">{recordSymbolLegs(row).map(leg => <Badge key={leg.text} tone={leg.tone}>{leg.text}</Badge>)}</span>
-            </li>)}
-          </ul> : <p className="vl-note">名单是空的，当前不录任何币种的逐笔。在下面勾选或填写代码加入。</p>}
-          <form className="vl-record-add" onSubmit={addSymbol}>
-            <input type="text" value={draft} maxLength={24} placeholder="币种代码，如 BTC" aria-label="加入录制的币种代码" autoComplete="off" spellCheck={false}
-              disabled={!canToggle || listFull} onChange={event => { setDraft(event.target.value); setDraftError(null); }} />
-            <button type="submit" className="button secondary" disabled={!canToggle || listFull || !draft.trim()}>加入录制</button>
-            {draftError ? <span className="vl-note err" role="alert">{draftError}</span> : listFull ? <span className="muted">名单已满</span> : <span className="muted">代码按场所目录原样填写，区分大小写</span>}
-          </form>
-          {candidates.length ? <details className="vl-record-candidates">
-            <summary>配对表里还没录的币种（{count(candidates.length)} 个）</summary>
-            <div className="vl-record-candidate-list">
-              {candidates.map(symbol => <label key={symbol} className="vl-check">
-                <input type="checkbox" checked={false} disabled={!canToggle || listFull} onChange={() => { void toggleSymbol(symbol, true); }} />
-                <span>{symbol}</span>
-                {write.busy === `symbol:${symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
-              </label>)}
+        {listed ? <details className="vl-help">
+          <summary>
+            录制币种白名单明细（{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个）
+            <span className="muted"> · 展开查看或增删录制币种</span>
+          </summary>
+          <div className={settings.enabled ? 'vl-record-symbols' : 'vl-record-symbols off'} role="group" aria-label="按币种录制开关">
+            <div className="vl-record-symbols-head">
+              <strong>录制币种</strong>
+              <span className="muted">{count(listed.length)} / {RECORD_SYMBOLS_MAX} 个 · 取消勾选即停录这个币种 · Lighter 两个场所各最多 10 个盘口名额，实盘优先，其余按名单先后；排不上的用全市场行情（滞后数秒）</span>
             </div>
-          </details> : null}
-        </div> : <p className="vl-note">币种名单尚未生成：服务完成首次同步后，会把升级时在录的币种写成名单。</p>}
+            {symbolRows.length ? <ul className="vl-record-symbol-list">
+              {symbolRows.map(row => <li key={row.symbol}>
+                <label className="vl-check on">
+                  <input type="checkbox" checked disabled={!canToggle} onChange={() => { void toggleSymbol(row.symbol, false); }} />
+                  <span>{row.symbol}</span>
+                  {write.busy === `symbol:${row.symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
+                </label>
+                <span className="vl-record-modes">{recordSymbolLegs(row).map(leg => <Badge key={leg.text} tone={leg.tone}>{leg.text}</Badge>)}</span>
+              </li>)}
+            </ul> : <p className="vl-note">名单是空的，当前不录任何币种的逐笔。在下面勾选或填写代码加入。</p>}
+            <form className="vl-record-add" onSubmit={addSymbol}>
+              <input type="text" value={draft} maxLength={24} placeholder="币种代码，如 BTC" aria-label="加入录制的币种代码" autoComplete="off" spellCheck={false}
+                disabled={!canToggle || listFull} onChange={event => { setDraft(event.target.value); setDraftError(null); }} />
+              <button
+                type="submit"
+                className="button secondary"
+                disabled={!canToggle || listFull || !draft.trim()}
+                title={unavailable ? '当前实例未开启录制库' : !fresh ? '录制状态待刷新就绪' : write.busy !== null ? '录制设置提交中，请稍候' : listFull ? '录制币种名单已满' : !draft.trim() ? '请先输入要加入录制的币种代码' : undefined}
+              >加入录制</button>
+              {draftError ? <span className="vl-note err" role="alert">{draftError}</span> : listFull ? <span className="muted">名单已满</span> : <span className="muted">代码按场所目录原样填写，区分大小写</span>}
+            </form>
+            {candidates.length ? <details className="vl-record-candidates">
+              <summary>配对表里还没录的币种（{count(candidates.length)} 个）</summary>
+              <div className="vl-record-candidate-list">
+                {candidates.map(symbol => <label key={symbol} className="vl-check">
+                  <input type="checkbox" checked={false} disabled={!canToggle || listFull} onChange={() => { void toggleSymbol(symbol, true); }} />
+                  <span>{symbol}</span>
+                  {write.busy === `symbol:${symbol}` ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}
+                </label>)}
+              </div>
+            </details> : null}
+          </div>
+        </details> : <p className="vl-note">币种名单尚未生成：服务完成首次同步后，会把升级时在录的币种写成名单。</p>}
         {retentionSettable ? <div className="vl-record-retention">
           <form className="vl-record-add" onSubmit={submitRetention}>
             <strong>保留天数</strong>
             <input type="number" inputMode="numeric" min={minDays} max={maxDays} step={1} value={retentionDraft} placeholder={String(savedDays)} aria-label="逐笔录制保留天数"
               disabled={!canToggle || preview !== null} onChange={event => { setRetentionDraft(event.target.value); setRetentionError(null); }} />
-            <button type="submit" className="button secondary" disabled={!canToggle || preview !== null || !retentionDraft.trim()}>
+            <button
+              type="submit"
+              className="button secondary"
+              disabled={!canToggle || preview !== null || !retentionDraft.trim()}
+              title={unavailable ? '当前实例未开启录制库' : !fresh ? '录制状态待刷新就绪' : write.busy !== null ? '录制设置提交中，请稍候' : preview !== null ? '请先确认或取消下方的缩短保留期预览' : !retentionDraft.trim() ? '请先输入保留天数' : undefined}
+            >
               {write.busy === 'retention' && !preview ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}保存保留期
             </button>
             {retentionError ? <span className="vl-note err" role="alert">{retentionError}</span>
@@ -226,7 +242,13 @@ export function RecordingPanel({ record, now, fresh, rows = [], onChanged }: { r
           {preview ? <Callout tone="warning">
             {retentionPreviewLines(preview, time).map(line => <p key={line}>{line}</p>)}
             <div className="vl-record-retention-actions">
-              <button type="button" className="button danger" disabled={!canToggle || !preview.confirm} onClick={confirmRetention}>
+              <button
+                type="button"
+                className="button danger"
+                disabled={!canToggle || !preview.confirm}
+                title={!canToggle ? '录制状态未就绪或正在提交' : !preview.confirm ? '缺少缩短保留期确认令牌，请重新预览' : undefined}
+                onClick={confirmRetention}
+              >
                 {write.busy === 'retention' ? <LoaderCircle className="spin" size={14} aria-hidden="true" /> : null}确认缩短到 {count(preview.toDays)} 天
               </button>
               <button type="button" className="button secondary" disabled={write.busy === 'retention'} onClick={cancelRetention}>取消，不改保留期</button>

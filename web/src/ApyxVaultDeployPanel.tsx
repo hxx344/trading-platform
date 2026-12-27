@@ -880,7 +880,13 @@ export default function ApyxVaultDeployPanel({
       </details>
 
       <div className="apyx-btn-row">
-        <button type="button" className="button primary" disabled={!canDeploy} onClick={() => void handleDeploy()}>
+        <button
+          type="button"
+          className="button primary"
+          disabled={!canDeploy}
+          title={!canDeploy ? (deployBlocker ?? (busy !== null ? '当前有部署或钱包操作进行中' : '部署条件未满足')) : undefined}
+          onClick={() => void handleDeploy()}
+        >
           {busy === 'deploy' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Rocket size={14} aria-hidden="true" />}
           {willAutoBind ? ' 用冷钱包部署并自动绑定' : ' 用冷钱包部署'}
         </button>

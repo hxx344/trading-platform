@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react';
 import {
   VENUE_META_MAP, type BackfillFilter, type BackfillQuery, type FundingArbBackfill, type FundingArbBackfillVenue,
 } from '../../../src/funding-arb/types.ts';
-import { fmtDateTime } from './funding-arb-form.ts';
+import { backfillHasErrors, fmtDateTime } from './funding-arb-form.ts';
 import { BackfillIssues, issueLabels } from './FundingArbBackfillIssues.tsx';
 import { RequestIds } from '../shared/request-ids.ts';
 
@@ -118,7 +118,7 @@ function VenueRow({ row, paused, kind = 'venue', selected, toggle, children }: {
 export function BackfillPanel({ report, at, stale, onExpired }: {
   report: FundingArbBackfill; at: number; stale: boolean; onExpired: () => void;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => stale || backfillHasErrors(report));
   const [selected, select] = useState<Selection | null>(null);
   const [ids] = useState(() => new RequestIds());
   const total = report.total;
@@ -152,7 +152,7 @@ export function BackfillPanel({ report, at, stale, onExpired }: {
     {partial ? <p role="status" className="funding-arb-backfill-short">
       已收到 {partial.received}/{partial.expected} 所，等待 {partial.missing.map(id => VENUE_META_MAP.get(id)!.name).join('、')} 的合约目录。目录收齐后显示全市场进度和估时。
     </p> : report.available && !total?.market && <p>等待合约目录</p>}
-    <table>
+    <table hidden={!open && !(total && total.market > 0)}>
       <thead><tr>
         <th scope="col">交易所</th>
         <th scope="col">{recentLabel}</th>

@@ -73,10 +73,12 @@ import {
   isCoreFundingArbVenueId,
   isSyntheticSpotVenue,
   loadFundingArbPrefs,
+  loadFundingArbSection,
   parseFundingArbNumberFilter,
   parseWatchlistDraft,
   resolveDetailLegPick,
   saveFundingArbPrefs,
+  saveFundingArbSection,
   scenarioValues,
   stabilityGradeLabel,
   stabilityGradeTone,
@@ -86,6 +88,7 @@ import {
   watchlistStatusLabel,
   type FundingArbAdlSplitPlan,
   type FundingArbPlotRow,
+  type FundingArbSection,
   type WatchlistFormDraft,
 } from './funding-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -566,6 +569,7 @@ function FundingArbDetailViewPanel({
   const initialQuery = initialLegs?.assetKey === assetKey ? initialLegs.query : null;
   const [scenario, setScenario] = useState(() => scenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
   const [strategyScenario, setStrategyScenario] = useState(() => strategyScenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
+  const [detailScenarioMore, setDetailScenarioMore] = useState(false);
   const hover = useMemo(createHoverStore, []);
   const [hours, setHours] = useState<FundingArbHours>(initialQuery ? FUNDING_ARB_WINDOW_RULES[initialQuery.window].hours : 72);
   const [execMode, setExecMode] = useState<FundingArbExecMode>(initialQuery?.execMode ?? 'taker');
@@ -837,6 +841,8 @@ function FundingArbDetailViewPanel({
           value={scenario}
           strategyValue={strategyScenario}
           showSpotControls={Boolean(pair?.spotPerp)}
+          more={detailScenarioMore}
+          onMoreChange={setDetailScenarioMore}
           apply={next => {
             setScenario(scenarioValues(next));
             setStrategyScenario(strategyScenarioValues(next));
@@ -1313,12 +1319,14 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
   const [query, setQuery] = useState<FundingArbStateQuery>(() => loadFundingArbPrefs());
   const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
-  const [section, setSection] = useState<'market' | 'multileg' | 'watch' | 'portfolio' | 'report'>('market');
+  const [section, setSection] = useState<FundingArbSection>(() => loadFundingArbSection());
+  const [scenarioMore, setScenarioMore] = useState(false);
   const [minGapInput, setMinGapInput] = useState(() => query.minGapAnnPct === null ? '' : String(query.minGapAnnPct));
   const [maxPaybackInput, setMaxPaybackInput] = useState(() => query.maxPaybackDays === null ? '' : String(query.maxPaybackDays));
   const [minGapError, setMinGapError] = useState<string | null>(null);
   const [maxPaybackError, setMaxPaybackError] = useState<string | null>(null);
   useEffect(() => { saveFundingArbPrefs(query); }, [query]);
+  useEffect(() => { saveFundingArbSection(section); }, [section]);
   const [searchInput, setSearchInput] = useState('');
 
   const [showHealth, setShowHealth] = useState(false);
@@ -1797,6 +1805,8 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           value={query}
           strategyValue={query}
           showSpotControls={(query.strategy ?? 'all') === 'spotPerp'}
+          more={scenarioMore}
+          onMoreChange={setScenarioMore}
           apply={updateQuery}
         />
         <div className="funding-arb-strategy-bar">

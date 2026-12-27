@@ -803,6 +803,54 @@ for (const externalQty of [0, 0.4, 1]) {
   });
 }
 
+for (const stage of ['轮询回调', '查单回报', '持续写失败'] as const) {
+  test(`DEX 原号反证写盘故障：${stage}补写后重启仍保留 0.4 成交下界`, async t => {
+    const h = harness(t), live = h.boot(), { s } = h;
+    h.enable(live, [NVDA]);
+    s.place.lighter.push(lost(0.4));
+    await h.open(live, NVDA);
+    const clientId = s.sent[0]!.clientId;
+    const save = h.store.saveLive.bind(h.store);
+    let failed = 0, restored = false, queries = 0;
+    h.store.saveLive = position => {
+      if (position.pending?.observedFilledQty === 0.4 && !restored && (!failed || stage === '持续写失败')) {
+        failed++;
+        throw new Error('offline SQLITE_BUSY');
+      }
+      return save(position);
+    };
+    const observed = { kind: 'unknown', active: true, observedFilledQty: 0.4, reason: '活动单部分成交' } as const;
+    s.realTrader.lighter = {
+      async place() { return assert.fail('不允许补发原单'); },
+      async resolve(order) {
+        queries++;
+        if (stage !== '查单回报') order.onUnconfirmed!(observed);
+        return observed;
+      },
+    };
+    await h.step(live, ORDER_EXPIRY_MS.lighter + 1);
+    assert.ok(failed > 0);
+    if (stage === '持续写失败') {
+      await h.step(live, RETRY_MS);
+      assert.equal(queries, 1, '补写成功之前不得再请求原单');
+      restored = true;
+      await h.step(live, RETRY_MS);
+    }
+    assert.equal(h.store.liveActive()[0]?.pending?.observedFilledQty, 0.4, '退出本轮即补写已见成交');
+    assert.deepEqual(s.reads, [], '写盘失败不能走普通查单失败的账户兜底');
+    assert.deepEqual(h.orders(), ['lighter sell 1']);
+    delete s.realTrader.lighter;
+    const reboot = h.reopen();
+    s.resolve.lighter.push(done(0, null, '滞后零量'), done(0.4, 100));
+    await h.step(reboot, RETRY_MS);
+    assert.equal(h.store.liveActive()[0]?.pending?.clientId, clientId);
+    await h.step(reboot, RETRY_MS);
+    assert.deepEqual(h.orders(), ['lighter sell 1', 'entropy buy 0.4']);
+    assert.deepEqual([h.position(reboot).a.qty, h.position(reboot).b.qty], [0.4, 0.4]);
+    h.check();
+  });
+}
+
 for (const stage of ['下单', '查单', '查单截断', '下单轮询中断'] as const) {
   test(`DEX 累计下界：${stage}已见部分成交，重启不采信倒退终态，不重复对冲`, async t => {
     const h = harness(t), live = h.boot(), { s } = h;

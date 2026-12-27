@@ -17,6 +17,8 @@ export interface PerpetualQuote {
   bidAt?: number; askAt?: number; bidAskAt?: number; markAt?: number; lastAt?: number; fundingAt?: number;
   equityEvidence?: import('./perpetual-types.ts').EquityEvidence;
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
+  /** Uncapped rate time for settlement only, when a venue is slightly ahead of receipt. */
+  fundingVenueAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
   rawBase?: string; settlementCurrency?: string; counterCurrency?: string; contractKind?: 'linear' | 'quanto';
   historyIdentity?: string | null;

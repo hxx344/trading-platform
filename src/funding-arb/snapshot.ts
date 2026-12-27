@@ -110,6 +110,7 @@ export interface FundingArbRawPerpetualQuote {
   fundingIntervalHours: number | null;
   nextFundingAt?: number | null;
   nextFundingAtUpdatedAt?: number;
+  fundingVenueAt?: number;
   fundingAt?: number | null;
   bid?: number | null;
   ask?: number | null;
@@ -206,7 +207,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       if (isExternalQuoteClosedOrFrozen({ ...quote, exchange: normalizedExchange })) continue;
       if (!isTimestampFresh(quote.fundingAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
       if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
-      if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) continue;
+      if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt, quote.fundingVenueAt)) continue;
       const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
       if (annualized === null) continue;
       const quoteForKey = normalizedExchange === quote.exchange ? quote : { ...quote, exchange: normalizedExchange };
@@ -249,6 +250,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         intervalHours: roundInterval(quote.fundingIntervalHours),
         nextFundingAt,
         ...(quote.nextFundingAtUpdatedAt === undefined ? {} : { nextFundingAtUpdatedAt: quote.nextFundingAtUpdatedAt }),
+        ...(quote.fundingVenueAt === undefined ? {} : { fundingVenueAt: quote.fundingVenueAt }),
         fundingAt: quote.fundingAt!,
         bid: validBook ? bid : null,
         ask: validBook ? ask : null,
@@ -564,7 +566,7 @@ export function snapshotExpiryAt(snapshot: FundingArbMarketSnapshot, now: number
     for (const leg of legs) {
       const isVar = leg.venue === 'variational';
       const fundingTtl = isVar ? VAR_SNAPSHOT_STALE_MS : EXTERNAL_FUNDING_STALE_MS;
-      bound(fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt) - 1);
+      bound(fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt, leg.fundingVenueAt) - 1);
       if (leg.fundingAt <= now + 5_000 && now - leg.fundingAt <= fundingTtl) bound(leg.fundingAt + fundingTtl);
       else if (leg.fundingAt > now + 5_000) bound(leg.fundingAt - 5_001);
       if (leg.bidAskAt !== null) {
@@ -629,7 +631,7 @@ export function snapshotsDataEqual(a: FundingArbMarketSnapshot, b: FundingArbMar
       if (
         x.venue !== y.venue || x.contractSymbol !== y.contractSymbol || x.quoteCurrency !== y.quoteCurrency
         || x.annualized !== y.annualized || x.rate !== y.rate || x.intervalHours !== y.intervalHours
-        || x.nextFundingAt !== y.nextFundingAt || x.nextFundingAtUpdatedAt !== y.nextFundingAtUpdatedAt || x.fundingAt !== y.fundingAt
+        || x.nextFundingAt !== y.nextFundingAt || x.nextFundingAtUpdatedAt !== y.nextFundingAtUpdatedAt || x.fundingAt !== y.fundingAt || x.fundingVenueAt !== y.fundingVenueAt
         || x.bid !== y.bid || x.ask !== y.ask || x.mark !== y.mark
         || x.bidAskAt !== y.bidAskAt || x.spreadAt !== y.spreadAt || x.markAt !== y.markAt
         || x.spreadBps !== y.spreadBps || x.spread1kBps !== y.spread1kBps || x.spread100kBps !== y.spread100kBps

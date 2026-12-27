@@ -269,6 +269,7 @@ export interface FundingArbVenueLeg {
   intervalHours: number | null;
   nextFundingAt: number | null;
   nextFundingAtUpdatedAt?: number;
+  fundingVenueAt?: number;
   fundingAt: number;
   bid: number | null;
   ask: number | null;
@@ -1381,7 +1382,7 @@ export function legBookStaleMs(venue: FundingArbVenueId): number {
 
 export function isLegFundingFresh(leg: FundingArbVenueLeg, now: number): boolean {
   return isFundingArbTimestampFresh(leg.fundingAt, now, legFundingStaleMs(leg.venue))
-    && (isSyntheticSpotVenue(leg.venue) || now < fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt));
+    && (isSyntheticSpotVenue(leg.venue) || now < fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt, leg.fundingVenueAt));
 }
 
 export function legBookTimestamp(leg: FundingArbVenueLeg): number | null {

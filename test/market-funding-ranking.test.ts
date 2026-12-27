@@ -241,6 +241,42 @@ test('Bybit 排行跨期不沿用旧费率，允许新费率先到、倒计时�
   assert.deepEqual(replay.rank().rows.map(r => r.annualizedRate), [8.76]);
 });
 
+test('Bybit 同毫秒更新倒计时不能把上一期费率带入下一期，正反顺序接收新零费率均有效', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT', 'BUSDT'], { directoryHours: () => 1 });
+  const due = NOW + 1_000;
+  for (const symbol of ['AUSDT', 'BUSDT']) {
+    replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.001', nextFundingTime: due }, symbol));
+  }
+  // A has exactly the same source time. B's newer venue clock is clamped to the same local millisecond.
+  const next = { nextFundingTime: due + 3_600_000 };
+  replay.receive(bybitPacket('delta', NOW, next));
+  replay.receive(bybitPacket('delta', due, next, 'BUSDT'));
+  assert.equal(replay.rank().coverage.eligible, 2);
+  replay.advance(due);
+  assert.deepEqual(replay.rank().rows, []);
+  replay.receive(bybitPacket('delta', due, { fundingRate: '0' }));
+  replay.receive(bybitPacket('delta', due, { fundingRate: '0' }, 'BUSDT'));
+  replay.receive(bybitPacket('delta', NOW, { fundingRate: '0.003', nextFundingTime: due }));
+  assert.deepEqual(replay.rank().rows.map(row => row.annualizedRate), [0, 0]);
+});
+
+test('Bybit 交易所先于本机跨期的新零值不被截平时钟误杀，时效仍以上次接收为限', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT', 'BUSDT'], { directoryHours: () => 1 });
+  const due = NOW + 1_000;
+  const next = { nextFundingTime: due + 3_600_000 };
+  for (const symbol of ['AUSDT', 'BUSDT']) {
+    replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.001', nextFundingTime: due }, symbol));
+  }
+  replay.receive(bybitPacket('delta', due, next));
+  for (const symbol of ['AUSDT', 'BUSDT']) replay.receive(bybitPacket('delta', due, { fundingRate: '0' }, symbol));
+  replay.advance(due);
+  assert.deepEqual(replay.rank().rows.map(row => [row.annualizedRate, row.sourceAt]), [[0, due], [0, due]]);
+  replay.receive(bybitPacket('delta', due + 1, next, 'BUSDT'), due + 1);
+  assert.equal(replay.rank().coverage.eligible, 2);
+  replay.advance(NOW + 300_001);
+  assert.equal(replay.rank().coverage.stale, 2, '只保留结算期次依据，仍在接收后五分钟过期');
+});
+
 test('Bybit 首次缺周期走目录，WS 增量及 REST 缺字段均保留已确认的结算周期', async t => {
   const replay = await replayVenue(t, 'bybit', ['AUSDT'], { rest: () => ({
     time: NOW + 3_000, result: { list: [{ symbol: 'AUSDT', fundingRate: '0.0003' }] },

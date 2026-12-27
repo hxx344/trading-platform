@@ -87,12 +87,12 @@ export function quoteIsFresh(quote: Pick<PerpetualQuote, "bidAskAt" | "markAt" |
 }
 
 export function normalizedFunding8h(
-  quote: Pick<PerpetualQuote, "fundingRate" | "fundingIntervalHours" | "fundingAt"> & { nextFundingAt?: number | null; nextFundingAtUpdatedAt?: number },
+  quote: Pick<PerpetualQuote, "fundingRate" | "fundingIntervalHours" | "fundingAt"> & { nextFundingAt?: number | null; nextFundingAtUpdatedAt?: number; fundingVenueAt?: number },
   now?: number,
 ): number | null {
   if (quote.fundingRate === null || !Number.isFinite(quote.fundingRate) || !positive(quote.fundingIntervalHours) || quote.fundingIntervalHours > 168) return null;
   if (now !== undefined && (!Number.isFinite(now) || typeof quote.fundingAt !== "number" || !Number.isFinite(quote.fundingAt) || quote.fundingAt <= 0 || now - quote.fundingAt > 300_000 || quote.fundingAt > now + 5_000)) return null;
-  if (now !== undefined && now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) return null;
+  if (now !== undefined && now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt, quote.fundingVenueAt)) return null;
   const normalized = quote.fundingRate * 8 / quote.fundingIntervalHours;
   return Number.isFinite(normalized) ? normalized : null;
 }

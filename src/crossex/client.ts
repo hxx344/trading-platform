@@ -2259,6 +2259,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return result;
     },
+    async fundingPage(from, to, page, closedSymbol) {
+      const info = closedSymbol && parseSymbolInfo(closedSymbol);
+      check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from > 0 && from < to &&
+        Number.isInteger(page) && page > 0 && page <= 8 && (closedSymbol === undefined || (info && isTradingSymbol(info.venue, closedSymbol))));
+      const query = (closedSymbol ? 'symbol=' + encodeURIComponent(closedSymbol) : 'statement_type=FUNDING_FEE') +
+        `&from=${from}&to=${to}&page=${page}&limit=1000`;
+      const reply = await request('GET', closedSymbol ? 'history_positions' : 'account_book', query, undefined, 4000);
+      const list = rows(dataOf(reply), 1000);
+      for (const row of list) check(id(row.user_id) === uid);
+      return { rows: list, headers: parsePageHeaders(reply.headers) };
+    },
     async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number, symbolOverride?: string) {
       check(kind === 'orders' || kind === 'trades', 'CrossEx 历史类型无效');
       check(VENUES.includes(venue), 'CrossEx 场所参数无效');

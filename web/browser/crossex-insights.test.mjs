@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
+import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { layout, tradingSite } from './crossex-fixture.mjs';
+
+test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模拟费率不写入，窄屏可查', { timeout: 60000 }, async t => {
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'desk-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const calls = [], writes = [];
+  const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
+  let rotated = false;
+  page.on('request', r => { if (r.method() === 'POST' && r.url().includes('crossex')) writes.push(r.url()); });
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.activePair = s.ownedPair = pair;
+    if (rotated) s.bindingVersion += 'v2';
+    s.portfolio = { ...s.portfolio, activeKey: key, pairs: [{ pair, key, revision: 2, saved: true,
+      ownedA: '10', ownedB: '-10', pending: false, job: null, residual: false, adl: false, rebalance: false,
+      pnlUsd: '5', realizedByCoin: { USDT: '20' }, feesByCoin: { USDT: '1' },
+      spreadBps: null, at: null, reservedUsd: '0', exposureUsd: '200' }] };
+    s.owned = s.account.positions = { GATE: '10', BINANCE: '-10', OKX: '0' };
+    s.ownedBySymbol = s.account.positionsBySymbol = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-10' };
+    s.account.positionDetails = {
+      GATE: { qty: '10', fundingFee: '-0.2', initialMargin: '4' },
+      BINANCE: { qty: '-10', fundingFee: '0.3', initialMargin: '5' },
+    };
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/crossex/funding-history?*', async route => {
+    const q = Object.fromEntries(new URL(route.request().url()).searchParams);
+    calls.push(q);
+    const to = Number(q.before || Date.now()), from = to - Number(q.days) * 86400000 + 1;
+    await route.fulfill({ json: { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
+      total: { USDT: '0.76' }, complete: true, unassigned: 1, unmapped: 0, periods: [
+        { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: true,
+          a: { USDT: '-0.24' }, b: { USDT: '1' }, net: { USDT: '0.76' } },
+        { at: to - 3600000, recordedAt: to - 3500000, settlement: true, verified: false,
+          a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
+      ] } });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  await button('组合收益').click();
+  const card = page.getByRole('region', { name: '当前组合收益' });
+  await card.getByText('+24', { exact: true }).waitFor();
+  assert.equal(calls.length, 0);
+  await button('历史已实现资金费').click();
+  const table = card.getByRole('table');
+  await table.getByText('+0.76 USDT').waitFor();
+  assert.equal(calls[0].days, '30');
+  assert.equal(calls[0].pairKey, key);
+  assert.equal(await page.locator('.cx-ticket').isVisible(), false);
+  await table.getByText('未归属').waitFor();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await layout(page, '1280-earnings');
+  await page.setViewportSize(mobile);
+  await card.getByRole('button', { name: '7 天' }).click();
+  await table.getByText('-0.24 USDT').waitFor();
+  assert.equal(calls.at(-1).days, '7');
+  await button('更早').click();
+  await table.getByText('+0.76 USDT').waitFor();
+  assert.match(calls.at(-1).before, /^\d{13}$/);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await layout(page, '390-earnings');
+  assert.equal(await table.evaluate(node => node.scrollWidth <= node.parentElement.clientWidth), true);
+  await button('盘口与委托').click();
+  await button('按股数').click();
+  const qty = page.getByLabel('每腿总股数');
+  await qty.fill('50');
+  await page.getByLabel('每批上限').fill('15');
+  const costs = page.getByRole('region', { name: '首批成本比较' });
+  await costs.locator('summary').click();
+  await costs.getByLabel('Maker (bp)').fill('-1');
+  await costs.getByLabel('Maker (bp)').press('Enter');
+  await page.getByRole('region', { name: '下单前后对照' }).waitFor();
+  await button('持仓风险').click();
+  assert.equal(await costs.isVisible(), false);
+  await button('盘口与委托').click();
+  assert.equal(await qty.inputValue(), '50');
+  assert.equal(await costs.getByLabel('Maker (bp)').inputValue(), '-1');
+  await layout(page, '390-insights');
+  await button('组合收益').click();
+  await table.getByText('+0.76 USDT').waitFor();
+  rotated = true;
+  await table.waitFor({ state: 'hidden' });
+  assert.equal(await card.getByText('+0.76 USDT').count(), 0);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});

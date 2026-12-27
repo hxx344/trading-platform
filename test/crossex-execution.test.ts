@@ -53,7 +53,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     trades: [] as Trade[],
     onProof: undefined as ((watch?: EvidenceWatch) => void) | undefined,
     writer: undefined as (() => void) | undefined,
-    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage'>>,
+    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage' | 'fundingPage'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
     syncNonFatalHedge: false,
     adl: {} as Partial<Pick<CrossExClient, 'adlOrders' | 'adlDetail' | 'adlAccount' | 'adlRank'>>,
@@ -94,6 +94,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         return { orders: flags.hideHistory ? [] : orders, trades: flags.trades };
       },
       ...(flags.reads.historyPage ? { historyPage: flags.reads.historyPage } : {}),
+      ...(flags.reads.fundingPage ? { fundingPage: flags.reads.fundingPage } : {}),
       async place(intent: Intent) {
         flags.now += flags.dispatchDelay;
         try { guard!(); }
@@ -628,6 +629,40 @@ test('CrossEx 杠杆只能逐腿修改，拒绝与结果未知区分，原号重
   await f.tick();
   assert.equal(f.orders.length, 2);
   await assert.rejects(f.send('leverage', config), /当前任务/);
+});
+
+test('资金费按组只读查询，拒绝错误绑定、只读令牌和查询期间变更', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const s = await f.read();
+  const key = pairKey(legacyKoruPair('BINANCE'));
+  const route = crossExModule(f.service).http!.routes.find(r => r.path === '/api/crossex/funding-history')!;
+  const get = (access = 'session', bindingVersion = s.bindingVersion, days = '7') => route.handle({
+    access, sessionId: subject, method: 'GET', url: new URL('http://localhost/api/crossex/funding-history?' +
+      new URLSearchParams({ pairKey: key, bindingVersion, days })),
+  } as ModuleRequest);
+  let calls = 0;
+  f.flags.reads.fundingPage = async () => {
+    calls++;
+    return { rows: [], headers: { limit: null, offset: null, total: null, headerInvalid: false, hasContentRange: false } };
+  };
+  await assert.rejects(async () => get('read-token'), /仅限/);
+  await assert.rejects(async () => get('session', s.bindingVersion, '0'), /参数/);
+  await assert.rejects(async () => get('session', 'old'), /变化/);
+  assert.equal(calls, 0);
+  const count = f.orders.length;
+  const response = await get();
+  assert.equal('status' in response && response.status, 200);
+  assert.equal(calls, 1);
+  assert.equal(f.orders.length, count);
+  const read = f.flags.reads.fundingPage;
+  f.flags.reads.fundingPage = async (...args) => {
+    const result = await read(...args);
+    await f.start({ qty: '15', slice: '15' });
+    return result;
+  };
+  await assert.rejects(async () => get(), /变化/);
 });
 
 const heldPair = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };

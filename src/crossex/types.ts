@@ -511,6 +511,9 @@ export interface AdlView {
   };
 }
 export interface CrossExClient {
+  fundingPage?(from: number, to: number, page: number, closedSymbol?: string): Promise<{
+    rows: Record<string, unknown>[]; headers: HistoryPageHeaders;
+  }>;
   /** 接口返回 429 后仍须等待的毫秒数。 */
   readBackoff?(): number;
   /** 上游没有该合约的排名时返回 null。 */

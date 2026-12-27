@@ -5,6 +5,7 @@ import { legacyKoruPair } from '../../src/crossex/pair.ts';
 import { computePricing } from '../../src/crossex/pricing.ts';
 import { entryDraft, toPlan } from '../src/crossex/crossex-form.ts';
 import { hedgeBatch, makerAdvice } from '../src/crossex/maker-advice.ts';
+import { entryCosts } from '../src/crossex/entry-costs.ts';
 
 const time = 100_000;
 const pair = {
@@ -23,6 +24,27 @@ const quote = (leg, book) => ({
 const market = { gate: quote(pair.legA, a), short: quote(pair.legB, b) };
 const draft = { ...entryDraft(pair), mode: 'maker', amount: '10000', sliceAmount: '1000' };
 const batch = { a: '10', b: '10', expiresAt: time + 6000 };
+test('首批成本按每腿成交价和费率分解，支持返佣，不更改委托，旧盘和薄盘不报节省', () => {
+  const state = { market, account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const inputs = { ...draft, makerLeg: 'A', spreadBps: '-80' };
+  const rates = { maker: '-1', taker: '4', rpi: '' };
+  const snapshot = structuredClone({ inputs, state });
+  const price = (books = {}, options = {}) =>
+    entryCosts({ a, b, time, ...books }, pair, inputs, state, { ...rates, ...options });
+  const { rows, saving } = price();
+  const [passive, , fok] = rows.map(r => r.value);
+  assert.equal(passive.sizes, '10 / 10');
+  assert.equal(fok.fee.toFixed(), '0.80004');
+  assert.equal(fok.impact.toFixed(), '0.3');
+  assert.ok(passive.fee.lt('0.3'));
+  assert.equal(saving.toFixed(), fok.total.minus(passive.total).toFixed());
+  assert.equal(price({}, { maker: 'x' }).saving, null);
+  assert.equal(price({ b: { ...b, bids: [['99.99', '1']] } }).saving, null);
+  assert.match(price({ time: time + 6000 }), /同步/);
+  assert.deepEqual({ inputs, state }, snapshot);
+  const withRpi = { ...state, market: { ...market, gate: { ...market.gate, rule: { ...market.gate.rule, supportRpi: true } } } };
+  assert.equal(entryCosts({ a, b, time }, pair, inputs, withRpi, rates).rows.at(-1).mode, 'rpi');
+});
 const advise = (books, options = {}, size = batch, selected = pair) =>
   makerAdvice({ a, b, time, ...books }, selected, market, { ...draft, ...options }, size);
 

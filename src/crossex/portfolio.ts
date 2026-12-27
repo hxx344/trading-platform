@@ -597,6 +597,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     },
     dividendFx: primary.dividendFx, dividendQuote: primary.dividendQuote,
     history: primary.history, catalog: primary.catalog, peekCatalog: primary.peekCatalog,
+    fundingHistory: (key: string, binding: string, days: number, before?: number) => {
+      const engine = engineForKey(key);
+      if (!engine || !store.rows.has(idOf(engine)) || !currentPair(engine.book.state)) throw conflict(error.changed);
+      return engine.fundingHistory(key, binding, days, before);
+    },
     openingHistory: (...args: Parameters<Engine['openingHistory']>) => (engineForJob(args[0]) ?? primary).openingHistory(...args),
     balancePreview: async (raw: unknown, subject: string) => { const {engine, rest} = previewRoute(raw); return engine.balancePreview(rest, subject); },
     rebalancePreview: async (raw: unknown, subject: string) => { const {engine, rest} = previewRoute(raw); return engine.rebalancePreview(rest, subject); },

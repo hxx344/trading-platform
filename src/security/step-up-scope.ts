@@ -1,5 +1,7 @@
 // 仅供已命中高危规则的规范路径分级。浏览器用同一映射选择页内令牌，授权由服务端独立判定。
 export type StepUpScope = 'trade' | 'risk' | 'standard' | 'update' | 'disable' | 'regenerate';
+export type TradingSetupScope = 'trade' | 'leverage' | 'strategy';
+export type StepUpTokenScope = StepUpScope | TradingSetupScope;
 
 export const UPDATE_LABEL = '系统版本更新与服务重启';
 export const UPDATE_PATH = '/api/update/apply';
@@ -8,7 +10,7 @@ export function isStepUpScope(value: unknown): value is StepUpScope {
   return value === 'trade' || value === 'risk' || value === 'standard' || value === 'update' || value === 'disable' || value === 'regenerate';
 }
 
-export function singleUse(scope: StepUpScope): boolean {
+export function singleUse(scope: StepUpTokenScope): boolean {
   return scope === 'disable' || scope === 'regenerate';
 }
 
@@ -45,4 +47,16 @@ export function stepUpScope(path: string, controlAction?: unknown): StepUpScope 
       /^\/api\/oil\/rules\/[0-9a-f-]{36}\/(?:live|start|enable|disable)$/i.test(path) ||
       /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(path)) return 'trade';
   return 'standard';
+}
+
+// 一起验证时仅签发交易和两个窄用途令牌。不能按分类名称、/config 后缀或整档 risk/standard 放行。
+export function tradingSetupScope(scope: StepUpScope, path: string, controlAction?: unknown): TradingSetupScope | undefined {
+  if (scope === 'trade') return 'trade';
+  if (scope === 'risk' && path === '/api/crossex/leverage') return 'leverage';
+  if (scope === 'standard' && (
+    (path === '/api/crossex/control' && controlAction === 'edit-plan') ||
+    /^\/api\/oil\/rules\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/update$/.test(path) ||
+    path === '/api/exdiv-arb/bitget-koru/config' || path === '/api/apyx/exec/config'
+  )) return 'strategy';
+  return undefined;
 }

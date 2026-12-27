@@ -13,6 +13,17 @@ export const SECURITY_AUDIT_DB_FILE = 'security-audit.sqlite';
 export const TOTP_FILE = 'totp.json';
 
 export type StepUpMethod = 'totp' | 'recovery' | 'password';
+export interface StepUpTokenReply {
+  token: string;
+  expiresAt: number;
+  ttlMs: number;
+}
+export interface StepUpIssueReply extends StepUpTokenReply {
+  method: StepUpMethod;
+  tradingMode?: true;
+  tradingSetup?: { leverage: StepUpTokenReply; strategy: StepUpTokenReply };
+}
+
 export type AuditOutcome = 'ok' | 'denied' | 'error';
 export type KeyRotationKind = 'api_key' | 'hot_wallet';
 

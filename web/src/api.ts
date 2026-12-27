@@ -1,5 +1,5 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
-import { stepUpScope } from '../../src/security/step-up-scope.ts';
+import { stepUpScope, tradingSetupScope } from '../../src/security/step-up-scope.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './shared/read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './shared/read-view-client.ts';
@@ -155,10 +155,16 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       }
     }
 
-    const scope = stepUpScope(pathname, pathname === '/api/crossex/control' && payload ? JSON.parse(payload)?.action : undefined);
+    const action = pathname === '/api/crossex/control' && payload ? JSON.parse(payload)?.action : undefined;
+    const scope = stepUpScope(pathname, action);
+    const setupScope = tradingSetupScope(scope, pathname, action);
+    // 优先使用当前操作的窄用途令牌，单独验证过的原档令牌仍按原规则有效。
+    const setupToken = () => setupScope && setupScope !== scope ? getStepUpToken(undefined, setupScope) : null;
     const modeAtStart = tradingVerification;
-    const cachedAtStart = isApiWrite && !isStepUpEndpoint ? getStepUpToken(undefined, scope) : null;
-    const initialToken = isApiWrite && !isStepUpEndpoint ? (stepUpToken ?? cachedAtStart?.token) : undefined;
+    const useToken = isApiWrite && !isStepUpEndpoint;
+    const ordinaryAtStart = useToken ? getStepUpToken(undefined, scope) : null;
+    const cachedAtStart = useToken ? (setupToken() ?? ordinaryAtStart) : null;
+    const initialToken = useToken ? (stepUpToken ?? cachedAtStart?.token) : undefined;
     try {
       return await executeAttempt(initialToken);
     } catch (error) {
@@ -180,16 +186,20 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
         clearStepUpTokenIfMatches(initialToken);
       }
 
-      // 若其他并发请求刚完成二次校验并写入有效新令牌，直接复用而不重复弹窗。
-      const freshCached = getStepUpToken(undefined, parsed.challenge.scope ?? scope);
+      // 只复用并发验证刚写入的令牌。定向令牌被撤销后，不能拿请求前已有的通用令牌耗掉唯一重放机会。
+      const challengeScope = parsed.challenge.scope ?? scope;
+      const freshCached = (challengeScope === scope ? setupToken() : null) ?? getStepUpToken(undefined, challengeScope);
       let replayToken: string;
       if (scope === 'trade' && parsed.challenge.scope === 'trade' && tradingVerification && tradingVerification !== modeAtStart) {
         replayToken = '';
-      } else if (freshCached && freshCached.token !== initialToken && methodSatisfies(freshCached.method, parsed.challenge.methods)) {
+      } else if (freshCached && freshCached.token !== initialToken && freshCached !== ordinaryAtStart &&
+          methodSatisfies(freshCached.method, parsed.challenge.methods)) {
         replayToken = freshCached.token;
       } else {
         try {
-          const verified = await requestStepUp({ ...parsed.challenge, scope: parsed.challenge.scope ?? scope }, signal);
+          const verified = await requestStepUp({
+            ...parsed.challenge, scope: challengeScope, setupScope: parsed.challenge.scope === scope ? setupScope : undefined,
+          }, signal);
           replayToken = verified.token;
         } catch (stepUpError) {
           if (

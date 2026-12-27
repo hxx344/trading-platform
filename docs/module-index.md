@@ -7,7 +7,7 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
-| 交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
+| 交易、杠杆与策略参数一起验证、交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
 | 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、四维评分与单所波动减震；R2，回滚 `v0.389.0`） | [docs/funding-arb.md](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03890)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |

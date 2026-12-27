@@ -55,7 +55,7 @@ async function layout(page, label) {
   }
 }
 
-async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }) {
+async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }, security) {
   const books = mockBooks();
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
   const orders = [], changes = [];
@@ -161,6 +161,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     });
     t.after(() => service.close());
     return {
+      security,
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
       moduleHttp: registerModuleHttp([crossExModule(service, books, {
         async read(symbols) { return { at: Date.now(), pools: flags.adlPools?.(symbols) ?? [] }; },

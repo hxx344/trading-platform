@@ -167,9 +167,10 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
           const finishRead = stepUp.beginIssueRead(sid);
           let raw: unknown;
           try { raw = await request.readJson(); } finally { finishRead(); }
-          const body = exactKeys(raw, [], ['code', 'password', 'scope', 'tradingMode']);
+          const body = exactKeys(raw, [], ['code', 'password', 'scope', 'tradingMode', 'tradingSetup']);
           const scope = body.scope === undefined ? 'standard' : body.scope;
-          if (!isStepUpScope(scope) || (body.tradingMode !== undefined && typeof body.tradingMode !== 'boolean')) {
+          if (!isStepUpScope(scope) || (body.tradingMode !== undefined && typeof body.tradingMode !== 'boolean') ||
+              (body.tradingSetup !== undefined && typeof body.tradingSetup !== 'boolean')) {
             return bad('invalid_input', '不支持的二次校验范围');
           }
           const ip = clientIp ? clientIp(sid) : sid;
@@ -179,6 +180,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
             ipKey,
             scope,
             tradingMode: body.tradingMode === true,
+            tradingSetup: body.tradingSetup === true,
             browser: request.stepUpBrowser,
             ...(typeof body.code === 'string' ? { code: body.code } : {}),
             ...(typeof body.password === 'string' ? { password: body.password } : {}),

@@ -1,6 +1,6 @@
 import { Activity, ArrowLeftRight, ChevronDown, CircleAlert, History, KeyRound, RefreshCw, Rows3, SlidersHorizontal, Wallet, WalletCards } from 'lucide-react';
 import { focusSpreadSection, SpreadMark, SpreadVenue } from '../SpreadDesk.tsx';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
 import { sub } from '../../../src/decimal.ts';
 import { NATIVE_PORTFOLIO_READ_MS, meetsThreshold, spreadPercent, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
@@ -25,6 +25,9 @@ import {
   nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
+import { nativeSpreadHref } from '../native-pair-route.ts';
+import { NativeTabContext, type NativeTab } from './native-tab-draft.ts';
+import { readAccessDenied } from '../live-resource.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
@@ -110,10 +113,56 @@ function baseOfSymbol(symbol: string): string {
   return symbol.trim().toUpperCase().replace(/USDT$/, '') || 'BTC';
 }
 
-function defaultFormVenues(venues: Venue[]): { longVenue: Venue; shortVenue: Venue } {
-  const first = venues[0] ?? 'binance';
-  const second = venues[1] ?? (first === 'bybit' ? 'binance' : 'bybit');
-  return { longVenue: first, shortVenue: second };
+function defaultForm(pair: NativePair | null, venues: Venue[]): NativeForm {
+  const longVenue = pair?.longVenue ?? venues[0] ?? 'binance';
+  return {
+    symbol: pair?.symbol ?? 'BTCUSDT', longVenue,
+    shortVenue: pair?.shortVenue ?? venues[1] ?? (longVenue === 'bybit' ? 'binance' : 'bybit'),
+    mode: 'open', quantity: '', slippage: '10', open: '', close: '', budget: '', rounds: '1',
+  };
+}
+
+type TicketDraft =
+  | { opening: true; funding: NativeForm | undefined; resume: boolean }
+  | { opening: false; tab: NativeTab | null; scope: string; form: NativeForm };
+
+function useTicketDraft(pair: NativePair | null, desk: Desk | null, error: Error | null) {
+  const tab = useContext(NativeTabContext);
+  const [draft, setDraft] = useState<TicketDraft>(() => ({
+    opening: true, funding: peekFundingDraft(pair)?.form, resume: !pair || tab?.resumeHref === nativeSpreadHref(pair),
+  }));
+  useLayoutEffect(releaseFundingDraft, []);
+  // Account labels are masked. This detects visible changes only. Editing an account also
+  // clears the draft explicitly, and every order still needs a new server preview.
+  const scope = desk && JSON.stringify([desk.transport,
+    desk.portfolio?.accounts.map(a => [a.venue, a.accountId, a.accountMode]).sort()]);
+  const form = !draft.opening && draft.scope === scope && draft.tab === tab ? draft.form : null;
+  useLayoutEffect(() => {
+    if (tab) {
+      tab.resumeHref = null;
+      if (draft.opening && (!draft.resume || draft.funding)) tab.draft = null;
+    }
+    if (readAccessDenied(error)) {
+      if (tab) tab.draft = null;
+      if (!draft.opening || draft.funding || draft.resume) setDraft({ opening: true, funding: undefined, resume: false });
+      return;
+    }
+    if (!desk || !scope) return;
+    if (!form) {
+      const saved = draft.opening && draft.resume ? tab?.draft : null;
+      const preset = draft.opening ? draft.funding : undefined;
+      setDraft({ opening: false, tab, scope, form: preset ?? (saved?.scope === scope ? saved.form : defaultForm(pair, desk.venues)) });
+    }
+  }, [desk, draft, error, form, pair, scope, tab]);
+  // Sync committed edits, never an unmount cleanup that could resurrect a closed tab.
+  useLayoutEffect(() => {
+    if (tab && form && scope) tab.draft = { form, scope };
+  }, [tab, form, scope]);
+
+  const setForm: Dispatch<SetStateAction<NativeForm>> = useCallback(update => {
+    setDraft(prev => prev.opening ? prev : { ...prev, form: typeof update === 'function' ? update(prev.form) : update });
+  }, []);
+  return [form, setForm] as const;
 }
 
 function protectionText(plan: NativePreview) {
@@ -133,7 +182,9 @@ function protectionText(plan: NativePreview) {
     : lighter(pair[1]!) ? '带滑点保护的 0bp IOC'
     : pair[1] === 'variational' ? 'OLP RFQ IOC' : 'IOC / 市价';
   const depth = plan.legs[0].tif && !maker && pair.includes('binance') && pair.includes('bybit') ? '发单前按整批数量核对两所深度。' : '';
-  return order + depth + '按实际成交量以' + hedge + '对冲，对冲成交价可能越过预览界限。' + risk;
+  const leverage = plan.intent.native.action === 'open' && pair.includes('binance')
+    ? '实盘开仓时若 Binance 持仓限额不足，将自动降低该合约杠杆并核实后继续。保证金占用可能增加，结束后保留新倍数。' : '';
+  return order + depth + '按实际成交量以' + hedge + '对冲，对冲成交价可能越过预览界限。' + leverage + risk;
 }
 
 function orderText(ticket: NativeTicket) {
@@ -1040,25 +1091,11 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
 
-  const [form, setForm] = useState<NativeForm>(() => peekFundingDraft(pair)?.form ?? ({
-    symbol: pair?.symbol ?? 'BTCUSDT',
-    longVenue: pair?.longVenue ?? 'binance',
-    shortVenue: pair?.shortVenue ?? 'bybit',
-    mode: 'open',
-    quantity: '',
-    slippage: '10',
-    open: '',
-    close: '',
-    budget: '',
-    rounds: '1',
-  }));
-  useEffect(releaseFundingDraft, []);
-  const venuesSynced = useRef(Boolean(pair));
+  const [form, setForm] = useTicketDraft(pair, desk.data, desk.error);
   const setFormSynced: typeof setForm = useCallback(updater => {
     setForm(prev => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
       const changedVenues = next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue;
-      if (changedVenues) venuesSynced.current = true;
       let cleaned = changedVenues || next.symbol !== prev.symbol || next.mode !== prev.mode || next.sizingMode !== prev.sizingMode
         ? resetNativeRepeat(setNativeTimed(next, false)) : next;
       if (cleaned.firstLegMaker && (cleaned.timed || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
@@ -1072,16 +1109,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       }
       return cleaned;
     });
-  }, []);
-  useEffect(() => {
-    if (!venuesSynced.current && desk.data) {
-      venuesSynced.current = true;
-      if (desk.data.venues.length > 0) {
-        const defaults = defaultFormVenues(desk.data.venues);
-        setForm(prev => ({ ...prev, ...defaults }));
-      }
-    }
-  }, [desk.data]);
+  }, [setForm]);
 
   const listed = desk.data?.jobs.some(job => job.id === tracked);
   const historical = useLiveResource<OilJob>(`/api/jobs/${tracked}`, {
@@ -1094,7 +1122,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     if (id === null) setForm(prev => setNativeTimed(resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev), false));
     track(id);
     void refresh();
-  }, [refresh]);
+  }, [refresh, setForm]);
 
   const triggerClosePrefill = useCallback((target: NativeSpreadPositionPair) => {
     if (formLocked || staleStatus) return;
@@ -1102,7 +1130,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     setPrefillNonce(n => n + 1);
   }, [formLocked, staleStatus, setFormSynced]);
 
-  if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
+  if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = desk.data, stale = staleStatus;
   const portfolio = state.portfolio ?? emptyPortfolio;
   const now = portfolio.now;

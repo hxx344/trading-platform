@@ -5,6 +5,7 @@ import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } fr
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { useRoute } from './route.ts';
+import { NativeTabContext, type NativeTab } from './native-spread/native-tab-draft.ts';
 import { HostStatusBadge } from './operations/HostStatusBadge.tsx';
 import { ConnectionStatus } from './operations/ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './settings/read-token-form.ts';
@@ -337,6 +338,20 @@ export function App() {
     hasPerpetualMonitor, hasMonitor,
   ]);
   const current = entryOf(route), crumb = breadcrumbOf(route);
+  const [nativeTab, setNativeTab] = useState<NativeTab | null>({ draft: null, resumeHref: null });
+  const lastNativeScope = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (expired || readAccessDenied(error) || state?.retired || (state && !available.has('native-spread'))) {
+      setNativeTab(null);
+    } else if (state) {
+      // The first shell read can finish after the user has begun editing the ticket.
+      const scope = JSON.stringify([state.generation, state.transport, state.modules.nativeSpread]);
+      if (!nativeTab || (lastNativeScope.current !== null && lastNativeScope.current !== scope)) {
+        setNativeTab({ draft: null, resumeHref: null });
+      }
+      lastNativeScope.current = scope;
+    }
+  }, [state, available, expired, error, nativeTab]);
 
   useEffect(() => { if (status === 'ready') setExpired(false); }, [status]);
   const changed = useCallback(() => { void refresh(); }, [refresh]);
@@ -421,7 +436,8 @@ export function App() {
     />
   ), [state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, changed, onExpired]);
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={statusBar}>
+  return <NativeTabContext value={nativeTab}>
+    <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={statusBar}>
       <main className="app-content">
         <div className="app-content-inner">
           {expired ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>会话已失效，请刷新页面重新登录（或用数据目录 access-url 里的登录链接）。</Callout> : null}
@@ -444,5 +460,6 @@ export function App() {
         </KillSwitchErrorBoundary>
       ) : null}
       <StepUpModalHost />
-  </TerminalShell>;
+    </TerminalShell>
+  </NativeTabContext>;
 }

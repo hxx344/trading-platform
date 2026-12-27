@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { summarizeCycle } from '../../src/asset/positions-cycle.ts';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
 import { buildOpportunityRow, DEFAULT_FUNDING_ARB_QUERY } from '../../src/funding-arb/types.ts';
-import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { hash, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const now = Date.UTC(2026, 11, 17, 12);
 const at = new Date(now).toISOString(), since = now - 86_400_000;
@@ -84,7 +84,9 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
         priceBound: '100', quote: { receivedAt: now, bid: '100', ask: '100.01' } })),
     });
   });
-  await page.goto(site.origin + '/#/funding-arb');
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  await page.getByLabel('每腿数量').fill('0.123');
+  await hash(page, '#/funding-arb');
   const portfolioTab = page.getByRole('button', { name: '持仓与分配', exact: true });
   await portfolioTab.waitFor();
   assert.equal(reads, 0);
@@ -139,5 +141,23 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   const review = page.locator('section[aria-label="原生交易预览"]');
   await review.getByText(/实时净年化费差 ≥ 100%/).waitFor();
   assert.match(await review.innerText(), /实时净年化费差 ≤ 0% 且价差 ≤/);
+  const tabs = page.locator('.open-pages');
+  await tabs.locator('a[href="#/funding-arb"]').click();
+  await review.waitFor({ state: 'detached' });
+  await tabs.getByRole('link', { name: '原生跨所套利' }).click();
+  await preview.waitFor();
+  assert.equal(await page.getByLabel('开仓年化费差').inputValue(), '100.00');
+  assert.equal(await review.count(), 0, '返回保留输入，不能沿用之前的预览');
   assert.deepEqual(writes, ['/api/native-spread/preview']);
+
+  await tabs.locator('a[href="#/funding-arb"]').click();
+  await portfolioTab.click();
+  await panel.getByText(/原生账户 · 模拟盘/).waitFor();
+  await hidden(page, true);
+  const denied = await nextRequest(page, '**/api/native-spread/state');
+  await hidden(page, false);
+  await json(await denied.taken, { message: '原生状态权限已撤销' }, 403);
+  await panel.getByText(/原生账户 · 待核实/).waitFor();
+  await tabs.getByRole('link', { name: '原生跨所套利' }).click();
+  assert.equal(await page.getByLabel('每腿数量').inputValue(), '', '持仓与分配页失权也要丢弃原生草稿');
 });

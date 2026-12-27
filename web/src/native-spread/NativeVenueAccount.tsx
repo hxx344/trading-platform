@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { useDiscardNativeDraft } from './native-tab-draft.ts';
 import { utc } from '../monitor/MonitorFundingHistory.tsx';
 import {
   VENUE_ACCOUNT_SPECS, VENUE_ACCOUNT_STATUS_LABELS, classifyNativeAccountWriteFailure,
@@ -66,6 +67,7 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
   const latest = useRef({ onSaved, onExpired, parseView, buildBody, selectDefaults, savedMessage, name, fields });
   latest.current = { onSaved, onExpired, parseView, buildBody, selectDefaults, savedMessage, name, fields };
   const dialog = useDialogGuard();
+  const discardDraft = useDiscardNativeDraft();
 
   const resolveSelectDefault = useCallback((field: NativeAccountField, data: V | null): string => {
     const fromView = data ? latest.current.selectDefaults?.(data)?.[field.key] : undefined;
@@ -150,12 +152,14 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
       inputs.current.get(input.field)?.focus();
       return;
     }
+    discardDraft();
     void run('saving', input.body);
   };
   const remove = async () => {
     if (pending.current || document.hidden || !view?.configured || needsReload) return;
     if (!await dialog.confirm(removeConfirm, { title: `移除 ${name} 账户`, confirmLabel: '确认移除', tone: 'danger' })) return;
     if (!dialog.isAlive() || pending.current || document.hidden) return;
+    discardDraft();
     void run('removing', {});
   };
 

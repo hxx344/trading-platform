@@ -61,6 +61,7 @@ export class FakeBinance extends FakeVenueBase<Call> {
     if (scripted) return scripted;
     if (call.path === '/fapi/v1/time') return json({ serverTime: this.clock + this.serverSkew });
     if (call.path === '/fapi/v1/exchangeInfo') return json({ timezone: 'UTC', symbols: this.info });
+    if (call.path === '/fapi/v1/premiumIndex') return json({ symbol: call.params.get('symbol'), markPrice: '70.11', time: this.clock });
     if (call.path === '/fapi/v1/depth') return json({ lastUpdateId: 1027024, E: this.clock - 250, T: this.clock - 250, bids: [['70.10', '31.0']], asks: [['70.12', '12.5']] });
     const refused = this.checkSignature(parsed);
     if (refused) return refused;
@@ -70,6 +71,7 @@ export class FakeBinance extends FakeVenueBase<Call> {
     if (call.path === '/papi/v1/account') return json(this.pmAccount);
     if (call.path === '/papi/v1/balance') return json(this.pmBalance);
     if (call.path.endsWith('/accountConfig')) return json({ canTrade: this.canTrade, dualSidePosition: this.mode === 'hedge', multiAssetsMargin: false });
+    if (call.path.endsWith('/symbolConfig')) return json([{ symbol: call.params.get('symbol'), leverage: 10, maxNotionalValue: '10000000', marginType: 'CROSSED' }]);
     if (call.path.endsWith('/openOrders')) return json(this.openOrders);
     if (call.path.endsWith('openAlgoOrders')) return json(this.algoOrders);
     if (call.path.endsWith('/positionRisk')) {

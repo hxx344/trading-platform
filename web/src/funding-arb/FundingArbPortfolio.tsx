@@ -19,6 +19,7 @@ import {
 import { fundingDraftFor, nativeFundingView, stageFundingDraft, type FundingDesk } from './funding-arb-portfolio.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
+import { useDiscardNativeDraftOnDenial } from '../native-spread/native-tab-draft.ts';
 import './funding-arb-portfolio.css';
 
 interface Props {
@@ -230,6 +231,7 @@ export function FundingArbPortfolio({ data, hasNativeSpread, stale = false, onEx
   const bybit = useLiveResource<HubPositions>('/api/asset/positions?exchange=bybit', options);
   const okx = useLiveResource<HubPositions>('/api/asset/positions?exchange=okx', options);
   const accounts = useLiveResource<FundingDesk>('/api/native-spread/state', { onExpired, enabled: hasNativeSpread, intervalMs: 10_000 });
+  useDiscardNativeDraftOnDenial(accounts.error);
   const a = current(binance), b = current(bybit), c = current(okx);
   const ledger = useMemo(() => ledgerHoldings([a, b, c], now), [a, b, c, now]);
   const native = hasNativeSpread ? nativeFundingView(current(accounts), now) : null;

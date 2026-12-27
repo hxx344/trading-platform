@@ -37,6 +37,8 @@ const onlyAnchorExpired = (at: number, deadlines: ObservationDeadlines) =>
 const freshSource = (next: Source, previous: Source | undefined) => previous !== undefined &&
   next.book.sourceTime > previous.book.sourceTime && next.latestReceivedAt > previous.latestReceivedAt;
 const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
+  ...(leg.venue === 'binance' && leg.binanceAutoLower && leg.binanceOpposite !== undefined
+    ? { binanceAutoLower: true, binanceOpposite: leg.binanceOpposite, positionMode: leg.positionMode } : {}),
   accountKey: leg.accountKey, credentialVersion: leg.credentialVersion, accountMode: leg.accountMode, contractSize: leg.instrument.contractSize,
   ...(leg.nativeLead?.tif === 'fok' ? { requireFok: true } : {}),
   quantityStep: leg.instrument.quantityStep, assetClass: leg.instrument.assetClass ?? 'crypto',
@@ -88,6 +90,11 @@ function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void
       || (spec.timed && binding.positionMode !== leg.positionMode)
       || ((spec.timed || spec.ladder || spec.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
+    }
+    if (action === 'open' && leg.venue === 'binance' && (binding.binanceAutoLower || leg.binanceAutoLower) &&
+        (binding.binanceAutoLower !== true || leg.binanceAutoLower !== true || binding.positionMode !== leg.positionMode ||
+         binding.binanceOpposite === undefined || leg.binanceOpposite === undefined || cmp(binding.binanceOpposite, leg.binanceOpposite) !== 0)) {
+      reject('native_binding', 'Binance 反向持仓、持仓模式或调档授权已变化，暂停开仓', 409);
     }
     const expected = spec.timed ? add(binding.offset!, rule.held) : rule.held;
     if (cmp(mul(leg.baseline, leg.instrument.contractSize), expected) !== 0) reject('native_position', '交易所同方向持仓与规则持有数量不符，请核对', 409);
@@ -665,7 +672,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
     const openCap = action === 'close' ? undefined : timed ? timedOpenCap(timed, ticket.quantity, add(rule.held, ticket.quantity)) : move?.openCap ?? spec.maxLegUsdt;
     if (throttle) previewAfter.set(rule.id, monotonicNow() + 1_000);
-    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock, threshold, rule.principals[0]?.requireFok);
+    const plan = await hooks.preview(ticket, session, bounds, openCap ? {
+      cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt,
+      ...(rule.principals.some(p => p.binanceAutoLower === true) ? { binanceAutoLower: true } : {}),
+    } : undefined, observePreviewClock, threshold, rule.principals[0]?.requireFok);
     if (!current()) return;
     validatePlan(rule, plan, action);
     if (timed) {

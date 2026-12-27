@@ -7,7 +7,7 @@
 // 4) 对外部多头、外部额外空头与非归属挂单保持零容忍；对 ADL 减仓漂移（remoteShort < sum(ownNetShort)）
 //    提供明确识别与告警，减险时从远端空仓扣除其他仓位的份额，并校验仍可能成交的挂单；
 // 5) 任一在途对冲期间绝不 fail-open 清空既有 L205 阻断原因，任一引擎建库降级即 fail-closed 阻断共享账户。
-import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts';
+import type { AccountBinding, AccountSnapshot, OpenOrder, Quote } from '../contracts.ts';
 import type { OrderReport, VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, min, mul, sub } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
@@ -40,6 +40,36 @@ export function currentStrcSnapshot(
   receivedAt: number, now: number, maxAgeMs = DEFAULT_APYX_EXEC_CONFIG.maxStrcStaleSec * 1000, notBefore = 0,
 ): boolean {
   return Number.isFinite(receivedAt) && receivedAt >= notBefore && receivedAt <= now && now - receivedAt <= maxAgeMs;
+}
+
+export interface StrcHedgeBook {
+  bid: string;
+  ask: string;
+  spreadBps: number;
+  /** 下游缓存按来源时间和接收时间中的较早者计龄。 */
+  receivedAt: number;
+  localReceivedAt: number;
+}
+
+export function currentStrcBook(book: StrcHedgeBook, now: number, maxAgeMs: number): boolean {
+  return currentStrcSnapshot(book.localReceivedAt, now, maxAgeMs) && currentStrcSnapshot(book.receivedAt, now, maxAgeMs);
+}
+
+export function checkedStrcBook(quote: Quote, now: number, maxAgeMs: number): StrcHedgeBook {
+  if (quote.complete === false) throw new Error('Binance STRCUSDT 盘口不完整（缺买一或卖一）');
+  const bid = Number(quote.bid), ask = Number(quote.ask);
+  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
+    throw new Error('Binance STRCUSDT 盘口价格无效');
+  }
+  const source = quote.sourceTime ?? quote.receivedAt;
+  if (source > now + 10_000) throw new Error('Binance STRCUSDT 盘口来源时间异常超前');
+  const spreadBps = ((ask - bid) / ((ask + bid) / 2)) * 10_000;
+  const book = { bid: quote.bid, ask: quote.ask, spreadBps: Math.round(spreadBps * 10) / 10,
+    receivedAt: Math.min(quote.receivedAt, source), localReceivedAt: quote.receivedAt };
+  if (!currentStrcBook(book, now, maxAgeMs)) {
+    throw new Error(`Binance STRCUSDT 盘口已过期（${Math.round((now - book.receivedAt) / 1000)}s）`);
+  }
+  return book;
 }
 
 export interface ApyxL205KnownOrder {

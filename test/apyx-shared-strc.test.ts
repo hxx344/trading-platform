@@ -219,6 +219,72 @@ for (const owner of ['cow', 'loop'] as const) {
     });
   }
 
+  for (const [age, delay, allowed] of [[20_001, 0, false], [19_000, 2_000, false], [19_000, 1_000, true]] as const) {
+    test(`${owner} STRC 来源已延迟 ${age}ms，本机接收后再等 ${delay}ms，按较早时刻计龄`, async () => {
+      await withTempDir('apyx-shared-source-time-', async dir => {
+        const exchange = sharedBinance();
+        const engines = openEngines(dir, exchange);
+        try {
+          if (owner === 'cow') recordCowFill(engines.cow, 'buy_apx', exchange.now());
+          else recordLoopOpen(engines.loop, exchange.now());
+          const quote = exchange.connector.quote, place = exchange.connector.place;
+          exchange.connector.quote = async (...args) => {
+            const value = await quote(...args);
+            return { ...value, sourceTime: value.receivedAt - age };
+          };
+          let attempts = 0;
+          exchange.connector.place = async (...args) => {
+            attempts++;
+            await exchange.sleep(delay);
+            return place(...args);
+          };
+          const result = owner === 'cow'
+            ? await engines.cow.hedger.hedgePosition(owner, DEFAULT_APYX_EXEC_CONFIG, signal)
+            : await loopHedger(engines).hedgePosition(owner, DEFAULT_FLASH_LOOP_CONFIG, signal);
+          assert.equal(attempts, age > 20_000 ? 0 : 1);
+          assert.equal(exchange.placed.length, allowed ? 1 : 0);
+          assert.equal(engines[owner].store.listHedgesByPosition(owner).length, allowed ? 1 : 0);
+          assert.equal(result.ok, allowed);
+          if (!allowed && age > 20_000) {
+            const hedger = owner === 'cow' ? engines.cow.hedger : loopHedger(engines);
+            await assert.rejects(hedger.readBook(signal, 20_000), /过期/);
+          } else if (!allowed) {
+            assert.match(result.attentionReason ?? '', /过期/);
+          }
+        } finally { engines.close(); }
+      });
+    });
+  }
+
+  test(`${owner} 校时后账户已过期、盘口仍新，单独阻断旧账户发单`, async () => {
+    await withTempDir('apyx-shared-account-expiry-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        if (owner === 'cow') recordCowFill(engines.cow, 'buy_apx', exchange.now());
+        else recordLoopOpen(engines.loop, exchange.now());
+        const account = exchange.connector.account, place = exchange.connector.place;
+        exchange.connector.account = async (...args) => {
+          const snap = await account(...args);
+          return { ...snap, receivedAt: exchange.now() - 19_000 };
+        };
+        let attempts = 0;
+        exchange.connector.place = async (...args) => {
+          attempts++;
+          await exchange.sleep(2_000);
+          return place(...args);
+        };
+        const result = owner === 'cow'
+          ? await engines.cow.hedger.hedgePosition(owner, DEFAULT_APYX_EXEC_CONFIG, signal)
+          : await loopHedger(engines).hedgePosition(owner, DEFAULT_FLASH_LOOP_CONFIG, signal);
+        assert.equal(attempts, 1);
+        assert.equal(exchange.placed.length, 0);
+        assert.match(result.attentionReason ?? '', /账户快照已过期/);
+        assert.equal(engines[owner].store.listHedgesByPosition(owner).length, 0);
+      } finally { engines.close(); }
+    });
+  });
+
   test(`${owner} 等待校时超过 STRC 有效期时，禁止使用旧盘口发单`, async () => {
     await withTempDir('apyx-shared-expiry-', async dir => {
       const exchange = sharedBinance();

@@ -8,6 +8,7 @@ import { sanitizeEthError } from '../eth/endpoints.ts';
 import { closeSharedKeepAlivePool } from '../eth/http-pool.ts';
 import { openMev, type MevManager, type MevOptions } from '../service/mev.ts';
 import { createWorkerAuthVerifier } from './auth.ts';
+import { createLossGateLease, parseLossGatePush } from '../shared/loss-gate-lease.ts';
 import type { MevWorkerConfig, MevWorkerSecrets } from './config.ts';
 import {
   MEV_WORKER_HEADERS,
@@ -25,6 +26,7 @@ export interface MevWorkerServerOptions {
   secrets: MevWorkerSecrets;
   mevOptions?: MevOptions;
   now?: () => number;
+  monoNow?: () => number;
   log?: (line: string) => void;
 }
 
@@ -54,6 +56,7 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
   const instanceId = randomUUID();
   mkdirSync(config.dataDir, { recursive: true });
+  const lossGate = createLossGateLease({ dir: config.dataDir, monoNow: options.monoNow, log });
 
   const verifier = createWorkerAuthVerifier({ token: secrets.controlToken, now });
   const alertQueue: MevWorkerAlert[] = [];
@@ -96,6 +99,7 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
     config.dataDir,
     {
       ...options.mevOptions,
+      openGate: lossGate.openBlock,
       now,
       ...(config.pollMs !== undefined ? { pollMs: config.pollMs } : {}),
       workerMode: 'remote',
@@ -135,6 +139,7 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
       rpcError: state?.rpcError ?? null,
       alerts: alertQueue.slice(),
       droppedAlerts,
+      lossGate: lossGate.view(),
     };
   }
 
@@ -211,6 +216,11 @@ export function createMevWorkerServer(options: MevWorkerServerOptions): MevWorke
           if (ids.has(alertQueue[i]!.id)) alertQueue.splice(i, 1);
         }
         replyJson(res, 200, { ok: true });
+        return;
+      }
+      if (method === 'POST' && pathname === '/worker/v1/loss-breaker') {
+        try { replyJson(res, 200, lossGate.receive(body)); }
+        catch { replyJson(res, 400, { code: 'invalid_loss_breaker', message: '熔断推送格式无效' }); }
         return;
       }
       if (method === 'GET' && pathname === '/worker/v1/state') {

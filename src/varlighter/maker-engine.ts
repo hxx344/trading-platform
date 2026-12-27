@@ -215,6 +215,7 @@ export interface MakerLiveExecutionDeps {
 
 export interface MakerEngineOptions {
   store: VarLighterStore;
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
   now: () => number;
   monoNow: () => number;
   log: (line: string) => void;
@@ -1994,6 +1995,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const hedgeTrader = options.live?.getHedgeTrader(entry.hedgeVenue);
     if (!slowTrader || !hedgeTrader) return;
     if (livePairBlocker(entry) !== null) return;
+    if (cand.role === 'open' && options.openGate?.()) return;
     // 同对同侧已存在在途挂单时不重复发单
     if (liveOrdersForPair(entry.pairKey).some(o => o.record.side === cand.side)) return;
 
@@ -2109,6 +2111,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
         reduceOnly,
         clientId,
         verifyIdentity: true,
+        ...(cand.role === 'open' ? { beforeSend: () => {
+          const block = options.openGate?.();
+          if (block) throw new Error(block.message);
+        } } : {}),
       };
 
       const outcome = await trackLiveTask(
@@ -3267,6 +3273,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const bookRange = ctx.entropyDepth ? { bidE: ctx.entropyDepth.bid, askE: ctx.entropyDepth.ask } : null;
     const posHoldRatio = pos && pairCfg.maxHoldSec > 0 ? Math.max(0, (nowMs - pos.openedAt) / (pairCfg.maxHoldSec * 1_000)) : 0;
 
+    const lossBlock = options.openGate?.() ?? null;
     // 管理已在簿挂单（毒流撤单、整点 :58:30–:01:30 UTC 防毒护盾闪撤/拉宽、对冲腿边际失效撤单、常规改价撤单）
     for (const ord of pairOrders) {
       if (ord.record.status !== 'resting') continue;
@@ -3327,8 +3334,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
         continue;
       }
 
-      if (!cfg.on || sim.dbStatus().paused || (ord.record.role === 'open' && (!rawPairCfg.enabled || Boolean(rt.halt)))) {
-        void cancelLiveOrder(ord, !cfg.on ? '策略总开关已关闭' : '配对已停用或风控熔断');
+      if (!cfg.on || sim.dbStatus().paused || (ord.record.role === 'open' && (!rawPairCfg.enabled || Boolean(rt.halt) || lossBlock !== null))) {
+        void cancelLiveOrder(ord, !cfg.on ? '策略总开关已关闭' : ord.record.role === 'open' && lossBlock ? lossBlock.message : '配对已停用或风控熔断');
         continue;
       }
 
@@ -3384,6 +3391,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (
         rawPairCfg.enabled
         && !rt.halt
+        && !lossBlock
         && !growthBlocked
         && !feeUnknown
         && newPairCount <= cfg.limits.maxOpen

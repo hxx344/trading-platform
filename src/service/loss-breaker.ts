@@ -7,6 +7,7 @@ import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import type { DailyLossReport, DailyLossSource } from './analytics/daily-loss.ts';
 import { RISK_CONTROL_DB_FILE } from './kill-switch.ts';
+import type { LossGatePush } from '../shared/loss-gate-lease.ts';
 
 const DAY_MS = 86_400_000;
 const BEIJING_OFFSET_MS = 8 * 3_600_000;
@@ -51,8 +52,11 @@ export interface LossBreakerSourceView extends DailyLossSource {
   asOf: number | null;
 }
 
+export type LossGateLinkStatus = 'controlled' | 'expired' | 'uncontrolled' | 'disconnected' | 'disabled';
+
 export interface LossBreakerView {
   status: LossBreakerStatus;
+  receivers?: { dex: LossGateLinkStatus; mev: LossGateLinkStatus };
   revision: number;
   limitUsd: number | null;
   /** 正数为亏损，负数为盈利；没有任何已知来源时为 null。 */
@@ -77,6 +81,9 @@ export type OpenGate = () => { code: LossBreakerCode; message: string } | null;
 export interface LossBreaker {
   openBlock: OpenGate;
   assertOpenAllowed(): void;
+  gateSnapshot(): LossGatePush;
+  onGateChange(listener: (push: LossGatePush) => void): void;
+  bindReceivers(read: () => { dex: LossGateLinkStatus; mev: LossGateLinkStatus }): void;
   view(): LossBreakerView;
   configure(body: unknown): LossBreakerView;
   release(body: unknown): LossBreakerView;
@@ -143,7 +150,31 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
   let running: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
+  const gateInstanceId = randomUUID();
+  let gateSeq = 0;
+  let gateSignature = '';
+  const gateListeners = new Set<(push: LossGatePush) => void>();
+  let readReceivers: (() => { dex: LossGateLinkStatus; mev: LossGateLinkStatus }) | null = null;
   const stop = new AbortController();
+
+  function gateSnapshot(): LossGatePush {
+    const enabled = state?.enabled ?? true;
+    const status = !state ? 'unknown' : state.trip ? 'tripped' : 'clear';
+    const content = { enabled, status, tripId: state?.trip?.id ?? null } as const;
+    const nextSignature = JSON.stringify(content);
+    if (nextSignature !== gateSignature) {
+      gateSeq++;
+      gateSignature = nextSignature;
+    }
+    return { instanceId: gateInstanceId, seq: gateSeq, ...content };
+  }
+
+  function emitGate(): void {
+    const push = gateSnapshot();
+    for (const listener of gateListeners) {
+      try { listener(push); } catch (error) { log(`亏损熔断：状态推送失败：${errorText(error)}`); }
+    }
+  }
 
   function open(): void {
     if (closed || state) return;
@@ -167,6 +198,7 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
       managed = null;
       log(`亏损熔断：状态库不可用，已暂停新开仓：${storeError}`);
     }
+    emitGate();
   }
 
   function persist(next: StoredState, event?: Omit<LossBreakerEvent, 'id' | 'at'> & { requestId?: string; payloadHash?: string }): void {
@@ -243,6 +275,7 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
           state.revision++;
           pendingPersist = true;
           log(`亏损熔断：已触发，已知亏损 ${lossUsd}，触发线 ${thresholdUsd}`);
+          emitGate();
         }
       }
     }
@@ -288,6 +321,7 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
     state = next;
     pendingPersist = false;
     storeError = null;
+    emitGate();
   }
 
   function openBlock(): ReturnType<OpenGate> {
@@ -335,6 +369,7 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
       baselineUsd: state?.baseline?.day === day ? state.baseline.lossUsd : null,
       error,
       events,
+      ...(readReceivers ? { receivers: readReceivers() } : {}),
     };
   }
 
@@ -347,6 +382,9 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
   open();
   return {
     openBlock,
+    gateSnapshot,
+    onGateChange(listener) { gateListeners.add(listener); },
+    bindReceivers(read) { readReceivers = read; },
     assertOpenAllowed() {
       const block = openBlock();
       if (block) throw new ContractError(409, block.code, block.message);

@@ -130,6 +130,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       dir,
       notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'dex-live'); },
       log,
+      lossBreaker,
     })
     : null;
   refs.dex = dex;
@@ -289,8 +290,14 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       ...(refs.apyx?.walletAddresses() ?? []),
       ...(refs.exdivArb?.hlSignerAddresses() ?? []),
     ],
-  }, dir, mevOptions ?? {}, { log, notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
+  }, dir, {
+    ...(mevOptions ?? {}),
+    openGate: lossBreaker.openBlock,
+    gateSnapshot: lossBreaker.gateSnapshot,
+    onGateChange: listener => lossBreaker.onGateChange(listener),
+  }, { log, notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   lifecycle.register('mev.shutdown', () => mev.shutdown());
+  lossBreaker.bindReceivers(() => ({ dex: dex?.gateStatus() ?? 'disabled', mev: mev.gateStatus?.() ?? 'disabled' }));
 
   const fundingbook = openFundingBook(
     dir,

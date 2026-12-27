@@ -10,6 +10,7 @@ import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, 
 import type { ProcessLogEntry } from '../core/log-ring.ts';
 import { redactClientAddresses, redactDiagnostic } from '../redact-diagnostic.ts';
 import { isTradeSubject } from './trade-commands.ts';
+import { parseLossGatePush, type LossGatePush, type LossGateView } from '../shared/loss-gate-lease.ts';
 
 export const DEX_SHUTDOWN_DRAIN_MS = 2_500;
 
@@ -31,6 +32,8 @@ export interface DexHandlers {
   crash(): DexCrashView | null;
   /** 实盘告警，由执行服务代发飞书。 */
   alerts?(): { key: string; text: string }[];
+  lossGate?(push: LossGatePush): { accepted: boolean; persisted: boolean; view: LossGateView };
+  lossGateView?(): LossGateView;
   /** 只读场所账户标识（不含私钥与 API 密钥编号），供资产账本同步去重。 */
   accounts?(): DexAccountsState;
   /** 只读近期日志环形缓冲，供执行面跨进程日志聚合。 */
@@ -98,7 +101,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     if (closed) { res.destroy(); return; }
     res.setHeader(DEX_INSTANCE_HEADER, instance);
     if (req.method === 'GET' && req.url === DEX_PATH + 'status') {
-      const status: DexStatus = { build, instance, protocol: DEX_PROTOCOL, process: processStatus(), runtime: runtime.read(), crash: handlers.crash(), token: handlers.tokenDigest(), alerts: handlers.alerts?.() ?? [] };
+      const status: DexStatus = { build, instance, protocol: DEX_PROTOCOL, process: processStatus(), runtime: runtime.read(), crash: handlers.crash(), token: handlers.tokenDigest(), alerts: handlers.alerts?.() ?? [], ...(handlers.lossGateView ? { lossGate: handlers.lossGateView() } : {}) };
       return json(res, 200, status);
     }
     if (req.method === 'GET' && req.url === DEX_PATH + 'accounts') {
@@ -113,7 +116,7 @@ export function createDexServer(handlers: DexHandlers, build: string) {
       return json(res, 200, { source: 'dex', instance, items: handlers.logs ? handlers.logs({ since, limit }) : [] });
     }
     const op = req.method === 'POST' && req.url?.startsWith(DEX_PATH) ? req.url.slice(DEX_PATH.length) : '';
-    if (op !== 'page' && op !== 'var-token' && (op !== DEX_TRADE_IPC || !handlers.trade)) return json(res, 404, { message: '未知 DEX 操作' });
+    if (op !== 'page' && op !== 'var-token' && op !== 'loss-breaker' && (op !== DEX_TRADE_IPC || !handlers.trade)) return json(res, 404, { message: '未知 DEX 操作' });
     if (req.headers['content-type'] !== 'application/json') return json(res, 415, { message: 'DEX 请求需要 JSON' });
     if (Number(req.headers['content-length']) > DEX_INPUT_LIMIT) return json(res, 413, { message: 'DEX 请求过大' });
     const input = await readInput(req);
@@ -122,6 +125,12 @@ export function createDexServer(handlers: DexHandlers, build: string) {
       const push = parseTokenPush(input);
       const accepted = handlers.token(push);
       return json(res, 200, { accepted, token: handlers.tokenDigest() });
+    }
+    if (op === 'loss-breaker') {
+      if (!handlers.lossGate) return json(res, 404, { message: '未知 DEX 操作' });
+      let push: LossGatePush;
+      try { push = parseLossGatePush(input); } catch (error) { throw new DexError(error instanceof Error ? error.message : '熔断推送格式无效', 400); }
+      return json(res, 200, handlers.lossGate(push));
     }
     const page = parsePageRequest(input);
     if (op === DEX_TRADE_IPC && handlers.trade) {

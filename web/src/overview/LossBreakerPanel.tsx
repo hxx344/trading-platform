@@ -14,6 +14,7 @@ import {
   LOSS_BREAKER_CONFIG_PATH,
   LOSS_BREAKER_EVENT_LABELS,
   LOSS_BREAKER_RELEASE_PATH,
+  LOSS_BREAKER_RECEIVER_LABELS,
   LOSS_BREAKER_SCOPE_NOTE,
   LOSS_BREAKER_STATUS_LABELS,
   LOSS_BREAKER_STATUS_TONE,
@@ -201,6 +202,14 @@ export function LossBreakerPanel({ res, unavailable, onExpired }: Props) {
           <dd>{view.evaluatedAt === null ? '尚未完成' : stamp(view.evaluatedAt)}{view.stale ? <span className="warn-text">（已过期）</span> : null}</dd>
           <dt>覆盖</dt>
           <dd data-loss-breaker-coverage="">{view.covered}/{view.total} 个来源完整</dd>
+          {view.receivers ? (
+            <>
+              <dt>DEX 开仓闸门</dt>
+              <dd data-loss-breaker-dex-gate="">{LOSS_BREAKER_RECEIVER_LABELS[view.receivers.dex]}</dd>
+              <dt>MEV 开仓闸门</dt>
+              <dd data-loss-breaker-mev-gate="">{LOSS_BREAKER_RECEIVER_LABELS[view.receivers.mev]}</dd>
+            </>
+          ) : null}
         </dl>
         {view.error && view.status !== 'unknown' ? <p className="panel-note err lb-note">统计或存储异常：{view.error}</p> : null}
         <p className="muted lb-scope-note">{LOSS_BREAKER_SCOPE_NOTE}</p>

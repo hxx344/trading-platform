@@ -3,7 +3,7 @@ import { request, type IncomingMessage } from 'node:http';
 import { anySignal } from '../any-signal.mjs';
 import { normalizeTraceId, type LogLevel, type ProcessLogEntry } from '../core/log-ring.ts';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_RECONCILE_TIMEOUT_MS, DEX_TRADE_IPC, DexError,
-  type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
+  type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush, type LossGatePush, type LossGateView } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
 import { isOrderBenchRequestId, orderBenchStartRequestId, orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
 import { DEX_COMMANDS, dexCommandOperation, isDexCommandId, isDexTradeStatus } from './trade-commands.ts';
@@ -140,6 +140,7 @@ export interface DexClient {
   page(input: DexPageRequest, signal?: AbortSignal): Promise<DexPageAnswer>;
   /** 返回 DEX 当前生效的 token 摘要，执行面以它为准判断是否送达。 */
   pushToken(push: DexTokenPush): Promise<{ instance: string; token: string | null }>;
+  pushLossGate(push: LossGatePush): Promise<{ accepted: boolean; persisted: boolean; view: LossGateView }>;
   status(): Promise<DexStatus>;
   /** 读取当前生效的场所账户标识（只读，不含私钥）。 */
   accounts(signal?: AbortSignal): Promise<DexAccountsState>;
@@ -203,6 +204,13 @@ export function createDexClient(socketPath: string): DexClient {
       const instance = res.headers['x-dex-instance'];
       if (res.statusCode !== 200 || (typeof value?.token !== 'string' && value?.token !== null) || typeof instance !== 'string') throw new DexError('DEX 价差服务没有确认 token');
       return { instance, token: value.token };
+    },
+    async pushLossGate(push) {
+      const { res, body } = await exchange(socketPath, DEX_PATH + 'loss-breaker', Buffer.from(JSON.stringify(push)), anySignal([stopped.signal], DEX_READ_TIMEOUT_MS), { sent: false });
+      if (res.statusCode === 404) throw new DexError('DEX 价差服务版本较旧，未接入亏损熔断', 404);
+      const value = parse(body) as { accepted?: unknown; persisted?: unknown; view?: LossGateView };
+      if (res.statusCode !== 200 || typeof value?.accepted !== 'boolean' || typeof value.persisted !== 'boolean' || !value.view) throw new DexError('DEX 价差服务没有确认熔断状态');
+      return { accepted: value.accepted, persisted: value.persisted, view: value.view };
     },
     status: () => dexStatus(socketPath, 2500, stopped.signal),
     async accounts(signal) {

@@ -1840,6 +1840,13 @@ export function createLiveTrader(deps: LiveDeps) {
       if (fast.deadlineMono !== null && deps.monoNow && deps.monoNow() > fast.deadlineMono) {
         throw new Error('开仓信号已超过有效期');
       }
+      // 同一批首腿已经通过发送前复核后，另一腿必须继续发出，不能因随后到的熔断留下裸腿。
+      if (openGuards.length > 0 && !anyPassedBeforeSend) {
+        for (const leg of [position.a, position.b]) {
+          const blocked = deps.externalBlock?.(leg.venue, leg.symbol, { reduceOnly: false });
+          if (blocked) throw new Error(blocked.reason);
+        }
+      }
       for (const entry of openGuards) entry.requireHedgeAgent?.();
     };
     let anyPassedBeforeSend = false;
@@ -2133,6 +2140,10 @@ export function createLiveTrader(deps: LiveDeps) {
         ?? (l2Band ? l2QuoteLagProblem(a, b) : null);
     }
     if (!settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) return '开仓意图已过期，没有下单';
+    for (const leg of [position.a, position.b]) {
+      const blocked = deps.externalBlock?.(leg.venue, leg.symbol, { reduceOnly: false });
+      if (blocked) return blocked.reason;
+    }
     const checkUsd = meta?.mode === 'cross_zero_flip'
       ? Math.max(
           Math.max(10, a.market.minQuote, b.market.minQuote),

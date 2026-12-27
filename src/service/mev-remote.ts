@@ -19,6 +19,8 @@ import type { MevSetupView, MevStateView } from '../mev/views.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { MevRemoteConfig, MevRemoteSecrets } from './mev-config.ts';
 import type { MevManager, MevViews } from './mev.ts';
+import type { LossGateLinkStatus } from './loss-breaker.ts';
+import type { LossGatePush, LossGateView } from '../shared/loss-gate-lease.ts';
 
 const STATUS_POLL_MS = 5_000;
 const STALE_AFTER_MS = 15_000;
@@ -49,6 +51,8 @@ export interface RemoteMevOptions {
   fetchImpl?: EthFetchImpl;
   now?: () => number;
   pollMs?: number;
+  gateSnapshot?: () => LossGatePush;
+  onGateChange?: (listener: (push: LossGatePush) => void) => void;
   log: (line: string) => void;
   notify: (key: string, text: string) => unknown;
 }
@@ -89,6 +93,9 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
   let offlineAlerted = false;
   let incompatible = false;
   let lastError: string | null = null;
+  let gateStatus: LossGateLinkStatus = options.gateSnapshot ? 'disconnected' : 'disabled';
+  let gateFailing = false;
+  const applyGateView = (view: LossGateView) => { gateStatus = !view.received ? 'uncontrolled' : view.expired ? 'expired' : 'controlled'; };
 
   async function requestWorker<T>(params: {
     method: 'GET' | 'POST';
@@ -193,6 +200,23 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     return parsed as T;
   }
 
+  async function pushGate(signal?: AbortSignal): Promise<void> {
+    if (!options.gateSnapshot || shut) return;
+    try {
+      const answer = await requestWorker<{ accepted: boolean; persisted: boolean; view: LossGateView }>({
+        method: 'POST', path: '/worker/v1/loss-breaker', body: options.gateSnapshot(), timeoutMs: READ_TIMEOUT_MS, extraSignal: signal,
+      });
+      applyGateView(answer.view);
+      if (gateFailing) options.log('mev-remote: 当日亏损熔断状态已推送到 Worker');
+      gateFailing = false;
+    } catch (error) {
+      gateStatus = error instanceof MevError && error.status === 404 ? 'uncontrolled' : 'disconnected';
+      if (!gateFailing) options.log(`mev-remote: 熔断推送失败，下轮重试：${sanitizeEthError(error)}`);
+      gateFailing = true;
+    }
+  }
+  options.onGateChange?.(() => { void pushGate(abort.signal); });
+
   async function receiveAlerts(status: MevWorkerStatusPayload, signal: AbortSignal): Promise<string[]> {
     const ids: string[] = [];
     for (const alert of status.alerts) {
@@ -230,12 +254,15 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     const at = now();
     let heartbeatOk = false;
     let receipt: { instanceId: string; ids: string[] } | null = null;
+    await pushGate(localAbort.signal);
+    if (epoch !== pollEpoch || shut) return;
     try {
       const status = await requestWorker<MevWorkerStatusPayload>({
         method: 'GET', path: '/worker/v1/status', timeoutMs: READ_TIMEOUT_MS, extraSignal: localAbort.signal,
       });
       if (epoch !== pollEpoch || shut) return;
       if (typeof status?.instanceId !== 'string' || !status.instanceId || !Array.isArray(status.alerts)) throw new Error('远端心跳数据无效');
+      if (status.lossGate && gateStatus !== 'uncontrolled') applyGateView(status.lossGate);
       heartbeatOk = true;
       lastHeartbeatAt = now();
       if (lastInstanceId !== status.instanceId) {
@@ -462,6 +489,7 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     views,
     engine: () => null,
     operatorAddress: () => lastOperator,
+    gateStatus: () => gateStatus,
     shutdown() {
       shut = true;
       invalidatePolls();

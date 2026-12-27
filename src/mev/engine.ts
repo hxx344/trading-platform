@@ -48,6 +48,7 @@ export class MevError extends Error {
 
 export interface MevEngineOptions {
   store: MevStore;
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
   rpc: RpcClient;
   sendRpc: RpcClient;
   chainId: bigint;
@@ -109,7 +110,7 @@ function generateEphemeralIdentityKey(operator: string): string {
 export type MevEngine = ReturnType<typeof createMevEngine>;
 
 export function createMevEngine({
-  store, rpc, sendRpc, chainId, executor: executorAddress, owner: ownerAddress, privateKey,
+  store, rpc, sendRpc, chainId, executor: executorAddress, owner: ownerAddress, privateKey, openGate,
   identityPrivateKey: providedIdentityKey, ipcPath, wsUrl, mevShareSseUrl, mevShareRelayUrl,
   fetchImpl, WebSocketImpl, workerMode = 'local', workerId = null, instanceId = randomUUID(),
   sign = signTransaction, now = Date.now, log = () => undefined, notify = () => undefined, pollMs = 1_500,
@@ -449,6 +450,8 @@ export function createMevEngine({
     + `（${cycle.hops.map(hop => factoryLabel(hop.pool.factory)).join('、')}）`;
 
   function checkCanSendNonce(requiredExtraWei: bigint, nonce: number): string | null {
+    const lossBlock = openGate?.();
+    if (lossBlock) return lossBlock.message;
     const current = account;
     if (!current) return '账户状态未就绪';
     const open = store.openTxs();
@@ -702,6 +705,8 @@ export function createMevEngine({
     };
     if (!plan.ok) return record('thin', plan.reason);
     if (!live || stopping || session !== liveSession) return record('observed', null);
+    const lossBlock = openGate?.();
+    if (lossBlock) return record('blocked', lossBlock.message);
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
     if (at - block.requestedAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
 
@@ -740,6 +745,8 @@ export function createMevEngine({
     let signed: { raw: string; hash: string };
     try {
       if (!live || stopping || session !== liveSession || settings !== selectedSettings) return record('observed', null);
+      const lossBlock = openGate?.();
+      if (lossBlock) return record('blocked', lossBlock.message);
       if (!freshHead(tradingHead(), now(), block)) return record('blocked', '模拟完成时区块已过期或变化');
       const data = executeData(cycle, {
         flashSource,

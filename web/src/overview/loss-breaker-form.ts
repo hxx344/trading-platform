@@ -13,6 +13,7 @@ export const LOSS_BREAKER_MAX_LIMIT_USD = 10_000_000;
 export type LossBreakerStatus = 'disabled' | 'monitoring' | 'partial' | 'tripped' | 'unknown';
 export type LossBreakerCoverage = 'complete' | 'partial' | 'missing' | 'uncovered';
 export type LossBreakerEventKind = 'enabled' | 'disabled' | 'limit' | 'tripped' | 'released';
+export type LossGateLinkStatus = 'controlled' | 'expired' | 'uncontrolled' | 'disconnected' | 'disabled';
 
 export interface LossBreakerSource {
   module: string;
@@ -49,6 +50,7 @@ export interface LossBreakerView {
   baselineUsd: number | null;
   error: string | null;
   events: LossBreakerEvent[];
+  receivers?: { dex: LossGateLinkStatus; mev: LossGateLinkStatus };
 }
 
 const STATUSES: readonly LossBreakerStatus[] = ['disabled', 'monitoring', 'partial', 'tripped', 'unknown'];
@@ -59,6 +61,8 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const numOrNull = (v: unknown): number | null => (finite(v) ? v : null);
 const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+const RECEIVER_STATUSES: readonly LossGateLinkStatus[] = ['controlled', 'expired', 'uncontrolled', 'disconnected', 'disabled'];
+const parseReceiverStatus = (value: unknown): LossGateLinkStatus => RECEIVER_STATUSES.includes(value as LossGateLinkStatus) ? value as LossGateLinkStatus : 'disconnected';
 
 /** 接口边界校验。状态字段无法识别时按「状态未知」处理，绝不降级成未启用或正常。 */
 export function parseLossBreakerView(raw: unknown): LossBreakerView {
@@ -96,6 +100,10 @@ export function parseLossBreakerView(raw: unknown): LossBreakerView {
     baselineUsd: numOrNull(raw.baselineUsd),
     error: strOrNull(raw.error),
     events,
+    ...(isObj(raw.receivers) ? { receivers: {
+      dex: parseReceiverStatus(raw.receivers.dex),
+      mev: parseReceiverStatus(raw.receivers.mev),
+    } } : {}),
   };
 }
 
@@ -214,4 +222,8 @@ export function releaseConfirmText(view: Pick<LossBreakerView, 'lossUsd' | 'limi
   ].join('\n');
 }
 
-export const LOSS_BREAKER_SCOPE_NOTE = '不含浮亏；DEX 与 MEV 的开仓尚未受控；未覆盖策略自身亏损不会触发熔断。';
+export const LOSS_BREAKER_RECEIVER_LABELS: Readonly<Record<LossGateLinkStatus, string>> = {
+  controlled: '受控', expired: '过期', uncontrolled: '未受控', disconnected: '断开', disabled: '未启用',
+};
+
+export const LOSS_BREAKER_SCOPE_NOTE = '不含浮亏；DEX 与 MEV 按各自推送租约受控；未覆盖策略自身亏损不会触发熔断。';

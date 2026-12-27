@@ -44,4 +44,5 @@ export interface MevWorkerStatusPayload {
   rpcError: string | null;
   alerts: MevWorkerAlert[];
   droppedAlerts?: number;
+  lossGate?: import('../shared/loss-gate-lease.ts').LossGateView;
 }

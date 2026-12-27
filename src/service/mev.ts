@@ -25,6 +25,9 @@ import { openRemoteMev } from './mev-remote.ts';
 /** 离线测试与远端 Worker 可注入传输、时钟、节点实时流和身份参数。 */
 export interface MevOptions {
   fetchImpl?: FetchLike;
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
+  gateSnapshot?: () => import('../shared/loss-gate-lease.ts').LossGatePush;
+  onGateChange?: (listener: (push: import('../shared/loss-gate-lease.ts').LossGatePush) => void) => void;
   now?: () => number;
   pollMs?: number;
   sign?: MevEngineOptions['sign'];
@@ -70,7 +73,7 @@ export interface MevViews {
   rpc(body: unknown): unknown;
   failure(error: unknown): { status: number; body: { code: string; message: string }; internal: boolean };
 }
-export interface MevManager { views: MevViews; loop(context: LoopContext): Promise<void>; shutdown(): void; engine(): MevEngine | null; operatorAddress(): string | null }
+export interface MevManager { views: MevViews; loop(context: LoopContext): Promise<void>; shutdown(): void; engine(): MevEngine | null; operatorAddress(): string | null; gateStatus?(): import('./loss-breaker.ts').LossGateLinkStatus }
 
 /** 未就绪时多久读一次热钱包的余额与部署结果。 */
 export const SETUP_POLL_MS = 3_000;
@@ -168,6 +171,8 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
       fetchImpl: options.fetchImpl,
       now: options.now,
       pollMs: options.pollMs,
+      gateSnapshot: options.gateSnapshot,
+      onGateChange: options.onGateChange,
       log: hooks.log,
       notify: hooks.notify,
     });
@@ -457,6 +462,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
         const identityPrivateKey = ensureBuilderIdentityKey(dir, opAddr);
         const created = createMevEngine({
           store, rpc, sendRpc, chainId: ETH_CHAIN_ID, ...current, identityPrivateKey,
+          openGate: options.openGate,
           ipcPath: options.ipcPath ?? managed?.config.ipcPath ?? wallet?.ipcPath,
           wsUrl: options.wsUrl ?? managed?.config.wsUrl ?? wallet?.wsUrl,
           mevShareSseUrl: options.mevShareSseUrl,
@@ -747,6 +753,7 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
   return {
     views,
     engine: () => engine,
+    gateStatus: () => options.openGate && identity() ? 'controlled' : 'disabled',
     operatorAddress: () => {
       if (managed) return addressOf(managed.secrets.privateKey);
       return wallet ? addressOf(wallet.privateKey) : null;

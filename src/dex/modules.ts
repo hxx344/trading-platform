@@ -2,17 +2,18 @@ import { bindOwnedModuleCapabilities, isModuleCallback, type ModuleHost, type Ow
 import { openVarLighter, routeDexTrade, routePage, varLighterLoop, varLighterViews, type VarLighterHolder, type VarLighterOptions } from './host.ts';
 import { DEX_TOKEN_LEASE_MS, tokenDigest, type DexTokenPush } from './protocol.ts';
 import type { DexHandlers } from './server.ts';
+import { createLossGateLease } from '../shared/loss-gate-lease.ts';
 
 const WAITING = '等待执行服务推送 Var token';
 const EXPIRED = '超过 1 分钟没收到执行服务推送的 Var token，已暂停询价';
 
 const checks = { page: isModuleCallback, trade: isModuleCallback, token: isModuleCallback,
-  tokenDigest: isModuleCallback, alerts: isModuleCallback, accounts: isModuleCallback, run: isModuleCallback };
+  tokenDigest: isModuleCallback, alerts: isModuleCallback, accounts: isModuleCallback, lossGate: isModuleCallback, lossGateView: isModuleCallback, run: isModuleCallback };
 
 export const DEX_VARLIGHTER_MODULE = {
   key: 'dex.varLighter', owner: 'dex',
   capabilities: {
-    page: 'required', trade: 'required', token: 'required', tokenDigest: 'required', alerts: 'required', accounts: 'required', run: 'required',
+    page: 'required', trade: 'required', token: 'required', tokenDigest: 'required', alerts: 'required', accounts: 'required', lossGate: 'required', lossGateView: 'required', run: 'required',
   },
 } as const satisfies OwnedCapabilityDeclaration<keyof typeof checks> & { key: string };
 
@@ -36,6 +37,7 @@ export function createVarLighterModule(host: ModuleHost, stateDir: string, optio
   };
   const holder: VarLighterHolder = { engine: null, error: null };
   const views = varLighterViews(holder);
+  const gate = createLossGateLease({ dir: stateDir, monoNow: leaseNow, log });
   const bindings = {
     page: request => routePage(views, request, log),
     trade: request => routeDexTrade(views, request, log),
@@ -47,12 +49,14 @@ export function createVarLighterModule(host: ModuleHost, stateDir: string, optio
       return true;
     },
     tokenDigest: () => { const live = current(); return live ? tokenDigest(live) : null; },
+    lossGate: push => gate.receive(push),
+    lossGateView: () => gate.view(),
     alerts: () => holder.engine?.liveAlerts() ?? [],
     accounts: () => holder.engine ? holder.engine.accounts() : { accounts: {}, problem: holder.error ? 'DEX 价差模块不可用' : null },
     run: (context: Parameters<typeof varLighterLoop>[1]) => varLighterLoop(holder, context),
   } satisfies Omit<DexHandlers, 'crash'> & { run: (context: Parameters<typeof varLighterLoop>[1]) => Promise<void> };
   const { run, ...handlers } = bindOwnedModuleCapabilities(host, DEX_VARLIGHTER_MODULE.key, checks, DEX_VARLIGHTER_MODULE, bindings);
   // Complete structural checks before acquiring the DEX module's database and engine.
-  Object.assign(holder, openVarLighter(stateDir, { ...options, tokenSource }, log));
+  Object.assign(holder, openVarLighter(stateDir, { ...options, tokenSource, openGate: gate.openBlock }, log));
   return { handlers, run };
 }

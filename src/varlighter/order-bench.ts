@@ -118,6 +118,7 @@ export interface OrderBenchQuote {
 
 export interface OrderBenchDeps {
   store: OrderBenchStore;
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
   keys: LiveKeysStore | null;
   now: () => number;
   monoNow: () => number;
@@ -1412,6 +1413,12 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           break;
         }
 
+        const lossBlock = deps.openGate?.();
+        if (lossBlock) {
+          run.status = 'aborted';
+          run.error = lossBlock.message;
+          break;
+        }
         const clientId = lastClientId + 1;
         if (clientId > MAX_CLIENT_ID) {
           run.status = 'aborted';
@@ -1430,6 +1437,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           beforeSend() {
             const current = deps.keys?.read().keys;
             if (!current || accountHashOf(req.venue, current) !== accountHash || current[req.venue]?.privateKey !== curKeys.keys[req.venue]?.privateKey) throw new Error('发送前交易凭据已变化');
+            const lossBlock = deps.openGate?.();
+            if (lossBlock) throw new Error(lossBlock.message);
             const quote = deps.quote(req.venue, curMarket.symbol);
             const minSafeMarginBps = Math.max(50, req.offsetBps * 0.5);
             const maxSafeLimit = quote ? quote.bid * (1 - minSafeMarginBps / 10_000) : 0;
@@ -1709,6 +1718,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         return { ...view(), receipt: receipt(requestId, prior) };
       }
     }
+    const lossBlock = deps.openGate?.();
+    if (lossBlock) fail(409, lossBlock.code, lossBlock.message);
     if (savedRunProblem) fail(503, 'storage_unavailable', savedRunProblem);
     if (activeRun) fail(409, 'bench_running', '已有下单测速任务正在运行，请等待完成或先停止');
 

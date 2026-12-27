@@ -273,6 +273,7 @@ export interface ScalpLiveCandidate {
 
 export interface ScalpLiveDeps {
   stopped?: () => boolean;
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
   store: LiveStore;
   keys: LiveKeysStore;
   mainEntropyAddress?: () => string | null;
@@ -788,6 +789,8 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   function openGate(candidate: ScalpLiveCandidate, pairCfg: ScalpLivePairParams, draft?: ScalpLivePosition, signedNotionalUsd?: number): LiveBlock | null {
     const wait = (reason: string): LiveBlock => ({ reason, attention: false });
     const act = (reason: string): LiveBlock => ({ reason, attention: true });
+    const lossBlock = deps.openGate?.();
+    if (lossBlock) return wait(lossBlock.message);
     if (!config.on) return wait('剥头皮总开关未开');
     if (!pairCfg.enabled) return wait('该配对未启用剥头皮');
     if (runtime.halt) return act(`剥头皮已停止：${runtime.halt}`);

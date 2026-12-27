@@ -87,7 +87,7 @@ export function TokenRegimeWatchlistPanel({
             <strong>新增 / 更新深度观察币（严禁同名盲绑，合约须人工核验确认）</strong>
             <button
               type="button"
-              className="button ghost"
+              className="button secondary"
               disabled={searchDisabled || searching || !watchDraft.symbol.trim()}
               onClick={() => onSearchCandidates()}
             >
@@ -224,7 +224,7 @@ export function TokenRegimeWatchlistPanel({
             </button>
             <button
               type="button"
-              className="button ghost"
+              className="button secondary"
               onClick={onCloseAddForm}
             >
               取消
@@ -313,7 +313,7 @@ export function TokenRegimeWatchlistPanel({
                     </td>
                     <td>
                       <div className="token-regime-btn-group">
-                        <button type="button" className="button ghost" onClick={() => onSelectToken(item.id)}>
+                        <button type="button" className="button secondary" onClick={() => onSelectToken(item.id)}>
                           复盘详情
                         </button>
                         <button
@@ -328,7 +328,7 @@ export function TokenRegimeWatchlistPanel({
                         </button>
                         <button
                           type="button"
-                          className="button ghost"
+                          className="button danger"
                           aria-label={`移出 ${item.symbol}`}
                           disabled={deletingWatchId !== null || !data.storageAvailable}
                           onClick={() => onDeleteWatched(item.id)}

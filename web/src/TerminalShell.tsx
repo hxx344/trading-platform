@@ -69,7 +69,9 @@ const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
   return <nav className="open-pages" aria-label="已打开的页面">
     {visible.map((tab, index) => {
       const Icon = ICONS[tab.page], selected = page === tab.page, title = navEntries[tab.page].text;
-      return <div className={selected ? 'page-tab selected' : 'page-tab'} key={tab.page}>
+      return <div className={selected ? 'page-tab selected' : 'page-tab'} key={tab.page}
+        onMouseDown={visible.length > 1 ? e => { if (e.button === 1) e.preventDefault(); } : undefined}
+        onAuxClick={visible.length > 1 ? e => { if (e.button === 1) { e.preventDefault(); close(tab, index); } } : undefined}>
         <a href={tab.href} ref={selected ? active : null} aria-current={selected ? 'page' : undefined}
           title={workspaceLabels[navEntries[tab.page].workspace] + ' / ' + title}>
           <Icon size={16} aria-hidden="true" />{title}

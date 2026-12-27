@@ -377,13 +377,14 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
               <button type="button" className="button primary" disabled={disableSave} onClick={save}>
                 {saving ? '保存中…' : '保存告警设置'}
               </button>
-              <button type="button" className="button ghost" disabled={reloading || saving} onClick={reloadLatest}>
+              <button type="button" className="button secondary" disabled={reloading || saving} onClick={reloadLatest}>
                 {reloading ? '载入中…' : '载入最新'}
               </button>
               <button
                 type="button"
-                className="button ghost"
+                className="button secondary"
                 disabled={testing || !data.robotAvailable}
+                title={!data.robotAvailable ? '请先在飞书告警页或环境变量配置机器人' : undefined}
                 onClick={sendTest}
               >
                 {testing ? '发送中…' : '发送测试卡片'}

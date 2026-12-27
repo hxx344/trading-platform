@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Activity, BellRing, CalendarClock, ChevronRight, Database, RefreshCw, Server, TriangleAlert } from 'lucide-react';
 import { HOST_PATH, HOST_REFRESH_MS, HOST_TIMEOUT_MS, formatBytes, hostLevel, hostWorst, pct, readHost, type HostView } from './host-status.ts';
 import './status.css';
@@ -29,7 +30,7 @@ function Health({ health, inFlightJobs, current }: Pick<ServiceStatus, 'health' 
       </dl>
     </details>
     {health.loops.length ? <div className="table-wrap"><table className="data">
-      <thead><tr><th>任务</th><th>最近循环成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
+      <thead><tr><th>任务</th><th>最近循环成功</th><th className="num">连续失败</th><th>最近错误</th></tr></thead>
       <tbody>{health.loops.map(loop => <tr key={loop.name}>
         <td>{loop.name}{loop.name === '两腿任务循环' && <>
           <br /><span className="muted">{!current ? '在途任务数待核实' : inFlightJobs == null ? '在途任务数未知' : `在途任务 ${inFlightJobs} 个`}</span>
@@ -117,11 +118,17 @@ function Resources({ host, failed, resuming }: { host: HostView | null; failed: 
 
 /** The host resource is shared with both connection badges. */
 export function StatusPage({ onExpired }: { onExpired: () => void }) {
+  const [refreshSeq, setRefreshSeq] = useState(0);
   const { data, status, error, refresh } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: REFRESH_MS, onExpired });
   const host = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
+  const refreshAll = () => {
+    setRefreshSeq(seq => seq + 1);
+    void refresh();
+    void host.refresh();
+  };
   const heading = <header className="wb-heading">
     <h1>运行状态</h1>
-    <button type="button" className="button secondary" aria-label="刷新运行状态" onClick={() => void refresh()}>
+    <button type="button" className="button secondary" aria-label="刷新运行状态" onClick={refreshAll}>
       <RefreshCw size={14} />服务每 5 秒刷新
     </button>
   </header>;
@@ -142,8 +149,8 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
     </div>}
     <div className="status-grid">
       <div className="status-main">
-        <DependencyHistory onExpired={onExpired} connections={connections} hostFailed={hostFailed} />
-        <MetricsTrendPanel onExpired={onExpired} />
+        <DependencyHistory onExpired={onExpired} connections={connections} hostFailed={hostFailed} refreshSeq={refreshSeq} />
+        <MetricsTrendPanel onExpired={onExpired} refreshSeq={refreshSeq} />
         <section className="panel status-loops" data-status-health>
           <div className="section-head">
             <h2><Activity size={17} />后台循环</h2>

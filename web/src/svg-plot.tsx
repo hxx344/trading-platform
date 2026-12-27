@@ -33,7 +33,7 @@ const date = (time: number) => {
  * Hand-drawn SVG plot: `rows` (possibly sampled) are drawn, `hoverRows` (every record) are inspected,
  * so tooltips never land on a dropped hour. Missing values break lines and areas.
  */
-export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, yDomain, yTicks, yTick, xTick = date, layers, references = [], zones = [], underlay, margin, label, height, hover, tooltip, overlay, defs }: {
+export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, yDomain, yTicks, yTick, xTick = date, layers, references = [], zones = [], underlay, margin, label, height, hover, resetKey, tooltip, overlay, defs }: {
   rows: readonly Row[];
   hoverRows?: readonly Row[];
   xDomain: readonly [number, number];
@@ -50,6 +50,8 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
   label: string;
   height: number;
   hover?: HoverStore;
+  /** Optional explicit reset token (e.g. symbol/range switch); polling xDomain expansion preserves in-bounds hover. */
+  resetKey?: string;
   tooltip: (row: Row) => ReactNode;
   overlay?: (scales: PlotScales) => ReactNode;
   defs?: ReactNode;
@@ -86,8 +88,19 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
     const times = Array.from({ length: count }, (_, index) => domainStart + (domainEnd - domainStart) * index / Math.max(1, count - 1));
     return { left, right, top, bottom, x, y, paths, dots, times };
   }, [rows, layers, domainStart, domainEnd, yMin, yMax, size, margin.right, margin.top, margin.bottom]);
-  // A reading held by touch would snap to an edge hour the user never picked once the window moves.
-  useEffect(() => { store.set(null); }, [store, domainStart, domainEnd]);
+  // Preserve the user's hovered timestamp when live polling advances xDomain right edge, clearing only when it falls outside [domainStart, domainEnd] or resetKey changes.
+  const prevResetKey = useRef(resetKey);
+  useEffect(() => {
+    if (prevResetKey.current !== resetKey) {
+      prevResetKey.current = resetKey;
+      store.set(null);
+      return;
+    }
+    const current = store.get();
+    if (current !== null && (current < domainStart || current > domainEnd)) {
+      store.set(null);
+    }
+  }, [store, resetKey, domainStart, domainEnd]);
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
       if (event.pointerType === "touch" && !element.current?.contains(event.target as Node)) store.set(null);
@@ -96,7 +109,8 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
     return () => document.removeEventListener("pointerdown", dismiss, true);
   }, [store]);
   const index = hoverTime === null ? -1 : nearestTimeIndex(hoverRows, hoverTime);
-  const row = index < 0 ? null : hoverRows[index];
+  const candidate = index < 0 ? null : hoverRows[index];
+  const row = candidate && candidate.time >= domainStart && candidate.time <= domainEnd ? candidate : null;
   const content = row ? tooltip(row) : null;
   const pick = (event: React.PointerEvent<SVGSVGElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -113,14 +127,7 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
     store.set(hoverRows[next].time);
   };
   const cursorX = row ? geometry.x(row.time) : 0;
-  const tip = useRef<HTMLDivElement>(null);
-  // Beside the cursor on the roomier side, clamped inside the chart so narrow screens never clip it.
-  useLayoutEffect(() => {
-    const node = tip.current;
-    if (!node) return;
-    const width = node.offsetWidth, preferred = cursorX > size.width / 2 ? cursorX - 12 - width : cursorX + 12;
-    node.style.left = `${Math.max(0, Math.min(size.width - width, preferred))}px`;
-  });
+  const dock = cursorX > (geometry.left + geometry.right) / 2 ? "left" : "right";
   return <div ref={element} className="svg-plot">
     <svg className="svg-plot-surface" width="100%" height="100%" viewBox={`0 0 ${size.width} ${size.height}`} role="graphics-document" aria-label={label} tabIndex={0}
       onPointerMove={pick} onPointerDown={pick} onPointerLeave={event => { if (event.pointerType !== "touch") store.set(null); }}
@@ -153,6 +160,6 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
       </g>}
       {overlay?.({ x: geometry.x, y: geometry.y })}
     </svg>
-    {content && <div ref={tip} className="svg-plot-tooltip">{content}</div>}
+    {content && <div className="svg-plot-tooltip" data-dock={dock}>{content}</div>}
   </div>;
 });

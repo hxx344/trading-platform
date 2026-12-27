@@ -87,6 +87,14 @@ const ALWAYS: readonly NavEntry[] = ['overview', 'native-accounts', 'chain-arb',
 
 const STEP_UP_RENDER_ERROR = '二次校验弹窗渲染异常，请刷新页面后重试';
 
+function DisabledModulePanel({ label }: { label: string }) {
+  return (
+    <StatePanel kind="empty" title={`${label}已关闭`} detail="该模块当前未启用，不会启动后台采集或接口读取。可在「设置 → 模块开关」中重新开启。">
+      <a className="button primary" href="#/settings">前往模块开关</a>
+    </StatePanel>
+  );
+}
+
 /** 专用错误边界：绝不在顶层 <dialog> 背后渲染不可达降级 div，立即 failStepUp 结算并把错误交回原调用方。 */
 class StepUpModalErrorBoundary extends Component<
   { promptId: number; onFailure: (promptId: number) => void; children: ReactNode },
@@ -265,7 +273,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt', 'chain-arb'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -273,39 +281,53 @@ export function App() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} />;
       case 'analytics': return state?.modules.analytics === false
-        ? <StatePanel kind="empty" title="绩效归因已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="绩效归因" />
         : <AnalyticsPage onExpired={onExpired} />;
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return state?.modules.dailyReport === false
-        ? <StatePanel kind="empty" title="AI 每日汇报已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="AI 每日汇报" />
         : <DailyReportPage onExpired={onExpired} />;
       case 'replay': return state?.modules.replay === false
-        ? <StatePanel kind="empty" title="历史回放已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="历史回放" />
         : <ReplayPage onExpired={onExpired} />;
       case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
       case 'audit': return <AuditLogPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
-      case 'news': return <NewsPage onExpired={onExpired} />;
-      case 'var-screener': return <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
-      case 'token-regime': return <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
+      case 'news': return state?.modules.news === false
+        ? <DisabledModulePanel label="快讯" />
+        : <NewsPage onExpired={onExpired} />;
+      case 'var-screener': return state?.modules.varScreener === false
+        ? <DisabledModulePanel label="Var 标的筛选" />
+        : <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
+      case 'token-regime': return state?.modules.tokenRegime === false
+        ? <DisabledModulePanel label="币种阶段研判" />
+        : <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
-      case 'asset': return <AssetPage onExpired={onExpired} />;
+      case 'asset': return <AssetPage tab={route.tab} onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} enabled={state ? state.modules.varlighter : null} onExpired={onExpired} />;
       case 'crossex': return !state ? <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />
         : state.modules.crossExKoru && !expired ? <CrossExPage key={route.contracts ?? 'default'} contracts={route.contracts} onExpired={onExpired} retired={state.retired} />
-          : <StatePanel kind="empty" title={expired ? '请重新登录' : 'CrossEx 未启用'} />;
-      case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
+          : expired ? <StatePanel kind="empty" title="请重新登录" /> : <DisabledModulePanel label="CrossEx" />;
+      case 'exdiv-arb': return state?.modules.exdivArb === false
+        ? <DisabledModulePanel label="除息套利" />
+        : <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
-      case 'funding-arb': return <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
+      case 'funding-arb': return state?.modules.fundingArb === false
+        ? <DisabledModulePanel label="资金费套利" />
+        : <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
-      case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
-      case 'cap-yt': return <CapYtPage tab={route.tab} onExpired={onExpired} />;
+      case 'apyx': return state?.modules.apyx === false
+        ? <DisabledModulePanel label="Apyx 监控" />
+        : <ApyxPage tab={route.tab} onExpired={onExpired} />;
+      case 'cap-yt': return state?.modules.capYt === false
+        ? <DisabledModulePanel label="Cap YT" />
+        : <CapYtPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;

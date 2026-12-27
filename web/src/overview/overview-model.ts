@@ -33,13 +33,19 @@ export const KILL_SWITCH_TIMEOUT_MS = 28_000;
 export const MAX_KILL_SWITCH_REASON = 160;
 
 const USD_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
-const USD_SIGNED_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0, signDisplay: 'exceptZero' });
+const USD_FIXED2_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 });
 const PCT_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 1 });
 const PCT_SIGNED_FMT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 1, signDisplay: 'exceptZero' });
 
 export function formatUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return `$${USD_FMT.format(value)}`;
+}
+
+/** 总览驾驶舱统一固定两位小数美元展示（$1,234.50）。 */
+export function formatUsd2(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `$${USD_FIXED2_FMT.format(value)}`;
 }
 
 export function formatSignedUsd(value: number | null | undefined): string {
@@ -49,10 +55,16 @@ export function formatSignedUsd(value: number | null | undefined): string {
   return `${sign}$${USD_FMT.format(Math.abs(value))}`;
 }
 
-export function formatSignedDelta(value: number | null | undefined): string {
+/** 总览驾驶舱统一固定两位小数正负美元展示（+$1,234.50 / -$1,234.50 / $0.00）。 */
+export function formatSignedUsd2(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  if (value === 0) return '$0';
-  return `$${USD_SIGNED_FMT.format(value)}`;
+  if (Math.abs(value) < 0.005) return '$0.00';
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}$${USD_FIXED2_FMT.format(Math.abs(value))}`;
+}
+
+export function formatSignedDelta(value: number | null | undefined): string {
+  return formatSignedUsd2(value);
 }
 
 export function formatPct(value: number | null | undefined): string {

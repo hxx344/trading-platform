@@ -73,11 +73,16 @@ function IncidentBands({ connections, hostFailed, page, items, partial, filter }
   </div>;
 }
 
-export function DependencyHistory({ onExpired, connections, hostFailed }: Links & { onExpired: () => void }) {
+export function DependencyHistory({ onExpired, connections, hostFailed, refreshSeq = 0 }: Links & { onExpired: () => void; refreshSeq?: number }) {
   const [key, setKey] = useState('');
   const [range, setRange] = useState<HistoryRange>('24h');
   const path = historyPath({ key, range });
   const live = useLiveResource<DependencyHistoryPage>(path, { intervalMs: REFRESH_MS, onExpired });
+  const liveRefreshRef = useRef(live.refresh);
+  liveRefreshRef.current = live.refresh;
+  useEffect(() => {
+    if (refreshSeq > 0) void liveRefreshRef.current();
+  }, [refreshSeq]);
   const [olderState, setOlder] = useState<OlderEvents | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -149,7 +154,7 @@ export function DependencyHistory({ onExpired, connections, hostFailed }: Links 
     {!page
       ? live.status === 'error' || live.status === 'offline' ? <StatePanel kind="error" title="读取依赖故障时间线失败" detail={live.error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
       : rows.length ? <div className="table-wrap"><table className="data dep-history-table">
-        <thead><tr><th>依赖</th><th>检测起点</th><th>最近证据</th><th>状态</th><th>持续时长</th><th>通知（入队 / 投递）</th></tr></thead>
+        <thead><tr><th>依赖</th><th className="num">检测起点</th><th>最近证据</th><th>状态</th><th className="num">持续时长</th><th>通知（入队 / 投递）</th></tr></thead>
         <tbody>{rows.map(row => row.kind === 'event' ? <EventRow key={row.event.id} event={row.event} />
           : <tr key={`gap-${row.gap.from}`} className="dep-history-gap" data-dep-gap>
             <td colSpan={6}><span className="dep-history-unknown">未知区段：{stamp(row.gap.from)} — {stamp(row.gap.to)}，上次运行{row.gap.stoppedCleanly ? '正常停止' : '未正常停止'}，此区间没有采样，依赖状态未知</span></td>

@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LineChart, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
@@ -258,7 +258,7 @@ function SampleStatus({ live }: { live: LiveResource<MetricsHistoryPayload> }) {
   </>;
 }
 
-export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
+export function MetricsTrendPanel({ onExpired, refreshSeq = 0 }: { onExpired: () => void; refreshSeq?: number }) {
   const [range, setRange] = useState<MetricsRange>('24h');
   const [memory, setMemory] = useState<MemoryView>('exec');
   const series = useMemo(() => memorySeries(memory), [memory]);
@@ -266,6 +266,11 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
   const gcSeries = useMemo(() => runtimeSeries(gc), [gc]);
   const path = metricsHistoryPath(range);
   const live = useLiveResource<MetricsHistoryPayload>(path, { intervalMs: REFRESH_MS, onExpired });
+  const liveRefreshRef = useRef(live.refresh);
+  liveRefreshRef.current = live.refresh;
+  useEffect(() => {
+    if (refreshSeq > 0) void liveRefreshRef.current();
+  }, [refreshSeq]);
   const data = live.data;
   const chart = data && { points: data.points, from: data.from, to: data.to, bucketMs: data.bucketMs };
 
@@ -386,7 +391,7 @@ export function MetricsTrendPanel({ onExpired }: { onExpired: () => void }) {
                       <h3>交易所 REST 限流与错误（区间汇总）</h3>
                       <div className="table-wrap">
                         <table className="data metrics-mini-table">
-                          <thead><tr><th>场所</th><th>429</th><th>403</th><th>错误</th></tr></thead>
+                          <thead><tr><th>场所</th><th className="num">429</th><th className="num">403</th><th className="num">错误</th></tr></thead>
                           <tbody>
                             {data.latest.restByVenue.map(row => (
                               <tr key={row.venue}>

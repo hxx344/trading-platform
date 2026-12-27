@@ -1,6 +1,6 @@
 import './replay.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Download, GitCompare, History, Play, RefreshCw } from 'lucide-react';
+import { Activity, ChevronDown, Download, GitCompare, History, Play, RefreshCw } from 'lucide-react';
 import type {
   ReplayDatasetInfo,
   ReplayDatasetsResponse,
@@ -46,8 +46,21 @@ function triggerBlobDownload(filename: string, mimeType: string, content: string
   setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-function timeTick(ts: number): string {
-  return new Date(ts).toISOString().slice(11, 16);
+const pad2 = (n: number): string => String(n).padStart(2, '0');
+
+function isCrossLocalDay(domain: readonly [number, number]): boolean {
+  const start = new Date(domain[0]);
+  const end = new Date(domain[1]);
+  return domain[1] - domain[0] >= 86_400_000
+    || start.getFullYear() !== end.getFullYear()
+    || start.getMonth() !== end.getMonth()
+    || start.getDate() !== end.getDate();
+}
+
+function formatReplayAxisTick(ts: number, crossDay: boolean): string {
+  const d = new Date(ts);
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return crossDay ? `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${hhmm}` : hhmm;
 }
 
 export function ReplayPage({ onExpired }: { onExpired: () => void }) {
@@ -270,6 +283,11 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
     [activeReport, baselineReport],
   );
 
+  const xTick = useMemo(() => {
+    const crossDay = plotModel ? isCrossLocalDay(plotModel.xDomain) : false;
+    return (ts: number) => formatReplayAxisTick(ts, crossDay);
+  }, [plotModel]);
+
   const comparisonRows = useMemo(
     () => (activeReport && baselineReport && activeReport.id !== baselineReport.id
       ? buildComparisonRows(activeReport, baselineReport)
@@ -346,55 +364,18 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
             </select>
           </label>
 
-          <div className="replay-form-section-title">撮合与风控模型（延迟 / 费率 / 滑点 / 时效护栏）</div>
+          <div className="replay-form-section-title">核心资金与策略阈值</div>
 
-          <label className="replay-field" htmlFor="replay-latency">
-            执行延迟 (ms)
-            <input id="replay-latency" type="number" step="any" min="0" max="10000" value={draft.latencyMs} onChange={e => updateField('latencyMs', e.target.value)} />
-          </label>
-          <label className="replay-field" htmlFor="replay-maker-fee">
-            Maker 手续费 (bps)
-            <input id="replay-maker-fee" type="number" step="any" min="0" max="100" value={draft.makerFeeBps} onChange={e => updateField('makerFeeBps', e.target.value)} />
+          <label className="replay-field" htmlFor="replay-capital">
+            初始资金 (USD)
+            <input id="replay-capital" type="number" step="any" min="100" max="10000000" value={draft.initialCapitalUsd} onChange={e => updateField('initialCapitalUsd', e.target.value)} />
           </label>
           <label className="replay-field" htmlFor="replay-taker-fee">
             Taker 手续费 (bps)
             <input id="replay-taker-fee" type="number" step="any" min="0" max="100" value={draft.takerFeeBps} onChange={e => updateField('takerFeeBps', e.target.value)} />
           </label>
-          <label className="replay-field" htmlFor="replay-slippage">
-            附加滑点 (bps)
-            <input id="replay-slippage" type="number" step="any" min="0" max="200" value={draft.slippageBps} onChange={e => updateField('slippageBps', e.target.value)} />
-          </label>
-          <label className="replay-field" htmlFor="replay-max-age">
-            盘口过期上限 (ms)
-            <input id="replay-max-age" type="number" step="any" min="100" max="120000" value={draft.maxQuoteAgeMs} onChange={e => updateField('maxQuoteAgeMs', e.target.value)} />
-          </label>
-          <label className="replay-field" htmlFor="replay-max-skew">
-            跨腿同窗上限 (ms)
-            <input id="replay-max-skew" type="number" step="any" min="50" max="30000" value={draft.maxWindowSkewMs} onChange={e => updateField('maxWindowSkewMs', e.target.value)} />
-          </label>
-          <label className="replay-field" htmlFor="replay-capital">
-            初始资金 (USD)
-            <input id="replay-capital" type="number" step="any" min="100" max="10000000" value={draft.initialCapitalUsd} onChange={e => updateField('initialCapitalUsd', e.target.value)} />
-          </label>
 
           {draft.strategy === 'dual-leg' ? <>
-            <div className="replay-form-section-title">双腿价差参数（dual-leg）</div>
-            <label className="replay-field" htmlFor="replay-lega-venue">
-              A 腿交易所
-              <input id="replay-lega-venue" type="text" value={draft.legAVenue} onChange={e => updateField('legAVenue', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-lega-sym">
-              A 腿合约
-              <input id="replay-lega-sym" type="text" value={draft.legASymbol} onChange={e => updateField('legASymbol', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-legb-venue">
-              B 腿交易所
-              <input id="replay-legb-venue" type="text" value={draft.legBVenue} onChange={e => updateField('legBVenue', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-legb-sym">
-              B 腿合约
-              <input id="replay-legb-sym" type="text" value={draft.legBSymbol} onChange={e => updateField('legBSymbol', e.target.value)} />
-            </label>
             <label className="replay-field" htmlFor="replay-spread-mode">
               价差口径
               <select id="replay-spread-mode" value={draft.spreadMode} onChange={e => updateField('spreadMode', e.target.value as 'absolute' | 'bps')}>
@@ -426,28 +407,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
               单笔名义额 (USD)
               <input id="replay-dual-notional" type="number" step="any" min="10" value={draft.dualOrderNotionalUsd} onChange={e => updateField('dualOrderNotionalUsd', e.target.value)} />
             </label>
-            <label className="replay-field" htmlFor="replay-dual-maxpos">
-              最大持仓名义额 (USD)
-              <input id="replay-dual-maxpos" type="number" step="any" min="10" value={draft.dualMaxPositionUsd} onChange={e => updateField('dualMaxPositionUsd', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-dual-minhold">
-              最小持仓时间 (ms)
-              <input id="replay-dual-minhold" type="number" step="any" min="0" value={draft.dualMinHoldMs} onChange={e => updateField('dualMinHoldMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-dual-cooldown">
-              冷却时间 (ms)
-              <input id="replay-dual-cooldown" type="number" step="any" min="0" value={draft.dualCooldownMs} onChange={e => updateField('dualCooldownMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-dual-stoploss">
-              止损线 (bps, 0 关闭)
-              <input id="replay-dual-stoploss" type="number" step="any" min="0" value={draft.dualStopLossBps} onChange={e => updateField('dualStopLossBps', e.target.value)} />
-            </label>
-            <label className="replay-checkbox" htmlFor="replay-maker-lead">
-              <input id="replay-maker-lead" type="checkbox" checked={draft.useMakerLead} onChange={e => updateField('useMakerLead', e.target.checked)} />
-              A 腿按 Maker 费率结算
-            </label>
           </> : <>
-            <div className="replay-form-section-title">跨所合约价差参数（native-spread）</div>
             <label className="replay-field" htmlFor="replay-ns-symbol">
               合约代码
               <input id="replay-ns-symbol" type="text" value={draft.nativeSymbol} onChange={e => updateField('nativeSymbol', e.target.value)} />
@@ -468,40 +428,115 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
               回归平仓价差 (bps)
               <input id="replay-ns-close" type="number" step="any" value={draft.closeSpreadBps} onChange={e => updateField('closeSpreadBps', e.target.value)} />
             </label>
-            <label className="replay-field" htmlFor="replay-ns-stop">
-              止损线 (bps)
-              <input id="replay-ns-stop" type="number" step="any" min="0" value={draft.nativeStopLossBps} onChange={e => updateField('nativeStopLossBps', e.target.value)} />
-            </label>
             <label className="replay-field" htmlFor="replay-ns-notional">
               单笔名义额 (USD)
               <input id="replay-ns-notional" type="number" step="any" min="10" value={draft.nativeOrderNotionalUsd} onChange={e => updateField('nativeOrderNotionalUsd', e.target.value)} />
             </label>
-            <label className="replay-field" htmlFor="replay-ns-maxpos">
-              最大持仓名义额 (USD)
-              <input id="replay-ns-maxpos" type="number" step="any" min="10" value={draft.nativeMaxPositionUsd} onChange={e => updateField('nativeMaxPositionUsd', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-ns-hedge-delay">
-              对冲腿额外延迟 (ms)
-              <input id="replay-ns-hedge-delay" type="number" step="any" min="0" max="10000" value={draft.hedgeDelayMs} onChange={e => updateField('hedgeDelayMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-ns-minhold">
-              最小持仓时间 (ms)
-              <input id="replay-ns-minhold" type="number" step="any" min="0" value={draft.nativeMinHoldMs} onChange={e => updateField('nativeMinHoldMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-ns-cooldown">
-              冷却时间 (ms)
-              <input id="replay-ns-cooldown" type="number" step="any" min="0" value={draft.nativeCooldownMs} onChange={e => updateField('nativeCooldownMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-ns-sustained">
-              持续触发窗口 (ms, 0 即时)
-              <input id="replay-ns-sustained" type="number" step="any" min="0" value={draft.sustainedMs} onChange={e => updateField('sustainedMs', e.target.value)} />
-            </label>
-            <label className="replay-field" htmlFor="replay-ns-batches">
-              分批数（校验 L227 余单）
-              <input id="replay-ns-batches" type="number" step="any" min="1" max="10" value={draft.maxBatches} onChange={e => updateField('maxBatches', e.target.value)} />
-            </label>
           </>}
         </div>
+
+        <details className="replay-adv-details" data-replay-advanced>
+          <summary className="replay-adv-summary">
+            <span>高级撮合、滑点、腿映射与风控护栏（{draft.strategy === 'dual-leg' ? '14' : '12'} 项低频参数）</span>
+            <span className="replay-adv-meta mono">
+              延迟 {draft.latencyMs}ms · Maker {draft.makerFeeBps}bps · 滑点 {draft.slippageBps}bps · 过期 {draft.maxQuoteAgeMs}ms
+            </span>
+            <ChevronDown size={14} className="replay-adv-caret" aria-hidden="true" />
+          </summary>
+          <div className="replay-form-grid replay-adv-grid">
+            <div className="replay-form-section-title">撮合延迟、滑点与盘口时效</div>
+            <label className="replay-field" htmlFor="replay-latency">
+              执行延迟 (ms)
+              <input id="replay-latency" type="number" step="any" min="0" max="10000" value={draft.latencyMs} onChange={e => updateField('latencyMs', e.target.value)} />
+            </label>
+            <label className="replay-field" htmlFor="replay-maker-fee">
+              Maker 手续费 (bps)
+              <input id="replay-maker-fee" type="number" step="any" min="0" max="100" value={draft.makerFeeBps} onChange={e => updateField('makerFeeBps', e.target.value)} />
+            </label>
+            <label className="replay-field" htmlFor="replay-slippage">
+              附加滑点 (bps)
+              <input id="replay-slippage" type="number" step="any" min="0" max="200" value={draft.slippageBps} onChange={e => updateField('slippageBps', e.target.value)} />
+            </label>
+            <label className="replay-field" htmlFor="replay-max-age">
+              盘口过期上限 (ms)
+              <input id="replay-max-age" type="number" step="any" min="100" max="120000" value={draft.maxQuoteAgeMs} onChange={e => updateField('maxQuoteAgeMs', e.target.value)} />
+            </label>
+            <label className="replay-field" htmlFor="replay-max-skew">
+              跨腿同窗上限 (ms)
+              <input id="replay-max-skew" type="number" step="any" min="50" max="30000" value={draft.maxWindowSkewMs} onChange={e => updateField('maxWindowSkewMs', e.target.value)} />
+            </label>
+
+            {draft.strategy === 'dual-leg' ? <>
+              <div className="replay-form-section-title">双腿标的映射与持仓风控（dual-leg）</div>
+              <label className="replay-field" htmlFor="replay-lega-venue">
+                A 腿交易所
+                <input id="replay-lega-venue" type="text" value={draft.legAVenue} onChange={e => updateField('legAVenue', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-lega-sym">
+                A 腿合约
+                <input id="replay-lega-sym" type="text" value={draft.legASymbol} onChange={e => updateField('legASymbol', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-legb-venue">
+                B 腿交易所
+                <input id="replay-legb-venue" type="text" value={draft.legBVenue} onChange={e => updateField('legBVenue', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-legb-sym">
+                B 腿合约
+                <input id="replay-legb-sym" type="text" value={draft.legBSymbol} onChange={e => updateField('legBSymbol', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-dual-maxpos">
+                最大持仓名义额 (USD)
+                <input id="replay-dual-maxpos" type="number" step="any" min="10" value={draft.dualMaxPositionUsd} onChange={e => updateField('dualMaxPositionUsd', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-dual-minhold">
+                最小持仓时间 (ms)
+                <input id="replay-dual-minhold" type="number" step="any" min="0" value={draft.dualMinHoldMs} onChange={e => updateField('dualMinHoldMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-dual-cooldown">
+                冷却时间 (ms)
+                <input id="replay-dual-cooldown" type="number" step="any" min="0" value={draft.dualCooldownMs} onChange={e => updateField('dualCooldownMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-dual-stoploss">
+                止损线 (bps, 0 关闭)
+                <input id="replay-dual-stoploss" type="number" step="any" min="0" value={draft.dualStopLossBps} onChange={e => updateField('dualStopLossBps', e.target.value)} />
+              </label>
+              <label className="replay-checkbox" htmlFor="replay-maker-lead">
+                <input id="replay-maker-lead" type="checkbox" checked={draft.useMakerLead} onChange={e => updateField('useMakerLead', e.target.checked)} />
+                A 腿按 Maker 费率结算
+              </label>
+            </> : <>
+              <div className="replay-form-section-title">跨所持仓风控与分批控制（native-spread）</div>
+              <label className="replay-field" htmlFor="replay-ns-stop">
+                止损线 (bps)
+                <input id="replay-ns-stop" type="number" step="any" min="0" value={draft.nativeStopLossBps} onChange={e => updateField('nativeStopLossBps', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-maxpos">
+                最大持仓名义额 (USD)
+                <input id="replay-ns-maxpos" type="number" step="any" min="10" value={draft.nativeMaxPositionUsd} onChange={e => updateField('nativeMaxPositionUsd', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-hedge-delay">
+                对冲腿额外延迟 (ms)
+                <input id="replay-ns-hedge-delay" type="number" step="any" min="0" max="10000" value={draft.hedgeDelayMs} onChange={e => updateField('hedgeDelayMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-minhold">
+                最小持仓时间 (ms)
+                <input id="replay-ns-minhold" type="number" step="any" min="0" value={draft.nativeMinHoldMs} onChange={e => updateField('nativeMinHoldMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-cooldown">
+                冷却时间 (ms)
+                <input id="replay-ns-cooldown" type="number" step="any" min="0" value={draft.nativeCooldownMs} onChange={e => updateField('nativeCooldownMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-sustained">
+                持续触发窗口 (ms, 0 即时)
+                <input id="replay-ns-sustained" type="number" step="any" min="0" value={draft.sustainedMs} onChange={e => updateField('sustainedMs', e.target.value)} />
+              </label>
+              <label className="replay-field" htmlFor="replay-ns-batches">
+                分批数（校验 L227 余单）
+                <input id="replay-ns-batches" type="number" step="any" min="1" max="10" value={draft.maxBatches} onChange={e => updateField('maxBatches', e.target.value)} />
+              </label>
+            </>}
+          </div>
+        </details>
 
         <div className="replay-form-footer">
           <span className="replay-form-hint">{selectedDataset?.description ?? '选择内置场景或本地录制后点击运行'}</span>
@@ -594,9 +629,9 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
             <thead>
               <tr>
                 <th>指标</th>
-                <th>当前 (#{activeReport.id})</th>
-                <th>基线 (#{baselineReport.id})</th>
-                <th>差值 (当前 − 基线)</th>
+                <th className="num">当前 (#{activeReport.id})</th>
+                <th className="num">基线 (#{baselineReport.id})</th>
+                <th className="num">差值 (当前 − 基线)</th>
               </tr>
             </thead>
             <tbody>
@@ -627,7 +662,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
               yDomain={plotModel.yDomain}
               yTicks={plotModel.yTicks}
               yTick={v => `$${v.toFixed(0)}`}
-              xTick={timeTick}
+              xTick={xTick}
               layers={plotModel.layers}
               references={[{ y: activeReport.execution.initialCapitalUsd, color: 'var(--surface-5)', dash: '4 4' }]}
               margin={{ top: 12, right: 64, bottom: 28 }}
@@ -675,17 +710,17 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
           <table className="data">
             <thead>
               <tr>
-                <th>#</th>
+                <th className="num">#</th>
                 <th>方向</th>
-                <th>开仓时间</th>
-                <th>持仓</th>
-                <th>A 腿（开 → 平 / 量）</th>
-                <th>B 腿（开 → 平 / 量）</th>
-                <th>名义额</th>
-                <th>毛利</th>
-                <th>手续费</th>
-                <th>滑点</th>
-                <th>净利</th>
+                <th className="num">开仓时间</th>
+                <th className="num">持仓</th>
+                <th className="num">A 腿（开 → 平 / 量）</th>
+                <th className="num">B 腿（开 → 平 / 量）</th>
+                <th className="num">名义额</th>
+                <th className="num">毛利</th>
+                <th className="num">手续费</th>
+                <th className="num">滑点</th>
+                <th className="num">净利</th>
                 <th>退出原因</th>
               </tr>
             </thead>
@@ -721,15 +756,15 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
         <table className="data">
           <thead>
             <tr>
-              <th>编号</th>
-              <th>时间</th>
+              <th className="num">编号</th>
+              <th className="num">时间</th>
               <th>数据集</th>
               <th>策略</th>
-              <th>成交</th>
-              <th>胜率</th>
-              <th>净盈亏</th>
-              <th>最大回撤</th>
-              <th>夏普</th>
+              <th className="num">成交</th>
+              <th className="num">胜率</th>
+              <th className="num">净盈亏</th>
+              <th className="num">最大回撤</th>
+              <th className="num">夏普</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -751,10 +786,10 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
                 <td className="num">{item.sharpeRatio === null ? '—' : item.sharpeRatio.toFixed(2)}</td>
                 <td>
                   <div className="replay-run-actions">
-                    <button type="button" className="button secondary" disabled={loadingRunId === item.id || isSelected} onClick={() => void openSavedRun(item.id, 'active')}>
+                    <button type="button" className="button secondary" disabled={loadingRunId === item.id || isSelected} title={isSelected ? '当前正在展示该回放报告' : undefined} onClick={() => void openSavedRun(item.id, 'active')}>
                       {isSelected ? '当前' : '查看'}
                     </button>
-                    <button type="button" className="button secondary" disabled={loadingRunId === item.id || isSelected || isCompared} onClick={() => void openSavedRun(item.id, 'baseline')}>
+                    <button type="button" className="button secondary" disabled={loadingRunId === item.id || isSelected || isCompared} title={isSelected ? '当前展示报告不能与自身对比' : isCompared ? '该记录已设为对比基线' : undefined} onClick={() => void openSavedRun(item.id, 'baseline')}>
                       {isCompared ? '基线中' : '对比'}
                     </button>
                   </div>

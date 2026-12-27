@@ -55,6 +55,9 @@
 .aster-desk .dr-details>summary.dr-summary{list-style:none;cursor:pointer;margin-bottom:0;border-bottom:0}
 .aster-desk .dr-details[open]>summary.dr-summary{margin-bottom:0;border-bottom:1px solid var(--border)}
 .aster-desk .dr-details>summary.dr-summary::-webkit-details-marker{display:none}
+.aster-desk .dr-summary-right{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
+.aster-desk .dr-chevron{color:var(--text-tertiary);transition:transform .16s ease;flex-shrink:0}
+.aster-desk .dr-details[open]>summary.dr-summary .dr-chevron{transform:rotate(180deg);color:var(--accent)}
 .aster-desk .dr-details-body{display:flex;flex-direction:column;gap:12px;padding:14px 16px 16px;min-width:0}
 .aster-desk .dr-sub-details{border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);padding:8px 12px}
 .aster-desk .dr-sub-details>summary{cursor:pointer;font-size:.8125rem;color:var(--text-secondary);font-weight:550}

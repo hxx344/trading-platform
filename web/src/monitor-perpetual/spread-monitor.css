@@ -36,7 +36,7 @@
 .spread-monitor.perp-scanner .scanner-toolbar .perp-view-tabs { background: var(--surface-2); padding: 2px; }
 .spread-monitor.perp-scanner .scanner-toolbar .perp-view-tabs button { border: none; border-radius: var(--radius-sm); background: transparent; }
 .spread-monitor.perp-scanner .scanner-toolbar .perp-view-tabs button[aria-pressed="true"],
-.spread-monitor.perp-scanner .scanner-toolbar :is(.perp-tool-button.is-selected,.scanner-menu[open] > summary) {
+.spread-monitor.perp-scanner .scanner-toolbar :is(.perp-tool-button.is-selected,.scanner-menu.is-active > summary,.scanner-menu[open] > summary) {
   color: var(--accent); background: var(--accent-subtle);
 }
 .spread-monitor.perp-scanner .scanner-toolbar .perp-search:focus-within { border-color: var(--accent); }
@@ -137,6 +137,24 @@
   .spread-picks .perp-pick-legs { gap: var(--space-xs) var(--space-md); padding-block: var(--space-xs); }
   .spread-picks .perp-pick .perp-pick-net { font-size: 1.125rem; }
   .spread-picks .perp-pick > strong:first-child { font-size: 1rem; }
+}
+@media (min-width: 901px) {
+  /* 分栏模式下左表仅约 715px 承载多列：固定右缘「交易入口」列并附左侧滚动阴影，保证一键跳转永不被半截裁切。 */
+  .spread-monitor.perp-scanner .scanner-split .perp-scanner-table [data-column="tradeEntry"] {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--surface-1);
+    box-shadow: inset 1px 0 0 var(--border), -10px 0 14px -8px rgba(0, 0, 0, .55);
+  }
+  .spread-monitor.perp-scanner .scanner-split .perp-scanner-table > thead > tr > [data-column="tradeEntry"] {
+    z-index: 2;
+    background: var(--surface-2);
+  }
+  .spread-monitor.perp-scanner .scanner-split .perp-scanner-table > tbody > tr:hover > [data-column="tradeEntry"],
+  .spread-monitor.perp-scanner .scanner-split .perp-scanner-table > tbody > tr[data-preview="true"] > [data-column="tradeEntry"] {
+    background: var(--surface-3);
+  }
 }
 @media (max-width: 760px) {
   .perpetual-panel.spread-monitor { padding: var(--space-sm); }

@@ -358,6 +358,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   });
 
   const [filters, setFilters] = useState<VarScreenerFilters>(loadVarScreenerFilters);
+  const [tableSort, setTableSort] = useState<{ col: SortMode | 'markPrice'; reverse: boolean } | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
@@ -403,6 +404,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     const next = { ...DEFAULT_VAR_SCREENER_FILTERS };
     saveVarScreenerFilters(next);
     setFilters(next);
+    setTableSort(null);
     setShowAll(false);
     setExpandedTickers(new Set());
   };
@@ -477,7 +479,54 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const showCachedSyncBanner = syncingCached && (receivedAt === null || coarseNow - receivedAt > VAR_SCREENER_REFRESH_MS * 2);
   const localRestStale = isVarScreenerRestStale(data, receivedAt, coarseNow);
   const restStale = data?.rest.stale === true || localRestStale || status === 'offline' || error !== null;
-  const visibleRows = result ? (showAll ? result.rows : result.rows.slice(0, PAGE_LIMIT)) : [];
+  type TableSortCol = SortMode | 'markPrice';
+  const naturalDirOf = (col: TableSortCol): 'descending' | 'ascending' =>
+    col === 'oiAsc' || col === 'spreadAsc' || col === 'paybackAsc' ? 'ascending' : 'descending';
+  const activeSortCol: TableSortCol = tableSort?.col === 'markPrice' ? 'markPrice' : filters.sort;
+  const isSortReversed = tableSort !== null && tableSort.col === activeSortCol && tableSort.reverse;
+
+  const sortedRows = useMemo(() => {
+    if (!result) return [];
+    const base = result.rows;
+    if (activeSortCol === 'markPrice') {
+      const priceOf = (r: VarScreenerRow): number | null => {
+        const live = r.item.livePrice.state === 'live' && r.item.livePrice.markPrice !== null;
+        const p = live ? r.item.livePrice.markPrice : r.item.markPrice;
+        return p !== null && Number.isFinite(p) ? p : null;
+      };
+      return [...base].sort((a, b) => {
+        const pa = priceOf(a), pb = priceOf(b);
+        if (pa === null && pb === null) return 0;
+        if (pa === null) return 1;
+        if (pb === null) return -1;
+        return isSortReversed ? pa - pb : pb - pa;
+      });
+    }
+    if (!isSortReversed) return base;
+    const hasVal = (r: VarScreenerRow): boolean => {
+      switch (activeSortCol) {
+        case 'score': return r.score !== null && Number.isFinite(r.score);
+        case 'oiAsc': return r.oi !== null && Number.isFinite(r.oi);
+        case 'spreadAsc': return r.spread !== null && Number.isFinite(r.spread);
+        case 'volumeDesc': return r.item.volume24hUsd !== null && Number.isFinite(r.item.volume24hUsd);
+        case 'fundingAbsDesc': return r.item.fundingAnnualized !== null && Number.isFinite(r.item.fundingAnnualized);
+        case 'fundingGapDesc': return r.bestFundingGap !== null && Number.isFinite(r.bestFundingGap.absGapAnnualized);
+        case 'stabilityDesc': return r.focusStability !== null && r.focusStability.grade !== 'insufficient';
+        case 'paybackAsc': return r.focusPayback !== null && r.focusPayback.hours !== null && Number.isFinite(r.focusPayback.hours);
+        case 'histGapDesc': return r.focusStability !== null && r.focusStability.sufficient && r.focusStability.meanDiff !== null;
+      }
+    };
+    const valid: VarScreenerRow[] = [];
+    const tail: VarScreenerRow[] = [];
+    for (const r of base) {
+      if (hasVal(r)) valid.push(r);
+      else tail.push(r);
+    }
+    valid.reverse();
+    return [...valid, ...tail];
+  }, [result, activeSortCol, isSortReversed]);
+
+  const visibleRows = showAll ? sortedRows : sortedRows.slice(0, PAGE_LIMIT);
 
   const restInfo: { text: string; tone: StatusTone } | null = data
     ? data.rest.at
@@ -493,11 +542,35 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   ] : null;
   const health = healthParts ? summarizeScreenerHealth(healthParts) : null;
   const advancedCount = advancedFilterCount(filters);
-  const sortBtn = (col: SortMode, label: string, arrow: string) => (
-    <button type="button" className={`var-screener-th-btn${filters.sort === col ? ' active' : ''}`} onClick={() => updateFilters({ sort: col })}>
-      {label}{filters.sort === col ? ` ${arrow}` : ''}
-    </button>
-  );
+  const ariaSortOf = (col: TableSortCol): 'ascending' | 'descending' | 'none' => {
+    if (activeSortCol !== col) return 'none';
+    const nat = naturalDirOf(col);
+    return isSortReversed ? (nat === 'descending' ? 'ascending' : 'descending') : nat;
+  };
+  const handleHeaderSort = (col: TableSortCol) => {
+    if (col === 'markPrice') {
+      setTableSort(prev => prev?.col === 'markPrice' ? { col: 'markPrice', reverse: !prev.reverse } : { col: 'markPrice', reverse: false });
+      return;
+    }
+    if (activeSortCol === col) {
+      setTableSort({ col, reverse: !isSortReversed });
+    } else {
+      setTableSort({ col, reverse: false });
+      updateFilters({ sort: col });
+    }
+  };
+  const sortTh = (col: TableSortCol, label: string, num = true) => {
+    const active = activeSortCol === col;
+    const dir = ariaSortOf(col);
+    const arrow = active ? (dir === 'descending' ? '↓' : '↑') : '↕';
+    return (
+      <th className={num ? 'num' : undefined} aria-sort={dir}>
+        <button type="button" className={`var-screener-th-btn${active ? ' active' : ''}`} onClick={() => handleHeaderSort(col)}>
+          {label} <span aria-hidden="true">{arrow}</span>
+        </button>
+      </th>
+    );
+  };
 
   return <section className="panel var-screener-panel" aria-label="Var 标的筛选" data-var-screener>
     <div className="section-head">
@@ -592,7 +665,10 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             <select
               id="vs-sort"
               value={filters.sort}
-              onChange={event => updateFilters({ sort: event.target.value as SortMode })}
+              onChange={event => {
+                setTableSort(null);
+                updateFilters({ sort: event.target.value as SortMode });
+              }}
             >
               <option value="score">双低综合分（高→低）</option>
               <option value="spreadAsc">点差（低→高）</option>
@@ -752,15 +828,15 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             <thead>
               <tr>
                 <th>标的</th>
-                <th className="num">{sortBtn('score', '双低分', '↓')}</th>
-                <th className="num">{sortBtn('oiAsc', '总 OI', '↑')}</th>
-                <th className="num">{sortBtn('spreadAsc', `点差（${filters.spreadTier === 'base' ? 'Base' : filters.spreadTier}）`, '↑')}</th>
-                <th className="num">{sortBtn('volumeDesc', '24h 成交', '↓')}</th>
-                <th className="num">标记价</th>
-                <th className="num">{sortBtn('fundingAbsDesc', 'Var 费率', '↓')}</th>
-                <th>{sortBtn('fundingGapDesc', '跨所费差', '↓')}</th>
-                <th>{sortBtn('stabilityDesc', `稳定度（${filters.historyWindow}）`, '↓')}</th>
-                <th className="num">{sortBtn('paybackAsc', '点差回本', '↑')}</th>
+                {sortTh('score', '双低分')}
+                {sortTh('oiAsc', '总 OI')}
+                {sortTh('spreadAsc', `点差（${filters.spreadTier === 'base' ? 'Base' : filters.spreadTier}）`)}
+                {sortTh('volumeDesc', '24h 成交')}
+                {sortTh('markPrice', '标记价')}
+                {sortTh('fundingAbsDesc', 'Var 费率')}
+                {sortTh('fundingGapDesc', '跨所费差', false)}
+                {sortTh('stabilityDesc', `稳定度（${filters.historyWindow}）`, false)}
+                {sortTh('paybackAsc', '点差回本')}
               </tr>
             </thead>
             <tbody>

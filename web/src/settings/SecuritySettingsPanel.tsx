@@ -253,7 +253,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     setMessage({ tone: 'ok', text: `已移除「${label}」。` });
   });
 
-  return <section className="panel" aria-label="安全加固与密钥轮换" data-security-panel>
+  return <section className="panel" id="settings-security" aria-label="安全加固与密钥轮换" data-security-panel>
     <div className="section-head">
       <h2>安全加固与密钥轮换</h2>
       <span className="small-note">
@@ -310,7 +310,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                   第 2 步：输入验证器显示的 6 位验证码
                   <input id="sec-totp-confirm-code" data-totp-confirm-input type="text" inputMode="numeric" maxLength={10} placeholder="123456" value={confirmCode} disabled={busy} onChange={event => setConfirmCode(event.target.value)} />
                 </label>
-                <button type="submit" className="button primary" data-totp-confirm-submit disabled={busy || !confirmCode.trim()}>验证并启用</button>
+                <button type="submit" className="button primary" data-totp-confirm-submit disabled={busy || !confirmCode.trim()} title={!confirmCode.trim() ? '请先输入 6 位验证码' : undefined}>验证并启用</button>
               </form>
             </div> : null}
 
@@ -345,7 +345,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
               <p className="muted">交易模式仅限日常交易，最长 6 小时。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。</p>
               {tradeLeft && idleLeft ? <div data-trading-active>
                 <p>交易模式已开启，剩余 {tradeLeft}。继续空闲 {idleLeft} 后锁定。</p>
-                <button type="button" className="button" data-trading-exit disabled={busy} onClick={exitTradingMode}>退出交易模式</button>
+                <button type="button" className="button secondary" data-trading-exit disabled={busy} onClick={exitTradingMode}>退出交易模式</button>
               </div> : <label className="sec-toggle-row">
                 <input type="checkbox" data-trading-mode checked={startTrading} disabled={busy}
                   onChange={event => setStartTrading(event.target.checked)} />
@@ -388,7 +388,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                   onChange={event => setStepUpInput(event.target.value)}
                 />
               </label>
-              <button type="submit" className="button primary" data-stepup-submit disabled={busy || !stepUpInput.trim()}>
+              <button type="submit" className="button primary" data-stepup-submit disabled={busy || !stepUpInput.trim()} title={!stepUpInput.trim() ? '请先输入验证码或登录密码' : undefined}>
                 {startTrading && sec.stepUp.active ? '验证并开启交易模式' : '验证凭据等操作（5 分钟）'}
               </button>
             </form> : null}
@@ -429,7 +429,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
               热钱包默认周期（天）
               <input id="sec-default-wallet-days" type="text" inputMode="numeric" value={walletDaysDraft ?? String(kr?.summary.defaultWalletCycleDays ?? 180)} disabled={busy} onChange={event => setWalletDaysDraft(event.target.value)} />
             </label>
-            <button type="submit" className="button secondary" disabled={busy || (apiDaysDraft === null && walletDaysDraft === null)}>保存默认周期</button>
+            <button type="submit" className="button secondary" disabled={busy || (apiDaysDraft === null && walletDaysDraft === null)} title={apiDaysDraft === null && walletDaysDraft === null ? '尚未修改默认轮换周期' : undefined}>保存默认周期</button>
           </form>
 
           {kr && kr.items.length > 0 ? <div className="table-wrap">
@@ -439,7 +439,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                   <th>脱敏名称 · 来源</th>
                   <th>类型</th>
                   <th>状态</th>
-                  <th>已使用 / 周期</th>
+                  <th className="num">已使用 / 周期</th>
                   <th>上次轮换 · 下次到期</th>
                   <th>操作</th>
                 </tr>
@@ -496,7 +496,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                 <input id="sec-manual-note" type="text" maxLength={120} placeholder="如：仅现货只读" value={manualNote} disabled={busy} onChange={event => setManualNote(event.target.value)} />
               </label>
               <div>
-                <button type="submit" className="button primary" disabled={busy || !manualLabel.trim()}>添加追踪</button>
+                <button type="submit" className="button primary" disabled={busy || !manualLabel.trim()} title={!manualLabel.trim() ? '请先填写脱敏名称' : undefined}>添加追踪</button>
               </div>
             </form>
           </details>

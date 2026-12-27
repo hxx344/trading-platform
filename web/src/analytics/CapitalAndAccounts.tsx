@@ -11,45 +11,76 @@ const time = new Intl.DateTimeFormat('zh-CN', {
 });
 const when = (n?: number | null) => n != null && Number.isFinite(n) ? time.format(n) : '—';
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
-const tone = (n: number) => n > 0 ? 'an-up' : n < 0 ? 'an-down' : 'an-mono';
+const tone = (n: number | null | undefined) => n == null || !Number.isFinite(n) || n === 0 ? '' : n > 0 ? 'an-up' : 'an-down';
+
+type EffSortKey = 'score' | 'netUsd' | 'trades' | 'principalUsd' | 'returnPct' | 'simpleAnnualPct' | 'realizedDrawdownUsd' | 'grossPnlUsd' | 'turnoverUsd' | 'afterFeesUsd';
 
 function RankTable({ rows, principal }: { rows: StrategyAttributionRow[]; principal: boolean }) {
-  const ranked = rows.flatMap(row => {
+  const [sort, setSort] = useState<{ key: EffSortKey; dir: 'desc' | 'asc' }>({ key: 'score', dir: 'desc' });
+  const base = rows.flatMap(row => {
     const score = principal ? row.efficiency?.dailyPer10k :
       row.grossPnlUsd != null && row.turnoverUsd && row.turnoverUsd > 0 ? 10_000 * row.grossPnlUsd / row.turnoverUsd : null;
     return score != null && Number.isFinite(score) ? [{ row, score }] : [];
-  }).sort((a, b) => b.score - a.score);
-  if (!ranked.length) return <p className="an-book-empty">{principal
+  });
+  if (!base.length) return <p className="an-book-empty">{principal
     ? '本期没有本金、持有时长和费用都齐全的实盘平仓记录。'
     : '本期没有同时核清成交额和已平毛额的策略。'}</p>;
+  const valOf = (item: { row: StrategyAttributionRow; score: number }, key: EffSortKey): number => {
+    const e = item.row.efficiency;
+    switch (key) {
+      case 'score': return item.score;
+      case 'netUsd': return e?.netUsd ?? -Infinity;
+      case 'trades': return e?.trades ?? -Infinity;
+      case 'principalUsd': return e?.principalUsd ?? -Infinity;
+      case 'returnPct': return e?.returnPct ?? -Infinity;
+      case 'simpleAnnualPct': return e?.simpleAnnualPct ?? -Infinity;
+      case 'realizedDrawdownUsd': return e?.realizedDrawdownUsd ?? -Infinity;
+      case 'grossPnlUsd': return item.row.grossPnlUsd ?? -Infinity;
+      case 'turnoverUsd': return item.row.turnoverUsd ?? -Infinity;
+      case 'afterFeesUsd': return item.row.afterFeesUsd ?? -Infinity;
+    }
+  };
+  const ranked = [...base].sort((a, b) => {
+    const diff = valOf(b, sort.key) - valOf(a, sort.key);
+    return sort.dir === 'desc' ? diff : -diff;
+  });
+  const toggle = (key: EffSortKey) => setSort(prev => prev.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+  const ariaOf = (key: EffSortKey): 'ascending' | 'descending' | 'none' => sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  const headBtn = (key: EffSortKey, label: string) => (
+    <th className="num" aria-sort={ariaOf(key)}>
+      <button type="button" className={`an-sort-btn${sort.key === key ? ' active' : ''}`} onClick={() => toggle(key)}>
+        {label}<span>{sort.key === key ? (sort.dir === 'desc' ? '↓' : '↑') : '↕'}</span>
+      </button>
+    </th>
+  );
   return <div className="table-wrap">
     <table className="data an-book-table" data-efficiency-table="">
       <thead><tr>
-        <th>顺位</th><th>策略</th><th className="num">{principal ? '每万美元日收益' : '每万美元成交毛额'}</th>
+        <th>顺位</th><th>策略</th>{headBtn('score', principal ? '每万美元日收益' : '每万美元成交毛额')}
         {principal ? <>
-          <th className="num">已平净额</th><th className="num">回合</th><th className="num">累计投入</th>
+          {headBtn('netUsd', '已平净额')}{headBtn('trades', '回合')}{headBtn('principalUsd', '累计投入')}
           <th className="num">本金日</th><th className="num">平均占用</th><th className="num">峰值占用</th>
-          <th className="num">投入回报</th><th className="num">简单年化</th><th className="num">已实现最大回撤</th>
+          {headBtn('returnPct', '投入回报')}{headBtn('simpleAnnualPct', '简单年化')}{headBtn('realizedDrawdownUsd', '已实现最大回撤')}
         </> : <>
-          <th className="num">已平毛额</th><th className="num">成交额</th><th className="num">交易费</th>
-          <th className="num">扣交易费后</th><th className="num">已结资金费</th>
+          {headBtn('grossPnlUsd', '已平毛额')}{headBtn('turnoverUsd', '成交额')}<th className="num">交易费</th>
+          {headBtn('afterFeesUsd', '扣交易费后')}<th className="num">已结资金费</th>
         </>}
       </tr></thead>
       <tbody>{ranked.map(({ row: r, score }, i) => {
         const e = r.efficiency;
         return <tr key={r.module}>
           <td>{i + 1}</td><th scope="row"><a href={r.href}>{r.label}</a></th>
-          <td className={'num ' + tone(score)}>{formatSignedUsd(score)}</td>
+          <td className={`num ${tone(score)}`}>{formatSignedUsd(score)}</td>
           {principal && e ? <>
-            <td className="num">{formatSignedUsd(e.netUsd)}</td><td className="num">{e.trades}</td>
+            <td className={`num ${tone(e.netUsd)}`}>{formatSignedUsd(e.netUsd)}</td><td className="num">{e.trades}</td>
             <td className="num">{formatUsd(e.principalUsd)}</td><td className="num">{number.format(e.capitalDays)}</td>
             <td className="num">{formatUsd(e.averageUsd)}</td><td className="num">{formatUsd(e.peakUsd)}</td>
-            <td className="num">{formatSignedPct(e.returnPct)}</td><td className="num">{formatSignedPct(e.simpleAnnualPct)}</td>
+            <td className={`num ${tone(e.returnPct)}`}>{formatSignedPct(e.returnPct)}</td><td className={`num ${tone(e.simpleAnnualPct)}`}>{formatSignedPct(e.simpleAnnualPct)}</td>
             <td className="num">{formatUsd(e.realizedDrawdownUsd)}</td>
           </> : <>
-            <td className="num">{formatSignedUsd(r.grossPnlUsd)}</td><td className="num">{formatUsd(r.turnoverUsd)}</td>
-            <td className="num">{formatUsd(r.feesUsd)}</td><td className="num">{formatSignedUsd(r.afterFeesUsd)}</td>
-            <td className="num">{formatSignedUsd(r.fundingUsd)}</td>
+            <td className={`num ${tone(r.grossPnlUsd)}`}>{formatSignedUsd(r.grossPnlUsd)}</td><td className="num">{formatUsd(r.turnoverUsd)}</td>
+            <td className="num">{formatUsd(r.feesUsd)}</td><td className={`num ${tone(r.afterFeesUsd)}`}>{formatSignedUsd(r.afterFeesUsd)}</td>
+            <td className={`num ${tone(r.fundingUsd)}`}>{formatSignedUsd(r.fundingUsd)}</td>
           </>}
         </tr>;
       })}</tbody>
@@ -103,8 +134,8 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
           <th className="num">扣交易费后</th><th className="num">当前浮盈亏</th>
           <th className="num">当前初始保证金</th><th>持仓采样（北京）</th></tr></thead>
         <tbody>{source.map(r => <tr key={r.module}><th scope="row"><a href={r.href}>{r.label}</a></th>
-          <td className="num">{formatUsd(r.turnoverUsd)}</td><td className="num">{formatSignedUsd(r.grossPnlUsd)}</td>
-          <td className="num">{formatSignedUsd(r.afterFeesUsd)}</td><td className="num">{formatSignedUsd(r.unrealizedUsd)}</td>
+          <td className="num">{formatUsd(r.turnoverUsd)}</td><td className={`num ${tone(r.grossPnlUsd)}`}>{formatSignedUsd(r.grossPnlUsd)}</td>
+          <td className={`num ${tone(r.afterFeesUsd)}`}>{formatSignedUsd(r.afterFeesUsd)}</td><td className={`num ${tone(r.unrealizedUsd)}`}>{formatSignedUsd(r.unrealizedUsd)}</td>
           <td className="num">{formatUsd(r.marginUsd)}</td><td>{when(r.sampledAt)}</td></tr>)}</tbody>
       </table></div>}
       {!!holdings.length && <>
@@ -138,7 +169,7 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
           <th className="num">成交额</th><th className="num">已平毛额</th><th>成交证据</th><th>最近任务前缀 / 腿序</th>
         </tr></thead><tbody>{legs.map(({ r, b }, i) => <tr key={i}><td>{r.label}</td><td>{b.account}</td><td>{b.contract}</td>
           <td>{b.side === 'long' ? '多' : '空'}</td><td className="num">{b.held}</td><td className="num">{b.cost ?? '—'}</td>
-          <td className="num">{formatUsd(b.turnoverUsd)}</td><td className="num">{formatSignedUsd(b.grossUsd)}</td>
+          <td className="num">{formatUsd(b.turnoverUsd)}</td><td className={`num ${tone(b.grossUsd)}`}>{formatSignedUsd(b.grossUsd)}</td>
           <td>{b.uncertain ? '待核' : '已核'}</td><td>{b.references?.join('、') || '—'}</td></tr>)}</tbody></table></div>
         <p className="an-book-copy">数量沿用原合约单位，金额以美元计。账户别名只在本次报表和对应账本内有效。缺失值以「—」表示。</p>
       </details>}

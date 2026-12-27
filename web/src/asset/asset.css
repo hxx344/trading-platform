@@ -105,9 +105,9 @@
 .asset-desk [data-slot=tabs-trigger][data-state=active] { background: var(--card); color: var(--primary) }
 @media (max-width: 600px) { .asset-desk .button, .asset-desk .icon-button, .asset-desk .text-button { min-height: 40px } .asset-desk .icon-button { width: 40px; height: 40px } }
 
-/* 资产终端：汇总在标签上方，走势与实际持有并排。 */
-.asset-desk .ledger-head { display: flex; align-items: center; gap: var(--space-sm); min-height: 44px; border-bottom: 1px solid var(--border) }
-.asset-desk .ledger-title { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+/* 资产终端：页头与子页签固定在最上方防切页跳动，总览汇总紧随其下。 */
+.asset-desk .ledger-head { display: flex; align-items: center; gap: var(--space-sm); min-height: 44px; border-bottom: 1px solid var(--border); flex-wrap: wrap }
+.asset-desk .ledger-title { font-size: 1.25rem; font-weight: 650; color: var(--foreground); margin-right: var(--space-xs); white-space: nowrap }
 .asset-desk .ledger-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none }
 .asset-desk .ledger-tabs::-webkit-scrollbar { display: none }
 .asset-desk .ledger-tabs button { display: flex; align-items: center; gap: 7px; height: 44px; padding: 0 var(--space-md); flex-shrink: 0; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted-foreground); font-size: 13px; white-space: nowrap; transition: color .15s ease }
@@ -116,6 +116,7 @@
 .asset-desk .ledger-tabs button:focus-visible { outline-offset: -2px }
 .asset-desk .count-chip { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--surface-3); color: var(--muted-foreground); font-size: 11px; font-weight: 500; font-family: var(--font-ui); vertical-align: 1px }
 .asset-desk .ledger-head-meta { display: flex; align-items: center; gap: var(--space-sm); margin-left: auto; flex-shrink: 0; font-size: 12px; color: var(--subtle-foreground) }
+.asset-desk .sync-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--radius-pill); border: 1px solid var(--info-border); background: var(--info-soft); color: var(--info); font-size: 11px; font-weight: 500; white-space: nowrap }
 .asset-desk .ledger-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--card); font-size: 12px; line-height: 1.5; color: var(--muted-foreground) }
 .asset-desk .strip-title { display: inline-flex; align-items: center; gap: 6px; color: var(--warning); font-weight: 550; white-space: nowrap }
 .asset-desk .strip-item { padding-left: 12px; border-left: 1px solid var(--input); overflow-wrap: anywhere }
@@ -128,7 +129,7 @@
 .asset-desk .import-notice > div { flex: 1; min-width: 0 }
 .asset-desk .import-notice strong { color: var(--foreground); font-weight: 600 }
 .asset-desk .ledger-kpis, .asset-desk .ledger-secondary { display: grid; container-type: inline-size }
-.asset-desk .ledger-kpis { grid-template-columns: 1.1fr 1fr 1fr .9fr; background: var(--surface-1) }
+.asset-desk .ledger-kpis { grid-template-columns: 1.1fr 1fr 1fr .9fr; background: var(--surface-1); margin-top: var(--space-sm) }
 .asset-desk .ledger-secondary { grid-template-columns: repeat(3, minmax(0, 1fr)) }
 .asset-desk .kpi { min-width: 0; padding: var(--space-md) var(--space-lg); border-right: 1px solid var(--border) }
 .asset-desk .kpi:last-child { border-right: 0 }
@@ -269,6 +270,8 @@
 /* A-2 写入表单：复制自工作台 modules/asset/app/globals.css（0014655）第 108、109、110、115、178、207、256–257、345 行，规则不改，加 .asset-desk 前缀 */
 .asset-desk .form-grid .checkbox-label { display: flex; align-items: center; gap: 10px; min-height: 36px }
 .asset-desk .button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground) }
+.asset-desk .button.danger { background: var(--error-soft); border-color: var(--error-border); color: var(--error); font-weight: 600 }
+.asset-desk .button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--error) 22%, transparent); border-color: var(--error) }
 .asset-desk .form-grid { display: grid; gap: 14px }
 .asset-desk .form-grid label { font-size: .875rem; display: grid; gap: 8px }
 .asset-desk .form-grid input { width: 100%; border: 1px solid var(--input); padding: 8px 12px; border-radius: 6px; background: var(--card); min-height: 40px }

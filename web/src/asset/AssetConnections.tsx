@@ -3,8 +3,9 @@
 // writes go to this service (/api/asset/connections*, /api/asset/aster-accounts/*, docs/asset.md A-3) and share the
 // page's one-write-at-a-time writer; Var's 测试访问 diagnostic is left out (docs/asset.md lists it). The EVM 钱包 card
 // (/api/asset/evm-wallets/*) is this service's own and has no workbench counterpart.
-import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { TriangleAlert, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { insecurePage } from '../page-transport.ts';
 import { newRequestId } from '../shared/request-ids.ts';
 import { ASSET_SYNC_STALE_MS, evmWalletSyncState, isTimestampStale, money, stamp } from './asset-format.ts';
 import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, connectionCredentials, pendingText, type ConnectionExchange, type CardExchange, type DirectCardExchange, type BitgetMode } from './asset-connection-form.ts';
@@ -62,6 +63,16 @@ const PANEL_HELP: Record<DirectCardExchange, string> = {
 
 const REGIONS = [['global', '国际站'], ['nl', '荷兰'], ['tr', '土耳其'], ['kz', '哈萨克斯坦'], ['ge', '格鲁吉亚'], ['ae', '阿联酋'], ['eu', '欧洲']] as const;
 const ADDRESS_PATTERN = '\\s*0x[0-9a-fA-F]{40}\\s*';
+
+function InsecureTransportNotice() {
+  if (typeof window === 'undefined' || !insecurePage(window.location)) return null;
+  return (
+    <p className="notice" role="status">
+      <TriangleAlert size={15} aria-hidden="true" />
+      <span>当前页面通过未加密的明文 HTTP 打开（非本机回环或 Tailscale 隧道），录入的密钥在传输途中可能被截获。建议改用 HTTPS、SSH 端口转发或 Tailscale 访问后再填写。</span>
+    </p>
+  );
+}
 
 type Props = {
   connections: Ledger['connections'];
@@ -152,6 +163,7 @@ function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, on
   return <section ref={panel} className="panel edit-panel connect-panel" aria-label={'连接 ' + CONNECTION_NAMES[exchange]}>
     <h2>连接 {CONNECTION_NAMES[exchange]}</h2>
     <p className="help">{PANEL_INTRO[exchange]}</p>
+    {exchange !== 'hyperliquid' && exchange !== 'rh-lighter' ? <InsecureTransportNotice /> : null}
     <form className="form-grid" onSubmit={event => { event.preventDefault(); submit(); }}>
       {exchange === 'bitget' ? <label>账户模式<select value={accountMode} onChange={event => setAccountMode(event.target.value === 'classic' ? 'classic' : 'uta')}>
         <option value="uta">统一账户（UTA）</option><option value="classic">经典账户</option></select></label> : null}
@@ -191,7 +203,7 @@ function AsterAccounts({ accounts, now, writer }: { accounts: AsterAccount[]; no
       <h3>移除 {removing.name}</h3>
       <p className="help">删除此账号的连接和已保存私钥，其资产将不再计入当前汇总。过往日期的快照保留，今天的快照会更新。</p>
       {writer.errorOf(ASTER_DELETE_PATH) ? <p className="error-text" role="alert">{writer.errorOf(ASTER_DELETE_PATH)}</p> : null}
-      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={() => setRemoving(null)}>取消</button><button type="button" className="button primary" disabled={writer.busy} onClick={() => void writer.run(ASTER_DELETE_PATH, { id: removing.id, action: 'remove' }, () => setRemoving(null))}>确认移除</button></div>
+      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={() => setRemoving(null)}>取消</button><button type="button" className="button danger" disabled={writer.busy} onClick={() => void writer.run(ASTER_DELETE_PATH, { id: removing.id, action: 'remove' }, () => setRemoving(null))}>确认移除</button></div>
     </section> : null}
     {accounts.length === 0 ? <p className="help section-note">尚未添加账号。首次连接成功后，以账户余额替换原表 Aster 估值。</p> : <div className="aster-account-list">{accounts.map(account => {
       const unknown = account.value === null;
@@ -216,6 +228,7 @@ function AsterForm({ editing, account, writer, onClose }: { editing: Editing; ac
   return <section ref={panel} className="edit-panel aster-form" aria-label={editing.existing ? '更新 Aster 账号' : '新增 Aster 账号'}>
     <h3>{editing.existing ? '更新 Aster 账号' : '新增 Aster 账号'}</h3>
     <p className="help">验证钱包与余额后加密保存。私钥仅用于服务端签名，程序仅查询余额。</p>
+    <InsecureTransportNotice />
     <form className="form-grid" onSubmit={event => { event.preventDefault(); void writer.run(path, { id: editing.id, name: name.trim(), walletAddress: address.trim(), privateKey: secret.trim(), includeSpot }, onClose); }}>
       <label>账号名称<input maxLength={40} required value={name} onChange={event => setName(event.target.value)} placeholder="例如：主账号、备用账号" /></label>
       <label>API 钱包地址<input autoComplete="off" spellCheck={false} autoCapitalize="none" placeholder="0x…" required value={address} onChange={event => setAddress(event.target.value)} /></label>
@@ -299,7 +312,7 @@ function EvmWallets({ view, now, writer }: { view: EvmWalletsView; now: number; 
       <h3>删除 {panel.wallet.name}</h3>
       <p className="help">删除该地址及其估值，汇总行不再计入它；删完最后一个地址时汇总行一并删除。过往日期的快照保留，今天的快照会更新。</p>
       {writer.errorOf(EVM_DELETE_PATH) ? <p className="error-text" role="alert">{writer.errorOf(EVM_DELETE_PATH)}</p> : null}
-      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={close}>取消</button><button type="button" className="button primary" disabled={writer.busy} onClick={() => void writer.run(EVM_DELETE_PATH, { id: panel.wallet.id }, close)}>确认删除</button></div>
+      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={close}>取消</button><button type="button" className="button danger" disabled={writer.busy} onClick={() => void writer.run(EVM_DELETE_PATH, { id: panel.wallet.id }, close)}>确认删除</button></div>
     </section> : null}
     {wallets.length === 0 ? <p className="help section-note">{key.configured ? '尚未添加地址。' : '先保存 Zerion API Key（在 Zerion 开发者后台免费注册），再添加地址。'}</p> : <div className="aster-account-list">{wallets.map(wallet => {
       const unknown = wallet.value === null;
@@ -326,6 +339,7 @@ function EvmKeyForm({ configured, writer, onClose }: { configured: boolean; writ
   return <section ref={panel} className="edit-panel aster-form" aria-label={configured ? '更换 Zerion API Key' : '保存 Zerion API Key'}>
     <h3>{configured ? '更换 Zerion API Key' : '保存 Zerion API Key'}</h3>
     <p className="help">先向 Zerion 验证该 Key，通过后加密保存；保存后所有地址在下一轮同步时重新读取。</p>
+    <InsecureTransportNotice />
     <form className="form-grid" onSubmit={event => { event.preventDefault(); void writer.run(EVM_KEY_PATH, { apiKey: apiKey.trim() }, onClose); }}>
       <label>Zerion API Key<input type="password" autoComplete="off" spellCheck={false} autoCapitalize="none" required minLength={8} maxLength={256} value={apiKey} onChange={event => setApiKey(event.target.value)} /></label>
       <p className="help">免费档（Developer）即可；页面与接口只显示 Key 的末 4 位。</p>

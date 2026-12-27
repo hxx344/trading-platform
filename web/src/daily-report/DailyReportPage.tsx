@@ -1,6 +1,7 @@
 // Platform-wide daily AI report page (#/daily-report): displays archived reports with server-exact net-worth daily
 // changes, manages the dedicated Feishu daily-report robot (webhook + optional secret + test card), controls UTC+8
 // daily scheduling with optimistic locking (L089), and supports manual trigger / cancellation.
+import { ChevronDown } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import './daily-report.css';
 import { api, ApiError } from '../api.ts';
@@ -169,12 +170,17 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
     return false;
   }, [onExpired]);
 
+  const scrollToReportTop = () => {
+    document.querySelector('[data-daily-report-detail]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const handleSelectReport = useCallback(async (id: string) => {
     if (busyRef.current !== null && busyRef.current !== 'load-report') return;
     cancelReportLoad();
     if (data?.latest && data.latest.id === id) {
       setSelectedId(null);
       setSelectedRecord(null);
+      scrollToReportTop();
       return;
     }
     const seq = ++selectSeqRef.current;
@@ -190,6 +196,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       if (!mountedRef.current || seq !== selectSeqRef.current) return;
       setSelectedId(record.id);
       setSelectedRecord(record);
+      scrollToReportTop();
     } catch (error) {
       if (!mountedRef.current || seq !== selectSeqRef.current || controller.signal.aborted) return;
       if (handleAuthError(error)) return;
@@ -505,7 +512,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
   };
 
   return <div className="feature-stack dr-stack" data-daily-report>
-    <section className="panel dr-panel">
+    <section className="panel dr-panel" data-daily-report-detail>
       <div className="section-head">
         <div>
           <h2>AI 每日汇报</h2>
@@ -516,6 +523,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
             type="button"
             className="button primary"
             disabled={!data.available || Boolean(data.running) || busy !== null}
+            title={!data.available ? '每日汇报存储不可用' : data.running ? '已有汇报任务正在生成中' : busy !== null ? '操作处理中，请稍候' : undefined}
             onClick={() => void handleRun()}
           >
             {busy === 'run' ? '提交中…' : data.running ? '生成中…' : '立即生成'}
@@ -523,14 +531,14 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           {data.running ? (
             <button
               type="button"
-              className="button"
+              className="button secondary"
               disabled={busy !== null}
               onClick={() => void handleCancel()}
             >
               {busy === 'cancel' ? '中止中…' : '中止生成'}
             </button>
           ) : null}
-          <button type="button" className="button" disabled={busy !== null} onClick={() => void resource.refresh()}>刷新</button>
+          <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void resource.refresh()}>刷新</button>
         </div>
       </div>
 
@@ -586,7 +594,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       </div>
     </section>
 
-    <section className="panel dr-panel">
+    <section className="panel dr-panel" data-daily-report-detail>
       <div className="section-head">
         <div>
           <h2>{activeReport ? `日报详情 · ${activeReport.reportDate}` : '最新日报'}</h2>
@@ -610,14 +618,15 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
             </span>
             <button
               type="button"
-              className="button"
+              className="button secondary"
               disabled={!data.robot.configured || busy !== null}
+              title={!data.robot.configured ? '请先在下方配置独立飞书日报机器人' : busy !== null ? '操作处理中，请稍候' : undefined}
               onClick={() => void handleResend(activeReport.id)}
             >
               {busy === 'resend' ? '推送中…' : '重发到飞书'}
             </button>
             {selectedId ? (
-              <button type="button" className="button" disabled={busy !== null} onClick={handleReturnLatest}>回到最新</button>
+              <button type="button" className="button secondary" disabled={busy !== null} onClick={handleReturnLatest}>回到最新</button>
             ) : null}
           </div>
         ) : null}
@@ -827,9 +836,9 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
                         <td className={`r mono ${row.netUsd !== null ? (row.netUsd > 0 ? 'profit' : row.netUsd < 0 ? 'loss' : '') : ''}`}>
                           {formatUsd(row.netUsd, true)}
                         </td>
-                        <td className="r mono">{formatUsd(row.realizedUsd, true)}</td>
-                        <td className="r mono">{formatUsd(row.unrealizedUsd, true)}</td>
-                        <td className="r mono">{formatUsd(row.fundingUsd, true)}</td>
+                        <td className={`r mono ${row.realizedUsd !== null ? (row.realizedUsd > 0 ? 'profit' : row.realizedUsd < 0 ? 'loss' : '') : ''}`}>{formatUsd(row.realizedUsd, true)}</td>
+                        <td className={`r mono ${row.unrealizedUsd !== null ? (row.unrealizedUsd > 0 ? 'profit' : row.unrealizedUsd < 0 ? 'loss' : '') : ''}`}>{formatUsd(row.unrealizedUsd, true)}</td>
+                        <td className={`r mono ${row.fundingUsd !== null ? (row.fundingUsd > 0 ? 'profit' : row.fundingUsd < 0 ? 'loss' : '') : ''}`}>{formatUsd(row.fundingUsd, true)}</td>
                         <td className="dr-msg-cell">{row.note ?? '--'}</td>
                       </tr>
                     ))}
@@ -956,8 +965,11 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           <h2>独立飞书日报机器人</h2>
           <p className="muted">专用群自定义机器人，单独存放在数据目录 <code>daily-report-robot.json</code>（权限 600），与告警/定时摘要机器人完全隔离。</p>
         </div>
-        <span className={`dr-pill ${data.robot.configured ? 'ok' : 'warn'}`}>
-          {data.robot.configured ? '已配置' : '未配置'}
+        <span className="dr-summary-right">
+          <span className={`dr-pill ${data.robot.configured ? 'ok' : 'warn'}`}>
+            {data.robot.configured ? '已配置' : '未配置'}
+          </span>
+          <ChevronDown size={15} className="dr-chevron" aria-hidden="true" />
         </span>
       </summary>
       <div className="dr-details-body">
@@ -1036,11 +1048,11 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           <button type="button" className="button primary" disabled={busy !== null} onClick={() => void handleSaveRobot()}>
             {busy === 'save-robot' ? '保存中…' : '保存机器人'}
           </button>
-          <button type="button" className="button" disabled={!data.robot.configured || busy !== null} onClick={() => void handleTestRobot()}>
+          <button type="button" className="button secondary" disabled={!data.robot.configured || busy !== null} title={!data.robot.configured ? '请先保存 Webhook 后再测试' : undefined} onClick={() => void handleTestRobot()}>
             {busy === 'test-robot' ? '发送中…' : '发送测试卡片'}
           </button>
           {data.robot.configured ? (
-            <button type="button" className="button" disabled={busy !== null} onClick={() => void handleRemoveRobot()}>
+            <button type="button" className="button danger" disabled={busy !== null} onClick={() => void handleRemoveRobot()}>
               {busy === 'remove-robot' ? '移除中…' : '移除机器人'}
             </button>
           ) : null}
@@ -1054,14 +1066,17 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           <h2>定时计划与模型设置</h2>
           <p className="muted">默认每天 12:00 UTC+8 执行；支持微调时间、内容开关与模型参数。</p>
         </div>
-        <span className="dr-pill">版本 r{data.revision}</span>
+        <span className="dr-summary-right">
+          <span className="dr-pill">版本 r{data.revision}</span>
+          <ChevronDown size={15} className="dr-chevron" aria-hidden="true" />
+        </span>
       </summary>
       {editor ? (
         <div className="dr-details-body">
           {remoteChanged || settingsConflict ? (
             <div className="dr-banner warn">
               <span>设置已被其他会话更新（当前服务端版本 r{data.revision}）。</span>
-              <button type="button" className="button" disabled={busy !== null} onClick={() => void handleReloadSettings()}>
+              <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleReloadSettings()}>
                 {busy === 'reload-settings' ? '载入中…' : '载入最新设置'}
               </button>
             </div>
@@ -1161,13 +1176,14 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           {settingsError ? <div className="dr-notice error">{settingsError}</div> : null}
 
           <div className="dr-actions-row">
-            <button type="button" className="button primary" disabled={!dirty || !data.available || busy !== null} onClick={() => void handleSaveSettings()}>
+            <button type="button" className="button primary" disabled={!dirty || !data.available || busy !== null} title={!data.available ? '每日汇报存储不可用' : !dirty ? '尚未修改定时与模型参数' : undefined} onClick={() => void handleSaveSettings()}>
               {busy === 'save-settings' ? '保存中…' : '保存设置'}
             </button>
             <button
               type="button"
-              className="button"
+              className="button secondary"
               disabled={!dirty || busy !== null}
+              title={!dirty ? '当前无待撤销的修改' : undefined}
               onClick={() => {
                 settingsEditSeqRef.current += 1;
                 setEditor(prev => prev ? { ...prev, draft: dailySettingsToDraft(prev.baseSettings) } : prev);
@@ -1187,7 +1203,10 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           <h2>历史日报归档、昨日记忆与运行日志</h2>
           <p className="muted">保留最近 90 份日报与 60 条运行记录；点击任意历史日报可在上方查看全文。</p>
         </div>
-        <span className="dr-pill">{data.reports.length} 份归档</span>
+        <span className="dr-summary-right">
+          <span className="dr-pill">{data.reports.length} 份归档</span>
+          <ChevronDown size={15} className="dr-chevron" aria-hidden="true" />
+        </span>
       </summary>
       <div className="dr-details-body">
         <div className="dr-history-block">
@@ -1222,7 +1241,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
                       <td><span className={`dr-pill ${item.deliveryStatus === 'sent' ? 'ok' : item.deliveryStatus === 'failed' ? 'err' : ''}`}>{DAILY_DELIVERY_LABEL[item.deliveryStatus]}</span></td>
                       <td className="dr-msg-cell">{item.headline}</td>
                       <td>
-                        <button type="button" className="button" disabled={busy !== null} onClick={() => void handleSelectReport(item.id)}>
+                        <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleSelectReport(item.id)}>
                           {activeReport?.id === item.id ? '当前' : '查看'}
                         </button>
                       </td>

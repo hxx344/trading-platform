@@ -66,7 +66,7 @@ export function TokenRegimeHeader({
           </details>
           <button
             type="button"
-            className="button ghost"
+            className="button secondary"
             disabled={stateStale || savingSampling || !data.storageAvailable}
             onClick={() => onToggleSampling(!data.samplingEnabled)}
           >
@@ -74,7 +74,7 @@ export function TokenRegimeHeader({
           </button>
           <button
             type="button"
-            className="button ghost"
+            className="button secondary"
             disabled={stateStale || refreshing || savingSampling || !data.samplingEnabled}
             onClick={onRefresh}
           >

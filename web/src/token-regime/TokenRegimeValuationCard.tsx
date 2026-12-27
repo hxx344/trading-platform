@@ -103,7 +103,7 @@ export function TokenRegimeValuationCard({
                   <td>
                     <button
                       type="button"
-                      className="button ghost"
+                      className="button danger"
                       aria-label="删除解锁事件"
                       disabled={deletingUnlockId !== null || !storageAvailable}
                       onClick={() => onDeleteUnlock(u.id)}

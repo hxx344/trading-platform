@@ -15,7 +15,7 @@ import { cmp } from './decimal.ts';
 export type VenueErrorKind = 'not-sent' | 'rejected' | 'uncertain' | 'read-failed';
 export class VenueError extends Error {
   readonly kind: VenueErrorKind;
-  readonly reasonCode?: 'price_moved' | 'quote_unavailable' | 'pre_send_transient';
+  readonly reasonCode?: 'price_moved' | 'quote_unavailable' | 'pre_send_transient' | 'binance_position_limit';
   constructor(kind: VenueErrorKind, message: string, options?: { reasonCode?: VenueError['reasonCode'] }) {
     super(message);
     this.kind = kind;
@@ -236,9 +236,24 @@ export interface NativePositionsOptions extends CallOptions {
   symbols?: readonly string[];
 }
 
+export interface BinanceCapacity {
+  leverage: number;
+  maxNotional: string;
+  isolated: boolean;
+  markPrice: string;
+}
+export interface BinanceTier { leverage: number; cap: string }
+export interface BinanceLeverage {
+  read(binding: AccountBinding, symbol: string, options: CallOptions): Promise<BinanceCapacity>;
+  tiers(binding: AccountBinding, symbol: string, options: CallOptions): Promise<BinanceTier[]>;
+  /** Only the native opening executor may lower a checked symbol's leverage. Always read back before trading. */
+  lower(binding: AccountBinding, symbol: string, expected: BinanceCapacity, target: number, options: SendOptions): Promise<void>;
+}
+
 export interface VenueConnector {
   readonly venue: Venue;
   readonly capabilities: ConnectorCapabilities;
+  readonly binanceLeverage?: BinanceLeverage;
   /** False when dynamic credentials/session for this venue are currently unavailable. */
   available?(): boolean;
   /** Called inside a fenced job acceptance. Must not write to the executor. */

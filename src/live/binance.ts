@@ -6,6 +6,7 @@ import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
 import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
+import type { BinanceLeverage } from '../connector.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
 import { ShapeError, amount, cacheBounded, checkedOrderId, describe, firstTimestamp, hedgeClose, identifier, list, maskAccountId, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, isPlainCodeMsgRefusal, sameLiveCredentials, validCredentials, type LiveCredentials } from './values.ts';
@@ -71,6 +72,9 @@ function endpoints(accountMode: string) {
     identity: at('/api/v3/account', 'GET', SPOT_HOST),
     permissions: at('/sapi/v1/account/apiRestrictions', 'GET', SPOT_HOST),
     config: at(`${prefix}/accountConfig`),
+    symbolConfig: at(`${prefix}/symbolConfig`),
+    brackets: at(`${prefix}/leverageBracket`),
+    leverage: at(`${prefix}/leverage`, 'POST'),
     account: at(portfolio ? '/papi/v1/account' : '/fapi/v3/account'),
     balance: at('/papi/v1/balance'),
     positions: at(portfolio ? `${prefix}/positionRisk` : '/fapi/v3/positionRisk'),
@@ -225,7 +229,10 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
           modes.delete(bindingKey(binding));
         }
         const priceMoved = fokRejected || endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024);
-        throw new VenueError('rejected', failure.message, priceMoved ? { reasonCode: 'price_moved' } : undefined);
+        const positionLimit = reply.status === 400 && failure.code === -2027 && endpoint.method === 'POST'
+          && endpoint.path.endsWith('/order') && !!params.newClientOrderId;
+        throw new VenueError('rejected', failure.message, positionLimit ? { reasonCode: 'binance_position_limit' }
+          : priceMoved ? { reasonCode: 'price_moved' } : undefined);
       }
       throw new VenueError(mutation ? 'uncertain' : 'read-failed', failure.message);
     }
@@ -450,7 +457,76 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     requestValidityMs: 10_000,
   };
 
+  function leverageNumber(value: unknown): number {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 1000) throw new ShapeError('杠杆倍数无效');
+    return value;
+  }
+  function tierAmount(value: unknown, name: string): string {
+    return amount(Number.isSafeInteger(value) ? String(value) : value, name, 'nonnegative');
+  }
+  function symbolRow(raw: unknown, symbol: string) {
+    const rows = Array.isArray(raw) ? raw : [raw];
+    const row = record(rows[0], '合约杠杆');
+    if (rows.length !== 1 || row.symbol !== symbol) throw new ShapeError('合约杠杆与请求不一致');
+    return row;
+  }
+  async function leverageConfig(binding: AccountBinding, symbol: string, signal: AbortSignal) {
+    if (!nativeSpreads || !isNativeSymbol(symbol)) throw new ShapeError('只能读取原生跨所合约的杠杆');
+    const [uid, raw] = await Promise.all([
+      readIdentity(binding, signal),
+      signed(binding, endpoints(binding.accountMode).symbolConfig, { symbol }, { signal }),
+    ]);
+    if (uid !== binding.accountId) throw new ShapeError('账户身份不符');
+    const row = symbolRow(raw, symbol);
+    if (row.marginType !== 'CROSSED' && row.marginType !== 'ISOLATED') throw new ShapeError('保证金模式无效');
+    return { leverage: leverageNumber(row.leverage), maxNotional: tierAmount(row.maxNotionalValue, '最大名义额'), isolated: row.marginType === 'ISOLATED' };
+  }
+  const binanceLeverage: BinanceLeverage = {
+    read: (binding, symbol, { signal }) => reading(async () => {
+      if (!isNativeSymbol(symbol)) throw new ShapeError('原生跨所合约无效');
+      const [config, mark] = await Promise.all([
+        leverageConfig(binding, symbol, signal),
+        publicRead('/fapi/v1/premiumIndex', { symbol }, signal),
+      ]);
+      const row = symbolRow(mark, symbol);
+      const age = now() + offset - millis(row.time, '标记价格时间');
+      if (age < -2000 || age > 10_000) throw new ShapeError('标记价格已失效');
+      return { ...config, markPrice: amount(row.markPrice, '标记价格') };
+    }),
+    tiers: (binding, symbol, { signal }) => reading(async () => {
+      if (!isNativeSymbol(symbol)) throw new ShapeError('原生跨所合约无效');
+      const raw = await signed(binding, endpoints(binding.accountMode).brackets, { symbol }, { signal });
+      const rows = list(symbolRow(raw, symbol).brackets, '杠杆档位', 256);
+      if (!rows.length) throw new ShapeError('杠杆档位为空');
+      let previous = '0', previousLeverage = Infinity;
+      // These are the account-specific caps. Do not multiply by notionalCoef again.
+      return rows.map((item, index) => {
+        const row = record(item, '杠杆档位');
+        const cap = tierAmount(row.notionalCap, '档位上限'), leverage = leverageNumber(row.initialLeverage);
+        if (row.bracket !== index + 1 || cmp(tierAmount(row.notionalFloor, '档位下限'), previous) !== 0 ||
+            cmp(cap, previous) <= 0 || leverage > previousLeverage) throw new ShapeError('杠杆档位不连续');
+        previous = cap;
+        previousLeverage = leverage;
+        return { cap, leverage };
+      });
+    }),
+    async lower(binding, symbol, expected, target, { signal, beforeSend }) {
+      if (!nativeSpreads || !isNativeSymbol(symbol) || !Number.isSafeInteger(target) || target < 1 || target >= expected.leverage) {
+        throw new VenueError('not-sent', 'Binance 降杠杆目标无效');
+      }
+      const signer = { ...credentialsOf(binding, true) };
+      const current = await reading(() => leverageConfig(binding, symbol, signal)).catch(() => {
+        throw new VenueError('not-sent', 'Binance 调档前未能核实账户和当前杠杆');
+      });
+      if (current.leverage !== expected.leverage || current.isolated !== expected.isolated || cmp(current.maxNotional, expected.maxNotional) !== 0
+          || !sameLiveCredentials(signer, credentialsOf(binding, true))) throw new VenueError('not-sent', 'Binance 杠杆、限额或账户已变化，未调档');
+      // The executor always observes the effective limit via a new signed read, even on a lost response.
+      await signed(binding, endpoints(binding.accountMode).leverage, { symbol, leverage: String(target) }, { signal, beforeSend });
+    },
+  };
+
   const connector: VenueConnector = {
+    ...(nativeSpreads ? { binanceLeverage } : {}),
     venue: 'binance',
     capabilities,
 

@@ -21,6 +21,65 @@ function setup(options: { timeoutMs?: number; nativeSpreads?: boolean } = {}) {
   return { venue, connector, credentials };
 }
 
+for (const mode of ['standard', 'portfolio-margin']) {
+  test(`Binance ${mode} 原生合约空仓读取当前额度、账户分档及降档，调档前再次核对当前倍数`, async () => {
+    const { connector, venue } = setup({ nativeSpreads: true });
+    const api = connector.binanceLeverage!, owner = binding({ accountMode: mode });
+    const symbol = 'PIEVERSEUSDT', base = mode === 'standard' ? '/fapi/v1' : '/papi/v1/um';
+    const current = { symbol, marginType: 'CROSSED', maxNotionalValue: '1000.0', leverage: 50 };
+    const tiers = { symbol, notionalCoef: 2, brackets: [
+      { bracket: 1, initialLeverage: 50, notionalCap: 1000, notionalFloor: 0 },
+      { bracket: 2, initialLeverage: 20, notionalCap: '2500', notionalFloor: 1000 },
+    ] };
+    venue.script('GET /fapi/v1/premiumIndex', () => json({ symbol, markPrice: '4.57228', time: venue.clock }));
+    venue.script('GET ' + base + '/symbolConfig', () => json([current]), () => json([current]), () => json([{ ...current, leverage: 10 }]));
+    venue.script('GET ' + base + '/leverageBracket', () => json(mode === 'standard' ? tiers : [tiers]));
+    venue.script('POST ' + base + '/leverage', () => json({ symbol, leverage: 20, maxNotionalValue: '2500' }));
+    const capacity = await api.read(owner, symbol, { signal: signal() });
+    assert.deepEqual(capacity, { maxNotional: '1000', leverage: 50, isolated: false, markPrice: '4.57228' });
+    assert.deepEqual(await api.tiers(owner, symbol, { signal: signal() }), [{ leverage: 50, cap: '1000' }, { leverage: 20, cap: '2500' }]);
+    let guarded = 0;
+    await api.lower(owner, symbol, capacity, 20, send(() => { guarded++; }));
+    assert.equal(guarded, 1);
+    const call = venue.last('POST ' + base + '/leverage');
+    assert.equal(call.host, mode === 'standard' ? 'https://fapi.binance.com' : 'https://papi.binance.com');
+    assert.deepEqual([call.params.get('symbol'), call.params.get('leverage'), call.params.has('signature')], [symbol, '20', true]);
+    await assert.rejects(api.lower(owner, symbol, capacity, 20, send()), kind('not-sent'));
+    await assert.rejects(api.lower(owner, symbol, capacity, 51, send()), kind('not-sent'));
+    await assert.rejects(api.lower(owner, 'CLUSDT', capacity, 20, send()), kind('not-sent'));
+    assert.equal(venue.count('POST ' + base + '/leverage'), 1);
+  });
+}
+
+test('Binance 拒绝错合约、重复配置、过时标记价与断档，不猜测杠杆容量', async () => {
+  const { connector, venue } = setup({ nativeSpreads: true });
+  const api = connector.binanceLeverage!, owner = binding(), symbol = 'BTCUSDT';
+  const config = { symbol, leverage: 20, marginType: 'CROSSED', maxNotionalValue: '1000' };
+  const route = 'GET /fapi/v1/symbolConfig';
+  for (const rows of [[{ ...config, symbol: 'ETHUSDT' }], [config, config], [config]]) {
+    venue.script(route, () => json(rows));
+    venue.script('GET /fapi/v1/premiumIndex', () => json({ symbol, markPrice: '100000', time: venue.clock - (rows[0] === config && rows.length === 1 ? 30_000 : 0) }));
+    await assert.rejects(api.read(owner, symbol, { signal: signal() }), kind('read-failed'));
+  }
+  venue.script('GET /fapi/v1/leverageBracket', () => json({ symbol, brackets: [
+    { bracket: 1, initialLeverage: 20, notionalCap: 1000, notionalFloor: 0 },
+    { bracket: 2, initialLeverage: 10, notionalCap: 2000, notionalFloor: 1500 },
+  ] }));
+  await assert.rejects(api.tiers(owner, symbol, { signal: signal() }), kind('read-failed'));
+  assert.equal(venue.count('POST /fapi/v1/leverage'), 0);
+});
+
+test('Binance 只把原委托纯 HTTP 400 -2027 识别为杠杆限额，网关或夹带订单号均保持待核', async () => {
+  const { connector, venue } = setup({ nativeSpreads: true });
+  const msg = { code: -2027, msg: 'Exceeded the maximum allowable position at current leverage.' };
+  venue.script('POST /fapi/v1/order', () => json(msg, 400), () => json(msg, 500), () => json({ ...msg, orderId: 111 }, 400));
+  const place = () => connector.place(binding(), order({ symbol: 'PIEVERSEUSDT' }), send());
+  await assert.rejects(place(), { kind: 'rejected', reasonCode: 'binance_position_limit' });
+  await assert.rejects(place(), kind('uncertain'));
+  await assert.rejects(place(), kind('uncertain'));
+  assert.equal(venue.count('POST /fapi/v1/order'), 3);
+});
+
 test('Binance 连接器：合约规则按目录解析（TRADIFI 永续、市价数量上限、取较大的最小数量），60 秒内复用；规则不完整时读取失败', async () => {
   const { venue, connector } = setup();
   const instrument = parseInstrument(await connector.instrument('CLUSDT', { signal: signal() }), 'binance', 'CLUSDT');

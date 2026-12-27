@@ -141,13 +141,18 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   await review.getByText(/首批预估 0.03 BTC/).waitFor();
   assert.match(await review.innerText(), /预览时价差未达标/);
   assert.match(await review.innerText(), /FOK.*整笔取消/);
+  assert.match(await review.innerText(), /自动降低该合约杠杆.*保证金占用可能增加/);
   assert.equal(previews[0].quantity, '0');
   assert.deepEqual(previews[0].automation, { timed: {
     totalQuantity: '0.09', maxQuantity: '0.04', intervalSec: 12, spreadPercent: '0.6', maxLegUsdt: '6000',
   } });
   await layout(page, '1280-preview', review);
+  await page.setViewportSize(mobile);
+  await layout(page, '390-open-preview', review);
+  await page.setViewportSize(viewport);
   await button('确认启动分时开仓').click();
   await dialog.getByText(/开完即结束/).waitFor();
+  assert.match(await dialog.innerText(), /降低该合约杠杆/);
   assert.equal(writes.length, 0);
   await button('确定发送').click();
   const ticket = page.locator('.ns-ticket');
@@ -194,6 +199,7 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   await button('预览分时平仓').click();
   await review.getByText(/首批预估 0.01 BTC/).waitFor();
   assert.equal(previews[1].action, 'close');
+  assert.doesNotMatch(await review.innerText(), /降低该合约杠杆/);
   assert.deepEqual(previews[1].automation, { timed: {
     totalQuantity: '0.03', maxQuantity: '0.01', intervalSec: 60, spreadPercent: '-0.01',
   } });

@@ -40,7 +40,7 @@ const WORKING: Record<string, OrderStatus> = { NEW: 'new', PARTIALLY_FILLED: 'pa
  * client). Duplicate, processing, unknown-order and every other code stay uncertain for a write.
  */
 const KNOWN_REJECTIONS = new Set([
-  -1002, -1003, -1008, -1013, -1015, -1020, -1022,
+  -1002, -1013, -1020, -1022,
   -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1118, -1119, -1121, -1128, -1130,
   -2014, -2015, -2017, -2018, -2019, -2022, -2025, -2026, -2027,
   -4001, -4002, -4003, -4004, -4005, -4013, -4014, -4016, -4023, -4024, -4061, -4164, -5022,
@@ -83,6 +83,7 @@ function endpoints(accountMode: string) {
   };
 }
 
+const GATEWAY_UNCERTAIN_STATUS = new Set([403, 408, 418, 429]);
 type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string; code?: number };
 function classify(reply: HttpReply): Failure | null {
   const data = reply.data;
@@ -91,7 +92,7 @@ function classify(reply: HttpReply): Failure | null {
   const raw = coded ? (data as { code: unknown }).code : undefined, code = Number.isSafeInteger(raw) ? raw as number : undefined;
   const detail = coded && typeof (data as { msg?: unknown }).msg === 'string' ? `：${(data as { msg: string }).msg.slice(0, 120)}` : '';
   const message = `Binance HTTP ${reply.status}${code === undefined ? '' : ` 错误码 ${code}`}${detail}`;
-  if (reply.status >= 500 || code === undefined) return { kind: 'unknown', message };
+  if (reply.status >= 500 || GATEWAY_UNCERTAIN_STATUS.has(reply.status) || code === undefined) return { kind: 'unknown', message };
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   if (code === NOT_FOUND_CODE) return { kind: 'not-found', message };
   return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
@@ -745,6 +746,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      const startedAt = now();
       if (symbols.length === 0 || symbols.some(symbol => !canRead(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const routes = endpoints(binding.accountMode);
       const [accountId, mode] = await Promise.all([readIdentity(binding, signal), readMode(binding, signal)]);
@@ -779,7 +781,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
           positions.push({ symbol, side: cmp(signedAmount, '0') > 0 ? 'long' : 'short', quantity: cmp(signedAmount, '0') > 0 ? signedAmount : sub('0', signedAmount) });
         }
       }
-      return { venue: 'binance', accountId, positionModes, positions, openOrders, receivedAt: now() };
+      return { venue: 'binance', accountId, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
     allOpenOrderSymbols: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<string[]> => {

@@ -8,6 +8,11 @@ import {
   koruRebalanceConfigToDraft, koruRebalanceOutcomeLabel, settingsToDraft, validateAutoRuleDraft,
   validateEventDraft, validateKoruRebalanceConfigDraft, validateSettingsDraft,
 } from '../src/exdiv-arb/exdiv-arb-form.ts';
+import {
+  BITGET_KORU_IDLE_STOP_TITLE,
+  BITGET_KORU_SHORTCUTS,
+  bitgetKoruStopButtonState,
+} from '../src/exdiv-arb/bitget-koru-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
 
@@ -376,4 +381,70 @@ test('F-P2-3: validateKoruRebalanceConfigDraft 全字段边界/空串/NaN/非整
   const loweredOpts = { maxSingleNotionalUsd: 500, unverifiedExemption: false };
   assert.equal(validateAutoRuleDraft({ ...highRule, enabled: true }, loweredOpts).ok, false);
   assert.equal(validateAutoRuleDraft({ ...highRule, enabled: false }, loweredOpts).ok, true);
+});
+
+test('Bitget 50× 四腿停止续批按钮空闲态禁用防误触，保留在途盲停与失联急停，快捷定位按真实纵向顺序包含账户区', () => {
+  const idle = bitgetKoruStopButtonState({
+    activeJob: null,
+    busyKey: null,
+    pollBlocked: false,
+    stopping: false,
+  });
+  assert.deepEqual(idle, {
+    canStop: false,
+    disabled: true,
+    title: BITGET_KORU_IDLE_STOP_TITLE,
+  });
+
+  // 空闲态仅手动刷新行情（busyKey === 'refresh'）时仍保持禁用，不误亮红色急停钮
+  const refreshingIdle = bitgetKoruStopButtonState({
+    activeJob: null,
+    busyKey: 'refresh',
+    pollBlocked: false,
+    stopping: false,
+  });
+  assert.equal(refreshingIdle.canStop, false);
+  assert.equal(refreshingIdle.disabled, true);
+  assert.equal(refreshingIdle.title, BITGET_KORU_IDLE_STOP_TITLE);
+
+  // 在途实盘提交（exec-*）尚未拿到 activeJob 时允许盲停
+  for (const busyKey of ['exec-open', 'exec-close', 'exec-rebalance', 'exec-repair']) {
+    const inFlight = bitgetKoruStopButtonState({
+      activeJob: null,
+      busyKey,
+      pollBlocked: false,
+      stopping: false,
+    });
+    assert.deepEqual(inFlight, { canStop: true, disabled: false, title: undefined });
+  }
+
+  // 轮询异常/离线（pollBlocked）允许失联急停
+  const offline = bitgetKoruStopButtonState({
+    activeJob: null,
+    busyKey: null,
+    pollBlocked: true,
+    stopping: false,
+  });
+  assert.deepEqual(offline, { canStop: true, disabled: false, title: undefined });
+
+  // 有进行中任务时可点；正在发送停止指令时防重复点击并带原因提示
+  const fakeJob = /** @type {any} */ ({ id: 'bgj-1', status: 'running' });
+  assert.deepEqual(
+    bitgetKoruStopButtonState({ activeJob: fakeJob, busyKey: 'refresh', pollBlocked: false, stopping: false }),
+    { canStop: true, disabled: false, title: undefined },
+  );
+  const stopping = bitgetKoruStopButtonState({
+    activeJob: fakeJob,
+    busyKey: null,
+    pollBlocked: false,
+    stopping: true,
+  });
+  assert.equal(stopping.canStop, true);
+  assert.equal(stopping.disabled, true);
+  assert.ok(stopping.title);
+
+  assert.deepEqual(
+    BITGET_KORU_SHORTCUTS.map(([id]) => id),
+    ['settlement', 'capital-calc', 'market', 'controls', 'terms', 'jobs', 'accounts'],
+  );
 });

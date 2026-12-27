@@ -488,15 +488,18 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
     cache.errors = unsupportedMarketMessage ? [unsupportedMarketMessage] : [...new Set(errors)];
 
     const evalAt = now();
+    const hourlyFresh = isHourlyFresh(cache, evalAt);
     const rvFresh = isRvFresh(cache, evalAt);
+    const bookFresh = isBookFresh(cache, evalAt);
     cache.metrics = buildCurrencyMetrics({
       currency,
       nowMs: evalAt,
       dailyDvol: cache.dailyDvol,
       dailyComplete: cache.dailyComplete,
-      hourlyDvol: cache.hourlyDvol,
+      hourlyDvol: hourlyFresh ? cache.hourlyDvol : [],
+      hourlyFresh,
       rvPoints: rvFresh ? cache.rvPoints : [],
-      bookRows: cache.bookRows,
+      bookRows: bookFresh ? cache.bookRows : [],
       instruments: cache.instruments,
     });
 
@@ -586,7 +589,13 @@ export function createOptionsIvMonitor(options: IvMonitorOptions) {
       const sourceAt = compositeSourceAt(cache);
       // Anchor history cutoff to cached receivedAt so repeated GETs between polls produce identical JSON for ETag/ReadViewCache.
       const historyAnchor = receivedAt ?? cache.dailyAt ?? at;
-      const history = buildHistorySeries(window, cache.dailyDvol, cache.hourlyDvol, cache.rvPoints, historyAnchor);
+      const history = buildHistorySeries(
+        window,
+        cache.dailyDvol,
+        cache.hourlyDvol,
+        isRvFresh(cache, at) ? cache.rvPoints : [],
+        historyAnchor,
+      );
       return {
         venue: 'Deribit',
         pollSeconds: Math.round(pollMs / 1000),

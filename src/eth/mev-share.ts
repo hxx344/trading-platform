@@ -10,7 +10,7 @@ import {
   validBuilderUrl,
   validSseHttpsUrl,
 } from './endpoints.ts';
-import { postFlashbotsJsonRpc, type BuilderSubmissionDisposition } from './builder-client.ts';
+import { isDeterministicBuilderRpcReject, postFlashbotsJsonRpc, type BuilderSubmissionDisposition } from './builder-client.ts';
 
 export const DEFAULT_MEV_SHARE_BACKOFF_MS = [1_000, 2_000, 4_000, 10_000, 30_000] as const;
 export const DEFAULT_MEV_SHARE_SUBMIT_TIMEOUT_MS = 2_500;
@@ -582,7 +582,9 @@ export async function submitMevShareBackrunBundle(params: MevShareBackrunParams)
     });
   }
   if (resp.kind === 'rpc_error') {
-    const isDet = (resp.code === -32600 || resp.code === -32601 || resp.code === -32602)
+    // 与多 Builder 扇出同一口径：-32000 "simulation failed"/"bundle reverted"/"Target block is in the past"
+    // 等应用层确定性拒绝判 rejected；"already known"/"nonce too low" 等不确定措辞保持 unknown。
+    const isDet = isDeterministicBuilderRpcReject(resp.code, resp.message)
       && !UNCERTAIN_MEV_SHARE_ERR_RE.test(resp.message);
     return makeResult(isDet ? 'rejected' : 'unknown', targetTxHash, {
       httpStatus: resp.httpStatus,

@@ -114,7 +114,7 @@
 .execution-side.short{color:var(--error);background:var(--error-soft)}
 .execution-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
 .execution-builder{padding:14px 16px 16px}
-.execution-presets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:14px}
+.execution-presets{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-bottom:14px}
 .execution-presets button{padding:8px 12px;text-align:left;border:1px solid var(--execution-border);background:var(--surface-2);border-radius:var(--radius-md);font-size:.8125rem;font-weight:600;min-height:52px;color:var(--text-primary);transition:background-color .2s ease,border-color .2s ease,color .2s ease,box-shadow .2s ease,transform .2s ease}
 .execution-presets button:hover{border-color:var(--accent);background:var(--surface-3)}
 .execution-presets button small{display:block;font-weight:400;font-size:11px;color:var(--execution-muted);margin-top:4px}
@@ -146,6 +146,9 @@
 .execution-leg-input+.execution-leg-input{border-top:1px solid var(--execution-border)}
 .execution-leg-input>header{display:flex;align-items:center;gap:8px;min-height:34px;font-size:13px;color:var(--text-primary);min-width:0}
 .execution-leg-inputs.per-leg .execution-leg-input>header{margin-top:21px}
+@media(min-width:761px){
+  .execution-leg-inputs.per-leg .execution-leg-input:has(>:nth-child(5))>.execution-market-note{grid-column:2/-1;max-width:none}
+}
 .execution-advanced{border-bottom:1px solid var(--execution-border)}
 .execution-advanced>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;cursor:pointer;list-style:none;color:var(--text-primary)}
 .execution-advanced>summary::-webkit-details-marker{display:none}
@@ -421,3 +424,14 @@
 .execution-job-group-notes.warning{color:var(--execution-alert)}
 .spread-markets.oil-spread-markets{grid-template-columns:minmax(0,1fr)}
 .oil-page .execution-leg-input .execution-market-note{max-width:440px}
+.execution-countdown{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.execution-countdown.warning{color:var(--warning);font-weight:600}
+.trading-account-strip{display:grid;grid-template-columns:minmax(180px,1.4fr) repeat(4,minmax(120px,1fr));gap:1px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-4);overflow:hidden}
+.trading-account-cell{display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 14px;background:var(--surface-2)}
+.trading-account-cell>span{font-size:11px;color:var(--text-tertiary);white-space:nowrap}
+.trading-account-cell>strong{font-family:var(--font-mono);font-size:.8125rem;font-weight:600;font-variant-numeric:tabular-nums;color:var(--text-primary);overflow-wrap:anywhere}
+.trading-account-cell>strong.sans{font-family:var(--font-sans)}
+@media(max-width:1024px){
+  .trading-account-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .trading-account-cell:first-child{grid-column:1/-1}
+}

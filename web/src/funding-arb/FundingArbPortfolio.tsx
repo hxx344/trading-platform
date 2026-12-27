@@ -4,7 +4,18 @@ import { compare } from '../../../src/asset/positions-cycle.ts';
 import { compareHolding, fresh, ledgerHoldings, type Holding } from '../../../src/funding-arb/portfolio.ts';
 import { allocateFunding, settlementOf, type FundingBudget } from '../../../src/funding-arb/portfolio-allocation.ts';
 import type { FundingArbDetailView, FundingArbStateView, FundingArbVenueId } from '../../../src/funding-arb/types.ts';
-import { buildFundingArbDetailPath, fmtAnnPct, fmtBps, fmtDateTime, FUNDING_ARB_VENUES, fundingArbDetailHash, venueLabel } from './funding-arb-form.ts';
+import {
+  accountSlotCapitalUsd,
+  accountUsedCapitalUsd,
+  buildFundingArbDetailPath,
+  fmtAnnPct,
+  fmtBps,
+  fmtDateTime,
+  FUNDING_ARB_STRATEGY_DEFAULTS,
+  FUNDING_ARB_VENUES,
+  fundingArbDetailHash,
+  venueLabel,
+} from './funding-arb-form.ts';
 import { fundingDraftFor, nativeFundingView, stageFundingDraft, type FundingDesk } from './funding-arb-portfolio.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
@@ -134,9 +145,13 @@ function Allocation({ data, native, stale, now }: {
         }} />
     </label>;
   }
-  const capital = query.notional / query.leverage * (1 + query.bufferPct / 100);
+  const perpCapital = accountSlotCapitalUsd('binance', query, { spotPerpShort: false });
+  const spotCapital = accountSlotCapitalUsd('hl-spot', query);
+  const spotShortCapital = accountSlotCapitalUsd('binance', query, { spotPerpShort: true });
+  const perpLev = query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage;
+  const spotBuf = query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct;
   return <>
-    <p className="funding-arb-subtitle">从本页和自选中按 {query.holdingHours} 小时预计净收益分配，每个标的最多一组，每腿 {fmt(query.notional)}，按 {query.leverage} 倍杠杆及 {query.bufferPct}% 缓冲估算占用 {fmt(capital)}。按结算币分户限额，不换汇、不划转、不修改实际杠杆。</p>
+    <p className="funding-arb-subtitle">从本页和自选中按 {query.holdingHours} 小时预计净收益分配，每个标的最多一组，每腿 {fmt(query.notional)}，永续按 {query.leverage} 倍杠杆及 {query.bufferPct}% 缓冲单腿占用 {fmt(perpCapital)}（期现现货腿含 {spotBuf}% 热备占用 {fmt(spotCapital)}，配对空腿 {perpLev} 倍杠杆占用 {fmt(spotShortCapital)}）。按结算币分户限额，不换汇、不划转、不修改实际杠杆。</p>
     <div className="funding-arb-actions">
       <label className="funding-arb-field">规划场所<select className="funding-arb-select" value={venue} onChange={e => choose(e.target.value as FundingArbVenueId)}>
         {FUNDING_ARB_VENUES.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
@@ -155,7 +170,7 @@ function Allocation({ data, native, stale, now }: {
       </div>
       <div className="funding-arb-actions">
         {field(a, 'budget', '资金预算')}{field(a, 'notionalLimit', '总名义上限')}
-        <span className="funding-arb-subtitle">{plan.limits[i] ? `使用 ${plan.used[i]}/${plan.limits[i]} 份 · 占用 ${fmt(plan.used[i] * capital)}` : '预算或上限不足一份'}</span>
+        <span className="funding-arb-subtitle">{plan.limits[i] ? `使用 ${plan.used[i]}/${plan.limits[i]} 份 · 占用 ${fmt((plan as { capitalUsed?: readonly number[] }).capitalUsed?.[i] ?? accountUsedCapitalUsd(a, plan.used[i] ?? 0, plan.allocations, query))}` : '预算或上限不足一份'}</span>
       </div>
     </div>)}
     {!accounts.length && <TableEmpty>添加两个不同场所的规划账户，或在原生跨所绑定执行账户。</TableEmpty>}

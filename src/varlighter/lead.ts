@@ -381,21 +381,25 @@ export function parseOkxSwapCatalog(raw: unknown): LeadRefCatalogEntry[] {
   return [...seen.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
-/** Bybit 线型永续 `GET /v5/market/instruments-info?category=linear&limit=1000`。 */
+/** Bybit 线型永续 `GET /v5/market/instruments-info?category=linear&limit=1000`（支持单页或分页数组合并）。 */
 export function parseBybitLinearCatalog(raw: unknown): LeadRefCatalogEntry[] {
-  if (!isObject(raw) || !isObject(raw.result) || !Array.isArray(raw.result.list)) {
-    throw new Error('Bybit 永续目录格式无效');
-  }
+  const pages = Array.isArray(raw) ? raw : [raw];
+  if (pages.length === 0) throw new Error('Bybit 永续目录格式无效');
   const seen = new Map<string, LeadRefCatalogEntry>();
-  for (const item of raw.result.list) {
-    if (!isObject(item)) continue;
-    if (item.status !== 'Trading' || item.contractType !== 'LinearPerpetual') continue;
-    const quoteAsset = typeof item.quoteCoin === 'string' ? item.quoteCoin.toUpperCase() : '';
-    if (!STABLE_QUOTES.has(quoteAsset)) continue;
-    const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
-    const baseAsset = typeof item.baseCoin === 'string' ? item.baseCoin.trim().toUpperCase() : '';
-    if (!symbol || !WATCHER_SYMBOL_RE.test(baseAsset) || !LEAD_REF_SYMBOL_RE.test(symbol)) continue;
-    seen.set(symbol, { symbol, baseAsset, quoteAsset, contractType: 'LinearPerpetual' });
+  for (const page of pages) {
+    if (!isObject(page) || !isObject(page.result) || !Array.isArray(page.result.list)) {
+      throw new Error('Bybit 永续目录格式无效');
+    }
+    for (const item of page.result.list) {
+      if (!isObject(item)) continue;
+      if (item.status !== 'Trading' || item.contractType !== 'LinearPerpetual') continue;
+      const quoteAsset = typeof item.quoteCoin === 'string' ? item.quoteCoin.toUpperCase() : '';
+      if (!STABLE_QUOTES.has(quoteAsset)) continue;
+      const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
+      const baseAsset = typeof item.baseCoin === 'string' ? item.baseCoin.trim().toUpperCase() : '';
+      if (!symbol || !WATCHER_SYMBOL_RE.test(baseAsset) || !LEAD_REF_SYMBOL_RE.test(symbol)) continue;
+      seen.set(symbol, { symbol, baseAsset, quoteAsset, contractType: 'LinearPerpetual' });
+    }
   }
   return [...seen.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
@@ -1044,6 +1048,26 @@ export class LeadTracker {
       this.emitGrid(source, emitIdx, stream.segId, stream.lastTick.mid, true);
     }
     this.lastGridIndex = targetIdx;
+  }
+
+  /** 盘口空侧、倒挂、锁盘或负档位重同步时的显式断档：切分连接段并停止旧一档外推（L100）。 */
+  recordGap(source: LeadSource, monoMs: number): void {
+    if (this.finished || !this.isSourceActive(source)) return;
+    const stream = this.streams[source];
+    if (!stream.connected) return;
+    const hadTick = stream.segmentStart !== null && stream.lastTick !== null && this.gridOriginMono !== null;
+    if (hadTick) {
+      const idx = this.gridIndex(monoMs);
+      this.advanceAnchors(Math.max(0, idx - 1));
+    }
+    if (stream.segmentStart !== null) {
+      stream.segmentStart = null;
+      stream.segId++;
+    }
+    if (hadTick) {
+      const idx = this.gridIndex(monoMs);
+      this.emitGrid(source, idx, stream.segId, null, true);
+    }
   }
 
   setConnected(source: LeadSource, connected: boolean, monoMs: number, wallMs = Date.now(), error: string | null = null, reconnects?: number): void {

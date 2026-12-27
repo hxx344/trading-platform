@@ -260,6 +260,7 @@ function bench(t: TestContext, moduleTimeoutMs: number, broken = false) {
       page: async req => {
         if (req.method === 'GET' && req.path === 'report-summary') return { status: 200, body: { live: null, scalp: null, arb: null } };
         if (req.method === 'GET' && req.path === 'maker') return { status: 200, body: { config: { on: false } } };
+        if (req.method === 'GET' && req.path === 'double-maker') return { status: 200, body: { config: { enabled: false }, state: { pairs: {} } } };
         if (req.method === 'GET' && req.path === 'order-bench') return { status: 200, body: engine.view() };
         assert.equal(req.path, 'order-bench/stop');
         assert.equal(req.method, 'POST');
@@ -328,4 +329,118 @@ test('#248 测速账本损坏即使无 active 且 pending 为空也不能确认�
   assert.equal(b.engine.view().ledgerUnavailable, true);
   unknown(await stop(b.cockpit, 'dex'));
   assert.equal(b.stops(), 0);
+});
+
+test('P0-2: 仅 double-maker 实盘开启且有在簿单时触发全局急停，自动关停并轮询确认撤清；未撤清报 unknown', async t => {
+  const dir = makeTempDir('tp-stop-dm-');
+  let dmEnabled = true;
+  let dmRestingCount = 2;
+  let releaseCancel = false;
+  const posts: Array<{ path: string; body: unknown }> = [];
+  const cockpit = openCockpit({
+    dir,
+    moduleTimeoutMs: 250,
+    log() {},
+    dexForward: {
+      page: async req => {
+        if (req.method === 'GET' && req.path === 'report-summary') return { status: 200, body: { live: null, scalp: null, arb: null } };
+        if (req.method === 'GET' && req.path === 'maker') return { status: 200, body: { config: { on: false }, activeOrders: [], liveStatus: { pendingReconcilePairs: [] } } };
+        if (req.method === 'GET' && req.path === 'order-bench') return { status: 200, body: { active: null, pending: [], history: [] } };
+        if (req.method === 'GET' && req.path === 'double-maker') {
+          if (!dmEnabled && releaseCancel) dmRestingCount = 0;
+          return {
+            status: 200,
+            body: {
+              config: { enabled: dmEnabled },
+              state: {
+                pairs: {
+                  'xyz:NVDA|lighter:NVDA': {
+                    phase: dmRestingCount > 0 ? 'quoting_dual' : 'idle',
+                    orders: dmRestingCount > 0
+                      ? [{ clientId: 101, status: 'resting' }, { clientId: 102, status: 'canceling' }]
+                      : [],
+                  },
+                },
+              },
+            },
+          };
+        }
+        if (req.method === 'POST' && req.path === 'double-maker/config') {
+          posts.push({ path: req.path, body: req.body });
+          dmEnabled = Boolean((req.body as { enabled?: boolean })?.enabled);
+          return { status: 200, body: { enabled: dmEnabled } };
+        }
+        return assert.fail(`unexpected request ${req.method} ${req.path}`);
+      },
+    },
+  });
+  t.after(() => { cockpit.close(); removeTempDir(dir); });
+
+  // 1) double-maker 已发关停，但在簿挂单尚未撤清 -> 绝不误报 idle/paused，必须报 unknown
+  const unconfirmed = await stop(cockpit, 'dex');
+  assert.equal(unconfirmed.allConfirmedStopped, false);
+  assert.equal(unconfirmed.modules[0]?.status, 'unknown');
+  assert.deepEqual(posts, [{ path: 'double-maker/config', body: { enabled: false } }]);
+
+  // 2) 挂单撤清后重试全局急停 -> 确认撤清闭环
+  dmEnabled = true;
+  dmRestingCount = 2;
+  releaseCancel = true;
+  const ok = await stop(cockpit, 'dex');
+  assert.equal(ok.allConfirmedStopped, true);
+  assert.equal(ok.modules[0]?.status, 'cancelled');
+  assert.equal(ok.modules[0]?.pausedCount, 1);
+  assert.equal(ok.modules[0]?.cancelledCount, 1);
+});
+
+test('P0-2: GET maker 超时（makerMissing）时急停走免会话锁 maker/stop { emergency: true } 并轮询确认撤清', async t => {
+  const dir = makeTempDir('tp-stop-maker-missing-');
+  let getMakerCalls = 0;
+  let makerOn = true;
+  let activeOrders = [{ id: 'mko-1', status: 'resting' }];
+  const postCalls: Array<{ path: string; body: unknown }> = [];
+  const cockpit = openCockpit({
+    dir,
+    moduleTimeoutMs: 500,
+    log() {},
+    dexForward: {
+      page: async req => {
+        if (req.method === 'GET' && req.path === 'report-summary') return { status: 200, body: { live: null, scalp: null, arb: null } };
+        if (req.method === 'GET' && req.path === 'double-maker') return { status: 200, body: { config: { enabled: false }, state: { pairs: {} } } };
+        if (req.method === 'GET' && req.path === 'order-bench') return { status: 200, body: { active: null, pending: [], history: [] } };
+        if (req.method === 'GET' && req.path === 'maker') {
+          getMakerCalls++;
+          if (getMakerCalls === 1) {
+            return { status: 504, body: { error: 'maker view timeout' } };
+          }
+          return {
+            status: 200,
+            body: { mode: 'live', config: { on: makerOn, mode: 'live' }, activeOrders, liveStatus: { pendingReconcilePairs: [] } },
+          };
+        }
+        if (req.method === 'POST' && req.path === 'maker/config') {
+          return { status: 409, body: { code: 'session_conflict', message: '会话不匹配' } };
+        }
+        if (req.method === 'POST' && req.path === 'maker/stop') {
+          postCalls.push({ path: req.path, body: req.body });
+          assert.deepEqual(req.body, { emergency: true });
+          makerOn = false;
+          activeOrders = [];
+          return { status: 200, body: { on: false, mode: 'live' } };
+        }
+        return assert.fail(`unexpected request ${req.method} ${req.path}`);
+      },
+    },
+  });
+  t.after(() => { cockpit.close(); removeTempDir(dir); });
+
+  const res = await stop(cockpit, 'dex');
+  assert.equal(postCalls.length, 1);
+  assert.deepEqual(postCalls[0], { path: 'maker/stop', body: { emergency: true } });
+  // 首轮 GET maker 504 记录了 errors，但写请求成功走 emergency stop 而非 409 session_conflict，再次触发急停即完全 idle 确认
+  assert.equal(makerOn, false);
+  assert.equal(activeOrders.length, 0);
+  const verifyIdle = await stop(cockpit, 'dex');
+  assert.equal(verifyIdle.allConfirmedStopped, true);
+  assert.equal(verifyIdle.modules[0]?.status, 'idle');
 });

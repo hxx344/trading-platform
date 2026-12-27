@@ -26,6 +26,7 @@ const ROW_LIMIT = { info: 40_000, problem: 8_000, alert: 2_000 } as const;
 const MINUTE_LIMIT = { info: 1200, problem: 240, alert: 120 } as const;
 const BUFFER_LIMIT = { info: 1440, problem: 416, alert: 192 } as const;
 const FLUSH_MS = 250;
+const FLUSH_RETRY_MS = 1_000;
 const MAX_PARTIAL = 8_192;
 export const LOG_PAGE_MAX = 200;
 export const LOG_QUERY_MAX_LEN = 120;
@@ -143,6 +144,11 @@ export function createServiceLog({
   const selectAllBefore = db.prepare('SELECT id, at, level, text, source, trace_id FROM lines WHERE id < ? ORDER BY id DESC LIMIT ?');
   const selectProblems = db.prepare("SELECT id, at, level, text, source, trace_id FROM lines WHERE level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
   const selectProblemsBefore = db.prepare("SELECT id, at, level, text, source, trace_id FROM lines WHERE id < ? AND level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
+  const dataVersionStmt = db.prepare('PRAGMA data_version');
+  const hasSeqTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").get());
+  const maxSeqStmt = hasSeqTable
+    ? db.prepare("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'lines'), 0) AS seq, COALESCE((SELECT MAX(id) FROM lines), 0) AS max_id")
+    : db.prepare('SELECT 0 AS seq, COALESCE(MAX(id), 0) AS max_id FROM lines');
   const stmtCache = new Map<string, StatementSync>();
   const prepareCached = (sql: string): StatementSync => {
     let stmt = stmtCache.get(sql);
@@ -154,6 +160,28 @@ export function createServiceLog({
   };
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
+  let flushFailed = false;
+  let knownDataVersion = -1;
+  let persistedBaseId = 0;
+
+  function readDataVersion(): number {
+    const row = dataVersionStmt.get();
+    const raw = row?.data_version;
+    return typeof raw === 'number' ? raw : Number(raw ?? 0);
+  }
+
+  function syncPersistedBaseId(force = false): number {
+    if (closed || !db.isOpen) return persistedBaseId;
+    const dv = readDataVersion();
+    if (!force && dv === knownDataVersion) return persistedBaseId;
+    const row = maxSeqStmt.get();
+    const seq = typeof row?.seq === 'number' ? row.seq : Number(row?.seq ?? 0);
+    const maxId = typeof row?.max_id === 'number' ? row.max_id : Number(row?.max_id ?? 0);
+    persistedBaseId = Math.max(persistedBaseId, seq, maxId);
+    knownDataVersion = dv;
+    return persistedBaseId;
+  }
+  syncPersistedBaseId(true);
 
   function flush(forcePrune = false): void {
     if (timer) clearTimeout(timer);
@@ -163,16 +191,25 @@ export function createServiceLog({
     const at = now(), prune = forcePrune || at < prunedAt || at - prunedAt >= PRUNE_EVERY_MS;
     db.exec('BEGIN IMMEDIATE');
     try {
-      for (const row of pending) insert.run(row.at, row.level, row.text, row.source, row.traceId);
+      let lastId = persistedBaseId;
+      for (const row of pending) {
+        const res = insert.run(row.at, row.level, row.text, row.source, row.traceId);
+        const insertedId = Number(res.lastInsertRowid);
+        if (Number.isSafeInteger(insertedId) && insertedId > lastId) lastId = insertedId;
+      }
       if (prune) {
         expired.run(at - LOG_RETENTION_MS);
         for (const level of ['info', 'problem', 'alert'] as const) excess.run(level, level, ROW_LIMIT[level]);
       }
       db.exec('COMMIT');
+      persistedBaseId = Math.max(persistedBaseId, lastId);
+      knownDataVersion = readDataVersion();
       pending.length = 0;
       buffered.info = buffered.problem = buffered.alert = 0;
+      flushFailed = false;
       if (prune) prunedAt = at;
     } catch (error) {
+      flushFailed = true;
       if (db.isTransaction) {
         try { db.exec('ROLLBACK'); } catch { /* preserve primary transaction failure */ }
       }
@@ -180,6 +217,17 @@ export function createServiceLog({
     }
   }
   const onExit = () => { try { flush(); } catch { /* journalctl retains the original lines */ } };
+  const onFlushTimer = () => {
+    timer = undefined;
+    if (closed) return;
+    try {
+      flush();
+    } catch {
+      if (!closed && pending.length > 0 && !timer) {
+        timer = setTimeout(onFlushTimer, FLUSH_RETRY_MS).unref();
+      }
+    }
+  };
   process.once('exit', onExit);
   // Unfinished lines, one per stream, so a half line on stdout never joins a line on stderr.
   const partials = new Map<string, string>();
@@ -192,7 +240,7 @@ export function createServiceLog({
     } else {
       dropped++;
     }
-    timer ??= setTimeout(onExit, FLUSH_MS).unref();
+    timer ??= setTimeout(onFlushTimer, FLUSH_MS).unref();
   }
 
   function append(raw: string, meta?: LogAppendMeta): void {
@@ -226,69 +274,129 @@ export function createServiceLog({
   }
 
   function query(input: LogQueryInput = {}): LogPageResult {
-    try { flush(); } catch { /* Reads stay available while the journal copy cannot write. */ }
     const filter: LogFilter = input.filter === 'problems' ? 'problems' : 'all';
     const before = input.before ?? null;
     const upper = Math.max(1, Math.min(LOG_EXPORT_MAX_ROWS, Math.floor(input.maxLimit ?? LOG_PAGE_MAX)));
     const size = Math.max(1, Math.min(upper, Math.floor(input.limit ?? 100)));
+    const need = size + 1;
     const q = typeof input.q === 'string' && input.q.trim() ? input.q.trim().slice(0, LOG_QUERY_MAX_LEN) : null;
+    const loweredQ = q !== null ? q.toLowerCase() : null;
     const source = input.source && isLogSource(input.source) ? input.source : null;
     const from = typeof input.from === 'number' && Number.isFinite(input.from) ? Math.trunc(input.from) : null;
     const to = typeof input.to === 'number' && Number.isFinite(input.to) ? Math.trunc(input.to) : null;
     const traceId = typeof input.traceId === 'string' && input.traceId.trim() ? input.traceId.trim().slice(0, LOG_TRACE_MAX_LEN) : null;
 
-    // Fast path for legacy un-filtered queries (reuses fixed prepared statements).
-    if (q === null && source === null && from === null && to === null && traceId === null) {
-      const rawRows = before === null
-        ? (filter === 'problems' ? selectProblems : selectAll).all(size + 1)
-        : (filter === 'problems' ? selectProblemsBefore : selectAllBefore).all(before, size + 1);
-      const items = rawRows.slice(0, size).map(row => toLogRow(row));
-      return {
-        items,
-        next: rawRows.length > size ? items.at(-1)!.id : null,
-        ...(pending.length ? { pendingWrites: pending.length } : {}),
-      };
-    }
-
-    const clauses: string[] = [];
-    const params: SQLInputValue[] = [];
-    if (filter === 'problems') clauses.push("level IN ('alert', 'problem')");
-    if (before !== null) {
-      clauses.push('id < ?');
-      params.push(before);
-    }
-    if (source !== null) {
-      if (source === 'executor') clauses.push("(source IS NULL OR source = 'executor')");
-      else {
-        clauses.push('source = ?');
-        params.push(source);
+    const pendingRows: LogRow[] = [];
+    if (pending.length > 0) {
+      const baseId = syncPersistedBaseId();
+      for (let i = pending.length - 1; i >= 0 && pendingRows.length < need; i--) {
+        const row = pending[i]!;
+        const rowId = baseId + i + 1;
+        if (before !== null && !(rowId < before)) continue;
+        if (filter === 'problems' && row.level !== 'alert' && row.level !== 'problem') continue;
+        const rowSource = asLogSource(row.source);
+        if (source !== null && rowSource !== source) continue;
+        if (from !== null && row.at < from) continue;
+        if (to !== null && row.at > to) continue;
+        if (traceId !== null && row.traceId !== traceId && !row.text.includes(traceId)) continue;
+        if (
+          loweredQ !== null
+          && !row.text.toLowerCase().includes(loweredQ)
+          && !(row.traceId !== null && row.traceId.toLowerCase().includes(loweredQ))
+        ) {
+          continue;
+        }
+        pendingRows.push({
+          id: String(rowId),
+          at: row.at,
+          level: asLogLevel(row.level),
+          source: rowSource,
+          traceId: row.traceId,
+          text: row.text,
+        });
       }
     }
-    if (from !== null) {
-      clauses.push('at >= ?');
-      params.push(from);
+
+    let dbRows: LogRow[] = [];
+    if (pendingRows.length < need && !closed && db.isOpen) {
+      let rawRows: Record<string, unknown>[];
+      // Fast path for legacy un-filtered queries (reuses fixed prepared statements).
+      if (q === null && source === null && from === null && to === null && traceId === null) {
+        rawRows = before === null
+          ? (filter === 'problems' ? selectProblems : selectAll).all(need)
+          : (filter === 'problems' ? selectProblemsBefore : selectAllBefore).all(before, need);
+      } else {
+        const baseClauses: string[] = [];
+        const baseParams: SQLInputValue[] = [];
+        if (filter === 'problems') baseClauses.push("level IN ('alert', 'problem')");
+        if (before !== null) {
+          baseClauses.push('id < ?');
+          baseParams.push(before);
+        }
+        if (from !== null) {
+          baseClauses.push('at >= ?');
+          baseParams.push(from);
+        }
+        if (to !== null) {
+          baseClauses.push('at <= ?');
+          baseParams.push(to);
+        }
+        if (traceId !== null) {
+          baseClauses.push('(trace_id = ? OR instr(text, ?) > 0)');
+          baseParams.push(traceId, traceId);
+        }
+        if (loweredQ !== null) {
+          baseClauses.push("(instr(lower(text), ?) > 0 OR instr(lower(COALESCE(trace_id, '')), ?) > 0)");
+          baseParams.push(loweredQ, loweredQ);
+        }
+        if (source === 'executor') {
+          const execWhere = ["source = 'executor'", ...baseClauses].join(' AND ');
+          const nullWhere = ['source IS NULL', ...baseClauses].join(' AND ');
+          const sql = `SELECT * FROM (SELECT id, at, level, text, source, trace_id FROM lines WHERE ${execWhere} ORDER BY id DESC LIMIT ?) UNION ALL SELECT * FROM (SELECT id, at, level, text, source, trace_id FROM lines WHERE ${nullWhere} ORDER BY id DESC LIMIT ?) ORDER BY id DESC LIMIT ?`;
+          rawRows = prepareCached(sql).all(...baseParams, need, ...baseParams, need, need);
+        } else {
+          const clauses = source !== null ? ['source = ?', ...baseClauses] : baseClauses;
+          const params = source !== null ? [source, ...baseParams] : baseParams;
+          const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+          const sql = `SELECT id, at, level, text, source, trace_id FROM lines ${whereSql} ORDER BY id DESC LIMIT ?`;
+          rawRows = prepareCached(sql).all(...params, need);
+        }
+      }
+      dbRows = rawRows.map(row => toLogRow(row));
     }
-    if (to !== null) {
-      clauses.push('at <= ?');
-      params.push(to);
+
+    let merged: LogRow[];
+    if (pendingRows.length === 0) {
+      merged = dbRows;
+    } else if (dbRows.length === 0) {
+      merged = pendingRows;
+    } else {
+      merged = [];
+      const seenIds = new Set<string>();
+      let pi = 0;
+      let di = 0;
+      while (merged.length < need && (pi < pendingRows.length || di < dbRows.length)) {
+        const pRow = pi < pendingRows.length ? pendingRows[pi]! : null;
+        const dRow = di < dbRows.length ? dbRows[di]! : null;
+        let pick: LogRow;
+        if (pRow && (!dRow || Number(pRow.id) >= Number(dRow.id))) {
+          pick = pRow;
+          pi++;
+        } else {
+          pick = dRow!;
+          di++;
+        }
+        if (seenIds.has(pick.id)) continue;
+        seenIds.add(pick.id);
+        merged.push(pick);
+      }
     }
-    if (traceId !== null) {
-      clauses.push('(trace_id = ? OR instr(text, ?) > 0)');
-      params.push(traceId, traceId);
-    }
-    if (q !== null) {
-      const lowered = q.toLowerCase();
-      clauses.push("(instr(lower(text), ?) > 0 OR instr(lower(COALESCE(trace_id, '')), ?) > 0)");
-      params.push(lowered, lowered);
-    }
-    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const sql = `SELECT id, at, level, text, source, trace_id FROM lines ${whereSql} ORDER BY id DESC LIMIT ?`;
-    const rawRows = prepareCached(sql).all(...params, size + 1);
-    const items = rawRows.slice(0, size).map(row => toLogRow(row));
+
+    const items = merged.slice(0, size);
     return {
       items,
-      next: rawRows.length > size ? items.at(-1)!.id : null,
-      ...(pending.length ? { pendingWrites: pending.length } : {}),
+      next: merged.length > size ? items.at(-1)!.id : null,
+      ...(flushFailed && pending.length ? { pendingWrites: pending.length } : {}),
     };
   }
 
@@ -314,6 +422,7 @@ export function createServiceLog({
       return query({ filter, before, limit, maxLimit: LOG_PAGE_MAX });
     },
     query,
+    flush: () => flush(false),
     prune: () => flush(true),
     close(): void {
       if (closed) return;

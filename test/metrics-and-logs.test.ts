@@ -32,11 +32,13 @@ import { CONTROL_HEADER } from '../src/http-public.ts';
 import { marketLogs } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { READ_SCOPES, createReadTokens, readTokenAllows } from '../src/read-token.ts';
+import { isImmutableView } from '../src/read-view-server.ts';
 import { createLogAggregator } from '../src/service/log-aggregator.ts';
 import {
   METRICS_HISTORY_FILE,
   METRICS_MAX_POINTS,
   METRICS_RETENTION_MS,
+  METRICS_VIEW_CACHE_TTL_MS,
   computeMetricsAlerts,
   createMetricsSampler,
   createRestTelemetryTracker,
@@ -1493,5 +1495,119 @@ test('控制面旧版、繁忙和错轮次探测不复用计数，保留 HTTP �
     health.observeControl(sample, last);
     assert.equal(health.view().control?.ok, mode !== 'offline');
     assert.equal(health.counters().control?.instance ?? null, mode === 'current' ? 'control' : null);
+  }
+});
+
+test('时序指标按 range 缓存 markImmutableView 快照，并在 >15s、record()、prune() 或写库失败时立即失效', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-metrics-cache-'));
+  const file = join(dir, METRICS_HISTORY_FILE);
+  let now = START + 30 * 60_000;
+  const history = openMetricsHistory({ file, now: () => now, log() {} });
+  const admin = new DatabaseSync(file);
+  try {
+    assert.equal(METRICS_VIEW_CACHE_TTL_MS, 15_000);
+    for (let i = 0; i < 6; i++) {
+      history.record({
+        ts: now - (5 - i) * 60_000,
+        cpuPct: 20,
+        memUsedPct: 94,
+        memAvailBytes: 450 * MiB,
+        diskUsedPct: 40,
+        execRssBytes: 470 * MiB,
+        execHeapBytes: 120 * MiB,
+        execLoopP99Ms: 12,
+        marketRssBytes: 140 * MiB,
+        marketHeapBytes: 50 * MiB,
+        marketLoopP99Ms: 9,
+        dexRssBytes: 210 * MiB,
+        dexHeapBytes: 80 * MiB,
+        dexLoopP99Ms: 11,
+        rest429Delta: 0,
+        rest403Delta: 0,
+        restErrorDelta: 0,
+        wsReconnectDelta: 0,
+        wsReconnectTotal: 0,
+        wsLiveVenues: 10,
+        wsTotalVenues: 10,
+        sqliteTotalBytes: 20 * MiB,
+        sqliteTop: [{ name: 'logs.sqlite', bytes: 20 * MiB }],
+      });
+    }
+
+    const v7d0 = history.query({ range: '7d' });
+    const v1h0 = history.query({ range: '1h' });
+    assert.equal(isImmutableView(v7d0), true);
+    assert.equal(isImmutableView(v1h0), true);
+    assert.notStrictEqual(v7d0, v1h0);
+    assert.ok(v7d0.alerts.some(a => a.id === 'rss-executor'), '初始处于近窗口内存告警期');
+
+    // <= 15s 内复用同一不可变快照引用（按 range 独立缓存）
+    now += 15_000;
+    assert.strictEqual(history.query({ range: '7d' }), v7d0);
+    assert.strictEqual(history.query({ range: '1h' }), v1h0);
+
+    // > 15s 告警窗口锚点推进，缓存必须失效重建
+    now += 1;
+    const v7dAfterTtl = history.query({ range: '7d' });
+    assert.notStrictEqual(v7dAfterTtl, v7d0);
+    assert.equal(isImmutableView(v7dAfterTtl), true);
+    assert.equal(v7dAfterTtl.now, now);
+
+    // 当时钟大幅推进使历史告警样本滑出近期锚点窗口（>15s）后，告警自动解除
+    now += 15 * 60_000;
+    const v7dCleared = history.query({ range: '7d' });
+    assert.notStrictEqual(v7dCleared, v7dAfterTtl);
+    assert.deepEqual(v7dCleared.alerts, []);
+
+    // record() 成功写入在 0ms 内立即失效全部 range 缓存
+    const okRec = history.record({
+      ts: now,
+      cpuPct: 33,
+      memUsedPct: 45,
+      memAvailBytes: 4000 * MiB,
+      diskUsedPct: 40,
+      execRssBytes: 180 * MiB,
+      execHeapBytes: 70 * MiB,
+      execLoopP99Ms: 10,
+      marketRssBytes: null,
+      marketHeapBytes: null,
+      marketLoopP99Ms: null,
+      dexRssBytes: null,
+      dexHeapBytes: null,
+      dexLoopP99Ms: null,
+      rest429Delta: 5,
+      rest403Delta: 0,
+      restErrorDelta: 0,
+      wsReconnectDelta: 0,
+      wsReconnectTotal: 0,
+      wsLiveVenues: 10,
+      wsTotalVenues: 10,
+      sqliteTotalBytes: 21 * MiB,
+      sqliteTop: [{ name: 'logs.sqlite', bytes: 21 * MiB }],
+    });
+    assert.equal(okRec, true);
+    const v7dAfterRec = history.query({ range: '7d' });
+    assert.notStrictEqual(v7dAfterRec, v7dCleared);
+    assert.equal(v7dAfterRec.summary.sampleCount, 7);
+
+    // record() 写库失败亦须在 0ms 内立即失效缓存以反映 writes.failing
+    admin.exec("CREATE TRIGGER fail_cache_rec BEFORE INSERT ON metrics_samples BEGIN SELECT RAISE(ABORT, 'disk_full'); END");
+    assert.equal(history.record({ ...v7dAfterRec.points[0]!, ts: now + 60_000, rest429Delta: 0, rest403Delta: 0, restErrorDelta: 0, wsReconnectDelta: 0, wsReconnectTotal: 0, sqliteTop: [] }), false);
+    const v7dFailing = history.query({ range: '7d' });
+    assert.notStrictEqual(v7dFailing, v7dAfterRec);
+    assert.equal(v7dFailing.writes.failing, true);
+    admin.exec('DROP TRIGGER fail_cache_rec');
+
+    // prune() 在 0ms 内立即失效全部 range 缓存
+    const cachedBeforePrune = history.query({ range: '7d' });
+    assert.strictEqual(history.query({ range: '7d' }), cachedBeforePrune);
+    history.prune(now + METRICS_RETENTION_MS + 120_000);
+    const afterPrune = history.query({ range: '7d' });
+    assert.notStrictEqual(afterPrune, cachedBeforePrune);
+    assert.equal(afterPrune.summary.sampleCount, 0);
+  } finally {
+    admin.close();
+    history.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

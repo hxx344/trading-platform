@@ -199,6 +199,44 @@ test('重建同名组件后不继承旧采样、注册前同秒收到的记录�
   assert.equal(read().firewalls[0]?.sources[0]?.packets, 25);
 });
 
+test('P2-6: 非 UTC 宿主机时区（+08:00 与 -05:00）统一按 unixepoch(subsec) 比较注册与接收时刻，不误丢注册后样本也不漏采跨午夜窗口末端', t => {
+  const { read, db } = database(t);
+  // now = 2026-12-12 11:30:00Z = 2026-12-12 19:30:00+08:00 = 2026-12-12 06:30:00-05:00
+  // 1) +08:00 宿主机：bouncer 1 小时前注册（18:30:00.123456+08:00 = 10:30:00.123456Z），注册后 30 分钟内样本不得因误截断 +08:00 加 Z 被丢弃；同毫秒注册前微秒样本仍被排除
+  // 2) -05:00 宿主机：23 小时前跨午夜样本（2026-12-11 07:30:02-05:00 = 12:30:02Z >= start-HOUR 10:30:00Z）不得因字典序小于 UTC 10:30:00 被漏采
+  db.exec(`DELETE FROM bouncers; DELETE FROM metrics;
+    INSERT INTO bouncers(id,name,type,revoked,last_pull,api_key,created_at) VALUES
+      (10,'tz-plus8','crowdsec-firewall-bouncer',0,'2026-12-12 19:29:55+08:00','secret','2026-12-12 18:30:00.123456+08:00'),
+      (11,'tz-minus5','crowdsec-firewall-bouncer',0,'2026-12-12 06:29:50-05:00','secret','2026-12-09 06:00:00-05:00');`);
+
+  const insertMetric = (who: string, receivedAt: string, atSec: number, droppedPackets: number) => {
+    const payload = JSON.stringify({
+      type: 'crowdsec-firewall-bouncer',
+      metrics: [{ meta: { utc_now_timestamp: atSec, window_size_seconds: 900 }, items: [item('dropped', 'packet', droppedPackets)] }],
+    });
+    db.prepare('INSERT INTO metrics(generated_by, generated_type, received_at, payload) VALUES (?, ?, ?, ?)')
+      .run(who, 'RC', receivedAt, payload);
+  };
+
+  // +08:00：同毫秒注册前（.123123 < .123456）应排除；注册后 30 分钟（19:00:01+08:00 = 11:00:01Z）应保留
+  insertMetric('tz-plus8', '2026-12-12 18:30:00.123123+08:00', second - 3600, 99);
+  insertMetric('tz-plus8', '2026-12-12 19:00:01.000000+08:00', second - 1800, 37);
+
+  // -05:00：25 小时前（2026-12-11 05:29:00-05:00 = 10:29:00Z < start-HOUR 10:30:00Z）应排除；23 小时前（07:30:02-05:00 = 12:30:02Z）应保留
+  insertMetric('tz-minus5', '2026-12-11 05:29:00-05:00', second - 23 * 3600, 88);
+  insertMetric('tz-minus5', '2026-12-11 07:30:02-05:00', second - 23 * 3600 + 60, 19);
+
+  const snap = read();
+  const byId = new Map(snap.firewalls.map(f => [f.id, f]));
+  assert.equal(byId.get(10)?.lastPull, now - 5_000);
+  assert.equal(byId.get(10)?.reports, 1);
+  assert.equal(byId.get(10)?.sources[0]?.packets, 37);
+
+  assert.equal(byId.get(11)?.lastPull, now - 10_000);
+  assert.equal(byId.get(11)?.reports, 1);
+  assert.equal(byId.get(11)?.sources[0]?.packets, 19);
+});
+
 test('拦截统计首报前无计数，忽略其他组件，拒绝异常或冲突上报', t => {
   const { read, db, report } = database(t);
   report(second, [item('dropped', 'packet', 10)], 'revoked');

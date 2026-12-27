@@ -234,6 +234,7 @@
   font-weight: 600;
 }
 
+.aster-desk .aster-module .funding-arb-field,
 .aster-desk .funding-arb-field {
   display: inline-flex;
   align-items: center;
@@ -243,9 +244,13 @@
   min-width: 0;
 }
 
+.aster-desk .aster-module .funding-arb-page input.funding-arb-input:not([type='checkbox']):not([type='radio']),
+.aster-desk .aster-module input.funding-arb-input:not([type='checkbox']):not([type='radio']),
 .aster-desk .funding-arb-input,
 .aster-desk .funding-arb-select {
+  height: 28px;
   min-height: 28px;
+  margin: 0;
   padding: 3px 8px;
   border: 1px solid var(--surface-5);
   border-radius: var(--radius-sm);
@@ -478,6 +483,7 @@
   color: var(--text-tertiary);
 }
 
+.aster-desk .aster-module .funding-arb-check-label,
 .aster-desk .funding-arb-check-label {
   display: inline-flex;
   align-items: center;
@@ -485,6 +491,10 @@
   font-size: 0.75rem;
   color: var(--text-primary);
   cursor: pointer;
+}
+
+.aster-desk .aster-module .funding-arb-check-label input {
+  margin: 0;
 }
 
 /* 详情页：走势图与 12 所矩阵 */
@@ -776,6 +786,12 @@
 .aster-desk .funding-arb-replay .svg-plot { height: 178px; }
 .aster-desk .funding-arb-report details { margin-top: 14px; }
 .aster-desk .funding-arb-report summary { cursor: pointer; color: var(--accent); }
+.aster-desk .funding-arb-page table.data th.num,
+.aster-desk .funding-arb-page table.data td.num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
 .aster-desk .funding-arb-market table.data :is(th,td) { padding: 8px 6px; }
 .aster-desk .funding-arb-market table.data td { min-width: 78px; }
 .aster-desk .funding-arb-market table.data td:nth-child(5) { min-width: 205px; }
@@ -1086,6 +1102,49 @@
   width: 220px;
 }
 
+.aster-desk .funding-arb-ml-no-match {
+  grid-column: 2 / -1;
+  justify-content: center;
+}
+
+.aster-desk .funding-arb-ml-nowrap {
+  white-space: nowrap;
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-pos {
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-neg {
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-warn {
+  color: var(--warning);
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 136px;
+  max-width: 264px;
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td .funding-arb-cell-sub {
+  white-space: normal;
+}
+
+@media (min-width: 1081px) {
+  .aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td:nth-child(2) {
+    min-width: 170px;
+  }
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr > td:first-child > .funding-arb-cell-stack > button {
+  align-self: flex-start;
+  margin-top: var(--space-xs);
+}
+
 .aster-desk .funding-arb-ml-venue-list {
   gap: 4px;
 }
@@ -1287,8 +1346,54 @@
     grid-template-columns: 1fr;
   }
 
-  .aster-desk .funding-arb-ml-table {
-    min-width: 820px;
+  .aster-desk .funding-arb-ml-no-match {
+    grid-column: 1 / -1;
+  }
+
+  .aster-desk .funding-arb-multileg .funding-arb-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .aster-desk .funding-arb-multileg .funding-arb-kpi-grid:has(.funding-arb-ml-no-match) {
+    grid-template-columns: 1fr;
+  }
+
+  .aster-desk .funding-arb-multileg table.funding-arb-ml-table,
+  .aster-desk .funding-arb-ml-table > tbody {
+    display: block;
+    min-width: 0;
+  }
+
+  .aster-desk .funding-arb-ml-table > thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    height: auto;
+    padding: var(--space-xs);
+    border-bottom: 1px solid var(--surface-5);
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td,
+  .aster-desk .funding-arb-ml-table > tbody > tr.funding-arb-ml-detail-row > td {
+    display: block;
+    min-width: 0;
+    max-width: none;
+    height: auto;
+    padding: var(--space-xs);
+    white-space: normal;
+    border: 0;
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr > td:nth-child(3),
+  .aster-desk .funding-arb-ml-table > tbody > tr.funding-arb-ml-detail-row > td {
+    grid-column: 1 / -1;
   }
 
   .aster-desk .funding-arb-ml-subtable {

@@ -362,7 +362,7 @@ test('实盘双腿编排：豁免未核实门禁、L205 外部冲突、Leg1 部�
   assert.notEqual(leg2Calls[0]!.clientOrderId, leg2Calls[1]!.clientOrderId);
   assert.ok(alerts.some(a => a.category === 'exdiv-arb-fault'));
 
-  const dismissed = engine.dismissPosition(r2.position.id, 'req-dismiss-1', 'sess-1', '已手工补单');
+  const dismissed = await engine.dismissPosition(r2.position.id, 'req-dismiss-1', 'sess-1', '已手工补单');
   assert.equal(dismissed.status, 'closed');
 });
 
@@ -3650,8 +3650,13 @@ test('#48 P1-9: recoverInFlight 汇总多笔 Leg 2 累计成交，且 notify 抛
   assert.equal(recoveredPos.leg2EntryPrice, 24);
   assert.ok(logs.some(l => l.includes('告警发送异常')));
 
-  // 解除该异常仓后再正常开仓，即便 notify 抛错，executeOpen 仍正常返回 completed 持仓（不转 500）
-  engine.dismissPosition(recoveredPos.id, 'p19-dismiss', 's1', 'resolved');
+  // 未核清 submitted 腿前解除异常必须被 409 unsettled_job 拦截；先核单收口后再解除异常并正常开仓（notify 抛错不转 500）
+  assert.throws(
+    () => engine.dismissPosition(recoveredPos.id, 'p19-dismiss-blocked', 's1', 'premature'),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'unsettled_job',
+  );
+  await engine.reconcilePosition(recoveredPos.id, 'p19-reconcile', 's1', signal);
+  await engine.dismissPosition(recoveredPos.id, 'p19-dismiss', 's1', 'resolved');
   engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'p19-set', 's1');
   const prv = await engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
   const ok = await engine.executeOpen(

@@ -1141,7 +1141,7 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
     requests++;
     throw new Error('unexpected network');
   });
-  for (const v of ['DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN'] as const) {
+  for (const v of ['DERIBIT', 'ASTER', 'KRAKEN'] as const) {
     const symbol = v + '_FUTURE_BTC_' + (v === 'KRAKEN' ? 'USD' : v === 'ASTER' ? 'USDT' : 'USDC');
     const leg = { venue: v, symbol, side: 'LONG' as const };
     const pair = parsePairConfig({ ...EWY_PAIR, legB: leg });
@@ -1161,6 +1161,21 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
       side: 'BUY', tif: 'FOK', reduceOnly: false }), OrderRejected);
   }
   assert.equal(requests, 0);
+
+  const lighter = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' } as const;
+  const bybit = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' } as const;
+  for (const [legA, legB] of [[lighter, bybit], [bybit, lighter]] as const) {
+    const pair = parsePairConfig({ ...EWY_PAIR, legA, legB, ratio: '1', ratioMode: 'qty' });
+    for (const action of ['open', 'close'] as const) {
+      for (const mode of [undefined, 'fok'] as const) {
+        assert.throws(() => parsePlan(basePlan({ pair, action, mode })), /Lighter 不支持双 FOK/);
+      }
+      assert.equal(parsePlan(basePlan({ pair, action, mode: 'maker' })).mode, 'maker');
+      const makerLeg = legA.venue === 'LIGHTER' ? 'A' : 'B';
+      assert.throws(() => parsePlan(basePlan({ pair, action, mode: 'rpi', makerLeg })), /Lighter 不支持 RPI/);
+      assert.equal(parsePlan(basePlan({ pair, action, mode: 'rpi', makerLeg: makerLeg === 'A' ? 'B' : 'A' })).mode, 'rpi');
+    }
+  }
 
   // P1-14: estimatePairBatchUsd 对同标的 1:1 (qty) 返回单边 1x（修复 makerLeg='B' 2x 双扣）
   const singleSide = estimatePairBatchUsd(LEGACY_PAIR, '10', '100', '100', '1', '1');
@@ -2981,6 +2996,79 @@ test('#259 调仓证据写入失败时阻断结清，恢复后保留下限，带
       assert.equal(book.state.rebalance?.pending?.trades?.['trade-77'].filled, '3');
     }
     assert.equal(rebalanceAbsentAfter(book.state), null);
+  }
+});
+
+test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核并预留，两腿互换同样生效', async t => {
+  for (const reverse of [false, true]) {
+    const L = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC' } as const;
+    const B = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC' } as const;
+    const pair: PairConfig = { id: 'test-trump', ratioMode: 'qty', ratio: '1',
+      legA: { ...(reverse ? L : B), side: 'SHORT' }, legB: { ...(reverse ? B : L), side: 'LONG' } };
+    const a = pair.legA.symbol, b = pair.legB.symbol;
+    const dir = mkdtempSync(join(tmpdir(), 'cx-lighter-trim-'));
+    const now = 1_800_000_000_000;
+    const book = openLedger(dir, () => {}, undefined, () => now);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const ownedBySymbol = { [a]: '-20', [b]: '10' };
+    const config = parseRebalanceConfig({ enabled: true, slippageBps: 10 });
+    book.update(s => {
+      s.activePair = pair;
+      s.binding = { uid: '1001', fingerprint: 'test' };
+      s.ownedBySymbol = ownedBySymbol;
+      s.rebalance = { ...emptyRebalanceState(), config };
+    });
+    const account = accountOf(now, { positionsBySymbol: ownedBySymbol, assetPrices: { USDC: '1' },
+      leverageBySymbol: { [a]: '5', [b]: '5' } });
+    const market = {
+      gate: quoteOf(pair.legA.venue, a, '100', now),
+      short: quoteOf(pair.legB.venue, b, '100', now, ruleOf(), { ask: '101', bid: '100.99',
+        asks: [['101', '100']], bids: [['100.99', '100']], capacity: '1000' }),
+    };
+    const q = reverse ? market.gate : market.short;
+    q.bookSpec = { at: now, value: '1', native: 'TRUMP:15',
+      lighter: { maxQuote: '2000', minQuote: '10', maxBase: '1000', maxPrice: '100000', reduceOnly: false } };
+    const estimate = () => computeRebalanceMetrics({ pair, owned: book.state.owned, ownedBySymbol, account, config, now, market });
+    const preview = estimate();
+    assert.deepEqual([preview.ready, preview.orderQty, preview.limitPrice, preview.estimatedNotionalUsd],
+      [true, '9.8', '101.1', '990.78'], preview.blockedReason ?? preview.cappedReason ?? '');
+    const sent: Intent[] = [], reserved: (number | null)[] = [];
+    const rt: Runtime = {
+      book, now: () => now, reads: privateReads(book), market: { readPair: async () => market, read: async () => market },
+      pause: async () => {}, stopping: () => false, cancelMaker: async () => {},
+      client: guard => ({
+        async account() { return account; }, async history() { return { orders: [], trades: [] }; },
+        async place(intent) { guard!(); sent.push(intent); return '904'; },
+        async lookup(intent) {
+          return { ...intent, id: '904', at: now, terminal: true, status: 'CANCELLED', filled: '0', average: null };
+        },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+    };
+    const checkL205 = (usd: number | null) => { reserved.push(usd); };
+    const positionVersion = account.positionVersion;
+    await executeRebalance(rt, pair, { auto: true, checkL205 });
+    await executeRebalance(rt, pair, { preview: { ...preview, limitPrice: '101.05' }, positionVersion, checkL205 });
+    assert.deepEqual(sent.map(i => [i.symbol, i.qty, i.price]), [[b, '9.8', '101.1'], [b, '9.8', '101.05']]);
+    assert.deepEqual(reserved, [990.78, 990.29]);
+    market.short.rule!.tiers = [{ ...defaultTiers[0]!, max: '2000' }];
+    assert.equal(estimate().orderQty, '9.4');
+    market.short.rule!.supportCross = false;
+    account.assetCoins = ['USDT'];
+    await assert.rejects(executeRebalance(rt, pair, { preview, positionVersion, checkL205 }), /逐仓/);
+    account.assetCoins = ['USDC'];
+    account.available = '0';
+    assert.equal(estimate().orderQty, null);
+    account.available = '40000';
+    market.short.capacity = '0';
+    assert.equal(estimate().orderQty, null);
+    if (!reverse) {
+      market.short.capacity = '1000';
+      q.bookSpec.lighter!.maxQuote = '950';
+      await assert.rejects(executeRebalance(rt, pair, { preview, positionVersion, checkL205 }), /单笔名义上限/);
+    }
+    assert.equal(sent.length, 2);
+    assert.equal(reserved.length, 2);
   }
 });
 

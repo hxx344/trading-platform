@@ -13,7 +13,7 @@ const MAX_WATCHED_PAIRS = 120;
 const STALE_AFTER_MS = 30_000;
 const MAX_PAIR_SKEW_MS = 5_000;
 const EMPTY_VALUE = Number.NaN;
-const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD', 'FDUSD', 'USDE']);
+const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD', 'USD1', 'USDG', 'FDUSD', 'USDE']);
 
 interface PairSpec {
   base: string;

@@ -30,6 +30,7 @@ export const VARIATIONAL_REFRESH_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000]
 export const VARIATIONAL_REFRESH_REJECTED_COOLDOWN_MS = 15_000;
 export const VARIATIONAL_REFRESH_POLL_MS = 15_000;
 const ACCOUNT_SYNC_RETRY_MS = [1_000, 5_000, 15_000] as const;
+const DELETED_DISK_REASON = 'Var token 文件已被删除，继续用内存中的 token。';
 
 export type VariationalStatus = 'missing' | 'expired' | 'ready' | 'rejected' | 'unavailable';
 export type VariationalRefreshStatus = 'disabled' | 'ready' | 'rejected' | 'unavailable';
@@ -271,7 +272,7 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
     if (next.problem || !next.state.token) {
       diskReady = false;
       if (!state.token) problem = next.problem;
-      const reason = next.problem || 'Var token 文件已被删除，继续用内存中的 token。';
+      const reason = next.problem || DELETED_DISK_REASON;
       if (reason !== refreshProblem) { refreshProblem = reason; log(`行情监控：${reason}`); }
       if (wasDiskReady || (wasRetrying && !retryRead)) accountChanged();
       return;
@@ -362,7 +363,8 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const view = (): VariationalSessionView => {
     refresh();
     const current = status();
-    const error = pathProblems.get(seen) || problem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : '');
+    const diskProblem = !diskReady && refreshProblem ? refreshProblem : '';
+    const error = pathProblems.get(seen) || problem || diskProblem || (current === 'expired' ? 'Var token 已过期，请更新；公开行情不受影响。' : current === 'rejected' ? 'Variational 未通过会话认证，请更新 token；公开行情不受影响。' : current === 'unavailable' ? `认证行情暂不可用${variationalReasonNote(observationReason)}，后台将自动重试；公开行情不受影响。` : '');
     const syncStatus = accountSync ? (accountSync.retryAt === null ? 'failed' : 'retrying') : undefined;
     const syncMessage = syncStatus === 'retrying' ? 'Variational 执行账户尚待同步，后台将重试。'
       : syncStatus === 'failed' ? 'Variational 执行账户同步失败，自动重试已结束。' : '';
@@ -553,10 +555,14 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
   const tradingView = (): VariationalTradingView => {
     const base = view();
     const rawAddr = diskReady ? resolvedRawAddress() : null;
+    const tradingError = !diskReady && refreshProblem === DELETED_DISK_REASON
+      ? base.error.replace(DELETED_DISK_REASON, '保存的 Var token 文件已被删除，交易凭据已停用；请重新保存 token。')
+      : base.error;
     return {
       ...base,
       configured: diskReady && base.configured,
       status: !diskReady && state.token ? 'missing' : base.status,
+      error: tradingError,
       addressMasked: maskAddress(rawAddr),
       credentialVersion: diskReady ? Math.max(1, credentialEpoch) : Math.max(0, credentialEpoch),
       canRemove: diskReady || Boolean(state.token),
@@ -644,13 +650,14 @@ export function createVariationalSession({ dir, fetcher, now = Date.now, log = l
         beforeSave?.(nextNorm, willChangeBinding);
         // An import that landed while Variational was asked is overwritten by this explicit save, under a later revision.
         const nowIso = new Date(now()).toISOString();
-        const address = llToken ? (verifiedAddress ?? undefined) : undefined;
+        const address = verifiedAddress ?? undefined;
         const next: Saved = compactSaved({
           version: 1,
           revision: Math.max(previous.revision, state.revision) + 1,
           token: token as string,
           updatedAt: nowIso,
-          ...(llToken ? { llToken, llUpdatedAt: nowIso, ...(address ? { address } : {}) } : {}),
+          ...(address ? { address } : {}),
+          ...(llToken ? { llToken, llUpdatedAt: nowIso } : {}),
         });
         saving = true;
         changingBinding = willChangeBinding;

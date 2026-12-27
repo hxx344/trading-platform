@@ -2,6 +2,23 @@
 
 页面侧栏顶部的「系统更新」可查看当前版本与最新正式版。确认后，服务器上的 root 更新助手执行一次带起始版本校验的安装。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
 
+## 回退预览 R3 规则补齐与特权辅助脚本防御加固（2026-12-27，R3）
+
+- **用户可见行为**：
+  - 「回退兼容性预览」（`GET /api/update/rollback-preview`）补齐近期 R3 状态与凭据文件的回退前核对规则：Bitget 跨所四腿与旧 OKX 隔离账本（`exdiv-bitget-koru.sqlite`、`exdiv-bitget-koru-accounts.json`、`exdiv-okx-koru.sqlite`）、除息套利双腿与专户凭据（`exdiv-arb.sqlite`、`exdiv-binance-account.json`、`exdiv-hl-account.json`）、TOTP 两步验证（`totp.json`）、安全审计与持久防爆破库（`security-audit.sqlite`）、跨策略名义配额库（`l205-arbiter.sqlite`）及总览急停记录库（`risk-control.sqlite`）；同时显式登记未发布正式附件的构建标签集合以持续校验正式版列表，读取配置与凭据结构时统一采用不跟随符号链接与非阻塞的 `readBounded`（`O_NOFOLLOW | O_NONBLOCK`）。
+  - 在线更新 root 助手下载 `SHA256SUMS` 与 `SHA256SUMS.sig` 时分别施加 `1 MiB`（`1048576`）与 `4 KiB`（`4096`）体积上限，`trading-platform-update.service` 显式配置 `UMask=0077`；`trading-platform-import.service` 与 `trading-platform-update.service` 在 `[Unit]` 段显式配置启动频次保护（`StartLimitIntervalSec=60`、`StartLimitBurst=30`），交接认领在启动与取件时自动清理超期（>7 天）的 `.taken-<uuid>` 异常隔离项。
+  - 工作台导入 root 助手按 `config.json` 与撤销记录中实际配置的 `secretsFile` 基名（兼容合法非 `.json` 自定义文件名）清理崩溃残留的 `.import*` 临时文件；`watch-config.ts --from-sender` 读取工作台心跳推送端配置时复用 `readBounded`，并在 root 运行时强制校验 `uid === 0`、权限 `0600` 与单硬链接（`nlink === 1`）；`deploy/install-mev-worker.sh` 的 `node_supported` 与主安装器对齐，严格限定 Node `24.15+`（`major == 24 && minor >= 15`），拒绝未验证的 Node 25+。
+- **影响面与待改文件**：
+  - 回退兼容性规则与只读探测：`src/service/rollback-rules.ts`、`src/service/rollback-preview.ts`。
+  - 特权辅助脚本与交接通道：`src/service/import-helper.ts`、`src/service/watch-config.ts`、`src/service/update-helper.ts`、`src/service/take-handoff.ts`。
+  - 部署脚本与 systemd 单元：`deploy/install-mev-worker.sh`、`deploy/trading-platform-update.service`、`deploy/trading-platform-import.service`。
+  - 文档与回归测试：`docs/update.md`、`test/{rollback-preview,update,watch,import-workbench,control-update,infra-deploy-hardening}.test.ts`。
+- **失败路径与回滚版本**：
+  - 回退预览遇到符号链接、FIFO、非普通文件、超过 `1 MiB` 或 JSON 结构异常时静默降级为 `null`（对应约束判 `unknown` 而非 `compatible`，不阻塞事件循环，不回显路径或凭据值）；`watch-config.ts` 遇到符号链接、非 root 属主、非 `0600` 权限、多硬链接或超 `16 KiB` 的 `sender` 文件直接拒绝读取，不打印令牌内容；`update-helper.ts` 下载超限清单或签名时在验签与执行 `install.sh` 之前失败退出并保留既有部署；超期 `.taken-*` 清理不跟随任何符号链接且单条异常不阻塞正常取件。
+  - 无数据库表结构或 `config.json` / `secrets.json` 字段契约变更；核清在途更新与导入请求后可直接无损回滚至已发布正式版 **`v0.392.1`**（同时兼容 `v0.391.2`）。
+- **范围外事项**：
+  - 不修改 `deploy/install.sh`、交易执行状态机、SQLite 表结构、`config.json` / `secrets.json` 格式或线上发布签名公钥；不操作真实服务器、不连接真实交易所账户、不执行部署脚本。
+
 ## v0.297.0 发布与安装验签（R3）
 
 - 行为。保留 main 与版本标签的原子推送、CI 通过后自动发布、页面确认更新与单命令安装。GitHub 限制主线和版本标签的写入，禁止强推、删除和移动版本标签。新正式版发布后锁定附件。安装前使用内置公钥验证清单签名、目标版本及文件摘要。

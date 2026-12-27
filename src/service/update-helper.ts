@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { assertNonRootOwner, takeHandoff } from './take-handoff.ts';
+import { assertNonRootOwner, sweepStaleTaken, takeHandoff, type SweepStaleTakenOptions } from './take-handoff.ts';
 import {
   RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
   compareVersions, parseUpdateRequest, readInstalledVersion, writeHandoff,
@@ -33,6 +33,8 @@ export const RELEASE_BASE = `https://github.com/${RELEASE_REPO}/releases`;
 export const RELEASE_PUBLIC_KEY = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVkaGwObWWyj9ZEacgtbVw5P/bsgi4lz4zTBMuPI8nNN3h9nQ8IWdHwS0thFPiixHvrGjHh0Tc0Pi0oD1c34g2g==';
 // P-256 的 DER 签名不超过 72 字节，显式拒绝验证器可能忽略的尾部数据，与 shell 入口保持一致。
 export const RELEASE_SIGNATURE_MAX_BYTES = 72;
+export const RELEASE_MANIFEST_MAX_BYTES = 1_048_576;
+export const RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES = 4_096;
 
 export interface Owner { uid: number; gid: number }
 
@@ -58,7 +60,7 @@ export interface UpdateHelperOptions {
   /** In-process test fixtures only. The root CLI always uses the embedded P-256 SPKI key. */
   releasePublicKey?: string;
   /** Fetches `url` to `target`; throws with the reason. curl by default. */
-  download?: (url: string, target: string) => void;
+  download?: (url: string, target: string, maxBytes?: number) => void;
   /** Runs the checked install.sh with the upgrade precondition, handing over each line it prints. */
   runInstaller?: (script: string, args: string[], onLine: (line: string) => void, env: InstallerEnv) => Promise<number>;
   now?: () => number;
@@ -86,10 +88,13 @@ function writeResult(dir: string, result: UpdateResult, owner: Owner): void {
  * Takes the pending request as root: only a plain file of the service account with one link, small enough, is read.
  * It is removed either way, so a bad one is answered once and not taken again.
  */
-export function takeUpdateRequest(dir: string, owner: { uid: number }): UpdateRequest | { invalid: string } | null {
+export function takeUpdateRequest(dir: string, owner: { uid: number; gid?: number }, options?: SweepStaleTakenOptions): UpdateRequest | { invalid: string } | null {
   const path = join(dir, UPDATE_REQUEST_FILE);
+  const sweepOpts: SweepStaleTakenOptions | undefined = owner.gid !== undefined
+    ? { ...options, owner: options?.owner ?? { uid: owner.uid, gid: owner.gid } }
+    : options;
   let text: string | null;
-  try { text = takeHandoff(path, UPDATE_REQUEST_MAX_BYTES, owner.uid); }
+  try { text = takeHandoff(path, UPDATE_REQUEST_MAX_BYTES, owner.uid, sweepOpts); }
   catch (error) { return { invalid: message(error) }; }
   if (text === null) return null;
   try { return parseUpdateRequest(JSON.parse(text)); }
@@ -141,9 +146,17 @@ function verifyRelease(sums: Buffer, signature: Buffer, version: string, publicK
   return expected;
 }
 
-function curl(url: string, target: string): void {
-  const run = spawnSync('curl', ['--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--tlsv1.2', '--connect-timeout', '15', '--max-time', '120',
-    '--retry', '3', '--retry-delay', '2', url, '-o', target], { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'ignore', 'pipe'] });
+export function curlArgs(url: string, target: string, maxBytes?: number): string[] {
+  return [
+    '--fail', '--silent', '--show-error', '--location', '--proto', '=https', '--tlsv1.2',
+    '--connect-timeout', '15', '--max-time', '120',
+    ...(maxBytes !== undefined ? ['--max-filesize', String(maxBytes)] : []),
+    '--retry', '3', '--retry-delay', '2', url, '-o', target,
+  ];
+}
+
+function curl(url: string, target: string, maxBytes?: number): void {
+  const run = spawnSync('curl', curlArgs(url, target, maxBytes), { encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'ignore', 'pipe'] });
   if (run.error) throw new Error(`无法运行 curl：${run.error.message}`);
   if (run.status !== 0) throw new Error(`下载失败：${url}（${(run.stderr || `curl 退出代码 ${run.status}`).trim().slice(0, 200)}）`);
 }
@@ -194,6 +207,7 @@ export function recoverUpdateHelper(options: {
   checkHandoffDir(dir);
   const owner = requestOwner ?? readOwner(dataDir);
   assertNonRootOwner(owner, requestOwner ? '更新请求账户' : dataDir, currentUid);
+  sweepStaleTaken(dir, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   return recoverUpdate(dir, appDir, owner, now());
 }
 
@@ -204,8 +218,9 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
   checkHandoffDir(dir);
   const owner = options.requestOwner ?? readOwner(dataDir);
   assertNonRootOwner(owner, options.requestOwner ? '更新请求账户' : dataDir, currentUid);
+  sweepStaleTaken(dir, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   if (recoverUpdate(dir, appDir, owner, now())) log('上一次更新没有正常结束，已标为中断');
-  const request = takeUpdateRequest(dir, owner);
+  const request = takeUpdateRequest(dir, owner, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   if (!request) return false;
   const startedAt = now();
   const answer = (fields: Partial<UpdateResult> & Pick<UpdateResult, 'phase' | 'message'>): UpdateResult => {
@@ -241,8 +256,14 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
     try {
       const base = `${releaseBase}/download/${request.version}`;
       const manifest = join(work, 'SHA256SUMS');
-      download(`${base}/SHA256SUMS`, manifest);
-      download(`${base}/SHA256SUMS.sig`, `${manifest}.sig`);
+      download(`${base}/SHA256SUMS`, manifest, RELEASE_MANIFEST_MAX_BYTES);
+      download(`${base}/SHA256SUMS.sig`, `${manifest}.sig`, RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES);
+      if (statSync(manifest).size > RELEASE_MANIFEST_MAX_BYTES) {
+        throw new Error(`${request.version} 的 SHA256SUMS 超过 ${RELEASE_MANIFEST_MAX_BYTES} 字节上限`);
+      }
+      if (statSync(`${manifest}.sig`).size > RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES) {
+        throw new Error(`${request.version} 的 SHA256SUMS.sig 超过 ${RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES} 字节上限`);
+      }
       const sums = readFileSync(manifest);
       const expected = verifyRelease(sums, readFileSync(`${manifest}.sig`), request.version, options.releasePublicKey ?? RELEASE_PUBLIC_KEY);
       // Bind the installer's second download to the exact bytes that authorized this script.

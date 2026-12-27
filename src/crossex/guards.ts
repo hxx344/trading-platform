@@ -12,6 +12,7 @@ import {
   isLegacyKoruPair,
   isLegacyVenue,
   legacyKoruPair,
+  lighterModeIssue,
   legacyKoruSymbol,
   ownedQtyFor,
   ownedSymbolMap,
@@ -112,6 +113,8 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
   requireOwned(state, account, now);
   const pair = resolvePair(plan);
   requireTradingPair(pair);
+  const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
+  if (modeIssue) throw conflict(modeIssue);
   const legacy = isLegacyKoruPair(pair);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
   if (legacy) {
@@ -275,6 +278,8 @@ export function parsePlan(raw: unknown): Plan {
   const short = parseShort(p.short);
   const resolvedPair = pair ?? legacyKoruPair(short);
   requireTradingPair(resolvedPair);
+  const modeIssue = lighterModeIssue(resolvedPair, p.mode, p.makerLeg);
+  if (modeIssue) throw conflict(modeIssue);
   let korea: Plan['korea'];
   if (p.korea !== undefined) {
     if (!koreaPair(resolvedPair)) throw conflict('条件仅限 Binance KORU 空与 Gate EWY 多 1:3');

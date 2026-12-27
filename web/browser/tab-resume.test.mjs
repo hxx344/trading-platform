@@ -27,14 +27,14 @@ test('没有成功快照时保留错误和重试入口，自动复核成功后�
 for (const size of [viewport, mobile]) {
   test(`浏览器标签切回等待响应时保留总览内容、筛选和位置，${size.width}px`, async t => {
     const site = await loadingSite(t, 'nonempty');
-    const page = await openPage(t, browser, site, size);
+    const page = await openPage(t, browser, site, size === viewport ? { width: viewport.width, height: 560 } : size);
     const at = homeOverview('nonempty').generatedAt;
     await page.clock.setFixedTime(new Date(at));
     await page.goto(site.origin + '/#/overview');
     const filter = page.locator('[data-overview-abnormal-filter]');
     await filter.click();
     const node = await filter.elementHandle();
-    await page.locator('[data-overview-cockpit]').getByText('$250,000', { exact: true }).waitFor();
+    await page.locator('[data-overview-cockpit]').getByText('$250,000.00', { exact: true }).waitFor();
     const before = await page.evaluate(() => { window.scrollTo(0, 180); return scrollY; });
     assert.ok(before > 0);
     // Headless Chromium may keep both tabs visible. Use the fixture in that case.
@@ -68,7 +68,7 @@ for (const size of [viewport, mobile]) {
     const fresh = homeOverview('nonempty', nextDay);
     fresh.asset.totalUsd = 271_234;
     await json(read, fresh);
-    await page.getByText('$271,234', { exact: true }).waitFor();
+    await page.getByText('$271,234.00', { exact: true }).waitFor();
     await page.getByText(/快照正常/).waitFor();
     assert.equal(await filter.getAttribute('aria-pressed'), 'true');
     assert.ok(await node.evaluate(element => element.isConnected));

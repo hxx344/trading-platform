@@ -1080,3 +1080,93 @@ export function isRfqExecutionPending(
   }
   return false;
 }
+
+export interface DeskOpenBlockerInput {
+  preparing: 'open' | 'close' | null;
+  busy: boolean;
+  marketStale: boolean;
+  stateProblem: string | null;
+  marketReadProblem: string | null;
+  riskChecked: boolean;
+  isManualCustom: boolean;
+  customSyncProblem: string | null;
+  customDraftError: string | null;
+  customMarketIssue: string | null;
+  customPreviewLoading: boolean;
+  customPreviewError: string | null;
+  customRiskProblem: string | null;
+  hasCustomPreview: boolean;
+  hasPreview: boolean;
+  previewReadIssue: string | null;
+  riskProblem: string | null;
+  hasValidQuantity: boolean;
+  trackedGroupCount: number;
+  hedgeWanted: boolean;
+  hasValidHedgeRatio: boolean;
+}
+
+/** Dynamic blocking reason for the Options desk primary live-open button; null when live opening is enabled. */
+export function deskOpenBlocker(input: DeskOpenBlockerInput): string | null {
+  const reasons: string[] = [];
+  if (input.preparing !== null) reasons.push(input.preparing === 'open' ? '正在生成开仓方案' : '正在生成平仓方案');
+  if (input.busy) reasons.push('有任务或订单未结束');
+  if (input.stateProblem) reasons.push(input.stateProblem);
+  if (input.isManualCustom) {
+    if (input.customSyncProblem) reasons.push(input.customSyncProblem);
+    if (input.customDraftError) reasons.push(input.customDraftError);
+    if (input.customMarketIssue) reasons.push(input.customMarketIssue);
+    else if (input.marketStale) reasons.push(input.marketReadProblem ?? '行情已过期或同步中断，等待恢复后再开仓');
+    if (input.customPreviewError) reasons.push(input.customPreviewError);
+    else if (input.customPreviewLoading) reasons.push('正在计算自定义组合预览');
+    else if (input.customRiskProblem) reasons.push(input.customRiskProblem);
+    else if (!input.hasCustomPreview) reasons.push('等待自定义组合预览就绪');
+  } else {
+    if (input.trackedGroupCount > 0) reasons.push('已有跟踪持仓，传统策略须先平仓后再开仓');
+    if (!input.hasValidQuantity) reasons.push('每腿数量须为正数（最多 8 位小数）');
+    if (input.hedgeWanted && !input.hasValidHedgeRatio) reasons.push('BTC 永续对冲比例须为 1 到 100 的整数');
+    if (input.riskProblem) reasons.push(input.riskProblem);
+    if (input.previewReadIssue) reasons.push(input.previewReadIssue);
+    if (input.marketStale && !input.riskProblem) reasons.push(input.marketReadProblem ?? '行情已过期或同步中断，等待恢复后再开仓');
+    if (!input.hasPreview && !input.riskProblem && !input.previewReadIssue && input.hasValidQuantity) {
+      reasons.push('等待策略预览同步');
+    }
+  }
+  if (!input.riskChecked) reasons.push('请先勾选风险核对确认');
+  return reasons.length ? [...new Set(reasons)].join('；') : null;
+}
+
+export interface DeskCloseBlockerInput {
+  preparing: 'open' | 'close' | null;
+  busy: boolean;
+  trackedGroupCount: number;
+  stateProblem: string | null;
+  marketStale: boolean;
+  marketReadProblem: string | null;
+}
+
+/** Dynamic blocking reason for the Options desk live-close button; null when closing is enabled. */
+export function deskCloseBlocker(input: DeskCloseBlockerInput): string | null {
+  const reasons: string[] = [];
+  if (input.preparing !== null) reasons.push(input.preparing === 'close' ? '正在生成平仓方案' : '正在生成开仓方案');
+  if (input.busy) reasons.push('有任务或订单未结束');
+  if (input.trackedGroupCount <= 0) reasons.push('当前没有已跟踪的持仓组合');
+  if (input.stateProblem) reasons.push(input.stateProblem);
+  else if (input.marketStale) reasons.push(input.marketReadProblem ?? '行情已过期或同步中断，请先等待行情恢复');
+  return reasons.length ? [...new Set(reasons)].join('；') : null;
+}
+
+/** Dynamic blocking reason for the RFQ cancel button; null when an active RFQ can be canceled. */
+export function rfqCancelProblem(input: {
+  rfq: Pick<RfqRecord, 'status' | 'selectedQuoteId' | 'rfqId'> | null;
+  canceling: boolean;
+  sending: boolean;
+  offline: boolean;
+}): string | null {
+  if (input.offline) return '当前离线，恢复连接后再取消询价';
+  if (input.canceling) return '正在取消询价';
+  if (input.sending) return '报价执行提交中，暂不能取消询价';
+  if (!input.rfq || input.rfq.rfqId === null) return '当前没有可取消的活动询价';
+  if (input.rfq.selectedQuoteId !== null) return '已提交报价执行，不能撤回';
+  if (input.rfq.status !== 'Active') return `当前询价状态为 ${input.rfq.status}，无需取消`;
+  return null;
+}

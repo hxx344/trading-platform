@@ -9,8 +9,8 @@ import { tradeRequestOriginalWritePath } from '../trade-request.ts';
 import type { PersistentLoginThrottle } from './login-throttle.ts';
 import type { TotpManager } from './totp.ts';
 import type { StepUpBrowser } from '../module-routes.ts';
-import { singleUse, stepUpScope, UPDATE_LABEL, UPDATE_PATH, type StepUpScope } from './step-up-scope.ts';
-import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, UPDATE_TTL_MS, type SecurityHttpBridge, type StepUpMethod, type StepUpStatusView } from './types.ts';
+import { singleUse, stepUpScope, tradingSetupScope, UPDATE_LABEL, UPDATE_PATH, type StepUpScope, type StepUpTokenScope } from './step-up-scope.ts';
+import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, UPDATE_TTL_MS, type SecurityHttpBridge, type StepUpIssueReply, type StepUpMethod, type StepUpStatusView } from './types.ts';
 import { createUpdateGrants } from './update-grants.ts';
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
@@ -425,7 +425,7 @@ function remaining(end: Deadline, at: ClockSample): number {
 }
 
 interface ActiveStepUpToken extends Deadline {
-  scope: StepUpScope;
+  scope: StepUpTokenScope;
   sessionId: string;
   method: StepUpMethod;
 }
@@ -460,13 +460,10 @@ export interface StepUpManager extends NonNullable<SecurityHttpBridge['stepUp']>
   recordActivity(sessionId: string, browser?: BrowserProof): boolean;
   isActive(): boolean;
   setRequireWithout2fa(enabled: boolean): StepUpStatusView;
-  issue(input: { sessionId: string; ipKey: string; code?: string; password?: string; scope?: StepUpScope; tradingMode?: boolean; browser?: StepUpBrowser }): Promise<{
-    token: string;
-    expiresAt: number;
-    ttlMs: number;
-    method: StepUpMethod;
-    tradingMode?: true;
-  }>;
+  issue(input: {
+    sessionId: string; ipKey: string; code?: string; password?: string; scope?: StepUpScope;
+    tradingMode?: boolean; tradingSetup?: boolean; browser?: StepUpBrowser;
+  }): Promise<StepUpIssueReply>;
 }
 
 export function createStepUpManager({
@@ -641,7 +638,7 @@ export function createStepUpManager({
       return status('');
     },
 
-    async issue({ sessionId, ipKey, code, password, scope = 'standard', tradingMode = false, browser }) {
+    async issue({ sessionId, ipKey, code, password, scope = 'standard', tradingMode = false, tradingSetup = false, browser }) {
       syncFactor();
       const waitMs = throttle.stepUpWaitMs(ipKey);
       if (waitMs > 0) {
@@ -655,6 +652,9 @@ export function createStepUpManager({
 
       const hasCode = typeof code === 'string' && code.trim().length > 0;
       const hasPass = typeof password === 'string' && password.length > 0;
+      if (tradingSetup && (scope !== 'trade' || !isActive())) {
+        throw new ContractError(400, 'trading_setup_unavailable', '仅可在已启用二次校验时一起验证交易、杠杆和策略参数');
+      }
       if (tradingMode && (scope !== 'trade' || !browser?.userAgent || !isActive())) {
         throw new ContractError(400, 'trading_mode_unavailable', '请先启用二次校验并在当前浏览器验证交易模式');
       }
@@ -730,6 +730,16 @@ export function createStepUpManager({
         browser.setUpdateProof(proof, UPDATE_TTL_MS / 1000);
         return { token: '', expiresAt: at.wall + UPDATE_TTL_MS, ttlMs: UPDATE_TTL_MS, method: verifiedMethod };
       }
+      const mint = (purpose: StepUpTokenScope, duration: number) => {
+        const token = `tps_${randomBytes(32).toString('base64url')}`;
+        const end = deadline(at, duration);
+        if (tokens.size >= MAX_ACTIVE_TOKENS) tokens.delete(tokens.keys().next().value!);
+        tokens.set(digestToken(token), { sessionId, scope: purpose, method: verifiedMethod, ...end });
+        return { token, expiresAt: end.expiresAt, ttlMs: duration };
+      };
+      const extras = tradingSetup
+        ? { tradingSetup: { leverage: mint('leverage', RISK_TTL_MS), strategy: mint('strategy', ttlMs) } }
+        : {};
       if (tradingMode && browser) {
         const proof = randomBytes(32).toString('base64url');
         const absolute = deadline(at, TRADING_MODE_MS);
@@ -738,24 +748,18 @@ export function createStepUpManager({
         grants.set(sessionId, {
           proofHash: digestToken(proof), agentHash: digestToken(browser.userAgent), absolute, idle: deadline(at, TRADING_IDLE_MS),
         });
-        return { token: '', tradingMode: true, expiresAt: absolute.expiresAt, ttlMs: TRADING_MODE_MS, method: verifiedMethod };
+        return { token: '', tradingMode: true, expiresAt: absolute.expiresAt, ttlMs: TRADING_MODE_MS, method: verifiedMethod, ...extras };
       }
-      if (tokens.size >= MAX_ACTIVE_TOKENS) {
-        const oldestKey = tokens.keys().next().value;
-        if (oldestKey !== undefined) tokens.delete(oldestKey);
-      }
-      const token = `tps_${randomBytes(32).toString('base64url')}`;
       const duration = scope === 'risk' ? RISK_TTL_MS : singleUse(scope) ? Math.min(ttlMs, 60_000) : ttlMs;
-      const end = deadline(at, duration);
-      tokens.set(digestToken(token), { sessionId, scope, method: verifiedMethod, ...end });
-      return { token, expiresAt: end.expiresAt, ttlMs: duration, method: verifiedMethod };
+      return { ...mint(scope, duration), method: verifiedMethod, ...extras };
     },
 
     checkWrite({ method, path, sessionId, token, userAgent, proof, updateProof, controlAction }) {
       const matched = classifyHighRiskWrite(method, path);
       if (!matched) return { ok: true as const };
       const scope = stepUpScope(matched.canonicalPath, controlAction);
-      const label = matched.canonicalPath === '/api/crossex/control'
+      const setupScope = tradingSetupScope(scope, matched.canonicalPath, controlAction);
+      const label = setupScope === 'strategy' ? '修改策略参数' : matched.canonicalPath === '/api/crossex/control'
         ? scope === 'trade' ? 'CrossEx 任务控制' : 'CrossEx 计划变更或人工处理'
         : matched.label;
       // Fail-closed（D4）：totp.json 存在但损坏/权限过宽/为符号链接时，拒绝放行任何高危写接口（含关闭 2FA）。
@@ -780,7 +784,7 @@ export function createStepUpManager({
       const methods = availableMethods(requireTotpOnly);
       if (scope !== 'update' && typeof token === 'string' && TOKEN_PATTERN.test(token)) {
         const entry = tokens.get(digestToken(token));
-        if (entry && entry.scope === scope && entry.sessionId === sessionId) {
+        if (entry && entry.sessionId === sessionId && (entry.scope === scope || entry.scope === setupScope)) {
           if (!requireTotpOnly || entry.method === 'totp' || entry.method === 'recovery') {
             if (singleUse(scope)) tokens.delete(digestToken(token));
             return { ok: true as const };

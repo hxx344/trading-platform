@@ -47,7 +47,9 @@ export const isFundingArbKey = (key: string) =>
   || key.startsWith('/api/funding-arb/state?')
   || key.startsWith('/api/funding-arb/backfill?')
   || key === '/api/funding-arb/detail'
-  || key.startsWith('/api/funding-arb/detail?');
+  || key.startsWith('/api/funding-arb/detail?')
+  || key === '/api/funding-arb/multi-leg'
+  || key.startsWith('/api/funding-arb/multi-leg?');
 export const isTickerTapeKey = (key: string) => key === '/api/ticker-tape';
 export const isOverviewKey = (key: string) => key === '/api/risk/overview';
 

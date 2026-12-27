@@ -198,7 +198,60 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     'SELECT account_id, credential_version FROM accounts WHERE venue = ? AND environment = ?',
   ).get('variational', 'mainnet') as { account_id: string; credential_version: number } | undefined;
 
-  const notifyVarRemovalBlocked = () => notifyJobFault('【执行账户】已移除 Variational 会话，但该钱包仍有未结束任务，相关任务将转为人工处理');
+  const hasActiveNativeRuleForAccount = (venue: Venue, accKey: string): boolean => {
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+    if (!hasTable) return false;
+    const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
+    for (const row of rows) {
+      if (typeof row.json !== 'string') return true;
+      try {
+        const parsed = JSON.parse(row.json) as {
+          ticket?: { longVenue?: unknown; shortVenue?: unknown };
+          pair?: { longVenue?: unknown; shortVenue?: unknown };
+          principals?: readonly { accountKey?: unknown }[];
+        };
+        if (Array.isArray(parsed.principals) && parsed.principals.some(p => p?.accountKey === accKey)) {
+          return true;
+        }
+        const src = parsed.ticket ?? parsed.pair;
+        if (!src || src.longVenue === venue || src.shortVenue === venue) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const assertAccountChangeAllowed = (
+    venue: Venue,
+    current: { account_key: string; account_id: string; account_mode: string } | undefined,
+    intent?: { action: 'update' | 'remove'; target?: { action?: string; accountId?: string; address?: string; accountMode?: string } },
+  ): void => {
+    if (!current) return;
+    const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
+    if (busy) {
+      throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务，先完成核对再更换或移除账户`);
+    }
+    if (!intent || intent.action === 'remove') {
+      if (hasActiveNativeRuleForAccount(venue, current.account_key)) {
+        throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有未结束的原生跨所规则，请先平仓并停止规则后再移除账户`);
+      }
+      return;
+    }
+    if (intent.target !== undefined) {
+      const nextId = intent.target.accountId ?? intent.target.address;
+      const nextMode = intent.target.accountMode ?? 'one-way';
+      if (intent.target.action !== 'register' || nextId !== current.account_id || nextMode !== current.account_mode) {
+        if (hasActiveNativeRuleForAccount(venue, current.account_key)) {
+          throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有未结束的原生跨所规则，仅支持无锁期同 UID 轮换密钥，请先平仓并停止规则后再更换账号或模式`);
+        }
+      }
+    }
+  };
+
+  const notifyVarRemovalBlocked = () => notifyJobFault('【执行账户】已移除 Variational 会话，但该钱包仍有未结束任务或活动规则，相关任务将转为人工处理');
   const variationalSession = createVariationalSession({
     dir,
     fetcher: varFetch,
@@ -211,6 +264,11 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
       if (current && (willChangeBinding || !nextAddress || current.account_id !== nextAddress)) {
         const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
         if (busy) throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务，先完成核对再更换账号');
+      }
+      if (current && (!nextAddress || current.account_id !== nextAddress)) {
+        if (hasActiveNativeRuleForAccount('variational', current.account_key)) {
+          throw new ContractError(409, 'account_busy', '该 Variational 钱包仍有未结束的原生跨所规则，请先平仓并停止规则后再更换或移除钱包');
+        }
       }
     },
     onChange: target => {
@@ -240,8 +298,8 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
 
   const hyperliquidMarket = createHyperliquidMarket(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {});
   const hyperliquidRow = () => db.prepare(
-    'SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?',
-  ).get('hyperliquid', 'mainnet') as { account_key: string; credential_version: number } | undefined;
+    'SELECT account_key, account_id, account_mode, credential_version FROM accounts WHERE venue = ? AND environment = ?',
+  ).get('hyperliquid', 'mainnet') as { account_key: string; account_id: string; account_mode: string; credential_version: number } | undefined;
 
   const hyperliquidAccount = createHyperliquidAccount({
     dir,
@@ -265,11 +323,9 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
       return null;
     },
     storedVersion: () => hyperliquidRow()?.credential_version ?? 0,
-    beforeChange: () => {
+    beforeChange: intent => {
       const current = getExecutor() ? hyperliquidRow() : undefined;
-      if (!current) return;
-      const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
-      if (busy) throw new ContractError(409, 'account_busy', '该 Hyperliquid 账户有未结束任务，先完成核对再更换或移除账户');
+      assertAccountChangeAllowed('hyperliquid', current, intent);
     },
     onChange: target => {
       const exec = getExecutor();
@@ -285,17 +341,15 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   });
 
   const venueRow = (venue: NativeAccountVenue) => db.prepare(
-    'SELECT account_key, credential_version FROM accounts WHERE venue = ? AND environment = ?',
-  ).get(venue, 'mainnet') as { account_key: string; credential_version: number } | undefined;
+    'SELECT account_key, account_id, account_mode, credential_version FROM accounts WHERE venue = ? AND environment = ?',
+  ).get(venue, 'mainnet') as { account_key: string; account_id: string; account_mode: string; credential_version: number } | undefined;
 
   const venueAccountHooks = (venue: NativeAccountVenue) => ({
     dir,
     storedVersion: () => venueRow(venue)?.credential_version ?? 0,
-    beforeChange: () => {
+    beforeChange: (intent?: { action: 'update' | 'remove'; target?: { action?: string; accountId?: string; address?: string; accountMode?: string } }) => {
       const current = getExecutor() ? venueRow(venue) : undefined;
-      if (!current) return;
-      const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
-      if (busy) throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务，先完成核对再更换或移除账户`);
+      assertAccountChangeAllowed(venue, current, intent);
     },
     log,
   });
@@ -321,7 +375,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   const okxHooks = venueAccountHooks('okx');
   const okxAccount = okxManagedByOil ? null : createOkxAccount({
     ...okxHooks,
-    beforeChange: () => {
+    beforeChange: intent => {
       const exdiv = getExdivArb();
       const claims = exdiv?.bitgetKoruL205Claims?.() ?? [];
       const nativeBusy = claims.some(claim => claim.venue === 'okx' && claim.accountSource === 'native' && (claim.inFlight || claim.attention || claim.owning));
@@ -339,7 +393,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
           `除息套利（Bitget 50× 四腿）状态库降级（${exdiv.bitgetKoruDegradedReason}），暂无法确认该 OKX 账户是否空闲，请先恢复或核清后再更换或移除`,
         );
       }
-      okxHooks.beforeChange();
+      okxHooks.beforeChange(intent);
     },
     verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
     onChange: target => venueAccountChanged('okx', target),
@@ -389,7 +443,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   const bitgetHooks = venueAccountHooks('bitget');
   const bitgetAccount = createBitgetAccount({
     ...bitgetHooks,
-    beforeChange: () => {
+    beforeChange: intent => {
       const exdiv = getExdivArb();
       const claims = exdiv?.bitgetKoruL205Claims?.() ?? [];
       const nativeBusy = claims.some(claim => claim.venue === 'bitget' && claim.accountSource === 'native' && (claim.inFlight || claim.attention || claim.owning));
@@ -407,7 +461,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
           `除息套利（Bitget 50× 四腿）状态库降级（${exdiv.bitgetKoruDegradedReason}），暂无法确认该 Bitget 账户是否空闲，请先恢复或核清后再更换或移除`,
         );
       }
-      bitgetHooks.beforeChange();
+      bitgetHooks.beforeChange(intent);
     },
     verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
     onChange: target => venueAccountChanged('bitget', target),

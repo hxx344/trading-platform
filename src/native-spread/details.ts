@@ -248,6 +248,7 @@ const BYBIT_INFO_TTL_MS = 600_000;
 const OKX_INFO_TTL_MS = 600_000;
 const INSTRUMENT_TTL_MS = 30_000;
 const ACCOUNT_POS_TTL_MS = 5_000;
+const PUBLIC_BOOK_CACHE_TTL_MS = 300;
 const DEPTH_NOTIONAL_BUCKETS = [
   { label: '$1k', usd: 1_000 },
   { label: '$10k', usd: 10_000 },
@@ -482,11 +483,16 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
   let binanceFundingInfoReading: Promise<void> | null = null;
   const BINANCE_FUNDING_INFO_RETRY_MS = 30_000;
   const bybitInfoCache = new Map<string, { fundingIntervalHours: number | null; spec: Partial<LegSpecDetail>; expiresAt: number }>();
+  const bybitInfoInFlight = new Map<string, Promise<{ fundingIntervalHours: number | null; spec: Partial<LegSpecDetail>; expiresAt: number }>>();
   const okxInfoCache = new Map<string, { contractSize: string; spec: Partial<LegSpecDetail>; expiresAt: number }>();
+  const okxInfoInFlight = new Map<string, Promise<{ contractSize: string; spec: Partial<LegSpecDetail>; expiresAt: number }>>();
   const instrumentCache = new Map<string, { instrument: Instrument; expiresAt: number }>();
+  const instrumentInFlight = new Map<string, Promise<Instrument>>();
   const positionCache = new Map<string, { position: LegPositionDetail | null; dualSide: boolean; expiresAt: number }>();
   const varFundingCache = new Map<string, { funding: LegFundingDetail; expiresAt: number }>();
+  const varFundingInFlight = new Map<string, Promise<LegFundingDetail | null>>();
   let varStatsCache: { listings: Map<string, VarStatsListing>; quotes: Map<string, VarListingQuotes>; fetchedAt: number; expiresAt: number } | null = null;
+  let varStatsInFlight: Promise<void> | null = null;
 
   function pruneTimedCache<V extends { expiresAt: number }>(cache: Map<string, V>, nowMs: number, maxEntries = 256): void {
     if (cache.size <= maxEntries) return;
@@ -512,6 +518,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
   }
 
   async function getInstrumentCached(venue: Venue, symbol: string, signal: AbortSignal, warnings?: string[]): Promise<Instrument | null> {
+    if (signal.aborted) return null;
     const key = `${venue}:${symbol}`;
     const time = now();
     const hit = instrumentCache.get(key);
@@ -519,10 +526,19 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const connector = connectorMap.get(venue);
     if (!connector) return null;
     if (venue === 'variational' && connector.available?.() === false) return null;
+    let flight = instrumentInFlight.get(key);
+    if (!flight) {
+      const own = anySignal([], timeoutMs);
+      flight = connector.instrument(symbol, { signal: own })
+        .then(inst => {
+          instrumentCache.set(key, { instrument: inst, expiresAt: now() + INSTRUMENT_TTL_MS });
+          return inst;
+        })
+        .finally(() => { instrumentInFlight.delete(key); });
+      instrumentInFlight.set(key, flight);
+    }
     try {
-      const inst = await connector.instrument(symbol, { signal: anySignal([signal], timeoutMs) });
-      instrumentCache.set(key, { instrument: inst, expiresAt: now() + INSTRUMENT_TTL_MS });
-      return inst;
+      return await raceAbort(flight, signal);
     } catch (error) {
       if (warnings && !signal.aborted) {
         warnings.push(`${VENUE_NAMES[venue]} 合约核验未通过：${describe(error)}`);
@@ -652,32 +668,40 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const time = now();
     const hit = bybitInfoCache.get(symbol);
     if (hit && time < hit.expiresAt) return hit;
+    let flight = bybitInfoInFlight.get(symbol);
+    if (!flight) {
+      const own = anySignal([], timeoutMs);
+      flight = (async () => {
+        const raw = await publicJson(`https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=${encodeURIComponent(symbol)}`, own, 512 * 1024);
+        const root = record(raw, 'Bybit 合约信息');
+        if (root.retCode !== 0) throw new ShapeError('retCode 非 0');
+        const result = record(root.result, 'Bybit result');
+        const rows = list(result.list, 'Bybit list', 10);
+        const row = rows.map(item => record(item, 'Bybit row')).find(item => item.symbol === symbol);
+        if (!row) throw new ShapeError('缺失合约');
+        const mins = finiteNumber(row.fundingInterval);
+        const fundingIntervalHours = mins !== null && mins > 0 && mins <= 1440 ? Math.round((mins / 60) * 1000) / 1000 : null;
+        const lot = row.lotSizeFilter && typeof row.lotSizeFilter === 'object' ? row.lotSizeFilter as Record<string, unknown> : null;
+        const pf = row.priceFilter && typeof row.priceFilter === 'object' ? row.priceFilter as Record<string, unknown> : null;
+        const entry = {
+          fundingIntervalHours,
+          spec: {
+            settleAsset: 'USDT' as const,
+            contractSize: '1',
+            quantityStep: typeof lot?.qtyStep === 'string' ? lot.qtyStep : null,
+            minQuantity: typeof lot?.minOrderQty === 'string' ? lot.minOrderQty : null,
+            maxQuantity: typeof lot?.maxOrderQty === 'string' ? lot.maxOrderQty : null,
+            tickSize: typeof pf?.tickSize === 'string' ? pf.tickSize : null,
+          },
+          expiresAt: now() + BYBIT_INFO_TTL_MS,
+        };
+        bybitInfoCache.set(symbol, entry);
+        return entry;
+      })().finally(() => { bybitInfoInFlight.delete(symbol); });
+      bybitInfoInFlight.set(symbol, flight);
+    }
     try {
-      const raw = await publicJson(`https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=${encodeURIComponent(symbol)}`, signal, 512 * 1024);
-      const root = record(raw, 'Bybit 合约信息');
-      if (root.retCode !== 0) throw new ShapeError('retCode 非 0');
-      const result = record(root.result, 'Bybit result');
-      const rows = list(result.list, 'Bybit list', 10);
-      const row = rows.map(item => record(item, 'Bybit row')).find(item => item.symbol === symbol);
-      if (!row) throw new ShapeError('缺失合约');
-      const mins = finiteNumber(row.fundingInterval);
-      const fundingIntervalHours = mins !== null && mins > 0 && mins <= 1440 ? Math.round((mins / 60) * 1000) / 1000 : null;
-      const lot = row.lotSizeFilter && typeof row.lotSizeFilter === 'object' ? row.lotSizeFilter as Record<string, unknown> : null;
-      const pf = row.priceFilter && typeof row.priceFilter === 'object' ? row.priceFilter as Record<string, unknown> : null;
-      const entry = {
-        fundingIntervalHours,
-        spec: {
-          settleAsset: 'USDT' as const,
-          contractSize: '1',
-          quantityStep: typeof lot?.qtyStep === 'string' ? lot.qtyStep : null,
-          minQuantity: typeof lot?.minOrderQty === 'string' ? lot.minOrderQty : null,
-          maxQuantity: typeof lot?.maxOrderQty === 'string' ? lot.maxOrderQty : null,
-          tickSize: typeof pf?.tickSize === 'string' ? pf.tickSize : null,
-        },
-        expiresAt: now() + BYBIT_INFO_TTL_MS,
-      };
-      bybitInfoCache.set(symbol, entry);
-      return entry;
+      return await raceAbort(flight, signal);
     } catch {
       return { fundingIntervalHours: null, spec: {}, expiresAt: 0 };
     }
@@ -687,31 +711,159 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const time = now();
     const hit = okxInfoCache.get(instId);
     if (hit && time < hit.expiresAt) return hit;
-    const raw = await publicJson(`https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(instId)}`, signal, 512 * 1024);
-    const root = record(raw, 'OKX 合约信息');
-    if (root.code !== '0') throw new ShapeError(`code ${String(root.code)}`);
-    const rows = list(root.data, 'OKX data', 10);
-    const row = rows.map(item => record(item, 'OKX row')).find(item => item.instId === instId);
-    if (!row || row.ctType !== 'linear' || row.settleCcy !== 'USDT' || row.ctValCcy !== base || row.state !== 'live'
-      || (row.expTime !== undefined && row.expTime !== '' && row.expTime !== '0' && row.expTime !== 0)) {
-      throw new ShapeError('非可交易的 1:1 USDT 线性永续');
+    let flight = okxInfoInFlight.get(instId);
+    if (!flight) {
+      const own = anySignal([], timeoutMs);
+      flight = (async () => {
+        const raw = await publicJson(`https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(instId)}`, own, 512 * 1024);
+        const root = record(raw, 'OKX 合约信息');
+        if (root.code !== '0') throw new ShapeError(`code ${String(root.code)}`);
+        const rows = list(root.data, 'OKX data', 10);
+        const row = rows.map(item => record(item, 'OKX row')).find(item => item.instId === instId);
+        if (!row || row.ctType !== 'linear' || row.settleCcy !== 'USDT' || row.ctValCcy !== base || row.state !== 'live'
+          || (row.expTime !== undefined && row.expTime !== '' && row.expTime !== '0' && row.expTime !== 0)) {
+          throw new ShapeError('非可交易的 1:1 USDT 线性永续');
+        }
+        if (row.ctMult && Number(row.ctMult) !== 1) throw new ShapeError('非标准 ctMult');
+        const ctVal = amount(row.ctVal, 'OKX 面值', 'positive');
+        const entry = {
+          contractSize: ctVal,
+          spec: {
+            settleAsset: 'USDT' as const,
+            contractSize: ctVal,
+            quantityStep: typeof row.lotSz === 'string' ? row.lotSz : null,
+            minQuantity: typeof row.minSz === 'string' ? row.minSz : null,
+            maxQuantity: typeof row.maxMktSz === 'string' ? row.maxMktSz : typeof row.maxLmtSz === 'string' ? row.maxLmtSz : null,
+            tickSize: typeof row.tickSz === 'string' ? row.tickSz : null,
+          },
+          expiresAt: now() + OKX_INFO_TTL_MS,
+        };
+        okxInfoCache.set(instId, entry);
+        return entry;
+      })().finally(() => { okxInfoInFlight.delete(instId); });
+      okxInfoInFlight.set(instId, flight);
     }
-    if (row.ctMult && Number(row.ctMult) !== 1) throw new ShapeError('非标准 ctMult');
-    const ctVal = amount(row.ctVal, 'OKX 面值', 'positive');
-    const entry = {
-      contractSize: ctVal,
-      spec: {
-        settleAsset: 'USDT' as const,
-        contractSize: ctVal,
-        quantityStep: typeof row.lotSz === 'string' ? row.lotSz : null,
-        minQuantity: typeof row.minSz === 'string' ? row.minSz : null,
-        maxQuantity: typeof row.maxMktSz === 'string' ? row.maxMktSz : typeof row.maxLmtSz === 'string' ? row.maxLmtSz : null,
-        tickSize: typeof row.tickSz === 'string' ? row.tickSz : null,
-      },
-      expiresAt: now() + OKX_INFO_TTL_MS,
-    };
-    okxInfoCache.set(instId, entry);
-    return entry;
+    return raceAbort(flight, signal);
+  }
+
+  // Public-only L2 orderbook + public funding/mark read (zero private account/cookie data):
+  // coalesced singleflight + 300ms micro-cache keyed by (venue, venueSymbol); per-request VWAP is computed locally.
+  async function loadPublicCexBookAndFund(
+    venue: Exclude<Venue, 'variational'>,
+    symbol: string,
+    venueSymbol: string,
+    base: string,
+    monitor: PerpetualQuoteSnapshot | null,
+    own: AbortSignal,
+  ) {
+    if (venue === 'hyperliquid') {
+      const coin = hyperliquidCoinOf(symbol)?.coin, market = deps.hyperliquidMarket;
+      const unavailable = (): Promise<never> => Promise.reject(new Error(market ? '没有已核对的 1:1 永续合约' : '行情读取未启用'));
+      const [bookRes, contractRes] = await Promise.allSettled([
+        market && coin ? market.book(coin, anySignal([own], timeoutMs)) : unavailable(),
+        market && coin ? market.contract(symbol, anySignal([own], timeoutMs), 5_000) : unavailable(),
+      ]);
+      return { kind: 'hyperliquid' as const, bookRes, contractRes };
+    }
+    if (isExternalMarketVenue(venue)) {
+      const market = deps.venueMarkets?.[venue];
+      const unavailable = (): Promise<never> => Promise.reject(new Error('行情读取未启用'));
+      const [bookRes, contractRes] = await Promise.allSettled([
+        market ? market.book(symbol, anySignal([own], timeoutMs)) : unavailable(),
+        market ? market.contract(symbol, anySignal([own], timeoutMs), 5_000) : unavailable(),
+      ]);
+      return { kind: 'market' as const, name: VENUE_NAMES[venue], bookRes, contractRes };
+    }
+    if (venue === 'binance') {
+      const monitorHasFunding = isFreshMonitorFunding(monitor, now())
+        && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null;
+      const [depthRes, premRes, intervalRes] = await Promise.allSettled([
+        publicJson(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(venueSymbol)}&limit=20`, own, 1024 * 1024),
+        publicJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(venueSymbol)}`, own, 256 * 1024),
+        monitorHasFunding ? Promise.resolve(monitor!.fundingIntervalHours!) : binanceFundingInterval(venueSymbol, own),
+      ]);
+      return { kind: 'binance' as const, depthRes, premRes, intervalRes, intervalFromMonitor: monitorHasFunding };
+    }
+    if (venue === 'bybit') {
+      const [depthRes, tickerRes, infoRes] = await Promise.allSettled([
+        publicJson(`https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${encodeURIComponent(venueSymbol)}&limit=25`, own, 1024 * 1024),
+        publicJson(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(venueSymbol)}`, own, 256 * 1024),
+        bybitInstrumentMeta(venueSymbol, own),
+      ]);
+      return { kind: 'bybit' as const, depthRes, tickerRes, infoRes };
+    }
+    // OKX
+    const [metaRes, depthRes, fundingRes, markRes] = await Promise.allSettled([
+      okxInstrumentMeta(venueSymbol, base, own),
+      publicJson(`https://www.okx.com/api/v5/market/books?instId=${encodeURIComponent(venueSymbol)}&sz=20`, own, 1024 * 1024),
+      publicJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(venueSymbol)}`, own, 256 * 1024),
+      publicJson(`https://www.okx.com/api/v5/public/mark-price?instType=SWAP&instId=${encodeURIComponent(venueSymbol)}`, own, 256 * 1024),
+    ]);
+    return { kind: 'okx' as const, metaRes, depthRes, fundingRes, markRes };
+  }
+
+  type PublicCexBookAndFund = Awaited<ReturnType<typeof loadPublicCexBookAndFund>>;
+  const hasCustomClock = deps.now !== undefined;
+  const cexPublicCache = new Map<string, { value: PublicCexBookAndFund; cachedAt: number; expiresAt: number }>();
+  const cexPublicInFlight = new Map<string, Promise<PublicCexBookAndFund>>();
+
+  function canCachePublicCexBook(res: PublicCexBookAndFund): boolean {
+    if (res.kind === 'hyperliquid' || res.kind === 'market') {
+      return res.bookRes.status === 'fulfilled' && res.contractRes.status === 'fulfilled';
+    }
+    if (res.kind === 'binance') {
+      return res.depthRes.status === 'fulfilled'
+        && res.premRes.status === 'fulfilled'
+        && !res.intervalFromMonitor
+        && res.intervalRes.status === 'fulfilled'
+        && res.intervalRes.value !== null;
+    }
+    if (res.kind === 'bybit') {
+      return res.depthRes.status === 'fulfilled'
+        && res.tickerRes.status === 'fulfilled'
+        && res.infoRes.status === 'fulfilled'
+        && res.infoRes.value.expiresAt > 0;
+    }
+    return res.metaRes.status === 'fulfilled'
+      && res.depthRes.status === 'fulfilled'
+      && res.fundingRes.status === 'fulfilled'
+      && res.markRes.status === 'fulfilled';
+  }
+
+  async function getPublicCexBookAndFund(
+    venue: Exclude<Venue, 'variational'>,
+    symbol: string,
+    venueSymbol: string,
+    base: string,
+    monitor: PerpetualQuoteSnapshot | null,
+    signal: AbortSignal,
+  ): Promise<PublicCexBookAndFund> {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const key = `${venue}:${venueSymbol}`;
+    const time = now();
+    const hit = cexPublicCache.get(key);
+    if (hit && time < hit.expiresAt && (hasCustomClock ? time > hit.cachedAt : time >= hit.cachedAt)) {
+      return hit.value;
+    }
+    let flight = cexPublicInFlight.get(key);
+    if (!flight) {
+      const own = anySignal([], timeoutMs);
+      flight = loadPublicCexBookAndFund(venue, symbol, venueSymbol, base, monitor, own)
+        .then(res => {
+          if (!own.aborted && canCachePublicCexBook(res)) {
+            const settledAt = now();
+            cexPublicCache.set(key, {
+              value: res,
+              cachedAt: settledAt,
+              expiresAt: settledAt + PUBLIC_BOOK_CACHE_TTL_MS,
+            });
+          }
+          return res;
+        })
+        .finally(() => { cexPublicInFlight.delete(key); });
+      cexPublicInFlight.set(key, flight);
+    }
+    return raceAbort(flight, signal);
   }
 
   async function readCexLeg(
@@ -730,52 +882,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const [instrument, posResult, bookAndFund] = await Promise.all([
       getInstrumentCached(venue, symbol, signal, warnings),
       getPositionCached(venue, binding, symbol, signal, warnings),
-      (async () => {
-        if (venue === 'hyperliquid') {
-          const coin = hyperliquidCoinOf(symbol)?.coin, market = deps.hyperliquidMarket;
-          const unavailable = (): Promise<never> => Promise.reject(new Error(market ? '没有已核对的 1:1 永续合约' : '行情读取未启用'));
-          const [bookRes, contractRes] = await Promise.allSettled([
-            market && coin ? market.book(coin, anySignal([signal], timeoutMs)) : unavailable(),
-            market && coin ? market.contract(symbol, anySignal([signal], timeoutMs), 5_000) : unavailable(),
-          ]);
-          return { kind: 'hyperliquid' as const, bookRes, contractRes };
-        }
-        if (isExternalMarketVenue(venue)) {
-          const market = deps.venueMarkets?.[venue];
-          const unavailable = (): Promise<never> => Promise.reject(new Error('行情读取未启用'));
-          const [bookRes, contractRes] = await Promise.allSettled([
-            market ? market.book(symbol, anySignal([signal], timeoutMs)) : unavailable(),
-            market ? market.contract(symbol, anySignal([signal], timeoutMs), 5_000) : unavailable(),
-          ]);
-          return { kind: 'market' as const, name: VENUE_NAMES[venue], bookRes, contractRes };
-        }
-        if (venue === 'binance') {
-          const monitorHasFunding = isFreshMonitorFunding(monitor, now())
-            && monitor.fundingRate !== null && monitor.fundingIntervalHours !== null;
-          const [depthRes, premRes, intervalRes] = await Promise.allSettled([
-            publicJson(`https://fapi.binance.com/fapi/v1/depth?symbol=${encodeURIComponent(venueSymbol)}&limit=20`, signal, 1024 * 1024),
-            publicJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(venueSymbol)}`, signal, 256 * 1024),
-            monitorHasFunding ? Promise.resolve(monitor!.fundingIntervalHours!) : binanceFundingInterval(venueSymbol, signal),
-          ]);
-          return { kind: 'binance' as const, depthRes, premRes, intervalRes };
-        }
-        if (venue === 'bybit') {
-          const [depthRes, tickerRes, infoRes] = await Promise.allSettled([
-            publicJson(`https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${encodeURIComponent(venueSymbol)}&limit=25`, signal, 1024 * 1024),
-            publicJson(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(venueSymbol)}`, signal, 256 * 1024),
-            bybitInstrumentMeta(venueSymbol, signal),
-          ]);
-          return { kind: 'bybit' as const, depthRes, tickerRes, infoRes };
-        }
-        // OKX
-        const [metaRes, depthRes, fundingRes, markRes] = await Promise.allSettled([
-          okxInstrumentMeta(venueSymbol, base, signal),
-          publicJson(`https://www.okx.com/api/v5/market/books?instId=${encodeURIComponent(venueSymbol)}&sz=20`, signal, 1024 * 1024),
-          publicJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(venueSymbol)}`, signal, 256 * 1024),
-          publicJson(`https://www.okx.com/api/v5/public/mark-price?instType=SWAP&instId=${encodeURIComponent(venueSymbol)}`, signal, 256 * 1024),
-        ]);
-        return { kind: 'okx' as const, metaRes, depthRes, fundingRes, markRes };
-      })(),
+      getPublicCexBookAndFund(venue, symbol, venueSymbol, base, monitor, signal),
     ]);
 
     let rawBids: unknown = null;
@@ -1138,6 +1245,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     pruneTimedCache(instrumentCache, currentNow);
     pruneTimedCache(positionCache, currentNow);
     pruneTimedCache(varFundingCache, currentNow);
+    pruneTimedCache(cexPublicCache, currentNow);
     const quoteStale = quoteTime === null || !Number.isFinite(quoteTime)
       ? true
       : (quoteTime > currentNow + 5_000 || currentNow - quoteTime > CEX_STALE_MS);
@@ -1182,16 +1290,21 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     if (screenerHit && now() - screenerHit.fetchedAt <= VAR_STALE_MS) return screenerHit;
     const time = now();
     if (!varStatsCache || time >= varStatsCache.expiresAt) {
-      const raw = await publicJson(VAR_STATS_V2_URL, signal, 4 * 1024 * 1024);
-      const { snapshot, quotesBySymbol } = parseVarStatsWithQuotes(raw, now());
-      const listings = new Map<string, VarStatsListing>();
-      for (const item of snapshot.listings) {
-        const prev = listings.get(item.symbol);
-        if (prev && prev.contractType === 'perpetual' && item.contractType !== 'perpetual') continue;
-        listings.set(item.symbol, item);
-      }
-      varStatsCache = { listings, quotes: quotesBySymbol, fetchedAt: snapshot.fetchedAt, expiresAt: now() + VAR_STATS_TTL_MS };
+      varStatsInFlight ??= (async () => {
+        const own = anySignal([], timeoutMs);
+        const raw = await publicJson(VAR_STATS_V2_URL, own, 4 * 1024 * 1024);
+        const { snapshot, quotesBySymbol } = parseVarStatsWithQuotes(raw, now());
+        const listings = new Map<string, VarStatsListing>();
+        for (const item of snapshot.listings) {
+          const prev = listings.get(item.symbol);
+          if (prev && prev.contractType === 'perpetual' && item.contractType !== 'perpetual') continue;
+          listings.set(item.symbol, item);
+        }
+        varStatsCache = { listings, quotes: quotesBySymbol, fetchedAt: snapshot.fetchedAt, expiresAt: now() + VAR_STATS_TTL_MS };
+      })().finally(() => { varStatsInFlight = null; });
+      await raceAbort(varStatsInFlight, signal);
     }
+    if (!varStatsCache) return screenerHit;
     const listing = varStatsCache.listings.get(base);
     if (!listing) return screenerHit;
     return {
@@ -1221,33 +1334,42 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const hit = varFundingCache.get(cacheKey);
     if (hit && time < hit.expiresAt) return hit.funding;
     try {
-      // L207: public /funding/v2 must strictly never attach cookie (token = null).
-      const raw = await requestVariational(`/funding/v2?underlying=${encodeURIComponent(base)}&instrument_type=${instType}`, null, {
-        fetcher: deps.variationalFetch,
-        signal: anySignal([signal], timeoutMs),
-      });
-      const root = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
-      const body = (root?.result && typeof root.result === 'object' ? root.result
-        : root?.funding && typeof root.funding === 'object' ? root.funding
-        : root) as Record<string, unknown> | null;
-      const intervalS = finiteNumber(body?.funding_interval_s ?? body?.interval_seconds ?? root?.funding_interval_s) ?? fallbackListing?.fundingIntervalS ?? 3600;
-      const intervalHours = intervalSecondsToHours(intervalS);
-      const directRate = finiteNumber(body?.funding_rate ?? body?.rate ?? root?.funding_rate);
-      const annualizedRaw = finiteNumber(body?.predicted_funding_rate ?? body?.annualized_rate ?? body?.funding_annualized ?? root?.predicted_funding_rate ?? root?.annualized_rate);
-      const rate = directRate !== null
-        ? directRate
-        : annualizedRaw !== null
-          ? annualizedRaw * (intervalHours / 8760)
-          : fallbackListing?.fundingAnnualized !== null && fallbackListing?.fundingAnnualized !== undefined
-            ? fallbackListing.fundingAnnualized * (intervalHours / 8760)
-            : null;
-      const nextAt = normalizeTimestampMs(body?.next_funding_time ?? body?.next_funding_at ?? body?.next_settlement_time ?? root?.next_funding_time);
-      const nums = fundingNumbers(rate, intervalHours);
-      if (nums.rate !== null) {
-        const result: LegFundingDetail = { ...nums, nextAt, source: 'rest' };
-        varFundingCache.set(cacheKey, { funding: result, expiresAt: now() + VAR_FUNDING_TTL_MS });
-        return result;
+      let flight = varFundingInFlight.get(cacheKey);
+      if (!flight) {
+        const own = anySignal([], timeoutMs);
+        // L207: public /funding/v2 must strictly never attach cookie (token = null).
+        flight = requestVariational(`/funding/v2?underlying=${encodeURIComponent(base)}&instrument_type=${instType}`, null, {
+          fetcher: deps.variationalFetch,
+          signal: own,
+        }).then(raw => {
+          const root = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
+          const body = (root?.result && typeof root.result === 'object' ? root.result
+            : root?.funding && typeof root.funding === 'object' ? root.funding
+            : root) as Record<string, unknown> | null;
+          const intervalS = finiteNumber(body?.funding_interval_s ?? body?.interval_seconds ?? root?.funding_interval_s) ?? fallbackListing?.fundingIntervalS ?? 3600;
+          const intervalHours = intervalSecondsToHours(intervalS);
+          const directRate = finiteNumber(body?.funding_rate ?? body?.rate ?? root?.funding_rate);
+          const annualizedRaw = finiteNumber(body?.predicted_funding_rate ?? body?.annualized_rate ?? body?.funding_annualized ?? root?.predicted_funding_rate ?? root?.annualized_rate);
+          const rate = directRate !== null
+            ? directRate
+            : annualizedRaw !== null
+              ? annualizedRaw * (intervalHours / 8760)
+              : fallbackListing?.fundingAnnualized !== null && fallbackListing?.fundingAnnualized !== undefined
+                ? fallbackListing.fundingAnnualized * (intervalHours / 8760)
+                : null;
+          const nextAt = normalizeTimestampMs(body?.next_funding_time ?? body?.next_funding_at ?? body?.next_settlement_time ?? root?.next_funding_time);
+          const nums = fundingNumbers(rate, intervalHours);
+          if (nums.rate !== null) {
+            const result: LegFundingDetail = { ...nums, nextAt, source: 'rest' };
+            varFundingCache.set(cacheKey, { funding: result, expiresAt: now() + VAR_FUNDING_TTL_MS });
+            return result;
+          }
+          return null;
+        }).finally(() => { varFundingInFlight.delete(cacheKey); });
+        varFundingInFlight.set(cacheKey, flight);
       }
+      const fetched = await raceAbort(flight, signal);
+      if (fetched) return fetched;
     } catch (error) {
       warnings.push(`Variational 实时资金费读取失败，回退统计快照：${describe(error)}`);
     }

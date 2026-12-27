@@ -287,20 +287,20 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
     catch (err) { handleLoss(handle, `发送订阅指令失败：${sanitizeEthError(err)}`); return false; }
   }
 
-  function sendLogSubscribe(handle: TransportHandle): void {
-    if (!options.onLog || !currentFilter) return;
+  function sendLogSubscribe(handle: TransportHandle): boolean {
+    if (!options.onLog || !currentFilter) return true;
     const filterObj: Record<string, unknown> = {};
     if (currentFilter.address?.length) filterObj.address = currentFilter.address.map(lower);
     if (currentFilter.topics?.length) filterObj.topics = currentFilter.topics;
-    if (!Object.keys(filterObj).length) return;
+    if (!Object.keys(filterObj).length) return true;
     logsSubReqId = nextRpcId++;
-    sendJson(handle, { jsonrpc: '2.0', id: logsSubReqId, method: 'eth_subscribe', params: ['logs', filterObj] });
+    return sendJson(handle, { jsonrpc: '2.0', id: logsSubReqId, method: 'eth_subscribe', params: ['logs', filterObj] });
   }
 
-  function sendPendingSubscribe(handle: TransportHandle): void {
-    if (!wantPendingTx || !options.onPendingTx) return;
+  function sendPendingSubscribe(handle: TransportHandle): boolean {
+    if (!wantPendingTx || !options.onPendingTx) return true;
     pendingSubReqId = nextRpcId++;
-    sendJson(handle, { jsonrpc: '2.0', id: pendingSubReqId, method: 'eth_subscribe', params: ['newPendingTransactions', true] });
+    return sendJson(handle, { jsonrpc: '2.0', id: pendingSubReqId, method: 'eth_subscribe', params: ['newPendingTransactions', true] });
   }
 
   function armWatchdogs(handle: TransportHandle): void {
@@ -480,9 +480,21 @@ export function createEthNodeStream(options: EthNodeStreamOptions): EthNodeStrea
     lastActivityAt = at;
     lastHeadAt = at;
     headsSubReqId = nextRpcId++;
-    sendJson(handle, { jsonrpc: '2.0', id: headsSubReqId, method: 'eth_subscribe', params: ['newHeads'] });
-    sendLogSubscribe(handle);
-    sendPendingSubscribe(handle);
+    let ok = sendJson(handle, { jsonrpc: '2.0', id: headsSubReqId, method: 'eth_subscribe', params: ['newHeads'] });
+    if (!ok || activeHandle !== handle) {
+      if (activeHandle === handle) handleLoss(handle, '发送订阅指令失败：连接未就绪或已关闭');
+      return;
+    }
+    ok = sendLogSubscribe(handle);
+    if (!ok || activeHandle !== handle) {
+      if (activeHandle === handle) handleLoss(handle, '发送订阅指令失败：连接未就绪或已关闭');
+      return;
+    }
+    ok = sendPendingSubscribe(handle);
+    if (!ok || activeHandle !== handle) {
+      if (activeHandle === handle) handleLoss(handle, '发送订阅指令失败：连接未就绪或已关闭');
+      return;
+    }
     setState('connected', null);
     armWatchdogs(handle);
   }

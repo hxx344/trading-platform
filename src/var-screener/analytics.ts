@@ -553,7 +553,6 @@ export function filterAndRankVarScreener(
     }
   }
 
-  // 若存在关闭态标的与开放态同 ticker（极端合成用例），回退按 ticker 同步百分位以严格保持 buildLowPercentiles 语义。
   let stabilityIndex: Map<string, Map<string, PairFundingStability>> | null = null;
   if (fundingStats && fundingStats.pairs.length > 0) {
     stabilityIndex = new Map();
@@ -585,6 +584,7 @@ export function filterAndRankVarScreener(
   };
   const matchesPayback = (pb: PairPayback | null): boolean => {
     if (filters.maxPaybackDays === null) return true;
+    if (filters.extExecMode === 'taker' && (!pb || pb.complete !== true)) return false;
     return pb !== null && pb.days !== null && Number.isFinite(pb.days) && pb.days <= filters.maxPaybackDays;
   };
 

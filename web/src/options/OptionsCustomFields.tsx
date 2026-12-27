@@ -69,7 +69,7 @@ export function CustomStrategyFields({
     <div className="field custom-legs-editor">
       <div className="custom-legs-head">
         <label>自定义合约腿 <span>{customLegs.length}/4 腿{plannedCustomTotal ? ` · 合计 ${plannedCustomTotal} BTC` : ''}</span></label>
-        <button type="button" id="customAddLegBtn" className="link-button" disabled={customLegs.length >= 4 || !knownExpiries.length} onClick={onAddCustomLeg}>+ 添加腿</button>
+        <button type="button" id="customAddLegBtn" className="link-button" disabled={customLegs.length >= 4 || !knownExpiries.length} title={customLegs.length >= 4 ? '自定义组合最多添加 4 条合约腿' : !knownExpiries.length ? '等待期权链到期日列表同步' : undefined} onClick={onAddCustomLeg}>+ 添加腿</button>
       </div>
       {customLegs.length ? <div className="custom-legs-list">
         {customLegs.map((leg, idx) => {

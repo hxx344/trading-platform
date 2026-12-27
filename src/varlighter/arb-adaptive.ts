@@ -60,6 +60,7 @@ export const ARB_POST_SETTLEMENT_FREEZE_SEC = 240;
 const ARB_L084_EXEMPT_CLOSE_REASONS = new Set([
   'stop',
   'stop_loss',
+  'timeout',
   'margin_guardian',
   'adl',
   'adl_sync',

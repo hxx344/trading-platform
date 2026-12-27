@@ -53,9 +53,11 @@ test('OI 详情只把活动小时当现值，过期桶不续期，1h 变化不�
   assert.equal(old.available, false);
   assert.equal(old.lastBarAt, bucket - 25 * hour);
   assert.deepEqual([old.oiCoin, old.oiChange1hPct, old.oiChange4hPct, old.oiChange24hPct], [null, null, null, null]);
+  assert.equal(detail.perpVenueCoverage.find(v => v.exchange === 'okx')!.oiCoin, 10);
   assert.equal(detail.perpVenueCoverage.find(v => v.exchange === 'okx')!.oiChange1hPct, null);
   assert.equal(detail.perpVenueCoverage.find(v => v.exchange === 'binance')!.oiChange1hPct, -20);
-  assert.equal(detail.token.oiCoinTotal, 90);
+  assert.deepEqual(detail.token.oiSharedVenues, ['binance']);
+  assert.equal(detail.token.oiCoinTotal, 80);
 });
 
 function fixture() {
@@ -827,7 +829,7 @@ for (const [venue, period, restart, rollover, limited] of [
           return;
         }
         assert.equal(read()[0]!.oiCoin, null);
-        assert.match(firstPoll.sources.find(s => s.key === 'history_oi')!.error!, new RegExp(`${venue} ${period} 缺 100 桶`));
+        assert.match(firstPoll.sources.find(s => s.key === 'history_oi')!.error!, new RegExp(`${venue} ${period} 缺 99 桶`));
         const coverage = stack.feed.detailView('bn', '30d', period).perpVenueCoverage.find(v => v.exchange === venue)!;
         assert.match(coverage.error!, /历史 OI 覆盖不足/);
         stack.store.upsertPerpBars([{ ...read()[1]!, oiCoin: 77, oiUsd: 385 }]);
@@ -839,7 +841,7 @@ for (const [venue, period, restart, rollover, limited] of [
           stack.feed.close();
           stack = open();
           const gap = stack.store.perpOiGaps('bn', clock).find(g => g.exchange === venue && g.interval === period);
-          assert.deepEqual([gap?.missing, gap?.retryAt], [99, start + 120_000]);
+          assert.deepEqual([gap?.missing, gap?.retryAt], [98, start + 120_000]);
           await stack.feed.pollOnce(undefined, { forceSlow: true });
           assert.equal(calls.filter(c => c.venue === venue).length, 0, '重启后仍遵守 429 冷却');
         }
@@ -972,7 +974,7 @@ async function checkLongerRetryAfter(period: '1h' | '4h') {
       await stack.feed.pollOnce();
       assert.ok(calls.includes(`oi:${period}:100`));
       const gaps = stack.store.perpOiGaps('bn', now);
-      assert.deepEqual(gaps.map(g => [g.interval, g.missing, g.attempts, g.retryAt]), [[period, 100, 1, start + 60_000]]);
+      assert.deepEqual(gaps.map(g => [g.interval, g.missing, g.attempts, g.retryAt]), [[period, 99, 1, start + 60_000]]);
       const first = gaps[0]!;
       calls.length = 0;
       now += 20_000;

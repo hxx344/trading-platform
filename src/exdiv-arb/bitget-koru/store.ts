@@ -1,7 +1,8 @@
 // Bitget 50× 跨所四腿 + 海力士护盾 独立 SQLite 状态库（<dataDir>/exdiv-bitget-koru.sqlite）。
 // WAL + synchronous=FULL + busy_timeout=2000 + foreign_keys=ON + BEGIN IMMEDIATE + assertWriter + user_version=1 fail-closed。
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openManagedSqlite } from '../../core/sqlite-base.ts';
 import { isZero } from '../../decimal.ts';
 import type { TradeRequestRejectionCode } from '../../trade-request.ts';
 import {
@@ -215,6 +216,8 @@ const SCHEMA_DDL = `
     updated_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_bk_jobs_status ON jobs(status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_bk_jobs_created ON jobs(created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_bk_jobs_active ON jobs(created_at DESC) WHERE status IN ('running', 'attention');
   CREATE TABLE IF NOT EXISTS orders (
     cl_ord_id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -231,6 +234,7 @@ const SCHEMA_DDL = `
   );
   CREATE INDEX IF NOT EXISTS idx_bk_orders_job ON orders(job_id);
   CREATE INDEX IF NOT EXISTS idx_bk_orders_venue_uid ON orders(venue, uid, status);
+  CREATE INDEX IF NOT EXISTS idx_bk_orders_active ON orders(created_at ASC) WHERE status IN ('intent','working','partially_filled','uncertain');
   CREATE TABLE IF NOT EXISTS trade_requests (
     request_id TEXT PRIMARY KEY,
     operation TEXT NOT NULL,
@@ -276,7 +280,7 @@ const SCHEMA_DDL = `
   );
 `;
 
-const UNRESOLVED_STATUSES = ['intent', 'working', 'partially_filled', 'uncertain'] as const;
+const UNRESOLVED_WHERE_SQL = "status IN ('intent','working','partially_filled','uncertain')";
 
 export function openBitgetKoruStore(
   dataDir: string,
@@ -284,14 +288,16 @@ export function openBitgetKoruStore(
   assertWriter?: () => void,
 ): BitgetKoruStore {
   const file = join(dataDir, BITGET_KORU_DB_FILE);
-  const db = new DatabaseSync(file);
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 5_000,
+    synchronous: 'FULL',
+    journalSizeLimitBytes: 67_108_864,
+    foreignKeys: true,
+    tempStore: 'FILE',
+  });
+  const { db } = managed;
 
   try {
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = FULL;');
-    db.exec('PRAGMA busy_timeout = 2000;');
-    db.exec('PRAGMA foreign_keys = ON;');
-
     const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
     const version = Number(versionRow?.user_version ?? 0);
     if (!Number.isInteger(version) || version < 0 || version > BITGET_KORU_SCHEMA_VERSION) {
@@ -338,6 +344,11 @@ export function openBitgetKoruStore(
       if (!ledgerRow) {
         throw new Error('exdiv-bitget-koru.sqlite 缺少 ledger_state(id=1) 记录，已 fail-closed 拒载');
       }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bk_jobs_created ON jobs(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bk_jobs_active ON jobs(created_at DESC) WHERE status IN ('running', 'attention');
+        CREATE INDEX IF NOT EXISTS idx_bk_orders_active ON orders(created_at ASC) WHERE status IN ('intent','working','partially_filled','uncertain');
+      `);
     }
 
     const saveJobRow = (job: BitgetKoruJob): void => {
@@ -613,14 +624,13 @@ export function openBitgetKoruStore(
       return row ? parseOrderRow(row) : null;
     };
 
-    const placeholders = UNRESOLVED_STATUSES.map(() => '?').join(',');
     const listUnresolvedOrders = (): BitgetKoruOrderRecord[] => {
-      const rows = db.prepare(`SELECT json FROM orders WHERE status IN (${placeholders}) ORDER BY created_at ASC`).all(...UNRESOLVED_STATUSES) as { json: string }[];
+      const rows = db.prepare(`SELECT json FROM orders WHERE ${UNRESOLVED_WHERE_SQL} ORDER BY created_at ASC`).all() as { json: string }[];
       return rows.map(parseOrderRow);
     };
 
     const listUnresolvedOrdersByVenueUid = (venue: BitgetKoruVenue, uid: string): BitgetKoruOrderRecord[] => {
-      const rows = db.prepare(`SELECT json FROM orders WHERE venue = ? AND uid = ? AND status IN (${placeholders}) ORDER BY created_at ASC`).all(venue, uid, ...UNRESOLVED_STATUSES) as { json: string }[];
+      const rows = db.prepare(`SELECT json FROM orders WHERE venue = ? AND uid = ? AND ${UNRESOLVED_WHERE_SQL} ORDER BY created_at ASC`).all(venue, uid) as { json: string }[];
       return rows.map(parseOrderRow);
     };
 
@@ -769,10 +779,10 @@ export function openBitgetKoruStore(
       getTradeRequest,
       wasAlertSentRecently,
       markAlertSent,
-      close: () => db.close(),
+      close: () => managed.close(),
     };
   } catch (err) {
-    try { db.close(); } catch { /* ignore close failure */ }
+    managed.close();
     throw err;
   }
 }

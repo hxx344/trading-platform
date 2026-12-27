@@ -16,8 +16,8 @@ import { OverviewChart } from './OverviewChart.tsx';
 import { DexCommandRecovery } from './DexCommandRecovery.tsx';
 import { dexCommand } from './dex-trade-requests.ts';
 import {
-  IDENTITY_LABELS, LIVE_STATE_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, bps, directionShort, directionSides, entryProgress, gateNote, isLegacyUnlinked, isVarPair,
-  matchesQuery, overviewRowMatchesEnabled, pairModeBody, pairModeConfirmOptions, pairStrategyMode, parseState, plain, sampleStale, signal, signedUsd, sortRows, varLighterHref, venueShort,
+  IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_PAGE_SIZE, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, bps, directionShort, directionSides, entryProgress, gateNote, isLegacyUnlinked, isVarPair,
+  matchesQuery, overviewRowMatchesEnabled, paginateOverviewRows, pairModeBody, pairModeConfirmOptions, pairStrategyMode, parseState, plain, sampleStale, signal, signedUsd, sortRows, varLighterHref, venueShort,
   type PairStrategyMode, type SortKey, type VarLighterTab,
 } from './varlighter-form.ts';
 
@@ -130,6 +130,7 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'gap', descending: true });
   const [query, setQuery] = useState('');
   const [onlyEnabled, setOnlyEnabled] = useState(false);
+  const [page, setPage] = useState(1);
   const orphanWrite = useWrite(), enableWrite = useWrite();
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -144,9 +145,14 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
     () => sortRows(view.rows.filter(row => matchesQuery(row, deferred) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime),
     [view.rows, deferred, onlyEnabled, sort.key, sort.descending, signalTime],
   );
+  useEffect(() => { setPage(1); }, [deferred, onlyEnabled]);
+  const paged = useMemo(
+    () => paginateOverviewRows(rows, page, OVERVIEW_PAGE_SIZE, view.trading.pairs),
+    [rows, page, view.trading.pairs],
+  );
   // 保留完整配对键，防止排行刷新时切走用户正在查看的同名配对。
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const selected = rows.find(item => item.key === selectedKey) ?? rows[0];
+  const selected = rows.find(item => item.key === selectedKey) ?? paged.visibleRows[0] ?? rows[0];
   const currentKey = selected?.key;
   useEffect(() => { if (currentKey) setSelectedKey(currentKey); }, [currentKey]);
   const showPair = useCallback((key: string) => {
@@ -218,10 +224,21 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
         <label><input type="checkbox" checked={onlyEnabled} onChange={event => setOnlyEnabled(event.target.checked)} />只看已启用</label>
       </div>
       {enableWrite.message ? <div className="vl-actions vl-pause"><Callout tone={enableWrite.message.tone}>{enableWrite.message.text}</Callout></div> : null}
-      {rows.length ? <div className="vl-table vl-overview"><table>
-        <thead><tr>{header('symbol', '标的', false)}<th>策略</th>{header('mid', '价差')}{header('gap', '距开仓', false)}</tr></thead>
-        <tbody>{rows.map(row => <PairRow key={row.key} row={row} now={view.now} signalTime={signalTime} selected={row.key === currentKey} onSelect={showPair} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />)}</tbody>
-      </table></div> : <TableEmpty>{view.rows.length ? '没有符合筛选的配对' : view.sources.venues.some(item => item.catalog.ok) ? '还没有配对的报价；可在「设置」开启自动配对或添加手动配对' : '正在读取各场所的目录…'}</TableEmpty>}
+      {rows.length ? <>
+        <div className="vl-table vl-overview"><table>
+          <thead><tr>{header('symbol', '标的', false)}<th>策略</th>{header('mid', '价差')}{header('gap', '距开仓', false)}</tr></thead>
+          <tbody>{paged.visibleRows.map(row => <PairRow key={row.key} row={row} now={view.now} signalTime={signalTime} selected={row.key === currentKey} onSelect={showPair} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />)}</tbody>
+        </table></div>
+        {paged.paginated ? <div className="vl-pagination" role="navigation" aria-label="配对列表分页">
+          <span className="muted">
+            第 {paged.page} / {paged.totalPages} 页 · 本页 {paged.visibleRows.length} 对{paged.pinnedCount > 0 ? `（含置顶持仓/告警 ${paged.pinnedCount} 对）` : ''}
+          </span>
+          <div className="vl-actions">
+            <button type="button" className="button secondary" disabled={paged.page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>上一页</button>
+            <button type="button" className="button secondary" disabled={paged.page >= paged.totalPages} onClick={() => setPage(p => Math.min(paged.totalPages, p + 1))}>下一页</button>
+          </div>
+        </div> : null}
+      </> : <TableEmpty>{view.rows.length ? '没有符合筛选的配对' : view.sources.venues.some(item => item.catalog.ok) ? '还没有配对的报价；可在「设置」开启自动配对或添加手动配对' : '正在读取各场所的目录…'}</TableEmpty>}
     </section>
     {selected && <OverviewChart key={`${view.startedAt}:${view.settings.revision}`} row={selected} signalTime={signalTime} onExpired={onExpired} />}
     </div>

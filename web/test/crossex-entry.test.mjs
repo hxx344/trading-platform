@@ -176,13 +176,37 @@ test('按原合约与结算币映射，Bybit USDC、HL 主盘与只读行情分�
   assert.equal(isTradingPair(resolveEntry(legs, live([legs[0], { ...legs[1], tag: '' }]))), true);
   for (const other of [
     leg('kraken', 'PF_XBTUSD', { quoteCurrency: 'USD', settlementCurrency: 'USD', collateralCurrency: 'MULTI' }),
-    leg('aster', 'BTCUSDT'), leg('lighter', 'BTC', { quoteCurrency: 'USDC' }),
+    leg('aster', 'BTCUSDT'),
     leg('deribit', 'BTC_USDC-PERPETUAL', { quoteCurrency: 'USDC' }),
   ]) {
     const result = prepare({ short: other });
     assert.equal(result.marketOnly, true);
     const symbols = entrySymbols(parseRoute(result.href).contracts);
     assert.equal(isTradingPair(resolveEntry(symbols, live(symbols))), false);
+  }
+});
+
+test('Lighter USDC 从价差入口双向选择 Bybit，确认在售合约后默认 Maker 且不携带数量', () => {
+  const meta = { base: 'TRUMP', rawBase: 'TRUMP', quoteCurrency: 'USDC', settlementCurrency: 'USDC' };
+  const lighter = leg('lighter', 'TRUMP', meta);
+  const bybit = leg('bybit', 'TRUMPPERP', meta);
+  for (const reverse of [false, true]) {
+    const input = { base: 'TRUMP', long: reverse ? bybit : lighter, short: reverse ? lighter : bybit };
+    const selection = prepare(input);
+    const symbols = ['LIGHTER_FUTURE_TRUMP_USDC', 'BYBIT_FUTURE_TRUMP_USDC'];
+    if (reverse) symbols.reverse();
+    assert.equal(selection.href, '#/crossex/' + symbols.join('/'));
+    assert.equal(selection.marketOnly, false);
+    const legs = entrySymbols(parseRoute(selection.href).contracts);
+    assert.throws(() => resolveEntry(legs, live([legs[0]])), /在售目录/);
+    const pair = resolveEntry(legs, live([...legs].reverse()));
+    assert.equal(isTradingPair(pair), true);
+    assert.deepEqual([pair.legA.symbol, pair.legA.side, pair.legB.symbol, pair.legB.side],
+      [symbols[0], 'LONG', symbols[1], 'SHORT']);
+    const draft = entryDraft(pair);
+    assert.deepEqual([draft.mode, draft.amount, draft.qty], ['maker', '', '']);
+    const wrong = { ...lighter, settlementCurrency: 'USDT' };
+    assert.equal(prepare({ ...input, ...(reverse ? { short: wrong } : { long: wrong }) }).href, null);
   }
 });
 

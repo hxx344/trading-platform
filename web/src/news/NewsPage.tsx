@@ -1,10 +1,11 @@
 import './news.css';
+import { RefreshCw } from 'lucide-react';
 import { useDeferredValue, useMemo, useState } from 'react';
 import { NewsList } from './NewsList.tsx';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { clock } from '../labels.ts';
 import { NEWS_PATH, NEWS_READ_TIMEOUT_MS, connectionText, matchesQuery, parseFlash, restProblem, type FlashView } from './news.ts';
-import { newsRetention, useLiveResource } from '../use-live-resource.ts';
+import { newsRetention, useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 
 // 快讯页（#/news，docs/news.md）：EQN 主频道快讯。服务端常驻推送连接，页面每 2 秒读一次服务端内存，推送到达后
 // 最迟 2 秒出现在页面上。工作台没有对应页面，按日志页的面板、筛选与提示拼。
@@ -16,7 +17,8 @@ export function NewsPage({ onExpired }: { onExpired: () => void }) {
   const [query, setQuery] = useState('');
   const deferred = useDeferredValue(query);
   const { data, status, error, receivedAt } = live;
-  const now = receivedAt ?? Date.now();
+  const coarseNow = useCoarseNow(10_000, receivedAt);
+  const now = Math.max(receivedAt ?? 0, coarseNow);
   const connection = data ? connectionText(data, now) : null;
   const shown = useMemo(() => (data ? data.items.filter(item => matchesQuery(item, deferred)) : []), [data, deferred]);
   const problem = data ? restProblem(data) : null;
@@ -39,6 +41,9 @@ export function NewsPage({ onExpired }: { onExpired: () => void }) {
         <div className="news-toolbar">
           <input type="search" data-slot="input" value={query} onChange={event => setQuery(event.target.value)} placeholder="币种或关键词，如 BTC 上线" aria-label="筛选快讯" />
           {query ? <button type="button" className="button secondary" data-slot="button" onClick={() => setQuery('')}>清除</button> : null}
+          <button type="button" className="button secondary" data-slot="button" disabled={status === 'loading' && !live.cached} onClick={() => void live.refresh()}>
+            <RefreshCw size={14} aria-hidden="true" />刷新
+          </button>
           <span className="muted">{query ? `${shown.length} / ${data.items.length} 条` : `${data.items.length} 条`}</span>
         </div>
         {shown.length ? <NewsList items={shown} now={now} onCoin={setQuery} />

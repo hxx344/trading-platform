@@ -1,4 +1,4 @@
-// 原生跨所 4/6/8 腿资金费率套利求解器：组合拓扑搜索、单所保证金波动优化与四维综合评分引擎（docs/funding-arb.md）。
+// 原生跨所 4/6/8 腿资金费率套利求解器：组合拓扑搜索、单所保证金波动优化与五维综合评分引擎（docs/funding-arb.md）。
 // 零 node:* 依赖：
 // 1) 支持 4/6/8 腿双所对冲篮子（dual_venue）与 3~4 所平衡环路（multi_venue），严格保证每个标的全局净敞口 = 0
 //    且每一个参与交易所内部同时包含多腿与空腿（绝无单边裸奔）；
@@ -13,7 +13,6 @@ import {
   computeLegRoundTripCostBps,
   computeOpenCloseSpread,
   computePairStabilityFromArrays,
-  fundingArbBucketFloor,
   isDualPositivePair,
   reageSnapshot,
   round1,
@@ -33,19 +32,21 @@ import {
   type FundingArbVenueLeg,
   type FundingArbWindow,
   type PairSettledLookup,
-  type PairStabilityLookup,
 } from './types.ts';
 import {
   EMPTY_MULTI_LEG_HISTORY_META,
   MULTI_LEG_PAIR_ROLE_LABELS,
   MULTI_LEG_SCORE_WEIGHTS,
   MULTI_LEG_TOPOLOGY_LABELS,
+  multiLegPositive,
+  multiLegWatchReason,
   normalizeMultiLegQuery,
   parseAnchorSymbolInput,
   type FundingArbMultiLegView,
   type MultiLegAdlRiskLevel,
   type MultiLegAssetTier,
   type MultiLegCandidateRow,
+  type MultiLegCandidateSet,
   type MultiLegCompositeScore,
   type MultiLegCount,
   type MultiLegCrossExCatalogItem,
@@ -58,6 +59,7 @@ import {
   type MultiLegQualityMetrics,
   type MultiLegQuery,
   type MultiLegSampleSeries,
+  type MultiLegSolveQuery,
   type MultiLegSolverDiagnostics,
   type MultiLegSolverOptions,
   type MultiLegSortKey,
@@ -78,7 +80,7 @@ import {
   type TuplePsdCovariance,
 } from './multi-leg-returns.ts';
 
-/** 全市场求解软时间上限（ms），确保在任何负载下均远低于 60ms，绝不阻塞 Node 事件循环。 */
+/** 全市场搜索软预算（ms），输入准备及保底评估也计时，超时后限制后续搜索。 */
 const SOLVE_TIME_BUDGET_MS = 45;
 /** 软时间预算生效前按拓扑池轮转保底评估的最少候选数，防止高并发 CPU 抢占导致单一腿数池被整批饿死。 */
 const MIN_GUARANTEED_PROPOSALS = 30;
@@ -330,7 +332,7 @@ function evaluatePairCrossExBenchmark(
   longVenue: FundingArbVenueId,
   shortVenue: FundingArbVenueId,
   dailyVolP: number,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   options: MultiLegSolverOptions,
 ): {
   available: boolean;
@@ -412,11 +414,13 @@ interface DirectedPairEdge {
   longAnn: number;
   shortAnn: number;
   currentNetAnn: number;
-  sampledMeanAnn: number | null;
   settledAnn: number | null;
   settledAsOf: number | null;
   /** 启发式排序用的单对有效年化（最终组合评估按 L230 全组合同源重算）。 */
   previewEffectiveAnn: number;
+  /** 搜索时按持有期摊销的净费差。只有成本齐全的边参与正净额预筛。 */
+  previewNetAnn: number;
+  currentNetAfterWearAnn: number;
   openSpreadBps: number | null;
   closeSpreadBps: number | null;
   longSpreadBps: number | null;
@@ -596,13 +600,15 @@ function projectSimplexBounded(weights: Float64Array, minShare: number, maxShare
   weights[pivot] = Math.max(minShare, Math.min(maxShare, weights[pivot]! + (1 - sum)));
 }
 
-/**
- * 构建指定类别下的有向跨所候选边池，预过滤 `[0.5, 2.0]` 中价异常与极度负息边，并限制单资产边扇出。
- */
+function compareSearchEdges(a: DirectedPairEdge, b: DirectedPairEdge): number {
+  return Number(b.costComplete) - Number(a.costComplete) || b.edgeScore - a.edgeScore;
+}
+
+/** 构建有向跨所候选边池，过滤中价异常与极度负息边，限制单资产扇出。 */
 function buildDirectedEdges(
   universe: CategoryReturnUniverse,
   assetCaps: readonly AssetCapacityProfile[],
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   evalNow: number,
   options: MultiLegSolverOptions,
   evalCache: CategoryEvalCache,
@@ -690,7 +696,7 @@ function buildDirectedEdges(
           ? (options.lookupSettled?.(longLeg, shortLeg, query.window) ?? null)
           : null;
         let sampledMeanAnn: number | null = null;
-        if (query.paybackBasis === 'hist') {
+        if (query.paybackBasis === 'hist' && !settled) {
           const st = options.lookupStability?.(assetKey, longLeg.venue, shortLeg.venue, query.window) ?? null;
           if (st?.sufficient) sampledMeanAnn = st.meanDiff;
           else if (!st && options.getLegSeries) {
@@ -736,6 +742,7 @@ function buildDirectedEdges(
         );
         const effLevHint = Math.min(staticLevHint, 1 / Math.max(0.02, unitReqHint));
         const capProf = assetCaps[assetIdx]!;
+        // 搜索阶段对费差做对数压缩，避免单次脉冲淹没容量、点差和杠杆。最终测算保留原值。
         const netPreview = previewEffectiveAnn - wearAnnPenalty;
         const dampedCarry = netPreview >= 0
           ? Math.log1p(netPreview / 0.15) * 0.28
@@ -765,10 +772,11 @@ function buildDirectedEdges(
           longAnn: longLeg.annualized,
           shortAnn: shortLeg.annualized,
           currentNetAnn,
-          sampledMeanAnn,
           settledAnn: settled?.ann ?? null,
           settledAsOf: settled?.asOf ?? null,
           previewEffectiveAnn,
+          previewNetAnn: previewEffectiveAnn - wearAnnPenalty,
+          currentNetAfterWearAnn: currentNetAnn - wearAnnPenalty,
           openSpreadBps: book.openSpreadBps,
           closeSpreadBps: book.closeSpreadBps,
           longSpreadBps,
@@ -782,7 +790,7 @@ function buildDirectedEdges(
           shortEffMaxLev: shortMargin.effectiveMaxLeverage,
           longMmr: longMargin.mmr,
           shortMmr: shortMargin.mmr,
-          isHighCapacity: capProf.isHighCapacity,
+          isHighCapacity: costComplete && capProf.isHighCapacity,
           edgeScore,
         };
 
@@ -793,8 +801,8 @@ function buildDirectedEdges(
 
     // 单标的剪枝：保留最优收息边 + 低成本反向护盾边，控制组合扇出并保证高息与护盾兼备；
     // 若用户显式指定锚定标的，保留该锚定标的的全部有效跨所边，避免护盾型锚定边被其他高息标的挤出候选束。
-    positiveEdgesForAsset.sort((a, b) => b.edgeScore - a.edgeScore);
-    shieldEdgesForAsset.sort((a, b) => b.edgeScore - a.edgeScore);
+    positiveEdgesForAsset.sort(compareSearchEdges);
+    shieldEdgesForAsset.sort(compareSearchEdges);
     const isAnchorAsset = anchorAssetIdx !== null && assetIdx === anchorAssetIdx;
     const kept = isAnchorAsset
       ? [...positiveEdgesForAsset, ...shieldEdgesForAsset]
@@ -844,7 +852,7 @@ function capEdgesDualChannel(
   anchorAssetIdx: number | null,
   maxExtraAnchor: number,
 ): void {
-  list.sort((a, b) => b.edgeScore - a.edgeScore);
+  list.sort(compareSearchEdges);
   if (list.length <= cap) return;
 
   const picked = new Set<number>();
@@ -864,7 +872,7 @@ function capEdgesDualChannel(
       picked.add(e.edgeId);
     }
   }
-  kept.sort((a, b) => b.edgeScore - a.edgeScore);
+  kept.sort(compareSearchEdges);
 
   if (anchorAssetIdx !== null && maxExtraAnchor > 0) {
     let addedAnchor = 0;
@@ -988,6 +996,23 @@ class BoundedProposalPool {
   }
 
   push(item: TopologyProposal): void {
+    // 先比较成本完整性和等权时两种口径能否覆盖往返成本，再比较同层启发分。
+    // 负贡献的护盾仍可入池，实际权重与收益一律在共同样本上重算。
+    let preview = 0;
+    let current = 0;
+    let complete = true;
+    for (let i = 0; i < item.edges.length; i++) {
+      const edge = item.edges[i]!;
+      if (!edge.costComplete) {
+        complete = false;
+        break;
+      }
+      preview += edge.previewNetAnn;
+      current += edge.currentNetAfterWearAnn;
+    }
+    const tier = !complete ? 0 : Math.min(preview, current) > 0 ? 2 : 1;
+    const score = item.heuristicScore;
+    item.heuristicScore = tier + 0.5 * score / (1 + Math.abs(score));
     const highCap = isHighCapEdges(item.edges);
     if (this.items.length < this.#cap) {
       this.items.push(item);
@@ -1054,14 +1079,17 @@ function generateTopologyProposals(
   universe: CategoryReturnUniverse,
   byVenuePair: ReadonlyMap<string, readonly DirectedPairEdge[]>,
   outgoingByVenue: ReadonlyMap<FundingArbVenueId, readonly DirectedPairEdge[]>,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
   deadlineMs: number,
 ): TopologyProposal[] {
-  const nAssets = universe.profiles.length;
-  const corr = universe.pairwiseCorr;
-  const pairCorr = (a: number, b: number): number => corr[a * nAssets + b]!;
+  const pairCorr = universe.pairCorrelation;
+  const overBudget = () => {
+    if (nowPerf() <= deadlineMs) return false;
+    diagnostics.budgetLimited = true;
+    return true;
+  };
 
   const want4 = query.legCount === 'all' || query.legCount === 4;
   const want6 = query.legCount === 'all' || query.legCount === 6;
@@ -1087,8 +1115,9 @@ function generateTopologyProposals(
 
   // 1) 双所对冲篮子（2 Venues, 4 / 6 / 8 腿）
   if (wantDual) {
-    for (let ui = 0; ui < sortedVenues.length; ui++) {
-      if (ui >= 3 && pool4.length >= 16 && nowPerf() > deadlineMs) break;
+    for (let ui = 0; ui + 1 < sortedVenues.length; ui++) {
+      if (ui >= 3 && (!want4 || pool4.length >= 16) && (!want6 || pool6Dual.length >= 16)
+        && (!want8 || pool8Dual.length >= 12) && overBudget()) break;
       const u = sortedVenues[ui]!;
       for (let vi = ui + 1; vi < sortedVenues.length; vi++) {
         const v = sortedVenues[vi]!;
@@ -1239,7 +1268,7 @@ function generateTopologyProposals(
     // 2a) 6 腿 3 所有向环路：u -> v -> w -> u（以 u 为最小 venueIndex 唯一去重）
     if (want6) {
       for (let ui = 0; ui < sortedVenues.length; ui++) {
-        if (ui >= 2 && pool6Multi.length >= 16 && nowPerf() > deadlineMs) break;
+        if (ui >= 2 && pool6Multi.length >= 16 && overBudget()) break;
         const u = sortedVenues[ui]!;
         const uIdx = venueIndexOf(u);
         const outU = outgoingByVenue.get(u);
@@ -1341,7 +1370,8 @@ function generateTopologyProposals(
           }
         }
         for (const list of pathsByEnds.values()) {
-          list.sort((a, b) => b.score - a.score);
+          list.sort((a, b) => Number(b.e1.costComplete && b.e2.costComplete)
+            - Number(a.e1.costComplete && a.e2.costComplete) || b.score - a.score);
           if (list.length > 8) {
             const extras: TwoHopPath[] = [];
             let highCapKept = 0;
@@ -1370,7 +1400,7 @@ function generateTopologyProposals(
         }
 
         for (let ui = 0; ui < sortedVenues.length; ui++) {
-          if (ui >= 2 && pool8Multi.length >= 12 && nowPerf() > deadlineMs) break;
+          if (ui >= 2 && pool8Multi.length >= 12 && overBudget()) break;
           const u = sortedVenues[ui]!;
           const uIdx = venueIndexOf(u);
           for (let wi = 0; wi < sortedVenues.length; wi++) {
@@ -1438,8 +1468,9 @@ function generateTopologyProposals(
       }
 
       // (ii) 3 所 8 腿枢纽平衡图：枢纽所 u 同时对所 v 做双腿闭环、对所 w 做双腿闭环（u 持 2多+2空，v/w 各持 1多+1空）
-      if (pool8Multi.length < 12 || nowPerf() <= deadlineMs) {
+      if (pool8Multi.length < 12 || !overBudget()) {
         for (let ui = 0; ui < sortedVenues.length; ui++) {
+          if (ui > 0 && pool8Multi.length >= 12 && overBudget()) break;
           const u = sortedVenues[ui]!;
           for (let vi = 0; vi < sortedVenues.length; vi++) {
             if (vi === ui) continue;
@@ -1522,10 +1553,8 @@ function generateTopologyProposals(
     }
   }
 
-  const activePools = [pool4, pool6Dual, pool6Multi, pool8Dual, pool8Multi].map(p => p.items).filter(p => p.length > 0);
-  for (const p of activePools) {
-    p.sort((a, b) => b.heuristicScore - a.heuristicScore);
-  }
+  const activePools = [pool4, pool6Dual, pool6Multi, pool8Dual, pool8Multi]
+    .filter(p => p.length > 0).map(p => orderForEvaluation(p.items));
   const combined: TopologyProposal[] = [];
   let maxPoolLen = 0;
   for (const p of activePools) {
@@ -1538,6 +1567,35 @@ function generateTopologyProposals(
     }
   }
   return combined;
+}
+
+/** 保底要覆盖实际精算。每个拓扑池交替选取高容量和常规候选，同一组标的换所的变体稍后再算。 */
+function orderForEvaluation(items: TopologyProposal[]): TopologyProposal[] {
+  items.sort((a, b) => b.heuristicScore - a.heuristicScore);
+  const capacity: TopologyProposal[] = [];
+  const regular: TopologyProposal[] = [];
+  const variants: TopologyProposal[] = [];
+  const missingCost: TopologyProposal[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item.edges.every(edge => edge.costComplete)) {
+      missingCost.push(item);
+      continue;
+    }
+    const key = item.edges.map(edge => edge.assetIdx).sort((a, b) => a - b).join(',');
+    if (seen.has(key)) {
+      variants.push(item);
+      continue;
+    }
+    seen.add(key);
+    (isHighCapEdges(item.edges) ? capacity : regular).push(item);
+  }
+  const ordered: TopologyProposal[] = [];
+  for (let i = 0; i < capacity.length || i < regular.length; i++) {
+    if (i < capacity.length) ordered.push(capacity[i]!);
+    if (i < regular.length) ordered.push(regular[i]!);
+  }
+  return ordered.concat(variants, missingCost);
 }
 
 interface HomogeneousHistoryEvaluation {
@@ -1559,6 +1617,109 @@ function quantileSorted(sorted: Float64Array, q: number): number {
   return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
 }
 
+/** 与最终收益共用一个结算截止时刻。预筛用的逐对费差不得直接混在配比目标里。 */
+function alignedSettledRates(
+  edges: readonly DirectedPairEdge[],
+  query: MultiLegSolveQuery,
+  lookup: PairSettledLookup | undefined,
+): number[] | null {
+  if (!lookup) return null;
+  const first = [];
+  let commonAsOf = Infinity;
+  for (const edge of edges) {
+    const result = query.paybackBasis === 'hist'
+      ? { ann: edge.settledAnn, asOf: edge.settledAsOf }
+      : lookup(edge.longLeg, edge.shortLeg, query.window);
+    if (result?.ann == null || result.asOf === null || !Number.isFinite(result.ann) || !Number.isFinite(result.asOf)) return null;
+    first.push({ ann: result.ann, asOf: result.asOf });
+    commonAsOf = Math.min(commonAsOf, result.asOf);
+  }
+  const aligned = [];
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i]!;
+    const result = first[i]!.asOf === commonAsOf ? first[i]!
+      : lookup(edge.longLeg, edge.shortLeg, query.window, commonAsOf);
+    if (!result || result.asOf !== commonAsOf || !Number.isFinite(result.ann)) return null;
+    aligned.push(result.ann);
+  }
+  return aligned;
+}
+
+/** 组合内所有腿只取一次 15m 桶交集。保留原始和，供配比、稳定度和单对标准差复用。 */
+function commonRateSamples(
+  edges: readonly DirectedPairEdge[],
+  universe: CategoryReturnUniverse,
+  evalCache: CategoryEvalCache,
+) {
+  const k = edges.length;
+  const { gridLen, wordCount } = evalCache;
+  const commonBucketMask = new Uint32Array(wordCount);
+  const fullWords = gridLen >>> 5;
+  for (let w = 0; w < fullWords; w++) commonBucketMask[w] = 0xffffffff;
+  if ((gridLen & 31) > 0) commonBucketMask[fullWords] = ((1 << (gridLen & 31)) - 1) >>> 0;
+
+  const legRateRows = new Array<Float64Array>(2 * k);
+  for (let p = 0; p < k; p++) {
+    const e = edges[p]!;
+    const gLong = evalCache.getLegRateGrid(e.assetKey, e.longLeg.venue);
+    const gShort = evalCache.getLegRateGrid(e.assetKey, e.shortLeg.venue);
+    if (!gLong || !gShort) return null;
+    for (let w = 0; w < wordCount; w++) commonBucketMask[w]! &= gLong.mask[w]! & gShort.mask[w]!;
+    legRateRows[2 * p] = gLong.row;
+    legRateRows[2 * p + 1] = gShort.row;
+  }
+
+  const slots = new Int32Array(gridLen);
+  let slotCount = 0;
+  for (let w = 0; w < wordCount; w++) {
+    let word = commonBucketMask[w]!;
+    const base = w << 5;
+    while (word !== 0) {
+      const lsb = word & -word;
+      slots[slotCount++] = base + (31 - Math.clz32(lsb));
+      word ^= lsb;
+    }
+  }
+  const ats = new Float64Array(slotCount);
+  if (!slotCount) return null;
+  for (let i = 0; i < slotCount; i++) ats[i] = universe.cutoff + slots[i]! * FUNDING_ARB_STEP_MS;
+  const pairSums = new Float64Array(k);
+  for (let p = 0; p < k; p++) {
+    const long = legRateRows[2 * p]!;
+    const short = legRateRows[2 * p + 1]!;
+    let sum = 0;
+    for (let i = 0; i < slotCount; i++) {
+      const slot = slots[i]!;
+      sum += short[slot]! - long[slot]!;
+    }
+    pairSums[p] = sum;
+  }
+  return { slots, ats, legRateRows, pairSums };
+}
+
+/** 充足性只取决于共同桶时间。非满窗时复用正式稳定度函数判缺口，避免用短样本优化权重。 */
+function sampledAllocationRates(
+  samples: ReturnType<typeof commonRateSamples>,
+  universe: CategoryReturnUniverse,
+): number[] | null {
+  if (!samples) return null;
+  const { ats, slots, legRateRows, pairSums } = samples;
+  const n = ats.length;
+  if (n < FUNDING_ARB_WINDOW_RULES[universe.window].minSamples) return null;
+  if (n < universe.returnSlotCount + 1) {
+    const long = new Float64Array(n);
+    const short = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      long[i] = legRateRows[0]![slots[i]!]!;
+      short[i] = legRateRows[1]![slots[i]!]!;
+    }
+    const coverage = computePairStabilityFromArrays(ats, long, short, n, universe.window, null,
+      { source: 'sampled', refBucketAt: universe.refBucketAt });
+    if (!coverage?.sufficient) return null;
+  }
+  return Array.from(pairSums, sum => round6(sum / n));
+}
+
 /**
  * 按 L230 同源共同窗口原则评估组合历史费差与加权净费差序列稳定度：
  * - 若 query.paybackBasis === 'hist' 且全部 K 对在 lookupSettled 共同截止时刻 minAsOf 均就绪，全组合统一采用 settled；
@@ -1570,154 +1731,75 @@ function evaluatePortfolioHistoryAndStability(
   weights: Float64Array,
   tupleCov: TuplePsdCovariance,
   universe: CategoryReturnUniverse,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   minIntraVenueCorr: number,
   avgIntraVenueCorr: number,
   currentWeightedNetAnn: number,
-  options: MultiLegSolverOptions,
-  evalCache: CategoryEvalCache,
+  allSettledAligned: number[] | null,
+  samples: ReturnType<typeof commonRateSamples>,
 ): HomogeneousHistoryEvaluation {
   const k = edges.length;
   const window = query.window;
-
-  // 1) 核对全组合共同截止时间的已结算资金费（L230 同源对齐）
-  let allSettledAligned: number[] | null = null;
-  const lookupSettled = options.lookupSettled;
-  if (lookupSettled) {
-    const firstPass = new Array<{ ann: number; asOf: number }>(k);
-    let ok = true;
-    let commonAsOf = Infinity;
-    for (let p = 0; p < k; p++) {
-      const e = edges[p]!;
-      const res = lookupSettled(e.longLeg, e.shortLeg, window);
-      if (!res || !Number.isFinite(res.ann) || !Number.isFinite(res.asOf)) {
-        ok = false;
-        break;
-      }
-      firstPass[p] = { ann: res.ann, asOf: res.asOf };
-      if (res.asOf < commonAsOf) commonAsOf = res.asOf;
-    }
-    if (ok && Number.isFinite(commonAsOf)) {
-      const aligned = new Array<number>(k);
-      for (let p = 0; p < k; p++) {
-        if (firstPass[p]!.asOf === commonAsOf) {
-          aligned[p] = firstPass[p]!.ann;
-        } else {
-          const e = edges[p]!;
-          const re = lookupSettled(e.longLeg, e.shortLeg, window, commonAsOf);
-          if (!re || re.asOf !== commonAsOf || !Number.isFinite(re.ann)) {
-            ok = false;
-            break;
-          }
-          aligned[p] = re.ann;
-        }
-      }
-      if (ok) allSettledAligned = aligned;
-    }
-  }
-
-  // 2) 在 2K 条单腿 15m 序列的全体共同时间桶上合成加权多腿费率序列（复用类别内单腿 15m 网格缓存，消除跨候选重复解码）
   let sampledStab: ReturnType<typeof computePairStabilityFromArrays> = null;
   let sampledPairMeans: number[] | null = null;
   let pairStdAnn: (number | null)[] = new Array<number | null>(k).fill(null);
   let iqrNetAnn: number | null = null;
   let p10NetAnn: number | null = null;
   let maxPairStdAnn: number | null = null;
-  if (options.getLegSeries) {
-    const { cutoff, refBucketAt } = universe;
-    const { gridLen, wordCount } = evalCache;
-    const commonBucketMask = new Uint32Array(wordCount);
-    const fullWords = gridLen >>> 5;
-    for (let w = 0; w < fullWords; w++) commonBucketMask[w] = 0xffffffff;
-    if ((gridLen & 31) > 0) commonBucketMask[fullWords] = ((1 << (gridLen & 31)) - 1) >>> 0;
-
-    const legRateRows = new Array<Float64Array>(2 * k);
-    let seriesOk = true;
+  if (samples) {
+    const { refBucketAt } = universe;
+    const { slots, ats, legRateRows, pairSums } = samples;
+    const portLongAnns = new Float64Array(ats.length);
+    const portShortAnns = new Float64Array(ats.length);
+    const portNetDiffs = new Float64Array(ats.length);
     for (let p = 0; p < k; p++) {
-      const e = edges[p]!;
-      const gLong = evalCache.getLegRateGrid(e.assetKey, e.longLeg.venue);
-      const gShort = evalCache.getLegRateGrid(e.assetKey, e.shortLeg.venue);
-      if (!gLong || !gShort) {
-        seriesOk = false;
-        break;
+      const longRow = legRateRows[2 * p]!;
+      const shortRow = legRateRows[2 * p + 1]!;
+      const wp = weights[p]!;
+      for (let i = 0; i < ats.length; i++) {
+        const slot = slots[i]!;
+        portLongAnns[i]! += wp * longRow[slot]!;
+        portShortAnns[i]! += wp * shortRow[slot]!;
       }
-      for (let w = 0; w < wordCount; w++) commonBucketMask[w]! &= gLong.mask[w]! & gShort.mask[w]!;
-      legRateRows[2 * p] = gLong.row;
-      legRateRows[2 * p + 1] = gShort.row;
     }
-
-    if (seriesOk) {
-      const slots = new Int32Array(gridLen);
-      let slotCount = 0;
-      for (let w = 0; w < wordCount; w++) {
-        let word = commonBucketMask[w]!;
-        const base = w << 5;
-        while (word !== 0) {
-          const lsb = word & -word;
-          slots[slotCount++] = base + (31 - Math.clz32(lsb));
-          word ^= lsb;
-        }
-      }
-      const ats = new Float64Array(slotCount);
-      const portLongAnns = new Float64Array(slotCount);
-      const portShortAnns = new Float64Array(slotCount);
-      const portNetDiffs = new Float64Array(slotCount);
-      const pairSums = new Float64Array(k);
-      const pairSumSq = new Float64Array(k);
-
-      for (let p = 0; p < k; p++) {
-        const longRow = legRateRows[2 * p]!;
-        const shortRow = legRateRows[2 * p + 1]!;
-        const wp = weights[p]!;
-        let sum = 0;
-        let sumSq = 0;
-        for (let i = 0; i < slotCount; i++) {
-          const slot = slots[i]!;
-          const lRate = longRow[slot]!;
-          const sRate = shortRow[slot]!;
-          const diffP = sRate - lRate;
-          portLongAnns[i]! += wp * lRate;
-          portShortAnns[i]! += wp * sRate;
-          sum += diffP;
-          sumSq += diffP * diffP;
-        }
-        pairSums[p] = sum;
-        pairSumSq[p] = sumSq;
-      }
-      for (let i = 0; i < slotCount; i++) {
-        ats[i] = cutoff + slots[i]! * FUNDING_ARB_STEP_MS;
-        portNetDiffs[i] = portShortAnns[i]! - portLongAnns[i]!;
-      }
-      if (ats.length > 0) {
-        sampledStab = attachCurrentDirectionFlip(
-          computePairStabilityFromArrays(
-            ats,
-            portLongAnns,
-            portShortAnns,
-            ats.length,
-            window,
-            currentWeightedNetAnn,
-            { source: 'sampled', refBucketAt },
-          ),
-          currentWeightedNetAnn,
-        );
-        if (sampledStab?.sufficient) {
-          const n = ats.length;
-          sampledPairMeans = Array.from(pairSums, s => round6(s / n));
-          const sortedDiffs = Float64Array.from(portNetDiffs);
-          sortedDiffs.sort();
-          iqrNetAnn = round6(Math.max(0, quantileSorted(sortedDiffs, 0.75) - quantileSorted(sortedDiffs, 0.25)));
-          p10NetAnn = round6(quantileSorted(sortedDiffs, 0.10));
-          let worstPairStd = 0;
-          pairStdAnn = new Array<number | null>(k);
-          for (let p = 0; p < k; p++) {
-            const meanP = pairSums[p]! / n;
-            const stdP = round6(Math.sqrt(Math.max(0, pairSumSq[p]! / n - meanP * meanP)));
-            pairStdAnn[p] = stdP;
-            if (stdP > worstPairStd) worstPairStd = stdP;
+    for (let i = 0; i < ats.length; i++) portNetDiffs[i] = portShortAnns[i]! - portLongAnns[i]!;
+    sampledStab = attachCurrentDirectionFlip(
+      computePairStabilityFromArrays(
+        ats,
+        portLongAnns,
+        portShortAnns,
+        ats.length,
+        window,
+        currentWeightedNetAnn,
+        { source: 'sampled', refBucketAt },
+      ),
+      currentWeightedNetAnn,
+    );
+    if (sampledStab?.sufficient) {
+      const n = ats.length;
+      sampledPairMeans = Array.from(pairSums, s => round6(s / n));
+      const sortedDiffs = Float64Array.from(portNetDiffs);
+      sortedDiffs.sort();
+      iqrNetAnn = round6(Math.max(0, quantileSorted(sortedDiffs, 0.75) - quantileSorted(sortedDiffs, 0.25)));
+      p10NetAnn = round6(quantileSorted(sortedDiffs, 0.10));
+      if (n >= 2) {
+        let worstPairStd = 0;
+        pairStdAnn = new Array<number | null>(k);
+        for (let p = 0; p < k; p++) {
+          const longRow = legRateRows[2 * p]!;
+          const shortRow = legRateRows[2 * p + 1]!;
+          const meanP = pairSums[p]! / n;
+          let sq = 0;
+          for (let i = 0; i < n; i++) {
+            const slot = slots[i]!;
+            const delta = (shortRow[slot]! - longRow[slot]!) - meanP;
+            sq += delta * delta;
           }
-          maxPairStdAnn = round6(worstPairStd);
+          const stdP = round6(Math.sqrt(sq / (n - 1)));
+          pairStdAnn[p] = stdP;
+          if (stdP > worstPairStd) worstPairStd = stdP;
         }
+        maxPairStdAnn = round6(worstPairStd);
       }
     }
   }
@@ -1802,7 +1884,7 @@ function optimizeAndEvaluateProposal(
   universe: CategoryReturnUniverse,
   assetCaps: readonly AssetCapacityProfile[],
   cxCtx: CrossExBenchmarkContext,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
   options: MultiLegSolverOptions,
@@ -1879,13 +1961,18 @@ function optimizeAndEvaluateProposal(
   const safetySigma = query.safetySigma;
   // 即便用户将 minVolReductionPct 调至 0，仍严格要求 σ_e < σ_{e,raw}（至少 0.1% 严格减震，满足 D1 硬不变量）
   const minVolRedRatio = Math.max(0.001, query.minVolReductionPct / 100);
-  const holdFactor = 8760 / query.holdingHours;
-
+  const meetsLegFloor = (weight: number, req: number): boolean =>
+    query.capitalUsd / req * weight + 1e-6 >= query.minLegUsd;
+  // 两个情景内各自汇总全组合再取低值，保留不同对之间的互补。缺成本只估观察权重。
+  const settledRates = alignedSettledRates(edges, query, options.lookupSettled);
+  const samples = commonRateSamples(edges, universe, evalCache);
+  const historyRates = query.paybackBasis === 'hist' ? settledRates ?? sampledAllocationRates(samples, universe) : null;
+  const compareLive = historyRates !== null && edges.every(edge => edge.costComplete);
   const pairNetCarryPreview = new Float64Array(k);
   for (let p = 0; p < k; p++) {
     const edge = edges[p]!;
-    const wearAnn = edge.wearBps !== null ? (edge.wearBps / 10_000) * holdFactor : 0.12;
-    pairNetCarryPreview[p] = edge.previewEffectiveAnn - wearAnn;
+    const rate = historyRates?.[p] ?? edge.currentNetAnn;
+    pairNetCarryPreview[p] = rate - (edge.wearBps === null ? 0.12 : edge.wearBps / 10_000 * (8760 / query.holdingHours));
   }
 
   const weights = new Float64Array(k);
@@ -1912,6 +1999,7 @@ function optimizeAndEvaluateProposal(
 
     let bestObj = -Infinity;
     let bestW0 = -1;
+    let passedVolReduction = false;
     for (let gi = 0; gi < gridPoints.length; gi++) {
       const w0 = gridPoints[gi]!;
       const w1 = 1 - w0;
@@ -1921,7 +2009,8 @@ function optimizeAndEvaluateProposal(
       if (rawSig <= 0) continue;
       const volRed = 1 - sig / rawSig;
       if (volRed < minVolRedRatio) continue;
-      if (w0 * edges[0]!.previewEffectiveAnn + w1 * edges[1]!.previewEffectiveAnn <= 0) continue;
+      passedVolReduction = true;
+      if (w0 * (historyRates?.[0] ?? edges[0]!.currentNetAnn) + w1 * (historyRates?.[1] ?? edges[1]!.currentNetAnn) <= 0) continue;
 
       let totalReqUnit = 0;
       for (let e = 0; e < eCount; e++) {
@@ -1929,7 +2018,11 @@ function optimizeAndEvaluateProposal(
         const im = w0 * invLevMat[e * 2]! + w1 * invLevMat[e * 2 + 1]!;
         totalReqUnit += Math.max(mm + safetySigma * sig, im * bufferFactor);
       }
-      const netCarry = w0 * pairNetCarryPreview[0]! + w1 * pairNetCarryPreview[1]!;
+      if (!meetsLegFloor(Math.min(w0, w1), totalReqUnit)) continue;
+      const previewCarry = w0 * pairNetCarryPreview[0]! + w1 * pairNetCarryPreview[1]!;
+      const netCarry = compareLive
+        ? Math.min(previewCarry, w0 * edges[0]!.currentNetAfterWearAnn + w1 * edges[1]!.currentNetAfterWearAnn)
+        : previewCarry;
       const obj = netCarry / totalReqUnit + 0.08 * volRed;
       if (obj > bestObj) {
         bestObj = obj;
@@ -1938,7 +2031,7 @@ function optimizeAndEvaluateProposal(
     }
 
     if (bestW0 < 0) {
-      diagnostics.prunedByVolReduction++;
+      if (!passedVolReduction) diagnostics.prunedByVolReduction++;
       return null;
     }
     weights[0] = bestW0;
@@ -1958,12 +2051,17 @@ function optimizeAndEvaluateProposal(
     let totalReqUnit = 0;
     let worstVolRed = 1;
     let netCarryUnit = 0;
+    let liveCarryUnit = 0;
 
     const syncState = (): void => {
       totalReqUnit = 0;
       worstVolRed = 1;
       netCarryUnit = 0;
-      for (let p = 0; p < k; p++) netCarryUnit += weights[p]! * pairNetCarryPreview[p]!;
+      liveCarryUnit = 0;
+      for (let p = 0; p < k; p++) {
+        netCarryUnit += weights[p]! * pairNetCarryPreview[p]!;
+        liveCarryUnit += weights[p]! * edges[p]!.currentNetAfterWearAnn;
+      }
 
       for (let e = 0; e < eCount; e++) {
         const base = e * k;
@@ -2070,15 +2168,26 @@ function optimizeAndEvaluateProposal(
                 if (nextVolRed[e]! < candWorstVolRed) candWorstVolRed = nextVolRed[e]!;
               }
 
+              // 保证金需求随权重变化，未调仓的腿也可能跌破名义额下限。
+              if (!meetsLegFloor(baseMinShare, candTotalReq)) {
+                let minWeight = Math.min(weights[p]! + delta, weights[q]! - delta);
+                for (let m = 0; m < k; m++) {
+                  if (m !== p && m !== q) minWeight = Math.min(minWeight, weights[m]!);
+                }
+                if (!meetsLegFloor(minWeight, candTotalReq)) continue;
+              }
               const candNetCarry = netCarryUnit + delta * (pairNetCarryPreview[p]! - pairNetCarryPreview[q]!);
+              const candLiveCarry = liveCarryUnit + delta * (edges[p]!.currentNetAfterWearAnn - edges[q]!.currentNetAfterWearAnn);
               let accept = false;
               if (phase === 'feasibility') {
                 const curScore = worstVolRed - 0.12 * totalReqUnit;
                 const candScore = candWorstVolRed - 0.12 * candTotalReq;
                 accept = candScore > curScore + 1e-6;
               } else if (candWorstVolRed >= minVolRedRatio) {
-                const curScore = netCarryUnit / totalReqUnit + 0.08 * worstVolRed;
-                const candScore = candNetCarry / candTotalReq + 0.08 * candWorstVolRed;
+                const curCarry = compareLive ? Math.min(netCarryUnit, liveCarryUnit) : netCarryUnit;
+                const candCarry = compareLive ? Math.min(candNetCarry, candLiveCarry) : candNetCarry;
+                const curScore = curCarry / totalReqUnit + 0.08 * worstVolRed;
+                const candScore = candCarry / candTotalReq + 0.08 * candWorstVolRed;
                 accept = candScore > curScore + 1e-6;
               }
 
@@ -2086,6 +2195,7 @@ function optimizeAndEvaluateProposal(
                 weights[p] += delta;
                 weights[q] -= delta;
                 netCarryUnit = candNetCarry;
+                liveCarryUnit = candLiveCarry;
                 totalReqUnit = candTotalReq;
                 worstVolRed = candWorstVolRed;
                 const pCov = p * k;
@@ -2118,6 +2228,10 @@ function optimizeAndEvaluateProposal(
     };
 
     syncState();
+    if (!meetsLegFloor(Math.min(...weights), totalReqUnit)) {
+      weights.fill(1 / k);
+      syncState();
+    }
     runCoordinateAscent('feasibility');
     if (worstVolRed < minVolRedRatio) {
       diagnostics.prunedByVolReduction++;
@@ -2197,11 +2311,10 @@ function optimizeAndEvaluateProposal(
   if (unitTotalReq <= 0 || !Number.isFinite(unitTotalReq)) return null;
 
   const singleSideNotionalUsd = query.capitalUsd / unitTotalReq;
-  const grossNotionalUsd = 2 * singleSideNotionalUsd;
 
   // 检查每腿最低名义额约束
   for (let p = 0; p < k; p++) {
-    if (singleSideNotionalUsd * weights[p]! + 1e-6 < query.minLegUsd) {
+    if (!meetsLegFloor(weights[p]!, unitTotalReq)) {
       return null;
     }
   }
@@ -2220,8 +2333,8 @@ function optimizeAndEvaluateProposal(
     globalMinIntraCorr,
     avgIntraVenueCorr,
     grossCurrentAnn,
-    options,
-    evalCache,
+    settledRates,
+    samples,
   );
 
   let grossHistoryAnn: number | null = null;
@@ -2306,6 +2419,9 @@ function optimizeAndEvaluateProposal(
   const grossFundingUsd = round2(grossFundingUsdRaw);
   const expectedNetUsdRaw = costComplete ? grossFundingUsdRaw - totalWearUsdRaw : null;
   const expectedNetUsd = expectedNetUsdRaw !== null ? round2(expectedNetUsdRaw) : null;
+  const conservativeNetUsd = costComplete && grossHistoryAnn !== null
+    ? round2(singleSideNotionalUsd * grossConservativeAnn * (query.holdingHours / 8760) - totalWearUsdRaw)
+    : null;
 
   const marginDenom = unitTotalReq * singleSideNotionalUsd;
   const grossRoeAnn = round6((singleSideNotionalUsd * effectiveGrossAnn) / marginDenom);
@@ -2743,6 +2859,7 @@ function optimizeAndEvaluateProposal(
     holdingHours: query.holdingHours,
     grossFundingUsd,
     expectedNetUsd,
+    conservativeNetUsd,
     holdingReturnPct,
   };
 
@@ -2968,6 +3085,14 @@ function computeCompositeScore(
   };
 }
 
+function screeningRank(row: MultiLegCandidateRow): number {
+  if (multiLegWatchReason(row) === null) return 3;
+  if (!multiLegPositive(row)) return 0;
+  if ((row.yield.conservativeNetUsd ?? 0) > 0 && !row.stability.directionFlipped
+    && row.quality.adlRiskLevel !== 'high') return 2;
+  return 1;
+}
+
 export function compareMultiLegCandidates(
   a: MultiLegCandidateRow,
   b: MultiLegCandidateRow,
@@ -2976,6 +3101,12 @@ export function compareMultiLegCandidates(
   // 硬守卫 1：任何排序模式下，成本完整组合严格优先于缺成本组合（严防缺成本静默当 0 磨损排前）
   if (a.costComplete !== b.costComplete) {
     return a.costComplete ? -1 : 1;
+  }
+  // 主榜保留 CrossEx 劣势后置，再按达标和持有期净额分层。单指标收益榜保留原排序语义。
+  if (sort === 'scoreDesc' || sort === 'capacityDesc' || sort === 'utilizationDesc') {
+    if (a.utilization.belowCrossEx !== b.utilization.belowCrossEx) return a.utilization.belowCrossEx ? 1 : -1;
+    const rankDiff = screeningRank(b) - screeningRank(a);
+    if (rankDiff) return rankDiff;
   }
 
   const belowCxDiff = (): number => (
@@ -3044,6 +3175,10 @@ export function compareMultiLegCandidates(
 }
 
 function buildKpiSummary(rows: readonly MultiLegCandidateRow[]): MultiLegKpiSummary {
+  let positiveCount = 0;
+  let qualifiedCount = 0;
+  let bestConservativeNetUsd: number | null = null;
+  let bestConservativeLabel: string | null = null;
   let count4Leg = 0;
   let count6Leg = 0;
   let count8Leg = 0;
@@ -3062,6 +3197,14 @@ function buildKpiSummary(rows: readonly MultiLegCandidateRow[]): MultiLegKpiSumm
     else if (r.legCount === 6) count6Leg++;
     else if (r.legCount === 8) count8Leg++;
 
+    if (multiLegPositive(r)) positiveCount++;
+    if (multiLegWatchReason(r) !== null) continue;
+    qualifiedCount++;
+    if (r.yield.conservativeNetUsd !== null
+      && (bestConservativeNetUsd === null || r.yield.conservativeNetUsd > bestConservativeNetUsd)) {
+      bestConservativeNetUsd = r.yield.conservativeNetUsd;
+      bestConservativeLabel = formatRowLabel(r);
+    }
     if (r.costComplete && r.yield.netRoeAnn !== null && (bestNetRoeAnn === null || r.yield.netRoeAnn > bestNetRoeAnn)) {
       bestNetRoeAnn = r.yield.netRoeAnn;
       bestNetRoeLabel = formatRowLabel(r);
@@ -3090,6 +3233,10 @@ function buildKpiSummary(rows: readonly MultiLegCandidateRow[]): MultiLegKpiSumm
 
   return {
     totalCandidates: rows.length,
+    positiveCount,
+    qualifiedCount,
+    bestConservativeNetUsd,
+    bestConservativeLabel,
     count4Leg,
     count6Leg,
     count8Leg,
@@ -3104,16 +3251,24 @@ function buildKpiSummary(rows: readonly MultiLegCandidateRow[]): MultiLegKpiSumm
 }
 
 /**
- * 原生跨所 4/6/8 腿资金费率套利主求解入口（纯内存只读，零网络请求，带 < 60ms 时间预算保护）。
+ * 原生跨所 4/6/8 腿资金费率套利主求解入口（纯内存只读，零网络请求，带软时间预算）。
  */
 export function solveMultiLegFundingArb(
   snapshot: FundingArbMarketSnapshot,
   partialQuery?: Partial<MultiLegQuery> | null,
   options: MultiLegSolverOptions = {},
 ): FundingArbMultiLegView {
+  const query = normalizeMultiLegQuery(partialQuery);
+  return projectMultiLegView(solveMultiLegCandidates(snapshot, query, options), query);
+}
+
+export function solveMultiLegCandidates(
+  snapshot: FundingArbMarketSnapshot,
+  query: MultiLegSolveQuery,
+  options: MultiLegSolverOptions = {},
+): MultiLegCandidateSet {
   const startMs = nowPerf();
   const deadlineMs = startMs + SOLVE_TIME_BUDGET_MS;
-  const query = normalizeMultiLegQuery(partialQuery);
   const evalNow = options.now ?? snapshot.capturedAt;
   const agedSnapshot = options.alreadyAged ? snapshot : reageSnapshot(snapshot, evalNow);
 
@@ -3123,6 +3278,7 @@ export function solveMultiLegFundingArb(
     commonReturnSamplesCrypto: 0,
     commonReturnSamplesEquity: 0,
     evaluatedTopologies: 0,
+    budgetLimited: false,
     prunedByCorrelation: 0,
     prunedByVolReduction: 0,
     degradedReason: null,
@@ -3144,10 +3300,14 @@ export function solveMultiLegFundingArb(
   } else {
     for (let catIdx = 0; catIdx < categories.length; catIdx++) {
       const cat = categories[catIdx]!;
-      if (catIdx > 0 && dedupedCandidates.size > 0 && nowPerf() > deadlineMs) break;
+      if (catIdx > 0 && dedupedCandidates.size > 0 && nowPerf() > deadlineMs) {
+        diagnostics.budgetLimited = true;
+        break;
+      }
       const universe = buildCategoryReturnUniverse(agedSnapshot, cat, query.window, {
         now: evalNow,
         alreadyAged: true,
+        lazyCorrelations: true,
         varTier: query.varTier,
         getLegSeries: options.getLegSeries,
       });
@@ -3192,7 +3352,10 @@ export function solveMultiLegFundingArb(
       );
 
       for (let i = 0; i < proposals.length; i++) {
-        if (i >= MIN_GUARANTEED_PROPOSALS && (i & 15) === 15 && nowPerf() > deadlineMs) break;
+        if (i >= MIN_GUARANTEED_PROPOSALS && (i & 15) === 15 && nowPerf() > deadlineMs) {
+          diagnostics.budgetLimited = true;
+          break;
+        }
         diagnostics.evaluatedTopologies++;
         const row = optimizeAndEvaluateProposal(
           proposals[i]!,
@@ -3207,7 +3370,7 @@ export function solveMultiLegFundingArb(
         );
         if (!row) continue;
         const prev = dedupedCandidates.get(row.id);
-        if (!prev || compareMultiLegCandidates(row, prev, query.sort) < 0) {
+        if (!prev || compareMultiLegCandidates(row, prev, 'scoreDesc') < 0) {
           dedupedCandidates.set(row.id, row);
         }
       }
@@ -3221,21 +3384,13 @@ export function solveMultiLegFundingArb(
       } else if (diagnostics.returnReadyAssets < 2) {
         diagnostics.degradedReason = '15 分钟历史盘口收益样本仍在积累（至少需 16 个共同有效开市桶），请稍后查看';
       } else {
-        diagnostics.degradedReason = `在当前相关性与最低单所减震率（${query.minVolReductionPct}%）约束下暂无满足净收息的多腿组合`;
+        diagnostics.degradedReason = `本轮未找到同时满足相关性、最低单所减震率 ${query.minVolReductionPct}%、每腿至少 ${query.minLegUsd} U 和净收息条件的组合`;
       }
     }
   }
 
   const allRows = [...dedupedCandidates.values()];
-  allRows.sort((a, b) => compareMultiLegCandidates(a, b, query.sort));
-
   const kpi = buildKpiSummary(allRows);
-  const totalFiltered = allRows.length;
-  const totalPages = Math.max(1, Math.ceil(totalFiltered / query.pageSize));
-  const safePage = Math.max(1, Math.min(totalPages, query.page));
-  const startIdx = (safePage - 1) * query.pageSize;
-  const pagedRows = allRows.slice(startIdx, startIdx + query.pageSize);
-
   const solveElapsedMs = round2(Math.max(0, nowPerf() - startMs));
 
   return {
@@ -3246,13 +3401,27 @@ export function solveMultiLegFundingArb(
     varSource: agedSnapshot.varSource,
     venues: agedSnapshot.venues,
     historyMeta: options.historyMeta ?? { ...EMPTY_MULTI_LEG_HISTORY_META },
-    query: { ...query, page: safePage },
     kpi,
-    totalFiltered,
-    totalPages,
-    rows: pagedRows,
+    rows: allRows,
     diagnostics,
     storageAvailable: options.storageAvailable ?? true,
     storageError: options.storageError ?? null,
+  };
+}
+
+/** 仅排序副本，保持原候选、已返回的页面及统计不变。 */
+export function projectMultiLegView(solved: MultiLegCandidateSet, query: MultiLegQuery): FundingArbMultiLegView {
+  const filtered = query.screen === 'all' ? solved.rows.slice()
+    : solved.rows.filter(row => query.screen === 'positive' ? multiLegPositive(row) : multiLegWatchReason(row) === null);
+  filtered.sort((a, b) => compareMultiLegCandidates(a, b, query.sort));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / query.pageSize));
+  const page = Math.max(1, Math.min(totalPages, query.page));
+  const start = (page - 1) * query.pageSize;
+  return {
+    ...solved,
+    query: { ...query, page },
+    totalFiltered: filtered.length,
+    totalPages,
+    rows: filtered.slice(start, start + query.pageSize),
   };
 }

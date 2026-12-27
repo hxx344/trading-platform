@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -1318,6 +1318,100 @@ test('Var 交易会话：同钱包更新保留 credentialVersion 不触发锁冲
     await loopTask;
     assert.ok(onChangeCalls >= 2);
   } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Var 交易会话：未配置 vr-ll-token 时也持久化 /me 核验地址以支持无绑定重启恢复，且运行期磁盘异常在 view 与 tradingView 透出原因', async ctx => {
+  const dir = temp();
+  const file = join(dir, VARIATIONAL_SESSION_FILE);
+  if (process.platform === 'win32') {
+    const { statSync: stat, fstatSync: fstat } = fs;
+    const useOwnerMode = (info: fs.Stats | fs.BigIntStats | undefined) => {
+      if (!info?.isFile()) return;
+      if (typeof info.mode === 'bigint') {
+        if (info.mode & 0o200n) (info as fs.BigIntStats).mode &= ~0o077n;
+      } else if (info.mode & 0o200) (info as fs.Stats).mode &= ~0o077;
+    };
+    const mock = ctx.mock.method(fs, 'statSync', (path: fs.PathLike, options?: fs.StatOptions) => {
+      const info = Reflect.apply(stat, fs, [path, options]) as fs.Stats | fs.BigIntStats | undefined;
+      if (path === file) useOwnerMode(info);
+      return info;
+    });
+    const descriptorMock = ctx.mock.method(fs, 'fstatSync', (descriptor: number, options?: fs.StatOptions) => {
+      const info = Reflect.apply(fstat, fs, [descriptor, options]) as fs.Stats | fs.BigIntStats;
+      const current = stat(file, { bigint: true, throwIfNoEntry: false });
+      if (current && BigInt(info.ino) === current.ino && BigInt(info.dev) === current.dev) useOwnerMode(info);
+      return info;
+    });
+    syncBuiltinESMExports();
+    ctx.after(() => { descriptorMock.mock.restore(); mock.mock.restore(); syncBuiltinESMExports(); });
+  }
+  let t = T0;
+  const addr = '0x440d2cff632c3211000000000000000000000001';
+  const venues = fakeAnthropicVenues({ now: () => t });
+  venues.variationalAddress = addr;
+  const session = createVariationalSession({
+    dir,
+    fetcher: venues.variationalFetch,
+    now: () => t,
+    log: () => undefined,
+  });
+  let restarted: ReturnType<typeof createVariationalSession> | null = null;
+  try {
+    // JWT 本身不携带 address claim，且不配置 vr-ll-token，仅靠 /me 返回 verifiedAddress
+    const tokNoAddrClaim = fakeVariationalToken(t + 3_600_000, 'no-addr-claim');
+    await session.update({ token: tokNoAddrClaim, revision: 0 });
+    const savedDisk = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    assert.equal(savedDisk.address, addr, '无 llToken 时也须把 /me 已核验地址写入磁盘');
+    assert.equal(Object.hasOwn(savedDisk, 'llToken'), false);
+    session.stop();
+
+    // 模拟无既有 executor.sqlite 绑定下的重启：不请求 /me 即可从磁盘恢复地址与自动 register 目标
+    restarted = createVariationalSession({
+      dir,
+      fetcher: async () => assert.fail('重启恢复不应重新请求 Variational'),
+      now: () => t,
+      log: () => undefined,
+    });
+    assert.equal(restarted.tradingCredentials()?.address, addr.toLowerCase());
+    assert.equal(restarted.tradingView().addressMasked, '0x440d…0001');
+    assert.deepEqual(restarted.accountTarget(), { action: 'register', address: addr.toLowerCase(), credentialVersion: 1 });
+
+    // 运行期磁盘权限放宽（无 llToken）：view() 与 tradingView() 均透出权限修复提示
+    chmodSync(file, process.platform === 'win32' ? 0o444 : 0o644);
+    assert.equal(restarted.tradingCredentials(), null);
+    assert.match(restarted.view().error, /权限不是 600/);
+    assert.match(restarted.tradingView().error, /权限不是 600/);
+    chmodSync(file, 0o600);
+
+    // 运行期磁盘文件损坏（无 llToken）：view() 与 tradingView() 均须透出具体修复提示，不能静默显示空 error
+    writeFileSync(file, '{corrupt-json', { mode: 0o600 });
+    assert.equal(restarted.tradingCredentials(), null);
+    const brokenTrading = restarted.tradingView();
+    const brokenMonitor = restarted.view();
+    assert.deepEqual([brokenTrading.configured, brokenTrading.status], [false, 'missing']);
+    assert.match(brokenMonitor.error, /无法读取或内容无效/);
+    assert.match(brokenTrading.error, /无法读取或内容无效/);
+
+    // 运行期磁盘文件被删除（无 llToken）：view() 与 tradingView() 分别透出非空原因
+    rmSync(file);
+    assert.match(restarted.view().error, /已被删除/);
+    assert.match(restarted.tradingView().error, /已被删除.*交易凭据已停用/);
+
+    // 重新保存合法 token 后错误提示清空
+    t += 4_000;
+    const recovering = createVariationalSession({ dir, fetcher: venues.variationalFetch, now: () => t, log: () => undefined });
+    try {
+      await recovering.update({ token: fakeVariationalToken(t + 3_600_000, 'recovered'), revision: 0 });
+    } finally {
+      recovering.stop();
+    }
+    assert.equal(restarted.view().error, '');
+    assert.equal(restarted.tradingView().error, '');
+  } finally {
+    restarted?.stop();
     session.stop();
     rmSync(dir, { recursive: true, force: true });
   }

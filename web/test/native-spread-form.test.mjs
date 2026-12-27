@@ -443,6 +443,15 @@ test('原生组合状态判定、数值格式化、带入平仓、币种标签�
   assert.deepEqual(prefillNativeClose(baseForm, { symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance', matchedQuantity: '0.05' }), {
     ...baseForm, mode: 'close', symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance', quantity: '0.05',
   });
+  // P1-6：在自动开平仓勾选“同时使用资金费条件”时点击带入平仓，自动切回手动平仓并清空 funding 草稿
+  const fundingAutoForm = {
+    ...baseForm,
+    funding: { openAnnPct: '20', closeAnnPct: '-5', exitSpreadCapPercent: '0.15', negativeExitPeriods: '2', settlementFreeze: true },
+  };
+  const prefilledFromFunding = prefillNativeClose(fundingAutoForm, { symbol: 'BTCUSDT', longVenue: 'okx', shortVenue: 'binance', matchedQuantity: '0.05' });
+  assert.equal(prefilledFromFunding.mode, 'close');
+  assert.equal('funding' in prefilledFromFunding, false);
+  assert.equal(makeNativeTicket(prefilledFromFunding).action, 'close');
   assert.equal(hasOkxMarginMismatch('okx', 'cross', 'isolated'), true);
   assert.equal(hasOkxMarginMismatch('okx', 'cross', 'cross'), false);
   assert.equal(hasOkxMarginMismatch('binance', 'standard', 'isolated'), false);

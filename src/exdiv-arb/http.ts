@@ -309,7 +309,7 @@ export function exdivArbHttp(
         const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId'], ['note']);
         const requestId = requireRequestId(body.requestId);
         const note = typeof body.note === 'string' ? sanitizeErrorText(body.note, 120) : undefined;
-        return ok(active.dismissPosition(request.params[0]!, requestId, sessionId, note));
+        return ok(await active.dismissPosition(request.params[0]!, requestId, sessionId, note, request.signal));
       }),
       route('POST', positionSyncRemotePath, async (active, request) => {
         const sessionId = requireSession(request);

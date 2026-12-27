@@ -3,7 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createRemoteMonitor } from '../src/service/remote-monitor.ts';
 import { NodeWebSocket } from '../src/vendor/perpetual-depth.mjs';
+import { perpetualPriceIdentity } from '../src/vendor/perpetual-stream.mjs';
 import { createPerpetualOptions, expectInspectionRefused as refused, jsonResponse as json, until, withPerpetualHttpPair } from './helpers/monitor-perpetual.ts';
 test('NodeWebSocket：ws 兼容（文本帧与二进制帧都交付可 String() 解码的 Buffer，超过 8 MB 断开）', () => {
   const original = globalThis.WebSocket;
@@ -151,3 +153,139 @@ test('接口：depth-verify 鉴权、停运 503、参数校验 400、后台 2 �
   runtime.control.update('perpetual', { enabled: false, revision: 0 });
   assert.equal((await call(0, 'depth-verify', { pairs: [pair], notional: 20_000 })).status, 423);
 }));
+
+test('后台深度校验全链路（perpetual <-> remote-monitor）：透传超时与 reset() AbortSignal 到 readFx / readBackgroundBooks，中止后立即释放 busy', async () => {
+  const now = Date.now();
+  const binanceMarket = { id: 'binance:BTCUSDT', exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, delisting: false, delistingAt: null };
+  const bybitMarket = { id: 'bybit:BTCUSDT', exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1, delisting: false, delistingAt: null };
+  const hlMarket = { id: 'hyperliquid:BTC', exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDC', multiplier: 1, delisting: false, delistingAt: null };
+  const binanceId = perpetualPriceIdentity(binanceMarket);
+  const bybitId = perpetualPriceIdentity(bybitMarket);
+  const hlId = perpetualPriceIdentity(hlMarket);
+
+  let feedEmit: ((value: unknown) => void) | null = null;
+  const pushSnapshot = () => {
+    if (!feedEmit) return;
+    feedEmit({ type: 'reset' });
+    feedEmit({ type: 'catalog', exchange: 'binance', first: true, last: true, markets: [binanceMarket] });
+    feedEmit({ type: 'catalog', exchange: 'bybit', first: true, last: true, markets: [bybitMarket] });
+    feedEmit({ type: 'catalog', exchange: 'hyperliquid', first: true, last: true, markets: [hlMarket] });
+    feedEmit({
+      type: 'venues',
+      connections: 3,
+      venues: [
+        { id: 'binance', name: 'Binance', kind: 'cex', marketCount: 1, lastMessageAt: now, error: null, reconnects: 0, lastProtocolError: null, online: true },
+        { id: 'bybit', name: 'Bybit', kind: 'cex', marketCount: 1, lastMessageAt: now, error: null, reconnects: 0, lastProtocolError: null, online: true },
+        { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex', marketCount: 1, lastMessageAt: now, error: null, reconnects: 0, lastProtocolError: null, online: true },
+      ],
+    });
+    feedEmit({
+      type: 'quotes',
+      removed: [],
+      bookTimes: [[now, now], [now, now], [now, now]],
+      fundingTimes: [now, now, now],
+      quotes: [
+        { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', bid: 100, ask: 100.1, mark: 100.05, receivedAt: now, bidAskAt: now, markAt: now, fundingAt: now, fundingRate: 0.0001, fundingIntervalHours: 8, comparable: true, historyIdentity: binanceId, last: null },
+        { exchange: 'bybit', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', bid: 100.3, ask: 100.4, mark: 100.35, receivedAt: now, bidAskAt: now, markAt: now, fundingAt: now, fundingRate: 0.0006, fundingIntervalHours: 8, comparable: true, historyIdentity: bybitId, last: null },
+        { exchange: 'hyperliquid', symbol: 'BTC', base: 'BTC', quoteCurrency: 'USDC', bid: 100.5, ask: 100.6, mark: 100.55, receivedAt: now, bidAskAt: now, markAt: now, fundingAt: now, fundingRate: 0.0008, fundingIntervalHours: 1, comparable: true, historyIdentity: hlId, last: null },
+      ],
+    });
+  };
+
+  let hangFx = true;
+  let hangBooks = false;
+  const fxSignals: AbortSignal[] = [];
+  const bookSignals: AbortSignal[] = [];
+  const remote = createRemoteMonitor({
+    epoch: () => 'epoch-depth',
+    async call<T>(op: string, input: unknown, signal?: AbortSignal): Promise<T> {
+      if (op === 'monitor.perpetual.capabilities') {
+        return { ok: true, value: { quotePatches: 0, backgroundBooks: 1, fundingWindows: 1 } } as T;
+      }
+      if (op === 'monitor.perpetual.fx') {
+        if (signal) fxSignals.push(signal);
+        if (hangFx) return new Promise<T>(() => {});
+        return {
+          ok: true,
+          value: { baseCurrency: 'USDT', generatedAt: now, staleAfterMs: 180_000, rates: { USDT: { bid: 1, ask: 1, at: now, source: 'test' }, USDC: { bid: 1, ask: 1, at: now, source: 'test' } } },
+        } as T;
+      }
+      if (op === 'monitor.perpetual.backgroundBooks') {
+        if (signal) bookSignals.push(signal);
+        if (hangBooks) return new Promise<T>(() => {});
+        const legs = (input as { legs: { exchange: string; symbol: string }[] }).legs;
+        return {
+          ok: true,
+          value: legs.map(leg => ({
+            exchange: leg.exchange,
+            symbol: leg.symbol,
+            base: 'BTC',
+            quoteCurrency: leg.exchange === 'hyperliquid' ? 'USDC' : 'USDT',
+            source: 'test',
+            sourceTime: now,
+            receivedAt: now,
+            transport: 'rest',
+            bids: [[leg.exchange === 'binance' ? 100.0 : 100.3, 500]],
+            asks: [[leg.exchange === 'binance' ? 100.1 : 100.4, 500]],
+          })),
+        } as T;
+      }
+      throw new Error(`unexpected op ${op}`);
+    },
+    stream(_op, _input, callbacks) {
+      feedEmit = value => callbacks.data(value);
+      setImmediate(pushSnapshot);
+      return () => { feedEmit = null; };
+    },
+  }, () => now).perpetual;
+
+  const perpetual = createPerpetualMonitor({
+    exchanges: [
+      { id: 'binance', name: 'Binance', kind: 'cex' },
+      { id: 'bybit', name: 'Bybit', kind: 'cex' },
+      { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex' },
+    ],
+    now: () => now,
+    remote,
+    depthVerify: { intervalMs: 20, timeoutMs: 60 },
+    log: () => {},
+  });
+
+  try {
+    perpetual.start();
+    await until(() => perpetual.snapshot().quotes.length === 3, '三腿报价就绪');
+
+    const crossPair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'hyperliquid:BTC' };
+    const crossKey = JSON.stringify(['BTC', 'binance:BTCUSDT', 'hyperliquid:BTC']);
+    const usdtPair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' };
+    const usdtKey = JSON.stringify(['BTC', 'binance:BTCUSDT', 'bybit:BTCUSDT']);
+
+    // 1) readFx 挂起超过 timeoutMs（60ms）：底层 signal.aborted === true 且 busy 立即释放，恢复后下一拍即可完成核验
+    await perpetual.depthVerify({ pairs: [crossPair], notional: 20_000 });
+    await until(() => fxSignals.length >= 1 && fxSignals[0]!.aborted, 'readFx 超时中止信号透传到底层 IPC');
+    assert.equal(fxSignals[0]!.aborted, true);
+
+    hangFx = false;
+    await until(async () => (await perpetual.depthVerify({ pairs: [crossPair], notional: 20_000 })).items[crossKey]?.status === 'verified', '超时释放 busy 后下一轮复核成功');
+
+    // 2) readBackgroundBooks 在途挂起期间触发流 reset()：不等超时即刻中止底层 signal 并释放 busy
+    hangBooks = true;
+    const beforeBookCalls = bookSignals.length;
+    // 先 reset 清空旧缓存，再对同币种对发起挂起复核
+    pushSnapshot();
+    await perpetual.depthVerify({ pairs: [usdtPair], notional: 20_000 });
+    await until(() => bookSignals.length > beforeBookCalls, 'readBackgroundBooks 已发出并挂起');
+    const activeSignal = bookSignals.at(-1)!;
+    assert.equal(activeSignal.aborted, false);
+
+    // 流重置触发 depthVerifyService.reset()，应立即中止 activeSignal（0ms，不等 60ms 超时）并释放 busy
+    hangBooks = false;
+    pushSnapshot();
+    assert.equal(activeSignal.aborted, true, 'reset() 立即中止在途 backgroundBooks 调用信号');
+
+    await until(async () => (await perpetual.depthVerify({ pairs: [usdtPair], notional: 20_000 })).items[usdtKey]?.status === 'verified', 'reset() 释放 busy 后新轮次正常核验完成');
+  } finally {
+    perpetual.stop();
+    await perpetual.settled();
+  }
+});

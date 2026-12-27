@@ -2,16 +2,15 @@ import { AlertTriangle } from 'lucide-react';
 import type { ExDivJob, ExDivPosition } from '../../../src/exdiv-arb/types.ts';
 import { formatUsd, jobActionLabel } from './exdiv-arb-form.ts';
 import { TableEmpty } from '../StateViews.tsx';
-import { useCoarseNow } from '../use-live-resource.ts';
-import { jobStatusLabel, type LocalExDivPreview, positionStatusLabel } from './shared.tsx';
+import { jobStatusLabel, type LocalExDivPreview, positionStatusLabel, useActiveCoarseNow } from './shared.tsx';
 
 function ExDivClosePreviewBox({
-  preview, eventName, busy, pollBlocked, onSubmit, onCancel,
+  preview, active, eventName, busy, pollBlocked, onSubmit, onCancel,
 }: {
-  preview: LocalExDivPreview; eventName: string; busy: boolean; pollBlocked: boolean;
+  preview: LocalExDivPreview; active: boolean; eventName: string; busy: boolean; pollBlocked: boolean;
   onSubmit: () => void; onCancel: () => void;
 }) {
-  const nowMs = useCoarseNow(1_000);
+  const nowMs = useActiveCoarseNow(1_000, active);
   const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
   const expired = remainSec <= 0;
   return (
@@ -57,11 +56,12 @@ export interface ExDivPositionsTabProps {
   onReconcile: (pos: ExDivPosition) => void;
   onSyncRemote: (pos: ExDivPosition) => void;
   onDismiss: (pos: ExDivPosition) => void;
+  active?: boolean;
 }
 
 export function ExDivPositionsTab({
   positions, recentJobs, closePreview, busy, pollBlocked,
-  onPreviewClose, onSubmitClose, onCancelClosePreview, onReconcile, onSyncRemote, onDismiss,
+  onPreviewClose, onSubmitClose, onCancelClosePreview, onReconcile, onSyncRemote, onDismiss, active = true,
 }: ExDivPositionsTabProps) {
   return (
     <div className="exdiv-stack">
@@ -69,6 +69,7 @@ export function ExDivPositionsTab({
         <ExDivClosePreviewBox
           key={closePreview.previewId}
           preview={closePreview}
+          active={active}
           eventName={positions.find(p => p.id === closePreview.positionId)?.eventName ?? closePreview.eventId}
           busy={busy}
           pollBlocked={pollBlocked}

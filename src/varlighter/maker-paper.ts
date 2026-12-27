@@ -21,6 +21,7 @@ import {
   computeOpenVenueScoreBps,
   computeToxicFairBufferBps,
   effectiveFreshAt,
+  evaluateMakerPostSettlementTakerFreeze,
   evaluateMakerSignal,
   hyperliquidTickAt,
   shouldRequote,
@@ -455,6 +456,27 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   let configDirty = false;
 
   const orderSlotKey = (pairKey: string, side: MakerSide) => `${pairKey}:${side}`;
+  const normalizeSlowSymbolKey = (raw: string, fallbackSlowVenue = 'entropy'): string => {
+    const trimmed = raw.trim();
+    const idx = trimmed.indexOf(':');
+    if (idx > 0) {
+      const prefix = trimmed.slice(0, idx).toLowerCase();
+      const sym = trimmed.slice(idx + 1).toUpperCase();
+      const canonical = prefix === 'io' || prefix === 'entropy'
+        ? 'entropy'
+        : prefix === 'xyz' || prefix === 'hl-xyz'
+          ? 'xyz'
+          : prefix === 'hl' || prefix === 'hl-main'
+            ? 'hl'
+            : fallbackSlowVenue;
+      return `${canonical}:${sym}`;
+    }
+    return `${fallbackSlowVenue}:${trimmed.toUpperCase()}`;
+  };
+  const slowKeyOfPair = (pairKey: string, entropySymbol: string): string => {
+    const parsed = parseMakerPairKey(pairKey);
+    return normalizeSlowSymbolKey(entropySymbol, parsed?.slowVenue ?? 'entropy');
+  };
   const rollDay = (t: number) => {
     const today = dayStart(t);
     if (today > runtime.day) {
@@ -496,27 +518,28 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     return tracker;
   };
 
-  const otherPositionForSymbol = (entropySymbol: string, selfPairKey: string): MakerPosition | null => {
+  const otherPositionForSymbol = (slowKey: string, selfPairKey: string): MakerPosition | null => {
     for (const p of positions.values()) {
-      if (p.entropySymbol === entropySymbol && p.pairKey !== selfPairKey) return p;
+      if (slowKeyOfPair(p.pairKey, p.entropySymbol) === slowKey && p.pairKey !== selfPairKey) return p;
     }
     return null;
   };
 
-  const otherOpenOrdersForSymbol = (entropySymbol: string, selfPairKey: string): MakerPaperOrder[] => {
+  const otherOpenOrdersForSymbol = (slowKey: string, selfPairKey: string): MakerPaperOrder[] => {
     const list: MakerPaperOrder[] = [];
     for (const o of activeOrders.values()) {
-      if (o.role === 'open' && o.entropySymbol === entropySymbol && o.pairKey !== selfPairKey) list.push(o);
+      if (o.role === 'open' && slowKeyOfPair(o.pairKey, o.entropySymbol) === slowKey && o.pairKey !== selfPairKey) list.push(o);
     }
     return list;
   };
 
-  const openOwnerForSymbol = (entropySymbol: string): { kind: 'position' | 'order'; pairKey: string } | null => {
+  const openOwnerForSymbol = (rawSymbol: string): { kind: 'position' | 'order'; pairKey: string } | null => {
+    const slowKey = normalizeSlowSymbolKey(rawSymbol);
     for (const p of positions.values()) {
-      if (p.entropySymbol === entropySymbol) return { kind: 'position', pairKey: p.pairKey };
+      if (slowKeyOfPair(p.pairKey, p.entropySymbol) === slowKey) return { kind: 'position', pairKey: p.pairKey };
     }
     for (const o of activeOrders.values()) {
-      if (o.role === 'open' && o.entropySymbol === entropySymbol) return { kind: 'order', pairKey: o.pairKey };
+      if (o.role === 'open' && slowKeyOfPair(o.pairKey, o.entropySymbol) === slowKey) return { kind: 'order', pairKey: o.pairKey };
     }
     return null;
   };
@@ -625,11 +648,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     return tracker;
   };
 
-  const recordEntropyBook = (entropySymbol: string, snapshot: DepthSnapshot, medianLagMs: number | null) => {
+  const recordEntropyBook = (rawSymbol: string, snapshot: DepthSnapshot, medianLagMs: number | null) => {
+    const bookKey = normalizeSlowSymbolKey(rawSymbol);
     const src = typeof snapshot.src === 'number' && Number.isFinite(snapshot.src) ? snapshot.src : null;
     const effectiveTime = src ?? (medianLagMs !== null ? snapshot.at - medianLagMs : snapshot.at);
-    let list = entropyBookHistory.get(entropySymbol);
-    if (!list) { list = []; entropyBookHistory.set(entropySymbol, list); }
+    let list = entropyBookHistory.get(bookKey);
+    if (!list) { list = []; entropyBookHistory.set(bookKey, list); }
     const last = list.at(-1);
     if (last && last.snapshot.at === snapshot.at && last.snapshot.bid === snapshot.bid && last.snapshot.ask === snapshot.ask && last.src === src) {
       return;
@@ -638,8 +662,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     while (list.length > MAX_BOOK_HISTORY) list.shift();
   };
 
-  const bookForEffectiveTime = (entropySymbol: string, targetEffectiveMs: number, fallback: DepthSnapshot | null, nowMs: number, medianLagMs: number | null): { ready: boolean; snapshot: DepthSnapshot | null } => {
-    const list = entropyBookHistory.get(entropySymbol);
+  const bookForEffectiveTime = (bookKey: string, targetEffectiveMs: number, fallback: DepthSnapshot | null, nowMs: number, medianLagMs: number | null): { ready: boolean; snapshot: DepthSnapshot | null } => {
+    const list = entropyBookHistory.get(bookKey);
     if (!list?.length) {
       if (!fallback) return { ready: false, snapshot: null };
       return { ready: true, snapshot: fallback };
@@ -1265,7 +1289,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     // 1. 若还在挂单生效前且未进入 resting（restingAt === null），等待到 placeEffectiveAt 后按 Entropy src 盘口检验 ALO 是否被穿。
     if (order.restingAt === null) {
       if (nowMs < order.placeEffectiveAt) return;
-      const check = bookForEffectiveTime(order.entropySymbol, order.placeEffectiveAt, ctx?.entropyDepth ?? null, nowMs, ctx?.entropyMedianLagMs ?? null);
+      const orderSlowKey = slowKeyOfPair(order.pairKey, order.entropySymbol);
+      const check = bookForEffectiveTime(orderSlowKey, order.placeEffectiveAt, ctx?.entropyDepth ?? null, nowMs, ctx?.entropyMedianLagMs ?? null);
       if (!check.ready || !check.snapshot) return;
 
       const snap = check.snapshot;
@@ -1290,7 +1315,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       // 盘口时间偏移可能缩小，使相邻报价的来源窗口重叠。重叠段仅归旧单，且不顺延本单的撤单上界。
       if (order.strictness === 'strict') {
         for (const prev of ordersById.values()) {
-          if (prev.entropySymbol !== order.entropySymbol || prev.side !== order.side || prev.strictness !== 'strict'
+          if (slowKeyOfPair(prev.pairKey, prev.entropySymbol) !== orderSlowKey || prev.side !== order.side || prev.strictness !== 'strict'
             || prev.doneAt === null || prev.restingAt === null || prev.restingExchangeMs === null || prev.cancelEffectiveAt === null
             || order.restingAt > prev.cancelEffectiveAt + CANCEL_TRADE_GRACE_MS) continue;
           const end = prev.restingExchangeMs + Math.max(0, prev.cancelEffectiveAt - prev.restingAt);
@@ -1619,7 +1644,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   let batchPreAdvanced: Set<string> | null = null;
 
   const preAdvancePair = (ctx: MakerPairMarketContext, nowMs: number): void => {
-    if (ctx.entropyDepth) recordEntropyBook(ctx.entropySymbol, ctx.entropyDepth, ctx.entropyMedianLagMs);
+    if (ctx.entropyDepth) recordEntropyBook(slowKeyOfPair(ctx.pairKey, ctx.entropySymbol), ctx.entropyDepth, ctx.entropyMedianLagMs);
     const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
     if (ctx.binanceFeature && nowMs - effectiveFreshAt(ctx.binanceFeature.at, ctx.binanceStreamAliveAt, nowMs) <= maxAgeMs) {
       const midE = ctx.entropyDepth && nowMs - effectiveFreshAt(ctx.entropyDepth.at, ctx.entropyStreamAliveAt, nowMs) <= maxAgeMs
@@ -1730,8 +1755,9 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         order: MakerPaperOrder; ctx?: MakerPairMarketContext; priorNote?: string; eps: number;
         start: number; restingAt: number; matched: boolean;
       }[] = [];
+      const targetSlowKey = normalizeSlowSymbolKey(entropySymbol);
       for (const order of [...recent, ...activeOrders.values()]) {
-        if (order.entropySymbol !== entropySymbol || order.strictness !== 'strict') continue;
+        if (slowKeyOfPair(order.pairKey, order.entropySymbol) !== targetSlowKey || order.strictness !== 'strict') continue;
         const priorNote = recentCancelNotes.get(order.id);
         const ctx = lookupContext(order.pairKey);
         if (order.restingAt === null && nowMs >= order.placeEffectiveAt) {
@@ -1897,6 +1923,21 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       return config;
     },
 
+    /** 内部全局急停（Kill-Switch）：免浏览器 sessionId 冲突关停总开关并撤销全部活跃挂单。 */
+    emergencyStop(): MakerConfig {
+      const t = now();
+      const wasOn = config.on;
+      config = { ...config, on: false };
+      cancelAllActive(t, '全局急停撤单');
+      if (wasOn) {
+        pushEvent(null, `全局急停已停止预测挂单（原会话 ${runtime.sessionId}）`, t);
+        runtime.sessionId = `mk-${randomUUID().slice(0, 12)}`;
+      }
+      stateDirty = true;
+      callbacks.onStateChanged?.();
+      return config;
+    },
+
     resetPaper(): { sessionId: string } {
       const t = now();
       activeOrders.clear();
@@ -1951,6 +1992,15 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         const softHoldHit = holdSec >= pairCfg.maxHoldSec;
         const hardHoldHit = holdSec >= pairCfg.maxHoldSec * 2;
         if (stopLossHit || softHoldHit) {
+          const freeze = evaluateMakerPostSettlementTakerFreeze({
+            now: nowMs,
+            positionSide: pos.side,
+            slowFundingHourly: ctx.entropySpec.fundingHourly,
+            hedgeFundingHourly: ctx.lighterSpec.fundingHourly,
+            closeReason: stopLossHit ? 'stop_loss' : 'max_hold',
+            stopLossHit,
+          });
+          if (!freeze.frozen) {
           const exitSide: MakerSide = pos.side === 'buy' ? 'sell' : 'buy';
           const activeClose = activeOrders.get(orderSlotKey(ctx.pairKey, exitSide));
           const activeOwnOpen = hasOwnActiveOpenOrder(pos) ? activeOrders.get(orderSlotKey(ctx.pairKey, pos.side)) : undefined;
@@ -2040,6 +2090,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               }
             }
           }
+          }
         }
       }
 
@@ -2066,6 +2117,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         lighterSpec: ctx.lighterSpec,
         entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
         lighterTakerFeeBps: ctx.lighterTakerFeeBps,
+        fundingShieldPolicy: config.limits.fundingShieldPolicy,
+        fundingShieldThresholdBps: config.limits.fundingShieldThresholdBps,
         openPosition: pos
           ? {
               side: pos.side,
@@ -2089,15 +2142,19 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
 
       // 毒流撤单（立即触发，不受 minQuoteLifeMs 节流，仅冷却受影响单侧）+ 改价防抖 + 同标的互斥择优 + 新挂单
+      const slowKey = slowKeyOfPair(ctx.pairKey, ctx.entropySymbol);
       const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode !== 'enabled';
       const feeUnknown = Boolean(ctx.entropyFeeUnknown) || !Number.isFinite(ctx.entropyMakerFee.netFeeBps);
       const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
+      const nextPairCount = pos ? positions.size : positions.size + 1;
       const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked && !feeUnknown && !hasPendingOffset(ctx.pairKey)
-        && positions.size < config.limits.maxOpen && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd;
-      const otherSymbolPos = otherPositionForSymbol(ctx.entropySymbol, ctx.pairKey);
-      const bestOpenScoreBps = !pos && canOpenBase ? scoreOpenSignal(signal, ctx, adaptiveSnap, nowMs) : null;
+        && nextPairCount <= config.limits.maxOpen && openNotional < config.limits.maxNotionalUsd - 1e-6;
+      const otherSymbolPos = otherPositionForSymbol(slowKey, ctx.pairKey);
+      const bestOpenScoreBps = !pos && canOpenBase && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd
+        ? scoreOpenSignal(signal, ctx, adaptiveSnap, nowMs)
+        : null;
       if (bestOpenScoreBps !== null) {
-        openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestScoreBps: bestOpenScoreBps });
+        openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: slowKey, bestScoreBps: bestOpenScoreBps });
       } else {
         openQuoteScoreByPair.delete(ctx.pairKey);
       }
@@ -2129,6 +2186,11 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               role: ord.role,
               holdRatio: ord.role === 'close' ? posHoldRatio : 0,
               tickBps: tickBpsE,
+              now: nowMs,
+              slowFundingHourly: ctx.entropySpec.fundingHourly,
+              hedgeFundingHourly: ctx.lighterSpec.fundingHourly,
+              fundingShieldPolicy: config.limits.fundingShieldPolicy,
+              fundingShieldThresholdBps: config.limits.fundingShieldThresholdBps,
             });
             if (toxic.toxic) {
               requestCancel(ord, nowMs, toxic.reason ?? '毒流撤单');
@@ -2175,6 +2237,16 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             }
           }
           const ownPartialOpen = Boolean(pos && ord.role === 'open' && pos.entryOrderId === ord.id);
+          const rollingSameSideOpen = Boolean(
+            pairCfg.bboClip
+            && pos
+            && !ownPartialOpen
+            && ord.role === 'open'
+            && pos.side === ord.side
+            && !pos.hedgePending
+            && !pos.closingPending
+            && openNotional + ordRemainingQty * ord.quotePrice <= config.limits.maxNotionalUsd + 1e-6,
+          );
           if (ord.role === 'close') {
             // L084：减仓单豁免 !pairCfg.enabled 与 runtime.halt（与提交门禁同源），但孤儿/超量/在途平仓锁定的减仓单必须立即撤清。
             const orphanOrOversized = !pos
@@ -2186,7 +2258,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
               requestCancel(ord, nowMs, dbPaused ? '写库暂停' : orphanOrOversized ? '减仓挂单与持仓状态不匹配，撤单收敛' : '策略总开关已关闭');
               continue;
             }
-          } else if (!config.on || !pairCfg.enabled || dbPaused || runtime.halt || (pos && !ownPartialOpen) || (!ownPartialOpen && !canOpenBase)) {
+          } else if (!config.on || !pairCfg.enabled || dbPaused || runtime.halt || (pos && !ownPartialOpen && !rollingSameSideOpen) || (!ownPartialOpen && !canOpenBase)) {
             requestCancel(ord, nowMs, dbPaused ? '写库暂停' : !canOpenBase ? '不满足开仓风控或限额条件，撤回开仓单' : '策略已停用或持仓收敛');
             continue;
           }
@@ -2224,8 +2296,14 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           if (config.on && !dbPaused && pos && !pos.hedgePending && !pos.closingPending && !hasOwnActiveOpenOrder(pos)) {
             submitOrder(cand, ctx, signal.predFairE, nowMs);
           }
-        } else if (canOpenBase && !pos && !otherSymbolPos && !sideInCooldown(ctx.pairKey, side, nowMs)) {
-          const otherOpens = otherOpenOrdersForSymbol(ctx.entropySymbol, ctx.pairKey);
+        } else if (
+          canOpenBase
+          && (!pos || (pairCfg.bboClip && pos.side === cand.side && !pos.hedgePending && !pos.closingPending && !activeOrders.has(orderSlotKey(ctx.pairKey, pos.side === 'buy' ? 'sell' : 'buy'))))
+          && openNotional + cand.qty * cand.quotePrice <= config.limits.maxNotionalUsd
+          && !otherSymbolPos
+          && !sideInCooldown(ctx.pairKey, side, nowMs)
+        ) {
+          const otherOpens = otherOpenOrdersForSymbol(slowKey, ctx.pairKey);
           if (otherOpens.length > 0) {
             // 同标的其他配对存在在途开仓单时严禁并发下单；仅当全部已留存满最小驻留期且本配对边际显著更优时发起礼貌让权，待撤清后再挂。
             const ownerPairKey = otherOpens[0]!.pairKey;
@@ -2248,7 +2326,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           let yieldToPeer = false;
           if (bestOpenScoreBps !== null) {
             for (const [peerKey, score] of openQuoteScoreByPair) {
-              if (peerKey === ctx.pairKey || score.entropySymbol !== ctx.entropySymbol) continue;
+              if (peerKey === ctx.pairKey || score.entropySymbol !== slowKey) continue;
               if (!config.pairs[peerKey]?.enabled || positions.has(peerKey)) continue;
               if (nowMs - score.at > SYMBOL_MUTEX_SCORE_TTL_MS) continue;
               if (compareOpenVenueRank(score.bestScoreBps, peerKey, bestOpenScoreBps, ctx.pairKey) < 0) {
@@ -2281,13 +2359,15 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
       const countsBySym = new Map<string, number>();
       for (const ctx of ctxs) {
-        countsBySym.set(ctx.entropySymbol, (countsBySym.get(ctx.entropySymbol) ?? 0) + 1);
+        const sk = slowKeyOfPair(ctx.pairKey, ctx.entropySymbol);
+        countsBySym.set(sk, (countsBySym.get(sk) ?? 0) + 1);
       }
       const scoreByPair = new Map<string, number>();
       const maxAgeMs = config.limits.maxQuoteAgeSec * 1_000;
       const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
       for (const ctx of ctxs) {
-        if ((countsBySym.get(ctx.entropySymbol) ?? 0) < 2) continue;
+        const sk = slowKeyOfPair(ctx.pairKey, ctx.entropySymbol);
+        if ((countsBySym.get(sk) ?? 0) < 2) continue;
         const rawPairCfg = config.pairs[ctx.pairKey] ?? DEFAULT_MAKER_PAIR;
         const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode !== 'enabled';
         const feeUnknown = Boolean(ctx.entropyFeeUnknown) || !Number.isFinite(ctx.entropyMakerFee.netFeeBps);
@@ -2321,18 +2401,22 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           lighterSpec: ctx.lighterSpec,
           entropyMakerNetFeeBps: ctx.entropyMakerFee.netFeeBps,
           lighterTakerFeeBps: ctx.lighterTakerFeeBps,
+          fundingShieldPolicy: config.limits.fundingShieldPolicy,
+          fundingShieldThresholdBps: config.limits.fundingShieldThresholdBps,
           openPosition: null,
         });
         const bestScore = scoreOpenSignal(preview, ctx, adaptiveSnap, nowMs);
         if (bestScore !== null) {
           scoreByPair.set(ctx.pairKey, bestScore);
-          openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: ctx.entropySymbol, bestScoreBps: bestScore });
+          openQuoteScoreByPair.set(ctx.pairKey, { at: nowMs, entropySymbol: sk, bestScoreBps: bestScore });
         } else {
           openQuoteScoreByPair.delete(ctx.pairKey);
         }
       }
       const ordered = [...ctxs].sort((a, b) => {
-        if (a.entropySymbol !== b.entropySymbol) return a.entropySymbol < b.entropySymbol ? -1 : 1;
+        const skA = slowKeyOfPair(a.pairKey, a.entropySymbol);
+        const skB = slowKeyOfPair(b.pairKey, b.entropySymbol);
+        if (skA !== skB) return skA < skB ? -1 : 1;
         const sa = scoreByPair.get(a.pairKey) ?? -Infinity;
         const sb = scoreByPair.get(b.pairKey) ?? -Infinity;
         return compareOpenVenueRank(sa, a.pairKey, sb, b.pairKey);
@@ -2358,7 +2442,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       for (const order of [...activeOrders.values()]) {
         const ctx = lookupContext(order.pairKey);
         if (ctx?.entropyDepth) {
-          recordEntropyBook(order.entropySymbol, ctx.entropyDepth, ctx.entropyMedianLagMs);
+          recordEntropyBook(slowKeyOfPair(order.pairKey, order.entropySymbol), ctx.entropyDepth, ctx.entropyMedianLagMs);
         }
         advanceOrder(order, ctx, nowMs);
       }

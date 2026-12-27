@@ -442,6 +442,7 @@ export function ApyxAlertsPanel({ summary, onExpired, onSaved }: Props) {
             type="button"
             className="button primary"
             disabled={disabledSave}
+            title={!data ? '正在读取监控设置' : !data.storageAvailable ? (data.storageError ?? '数据库不可用，暂时无法保存') : !dirty ? '设置未修改' : (saving || reloading) ? '正在同步设置' : undefined}
             data-busy={saving ? '' : undefined}
             onClick={() => void save()}
           >

@@ -5,10 +5,11 @@ import { DEFAULT_SETTINGS, parseSettings } from '../../src/mev/risk.ts';
 import {
   BOOLEAN_SETTING_FIELDS, DEFAULT_ETH_BUILDERS, MEV_TABS, OPTIONAL_ETH_BUILDERS, SETTING_FIELDS, SETTING_GROUPS,
   TX_STATUS_LABELS, age, bps, compactUsd, commitSettingsSave, editSettingsSync, eth, explorerAddress, explorerTx,
-  feePercent, hasBuilderEndpoint, initSettingsSync, mevHref, outcomeTone, receiveServerSettings, revertSettingsSync,
-  settingsChanged, settingsForm, settingsRequest, shortAddress, startBlocker, startConfirmText, startSnapshotUnchanged,
-  summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, REDEPLOY_AFTER_MS, deployBlocker,
-  deployConfirmText, insecurePage, resetConfirmText, setupRequest,
+  feePercent, hasBuilderEndpoint, initSettingsSync, mevDeployActionBlocker, mevHref, mevSettingsSaveBlocker,
+  mevStartActionBlocker, mevStopActionBlocker, mevTokenAddBlocker, mevWriteBlocker, outcomeTone, receiveServerSettings,
+  revertSettingsSync, settingsChanged, settingsForm, settingsRequest, shortAddress, startBlocker, startConfirmText,
+  startSnapshotUnchanged, summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, REDEPLOY_AFTER_MS,
+  deployBlocker, deployConfirmText, insecurePage, resetConfirmText, setupRequest,
 } from '../src/mev/mev-form.ts';
 import { DEFAULT_ETH_BUILDERS as SERVER_DEFAULT_ETH_BUILDERS, OPTIONAL_ETH_BUILDERS as SERVER_OPTIONAL_ETH_BUILDERS } from '../../src/eth/endpoints.ts';
 import { REDEPLOY_AFTER_MS as SERVER_REDEPLOY_AFTER_MS } from '../../src/mev/setup.ts';
@@ -318,4 +319,34 @@ test('P1-18 summarizeTodayProfits 区分空利润、全缺价（显 — 非 $0.0
 test('P3-4 契约守门：前端 MEV 默认与可选 Builder 端点清单与后端 src/eth/endpoints.ts 严格一致', () => {
   assert.deepEqual(DEFAULT_ETH_BUILDERS, SERVER_DEFAULT_ETH_BUILDERS);
   assert.deepEqual(OPTIONAL_ETH_BUILDERS, SERVER_OPTIONAL_ETH_BUILDERS);
+});
+
+test('P2-15 MEV 禁用按钮动态阻断原因：可用时返回 null，禁用时给出具体原因', () => {
+  const ready = view();
+  assert.equal(mevWriteBlocker(ready.worker, false), null);
+  assert.match(mevWriteBlocker(ready.worker, true) ?? '', /刷新失败|离线/);
+  assert.match(mevWriteBlocker({ ...ready.worker, status: 'incompatible' }, false) ?? '', /协议版本不兼容/);
+  assert.match(mevWriteBlocker({ ...ready.worker, mode: 'remote', status: 'offline' }, false) ?? '', /离线|已过期/);
+  assert.match(mevWriteBlocker({ ...ready.worker, mode: 'remote', stale: true }, false) ?? '', /离线|已过期/);
+
+  assert.equal(mevStartActionBlocker(ready, false, null), null);
+  assert.equal(mevStartActionBlocker(ready, false, 'start'), '正在开启实盘');
+  assert.equal(mevStartActionBlocker(ready, false, 'settings'), '另一项操作进行中');
+  assert.match(mevStartActionBlocker(view({ lagging: true }), false, null) ?? '', /区块落后/);
+
+  assert.equal(mevStopActionBlocker(ready.worker, null), null);
+  assert.equal(mevStopActionBlocker(ready.worker, 'stop'), '正在停止实盘');
+  assert.match(mevStopActionBlocker({ status: 'incompatible' }, null) ?? '', /协议版本不兼容/);
+
+  assert.equal(mevSettingsSaveBlocker({ dirty: false, busy: null, worker: ready.worker, refreshFailed: false }), '尚未修改参数');
+  assert.equal(mevSettingsSaveBlocker({ dirty: true, busy: null, worker: ready.worker, refreshFailed: false }), null);
+  assert.equal(mevSettingsSaveBlocker({ dirty: true, busy: 'settings', worker: ready.worker, refreshFailed: false }), '正在保存参数');
+
+  assert.match(mevTokenAddBlocker({ address: '', busy: null, worker: ready.worker, refreshFailed: false }) ?? '', /请先输入/);
+  assert.match(mevTokenAddBlocker({ address: '0x123', busy: null, worker: ready.worker, refreshFailed: false }) ?? '', /40 位十六进制/);
+  assert.equal(mevTokenAddBlocker({ address: OPERATOR, busy: null, worker: ready.worker, refreshFailed: false }), null);
+
+  assert.equal(mevDeployActionBlocker({ stage: 'wallet', wallet: { eth: 0.1, nonce: 0 }, rpcError: null }, false, null), null);
+  assert.equal(mevDeployActionBlocker({ stage: 'wallet', wallet: { eth: 0.1, nonce: 0 }, rpcError: null }, false, 'deploy'), '正在提交部署请求');
+  assert.match(mevDeployActionBlocker({ stage: 'wallet', wallet: { eth: 0, nonce: 0 }, rpcError: null }, false, null) ?? '', /还没有 ETH/);
 });

@@ -3403,3 +3403,231 @@ test('全局风险总览：已人工确认的历史 attention 任务不计入待
   assert.equal(pendingNative.state, 'attention');
   assert.equal(pendingNative.level, 'danger');
 });
+
+test('P0-2: 全局风险总览纳入 DEX M2 maker 实盘、double-maker 与 orderBench 未决探针，且观察盘严格隔离零敞口', async () => {
+  const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+
+  // 1) M1 observe 观察盘开启并持模拟仓 -> 不计入实盘开启，也不计入符号风险敞口
+  const observeOnly = await collectGlobalRiskOverview({
+    now: () => now,
+    dexRead: async () => ({
+      live: { settings: { on: false }, halt: null, positions: [] },
+      scalp: null,
+      arb: { config: { enabled: false }, liveOn: false, liveHalt: null },
+      maker: {
+        mode: 'observe',
+        on: true,
+        liveActive: false,
+        halt: null,
+        dbPaused: false,
+        activeOrderCount: 3,
+        pendingReconcileCount: 0,
+        attentionCount: 0,
+        adlUnresolvedCount: 0,
+        positionCount: 0,
+        positions: [],
+      },
+      doubleMaker: { config: { enabled: false }, activeOrderCount: 0, pendingCount: 0, attentionCount: 0, positionCount: 0, positions: [] },
+      orderBench: { activeRunId: null, pendingCount: 0, storageError: null },
+    }),
+  });
+  const dexObserve = observeOnly.strategies.find(s => s.key === 'dex')!;
+  assert.equal(dexObserve.state, 'idle');
+  assert.equal(observeOnly.risk.symbolExposures.length, 0);
+
+  // 2) M2 maker 实盘残腿 + double-maker 单腿敞口 + orderBench 未决探针 -> 精确聚合敞口、attentionCount 与 pendingCount
+  const liveOverview = await collectGlobalRiskOverview({
+    now: () => now,
+    dexRead: async () => ({
+      live: { settings: { on: false }, halt: null, positions: [] },
+      scalp: null,
+      arb: { config: { enabled: false }, liveOn: false, liveHalt: null },
+      maker: {
+        mode: 'live',
+        on: true,
+        liveActive: true,
+        halt: null,
+        dbPaused: false,
+        activeOrderCount: 1,
+        pendingReconcileCount: 1,
+        attentionCount: 1,
+        adlUnresolvedCount: 0,
+        positionCount: 1,
+        positions: [{
+          id: 'mk-pos-1',
+          pairKey: 'lighter:NVDA|entropy:NVDA',
+          symbol: 'NVDA',
+          side: 'buy',
+          slowVenue: 'entropy',
+          slowSymbol: 'NVDA',
+          hedgeVenue: 'lighter',
+          hedgeSymbol: 'NVDA',
+          qty: 10,
+          hedgedQty: 6,
+          entryPriceE: 200,
+          entryPriceL: 200,
+          notionalUsd: 2_000,
+          attention: true,
+        }],
+      },
+      doubleMaker: {
+        config: { enabled: true },
+        activeOrderCount: 2,
+        pendingCount: 1,
+        attentionCount: 1,
+        positionCount: 1,
+        positions: [{
+          pairKey: 'xyz:GOLD|lighter:GOLD',
+          symbol: 'GOLD',
+          hlVenue: 'xyz',
+          lighterVenue: 'lighter',
+          hlQty: 2,
+          lighterQty: -1,
+          hlNotionalUsd: 6_000,
+          lighterNotionalUsd: 3_000,
+          phase: 'passive_rebalance',
+          unhedged: true,
+        }],
+      },
+      orderBench: { activeRunId: null, pendingCount: 2, storageError: null },
+    }),
+  });
+  const dexLive = liveOverview.strategies.find(s => s.key === 'dex')!;
+  assert.equal(dexLive.state, 'attention');
+  assert.equal(dexLive.level, 'danger');
+  assert.equal(dexLive.attentionCount, 2);
+  assert.equal(dexLive.pendingCount, 4);
+  const nvdaExp = liveOverview.risk.symbolExposures.find(s => s.symbol === 'NVDA')!;
+  assert.equal(nvdaExp.longNotionalUsd, 2_000);
+  assert.equal(nvdaExp.shortNotionalUsd, 1_200);
+  assert.equal(nvdaExp.netDeltaUsd, 800);
+  const goldExp = liveOverview.risk.symbolExposures.find(s => s.symbol === 'GOLD')!;
+  assert.equal(goldExp.longNotionalUsd, 6_000);
+  assert.equal(goldExp.shortNotionalUsd, 3_000);
+  assert.equal(goldExp.netDeltaUsd, 3_000);
+});
+
+test('Quant P1-10: Bybit inverse 反向合约按 USD 名义额精确折算（BTCUSD +$100k / XRPUSD -$60k -> 净 +$40k、总 $160k），无法折算时执行 markMissing (L228)', async () => {
+  const now = Date.UTC(2026, 11, 27, 12, 0, 0);
+  const fetchedAt = new Date(now).toISOString();
+  const invOverview = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => null,
+      dailyChanges: async () => null,
+      cachedPositions: async () => ({
+        exchanges: [{
+          id: 'bybit',
+          accounts: [{
+            id: 'bybit-inv-1',
+            configured: true,
+            scopes: [{
+              id: 'inverse',
+              status: 'live',
+              fetchedAt,
+              positions: [
+                {
+                  symbol: 'BTCUSD',
+                  side: 'long',
+                  quantity: '100000',
+                  quantityUnit: 'USD',
+                  contractSize: '1',
+                  notional: '1',
+                  notionalCurrency: 'BTC',
+                  markPrice: '100000',
+                  priceCurrency: 'USD',
+                },
+                {
+                  symbol: 'XRPUSD',
+                  side: 'short',
+                  quantity: '60000',
+                  quantityUnit: 'USD',
+                  contractSize: '1',
+                  notional: '120000',
+                  notionalCurrency: 'XRP',
+                  markPrice: '0.5',
+                  priceCurrency: 'USD',
+                },
+              ],
+            }],
+          }],
+        }],
+      }),
+    },
+  });
+
+  const btc = invOverview.risk.symbolExposures.find(s => s.symbol === 'BTC')!;
+  assert.ok(btc, 'BTCUSD 应归一为 BTC 敞口桶');
+  assert.equal(btc.longNotionalUsd, 100_000);
+  assert.equal(btc.netDeltaUsd, 100_000);
+  assert.equal(btc.level, 'danger');
+
+  const xrp = invOverview.risk.symbolExposures.find(s => s.symbol === 'XRP')!;
+  assert.ok(xrp, 'XRPUSD 应归一为 XRP 敞口桶');
+  assert.equal(xrp.shortNotionalUsd, 60_000);
+  assert.equal(xrp.netDeltaUsd, -60_000);
+  assert.equal(xrp.level, 'warn');
+
+  assert.equal(invOverview.risk.totalGrossNotionalUsd, 160_000);
+  assert.equal(invOverview.risk.totalNetDeltaUsd, 40_000);
+
+  // 无法折算 USD 的异币种持仓（无 USD quantityUnit 且缺 USD markPrice）：不得当 USD 数值入账，必须调用 markMissing 置 partial/warn 并记入 missingSources
+  const unconvertiblePayload = {
+    exchanges: [{
+      id: 'okx',
+      accounts: [{
+        id: 'ext-coin-1',
+        configured: true,
+        scopes: [{
+          id: 'SWAP',
+          status: 'live',
+          fetchedAt,
+          positions: [{
+            symbol: 'SOL-BTC-SWAP',
+            side: 'short',
+            quantity: '10',
+            quantityUnit: 'SOL',
+            notional: '0.02',
+            notionalCurrency: 'BTC',
+            markPrice: '0.002',
+            priceCurrency: 'BTC',
+          }],
+        }],
+      }],
+    }],
+  };
+  const unconvertible = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => null,
+      dailyChanges: async () => null,
+      cachedPositions: async () => unconvertiblePayload,
+    },
+  });
+  assert.equal(unconvertible.risk.symbolExposures.find(s => s.symbol === 'SOL'), undefined, '无法折算的异币种持仓不得把币本位 0.02 伪造成 USD 入账');
+  assert.ok(unconvertible.risk.dataQuality.missingSources.includes('资产非美元持仓折算价'), '无法折算的异币种持仓必须诚实记入 missingSources');
+
+  // 同时配一笔已知 SOL 多腿使 SOL 桶存在，检验 markMissing(SOL) 将 partial 置 true、hedgeRatioPct 置 null 且 level 至少 warn（L228）
+  const withKnownSol = await collectGlobalRiskOverview({
+    now: () => now,
+    nativeState: () => ({
+      rules: [],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [],
+        unmatched: [{ symbol: 'SOL', venue: 'binance', side: 'long', notional: 500, manual: true }],
+        accounts: [],
+      },
+    }),
+    asset: {
+      ledger: async () => null,
+      dailyChanges: async () => null,
+      cachedPositions: async () => unconvertiblePayload,
+    },
+  });
+  const solBucket = withKnownSol.risk.symbolExposures.find(s => s.symbol === 'SOL')!;
+  assert.equal(solBucket.partial, true);
+  assert.equal(solBucket.hedgeRatioPct, null, 'L228: markMissing 后对冲率必须置 null 不伪造完整度');
+  assert.equal(solBucket.level, 'warn');
+});

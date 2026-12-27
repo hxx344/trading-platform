@@ -1104,6 +1104,7 @@ export interface ScalpLiveView {
   config: ScalpLiveConfig;
   presets: readonly ScalpPreset[];
   halt: string | null;
+  haltSeq?: number;
   paused: Record<string, string>;
   cooldown: Record<string, number>;
   errors: Record<string, number>;

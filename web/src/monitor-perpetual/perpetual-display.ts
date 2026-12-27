@@ -25,6 +25,12 @@ export function createPerpetualDisplay({ onData, interval = () => PERPETUAL_DISP
     onData(snapshot);
   };
   const reset = () => { clear(); latest = null; publishedAt = null; };
+  const takePending = (): PerpetualSnapshot | null => {
+    clear();
+    const pending = latest;
+    latest = null;
+    return pending;
+  };
   return {
     accept(snapshot: PerpetualSnapshot) {
       if (stopped) return;
@@ -35,6 +41,7 @@ export function createPerpetualDisplay({ onData, interval = () => PERPETUAL_DISP
     },
     flush,
     reset,
+    takePending,
     stop() { stopped = true; reset(); },
   };
 }

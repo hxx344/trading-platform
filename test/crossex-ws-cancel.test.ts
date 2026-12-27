@@ -89,7 +89,7 @@ for (const leg of ['GATE', 'BINANCE'] as const) {
           assert.ok(read > checked && read < end, note);
         }
       } else {
-        assert.match(job.status, /^(review|paused)$/, note);
+        assert.match(job.status, kind === 'kill' ? /^(review|stopped)$/ : /^(review|paused)$/, note);
         assert.doesNotMatch(result, /复查通过/);
         if (kind === 'persistent') {
           assert.equal(attempts, gate ? 6 : 3, note);
@@ -196,7 +196,7 @@ for (const kind of ['network', 'not-found', '503', 'filled', 'auth', 'wrong-id',
         ? ['FILLED', 'FILLED'] : ['CANCELLED', 'FILLED', 'FILLED']);
       assert.equal(f.flags.cancels, 1);
     } else {
-      assert.match(job.status, /^(review|paused)$/);
+      assert.match(job.status, kind === 'kill' ? /^(review|stopped)$/ : /^(review|paused)$/);
       assert.equal(f.orders.length - before, 1);
       assert.doesNotMatch(job.pushChecks[0].result, /复查通过/);
       if (kind === 'persistent') assert.ok(job.pending);
@@ -669,7 +669,7 @@ for (const kind of [
       if (kind === 'short-fill') assert.equal(job.done, '4');
       return;
     }
-    assert.equal(job.status, 'paused', job.message);
+    assert.equal(job.status, kind === 'kill' ? 'stopped' : 'paused', job.message);
     if (kind === 'partial' || kind === 'zero') {
       assert.match(job.message, /未找到原单/);
       assert.deepEqual(hedges.map(o => o.qty), kind === 'zero' ? [] : ['4']);

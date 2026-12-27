@@ -228,3 +228,30 @@
 - 不修改 `asset.sqlite` 数据库结构，动态复用绝不向 `connections` 表写入任何明文或密文凭据。
 - 不向只读令牌开放 `/api/credential-reuse`（GET/POST 均返回 `403`）。
 - 不更改 `#/crossex` 页面原有的 Gate 倒数保证金率展示口径。
+
+---
+
+## 8. DEX 双边/预测挂单急停闭环与反向合约资产敞口折算（2026-12-27，R3，回滚版本 v0.392.2）
+
+### 8.1 要改变的用户可见行为
+1. **全局急停覆盖 DEX `double-maker` 与免会话冲突 M2 `maker` 撤清确认（P0-2）**：
+   - 触发全局急停时，`cockpit-wiring.ts` 同步读取 `GET double-maker`，若 `double-maker` 已启用或存在活跃/未决委托，发送 `POST double-maker/config { enabled: false }` 驱动在簿开仓单立即撤销，并通过 `confirmStopCount` 轮询确认无残留活跃/未决委托；未撤清或超时一律报 `status: 'unknown'`（`allConfirmedStopped = false`）。
+   - 当 `GET maker` 超时/失败（`makerMissing === true`）或缺少会话字段时，急停改调免浏览器 `sessionId` 冲突的 `POST maker/stop { emergency: true }`（不再误调 `POST maker/config { on: false }` 触发 409 `session_conflict`），且等待实盘撤单完成并轮询确认实盘活跃挂单与 `pendingReconcilePairs` 清零，未撤清报 `unknown`。
+2. **总览驾驶舱纳入 DEX M2 `maker`、`double-maker` 与 `order-bench`（P0-2）**：
+   - `GET /api/risk/overview` 从 DEX `overview-summary` / `report-summary` 聚合 M2 实盘 `maker`、`double-maker` 与 `order-bench` 的运行态、熔断态、在途/待核委托计数（`pendingCount`）、待人工/单腿/ADL 异常计数（`attentionCount`）及双腿实盘名义敞口（观察盘模式不计入实盘敞口）。
+3. **资产持仓兜底分支的反向合约 USD 名义额折算与缺失标记（Quant P1-10，L228）**：
+   - `global-risk.ts` 在消费 `cachedAssetPositions` 补齐未被自动策略占用的交易所持仓时，严格核验 `notionalCurrency` 是否为 USD/稳定币口径；对 Bybit `inverse` 等币本位反向合约（`quantityUnit === 'USD'`，`notionalCurrency` 为标的币种），采用 `|quantity| × contractSize` 的真实 USD 名义额，或按有效的 USD 口径 `markPrice` 折算；若既非 USD 名义额又无法折算为 USD，则调用 `exposure.markMissing(sym)` 将该标的标为 `partial: true`（至少 `warn`），绝不把标的币数量误作美元名义额。
+
+### 8.2 影响面与待改文件
+- `src/service/cockpit-wiring.ts`（DEX 急停 `double-maker` 关停轮询确认与 `maker/stop` 免会话冲突急停路径，严守不导入 `src/varlighter/**`）。
+- `src/service/global-risk.ts`（DEX `maker` / `doubleMaker` / `orderBench` 只读聚合与资产兜底分支 `notionalCurrency` / 反向合约 USD 折算及 `markMissing`）。
+- `src/varlighter/{engine,maker-engine,maker-paper}.ts` 与 `src/dex/host.ts`（`overviewSummary` / `reportSummary` 补充字段、`maker/stop` 应急停机与撤单等待、`double-maker/config` 关停即时驱动撤单）。
+- `test/{kill-switch-confirmation,global-risk}.test.ts` 与 `docs/{global-risk,dexspread,varlighter}.md`。
+
+### 8.3 失败路径与回滚版本
+- **失败路径**：DEX 任一子策略停机写入失败报 `failed`；IPC 应答丢失、`GET maker` / `GET double-maker` 持续不可达、或在有界轮询窗口内仍有在途/待核实盘挂单未撤清时一律报 `unknown`（`allConfirmedStopped = false`）；资产反向合约缺 USD 数量与 USD 标记价时诚实记入 `exposure.markMissing(sym)`，不静默填 0。
+- **回滚版本**：**`v0.392.2`**（同时兼容 `v0.392.1` 与 `v0.391.2`）。不修改 `risk-control.sqlite`、`asset.sqlite`、`varlighter.sqlite` 表结构，也不修改 `config.json` / `secrets.json` 键集合，可直接无损回退。
+
+### 8.4 范围外事项
+- 全局急停不自动对 DEX 已成交持仓发起市价强平，仅关停自动策略并撤销在簿挂单。
+- 不新增外网请求，`GET /api/risk/overview` 保持 100% 本地内存/IPC 有界只读。

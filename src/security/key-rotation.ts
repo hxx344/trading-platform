@@ -327,7 +327,7 @@ export function createKeyRotationTracker(
     },
 
     dueReminders(send?: (text: string) => void): string[] {
-      refreshDiscovery(true);
+      refreshDiscovery(false);
       const at = now();
       const rows = selectAll.all().map(mapRotationRow).filter(row => !RETIRED_AUTO_KEY_IDS.has(row.id));
       const texts: string[] = [];

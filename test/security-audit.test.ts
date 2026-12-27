@@ -5,7 +5,10 @@
 // - 只追加 SHA-256 哈希链防篡改 verifyChain()、多维筛选、CSV 公式注入中和、密钥/密码/私钥/Webhook 零泄露；
 // - 密钥与热钱包轮换元数据发现、超期按周期去重飞书提醒、只读令牌全 403 与前端纯逻辑单测。
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { request as httpRequest } from 'node:http';
 import net from 'node:net';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,7 +30,7 @@ import { crossExTradeRequests } from '../src/crossex/module.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
 import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { bindAccounts, createHarness } from './harness.ts';
-import { FREE_FAILURES, hashPassword, parsePasswordHash } from '../src/login-password.ts';
+import { FREE_FAILURES, GLOBAL_LOGIN_LIMITS, hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import { analyticsHttp } from '../src/service/analytics/http.ts';
 import { cockpitHttp } from '../src/service/cockpit-http.ts';
@@ -36,7 +39,11 @@ import { assembleExecutorModules, SERVICE_MODULE_KEYS } from '../src/service/exe
 import { independentTradeRequestReaders } from '../src/service/independent-trade-requests.ts';
 import { buildServiceModuleManifest, type ModuleManifestInput } from '../src/service/module-registry.ts';
 import { prepareObserverModules } from '../src/service/observer-modules.ts';
-import { createSecurityRuntime } from '../src/service/security-wiring.ts';
+import { createControl } from '../src/control/main.ts';
+import { isNonAuditedWriteRoute } from '../src/http.ts';
+import { isDisplayRead } from '../src/read-view.ts';
+import { KEY_ROTATION_CHECK_MS } from '../src/service/runtime-assembly.ts';
+import { createSecurityRuntime, discoverRuntimeKeyMetadata } from '../src/service/security-wiring.ts';
 import { tradeRequestStatusHttp, tradeRequestWriteDomain } from '../src/trade-request-http.ts';
 import { tradeRequestWritePath, type TradeRequestStatusReaders } from '../src/trade-request.ts';
 import {
@@ -1447,6 +1454,75 @@ test('R3-P1-1 & P2-1: 补齐 7 个高危写接口 Step-Up 白名单与密钥轮�
   }
 });
 
+test('一次动态码分别校验交易、调杠杆、策略编辑，按用途与时间独立拒绝', async t => {
+  const dir = makeDir();
+  let at = 1_700_000_000_000;
+  const rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => at, log() {} });
+  t.after(() => { rt.close(); removeTempDir(dir); });
+  const step = rt.stepUp;
+  const auth = { sessionId: 's', ipKey: 'client', scope: 'trade', tradingSetup: true } as const;
+  await assert.rejects(step.issue({ ...auth, password: PASSWORD }), { code: 'trading_setup_unavailable' });
+  const { secretBase32 } = rt.totp.beginSetup('s');
+  await rt.totp.confirmSetup('s', generateTotp(secretBase32, at));
+  const code = generateTotp(secretBase32, at += 30_000);
+  for (const scope of ['risk', 'standard', 'disable', 'regenerate', 'update'] as const) {
+    await assert.rejects(step.issue({ ...auth, scope, code }), { code: 'trading_setup_unavailable' });
+  }
+  const issued = await step.issue({ ...auth, code });
+  assert.equal(issued.method, 'totp');
+  assert.ok(issued.tradingSetup);
+  const { leverage, strategy } = issued.tradingSetup;
+  const tokens = [issued.token, leverage.token, strategy.token];
+  assert.equal(new Set(tokens).size, 3);
+  assert.equal(step.status('s').sessionStepUpExpiresAt, null, '组合不得产生凭据等管理授权');
+  assert.equal(step.status('s').tradingMode, null);
+  assert.deepEqual([issued.ttlMs, leverage.ttlMs, strategy.ttlMs], [300_000, 1_800_000, 300_000]);
+  await assert.rejects(step.issue({ ...auth, code }), { code: 'step_up_failed' });
+  const allowed = (path: string, token: string, controlAction?: unknown, sessionId = 's') =>
+    step.checkWrite({ method: 'POST', path, token, controlAction, sessionId }).ok;
+  const trade = '/api/crossex/start', risk = '/api/crossex/leverage', control = '/api/crossex/control';
+  const rule = '/api/oil/rules/' + randomUUID();
+  const matrix: [string, string | undefined, string?][] = [
+    [trade, issued.token], [control, issued.token, 'pause'], [risk, leverage.token],
+    [control, strategy.token, 'edit-plan'], [rule + '/update', strategy.token],
+    ['/api/exdiv-arb/bitget-koru/config', strategy.token], ['/api/apyx/exec/config', strategy.token],
+    [control, undefined, 'reconcile'], [control, undefined, 'handoff'], [control, undefined],
+    ...[rule + '/delete', rule + '/reset', '/api/crossex/portfolio', '/api/crossex/rebalance-config',
+      '/api/crossex/settle-leverage', '/api/risk/l205/quotas', '/api/exdiv-arb/settings', '/api/apyx/flash-loop/config',
+      '/api/crossex/setup', '/api/apyx/exec/wallet/approve', '/api/asset/evm-wallets/key', '/api/read-token/generate',
+      '/api/security/settings', '/api/security/totp/disable', '/api/security/totp/regenerate-recovery',
+      '/api/update/apply'].map((path): [string, undefined] => [path, undefined]),
+  ];
+  for (const [path, expected, action] of matrix) {
+    for (const candidate of [path, tradeRequestWritePath(path as `/api/${string}`)]) {
+      for (const token of tokens) {
+        assert.equal(allowed(candidate, token, action), token === expected, candidate + ' ' + (action ?? ''));
+        assert.equal(allowed(candidate, token, action, 'other'), false);
+      }
+    }
+  }
+  at += 299_999;
+  assert.ok(allowed(trade, issued.token) && allowed(control, strategy.token, 'edit-plan'));
+  at++;
+  assert.equal(allowed(trade, issued.token), false);
+  assert.equal(allowed(control, strategy.token, 'edit-plan'), false);
+  at += 1_499_999;
+  assert.equal(allowed(risk, leverage.token), true);
+  at++;
+  assert.equal(allowed(risk, leverage.token), false);
+
+  const password = { ...auth, password: PASSWORD };
+  for (const revoke of [() => step.revokeSession('s'), () => step.setRequireWithout2fa(true)]) {
+    const fresh = await step.issue(password);
+    const pending = step.issue(password);
+    revoke();
+    await assert.rejects(pending, { code: 'step_up_revoked' });
+    assert.equal(allowed(trade, fresh.token), false);
+    assert.equal(allowed(risk, fresh.tradingSetup!.leverage.token), false);
+    assert.equal(allowed(control, fresh.tradingSetup!.strategy.token, 'edit-plan'), false);
+  }
+});
+
 test('交易模式按会话、浏览器和用途隔离，30 分钟空闲、6 小时绝对到期与在途撤销', async t => {
   const dir = makeDir();
   let at = 1_700_000_000_000;
@@ -1719,8 +1795,12 @@ test('CrossEx 任务控制按动作分级，人工结清不沿用交易模式，
     headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...(token ? { [STEP_UP_HEADER]: token } : {}) },
   });
   const stepPath = '/api/security/step-up';
+  assert.equal((await post(stepPath, { password: PASSWORD, scope: 'trade', tradingSetup: 'yes' })).status, 400);
+  assert.equal((await post(stepPath, { password: PASSWORD, scope: 'standard', tradingSetup: true })).status, 400);
+  assert.equal((await post(stepPath, { password: PASSWORD, scope: 'trade', tradingSetup: true, scopes: ['standard'] })).status, 400);
   const mode = await post(stepPath, { password: PASSWORD, scope: 'trade', tradingMode: true });
   assert.equal(mode.status, 200);
+  assert.equal((await mode.json() as { tradingSetup?: unknown }).tradingSetup, undefined);
   cookie += '; ' + mode.headers.get('set-cookie')!.split(';')[0];
   for (const action of ['stop', 'pause', 'resume', 'resume-hedge']) {
     const body = { requestId: 'sample-' + action, action, jobId: 'test' };
@@ -1740,6 +1820,20 @@ test('CrossEx 任务控制按动作分级，人工结清不沿用交易模式，
   const short = await (await post(stepPath, { password: PASSWORD })).json() as { token: string };
   assert.equal((await post(numbered, { requestId: 'review', action: 'handoff' }, short.token)).status, 200);
   assert.equal(commands.length, 5);
+  const bundle = await post(stepPath, { password: PASSWORD, scope: 'trade', tradingMode: true, tradingSetup: true });
+  assert.equal(bundle.status, 200);
+  cookie = cookie.split(';')[0] + '; ' + bundle.headers.get('set-cookie')!.split(';')[0];
+  const issued = await bundle.json() as import('../src/security/types.ts').StepUpIssueReply;
+  assert.equal(issued.token, '', '交易模式不返回可复用的交易令牌');
+  assert.equal(issued.tradingMode, true);
+  const token = issued.tradingSetup!.strategy.token;
+  assert.equal((await post(numbered, { requestId: 'edit', action: 'edit-plan' }, token)).status, 200);
+  for (const action of ['handoff', 'archive-missing', 'resolve-conflict', 'reconcile', 'edit-plan ']) {
+    assert.equal((await post(numbered, { requestId: 'other', action }, token)).status, 403);
+  }
+  assert.equal(commands.length, 6);
+  const audit = JSON.stringify(rt.audit.query({ limit: 100 }));
+  assert.ok(!audit.includes(token) && !audit.includes(issued.tradingSetup!.leverage.token));
 });
 
 test('关闭 2FA 与重置恢复码逐次验证、限定用途、同步消费且不能合并弹窗', async t => {
@@ -1847,7 +1941,7 @@ test('写请求未响应前客户端提前断连仍记录单条 aborted 错误�
     await new Promise<void>((resolve, reject) => {
       const socket = net.connect({ host: '127.0.0.1', port }, () => {
         socket.write(
-          `POST /api/preview HTTP/1.1\r\n`
+          `POST /api/confirm HTTP/1.1\r\n`
           + `Host: 127.0.0.1:${port}\r\n`
           + `Cookie: ${cookie}\r\n`
           + `Content-Type: application/json\r\n`
@@ -1868,7 +1962,7 @@ test('写请求未响应前客户端提前断连仍记录单条 aborted 错误�
     while (security.audit.head().totalEntries <= before && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
-    const entries = security.audit.query({ q: '/api/preview', limit: 10 }).items.filter(e => e.path === '/api/preview');
+    const entries = security.audit.query({ q: '/api/confirm', limit: 10 }).items.filter(e => e.path === '/api/confirm');
     assert.equal(entries.length, 1, '客户端提前断连必须记录且仅记录一条审计日志');
     assert.equal(entries[0]!.statusCode, 0);
     assert.equal(entries[0]!.outcome, 'error');
@@ -2627,6 +2721,7 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
       // 只读路径或路由前缀/辅助常量（非写路由）
       '/api/', '/api/ready', '/api/session', '/api/read-token', '/api/read-token/', '/api/read-token/self',
       '/api/shell', '/api/state', '/api/host', '/api/status', '/api/update', '/api/security/', '/api/crossex/control',
+      '/api/var-screener/watch',
     ]);
     const unexpectedCore = [...coreApiLiterals].filter(p => !knownCoreLiterals.has(p));
     assert.deepEqual(
@@ -3281,5 +3376,405 @@ test('Issue #268: 真实 HTTP 门禁验证（补齐高危路由无令牌/错会�
   const dump = JSON.stringify(auditView);
   for (const secret of [PASSWORD, secretBase32, confirmTotp, tradeModeTotp, stdTotp, passToken, stdToken]) {
     assert.equal(dump.includes(secret), false, `审计日志不得泄露敏感凭据/令牌：${secret}`);
+  }
+});
+
+test('P1-1: isNonAuditedWriteRoute 与 EXEMPT_WRITE_ROUTES 严格同步，只读轮询/心跳与未变更 watch 不刷审计链', async () => {
+  // 1. 契约一致性：每条 EXEMPT_WRITE_ROUTES 静态路径的免审计判定必须与 readonly_query / readonly_preview / trading_mode_activity / isDisplayRead 完全等价。
+  for (const rule of EXEMPT_WRITE_ROUTES) {
+    const samplePath = typeof rule.path === 'string'
+      ? rule.path
+      : rule.id.startsWith('oil:rules_')
+        ? `/api/oil/rules/${SAMPLE_UUID}/${rule.id.endsWith('_observe') ? 'observe' : 'stop'}`
+        : rule.id === 'options:ai_proposal_ignore'
+          ? '/api/options/ai/proposals/0123456789abcdef/ignore'
+          : '/api/daily-report/reports/2026-12-27-auto/resend';
+    const shouldSkip = isDisplayRead(rule.method, samplePath)
+      || samplePath === '/api/security/trading-mode/activity'
+      || rule.reason === 'readonly_query'
+      || rule.reason === 'readonly_preview';
+    assert.equal(
+      isNonAuditedWriteRoute(rule.method, samplePath),
+      shouldSkip,
+      `豁免路由 ${rule.id} (${rule.method} ${samplePath}, reason=${rule.reason}) 免审计判定不一致`,
+    );
+  }
+  // 高危写路由绝不可被误标为免审计
+  for (const entry of HIGH_RISK_POLICY_ENTRIES) {
+    if (typeof entry.path === 'string') {
+      assert.equal(isNonAuditedWriteRoute('POST', entry.path), false, `高危写路由 ${entry.id} (${entry.path}) 绝不可跳过审计`);
+    }
+  }
+
+  // 2. 真实 HTTP 集成验证：scanner-data、preview、trading-mode/activity、未变更 var-screener/watch 不落盘审计；变更与真实写操作正常入链。
+  const dir = makeDir('tp-sec-p1-1-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+  let watched: string[] = [];
+  const stubModules = registerModuleHttp([
+    {
+      key: 'p1-1-stubs',
+      enabled: () => true,
+      routes: [
+        {
+          method: 'POST',
+          path: '/api/monitor/perpetual/scanner-data',
+          async handle(req: ModuleRequest) {
+            await req.readJson();
+            return { status: 200, body: { rows: [] } };
+          },
+        },
+        {
+          method: 'POST',
+          path: '/api/var-screener/watch',
+          async handle(req: ModuleRequest) {
+            const body = await req.readJson() as { symbols?: unknown };
+            if (!Array.isArray(body?.symbols)) throw new ContractError(400, 'invalid_symbols', 'symbols 须为数组');
+            watched = body.symbols.map(String);
+            return { status: 200, body: { watching: watched, limit: 20 } };
+          },
+        },
+      ],
+    } satisfies ModuleHttp,
+  ]);
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    moduleHttp: stubModules,
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, body: unknown = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+        body: JSON.stringify(body),
+      });
+
+    const afterLogin = security.audit.head().totalEntries;
+    assert.equal(afterLogin, 1, 'access-url 登录本身应正常写入 1 条审计记录');
+
+    // 高频只读 displayPost / readonly_preview / 交易模式续期心跳 / 手动 verify：全部不写审计库
+    assert.equal((await postJson('/api/monitor/perpetual/scanner-data', { tier: '20k' })).status, 200);
+    assert.equal((await postJson('/api/security/trading-mode/activity', {})).status, 200);
+    assert.equal((await postJson('/api/security/audit/verify', {})).status, 200);
+    await postJson('/api/preview', {});
+    await postJson(tradeRequestWritePath('/api/preview'), {});
+    assert.equal(security.audit.head().totalEntries, afterLogin, '只读查询/预览与续期心跳不得增长 audit_log');
+
+    // var-screener/watch：首次关注入链（+1），相同关注列表周期续期（含大小写/-PERP 归一化等价）跳过（+0），变更关注列表入链（+1），400 错误入链（+1）
+    assert.equal((await postJson('/api/var-screener/watch', { symbols: ['BTC', 'ETH'] })).status, 200);
+    assert.equal(security.audit.head().totalEntries, afterLogin + 1, '首次设置关注标的应写入审计');
+    assert.equal((await postJson('/api/var-screener/watch', { symbols: ['btc-perp', 'ETH'] })).status, 200);
+    assert.equal((await postJson('/api/var-screener/watch', { symbols: ['BTC', 'ETH'] })).status, 200);
+    assert.equal(security.audit.head().totalEntries, afterLogin + 1, '未变更的 var-screener/watch 周期续期不得重复写入审计');
+
+    assert.equal((await postJson('/api/var-screener/watch', { symbols: ['BTC', 'SOL'] })).status, 200);
+    assert.equal(security.audit.head().totalEntries, afterLogin + 2, '关注列表实际变更应写入审计');
+
+    assert.equal((await postJson('/api/var-screener/watch', { symbols: 'invalid' })).status, 400);
+    assert.equal(security.audit.head().totalEntries, afterLogin + 3, '失败的 var-screener/watch 请求仍应写入错误审计');
+
+    // 真实安全配置写操作照常入链
+    assert.equal((await postJson('/api/security/key-rotation/defaults', { apiKeyCycleDays: 60, walletCycleDays: 120 })).status, 200);
+    assert.equal(security.audit.head().totalEntries, afterLogin + 4, '真实配置修改必须正常入链');
+    assert.equal(security.audit.verifyChain().ok, true);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('P1-1: audit-log 锚点水位增量校验、大表有界分段巡检与 verify/export 全量校验', () => {
+  let now = 1_700_500_000_000;
+  const memDb = new DatabaseSync(':memory:');
+  try {
+    const audit = createAuditLogStore(memDb, { now: () => now });
+    // 写入 2,400 条记录（超过单次分段上限 AUDIT_VERIFY_SLICE_LIMIT = 2,000）
+    for (let i = 0; i < 2_400; i++) {
+      audit.append({ sessionId: 'sid-bench', ip: '127.0.0.1', method: 'POST', path: '/api/confirm', summary: `entry-${i}`, statusCode: 200 });
+    }
+    const baseCheck = audit.cachedChainStatus(30_000);
+    assert.equal(baseCheck.ok, true);
+    assert.equal(baseCheck.checkedCount, 2_400);
+
+    // 模拟库外新增合法记录或增量查询：query() 与 cachedChainStatus() 均走锚点增量追赶，不重扫前 2,400 行
+    memDb.prepare("UPDATE audit_log SET summary_redacted = 'tamper-at-2200' WHERE seq = 2200").run();
+    now += 5_000;
+    audit.append({ sessionId: 'sid-bench', ip: '127.0.0.1', method: 'POST', path: '/api/confirm', summary: 'entry-2400', statusCode: 200 });
+    const withinTtlQuery = audit.query({ limit: 5 });
+    assert.equal(withinTtlQuery.chain.ok, true, 'TTL 窗口内列表查询走锚点水位增量校验，不阻塞重扫全表');
+    assert.equal(withinTtlQuery.chain.checkedCount, 2_401);
+
+    // 但手动全量校验 verifyChain() 与导出 exportEntries() 必须立即从 #1 全量检出 #2200 篡改！
+    const manualVerify = audit.verifyChain();
+    assert.equal(manualVerify.ok, false);
+    assert.equal(manualVerify.brokenAtSeq, 2_200);
+    const exported = audit.exportEntries({ limit: 5 }, 'json');
+    assert.equal(exported.chain.ok, false);
+    assert.equal(exported.chain.brokenAtSeq, 2_200);
+
+    // 恢复 #2200 原值并重建锚点，验证超过 2,000 行时的两轮滚动分段巡检可定位第 2 段 (#2001..#2401) 篡改
+    const row2200 = memDb.prepare('SELECT * FROM audit_log WHERE seq = 2200').get()!;
+    assert.ok(row2200);
+    memDb.prepare("UPDATE audit_log SET summary_redacted = 'entry-2199' WHERE seq = 2200").run();
+    assert.equal(audit.verifyChain().ok, true);
+
+    memDb.prepare("UPDATE audit_log SET summary_redacted = 'tamper-second-slice' WHERE seq = 2200").run();
+    now += 35_000;
+    // 第 1 轮到期巡检覆盖 #1..#2000（耗时有界），游标推进至 #2001
+    const slice1 = audit.cachedChainStatus(30_000);
+    assert.equal(slice1.ok, true);
+    now += 35_000;
+    // 第 2 轮到期巡检覆盖 #2001..#2401，立即捕获 #2200 篡改！
+    const slice2 = audit.cachedChainStatus(30_000);
+    assert.equal(slice2.ok, false);
+    assert.equal(slice2.brokenAtSeq, 2_200);
+  } finally {
+    memDb.close();
+  }
+});
+
+test('Exec P2-3: Step-Up 二次校验纳入会话摘要桶与全局退避桶，同会话跨 IP 轮换第 5 次失败即锁 429 且不落盘明文会话 ID', async () => {
+  const dir = makeDir('tp-sec-stepup-sid-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_600_000_000;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    log() {},
+  });
+  // 同时启用模拟控制面转发来源 IP（通过 privateSocket 模式核验真实跨 IP 轮换，以及直接验证 stepUp.issue / HTTP）
+  const { base } = await listenServer(server);
+  try {
+    const cookieStolen = await loginCookie(base, ACCESS_TOKEN);
+    const rawSessionSecret = cookieStolen.split('=')[1]!;
+    assert.ok(rawSessionSecret.length >= 16);
+
+    // 1. 经真实 HTTP 入口携带同一被窃取会话 Cookie，从 5 个不同客户端源 IP（127.0.0.2..127.0.0.6）连续猜错密码
+    const postStepUpFromIp = (localIp: string, pwd: string) => new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const u = new URL(`${base}/api/security/step-up`);
+      const payload = JSON.stringify({ password: pwd });
+      const req = httpRequest({
+        host: u.hostname,
+        port: u.port,
+        path: u.pathname,
+        method: 'POST',
+        localAddress: localIp,
+        headers: {
+          cookie: cookieStolen,
+          'content-type': 'application/json',
+          'x-pa-executor': '1',
+          'content-length': Buffer.byteLength(payload),
+        },
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(text || '{}') as Record<string, unknown> }));
+      });
+      req.on('error', reject);
+      req.end(payload);
+    });
+
+    for (let i = 1; i <= FREE_FAILURES; i++) {
+      const failedRes = await postStepUpFromIp(`127.0.0.${i + 1}`, `wrong-${i}`);
+      assert.equal(failedRes.status, 401);
+      assert.equal(failedRes.body.code, 'step_up_failed');
+    }
+    // 第 6 次即便切换到全新的第 6 个客户端 IP（127.0.0.10）且提供正确密码，仍因 stepup-sid 会话桶锁定返回 429！
+    const httpBlocked = await postStepUpFromIp('127.0.0.10', PASSWORD);
+    assert.equal(httpBlocked.status, 429);
+    assert.equal(httpBlocked.body.code, 'step_up_locked');
+
+    // 直接调用 SecurityRuntime.stepUp.issue 同样在同 sessionId 跨 5 个不同 ipKey 后第 6 次锁定 429
+    for (let i = 1; i <= FREE_FAILURES; i++) {
+      await assert.rejects(
+        security.stepUp.issue({ sessionId: 'direct-stolen-sid', ipKey: `198.51.100.${i}`, password: `wrong-${i}` }),
+        (err: unknown) => err instanceof ContractError && err.status === 401 && err.code === 'step_up_failed',
+      );
+    }
+    await assert.rejects(
+      security.stepUp.issue({ sessionId: 'direct-stolen-sid', ipKey: '198.51.100.99', password: PASSWORD }),
+      (err: unknown) => err instanceof ContractError && err.status === 429 && err.code === 'step_up_locked',
+    );
+
+    // SQLite login_throttle 表绝不存储原始 sessionId 或 Cookie 明文
+    const buckets = security.database.db.prepare('SELECT bucket FROM login_throttle').all().map(r => String(r.bucket));
+    assert.ok(buckets.some(b => b.startsWith('stepup-sid:')), '应写入 stepup-sid 会话摘要桶');
+    assert.ok(buckets.includes('__stepup_global__'), '应写入 __stepup_global__ 全局退避桶');
+    assert.equal(buckets.some(b => b.includes(rawSessionSecret) || b.includes('direct-stolen-sid')), false, 'login_throttle 绝不可保存会话标识原文');
+
+    // 2. 全局退避桶：跨 GLOBAL_LOGIN_LIMITS.freeFailures 个不同会话 + 不同 IP 累计失败后，全新会话与全新 IP 也被全局退避锁定 429
+    security.throttle.clearAll();
+    for (let i = 1; i <= GLOBAL_LOGIN_LIMITS.freeFailures; i++) {
+      security.throttle.stepUpFailed(`203.0.113.${i}`, `distinct-sid-${i}`);
+    }
+    await assert.rejects(
+      security.stepUp.issue({ sessionId: 'clean-sid-fresh', ipKey: '198.18.0.250', password: PASSWORD }),
+      (err: unknown) => err instanceof ContractError && err.status === 429 && err.code === 'step_up_locked',
+    );
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('P2-1: key-rotation dueReminders 复用发现 TTL、巡检间隔 60s，且 asset.sqlite 元数据按 mtimeMs:size 缓存', () => {
+  assert.equal(KEY_ROTATION_CHECK_MS, 60_000, '后台密钥轮换巡检周期应降频至 60s');
+  const dir = makeDir('tp-sec-kr-cache-');
+  let now = 1_700_700_000_000;
+  const secDb = openSecurityDatabase(dir);
+  try {
+    // 1. dueReminders() 调用 refreshDiscovery(false)，10s TTL 内连续调用不重复执行 discover()
+    let discoverCalls = 0;
+    const tracker = createKeyRotationTracker(secDb.db, {
+      now: () => now,
+      discover: () => {
+        discoverCalls += 1;
+        return [{ id: 'secrets:oil:binance', kind: 'api_key', label: 'Binance Key', source: 'secrets.json', createdAt: now - 100 * 86_400_000 }];
+      },
+    });
+    assert.equal(tracker.dueReminders().length, 1);
+    assert.equal(discoverCalls, 1);
+    now += 2_000;
+    assert.equal(tracker.dueReminders().length, 0);
+    assert.equal(discoverCalls, 1, '10s 缓存期内 dueReminders 不得强制重扫发现');
+    now += 10_000;
+    tracker.dueReminders();
+    assert.equal(discoverCalls, 2, '超过 10s TTL 后正常刷新发现');
+
+    // 2. discoverRuntimeKeyMetadata 对未变化的 asset.sqlite 复用指纹缓存，文件更新后立即识别新连接
+    const assetPath = join(dir, 'asset.sqlite');
+    const assetDb = new DatabaseSync(assetPath);
+    try {
+      assetDb.exec(`
+        CREATE TABLE connections (exchange TEXT PRIMARY KEY, encrypted TEXT, updated_at TEXT);
+        INSERT INTO connections (exchange, encrypted, updated_at) VALUES ('binance', 'enc1', '2026-10-01T00:00:00.000Z');
+      `);
+    } finally {
+      assetDb.close();
+    }
+    const first = discoverRuntimeKeyMetadata({ dir, now: () => now });
+    assert.deepEqual(first.map(x => x.id), ['asset:conn:binance']);
+    const second = discoverRuntimeKeyMetadata({ dir, now: () => now + 1_000 });
+    assert.deepEqual(second.map(x => x.id), ['asset:conn:binance']);
+
+    // 新增连接并推进 mtime -> 立即刷新缓存
+    const assetDb2 = new DatabaseSync(assetPath);
+    try {
+      assetDb2.exec("INSERT INTO connections (exchange, encrypted, updated_at) VALUES ('okx', 'enc2', '2026-10-02T00:00:00.000Z')");
+    } finally {
+      assetDb2.close();
+    }
+    const bumped = new Date(Date.now() + 5_000);
+    utimesSync(assetPath, bumped, bumped);
+    const third = discoverRuntimeKeyMetadata({ dir, now: () => now + 2_000 });
+    assert.deepEqual(third.map(x => x.id), ['asset:conn:binance', 'asset:conn:okx']);
+  } finally {
+    secDb.close();
+    removeTempDir(dir);
+  }
+});
+
+test('P2-8: 无 Sec-Fetch-Site 时同源 https Origin 登录放行，拆分部署 update/apply 204 预检记为 system.update_authorize', async () => {
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const root = join(h.dir, 'releases', 'installed');
+  const handoff = join(h.dir, 'handoff');
+  mkdirSync(join(root, 'web', 'dist'), { recursive: true });
+  mkdirSync(handoff);
+  writeFileSync(join(root, 'web', 'dist', 'index.html'), '<title>控制面</title>');
+  writeFileSync(join(root, 'VERSION'), 'v0.64.0 0123456789ab\n');
+  writeFileSync(join(h.dir, '.update-helper'), 'enabled\n');
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\tp-p28-${randomUUID()}` : join(h.dir, 'execution.sock');
+  const control = createControl({
+    current: root,
+    socketPath,
+    importDir: handoff,
+    updateFetch: async () => Response.json({ tag_name: 'v0.65.0', name: '更新' }),
+  });
+  control.server.listen(0, '127.0.0.1');
+  await once(control.server, 'listening');
+  const port = (control.server.address() as net.AddressInfo).port;
+  const base = `http://127.0.0.1:${port}`;
+  const hostHeader = `127.0.0.1:${port}`;
+  const security = createSecurityRuntime({ dir: h.dir, password: PASSWORD_HASH, log() {} });
+  const engine = createExecutorServer({
+    executor: h.ex,
+    browserPort: port,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    log() {},
+  });
+  engine.listen(socketPath);
+  await once(engine, 'listening');
+  try {
+    // 1. 不带 Sec-Fetch-Site 时，Origin: https://<host> 应按同源放行（303），跨源 https://evil.example 仍拒绝（403）
+    const rawLogin = (origin: string) => new Promise<{ status: number; setCookie: string }>((resolve, reject) => {
+      const body = new URLSearchParams({ password: PASSWORD }).toString();
+      const req = net.connect({ host: '127.0.0.1', port }, () => {
+        req.write(
+          `POST /login HTTP/1.1\r\n`
+          + `Host: ${hostHeader}\r\n`
+          + `Origin: ${origin}\r\n`
+          + `Content-Type: application/x-www-form-urlencoded\r\n`
+          + `Content-Length: ${Buffer.byteLength(body)}\r\n`
+          + `Connection: close\r\n\r\n`
+          + body,
+        );
+      });
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        const statusMatch = /^HTTP\/1\.1 (\d{3})/.exec(raw);
+        const cookieMatch = /\r\nset-cookie:\s*([^\r\n;]+)/i.exec(raw);
+        resolve({ status: Number(statusMatch?.[1] ?? 0), setCookie: cookieMatch?.[1] ?? '' });
+      });
+      req.on('error', reject);
+    });
+
+    const evilRes = await rawLogin('https://evil.example');
+    assert.equal(evilRes.status, 403, '跨源 HTTPS Origin 必须 403 拒绝');
+    const httpsSameOrigin = await rawLogin(`https://${hostHeader}`);
+    assert.equal(httpsSameOrigin.status, 303, '无 Sec-Fetch-Site 的同源 HTTPS Origin 登录应 303 放行');
+    assert.ok(httpsSameOrigin.setCookie.includes('='), '同源 HTTPS 登录应签发会话 Cookie');
+
+    // 2. 拆分部署下 POST /api/update/apply：control 因未先 check 版本返回 409，executor 审计必须记为 system.update_authorize 而非 system.update_apply: ok
+    const applyRejected = await fetch(`${base}/api/update/apply`, {
+      method: 'POST',
+      headers: {
+        cookie: httpsSameOrigin.setCookie,
+        'content-type': 'application/json',
+        'x-pa-executor': '1',
+      },
+      body: JSON.stringify({ version: 'v0.65.0' }),
+    });
+    assert.equal(applyRejected.status, 409);
+    const updateAudits = security.audit.query({ limit: 20 }).items.filter(e => e.path === '/api/update/apply');
+    assert.equal(updateAudits.length, 1);
+    assert.equal(updateAudits[0]!.action, 'system.update_authorize', '控制面 204 预检不得伪造 system.update_apply 成功记录');
+    assert.equal(updateAudits[0]!.statusCode, 204);
+    assert.match(updateAudits[0]!.summaryRedacted, /control_handoff/);
+  } finally {
+    control.close();
+    await Promise.all([control.server, engine].map(srv => new Promise<void>(resolve => srv.close(() => resolve()))));
+    security.close();
+    h.dispose();
   }
 });

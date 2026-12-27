@@ -35,6 +35,7 @@ import {
   validateStrategyNumberParam,
   venueDisplayName,
   type FundingArbAdlSplitPlan,
+  type FundingArbBackfill,
   type FundingArbCategory,
   type FundingArbDetailView,
   type FundingArbEconomicsParams,
@@ -344,6 +345,116 @@ export function saveFundingArbPrefs(query: FundingArbStateQuery, storage: Storag
   const { page: _page, search: _search, ...kept } = query;
   try { storage?.setItem(FUNDING_ARB_PREFS_KEY, JSON.stringify(kept)); }
   catch { /* 隐私模式或配额已满时只在本次会话内生效 */ }
+}
+
+export type FundingArbSection = 'market' | 'multileg' | 'watch' | 'portfolio' | 'report';
+export const FUNDING_ARB_SECTION_KEY = 'tp.fundingArb.section';
+const FUNDING_ARB_SECTION_SET = new Set<string>(['market', 'multileg', 'watch', 'portfolio', 'report']);
+
+function sessionPrefsStorage(): Storage | null {
+  try { return typeof globalThis.sessionStorage === 'object' ? globalThis.sessionStorage : null; }
+  catch { return null; }
+}
+
+export function loadFundingArbSection(storage: Storage | null = sessionPrefsStorage()): FundingArbSection {
+  try {
+    const raw = storage?.getItem(FUNDING_ARB_SECTION_KEY);
+    return raw && FUNDING_ARB_SECTION_SET.has(raw) ? (raw as FundingArbSection) : 'market';
+  } catch {
+    return 'market';
+  }
+}
+
+export function saveFundingArbSection(section: FundingArbSection, storage: Storage | null = sessionPrefsStorage()): void {
+  if (!FUNDING_ARB_SECTION_SET.has(section)) return;
+  try { storage?.setItem(FUNDING_ARB_SECTION_KEY, section); }
+  catch { /* 隐私模式或配额已满时只在本次内存态生效 */ }
+}
+
+export interface AccountSlotCapitalParams {
+  notional: number;
+  leverage: number;
+  bufferPct: number;
+  perpLeverage?: number;
+  spotUsdcBufferPct?: number;
+  strategy?: FundingArbStrategyFilter;
+}
+
+/**
+ * 单账户单份槽位（单腿）本金占用（USD）：
+ * - 合成现货账户（`hl-spot` | `hl-staked`）：`notional * (1 + spotUsdcBufferPct / 100)`
+ * - 永续合约账户：期现配对空腿（`spotPerpShort` 或 `strategy === 'spotPerp'`）按 `notional / perpLeverage`
+ *   （热备缓冲已在现货户 `spotUsdcBufferPct` 计提，双户相加等于 `computeSpotPerpCapitalRequired`）；
+ *   普通双永续按 `notional / leverage * (1 + bufferPct / 100)`。
+ */
+export function accountSlotCapitalUsd(
+  venue: FundingArbVenueId,
+  params: AccountSlotCapitalParams,
+  options?: { spotPerpShort?: boolean },
+): number {
+  const notional = Number(params.notional);
+  if (!Number.isFinite(notional) || notional <= 0) return 0;
+  if (isSyntheticSpotVenue(venue)) {
+    const spotBuf = params.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct;
+    if (!Number.isFinite(spotBuf) || spotBuf < 0) return 0;
+    return (notional * (100 + spotBuf)) / 100;
+  }
+  const usePerpLev = options?.spotPerpShort ?? (params.strategy === 'spotPerp');
+  const lev = usePerpLev
+    ? (params.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage)
+    : params.leverage;
+  if (!Number.isFinite(lev) || lev <= 0) return 0;
+  if (usePerpLev) return notional / lev;
+  const buf = params.bufferPct;
+  if (!Number.isFinite(buf) || buf < 0) return 0;
+  return (notional * (100 + buf)) / (lev * 100);
+}
+
+export function accountUsedCapitalUsd(
+  account: { id: string; venue: FundingArbVenueId },
+  usedCount: number,
+  allocations: readonly { long: { id: string; venue: FundingArbVenueId }; short: { id: string; venue: FundingArbVenueId } }[],
+  params: AccountSlotCapitalParams,
+): number {
+  if (!Number.isFinite(usedCount) || usedCount <= 0) return 0;
+  if (isSyntheticSpotVenue(account.venue)) {
+    return usedCount * accountSlotCapitalUsd(account.venue, params);
+  }
+  let matched = 0;
+  let total = 0;
+  for (const alloc of allocations) {
+    if (alloc.long.id === account.id) {
+      total += accountSlotCapitalUsd(account.venue, params, { spotPerpShort: false });
+      matched++;
+    } else if (alloc.short.id === account.id) {
+      total += accountSlotCapitalUsd(account.venue, params, {
+        spotPerpShort: isSyntheticSpotVenue(alloc.long.venue),
+      });
+      matched++;
+    }
+  }
+  if (matched < usedCount) {
+    total += (usedCount - matched) * accountSlotCapitalUsd(account.venue, params);
+  }
+  return total;
+}
+
+export function backfillHasErrors(report: FundingArbBackfill): boolean {
+  if (!report.available || Boolean(report.storageError) || Boolean(report.catalogs?.missing.length)) {
+    return true;
+  }
+  if ((report.total?.failed ?? 0) > 0 || (report.total?.unavailable ?? 0) > 0) {
+    return true;
+  }
+  return report.venues.some(row => {
+    const target = row.market - row.unsupported;
+    if (target <= 0) return false;
+    return row.failed > 0
+      || (row.unavailable ?? 0) > 0
+      || row.status === 'unavailable'
+      || row.status === 'stalled'
+      || row.status === 'retry';
+  });
 }
 
 // ============ 原生跨所套利跳转判定（与 web/src/native-spread-form.ts 保持一致） ============

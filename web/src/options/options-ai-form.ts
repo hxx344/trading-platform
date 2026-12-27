@@ -406,3 +406,79 @@ export function describeProposalTaskLink(
     note: '当前无关联任务编号（尚未执行，或曾提交但零成交失败/停止后已恢复；历史尝试请到「组合执行」核对）。',
   };
 }
+
+/** Dynamic blocking reason for the Options AI "立即分析" button; null when ready to start. */
+export function aiRefreshBlocker(input: {
+  stale: boolean;
+  staleReason: string;
+  busyAction: string | null;
+  available: boolean;
+  storeError: string | null;
+  marketStale: boolean;
+}): string | null {
+  if (input.busyAction === 'refresh') return '正在启动分析';
+  if (input.busyAction !== null) return '另一项操作进行中';
+  const reasons: string[] = [];
+  if (!input.available) reasons.push(input.storeError ? `AI 提案存储不可用：${input.storeError}` : 'AI 提案存储不可用');
+  if (input.stale) reasons.push(input.staleReason || '数据陈旧，正在重新核对');
+  if (input.marketStale) reasons.push('期权行情已过期，等待行情恢复后再分析');
+  return reasons.length ? [...new Set(reasons)].join('；') : null;
+}
+
+/** Dynamic blocking reason for the Options AI "带入确认框开仓/平仓" CTA buttons; null when ready. */
+export function aiProposalPlanBlocker(
+  data: {
+    available: boolean;
+    requestedAt: number;
+    now: number;
+    account: { busy: boolean };
+    latest: {
+      proposal: Pick<AiProposalRecord, 'id' | 'status' | 'expiresAt'> & { validationErrors?: readonly string[] };
+      live: { executable: boolean; blockers: string[] };
+    } | null;
+  } | null,
+  stale: boolean,
+  staleReason: string,
+  now: number,
+  busyAction: string | null,
+): string | null {
+  if (busyAction === 'plan') return '正在生成交易方案';
+  if (busyAction !== null) return '另一项操作进行中';
+  if (!data) return '正在读取 AI 提案状态';
+  if (stale) return staleReason || '提案数据陈旧，等待同步恢复后再带入确认框';
+  if (!data.available) return 'AI 提案存储不可用';
+  if (now < data.requestedAt) return '本地时钟回拨，请刷新重新核对提案状态';
+  const proposal = data.latest?.proposal;
+  const live = data.latest?.live;
+  if (!proposal) return '当前暂无可用提案';
+  if (proposal.status === 'invalid') {
+    return proposal.validationErrors?.length
+      ? `生成时已被风控拦截：${proposal.validationErrors.join('；')}`
+      : '提案已被服务端风控拦截';
+  }
+  if (proposal.status !== 'active') return `提案状态为${AI_STATUS_LABEL[proposal.status]}，不可带入下单`;
+  const serverNow = data.now + Math.max(0, now - data.requestedAt);
+  if (serverNow >= proposal.expiresAt) return '提案已过期，请重新触发分析';
+  if (!live?.executable) {
+    if (live?.blockers?.length) return live.blockers.join('；');
+    if (data.account.busy) return '有任务或订单未结束';
+    return '当前暂不可带入下单';
+  }
+  return null;
+}
+
+/** Dynamic blocking reason for the Options AI "保存设置" button; null when dirty and ready to save. */
+export function aiSettingsSaveBlocker(input: {
+  stale: boolean;
+  staleReason: string;
+  dirty: boolean;
+  busyAction: string | null;
+  available: boolean;
+}): string | null {
+  if (input.busyAction === 'save') return '正在保存设置';
+  if (input.busyAction !== null) return '另一项操作进行中';
+  if (!input.available) return 'AI 提案存储不可用';
+  if (input.stale) return input.staleReason || '数据陈旧，等待同步恢复后再保存';
+  if (!input.dirty) return '尚未修改设置';
+  return null;
+}

@@ -13,6 +13,7 @@ import type { PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 
 export const PERPETUAL_STREAM_PATH = '/api/monitor/perpetual/stream';
 export const PERPETUAL_QUOTE_PATH = '/api/monitor/perpetual/quote';
+export const HIDDEN_STREAM_PAUSE_MS = 30_000;
 const backgroundDelay = (delay: number) => document.hidden ? Math.max(30_000, delay) : delay;
 
 /** The snapshot read: the service's own reason on a refusal, a login prompt on 401. */
@@ -44,44 +45,131 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
     const publisher = createPerpetualDisplay({ interval: () => backgroundDelay(PERPETUAL_DISPLAY_INTERVAL_MS), onData: snapshot => { setData(snapshot); setNow(sourceClock.read()); } });
     display.current = publisher;
     let clock: ReturnType<typeof setInterval> | undefined;
+    let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
+    let hiddenSnapshot: PerpetualSnapshot | null = null;
+    let hiddenConnection: PerpetualConnection | null = null;
+    let hiddenError: string | null = null;
     let background = document.hidden;
+    const clearHiddenTimer = () => {
+      if (hiddenTimer !== undefined) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = undefined;
+      }
+    };
+    const clearHiddenBuffers = () => {
+      hiddenSnapshot = null;
+      hiddenConnection = null;
+      hiddenError = null;
+    };
+    const openFeed = () => startPerpetualFeed({
+      fetchSnapshot: signal => readServiceSnapshot(signal, () => expired.current()),
+      pollIntervalMs: () => backgroundDelay(PERPETUAL_SNAPSHOT_POLL_MS),
+      createStream: () => {
+        const source = new EventSource(PERPETUAL_STREAM_PATH);
+        const adapter: { onmessage: ((event: { data: string }) => void) | null; onerror: (() => void) | null; close: () => void } = { onmessage: null, onerror: null, close: () => source.close() };
+        source.onmessage = event => adapter.onmessage?.({ data: event.data });
+        source.onerror = () => adapter.onerror?.();
+        return adapter;
+      },
+      onData: (snapshot, context) => {
+        sourceClock.accept(snapshot.generatedAt, snapshot.streamId, context.baseline);
+        if (document.hidden) {
+          hiddenSnapshot = snapshot;
+          return;
+        }
+        hiddenSnapshot = null;
+        publisher.accept(snapshot);
+      },
+      onConnection: state => {
+        if (document.hidden) {
+          hiddenConnection = state;
+          return;
+        }
+        hiddenConnection = null;
+        setConnection(state);
+      },
+      onError: message => {
+        if (document.hidden) {
+          hiddenError = message;
+          return;
+        }
+        hiddenError = null;
+        setError(message);
+      },
+    });
     function synchronizeVisibility(event?: Event) {
       clearInterval(clock);
+      clock = undefined;
       const previousBackground = background;
       background = document.hidden;
-      // Source time still ages between display updates; old quotes must expire on time.
       const updateClock = () => setNow(sourceClock.read());
-      updateClock();
-      clock = setInterval(updateClock, backgroundDelay(5_000));
       // Inspection stops network work, but source time must still age so a
       // retained quote cannot stay "fresh" indefinitely while the user reads it.
-      if (paused) { controls.current?.stop(); controls.current = null; publisher.reset(); setConnection('paused'); return; }
+      if (paused) {
+        clearHiddenTimer();
+        clearHiddenBuffers();
+        controls.current?.stop(); controls.current = null; publisher.reset();
+        updateClock();
+        if (!background) clock = setInterval(updateClock, 5_000);
+        setConnection('paused');
+        return;
+      }
       if (!navigator.onLine) {
+        clearHiddenTimer();
+        clearHiddenBuffers();
         controls.current?.stop(); controls.current = null;
         publisher.reset();
+        updateClock();
         setConnection('error');
         setError('网络已断开，恢复连接后自动更新。');
         return;
       }
-      if (controls.current) {
-        if (!background && (previousBackground || event?.type === 'focus' || event?.type === 'pageshow' || event?.type === 'online')) { controls.current.resume(); publisher.flush(); }
+      if (background) {
+        // Cancel any pending 200ms display timer so it cannot fire a React commit while hidden.
+        const pendingDisplay = publisher.takePending();
+        if (pendingDisplay && !hiddenSnapshot) {
+          hiddenSnapshot = pendingDisplay;
+        }
+        // Avoid background React commits while hidden, and pause SSE after HIDDEN_STREAM_PAUSE_MS.
+        if (controls.current && hiddenTimer === undefined) {
+          hiddenTimer = setTimeout(() => {
+            hiddenTimer = undefined;
+            if (!document.hidden) return;
+            controls.current?.stop();
+            controls.current = null;
+            hiddenConnection = null;
+            hiddenError = null;
+            publisher.reset();
+          }, HIDDEN_STREAM_PAUSE_MS);
+        }
         return;
       }
-      controls.current = startPerpetualFeed({
-        fetchSnapshot: signal => readServiceSnapshot(signal, () => expired.current()),
-        pollIntervalMs: () => backgroundDelay(PERPETUAL_SNAPSHOT_POLL_MS),
-        createStream: () => {
-          const source = new EventSource(PERPETUAL_STREAM_PATH);
-          const adapter: { onmessage: ((event: { data: string }) => void) | null; onerror: (() => void) | null; close: () => void } = { onmessage: null, onerror: null, close: () => source.close() };
-          source.onmessage = event => adapter.onmessage?.({ data: event.data });
-          source.onerror = () => adapter.onerror?.();
-          return adapter;
-        },
-        onData: (snapshot, context) => {
-          sourceClock.accept(snapshot.generatedAt, snapshot.streamId, context.baseline);
-          publisher.accept(snapshot);
-        }, onConnection: setConnection, onError: setError,
-      });
+      clearHiddenTimer();
+      if (hiddenConnection !== null) {
+        const bufferedConnection = hiddenConnection;
+        hiddenConnection = null;
+        setConnection(bufferedConnection);
+      }
+      if (hiddenError !== null) {
+        const bufferedError = hiddenError;
+        hiddenError = null;
+        setError(bufferedError);
+      }
+      if (hiddenSnapshot) {
+        const buffered = hiddenSnapshot;
+        hiddenSnapshot = null;
+        setData(buffered);
+      }
+      updateClock();
+      clock = setInterval(updateClock, 5_000);
+      if (controls.current) {
+        if (previousBackground || event?.type === 'focus' || event?.type === 'pageshow' || event?.type === 'online') {
+          controls.current.resume();
+          publisher.flush();
+        }
+        return;
+      }
+      controls.current = openFeed();
     }
     synchronizeVisibility();
     document.addEventListener('visibilitychange', synchronizeVisibility);
@@ -95,6 +183,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
       window.removeEventListener('offline', synchronizeVisibility);
       window.removeEventListener('focus', synchronizeVisibility);
       window.removeEventListener('pageshow', synchronizeVisibility);
+      clearHiddenTimer();
       clearInterval(clock);
       publisher.stop(); display.current = null;
       controls.current?.stop(); controls.current = null;

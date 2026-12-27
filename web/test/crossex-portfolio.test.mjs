@@ -46,6 +46,23 @@ test('CrossEx 分组 KORU 查询和预览传完整双腿，保留原单组预览
   }
 });
 
+test('Gate 普通 Maker 分批平仓默认说明重新开多，旧授权、不同账户和其他模式不扩大权限', () => {
+  const plan = { action: 'close', mode: 'maker', short: 'BINANCE', qty: '20', slice: '10' };
+  const job = { status: 'review', plan, validUntil: 20000, autoResume: { until: 20000 } };
+  const mode = () => jobRecovery(job, 19999, true, 'account');
+  assert.match(summary(plan), /规则明确拒单且零成交.*重新开多.*不计入已平股数/);
+  assert.match(summary(plan, false, { recovery: mode() }), /只减仓平掉/);
+  job.autoResume.restoreClose = { until: 20000, binding: 'account' };
+  assert.equal(mode(), 'restore');
+  assert.equal(jobRecovery(job, 19999, true, 'peer'), 'prior');
+  assert.equal(jobRecovery(job, 20000, true, 'account'), 'none');
+  job.autoResume.restoreClose.until--;
+  assert.equal(mode(), 'prior');
+  for (const patch of [{ mode: 'rpi' }, { mode: 'fok' }, { short: 'OKX' }, { slice: '20' }, { action: 'open' }]) {
+    assert.doesNotMatch(summary({ ...plan, ...patch }), /重新开多/);
+  }
+});
+
 test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已失效及只减平仓', () => {
   const portfolio = {};
   const pair = PAIR_PRESETS[0];
@@ -61,11 +78,22 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
   assert.equal(jobRecovery({ ...job, status: 'review' }, 19999, true), 'generic');
   assert.equal(jobRecovery(job, 20000, false), 'none');
   const preview = summary(plan, false, { portfolio });
-  assert.match(preview, /私有 WS.*核实零成交后最多追价 8 次/);
+  assert.match(preview, /私有 WS.*确认撤单且零成交后，在 24 小时授权内持续追价/);
+  assert.doesNotMatch(preview, /最多追价 8 次/);
+  assert.match(summary(plan, false, { portfolio, job }), /核实零成交后最多追价 8 次/);
+  const approved = { ...job, autoResume: { ...job.autoResume, continuousRepriceUntil: job.validUntil } };
+  assert.match(summary(plan, false, { portfolio, job: approved }), /持续追价/);
+  assert.match(summary(plan, false, { portfolio, job: { ...approved, validUntil: 20001 } }), /最多追价 8 次/);
+  for (const patch of [{ mode: 'rpi' }, { action: 'close' }, { slice: '10' }, { pair: PAIR_PRESETS[2] }]) {
+    assert.match(summary({ ...plan, ...patch }, false, { portfolio }), /核实零成交后最多追价 8 次/);
+  }
+  assert.doesNotMatch(summary({ ...plan, makerLeg: 'A' }, false, { portfolio }), /持续追价/);
   assert.match(preview, /按原号核清本批实际成交.*优先补差.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
   assert.match(summary(plan, false, { portfolio, recovery: 'prior' }), /出现单腿时停下转人工/);
   assert.doesNotMatch(summary(plan, false, { portfolio, recovery: 'none' }), /补差|自动继续/);
   const close = summary({ ...plan, action: 'close' }, false, { portfolio });
+  const pausedClose = { ...job, plan: { ...plan, action: 'close' }, status: 'paused', autoResume: undefined };
+  assert.match(summary(pausedClose.plan, false, { portfolio, job: pausedClose }), /最多追价 8 次/);
   assert.match(close, /平仓补差只减仓/);
   assert.doesNotMatch(close, /优先补差/);
   for (const patch of [{ slice: '10' }, { pair: PAIR_PRESETS[2] }, { dividendMandate: {} }]) {

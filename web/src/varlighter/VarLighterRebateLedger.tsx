@@ -76,10 +76,11 @@ export function RebateLedgerPanel({ onExpired }: { onExpired: () => void }) {
   };
 
   return <section className="panel" aria-label="返佣对账凭证">
-    <div className="panel-heading">
-      <h2>返佣对账凭证</h2>
-      <span className="muted">按账户与结算期保存实际到账，自返与推荐返还分开核对；预期不会自动记为实收</span>
-    </div>
+    <details className="vl-help">
+      <summary>
+        <strong>返佣对账凭证</strong>
+        <span className="muted"> · 按账户与结算期保存实际到账，自返与推荐返还分开核对；预期不会自动记为实收</span>
+      </summary>
     <div className="vl-toolbar">
       <div className="vl-seg" role="group" aria-label="对账账户">
         {REBATE_ACCOUNTS.map(item => <button type="button" key={item.id} aria-pressed={selection.account === item.id} onClick={() => pick({ account: item.id, hash: null, period: null, before: null })}>{item.label}</button>)}
@@ -140,6 +141,7 @@ export function RebateLedgerPanel({ onExpired }: { onExpired: () => void }) {
             </div> : null}
             {detail ? <PeriodDetail detail={detail} editing={editing} form={form} setForm={setForm} busy={write.busy} onEdit={startEdit} onSubmit={() => void submitReceipt()} /> : null}
           </>}
+    </details>
   </section>;
 }
 

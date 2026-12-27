@@ -854,9 +854,39 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         }
       };
 
-      const [summaryRes, makerRes, orderBenchRes] = await Promise.all([
+      const countDoubleMakerActiveOrders = (raw: unknown): number => {
+        if (!isObj(raw) || !isObj(raw.state) || !isObj(raw.state.pairs)) return 0;
+        let count = 0;
+        for (const st of Object.values(raw.state.pairs)) {
+          if (!isObj(st) || !Array.isArray(st.orders)) continue;
+          for (const ord of st.orders) {
+            if (!isObj(ord)) continue;
+            if (ord.status === 'sending' || ord.status === 'resting' || ord.status === 'canceling' || ord.status === 'unknown') {
+              count++;
+            }
+          }
+        }
+        return count;
+      };
+      const doubleMakerClear = (raw: unknown): boolean => {
+        if (!isObj(raw)) return false;
+        if (isObj(raw.config) && raw.config.enabled === true) return false;
+        return countDoubleMakerActiveOrders(raw) === 0;
+      };
+      const makerLiveClear = (raw: unknown): boolean => {
+        if (!isObj(raw)) return false;
+        if (isObj(raw.config) && raw.config.on === true) return false;
+        if (Array.isArray(raw.activeOrders) && raw.activeOrders.length > 0) return false;
+        if (isObj(raw.liveStatus) && Array.isArray(raw.liveStatus.pendingReconcilePairs) && raw.liveStatus.pendingReconcilePairs.length > 0) {
+          return false;
+        }
+        return true;
+      };
+
+      const [summaryRes, makerRes, doubleMakerRes, orderBenchRes] = await Promise.all([
         callDex('GET', 'report-summary'),
         callDex('GET', 'maker'),
+        callDex('GET', 'double-maker'),
         callDex('GET', 'order-bench'),
       ]);
       if (summaryRes && summaryRes.status !== 200) {
@@ -864,6 +894,9 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       if (makerRes && makerRes.status !== 200) {
         errors.push(`maker HTTP ${makerRes.status}`);
+      }
+      if (doubleMakerRes && doubleMakerRes.status !== 200) {
+        errors.push(`double-maker HTTP ${doubleMakerRes.status}`);
       }
       if (orderBenchRes && orderBenchRes.status !== 200) {
         errors.push(`order-bench HTTP ${orderBenchRes.status}`);
@@ -874,6 +907,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       const scalpBody = summaryBody && isObj(summaryBody.scalp) ? summaryBody.scalp : null;
       const arbBody = summaryBody && isObj(summaryBody.arb) ? summaryBody.arb : null;
       const makerBody = makerRes?.status === 200 && isObj(makerRes.body) ? makerRes.body : null;
+      const doubleMakerBody = doubleMakerRes?.status === 200 && isObj(doubleMakerRes.body) ? doubleMakerRes.body : null;
       const orderBenchBody = orderBenchRes?.status === 200 && isObj(orderBenchRes.body) ? orderBenchRes.body : null;
       const orderBenchActive = orderBenchBody && isObj(orderBenchBody.active) ? orderBenchBody.active : null;
       const orderBenchRunId = orderBenchActive ? strOrNull(orderBenchActive.id) : null;
@@ -888,9 +922,24 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       );
       const makerMissing = !makerBody;
       const makerOn = Boolean(makerBody && isObj(makerBody.config) && makerBody.config.on === true);
+      const makerHasLiveOrders = Boolean(
+        makerBody && (
+          (Array.isArray(makerBody.activeOrders) && makerBody.activeOrders.length > 0)
+          || (isObj(makerBody.liveStatus) && Array.isArray(makerBody.liveStatus.pendingReconcilePairs) && makerBody.liveStatus.pendingReconcilePairs.length > 0)
+        ),
+      );
+      const makerSupportsLivePoll = Boolean(
+        makerMissing || (makerBody && (Array.isArray(makerBody.activeOrders) || isObj(makerBody.liveStatus))),
+      );
       const makerSessionId = makerBody ? strOrNull(makerBody.sessionId) : null;
       const makerMode = makerBody ? (strOrNull(makerBody.mode) ?? (isObj(makerBody.config) ? strOrNull(makerBody.config.mode) : null)) : null;
 
+      const doubleMakerMissing = !doubleMakerBody;
+      const doubleMakerOn = Boolean(doubleMakerBody && isObj(doubleMakerBody.config) && doubleMakerBody.config.enabled === true);
+      const doubleMakerActiveOrders = countDoubleMakerActiveOrders(doubleMakerBody);
+
+      let makerStopRequested = false;
+      let doubleMakerStopRequested = false;
       const ops: Promise<void>[] = [];
       if (liveOn) {
         ops.push((async () => {
@@ -916,14 +965,33 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       if (makerOn && makerSessionId && makerMode) {
         ops.push((async () => {
           const r = await callDex('POST', 'maker/stop', { sessionId: makerSessionId, mode: makerMode });
-          if (r && r.status === 200) cancelled += 1;
-          else if (r) errors.push(`maker/stop HTTP ${r.status}`);
+          if (r && r.status === 200) {
+            makerStopRequested = true;
+            if (!makerSupportsLivePoll) cancelled += 1;
+          } else if (r) {
+            errors.push(`maker/stop HTTP ${r.status}`);
+          }
         })());
-      } else if (makerOn || makerMissing) {
+      } else if (makerOn || makerMissing || makerHasLiveOrders) {
         ops.push((async () => {
-          const r = await callDex('POST', 'maker/config', { on: false });
-          if (r && r.status === 200) paused += 1;
-          else if (r) errors.push(`maker/config HTTP ${r.status}`);
+          const r = await callDex('POST', 'maker/stop', { emergency: true });
+          if (r && r.status === 200) {
+            makerStopRequested = true;
+            if (!makerSupportsLivePoll) cancelled += 1;
+          } else if (r) {
+            errors.push(`maker/stop HTTP ${r.status}`);
+          }
+        })());
+      }
+      if (doubleMakerMissing || doubleMakerOn || doubleMakerActiveOrders > 0) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'double-maker/config', { enabled: false });
+          if (r && r.status === 200) {
+            paused += 1;
+            doubleMakerStopRequested = true;
+          } else if (r) {
+            errors.push(`double-maker/config HTTP ${r.status}`);
+          }
         })());
       }
       let benchStopRequested = false;
@@ -942,6 +1010,33 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         return { status: 'idle', message: 'DEX 价差各策略均未开启实盘' };
       }
       await Promise.all(ops);
+
+      if (makerStopRequested && makerSupportsLivePoll) {
+        const stopped = await confirmStopCount(ctx.signal, async () => {
+          const after = await callDex('GET', 'maker');
+          if (after?.status !== 200) throw new Error(`maker 停止后读取失败（${after?.status ?? '无应答'}）`);
+          return makerLiveClear(after.body) ? 1 : null;
+        });
+        if (stopped === null) {
+          hadUnknown = true;
+          errors.push('maker 实盘挂单或待核状态尚未确认撤清');
+        } else {
+          cancelled += stopped;
+        }
+      }
+      if (doubleMakerStopRequested) {
+        const dmStopped = await confirmStopCount(ctx.signal, async () => {
+          const after = await callDex('GET', 'double-maker');
+          if (after?.status !== 200) throw new Error(`double-maker 停止后读取失败（${after?.status ?? '无应答'}）`);
+          return doubleMakerClear(after.body) ? (doubleMakerActiveOrders > 0 ? 1 : 0) : null;
+        });
+        if (dmStopped === null) {
+          hadUnknown = true;
+          errors.push('double-maker 在途挂单尚未确认撤清');
+        } else {
+          cancelled += dmStopped;
+        }
+      }
 
       // stop() aborts the run and returns immediately, before the in-flight probe writes its final outcome.
       if (benchStopRequested) {

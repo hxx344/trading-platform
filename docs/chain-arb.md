@@ -89,3 +89,7 @@ R3，影响面包括资产账本只读连接、执行服务到行情服务的本
 - **影响面与改动文件**：`src/service/chain-arb-ledger.ts`、`src/chain-arb/read.ts`、`web/src/chain-arb/{ChainArbScan.tsx,chain-arb-scan-form.ts}` 及测试 `test/chain-arb-gate-ledger.test.ts`、`web/test/chain-arb-scan-form.test.mjs`。
 - **失败路径与回滚版本**：无数据库或配置结构变更；仍勾选交易所的非法费率维持拦截。回滚基线为 **v0.326.1**，直接降级即可。
 - **范围外**：不涉及飞书出站/风暴策略（`src/service/feishu.ts`）或交易所只读账户连接逻辑。
+
+## 已核实充值地址下低于最低充值量的准确提示与扫描免误计失败（R2，回滚版本 `v0.392.1`）
+
+- **实际做法**：`src/service/chain-arb-ledger.ts` 在账户充值地址与 `minDeposit` 已核实有效（`current()` 为真、网络开放充值且现货盘口正常），但当前试算预算对应的链上税前买入量已低于 `proof.minDeposit` 而短路跳过转账模拟时，保留 `view.deposit = true` 与 `'预计到账数量低于该网络最低充值量'`（不再抹为 `deposit: null` 或覆写为 `noRecipient`），并在后台扫描中按筛选略过处理、不计入 `profile.failed`；地址本身未核实或失效时仍保持 `deposit: null`、`noRecipient` 与失败计数。零库表或配置变更，无损兼容回退 `v0.392.1`（及 `v0.391.2`）。

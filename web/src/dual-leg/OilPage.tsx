@@ -3,16 +3,16 @@ import {
   DEFAULT_FORM, OIL_VENUES, describeFourLeg, describeIntent, draftFourLegs, draftLegs, formToIntent, fourLegFormToIntent,
   type OilForm, type OilFourLegIntent, type OilIntent, type OilSymbol,
 } from './oil-form.ts';
-import type { OilJob, OilMarket, OilPreview, OilState } from './oil-types.ts';
+import type { OilJob, OilMarket, OilPnlUnavailable, OilPnlView, OilPreview, OilState } from './oil-types.ts';
 import { isFourLegPreview } from './four-leg.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { FourLegFundingLine, FourLegPreviewMetrics } from './FourLegMetrics.tsx';
 import {
-  Choice, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
-  DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, TwoLegInputs, TwoLegPreviewCard, short,
+  Choice, DualLegAccountStrip, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
+  DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, OIL_READ_TIMEOUT_MS, TwoLegInputs, TwoLegPreviewCard, short,
   useDualLegOrder, venueName, type PositionsKind,
 } from './trading-shared.tsx';
-import type { LiveResource } from '../use-live-resource.ts';
+import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
 import './trading.css';
 
 const OilPnl = /* @__PURE__ */ lazy(() => import('./OilPnl.tsx').then(m => ({ default: m.OilPnl })));
@@ -96,6 +96,20 @@ function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccept
   </DualLegOrderFormShell>;
 }
 
+function OilAccountSummary({ state, onExpired }: { state: OilState; onExpired: () => void }) {
+  // Reuses the exact default subscription path/timeout of OilPnl so zero extra requests are sent.
+  const pnlLive = useLiveResource<OilPnlView | OilPnlUnavailable>('/api/oil/pnl?range=7d&page=0', {
+    intervalMs: 30_000,
+    timeoutMs: OIL_READ_TIMEOUT_MS,
+    onExpired,
+  });
+  const view = pnlLive.data && !('available' in pnlLive.data) ? pnlLive.data : null;
+  const pnl = view
+    ? { unrealizedPnl: view.latest?.unrealizedPnl ?? null, fundingPnl: view.latest?.fundingPnl ?? view.totals?.funding ?? null }
+    : null;
+  return <DualLegAccountStrip idPrefix="oil" state={state} pnl={pnl} />;
+}
+
 export function OilPage({ onExpired }: { onExpired: () => void }) {
   return <DualLegTradingPage<OilState, OilMarket>
     onExpired={onExpired} statePath={OIL_STATE_PATH} marketPath="/api/oil/market" idPrefix="oil"
@@ -104,6 +118,7 @@ export function OilPage({ onExpired }: { onExpired: () => void }) {
     errorTitle="读取原油状态失败" executionTitle="原油组合交易"
     executionSubtitle="同所 BZ − CL 价差 · 跨所同一合约 · 首腿市价或追价，成交后对冲腿市价或本地追价跟上"
     positionsKind={OIL_POSITIONS}
+    renderAccountSummary={state => <OilAccountSummary state={state} onExpired={onExpired} />}
     renderMarket={market => <MarketPanel live={market} />}
     renderOrderForm={(state, accepted) => <OrderForm state={state} onAccepted={accepted} onExpired={onExpired} />}
     renderAfter={() => <>

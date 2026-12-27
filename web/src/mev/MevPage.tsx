@@ -21,10 +21,11 @@ import {
   BOOLEAN_SETTING_FIELDS, DEFAULT_ETH_BUILDERS, MEV_BASE, MEV_TABS, OPTIONAL_ETH_BUILDERS, OUTCOME_LABELS,
   SETTING_FIELDS, SETTING_GROUPS, SOURCE_KIND_LABELS, SUBMIT_MODE_LABELS, TX_STATUS_LABELS, WORKER_STATUS_LABELS,
   WORKER_TRANSPORT_LABELS, age, bps, compactUsd, commitSettingsSave, editSettingsSync, eth, explorerAddress,
-  explorerTx, feePercent, hasBuilderEndpoint, initSettingsSync, mevHref, outcomeTone, receiveServerSettings,
-  revertSettingsSync, settingsChanged, settingsRequest, shortAddress, startBlocker, startConfirmText,
-  startSnapshotUnchanged, summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd, type MevTab,
-  type SettingsSyncState,
+  explorerTx, feePercent, hasBuilderEndpoint, initSettingsSync, mevHref, mevSettingsSaveBlocker,
+  mevStartActionBlocker, mevStopActionBlocker, mevTokenAddBlocker, mevWriteBlocker, outcomeTone,
+  receiveServerSettings, revertSettingsSync, settingsChanged, settingsRequest, shortAddress, startBlocker,
+  startConfirmText, startSnapshotUnchanged, summarizeTodayProfits, toggleBuilderEndpoint, tokenAmount, txTone, usd,
+  MEV_REFRESH_FAILED_BLOCKER, type MevTab, type SettingsSyncState,
 } from './mev-form.ts';
 
 const STATE_PATH = `${MEV_BASE}/state`;
@@ -93,7 +94,9 @@ function Overview({ view, write, refreshFailed, onChanged }: { view: MevStateVie
   viewRef.current = view;
   const refreshFailedRef = useRef(refreshFailed);
   refreshFailedRef.current = refreshFailed;
-  const live = view.mode === 'live', blocker = refreshFailed ? '主平台状态刷新失败或网络离线，等待恢复后再操作' : startBlocker(view), today = view.today, w = view.worker;
+  const live = view.mode === 'live', blocker = refreshFailed ? MEV_REFRESH_FAILED_BLOCKER : startBlocker(view), today = view.today, w = view.worker;
+  const startReason = mevStartActionBlocker(view, refreshFailed, write.busy);
+  const stopReason = mevStopActionBlocker(w, write.busy);
   const open = view.transactions.filter(tx => ['recorded', 'sent', 'unknown', 'expired'].includes(tx.status)).length;
   const profitSummary = summarizeTodayProfits(today.profits);
 
@@ -160,8 +163,8 @@ function Overview({ view, write, refreshFailed, onChanged }: { view: MevStateVie
         <span className="muted">{live ? `自 ${view.liveSince ? stamp(view.liveSince) : '—'} 起按 ${SUBMIT_MODE_LABELS[view.settings.submitMode]} 自动发单；重启后回到观察模式` : '只发现与模拟，不签名、不发送交易'}</span>
         <span className="grow" />
         {live
-          ? <button type="button" className="button secondary" disabled={write.busy !== null || w.status === 'incompatible'} onClick={stop}>{write.busy === 'stop' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}停止实盘</button>
-          : <button type="button" className="button" disabled={write.busy !== null || blocker !== null} title={blocker ?? undefined} onClick={() => void start()}>{write.busy === 'start' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}开始实盘</button>}
+          ? <button type="button" className="button secondary" disabled={stopReason !== null} title={stopReason ?? undefined} onClick={stop}>{write.busy === 'stop' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}停止实盘</button>
+          : <button type="button" className="button primary" disabled={startReason !== null} title={startReason ?? undefined} onClick={() => void start()}>{write.busy === 'start' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}开始实盘</button>}
       </div>
       {!live && blocker ? <p className="vl-note">暂不能开始实盘：{blocker}</p> : null}
     </section>
@@ -273,8 +276,10 @@ function Pools({ view, write, refreshFailed, onChanged }: { view: MevStateView; 
   const tokensRef = useRef(view.tokens);
   tokensRef.current = view.tokens;
   const [address, setAddress] = useState('');
-  const valid = /^0x[0-9a-fA-F]{40}$/.test(address.trim());
-  const writeBlocked = refreshFailed || view.worker.status === 'incompatible' || (view.worker.mode === 'remote' && (view.worker.status === 'offline' || view.worker.stale));
+  const writeReason = mevWriteBlocker(view.worker, refreshFailed);
+  const writeBlocked = writeReason !== null;
+  const removeReason = write.busy !== null ? '另一项操作进行中' : writeReason;
+  const addReason = mevTokenAddBlocker({ address, busy: write.busy, worker: view.worker, refreshFailed });
   const writeBlockedRef = useRef(writeBlocked);
   writeBlockedRef.current = writeBlocked;
   const add = () => {
@@ -297,11 +302,11 @@ function Pools({ view, write, refreshFailed, onChanged }: { view: MevStateView; 
           <td><External href={explorerAddress(token.address)}>{token.address}</External></td>
           <td className="num">{token.decimals}</td>
           <td className="num">{usd(token.priceUsd, token.priceUsd !== null && token.priceUsd < 10 ? 4 : 2)}</td>
-          <td>{token.start ? null : <button type="button" className="button secondary" disabled={write.busy !== null || writeBlocked} onClick={() => void remove(token)}><Trash2 size={14} aria-hidden="true" />移除</button>}</td>
+          <td>{token.start ? null : <button type="button" className="button secondary" disabled={removeReason !== null} title={removeReason ?? undefined} onClick={() => void remove(token)}><Trash2 size={14} aria-hidden="true" />移除</button>}</td>
         </tr>)}</tbody></table></div>
       <div className="vl-toolbar">
         <input value={address} onChange={event => setAddress(event.target.value)} placeholder="0x… 以太坊主网 ERC-20 代币地址" aria-label="代币合约地址" size={46} />
-        <button type="button" className="button secondary" disabled={!valid || write.busy !== null || writeBlocked} onClick={add}>{write.busy === 'token:add' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}加入白名单</button>
+        <button type="button" className="button secondary" disabled={addReason !== null} title={addReason ?? undefined} onClick={add}>{write.busy === 'token:add' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}加入白名单</button>
       </div>
       <p className="vl-note">只加标准 ERC-20（USDT 等无返回值转账已在合约层兼容）。转账扣税、会改余额（rebase）或可冻结的代币会导致模拟与上链不一致，加入前请在 Etherscan 核对合约。</p>
     </section>
@@ -325,11 +330,14 @@ function Pools({ view, write, refreshFailed, onChanged }: { view: MevStateView; 
 function SettingsTab({ view, write, refreshFailed, onChanged }: { view: MevStateView; write: Write; refreshFailed: boolean; onChanged: Changed }) {
   const [sync, setSync] = useState<SettingsSyncState>(() => initSettingsSync(view.settings));
   const [problem, setProblem] = useState<string | null>(null);
-  const writeBlocked = refreshFailed || view.worker.status === 'incompatible' || (view.worker.mode === 'remote' && (view.worker.status === 'offline' || view.worker.stale));
+  const writeReason = mevWriteBlocker(view.worker, refreshFailed);
+  const writeBlocked = writeReason !== null;
   useEffect(() => {
     setSync(current => receiveServerSettings(current, view.settings));
   }, [view.settings, sync.touched]);
   const dirty = settingsChanged(sync.form, sync.baseline);
+  const saveReason = mevSettingsSaveBlocker({ dirty, busy: write.busy, worker: view.worker, refreshFailed });
+  const revertReason = write.busy !== null ? '另一项操作进行中' : !dirty ? '尚未修改参数' : null;
   const save = () => {
     if (writeBlocked) return;
     const request = settingsRequest(sync.form);
@@ -392,8 +400,8 @@ function SettingsTab({ view, write, refreshFailed, onChanged }: { view: MevState
     </div>)}
     <div className="vl-actions">
       {problem ? <Callout tone="error">{problem}</Callout> : null}
-      <button type="button" className="button" disabled={!dirty || write.busy !== null || writeBlocked} onClick={save}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存参数</button>
-      <button type="button" className="button secondary" disabled={!dirty || write.busy !== null} onClick={() => { setProblem(null); setSync(current => revertSettingsSync(current, view.settings)); }}>撤销修改</button>
+      <button type="button" className="button primary" disabled={saveReason !== null} title={saveReason ?? undefined} onClick={save}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存参数</button>
+      <button type="button" className="button secondary" disabled={revertReason !== null} title={revertReason ?? undefined} onClick={() => { setProblem(null); setSync(current => revertSettingsSync(current, view.settings)); }}>撤销修改</button>
     </div>
   </section>;
 }

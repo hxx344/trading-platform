@@ -40,7 +40,9 @@ import {
   type AnalyticsOverviewReport,
   type AnalyticsRange,
   type ExternalArbRange,
+  type ModuleExecutionQualityRow,
   type PortfolioDailyPoint,
+  type StrategyAttributionRow,
 } from './analytics-model.ts';
 import { clock } from '../labels.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -59,26 +61,39 @@ const CHART_MARGIN = { top: 12, right: 66, bottom: 28 };
 
 const EQUITY_LAYERS: readonly PlotLayer[] = [
   { kind: 'area', key: 'equityUsd', lower: 0, fill: 'var(--accent)', opacity: 0.12 },
-  { kind: 'line', key: 'equityUsd', color: 'var(--accent)', width: 2 },
+  { kind: 'line', key: 'equityUsd', color: 'var(--accent)', width: 2, active: true },
 ];
 
 const DRAWDOWN_LAYERS: readonly PlotLayer[] = [
   { kind: 'area', key: 'drawdownPct', lower: 0, fill: 'var(--error)', opacity: 0.16 },
-  { kind: 'line', key: 'drawdownPct', color: 'var(--error)', width: 2 },
+  { kind: 'line', key: 'drawdownPct', color: 'var(--error)', width: 2, active: true },
 ];
 
 const DRAWDOWN_REFS = [{ y: 0, color: 'var(--border)', dash: '3 4' }] as const;
 
-function useActivePoint(series: readonly PortfolioDailyPoint[], hover: HoverStore): PortfolioDailyPoint | null {
+type SortDir = 'desc' | 'asc';
+type AttrSortKey = 'grossPnlUsd' | 'feesUsd' | 'fundingUsd' | 'slippageUsd' | 'netPnlUsd' | 'tradeCount' | 'winRate';
+type ExecSortKey = 'orderCount' | 'fillRate' | 'latencyP50Ms' | 'latencyP95Ms' | 'avgSlippageBps' | 'partialFillRate' | 'residualLegRate' | 'stuckOrderRate';
+
+function compareNullableNum(a: number | null | undefined, b: number | null | undefined, dir: SortDir): number {
+  const aOk = a !== null && a !== undefined && Number.isFinite(a);
+  const bOk = b !== null && b !== undefined && Number.isFinite(b);
+  if (!aOk && !bOk) return 0;
+  if (!aOk) return 1;
+  if (!bOk) return -1;
+  return dir === 'desc' ? b - a : a - b;
+}
+
+function useActivePoint(series: readonly PortfolioDailyPoint[], hover: HoverStore): { pt: PortfolioDailyPoint | null; inspecting: boolean } {
   const hoverTime = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
-  if (series.length === 0) return null;
-  if (hoverTime === null) return series[series.length - 1]!;
+  if (series.length === 0) return { pt: null, inspecting: false };
+  if (hoverTime === null) return { pt: series[series.length - 1]!, inspecting: false };
   const idx = nearestTimeIndex(series, hoverTime);
-  return idx >= 0 ? series[idx]! : series[series.length - 1]!;
+  return { pt: idx >= 0 ? series[idx]! : series[series.length - 1]!, inspecting: idx >= 0 };
 }
 
 function EquityReadout({ series, hover }: { series: readonly PortfolioDailyPoint[]; hover: HoverStore }) {
-  const pt = useActivePoint(series, hover);
+  const { pt, inspecting } = useActivePoint(series, hover);
   if (!pt) return null;
   const tone = valueTone(pt.dailyReturnUsd);
   return (
@@ -91,6 +106,7 @@ function EquityReadout({ series, hover }: { series: readonly PortfolioDailyPoint
         </span>
       </div>
       <span className="an-chart-readout-date">
+        <span className={`an-readout-badge${inspecting ? ' inspecting' : ''}`}>{inspecting ? '悬停日期' : '窗口末值'}</span>{' '}
         {pt.date}{pt.partial ? ' · 部分估值' : ''}
       </span>
     </div>
@@ -98,7 +114,7 @@ function EquityReadout({ series, hover }: { series: readonly PortfolioDailyPoint
 }
 
 function DrawdownReadout({ series, hover }: { series: readonly PortfolioDailyPoint[]; hover: HoverStore }) {
-  const pt = useActivePoint(series, hover);
+  const { pt, inspecting } = useActivePoint(series, hover);
   if (!pt) return null;
   return (
     <div className="an-chart-readout" aria-live="polite">
@@ -110,7 +126,10 @@ function DrawdownReadout({ series, hover }: { series: readonly PortfolioDailyPoi
           回撤金额 {formatSignedUsd(pt.drawdownUsd)}
         </span>
       </div>
-      <span className="an-chart-readout-date">{pt.date}</span>
+      <span className="an-chart-readout-date">
+        <span className={`an-readout-badge${inspecting ? ' inspecting' : ''}`}>{inspecting ? '悬停日期' : '窗口末值'}</span>{' '}
+        {pt.date}
+      </span>
     </div>
   );
 }
@@ -120,6 +139,8 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
   const [extRange, setExtRange] = useState<ExternalArbRange>(range);
   const [showAllAttr, setShowAllAttr] = useState(false);
   const [showAllExec, setShowAllExec] = useState(false);
+  const [attrSort, setAttrSort] = useState<{ key: AttrSortKey; dir: SortDir } | null>(null);
+  const [execSort, setExecSort] = useState<{ key: ExecSortKey; dir: SortDir } | null>(null);
   const [extTab, setExtTab] = useState<ExternalArbTab>('apyx-onchain-arb');
   const extSectionRef = useRef<HTMLDivElement | null>(null);
   const [hover] = useState(createHoverStore);
@@ -151,15 +172,53 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
     EQUITY_LAYERS[1]!,
   ], [eqAxis.domain]);
 
-  const attrRows = useMemo(
-    () => (data ? filterAttributionRows(data.attribution.modules, showAllAttr) : []),
-    [data, showAllAttr],
-  );
+  const attrRows = useMemo(() => {
+    const base = data ? filterAttributionRows(data.attribution.modules, showAllAttr) : [];
+    if (!attrSort) return base;
+    return [...base].sort((a: StrategyAttributionRow, b: StrategyAttributionRow) => compareNullableNum(a[attrSort.key], b[attrSort.key], attrSort.dir));
+  }, [data, showAllAttr, attrSort]);
 
-  const execRows = useMemo(
-    () => (data ? filterExecutionRows(data.execution.modules, showAllExec) : []),
-    [data, showAllExec],
-  );
+  const execRows = useMemo(() => {
+    const base = data ? filterExecutionRows(data.execution.modules, showAllExec) : [];
+    if (!execSort) return base;
+    return [...base].sort((a: ModuleExecutionQualityRow, b: ModuleExecutionQualityRow) => compareNullableNum(a[execSort.key], b[execSort.key], execSort.dir));
+  }, [data, showAllExec, execSort]);
+
+  const closedAttribution = useMemo(() => {
+    if (!data) return null;
+    const live = data.attribution.modules.filter(r => r.enabled && !r.paperOnly);
+    const closed = live.filter(r => r.netPnlUsd !== null);
+    const partial = live.filter(r => r.netPnlUsd === null && (r.grossPnlUsd !== null || r.feesUsd !== null || r.fundingUsd !== null || r.slippageUsd !== null));
+    const sumNullable = (rows: readonly StrategyAttributionRow[], pick: (r: StrategyAttributionRow) => number | null): number | null => {
+      let sum = 0, any = false;
+      for (const r of rows) {
+        const v = pick(r);
+        if (v !== null && Number.isFinite(v)) { sum += v; any = true; }
+      }
+      return any ? sum : null;
+    };
+    return {
+      closedCount: closed.length,
+      grossPnlUsd: closed.length > 0 ? sumNullable(closed, r => r.grossPnlUsd) : data.attribution.totals.grossPnlUsd,
+      feesUsd: closed.length > 0 ? sumNullable(closed, r => r.feesUsd) : data.attribution.totals.feesUsd,
+      fundingUsd: closed.length > 0 ? sumNullable(closed, r => r.fundingUsd) : data.attribution.totals.fundingUsd,
+      slippageUsd: closed.length > 0 ? sumNullable(closed, r => r.slippageUsd) : data.attribution.totals.slippageUsd,
+      partialRows: partial,
+      partialGrossUsd: sumNullable(partial, r => r.grossPnlUsd),
+      partialFeesUsd: sumNullable(partial, r => r.feesUsd),
+    };
+  }, [data]);
+
+  const toggleAttrSort = (key: AttrSortKey) => {
+    setAttrSort(prev => prev?.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+  };
+  const toggleExecSort = (key: ExecSortKey) => {
+    setExecSort(prev => prev?.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+  };
+  const attrAriaSort = (key: AttrSortKey): 'ascending' | 'descending' | 'none' =>
+    attrSort?.key === key ? (attrSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+  const execAriaSort = (key: ExecSortKey): 'ascending' | 'descending' | 'none' =>
+    execSort?.key === key ? (execSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
 
   if (!data) {
     if (status === 'error' || status === 'offline') {
@@ -435,12 +494,12 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             <thead>
               <tr>
                 <th>策略模块</th>
-                <th className="num">毛盈亏</th>
-                <th className="num">手续费</th>
-                <th className="num">资金费</th>
-                <th className="num">滑点 (USD)</th>
-                <th className="num">净盈亏</th>
-                <th className="num">笔数 / 胜率</th>
+                <th className="num" aria-sort={attrAriaSort('grossPnlUsd')}><button type="button" className={`an-sort-btn${attrSort?.key === 'grossPnlUsd' ? ' active' : ''}`} onClick={() => toggleAttrSort('grossPnlUsd')}>毛盈亏<span>{attrSort?.key === 'grossPnlUsd' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={attrAriaSort('feesUsd')}><button type="button" className={`an-sort-btn${attrSort?.key === 'feesUsd' ? ' active' : ''}`} onClick={() => toggleAttrSort('feesUsd')}>手续费<span>{attrSort?.key === 'feesUsd' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={attrAriaSort('fundingUsd')}><button type="button" className={`an-sort-btn${attrSort?.key === 'fundingUsd' ? ' active' : ''}`} onClick={() => toggleAttrSort('fundingUsd')}>资金费<span>{attrSort?.key === 'fundingUsd' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={attrAriaSort('slippageUsd')}><button type="button" className={`an-sort-btn${attrSort?.key === 'slippageUsd' ? ' active' : ''}`} onClick={() => toggleAttrSort('slippageUsd')}>滑点 (USD)<span>{attrSort?.key === 'slippageUsd' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={attrAriaSort('netPnlUsd')}><button type="button" className={`an-sort-btn${attrSort?.key === 'netPnlUsd' ? ' active' : ''}`} onClick={() => toggleAttrSort('netPnlUsd')}>净盈亏<span>{attrSort?.key === 'netPnlUsd' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={attrAriaSort('winRate')}><button type="button" className={`an-sort-btn${attrSort?.key === 'winRate' ? ' active' : ''}`} onClick={() => toggleAttrSort('winRate')}>笔数 / 胜率<span>{attrSort?.key === 'winRate' ? (attrSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
                 <th>模拟 vs 实盘对照</th>
                 <th>数据口径与说明</th>
               </tr>
@@ -526,12 +585,12 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             <tfoot>
               <tr className="an-tfoot-row" data-attr-totals="">
                 <td>
-                  实盘已启用合计（{attribution.totals.coveredModules} / {attribution.totals.totalEnabledModules} 具账本）
+                  实盘闭环账本合计（{attribution.totals.coveredModules} / {attribution.totals.totalEnabledModules} 具闭环净额）
                 </td>
-                <td className="num an-mono">{formatSignedUsd(attribution.totals.grossPnlUsd)}</td>
-                <td className="num an-mono">{formatUsd(attribution.totals.feesUsd)}</td>
-                <td className="num an-mono">{formatSignedUsd(attribution.totals.fundingUsd)}</td>
-                <td className="num an-mono">{formatSignedUsd(attribution.totals.slippageUsd)}</td>
+                <td className={`num an-mono ${valueTone(closedAttribution?.grossPnlUsd ?? attribution.totals.grossPnlUsd) === 'up' ? 'an-up' : valueTone(closedAttribution?.grossPnlUsd ?? attribution.totals.grossPnlUsd) === 'down' ? 'an-down' : ''}`}>{formatSignedUsd(closedAttribution?.grossPnlUsd ?? attribution.totals.grossPnlUsd)}</td>
+                <td className="num an-mono">{formatUsd(closedAttribution?.feesUsd ?? attribution.totals.feesUsd)}</td>
+                <td className={`num an-mono ${valueTone(closedAttribution?.fundingUsd ?? attribution.totals.fundingUsd) === 'up' ? 'an-up' : valueTone(closedAttribution?.fundingUsd ?? attribution.totals.fundingUsd) === 'down' ? 'an-down' : ''}`}>{formatSignedUsd(closedAttribution?.fundingUsd ?? attribution.totals.fundingUsd)}</td>
+                <td className="num an-mono">{formatSignedUsd(closedAttribution?.slippageUsd ?? attribution.totals.slippageUsd)}</td>
                 <td className={`num an-mono ${realizedTone === 'up' ? 'an-up' : realizedTone === 'down' ? 'an-down' : ''}`}>
                   {formatSignedUsd(attribution.totals.netPnlUsd)}
                 </td>
@@ -543,8 +602,26 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
                     ? `不含模拟盘：${attribution.totals.excludedPaperModules.join('、')}`
                     : '—'}
                 </td>
-                <td className="an-note-cell">{attribution.totals.notes.join('；') || '—'}</td>
+                <td className="an-note-cell">
+                  {[
+                    '仅汇总具闭环净盈亏模块以保持「毛盈亏 + 资金费 − 手续费 = 净盈亏」闭合',
+                    ...attribution.totals.notes,
+                  ].join('；')}
+                </td>
               </tr>
+              {closedAttribution && closedAttribution.partialRows.length > 0 ? (
+                <tr className="an-tfoot-subrow" data-attr-partial-totals="">
+                  <td>未闭环局部记账（{closedAttribution.partialRows.length} 项缺资金费，另列）</td>
+                  <td className={`num an-mono ${valueTone(closedAttribution.partialGrossUsd) === 'up' ? 'an-up' : valueTone(closedAttribution.partialGrossUsd) === 'down' ? 'an-down' : ''}`}>{formatSignedUsd(closedAttribution.partialGrossUsd)}</td>
+                  <td className="num an-mono">{formatUsd(closedAttribution.partialFeesUsd)}</td>
+                  <td className="num an-mono">—</td>
+                  <td className="num an-mono">—</td>
+                  <td className="num an-mono">—</td>
+                  <td className="num an-mono">—</td>
+                  <td className="an-muted">{closedAttribution.partialRows.map(r => r.label).join('、')}</td>
+                  <td className="an-note-cell">局部毛利与手续费未混入上方闭环净盈亏合计，避免会计恒等式失衡</td>
+                </tr>
+              ) : null}
             </tfoot>
           </table>
         </div>
@@ -597,14 +674,14 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             <thead>
               <tr>
                 <th>策略模块</th>
-                <th className="num">委托 / 任务数</th>
-                <th className="num">成交率</th>
-                <th className="num">延迟 P50</th>
-                <th className="num">延迟 P95</th>
-                <th className="num">平均滑点</th>
-                <th className="num">部分成交</th>
-                <th className="num">残腿占比</th>
-                <th className="num">卡单占比</th>
+                <th className="num" aria-sort={execAriaSort('orderCount')}><button type="button" className={`an-sort-btn${execSort?.key === 'orderCount' ? ' active' : ''}`} onClick={() => toggleExecSort('orderCount')}>委托 / 任务数<span>{execSort?.key === 'orderCount' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('fillRate')}><button type="button" className={`an-sort-btn${execSort?.key === 'fillRate' ? ' active' : ''}`} onClick={() => toggleExecSort('fillRate')}>成交率<span>{execSort?.key === 'fillRate' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('latencyP50Ms')}><button type="button" className={`an-sort-btn${execSort?.key === 'latencyP50Ms' ? ' active' : ''}`} onClick={() => toggleExecSort('latencyP50Ms')}>延迟 P50<span>{execSort?.key === 'latencyP50Ms' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('latencyP95Ms')}><button type="button" className={`an-sort-btn${execSort?.key === 'latencyP95Ms' ? ' active' : ''}`} onClick={() => toggleExecSort('latencyP95Ms')}>延迟 P95<span>{execSort?.key === 'latencyP95Ms' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('avgSlippageBps')}><button type="button" className={`an-sort-btn${execSort?.key === 'avgSlippageBps' ? ' active' : ''}`} onClick={() => toggleExecSort('avgSlippageBps')}>平均滑点<span>{execSort?.key === 'avgSlippageBps' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('partialFillRate')}><button type="button" className={`an-sort-btn${execSort?.key === 'partialFillRate' ? ' active' : ''}`} onClick={() => toggleExecSort('partialFillRate')}>部分成交<span>{execSort?.key === 'partialFillRate' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('residualLegRate')}><button type="button" className={`an-sort-btn${execSort?.key === 'residualLegRate' ? ' active' : ''}`} onClick={() => toggleExecSort('residualLegRate')}>残腿占比<span>{execSort?.key === 'residualLegRate' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
+                <th className="num" aria-sort={execAriaSort('stuckOrderRate')}><button type="button" className={`an-sort-btn${execSort?.key === 'stuckOrderRate' ? ' active' : ''}`} onClick={() => toggleExecSort('stuckOrderRate')}>卡单占比<span>{execSort?.key === 'stuckOrderRate' ? (execSort.dir === 'desc' ? '↓' : '↑') : '↕'}</span></button></th>
                 <th>遥测说明</th>
               </tr>
             </thead>

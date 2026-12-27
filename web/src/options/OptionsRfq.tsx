@@ -3,7 +3,7 @@ import { sha256 } from 'ethers/crypto';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import {
-  isRfqExecutionPending, money, monotonicNow, optionsReadProblem, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCreateBody, rfqCreateProblem, rfqEstimatedServerNow, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, utcTime,
+  isRfqExecutionPending, money, monotonicNow, optionsReadProblem, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCancelProblem, rfqCreateBody, rfqCreateProblem, rfqEstimatedServerNow, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, utcTime,
 } from './options-form.ts';
 import type { DeskStrategyMode, PaneRefreshRef, RfqAccepted, RfqQuote, RfqStatus, RfqView } from './options-types.ts';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
@@ -79,6 +79,11 @@ function ExecuteDialog({ selected, view, serverNowMs, changed, blocked, pendingU
   const quote = selected?.quote;
   const left = quote && serverNowMs !== null ? quoteSecondsLeft(quote, serverNowMs) : 0;
   const expired = left < 2 || blocked !== null || pendingUnknown;
+  const submitBlocker = sending
+    ? '正在提交报价执行'
+    : pendingUnknown
+      ? '上一笔执行结果待核对，请勿重复提交'
+      : blocked ?? (left < 2 ? '报价即将过期或已过期，请关闭后选择新的报价' : !confirmed ? '请先勾选确认以上合约与整组报价' : null);
   const rfq = view?.rfq ?? null;
   const net = quote?.netUsd ?? null, fee = quote?.feeUsd ?? null;
   return <dialog ref={dialog} className="trade-dialog" aria-labelledby="rfqConfirmTitle" onCancel={event => { event.preventDefault(); onClose(); }}>
@@ -91,7 +96,7 @@ function ExecuteDialog({ selected, view, serverNowMs, changed, blocked, pendingU
       <p className="loss" role="status">{error ?? (changed ? '报价内容已更新，请重新核对后再确认。' : '')}</p>
       <p className="execution-caveat">{rfq?.mode === 'short_strangle' ? '无保护腿，亏损无上限。' : ''}确认后提交本次报价，整组一次成交；服务会按报价价格再核一次风险上限与到期日。取消询价不能撤回已提交的执行。</p>
       <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmedFor(event.target.checked ? selected.fingerprint : null)} /><span>我确认以上合约、方向、数量、整组报价和风险。</span></label>
-      <button className="button primary" type="button" disabled={!confirmed || sending || expired} data-busy={sending ? '' : undefined} onClick={() => onSubmit(selected)}>{sending ? '提交中…' : '确认并执行报价'}</button>
+      <button className="button primary" type="button" disabled={submitBlocker !== null} title={submitBlocker ?? undefined} data-busy={sending ? '' : undefined} onClick={() => onSubmit(selected)}>{sending ? '提交中…' : '确认并执行报价'}</button>
     </> : null}
   </dialog>;
 }
@@ -172,6 +177,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
   const readIssue = optionsReadProblem({ status: read.status, error: read.error, startedMonoMs: timed?.startedMonoMs ?? null }, '组合询价', nowMono);
   const createProblem = rfqCreateProblem(view, quantity, strategy) ?? readIssue ?? (creating ? '提交中' : null);
   const open = rfqOpen(rfq);
+  const cancelProblem = rfqCancelProblem({ rfq, canceling, sending, offline: read.status === 'offline' });
   const createProblemRef = useRef(createProblem);
   createProblemRef.current = createProblem;
   const executeBlocked = readIssue ?? (!open ? '询价已不在可执行状态' : sending || canceling ? '另一项操作进行中' : null);
@@ -309,7 +315,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
           <p>{live && rfq ? `${rfqStrategyLabel(rfq.mode)} · 每腿 ${quantityText(rfq.legs[0]?.qty ?? '0')} BTC · 发给 ${rfq.counterparties.length} 家做市商` : strategy === 'manual_custom' || strategy === 'trend_m50' ? `当前执行台选择：${rfqStrategyLabel(strategy)}` : `按执行台当前选择询价：${rfqStrategyLabel(strategy)} · 每腿 ${quantity ?? '--'} BTC`}
             <span>{createProblem && !live ? createProblem : '整组一次成交；执行前服务按报价价格再核风险上限与到期日，成交后按开仓组合跟踪。'}</span></p>
           <button className="button ghost" type="button" disabled={createProblem !== null} title={createProblem ?? undefined} onClick={() => void create()}>{creating ? '创建中…' : '创建 RFQ ↗'}</button>
-          <button className="button close-button" type="button" disabled={!open || canceling || sending || read.status === 'offline'} onClick={() => void cancel()}>{canceling ? '取消中…' : '取消询价'}</button>
+          <button className="button close-button" type="button" disabled={cancelProblem !== null} title={cancelProblem ?? undefined} onClick={() => void cancel()}>{canceling ? '取消中…' : '取消询价'}</button>
         </div>
         {errors.map(text => <p key={text} className="loss" role="status">{text}</p>)}
         <div className="rfq-meta">

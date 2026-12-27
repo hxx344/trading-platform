@@ -18,7 +18,8 @@ import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts'
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from '../shared/trade-request-client.ts';
 import { confirmPendingStop } from '../dual-leg/order-confirm.ts';
 import { StatePanel } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
+import { PREVIEW_EXPIRED_TITLE, previewCountdown } from '../dual-leg/dual-leg-form-shared.ts';
 import {
   balanceCurrencyLabel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
   nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
@@ -655,6 +656,12 @@ function Ticket({
   const pending = isNativeCommand(record) ? record : null;
   const [lookup, setLookup] = useState<NativeCommand | null>(() => pending);
   const [plan, setPlan] = useState<NativePreview | null>(null), [busy, setBusy] = useState(false);
+  const [previewNow, setPreviewNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!plan) return undefined;
+    setPreviewNow(Date.now());
+    return startCoarseClock(1_000, setPreviewNow);
+  }, [plan]);
   const [message, setMessage] = useState<OrderConfirmMessage | null>(null);
   const dialog = useDialogGuard(), sending = useRef(false), planRef = useRef(plan);
   const panelRef = useRef<HTMLElement | null>(null), quantityInputRef = useRef<HTMLInputElement | null>(null);
@@ -840,7 +847,9 @@ function Ticket({
       onChange={event => set('timed', { ...timed, [key]: event.target.value })} /></label>;
   }
   const requireFixed = () => setMessage({ tone: 'err', text: '切换前请先取消资金费条件。手动委托和金额梯度都不核对资金费差。' });
-  const expired = plan !== null && Date.now() >= plan.expiresAt;
+  const countdown = plan ? previewCountdown(plan.expiresAt, previewNow) : null;
+  const expired = countdown ? countdown.expired : false;
+  const confirmBlockedByExpiry = expired && !pending;
   const planTicket = plan?.intent.native, planBase = planTicket ? baseOfSymbol(planTicket.symbol) : '';
   const timedPlan = planTicket?.automation?.timed;
   const planName = !planTicket ? '' : timedPlan ? timedModes[planTicket.action] : modes[planTicket.automation ? 'auto' : planTicket.action];
@@ -973,13 +982,13 @@ function Ticket({
         {includesHl && <p className="muted">Hyperliquid（含 XYZ）腿：默认发保护限价 IOC，启用首腿被动挂单时以 Alo 只挂单按自编号（cloid）挂撤与核查实成量。</p>}
         {includesLighter && <p className="muted">Lighter / Lighter RH 腿仅发 IOC 滑点保护市价单（不可撤单）；若本机同时启用 DEX 价差服务，请务必使用独立子账户。</p>}
         {unavailable && <p className="notice" role="status">{unavailable} {missingPageConfigurable.map(venue => <a key={venue} className="callout-action" href={`#/native-accounts/${venue}`}>去配置 {VENUE_NAMES[venue]} 账户</a>)} {missingManagedCex.length > 0 ? <a className="callout-action" href="#/settings">设置 → 从工作台导入 → 原油执行账户</a> : null}</p>}
-        <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : timed ? `预览${timedModes[form.mode]}` : '预览双腿委托'}</button>
+        <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue} title={unavailable ? unavailable : stale ? '执行状态已过期，请等待连接恢复' : !validSymbol ? '请输入有效的 1:1 加密或股票/ETF 线性永续合约' : form.longVenue === form.shortVenue ? '请选择两个不同交易所' : undefined}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : timed ? `预览${timedModes[form.mode]}` : '预览双腿委托'}</button>
         {!validSymbol && <span role="status"> 请输入有效的 1:1 加密或股票/ETF 线性永续合约（如 BTCUSDT、INTCUSDT）。</span>}
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}
     {plan && <section className="execution-review ns-plan-review" aria-label="原生交易预览">
-      <div className="execution-review-title"><div><h3>{planName}预览</h3><p>预览有效至 {time(plan.expiresAt)} 北京时间</p></div></div>
+      <div className="execution-review-title"><div><h3>{planName}预览</h3><p>预览有效至 {time(plan.expiresAt)} 北京时间 · <span className={`execution-countdown${countdown?.urgent ? ' warning' : ''}`} role="timer" aria-live="off">{countdown?.text}</span></p></div></div>
       <p className="ns-order-text">{orderText(plan.intent.native)}</p>
       {plan.intent.native.automation?.ladder && <p>下表按首档首笔试算。实际每笔按已成交仓位、当前价差与可用额度重新计算。</p>}
       <p>{timedPlan ? '首批预览毛价差' : '盘口毛价差'} <strong>{pct(spreadPercent(plan.intent.native.action, [planLongLeg!.quote, planShortLeg!.quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
@@ -991,7 +1000,7 @@ function Ticket({
         <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
       <p>{protectionText(plan)}</p>
-      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
+      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || confirmBlockedByExpiry || stale || planUnavailable || typeof record === 'string'} title={confirmBlockedByExpiry ? PREVIEW_EXPIRED_TITLE : busy ? '正在提交确认请求，请稍候' : lookup ? '正在查询原请求结果，请稍候' : stale ? '执行状态已过期，请等待连接恢复' : planUnavailable ? '所选组合存在未绑定或异常的执行账户' : typeof record === 'string' ? '请先处理此标签页的确认记录状态' : undefined} onClick={() => void confirm(plan)}>{confirmBlockedByExpiry ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
         {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}
     {message && <p role="status" className={message.tone === 'err' ? 'execution-message warning' : 'execution-message'}>{message.text}</p>}
@@ -1087,12 +1096,11 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     void refresh();
   }, [refresh]);
 
-  const fundingMode = Boolean(form.funding);
   const triggerClosePrefill = useCallback((target: NativeSpreadPositionPair) => {
-    if (formLocked || fundingMode || staleStatus) return;
+    if (formLocked || staleStatus) return;
     setFormSynced(prev => prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
-  }, [formLocked, fundingMode, staleStatus, setFormSynced]);
+  }, [formLocked, staleStatus, setFormSynced]);
 
   if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = desk.data, stale = staleStatus;
@@ -1295,7 +1303,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       })}
     </section> : null}
 
-    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked || !!form.funding} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} onRefresh={refresh} />
+    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2></header>

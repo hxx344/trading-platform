@@ -175,7 +175,14 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
         <span className="muted">账户余额每分钟读取，权益每 5 分钟记一个快照，交易所盈亏每 3 分钟读取；曲线覆盖近 {data.windowDays} 天。</span>
         <span className="grow" />
         <a className="button secondary" href={varLighterHref('settings')}>管理凭据</a>
-        <button type="button" className="button primary" aria-busy={busy || undefined} disabled={busy || totals.configured === 0} onClick={triggerRefresh}>
+        <button
+          type="button"
+          className="button primary"
+          aria-busy={busy || undefined}
+          disabled={busy || totals.configured === 0}
+          title={totals.configured === 0 ? '尚未配置任何 DEX 实盘账户凭据' : busy ? (data.refreshing ? '正在刷新账户余额与盈亏，请稍候' : data.cooldownMs > 0 ? `刷新冷却中，约 ${Math.ceil(data.cooldownMs / 1000)} 秒后可再次刷新` : '请求处理中，请稍候') : undefined}
+          onClick={triggerRefresh}
+        >
           {busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}
           {data.refreshing ? '刷新中…' : data.cooldownMs > 0 ? `刷新账户（${Math.ceil(data.cooldownMs / 1000)}s）` : '刷新账户'}
         </button>

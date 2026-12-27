@@ -1,17 +1,18 @@
 import './crossex.css';
-import { koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
+import { hasLighter, koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { accountLevFor, baseCoinOf, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
+import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
 import { verifiedLeverageNotice } from './crossex-display.ts';
@@ -30,27 +31,30 @@ type TextField = Exclude<keyof Draft, 'conditions' | 'timed' | 'unit' | 'action'
 function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
+  const lighter = hasLighter(activePair);
   const maker = isMakerMode(draft.mode);
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
+  const [labelA, labelB] = marginLegLabels(activePair);
+  const [makerLabel, hedgeLabel] = makerLeg === 'A' ? [labelA, labelB] : [labelB, labelA];
   const marketHedge = isLegacyExec && usesMarketHedge(draft);
   const wsMaker = !isLegacyExec && (!!state.portfolio || koreaPair(activePair));
   const spread = spreadTerms({ ...draft, pair: activePair });
   const hedgeTag = isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A' ? '市价' : 'IOC';
   const rpiSupportedA = isLegacyPair
     ? state.market.gate.rule?.supportRpi !== false
-    : state.market.gate.rule?.supportRpi === true;
-  const rpiSupportedB = state.market.short.rule?.supportRpi === true;
+    : activePair.legA.venue !== 'LIGHTER' && state.market.gate.rule?.supportRpi === true;
+  const rpiSupportedB = activePair.legB.venue !== 'LIGHTER' && state.market.short.rule?.supportRpi === true;
   const anyRpiSupported = isLegacyPair || rpiSupportedA || rpiSupportedB;
   const makerRpiSupported = makerLeg === 'A' ? rpiSupportedA : rpiSupportedB;
   const rpiHint = !anyRpiSupported
     ? '当前组合两条腿均不支持 RPI，已禁用该选项。'
     : draft.mode === 'rpi' && !makerRpiSupported
-      ? `${formatLegShort(makerSpec)} 不支持 RPI，请切换至支持 RPI 的腿。`
+      ? `${makerLabel} 不支持 RPI，请切换至支持 RPI 的腿。`
       : draft.mode !== 'rpi' && (!isLegacyPair || rpiSupportedA) && (!rpiSupportedA || !rpiSupportedB)
-        ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
+        ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
         : draft.mode === 'rpi' && (!rpiSupportedA || !rpiSupportedB)
-          ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
+          ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
           : null;
   const live = !!state.account;
   const p = estimate?.pricing;
@@ -118,7 +122,9 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       <fieldset disabled={busy || vm.switchingPair} aria-label="委托参数">
         <div className="cx-seg cx-action">
           <button type="button" aria-pressed={opening} onClick={() => { if (!opening) edit({ action: 'open', unit: 'amount', qty: '' }); }}>开仓</button>
-          <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>只减平仓</button>
+          <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>
+            {marketHedge && draft.mode === 'maker' ? '平仓' : '只减平仓'}
+          </button>
         </div>
         {isLegacyPair && <div className="cx-line"><b>空腿交易所</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
@@ -126,10 +132,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         </div>}
         {isolatedLeg && <Callout tone="warning">所选组合含逐仓合约，仅逐仓、不与全仓互抵保证金。</Callout>}
         <div className="cx-seg cx-modes" role="group" aria-label="执行模式">
-          <button type="button" aria-pressed={draft.mode === 'fok'} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
+          <button type="button" aria-pressed={draft.mode === 'fok'} disabled={lighter} title={lighter ? 'Lighter 永续不支持 FOK' : undefined} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
           <button type="button" aria-pressed={draft.mode === 'maker'} aria-label={'普通 Maker 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'maker' })}>Maker + {hedgeTag}</button>
           <button type="button" aria-pressed={draft.mode === 'rpi'} disabled={!anyRpiSupported} title={anyRpiSupported ? undefined : '当前组合两条腿均不支持 RPI 挂单'} aria-label={'RPI 挂单 + ' + hedgeTag + ' 对冲'} onClick={selectRpi}>RPI + {hedgeTag}</button>
         </div>
+        {lighter && <small className="muted">Lighter 永续支持普通挂单和限价 IOC 对冲，不支持双 FOK。</small>}
         {maker && <div className="cx-line">
           <b>挂单腿（Maker）</b>
           <div className="cx-seg" role="group" aria-label="挂单腿">
@@ -137,25 +144,27 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
               type="button"
               aria-pressed={makerLeg === 'A'}
               disabled={draft.mode === 'rpi' && !rpiSupportedA}
-              title={draft.mode === 'rpi' && !rpiSupportedA ? `${formatLegShort(activePair.legA)} 不支持 RPI 挂单` : undefined}
+              title={draft.mode === 'rpi' && !rpiSupportedA ? `${labelA} 不支持 RPI 挂单` : undefined}
               onClick={() => edit({ makerLeg: 'A' })}
-            >{formatLegShort(activePair.legA)}</button>
+            >{labelA}</button>
             <button
               type="button"
               aria-pressed={makerLeg === 'B'}
               disabled={draft.mode === 'rpi' && !rpiSupportedB}
-              title={draft.mode === 'rpi' && !rpiSupportedB ? `${formatLegShort(activePair.legB)} 不支持 RPI 挂单` : undefined}
+              title={draft.mode === 'rpi' && !rpiSupportedB ? `${labelB} 不支持 RPI 挂单` : undefined}
               onClick={() => edit({ makerLeg: 'B' })}
-            >{formatLegShort(activePair.legB)}</button>
+            >{labelB}</button>
           </div>
         </div>}
+        {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
+          <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
         {maker && rpiHint && <small className="muted">{rpiHint}</small>}
-        {maker && <small className="muted">在 {formatLegShort(makerSpec)} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {formatLegShort(hedgeSpec)} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交，核实零成交后最多追价 8 次' : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
+        {maker && <small className="muted">在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交' + makerRepriceHint(estimate?.plan) : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
         <div className="cx-line cx-amount-row">
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
             <button type="button" aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, preview)); }}>{equityUnits ? '按股数' : '按数量'}</button>
-          </div> : <button type="button" className="button secondary" disabled={!canClose} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
+          </div> : <button type="button" className="button secondary" disabled={!canClose} title={!canClose ? '当前无可平持仓' : undefined} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
           <div className="cx-seg">
             <button type="button" aria-pressed={!draft.timed} onClick={() => edit({ timed: false })}>单次</button>
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
@@ -182,7 +191,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <span>{notionalPair ? '配比偏差' : spread?.admissionOnly ? '挂单时预估价差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
       {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && (!vm.unavailable || vm.reviewing) &&
-        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
+        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
@@ -201,9 +210,20 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>}
         <div className="toolbar">
           <button type="button" className="button secondary" disabled={busy} onClick={vm.clearPreview}>返回修改</button>
-          <button type="button" className="button danger" disabled={busy || !!deny || remaining <= 0} onClick={() => void vm.start()}>确认实盘计划</button>
+          <button
+            type="button"
+            className="button danger"
+            disabled={busy || !!deny || remaining <= 0}
+            title={busy ? '请求处理中，请稍候' : deny ? deny : remaining <= 0 ? '实盘预览已失效，请返回重新生成预览' : undefined}
+            onClick={() => void vm.start()}
+          >确认实盘计划</button>
         </div>
-      </div> : <button type="submit" className="button primary" disabled={busy || !!deny}>
+      </div> : <button
+        type="submit"
+        className="button primary"
+        disabled={busy || !!deny}
+        title={busy ? '请求处理中，请稍候' : deny ?? undefined}
+      >
         预览实盘{opening ? '开仓' : '平仓'}
       </button>}
     </form>
@@ -238,7 +258,7 @@ function HistorySection({
 
 type PageProps = { onExpired: () => void; retired: boolean };
 
-export function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
+export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
   const symbols = contracts && entrySymbols(contracts);
   const catalog = useLiveResource<CatalogResponse>(symbols ? '/api/crossex/catalog?q=' + symbols[0].base + '&limit=200' : '', {
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
@@ -259,7 +279,7 @@ export function CrossExPage({ contracts, ...props }: PageProps & { contracts?: s
       <a className="button secondary" href="#/crossex">打开默认组合</a>
     </div>
   </StatePanel>;
-}
+});
 
 function jumpTo(selector: string) {
   const target = document.querySelector<HTMLElement>('.cx-desk ' + selector);
@@ -282,6 +302,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const verified = !vm.switchingPair && verifiedLeverageNotice(state);
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
+  const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} />;
   return <div className="cx-desk">
     <div className="cx-route">
       <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -339,11 +360,10 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {koreaPair(vm.activePair) && !vm.switchingShort && <KoreaPanel key={state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />}
     {!vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />}
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
-      {vm.switchingPair ? <div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>
+      {vm.switchingPair ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
         : <Quotes mainSymbol={vm.mainSymbol} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
-          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired} />}
+          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>{ticket}</Quotes>}
       {!vm.marketOnly && <>
-        <Ticket vm={vm} state={state} />
         {!vm.switchingPair && <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />}
         {!vm.switchingPair && vm.isLegacyExec && <Dividend pricing={pricing} />}
       </>}

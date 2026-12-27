@@ -1,9 +1,9 @@
 import { useMemo } from 'react';
 import type { LegSpec } from '../../../src/crossex/types.ts';
 import type { Candidate } from '../../../src/exdiv-arb/cross-desk.ts';
-import { useCoarseNow } from '../use-live-resource.ts';
 import type { useExDivArb } from './use-exdiv-arb.ts';
 import { formatBp, formatCutoffUtc8, formatUsd, type ExDivTab } from './exdiv-arb-form.ts';
+import { useActiveCoarseNow } from './shared.tsx';
 
 const labels = { A: '标的对冲', B: '反向双空', C: '分红资金费', dual: '净值双空', collect: '同股收息', carry: '切价前费差' };
 const leg = (l: LegSpec) => l.venue + ' ' + (l.side === 'LONG' ? '多 ' : '空 ') + l.symbol.split('_')[2];
@@ -11,11 +11,11 @@ const title = (r: Candidate) => leg(r.pair.legA) + ' / ' + leg(r.pair.legB);
 const ratio = (n: number) => '1 ∶ ' + Number(n.toFixed(5));
 const time = (t: number) => formatCutoffUtc8(t).slice(5, 16);
 
-export function CrossDesk({ vm, tab }: { vm: ReturnType<typeof useExDivArb>; tab: ExDivTab }) {
+export function CrossDesk({ vm, tab, active = true }: { vm: ReturnType<typeof useExDivArb>; tab: ExDivTab; active?: boolean }) {
   const { candidates, route, balance, choose, selectedRow, selectedEventId, busy, pollBlocked } = vm;
   const state = vm.state!, desk = state.cross!, p = route?.price;
   const received = useMemo(() => Date.now(), [state.now]);
-  const now = state.now + Math.max(0, useCoarseNow(1000, state.now) - received);
+  const now = state.now + Math.max(0, useActiveCoarseNow(1000, active, state.now) - received);
   const current = (r: Candidate) => r.price && now < r.price.expiresAt && !pollBlocked;
   const reason = (r: Candidate) => r.price && !current(r) ? '行情已过期' : r.reason;
   const valid = candidates.filter(r => !reason(r));

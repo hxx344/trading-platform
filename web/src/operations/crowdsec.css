@@ -53,7 +53,7 @@
 .cs-event[open] summary>svg{transform:rotate(180deg)}
 .cs-event small{display:block;color:var(--text-secondary);font-size:.75rem;margin-top:2px}
 .cs-event b{font-weight:600}
-.cs-address b{font-family:var(--mono,monospace);color:var(--accent)}
+.cs-address b{font-family:var(--font-mono);color:var(--accent)}
 .cs-event .cs-count small,.cs-event .cs-created small{display:none}
 .cs-active{color:var(--warning)}
 .cs-extra{padding:var(--space-md) var(--space-lg);line-height:1.6;background:var(--surface-1)}

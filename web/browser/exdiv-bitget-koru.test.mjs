@@ -31,8 +31,8 @@ function makeLegacyExDivState(now) {
     events: [],
     positions: [],
     recentJobs: [],
-    busySymbols: [],
-    attentionCount: 0,
+    busySymbols: ['KORUUSDT'],
+    attentionCount: 2,
     lastRefreshAt: now,
     lastRefreshError: null,
     cross: { rows: [], uid: '1001', binding: 'demo', liveBlock: null, nav: { day: '2026-12-23', SQQQ: 40, TQQQ: 54 } },
@@ -707,6 +707,32 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.getByText('联合压力', { exact: false }).first().waitFor();
   await desktop.getByTestId('bg-settlement').waitFor();
   assert.equal(await desktop.locator('.bk-stress tbody td').count(), 9);
+  // 顶栏在 bitget-koru 子页签常驻保留运行模式、CrossEx UID、L205 提示条与 attentionCount 高对比角标
+  await desktop.locator('.exdiv-header').getByText('2 笔待核对').waitFor();
+  await desktop.locator('.exdiv-l205-bar').getByText(/KORUUSDT/).waitFor();
+  assert.equal(await desktop.locator('.exdiv-tabs .exdiv-badge').textContent(), '2');
+  const uxLayoutCheck = await desktop.evaluate(() => {
+    const badge = document.querySelector('.exdiv-tabs .exdiv-badge');
+    const numHeaders = [...document.querySelectorAll('table.data th.exdiv-bg-num')];
+    const anchorIds = ['bk-settlement', 'bk-capital-calc', 'bk-market', 'bk-controls', 'bk-terms', 'bk-jobs', 'bk-accounts'];
+    const tops = anchorIds.map(id => {
+      const el = document.getElementById(id);
+      return el ? el.getBoundingClientRect().top + window.scrollY : null;
+    });
+    return {
+      badgeColor: badge ? getComputedStyle(badge).color : null,
+      numHeaderCount: numHeaders.length,
+      nonRightHeaders: numHeaders.filter(th => getComputedStyle(th).textAlign !== 'right').length,
+      tops,
+    };
+  });
+  assert.notEqual(uxLayoutCheck.badgeColor, 'rgb(255, 255, 255)', '.exdiv-badge 不得硬编码低对比度 #fff');
+  assert.ok(uxLayoutCheck.numHeaderCount > 0);
+  assert.equal(uxLayoutCheck.nonRightHeaders, 0, '全部 th.exdiv-bg-num 表头须右对齐');
+  for (let i = 0; i < uxLayoutCheck.tops.length; i += 1) {
+    assert.notEqual(uxLayoutCheck.tops[i], null, `快捷锚点 #${i} 必须存在`);
+    if (i > 0) assert.ok(uxLayoutCheck.tops[i] > uxLayoutCheck.tops[i - 1], `快捷定位栏锚点须严格按纵向 DOM 顺序递增: ${JSON.stringify(uxLayoutCheck.tops)}`);
+  }
   if (process.env.TP_KORU_SCREEN) await desktop.screenshot({ path: process.env.TP_KORU_SCREEN + '-1280.png' });
   await desktop.getByTestId('bg-calc-target').fill('2500');
   await desktop.getByTestId('bg-capital-calc-panel').getByText('+$51.00').waitFor();
@@ -897,24 +923,34 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-pass"]').inputValue(), '');
 
-  // 6) 手动刷新在途时仍可急停。停止后到达的旧失败不能覆盖停止结果。
+  // 6) 空闲态禁用红色“停止续批”防误触；在途实盘提交（exec-*）允许盲停；有任务且手动刷新在途时仍可急停且旧失败不覆盖停止结果。
   const refreshPath = '**/api/exdiv-arb/bitget-koru/refresh';
   const refreshBtn = desktop.getByTestId('bg-refresh-btn');
   const refreshReady = desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])');
   const stopBtn = desktop.getByTestId('bg-stop-btn');
-  const staleError = await nextRequest(desktop, refreshPath);
+  assert.equal(await stopBtn.isDisabled(), true, '空闲态停止续批按钮必须禁用');
+  assert.equal(await stopBtn.getAttribute('title'), '当前无进行中或在途提交的分批任务');
+
+  const staleIdleRefresh = await nextRequest(desktop, refreshPath);
   await refreshBtn.click();
-  const errorRoute = await staleError.taken;
-  assert.equal(await stopBtn.isDisabled(), false, 'busy 期间急停按钮必须可点');
+  const idleRefreshRoute = await staleIdleRefresh.taken;
+  assert.equal(await stopBtn.isDisabled(), true, '空闲态仅刷新行情期间停止按钮仍须禁用');
+  await idleRefreshRoute.fallback();
+  await refreshReady.waitFor();
+
+  await desktop.getByRole('button', { name: '一键全平预览' }).click();
+  await desktop.locator('[data-testid="bg-preview-close"]').waitFor();
+  const pendingBlindClose = await nextRequest(desktop, '**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/close'));
+  await desktop.locator('[data-testid="bg-preview-close"]').getByRole('button', { name: /确认提交/ }).click();
+  await desktop.getByRole('dialog').getByRole('button', { name: '确认实盘提交' }).click();
+  const blindCloseRoute = await pendingBlindClose.taken;
+  assert.equal(await stopBtn.isDisabled(), false, 'exec-* 在途提交期间盲停按钮必须可点');
   await stopBtn.click();
   const idle = desktop.getByText(/当前没有可停止的任务/);
   await idle.waitFor();
   assert.equal(stopPosts.length, 1);
-  allowExpectedHttpErrors = true;
-  await json(errorRoute, { message: '急停前的旧刷新异常' }, 503);
+  await blindCloseRoute.fallback();
   await refreshReady.waitFor();
-  allowExpectedHttpErrors = false;
-  assert.equal(await idle.isVisible(), true);
 
   // 首次停发请求未抵达。重试必须核实同一任务并显式确认，保留未知原号。
   const jobId = 'bgj-running-002';
@@ -976,11 +1012,22 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await desktop.getByText('已发出停止续批指令，任务 ' + afterChange.id).waitFor();
   assert.equal(stopPosts[4].jobId, afterChange.id);
 
-  // 7) 切页卸载清零凭据
+  // 7) 切页卸载清零 bitget-koru 明文凭据，同时 hidden 保活主除息工作区草稿（settings <-> bitget-koru 草稿不丢，desk 执行模式只读胶囊）
   await desktop.locator('[data-testid="bg-cred-bitget-key"]').fill('unsaved_key_999');
   await desktop.locator('[data-testid="bg-cred-bitget-secret"]').fill('unsaved_secret_999');
-  await hash(desktop, '#/exdiv-arb');
+  await hash(desktop, '#/exdiv-arb/settings');
   await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor({ state: 'detached' });
+  const alertThresholdInput = desktop.getByLabel('飞书机会告警阈值（bp）');
+  await alertThresholdInput.waitFor();
+  await alertThresholdInput.fill('9876');
+  await hash(desktop, '#/exdiv-arb/desk');
+  await desktop.getByTestId('exdiv-desk-mode-pill').waitFor();
+  await hash(desktop, '#/exdiv-arb/bitget-koru');
+  await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor();
+  assert.equal(await desktop.locator('.exdiv-tabs .exdiv-badge').textContent(), '2');
+  assert.equal(await desktop.getByTestId('exdiv-legacy-workspace').isHidden(), true);
+  await hash(desktop, '#/exdiv-arb/settings');
+  assert.equal(await desktop.getByLabel('飞书机会告警阈值（bp）').inputValue(), '9876', '切入 bitget-koru 再切回 settings 未保存草稿不得丢失');
   await hash(desktop, '#/exdiv-arb/bitget-koru');
   await desktop.locator('[data-testid="bitget-koru-tab"]').waitFor();
   await desktop.locator('[data-testid="bg-account-bitget"] summary').click();

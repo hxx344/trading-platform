@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -8,7 +9,8 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { createRollbackPreviewView, evaluateRollback, readLiveKeysShape, readRollbackFacts, scalpTrailShape } from '../src/service/rollback-preview.ts';
-import { CONFIG_KEY_SINCE, DEX_EXTERNAL_IN, PAIRS_RETIRED_IN, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
+import { compareVersions } from '../src/service/update-handoff.ts';
+import { CONFIG_KEY_SINCE, DEX_EXTERNAL_IN, EXDIV_ARB_IN, EXDIV_BITGET_KORU_IN, EXDIV_OKX_KORU_IN, PAIRS_RETIRED_IN, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, ROLLBACK_UNPUBLISHED_TAGS, SECURITY_HARDENING_IN, type RollbackFacts } from '../src/service/rollback-rules.ts';
 import { operationsHttp } from '../src/http-operations.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 import type { RollbackPreviewReport } from '../src/service/rollback-preview-types.ts';
@@ -256,11 +258,22 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['funding-history-blocks', 'crossex-portfolio', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['exdiv-bitget-koru', 'funding-history-blocks', 'crossex-lighter', 'crossex-portfolio', 'exdiv-okx-koru', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'security-totp-2fa', 'security-audit-db', 'l205-arbiter-quotas', 'risk-control-kill-switch', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'exdiv-arb-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+});
+
+test('CrossEx 回退至 Lighter 只读版本时核对交易与空仓收藏，不接受未发布的标签', () => {
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.394.1');
+  for (const target of ['v0.394.0', 'v0.393.0']) {
+    assert.equal(evaluateRollback({ current: 'v0.394.1', target, facts: facts(), now: 123 }).supported, false);
+  }
+  const known = facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
+  const warning = item(report('v0.394.1', 'v0.393.1', known), 'crossex-lighter');
+  assert.equal(warning.verdict, 'unknown');
+  assert.match(warning.steps.join(' '), /原号.*空仓.*收藏/);
+  assert.equal(item(report('v0.394.1', 'v0.392.2'), 'crossex-lighter').verdict, 'compatible');
 });
 
 test('旧版无法接管多组账本，回退须人工核实并移除连接', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.392.1');
   assert.equal(evaluateRollback({current:'v0.392.1',target:'v0.392.0',facts:facts(),now:123}).supported,false);
   const p = report('v0.392.1', 'v0.391.3', facts({dataFiles:{...emptyFiles(),'crossex-koru.sqlite':true}}));
   assert.equal(item(p, 'crossex-portfolio').verdict,'unknown');
@@ -656,4 +669,115 @@ test('审计回归[#51 P2-5]：v0.305.0..v0.326.1 已发布版本、disabledModu
   const rpiWithDb = report('v0.307.0', 'v0.306.0', facts({ dataFiles: withFiles('crossex-koru.sqlite') }));
   assert.equal(item(rpiWithDb, 'crossex-rpi-jobs').verdict, 'unknown');
   assert.equal(item(report('v0.307.0', 'v0.306.0'), 'crossex-rpi-jobs').verdict, 'compatible');
+});
+
+test('P2-7: 正式版标签清单与未发版标签互补门禁，仓库历史版本标签零漏收', () => {
+  for (const list of [ROLLBACK_KNOWN_RELEASES, ROLLBACK_UNPUBLISHED_TAGS]) {
+    assert.equal(new Set(list).size, list.length);
+    for (let i = 0; i < list.length; i++) {
+      assert.match(list[i]!, /^v\d+\.\d+\.\d+$/);
+      if (i > 0) assert.ok(compareVersions(list[i - 1]!, list[i]!) < 0, `非严格递增：${list[i - 1]} -> ${list[i]}`);
+    }
+  }
+  const knownSet = new Set(ROLLBACK_KNOWN_RELEASES);
+  for (const unpublished of ROLLBACK_UNPUBLISHED_TAGS) {
+    assert.equal(knownSet.has(unpublished), false, `${unpublished} 不应同时在正式版与未发版列表中`);
+    assert.equal(evaluateRollback({ current: ROLLBACK_KNOWN_RELEASES_THROUGH, target: unpublished, facts: facts() }).supported, false);
+  }
+  const gitTags = spawnSync('git', ['tag', '-l', 'v*'], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8' });
+  if (gitTags.status === 0) {
+    const repoTags = gitTags.stdout.split(/\r?\n/).map(line => line.trim()).filter(line => /^v\d+\.\d+\.\d+$/.test(line));
+    if (repoTags.includes('v0.1.0') && repoTags.includes(ROLLBACK_KNOWN_RELEASES_THROUGH)) {
+      const repoSet = new Set(repoTags);
+      const accounted = new Set([...ROLLBACK_KNOWN_RELEASES, ...ROLLBACK_UNPUBLISHED_TAGS]);
+      for (const tag of accounted) assert.ok(repoSet.has(tag), `登记了仓库不存在的标签：${tag}`);
+      const missing = repoTags.filter(tag => compareVersions(tag, ROLLBACK_KNOWN_RELEASES_THROUGH) <= 0 && !accounted.has(tag));
+      assert.deepEqual(missing, [], `截至 ${ROLLBACK_KNOWN_RELEASES_THROUGH} 存在未登记的版本标签`);
+      const trailing = repoTags.filter(tag => compareVersions(tag, ROLLBACK_KNOWN_RELEASES_THROUGH) > 0);
+      assert.ok(trailing.length <= 5, `ROLLBACK_KNOWN_RELEASES_THROUGH 落后超过 5 个标签：${trailing.join(', ')}`);
+    }
+  }
+});
+
+test('P2-7: 近期 R3 状态文件规则（除息四腿/OKX/双腿、TOTP 2FA、安全审计库、L205 配额与急停库）及回退至 v0.391.2 兼容', () => {
+  // v0.392.1 -> v0.391.2 正式版目标受支持
+  assert.equal(evaluateRollback({ current: 'v0.392.1', target: 'v0.391.2', facts: facts() }).supported, true);
+
+  // v0.368.0: Bitget 跨所四腿与旧 OKX 隔离账本
+  assert.equal(EXDIV_BITGET_KORU_IN, 'v0.368.0');
+  for (const file of ['exdiv-bitget-koru.sqlite', 'exdiv-bitget-koru-accounts.json', 'exdiv-okx-koru.sqlite']) {
+    const hit = report('v0.368.0', 'v0.367.0', facts({ dataFiles: withFiles(file) }));
+    assert.equal(item(hit, 'exdiv-bitget-koru').verdict, 'unknown', file);
+    assert.match(item(hit, 'exdiv-bitget-koru').steps.join(' '), /bitget-koru/);
+  }
+  assert.equal(item(report('v0.368.0', 'v0.367.0'), 'exdiv-bitget-koru').verdict, 'compatible');
+  assert.equal(report('v0.369.0', 'v0.368.0', facts({ dataFiles: withFiles('exdiv-bitget-koru.sqlite') })).items.some(r => r.id === 'exdiv-bitget-koru'), false);
+
+  // v0.355.0: OKX 原生 1:3 双腿账本
+  assert.equal(EXDIV_OKX_KORU_IN, 'v0.355.0');
+  assert.equal(item(report('v0.355.0', 'v0.354.1', facts({ dataFiles: withFiles('exdiv-okx-koru.sqlite') })), 'exdiv-okx-koru').verdict, 'unknown');
+  assert.equal(item(report('v0.355.0', 'v0.354.1'), 'exdiv-okx-koru').verdict, 'compatible');
+
+  // v0.311.0: TOTP 2FA、安全审计库、L205 配额库与急停库
+  assert.equal(SECURITY_HARDENING_IN, 'v0.311.0');
+  const withTotp = report('v0.311.0', 'v0.310.0', facts({ dataFiles: withFiles('totp.json') }));
+  assert.equal(item(withTotp, 'security-totp-2fa').verdict, 'manual');
+  assert.match(item(withTotp, 'security-totp-2fa').steps.join(' '), /totp\.json/);
+  assert.equal(item(report('v0.311.0', 'v0.310.0', facts({ dataFiles: null })), 'security-totp-2fa').verdict, 'unknown');
+  assert.equal(item(report('v0.311.0', 'v0.310.0'), 'security-totp-2fa').verdict, 'compatible');
+  for (const [id, file] of [
+    ['security-audit-db', 'security-audit.sqlite'],
+    ['l205-arbiter-quotas', 'l205-arbiter.sqlite'],
+    ['risk-control-kill-switch', 'risk-control.sqlite'],
+  ] as const) {
+    assert.equal(item(report('v0.311.0', 'v0.310.0', facts({ dataFiles: withFiles(file) })), id).verdict, 'unknown', file);
+    assert.equal(item(report('v0.311.0', 'v0.310.0'), id).verdict, 'compatible', file);
+  }
+
+  // v0.257.0: 除息套利双腿任务与专户凭据
+  assert.equal(EXDIV_ARB_IN, 'v0.257.0');
+  for (const file of ['exdiv-arb.sqlite', 'exdiv-binance-account.json', 'exdiv-hl-account.json']) {
+    assert.equal(item(report('v0.257.0', 'v0.256.0', facts({ dataFiles: withFiles(file) })), 'exdiv-arb-page').verdict, 'unknown', file);
+  }
+  assert.equal(item(report('v0.257.0', 'v0.256.0'), 'exdiv-arb-page').verdict, 'compatible');
+});
+
+test('P2-7: readRollbackFacts 与 readLiveKeysShape 拒绝符号链接、目录伪装与超大文件且不泄密', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-rollback-nofollow-'));
+  try {
+    const targetDir = join(root, 'target-dir');
+    const dataDir = join(root, 'data');
+    mkdirSync(targetDir);
+    mkdirSync(dataDir);
+    const realSecrets = join(root, 'real-secrets.json');
+    writeJson(realSecrets, { accounts: { a: { privateKey: PRIVATE_KEY } } });
+
+    // 1) Junction / symlink at configPath & liveKeysFile must resolve to null (unknown), never 'absent'/compatible.
+    const linkedConfig = join(root, 'config-link.json');
+    const linkedLiveKeys = join(root, 'live-keys-link.json');
+    symlinkSync(targetDir, linkedConfig, 'junction');
+    symlinkSync(targetDir, linkedLiveKeys, 'junction');
+    assert.equal(readLiveKeysShape(linkedLiveKeys), null, '符号链接/junction live-keys 不能误判为 absent');
+    const symFacts = await readRollbackFacts({ configPath: linkedConfig, dataDir, liveKeysFile: linkedLiveKeys });
+    assert.equal(symFacts.config, null);
+    assert.equal(symFacts.liveKeys, null);
+
+    // 2) Oversized (> 1 MiB) config or live-keys returns null via readBounded.
+    const hugeJson = join(root, 'huge.json');
+    writeFileSync(hugeJson, `{"pad":"${'x'.repeat(1024 * 1024 + 32)}","secret":"${PRIVATE_KEY}"}`);
+    assert.equal(readLiveKeysShape(hugeJson), null);
+    const hugeFacts = await readRollbackFacts({ configPath: hugeJson, dataDir, liveKeysFile: hugeJson });
+    assert.equal(hugeFacts.config, null);
+    assert.equal(hugeFacts.liveKeys, null);
+    assertNoSecrets(hugeFacts);
+
+    // 3) Non-regular entry (symlink/junction or directory) at a ROLLBACK_DATA_FILES slot in dataDir fails closed to dataFiles=null.
+    symlinkSync(targetDir, join(dataDir, 'totp.json'), 'junction');
+    const poisonedData = await readRollbackFacts({ dataDir });
+    assert.equal(poisonedData.dataFiles, null, '数据目录状态文件被替换为链接或目录时须判未知而非不存在');
+    const preview = report('v0.311.0', 'v0.310.0', poisonedData);
+    assert.equal(item(preview, 'security-totp-2fa').verdict, 'unknown');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -8,7 +8,7 @@ import { applyLegBalances, type OilSnapshot } from './position-ledger.ts';
 import { closedCapital } from './capital.ts';
 import { exDivClosedPnl } from './exdiv-pnl.ts';
 import { parsePage, type PageCursor } from '../../contracts.ts';
-import { readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
+import { createLegsReader, readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
   boundedLocalRead,
   errorSummary,
@@ -1358,6 +1358,7 @@ function summarizeTotals(rows: readonly StrategyAttributionRow[], missingSources
   let totalEnabledModules = 0;
   let coveredModules = 0;
   const excludedPaperModules: string[] = [];
+  const unclosedPartialModules: string[] = [];
   let partial = missingSources.length > 0;
 
   for (const row of rows) {
@@ -1368,11 +1369,17 @@ function summarizeTotals(rows: readonly StrategyAttributionRow[], missingSources
     }
     totalEnabledModules += 1;
     if (row.dataQuality !== 'complete') partial = true;
-    if (row.netPnlUsd !== null) {
-      coveredModules += 1;
-      netSum += row.netPnlUsd;
-      netCount += 1;
+    // 底栏主合计行「实盘已启用合计（X/Y 具账本）」严格仅在 row.netPnlUsd !== null 同集合上聚合，
+    // 防止局部记账模块（有 grossPnlUsd/feesUsd 但缺资金费致 netPnlUsd === null）混入破坏 Gross + Funding - Fees = Net 恒等式。
+    if (row.netPnlUsd === null) {
+      if (row.grossPnlUsd !== null || row.feesUsd !== null || row.fundingUsd !== null || row.slippageUsd !== null) {
+        unclosedPartialModules.push(row.module);
+      }
+      continue;
     }
+    coveredModules += 1;
+    netSum += row.netPnlUsd;
+    netCount += 1;
     if (row.grossPnlUsd !== null) {
       grossSum += row.grossPnlUsd;
       grossCount += 1;
@@ -1400,22 +1407,29 @@ function summarizeTotals(rows: readonly StrategyAttributionRow[], missingSources
     }
   }
 
+  const breakdownClosed = netCount > 0 && grossCount === netCount && feesCount === netCount;
   const notes: string[] = [];
   if (excludedPaperModules.length > 0) {
     notes.push(`已排除纯模拟盘模块（${excludedPaperModules.join('、')}），不混入实盘收益合计`);
+  }
+  if (unclosedPartialModules.length > 0) {
+    notes.push(`未闭环模块（${unclosedPartialModules.join('、')}）缺少完整净盈亏账本，其局部毛盈亏/手续费未并入合计行以保证会计恒等式闭合`);
+  }
+  if (netCount > 0 && !breakdownClosed && (grossCount > 0 || feesCount > 0)) {
+    notes.push('部分具净盈亏模块未单列毛盈亏与手续费拆分，合计毛盈亏/手续费留空以保持会计恒等式一致');
   }
   if (slippageCount === 0) {
     notes.push('当前策略账本均未独立按美元记录滑点成本，合计 slippageUsd 诚实留空（滑点 bps 见执行质量）');
   }
   if (partial) {
-    notes.push('部分已启用模块缺少独立已实现盈亏账本或处于部分覆盖状态，合计仅累加具备实测数据的实盘模块');
+    notes.push('部分已启用模块缺少独立已实现盈亏账本或处于部分覆盖状态，合计仅累加具备完整净盈亏账本的实盘模块');
   }
 
   return {
-    grossPnlUsd: grossCount > 0 ? round2(grossSum) : null,
-    feesUsd: feesCount > 0 ? round2(feesSum) : null,
-    fundingUsd: fundingCount > 0 ? round2(fundingSum) : null,
-    slippageUsd: slippageCount > 0 ? round2(slippageSum) : null,
+    grossPnlUsd: breakdownClosed ? round2(grossSum) : null,
+    feesUsd: breakdownClosed ? round2(feesSum) : null,
+    fundingUsd: breakdownClosed && fundingCount > 0 ? round2(fundingSum) : null,
+    slippageUsd: breakdownClosed && slippageCount > 0 ? round2(slippageSum) : null,
     netPnlUsd: netCount > 0 ? round2(netSum) : null,
     tradeCount: tradeCountPresent > 0 ? tradeSum : null,
     winCount: winDenominator > 0 ? winSum : null,
@@ -1441,31 +1455,47 @@ export async function collectPnlAttribution(
   const topNotes: string[] = [];
 
   let legsSnapshot: LegsWindowSnapshot | null = null;
+  let full: LegsWindowSnapshot | null = null;
   if (collectors.readLegs) {
     try {
       legsSnapshot = collectors.readLegs(windowStartMs);
+      full = legsSnapshot;
     } catch (error) {
       missingSources.push('executor-store');
       topNotes.push(`双腿执行库只读读取失败：${errorSummary(error)}`);
+    }
+    if (legsSnapshot && windowStartMs !== null) {
+      try {
+        full = collectors.fullLegs ? collectors.fullLegs() :
+          collectors.storeDb ? readLegsWindow(collectors.storeDb, null) : collectors.readLegs(null);
+      } catch {
+        full = null;
+        missingSources.push('executor-history');
+        topNotes.push('缺执行库期初历史，暂不确认策略成本');
+      }
     }
   } else if (collectors.storeDb) {
     try {
-      legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
+      if (windowStartMs !== null && !collectors.fullLegs) {
+        const reader = createLegsReader(collectors.storeDb);
+        full = reader.readFull();
+        legsSnapshot = reader.readWindow(windowStartMs);
+      } else {
+        legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
+        full = legsSnapshot;
+      }
     } catch (error) {
       missingSources.push('executor-store');
       topNotes.push(`双腿执行库只读读取失败：${errorSummary(error)}`);
     }
-  }
-
-  let full = legsSnapshot;
-  if (legsSnapshot && windowStartMs !== null) {
-    try {
-      full = collectors.fullLegs ? collectors.fullLegs() :
-        collectors.storeDb ? readLegsWindow(collectors.storeDb, null) : collectors.readLegs!(null);
-    } catch {
-      full = null;
-      missingSources.push('executor-history');
-      topNotes.push('缺执行库期初历史，暂不确认策略成本');
+    if (legsSnapshot && windowStartMs !== null && collectors.fullLegs) {
+      try {
+        full = collectors.fullLegs();
+      } catch {
+        full = null;
+        missingSources.push('executor-history');
+        topNotes.push('缺执行库期初历史，暂不确认策略成本');
+      }
     }
   }
   let oil: OilSnapshot | null = null;

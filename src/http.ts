@@ -29,6 +29,33 @@ import type { SecurityHttpBridge } from './security/types.ts';
 
 export { sessionCookieName } from './http-public.ts';
 
+// 纯只读查询（readonly_query）、下单前风控试算预览（readonly_preview）与交易模式无状态活动续期心跳：
+// 与 EXEMPT_WRITE_ROUTES 经 test/security-audit.test.ts 契约测试逐条强绑定，跳过审计链写入。
+const NON_AUDITED_READONLY_POST_RE = /^\/api\/(?:security\/(?:trading-mode\/activity|audit\/verify)|read-token\/lookup|update\/check|preview|four-leg\/preview|native-spread\/(?:request-status|preview)|monitor\/perpetual\/(?:depth|exit|metrics|funding-history|scanner-data|price-history|quality|depth-verify)|options\/(?:custom-preview|plans)|varlighter\/(?:backtest|arb\/backtest|lead\/analyze|recording\/retention-preview)|apyx\/flash-loop\/(?:quote|live-test\/preview)|crossex\/(?:preview|balance-preview|rebalance-preview)|exdiv-arb\/(?:preview\/(?:cross|open|close|rebalance)|bitget-koru\/preview\/(?:plan|open|close|rebalance|repair)))$/;
+
+/** 判定非 GET/HEAD 请求是否为无需落盘审计链的纯只读查询、下单前试算预览或无状态活动续期心跳。 */
+export function isNonAuditedWriteRoute(method: string, canonicalPath: string): boolean {
+  const upper = method.toUpperCase();
+  if (isDisplayRead(upper, canonicalPath)) return true;
+  return upper === 'POST' && NON_AUDITED_READONLY_POST_RE.test(canonicalPath);
+}
+
+function computeVarScreenerWatchSig(body: unknown): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const symbols = (body as { symbols?: unknown }).symbols;
+  if (!Array.isArray(symbols) || symbols.length > 20) return null;
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of symbols) {
+    if (typeof raw !== 'string') return null;
+    const sym = raw.trim().toUpperCase().replace(/-(?:PERP|SWAP)$/, '');
+    if (!sym || seen.has(sym)) continue;
+    seen.add(sym);
+    cleaned.push(sym);
+  }
+  return JSON.stringify(cleaned);
+}
+
 export type ExecutorShell = () => { modules: Partial<ShellView['modules']>; monitor: ShellView['monitor'] };
 
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
@@ -309,7 +336,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const sameOrigin = (request: IncomingMessage): boolean => {
     const origin = request.headers.origin, site = request.headers['sec-fetch-site'];
     if (site !== undefined) return site === 'same-origin' || site === 'none';
-    return origin === undefined || origin === `http://${request.headers.host}`;
+    const reqHost = request.headers.host;
+    return origin === undefined || (Boolean(reqHost) && (origin === `http://${reqHost}` || origin === `https://${reqHost}`));
   };
   async function passwordLogin(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!password) { request.resume(); return loginPage(response, 401); }
@@ -651,7 +679,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   }
   const tokenThrottles = addressFailures(tokenThrottle);
   const globalTokenFailures = makeThrottle(GLOBAL_LOGIN_LIMITS);
+  const controlHandoffs = new WeakSet<ServerResponse>();
+  const requestWatchSigs = new WeakMap<IncomingMessage, string>();
+  let lastVarScreenerWatchSig: string | null = null;
   const handOff = (response: ServerResponse): void => {
+    controlHandoffs.add(response);
     response.writeHead(204, { [CONTROL_HEADER]: '1', 'cache-control': 'no-store' });
     response.end();
   };
@@ -737,24 +769,36 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     const reqAddress = clientAddress(request);
     security?.observeClientIp?.(activeSession.id, reqAddress);
     const isWriteRequest = request.method !== 'GET' && request.method !== 'HEAD';
-    if (isWriteRequest && security?.audit) {
-      const writeMethod = request.method ?? 'POST';
-      const canonicalAuditPath = tradeRequestOriginalWritePath(url.pathname) ?? url.pathname;
+    const writeMethod = request.method ?? 'POST';
+    const rawAuditPath = tradeRequestOriginalWritePath(url.pathname) ?? url.pathname;
+    const canonicalAuditPath = rawAuditPath.length > 1 ? rawAuditPath.replace(/\/+$/, '') || '/' : rawAuditPath;
+    if (isWriteRequest && security?.audit && !isNonAuditedWriteRoute(writeMethod, canonicalAuditPath)) {
       let recorded = false;
       const recordWriteAudit = (closedEarly: boolean) => {
         if (recorded) return;
         recorded = true;
         const aborted = closedEarly && !response.writableEnded;
+        if (!aborted && response.statusCode === 200 && writeMethod.toUpperCase() === 'POST' && canonicalAuditPath === '/api/var-screener/watch') {
+          const watchSig = requestWatchSigs.get(request);
+          if (watchSig !== undefined) {
+            if (watchSig === lastVarScreenerWatchSig) return;
+            lastVarScreenerWatchSig = watchSig;
+          }
+        }
+        const isControlHandoff = !aborted && controlHandoffs.has(response);
         const errCode = responseErrorCodes.get(response);
         const statusCode = aborted ? 0 : response.statusCode;
         const detail = aborted
           ? (errCode ? `aborted ${errCode}` : 'aborted')
-          : (errCode ? `${statusCode} ${errCode}` : `${statusCode}`);
+          : isControlHandoff
+            ? `${statusCode} control_handoff`
+            : (errCode ? `${statusCode} ${errCode}` : `${statusCode}`);
         security.audit!.record({
           sessionId: activeSession.id,
           ip: reqAddress,
           method: writeMethod,
           path: canonicalAuditPath,
+          ...(isControlHandoff && canonicalAuditPath === '/api/update/apply' ? { action: 'system.update_authorize' } : {}),
           summary: `${writeMethod} ${canonicalAuditPath} (${detail})`,
           ...(aborted ? { outcome: 'error' as const } : {}),
           statusCode,
@@ -895,7 +939,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
               usesExecutionRequestIds(tradeRequestWriteDomain(url.pathname, tradeReaders))) {
             throw new ContractError(400, 'request_id', '新版交易编号须使用版本化入口');
           }
-          if (!token && method === 'POST') negotiate(request, response, url, body);
+          if (!token && method === 'POST') {
+            negotiate(request, response, url, body);
+            if (url.pathname === '/api/var-screener/watch') {
+              const sig = computeVarScreenerWatchSig(body);
+              if (sig !== null) requestWatchSigs.set(request, sig);
+            }
+          }
           return body;
         }),
         guardReply: check => { moduleReplyGuards.set(response, check); },

@@ -2958,7 +2958,12 @@ test('flash-loop-wallet：P2-13 禁止复用 operatorPrivateKey、多 RPC 防裂
         }
         return { number: '0x' + (20_000_105).toString(16), timestamp: '0x' + nowSec.toString(16) };
       },
-      async batch() { return []; },
+      async batch(calls) {
+        return calls.map(c => ({
+          ok: true as const,
+          result: c.method === 'eth_chainId' ? '0x1' : c.method === 'eth_getCode' ? '0x6001' : '0x',
+        }));
+      },
     }),
   });
   const headObj = await failoverRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
@@ -4108,11 +4113,11 @@ test('安全审计 [P0-5 / P1-7 / P1-12 / P2-1]：动态费实时 eth_maxPriorit
       async batch(calls) {
         batchVisits.push(new URL(url).hostname);
         if (url.includes('node-missing')) {
-          return calls.map((_, i) => i === 1
+          return calls.map((c, i) => i === 1
             ? { ok: false, error: new RpcError(-32000, 'header not found', 'eth_call') }
-            : { ok: true, result: '0x1' });
+            : { ok: true, result: c.method === 'eth_chainId' ? '0x1' : '0x6001' });
         }
-        return calls.map(() => ({ ok: true, result: '0x1234' }));
+        return calls.map(c => ({ ok: true, result: c.method === 'eth_chainId' ? '0x1' : '0x1234' }));
       },
     }),
   });
@@ -4746,7 +4751,12 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
           if (method === 'eth_blockNumber') return '0x' + h.toString(16);
           return { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
         },
-        async batch() { return []; },
+        async batch(calls) {
+          return calls.map(c => ({
+            ok: true as const,
+            result: c.method === 'eth_chainId' ? '0x1' : c.method === 'eth_getCode' ? '0x6001' : '0x',
+          }));
+        },
       }),
     });
     const ok1 = await rpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
@@ -4769,7 +4779,12 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
           const h = url.includes('fl-b') ? 20_000_010 : 20_000_011;
           return { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
         },
-        async batch() { return []; },
+        async batch(calls) {
+          return calls.map(c => ({
+            ok: true as const,
+            result: c.method === 'eth_chainId' ? '0x1' : c.method === 'eth_getCode' ? '0x6001' : '0x',
+          }));
+        },
       }),
     });
     const healed = await healRpc.request('eth_getBlockByNumber', ['latest', false]) as { number: string };
@@ -4961,7 +4976,14 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
         async request() { throw new Error('unused'); },
         async batch(calls) {
           const h = url.includes('batch-a') ? rogueBatchH : url.includes('batch-b') ? 20_000_010 : 20_000_011;
-          return calls.map(() => ({ ok: true as const, result: { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) } }));
+          return calls.map(c => ({
+            ok: true as const,
+            result: c.method === 'eth_chainId'
+              ? '0x1'
+              : c.method === 'eth_getCode'
+                ? '0x6001'
+                : { number: '0x' + h.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) },
+          }));
         },
       }),
     });
@@ -4988,7 +5010,12 @@ test('审计 P2 & P3：WS 首帧链 ID 校验、块高上限拦截（newHeads/�
         async request() {
           return { number: '0x' + soleH.toString(16), timestamp: '0x' + (nowSec() - 2).toString(16) };
         },
-        async batch() { return []; },
+        async batch(calls) {
+          return calls.map(c => ({
+            ok: true as const,
+            result: c.method === 'eth_chainId' ? '0x1' : c.method === 'eth_getCode' ? '0x6001' : '0x',
+          }));
+        },
       }),
     });
     await assert.rejects(() => soleRpc.request('eth_getBlockByNumber', ['latest', false]));
@@ -5443,6 +5470,8 @@ test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS �
       },
       async batch(calls) {
         return calls.map(c => {
+          if (c.method === 'eth_chainId') return { ok: true as const, result: '0x1' };
+          if (c.method === 'eth_getCode') return { ok: true as const, result: '0x6001' };
           if (c.method === 'eth_blockNumber') return { ok: true as const, result: '0x' + (20_000_018).toString(16) };
           if (url.includes('missing-ts')) return { ok: true as const, result: { number: '0x' + (20_000_005).toString(16) } };
           if (url.includes('zero-ts')) return { ok: true as const, result: { number: '0x' + (20_000_005).toString(16), timestamp: '0x0' } };
@@ -5477,7 +5506,14 @@ test('F10 & F11 回归：ownerDeLoop 拒收 max 与伪造 routerData，HTTP/WS �
             return { number: '0x' + h.toString(16), timestamp: freshTsHex };
           },
           async batch(calls) {
-            return calls.map(() => ({ ok: true as const, result: { number: '0x' + h.toString(16), timestamp: freshTsHex } }));
+            return calls.map(c => ({
+              ok: true as const,
+              result: c.method === 'eth_chainId'
+                ? '0x1'
+                : c.method === 'eth_getCode'
+                  ? '0x6001'
+                  : { number: '0x' + h.toString(16), timestamp: freshTsHex },
+            }));
           },
         };
       },

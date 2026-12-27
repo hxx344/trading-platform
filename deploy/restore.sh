@@ -46,6 +46,7 @@ DEX_STATE=${TP_DEX_STATE:-/var/lib/trading-platform-dex}
 MARKET_STATE=${TP_MARKET_STATE:-/var/lib/trading-platform-market}
 IMPORT_DIR=${TP_IMPORT_DIR:-/var/lib/trading-platform-import}
 UPDATE_DIR=${TP_UPDATE_DIR:-/var/lib/trading-platform-update}
+BACKUP_DIR=${TP_BACKUP_DIR:-}
 BACKUP_STATUS_DIR=${TP_BACKUP_STATUS_DIR:-}
 BACKUP_STATUS_FILE=${TP_BACKUP_STATUS_FILE:-}
 TEST_MODE=${TP_TEST_MODE:-0}
@@ -57,6 +58,8 @@ DRILL_DIR=''
 PRE_RESTORE_DIR=''
 CONFIRM_RESTORE=0
 STOP_SERVICES=0
+INSTALL_LOCK_HELD=0
+BACKUP_LOCK_HELD=0
 DRILL_STATUS_ARMED=0
 DRILL_STATUS_RECORDED=0
 DRILL_FAIL_REASON='drill_failed'
@@ -547,6 +550,7 @@ while (($#)); do
     --dex-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DEX_STATE=$2; shift 2 ;;
     --market-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; MARKET_STATE=$2; shift 2 ;;
     --app-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; APP_DIR=$2; shift 2 ;;
+    --backup-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_DIR=$2; shift 2 ;;
     --status-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_DIR=$2; shift 2 ;;
     --status-file) [[ $# -ge 2 && -n "$2" ]] || usage 2; BACKUP_STATUS_FILE=$2; shift 2 ;;
     --test-mode) TEST_MODE=1; shift ;;
@@ -588,8 +592,59 @@ fi
 for cmd in python3 stat realpath install sync; do
   command -v "$cmd" >/dev/null || fail "缺少依赖命令：$cmd"
 done
+if [[ "$MODE" == apply ]]; then
+  command -v flock >/dev/null || fail '缺少依赖命令：flock'
+fi
 PYTHON_BIN=$(command -v python3)
 CLEAN_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mode_denies_other_writers() {
+  local mode
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  (( (8#$mode & 0022) == 0 ))
+}
+
+mode_is_private() {
+  local mode
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  (( (8#$mode & 0077) == 0 ))
+}
+
+check_private_root_file() {
+  local file=$1 label=$2 expected_uid
+  expected_uid=$(id -u)
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    printf '[tp-restore] %s 须为普通文件且不能是符号链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if [[ "$(stat -c '%u:%h' -- "$file")" != "$expected_uid:1" ]]; then
+    printf '[tp-restore] %s 须由当前管理账户所有且只有一个硬链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if ! mode_is_private "$file"; then
+    printf '[tp-restore] %s 权限过宽（须 0600 或更严格，禁止组和其他人访问）：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+}
+
+check_trusted_root_file() {
+  local file=$1 label=$2 expected_uid
+  expected_uid=$(id -u)
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    printf '[tp-restore] %s 须为普通文件且不能是符号链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if [[ "$(stat -c '%u:%h' -- "$file")" != "$expected_uid:1" ]]; then
+    printf '[tp-restore] %s 须由当前管理账户所有且只有一个硬链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if ! mode_denies_other_writers "$file"; then
+    printf '[tp-restore] %s 不允许组和其他人可写：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+}
 
 if [[ -z "$BACKUP_STATUS_FILE" ]]; then
   if [[ -z "$BACKUP_STATUS_DIR" ]]; then BACKUP_STATUS_DIR="$APP_DIR/backup-status"; fi
@@ -618,6 +673,8 @@ cleanup() {
     record_drill_status 0 "$rc" "${DRILL_FAIL_REASON:-drill_failed}" "$DRILL_BACKUP_ID" "$DRILL_VERSION" "" || true
   fi
   rm -rf -- "$work_dir" 2>/dev/null || true
+  if ((BACKUP_LOCK_HELD)); then flock -u 9 2>/dev/null || true; exec 9<&-; fi
+  if ((INSTALL_LOCK_HELD)); then flock -u 8 2>/dev/null || true; exec 8<&-; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -643,20 +700,47 @@ EXCLUDED_REVOCABLE = frozenset({
     ".read-token-start-pending",
 })
 ALLOWED_GROUPS = frozenset({"conf", "dex-conf", "data", "dex-state", "market-state"})
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 DATA_SUBDIR_WHITELIST = frozenset({
     ("perpetual", "opportunity-alerts.json"),
 })
 DATA_ALLOWED_SUBDIRS = frozenset(sub for sub, _ in DATA_SUBDIR_WHITELIST)
+CAP_DISPUTE_DIR_RE = re.compile(r"^asset\.sqlite\.cap-disputed-[0-9a-f]{64}$")
+CAP_DISPUTE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
 BACKUP_ID_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
-MAX_MEMBERS = 512
+MAX_MEMBERS = 4096
 MAX_TOTAL_UNCOMPRESSED = 32 * 1024 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
+SUPPORTS_DIR_FD = os.name == "posix"
 
 
 def is_posix():
     return os.name == "posix"
+
+
+def is_transient_name(name):
+    if name.endswith(("-wal", "-shm", "-journal", ".tmp", ".next", ".lock")):
+        return True
+    if name.startswith((".partial-", "before-import-", ".backup")):
+        return True
+    if ".bak-" in name:
+        return True
+    return False
+
+
+def is_allowed_data_subdir(sub):
+    return sub in DATA_ALLOWED_SUBDIRS or bool(CAP_DISPUTE_DIR_RE.match(sub))
+
+
+def is_allowed_data_subfile(sub, fname, allow_transient=False):
+    if (sub, fname) in DATA_SUBDIR_WHITELIST:
+        return True
+    if CAP_DISPUTE_DIR_RE.match(sub) and CAP_DISPUTE_FILE_RE.match(fname):
+        if allow_transient or not is_transient_name(fname):
+            return True
+    return False
 
 
 def is_symlink_or_reparse(st):
@@ -866,7 +950,7 @@ def cmd_verify_and_extract(args):
                     continue
                 if len(parts) == 2 and parts[1] in ALLOWED_GROUPS:
                     continue
-                if len(parts) == 3 and parts[1] == "data" and parts[2] in DATA_ALLOWED_SUBDIRS:
+                if len(parts) == 3 and parts[1] == "data" and is_allowed_data_subdir(parts[2]):
                     continue
                 raise RuntimeError(f"归档包含未允许的子目录：{norm}")
 
@@ -884,7 +968,7 @@ def cmd_verify_and_extract(args):
                 if not SAFE_FILENAME_RE.match(fname):
                     raise RuntimeError(f"归档文件名不符合安全命名规范：{norm}")
                 rel = f"{group}/{fname}"
-            elif len(parts) == 4 and parts[1] == "data" and (parts[2], parts[3]) in DATA_SUBDIR_WHITELIST:
+            elif len(parts) == 4 and parts[1] == "data" and is_allowed_data_subfile(parts[2], parts[3], allow_transient=False):
                 rel = f"data/{parts[2]}/{parts[3]}"
             else:
                 raise RuntimeError(f"归档目录层级超出允许范围：{norm}")
@@ -1079,7 +1163,11 @@ def open_dir_nofollow(dir_path, expected_uid=None, deny_other_writers=False):
     st_before = os.lstat(dir_path)
     if is_symlink_or_reparse(st_before) or not stat.S_ISDIR(st_before.st_mode):
         raise RuntimeError(f"目录不能是符号链接且须为普通目录：{dir_path}")
-    if is_posix():
+    if is_posix() and expected_uid is not None and st_before.st_uid != expected_uid:
+        raise RuntimeError(f"目录属主不符（期望 uid={expected_uid}，实际 uid={st_before.st_uid}）：{dir_path}")
+    if is_posix() and deny_other_writers and (stat.S_IMODE(st_before.st_mode) & 0o022) != 0:
+        raise RuntimeError(f"受保护目录不允许组或其他人可写：{dir_path}")
+    if SUPPORTS_DIR_FD:
         flags = os.O_RDONLY
         if hasattr(os, "O_DIRECTORY"):
             flags |= os.O_DIRECTORY
@@ -1090,9 +1178,9 @@ def open_dir_nofollow(dir_path, expected_uid=None, deny_other_writers=False):
             st_after = os.fstat(dir_fd)
             if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
                 raise RuntimeError(f"目录在打开期间发生变化：{dir_path}")
-            if expected_uid is not None and st_after.st_uid != expected_uid:
+            if is_posix() and expected_uid is not None and st_after.st_uid != expected_uid:
                 raise RuntimeError(f"目录属主不符（期望 uid={expected_uid}，实际 uid={st_after.st_uid}）：{dir_path}")
-            if deny_other_writers and (stat.S_IMODE(st_after.st_mode) & 0o022) != 0:
+            if is_posix() and deny_other_writers and (stat.S_IMODE(st_after.st_mode) & 0o022) != 0:
                 raise RuntimeError(f"受保护目录不允许组或其他人可写：{dir_path}")
             return dir_fd
         except Exception:
@@ -1142,7 +1230,7 @@ def open_subdir_nofollow(parent_dir, sub_name, parent_fd, expected_uid=None, cre
         raise RuntimeError(f"子目录不能是符号链接且须为普通目录：{sub_path}")
     if is_posix() and expected_uid is not None and st_before.st_uid != expected_uid:
         raise RuntimeError(f"子目录属主不符（期望 uid={expected_uid}，实际 uid={st_before.st_uid}）：{sub_path}")
-    if is_posix():
+    if SUPPORTS_DIR_FD:
         flags = os.O_RDONLY
         if hasattr(os, "O_DIRECTORY"):
             flags |= os.O_DIRECTORY
@@ -1153,7 +1241,7 @@ def open_subdir_nofollow(parent_dir, sub_name, parent_fd, expected_uid=None, cre
             st_after = os.fstat(sub_fd)
             if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
                 raise RuntimeError(f"子目录在打开期间发生变化：{sub_path}")
-            if expected_uid is not None and st_after.st_uid != expected_uid:
+            if is_posix() and expected_uid is not None and st_after.st_uid != expected_uid:
                 raise RuntimeError(f"子目录属主不符（期望 uid={expected_uid}，实际 uid={st_after.st_uid}）：{sub_path}")
             if create_mode is not None:
                 os.fchmod(sub_fd, create_mode)
@@ -1234,6 +1322,8 @@ def cmd_export_live_dir(args):
                 raise RuntimeError(f"生产目录内存在符号链接，已拒绝继续：{os.path.join(src_dir, name)}")
             if stat.S_ISDIR(st_before.st_mode):
                 continue
+            if include_data_subdirs and CAP_DISPUTE_DIR_RE.match(name):
+                raise RuntimeError(f"CAP 争议路径不是目录：{os.path.join(src_dir, name)}")
             _export_one_live_file(src_dir, name, name, dir_fd, expected_uids, out)
         if include_data_subdirs:
             for sub, fname in sorted(DATA_SUBDIR_WHITELIST):
@@ -1248,6 +1338,25 @@ def cmd_export_live_dir(args):
                     except FileNotFoundError:
                         continue
                     _export_one_live_file(sub_path, fname, f"{sub}/{fname}", sub_fd, expected_uids, out)
+                finally:
+                    if sub_fd is not None:
+                        os.close(sub_fd)
+            for sub in names:
+                if not CAP_DISPUTE_DIR_RE.match(sub):
+                    continue
+                sub_fd = open_subdir_nofollow(src_dir, sub, dir_fd, expected_uid=dir_uid)
+                try:
+                    sub_path = os.path.join(src_dir, sub)
+                    sub_names = sorted(os.listdir(sub_fd if sub_fd is not None else sub_path))
+                    for fname in sub_names:
+                        if fname in (".", ".."):
+                            continue
+                        st_sub = _lstat_at(sub_path, fname, sub_fd)
+                        if is_symlink_or_reparse(st_sub):
+                            raise RuntimeError(f"生产目录内存在符号链接，已拒绝继续：{os.path.join(sub_path, fname)}")
+                        if not CAP_DISPUTE_FILE_RE.match(fname):
+                            raise RuntimeError(f"CAP 争议目录包含非法文件名：{os.path.join(sub_path, fname)}")
+                        _export_one_live_file(sub_path, fname, f"{sub}/{fname}", sub_fd, expected_uids, out)
                 finally:
                     if sub_fd is not None:
                         os.close(sub_fd)
@@ -1283,7 +1392,7 @@ def cmd_receive_live_dir(args):
             leaf_name = name
             if "/" in name:
                 parts = name.split("/")
-                if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST:
+                if len(parts) != 2 or not is_allowed_data_subfile(parts[0], parts[1], allow_transient=True):
                     raise RuntimeError(f"现场备份流含未允许的子目录路径：{name!r}")
                 sub_dir_name, leaf_name = parts[0], parts[1]
             elif name in (".", ".."):
@@ -1382,7 +1491,7 @@ def cmd_install_file(args):
     leaf_name = filename
     if "/" in filename:
         parts = filename.split("/")
-        if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST or deny_writers_raw == "1":
+        if len(parts) != 2 or not is_allowed_data_subfile(parts[0], parts[1], allow_transient=False) or deny_writers_raw == "1":
             raise RuntimeError(f"待恢复子目录路径不在白名单内：{filename}")
         sub_dir_name, leaf_name = parts[0], parts[1]
     elif not SAFE_FILENAME_RE.match(filename):
@@ -1485,6 +1594,413 @@ def cmd_install_file(args):
     print(json.dumps({"installed": filename, "size": expected_size, "sha256": expected_sha}))
 
 
+def is_managed_top_file(group, name, keep_set, extra_conf_secrets=()):
+    if group == "conf":
+        return name in ("config.json", "secrets.json", "login-password", "environment") or name in extra_conf_secrets
+    if group == "dex-conf":
+        return name == "keys.env"
+    if group in ("data", "dex-state", "market-state"):
+        for suffix in SQLITE_SIDECARS:
+            if name.endswith(suffix):
+                base_db = name[: -len(suffix)]
+                if (
+                    base_db.endswith(".sqlite")
+                    and SAFE_FILENAME_RE.match(base_db)
+                    and not is_transient_name(base_db)
+                    and base_db not in keep_set
+                ):
+                    return True
+                return False
+        if name in EXCLUDED_REVOCABLE or is_transient_name(name) or not SAFE_FILENAME_RE.match(name):
+            return False
+        if name.endswith((".sqlite", ".key", ".json", ".hold")):
+            return True
+        if name in ("environment", "var-screener-retry-at", "var-screener-retry-at-handoff"):
+            return True
+        return False
+    raise RuntimeError(f"未知分组：{group}")
+
+
+def cmd_build_keep_spec(args):
+    manifest_path, group = args[0], args[1]
+    pre_conf_json = args[2] if len(args) > 2 else ""
+    conf_dir_hint = args[3] if len(args) > 3 else ""
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    keep = sorted({
+        e["name"]
+        for e in manifest.get("entries", [])
+        if isinstance(e, dict) and e.get("group") == group and isinstance(e.get("name"), str)
+    })
+    extra_conf = []
+    if group == "conf" and pre_conf_json and os.path.isfile(pre_conf_json) and not os.path.islink(pre_conf_json):
+        try:
+            with open(pre_conf_json, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            sec_file = cfg.get("secretsFile") if isinstance(cfg, dict) else None
+            if isinstance(sec_file, str) and sec_file and not any(ord(ch) < 32 or ord(ch) == 127 for ch in sec_file):
+                norm_dir = os.path.normpath(conf_dir_hint) if conf_dir_hint else os.path.dirname(os.path.abspath(pre_conf_json))
+                raw_sec = os.path.normpath(sec_file)
+                norm_sec = raw_sec if os.path.isabs(raw_sec) else os.path.normpath(os.path.join(norm_dir, raw_sec))
+                if os.path.realpath(os.path.dirname(norm_sec)) == os.path.realpath(norm_dir):
+                    sec_name = os.path.basename(norm_sec)
+                    if (
+                        sec_name not in ("config.json", "secrets.json", "login-password", "environment")
+                        and SAFE_FILENAME_RE.match(sec_name)
+                        and not sec_name.endswith(".example.json")
+                    ):
+                        extra_conf.append(sec_name)
+        except Exception:
+            pass
+    print(json.dumps({"keep": keep, "extraConfSecrets": sorted(set(extra_conf))}, ensure_ascii=False))
+
+
+def cmd_export_unlisted(args):
+    src_dir, group, uid_spec, deny_writers_raw = args[0:4]
+    spec_raw = sys.stdin.read()
+    spec = json.loads(spec_raw) if spec_raw.strip() else {}
+    keep_set = frozenset(spec.get("keep", []))
+    extra_conf_secrets = frozenset(spec.get("extraConfSecrets", []))
+    expected_uids = parse_uid_set(uid_spec)
+    deny_writers = deny_writers_raw == "1"
+    dir_uid = (0 if (deny_writers and expected_uids and 0 in expected_uids) else (min(expected_uids) if expected_uids else None))
+    dir_fd = open_dir_nofollow(src_dir, expected_uid=dir_uid, deny_other_writers=deny_writers)
+    out = sys.stdout.buffer
+    empty_cap_dirs = []
+    try:
+        names = sorted(os.listdir(dir_fd if dir_fd is not None else src_dir))
+        for name in names:
+            if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+                continue
+            st_before = _lstat_at(src_dir, name, dir_fd)
+            if is_symlink_or_reparse(st_before):
+                raise RuntimeError(f"目标目录内存在符号链接，已拒绝移出：{os.path.join(src_dir, name)}")
+            if stat.S_ISDIR(st_before.st_mode):
+                continue
+            if group == "data" and CAP_DISPUTE_DIR_RE.match(name):
+                raise RuntimeError(f"CAP 争议路径不是目录：{os.path.join(src_dir, name)}")
+            if name in keep_set:
+                continue
+            if not is_managed_top_file(group, name, keep_set, extra_conf_secrets):
+                continue
+            _export_one_live_file(src_dir, name, name, dir_fd, expected_uids, out)
+
+        if group == "data":
+            for sub, fname in sorted(DATA_SUBDIR_WHITELIST):
+                rel = f"{sub}/{fname}"
+                if rel in keep_set:
+                    continue
+                try:
+                    sub_fd = open_subdir_nofollow(src_dir, sub, dir_fd, expected_uid=dir_uid)
+                except FileNotFoundError:
+                    continue
+                try:
+                    sub_path = os.path.join(src_dir, sub)
+                    try:
+                        _lstat_at(sub_path, fname, sub_fd)
+                    except FileNotFoundError:
+                        continue
+                    _export_one_live_file(sub_path, fname, rel, sub_fd, expected_uids, out)
+                finally:
+                    if sub_fd is not None:
+                        os.close(sub_fd)
+
+            for sub in names:
+                if not CAP_DISPUTE_DIR_RE.match(sub):
+                    continue
+                sub_fd = open_subdir_nofollow(src_dir, sub, dir_fd, expected_uid=dir_uid)
+                kept_in_sub = 0
+                remaining_other = 0
+                try:
+                    sub_path = os.path.join(src_dir, sub)
+                    sub_names = sorted(os.listdir(sub_fd if sub_fd is not None else sub_path))
+                    for fname in sub_names:
+                        if fname in (".", ".."):
+                            continue
+                        st_sub = _lstat_at(sub_path, fname, sub_fd)
+                        if is_symlink_or_reparse(st_sub):
+                            raise RuntimeError(f"CAP 争议目录内存在符号链接：{os.path.join(sub_path, fname)}")
+                        if not CAP_DISPUTE_FILE_RE.match(fname):
+                            raise RuntimeError(f"CAP 争议目录包含非法文件名：{os.path.join(sub_path, fname)}")
+                        if is_transient_name(fname):
+                            remaining_other += 1
+                            continue
+                        rel = f"{sub}/{fname}"
+                        if rel in keep_set:
+                            kept_in_sub += 1
+                            continue
+                        _export_one_live_file(sub_path, fname, rel, sub_fd, expected_uids, out)
+                    if kept_in_sub == 0 and remaining_other == 0:
+                        empty_cap_dirs.append(sub)
+                finally:
+                    if sub_fd is not None:
+                        os.close(sub_fd)
+
+        eof_line = json.dumps({"eof": True, "emptyCapDirs": empty_cap_dirs}, separators=(",", ":")) + "\n"
+        out.write(eof_line.encode("utf-8"))
+        out.flush()
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def _sha256_at(target_dir, leaf_name, target_fd):
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    st_before = _lstat_at(target_dir, leaf_name, target_fd)
+    if is_symlink_or_reparse(st_before) or not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError(f"保底目录目标不是普通文件：{os.path.join(target_dir, leaf_name)}")
+    if is_posix() and st_before.st_nlink != 1:
+        raise RuntimeError(f"保底目录目标包含多硬链接：{os.path.join(target_dir, leaf_name)}")
+    fd = _open_at(target_dir, leaf_name, flags, 0, target_fd)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode):
+            raise RuntimeError(f"保底目录文件状态异常：{os.path.join(target_dir, leaf_name)}")
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+        return hasher.hexdigest(), total
+    finally:
+        os.close(fd)
+
+
+def cmd_archive_unlisted(args):
+    dst_dir = args[0]
+    inp = sys.stdin.buffer
+    archived = []
+    empty_cap_dirs = []
+    dir_fd = None
+    try:
+        while True:
+            line = inp.readline(65536)
+            if not line or not line.endswith(b"\n"):
+                raise RuntimeError("增量移出流未正常结束（缺少 eof 标记）")
+            meta = json.loads(line.decode("utf-8"))
+            if meta.get("eof") is True:
+                raw_dirs = meta.get("emptyCapDirs", [])
+                if isinstance(raw_dirs, list):
+                    empty_cap_dirs = [d for d in raw_dirs if isinstance(d, str) and CAP_DISPUTE_DIR_RE.match(d)]
+                break
+            name = meta.get("name")
+            expected_size = meta.get("size")
+            expected_sha = meta.get("sha256")
+            if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+                raise RuntimeError(f"增量移出流含非法文件名：{name!r}")
+            sub_dir_name = None
+            leaf_name = name
+            if "/" in name:
+                parts = name.split("/")
+                if len(parts) != 2 or not is_allowed_data_subfile(parts[0], parts[1], allow_transient=False):
+                    raise RuntimeError(f"增量移出流含未允许的子目录路径：{name!r}")
+                sub_dir_name, leaf_name = parts[0], parts[1]
+            elif name in (".", ".."):
+                raise RuntimeError(f"增量移出流含非法文件名：{name!r}")
+            if not isinstance(expected_size, int) or expected_size < 0:
+                raise RuntimeError(f"增量移出流大小无效：{name}")
+            if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                raise RuntimeError(f"增量移出流摘要无效：{name}")
+
+            if dir_fd is None and not os.path.isdir(dst_dir):
+                os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+                if is_posix():
+                    os.chmod(dst_dir, 0o700)
+            if dir_fd is None:
+                dir_fd = open_dir_nofollow(dst_dir)
+
+            target_dir = dst_dir
+            target_fd = dir_fd
+            opened_sub_fd = None
+            try:
+                if sub_dir_name is not None:
+                    opened_sub_fd = open_subdir_nofollow(dst_dir, sub_dir_name, dir_fd, create_mode=0o700)
+                    target_dir = os.path.join(dst_dir, sub_dir_name)
+                    target_fd = opened_sub_fd
+
+                exists_already = True
+                try:
+                    _lstat_at(target_dir, leaf_name, target_fd)
+                except FileNotFoundError:
+                    exists_already = False
+
+                if exists_already:
+                    hasher = hashlib.sha256()
+                    read_bytes = 0
+                    chunks = []
+                    while read_bytes < expected_size:
+                        chunk = inp.read(min(CHUNK_SIZE, expected_size - read_bytes))
+                        if not chunk:
+                            raise RuntimeError(f"增量移出流提前截断：{name}")
+                        hasher.update(chunk)
+                        chunks.append(chunk)
+                        read_bytes += len(chunk)
+                    if hasher.hexdigest() != expected_sha:
+                        raise RuntimeError(f"增量移出流 SHA-256 校验不一致：{name}")
+                    ex_sha, ex_size = _sha256_at(target_dir, leaf_name, target_fd)
+                    if ex_sha != expected_sha or ex_size != expected_size:
+                        alt_name = f"{leaf_name}.displaced"
+                        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                        if hasattr(os, "O_BINARY"):
+                            flags |= os.O_BINARY
+                        if hasattr(os, "O_NOFOLLOW"):
+                            flags |= os.O_NOFOLLOW
+                        fd = _open_at(target_dir, alt_name, flags, 0o600, target_fd)
+                        try:
+                            if is_posix():
+                                os.fchmod(fd, 0o600)
+                            for chunk in chunks:
+                                view = memoryview(chunk)
+                                while view:
+                                    n = os.write(fd, view)
+                                    view = view[n:]
+                            os.fsync(fd)
+                        except Exception:
+                            os.close(fd)
+                            try:
+                                _unlink_at(target_dir, alt_name, target_fd)
+                            except OSError:
+                                pass
+                            raise
+                        os.close(fd)
+                        if opened_sub_fd is not None:
+                            os.fsync(opened_sub_fd)
+                else:
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                    if hasattr(os, "O_BINARY"):
+                        flags |= os.O_BINARY
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
+                    fd = _open_at(target_dir, leaf_name, flags, 0o600, target_fd)
+                    try:
+                        if is_posix():
+                            os.fchmod(fd, 0o600)
+                        hasher = hashlib.sha256()
+                        written = 0
+                        while written < expected_size:
+                            chunk = inp.read(min(CHUNK_SIZE, expected_size - written))
+                            if not chunk:
+                                raise RuntimeError(f"增量移出流提前截断：{name}")
+                            hasher.update(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                n = os.write(fd, view)
+                                view = view[n:]
+                            written += len(chunk)
+                        if hasher.hexdigest() != expected_sha:
+                            raise RuntimeError(f"增量移出流 SHA-256 校验不一致：{name}")
+                        os.fsync(fd)
+                    except Exception:
+                        os.close(fd)
+                        try:
+                            _unlink_at(target_dir, leaf_name, target_fd)
+                        except OSError:
+                            pass
+                        raise
+                    os.close(fd)
+                    if opened_sub_fd is not None:
+                        os.fsync(opened_sub_fd)
+
+                archived.append({"name": name, "size": expected_size, "sha256": expected_sha})
+            finally:
+                if opened_sub_fd is not None:
+                    os.close(opened_sub_fd)
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    print(json.dumps({"files": archived, "emptyCapDirs": empty_cap_dirs}, ensure_ascii=False))
+
+
+def cmd_commit_unlisted(args):
+    src_dir, group, uid_spec, deny_writers_raw = args[0:4]
+    plan_raw = sys.stdin.read()
+    plan = json.loads(plan_raw) if plan_raw.strip() else {}
+    files = plan.get("files", [])
+    empty_cap_dirs = plan.get("emptyCapDirs", [])
+    if not files and not empty_cap_dirs:
+        print(json.dumps({"evicted": [], "removedDirs": []}))
+        return
+
+    expected_uids = parse_uid_set(uid_spec)
+    deny_writers = deny_writers_raw == "1"
+    dir_uid = (0 if (deny_writers and expected_uids and 0 in expected_uids) else (min(expected_uids) if expected_uids else None))
+    root_fd = open_dir_nofollow(src_dir, expected_uid=dir_uid, deny_other_writers=deny_writers)
+    evicted = []
+    removed_dirs = []
+    try:
+        for item in files:
+            name = item["name"]
+            expected_size = item["size"]
+            expected_sha = item["sha256"]
+            sub_dir_name = None
+            leaf_name = name
+            if "/" in name:
+                parts = name.split("/")
+                if group != "data" or len(parts) != 2 or not is_allowed_data_subfile(parts[0], parts[1], allow_transient=False):
+                    raise RuntimeError(f"拒绝移除未在白名单内的子目录文件：{name}")
+                sub_dir_name, leaf_name = parts[0], parts[1]
+            sub_fd = None
+            target_dir = src_dir
+            target_fd = root_fd
+            try:
+                if sub_dir_name is not None:
+                    sub_fd = open_subdir_nofollow(src_dir, sub_dir_name, root_fd, expected_uid=dir_uid)
+                    target_dir = os.path.join(src_dir, sub_dir_name)
+                    target_fd = sub_fd
+                st_cur = _lstat_at(target_dir, leaf_name, target_fd)
+                if is_symlink_or_reparse(st_cur) or not stat.S_ISREG(st_cur.st_mode):
+                    raise RuntimeError(f"待移出路径不是普通文件：{os.path.join(target_dir, leaf_name)}")
+                if is_posix() and expected_uids is not None and st_cur.st_uid not in expected_uids:
+                    raise RuntimeError(f"待移出文件属主不符：{os.path.join(target_dir, leaf_name)}")
+                actual_sha, actual_size = _sha256_at(target_dir, leaf_name, target_fd)
+                if actual_sha != expected_sha or actual_size != expected_size:
+                    raise RuntimeError(f"待移出文件在保底校验后发生变化，已中止移除：{name}")
+                _unlink_at(target_dir, leaf_name, target_fd)
+                if target_fd is not None:
+                    os.fsync(target_fd)
+                evicted.append(name)
+            finally:
+                if sub_fd is not None:
+                    os.close(sub_fd)
+
+        if group == "data":
+            for cap_dir in empty_cap_dirs:
+                if not isinstance(cap_dir, str) or not CAP_DISPUTE_DIR_RE.match(cap_dir):
+                    continue
+                try:
+                    st_sub = _lstat_at(src_dir, cap_dir, root_fd)
+                except FileNotFoundError:
+                    continue
+                if is_symlink_or_reparse(st_sub) or not stat.S_ISDIR(st_sub.st_mode):
+                    continue
+                try:
+                    if root_fd is not None:
+                        os.rmdir(cap_dir, dir_fd=root_fd)
+                    else:
+                        os.rmdir(os.path.join(src_dir, cap_dir))
+                    removed_dirs.append(cap_dir)
+                except OSError:
+                    pass
+
+        if root_fd is not None:
+            os.fsync(root_fd)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    print(json.dumps({"evicted": evicted, "removedDirs": removed_dirs}, ensure_ascii=False))
+
+
 def cmd_clean_revocable(args):
     data_dir, dir_uid_spec = args[0:2]
     expected_dir_uid = None if dir_uid_spec in ("any", "") else int(dir_uid_spec)
@@ -1527,6 +2043,14 @@ def main():
         cmd_stream_verified_file(rest)
     elif cmd == "install-file":
         cmd_install_file(rest)
+    elif cmd == "build-keep-spec":
+        cmd_build_keep_spec(rest)
+    elif cmd == "export-unlisted":
+        cmd_export_unlisted(rest)
+    elif cmd == "archive-unlisted":
+        cmd_archive_unlisted(rest)
+    elif cmd == "commit-unlisted":
+        cmd_commit_unlisted(rest)
     elif cmd == "clean-revocable":
         cmd_clean_revocable(rest)
     else:
@@ -1546,7 +2070,7 @@ if __name__ == "__main__":
 TP_RESTORE_PY
 
 run_py() {
-  (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@")
+  (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@" 8<&- 9<&-)
 }
 
 check_no_overlap_with_prod() {
@@ -1609,6 +2133,77 @@ if [[ "$MODE" == drill ]]; then
 fi
 
 # ---- Controlled Production Restore (--apply --confirm-restore) ----
+acquire_restore_locks() {
+  local install_lock="$APP_DIR/.install.lock"
+  local check_install=0 lock_dir='' archive_parent='' backup_lock=''
+
+  [[ ! -L "$APP_DIR" ]] || fail "程序目录不能是符号链接：$APP_DIR"
+  if [[ -d "$APP_DIR" ]]; then
+    if [[ "$TEST_MODE" != 1 ]]; then
+      if [[ "$(stat -c %u -- "$APP_DIR")" != 0 ]] || ! mode_denies_other_writers "$APP_DIR"; then
+        fail "程序目录 $APP_DIR 须由 root 所有且组和其他人不可写"
+      fi
+      check_install=1
+    elif [[ "$(stat -c %u -- "$APP_DIR")" == "$(id -u)" ]]; then
+      check_install=1
+    fi
+  fi
+
+  if ((check_install)); then
+    [[ ! -L "$install_lock" ]] || fail "安装锁文件不能是符号链接：$install_lock"
+    if [[ ! -e "$install_lock" && -w "$APP_DIR" ]]; then
+      (umask 077; : >>"$install_lock") 2>/dev/null || true
+    fi
+    if [[ -e "$install_lock" || -L "$install_lock" ]]; then
+      check_trusted_root_file "$install_lock" '安装锁文件' || fail "安装锁文件未通过安全校验：$install_lock"
+      exec 8<"$install_lock" || fail "无法打开安装锁文件：$install_lock"
+      if ! flock -n 8; then
+        exec 8<&-
+        fail "检测到安装或配置导入进程正在运行（锁冲突：$install_lock），已拒绝执行恢复"
+      fi
+      INSTALL_LOCK_HELD=1
+    fi
+  fi
+
+  archive_parent=$(dirname -- "$(realpath -m -- "$ARCHIVE")")
+  if [[ -n "$BACKUP_DIR" ]]; then
+    lock_dir=$BACKUP_DIR
+  elif [[ -e "$archive_parent/.backup.lock" || -L "$archive_parent/.backup.lock" ]]; then
+    lock_dir=$archive_parent
+  elif [[ "$TEST_MODE" != 1 && ( -d /var/backups/trading-platform || -L /var/backups/trading-platform ) ]]; then
+    lock_dir=/var/backups/trading-platform
+  elif [[ -d "$archive_parent" && ! -L "$archive_parent" && "$(stat -c %u -- "$archive_parent")" == "$(id -u)" ]] && mode_is_private "$archive_parent"; then
+    lock_dir=$archive_parent
+  fi
+
+  if [[ -n "$lock_dir" ]]; then
+    [[ ! -L "$lock_dir" && -d "$lock_dir" ]] || fail "备份目录不是普通目录或为符号链接：$lock_dir"
+    [[ "$(stat -c %u -- "$lock_dir")" == "$(id -u)" ]] || fail "备份目录须由当前管理账户所有：$lock_dir"
+    mode_is_private "$lock_dir" || fail "备份目录权限过宽（须 0700，禁止组和其他人访问）：$lock_dir"
+    backup_lock="$lock_dir/.backup.lock"
+    [[ ! -L "$backup_lock" ]] || fail "备份锁文件不能是符号链接：$backup_lock"
+    if [[ ! -e "$backup_lock" && -w "$lock_dir" ]]; then
+      (umask 077; : >>"$backup_lock") || fail "无法创建备份锁文件：$backup_lock"
+    fi
+    if [[ -e "$backup_lock" || -L "$backup_lock" ]]; then
+      check_private_root_file "$backup_lock" '备份锁文件' || fail "备份锁文件未通过安全校验：$backup_lock"
+      exec 9<"$backup_lock" || fail "无法打开备份锁文件：$backup_lock"
+      if ! flock -n 9; then
+        exec 9<&-
+        if ((INSTALL_LOCK_HELD)); then
+          flock -u 8 2>/dev/null || true
+          exec 8<&-
+          INSTALL_LOCK_HELD=0
+        fi
+        fail "检测到另一个备份或恢复进程正在运行（锁冲突：$backup_lock），已拒绝执行恢复"
+      fi
+      BACKUP_LOCK_HELD=1
+    fi
+  fi
+}
+
+acquire_restore_locks
+
 PLATFORM_UNITS=(
   "$SERVICE-backup.timer"
   "$SERVICE-backup.service"
@@ -1705,23 +2300,23 @@ run_py_as_owner() {
   local fd_boot='import os; h = os.fdopen(3, encoding="utf-8"); src = h.read(); h.close(); exec(compile(src, "restore_helper.py", "exec"), {"__name__": "__main__"})'
   if [[ "$TEST_MODE" == 1 ]]; then
     if [[ "$stdin_mode" == pipe ]]; then
-      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
+      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B -c "$fd_boot" "$@" 8<&- 9<&-) 3<"$helper_py"
     else
-      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9<&-)
     fi
     return
   fi
   if [[ "$stdin_mode" == pipe ]]; then
     if command -v setpriv >/dev/null; then
-      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
+      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@" 8<&- 9<&-) 3<"$helper_py"
     else
-      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@") 3<"$helper_py"
+      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B -c "$fd_boot" "$@" 8<&- 9<&-) 3<"$helper_py"
     fi
   else
     if command -v setpriv >/dev/null; then
-      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9<&-)
     else
-      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9<&-)
     fi
   fi
 }
@@ -1877,6 +2472,55 @@ while IFS=$'\t' read -r rel group name kind owner_role table_count; do
   fi
   touched_dirs+=("$dest_dir")
 done <"$apply_entries_tsv"
+
+# Displace managed-pattern files not present in manifest.json into PRE_RESTORE_DIR (never destroy without archiving)
+evict_unlisted_group() {
+  local group=$1 src=$2 owner_user=$3 owner_uid=$4 owner_gid=$5
+  local dst="$PRE_RESTORE_DIR/$group" uid_spec='' deny_writers=0
+  local keep_spec_file="$work_dir/keep-$group.json"
+  local plan_file="$work_dir/evict-plan-$group.json"
+  [[ -e "$src" || -L "$src" ]] || return 0
+  [[ ! -L "$src" && -d "$src" ]] || fail "目标生产目录不能是符号链接：$src（现场保留在 $PRE_RESTORE_DIR）"
+
+  install -m 600 /dev/null "$keep_spec_file"
+  install -m 600 /dev/null "$plan_file"
+  run_py build-keep-spec "$bundle_dir/manifest.json" "$group" "$PRE_RESTORE_DIR/conf/config.json" "$CONF_DIR" >"$keep_spec_file" || \
+    fail "生成恢复白名单集合失败：$group（现场保留在 $PRE_RESTORE_DIR）"
+
+  if [[ "$group" == conf ]]; then
+    deny_writers=1
+    if [[ "$TEST_MODE" == 1 ]]; then uid_spec=$(id -u); else uid_spec="0${service_uid:+,$service_uid}"; fi
+    run_py export-unlisted "$src" "$group" "$uid_spec" "$deny_writers" <"$keep_spec_file" \
+      | run_py archive-unlisted "$dst" >"$plan_file" || \
+      fail "归档配置目录增量受管文件至保底目录失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+    run_py commit-unlisted "$src" "$group" "$uid_spec" "$deny_writers" <"$plan_file" >/dev/null || \
+      fail "移出配置目录增量受管文件失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+  elif [[ "$group" == dex-conf ]]; then
+    deny_writers=1
+    if [[ "$TEST_MODE" == 1 ]]; then uid_spec=$(id -u); else uid_spec='0'; fi
+    run_py export-unlisted "$src" "$group" "$uid_spec" "$deny_writers" <"$keep_spec_file" \
+      | run_py archive-unlisted "$dst" >"$plan_file" || \
+      fail "归档 DEX 配置增量受管文件至保底目录失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+    run_py commit-unlisted "$src" "$group" "$uid_spec" "$deny_writers" <"$plan_file" >/dev/null || \
+      fail "移出 DEX 配置增量受管文件失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+  else
+    [[ -n "$owner_uid" && -n "$owner_gid" ]] || fail "缺少系统账户：$owner_user（现场保留在 $PRE_RESTORE_DIR）"
+    uid_spec=$owner_uid
+    run_py_as_owner "$owner_user" "$owner_uid" "$owner_gid" pipe export-unlisted "$src" "$group" "$uid_spec" 0 <"$keep_spec_file" \
+      | run_py archive-unlisted "$dst" >"$plan_file" || \
+      fail "归档数据目录增量受管文件至保底目录失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+    run_py_as_owner "$owner_user" "$owner_uid" "$owner_gid" pipe commit-unlisted "$src" "$group" "$uid_spec" 0 <"$plan_file" >/dev/null || \
+      fail "移出数据目录增量受管文件失败：$src（现场保留在 $PRE_RESTORE_DIR）"
+  fi
+  touched_dirs+=("$src")
+}
+
+evict_unlisted_group conf "$CONF_DIR" root 0 0
+evict_unlisted_group dex-conf "$DEX_CONF_DIR" root 0 0
+evict_unlisted_group data "$DATA_DIR" "$SERVICE_USER" "$service_uid" "$service_gid"
+evict_unlisted_group dex-state "$DEX_STATE" "$DEX_USER" "$dex_uid" "$dex_gid"
+evict_unlisted_group market-state "$MARKET_STATE" "$MARKET_USER" "$market_uid" "$market_gid"
+sync "$PRE_RESTORE_DIR" || fail "同步保底目录失败：$PRE_RESTORE_DIR"
 
 # L207 safeguard: clear all 4 stale revocable session/token files as SERVICE_USER (dir_fd + O_NOFOLLOW)
 if [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then

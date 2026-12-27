@@ -70,8 +70,8 @@ export interface IvTermPoint {
   put25Iv: number | null;
   rr25: number | null;
   bf25: number | null;
-  openInterest: number;
-  volumeUsd: number;
+  openInterest: number | null;
+  volumeUsd: number | null;
   contractCount: number;
 }
 
@@ -96,8 +96,8 @@ export interface IvCandidate {
   askUsd: number | null;
   markUsd: number | null;
   spreadPct: number | null;
-  openInterest: number;
-  volumeUsd: number;
+  openInterest: number | null;
+  volumeUsd: number | null;
 }
 
 export interface IvStraddleCandidate {
@@ -114,7 +114,7 @@ export interface IvStraddleCandidate {
   markUsd: number | null;
   breakevenMovePct: number | null;
   spreadPct: number | null;
-  totalOi: number;
+  totalOi: number | null;
 }
 
 export interface IvHistoryPoint {
@@ -191,8 +191,8 @@ function normalCdfWithExp(x: number, expHalfX2: number): number {
   const ax = Math.abs(x) * INV_SQRT2;
   const t = 1 / (1 + 0.3275911 * ax);
   const poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-  const erf = (x < 0 ? -1 : 1) * (1 - poly * expHalfX2);
-  return 0.5 * (1 + erf);
+  const halfTail = 0.5 * poly * expHalfX2;
+  return x < 0 ? halfTail : 1 - halfTail;
 }
 
 /** Standard normal CDF via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7; accurate negative tail to -37.5σ). */
@@ -406,7 +406,7 @@ function solveOtmTotalVol(
       return 0.5 * (lo + hi);
     }
     const vegaS = forward * INV_SQRT_2PI * e1;
-    if (vegaS > 1e-16 * geomMean) {
+    if (vegaS > Math.min(1e-16 * geomMean, 1e-8 * targetOtm)) {
       // Exact analytical Halley correction: f''(s) / f'(s) = d1 * d2 / s
       const halleyDenom = vegaS - 0.5 * err * ((d1 * d2) / s);
       const stepDenom = halleyDenom > 0.15 * vegaS ? halleyDenom : vegaS;
@@ -661,7 +661,7 @@ export function solveOptionChainIvGreeksBatch(
         break;
       }
       const vegaS = F * INV_SQRT_2PI * e1;
-      if (vegaS > 1e-16 * geomMeanFK) {
+      if (vegaS > Math.min(1e-16 * geomMeanFK, 1e-8 * targetOtm)) {
         const halleyDenom = vegaS - 0.5 * err * ((d1 * d2) / s);
         const stepDenom = halleyDenom > 0.15 * vegaS ? halleyDenom : vegaS;
         const ds = err / stepDenom;
@@ -975,8 +975,8 @@ const latestValidRvPoint = (points: readonly IvRvPoint[]): IvRvPoint | null => {
   return null;
 };
 
-const finiteNonNegOrZero = (v: number | null | undefined): number =>
-  v !== null && v !== undefined && Number.isFinite(v) && v > 0 ? v : 0;
+const finiteNonNegOrNull = (v: number | null | undefined): number | null =>
+  v !== null && v !== undefined && Number.isFinite(v) && v >= 0 ? v : null;
 
 export function buildCurrencyMetrics(input: {
   currency: IvCurrency;
@@ -984,23 +984,31 @@ export function buildCurrencyMetrics(input: {
   dailyDvol: readonly IvDvolCandle[];
   dailyComplete?: boolean;
   hourlyDvol: readonly IvDvolCandle[];
+  /** When false (live hourly DVOL stalled beyond staleMs), suppress dailyDvol fallback so stale DVOL never mixes with fresh RV/chain (L217). */
+  hourlyFresh?: boolean;
   rvPoints: readonly IvRvPoint[];
   bookRows: readonly IvBookRow[];
   instruments: ReadonlyMap<string, IvInstrumentMeta>;
 }): IvCurrencyMetrics {
-  const { currency, nowMs, dailyDvol, dailyComplete = true, hourlyDvol, rvPoints, bookRows, instruments } = input;
-  const latestHourly = latestValidCandle(hourlyDvol);
+  const { currency, nowMs, dailyDvol, dailyComplete = true, hourlyDvol, hourlyFresh = true, rvPoints, bookRows, instruments } = input;
+  const latestHourly = hourlyFresh ? latestValidCandle(hourlyDvol) : null;
   const latestDaily = latestValidCandle(dailyDvol);
   // Daily candles are anchored at 00:00 UTC; live hourly candles have timestamp >= today's 00:00 UTC unless hourly stalled.
-  const latestCandle = latestHourly && latestDaily
-    ? (latestHourly.time >= latestDaily.time ? latestHourly : latestDaily)
-    : (latestHourly ?? latestDaily);
+  const latestCandle = !hourlyFresh
+    ? null
+    : latestHourly && latestDaily
+      ? (latestHourly.time >= latestDaily.time ? latestHourly : latestDaily)
+      : (latestHourly ?? latestDaily);
   const dvol = latestCandle ? round(latestCandle.close, 2) : null;
 
-  const ref24h = findReferenceClose(hourlyDvol, nowMs - DAY_MS, 4 * HOUR_MS, HOUR_MS)
-    ?? findReferenceClose(dailyDvol, nowMs - DAY_MS, 36 * HOUR_MS, 0, latestDaily?.time);
-  const ref7d = findReferenceClose(hourlyDvol, nowMs - 7 * DAY_MS, 6 * HOUR_MS, HOUR_MS)
-    ?? findReferenceClose(dailyDvol, nowMs - 7 * DAY_MS, 36 * HOUR_MS, 0, latestDaily?.time);
+  const ref24h = dvol !== null
+    ? (findReferenceClose(hourlyDvol, nowMs - DAY_MS, 4 * HOUR_MS, HOUR_MS)
+      ?? findReferenceClose(dailyDvol, nowMs - DAY_MS, 36 * HOUR_MS, 0, latestDaily?.time))
+    : null;
+  const ref7d = dvol !== null
+    ? (findReferenceClose(hourlyDvol, nowMs - 7 * DAY_MS, 6 * HOUR_MS, HOUR_MS)
+      ?? findReferenceClose(dailyDvol, nowMs - 7 * DAY_MS, 36 * HOUR_MS, 0, latestDaily?.time))
+    : null;
   const dvolChange24h = dvol !== null && ref24h !== null ? round(dvol - ref24h, 2) : null;
   const dvolChange7d = dvol !== null && ref7d !== null ? round(dvol - ref7d, 2) : null;
 
@@ -1093,10 +1101,19 @@ export function buildCurrencyMetrics(input: {
     // 25D call & put skew via Black-76 delta.
     let call25: ParsedOptionRow | null = null, call25Dist = Infinity;
     let put25: ParsedOptionRow | null = null, put25Dist = Infinity;
-    let openInterest = 0, volumeUsd = 0;
+    let openInterest = 0, hasOpenInterest = false;
+    let volumeUsd = 0, hasVolumeUsd = false;
     for (const item of group) {
-      openInterest += finiteNonNegOrZero(item.row.openInterest);
-      volumeUsd += finiteNonNegOrZero(item.row.volumeUsd);
+      const rowOi = finiteNonNegOrNull(item.row.openInterest);
+      if (rowOi !== null) {
+        openInterest += rowOi;
+        hasOpenInterest = true;
+      }
+      const rowVol = finiteNonNegOrNull(item.row.volumeUsd);
+      if (rowVol !== null) {
+        volumeUsd += rowVol;
+        hasVolumeUsd = true;
+      }
       if (item.estDelta === null) continue;
       if (item.optionType === 'call' && item.estDelta >= 0.12 && item.estDelta <= 0.40) {
         const dist = Math.abs(item.estDelta - 0.25);
@@ -1114,8 +1131,8 @@ export function buildCurrencyMetrics(input: {
 
     termStructure.push({
       expiry, expiryLabel, dte, forward, atmStrike, atmIv, call25Iv, put25Iv, rr25, bf25,
-      openInterest: round(openInterest, 2),
-      volumeUsd: round(volumeUsd, 0),
+      openInterest: hasOpenInterest ? round(openInterest, 2) : null,
+      volumeUsd: hasVolumeUsd ? round(volumeUsd, 0) : null,
       contractCount: group.length,
     });
 
@@ -1131,6 +1148,8 @@ export function buildCurrencyMetrics(input: {
         const askUsd = askCoin !== null ? round(askCoin * forward, 2) : null;
         const markUsd = markCoin !== null ? round(markCoin * forward, 2) : null;
         const costForBe = askUsd ?? markUsd;
+        const callOi = finiteNonNegOrNull(atmCall.row.openInterest);
+        const putOi = finiteNonNegOrNull(atmPut.row.openInterest);
         straddles.push({
           expiry,
           expiryLabel,
@@ -1145,7 +1164,7 @@ export function buildCurrencyMetrics(input: {
           markUsd,
           breakevenMovePct: costForBe !== null && forward > 0 ? round((costForBe / forward) * 100, 1) : null,
           spreadPct: spreadPctOf(bidCoin, askCoin),
-          totalOi: round(finiteNonNegOrZero(atmCall.row.openInterest) + finiteNonNegOrZero(atmPut.row.openInterest), 2),
+          totalOi: callOi !== null && putOi !== null ? round(callOi + putOi, 2) : null,
         });
       }
 
@@ -1156,6 +1175,8 @@ export function buildCurrencyMetrics(input: {
         const bidCoin = item.row.bidPrice !== null && Number.isFinite(item.row.bidPrice) && item.row.bidPrice > 0 ? item.row.bidPrice : null;
         const askCoin = item.row.askPrice !== null && Number.isFinite(item.row.askPrice) && item.row.askPrice > 0 ? item.row.askPrice : null;
         const markCoin = item.row.markPrice !== null && Number.isFinite(item.row.markPrice) && item.row.markPrice > 0 ? item.row.markPrice : null;
+        const candOi = finiteNonNegOrNull(item.row.openInterest);
+        const candVolUsd = finiteNonNegOrNull(item.row.volumeUsd);
         rawCandidates.push({
           instrumentName: item.row.instrumentName,
           optionType: item.optionType,
@@ -1177,14 +1198,14 @@ export function buildCurrencyMetrics(input: {
           askUsd: askCoin === null ? null : round(askCoin * item.forward, 2),
           markUsd: markCoin === null ? null : round(markCoin * item.forward, 2),
           spreadPct: spreadPctOf(bidCoin, askCoin),
-          openInterest: round(finiteNonNegOrZero(item.row.openInterest), 2),
-          volumeUsd: round(finiteNonNegOrZero(item.row.volumeUsd), 0),
+          openInterest: candOi === null ? null : round(candOi, 2),
+          volumeUsd: candVolUsd === null ? null : round(candVolUsd, 0),
         });
       }
     }
   }
 
-  // Prefer quoted contracts with tighter spread and lower IV relative to DVOL / higher OI.
+  // Prefer quoted contracts with tighter spread and lower IV relative to DVOL / higher OI (null OI ranked after known values).
   rawCandidates.sort((a, b) => {
     const aQuoted = a.askCoin !== null && a.bidCoin !== null ? 0 : a.askCoin !== null ? 1 : 2;
     const bQuoted = b.askCoin !== null && b.bidCoin !== null ? 0 : b.askCoin !== null ? 1 : 2;
@@ -1193,7 +1214,12 @@ export function buildCurrencyMetrics(input: {
     const bSpreadPenalty = b.spreadPct !== null && b.spreadPct <= 15 ? 0 : 1;
     if (aSpreadPenalty !== bSpreadPenalty) return aSpreadPenalty - bSpreadPenalty;
     if (a.markIv !== b.markIv) return a.markIv - b.markIv;
-    return b.openInterest - a.openInterest || a.instrumentName.localeCompare(b.instrumentName);
+    if (a.openInterest !== b.openInterest) {
+      if (a.openInterest === null) return 1;
+      if (b.openInterest === null) return -1;
+      return b.openInterest - a.openInterest;
+    }
+    return a.instrumentName.localeCompare(b.instrumentName);
   });
 
   const front = pickNearestTenor(termStructure, 10, 5, 21) ?? pickNearestTenor(termStructure, 7, 2, 35);

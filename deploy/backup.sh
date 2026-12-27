@@ -824,18 +824,66 @@ else
   install -d -m 700 -- "$BACKUP_DIR" || fail "无法创建备份目录：$BACKUP_DIR"
 fi
 
-# Exclusive lock prevents overlapping backups
-lock_file="$BACKUP_DIR/.backup.lock"
-[[ ! -L "$lock_file" ]] || fail "备份锁文件不能是符号链接：$lock_file"
-if [[ ! -e "$lock_file" ]]; then
-  install -m 600 /dev/null "$lock_file" || fail "无法创建备份锁文件：$lock_file"
-else
+# Exclusive maintenance locks prevent overlapping backups and concurrent install.sh / import-helper runs
+INSTALL_LOCK_HELD=0
+BACKUP_LOCK_HELD=0
+
+acquire_maintenance_locks() {
+  local lock_file="$BACKUP_DIR/.backup.lock"
+  local install_lock="$APP_DIR/.install.lock"
+  local check_install=0
+
+  [[ ! -L "$APP_DIR" ]] || fail "程序目录不能是符号链接：$APP_DIR"
+  if [[ -d "$APP_DIR" ]]; then
+    if [[ "$TEST_MODE" != 1 ]]; then
+      if [[ "$(stat -c %u -- "$APP_DIR")" != 0 ]] || ! mode_denies_other_writers "$APP_DIR"; then
+        fail "程序目录 $APP_DIR 须由 root 所有且组和其他人不可写"
+      fi
+      check_install=1
+    elif [[ "$(stat -c %u -- "$APP_DIR")" == "$(id -u)" ]]; then
+      check_install=1
+    fi
+  fi
+
+  if ((check_install)); then
+    [[ ! -L "$install_lock" ]] || fail "安装锁文件不能是符号链接：$install_lock"
+    if [[ ! -e "$install_lock" && -w "$APP_DIR" ]]; then
+      (umask 077; : >>"$install_lock") 2>/dev/null || true
+    fi
+    if [[ -e "$install_lock" || -L "$install_lock" ]]; then
+      check_trusted_root_file "$install_lock" '安装锁文件' || fail "安装锁文件未通过安全校验：$install_lock"
+      exec 8<"$install_lock" || fail "无法打开安装锁文件：$install_lock"
+      STATUS_ARMED=0
+      if ! flock -n 8; then
+        exec 8<&-
+        fail "检测到安装或配置导入进程正在运行（锁冲突：$install_lock），本次备份已退出"
+      fi
+      INSTALL_LOCK_HELD=1
+      STATUS_ARMED=1
+    fi
+  fi
+
+  [[ ! -L "$lock_file" ]] || fail "备份锁文件不能是符号链接：$lock_file"
+  if [[ ! -e "$lock_file" ]]; then
+    (umask 077; : >>"$lock_file") || fail "无法创建备份锁文件：$lock_file"
+  fi
   check_private_root_file "$lock_file" '备份锁文件' || fail "备份锁文件未通过安全校验：$lock_file"
-fi
-exec 9>"$lock_file"
-STATUS_ARMED=0
-flock -n 9 || fail '另一个备份进程正在运行，本次已退出'
-STATUS_ARMED=1
+  exec 9>>"$lock_file" || fail "无法打开备份锁文件：$lock_file"
+  STATUS_ARMED=0
+  if ! flock -n 9; then
+    exec 9>&-
+    if ((INSTALL_LOCK_HELD)); then
+      flock -u 8 2>/dev/null || true
+      exec 8<&-
+      INSTALL_LOCK_HELD=0
+    fi
+    fail "另一个备份或恢复进程正在运行（锁冲突：$lock_file），本次已退出"
+  fi
+  BACKUP_LOCK_HELD=1
+  STATUS_ARMED=1
+}
+
+acquire_maintenance_locks
 CURRENT_FAIL_REASON='local_backup_failed'
 
 archive_tmp=''
@@ -853,7 +901,8 @@ cleanup() {
   if [[ -n "$archive_tmp" ]]; then rm -f -- "$archive_tmp" 2>/dev/null || true; fi
   if [[ -n "$sha_tmp" ]]; then rm -f -- "$sha_tmp" 2>/dev/null || true; fi
   rm -rf -- "$work_dir" 2>/dev/null || true
-  flock -u 9 2>/dev/null || true
+  if ((BACKUP_LOCK_HELD)); then flock -u 9 2>/dev/null || true; exec 9>&-; fi
+  if ((INSTALL_LOCK_HELD)); then flock -u 8 2>/dev/null || true; exec 8<&-; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -889,25 +938,40 @@ MAX_STATE_BYTES = 16 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 BACKUP_ARCHIVE_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z\.tar\.gz$")
-# Whitelisted nested state files under DATA_DIR (P1-B3: docs/backup.md §72).
+# Whitelisted nested state files under DATA_DIR (P1-B3 / P1-5: docs/backup.md).
 DATA_SUBDIR_WHITELIST = (
     ("perpetual", "opportunity-alerts.json"),
 )
 DATA_SUBDIR_WHITELIST_SET = frozenset(DATA_SUBDIR_WHITELIST)
+CAP_DISPUTE_DIR_RE = re.compile(r"^asset\.sqlite\.cap-disputed-[0-9a-f]{64}$")
+CAP_DISPUTE_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+SUPPORTS_DIR_FD = os.name == "posix"
 
 
 def is_posix():
     return os.name == "posix"
 
 
+def is_symlink_or_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0
+
+
+def is_allowed_data_subfile(sub, fname):
+    if (sub, fname) in DATA_SUBDIR_WHITELIST_SET:
+        return True
+    if CAP_DISPUTE_DIR_RE.match(sub) and CAP_DISPUTE_FILE_RE.match(fname) and not is_transient_name(fname):
+        return True
+    return False
+
+
 def open_dir_nofollow(dir_path, expected_uids=None, parent_fd=None, rel_name=None):
     target = rel_name if (parent_fd is not None and rel_name is not None) else dir_path
     st_before = os.lstat(target, dir_fd=parent_fd) if parent_fd is not None else os.lstat(target)
-    if stat.S_ISLNK(st_before.st_mode) or not stat.S_ISDIR(st_before.st_mode):
+    if is_symlink_or_reparse(st_before) or not stat.S_ISDIR(st_before.st_mode):
         raise RuntimeError(f"目录不能是符号链接且须为普通目录：{dir_path}")
     if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
         raise RuntimeError(f"目录属主不符（uid={st_before.st_uid}）：{dir_path}")
-    if is_posix():
+    if SUPPORTS_DIR_FD:
         flags = os.O_RDONLY
         if hasattr(os, "O_DIRECTORY"):
             flags |= os.O_DIRECTORY
@@ -918,7 +982,7 @@ def open_dir_nofollow(dir_path, expected_uids=None, parent_fd=None, rel_name=Non
             st_after = os.fstat(dir_fd)
             if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
                 raise RuntimeError(f"目录在打开期间发生变化：{dir_path}")
-            if expected_uids is not None and st_after.st_uid not in expected_uids:
+            if is_posix() and expected_uids is not None and st_after.st_uid not in expected_uids:
                 raise RuntimeError(f"打开后核验目录属主不符（uid={st_after.st_uid}）：{dir_path}")
             return dir_fd
         except Exception:
@@ -937,7 +1001,7 @@ def open_regular_nofollow_at(dir_fd, dir_path, name, expected_uids=None, max_byt
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
     st_before = os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(full_path)
-    if stat.S_ISLNK(st_before.st_mode):
+    if is_symlink_or_reparse(st_before):
         raise RuntimeError(f"拒绝符号链接：{full_path}")
     if not stat.S_ISREG(st_before.st_mode):
         raise RuntimeError(f"拒绝非普通文件：{full_path}")
@@ -975,7 +1039,7 @@ def open_regular_nofollow(path, expected_uids=None, max_bytes=None):
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
     st_before = os.lstat(path)
-    if stat.S_ISLNK(st_before.st_mode):
+    if is_symlink_or_reparse(st_before):
         raise RuntimeError(f"拒绝符号链接：{path}")
     if not stat.S_ISREG(st_before.st_mode):
         raise RuntimeError(f"拒绝非普通文件：{path}")
@@ -1014,7 +1078,7 @@ def verify_sqlite_sidecars(db_path, expected_uids):
             if suffix == "":
                 raise RuntimeError(f"数据库不存在：{p}")
             continue
-        if stat.S_ISLNK(st.st_mode):
+        if is_symlink_or_reparse(st):
             raise RuntimeError(f"拒绝数据库或旁路符号链接：{p}")
         if not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"拒绝数据库或旁路非普通文件：{p}")
@@ -1057,7 +1121,7 @@ def classify_state_file(name):
         or "account" in lower
         or "keys" in lower
         or "session" in lower
-        or lower == "alert-fallback.json"
+        or lower in ("alert-fallback.json", "totp.json")
     ):
         return "secret"
     return "state"
@@ -1169,31 +1233,69 @@ def cmd_scan_group(args):
 
     elif group in ("data", "dex-state", "market-state"):
         owner_role = {"data": "service", "dex-state": "dex", "market-state": "market"}[group]
-        for name in names:
-            if name in EXCLUDED_REVOCABLE:
-                excluded.append(name)
-                continue
-            if is_transient_name(name):
-                continue
-            if not SAFE_FILENAME_RE.match(name):
-                continue
-            full = os.path.join(src_dir, name)
-            if name.endswith(".sqlite"):
-                if name in exclude_dbs:
+        root_fd = open_dir_nofollow(src_dir, expected_uids=expected_uids)
+        try:
+            names = sorted(os.listdir(root_fd if root_fd is not None else src_dir))
+            for name in names:
+                if group == "data" and CAP_DISPUTE_DIR_RE.match(name):
+                    sub_path = os.path.join(src_dir, name)
+                    sub_fd = open_dir_nofollow(sub_path, expected_uids=expected_uids, parent_fd=root_fd, rel_name=name)
+                    try:
+                        sub_names = sorted(os.listdir(sub_fd if sub_fd is not None else sub_path))
+                        for fname in sub_names:
+                            st_sub = os.lstat(fname, dir_fd=sub_fd) if sub_fd is not None else os.lstat(os.path.join(sub_path, fname))
+                            if is_symlink_or_reparse(st_sub):
+                                raise RuntimeError(f"拒绝符号链接：{os.path.join(sub_path, fname)}")
+                            if is_transient_name(fname):
+                                continue
+                            if not CAP_DISPUTE_FILE_RE.match(fname):
+                                raise RuntimeError(f"CAP 争议目录包含非法文件名：{os.path.join(sub_path, fname)}")
+                            fd, _ = open_regular_nofollow_at(
+                                sub_fd,
+                                sub_path,
+                                fname,
+                                expected_uids=expected_uids,
+                                max_bytes=MAX_STATE_BYTES,
+                            )
+                            os.close(fd)
+                            entries.append({
+                                "name": f"{name}/{fname}",
+                                "kind": "state",
+                                "ownerRole": owner_role,
+                            })
+                    finally:
+                        if sub_fd is not None:
+                            os.close(sub_fd)
+                    continue
+                if name in EXCLUDED_REVOCABLE:
                     excluded.append(name)
                     continue
-                verify_sqlite_sidecars(full, expected_uids)
-                entries.append({"name": name, "kind": "sqlite", "ownerRole": owner_role})
-            elif name.endswith((".key", ".json", ".hold")) or name in (
-                "var-screener-retry-at",
-                "var-screener-retry-at-handoff",
-            ):
-                fd, _ = open_regular_nofollow(full, expected_uids=expected_uids, max_bytes=MAX_STATE_BYTES)
-                os.close(fd)
-                entries.append({"name": name, "kind": classify_state_file(name), "ownerRole": owner_role})
-        if group == "data":
-            root_fd = open_dir_nofollow(src_dir, expected_uids=expected_uids)
-            try:
+                if is_transient_name(name):
+                    continue
+                if not SAFE_FILENAME_RE.match(name):
+                    continue
+                full = os.path.join(src_dir, name)
+                if name.endswith(".sqlite"):
+                    if name in exclude_dbs:
+                        excluded.append(name)
+                        continue
+                    verify_sqlite_sidecars(full, expected_uids)
+                    entries.append({"name": name, "kind": "sqlite", "ownerRole": owner_role})
+                elif name.endswith((".key", ".json", ".hold")) or name in (
+                    "environment",
+                    "var-screener-retry-at",
+                    "var-screener-retry-at-handoff",
+                ):
+                    fd, _ = open_regular_nofollow_at(
+                        root_fd,
+                        src_dir,
+                        name,
+                        expected_uids=expected_uids,
+                        max_bytes=MAX_STATE_BYTES,
+                    )
+                    os.close(fd)
+                    entries.append({"name": name, "kind": classify_state_file(name), "ownerRole": owner_role})
+            if group == "data":
                 for sub, fname in DATA_SUBDIR_WHITELIST:
                     sub_path = os.path.join(src_dir, sub)
                     try:
@@ -1220,9 +1322,9 @@ def cmd_scan_group(args):
                     finally:
                         if sub_fd is not None:
                             os.close(sub_fd)
-            finally:
-                if root_fd is not None:
-                    os.close(root_fd)
+        finally:
+            if root_fd is not None:
+                os.close(root_fd)
     else:
         raise RuntimeError(f"未知备份分组：{group}")
 
@@ -1374,11 +1476,25 @@ def cmd_stream_file(args):
     uid_spec = args[1] if len(args) > 1 else "any"
     max_bytes = int(args[2]) if len(args) > 2 else MAX_STATE_BYTES
     expected_uids = parse_expected_uids(uid_spec)
-    fd, _ = open_regular_nofollow(src_path, expected_uids=expected_uids, max_bytes=max_bytes)
+    abs_src = os.path.abspath(src_path)
+    parent_dir = os.path.dirname(abs_src)
+    base_name = os.path.basename(abs_src)
+    dir_fd = open_dir_nofollow(parent_dir)
     try:
-        _stream_fd(fd, src_path, max_bytes)
+        fd, _ = open_regular_nofollow_at(
+            dir_fd,
+            parent_dir,
+            base_name,
+            expected_uids=expected_uids,
+            max_bytes=max_bytes,
+        )
+        try:
+            _stream_fd(fd, src_path, max_bytes)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def cmd_stream_subfile(args):
@@ -1386,7 +1502,7 @@ def cmd_stream_subfile(args):
     uid_spec = args[2] if len(args) > 2 else "any"
     max_bytes = int(args[3]) if len(args) > 3 else MAX_STATE_BYTES
     parts = rel_name.split("/")
-    if len(parts) != 2 or (parts[0], parts[1]) not in DATA_SUBDIR_WHITELIST_SET:
+    if len(parts) != 2 or not is_allowed_data_subfile(parts[0], parts[1]):
         raise RuntimeError(f"拒绝未在白名单内的子目录文件：{rel_name}")
     sub, fname = parts[0], parts[1]
     expected_uids = parse_expected_uids(uid_spec)
@@ -1665,16 +1781,16 @@ run_as_owner() {
   local owner_user=$1 owner_uid=$2 owner_gid=$3
   shift 3
   if [[ "$TEST_MODE" == 1 ]]; then
-    (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 9>&-)
+    (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9>&-)
   elif command -v setpriv >/dev/null; then
-    (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 9>&-)
+    (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9>&-)
   else
-    (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 9>&-)
+    (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py" 8<&- 9>&-)
   fi
 }
 
 run_as_root_py() {
-  (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@" 9>&-)
+  (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@" 8<&- 9>&-)
 }
 
 resolve_uid() {

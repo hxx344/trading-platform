@@ -19,7 +19,7 @@ const STATUS_REFRESH_MS = 5_000;
 
 /** The main process's shared Aster client limit: config.json only, shown here so it is known where it is set. */
 function Weight({ budget }: { budget: ServiceStatus['budget'] | undefined }) {
-  return <section className="panel" aria-label="请求权重">
+  return <section className="panel" id="settings-weight" aria-label="请求权重">
     <div className="section-head"><h2>请求权重</h2><span className="small-note">ASTER 每分钟请求上限</span></div>
     <div className="execution-live-state">
       <p data-budget-limit>主进程共享的 Aster 客户端每分钟上限：{budget ? budget.limitPerMinute : '读取中…'}（config.json 的 budget.limitPerMinute，默认 1200，改后重启服务生效）。</p>
@@ -61,7 +61,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
     void run('/api/summary/interval', { intervalMinutes: minutes }, status => status.enabled ? `已保存：每 ${status.intervalMinutes} 分钟一张，下一张约 ${stamp(status.nextDueAt)}` : status.intervalMinutes === 0 ? '已保存：定时运行摘要已关闭' : `已保存：每 ${status.intervalMinutes} 分钟；未配置飞书机器人，暂不发送`, true);
   };
   const robot = summary.robot === 'scheduled' ? '定时机器人' : summary.robot === 'event' ? '告警机器人' : null;
-  return <section className="panel" aria-label="飞书定时运行摘要">
+  return <section className="panel" id="settings-summary" aria-label="飞书定时运行摘要">
     <div className="section-head"><h2>飞书定时运行摘要</h2><span className="small-note">{robot ? `发往${robot}` : '未配置飞书机器人'}</span></div>
     <div className="execution-live-state"><form className="settings-form form-stack" data-summary-form onSubmit={event => { event.preventDefault(); if (!busyRef.current) save(); }}>
       <fieldset className="settings-form-grid">
@@ -76,7 +76,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
       </fieldset>
       {message?.tone === 'err' ? <p className="message message-error" role="alert" data-summary-message>{message.text}</p> : null}
       <div className="form-actions">
-        <button type="submit" className="button primary" data-slot="button" data-summary-save disabled={busy || draft === null}>保存间隔</button>
+        <button type="submit" className="button primary" data-slot="button" data-summary-save disabled={busy || draft === null} title={draft === null ? '尚未修改发送间隔' : undefined}>保存间隔</button>
         <button type="button" className="button secondary" data-slot="button" data-summary-send disabled={busy || !summary.enabled}
           title={summary.enabled ? undefined : '未配置机器人或已关闭'} onClick={() => void run('/api/summary/send', {}, status => `已排队，约 ${stamp(status.nextDueAt)} 发出；结果见「运行状态」或「日志」`, false)}>立即发送一张</button>
         {draft !== null ? <button type="button" className="button secondary" data-slot="button" disabled={busy} onClick={() => { setDraft(null); setMessage(null); }}>撤销修改</button> : null}
@@ -113,7 +113,7 @@ function SessionSettings({ onExpired }: { onExpired: () => void }) {
       setError(errorText(failure));
     } finally { busyRef.current = false; if (dialog.isAlive()) setBusy(false); }
   };
-  return <section className="panel" aria-label="登录会话">
+  return <section className="panel" id="settings-session" aria-label="登录会话">
     <div className="section-head"><h2>登录会话</h2><span className="small-note">{data ? `共 ${data.count} 个会话` : '读取中'}</span></div>
     <div className="execution-live-state form-stack">
       <p className="muted">本浏览器登录于 {data ? stamp(data.createdAt) : '—'}{data?.expiresAt ? `，不再使用时于 ${stamp(data.expiresAt)} 失效` : ''}。每次登录各自一个会话，7 天未使用或登录满 30 天即失效；设置新登录密码时全部失效。</p>
@@ -126,12 +126,36 @@ function SessionSettings({ onExpired }: { onExpired: () => void }) {
   </section>;
 }
 
+const jumpToSection = (id: string) => {
+  document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+};
+
 export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; onExpired: () => void }) {
+  const [importOffered, setImportOffered] = useState(false);
   const { data, refresh } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: STATUS_REFRESH_MS, onExpired });
   const readToken = useLiveResource<ReadTokenView>(READ_TOKEN_PATH, { intervalMs: READ_TOKEN_REFRESH_MS, onExpired });
+  const hasWeight = !data || Boolean(data.budget);
+  const jumpCandidates: ReadonlyArray<readonly [string, string] | null> = [
+    importOffered ? ['importBox', '工作台导入'] : null,
+    data?.modules ? ['moduleSwitches', '模块开关'] : null,
+    ['settings-credential-reuse', '跨模块 API 复用'],
+    data?.summary ? ['settings-summary', '定时摘要'] : null,
+    readToken.data ? ['settings-read-token', '只读令牌'] : null,
+    ['settings-session', '登录会话'],
+    ['settings-security', '安全加固与 2FA'],
+    hasWeight ? ['settings-weight', '请求权重'] : null,
+  ];
+  const jumpTargets = jumpCandidates.filter((item): item is readonly [string, string] => item !== null);
+
   return <div className="feature-stack">
     <header className="wb-heading"><div><h1>设置</h1><p>工作台导入、模块开关、跨模块 API 复用、飞书定时摘要、只读令牌与登录会话管理</p></div></header>
-    <ImportPanel onImported={onChanged} />
+    <nav className="tp-jump-bar" aria-label="设置分区快速跳转" data-settings-jump>
+      <span className="tp-jump-label">快速跳转</span>
+      {jumpTargets.map(([id, label]) => (
+        <button key={id} type="button" className="tp-jump-chip" onClick={() => jumpToSection(id)}>{label}</button>
+      ))}
+    </nav>
+    <ImportPanel onImported={onChanged} onOffered={setImportOffered} />
     <ModuleSwitches modules={data?.modules} refresh={refresh} onChanged={onChanged} />
     <CredentialReusePanel onExpired={onExpired} />
     <SummarySettings summary={data?.summary} refresh={refresh} />

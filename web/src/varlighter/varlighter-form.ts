@@ -1279,3 +1279,48 @@ export function accountHealthBadge(venue: Pick<VenueAccountView, 'configured' | 
   if (venue.error) return { tone: 'warn', label: '上次刷新失败' };
   return { tone: 'ok', label: '正常' };
 }
+
+export const OVERVIEW_PAGE_SIZE = 100;
+
+/** 活跃实盘持仓（含开平中/卡单未决）、需人工介入风控告警或已启用规格异常/未关联配对在分页时置顶常显。 */
+export function isPinnedOverviewRow(row: StateRow, livePairs?: readonly string[]): boolean {
+  if (row.position !== null) return true;
+  if (row.gate?.attention) return true;
+  if ((row.enabled || row.arb) && (row.identity === 'mismatch' || (row.identity === 'review' && !row.eligible))) return true;
+  if (livePairs && isLegacyUnlinked(row, livePairs)) return true;
+  return false;
+}
+
+export function paginateOverviewRows(
+  sortedRows: readonly StateRow[],
+  page: number,
+  pageSize = OVERVIEW_PAGE_SIZE,
+  livePairs?: readonly string[],
+): {
+  visibleRows: StateRow[];
+  pinnedCount: number;
+  page: number;
+  totalPages: number;
+  paginated: boolean;
+} {
+  if (sortedRows.length <= pageSize) {
+    return { visibleRows: [...sortedRows], pinnedCount: 0, page: 1, totalPages: 1, paginated: false };
+  }
+  const pinned: StateRow[] = [];
+  const regular: StateRow[] = [];
+  for (const row of sortedRows) {
+    if (isPinnedOverviewRow(row, livePairs)) pinned.push(row);
+    else regular.push(row);
+  }
+  const regularPerPage = Math.max(20, pageSize - pinned.length);
+  const totalPages = Math.max(1, Math.ceil(regular.length / regularPerPage));
+  const safePage = Math.min(Math.max(1, Math.trunc(page) || 1), totalPages);
+  const start = (safePage - 1) * regularPerPage;
+  return {
+    visibleRows: [...pinned, ...regular.slice(start, start + regularPerPage)],
+    pinnedCount: pinned.length,
+    page: safePage,
+    totalPages,
+    paginated: totalPages > 1,
+  };
+}

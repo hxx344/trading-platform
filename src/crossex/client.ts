@@ -10,7 +10,7 @@ import { historyRowKey } from './history.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
+import { canRestoreClose, intentSymbol, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { ALL_VENUES, isAdlRebalanceOrderText, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -263,6 +263,8 @@ const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_execute
   'last_executed_amount', 'last_executed_price', 'fee'];
 
 const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
+export const LIGHTER_ORDER_LIMIT = 'TRADE_LIGHTER_ORDER_LIMIT_ERROR';
+export const LIGHTER_ORDER_LIMIT_MESSAGE = 'Lighter 下单请求额度不足，请等待额度恢复后重新核对';
 export const POST_ONLY_REJECTION = '触及盘口对侧，Post-Only 挂单未挂出';
 const POST_ONLY_LABELS = new Set([
   'ORDER_POC_IMMEDIATE', 'POC_FILL', 'POST_ONLY_REJECT', 'ORDER_WOULD_TAKE',
@@ -294,6 +296,9 @@ const RULE_LABELS = new Map([
 ]);
 // 诊断码允许前缀匹配。快速复查只认本次请求的精确回报，不从展示字段或持久记录推断。
 const confirmedRuleIssues = new WeakMap<Order | OrderRejected, string>();
+// 仅用于核对私有推送和原号查询的同一条核零回声，不能据此决定是否允许换腿。
+const fokZeroKeys = new WeakMap<Order, string>();
+export const fokZeroKey = (order: Order) => fokZeroKeys.get(order);
 export function confirmedRuleIssue(reply: Order | OrderRejected) {
   return confirmedRuleIssues.get(reply);
 }
@@ -343,6 +348,9 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
       case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return { message: 'CrossEx 当前场所或合约不支持 RPI，未切换模式', fatal: true, code: label };
       case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true, code: label };
     }
+  }
+  if (label === LIGHTER_ORDER_LIMIT) {
+    return { message: LIGHTER_ORDER_LIMIT_MESSAGE, fatal: true, code: label };
   }
   if (isMakerTif(tif) && POST_ONLY_LABELS.has(label)) return { message: POST_ONLY_REJECTION, fatal: true, code: label };
   if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false, code: label };
@@ -713,7 +721,7 @@ function parseBalance(account: Row, uid?: string) {
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
   open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>,
-  auditMaker = false, skipLeverage = false, allowTerminalRisk = false, portfolio = false): Account {
+  auditMaker = false, skipLeverage = false, allowTerminalRisk = false, portfolio = false, collectLimits = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -766,7 +774,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   }
   const { identities, positionUpdates, identitiesBySymbol } =
     parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol, auditMaker, portfolio);
-  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker);
+  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker, collectLimits);
 }
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
@@ -1225,26 +1233,39 @@ function setPositionVersion(result: Account, identities: PositionIds, identities
 
 function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
   identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
-  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean) {
+  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean, collectLimits: boolean) {
   setPositionVersion(result, identities, identitiesBySymbol);
   // 提取账户全部币种及折 USD 估值价（USDC 等跨币种计价严格依赖此价格，不盲按 1:1 折算）
   if (Array.isArray(account.assets) && account.assets.length <= 128) {
     const prices: Record<string, string> = {};
     const coins = new Set<string>();
+    const usdcVenues = new Set<string>();
+    let invalidUsdc = false;
     for (const item of account.assets) {
       if (!isRecord(item)) continue;
       const coin = optionalCoin(item.coin);
       if (!coin) continue;
       coins.add(coin);
       const px = optionalPositiveDecimal(item.price);
+      if (coin === 'USDC') {
+        // Reports can contain one row per venue. Row order must never select the FX rate.
+        const venue = item.exchange_type;
+        if (item.user_id !== user || !knownVenue(venue) || usdcVenues.has(venue) ||
+            !cleanMakerFields(item) || !px || (prices.USDC !== undefined && prices.USDC !== px)) {
+          invalidUsdc = true;
+          continue;
+        }
+        usdcVenues.add(venue);
+      }
       if (px !== undefined) prices[coin] = px;
     }
+    if (invalidUsdc) delete prices.USDC;
     if (coins.size) {
       result.assetCoins = [...coins].sort();
       result.assetPrices = prices;
     }
   }
-  const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker ? result : undefined);
+  const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker || collectLimits ? result : undefined);
   makerBases.set(result, { ...assets, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
@@ -1257,6 +1278,9 @@ function validIntent(intent: Intent): void {
   check(intent.orderType === undefined || intent.orderType === 'LIMIT' || intent.orderType === 'MARKET');
   check(intent.side === 'BUY' || intent.side === 'SELL');
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (intent.venue === 'LIGHTER') {
+    check(parsed.quote === 'USDC' && intent.text.startsWith('cx-') && !isMarketOrder(intent) && (intent.tif === 'IOC' || intent.tif === 'POC'));
+  }
   if (intent.text.startsWith('cx-reb-adl-')) {
     check(isAdlRebalanceOrderText(intent.text) && isTradingVenue(intent.venue)
       && intent.reduceOnly === true && intent.tif === 'IOC');
@@ -1289,7 +1313,8 @@ function validIntent(intent: Intent): void {
   }
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
-  else check(intent.tif === 'IOC' && iocBatch(intent.text));
+  else check(intent.tif === 'IOC' && (iocBatch(intent.text) ||
+    ((intent.venue === 'LIGHTER' || intent.venue === 'HYPERLIQUID') && intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}$/.test(intent.text))));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }
@@ -1317,6 +1342,12 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
+  if (raw.time_in_force === 'FOK' && order.terminal && order.filled === '0' && /^koru-b[rh]-/.test(intent.text) &&
+      (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
+      !paramConflict(raw, intent, false)) {
+    const exact = JSON.stringify([order.text, order.id, order.at, order.status, raw.reason ?? null]);
+    if (exact.length <= 4608) fokZeroKeys.set(order, createHash('sha256').update(exact).digest('hex'));
+  }
   if (raw.time_in_force === 'FOK' && order.venue === 'GATE' && order.filled === '0' && order.terminal &&
       (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
       ((order.status === 'CANCELLED' && absent(raw.reason)) ||
@@ -2051,7 +2082,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       bound(watch);
       const at = Date.now();
       const portfolio = opts && portfolioReads.get(opts);
-      const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
+      const closeAudit = expected?.closeAudit && canRestoreClose(expected.plan) ? expected.closeAudit : undefined;
+      const auditMaker = !!expected && ((splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan)) ||
+        closeAudit === 'restore');
       const skipLev = Boolean(opts?.skipLeverage && !expected);
       const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();
@@ -2093,7 +2126,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           checkAccount(isRecord(b), 'CrossEx accounts 响应格式无效');
           const { user, equity, initial, maintenance, available, openBlocked } = parseBalance(b, uid);
           veto.available = available;
-          if (auditMaker) {
+          if (auditMaker || closeAudit === 'reduce') {
             veto.assetIssue = inspectAccountAssets(b, user, equity, initial, maintenance, veto).assetIssue;
             const block = openBlocked ?? (cmp(available, '0') <= 0 ? 'CrossEx accounts.available_margin 不足' : '');
             if (block) veto.assetIssue = { retryable: false, reason: block + (veto.assetIssue ? '，' + veto.assetIssue.reason : '') };
@@ -2186,7 +2219,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev, allowTerminalRisk, !!portfolio);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev,
+          allowTerminalRisk, !!portfolio, closeAudit === 'reduce');
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
           if (watch) capturedLists.set(error.openOrders, watch);
@@ -2355,7 +2389,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw new OrderRejected('CrossEx 杠杆参数无效');
       }
       const targetSym = symbolOverride ?? (isLegacyVenue(venue) ? symbol(venue) : undefined);
-      if (!targetSym || parseSymbolInfo(targetSym)?.venue !== venue) {
+      if (!targetSym || !isTradingSymbol(venue, targetSym)) {
         throw new OrderRejected('CrossEx 合约参数无效');
       }
       const result = await post('positions/leverage', { symbol: targetSym, leverage });

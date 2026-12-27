@@ -19,12 +19,21 @@ function add(current: number | null, increment: number) {
 type Item = { name: string; unit: string; value: number; labels: { origin?: string; ip_type?: string } };
 type Sample = { meta: { utc_now_timestamp: number }; items: Item[] };
 
-function firewall(db: DatabaseSync, id: number, name: string, registered: string, lastPull: number | null, now: number): CrowdSecFirewall {
+const subsecFractionSql = "(CASE WHEN instr(received_at, '.') THEN CAST('0.' || substr(received_at, instr(received_at, '.') + 1) AS REAL) ELSE 0.0 END)";
+
+function parseSubsecFraction(timestamp: string): number {
+  const match = /^[^.]*\.(\d+)/.exec(timestamp);
+  if (!match) return 0;
+  const frac = Number('0.' + match[1]!.slice(0, 9));
+  return Number.isFinite(frac) ? frac : 0;
+}
+
+function firewall(db: DatabaseSync, id: number, name: string, registered: string, createdAt: unknown, lastPull: number | null, now: number): CrowdSecFirewall {
   const start = now - 24 * HOUR;
-  // CrowdSec writes created_at and received_at in the same UTC SQLite format.
-  // Compare the original values (including fractional seconds) as names can be re-used.
-  const created = Math.floor(Date.parse(registered.slice(0, 19).replace(' ', 'T') + 'Z') / 1000);
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) throw new Error('invalid registration');
+  const created = Math.floor(createdAt);
   if (!Number.isSafeInteger(created)) throw new Error('invalid registration');
+  const createdSubsec = parseSubsecFraction(registered);
   const hours = Array.from({ length: 24 }, empty);
   const processed = empty();
   const sources = new Map<CrowdSecSource['origin'], CrowdSecSource>();
@@ -34,11 +43,16 @@ function firewall(db: DatabaseSync, id: number, name: string, registered: string
   let size = 0;
 
   // v1.8.3 stores RC reports, not Prometheus counters. Retries may resend a whole sample.
-  // Delay filtering uses the sample clock below; received_at is only an indexed lower bound.
+  // Widen the indexed text bound for local timezone offsets, then compare exact UTC unixepoch('subsec') values.
+  const minReceivedAt = Math.max(createdAt, start - HOUR);
   const rows = db.prepare(`SELECT CASE WHEN length(payload) <= 262144 THEN payload END AS body FROM metrics
-    WHERE generated_type = 'RC' AND generated_by = ? AND received_at >= ? AND received_at >= datetime(?, 'unixepoch') LIMIT 2049`);
+    WHERE generated_type = 'RC' AND generated_by = ?
+      AND received_at >= datetime(?, 'unixepoch', '-1 day')
+      AND unixepoch(received_at, 'subsec') >= ?
+      AND (unixepoch(received_at, 'subsec') > ? OR ${subsecFractionSql} >= ?)
+    LIMIT 2049`);
   let count = 0;
-  for (const { body } of rows.iterate(name, registered, start - HOUR)) {
+  for (const { body } of rows.iterate(name, Math.floor(minReceivedAt), minReceivedAt, createdAt, createdSubsec)) {
     if (++count > 2048 || typeof body !== 'string' || (size += body.length) > 8_000_000) throw new Error('report limit');
     const payload = JSON.parse(body);
     if (payload.type !== FIREWALL || payload.metrics == null) continue; // another RC or initial heartbeat
@@ -182,10 +196,10 @@ export function collectCrowdSec(path: string, sampledAt: number): CrowdSecSnapsh
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN');
     const now = Math.floor(sampledAt / 1000);
-    const registered = db.prepare(`SELECT id, name, created_at, unixepoch(last_pull)*1000 AS lastPull FROM bouncers
+    const registered = db.prepare(`SELECT id, name, created_at, unixepoch(created_at, 'subsec') AS createdAt, unixepoch(last_pull)*1000 AS lastPull FROM bouncers
       WHERE type = ? AND revoked = 0 ORDER BY lastPull DESC, id LIMIT 17`).all(FIREWALL);
     if (registered.length > 16) throw new Error('too many bouncers');
-    const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), String(row.created_at), row.lastPull as number | null, now));
+    const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), String(row.created_at), row.createdAt, row.lastPull as number | null, now));
     // Aggregate SSH across the whole database, including alerts with no linked ban.
     const hasKind = db.prepare("SELECT 1 FROM pragma_table_info('alerts') WHERE name='kind'").get();
     const ssh = hasKind && db.prepare(`SELECT count(*) AS total, max(${alertMs}) AS latest FROM alerts a

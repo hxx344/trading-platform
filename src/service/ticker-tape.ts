@@ -3,6 +3,7 @@
 import { VAR_DIRECTORY_TTL_MS } from '../market/observer-protocol.ts';
 import type { IvWindow } from '../options/iv-math.ts';
 import type { IvMonitorView } from '../options/iv-monitor.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import {
   DEFAULT_TICKER_SYMBOLS,
   MAX_AUTO_POSITION_SYMBOLS,
@@ -30,6 +31,7 @@ import { createTickerTapeConfigStore, type TickerTapeConfigStore } from './ticke
 import { collectHeldTickerSymbols, type TickerHeldPositionSources } from './ticker-tape-positions.ts';
 
 export const CORE_PERP_SYMBOLS = DEFAULT_TICKER_SYMBOLS;
+export const TICKER_TAPE_CACHE_TTL_MS = 1_000;
 const CORE_SYMBOL_RANK = new Map<string, number>(CORE_PERP_SYMBOLS.map((sym, idx) => [sym, idx]));
 const PERP_VENUE_PRIORITY = [
   'binance', 'okx', 'bybit', 'hyperliquid', 'bitget', 'gate', 'aster',
@@ -506,9 +508,95 @@ function hasAnyAlias(held: ReadonlySet<string>, aliases: ReadonlySet<string>): b
   return false;
 }
 
+function perpSourceStamp(monitor: MonitorRuntime | null, quotes: readonly PerpetualQuote[]): string {
+  const perp = monitor?.perpetual as { quotesVersion?: () => number } | undefined;
+  if (perp && typeof perp.quotesVersion === 'function') {
+    return `ver:${perp.quotesVersion()}:${quotes.length}`;
+  }
+  if (quotes.length === 0) return 'empty';
+  let out = `len:${quotes.length}`;
+  const cap = Math.min(quotes.length, 64);
+  for (let i = 0; i < cap; i++) {
+    const q = quotes[i]!;
+    out += `|${q.exchange}:${q.symbol}:${q.quoteCurrency}:${q.mark}:${q.markAt}:${q.bid}:${q.ask}:${q.bidAskAt}:${q.fundingRate}:${q.fundingIntervalHours}:${q.sourceTime}:${q.receivedAt}:${q.delisting}:${q.comparable}`;
+  }
+  return out;
+}
+
+function specialistStamp(monitor: MonitorRuntime | null, sections: TickerTapeConfigView['config']['sections']): string {
+  if (!monitor) return 'none';
+  const parts: string[] = [];
+  if (sections.oil && monitor.oil && monitor.control.enabled('oil')) {
+    try {
+      const q = monitor.oil.quote();
+      parts.push(q ? `o:${q.status}:${q.fetchedAt}:${q.brent?.markPx}:${q.wti?.markPx}:${q.staleAfterMs}` : 'o:null');
+    } catch { parts.push('o:err'); }
+  }
+  if (sections.goldoil && monitor.goldoil && monitor.control.enabled('goldoil')) {
+    try {
+      const q = monitor.goldoil.quote();
+      parts.push(q ? `g:${q.status}:${q.fetchedAt}:${q.xau?.price}:${q.ratio?.cl}:${q.staleAfterMs}` : 'g:null');
+    } catch { parts.push('g:err'); }
+  }
+  if (sections.hynix && monitor.hynix && monitor.control.enabled('hynix')) {
+    try {
+      const q = monitor.hynix.quote();
+      parts.push(q ? `h:${q.status}:${q.fetchedAt}:${q.adr}:${q.premium}:${q.staleAfterMs}` : 'h:null');
+    } catch { parts.push('h:err'); }
+  }
+  if (sections.anthropic && monitor.anthropic && monitor.control.enabled('anthropic')) {
+    try {
+      const q = monitor.anthropic.quote();
+      parts.push(q ? `a:${q.status}:${q.fetchedAt}:${q.binance?.markPx}:${q.xyz?.markPx}:${monitor.config.anthropic?.shares}:${q.staleAfterMs}` : 'a:null');
+    } catch { parts.push('a:err'); }
+  }
+  return parts.join(';');
+}
+
+function ivSourceStamp(ivView: IvMonitorView | null): string {
+  if (!ivView) return 'none';
+  const b = ivView.overview.BTC;
+  const e = ivView.overview.ETH;
+  return `${ivView.venue}:${ivView.staleSeconds}|${b?.spot}:${b?.dvol}:${b?.dvolChange24h}:${b?.sourceAt}:${b?.receivedAt}:${b?.stale}|${e?.spot}:${e?.dvol}:${e?.dvolChange24h}:${e?.sourceAt}:${e?.receivedAt}:${e?.stale}`;
+}
+
+function varDirStamp(varDir: { fetchedAt: number; rows: readonly VarListingDetail[] } | null): string {
+  if (!varDir || !Array.isArray(varDir.rows)) return 'none';
+  let out = `${varDir.fetchedAt}:${varDir.rows.length}`;
+  const cap = Math.min(varDir.rows.length, 32);
+  for (let i = 0; i < cap; i++) {
+    const r = varDir.rows[i]!;
+    out += `|${r.listing.symbol}:${r.listing.markPrice}:${r.listing.fundingAnnualized}:${r.listing.quoteUpdatedAt}:${r.marketStatus}:${r.livePrice.state}:${r.livePrice.markPrice}:${r.livePrice.at}`;
+  }
+  return out;
+}
+
+function computeStaleBoundaryAt(items: readonly TickerTapeItem[], now: number): number {
+  let boundary = Infinity;
+  for (const item of items) {
+    if (!item.stale && validEpoch(item.updatedAt)) {
+      const flipAt = item.updatedAt + item.staleAfterMs + 1;
+      if (flipAt > now && flipAt < boundary) boundary = flipAt;
+    } else if (item.stale && validEpoch(item.updatedAt) && item.updatedAt > now + TICKER_MAX_FUTURE_MS) {
+      const flipAt = item.updatedAt - TICKER_MAX_FUTURE_MS;
+      if (flipAt > now && flipAt < boundary) boundary = flipAt;
+    }
+  }
+  return boundary;
+}
+
 export function createTickerTapeService(sources: TickerTapeSources): TickerTapeService {
   const clock = sources.now ?? Date.now;
   const configStore = sources.configStore ?? createTickerTapeConfigStore({ dir: sources.dir, now: clock });
+  let cachedView: {
+    builtAt: number;
+    staleBoundaryAt: number;
+    configRevision: number;
+    sourceStamp: string;
+    perpQuotesRef: readonly PerpetualQuote[] | null;
+    varDirRef: { fetchedAt: number; rows: readonly VarListingDetail[] } | null;
+    view: TickerTapeView;
+  } | null = null;
 
   function readRuntimeSources() {
     const monitor = sources.monitor?.() ?? null;
@@ -556,6 +644,33 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
     const now = clock();
     const config = configStore.getConfig();
     const rt = readRuntimeSources();
+    const perpQuotes = config.sections.perpetual ? readPerpetualQuotes(rt.monitor) : [];
+    const hasPerpVersion = typeof (rt.monitor?.perpetual as { quotesVersion?: unknown } | undefined)?.quotesVersion === 'function';
+    const held = config.autoImportPositions
+      ? collectHeldTickerSymbols(sources.heldPositions, now)
+      : { symbols: [], ready: false };
+    const currentStamp = [
+      `${rt.perpEnabled}:${rt.oilAvailable}:${rt.goldoilAvailable}:${rt.hynixAvailable}:${rt.anthropicAvailable}:${Boolean(rt.ivSource)}:${Boolean(rt.varDir)}`,
+      `${config.autoImportPositions}:${config.markPositions}:${held.ready}:${held.symbols.join(',')}`,
+      config.sections.perpetual ? perpSourceStamp(rt.monitor, perpQuotes) : 'perp:off',
+      specialistStamp(rt.monitor, config.sections),
+      (config.sections.optionsIv || config.sections.perpetual) ? ivSourceStamp(rt.ivView) : 'iv:off',
+      config.sections.perpetual ? varDirStamp(rt.varDir) : 'var:off',
+    ].join('#');
+
+    if (
+      cachedView
+      && now >= cachedView.builtAt
+      && now - cachedView.builtAt < TICKER_TAPE_CACHE_TTL_MS
+      && now < cachedView.staleBoundaryAt
+      && cachedView.configRevision === config.revision
+      && cachedView.sourceStamp === currentStamp
+      && (hasPerpVersion ? perpQuotes === cachedView.perpQuotesRef : (perpQuotes === cachedView.perpQuotesRef || perpQuotes.length <= 64))
+      && (rt.varDir === cachedView.varDirRef || (rt.varDir !== null && rt.varDir.rows.length <= 32))
+    ) {
+      return cachedView.view;
+    }
+
     const activeSources: TickerSourceId[] = [];
 
     if (config.sections.perpetual && rt.perpEnabled) activeSources.push('perpetual');
@@ -566,9 +681,6 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
     if ((config.sections.optionsIv || config.sections.perpetual) && rt.ivSource) activeSources.push('optionsIv');
     if (config.sections.perpetual && rt.varDir) activeSources.push('varDirectory');
 
-    const held = config.autoImportPositions
-      ? collectHeldTickerSymbols(sources.heldPositions, now)
-      : { symbols: [], ready: false };
     const heldSet = new Set<string>(held.symbols);
     const shouldMark = config.autoImportPositions && config.markPositions;
 
@@ -608,7 +720,6 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
       }
     }
 
-    const perpQuotes = config.sections.perpetual ? readPerpetualQuotes(rt.monitor) : [];
     const perpItems = config.sections.perpetual ? collectPerpetualItems(perpQuotes, perpOrder, now) : new Map<string, TickerTapeItem>();
     const coveredSymbols = new Set<string>(perpItems.keys());
     const varItems = config.sections.perpetual
@@ -657,7 +768,7 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
       if (latestUpdatedAt === null || item.updatedAt > latestUpdatedAt) latestUpdatedAt = item.updatedAt;
     }
 
-    return {
+    const built = markImmutableView<TickerTapeView>({
       schemaVersion: 1,
       latestUpdatedAt,
       activeSources,
@@ -666,7 +777,17 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
       items,
       speed: config.speed,
       configRevision: config.revision,
+    });
+    cachedView = {
+      builtAt: now,
+      staleBoundaryAt: computeStaleBoundaryAt(items, now),
+      configRevision: config.revision,
+      sourceStamp: currentStamp,
+      perpQuotesRef: perpQuotes,
+      varDirRef: rt.varDir,
+      view: built,
     };
+    return built;
   }
 
   function configView(): TickerTapeConfigView {
@@ -716,6 +837,7 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
 
   function saveConfig(rawBody: unknown): { conflict: boolean; view: TickerTapeConfigView } {
     const res = configStore.save(rawBody);
+    if (res.ok) cachedView = null;
     return { conflict: !res.ok, view: configView() };
   }
 

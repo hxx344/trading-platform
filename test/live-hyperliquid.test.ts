@@ -1183,3 +1183,55 @@ test('P2-17 Hyperliquid：64 位 oid/tid 文本保真，findOrder 校验 reduceO
     );
   }
 });
+
+test('P1-8 & P2-13 Hyperliquid / hl-xyz：cancel() 在 BTC l2Book 500、合约下架且缺 markPx 时仍正常发撤单（L084）；account() receivedAt 取入口 startedAt', async () => {
+  // 1) 主盘已下架 OLDUSDT（isDelisted: true，markPx 为空）且 BTC l2Book 返回 500
+  const { venue, connector } = setup();
+  venue.marks.OLD = '';
+  venue.queueInfo('l2Book', () => json(null, 500));
+  venue.addOrder(9501, { coin: 'OLD', origSz: '1', limitPx: '1', cloid: CLOID }, 'canceled', '1');
+  const canceledMain = await connector.cancel(
+    binding(),
+    order({ symbol: 'OLDUSDT', quantity: '1', limitPrice: '1' }),
+    { ...send(), remoteId: '9501' },
+  );
+  assert.deepEqual([canceledMain.status, canceledMain.terminal], ['canceled', true]);
+  assert.equal(venue.count('info', 'l2Book'), 0, 'cancel() 不得依赖 BTC l2Book 时钟校对');
+  assert.deepEqual(venue.last('exchange').action, { type: 'cancelByCloid', cancels: [{ asset: 2, cloid: CLOID }] });
+
+  // 2) hl-xyz 盘已下架 xyz:INTC（isDelisted: true，markPx 缺失）且 BTC l2Book 返回 500
+  const xyzVenue = new FakeHyperliquid();
+  xyzVenue.universe.xyz = [
+    { name: 'xyz:TSLA', szDecimals: 2, maxLeverage: 10 },
+    { name: 'xyz:INTC', szDecimals: 2, maxLeverage: 5, isDelisted: true },
+  ];
+  xyzVenue.marks['xyz:TSLA'] = '250.5';
+  xyzVenue.queueInfo('l2Book', () => json(null, 500));
+  xyzVenue.addOrder(9502, { coin: 'xyz:INTC', origSz: '2', limitPx: '20', cloid: CLOID }, 'canceled', '2');
+  const xyzMarket = createHyperliquidMarket({ fetchImpl: xyzVenue.fetch, now: () => xyzVenue.clock });
+  const xyzConnector = createHlXyzConnector({ credentials: () => key(), market: xyzMarket, fetchImpl: xyzVenue.fetch, now: () => xyzVenue.clock });
+  const canceledXyz = await xyzConnector.cancel(
+    binding({ venue: 'hl-xyz' }),
+    order({ symbol: 'INTCUSDT', quantity: '2', limitPrice: '20' }),
+    { ...send(), remoteId: '9502' },
+  );
+  assert.deepEqual([canceledXyz.status, canceledXyz.terminal], ['canceled', true]);
+  assert.equal(xyzVenue.count('info', 'l2Book'), 0);
+  // perpDexs 中 xyz 为 index 1 -> hip3Asset(1, 1) = 110001
+  assert.deepEqual(xyzVenue.last('exchange').action, { type: 'cancelByCloid', cancels: [{ asset: 110_001, cloid: CLOID }] });
+
+  // 3) P2-13: account() 多盘读取推进虚拟时钟时，receivedAt 取入口 startedAt
+  const slowVenue = new FakeHyperliquid();
+  const slowConnector = createHyperliquidConnector({
+    credentials: () => key(),
+    fetchImpl: async (url, init) => {
+      slowVenue.clock += 2_000;
+      return slowVenue.fetch(url, init);
+    },
+    now: () => slowVenue.clock,
+  });
+  const entryAt = slowVenue.clock;
+  const snap = await slowConnector.account(binding(), ['ETHUSDT', 'NVDAUSDT'], { signal: signal() });
+  assert.equal(snap.receivedAt, entryAt);
+  assert.ok(slowVenue.clock >= entryAt + 8_000);
+});

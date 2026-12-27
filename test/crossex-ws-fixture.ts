@@ -51,12 +51,13 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: ((o: Row) => fill(o, o.qty)) as (o: Row) => void | Promise<void>, onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', equity: '100000', initial: '0', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', capacityFail: false, maxMarket: '1000',
-    gateBid: '', gateAsk: '', shortBid: '', shortAsk: '', depthOffline: false,
+    gateBid: '', gateAsk: '', shortBid: '', shortAsk: '', depthOffline: false, gateMinNotional: '5',
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
-    beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
+    beforePositions: async () => {}, positionsFailure: undefined as Response | undefined,
+    onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
     restAssets: (row: Row): Row[] => [row], beforeAssetAck: () => {}, onAssetsSubscribed: () => {},
@@ -68,6 +69,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     cancelReply: undefined as undefined | ((o: Row) => Record<string, unknown> | undefined),
     deliverCancelReply: (deliver: () => void) => deliver(),
     restCancelReply: undefined as Response | undefined,
+    restPlace: (_payload: Row): Response | undefined => undefined,
     openOrders: (active: Row[]) => active,
     openHeaders: undefined as Record<string, string> | undefined,
   };
@@ -238,7 +240,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     const now = Date.now(), json = Response.json;
     if (path === 'rule/symbols') return json(venues.map(v => ({
       exchange_type: v, symbol: symbol(v), business_type: 'FUTURE', state: 'live', support_rpi: true, support_cross: true,
-      delist_time: '0', lot_size: '0.1', tick_size: '0.001', min_size: '0.1', min_notional: '5',
+      delist_time: '0', lot_size: '0.1', tick_size: '0.001', min_size: '0.1', min_notional: v === 'GATE' ? flags.gateMinNotional : '5',
       max_limit_size: '50000', max_market_size: v === 'BINANCE' ? flags.maxMarket : '1000', default_leverage: '10',
     })));
     if (path === 'rule/risk_limits') return json(venues.map(v => ({ symbol: symbol(v), tiers: [{
@@ -281,6 +283,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }
     if (path === 'positions') {
       await hooks.beforePositions();
+      if (hooks.positionsFailure) return hooks.positionsFailure.clone();
       return json(venues.filter(v => qty[v] !== '0').map(v =>
       hooks.omitId ? { ...position(v), position_id: undefined } : flags.trackRisk === 'tier' && v === 'BINANCE' ?
         { ...position(v), risk_limits: [{ symbol: symbol(v), tiers: [{
@@ -307,7 +310,10 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
       return hooks.detailResponse?.() ?? json(hooks.lookupReply(o));
     }
     if (path === 'orders' && method === 'POST') {
-      const o = place(JSON.parse(String(init!.body)), false, performance.now());
+      const payload = JSON.parse(String(init!.body));
+      const rejected = hooks.restPlace(payload);
+      if (rejected) return rejected;
+      const o = place(payload, false, performance.now());
       if (o.time_in_force === 'IOC') await flags.onIoc(o);
       else flags.onMaker(o);
       return json({ text: o.text, order_id: o.order_id });
@@ -355,11 +361,11 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
         db.prepare('UPDATE ledger SET payload = ?').run(JSON.stringify(current));
       } finally { db.close(); }
     },
-    async start(patch: Partial<Plan> = {}) {
+    async start(patch: Partial<Plan> = {}, restoreClose = false) {
       flags.closing = patch.action === 'close';
       const preview = await service.preview({ ...plan, ...patch }, 'session');
       return (await command('start', { previewId: preview.previewId, mode: preview.plan.mode,
-        ...(patch.makerLeg ? { makerLeg: patch.makerLeg } : {}) })).jobId!;
+        ...(restoreClose && { restoreClose }), ...(patch.makerLeg ? { makerLeg: patch.makerLeg } : {}) })).jobId!;
     },
     async tick() { await service.tick(); return state(); },
     resume: async (jobId: string, remaining: string) => command('control', { jobId, action: 'resume',

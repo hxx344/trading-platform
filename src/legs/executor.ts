@@ -634,12 +634,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- persistence -------------------------------------------------------------
+  const readJobStmt = db.prepare('SELECT json FROM jobs WHERE id = ?');
+  const opsOfJobStmt = db.prepare('SELECT json FROM operations WHERE job_id = ? ORDER BY leg');
+  const stopRequestedStmt = db.prepare('SELECT 1 FROM stop_requests WHERE job_id = ?');
+  const eventsOfJobStmt = db.prepare('SELECT type, at, json FROM events WHERE job_id = ? ORDER BY seq DESC LIMIT 40');
+  const lockOfJobStmt = db.prepare('SELECT 1 FROM locks WHERE job_id = ? LIMIT 1');
   const readJob = (id: string): Job => {
-    const row = db.prepare('SELECT json FROM jobs WHERE id = ?').get(id) as { json: string } | undefined;
+    const row = readJobStmt.get(id) as { json: string } | undefined;
     return row ? JSON.parse(row.json) as Job : reject('job_missing', '执行任务不存在', 404);
   };
   const unfinishedJobs = (): Job[] => (db.prepare('SELECT json FROM jobs WHERE final = 0 ORDER BY created_at, rowid').all() as { json: string }[]).map(row => JSON.parse(row.json) as Job);
-  const opsOf = (jobId: string): Operation[] => (db.prepare('SELECT json FROM operations WHERE job_id = ? ORDER BY leg').all(jobId) as { json: string }[]).map(row => JSON.parse(row.json) as Operation);
+  const opsOf = (jobId: string): Operation[] => (opsOfJobStmt.all(jobId) as { json: string }[]).map(row => JSON.parse(row.json) as Operation);
   const unsettledOps = (): Operation[] => (db.prepare('SELECT json FROM operations WHERE settled = 0 ORDER BY rowid').all() as { json: string }[]).map(row => JSON.parse(row.json) as Operation);
   const readOp = (id: string): Operation => JSON.parse((db.prepare('SELECT json FROM operations WHERE id = ?').get(id) as { json: string }).json) as Operation;
   function saveJob(job: Job): void {
@@ -652,7 +657,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   function saveOp(op: Operation): void {
     db.prepare('UPDATE operations SET state = ?, settled = ?, version = version + 1, json = ? WHERE id = ?').run(op.state, SETTLED.has(op.state) ? 1 : 0, JSON.stringify(op), op.id);
   }
-  const stopRequested = (jobId: string): boolean => !!db.prepare('SELECT 1 FROM stop_requests WHERE job_id = ?').get(jobId);
+  const stopRequested = (jobId: string): boolean => !!stopRequestedStmt.get(jobId);
   function finish(job: Job, status: JobStatus, reason: string | null, endCode?: Job['endCode']): void {
     // An unresolved hedge can go to attention before the ordinary lead/hedge progression in this pass.
     if (status === 'attention' && job.group && !job.fourLegQuantityIssue && job.legs[0].orderType === 'local-chase') {
@@ -858,8 +863,29 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const accountFor = (venue: Venue): AccountRow | undefined => db.prepare('SELECT * FROM accounts WHERE venue = ? AND environment = ?').get(venue, environment) as AccountRow | undefined;
   const bindingOf = (row: AccountRow): AccountBinding => ({ venue: row.venue, environment: row.environment, accountId: row.account_id, accountMode: row.account_mode, credentialVersion: row.credential_version });
   const lockedBy = (key: string): boolean => !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(key.length + 1, `${key}:`);
+  const activeRuleUsesAccount = (venue: Venue, key: string): boolean => {
+    const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+    if (!hasRules) return false;
+    const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
+    for (const row of rows) {
+      if (typeof row.json !== 'string') return true;
+      try {
+        const parsed = JSON.parse(row.json) as {
+          ticket?: { longVenue?: unknown; shortVenue?: unknown };
+          pair?: { longVenue?: unknown; shortVenue?: unknown };
+          principals?: readonly { accountKey?: unknown }[];
+        };
+        if (Array.isArray(parsed.principals) && parsed.principals.some(p => p?.accountKey === key)) return true;
+        const src = parsed.ticket ?? parsed.pair;
+        if (!src || src.longVenue === venue || src.shortVenue === venue) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  /** Binds a verified principal. Rotation keeps the account key; changing principal needs no unfinished job on the old one. */
+  /** Binds a verified principal. Rotation keeps the account key; changing principal/mode needs no unfinished job or active rule on the old one. */
   function registerAccount(input: unknown): { accountKey: string; credentialVersion: number } {
     const binding = parseBinding(input);
     if (binding.environment !== environment) reject('environment', '账户环境与执行器环境不一致', 409);
@@ -870,6 +896,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (binding.credentialVersion === current.credential_version && binding.accountMode === current.account_mode) return { accountKey: key, credentialVersion: binding.credentialVersion };
       }
       if (current && lockedBy(current.account_key)) reject('account_busy', '该账户有未结束任务，先完成核对再更换连接', 409);
+      if (current && (current.account_id !== binding.accountId || current.account_mode !== binding.accountMode) && activeRuleUsesAccount(binding.venue, current.account_key)) {
+        reject('account_busy', '该账户仍有未结束的原生跨所规则，先平仓并停止规则再更换账号或账户模式', 409);
+      }
       if (current && current.account_key !== key) db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       db.prepare(`INSERT INTO accounts(account_key, venue, environment, account_id, account_mode, credential_version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_key) DO UPDATE SET account_mode = excluded.account_mode, credential_version = excluded.credential_version, updated_at = excluded.updated_at`)
@@ -880,12 +909,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
 
-  /** Removes a dynamic venue binding when no open lock holds it (e.g. Var session removed, L207). */
+  /** Removes a dynamic venue binding when no open lock or active native_spread_rules holds it (e.g. Var session removed, L205/L207). */
   function unregisterAccount(venue: Venue): boolean {
     return write(() => {
       const current = accountFor(venue);
       if (!current) return true;
-      if (lockedBy(current.account_key)) return false;
+      if (lockedBy(current.account_key) || activeRuleUsesAccount(venue, current.account_key)) return false;
       db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       event(null, 'account-removed', { accountKey: current.account_key });
       afterCommit(() => lifecycle.accountChanged());
@@ -3007,7 +3036,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   function jobView(id: string) {
     const job = readJob(id), ops = opsOf(id);
-    const events = (db.prepare('SELECT type, at, json FROM events WHERE job_id = ? ORDER BY seq DESC LIMIT 40').all(id) as { type: string; at: number; json: string }[]).reverse().map(row => ({ type: row.type, at: row.at, ...JSON.parse(row.json) }));
+    const events = (eventsOfJobStmt.all(id) as { type: string; at: number; json: string }[]).reverse().map(row => ({ type: row.type, at: row.at, ...JSON.parse(row.json) }));
     const groupLegs = isPair(job) && job.group ? fillLegs(job, ops) : null;
     const latePriceReject = job.market === 'native' && job.status === 'attention' && ops.length === 1 && ops[0]!.leg === 0 &&
       ops[0]!.state === 'rejected' && ops[0]!.reasonCode === 'price_moved' && isZero(ops[0]!.filledQuantity);
@@ -3017,7 +3046,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return {
       id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead && job.legs[0].nativeLead.tif !== 'gtx' ? { nativeLead: { ...job.legs[0].nativeLead, tif: job.legs[0].nativeLead.tif } } : {}), market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
       rebalance: job.rebalance ? { method: job.rebalance.method } : null, group: job.group ?? null, peerHalt: job.peerHalt ?? null, leadSkipped: job.leadSkipped ? groupLegs?.[0].skipped ?? skippedOf(job) : null, leadDeviation: job.leadDeviation ?? null, action: job.action, status: job.status, reason, stopRequested: stopRequested(id), createdAt: job.createdAt, deadlineAt: job.deadlineAt, holdNewSends: job.holdNewSends,
-      locked: !!db.prepare('SELECT 1 FROM locks WHERE job_id = ? LIMIT 1').get(id), acknowledgedAt: job.acknowledgedAt,
+      locked: !!lockOfJobStmt.get(id), acknowledgedAt: job.acknowledgedAt,
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
       strategyPending: ops.some(isOrphanStrategy),
       /** current: the batch of the latest lead order (0 before the first), 1-based. */
@@ -3038,12 +3067,19 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     };
   }
 
+  const activeOrLockedAllStmt = db.prepare('SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id AS id FROM locks');
+  const activeOrLockedByMarketStmts = new Map<Market, ReturnType<typeof db.prepare>>();
   const activeOrLockedIds = (market?: Market): string[] => {
     if (market === undefined) {
-      return (db.prepare(`SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id AS id FROM locks`).all() as { id: string }[]).map(row => row.id);
+      return (activeOrLockedAllStmt.all() as { id: string }[]).map(row => row.id);
     }
     const { where, params } = records.marketCondition(market);
-    return (db.prepare(`SELECT id FROM jobs WHERE id IN (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id FROM locks) AND (${where})`).all(...params) as { id: string }[]).map(row => row.id);
+    let stmt = activeOrLockedByMarketStmts.get(market);
+    if (!stmt) {
+      stmt = db.prepare(`SELECT id FROM jobs WHERE id IN (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final = 0 UNION SELECT job_id FROM locks) AND (${where})`);
+      activeOrLockedByMarketStmts.set(market, stmt);
+    }
+    return (stmt.all(...params) as { id: string }[]).map(row => row.id);
   };
 
   const executor = {

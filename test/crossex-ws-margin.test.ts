@@ -539,7 +539,7 @@ for (const kind of ['empty', 'listed-empty', 'aux-missing', 'aux-debt', 'late-au
         assert.equal(f.orders.length - before, 3);
       }
     } else {
-      if (kind === 'stop') {
+      if (kind === 'stop' || kind === 'kill') {
         assert.equal(job.stopRequested, true);
         assert.match(job.status, /^(stopped|review)$/, note);
       } else assert.match(job.status, /^(paused|review)$/, note);

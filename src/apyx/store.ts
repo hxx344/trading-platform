@@ -71,6 +71,7 @@ export function isTransientSqliteError(error: unknown): boolean {
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode=WAL;
+PRAGMA journal_size_limit = 67108864;
 PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=2000;
 PRAGMA cache_size=-256;

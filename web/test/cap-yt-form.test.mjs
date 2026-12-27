@@ -711,3 +711,90 @@ test('capYtDisplayAt 与 summarizeCapYtFundingOi 按独立 openInterestAt 淘汰
   assert.equal(switched.sources.price.ok, true);
   assert.equal(switched.dump.progress.depositedUsd, Math.round(9_840_000 * 0.035 * 100) / 100);
 });
+
+test('capYtDisplayAt 在 positions 源超 120s 过期或不可用时清除自动空单行与依赖自动空单的覆盖率/hedgedNetPnlUsd', () => {
+  const t0 = 1_000_000;
+  const freshSource = { ok: true, at: t0, error: null };
+  const snap = {
+    staleAfterMs: 180_000,
+    assetStatus: { enabled: true, imported: true, evmWalletCount: 1, positionsStatus: 'ok', positionsError: null },
+    sources: {
+      price: freshSource,
+      positions: freshSource,
+      rpc: freshSource,
+      cap: freshSource,
+      asset: freshSource,
+      pendle: freshSource,
+    },
+    funding: [],
+    market: { capPriceUsd: 0.1, capPriceSource: 'Gate', totalTvlUsd: 10_000_000 },
+    campaign: { progressToExpansionPct: 15.38 },
+    position: { basisMode: 'cost', dailyAccrualUsdNow: 20, expectedCapValueUsd: 500, netPnlUsd: 120, roiPct: 12, breakevenCapPriceUsd: 0.05 },
+    scenarios: [{ id: 'current', expectedCapValueUsd: 500, expectedTotalReturnUsd: 520, netPnlUsd: 120, roiPct: 12, breakevenCapPriceUsd: 0.05, hedgedNetPnlUsd: 53050.37 }],
+    hedge: {
+      autoShortCap: 380000,
+      manualShortCap: 50000,
+      totalHedgedCap: 430000,
+      weightedEntryPriceUsd: 0.045,
+      hedgedNotionalUsd: 19350,
+      hedgedUnrealizedPnlUsd: 1500,
+      coverageAccruedPct: 86,
+      coverageExpectedPct: 60.12,
+      netUnhedgedCap: 285000,
+      lockedCapValueUsd: 19350,
+      positions: [
+        { id: 'auto-1', source: 'asset', venue: 'Binance', accountName: '主户', symbol: 'CAPUSDT', qty: 380000, entryPriceUsd: 0.0428, markPriceUsd: 0.1, notionalUsd: 38000, unrealizedPnlUsd: 1368, note: '', updatedAt: t0 },
+        { id: 'man-1', source: 'manual', venue: 'Gate', accountName: '手动记录', symbol: 'CAP-PERP', qty: 50000, entryPriceUsd: 0.06, markPriceUsd: 0.1, notionalUsd: 5000, unrealizedPnlUsd: 132, note: '手动套保', updatedAt: t0 },
+      ],
+    },
+  };
+
+  // 未过期时保留自动+手动空单与覆盖率、hedgedNetPnlUsd
+  const active = capYtDisplayAt(snap, t0 + 30_000);
+  assert.equal(active.hedge.positions.length, 2);
+  assert.equal(active.hedge.coverageExpectedPct, 60.12);
+  assert.equal(active.scenarios[0].hedgedNetPnlUsd, 53050.37);
+
+  // 超 120s 过期后（价格/Pendle/RPC 仍新鲜 < 180s）：剔除 source==='asset'，保留 manual，依赖自动空单的覆盖率与 hedgedNetPnlUsd 全部置 null（格式化为“—”）
+  const stale125s = capYtDisplayAt(snap, t0 + 125_000);
+  assert.equal(stale125s.sources.positions.ok, false);
+  assert.equal(stale125s.assetStatus.positionsStatus, 'unavailable');
+  assert.deepEqual(stale125s.hedge.positions.map(r => r.id), ['man-1']);
+  assert.equal(stale125s.hedge.autoShortCap, 0);
+  assert.equal(stale125s.hedge.manualShortCap, 50000);
+  assert.equal(stale125s.hedge.totalHedgedCap, 50000);
+  assert.equal(stale125s.hedge.coverageAccruedPct, null);
+  assert.equal(stale125s.hedge.coverageExpectedPct, null);
+  assert.equal(stale125s.hedge.netUnhedgedCap, null);
+  assert.equal(stale125s.hedge.lockedCapValueUsd, null);
+  assert.equal(stale125s.hedge.hedgedUnrealizedPnlUsd, null);
+  assert.equal(fmtPct(stale125s.hedge.coverageExpectedPct, 1), '—');
+  assert.equal(stale125s.scenarios[0].hedgedNetPnlUsd, null);
+  assert.equal(fmtSignedUsd(stale125s.scenarios[0].hedgedNetPnlUsd), '—');
+  // 未对冲净盈亏不依赖自动空单，仍保留
+  assert.equal(stale125s.scenarios[0].netPnlUsd, 120);
+
+  // 冷启动 positionsStatus === 'unavailable' 时同样清空自动空单衍生指标
+  const unavailable = capYtDisplayAt({
+    ...snap,
+    assetStatus: { ...snap.assetStatus, positionsStatus: 'unavailable', positionsError: '拉取失败' },
+  }, t0 + 1_000);
+  assert.deepEqual(unavailable.hedge.positions.map(r => r.id), ['man-1']);
+  assert.equal(unavailable.hedge.coverageExpectedPct, null);
+  assert.equal(unavailable.scenarios[0].hedgedNetPnlUsd, null);
+
+  // positionsStatus === 'unconfigured' 且 sources.positions.ok 时（用户未配置自动持仓），保留手动覆盖率与 hedgedNetPnlUsd
+  const unconfigured = capYtDisplayAt({
+    ...snap,
+    assetStatus: { ...snap.assetStatus, positionsStatus: 'unconfigured' },
+    hedge: {
+      ...snap.hedge,
+      autoShortCap: 0,
+      totalHedgedCap: 50000,
+      coverageExpectedPct: 6.99,
+      positions: [snap.hedge.positions[1]],
+    },
+  }, t0 + 1_000);
+  assert.equal(unconfigured.hedge.coverageExpectedPct, 6.99);
+  assert.equal(unconfigured.scenarios[0].hedgedNetPnlUsd, 53050.37);
+});

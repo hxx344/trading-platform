@@ -59,6 +59,7 @@
 .aster-desk .token-regime-conflict-note{display:block;margin-top:4px;font-size:.72rem;color:var(--warning);line-height:1.35}
 .aster-desk .token-regime-wrap-cell{min-width:160px;white-space:normal;font-size:.78rem;color:var(--text-secondary);overflow-wrap:anywhere}
 .aster-desk .token-regime-btn-group{display:inline-flex;align-items:center;gap:4px}
+.aster-desk .token-regime-page table.data .button{min-height:26px;padding:2px 8px;font-size:.75rem}
 .aster-desk .token-regime-form-box,.aster-desk .token-regime-mini-form{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0}
 .aster-desk .token-regime-form-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.84rem}
 .aster-desk .token-regime-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}

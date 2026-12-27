@@ -434,6 +434,7 @@ export function VarLighterMaker({
             type="button"
             className="button primary"
             disabled={!dirty || !parsed?.ok || saveWrite.busy !== null}
+            title={saveWrite.busy !== null ? '配置提交中，请稍候' : parsed && !parsed.ok ? parsed.error : !dirty ? '当前配置尚无未保存的修改' : undefined}
             onClick={() => void saveConfig()}
           >
             {saveWrite.busy === 'maker-save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
@@ -444,7 +445,7 @@ export function VarLighterMaker({
             className="button danger"
             disabled={!data.config.on || saveWrite.busy !== null}
             onClick={() => void handleStopSession()}
-            title="校验当前 sessionId 与 mode 后停机撤单（L202）"
+            title={saveWrite.busy !== null ? '配置或停机请求处理中，请稍候' : !data.config.on ? '策略总开关当前已关闭，无需停机撤单' : '校验当前 sessionId 与 mode 后停机撤单（L202）'}
           >
             <PauseOctagon size={14} aria-hidden="true" />
             立即停机撤单
@@ -586,9 +587,9 @@ export function VarLighterMaker({
               <tr>
                 <th>配对（Binance 参考）</th>
                 <th>Growth / 净费率</th>
-                <th>基差 E-B / L-B · E-L</th>
-                <th>预测公允 · 买/卖报</th>
-                <th>边际 bps</th>
+                <th className="num">基差 E-B / L-B · E-L</th>
+                <th className="num">预测公允 · 买/卖报</th>
+                <th className="num">边际 bps</th>
                 <th>状态 / 阻塞</th>
               </tr>
             </thead>
@@ -631,7 +632,7 @@ export function VarLighterMaker({
                         <small>{cand.makerNetFeeBps !== null ? `Maker ${cand.makerNetFeeBps.toFixed(2)} bps` : '—'}</small>
                       </div>
                     </td>
-                    <td>
+                    <td className="num">
                       <div className="vl-maker-stack">
                         <span>{cand.basisEbBps.toFixed(2)} / {cand.basisLbBps.toFixed(2)} bps</span>
                         <small className="vl-dim">
@@ -639,13 +640,13 @@ export function VarLighterMaker({
                         </small>
                       </div>
                     </td>
-                    <td>
+                    <td className="num">
                       <div className="vl-maker-stack">
                         <span>{cand.predFairE !== null ? price(cand.predFairE) : '—'}</span>
                         <small className="vl-dim">B {cand.quoteBuyPx !== null ? price(cand.quoteBuyPx) : '—'} · S {cand.quoteSellPx !== null ? price(cand.quoteSellPx) : '—'}</small>
                       </div>
                     </td>
-                    <td>
+                    <td className="num">
                       <div className="vl-maker-stack">
                         <span>{cand.buyEdgeBps !== null ? bps(cand.buyEdgeBps) : '—'}</span>
                         <small className="vl-dim">{cand.sellEdgeBps !== null ? bps(cand.sellEdgeBps) : '—'}</small>
@@ -792,6 +793,7 @@ export function VarLighterMaker({
                 type="button"
                 className="button primary"
                 disabled={!parsed?.ok || saveWrite.busy !== null}
+                title={saveWrite.busy !== null ? '配置提交中，请稍候' : !parsed?.ok ? (parsed?.error ?? '配置参数有误，请先修正') : undefined}
                 onClick={() => void saveConfig({
                   ...form,
                   on: true,
@@ -804,6 +806,7 @@ export function VarLighterMaker({
                 type="button"
                 className="button secondary"
                 disabled={!dirty || !parsed?.ok || saveWrite.busy !== null}
+                title={saveWrite.busy !== null ? '配置提交中，请稍候' : parsed && !parsed.ok ? parsed.error : !dirty ? '当前配置尚无未保存的修改' : undefined}
                 onClick={() => void saveConfig()}
               >
                 保存当前修改
@@ -825,9 +828,9 @@ export function VarLighterMaker({
             <thead>
               <tr>
                 <th>配对 / 方向</th>
-                <th>挂单价 / 预测公允</th>
+                <th className="num">挂单价 / 预测公允</th>
                 <th>状态</th>
-                <th>队列前量 / 说明</th>
+                <th className="num">队列前量 / 说明</th>
               </tr>
             </thead>
             <tbody>
@@ -844,7 +847,7 @@ export function VarLighterMaker({
                         </small>
                       </div>
                     </td>
-                    <td>
+                    <td className="num">
                       <div className="vl-maker-stack">
                         <span>{price(ord.quotePrice)}</span>
                         <small className="vl-dim">公允 {price(ord.predFairE)}</small>
@@ -853,7 +856,7 @@ export function VarLighterMaker({
                     <td>
                       <Badge tone={st.tone}>{st.text}</Badge>
                     </td>
-                    <td>
+                    <td className="num">
                       <div className="vl-maker-stack">
                         <span>
                           前序{' '}
@@ -883,9 +886,9 @@ export function VarLighterMaker({
             <thead>
               <tr>
                 <th>配对 / 方向</th>
-                <th>数量 / 名义</th>
-                <th>Entropy → Lighter 均价</th>
-                <th>对冲滑点 · Markout</th>
+                <th className="num">数量 / 名义</th>
+                <th className="num">Entropy → Lighter 均价</th>
+                <th className="num">对冲滑点 · Markout</th>
               </tr>
             </thead>
             <tbody>
@@ -897,19 +900,19 @@ export function VarLighterMaker({
                       <small>{pos.side === 'buy' ? '多 Entropy / 空 Lighter' : '空 Entropy / 多 Lighter'}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <div className="vl-maker-stack">
                       <span>{pos.qty}</span>
                       <small className="vl-dim">{usd(pos.notionalUsd, 2)}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <div className="vl-maker-stack">
                       <span>E {price(pos.entryPriceE)}</span>
                       <small>{pos.hedgePending ? '排队对冲中…' : `L ${price(pos.entryPriceL)}`}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <div className="vl-maker-stack">
                       <span>滑点 {formatSignedBps(pos.entryHedgeSlipBps)}</span>
                       <small className="vl-dim">
@@ -920,6 +923,7 @@ export function VarLighterMaker({
                           type="button"
                           className="button ghost"
                           disabled={opWrite.busy !== null || pos.closingPending}
+                          title={pos.closingPending ? '该持仓正在执行平仓' : opWrite.busy !== null ? '操作请求处理中，请稍候' : undefined}
                           onClick={() => void handleCloseLivePosition(pos.pairKey)}
                         >
                           {pos.closingPending ? '平仓中…' : '实盘平仓'}
@@ -982,9 +986,9 @@ export function VarLighterMaker({
               <th>创建时刻</th>
               <th>配对 · 方向/角色</th>
               <th>状态 · 口径</th>
-              <th>挂价 / 成交 / 对冲价</th>
-              <th>撤耗 ms · 滑点</th>
-              <th>Markout (+1/+3/+10s)</th>
+              <th className="num">挂价 / 成交 / 对冲价</th>
+              <th className="num">撤耗 ms · 滑点</th>
+              <th className="num">Markout (+1/+3/+10s)</th>
               <th>原因</th>
             </tr>
           </thead>
@@ -1006,19 +1010,19 @@ export function VarLighterMaker({
                       <small className="vl-dim">{ord.strictness}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <div className="vl-maker-stack">
                       <span>{price(ord.quotePrice)}{ord.fillPrice !== null ? ` → ${price(ord.fillPrice)}` : ''}</span>
                       <small className="vl-dim">{ord.hedgePrice !== null ? `对冲 ${price(ord.hedgePrice)}` : '未对冲'}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <div className="vl-maker-stack">
                       <span>{ord.cancelTotalMs !== null ? `${ord.cancelTotalMs} ms` : '—'}</span>
                       <small className="vl-dim">滑点 {formatSignedBps(ord.hedgeSlipBps)}</small>
                     </div>
                   </td>
-                  <td>
+                  <td className="num">
                     <small>{formatSignedBps(ord.markout1sBps, 1)} / {formatSignedBps(ord.markout3sBps, 1)} / {formatSignedBps(ord.markout10sBps, 1)}</small>
                   </td>
                   <td><small className="vl-dim">{ord.cancelReason ?? ord.note}</small></td>
@@ -1036,10 +1040,10 @@ export function VarLighterMaker({
             <tr>
               <th>平仓时刻</th>
               <th>配对 · 方向</th>
-              <th>开/平 Entropy · Lighter</th>
-              <th>毛盈亏</th>
-              <th>净费（返佣）</th>
-              <th>净盈亏（返后 / 返前）</th>
+              <th className="num">开/平 Entropy · Lighter</th>
+              <th className="num">毛盈亏</th>
+              <th className="num">净费（返佣）</th>
+              <th className="num">净盈亏（返后 / 返前）</th>
               <th>平仓原因 · Markout</th>
             </tr>
           </thead>
@@ -1053,20 +1057,20 @@ export function VarLighterMaker({
                     <small>{tr.side === 'buy' ? '做多 E / 做空 L' : '做空 E / 做多 L'} · ${tr.notionalUsd.toFixed(0)}</small>
                   </div>
                 </td>
-                <td>
+                <td className="num">
                   <div className="vl-maker-stack">
                     <span>E {price(tr.entryPriceE)} → {price(tr.exitPriceE)}</span>
                     <small className="vl-dim">L {price(tr.entryPriceL)} → {price(tr.exitPriceL)}</small>
                   </div>
                 </td>
-                <td className={tone(tr.grossUsd) ? `vl-${tone(tr.grossUsd)}` : undefined}>{signedUsd(tr.grossUsd, 4)}</td>
-                <td>
+                <td className={tone(tr.grossUsd) ? `num vl-${tone(tr.grossUsd)}` : 'num'}>{signedUsd(tr.grossUsd, 4)}</td>
+                <td className="num">
                   <div className="vl-maker-stack">
                     <span>{usd(tr.feesUsd, 4)}</span>
                     <small className="vl-up">返 +{usd(tr.rebateUsd, 4)}</small>
                   </div>
                 </td>
-                <td>
+                <td className="num">
                   <div className="vl-maker-stack">
                     <strong className={tone(tr.netUsd) ? `vl-${tone(tr.netUsd)}` : undefined}>{signedUsd(tr.netUsd, 4)}</strong>
                     <small className="vl-dim">返前 {signedUsd(tr.netBeforeRebateUsd, 4)}</small>

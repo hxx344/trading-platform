@@ -101,10 +101,7 @@ export function utaOrder(raw: unknown, pending = false): Row {
 }
 
 export function utaPlans(data: unknown): Row[] {
-  return list(data, '统一账户策略委托').map(item => {
-    const row = futuresRow(item);
-    return { ...row, size: row.qty };
-  });
+  return utaPage(data, 'plans').rows;
 }
 
 export function utaPageParams(cursor?: string): Params {
@@ -112,11 +109,12 @@ export function utaPageParams(cursor?: string): Params {
 }
 
 /** 短页有游标也要续读，满页无游标不能证明读全。 */
-export function utaPage(data: unknown, kind: 'orders' | 'fills' | 'bills') {
+export function utaPage(data: unknown, kind: 'orders' | 'plans' | 'fills' | 'bills') {
   const page = record(data, '统一账户分页');
   const rows: Row[] = list(page.list, '统一账户分页', 100).map(item => {
     if (kind === 'orders') return utaOrder(item, true);
     const row = futuresRow(item);
+    if (kind === 'plans') return { ...row, size: row.qty };
     if (kind === 'fills') {
       if (row.side !== 'buy' && row.side !== 'sell') throw new ShapeError('Bitget 统一账户成交方向无法确认');
       return { ...row, tradeId: row.execId, baseVolume: row.execQty, price: row.execPrice, cTime: row.createdTime };
@@ -129,16 +127,27 @@ export function utaPage(data: unknown, kind: 'orders' | 'fills' | 'bills') {
   return { rows, next };
 }
 
-export async function utaActiveOrders(get: (path: string, params: Params) => Promise<unknown>) {
-  const orders: Row[] = [];
-  const guard = createPageCursorGuard('Bitget 统一账户挂单分页重复');
+async function readUtaPages(
+  get: (path: string, params: Params) => Promise<unknown>,
+  path: string,
+  kind: 'orders' | 'plans',
+  label: string,
+): Promise<Row[]> {
+  const items: Row[] = [];
+  const guard = createPageCursorGuard(`Bitget 统一账户${label}分页重复`);
   let cursor: string | undefined;
   for (let page = 0; page < 20; page++) {
-    const { rows, next } = utaPage(await get(UTA.orders, utaPageParams(cursor)), 'orders');
-    orders.push(...rows);
-    if (!next) return { orders, plans: utaPlans(await get(UTA.plans, { category })) };
+    const { rows, next } = utaPage(await get(path, utaPageParams(cursor)), kind);
+    items.push(...rows);
+    if (!next) return items;
     guard(next, rows.length);
     cursor = next;
   }
-  throw new ShapeError('Bitget 统一账户挂单超过分页上限');
+  throw new ShapeError(`Bitget 统一账户${label}超过分页上限`);
+}
+
+export async function utaActiveOrders(get: (path: string, params: Params) => Promise<unknown>) {
+  const orders = await readUtaPages(get, UTA.orders, 'orders', '挂单');
+  const plans = await readUtaPages(get, UTA.plans, 'plans', '策略挂单');
+  return { orders, plans };
 }

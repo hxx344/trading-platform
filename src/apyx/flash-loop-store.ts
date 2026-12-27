@@ -6,7 +6,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { PageCursor } from '../contracts.ts';
 import { cmp, fromUnits, isZero, units, sub } from '../decimal.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
-import type { DailyRealizedRow } from './daily-realized.ts';
+import { dailyRealizedRow, type DailyRealizedRow } from './daily-realized.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_DB_FILE,
@@ -321,6 +321,7 @@ export class ApyxFlashLoopStore {
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 67108864;
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;
@@ -1011,12 +1012,12 @@ export class ApyxFlashLoopStore {
    * 未结清仓的 realized_pnl_usdc 只是卖出回款减还债的现金流，不含本金与对冲盈亏，只计仓位数。
    */
   liveRealizedBetween(from: number, until: number): DailyRealizedRow {
-    return this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usdc) AS unpriced,
+    return dailyRealizedRow(this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usdc) AS unpriced,
         COUNT(CASE WHEN COALESCE(first_closed_at, 0) < ? THEN 1 END) AS reclosed, COALESCE(SUM(realized_pnl_usdc), 0) AS net,
         (SELECT COUNT(*) FROM fl_positions WHERE mode = 'live' AND status <> 'closed' AND closed_at IS NULL
           AND (CAST(closed_collateral_apy_raw AS REAL) > 0 OR CAST(repaid_debt_usdc_raw AS REAL) > 0 OR CAST(unwound_hedge_qty AS REAL) > 0)) AS exiting
       FROM fl_positions WHERE mode = 'live' AND status IN ('closed', 'attention') AND closed_at >= ? AND closed_at < ?`)
-      .get(from, from, until) as unknown as DailyRealizedRow;
+      .get(from, from, until));
   }
 
   // ---- Onchain Txs (L095 / L212 / L213) ----

@@ -14,18 +14,18 @@ import {
   type SettingsDraft, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
   validateKoruRebalanceConfigDraft, validateSettingsDraft,
 } from './exdiv-arb-form.ts';
-import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { useLiveResource } from '../use-live-resource.ts';
 import {
   eventToDraft, type ExDivBanner, jobStatusLabel,
-  type LocalExDivPreview, type LocalRebalancePreview,
+  type LocalExDivPreview, type LocalRebalancePreview, useActiveCoarseNow,
 } from './shared.tsx';
 
 const REFRESH_MS = 2_000;
 
-export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
+export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !== 'bitget-koru') {
   const { confirm, isAlive } = useDialogGuard();
   const resource = useLiveResource<ExDivStateView>('/api/exdiv-arb/state', {
-    intervalMs: REFRESH_MS,
+    intervalMs: active ? REFRESH_MS : null,
     timeoutMs: 10_000,
     onExpired,
   });
@@ -41,7 +41,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void) {
     busyRef.current = next !== null;
     if (isAlive()) setBusyKey(next);
   }, [isAlive]);
-  const openDeadlineNow = useCoarseNow(5_000, resource.receivedAt);
+  const openDeadlineNow = useActiveCoarseNow(5_000, active, resource.receivedAt);
 
   // Tab 1: Opportunities & Calendar state
   const [pathFilter, setPathFilter] = useState<'ALL' | ExDivPath>('ALL');

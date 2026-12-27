@@ -286,8 +286,24 @@ function SwitchPanel({ stateView, view, liveReady, onChanged }: { stateView?: St
     <div className="vl-actions vl-pause">
       {saved.on ? view.halt ? <Badge tone="bad">已停止</Badge> : <Badge tone="ok">实盘运行中</Badge> : <Badge tone="warn">实盘关闭</Badge>}
       {saved.on
-        ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => send({ on: false }, '实盘已关闭：不再开新仓，已有实盘持仓仍按策略平仓')}>关闭实盘</button>
-        : <button type="button" className="button primary" disabled={write.busy !== null || !liveReady || !parsed.ok || !parsedExec.ok || !active.length} onClick={() => void turnOn()}><Play size={14} aria-hidden="true" />打开实盘</button>}
+        ? <button type="button" className="button secondary" disabled={write.busy !== null} title={write.busy !== null ? '实盘请求提交中，请稍候' : undefined} onClick={() => send({ on: false }, '实盘已关闭：不再开新仓，已有实盘持仓仍按策略平仓')}>关闭实盘</button>
+        : <button
+            type="button"
+            className="button primary"
+            disabled={write.busy !== null || !liveReady || !parsed.ok || !parsedExec.ok || !active.length}
+            title={write.busy !== null
+              ? '实盘请求提交中，请稍候'
+              : !liveReady
+                ? '实盘状态未就绪，请等待刷新成功后再打开'
+                : !parsed.ok
+                  ? parsed.error
+                  : !parsedExec.ok
+                    ? parsedExec.error
+                    : !active.length
+                      ? '请先在「总览」启用至少一个双行情流配对'
+                      : undefined}
+            onClick={() => void turnOn()}
+          ><Play size={14} aria-hidden="true" />打开实盘</button>}
       <span className="muted">{saved.on ? '关闭只停开新仓，已有实盘持仓照常按策略平仓' : !liveReady ? '实盘状态未就绪，请等待刷新成功后再打开' : active.length ? '打开前先确认两边账户有足够保证金' : '先在「总览」启用至少一个双行情流配对'}</span>
     </div>
     <section className="vl-metrics" aria-label="实盘汇总">
@@ -366,7 +382,23 @@ function SwitchPanel({ stateView, view, liveReady, onChanged }: { stateView?: St
     </details>
     <div className="vl-actions">
       {diverged && dirty ? <Callout tone="warning" role="status" action={{ label: '放弃修改，载入服务器设置', onClick: loadServer }}>服务器上的实盘设置已更新，这里的修改还没保存；保存会以这里为准。</Callout> : null}
-      <button type="button" className="button primary" disabled={!liveReady || !parsed.ok || !parsedExec.ok || !dirty || write.busy !== null} onClick={() => save('实盘限额与执行参数已保存')}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
+      <button
+        type="button"
+        className="button primary"
+        disabled={!liveReady || !parsed.ok || !parsedExec.ok || !dirty || write.busy !== null}
+        title={write.busy !== null
+          ? '实盘请求提交中，请稍候'
+          : !liveReady
+            ? '实盘状态未就绪，请等待刷新成功后再保存'
+            : !parsed.ok
+              ? parsed.error
+              : !parsedExec.ok
+                ? parsedExec.error
+                : !dirty
+                  ? '限额与执行参数尚无未保存的修改'
+                  : undefined}
+        onClick={() => save('实盘限额与执行参数已保存')}
+      >{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : !parsedExec.ok ? <Callout tone="warning" role="status">{parsedExec.error}</Callout> : null}
     </div>
     <p className="vl-note">实盘只用专门的账户：这些账户上不要手动开仓，也不要让别的程序交易，否则持仓对不上会自动停止。第二腿在等待时限内重试后仍没补齐时，第一腿多出的部分会反向平掉（记一次单腿）；同一配对连续两次单腿会暂停该配对。</p>
@@ -376,12 +408,19 @@ function SwitchPanel({ stateView, view, liveReady, onChanged }: { stateView?: St
 }
 /** 各场所的下单凭据：只写不读，提交后清空输入框。 */
 function KeysPanel({ view, onChanged }: { view: LiveView; onChanged: () => Promise<void> }) {
+  const coreVenues: readonly KeyVenue[] = ['lighter', 'rh', 'entropy'];
+  const optionalVenues = (['xyz', 'hl', 'entropy_scalp'] as const).filter(venue => venue !== 'entropy_scalp' || view.keys[venue]);
+  const optionalConfiguredCount = optionalVenues.filter(venue => Boolean(view.keys[venue])).length;
   return <section className="panel" aria-label="下单凭据">
     <div className="panel-heading"><h2>下单凭据</h2><span className="muted">保存在服务器上只有 DEX 价差服务能读的文件里；页面与接口都不回显</span></div>
     <div className="vl-actions vl-pause"><Callout tone="warning">只填交易所的 API 密钥私钥或 API 钱包私钥（只能交易、不能提币）。不要填主钱包私钥或助记词。请通过 HTTPS 或可信网络打开本页再录入。</Callout>
       {view.keysProblem ? <Callout tone="error">{view.keysProblem}</Callout> : null}
       {view.signerProblem ? <Callout tone="warning">Lighter 签名器不可用：{view.signerProblem}。两条 Lighter 链暂时下不了单，Entropy / XYZ 不受影响。</Callout> : null}</div>
-    <div className="vl-live-keys">{KEY_VENUES.filter(venue => venue !== 'entropy_scalp' || view.keys[venue]).map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
+    <div className="vl-live-keys">{coreVenues.map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
+    {optionalVenues.length ? <details className="vl-help" open={optionalConfiguredCount > 0 || undefined}>
+      <summary>可选独立子账户凭据（XYZ / HL 主盘，已单独配置 {optionalConfiguredCount} / {optionalVenues.length} 个；默认留空自动复用主 Entropy）</summary>
+      <div className="vl-live-keys">{optionalVenues.map(venue => <KeyForm key={venue} venue={venue} configured={Boolean(view.keys[venue])} onChanged={onChanged} />)}</div>
+    </details> : null}
   </section>;
 }
 function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured: boolean; onChanged: () => Promise<void> }) {
@@ -391,7 +430,8 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
   const empty = Object.fromEntries(spec.fields.map(field => [field.key, ''])) as Record<string, string>;
   const [form, setForm] = useState(empty);
   const write = useGuardedWrite();
-  const filled = spec.fields.every(field => field.optional || form[field.key]!.trim());
+  const missingFields = spec.fields.filter(field => !field.optional && !form[field.key]!.trim()).map(field => field.label);
+  const filled = missingFields.length === 0;
   const submit = () => {
     const body = { venue, ...Object.fromEntries(spec.fields.map(field => [field.key, form[field.key]!.trim()])) };
     // 无论成败都清掉私钥输入框。
@@ -413,8 +453,13 @@ function KeyForm({ venue, configured, onChanged }: { venue: KeyVenue; configured
       <input type={field.secret ? 'password' : 'text'} autoComplete={field.secret ? 'new-password' : 'off'} spellCheck={false} value={form[field.key]} placeholder={field.optional ? '不用子账户时留空' : configured ? '已录入，重新填写即替换' : ''}
         onChange={event => setForm(value => ({ ...value, [field.key]: event.target.value }))} />{field.hint ? <small>{field.hint}</small> : null}</label>)}
     <div className="vl-live-inline">
-      <button type="submit" className="button primary" disabled={!filled || write.busy !== null}>{write.busy === 'set' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <KeyRound size={14} aria-hidden="true" />}{configured ? '替换' : '保存'}</button>
-      {configured ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void remove()}><Trash2 size={14} aria-hidden="true" />移除</button> : null}
+      <button
+        type="submit"
+        className="button primary"
+        disabled={!filled || write.busy !== null}
+        title={write.busy !== null ? '凭据提交中，请稍候' : !filled ? `请先填写必填项：${missingFields.join('、')}` : undefined}
+      >{write.busy === 'set' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <KeyRound size={14} aria-hidden="true" />}{configured ? '替换' : '保存'}</button>
+      {configured ? <button type="button" className="button secondary" disabled={write.busy !== null} title={write.busy !== null ? '凭据提交中，请稍候' : undefined} onClick={() => void remove()}><Trash2 size={14} aria-hidden="true" />移除</button> : null}
     </div>
     {write.message ? <Callout tone={write.message.tone}>{write.message.text}</Callout> : null}
   </form>;
@@ -818,23 +863,26 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
           </div>
           {data.snapshot ? <p className="vl-note">最近账户费率快照（{stampText(data.snapshot.at)}）：Hyperliquid Taker {data.snapshot.userCrossRate === null ? '—' : `${plain(data.snapshot.userCrossRate * 10_000, 2)} bps`} · Maker {data.snapshot.userAddRate === null ? '—' : `${plain(data.snapshot.userAddRate * 10_000, 2)} bps`} · HL 推荐折扣 {data.snapshot.referralDiscount === null ? '—' : percent(data.snapshot.referralDiscount, 1)} · HYPE 质押折扣 {data.snapshot.stakingDiscount === null ? '—' : percent(data.snapshot.stakingDiscount, 1)}</p> : null}
           {byAccountTable}
-          {data.fills.length ? <div className="vl-table"><table>
-            <thead><tr><th>成交时刻</th><th>合约</th><th>方向 · 角色</th><th className="num">成交额</th><th className="num">实扣手续费</th><th className="num">前端费</th><th className="num">当时假设 / 目录</th><th className="num">当时 HYPE</th><th>来源 / 账户</th></tr></thead>
-            <tbody>{data.fills.map(fill => {
-              const feeBps = fill.notionalUsd > 0 && fill.feeToken === 'USDC' ? (fill.feeUsd / fill.notionalUsd) * 10_000 : null;
-              return <tr key={`${fill.account ?? 'entropy'}:${fill.tid}`}>
-                <td>{stampText(fill.time)}</td>
-                <td>{fill.coin}<small>{fill.growthMode === 'enabled' ? 'Growth' : fill.growthMode === 'disabled' ? '标准' : '未知'}{fill.deployerFeeScale !== null ? ` ×${fill.deployerFeeScale}` : ''}</small></td>
-                <td>{fill.dir ?? (fill.side === 'B' ? '买' : '卖')}<small>{fill.crossed ? '吃单 Taker' : '挂单 Maker'}</small></td>
-                <td className="num">{usd(fill.notionalUsd, 2)}<small>{price(fill.sz)} @ {price(fill.px)}</small></td>
-                <td className="num">{fill.feeToken === 'USDC' ? usd(fill.feeUsd, 5) : `${fill.feeUsd} ${fill.feeToken}`}<small>{feeBps === null ? '非 USDC' : `${plain(feeBps, 3)} bps`}</small></td>
-                <td className="num">{usd(fill.builderFeeUsd, 5)}</td>
-                <td className="num">{fill.assumedFeeBps === null ? '—' : `${plain(fill.assumedFeeBps, 2)}`} / {fill.catalogFeeBps === null ? '—' : plain(fill.catalogFeeBps, 2)} bps</td>
-                <td className="num">{fill.hypePriceUsd === null ? '—' : usd(fill.hypePriceUsd, 2)}</td>
-                <td>{fill.livePositionId ? <><Badge tone="info">本平台实盘</Badge><small>{PURPOSE_TEXT[fill.livePurpose ?? ''] ?? fill.livePurpose}</small></> : <span className="vl-dim">外部下单</span>}{fill.account ? <small>{fill.account === 'entropy_scalp' ? '剥头皮账户' : '主账户'}</small> : null}</td>
-              </tr>;
-            })}</tbody>
-          </table></div> : <TableEmpty>这个时间窗里还没有 io 市场的成交记录</TableEmpty>}
+          {data.fills.length ? <details className="vl-help">
+            <summary>区间 io 成交明细（{data.fills.length} 笔）</summary>
+            <div className="vl-table"><table>
+              <thead><tr><th>成交时刻</th><th>合约</th><th>方向 · 角色</th><th className="num">成交额</th><th className="num">实扣手续费</th><th className="num">前端费</th><th className="num">当时假设 / 目录</th><th className="num">当时 HYPE</th><th>来源 / 账户</th></tr></thead>
+              <tbody>{data.fills.map(fill => {
+                const feeBps = fill.notionalUsd > 0 && fill.feeToken === 'USDC' ? (fill.feeUsd / fill.notionalUsd) * 10_000 : null;
+                return <tr key={`${fill.account ?? 'entropy'}:${fill.tid}`}>
+                  <td>{stampText(fill.time)}</td>
+                  <td>{fill.coin}<small>{fill.growthMode === 'enabled' ? 'Growth' : fill.growthMode === 'disabled' ? '标准' : '未知'}{fill.deployerFeeScale !== null ? ` ×${fill.deployerFeeScale}` : ''}</small></td>
+                  <td>{fill.dir ?? (fill.side === 'B' ? '买' : '卖')}<small>{fill.crossed ? '吃单 Taker' : '挂单 Maker'}</small></td>
+                  <td className="num">{usd(fill.notionalUsd, 2)}<small>{price(fill.sz)} @ {price(fill.px)}</small></td>
+                  <td className="num">{fill.feeToken === 'USDC' ? usd(fill.feeUsd, 5) : `${fill.feeUsd} ${fill.feeToken}`}<small>{feeBps === null ? '非 USDC' : `${plain(feeBps, 3)} bps`}</small></td>
+                  <td className="num">{usd(fill.builderFeeUsd, 5)}</td>
+                  <td className="num">{fill.assumedFeeBps === null ? '—' : `${plain(fill.assumedFeeBps, 2)}`} / {fill.catalogFeeBps === null ? '—' : plain(fill.catalogFeeBps, 2)} bps</td>
+                  <td className="num">{fill.hypePriceUsd === null ? '—' : usd(fill.hypePriceUsd, 2)}</td>
+                  <td>{fill.livePositionId ? <><Badge tone="info">本平台实盘</Badge><small>{PURPOSE_TEXT[fill.livePurpose ?? ''] ?? fill.livePurpose}</small></> : <span className="vl-dim">外部下单</span>}{fill.account ? <small>{fill.account === 'entropy_scalp' ? '剥头皮账户' : '主账户'}</small> : null}</td>
+                </tr>;
+              })}</tbody>
+            </table></div>
+          </details> : <TableEmpty>这个时间窗里还没有 io 市场的成交记录</TableEmpty>}
         </>}
   </section>;
 }

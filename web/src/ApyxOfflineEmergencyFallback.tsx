@@ -4,9 +4,12 @@
 import { Copy, Download, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
-import { buildSafeTxBuilderJson, shortHex } from './apyx-exec-form.ts';
-import type { FlashLoopVaultBinding } from './apyx-flash-loop-binding.ts';
-import type { VaultBinding } from './apyx-vault-binding.ts';
+import { buildVaultSafeTxBuilderJson } from './apyx-form-shared.ts';
+import {
+  shortHex,
+  type FlashLoopVaultBinding,
+  type VaultBinding,
+} from './apyx-flash-loop-storage.ts';
 import { Callout } from './StateViews.tsx';
 
 // keccak256("pause()").slice(0, 10)
@@ -37,15 +40,14 @@ export function ApyxOfflineEmergencyFallback(props: FallbackProps) {
   };
 
   const exportPauseSafeJson = () => {
-    const built = buildSafeTxBuilderJson({
+    const built = buildVaultSafeTxBuilderJson({
       action: 'pause',
       to: binding.vaultAddress,
       value: '0',
       data: PAUSE_CALLDATA,
       method: 'pause()',
       description: kind === 'cow' ? '离线应急暂停 CoW 代理金库全部签单' : '离线应急暂停循环贷金库 Operator 开平仓',
-      warnings: ['由浏览器本地固定身份生成的离线应急暂停交易，请核对目标金库地址后由 Owner 冷钱包签名执行'],
-    });
+    }, { missingToError: 'Safe Transaction Builder 不支持直接导入 to = null 的合约部署交易' });
     if (!built.ok) {
       setDlError(built.error);
       return;

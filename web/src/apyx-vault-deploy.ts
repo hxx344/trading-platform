@@ -14,12 +14,33 @@ import type { SerializedVaultGuardConfig } from '../../src/apyx/wallet.ts';
 import type { SerializedFlashLoopGuardConfig } from '../../src/apyx/flash-loop-wallet.ts';
 import { normalizedApyxAddress } from './apyx-address.ts';
 import { generateRandomEthPrivateKey, isValidVaultDomainNameInput, isValidVaultDomainVersionInput } from './apyx-exec-form.ts';
-
-export type VaultDeployKind = 'cow' | 'loop';
-
-export const VAULT_DEPLOY_CONTRACT_NAME: Readonly<Record<VaultDeployKind, 'CowSignerVault' | 'MorphoLoopVault'>> = {
-  cow: 'CowSignerVault',
-  loop: 'MorphoLoopVault',
+import {
+  EMPTY_DEPLOY_SESSION,
+  localDeployStore as localStore,
+  pendingDeployKey,
+  VAULT_DEPLOY_CONTRACT_NAME,
+  type AutoBindViewState,
+  type CowDeployPlan,
+  type DeployedProfileFile,
+  type DeployedVaultResult,
+  type DeploySessionMemory,
+  type LoopDeployPlan,
+  type PendingVaultDeploy,
+  type VaultDeployKind,
+  type VaultDeployPlan,
+} from './apyx-deploy-types.ts';
+export {
+  EMPTY_DEPLOY_SESSION,
+  VAULT_DEPLOY_CONTRACT_NAME,
+  type AutoBindViewState,
+  type CowDeployPlan,
+  type DeployedProfileFile,
+  type DeployedVaultResult,
+  type DeploySessionMemory,
+  type LoopDeployPlan,
+  type PendingVaultDeploy,
+  type VaultDeployKind,
+  type VaultDeployPlan,
 };
 
 /** 平台核验所要求的构造函数参数类型（含内层元组）；产物不符即拒绝，防选错文件或旧版本。 */
@@ -130,18 +151,6 @@ export interface CowDeployInput {
   guard: SerializedVaultGuardConfig;
 }
 
-export interface CowDeployPlan {
-  kind: 'cow';
-  data: string;
-  owner: string;
-  operator: string;
-  domainName: string;
-  domainVersion: string;
-  secondaryBaseToken: string | null;
-  limitOrderProtocol: string | null;
-  protocolFeeRecipient: string | null;
-}
-
 /** 校验并编码 CowSignerVault v3 构造参数（协议与币对地址取平台常量，规则对齐私有仓 deploy-tool.ts）。 */
 export function buildCowDeployPlan(artifact: VaultArtifact, input: CowDeployInput): Checked<CowDeployPlan> {
   if (artifact.kind !== 'cow') return { ok: false, error: '编译产物与金库类型不符' };
@@ -234,16 +243,6 @@ export interface LoopDeployInput {
   market: FlashLoopMarketKey;
   routers: readonly LoopDeployRouterId[];
   guard: SerializedFlashLoopGuardConfig;
-}
-
-export interface LoopDeployPlan {
-  kind: 'loop';
-  data: string;
-  owner: string;
-  operator: string;
-  morpho: string;
-  marketId: string;
-  marketParams: { loanToken: string; collateralToken: string; oracle: string; irm: string; lltv: string };
 }
 
 /** 校验并编码 MorphoLoopVault 构造参数（市场与路由取平台白名单，规则对齐私有仓 deploy-tool.ts）。 */
@@ -341,8 +340,6 @@ export function buildLoopDeployPlan(artifact: VaultArtifact, input: LoopDeployIn
   };
 }
 
-export type VaultDeployPlan = CowDeployPlan | LoopDeployPlan;
-
 /** 与私有仓 buildCowProfile / buildMorphoProfile 同构的 profile（零私钥），可被页面导入解析。 */
 export function buildDeployedProfile(plan: VaultDeployPlan | PendingVaultDeploy['plan'], vaultAddress: string, expectedCodeHash: string): Record<string, unknown> {
   const vault = normalizedApyxAddress(vaultAddress) ?? vaultAddress.toLowerCase();
@@ -382,51 +379,6 @@ export function buildDeployedProfile(plan: VaultDeployPlan | PendingVaultDeploy[
 export function predictDeployAddress(from: string, nonce: number): string {
   return getCreateAddress({ from, nonce }).toLowerCase();
 }
-
-export interface DeployedProfileFile {
-  kind: VaultDeployKind;
-  vaultAddress: string;
-  filename: string;
-  content: string;
-  profile: Record<string, unknown>;
-}
-
-export interface DeployedVaultResult {
-  kind: VaultDeployKind;
-  vaultAddress: string;
-  expectedCodeHash: string;
-  owner: string;
-  operator: string;
-  domainName?: string;
-  domainVersion?: string;
-  marketId?: string;
-}
-
-export interface AutoBindViewState {
-  status: 'idle' | 'binding' | 'failed' | 'missing-key';
-  message: string | null;
-  canRetry?: boolean;
-  profileFile?: DeployedProfileFile | null;
-}
-
-/** 仅存在当前标签页内存（提升至 ApyxPage 持有）的部署临时态；不含任何服务端数据、绝不写浏览器存储。 */
-export interface DeploySessionMemory {
-  operatorPrivateKey: string;
-  customKeyMode: boolean;
-  rpcUrl: string;
-  wsRpcUrl: string;
-  lastDeployed: { result: DeployedVaultResult; profileFile: DeployedProfileFile } | null;
-  autoBind: AutoBindViewState;
-}
-
-export const EMPTY_DEPLOY_SESSION: DeploySessionMemory = {
-  operatorPrivateKey: '',
-  customKeyMode: false,
-  rpcUrl: '',
-  wsRpcUrl: '',
-  lastDeployed: null,
-  autoBind: { status: 'idle', message: null },
-};
 
 /** 生成可下载的 profile.json 文件名与文本内容（零私钥）。 */
 export function formatDeployedProfileFile(
@@ -547,28 +499,6 @@ export function checkDeployedCode(code: string, expectedCodeHash: string): 'matc
 }
 
 // ---- 在途部署记录（localStorage，零私钥；只由用户手动清除，不按时间静默删除） ----
-
-export interface PendingVaultDeploy {
-  kind: VaultDeployKind;
-  /** null 表示已落意图记录、钱包尚未返回哈希（结果未知，不得重发）。 */
-  txHash: string | null;
-  from: string;
-  nonce: number;
-  predictedAddress: string;
-  expectedCodeHash: string;
-  startedAt: number;
-  plan: Omit<CowDeployPlan, 'data'> | Omit<LoopDeployPlan, 'data'>;
-}
-
-const pendingDeployKey = (kind: VaultDeployKind) => `tp:apyx:vault-deploy:v1:${kind}`;
-
-interface StorageLike { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void }
-function localStore(): StorageLike | null {
-  try {
-    const s = (globalThis as unknown as { localStorage?: StorageLike }).localStorage;
-    return s && typeof s.getItem === 'function' ? s : null;
-  } catch { return null; }
-}
 
 export function stripPlanData(plan: VaultDeployPlan): PendingVaultDeploy['plan'] {
   const { data: _data, ...rest } = plan;

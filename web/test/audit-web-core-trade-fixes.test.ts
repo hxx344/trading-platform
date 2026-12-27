@@ -536,8 +536,9 @@ test('#10 CrossEx displayBook rejects malformed/zero REST fallback levels & useC
 
   const booksSrc = readFileSync(join(SRC_DIR, 'crossex/use-crossex-books.ts'), 'utf8');
   assert.match(booksSrc, /if \(!source\) connect\(true\);/);
-  assert.match(booksSrc, /function connect\(resume = false\) \{\s*close\(\);\s*if \(!resume\) setReceived\(null\);/);
-  assert.match(booksSrc, /if \(!enabled \|\| !navigator\.onLine\) setReceived\(null\);/);
+  assert.match(booksSrc, /function clearFrame\(\) \{\s*receivedRef\.current = null;\s*setReceived\(null\);\s*\}/);
+  assert.match(booksSrc, /function connect\(resume = false\) \{\s*close\(\);\s*if \(!resume\) clearFrame\(\);/);
+  assert.match(booksSrc, /if \(!enabled \|\| !navigator\.onLine\) clearFrame\(\);/);
   const spreadSrc = readFileSync(join(SRC_DIR, 'crossex/spread-series.ts'), 'utf8');
   assert.match(spreadSrc, /if \(!s\.isFinite\(\) \|\| !b\.isFinite\(\) \|\| b\.lte\(0\) \|\| s\.lte\(0\)\) return undefined;/);
   for (const bad of ['0', '-1', 'Infinity', 'NaN', 'bad']) {

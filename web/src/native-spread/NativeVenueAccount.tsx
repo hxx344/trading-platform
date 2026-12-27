@@ -2,11 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ApiError, api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { utc } from '../monitor/MonitorFundingHistory.tsx';
-import { VENUE_ACCOUNT_SPECS, VENUE_ACCOUNT_STATUS_LABELS, classifyNativeAccountWriteFailure, parseVenueAccountView, type NativeAccountVenue, type VenueAccountView } from './native-venue-account.ts';
+import {
+  VENUE_ACCOUNT_SPECS, VENUE_ACCOUNT_STATUS_LABELS, classifyNativeAccountWriteFailure,
+  nativeAccountReloadDisabledReason, nativeAccountRemoveDisabledReason, nativeAccountSaveDisabledReason,
+  parseVenueAccountView, type NativeAccountBusy, type NativeAccountVenue, type VenueAccountView,
+} from './native-venue-account.ts';
 
 // 原生跨所账户配置卡片（Aster / Bitget 与 Hyperliquid 共用）：输入值只留在 DOM 输入框里，不进 React 状态、浏览器存储或网址，
 // 保存、移除、收起和离开页面时清空。
-type Busy = 'loading' | 'saving' | 'removing' | null;
+type Busy = NativeAccountBusy;
 
 export interface NativeAccountField {
   key: string;
@@ -47,7 +51,12 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
 }: NativeAccountCardProps<V>) {
   const [view, setView] = useState<V | null>(null);
   const [busy, setBusy] = useState<Busy>('loading');
-  const [filled, setFilled] = useState(false);
+  const initialMissing = useMemo(
+    () => fields.filter(field => field.required !== false && !field.options?.length).map(field => field.label),
+    [fields],
+  );
+  const [missingLabels, setMissingLabels] = useState<readonly string[]>(initialMissing);
+  const filled = missingLabels.length === 0;
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [needsReload, setNeedsReload] = useState(false);
@@ -81,7 +90,7 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
       if (field.options?.length) node.value = resolveSelectDefault(field, data);
       else node.value = '';
     }
-    setFilled(false);
+    setMissingLabels(latest.current.fields.filter(field => field.required !== false && !field.options?.length).map(field => field.label));
   }, [resolveSelectDefault]);
 
   const run = useCallback(async (kind: Exclude<Busy, null>, body?: unknown) => {
@@ -154,9 +163,12 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
   const disabled = busy !== null || !view?.available || managed;
   const changed = () => {
     const current = values();
-    setFilled(fields.every(field => field.required === false || Boolean(current[field.key]!.trim())));
+    setMissingLabels(fields.filter(field => field.required !== false && !Boolean(current[field.key]!.trim())).map(field => field.label));
     setSuccess('');
   };
+  const saveTitle = nativeAccountSaveDisabledReason({ busy, view, managed, needsReload, filled, missingLabels });
+  const reloadTitle = nativeAccountReloadDisabledReason(busy);
+  const removeTitle = nativeAccountRemoveDisabledReason({ busy, needsReload });
   return <section id={id} className="variational-session" aria-labelledby={`${id}-heading`}>
     <div className="variational-session-heading">
       <div>
@@ -169,7 +181,7 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
       {view ? renderStatus(view) : <p>{busy === 'loading' ? '正在读取账户状态…' : '尚未读取账户状态'}</p>}
     </div>
     {managed ? <div className="variational-session-actions">
-      <button type="button" className="variational-session-reload" disabled={busy !== null} onClick={reload}>{busy === 'loading' ? '读取中…' : '刷新状态'}</button>
+      <button type="button" className="variational-session-reload" disabled={busy !== null} title={reloadTitle} onClick={reload}>{busy === 'loading' ? '读取中…' : '刷新状态'}</button>
       <a className="button secondary" href="#/settings">前往设置查看导入与模块开关</a>
     </div> : <form className="variational-session-form variational-session-stack" onSubmit={event => { event.preventDefault(); save(); }}>
       {fields.map(field => <div className="variational-session-field" key={field.key}>
@@ -190,9 +202,9 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
         />}
       </div>)}
       <div className="variational-session-actions">
-        <button type="submit" disabled={disabled || !filled || needsReload}>{busy === 'saving' ? '核实并保存中…' : '核实并保存'}</button>
-        <button type="button" className="variational-session-reload" disabled={busy !== null} onClick={reload}>{busy === 'loading' ? '读取中…' : '刷新状态'}</button>
-        {view?.configured ? <button type="button" className="button danger variational-session-remove" disabled={busy !== null || needsReload} onClick={() => void remove()}>{busy === 'removing' ? '移除中…' : '移除账户'}</button> : null}
+        <button type="submit" disabled={disabled || !filled || needsReload} title={saveTitle}>{busy === 'saving' ? '核实并保存中…' : '核实并保存'}</button>
+        <button type="button" className="variational-session-reload" disabled={busy !== null} title={reloadTitle} onClick={reload}>{busy === 'loading' ? '读取中…' : '刷新状态'}</button>
+        {view?.configured ? <button type="button" className="button danger variational-session-remove" disabled={busy !== null || needsReload} title={removeTitle} onClick={() => void remove()}>{busy === 'removing' ? '移除中…' : '移除账户'}</button> : null}
       </div>
     </form>}
     {error ? <p className="variational-session-warning" role="alert">{error}</p> : null}

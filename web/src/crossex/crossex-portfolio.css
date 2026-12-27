@@ -14,7 +14,7 @@
   border-bottom:1px solid var(--border);margin:0
 }
 .cx-portfolio-totals{grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,1.4fr) minmax(0,1fr) auto}
-.cx-portfolio-totals dd{font-weight:600;font-size:1rem;margin:var(--space-xs) 0 0}
+.cx-portfolio-totals dd{font-weight:600;font-size:1rem;margin:var(--space-xs) 0 0;font-family:var(--font-number);font-variant-numeric:tabular-nums}
 .cx-portfolio-limits{grid-template-columns:repeat(3,minmax(0,1fr)) auto;align-items:end;background:var(--surface-2)}
 .cx-portfolio-limits>small{grid-column:1/-1}
 .cx-portfolio-limits .button{min-height:var(--control-height-lg)}
@@ -22,7 +22,9 @@
 .cx-portfolio-scroll{max-height:clamp(14rem,37vh,26rem);overflow:auto;scroll-padding-top:2.25rem}
 .cx-portfolio-table{border-spacing:0;table-layout:fixed;width:100%;text-align:left;font-size:.8125rem}
 .cx-portfolio-table :is(td,th){padding:var(--space-sm);text-align:left;border-top:1px solid var(--border);font-weight:400}
+.cx-portfolio-table td.num{font-family:var(--font-number);font-variant-numeric:tabular-nums}
 @container cx-portfolio (width > 960px){
+  .cx-portfolio-table :is(th,td).num{text-align:right}
   .cx-portfolio-table tr>:first-child{padding-left:var(--space-lg);width:20%}
   .cx-portfolio-table tr>:nth-child(3){width:10%}
   .cx-portfolio-table tr>:nth-child(6){width:19%}

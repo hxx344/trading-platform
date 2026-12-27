@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createPerpetualMonitor, type PerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { createPerpetualPersistence } from '../src/monitor/perpetual-persistence.ts';
 import { PERPETUAL_CACHE_FILE, openPerpetualCache } from '../src/monitor/perpetual-cache.ts';
 import type { FundamentalsClient } from '../src/vendor/perpetual-fundamentals.mjs';
 import type { PositioningFetch } from '../src/vendor/perpetual-positioning.mjs';
@@ -218,3 +219,67 @@ test('采集器：同一实例关闭后不再写样本、重开后沿用原样�
     real.close();
   }
 }));
+
+test('秒级持续性：USD1/USDT 与 USDG/USDT 跨稳定币报价经 observe() 正常累计连续正费差与正价差秒数', () => {
+  const baseTime = 1_790_000_100_000;
+  const persistence = createPerpetualPersistence({ clock: () => baseTime });
+  const usd1Key = JSON.stringify(['BTC', 'aster:BTCUSD1', 'binance:BTCUSDT']);
+  const usdgKey = JSON.stringify(['ETH', 'rh-lighter:ETH', 'binance:ETHUSDT']);
+
+  for (let sec = 0; sec < 5; sec++) {
+    const now = baseTime + sec * 1_000;
+    const fx = {
+      baseCurrency: 'USDT' as const,
+      generatedAt: now,
+      staleAfterMs: 180_000,
+      rates: {
+        USDT: { bid: 1, ask: 1, at: now, source: 'test' },
+        USD1: { bid: 0.9999, ask: 1.0001, at: now, source: 'test' },
+        USDG: { bid: 0.9999, ask: 1.0001, at: now, source: 'test' },
+      },
+    };
+    persistence.observe([
+      {
+        exchange: 'aster', symbol: 'BTCUSD1', base: 'BTC', quoteCurrency: 'USD1',
+        bid: 99.9, ask: 100, mark: 99.95, receivedAt: now, bidAskAt: now, markAt: now,
+        fundingAt: now, fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: null,
+        sourceTime: now, transport: 'ws', comparable: true,
+        historyIdentity: 'aster:BTCUSD1:v1', last: null,
+      },
+      {
+        exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT',
+        bid: 100.5, ask: 100.6, mark: 100.55, receivedAt: now, bidAskAt: now, markAt: now,
+        fundingAt: now, fundingRate: 0.0006, fundingIntervalHours: 8, nextFundingAt: null,
+        sourceTime: now, transport: 'ws', comparable: true,
+        historyIdentity: 'binance:BTCUSDT:v1', last: null,
+      },
+      {
+        exchange: 'rh-lighter', symbol: 'ETH', base: 'ETH', quoteCurrency: 'USDG',
+        bid: 2998, ask: 3000, mark: 2999, receivedAt: now, bidAskAt: now, markAt: now,
+        fundingAt: now, fundingRate: 0.00001, fundingIntervalHours: 1, nextFundingAt: null,
+        sourceTime: now, transport: 'ws', comparable: true,
+        historyIdentity: 'rh-lighter:ETH:v1', last: null,
+      },
+      {
+        exchange: 'binance', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT',
+        bid: 3015, ask: 3016, mark: 3015.5, receivedAt: now, bidAskAt: now, markAt: now,
+        fundingAt: now, fundingRate: 0.0005, fundingIntervalHours: 8, nextFundingAt: null,
+        sourceTime: now, transport: 'ws', comparable: true,
+        historyIdentity: 'binance:ETHUSDT:v1', last: null,
+      },
+    ], now, fx);
+  }
+
+  const atEnd = baseTime + 4_000;
+  const usd1Stats = persistence.get(usd1Key, atEnd);
+  assert.ok(usd1Stats, 'USD1/USDT 跨稳定币对产出 shortTerm 统计');
+  assert.equal(usd1Stats.samples, 5);
+  assert.equal(usd1Stats.continuousPositiveSpreadSec, 5);
+  assert.equal(usd1Stats.continuousPositiveFundingSec, 5);
+
+  const usdgStats = persistence.get(usdgKey, atEnd);
+  assert.ok(usdgStats, 'USDG/USDT 跨稳定币对产出 shortTerm 统计');
+  assert.equal(usdgStats.samples, 5);
+  assert.equal(usdgStats.continuousPositiveSpreadSec, 5);
+  assert.equal(usdgStats.continuousPositiveFundingSec, 5);
+});

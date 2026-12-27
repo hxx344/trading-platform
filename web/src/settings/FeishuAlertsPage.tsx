@@ -47,6 +47,9 @@ import {
 
 type Flash = { tone: 'ok' | 'err'; text: string } | null;
 const errText = (failure: unknown): string => failure instanceof Error ? failure.message : String(failure);
+const jumpToSection = (id: string) => {
+  document.getElementById(id)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+};
 
 export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
   const dialog = useDialogGuard();
@@ -350,6 +353,23 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
       <p>统一管理各模块飞书告警开关、维护静默窗、风暴折叠与重启合并、P0/P1 告警确认（Ack）闭环以及备用告警通道。</p>
     </div></header>
 
+    <nav className="tp-jump-bar" aria-label="告警分区快速跳转" data-feishu-jump>
+      <span className="tp-jump-label">快速跳转</span>
+      {!consoleMissing && consoleData ? <>
+        <button type="button" className="tp-jump-chip" onClick={() => jumpToSection('feishu-unacked')}>
+          待确认告警
+          {consoleData.unackedCounts.total > 0 ? <span className="tp-jump-badge">{consoleData.unackedCounts.total}</span> : null}
+        </button>
+        {policy ? <button type="button" className="tp-jump-chip" onClick={() => jumpToSection('feishu-policy')}>静默与折叠策略</button> : null}
+        {fallback ? <button type="button" className="tp-jump-chip" onClick={() => jumpToSection('feishu-fallback')}>备用通道</button> : null}
+      </> : null}
+      {data.groups.map(group => (
+        <button key={group.id} type="button" className="tp-jump-chip" onClick={() => jumpToSection(`feishu-group-${group.id}`)}>
+          {group.name}
+        </button>
+      ))}
+    </nav>
+
     {!data.robot ? <Callout tone="warning">未配置飞书主机器人（密钥文件没有 feishu），主通道告警只写入日志；如已启用备用通道，P0 或故障告警仍可经备用通道兜底送达。</Callout> : null}
     {!data.available ? <Callout tone="error" role="alert">{data.error ?? '飞书告警设置不可用'}</Callout> : null}
     {stale ? <Callout tone="warning">刷新失败：{error?.message ?? '网络离线'}（显示的是上次结果，写操作暂不可用）</Callout> : null}
@@ -376,7 +396,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
 
     {!consoleMissing && consoleData ? <>
       {/* 1. 待确认告警与 Ack 闭环 */}
-      <section className="panel" aria-label="待确认告警" data-feishu-unacked>
+      <section className="panel" id="feishu-unacked" aria-label="待确认告警" data-feishu-unacked>
         <div className="section-head">
           <h2>待确认告警（Ack）</h2>
           <span className="small-note">
@@ -405,6 +425,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
               className="button secondary"
               data-feishu-ack-all
               disabled={writeBlocked || consoleData.unackedCounts.total === 0}
+              title={consoleData.unackedCounts.total === 0 ? '当前没有待确认告警' : undefined}
               onClick={() => void handleAck('all')}
             >
               全部确认
@@ -418,7 +439,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                 <thead>
                   <tr>
                     <th>级别</th>
-                    <th className="alert-stamp">时间</th>
+                    <th className="num alert-stamp">时间</th>
                     <th>告警内容</th>
                     <th>操作</th>
                   </tr>
@@ -464,7 +485,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                   <thead>
                     <tr>
                       <th>级别</th>
-                      <th className="alert-stamp">时间</th>
+                      <th className="num alert-stamp">时间</th>
                       <th>内容与状态</th>
                       <th>确认状态</th>
                     </tr>
@@ -496,7 +517,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
 
       {/* 2. 维护静默窗、风暴折叠与重启合并 */}
       {policy && currentPolicyDraft ? (
-        <section className="panel" aria-label="维护静默与折叠策略" data-feishu-policy>
+        <section className="panel" id="feishu-policy" aria-label="维护静默与折叠策略" data-feishu-policy>
           <div className="section-head">
             <h2>维护静默窗、风暴折叠与重启合并</h2>
             <span className="small-note">
@@ -580,7 +601,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
               <p className="muted">定时运行摘要已设置安全下限 {policy.minSummaryMinutes} 分钟（设置页修改），并与主通道共用飞书限流（code 11233）退避保护。</p>
               {policyMsg ? <Callout tone={policyMsg.tone === 'ok' ? 'success' : 'error'} role={policyMsg.tone === 'ok' ? 'status' : 'alert'}><span data-feishu-policy-message>{policyMsg.text}</span></Callout> : null}
               <div className="form-actions">
-                <button type="submit" className="button primary" data-policy-save disabled={writeBlocked || !policy.available || policyDraft === null}>保存策略</button>
+                <button type="submit" className="button primary" data-policy-save disabled={writeBlocked || !policy.available || policyDraft === null} title={policyDraft === null ? '尚未修改静默或折叠策略' : undefined}>保存策略</button>
                 {policyDraft !== null ? <button type="button" className="button secondary" disabled={busy !== null} onClick={() => { setPolicyDraft(null); setPolicyMsg(null); }}>撤销修改</button> : null}
               </div>
             </form>
@@ -590,7 +611,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
 
       {/* 3. 备用告警通道（Telegram / 防 SSRF 白名单 HTTPS Webhook） */}
       {fallback && currentTriggerDraft ? (
-        <section className="panel" aria-label="备用告警通道" data-feishu-fallback>
+        <section className="panel" id="feishu-fallback" aria-label="备用告警通道" data-feishu-fallback>
           <div className="section-head">
             <h2>备用告警通道（单点故障兜底）</h2>
             <span className="small-note">独立 0600 凭据文件 · 脱敏展示绝不回显密钥</span>
@@ -616,7 +637,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                   disabled={writeBlocked || !fallback.available}
                   onChange={e => setTriggerDraft({ ...currentTriggerDraft, failureThreshold: e.target.value })} />
               </label>
-              <button type="button" className="button secondary" disabled={writeBlocked || !fallback.available || triggerDraft === null} onClick={() => void handleSaveFallbackTrigger()}>保存触发规则</button>
+              <button type="button" className="button secondary" disabled={writeBlocked || !fallback.available || triggerDraft === null} title={triggerDraft === null ? '尚未修改触发规则' : undefined} onClick={() => void handleSaveFallbackTrigger()}>保存触发规则</button>
             </div>
 
             <div className="alert-channel-grid">
@@ -723,10 +744,10 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
     </> : null}
 
     {/* 4. 各模块飞书通知分类开关 */}
-    {data.groups.map(group => <section className="panel" key={group.id} aria-label={`${group.name}的飞书告警`} data-feishu-alert-group={group.id}>
+    {data.groups.map(group => <section className="panel" id={`feishu-group-${group.id}`} key={group.id} aria-label={`${group.name}的飞书告警`} data-feishu-alert-group={group.id}>
       <div className="section-head"><h2>{group.name}</h2><span className="small-note">{groupSummary(group)}</span></div>
       <div className="table-wrap"><table className="data feishu-alert-table">
-        <thead><tr><th>告警与包含的消息</th><th className="alert-stamp">最近修改</th><th>飞书通知</th></tr></thead>
+        <thead><tr><th>告警与包含的消息</th><th className="num alert-stamp">最近修改</th><th>飞书通知</th></tr></thead>
         <tbody>{group.categories.map(item => {
           const id = `feishu-alert-${item.id}`;
           return <tr key={item.id} data-feishu-alert={item.id}>

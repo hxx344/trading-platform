@@ -252,15 +252,17 @@ async function startWired(
     const refs: LateDomainRefs = {};
     const lossBreaker = createLossBreaker({ dir, log: moduleLog });
     lifecycle.register('lossBreaker.close', () => lossBreaker.close());
+    const allConfiguredOilAccounts = () => oil?.config.accounts ?? configuredOilAccounts ?? config.oil?.accounts;
     const l205 = wireL205Arbiter({
       executorDb: () => storeRef?.db,
       oil: () => oil,
+      configuredOilAccounts: allConfiguredOilAccounts,
       oilRules: () => refs.oilRules,
-      oilBinanceBinding: () => oil?.config.accounts.find(a => a.venue === 'binance'),
+      oilBinanceBinding: () => allConfiguredOilAccounts()?.find(a => a.venue === 'binance'),
       platformOkxAccountKey: () => {
         const creds = venuesRef?.okxAccount?.credentials();
         if (creds) return `okx:mainnet:${creds.userId}`;
-        const oilOkx = oil?.config.accounts.find(a => a.venue === 'okx') ?? config.oil?.accounts.find(a => a.venue === 'okx');
+        const oilOkx = allConfiguredOilAccounts()?.find(a => a.venue === 'okx');
         return oilOkx ? `okx:${oilOkx.environment}:${oilOkx.accountId}` : undefined;
       },
       platformBitgetAccountKey: () => {
@@ -403,7 +405,7 @@ async function startWired(
 
     const domains = assembleDomainRuntimes({
       config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
-      db: store.db, executor, oil, options: optionsSupervisor, marketClient, logs, l205, lossBreaker, venues, alerts,
+      db: store.db, executor, oil, configuredOilAccounts, options: optionsSupervisor, marketClient, logs, l205, lossBreaker, venues, alerts,
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
       readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,

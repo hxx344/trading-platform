@@ -366,7 +366,15 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
         {gap.lastClientId === null && <label>核实后的最高自编号（至少 {gap.knownHighWater}）
           <input inputMode="numeric" value={verifiedHigh} onChange={event => setVerifiedHigh(event.target.value)} />
         </label>}
-        <div className="vl-toolbar"><button type="button" className="button danger" disabled={busy || !canSettleGap} onClick={() => void settleLegacy()}>结清旧版测速记录</button></div>
+        <div className="vl-toolbar">
+          <button
+            type="button"
+            className="button danger"
+            disabled={busy || !canSettleGap}
+            title={busy ? '测速请求处理中，请稍候' : !canSettleGap ? `请先填写不小于 ${gap.knownHighWater} 的有效最高自编号` : undefined}
+            onClick={() => void settleLegacy()}
+          >结清旧版测速记录</button>
+        </div>
       </div>
     </section>}
 
@@ -377,11 +385,29 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
         <p>订单 {item.clientId} · {stampText(item.sentAt)} · 买入 {item.qty}，限价 {price(item.limit)}</p>
         <p>原账户指纹 {item.accountHash ?? '旧记录未保存'} · {item.status === 'filled' ? `已成交 ${item.filledQty ?? '数量待核实'}` : '结果待核对'}</p>
         <div className="vl-actions vl-bench-head-actions">
-          <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, 'reconcile')}>查询原订单</button>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={busy || activeRun?.venue === item.venue || !item.accountHash}
+            title={busy ? '测速请求处理中，请稍候' : activeRun?.venue === item.venue ? '该场所正在运行测速，请先等待完成或停止' : !item.accountHash ? '旧记录缺少账户指纹，请到交易所核实后人工结清' : undefined}
+            onClick={() => void handlePending(item, 'reconcile')}
+          >查询原订单</button>
           {item.venue === 'entropy' && item.status !== 'filled' ? (
-            <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, 'cancel')}>撤单并核对</button>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={busy || activeRun?.venue === item.venue || !item.accountHash}
+              title={busy ? '测速请求处理中，请稍候' : activeRun?.venue === item.venue ? '该场所正在运行测速，请先等待完成或停止' : !item.accountHash ? '旧记录缺少账户指纹，请到交易所核实后人工结清' : undefined}
+              onClick={() => void handlePending(item, 'cancel')}
+            >撤单并核对</button>
           ) : null}
-          <button type="button" className="button danger" disabled={busy || activeRun?.venue === item.venue} onClick={() => void handlePending(item, 'manual')}>人工结清</button>
+          <button
+            type="button"
+            className="button danger"
+            disabled={busy || activeRun?.venue === item.venue}
+            title={busy ? '测速请求处理中，请稍候' : activeRun?.venue === item.venue ? '该场所正在运行测速，请先等待完成或停止' : undefined}
+            onClick={() => void handlePending(item, 'manual')}
+          >人工结清</button>
         </div>
       </div>)}
     </section>}
@@ -538,6 +564,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             type="button"
             className="button primary"
             disabled={!validation.ok || busy || savedRequest !== null}
+            title={busy ? '测速请求处理中，请稍候' : savedRequest !== null ? '存在待核对的原测速请求，请先在顶部完成核对' : !validation.ok ? validation.error : undefined}
             onClick={() => void handleStart()}
           >
             {write.busy === 'start' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
@@ -548,6 +575,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             type="button"
             className="button danger"
             disabled={busy}
+            title={busy ? '停止请求发送中，请稍候' : undefined}
             onClick={handleStop}
           >
             {write.busy === 'stop' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}

@@ -1,7 +1,26 @@
+import { useEffect, useRef, useState } from 'react';
 import type {
   ExDivEvent, ExDivEventRowView, ExDivMode, ExDivPosition, ExDivPreview, ExDivRebalancePreview,
 } from '../../../src/exdiv-arb/types.ts';
+import { startCoarseClock } from '../use-live-resource.ts';
 import { type EventDraft, formatBp, formatCutoffUtc8 } from './exdiv-arb-form.ts';
+
+/** 仅在子工作区处于前台激活态时运行粗粒度本地时钟，切入隐藏保活态时零定时器消耗。 */
+export function useActiveCoarseNow(intervalMs: number, active = true, syncAt?: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  const prevSync = useRef(syncAt);
+  useEffect(() => {
+    if (prevSync.current === syncAt) return;
+    prevSync.current = syncAt;
+    if (syncAt !== undefined && syncAt !== null) setNow(Date.now());
+  }, [syncAt]);
+  useEffect(() => {
+    if (!active) return undefined;
+    setNow(Date.now());
+    return startCoarseClock(intervalMs, setNow);
+  }, [active, intervalMs]);
+  return now;
+}
 
 export type LocalExDivPreview = ExDivPreview & {
   localExpiresAt: number;

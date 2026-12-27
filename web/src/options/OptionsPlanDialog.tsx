@@ -129,7 +129,18 @@ export function PlanDialog({ plan, error, sending, pending, fallback, trackedGro
       <p id="planRisk" className="execution-caveat">{figures!.unboundedLoss && !closing ? '无保护腿，亏损无上限。' : plan.riskType === 'naked_short' && !closing ? '含未对冲卖出腿，按保证金上限控制风险。' : ''}{plan.crossExpiry && !closing ? (plan.riskType === 'calendar_covered' ? '跨到期日组合：保守最大亏损按近月到期同步结清远月口径估算；近月交割退役后若继续持有远月，仍存在二次波动路径风险；整组不纳入单一到期日综合曲线。' : '跨到期日组合：近月腿先到期退役后，远月腿继续跟踪且可手动平仓，整组不纳入单一到期日综合曲线。') : ''}{takerCaveat}各腿分别执行（先买后卖）；成交底线不等于部分成交时已实现的净额。停止仅撤未成交委托，已成交部分保留。{!closing && fallback && !takerOn ? 'IOC 兜底已打开：超时未成交的腿会按对手价补发一次 IOC，价格仍受上面的成交底线限制。' : ''}{plan.hedge ? '以上期权保证金与最大亏损估算不含同时下的 BTC 永续。BTC 永续在期权腿结束后下一张对手价 IOC 限价单：数量按期权实际成交量比例及届时的持仓重新计算，不受净价限制和保证金上限约束；没成交的部分不重发，平仓时永续不会自动平。' : ''}</p>
       <p id="planError" className="loss" role="status">{error ?? ''}</p>
       <label className="confirm"><input type="checkbox" checked={confirmed} disabled={expired} onChange={event => setConfirmedPlanId(event.target.checked && plan ? plan.planId : null)} /><span>{closing ? '我确认按以上合约、方向、实际剩余数量与成交底线平仓。' : `我确认以上固定合约、方向、数量与成交底线${figures!.unboundedLoss ? '，并了解无保护腿、亏损无上限' : plan.riskType === 'naked_short' ? '，并了解含未对冲卖出腿的组合风险' : plan.riskType === 'calendar_covered' ? '，并了解跨到期日路径风险' : '及组合风险'}${plan.hedge ? '，以及同时下的 BTC 永续单' : ''}。`}</span></label>
-      <button className="button primary" type="button" disabled={!confirmed || sending || expired || (!pending && !resolved?.ok)} data-busy={sending ? '' : undefined} onClick={() => onSubmit(allowance, effectiveUnit, takerOn)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>
+      {(() => {
+        const submitBlocker = sending
+          ? '正在提交交易方案'
+          : expired
+            ? '方案已过期，请关闭后重新核对'
+            : !pending && !resolved?.ok
+              ? (resolved?.error ?? '允许让步参数无效')
+              : !confirmed
+                ? '请先勾选确认固定交易方案'
+                : null;
+        return <button className="button primary" type="button" disabled={submitBlocker !== null} title={submitBlocker ?? undefined} data-busy={sending ? '' : undefined} onClick={() => onSubmit(allowance, effectiveUnit, takerOn)}>{sending ? '提交中…' : `确认并${closing ? '平仓' : '开仓'}`}</button>;
+      })()}
     </> : null}
   </dialog>;
 }

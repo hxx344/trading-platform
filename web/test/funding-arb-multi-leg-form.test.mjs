@@ -80,6 +80,7 @@ test('buildFundingArbMultiLegPath 与后端 parseMultiLegSearchParams(rejectUnkn
     slippageBps: 1.5,
     minLegUsd: 500,
     sort: 'utilizationDesc',
+    screen: 'qualified',
     page: 2,
     pageSize: 50,
   };
@@ -106,6 +107,7 @@ test('buildFundingArbMultiLegPath 与后端 parseMultiLegSearchParams(rejectUnkn
     assert.equal(roundTripCustom.value.execMode, 'maker');
     assert.equal(roundTripCustom.value.paybackBasis, 'current');
     assert.equal(roundTripCustom.value.sort, 'utilizationDesc');
+    assert.equal(roundTripCustom.value.screen, 'qualified');
     assert.equal(roundTripCustom.value.page, 2);
   }
 
@@ -113,6 +115,9 @@ test('buildFundingArbMultiLegPath 与后端 parseMultiLegSearchParams(rejectUnkn
   assert.equal(MULTI_LEG_NATIVE_VENUES.some(v => v.id === 'hl-spot' || v.id === 'hl-staked'), false);
   const spotFallbackUrl = buildFundingArbMultiLegPath({ venue: 'hl-spot' });
   assert.equal(new URL(`http://127.0.0.1${spotFallbackUrl}`).searchParams.get('venue'), null);
+  assert.equal(parseMultiLegPrefs({ screen: 'positive' }).screen, 'positive');
+  assert.equal(parseMultiLegPrefs({ screen: 'legacy' }).screen, 'all');
+  assert.equal(parseMultiLegPrefs({}).screen, 'all');
 
   // 新增 capacityDesc 排序键前后端同源往返
   const capSortUrl = buildFundingArbMultiLegPath({ sort: 'capacityDesc' });
@@ -381,6 +386,10 @@ test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（�
       antiAdlScore: 93.2,
     }),
     '短板FDV $350B · 短板OI $2.8B · 抗ADL 93',
+  );
+  assert.equal(
+    formatQualitySummary({ minFdvUsd: 350e9, bottleneckOiUsd: null, minAssetTotalOiUsd: 11e9, antiAdlScore: 90 }),
+    '短板FDV $350B · 全网OI最低 $11.0B · 抗ADL 90',
   );
 
   // 磨损缺项提示：costComplete === false 时必须显式输出缺项原因，不能返回 null

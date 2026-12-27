@@ -1,11 +1,18 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
 import {
   VENUE_META_MAP, type BackfillFilter, type BackfillQuery, type FundingArbBackfill, type FundingArbBackfillVenue,
 } from '../../../src/funding-arb/types.ts';
-import { fmtDateTime } from './funding-arb-form.ts';
-import { BackfillIssues, issueLabels } from './FundingArbBackfillIssues.tsx';
+import { LazyBoundary } from '../LazyBoundary.tsx';
+import { StatePanel } from '../StateViews.tsx';
+import { backfillHasErrors, fmtDateTime } from './funding-arb-form.ts';
 import { RequestIds } from '../shared/request-ids.ts';
+
+const BackfillIssues = lazy(() => import('./FundingArbBackfillIssues.tsx').then(m => ({ default: m.BackfillIssues })));
+const issueLabels: Record<BackfillFilter, string> = {
+  failed: '失败重试', gaps: '缺口', short: '30 天不足', limited: '接口受限', recheck: '空窗复查',
+  new: '上市未满 30 天', limit: '接口历史受限', missing: '结算记录缺失', stale: '数据过期', unknown: '待核验',
+};
 
 function percent(ratio: number) {
   if (ratio > 0 && ratio < 0.001) return '<0.1%';
@@ -118,7 +125,7 @@ function VenueRow({ row, paused, kind = 'venue', selected, toggle, children }: {
 export function BackfillPanel({ report, at, stale, onExpired }: {
   report: FundingArbBackfill; at: number; stale: boolean; onExpired: () => void;
 }) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => stale || backfillHasErrors(report));
   const [selected, select] = useState<Selection | null>(null);
   const [ids] = useState(() => new RequestIds());
   const total = report.total;
@@ -132,8 +139,12 @@ export function BackfillPanel({ report, at, stale, onExpired }: {
     const filter = enabled && selected?.venue === venue ? selected.filter : undefined;
     return <VenueRow key={venue} row={row} paused={paused} kind={kind} selected={filter}
       toggle={enabled ? next => select(filter === next ? null : { venue, filter: next }) : undefined}>
-      {filter && <BackfillIssues key={filter} venue={venue} filter={filter} row={row} partial={kind === 'partial'}
-        ids={ids} onExpired={onExpired} close={() => select(null)} />}
+      {filter && <LazyBoundary what="回补诊断明细" className="notice">
+        <Suspense fallback={<StatePanel kind="loading" title="正在加载回补明细…" />}>
+          <BackfillIssues key={filter} venue={venue} filter={filter} row={row} partial={kind === 'partial'}
+            ids={ids} onExpired={onExpired} close={() => select(null)} />
+        </Suspense>
+      </LazyBoundary>}
     </VenueRow>;
   }
   return <section className="panel funding-arb-backfill" aria-label="全市场回补进度">
@@ -152,7 +163,7 @@ export function BackfillPanel({ report, at, stale, onExpired }: {
     {partial ? <p role="status" className="funding-arb-backfill-short">
       已收到 {partial.received}/{partial.expected} 所，等待 {partial.missing.map(id => VENUE_META_MAP.get(id)!.name).join('、')} 的合约目录。目录收齐后显示全市场进度和估时。
     </p> : report.available && !total?.market && <p>等待合约目录</p>}
-    <table>
+    <table hidden={!open && !(total && total.market > 0)}>
       <thead><tr>
         <th scope="col">交易所</th>
         <th scope="col">{recentLabel}</th>

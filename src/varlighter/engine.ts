@@ -21,7 +21,7 @@ import { IDENTITY_MAX_GAP_BPS } from './model.ts';
 import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, createHyperliquidStream, depthAt, fetchEntropyMarkets, fetchHlMainMarkets, fetchParaMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
   type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type MarketTrade, type TopPoint } from './feeds.ts';
 import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrader } from './entropy-exec.ts';
-import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
+import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidOpenOrders, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
 import { readHyperliquidAbsentEvidence, readLighterAbsentEvidence } from './double-maker-evidence.ts';
 import {
   DEFAULT_DOUBLE_MAKER_CONFIG,
@@ -114,7 +114,7 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, lighterKeyAccountIndice
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
 import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type LighterShardedTrader, type VenueTrader } from './orders.ts';
 import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, L2_BASELINE_WINDOW_MS, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
-import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee } from './entropy-cost.ts';
+import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
 import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, ARB_POST_SETTLEMENT_FREEZE_SEC, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, evaluateArbPostSettlementTakerClose, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
@@ -900,7 +900,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   });
   let tickReader: TickReader | null = null, tickReaderLogAt = -Infinity, tickReaderLastMono = -Infinity;
   const TICK_READER_IDLE_MS = 5 * 60_000;
-  const INACTIVE_TRACKER_LIMIT = 48;
+  // 对齐 MAX_SAVED_SYMBOLS (500) 上界，消除 >48 非活跃配对循环扫描 0% 命中率与后台 warm-worker 反复驱逐预热死循环（#38 Perf #1）。
+  const INACTIVE_TRACKER_LIMIT = 512;
+  const STATE_VIEW_CACHE_TTL_MS = 1_000;
+  let stateViewRev = 0;
   const traderCache = new Map<AccountVenue, { id: string; trader: VenueTrader }>();
   const lighterSignerCache = new Map<'lighter' | 'rh', { id: string; signer: Promise<LighterSigner> }>();
   const lighterShardSignerCache = new Map<string, { id: string; signer: Promise<LighterSigner> }>();
@@ -1781,6 +1784,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return read && read.hash === accountHashOf('entropy_scalp', liveKeys.read().keys) && read.at !== null && read.snapshot ? { at: read.at, snapshot: read.snapshot } : null;
     },
     readAccount: (signal, accounts) => fetchAccount(fetchImpl, signal, 'entropy_scalp', accounts),
+    maxLeverage: () => liveTrader?.exec().maxLeverage ?? 1,
     entropyExec: () => scalpExecStream?.status() ?? null,
     signalFor: () => anySignal([liveStop.signal], REQUEST_TIMEOUT_MS),
     onOrderSent: saveEntropyOrderSent,
@@ -2582,6 +2586,46 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       .map(([pk, item]) => ({ key: `dm:stuck:${item.since}:${pk}`, text: `【双边挂单无法推进】${pk} 仍有委托或敞口，但已超过 1 分钟无法核对或撤单：${item.error}` }));
     return [...stuck, ...doubleMakerAlerts(doubleMakerPersisted, now())];
   }
+  function resolveDoubleMakerLoopFees(
+    hlVenue: 'entropy' | 'xyz',
+    hlMarket: MarketSpec,
+    lighterVenue: 'lighter' | 'rh',
+    lighterMarket: MarketSpec,
+  ): { hlMakerFeeBps: number; lighterMakerFeeBps: number } {
+    const rebateRate = hlVenue === 'entropy' ? ENTROPY_T3_REBATE_RATE : 0;
+    const read = liveKeys?.read();
+    const accounts = accountSource().accounts;
+    const mainAddr = (!read?.problem ? read?.keys.entropy?.address : null) ?? accounts.entropy?.address ?? null;
+    const hlAddr = (!read?.problem && read ? effectiveEntropyKey(hlVenue, read.keys)?.address : null)
+      ?? (hlVenue === 'xyz' ? accounts.xyz?.address : null)
+      ?? mainAddr;
+    const sameWallet = hlVenue === 'entropy' || Boolean(mainAddr && hlAddr && mainAddr.toLowerCase() === hlAddr.toLowerCase());
+    let snap = null;
+    if (sameWallet && mainAddr) {
+      try {
+        snap = store.latestEntropyFeeSnapshot(entropyAccountHashOf(mainAddr));
+      } catch {
+        snap = null;
+      }
+    }
+    const hlBreakdown = entropyTier3MakerFee(hlMarket.takerFeeBps, snap, rebateRate);
+    const hlFallbackTaker = legFeeBps(settings.global, hlVenue, hlMarket.takerFeeBps) ?? hlMarket.takerFeeBps ?? 0;
+    const hlMakerFeeBps = hlBreakdown ? hlBreakdown.netFeeBps : hlFallbackTaker * (1.5 / 4.5);
+
+    const ltHash = accounts[lighterVenue] ? accountHashOf(lighterVenue, accounts) : null;
+    const ltRead = ltHash ? accountReads.get(lighterVenue) : undefined;
+    const tierRead = lighterTierReads.get(lighterVenue);
+    const validTier = tierRead && ltHash && tierRead.hash === ltHash ? tierRead.tier : null;
+    const tier = (ltRead && ltRead.hash === ltHash ? ltRead.snapshot?.lighterTier : null) ?? validTier ?? null;
+    const rawLtMakerFee = 'makerFeeBps' in lighterMarket
+      ? (lighterMarket as { makerFeeBps?: unknown }).makerFeeBps
+      : undefined;
+    const lighterMakerFeeBps = tier && Number.isFinite(tier.makerFeeBps)
+      ? tier.makerFeeBps
+      : (typeof rawLtMakerFee === 'number' && Number.isFinite(rawLtMakerFee) ? rawLtMakerFee : 0);
+    return { hlMakerFeeBps, lighterMakerFeeBps };
+  }
+
   async function advanceDoubleMakers(stopped: () => boolean = () => false): Promise<void> {
     for (const pk of doubleMakerDueKeys()) {
       if (stopped()) break;
@@ -2600,6 +2644,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const ltLeg = pairInfo.a.venue === venues.lighterVenue ? pairInfo.a : pairInfo.b;
       const hlDepth = live.get(venues.hlVenue)?.stream?.depth(hlLeg.market.id, 0) ?? null;
       const ltDepth = live.get(venues.lighterVenue)?.stream?.depth(ltLeg.market.id, 0) ?? null;
+      const fees = resolveDoubleMakerLoopFees(venues.hlVenue, hlLeg.market, venues.lighterVenue, ltLeg.market);
       await stepDoubleMakerPair(
         {
           pairKey: pk,
@@ -2609,6 +2654,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           hlMarket: hlLeg.market,
           lighterMarket: ltLeg.market,
           ratio: pairInfo.ratio,
+          hlMakerFeeBps: fees.hlMakerFeeBps,
+          lighterMakerFeeBps: fees.lighterMakerFeeBps,
         },
         {
           equityUsd: riskCtx.fresh ? riskCtx.equityUsd : 0,
@@ -2741,9 +2788,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         },
         accountIdOf: makerAccountIdOf,
         externalBlocker: check => {
+          const isReduceOnly = check.reduceOnly === true;
           for (const v of [check.slowVenue, check.hedgeVenue] as const) {
             if (v !== 'hl') {
-              const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: false });
+              const g = marginGuardian.canSendOrder(arbConfig, v, { reduceOnly: isReduceOnly });
               if (!g.allowed && g.reason) return g.reason;
               const benchTarget = v === 'xyz' ? (liveKeys.read().keys.xyz ? null : 'entropy') : v;
               const bBlock = benchTarget ? orderBencher?.liveBlock(benchTarget, v === check.slowVenue ? check.slowSymbol : check.hedgeSymbol) : null;
@@ -2761,7 +2809,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               kind: pairKind,
               ts: now(),
               leverage: maxLev,
-              reduceOnly: false,
+              reduceOnly: isReduceOnly,
             });
             if (!iso.allowed) return `${check.slowVenue} ${check.slowSymbol}：${iso.reason ?? '休市逐仓杠杆超限'}`;
           }
@@ -2789,6 +2837,29 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             }
           }
           return null;
+        },
+        hasSlowOpenOrder: async (venue, cloid, oid, signal) => {
+          const read = liveKeys.read();
+          const addr = !read.problem ? effectiveEntropyKey(venue, read.keys)?.address : null;
+          if (!addr) return null;
+          const dex = venue === 'entropy' ? 'io' : venue === 'xyz' ? 'xyz' : null;
+          const openRes = await fetchHyperliquidOpenOrders({ fetchImpl, user: addr, dexes: [dex], signal });
+          if (!openRes.complete) return null;
+          const normCloid = cloid.toLowerCase();
+          return openRes.orders.some(o => (o.cloid && o.cloid.toLowerCase() === normCloid) || (oid !== null && o.oid === oid));
+        },
+        peekFreshHedgeAccountBaseline: (venue, symbol, nowMs) => {
+          const { accounts, problem } = accountSource();
+          if (problem || !accounts[venue]) return null;
+          const hash = accountHashOf(venue, accounts);
+          const read = hash ? accountReads.get(venue) : undefined;
+          if (!read || read.hash !== hash || read.error !== null || !read.snapshot || read.at === null) return null;
+          if (read.at > nowMs || nowMs - read.at > 15_000) return null;
+          const norm = normalizeRiskSymbol(symbol);
+          const qty = read.snapshot.positions
+            .filter(p => normalizeRiskSymbol(p.symbol) === norm)
+            .reduce((s, p) => s + p.size, 0);
+          return { qty, at: read.at };
         },
         fetchSlowFillsWindow: async ({ venue, startTime, endTime, knownOwnCloids, signal }) => {
           const read = liveKeys.read();
@@ -2869,6 +2940,21 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         } catch { /* 忽略无效地址 */ }
       }
       return latestScalpFeeSnapshot();
+    },
+    canShareEntropyFeeSnapshot: (slowVenue, snap) => {
+      if (slowVenue === 'entropy') return true;
+      const read = liveKeys?.read();
+      const accounts = accountSource().accounts;
+      const effAddr = (read && !read.problem ? effectiveEntropyKey(slowVenue, read.keys)?.address : null)
+        ?? (slowVenue === 'xyz' ? accounts.xyz?.address : null)
+        ?? accounts.entropy?.address
+        ?? null;
+      if (!effAddr) return false;
+      try {
+        return entropyAccountHashOf(effAddr) === snap.accountHash;
+      } catch {
+        return false;
+      }
     },
     fallbackEntropyFeeBps: market => legFeeBps(settings.global, 'entropy', market.takerFeeBps),
     hedgeVenueFeeBps: (venue, market) => legFeeBps(settings.global, venue, market.takerFeeBps) ?? market.takerFeeBps ?? 0,
@@ -3553,7 +3639,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   }
   const scalpClose = (body: unknown, command?: DexCommandWrite) => { try { return scalpOf().manualClose(body, command); } catch (error) { return liveFailure(error); } };
   const scalpDismiss = (body: unknown, command?: DexCommandWrite) => { try { return scalpOf().dismiss(body, command); } catch (error) { return liveFailure(error); } };
-  const scalpResume = (command?: DexCommandWrite) => { try { return scalpOf().resume(command); } catch (error) { return liveFailure(error); } };
+  const scalpResume = (body?: unknown, command?: DexCommandWrite) => { try { return scalpOf().resume(body, command); } catch (error) { return liveFailure(error); } };
 
   function normalizeSettings(saved: Settings | null): Settings {
     if (!saved) return DEFAULT_SETTINGS;
@@ -4153,6 +4239,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       for (const leg of [pair.a, pair.b]) { const key = `${leg.venue}:${leg.market.id}`; pushPairs.set(key, [...pushPairs.get(key) ?? [], pair]); }
     }
     // 重启后参数与持仓先于配对就有了：配对一建好就补上要订阅盘口的腿与 Hyperliquid 要订阅的市场。
+    stateViewRev++;
     makerEngine?.rebuildCandidates();
     syncMakerFeedTargets();
     updateDepth();
@@ -4201,6 +4288,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     touchTracker(pair.key, built);
     trimInactiveTrackers();
     warmQueue.delete(pair.key);
+    stateViewRev++;
     return built;
   }
   function queueActiveBaselines(): void {
@@ -4310,6 +4398,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     touchTracker(pairKey, built);
     trimInactiveTrackers();
     warmQueue.delete(pairKey);
+    stateViewRev++;
   }
   async function warmArbSnapshotAsync(pair: PairInfo, runner: WarmRunner, sentAt: number, stopped: () => boolean): Promise<void> {
     const pairKey = pair.key;
@@ -4406,6 +4495,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     clearWarmFailure('arb', pairNow.key);
     arbWarmQueue.delete(pairNow.key);
     recordArbSpark(pairNow.key, snapshot);
+    stateViewRev++;
   }
   /** 统一后台串行预热：活跃基线 → 活跃自适应（含临期预刷新）→ 冷候选基线 → 冷候选自适应；文件库且循环中走只读 Worker 隔离主循环并尊重失败退避。 */
   async function warmBackground(stopped: () => boolean): Promise<void> {
@@ -4485,6 +4575,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (Math.abs(time - (trackerDroppedAt.get(key) ?? -Infinity)) < TRACKER_REBUILD_MS) return;
     trackerDroppedAt.set(key, time);
     trackers.delete(key);
+    stateViewRev++;
   }
   function noteBlocked(key: string, at: number, reason: string): void {
     lastBlockedByPair.delete(key);
@@ -5189,6 +5280,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
                 aFeeBps: fees.aFeeBps, bFeeBps: fees.bFeeBps, midlineBps: baseline.median, bandBps: bandFor(oppDir), invAddBps: 0,
                 takeFraction, minOrderUsd, maxOrderUsd: unwindMaxOrderUsd, headroomUsd: unwindHeadroom, now: time, maxBookAgeMs,
                 allowDustBelowMin: false,
+                unwindContext: l2UnwindCtx,
               });
               if (flipRes.ok && flipRes.plan.aQty > oldTotalA + stepA / 2 && flipRes.plan.bQty > oldTotalB + stepB / 2) {
                 const rawPlan = flipRes.plan;
@@ -5614,6 +5706,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       }
       cursors.set(sample.symbol, Math.max(sample.t, latest.get(sample.symbol)?.t ?? 0));
     }
+    stateViewRev++;
     return inserted.length;
   }
 
@@ -5945,6 +6038,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     await pruneBatches(() => store.pruneMakerOrders(time, PRUNE_BATCH));
     await pruneBatches(() => store.pruneMakerTrades(time, PRUNE_BATCH));
     firsts.clear(); firstSample = undefined;
+    stateViewRev++;
   }
   function firstOf(key: string): number | null {
     if (!firsts.has(key)) firsts.set(key, store.firstAt(key));
@@ -6194,8 +6288,123 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }));
   }
 
+  let cachedStateView: {
+    at: number;
+    monoAt: number;
+    sig: string;
+    nextCooldownExpiry: number;
+    view: StateView;
+  } | null = null;
+
+  function stateCacheSignature(time: number, used: Set<VenueId>, allOpen: readonly LivePosition[]): string {
+    refreshDepth();
+    const ltSettings = liveTrader?.settings() ?? null;
+    const tok = quoter?.view() ?? null;
+    const rec = recording.view();
+    let venuePart = '';
+    for (const rt of live.values()) {
+      const st = rt.stream?.status(isHyperliquidVenue(rt.venue) ? (rt.stream as HyperliquidStream).marketCount : rt.markets.length) ?? null;
+      let depthPart = '';
+      for (const [k, d] of rt.depth) depthPart += `${k}@${d.at ?? ''}:${d.error ?? ''},`;
+      venuePart += `${rt.venue}:${used.has(rt.venue) ? 1 : 0}:${rt.markets.length}:${rt.catalog.at ?? ''}:${rt.catalog.ok ?? ''}:${rt.catalog.error ?? ''}:${st ? `${st.connected ? 1 : 0}:${st.connectedAt ?? ''}:${st.reconnects}:${st.markets}:${st.lastError ?? ''}` : 'n'}:[${depthPart}];`;
+    }
+    let openPart = '';
+    for (const pos of allOpen) {
+      openPart += `${pos.id}:${pos.state}:${pos.updatedAt}:${pos.a.exitQty}:${pos.b.exitQty},`;
+    }
+    let acctPart = '';
+    for (const [v, ar] of accountReads) {
+      acctPart += `${v}:${ar.at ?? ''}:${ar.error ?? ''},`;
+    }
+    return [
+      stateViewRev,
+      settings.revision,
+      arbConfigRev,
+      trackers.size,
+      arbSnapshots.size,
+      autoStats.size,
+      Math.floor(time / 60_000),
+      store.liveClosedVersion?.() ?? '',
+      store.entropyFillVersion?.() ?? '',
+      varSource.at ?? '',
+      varSource.ok ?? '',
+      varSource.error ?? '',
+      varSource.count,
+      lastPoll?.at ?? '',
+      lastLive?.at ?? '',
+      ages.length,
+      pushStats.checks,
+      pushStats.trades,
+      pushStats.lastTradeAt ?? '',
+      pushStats.lastBlocked?.at ?? '',
+      pushStats.recheck?.scheduled ?? 0,
+      pushStats.recheck?.traded ?? 0,
+      pushStats.recheck?.gone ?? 0,
+      pushStats.recheck?.blocked ?? 0,
+      pushStats.stopConfirm?.pending ?? 0,
+      pushStats.stopConfirm?.confirmed ?? 0,
+      pushStats.stopConfirm?.recovered ?? 0,
+      tok ? `${tok.status}:${tok.okAt ?? ''}:${tok.expiresAt ?? ''}:${tok.error ?? ''}:${tok.lagMs ?? ''}` : '',
+      JSON.stringify(rec),
+      ltSettings ? `${ltSettings.on ? 1 : 0}:${ltSettings.pairs.join(',')}` : '',
+      openPart,
+      acctPart,
+      venuePart,
+    ].join('#');
+  }
+
   function state(): StateView {
-    const time = now(), openByPair = heldByPair(), allOpen = liveTrader?.active() ?? [];
+    const time = now(), mono = monoNow();
+    const used = usedVenues();
+    const allOpen = liveTrader?.active() ?? [];
+    const sig = stateCacheSignature(time, used, allOpen);
+    if (
+      cachedStateView !== null
+      && cachedStateView.sig === sig
+      && mono >= cachedStateView.monoAt
+      && mono - cachedStateView.monoAt < STATE_VIEW_CACHE_TTL_MS
+      && time >= cachedStateView.at
+      && time - cachedStateView.at < STATE_VIEW_CACHE_TTL_MS
+      && time < cachedStateView.nextCooldownExpiry
+    ) {
+      const activeSet = twoLegActiveKeys();
+      if (activeSet.size === 0) {
+        return time === cachedStateView.at ? cachedStateView.view : { ...cachedStateView.view, now: time };
+      }
+      // 存在启用、自适应或实盘持仓活跃配对时，100% 复用大批量非活跃配对行，仅实时重算活跃配对 gate/position/orphans，绝不返回跨操作的陈旧实盘态。
+      const openByPair = heldByPair();
+      const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
+      const todayNetUsd = viewTodayNetUsd(time);
+      const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
+      const nextRows = cachedStateView.view.rows.map((prevRow, idx) => {
+        const pair = pairs[idx];
+        if (!pair || pair.key !== prevRow.key || !activeSet.has(pair.key)) return prevRow;
+        const sample = latest.get(pair.key) ?? null, params = paramsOf(pair.key);
+        const arb = isArbPair(pair.key);
+        const snap = arb ? arbSnapshotFor(pair, time) : null;
+        const clips = openByPair.get(pair.key);
+        const track = trackerForView(pair), baseline = baselineValueFor(track, pair, time, clips);
+        return {
+          ...prevRow,
+          cooldownUntil: cooldown[pair.key] > time ? cooldown[pair.key] : null,
+          entryBps: snap?.ready ? Math.min(snap.entryBpsRich, snap.entryBpsCheap) : params.entryBps,
+          exitBps: snap?.ready ? Math.min(snap.exitBpsRich, snap.exitBpsCheap) : params.exitBps,
+          position: positionSummary(clips, sample),
+          gate: (params.enabled || arb) && !clips?.length ? gateOf(pair, params, sample, baseline, !track, risk, time, []) : null,
+          ...(snap && { arb: true, arbReady: snap.ready, entryBpsRich: snap.ready ? snap.entryBpsRich : null, entryBpsCheap: snap.ready ? snap.entryBpsCheap : null }),
+          ...(!track && { baselineWarming: true }),
+        };
+      });
+      return {
+        ...cachedStateView.view,
+        now: time,
+        rows: nextRows,
+        orphans: orphans(),
+        trading: { on: liveTrader?.settings().on ?? false, pairs: liveTrader?.settings().pairs ?? [], open: allOpen.length, openNotionalUsd, todayNetUsd },
+      };
+    }
+
+    const openByPair = heldByPair();
     const openNotionalUsd = allOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0), todayNetUsd = viewTodayNetUsd(time);
     const risk = { openPositions: allOpen.length, openNotionalUsd, dailyNetUsd: todayNetUsd, openKeys: [...openByPair.keys()], memo: { venues: new Map() } as BlockerMemo };
     const rows = pairs.map((pair): StateRow => {
@@ -6233,10 +6442,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         ...(!track && { baselineWarming: true }),
       };
     });
-    const used = usedVenues();
     const venues = venueStatusList(used);
     const sortedAges = [...ages].sort((a, b) => a - b);
-    return {
+    const builtView: StateView = {
       now: time, startedAt,
       sources: {
         var: { ...varSource, enabled: used.has('var'), poll: lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
@@ -6253,6 +6461,19 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       regimeNames: REGIME_NAMES,
       venueNames: VENUE_NAMES,
     };
+    let nextCooldownExpiry = Infinity;
+    for (const until of Object.values(cooldown)) {
+      if (typeof until === 'number' && until > time && until < nextCooldownExpiry) nextCooldownExpiry = until;
+    }
+    const postSig = stateCacheSignature(time, used, allOpen);
+    cachedStateView = {
+      at: time,
+      monoAt: mono,
+      sig: postSig,
+      nextCooldownExpiry,
+      view: builtView,
+    };
+    return builtView;
   }
 
   const lastSample = (key: string) => latest.get(key) ?? store.latest(key);
@@ -6407,6 +6628,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     arbWarmQueue.delete(key);
     historyEpochByPair.set(key, (historyEpochByPair.get(key) ?? 0) + 1);
     arbHistoryCache.deleteByKey(key);
+    stateViewRev++;
   }
   function clearArbCaches(): void {
     arbSnapshots.clear();
@@ -6414,6 +6636,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     arbWarmQueue.clear();
     arbHistoryCache.clear();
     historyEpochAll++;
+    stateViewRev++;
     if (looping) queueActiveArbSnapshots(now());
   }
   function serializeArbClosed(pairKey: string, closedPositions: readonly LivePosition[]): { closed: ArbTelemetryPosition[]; sig: string } {
@@ -7648,7 +7871,96 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       candidateCount: candidatePairs.length,
       activeCount: activeArbSet.size,
     };
-    return { now: time, state: stateSummary, live: liveSummary, scalp: scalpSummary, arb: arbSummary };
+    return {
+      now: time,
+      state: stateSummary,
+      live: liveSummary,
+      scalp: scalpSummary,
+      arb: arbSummary,
+      maker: makerEngine.overviewSummary(),
+      doubleMaker: doubleMakerOverviewSummary(),
+      orderBench: orderBenchOverviewSummary(),
+    };
+  }
+
+  function doubleMakerOverviewSummary() {
+    const pairEntries = Object.entries(doubleMakerPersisted?.pairs ?? {});
+    let activeOrderCount = 0;
+    let pendingCount = 0;
+    let attentionCount = 0;
+    const positions: Array<{
+      pairKey: string;
+      symbol: string;
+      hlVenue: 'entropy' | 'xyz';
+      lighterVenue: 'lighter' | 'rh';
+      hlQty: number;
+      lighterQty: number;
+      hlNotionalUsd: number;
+      lighterNotionalUsd: number;
+      phase: string;
+      unhedged: boolean;
+    }> = [];
+    for (const [pk, st] of pairEntries) {
+      const venues = parseDoubleMakerVenues(pk);
+      const hlVenue = st.hlVenue ?? venues?.hlVenue ?? 'entropy';
+      const lighterVenue = st.lighterVenue ?? venues?.lighterVenue ?? 'lighter';
+      if (st.phase === 'attention') attentionCount++;
+      if (st.phase === 'pending_reconcile') pendingCount++;
+      for (const ord of st.orders) {
+        if (ord.status === 'sending' || ord.status === 'resting' || ord.status === 'canceling') activeOrderCount++;
+        if (ord.status === 'unknown') {
+          activeOrderCount++;
+          pendingCount++;
+        }
+      }
+      const hlAnchor = st.closeAnchored ? (st.closeAnchorHlBase ?? 0) : 0;
+      const ltAnchor = st.closeAnchored ? (st.closeAnchorLtBase ?? 0) : 0;
+      const hlInFlight = st.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      const ltInFlight = st.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
+      const hlQty = hlAnchor + (st.settledHlBase ?? 0) + hlInFlight;
+      const ltQty = ltAnchor + (st.settledLtBase ?? 0) + ltInFlight;
+      if (Math.abs(hlQty) > 1e-9 || Math.abs(ltQty) > 1e-9) {
+        const pairInfo = pairsByKey.get(pk);
+        const ratio = pairInfo?.ratio ?? 1;
+        const hlLeg = pairInfo ? (pairInfo.a.venue === hlVenue ? pairInfo.a : pairInfo.b) : null;
+        const ltLeg = pairInfo ? (pairInfo.a.venue === lighterVenue ? pairInfo.a : pairInfo.b) : null;
+        const hlPx = (st.lastHlMidPx && st.lastHlMidPx > 0 ? st.lastHlMidPx : null) ?? hlLeg?.market.mark ?? 0;
+        const ltPx = (st.lastLtMidPx && st.lastLtMidPx > 0 ? st.lastLtMidPx : null) ?? ltLeg?.market.mark ?? 0;
+        const unhedged = Math.abs(hlQty + ltQty * ratio) > 1e-6
+          || st.phase === 'attention'
+          || st.phase === 'passive_rebalance'
+          || st.phase === 'ioc_hedging';
+        positions.push({
+          pairKey: pk,
+          symbol: st.symbol,
+          hlVenue,
+          lighterVenue,
+          hlQty,
+          lighterQty: ltQty,
+          hlNotionalUsd: Math.abs(hlQty) * hlPx,
+          lighterNotionalUsd: Math.abs(ltQty) * ltPx,
+          phase: st.phase,
+          unhedged,
+        });
+      }
+    }
+    return {
+      config: { enabled: doubleMakerCfg.enabled },
+      activeOrderCount,
+      pendingCount,
+      attentionCount,
+      positionCount: positions.length,
+      positions,
+    };
+  }
+
+  function orderBenchOverviewSummary() {
+    const bv = orderBencher?.view() ?? null;
+    return {
+      activeRunId: bv?.active?.id ?? null,
+      pendingCount: bv?.pending.length ?? 0,
+      storageError: bv?.ledgerUnavailable ? '下单测速账本不可用' : null,
+    };
   }
 
   /** 驾驶舱总览专用 O(1) 内存摘要：跳过 liveKeys 磁盘读取、盘口 gateOf、orphans、marks、totals 与历史分组，且不截断活跃持仓列表。 */
@@ -7673,6 +7985,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         liveOn,
         liveHalt,
       },
+      maker: makerEngine.overviewSummary(),
+      doubleMaker: doubleMakerOverviewSummary(),
+      orderBench: orderBenchOverviewSummary(),
     };
   }
 
@@ -8096,7 +8411,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       maker: (options?: { touch?: boolean }) => makerEngine.view(options),
       makerTelemetry: (hours?: string | null, limit?: string | null, symbol?: string | null) => makerEngine.telemetryView({ hours, limit, symbol }),
       makerConfig: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.updateConfig(body, command),
-      makerStop: (body: unknown, command?: DexCommandWrite): MakerConfig => makerEngine.stop(body, command),
+      makerStop: (body: unknown, command?: DexCommandWrite): MakerConfig | Promise<MakerConfig> => makerEngine.stop(body, command),
       makerResetPaper: (command?: DexCommandWrite) => makerEngine.resetPaper(command),
       makerClose: async (
         input: unknown,
@@ -8122,21 +8437,26 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         writeDexChange(command, command?.requestId ?? `maker/close:${pairKeyStr}`, () => {}, res);
         return res;
       },
-      makerClearAttention: (input: unknown, command?: DexCommandWrite) => {
+      makerClearAttention: async (input: unknown, command?: DexCommandWrite) => {
         const pairKeyStr = typeof input === 'string'
           ? input.trim()
           : isObject(input) && typeof input.pairKey === 'string'
             ? input.pairKey.trim()
             : '';
         if (!pairKeyStr) return reject('invalid_params', '缺少待解除锁定的预测挂单实盘配对键 pairKey');
+        await makerEngine.clearLiveAttention(pairKeyStr);
         const out = { ok: true as const, pairKey: pairKeyStr };
-        writeDexChange(command, command?.requestId ?? `maker/clear-attention:${pairKeyStr}`, () => {
-          makerEngine.clearLiveAttention(pairKeyStr);
-        }, out);
+        writeDexChange(command, command?.requestId ?? `maker/clear-attention:${pairKeyStr}`, () => {}, out);
         return out;
       },
       doubleMaker: doubleMakerView,
-      doubleMakerConfig: updateDoubleMakerConfig,
+      doubleMakerConfig: (patch: Partial<DoubleMakerConfig> | unknown, command?: DexCommandWrite): DoubleMakerConfig | Promise<DoubleMakerConfig> => {
+        const next = updateDoubleMakerConfig(patch, command);
+        if (!next.enabled && doubleMakerDueKeys().length > 0) {
+          return advanceDoubleMakers().then(() => next);
+        }
+        return next;
+      },
       doubleMakerStep: stepDoubleMakerPair,
       doubleMakerAcknowledge: acknowledgeDoubleMaker,
       arb: arbView, arbHistory: arbHistoryViewAsync, arbConfig: updateArbConfig, arbBacktest,
@@ -8311,24 +8631,30 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           ...[...historyWorkers].map(w => w.terminate()),
         ]);
         historyWorkers.clear();
+        // 先等待全部后台作业（含 double-maker 在途撤单/对账与 makerEngine 落库）排空，最后才关闭签名器与工作线程，避免截断在途撤单签名！
+        await watcher;
+        await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
+        await makerEngine.waitLiveIdle();
         syncPrivateStreams();
         hlMainRuntime.stream?.close(); hlMainRuntime.stream = null;
         paraRuntime.stream?.close(); paraRuntime.stream = null;
         for (const e of hlPrivateStreams.values()) e.stream.close();
         hlPrivateStreams.clear();
         hlHub.close();
+        makerEngine.close();
         closeAllSigners();
         closeCheckpointWorker();
-        await watcher; await Promise.allSettled([...jobs, ...(activeRefresh ? [activeRefresh] : []), entropyCost.idle()]);
-        makerEngine.close();
         flushScalpTelemetry(true);
       }
     },
     /**
-     * 实盘、剥头皮、下单测速与双边挂单告警。执行服务每轮只转发前若干条：保证金守卫与双边挂单排最前，其余三个来源各自最新在前、
-     * 按「测速 → 实盘 → 剥头皮」逐条轮转，任一来源写满 20 条也挤不掉另两个来源最新的告警。
+     * 实盘、剥头皮、下单测速、M2 预测挂单与双边挂单告警。执行服务每轮只转发前若干条：保证金守卫、双边挂单与 M2 预测挂单排最前，
+     * 其余三个来源各自最新在前、按「测速 → 实盘 → 剥头皮」逐条轮转，任一来源写满 20 条也挤不掉另两个来源最新的告警。
      */
-    liveAlerts: () => mergeLiveAlerts([...marginGuardian.alerts(arbConfig), ...doubleMakerLiveAlerts()], [orderBencher?.alerts() ?? [], liveTrader?.alerts() ?? [], scalpTrader?.alerts() ?? []]),
+    liveAlerts: () => mergeLiveAlerts(
+      [...marginGuardian.alerts(arbConfig), ...doubleMakerLiveAlerts(), ...makerEngine.liveAlerts()],
+      [orderBencher?.alerts() ?? [], liveTrader?.alerts() ?? [], scalpTrader?.alerts() ?? []],
+    ),
     accounts: () => accountSource(),
     live: () => liveTrader,
     scalp: () => scalpTrader,

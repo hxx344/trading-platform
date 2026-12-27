@@ -3,13 +3,12 @@
 import { Copy, Download, Eye, EyeOff } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
-import { shortHex } from './apyx-exec-form.ts';
 import {
-  operatorAddressFromPrivateKey,
-  readPendingVaultDeploy,
+  readStoredPendingVaultDeploy,
   type DeploySessionMemory,
   type VaultDeployKind,
-} from './apyx-vault-deploy.ts';
+} from './apyx-deploy-types.ts';
+import { shortHex } from './apyx-flash-loop-storage.ts';
 import { Callout } from './StateViews.tsx';
 
 const KIND_LABEL: Record<VaultDeployKind, string> = { cow: 'CoW 金库', loop: '循环贷金库' };
@@ -41,9 +40,22 @@ export function ApyxDeployMemoryBackup({
     }, 2_500);
   };
 
-  const pending = readPendingVaultDeploy(kind);
+  const [fallbackDerived, setFallbackDerived] = useState<string | null>(null);
+  useEffect(() => {
+    if (!session.operatorPrivateKey || session.operatorAddress !== undefined) {
+      setFallbackDerived(null);
+      return;
+    }
+    let alive = true;
+    void import('./apyx-vault-deploy.ts')
+      .then(m => { if (alive) setFallbackDerived(m.operatorAddressFromPrivateKey(session.operatorPrivateKey)); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [session.operatorPrivateKey, session.operatorAddress]);
+
+  const pending = readStoredPendingVaultDeploy(kind);
   const deployed = session.lastDeployed;
-  const derived = operatorAddressFromPrivateKey(session.operatorPrivateKey);
+  const derived = session.operatorAddress !== undefined ? session.operatorAddress : fallbackDerived;
   const hasRelevantMemory = Boolean(deployed || (pending && derived && derived === pending.plan.operator));
   if (!hasRelevantMemory) return null;
 

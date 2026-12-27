@@ -1,6 +1,6 @@
 /* EQN 快讯（docs/news.md）：快讯页（.aster-module 里的面板）与行情监控「异动行情」页签共用的列表。只用两处都有的
    --foreground、--muted-foreground、--border、--primary、--secondary 令牌，各自取所在页面的配色。 */
-.news-toolbar{display:flex;align-items:center;gap:var(--space-sm);padding:var(--space-md) 14px 0}
+.news-toolbar{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;padding:var(--space-md) 14px 0}
 .news-toolbar input{max-width:320px}
 .news-toolbar .muted{white-space:nowrap}
 .news-list{list-style:none;margin:var(--space-sm) 0 0;padding:0}
@@ -27,8 +27,12 @@ span.news-coin{cursor:default}
 .moves-toolbar .segmented{flex-wrap:wrap}
 .moves-desk .news-item{padding-inline:23px}
 .moves-note{margin:0;padding:var(--space-md) 23px;border-top:1px solid var(--border);font-size:.75rem;color:var(--muted-foreground)}
-@media (max-width:720px){
+@media (max-width:760px){
   .news-item{grid-template-columns:1fr;gap:var(--space-xs)}
   .news-toolbar input,.moves-toolbar input{max-width:none;flex:1 1 160px}
   .moves-toolbar,.moves-desk .news-item,.moves-note{padding-inline:16px}
+  .news-list .news-coin,.news-meta a{display:inline-flex;align-items:center;min-height:28px;padding:3px 8px}
+}
+@media (pointer:coarse){
+  .news-list .news-coin,.news-meta a{display:inline-flex;align-items:center;min-height:28px;padding:3px 8px}
 }

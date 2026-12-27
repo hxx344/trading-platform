@@ -9,6 +9,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { multiLegWatchReason } from '../../../src/funding-arb/multi-leg-types.ts';
 import type {
   FundingArbMultiLegView,
   MultiLegCandidateRow,
@@ -391,6 +392,8 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
   const tone = scoreTone(row.score.total);
   const cxCmp = formatCrossExComparison(row.utilization);
   const qualitySummary = formatQualitySummary(row.quality);
+  const reason = multiLegWatchReason(row);
+  const { expectedNetUsd, conservativeNetUsd, holdingHours, netRoeAnn } = row.yield;
 
   return (
     <Fragment>
@@ -408,12 +411,37 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
               {row.hasAnchor ? <span className="funding-arb-badge warn">含锚定</span> : null}
             </div>
             <strong>{row.symbols.join(' + ')}</strong>
-            <span className="funding-arb-cell-sub">
-              {row.venueCount} 家交易所 · {row.pairCount} 组对冲标的
-            </span>
+            {reason
+              ? <span className="funding-arb-cell-sub funding-arb-warn">观察 · {reason}</span>
+              : <span className="funding-arb-cell-sub funding-arb-pos">达标 · {stabilityGradeLabel(row.stability.grade)}</span>}
             {qualitySummary ? (
               <span className="funding-arb-cell-sub">{qualitySummary}</span>
             ) : null}
+            <button
+              type="button"
+              className={`funding-arb-mini-btn ${expanded ? 'active' : 'accent'}`}
+              aria-expanded={expanded}
+              onClick={() => onToggle(row.id)}
+            >
+              {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+              {expanded ? '收起详情' : '保证金与拆解'}
+            </button>
+          </div>
+        </td>
+        <td className="num">
+          <div className="funding-arb-cell-stack">
+            <strong className={expectedNetUsd === null ? 'muted' : expectedNetUsd > 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>
+              {holdingHours}h 净额 {dollars(expectedNetUsd)}
+            </strong>
+            <span className={`funding-arb-cell-sub ${conservativeNetUsd != null && conservativeNetUsd <= 0 ? 'funding-arb-neg' : ''}`}>
+              保守净额 {dollars(conservativeNetUsd)}
+            </span>
+            <span className="funding-arb-cell-sub">
+              {multiLegBasisLabel(row.yield.basisUsed)} · <span className="funding-arb-ml-nowrap">净 ROE {fmtAnnPct(netRoeAnn)}</span>
+            </span>
+            <span className="funding-arb-cell-sub">
+              实时 {fmtAnnPct(row.yield.grossCurrentAnn)} · <span className="funding-arb-ml-nowrap">历史 {fmtAnnPct(row.yield.grossHistoryAnn)}</span>
+            </span>
           </div>
         </td>
         <td>
@@ -436,7 +464,7 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
         <td className="num">
           <div className="funding-arb-cell-stack">
             <div className="funding-arb-pair-label">
-              <strong>{fmtScore(row.score.total)}</strong>
+              <strong>综合 {fmtScore(row.score.total)}</strong>
               {!row.costComplete ? (
                 <span className="funding-arb-badge warn">限幅</span>
               ) : row.utilization.belowCrossEx ? (
@@ -471,24 +499,9 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
         </td>
         <td className="num">
           <div className="funding-arb-cell-stack">
-            <strong className={(row.yield.netRoeAnn ?? row.yield.grossRoeAnn) >= 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>
-              {row.yield.netRoeAnn !== null ? fmtAnnPct(row.yield.netRoeAnn) : `毛 ${fmtAnnPct(row.yield.grossRoeAnn)}`}
-            </strong>
-            <span className="funding-arb-cell-sub">
-              毛费差 {fmtAnnPct(row.yield.effectiveGrossAnn)} · {multiLegBasisLabel(row.yield.basisUsed)}
-            </span>
-            <span className="funding-arb-cell-sub">
-              {row.yield.holdingHours}h {row.yield.expectedNetUsd !== null
-                ? `净额 ${dollars(row.yield.expectedNetUsd)}`
-                : `毛收 ${dollars(row.yield.grossFundingUsd)}`}
-            </span>
-          </div>
-        </td>
-        <td className="num">
-          <div className="funding-arb-cell-stack">
             {row.wear.costComplete ? (
               <>
-                <span>{fmtBps(row.wear.totalWearBps, false)}（{dollars(row.wear.totalWearUsd, false)}）</span>
+                <span>磨损 {fmtBps(row.wear.totalWearBps, false)}（{dollars(row.wear.totalWearUsd, false)}）</span>
                 <span className="funding-arb-cell-sub">回本 {fmtDays(row.wear.paybackDays)}</span>
                 {wearNote ? <span className="funding-arb-cell-sub">{wearNote}</span> : null}
               </>
@@ -519,21 +532,10 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
             </span>
           </div>
         </td>
-        <td>
-          <button
-            type="button"
-            className={`funding-arb-mini-btn ${expanded ? 'active' : 'accent'}`}
-            aria-expanded={expanded}
-            onClick={() => onToggle(row.id)}
-          >
-            {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-            {expanded ? '收起详情' : '保证金与拆解'}
-          </button>
-        </td>
       </tr>
       {expanded ? (
         <tr className="funding-arb-ml-detail-row">
-          <td colSpan={8}>
+          <td colSpan={7}>
             <MultiLegExpandedDetail
               row={row}
               hasNativeSpread={hasNativeSpread}
@@ -789,51 +791,61 @@ export function FundingArbMultiLeg({
 
       <div className="funding-arb-kpi-grid" aria-label="多腿求解 KPI 摘要">
         <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">可行多腿组合数（4 / 6 / 8 腿分布）</span>
-          <span className="funding-arb-kpi-value">{view.kpi.totalCandidates}</span>
+          <span className="funding-arb-kpi-label">达标 / 全部候选</span>
+          <span className="funding-arb-kpi-value">{view.kpi.qualifiedCount} / {view.kpi.totalCandidates}</span>
           <span className="funding-arb-kpi-sub">
             4腿 {view.kpi.count4Leg} · 6腿 {view.kpi.count6Leg} · 8腿 {view.kpi.count8Leg}
           </span>
         </div>
-        <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">最高保证金净年化（ROE）</span>
-          <span className={`funding-arb-kpi-value ${(view.kpi.bestNetRoeAnn ?? 0) > 0 ? 'funding-arb-pos' : ''}`}>
-            {fmtAnnPct(view.kpi.bestNetRoeAnn)}
-          </span>
-          <span className="funding-arb-kpi-sub">
-            {view.kpi.bestNetRoeLabel ?? '需完整盘口点差与手续费测算净 ROE'}
-          </span>
-        </div>
-        <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">最优单所波动减震率 & 有效杠杆</span>
-          <span className="funding-arb-kpi-value">
-            {view.kpi.bestVolReductionPct !== null ? fmtPctDirect(view.kpi.bestVolReductionPct, false, 1) : '—'}
-            {' · '}
-            {fmtLeverage(view.kpi.bestEffectiveLeverage)}
-          </span>
-          <span className="funding-arb-kpi-sub">
-            {view.kpi.bestUtilizationLabel ?? '所内多空对冲降低单所保证金波动'}
-          </span>
-        </div>
-        <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">最快回本天数</span>
-          <span className="funding-arb-kpi-value">{fmtDays(view.kpi.fastestPaybackDays)}</span>
-          <span className="funding-arb-kpi-sub">
-            {view.kpi.fastestPaybackLabel ?? (view.query.execMode === 'maker' ? 'Maker 零摩擦参考' : '暂无完整回本组合')}
-          </span>
-        </div>
+        {view.kpi.qualifiedCount === 0 ? (
+          <div className="funding-arb-kpi-card funding-arb-ml-no-match">
+            <strong>{view.kpi.totalCandidates ? '本轮没有达标组合' : '本轮没有候选组合'}</strong>
+            <span className="funding-arb-kpi-sub">
+              {view.kpi.totalCandidates
+                ? `按所选口径，${view.kpi.positiveCount} 组持有期净额为正。观察组合的主要原因标在标的下方。`
+                : '可更换统计窗口、标的或交易所后重新求解。'}
+            </span>
+          </div>
+        ) : (
+          <>
+            <div className="funding-arb-kpi-card">
+              <span className="funding-arb-kpi-label">达标 · {view.query.holdingHours}h 最高保守净额</span>
+              <span className="funding-arb-kpi-value funding-arb-pos">{dollars(view.kpi.bestConservativeNetUsd)}</span>
+              <span className="funding-arb-kpi-sub">{view.kpi.bestConservativeLabel}</span>
+            </div>
+            <div className="funding-arb-kpi-card">
+              <span className="funding-arb-kpi-label">达标 · 最高杠杆组减震 / 杠杆</span>
+              <span className="funding-arb-kpi-value">
+                {view.kpi.bestVolReductionPct !== null ? fmtPctDirect(view.kpi.bestVolReductionPct, false, 1) : '—'}
+                {' · '}
+                {fmtLeverage(view.kpi.bestEffectiveLeverage)}
+              </span>
+              <span className="funding-arb-kpi-sub">
+                {view.kpi.bestUtilizationLabel ?? '所内多空对冲降低单所保证金波动'}
+              </span>
+            </div>
+            <div className="funding-arb-kpi-card">
+              <span className="funding-arb-kpi-label">达标 · 最快回本</span>
+              <span className="funding-arb-kpi-value">{fmtDays(view.kpi.fastestPaybackDays)}</span>
+              <span className="funding-arb-kpi-sub">
+                {view.kpi.fastestPaybackLabel ?? (view.query.execMode === 'maker' ? 'Maker 零摩擦参考' : '暂无完整回本组合')}
+              </span>
+            </div>
+          </>
+        )}
       </div>
 
       <section className="panel funding-arb-ml-panel" aria-label="多腿组合求解控制与排行榜" aria-busy={queryLoading || undefined}>
         <div className="panel-heading">
           <h2>
             <ShieldCheck size={15} aria-hidden="true" />
-            原生跨所 4/6/8 腿单所保证金护盾组合（{view.totalFiltered} 组{queryLoading ? ' · 求解中…' : ''}）
+            跨所多腿组合（{view.totalFiltered} 组{queryLoading ? ' · 求解中…' : ''}）
           </h2>
           <div className="funding-arb-actions">
             <span className="muted">
               耗时 {view.solveElapsedMs.toFixed(1)} ms · 评估 {view.diagnostics.evaluatedTopologies} 拓扑 · 序列就绪 {view.diagnostics.returnReadyAssets}/{view.diagnostics.eligibleAssets} 标的 · 快照 {fmtAge(view.capturedAt, now)}
             </span>
+            {view.diagnostics.budgetLimited ? <span className="funding-arb-badge warn">已限时截断</span> : null}
             {autoRefreshPaused ? (
               <span className="funding-arb-badge info" role="status">
                 自动刷新已暂停 · 收起恢复
@@ -848,46 +860,52 @@ export function FundingArbMultiLeg({
 
         <div className="funding-arb-filters funding-arb-ml-controls">
           <div className="funding-arb-filter-row">
-            <span className="funding-arb-field">腿数</span>
-            <div className="funding-arb-seg" role="group" aria-label="多腿组合腿数">
-              {MULTI_LEG_COUNT_OPTIONS.map(opt => (
-                <button
-                  key={String(opt.id)}
-                  type="button"
-                  aria-pressed={query.legCount === opt.id}
-                  onClick={() => updateQuery({ legCount: opt.id as MultiLegCountFilter })}
-                >
-                  {opt.label}
-                </button>
-              ))}
+            <div className="funding-arb-field">
+              腿数
+              <div className="funding-arb-seg" role="group" aria-label="多腿组合腿数">
+                {MULTI_LEG_COUNT_OPTIONS.map(opt => (
+                  <button
+                    key={String(opt.id)}
+                    type="button"
+                    aria-pressed={query.legCount === opt.id}
+                    onClick={() => updateQuery({ legCount: opt.id as MultiLegCountFilter })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <span className="funding-arb-field">拓扑</span>
-            <div className="funding-arb-seg" role="group" aria-label="多腿拓扑结构">
-              {MULTI_LEG_TOPOLOGY_OPTIONS.map(opt => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  aria-pressed={query.topology === opt.id}
-                  onClick={() => updateQuery({ topology: opt.id as MultiLegTopologyFilter })}
-                >
-                  {opt.label}
-                </button>
-              ))}
+            <div className="funding-arb-field">
+              拓扑
+              <div className="funding-arb-seg" role="group" aria-label="多腿拓扑结构">
+                {MULTI_LEG_TOPOLOGY_OPTIONS.map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={query.topology === opt.id}
+                    onClick={() => updateQuery({ topology: opt.id as MultiLegTopologyFilter })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <span className="funding-arb-field">类别</span>
-            <div className="funding-arb-seg" role="group" aria-label="多腿资产类别">
-              {MULTI_LEG_CATEGORY_OPTIONS.map(opt => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  aria-pressed={query.category === opt.id}
-                  onClick={() => handleCategoryChange(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
+            <div className="funding-arb-field">
+              类别
+              <div className="funding-arb-seg" role="group" aria-label="多腿资产类别">
+                {MULTI_LEG_CATEGORY_OPTIONS.map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={query.category === opt.id}
+                    onClick={() => handleCategoryChange(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="funding-arb-seg" role="group" aria-label="多腿执行方式">
@@ -1018,27 +1036,34 @@ export function FundingArbMultiLeg({
           {paramsError ? <p className="err funding-arb-scenario-note" role="alert">{paramsError}</p> : null}
         </form>
 
-        <p className="funding-arb-returns-guide">
-          硬约束：每个标的多空名义全局 1:1 配平（净敞口 = 0），且每所内部同时持有多空对冲相关性波动；默认优先排大容量、低 ADL 风险、高 FDV、低费率波动组合，并将单边有效杠杆低于 CrossEx 同口径基准的组合自动降权后置。
-        </p>
+        <div className="funding-arb-filter-row funding-arb-returns-guide">
+          <div className="funding-arb-seg" role="group" aria-label="多腿方案筛选">
+            <button type="button" aria-pressed={query.screen === 'all'} onClick={() => updateQuery({ screen: 'all' })}>全部 {view.kpi.totalCandidates}</button>
+            <button type="button" aria-pressed={query.screen === 'positive'} onClick={() => updateQuery({ screen: 'positive' })}>净额为正 {view.kpi.positiveCount}</button>
+            <button type="button" aria-pressed={query.screen === 'qualified'} onClick={() => updateQuery({ screen: 'qualified' })}>仅达标 {view.kpi.qualifiedCount}</button>
+          </div>
+          <span>保守净额取实时与 {view.query.window} 历史费差中的较低值，再扣往返成本。{view.query.execMode === 'maker' ? 'Maker 按零摩擦假设测算。' : ''}</span>
+          <span>达标要求保守净额为正、稳定度中等以上，排除反转、高 ADL 和利用率低于 CrossEx 的组合。</span>
+        </div>
 
         {view.rows.length === 0 ? (
           <TableEmpty>
-            当前筛选与减震约束下暂无可行 4/6/8 腿组合。可适当下调「最低减震 (%)」或清空「锚定标的」后重新求解。
+            {view.kpi.totalCandidates > 0
+              ? '当前筛选下没有匹配组合，切换到「全部」可查看未达标原因。'
+              : '当前筛选与减震约束下暂无多腿组合。'}
           </TableEmpty>
         ) : (
           <div className="table-wrap">
             <table className="data funding-arb-ml-table" aria-label="多腿资金费套利组合排行榜">
               <thead>
                 <tr>
-                  <th>组合拓扑 & 标的</th>
-                  <th>各所多空配比（每所多空兼备）</th>
-                  <th>综合评分</th>
-                  <th>资金利用率</th>
-                  <th>收益（净 ROE & 净额）</th>
-                  <th>开平磨损 & 回本</th>
-                  <th>稳定性 & 费率波动</th>
-                  <th>详情拆解</th>
+                  <th>标的与筛选结果</th>
+                  <th className="num">持有期净额与年化费差</th>
+                  <th>各所多空配比</th>
+                  <th className="num">综合评分</th>
+                  <th className="num">资金利用率</th>
+                  <th className="num">开平磨损与回本</th>
+                  <th>稳定性与费率波动</th>
                 </tr>
               </thead>
               <tbody>
@@ -1059,7 +1084,7 @@ export function FundingArbMultiLeg({
 
         <div className="funding-arb-pager">
           <span>
-            第 {view.query.page} / {Math.max(1, view.totalPages)} 页 · 共 {view.totalFiltered} 组可行多腿方案
+            第 {view.query.page} / {Math.max(1, view.totalPages)} 页 · 共 {view.totalFiltered} 组候选
           </span>
           <div className="funding-arb-actions">
             <button

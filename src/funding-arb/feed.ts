@@ -37,11 +37,12 @@ import {
 } from './hl-spot.ts';
 import { buildFundingArbSnapshot, snapshotExpiryAt, snapshotsDataEqual, type FundingArbRawPerpetualQuote } from './snapshot.ts';
 import { createVenueMatrix, matrixPauseReason, matrixValidUntil } from './venue-matrix.ts';
-import { solveMultiLegFundingArb } from './multi-leg-solver.ts';
+import { projectMultiLegView, solveMultiLegCandidates } from './multi-leg-solver.ts';
 import {
   normalizeMultiLegQuery,
   type FundingArbMultiLegView,
   type MultiLegAssetMetricsHint,
+  type MultiLegCandidateSet,
   type MultiLegCrossExCatalogItem,
   type MultiLegQuery,
   type MultiLegSolverFn,
@@ -177,7 +178,7 @@ export interface FundingArbFeedOptions {
   warmCrossExCatalog?: () => Promise<unknown>;
   /** 可选：零网络读取 TokenRegime 内存批量 OI / 24h 成交额 / CoinGecko 估值快照。 */
   tokenRegimeMetrics?: (at?: number) => FundingArbExternalMarketMetricsSnapshot | null | undefined;
-  /** 可选自定义多腿求解函数（默认使用 solveMultiLegFundingArb；支持确定性缓存/降级集成测试注入）。 */
+  /** 可注入未筛选、未分页的候选求解函数，用于缓存与降级集成测试。 */
   multiLegSolver?: MultiLegSolverFn;
 }
 
@@ -323,6 +324,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     snapshot: FundingArbMarketSnapshot;
     evalTs: number;
     validUntil: number;
+    candidates: MultiLegCandidateSet;
+    pageKey: string;
     view: FundingArbMultiLegView;
   }>();
   const alertFailureLoggedAt = new Map<string, number>();
@@ -1006,13 +1009,20 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const cxAtKey = freshCx ? freshCx.at : 0;
     const trSnap = options.tokenRegimeMetrics?.(ts) ?? null;
     const trRev = trSnap ? trSnap.revision : 0;
-    const queryKey = `${query.legCount}|${query.topology}|${query.category}|${query.venue}|${query.anchorSymbol}|${query.window}|${query.capitalUsd}|${query.maxLeverage}|${query.safetySigma}|${query.bufferPct}|${query.minVolReductionPct}|${query.holdingHours}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.slippageBps}|${query.minLegUsd}|${query.sort}|${query.page}|${query.pageSize}`;
+    // 限时搜索每次可能截断在不同位置。候选按求解参数缓存，每组只保留最近一页的序列化视图。
+    const { screen, sort, page, pageSize, ...solveQuery } = query;
+    const queryKey = JSON.stringify(solveQuery);
+    const pageKey = `${screen}|${sort}|${page}|${pageSize}`;
     const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     if (canCache) {
       const hit = cachedMultiLegViews.get(cacheKey);
       if (hit && hit.snapshot === rawSnapshot && ts >= hit.evalTs && ts <= hit.validUntil) {
         cachedMultiLegViews.delete(cacheKey);
         cachedMultiLegViews.set(cacheKey, hit);
+        if (hit.pageKey !== pageKey) {
+          hit.view = markImmutableView(projectMultiLegView(hit.candidates, query));
+          hit.pageKey = pageKey;
+        }
         return hit.view;
       }
     }
@@ -1108,8 +1118,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       return { openInterestUsd, volume24hUsd };
     };
 
-    const solver = options.multiLegSolver ?? solveMultiLegFundingArb;
-    const solved = solver(snapshot, query, {
+    const solver = options.multiLegSolver ?? solveMultiLegCandidates;
+    const candidates = solver(snapshot, solveQuery, {
       now: ts,
       alreadyAged: true,
       getLegSeries,
@@ -1122,7 +1132,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       storageAvailable: store.isAvailable(),
       storageError: store.storageError(),
     });
-    const built = markImmutableView<FundingArbMultiLegView>(solved);
+    const built = markImmutableView(projectMultiLegView(candidates, query));
     if (canCache) {
       const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
       let cxValidUntil = Infinity;
@@ -1149,7 +1159,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         const oldestKey = cachedMultiLegViews.keys().next().value;
         if (oldestKey !== undefined) cachedMultiLegViews.delete(oldestKey);
       }
-      cachedMultiLegViews.set(cacheKey, { snapshot: rawSnapshot, evalTs: ts, validUntil, view: built });
+      cachedMultiLegViews.set(cacheKey, { snapshot: rawSnapshot, evalTs: ts, validUntil, candidates, pageKey, view: built });
     } else {
       cachedMultiLegViews.clear();
     }

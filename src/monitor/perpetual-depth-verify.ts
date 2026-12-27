@@ -80,7 +80,22 @@ export interface PerpetualDepthVerifyOptions {
   readFx: (signal?: AbortSignal) => Promise<PerpetualFxSnapshot | null>;
   clock?: () => number;
   intervalMs?: number;
+  timeoutMs?: number;
   shouldDeferAuxiliary?: () => boolean;
+}
+
+const VERIFY_TIMEOUT_MS = 12_000;
+
+function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
 }
 
 function badRequest(message: string): Error {
@@ -170,6 +185,7 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
     readFx,
     clock = Date.now,
     intervalMs = TICK_MS,
+    timeoutMs = VERIFY_TIMEOUT_MS,
     shouldDeferAuxiliary = () => false,
   } = options;
 
@@ -295,12 +311,12 @@ export function createPerpetualDepthVerifyService(options: PerpetualDepthVerifyO
     }
 
     const previous = cache.get(cKey);
-    const signal = controller ? anySignal([controller.signal], 12_000) : new AbortController().signal;
+    const signal = controller ? anySignal([controller.signal], timeoutMs) : anySignal([], timeoutMs);
     try {
-      const fx = long.quoteCurrency === 'USDT' && short.quoteCurrency === 'USDT' ? null : await readFx(signal);
+      const fx = long.quoteCurrency === 'USDT' && short.quoteCurrency === 'USDT' ? null : await raceSignal(readFx(signal), signal);
       signal.throwIfAborted();
       if (!running || gen !== generation) return;
-      const books = await readBackgroundBooks([long, short], signal);
+      const books = await raceSignal(readBackgroundBooks([long, short], signal), signal);
       signal.throwIfAborted();
       if (!running || gen !== generation) return;
       if (books === null) {

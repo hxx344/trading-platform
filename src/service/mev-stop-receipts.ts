@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
-import { TRADE_REQUEST_CONFLICT_CODE } from '../trade-request.ts';
+import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
 import { domainRequestOwner, openDomainRequestJournal, type DomainRequest, type preflightRefusal } from './domain-request-journal.ts';
 
 type StoredMarker = { id: string; owner: string; session: string; at: number };
@@ -150,6 +150,23 @@ export function mevStopReceipts(file: string, now: () => number, report: (cause:
   }
   return {
     assertNotDeferredStop(request: DomainRequest): void { replay(request); },
+    pendingStatus(requestId: string, subject: string): TradeRequestResolution {
+      if (closed) return { state: 'unavailable' };
+      if (!pending.has(requestId)) {
+        try { load(requestId); }
+        catch (cause) {
+          if (!busy(cause)) report(cause);
+          return { state: 'unavailable' };
+        }
+      }
+      const marker = pending.get(requestId);
+      if (!marker || marker.owner !== domainRequestOwner(subject)) return { state: 'unknown' };
+      return {
+        state: 'accepted',
+        receipt: { reference: reference(marker.session), acceptedAt: marker.at },
+        result: { state: 'available', value: stopped() },
+      };
+    },
     async stop(request: DomainRequest, session: string,
       apply: () => unknown, refusal: (cause: unknown) => ReturnType<typeof preflightRefusal>) {
       let markerReadable = true;

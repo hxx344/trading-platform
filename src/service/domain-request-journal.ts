@@ -25,6 +25,7 @@ interface Refused {
 type Evidence = Accepted | Refused;
 
 export interface DomainRequestEditor {
+  markDispatched?(): void;
   record(reference: TradeRequestReceipt['reference'], value: unknown, acceptedAt?: number, index?: string): void;
 }
 
@@ -73,11 +74,13 @@ function prepareJournal(db: DatabaseSync) {
   const get = db.prepare(readRequestSql);
   const insert = db.prepare('INSERT OR IGNORE INTO domain_trade_requests (id, operation, owner, fingerprint) VALUES (?, ?, ?, ?)');
   const update = db.prepare('UPDATE domain_trade_requests SET reference_id = ?, accepted = ? WHERE id = ?');
+  const delPending = db.prepare('DELETE FROM domain_trade_requests WHERE id = ? AND accepted IS NULL');
   const related = db.prepare('SELECT id, operation, accepted FROM domain_trade_requests WHERE reference_id = ?');
   return {
     read: (id: string) => get.get(id) as Stored | undefined,
     insert,
     related,
+    removePending: (id: string) => delPending.run(id),
     save: (id: string, evidence: Evidence) => update.run('receipt' in evidence ? evidence.index ?? evidence.receipt.reference.id : null, JSON.stringify(evidence), id),
   };
 }
@@ -132,9 +135,14 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       return options.replay ? options.replay() : recorded.value as T;
     }
     let acceptanceWritten = false;
+    let dispatched = false;
     try {
       return await perform({
+        markDispatched() {
+          dispatched = true;
+        },
         record(reference, value, acceptedAt = Date.now(), index) {
+          dispatched = true;
           const recorded = decision(statements.read(requestId));
           if (recorded && (!('receipt' in recorded) || recorded.receipt.reference.kind !== reference.kind || recorded.receipt.reference.id !== reference.id || recorded.index !== index)) {
             throw new Error('交易回执的业务引用已变化');
@@ -148,6 +156,9 @@ export function openDomainRequestJournal(db: DatabaseSync) {
       const refusal = !acceptanceWritten ? options.refusal?.(cause) : undefined;
       if (refusal) {
         try { statements.save(requestId, refusal); }
+        catch (error) { options.onStorageError?.(error); }
+      } else if (!acceptanceWritten && !dispatched) {
+        try { statements.removePending(requestId); }
         catch (error) { options.onStorageError?.(error); }
       }
       throw cause;

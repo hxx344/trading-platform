@@ -60,8 +60,12 @@ const VIEW_DESCRIPTIONS: Record<View, string> = { overview: '实时估值与手�
 type Filter = 'all' | 'auto' | 'manual';
 const FILTERS: { id: Filter; label: string }[] = [{ id: 'all', label: '全部资产' }, { id: 'auto', label: '自动更新' }, { id: 'manual', label: '手动维护' }];
 
-export function AssetPage({ onExpired }: { onExpired: () => void }) {
-  const [view, setView] = useState<View>('overview');
+export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>; onExpired: () => void }) {
+  const [view, setView] = useState<View>(() => tab ?? 'overview');
+  useEffect(() => {
+    if (tab !== undefined) setView(tab);
+    else if (location.hash === '#/asset' || location.hash === '#/asset/' || location.hash === '#/asset/overview') setView('overview');
+  }, [tab]);
   const [connecting, setConnecting] = useState<CardExchange | null>(null);
   const state = useLiveResource<AssetState>(ASSET_STATE_PATH, { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, onExpired });
   const imported = state.data?.imported === true;
@@ -102,7 +106,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const [importOpen, setImportOpen] = useState(false), [gate] = useState(importGate);
   const importOpenRef = useRef(importOpen);
   importOpenRef.current = importOpen;
-  const toggleImport = (open: boolean) => { importOpenRef.current = open; setImportOpen(open); if (open) writer.clear(); };
+  const toggleImport = (open: boolean) => { importOpenRef.current = open; if (open) writer.stopSync(); setImportOpen(open); if (open) writer.clear(); };
   // The panel goes with the example notice (a workbench re-import made the ledger personal) and does not come back with it.
   const showsExample = ledger.data?.ledger?.dataKind === 'example';
   useEffect(() => { if (!showsExample) { importOpenRef.current = false; setImportOpen(false); } }, [showsExample]);
@@ -115,11 +119,17 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
     return () => loop.stop();
   }, [imported, gate]);
 
-  const navigate = useCallback((next: View) => { setView(next); importOpenRef.current = false; setImportOpen(false); if (next !== 'connections') setConnecting(null); window.scrollTo({ top: 0 }); }, []);
+  const syncAssetHash = (next: View) => {
+    if (location.hash === '#/asset' || location.hash.startsWith('#/asset/')) {
+      const target = next === 'overview' ? '#/asset' : `#/asset/${next}`;
+      if (location.hash !== target) location.hash = target;
+    }
+  };
+  const navigate = useCallback((next: View) => { setView(next); syncAssetHash(next); importOpenRef.current = false; setImportOpen(false); if (next !== 'connections') setConnecting(null); window.scrollTo({ top: 0 }); }, []);
   const goHistory = useCallback(() => navigate('history'), [navigate]);
   const goWithdrawals = useCallback(() => navigate('withdrawals'), [navigate]);
   const goShield = useCallback(() => navigate('shield'), [navigate]);
-  const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); importOpenRef.current = false; setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
+  const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); syncAssetHash('connections'); importOpenRef.current = false; setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
   const onVarSessionChanged = useCallback(() => { void state.refresh(); void refreshLedger(); void refreshHistory(); }, [state.refresh, refreshLedger, refreshHistory]);
 
   const stateError = readFailure(state), ledgerError = readFailure(ledger);
@@ -175,21 +185,22 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const historyError = readFailure(history) ?? (history.data && !matched ? '账本已变更，等待匹配的历史记录。' : null);
   const summary = data?.summary;
   return <div className="asset-desk">
+    <div className="ledger-head">
+      <h1 className="ledger-title">资产账本</h1>
+      <nav className="ledger-tabs" aria-label="资产账本">{VIEWS.map(({ id, label }) => <button type="button" key={id} aria-current={view === id ? 'page' : undefined} onClick={() => navigate(id)}>{label}{counts[id] ? <span className="count-chip">{counts[id]}</span> : null}</button>)}</nav>
+      <div className="ledger-head-meta">
+        {writer.autoSyncing ? <span className="sync-pill" role="status" aria-live="polite"><RefreshCw size={12} className="loading-spin" aria-hidden="true" />后台同步中…</span> : null}
+        <span className="workspace-date">导入于 {fullStamp(info.importedAt)} · 北京时间</span>
+        <button type="button" className="icon-button" aria-label="账本来源与同步说明" aria-expanded={showSource} onClick={() => setShowSource(!showSource)}><Info size={16} aria-hidden="true" /></button>
+        <button type="button" className="button refresh-assets" aria-label={writer.syncing ? '正在更新' : '刷新资产'} title={writer.busy ? '正在执行账本操作' : importOpen ? '请先关闭原表导入面板' : writer.autoSyncing ? '后台正在自动同步，点击立即重新刷新' : undefined} disabled={writer.busy || importOpen} onClick={() => void writer.sync(true)}><RefreshCw size={15} className={writer.syncing ? 'loading-spin' : undefined} aria-hidden="true" /><span>{writer.syncing ? '正在更新' : '刷新资产'}</span></button>
+      </div>
+    </div>
     {view === 'overview' && summary && data?.ledger ? <section className="panel ledger-kpis" aria-label="资产汇总">
       <div className="kpi hero"><div className="kpi-label">表内总额 <span>USD · 含累计出金{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.adjusted)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.measures.adjusted * data.ledger.fx)}</p></div>
       <div className="kpi"><div className="kpi-label">实际持有资产 <span>USD{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.held)}</div><p className="kpi-sub">表内总额减去累计出金</p></div>
       <div className="kpi"><div className="kpi-label">累计出金 <span>USD{summary.withdrawals.partial ? ' · 部分金额' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.withdrawn)}</div><p className="kpi-sub"><button type="button" className="text-button" onClick={goWithdrawals}>管理出金记录</button></p></div>
       {matched ? <AssetChange trend={trend} range={range} /> : null}
     </section> : null}
-    <div className="ledger-head">
-      <h1 className="ledger-title">资产账本</h1>
-      <nav className="ledger-tabs" aria-label="资产账本">{VIEWS.map(({ id, label }) => <button type="button" key={id} aria-current={view === id ? 'page' : undefined} onClick={() => navigate(id)}>{label}{counts[id] ? <span className="count-chip">{counts[id]}</span> : null}</button>)}</nav>
-      <div className="ledger-head-meta">
-        <span className="workspace-date">导入于 {fullStamp(info.importedAt)} · 北京时间</span>
-        <button type="button" className="icon-button" aria-label="账本来源与同步说明" aria-expanded={showSource} onClick={() => setShowSource(!showSource)}><Info size={16} aria-hidden="true" /></button>
-        <button type="button" className="button refresh-assets" aria-label={writer.syncing ? '正在更新' : '刷新资产'} disabled={writer.busy || importOpen} onClick={() => void writer.sync(true)}><RefreshCw size={15} className={writer.syncing ? 'loading-spin' : undefined} aria-hidden="true" /><span>{writer.syncing ? '正在更新' : '刷新资产'}</span></button>
-      </div>
-    </div>
     {alerts.length ? <div className="ledger-strip"><span className="strip-title"><TriangleAlert size={14} aria-hidden="true" />{alerts.length} 项提醒</span>{alerts.map(item => <span key={item.key} className={'strip-item ' + item.tone} role={item.role}>{item.text}</span>)}</div> : null}
     <div className="page">
       {showSource ? <div className="notice info" role="status"><Info size={15} aria-hidden="true" /><div>账本于 {fullStamp(info.importedAt)} 从工作台导入（工作台用户 {info.source?.owner ?? '—'}，资产 {info.assets} 行、日快照 {info.snapshots.count} 份）。页面打开时每 60 秒同步交易所余额、行情单价与人民币汇率；编辑、出金与资金流登记保存在本服务的账本。重新导入会整体替换本服务的账本，本页做过的修改一并被覆盖。</div></div> : null}
@@ -214,24 +225,32 @@ type LoadedLedger = AssetLedgerView & { ledger: NonNullable<AssetLedgerView['led
 const SAVED_MS = 4_000;
 const isLedgerView = (value: unknown): value is AssetLedgerView => !!value && typeof value === 'object' && 'imported' in value && 'ledger' in value;
 
-type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; syncError: string; sync: (manual: boolean) => Promise<void>; stopSync: () => void };
+type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; autoSyncing: boolean; syncError: string; sync: (manual: boolean) => Promise<void>; stopSync: () => void };
 
 function useWriter({ generation, onExpired, onLedger, onWritten }: { generation: string; onExpired: () => void; onLedger: (view: AssetLedgerView) => void; onWritten: (committed: boolean) => void }): PageWriter {
   // The error belongs to the form whose path failed, so another open form does not show it too.
   const [busy, setBusy] = useState(false), [error, setError] = useState<{ path: string; text: string } | null>(null), [saved, setSaved] = useState(''), [writes, setWrites] = useState(0);
-  const [syncing, setSyncing] = useState(false), [syncError, setSyncError] = useState('');
+  const [syncing, setSyncing] = useState(false), [autoSyncing, setAutoSyncing] = useState(false), [syncError, setSyncError] = useState('');
   const active = useRef(generation);
   useLayoutEffect(() => { active.current = generation; }, [generation]);
-  const running = useRef(false), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), syncRequest = useRef<AbortController | null>(null);
+  const running = useRef(false), autoSyncController = useRef<AbortController | null>(null), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), syncRequest = useRef<AbortController | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); syncRequest.current?.abort(); }; }, []);
   const flash = useCallback((text: string) => { setSaved(text); clearTimeout(timer.current); timer.current = setTimeout(() => { if (mounted.current) setSaved(''); }, SAVED_MS); }, []);
   const clear = useCallback(() => setError(null), []);
   const errorOf = useCallback((...paths: string[]) => error && paths.includes(error.path) ? error.text : '', [error]);
+  const abortAutoSync = useCallback(() => {
+    if (autoSyncController.current) {
+      autoSyncController.current.abort();
+      autoSyncController.current = null;
+      if (mounted.current) setAutoSyncing(false);
+    }
+  }, []);
   const run = useCallback(async <T,>(path: string, body: object, done: (result: T) => void, options: WriteOptions<T> = {}) => {
     if (running.current) {
       if (options.preview) setError({ path, text: '账本正在保存其他修改，请在保存完成后重新选择文件。' });
       return;
     }
+    abortAutoSync();
     running.current = true; setBusy(true); setError(null); setSaved('');
     const replaced = () => {
       if (generation && generation === active.current) return false;
@@ -275,9 +294,16 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
    */
   const sync = useCallback(async (manual: boolean) => {
     if (running.current) return;
-    running.current = true; setBusy(true); setSyncing(manual);
-    if (manual) { setError(null); setSaved(''); }
+    if (!manual && autoSyncController.current) return;
+    if (manual) {
+      abortAutoSync();
+      running.current = true; setBusy(true); setSyncing(true);
+      setError(null); setSaved('');
+    } else {
+      setAutoSyncing(true);
+    }
     const request = new AbortController(); syncRequest.current = request;
+    if (!manual) autoSyncController.current = request;
     try {
       const result = await api<unknown>(SYNC_PATH, { body: {}, timeoutMs: SYNC_TIMEOUT_MS, signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
@@ -296,13 +322,18 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
       onWritten(false);
     } finally {
       if (syncRequest.current === request) syncRequest.current = null;
-      running.current = false;
-      if (mounted.current) { setBusy(false); setSyncing(false); }
+      if (autoSyncController.current === request) autoSyncController.current = null;
+      if (manual) {
+        running.current = false;
+        if (mounted.current) { setBusy(false); setSyncing(false); }
+      } else if (mounted.current && !autoSyncController.current) {
+        setAutoSyncing(false);
+      }
     }
-  }, [generation, onExpired, onLedger, onWritten, flash]);
-  const stopSync = useCallback(() => syncRequest.current?.abort(), []);
+  }, [generation, onExpired, onLedger, onWritten, flash, abortAutoSync]);
+  const stopSync = useCallback(() => { abortAutoSync(); syncRequest.current?.abort(); }, [abortAutoSync]);
   const conflict = errorOf('');
-  return useMemo(() => ({ generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync }), [generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync]);
+  return useMemo(() => ({ generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, autoSyncing, syncError, sync, stopSync }), [generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, autoSyncing, syncError, sync, stopSync]);
 }
 
 /** The workbench's 编辑 dialog as a panel: quantity, price (fixed for market rows) and the value it gives. */
@@ -561,7 +592,7 @@ function Withdrawals({ view, today, error, writer }: { view: AssetWithdrawalsVie
     {removing ? <section className="panel edit-panel" aria-label="删除出金记录">
       <h2>删除出金记录</h2><p className="help">删除 {removing.date} 的 $ {zhMoney(removing.amount)} 出金后，相关调整曲线会重新计算，账户余额保持不变。</p>
       {writer.errorOf('/api/asset/withdrawals/delete') ? <p className="error-text" role="alert">{writer.errorOf('/api/asset/withdrawals/delete')}</p> : null}
-      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={() => setRemoving(null)}>取消</button><button type="button" className="button primary" disabled={writer.busy} onClick={() => void writer.run('/api/asset/withdrawals/delete', { id: removing.id }, () => setRemoving(null))}>{writer.busy ? '正在删除' : '确认删除'}</button></div>
+      <div className="form-actions"><button type="button" className="button" disabled={writer.busy} onClick={() => setRemoving(null)}>取消</button><button type="button" className="button danger" disabled={writer.busy} onClick={() => void writer.run('/api/asset/withdrawals/delete', { id: removing.id }, () => setRemoving(null))}>{writer.busy ? '正在删除' : '确认删除'}</button></div>
     </section> : null}
     <section className="panel holdings">
       <div className="holdings-heading"><h2>新增出金记录 <span className="count-chip">{rows.length}</span></h2><p className="help">金额使用出金时的美元价值；账户间内部转账不记出金。</p><button type="button" className="button primary" disabled={writer.busy} onClick={() => open()}><Plus size={15} aria-hidden="true" />登记出金</button></div>

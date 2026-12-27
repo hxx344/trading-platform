@@ -46,3 +46,51 @@ test('M-5e1 持仓跟踪：带 monitor=perpetual 与 perpView=positions，去掉
   assert.equal(linkedMonitorTab(positions.href), 'perpetual');
   assert.equal(perpetualWorkspaceLink(positions.href, 'opportunities'), 'https://tp.local/?lang=zh#/monitor');
 });
+
+test('#104 P2 & P3: createPerpetualDisplay.takePending 取消隐藏期待发定时器并保留缓存帧；粘性列阴影令牌与 Apyx 部署局部 LazyBoundary 对齐', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const { createPerpetualDisplay } = await import('../../src/monitor-perpetual/perpetual-display.ts');
+
+  let clock = 1_000;
+  const scheduled = [];
+  const cancelled = [];
+  const published = [];
+  const display = createPerpetualDisplay({
+    onData: snap => published.push(snap),
+    now: () => clock,
+    schedule: (cb, ms) => { const id = { cb, ms }; scheduled.push(id); return id; },
+    cancel: id => cancelled.push(id),
+  });
+
+  const snap1 = { generatedAt: 1, streamId: 's1', quotes: [] };
+  const snap2 = { generatedAt: 2, streamId: 's1', quotes: [] };
+  display.accept(snap1); // 首次立即发布
+  assert.equal(published.length, 1);
+  clock += 50; // < 200ms 节流期
+  display.accept(snap2);
+  assert.equal(scheduled.length, 1, '第 2 帧进入 200ms 节流定时器');
+  assert.equal(published.length, 1);
+
+  // 切后台时 takePending 立即取消定时器并取出未发布帧，防止隐藏期间触发 React 提交
+  const taken = display.takePending();
+  assert.strictEqual(taken, snap2);
+  assert.equal(cancelled.length, 1);
+  assert.equal(display.takePending(), null);
+
+  const feedSrc = readFileSync(fileURLToPath(new URL('../../src/monitor-perpetual/use-perpetual-feed.ts', import.meta.url)), 'utf8');
+  assert.match(feedSrc, /hiddenConnection/);
+  assert.match(feedSrc, /hiddenError/);
+  assert.match(feedSrc, /publisher\.takePending\(\)/);
+
+  const walletTabSrc = readFileSync(fileURLToPath(new URL('../../src/ApyxWalletTab.tsx', import.meta.url)), 'utf8');
+  const loopBindSrc = readFileSync(fileURLToPath(new URL('../../src/apyx-loop/FlashLoopBindSection.tsx', import.meta.url)), 'utf8');
+  assert.match(walletTabSrc, /<LazyBoundary what="金库一键部署面板"/);
+  assert.match(loopBindSrc, /<LazyBoundary what="金库一键部署面板"/);
+
+  const tokensCss = readFileSync(fileURLToPath(new URL('../../src/tokens.css', import.meta.url)), 'utf8');
+  const spreadCss = readFileSync(fileURLToPath(new URL('../../src/monitor-perpetual/spread-monitor.css', import.meta.url)), 'utf8');
+  assert.match(tokensCss, /--shadow-sticky-left:/);
+  assert.match(spreadCss, /var\(--shadow-sticky-left\)/);
+  assert.doesNotMatch(spreadCss, /rgba\(0,\s*0,\s*0,\s*\.55\)/);
+});

@@ -1,6 +1,6 @@
 /* 日志页专用懒加载样式（随 LogsPage 按需加载，index.css 0 增量，0 内联 style）。 */
 .logs-panel .section-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);padding:12px 16px;border-bottom:1px solid var(--surface-4)}
-.logs-panel .section-head h1{font-size:1.0625rem}
+.logs-panel .section-head h1{font-size:1.25rem;font-weight:650}
 .logs-head-actions{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-sm)}
 .logs-toolbar{display:flex;flex-direction:column;gap:var(--space-sm);padding:var(--space-md) 16px 0}
 .logs-filter-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-sm)}

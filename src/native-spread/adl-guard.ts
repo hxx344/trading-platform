@@ -697,6 +697,99 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       .run(incident.id, incident.pairKey, incident.status, incident.createdAt, incident.updatedAt, JSON.stringify(incident));
   }
 
+  // Incremental zero-migration watermark indexes for operations.remoteId and jobs.updated_at (Perf #7a).
+  let opThroughRowid = 0;
+  const unsettledOpRowids = new Set<number>();
+  const remoteIdRowids = new Map<string, Set<number>>();
+  let opStmts: {
+    maxRowid: ReturnType<typeof db.prepare>;
+    unsettled: ReturnType<typeof db.prepare>;
+    byRowid: ReturnType<typeof db.prepare>;
+    delta: ReturnType<typeof db.prepare>;
+  } | null = null;
+
+  function addRemoteIdIndex(remoteId: unknown, rowid: number): void {
+    if (typeof remoteId !== 'string' || remoteId.length === 0) return;
+    let bucket = remoteIdRowids.get(remoteId);
+    if (!bucket) {
+      bucket = new Set();
+      remoteIdRowids.set(remoteId, bucket);
+    }
+    bucket.add(rowid);
+  }
+
+  function hasKnownOperationRemoteId(eventRemoteId: string): boolean {
+    if (db.isTransaction) {
+      const hit = db.prepare("SELECT json_extract(json, '$.remoteId') AS rid FROM operations WHERE json_extract(json, '$.remoteId') = ? LIMIT 1").get(eventRemoteId) as { rid: string | null } | undefined;
+      return Boolean(hit?.rid);
+    }
+    opStmts ??= {
+      maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM operations'),
+      unsettled: db.prepare("SELECT rowid, json_extract(json, '$.remoteId') AS rid FROM operations WHERE settled = 0"),
+      byRowid: db.prepare("SELECT settled, json_extract(json, '$.remoteId') AS rid FROM operations WHERE rowid = ?"),
+      delta: db.prepare("SELECT rowid, settled, json_extract(json, '$.remoteId') AS rid FROM operations WHERE rowid > ? AND rowid <= ?"),
+    };
+    const maxRowid = Number((opStmts.maxRowid.get() as { m: number }).m);
+    if (maxRowid < opThroughRowid) {
+      opThroughRowid = 0;
+      unsettledOpRowids.clear();
+      remoteIdRowids.clear();
+    }
+    for (const rid of [...unsettledOpRowids]) {
+      const row = opStmts.byRowid.get(rid) as { settled: number; rid: string | null } | undefined;
+      if (!row) {
+        unsettledOpRowids.delete(rid);
+        continue;
+      }
+      addRemoteIdIndex(row.rid, rid);
+      if (Number(row.settled) !== 0) unsettledOpRowids.delete(rid);
+    }
+    for (const row of opStmts.unsettled.all() as { rowid: number; rid: string | null }[]) {
+      const rid = Number(row.rowid);
+      unsettledOpRowids.add(rid);
+      addRemoteIdIndex(row.rid, rid);
+    }
+    if (maxRowid > opThroughRowid) {
+      const rows = opStmts.delta.all(opThroughRowid, maxRowid) as { rowid: number; settled: number; rid: string | null }[];
+      for (const row of rows) {
+        const rid = Number(row.rowid);
+        if (Number(row.settled) === 0) unsettledOpRowids.add(rid);
+        addRemoteIdIndex(row.rid, rid);
+      }
+      opThroughRowid = maxRowid;
+    }
+    const candidates = remoteIdRowids.get(eventRemoteId);
+    if (!candidates || candidates.size === 0) return false;
+    for (const rid of [...candidates]) {
+      const row = opStmts.byRowid.get(rid) as { settled: number; rid: string | null } | undefined;
+      if (row?.rid === eventRemoteId) return true;
+      candidates.delete(rid);
+    }
+    if (candidates.size === 0) remoteIdRowids.delete(eventRemoteId);
+    return false;
+  }
+
+  let jobThroughRowid = 0;
+  const openJobRowids = new Set<number>();
+  const latestSettledByLeg = new Map<string, { rowid: number; updatedAt: number }>();
+  let jobStmts: {
+    hasCreatedAt: boolean;
+    maxRowid: ReturnType<typeof db.prepare>;
+    unfinished: ReturnType<typeof db.prepare>;
+    byRowid: ReturnType<typeof db.prepare>;
+    delta: ReturnType<typeof db.prepare>;
+    boundedFallback: ReturnType<typeof db.prepare>;
+  } | null = null;
+
+  function recordSettledLeg(accountKeyVal: unknown, symbolVal: unknown, rowid: number, updatedAt: number): void {
+    if (typeof accountKeyVal !== 'string' || !accountKeyVal || typeof symbolVal !== 'string' || !symbolVal) return;
+    const key = `${accountKeyVal}\0${symbolVal}`;
+    const prev = latestSettledByLeg.get(key);
+    if (!prev || updatedAt >= prev.updatedAt) {
+      latestSettledByLeg.set(key, { rowid, updatedAt });
+    }
+  }
+
   function hasLocalExecutorActivity(symbol: string, shortKey: string, longKey: string, eventClientOrderId?: string | null, eventRemoteId?: string | null): {
     hasJob: boolean;
     hasLock: boolean;
@@ -718,20 +811,93 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const hit = db.prepare('SELECT client_order_id FROM operations WHERE client_order_id = ? LIMIT 1').get(eventClientOrderId) as { client_order_id: string } | undefined;
       if (hit) knownClientIds.add(hit.client_order_id);
     }
-    if (eventRemoteId) {
-      const hit = db.prepare("SELECT json_extract(json, '$.remoteId') AS rid FROM operations WHERE json_extract(json, '$.remoteId') = ? LIMIT 1").get(eventRemoteId) as { rid: string | null } | undefined;
-      if (hit?.rid) knownRemoteIds.add(hit.rid);
+    if (eventRemoteId && hasKnownOperationRemoteId(eventRemoteId)) {
+      knownRemoteIds.add(eventRemoteId);
     }
     return { hasJob, hasLock, knownClientIds, knownRemoteIds };
   }
 
   function hasLocalSettledJobSince(symbol: string, shortKey: string, longKey: string, sinceMs: number): boolean {
-    return Boolean(
-      db.prepare(`SELECT 1 FROM jobs WHERE final = 1 AND updated_at >= ? AND (
-        (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
-        OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
-      ) LIMIT 1`).get(sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey),
+    if (!jobStmts) {
+      const jobCols = db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>;
+      const hasCreatedAt = jobCols.some(col => col.name === 'created_at');
+      jobStmts = {
+        hasCreatedAt,
+        maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM jobs'),
+        unfinished: db.prepare('SELECT rowid FROM jobs WHERE final = 0'),
+        byRowid: db.prepare(`SELECT final, updated_at,
+          json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+          json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+          FROM jobs WHERE rowid = ?`),
+        delta: db.prepare(`SELECT rowid, final, updated_at,
+          json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+          json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+          FROM jobs WHERE rowid > ? AND rowid <= ?`),
+        boundedFallback: db.prepare(`SELECT 1 FROM jobs WHERE ${hasCreatedAt ? 'created_at >= ? AND ' : ''}final = 1 AND updated_at >= ? AND (
+          (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
+          OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
+        ) LIMIT 1`),
+      };
+    }
+    const createdFloor = sinceMs - 7 * 86_400_000;
+    const runBoundedFallback = () => Boolean(
+      jobStmts!.hasCreatedAt
+        ? jobStmts!.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey)
+        : jobStmts!.boundedFallback.get(sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey),
     );
+    if (db.isTransaction) {
+      return runBoundedFallback();
+    }
+    const maxRowid = Number((jobStmts.maxRowid.get() as { m: number }).m);
+    if (maxRowid < jobThroughRowid) {
+      jobThroughRowid = 0;
+      openJobRowids.clear();
+      latestSettledByLeg.clear();
+    }
+    for (const rid of [...openJobRowids]) {
+      const row = jobStmts.byRowid.get(rid) as {
+        final: number; updated_at: number; a0: unknown; s0: unknown; a1: unknown; s1: unknown;
+      } | undefined;
+      if (!row) {
+        openJobRowids.delete(rid);
+        continue;
+      }
+      if (Number(row.final) !== 0) {
+        openJobRowids.delete(rid);
+        const ts = Number(row.updated_at);
+        recordSettledLeg(row.a0, row.s0, rid, ts);
+        recordSettledLeg(row.a1, row.s1, rid, ts);
+      }
+    }
+    for (const row of jobStmts.unfinished.all() as { rowid: number }[]) {
+      openJobRowids.add(Number(row.rowid));
+    }
+    if (maxRowid > jobThroughRowid) {
+      const rows = jobStmts.delta.all(jobThroughRowid, maxRowid) as {
+        rowid: number; final: number; updated_at: number; a0: unknown; s0: unknown; a1: unknown; s1: unknown;
+      }[];
+      for (const row of rows) {
+        const rid = Number(row.rowid);
+        if (Number(row.final) === 0) {
+          openJobRowids.add(rid);
+        } else {
+          const ts = Number(row.updated_at);
+          recordSettledLeg(row.a0, row.s0, rid, ts);
+          recordSettledLeg(row.a1, row.s1, rid, ts);
+        }
+      }
+      jobThroughRowid = maxRowid;
+    }
+    for (const accountKeyVal of [shortKey, longKey]) {
+      const legKey = `${accountKeyVal}\0${symbol}`;
+      const hit = latestSettledByLeg.get(legKey);
+      if (!hit || hit.updatedAt < sinceMs) continue;
+      const verified = jobStmts.byRowid.get(hit.rowid) as { final: number; updated_at: number } | undefined;
+      if (verified && Number(verified.final) === 1 && Number(verified.updated_at) >= sinceMs) return true;
+      latestSettledByLeg.delete(legKey);
+      if (runBoundedFallback()) return true;
+    }
+    return false;
   }
 
   function noteLocalJobSettled(legs: readonly { accountKey: string; symbol: string }[]): void {
@@ -1367,8 +1533,54 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     if (advanceError !== null) throw advanceError;
   }
 
+  interface ActiveRulePairOwner {
+    pairKey: string;
+    symbol: string;
+    longVenue: Venue;
+    shortVenue: Venue;
+    longAccountKey: string;
+    shortAccountKey: string;
+  }
+
+  function readActiveRulePairOwners(): Map<string, ActiveRulePairOwner[]> {
+    const map = new Map<string, ActiveRulePairOwner[]>();
+    try {
+      const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+      if (!hasRules) return map;
+      const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
+      for (const row of rows) {
+        if (typeof row.json !== 'string') continue;
+        const parsed = JSON.parse(row.json) as {
+          held?: unknown;
+          ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown; firstLegMaker?: unknown; makerLeadSide?: unknown };
+          principals?: readonly { accountKey?: unknown }[];
+        };
+        const t = parsed.ticket;
+        if (!t || typeof t.symbol !== 'string' || typeof t.longVenue !== 'string' || typeof t.shortVenue !== 'string') continue;
+        if (typeof parsed.held === 'string' && cmp(parsed.held, '0') <= 0) continue;
+        if (!Array.isArray(parsed.principals) || parsed.principals.length < 2) continue;
+        const p0 = typeof parsed.principals[0]?.accountKey === 'string' ? parsed.principals[0].accountKey : '';
+        const p1 = typeof parsed.principals[1]?.accountKey === 'string' ? parsed.principals[1].accountKey : '';
+        if (!p0 || !p1) continue;
+        const longVenue = t.longVenue as Venue;
+        const shortVenue = t.shortVenue as Venue;
+        const longAccountKey = p0.startsWith(`${longVenue}:`) ? p0 : (p1.startsWith(`${longVenue}:`) ? p1 : '');
+        const shortAccountKey = p1.startsWith(`${shortVenue}:`) ? p1 : (p0.startsWith(`${shortVenue}:`) ? p0 : '');
+        if (!longAccountKey || !shortAccountKey) continue;
+        const pKey = pairKeyOf(t.symbol, longVenue, shortVenue);
+        const bucket = map.get(pKey) ?? [];
+        bucket.push({ pairKey: pKey, symbol: t.symbol, longVenue, shortVenue, longAccountKey, shortAccountKey });
+        map.set(pKey, bucket);
+      }
+    } catch {
+      // ignore parse errors in auxiliary baseline retention
+    }
+    return map;
+  }
+
   async function inspectBaselines(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!bound.length || bound.some(slot => slot.positions.data === null || slot.positions.error !== null)) return;
+    const ruleOwnersByPair = readActiveRulePairOwners();
 
     type LegRow = {
       venue: Venue;
@@ -1406,7 +1618,13 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const longVenue = longVenueRaw as Venue, shortVenue = shortVenueRaw as Venue;
       const shortSlot = bound.find(s => s.binding.venue === shortVenue && accountKey(s.binding) === prev.shortAccountKey);
       const longSlot = bound.find(s => s.binding.venue === longVenue && accountKey(s.binding) === prev.longAccountKey);
-      if (!shortSlot || !longSlot) { baselines.delete(pKey); continue; }
+      if (!shortSlot || !longSlot) {
+        const ownedByActiveRule = (ruleOwnersByPair.get(pKey) ?? []).some(
+          r => r.shortAccountKey === prev.shortAccountKey && r.longAccountKey === prev.longAccountKey,
+        );
+        if (!ownedByActiveRule) baselines.delete(pKey);
+        continue;
+      }
       const shortRow = (shortSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'short');
       const longRow = (longSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'long');
       const curShortQty = shortRow?.quantity ?? '0';
@@ -1476,6 +1694,34 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         });
       } else {
         baselines.delete(pKey);
+      }
+    }
+
+    // 优先按活动 native_spread_rules 的 principals[].accountKey 锚定规则持仓基线（不受同标的跨场所多仓干扰）。
+    for (const [pKey, owners] of ruleOwnersByPair.entries()) {
+      if (baselines.has(pKey)) continue;
+      for (const owner of owners) {
+        const rows = bySymbol.get(owner.symbol) ?? [];
+        const l = rows.find(r => r.side === 'long' && r.venue === owner.longVenue && r.accountKey === owner.longAccountKey);
+        const s = rows.find(r => r.side === 'short' && r.venue === owner.shortVenue && r.accountKey === owner.shortAccountKey);
+        if (!l || !s) continue;
+        const local = hasLocalExecutorActivity(owner.symbol, s.accountKey, l.accountKey);
+        if (local.hasJob || local.hasLock) continue;
+        const effLongQty = subtractManualLong(l.quantity, readManualLongQuantity(l.accountKey, l.venue, owner.symbol));
+        if (cmp(effLongQty, '0') <= 0) continue;
+        baselines.set(pKey, {
+          shortAccountKey: s.accountKey,
+          longAccountKey: l.accountKey,
+          rawShortQuantity: s.quantity,
+          rawLongQuantity: l.quantity,
+          pairedQuantity: min(s.quantity, effLongQty),
+          longQuantity: effLongQty,
+          shortUnrealizedPnl: s.unrealizedPnl,
+          shortEntryPrice: s.entryPrice,
+          shortMarkPrice: s.markPrice,
+          observedAt: now(),
+        });
+        break;
       }
     }
 

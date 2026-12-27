@@ -10,7 +10,7 @@ import { validTradeRequestId } from '../trade-request.ts';
 import { scaleBigInt } from './abi.ts';
 import { keccak256 } from '../aster/eip712.ts';
 import { bytesOf, hexOf, isAddress, lower, minimalBytes, rlpEncode } from '../mev/codec.ts';
-import type { DailyRealizedRow } from './daily-realized.ts';
+import { dailyRealizedRow, type DailyRealizedRow } from './daily-realized.ts';
 import type { ApyxReceiptSearch, CowFinalizedFill } from './wallet.ts';
 import { verifiedKyberCancelKey } from './kyber-finality.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
@@ -361,6 +361,7 @@ export class ApyxExecStore {
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 67108864;
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;
@@ -2548,12 +2549,12 @@ export class ApyxExecStore {
 
   /** [from, until) 内结清的实盘仓净额聚合。待核对仓写入 closed_at 时已完成退出，同样计入。 */
   liveRealizedBetween(from: number, until: number): DailyRealizedRow {
-    return this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usd) AS unpriced, 0 AS reclosed,
+    return dailyRealizedRow(this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usd) AS unpriced, 0 AS reclosed,
         COALESCE(SUM(realized_pnl_usd), 0) AS net,
         (SELECT COUNT(*) FROM apyx_positions WHERE mode = 'live' AND status <> 'closed' AND closed_at IS NULL
           AND (CAST(apx_sold_raw AS REAL) > 0 OR CAST(exit_usdc_raw AS REAL) > 0 OR CAST(unwound_strc_qty AS REAL) > 0)) AS exiting
       FROM apyx_positions WHERE mode = 'live' AND status IN ('closed', 'attention') AND closed_at >= ? AND closed_at < ?`)
-      .get(from, until) as unknown as DailyRealizedRow;
+      .get(from, until));
   }
 
   // ---- Hedges ----

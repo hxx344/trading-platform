@@ -1,5 +1,34 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
+## 交易、杠杆与策略参数一起验证（2026-12-28，R3）
+
+[独立审查与验证记录](reviews/2026-12-28-trading-setup.md)
+
+- 在日常交易、CrossEx 调杠杆或支持的策略编辑弹窗中，可主动勾选「同时验证交易、调杠杆和改策略」。只输入一次动态码、恢复码或登录密码。未勾选沿用单项校验。只继续当前已确认的请求，后续操作仍须各自确认。同一页面内交易和策略各 5 分钟，杠杆 30 分钟，使用不续期。另选交易模式才会按原规则开启最长 6 小时的日常交易授权，刷新后杠杆和策略仍需重验。
+- `src/security/step-up-scope.ts` 按规范路径和动作限定范围，`src/security/http.ts`、`step-up.ts`、`types.ts` 处理一次验证与分开签发。`web/src/api.ts`、`shared/step-up-client.ts`、`shared/StepUpModal.tsx`、`shared/step-up-modal.css`、`settings/SecuritySettingsPanel.tsx` 负责按需选择、提示和页内复用。补充 `test/security-audit.test.ts`、`web/test/api.test.mjs` 与 `web/browser/` 下的 `security-audit.test.mjs`、`crossex-fixture.mjs` 双视口替身验收。
+- 仅交易沿用已有 `trade` 范围。杠杆只含 `/api/crossex/leverage`。策略只含 CrossEx 暂停计划的 `edit-plan`、原油已有规则的 `update`、Bitget 四腿参数（含派息条款，仍须先保存再勾选核实并确认）和 Apyx 接针参数。直连与已注册的编号接口按同一规范路径分级，原油规则更新只走直连。
+- 组合校验不发通用 `standard` 或 `risk` 令牌。配额、杠杆结果核清、人工交接、自动授权、账户或 RPC 设置、凭据、钱包、金库、安全策略和更新均保持原校验。不勾选时，单独验证策略沿用原 `standard` 档，5 分钟内同页管理凭据、钱包和金库也可复用。弹窗明确提示两种范围。不改业务确认、实盘风控、登录、只读限制和限流。
+- 失败、取消、响应不完整或授权被撤销时不派发业务请求。跨会话、错用途和到期令牌均拒绝，原请求按原编号最多重放一次。短时令牌只存页面内存，服务端只存摘要。无库表或配置迁移，核清在途操作后可回滚到已核实的正式版 `v0.396.0`。
+
+## 审计链去噪与增量水位核验、二次校验会话/全局限速及控制面预检审计校准（2026-12-27，R3）
+
+- **用户可见行为**：
+  - 只读展示/查询与下单前试算预览类 `POST`（`isDisplayRead`、`EXEMPT_WRITE_ROUTES` 中的 `readonly_query` 与 `readonly_preview`）、交易模式无状态活动心跳（`POST /api/security/trading-mode/activity`）以及关注标的未发生变更的周期续期（`POST /api/var-screener/watch`）不再写入 `security-audit.sqlite`，消除只读轮询伪写记录淹没 `#/audit` 流水与 `synchronous=FULL` 同步刷盘抖动；关注标的列表实际变更或失败响应、以及全部真实配置/交易/鉴权/安全策略写操作照常完整入链。
+  - 拆分部署（`control` + `executor`）下执行面对 `POST /api/update/apply` 的 `204` 内部授权预检在审计流水中记为 `system.update_authorize`，不再误记为更新已应用的 `system.update_apply`；未携带 `Sec-Fetch-Site` 头的同源 `https://<host>` 密码登录请求正常放行。
+  - 状态轮询（`GET /api/security/status`）与审计列表查询（`GET /api/security/audit`）基于已验证锚点水位做增量链校验并在过期时有界分段复核历史记录；手动触发「全量校验」（`POST /api/security/audit/verify`）与导出（`GET /api/security/audit/export`）保持从 `#1` 起全表逐行复验。
+  - 二次校验（`POST /api/security/step-up`）失败计数同时写入来源地址桶、会话摘要桶（`stepup-sid:<sha256>`）与全局退避桶（`__stepup_global__`），同一会话切换来源 IP 连续失败同样触发 `429` 退避锁定；密钥轮换后台到期巡检降频至 60 秒并按 `asset.sqlite`（含 `-wal`）元数据指纹复用连接发现缓存。
+- **影响面与待改文件**：
+  - `src/http.ts`：排除只读查询/预览与无状态续期心跳的写审计拦截、跟踪 `var-screener/watch` 关注列表变更、区分控制面 `204` 更新预检审计动作 `system.update_authorize`、`sameOrigin` 补齐 `https://${host}` 同源校验。
+  - `src/security/audit-log.ts`：引入已验证锚点水位增量校验与有界历史分段复核，`query()` 复用增量校验，`verifyChain()` 与 `exportEntries()` 保持 `#1` 全量核验。
+  - `src/security/login-throttle.ts`、`src/service/security-wiring.ts`：`stepUpFailed`/`stepUpWaitMs`/`stepUpSucceeded` 纳入会话摘要桶与全局退避桶；`discoverAssetConnectionMetadata` 按 `asset.sqlite` 及 `-wal` 的 `dev:ino:mtimeMs:size` 缓存元数据。
+  - `src/security/key-rotation.ts`、`src/service/runtime-assembly.ts`：`dueReminders()` 改用 `refreshDiscovery(false)` 复用发现 TTL，后台轮换提醒巡检周期调整为 60 秒。
+  - `test/security-audit.test.ts`、`test/http.test.ts`、`test/control-update.test.ts`、`docs/security-audit.md`：补齐失败路径与契约一致性回归测试及文档记录。
+- **失败路径与回滚版本**：
+  - 增量水位校验一旦发现链头回退、总行数与尾序号不一致、锚点行缺失/哈希失配或历史分段哈希断裂，立即清空锚点并回退全量校验定位精确 `brokenAtSeq`；`login_throttle` 仅落盘会话 ID 的单向 SHA-256 摘要，绝不落盘会话原文；`asset.sqlite` 缺失、权限异常或为符号链接时保持空列表安全回退。
+  - 无 `config.json`、`secrets.json` 或 SQLite 表结构破坏性变更，核清在途操作后可直接无损回滚至已发布正式版 **`v0.392.1`**（亦兼容回滚至 **`v0.391.2`**）。
+- **范围外事项**：
+  - 不修改 2FA 绑定/恢复码算法、高危写路由二次校验分级矩阵（`src/security/step-up.ts`、`src/security/write-route-policy.ts`）、只读令牌白名单或任何实盘交易下单与风控逻辑。
+
 ## 生产写路由二次校验全覆盖清单与策略补齐（2026-12-25，R3）
 
 - **用户可见行为**：
@@ -164,7 +193,7 @@ entry_hash = SHA-256(JSON.stringify([
 | `POST /api/security/totp/confirm` | 校验首个 6 位 TOTP 码、落盘 `totp.json`、吊销旧 Step-Up 令牌并一次性返回 8 个恢复码 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `POST /api/security/totp/disable` | 关闭 2FA 并删除 `totp.json` | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
 | `POST /api/security/totp/regenerate-recovery` | 重置 8 个一次性恢复码并立即吊销既有 Step-Up 令牌 | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
-| `POST /api/security/step-up` | 分范围校验，交易操作可主动开启交易模式 | `x-pa-executor: 1` + 持久化限速 |
+| `POST /api/security/step-up` | 分范围校验。`scope: 'trade'` 可分别选择 `tradingSetup: true`（另发独立的 `tradingSetup.leverage` 和 `tradingSetup.strategy` 短时令牌）和 `tradingMode: true`（日常交易改用会话 Cookie） | `x-pa-executor: 1` + 持久化限速 |
 | `POST /api/security/trading-mode/activity` | 仅记录仍有效的交易模式下的人工活动 | `x-pa-executor: 1` + 登录会话、浏览器证明及 User-Agent |
 | `POST /api/security/trading-mode/exit` | 清除本会话二次校验授权和本浏览器交易模式 Cookie | `x-pa-executor: 1` |
 | `POST /api/security/settings` | 开关未启用 2FA 时的密码二次校验策略 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |

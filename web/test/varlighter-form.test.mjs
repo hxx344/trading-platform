@@ -16,6 +16,7 @@ import {
   BRAKE_EXEC_KEYS, CORE_EXEC_KEYS, LIVE_EXEC_FIELDS, LIVE_EXEC_RANGES, LIVE_LIMIT_FIELDS, LIVE_LIMIT_RANGES,
   refRecordingConnection, formatDbBytes,
   ACCOUNTS_VIEW_PATH, accountHealthBadge, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, venueEquityEmpty, venuePnlChart,
+  OVERVIEW_PAGE_SIZE, isPinnedOverviewRow, paginateOverviewRows,
 } from '../src/varlighter/varlighter-form.ts';
 import { computeProbeOrder, readOrderBenchRequest } from '../../src/varlighter/order-bench.ts';
 import {
@@ -836,4 +837,51 @@ test('#89 P2-2：buildLiveResumePayload 仅在 haltSeq 为有效非负整数时�
   assert.deepEqual(buildLiveResumePayload(1.5), {});
   assert.deepEqual(buildLiveResumePayload(Number.NaN), {});
   assert.deepEqual(buildLiveResumePayload(Number.POSITIVE_INFINITY), {});
+});
+
+test('Perf #8b：paginateOverviewRows 在 > 100 配对时分页并将活跃持仓/未决/告警配对置顶常显', () => {
+  const mkRow = (i, extra = {}) => ({
+    key: `lighter:T${i}|entropy:T${i}`,
+    symbol: `T${i}`,
+    a: { venue: 'lighter', symbol: `T${i}`, name: 'Lighter' },
+    b: { venue: 'entropy', symbol: `T${i}`, name: 'Entropy' },
+    enabled: false,
+    arb: false,
+    identity: 'verified',
+    eligible: true,
+    position: null,
+    gate: null,
+    ...extra,
+  });
+
+  // <= 100 行不分页，保持原序
+  const small = Array.from({ length: 80 }, (_, i) => mkRow(i));
+  small[40] = mkRow(40, { position: { direction: 'a_cheap', openedAt: 1, pnlBps: 5, state: 'open' } });
+  const pSmall = paginateOverviewRows(small, 1, OVERVIEW_PAGE_SIZE, []);
+  assert.equal(pSmall.paginated, false);
+  assert.equal(pSmall.visibleRows.length, 80);
+  assert.equal(pSmall.visibleRows[40].key, small[40].key);
+
+  // > 100 行（250 行）：位于尾部第 180、220、245 行的活跃持仓、风控 attention 告警、未关联实盘配对在所有页均置顶常显
+  const large = Array.from({ length: 250 }, (_, i) => mkRow(i));
+  large[180] = mkRow(180, { position: { direction: 'a_cheap', openedAt: 1, pnlBps: 12, state: 'opening' } });
+  large[220] = mkRow(220, { enabled: true, gate: { blocker: '余额不足', attention: true, reached: true, deviation: 15, expectedNetBps: 8, last: null } });
+  large[245] = mkRow(245, { enabled: true }); // legacy unlinked (not in livePairs)
+
+  assert.equal(isPinnedOverviewRow(large[180], []), true);
+  assert.equal(isPinnedOverviewRow(large[220], ['lighter:T220|entropy:T220']), true);
+  assert.equal(isPinnedOverviewRow(large[245], []), true);
+  assert.equal(isPinnedOverviewRow(large[0], []), false);
+
+  const page1 = paginateOverviewRows(large, 1, 100, ['lighter:T220|entropy:T220']);
+  assert.equal(page1.paginated, true);
+  assert.equal(page1.pinnedCount, 3);
+  assert.equal(page1.visibleRows.length, 100);
+  assert.deepEqual(page1.visibleRows.slice(0, 3).map(r => r.symbol), ['T180', 'T220', 'T245']);
+  assert.equal(page1.totalPages, 3); // 247 regular / 97 per page = 3 pages
+
+  const page3 = paginateOverviewRows(large, 3, 100, ['lighter:T220|entropy:T220']);
+  assert.equal(page3.page, 3);
+  assert.deepEqual(page3.visibleRows.slice(0, 3).map(r => r.symbol), ['T180', 'T220', 'T245']);
+  assert.equal(page3.visibleRows.length, 3 + (247 - 97 * 2));
 });

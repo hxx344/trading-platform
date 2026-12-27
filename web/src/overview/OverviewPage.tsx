@@ -19,8 +19,8 @@ import {
   formatPct,
   formatSignedDelta,
   formatSignedPct,
-  formatSignedUsd,
-  formatUsd,
+  formatSignedUsd2 as formatSignedUsd,
+  formatUsd2 as formatUsd,
   formatVenueModeLabel,
   isAbnormalStrategy,
   KILL_EVENT_STATUS_LABELS,
@@ -231,12 +231,13 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           </button>
           <button
             type="button"
-            className="button danger"
+            className="button secondary"
             data-kill-switch-trigger="overview"
+            title="打开全局急停风控台（顶栏红色「急停」按钮常驻可达）"
             onClick={onOpenKillSwitch}
           >
             <OctagonAlert size={15} aria-hidden="true" />
-            一键全局急停
+            急停风控台
           </button>
         </div>
       </header>
@@ -446,10 +447,10 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                 <thead>
                   <tr>
                     <th>标的</th>
-                    <th>多头名义</th>
-                    <th>空头名义</th>
-                    <th>净 Delta</th>
-                    <th>对冲度</th>
+                    <th className="num">多头名义</th>
+                    <th className="num">空头名义</th>
+                    <th className="num">净 Delta</th>
+                    <th className="num">对冲度</th>
                     <th>来源</th>
                     <th>水位</th>
                   </tr>
@@ -496,10 +497,10 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                   <thead>
                     <tr>
                       <th>交易所 / 域</th>
-                      <th>权益</th>
-                      <th>可用</th>
-                      <th>保证金占用</th>
-                      <th>维持率</th>
+                      <th className="num">权益</th>
+                      <th className="num">可用</th>
+                      <th className="num">保证金占用</th>
+                      <th className="num">维持率</th>
                       <th>水位</th>
                     </tr>
                   </thead>

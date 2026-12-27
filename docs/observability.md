@@ -53,7 +53,7 @@ v0.244.0 前另有「ASTER 用户推送（每个账户）未连接 1 分钟」�
 
 （v0.244.0 前这里还有 ASTER 配对保证金平衡异常的补报与余额检查，已随配对下线，见 [pair-removal.md](pair-removal.md)。）
 
-普通飞书告警收到 HTTP 成功并且飞书回执里的 `code` 或 `StatusCode` 为整数 `0` 后才记为送达。空正文、网页或缺少有效业务码的应答会留下待发记录，到下次重试时间再投递。
+普通飞书告警收到 HTTP 成功并且飞书回执里的 `code` 或 `StatusCode` 为整数 `0` 后才记为送达。空正文、网页或缺少有效业务码的应答会留下待发记录，到下次重试时间再投递。飞书触发 HTTP 429 或业务码 `11232`/`11233` 进入限流退避窗口时，出站队列按 `id > lastId` 游标扫描全部到期未发记录执行单次备用通道（Telegram / HTTPS Webhook）兜底判定，并将未过期记录的下次投递时刻推进至退避截止时间待主通道恢复补发，避免 `LIMIT 10` 队头死锁阻塞后续紧急告警兜底。
 
 执行器的待人工事件也发飞书，各发一次：【委托待人工核对】（`operation-mismatch`）、【追价策略身份不一致】（`strategy-identity-mismatch`）、【四腿首腿偏离计划】（`four-leg-deviation`）、【四腿另一任务已暂停】（`four-leg-halted`）。
 
@@ -92,7 +92,7 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
 - **行情进程（`src/monitor/perpetual-feed.ts`、`src/market/monitor-data.ts`、`src/market/server.ts`、`src/market/observer-data.ts`）**：
   - `observe()` 大批量脏报价（>256 条）改由 `setImmediate` 每回合发布 1 批（256 条），消除单回合同步序列化数千条报价造成的事件循环 p99 毛刺；目录签名改用无 replacer 浅拷贝 + SHA-256 摘要，释放各所数 MB 常驻目录 JSON 字符串并将 5 分钟全所目录刷新按 2 秒错峰；`server.ts` 合并单次 UTF-8 编码避免 `Buffer.byteLength` + `res.write(string)` 双次编码，单块请求跳过 `Buffer.concat`；`monitor-data.ts` `quotePatches` 仅存储非空 `bookTimes`/`fundingTimes`，`observer-data.ts` 关闭时释放目录快照引用。
 - **执行器侧只读缓存与 SQLite 原生内存（`src/monitor/store.ts`、`src/monitor/settlement-store.ts`、`src/monitor/settlement-collector.ts`、`src/monitor/exchanges.ts`、`src/monitor/{oil,goldoil,anthropic,hynix}.ts`、`src/market/ipc.ts`、`src/service/{remote-monitor,service-log,dependency-history}.ts`）**：
-  - `monitor/store.ts`、`service-log.ts`、`dependency-history.ts`、`settlement-store.ts` 补齐预编译语句复用与 `PRAGMA journal_size_limit=4194304`；`settlement-store.ts` 补设 `PRAGMA temp_store=FILE` 并将 `cache_size` 收口至 `-2048`（2 MB），消除每次读写重建 `StatementSync` 产生的原生 C 堆抖动与 WAL 膨胀。
+  - `monitor/store.ts`、`service-log.ts`、`dependency-history.ts`、`settlement-store.ts` 补齐预编译语句复用与 `PRAGMA journal_size_limit=4194304`；`settlement-store.ts` 补设 `PRAGMA temp_store=FILE` 并将 `cache_size` 收口至 `-2048`（2 MB），空闲 `TRUNCATE` 检查点后恢复本库 `busy_timeout=25 ms`；`notify.sqlite` 与 `notify-monitor.sqlite` 全部连接亦统一设置 `PRAGMA journal_size_limit=4194304` 并复用既有轮询周期每 10 分钟执行 `PASSIVE` WAL 检查点，消除每次读写重建 `StatementSync` 产生的原生 C 堆抖动与 WAL 膨胀。
   - `settlement-collector.ts` 默认整月展开 LRU `cacheLimit` 由 500 降至 128 并于停机清空内部状态表；`oil`/`goldoil`/`anthropic`/`hynix` 在 K 线更新及停机时立即清空旧窗口缓存 `windows`；`exchanges.ts` 与 `remote-monitor.ts` 按过期边界清理 `cache`/`histories`/`historyFailures`/`retries`/`assets`；`ipc.ts` 单块 NDJSON 帧跳过 `Buffer.concat`、跨块小半帧独立拷贝避免钉住整块 64 KB 读缓冲、订阅流改用显式释放的 `raceAbort`。
 - **回滚**：零配置与数据库结构变更，直接执行 `sudo bash install.sh --version v0.306.0` 回滚。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。
 

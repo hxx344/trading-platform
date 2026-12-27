@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/api.ts';
 import { StepUpCancelledError, StepUpUnavailableError } from '../src/shared/step-up-client.ts';
-import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, classifyNativeAccountWriteFailure, isDefinitiveAccountRejection, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
+import {
+  NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, classifyNativeAccountWriteFailure, isDefinitiveAccountRejection,
+  nativeAccountReloadDisabledReason, nativeAccountRemoveDisabledReason, nativeAccountSaveDisabledReason,
+  parseCexAccountsView, parseVenueAccountView, venueAccountSummary,
+} from '../src/native-spread/native-venue-account.ts';
 
 const USER = `0x${'Ab'.repeat(20)}`, SIGNER = `0x${'cd'.repeat(20)}`, KEY = '11'.repeat(32);
 const asterReady = { available: true, configured: true, status: 'ready', userMasked: '0xabab…abab', signerMasked: '0xcdcd…cdcd', savedAt: 1_796_700_000_000, credentialVersion: 2, error: '' };
@@ -178,4 +182,42 @@ test('#85 P1-2 / P1-4：classifyNativeAccountWriteFailure 放行 Step-Up 取消/
   assert.deepEqual(classifyNativeAccountWriteFailure(new Error('network reset')), {
     expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true,
   });
+});
+
+test('P2-15：nativeAccountSaveDisabledReason / Reload / Remove 动态生成禁用按钮阻断原因 title', () => {
+  const readyView = { available: true };
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: 'loading', view: null, managed: false, needsReload: false, filled: false }),
+    '正在读取账户状态，请稍候',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: 'saving', view: readyView, managed: false, needsReload: false, filled: true }),
+    '正在核实并保存账户，请稍候',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: null, view: readyView, managed: true, needsReload: false, filled: true }),
+    '当前账户由执行账户配置托管，无需在此保存',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: null, view: readyView, managed: false, needsReload: true, filled: true }),
+    '上次操作结果未确认或读取失败，请先点击“刷新状态”',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: null, view: { available: false }, managed: false, needsReload: false, filled: true }),
+    '当前环境无法配置该交易所账户',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: null, view: readyView, managed: false, needsReload: false, filled: false, missingLabels: ['API Key', 'Secret Key'] }),
+    '请先填写必填项：API Key、Secret Key',
+  );
+  assert.equal(
+    nativeAccountSaveDisabledReason({ busy: null, view: readyView, managed: false, needsReload: false, filled: true, missingLabels: [] }),
+    undefined,
+  );
+
+  assert.equal(nativeAccountReloadDisabledReason('loading'), '正在读取账户状态，请稍候');
+  assert.equal(nativeAccountReloadDisabledReason(null), undefined);
+  assert.equal(nativeAccountRemoveDisabledReason({ busy: 'removing', needsReload: false }), '正在移除账户，请稍候');
+  assert.equal(nativeAccountRemoveDisabledReason({ busy: null, needsReload: true }), '上次操作结果未确认，请先点击“刷新状态”核对后再移除');
+  assert.equal(nativeAccountRemoveDisabledReason({ busy: null, needsReload: false }), undefined);
 });

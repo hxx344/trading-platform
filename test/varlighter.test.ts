@@ -4289,3 +4289,89 @@ test('LighterStream 按需深度推送：wantsDepthPush=false 时跳过逐帧 25
     stream.close();
   }
 });
+
+test('Perf #1: >48 非活跃配对基线跟踪器零驱逐抖动（INACTIVE_TRACKER_LIMIT=512）且 views.state() 1s 微缓存在写操作后即时失效', async () => {
+  let clock = T0;
+  const pairCount = 64; // 严格 > 旧硬编码上限 48
+  const symbols = Array.from({ length: pairCount }, (_, i) => (i === 0 ? 'BTC' : `P${String(i).padStart(3, '0')}`));
+  const catalog = symbols.map((symbol, i) => ({
+    symbol, market_id: i + 1, market_type: 'perp', status: 'active',
+    size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10',
+    taker_fee: '0', maker_fee: '0', mark_price: '100',
+  }));
+  const makeListings = (at: number) => symbols.map(ticker => ({
+    ticker, name: ticker, mark_price: '100',
+    quotes: {
+      updated_at: new Date(at).toISOString(),
+      base: { bid: '99.9', ask: '100.1' },
+      size_1k: { bid: '99.9', ask: '100.1' },
+    },
+  }));
+  let listingQuoteAt = clock - 2_000;
+  const fetchImpl = async (url: string) => url.includes('orderBookDetails')
+    ? Response.json({ code: 200, order_book_details: url.includes('api.rh.') ? catalog : [] })
+    : Response.json({ listings: makeListings(listingQuoteAt) });
+
+  let baselineScans = 0;
+  const { engine, store, dispose } = seededEngine(s => {
+    const seeded: Sample[] = [];
+    for (const sym of symbols) {
+      const key = `var:${sym}|rh:${sym}`;
+      for (let m = 35; m >= 1; m--) {
+        seeded.push({ ...sample(T0 - m * 60_000, 100), symbol: key });
+      }
+    }
+    s.addSamples(seeded);
+  }, { clock: () => clock, fetchImpl });
+  const origScan = store.baselineScan.bind(store);
+  store.baselineScan = ((...args: Parameters<typeof origScan>) => {
+    baselineScans++;
+    return origScan(...args);
+  }) as typeof store.baselineScan;
+
+  try {
+    const signal = new AbortController().signal;
+    await engine.refreshCatalog(signal, 'rh');
+    await engine.pollVar(signal);
+
+    baselineScans = 0;
+    const s1 = engine.views.state();
+    assert.equal(s1.rows.length, pairCount);
+    assert.equal(baselineScans, pairCount, '首次冷读对 64 个配对各执行 1 次 baselineScan 预热');
+
+    // 1) 同一时刻再次读取：命中 1s 快照缓存，零扫库且原引用返回
+    const s2 = engine.views.state();
+    assert.equal(s2, s1);
+    assert.equal(baselineScans, pairCount);
+
+    // 2) 推进 5s 跨过 1s 快照 TTL：因 INACTIVE_TRACKER_LIMIT=512 >= 64，全部跟踪器仍在内存热命中，baselineScan 零新增！
+    clock += 5_000;
+    const s3 = engine.views.state();
+    assert.notEqual(s3, s1);
+    assert.equal(s3.now, clock);
+    assert.equal(baselineScans, pairCount, '跨过 1s TTL 后 64 个非活跃配对不得发生 LRU 容量 48 驱逐扫库抖动');
+
+    // 3) 同一毫秒内发生参数写操作（pairMode / settings）：1s 缓存必须立即按修订号失效，绝不返回旧态！
+    const sBeforeWrite = engine.views.state();
+    assert.equal(sBeforeWrite.rows.find(r => r.key === RH_BTC)!.enabled, false);
+    await engine.views.pairMode({ symbol: RH_BTC, mode: 'normal', confirmSpec: true });
+    const sAfterWrite = engine.views.state();
+    assert.notEqual(sAfterWrite, sBeforeWrite);
+    assert.equal(sAfterWrite.rows.find(r => r.key === RH_BTC)!.enabled, true, '写操作后 0ms 内读取必须立即反映最新启用态');
+
+    // 4) 新行情采样写入后立即失效快照缓存并更新 sampleAt
+    clock += 200; // 仍在 1s 窗内
+    listingQuoteAt = clock - 100;
+    const prevSampleAt = sAfterWrite.rows.find(r => r.key === RH_BTC)!.sampleAt;
+    // 启动 RH 行情流推一档以便 pollVar 采出新样本
+    engine.startStreams();
+    await engine.pollVar(signal);
+    const sAfterPoll = engine.views.state();
+    assert.notEqual(sAfterPoll, sAfterWrite);
+    assert.notEqual(sAfterPoll.sources.var.poll?.at, sAfterWrite.sources.var.poll?.at);
+    void prevSampleAt;
+    void store;
+  } finally {
+    dispose();
+  }
+});

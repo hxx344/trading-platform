@@ -682,7 +682,12 @@ export function evaluateBackupHealth(input: {
         statusErrorBase: null,
       };
     }
-    if (schedule.state === 'ok' && schedule.data.enabled && enabledAtMs !== null && !everSeenStatus) {
+    const seenStatusSinceEnable = everSeenStatus && (
+      enabledAtMs === null
+      || lastKnownUpdatedAt === null
+      || Date.parse(lastKnownUpdatedAt) >= enabledAtMs
+    );
+    if (schedule.state === 'ok' && schedule.data.enabled && enabledAtMs !== null && !seenStatusSinceEnable) {
       const waitMs = Math.max(0, now - enabledAtMs);
       if (waitMs <= thresholds.localStaleAfterMs) {
         return {
@@ -756,13 +761,23 @@ export function evaluateBackupHealth(input: {
     recoveryDetail: `状态文件已恢复可读（更新时间 ${doc.updatedAt}）`,
   }];
 
+  const stageAnchor = (lastSuccessAt: string | null, lastSuccessAtMs: number | null): string => {
+    const base = lastSuccessAt ?? 'never';
+    if (enabledAtMs !== null && enabledAtIso !== null && (lastSuccessAtMs === null || lastSuccessAtMs < enabledAtMs)) {
+      return `${base}:en:${enabledAtIso}`;
+    }
+    return base;
+  };
+
   // ---- Stage A: Local backup ----
   let localState: BackupStageHealthState = 'unknown';
   let localDetail = '尚无本地备份记录';
   const local = doc.local;
   if (!local) {
     const waitBaseMs = enabledAtMs;
-    const overdue = scheduled && (expectEnabled || (waitBaseMs !== null && Math.max(0, now - waitBaseMs) > thresholds.localStaleAfterMs));
+    const overdue = scheduled && (waitBaseMs !== null
+      ? Math.max(0, now - waitBaseMs) > thresholds.localStaleAfterMs
+      : expectEnabled);
     if (overdue) {
       localState = 'error';
       localDetail = `尚无本地备份记录（已超过 ${localHours} 小时阈值）`;
@@ -776,46 +791,89 @@ export function evaluateBackupHealth(input: {
     } else {
       localState = 'unknown';
       localDetail = '等待首次本地备份';
-    }
-  } else if (!local.ok) {
-    localState = 'error';
-    const why = localReasonText(local.reason);
-    const lastSuccessInfo = local.lastSuccessAt && local.lastSuccessAtMs !== null
-      ? `最近成功于 ${local.lastSuccessAt}（距今 ${formatBackupAge(now - local.lastSuccessAtMs)}，归档 ${local.lastSuccessBackupId ?? '未知'}）`
-      : '尚无成功记录';
-    localDetail = `最近失败（${why}，退出码 ${local.exitCode ?? 1}）；${lastSuccessInfo}`;
-    reports.push({
-      key: 'backup:local',
-      title: '本地备份异常',
-      subject: '本地全量备份',
-      problem: `最近一次执行失败（${why}，退出码 ${local.exitCode ?? 1}${local.version ? `，版本 ${local.version}` : ''}）；${lastSuccessInfo}；已有历史归档未被删除，请查看 journalctl -u trading-platform-backup.service`,
-      eventId: stableBackupEventId('local', local.lastSuccessAt ?? 'never'),
-    });
-  } else {
-    const ageMs = local.lastSuccessAtMs !== null ? Math.max(0, now - local.lastSuccessAtMs) : Infinity;
-    if (scheduled && ageMs > thresholds.localStaleAfterMs) {
-      localState = 'error';
-      localDetail = `已超期（最近成功于 ${local.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${localHours} 小时）`;
-      reports.push({
-        key: 'backup:local',
-        title: '本地备份异常',
-        subject: '本地全量备份',
-        problem: `本地备份已超期（最近成功于 ${local.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${localHours} 小时阈值；归档 ${local.lastSuccessBackupId ?? local.backupId ?? '未知'}）；请检查 trading-platform-backup.timer 是否正常运行`,
-        eventId: stableBackupEventId('local', local.lastSuccessAt ?? 'never'),
-      });
-    } else {
-      localState = 'ok';
-      localDetail = scheduled
-        ? `正常（最近成功在 ${formatBackupAge(ageMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}）`
-        : `手工备份（最近成功在 ${formatBackupAge(ageMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}，未启用定时备份）`;
       reports.push({
         key: 'backup:local',
         title: '本地备份异常',
         subject: '本地全量备份',
         problem: null,
-        recoveryKey: local.lastSuccessAt ?? doc.updatedAt,
-        recoveryDetail: `本地全量备份已成功（归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}${local.version ? `，版本 ${local.version}` : ''}，时间 ${local.lastSuccessAt}）`,
+        forget: true,
       });
+    }
+  } else if (!local.ok) {
+    const preEnableFailure = scheduled && enabledAtMs !== null && local.lastAttemptAtMs < enabledAtMs;
+    const waitSinceEnableMs = enabledAtMs !== null ? Math.max(0, now - enabledAtMs) : Infinity;
+    if (preEnableFailure && waitSinceEnableMs <= thresholds.localStaleAfterMs) {
+      localState = 'unknown';
+      localDetail = `等待启用后首轮运行（已启用 ${formatBackupAge(waitSinceEnableMs)}；启用前存在旧失败记录）`;
+      reports.push({
+        key: 'backup:local',
+        title: '本地备份异常',
+        subject: '本地全量备份',
+        problem: null,
+        forget: true,
+      });
+    } else {
+      localState = 'error';
+      const why = localReasonText(local.reason);
+      const lastSuccessInfo = local.lastSuccessAt && local.lastSuccessAtMs !== null
+        ? `最近成功于 ${local.lastSuccessAt}（距今 ${formatBackupAge(now - local.lastSuccessAtMs)}，归档 ${local.lastSuccessBackupId ?? '未知'}）`
+        : '尚无成功记录';
+      localDetail = preEnableFailure
+        ? `启用后已等待 ${formatBackupAge(waitSinceEnableMs)}（超过 ${localHours} 小时）仍未完成新备份；启用前最近失败（${why}，退出码 ${local.exitCode ?? 1}）；${lastSuccessInfo}`
+        : `最近失败（${why}，退出码 ${local.exitCode ?? 1}）；${lastSuccessInfo}`;
+      const failurePrefix = preEnableFailure
+        ? `重新启用自动备份已超过 ${localHours} 小时（已等待 ${formatBackupAge(waitSinceEnableMs)}）仍未执行新备份，且启用前最近一次执行失败`
+        : '最近一次执行失败';
+      reports.push({
+        key: 'backup:local',
+        title: '本地备份异常',
+        subject: '本地全量备份',
+        problem: `${failurePrefix}（${why}，退出码 ${local.exitCode ?? 1}${local.version ? `，版本 ${local.version}` : ''}）；${lastSuccessInfo}；已有历史归档未被删除，请查看 journalctl -u trading-platform-backup.service`,
+        eventId: stableBackupEventId('local', stageAnchor(local.lastSuccessAt, local.lastSuccessAtMs)),
+      });
+    }
+  } else {
+    const realAgeMs = local.lastSuccessAtMs !== null ? Math.max(0, now - local.lastSuccessAtMs) : Infinity;
+    const staleBaseMs = local.lastSuccessAtMs !== null
+      ? (enabledAtMs !== null ? Math.max(local.lastSuccessAtMs, enabledAtMs) : local.lastSuccessAtMs)
+      : null;
+    const staleAgeMs = staleBaseMs !== null ? Math.max(0, now - staleBaseMs) : Infinity;
+    const awaitingPostEnableRun = scheduled && enabledAtMs !== null && local.lastSuccessAtMs !== null && local.lastSuccessAtMs < enabledAtMs;
+    if (scheduled && staleAgeMs > thresholds.localStaleAfterMs) {
+      localState = 'error';
+      localDetail = `已超期（最近成功于 ${local.lastSuccessAt}，距今 ${formatBackupAge(realAgeMs)}，超过 ${localHours} 小时）`;
+      reports.push({
+        key: 'backup:local',
+        title: '本地备份异常',
+        subject: '本地全量备份',
+        problem: `本地备份已超期（最近成功于 ${local.lastSuccessAt}，距今 ${formatBackupAge(realAgeMs)}，超过 ${localHours} 小时阈值；归档 ${local.lastSuccessBackupId ?? local.backupId ?? '未知'}）；请检查 trading-platform-backup.timer 是否正常运行`,
+        eventId: stableBackupEventId('local', stageAnchor(local.lastSuccessAt, local.lastSuccessAtMs)),
+      });
+    } else {
+      localState = 'ok';
+      localDetail = !scheduled
+        ? `手工备份（最近成功在 ${formatBackupAge(realAgeMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}，未启用定时备份）`
+        : awaitingPostEnableRun
+          ? `正常（等待启用后首轮运行；历史最近成功在 ${formatBackupAge(realAgeMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}）`
+          : `正常（最近成功在 ${formatBackupAge(realAgeMs)}前，归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}）`;
+      if (awaitingPostEnableRun) {
+        reports.push({
+          key: 'backup:local',
+          title: '本地备份异常',
+          subject: '本地全量备份',
+          problem: null,
+          forget: true,
+        });
+      } else {
+        reports.push({
+          key: 'backup:local',
+          title: '本地备份异常',
+          subject: '本地全量备份',
+          problem: null,
+          recoveryKey: local.lastSuccessAt ?? doc.updatedAt,
+          recoveryDetail: `本地全量备份已成功（归档 ${local.backupId ?? local.lastSuccessBackupId ?? '未知'}${local.version ? `，版本 ${local.version}` : ''}，时间 ${local.lastSuccessAt}）`,
+        });
+      }
     }
   }
 
@@ -840,42 +898,78 @@ export function evaluateBackupHealth(input: {
       forget: true,
     });
   } else if (remote.ok === false) {
-    remoteState = 'warn';
-    const why = remoteReasonText(remote.reason);
-    const lastSuccessInfo = remote.lastSuccessAt && remote.lastSuccessAtMs !== null
-      ? `最近异地成功于 ${remote.lastSuccessAt}（距今 ${formatBackupAge(now - remote.lastSuccessAtMs)}）`
-      : '尚无异地成功记录';
-    remoteDetail = `${remote.mode} 同步失败（${why}，退出码 ${remote.exitCode ?? 3}）；${localReassurance}`;
-    reports.push({
-      key: 'backup:remote',
-      title: '异地备份同步异常',
-      subject: `异地同步（${remote.mode}）`,
-      problem: `最近一次异地同步失败（${why}，退出码 ${remote.exitCode ?? 3}${remote.backupId ? `，待同步归档 ${remote.backupId}` : ''}）；${localReassurance}；${lastSuccessInfo}；请检查网络放行配置与 journalctl -u trading-platform-backup.service`,
-      eventId: stableBackupEventId('remote', remote.lastSuccessAt ?? 'never'),
-    });
-  } else if (remote.ok === true) {
-    const ageMs = remote.lastSuccessAtMs !== null ? Math.max(0, now - remote.lastSuccessAtMs) : Infinity;
-    if (scheduled && ageMs > thresholds.remoteStaleAfterMs) {
-      remoteState = 'warn';
-      remoteDetail = `${remote.mode} 同步已超期（距今 ${formatBackupAge(ageMs)}，超过 ${remoteHours} 小时）`;
-      reports.push({
-        key: 'backup:remote',
-        title: '异地备份同步异常',
-        subject: `异地同步（${remote.mode}）`,
-        problem: `异地同步已超期（最近成功于 ${remote.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${remoteHours} 小时阈值）；${localReassurance}；请检查异地同步配置与网络状态`,
-        eventId: stableBackupEventId('remote', remote.lastSuccessAt ?? 'never'),
-      });
-    } else {
-      remoteState = 'ok';
-      remoteDetail = `${remote.mode} 正常（最近同步在 ${formatBackupAge(ageMs)}前）`;
+    const preEnableFailure = scheduled && enabledAtMs !== null && (remote.lastAttemptAtMs === null || remote.lastAttemptAtMs < enabledAtMs);
+    const waitSinceEnableMs = enabledAtMs !== null ? Math.max(0, now - enabledAtMs) : Infinity;
+    if (preEnableFailure && waitSinceEnableMs <= thresholds.remoteStaleAfterMs) {
+      remoteState = 'unknown';
+      remoteDetail = `${remote.mode} 等待启用后首轮同步（已启用 ${formatBackupAge(waitSinceEnableMs)}；启用前存在旧失败记录）`;
       reports.push({
         key: 'backup:remote',
         title: '异地备份同步异常',
         subject: `异地同步（${remote.mode}）`,
         problem: null,
-        recoveryKey: remote.lastSuccessAt ?? doc.updatedAt,
-        recoveryDetail: `异地同步（${remote.mode}）已恢复成功（归档 ${remote.backupId ?? remote.lastSuccessBackupId ?? '未知'}，时间 ${remote.lastSuccessAt}）`,
+        forget: true,
       });
+    } else {
+      remoteState = 'warn';
+      const why = remoteReasonText(remote.reason);
+      const lastSuccessInfo = remote.lastSuccessAt && remote.lastSuccessAtMs !== null
+        ? `最近异地成功于 ${remote.lastSuccessAt}（距今 ${formatBackupAge(now - remote.lastSuccessAtMs)}）`
+        : '尚无异地成功记录';
+      remoteDetail = preEnableFailure
+        ? `${remote.mode} 启用后已等待 ${formatBackupAge(waitSinceEnableMs)}（超过 ${remoteHours} 小时）仍未完成新同步；启用前失败（${why}，退出码 ${remote.exitCode ?? 3}）；${localReassurance}`
+        : `${remote.mode} 同步失败（${why}，退出码 ${remote.exitCode ?? 3}）；${localReassurance}`;
+      const failurePrefix = preEnableFailure
+        ? `重新启用自动备份已超过 ${remoteHours} 小时（已等待 ${formatBackupAge(waitSinceEnableMs)}）仍未完成新异地同步，且启用前最近一次同步失败`
+        : '最近一次异地同步失败';
+      reports.push({
+        key: 'backup:remote',
+        title: '异地备份同步异常',
+        subject: `异地同步（${remote.mode}）`,
+        problem: `${failurePrefix}（${why}，退出码 ${remote.exitCode ?? 3}${remote.backupId ? `，待同步归档 ${remote.backupId}` : ''}）；${localReassurance}；${lastSuccessInfo}；请检查网络放行配置与 journalctl -u trading-platform-backup.service`,
+        eventId: stableBackupEventId('remote', stageAnchor(remote.lastSuccessAt, remote.lastSuccessAtMs)),
+      });
+    }
+  } else if (remote.ok === true) {
+    const realAgeMs = remote.lastSuccessAtMs !== null ? Math.max(0, now - remote.lastSuccessAtMs) : Infinity;
+    const staleBaseMs = remote.lastSuccessAtMs !== null
+      ? (enabledAtMs !== null ? Math.max(remote.lastSuccessAtMs, enabledAtMs) : remote.lastSuccessAtMs)
+      : null;
+    const staleAgeMs = staleBaseMs !== null ? Math.max(0, now - staleBaseMs) : Infinity;
+    const awaitingPostEnableSync = scheduled && enabledAtMs !== null && remote.lastSuccessAtMs !== null && remote.lastSuccessAtMs < enabledAtMs;
+    if (scheduled && staleAgeMs > thresholds.remoteStaleAfterMs) {
+      remoteState = 'warn';
+      remoteDetail = `${remote.mode} 同步已超期（距今 ${formatBackupAge(realAgeMs)}，超过 ${remoteHours} 小时）`;
+      reports.push({
+        key: 'backup:remote',
+        title: '异地备份同步异常',
+        subject: `异地同步（${remote.mode}）`,
+        problem: `异地同步已超期（最近成功于 ${remote.lastSuccessAt}，距今 ${formatBackupAge(realAgeMs)}，超过 ${remoteHours} 小时阈值）；${localReassurance}；请检查异地同步配置与网络状态`,
+        eventId: stableBackupEventId('remote', stageAnchor(remote.lastSuccessAt, remote.lastSuccessAtMs)),
+      });
+    } else {
+      remoteState = 'ok';
+      remoteDetail = awaitingPostEnableSync
+        ? `${remote.mode} 正常（等待启用后首轮同步；历史最近同步在 ${formatBackupAge(realAgeMs)}前）`
+        : `${remote.mode} 正常（最近同步在 ${formatBackupAge(realAgeMs)}前）`;
+      if (awaitingPostEnableSync) {
+        reports.push({
+          key: 'backup:remote',
+          title: '异地备份同步异常',
+          subject: `异地同步（${remote.mode}）`,
+          problem: null,
+          forget: true,
+        });
+      } else {
+        reports.push({
+          key: 'backup:remote',
+          title: '异地备份同步异常',
+          subject: `异地同步（${remote.mode}）`,
+          problem: null,
+          recoveryKey: remote.lastSuccessAt ?? doc.updatedAt,
+          recoveryDetail: `异地同步（${remote.mode}）已恢复成功（归档 ${remote.backupId ?? remote.lastSuccessBackupId ?? '未知'}，时间 ${remote.lastSuccessAt}）`,
+        });
+      }
     }
   } else {
     remoteState = 'unknown';
@@ -887,7 +981,9 @@ export function evaluateBackupHealth(input: {
   let drillDetail = '尚未执行过恢复演练';
   const drill = doc.drill;
   if (!drill) {
-    const baselineMs = enabledAtMs ?? local?.firstSuccessAtMs ?? null;
+    const baselineMs = enabledAtMs !== null
+      ? (local?.firstSuccessAtMs !== null && local?.firstSuccessAtMs !== undefined ? Math.max(local.firstSuccessAtMs, enabledAtMs) : enabledAtMs)
+      : (local?.firstSuccessAtMs ?? null);
     if (scheduled && baselineMs !== null && Math.max(0, now - baselineMs) > thresholds.drillStaleAfterMs) {
       const waitMs = Math.max(0, now - baselineMs);
       drillState = 'warn';
@@ -897,49 +993,92 @@ export function evaluateBackupHealth(input: {
         title: '灾备演练异常',
         subject: '备份恢复演练',
         problem: `灾备演练已超期（距启用或首次成功备份已 ${formatBackupAge(waitMs)}，超过 ${drillDays} 天阈值，尚无演练通过记录）；不会自动执行恢复，请人工执行 restore.sh --dry-run 或 --drill 核验最新归档`,
-        eventId: stableBackupEventId('drill', 'never'),
+        eventId: stableBackupEventId('drill', stageAnchor(null, null)),
       });
     } else {
       drillState = 'unknown';
       drillDetail = '尚未执行演练（建议定期执行 restore.sh --dry-run / --drill）';
-    }
-  } else if (!drill.ok) {
-    drillState = 'warn';
-    const why = drillReasonText(drill.reason);
-    const lastSuccessInfo = drill.lastSuccessAt && drill.lastSuccessAtMs !== null
-      ? `最近通过于 ${drill.lastSuccessAt}（距今 ${formatBackupAge(now - drill.lastSuccessAtMs)}）`
-      : '尚无演练通过记录';
-    drillDetail = `最近演练（${drill.mode}）失败（${why}）；${lastSuccessInfo}`;
-    reports.push({
-      key: 'backup:drill',
-      title: '灾备演练异常',
-      subject: `备份恢复演练（${drill.mode}）`,
-      problem: `最近一次演练校验未通过（${why}，退出码 ${drill.exitCode ?? 1}${drill.backupId ? `，归档 ${drill.backupId}` : ''}）；${lastSuccessInfo}；未改动任何生产目录且不会自动执行恢复，请人工核查归档后重新演练`,
-      eventId: stableBackupEventId('drill', drill.lastSuccessAt ?? 'never'),
-    });
-  } else {
-    const ageMs = drill.lastSuccessAtMs !== null ? Math.max(0, now - drill.lastSuccessAtMs) : Infinity;
-    if (scheduled && ageMs > thresholds.drillStaleAfterMs) {
-      drillState = 'warn';
-      drillDetail = `演练已超期（最近通过于 ${drill.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${drillDays} 天）`;
       reports.push({
         key: 'backup:drill',
         title: '灾备演练异常',
-        subject: `备份恢复演练（${drill.mode}）`,
-        problem: `灾备演练已超期（最近通过于 ${drill.lastSuccessAt}，距今 ${formatBackupAge(ageMs)}，超过 ${drillDays} 天阈值；归档 ${drill.lastSuccessBackupId ?? drill.backupId ?? '未知'}）；不会自动执行恢复，请人工执行 restore.sh --dry-run 或 --drill 核验最新归档`,
-        eventId: stableBackupEventId('drill', drill.lastSuccessAt ?? 'never'),
+        subject: '备份恢复演练',
+        problem: null,
+        forget: true,
       });
-    } else {
-      drillState = 'ok';
-      drillDetail = `已通过（${drill.mode}，${formatBackupAge(ageMs)}前，归档 ${drill.backupId ?? drill.lastSuccessBackupId ?? '未知'}）`;
+    }
+  } else if (!drill.ok) {
+    const preEnableFailure = scheduled && enabledAtMs !== null && drill.lastAttemptAtMs < enabledAtMs;
+    const waitSinceEnableMs = enabledAtMs !== null ? Math.max(0, now - enabledAtMs) : Infinity;
+    if (preEnableFailure && waitSinceEnableMs <= thresholds.drillStaleAfterMs) {
+      drillState = 'unknown';
+      drillDetail = `等待启用后首轮演练（已启用 ${formatBackupAge(waitSinceEnableMs)}；启用前存在旧失败记录）`;
       reports.push({
         key: 'backup:drill',
         title: '灾备演练异常',
         subject: `备份恢复演练（${drill.mode}）`,
         problem: null,
-        recoveryKey: drill.lastSuccessAt ?? doc.updatedAt,
-        recoveryDetail: `灾备演练（${drill.mode}）已通过（归档 ${drill.backupId ?? drill.lastSuccessBackupId ?? '未知'}${typeof drill.sqliteCount === 'number' ? `，已验 ${drill.sqliteCount} 个 SQLite 库` : ''}，时间 ${drill.lastSuccessAt}）`,
+        forget: true,
       });
+    } else {
+      drillState = 'warn';
+      const why = drillReasonText(drill.reason);
+      const lastSuccessInfo = drill.lastSuccessAt && drill.lastSuccessAtMs !== null
+        ? `最近通过于 ${drill.lastSuccessAt}（距今 ${formatBackupAge(now - drill.lastSuccessAtMs)}）`
+        : '尚无演练通过记录';
+      drillDetail = preEnableFailure
+        ? `启用后已等待 ${formatBackupAge(waitSinceEnableMs)}（超过 ${drillDays} 天）仍未完成新演练；启用前演练（${drill.mode}）失败（${why}）；${lastSuccessInfo}`
+        : `最近演练（${drill.mode}）失败（${why}）；${lastSuccessInfo}`;
+      const failurePrefix = preEnableFailure
+        ? `重新启用自动备份已超过 ${drillDays} 天（已等待 ${formatBackupAge(waitSinceEnableMs)}）仍未通过新演练，且启用前最近一次演练校验未通过`
+        : '最近一次演练校验未通过';
+      reports.push({
+        key: 'backup:drill',
+        title: '灾备演练异常',
+        subject: `备份恢复演练（${drill.mode}）`,
+        problem: `${failurePrefix}（${why}，退出码 ${drill.exitCode ?? 1}${drill.backupId ? `，归档 ${drill.backupId}` : ''}）；${lastSuccessInfo}；未改动任何生产目录且不会自动执行恢复，请人工核查归档后重新演练`,
+        eventId: stableBackupEventId('drill', stageAnchor(drill.lastSuccessAt, drill.lastSuccessAtMs)),
+      });
+    }
+  } else {
+    const realAgeMs = drill.lastSuccessAtMs !== null ? Math.max(0, now - drill.lastSuccessAtMs) : Infinity;
+    const staleBaseMs = drill.lastSuccessAtMs !== null
+      ? (enabledAtMs !== null ? Math.max(drill.lastSuccessAtMs, enabledAtMs) : drill.lastSuccessAtMs)
+      : null;
+    const staleAgeMs = staleBaseMs !== null ? Math.max(0, now - staleBaseMs) : Infinity;
+    const awaitingPostEnableDrill = scheduled && enabledAtMs !== null && drill.lastSuccessAtMs !== null && drill.lastSuccessAtMs < enabledAtMs;
+    if (scheduled && staleAgeMs > thresholds.drillStaleAfterMs) {
+      drillState = 'warn';
+      drillDetail = `演练已超期（最近通过于 ${drill.lastSuccessAt}，距今 ${formatBackupAge(realAgeMs)}，超过 ${drillDays} 天）`;
+      reports.push({
+        key: 'backup:drill',
+        title: '灾备演练异常',
+        subject: `备份恢复演练（${drill.mode}）`,
+        problem: `灾备演练已超期（最近通过于 ${drill.lastSuccessAt}，距今 ${formatBackupAge(realAgeMs)}，超过 ${drillDays} 天阈值；归档 ${drill.lastSuccessBackupId ?? drill.backupId ?? '未知'}）；不会自动执行恢复，请人工执行 restore.sh --dry-run 或 --drill 核验最新归档`,
+        eventId: stableBackupEventId('drill', stageAnchor(drill.lastSuccessAt, drill.lastSuccessAtMs)),
+      });
+    } else {
+      drillState = 'ok';
+      drillDetail = awaitingPostEnableDrill
+        ? `已通过（${drill.mode}，等待启用后首轮演练；历史演练在 ${formatBackupAge(realAgeMs)}前，归档 ${drill.backupId ?? drill.lastSuccessBackupId ?? '未知'}）`
+        : `已通过（${drill.mode}，${formatBackupAge(realAgeMs)}前，归档 ${drill.backupId ?? drill.lastSuccessBackupId ?? '未知'}）`;
+      if (awaitingPostEnableDrill) {
+        reports.push({
+          key: 'backup:drill',
+          title: '灾备演练异常',
+          subject: `备份恢复演练（${drill.mode}）`,
+          problem: null,
+          forget: true,
+        });
+      } else {
+        reports.push({
+          key: 'backup:drill',
+          title: '灾备演练异常',
+          subject: `备份恢复演练（${drill.mode}）`,
+          problem: null,
+          recoveryKey: drill.lastSuccessAt ?? doc.updatedAt,
+          recoveryDetail: `灾备演练（${drill.mode}）已通过（归档 ${drill.backupId ?? drill.lastSuccessBackupId ?? '未知'}${typeof drill.sqliteCount === 'number' ? `，已验 ${drill.sqliteCount} 个 SQLite 库` : ''}，时间 ${drill.lastSuccessAt}）`,
+        });
+      }
     }
   }
 

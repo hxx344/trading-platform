@@ -130,6 +130,13 @@ test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码�
     [json({ retCode: 110003, time: [{ orderId: '123' }] }), 'uncertain'],
     [fail(110007, 'ab not enough for new order'), 'rejected'],
     [fail(10001, 'params error'), 'rejected'],
+    [fail(10006, 'Too many visits!'), 'uncertain'],
+    [fail(10006, 'Too many visits!', 429), 'uncertain'],
+    [fail(10028, 'System busy'), 'uncertain'],
+    [fail(110007, 'gateway 403', 403), 'uncertain'],
+    [fail(110007, 'gateway 408', 408), 'uncertain'],
+    [fail(110007, 'gateway 418', 418), 'uncertain'],
+    [fail(10002, 'timestamp on 429 must not retry', 429), 'uncertain'],
     [fail(110072, 'OrderLinkedID is duplicate'), 'uncertain'],
     [fail(10016, 'server error', 500), 'uncertain'],
     [json({ retMsg: 'no code' }), 'uncertain'],
@@ -140,6 +147,7 @@ test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码�
     venue.script('POST /v5/order/create', () => reply.clone());
     await assert.rejects(connector.place(binding(), order(), send()),
       (error: unknown) => error instanceof VenueError && error.kind === expected && error.reasonCode === reasonCode, expected);
+    assert.equal(venue.count('POST /v5/order/create'), 1, '绝不自动重发');
     const read = setup();
     read.venue.script('GET /v5/order/realtime', () => reply.clone());
     await assert.rejects(read.connector.query(binding(), order(), { signal: signal() }),
@@ -535,4 +543,23 @@ test('bybit FOK 限价发单与原号核对均验证有效方式，拒绝市价 
   assert.equal((await connector.query(binding(), request, options))?.filledQuantity, request.quantity);
   await assert.rejects(connector.query(binding(), { ...request, timeInForce: 'ioc' }, options), kind('read-failed'));
   await assert.rejects(connector.place(binding(), { ...request, type: 'market', limitPrice: null }, send()), kind('not-sent'));
+});
+
+test('P2-13 Bybit account()：多页与策略桶读取耗时推进时钟时，receivedAt 取入口 startedAt 保守时刻', async () => {
+  let clock = NOW;
+  const venue = new FakeBybit();
+  venue.clock = clock;
+  const connector = createBybitConnector({
+    credentials: () => ({ apiKey: KEY, apiSecret: SECRET }),
+    fetchImpl: async (url, init) => {
+      clock += 1_200;
+      venue.clock = clock;
+      return venue.fetch(url, init);
+    },
+    now: () => clock,
+  });
+  const entryAt = clock;
+  const snap = await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  assert.equal(snap.receivedAt, entryAt);
+  assert.ok(clock > entryAt);
 });

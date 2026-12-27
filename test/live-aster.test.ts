@@ -161,6 +161,14 @@ function setup(current: () => AsterKey | null = () => key(), timeoutMs = 1_000) 
   return { venue, client, market, connector: createAsterConnector({ credentials: current, market, now: () => venue.clock }) };
 }
 
+for (const body of [null, { code: -2013, msg: 'No order', orderId: 7, executedQty: '0.5' }]) {
+  test(`原号证据 Aster：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.queue('GET /fapi/v3/order', () => json(body, body === null ? 200 : 400));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('Aster 签名下沉：src/live 与 src/aster 转出同一实现，已知向量逐字节一致', () => {
   const message = 'toAccountAddress=0xabababababababababababababababababababab&asset=USD1&amount=12.5&kindType=FUTURE_FUTURE&fromAccountAddress=0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&nonce=1762900000000123&signer=0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a';
   const expected = '0xda6c33d1930b6f49c142321a2a7e8bd9e1e058e702f77a49b5608ad67ace899c3f7f40558be125adedd175756af44491705242ca69bc4a3e7d6bcbe2022869361b';

@@ -208,7 +208,10 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         throw error;
       }
       const failure = classify(reply);
-      if (!failure) return reply.data;
+      if (!failure) {
+        if (!mutation && reply.data === null) throw new VenueError('read-failed', 'Binance 读取成功但应答为空，无法确认结果');
+        return reply.data;
+      }
       if (failure.kind === 'timestamp' && attempt === 0) {
         if (mutation && !isPlainCodeMsgRefusal(reply.data, allowedEcho)) {
           throw new VenueError('uncertain', 'Binance 时间戳拒单回报与委托信息冲突');
@@ -218,7 +221,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         await beforeClockRetry?.();
         continue;
       }
-      if (failure.kind === 'not-found' && !mutation) return null;
+      if (failure.kind === 'not-found' && !mutation && isPlainCodeMsgRefusal(reply.data, allowedEcho)) return null;
       // USD-M -5021 is conclusive only for the FOK request itself. A 5xx
       // response or an echo with conflicting order evidence remains uncertain.
       const fokRejected = reply.status === 400 && endpoint.method === 'POST' && params.timeInForce === 'FOK' && failure.code === -5021;

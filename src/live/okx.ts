@@ -268,7 +268,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
       }
-      if (failure.kind === 'not-found' && !mutation) return null;
+      if (failure.kind === 'not-found' && !mutation && isWriteRefusal(reply.data, NOT_FOUND_CODE, clOrdId)) return null;
       if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
         const expectedCode = failure.kind === 'timestamp' ? TIMESTAMP_CODE : failure.code;
         if (!isWriteRefusal(reply.data, expectedCode, clOrdId)) {
@@ -393,6 +393,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     if (data === null) return null;
     if (data.length === 0) throw new VenueError('read-failed', 'OKX 查单应答成功但没有委托记录');
     if (data.length > 1) throw new VenueError('read-failed', 'OKX 同一客户订单号返回了多笔委托');
+    if (!isRecord(data[0])) throw new VenueError('read-failed', 'OKX 查单应答含无效委托记录');
     return data[0];
   }
   /** The one acknowledgement row of a write: sCode 0 and our clOrdId; anything else leaves the outcome open. */

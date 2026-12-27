@@ -214,7 +214,8 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   async function readReply(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<BitgetReply> {
     const { reply, outcome } = await call(key, 'GET', path, params, signal);
     if (outcome === 'ok') return reply;
-    if (outcome === 'not-found' && allowNotFound && (!key.uta || (reply.code === '25204' && isBitgetWriteRefusal(reply.raw)))) {
+    if (outcome === 'not-found' && allowNotFound && [200, 400, 404].includes(reply.status)
+      && (!key.uta || reply.code === '25204') && isBitgetWriteRefusal(reply.raw, { clientOid: params.clientOid, symbol: params.symbol })) {
       return { ...reply, data: NOT_FOUND };
     }
     throw new VenueError('read-failed', `Bitget 读取失败（${failureText(reply)}）`);

@@ -344,7 +344,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
   async function read(key: GateKey, path: string, query: string, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
     const { reply, outcome } = await call(key, 'GET', path, query, undefined, signal);
     if (outcome === 'ok') return reply.data;
-    if (outcome === 'not-found' && allowNotFound) return NOT_FOUND;
+    if (outcome === 'not-found' && allowNotFound && isGateWriteRefusal(reply.data)) return NOT_FOUND;
     throw new VenueError('read-failed', `Gate 读取失败（${failureText(reply)}）`);
   }
 

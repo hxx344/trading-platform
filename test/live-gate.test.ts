@@ -864,6 +864,18 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
   assert.equal(connector.available?.(), true);
 });
 
+test('原号证据 Gate：查无回执同时含订单编号和成交均价，不能算查无', async () => {
+  const fetchImpl: FetchLike = async url => {
+    if (url === `${GATE_HOST}${GATE_FUTURES_PREFIX}/contracts`) return jsonReply(200, [btcRow()]);
+    if (url.startsWith(`${GATE_HOST}${GATE_FUTURES_PREFIX}/orders/`)) {
+      return jsonReply(404, { label: 'ORDER_NOT_FOUND', id: 7, fill_price: '65000' });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const connector = createGateConnector({ credentials: () => creds(), fetchImpl, now: () => NOW });
+  await assert.rejects(connector.query(binding(), orderReq(), { signal: signal() }), kind('read-failed', /ORDER_NOT_FOUND/));
+});
+
 test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满页多读一页确认结束，L093 张数不一致报 read-failed', async () => {
   const encoded = encodeGateClientOrderId('pa1-0123456789abcdef01234567-0');
   let zeroFillReason = 'ioc';

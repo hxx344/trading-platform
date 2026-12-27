@@ -168,6 +168,14 @@ function setup(current: () => BitgetKey | null = () => key(), timeoutMs?: number
   return { venue, connector: createBitgetConnector({ credentials: current, fetchImpl: venue.fetch, now: () => venue.clock, ...(timeoutMs ? { timeoutMs } : {}) }) };
 }
 
+for (const body of [{ data: { orderId: '7', baseVolume: '0.5' }, status: 400 }, { data: null, status: 408 }]) {
+  test(`原号证据 Bitget：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.queue('/api/v2/mix/order/detail', () => json({ code: '40109', msg: 'No order', data: body.data }, body.status));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('Bitget 签名：与官方示例明文对拍，查询串与请求体都参与签名，请求头齐全', () => {
   const body = '{"productType":"usdt-futures","symbol":"BTCUSDT","size":"8","marginMode":"crossed","side":"buy","orderType":"limit","clientOid":"channel#123456"}';
   assert.equal(bitgetSign(SECRET, '16273667805456', 'POST', '/api/v2/mix/order/place-order', '', body), 'ZAUpvHG6S9IfE+kSdR9bv9Hmf/7EfK3aHX+Fk12+bAg=');

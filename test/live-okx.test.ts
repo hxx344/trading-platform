@@ -30,6 +30,14 @@ function setup(configure: (venue: FakeOkx) => void = () => undefined) {
 }
 const NATIVE = 'pa10123456789abcdef012345670';
 
+for (const body of [{ code: '0', data: [null] }, { code: '51603', data: [{ ordId: '7', accFillSz: '0.5' }] }]) {
+  test(`原号证据 OKX：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
+    const { venue, connector } = setup();
+    venue.script('GET /api/v5/trade/order', () => json(body));
+    await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  });
+}
+
 test('动态 OKX：校时期间更换账户、保证金模式、版本或签名材料，写入与撤单均不得沿用此前凭据', async () => {
   for (const change of [
     { credentialVersion: 2 }, { accountMode: 'isolated' }, { userId: '1234567' },

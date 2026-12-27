@@ -630,6 +630,9 @@ test('P0-5 & P0-6 & P1-9 & P1-11 & P2-16: M2 maker 快腿 unknown 防双倍 IOC�
       queryOrderStatus: async ord => {
         const filledOnCancel = canceledSlowOrders.get(ord.clientId);
         if (filledOnCancel !== undefined) {
+          const placedIndex = aloPlaced.findIndex(o => o.clientId === ord.clientId);
+          assert.ok(placedIndex >= 0);
+          assert.equal(aloPlaced[placedIndex]!.qty, ord.qty);
           return {
             kind: 'order',
             status: 'canceled',
@@ -637,7 +640,7 @@ test('P0-5 & P0-6 & P1-9 & P1-11 & P2-16: M2 maker 快腿 unknown 防双倍 IOC�
             terminalCanceled: true,
             filledQty: filledOnCancel,
             origQty: ord.qty,
-            oid: 8000,
+            oid: 8001 + placedIndex,
             placeChainAt: nowMs,
             statusChainAt: nowMs,
             note: 'canceled',

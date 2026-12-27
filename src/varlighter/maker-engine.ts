@@ -106,6 +106,7 @@ import {
   type OrderOutcome,
   type ResolveOutcome,
   type UnconfirmedOrder,
+  type OrderStatusInspect,
   type VenueOrder,
 } from './orders.ts';
 import { rememberOrderEvidence } from './live-recovery.ts';
@@ -2548,10 +2549,26 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return true;
   }
 
-  function belongsToSlowOrder(managed: LiveManagedOrder, fill: HlUserFillEvent | HlOrderUpdateEvent | HlOpenOrderEntry): boolean {
+  function matchesSlowStatus(managed: LiveManagedOrder, status: Extract<OrderStatusInspect, { kind: 'order' }>): boolean {
+    return status.origQty === managed.record.qty
+      && Number.isFinite(status.filledQty) && status.filledQty >= 0 && status.filledQty <= managed.record.qty + QTY_EPS
+      && (managed.oid === null || status.oid === managed.oid || (status.oid === null && !managed.unverifiedLegacyFill));
+  }
+
+  function rejectConflictingStatus(managed: LiveManagedOrder, status: Extract<OrderStatusInspect, { kind: 'order' }>): boolean {
+    if (matchesSlowStatus(managed, status)) return false;
+    requestFillCheck(managed);
+    managed.record.note = '慢腿查单身份或数量与原委托冲突，保留原号继续核对';
+    saveHedgeProgress(managed.record);
+    return true;
+  }
+
+  function belongsToSlowOrder(
+    managed: LiveManagedOrder, fill: HlUserFillEvent | HlOrderUpdateEvent | HlOpenOrderEntry, oid = managed.oid,
+  ): boolean {
     return fill.slowVenue === managed.slowVenue && fill.coin === managed.slowCoin && fill.side === managed.record.side
-      && (fill.cloid ? fill.cloid.toLowerCase() === managed.cloid : managed.oid !== null && fill.oid === managed.oid)
-      && (fill.oid === null || managed.oid === null || fill.oid === managed.oid);
+      && (fill.cloid ? fill.cloid.toLowerCase() === managed.cloid : oid !== null && fill.oid === oid)
+      && (fill.oid === null || oid === null || fill.oid === oid);
   }
 
   function applyMeasuredCost(managed: LiveManagedOrder, qty = managed.tidFilledQty, quote = managed.tidQuoteSum): void {
@@ -2570,16 +2587,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const entry = liveState.entryEvidence?.find(e => e.pairKey === managed.record.pairKey
         && e.positionId === pos?.id && e.orderId === managed.record.id && e.accountId === managed.slowAccountId);
       if (entry) entry.at = Math.min(entry.at, fill.time);
-    }
-  }
-
-  /** 先识别本窗口内的开仓源时，不预记成交。历史可能先返回 ADL，再返回更早的一笔开仓。 */
-  function rememberWindowEntries(venue: CanonicalMakerSlowVenue, fills: readonly HlUserFillEvent[]): void {
-    for (const fill of fills) {
-      if (fill.isAdl || fill.slowVenue !== venue) continue;
-      const owner = fill.cloid ? liveOrdersByCloid.get(fill.cloid.toLowerCase())
-        : [...liveOrdersByCloid.values()].find(o => o.slowVenue === venue && o.oid !== null && o.oid === fill.oid);
-      if (owner && belongsToSlowOrder(owner, fill)) rememberSlowEntry(owner, fill);
     }
   }
 
@@ -2622,38 +2629,47 @@ export function createMakerEngine(options: MakerEngineOptions) {
     saveHedgeProgress(managed.record, fill.receivedAt);
   }
 
-  /** 合并一份同号证据时不等待网络、不提前归档。仅发起读取后没有新反证的完整窗口可解除待核。 */
-  function mergeSlowFillWindow(
-    order: LiveManagedOrder, fills: readonly HlUserFillEvent[], complete: boolean, revision: number | undefined,
-  ): { complete: boolean; qty: number } {
-    const unchanged = revision === fillCheckRevisions.get(order);
+  /** 先校验整组，再允许其影响开仓源时、订单绑定或累计金额。重复 tid 也可能补齐原号。 */
+  function inspectSlowFills(order: LiveManagedOrder, fills: readonly HlUserFillEvent[], oid: number | null) {
     const unique = new Map<number, HlUserFillEvent>();
-    let qty = 0, quote = 0, prefixQuote = 0;
-    let oid = order.oid;
+    let qty = 0, quote = 0;
     for (const fill of fills) {
       const previous = unique.get(fill.tid);
-      if (!belongsToSlowOrder(order, fill) || (oid !== null && fill.oid !== null && fill.oid !== oid)
-        || (previous && (previous.sz !== fill.sz || previous.px !== fill.px))) {
-        requestFillCheck(order);
-        saveHedgeProgress(order.record);
-        return { complete: false, qty: 0 };
-      }
+      if (!belongsToSlowOrder(order, fill, oid) || !(fill.sz > 0 && fill.px > 0)
+        || (previous && (previous.sz !== fill.sz || previous.px !== fill.px))) return null;
       if (previous) continue;
-      oid ??= fill.oid;
       unique.set(fill.tid, fill);
       qty = roundNear(qty + fill.sz, LIVE_FILL_DECIMALS);
       quote += fill.sz * fill.px;
-      if (Math.abs(qty - order.cumFilledQty) <= QTY_EPS) prefixQuote = quote;
     }
-    if (!(qty > 0 && qty <= order.record.qty + QTY_EPS && Number.isFinite(quote))) {
+    if (!(qty > 0 && qty <= order.record.qty + QTY_EPS && Number.isFinite(quote))) return null;
+    return { oid, unique, qty, quote };
+  }
+
+  /** 合并一份同号证据时不等待网络、不提前归档。仅发起读取后没有新反证的完整窗口可解除待核。 */
+  function mergeSlowFillWindow(
+    order: LiveManagedOrder, checked: ReturnType<typeof inspectSlowFills>, complete: boolean, revision: number | undefined,
+  ): { complete: boolean; qty: number } {
+    if (!checked || (order.oid !== null && checked.oid !== null && order.oid !== checked.oid)) {
       requestFillCheck(order);
       saveHedgeProgress(order.record);
       return { complete: false, qty: 0 };
     }
+    const { oid, unique, qty, quote } = checked;
+    order.oid ??= oid;
+    const unchanged = revision === fillCheckRevisions.get(order);
     const verified = unchanged && complete && qty >= order.cumFilledQty - QTY_EPS;
     // 逐笔正好覆盖已入账前缀时，先还原该部分金额，防止把两笔均价套给第二笔。
-    if (verified && prefixQuote > 0 && !order.exactFillCost && !order.unverifiedLegacyFill) {
-      applyMeasuredCost(order, order.cumFilledQty, prefixQuote);
+    if (verified && order.cumFilledQty > 0 && !order.exactFillCost && !order.unverifiedLegacyFill) {
+      let prefixQty = 0, prefixQuote = 0;
+      for (const fill of unique.values()) {
+        prefixQty = roundNear(prefixQty + fill.sz, LIVE_FILL_DECIMALS);
+        prefixQuote += fill.sz * fill.px;
+        if (prefixQty >= order.cumFilledQty - QTY_EPS) {
+          applyMeasuredCost(order, prefixQty, prefixQuote);
+          break;
+        }
+      }
     }
     for (const fill of unique.values()) applyLiveFillEventToOrder(order, fill, true);
     if (verified && qty >= order.cumFilledQty - QTY_EPS) {
@@ -2678,10 +2694,29 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const complete = result.complete && !result.truncated && !result.error;
     const groups = new Map<LiveManagedOrder, { fills: HlUserFillEvent[]; first: number; last: number }>();
     const owners = new Map<number, LiveManagedOrder>();
+    // 仅在同一交易场所内建立临时双向索引。允许仅有 oid 的成交排在补齐 cloid 的明细之前。
     const byOid = new Map<number, LiveManagedOrder>();
-    for (const order of revisions.keys()) if (order.oid !== null) byOid.set(order.oid, order);
+    const byOrder = new Map<LiveManagedOrder, number>();
+    const conflicting = new Set<LiveManagedOrder>();
+    function associate(order: LiveManagedOrder, oid: number): void {
+      const other = byOid.get(oid);
+      if (other && other !== order) {
+        conflicting.add(other);
+        conflicting.add(order);
+      } else byOid.set(oid, order);
+      if (byOrder.has(order) && byOrder.get(order) !== oid) conflicting.add(order);
+      else byOrder.set(order, oid);
+    }
+    for (const order of liveOrdersByCloid.values()) {
+      if (order.slowVenue === venue && order.oid !== null) associate(order, order.oid);
+    }
+    for (const fill of result.fills) {
+      if (fill.isAdl || fill.slowVenue !== venue || !fill.cloid || fill.oid === null) continue;
+      const order = liveOrdersByCloid.get(fill.cloid.toLowerCase());
+      if (order && belongsToSlowOrder(order, fill)) associate(order, fill.oid);
+    }
     for (const [i, fill] of result.fills.entries()) {
-      if (fill.isAdl) continue;
+      if (fill.isAdl || fill.slowVenue !== venue) continue;
       const cloid = fill.cloid?.toLowerCase();
       const order = (cloid ? liveOrdersByCloid.get(cloid) : undefined)
         ?? (fill.oid === null ? undefined : byOid.get(fill.oid));
@@ -2691,6 +2726,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       group.last = i;
       owners.set(i, order);
       groups.set(order, group);
+    }
+    const inspected = new Map<LiveManagedOrder, ReturnType<typeof inspectSlowFills>>();
+    for (const [order, group] of groups) {
+      const checked = conflicting.has(order) ? null : inspectSlowFills(order, group.fills, byOrder.get(order) ?? null);
+      inspected.set(order, checked);
+      // 历史可能先返回 ADL，再返回更早的一笔开仓。仅预读源时，不提前记账。
+      if (checked) for (const fill of checked.unique.values()) rememberSlowEntry(order, fill);
     }
     let measurement = { complete: complete && (!target || revisions.get(target) === fillCheckRevisions.get(target)), qty: 0 };
     for (const [i, fill] of result.fills.entries()) {
@@ -2702,7 +2744,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (!order || liveOrdersByCloid.get(order.cloid) !== order) continue;
       const group = groups.get(order)!;
       if (i === group.first) {
-        const merged = mergeSlowFillWindow(order, group.fills, complete, revisions.get(order));
+        const merged = mergeSlowFillWindow(order, inspected.get(order) ?? null, complete, revisions.get(order));
         if (target === order) measurement = merged;
       }
       if (!target && i === group.last) await processSlowFillProgress(order, fill.receivedAt);
@@ -3028,7 +3070,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
       );
 
       const ackAt = now();
+      if (liveOrdersByCloid.get(managed.cloid) !== managed) return;
       if (statusOut.kind === 'order') {
+        if (rejectConflictingStatus(managed, statusOut)) return;
         if (!statusOut.working && rejectLowerTerminal(managed, statusOut.filledQty)) return;
         managed.absentStreak = 0;
         if (statusOut.oid !== null) managed.oid = statusOut.oid;
@@ -3102,13 +3146,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
 
     if (statusOut.kind === 'order') {
+      if (rejectConflictingStatus(managed, statusOut)) return;
       if ((!statusOut.working || managed.fillCheckPending) && rejectLowerTerminal(managed, statusOut.filledQty)) return;
-      if (statusOut.origQty !== managed.record.qty
-        || (managed.oid !== null && (statusOut.oid !== null || managed.unverifiedLegacyFill) && managed.oid !== statusOut.oid)) {
-        requestFillCheck(managed);
-        saveHedgeProgress(managed.record);
-        return;
-      }
       if (checkedRevision === fillCheckRevisions.get(managed)) {
         managed.fillCheckPending = false;
         delete managed.unverifiedLegacyFill;
@@ -3161,7 +3200,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }).catch(() => null);
         if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (fillsRes) {
-          rememberWindowEntries(managed.slowVenue, fillsRes.fills);
           const measured = await replaySlowFillWindow(fillsRes, revisions, managed.slowVenue, managed);
           if (liveOrdersByCloid.get(managed.cloid) !== managed || (!force && pairActionLocks.has(managed.record.pairKey))) return;
           fillsComplete = measured.complete;
@@ -3332,7 +3370,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }).catch(() => null);
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
-          rememberWindowEntries(venue, res.fills);
           await replaySlowFillWindow(res, revisions, venue);
         }
       }
@@ -5416,6 +5453,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             o.cloid,
             {
               ref: o,
+              oid: o.oid,
               status: o.record.status,
               slowTerminal: o.slowTerminal,
               absentStreak: o.absentStreak,
@@ -5482,6 +5520,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
                   );
                 }
                 if (statusOut.kind === 'order') {
+                  if (!matchesSlowStatus(ord, statusOut)) {
+                    throw new VarLighterError(409, 'order_still_active', '慢腿查单身份或数量与原委托冲突，禁止解除人工关注');
+                  }
                   if (statusOut.working || statusOut.filledQty > QTY_EPS) {
                     throw new VarLighterError(
                       409,
@@ -5510,7 +5551,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
                     knownOwnCloids: knownOwnCloids(),
                     signal: liveSignalFor(),
                   }).catch(() => null);
-                  if (!fillsRes || !fillsRes.complete) {
+                  if (!fillsRes || !fillsRes.complete || fillsRes.truncated || fillsRes.error) {
                     throw new VarLighterError(
                       409,
                       'order_still_active',
@@ -5582,6 +5623,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             return (
               !b
               || b.ref !== o
+              || b.oid !== o.oid
               || o.record.status !== b.status
               || o.slowTerminal !== b.slowTerminal
               || o.absentStreak !== b.absentStreak
@@ -5632,28 +5674,28 @@ export function createMakerEngine(options: MakerEngineOptions) {
             );
           }
 
-          const slowDec = entry?.entropySpec.sizeDecimals ?? 3;
-          const hedgeDec = entry?.hedgeSpec.sizeDecimals ?? 3;
-          const sharedDec = Math.max(0, Math.min(8, Math.min(slowDec, hedgeDec)));
-          const stepTol = Math.max(10 ** -slowDec, 10 ** -hedgeDec) / 2 + 1e-9;
+          // 核实已成交实仓时不能套用新单的共同步长，半个粗步长也可能是真实残腿。
           const pairSlowSigned = slowRead.qty - ownedSignedSlowQty(slowVenue, slowSymbol, pairKey);
           const pairHedgeSigned = hedgeRead.qty - ownedSignedHedgeQty(hedgeVenue, hedgeSymbol, pairKey);
+          const flat = Math.abs(pairSlowSigned) <= QTY_EPS && Math.abs(pairHedgeSigned) <= QTY_EPS;
           let verifiedShards: Record<string, number> | undefined;
           if (handoff && boundIndices) {
             if (closeAccountIndices(handoff, curPos).join() !== boundIndices.join() || Math.abs(pairHedgeSigned - hedgeRead.qty) > QTY_EPS) {
               throw new VarLighterError(409, 'account_changed', '核验期间绑定账户发生变化或分片归属不明，请保留人工关注');
             }
-            verifiedShards = verifyCloseShards(boundIndices, shardRead, hedgeRead.qty, stepTol);
+            verifiedShards = verifyCloseShards(boundIndices, shardRead, hedgeRead.qty, QTY_EPS);
           }
-          if (Math.abs(pairSlowSigned + pairHedgeSigned) > stepTol) {
+          if (!Number.isFinite(pairSlowSigned + pairHedgeSigned)
+            || Math.abs(pairSlowSigned + pairHedgeSigned) > QTY_EPS
+            || (!flat && Math.min(Math.abs(pairSlowSigned), Math.abs(pairHedgeSigned)) <= QTY_EPS)) {
             throw new VarLighterError(
               409,
               'unhedged_position',
               `双腿实盘持仓尚未配平或归零（慢腿 ${slowVenue}:${slowSymbol}=${pairSlowSigned}，快腿 ${hedgeVenue}:${hedgeSymbol}=${pairHedgeSigned}），请先平齐残腿后再解除关注`,
             );
           }
-          if (Math.abs(pairSlowSigned) > stepTol) {
-            if (!curPos || (curPos.side === 'buy' ? 1 : -1) * pairSlowSigned < -stepTol) {
+          if (!flat) {
+            if (!curPos || (curPos.side === 'buy' ? 1 : -1) * pairSlowSigned < -QTY_EPS) {
               throw new VarLighterError(
                 409,
                 'unhedged_position',
@@ -5677,10 +5719,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
             }
           }
           const aligned = manual.positions.find(p => p.pairKey === pairKey);
-          if (Math.abs(pairSlowSigned) <= stepTol) {
+          if (flat) {
             manual.positions = manual.positions.filter(p => p.pairKey !== pairKey);
           } else if (aligned) {
-            const alignedQty = roundNear(Math.abs(pairSlowSigned), sharedDec);
+            const alignedQty = Math.abs(pairSlowSigned);
             const prevQty = aligned.qty > QTY_EPS ? aligned.qty : alignedQty;
             const scale = prevQty > QTY_EPS ? alignedQty / prevQty : 1;
             aligned.qty = alignedQty;
@@ -5724,7 +5766,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               previous.ref.note = inc.note;
             }
           }
-          if (curPos && Math.abs(pairSlowSigned) <= stepTol) {
+          if (curPos && flat) {
             livePositionsByPair.delete(pairKey);
             liveEmergencyRetries.delete(curPos.id);
           } else if (curPos && aligned) {

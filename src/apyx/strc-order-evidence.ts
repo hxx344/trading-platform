@@ -31,6 +31,14 @@ export class StrcOrderFrozen extends Error {
     this.recorded = recorded;
   }
 }
+// 仅本轮新发生的存储故障可携带一次保护性撤单的依据。重读到的冻结不能恢复这一资格。
+export class StrcEvidenceFailure extends StrcOrderFrozen {
+  working?: { order: ApyxHedgeRecord; data: Evidence };
+  constructor(message: string, working?: StrcEvidenceFailure['working']) {
+    super(message, true);
+    this.working = working;
+  }
+}
 export const strcEvidenceKey = (client: string) => 'strc_evidence:' + client;
 
 // 仅在原单和元数据两处都无法写入时兜底，防止本进程把普通查询当作解冻。
@@ -83,7 +91,7 @@ export function checkStrcBooking(
   return terminal;
 }
 
-function freeze(store: Ledger, original: ApyxHedgeRecord, data: Evidence, detail: string): never {
+function writeFreeze(store: Ledger, original: ApyxHedgeRecord, data: Evidence, detail: string): string {
   const client = original.clientOrderId;
   const floor = data.floor ? `，已见累计下限 ${data.floor.filledQuantity}，时标 ${data.floor.updatedAt}` : '';
   const blocked = `${FROZEN}，${client} ${detail}${floor}，禁止自动查撤和重发，须人工核对原单归属`;
@@ -106,40 +114,52 @@ function freeze(store: Ledger, original: ApyxHedgeRecord, data: Evidence, detail
     pending.set(client, blocked);
     failedWrites.set(store, pending);
   }
-  throw new StrcOrderFrozen(blocked, true);
+  return blocked;
+}
+
+function freeze(store: Ledger, original: ApyxHedgeRecord, data: Evidence, detail: string): never {
+  throw new StrcOrderFrozen(writeFreeze(store, original, data, detail), true);
+}
+
+function matches(order: ApyxHedgeRecord, data: Evidence, report: OrderReport): boolean {
+  return Boolean(report.remoteId) && report.clientOrderId === order.clientOrderId && (!data.remoteId || report.remoteId === data.remoteId)
+    && report.symbol === order.symbol && report.side === order.side && cmp(report.quantity, order.qty) === 0;
 }
 
 /** 同步保留首号与独立时标、累计量下限。旧正量只用于阻止误结清，不能传给成交入账。 */
 function observe(store: Ledger, order: ApyxHedgeRecord, report: OrderReport, retained: Evidence): boolean {
   // 先用发单意图或查撤前取出的原单校验回报。即使下一个 SQLite 读取失败，也能独立冻结首号和下限。
   let next = retained;
+  function checkCurrent(floor: CancelEvidence) {
+    const current = store.getHedge(order.clientOrderId);
+    if (!current || current.positionId !== retained.positionId || current.binanceAccountKey !== retained.account) {
+      throw new OrderOwnerConflict('read-failed', '原单账户或持仓变化');
+    }
+    if (current.remoteId && current.remoteId !== report.remoteId) {
+      // 兄弟引擎可能在网络等待期间已保存首号。不得把本次异号回报的量记到该编号下。
+      next = { ...retained, remoteId: current.remoteId };
+      next = readEvidence(store, current);
+      throw new OrderOwnerConflict('read-failed', '原交易所编号冲突');
+    }
+    const previous = readEvidence(store, current).floor;
+    const verified = report.status !== 'acknowledged' && meetsCancelEvidence(retained.floor, report)
+      && meetsCancelEvidence(previous, report) && cmp(report.filledQuantity, current.filledQty) >= 0;
+    // 合并网络等候期间留下的更强证据，独立比较交易所时标与累计量。
+    if (previous) {
+      floor.updatedAt = Math.max(floor.updatedAt, previous.updatedAt);
+      if (cmp(previous.filledQuantity, floor.filledQuantity) > 0) floor.filledQuantity = previous.filledQuantity;
+      if (previous.nonIoc) floor.nonIoc = true;
+    }
+    return { current, previous, verified };
+  }
   try {
-    if (!report.remoteId || report.clientOrderId !== order.clientOrderId || (retained.remoteId && retained.remoteId !== report.remoteId)
-      || report.symbol !== order.symbol || report.side !== order.side || cmp(report.quantity, order.qty) !== 0) {
+    if (!matches(order, retained, report)) {
       throw new OrderOwnerConflict('read-failed', '回报与原委托冲突');
     }
     const floor = mergeCancelEvidence(retained.floor, report);
     next = { ...retained, remoteId: report.remoteId, floor };
     const eligible = store.tx(() => {
-      const current = store.getHedge(order.clientOrderId);
-      if (!current || current.positionId !== retained.positionId || current.binanceAccountKey !== retained.account) {
-        throw new OrderOwnerConflict('read-failed', '原单账户或持仓变化');
-      }
-      if (current.remoteId && current.remoteId !== report.remoteId) {
-        // 兄弟引擎可能在网络等待期间已保存首号。不得把本次异号回报的量记到该编号下。
-        next = { ...retained, remoteId: current.remoteId };
-        next = readEvidence(store, current);
-        throw new OrderOwnerConflict('read-failed', '原交易所编号冲突');
-      }
-      const previous = readEvidence(store, current).floor;
-      const verified = report.status !== 'acknowledged' && meetsCancelEvidence(retained.floor, report)
-        && meetsCancelEvidence(previous, report) && cmp(report.filledQuantity, current.filledQty) >= 0;
-      // 合并网络等候期间留下的更强证据，独立比较交易所时标与累计量。
-      if (previous) {
-        floor.updatedAt = Math.max(floor.updatedAt, previous.updatedAt);
-        if (cmp(previous.filledQuantity, floor.filledQuantity) > 0) floor.filledQuantity = previous.filledQuantity;
-        if (previous.nonIoc) floor.nonIoc = true;
-      }
+      const { current, previous, verified } = checkCurrent(floor);
       if (!current.remoteId) store.updateHedge({ ...current, remoteId: report.remoteId });
       if (!previous || floor.updatedAt !== previous.updatedAt || floor.filledQuantity !== previous.filledQuantity
         || floor.nonIoc !== previous.nonIoc) {
@@ -153,7 +173,20 @@ function observe(store: Ledger, order: ApyxHedgeRecord, report: OrderReport, ret
   } catch (error) {
     if (error instanceof StrcOrderFrozen && error.recorded) throw error;
     // 必须已退出证据事务，否则随该事务回滚会一并丢失冻结。
-    freeze(store, order, next, error instanceof OrderOwnerConflict ? '交易所编号或委托归属冲突' : '受理或成交证据读写失败');
+    if (error instanceof OrderOwnerConflict || next === retained) freeze(store, order, next, '交易所编号或委托归属冲突');
+    let working: StrcEvidenceFailure['working'];
+    // 事务可能在读取原行之前就失败。独立复核同一笔活动单，无法复核则只冻结，绝不按客户号盲撤。
+    if (order.orderType === 'LIMIT_GTX' && !report.terminal && (report.status === 'new' || report.status === 'partially-filled')
+      && next.floor && next.remoteId === report.remoteId) {
+      try {
+        const { current, verified } = checkCurrent(next.floor);
+        if (verified && matches(current, next, report)) working = { order, data: next };
+      } catch (retryError) {
+        if (retryError instanceof StrcOrderFrozen && retryError.recorded) throw retryError;
+        if (retryError instanceof OrderOwnerConflict) freeze(store, order, next, '交易所编号或委托归属冲突');
+      }
+    }
+    throw new StrcEvidenceFailure(writeFreeze(store, order, next, '受理或成交证据读写失败'), working);
   }
 }
 
@@ -163,6 +196,51 @@ function original(store: Ledger, binding: AccountBinding, request: OrderRequest)
     throw new StrcOrderFrozen('STRC 原委托或绑定账户不一致，须人工核对');
   }
   return order;
+}
+
+/** 仅供首次发单或原单查询当轮的存储故障使用。与普通撤单分离，冻结期间只追加证据，不入账。 */
+export async function protectWorkingStrcOrder(
+  store: Ledger, binance: VenueConnector, binding: AccountBinding, request: OrderRequest, failure: StrcEvidenceFailure,
+): Promise<void> {
+  if (!failure.working) return;
+  const { order, data } = failure.working;
+  failure.working = undefined;
+  const remoteId = data.remoteId;
+  if (!remoteId || request.timeInForce !== 'gtx' || request.clientOrderId !== order.clientOrderId) return;
+  let sent = false;
+  const verify = () => {
+    const current = original(store, binding, request);
+    const raw = store.getMeta(strcEvidenceKey(order.clientOrderId));
+    const meta = raw === null ? null : JSON.parse(raw) as Evidence;
+    const marks = [failedWrites.get(store)?.get(order.clientOrderId), meta?.blocked,
+      current.error?.startsWith(FROZEN) ? current.error : undefined];
+    if (sent || !marks.includes(failure.message) || marks.some(mark => mark && mark !== failure.message)
+      || current.mode !== 'live' || (current.status !== 'unknown' && current.status !== 'inflight')
+      || current.binanceAccountKey !== data.account || current.positionId !== data.positionId
+      || (current.remoteId && current.remoteId !== remoteId) || current.orderType !== 'LIMIT_GTX'
+      || current.symbol !== request.symbol || current.side !== request.side || cmp(current.qty, request.quantity) !== 0
+      || current.positionSide !== request.positionSide || current.reduceOnly !== request.reduceOnly
+      || (meta && (meta.account !== data.account || meta.positionId !== data.positionId || meta.remoteId !== remoteId))) {
+      throw new StrcOrderFrozen('活动 GTX 原委托或冻结依据已变化，禁止撤单');
+    }
+  };
+  const keep = (report: OrderReport) => {
+    if (!matches(order, data, report)) throw new OrderOwnerConflict('read-failed', '保护性撤单回报归属冲突');
+    data.floor = mergeCancelEvidence(data.floor, report);
+    writeFreeze(store, order, data, '受理或成交证据读写失败，保护性撤单后待核');
+  };
+  try {
+    verify();
+    const report = await binance.cancel(binding, request, {
+      remoteId, signal: AbortSignal.timeout(3_000), expectedAssetClass: 'equity',
+      beforeSend: () => { verify(); sent = true; },
+      onCancelEvidence: keep,
+    });
+    keep(report);
+  } catch (error) {
+    if (error instanceof OrderOwnerConflict) writeFreeze(store, order, data, '保护性撤单回报归属冲突');
+    // 超时、查无或归属变化均不重试，仍以本次停机和冻结交人工处理。
+  }
 }
 
 /** 所有首次实盘回报都先保留证据，即使终态成交与持仓写入随后回滚。 */

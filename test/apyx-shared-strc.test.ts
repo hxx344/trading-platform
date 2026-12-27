@@ -294,6 +294,102 @@ for (const owner of ['cow', 'loop'] as const) {
     }
   }
 
+  for (const fault of ['首次短事务', '首次读原单', '查询读元数据', '查询写元数据', '查询异主', '首次异号', '撤单临发冻结变化'] as const) {
+    test(`${owner} 活动 GTX 留证失败（${fault}），仅本轮同号同主可尽责撤一次且保留冻结`, async () => {
+      await withTempDir('apyx-active-gtx-', async dir => {
+        const exchange = sharedBinance();
+        let engines = openEngines(dir, exchange);
+        try {
+          await openBoth(engines, exchange);
+          if (owner === 'cow') recordCowFill(engines.cow, 'sell_apx', exchange.now());
+          else recordLoopSale(engines.loop);
+          exchange.state.ask = '100.05';
+          Object.assign(exchange.connector.capabilities, { postOnly: true, cancelable: true });
+          const store = () => engines[owner].store;
+          const query = fault.startsWith('查询');
+          const conflict = fault === '查询异主' || fault === '首次异号';
+          const guarded = !conflict && fault !== '撤单临发冻结变化';
+          let client = '', sends = 0, queries = 0, attempts = 0, failed = false;
+          let working!: OrderReport;
+          const canceled: Array<[string, string, string | null | undefined, boolean]> = [];
+          const key = () => 'strc_evidence:' + client;
+          function injectFailure() {
+            const ledger = store();
+            const method = fault === '首次读原单' ? 'getHedge' : fault === '查询读元数据' ? 'getMeta'
+              : fault === '查询写元数据' ? 'setMeta' : 'tx';
+            const original = ledger[method].bind(ledger);
+            Object.defineProperty(ledger, method, { configurable: true, value: (...args: unknown[]) => {
+              if (!failed && (method === 'tx' || args[0] === (method === 'getHedge' ? client : key()))) {
+                failed = true;
+                throw new Error('模拟活动单留证失败');
+              }
+              return Reflect.apply(original, ledger, args);
+            } });
+          }
+          exchange.connector.place = async (_binding, req, opts) => {
+            opts.beforeSend();
+            sends++;
+            client = req.clientOrderId;
+            working = { clientOrderId: client, symbol: req.symbol, side: req.side, quantity: req.quantity,
+              remoteId: '508', filledQuantity: '1', averagePrice: '100', status: 'partially-filled', terminal: false, updatedAt: exchange.now() };
+            if (query || fault === '首次异号') {
+              const id = query ? '508' : '507';
+              if (owner === 'cow') engines.cow.store.rememberHedgeRemoteId(client, accountKey, id);
+              else engines.loop.store.rememberHedgeRemoteId(accountKey, client, id);
+            }
+            if (query) throw new VenueError('uncertain', '未收到创建回报');
+            injectFailure();
+            return working;
+          };
+          exchange.connector.query = async () => {
+            queries++;
+            if (queries !== 1) return null;
+            if (fault === '查询异主') return { ...working, clientOrderId: 'someone-else' };
+            injectFailure();
+            return working;
+          };
+          exchange.connector.cancel = async (account, req, opts) => {
+            attempts++;
+            if (fault === '撤单临发冻结变化') {
+              const meta = JSON.parse(store().getMeta(key())!);
+              store().setMeta(key(), JSON.stringify({ ...meta, blocked: '另一引擎发现原号异主' }));
+            }
+            opts.beforeSend();
+            canceled.push([account.accountId, req.clientOrderId, opts.remoteId, opts.signal !== signal && !opts.signal.aborted]);
+            const receipt: OrderReport = { ...working, status: 'canceled', terminal: true, filledQuantity: '0',
+              averagePrice: null, updatedAt: working.updatedAt + 2 };
+            return verifyZeroFillCancellation(receipt, async () => ({ ...working, filledQuantity: '2', updatedAt: working.updatedAt + 1 }), opts.onCancelEvidence);
+          };
+          const result = owner === 'cow'
+            ? await engines.cow.hedger.unwindShort(owner, DEFAULT_APYX_EXEC_CONFIG, signal, { preferMaker: true })
+            : await loopHedger(engines).unwindTo(owner, '4', DEFAULT_FLASH_LOOP_CONFIG, signal, undefined, false);
+          assert.equal(result.ok, false);
+          assert.equal(failed, fault !== '查询异主');
+          assert.equal(attempts, conflict ? 0 : 1);
+          assert.deepEqual(canceled, guarded ? [[binding.accountId, client, '508', true]] : []);
+          await exchange.sleep(60_000);
+          engines.close();
+          engines = openEngines(dir, exchange);
+          const hedger = owner === 'cow' ? engines.cow.hedger : loopHedger(engines);
+          assert.equal((await hedger.recoverUnsettledHedges(signal, owner)).settled, 0);
+          assert.deepEqual([sends, queries, attempts], [1, query ? 1 : 0, conflict ? 0 : 1]);
+          const saved = store().getHedge(client)!;
+          assert.equal(saved.remoteId, fault === '首次异号' ? '507' : '508');
+          assert.equal(saved.status, 'unknown');
+          assert.equal(saved.filledQty, '0');
+          assert.match(saved.error ?? '', /冻结/);
+          const evidence = JSON.parse(store().getMeta(key())!);
+          assert.equal(evidence.remoteId, saved.remoteId);
+          if (guarded) {
+            assert.equal(evidence.floor.updatedAt, working.updatedAt + 2);
+            assert.equal(evidence.floor.filledQuantity, '2');
+          } else if (conflict) assert.equal(evidence.floor, undefined);
+          else assert.match(evidence.blocked, /异主/);
+        } finally { engines.close(); }
+      });
+    });
+  }
+
   test(`${owner} 首次终态与已知首号冲突时保留第一编号，重启不再自动查询或计账`, async () => {
     await withTempDir('apyx-early-original-', async dir => {
       const exchange = sharedBinance();

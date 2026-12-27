@@ -2608,6 +2608,7 @@ export class ApyxExecStore {
       ON CONFLICT(client_order_id) DO UPDATE SET
         sent_at = excluded.sent_at
         WHERE apyx_hedges.status = 'inflight' AND apyx_hedges.remote_id IS NULL AND apyx_hedges.filled_qty = '0'
+        AND NOT EXISTS (SELECT 1 FROM apyx_exec_meta WHERE key = 'strc_evidence:' || apyx_hedges.client_order_id)
         AND apyx_hedges.position_id = excluded.position_id AND apyx_hedges.binance_account_key IS excluded.binance_account_key
     `).run(
       rec.clientOrderId, rec.positionId, rec.mode, rec.role, rec.attempt, rec.symbol, rec.side,

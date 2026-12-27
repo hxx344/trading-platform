@@ -4,7 +4,7 @@ import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { accountLevFor, baseCoinOf, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
@@ -12,7 +12,7 @@ import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
 import { verifiedLeverageNotice } from './crossex-display.ts';
@@ -35,6 +35,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const maker = isMakerMode(draft.mode);
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
+  const [labelA, labelB] = marginLegLabels(activePair);
+  const [makerLabel, hedgeLabel] = makerLeg === 'A' ? [labelA, labelB] : [labelB, labelA];
   const marketHedge = isLegacyExec && usesMarketHedge(draft);
   const wsMaker = !isLegacyExec && (!!state.portfolio || koreaPair(activePair));
   const spread = spreadTerms({ ...draft, pair: activePair });
@@ -48,11 +50,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const rpiHint = !anyRpiSupported
     ? '当前组合两条腿均不支持 RPI，已禁用该选项。'
     : draft.mode === 'rpi' && !makerRpiSupported
-      ? `${formatLegShort(makerSpec)} 不支持 RPI，请切换至支持 RPI 的腿。`
+      ? `${makerLabel} 不支持 RPI，请切换至支持 RPI 的腿。`
       : draft.mode !== 'rpi' && (!isLegacyPair || rpiSupportedA) && (!rpiSupportedA || !rpiSupportedB)
-        ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
+        ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
         : draft.mode === 'rpi' && (!rpiSupportedA || !rpiSupportedB)
-          ? `${formatLegShort(!rpiSupportedA ? activePair.legA : activePair.legB)} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
+          ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
           : null;
   const live = !!state.account;
   const p = estimate?.pricing;
@@ -142,22 +144,22 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
               type="button"
               aria-pressed={makerLeg === 'A'}
               disabled={draft.mode === 'rpi' && !rpiSupportedA}
-              title={draft.mode === 'rpi' && !rpiSupportedA ? `${formatLegShort(activePair.legA)} 不支持 RPI 挂单` : undefined}
+              title={draft.mode === 'rpi' && !rpiSupportedA ? `${labelA} 不支持 RPI 挂单` : undefined}
               onClick={() => edit({ makerLeg: 'A' })}
-            >{formatLegShort(activePair.legA)}</button>
+            >{labelA}</button>
             <button
               type="button"
               aria-pressed={makerLeg === 'B'}
               disabled={draft.mode === 'rpi' && !rpiSupportedB}
-              title={draft.mode === 'rpi' && !rpiSupportedB ? `${formatLegShort(activePair.legB)} 不支持 RPI 挂单` : undefined}
+              title={draft.mode === 'rpi' && !rpiSupportedB ? `${labelB} 不支持 RPI 挂单` : undefined}
               onClick={() => edit({ makerLeg: 'B' })}
-            >{formatLegShort(activePair.legB)}</button>
+            >{labelB}</button>
           </div>
         </div>}
         {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
           <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
         {maker && rpiHint && <small className="muted">{rpiHint}</small>}
-        {maker && <small className="muted">在 {formatLegShort(makerSpec)} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {formatLegShort(hedgeSpec)} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交，核实零成交后最多追价 8 次' : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
+        {maker && <small className="muted">在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交，核实零成交后最多追价 8 次' : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
         <div className="cx-line cx-amount-row">
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
@@ -189,7 +191,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <span>{notionalPair ? '配比偏差' : spread?.admissionOnly ? '挂单时预估价差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
       {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && (!vm.unavailable || vm.reviewing) &&
-        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{formatLegShort(hedgeSpec)} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
+        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}

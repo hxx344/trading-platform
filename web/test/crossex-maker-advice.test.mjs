@@ -66,6 +66,20 @@ test('同成本按各自首批覆盖倍数决胜，名义比例不直接比较�
   assert.equal(advise({}, {}, null, { ...byValue, legB: { ...byValue.legB, symbol: 'GATE_FUTURE_ETH_USDC' } }).maker, null);
 });
 
+test('同所同标的不同计价币按合约列出对冲方向，优势反转时原因也指向正确合约', () => {
+  const btc = {
+    ...pair, legA: { ...pair.legA, symbol: 'BYBIT_FUTURE_BTC_USDT' },
+    legB: { ...pair.legA, symbol: 'BYBIT_FUTURE_BTC_USDC' },
+  };
+  const first = advise({}, {}, batch, btc);
+  assert.deepEqual(first.names, ['Bybit BTC/USDT', 'Bybit BTC/USDC']);
+  assert.equal(first.maker, 'B');
+  assert.match(first.reason, /^Bybit BTC\/USDT /);
+  const flipped = advise({ b: { ...b, asks: [['100.01', '20']] } }, {}, batch, btc);
+  assert.equal(flipped.maker, 'A');
+  assert.match(flipped.reason, /^Bybit BTC\/USDC /);
+});
+
 test('空金额初判，优势冲突不强推，填入后使用实际分批数量，不覆盖草稿', () => {
   const state = { market, account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
   assert.equal(hedgeBatch({ ...draft, amount: '' }, state, null, time), null);

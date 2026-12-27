@@ -70,11 +70,14 @@ export function makerAdvice(books: MakerBooks | null, pair: PairConfig, market: 
   const a = hedgeSide(books.a, market.gate, orderSide(pair.legA.side), slip, batch?.a);
   const b = hedgeSide(books.b, market.short, orderSide(pair.legB.side), slip, batch?.b);
   if (!a || !b) return '等待有效买卖档位';
-  const result = (maker: MakerLeg | null, reason: string) => ({ maker, reason, a, b, slip });
-  const hedgeName = (leg: PairConfig['legA']) => VENUE[leg.venue] +
-    (pair.legA.venue === pair.legB.venue ? ' ' + baseCoinOf(leg.symbol) : '');
+  const { legA, legB } = pair;
+  const sameVenue = legA.venue === legB.venue;
+  const sameBase = baseCoinOf(legA.symbol) === baseCoinOf(legB.symbol);
+  const names = [legA, legB].map(({ venue, symbol }) => !sameVenue ? VENUE[venue]
+    : VENUE[venue] + ' ' + baseCoinOf(symbol) + (sameBase ? '/' + quoteCoinOf(symbol) : ''));
+  const result = (maker: MakerLeg | null, reason: string) => ({ maker, reason, a, b, slip, names });
   const prefer = (hedgeA: boolean, why: string) =>
-    result(hedgeA ? 'B' : 'A', hedgeName(hedgeA ? pair.legA : pair.legB) + ' ' + why);
+    result(hedgeA ? 'B' : 'A', names[hedgeA ? 0 : 1] + ' ' + why);
   // 对冲 A 更优时挂 B，反之亦然。先看滑点内是否够量，再比首批成本，同价优先余量。
   if (a.coverage && b.coverage) {
     if (!a.cost && !b.cost) return result(null, '两侧可见深度均不足首批');
@@ -86,7 +89,7 @@ export function makerAdvice(books: MakerBooks | null, pair: PairConfig, market: 
   // 未填量时仅在点差和可比深度不相悖时初判。名义组合不能直接比较不同标的数量。
   if (a.depth.isZero() && b.depth.isZero()) return result(null, '滑点范围内均无可用深度');
   const byQty = pair.ratioMode === 'qty';
-  if (byQty ? baseCoinOf(pair.legA.symbol) !== baseCoinOf(pair.legB.symbol)
+  if (byQty ? !sameBase
     : quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol)) return result(null, '填入委托量后比较首批');
   const depthA = byQty ? a.depth : a.depth.mul(a.mid);
   const depthB = byQty ? b.depth : b.depth.mul(b.mid);

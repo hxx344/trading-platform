@@ -1,8 +1,8 @@
 import { createContext, useContext, useMemo } from 'react';
-import { baseCoinOf, formatLegShort } from '../../../src/crossex/pair.ts';
+import { baseCoinOf } from '../../../src/crossex/pair.ts';
 import type { Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, State } from '../../../src/crossex/types.ts';
-import { formatDecimal, VENUE, type Draft } from './crossex-form.ts';
+import { formatDecimal, marginLegLabels, type Draft } from './crossex-form.ts';
 import { hedgeBatch, makerAdvice, type MakerBooks } from './maker-advice.ts';
 
 export const MakerBookContext = createContext<MakerBooks | null>(null);
@@ -18,7 +18,7 @@ export function MakerAdvice({ pair, draft, pricing, state, now }: {
   const { legA, legB } = pair;
   return <div className="cx-maker-advice" role="group" aria-label="挂单腿建议">
     <div className="cx-line">
-      {maker && <strong>建议挂 {formatLegShort(maker === 'A' ? legA : legB)}</strong>}
+      {maker && <strong>建议挂 {marginLegLabels(pair)[maker === 'A' ? 0 : 1]}</strong>}
       <span>{reason}</span>
     </div>
     <table className="cx-compare" aria-label="两种挂法的对冲盘口">
@@ -31,7 +31,7 @@ export function MakerAdvice({ pair, draft, pricing, state, now }: {
         const leg = i ? legB : legA;
         const base = baseCoinOf(leg.symbol);
         return <tr key={leg.symbol}>
-          <th scope="row">{VENUE[leg.venue]}{legA.venue === legB.venue && ' ' + base} {row.side === 'BUY' ? '买入' : '卖出'}</th>
+          <th scope="row">{advice.names[i]} {row.side === 'BUY' ? '买入' : '卖出'}</th>
           <td>{row.width.toFixed(2)} bp</td>
           <td>{row.coverage
             ? (row.coverage.isZero() && row.depth.gt(0) ? '<0.01' : formatDecimal(row.coverage.toFixed(), 2)) + ' 倍'

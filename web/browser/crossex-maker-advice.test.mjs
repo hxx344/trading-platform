@@ -94,3 +94,45 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   assert.equal(await advice.count(), 0);
   assert.deepEqual(orders, []);
 });
+
+test('CrossEx 同所 BTC 双多在挂单按钮、推荐和两条买入行区分 USDT 与 USDC', async t => {
+  const { site, flags } = await tradingSite(t);
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, mobile);
+  const items = ['USDT', 'USDC'].map(quote => ({
+    venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_' + quote, base: 'BTC', quote, defaultLeverage: '5',
+    supportCross: true, supportRpi: true, maxLimit: '100000', maxMarket: '40000',
+  }));
+  await page.route('**/api/crossex/catalog*', route => route.fulfill({ json: {
+    updatedAt: Date.now(), stale: false, error: null, items,
+  } }));
+  flags.readPair = pair => {
+    const at = Date.now();
+    const book = (leg, ask) => {
+      const q = quote('BYBIT', at);
+      q.rule.supportRpi = true;
+      return { ...q, symbol: leg.symbol, ask, asks: [[ask, '100000']] };
+    };
+    return { gate: book(pair.legA, '10.03'), short: book(pair.legB, '10.02') };
+  };
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: '自定义' }).click();
+  for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
+    await page.getByLabel(title + ' 交易所').selectOption('BYBIT');
+    await page.getByLabel(title + ' 合约').selectOption(items[i].symbol);
+    await page.getByRole('group', { name: title + ' 方向' }).getByText('多').click();
+  }
+  await page.getByRole('button', { name: '应用组合' }).click();
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲' }).click();
+  await ticket.getByRole('button', { name: '按数量' }).click();
+  await ticket.getByLabel('主腿总数量').fill('100');
+  for (const { quote } of items) {
+    await ticket.getByRole('button', { name: 'Bybit BTC/' + quote + ' 多' }).click();
+    await ticket.getByRole('rowheader', { name: 'Bybit BTC/' + quote + ' 买入' }).waitFor();
+  }
+  await ticket.getByText('建议挂 Bybit BTC/USDT 多').waitFor();
+  await ticket.getByText(/Bybit BTC\/USDC 对冲偏离中价更少/).waitFor();
+  await layout(page, '390-maker-same-venue');
+});

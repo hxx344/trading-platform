@@ -2,7 +2,7 @@
 
 ## 范围与结论
 
-本批为 R3，改变全平台开仓的放行条件。功能提交为 `7fe4fc21`、`11402090`，修复提交为 `0e41c285`、`301b16cb`，其间合并主线到 v0.399.0。行为约定见 [loss-breaker.md](../loss-breaker.md)。
+本批为 R3，改变全平台开仓的放行条件。功能提交为 `7fe4fc21`、`11402090`，修复提交为 `0e41c285`、`301b16cb`，其间合并主线到 v0.400.1。v0.400.0 的 CrossEx 改动均为只读查询，没有新增开仓路径。行为约定见 [loss-breaker.md](../loss-breaker.md)。
 
 - 状态机、统计和接口：`src/service/{loss-breaker,loss-breaker-http}.ts`、`src/service/analytics/daily-loss.ts`。
 - 开仓闸门：`src/service/{l205-wiring,domain-assembly,main}.ts`、`src/crossex/`、`src/exdiv-arb/`、`src/options/engine.ts`、`src/oil/rules.ts`、`src/legs/`。
@@ -50,9 +50,9 @@
 - Windows 原生 TypeScript 检查、`pnpm check`、`pnpm lint:ts`、`pnpm build:web` 通过。
 - `test/loss-breaker*.test.ts` 与 `web/test/loss-breaker-form.test.mjs` 共 74 项通过，`web/browser/loss-breaker.test.mjs` 浏览器用例通过。
 - 期权、Apyx、MEV、DEX 实盘、预测挂单、L2 净额协调和滚动减仓的受影响用例通过。
-- 分支 CI 在 `13baf240` 全部通过，见[运行 52173658883](https://github.com/hxx344/trading-platform/actions/runs/52173658883)。`301b16cb` 的分支 CI 见[运行 52174740907](https://github.com/hxx344/trading-platform/actions/runs/52174740907)，正式发布以主线 CI 为准。
+- 分支 CI 在 `13baf240` 全部通过，见[运行 52173658883](https://github.com/hxx344/trading-platform/actions/runs/52173658883)。其后的提交没有单独跑分支 CI，由正式发布的主线 CI 把关。
 - 未使用 WSL，未接真实账户、交易所或服务器。
 
 ## 回滚
 
-上一个已签名正式版为 [v0.399.0](https://github.com/hxx344/trading-platform/releases/tag/v0.399.0)。回滚后没有熔断保护，先记录熔断状态并人工停掉需要保护的策略，核清在途委托再回退。新表和新增字段保留，旧版忽略；重新升级后读回原锁存状态。
+上一个已签名正式版为 [v0.400.1](https://github.com/hxx344/trading-platform/releases/tag/v0.400.1)。回滚后没有熔断保护，先记录熔断状态并人工停掉需要保护的策略，核清在途委托再回退。新表和新增字段保留，旧版忽略；重新升级后读回原锁存状态。

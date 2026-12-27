@@ -294,6 +294,9 @@ const RULE_LABELS = new Map([
 ]);
 // 诊断码允许前缀匹配。快速复查只认本次请求的精确回报，不从展示字段或持久记录推断。
 const confirmedRuleIssues = new WeakMap<Order | OrderRejected, string>();
+// 仅用于核对私有推送和原号查询的同一条核零回声，不能据此决定是否允许换腿。
+const fokZeroKeys = new WeakMap<Order, string>();
+export const fokZeroKey = (order: Order) => fokZeroKeys.get(order);
 export function confirmedRuleIssue(reply: Order | OrderRejected) {
   return confirmedRuleIssues.get(reply);
 }
@@ -1317,6 +1320,12 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
+  if (raw.time_in_force === 'FOK' && order.terminal && order.filled === '0' && /^koru-b[rh]-/.test(intent.text) &&
+      (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
+      !paramConflict(raw, intent, false)) {
+    const exact = JSON.stringify([order.text, order.id, order.at, order.status, raw.reason ?? null]);
+    if (exact.length <= 4608) fokZeroKeys.set(order, createHash('sha256').update(exact).digest('hex'));
+  }
   if (raw.time_in_force === 'FOK' && order.venue === 'GATE' && order.filled === '0' && order.terminal &&
       (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
       ((order.status === 'CANCELLED' && absent(raw.reason)) ||
@@ -2095,7 +2104,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           checkAccount(isRecord(b), 'CrossEx accounts 响应格式无效');
           const { user, equity, initial, maintenance, available, openBlocked } = parseBalance(b, uid);
           veto.available = available;
-          if (auditMaker) {
+          if (auditMaker || closeAudit === 'reduce') {
             veto.assetIssue = inspectAccountAssets(b, user, equity, initial, maintenance, veto).assetIssue;
             const block = openBlocked ?? (cmp(available, '0') <= 0 ? 'CrossEx accounts.available_margin 不足' : '');
             if (block) veto.assetIssue = { retryable: false, reason: block + (veto.assetIssue ? '，' + veto.assetIssue.reason : '') };

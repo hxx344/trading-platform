@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
-import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
+import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
+import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { canAutoResume, closeRestoreGrant, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
@@ -77,6 +77,43 @@ export function autoResumeAt(s: Ledger) {
   if (!job) return null;
   const auto = job.autoResume!;
   return auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
+}
+
+// 同步拒单后原号可能已离开 pending，此时迟到的正成交仍须阻止下一次调度。
+// 只有已按原号结清、逐字段一致的核零回声可以免于使连接版本失效。
+export function checkLateClosePush(book: Book, row: Record<string, unknown>, trade: boolean, at: number, now: number) {
+  const { binding, closeZeros, job } = book.state;
+  if (!binding || !job || row.user_id !== binding.uid) return false;
+  const prior = closeZeros?.find(({ intent, id }) => row.text === intent.text ||
+    row.client_order_id === intent.text || (id && row.order_id === id));
+  if (!prior || prior.intent.text === job.pending?.text) return false;
+  const { intent, id, key } = prior;
+  const watch = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
+  if (!trade && key && id && Number.isSafeInteger(at) && at <= now + 1000 && now - at < 6000) {
+    try {
+      const o = pushedOrder(row, watch);
+      if (o.at <= now + 1000 && now - o.at < 6000 && fokZeroKey(o) === key) return true;
+    } catch { /* 检查原号冲突 */ }
+  }
+  const { conflict: disputed, seen } = classify(watch, [{ row, trade }]);
+  const positive = seen.some(o => o.positive);
+  if (!job.autoResume || (!disputed && !positive && (id || !seen.length))) return false;
+  book.update(s => {
+    const j = s.job!;
+    delete j.autoResume;
+    // 只有同步拒绝尚无入账终态，才可恢复原号。已有另一张委托时绝不覆盖它。
+    if (!id && !j.pending && !j.ioc && !s.rebalance?.pending) {
+      s.inBatch = true;
+      j.pending = intent;
+      s.pendingAt = prior.at;
+      if (prior.reservation) s.reservation = prior.reservation;
+      Object.assign(s, emptyEvidence(), { orderEvidence: true, pendingPositive: positive, pendingConflict: disputed });
+    }
+    const reason = '平仓修复原号 ' + intent.text + ' 的迟到推送与拒绝或核零记录冲突';
+    logCheck(j, now, reason, '已停止自动恢复，需人工核对原单及持仓');
+    transition(s, 'review', reason + '，请人工核对原单及持仓', now);
+  });
+  return false;
 }
 
 interface Deps {
@@ -299,10 +336,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       }
       if (!alive()) return;
     }
-    const audit = auditOpen ? hedgeAudit({ runtime, checkLock }) : undefined;
+    // 只减本身不执行开仓审计，但本轮即使未能取价或被拒，也不能丢掉读到的低额。
+    const audit = auditOpen || closeGrant ? hedgeAudit({ runtime, checkLock }) : undefined;
     if (restore) {
       const meta = makerBase(restore.prior);
-      audit!.remember({ available: restore.prior.available, assetIssue: meta?.assetIssue });
       if (meta?.assetIssue) throw conflict(meta.assetIssue.reason);
       if (restore.prior.openBlocked) throw conflict(restore.prior.openBlocked);
     }
@@ -310,9 +347,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     const reduceQuote = opening && strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
     const readAccount = async () => {
       try {
-        const a = await api.account(undefined, audit?.expected ?? (closeGrant ? {
+        const a = await api.account(undefined, auditOpen ? audit!.expected : closeGrant ? {
           plan, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol, closeAudit: 'reduce',
-        } : undefined));
+        } : undefined);
         if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });
         return a;
       } catch (error) {
@@ -353,6 +390,12 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     };
     let view: BalancePreview, intent: Intent;
     try {
+      if (closeGrant && target.reduceOnly && closeGrant.source) {
+        const expected = target.venue === 'GATE' ? closeGrant.source.gate : closeGrant.source.short;
+        if (expected && closePositionId(account, target.venue) !== expected) {
+          throw conflict(target.venue + ' 持仓编号或创建时间缺失或变化');
+        }
+      }
       if (strategy === 'hedge' && audit) account = audit.verify(account);
       if (restore) {
         const source = requireCloseRestore(book.state, restore.qty).source!;
@@ -418,8 +461,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       });
       sent = true;
       const revision = book.revision;
-      const reconcileEcho = closeGrant && intent.reduceOnly && runtime.link?.closeFeed
-        ? watchCloseEcho(runtime.link, intent) : undefined;
+      if (closeGrant && runtime.link?.closeFeed) watchCloseEcho(runtime.link, intent);
       const outcome = await executeAcceptedBalance(runtime, view, intent, before, () => {
         if (!alive() || book.revision !== revision || book.state.job?.pending?.text !== intent.text) {
           throw conflict('任务或委托状态已变化，不再处理单腿');
@@ -433,7 +475,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         if (market.isBookCurrent?.(quote) === false || current.errors.length || current.qty !== intent.qty ||
             current.limitPrice !== intent.price) throw conflict('单腿处理条件已变化');
       }, message => {
+        if (runtime.link?.closeEcho?.text === intent.text) delete runtime.link.closeEcho;
         book.update(s => {
+          rememberCloseZero(s);
           s.job!.pending = null;
           s.pendingAt = null;
           Object.assign(s, emptyEvidence());
@@ -442,7 +486,6 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         });
       });
       const filled = !new D(before[target.venue]).eq(book.state.owned[target.venue]);
-      reconcileEcho?.(outcome.status === 'done' && outcome.ruleIssue ? book.state.job?.lastOrders[0] : undefined);
       if (outcome.status === 'pending') throw conflict(outcome.message);
       if (!filled) {
         if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });
@@ -520,6 +563,14 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       let change: ((s: Ledger) => void) | undefined;
       // 单腿处理自己会读取并核对实仓。没有未决原单时不重复读一轮账户。
       if (!hasResidual(book.state)) {
+        const pending = book.state.job!.pending;
+        if (pending?.tif === 'FOK' && /^koru-b[rh]-/.test(pending.text) && closeRestoreGrant(book.state.job!, binding)) {
+          if (!runtime.link) {
+            try { await runtime.prepareMaker?.(); } catch { /* 仍可按原号查询 */ }
+          }
+          if (!alive()) return;
+          if (runtime.link?.closeFeed) watchCloseEcho(runtime.link, pending);
+        }
         try { change = await verifyReconcile(runtime); }
         catch (error) {
           if (!alive() || !hasResidual(book.state)) throw error;

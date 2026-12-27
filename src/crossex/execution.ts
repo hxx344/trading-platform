@@ -1,10 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { completeOpenOrderList, confirmedRuleIssue, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
+import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
-import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
+import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { canAutoResume, accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
@@ -136,6 +136,7 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
+  if (filled.isZero()) rememberCloseZero(s, order, fokZeroKey(order));
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
   if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
   job.pending = null;
@@ -231,6 +232,7 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
             applyFokTerminalDraft(s, order, runtime.now());
             if (failure) logCheck(s.job!, failure.at, failure.reason, '第 ' + (i + 1) + ' 次查询核实原号终态，未重发');
           }, undefined, order);
+          runtime.link?.closeEcho?.settle(order);
         });
         return order;
       }

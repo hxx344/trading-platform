@@ -1,6 +1,6 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
-  confirmedRuleIssue, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
+  fokZeroKey, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
@@ -29,7 +29,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   assetFeed?: AssetFeed;
   // 仅供平仓被拒后的买开审计。不能让资产余额阻塞原只减委托。
   closeFeed?: AssetFeed;
-  closeEcho?: (row: Row, at: number, now: number) => boolean;
+  closeEcho?: { text: string; push(row: Row, at: number, now: number): void; settle(order: Order): void };
   idleAvailable?: { at: number; value: string };
   repairLimits?: { at: number; value: string }[];
   verified?: {
@@ -319,7 +319,12 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
       else earlyUpdates++;
       return;
     }
-    if (link && channel === 'order' && link.closeEcho?.(row, at, clock())) return;
+    if (link && channel === 'order' && link.closeEcho &&
+        (row.text === link.closeEcho.text || row.client_order_id === link.closeEcho.text)) {
+      link.closeEcho.push(row, at, clock());
+      link.version++;
+      return;
+    }
     if (link && !link.idleAssetIssue && isHarmlessIdlePush(link, channel, row, at, clock())) return;
     if (link) link.version++;
     else earlyUpdates++;
@@ -366,33 +371,43 @@ function sameTerminal(a: Order, b: Order) {
     (a.status !== 'REJECT' || (a.rejection === POST_ONLY_REJECTION) === (b.rejection === POST_ONLY_REJECTION));
 }
 
-// 只核销本次只减 FOK 与 REST 完全一致的拒单回声。REST 终态核清前推送
-// 照常使版本失效，其他异动、正成交、无订单号的同步拒绝均不能覆盖版本。
+// 先让推送使版本失效，按原号结清后仅核销这一笔 FOK 的相同核零回声。
+// 撤单回声与换腿资格无关。发生过任何其他变动都不能提高已核实版本。
 export function watchCloseEcho(link: MakerLink, intent: Intent) {
+  if (link.closeEcho?.text === intent.text) return;
   const start = link.version;
-  let seen: Order | undefined, count = 0, confirmed: Order | undefined;
-  const same = (a: Order, b: Order) => sameTerminal(a, b) && a.at === b.at && a.rejectionCode === b.rejectionCode;
-  link.closeEcho = (row, at, now) => {
-    if (row.user_id !== link.ws.uid || typeof row.order_id !== 'string' || !Number.isSafeInteger(at) ||
-        at > now + 1000 || now - at >= 6000 || row.text !== intent.text || row.time_in_force !== 'FOK' ||
-        row.position_side !== 'NONE' || row.type !== 'LIMIT') return false;
-    try {
-      const order = pushedOrder(row, { uid: link.ws.uid, intent, orderId: row.order_id, record() {} });
-      if (!confirmedRuleIssue(order) || !order.rejectionCode || order.at > now + 1000 || now - order.at >= 6000) return false;
-      if (confirmed) return same(order, confirmed);
-      if (!seen || same(order, seen)) { seen = order; count++; }
-    } catch { /* 交给普通推送失效处理 */ }
-    return false;
-  };
-  return (known: Order | undefined) => {
-    if (!known || known.text !== intent.text || !known.terminal || known.filled !== '0' || !known.rejectionCode) {
+  let seen: string | undefined, count = 0, openId: string | undefined, openedAt = 0;
+  link.closeEcho = {
+    text: intent.text,
+    push(row, at, now) {
+      if (row.user_id !== link.ws.uid || typeof row.order_id !== 'string' || !Number.isSafeInteger(at) ||
+          at > now + 1000 || now - at >= 6000) return;
+      try {
+        const order = pushedOrder(row, { uid: link.ws.uid, intent, orderId: row.order_id, record() {} });
+        if (order.at > now + 1000 || now - order.at >= 6000) return;
+        if (!seen && (order.status === 'NEW' || order.status === 'OPEN') && cleanMakerFields(row) &&
+            (!openId || openId === order.id)) {
+          openId = order.id;
+          openedAt = Math.max(openedAt, order.at);
+          count++;
+          return;
+        }
+        const key = fokZeroKey(order);
+        if (key && (!seen || seen === key)) {
+          seen = key;
+          count++;
+        }
+      } catch { /* 其他推送照常使版本失效 */ }
+    },
+    settle(order) {
+      if (order.text !== intent.text) return;
       delete link.closeEcho;
-      return;
-    }
-    confirmed = known;
-    if (seen && same(seen, known) && start === (link.verified?.version ?? 0) && link.version === start + count) {
-      link.verified = { positions: {}, ...link.verified, version: link.version };
-    }
+      const key = fokZeroKey(order);
+      if (count && key && (!seen || seen === key) && (!openId || (openId === order.id && openedAt <= order.at)) &&
+          start === (link.verified?.version ?? 0) && link.version === start + count) {
+        link.verified = { positions: {}, ...link.verified, version: link.version };
+      }
+    },
   };
 }
 

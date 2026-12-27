@@ -1,4 +1,5 @@
 import type { FundingArbRawPerpetualQuote } from './snapshot.ts';
+import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import {
   FUNDING_ARB_MAX_FUTURE_SKEW_MS, isExternalQuoteClosedOrFrozen, isLegFundingFresh,
   isSyntheticSpotVenue, legBookStaleMs, legBookTimestamp, legFundingStaleMs, selectLegSpreadBps,
@@ -19,6 +20,7 @@ export function matrixPauseReason(leg: FundingArbVenueLeg, tier: FundingArbVarTi
 export function matrixValidUntil(leg: FundingArbVenueLeg): number {
   const bookAt = legBookTimestamp(leg);
   return Math.min(leg.fundingAt + legFundingStaleMs(leg.venue),
+    isSyntheticSpotVenue(leg.venue) ? Infinity : fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt) - 1,
     bookAt === null ? Infinity : bookAt + legBookStaleMs(leg.venue));
 }
 
@@ -60,7 +62,8 @@ function reasonForMissing(row: Slot, raw: FundingArbMarketSnapshot, q: FundingAr
     if (isExternalQuoteClosedOrFrozen(q)) return '市场休市或报价冻结';
     if (q.fundingAt && q.fundingAt > now + FUNDING_ARB_MAX_FUTURE_SKEW_MS) return '资金费时间超前';
     if (!q.fundingAt || q.fundingRate == null) return '暂无有效资金费';
-    if (now - q.fundingAt > legFundingStaleMs(venue)) return '资金费已过期';
+    if (now - q.fundingAt > legFundingStaleMs(venue)
+      || now >= fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt)) return '资金费已过期';
     if (!q.fundingIntervalHours) return '缺少资金费周期';
     return '资金费数据无效';
   }

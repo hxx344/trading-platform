@@ -64,7 +64,7 @@ function fixture() {
   const f = {
     now: start, sourceAt: start, gateAvailable: true, multiplier: '0.01',
     binanceHours: 4 as number | null, premiumRequests: 0, lastBar: bucket,
-    premiumRate: '0.0003', noKlines: false,
+    premiumRate: '0.0003', premiumNext: undefined as number | undefined, noKlines: false,
     liveOi: {} as { symbol?: string; openInterest?: string; time?: number },
   };
   const clients = createTokenRegimeClients({
@@ -104,7 +104,7 @@ function fixture() {
       );
       if (path.endsWith('/premiumIndex')) {
         f.premiumRequests++;
-        const premium = { symbol: 'BNUSDT', lastFundingRate: f.premiumRate, time: f.sourceAt };
+      const premium = { symbol: 'BNUSDT', lastFundingRate: f.premiumRate, time: f.sourceAt, nextFundingTime: f.premiumNext };
         return Response.json(url.includes('symbol=') ? premium : [premium]);
       }
       if (path.endsWith('/klines') && url.includes('symbol=BNUSDT')) {
@@ -125,6 +125,29 @@ function binanceMonitor(at: number): PerpetualQuote {
     fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: null,
   };
 }
+
+test('币种详情和雷达在监控和 REST 的已知结算点撤下旧费率，保留价格，收到真实零值才恢复', async t => {
+  const { f, clients } = fixture();
+  const quote = binanceMonitor(start);
+  quote.fundingRate = 0.001;
+  const due = f.premiumNext = quote.nextFundingAt = start + 1_000;
+  const feed = createTokenRegimeFeed({ clients, now: () => f.now, perpetualQuotes: () => [quote] });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  const live = () => feed.detailView('bn', '24h', '1h').perpQuotes[0]!;
+  assert.equal(live().fundingRate8h, 0.001);
+  f.now = due;
+  const state = await feed.pollOnce();
+  assert.equal(live().price, 5);
+  assert.equal(live().fundingRate8h, null);
+  assert.equal(state.radar.find(row => row.symbol === 'BN')!.fundingRate8h, null);
+  quote.nextFundingAt = due + 8 * hour;
+  quote.nextFundingAtUpdatedAt = due;
+  assert.equal(live().fundingRate8h, null);
+  quote.fundingAt = due;
+  quote.fundingRate = 0;
+  assert.equal(live().fundingRate8h, 0);
+});
 
 test('Binance 费率来源择新，同刻优先 monitor，雷达、观察池、详情和历史末桶一致', async t => {
   const { f, clients } = fixture();

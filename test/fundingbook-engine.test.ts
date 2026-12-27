@@ -105,6 +105,36 @@ async function oneTick(engine: FundingBookEngine): Promise<void> {
   await engine.loop({ stopped: () => paused, pause: async () => { paused = true; } });
 }
 
+test('组合当前年化和价格在两轮采集之间按原合约更新，结算、过期、停源不延用旧值', async t => {
+  const h = harness(t);
+  const quotes = h.market.source.quotes;
+  let rate = 0.001, fundingAt = START, mark = 100_000;
+  h.market.source.quotes = () => quotes().map(q => q.exchange === 'lighter' && q.base === 'BTC'
+    ? { ...q, fundingRate: rate, fundingAt, nextFundingAt: START + 1_000, mark }
+    : q);
+  h.engine.views.settings(settingsFor());
+  await oneTick(h.engine);
+  const leg = () => h.engine.views.state().legs.find(l => l.venue === 'lighter' && l.base === 'BTC')!;
+  const initial = leg(), calls = { ...h.market.calls };
+  assert.equal(initial.currentApr, 8.76);
+  h.advance(1_000);
+  assert.equal(leg().currentApr, null);
+  rate = 0;
+  fundingAt = h.now();
+  mark = 101_000;
+  const fresh = leg();
+  assert.deepEqual([fresh.currentApr, fresh.price, fresh.adjustedApr], [0, 101_000, initial.adjustedApr]);
+  assert.equal(initial.price, 100_000, '保留已发布视图');
+  h.advance(300_001);
+  assert.equal(leg().currentApr, null);
+  fundingAt = h.now();
+  rate = -0.0005;
+  assert.equal(leg().currentApr, -4.38);
+  h.market.stop();
+  assert.deepEqual([leg().currentApr, leg().price], [null, null]);
+  assert.deepEqual(h.market.calls, calls, '只读视图不触发历史回补或规划');
+});
+
 test('读取在保存参数或重置模拟盘后仍成功返回，旧数据和成功覆盖都不写入', async t => {
   for (const kind of ['funding', 'price'] as const) {
     const h = harness(t);

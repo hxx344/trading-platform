@@ -20,6 +20,8 @@ export interface VenueOrder {
   beforeSend?: () => void;
   /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；抛错会被隔离。 */
   onDispatched?: () => void;
+  /** 同号查单出现活动或冲突证据，下一次请求前同步保存在途订单。 */
+  onUnconfirmed?: (outcome: UnconfirmedOrder) => void;
   /** 对旧意图作审计核对时，只接受包含原市场、自编号等字段的回报。 */
   verifyIdentity?: boolean;
   /** 数量与限价，已按该市场的精度取整。买单的限价是愿意付的最高价，卖单是最低价。 */ qty: number; limit: number;
@@ -34,6 +36,12 @@ export interface BatchVenueOrder extends VenueOrder {
 }
 export type OrderConfirmSource = 'ws' | 'rest' | 'sync';
 export type OrderSubmitTransport = 'ws' | 'http';
+export type UnconfirmedOrder = {
+  kind: 'unknown'; reason: string; active?: true; conflict?: true;
+  /** 同号已见累计成交下界，核清终态前不入账。 */
+  observedFilledQty?: number;
+  prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
+};
 export type OrderOutcome =
   | {
       kind: 'done'; filledQty: number; /** 成交均价；交易所没给时为 null（上层按限价估）。 */ avgPrice: number | null; note: string;
@@ -43,8 +51,8 @@ export type OrderOutcome =
       ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource;
       prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
-  | { kind: 'unknown'; reason: string; active?: true; conflict?: true; prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport };
-/** 查单结果：absent 是「这次读成功了，交易所没有这笔单的最终结果」（查无此单，或还没到终态）。 */
+  | UnconfirmedOrder;
+/** absent 仅表示本次成功查无，活动单与有矛盾的回报保留为 unknown。 */
 export type ResolveOutcome = OrderOutcome | { kind: 'absent'; reason: string };
 export type AloPlaceOutcome =
   | {
@@ -130,7 +138,7 @@ const numberOf = (value: unknown): number | null => { const number = typeof valu
 const reasonOf = (error: unknown) => scrub(error instanceof Error ? error.message : String(error));
 const done = (filledQty: number, avgPrice: number | null, note: string, meta?: { ackAt?: number; confirmAt?: number; confirmSource?: OrderConfirmSource; prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport }): Extract<OrderOutcome, { kind: 'done' }> =>
   meta ? { kind: 'done', filledQty, avgPrice, note, ...meta } : { kind: 'done', filledQty, avgPrice, note };
-const unknown = (reason: string, meta?: { active?: true; conflict?: true; prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport }): { kind: 'unknown'; reason: string; active?: true; conflict?: true; prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport } =>
+const unknown = (reason: string, meta?: Omit<UnconfirmedOrder, 'kind' | 'reason'>): UnconfirmedOrder =>
   meta ? { kind: 'unknown', reason, ...meta } : { kind: 'unknown', reason };
 const absent = (reason: string): { kind: 'absent'; reason: string } => ({ kind: 'absent', reason });
 
@@ -773,7 +781,8 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
       if (inspected.kind === 'absent') return inspected;
       if (inspected.kind === 'unknown') return unknown(inspected.reason, inspected.conflict ? { conflict: true } : undefined);
       if (inspected.working) {
-        return unknown(inspected.status === 'open' || inspected.status === 'triggered' ? '这笔单还挂着' : '交易所尚未确认订单终态', { active: true });
+        return unknown(inspected.status === 'open' || inspected.status === 'triggered' ? '这笔单还挂着' : '交易所尚未确认订单终态',
+          { active: true, ...(inspected.filledQty > 0 ? { observedFilledQty: inspected.filledQty } : {}) });
       }
       return done(inspected.filledQty, null, inspected.note, { confirmAt: now(), confirmSource: 'rest' });
     },
@@ -1163,7 +1172,7 @@ export function createLighterTrader({
 
   type RawShardLookup =
     | { kind: 'absent'; reason: string }
-    | { kind: 'conflict'; reason: string }
+    | { kind: 'conflict'; reason: string; observedFilledQty?: number }
     | {
         kind: 'found';
         status: string;
@@ -1185,17 +1194,17 @@ export function createLighterTrader({
     );
     if (status === 401 || status === 403) { shard.auth = null; throw new Error(`查单鉴权失败（HTTP ${status}）`); }
     if (status !== 200 || !isRecord(body) || body.code !== 200 || !Array.isArray(body.orders)) throw new Error(`查单应答读不懂（HTTP ${status}）`);
-    if (body.next_cursor != null && body.next_cursor !== '') throw new Error('按原号查单的订单列表尚未完整返回');
+    // 即使整页不可用于结算，也先收集有效的本单反证。不能抛成普通网络错误，再被空页覆盖。
+    let pageProblem = body.next_cursor != null && body.next_cursor !== '' ? '按原号查单的订单列表尚未完整返回' : null;
     const matches: Record<string, unknown>[] = [];
     for (const item of body.orders as unknown[]) {
-      if (!isRecord(item)) throw new Error('查单应答包含格式无效的订单记录');
+      if (!isRecord(item)) { pageProblem = '查单应答包含格式无效的订单记录'; continue; }
       const cid = numberOf(item.client_order_index);
-      if (cid === null || !Number.isSafeInteger(cid)) throw new Error('查单应答包含缺少自编号的订单记录');
+      if (cid === null || !Number.isSafeInteger(cid)) { pageProblem = '查单应答包含缺少自编号的订单记录'; continue; }
       if (cid === order.clientId) matches.push(item);
+      else if (order.verifyIdentity) pageProblem = '按原号查单返回与原委托自编号不符的订单';
     }
-    if (order.verifyIdentity && matches.length !== body.orders.length) {
-      return { kind: 'conflict', reason: '按原号查单返回与原委托自编号不符的订单' };
-    }
+    if (matches.length === 0 && pageProblem) return { kind: 'conflict', reason: pageProblem };
     if (matches.length === 0) return { kind: 'absent', reason: '交易所查无此单' };
     if (matches.length > 1) return { kind: 'conflict', reason: '查单应答存在多笔同自编号订单' };
     const found = matches[0]!;
@@ -1214,11 +1223,12 @@ export function createLighterTrader({
     const filled = numberOf(found.filled_base_amount);
     const quote = numberOf(found.filled_quote_amount);
     const origQty = numberOf(found.initial_base_amount);
-    if (!working && (filled === null || filled < 0)) throw new Error('查单应答缺少成交数量');
+    if (!working && (filled === null || filled < 0)) return { kind: 'conflict', reason: '查单应答缺少成交数量' };
     const filledQty = filled !== null && filled >= 0 ? filled : 0;
     if (lighterQuantityConflict(statusText, filledQty, quote, origQty)) {
       return { kind: 'conflict', reason: '查单应答状态、委托量与累计成交矛盾' };
     }
+    if (pageProblem) return { kind: 'conflict', reason: pageProblem, ...(filledQty > 0 ? { observedFilledQty: filledQty } : {}) };
     const avgPrice = filledQty > 0 && quote !== null && quote > 0 ? quote / filledQty : null;
     const rawOid = numberOf(found.order_index ?? found.order_id);
     const oid = rawOid !== null && Number.isSafeInteger(rawOid) && rawOid >= 0 ? rawOid : null;
@@ -1243,12 +1253,11 @@ export function createLighterTrader({
   async function lookup(shard: ShardRuntime, order: VenueOrder, signal: AbortSignal): Promise<ResolveOutcome> {
     const res = await lookupRawOnShard(shard, order, signal);
     if (res.kind === 'absent') return absent(res.reason);
-    if (res.kind === 'conflict') return unknown(res.reason, { conflict: true });
+    if (res.kind === 'conflict') return unknown(res.reason, { conflict: true, ...(res.observedFilledQty ? { observedFilledQty: res.observedFilledQty } : {}) });
     if (res.working) {
-      if (res.status === 'open' || res.status === 'pending' || res.status === 'in-progress') {
-        return unknown('这笔单还挂着', { active: true });
-      }
-      return unknown('交易所尚未确认订单终态', { active: true });
+      const working = res.status === 'open' || res.status === 'pending' || res.status === 'in-progress';
+      return unknown(working ? '这笔单还挂着' : '交易所尚未确认订单终态',
+        { active: true, ...(res.filledQty > 0 ? { observedFilledQty: res.filledQty } : {}) });
     }
     return done(res.filledQty, res.avgPrice, res.status === 'filled' ? '已成交' : `交易所撤销：${scrub(res.status)}`);
   }
@@ -1256,7 +1265,8 @@ export function createLighterTrader({
   /** 查几次：有最终结果或重号/身份冲突立即返回；曾观测到 active 反证时不被后续 absent 或临时错覆盖（L039/L093/L212）。 */
   async function poll(shard: ShardRuntime, order: VenueOrder, signalFor: () => AbortSignal, tries: number, initialPauseMs = 0): Promise<ResolveOutcome> {
     let last: ResolveOutcome = unknown('还没有查');
-    let sawActive: ResolveOutcome | null = null;
+    let sawActive: UnconfirmedOrder | null = null;
+    let observed = 0;
     for (let attempt = 0; attempt < tries; attempt++) {
       const waitMs = attempt === 0 ? initialPauseMs : LIGHTER_POLL_MS;
       const sig = signalFor();
@@ -1265,13 +1275,21 @@ export function createLighterTrader({
         await pause(waitMs);
         if (sig.aborted) break;
       }
-      try {
-        const outcome = await lookup(shard, order, sig);
-        if (outcome.kind === 'done') return { ...outcome, confirmAt: now(), confirmSource: 'rest' };
-        if (outcome.kind === 'unknown' && outcome.conflict) return outcome;
-        if (outcome.kind === 'unknown' && outcome.active) sawActive = outcome;
-        last = outcome;
-      } catch (error) { last = unknown(`查单失败：${reasonOf(error)}`); }
+      let outcome: ResolveOutcome;
+      try { outcome = await lookup(shard, order, sig); }
+      catch (error) { last = unknown(`查单失败：${reasonOf(error)}`); continue; }
+      if (outcome.kind === 'done') {
+        if (outcome.filledQty < observed) return unknown('原单累计成交低于已见数量，继续核实', { conflict: true, observedFilledQty: observed });
+        return { ...outcome, confirmAt: now(), confirmSource: 'rest' };
+      }
+      if (outcome.kind === 'unknown' && (outcome.active || outcome.conflict)) {
+        observed = Math.max(observed, outcome.observedFilledQty ?? 0);
+        if (observed > 0) outcome = { ...outcome, observedFilledQty: observed };
+        order.onUnconfirmed?.(outcome);
+        if (outcome.conflict) return outcome;
+        sawActive = outcome;
+      }
+      last = outcome;
     }
     return sawActive ?? last;
   }
@@ -1920,6 +1938,7 @@ export function createLighterTrader({
         return unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, {
           ...(polled.kind === 'unknown' && polled.active ? { active: true } : {}),
           ...(polled.kind === 'unknown' && polled.conflict ? { conflict: true } : {}),
+          ...(polled.kind === 'unknown' && polled.observedFilledQty ? { observedFilledQty: polled.observedFilledQty } : {}),
           ...(monoNow ? { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport } : includeTransport ? { submitTransport } : {}),
         });
       } finally {

@@ -1,7 +1,7 @@
 import type { PendingOrder } from './live.ts';
 import { accountHashOf, effectiveEntropyKey, type LiveKeys } from './livekeys.ts';
 import { hyperliquidDexOf, isHyperliquidVenue, type HyperliquidVenue, type LegInfo, type LiveVenue } from './model.ts';
-import type { BatchVenueOrder, OrderOutcome, VenueTrader } from './orders.ts';
+import type { BatchVenueOrder, OrderOutcome, UnconfirmedOrder, VenueTrader } from './orders.ts';
 import { pendingVenueOrder, validateOrderOutcome } from './live-recovery.ts';
 
 interface CommittedOrder { venue: LiveVenue; pend: PendingOrder; info: LegInfo }
@@ -26,6 +26,7 @@ export function startCommittedOrders<T extends CommittedOrder>(
     signalFor: () => AbortSignal;
     batchGuard: () => () => void;
     beforeSend: (entry: T) => void;
+    onUnconfirmed?: (entry: T, outcome: UnconfirmedOrder) => void;
     /** 传输层实际发出后立即同步调用（WS `socket.send` 返回后或 HTTP `fetchImpl` 发起后、等待回包前）；batch 及 individual 全部腿均发出后仅触发 1 次（若任一腿未发出则交由调用方 `finally` 兜底）。 */
     onDispatched?: () => void;
   },
@@ -58,6 +59,7 @@ export function startCommittedOrders<T extends CommittedOrder>(
     const outcome = await trader.place({
       ...pendingVenueOrder(entry.pend, entry.info),
       beforeSend: () => options.beforeSend(entry),
+      onUnconfirmed: outcome => options.onUnconfirmed?.(entry, outcome),
       ...(onLegDispatched ? { onDispatched: onLegDispatched } : {}),
     }, options.signalFor);
     if (entry.pend.accountIndex === undefined) {

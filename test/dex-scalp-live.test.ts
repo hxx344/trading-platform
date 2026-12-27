@@ -2849,6 +2849,42 @@ test('P0-3：剥头皮 recordClosed 写盘失败设脏后，openGate 拒开新�
   assert.ok(rebooted.view().todayNetUsd < -5, '重启后当日已实现亏损不丢失，继续守住日亏熔断');
 });
 
+test('DEX 累计下界：剥头皮重启仍拒绝低于已见部分成交的终态，核清后按原量认领', async t => {
+  const h = setupScalpHarness(t);
+  const { state, setLeadQuote, setEntQuote, settle } = h;
+  const trader = h.build();
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  trader.updateConfig({
+    on: true, limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, windowMs: 1_000, notionalUsd: 500 } },
+  }, k => state.candidates.get(k));
+  state.clock = state.accountAt = T0 + 5_000;
+  state.placeQueue.push({ outcome: { kind: 'unknown', reason: '断联' }, real: 0.4 });
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+  state.clock += 5_000;
+  state.resolveQueue.push({ kind: 'unknown', active: true, observedFilledQty: 0.4, reason: '活动单' });
+  await trader.drive();
+  const reboot = h.build();
+  for (const qty of [0, 0.3]) {
+    state.clock += 5_000;
+    state.resolveQueue.push({ kind: 'done', filledQty: qty, avgPrice: qty ? 100 : null, note: '回退终态' });
+    await reboot.drive();
+    assert.equal(reboot.active()[0]?.pending?.clientId, state.sent[0]!.clientId);
+  }
+  state.clock += 5_000;
+  state.resolveQueue.push({ kind: 'done', filledQty: 0.4, avgPrice: 100, note: '原号核清' });
+  await reboot.drive();
+  assert.equal(reboot.active()[0]?.state, 'open');
+  assert.equal(reboot.active()[0]?.qty, 0.4);
+  assert.equal(state.sent.length, 1);
+});
+
 test('P1-7：剥头皮未知单在活动单、身份冲突与查无叠加外部持仓变化时禁止按账户差额结单', async t => {
   const cases: Array<[string, ResolveOutcome, number]> = [
     ['活动单（这笔单还挂着）', { kind: 'unknown', reason: '这笔单还挂着', active: true }, 5],

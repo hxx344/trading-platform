@@ -20,7 +20,7 @@ import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOut
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
-import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
+import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, rememberOrderEvidence, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
 import { COST_BLOCK, openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
@@ -176,6 +176,7 @@ export interface LiveSignal {
 export interface PendingOrder {
   /** 已见原单或持仓反证，后续空答不得结清。 */
   absenceBlocked?: true;
+  observedFilledQty?: number;
   accountHash?: string;
   accountIndex?: number;
   leg: LegName; purpose: 'open' | 'hedge' | 'flatten' | 'close'; side: Side; qty: number; limit: number; reduceOnly: boolean; clientId: number; sentAt: number;
@@ -1857,6 +1858,9 @@ export function createLiveTrader(deps: LiveDeps) {
         traderFor: venue => deps.trader(venue, keys),
         signalFor: deps.signalFor,
         onDispatched: () => flushPostSendFor(position),
+        onUnconfirmed(entry, outcome) {
+          if (position[entry.slot] === entry.pend && rememberOrderEvidence(entry.pend, outcome)) save(position);
+        },
         batchGuard() {
           const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
           return () => {
@@ -1931,7 +1935,7 @@ export function createLiveTrader(deps: LiveDeps) {
             for (const [index, entry] of committed.entries()) {
               const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
               if (outcome.kind === 'unknown') {
-                if (isAccountRecoveryBlocked(outcome)) entry.pend.absenceBlocked = true;
+                rememberOrderEvidence(entry.pend, outcome);
                 anyUnknown = true;
                 log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
                 continue;
@@ -1954,7 +1958,7 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           const outcome = result.value;
           if (outcome.kind === 'unknown') {
-            if (isAccountRecoveryBlocked(outcome)) entry.pend.absenceBlocked = true;
+            rememberOrderEvidence(entry.pend, outcome);
             anyUnknown = true;
             log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
             continue;
@@ -2021,7 +2025,14 @@ export function createLiveTrader(deps: LiveDeps) {
       }
     }
     let queried: ResolveOutcome;
-    try { queried = validateOrderOutcome(await trader.resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
+    try {
+      queried = validateOrderOutcome(await trader.resolve({
+        ...pendingVenueOrder(pending, info),
+        onUnconfirmed(outcome) {
+          if (position[slot] === pending && rememberOrderEvidence(pending, outcome)) save(position);
+        },
+      }, pending.sentAt, deps.signalFor), pending, info);
+    }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     let outcome: OrderOutcome = queried.kind === 'absent' ? { kind: 'unknown', reason: queried.reason } : queried;
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
@@ -2046,10 +2057,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const changed = bindingProblem(position, deps.keys.read().keys);
     if (changed) return changed;
     if (outcome.kind === 'unknown') {
-      if (!pending.absenceBlocked && isAccountRecoveryBlocked(outcome)) {
-        pending.absenceBlocked = true;
-        save(position);
-      }
+      if (rememberOrderEvidence(pending, outcome)) save(position);
       if (age >= UNKNOWN_STUCK_MS) {
         const reason = `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`;
         if (position.pending && position.pendingB) halt(`${title(position)} 需要人工处理：${reason}`);

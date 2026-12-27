@@ -984,7 +984,10 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     if (inspected.kind === 'unknown') {
       return { kind: 'unknown', reason: inspected.reason, ...(inspected.conflict ? { conflict: true } : {}) };
     }
-    if (inspected.working) return { kind: 'unknown', reason: '这笔单还挂着', active: true };
+    if (inspected.working) return {
+      kind: 'unknown', reason: '这笔单还挂着', active: true,
+      ...(inspected.filledQty > 0 ? { observedFilledQty: inspected.filledQty } : {}),
+    };
     return { kind: 'done', filledQty: inspected.filledQty, avgPrice: null, note: inspected.note, confirmAt: now(), confirmSource: 'rest' };
   }
 

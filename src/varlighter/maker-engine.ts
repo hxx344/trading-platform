@@ -2278,6 +2278,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return saveHedgeProgress(managed.record);
   }
 
+  /** 仅在原号已证实零成交终态，或完整查无链路全部成立后调用。零成交单没有首笔源时。 */
+  function clearZeroOpeningEvidence(order: LiveManagedOrder): void {
+    if (!order.pendingOpeningAdls?.length || openingWindowReads.has(order)
+      || order.cumFilledQty !== 0 || order.tidFilledQty !== 0 || order.hedgedQty !== 0 || order.inFlightHedge
+      || order.fillCheckPending || order.unverifiedLegacyFill || accountIdOf(order.slowVenue) !== order.slowAccountId) return;
+    delete order.pendingOpeningAdls;
+  }
+
   function saveCompletedAdl(pairKey: string): void {
     // ADL 调整期间撤余回报可能已经结清。和 ADL 终态同一事务归档，不等下一次成交。
     for (const order of liveOrdersForPair(pairKey)) {
@@ -2739,7 +2747,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       || liveOrdersByCloid.get(order.cloid) !== order || accountIdOf(order.slowVenue) !== order.slowAccountId) return;
     // 同量不代表同一笔。窗口可能只覆盖旧累计之后的成交，实时 ADL 也可能比取样时刻晚。
     const possibleIncrement = checked && [...checked.unique.keys()].some(tid => !order.seenFillTids.includes(tid));
-    if (!openingWindowReads.has(order) && !possibleIncrement
+    if (!order.pendingOpeningAdls?.length && !openingWindowReads.has(order) && !possibleIncrement
       && Math.max(order.cumFilledQty, checked?.qty ?? 0) <= order.hedgedQty + QTY_EPS) return;
     const pos = livePositionsByPair.get(pairKey);
     const entryAt = order.firstSlowFillAt;
@@ -2752,7 +2760,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
     if (!events.size) return;
     const total = [...events.values()].reduce((sum, event) => sum + event.adlReducedQty, 0);
-    if (pos && pos.side === side && pos.qty >= total - QTY_EPS) return;
+    // 暂存期间已发的 IOC 可能先确认并建仓。该持仓没有处理过这笔实时 ADL，不能跳过交接。
+    if (!order.pendingOpeningAdls?.length && pos && pos.side === side && pos.qty >= total - QTY_EPS) return;
     const note = '开仓成交与慢腿 ADL 重叠，本地仓位不足以核对减仓归属，保留原号，请人工核实双腿及分片';
     for (const fill of events.values()) {
       markAdlProcessed(fill.tid);
@@ -2829,11 +2838,21 @@ export function createMakerEngine(options: MakerEngineOptions) {
         || !order.seenFillTids.every(tid => checked.unique.has(tid))
         || revision !== fillCheckRevisions.get(order) || liveOrdersByCloid.get(order.cloid) !== order
         || accountIdOf(venue) !== order.slowAccountId || !order.firstSlowFillAt) continue;
+      // 聚合先建仓时还没有首笔源时。完整窗口补齐后，同窗重复出现的旧事件也必须排除。
+      const pos = livePositionsByPair.get(order.record.pairKey);
+      if (pos && pos.entryOrderId === order.record.id && pos.side === order.record.side
+        && !liveState.entryEvidence?.some(e => e.pairKey === pos.pairKey && e.positionId === pos.id)) {
+        (liveState.entryEvidence ??= []).push({
+          pairKey: pos.pairKey, positionId: pos.id, orderId: order.record.id,
+          accountId: order.slowAccountId, at: order.firstSlowFillAt,
+        });
+      }
       // 只以交易所源时排除旧仓。合并同号事件后再处理，首次累计保存时同步清掉暂存证据。
       handOffOpeningAdls(order, [...adls, ...waiting], checked);
       delete order.pendingOpeningAdls;
     }
-    let measurement = { complete: complete && (!target || (!target.pendingOpeningAdls?.length
+    // 没有原单成交的完整窗口仍可作为查无核销的一项证据，暂存事件须等到最后现读确认才解除。
+    let measurement = { complete: complete && (!target || (!openingWindowReads.has(target)
       && revisions.get(target) === fillCheckRevisions.get(target))), qty: 0 };
     for (const [i, fill] of result.fills.entries()) {
       if (fill.isAdl) {
@@ -3179,6 +3198,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         applyAggregateFillFloor(managed, statusOut.filledQty, managed.record.quotePrice, ackAt);
         if (!statusOut.working) {
           managed.slowTerminal = true;
+          if (statusOut.terminalCanceled && statusOut.filledQty === 0) clearZeroOpeningEvidence(managed);
           managed.record.cancelTotalMs = Math.max(0, ackAt - (managed.record.cancelReqAt ?? ackAt));
           if (!saveHandoffTerminal(managed)) return;
           await runOrderHedgeLoop(managed);
@@ -3274,6 +3294,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return;
       }
       managed.slowTerminal = true;
+      if (statusOut.terminalCanceled && statusOut.filledQty === 0) clearZeroOpeningEvidence(managed);
       if (!saveHandoffTerminal(managed)) return;
       await runOrderHedgeLoop(managed);
       finalizeLiveOrderIfSettled(managed, now());
@@ -3365,8 +3386,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
       ) {
         const freshSlowPos = await options.live.readSlowPosition(managed.slowVenue, managed.slowSymbol, liveSignalFor()).catch(() => null);
         if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
-        if (freshSlowPos !== null && Math.abs(freshSlowPos.qty - managed.preOrderSlowPosQty) <= 1e-9) {
+        if (freshSlowPos !== null && Math.abs(freshSlowPos.qty - managed.preOrderSlowPosQty) <= 1e-9
+          && managed.cumFilledQty <= QTY_EPS && managed.absentStreak >= 3
+          && checkedRevision === fillCheckRevisions.get(managed) && !openingWindowReads.has(managed)) {
           managed.slowTerminal = true;
+          clearZeroOpeningEvidence(managed);
           managed.record.note = '原号连续查无 + 完整成交窗 0 成交 + 查后现读持仓一致，安全核销';
           finalizeLiveOrderIfSettled(managed, now());
           pushLiveEvent(managed.record.pairKey, managed.record.note, now());
@@ -3487,7 +3511,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (managed.inFlightHedge !== null || managed.cumFilledQty > managed.hedgedQty + QTY_EPS) {
           await runOrderHedgeLoop(managed);
         }
-        if (managed.record.status === 'pending_reconcile' || managed.record.status === 'pending_cancel') {
+        if (managed.record.status === 'pending_reconcile' || managed.record.status === 'pending_cancel'
+          || (managed.pendingOpeningAdls?.length && managed.cumFilledQty === 0)) {
           await reconcileSingleLiveOrder(managed, false);
         }
       }

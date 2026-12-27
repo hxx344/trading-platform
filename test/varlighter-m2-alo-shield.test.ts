@@ -2378,6 +2378,96 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
+  for (const path of ['逐笔无回放', '逐笔重复回放', '聚合无回放', '聚合旧事件'] as const) {
+    test(`取窗交叉核验：先发快腿在等待中建仓，${path}按源时归属`, async () => {
+      const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] }), gate = pauseRequest(), hedge = pauseRequest();
+      const issued: number[] = [];
+      try {
+        const { fill, update, status } = await twoUnitOrder(rig);
+        const old = path === '聚合旧事件';
+        const a = fill(96911, 100, 0.5), event = { ...adlFill(rig, 0.2), tid: 96912, time: a.time + (old ? -50 : 20) };
+        const b = { ...fill(96913, 120, 0.5), time: a.time + 30 };
+        rig.setQueryStatusImpl(async () => status(old ? 1 : 0.5));
+        rig.setHedgePlaceImpl(async (_, ord) => {
+          issued.push(ord.qty);
+          await hedge.wait();
+          return { kind: 'done', filledQty: ord.qty, avgPrice: 200, note: '原号实成' };
+        });
+        rig.setFetchFillsImpl(async () => {
+          await gate.wait();
+          return { fills: old ? [event, a, b] : path === '逐笔重复回放' ? [a, event] : [a],
+            complete: true, truncated: false, pages: 1, error: null };
+        });
+        const placing = path.startsWith('聚合') ? rig.engine.onHlOrderUpdate(update(0.5)) : rig.engine.onHlUserFill(a);
+        await hedge.waiting;
+        const reading = rig.engine.reconcileLive();
+        await gate.waiting;
+        rig.advanceClock(100);
+        await rig.engine.onHlAdlFill(event);
+        hedge.release();
+        await placing;
+        assert.equal(snapshot(rig).positions[0]?.qty, 0.5);
+        gate.release();
+        await reading;
+        await rig.engine.waitLiveIdle();
+        await rig.engine.reconcileLive();
+        const s = snapshot(rig);
+        if (old) {
+          assert.deepEqual(issued, [0.5, 0.5]);
+          assert.deepEqual(s.adlIncidents, []);
+          assert.equal(s.positions[0]?.qty, 1);
+          return;
+        }
+        assert.deepEqual(s.adlIncidents.map(i => [i.status, i.adlQty, i.remainingQty]), [['manual_review', 0.2, 0.2]]);
+        assert.deepEqual(issued, [0.5]);
+        assert.ok(s.attentionByPair[pairKey]);
+        assert.equal(s.orders[0]?.pendingOpeningAdls, undefined);
+      } finally { gate.release(); hedge.release(); rig.cleanup(); }
+    });
+  }
+
+  for (const path of ['原号终态', '连续查无'] as const) {
+    test(`取窗交叉核验：无成交的开仓原号按${path}核清，不能被旧仓事件永久卡住`, async () => {
+      const rig = createLiveTestRig({ absentClearExpiryMs: 5_000 }), gate = pauseRequest();
+      try {
+        const { sent, status } = await twoUnitOrder(rig);
+        let complete = false, terminal = false;
+        rig.setQueryStatusImpl(async () => terminal ? status(0, false) : { kind: 'absent', reason: '查无' });
+        rig.setFetchFillsImpl(async () => {
+          await gate.wait();
+          return { fills: [], complete, truncated: !complete, pages: 1, error: null };
+        });
+        rig.advanceClock(100);
+        rig.binanceQuotes.set('NVDAUSDT', {
+          bid: 198.5, ask: 198.6, bidQty: 5, askQty: 90, at: rig.now(), src: rig.now() - 2,
+        });
+        rig.engine.tick();
+        await gate.waiting;
+        await rig.engine.onHlAdlFill(adlFill(rig, 0.2));
+        gate.release();
+        await rig.engine.waitLiveIdle();
+        assert.equal(snapshot(rig).orders[0]?.pendingOpeningAdls?.length, 1);
+        assert.deepEqual(sent(), []);
+        rig.advanceClock(6_000);
+        await rig.engine.reconcileLive();
+        assert.equal(snapshot(rig).orders.length, 1, '截断不能解除');
+        complete = true;
+        terminal = path === '原号终态';
+        rig.setReadSlowPosImpl(async () => ({ qty: 0.1, at: rig.now() }));
+        rig.advanceClock(2_000);
+        await rig.engine.reconcileLive();
+        if (!terminal) {
+          assert.equal(snapshot(rig).orders.length, 1, '现读有差异不能解除');
+          rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+          rig.advanceClock(2_000);
+          await rig.engine.reconcileLive();
+        }
+        assert.deepEqual(snapshot(rig).orders.map(o => o.oid), []);
+        assert.deepEqual(sent(), []);
+      } finally { gate.release(); rig.cleanup(); }
+    });
+  }
+
   for (const included of [false, true]) {
     test(`首仓回补交接：等待读取时实时收到 ADL，回包${included ? '重复该事件' : '不含该事件'}仍须交接一次`, async () => {
       const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] }), gate = pauseRequest();

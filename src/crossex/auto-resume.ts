@@ -148,7 +148,7 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
     book.update(draft => {
       const grant = draft.job!.autoResume!.restoreClose!;
       const add = (value: string) => {
-        const limits = (grant.limits ?? []).filter(l => at - l.at < 6000 && new D(l.value).lt(value));
+        const limits = (grant.limits ?? []).filter(l => l.at > at || (at - l.at < 6000 && new D(l.value).lt(value)));
         grant.limits = [...limits, { value, at }];
       };
       if (start) {
@@ -220,7 +220,11 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
       const at = now();
       const grant = close && closeRestoreGrant(book.state.job!, bindingVersion);
       if (close && (!grant || grant.reading)) throw conflict('平仓回补额度尚未核清');
-      for (const limit of [link.idleAvailable, ...link.repairLimits ?? [], ...grant?.limits ?? []]) {
+      // 落盘时间来自本机。回拨时保留低额，不能套用外部推送的未来时间过滤。
+      for (const limit of grant?.limits ?? []) {
+        if (at - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
+      }
+      for (const limit of [link.idleAvailable, ...link.repairLimits ?? []]) {
         if (limit && at >= limit.at - 1000 && at - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
       }
       const issue = checkAssetFeed(link, a, version, book, feed);

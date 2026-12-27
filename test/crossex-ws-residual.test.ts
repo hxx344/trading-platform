@@ -423,6 +423,70 @@ test('平仓回补未完成的核仓跨重启禁买六秒，次低额独立到�
   assert.equal(f.ledger().owned.GATE, '10.2');
 });
 
+test('平仓回补人工核单期间新到的核零反证不能被配平快照清除', async t => {
+  const f = await exchange(t, undefined, { pause: async () => {} });
+  const { id, attempts } = await closeGap(f);
+  let prior: Row | undefined;
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.flags.onMaker = o => {
+    if (o.text.startsWith('koru-bh-')) {
+      f.flags.missing = 'FOK';
+      return f.fill(o, o.qty);
+    }
+    prior = o;
+    Object.assign(o, { state: 'REJECT', reason: 'TRADE_ORDER_AMOUNT_MIN_ERROR' });
+    f.push('order', o);
+  };
+  await f.service.tick();
+  assert.equal(f.ledger().job!.pending?.venue, 'GATE');
+  f.flags.missing = '';
+  f.hooks.beforeAccount = async () => {
+    f.hooks.beforeAccount = async () => {};
+    const o = prior!;
+    f.push('usertrades', { user_id: '42', symbol: o.symbol, side: o.side, text: o.text, order_id: o.order_id,
+      price: o.price, qty: o.qty, transaction_id: '6789', create_time: String(Date.now()) });
+  };
+  const reconcile = (requestId: string) => f.service.command('control',
+    { requestId, confirm: true, jobId: id, action: 'reconcile' }, 'session');
+  await assert.rejects(reconcile('late-confirm-one'), /迟到推送|委托.*变化/);
+  const s = f.ledger();
+  assert.equal(s.owned.GATE, '10.2');
+  assert.equal(s.closeReview, prior!.text);
+  assert.equal(s.job!.status, 'review');
+  assert.equal(s.job!.autoResume, undefined);
+  assert.ok(s.inBatch);
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.ledger().closeReview, prior!.text);
+  await reconcile('late-confirm-two');
+  assert.equal(f.ledger().closeReview, undefined);
+  assert.equal(f.ledger().job!.status, 'paused');
+  assert.equal(attempts.length, 2);
+});
+
+test('平仓回补重启时钟回拨仍遵守前一轮低额', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  t.mock.timers.tick(10000);
+  f.flags.asset = '0.01';
+  const reject = f.hooks.restPlace;
+  f.hooks.restPlace = o => {
+    attempts.push(o);
+    return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 403 });
+  };
+  await f.service.tick();
+  assert.equal(attempts.length, 1);
+  t.mock.timers.setTime(Date.now() - 2000);
+  f.flags.asset = '100000';
+  f.hooks.restPlace = reject;
+  f.restart();
+  await f.service.tick();
+  assert.equal(attempts.length, 2, f.ledger().job!.message);
+  assert.ok(attempts.every(o => o.text.startsWith('koru-br-')));
+  assert.equal(f.ledger().owned.GATE, '10');
+});
+
 test('平仓回补在不同合约复用数字订单号时按客户端号归属', async t => {
   const f = await exchange(t);
   const { attempts } = await closeGap(f);

@@ -306,6 +306,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
+  const closeReview = book.state.closeReview;
   if (book.state.rebalance?.pending) {
     const msg = await resolvePendingRebalance(runtime);
     return (s: Ledger) => {
@@ -340,6 +341,8 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
   }
   return (s: Ledger) => {
+    // 人工核对期间才出现的反证，不在本次核对范围内。
+    if (s.closeReview !== closeReview) throw conflict('核实期间委托或账本已变化，请重新核对');
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
     if (s.job!.status === 'review') {

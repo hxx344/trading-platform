@@ -25,6 +25,7 @@ function contents(file: string) {
   try {
     return {
       assets: db.prepare('SELECT id, data FROM assets ORDER BY id').all() as { id: string; data: string }[],
+      connections: db.prepare('SELECT exchange, encrypted, updated_at FROM connections ORDER BY exchange').all(),
       snapshots: db.prepare('SELECT date, data FROM snapshots ORDER BY date').all() as { date: string; data: string }[],
       settings: Object.fromEntries((db.prepare('SELECT key, value FROM settings ORDER BY key').all() as { key: string; value: string }[]).map(row => [row.key, row.value])),
       tables: (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map(row => row.name),
@@ -84,17 +85,25 @@ test('资产导入：校验失败时已有数据原样保留，报错只说字�
   const w = workspace();
   try {
     importLedger({ from: w.from, owner: OWNER, dataDir: w.dataDir, now: () => NOW });
+    const target = new DatabaseSync(w.target);
+    try {
+      target.prepare('INSERT INTO connections(exchange, encrypted, updated_at) VALUES(?,?,?)').run('bybit', 'fixture-sentinel', new Date(NOW).toISOString());
+    } finally { target.close(); }
     const before = contents(w.target);
+    assert.equal(before.connections.length, 1);
     const broken = (sql: string, ...values: string[]) => { const db = new DatabaseSync(w.from); db.prepare(sql).run(...values); db.close(); };
     const secret = 'S'.repeat(24) + 'leak';
     const cases: [spoil: () => void, message: RegExp][] = [
+      [() => broken("UPDATE settings SET value = json_remove(value, '$[0].details') WHERE owner = ? AND key = 'aster-accounts'", OWNER), /aster-accounts/],
+      [() => broken("UPDATE settings SET value = json_set(value, '$[0].details[0]', null) WHERE owner = ? AND key = 'aster-accounts'", OWNER), /aster-accounts/],
+      [() => broken("UPDATE settings SET value = json_set(value, '$[0].details[0].price', ?) WHERE owner = ? AND key = 'aster-accounts'", secret, OWNER), /aster-accounts/],
       ...[
         [{ id: 'aster-1', name: secret }],
         [{ id: 'default', name: secret.repeat(2) }],
         [{ id: 'default', name: secret }, { id: 'default', name: '重名' }],
         Array.from({ length: 11 }, (_, i) => ({ id: '00000000-0000-4000-9000-' + String(i).padStart(12, '0'), name: secret })),
       ].map((accounts): [() => void, RegExp] => [
-        () => broken("UPDATE settings SET value = ? WHERE owner = ? AND key = 'aster-accounts'", JSON.stringify(accounts), OWNER),
+        () => broken("UPDATE settings SET value = ? WHERE owner = ? AND key = 'aster-accounts'", JSON.stringify(accounts.map(account => ({ ...account, details: [] }))), OWNER),
         /aster-accounts/,
       ]),
       [() => broken("UPDATE snapshots SET data = json_set(data, '$.assets[0].apiKey', ?) WHERE owner = ? AND date = (SELECT MAX(date) FROM snapshots WHERE owner = ?)", secret, OWNER, OWNER), /快照 .*apiKey/],

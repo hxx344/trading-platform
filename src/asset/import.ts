@@ -75,12 +75,17 @@ function cleanSetting(key: string, value: string): string {
     // Reject inconsistent metadata before replacing any existing ledger rows.
     if (parsed.length > 10) throw new Error('设置 aster-accounts 超过 10 个账号');
     const ids = new Set<string>();
-    for (const { id, name } of parsed) {
+    for (const { id, name, details } of parsed) {
       if (typeof id !== 'string' || (id !== 'default' && connectionExchange('aster:' + id) !== 'aster')
         || ids.has(id) || typeof name !== 'string' || !name.trim() || name.length > 40) {
         throw new Error('设置 aster-accounts 的账号编号或名称无效，或编号重复');
       }
       ids.add(id);
+      if (!Array.isArray(details) || !details.every(item => isRecord(item)
+        && typeof item.coin === 'string' && typeof item.account === 'string'
+        && Number.isFinite(item.quantity) && Number.isFinite(item.value) && Number.isFinite(item.price))) {
+        throw new Error('设置 aster-accounts 的余额明细无效');
+      }
     }
     cleaned = parsed.map(account => redactError(pick(account, ASTER_ACCOUNT_FIELDS)));
   } else if (key.endsWith('-status') && key !== 'fx-status') {

@@ -61,9 +61,6 @@ function world(t: TestContext, options: Omit<AssetStoreOptions, 'now'> = {}, { i
     importLedger({ from, owner: OWNER, dataDir, now: () => NOW });
     // The ledger opens an existing key here. Creating a durable key is covered separately and needs directory fsync.
     writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
-    // The fixture's Aster account has an id the workbench never writes (asset-sync.test.ts empties it the same way).
-    const database = openAssetDb(file, { mode: 'service' });
-    try { database.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run(); } finally { database.close(); }
   }
   const clock = { at: NOW };
   const urls: string[] = [];
@@ -86,6 +83,16 @@ function world(t: TestContext, options: Omit<AssetStoreOptions, 'now'> = {}, { i
   return { root, file, dataDir, from, store, clock, urls, read, fillRows, historyCount, positionRows, seedHistory, latestDaily };
 }
 async function idle(store: AssetStore, rounds = 20) { for (let i = 0; i < rounds; i++) await settle(); void store; }
+
+test('原样导入演示账本后持仓和成交可读，断开的 Aster 不访问网络', async t => {
+  const w = world(t);
+  const positions = await w.store.positions();
+  const accounts = positions.exchanges.find(item => item.id === 'aster')!.accounts;
+  assert.deepEqual(accounts.map(a => [a.name, a.configured]), [['主号', false]]);
+  assert.ok((await w.store.fills('oil')).exchanges.length > 0);
+  await idle(w.store);
+  assert.deepEqual(w.urls, []);
+});
 
 const okx = { exchange: 'okx', apiKey: 'okx-fixture', apiSecret: 'secret-fixture', passphrase: 'phrase-fixture' };
 const okxSources = { ...sources, syncOkx: async () => ({ total: 10, details: [], updatedAt: new Date(NOW).toISOString() }) };

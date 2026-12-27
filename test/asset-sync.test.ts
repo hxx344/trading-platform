@@ -85,7 +85,7 @@ function imported(t: TestContext, { emptyAster = true } = {}) {
   load();
   // Sync exercises verified connections against an existing key. Windows cannot fsync a directory on first key creation.
   if (process.platform === 'win32') writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64) + '\n', { mode: 0o600, flag: 'wx' });
-  // The fixture's Aster account has a non-UUID id the page could not address; these tests add their own.
+  // Tests that add their own Aster accounts start with an empty directory.
   const writable = (run: (database: AssetDb) => void) => { const database = openAssetDb(file, { mode: 'service' }); try { run(database); } finally { database.close(); } };
   if (emptyAster) writable(database => database.prepare("UPDATE settings SET value = '[]' WHERE key = 'aster-accounts'").run());
   const { control, sources } = fakeSources();

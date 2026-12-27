@@ -8,6 +8,7 @@ export const EQN_WS = 'wss://api.eqn.news/public/ws';
 
 /** 快讯页读的频道（推送的就是它）。 */
 export const FLASH_CHANNEL = 'main';
+const MAX_FUTURE_MS = 300_000;
 
 /** 行情监控「异动行情」页签读的频道，名称取自 GET /public/v1/channels。 */
 export const MOVE_CHANNELS = [
@@ -93,10 +94,12 @@ export function parseRestItem(raw: unknown): NewsItem | null {
 }
 
 /** GET /public/v1/news 的应答：条目（新的在前）。整体格式不对时抛错。 */
-export function parseRestPage(raw: unknown): NewsItem[] {
+export function parseRestPage(raw: unknown, receivedAt = Date.now()): NewsItem[] {
   const items = raw && typeof raw === 'object' ? (raw as { items?: unknown }).items : undefined;
   if (!Array.isArray(items)) throw new Error('EQN 快讯应答格式不正确');
-  return items.map(parseRestItem).filter((item): item is NewsItem => item !== null);
+  const valid = items.map(parseRestItem).filter((item): item is NewsItem => item !== null && item.time < receivedAt + MAX_FUTURE_MS);
+  if (items.length && !valid.length) throw new Error('EQN 快讯本页没有有效条目，请检查来源时间或格式');
+  return valid;
 }
 
 const CJK = /[㐀-鿿]/;
@@ -109,7 +112,7 @@ export function parsePushFrame(raw: unknown, receivedAt: number): NewsItem | nul
   if (!title) return null;
   const seconds = frame.timestamp;
   // 时间缺失或明显不对时用收到时刻。
-  const time = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 1e9 && seconds * 1_000 < receivedAt + 300_000 ? Math.round(seconds * 1_000) : receivedAt;
+  const time = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 1e9 && seconds * 1_000 < receivedAt + MAX_FUTURE_MS ? Math.round(seconds * 1_000) : receivedAt;
   const url = link(frame.url);
   const zh = CJK.test(title) ? title : null;
   return { no: numberFromUrl(url), time, channels: [FLASH_CHANNEL], source: text(frame.source_name, SHORT_MAX) ?? '', zh, en: zh ? null : title,

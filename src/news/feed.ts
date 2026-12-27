@@ -125,7 +125,7 @@ export function createNewsFeed({ fetchImpl = fetch, connect = url => new WebSock
       throw new Error(`EQN 快讯接口返回 ${response.status}`);
     }
     try {
-      return parseRestPage(await readJsonResponse(response, { maxBytes: BODY_MAX, signal }));
+      return parseRestPage(await readJsonResponse(response, { maxBytes: BODY_MAX, signal }), now());
     } catch (error) {
       if (error instanceof ExchangeResponseError) {
         if (error.code === 'response_limit') throw new Error('EQN 快讯应答过大');

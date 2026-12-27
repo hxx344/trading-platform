@@ -8,6 +8,7 @@ import { accountLevFor, baseCoinOf, formatLegShort, isLegacyExecution, quoteCoin
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
+import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
@@ -153,6 +154,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
             >{formatLegShort(activePair.legB)}</button>
           </div>
         </div>}
+        {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
+          <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
         {maker && rpiHint && <small className="muted">{rpiHint}</small>}
         {maker && <small className="muted">在 {formatLegShort(makerSpec)} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {formatLegShort(hedgeSpec)} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交，核实零成交后最多追价 8 次' : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
         <div className="cx-line cx-amount-row">
@@ -297,6 +300,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const verified = !vm.switchingPair && verifiedLeverageNotice(state);
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
+  const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} />;
   return <div className="cx-desk">
     <div className="cx-route">
       <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -354,11 +358,10 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {koreaPair(vm.activePair) && !vm.switchingShort && <KoreaPanel key={state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />}
     {!vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />}
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
-      {vm.switchingPair ? <div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>
+      {vm.switchingPair ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
         : <Quotes mainSymbol={vm.mainSymbol} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
-          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired} />}
+          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>{ticket}</Quotes>}
       {!vm.marketOnly && <>
-        <Ticket vm={vm} state={state} />
         {!vm.switchingPair && <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />}
         {!vm.switchingPair && vm.isLegacyExec && <Dividend pricing={pricing} />}
       </>}

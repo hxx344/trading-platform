@@ -10,6 +10,7 @@ import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex
 import { Callout } from '../StateViews.tsx';
 import { VenueMark } from './VenueMark.tsx';
 import { CrossExSpreadChart } from './CrossExSpreadChart.tsx';
+import { MakerBookContext } from './CrossExMakerAdvice.tsx';
 import { spreadPair, topSpread } from './spread-series.ts';
 
 export function Metric({ name, value, tone }: { name: string; value: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
@@ -45,7 +46,8 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired }: {
+export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired, children }: {
+  children?: ReactNode;
   onExpired: () => void;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
@@ -136,7 +138,9 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     <QuoteCard quote={market.gate} now={time} long={isLegacy || pair?.legA.side === 'LONG'} label={!isLegacy ? legATitle : undefined} />
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
   </div>;
-  return <section className="panel cx-quotes">
+  // 只向委托区的建议组件传递已核实的普通盘。推送不触发整张委托表单重新试算。
+  const books = switching || retired || status === '已暂停' ? null : { a: gate.book, b: hedge.book, time };
+  return <><section className="panel cx-quotes">
     <div className="panel-heading"><h2>双腿盘口</h2>
       <small className={status && status !== '连接中' ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
       {!marketOnly && <div className="cx-seg cx-levels" role="group" aria-label="显示档位">
@@ -199,7 +203,9 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
       <p>价差按（卖价 − 买价）÷ 买价计算。未填金额时仅参考普通盘买一和卖一，试算时按本批成交均价。点差按中间价计算。净额不含股息差及资金费。</p>
     </details>}
     {!showSpreadRows && <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : '各腿点差按本腿中间价计算。'}</small></div>}
-  </section>;
+  </section>
+    <MakerBookContext.Provider value={books}>{children}</MakerBookContext.Provider>
+  </>;
 });
 
 function capacity(quote: Quote, now: number) {

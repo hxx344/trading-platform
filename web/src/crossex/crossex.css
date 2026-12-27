@@ -81,6 +81,10 @@
 .cx-ticket .cx-control input{font-size:1rem;font-variant-numeric:tabular-nums}
 .cx-ticket .cx-control input:focus{outline:1px solid var(--accent);outline-offset:0}
 .cx-ticket .cx-seg[aria-label="挂单腿"] button{white-space:normal;overflow-wrap:anywhere}
+.cx-maker-advice{display:grid;gap:var(--space-xs);min-width:0;padding:var(--space-sm) var(--space-md);background:var(--cx-raised);border-radius:var(--radius-md)}
+.cx-maker-advice .cx-line{row-gap:var(--space-xs)}
+.cx-maker-advice strong{font-size:.8125rem;color:var(--accent)}
+.cx-maker-advice .cx-compare th,.cx-maker-advice .cx-compare td{padding-block:var(--space-xs);padding-right:0;overflow-wrap:anywhere}
 .cx-ticket .cx-line>.cx-seg button{flex:1 0 auto}
 .cx-ticket .cx-seg{min-width:0;max-width:100%}
 .cx-desk .cx-positions-compact{background:var(--surface-2)}

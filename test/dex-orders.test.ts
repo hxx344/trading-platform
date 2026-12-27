@@ -317,6 +317,7 @@ function lighterHarness(venue: 'lighter' | 'rh' = 'lighter', start = T0) {
   };
   const signer: LighterSigner = {
     signCreateOrder(input) { signerFault?.(); signed.push(input); return { txType: 14, txInfo: JSON.stringify({ client: input.clientOrderIndex, nonce: input.nonce }), txHash: `hash-${input.nonce}` }; },
+    signCancelOrder(input) { return { txType: 15, txInfo: JSON.stringify({ client: input.orderIndex, nonce: input.nonce }), txHash: 'cancel' }; },
     createAuthToken(deadline) { tokens.push(deadline); return `auth-token-${tokens.length}`; },
   };
   const trader = createLighterTrader({ venue, key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY }, fetchImpl, now: () => clock,
@@ -334,6 +335,35 @@ const lighterOrder = (clientId: number, state: string, base: string, quote: stri
 const orders = (...items: unknown[]): Answer => () => json({ code: 200, orders: items });
 
 for (const venue of ['lighter', 'rh'] as const) {
+  test(`DEX Maker 待核下界：${venue} 撤单前后核单的 0.3 和截断页 0.4 都在下次请求前传递`, async () => {
+    const h = lighterHarness(venue);
+    const observed: number[] = [];
+    const target = order(market(venue, 7), 6170, {
+      verifyIdentity: true, onUnconfirmed: out => { if (out.observedFilledQty) observed.push(out.observedFilledQty); },
+    });
+    const spec = { initial_base_amount: '0.5', owner_account_index: ACCOUNT, is_ask: false };
+    let beforeSend: number | undefined;
+    h.sendAnswer = () => { beforeSend = observed[0]; return json({ code: 200, tx_hash: 'hash' }); };
+    h.lookups.push(orders(lighterOrder(6170, 'open', '0.3', '30', spec)),
+      () => json({ code: 200, orders: [lighterOrder(6170, 'canceled', '0.4', '40', spec)], next_cursor: 'tail' }));
+    assert.equal((await h.trader.cancelByCloid!(target, signalFor)).kind, 'unknown');
+    assert.deepEqual([beforeSend, observed], [0.3, [0.3, 0.4]]);
+  });
+  for (const source of ['query', 'place', 'resting'] as const) {
+    test(`DEX Maker 待核下界：${venue} ${source} 保留同号部分成交`, async () => {
+      const h = lighterHarness(venue);
+      const target = order(market(venue, 7), 6169, { verifyIdentity: true });
+      const row = lighterOrder(6169, 'open', '0.4', '40', { initial_base_amount: '0.5', owner_account_index: ACCOUNT, is_ask: false });
+      h.fallback = () => json({ code: 200, orders: [row], ...(source === 'resting' ? {} : { next_cursor: 'tail' }) });
+      const outcome = source === 'query'
+        ? await h.trader.queryOrderStatus!(target, signalFor)
+        : await h.trader.placeAlo!(target, signalFor);
+      assert.equal(outcome.kind, source === 'resting' ? 'resting' : 'unknown');
+      assert.ok(outcome.kind === 'unknown' || outcome.kind === 'resting');
+      assert.equal(outcome.observedFilledQty, 0.4);
+      if (outcome.kind === 'unknown') assert.equal(outcome.conflict, true);
+    });
+  }
   for (const issue of ['活动单截断', '已成单截断', '终态缺数量', '后续坏行'] as const) {
     test(`DEX 查单反证跨轮保护：${venue} ${issue} 后空页不能判空`, async () => {
       const h = lighterHarness(venue);

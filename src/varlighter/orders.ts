@@ -56,7 +56,7 @@ export type OrderOutcome =
 export type ResolveOutcome = OrderOutcome | { kind: 'absent'; reason: string };
 export type AloPlaceOutcome =
   | {
-      kind: 'resting'; oid: number | null; note: string;
+      kind: 'resting'; oid: number | null; note: string; observedFilledQty?: number;
       sendAt?: number; ackAt?: number; prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
   | {
@@ -67,10 +67,7 @@ export type AloPlaceOutcome =
       kind: 'rejected'; note: string; aloRejected?: boolean; rateLimited?: boolean; notSent?: boolean;
       sendAt?: number; ackAt?: number; prepMs?: number; httpMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
     }
-  | {
-      kind: 'unknown'; reason: string;
-      sendAt?: number; prepMs?: number; totalMs?: number; submitTransport?: OrderSubmitTransport;
-    };
+  | (UnconfirmedOrder & { sendAt?: number });
 export type CancelOutcome =
   | {
       kind: 'canceled'; note: string;
@@ -98,7 +95,7 @@ export type OrderStatusInspect =
       note: string;
     }
   | { kind: 'absent'; reason: string }
-  | { kind: 'unknown'; reason: string; conflict?: boolean };
+  | UnconfirmedOrder;
 export interface VenueTrader {
   place(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderOutcome>;
   /** 可选同所批量下单：在一次签名、一次请求内原子发多笔单并逐笔返回结果。 */
@@ -824,13 +821,15 @@ export interface LighterShardStats {
   dispatched: number;
   rateLimited: number;
 }
+type LighterCancelOrder = Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend' | 'accountIndex'>
+  & Partial<Pick<VenueOrder, 'side' | 'qty' | 'verifyIdentity' | 'onUnconfirmed'>>;
 export interface LighterShardedTrader extends VenueTrader {
   readonly accountIndices: readonly number[];
   boundAccountOf(clientId: number): number | null;
   shardStats(): LighterShardStats[];
   placePostOnly(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
   placeAlo(order: VenueOrder, signalFor: () => AbortSignal): Promise<AloPlaceOutcome>;
-  cancelByCloid(order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend' | 'accountIndex'>, signalFor: () => AbortSignal): Promise<CancelOutcome>;
+  cancelByCloid(order: LighterCancelOrder, signalFor: () => AbortSignal): Promise<CancelOutcome>;
   queryOrderStatus(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderStatusInspect>;
 }
 export interface LighterTraderOptions {
@@ -1560,7 +1559,8 @@ export function createLighterTrader({
         shard.rememberOid(order.clientId, wsLive.orderIndex);
         const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
         if (wsLive.working) {
-          return { kind: 'resting', oid: wsLive.orderIndex, note: '已挂入簿', ...commonMeta, ...totalMeta };
+          return { kind: 'resting', oid: wsLive.orderIndex, note: '已挂入簿', ...commonMeta, ...totalMeta,
+            ...(wsLive.filledQty > 0 ? { observedFilledQty: wsLive.filledQty } : {}) };
         }
         if (wsLive.filledQty > 0) {
           return {
@@ -1601,6 +1601,8 @@ export function createLighterTrader({
             return {
               kind: 'unknown',
               reason: inspected.reason,
+              conflict: true,
+              ...(inspected.observedFilledQty ? { observedFilledQty: inspected.observedFilledQty } : {}),
               sendAt: submitted.sendAt,
               ...(monoNow ? { prepMs: submitted.prepMs, totalMs: elapsedMs(t0, monoNow()) } : {}),
               ...(submitted.includeTransport ? { submitTransport: submitted.submitTransport } : {}),
@@ -1609,7 +1611,8 @@ export function createLighterTrader({
           if (inspected.kind === 'found') {
             const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
             if (inspected.working) {
-              return { kind: 'resting', oid: inspected.oid, note: '已挂入簿', ...commonMeta, ...totalMeta };
+              return { kind: 'resting', oid: inspected.oid, note: '已挂入簿', ...commonMeta, ...totalMeta,
+                ...(inspected.filledQty > 0 ? { observedFilledQty: inspected.filledQty } : {}) };
             }
             if (inspected.filledQty > 0) {
               return {
@@ -1655,7 +1658,8 @@ export function createLighterTrader({
     try {
       const inspected = await lookupRawOnShard(shard, order, signalFor());
       if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
-      if (inspected.kind === 'conflict') return { kind: 'unknown', reason: inspected.reason, conflict: true };
+      if (inspected.kind === 'conflict') return { kind: 'unknown', reason: inspected.reason, conflict: true,
+        ...(inspected.observedFilledQty ? { observedFilledQty: inspected.observedFilledQty } : {}) };
       if (inspected.origQty === null) return { kind: 'unknown', reason: '查单应答缺少原始委托数量' };
       return {
         kind: 'order',
@@ -1675,7 +1679,7 @@ export function createLighterTrader({
   }
 
   async function cancelByCloid(
-    order: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend' | 'accountIndex'>,
+    order: LighterCancelOrder,
     signalFor: () => AbortSignal,
   ): Promise<CancelOutcome> {
     const t0 = monoNow ? monoNow() : 0;
@@ -1685,34 +1689,51 @@ export function createLighterTrader({
       return { kind: 'unknown', reason: target.reason };
     }
     const { shard } = target;
+    const verifyIdentity = !!order.verifyIdentity && order.side !== undefined && order.qty !== undefined;
+    const original = { market: order.market, side: order.side ?? 'buy', qty: order.qty ?? 0, clientId: order.clientId, verifyIdentity };
+    const observe = (qty: number | undefined, reason = '撤单核对期间已见本单成交', conflict = false) => {
+      if (verifyIdentity && (conflict || (qty ?? 0) > 0)) {
+        order.onUnconfirmed?.({ kind: 'unknown', reason, ...(conflict ? { conflict: true } : {}), observedFilledQty: qty });
+      }
+    };
     let orderIndex = shard.oidByClientId.get(order.clientId) ?? null;
     const liveCached = shard.stream?.getLiveOrder(order.clientId);
+    if (liveCached && verifyIdentity) {
+      if (liveCached.ownerAccountIndex !== shard.accountIndex || liveCached.marketId !== original.market.id
+        || liveCached.isAsk !== (original.side === 'sell') || liveCached.origQty !== original.qty) {
+        const reason = '撤单前缓存与原账户、市场或委托不符';
+        observe(undefined, reason, true);
+        return { kind: 'unknown', reason };
+      }
+      observe(liveCached.filledQty);
+    }
     if (orderIndex === null && liveCached?.orderIndex !== null && liveCached?.orderIndex !== undefined) {
       orderIndex = liveCached.orderIndex;
       shard.rememberOid(order.clientId, orderIndex);
     }
     if (orderIndex === null) {
+      let pre: RawShardLookup;
       try {
-        const pre = await lookupRawOnShard(
-          shard,
-          { market: order.market, side: 'buy', qty: 0, clientId: order.clientId, verifyIdentity: false },
-          signalFor(),
-        );
-        if (pre.kind === 'conflict') return { kind: 'unknown', reason: pre.reason };
-        if (pre.kind === 'absent') {
-          // 撤单前查无此单不能直接认定已撤或未成交（可能仍在打包队列），必须保留 unknown 待核（L212）。
-          return { kind: 'unknown', reason: '撤单前交易所查无此单，保留待核状态' };
-        }
-        if (!pre.working) {
-          if (pre.terminalCanceled && pre.filledQty === 0) {
-            return { kind: 'canceled', note: `已处于撤销终态：${scrub(pre.status)}` };
-          }
-          return { kind: 'rejected', note: `委托已达终态（${scrub(pre.status)}，已成 ${pre.filledQty}），请按原号复核成交量` };
-        }
-        orderIndex = pre.oid;
+        pre = await lookupRawOnShard(shard, original, signalFor());
       } catch (error) {
         return { kind: 'unknown', reason: `撤单前核单失败：${reasonOf(error)}` };
       }
+      if (pre.kind === 'conflict') {
+        observe(pre.observedFilledQty, pre.reason, true);
+        return { kind: 'unknown', reason: pre.reason };
+      }
+      if (pre.kind === 'absent') {
+        // 撤单前查无此单不能直接认定已撤或未成交（可能仍在打包队列），必须保留 unknown 待核（L212）。
+        return { kind: 'unknown', reason: '撤单前交易所查无此单，保留待核状态' };
+      }
+      observe(pre.filledQty);
+      if (!pre.working) {
+        if (pre.terminalCanceled && pre.filledQty === 0) {
+          return { kind: 'canceled', note: `已处于撤销终态：${scrub(pre.status)}` };
+        }
+        return { kind: 'rejected', note: `委托已达终态（${scrub(pre.status)}，已成 ${pre.filledQty}），请按原号复核成交量` };
+      }
+      orderIndex = pre.oid;
     }
     if (orderIndex === null) {
       // 撤单前未能拿到交易所真实 order_index 时严禁拿 48-bit clientOrderIndex 冒充 order_index，保留 unknown 待核（L039/L212）。
@@ -1778,6 +1799,13 @@ export function createLighterTrader({
       };
       const wsEvent = activeWaiter ? await activeWaiter.wait(wsWaitMs, signalFor) : null;
       if (wsEvent && (wsEvent.ownerAccountIndex === null || wsEvent.ownerAccountIndex === shard.accountIndex)) {
+        if (verifyIdentity && (wsEvent.ownerAccountIndex !== shard.accountIndex || wsEvent.marketId !== original.market.id
+          || wsEvent.isAsk !== (original.side === 'sell') || wsEvent.initialBaseAmount !== original.qty)) {
+          const reason = '撤单回报与原账户、市场或委托不符';
+          observe(undefined, reason, true);
+          return { kind: 'unknown', reason };
+        }
+        observe(wsEvent.outcome.filledQty);
         const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
         if (wsEvent.outcome.note === '已成交') {
           return { kind: 'rejected', note: '撤单到达前委托已全部成交', ...commonMeta, ...totalMeta };
@@ -1796,25 +1824,22 @@ export function createLighterTrader({
           await pause(waitMs);
           if (sig.aborted) break;
         }
-        try {
-          const post = await lookupRawOnShard(
-            shard,
-            { market: order.market, side: 'buy', qty: 0, clientId: order.clientId, verifyIdentity: false },
-            sig,
-          );
-          if (post.kind === 'conflict') {
-            return { kind: 'unknown', reason: post.reason, sendAt: submitted.sendAt };
+        let post: RawShardLookup;
+        try { post = await lookupRawOnShard(shard, original, sig); }
+        catch { continue; }
+        if (post.kind === 'conflict') {
+          observe(post.observedFilledQty, post.reason, true);
+          return { kind: 'unknown', reason: post.reason, sendAt: submitted.sendAt };
+        }
+        // 查无不是已撤；在下轮请求之前先存同号反证，写入失败不能当成网络故障。
+        if (post.kind === 'absent') continue;
+        observe(post.filledQty);
+        if (!post.working) {
+          const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
+          if (post.terminalCanceled) {
+            return { kind: 'canceled', note: post.filledQty > 0 ? `已撤余单（撤前已成 ${post.filledQty}）` : '已撤单', ...commonMeta, ...totalMeta };
           }
-          // 撤单提交后查无此单绝不当作已撤（L212 撤单查无待核保护），继续轮询或返回 unknown 交上层原号核对。
-          if (post.kind === 'found' && !post.working) {
-            const totalMeta = monoNow ? { totalMs: elapsedMs(t0, monoNow()) } : {};
-            if (post.terminalCanceled) {
-              return { kind: 'canceled', note: post.filledQty > 0 ? `已撤余单（撤前已成 ${post.filledQty}）` : '已撤单', ...commonMeta, ...totalMeta };
-            }
-            return { kind: 'rejected', note: `撤单到达前委托已终结（${scrub(post.status)}）`, ...commonMeta, ...totalMeta };
-          }
-        } catch {
-          /* 继续有界轮询 */
+          return { kind: 'rejected', note: `撤单到达前委托已终结（${scrub(post.status)}）`, ...commonMeta, ...totalMeta };
         }
       }
       return {

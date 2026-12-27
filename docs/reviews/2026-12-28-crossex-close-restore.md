@@ -49,3 +49,10 @@
 - 在 `77551af8` 执行 `node --test --test-name-pattern="平仓回补人工核单|平仓回补重启时钟" test/crossex-ws-residual.test.ts`，修复前失败的两项通过。再跑 `node --test --test-concurrency=3 test/crossex-auto-resume.test.ts test/crossex-ws-residual.test.ts test/crossex-execution.test.ts`，341 项通过。`fcb1f32f` 补测后重跑上述两项、类型及静态检查，均通过。
 - `node --test web/test/crossex-portfolio.test.mjs web/test/crossex-form.test.mjs` 通过 56 项。Playwright 替身页面在 1280 和 390 宽度通过 4 个相关场景，覆盖开平与继续确认、单腿恢复暂停、切空腿和保证金展示。
 - 未使用 WSL，未运行探针或连接真实交易账户，未部署服务器。Linux 全量测试和签名发布由正式版工作流执行。
+
+## 主线 CI 回放兼容性修复
+
+- `v0.393.0` 对应 `a36d4462` 的[主线 CI](https://github.com/hxx344/trading-platform/actions/runs/52136957811) 第四分片及自动重试均在 `test/analytics-ledger.test.ts:153` 失败。[发布门禁](https://github.com/hxx344/trading-platform/actions/runs/52136957544) 已阻止签名和发布。保留原标签，修正版另打标签。回退目标仍是已发布的 `v0.392.2`。
+- Windows 原生复现了相同的 `TypeError`。回放只提供任务编号，新增的预留判断直接访问缺失的计划字段。`5106f75b` 将平仓专用条件限制到明确存在平仓计划的任务。
+- `pnpm check`、`pnpm lint:ts` 通过。`node --test --test-concurrency=2 test/analytics-ledger.test.ts test/crossex-portfolio-ledger.test.ts test/crossex-portfolio.test.ts` 通过 47 项。复测 `test/crossex-ws-residual.test.ts` 中临发、未决、连续拒单、迟到反证和核零释放相关 12 项均通过。前端沿用同一输入的构建和浏览器验收。
+- `a36d4462..5106f75b` 独立增量复核通过，无 P0、P1 或 P2。核对了完整计划的释放条件，以及没有计划时保留在途额度的处理。缺计划且存在在途预留的合成组合仅作静态核对。

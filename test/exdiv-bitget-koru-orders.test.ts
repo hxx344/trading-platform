@@ -246,6 +246,58 @@ for (const filled of [false, true]) {
   });
 }
 
+for (const result of ['already_closed', 'timeout', 'filled'] as const) {
+  test(`并行 Maker 原号核查首读失败必须重置连续查无（${result}）`, async t => {
+    const f = fixture(t);
+    f.job.id = 'bgj-123456789abc';
+    f.job.parallel = {
+      makerVenue: 'bitget', maxDeviationUsd: 2500, resumeDeviationUsd: 500, effectiveLimitUsd: null, deviationUsd: null,
+      koru: { completed: 0, total: 1, nextAt: null, pauseReason: null },
+      hynix: { completed: 0, total: 1, nextAt: null, pauseReason: null },
+    };
+    // 首次发单丢回执。发单现场及前两次人工核单都只能按原客户号查询和尝试撤余。
+    f.h.behavior.placeMode = () => result === 'filled' ? 'fill' : 'timeout_5xx';
+    f.h.behavior.queryMode = () => 'not_found';
+    let third = false, persistedAtCancel: number | null = null;
+    f.mock.fetch = async (url, init) => {
+      if (url.includes('/cancel-order')) {
+        if (third) {
+          persistedAtCancel = f.read().consecutiveMisses;
+          if (result === 'timeout') throw new DOMException('timeout', 'TimeoutError');
+        }
+        return Response.json({ code: '43004', msg: 'Order not found', data: null }, { status: 400 });
+      }
+      const response = await f.h.fetch(url, init);
+      return url.includes('/place-order') ? Response.json({ code: '50001' }, { status: 503 }) : response;
+    };
+    assert.equal((await f.execute()).status, 'uncertain');
+    assert.equal(f.read().acceptedAt, undefined);
+    f.h.advance(125_000);
+    for (let i = 0; i < 2; i++) assert.equal((await f.reconcile()).status, 'still_working');
+    assert.equal(f.read().consecutiveMisses, 2);
+    assert.equal(f.requests.filter(r => r.endsWith('/cancel-order')).length, 3);
+    third = true;
+    const before = f.requests.filter(r => r.endsWith('/order/detail')).length;
+    let queries = 0;
+    f.h.behavior.queryMode = () => ++queries === 1 ? 'error_500' : result === 'filled' ? 'normal' : 'not_found';
+    const outcome = await f.reconcile();
+    assert.equal(f.requests.filter(r => r.endsWith('/order/detail')).length - before, 2, '兜底撤余后仍须核查同一个原号');
+    assert.equal(outcome.status, result === 'filled' ? 'settled' : 'error');
+    assert.equal(persistedAtCancel, 0, '先持久化重置，撤余在途重启不能复用先前两空');
+    assert.equal(f.read().consecutiveMisses, 0);
+    assert.equal(f.owned(), result === 'filled' ? '10' : '0');
+    if (result !== 'filled') {
+      assert.equal(f.read().status, 'uncertain');
+      assert.equal(f.store.listUnresolvedOrders().length, 1);
+      third = false;
+      for (let i = 1; i <= 3; i++) {
+        assert.equal((await f.reconcile()).status, i === 3 ? 'cleared' : 'still_working');
+      }
+    }
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
 test('L039 cannot clear a miss against a mismatched position or an active pending order', async t => {
   const f = fixture(t);
   f.h.behavior.placeMode = () => 'timeout_5xx';

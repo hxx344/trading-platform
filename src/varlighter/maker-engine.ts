@@ -2710,10 +2710,16 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   /** 首笔快腿确认前，本地还没有足额持仓可承接 ADL。整窗预检，不能把事件截到旧仓量或猜净量发单。 */
-  function handOffOpeningAdls(order: LiveManagedOrder, fills: readonly HlUserFillEvent[], measured: number): void {
+  function handOffOpeningAdls(
+    order: LiveManagedOrder, fills: readonly HlUserFillEvent[], checked?: ReturnType<typeof inspectSlowFills>,
+  ): void {
     const { pairKey, role, side } = order.record;
-    if (role !== 'open' || Math.max(order.cumFilledQty, measured) <= order.hedgedQty + QTY_EPS
+    if (role !== 'open' || !fills.length || fills[0]!.slowVenue !== order.slowVenue
       || liveOrdersByCloid.get(order.cloid) !== order || accountIdOf(order.slowVenue) !== order.slowAccountId) return;
+    // 同量不代表同一笔。窗口可能只覆盖旧累计之后的成交，实时 ADL 也可能比取样时刻晚。
+    const possibleIncrement = checked && [...checked.unique.keys()].some(tid => !order.seenFillTids.includes(tid));
+    if (!openingWindowReads.has(order) && !possibleIncrement
+      && Math.max(order.cumFilledQty, checked?.qty ?? 0) <= order.hedgedQty + QTY_EPS) return;
     const pos = livePositionsByPair.get(pairKey);
     const entryAt = order.firstSlowFillAt;
     const events = new Map<number, HlUserFillEvent>();
@@ -2792,7 +2798,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
     const adls = result.fills.filter(f => f.isAdl && !f.isSnapshot && f.slowVenue === venue);
     if (adls.length) for (const order of revisions.keys()) {
-      handOffOpeningAdls(order, adls, inspected.get(order)?.qty ?? 0);
+      handOffOpeningAdls(order, adls, inspected.get(order));
     }
     let measurement = { complete: complete && (!target || revisions.get(target) === fillCheckRevisions.get(target)), qty: 0 };
     for (const [i, fill] of result.fills.entries()) {
@@ -3528,6 +3534,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
   async function handleHlAdlFill(fill: HlUserFillEvent, replayed = false): Promise<void> {
     if (!fill.isAdl || !(fill.adlReducedQty > QTY_EPS)) return;
     if (liveState.processedAdlTids.includes(fill.tid)) return;
+    if (!replayed && !fill.isSnapshot) {
+      for (const order of liveOrdersByCloid.values()) handOffOpeningAdls(order, [fill]);
+      if (liveState.processedAdlTids.includes(fill.tid)) return;
+    }
 
     // 匹配本引擎归属的同慢腿场所 + 同标的实盘持仓（L205：绝不跨策略误减外部仓位）
     const matchedPos = [...livePositionsByPair.values()].find(pos => {

@@ -800,7 +800,7 @@ describe('M2 Maker 待核下界', () => {
     }[];
     positions: { qty: number; hedgedQty: number; attentionReason?: string; hedgeShardQtys?: Record<string, number> }[];
     attentionByPair: Record<string, string>;
-    adlIncidents: { pendingHedge?: Pending; pendingSlow?: Pending; status: string; reducedQty: number; attempts: number }[];
+    adlIncidents: { pendingHedge?: Pending; pendingSlow?: Pending; status: string; reducedQty: number; attempts: number; adlQty?: number; remainingQty?: number }[];
     inFlightUnwinds: Record<string, { pendingHedge?: Pending; hedgeStatus: string }>;
   }>(MAKER_LIVE_STATE_KEY)!;
   async function open(rig: Rig, fills = [1]) {
@@ -2317,6 +2317,62 @@ describe('M2 Maker 待核下界', () => {
           const archived = rig.store.makerOrdersRecent(0, rig.now(), pairKey, 10)[0]!;
           assert.deepEqual([archived.filledQty, archived.hedgedQty], [1, prior]);
         } finally { reboot.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
+
+  for (const included of [false, true]) {
+    test(`首仓回补交接：等待读取时实时收到 ADL，回包${included ? '重复该事件' : '不含该事件'}仍须交接一次`, async () => {
+      const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] }), gate = pauseRequest();
+      try {
+        const { fill, update, sent } = await twoUnitOrder(rig);
+        const a = fill(96811, 100, 0.5), event = { ...adlFill(rig, 0.2), tid: 96812 };
+        rig.setFetchFillsImpl(async () => {
+          await gate.wait();
+          return { fills: included ? [a, event] : [a], complete: true, truncated: false, pages: 1, error: null };
+        });
+        const reading = rig.engine.reconcileLive({ openOrders: [{ ...update(0.5), tif: 'Alo', timestamp: rig.now() }] });
+        await gate.waiting;
+        rig.advanceClock(100);
+        await rig.engine.onHlUserFill(event);
+        gate.release();
+        await reading;
+        await rig.engine.waitLiveIdle();
+        assert.deepEqual(sent(), []);
+        const s = snapshot(rig);
+        assert.deepEqual(s.adlIncidents.map(i => [i.status, i.adlQty, i.remainingQty]), [['manual_review', 0.2, 0.2]]);
+        assert.deepEqual([s.orders[0]?.cumFilledQty, s.orders[0]?.hedgedQty], [0.5, 0]);
+        assert.ok(s.attentionByPair[pairKey]);
+      } finally { gate.release(); rig.cleanup(); }
+    });
+  }
+
+  for (const truncated of [false, true]) {
+    test(`首仓回补交接：${truncated ? '截断' : '完整'}窗口中另一笔等量 0.1 不能让 0.2 被动减仓截短`, async () => {
+      const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] });
+      try {
+        await open(rig, [0.1]);
+        const placed = rig.placedAloCalls[0]!, t = rig.now();
+        rig.advanceClock(100);
+        const event = { ...adlFill(rig, 0.2), tid: 96130, time: t + 20 };
+        const extra = parseHlUserFillItem({
+          tid: 96129, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(placed.order.limit),
+          sz: '0.1', side: 'B', time: t + 10,
+        }, rig.now())!;
+        rig.setQueryStatusImpl(async () => ({
+          kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0.2, origQty: 1,
+          oid: 50001, placeChainAt: t, statusChainAt: t + 30, note: '撤余',
+        }));
+        rig.setFetchFillsImpl(async () => ({
+          fills: [event, extra, extra], complete: !truncated, truncated, pages: 1, error: null,
+        }));
+        await rig.engine.onHlPrivateReconnected({ disconnectedSince: t });
+        await rig.engine.waitLiveIdle();
+        const state = snapshot(rig);
+        assert.deepEqual(state.adlIncidents.map(i => [i.status, i.adlQty, i.remainingQty, i.attempts]),
+          [['manual_review', 0.2, 0.2, 0]]);
+        assert.equal(state.orders[0]?.cumFilledQty, 0.2);
+        assert.deepEqual(rig.hedgeIocCalls.map(c => c.order.qty), [0.1]);
       } finally { rig.cleanup(); }
     });
   }

@@ -135,6 +135,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await page.getByLabel('每腿总股数').fill('50000');
   await page.getByLabel('每批上限').fill('50000');
   await page.locator('.cx-ticket').getByText('单笔超过市价单上限，请调低每批股数').waitFor();
+  assert.equal(await page.getByRole('region', { name: '首批成本比较' }).count(), 0);
   assert.ok(await button('预览实盘开仓').isDisabled());
   await page.getByLabel('每腿总股数').fill('5');
   await page.getByLabel('每批上限').fill('3');

@@ -17,6 +17,8 @@ import {
   type FlashLoopSubmitMode,
 } from './flash-loop-types.ts';
 import type { ApyxReceiptSearch } from './wallet.ts';
+import type { OrderReport } from '../connector.ts';
+import { checkStrcBooking, strcEvidenceKey } from './strc-order-evidence.ts';
 
 function restoreReceiptSearch(raw: unknown): ApyxReceiptSearch {
   const result: ApyxReceiptSearch = {};
@@ -686,7 +688,7 @@ export class ApyxFlashLoopStore {
       `),
       updateHedge: this.db.prepare(`
         UPDATE fl_hedges
-        SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(?, remote_id), ack_at = ?, error = ?
+        SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(remote_id, ?), ack_at = ?, error = ?
         WHERE client_order_id = ?
       `),
       rejectUncreatedHedge: this.db.prepare(`
@@ -699,6 +701,8 @@ export class ApyxFlashLoopStore {
           AND status IN ('inflight', 'unknown')
           AND remote_id IS NULL
           AND filled_qty = '0'
+          AND COALESCE(error, '') NOT LIKE 'STRC 原单冻结%'
+          AND NOT EXISTS (SELECT 1 FROM fl_meta WHERE key = 'strc_evidence:' || fl_hedges.client_order_id)
           AND EXISTS (
             SELECT 1 FROM fl_positions p
             WHERE p.id = fl_hedges.position_id
@@ -709,7 +713,9 @@ export class ApyxFlashLoopStore {
       `),
       rememberHedgeRemoteId: this.db.prepare(`UPDATE fl_hedges SET remote_id = ?
         WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
-          AND status IN ('inflight', 'unknown') AND remote_id IS NULL`),
+          AND status IN ('inflight', 'unknown') AND remote_id IS NULL
+          AND COALESCE(error, '') NOT LIKE 'STRC 原单冻结%'
+          AND NOT EXISTS (SELECT 1 FROM fl_meta WHERE key = 'strc_evidence:' || fl_hedges.client_order_id)`),
       getHedge: this.db.prepare('SELECT * FROM fl_hedges WHERE client_order_id = ?'),
       listUnsettledHedges: this.db.prepare("SELECT * FROM fl_hedges WHERE status IN ('inflight', 'unknown') ORDER BY sent_at ASC"),
       listHedgesByPosition: this.db.prepare('SELECT * FROM fl_hedges WHERE position_id = ? ORDER BY sent_at ASC'),
@@ -1316,13 +1322,14 @@ export class ApyxFlashLoopStore {
   }
 
   /** 单事务原子落盘对冲单结果并按精确 BigInt orderValueDelta 单调累加至所属循环贷仓位（L095 / L212 / P2-7）。 */
-  saveHedgeAndAccruePosition(rec: FlashLoopHedgeInsert, now = Date.now()): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
+  saveHedgeAndAccruePosition(rec: FlashLoopHedgeInsert, now = Date.now(), report?: OrderReport): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
     // 受理证据独立于成交记账。即使仓位写入回滚，重启也不能把已知原单按查无结清。
     if (rec.mode === 'live' && rec.binanceAccountKey && rec.remoteId) {
       this.rememberHedgeRemoteId(rec.binanceAccountKey, rec.clientOrderId, rec.remoteId);
     }
     return this.tx(() => {
       const existing = this.getHedge(rec.clientOrderId);
+      const clearEvidence = checkStrcBooking(this, existing, rec, report);
       if (existing && existing.positionId !== rec.positionId) {
         throw new Error('Binance 对冲回报与原委托所属循环贷持仓不一致，须人工核对');
       }
@@ -1382,6 +1389,7 @@ export class ApyxFlashLoopStore {
           });
         }
       }
+      if (clearEvidence && saved.status !== 'unknown') this.setMeta(strcEvidenceKey(saved.clientOrderId), null);
       return { hedge: saved, deltaQty };
     });
   }

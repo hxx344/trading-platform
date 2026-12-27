@@ -2090,13 +2090,15 @@ test('Red Team R3 回归：walletEpoch 代际隔离防止在途 runRecoverOnBoot
   const fakeBn = makeFakeBinance(bnState);
   const bnWrapped: VenueConnector = {
     ...fakeBn.connector,
-    async query(binding, order) {
+    async query(binding, order, options) {
       if (pauseQuery) {
         await new Promise<void>(resolve => { releaseQuery = resolve; });
       }
+      const remoteId = order.clientOrderId === 'hedge-stale-epoch-2' ? 'bn-stale-2' : 'bn-stale-1';
+      assert.equal(options.remoteId, remoteId);
       return {
         clientOrderId: order.clientOrderId,
-        remoteId: 'bn-stale-1',
+        remoteId,
         symbol: order.symbol,
         side: order.side,
         quantity: order.quantity,

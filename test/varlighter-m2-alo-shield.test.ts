@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, test } from 'node:test';
 import {
   computeArbCarryBpsPerHour,
@@ -1040,6 +1041,41 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
+  test('Maker 归档数量：旧表升级保留无数量的旧记录，重复打开仍按实际量读写', async () => {
+    const rig = createLiveTestRig();
+    const dir = mkdtempSync(join(tmpdir(), 'maker-order-upgrade-'));
+    const path = join(dir, 'varlighter.sqlite');
+    try {
+      await open(rig);
+      const order = rig.store.makerOrdersRecent(0, rig.now() + 1, pairKey, 10)[0]!;
+      const first = openVarLighterStore(path);
+      try { first.upsertMakerOrder(order); } finally { first.close(); }
+      const old = new DatabaseSync(path);
+      try {
+        const columns = old.prepare('PRAGMA table_info(maker_orders)').all();
+        for (const field of ['filled_qty', 'hedged_qty']) {
+          if (columns.some(c => c.name === field)) old.exec('ALTER TABLE maker_orders DROP COLUMN ' + field);
+        }
+      } finally { old.close(); }
+      for (let i = 0; i < 2; i++) {
+        const upgraded = openVarLighterStore(path);
+        try {
+          const rows = upgraded.makerOrdersRecent(0, rig.now() + 1, pairKey, 10);
+          const legacy = rows.find(r => r.id === order.id)!;
+          assert.equal(legacy.qty, 1);
+          assert.equal(legacy.filledQty, undefined);
+          assert.equal(legacy.hedgedQty, undefined);
+          if (i === 0) {
+            upgraded.upsertMakerOrder({ ...order, id: 'new', filledQty: 0.4, hedgedQty: 0 });
+          } else {
+            const added = rows.find(r => r.id === 'new')!;
+            assert.deepEqual([added.filledQty, added.hedgedQty], [0.4, 0]);
+          }
+        } finally { upgraded.close(); }
+      }
+    } finally { rig.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   for (const filled of [0.4, 0.2]) {
     test(`ALO 交接归属：原号已成 ${filled}，被动减仓后拒绝相抵分片且保留原号实际成交`, async () => {
       const paused = pauseRequest();
@@ -1087,6 +1123,7 @@ describe('M2 Maker 待核下界', () => {
           await engine.clearLiveAttention(pairKey);
           assert.equal(snapshot(rig).orders.length, 0);
           assert.deepEqual(snapshot(rig).positions[0]?.hedgeShardQtys, { 101: 0.1, 102: 0.2 });
+          assert.equal(rig.store.makerOrdersRecent(0, rig.now() + 1, pairKey, 10).find(o => o.role === 'close')?.hedgedQty, filled);
           assert.deepEqual(rig.store.makerTradesRecent(0, rig.now() + 1, pairKey, 10).map(t => t.qty), [filled]);
         } finally { if (restarted) engine.close(); }
       } finally { fault.restored = true; paused.release(); rig.cleanup(); }
@@ -1165,38 +1202,46 @@ describe('M2 Maker 待核下界', () => {
     } finally { paused.release(); rig.cleanup(); }
   });
 
-  test('ALO 平仓互斥：反向 ADL 已发期间撤单核到 0.4，保留慢腿增量与原号，不新发快腿', async () => {
-    const rig = createLiveTestRig(), paused = pauseRequest();
-    const slow: number[] = [];
-    try {
-      await open(rig);
-      await quoteClose(rig);
-      rig.setQueryStatusImpl(async () => ({
-        kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
-        filledQty: 0.4, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '撤余',
-      }));
-      rig.setSlowIocImpl(async (_, order) => {
-        slow.push(order.qty);
-        await paused.wait();
-        return { kind: 'done', filledQty: 0.6, avgPrice: 201, note: '同号全部成交' };
-      });
-      const pending = counterpartyAdl(rig, 0.6);
-      await paused.waiting;
-      await rig.engine.waitLiveIdle();
-      const before = snapshot(rig);
-      assert.equal(before.orders[0]?.manualSlowClosedQty, 0.4);
-      assert.ok(before.adlIncidents[0]?.pendingSlow?.clientId);
-      paused.release();
-      await pending;
-      await rig.engine.reconcileLive();
-      const state = snapshot(rig);
-      assert.deepEqual([state.positions[0]?.qty, state.positions[0]?.hedgedQty], [0, 0.4]);
-      assert.ok(state.attentionByPair[pairKey]);
-      assert.equal(rig.hedgeIocCalls.length, 1);
-      assert.deepEqual(slow, [0.6]);
-      assert.deepEqual(rig.store.makerTradesRecent(0, rig.now() + 1, pairKey, 10).map(t => t.qty), [0.6]);
-    } finally { paused.release(); rig.cleanup(); }
-  });
+  for (const failWrite of [false, true]) {
+    test((failWrite ? '终态写故障：' : '') + 'ALO 平仓互斥：反向 ADL 已发期间撤单核到 0.4，保留慢腿增量与原号，不新发快腿', async () => {
+      const rig = createLiveTestRig(), paused = pauseRequest();
+      const slow: number[] = [];
+      try {
+        await open(rig);
+        await quoteClose(rig);
+        const fault = interruptWrites(rig, state => failWrite && Boolean(state.orders[0]?.slowTerminal && state.adlIncidents[0]?.pendingSlow));
+        rig.setQueryStatusImpl(async () => ({
+          kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+          filledQty: 0.4, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '撤余',
+        }));
+        rig.setSlowIocImpl(async (_, order) => {
+          slow.push(order.qty);
+          await paused.wait();
+          return { kind: 'done', filledQty: 0.6, avgPrice: 201, note: '同号全部成交' };
+        });
+        const pending = counterpartyAdl(rig, 0.6);
+        await paused.waiting;
+        await rig.engine.waitLiveIdle();
+        if (failWrite) {
+          assert.ok(fault.count >= 2);
+          fault.restored = true;
+          await assert.rejects(rig.engine.clearLiveAttention(pairKey), /仍有挂撤单/);
+        }
+        const before = snapshot(rig);
+        assert.equal(before.orders[0]?.manualSlowClosedQty, 0.4);
+        assert.ok(before.adlIncidents[0]?.pendingSlow?.clientId);
+        paused.release();
+        await pending;
+        await rig.engine.reconcileLive();
+        const state = snapshot(rig);
+        assert.deepEqual([state.positions[0]?.qty, state.positions[0]?.hedgedQty], [0, 0.4]);
+        assert.ok(state.attentionByPair[pairKey]);
+        assert.equal(rig.hedgeIocCalls.length, 1);
+        assert.deepEqual(slow, [0.6]);
+        assert.deepEqual(rig.store.makerTradesRecent(0, rig.now() + 1, pairKey, 10).map(t => t.qty), [0.6]);
+      } finally { paused.release(); rig.cleanup(); }
+    });
+  }
 
   test('减仓互斥：ADL 读仓时另一侧也被动减仓，两个事件各扣一次，双方均不发新号', async () => {
     const rig = createLiveTestRig(), paused = pauseRequest();

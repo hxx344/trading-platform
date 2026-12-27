@@ -417,6 +417,8 @@ export function openVarLighterStore(file: string) {
       role TEXT NOT NULL,
       strictness TEXT NOT NULL,
       qty REAL NOT NULL,
+      filled_qty REAL,
+      hedged_qty REAL,
       quote_price REAL NOT NULL,
       pred_fair_e REAL NOT NULL,
       ref_micro_b REAL NOT NULL,
@@ -495,6 +497,10 @@ export function openVarLighterStore(file: string) {
     for (const field of LEG_FIELDS) {
       const column = snake(field);
       if (!legColumns.has(column)) db.exec(`ALTER TABLE leg_samples ADD COLUMN ${column} ${columnType(field)}`);
+    }
+    const orderColumns = new Set(db.prepare('PRAGMA table_info(maker_orders)').all().map(row => row.name));
+    for (const column of ['filled_qty', 'hedged_qty']) {
+      if (!orderColumns.has(column)) db.exec(`ALTER TABLE maker_orders ADD COLUMN ${column} REAL`);
     }
     db.exec('COMMIT');
     // 返佣对账凭证表独立建立：建表失败只让该功能显示不可用，不拖垮主库。
@@ -844,15 +850,17 @@ export function openVarLighterStore(file: string) {
     recordedAt: row.recorded_at as number,
   });
   // 预测挂单观察模式与 M1 遥测/平仓流水（docs/dexspread.md 第 66 节）：新表，旧版本不读不写。
-  const makerOrderColumns = `id, session_id, mode, pair_key, symbol, side, role, strictness, qty, quote_price, pred_fair_e,
+  const makerOrderColumns = `id, session_id, mode, pair_key, symbol, side, role, strictness, qty, filled_qty, hedged_qty, quote_price, pred_fair_e,
     ref_micro_b, ref_lighter_mid, queue_ahead_sz, status, cancel_reason, touched, sim_place_ms, sim_cancel_ms, sim_notify_ms, sim_hedge_ms,
     created_at, resting_at, cancel_req_at, done_at, fill_price, hedge_expected_px, hedge_price, hedge_at, hedge_slip_bps, cancel_total_ms,
     markout_1s_bps, markout_3s_bps, markout_10s_bps, markout_l1s_bps, markout_l3s_bps, markout_l10s_bps, note`;
   const upsertMakerOrderStmt = db.prepare(`INSERT INTO maker_orders(${makerOrderColumns})
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       session_id = excluded.session_id, mode = excluded.mode, pair_key = excluded.pair_key, symbol = excluded.symbol,
       side = excluded.side, role = excluded.role, strictness = excluded.strictness, qty = excluded.qty,
+      filled_qty = COALESCE(excluded.filled_qty, maker_orders.filled_qty),
+      hedged_qty = COALESCE(excluded.hedged_qty, maker_orders.hedged_qty),
       quote_price = excluded.quote_price, pred_fair_e = excluded.pred_fair_e, ref_micro_b = excluded.ref_micro_b,
       ref_lighter_mid = excluded.ref_lighter_mid, queue_ahead_sz = excluded.queue_ahead_sz, status = excluded.status,
       cancel_reason = excluded.cancel_reason, touched = excluded.touched, sim_place_ms = excluded.sim_place_ms,
@@ -899,7 +907,7 @@ export function openVarLighterStore(file: string) {
   const clearObserveMakerOrdersStmt = db.prepare("DELETE FROM maker_orders WHERE mode = 'observe'");
   const clearObserveMakerTradesStmt = db.prepare("DELETE FROM maker_trades WHERE mode = 'observe'");
   const makerOrderParams = (o: MakerOrderRecord) => [
-    o.id, o.sessionId, o.mode, o.pairKey, o.symbol, o.side, o.role, o.strictness, o.qty, o.quotePrice, o.predFairE,
+    o.id, o.sessionId, o.mode, o.pairKey, o.symbol, o.side, o.role, o.strictness, o.qty, o.filledQty ?? null, o.hedgedQty ?? null, o.quotePrice, o.predFairE,
     o.refMicroB, o.refLighterMid, o.queueAheadSz, o.status, o.cancelReason, o.touched ? 1 : 0,
     o.simPlaceMs, o.simCancelMs, o.simNotifyMs, o.simHedgeMs, o.createdAt, o.restingAt, o.cancelReqAt, o.doneAt,
     o.fillPrice, o.hedgeExpectedPx, o.hedgePrice, o.hedgeAt, o.hedgeSlipBps, o.cancelTotalMs,
@@ -915,6 +923,8 @@ export function openVarLighterStore(file: string) {
     role: row.role === 'close' ? 'close' : 'open',
     strictness: row.strictness === 'optimistic' ? 'optimistic' : 'strict',
     qty: row.qty as number,
+    ...(typeof row.filled_qty === 'number' ? { filledQty: row.filled_qty } : {}),
+    ...(typeof row.hedged_qty === 'number' ? { hedgedQty: row.hedged_qty } : {}),
     quotePrice: row.quote_price as number,
     predFairE: row.pred_fair_e as number,
     refMicroB: row.ref_micro_b as number,

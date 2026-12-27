@@ -2220,6 +2220,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return true;
   }
 
+  function saveCloseTerminal(managed: LiveManagedOrder): boolean {
+    if (!requiresCloseHandoff(managed)) return true;
+    recordUnpairedClose(managed);
+    return saveHedgeProgress(managed.record);
+  }
+
   function saveCompletedAdl(pairKey: string): void {
     // ADL 调整期间撤余回报可能已经结清。和 ADL 终态同一事务归档，不等下一次成交。
     for (const order of liveOrdersForPair(pairKey)) {
@@ -2733,7 +2739,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (outcome.kind === 'rejected') {
         if (managed.cumFilledQty > QTY_EPS) {
           managed.slowTerminal = true;
-          if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
+          if (!saveCloseTerminal(managed)) return;
           await runOrderHedgeLoop(managed);
           return;
         }
@@ -2780,7 +2786,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
         applyAggregateFillFloor(managed, outcome.filledQty, outcome.avgPrice ?? managed.record.quotePrice, outcome.ackAt ?? ackAt);
         managed.slowTerminal = true;
-        if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
+        if (!saveCloseTerminal(managed)) return;
         await runOrderHedgeLoop(managed);
         finalizeLiveOrderIfSettled(managed, ackAt);
         return;
@@ -2865,7 +2871,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (!statusOut.working) {
           managed.slowTerminal = true;
           managed.record.cancelTotalMs = Math.max(0, ackAt - (managed.record.cancelReqAt ?? ackAt));
-          if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
+          if (!saveCloseTerminal(managed)) return;
           await runOrderHedgeLoop(managed);
           finalizeLiveOrderIfSettled(managed, ackAt);
           return;
@@ -2957,7 +2963,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return;
       }
       managed.slowTerminal = true;
-      if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
+      if (!saveCloseTerminal(managed)) return;
       await runOrderHedgeLoop(managed);
       finalizeLiveOrderIfSettled(managed, now());
       return;

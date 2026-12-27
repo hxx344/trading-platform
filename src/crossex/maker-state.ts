@@ -1,10 +1,10 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
-  makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
+  confirmedRuleIssue, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
 import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
-import { conflict, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
+import { conflict, digest, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
@@ -29,6 +29,7 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   assetFeed?: AssetFeed;
   // 仅供平仓被拒后的买开审计。不能让资产余额阻塞原只减委托。
   closeFeed?: AssetFeed;
+  closeEcho?: (row: Row, at: number, now: number) => boolean;
   idleAvailable?: { at: number; value: string };
   repairLimits?: { at: number; value: string }[];
   verified?: {
@@ -54,6 +55,10 @@ export function validIdentity(a: Account, v: LegacyVenue) {
   const source = makerBase(a), pair = source?.positions[v], updated = source?.positionUpdates[v];
   return !!pair && /^[1-9]\d{0,39}$/.test(pair[0]) && /^\d{13}$/.test(pair[1]) &&
     !!updated && Number(pair[1]) <= updated && updated <= Date.now();
+}
+
+export function closePositionId(a: Account, v: LegacyVenue) {
+  if (validIdentity(a, v)) return digest(JSON.stringify([a.uid, v, makerBase(a)!.positions[v]]));
 }
 
 export function verifyReconnectedPositions(link: MakerLink, account: Account) {
@@ -251,6 +256,7 @@ export function checkAssetFeed(link: MakerLink, a: Account, before: number | und
     extra = extra.plus(im);
     upkeep = upkeep.plus(mm);
   }
+  const singleUsdt = meta.singleUsdt;
   if (uncovered.size) {
     const { cap, short } = pushedLimit(a, meta, loss, extra, upkeep);
     if (short) {
@@ -270,7 +276,7 @@ export function checkAssetFeed(link: MakerLink, a: Account, before: number | und
     .some(value => value && value !== '0')).map(([key]) => key));
   feed.gap = undefined;
   feed.debts = new Map([...meta.assets].flatMap(([key, row]) => row.debt && new D(row.debt).gt(0) ? [[key, row.debt] as const] : []));
-  feed.pooled = !meta.singleUsdt;
+  feed.pooled = !(feed === link.closeFeed ? singleUsdt : meta.singleUsdt);
 }
 
 function auxiliaryPush(row: Row, user: string) {
@@ -313,6 +319,7 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
       else earlyUpdates++;
       return;
     }
+    if (link && channel === 'order' && link.closeEcho?.(row, at, clock())) return;
     if (link && !link.idleAssetIssue && isHarmlessIdlePush(link, channel, row, at, clock())) return;
     if (link) link.version++;
     else earlyUpdates++;
@@ -357,6 +364,36 @@ function sameDecimal(a: string | null, b: string | null) {
 function sameTerminal(a: Order, b: Order) {
   return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average) &&
     (a.status !== 'REJECT' || (a.rejection === POST_ONLY_REJECTION) === (b.rejection === POST_ONLY_REJECTION));
+}
+
+// 只核销本次只减 FOK 与 REST 完全一致的拒单回声。REST 终态核清前推送
+// 照常使版本失效，其他异动、正成交、无订单号的同步拒绝均不能覆盖版本。
+export function watchCloseEcho(link: MakerLink, intent: Intent) {
+  const start = link.version;
+  let seen: Order | undefined, count = 0, confirmed: Order | undefined;
+  const same = (a: Order, b: Order) => sameTerminal(a, b) && a.at === b.at && a.rejectionCode === b.rejectionCode;
+  link.closeEcho = (row, at, now) => {
+    if (row.user_id !== link.ws.uid || typeof row.order_id !== 'string' || !Number.isSafeInteger(at) ||
+        at > now + 1000 || now - at >= 6000 || row.text !== intent.text || row.time_in_force !== 'FOK' ||
+        row.position_side !== 'NONE' || row.type !== 'LIMIT') return false;
+    try {
+      const order = pushedOrder(row, { uid: link.ws.uid, intent, orderId: row.order_id, record() {} });
+      if (!confirmedRuleIssue(order) || !order.rejectionCode || order.at > now + 1000 || now - order.at >= 6000) return false;
+      if (confirmed) return same(order, confirmed);
+      if (!seen || same(order, seen)) { seen = order; count++; }
+    } catch { /* 交给普通推送失效处理 */ }
+    return false;
+  };
+  return (known: Order | undefined) => {
+    if (!known || known.text !== intent.text || !known.terminal || known.filled !== '0' || !known.rejectionCode) {
+      delete link.closeEcho;
+      return;
+    }
+    confirmed = known;
+    if (seen && same(seen, known) && start === (link.verified?.version ?? 0) && link.version === start + count) {
+      link.verified = { positions: {}, ...link.verified, version: link.version };
+    }
+  };
 }
 
 // After a manual resume the retired socket cannot supply lastGroup. Recover

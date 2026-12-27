@@ -5,7 +5,7 @@ import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } fro
 import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, limitIdleBalance, validIdentity } from './maker-state.ts';
+import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { canAutoResume, closeRestoreGrant, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
@@ -111,7 +111,7 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
     return { meta, link, feed };
   }
   return {
-    expected: { owned, ownedBySymbol, plan },
+    expected: { owned, ownedBySymbol, plan, ...(plan.action === 'close' && { closeAudit: 'restore' as const }) },
     // 读取期间的反证先交给同一授权。盘口失败、并发推送或持仓 GET 失败都不能丢失额度。
     remember(value: { available?: string; assetIssue?: { reason: string; retryable: boolean } }) {
       if (!link || runtime.link !== link || link.job !== id || link.binding !== bindingVersion ||
@@ -137,8 +137,10 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
           throw conflict(v + ' 持仓编号或创建时间缺失或变化');
         }
         // 重启可能只剩部分成交后的撤余回执。取同场所正成交的最晚证据，旧批缓存不能替代它。
-        const filledAt = Math.max(link.recent?.fillTimes?.[v] ?? 0, ...lastOrders
+        const source = job!.autoResume?.restoreClose?.source;
+        const filledAt = Math.max(link.recent?.fillTimes?.[v] ?? 0, (v === 'GATE' ? source?.gateAt : source?.shortAt) ?? 0, ...lastOrders
           .filter(o => o.venue === v && new D(o.filled).gt(0)).map(o => {
+            if (source?.gateAt && source.text === o.text && source.id === o.id && source.filled === o.filled) return source.gateAt;
             const credit = link.recent?.increments?.get(o.text);
             return credit?.id === o.id && new D(credit.filled).eq(o.filled) ? credit.at : o.at;
           }));
@@ -166,12 +168,15 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
 // 授权和已发次数可跨重启，触发本轮回补的明确拒单只能来自当前调用栈。
 function requireCloseRestore(s: Ledger, qty: string) {
   const job = s.job!, { plan, done } = job, grant = closeRestoreGrant(job, s.bindingVersion);
-  const maker = job.lastOrders.find(o => o.venue === 'GATE' && new D(o.filled).gt(0));
+  const source = grant?.source;
   if (!grant || !s.binding || !s.activePair || pairKey(s.activePair) !== pairKey(resolvePair(plan)) ||
       s.dividendPosition || s.leverage || s.rebalance?.pending || job.hedgeCheck || job.pending || job.ioc ||
       s.pendingReads || s.iocEvidence?.pendingReads || job.pendingHedge?.manual ||
-      !maker?.terminal || !maker.id || makerBatch(maker.text, maker.tif)?.prefix !== 'koru' || maker.tif !== 'POC' ||
-      !maker.reduceOnly || maker.side !== 'SELL' || new D(maker.filled).lt(qty) ||
+      !source?.id || !source.gateAt || !source.gate || !source.short || !source.filled ||
+      makerBatch(source.text, 'POC')?.prefix !== 'koru' || new D(source.filled).lt(qty) ||
+      !new D(source.before).minus(source.filled).eq(s.owned.GATE) ||
+      !new D(source.before).plus(source.done).eq(grant.base) ||
+      !new D(source.filled).minus(new D(done).minus(source.done)).eq(qty) ||
       !new D(grant.base).minus(done).eq(new D(s.owned.BINANCE).neg()) ||
       !new D(s.owned.GATE).plus(qty).eq(new D(s.owned.BINANCE).neg()) ||
       !new D(qty).gt(0) || new D(qty).gt(plan.slice) || new D(qty).gt(new D(plan.qty).minus(done))) {
@@ -280,26 +285,34 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       const snap = await market.read(local.shortVenue, true);
       return target.venue === 'GATE' ? snap.gate : snap.short;
     };
+    const closeGrant = !opening && closeRestoreGrant(book.state.job!, binding);
     const auditOpen = !!restoreQty || (strategy === 'hedge' && usesKoruOpenRecovery(plan) && splitKoruOpen(plan));
-    if (auditOpen && !runtime.link) {
+    if (!restore && (auditOpen || closeGrant) && !runtime.link) {
       // A restarted process must subscribe before reading the recovery snapshot.
       try { await runtime.prepareMaker?.(); }
       catch (error) {
-        if (alive()) countTry();
-        throw error;
+        if (opening) {
+          if (alive()) countTry();
+          throw error;
+        }
+        // 失败只禁止买开。保留正常只减出口，不能在拒单后补订阅追认本轮授权。
       }
       if (!alive()) return;
     }
     const audit = auditOpen ? hedgeAudit({ runtime, checkLock }) : undefined;
     if (restore) {
-      audit!.remember({ available: restore.prior.available });
+      const meta = makerBase(restore.prior);
+      audit!.remember({ available: restore.prior.available, assetIssue: meta?.assetIssue });
+      if (meta?.assetIssue) throw conflict(meta.assetIssue.reason);
       if (restore.prior.openBlocked) throw conflict(restore.prior.openBlocked);
     }
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
     const reduceQuote = opening && strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
     const readAccount = async () => {
       try {
-        const a = await api.account(undefined, audit?.expected);
+        const a = await api.account(undefined, audit?.expected ?? (closeGrant ? {
+          plan, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol, closeAudit: 'reduce',
+        } : undefined));
         if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });
         return a;
       } catch (error) {
@@ -341,6 +354,16 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     let view: BalancePreview, intent: Intent;
     try {
       if (strategy === 'hedge' && audit) account = audit.verify(account);
+      if (restore) {
+        const source = requireCloseRestore(book.state, restore.qty).source!;
+        for (const v of ['GATE', 'BINANCE'] as const) {
+          if (new D(book.state.owned[v]).isZero()) continue;
+          const id = v === 'GATE' ? source.gate : source.short;
+          if (closePositionId(restore.prior, v) !== id || closePositionId(account, v) !== id) {
+            throw conflict(v + ' 持仓编号或创建时间缺失或变化');
+          }
+        }
+      }
       const info = requireBalanceReady(book.state, account, now(), strategy, plan.short);
       if (info.residualQty !== local.residualQty || info.excessVenue !== local.excessVenue || info.shortVenue !== plan.short) {
         throw conflict('残腿方向或场所与任务不符');
@@ -395,6 +418,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       });
       sent = true;
       const revision = book.revision;
+      const reconcileEcho = closeGrant && intent.reduceOnly && runtime.link?.closeFeed
+        ? watchCloseEcho(runtime.link, intent) : undefined;
       const outcome = await executeAcceptedBalance(runtime, view, intent, before, () => {
         if (!alive() || book.revision !== revision || book.state.job?.pending?.text !== intent.text) {
           throw conflict('任务或委托状态已变化，不再处理单腿');
@@ -417,6 +442,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         });
       });
       const filled = !new D(before[target.venue]).eq(book.state.owned[target.venue]);
+      reconcileEcho?.(outcome.status === 'done' && outcome.ruleIssue ? book.state.job?.lastOrders[0] : undefined);
       if (outcome.status === 'pending') throw conflict(outcome.message);
       if (!filled) {
         if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });

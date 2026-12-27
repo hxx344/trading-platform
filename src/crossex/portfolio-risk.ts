@@ -170,7 +170,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     wakeQueue();
     quotes.delete(id);
     const state = store.rows.get(id)?.state;
-    if (!state || !unsettled(state)) release(id);
+    if (!state || !unsettled(state) || (state.job?.plan.action === 'close' && !state.reservation &&
+        !state.job.pending && !state.job.ioc && !state.rebalance?.pending)) release(id);
   }
   function renew(interrupt: (id: string) => void) {
     for (const [id, hold] of holds) {

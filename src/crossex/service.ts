@@ -18,7 +18,7 @@ import { createClient, makerBase, OrderRejected, ReadFailure } from './client.ts
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
-import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
+import { capturePush, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
@@ -478,6 +478,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
+        const pending = book.state.job?.pending;
+        if (restore && (channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
+            book.state.job?.id === job!.id && pending?.tif === 'FOK' && /^koru-b[rh]-/.test(pending.text)) {
+          capturePush(book, row, channel === 'usertrades');
+        }
         if (channel === 'order' && row.attribute === 'ADL' && row.user_id === binding?.uid &&
             book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
           adl.pushed(row);

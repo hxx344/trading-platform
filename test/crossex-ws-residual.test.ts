@@ -72,7 +72,11 @@ test('平仓回补只认原号核清的零成交规则拒单，不用相同文�
     t.mock.timers.tick(1000);
   }
   f.flags.onMaker = o => {
-    if (o.text.startsWith('koru-br-')) Object.assign(o, { state: 'REJECT', reason: label });
+    if (o.text.startsWith('koru-br-')) {
+      Object.assign(o, { state: 'REJECT', reason: label });
+      f.push('order', o);
+      f.push('order', o);
+    }
     else f.fill(o, o.qty);
   };
   await f.service.tick();
@@ -146,6 +150,8 @@ test('平仓回补发单前资产推送收紧，释放单腿额度，不发送�
   await f.service.tick();
   assert.deepEqual([reserved, released, attempts.length], [1, 1, 1]);
   assert.equal(f.ledger().job!.pending, null);
+  assert.equal(f.ledger().reservation, undefined);
+  assert.deepEqual(f.service.pendingQuotas(), []);
   assert.equal(f.ledger().owned.GATE, '10');
 });
 
@@ -196,7 +202,8 @@ for (const lost of ['只减', '回补']) {
 test('平仓回补连续拒单，同一已平进度只尝试三次买开，重启不重置预算', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
-  const { attempts } = await closeGap(f);
+  const { attempts } = await closeGap(f, true, () => { f.flags.asset = '99990'; });
+  f.flags.asset = '100000';
   f.hooks.restPlace = o => {
     attempts.push(o);
     return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 422 });
@@ -204,6 +211,8 @@ test('平仓回补连续拒单，同一已平进度只尝试三次买开，重�
   for (let i = 0; i < 5; i++) {
     if (i === 3) f.restart();
     await f.service.tick();
+    assert.equal(f.ledger().reservation, undefined);
+    assert.deepEqual(f.service.pendingQuotas(), []);
     t.mock.timers.tick(1000);
   }
   assert.deepEqual(attempts.map(o => o.symbol.split('_')[0]),
@@ -253,6 +262,106 @@ test('平仓回补遇到 L205 否决或平仓核仓时的低可用额度，不�
   assert.ok(attempts.every(o => o.text.startsWith('koru-br-')), f.ledger().job!.message);
   assert.equal(reads, 2);
   assert.equal(f.ledger().job!.autoResume!.restoreClose!.sent, 0);
+});
+
+for (const timing of ['停机期间', '拒单后', '仅首读换号'] as const) {
+  test('平仓回补重启后拦截同量换仓 ' + timing, async t => {
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f);
+    if (timing !== '拒单后') f.ids.GATE = '101';
+    f.restart();
+    const place = f.hooks.restPlace;
+    f.hooks.restPlace = o => {
+      f.ids.GATE = timing === '仅首读换号' ? '10' : '101';
+      return place(o);
+    };
+    await f.service.tick();
+    assert.equal(attempts.length, 1);
+    assert.match(f.ledger().job!.message, /持仓编号/);
+    assert.equal(f.ledger().owned.GATE, '10');
+  });
+}
+
+test('平仓回补保留只减首读的逐币低额，第二次高读数不授予额外额度', async t => {
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  let reads = 0;
+  f.hooks.beforeAccount = async () => { f.flags.asset = ++reads === 1 ? '0.01' : '100000'; };
+  await f.service.tick();
+  assert.equal(reads, 2);
+  assert.equal(attempts.length, 1);
+  assert.match(f.ledger().job!.message, /保证金不足/);
+});
+
+for (const leg of ['koru-br-', 'koru-bh-']) for (const channel of ['order', 'usertrades']) {
+  test('平仓回补重启后同原号正成交推送与 HTTP 拒单冲突，保留待核 ' + leg + channel, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async () => {} });
+    const { attempts } = await closeGap(f);
+    f.restart();
+    const reject = f.hooks.restPlace;
+    f.hooks.restPlace = o => {
+      if (!o.text.startsWith(leg)) return reject(o);
+      attempts.push(o);
+      const trade = { user_id: '42', symbol: o.symbol, side: o.side, text: o.text, order_id: '987654', price: o.price, qty: o.qty };
+      f.push(channel, channel === 'order'
+        ? { ...o, ...trade, exchange_type: o.symbol.split('_')[0], business_type: 'FUTURE', attribute: 'COMMON',
+          state: 'FILLED', executed_qty: o.qty, executed_avg_price: o.price, update_time: String(Date.now()) }
+        : { ...trade, transaction_id: '6789', create_time: String(Date.now()) });
+      return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 422 });
+    };
+    await f.service.tick();
+    const pending = f.ledger();
+    assert.equal(pending.job!.pending?.text, attempts.at(-1)!.text, pending.job!.message);
+    assert.ok(pending.pendingPositive || pending.pendingConflict);
+    assert.equal(!!pending.reservation, leg === 'koru-bh-');
+    f.restart();
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+    assert.equal(f.ledger().job!.pending?.text, pending.job!.pending?.text);
+    assert.equal(attempts.length, leg === 'koru-bh-' ? 2 : 1);
+  });
+}
+
+test('平仓回补只减拒单的 WS 回声与原单不一致时不买开', async t => {
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.flags.onMaker = o => {
+    Object.assign(o, { state: 'REJECT', reason: 'TRADE_ORDER_AMOUNT_MIN_ERROR' });
+    f.push('order', { ...o, reason: 'TRADE_ORDER_QUANTITY_MIN_ERROR' });
+  };
+  await f.service.tick();
+  assert.equal(attempts.length, 1);
+  assert.equal(f.ledger().owned.GATE, '10');
+  assert.match(f.ledger().job!.message, /推送已变化|未确认|待核对/);
+});
+
+test('平仓回补前零成交挤出 20 条显示记录，仍查验本批依据，回补未决重启核零释放预留', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t, undefined, { pause: async () => {} });
+  const { attempts } = await closeGap(f);
+  const rule = f.hooks.restPlace;
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.flags.onMaker = o => { o.state = 'CANCELLED'; };
+  for (let i = 0; i < 21; i++) {
+    await f.service.tick();
+    t.mock.timers.tick(60_000);
+  }
+  assert.ok(f.ledger().job!.lastOrders.every(o => o.text.startsWith('koru-br-')));
+  f.hooks.restPlace = rule;
+  f.flags.missing = 'FOK';
+  await f.service.tick();
+  assert.ok(f.ledger().job!.pending?.text.startsWith('koru-bh-'), f.ledger().job!.message);
+  assert.equal(f.service.pendingQuotas().length, 1);
+  f.restart();
+  f.flags.missing = '';
+  f.hooks.restPlace = o => { attempts.push(o); return Response.json({ label: 'TRADE_INVALID_TIME_IN_FORCE' }, { status: 422 }); };
+  await f.service.tick();
+  assert.equal(f.ledger().job!.pending, null);
+  assert.equal(f.ledger().reservation, undefined);
+  assert.deepEqual(f.service.pendingQuotas(), []);
+  assert.equal(attempts.filter(o => o.text.startsWith('koru-bh-')).length, 1);
 });
 
 // 只看批次结束时两腿是否配平，便于用同一份用例对比不同版本的残腿数。

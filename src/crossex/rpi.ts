@@ -7,7 +7,7 @@ import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, 
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, closePositionId, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
@@ -76,7 +76,7 @@ function clearIntent(s: Ledger, slot: Slot) {
 // The intent and its independent evidence are durable before crossing the network boundary.
 // Even an unknown POST is followed only by a lookup using the original ID.
 async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false,
-  unexplainedPosition?: () => boolean) {
+  unexplainedPosition?: () => boolean, closeBasis?: Account) {
   const { book, reads, now } = rt;
   const api = rt.client(guard);
   guard();
@@ -88,6 +88,13 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
       if ((continuingBatch ? !s.inBatch : s.inBatch) || job.pending || job.ioc) throw conflict('上批尚未核清');
       s.inBatch = true;
       job.makerFilled = '0';
+      const grant = job.autoResume?.restoreClose;
+      if (grant && closeBasis) {
+        const gate = closePositionId(closeBasis, 'GATE'), short = closePositionId(closeBasis, job.plan.short);
+        // 缺少稳定身份不妨碍原只减单，只撤下本批买开依据。
+        grant.source = gate && short && matched(s.owned, job.plan.short)
+          ? { text: intent.text, gate, short, before: s.owned.GATE, done: job.done } : undefined;
+      }
       s.pendingAt = job.updatedAt;
       Object.assign(s, emptyEvidence());
       job.message = 'Gate ' + (intent.tif === 'POC' ? '普通 Maker' : 'RPI') +
@@ -154,6 +161,14 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
   if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
   job.updatedAt = at;
+  const source = job.autoResume?.restoreClose?.source;
+  if (source && maker && source.text === order.text && order.terminal && matchesMaker(job, order)) {
+    source.id = order.id;
+    source.filled = order.filled;
+    if (delta.gt(0) || !source.gateAt) source.gateAt = order.at;
+  } else if (source && !maker && delta.gt(0)) {
+    source.shortAt = Math.max(source.shortAt ?? 0, order.at);
+  }
   if (maker) {
     job.makerFilled = order.filled;
     if (new D(order.filled).gt(0)) job.batches++;
@@ -205,6 +220,8 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
     if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
     job.updatedAt = at;
     job.makerFilled = order.filled;
+    const source = job.autoResume?.restoreClose?.source;
+    if (source && source.text === order.text) source.gateAt = order.at;
   }, undefined, order.terminal ? order : undefined);
   if (order.terminal) {
     link?.remember?.(order, settledTrades!);
@@ -1958,7 +1975,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
         }
-      }, continuingBatch, split ? () => observed.gt(0) : undefined);
+      }, continuingBatch, split ? () => observed.gt(0) : undefined, initialBase);
       ordersPlaced++;
       firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;

@@ -278,9 +278,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const previous = state;
     const draft = structuredClone(state);
     change(draft);
-    if (!draft.inBatch && !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending && !draft.job?.pendingHedge) {
+    const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
+    // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
+    const clearedRestore = previous.job?.plan.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
+      previous.owned.GATE === draft.owned.GATE;
+    if (idleOrders && (clearedRestore || (!draft.inBatch && !draft.job?.pendingHedge))) {
       delete draft.reservation;
-    } else if (store.reservations.has(id)) draft.reservation = store.reservations.get(id);
+    } else if (store.reservations.has(id) && !(idleOrders && draft.job?.plan.action === 'close')) {
+      draft.reservation = store.reservations.get(id);
+    }
     const next = new Map(store.rows);
     next.set(id, { state: draft, revision: revision + 1 });
     if (next.size > 32) throw conflict(portfolioErrors.full);

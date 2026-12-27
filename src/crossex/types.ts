@@ -524,6 +524,7 @@ export interface CrossExClient {
     owned: Record<LegacyVenue, string>;
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
+    closeAudit?: 'reduce' | 'restore';
   }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
@@ -641,7 +642,11 @@ export interface Job {
     attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number;
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
     // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。
-    restoreClose?: { binding: string; until: number; base: string; done: string; sent: number };
+    restoreClose?: {
+      binding: string; until: number; base: string; done: string; sent: number;
+      source?: { text: string; gate: string; short: string; before: string; done: string;
+        id?: string; filled?: string; gateAt?: number; shortAt?: number };
+    };
   };
   chaseCount?: number;
   exitTriggered?: boolean;

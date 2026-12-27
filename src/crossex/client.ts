@@ -713,7 +713,7 @@ function parseBalance(account: Row, uid?: string) {
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
   open: unknown, leverage: unknown, trackedSet?: ReadonlySet<string>, requiredLevs?: ReadonlySet<string>,
-  auditMaker = false, skipLeverage = false, allowTerminalRisk = false, portfolio = false): Account {
+  auditMaker = false, skipLeverage = false, allowTerminalRisk = false, portfolio = false, collectLimits = false): Account {
   checkAccount(isRecord(account), 'CrossEx accounts 响应格式无效');
   checkAccount(isRecord(leverage), 'CrossEx positions/leverage 响应格式无效');
   const { user, initial, maintenance, imRate, mmRate, openBlocked, equity, available } = parseBalance(account, uid);
@@ -766,7 +766,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   }
   const { identities, positionUpdates, identitiesBySymbol } =
     parsePositions(result, positions, user, effectiveAllowed, leverageBySymbol, auditMaker, portfolio);
-  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker);
+  return completeAccount(result, account, user, initial, maintenance, terminal, identities, positionUpdates, identitiesBySymbol, auditMaker, collectLimits);
 }
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
@@ -1225,7 +1225,7 @@ function setPositionVersion(result: Account, identities: PositionIds, identities
 
 function completeAccount(result: Account, account: Row, user: string, initial: string, maintenance: string, terminal: Order | undefined,
   identities: Partial<Record<LegacyVenue, [string, string]>>, positionUpdates: Partial<Record<LegacyVenue, number>>,
-  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean) {
+  identitiesBySymbol: Record<string, [string, string]>, auditMaker: boolean, collectLimits: boolean) {
   setPositionVersion(result, identities, identitiesBySymbol);
   // 提取账户全部币种及折 USD 估值价（USDC 等跨币种计价严格依赖此价格，不盲按 1:1 折算）
   if (Array.isArray(account.assets) && account.assets.length <= 128) {
@@ -1244,7 +1244,7 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
       result.assetPrices = prices;
     }
   }
-  const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker ? result : undefined);
+  const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker || collectLimits ? result : undefined);
   makerBases.set(result, { ...assets, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
@@ -2051,8 +2051,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       bound(watch);
       const at = Date.now();
       const portfolio = opts && portfolioReads.get(opts);
+      const closeAudit = expected?.closeAudit && canRestoreClose(expected.plan) ? expected.closeAudit : undefined;
       const auditMaker = !!expected && ((splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan)) ||
-        canRestoreClose(expected.plan));
+        closeAudit === 'restore');
       const skipLev = Boolean(opts?.skipLeverage && !expected);
       const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();
@@ -2187,7 +2188,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [open, balance] = pair as unknown[];
       let account: Account;
       try {
-        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev, allowTerminalRisk, !!portfolio);
+        account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev,
+          allowTerminalRisk, !!portfolio, closeAudit === 'reduce');
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
           if (watch) capturedLists.set(error.openOrders, watch);

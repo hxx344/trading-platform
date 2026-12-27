@@ -1797,6 +1797,37 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
+  for (const reverse of [true, false]) {
+    test(`断线 ADL 归属：同一原号较早的开仓成交迟到，回放${reverse ? '先见 ADL' : '先见成交'}仍计入本仓`, async () => {
+      const rig = createLiveTestRig();
+      try {
+        await open(rig, []);
+        const placed = rig.placedAloCalls[0]!, t = rig.now();
+        rig.advanceClock(50);
+        const entry = (n: number) => parseHlUserFillItem({
+          tid: 95800 + n, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(placed.order.limit),
+          sz: '0.5', side: 'B', time: t + n,
+        }, rig.now())!;
+        await rig.engine.onHlUserFill(entry(30));
+        await rig.engine.waitLiveIdle();
+        assert.equal(snapshot(rig).positions[0]?.qty, 0.5);
+        const earlier = entry(10), event = { ...adlFill(rig, 0.2), time: t + 20 };
+        rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+        rig.setQueryStatusImpl(async () => ({
+          kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: 1, origQty: 1,
+          oid: 50001, placeChainAt: t, statusChainAt: t + 30, note: '已核清',
+        }));
+        rig.setFetchFillsImpl(async () => ({
+          fills: reverse ? [event, earlier] : [earlier, event], complete: true, truncated: false, pages: 1, error: null,
+        }));
+        await rig.engine.onHlPrivateReconnected({ disconnectedSince: t });
+        await rig.engine.waitLiveIdle();
+        assert.equal(snapshot(rig).adlIncidents.length, 1);
+        assert.equal(snapshot(rig).positions[0]?.qty, 0.8);
+      } finally { rig.cleanup(); }
+    });
+  }
+
   for (const kind of ['旧仓', '原号缺证', '正常迟到'] as const) {
     test(`断线 ADL 归属：${kind}，重启后按开仓慢腿成交时刻与原号归属核实`, async () => {
       const rig = createLiveTestRig();

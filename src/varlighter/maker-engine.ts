@@ -2529,13 +2529,31 @@ export function createMakerEngine(options: MakerEngineOptions) {
     reconcileOpenFillCost(managed);
   }
 
-  function applyLiveFillEventToOrder(managed: LiveManagedOrder, fill: HlUserFillEvent): boolean {
-    if (!belongsToSlowOrder(managed, fill)) return false;
-    if (managed.seenFillTids.includes(fill.tid)) return false;
+  function rememberSlowEntry(managed: LiveManagedOrder, fill: HlUserFillEvent): void {
     if (managed.record.role === 'open' && accountIdOf(managed.slowVenue) === managed.slowAccountId
       && Number.isSafeInteger(fill.time) && fill.time > 0) {
       managed.firstSlowFillAt = Math.min(managed.firstSlowFillAt ?? Infinity, fill.time);
+      const pos = livePositionsByPair.get(managed.record.pairKey);
+      const entry = liveState.entryEvidence?.find(e => e.pairKey === managed.record.pairKey
+        && e.positionId === pos?.id && e.orderId === managed.record.id && e.accountId === managed.slowAccountId);
+      if (entry) entry.at = Math.min(entry.at, fill.time);
     }
+  }
+
+  /** 先识别本窗口内的开仓源时，不预记成交。历史可能先返回 ADL，再返回更早的一笔开仓。 */
+  function rememberWindowEntries(venue: CanonicalMakerSlowVenue, fills: readonly HlUserFillEvent[]): void {
+    for (const fill of fills) {
+      if (fill.isAdl || fill.slowVenue !== venue) continue;
+      const owner = fill.cloid ? liveOrdersByCloid.get(fill.cloid.toLowerCase())
+        : [...liveOrdersByCloid.values()].find(o => o.slowVenue === venue && o.oid !== null && o.oid === fill.oid);
+      if (owner && belongsToSlowOrder(owner, fill)) rememberSlowEntry(owner, fill);
+    }
+  }
+
+  function applyLiveFillEventToOrder(managed: LiveManagedOrder, fill: HlUserFillEvent): boolean {
+    if (!belongsToSlowOrder(managed, fill)) return false;
+    if (managed.seenFillTids.includes(fill.tid)) return false;
+    rememberSlowEntry(managed, fill);
     const nextTids = roundNear(managed.tidFilledQty + fill.sz, managed.sharedSizeDecimals);
     if (managed.seenFillTids.length >= SEEN_FILL_TIDS_LIMIT || !(nextTids > managed.tidFilledQty)
       || nextTids > managed.record.qty + QTY_EPS || !Number.isFinite(fill.sz * fill.px)) {
@@ -3017,6 +3035,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }).catch(() => null);
         if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (fillsRes) {
+          rememberWindowEntries(managed.slowVenue, fillsRes.fills);
           fillsComplete = fillsRes.complete && !fillsRes.truncated && !fillsRes.error;
           const windowTids = new Map<number, HlUserFillEvent>();
           let windowQuote = 0;
@@ -3203,6 +3222,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }).catch(() => null);
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
+          rememberWindowEntries(venue, res.fills);
           for (const fill of res.fills) {
             if (fill.slowVenue !== venue) continue;
             if (fill.isAdl && !fill.isSnapshot) await handleHlAdlFill(fill, true);

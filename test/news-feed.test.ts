@@ -72,7 +72,7 @@ test('解析：REST 条目、链接只收 https、AI 摘要与总览、格式不
   assert.equal(parseRestItem({ ...restItem(10, T0), zh: null, en: null }), null);
   assert.equal(parseRestItem({ ...restItem(10, T0), no: '10' }), null);
   assert.equal(parseRestItem({ ...restItem(10, T0), time: 'bad' }), null);
-  assert.equal(parseRestPage({ items: [restItem(1, T0), { no: -1 }] }).length, 1);
+  assert.equal(parseRestPage({ items: [restItem(1, T0), { no: -1 }] }, T0).length, 1);
   assert.throws(() => parseRestPage({ error: 'x' }), /格式不正确/);
   assert.equal(numberFromUrl('https://eqn.news/main/15970'), 15970);
   assert.equal(numberFromUrl('https://eqn.news/'), null);
@@ -114,6 +114,26 @@ test('快讯：启动即连推送并用 REST 补最新一页，推送条目先�
   assert.equal(requests.length, before + 1);
   items = feed.flash().items;
   assert.deepEqual(items.map(item => [item.no, item.pushed]), [[101, true], [100, false]], 'REST 还没有这条时保留推送条目');
+});
+
+test('REST 未来时间不能挤占快讯或替换同编号原文，整页异常保留最后成功时刻，恢复后正常核对', async t => {
+  const h = harness({ pages: { main: [restItem(7, T0 + 86_400_000), restItem(8, T0)] } });
+  t.after(() => { h.feed.close(); mock.timers.reset(); });
+  await settle();
+  assert.deepEqual(h.feed.flash().items.map(item => item.no), [8]);
+  await advance(1_000);
+  h.state.pages.main = [restItem(8, Date.now() + 300_000)];
+  h.sockets[0]!.emit('open');
+  await settle();
+  assert.equal(h.feed.flash().rest.at, T0);
+  assert.match(h.feed.flash().rest.error!, /有效条目/);
+  assert.equal(h.feed.flash().items[0]!.time, T0);
+  h.state.pages.main = [restItem(9, Date.now())];
+  await advance(60_000);
+  assert.equal(h.feed.flash().rest.error, null);
+  assert.deepEqual(h.feed.flash().items.map(item => item.no), [9, 8]);
+  assert.deepEqual(parseRestPage({ items: [] }, T0), []);
+  assert.equal(parseRestPage({ items: [restItem(1, T0 + 299_999)] }, T0).length, 1);
 });
 
 test('快讯：REST 带上同编号记录后替换推送条目，没有编号的推送条目按标题对上', async t => {

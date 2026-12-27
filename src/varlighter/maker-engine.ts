@@ -715,7 +715,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     liveTasks.add(promise);
     void promise.finally(() => {
       liveTasks.delete(promise);
-    });
+    }).catch(() => {});
     return promise;
   }
 
@@ -4563,156 +4563,263 @@ export function createMakerEngine(options: MakerEngineOptions) {
       return executeLiveTakerUnwind(entry, pos, contextOf(entry, t, feeSnapshot()), reason, t);
     },
     async clearLiveAttention(pairKey: string): Promise<void> {
-      if (!candidateList.length) rebuildCandidates();
-      const parsed = parseMakerPairKey(pairKey);
-      const entry = candidateByPair.get(pairKey);
-      const pos = livePositionsByPair.get(pairKey);
-      const pairOrders = liveOrdersForPair(pairKey);
-      const hasUnresolvedAdl = liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status !== 'done');
-      const hasAnyLivePairState = Boolean(
-        liveState.attentionByPair[pairKey]
-        || pos
-        || liveInFlightUnwinds[pairKey]
-        || hasUnresolvedAdl
-        || pairOrders.length > 0,
-      );
-      if (!hasAnyLivePairState) return;
-      if (
-        pairActionLocks.has(pairKey)
-        || pairActionLocks.has(`unwind:${pairKey}`)
-        || pairOrders.some(o => hedgeLoopPromises.has(o.cloid))
-        || liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status === 'reducing')
-      ) {
-        throw new VarLighterError(409, 'pair_busy', '该配对仍有挂撤单、快腿对冲或 ADL 减仓动作在途，请等待收口后再解除关注');
-      }
-      if (pairOrders.some(o => !o.slowTerminal || o.inFlightHedge?.status === 'sending')) {
-        throw new VarLighterError(409, 'order_still_active', '该配对仍有未终结慢腿挂单或在途快腿委托，请先撤单并核清终态后再解除关注');
-      }
-      const checkAt = now();
-      for (const ord of pairOrders) {
-        const inflight = ord.inFlightHedge;
-        if (inflight?.status === 'unknown') {
-          const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(inflight.venue) ?? ORDER_EXPIRY_MS[inflight.venue];
-          if (checkAt - inflight.sentAt < hedgeExpMs) {
-            throw new VarLighterError(
-              409,
-              'inflight_hedge_unexpired',
-              `快腿 ${inflight.venue} 未决委托尚未满场所签名有效期（${Math.ceil(hedgeExpMs / 1000)}s），请等待过期或原号终态确认后再解除关注`,
-            );
-          }
-        }
-      }
-      const activeUnwind = liveInFlightUnwinds[pairKey];
-      if (activeUnwind) {
-        if (activeUnwind.slowStatus === 'sending' || activeUnwind.hedgeStatus === 'sending') {
-          throw new VarLighterError(409, 'unwind_in_progress', '该配对紧急减仓委托仍在发送中，请稍候核实后再解除关注');
-        }
-        const slowExpKey = activeUnwind.slowVenue === 'hl' ? 'entropy' : activeUnwind.slowVenue;
-        const slowExpMs = ORDER_EXPIRY_MS[slowExpKey];
-        const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(activeUnwind.hedgeVenue) ?? ORDER_EXPIRY_MS[activeUnwind.hedgeVenue];
-        if (
-          (activeUnwind.slowStatus === 'unknown' && checkAt - activeUnwind.startedAt < slowExpMs)
-          || (activeUnwind.hedgeStatus === 'unknown' && checkAt - activeUnwind.startedAt < hedgeExpMs)
-        ) {
-          throw new VarLighterError(409, 'unwind_unexpired', '该配对未决强平委托尚未满场所签名有效期，请等待过期或终态核清后再解除关注');
-        }
-      }
-      if (options.live?.hasSlowOpenOrder && pairOrders.length > 0) {
-        for (const ord of pairOrders) {
-          const stillOpen = await options.live.hasSlowOpenOrder(ord.slowVenue, ord.cloid, ord.oid, liveSignalFor()).catch(() => null);
-          if (stillOpen !== false) {
-            throw new VarLighterError(
-              409,
-              'slow_order_open_or_unverified',
-              stillOpen === true
-                ? '远端活跃挂单列表仍见该配对慢腿委托在簿，禁止解除人工关注'
-                : '远端活跃挂单列表暂不可读，无法确认零挂单以解除人工关注',
-            );
-          }
-        }
-      }
-      const slowVenue = entry?.slowVenue ?? pos?.slowVenue ?? parsed?.slowVenue ?? 'entropy';
-      const slowSymbol = entry?.entropySymbol ?? pos?.entropySymbol ?? parsed?.slowSymbol ?? '';
-      const hedgeVenue = entry?.hedgeVenue ?? pos?.hedgeVenue ?? parsed?.hedgeVenue ?? 'lighter';
-      const hedgeSymbol = entry?.hedgeSymbol ?? parsed?.hedgeSymbol ?? pos?.symbol ?? '';
-      if (!options.live?.readSlowPosition || !options.live?.readHedgePosition || !slowSymbol || !hedgeSymbol) {
-        throw new VarLighterError(503, 'position_unreadable', '缺少双腿实仓读取接口，无法核验敞口以解除人工关注');
-      }
-      const [slowRead, hedgeRead] = await Promise.all([
-        options.live.readSlowPosition(slowVenue, slowSymbol, liveSignalFor()).catch(() => null),
-        options.live.readHedgePosition(hedgeVenue, hedgeSymbol, liveSignalFor()).catch(() => null),
-      ]);
-      if (!slowRead || !hedgeRead || !Number.isFinite(slowRead.qty) || !Number.isFinite(hedgeRead.qty)) {
-        throw new VarLighterError(503, 'position_unreadable', '双腿最新实盘持仓暂不可读，无法确认敞口已归零或配平');
-      }
-      const slowDec = entry?.entropySpec.sizeDecimals ?? 3;
-      const hedgeDec = entry?.hedgeSpec.sizeDecimals ?? 3;
-      const sharedDec = Math.max(0, Math.min(8, Math.min(slowDec, hedgeDec)));
-      const stepTol = Math.max(10 ** -slowDec, 10 ** -hedgeDec) / 2 + 1e-9;
-      const pairSlowSigned = slowRead.qty - ownedSignedSlowQty(slowVenue, slowSymbol, pairKey);
-      const pairHedgeSigned = hedgeRead.qty - ownedSignedHedgeQty(hedgeVenue, hedgeSymbol, pairKey);
-      if (Math.abs(pairSlowSigned + pairHedgeSigned) > stepTol) {
-        throw new VarLighterError(
-          409,
-          'unhedged_position',
-          `双腿实盘持仓尚未配平或归零（慢腿 ${slowVenue}:${slowSymbol}=${pairSlowSigned}，快腿 ${hedgeVenue}:${hedgeSymbol}=${pairHedgeSigned}），请先平齐残腿后再解除关注`,
+      return trackLiveTask((async () => {
+        if (!candidateList.length) rebuildCandidates();
+        const parsed = parseMakerPairKey(pairKey);
+        const entry = candidateByPair.get(pairKey);
+        const pos = livePositionsByPair.get(pairKey);
+        const pairOrders = liveOrdersForPair(pairKey);
+        const hasUnresolvedAdl = liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status !== 'done');
+        const hasAnyLivePairState = Boolean(
+          liveState.attentionByPair[pairKey]
+          || pos
+          || liveInFlightUnwinds[pairKey]
+          || hasUnresolvedAdl
+          || pairOrders.length > 0,
         );
-      }
-      if (Math.abs(pairSlowSigned) > stepTol) {
-        if (!pos || (pos.side === 'buy' ? 1 : -1) * pairSlowSigned < -stepTol) {
-          throw new VarLighterError(
-            409,
-            'unhedged_position',
-            `双腿实盘仍存在未纳管或反向持仓（慢腿 ${pairSlowSigned}，快腿 ${pairHedgeSigned}），请先归零后再解除关注`,
-          );
+        if (!hasAnyLivePairState) return;
+        if (
+          pairActionLocks.has(pairKey)
+          || pairActionLocks.has(`unwind:${pairKey}`)
+          || pairOrders.some(o => hedgeLoopPromises.has(o.cloid))
+          || liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status === 'reducing')
+        ) {
+          throw new VarLighterError(409, 'pair_busy', '该配对仍有挂撤单、快腿对冲或 ADL 减仓动作在途，请等待收口后再解除关注');
         }
-      }
+        const isZeroFillPendingReconcile = (o: LiveManagedOrder): boolean =>
+          o.record.status === 'pending_reconcile'
+          && o.cumFilledQty <= QTY_EPS
+          && o.hedgedQty <= QTY_EPS
+          && o.inFlightHedge === null;
+        if (pairOrders.some(o => o.inFlightHedge?.status === 'sending' || (!o.slowTerminal && !isZeroFillPendingReconcile(o)))) {
+          throw new VarLighterError(409, 'order_still_active', '该配对仍有未终结慢腿挂单或在途快腿委托，请先撤单并核清终态后再解除关注');
+        }
+        const checkAt = now();
+        for (const ord of pairOrders) {
+          const inflight = ord.inFlightHedge;
+          if (inflight?.status === 'unknown') {
+            const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(inflight.venue) ?? ORDER_EXPIRY_MS[inflight.venue];
+            if (checkAt - inflight.sentAt < hedgeExpMs) {
+              throw new VarLighterError(
+                409,
+                'inflight_hedge_unexpired',
+                `快腿 ${inflight.venue} 未决委托尚未满场所签名有效期（${Math.ceil(hedgeExpMs / 1000)}s），请等待过期或原号终态确认后再解除关注`,
+              );
+            }
+          }
+        }
+        const activeUnwind = liveInFlightUnwinds[pairKey];
+        if (activeUnwind) {
+          if (activeUnwind.slowStatus === 'sending' || activeUnwind.hedgeStatus === 'sending') {
+            throw new VarLighterError(409, 'unwind_in_progress', '该配对紧急减仓委托仍在发送中，请稍候核实后再解除关注');
+          }
+          const slowExpKey = activeUnwind.slowVenue === 'hl' ? 'entropy' : activeUnwind.slowVenue;
+          const slowExpMs = ORDER_EXPIRY_MS[slowExpKey];
+          const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(activeUnwind.hedgeVenue) ?? ORDER_EXPIRY_MS[activeUnwind.hedgeVenue];
+          if (
+            (activeUnwind.slowStatus === 'unknown' && checkAt - activeUnwind.startedAt < slowExpMs)
+            || (activeUnwind.hedgeStatus === 'unknown' && checkAt - activeUnwind.startedAt < hedgeExpMs)
+          ) {
+            throw new VarLighterError(409, 'unwind_unexpired', '该配对未决强平委托尚未满场所签名有效期，请等待过期或终态核清后再解除关注');
+          }
+        }
 
-      const clearAt = now();
-      delete liveState.attentionByPair[pairKey];
-      delete liveInFlightUnwinds[pairKey];
-      for (const inc of liveState.adlIncidents) {
-        if (inc.pairKey === pairKey && inc.status === 'manual_review') {
-          inc.status = 'done';
-          inc.note = `${inc.note}（已人工确认双腿配平结清）`;
+        const baselinePos = pos
+          ? { ref: pos, id: pos.id, side: pos.side, qty: pos.qty, hedgedQty: pos.hedgedQty }
+          : null;
+        const baselineUnwind = activeUnwind
+          ? {
+              ref: activeUnwind,
+              positionId: activeUnwind.positionId,
+              startedAt: activeUnwind.startedAt,
+              slowClientId: activeUnwind.slowClientId,
+              slowStatus: activeUnwind.slowStatus,
+              slowFilledQty: activeUnwind.slowFilledQty,
+              hedgeStatus: activeUnwind.hedgeStatus,
+              hedgedQty: activeUnwind.hedgedQty,
+              hedgeClientIdsLen: activeUnwind.hedgeClientIds.length,
+            }
+          : null;
+        const baselineOrders = new Map(
+          pairOrders.map(o => [
+            o.cloid,
+            {
+              ref: o,
+              status: o.record.status,
+              slowTerminal: o.slowTerminal,
+              cumFilledQty: o.cumFilledQty,
+              hedgedQty: o.hedgedQty,
+              inflightClientId: o.inFlightHedge?.clientId ?? null,
+              inflightStatus: o.inFlightHedge?.status ?? null,
+            },
+          ]),
+        );
+        const baselineManualAdlIds = new Set(
+          liveState.adlIncidents
+            .filter(inc => inc.pairKey === pairKey && inc.status === 'manual_review')
+            .map(inc => inc.id),
+        );
+
+        pairActionLocks.add(pairKey);
+        try {
+          if (options.live?.hasSlowOpenOrder && pairOrders.length > 0) {
+            for (const ord of pairOrders) {
+              const stillOpen = await options.live.hasSlowOpenOrder(ord.slowVenue, ord.cloid, ord.oid, liveSignalFor()).catch(() => null);
+              if (stillOpen !== false) {
+                throw new VarLighterError(
+                  409,
+                  'slow_order_open_or_unverified',
+                  stillOpen === true
+                    ? '远端活跃挂单列表仍见该配对慢腿委托在簿，禁止解除人工关注'
+                    : '远端活跃挂单列表暂不可读，无法确认零挂单以解除人工关注',
+                );
+              }
+            }
+          }
+          const slowVenue = entry?.slowVenue ?? pos?.slowVenue ?? parsed?.slowVenue ?? 'entropy';
+          const slowSymbol = entry?.entropySymbol ?? pos?.entropySymbol ?? parsed?.slowSymbol ?? '';
+          const hedgeVenue = entry?.hedgeVenue ?? pos?.hedgeVenue ?? parsed?.hedgeVenue ?? 'lighter';
+          const hedgeSymbol = entry?.hedgeSymbol ?? parsed?.hedgeSymbol ?? pos?.symbol ?? '';
+          if (!options.live?.readSlowPosition || !options.live?.readHedgePosition || !slowSymbol || !hedgeSymbol) {
+            throw new VarLighterError(503, 'position_unreadable', '缺少双腿实仓读取接口，无法核验敞口以解除人工关注');
+          }
+          const [slowRead, hedgeRead] = await Promise.all([
+            options.live.readSlowPosition(slowVenue, slowSymbol, liveSignalFor()).catch(() => null),
+            options.live.readHedgePosition(hedgeVenue, hedgeSymbol, liveSignalFor()).catch(() => null),
+          ]);
+          if (!slowRead || !hedgeRead || !Number.isFinite(slowRead.qty) || !Number.isFinite(hedgeRead.qty)) {
+            throw new VarLighterError(503, 'position_unreadable', '双腿最新实盘持仓暂不可读，无法确认敞口已归零或配平');
+          }
+
+          const curPos = livePositionsByPair.get(pairKey);
+          const curOrders = liveOrdersForPair(pairKey);
+          const curUnwind = liveInFlightUnwinds[pairKey];
+          const unwindChanged = baselineUnwind === null
+            ? curUnwind !== undefined
+            : (
+                curUnwind !== baselineUnwind.ref
+                || curUnwind.positionId !== baselineUnwind.positionId
+                || curUnwind.startedAt !== baselineUnwind.startedAt
+                || curUnwind.slowClientId !== baselineUnwind.slowClientId
+                || curUnwind.slowStatus !== baselineUnwind.slowStatus
+                || Math.abs(curUnwind.slowFilledQty - baselineUnwind.slowFilledQty) > QTY_EPS
+                || curUnwind.hedgeStatus !== baselineUnwind.hedgeStatus
+                || Math.abs(curUnwind.hedgedQty - baselineUnwind.hedgedQty) > QTY_EPS
+                || curUnwind.hedgeClientIds.length !== baselineUnwind.hedgeClientIdsLen
+              );
+          const ordersChanged = curOrders.length !== baselineOrders.size || curOrders.some(o => {
+            const b = baselineOrders.get(o.cloid);
+            return (
+              !b
+              || b.ref !== o
+              || o.record.status !== b.status
+              || o.slowTerminal !== b.slowTerminal
+              || (!o.slowTerminal && !isZeroFillPendingReconcile(o))
+              || o.inFlightHedge?.status === 'sending'
+              || Math.abs(o.cumFilledQty - b.cumFilledQty) > QTY_EPS
+              || Math.abs(o.hedgedQty - b.hedgedQty) > QTY_EPS
+              || (o.inFlightHedge?.clientId ?? null) !== b.inflightClientId
+              || (o.inFlightHedge?.status ?? null) !== b.inflightStatus
+            );
+          });
+          const posChanged = baselinePos === null
+            ? curPos !== undefined
+            : (
+                !curPos
+                || curPos !== baselinePos.ref
+                || curPos.id !== baselinePos.id
+                || curPos.side !== baselinePos.side
+                || Math.abs(curPos.qty - baselinePos.qty) > QTY_EPS
+                || Math.abs((curPos.hedgedQty ?? curPos.qty) - (baselinePos.hedgedQty ?? baselinePos.qty)) > QTY_EPS
+              );
+          const adlChanged = liveState.adlIncidents.some(
+            inc => inc.pairKey === pairKey && inc.status !== 'done' && (inc.status === 'reducing' || !baselineManualAdlIds.has(inc.id)),
+          );
+          if (
+            pairActionLocks.has(`unwind:${pairKey}`)
+            || curOrders.some(o => hedgeLoopPromises.has(o.cloid))
+            || unwindChanged
+            || ordersChanged
+            || posChanged
+            || adlChanged
+          ) {
+            throw new VarLighterError(
+              409,
+              'pair_busy',
+              '远端核验期间该配对实盘委托、成交、强平或 ADL 状态发生变化，请等待收口后重新核实解除关注',
+            );
+          }
+
+          const slowDec = entry?.entropySpec.sizeDecimals ?? 3;
+          const hedgeDec = entry?.hedgeSpec.sizeDecimals ?? 3;
+          const sharedDec = Math.max(0, Math.min(8, Math.min(slowDec, hedgeDec)));
+          const stepTol = Math.max(10 ** -slowDec, 10 ** -hedgeDec) / 2 + 1e-9;
+          const pairSlowSigned = slowRead.qty - ownedSignedSlowQty(slowVenue, slowSymbol, pairKey);
+          const pairHedgeSigned = hedgeRead.qty - ownedSignedHedgeQty(hedgeVenue, hedgeSymbol, pairKey);
+          if (Math.abs(pairSlowSigned + pairHedgeSigned) > stepTol) {
+            throw new VarLighterError(
+              409,
+              'unhedged_position',
+              `双腿实盘持仓尚未配平或归零（慢腿 ${slowVenue}:${slowSymbol}=${pairSlowSigned}，快腿 ${hedgeVenue}:${hedgeSymbol}=${pairHedgeSigned}），请先平齐残腿后再解除关注`,
+            );
+          }
+          if (Math.abs(pairSlowSigned) > stepTol) {
+            if (!curPos || (curPos.side === 'buy' ? 1 : -1) * pairSlowSigned < -stepTol) {
+              throw new VarLighterError(
+                409,
+                'unhedged_position',
+                `双腿实盘仍存在未纳管或反向持仓（慢腿 ${pairSlowSigned}，快腿 ${pairHedgeSigned}），请先归零后再解除关注`,
+              );
+            }
+          }
+
+          const clearAt = now();
+          delete liveState.attentionByPair[pairKey];
+          delete liveInFlightUnwinds[pairKey];
+          for (const inc of liveState.adlIncidents) {
+            if (inc.pairKey === pairKey && inc.status === 'manual_review' && baselineManualAdlIds.has(inc.id)) {
+              inc.status = 'done';
+              inc.note = `${inc.note}（已人工确认双腿配平结清）`;
+            }
+          }
+          if (Math.abs(pairSlowSigned) <= stepTol) {
+            if (curPos) {
+              livePositionsByPair.delete(pairKey);
+              liveEmergencyRetries.delete(curPos.id);
+            }
+          } else if (curPos) {
+            const alignedQty = roundNear(Math.abs(pairSlowSigned), sharedDec);
+            const prevQty = curPos.qty > QTY_EPS ? curPos.qty : alignedQty;
+            const scale = prevQty > QTY_EPS ? alignedQty / prevQty : 1;
+            curPos.qty = alignedQty;
+            curPos.hedgedQty = alignedQty;
+            curPos.notionalUsd = alignedQty * curPos.entryPriceE;
+            if (Math.abs(scale - 1) > 1e-6 && curPos.qty > QTY_EPS) {
+              curPos.entryGrossFeeUsd *= scale;
+              curPos.entryRebateUsd *= scale;
+              curPos.entryNetFeeUsd *= scale;
+            }
+            delete curPos.hedgeShardQtys;
+            curPos.attentionReason = null;
+            curPos.hedgePending = false;
+            curPos.closingPending = false;
+          }
+          const settledRecords: MakerOrderRecord[] = [];
+          for (const ord of curOrders) {
+            if (!ord.slowTerminal) continue;
+            ord.inFlightHedge = null;
+            ord.hedgedQty = ord.cumFilledQty;
+            ord.hedgeRetries = 0;
+            ord.record.hedgedQty = ord.cumFilledQty;
+            finalizeLiveOrderIfSettled(ord, clearAt);
+            settledRecords.push(ord.record);
+          }
+          persistLiveSnapshot(clearAt, settledRecords.length > 0 ? { orders: settledRecords } : undefined);
+          options.onConfigOrStateChanged();
+        } finally {
+          pairActionLocks.delete(pairKey);
         }
-      }
-      if (Math.abs(pairSlowSigned) <= stepTol) {
-        if (pos) {
-          livePositionsByPair.delete(pairKey);
-          liveEmergencyRetries.delete(pos.id);
-        }
-      } else if (pos) {
-        const alignedQty = roundNear(Math.abs(pairSlowSigned), sharedDec);
-        const prevQty = pos.qty > QTY_EPS ? pos.qty : alignedQty;
-        const scale = prevQty > QTY_EPS ? alignedQty / prevQty : 1;
-        pos.qty = alignedQty;
-        pos.hedgedQty = alignedQty;
-        pos.notionalUsd = alignedQty * pos.entryPriceE;
-        if (Math.abs(scale - 1) > 1e-6 && pos.qty > QTY_EPS) {
-          pos.entryGrossFeeUsd *= scale;
-          pos.entryRebateUsd *= scale;
-          pos.entryNetFeeUsd *= scale;
-        }
-        delete pos.hedgeShardQtys;
-        pos.attentionReason = null;
-        pos.hedgePending = false;
-        pos.closingPending = false;
-      }
-      const settledRecords: MakerOrderRecord[] = [];
-      for (const ord of [...liveOrdersByCloid.values()]) {
-        if (ord.record.pairKey !== pairKey) continue;
-        ord.inFlightHedge = null;
-        ord.hedgedQty = ord.cumFilledQty;
-        ord.hedgeRetries = 0;
-        ord.record.hedgedQty = ord.cumFilledQty;
-        if (ord.slowTerminal) {
-          finalizeLiveOrderIfSettled(ord, clearAt);
-          settledRecords.push(ord.record);
-        }
-      }
-      persistLiveSnapshot(clearAt, settledRecords.length > 0 ? { orders: settledRecords } : undefined);
-      options.onConfigOrStateChanged();
+      })());
     },
     overviewSummary() {
       const cfg = sim.config();

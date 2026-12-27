@@ -1956,3 +1956,278 @@ test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入�
     }
   });
 });
+
+test('#110 P1: clearLiveAttention 远端核验挂起窗口持有 pairActionLocks 互斥阻断并发强平/重入，且 WS 被动 ADL 或迟到成交变更现场时 409 pair_busy 拒绝抹除', async () => {
+  await withTempStore('tp-r3-110-p1-', async (_dir, store) => {
+    let nowMs = Date.UTC(2026, 6, 16, 14, 20, 0);
+    const entSpec = makeSpec('entropy', 1, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const ltSpec = makeSpec('lighter', 101, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const books = {
+      entropy: makeDepth(199.90, 200.00, nowMs),
+      lighter: makeDepth(200.25, 200.35, nowMs),
+    };
+    const makeStream = (venue: 'entropy' | 'lighter'): LiveStream => ({
+      venue,
+      start() {},
+      close() {},
+      top: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      topAt: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      depth: () => books[venue],
+      subscribeDepth() {},
+      segmentAliveAt: () => nowMs,
+      status: () => ({ venue, connected: true, connectedAt: nowMs, lastMessageAt: nowMs, reconnects: 0, markets: 1, quoted: 1, bytes: 0, bytesSince: nowMs, lastError: null }),
+    } as unknown as LiveStream);
+
+    const aloPlaced: VenueOrder[] = [];
+    const slowIocPlaced: VenueOrder[] = [];
+    const hedgePlaced: VenueOrder[] = [];
+    let hedgeMode: 'fill' | 'miss' = 'fill';
+    let slowPlaceFillFraction = 1;
+    let slowPosQty = 0;
+    let hedgePosQty = 0;
+    let readSlowGate: (() => Promise<void>) | null = null;
+
+    const slowTrader: HyperliquidAloTrader = {
+      placeAlo: async ord => {
+        aloPlaced.push(ord);
+        return { kind: 'resting', oid: 9500 + aloPlaced.length, note: 'resting', sendAt: nowMs, ackAt: nowMs } satisfies AloPlaceOutcome;
+      },
+      cancelByCloid: async () => ({ kind: 'canceled', note: 'canceled', sendAt: nowMs, ackAt: nowMs } satisfies CancelOutcome),
+      queryOrderStatus: async ord => ({
+        kind: 'order',
+        status: 'canceled',
+        working: false,
+        terminalCanceled: true,
+        filledQty: Math.abs(slowPosQty),
+        origQty: ord.qty,
+        oid: 9501,
+        placeChainAt: nowMs,
+        statusChainAt: nowMs,
+        note: 'canceled',
+      }),
+      place: async ord => {
+        slowIocPlaced.push(ord);
+        if (hedgeMode === 'miss' && slowPlaceFillFraction === 0) {
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: 'slow adl ioc miss', iocMiss: true };
+        }
+        return {
+          kind: 'done',
+          filledQty: Number((ord.qty * slowPlaceFillFraction).toFixed(2)),
+          avgPrice: ord.limit,
+          note: 'ok',
+        };
+      },
+    };
+    const hedgeTrader: MakerLiveHedgeTrader = {
+      place: async ord => {
+        hedgePlaced.push(ord);
+        if (hedgeMode === 'miss') {
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: 'ioc zero fill', iocMiss: true };
+        }
+        return { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'ok', confirmAt: nowMs };
+      },
+      resolve: async () => ({ kind: 'unknown', reason: 'still queued' }),
+      boundAccountOf: () => 101,
+    };
+
+    const mk = createMakerEngine({
+      store,
+      now: () => nowMs,
+      monoNow: () => nowMs,
+      log: () => {},
+      getVenueMarkets: (v: LiveVenue) => (v === 'entropy' ? [entSpec] : v === 'lighter' ? [ltSpec] : []),
+      getVenueMarket: (v: LiveVenue, s: string) => (s !== 'NVDA' ? undefined : v === 'entropy' ? entSpec : v === 'lighter' ? ltSpec : undefined),
+      getStream: (v: LiveVenue) => (v === 'entropy' || v === 'lighter' ? makeStream(v) : null),
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      live: {
+        getSlowTrader: () => slowTrader,
+        getHedgeTrader: () => hedgeTrader,
+        accountIdOf: v => `acc-${v}`,
+        hasSlowOpenOrder: async () => false,
+        fetchSlowFillsWindow: async () => ({ fills: [], complete: true, truncated: false, pages: 1, error: null }),
+        readSlowPosition: async () => {
+          if (readSlowGate) await readSlowGate();
+          return { qty: slowPosQty, at: nowMs };
+        },
+        readHedgePosition: async () => ({ qty: hedgePosQty, at: nowMs }),
+        hedgeMaxSlippageBps: 35,
+      },
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 1.5,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => ({ bid: 200.18, ask: 200.26, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }),
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY' }),
+        streamAliveAt: t => t,
+        status: () => ({ catalogAt: nowMs, catalogOkAt: nowMs, catalogError: null, connected: true, lastMessageAt: nowMs, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1 }) as never,
+      },
+      onConfigOrStateChanged: () => {},
+    });
+    mk.rebuildCandidates();
+    try {
+      const pairKey = 'lighter:NVDA|entropy:NVDA';
+      mk.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, bboClip: true } },
+      });
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 1);
+      const ord1 = aloPlaced[0]!;
+      const dir1 = ord1.side === 'buy' ? 1 : -1;
+      slowPosQty = dir1 * ord1.qty;
+      hedgePosQty = -slowPosQty;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9511,
+        oid: 9501,
+        cloid: cloidOf(ord1.clientId).toLowerCase(),
+        coin: 'io:NVDA',
+        px: String(ord1.limit),
+        sz: String(ord1.qty),
+        side: ord1.side === 'buy' ? 'B' : 'A',
+        time: nowMs + 10,
+        dir: ord1.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      assert.equal(mk.positions().length, 1);
+
+      // 构造半成残腿进入 attention（保留 pos.qty = halfQty）
+      slowPlaceFillFraction = 0.5;
+      hedgeMode = 'miss';
+      const halfUnwind = await mk.closeLivePosition(pairKey, 'manual');
+      assert.equal(halfUnwind.ok, false);
+      const halfQty = Number((ord1.qty * 0.5).toFixed(2));
+      slowPosQty = dir1 * halfQty;
+      hedgePosQty = -slowPosQty;
+
+      // (1) & (2)：挂起 clearLiveAttention 的 readSlowPosition RPC，并发触发 closeLivePosition / 二次 clearLiveAttention / WS 被动 ADL
+      let enteredSlowRead1!: () => void;
+      const slowReadEntered1 = new Promise<void>(r => { enteredSlowRead1 = r; });
+      let releaseSlowRead1!: () => void;
+      readSlowGate = () => {
+        enteredSlowRead1();
+        return new Promise<void>(r => { releaseSlowRead1 = r; });
+      };
+
+      const clearP1 = mk.clearLiveAttention(pairKey);
+      await slowReadEntered1;
+
+      // (1a) RPC 挂起期间并发 closeLivePosition（如 margin_guardian 紧急强平）必须被 pairActionLocks 互斥拒绝，零发单！
+      const slowIocBeforeConcurrent = slowIocPlaced.length;
+      const concurrentClose = await mk.closeLivePosition(pairKey, 'manual');
+      assert.equal(concurrentClose.ok, false);
+      assert.match(concurrentClose.note, /动作在途/);
+      assert.equal(slowIocPlaced.length, slowIocBeforeConcurrent, 'clearLiveAttention 持锁期间严禁并发强平发单');
+
+      // (1b) 并发重入第二次 clearLiveAttention 立即 409 pair_busy
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'pair_busy',
+      );
+
+      // (2) RPC 挂起期间推入 WS 对侧被动 ADL 事件（慢腿 IOC miss 转 manual_review），放行 RPC 后必须 409 pair_busy 拦截且不得把新 ADL 事件误标 done！
+      slowPlaceFillFraction = 0;
+      const closeHedgeSide = ord1.side === 'buy' ? 'buy' : 'sell';
+      await mk.onCounterpartyAdlFill({
+        id: 'lt-adl-concurrent-1',
+        hedgeVenue: 'lighter',
+        symbol: 'NVDA',
+        side: closeHedgeSide,
+        qty: 0.25,
+        price: 200.30,
+        at: nowMs + 50,
+      });
+      readSlowGate = null;
+      releaseSlowRead1();
+      await assert.rejects(
+        () => clearP1,
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'pair_busy',
+      );
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey), '并发 ADL 拦截后必须保留 attention');
+      assert.equal(mk.overviewSummary().adlUnresolvedCount, 1, '新增未在基线内的 ADL 事件严禁被误标 done');
+
+      // 锁已在 finally 释放：重新发起无并发干扰的 clearLiveAttention（双腿实仓归零）可正常结清
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      await mk.clearLiveAttention(pairKey);
+      assert.equal(mk.positions().length, 0);
+      assert.equal(mk.overviewSummary().adlUnresolvedCount, 0);
+
+      // (3) 慢腿部分成交单（slowTerminal=true）在 readSlowPosition 挂起期间收到迟到 WS 成交推高 cumFilledQty -> 409 pair_busy，严禁抹平未对冲差额！
+      hedgeMode = 'miss';
+      nowMs += 5_000;
+      books.entropy = makeDepth(199.90, 200.00, nowMs);
+      books.lighter = makeDepth(200.25, 200.35, nowMs);
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 2);
+      const ord2 = aloPlaced[1]!;
+      slowPosQty = (ord2.side === 'buy' ? 1 : -1) * 0.50;
+      hedgePosQty = 0;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9521,
+        oid: 9502,
+        cloid: cloidOf(ord2.clientId).toLowerCase(),
+        coin: 'io:NVDA',
+        px: String(ord2.limit),
+        sz: '0.50',
+        side: ord2.side === 'buy' ? 'B' : 'A',
+        time: nowMs + 10,
+        dir: ord2.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      // 推进一次 tick 触发自动撤单使 ord2 进入 slowTerminal=true（但保留 cumFilledQty=0.50 > hedgedQty=0）
+      nowMs += 300;
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(mk.view({ touch: false }).activeOrders.length, 1);
+
+      let enteredSlowRead2!: () => void;
+      const slowReadEntered2 = new Promise<void>(r => { enteredSlowRead2 = r; });
+      let releaseSlowRead2!: () => void;
+      readSlowGate = () => {
+        enteredSlowRead2();
+        return new Promise<void>(r => { releaseSlowRead2 = r; });
+      };
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      const clearP2 = mk.clearLiveAttention(pairKey);
+      await slowReadEntered2;
+
+      // 在 readSlowPosition 挂起期间推入迟到 WS 成交（tid=9522，+0.25 -> cumFilledQty=0.75）
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9522,
+        oid: 9502,
+        cloid: cloidOf(ord2.clientId).toLowerCase(),
+        coin: 'io:NVDA',
+        px: String(ord2.limit),
+        sz: '0.25',
+        side: ord2.side === 'buy' ? 'B' : 'A',
+        time: nowMs + 20,
+        dir: ord2.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: '0.50',
+      }, nowMs + 20)!);
+
+      readSlowGate = null;
+      releaseSlowRead2();
+      await assert.rejects(
+        () => clearP2,
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'pair_busy',
+      );
+      const keptOrd = mk.view({ touch: false }).activeOrders[0];
+      assert.ok(keptOrd, '并发迟到成交拦截后原委托不得被提前归档出队');
+      assert.equal(keptOrd.filledQty, 0.75, '迟到成交量必须完整保留');
+      assert.equal(keptOrd.hedgedQty, 0, '严禁将并发窗口内新增长的 cumFilledQty 误抹平为已对冲');
+    } finally {
+      readSlowGate = null;
+      mk.close();
+    }
+  });
+});

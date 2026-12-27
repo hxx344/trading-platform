@@ -8,7 +8,7 @@
 import { randomBytes } from 'node:crypto';
 import type { AccountBinding, AccountSnapshot, Instrument } from '../contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
-import { cancelStrcOrder, queryStrcOrder, rememberStrcPlaceReport, strcFrozenReason, StrcOrderFrozen } from './strc-order-evidence.ts';
+import { cancelStrcOrder, protectWorkingStrcOrder, queryStrcOrder, rememberStrcPlaceReport, StrcEvidenceFailure, strcFrozenReason, StrcOrderFrozen } from './strc-order-evidence.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import type { ApyxExecStore } from './exec-store.ts';
@@ -1328,6 +1328,7 @@ export class ApyxStrcHedger {
             rememberStrcPlaceReport(this.store, gtxRec, gtxReport);
           } catch (error) {
             const reason = this.handleDbWriteFailure(clientOrderId, 'GTX 首次回报留证', error);
+            if (error instanceof StrcEvidenceFailure) await protectWorkingStrcOrder(this.store, this.binance, this.binding, gtxReq, error);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
           const ackAt = this.now();
@@ -2047,6 +2048,11 @@ export class ApyxStrcHedger {
         }
         return { settled: true, hedge: finalSaved.hedge, reason: null };
       } catch (error) {
+        if (error instanceof StrcEvidenceFailure) {
+          const reason = this.handleDbWriteFailure(current.clientOrderId, '核查原单回报留证', error);
+          await protectWorkingStrcOrder(this.store, this.binance, this.binding, orderReq, error);
+          return { settled: false, hedge: current, reason };
+        }
         if (error instanceof StrcOrderFrozen) return { settled: false, hedge: current, reason: error.message };
         // L093：读失败必须清零连续空读计数
         consecutiveNotFound = 0;

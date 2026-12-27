@@ -1,7 +1,7 @@
 // Apyx 闪电循环贷专用 Binance STRCUSDT 串行对冲器（L205 / L212）。
 import { VenueError } from '../../connector.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../../connector.ts';
-import { cancelStrcOrder, queryStrcOrder, rememberStrcPlaceReport, strcFrozenReason, StrcOrderFrozen } from '../strc-order-evidence.ts';
+import { cancelStrcOrder, protectWorkingStrcOrder, queryStrcOrder, rememberStrcPlaceReport, StrcEvidenceFailure, strcFrozenReason, StrcOrderFrozen } from '../strc-order-evidence.ts';
 import { ContractError } from '../../contracts.ts';
 import type { AccountBinding, AccountSnapshot, Instrument } from '../../contracts.ts';
 import { add, cmp, floorToStep, isZero, min, mul, sub } from '../../decimal.ts';
@@ -1138,7 +1138,10 @@ export class FlashLoopStrcHedger {
           const reason = `Binance 首次回报（${clientOrderId}）留证失败，立即停机防重复对冲：${sanitizeFlashLoopError(error)}`;
           this.log(reason);
           this.onHaltNeeded?.(reason, 'security');
-          this.onAlert?.('apyx-fault', `【Apyx 循环贷原单待核】${reason}`);
+          if (error instanceof StrcEvidenceFailure) {
+            this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
+            await protectWorkingStrcOrder(this.store, this.binance, this.binding, orderReq, error);
+          } else this.onAlert?.('apyx-fault', `【Apyx 循环贷原单待核】${reason}`);
           return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
         }
         // S5 / P2（docs/apyx.md:571）：非紧急 BBO GTX Maker 若挂在盘口未立刻终结，先落盘静置单并等待 2s；
@@ -1617,6 +1620,12 @@ export class FlashLoopStrcHedger {
         }
         return { settled: true, filledQty: finalSaved.hedge.filledQty, deltaQty: totalDelta, avgPrice: effectiveAvg ?? lastAvg, feeUsd, reason: null };
       } catch (error) {
+        if (error instanceof StrcEvidenceFailure) {
+          this.log(error.message);
+          this.onHaltNeeded?.(error.message, 'security');
+          this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${error.message}`);
+          await protectWorkingStrcOrder(this.store, this.binance, this.binding, orderReq, error);
+        }
         if (error instanceof StrcOrderFrozen) return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: error.message };
         consecutiveNotFound = 0;
         this.log(`核查未知对冲单 ${current.clientOrderId} 读失败：${sanitizeFlashLoopError(error)}`);

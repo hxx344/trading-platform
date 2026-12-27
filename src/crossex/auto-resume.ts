@@ -7,9 +7,9 @@ import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requir
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, limitIdleBalance, validIdentity } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { canAutoResume, isLegacyExecution, ownedQtyFor, resolvePair, splitKoruOpen } from './pair.ts';
+import { canAutoResume, closeRestoreGrant, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
-import { usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
+import { makerBatch, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
 
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 // 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
@@ -20,6 +20,7 @@ const PENDING_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 60, 120, 120
 const MAX_ATTEMPTS = 40;
 const TRIES_PER_STRATEGY = 3;
 const MAX_REDUCES = 3;
+const MAX_CLOSE_RESTORES = 3;
 // 短时拒单或读取故障往往几秒内恢复。单腿持续不足这段时间时继续补齐，不改为减仓。
 const HEDGE_MIN_MS = 3000;
 // 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
@@ -93,10 +94,11 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
   const { job, bindingVersion, binding, owned, ownedBySymbol } = book.state;
   if (!job || !binding) throw conflict('自动补齐时任务或专户已变化');
   const { plan, id, lastOrders } = job, revision = book.revision;
-  const feed = link?.assetFeed, version = feed?.version;
+  const readFeed = () => plan.action === 'close' ? link?.closeFeed : link?.assetFeed;
+  const feed = readFeed(), version = feed?.version;
   function current(a: Account) {
     checkLock();
-    if (!link || !feed || runtime.link !== link || link.assetFeed !== feed || !link.ws.alive ||
+    if (!link || !feed || runtime.link !== link || readFeed() !== feed || !link.ws.alive ||
         link.job !== id || link.binding !== bindingVersion || link.ws.uid !== binding?.uid || a.uid !== binding?.uid ||
         book.state.bindingVersion !== bindingVersion || book.state.job?.id !== id) {
       throw conflict('自动补齐时任务、连接或专户身份已变化');
@@ -148,7 +150,7 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
       for (const limit of [link.idleAvailable, ...link.repairLimits ?? []]) {
         if (limit && at >= limit.at - 1000 && at - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
       }
-      const issue = checkAssetFeed(link, a, version, book);
+      const issue = checkAssetFeed(link, a, version, book, feed);
       if (issue) throw conflict(issue);
       return a;
     },
@@ -158,6 +160,27 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
       if (feed.pending.size || feed.zeros.size || feed.gap) throw conflict('自动补齐临发前资产推送尚未核实');
     },
   };
+}
+
+// 只能退回已结清的 Gate 卖出量。Binance 的实际买回量才是平仓进度。
+// 授权和已发次数可跨重启，触发本轮回补的明确拒单只能来自当前调用栈。
+function requireCloseRestore(s: Ledger, qty: string) {
+  const job = s.job!, { plan, done } = job, grant = closeRestoreGrant(job, s.bindingVersion);
+  const maker = job.lastOrders.find(o => o.venue === 'GATE' && new D(o.filled).gt(0));
+  if (!grant || !s.binding || !s.activePair || pairKey(s.activePair) !== pairKey(resolvePair(plan)) ||
+      s.dividendPosition || s.leverage || s.rebalance?.pending || job.hedgeCheck || job.pending || job.ioc ||
+      s.pendingReads || s.iocEvidence?.pendingReads || job.pendingHedge?.manual ||
+      !maker?.terminal || !maker.id || makerBatch(maker.text, maker.tif)?.prefix !== 'koru' || maker.tif !== 'POC' ||
+      !maker.reduceOnly || maker.side !== 'SELL' || new D(maker.filled).lt(qty) ||
+      !new D(grant.base).minus(done).eq(new D(s.owned.BINANCE).neg()) ||
+      !new D(s.owned.GATE).plus(qty).eq(new D(s.owned.BINANCE).neg()) ||
+      !new D(qty).gt(0) || new D(qty).gt(plan.slice) || new D(qty).gt(new D(plan.qty).minus(done))) {
+    throw conflict('平仓回补授权、原单或持仓进度不符');
+  }
+  if (!Number.isSafeInteger(grant.sent) || grant.sent < 0 || (grant.done === done && grant.sent >= MAX_CLOSE_RESTORES)) {
+    throw conflict('同一平仓进度已达回补上限，继续只减仓');
+  }
+  return grant;
 }
 
 export async function runAutoResume({ runtime, lock, checkLock, guardL205, notify }: Deps) {
@@ -224,8 +247,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
 
   // 只看本轮已结清的减仓单。下一轮若读账户失败或原单未决，不能沿用上次的短间隔。
   let closeRuleIssue: string | undefined;
+  let restoring = false;
   let closeBackoff = 0;
-  async function settleResidual() {
+  async function settleResidual(restore?: { qty: string; prior: Account }): Promise<void> {
+    const restoreQty = restore?.qty;
     const auto = book.state.job!.autoResume!;
     const opening = plan.action === 'open';
     const api = client();
@@ -236,11 +261,18 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (closeBackoff > 0) throw conflict('接口限频');
     }
     checkCloseBackoff();
-    // 平仓时补齐缺失腿等于重新开仓，只允许减掉多出的一腿。
-    let strategy: BalanceStrategy = opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0 ? 'hedge' : 'reduce';
+    // 每轮平仓先只减。只有刚核清的规则拒单才能在本轮再走一次等量买开。
+    let strategy: BalanceStrategy = restore || (opening && Math.floor((auto.tries ?? 0) / TRIES_PER_STRATEGY) % 2 === 0) ? 'hedge' : 'reduce';
     const local = residualInfo(book.state.owned, plan.short);
     if (local.kind !== 'residual') throw conflict(local.kind === 'abnormal' ? local.reason : '两腿持仓已平衡，等待复查');
     if (opening && local.residualSide === 'short') return giveUp('开仓任务的空腿多于多腿，不属于正常分批单腿');
+    if (restoreQty) {
+      checkLock();
+      requireCloseRestore(book.state, restoreQty);
+      if (local.residualSide !== 'short' || local.residualQty !== restoreQty || local.shortVenue !== plan.short) {
+        throw conflict('残腿方向或场所与任务不符');
+      }
+    }
     const exhausted = opening && strategy === 'reduce';
     let target = strategy === 'reduce' ? local.reduceOrder : local.hedgeOrder;
     const readTarget = async (target: typeof local.reduceOrder | typeof local.hedgeOrder) => {
@@ -248,7 +280,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       const snap = await market.read(local.shortVenue, true);
       return target.venue === 'GATE' ? snap.gate : snap.short;
     };
-    const auditOpen = strategy === 'hedge' && usesKoruOpenRecovery(plan) && splitKoruOpen(plan);
+    const auditOpen = !!restoreQty || (strategy === 'hedge' && usesKoruOpenRecovery(plan) && splitKoruOpen(plan));
     if (auditOpen && !runtime.link) {
       // A restarted process must subscribe before reading the recovery snapshot.
       try { await runtime.prepareMaker?.(); }
@@ -259,8 +291,12 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (!alive()) return;
     }
     const audit = auditOpen ? hedgeAudit({ runtime, checkLock }) : undefined;
+    if (restore) {
+      audit!.remember({ available: restore.prior.available });
+      if (restore.prior.openBlocked) throw conflict(restore.prior.openBlocked);
+    }
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
-    const reduceQuote = strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
+    const reduceQuote = opening && strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
     const readAccount = async () => {
       try {
         const a = await api.account(undefined, audit?.expected);
@@ -282,7 +318,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (quoteRead.status === 'rejected') throw quoteRead.reason;
     let quote = quoteRead.value, account = accountRead.value;
     if (!alive()) return;
-    if (strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
+    if (opening && strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;
       if (!alive()) return;
       if (!reducing) throw conflict('零头低于补齐腿最小委托量，减仓腿盘口读取失败');
@@ -293,10 +329,15 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     requireOwned(book.state, account, now());
     let release: (() => void) | void = undefined;
     const before = { ...book.state.owned };
-    const price = () => priceBalance(quote, {
-      strategy, side: target.side, reduceOnly: target.reduceOnly, qty: local.residualQty,
-      slippageBps: plan.slippageBps, feeBps: plan.feeBps,
-    }, now(), account);
+    const price = () => {
+      if (restoreQty && (quote.venue !== 'GATE' || quote.symbol !== legacyKoruSymbol('GATE') || quote.halted ||
+          !quote.bid || !quote.ask || !new D(quote.bid).gt(0) || !new D(quote.ask).gt(quote.bid) ||
+          !quote.mark || !new D(quote.mark).gt(0))) throw conflict('平仓回补合约或盘口不符');
+      return priceBalance(quote, {
+        strategy, side: target.side, reduceOnly: target.reduceOnly, qty: local.residualQty,
+        slippageBps: plan.slippageBps, feeBps: plan.feeBps,
+      }, now(), account);
+    };
     let view: BalancePreview, intent: Intent;
     try {
       if (strategy === 'hedge' && audit) account = audit.verify(account);
@@ -306,11 +347,13 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       }
       const planned = target.venue === 'GATE' ? plan.gateLeverage : plan.shortLeverage;
       if (strategy === 'hedge' && !new D(account.leverage[target.venue]).eq(planned)) throw conflict('补齐腿实际杠杆已变化');
+      if (restoreQty && !new D(account.leverage[plan.short]).eq(plan.shortLeverage)) throw conflict('空腿实际杠杆已变化');
       const quoted = price();
       if (quoted.errors.length || !quoted.qty || !quoted.limitPrice || !quoted.worstPrice || !quoted.estimatedNotional) {
         throw conflict(quoted.errors[0] ?? '无法生成单腿处理报价');
       }
       if (strategy === 'hedge') {
+        if (restoreQty && quoted.qty !== restoreQty) throw conflict('回补委托须等于本批残腿股数');
         const worst = D.max(quoted.limitPrice, quote.mark!, target.side === 'BUY' ? quote.ask! : quote.bid!);
         const amount = Number(worst.times(quoted.qty).toFixed(2, D.ROUND_UP));
         if (!Number.isFinite(amount) || amount <= 0) throw conflict('自动补齐额度无法核实');
@@ -334,11 +377,18 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     let sent = false;
     try {
       book.update(s => {
+        if (restoreQty) {
+          const grant = requireCloseRestore(s, restoreQty);
+          grant.sent = grant.done === s.job!.done ? grant.sent + 1 : 1;
+          grant.done = s.job!.done;
+          logCheck(s.job!, now(), closeRuleIssue + '，只减仓委托已拒绝', '尝试买开 Gate 回补 ' + restoreQty + ' 股');
+        }
         s.inBatch = true;
         s.job!.pending = intent;
         s.pendingAt = now();
         Object.assign(s, emptyEvidence());
-        s.job!.message = strategy === 'hedge' ? '自动补齐缺失腿，核对委托' : '自动减掉多出的一腿，核对委托';
+        s.job!.message = restoreQty ? '买开 Gate 回补 ' + restoreQty + ' 股，核对委托'
+          : strategy === 'hedge' ? '自动补齐缺失腿，核对委托' : '自动减掉多出的一腿，核对委托';
         s.job!.updatedAt = now();
         // 先计次再发送。回执丢失后由原号核对补记成交时，也不能漏掉减仓次数。
         if (opening && strategy === 'reduce') s.job!.autoResume!.reduces = (s.job!.autoResume!.reduces ?? 0) + 1;
@@ -350,6 +400,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           throw conflict('任务或委托状态已变化，不再处理单腿');
         }
         requireJobWindow(book.state.job, now());
+        if (restoreQty && !closeRestoreGrant(book.state.job, binding)) throw conflict('平仓回补授权已撤销');
         checkCloseBackoff();
         requireOwned(book.state, account, now());
         if (strategy === 'hedge') audit?.beforeSend(account);
@@ -370,12 +421,21 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (!filled) {
         if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });
         countTry();
-        if (plan.action === 'close' && intent.reduceOnly) closeRuleIssue = outcome.ruleIssue;
+        if (!opening && intent.reduceOnly) {
+          closeRuleIssue = outcome.ruleIssue;
+          if (closeRuleIssue && alive() && closeRestoreGrant(book.state.job!, binding) &&
+              local.residualSide === 'short' && intent.venue === 'BINANCE' && intent.qty === local.residualQty) {
+            restoring = true;
+            return settleResidual({ qty: local.residualQty, prior: account });
+          }
+        }
         throw conflict(outcome.message);
       }
       if (!authorized()) return;
       book.update(s => {
         const a = s.job!.autoResume!;
+        if (restoreQty) logCheck(s.job!, now(), '只减被拒后买开 Gate 回补 ' + restoreQty + ' 股',
+          '已核实成交，平仓进度保持 ' + s.job!.done + ' 股');
         a.tries = 0;
         delete a.residual;
         delete a.residualAt;
@@ -473,6 +533,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (plan.action === 'open' && (settled.autoResume?.reduces ?? 0) >= MAX_REDUCES) {
       return giveUp('同一进度已连续 ' + MAX_REDUCES + ' 次补齐失败并减仓');
     }
+    const restored = closeRestoreGrant(settled, binding);
+    if (restored && restored.done === settled.done && restored.sent >= MAX_CLOSE_RESTORES) {
+      return giveUp('已配平，同一平仓进度已达回补上限');
+    }
     const account = await client().account();
     if (!alive()) return;
     requireJobWindow(settled, now());
@@ -485,8 +549,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
   } catch (error) {
     if (!authorized()) return;
     const residual = hasResidual(book.state);
+    const detail = executionReason(error, '账户、盘口或委托暂时无法核实');
     const reason = closeBackoff > 0 && residual ? '接口限频'
-      : closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');
+      : closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' + (restoring ? '。Gate 回补未完成，' + detail : '') : detail;
     if (checkingConflict || !autoResumeJob(book.state)) {
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;

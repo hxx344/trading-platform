@@ -53,7 +53,7 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
   const reverse = maker && makerSpec.symbol === pair.legB.symbol;
   const Arrow = reverse ? ArrowLeft : ArrowRight;
   const percent = taskPercent(job.done, plan.qty);
-  return <div className="cx-overview" role="group" aria-label={opening ? '预计占用保证金' : '只减平仓进度'}>
+  return <div className="cx-overview" role="group" aria-label={opening ? '预计占用保证金' : '平仓进度'}>
     <div className="cx-task-stats">
       <div className="cx-task-done">
         <div className="cx-task-quantity">

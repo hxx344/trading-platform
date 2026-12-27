@@ -122,9 +122,16 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     }
     await click('确认实盘计划');
     assert.match(await dialog.innerText(), /Gate 普通 Maker 挂单，Binance 按实际成交增量立即用市价单对冲（无保护限价）/);
-    if (closing) assert.match(await dialog.innerText(), /只减平仓.*卖出 Gate，买入 Binance/);
+    if (closing) {
+      assert.match(await dialog.innerText(), /分批平仓.*卖出 Gate，买入 Binance[\s\S]*规则明确拒单且零成交.*Gate 按差额重新开多.*保证金/);
+      assert.match(await preview.innerText(), /不计入已平股数/);
+      await layout(page, '390-close-restore');
+      await page.setViewportSize(viewport);
+      await layout(page, '1280-close-restore');
+    }
     await click('确认发送实盘委托');
     await progress.getByText('执行中', { exact: true }).waitFor();
+    if (closing) assert.equal(service.readonlyState().job.autoResume.restoreClose.base, '5');
     assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ 市价/);
     assert.match(await progress.innerText(), /挂单前滑点 10 bp/);
     await service.tick();
@@ -159,8 +166,10 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
       await click('继续执行');
       assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
       assert.match(await dialog.innerText(), /最低价差 1.5 bp/);
+      if (closing) assert.match(await dialog.innerText(), /Gate 按差额重新开多/);
       await click('确认继续实盘');
       await progress.getByText('执行中', { exact: true }).waitFor();
+      if (closing) assert.equal(service.readonlyState().job.autoResume.restoreClose.done, '3');
     }
     const due = service.readonlyState().job.nextAt;
     if (due > Date.now()) await new Promise(resolve => setTimeout(resolve, due - Date.now() + 5));

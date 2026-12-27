@@ -44,6 +44,8 @@ import {
   intentSymbol,
   koreaPair,
   isLegacyExecution,
+  canRestoreClose,
+  closeRestoreGrant,
   isLegacyKoruPair,
   isLegacyVenue,
   isVenue,
@@ -250,7 +252,19 @@ export function openCrossEx(options: ServiceOptions) {
 }
 
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
-  const allowAutoResume = (job: Job) => { if (autoResume) grantAutoResume(job); };
+  const allowAutoResume = (draft: Ledger, restoreClose?: unknown) => {
+    const job = draft.job!;
+    if (autoResume) grantAutoResume(job);
+    if (restoreClose === undefined) return;
+    if (restoreClose !== true || !canRestoreClose(job.plan) || !matched(draft.owned, job.plan.short) ||
+        !draft.binding || draft.dividendPosition || job.pending || job.ioc || job.pendingHedge) {
+      throw conflict('请重新确认执行模式');
+    }
+    if (job.autoResume) job.autoResume.restoreClose = {
+      binding: draft.bindingVersion, until: job.validUntil,
+      base: new D(draft.owned.GATE).plus(job.done).toFixed(), done: job.done, sent: 0,
+    };
+  };
   const alerts = new Map<string, number>();
   const warn = (key: string, detail: string) => {
     if (!notifyOnce || (alerts.get(key) ?? 0) > now()) return;
@@ -460,7 +474,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (prior) throw conflict('当前连接无法重建私有通道');
         return;
       }
-      const auditUid = usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan) ? binding?.uid : undefined;
+      const restore = !!closeRestoreGrant(job!, bindingVersion);
+      const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
         if (channel === 'order' && row.attribute === 'ADL' && row.user_id === binding?.uid &&
@@ -472,7 +487,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           catch { halted = true; }
         }
         notify(channel, row, at);
-      }, lost), job!.id, bindingVersion, auditUid, prior, now);
+      }, lost), job!.id, bindingVersion, auditUid, prior, now, restore);
       try {
         if (prior && cancelled()) { next.close(); return; }
         assertActive();
@@ -619,8 +634,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (!link || working) return;
     // Keep the same asset stream and its unverified updates across the
     // transition from a failed batch to an authorised single-leg repair.
-    const recovering = job && link.assetFeed && autoResumeJob(book.state) && usesKoruOpenRecovery(job.plan) &&
-      splitKoruOpen(job.plan) && !matched(book.state.owned, job.plan.short);
+    const recovering = job && autoResumeJob(book.state) && !matched(book.state.owned, job.plan.short) &&
+      ((link.assetFeed && usesKoruOpenRecovery(job.plan) && splitKoruOpen(job.plan)) ||
+        (link.closeFeed && closeRestoreGrant(job, bindingVersion)));
     if (stopping || !job || job.id !== link.job || bindingVersion !== link.binding || blocked() ||
         (!recovering && (job.status !== 'running' || job.pendingHedge || (!link.ws.alive && !usesKoruOpenRecovery(job.plan))))) {
       link.close();
@@ -841,7 +857,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (!pricing.gateLimit || !pricing.shortLimit || !pricing.nextB) throw conflict('预览失效，请重新核对账户和计划');
       mandate.confirmed = { limitA: pricing.gateLimit, limitB: pricing.shortLimit, qtyB: pricing.nextB };
     }
-    if (fence !== killFence || (plan.action === 'open' && pauseFence !== openPauseFence)) throw conflict('账户或任务有变更，请重新预览');
+    if (fence !== killFence || ((plan.action === 'open' || canRestoreClose(plan)) && pauseFence !== openPauseFence)) {
+      throw conflict('账户或任务有变更，请重新预览');
+    }
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
@@ -1040,7 +1058,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode]);
+    const restore = operation === 'start' || (operation === 'control' && action === 'resume') ? ['restoreClose'] : [];
+    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...restore]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
@@ -1083,8 +1102,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       operation === 'rebalance' ||
       operation === 'leverage' ||
       (operation === 'control' && (action === 'edit-plan' || action === 'resume' || action === 'resume-hedge'));
-    const affectsOpening = operation === 'start' ? previews.get(String(body.previewId))?.view.plan.action === 'open'
-      : operation === 'control' && book.state.job?.plan.action === 'open';
+    const affectsOpening = body.restoreClose === true || (operation === 'start' ? previews.get(String(body.previewId))?.view.plan.action === 'open'
+      : operation === 'control' && book.state.job?.plan.action === 'open');
     const assertNotPreempted = () => {
       if (isRiskWrite && (killFence !== entryFence || (affectsOpening && entryOpenPause !== openPauseFence))) {
         throw conflict('服务正在停止，禁止追加委托');
@@ -1360,7 +1379,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             draft.job!.nextAt = at;
             draft.job!.validUntil = at + 86_400_000;
             draft.job!.updatedAt = at;
-            allowAutoResume(draft.job!);
+            allowAutoResume(draft);
           });
           automaticCheck = false;
           return receipt;
@@ -1427,7 +1446,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             delete draft.job!.openRetry;
             draft.job!.nextAt = now();
             draft.job!.validUntil = now() + 86_400_000;
-            allowAutoResume(draft.job!);
+            allowAutoResume(draft, body.restoreClose);
           }
         });
         if (genericReviewStop) automaticCheck = false;
@@ -1733,7 +1752,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
             done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };
-          allowAutoResume(draft.job);
+          allowAutoResume(draft, body.restoreClose);
         });
       }
       if (s.leverage) throw conflict('上次杠杆变更结果待核实，暂不能解绑或再次调整');
@@ -2934,7 +2953,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     interruptOpen() {
       // 暂停只撤销开仓确认与首腿，不触碰平仓、已成量对冲和 ADL 的急停代际。
       openPauseFence++;
-      for (const [id, p] of previews) if (p.view.plan.action === 'open') previews.delete(id);
+      for (const [id, p] of previews) if (p.view.plan.action === 'open' || canRestoreClose(p.view.plan)) previews.delete(id);
       if (book.state.job?.plan.action === 'open') {
         runtime.stopMaker?.();
         wake();

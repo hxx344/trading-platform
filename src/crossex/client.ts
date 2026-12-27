@@ -10,7 +10,7 @@ import { historyRowKey } from './history.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
-import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
+import { canRestoreClose, intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
 import { ALL_VENUES, isAdlRebalanceOrderText, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -2051,7 +2051,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       bound(watch);
       const at = Date.now();
       const portfolio = opts && portfolioReads.get(opts);
-      const auditMaker = !!expected && splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan);
+      const auditMaker = !!expected && ((splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan)) ||
+        canRestoreClose(expected.plan));
       const skipLev = Boolean(opts?.skipLeverage && !expected);
       const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();

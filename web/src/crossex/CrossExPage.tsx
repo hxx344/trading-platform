@@ -118,7 +118,9 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       <fieldset disabled={busy || vm.switchingPair} aria-label="委托参数">
         <div className="cx-seg cx-action">
           <button type="button" aria-pressed={opening} onClick={() => { if (!opening) edit({ action: 'open', unit: 'amount', qty: '' }); }}>开仓</button>
-          <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>只减平仓</button>
+          <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>
+            {marketHedge && draft.mode === 'maker' ? '平仓' : '只减平仓'}
+          </button>
         </div>
         {isLegacyPair && <div className="cx-line"><b>空腿交易所</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>

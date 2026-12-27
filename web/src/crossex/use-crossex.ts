@@ -3,7 +3,7 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
@@ -383,7 +383,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
-    await write('start', { previewId, ...confirmMode(plan) });
+    await write('start', { previewId, ...confirmMode(plan), ...(canRestoreClose(plan) && { restoreClose: true }) });
   });
 
   const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
@@ -739,7 +739,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const body = groupHandoff
       ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
       : resume
-      ? { action, jobId: job.id, ...resume }
+      ? { action, jobId: job.id, ...resume, ...(canRestoreClose(job.plan) && { restoreClose: true }) }
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id };

@@ -8,6 +8,7 @@ import {
   isMakerMode,
   isTradingVenue,
   isMarketSupportedVenue,
+  usesQueuePricing,
   type Account,
   type Intent,
   type Job,
@@ -179,6 +180,15 @@ export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | '
 
 export const canAutoResume = (plan: Plan) =>
   !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
+
+export const canRestoreClose = (plan: Plan) =>
+  plan.action === 'close' && usesQueuePricing(plan) && isLegacyExecution(plan) && canAutoResume(plan);
+
+export function closeRestoreGrant(job: Job, binding: string) {
+  const grant = job.autoResume?.restoreClose;
+  if (grant && grant.binding === binding && grant.until === job.validUntil &&
+      job.autoResume?.until === grant.until && canRestoreClose(job.plan)) return grant;
+}
 
 export function resolveRoleSpecs(pair: PairConfig, makerLeg: MakerLeg): { makerLeg: MakerLeg; makerSpec: LegSpec; hedgeSpec: LegSpec } {
   return makerLeg === 'B'

@@ -27,6 +27,8 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
   };
   idleAssetIssue?: AssetNotice;
   assetFeed?: AssetFeed;
+  // 仅供平仓被拒后的买开审计。不能让资产余额阻塞原只减委托。
+  closeFeed?: AssetFeed;
   idleAvailable?: { at: number; value: string };
   repairLimits?: { at: number; value: string }[];
   verified?: {
@@ -212,8 +214,8 @@ function observePool(feed: AssetFeed, row: Row, uid: string) {
   feed.version++;
 }
 
-export function checkAssetFeed(link: MakerLink, a: Account, before: number | undefined, book: Book) {
-  const feed = link.assetFeed, meta = makerBase(a);
+export function checkAssetFeed(link: MakerLink, a: Account, before: number | undefined, book: Book, feed = link.assetFeed) {
+  const meta = makerBase(a);
   if (!feed || !meta || meta.assetIssue) return;
   if (before !== undefined && before !== feed.version) return '读取期间专户资产已更新';
   for (const [key, label] of feed.zeros) {
@@ -226,12 +228,23 @@ export function checkAssetFeed(link: MakerLink, a: Account, before: number | und
   const uncovered = new Map<string, AssetEvidence>();
   for (const [key, pushed] of [...feed.pending, ...feed.limits]) {
     const current = meta.assets.get(key);
+    // 平仓释放保证金会提高可用额。仅对完整单一 USDT 账户，按推送与账户的差额
+    // 继续扣减，保留其他组合已经预留的额度。低值留在 limits，后续复查也不能多花。
+    const lower = current?.available !== undefined && pushed.available !== undefined &&
+      new AssetDecimal(pushed.available).lt(current.available);
+    const capClose = lower && feed === link.closeFeed && meta.singleUsdt && !feed.pooled && !feed.gap &&
+      key === 'CROSSEX/USDT' && new AssetDecimal(pushed.available!).gt(0);
     const field = !current ? '资产行' :
       pushed.debt !== undefined && new D(pushed.debt).gt(current.debt ?? 0) ? 'liability' :
-      pushed.available !== undefined && (current.available === undefined || new D(pushed.available).lt(current.available)) ? 'available_balance' :
+      pushed.available !== undefined && (current.available === undefined || (lower && !capClose)) ? 'available_balance' :
       pushed.balance !== undefined && (current.balance === undefined || new D(pushed.balance).lt(current.balance)) ? 'balance' : '';
     if (field) return (feed.gap ? feed.gap.reason + '，' : '') + '资产推送 ' + pushed.label + ' ' + field + ' 尚未由 accounts.assets 核实';
     if (!current) continue;
+    if (capClose) {
+      const delta = new AssetDecimal(current.available!).minus(pushed.available!);
+      a.available = AssetDecimal.max(0, new AssetDecimal(a.available).minus(delta)).toFixed();
+      uncovered.set(key, pushed);
+    }
     const { drop, im, mm } = pushedChange(current, pushed);
     if (drop.gt(0) || im.gt(0) || mm.gt(0)) uncovered.set(key, pushed);
     loss = loss.plus(drop);
@@ -274,13 +287,14 @@ function observeAsset(prior: AssetNotice | undefined, issue: Pick<AssetNotice, '
   return { at: prior.at, retryable: false, reason: prior.reason + '，随后于 ' + new Date(at).toISOString() + ' 收到' + issue.reason };
 }
 
-export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink, clock = Date.now): Promise<MakerLink> {
+export async function connectMaker(open: Open, job: string, binding: string, auditUid?: string, prior?: MakerLink, clock = Date.now,
+  auditClose = false): Promise<MakerLink> {
   let link: MakerLink | undefined;
   const assetFeed = auditUid ? prior?.assetFeed ?? { pending: new Map<string, AssetEvidence>(), zeros: new Map<string, string>(),
     limits: new Map<string, AssetEvidence>(), version: 0, pooled: false } : undefined;
   let earlyUpdates = 0, earlyAsset: AssetNotice | undefined;
   const { ws, prices } = await open((channel, row, at) => {
-    if (link?.notify) return link.notify(channel, row, at);
+    if (link?.notify && !(auditClose && channel === 'asset')) return link.notify(channel, row, at);
     // The next full read must cover asset-only activity. Never acknowledge
     // order/position activity with that read or clear an earlier hard veto.
     if (channel === 'asset' && auditUid && assetFeed) {
@@ -309,7 +323,8 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
   const recent = prior?.job === job && prior.binding === binding && prior.ws.uid === ws.uid ? prior.recent : undefined;
   link = { ws, prices, job, binding,
     repairLimits: prior?.job === job && prior.binding === binding && prior.ws.uid === ws.uid ? prior.repairLimits : undefined,
-    version: earlyUpdates, idleAssetIssue: earlyAsset, assetFeed, recent,
+    version: earlyUpdates, idleAssetIssue: earlyAsset, recent,
+    ...(auditClose ? { closeFeed: assetFeed } : { assetFeed }),
     reconnects: 0, lastGroup: [], close() { ws.close(); prices.close(); } };
   return link;
 }
@@ -1881,6 +1896,9 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       }
       const cleanIdle = !streamDisabled && !fault && !protocolVeto && !external &&
         !changedPosition && !terminalDispute && !blockedByRead && !uncertainOrigin;
+      if (link.closeFeed && (!cleanIdle || executionVeto)) {
+        link.idleAssetIssue ??= { at: Date.now(), reason: '平仓期间专户推送或持仓身份未核清', retryable: false };
+      }
       link.verified = cleanIdle ? {
         version: link.version,
         positions: { ...identities },

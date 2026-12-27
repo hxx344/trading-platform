@@ -46,6 +46,23 @@ test('CrossEx 分组 KORU 查询和预览传完整双腿，保留原单组预览
   }
 });
 
+test('Gate 普通 Maker 分批平仓默认说明重新开多，旧授权、不同账户和其他模式不扩大权限', () => {
+  const plan = { action: 'close', mode: 'maker', short: 'BINANCE', qty: '20', slice: '10' };
+  const job = { status: 'review', plan, validUntil: 20000, autoResume: { until: 20000 } };
+  const mode = () => jobRecovery(job, 19999, true, 'account');
+  assert.match(summary(plan), /规则明确拒单且零成交.*重新开多.*不计入已平股数/);
+  assert.match(summary(plan, false, { recovery: mode() }), /只减仓平掉/);
+  job.autoResume.restoreClose = { until: 20000, binding: 'account' };
+  assert.equal(mode(), 'restore');
+  assert.equal(jobRecovery(job, 19999, true, 'peer'), 'prior');
+  assert.equal(jobRecovery(job, 20000, true, 'account'), 'none');
+  job.autoResume.restoreClose.until--;
+  assert.equal(mode(), 'prior');
+  for (const patch of [{ mode: 'rpi' }, { mode: 'fok' }, { short: 'OKX' }, { slice: '20' }, { action: 'open' }]) {
+    assert.doesNotMatch(summary({ ...plan, ...patch }), /重新开多/);
+  }
+});
+
 test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已失效及只减平仓', () => {
   const portfolio = {};
   const pair = PAIR_PRESETS[0];

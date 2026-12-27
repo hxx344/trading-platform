@@ -7,7 +7,7 @@ import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../.
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  baseCoinOf, canAutoResume, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
@@ -2142,12 +2142,13 @@ export function historyModeLabel(pair: {
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
-type RecoveryMode = 'generic' | 'prior' | 'none';
+type RecoveryMode = 'generic' | 'restore' | 'prior' | 'none';
 
 // 旧任务的自动核对授权不包含通用残腿处理。展示已有任务时只认本次确认窗口的授权。
-export function jobRecovery(job: Job, now: number, recovering: boolean): RecoveryMode {
+export function jobRecovery(job: Job, now: number, recovering: boolean, binding?: string): RecoveryMode {
   if ((!recovering && job.status !== 'running') || job.stopRequested || !job.autoResume ||
       job.autoResume.until !== job.validUntil || !(now < job.validUntil) || !canAutoResume(job.plan)) return 'none';
+  if (binding && closeRestoreGrant(job, binding)) return 'restore';
   return !isLegacyExecution(job.plan) && job.autoResume.generic === true ? 'generic' : 'prior';
 }
 
@@ -2160,7 +2161,10 @@ export function genericResidualRule(plan: Plan) {
 function recoverySummary(plan: Plan, mode: RecoveryMode) {
   if (mode === 'none' || !canAutoResume(plan)) return [];
   const residual = !isLegacyExecution(plan) ? mode === 'generic' ? genericResidualRule(plan) : '出现单腿时停下转人工。'
-    : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '出现单腿时只减仓平掉。';
+    : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。'
+    : mode === 'restore' && canRestoreClose(plan)
+      ? '先只减 Binance 空仓。若合约规则明确拒单且零成交，将尝试在 Gate 按差额重新开多，受滑点上限约束。回补占用保证金，可能产生手续费，不计入已平股数。'
+      : '出现单腿时只减仓平掉。';
   return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
 }
 
@@ -2172,7 +2176,7 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
 }
 
 export function summary(plan: Plan, exitTriggered = false,
-  { portfolio, recovery = portfolio ? 'generic' : 'prior' }: { portfolio?: State['portfolio']; recovery?: RecoveryMode } = {}) {
+  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior' }: { portfolio?: State['portfolio']; recovery?: RecoveryMode } = {}) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -2197,7 +2201,8 @@ export function summary(plan: Plan, exitTriggered = false,
   }
   const marketHedge = usesMarketHedge(plan);
   return [
-    opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
+    opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short]
+      : (canRestoreClose(plan) && recovery !== 'prior' ? '分批平仓' : '只减平仓') + ' · 卖出 Gate，买入 ' + VENUE[plan.short],
     maker
       ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + (marketHedge ? ' 按实际成交增量立即用市价单对冲（无保护限价）' : ' 按实际成交增量用限价 IOC 对冲')
       : '双腿限价 FOK',

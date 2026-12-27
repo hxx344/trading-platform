@@ -72,7 +72,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const locked = vm.unavailable || vm.busy;
   const multiHeld = heldRows(state).length > 1;
   const recovering = Boolean(state.autoRecovering);
-  const recovery = jobRecovery(job, vm.now, recovering);
+  const recovery = jobRecovery(job, vm.now, recovering, state.bindingVersion);
   const review = status === 'review' && !recovering;
   const paused = status === 'paused' && !recovering;
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
@@ -148,7 +148,8 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   return <section className="panel cx-progress" tabIndex={-1} aria-label="任务监控">
     <div className="panel-heading">
       <h2><strong>{base === otherBase ? base : base + ' / ' + otherBase}</strong>
-        <span>{plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓' : '只减平仓'}</span>
+        <span>{plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
+          : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓'}</span>
         <span className="cx-state" data-tone={tone}>{recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status]}</span>
         <small>{isLegacyPair ? `Gate / ${VENUE[plan.short]}` : formatPairLabel(pair)} · {modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)}</small>
       </h2>
@@ -205,7 +206,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       {recovering && !conflict && <Callout tone="warning">
         <p>系统正在按原号核清委托和两腿持仓，通过后自动继续。{!isLegacy || unsettled || residual.isZero() ? ''
           : `当前有${residual.gt(0) ? '多' : '空'}头单腿 ${residual.abs().toFixed()} 股，${job.pendingHedge?.manual ? '核清后继续等价差补对冲。'
-            : plan.action === 'open' ? '先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '将只减仓平掉。'}`}</p>
+            : plan.action === 'open' ? '先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉。'
+            : recovery === 'restore' && residual.lt(0) ? '先只减 Binance 空仓，规则明确拒单且零成交后尝试在 Gate 按差额重新开多。'
+            : '将只减仓平掉。'}`}</p>
         <p>需要人工处理时，点「暂停」退出自动恢复。</p>
       </Callout>}
       {waitingHedge && job.pendingHedge && <Callout tone="warning">

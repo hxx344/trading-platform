@@ -5,6 +5,256 @@ import { D } from '../src/crossex/guards.ts';
 import { LIVE_REREAD_MAX } from '../src/crossex/types.ts';
 import { type Row, type Sim, exchange, usdcCash, usdcDebt, poolRows } from './crossex-ws-fixture.ts';
 
+async function closeGap(f: Sim, restore = true, beforeClose?: () => void) {
+  await f.start({ qty: '20', slice: '20' });
+  await f.service.tick();
+  assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
+  f.flags.gateMinNotional = '1';
+  const id = await f.start({ action: 'close', qty: '20', slice: '10' }, restore);
+  f.flags.onIoc = o => {
+    f.fill(o, '9.8');
+    f.cancel(o);
+    f.flags.denied = 'IOC';
+  };
+  beforeClose?.();
+  await f.service.tick();
+  f.flags.denied = '';
+  f.flags.onIoc = o => f.fill(o, o.qty);
+  const { job, owned } = f.ledger();
+  assert.equal(job!.status, 'review', job!.message);
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+  assert.equal(job!.done, '9.8');
+  const attempts: Row[] = [];
+  f.hooks.restPlace = order => {
+    attempts.push(order);
+    if (order.text.startsWith('koru-br-')) return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 422 });
+  };
+  return { id, attempts };
+}
+
+test('平仓回补 0.2 股仅在只减明确拒单后等量买开 Gate，不增加已平进度，下一批按实仓继续', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.deepEqual(attempts.map(o => [o.symbol, o.side, o.qty, o.time_in_force, String(o.reduce_only)]), [
+    ['BINANCE_FUTURE_KORU_USDT', 'BUY', '0.2', 'FOK', 'true'],
+    ['GATE_FUTURE_KORU_USDT', 'BUY', '0.2', 'FOK', 'false'],
+  ], job!.message);
+  assert.deepEqual(owned, { GATE: '10.2', BINANCE: '-10.2', OKX: '0' });
+  assert.equal(job!.done, '9.8');
+  assert.equal(job!.pendingHedge, null);
+  assert.equal(job!.autoResume!.restoreClose!.sent, 1);
+  assert.match(job!.pushChecks![0]!.result, /平仓进度保持 9.8/);
+  for (let i = 0; i < 6 && f.ledger().job!.status !== 'completed'; i++) {
+    t.mock.timers.tick(1000);
+    await f.service.tick();
+  }
+  assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
+  assert.deepEqual(f.ledger().owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+});
+
+test('平仓回补只认原号核清的零成交规则拒单，不用相同文案或权限错误切换', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  const label = 'TRADE_ORDER_AMOUNT_MIN_ERROR';
+  f.hooks.restPlace = o => {
+    attempts.push(o);
+    if (attempts.length === 1) return Response.json({ label }, { status: 403 });
+    if (attempts.length === 2) return Response.json({ label, error: 'unknown' }, { status: 422 });
+  };
+  for (let n = 1; n <= 2; n++) {
+    await f.service.tick();
+    assert.equal(attempts.length, n);
+    assert.ok(attempts.every(o => o.text.startsWith('koru-br-')));
+    t.mock.timers.tick(1000);
+  }
+  f.flags.onMaker = o => {
+    if (o.text.startsWith('koru-br-')) Object.assign(o, { state: 'REJECT', reason: label });
+    else f.fill(o, o.qty);
+  };
+  await f.service.tick();
+  assert.deepEqual(attempts.map(o => o.text.slice(0, 7)), ['koru-br', 'koru-br', 'koru-br', 'koru-bh'], f.ledger().job!.message);
+  assert.equal(f.ledger().owned.GATE, '10.2');
+});
+
+for (const kind of ['旧授权', '旧有效期', '归属基数变化', '两边均低于下限', '资产不足', '私有推送收紧', '杠杆变化', '盘口容量失效', '原仓换号'] as const) {
+  test('平仓回补拦截 ' + kind + '，不放大差额且保留只减出口', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f, kind !== '旧授权');
+    if (kind === '旧有效期' || kind === '归属基数变化') {
+      f.mutateLedger(s => {
+        const grant = s.job!.autoResume!.restoreClose!;
+        if (kind === '旧有效期') grant.until--;
+        else grant.base = '21';
+      });
+      f.restart();
+    }
+    if (kind === '两边均低于下限') f.flags.gateMinNotional = '5';
+    if (kind === '资产不足') f.flags.blocked = true;
+    if (kind === '私有推送收紧') f.push('asset', { ...f.asset(), available_balance: '0' });
+    if (kind === '杠杆变化') f.flags.trackRisk = 'leverage';
+    if (kind === '盘口容量失效') f.flags.capacityFail = true;
+    if (kind === '原仓换号') f.ids.GATE = '101';
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.ok(attempts.every(o => o.text.startsWith('koru-br-')), job!.message);
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+    if (kind === '两边均低于下限') {
+      assert.equal(attempts.length, 1);
+      assert.match(job!.message, /委托金额低于合约下限.*Gate 回补未完成.*最小委托量/);
+    }
+    f.hooks.restPlace = () => undefined;
+    f.flags.trackRisk = '';
+    f.flags.blocked = f.flags.capacityFail = false;
+    f.ids.GATE = '10';
+    t.mock.timers.tick(1000);
+    await f.service.tick();
+    assert.equal(f.ledger().owned.BINANCE, '-10', f.ledger().job!.message);
+    assert.equal(f.ledger().job!.done, '10');
+  });
+}
+
+for (const [prior, restored] of [['99990', true], ['0.01', false]] as const) {
+  test('平仓回补沿用本批较低可用额 ' + prior + '，后续释放保证金不放大额度', async t => {
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f, true, () => {
+      f.flags.onMaker = o => {
+        f.flags.asset = prior;
+        f.fill(o, o.qty);
+        f.flags.asset = '100000';
+      };
+    });
+    await f.service.tick();
+    assert.equal(attempts.length, restored ? 2 : 1, f.ledger().job!.message);
+  });
+}
+
+test('平仓回补发单前资产推送收紧，释放单腿额度，不发送买开委托', async t => {
+  let veto: (() => void) | undefined, reserved = 0, released = 0;
+  const f = await exchange(t, undefined, { checkL205(input) {
+    if (!input.reserve || !veto) return;
+    reserved++;
+    veto();
+    return () => { released++; };
+  } });
+  const { attempts } = await closeGap(f);
+  veto = () => f.push('asset', { ...f.asset(), available_balance: '0' });
+  await f.service.tick();
+  assert.deepEqual([reserved, released, attempts.length], [1, 1, 1]);
+  assert.equal(f.ledger().job!.pending, null);
+  assert.equal(f.ledger().owned.GATE, '10');
+});
+
+test('平仓回补审计期间暂停全部开仓，撤销回补权限，保留只减', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  f.hooks.beforeCapacity = async () => {
+    f.hooks.beforeCapacity = async () => {};
+    const s = f.service.readonlyState();
+    await f.service.command('portfolio', { confirm: true, requestId: 'pause-all-close-restore', action: 'pause-opens',
+      bindingVersion: s.bindingVersion, version: s.portfolio!.version }, 'session');
+  };
+  await f.service.tick();
+  assert.equal(f.ledger().job!.autoResume!.restoreClose, undefined, f.ledger().job!.message);
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts.every(o => o.text.startsWith('koru-br-')));
+});
+
+for (const lost of ['只减', '回补']) {
+  test('平仓回补遇到' + lost + '未决，重启只核原号，不重复下单', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async () => {} });
+    const { attempts } = await closeGap(f);
+    f.flags.missing = 'FOK';
+    if (lost === '只减') f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+    await f.service.tick();
+    const pending = f.ledger().job!.pending!;
+    assert.equal(pending.venue, lost === '只减' ? 'BINANCE' : 'GATE');
+    if (lost === '回补') assert.ok(f.ledger().reservation);
+    f.restart();
+    await f.service.tick();
+    assert.equal(f.ledger().job!.pending!.text, pending.text);
+    f.flags.missing = '';
+    t.mock.timers.tick(1000);
+    await f.service.tick();
+    const settled = f.ledger();
+    assert.equal(settled.job!.pending, null, settled.job!.message);
+    assert.equal(settled.job!.done, lost === '只减' ? '10' : '9.8');
+    assert.ok(new D(settled.owned.GATE).plus(settled.owned.BINANCE).isZero());
+    assert.equal(attempts.length, lost === '只减' ? 1 : 2);
+    assert.equal(settled.reservation, undefined);
+  });
+}
+
+test('平仓回补连续拒单，同一已平进度只尝试三次买开，重启不重置预算', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  f.hooks.restPlace = o => {
+    attempts.push(o);
+    return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 422 });
+  };
+  for (let i = 0; i < 5; i++) {
+    if (i === 3) f.restart();
+    await f.service.tick();
+    t.mock.timers.tick(1000);
+  }
+  assert.deepEqual(attempts.map(o => o.symbol.split('_')[0]),
+    ['BINANCE', 'GATE', 'BINANCE', 'GATE', 'BINANCE', 'GATE', 'BINANCE', 'BINANCE']);
+  assert.equal(f.ledger().job!.autoResume!.restoreClose!.sent, 3);
+  assert.equal(f.ledger().job!.autoResume!.attempts, 5);
+  assert.match(f.ledger().job!.message, /已达回补上限/);
+});
+
+test('平仓回补三次配平但没有新增已平量，停止续批，防止原地反复卖出又买开', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  f.flags.denied = 'IOC';
+  for (let i = 0; i < 15 && f.ledger().job!.autoResume; i++) {
+    t.mock.timers.tick(2000);
+    await f.service.tick();
+  }
+  const { job, owned } = f.ledger();
+  assert.equal(job!.autoResume, undefined, job!.message);
+  assert.match(job!.message, /已配平.*回补上限/);
+  assert.deepEqual(attempts.filter(o => o.text.startsWith('koru-bh-')).map(o => o.qty), ['0.2', '10', '10']);
+  assert.equal(job!.done, '9.8');
+  assert.deepEqual(owned, { GATE: '10.2', BINANCE: '-10.2', OKX: '0' });
+});
+
+test('平仓回补遇到 L205 否决或平仓核仓时的低可用额度，不发送 Gate 新开仓', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let attemptsToReserve = 0, deny = false;
+  const f = await exchange(t, undefined, { checkL205(input) {
+    if (deny && input.reserve) {
+      attemptsToReserve++;
+      throw new Error('L205 busy');
+    }
+  } });
+  const { attempts } = await closeGap(f);
+  deny = true;
+  await f.service.tick();
+  assert.equal(attemptsToReserve, 1);
+  assert.equal(attempts.length, 1);
+  deny = false;
+  let reads = 0;
+  f.hooks.beforeAccount = async () => { f.flags.margin = ++reads === 1 ? '0.01' : '100000'; };
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts.every(o => o.text.startsWith('koru-br-')), f.ledger().job!.message);
+  assert.equal(reads, 2);
+  assert.equal(f.ledger().job!.autoResume!.restoreClose!.sent, 0);
+});
+
 // 只看批次结束时两腿是否配平，便于用同一份用例对比不同版本的残腿数。
 for (const [fault, count] of [
   ...[1, 2, 3, 4, 5, 6, 7, 8].map(n => ['asset', n] as const),

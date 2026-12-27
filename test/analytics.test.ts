@@ -985,6 +985,55 @@ test('回归[P1-3]：DEX 实盘 tradedMore 数组截断识别与执行质量残�
   assert.equal(liveExec30d.residualLegRate, null);
 });
 
+test('MEV 失联、协议不兼容或完整状态过期时，旧快照不再进入当前归因和执行质量', async () => {
+  for (const worker of [
+    { status: 'degraded', stale: true },
+    { status: 'offline', stale: false },
+    { status: 'incompatible', stale: false },
+  ]) {
+    const collectors = {
+      now: () => NOW_MS,
+      mevState: () => ({
+        setup: { stage: 'ready', remote: true }, worker,
+        tokens: [{ symbol: 'WETH', priceUsd: 3_000 }],
+        transactions: [{ createdAt: NOW_MS - 1000, status: 'success', profitUsd: 10, feeEth: 0.001, bribeEth: 0 }],
+      }),
+    };
+    const attr = await collectPnlAttribution(collectors, '7d');
+    const quality = await collectExecutionQuality(collectors, '7d');
+    for (const report of [attr, quality]) {
+      assert.ok(report.dataQuality.missingSources.includes('mev'));
+      const row = report.modules.find(m => m.module === 'mev')!;
+      assert.equal(row.enabled, true);
+      assert.equal(row.dataQuality, 'unavailable');
+    }
+    assert.equal(attr.modules.find(m => m.module === 'mev')!.netPnlUsd, null);
+    assert.equal(attr.totals.netPnlUsd, null);
+    assert.equal(quality.modules.find(m => m.module === 'mev')!.orderCount, null);
+  }
+});
+
+test('MEV 账单缺项只撤下相关字段，零金额仍是有效证据', async () => {
+  async function report(feeEth: unknown, bribeEth: unknown, status = 'success') {
+    const result = await collectPnlAttribution({
+      now: () => NOW_MS,
+      mevState: () => ({
+        worker: { status: 'online', stale: false }, tokens: [{ symbol: 'WETH', priceUsd: 3_000 }],
+        transactions: [{ createdAt: NOW_MS - 1000, status, profitUsd: 10, feeEth, bribeEth }],
+      }),
+    }, '7d');
+    const row = result.modules.find(m => m.module === 'mev')!;
+    return [row.grossPnlUsd, row.feesUsd, row.netPnlUsd, row.winRate];
+  }
+  // 已扣贿赂利润 $10。Gas 0.001 ETH = $3，贿赂 0.002 ETH = $6。
+  assert.deepEqual(await report(null, 0.002), [16, null, null, null]);
+  assert.deepEqual(await report('invalid', 0.002), [16, null, null, null]);
+  assert.deepEqual(await report(-0.001, 0.002), [16, null, null, null]);
+  assert.deepEqual(await report(0.001, null), [null, null, 7, 1]);
+  assert.deepEqual(await report(null, null, 'reverted'), [0, null, null, null]);
+  assert.deepEqual(await report(0, 0), [10, 0, 10, 1]);
+});
+
 test('回归[P1-7]：MEV 成功含贿赂不重复扣减、回滚扣 Gas 计负收益，且缺 WETH 现价留空', async () => {
   const mixed = await collectPnlAttribution({
     now: () => NOW_MS,

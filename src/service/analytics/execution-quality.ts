@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
   boundedLocalRead,
+  currentMevState,
   errorSummary,
   finiteNum,
   isObj,
@@ -631,7 +632,7 @@ function collectMevExec(
   }
   let raw: unknown;
   try {
-    raw = collectors.mevState();
+    raw = currentMevState(collectors.mevState());
   } catch (error) {
     missingSources.push('mev');
     return emptyExec('mev', 'MEV 原子套利', '#/mev', true, 'unavailable', [

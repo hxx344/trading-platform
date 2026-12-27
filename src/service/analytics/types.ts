@@ -322,6 +322,17 @@ export type JsonObj = Record<string, unknown>;
 export const isObj = (value: unknown): value is JsonObj =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// 远端 Worker 失联后仍可提供上次完整画面，供排障使用。两张统计表必须同步撤下该快照。
+export function currentMevState(raw: unknown): unknown {
+  if (isObj(raw) && isObj(raw.worker)) {
+    const { stale, status } = raw.worker;
+    if (stale === true || status === 'offline' || status === 'incompatible') {
+      throw new Error('远端 Worker 已断联、协议不兼容或状态过期，等待新的完整状态');
+    }
+  }
+  return raw;
+}
+
 export const finiteNum = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
 

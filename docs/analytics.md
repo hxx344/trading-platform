@@ -1,5 +1,11 @@
 # 策略级归因分析、组合绩效与统一执行质量（`#/analytics`，R3，回滚版本 `v0.334.2`）
 
+## MEV 账单与远端快照（2026-12-28，R2，回滚 v0.396.0）
+
+- `src/service/analytics/{types,pnl-attribution,execution-quality}.ts` 共用远端状态检查。失联、协议不兼容或完整快照过期时，在归因与执行质量中保留已启用标记，将 MEV 列入缺失来源并撤下旧数字。完整快照仍有效的短暂降级不受影响。
+- Gas 缺失时费用、净利和胜率留空，可独立计算的毛利仍展示。成功回执只缺贿赂金额时毛利与费用留空，已扣贿赂的链上利润仍可减去已知 Gas 计算净利。明确的零金额不要求现价。
+- 仅调整只读统计与导出。交易、回执同步、Worker 协议和原账本均不变。回退后需注意失联缓存及缺费旧记录可能高估净利。
+
 ## 钱包起点回补与 Apyx 成本重算（2026-12-26，R2，回滚 v0.388.1）
 
 - 绩效归因从钱包最早的相关历史重采 Ethereum 流水，核对 BSC 对端。统计时段只筛选入账事件。交易所的可用历史和钱包分开提示。保留现有 React 卡片、同步进度表和本地导出，1280 与 390 宽度用替身页面核对，无新增浏览器外连。
@@ -187,7 +193,7 @@ STRC 复用同修订且连续授权的资产零仓样本。资产仓位表增加
 | `apyx-flash-loop` | `apyx.views.flashLoop.stateView()` + `historyView()` | 实盘 `netPnlUsd` (`realizedPnlUsdc`), `feesUsd` (`hedgeFeeUsdc`), `grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | USDC 按 1:1 折算 USD；链上 ETH Gas 未折算并入 `feesUsd`；`fundingUsd`、`slippageUsd` 为 `null` |
 | `options` | `options.views.performance()` (`groups`) | `netPnlUsd` (`netPnl`), 开平仓/交割费完整时的 `feesUsd`/`grossPnlUsd`, `tradeCount`, `winRate` | 期权无永续资金费（`fundingUsd: null`），无滑点账本（`slippageUsd: null`），无模拟盘 |
 | `fundingbook` | `fundingbook.views.state()` (`book`, `rounds[]`) | `grossPnlUsd` (`realized`), `feesUsd` (`fees`), `fundingUsd` (`funding`), `netPnlUsd`, `tradeCount` (`rounds.length`) | `paperOnly: true`（纯模拟盘自开账累计，非按窗口切片），**不计入实盘合计**；滑点与手续费合并在 `feesUsd` |
-| `mev` | `mev.views.state()` (`transactions`, `opportunities`, `tokens`) | 成功交易 `tx.profitUsd` 链上已扣 `bribeEth`，按 `gross = profitUsd + bribeEth*px`、`fees = (feeEth + bribeEth)*px`、`net = profitUsd - feeEth*px` 保持 `gross - fees === net`（`reverted` 记 `gross=0, fees=feeEth*px, net=-fees`）；`paperVsLive` (`opportunities` vs `transactions`) | 无 WETH 现价时无法折算非零 Gas/Bribe，对应金额项为 `null`；`fundingUsd`、`slippageUsd` 为 `null` |
+| `mev` | `mev.views.state()` (`transactions`, `opportunities`, `tokens`) | 成功交易 `tx.profitUsd` 链上已扣 `bribeEth`，按 `gross = profitUsd + bribeEth*px`、`fees = (feeEth + bribeEth)*px`、`net = profitUsd - feeEth*px` 保持 `gross - fees === net`（`reverted` 记 `gross=0, fees=feeEth*px, net=-fees`）；`paperVsLive` (`opportunities` vs `transactions`) | Gas、贿赂金额缺失或非零金额缺少 WETH 现价时，相应字段为 `null`。`fundingUsd`、`slippageUsd` 为 `null` |
 | `dex-live` | DEX IPC `GET live` (`noFetch: true`) | 按 `id` 合并去重 `trades` 与 `tradedMore: LivePosition[]` 并剔除零成交 `not_filled` 记录，输出 `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；当 `totals.trades` 大于视图保留数（最多 50 笔有成交）时标明截断 |
 | `dex-scalp` | DEX IPC `GET scalp/profit?hours=<h>&points=0` | `grossPnlUsd`, `feesUsd`（扣返佣净费）, `netPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`all` 传 `hours=0` 查全量保留窗口（最多 90 天）；`scalp/telemetry` 最多保留 14 天（336h） |
 | `dex-maker` | DEX IPC `GET maker` (`trades`) | 实盘 `grossPnlUsd`, `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null` |

@@ -11,6 +11,7 @@ import { parsePage, type PageCursor } from '../../contracts.ts';
 import { createLegsReader, readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
   boundedLocalRead,
+  currentMevState,
   errorSummary,
   finiteNum,
   isObj,
@@ -899,7 +900,7 @@ function collectMevAttribution(
   }
   let raw: unknown;
   try {
-    raw = collectors.mevState();
+    raw = currentMevState(collectors.mevState());
   } catch (error) {
     missingSources.push('mev');
     return emptyRow('mev', 'MEV 原子套利', '#/mev', true, false, 'unavailable', [
@@ -935,6 +936,12 @@ function collectMevAttribution(
   // 为保持 gross - fees === net 恒等式：
   //   success: gross = profitUsd + bribeEth*px, fees = (feeEth + bribeEth)*px, net = profitUsd - feeEth*px
   //   reverted: gross = 0, fees = feeEth*px, net = -feeEth*px
+  const ethCostUsd = (amount: unknown): number | null => {
+    const value = parseDecimalNum(amount);
+    if (value === null || value < 0) return null;
+    if (value === 0) return 0;
+    return ethPriceUsd === null ? null : finiteNum(value * ethPriceUsd);
+  };
   let liveCount = 0;
   let grossSum = 0;
   let feesSum = 0;
@@ -953,10 +960,8 @@ function collectMevAttribution(
     if (!inWindow(ts, windowStartMs, collectors.now!())) continue;
     liveCount += 1;
 
-    const feeEth = Math.abs(parseDecimalNum(tx.feeEth) ?? 0);
-    const bribeEth = status === 'success' ? Math.abs(parseDecimalNum(tx.bribeEth) ?? 0) : 0;
-    const feeUsd = feeEth === 0 ? 0 : (ethPriceUsd !== null ? feeEth * ethPriceUsd : null);
-    const bribeUsd = bribeEth === 0 ? 0 : (ethPriceUsd !== null ? bribeEth * ethPriceUsd : null);
+    const feeUsd = ethCostUsd(tx.feeEth);
+    const bribeUsd = status === 'success' ? ethCostUsd(tx.bribeEth) : 0;
 
     if (status === 'reverted') {
       if (feeUsd !== null) {
@@ -965,6 +970,7 @@ function collectMevAttribution(
       } else {
         allFeesKnown = false;
         allNetKnown = false;
+        winsMeasurable = false;
       }
       continue;
     }
@@ -1025,7 +1031,7 @@ function collectMevAttribution(
     '仅统计近期已落盘交易明细（transactions）；成功交易 profitUsd 链上已扣贿赂，按 gross=profit+bribe、fees=gas+bribe、net=profit-gas 还原恒等式；无资金费与独立滑点账本',
   ];
   if (hasLive && (!allFeesKnown || !allNetKnown || !allGrossKnown)) {
-    notes.push('缺少 WETH 美元现价或利润明细，无法完整折算链上 Gas/Bribe（ETH），相关金额项如实留空');
+    notes.push('WETH 美元现价、利润或 Gas/Bribe 明细不全，相关金额项留空');
   }
   if (!hasLive && obsCount > 0) {
     notes.push(`窗口内无实盘上链交易（仅观察模式发现 ${obsCount} 笔机会）`);

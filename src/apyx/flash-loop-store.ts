@@ -1013,11 +1013,12 @@ export class ApyxFlashLoopStore {
    */
   liveRealizedBetween(from: number, until: number): DailyRealizedRow {
     return dailyRealizedRow(this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usdc) AS unpriced,
-        COUNT(CASE WHEN COALESCE(first_closed_at, 0) < ? THEN 1 END) AS reclosed, COALESCE(SUM(realized_pnl_usdc), 0) AS net,
+        COUNT(CASE WHEN COALESCE(first_closed_at, 0) < ? THEN 1 END) + (SELECT COUNT(*) FROM fl_positions WHERE mode = 'live' AND closed_at IS NULL
+          AND first_closed_at >= ? AND first_closed_at < ?) AS reclosed, COALESCE(SUM(realized_pnl_usdc), 0) AS net,
         (SELECT COUNT(*) FROM fl_positions WHERE mode = 'live' AND status <> 'closed' AND closed_at IS NULL
           AND (CAST(closed_collateral_apy_raw AS REAL) > 0 OR CAST(repaid_debt_usdc_raw AS REAL) > 0 OR CAST(unwound_hedge_qty AS REAL) > 0)) AS exiting
       FROM fl_positions WHERE mode = 'live' AND status IN ('closed', 'attention') AND closed_at >= ? AND closed_at < ?`)
-      .get(from, from, until));
+      .get(from, from, until, from, until));
   }
 
   // ---- Onchain Txs (L095 / L212 / L213) ----

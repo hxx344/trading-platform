@@ -667,6 +667,7 @@ export function dailyRealized(input: PerformanceInput, from: number, until: numb
   const notes: string[] = [];
   const unassigned = unassignedTimes.filter(within).length;
   if (unassigned) notes.push(`当日有 ${unassigned} 笔平仓成交无法归属到组合，未计入`);
+  if (!input.positions && expectedPositions.size) notes.push('持仓读数过期，无法核对是否有未入账的平仓');
   if (input.positions) for (const [key, qty] of expectedPositions) {
     const live = sum(input.positions.filter(position => legKey(position.symbol, position.side) === key).map(position => exact(position.size)));
     if (live + EPS < qty) { notes.push('持仓少于成交台账，可能有未入账的平仓'); break; }

@@ -12,7 +12,7 @@ export interface DailyRealizedRow {
   settled: number;
   /** 区间内已结清但没有净额的仓位数。 */
   unpriced: number;
-  /** 区间内的结清时刻不是首次结清，或首次结清时刻无法核实的仓位数。 */
+  /** 区间内的结清时刻不是首次结清、首次结清时刻无法核实，或区间内结清后又被重开的仓位数。 */
   reclosed: number;
   net: number;
   /** 还没结清但已有退出成交的实盘仓位数，不限区间。 */
@@ -34,7 +34,7 @@ export function dailyRealizedView(from: number, until: number, read: (from: numb
   }
   if (![row.settled, row.unpriced, row.reclosed, row.exiting].every(Number.isFinite)) return missing('当日净额查询结果不完整');
   if (row.unpriced > 0) return missing(`当日有 ${row.unpriced} 笔已结清仓位缺少净额`);
-  if (row.reclosed > 0) return missing(`当日有 ${row.reclosed} 笔仓位曾在更早日期结清或首次结清时间不明，净额可能含往日盈亏`);
+  if (row.reclosed > 0) return missing(`当日有 ${row.reclosed} 笔仓位曾在更早日期结清、结清后被重开或首次结清时间不明，净额无法归到当日`);
   if (!Number.isFinite(row.net)) return missing('当日净额不是有效数值');
   const net = Math.round(row.net * 100) / 100;
   if (row.exiting > 0) {

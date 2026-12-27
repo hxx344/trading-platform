@@ -65,6 +65,19 @@ test('MEV 离线、旧 Worker 和跨日快照均不当作零', async () => {
   assert.equal((await collectDailyLoss(state({ setup: { stage: 'none' } }), START, NOON)).sources.length, 0);
 });
 
+test('引擎给出净额但声明不完整时标部分，亏损照计', async () => {
+  const dailyLoss = { dayStartMs: START, netUsd: -80, complete: false, note: '另有 1 笔交易等待最终确认' };
+  const collectors = {
+    mevState: () => ({ setup: { stage: 'ready' }, dailyLoss }),
+    dex: { readLive: async () => ({ dailyLoss }), readMaker: async () => ({ dailyLoss: { ...dailyLoss, netUsd: null } }) },
+  } as unknown as PnlAttributionCollectors;
+  const { sources } = await collectDailyLoss(collectors, START, NOON);
+  const of = (module: string) => { const s = sources.find(item => item.module === module)!; return [s.coverage, s.netUsd, s.note]; };
+  assert.deepEqual(of('mev'), ['partial', -80, dailyLoss.note]);
+  assert.deepEqual(of('dex-live'), ['partial', -80, dailyLoss.note]);
+  assert.deepEqual(of('dex-maker'), ['missing', null, dailyLoss.note]);
+});
+
 test('DEX 使用完整当日字段，且不请求顺势短线七天汇总', async () => {
   let scalpReads = 0;
   const collectors = {

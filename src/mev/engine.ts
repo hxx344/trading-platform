@@ -965,6 +965,8 @@ export function createMevEngine({
       if (part === null || !Number.isFinite(part)) return unknown(`缺少 ${tokens.get(address)?.symbol ?? address} 的美元价格，当日净额无法折算`);
       netUsd += part;
     }
+    const confirming = store.openTxs().filter(tx => tx.block !== null).length;
+    if (confirming > 0) return { dayStartMs, netUsd, complete: false, note: `另有 ${confirming} 笔交易已上链，等待最终确认，利润与手续费未计入` };
     return { dayStartMs, netUsd, complete: true, note: null };
   }
 

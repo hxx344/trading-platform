@@ -203,8 +203,8 @@ test('熔断期间拒绝新的开仓任务且不发单，平仓任务照常做�
 });
 
 /** 名义组合走通用分批执行，也支持人工修复单腿。 */
-async function koreaFixture(t: TestContext) {
-  const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x')!;
+async function koreaFixture(t: TestContext, presetId = 'bn-koru-gate-ewy-3x') {
+  const pair = PAIR_PRESETS.find(p => p.id === presetId)!;
   const koru = pair.legA.symbol, ewy = pair.legB.symbol;
   const dir = makeTempDir('tp-breaker-ewy-');
   // 常规交易时段，调仓只在此时段放行。
@@ -328,4 +328,20 @@ test('CrossEx：自动调仓持续熔断只记录等待，不生成 pending 或�
   assert.equal(later.rebalance?.lastResult?.at, at, '原因未变化时不重复更新记录');
   assert.equal(f.notices.length, notices, '跨过原 5 分钟周期后仍不重复告警');
   assert.equal(f.orders.length, sent);
+});
+
+test('CrossEx：普通组合自动调仓遇到熔断也写明等待原因，不生成委托', async t => {
+  const f = await koreaFixture(t, 'bn-koru-okx-ewy-3x');
+  await f.run(200);
+  assert.equal((await f.job()).status, 'completed', (await f.job()).message);
+  const configured = await f.service.state('BINANCE');
+  await f.command('rebalance-config', { activePair: configured.activePair, bindingVersion: configured.bindingVersion, revision: configured.revision,
+    config: { enabled: true, mode: 'interval', intervalMin: 5 } });
+  f.flags.block = OPEN;
+  f.flags.ewy = '40';
+  const sent = f.orders.length;
+  await f.run(31);
+  const { rebalance } = await f.service.state('BINANCE');
+  assert.match(rebalance?.lastResult?.message ?? '', /当日亏损熔断.*未生成调仓委托/, JSON.stringify(rebalance));
+  assert.deepEqual([rebalance?.pending, f.orders.length], [null, sent]);
 });

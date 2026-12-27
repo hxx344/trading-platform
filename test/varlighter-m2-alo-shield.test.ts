@@ -874,6 +874,51 @@ describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {
     }
   });
 
+  test('实盘平仓成交写库失败：当日净额标不完整，恢复后补写且只计一次', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const pairKey = 'lighter:NVDA|entropy:NVDA';
+      rig.engine.updateConfig({ on: true, mode: 'live', pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0 } } });
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      const placed = rig.placedAloCalls[0]!;
+      await rig.engine.onHlUserFill(parseHlUserFillItem({
+        tid: 91001, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(placed.order.limit), sz: String(placed.order.qty),
+        side: placed.order.side === 'buy' ? 'B' : 'A', time: rig.now(),
+      }, rig.now())!);
+      await rig.engine.waitLiveIdle();
+      assert.equal(rig.engine.positions().length, 1);
+      assert.equal(rig.engine.view({ touch: false }).dailyLoss.complete, true);
+
+      const origTx = rig.store.writeLiveTransaction.bind(rig.store);
+      let failWrites = false;
+      rig.store.writeLiveTransaction = ((fn: () => unknown) => {
+        if (failWrites) throw new Error('模拟磁盘满 SQLITE_FULL');
+        return origTx(fn as () => void);
+      }) as typeof rig.store.writeLiveTransaction;
+      // 快腿成交回来之后才开始写不进库。
+      rig.setHedgePlaceImpl(async (_venue, order) => {
+        failWrites = true;
+        return { kind: 'done', filledQty: order.qty, avgPrice: 210, note: '成交', confirmAt: rig.now(), confirmSource: 'sync' };
+      });
+      await assert.rejects(rig.engine.closeLivePosition(pairKey, 'margin_guardian'), /SQLITE_FULL/);
+      assert.equal(rig.engine.positions().length, 0);
+      const lost = rig.engine.view({ touch: false }).dailyLoss;
+      assert.deepEqual([lost.netUsd, lost.complete], [null, false]);
+
+      failWrites = false;
+      rig.engine.tick();
+      await rig.engine.waitLiveIdle();
+      const saved = rig.engine.view({ touch: false });
+      assert.equal(saved.dailyLoss.complete, true, saved.dailyLoss.note ?? '');
+      assert.ok(saved.dailyLoss.netUsd! < -5);
+      assert.ok(Math.abs(saved.dailyLoss.netUsd! - saved.todayNetUsd) < 1e-6);
+      assert.equal(rig.store.makerTradesRecent(0, rig.now() + 1, pairKey, 10).length, 1);
+    } finally {
+      rig.cleanup();
+    }
+  });
+
   test('R3 失败路径 2（alo_rejected）：ALO 触盘被拒安全闭环，不触发快腿误对冲且立即释放配对锁', async () => {
     const rig = createLiveTestRig();
     try {

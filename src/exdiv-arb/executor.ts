@@ -434,6 +434,8 @@ export interface ExDivEngineOptions {
   externalOilConflicts?: (symbols: readonly string[], action?: 'open' | 'close') => string[];
   /** 平台级 L205 跨策略名义配额仲裁（实盘开仓预览只读校验、确认原子预留并返回释放回调；平仓豁免）。 */
   checkL205Quota?: (input: ExDivL205QuotaCheck) => (() => void) | void;
+  /** 平台亏损熔断；CrossEx 自动规则在生成预览前读取，下单前的最终检查仍由 CrossEx 完成。 */
+  openGate?: () => { message: string } | null;
   /** 远端 Binance L205 冲突检查（检查账户远端持仓与挂单，排除本模块自有在持合约；读取失败时返回阻塞原因 fail-closed）。 */
   remoteOilConflicts?: (symbols: readonly string[], ownLiveSymbols: ReadonlySet<string>, signal: AbortSignal) => Promise<string[]>;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
@@ -712,7 +714,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     if (nowMs < expiresAt && !store.wasAlertSentRecently(key, 4 * 3600000, nowMs)) {
       handoffDedupAlert({ category: 'exdiv-arb-progress', key, text, nowMs, expiresAt, opportunityGated: true });
     }
-  }, options.fetchImpl);
+  }, options.fetchImpl, options.openGate);
   const nativeDisabled = () => new ContractError(409, 'crossex_only', '实盘仅可通过 CrossEx，旧实仓请按原单核对并人工交接');
   const previews = new Map<string, CheckedPreview>();
   const rebalancePreviews = new Map<string, CheckedRebalancePreview>();

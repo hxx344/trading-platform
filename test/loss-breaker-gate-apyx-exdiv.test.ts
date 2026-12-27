@@ -1,5 +1,6 @@
 // 熔断闸门在除息与 Apyx 真实执行入口的行为：新开仓不留单、不发送，首腿成交后的对冲与恢复照常。
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { AbiCoder, Wallet } from 'ethers';
@@ -225,7 +226,7 @@ function crossQuote(leg: LegSpec, at: number): Quote {
   };
 }
 
-async function crossFixture(t: TestContext) {
+async function crossFixture(t: TestContext, options: { gateRules?: boolean } = {}) {
   const ws = workspace(t, 'tp-breaker-exdiv-cx-'), { dir } = ws;
   const clock = { now: CROSS_START }, now = () => clock.now;
   const b = breaker(ws, now);
@@ -274,6 +275,7 @@ async function crossFixture(t: TestContext) {
   engine = createExDivEngine({
     store, crossEx: () => cx, now, hlClient, accounts: createExDivAccounts({ dataDir: dir, hlClient }), feed: dividendFeed(now),
     checkL205Quota: b.l205.exdivQuotaCheck,
+    ...(options.gateRules ? { openGate: () => b.gate.block } : {}),
     fetchImpl: async url => {
       const ticker = String(url).includes('SQQQ') ? 'SQQQ' : 'TQQQ';
       return new Response(`Date,ProShares Name,Ticker,NAV,Prior NAV\n12/${requiredNavDay(now()).slice(-2)}/2026,Test,${ticker},${ticker === 'SQQQ' ? 40 : 54},40`);
@@ -290,10 +292,15 @@ async function crossFixture(t: TestContext) {
     ...b, clock, store, desk, sent, positions, hooks, get cx() { return cx; }, job: () => cx.readonlyState().job,
     preview: () => desk.preview(body, 'session'),
     start: (previewId: string, requestId: string) => cx.command('start', { previewId, requestId, mode: 'fok', confirm: true }, 'session'),
-    armRule() {
+    rule: () => store.getAutoRuleByEvent(crossEvent.id)!,
+    commands() {
+      const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
+      try { return rows(db, 'commands'); } finally { db.close(); }
+    },
+    armRule(maxTotalNotionalUsd = 1000) {
       store.upsertAutoRule({ eventId: crossEvent.id, id: 'r', enabled: true, mode: 'live', entryTerms: autoEntryTerms(crossEvent),
         entryLeadMinutes: 4320, entryStopBeforeMinutes: 5, minNetYieldBp: 1, maxNegFundingBp: 50, sliceNotionalUsd: 1000,
-        maxTotalNotionalUsd: 1000, exitAfterCutoffMinutes: 15, confirmUnverifiedExemption: false, lastAction: null, lastError: null,
+        maxTotalNotionalUsd, exitAfterCutoffMinutes: 15, confirmUnverifiedExemption: false, lastAction: null, lastError: null,
         lastEvaluatedAt: null, updatedAt: now(), crossAuthorization: desk.authorize(crossEvent, { ...body, token: '' }) });
     },
     restart() { cx.close(); cx = open(); },
@@ -322,6 +329,56 @@ test('除息正式入口：预览后触发熔断，手动确认与自动规则�
   assert.equal(f.job()?.status, 'completed', JSON.stringify({ job: f.job(), rule: f.store.getAutoRuleByEvent(crossEvent.id), meta: f.store.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'cross-owner/%'").all() }));
   assert.equal(f.sent.length, 2);
   assert.equal(f.store.getAutoRuleByEvent(crossEvent.id)?.lastError, null);
+});
+
+test('除息自动规则：熔断拒绝后错误被其他原因覆盖，解除后仍能开仓', async t => {
+  const f = await crossFixture(t);
+  f.armRule();
+  f.trip();
+  await f.desk.refresh(signal);
+  assert.ok(f.gate.refusals > 0, '拒绝须发生在 CrossEx 受理处');
+  f.store.upsertAutoRule({ ...f.rule(), lastError: '预计净收益未达到规则要求' });
+  f.reset();
+  await f.desk.refresh(signal);
+  await f.cx.tick();
+  assert.equal(f.job()?.status, 'completed', f.rule().lastError ?? '');
+  assert.equal(f.sent.length, 2);
+});
+
+test('除息自动规则：持有首批时第二批被熔断拒绝，到期仍自动退出', async t => {
+  const f = await crossFixture(t);
+  f.armRule(2000);
+  await f.desk.refresh(signal);
+  await f.cx.tick();
+  assert.equal(f.sent.length, 2, f.rule().lastError ?? '');
+  f.trip();
+  await f.desk.refresh(signal);
+  await f.cx.tick();
+  assert.ok(f.gate.refusals > 0);
+  assert.equal(f.sent.length, 2);
+  f.store.upsertAutoRule({ ...f.rule(), lastError: '预计净收益未达到规则要求' });
+  // 错误被覆盖后再试一次，占用标记不能因编号冲突留下。
+  await f.desk.refresh(signal);
+  f.clock.now = crossEvent.cutoffUtcMs + 16 * 60_000;
+  await f.desk.refresh(signal);
+  await f.cx.tick();
+  assert.equal(f.sent.length, 4, f.rule().lastError ?? f.job()?.message);
+  assert.ok(f.sent.slice(2).every(i => i.reduceOnly));
+});
+
+test('除息自动规则：熔断持续时在生成预览前拦下，不逐轮留下拒绝记录，解除后自动开仓', async t => {
+  const f = await crossFixture(t, { gateRules: true });
+  f.armRule();
+  f.trip();
+  const before = f.commands();
+  for (let i = 0; i < 5; i++) { f.clock.now += 3_000; await f.desk.refresh(signal); await f.cx.tick(); }
+  assert.match(f.rule().lastError!, /当日亏损熔断/);
+  assert.deepEqual([f.commands(), f.gate.refusals, f.job(), f.sent.length], [before, 0, null, 0]);
+  f.reset();
+  await f.desk.refresh(signal);
+  await f.cx.tick();
+  assert.equal(f.job()?.status, 'completed', f.rule().lastError ?? '');
+  assert.equal(f.sent.length, 2);
 });
 
 test('除息正式入口：首腿成交后触发熔断，第二腿照常完成', async t => {

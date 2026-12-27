@@ -220,6 +220,32 @@ test('reconcile never discards accepted evidence without a venue ID or with a co
   }
 });
 
+for (const filled of [false, true]) {
+  test(`L039 四腿查无跨窗迟到：${filled ? '实际成交按原号入账' : '确实未创建须等窗后复查'}`, async t => {
+    const f = fixture(t);
+    f.h.behavior.placeMode = () => filled ? 'fill' : 'timeout_5xx';
+    f.mock.fetch = async (url, init) => {
+      const response = await f.h.fetch(url, init);
+      return url.includes('/place-order') ? Response.json({ code: '50001' }, { status: 503 }) : response;
+    };
+    assert.equal((await f.execute()).status, 'uncertain');
+    f.h.venues.bitget.positions = [];
+    f.h.behavior.queryMode = () => 'not_found';
+    for (let i = 0; i < 2; i++) assert.equal((await f.reconcile()).status, 'still_working');
+    f.h.advance(119_000);
+    f.h.behavior.queryMode = () => { f.h.advance(2_000); return 'not_found'; };
+    assert.equal((await f.reconcile()).status, 'still_working');
+    assert.equal(f.read().status, 'uncertain');
+    assert.equal(f.store.listUnresolvedOrders().length, 1);
+    assert.equal(f.owned(), '0');
+    f.h.behavior.queryMode = () => 'normal';
+    assert.equal((await f.reconcile()).status, filled ? 'settled' : 'cleared');
+    assert.equal(f.owned(), filled ? '10' : '0');
+    assert.equal(f.read().bookedFilledQty, filled ? '10' : '0');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
 test('L039 cannot clear a miss against a mismatched position or an active pending order', async t => {
   const f = fixture(t);
   f.h.behavior.placeMode = () => 'timeout_5xx';

@@ -1967,7 +1967,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const knownId = entry.orderId || archive?.orderId;
     if (id && knownId && id !== knownId) {
       if (!entry.conflictingOrderId) {
-        Object.assign(entry, { orderSeen: true, orderId: knownId, conflictingOrderId: id });
+        Object.assign(entry, { orderSeen: true, orderId: knownId, conflictingOrderId: id, terminal: false, status: 'unknown' });
         archivedQuantities = null;
         save();
       }
@@ -2071,6 +2071,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
 
   const linksOf = (task: Task): string[] => [...new Set([...task.links, ...Object.entries(state.journal).filter(([, entry]) => entry.taskId === task.id).map(([link]) => link)])];
 
+  function orderHooks(link: string) {
+    return {
+      record: (item: OrderOutcome) => recordOrder(link, item),
+      seen: (id: string) => orderSeen(link, id),
+      confirmTerminal: (item: OrderOutcome) => confirmTerminal(link, state.journal[link]!, item),
+      sleep, log,
+    };
+  }
+
   async function runLeg(task: Task, leg: PlanLeg, link: string): Promise<OrderOutcome> {
     checkStop(task);
     const row = rowOf(leg.symbol);
@@ -2085,10 +2094,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       now, deadline: created + settings.orderTimeoutMs, pollMs, timeoutMs: settings.orderTimeoutMs,
       checkStop: () => checkStop(task),
       checkPrice: price => reservePrice(task, link, leg.symbol, price),
-      transmitted: () => transmitted(link), seen: id => orderSeen(link, id),
+      transmitted: () => transmitted(link), ...orderHooks(link),
       pause: ms => pause(task, ms),
-      record: outcome => recordOrder(link, outcome),
-      sleep, log,
     }).finally(() => awaitingFirstSend.delete(link));
   }
 
@@ -2107,9 +2114,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     const outcome = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: leg.qty, link, reduceOnly, tick: row.tick }, {
       checkStop: () => checkStop(task),
       checkPrice: price => reservePrice(task, link, leg.symbol, price),
-      transmitted: () => transmitted(link), seen: id => orderSeen(link, id),
-      record: item => recordOrder(link, item),
-      sleep, log, label: '对手价 IOC',
+      transmitted: () => transmitted(link), ...orderHooks(link), label: '对手价 IOC',
     }).finally(() => awaitingFirstSend.delete(link));
     if (outcome.status === 'filled' || outcome.message) return outcome;
     return { ...outcome, message: outcome.terminal ? `${leg.symbol} 对手价 IOC 只成交 ${outcome.filledQty} / ${leg.qty}，其余已撤销、不补单` : `${leg.symbol} 对手价 IOC 的结果未确认` };
@@ -2131,7 +2136,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const prevFilled = entry.filledQty;
       const hadTimeoutNote = Boolean(entry.message?.includes('跟价超时'));
       const previous: OrderOutcome = { orderId: entry.orderId, status: entry.status, terminal: entry.terminal, filledQty: entry.filledQty, ...(entry.price ? { price: entry.price } : {}) };
-      const confirmed = await reconcileOrder(client, { ...entry, link }, previous, false, { record: item => recordOrder(link, item), seen: id => orderSeen(link, id), sleep, log });
+      const confirmed = await reconcileOrder(client, { ...entry, link }, previous, false, orderHooks(link));
       // A read that failed proves nothing new: the order stays as it ended, and nothing more is sent.
       if (!confirmed.terminal) return { ...outcome, message: '兜底前未能再次读到原订单，未发 IOC 兜底' };
       const refreshedNote = hadTimeoutNote && confirmed.status === 'partial' && cmp(confirmed.filledQty, prevFilled) > 0
@@ -2155,9 +2160,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const ioc = await iocOrder(client, { symbol: leg.symbol, side: leg.side, qty: remaining, link: iocLink, reduceOnly: false, tick: row.tick }, {
         checkStop: () => checkStop(task),
         checkPrice: price => reservePrice(task, iocLink, leg.symbol, price),
-        transmitted: () => transmitted(iocLink), seen: id => orderSeen(iocLink, id),
-        record: item => recordOrder(iocLink, item),
-        sleep, log,
+        transmitted: () => transmitted(iocLink), ...orderHooks(iocLink),
       }).finally(() => awaitingFirstSend.delete(iocLink));
       const filled = add(confirmed.filledQty, ioc.filledQty);
       const status: OrderStatus = !ioc.terminal ? 'unknown' : cmp(filled, leg.qty) === 0 ? 'filled' : isZero(filled) ? 'timeout_cancelled' : 'partial';
@@ -2356,10 +2359,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       return true;
     };
 
+    // A lookup started inside the receive/settlement window cannot prove absence, even if its response arrives later.
+    const pastWindow = () => hedge.lastPossibleSendAt !== null && now() - hedge.lastPossibleSendAt >= missingSettleMs;
     let missing = true, partialCandidate = false;
     for (let attempt = 0; attempt < RECONCILE_CHECKS; attempt++) {
+      if (!pastWindow()) missing = false;
       try {
         const order = await readOrder();
+        if (!pastWindow()) missing = false;
         if (order !== null) {
           missing = false;
           partialCandidate = isHedgeTerminal(order) && order.orderStatus !== 'Filled';
@@ -2371,13 +2378,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
     if (hedge.evidence !== 'conflict') {
       try {
+        if (!pastWindow()) missing = false;
         const empty = await scanFills();
         if (partialCandidate) {
           // A new page can raise the floor or complete an execution. Verify a fresh order after the last page.
           const order = await readOrder();
           if (order !== null && settle(order, true)) return;
         } else if (missing && empty && hedge.reconciliation!.readGuard !== 'interrupted' && !hedge.evidence && !hedge.orderId && isZero(hedge.filledQty) && withinHistory()
-          && hedge.lastPossibleSendAt !== null && now() - hedge.lastPossibleSendAt >= missingSettleMs) {
+          && pastWindow()) {
           finishHedge(task, { status: 'not_sent', message: '下单应答丢失，交易所查无委托及成交，按未下单结算' });
           log(`BTC 永续订单 ${hedge.link} 超过接收时限且查无委托及成交，按未下单结算`);
           return;
@@ -2690,14 +2698,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   // ---- reconciliation --------------------------------------------------------------------------------------------
-  async function confirmRecoveredTerminal(link: string, entry: JournalEntry, outcome: OrderOutcome): Promise<void> {
-    // A full execution reported by the order has no missing remainder. A partial/zero terminal must account for an
-    // in-flight sampler: join its bounded read, and commit against the resulting ledger before the next sampler starts.
+  async function confirmTerminal(link: string, entry: JournalEntry, outcome: OrderOutcome): Promise<void> {
+    // A full order has no remainder. A late fill during the fallback delay can contradict a prior terminal receipt.
     if (cmp(outcome.filledQty, entry.qty) === 0) { recordOrder(link, outcome); return; }
+    if (entry.terminal) saveOrderOutcome(link, entry, { orderId: entry.orderId, status: 'unknown', terminal: false, filledQty: entry.filledQty });
     recordOrder(link, outcome, true);
+    // The live sampler can have started before the cancel. Retry the order after it drains. During recovery
+    // no new order can be sent, so the existing bounded read can be joined as before.
+    if (workers.has(entry.taskId) && executionReads.has(link)) throw new Error('原单成交明细仍在读取，待复核终态');
     confirmingTerminal.add(link);
     try {
       await readExecutions(link, entry);
+      if (exact(outcome.filledQty) !== (archivedByOrder().get(link)?.qty ?? 0n)) throw new Error('委托终态与逐笔成交量未对齐');
       recordOrder(link, outcome);
     } finally { confirmingTerminal.delete(link); }
   }
@@ -2729,7 +2741,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         const results = await Promise.allSettled(pending.map(async ([link, entry]) => {
           const previous: OrderOutcome = { orderId: entry.orderId, status: entry.status, terminal: entry.terminal, filledQty: entry.filledQty, ...(entry.price ? { price: entry.price } : {}) };
           const outcome = await reconcileOrder(client, { ...entry, link }, previous, true, {
-            record: item => recordOrder(link, item), seen: id => orderSeen(link, id), confirmTerminal: item => confirmRecoveredTerminal(link, entry, item), sleep, log,
+            ...orderHooks(link),
             settleMissing: canSettleMissing(link, entry) ? () => settleMissing(link, entry) : undefined,
           });
           recordOrder(link, outcome);

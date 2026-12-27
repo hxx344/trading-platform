@@ -104,7 +104,7 @@ export class FakeOptions {
     return { symbol, markPrice: String(mark), bid1Price: String(mark - 10), ask1Price: String(mark + 10), bid1Size: '5', ask1Size: '5', delta: this.blankDeltaSymbols.has(symbol) ? '' : String(delta), gamma: '0.00001', vega: '20', theta: '-30', markIv: '0.5', volume24h: '10', openInterest: '100' };
   }
 
-  private fill(order: FakeOrder, qty: number, execType = 'Trade'): void {
+  fill(order: FakeOrder, qty: number, execType = 'Trade'): void {
     const done = Number(order.cumExecQty) + qty;
     order.cumExecQty = String(Number(done.toFixed(8)));
     this.executions.push({ execId: `e${++this.seq}`, symbol: order.symbol, side: order.side, orderId: order.orderId, orderLinkId: order.link, execFee: '0.5', feeCurrency: order.symbol.endsWith('-USDT') ? 'USDT' : 'USDC', execPrice: order.price, execQty: String(qty), execTime: String(this.clock()), feeRate: '0.0003', closedSize: '', execType });

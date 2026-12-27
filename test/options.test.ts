@@ -457,11 +457,89 @@ const uncertainIocCancel = (url: URL, init: RequestInit): Response | undefined =
   if (url.pathname === '/v5/order/cancel' && String(JSON.parse(String(init.body)).orderLinkId).startsWith('tpo-ioc-')) return fail(10016, 503);
 };
 
+// The original order's fill list must be available before an IOC can be sent. Fail the IOC's own fill reads.
+const uncertainIocFills = (url: URL) => {
+  if (url.pathname === '/v5/execution/list' && url.searchParams.get('orderLinkId')?.startsWith('tpo-ioc-')) return fail(10016, 503);
+};
+
+test('期权 IOC 兜底：撤单时或等待期间晚到的逐笔先于委托更新，重启后只核原单且不重复补量', async t => {
+  for (const late of [false, true]) await t.test(late ? '等待期间' : '撤单时', async () => {
+    const s = setup({ marketFallback: true, orderTimeoutMs: 1_000 });
+    const symbol = symbolOf(116000, 'C'), key = `${symbol}|Buy`;
+    s.fake.modes.set(symbol, 'rest');
+    const original = () => [...s.fake.orders.values()].find(order => order.symbol === symbol)!;
+    const fillBehindHistory = () => {
+      const order = original();
+      s.fake.fillRemaining(order);
+      // Executions and position already show the fill, but the order history still has the cancellation.
+      Object.assign(order, { status: 'Cancelled', cumExecQty: '0' });
+    };
+    if (!late) s.hooks.reply = (url, init) => {
+      const order = original();
+      if (url.pathname === '/v5/order/cancel' && order && String(init.body).includes(order.link) && order.status === 'New') fillBehindHistory();
+      return undefined;
+    };
+    try {
+      const { started } = await open(s, { minNetIncomeUsd: 0 });
+      if (late) {
+        await until(() => !!original() && s.engine.state().journal[original().link]?.terminal === true);
+        fillBehindHistory();
+      }
+      await finished(s, started.taskId);
+      const order = original(), state = s.engine.state();
+      assert.equal(s.fake.positions.get(key)?.size, 1, '原单已经达到目标 1，允许兜底的数量应为零');
+      assert.equal(s.fake.creates, 2, '只发两条买翼，不补买、不发卖腿');
+      assert.equal(state.tasks[started.taskId]!.status, 'recovery_needed');
+      assert.equal(state.journal[order.link]!.terminal, false);
+      assert.deepEqual(s.store.executions().filter(row => row.orderLinkId === order.link).map(row => row.execQty), [1]);
+      await assert.rejects(s.engine.createPlan({ operation: 'open' }), refused('orders_unresolved'));
+      await s.engine.close();
+      const restarted = s.make(s.store);
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().journal[order.link]!.terminal, false);
+      Object.assign(order, { status: 'Filled', cumExecQty: '1' });
+      await restarted.reconcileOnce();
+      await restarted.reconcileOnce();
+      assert.equal(restarted.state().tracked.sizes[key], '1');
+      assert.equal(restarted.state().tasks[started.taskId]!.status, 'partial');
+      assert.equal(s.fake.creates, 2);
+      await restarted.close();
+    } finally { await s.engine.close(); s.dispose(); }
+  });
+});
+
+test('期权 IOC 兜底：原单逐笔尾页失败或部分明细未齐时不补单，核清后按原号记入半张', async t => {
+  for (const missing of [false, true]) await t.test(missing ? '缺失半张明细' : '尾页读取失败', async () => {
+    const s = setup({ marketFallback: true, orderTimeoutMs: 1_000 });
+    const symbol = symbolOf(116000, 'C');
+    s.fake.modes.set(symbol, 'partial');
+    s.hooks.reply = url => {
+      const link = url.searchParams.get('orderLinkId') ?? '';
+      if (url.pathname !== '/v5/execution/list' || s.fake.orders.get(link)?.symbol !== symbol) return;
+      if (url.searchParams.has('cursor')) return fail(10016, 503);
+      return ok({ category: 'option', list: missing ? [] : s.fake.executions.filter(row => row.orderLinkId === link), nextPageCursor: missing ? '' : 'tail' });
+    };
+    try {
+      const { started } = await open(s, { minNetIncomeUsd: 0 });
+      await finished(s, started.taskId);
+      const order = [...s.fake.orders.values()].find(item => item.symbol === symbol)!;
+      assert.equal(s.engine.state().journal[order.link]!.terminal, false);
+      assert.equal(s.engine.state().tasks[started.taskId]!.status, 'recovery_needed');
+      assert.equal(s.fake.creates, 2);
+      s.hooks.reply = undefined;
+      await s.engine.reconcileOnce();
+      assert.equal(s.engine.state().journal[order.link]!.status, 'partial');
+      assert.equal(s.engine.state().tracked.sizes[`${symbol}|Buy`], '0.5');
+      assert.equal(s.fake.creates, 2);
+    } finally { await s.engine.close(); s.dispose(); }
+  });
+});
+
 test('期权 IOC 兜底：应答丢失仍保存撤单返回的订单号，重启过 121 秒委托和成交查无也不解锁，终态恢复后计入跟踪', async () => {
   const s = setup({ marketFallback: true });
   s.fake.modes.set(symbolOf(116000, 'C'), 'rest');
   s.fake.iocMode = 'lost';
-  s.fake.failExecutions = true;
+  s.hooks.reply = uncertainIocFills;
   const second = openOptionsStore(join(s.dir, 'second.sqlite'));
   try {
     const plan = await s.engine.createPlan({ operation: 'open' });
@@ -503,8 +581,7 @@ test('期权 IOC 的创建和撤单都丢失应答，最终成交查询的前页
   const s = setup({ marketFallback: true });
   s.fake.modes.set(symbolOf(116000, 'C'), 'rest');
   s.fake.iocMode = 'lost';
-  s.fake.failExecutions = true;
-  s.hooks.reply = uncertainIocCancel;
+  s.hooks.reply = (url, init) => uncertainIocFills(url) ?? uncertainIocCancel(url, init);
   try {
     const { started } = await open(s, { minNetIncomeUsd: 0 });
     await finished(s, started.taskId);
@@ -1233,7 +1310,7 @@ test('期权 IOC 兜底延迟重查晚到成交：原单升为满成清除超时
     const [link, timedOutEntry] = wingOf(latePartial)!;
     assert.match(timedOutEntry.message ?? '', /挂买一跟价超时（250 毫秒）未成交，已撤单/);
     const order = latePartial.fake.orders.get(link)!;
-    order.cumExecQty = '0.4';
+    latePartial.fake.fill(order, 0.4);
     order.status = 'PartiallyFilledCanceled';
     await finished(latePartial, started.taskId);
     const task = latePartial.engine.state().tasks[started.taskId]!;

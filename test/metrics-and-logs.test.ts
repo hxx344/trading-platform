@@ -1233,6 +1233,70 @@ test('P1-2 长窗口降采样预警口径回归：7d 降采样不得放大低频
   }
 });
 
+test('日志按进程实例和序号识别，同毫秒长前缀、重启同文与旧进程重读分别处理', async t => {
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => START });
+  t.after(() => serviceLog.close());
+  let instance = 'market-a';
+  const entries: ProcessLogEntry[] = [1, 2].map(seq => ({
+    seq, at: START, source: 'market', level: 'info', text: '同步'.repeat(80) + seq, traceId: 'trace-' + seq,
+  }));
+  const aggregator = createLogAggregator({ serviceLog, remotes: {
+    market: async () => ({ supported: true, instance, items: [...entries].reverse() }),
+    dex: async () => ({ supported: true, items: entries.map(row => ({ ...row, source: 'dex' as const })) }),
+  } });
+  await aggregator.syncRemote({ force: true });
+  await aggregator.syncRemote({ force: true });
+  instance = 'market-b';
+  await aggregator.syncRemote({ force: true });
+  const ids = (source: 'market' | 'dex') => serviceLog.query({ source }).items.map(row => row.traceId);
+  assert.deepEqual(ids('market'), ['trace-2', 'trace-1', 'trace-2', 'trace-1']);
+  assert.deepEqual(ids('dex'), ['trace-2', 'trace-1']);
+});
+
+test('日志来源降为无实例号的旧协议时，序号重置不跳过首批且重读不重复', async t => {
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => START });
+  t.after(() => serviceLog.close());
+  let round = 0;
+  const aggregator = createLogAggregator({ serviceLog, remotes: {
+    market: async ({ since }) => ({ supported: true, ...(round === 0 ? { instance: 'before' } : {}),
+      items: [{ seq: round === 0 ? 90 : 1, at: START + round, source: 'market' as const,
+        text: '行情 ' + round, level: 'info' as const, traceId: null }].filter(row => row.seq > since) }),
+  } });
+  for (round of [0, 1, 1, 2]) await aggregator.syncRemote({ force: true });
+  assert.deepEqual(serviceLog.query({}).items.map(row => row.text), ['行情 2', '行情 1', '行情 0']);
+});
+
+test('行情日志一次新增超过 200 行仍在环内，时钟回退后补读不丢头部', async t => {
+  let at = START;
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => at });
+  t.after(() => serviceLog.close());
+  const ring = createProcessLogRing({ source: 'market', now: () => at });
+  const aggregator = createLogAggregator({ serviceLog, now: () => at, remotes: {
+    market: async opts => ({ supported: true, instance: 'run', items: ring.list(opts) }),
+  } });
+  for (let i = 1; i <= 250; i++) ring.append('事件 ' + i);
+  await aggregator.syncRemote();
+  assert.equal(serviceLog.query({ q: '事件 1', limit: 200 }).items.at(-1)?.text, '事件 1');
+  at -= 60_000;
+  ring.append('校时后');
+  await aggregator.syncRemote();
+  assert.equal(serviceLog.query({}).items[0]?.text, '校时后');
+});
+
+test('控制面同毫秒消息按序号区分和排序，保留不同链路，重叠批次不重复', () => {
+  const rows = toControlLogLines([9, 10, 11].map(seq => ({
+    seq, at: START, level: 'info', source: 'control', traceId: seq === 9 ? 'req-a' : 'req-b', text: '已收到',
+  })));
+  assert.deepEqual(mergeLogRows([], [...rows, ...rows]).map(row => row.id), ['control-11', 'control-10', 'control-9']);
+  assert.deepEqual(buildTraceTimeline(mergeLogRows([], rows)).map(step => step.row.id), ['control-9', 'control-10', 'control-11']);
+  const csv = mergeCsvExportText('id,timestamp,at_ms,source,level,trace_id,text\n', [...rows, ...rows]);
+  assert.deepEqual(csv.trim().split('\n').slice(1).map(line => line.split(',')[0]), ['control-11', 'control-10', 'control-9']);
+  const json = JSON.parse(mergeJsonExportText('{"items":[]}', [...rows, ...rows]));
+  assert.deepEqual(json.items, mergeLogRows([], rows));
+  const criteria = { filter: 'all', source: 'all', q: 'REQ-A', traceId: '已收到', fromMs: null, toMs: null } as const;
+  assert.deepEqual(rows.filter(row => matchesLogCriteria(row, criteria)), [rows[0]]);
+});
+
 test('P2-1 远端实例重启补拉回归：instance 变更且新 seq 超过旧游标时立刻 since=0 补拉不跳过启动日志', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-logs-restart-'));
   const serviceLog = createServiceLog({ file: join(dir, 'logs.sqlite'), now: () => START });

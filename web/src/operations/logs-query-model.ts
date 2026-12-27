@@ -123,6 +123,10 @@ function parseUnsignedIntFast(s: string): number {
 
 function compareLogIdAsc(a: string, b: string): number {
   if (a === b) return 0;
+  if (a.startsWith('control-') && b.startsWith('control-')) {
+    const delta = parseUnsignedIntFast(a.slice(8)) - parseUnsignedIntFast(b.slice(8));
+    if (Number.isFinite(delta)) return delta;
+  }
   const na = parseUnsignedIntFast(a);
   const nb = parseUnsignedIntFast(b);
   if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
@@ -210,13 +214,13 @@ export function matchesLogCriteria(row: LogLine, criteria: LogSearchCriteria): b
   if (criteria.toMs !== null && row.at > criteria.toMs) return false;
   if (criteria.traceId.length > 0) {
     const trace = resolveTrimmedTrace(criteria.traceId);
-    if (trace && (row.traceId ?? '') !== trace) return false;
+    if (trace && row.traceId !== trace && !row.text.includes(trace)) return false;
   }
   if (criteria.q.length > 0) {
     const { lower, asciiOnly } = resolveNormalizedQuery(criteria.q);
     if (lower) {
-      const hit = asciiOnly ? containsLowerAscii(row.text, lower) : row.text.toLowerCase().includes(lower);
-      if (!hit) return false;
+      const matches = (value: string) => asciiOnly ? containsLowerAscii(value, lower) : value.toLowerCase().includes(lower);
+      if (!matches(row.text) && !(row.traceId && matches(row.traceId))) return false;
     }
   }
   return true;
@@ -237,19 +241,15 @@ export function mergeLogRows(baseRows: readonly LogLine[], controlRows: readonly
     }
     return alreadySorted ? [...baseRows] : [...baseRows].sort((a, b) => b.at - a.at || compareLogIdDesc(a.id, b.id));
   }
+  // Control ring IDs carry the per-process sequence. Other processes can never
+  // overlap, so do not allocate a copy of every message for every refresh.
   const seen = new Set<string>();
-  const merged: LogLine[] = [];
-  for (let i = 0; i < baseRows.length; i++) {
-    const row = baseRows[i]!;
-    const key = `${row.source ?? 'executor'}|${row.at}|${row.text}`;
-    seen.add(key);
-    merged.push(row);
-  }
+  const merged = [...baseRows];
+  for (const row of baseRows) if (row.source === 'control') seen.add(row.id);
   for (let i = 0; i < controlRows.length; i++) {
     const row = controlRows[i]!;
-    const key = `${row.source ?? 'control'}|${row.at}|${row.text}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
     merged.push(row);
   }
   return merged.sort((a, b) => b.at - a.at || compareLogIdDesc(a.id, b.id));
@@ -365,16 +365,12 @@ export function mergeCsvExportText(
     const id = cols[0] ?? '';
     const atMs = Number(cols[2] ?? 0) || 0;
     const source = cols[3] ?? 'executor';
-    const text = cols[6] ?? '';
-    seen.add(`${source}|${atMs}|${text}`);
+    if (source === 'control') seen.add(id);
     entries.push({ id, atMs, rawLine });
   }
   for (const row of controlRows) {
-    const norm = normalizeCellText(row.text);
-    const neut = neutralizeFormulaText(norm);
-    const src = row.source ?? 'control';
-    if (seen.has(`${src}|${row.at}|${norm}`) || seen.has(`${src}|${row.at}|${neut}`)) continue;
-    seen.add(`${src}|${row.at}|${norm}`);
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
     entries.push({ id: row.id, atMs: row.at, rawLine: formatCsvRow(row) });
   }
   entries.sort((a, b) => b.atMs - a.atMs || compareLogIdDesc(a.id, b.id));

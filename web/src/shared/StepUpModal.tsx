@@ -3,12 +3,11 @@ import { LoaderCircle, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { StepUpIssueReply } from '../../../src/security/types.ts';
-import { api, ApiError } from '../api.ts';
+import { acceptTradingSetup, api, ApiError } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   cancelStepUp,
   completeStepUp,
-  completeTradingSetup,
   failStepUp,
   parseStepUpLockSeconds,
   resolveStepUpExpiresAt,
@@ -120,11 +119,11 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
           ...(tradingMode ? { tradingMode: true } : {}),
         },
       });
-      if (issued.tradingMode) trackTradingActivity(true);
+      if (!tradingSetup && issued.tradingMode) trackTradingActivity(true);
       if (!aliveRef.current) return;
       setCredential('');
       if (tradingSetup) {
-        completeTradingSetup(issued, flightId, tradingMode);
+        if (acceptTradingSetup(issued, flightId, tradingMode) && tradingMode) trackTradingActivity(true);
         return;
       }
       completeStepUp(
@@ -278,7 +277,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
                   }} />
                 <span>同时验证交易、调杠杆和改策略
                   <small>本页{tradingMode ? '策略参数' : '交易和策略参数'}有效 5 分钟，杠杆有效 30 分钟。</small>
-                  {tradingSetup ? <small>可改 CrossEx 暂停任务、原油规则、Bitget 四腿和 Apyx 接针参数。配额和凭据另验。</small> : null}
+                  {tradingSetup ? <small>可改 CrossEx 暂停任务、原油规则、Bitget 四腿（含派息条款）和 Apyx 接针参数。配额和凭据另验。</small> : null}
                 </span>
               </label>
             ) : null}
@@ -294,6 +293,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
                 : singleUse(prompt.scope) ? '仅授权本次操作。'
                 : prompt.scope === 'update' ? '本次验证仅用于系统更新，在同一浏览器和登录会话中有效 24 小时。刷新页面或重启服务后仍有效。'
                 : prompt.scope === 'risk' ? '本页调整杠杆和配额的验证有效期为 30 分钟。'
+                : prompt.setupScope === 'strategy' ? '单独验证策略参数后，5 分钟内也可在本页管理凭据、钱包和金库。'
                 : tradingMode ? ''
                 : '本页同类操作的验证有效期为 5 分钟，刷新后需重新验证。'}
               {!tradingSetup && (prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。')}

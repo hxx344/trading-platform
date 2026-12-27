@@ -341,7 +341,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                 : '凭据、钱包和金库等操作验证后 5 分钟内有效。杠杆和配额的单项验证有效期为 30 分钟。关闭两步验证、重置恢复码每次都需验证。'}
             </p>
             {sec.stepUp.active ? <>
-              <p className="muted">在校验弹窗中可同时验证交易、调杠杆和改策略。本页交易和策略参数有效 5 分钟，杠杆有效 30 分钟。支持 CrossEx 暂停任务、原油规则、Bitget 四腿和 Apyx 接针的参数修改。配额与凭据仍需另验。</p>
+              <p className="muted">在校验弹窗中可同时验证交易、调杠杆和改策略。本页交易和策略参数有效 5 分钟，杠杆有效 30 分钟。支持 CrossEx 暂停任务、原油规则、Bitget 四腿（含派息条款）和 Apyx 接针的参数修改。配额与凭据仍需另验。</p>
               <p className="muted">系统版本更新与服务重启单独验证，同一浏览器和登录会话内有效 24 小时。</p>
               <p className="muted">交易模式仅限日常交易，最长 6 小时。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。</p>
               {tradeLeft && idleLeft ? <div data-trading-active>

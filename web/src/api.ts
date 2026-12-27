@@ -1,11 +1,13 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
 import { stepUpScope, tradingSetupScope } from '../../src/security/step-up-scope.ts';
+import type { StepUpIssueReply } from '../../src/security/types.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './shared/read-cache-events.ts';
 import { invalidateMutationReads, invalidateReadViews, readDisplayView } from './shared/read-view-client.ts';
 import {
   clearStepUpToken,
   clearStepUpTokenIfMatches,
+  completeTradingSetup,
   getStepUpToken,
   invalidateStepUpSession,
   methodSatisfies,
@@ -29,6 +31,13 @@ export class ApiError extends Error {
 const hasId = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
 // 仅标记本页已成功开启过新一轮交易模式，不能用来授权。迟到的旧挑战仍须由服务端复核。
 let tradingVerification: object | null = null;
+
+// 组合校验只有在弹窗仍有效、三项结果全部通过检查后才可唤醒迟到的交易请求。
+export function acceptTradingSetup(issued: StepUpIssueReply, flightId: number, tradingMode: boolean): boolean {
+  if (!completeTradingSetup(issued, flightId, tradingMode)) return false;
+  if (tradingMode) tradingVerification = {};
+  return true;
+}
 
 export function isJobConfirmation(value: unknown): boolean {
   const reply = value as { accepted?: unknown; job?: { id?: unknown } } | null;
@@ -125,7 +134,8 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
         if (writing) throw new Error('响应无法解析，结果未知；请刷新核对后再操作');
         throw new Error(importPreview ? '未收到预览结果，请重新选择文件' : '响应无法解析，稍后自动重试');
       }
-      if (isStepUpEndpoint && (data as { tradingMode?: unknown }).tradingMode === true) tradingVerification = {};
+      if (isStepUpEndpoint && (data as { tradingMode?: unknown }).tradingMode === true &&
+          payload && JSON.parse(payload)?.tradingSetup !== true) tradingVerification = {};
       return data as T;
     } catch (error) {
       if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;

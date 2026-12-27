@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { api, ApiError, writeTradeRequest } from '../src/api.ts';
+import { acceptTradingSetup, api, ApiError, writeTradeRequest } from '../src/api.ts';
 import {
-  attachStepUpHost, completeStepUp, completeTradingSetup, createStepUpClient, invalidateStepUpSession, setStepUpToken,
+  attachStepUpHost, cancelStepUp, completeStepUp, createStepUpClient, invalidateStepUpSession, setStepUpToken,
 } from '../src/shared/step-up-client.ts';
 
 const timedToken = (token, ttlMs = 300_000) => ({ token, ttlMs, expiresAt: 0 });
@@ -22,7 +22,7 @@ test('从三种入口分别开始只验证一次，按规范路径和正文选�
   const detach = attachStepUpHost(prompt => {
     if (!prompt) return;
     prompts.push(prompt);
-    queueMicrotask(() => completeTradingSetup(setupReply, prompt.id, false));
+    queueMicrotask(() => acceptTradingSetup(setupReply, prompt.id, false));
   });
   t.after(() => { detach(); invalidateStepUpSession(); });
   for (const first of cases) {
@@ -89,7 +89,7 @@ test('组合令牌被撤销后重新弹窗，不能用旧通用令牌静默重�
   const detach = attachStepUpHost(prompt => {
     if (!prompt) return;
     prompts.push(prompt.setupScope);
-    queueMicrotask(() => completeTradingSetup(prompts.length === 1 ? setupReply : {
+    queueMicrotask(() => acceptTradingSetup(prompts.length === 1 ? setupReply : {
       ...setupReply, tradingMode: true, token: '',
       tradingSetup: { ...setupReply.tradingSetup, strategy: timedToken('new-plan') },
     }, prompt.id, prompts.length > 1));
@@ -110,6 +110,44 @@ test('组合令牌被撤销后重新弹窗，不能用旧通用令牌静默重�
     assert.deepEqual(prompts, ['strategy', 'strategy']);
     assert.deepEqual(sent, [undefined, 'plan-token', 'plan-token', 'new-plan', undefined]);
   });
+});
+
+test('组合交易模式仅在完整校验后允许迟到挑战按原号复核', async () => {
+  for (const valid of [false, true]) {
+    const late = Promise.withResolvers(), opened = Promise.withResolvers();
+    const sent = [], prompts = [];
+    const detach = attachStepUpHost(prompt => {
+      if (!prompt) return;
+      prompts.push(prompt.scope);
+      if (prompt.scope === 'trade') cancelStepUp(undefined, prompt.id);
+      else opened.resolve(prompt);
+    });
+    const challenge = scope => Response.json({ code: 'step_up_required', scope, methods: ['password'] }, { status: 403 });
+    try {
+      await withFetch(async (url, init) => {
+        if (url === '/api/security/step-up') return Response.json({
+          ...setupReply, tradingMode: true, token: '', tradingSetup: valid ? setupReply.tradingSetup : undefined,
+        });
+        sent.push(JSON.parse(init.body).requestId);
+        if (sent.length === 1) return late.promise;
+        if (sent.length === 2) return challenge('risk');
+        return Response.json({ ok: true });
+      }, async () => {
+        const trade = api('/api/crossex/start', { body: { requestId: 'late' } });
+        const leverage = api('/api/crossex/leverage', { body: { requestId: 'leverage' } });
+        const prompt = await opened.promise;
+        const issued = await api('/api/security/step-up', { body: { scope: 'trade', tradingSetup: true, tradingMode: true } });
+        assert.equal(acceptTradingSetup(issued, prompt.id, true), valid);
+        if (valid) await leverage;
+        else await assert.rejects(leverage, { code: 'step_up_unavailable' });
+        late.resolve(challenge('trade'));
+        if (valid) await trade;
+        else await assert.rejects(trade, { code: 'step_up_cancelled' });
+        assert.deepEqual(prompts, valid ? ['risk'] : ['risk', 'trade']);
+        assert.deepEqual(sent, valid ? ['late', 'leverage', 'leverage', 'late'] : ['late', 'leverage']);
+      });
+    } finally { detach(); invalidateStepUpSession(); }
+  }
 });
 
 test('交易模式验证后迟到的同档挑战按原编号复核一次，人工交接仍单独验证', async t => {

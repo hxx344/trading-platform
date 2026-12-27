@@ -4,7 +4,8 @@
 
 - 在日常交易、CrossEx 调杠杆或支持的策略编辑弹窗中，可主动勾选「同时验证交易、调杠杆和改策略」。只输入一次动态码、恢复码或登录密码。未勾选沿用单项校验。只继续当前已确认的请求，后续操作仍须各自确认。同一页面内交易和策略各 5 分钟，杠杆 30 分钟，使用不续期。另选交易模式才会按原规则开启最长 6 小时的日常交易授权，刷新后杠杆和策略仍需重验。
 - `src/security/step-up-scope.ts` 按规范路径和动作限定范围，`src/security/http.ts`、`step-up.ts`、`types.ts` 处理一次验证与分开签发。`web/src/api.ts`、`shared/step-up-client.ts`、`shared/StepUpModal.tsx`、`shared/step-up-modal.css`、`settings/SecuritySettingsPanel.tsx` 负责按需选择、提示和页内复用。补充 `test/security-audit.test.ts`、`web/test/api.test.mjs` 与 `web/browser/` 下的 `security-audit.test.mjs`、`crossex-fixture.mjs` 双视口替身验收。
-- 仅交易沿用已有 `trade` 范围。杠杆只含 `/api/crossex/leverage`。策略只含 CrossEx 暂停计划的 `edit-plan`、原油已有规则的 `update`、Bitget 四腿参数和 Apyx 接针参数，直连和编号入口一致。组合校验不发通用 `standard` 或 `risk` 令牌。配额、杠杆结果核清、人工交接、自动授权、账户或 RPC 设置、凭据、钱包、金库、安全策略和更新均保持原校验。不改业务确认、实盘风控、登录、只读限制和限流。
+- 仅交易沿用已有 `trade` 范围。杠杆只含 `/api/crossex/leverage`。策略只含 CrossEx 暂停计划的 `edit-plan`、原油已有规则的 `update`、Bitget 四腿参数（含派息条款，仍须先保存再勾选核实并确认）和 Apyx 接针参数。直连与已注册的编号接口按同一规范路径分级，原油规则更新只走直连。
+- 组合校验不发通用 `standard` 或 `risk` 令牌。配额、杠杆结果核清、人工交接、自动授权、账户或 RPC 设置、凭据、钱包、金库、安全策略和更新均保持原校验。不勾选时，单独验证策略沿用原 `standard` 档，5 分钟内同页管理凭据、钱包和金库也可复用。弹窗明确提示两种范围。不改业务确认、实盘风控、登录、只读限制和限流。
 - 失败、取消、响应不完整或授权被撤销时不派发业务请求。跨会话、错用途和到期令牌均拒绝，原请求按原编号最多重放一次。短时令牌只存页面内存，服务端只存摘要。无库表或配置迁移，核清在途操作后可回滚到已核实的正式版 `v0.396.0`。
 
 ## 审计链去噪与增量水位核验、二次校验会话/全局限速及控制面预检审计校准（2026-12-27，R3）

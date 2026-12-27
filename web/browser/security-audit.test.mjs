@@ -67,6 +67,7 @@ for (const size of [viewport, mobile]) {
     await setup.check();
     assert.equal(await mode.isChecked(), false, '取消组合后不得隐含开启长时交易模式');
     await modal.getByText(/交易和策略参数有效 5 分钟，杠杆有效 30 分钟/).waitFor();
+    await modal.getByText(/含派息条款.*配额和凭据另验/).waitFor();
     assert.equal(await modal.evaluate(el => el.scrollWidth > el.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth), false);
     if (process.env.TP_STEPUP_SHOT_DIR) {
       await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'setup-' + size.width + '.png') });
@@ -106,9 +107,24 @@ for (const size of [viewport, mobile]) {
     await click('确认保存');
     await modal.getByText('修改策略参数', { exact: true }).waitFor();
     assert.equal(await setup.isChecked(), false);
-    await modal.locator('[data-stepup-modal-cancel]').click();
+    await modal.getByText(/单独验证策略参数后.*管理凭据、钱包和金库/).waitFor();
+    await setup.check();
+    assert.equal(await modal.getByText(/单独验证策略参数后/).count(), 0);
+    await modal.getByText(/配额和凭据另验/).waitFor();
+    if (size === mobile) {
+      await mode.check();
+      await page.route('**/api/security/step-up', route => route.fulfill({
+        json: { tradingMode: true, method: 'password', token: '', ttlMs: 21_600_000 },
+      }), { times: 1 });
+      await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
+      await click('验证三项并继续');
+      await page.getByText(/交易验证结果不完整/).first().waitFor();
+      assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), null);
+    } else {
+      await modal.locator('[data-stepup-modal-cancel]').click();
+    }
     await modal.waitFor({ state: 'hidden' });
-    assert.equal(verifications, 1);
+    assert.equal(verifications, size === mobile ? 2 : 1);
     assert.equal(service.readonlyState().job.plan.intervalSec, 8);
   });
 

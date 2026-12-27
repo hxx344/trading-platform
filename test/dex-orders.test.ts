@@ -333,6 +333,66 @@ function lighterHarness(venue: 'lighter' | 'rh' = 'lighter', start = T0) {
 const lighterOrder = (clientId: number, state: string, base: string, quote: string, extra: Record<string, unknown> = {}) => ({ order_index: 5, client_order_index: clientId, market_index: 7, status: state, filled_base_amount: base, filled_quote_amount: quote, ...extra });
 const orders = (...items: unknown[]): Answer => () => json({ code: 200, orders: items });
 
+for (const venue of ['lighter', 'rh'] as const) {
+  for (const issue of ['活动单截断', '已成单截断', '终态缺数量', '后续坏行'] as const) {
+    test(`DEX 查单反证跨轮保护：${venue} ${issue} 后空页不能判空`, async () => {
+      const h = lighterHarness(venue);
+      const target = order(market(venue, 7), 6109, { verifyIdentity: true });
+      const row = lighterOrder(6109, issue === '已成单截断' ? 'filled' : issue === '终态缺数量' ? 'canceled' : 'open',
+        issue === '已成单截断' ? '0.5' : '0.4', '40', { initial_base_amount: '0.5', owner_account_index: ACCOUNT, is_ask: false });
+      h.lookups.push(() => json({ code: 200,
+        orders: issue === '后续坏行' ? [row, null] : [issue === '终态缺数量' ? { ...row, filled_base_amount: undefined } : row],
+        ...(issue.endsWith('截断') ? { next_cursor: 'tail' } : {}),
+      }), orders());
+      const result = await h.trader.resolve(target, T0, signalFor);
+      assert.equal(result.kind, 'unknown');
+      assert.equal(result.conflict, true);
+      if (issue !== '终态缺数量') assert.equal(result.observedFilledQty, issue === '已成单截断' ? 0.5 : 0.4);
+      assert.equal(h.count('sendTx'), 0);
+    });
+  }
+
+  for (const operation of ['place', 'resolve'] as const) {
+    test(`DEX 累计下界：${venue} ${operation} 同轮活动单部分成交后终态数量回退`, async () => {
+      const h = lighterHarness(venue);
+      const observations: number[] = [];
+      const target = order(market(venue, 7), 6110, { verifyIdentity: true,
+        onUnconfirmed: out => { if (out.observedFilledQty) observations.push(out.observedFilledQty); },
+      });
+      const spec = { initial_base_amount: '0.5', is_ask: false, owner_account_index: ACCOUNT };
+      let beforeSecond: number | undefined;
+      h.lookups.push(orders(lighterOrder(6110, 'open', '0.4', '40', spec)), () => {
+        beforeSecond = observations[0];
+        return json({ code: 200, orders: [lighterOrder(6110, 'canceled', '0', '0', spec)] });
+      });
+      const res = operation === 'place' ? await h.trader.place(target, signalFor) : await h.trader.resolve(target, T0, signalFor);
+      assert.equal(res.kind, 'unknown');
+      assert.equal(beforeSecond, 0.4, '下一次请求前必须能保存原单已见下界');
+      assert.equal(res.observedFilledQty, 0.4);
+      assert.equal(res.conflict, true);
+      h.lookups.push(orders(lighterOrder(6110, 'open', '0.4', '40', spec)), orders(lighterOrder(6110, 'canceled', '0.4', '40', spec)));
+      const settled = await h.trader.resolve(target, T0, signalFor);
+      assert.equal(settled.kind === 'done' && settled.filledQty, 0.4);
+      assert.equal(h.count('sendTx'), operation === 'place' ? 1 : 0);
+    });
+  }
+}
+
+test('DEX 累计下界：Entropy 与 Maker 慢腿按原量减余量保留活动单成交', async () => {
+  const target = order(IO, 6107, { verifyIdentity: true });
+  const inner = { coin: 'io:NVDA', side: 'B', origSz: '0.5', sz: '0.1', oid: 77, cloid: cloidOf(target.clientId) };
+  const response = () => json({ status: 'order', order: { order: inner, status: 'open' } });
+  const h = entropyHarness();
+  h.status = response;
+  const slow = createHyperliquidAloTrader({ venue: 'entropy', key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => T0, fetchImpl: async () => response() });
+  for (const trader of [h.trader, slow]) {
+    const outcome = await trader.resolve!(target, T0, signalFor);
+    assert.equal(outcome.kind, 'unknown');
+    assert.equal(outcome.active, true);
+    assert.equal(outcome.observedFilledQty, 0.4);
+  }
+});
+
 for (const [label, status, sz] of [['查无附原单', 'unknownOid', '0'], ['已成有余量', 'filled', '0.5'], ['拒单有成交', 'rejected', '0.1']] as const) {
   test(`DEX 原号反证：Hyperliquid ${label} 在 IOC 与 Maker 均不得结清`, async () => {
     const target = order(IO, 6107, { verifyIdentity: true });

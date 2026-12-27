@@ -800,6 +800,40 @@ for (const externalQty of [0, 0.4, 1]) {
   });
 }
 
+for (const stage of ['下单', '查单', '查单截断', '下单轮询中断'] as const) {
+  test(`DEX 累计下界：${stage}已见部分成交，重启不采信倒退终态，不重复对冲`, async t => {
+    const h = harness(t), live = h.boot(), { s } = h;
+    h.enable(live, [NVDA]);
+    const evidence = { kind: 'unknown', active: true, reason: '原号尚在挂单', observedFilledQty: 0.4 } as const;
+    if (stage === '下单轮询中断') {
+      s.place.lighter.push({ outcome: order => { order.onUnconfirmed?.(evidence); throw new Error('模拟下次请求中断'); } });
+    } else {
+      s.place.lighter.push(stage === '下单' ? { outcome: evidence, real: 0 } : lost());
+    }
+    await h.open(live, NVDA);
+    const clientId = s.sent[0]!.clientId;
+    if (stage === '查单' || stage === '查单截断') {
+      s.resolve.lighter.push(stage === '查单' ? evidence : { kind: 'unknown', conflict: true, observedFilledQty: 0.4, reason: '后续页截断' });
+      await h.step(live, RETRY_MS);
+    }
+    const recovered = h.reopen();
+    s.resolve.lighter.push(absent(), { ...evidence, observedFilledQty: 0.2 }, done(0, null), done(0.3, 100));
+    for (const ms of [ORDER_EXPIRY_MS.lighter + 1, RETRY_MS, RETRY_MS, RETRY_MS]) {
+      await h.step(recovered, ms);
+      assert.equal(h.store.liveActive()[0]?.pending?.clientId, clientId);
+      assert.deepEqual(h.orders(), ['lighter sell 1']);
+    }
+    s.book.set('lighter:NVDA', -0.4);
+    s.resolve.lighter.push(done(0.4, 100, '原号末笔核清'));
+    await h.step(recovered, RETRY_MS);
+    assert.deepEqual(h.orders(), ['lighter sell 1', 'entropy buy 0.4']);
+    assert.equal(h.position(recovered).a.qty, 0.4);
+    assert.equal(h.position(recovered).b.qty, 0.4);
+    assert.ok(s.resolved.every(query => query.clientId === clientId));
+    h.check();
+  });
+}
+
 test('查单暂时不明：到期后须有原号证据才能结清或按原量对冲，过期前不读账户（P1-7）', async t => {
   // Lighter 的第一腿：满 ORDER_EXPIRY_MS.lighter（11 分钟）后现读账户，原号核实后继续。
   const h = harness(t), live = h.boot(), s = h.s;

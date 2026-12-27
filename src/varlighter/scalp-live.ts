@@ -8,7 +8,7 @@ import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
 import { ENTROPY_MAX_REBATE_RATE } from './entropy-cost.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
-import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, recoverFromAccount, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
+import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, recoverFromAccount, rememberOrderEvidence, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { IDENTITY_MAX_GAP_BPS, checkOffHoursIsolatedLeverage, type AssetKind, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
@@ -82,6 +82,7 @@ export interface ScalpFeeRate {
 export interface ScalpPendingOrder {
   /** 已见原单或持仓反证，后续空答不得结清。 */
   absenceBlocked?: true;
+  observedFilledQty?: number;
   accountHash: string;
   purpose: ScalpOrderRole;
   side: Side;
@@ -1422,7 +1423,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     linkOrder();
 
     if (rawOutcome.kind === 'unknown') {
-      if (isAccountRecoveryBlocked(rawOutcome)) pending.absenceBlocked = true;
+      rememberOrderEvidence(pending, rawOutcome);
       const reason = rawOutcome.reason;
       log(`varlighter: 剥头皮 ${position.pairKey} 订单状态不明：${reason}`);
       recordOrderError(position.pairKey, reason);
@@ -1487,7 +1488,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
 
     if (outcome.kind === 'unknown') {
-      if (isAccountRecoveryBlocked(outcome)) pending.absenceBlocked = true;
+      rememberOrderEvidence(pending, outcome);
       pending.resolveAttempts = (pending.resolveAttempts ?? 0) + 1;
       if (age >= SCALP_UNKNOWN_STUCK_MS && pending.resolveAttempts >= SCALP_UNKNOWN_MIN_CHECKS) {
         stuck(position, `Entropy 订单状态长期未确认（已有效核对 ${pending.resolveAttempts} 次：${outcome.reason}）`);

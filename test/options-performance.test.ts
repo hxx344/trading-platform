@@ -400,9 +400,13 @@ const daily = (groups: Record<string, GroupInput>, executions: ExecutionRecord[]
 
 test('当日净额：分日部分平仓只计当天部分，含分摊开仓费，组合仍持仓也计入', () => {
   const records = [fill('open', 'Sell', 2, 100, 2, 0), fill('close1', 'Buy', 0.5, 80, 0.1, 1, 'close', 'a'), fill('close2', 'Buy', 0.5, 200, 0.3, 2, 'close', 'a')];
-  assert.deepEqual(daily({ a: group() }, records, 0), { netUsd: 0, coverage: 'complete', note: null });
+  const held: Position[] = [{ ...position('1', 100), side: 'Sell' }];
+  assert.deepEqual(daily({ a: group() }, records, 0, {}, held), { netUsd: 0, coverage: 'complete', note: null });
   assert.equal(daily({ a: group() }, records, 1).netUsd, 9.4);
-  assert.deepEqual(daily({ a: group() }, records, 2), { netUsd: -50.8, coverage: 'complete', note: null });
+  assert.deepEqual(daily({ a: group() }, records, 2, {}, held), { netUsd: -50.8, coverage: 'complete', note: null });
+  const stale = daily({ a: group() }, records, 2);
+  assert.deepEqual([stale.netUsd, stale.coverage], [-50.8, 'partial'], '持仓读数过期时亏损照计，但不能报完整');
+  assert.match(stale.note!, /持仓读数过期/);
   assert.equal(daily({ a: group() }, records, 3).netUsd, 0);
 });
 

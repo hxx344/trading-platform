@@ -64,7 +64,8 @@ function fromDaily(module: AnalyticsModuleKey, label: string, value: unknown): D
 function fromSnapshot(module: AnalyticsModuleKey, label: string, raw: unknown, dayStartMs: number, stale: string): DailyLossSource {
   if (!isObj(raw) || finiteNum(raw.dayStartMs) !== dayStartMs) return missing(module, label, stale);
   const netUsd = finiteNum(raw.netUsd);
-  if (raw.complete !== true || netUsd === null) return missing(module, label, strOrNull(raw.note) ?? '当日净额不完整');
+  if (netUsd === null) return missing(module, label, strOrNull(raw.note) ?? '当日净额不完整');
+  if (raw.complete !== true) return { ...base(module, label), coverage: 'partial', netUsd: round2(netUsd), note: strOrNull(raw.note) ?? '当日净额不完整' };
   return { ...base(module, label), coverage: 'complete', netUsd: round2(netUsd), note: null };
 }
 
@@ -149,7 +150,7 @@ function mevDaily(collectors: PnlAttributionCollectors, dayStartMs: number): Dai
     return null;
   }
   const source = fromSnapshot(module, label, raw.dailyLoss, dayStartMs, 'MEV 当日净额缺失或统计日不一致，旧版 Worker 需升级');
-  return source.netUsd !== null && workerStatus === 'degraded'
+  return source.coverage === 'complete' && workerStatus === 'degraded'
     ? { ...source, coverage: 'partial', note: 'MEV Worker 节点异常，近期交易可能尚未结清' } : source;
 }
 

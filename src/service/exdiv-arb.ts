@@ -57,6 +57,7 @@ export interface ExDivArbServiceOptions {
   checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
   reserveBitgetKoruL205Quota?: BitgetKoruEngineOptions['reserveL205Quota'];
   reserveBitgetKoruL205QuotaGroup?: BitgetKoruEngineOptions['reserveL205QuotaGroup'];
+  openGate?: () => { message: string } | null;
   openBitgetKoruGate?: BitgetKoruEngineOptions['openGate'];
   renewBitgetKoruL205Quota?: BitgetKoruEngineOptions['renewL205Quota'];
   releaseBitgetKoruL205Quota?: BitgetKoruEngineOptions['releaseL205Quota'];
@@ -198,6 +199,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       now,
       ...(options.externalOilConflicts ? { externalOilConflicts: options.externalOilConflicts } : {}),
       ...(options.checkL205Quota ? { checkL205Quota: options.checkL205Quota } : {}),
+      ...(options.openGate ? { openGate: options.openGate } : {}),
       ...(remoteOilConflicts ? { remoteOilConflicts } : {}),
       ...(options.notify ? { notify: options.notify } : {}),
       ...(options.notifyOnce ? { notifyOnce: options.notifyOnce } : {}),

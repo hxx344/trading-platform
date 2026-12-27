@@ -1,4 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { useDeskJump } from './desk-navigation.ts';
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
 import {
@@ -316,6 +317,7 @@ function RiskThermometer({
 }
 
 export const Positions = memo(function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: State; onExpired: () => void }) {
+  const jump = useDeskJump();
   const { account } = state;
   const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(() =>
     state.portfolio ? vm.rebalanceDrafts.get(vm.activeKey) ?? null : null);
@@ -387,7 +389,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   );
   function fillClose() {
     vm.edit(closeSwitchPatch(state, vm.draft, pair, pairedShort));
-    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+    jump('.cx-ticket');
   }
   const mismatchNote = !accountResidual ? '请先核对订单与持仓'
     : accountResidual.kind === 'residual'

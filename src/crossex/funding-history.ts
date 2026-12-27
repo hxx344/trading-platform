@@ -1,0 +1,206 @@
+import { makerBase } from './client.ts';
+import type { ExecutionRecord, Ledger } from './ledger.ts';
+import { accountPosFor, intentSymbol, openOrderSide, ownedQtyFor, pairKey } from './pair.ts';
+import { D } from './pair-pricing.ts';
+import type { Account, CrossExClient, PairConfig } from './types.ts';
+
+type Row = Record<string, unknown>;
+type Money = Record<string, string>;
+export interface FundingPeriod {
+  at: number; settlement: boolean; recordedAt: number; verified: boolean;
+  a: Money; b: Money; net: Money;
+}
+export interface FundingHistory {
+  key: string; bindingVersion: string; from: number; to: number; complete: boolean;
+  periods: FundingPeriod[]; total: Money; unassigned: number; unmapped: number;
+}
+interface Source {
+  api: CrossExClient; pair: PairConfig; ledger: Ledger; scope: string; account: Account | null;
+  executions: Map<string, ExecutionRecord[]>; from: number; to: number; observedAt: number; check: () => void;
+}
+interface Position { symbol: string; from: number; end?: number; closed?: string; side?: string }
+const valid = (x: unknown): x is string => typeof x === 'string' && /^[1-9]\d{0,39}$/.test(x);
+function ms(value: unknown) {
+  return valid(value) && value.length === 13 ? Number(value) : 0;
+}
+function add(values: Money, coin: string, value: string) {
+  values[coin] = new D(values[coin] ?? 0).plus(value).toFixed();
+}
+
+// 根组空仓后可换配对。只接受当前绑定下、两腿成交能对应到同一任务的仓位生命周期。
+// 同一持仓编号曾由多组共用时，历史实收不能按今天的数量比例分摊。
+function ownership(s: Source) {
+  const floor = s.ledger.bindingExecFloor;
+  const fills = new Map<string, { scope: string; rec: ExecutionRecord }[]>();
+  const jobs = new Map<string, Set<string>>();
+  const legs = [s.pair.legA, s.pair.legB];
+  for (const [scope, records] of s.executions) {
+    for (const rec of records) {
+      if (floor === undefined || rec.rowid <= floor || !new D(rec.order.filled).gt(0)) continue;
+      const symbol = intentSymbol(rec.order);
+      const leg = legs.find(l => l.symbol === symbol);
+      if (scope === s.scope && rec.jobId) {
+        const symbols = jobs.get(rec.jobId) ?? new Set<string>();
+        symbols.add(leg && rec.order.terminal && rec.order.reduceOnly === (rec.order.side !== openOrderSide(leg.side)) ? symbol : 'mismatch');
+        jobs.set(rec.jobId, symbols);
+      }
+      if (leg) {
+        const list = fills.get(symbol) ?? [];
+        list.push({ scope, rec });
+        fills.set(symbol, list);
+      }
+    }
+  }
+  for (const list of fills.values()) list.sort((a, b) => a.rec.order.at - b.rec.order.at);
+  return (p: Position) => {
+    const leg = legs.find(l => l.symbol === p.symbol);
+    if (!leg || (p.side && p.side !== leg.side)) return false;
+    const open = openOrderSide(leg.side);
+    let entered = new D(0), exited = new D(0);
+    // 只查该合约的持仓时间段，避免大账户的每个旧仓位都扫描整份执行账本。
+    const list = fills.get(p.symbol) ?? [];
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (list[mid]!.rec.order.at < p.from) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < list.length; i++) {
+      const { scope, rec } = list[i]!;
+      const o = rec.order;
+      if (p.end && o.at > p.end) break;
+      if (scope !== s.scope || !o.terminal || o.reduceOnly !== (o.side !== open)) return false;
+      const syms = rec.jobId && jobs.get(rec.jobId);
+      if (!syms || syms.size !== 2 || !legs.every(l => syms.has(l.symbol))) return false;
+      if (o.reduceOnly) {
+        exited = exited.plus(o.filled);
+        if (exited.gt(entered)) return false;
+      } else {
+        if (entered.gt(0) && exited.eq(entered)) return false;
+        entered = entered.plus(o.filled);
+      }
+    }
+    if (!entered.gt(0)) return false;
+    if (p.end) return !!p.closed && entered.eq(exited) && exited.eq(p.closed);
+    const owned = new D(ownedQtyFor(s.ledger, p.symbol));
+    return !!s.account && !s.ledger.sharedSymbols?.includes(p.symbol) && owned.eq(accountPosFor(s.account, p.symbol))
+      && owned.times(open === 'BUY' ? 1 : -1).gt(0) && entered.minus(exited).eq(owned.abs());
+  };
+}
+
+export async function readFundingHistory(s: Source): Promise<FundingHistory> {
+  const { api, pair, ledger, from, to, observedAt, account } = s;
+  const result: FundingHistory = { key: pairKey(pair), bindingVersion: ledger.bindingVersion, from, to,
+    complete: true, periods: [], total: {}, unassigned: 0, unmapped: 0 };
+  const positions = new Map<string, Position>();
+  const legs = [pair.legA, pair.legB];
+  const owns = ownership(s);
+  const known = new Map<string, boolean>();
+  function remember(id: string, position: Position) {
+    const prior = positions.get(id);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(position)) throw new Error('持仓编号冲突');
+    positions.set(id, position);
+  }
+  for (const { symbol } of legs) {
+    const identity = account && makerBase(account)?.positionsBySymbol[symbol];
+    if (identity && valid(identity[0]) && ms(identity[1])) remember(identity[0], { symbol, from: ms(identity[1]) });
+  }
+
+  // 固定查询终点，检查跨页总量和偏移。截断时只提供已读小计。
+  const scan = async (accept: (row: Row) => boolean, symbol?: string, positionFrom = from) => {
+    let received = 0, total: number | null = null;
+    for (let page = 1; page <= 8; page++) {
+      s.check();
+      if (!api.fundingPage || api.readBackoff?.()) throw new Error('读取受限');
+      // 账单按所选入账区间读取。为核对已平仓持仓号，需覆盖结算早于入账、平仓晚于区间的情况。
+      const { rows, headers: h } = symbol
+        ? await api.fundingPage(positionFrom, observedAt, page, symbol)
+        : await api.fundingPage(from, to, page);
+      s.check();
+      if (h.headerInvalid || h.hasContentRange || (h.offset !== null && h.offset !== received) ||
+          (h.limit !== null && (h.limit > 1000 || rows.length > h.limit)) ||
+          (page > 1 && total !== h.total)) result.complete = false;
+      total = h.total;
+      let added = 0;
+      for (const r of rows) {
+        if (r.user_id !== ledger.binding?.uid) throw new Error('账户不符');
+        if (accept(r)) added++;
+      }
+      received += rows.length;
+      if (rows.length !== added || (total !== null && total < received)) result.complete = false;
+      if (total === received || (total === null && rows.length < (h.limit ?? 1000))) return;
+      if (!added) break;
+    }
+    result.complete = false;
+  };
+  const bills = new Map<string, { pid: string; settled: number; created: number; coin: string;
+    symbol: string | null; venue: string; value: string }>();
+  await scan(row => {
+    const created = ms(row.create_time);
+    if (!valid(row.id) || row.statement_type !== 'FUNDING_FEE' || created < from || created > to ||
+        typeof row.coin !== 'string' || !/^[A-Z0-9]{1,16}$/.test(row.coin) ||
+        typeof row.change !== 'string' || !/^-?\d+(\.\d+)?$/.test(row.change) ||
+        typeof row.exchange_type !== 'string') throw new Error('资金费流水无效');
+    const ref = typeof row.business_id === 'string' && /^([1-9]\d{0,39})_(\d{10}|\d{13})$/.exec(row.business_id);
+    const settled = ref ? Number(ref[2]) * (ref[2].length === 10 ? 1000 : 1) : 0;
+    if (settled > created) throw new Error('结算时间异常');
+    const bill = { pid: ref ? ref[1] : valid(row.business_id) ? row.business_id : '', settled, created, coin: row.coin,
+      symbol: typeof row.symbol === 'string' && row.symbol ? row.symbol : null, venue: row.exchange_type, value: row.change };
+    const prior = bills.get(row.id);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(bill)) throw new Error('流水编号冲突');
+    bills.set(row.id, bill);
+    return !prior;
+  });
+
+  for (const { symbol, venue } of legs) {
+    const missing = [...bills.values()].filter(b => b.pid && b.venue === venue && (!b.symbol || b.symbol === symbol) && !positions.has(b.pid));
+    if (!missing.length) continue;
+    const positionFrom = missing.reduce((earliest, b) => Math.min(earliest, b.settled || b.created), from);
+    await scan(row => {
+      if (row.symbol !== symbol || !valid(row.position_id)) throw new Error('历史持仓不符');
+      if (row.closed_type === 'PARTIAL_CLOSED') return true;
+      const start = ms(row.create_time), end = ms(row.update_time);
+      // 单向模式若只回 NONE，仍须由同任务两腿开平终态、方向、完整平仓量共同证明。
+      const single = row.position_mode === 'SINGLE' && row.position_side === 'NONE';
+      if (row.closed_type !== 'COMPLETE_CLOSED' || !start || end < start || end > observedAt ||
+          typeof row.closed_qty !== 'string' || !/^\d+(\.\d+)?$/.test(row.closed_qty) ||
+          (!single && row.position_side !== 'LONG' && row.position_side !== 'SHORT')) {
+        result.complete = false;
+        return true;
+      }
+      const seen = positions.has(row.position_id);
+      remember(row.position_id, { symbol, from: start, end, closed: row.closed_qty,
+        side: single ? undefined : String(row.position_side) });
+      return !seen;
+    }, symbol, positionFrom);
+  }
+  const groups = new Map<string, FundingPeriod>();
+  for (const bill of bills.values()) {
+    const position = positions.get(bill.pid);
+    // 已知持仓号必须先核对合约，不能把矛盾的流水当成其他组合的无关记录跳过。
+    if (position && bill.symbol && position.symbol !== bill.symbol) throw new Error('资金费合约冲突');
+    const symbol = bill.symbol ?? position?.symbol;
+    if (!symbol) {
+      if (legs.some(l => l.venue === bill.venue)) result.unmapped++;
+      continue;
+    }
+    const leg = legs.find(l => l.symbol === symbol);
+    if (!leg) continue;
+    if (leg.venue !== bill.venue) throw new Error('资金费合约冲突');
+    if (position && !known.has(bill.pid)) known.set(bill.pid, owns(position));
+    const at = bill.settled || bill.created;
+    // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。
+    const verified = !!position && at >= position.from && at <= (position.end ?? to) && !!known.get(bill.pid);
+    if (!verified) result.unassigned++;
+    const key = [at, verified, !!bill.settled].join('/');
+    const entry: FundingPeriod = groups.get(key) ?? { at, settlement: !!bill.settled, recordedAt: bill.created,
+      verified, a: {}, b: {}, net: {} };
+    entry.recordedAt = Math.max(entry.recordedAt, bill.created);
+    add(leg === pair.legA ? entry.a : entry.b, bill.coin, bill.value);
+    add(entry.net, bill.coin, bill.value);
+    if (verified) add(result.total, bill.coin, bill.value);
+    groups.set(key, entry);
+  }
+  result.periods = [...groups.values()].sort((a, b) => b.at - a.at);
+  return result;
+}

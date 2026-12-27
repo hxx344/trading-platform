@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { AccountDataError, adlTerminalSnapshot, alreadyCaptured, CancelReplyError, classify, createClient, evidenceRows, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { executionReason } from '../src/crossex/open-retry.ts';
+import { readFundingHistory } from '../src/crossex/funding-history.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -79,6 +80,40 @@ function fixture(replies: Record<string, unknown> = {}, guard?: () => void, uid?
   }, guard, uid);
   return { calls, client };
 }
+
+test('资金费独占在仓从私有持仓编号核对，当前整仓与本组不符则不归属', async () => {
+  const pair = legacyKoruPair('BINANCE'), at = Number(stamp);
+  const { client, calls } = fixture({
+    positions: fixtures.positions.map((p, i) => ({ ...p, position_id: String(101 + i), create_time: stamp })),
+    account_book: [{ id: '5', user_id: '19', coin: 'USDT', change: '0.02', exchange_type: 'GATE',
+      business_id: '101_' + (at + 200), statement_type: 'FUNDING_FEE', create_time: String(at + 300) }],
+  }, undefined, '19');
+  const snapshot = await client.account();
+  const records = [pair.legA, pair.legB].map(({ venue }, i) => ({ rowid: i + 1, jobId: 'job1',
+    order: { venue, terminal: true, filled: '100.3', reduceOnly: false, side: i ? 'SELL' : 'BUY', at: at + 20 } }));
+  const ledger = { bindingVersion: 'test', binding: { uid: '19' }, bindingExecFloor: 0, owned: { ...snapshot.positions } };
+  const read = () => readFundingHistory({ api: client, pair, ledger, scope: 'primary', account: snapshot,
+    executions: new Map([['primary', records]]), from: at, to: at + 1000, observedAt: at + 1000, check() {} } as unknown as Parameters<typeof readFundingHistory>[0]);
+  assert.deepEqual((await read()).total, { USDT: '0.02' });
+  ledger.owned.GATE = '50';
+  assert.deepEqual((await read()).total, {});
+  assert.equal(calls.some(c => c.path === 'history_positions'), false);
+});
+
+test('资金费账单只签固定 GET、毫秒范围及指定合约，跨 UID 或鉴权失效拒绝整页', async () => {
+  const f = fixture({ account_book: [{ user_id: '19' }], history_positions: [] }, undefined, '19');
+  const read = (api: typeof f.client, symbol?: string) => api.fundingPage!(1700000000000, 1700086400000, 1, symbol);
+  assert.equal((await read(f.client)).rows.length, 1);
+  await read(f.client, gate);
+  assert.deepEqual(f.calls.map(c => [c.method, c.path, c.query]), [
+    ['GET', 'account_book', 'statement_type=FUNDING_FEE&from=1700000000000&to=1700086400000&page=1&limit=1000'],
+    ['GET', 'history_positions', 'symbol=' + gate + '&from=1700000000000&to=1700086400000&page=1&limit=1000'],
+  ]);
+  await assert.rejects(read(f.client, gate + '&page=7'));
+  await assert.rejects(read(fixture({ account_book: [{ user_id: '20' }] }, undefined, '19').client));
+  await assert.rejects(read(fixture({ account_book: Response.json({}, { status: 403 }) }, undefined, '19').client),
+    e => e instanceof ReadFailure && e.auth);
+});
 
 test('CrossEx signs only Gate requests, preserves KORU shares, closes reduce-only and verifies leverage receipt', async () => {
   let checked = 0;

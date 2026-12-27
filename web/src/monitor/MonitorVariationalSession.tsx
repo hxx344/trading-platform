@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { useDiscardNativeDraft } from '../native-spread/native-tab-draft.ts';
 import { insecurePage } from '../page-transport.ts';
 import { utc } from './MonitorFundingHistory.tsx';
 import {
@@ -53,6 +54,7 @@ export function VariationalSessionForm({
   const callbacks = useRef({ onSaved, onExpired, onRemoved });
   callbacks.current = { onSaved, onExpired, onRemoved };
   const dialog = useDialogGuard();
+  const discardDraft = useDiscardNativeDraft();
 
   const run = useCallback(async (kind: 'loading' | 'saving' | 'refreshing' | 'removing', body?: unknown) => {
     const controller = new AbortController(); pending.current = controller;
@@ -129,6 +131,7 @@ export function VariationalSessionForm({
     const token = input.current?.value.trim() ?? '';
     if (!token) { setError('请填写 Cookie 中 vr-token 的值。'); input.current?.focus(); return; }
     const llToken = llInput.current?.value.trim() ?? '';
+    discardDraft();
     void run('saving', buildSessionSaveBody(token, llToken, view.revision));
   };
   const refreshNow = () => {
@@ -143,6 +146,7 @@ export function VariationalSessionForm({
       tone: 'danger',
     })) return;
     if (!dialog.isAlive() || pending.current || document.hidden) return;
+    discardDraft();
     void run('removing', { revision: view.revision });
   };
 

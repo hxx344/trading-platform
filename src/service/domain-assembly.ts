@@ -489,6 +489,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       checkBitgetKoruL205Quota: l205.exdivBitgetKoruQuotaCheck,
       reserveBitgetKoruL205Quota: l205.exdivBitgetKoruReserveQuota,
       reserveBitgetKoruL205QuotaGroup: l205.exdivBitgetKoruReserveQuotaGroup,
+      openGate: lossBreaker.openBlock,
       openBitgetKoruGate: lossBreaker.openBlock,
       renewBitgetKoruL205Quota: l205.exdivBitgetKoruRenewQuota,
       releaseBitgetKoruL205Quota: l205.exdivBitgetKoruReleaseQuota,

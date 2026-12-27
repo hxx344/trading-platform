@@ -97,6 +97,32 @@ test('分时开仓按两边真实深度取严，预览后回落仍可成交，�
   } finally { h.ex.close(); h.dispose(); }
 });
 
+test('Bybit 签名期间 Binance 卖一突破持仓上限，买一仍符合保护价也拦住首腿', async () => {
+  const { depth, sockets, warm } = feed();
+  const h = createHarness({ nativeSpread: true, nativeDepth: depth });
+  try {
+    bindAccounts(h.ex);
+    Object.assign(h.binance, { binanceLeverage: {
+      async read() { return { leverage: 50, maxNotional: '1005', isolated: false, markPrice: '100000' }; },
+      async tiers() { throw Error('额度最初足够'); },
+      async lower() { throw Error('不得调整'); },
+    } });
+    await depth.read('binance', symbol, new AbortController().signal);
+    const plan = await h.ex.nativePreview({ ...ticket, longVenue: 'bybit', shortVenue: 'binance' }, SESSION);
+    warm();
+    const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+    const place = h.bybit.place.bind(h.bybit);
+    h.bybit.place = (...args) => {
+      sockets[0]!.push({ ...bn(11), a: [['101000','1']] });
+      return place(...args);
+    };
+    const result = await settle(h, id);
+    assert.equal(result.endCode, 'price_moved', result.reason ?? '');
+    assert.match(result.legs[0]!.operation?.note ?? '', /持仓额度/);
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+  } finally { h.ex.close(); h.dispose(); }
+});
+
 for (const issue of ['thin', 'lost', 'moved', 'account', 'tick'] as const) {
   test('临发撤盘保护 ' + issue + ' 不发送任一腿，零成交不推进分时数量', async () => {
     const { depth, warm, sockets } = feed();

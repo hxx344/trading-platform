@@ -217,3 +217,100 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .aster-desk table.data.capyt-stress{min-width:0}
   .aster-desk table.capyt-stress :is(th,td){font-size:.72rem;padding:var(--space-sm) var(--space-xs)}
 }
+
+/* CrossEx 专用区，延续工作台分区与项目交易面板的尺寸、颜色。 */
+.cx-desk .cx-route {
+  position:sticky;top:var(--topbar-height);z-index:8;gap:0 var(--space-lg);
+  border-radius:var(--radius-lg);box-shadow:var(--panel-highlight)
+}
+.cx-route nav button[aria-pressed=true] { color:var(--text-primary);box-shadow:inset 0 -2px var(--info);font-weight:600 }
+.cx-route nav button { white-space:nowrap }
+.cx-earnings-empty {display:none}
+.cx-desk[data-pane=earnings] .cx-earnings-empty {display:block;padding:var(--space-md) var(--space-lg)}
+.cx-desk-status { display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-md);margin-left:auto;font-size:.75rem;color:var(--text-secondary) }
+.cx-desk-status b { font-variant-numeric:tabular-nums }
+.cx-desk :is(.cx-header,.cx-portfolio,.cx-progress,.cx-positions-panel,.cx-books-area,.cx-history summary,.cx-ticket) {
+  scroll-margin-top:calc(var(--topbar-height) + 5rem)
+}
+.cx-desk[data-pane=trade]:not([data-attention=true]) .cx-positions-panel,
+.cx-desk:is([data-pane=history],[data-pane=earnings]):not([data-attention=true]) .cx-positions-panel,
+.cx-desk:is([data-pane=history],[data-pane=earnings],[data-pane=risk]) :is(.cx-books-area,.cx-korea),
+.cx-desk:is([data-pane=trade],[data-pane=earnings],[data-pane=risk]) .cx-history,
+.cx-desk:is([data-pane=trade],[data-pane=history],[data-pane=risk]) .cx-portfolio :is(.cx-portfolio-note,.cx-portfolio-scroll,.cx-earnings,.cx-portfolio-totals) {
+  display:none
+}
+.cx-desk .cx-earnings {
+  min-width:0;padding:var(--space-md) var(--space-lg);display:grid;gap:var(--space-md);
+  background:var(--surface-2);border-bottom:1px solid var(--border);font-size:.8125rem
+}
+.cx-desk :is(.cx-earnings,.cx-costs,.cx-impact) h3 {
+  margin:0;display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-sm);color:var(--text-primary);font-size:.8125rem;font-weight:600
+}
+.cx-earnings h3 svg,.cx-costs h3 svg { color:var(--info) }
+.cx-earning-values {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin:0;gap:var(--space-md)}
+.cx-earning-values dt,.cx-funding-history caption { font-size:.75rem;color:var(--text-secondary);text-align:left }
+.cx-earning-values dd { margin:var(--space-xs) 0;font-size:1.125rem;font-weight:600;letter-spacing:-.02em }
+.cx-earning-values div:first-child dd {font-size:1.25rem}
+.cx-earnings details { min-width:0;flex:1 }
+.cx-earnings summary,.cx-costs summary {cursor:pointer;color:var(--info)}
+.cx-desk :is(.cx-earnings,.cx-costs,.cx-impact) :is(p,small) { font-size:.75rem;line-height:1.55 }
+.cx-desk :is(.cx-earnings,.cx-costs) p { margin:var(--space-xs) 0;color:var(--text-secondary) }
+.cx-funding-history {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-sm);border-top:1px solid var(--border);padding-top:var(--space-md)}
+.cx-funding-history .toolbar {display:flex;gap:var(--space-sm);align-items:center}
+.cx-funding-total span {display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-sm)}
+.cx-funding-total b {font-size:1.0625rem;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.cx-funding-history .table-wrap {max-height:23rem;overflow:auto}
+.cx-funding-history td small {display:block}
+.cx-funding-history caption {padding-bottom:var(--space-sm)}
+.cx-funding-history .data :is(td,th):not(:first-child) {text-align:right}
+.cx-funding-history .data th {position:sticky;top:0;background:var(--surface-3)}
+.cx-desk :is(.cx-costs,.cx-impact) {
+  display:grid;min-width:0;gap:var(--space-sm);padding:var(--space-md);border-radius:var(--radius-md);
+  background:var(--surface-2);border:1px solid var(--border);font-size:.75rem;color:var(--text-secondary)
+}
+.cx-desk :is(.cx-costs,.cx-impact) b {color:var(--text-primary)}
+.cx-desk :is(.cx-costs,.cx-impact) .cx-up {color:var(--up)}
+.cx-desk :is(.cx-costs,.cx-impact) .cx-down {color:var(--down)}
+.cx-costs tr[data-selected=true] {background:color-mix(in srgb,var(--info) 9%,transparent)}
+.cx-costs tr[data-selected=true] th,.cx-costs tr[data-selected=true] b {color:var(--info)}
+.cx-costs .cx-compare :is(td,th) {overflow-wrap:anywhere}
+.cx-costs .cx-compare th:first-child {width:32%;padding-left:var(--space-xs)}
+.cx-costs .cx-compare td[colspan] {text-align:left}
+.cx-costs .cx-compare small {display:block}
+.cx-cost-rates {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-sm);margin-block:var(--space-sm)}
+.cx-cost-rates input {width:100%;min-width:0}
+@container cx-portfolio (max-width:850px) {
+  .cx-earning-values {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@container cx-portfolio (max-width:680px) {
+  .cx-funding-history .table-wrap {max-height:none}
+  .cx-funding-history :is(table.data,caption,tbody) {display:block;min-width:0;width:100%}
+  .cx-funding-history thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .cx-funding-history tbody tr {
+    display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:var(--space-xs);
+    padding:var(--space-md) 0;border-top:1px solid var(--border)
+  }
+  .cx-funding-history .data td {grid-column:1/-1;padding:0;border:0;white-space:normal;overflow-wrap:anywhere}
+  .cx-funding-history .data td:first-child {grid-column:1}
+  .cx-funding-history .data td:last-child {grid-column:2;grid-row:1}
+  .cx-funding-history td[data-label] {display:flex;justify-content:space-between;gap:var(--space-md)}
+  .cx-funding-history td[data-label]::before {content:attr(data-label);color:var(--text-secondary);text-align:left}
+}
+@container cx-portfolio (max-width:560px) {
+  .cx-earning-values {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cx-desk .cx-earnings {padding-inline:var(--space-md)}
+  .cx-earning-values div:first-child {grid-column:1/-1}
+  .cx-earning-values dd {font-size:1rem}
+}
+@media(max-width:860px) {
+  .cx-desk .cx-route {padding:0 var(--space-md);gap:0 var(--space-sm)}
+  .cx-desk .cx-route nav {order:1;min-width:0;width:100%;flex-wrap:nowrap;overflow-x:auto;justify-content:space-between;gap:var(--space-md)}
+  .cx-desk-status {gap:var(--space-sm)}
+  .cx-desk :is(.cx-header,.cx-portfolio,.cx-progress,.cx-positions-panel,.cx-books-area,.cx-history summary,.cx-ticket) {scroll-margin-top:calc(var(--topbar-height) + 7rem)}
+  .cx-desk :is(.cx-earnings,.cx-costs) summary {padding-block:var(--space-sm)}
+}
+@media(max-width:520px) {
+  .cx-desk .cx-costs,.cx-desk .cx-impact {padding:var(--space-sm)}
+  .cx-cost-rates input {font-size:1rem}
+  .cx-route .cx-desk-status {font-size:.6875rem}
+}

@@ -18,7 +18,7 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type L
 import { VENUE_NAMES, checkOffHoursIsolatedLeverage, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
-import { dailyNetView, type ClosedNetRow } from './daily-net.ts';
+import { beijingDayStart, dailyNetView, type ClosedNetRow } from './daily-net.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
@@ -225,6 +225,8 @@ export interface LivePosition {
   closeReason: string | null; singleLeg: boolean; netUsd: number | null; note: string;
   /** 已决定结束，后续仅提交结算。保留原订单与首次结束时间，重启从这里续做。 */
   finishPending?: { reason: string; note: string; at: number; cooldownUntil: number };
+  /** 最近一个有减仓的北京日与该日首次减仓前已实现的净额；当日净额按差值归到成交日，回滚旧版忽略此字段。 */
+  exitDay?: { startMs: number; before: number };
   /** 人工确认结束时仍缺最终回报的订单，保留其原始编号供事后核对。 */
   dismissedOrders?: PendingOrder[];
   /** 回补或平仓从什么时候起一直取不到报价（取到就清掉）。 */ waitSince?: number | null;
@@ -1135,6 +1137,20 @@ export function createLiveTrader(deps: LiveDeps) {
     for (const leg of [position.a, position.b]) net += (leg.qty > 0 ? (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote - leg.entryQuote * Math.min(1, leg.exitQty / leg.qty)) : 0) - leg.feesUsd;
     return net;
   }
+  /** 必须在改动出场数量与手续费之前调用。没有标记的旧持仓从 0 起算，升级前的减仓计入本日，不漏计。 */
+  function markExitDay(position: LivePosition, time: number): void {
+    const startMs = beijingDayStart(time);
+    if (position.exitDay?.startMs === startMs) return;
+    position.exitDay = { startMs, before: position.exitDay ? netOf(position) : 0 };
+  }
+  /** 未结清持仓当日减仓已实现的净额。 */
+  function openExitNet(from: number): number {
+    let net = 0;
+    for (const position of active.values()) {
+      if (!position.finishPending && position.exitDay?.startMs === from) net += netOf(position) - position.exitDay.before;
+    }
+    return net;
+  }
   function finish(position: LivePosition, reason: string, note: string, command?: DexCommandWrite): boolean {
     const time = now();
     const previousNote = position.note, previousUpdatedAt = position.updatedAt;
@@ -1480,6 +1496,7 @@ export function createLiveTrader(deps: LiveDeps) {
       usedFeeA += addFeeA;
       usedFeeB += addFeeB;
 
+      markExitDay(cCopy, time);
       cCopy.a.exitQty = Math.min(cCopy.a.qty, cCopy.a.exitQty + allocA);
       cCopy.a.exitQuote += addQuoteA;
       cCopy.a.feesUsd += addFeeA;
@@ -1528,6 +1545,7 @@ export function createLiveTrader(deps: LiveDeps) {
       delete pNew.rollingUnwindBounds;
       delete pNew.closeSignalAt;
       delete pNew.finishPending;
+      delete pNew.exitDay;
       pNew.state = 'open';
       pNew.step = 'settle';
       pNew.singleLeg = false;
@@ -1585,6 +1603,7 @@ export function createLiveTrader(deps: LiveDeps) {
       ? {
           ...structuredClone(position),
           l2NetExec: undefined,
+          exitDay: undefined,
           state: 'closed',
           closedAt: time,
           updatedAt: time,
@@ -1686,7 +1705,7 @@ export function createLiveTrader(deps: LiveDeps) {
     if (filled > 0) {
       if (outcome.avgPrice === null) leg.estimated = true;
       if (pending.purpose === 'open' || pending.purpose === 'hedge') { leg.qty += filled; leg.entryQuote += filled * price; }
-      else { leg.exitQty += filled; leg.exitQuote += filled * price; }
+      else { markExitDay(position, now()); leg.exitQty += filled; leg.exitQuote += filled * price; }
       leg.feesUsd += filled * price * feeBpsOf(position, pending.leg, info) / 10_000;
       if (leg.venue === 'entropy') {
         try { deps.onEntropyFill?.(); } catch (error) { log(`varlighter: 实盘触发 Entropy 成本同步失败：${message(error)}`); }
@@ -3073,6 +3092,7 @@ export function createLiveTrader(deps: LiveDeps) {
       marks.push({ leg, rem, mid });
     }
     const priced = marks.length > 0;
+    if (priced) markExitDay(position, now());
     for (const { leg, rem, mid } of marks) { leg.exitQuote += rem * mid; leg.exitQty = leg.qty; leg.estimated = true; }
     const note = priced
       ? '实盘关闭期间账户上已无这笔持仓（在交易所手动平仓），未平部分按对账时的中间价估算，不含手动平仓的手续费'
@@ -4778,7 +4798,7 @@ export function createLiveTrader(deps: LiveDeps) {
         privateStreams: deps.privateStreams?.() ?? {},
         ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
-        ...closedLists(), todayNetUsd, dailyLoss: dailyNetView(time, store.liveClosedNet && readClosedNet, unsavedFinishCount), totals: summary?.totals() ?? store.liveTotals(),
+        ...closedLists(), todayNetUsd, dailyLoss: dailyNetView(time, store.liveClosedNet && ((from, to) => { const row = readClosedNet(from, to); return { ...row, netUsd: row.netUsd + openExitNet(from) }; }), unsavedFinishCount), totals: summary?.totals() ?? store.liveTotals(),
         ...(summary && { outcomes: summary.outcomes(time), breakdown: summary.breakdown(time) }),
       };
     },

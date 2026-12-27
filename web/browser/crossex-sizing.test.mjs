@@ -70,10 +70,13 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 15.3 × 6.5 × 3 对应 298.35 USD，2.2 × 130 仅 286 USD，偏离超过 2%。
   await ticket.getByText(/本批后名义偏离超过 2%/).waitFor();
+  const costs = ticket.getByRole('region', { name: '首批成本比较' });
+  assert.equal(await costs.count(), 0);
   const previewAction = ticket.getByRole('button', { name: '预览实盘开仓' });
   assert.equal(await previewAction.isDisabled(), true);
   // 上限改为 104 USD 后 16 股与 2.4 股恰好对齐，继续核对请求与预览锁定。
   await sliceInput.fill('104');
+  await costs.waitFor();
   await ticket.getByText(/当前每批上限折算主腿 16 股 KORU，单批挂单腿 2\.4 股 EWY。/).waitFor();
   const previewReqPromise = page.waitForRequest(r => r.url().includes('/api/crossex/preview') && r.method() === 'POST');
   await ticket.getByRole('button', { name: '预览实盘开仓' }).click();

@@ -680,6 +680,21 @@ test('当日净额在北京零点换日，不受 UTC today 口径影响', async 
   assert.equal(after.today.reverted, 2, 'today 仍从 UTC 零点起算');
 });
 
+test('当日净额：已上链但未最终确认的交易标不完整，已知亏损照计', async t => {
+  const s = setup(t);
+  await s.ready();
+  putSettled(s, 0, 'reverted', BEIJING_DAY, { feeWei: 10n ** 15n });
+  const tx = { ...walletTx(KEY, 1, BEIJING_DAY), start: WETH };
+  s.store.recordTx(tx);
+  const daily = () => s.engine.views.state().dailyLoss;
+  assert.equal(daily().complete, true, '尚未上链的交易没有手续费');
+  s.store.observeReceipt(tx.hash, 100, '0x' + 'cd'.repeat(32), 'success', 10n ** 15n, '等待最终确认');
+  const waiting = daily();
+  assert.equal(waiting.complete, false);
+  assert.ok(waiting.netUsd! < 0);
+  assert.match(waiting.note!, /1 笔交易已上链，等待最终确认/);
+});
+
 test('当日净额缺价格或缺金额时返回 null，不当作 0；无交易时为完整的 0', async t => {
   const s = setup(t);
   const daily = () => s.engine.views.state().dailyLoss;

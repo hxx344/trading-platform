@@ -9,6 +9,9 @@ import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
 import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
+import { PairEarnings } from './CrossExInsights.tsx';
+import { tradeResult } from './desk-insights.ts';
+import { useDeskJump } from './desk-navigation.ts';
 import './crossex-portfolio.css';
 
 const statusText = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
@@ -64,7 +67,9 @@ function coins(amounts: Record<string, string> | null | undefined) {
 }
 
 function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: boolean }) {
+  const jump = useDeskJump();
   const { job, pair } = row;
+  const net = tradeResult(row, fresh && vm.state ? vm.state.account : null)?.net;
   const selected = row.key === vm.activeKey;
   const quote = portfolioQuote(row, vm.now);
   const pct = job && taskPercent(job.done, job.plan.qty);
@@ -77,9 +82,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
   function inspect() {
     if (!selected) return vm.selectPair(pair);
     const selector = job ? '.cx-progress' : row.pending || row.residual ? '.cx-positions-panel' : '.cx-books-area';
-    const target = document.querySelector<HTMLElement>('.cx-desk ' + selector);
-    target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: 'start' });
+    jump(selector);
   }
   return <tr data-selected={selected} data-pair={row.key}>
     <th scope="row" className="cx-portfolio-name">
@@ -103,6 +106,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
       <small className={fresh && row.pnlUsd && Number(row.pnlUsd) ? Number(row.pnlUsd) > 0 ? 'cx-up' : 'cx-down' : undefined}>
         {fresh ? formatDecimal(row.pnlUsd, 2, { signed: true }) : '—'}
       </small>
+      {net && <small>交易净额 {formatDecimal(net.toFixed(), 2, { signed: true })}</small>}
       {fresh && row.realizedByCoin !== undefined && <details>
         <summary>本组累计</summary>
         <small>已实现毛盈亏 {coins(row.realizedByCoin)}</small>
@@ -136,7 +140,9 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
   </tr>;
 }
 
-export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portfolio: PortfolioView; vm: CrossExVM }) {
+export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
+  state: State; portfolio: PortfolioView; vm: CrossExVM; onExpired: () => void;
+}) {
   const [settings, setSettings] = useState(false);
   const [filter, setFilter] = useState<'all' | 'running' | 'attention'>('all');
   const { pairs, limits } = portfolio;
@@ -148,7 +154,7 @@ export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portf
   const occupied = current && portfolioOccupied(current);
   const remove = current?.saved || (portfolio.full && current && current.revision > 0 && !occupied);
   const locked = vm.busy || vm.unavailable;
-  return <section className="panel cx-portfolio" aria-label="组合工作台">
+  return <section className="panel cx-portfolio" tabIndex={-1} aria-label="组合工作台">
     <div className="panel-heading">
       <h2><Layers3 size={17} aria-hidden="true" />组合工作台
         <small>{pairs.length} 组 · 运行 {running.length}</small>
@@ -179,9 +185,12 @@ export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portf
       <div><dt>发单并发上限</dt><dd>{limits.concurrency} 组</dd></div>
     </dl>
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
+    {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined)
+      ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
+      : <small className="cx-earnings-empty muted">切换到已有交易记录的组合，可查看交易损益和逐期资金费。</small>}
     {pairs.length > 0 && <div className="cx-portfolio-note">
       <small className={!account || portfolio.exposureUsd == null ? 'cx-warn' : 'muted'}>
-        {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示
+        {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示 · 交易净额不含资金费
       </small>
       {(pairs.length > 4 || filter !== 'all') && <div className="cx-seg" role="group" aria-label="筛选组合">
         {([['all', '全部'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>

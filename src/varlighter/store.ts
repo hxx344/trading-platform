@@ -557,7 +557,11 @@ export function openVarLighterStore(file: string) {
       AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)
       AND net_usd IS NOT NULL`);
   const liveNetSince = db.prepare("SELECT COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ?");
-  const liveClosedNet = db.prepare("SELECT COUNT(*) - COUNT(net_usd) AS missing, COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ? AND closed_at < ?");
+  // 往日已减仓的部分归到当时的日子；没有 exitDay 的旧记录仍按结清日计整笔。
+  const liveClosedNet = db.prepare(`SELECT COUNT(*) - COUNT(net_usd) AS missing, COALESCE(SUM(net_usd - CASE
+      WHEN json_extract(json, '$.exitDay.startMs') = $from THEN json_extract(json, '$.exitDay.before')
+      WHEN json_extract(json, '$.exitDay.startMs') < $from THEN net_usd ELSE 0 END), 0) AS net
+    FROM live_positions WHERE state = 'closed' AND closed_at >= $from AND closed_at < $to`);
   const liveTotals = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net, SUM(CASE WHEN net_usd > 0 THEN 1 ELSE 0 END) AS wins FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)");
   const liveTradedClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0) ORDER BY closed_at DESC LIMIT ?");
   const liveSummary = db.prepare(`SELECT symbol, CAST(closed_at / 86400000 AS INTEGER) AS day, COALESCE(json_extract(json, '$.closeReason'), '') AS reason,
@@ -1148,7 +1152,7 @@ export function openVarLighterStore(file: string) {
     liveNetSince(since: number): number { return (liveNetSince.get(since) as { net: number }).net; },
     /** [from, to) 内全部已结束实盘持仓的净额合计与净额缺失的笔数。 */
     liveClosedNet(from: number, to: number): ClosedNetRow {
-      const row = liveClosedNet.get(from, to) as { missing: number; net: number };
+      const row = liveClosedNet.get({ from, to }) as { missing: number; net: number };
       return { missing: row.missing, netUsd: row.net };
     },
     /** 实盘成交过的笔数（第一腿没成交、什么都没发生的不算）与净盈亏。 */

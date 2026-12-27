@@ -40,7 +40,8 @@ export function parseNav(csv: string, ticker: 'SQQQ' | 'TQQQ', day: string) {
   return Number(value);
 }
 
-export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => number, alert: Alert, fetchImpl: FetchLike = fetch) {
+export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => number, alert: Alert, fetchImpl: FetchLike = fetch,
+  openGate?: () => { message: string } | null) {
   let nav: CloseNav | undefined, navAttempt = -Infinity;
   let directory = new Map<string, Route[]>(), quotes = new Map<string, Quote>();
   let error: string | null = null, directoryUntil = 0, running = false;
@@ -248,6 +249,9 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
         if (!closing) return;
         fail(blocked);
       }
+      // 熔断持续时在生成预览前拦下，否则每轮都留一条拒绝记录，会挤掉其他命令的幂等记录。
+      const lossBlock = closing ? null : openGate?.();
+      if (lossBlock) fail(lossBlock.message);
       const start = async () => {
         if (!closing) return open(event!, auth, subject, auth.token);
         const pair = holding!.pair!;
@@ -259,7 +263,8 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       };
       const p = await start();
       if (signal.aborted || cx.readonlyState().job?.id !== parent?.id) return;
-      // 一次授权只接续自身已完成批次。跨库间隙和未知回执不得重建新编号；明确熔断拒绝可在下次用新预览号派生重试编号。
+      // 一次授权只接续自身已完成批次。跨库间隙和未知回执不得重建新编号，防重复由占用标记负责；
+      // 开仓编号带预览号，熔断明确拒绝并回滚占用后，下次重试不会撞上已记录的拒绝。
       const reserved = store.transaction(() => {
         if (store.getMeta(lock) !== expected || store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token !== auth.token)
           return false;
@@ -268,8 +273,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       });
       if (!reserved) return;
       reservedByUs = true;
-      const retryAfterBreaker = rule.lastError?.includes('当日亏损熔断') ?? false;
-      const receipt = await cx.command('start', { requestId: 'exdiv-' + auth.token + '-' + seq + (retryAfterBreaker ? '-' + p.previewId : ''),
+      const receipt = await cx.command('start', { requestId: 'exdiv-' + auth.token + '-' + seq + (closing ? '' : '-' + p.previewId),
         confirm: true, previewId: p.previewId, mode: 'fok' }, subject);
       action = 'CrossEx 已受理' + (closing ? '退出 ' : '开仓 ') + receipt.jobId;
     } catch (err) {

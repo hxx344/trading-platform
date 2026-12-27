@@ -903,16 +903,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
     at: number,
     extras?: {
       orders?: readonly MakerOrderRecord[];
-      trades?: readonly MakerTradeRecord[];
       saveConfig?: boolean;
     },
   ): void {
+    // 实盘成交在扣减内存持仓时已入队，写库失败后由下一次快照或定时补写带上，不丢当日净额。
+    const liveTrades = [...pendingTradeWrites.values()].filter(trade => trade.mode === 'live');
     store.writeLiveTransaction(() => {
+      for (const trade of liveTrades) store.upsertMakerTrade(trade);
       if (extras?.orders) {
         for (const ord of extras.orders) store.upsertMakerOrder(ord);
-      }
-      if (extras?.trades) {
-        for (const tr of extras.trades) store.upsertMakerTrade(tr);
       }
       if (extras?.saveConfig || sim.hasConfigDirty()) {
         store.setState(MAKER_CONFIG_KEY, sim.config(), at);
@@ -920,6 +919,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
       store.setState(MAKER_LIVE_STATE_KEY, serializeLiveState(), at);
     });
+    for (const trade of liveTrades) if (pendingTradeWrites.get(trade.id) === trade) pendingTradeWrites.delete(trade.id);
     if (sim.hasConfigDirty()) sim.consumeConfigDirty();
     dataEpoch++;
     cachedViewStats = null;
@@ -1589,9 +1589,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
     closedAt: number,
     reason: string,
     closedAccountIndex?: number | null,
-  ): MakerTradeRecord | null {
+  ): void {
     const closeQty = Math.min(pos.qty, closeQtyRaw);
-    if (!(closeQty > QTY_EPS)) return null;
+    if (!(closeQty > QTY_EPS)) return;
     const remainQty = roundNear(Math.max(0, pos.qty - closeQty), sharedDec);
     const isFullClose = remainQty <= QTY_EPS;
     const ratio = isFullClose ? 1 : (pos.qty > QTY_EPS ? closeQty / pos.qty : 1);
@@ -1654,6 +1654,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     rt.totalNetBeforeRebateUsd += netBeforeRebateUsd;
     rt.totalNetUsd += netUsd;
 
+    // 先入队再等快照落库：库写不进时保留在队列里补写，当日净额也据此报不完整。
     const trade: MakerTradeRecord = {
       id: isFullClose ? pos.id : `${pos.id}-lv-${(++liveTradeSeq).toString(36)}-${closedAt.toString(36)}`,
       sessionId: pos.sessionId,
@@ -1681,6 +1682,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       markout3sBps: pos.markout3sBps,
       markout10sBps: pos.markout10sBps,
     };
+    pendingTradeWrites.set(trade.id, trade);
 
     const cfg = sim.config();
     if (rt.dayNetUsd <= -cfg.limits.dailyLossUsd) {
@@ -1691,7 +1693,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
       `实盘${isFullClose ? '平仓完成' : `微切片部分减仓 ${closeQty}（余 ${remainQty}）`}（${reason}）：净盈亏 ${netUsd >= 0 ? '+' : ''}$${netUsd.toFixed(3)}`,
       closedAt,
     );
-    return trade;
   }
 
   function creditLiveHedgeFill(
@@ -1702,9 +1703,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
     fillPriceE: number,
     at: number,
     hedgeAccountIndex?: number | null,
-  ): MakerTradeRecord[] {
+  ): void {
     const filledQty = roundNear(filledQtyRaw, managed.sharedSizeDecimals);
-    if (!(filledQty > QTY_EPS)) return [];
+    if (!(filledQty > QTY_EPS)) return;
     const hedgeSide: MakerSide = managed.record.side === 'buy' ? 'sell' : 'buy';
     const dirHedge = hedgeSide === 'buy' ? 1 : -1;
     const slipBps = expectedPx > 0 ? (dirHedge * (hedgeFillPx - expectedPx) / expectedPx) * 10_000 : 0;
@@ -1717,13 +1718,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
     managed.record.hedgeSlipBps = managed.hedgedSlipWeightedSum / managed.hedgedQty;
     managed.record.hedgeAt = at;
 
-    const closedTrades: MakerTradeRecord[] = [];
     let rem = filledQty;
     const existing = livePositionsByPair.get(managed.record.pairKey);
 
     if (existing && existing.side !== managed.record.side) {
       const closeQty = Math.min(existing.qty, rem);
-      const tr = recordLiveClosedSlice(
+      recordLiveClosedSlice(
         existing,
         closeQty,
         managed.sharedSizeDecimals,
@@ -1736,7 +1736,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         'reduce_alo',
         hedgeAccountIndex,
       );
-      if (tr) closedTrades.push(tr);
       rem = roundNear(rem - closeQty, managed.sharedSizeDecimals);
     }
 
@@ -1808,7 +1807,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         at,
       );
     }
-    return closedTrades;
   }
 
   function buildHedgeIocLimit(
@@ -1869,11 +1867,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (resolved.filledQty > QTY_EPS) {
           lastHedgeFillAtByMarket.set(`${inflight.venue}:${inflight.symbol}`, at);
         }
-        const trades = resolved.filledQty > QTY_EPS
-          ? creditLiveHedgeFill(managed, resolved.filledQty, resolved.avgPrice ?? inflight.expectedPx, inflight.expectedPx, inflight.fillPriceE, at, boundAcc)
-          : [];
+        if (resolved.filledQty > QTY_EPS) {
+          creditLiveHedgeFill(managed, resolved.filledQty, resolved.avgPrice ?? inflight.expectedPx, inflight.expectedPx, inflight.fillPriceE, at, boundAcc);
+        }
         managed.inFlightHedge = null;
-        persistLiveSnapshot(at, { orders: [managed.record], trades });
+        persistLiveSnapshot(at, { orders: [managed.record] });
         return true;
       }
       if (resolved.kind === 'unknown') {
@@ -2086,24 +2084,24 @@ export function createMakerEngine(options: MakerEngineOptions) {
             if (actualFilled > QTY_EPS) {
               lastHedgeFillAtByMarket.set(hedgeMarketKey, outcome.confirmAt ?? ackAt);
             }
-            const trades = actualFilled > QTY_EPS
-              ? creditLiveHedgeFill(
-                  managed,
-                  actualFilled,
-                  outcome.avgPrice && outcome.avgPrice > 0 ? outcome.avgPrice : planned.expectedPx,
-                  planned.expectedPx,
-                  fillPriceE,
-                  outcome.confirmAt ?? ackAt,
-                  boundAcc,
-                )
-              : [];
+            if (actualFilled > QTY_EPS) {
+              creditLiveHedgeFill(
+                managed,
+                actualFilled,
+                outcome.avgPrice && outcome.avgPrice > 0 ? outcome.avgPrice : planned.expectedPx,
+                planned.expectedPx,
+                fillPriceE,
+                outcome.confirmAt ?? ackAt,
+                boundAcc,
+              );
+            }
             managed.inFlightHedge = null;
             if (actualFilled >= stepDelta - QTY_EPS) {
               managed.hedgeRetries = 0;
             } else {
               managed.hedgeRetries++;
             }
-            persistLiveSnapshot(ackAt, { orders: [managed.record], trades });
+            persistLiveSnapshot(ackAt, { orders: [managed.record] });
             if (actualFilled < stepDelta - QTY_EPS && managed.hedgeRetries >= LIVE_HEDGE_MAX_RETRIES) {
               const remAfter = roundNear(managed.cumFilledQty - managed.hedgedQty, managed.sharedSizeDecimals);
               const note = `快腿 ${managed.hedgeVenue} IOC 对冲连续 ${LIVE_HEDGE_MAX_RETRIES} 次未完全成交（残余 ${remAfter}），保留残腿待人工确认`;
@@ -2970,7 +2968,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             if (filled > QTY_EPS) {
               incident.reducedQty = roundNear(incident.reducedQty + filled, sizeDec);
               incident.remainingQty = Math.max(0, roundNear(incident.adlQty - incident.reducedQty, sizeDec));
-              const tr = recordLiveClosedSlice(
+              recordLiveClosedSlice(
                 matchedPos,
                 filled,
                 sizeDec,
@@ -2986,7 +2984,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               if (filled >= plan.qty - QTY_EPS && shardPick.accountIndex !== undefined && incident.remainingQty > QTY_EPS && shardSplitBonus < 3) {
                 shardSplitBonus++;
               }
-              persistLiveSnapshot(ackAt, { trades: tr ? [tr] : [] });
+              persistLiveSnapshot(ackAt);
             } else {
               zeroOrPartialStreak++;
             }
@@ -2994,11 +2992,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }
 
           const actualFilled = Math.max(0, Math.min(plan.qty, out.filledQty));
-          const trades: MakerTradeRecord[] = [];
           if (actualFilled > QTY_EPS) {
             incident.reducedQty = roundNear(incident.reducedQty + actualFilled, sizeDec);
             incident.remainingQty = Math.max(0, roundNear(incident.adlQty - incident.reducedQty, sizeDec));
-            const tr = recordLiveClosedSlice(
+            recordLiveClosedSlice(
               matchedPos,
               actualFilled,
               sizeDec,
@@ -3011,7 +3008,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
               'adl_sync',
               shardPick.accountIndex,
             );
-            if (tr) trades.push(tr);
             if (actualFilled >= plan.qty - QTY_EPS && shardPick.accountIndex !== undefined && incident.remainingQty > QTY_EPS && shardSplitBonus < 3) {
               shardSplitBonus++;
             }
@@ -3019,7 +3015,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           if (actualFilled < plan.qty - QTY_EPS) {
             zeroOrPartialStreak++;
           }
-          persistLiveSnapshot(ackAt, { trades });
+          persistLiveSnapshot(ackAt);
         }
 
         if (incident.remainingQty <= QTY_EPS) {
@@ -3171,7 +3167,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         incident.remainingQty = Math.max(0, roundNear(incident.adlQty - incident.reducedQty, sizeDec));
         const rebateRate = slowVenue === 'entropy' ? ENTROPY_T3_REBATE_RATE : 0;
         const tFee = entropyTier3Fee(slowSpec.takerFeeBps, feeSnapshot(), rebateRate);
-        const tr = recordLiveClosedSlice(
+        recordLiveClosedSlice(
           matchedPos,
           filled,
           sizeDec,
@@ -3183,7 +3179,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           now(),
           'adl_sync',
         );
-        persistLiveSnapshot(now(), { trades: tr ? [tr] : [] });
+        persistLiveSnapshot(now());
       } else {
         zeroOrPartialStreak++;
       }
@@ -3363,7 +3359,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
       unwindRecord.slowAvgPx = slowOut.avgPrice ?? slowBest;
       let remHedge = filledSlow;
       let totalHedged = 0;
-      const trades: MakerTradeRecord[] = [];
       let lastHedgeFailNote = '';
       let hedgeWasUnknown = false;
       for (let shardStep = 0; shardStep < 5 && remHedge > QTY_EPS; shardStep++) {
@@ -3412,7 +3407,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           totalHedged = roundNear(totalHedged + hedgedSlice, sharedDec);
           remHedge = roundNear(Math.max(0, remHedge - hedgedSlice), sharedDec);
           unwindRecord.hedgedQty = totalHedged;
-          const tr = recordLiveClosedSlice(
+          recordLiveClosedSlice(
             curPos,
             hedgedSlice,
             sharedDec,
@@ -3425,7 +3420,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
             reason,
             shardPick.accountIndex,
           );
-          if (tr) trades.push(tr);
         }
         if (hedgedSlice < sliceQty - QTY_EPS) {
           unwindRecord.hedgeStatus = 'partial';
@@ -3450,12 +3444,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (livePositionsByPair.has(entry.pairKey)) {
           livePositionsByPair.get(entry.pairKey)!.attentionReason = note;
         }
-        persistLiveSnapshot(now(), { trades });
+        persistLiveSnapshot(now());
         return { ok: false, note };
       }
 
       delete liveInFlightUnwinds[entry.pairKey];
-      persistLiveSnapshot(now(), { trades });
+      persistLiveSnapshot(now());
       return { ok: true, note: `实盘双腿 reduceOnly IOC 平仓完成（${reason}，数量 ${totalHedged}）` };
     } finally {
       pos.closingPending = false;
@@ -4230,7 +4224,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       dbError: dbState.error,
       retentionDays: { orders: MAKER_ORDERS_RETENTION_DAYS, trades: MAKER_TRADES_RETENTION_DAYS },
       todayNetUsd: rt.dayNetUsd,
-      dailyLoss: dailyNetView(t, store.makerLiveClosedNet),
+      dailyLoss: dailyNetView(t, store.makerLiveClosedNet, (from, to) =>
+        [...pendingTradeWrites.values()].filter(trade => trade.mode === 'live' && trade.closedAt >= from && trade.closedAt < to).length),
       todayGrossFeesUsd: rt.dayGrossFeesUsd,
       todayRebateUsd: rt.dayRebateUsd,
       todayNetBeforeRebateUsd: rt.dayNetBeforeRebateUsd,
@@ -4418,7 +4413,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       () => store.writeLiveTransaction(() => {
         result = sim.resetPaper();
         pendingOrderWrites.clear();
-        pendingTradeWrites.clear();
+        for (const [id, trade] of pendingTradeWrites) if (trade.mode !== 'live') pendingTradeWrites.delete(id);
         pendingMarkoutPatches.clear();
         pendingOrderHedgePatches.clear();
         store.resetMakerPaper(t, sim.runtime());

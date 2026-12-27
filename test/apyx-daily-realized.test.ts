@@ -185,3 +185,16 @@ test('循环贷旧库升级后，首次结清时间不明的仓标 missing，确
     assert.equal(engine.dailyRealized(until, until + 24 * HOUR).coverage, 'missing');
   } finally { engine.close(); }
 }));
+
+test('循环贷当日结清后又被重开时标 missing，不用更小的部分值顶替已知亏损', () => withTempDir('apyx-daily-', dir => {
+  const engine = loopEngine(dir);
+  try {
+    engine.store.insertPosition(loopPosition('reopened', { borrowSharesRaw: '100', realizedPnlUsdc: -500, closedAt: from + HOUR }));
+    assert.equal(engine.dailyRealized(from, until).netUsd, -500);
+    repayArchived(engine, 'reopened', 40n, 2_000_000n);
+    assert.equal(engine.store.getPosition('reopened')!.closedAt, null);
+    const view = engine.dailyRealized(from, until);
+    assert.deepEqual([view.netUsd, view.coverage], [null, 'missing']);
+    assert.match(view.note!, /重开/);
+  } finally { engine.close(); }
+}));

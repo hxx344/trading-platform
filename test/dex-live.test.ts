@@ -990,6 +990,54 @@ test('进程重启：第一腿发出后、结果回来之前重启，查到结�
   g.check();
 });
 
+test('dailyLoss：跨北京零点分两天减完的持仓，各日只计当天成交，重启后不变', async t => {
+  const h = harness(t), s = h.s;
+  let live = h.boot();
+  h.enable(live, [NVDA]);
+  // T0 是北京 23:00，零点在一小时后。
+  const midnight = Date.parse('2026-11-27T16:00:00Z');
+  await h.open(live, NVDA);
+  await h.step(live, midnight - s.clock - 1_000);
+  s.place.lighter.push(fill(0.4, 110), miss());
+  s.place.entropy.push(fill(1, 100));
+  await h.closeSignal(live, NVDA);
+  assert.deepEqual([h.position(live).state, h.position(live).a.exitQty], ['closing', 0.4]);
+  const first = live.view().dailyLoss;
+  assert.equal(first.dayStartMs, midnight - 86_400_000);
+  assert.equal(first.complete, true);
+  assert.ok(first.netUsd! < -3, `未结清的减仓亏损须当日计入：${first.netUsd}`);
+
+  live = h.boot();
+  near(live.view().dailyLoss.netUsd!, first.netUsd!);
+  s.place.lighter.push(fill(0.6, 120));
+  await h.step(live, RETRY_MS);
+  const trade = h.trades(live)[0]!, second = live.view().dailyLoss;
+  assert.deepEqual([trade.state, second.dayStartMs, second.complete], ['closed', midnight, true]);
+  near(second.netUsd!, trade.netUsd! - first.netUsd!);
+  assert.ok(second.netUsd! < -11);
+  near(h.boot().view().dailyLoss.netUsd!, second.netUsd!);
+});
+
+test('dailyLoss：旧版已部分减仓、没有归属标记的持仓，升级后平完时整笔计入，不漏掉升级前的亏损', async t => {
+  const h = harness(t), s = h.s;
+  let live = h.boot();
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  s.place.lighter.push(fill(0.4, 110), miss());
+  s.place.entropy.push(fill(1, 100));
+  await h.closeSignal(live, NVDA);
+  const { exitDay, ...legacy } = h.store.liveActive()[0]!;
+  assert.ok(exitDay);
+  h.store.saveLive(legacy);
+  live = h.boot();
+  s.place.lighter.push(fill(0.6, 100.3));
+  await h.step(live, RETRY_MS);
+  const trade = h.trades(live)[0]!, view = live.view().dailyLoss;
+  assert.deepEqual([trade.state, view.complete], ['closed', true]);
+  assert.ok(trade.netUsd! < -3);
+  near(view.netUsd!, trade.netUsd!);
+});
+
 test('平仓重试：部分成交后接着平剩下的；一直平不掉到上限后转人工并停止；没有报价时等', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);

@@ -4,7 +4,8 @@ import {
   PanelLeftClose, PanelLeftOpen, Percent, Plus, Scale, ScrollText, Search, Server, Settings2, ShieldCheck, Sigma,
   SlidersHorizontal, TrendingUp, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { NativeTabContext } from './native-spread/native-tab-draft.ts';
 import type { Route } from './route.ts';
 import { CommandPalette } from './CommandPalette.tsx';
 import { UpdateStatus } from './operations/UpdateStatus.tsx';
@@ -33,6 +34,7 @@ type PageTab = { page: NavEntry; href: string };
 
 /** One shortcut per module, including the last visited subroute. Never render inactive desks. */
 const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
+  const nativeTab = useContext(NativeTabContext);
   const { page } = route;
   const href = tabHref(route);
   const [tabs, setTabs] = useState<PageTab[]>(() => [{ page, href }]);
@@ -59,12 +61,16 @@ const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
     if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
     else if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
   }, [page, order]);
+  function resume(tab: PageTab) {
+    if (nativeTab) nativeTab.resumeHref = tab.page === 'native-spread' ? tab.href : null;
+  }
   function close(tab: PageTab, index: number) {
     const next = visible[index + 1] ?? visible[index - 1];
     if (!next) return;
     refocus.current = true;
     setTabs(prev => prev.filter(item => item.page !== tab.page));
-    if (tab.page === page) location.hash = next.href;
+    if (nativeTab && tab.page === 'native-spread') nativeTab.draft = null;
+    if (tab.page === page) { resume(next); location.hash = next.href; }
   }
   return <nav className="open-pages" aria-label="已打开的页面">
     {visible.map((tab, index) => {
@@ -73,6 +79,9 @@ const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
         onMouseDown={visible.length > 1 ? e => { if (e.button === 1) e.preventDefault(); } : undefined}
         onAuxClick={visible.length > 1 ? e => { if (e.button === 1) { e.preventDefault(); close(tab, index); } } : undefined}>
         <a href={tab.href} ref={selected ? active : null} aria-current={selected ? 'page' : undefined}
+          onClick={event => {
+            if (!selected && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) resume(tab);
+          }}
           title={workspaceLabels[navEntries[tab.page].workspace] + ' / ' + title}>
           <Icon size={16} aria-hidden="true" />{title}
         </a>

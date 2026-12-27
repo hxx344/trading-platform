@@ -1,5 +1,6 @@
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { useDiscardNativeDraftOnDenial } from './native-tab-draft.ts';
 import { VENUES, VENUE_NAMES, type CexVenue, type Venue } from '../../../src/contracts.ts';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -77,6 +78,7 @@ export default function NativeAccountsPage({ focusVenue, onExpired }: { focusVen
   }, [focusVenue]);
 
   const desk = useLiveResource<DeskSummary>('/api/native-spread/state', { intervalMs: 10_000, onExpired });
+  useDiscardNativeDraftOnDenial(desk.error);
   const cexAccountsRes = useLiveResource<CexAccountsView>('/api/native-spread/cex-accounts', { intervalMs: 10_000, parse: parseCexAccountsView, onExpired });
   const varSessionRes = useLiveResource<SessionView>(NATIVE_VAR_SESSION_ENDPOINTS.session, { intervalMs: 10_000, parse: parseSessionView, onExpired });
   const hlAccountRes = useLiveResource<HlAccountView>(NATIVE_HL_ACCOUNT_ENDPOINT, { intervalMs: 10_000, parse: parseHlAccountView, onExpired });

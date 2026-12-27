@@ -53,7 +53,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     trades: [] as Trade[],
     onProof: undefined as ((watch?: EvidenceWatch) => void) | undefined,
     writer: undefined as (() => void) | undefined,
-    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage'>>,
+    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage' | 'fundingPage'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
     syncNonFatalHedge: false,
     adl: {} as Partial<Pick<CrossExClient, 'adlOrders' | 'adlDetail' | 'adlAccount' | 'adlRank'>>,
@@ -94,6 +94,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
         return { orders: flags.hideHistory ? [] : orders, trades: flags.trades };
       },
       ...(flags.reads.historyPage ? { historyPage: flags.reads.historyPage } : {}),
+      ...(flags.reads.fundingPage ? { fundingPage: flags.reads.fundingPage } : {}),
       async place(intent: Intent) {
         flags.now += flags.dispatchDelay;
         try { guard!(); }
@@ -628,6 +629,73 @@ test('CrossEx 杠杆只能逐腿修改，拒绝与结果未知区分，原号重
   await f.tick();
   assert.equal(f.orders.length, 2);
   await assert.rejects(f.send('leverage', config), /当前任务/);
+});
+
+test('资金费按组只读查询，拒绝错误绑定、只读令牌和查询期间变更', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const s = await f.read();
+  const key = pairKey(legacyKoruPair('BINANCE'));
+  const route = crossExModule(f.service).http!.routes.find(r => r.path === '/api/crossex/funding-history')!;
+  const get = (access = 'session', bindingVersion = s.bindingVersion, days = '7') => route.handle({
+    access, sessionId: subject, method: 'GET', url: new URL('http://localhost/api/crossex/funding-history?' +
+      new URLSearchParams({ pairKey: key, bindingVersion, days })),
+  } as ModuleRequest);
+  let calls = 0;
+  f.flags.reads.fundingPage = async () => {
+    calls++;
+    return { rows: [], headers: { limit: null, offset: null, total: null, headerInvalid: false, hasContentRange: false } };
+  };
+  await assert.rejects(async () => get('read-token'), /仅限/);
+  await assert.rejects(async () => get('session', s.bindingVersion, '0'), /参数/);
+  await assert.rejects(async () => get('session', 'old'), /变化/);
+  assert.equal(calls, 0);
+  const count = f.orders.length;
+  const response = await get();
+  assert.equal('status' in response && response.status, 200);
+  assert.equal(calls, 1);
+  assert.equal(f.orders.length, count);
+  const read = f.flags.reads.fundingPage;
+  f.flags.reads.fundingPage = async (...args) => {
+    const result = await read(...args);
+    await f.start({ qty: '15', slice: '15' });
+    return result;
+  };
+  await assert.rejects(async () => get(), /变化/);
+});
+
+test('资金费翻窗经真实组合账本核对已平双腿，保留原任务和订单', async t => {
+  const f = await fixture(t);
+  const pair = legacyKoruPair('BINANCE'), legs = [pair.legA, pair.legB];
+  const start = f.flags.now;
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const at = f.flags.now + 1000;
+  f.flags.now += 3000;
+  await f.start({ action: 'close', qty: '15', slice: '15' });
+  await f.tick();
+  assert.deepEqual(f.a.positions, flat());
+  const closed = f.flags.now;
+  const before = await f.read();
+  f.flags.reads.fundingPage = async (_from, to, page, symbol) => {
+    assert.equal(page, 1);
+    assert.equal(to, symbol ? closed : at + 500);
+    const rows = symbol ? legs.flatMap((l, i) => l.symbol === symbol ? [{
+      user_id: '42', symbol, position_id: String(i + 11), position_side: l.side,
+      closed_type: 'COMPLETE_CLOSED', create_time: String(start), update_time: String(closed), closed_qty: '15',
+    }] : []) : legs.map((l, i) => ({
+      user_id: '42', symbol: l.symbol, exchange_type: l.venue, id: String(i + 1), business_id: (i + 11) + '_' + at,
+      statement_type: 'FUNDING_FEE', coin: 'USDT', change: i ? '0.08' : '-0.03', create_time: String(at + 100 + i),
+    }));
+    return { rows, headers: { total: rows.length, limit: 1000, offset: 0, headerInvalid: false, hasContentRange: false } };
+  };
+  const result = await f.service.fundingHistory(pairKey(pair), before.bindingVersion, 7, at + 500);
+  assert.deepEqual(result.total, { USDT: '0.05' });
+  assert.equal(result.periods.length, 1);
+  assert.equal(result.periods[0]!.verified, true);
+  assert.equal(f.orders.length, 4);
+  assert.equal((await f.read()).revision, before.revision);
 });
 
 const heldPair = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };

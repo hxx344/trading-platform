@@ -263,6 +263,8 @@ const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_execute
   'last_executed_amount', 'last_executed_price', 'fee'];
 
 const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
+export const LIGHTER_ORDER_LIMIT = 'TRADE_LIGHTER_ORDER_LIMIT_ERROR';
+export const LIGHTER_ORDER_LIMIT_MESSAGE = 'Lighter 下单请求额度不足，请等待额度恢复后重新核对';
 export const POST_ONLY_REJECTION = '触及盘口对侧，Post-Only 挂单未挂出';
 const POST_ONLY_LABELS = new Set([
   'ORDER_POC_IMMEDIATE', 'POC_FILL', 'POST_ONLY_REJECT', 'ORDER_WOULD_TAKE',
@@ -347,8 +349,8 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
       case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return { message: 'CrossEx 仅接受 RPI 限价委托，未切换模式', fatal: true, code: label };
     }
   }
-  if (label === 'TRADE_LIGHTER_ORDER_LIMIT_ERROR') {
-    return { message: 'Lighter 下单请求额度不足，请等待额度恢复后重新核对', fatal: true, code: label };
+  if (label === LIGHTER_ORDER_LIMIT) {
+    return { message: LIGHTER_ORDER_LIMIT_MESSAGE, fatal: true, code: label };
   }
   if (isMakerTif(tif) && POST_ONLY_LABELS.has(label)) return { message: POST_ONLY_REJECTION, fatal: true, code: label };
   if (LIQUIDITY_LABELS.has(label)) return { message: NON_FATAL_REJECTION, fatal: false, code: label };
@@ -1237,14 +1239,27 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
   if (Array.isArray(account.assets) && account.assets.length <= 128) {
     const prices: Record<string, string> = {};
     const coins = new Set<string>();
+    const usdcVenues = new Set<string>();
+    let invalidUsdc = false;
     for (const item of account.assets) {
       if (!isRecord(item)) continue;
       const coin = optionalCoin(item.coin);
       if (!coin) continue;
       coins.add(coin);
       const px = optionalPositiveDecimal(item.price);
+      if (coin === 'USDC') {
+        // Reports can contain one row per venue. Row order must never select the FX rate.
+        const venue = item.exchange_type;
+        if (item.user_id !== user || !knownVenue(venue) || usdcVenues.has(venue) ||
+            !cleanMakerFields(item) || !px || (prices.USDC !== undefined && prices.USDC !== px)) {
+          invalidUsdc = true;
+          continue;
+        }
+        usdcVenues.add(venue);
+      }
       if (px !== undefined) prices[coin] = px;
     }
+    if (invalidUsdc) delete prices.USDC;
     if (coins.size) {
       result.assetCoins = [...coins].sort();
       result.assetPrices = prices;
@@ -1299,7 +1314,7 @@ function validIntent(intent: Intent): void {
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
   else check(intent.tif === 'IOC' && (iocBatch(intent.text) ||
-    (intent.venue === 'LIGHTER' && intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}$/.test(intent.text))));
+    ((intent.venue === 'LIGHTER' || intent.venue === 'HYPERLIQUID') && intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}$/.test(intent.text))));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
+import { LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderRejected } from '../src/crossex/client.ts';
+import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
@@ -71,7 +72,7 @@ function fixture(t: TestContext, left = defaultPair) {
   });
   const account = (): Account => ({
     at: time, uid, positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {},
-    ...(left === lighterPair ? { assetPrices: { USDC: '1' } } : {}),
+    ...(left !== defaultPair ? { assetPrices: { USDC: '1' } } : {}),
     initialMargin: '10', equity: '100000', available: '90000', openBlocked: null,
     leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [hit]: '5', [x]: '5', [y]: '5' },
   });
@@ -150,7 +151,7 @@ function fixture(t: TestContext, left = defaultPair) {
         },
       };
       const monitor = createAdlMonitor(runtime, () => interrupts.push(id), () => { flags.fail = true; }, () => {});
-      return { runtime, monitor, book };
+      return { runtime, monitor, book, readPair };
     }
     return { a: engine('primary', a, b), b: engine(secondary, b, a), interrupts,
       close() { b.close(); a.close(); } };
@@ -305,6 +306,76 @@ test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原�
     await f.recover();
     assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
     assert.equal(f.orders.length, 3);
+  }
+});
+
+test('Lighter 和 Hyperliquid 任一侧补差或只减回退不发 FOK', async t => {
+  const pair: PairConfig = { ...lighterPair,
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  for (const rollback of [false, true]) {
+    const f = fixture(t, pair);
+    f.generic(rollback ? 'B' : 'A');
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    f.restart();
+    f.flags.blocked = rollback;
+    f.flags.fill = o => o.qty;
+    for (let i = 0; i < 4 && f.orders.length < 3; i++) await f.recover();
+    assert.equal(f.orders.length, 3, f.a.book.state.job?.message);
+    const o = f.orders[2]!;
+    assert.deepEqual([o.venue, o.tif, o.qty, o.reduceOnly], ['HYPERLIQUID', 'IOC', '7', rollback]);
+    assert.match(o.text, rollback ? /^cx-br-/ : /^cx-i-/);
+    assert.equal(f.a.book.state.job?.done, rollback ? '3' : '10');
+  }
+});
+
+test('Lighter ADL 可减估算和真实减量共用 USDC 上限，缺少规格或不足最小量时均停止', async t => {
+  const f = fixture(t, lighterPair);
+  const a = lighterPair.legA.symbol, b = lighterPair.legB.symbol;
+  f.a.book.update(s => { setOwnedSymbol(s, a, '30'); setOwnedSymbol(s, b, '-30'); });
+  f.positions[a] = '40';
+  f.positions[b] = '-30';
+  const { book, monitor, runtime, readPair } = f.a;
+  await monitor.poll();
+  const account = await runtime.client().account();
+  const quotes = await readPair();
+  const now = runtime.now();
+  const before = book.state, after = structuredClone(before);
+  setOwnedSymbol(after, b, '0');
+  const reduce = () => adlReduction(lighterPair, before, after,
+    { id: '123', symbol: b, side: 'BUY', filled: '30', at: now, created: now }, account, quotes, runtime.market, now, false);
+  const view = () => monitor.view(account, undefined, quotes)?.capacity?.find(row => row.symbol === a);
+  const first = reduce();
+  assert.deepEqual([first.qty, first.remainingAfter, first.moreBatches], ['20', '10', true]);
+  assert.deepEqual([view()?.qty, view()?.batches], ['20', '2']);
+  quotes.gate.bookSpec!.lighter!.maxQuote = '1';
+  assert.throws(reduce, /上限/);
+  assert.equal(view(), undefined);
+  delete quotes.gate.bookSpec;
+  assert.throws(reduce, /限额不可用/);
+  assert.equal(view(), undefined);
+});
+
+test('Lighter 明确额度拒绝后单批和分批均停发，重启不重挂', async t => {
+  for (const closing of [false, true]) for (const kind of ['REJECT', 'FAIL', 'sync'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('A', closing);
+    if (kind === 'FAIL') f.a.book.update(s => { s.job!.plan.qty = '10'; delete s.job!.autoResume; });
+    f.flags.fill = () => '0';
+    f.flags.onPlace = o => {
+      if (kind === 'sync') throw new OrderRejected(LIGHTER_ORDER_LIMIT_MESSAGE, true, false, LIGHTER_ORDER_LIMIT);
+      Object.assign(o, { status: kind, rejection: LIGHTER_ORDER_LIMIT_MESSAGE, rejectionCode: LIGHTER_ORDER_LIMIT });
+    };
+    await executePairBatch(f.a.runtime);
+    const j = f.a.book.state.job!;
+    assert.equal(j.status, 'paused', j.message);
+    assert.equal(j.nextAt, null);
+    assert.match(j.message, /请求额度不足/);
+    assert.equal(j.autoResume, undefined);
+    f.restart();
+    assert.equal(autoResumeAt(f.a.book.state), null);
+    assert.equal(f.orders.length, 1);
+    assert.equal(f.a.book.state.job!.done, '0');
   }
 });
 

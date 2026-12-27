@@ -10,7 +10,7 @@ import { readCredentials, saveCredentials, validateCredentials } from '../src/cr
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import { createMarket } from '../src/crossex/market.ts';
-import { legacyKoruPair } from '../src/crossex/pair.ts';
+import { fxRateForCoin, legacyKoruPair } from '../src/crossex/pair.ts';
 import type { EvidenceWatch, Intent, Observation, Plan, ReadBatch } from '../src/crossex/types.ts';
 
 const creds = { key: 'test-key', secret: 'test-secret' };
@@ -242,6 +242,26 @@ async function inspectAssets(assets: unknown[], plan = splitMakerPlan) {
   assert.doesNotMatch(JSON.stringify(data), /assetIssue|singleUsdt/);
   return { ...makerBase(data)!, data };
 }
+
+test('Lighter 折算只接受同账户、同场所唯一且跨场所一致的 USDC 价格，冲突不受行序影响', async () => {
+  const lighter = { ...auxiliary, exchange_type: 'LIGHTER', price: '1.00' };
+  const bybit = { ...lighter, exchange_type: 'BYBIT', price: '1' };
+  const read = async (rows: unknown[]) => (await fixture({ accounts: { ...account, assets: [singleAsset, ...rows] },
+    positions: [], open_orders: [] }, undefined, '19').client.account()).assetPrices;
+  for (const rows of [[lighter], [lighter, bybit], [bybit, lighter]]) {
+    assert.equal(fxRateForCoin('USDC', await read(rows)), '1');
+  }
+  for (const bad of [{ ...bybit, user_id: '20', price: '0.1' }, { ...bybit, user_id: undefined },
+    { ...bybit, price: '0.98' }, { ...bybit, price: '0' }, { ...bybit, exchange_type: 'UNKNOWN' },
+    { ...bybit, label: 'ERROR' }, lighter, { ...lighter, price: '0.1' }]) {
+    for (const rows of [[bad, lighter], [lighter, bad]]) {
+      const prices = await read(rows);
+      assert.equal(fxRateForCoin('USDC', prices), null);
+      assert.equal(prices?.USDT, '1');
+    }
+  }
+  assert.equal(fxRateForCoin('USDC', await read([{ ...lighter, user_id: '20' }])), null);
+});
 
 test('CrossEx 逐币核仓快速额度只允许唯一 USDT 和逐项为零的附属行，保留原始估值及其他模式边界', async () => {
   const btc: Record<string, string> = { ...auxiliary, coin: 'BTC', price: '89123.44' };
@@ -996,6 +1016,12 @@ test('CrossEx Lighter 只发同合约 POC 和限价 IOC，回退须只减，拒�
   }
   await assert.rejects(client.setLeverage('LIGHTER', '2', 'LIGHTER_FUTURE_TRUMP_USDT'), OrderRejected);
   assert.equal(calls.length, 0);
+  const hl = fixture({ orders: { ...ack, text: rollback } }, () => {}, '19');
+  const reverse: Intent = { ...target, venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC',
+    tif: 'IOC', text: rollback, reduceOnly: true };
+  await assert.rejects(hl.client.place({ ...reverse, reduceOnly: false }), OrderRejected);
+  assert.equal(await hl.client.place(reverse), ack.order_id);
+  assert.equal(hl.calls.length, 1);
   const limited = fixture({ orders: Response.json({ label: 'TRADE_LIGHTER_ORDER_LIMIT_ERROR' }, { status: 400 }) }, () => {}, '19');
   await assert.rejects(limited.client.place(target), (e: unknown) => e instanceof OrderRejected && e.fatal && /请求额度不足/.test(e.message));
   assert.equal(limited.calls.length, 1);

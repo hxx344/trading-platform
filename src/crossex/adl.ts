@@ -503,7 +503,10 @@ function adlBatchSize(
       if (t < maxTier) continue;
       throw new AdlStopError('notional-cap', '单步长名义额超过单批 ' + notionalCap.toFixed() + ' USD 护栏上限，已停批转人工');
     }
-    const maxSingle = D.min(totalStep, maxLimitQty, maxNotionalQty);
+    // Lighter 的原生单笔上限按 USDC 而非 USD 计。买入按保护价上界，卖出按买一封顶。
+    const limits = q.venue === 'LIGHTER' ? q.bookSpec?.lighter : undefined;
+    const nativeQty = limits ? new D(limits.maxQuote).divToInt(worstBest.mul(step)).mul(step) : maxLimitQty;
+    const maxSingle = D.min(totalStep, maxLimitQty, maxNotionalQty, nativeQty);
     if (maxSingle.lt(minOrder)) {
       if (t < maxTier) continue;
       throw new AdlStopError('notional-cap', '受单笔限价或名义上限约束，单批数量低于合约最小下单量，已停批转人工');
@@ -577,6 +580,8 @@ function adlBatchSize(
     if (!limitPrice.gt(0) || !limitPrice.mod(tick).isZero()) {
       throw new AdlRetryError('book', '保护限价计算无效，等待盘口刷新', 'waiting-book');
     }
+    const issue = lighterOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true);
+    if (issue) throw new AdlStopError('unsupported', issue);
     return { side, qty, worst, best, limitPrice, tier: cfg.tier, depthShrunk, minOrder };
   }
   throw new AdlRetryError('depth', '护栏内可见盘口深度不足，等待回补', 'waiting-book');
@@ -631,8 +636,6 @@ export function adlReduction(pair: PairConfig, before: Ledger, after: Ledger, ev
       qty.mul(div).gt(cap) || qty.mul(initialHitPrior).gt(propRem)) {
     throw new AdlStopError('dust', '可减数量不符合合约规则或护栏上限，已停批请人工处理');
   }
-  const issue = lighterOrderIssue(input.q, qty.toFixed(), limitPrice.toFixed(), true);
-  if (issue) throw new AdlStopError('unsupported', issue);
   return { target, side, qty: qty.toFixed(), price: limitPrice.toFixed(), tier, worst: worst.toFixed(), best: best.toFixed(),
     exact: qty.mul(div).eq(gap), moreBatches: totalStep.gt(qty), remainingAfter: totalStep.minus(qty).toFixed(),
     depthShrunk };

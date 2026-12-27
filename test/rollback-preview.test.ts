@@ -256,11 +256,20 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['funding-history-blocks', 'crossex-portfolio', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['funding-history-blocks', 'crossex-lighter', 'crossex-portfolio', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+});
+
+test('CrossEx 回退至 Lighter 只读版本时核对交易与空仓收藏，不接受未发布的标签', () => {
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.394.0');
+  assert.equal(evaluateRollback({ current: 'v0.394.0', target: 'v0.393.0', facts: facts(), now: 123 }).supported, false);
+  const known = facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
+  const warning = item(report('v0.394.0', 'v0.393.1', known), 'crossex-lighter');
+  assert.equal(warning.verdict, 'unknown');
+  assert.match(warning.steps.join(' '), /原号.*空仓.*收藏/);
+  assert.equal(item(report('v0.394.0', 'v0.392.2'), 'crossex-lighter').verdict, 'compatible');
 });
 
 test('旧版无法接管多组账本，回退须人工核实并移除连接', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.392.1');
   assert.equal(evaluateRollback({current:'v0.392.1',target:'v0.392.0',facts:facts(),now:123}).supported,false);
   const p = report('v0.392.1', 'v0.391.3', facts({dataFiles:{...emptyFiles(),'crossex-koru.sqlite':true}}));
   assert.equal(item(p, 'crossex-portfolio').verdict,'unknown');

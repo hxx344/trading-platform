@@ -4,7 +4,7 @@ import { lighterOrderIssue } from './lighter-rules.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { isFatalOrderRejection, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
+import { isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -143,6 +143,14 @@ export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?:
   return true;
 }
 
+function pauseLighterLimit(job: Job, code?: string) {
+  if (code !== LIGHTER_ORDER_LIMIT) return;
+  delete job.autoResume;
+  if (job.status === 'running') job.status = 'paused';
+  job.nextAt = null;
+  job.message = LIGHTER_ORDER_LIMIT_MESSAGE;
+}
+
 function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false) {
   const job = s.job!;
   const pair = resolvePair(job.plan);
@@ -195,6 +203,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
   job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  if (filled.isZero()) pauseLighterLimit(job, order.rejectionCode);
   job.updatedAt = now;
 }
 
@@ -403,6 +412,7 @@ async function submitAndWait(
           s.job!.pending = null;
           if (opts?.firstCheck) delete s.job!.hedgeCheck;
           if (opts?.start) delete s.job!.genericRepair;
+          pauseLighterLimit(s.job!, error.code);
           Object.assign(s, emptyEvidence());
           s.pendingAt = null;
           s.job!.updatedAt = now();
@@ -819,7 +829,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         s.job!.message = nextStatus === 'running'
           ? `${firstLabel} 未成交（${orderFirst.status}），等待下一批`
           : `${firstLabel} 未成交（${orderFirst.status}），任务已${nextStatus === 'stopped' ? '停止' : '暂停'}`;
-        if (streamLost) s.job!.message = 'WS 中断，已核清撤单，请重新确认';
+        if (orderFirst.rejectionCode === LIGHTER_ORDER_LIMIT) s.job!.message = LIGHTER_ORDER_LIMIT_MESSAGE;
+        else if (streamLost) s.job!.message = 'WS 中断，已核清撤单，请重新确认';
         else if (reprice) s.job!.message = paused ? '连续追价已达上限，请复核' : '盘口变化，已核清撤单，等待重挂';
         s.job!.nextAt = nextStatus === 'running' ? now() + (reprice ? 500 : job.plan.intervalSec * 1000) : null;
         s.job!.updatedAt = now();
@@ -1288,7 +1299,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const issue = lighterOrderIssue(q, qty.toFixed(), limit.toFixed(), !add);
   if (issue) throw conflict(issue);
   // IOC 可部分成交。补差沿用 cx-i 归入已对冲量，回退保留 cx-br 并单独累计已减量。
-  const ioc = leg.venue === 'LIGHTER';
+  const ioc = leg.venue === 'LIGHTER' || (hasLighter(pair) && leg.venue === 'HYPERLIQUID');
   const intent: Intent = {
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
     orderType: 'LIMIT', tif: ioc ? 'IOC' : 'FOK',

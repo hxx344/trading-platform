@@ -8,15 +8,32 @@
 //    提供明确识别与告警，减险时从远端空仓扣除其他仓位的份额，并校验仍可能成交的挂单；
 // 5) 任一在途对冲期间绝不 fail-open 清空既有 L205 阻断原因，任一引擎建库降级即 fail-closed 阻断共享账户。
 import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts';
-import type { VenueConnector } from '../connector.ts';
-import { add, cmp, isZero, min, sub } from '../decimal.ts';
+import type { OrderReport, VenueConnector } from '../connector.ts';
+import { add, cmp, isZero, min, mul, sub } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
-import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, estimatedStrcFeeUsd, hedgeAccountKey, sanitizeExecError, type ApyxHedgeRecord } from './exec-types.ts';
 
 export type ApyxL205EngineId = 'cow' | 'flash_loop';
 
 /** 同账户其他仓位的已归属原单待核。获取终态后仍须重新执行全部发单检查。 */
 export class ApyxPeerOrderPendingError extends Error {}
+
+/** 撤单后的原号回报可能只确认受理或部分成交。两套账本保留同一证据，等终态再释放占用。 */
+export function strcGtxCancelEvidence(order: ApyxHedgeRecord, report: OrderReport, ackAt: number) {
+  if (report.clientOrderId !== order.clientOrderId || !report.remoteId || (order.remoteId && report.remoteId !== order.remoteId)
+    || report.symbol !== order.symbol || report.side !== order.side || cmp(report.quantity, order.qty) !== 0) {
+    throw new Error('GTX 撤单回报与原委托不一致，保留原号待核');
+  }
+  const filledQty = report.filledQuantity;
+  const avgPrice = report.averagePrice;
+  const feeUsd = !isZero(filledQty) && avgPrice ? estimatedStrcFeeUsd(mul(filledQty, avgPrice)) : order.feeUsd;
+  const status: ApyxHedgeRecord['status'] = !report.terminal ? 'unknown'
+    : report.status === 'filled' ? 'filled'
+      : !isZero(filledQty) ? 'partial'
+        : report.status === 'rejected' ? 'rejected' : 'canceled';
+  return { filledQty, avgPrice, feeUsd, status, remoteId: report.remoteId, ackAt,
+    error: report.terminal ? null : 'GTX 撤单后原委托尚未核清，继续按原号核对' };
+}
 
 /** receivedAt 是本机采样时间。查无后核销还要求快照来自最后一次查单之后发起的新读取。 */
 export function currentStrcSnapshot(

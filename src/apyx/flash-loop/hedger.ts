@@ -9,7 +9,7 @@ import { hedgeAccountKey, priceAtOffsetBps } from '../exec-types.ts';
 import type { ApyxFlashLoopStore, FlashLoopHedgeInsert, FlashLoopHedgeRecord, FlashLoopHedgeRole, FlashLoopPositionRecord } from '../flash-loop-store.ts';
 import { computeApyUsdHedgeQty, sanitizeFlashLoopError } from '../flash-loop-types.ts';
 import type { FlashLoopConfig } from '../flash-loop-types.ts';
-import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, currentStrcSnapshot, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
+import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, currentStrcSnapshot, strcGtxCancelEvidence, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
 import type { ApyxL205Coordinator, ApyxL205ParticipantLedger } from '../l205-coordinator.ts';
 import { hasWorkingHedgeEvidence, manualShortCloseReason, pendingLoopEvidence, unverifiedTip, waitingGtxReceipt, workingHedgeReceipt } from './receipt-events.ts';
 import { BINANCE_TAKER_FEE_RATE, FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS, FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, GTX_CANCEL_TIMEOUT_MS, GTX_MAKER_WAIT_MS, HEDGE_MAX_SLICES, HEDGE_SLICE_TARGET_USD, HEDGE_SLICE_THRESHOLD_USD, MAX_HEDGE_ATTEMPTS, MAX_MAINT_MARGIN_RATIO, MAX_TRANSIENT_HEDGE_PREFLIGHT_RETRIES, MAX_UNWIND_ATTEMPTS, MIN_AVAILABLE_MARGIN_RATIO, MIN_LIQUIDATION_DISTANCE_PCT, RULES_TTL_MS, STRC_MAX_STALE_MS, TRANSIENT_HEDGE_PREFLIGHT_BACKOFF_MS, defaultSleep, isSecurityAttentionReason, isTransientBinanceReadError, makeClientOrderId, weightedAvg } from './types.ts';
@@ -1213,9 +1213,6 @@ export class FlashLoopStrcHedger {
           } finally {
             clearTimeout(cancelTimer);
           }
-          if (signal.aborted && !report.terminal) {
-            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
-          }
         }
 
         const ackAt = this.now();
@@ -1247,6 +1244,9 @@ export class FlashLoopStrcHedger {
             totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, avg);
             totalFilled = add(totalFilled, saved.deltaQty);
             remaining = floorToStep(sub(remaining, saved.deltaQty), rules.qtyStep);
+          }
+          if (signal.aborted) {
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
           }
           const recov = await this.reconcileUnknownHedge(saved.hedge, orderReq, positionId, signal, false, true);
           if (signal.aborted) {
@@ -1360,7 +1360,7 @@ export class FlashLoopStrcHedger {
         // P1-D6（对齐 hedger.ts:1441-1482）：非紧急 LIMIT_GTX 平空单落盘后遇 signal.aborted（非确定未受理），用独立超时 AbortController 尽责撤单防留置活单
         if (tryGtxMaker && signal.aborted) {
           const current = this.store.getHedge(clientOrderId) ?? { ...rec, binanceAccountKey: currentAccKey };
-          let canceledTerminal: OrderReport | null = null;
+          let cancelReport: OrderReport | null = null;
           if (typeof this.binance.cancel === 'function') {
             const cancelCtrl = new AbortController();
             const cancelTimer = setTimeout(
@@ -1369,7 +1369,7 @@ export class FlashLoopStrcHedger {
             );
             cancelTimer.unref?.();
             try {
-              canceledTerminal = await this.binance.cancel(this.binding, orderReq, {
+              cancelReport = await this.binance.cancel(this.binding, orderReq, {
                 beforeSend: () => {},
                 signal: cancelCtrl.signal,
                 remoteId: current.remoteId,
@@ -1379,37 +1379,20 @@ export class FlashLoopStrcHedger {
               clearTimeout(cancelTimer);
             }
           }
-          if (canceledTerminal?.terminal) {
+          if (cancelReport) {
             const cAt = this.now();
-            const cFilled = canceledTerminal.filledQuantity;
-            const cAvg = canceledTerminal.averagePrice ?? current.avgPrice;
-            const cFee = !isZero(cFilled) && cAvg
-              ? Number((Number(mul(cFilled, cAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4))
-              : current.feeUsd;
-            const cStatus: FlashLoopHedgeRecord['status'] =
-              canceledTerminal.status === 'filled' ? 'filled'
-                : !isZero(cFilled) ? 'partial'
-                  : canceledTerminal.status === 'rejected' ? 'rejected'
-                    : 'canceled';
             const latestCurrent = this.store.getHedge(clientOrderId) ?? current;
             try {
               const saved = this.store.saveHedgeAndAccruePosition({
-                ...latestCurrent,
-                filledQty: cFilled,
-                avgPrice: cAvg,
-                feeUsd: cFee,
-                status: cStatus,
-                remoteId: canceledTerminal.remoteId ?? latestCurrent.remoteId,
-                ackAt: cAt,
-                error: null,
+                ...latestCurrent, ...strcGtxCancelEvidence(latestCurrent, cancelReport, cAt),
               }, cAt);
-              if (!isZero(saved.deltaQty) && cAvg) {
-                totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, cAvg);
+              if (!isZero(saved.deltaQty) && saved.hedge.avgPrice) {
+                totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, saved.hedge.avgPrice);
                 totalFilled = add(totalFilled, saved.deltaQty);
                 remaining = floorToStep(sub(remaining, saved.deltaQty), rules.qtyStep);
               }
             } catch (dbErr) {
-              const reason = `GTX 中止撤单终态（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeFlashLoopError(dbErr)}`;
+              const reason = `GTX 中止撤单回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeFlashLoopError(dbErr)}`;
               this.log(reason);
               this.onHaltNeeded?.(reason, 'security');
               this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
@@ -1649,35 +1632,22 @@ export class FlashLoopStrcHedger {
             } finally {
               clearTimeout(cancelTimer);
             }
-            if (canceled?.terminal) {
+            if (canceled) {
               const cAt = this.now();
-              const cFilled = canceled.filledQuantity;
-              const cAvg = canceled.averagePrice ?? current.avgPrice;
-              const cFee = !isZero(cFilled) && cAvg ? Number((Number(mul(cFilled, cAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4)) : 0;
-              const cStatus: FlashLoopHedgeRecord['status'] =
-                canceled.status === 'filled' ? 'filled'
-                  : !isZero(cFilled) ? 'partial'
-                    : canceled.status === 'rejected' ? 'rejected'
-                      : 'canceled';
               let cSaved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
               try {
                 cSaved = this.store.saveHedgeAndAccruePosition({
-                  ...current,
-                  filledQty: cFilled,
-                  avgPrice: cAvg,
-                  feeUsd: cFee > 0 ? cFee : null,
-                  status: cStatus,
-                  remoteId: canceled.remoteId,
-                  ackAt: cAt,
-                  error: null,
+                  ...current, ...strcGtxCancelEvidence(current, canceled, cAt),
                 }, cAt);
               } catch (dbErr) {
-                const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）撤单终态落库失败：${sanitizeFlashLoopError(dbErr)}`;
+                const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）撤单回执落库失败：${sanitizeFlashLoopError(dbErr)}`;
                 this.log(reason);
                 this.onHaltNeeded?.(reason, 'security');
                 this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
                 return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
               }
+              const cAvg = cSaved.hedge.avgPrice;
+              const cFee = cSaved.hedge.feeUsd ?? 0;
               if (!isZero(cSaved.deltaQty) && cAvg) {
                 lastAvg = weightedAvg(totalDelta, lastAvg, cSaved.deltaQty, cAvg);
                 totalDelta = add(totalDelta, cSaved.deltaQty);

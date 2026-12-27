@@ -144,6 +144,81 @@ test('循环贷成交事务回滚后重启，原单查无且净仓未更新仍�
 });
 
 for (const owner of ['cow', 'loop'] as const) {
+  for (const step of ['中止发单', '静置后中止'] as const) {
+    test(`${owner} GTX ${step}，撤单后原号仍未终结，重启按受理编号补记一次迟到成交`, async () => {
+      await withTempDir('apyx-shared-cancel-', async dir => {
+        const exchange = sharedBinance();
+        let engines = openEngines(dir, exchange);
+        try {
+          await openBoth(engines, exchange);
+          if (owner === 'cow') recordCowFill(engines.cow, 'sell_apx', exchange.now());
+          else recordLoopSale(engines.loop);
+          exchange.state.ask = '100.05';
+          Object.assign(exchange.connector.capabilities, { postOnly: true, cancelable: true });
+          const stop = new AbortController();
+          const sent: OrderRequest[] = [];
+          let canceled = 0;
+          exchange.connector.place = async (_binding, req, opts) => {
+            opts.beforeSend();
+            sent.push(req);
+            const accepted = exchange.fill(req, '0', false);
+            if (step === '中止发单') {
+              stop.abort();
+              throw new VenueError('uncertain', '发单应答丢失');
+            }
+            return { ...accepted, status: 'new', averagePrice: null };
+          };
+          exchange.connector.cancel = async (_binding, req, opts) => {
+            if (!opts.signal.aborted) canceled++;
+            stop.abort();
+            if (step === '静置后中止') return exchange.fill(req, '1', false);
+            return { ...exchange.reports.get(req.clientOrderId)!, status: 'acknowledged', averagePrice: null };
+          };
+          const result = owner === 'cow'
+            ? await engines.cow.hedger.unwindShort(owner, DEFAULT_APYX_EXEC_CONFIG, stop.signal, { preferMaker: true })
+            : await loopHedger(engines).unwindTo(owner, '4', DEFAULT_FLASH_LOOP_CONFIG, stop.signal, undefined, false);
+          assert.equal(result.ok, false);
+          assert.deepEqual(sent.map(req => req.timeInForce), ['gtx']);
+          assert.equal(canceled, 1);
+          const request = sent[0]!;
+          const { clientOrderId } = request;
+          const { remoteId } = exchange.reports.get(clientOrderId)!;
+          exchange.unindexed.add(clientOrderId);
+          exchange.state.openOrders = [];
+          await exchange.sleep(30_000);
+          engines.close();
+          engines = openEngines(dir, exchange);
+          const hedger = owner === 'cow' ? engines.cow.hedger : loopHedger(engines);
+          const store = engines[owner].store;
+          const closed = () => owner === 'cow' ? engines.cow.store.getPosition(owner)!.unwoundStrcQty
+            : engines.loop.store.getPosition(owner)!.unwoundHedgeQty;
+          assert.equal((await hedger.recoverUnsettledHedges(signal, owner)).settled, 0);
+          assert.deepEqual(store.listUnsettledHedges().map(h => [h.clientOrderId, h.remoteId, h.status]), [[clientOrderId, remoteId, 'unknown']]);
+          assert.equal(closed(), step === '静置后中止' ? '1' : '0');
+          assert.ok(exchange.queries.length >= 2 && exchange.queries.every(q => q.remote === remoteId));
+          // 重启后原委托短暂可见，补撤回传新的累计成交，随后原号索引再次消失。
+          exchange.unindexed.delete(clientOrderId);
+          exchange.connector.cancel = async (_binding, req) => {
+            exchange.unindexed.add(req.clientOrderId);
+            const progress = exchange.fill(req, '1.5', false);
+            exchange.state.openOrders = [];
+            return progress;
+          };
+          assert.equal((await hedger.recoverUnsettledHedges(signal, owner)).settled, 0);
+          assert.equal(closed(), '1.5');
+          assert.equal(store.getHedge(clientOrderId)!.status, 'unknown');
+          exchange.unindexed.delete(clientOrderId);
+          exchange.fill(request, '2', true);
+          assert.equal((await hedger.recoverUnsettledHedges(signal, owner)).settled, 1);
+          assert.equal((await hedger.recoverUnsettledHedges(signal, owner)).checked, 0);
+          assert.equal(closed(), '2');
+          assert.equal(exchange.state.shortQty, '10'); // 两仓 8 + 4，共计只平 2
+          assert.equal(sent.length, 1);
+        } finally { engines.close(); }
+      });
+    });
+  }
+
   test(`${owner} 等待校时超过 STRC 有效期时，禁止使用旧盘口发单`, async () => {
     await withTempDir('apyx-shared-expiry-', async dir => {
       const exchange = sharedBinance();

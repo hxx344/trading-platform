@@ -347,6 +347,9 @@ interface LiveInFlightUnwind {
   note: string | null;
 }
 
+type OpeningAdlEvidence = Pick<HlUserFillEvent,
+  'tid' | 'coin' | 'slowVenue' | 'symbol' | 'side' | 'time' | 'isSnapshot' | 'isAdl' | 'adlReducedQty' | 'receivedAt'>;
+
 interface LiveManagedOrder {
   record: MakerOrderRecord;
   clientId: number;
@@ -374,6 +377,8 @@ interface LiveManagedOrder {
   /** 已保存的逐笔编号独立计量，不把聚合回报或旧快照下界作为逐笔起点。 */
   tidFilledQty: number;
   firstSlowFillAt?: number;
+  /** 取窗中到达的首仓 ADL。与同一订单一起持久化，核清源时前不消耗事件编号。 */
+  pendingOpeningAdls?: OpeningAdlEvidence[];
   tidQuoteSum: number;
   creditedSlowQuote: number;
   exactFillCost?: boolean;
@@ -1648,7 +1653,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   function requiresAdlHandoff(order: LiveManagedOrder): boolean {
-    return requiresCloseHandoff(order) || (order.record.role === 'open'
+    return Boolean(order.pendingOpeningAdls?.length) || requiresCloseHandoff(order) || (order.record.role === 'open'
       && liveState.adlIncidents.some(i => i.pairKey === order.record.pairKey && i.status === 'manual_review'));
   }
 
@@ -2709,9 +2714,25 @@ export function createMakerEngine(options: MakerEngineOptions) {
     };
   }
 
+  /** 无本地仓位时，实时回报可能晚于本次历史取样，也可能属于上一仓。等同一原单的首笔源时。 */
+  function deferOpeningAdl(order: LiveManagedOrder, fill: HlUserFillEvent): boolean {
+    if (order.record.role !== 'open' || (!openingWindowReads.has(order) && !order.pendingOpeningAdls?.length)
+      || livePositionsByPair.has(order.record.pairKey) || fill.slowVenue !== order.slowVenue
+      || fill.coin !== order.slowCoin || fill.side === order.record.side
+      || accountIdOf(order.slowVenue) !== order.slowAccountId) return false;
+    const waiting = order.pendingOpeningAdls ?? [];
+    if (waiting.some(e => e.tid === fill.tid)) return true;
+    if (waiting.length >= PROCESSED_ADL_TIDS_LIMIT) return false; // 已满则走原有人工交接，不挤掉旧证据。
+    const { tid, coin, slowVenue, symbol, side, time, isSnapshot, isAdl, adlReducedQty, receivedAt } = fill;
+    order.pendingOpeningAdls = [...waiting, { tid, coin, slowVenue, symbol, side, time, isSnapshot, isAdl, adlReducedQty, receivedAt }];
+    order.record.note = '首仓与实时 ADL 归属待核，等待原号完整成交窗口';
+    saveHedgeProgress(order.record);
+    return true;
+  }
+
   /** 首笔快腿确认前，本地还没有足额持仓可承接 ADL。整窗预检，不能把事件截到旧仓量或猜净量发单。 */
   function handOffOpeningAdls(
-    order: LiveManagedOrder, fills: readonly HlUserFillEvent[], checked?: ReturnType<typeof inspectSlowFills>,
+    order: LiveManagedOrder, fills: readonly OpeningAdlEvidence[], checked?: ReturnType<typeof inspectSlowFills>,
   ): void {
     const { pairKey, role, side } = order.record;
     if (role !== 'open' || !fills.length || fills[0]!.slowVenue !== order.slowVenue
@@ -2722,7 +2743,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       && Math.max(order.cumFilledQty, checked?.qty ?? 0) <= order.hedgedQty + QTY_EPS) return;
     const pos = livePositionsByPair.get(pairKey);
     const entryAt = order.firstSlowFillAt;
-    const events = new Map<number, HlUserFillEvent>();
+    const events = new Map<number, OpeningAdlEvidence>();
     for (const fill of fills) {
       if (!fill.isAdl || fill.isSnapshot || fill.slowVenue !== order.slowVenue || fill.coin !== order.slowCoin
         || fill.side === side || !(fill.adlReducedQty > QTY_EPS) || liveState.processedAdlTids.includes(fill.tid)
@@ -2797,10 +2818,23 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (checked) for (const fill of checked.unique.values()) rememberSlowEntry(order, fill);
     }
     const adls = result.fills.filter(f => f.isAdl && !f.isSnapshot && f.slowVenue === venue);
-    if (adls.length) for (const order of revisions.keys()) {
-      handOffOpeningAdls(order, adls, inspected.get(order));
+    for (const [order, revision] of revisions) {
+      const checked = inspected.get(order);
+      const waiting = order.pendingOpeningAdls;
+      if (!waiting?.length) {
+        if (adls.length) handOffOpeningAdls(order, adls, checked);
+        continue;
+      }
+      if (!complete || openingWindowReads.has(order) || !checked || checked.qty < order.cumFilledQty - QTY_EPS
+        || !order.seenFillTids.every(tid => checked.unique.has(tid))
+        || revision !== fillCheckRevisions.get(order) || liveOrdersByCloid.get(order.cloid) !== order
+        || accountIdOf(venue) !== order.slowAccountId || !order.firstSlowFillAt) continue;
+      // 只以交易所源时排除旧仓。合并同号事件后再处理，首次累计保存时同步清掉暂存证据。
+      handOffOpeningAdls(order, [...adls, ...waiting], checked);
+      delete order.pendingOpeningAdls;
     }
-    let measurement = { complete: complete && (!target || revisions.get(target) === fillCheckRevisions.get(target)), qty: 0 };
+    let measurement = { complete: complete && (!target || (!target.pendingOpeningAdls?.length
+      && revisions.get(target) === fillCheckRevisions.get(target))), qty: 0 };
     for (const [i, fill] of result.fills.entries()) {
       if (fill.isAdl) {
         if (fill.slowVenue === venue && !fill.isSnapshot) await handleHlAdlFill(fill, true);
@@ -2811,7 +2845,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const group = groups.get(order)!;
       if (i === group.first) {
         const merged = mergeSlowFillWindow(order, inspected.get(order) ?? null, complete, revisions.get(order));
-        if (target === order) measurement = merged;
+        if (target === order) measurement = order.pendingOpeningAdls?.length ? { ...merged, complete: false } : merged;
       }
       if (!target && i === group.last) await processSlowFillProgress(order, fill.receivedAt);
     }
@@ -3445,6 +3479,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
           await replaySlowFillWindow(res, revisions, venue);
+          if ([...revisions.keys()].some(o => o.pendingOpeningAdls?.length)) historyComplete = false;
         }
       }
 
@@ -3535,7 +3570,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (!fill.isAdl || !(fill.adlReducedQty > QTY_EPS)) return;
     if (liveState.processedAdlTids.includes(fill.tid)) return;
     if (!replayed && !fill.isSnapshot) {
-      for (const order of liveOrdersByCloid.values()) handOffOpeningAdls(order, [fill]);
+      for (const order of liveOrdersByCloid.values()) {
+        if (deferOpeningAdl(order, fill)) return;
+        handOffOpeningAdls(order, [fill]);
+      }
       if (liveState.processedAdlTids.includes(fill.tid)) return;
     }
 
@@ -5454,7 +5492,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
           && o.cumFilledQty <= QTY_EPS
           && o.hedgedQty <= QTY_EPS
           && o.inFlightHedge === null;
-        if (pairOrders.some(o => o.fillCheckPending || o.unverifiedLegacyFill || o.inFlightHedge?.status === 'sending' || (!o.slowTerminal && !isZeroFillPendingReconcile(o)))) {
+        if (pairOrders.some(o => o.pendingOpeningAdls?.length || o.fillCheckPending || o.unverifiedLegacyFill
+          || o.inFlightHedge?.status === 'sending' || (!o.slowTerminal && !isZeroFillPendingReconcile(o)))) {
           throw new VarLighterError(409, 'order_still_active', '该配对仍有未终结慢腿挂单或在途快腿委托，请先撤单并核清终态后再解除关注');
         }
         const checkAt = now();
@@ -5712,7 +5751,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               || Math.abs(o.cumFilledQty - b.cumFilledQty) > QTY_EPS
               || Math.abs(o.hedgedQty - b.hedgedQty) > QTY_EPS
               || o.manualSlowClosedQty !== b.manualSlowClosedQty
-              || o.fillCheckPending
+              || o.fillCheckPending || Boolean(o.pendingOpeningAdls?.length)
               || b.hedgeChanged(o.inFlightHedge)
               || (o.inFlightHedge?.status ?? null) !== b.inflightStatus
               || o.inFlightHedge?.absentStreak !== b.inflightAbsentStreak

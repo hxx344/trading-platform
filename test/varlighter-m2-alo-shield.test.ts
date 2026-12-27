@@ -797,6 +797,7 @@ describe('M2 Maker 待核下界', () => {
       inFlightHedge: Pending | null; hedgedQty: number; hedgeRetries: number; manualSlowClosedQty?: number; slowTerminal: boolean;
       cumFilledQty: number; seenFillTids: number[]; tidFilledQty?: number; tidQuoteSum?: number; creditedSlowQuote?: number;
       fillCheckPending?: boolean; oid: number | null; fillQuoteSum: number; exactFillCost?: boolean;
+      pendingOpeningAdls?: { tid: number }[];
     }[];
     positions: { qty: number; hedgedQty: number; attentionReason?: string; hedgeShardQtys?: Record<string, number> }[];
     attentionByPair: Record<string, string>;
@@ -2318,6 +2319,62 @@ describe('M2 Maker 待核下界', () => {
           assert.deepEqual([archived.filledQty, archived.hedgedQty], [1, prior]);
         } finally { reboot.close(); }
       } finally { rig.cleanup(); }
+    });
+  }
+
+  for (const path of ['同号回放', '历史无该号', '截断后重启', '失败后重启', '同刻', '旧新混合', '查无回补'] as const) {
+    test(`实时首仓源时：${path}，取样后实时到达的旧 ADL 不归入本单`, async () => {
+      const rig = createLiveTestRig({ hedgeAccountIndices: () => [101] }), gate = pauseRequest();
+      let reboot: Rig['engine'] | undefined;
+      try {
+        const { fill, update, sent, status } = await twoUnitOrder(rig);
+        rig.advanceClock(100);
+        const a = fill(96881, 100, 0.5);
+        const event = { ...adlFill(rig, 0.2), tid: 96882, time: a.time - (path === '同刻' ? 0 : 50) };
+        const overlap = { ...event, tid: 96883, time: a.time + 20 };
+        const recovery = path.endsWith('重启');
+        rig.setQueryStatusImpl(async () => status(0.5));
+        rig.setFetchFillsImpl(async () => {
+          await gate.wait();
+          if (path === '失败后重启') throw new Error('离线读取故障');
+          return { fills: path === '历史无该号' ? [a] : [event, a], complete: !recovery, truncated: recovery, pages: 1, error: null };
+        });
+        if (path === '查无回补') {
+          rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '撤后查无' }));
+          rig.binanceQuotes.set('NVDAUSDT', {
+            bid: 198.5, ask: 198.6, bidQty: 5, askQty: 90, at: rig.now(), src: rig.now() - 2,
+          });
+          rig.engine.tick();
+        }
+        const pending = path === '查无回补' ? rig.engine.waitLiveIdle()
+          : rig.engine.reconcileLive({ openOrders: [{ ...update(0.5), tif: 'Alo', timestamp: rig.now() }] });
+        await gate.waiting;
+        rig.advanceClock(100);
+        await rig.engine.onHlUserFill(event);
+        await rig.engine.onHlAdlFill(event);
+        if (path === '旧新混合') await rig.engine.onHlAdlFill(overlap);
+        const during = snapshot(rig);
+        gate.release();
+        await pending;
+        await rig.engine.waitLiveIdle();
+        if (recovery) {
+          assert.deepEqual(sent(), []);
+          assert.deepEqual(snapshot(rig).orders[0]?.pendingOpeningAdls?.map(a => a.tid), [event.tid]);
+          await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'order_still_active' });
+          rig.engine.close();
+          rig.setFetchFillsImpl(async () => ({ fills: [a], complete: true, truncated: false, pages: 1, error: null }));
+          reboot = rig.buildEngine();
+          await reboot.reconcileLive();
+          await reboot.waitLiveIdle();
+        }
+        const after = snapshot(rig), conflict = path === '同刻' || path === '旧新混合';
+        assert.deepEqual(sent(), conflict ? [] : [0.5]);
+        assert.deepEqual(after.adlIncidents.map(i => [i.status, i.adlQty]), conflict ? [['manual_review', 0.2]] : []);
+        assert.equal(after.orders[0]?.pendingOpeningAdls, undefined);
+        assert.deepEqual(during.orders[0]?.pendingOpeningAdls?.map(a => a.tid),
+          path === '旧新混合' ? [event.tid, overlap.tid] : [event.tid]);
+        assert.equal(during.adlIncidents.length, 0);
+      } finally { gate.release(); reboot?.close(); rig.cleanup(); }
     });
   }
 

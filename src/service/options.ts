@@ -248,6 +248,7 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
     },
     state: () => engine.stateView(),
     performance: () => engine.performanceView(),
+    dailyRealized: (from: number, until: number) => engine.dailyRealizedView(from, until),
     plan: async (body: unknown) => {
       const value = exactKeys(body, ['operation'], ['quantity', 'mode', 'hedgeRatioPct', 'proposalId', 'groupId', 'legs', 'hedge']);
       if (value.operation !== 'open' && value.operation !== 'close') reject('invalid_value', 'operation 须为 open 或 close');
@@ -499,6 +500,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       customPreview: body => current().customPreview(body),
       state: () => current().state(),
       performance: () => current().performance(),
+      dailyRealized: (from, until) => current().dailyRealized(from, until),
       plan: async body => current().plan(body),
       start: async (body, subject) => current().start(body, subject),
       stop: (taskId, body, subject) => current().stop(taskId, body, subject),

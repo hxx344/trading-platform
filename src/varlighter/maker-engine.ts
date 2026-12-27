@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
+import { dailyNetView } from './daily-net.ts';
 import type { TimedTopQuote } from './binance-scalp-feed.ts';
 import {
   ENTROPY_T3_REBATE_RATE,
@@ -3859,6 +3860,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       dbError: dbState.error,
       retentionDays: { orders: MAKER_ORDERS_RETENTION_DAYS, trades: MAKER_TRADES_RETENTION_DAYS },
       todayNetUsd: rt.dayNetUsd,
+      dailyLoss: dailyNetView(t, store.makerLiveClosedNet),
       todayGrossFeesUsd: rt.dayGrossFeesUsd,
       todayRebateUsd: rt.dayRebateUsd,
       todayNetBeforeRebateUsd: rt.dayNetBeforeRebateUsd,

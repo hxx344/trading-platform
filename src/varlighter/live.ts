@@ -18,6 +18,7 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type L
 import { VENUE_NAMES, checkOffHoursIsolatedLeverage, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
+import { dailyNetView, type ClosedNetRow } from './daily-net.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
@@ -249,6 +250,7 @@ export interface LiveStore {
   liveClosed(limit: number): LivePosition[];
   liveClosedVersion?: () => string;
   liveNetSince(time: number): number;
+  liveClosedNet?(from: number, to: number): ClosedNetRow;
   liveTotals(): { trades: number; netUsd: number; wins: number };
   /** 最近若干笔有成交的已结束持仓，与全部已结束持仓的分组汇总（实盘页用；没有时页面少这几块）。 */
   liveTradedClosed?(limit: number): LivePosition[];
@@ -765,6 +767,16 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     return store.liveNetSince(sinceMs);
   }
+  let dailyNetCache: { version: string; day: number; row: ClosedNetRow } | null = null;
+  function readClosedNet(from: number, to: number): ClosedNetRow {
+    const version = store.liveClosedVersion?.();
+    if (version !== undefined && dailyNetCache?.version === version && dailyNetCache.day === from) return dailyNetCache.row;
+    const row = store.liveClosedNet!(from, to);
+    dailyNetCache = version === undefined ? null : { version, day: from, row };
+    return row;
+  }
+  const unsavedFinishCount = (from: number, to: number): number =>
+    [...active.values()].filter(position => position.finishPending && position.finishPending.at >= from && position.finishPending.at < to).length;
   let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, blindSince: number | null = null;
   const mismatches = new PositionMismatchTracker();
   /**
@@ -4757,7 +4769,7 @@ export function createLiveTrader(deps: LiveDeps) {
         privateStreams: deps.privateStreams?.() ?? {},
         ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
-        ...closedLists(), todayNetUsd, totals: summary?.totals() ?? store.liveTotals(),
+        ...closedLists(), todayNetUsd, dailyLoss: dailyNetView(time, store.liveClosedNet && readClosedNet, unsavedFinishCount), totals: summary?.totals() ?? store.liveTotals(),
         ...(summary && { outcomes: summary.outcomes(time), breakdown: summary.breakdown(time) }),
       };
     },

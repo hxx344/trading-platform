@@ -57,6 +57,7 @@ export interface ExDivArbServiceOptions {
   checkBitgetKoruL205Quota?: BitgetKoruEngineOptions['checkL205Quota'];
   reserveBitgetKoruL205Quota?: BitgetKoruEngineOptions['reserveL205Quota'];
   reserveBitgetKoruL205QuotaGroup?: BitgetKoruEngineOptions['reserveL205QuotaGroup'];
+  openBitgetKoruGate?: BitgetKoruEngineOptions['openGate'];
   renewBitgetKoruL205Quota?: BitgetKoruEngineOptions['renewL205Quota'];
   releaseBitgetKoruL205Quota?: BitgetKoruEngineOptions['releaseL205Quota'];
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
@@ -272,6 +273,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
       ...(options.checkBitgetKoruL205Quota ? { checkL205Quota: options.checkBitgetKoruL205Quota } : {}),
       ...(options.reserveBitgetKoruL205Quota ? { reserveL205Quota: options.reserveBitgetKoruL205Quota } : {}),
       ...(options.reserveBitgetKoruL205QuotaGroup ? { reserveL205QuotaGroup: options.reserveBitgetKoruL205QuotaGroup } : {}),
+      ...(options.openBitgetKoruGate ? { openGate: options.openBitgetKoruGate } : {}),
       ...(options.renewBitgetKoruL205Quota ? { renewL205Quota: options.renewBitgetKoruL205Quota } : {}),
       ...(options.releaseBitgetKoruL205Quota ? { releaseL205Quota: options.releaseBitgetKoruL205Quota } : {}),
     });

@@ -373,6 +373,8 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
     throw new Error(`等待超时：${label}`);
   };
   await until(() => (remote.views.state() as { worker?: { status: string } }).worker?.status === 'online', '远端 Worker 上线');
+  assert.deepEqual((remote.views.state() as { dailyLoss?: unknown }).dailyLoss,
+    { dayStartMs: Date.UTC(2026, 10, 30, 16), netUsd: 0, complete: true, note: null }, '当日净额随 Worker 快照原样透传');
 
   // 挂载到主平台 HTTP 服务验证路由、脱敏、remote_managed 409 与 L204
   const harness = createHarness();

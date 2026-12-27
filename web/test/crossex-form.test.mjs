@@ -219,6 +219,19 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
 });
 
+test('CrossEx 显示平台熔断的真实拒绝原因和解除指引', () => {
+  const messages = [
+    '当日亏损熔断已触发，已暂停新开仓，请到总览页核对后手动解除',
+    '当日亏损熔断状态无法读取，已暂停新开仓，平仓和减仓不受影响',
+  ];
+  for (const [index, text] of messages.entries()) {
+    const hint = refusalHint(409, 'precondition_failed', text);
+    assert.equal(hint, text + '。');
+    const rejected = new Error('原请求 loss-' + index + ' 已被拒绝，未派发。');
+    assert.equal(confirmedRefusal('loss-' + index, hint, rejected), rejected.message + hint);
+  }
+});
+
 test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续确认，Binance 显示市价对冲、OKX 保持限价 IOC', () => {
   const draft = { ...DEFAULT_DRAFT, timed: false, qty: '5', unit: 'quantity' };
   const fok = toPlan(draft, market, null);

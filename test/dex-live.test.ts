@@ -3212,6 +3212,9 @@ test('终态写入和 COMMIT 失败：持仓继续占用，重试或重启只结
         await h.step(live, RETRY_MS);
         assert.equal(h.trades(live).length, 0);
         assert.equal(live.view().totals.trades, 0);
+        const waiting = live.view().dailyLoss;
+        assert.deepEqual([waiting.netUsd, waiting.complete], [null, false], '已平仓但结算没落库时当日净额不完整');
+        assert.match(waiting.note!, /1 笔已平仓记录没有写入数据库/);
         assert.equal(h.store.state('cooldown2'), null);
         assert.equal(h.store.state<{ singles: Record<string, number> }>(LIVE_RUNTIME_KEY)?.singles[NVDA.key], undefined);
         assert.equal(live.alerts().filter(item => item.key === `finish:${pending.id}`).length, 1);
@@ -3229,6 +3232,7 @@ test('终态写入和 COMMIT 失败：持仓继续占用，重试或重启只结
           if (reason === 'dismissed') assert.deepEqual(trade.dismissedOrders?.map(order => order.clientId), unknownIds);
           assert.equal(trader.view().totals.trades, reason === 'not_filled' ? 0 : 1);
           assert.equal(trader.view().totals.netUsd, trade.netUsd);
+          assert.deepEqual([trader.view().dailyLoss.netUsd, trader.view().dailyLoss.complete], [trade.netUsd, true]);
         }
         assert.equal(h.store.state<Record<string, number>>('cooldown2')?.[NVDA.key], closedAt + (reason === 'not_filled' ? DEFAULT_LIVE_EXEC.notFilledCooldownSec * 1_000 : 60_000));
         assert.equal(h.store.state<{ singles: Record<string, number> }>(LIVE_RUNTIME_KEY)?.singles[NVDA.key], reason === 'single_leg' ? 1 : undefined);

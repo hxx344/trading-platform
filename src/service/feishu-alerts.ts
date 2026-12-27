@@ -45,7 +45,7 @@ export interface CategoryDef {
 }
 
 export const ALERT_CATEGORIES = [
-  { id: 'service-fault', group: 'system', name: '服务异常', detail: '服务上次异常退出、服务异常停止、配置未生效、停止期间写入租约失效', critical: true },
+  { id: 'service-fault', group: 'system', name: '服务异常', detail: '服务上次异常退出、服务异常停止、配置未生效、停止期间写入租约失效、平台当日亏损熔断', critical: true },
   { id: 'service-lifecycle', group: 'system', name: '服务启动与停止', detail: '服务启动、收到停止信号后正常退出与重启合并摘要', critical: false },
   { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
   { id: 'health-recovery', group: 'system', name: '依赖恢复与重启', detail: '上述依赖恢复；行情服务、DEX 价差服务已重启', critical: false },

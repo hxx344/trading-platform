@@ -3024,6 +3024,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             }
           }
         }
+        // 配额预留后还要等 UID 锁和远端刷新，正式受理前必须再核对一次；受理后不再检查。
+        if (action === 'open') {
+          const block = options.openGate?.();
+          if (block) throw new BitgetKoruError(409, 'l205_quota_exceeded', block.message);
+        }
       } catch (err) {
         lockHandle.release();
         await releaseReservedQuotas();

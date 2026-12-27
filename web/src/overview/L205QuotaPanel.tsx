@@ -3,6 +3,7 @@ import { useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import type { LiveResource } from '../use-live-resource.ts';
 import { formatUsd } from './overview-model.ts';
@@ -107,8 +108,8 @@ export function L205QuotaPanel({ res, unavailable, open, onToggle, quotaCount, o
       setNotice({ tone: 'success', text: success });
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) onExpired();
-      const answered = failure instanceof ApiError && failure.status !== 502 && failure.status !== 504
-        && !(failure.status === 503 && !failure.code);
+      const answered = isPreDispatchAuthRejection(failure) || (failure instanceof ApiError && failure.status !== 502 && failure.status !== 504
+        && !(failure.status === 503 && !failure.code));
       void refresh();
       setNotice(answered
         ? { tone: 'error', text: failure instanceof Error ? failure.message : '保存失败' }

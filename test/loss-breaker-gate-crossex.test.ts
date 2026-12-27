@@ -209,7 +209,7 @@ async function koreaFixture(t: TestContext) {
   const dir = makeTempDir('tp-breaker-ewy-');
   // 常规交易时段，调仓只在此时段放行。
   const flags = { now: Date.parse('2026-12-21T17:00:00Z'), ewy: '50', block: null as ReturnType<OpenGate>, onPlaced: (_: Order) => {} };
-  const positions: Record<string, string> = { [koru]: '0', [ewy]: '0' }, orders: Order[] = [];
+  const positions: Record<string, string> = { [koru]: '0', [ewy]: '0' }, orders: Order[] = [], notices: string[] = [];
   const quote = (venue: Venue, symbol: string, mark: string): Quote => {
     const bid = new D(mark).minus('0.01').toFixed(), ask = new D(mark).plus('0.01').toFixed();
     return {
@@ -228,6 +228,7 @@ async function koreaFixture(t: TestContext) {
   const service = openCrossEx({
     dir, now: () => flags.now, assertWriter() {}, async pause(ms) { flags.now += ms; }, holdLocks: async () => ({ release() {} }),
     market: { read: readPair, readPair }, checkL205: l205.crossExCheck,
+    notifyOnce: (_key, text) => { notices.push(text); },
     clientFactory: () => ({
       async account() {
         return { uid: '1001', at: flags.now, equity: '50000', initialMargin: '1000', maintenanceMargin: '200', initialMarginRate: '5', maintenanceMarginRate: '20',
@@ -256,7 +257,7 @@ async function koreaFixture(t: TestContext) {
     gateLeverage: '20', shortLeverage: '20', legALeverage: '20', legBLeverage: '20', feeBps: '5', dividend: '0',
   }, 'session');
   await command('start', { previewId: view.previewId, mode: 'fok' });
-  return { pair, koru, ewy, flags, positions, orders, service, command, async job() { return (await service.state('BINANCE')).job!; },
+  return { pair, koru, ewy, flags, positions, orders, notices, service, command, async job() { return (await service.state('BINANCE')).job!; },
     async run(seconds: number) { for (let i = 0; i < seconds; i++) { flags.now += 1000; await service.tick(); } } };
 }
 
@@ -298,4 +299,33 @@ test('调仓：熔断拦加仓调平，人工修复单腿和只减照常', async
   assert.equal(reduce.metrics.reduceOnly, true);
   await reduce.result;
   assert.equal(f.orders.at(-1)!.reduceOnly, true);
+});
+test('CrossEx：自动调仓持续熔断只记录等待，不生成 pending 或重复告警', async t => {
+  const f = await koreaFixture(t);
+  await f.run(200);
+  assert.equal((await f.job()).status, 'completed');
+  const configured = await f.service.state('BINANCE');
+  await f.command('rebalance-config', {
+    activePair: configured.activePair, bindingVersion: configured.bindingVersion, revision: configured.revision,
+    config: { enabled: true, mode: 'interval', intervalMin: 5 },
+  });
+  f.flags.block = OPEN;
+  f.flags.ewy = '40';
+  const sent = f.orders.length;
+
+  await f.run(31);
+  const first = await f.service.state('BINANCE');
+  assert.equal(first.rebalance?.pending, null);
+  assert.equal(first.rebalance?.lastResult?.status, 'skipped');
+  assert.match(first.rebalance?.lastResult?.message ?? '', /当日亏损熔断.*未生成调仓委托/);
+  assert.equal(f.orders.length, sent);
+  const notices = f.notices.length;
+  const at = first.rebalance?.lastResult?.at;
+
+  await f.run(360);
+  const later = await f.service.state('BINANCE');
+  assert.equal(later.rebalance?.pending, null);
+  assert.equal(later.rebalance?.lastResult?.at, at, '原因未变化时不重复更新记录');
+  assert.equal(f.notices.length, notices, '跨过原 5 分钟周期后仍不重复告警');
+  assert.equal(f.orders.length, sent);
 });

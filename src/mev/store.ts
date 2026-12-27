@@ -81,6 +81,16 @@ const normSubmitMode = (value: unknown): EthSubmitMode =>
 const normSourceKind = (value: unknown): SourceKind =>
   value === 'mev_share' || value === 'mempool_backrun' ? value : 'block_arb';
 
+export interface SettledTotals {
+  feeWei: bigint;
+  bribeWei: bigint;
+  profits: Map<string, bigint>;
+  success: number;
+  reverted: number;
+  /** 缺手续费、成功却缺利润，或旧版回执仍待规范链核对的笔数；非零时上面的合计有遗漏。 */
+  incomplete: number;
+}
+
 interface WalletScope { owner: string; at: number; row: number; checking?: boolean }
 
 const txOf = (row: TxRow): StoredTx => ({
@@ -262,7 +272,7 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
   let recentTxsCache: { ver: number; limit: number; value: StoredTx[] } | null = null;
   let recentOppCache: { ver: number; limit: number; value: StoredOpportunity[] } | null = null;
   let oppStatsCache: { ver: number; since: number; value: { count: number; netUsd: number } } | null = null;
-  const settledSinceCache = new Map<string, { feeWei: bigint; bribeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number }>();
+  const settledSinceCache = new Map<string, SettledTotals>();
   let settledCacheVer = -1;
 
   const bumpToken = (): void => { tokenVer++; tokensCache = null; };
@@ -326,8 +336,8 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
     AND nonce IN (SELECT nonce FROM transactions WHERE receipt_final=0 AND status IN ('success','reverted') AND ${walletScope})`);
   const openTxs = db.prepare(`SELECT * FROM transactions WHERE status IN (${placeholders}) ORDER BY nonce, created_at`);
   const recentTxs = db.prepare('SELECT * FROM transactions ORDER BY created_at DESC LIMIT ?');
-  const settledSince = db.prepare(`SELECT fee_wei, bribe_wei, profit, start, status FROM transactions WHERE settled_at >= $from AND settled_at < $until
-    AND status IN ('success','reverted') AND (receipt_final=1 OR NOT (${walletScope}))`);
+  const settledSince = db.prepare(`SELECT fee_wei, bribe_wei, profit, start, status, (receipt_final=1 OR NOT (${walletScope})) AS verified
+    FROM transactions WHERE settled_at >= $from AND settled_at < $until AND status IN ('success','reverted')`);
   const changedDay = db.prepare('INSERT INTO daily_reports(day,revision) VALUES (?,1) ON CONFLICT(day) DO UPDATE SET revision=revision+1');
   const unreported = db.prepare('SELECT day,revision,reported FROM daily_reports WHERE day < ? AND reported < revision ORDER BY day LIMIT 8');
   const markReported = db.prepare('UPDATE daily_reports SET reported=? WHERE day=? AND revision=?');
@@ -550,14 +560,16 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
       }
       return recentTxsCache.value.slice();
     },
-    settledSince(since: number, until = Number.MAX_SAFE_INTEGER): { feeWei: bigint; bribeWei: bigint; profits: Map<string, bigint>; success: number; reverted: number } {
+    settledSince(since: number, until = Number.MAX_SAFE_INTEGER): SettledTotals {
       if (settledCacheVer !== txVer) { settledSinceCache.clear(); settledCacheVer = txVer; }
       const key = `${since}:${until}`;
       let entry = settledSinceCache.get(key);
       if (!entry) {
-        let feeWei = 0n, bribeWei = 0n, success = 0, reverted = 0;
+        let feeWei = 0n, bribeWei = 0n, success = 0, reverted = 0, incomplete = 0;
         const profits = new Map<string, bigint>();
-        for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; bribe_wei: string | null; profit: string | null; start: string; status: string }[]) {
+        for (const row of settledSince.all({ from: since, until, ...wallet() }) as { fee_wei: string | null; bribe_wei: string | null; profit: string | null; start: string; status: string; verified: number }[]) {
+          if (!row.verified) { incomplete++; continue; }
+          if (row.fee_wei === null || (row.status === 'success' && row.profit === null)) incomplete++;
           if (row.fee_wei) feeWei += BigInt(row.fee_wei);
           if (row.status === 'success') {
             success++;
@@ -567,11 +579,11 @@ export function openMevStore(file: string, expectedChainId: bigint = ETH_CHAIN_I
             reverted++;
           }
         }
-        entry = { feeWei, bribeWei, profits, success, reverted };
+        entry = { feeWei, bribeWei, profits, success, reverted, incomplete };
         if (settledSinceCache.size >= 8) settledSinceCache.clear();
         settledSinceCache.set(key, entry);
       }
-      return { feeWei: entry.feeWei, bribeWei: entry.bribeWei, profits: new Map(entry.profits), success: entry.success, reverted: entry.reverted };
+      return { ...entry, profits: new Map(entry.profits) };
     },
     hasMinedNonce(nonce: number): boolean { return Boolean(minedNonce.get({ ...wallet(), nonce })); },
     maxMinedNonce(): number | null { return (maxMined.get(wallet()) as { n: number | null }).n; },

@@ -115,6 +115,14 @@ export interface MevSetupView {
   checkedAt: number;
 }
 
+export interface MevDailyLossView {
+  dayStartMs: number;
+  /** 归 owner 利润（链上已扣贿赂）减 Gas，正为盈利；任何一笔缺金额或价格时为 null，不当作 0。 */
+  netUsd: number | null;
+  complete: boolean;
+  note: string | null;
+}
+
 export interface MevStateView {
   checkedAt: number;
   network: 'ethereum';
@@ -145,6 +153,8 @@ export interface MevStateView {
     profits: { symbol: string; amount: string; usd: number | null }[];
     observed: { count: number; netUsd: number };
   };
+  /** 北京时间当日已结清交易的净额，供平台亏损熔断读取。today 仍按 UTC 日统计。 */
+  dailyLoss: MevDailyLossView;
   totals: Record<string, number>;
   consecutiveReverts: number;
   counters: { blocks: number; candidates: number; simulated: number };

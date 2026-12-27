@@ -17,6 +17,7 @@ import { analyticsHttp, type AnalyticsHttpViews } from './http.ts';
 import { readLegsWindow, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
   collectPnlAttribution,
+  type DailyRealized,
   type DexAttributionReader,
   type PnlAttributionCollectors,
 } from './pnl-attribution.ts';
@@ -61,6 +62,7 @@ export interface AnalyticsWiringInput {
     degradedReason: string | null;
     engine?: {
       stateView(options?: { readonly?: boolean }): unknown;
+      dailyRealized?(from: number, until: number): DailyRealized;
     };
   } | null;
   apyx?: {
@@ -68,11 +70,13 @@ export interface AnalyticsWiringInput {
       exec?: {
         stateView(options?: { touch?: boolean }): unknown;
         historyView(options: { before: PageCursor | null; limit: number; mode: 'all' }): unknown;
+        dailyRealized?(from: number, until: number): DailyRealized;
       };
       execError?: string | null;
       flashLoop?: {
         stateView(): unknown;
         historyView(options: { before: PageCursor | null; limit: number; mode: 'all' }): unknown;
+        dailyRealized?(from: number, until: number): DailyRealized;
       };
       flashLoopError?: string | null;
     };
@@ -87,6 +91,7 @@ export interface AnalyticsWiringInput {
     views: {
       state(): unknown;
       performance(): unknown;
+      dailyRealized?(from: number, until: number): DailyRealized;
     };
   } | null;
   mev?: {
@@ -224,20 +229,28 @@ function buildCollectorPair(
     exdivArb: input.exdivArb && exdivState ? {
       degradedReason: () => input.exdivArb!.degradedReason,
       state: exdivState,
+      dailyRealized: input.exdivArb.engine?.dailyRealized
+        ? (from, until) => input.exdivArb!.engine!.dailyRealized!(from, until) : undefined,
     } : null,
     apyxExec: input.apyx && apyxExecState ? {
       state: apyxExecState,
       history: q => input.apyx!.views.exec?.historyView(q) ?? { items: [], nextCursor: null },
+      dailyRealized: input.apyx.views.exec?.dailyRealized
+        ? (from, until) => input.apyx!.views.exec!.dailyRealized!(from, until) : undefined,
       error: () => input.apyx!.views.execError ?? null,
     } : null,
     apyxFlashLoop: input.apyx && apyxFlState ? {
       state: apyxFlState,
       history: q => input.apyx!.views.flashLoop?.historyView(q) ?? { items: [], txs: [], nextCursor: null },
+      dailyRealized: input.apyx.views.flashLoop?.dailyRealized
+        ? (from, until) => input.apyx!.views.flashLoop!.dailyRealized!(from, until) : undefined,
       error: () => input.apyx!.views.flashLoopError ?? null,
     } : null,
     options: input.options ? {
       running: () => Boolean(input.options!.running()),
       performance: () => input.options!.views.performance(),
+      dailyRealized: input.options.views.dailyRealized
+        ? (from, until) => input.options!.views.dailyRealized!(from, until) : undefined,
     } : null,
     fundingbookState: input.fundingbook ? () => input.fundingbook!.views.state() : null,
     mevState,

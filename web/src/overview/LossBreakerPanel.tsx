@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
+import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { RequestIds } from '../shared/request-ids.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import type { LiveResource } from '../use-live-resource.ts';
@@ -121,17 +122,20 @@ export function LossBreakerPanel({ res, unavailable, onExpired }: Props) {
       setNotice({ tone: 'success', text: next.action === 'release' ? '已解除熔断，受控策略恢复新开仓。' : next.input.enabled ? `已保存：当日亏损上限 ${formatUsd(next.input.limitUsd)}。` : '已关闭当日亏损熔断。' });
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) onExpired();
-      if (!writeAnswered(failure)) {
+      if (!writeAnswered(failure) && !isPreDispatchAuthRejection(failure)) {
         setPending(next);
         setNotice({ tone: 'warning', text: `请求结果未知：${failure instanceof Error ? failure.message : String(failure)}。已保留原请求编号，重试不会重复执行；也可以先刷新核对。` });
       } else {
         setPending(null);
         if (failure instanceof ApiError && failure.status === 409 && failure.code === 'config_changed') {
-          // 保留用户输入的上限，同时载入最新状态，下次提交按新版本号。
-          if (next.action === 'config' && !draft) setDraft({ text: String(next.input.limitUsd), revision: next.input.revision });
+          const preserveLimit = next.action === 'config' && next.input.enabled;
+          // 只有保存启用配置时，旧视图的上限才是用户输入；关闭/解除冲突不能伪造草稿。
+          if (preserveLimit && !draft) setDraft({ text: String(next.input.limitUsd), revision: next.input.revision });
           setRebaseAfter(receivedAt ?? 0);
           void refresh();
-          setNotice({ tone: 'warning', text: '熔断设置或状态已在别处变化，已载入最新状态；你输入的上限已保留，请核对后重新提交。' });
+          setNotice({ tone: 'warning', text: preserveLimit
+            ? '熔断设置或状态已在别处变化，已载入最新状态；你输入的上限已保留，请核对后重新提交。'
+            : '熔断设置或状态已在别处变化，已载入最新状态，请核对后重新提交。' });
         } else {
           setNotice({ tone: 'error', text: failure instanceof Error ? failure.message : '请求失败' });
         }

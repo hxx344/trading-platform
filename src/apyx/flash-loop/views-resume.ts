@@ -6,6 +6,8 @@ import { isZero, sub } from '../../decimal.ts';
 import { lower } from '../../mev/codec.ts';
 import { scaleBigInt } from '../abi.ts';
 import { APYX_HEDGE_SYMBOL } from '../contracts.ts';
+import { dailyRealizedView } from '../daily-realized.ts';
+import type { ApyxDailyRealized } from '../daily-realized.ts';
 import { hedgeAccountKey, idleAutoResumeView } from '../exec-types.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG, FLASH_LOOP_CONFIG_BOUNDS, parseFlashLoopRuntimeIntent, sanitizeEndpointLabel, sanitizeFlashLoopError } from '../flash-loop-types.ts';
 import type { FlashLoopMode, FlashLoopRuntimeIntent } from '../flash-loop-types.ts';
@@ -456,6 +458,10 @@ export function stateView(eng: FlashLoopEngineHost): FlashLoopStateView {
     blockers: eng.computeLiveBlockers(),
     autoResume: { ...eng.autoResumeView },
   };
+}
+
+export function dailyRealized(eng: FlashLoopEngineHost, from: number, until: number): ApyxDailyRealized {
+  return dailyRealizedView(from, until, (start, end) => eng.store.liveRealizedBetween(start, end));
 }
 
 export function historyView(eng: FlashLoopEngineHost, options: { before: PageCursor | null; limit: number; mode: FlashLoopMode | 'all' }): FlashLoopHistoryView {

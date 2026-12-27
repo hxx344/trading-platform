@@ -2,10 +2,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
-import { ContractError, exactKeys } from '../contracts.ts';
+import { ContractError, exactKeys, UUID } from '../contracts.ts';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import type { DailyLossReport, DailyLossSource } from './analytics/daily-loss.ts';
+import { isObj, round2 as cents } from './analytics/types.ts';
 import { RISK_CONTROL_DB_FILE } from './kill-switch.ts';
 
 const DAY_MS = 86_400_000;
@@ -76,7 +77,6 @@ export type OpenGate = () => { code: LossBreakerCode; message: string } | null;
 
 export interface LossBreaker {
   openBlock: OpenGate;
-  assertOpenAllowed(): void;
   view(): LossBreakerView;
   configure(body: unknown): LossBreakerView;
   release(body: unknown): LossBreakerView;
@@ -93,9 +93,7 @@ export function beijingDay(at: number): { key: string; startMs: number } {
   return { key: new Date(startMs + BEIJING_OFFSET_MS).toISOString().slice(0, 10), startMs };
 }
 
-const cents = (value: number): number => Math.round(value * 100) / 100;
 const errorText = (error: unknown): string => redactDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 180);
-const isObj = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const num = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
 function initialState(): StoredState {
@@ -261,7 +259,7 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
 
   function requestOf(body: Record<string, unknown>, kind: string): { requestId: string; payloadHash: string; replay: boolean } {
     const { requestId } = body;
-    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) {
+    if (typeof requestId !== 'string' || !UUID.test(requestId)) {
       throw new ContractError(400, 'invalid_input', 'requestId 须为 UUID');
     }
     const payloadHash = createHash('sha256').update(JSON.stringify([kind, Object.entries(body).sort(([a], [b]) => a < b ? -1 : 1)])).digest('hex');
@@ -347,10 +345,6 @@ export function createLossBreaker({ dir, now = Date.now, log = () => undefined }
   open();
   return {
     openBlock,
-    assertOpenAllowed() {
-      const block = openBlock();
-      if (block) throw new ContractError(409, block.code, block.message);
-    },
     view,
     configure(input) {
       const body = exactKeys(input, ['enabled', 'limitUsd', 'revision', 'requestId']);

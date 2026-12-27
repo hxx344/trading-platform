@@ -241,7 +241,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       (own && (m.cumulative >= rule.maxTotalNotionalUsd || now() - parent.updatedAt < (rule.sliceCooldownSeconds ?? 0) * 1000)))) return;
     const seq = (parent?.id ?? 'first') + (closing ? '-exit' : '-open');
     if (expected === seq) return;
-    let action: string | null = null, error: string | null = null;
+    let action: string | null = null, error: string | null = null, reservedByUs = false;
     try {
       const blocked = available(!!closing, cx);
       if (blocked) {
@@ -259,7 +259,7 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
       };
       const p = await start();
       if (signal.aborted || cx.readonlyState().job?.id !== parent?.id) return;
-      // 一次授权只接续自身已完成批次。跨库间隙、拒绝或未知回执均不得重建新编号。
+      // 一次授权只接续自身已完成批次。跨库间隙和未知回执不得重建新编号；明确熔断拒绝可在下次用新预览号派生重试编号。
       const reserved = store.transaction(() => {
         if (store.getMeta(lock) !== expected || store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token !== auth.token)
           return false;
@@ -267,10 +267,23 @@ export function createCrossDesk(store: ExDivStore, get: CrossBridge, now: () => 
         return true;
       });
       if (!reserved) return;
-      const receipt = await cx.command('start', { requestId: 'exdiv-' + auth.token + '-' + seq,
+      reservedByUs = true;
+      const retryAfterBreaker = rule.lastError?.includes('当日亏损熔断') ?? false;
+      const receipt = await cx.command('start', { requestId: 'exdiv-' + auth.token + '-' + seq + (retryAfterBreaker ? '-' + p.previewId : ''),
         confirm: true, previewId: p.previewId, mode: 'fok' }, subject);
       action = 'CrossEx 已受理' + (closing ? '退出 ' : '开仓 ') + receipt.jobId;
-    } catch (err) { error = sanitizeErrorText(err); }
+    } catch (err) {
+      error = sanitizeErrorText(err);
+      // CrossEx 把闸门错误统一映射为 precondition_failed；只有这条明确未受理的拒绝可重试，未知回执仍保留占用。
+      const refusedByBreaker = err instanceof ContractError && err.status === 409 && err.code === 'precondition_failed' && err.message.includes('当日亏损熔断');
+      if (reservedByUs && refusedByBreaker && cx.readonlyState().job?.id === parent?.id) {
+        store.transaction(() => {
+          if (store.getMeta(lock) !== seq || store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token !== auth.token) return;
+          if (expected === null) store.db.prepare('DELETE FROM meta WHERE key = ?').run(lock);
+          else store.setMeta(lock, expected);
+        });
+      }
+    }
     if (store.getAutoRuleByEvent(rule.eventId)?.crossAuthorization?.token === auth.token &&
       (action !== rule.lastAction || error !== rule.lastError)) {
       store.updateAutoRuleStatus(rule.eventId, { lastAction: action, lastError: error, lastEvaluatedAt: now() });

@@ -33,6 +33,12 @@ import {
 
 export type HistoryPageCursor = PageCursor;
 
+export interface DailyRealized {
+  coverage: 'complete' | 'partial' | 'missing';
+  netUsd: number | null;
+  note: string | null;
+}
+
 export interface DexAttributionReader {
   readLive(signal: AbortSignal): Promise<unknown>;
   readScalpProfit(hours: number, signal: AbortSignal, asOf: number): Promise<unknown>;
@@ -58,20 +64,24 @@ export interface PnlAttributionCollectors {
   exdivArb?: {
     degradedReason?(): string | null;
     state(): unknown;
+    dailyRealized?(from: number, until: number): DailyRealized;
   } | null;
   apyxExec?: {
     state(): unknown;
     history(query: { before: PageCursor | null; limit: number; mode: 'all' }): unknown;
+    dailyRealized?(from: number, until: number): DailyRealized;
     error?(): string | null;
   } | null;
   apyxFlashLoop?: {
     state(): unknown;
     history(query: { before: PageCursor | null; limit: number; mode: 'all' }): unknown;
+    dailyRealized?(from: number, until: number): DailyRealized;
     error?(): string | null;
   } | null;
   options?: {
     running(): boolean;
     performance(): unknown;
+    dailyRealized?(from: number, until: number): DailyRealized;
   } | null;
   fundingbookState?: (() => unknown) | null;
   mevState?: (() => unknown) | null;

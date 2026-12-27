@@ -243,6 +243,69 @@ describe('overview loss breaker and L205 quotas', { concurrency: 1 }, () => {
     assert.deepEqual(errors, [], '不得出现预期外的 console.error');
   });
 
+  test('desktop-1280：取消二次验证不算结果未知，关闭冲突不保留旧上限', async t => {
+    const site = await startSite(t);
+    const page = await openPage(t, browser, site, viewport);
+    const errors = watchErrors(page, [/status of (403|409)/, /HTTP (403|409)/]);
+    const state = { view: monitoring(1, 500), posts: [], reply: null };
+    await routeShell(page);
+    await routeLossBreaker(page, state);
+    await page.goto(site.origin + '/#/overview');
+    const panel = page.locator('[data-loss-breaker-panel]');
+    await page.locator('[data-loss-breaker-status="monitoring"]').waitFor();
+
+    // 未编辑上限时直接关闭，409 后只能采用服务端的新上限，不能把旧值伪装成用户草稿。
+    state.reply = route => {
+      state.view = monitoring(2, 700);
+      return json(route, { code: 'config_changed', message: '熔断配置已变化' }, 409);
+    };
+    await panel.locator('[data-loss-breaker-disable]').click();
+    const dialog = page.locator('dialog.tp-dialog[open]');
+    await dialog.getByRole('button', { name: '确认关闭' }).click();
+    await panel.locator('[data-loss-breaker-notice]').getByText(/已载入最新状态，请核对后重新提交/).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-loss-breaker-limit]')?.value === '700');
+    assert.equal(await panel.locator('[data-loss-breaker-save]').isDisabled(), true);
+    assert.doesNotMatch(await panel.locator('[data-loss-breaker-notice]').textContent(), /你输入的上限|请求结果未知/);
+
+    // 真实 Step-Up 弹窗取消：业务请求被 403 前置拦截，明确未执行，但编号保留供用户主动重试。
+    state.reply = route => json(route, {
+      code: 'step_up_required', message: '风险设置需要二次校验', category: 'risk_quota', scope: 'risk', methods: ['password'],
+    }, 403);
+    await panel.locator('[data-loss-breaker-limit]').fill('600');
+    const modal = page.locator('[data-stepup-modal]');
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await panel.locator('[data-loss-breaker-save]').click();
+      await modal.waitFor({ state: 'visible' });
+      await modal.locator('[data-stepup-modal-cancel]').click();
+      await modal.waitFor({ state: 'hidden' });
+      await panel.locator('[data-loss-breaker-notice]').getByText(/已取消高危操作二次校验/).waitFor();
+      assert.doesNotMatch(await panel.locator('[data-loss-breaker-notice]').textContent(), /请求结果未知/);
+      assert.equal(await panel.getByRole('button', { name: '重试（沿用原编号）' }).count(), 0);
+    }
+    assert.equal(state.posts.length, 3);
+    assert.equal(state.posts[2].body.requestId, state.posts[1].body.requestId, '取消后用户主动重试仍沿用未执行请求的编号');
+
+    // L205 额度写入口同样区分取消与网络结果未知。
+    const quotas = [quota('module:native-spread', 'module', 'native-spread', 100_000, 42_000)];
+    const quotaPosts = [];
+    await page.route('**/api/risk/l205', route => json(route, l205Snapshot(quotas)));
+    await page.route('**/api/risk/l205/quotas', route => {
+      quotaPosts.push(route.request().postDataJSON());
+      return json(route, { code: 'step_up_required', message: '风险设置需要二次校验', category: 'risk_quota', scope: 'risk', methods: ['password'] }, 403);
+    });
+    const quotaPanel = page.locator('[data-l205-quota-panel]');
+    await quotaPanel.locator('summary').click();
+    await quotaPanel.locator('[data-l205-quota-row="module:native-spread"]').waitFor();
+    await quotaPanel.locator('[data-l205-quota-module]').selectOption('crossex');
+    await quotaPanel.locator('[data-l205-quota-limit]').fill('50000');
+    await quotaPanel.locator('[data-l205-quota-submit]').click();
+    await modal.waitFor({ state: 'visible' });
+    await modal.locator('[data-stepup-modal-cancel]').click();
+    await quotaPanel.locator('[data-l205-quota-notice]').getByText(/已取消高危操作二次校验/).waitFor();
+    assert.doesNotMatch(await quotaPanel.locator('[data-l205-quota-notice]').textContent(), /结果未知/);
+    assert.equal(quotaPosts.length, 1);
+    assert.deepEqual(errors, [], '不得出现预期外的 console.error');
+  });
   test('mobile-390：已熔断状态布局、覆盖不全不显示为正常、L205 额度 404 单块降级', async t => {
     const site = await startSite(t);
     const page = await openPage(t, browser, site, mobile);

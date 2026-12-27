@@ -2084,7 +2084,19 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               if (koreaPair(autoPair) && result && result.status !== 'aligned') warn('drift', '调仓后仍有偏离或未获成交，请检查持仓、当日限额与流动性');
             }
           }
-        } catch { if (koreaPair(autoPair)) warn('error', '调仓失败或待核对，请检查原单及持仓'); }
+        } catch (error) {
+          if (koreaPair(autoPair)) {
+            if (error instanceof ContractError && (error.code === 'loss_breaker_open' || error.code === 'loss_breaker_unknown')) {
+              const message = error.message + '，自动调仓等待解除，未生成调仓委托';
+              if (book.state.rebalance?.lastResult?.message !== message) {
+                book.update(s => {
+                  if (!s.rebalance || s.rebalance.pending) return;
+                  s.rebalance.lastResult = { at: now(), status: 'skipped', message, symbol: autoPair.legA.symbol, auto: true };
+                });
+              }
+            } else warn('error', '调仓失败或待核对，请检查原单及持仓');
+          }
+        }
         nextCheck = now() + 30_000;
       } else if (job?.status === 'running' && job.pendingHedge && !job.pending && !job.ioc) {
         const due = Math.max(job.nextAt ?? 0, nextHedgeAt);

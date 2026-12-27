@@ -62,7 +62,7 @@ export interface GroupInput {
   legs: Record<string, { side: Side; qty: string }>; closureEvidence: Record<string, Row[]>; openingGroup: string | null;
 }
 /** What the report needs of an order record (engine JournalEntry satisfies it). */
-export interface JournalInput { taskId: string; symbol: string; side: Side; filledQty: string; reduceOnly: boolean; terminal: boolean }
+export interface JournalInput { taskId: string; symbol: string; side: Side; filledQty: string; reduceOnly: boolean; terminal: boolean; createdAt?: number; updatedAt?: number }
 export interface Sample { time: number; pnl: string; archiveGap?: boolean }
 export interface PerformanceInput {
   groups: Readonly<Record<string, GroupInput>>; executions: readonly ExecutionRecord[]; journal: Readonly<Record<string, JournalInput>>;
@@ -124,6 +124,25 @@ export interface HoldingReport {
   expiryPnl: ExpiryPnl | null; expiryBasis: 'combined' | 'sum' | null;
 }
 export interface PerformanceReport { groups: GroupReport[]; series: SeriesReport[]; holdings: HoldingReport[]; unassignedCloses: number }
+/** Net P&L realized inside a time range, USDT and USDC both counted at 1 USD; null exactly when coverage is missing. */
+export interface DailyRealized { netUsd: number | null; coverage: 'complete' | 'partial' | 'missing'; note: string | null }
+
+/**
+ * One reduction of a held leg (`key` names the leg, not the closing order). pnl is null when the reduction is known but
+ * its amount is not; it then happened somewhere between `start` and `at`, which are equal for a fill or an evidence row.
+ */
+interface Closing { key: string; start: number; at: number; qty: bigint; pnl: bigint | null }
+interface GroupFacts {
+  issues: string[]; evidence: Closing[]; evidenceTimes: number[]; retired: boolean; retiredAt: number | null;
+  held: { key: string; qty: bigint; expiry: number | null }[];
+}
+interface Evaluation {
+  report: PerformanceReport; facts: Map<string, GroupFacts>;
+  /** By opening task; '' holds closes whose amounts are incomplete and that name no opening. */
+  closings: Map<string, Closing[]>;
+  unassignedTimes: number[];
+  unresolvedClose: boolean;
+}
 
 interface Lot { execution: ExecutionRecord; remaining: bigint; qty: bigint; price: bigint; fee: bigint }
 interface Bucket {
@@ -137,7 +156,9 @@ const SIDES = new Set(['Buy', 'Sell']);
 /** A finished opening that filled nothing (failed / stopped) is not a combination opening. */
 const NOTHING_FILLED = new Set(['failed', 'stopped']);
 
-export function buildPerformance({ groups, executions, journal, positions, samples, sampleSeconds }: PerformanceInput): PerformanceReport {
+export const buildPerformance = (input: PerformanceInput): PerformanceReport => evaluate(input).report;
+
+function evaluate({ groups, executions, journal, positions, samples, sampleSeconds }: PerformanceInput): Evaluation {
   const expiries = new Map<string, number | null>();
   const expiryFor = (symbol: string): number | null => {
     if (!expiries.has(symbol)) expiries.set(symbol, optionExpiry(symbol));
@@ -169,6 +190,13 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
 
   const ordered = [...new Map(executions.map(item => [item.execId, item])).values()].sort((a, b) => a.execTime - b.execTime || (a.execId < b.execId ? -1 : a.execId > b.execId ? 1 : 0));
   const closeExecByGroup = new Map<string, Map<string, number>>();
+  const closings = new Map<string, Closing[]>(), filledByLink = new Map<string, bigint>(), unassignedTimes: number[] = [];
+  const addClosing = (opening: string, closing: Closing): void => {
+    const list = closings.get(opening);
+    if (list) list.push(closing); else closings.set(opening, [closing]);
+  };
+  const addFill = (opening: string, fill: ExecutionRecord, qty: bigint, pnl: bigint | null): void =>
+    addClosing(opening, { key: legKey(fill.symbol, fill.side === 'Buy' ? 'Sell' : 'Buy'), start: fill.execTime, at: fill.execTime, qty, pnl });
   let unassigned = 0;
   for (const execution of ordered) {
     const groupId = groupOfLink(execution.orderLinkId) ?? execution.taskId;
@@ -182,8 +210,10 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       if (qty <= 0n || price < 0n || !SIDES.has(execution.side) || !execution.symbol.startsWith('BTC-') || !Number.isSafeInteger(execution.execTime)) throw new Error('invalid');
     } catch {
       if (groupId && buckets.has(groupId)) buckets.get(groupId)!.issues.push('成交数据不完整');
+      if (isClose) addFill(group?.openingGroup ?? execution.openingGroup ?? '', execution, 0n, null);
       continue;
     }
+    filledByLink.set(execution.orderLinkId, (filledByLink.get(execution.orderLinkId) ?? 0n) + qty);
     const currency = settlementCurrency(execution.symbol);
     const currencyOk = execution.feeCurrency === currency || (!execution.feeCurrency && fee === 0n);
     if (!isClose) {
@@ -202,7 +232,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       continue;
     }
     const opening = group?.openingGroup ?? execution.openingGroup;
-    if (!opening) { unassigned += 1; continue; } // A matching symbol alone cannot prove a manual close belongs here.
+    if (!opening) { unassigned += 1; unassignedTimes.push(execution.execTime); continue; } // A matching symbol alone cannot prove a manual close belongs here.
     const closeLeg = legKey(execution.symbol, execution.side === 'Buy' ? 'Sell' : 'Buy');
     const perLeg = closeExecByGroup.get(opening) ?? new Map<string, number>();
     perLeg.set(closeLeg, Math.max(perLeg.get(closeLeg) ?? 0, execution.execTime));
@@ -212,10 +242,13 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     if (!lots.length) {
       target?.issues.push('平仓成交缺少对应开仓记录');
       unassigned += 1;
+      if (target) addFill(opening, execution, qty, null);
+      else unassignedTimes.push(execution.execTime);
       continue;
     }
     if (sum(lots.map(lot => lot.remaining)) + EPS < qty || (execution.closedSize !== null && abs(exact(execution.closedSize) - qty) > EPS)) {
       target!.issues.push('平仓数量与开仓记录不符');
+      addFill(opening, execution, qty, null);
       continue;
     }
     if (!currencyOk) target!.issues.push('手续费币种无法换算');
@@ -227,12 +260,25 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       remaining -= matched;
       if (remaining <= EPS) break;
     }
+    addFill(opening, execution, qty, pnl);
     target!.realized += pnl;
     target!.closeFee += fee;
     target!.legRealized.set(closeLeg, (target!.legRealized.get(closeLeg) ?? 0n) + pnl);
     target!.legCloseFee.set(closeLeg, (target!.legCloseFee.get(closeLeg) ?? 0n) + fee);
     target!.closes.push(execution);
     target!.closed = execution.execTime;
+  }
+
+  let unresolvedClose = false;
+  for (const [link, entry] of Object.entries(journal)) {
+    const group = meta(entry.taskId);
+    if (!entry.reduceOnly && group?.type !== 'close') continue;
+    let missing: bigint;
+    try { missing = exact(entry.filledQty) - (filledByLink.get(link) ?? 0n); } catch { unresolvedClose = true; continue; }
+    if (!entry.terminal) unresolvedClose = true;
+    else if (missing > EPS) addClosing(group?.openingGroup ?? '', {
+      key: legKey(entry.symbol, entry.side === 'Buy' ? 'Sell' : 'Buy'), start: entry.createdAt ?? 0, at: entry.updatedAt ?? Infinity, qty: missing, pnl: null,
+    });
   }
 
   const earlyGroups = new Set<string>();
@@ -252,7 +298,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     evidenceOwners.set(identity, (evidenceOwners.get(identity) ?? new Set()).add(id));
   }
 
-  const rows: GroupReport[] = [];
+  const rows: GroupReport[] = [], facts = new Map<string, GroupFacts>();
   const payoffs = new Map<string, { legs: PayoffLeg[]; base: bigint; expiry: number; range: { max: bigint | null; min: bigint | null } }>();
   const marks = new Map<string, bigint>();
   for (const [id, item] of buckets) {
@@ -290,6 +336,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     // keep fill-based accounting and live MTM sampling.
     const targets = expected.size ? expected : actual.size ? actual : fromLegs();
     const evidencedKeys = new Set<string>();
+    let evidenceClosings: Closing[] = [];
     if (Object.keys(evidence).length && targets.size) {
       const CLOCK_SKEW_SLACK_MS = 60_000;
       const minOpenedAt = group ? Math.max(0, group.acceptedAt - CLOCK_SKEW_SLACK_MS) : 0;
@@ -346,6 +393,9 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
           delivery += exact(row.deliveryFee);
           premium += (sell ? 1n : -1n) * mul(exact(row.avgEntryPrice), qty);
         }
+        evidenceClosings = amounts.map(({ row, qty }) => ({
+          key: legKey(String(row.symbol), String(row.side)), start: Number(row.closeTime), at: Number(row.closeTime), qty, pnl: exact(row.totalPnl),
+        }));
         if (allTargetsEvidenced) {
           Object.assign(item, { realized: net, openFee: openingFee, closeFee: closingFee, premium, opened: Math.min(...opened), closed: Math.max(...closedTimes), currencies, issues: [] });
           closed = true; source = 'exchange_closed_positions'; deliveryFee = delivery;
@@ -417,6 +467,16 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     if (item.currencies.size !== 1) item.issues.push('结算币种待核对');
     if (pendingCloses.has(id)) item.issues.push('平仓成交仍待确认');
     const issues = [...new Set(item.issues)];
+    facts.set(id, {
+      issues, evidence: evidenceClosings, evidenceTimes: Object.values(evidence).flat().map(row => Number(row.closeTime)),
+      retired: group?.strategyStatus === 'closed', retiredAt: group?.closedAt ?? null,
+      held: [...new Set([...actual.keys(), ...journalFills.keys()])].filter(key => !evidencedKeys.has(key)).flatMap(key => {
+        const opened = actual.get(key) ?? 0n, journalQty = journalFills.get(key) ?? 0n;
+        const reduced = sum((closings.get(id) ?? []).filter(closing => closing.key === key).map(closing => closing.qty));
+        const qty = (opened > journalQty ? opened : journalQty) - reduced;
+        return qty > EPS ? [{ key, qty, expiry: expiryFor(splitLeg(key)[0]) }] : [];
+      }),
+    });
     // Determine ownership only after confirmed reductions and retirements, including pending groups.
     if (!closed) for (const [key, qty] of remaining) {
       if (qty <= EPS) continue;
@@ -555,7 +615,63 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       expiryPnl: range ? { max: range.max === null ? null : amount(range.max), min: range.min === null ? null : amount(range.min) } : null, expiryBasis: basis,
     });
   }
-  return { groups: rows, series, holdings, unassignedCloses: unassigned };
+  return { report: { groups: rows, series, holdings, unassignedCloses: unassigned }, facts, closings, unassignedTimes, unresolvedClose };
+}
+
+/**
+ * What one leg had realized before `time`; null when it cannot be proven. Evidence decides once it covers every fill up
+ * to then. Before that the fills do: one evidence row can close a leg that had already been reduced on earlier days, and
+ * its whole amount must not land on the day of the row.
+ */
+function realizedBefore(time: number, fills: readonly Closing[], evidence: readonly Closing[]): bigint | null {
+  const reduced = fills.filter(item => item.start < time), proven = evidence.filter(item => item.at < time);
+  const total = (items: readonly Closing[]): bigint | null => items.some(item => item.pnl === null) ? null : sum(items.map(item => item.pnl!));
+  if (!proven.length) return total(reduced);
+  return sum(proven.map(item => item.qty)) + EPS >= sum(reduced.map(item => item.qty)) ? total(proven) : null;
+}
+
+/**
+ * Net P&L realized in [from, until), from every closing fill and the exchange's closed-position evidence. An opening
+ * whose problem predates the range and that realized nothing in it has no effect; anything realized in the range that
+ * cannot be priced makes the whole result missing, never 0. Opening alone realizes nothing: its fee is charged pro rata
+ * to the closes. The BTC perpetual beside an opening is not in the option ledger and is not counted.
+ */
+export function dailyRealized(input: PerformanceInput, from: number, until: number, now: number): DailyRealized {
+  if (!(from < until)) throw new RangeError('统计区间无效');
+  const { facts, closings, unassignedTimes, unresolvedClose } = evaluate({ ...input, samples: new Map() });
+  const missing = (note: string): DailyRealized => ({ netUsd: null, coverage: 'missing', note });
+  const within = (time: number): boolean => time >= from && time < until;
+  if (unresolvedClose) return missing('有减仓委托的结果还没有确认');
+
+  let net = 0n;
+  const expectedPositions = new Map<string, bigint>();
+  for (const id of new Set([...facts.keys(), ...closings.keys()])) {
+    const fact = facts.get(id), fills = closings.get(id) ?? [], evidence = fact?.evidence ?? [];
+    const retiredAt = fact?.retired ? fact.retiredAt : null;
+    if (fact && !(retiredAt !== null && retiredAt < from)) for (const leg of fact.held) {
+      if (leg.expiry !== null && leg.expiry <= now) {
+        if (within(leg.expiry)) return missing(`组合 ${id} 有合约当日到期，还没有可核对的交割净额`);
+      } else if (!fact.retired) expectedPositions.set(leg.key, (expectedPositions.get(leg.key) ?? 0n) + leg.qty);
+    }
+    const changed = [...fills, ...evidence].filter(item => item.at >= from && item.start < until);
+    if (!changed.length && !fact?.evidenceTimes.some(within) && !(retiredAt !== null && within(retiredAt))) continue;
+    if (fact?.issues.length) return missing(`组合 ${id} 当日有平仓或结束，但${fact.issues.join('、')}`);
+    for (const key of new Set(changed.map(item => item.key))) {
+      const legFills = fills.filter(item => item.key === key), legEvidence = evidence.filter(item => item.key === key);
+      const before = realizedBefore(from, legFills, legEvidence), after = realizedBefore(until, legFills, legEvidence);
+      if (before === null || after === null) return missing(id ? `组合 ${id} 当日的平仓成交不完整` : '当日有平仓委托缺少成交明细');
+      net += after - before;
+    }
+  }
+
+  const notes: string[] = [];
+  const unassigned = unassignedTimes.filter(within).length;
+  if (unassigned) notes.push(`当日有 ${unassigned} 笔平仓成交无法归属到组合，未计入`);
+  if (input.positions) for (const [key, qty] of expectedPositions) {
+    const live = sum(input.positions.filter(position => legKey(position.symbol, position.side) === key).map(position => exact(position.size)));
+    if (live + EPS < qty) { notes.push('持仓少于成交台账，可能有未入账的平仓'); break; }
+  }
+  return { netUsd: amount(net), coverage: notes.length ? 'partial' : 'complete', note: notes.length ? notes.join('；') : null };
 }
 
 /**

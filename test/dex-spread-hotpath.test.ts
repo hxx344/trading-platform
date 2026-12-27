@@ -198,6 +198,47 @@ test('实盘页的汇总：启动时读一次的分组与逐笔累加一致；�
   assert.equal(logs.filter(line => line.includes('实盘汇总读取失败')).length, 1);
 });
 
+test('dailyLoss：按北京日聚合全部已平仓，不受最近列表条数限制；净额缺失或读取失败不当 0，todayNetUsd 仍按 UTC 日', t => {
+  const { dir, closing } = tempDir(t), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  closing(() => store.close());
+  const start = Date.parse('2026-11-22T16:00:00Z'); // 北京时间 11-23 零点
+  let clock = T0;
+  store.saveLive(closedLive('previous', LIVE_BTC, start - 1, { reason: 'stop', qty: 1, netUsd: -1_000 }));
+  store.saveLive(closedLive('first', LIVE_BTC, start, { reason: 'stop', qty: 1, netUsd: -200 }));
+  for (let index = 0; index < 120; index++) store.saveLive(closedLive(`recent${index}`, LIVE_BTC, T0 - 120_000 + index * 1_000, { reason: 'revert', qty: 1, netUsd: -1 }));
+  store.saveLive(closedLive('next', LIVE_BTC, start + DAY, { reason: 'stop', qty: 1, netUsd: -5_000 }));
+  store.saveLive({ ...closedLive('open', LIVE_BTC, T0 - 1, { reason: 'stop', qty: 1 }), state: 'open', closedAt: null, netUsd: null });
+  const live = createLiveTrader({
+    store, now: () => clock, log: () => {}, keys: { read: () => ({ keys: {}, problem: null }), view: () => ({ lighter: false, rh: false, entropy: false, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
+    trader: () => { throw new Error('不该下单'); }, venueProblem: () => null, pairOf: () => undefined, quote: () => null, takerFeeBps: () => 0, account: () => null,
+    readAccount: async () => { throw new Error('不该读账户'); }, signalFor: () => new AbortController().signal,
+  });
+  let view = live.view();
+  assert.ok(![...view.trades, ...view.tradedMore!].some(position => position.id === 'first'), '日初那笔已被挤出最近列表');
+  assert.deepEqual(view.dailyLoss, { dayStartMs: start, netUsd: -320, complete: true, note: null });
+  assert.equal(view.todayNetUsd, store.liveNetSince(Date.parse('2026-11-23T00:00:00Z')));
+
+  // 新的平仓立即计入，缺净额的那笔补齐前整个当日净额不可用。
+  store.saveLive({ ...closedLive('unknown', LIVE_BTC, T0 - 10, { reason: 'external', qty: 1 }), netUsd: null });
+  view = live.view();
+  assert.deepEqual([view.dailyLoss.netUsd, view.dailyLoss.complete], [null, false]);
+  assert.match(view.dailyLoss.note!, /1 笔已平仓记录缺少净额/);
+  store.saveLive(closedLive('unknown', LIVE_BTC, T0 - 10, { reason: 'external', qty: 1, netUsd: -30 }));
+  assert.equal(live.view().dailyLoss.netUsd, -350);
+
+  // 过了北京零点，尽管 UTC 日没变也换到新的一天。
+  clock = start + DAY - 1;
+  assert.equal(live.view().dailyLoss.dayStartMs, start);
+  clock = start + DAY;
+  assert.deepEqual(live.view().dailyLoss, { dayStartMs: start + DAY, netUsd: -5_000, complete: true, note: null });
+  clock = start + 2 * DAY;
+  assert.deepEqual(live.view().dailyLoss, { dayStartMs: start + 2 * DAY, netUsd: 0, complete: true, note: null }, '当天没有平仓是完整的 0');
+
+  clock = T0;
+  t.mock.method(store, 'liveClosedNet', () => { throw new Error('disk I/O error'); });
+  assert.deepEqual(live.view().dailyLoss, { dayStartMs: start, netUsd: null, complete: false, note: '当日净额读取失败：disk I/O error' });
+});
+
 /** withEth：目录里多一个 ETH 市场，两个配对都启用并勾选实盘。 */
 function liveFixture(t: test.TestContext, symbol: Partial<SymbolParams>, global: Partial<GlobalParams>, liveOn = true, withEth = false) {
   const { dir, closing } = tempDir(t), store = openVarLighterStore(path.join(dir, 'varlighter.sqlite')), keys = createLiveKeysStore(dir);

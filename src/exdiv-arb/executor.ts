@@ -5557,6 +5557,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     cross,
     stateView,
     overviewState,
+    dailyRealized: store.dailyRealized,
     heldPositionsSummary,
     refreshQuotes,
     refreshKoruHoldings,

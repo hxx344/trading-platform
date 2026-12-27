@@ -6,7 +6,7 @@
 // - L084：开空对冲 3 轮渐进 IOC -> 受控 MARKET；减险 reduceOnly 平空独立 5 轮通道；
 // - L039 / L091 / L092 / L093：未知单须满 requestValidityMs、未观察到活动单、连续 2 次干净 null、且后置 account(['STRCUSDT']) 与本地账本完全吻合才判未创建，否则转 attention + halted。
 import { randomBytes } from 'node:crypto';
-import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../contracts.ts';
+import type { AccountBinding, AccountSnapshot, Instrument } from '../contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
@@ -29,7 +29,7 @@ import type { StrcVenueQuote } from './model.ts';
 import {
   ApyxPeerOrderPendingError,
   computeSafeCloseShortCap,
-  currentStrcSnapshot,
+  checkedStrcBook, currentStrcBook, currentStrcSnapshot, type StrcHedgeBook,
   strcGtxCancelEvidence,
   unattributedCloseOrderIssue,
   type ApyxL205Coordinator,
@@ -746,27 +746,11 @@ export class ApyxStrcHedger {
     return view;
   }
 
-  async readBook(signal: AbortSignal, maxAgeMs = 15_000): Promise<{ bid: string; ask: string; spreadBps: number; receivedAt: number }> {
+  async readBook(signal: AbortSignal, maxAgeMs = 15_000): Promise<StrcHedgeBook> {
     if (!this.binance) throw new Error('未配置 Binance 执行账户');
-    const quote: Quote = await this.binance.quote(APYX_HEDGE_SYMBOL, { signal });
-    if (quote.complete === false) {
-      throw new Error('Binance STRCUSDT 盘口不完整（缺买一或卖一）');
-    }
-    const bidNum = Number(quote.bid);
-    const askNum = Number(quote.ask);
-    if (!Number.isFinite(bidNum) || !Number.isFinite(askNum) || bidNum <= 0 || askNum < bidNum) {
-      throw new Error('Binance STRCUSDT 盘口价格无效');
-    }
-    const t = this.now();
-    if (quote.sourceTime !== null && quote.sourceTime > t + 10_000) {
-      throw new Error('Binance STRCUSDT 盘口来源时间异常超前');
-    }
-    if (!currentStrcSnapshot(quote.receivedAt, t, maxAgeMs)) {
-      throw new Error(`Binance STRCUSDT 盘口已过期（${Math.round((t - quote.receivedAt) / 1000)}s）`);
-    }
-    const spreadBps = ((askNum - bidNum) / ((askNum + bidNum) / 2)) * 10_000;
-    const book = { bid: quote.bid, ask: quote.ask, spreadBps: Math.round(spreadBps * 10) / 10, receivedAt: quote.receivedAt };
-    this.lastQuote = book;
+    const quote = await this.binance.quote(APYX_HEDGE_SYMBOL, { signal });
+    const book = checkedStrcBook(quote, this.now(), maxAgeMs);
+    this.lastQuote = { bid: book.bid, ask: book.ask, spreadBps: book.spreadBps, receivedAt: book.receivedAt };
     return book;
   }
 
@@ -1116,7 +1100,7 @@ export class ApyxStrcHedger {
       }
     }
 
-    let book: { bid: string; ask: string; spreadBps: number; receivedAt: number };
+    let book: StrcHedgeBook;
     try {
       book = await this.readBook(signal, config.maxStrcStaleSec * 1000);
     } catch (error) {
@@ -1239,7 +1223,7 @@ export class ApyxStrcHedger {
       }
       const now = this.now();
       const maxAgeMs = config.maxStrcStaleSec * 1000;
-      if (!currentStrcSnapshot(book.receivedAt, now, maxAgeMs)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
+      if (!currentStrcBook(book, now, maxAgeMs)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
       if (!currentStrcSnapshot(account.receivedAt, now, maxAgeMs)) throw new Error('发单前 STRC 账户快照已过期，须重新核对');
       rec.sentAt = now;
       this.store.tx(() => {

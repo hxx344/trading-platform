@@ -2,14 +2,14 @@
 import { VenueError } from '../../connector.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../../connector.ts';
 import { ContractError } from '../../contracts.ts';
-import type { AccountBinding, AccountSnapshot, Instrument, Quote } from '../../contracts.ts';
+import type { AccountBinding, AccountSnapshot, Instrument } from '../../contracts.ts';
 import { add, cmp, floorToStep, isZero, min, mul, sub } from '../../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from '../contracts.ts';
 import { hedgeAccountKey, priceAtOffsetBps } from '../exec-types.ts';
 import type { ApyxFlashLoopStore, FlashLoopHedgeInsert, FlashLoopHedgeRecord, FlashLoopHedgeRole, FlashLoopPositionRecord } from '../flash-loop-store.ts';
 import { computeApyUsdHedgeQty, sanitizeFlashLoopError } from '../flash-loop-types.ts';
 import type { FlashLoopConfig } from '../flash-loop-types.ts';
-import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, currentStrcSnapshot, strcGtxCancelEvidence, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
+import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, checkedStrcBook, currentStrcBook, currentStrcSnapshot, type StrcHedgeBook, strcGtxCancelEvidence, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
 import type { ApyxL205Coordinator, ApyxL205ParticipantLedger } from '../l205-coordinator.ts';
 import { hasWorkingHedgeEvidence, manualShortCloseReason, pendingLoopEvidence, unverifiedTip, waitingGtxReceipt, workingHedgeReceipt } from './receipt-events.ts';
 import { BINANCE_TAKER_FEE_RATE, FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS, FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, GTX_CANCEL_TIMEOUT_MS, GTX_MAKER_WAIT_MS, HEDGE_MAX_SLICES, HEDGE_SLICE_TARGET_USD, HEDGE_SLICE_THRESHOLD_USD, MAX_HEDGE_ATTEMPTS, MAX_MAINT_MARGIN_RATIO, MAX_TRANSIENT_HEDGE_PREFLIGHT_RETRIES, MAX_UNWIND_ATTEMPTS, MIN_AVAILABLE_MARGIN_RATIO, MIN_LIQUIDATION_DISTANCE_PCT, RULES_TTL_MS, STRC_MAX_STALE_MS, TRANSIENT_HEDGE_PREFLIGHT_BACKOFF_MS, defaultSleep, isSecurityAttentionReason, isTransientBinanceReadError, makeClientOrderId, weightedAvg } from './types.ts';
@@ -446,25 +446,11 @@ export class FlashLoopStrcHedger {
     return rules;
   }
 
-  async readBook(signal: AbortSignal, maxAgeMs = STRC_MAX_STALE_MS): Promise<{ bid: string; ask: string; spreadBps: number; receivedAt: number }> {
+  async readBook(signal: AbortSignal, maxAgeMs = STRC_MAX_STALE_MS): Promise<StrcHedgeBook> {
     if (!this.binance) throw new Error('未配置 Binance 执行账户');
-    const quote: Quote = await this.binance.quote(APYX_HEDGE_SYMBOL, { signal });
-    if (quote.complete === false) throw new Error('Binance STRCUSDT 盘口不完整');
-    const bidNum = Number(quote.bid);
-    const askNum = Number(quote.ask);
-    if (!Number.isFinite(bidNum) || !Number.isFinite(askNum) || bidNum <= 0 || askNum < bidNum) {
-      throw new Error('Binance STRCUSDT 盘口价格无效');
-    }
-    const t = this.now();
-    if (quote.sourceTime !== null && quote.sourceTime > t + 10_000) {
-      throw new Error('Binance STRCUSDT 盘口来源时间异常超前');
-    }
-    if (!currentStrcSnapshot(quote.receivedAt, t, maxAgeMs)) {
-      throw new Error(`Binance STRCUSDT 盘口已过期（${Math.round((t - quote.receivedAt) / 1000)}s）`);
-    }
-    const spreadBps = ((askNum - bidNum) / ((askNum + bidNum) / 2)) * 10_000;
-    const book = { bid: quote.bid, ask: quote.ask, spreadBps: Math.round(spreadBps * 10) / 10, receivedAt: quote.receivedAt };
-    this.lastQuote = book;
+    const quote = await this.binance.quote(APYX_HEDGE_SYMBOL, { signal });
+    const book = checkedStrcBook(quote, this.now(), maxAgeMs);
+    this.lastQuote = { bid: book.bid, ask: book.ask, spreadBps: book.spreadBps, receivedAt: book.receivedAt };
     return book;
   }
 
@@ -784,7 +770,7 @@ export class FlashLoopStrcHedger {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: null };
     }
 
-    let book: { bid: string; ask: string; spreadBps: number; receivedAt: number };
+    let book: StrcHedgeBook;
     try {
       book = await this.runPreflightWithRetry(() => this.readBook(signal, STRC_MAX_STALE_MS), signal);
     } catch (error) {
@@ -1115,7 +1101,7 @@ export class FlashLoopStrcHedger {
             if (params.sale && !params.sale.verified()) holdAtSend = '原仓减仓回执或抵押分摊已变，等待核对';
             if (holdAtSend) throw new Error(holdAtSend);
             const now = this.now();
-            if (!currentStrcSnapshot(book.receivedAt, now, STRC_MAX_STALE_MS)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
+            if (!currentStrcBook(book, now, STRC_MAX_STALE_MS)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
             if (!currentStrcSnapshot(preCheck.accountReceivedAt, now, STRC_MAX_STALE_MS)) throw new Error('发单前 STRC 账户快照已过期，须重新核对');
             rec.sentAt = now;
             const nextLastAttempt = params.sale ? Math.max(budget.lastAttempt, attempt) : budget.lastAttempt;

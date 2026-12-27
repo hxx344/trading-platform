@@ -228,6 +228,46 @@ test('本地时钟回拨后成交重读一次，失败时保留过期标记和�
   assert.equal(reads, 3);
 });
 
+for (const restart of [false, true]) {
+  test(`成交回拨重读窗口左缘，重启=${restart}`, async t => {
+    const f = fixture(); t.after(() => f.database.close()); await f.save();
+    let clock = at;
+    const begins: number[] = [];
+    const edge = at - CYCLE_LOOKBACK_MS - 30 * minute;
+    const open = () => createFillsService({ now: () => clock, read: async () => [], fills: async (_c, _s, { start }) => {
+      begins.push(start);
+      return start > edge ? [] : [fill('1', edge, 'buy', '1'), fill('2', edge + minute, 'sell', '1')];
+    } });
+    let service = open();
+    t.after(() => service.close());
+    const read = async () => scope(await service.read(() => f.database, f.unseal));
+    await read(); await service.idle();
+    if (restart) { service.close(); service = open(); }
+    clock -= 60 * minute;
+    await read(); await service.idle();
+    const fresh = await read();
+    assert.deepEqual(begins, [at - CYCLE_LOOKBACK_MS, clock - CYCLE_LOOKBACK_MS]);
+    assert.equal(fresh.status, 'live');
+    assert.equal(fresh.truncated, false);
+    assert.equal(fresh.fills.length, 2);
+  });
+}
+
+test('成交回拨前已失败的退避立即失效，回拨后的新退避仍有效', async t => {
+  const f = fixture(); t.after(() => f.database.close()); await f.save();
+  let clock = at, calls = 0;
+  const service = createFillsService({ now: () => clock, read: async () => [], fills: async () => { calls++; throw new Error('离线'); } });
+  t.after(() => service.close());
+  const read = async () => scope(await service.read(() => f.database, f.unseal));
+  await read(); await service.idle();
+  assert.equal((await read()).refreshing, false);
+  clock -= 60 * minute;
+  assert.equal((await read()).refreshing, true);
+  await service.idle();
+  assert.equal((await read()).refreshing, false);
+  assert.equal(calls, 2);
+});
+
 test('incremental refresh overlaps ten minutes, deduplicates, recomputes all cached fills and rejects conflicts', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save();
   let clock = at, batch = 0; const requests: { start: number; end: number }[] = [];

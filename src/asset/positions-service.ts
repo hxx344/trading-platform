@@ -242,8 +242,14 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     const row = connectionRow(database(), account.key);
     return !!row && revisionOf(row.encrypted) === revision;
   }
+  function usableCycle(entry: Entry, id: string) {
+    const slot = entry.cycles?.get(id);
+    if (!slot) return;
+    const tick = now();
+    if (slot.at <= tick && (!slot.cycle.updatedAt || Date.parse(slot.cycle.updatedAt) <= tick)) return slot;
+  }
   function cycleView(entry: Entry, item: Position): PositionCycle {
-    const slot = entry.cycles?.get(item.id);
+    const slot = usableCycle(entry, item.id);
     // A slot from the same side stays visible while a newer one loads; its updatedAt dates it.
     return slot && slot.side === item.side ? { ...slot.cycle } : cycleUnavailable(CYCLE_LOADING, null, 'loading');
   }
@@ -255,7 +261,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     for (const id of cycles.keys()) if (!positions.some(item => item.id === id)) cycles.delete(id);
     if (entry.cycleJob) return;
     const due = positions.filter(item => {
-      const slot = cycles.get(item.id), age = slot ? now() - slot.at : Infinity;
+      const slot = usableCycle(entry, item.id), age = slot ? now() - slot.at : Infinity;
       if (!slot || slot.side !== item.side) return true;
       if (slot.quantity !== item.quantity || slot.entryPrice !== item.entryPrice) return age >= CYCLE_MIN_AGE;
       return age >= (slot.cycle.status === 'unavailable' ? CYCLE_RETRY : CYCLE_TTL);
@@ -268,7 +274,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         if (!generation.current() || entries.get(key) !== entry || abort.signal.aborted || !current(database, account, entry.revision)) return;
         // A position closed while its summary was read must not regain a slot.
         const store = (cycle: PositionCycle) => {
-          if (generation.current() && !abort.signal.aborted && entries.get(key) === entry && current(database, account, entry.revision) && entry.scope.positions.some(held => held.id === item.id)) {
+          if (generation.current() && !abort.signal.aborted && snapshotAt <= now() && entries.get(key) === entry && current(database, account, entry.revision) && entry.scope.positions.some(held => held.id === item.id)) {
             cycles.set(item.id, { side: item.side, quantity: item.quantity, entryPrice: item.entryPrice, cycle, at: now() });
           }
         };
@@ -287,7 +293,9 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           if (!(error instanceof CycleRetry) && !abort.signal.aborted) store(cycleUnavailable('本轮成交读取超时，稍后重试', new Date(now()).toISOString()));
         }
       }
-    }).catch(() => {}).finally(() => { entry.cycleJob = undefined; entry.cycleAbort = undefined; });
+    }).catch(() => {}).finally(() => {
+      if (entry.cycleAbort === abort) { entry.cycleJob = undefined; entry.cycleAbort = undefined; }
+    });
   }
   const bnbPrices = createBnbPriceReader(fetcher);
   let capRequestedAt = -Infinity;
@@ -504,6 +512,12 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           const firstCapRead = account.exchange === 'binance' && (scope.id === 'um' || scope.id === 'pm-um')
             && now() - capRequestedAt <= 45_000 && !entry.capResult && !entry.capJob && entry.scope.status === 'live' && !options.read;
           const attemptAge = now() - entry.attemptedAt;
+          if (triggerRefresh && attemptAge < 0) {
+            entry.cycleAbort?.abort();
+            entry.cycleJob = undefined;
+            entry.cycleAbort = undefined;
+            entry.cycles?.clear();
+          }
           if (triggerRefresh && !entry.pending && (firstCapRead || sessionRotatedAfterError || attemptAge < 0 || attemptAge >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
@@ -636,7 +650,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             status: authorized && entry.scope.status === 'live' && currentSample(fetchedAt) ? 'live' : 'stale',
             positions: entry.scope.positions.map(item => {
               // Unlike the live view, a snapshot keeps a summary only while it still describes the held size and entry.
-              const slot = cycles && entry.cycleGeneration?.current() && historyPermission(database, account.key, revision) === 'verified' ? entry.cycles?.get(item.id) : undefined;
+              const slot = cycles && entry.cycleGeneration?.current() && historyPermission(database, account.key, revision) === 'verified' ? usableCycle(entry, item.id) : undefined;
               const cycle = !cycles ? null : slot && slot.side === item.side && slot.quantity === item.quantity && slot.entryPrice === item.entryPrice
                 ? slot.cycle : cycleUnavailable(CYCLE_LOADING, null, 'loading');
               return { id: item.id, symbol: item.symbol, instrumentId: item.instrumentId, side: item.side, quantity: item.quantity, quantityUnit: item.quantityUnit,

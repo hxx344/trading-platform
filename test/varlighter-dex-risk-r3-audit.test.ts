@@ -1879,6 +1879,8 @@ test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入�
       slowOpenOrderExists = false;
       await mk.clearLiveAttention(pairKey);
       assert.equal(mk.view({ touch: false }).activeOrders.length, 0, '结清后残余部分成交单必须收口出队');
+      const archived = store.makerOrdersRecent(0, nowMs + 1, pairKey, 10).find(o => o.role === 'open');
+      assert.deepEqual([archived?.filledQty, archived?.hedgedQty], [1, 0], '人工平清不能计作原号快腿成交');
       for (let i = 0; i < 5; i++) {
         nowMs += 300;
         mk.tick(nowMs);

@@ -1202,14 +1202,16 @@ describe('M2 Maker 待核下界', () => {
     } finally { paused.release(); rig.cleanup(); }
   });
 
-  for (const failWrite of [false, true]) {
-    test((failWrite ? '终态写故障：' : '') + 'ALO 平仓互斥：反向 ADL 已发期间撤单核到 0.4，保留慢腿增量与原号，不新发快腿', async () => {
+  for (const failure of ['正常', '终态写故障', '累计写故障']) {
+    test(failure + '：ALO 平仓互斥：反向 ADL 已发期间撤单核到 0.4，保留慢腿增量与原号，不新发快腿', async () => {
       const rig = createLiveTestRig(), paused = pauseRequest();
       const slow: number[] = [];
       try {
         await open(rig);
         await quoteClose(rig);
-        const fault = interruptWrites(rig, state => failWrite && Boolean(state.orders[0]?.slowTerminal && state.adlIncidents[0]?.pendingSlow));
+        const fault = interruptWrites(rig, state => Boolean(state.adlIncidents[0]?.pendingSlow)
+          && (failure === '终态写故障' ? Boolean(state.orders[0]?.slowTerminal)
+            : failure === '累计写故障' && state.orders[0]?.cumFilledQty === 0.4));
         rig.setQueryStatusImpl(async () => ({
           kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
           filledQty: 0.4, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '撤余',
@@ -1222,18 +1224,19 @@ describe('M2 Maker 待核下界', () => {
         const pending = counterpartyAdl(rig, 0.6);
         await paused.waiting;
         await rig.engine.waitLiveIdle();
-        if (failWrite) {
+        if (failure !== '正常') {
           assert.ok(fault.count >= 2);
           fault.restored = true;
-          await assert.rejects(rig.engine.clearLiveAttention(pairKey), /仍有挂撤单/);
+          if (failure === '终态写故障') await assert.rejects(rig.engine.clearLiveAttention(pairKey), /仍有挂撤单/);
         }
         const before = snapshot(rig);
-        assert.equal(before.orders[0]?.manualSlowClosedQty, 0.4);
+        if (failure !== '累计写故障') assert.equal(before.orders[0]?.manualSlowClosedQty, 0.4);
         assert.ok(before.adlIncidents[0]?.pendingSlow?.clientId);
         paused.release();
         await pending;
         await rig.engine.reconcileLive();
         const state = snapshot(rig);
+        assert.equal(state.orders[0]?.manualSlowClosedQty, 0.4);
         assert.deepEqual([state.positions[0]?.qty, state.positions[0]?.hedgedQty], [0, 0.4]);
         assert.ok(state.attentionByPair[pairKey]);
         assert.equal(rig.hedgeIocCalls.length, 1);

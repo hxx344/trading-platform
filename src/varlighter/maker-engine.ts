@@ -1622,9 +1622,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   function canSettleLiveOrder(managed: LiveManagedOrder, manual = false): boolean {
     if (!manual && requiresCloseHandoff(managed)) return false;
-    const handedOff = manual ? managed.manualSlowClosedQty ?? 0 : 0;
+    // 人工处置已在解除入口逐笔核实。允许归档并不增加交易所原号的实际成交。
     return managed.slowTerminal && !managed.fillCheckPending && managed.inFlightHedge === null
-      && managed.cumFilledQty - managed.hedgedQty - handedOff <= QTY_EPS;
+      && (manual || managed.cumFilledQty - managed.hedgedQty <= QTY_EPS);
   }
 
   function settleLiveOrder(managed: LiveManagedOrder, at: number, funnel: MakerFunnelStats, history: Map<string, SettledOwnHlOrder>): void {
@@ -2066,6 +2066,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
         checked = { kind: 'unknown', conflict: true, reason: '原号累计成交低于已见数量或超过委托量，继续核实' };
       }
       if (checked.kind === 'unknown') observeHedge(checked);
+      // 同一等待窗口中另一笔委托可能刚写入失败。先补齐现场，本请求自身回调失败仍必须待核。
+      if (!writeFailed && unsavedHedgeEvidence && !flushHedgeEvidence()) writeFailed = true;
       if (writeFailed || unsavedHedgeEvidence) {
         writeFailed = true;
         // 写入受阻只能推迟结算，不能抹掉同一原号刚返回的更高有效累计量。
@@ -2545,7 +2547,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       managed.fillCheckPending = false;
     }
     applyMeasuredCost(managed);
-    saveHedgeProgress(managed.record, [], fill.receivedAt);
+    if (requiresCloseHandoff(managed)) recordUnpairedClose(managed);
+    saveHedgeProgress(managed.record, fill.receivedAt);
     return managed.cumFilledQty > prevCum + QTY_EPS || managed.slowTerminal;
   }
 
@@ -2568,7 +2571,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
       managed.slowTerminal = true;
       managed.fillCheckPending = false;
     }
-    persistLiveSnapshot(at, { orders: [managed.record] });
+    if (requiresCloseHandoff(managed)) {
+      recordUnpairedClose(managed);
+      saveHedgeProgress(managed.record, at);
+    } else {
+      persistLiveSnapshot(at, { orders: [managed.record] });
+    }
     return true;
   }
 
@@ -5535,7 +5543,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
               ord.record.note = ord.reconcileNote;
             }
             ord.inFlightHedge = null;
-            if (!requiresCloseHandoff(ord)) ord.hedgedQty = ord.cumFilledQty;
             ord.hedgeRetries = 0;
             ord.record.hedgedQty = ord.hedgedQty;
             settledRecords.push(ord.record);

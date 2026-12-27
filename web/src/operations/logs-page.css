@@ -47,4 +47,18 @@
   .log-trace-step{grid-template-columns:auto auto minmax(0,1fr);gap:4px 8px}
   .log-trace-step-text{grid-column:1/-1}
   .log-trace-chip{max-width:120px;min-height:32px;padding:4px 8px}
+  .logs-filter-row:first-child{display:grid;grid-template-columns:minmax(0,1fr) auto}
+  .logs-filter-row:first-child .logs-field-compact,.logs-filter-row:first-child .logs-field-trace{grid-column:1/-1}
+  .logs-filter-row:first-child .logs-actions-group{grid-row:2;grid-column:2}
+  .logs-presets{width:100%}
+  .logs-presets .button{flex:1 1 auto;padding-inline:var(--space-xs)}
+  .logs-sources-bar{padding-bottom:var(--space-sm)}
+  .log-trace-head h2{flex-wrap:wrap;overflow-wrap:anywhere}
+  .logs-panel table.log-table{display:block;width:100%}
+  .logs-panel table.log-table thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  .logs-panel table.log-table tbody{display:block}
+  .logs-panel table.log-table tr{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-xs) var(--space-sm);padding:var(--space-sm) var(--space-md);border-top:1px solid var(--surface-4)}
+  .logs-panel table.log-table td{border:0;padding:0;font-size:.75rem}
+  .logs-panel table.log-table td.num{text-align:left;color:var(--text-secondary)}
+  .logs-panel table.log-table td.log-text{flex-basis:100%;min-width:0;font-size:.8125rem;line-height:1.5;overflow-wrap:anywhere}
 }

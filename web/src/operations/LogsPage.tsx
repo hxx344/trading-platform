@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, GitBranch, RefreshCw, Search, X } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
 import { More } from '../shared/HistoryMore.tsx';
@@ -74,6 +74,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const [presetAnchorMs, setPresetAnchorMs] = useState<number>(() => Date.now());
   const [fromInput, setFromInput] = useState('');
   const [toInput, setToInput] = useState('');
+  const [customRange, setCustomRange] = useState<{ fromMs: number | null; toMs: number | null }>({ fromMs: null, toMs: null });
+  const [editingTime, setEditingTime] = useState(false);
   const [queryInput, setQueryInput] = useState('');
   const [appliedQuery, setAppliedQuery] = useState('');
   const [traceInput, setTraceInput] = useState('');
@@ -139,21 +141,21 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
 
   const { fromMs, toMs } = useMemo(() => {
     if (preset === 'custom') {
-      return { fromMs: parseLocalDateTimeMs(fromInput), toMs: parseLocalDateTimeMs(toInput) };
+      return customRange;
     }
     const span = windowSpanMs(preset);
     if (span === null) return { fromMs: null, toMs: null };
     return { fromMs: Math.max(0, presetAnchorMs - span), toMs: null };
-  }, [preset, presetAnchorMs, fromInput, toInput]);
+  }, [preset, presetAnchorMs, customRange]);
 
   const criteria = useMemo(() => ({
     filter,
     source,
     q: appliedQuery,
     traceId: appliedTraceId,
-    fromMs: timeError ? null : fromMs,
-    toMs: timeError ? null : toMs,
-  }), [filter, source, appliedQuery, appliedTraceId, fromMs, toMs, timeError]);
+    fromMs,
+    toMs,
+  }), [filter, source, appliedQuery, appliedTraceId, fromMs, toMs]);
 
   const path = useMemo(() => buildLogsUrl(criteria), [criteria]);
   const { live, rows, more, loadMore, loading, error } = usePagedHistory<LogLine>(path, {
@@ -163,15 +165,23 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
 
+  // Keep the pagination cursor stable, but slide the visible and exported time
+  // window with the most recent successful poll, including control ring rows.
+  const visibleCriteria = useMemo(() => {
+    const span = windowSpanMs(preset);
+    if (span === null || !live.receivedAt) return criteria;
+    return { ...criteria, fromMs: Math.max(0, live.receivedAt - span) };
+  }, [criteria, live.receivedAt, preset]);
   const baseRows = useMemo(
-    () => rows.filter((row): row is LogLine => !isUnreadable(row)),
-    [rows],
+    () => rows.filter((row): row is LogLine => !isUnreadable(row)
+      && (visibleCriteria.fromMs === null || row.at >= visibleCriteria.fromMs)),
+    [rows, visibleCriteria],
   );
   const matchingControlRows = useMemo(
     () => (controlState.status === 'ok' || controlState.status === 'unavailable'
-      ? controlState.items.filter(row => matchesLogCriteria(row, criteria))
+      ? controlState.items.filter(row => matchesLogCriteria(row, visibleCriteria))
       : []),
-    [controlState, criteria],
+    [controlState, visibleCriteria],
   );
   const sorted = useMemo(
     () => mergeLogRows(baseRows, matchingControlRows),
@@ -196,6 +206,9 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const selectPreset = (next: Exclude<LogWindowPreset, 'custom'>) => {
     commitDraftInputs();
     setTimeError(null);
+    setEditingTime(false);
+    setFromInput('');
+    setToInput('');
     setPreset(next);
     setPresetAnchorMs(Date.now());
   };
@@ -209,12 +222,15 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
       setTimeError(null);
       return;
     }
-    setPreset('custom');
     const a = parseLocalDateTimeMs(nextFrom);
     const b = parseLocalDateTimeMs(nextTo);
-    if (a !== null && b !== null && a > b) {
-      setTimeError('起始时间不能晚于结束时间');
+    if ((nextFrom && a === null) || (nextTo && b === null)) {
+      setTimeError('时间无效，仍按上次有效范围显示');
+    } else if (a !== null && b !== null && a > b) {
+      setTimeError('起始时间不能晚于结束时间，仍按上次有效范围显示');
     } else {
+      setPreset('custom');
+      setCustomRange({ fromMs: a, toMs: b });
       setTimeError(null);
     }
   };
@@ -226,10 +242,10 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     if (preset !== 'all' && preset !== 'custom') setPresetAnchorMs(Date.now());
   };
 
-  const openTrace = (id: string) => {
+  const openTrace = useCallback((id: string) => {
     setTraceInput(id);
     setAppliedTraceId(id);
-  };
+  }, []);
 
   const clearTrace = () => {
     setTraceInput('');
@@ -237,6 +253,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   };
 
   const resetAll = () => {
+    setEditingTime(false);
     setFilter('all');
     setSource('all');
     setPreset('all');
@@ -250,8 +267,10 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     setExportError(null);
   };
 
+  const draftChanged = queryInput.trim() !== appliedQuery || traceInput.trim() !== appliedTraceId;
+  const exportBlocked = timeError ?? (draftChanged ? '筛选尚未应用，请先检索再导出' : null);
   const runExport = async (format: 'csv' | 'json') => {
-    if (exportLock.current || timeError) return;
+    if (exportLock.current || exportBlocked) return;
     exportLock.current = true;
     setExporting(format);
     setExportError(null);
@@ -261,7 +280,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
       controller.abort(new DOMException('日志导出超时（超过 30 秒），请缩小时间或筛选范围后重试', 'TimeoutError'));
     }, EXPORT_TIMEOUT_MS);
     try {
-      const url = buildLogsUrl(criteria, { format, limit: EXPORT_LIMIT });
+      const url = buildLogsUrl(visibleCriteria, { format, limit: EXPORT_LIMIT });
       const response = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
       if (response.status === 401) {
         if (mountedRef.current) onExpired();
@@ -300,7 +319,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const hasActiveFilter = filter !== 'all' || source !== 'all' || preset !== 'all' || appliedQuery !== '' || appliedTraceId !== '';
 
   return <section className="panel logs-panel" aria-label="服务日志" data-logs>
-    {live.data?.pendingWrites ? <p className="panel-note err" role="status">页面日志暂时无法写入，显示已落盘的记录。待写 {live.data.pendingWrites} 行。</p> : null}
+    {live.data?.pendingWrites ? <p className="panel-note err" role="status">日志写入失败，当前结果含尚未落盘的记录。待写 {live.data.pendingWrites} 行。</p> : null}
     <div className="section-head">
       <h1>服务日志</h1>
       <div className="logs-head-actions">
@@ -326,7 +345,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             data-log-refresh
             onClick={() => {
               commitDraftInputs();
-              void live.refresh();
+              if (!draftChanged) void live.refresh();
               if (!controlUnsupported) void controlResource.refresh();
             }}
           >
@@ -336,8 +355,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             type="button"
             className="button secondary"
             data-log-export="csv"
-            disabled={exporting !== null || timeError !== null}
-            title={timeError ?? undefined}
+            disabled={exporting !== null || exportBlocked !== null}
+            title={exportBlocked ?? undefined}
             onClick={() => void runExport('csv')}
           >
             <Download size={14} />{exporting === 'csv' ? '导出中…' : '导出 CSV'}
@@ -346,8 +365,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             type="button"
             className="button secondary"
             data-log-export="json"
-            disabled={exporting !== null || timeError !== null}
-            title={timeError ?? undefined}
+            disabled={exporting !== null || exportBlocked !== null}
+            title={exportBlocked ?? undefined}
             onClick={() => void runExport('json')}
           >
             <Download size={14} />{exporting === 'json' ? '导出中…' : '导出 JSON'}
@@ -395,12 +414,13 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         </div>
         <div className="logs-actions-group">
           <button type="submit" className="button primary" data-log-submit><Search size={14} />检索</button>
-          {hasActiveFilter ? (
+          {hasActiveFilter || draftChanged || timeError ? (
             <button type="button" className="button secondary" data-log-reset onClick={resetAll}><X size={14} />清空</button>
           ) : null}
         </div>
       </div>
 
+      {draftChanged && <span className="muted" role="status">筛选尚未应用，请先检索再导出</span>}
       <div className="logs-filter-row">
         <div className="logs-presets" role="group" aria-label="时间范围">
           {LOG_WINDOW_PRESETS.map(([key, label]) => (
@@ -415,7 +435,10 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
               {label}
             </button>
           ))}
+          <button className={`button ${preset === 'custom' ? 'primary' : 'secondary'}`} type="button"
+            aria-expanded={editingTime} onClick={() => setEditingTime(!editingTime)}>自定义</button>
         </div>
+        {editingTime && <>
         <div className="logs-field logs-field-time">
           <label htmlFor="logs-from">起</label>
           <input
@@ -436,6 +459,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             data-log-to
           />
         </div>
+        </>}
+        {!editingTime && preset === 'custom' && <span className="muted">{fromInput.replace('T', ' ') || '不限'} 至 {toInput.replace('T', ' ') || '不限'}</span>}
       </div>
     </form>
 
@@ -455,8 +480,6 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         ))}
       </div>
     ) : null}
-
-    <p className="panel-note">支持跨进程检索（执行器、行情、DEX、控制面与 MEV 节点）及按 requestId / jobId / orderId 串联链路；保留 14 天、最多 5 万行，单次导出上限 {EXPORT_LIMIT} 行。</p>
 
     {timeError ? <p className="panel-note err" role="alert">{timeError}</p> : null}
     {exportError ? <p className="panel-note err" role="alert">导出失败：{exportError}</p> : null}
@@ -493,40 +516,46 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         ? <StatePanel kind="error" title="读取日志失败" detail={live.error?.message ?? '网络离线'} />
         : <StatePanel kind="loading" title="加载中…" />
       : sorted.length ? (
-        <div className="table-wrap">
-          <table className="data log-table">
-            <thead>
-              <tr><th className="num">时间</th><th>来源</th><th>级别</th><th>链路 / Trace</th><th>内容</th></tr>
-            </thead>
-            <tbody>
-              {sorted.map(row => {
-                const src: LogSource = row.source ?? 'executor';
-                return <tr key={row.id} data-log-level={row.level} data-log-source={src}>
-                  <td className="num">{stamp(row.at)}</td>
-                  <td><span className={`log-source-badge src-${src}`}>{LOG_SOURCE_LABELS[src]}</span></td>
-                  <td className={LEVEL[row.level].className}>{LEVEL[row.level].text}</td>
-                  <td>
-                    {row.traceId ? (
-                      <button
-                        type="button"
-                        className="log-trace-chip"
-                        title={`一键串联链路 ${row.traceId}`}
-                        data-trace-chip={row.traceId}
-                        onClick={() => openTrace(row.traceId!)}
-                      >
-                        {row.traceId}
-                      </button>
-                    ) : <span className="muted">—</span>}
-                  </td>
-                  <td className="log-text">{row.text}</td>
-                </tr>;
-              })}
-            </tbody>
-          </table>
-        </div>
+        <LogTable sorted={sorted} openTrace={openTrace} />
       ) : (
         <TableEmpty>{hasActiveFilter ? '当前筛选条件下没有匹配的日志' : '保留期内没有日志'}</TableEmpty>
       )}
     <More more={more} loading={loading} error={error} onMore={() => void loadMore()} />
+    <p className="panel-note">本地保留 14 天、最多 5 万行。控制面仅含近期记录。单次导出最多 {EXPORT_LIMIT} 行、2 MiB。</p>
   </section>;
 }
+
+// Typing drafts should not rebuild thousands of unchanged rows.
+const LogTable = memo(function LogTable({ sorted, openTrace }: { sorted: LogLine[]; openTrace: (id: string) => void }) {
+  return <div className="table-wrap">
+    <table className="data log-table">
+      <thead>
+        <tr><th className="num">时间</th><th>来源</th><th>级别</th><th>链路 / Trace</th><th>内容</th></tr>
+      </thead>
+      <tbody>
+        {sorted.map(row => {
+          const src: LogSource = row.source ?? 'executor';
+          return <tr key={row.id} data-log-level={row.level} data-log-source={src}>
+            <td className="num">{stamp(row.at)}</td>
+            <td><span className={`log-source-badge src-${src}`}>{LOG_SOURCE_LABELS[src]}</span></td>
+            <td className={LEVEL[row.level].className}>{LEVEL[row.level].text}</td>
+            <td>
+              {row.traceId ? (
+                <button
+                  type="button"
+                  className="log-trace-chip"
+                  title={`一键串联链路 ${row.traceId}`}
+                  data-trace-chip={row.traceId}
+                  onClick={() => openTrace(row.traceId!)}
+                >
+                  {row.traceId}
+                </button>
+              ) : <span className="muted">—</span>}
+            </td>
+            <td className="log-text">{row.text}</td>
+          </tr>;
+        })}
+      </tbody>
+    </table>
+  </div>;
+});

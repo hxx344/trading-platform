@@ -24,7 +24,9 @@ import {
 export const REMOTE_LOG_TIMEOUT_MS = 2_000;
 export const REMOTE_LOG_SYNC_COOLDOWN_MS = 3_000;
 export const REMOTE_LOG_UNSUPPORTED_RETRY_MS = 5 * 60_000;
-const REMOTE_LOG_FETCH_LIMIT = 200;
+// Both IPC readers and the default process rings support 500. Reading only the newest
+// 200 would permanently advance past still-retained entries after a burst.
+const REMOTE_LOG_FETCH_LIMIT = 500;
 const MAX_RECENT_FINGERPRINTS = 1_500;
 
 export interface RemoteLogFetchResult {
@@ -133,11 +135,12 @@ export function createLogAggregator({
   async function pullOne(source: Exclude<LogSource, 'executor'>, reader: RemoteLogReader): Promise<void> {
     const cursor = cursors.get(source)!;
     const at = now();
-    if (!cursor.supported && cursor.unsupportedAt !== null && at - cursor.unsupportedAt < REMOTE_LOG_UNSUPPORTED_RETRY_MS) {
+    if (!cursor.supported && cursor.unsupportedAt !== null && at >= cursor.unsupportedAt && at - cursor.unsupportedAt < REMOTE_LOG_UNSUPPORTED_RETRY_MS) {
       return;
     }
     const callSignal = anySignal([], timeoutMs);
-    const requestedSince = cursor.lastSeq;
+    // A reader without an instance cannot prove that its sequence did not reset.
+    const requestedSince = cursor.instance ? cursor.lastSeq : 0;
     try {
       let result = await reader({ since: requestedSince, limit: REMOTE_LOG_FETCH_LIMIT, signal: callSignal });
       if (!result.supported) {
@@ -155,7 +158,7 @@ export function createLogAggregator({
         return;
       }
       const remoteInstance = typeof result.instance === 'string' && result.instance ? result.instance : null;
-      if (remoteInstance && cursor.instance && remoteInstance !== cursor.instance) {
+      if (cursor.instance && remoteInstance !== cursor.instance) {
         cursor.instance = remoteInstance;
         cursor.lastSeq = 0;
         if (requestedSince > 0) {
@@ -173,7 +176,7 @@ export function createLogAggregator({
             cursor.lastError = cleanError(replay.error);
             return;
           }
-          if (typeof replay.instance === 'string' && replay.instance) cursor.instance = replay.instance;
+          cursor.instance = typeof replay.instance === 'string' && replay.instance ? replay.instance : null;
           result = replay;
         }
       } else if (remoteInstance) {
@@ -184,7 +187,11 @@ export function createLogAggregator({
       const sorted = [...result.items].sort((a, b) => a.seq - b.seq);
       for (const item of sorted) {
         if (cursor.instance && item.seq <= cursor.lastSeq) continue;
-        const fp = `${source}|${item.at}|${item.text.slice(0, 120)}`;
+        // Different requests can log identical text in one millisecond. Only older
+        // readers without a process identity need a content-based replay key.
+        const fp = cursor.instance
+          ? JSON.stringify([source, cursor.instance, item.seq])
+          : JSON.stringify([source, item.seq, item.at, item.level, item.traceId, item.text]);
         if (rememberFingerprint(fp)) {
           serviceLog.append(item.text, {
             source,
@@ -226,7 +233,7 @@ export function createLogAggregator({
       .filter((entry): entry is [Exclude<LogSource, 'executor'>, RemoteLogReader] => typeof entry[1] === 'function');
     if (!configured.length) return;
     const at = now();
-    if (!force && at - lastGlobalSyncAt < syncCooldownMs) return;
+    if (!force && at >= lastGlobalSyncAt && at - lastGlobalSyncAt < syncCooldownMs) return;
     if (inFlightSync) {
       await awaitWithSignal(inFlightSync, signal);
       return;

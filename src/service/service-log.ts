@@ -142,8 +142,15 @@ export function createServiceLog({
   const excess = db.prepare('DELETE FROM lines WHERE level = ? AND id <= (SELECT id FROM lines WHERE level = ? ORDER BY id DESC LIMIT 1 OFFSET ?)');
   const selectAll = db.prepare('SELECT id, at, level, text, source, trace_id FROM lines ORDER BY id DESC LIMIT ?');
   const selectAllBefore = db.prepare('SELECT id, at, level, text, source, trace_id FROM lines WHERE id < ? ORDER BY id DESC LIMIT ?');
-  const selectProblems = db.prepare("SELECT id, at, level, text, source, trace_id FROM lines WHERE level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
-  const selectProblemsBefore = db.prepare("SELECT id, at, level, text, source, trace_id FROM lines WHERE id < ? AND level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
+  // The levels are disjoint. Merge two descending lines_level scans, avoiding a
+  // temporary ORDER BY tree and stopping at the first row beyond the page.
+  const problemPage = (cursor: string) => db.prepare(`
+    SELECT id, at, level, text, source, trace_id FROM lines WHERE level = 'alert' ${cursor}
+    UNION ALL
+    SELECT id, at, level, text, source, trace_id FROM lines WHERE level = 'problem' ${cursor}
+    ORDER BY id DESC LIMIT ?`);
+  const selectProblems = problemPage('');
+  const selectProblemsBefore = problemPage('AND id < ?');
   const dataVersionStmt = db.prepare('PRAGMA data_version');
   const hasSeqTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'").get());
   const maxSeqStmt = hasSeqTable
@@ -324,7 +331,7 @@ export function createServiceLog({
       if (q === null && source === null && from === null && to === null && traceId === null) {
         rawRows = before === null
           ? (filter === 'problems' ? selectProblems : selectAll).all(need)
-          : (filter === 'problems' ? selectProblemsBefore : selectAllBefore).all(before, need);
+          : filter === 'problems' ? selectProblemsBefore.all(before, before, need) : selectAllBefore.all(before, need);
       } else {
         const baseClauses: string[] = [];
         const baseParams: SQLInputValue[] = [];

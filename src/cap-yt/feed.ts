@@ -942,7 +942,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     commitSnapshot(finishedAt);
 
     const rpcFresh = rpcRes.ok && !badBlock;
-    const walletAccrualOk = walletsLoaded && capRes.ok && !cachedSnapshot.wallets.some(w => Boolean(w.error));
+    const walletAccrualOk = cachedSnapshot.position.accruedCapComplete === true;
     if (capRes.ok || pendleRes.ok || rpcFresh || validPrice) {
       store.recordSample({
         at: startedAt,

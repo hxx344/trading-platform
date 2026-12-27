@@ -84,10 +84,10 @@ function harness(saved: DoubleMakerPersistedState | null = null) {
     },
     async resolve() { return { kind: 'absent', reason: '未使用' }; },
   });
-  const start = () => createDoubleMakerEngine({
+  const start = (lighter: Partial<VenueTrader> = {}) => createDoubleMakerEngine({
     config: { minEdgeBps: 2, clipNotionalUsd: 100, maxQuoteAgeMs: 5_000, maxUnhedgedSec: 15 },
     hlTrader: trader('hl'),
-    lighterTrader: trader('lt'),
+    lighterTrader: { ...trader('lt'), ...lighter },
     persistence: { load: () => h.state, save: state => { h.state = structuredClone(state); h.clock += h.saveDelay; } },
     readFreshAccountAfterQuery: async (_leg, order) => h.evidence?.(order) ?? null,
     now: () => h.clock,
@@ -101,6 +101,61 @@ function harness(saved: DoubleMakerPersistedState | null = null) {
 
 const clean = (h: { clock: number }, positionSize = 0): DoubleMakerFreshAccountEvidence =>
   ({ fetchedAt: h.clock, hasOpenOrderForClientId: false, hasFillForClientId: false, positionSize });
+
+const incomplete = { kind: 'unknown', reason: '原号所在页未完整', conflict: true, observedFilledQty: 0.4 } as const;
+for (const via of ['回报', '回调'] as const) {
+  test(`双 Maker 待核下界：IOC ${via} 0.4，重启回报 0 保持在途，0.4 仅结一次`, async () => {
+    const { h, start, ctx } = harness();
+    h.hlFillOnPlace = 5;
+    h.ackDelay.hl = 300;
+    let savedAtCallback: number | undefined;
+    const intent = () => h.state!.pairs[PAIR.pairKey]!.orders.find(o => o.purpose === 'ioc_fallback')!;
+    const engine = start({ async place(order) {
+      h.lt.set(order.clientId, { order, status: 'canceled', filled: 0 });
+      if (via === '回报') return incomplete;
+      order.onUnconfirmed?.(incomplete);
+      savedAtCallback = intent().observedFilledQty;
+      return { kind: 'done', filledQty: 0, avgPrice: null, note: '迟到的已撤' };
+    } });
+    await engine.stepPair(PAIR, ctx(4_900));
+    h.clock += 16_000;
+    await engine.stepPair(PAIR, ctx());
+    const id = intent().clientId;
+    const restarted = start();
+    h.clock += 3_000;
+    await restarted.stepPair(PAIR, ctx());
+    assert.deepEqual([intent()?.status, intent()?.filledQty, intent()?.observedFilledQty, h.lt.size], ['unknown', 0, 0.4, 1]);
+    if (via === '回调') assert.equal(savedAtCallback, 0.4);
+    h.lt.get(id)!.filled = 0.4;
+    for (let i = 0; i < 2; i++) { h.clock += 3_000; await restarted.stepPair(PAIR, ctx()); }
+    assert.deepEqual([intent().clientId, intent().status, intent().filledQty, h.lt.size], [id, 'canceled', 0.4, 1]);
+  });
+}
+
+for (const via of ['在簿', '挂单截断', '查询截断'] as const) {
+  test(`双 Maker 待核下界：${via} 0.4 不能被空仓、0.3 成交覆盖，原号 0.4 与仓一致可恢复`, async () => {
+    const { h, start, ctx } = harness();
+    const engine = start(via === '查询截断' ? { async queryOrderStatus() { return incomplete; } } : {
+      async placeAlo(order) {
+        h.lt.set(order.clientId, { order, status: 'open', filled: 0.4 });
+        return via === '在簿' ? { kind: 'resting', oid: 8, note: '在簿', observedFilledQty: 0.4 } : incomplete;
+      },
+    });
+    await engine.stepPair(PAIR, ctx());
+    if (via === '查询截断') { h.clock += 3_000; await engine.stepPair(PAIR, ctx()); }
+    const intent = () => h.state!.pairs[PAIR.pairKey]!.orders.find(o => o.leg === 'lighter')!;
+    const id = intent().clientId;
+    const restarted = start();
+    h.absent.lt = true;
+    h.clock += LIGHTER_POST_ONLY_EXPIRY_MS + ORDER_EXPIRY_MS.lighter;
+    for (const qty of [0, 0.3, 0.4]) {
+      h.evidence = () => qty ? { ...clean(h, qty), hasFillForClientId: true, ownFill: { qty, avgPrice: 5 } } : clean(h);
+      for (let i = 0; i < 3; i++) { h.clock += 61_000; await restarted.stepPair(PAIR, ctx()); }
+      assert.deepEqual([intent()?.clientId, intent()?.status, intent()?.filledQty, h.lt.size],
+        [id, qty === 0.4 ? 'canceled' : 'unknown', qty === 0.4 ? qty : 0, 1]);
+    }
+  });
+}
 
 test('首腿回包、落盘或签名跨过盘口期限时不发过期开仓单，并撤掉已上簿的首腿', async () => {
   const cases: Array<[string, (h: ReturnType<typeof harness>['h']) => void, number]> = [

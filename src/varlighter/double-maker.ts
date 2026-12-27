@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 
 import { IDENTITY_MAX_GAP_BPS, isHyperliquidVenue, pairUnitProblem, type MarketSpec } from './model.ts';
 import { hyperliquidTickAt, roundEntropyPostOnlyPrice } from './maker-signal.ts';
+import { rememberOrderEvidence } from './live-recovery.ts';
 import { roundHyperliquidPrice } from './plan.ts';
 import {
   LIGHTER_POST_ONLY_EXPIRY_MS,
@@ -18,6 +19,7 @@ import {
   type OrderOutcome,
   type OrderStatusInspect,
   type ResolveOutcome,
+  type UnconfirmedOrder,
   type VenueOrder,
   type VenueTrader,
 } from './orders.ts';
@@ -413,6 +415,9 @@ export interface DoubleMakerOrderIntent {
   purpose: 'dual_open' | 'passive_rebalance' | 'ioc_fallback' | 'dual_close';
   status: 'sending' | 'resting' | 'canceling' | 'unknown' | 'filled' | 'canceled' | 'rejected' | 'not_sent';
   filledQty: number;
+  /** 未核实的下界不得用于配平或计算净仓。 */
+  observedFilledQty?: number;
+  absenceBlocked?: true;
   avgPrice: number | null;
   oid: number | null;
   createdAt: number;
@@ -767,9 +772,30 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     if (hasUnknown && pair.phase !== 'attention') pair.phase = 'pending_reconcile';
   }
 
+  let evidenceDirty = false;
   function flush(): void {
-    if (!options.persistence) return;
-    options.persistence.save(cloneState(runtime));
+    options.persistence?.save(cloneState(runtime));
+    evidenceDirty = false;
+  }
+
+  function noteEvidence(ord: DoubleMakerOrderIntent, out: UnconfirmedOrder): void {
+    if (!isOrderActiveOrPending(ord.status)) return;
+    const reset = ord.absentChecks !== 0;
+    ord.absentChecks = 0;
+    if (!rememberOrderEvidence(ord, out) && !reset && !evidenceDirty) return;
+    evidenceDirty = true;
+    try { flush(); }
+    catch (error) { flush(); throw error; }
+  }
+
+  function validCumulative(ord: DoubleMakerOrderIntent, qty: number): boolean {
+    return qty >= Math.max(ord.filledQty, ord.observedFilledQty ?? 0) && qty <= ord.qty + 1e-9;
+  }
+
+  function quantityConflict(ord: DoubleMakerOrderIntent): UnconfirmedOrder {
+    const conflict: UnconfirmedOrder = { kind: 'unknown', conflict: true, reason: '原号累计成交低于已见数量或超过委托量' };
+    noteEvidence(ord, conflict);
+    return conflict;
   }
 
   function ensurePairState(pair: DoubleMakerPairSpec): DoubleMakerPairRuntimeState {
@@ -968,6 +994,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       reduceOnly: intent.reduceOnly,
       clientId: intent.clientId,
       verifyIdentity,
+      onUnconfirmed: out => noteEvidence(intent, out),
       ...(beforeSend ? { beforeSend } : {}),
       ...(intent.accountIndex !== undefined ? { accountIndex: intent.accountIndex } : {}),
     };
@@ -1184,9 +1211,14 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       const inspected: OrderStatusInspect = await trader.queryOrderStatus(vo, defaultSignalFor);
       if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
       if (inspected.kind === 'unknown') {
-        return { kind: 'unknown', ...(inspected.conflict ? { conflict: true } : {}), reason: inspected.reason };
+        noteEvidence(ord, inspected);
+        return inspected;
       }
+      if (!validCumulative(ord, inspected.filledQty)) return quantityConflict(ord);
+      // 完整的零量在簿回报仍允许原有的过期多证据核验；截断页、身份冲突和已见正量单独阻断判零。
+      if (inspected.filledQty > 0) noteEvidence(ord, { kind: 'unknown', reason: inspected.note, observedFilledQty: inspected.filledQty });
       if (inspected.working) {
+        ord.absentChecks = 0;
         return { kind: 'working', filledQty: inspected.filledQty, oid: inspected.oid, note: inspected.note };
       }
       return {
@@ -1201,9 +1233,12 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     const resolved: ResolveOutcome = await trader.resolve(vo, ord.sentAt, defaultSignalFor);
     if (resolved.kind === 'absent') return { kind: 'absent', reason: resolved.reason };
     if (resolved.kind === 'unknown') {
-      if (resolved.active) return { kind: 'working', filledQty: ord.filledQty, oid: ord.oid, note: resolved.reason };
-      return { kind: 'unknown', ...(resolved.conflict ? { conflict: true } : {}), reason: resolved.reason };
+      noteEvidence(ord, resolved);
+      if (resolved.active && !resolved.conflict) return { kind: 'working', filledQty: ord.filledQty, oid: ord.oid, note: resolved.reason };
+      return resolved;
     }
+    if (!validCumulative(ord, resolved.filledQty)) return quantityConflict(ord);
+    if (resolved.filledQty > 0) noteEvidence(ord, { kind: 'unknown', reason: resolved.note, observedFilledQty: resolved.filledQty });
     return {
       kind: 'terminal',
       canceled: resolved.filledQty < ord.qty,
@@ -1222,6 +1257,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         continue;
       }
       const queryDoneMark = () => now();
+      const queryStartedAt = now();
       const res = await inspectOrderOnVenue(pair, ord);
       const afterQueryAt = queryDoneMark();
       ord.lastQueryAt = afterQueryAt;
@@ -1270,7 +1306,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       ord.note = `查无待核（第 ${ord.absentChecks} 次）：${scrub(res.reason)}`;
       if (ord.absentChecks < 3 || !options.readFreshAccountAfterQuery) continue;
       const liveUntil = ord.liveUntil ?? ord.sentAt + orderLifetimeMs(ord, traderOf(ord.leg).postOnlyExpiryMs);
-      if (afterQueryAt < liveUntil) {
+      if (queryStartedAt < liveUntil) {
         if (!ord.absentEscalated && afterQueryAt - ord.sentAt >= ORDER_EXPIRY_MS[ord.venue]) {
           ord.absentEscalated = true;
           st.phase = 'attention';
@@ -1292,7 +1328,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       const fill = evidence.ownFill;
       const credit = fill && !evidence.hasOpenOrderForClientId ? (ord.side === 'buy' ? 1 : -1) * (fill.qty - ord.filledQty) : null;
       if (
-        fill && credit !== null && fill.qty >= ord.filledQty - 1e-9 && fill.qty <= ord.qty + 1e-9
+        fill && fill.qty > 0 && credit !== null && validCumulative(ord, fill.qty)
         && Math.abs(evidence.positionSize - expectedPos - credit) < halfStep
       ) {
         ord.filledQty = fill.qty;
@@ -1300,9 +1336,13 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         ord.status = fill.qty >= ord.qty - 1e-9 ? 'filled' : 'canceled';
         ord.note = '原号查无，按本单成交记录入账，实仓已核对';
         st.lastSettleAt = afterQueryAt;
-      } else if (evidence.hasOpenOrderForClientId || evidence.hasFillForClientId) {
+      } else if (fill || evidence.hasOpenOrderForClientId || evidence.hasFillForClientId) {
+        noteEvidence(ord, { kind: 'unknown', reason: '账户仍有原号证据', conflict: true, observedFilledQty: fill?.qty });
         st.phase = 'attention';
         st.attentionReason = `委托 #${ord.clientId} 原号查无，但账户里仍有它的${evidence.hasOpenOrderForClientId ? '挂单' : '成交'}，请人工核对`;
+      } else if (ord.absenceBlocked || ord.observedFilledQty || ord.filledQty > 0) {
+        st.phase = 'attention';
+        st.attentionReason = `委托 #${ord.clientId} 已见原号反证，不能按查无归档，请核对累计成交`;
       } else if (Math.abs(evidence.positionSize - expectedPos) < halfStep) {
         ord.status = 'canceled';
         ord.note = '已过签名期限且多次查无，挂单、成交与实仓均已核对，按未成交归档';
@@ -1337,7 +1377,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     ord.status = 'canceling';
     flush();
 
-    const cancelRes: CancelOutcome = await trader.cancelByCloid(toVenueOrder(pair, ord, false), defaultSignalFor);
+    const cancelRes: CancelOutcome = await trader.cancelByCloid(toVenueOrder(pair, ord), defaultSignalFor);
     if (cancelRes.kind === 'unknown') {
       delete ord.cancelNotSentCount;
       ord.status = 'unknown';
@@ -1558,7 +1598,13 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       intent.liveUntil = outcome.sendAt + lifetimeMs;
     }
 
-    if (outcome.kind === 'resting') {
+    if ((outcome.kind === 'filled' && !validCumulative(intent, outcome.filledQty))
+      || (outcome.kind === 'rejected' && !validCumulative(intent, 0))) {
+      intent.status = 'unknown';
+      intent.note = quantityConflict(intent).reason;
+      st.phase = 'pending_reconcile';
+    } else if (outcome.kind === 'resting') {
+      if (outcome.observedFilledQty) noteEvidence(intent, { kind: 'unknown', active: true, reason: outcome.note, observedFilledQty: outcome.observedFilledQty });
       intent.status = 'resting';
       intent.oid = outcome.oid;
       intent.note = outcome.note;
@@ -1582,6 +1628,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         }
       }
     } else {
+      noteEvidence(intent, outcome);
       intent.status = 'unknown';
       intent.note = outcome.reason;
       st.phase = 'pending_reconcile';
@@ -1647,13 +1694,15 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       throw error;
     }
 
-    const outcome: OrderOutcome = await trader.place(toVenueOrder(pair, intent, true), defaultSignalFor);
+    const raw: OrderOutcome = await trader.place(toVenueOrder(pair, intent, true), defaultSignalFor);
+    const outcome = raw.kind === 'done' && !validCumulative(intent, raw.filledQty) ? quantityConflict(intent) : raw;
     if (params.leg === 'lighter' && options.lighterTrader.boundAccountOf) {
       const bound = options.lighterTrader.boundAccountOf(clientId);
       if (bound !== null) intent.accountIndex = bound;
     }
 
     if (outcome.kind === 'unknown') {
+      noteEvidence(intent, outcome);
       intent.status = 'unknown';
       intent.note = outcome.reason;
       st.phase = 'pending_reconcile';
@@ -1684,6 +1733,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
   }
 
   async function stepPair(pair: DoubleMakerPairSpec, ctx: DoubleMakerStepContext): Promise<DoubleMakerPairRuntimeState> {
+    if (evidenceDirty) flush();
     const inferred = inferPairVenues(pair.pairKey);
     const resolvedHlVenue = pair.hlVenue ?? inferred.hlVenue ?? 'xyz';
     const resolvedLtVenue = pair.lighterVenue ?? inferred.lighterVenue ?? 'lighter';

@@ -953,6 +953,11 @@ test('外所监控复用同版缓存时按结算边界撤销旧行，允许费�
   Object.assign(quote, { nextFundingAt: due, fundingAt: due, fundingRate: 0 });
   version++;
   assert.equal(row()?.annualized, 0);
+  Object.assign(quote, { fundingAt: T0, fundingVenueAt: due, nextFundingAtUpdatedAt: T0, nextFundingAt: due + 3_600_000 });
+  version++;
+  assert.equal(row()?.annualized, 0);
+  clock = T0 + 300_001;
+  assert.equal(row(), undefined);
 });
 
 test('外所 REST 本轮历史回调读到当前批次，单行来源到龄或结算时仅撤该行', async t => {

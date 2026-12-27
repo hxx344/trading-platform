@@ -320,7 +320,7 @@ async function bitgetFundingSchedule(product, options, now) {
     for (const row of assertArray(data.data, 'bitget')) {
       const nextAt = timestamp(row.nextUpdate);
       if (typeof row.symbol !== 'string' || nextAt === null) continue;
-      rows.set(row.symbol, { nextAt, intervalHours: number(row.fundingRateInterval, true) ?? undefined });
+      rows.set(row.symbol, { nextAt, intervalHours: number(row.fundingRateInterval, true) ?? undefined, observedAt: timestamp(data.requestTime) ?? now });
       if (nextAt < earliest) earliest = nextAt;
     }
     products.set(product, { at: now, earliest, rows });
@@ -369,6 +369,9 @@ export async function fetchBookSnapshots(exchangeId, markets, { fetchImpl = fetc
           fundingIntervalHours: row.fundingRate === undefined ? undefined : terms?.intervalHours ?? market.fundingIntervalHours,
           nextFundingAt: row.nextFundingTime ?? (terms && terms.nextAt > now ? terms.nextAt : undefined),
         });
+        // The independent schedule request can already belong to the next period while the book still
+        // predates settlement. Reusing the schedule must not advance its clock to the next book time.
+        if (update && row.nextFundingTime == null && terms && terms.nextAt > now) update.nextFundingAtUpdatedAt = terms.observedAt;
         if (update) { update.transport = 'rest'; updates.push(update); }
       }
     }

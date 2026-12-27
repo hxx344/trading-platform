@@ -220,6 +220,20 @@ function median(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function radarFunding(rates: readonly number[], changes: Pick<RadarRowView, 'oiChange15mPct' | 'oiChange1hPct' | 'change15mPct' | 'change1hPct'>) {
+  const fundingRate8h = median(rates);
+  const fundingAnnualizedPct = annualizedFundingPct(fundingRate8h);
+  const fundingSpreadAnnPct = rates.length >= 2
+    ? annualizedFundingPct(Math.max(...rates))! - annualizedFundingPct(Math.min(...rates))! : null;
+  const funding = { fundingRate8h, fundingAnnualizedPct, fundingSpreadAnnPct, fundingVenueCount: rates.length };
+  const { tags, intensity } = classifyRadarTags({ ...changes, ...funding });
+  return { ...funding, tags, intensity };
+}
+
+function compareRadarRows(a: RadarRowView, b: RadarRowView): number {
+  return b.intensity - a.intensity || (b.oiUsd ?? 0) - (a.oiUsd ?? 0) || a.symbol.localeCompare(b.symbol);
+}
+
 function historyContract(exchange: string, symbol: string): string {
   return exchange === 'okx' ? `${symbol}-USDT-SWAP` : `${symbol}USDT`;
 }
@@ -367,6 +381,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   } | null = null;
   let perpSourceMode: 'monitor_perpetual' | 'public_rest_fallback' = 'public_rest_fallback';
   let radarRows: RadarRowView[] = [];
+  // Keep per-venue rates only for rows crossing a settlement before the normal five-minute expiry.
+  // These inputs stay private to the published snapshot. A pure read never publishes another sample.
+  const radarSettlements = new WeakMap<RadarRowView, { rate: number; expiresAt: number }[]>();
   let sourceHealth: SourceHealthItem[] = [];
   const runtimeByTokenId = new Map<string, TokenRuntimeState>();
 
@@ -429,6 +446,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     at: number,
     tokenId: string | undefined,
     live: readonly PerpetualQuote[] = options.perpetualQuotes?.() ?? [],
+    expiries?: Map<string, number>,
   ): LiveVenueFundingQuote[] {
     const cleanSym = normalizeSymbol(symbol);
     const byVenue = new Map<string, LiveVenueFundingQuote>();
@@ -440,7 +458,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       // 目录和历史按合约取数，避免为同所 USDC 合约附上 USDT 的持仓和费率。
       const rest = rows.find(r => r.exchange === q.exchange);
       if (rest && rest.symbol !== q.symbol && q.exchange !== 'hyperliquid') continue;
-      const funding = normalizeFunding(q.fundingRate, q.fundingIntervalHours, 'monitor', q.fundingAt, at, q.nextFundingAt, q.nextFundingAtUpdatedAt);
+      const funding = normalizeFunding(q.fundingRate, q.fundingIntervalHours, 'monitor', q.fundingAt, at, q.nextFundingAt, q.nextFundingAtUpdatedAt, q.fundingVenueAt);
       const existing = byVenue.get(q.exchange);
       if (existing && (existing.fundingRate8h !== null || funding.fundingRate8h === null)) continue;
       // 增量推送中价格和费率分别更新。新费率不会延长旧标记价或盘口的寿命。
@@ -454,6 +472,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const mid = bid !== null && ask !== null ? (bid + ask) / 2 : null;
       const price = mark ?? mid ?? last;
       const priceAt = mark !== null ? markAt : mid !== null ? Math.min(bidAt, askAt) : last !== null ? lastAt : q.receivedAt;
+      expiries?.set(q.exchange, fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt, q.fundingVenueAt));
       byVenue.set(q.exchange, {
         exchange: q.exchange,
         symbol: q.symbol,
@@ -473,8 +492,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const existing = byVenue.get(row.exchange);
       // REST 原值、周期、折算结果和观察时刻必须整组使用；来源不完整时不反推原值或周期。
       const fundingAt = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;
-      const fresh = isFreshPerpTime(fundingAt, at)
-        && at < fundingRateExpiresAt(fundingAt, row.fundingIntervalHours ?? null, row.nextFundingAt);
+      const expiresAt = fundingRateExpiresAt(fundingAt, row.fundingIntervalHours ?? null, row.nextFundingAt);
+      const fresh = isFreshPerpTime(fundingAt, at) && at < expiresAt;
       const fundingRate8h = fresh ? row.fundingRate8h : null;
       const quote: LiveVenueFundingQuote = existing ?? {
         exchange: row.exchange,
@@ -497,6 +516,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       // 比较费率自身的来源时间。同刻沿用 monitor，价格或 OI 的新到达不能让较旧费率胜出。
       const newer = fundingRate8h !== null && fundingAt !== null && fundingAt > (quote.fundingAt ?? 0);
       if (newer || (quote.fundingRate8h === null && (fundingRate8h !== null || !existing || row.fundingRateRaw != null))) {
+        expiries?.set(row.exchange, expiresAt);
         quote.fundingRateRaw = fresh ? row.fundingRateRaw ?? null : null;
         quote.fundingIntervalHours = row.fundingIntervalHours ?? null;
         quote.fundingSource = row.fundingSource ?? null;
@@ -553,18 +573,19 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       byBase.set(sym, list);
     }
     const out: RadarRowView[] = [];
+    const expiries = phase === 'publish' ? new Map<string, number>() : undefined;
     for (const symbol of new Set([...byBase.keys(), ...bulkRowsByBase.keys()])) {
       const monitor = byBase.get(symbol) ?? [];
       const tokenIds = watchedBySym.get(symbol) ?? [];
       const tokenId = tokenIds.at(-1);
-      const quotes = liveQuotesForSymbol(symbol, at, tokenId, monitor);
+      expiries?.clear();
+      const quotes = liveQuotesForSymbol(symbol, at, tokenId, monitor, expiries);
       if (!quotes.length) continue;
       const assetClass = monitor.find(q => q.assetClass && q.assetClass !== 'crypto')?.assetClass?.toLowerCase()
         ?? (symbol.startsWith('EQUITY:') ? 'equity' : 'crypto');
       const validPrices = quotes.map(q => q.price).filter((p): p is number => p !== null && Number.isFinite(p) && p > 0);
       const price = median(validPrices);
       const rates = quotes.map(q => q.fundingRate8h).filter((r): r is number => r !== null);
-      const annuals = quotes.map(q => q.fundingAnnualizedPct).filter((r): r is number => r !== null);
       const rest = (bulkRowsByBase.get(symbol) ?? []).filter(r => isFreshPerpTime(r.updatedAt, at));
       const changes = rest.map(r => r.change24hPct).filter((r): r is number => r !== null);
       const oiByVenue: Record<string, number> = {};
@@ -625,58 +646,43 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const oi1h = p1h ? compareSameVenueOi(p1h.oiByVenue, oiByVenue).changePct : null;
       const oi4h = p4h ? compareSameVenueOi(p4h.oiByVenue, oiByVenue).changePct : null;
 
-      const fundingRate8h = median(rates);
-      const fundingAnnualizedPct = annualizedFundingPct(fundingRate8h);
-      const fundingSpreadAnnPct = annuals.length >= 2 ? Math.max(...annuals) - Math.min(...annuals) : null;
-
       const change5mPct = pctChg(p5?.price);
       const change15mPct = pctChg(p15?.price);
       const change1hPct = pctChg(p1h?.price);
       const change4hPct = pctChg(p4h?.price);
       const change24hPct = median(changes);
 
-      const { tags, intensity } = classifyRadarTags({
-        fundingRate8h,
-        fundingSpreadAnnPct,
-        fundingVenueCount: annuals.length,
-        oiChange15mPct: oi15m,
-        oiChange1hPct: oi1h,
-        change15mPct,
-        change1hPct,
-      });
-
-      out.push({
+      const changesForTags = { oiChange15mPct: oi15m, oiChange1hPct: oi1h, change15mPct, change1hPct };
+      const row: RadarRowView = {
         symbol,
         assetClass,
         price,
         change5mPct,
-        change15mPct,
-        change1hPct,
+        ...changesForTags,
         change4hPct,
         change24hPct,
-        fundingRate8h,
-        fundingAnnualizedPct,
-        fundingSpreadAnnPct,
-        fundingVenueCount: annuals.length,
+        ...radarFunding(rates, changesForTags),
         oiCoin: oiPrimaryVenue ? oiByVenue[oiPrimaryVenue] : null,
         oiUsd,
         oiPrimaryVenue,
-        oiChange15mPct: oi15m,
-        oiChange1hPct: oi1h,
         oiChange4hPct: oi4h,
         volume24hUsd,
         oiToVolume24h: pairedVolumeUsd > 0 ? pairedOiUsd / pairedVolumeUsd : null,
         venues: quotes.map(q => q.exchange).sort(),
-        tags,
-        intensity,
         watchedTokenId: tokenId ?? null,
         // 雷达缓存为整行，参与合计的 REST OI/成交额、价格和费率任一过期即撤下。
         updatedAt: Math.min(at, oiSourceAt, ...rest.map(r => r.updatedAt), ...quotes.map(q => q.updatedAt),
           ...quotes.map(q => q.fundingRate8h !== null ? q.fundingAt ?? at : at)),
-      });
+      };
+      if (expiries && quotes.some(q => q.fundingRate8h !== null && (expiries.get(q.exchange) ?? Infinity) <= row.updatedAt + 300_000)) {
+        radarSettlements.set(row, quotes.flatMap(q => q.fundingRate8h === null ? [] : [
+          { rate: q.fundingRate8h, expiresAt: expiries.get(q.exchange) ?? Infinity },
+        ]));
+      }
+      out.push(row);
     }
 
-    out.sort((a, b) => b.intensity - a.intensity || (b.oiUsd ?? 0) - (a.oiUsd ?? 0) || a.symbol.localeCompare(b.symbol));
+    out.sort(compareRadarRows);
     if (phase === 'publish') perpSourceMode = liveValid.length > 0 ? 'monitor_perpetual' : 'public_rest_fallback';
     return out;
   }
@@ -1078,7 +1084,26 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
 
     const watched = store.listWatchedTokens();
-    const currentRadar = radarRows.filter(r => isFreshPerpTime(r.updatedAt, at));
+    let validUntil = Infinity;
+    const boundExpiry = (edge: number) => { if (edge >= at && edge < validUntil) validUntil = edge; };
+    const currentRadar: RadarRowView[] = [];
+    let rerank = false;
+    for (const row of radarRows) {
+      if (!isFreshPerpTime(row.updatedAt, at)) continue;
+      boundExpiry(row.updatedAt + 5 * 60_000);
+      const observations = radarSettlements.get(row);
+      if (observations) {
+        const active = observations.filter(item => at < item.expiresAt);
+        for (const item of active) boundExpiry(item.expiresAt - 1);
+        if (active.length !== observations.length) {
+          currentRadar.push({ ...row, ...radarFunding(active.map(item => item.rate), row) });
+          rerank = true;
+          continue;
+        }
+      }
+      currentRadar.push(row);
+    }
+    if (rerank) currentRadar.sort(compareRadarRows);
     const summaries = watched.map(t => evaluateAndSyncToken(t, at, false));
     const highRiskOrSqueezeCount = summaries.filter(
       s => s.regime === 'distribution_warning' || s.regime === 'accumulation_squeeze',
@@ -1121,13 +1146,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       },
     ];
 
-    let validUntil = Infinity;
-    const boundExpiry = (edge: number) => { if (edge >= at && edge < validUntil) validUntil = edge; };
     for (const s of sourceHealth) {
       if (s.at !== null && at - s.at <= 5 * 60_000) boundExpiry(s.at + 5 * 60_000);
-    }
-    for (const r of radarRows) {
-      if (isFreshPerpTime(r.updatedAt, at)) boundExpiry(r.updatedAt + 5 * 60_000);
     }
     if (watched.length > 0) {
       // 有观察币时，实时永续报价、估值过期、DefiLlama 冷却结束或小时桶推进会导致视图变化，均须纳入缓存过期边界。

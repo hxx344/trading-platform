@@ -19,8 +19,9 @@ export function normalizeFunding(
   now: number,
   nextFundingAt?: number | null,
   scheduleAt?: number,
+  venueAt?: number,
 ) {
-  const fundingAt = isFreshPerpTime(sourceAt, now) && now < fundingRateExpiresAt(sourceAt, hours ?? null, nextFundingAt, scheduleAt) ? sourceAt : null;
+  const fundingAt = isFreshPerpTime(sourceAt, now) && now < fundingRateExpiresAt(sourceAt, hours ?? null, nextFundingAt, scheduleAt, venueAt) ? sourceAt : null;
   const fundingRateRaw = fundingAt !== null && raw !== null && Number.isFinite(raw) && Math.abs(raw) < 1 ? raw : null;
   const fundingIntervalHours = hours != null && hours > 0 && hours <= 168 ? hours : null;
   const rate = fundingRateRaw !== null && fundingIntervalHours !== null ? fundingRateRaw * (8 / fundingIntervalHours) : null;

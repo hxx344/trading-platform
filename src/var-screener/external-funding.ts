@@ -88,6 +88,7 @@ export interface ExternalFundingQuote {
   fundingIntervalHours: number | null;
   nextFundingAt: number | null;
   nextFundingAtUpdatedAt?: number;
+  fundingVenueAt?: number;
   fundingAt?: number | null;
   comparable?: boolean | null;
   assetClass?: string | null;
@@ -267,7 +268,7 @@ export function indexMonitorQuotes(quotes: readonly ExternalFundingQuote[], now:
     if (typeof quote.fundingAt !== 'number' || !Number.isFinite(quote.fundingAt) || quote.fundingAt <= 0) continue;
     if (now - quote.fundingAt > EXTERNAL_FUNDING_STALE_MS || quote.fundingAt > now + 5_000) continue;
     if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
-    if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt)) continue;
+    if (now >= fundingRateExpiresAt(quote.fundingAt, quote.fundingIntervalHours, quote.nextFundingAt, quote.nextFundingAtUpdatedAt, quote.fundingVenueAt)) continue;
     const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
     if (annualized === null) continue;
     const key = monitorQuoteKey(quote);
@@ -867,7 +868,7 @@ export function createExternalFundingCollector({
     const bound = (edge: number) => { if (edge >= currentNow && edge < validUntil) validUntil = edge; };
     for (const q of quotes) {
       if (typeof q.fundingAt === 'number' && Number.isFinite(q.fundingAt)) {
-          bound(fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt) - 1);
+          bound(fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt, q.fundingVenueAt) - 1);
         if (q.fundingAt <= currentNow + MAX_FUTURE_SKEW_MS && currentNow - q.fundingAt <= EXTERNAL_FUNDING_STALE_MS) {
           bound(q.fundingAt + EXTERNAL_FUNDING_STALE_MS);
         } else if (q.fundingAt > currentNow + MAX_FUTURE_SKEW_MS) {

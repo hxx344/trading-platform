@@ -20,7 +20,7 @@ export function matrixPauseReason(leg: FundingArbVenueLeg, tier: FundingArbVarTi
 export function matrixValidUntil(leg: FundingArbVenueLeg): number {
   const bookAt = legBookTimestamp(leg);
   return Math.min(leg.fundingAt + legFundingStaleMs(leg.venue),
-    isSyntheticSpotVenue(leg.venue) ? Infinity : fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt) - 1,
+    isSyntheticSpotVenue(leg.venue) ? Infinity : fundingRateExpiresAt(leg.fundingAt, leg.intervalHours, leg.nextFundingAt, leg.nextFundingAtUpdatedAt, leg.fundingVenueAt) - 1,
     bookAt === null ? Infinity : bookAt + legBookStaleMs(leg.venue));
 }
 
@@ -63,7 +63,7 @@ function reasonForMissing(row: Slot, raw: FundingArbMarketSnapshot, q: FundingAr
     if (q.fundingAt && q.fundingAt > now + FUNDING_ARB_MAX_FUTURE_SKEW_MS) return '资金费时间超前';
     if (!q.fundingAt || q.fundingRate == null) return '暂无有效资金费';
     if (now - q.fundingAt > legFundingStaleMs(venue)
-      || now >= fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt)) return '资金费已过期';
+      || now >= fundingRateExpiresAt(q.fundingAt, q.fundingIntervalHours, q.nextFundingAt, q.nextFundingAtUpdatedAt, q.fundingVenueAt)) return '资金费已过期';
     if (!q.fundingIntervalHours) return '缺少资金费周期';
     return '资金费数据无效';
   }

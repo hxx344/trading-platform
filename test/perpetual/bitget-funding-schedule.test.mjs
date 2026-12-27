@@ -2,6 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fetchBookSnapshots } from '../../src/vendor/perpetual-exchanges.mjs';
+import { mergePerpetualQuote } from '../../src/vendor/perpetual-stream.mjs';
+import { normalizedFunding8h } from '../../src/vendor/perpetual-spreads.ts';
 
 const T0 = 1_796_658_000_000, HOUR = 3_600_000;
 const json = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -17,7 +19,7 @@ function venue(state) {
       calls.funding++;
       assert.equal(u.searchParams.get('symbol'), null);
       if (state.fundingDown) return new Response('busy', { status: 503 });
-      return json({ code: '00000', data: state.funding });
+      return json({ code: '00000', requestTime: state.scheduleTime, data: state.funding });
     }
     throw Error(`unexpected ${u.pathname}`);
   };
@@ -54,6 +56,28 @@ test('批量快照从 current-fund-rate 取下次结算时间与周期', async (
   state.fundingDown = false;
   const next = await fetchBookSnapshots('bitget', markets, { fetchImpl, now: T0 + 21 * 60_000 + 5_000 });
   assert.equal(next.find(item => item.symbol === 'STRCUSDT').nextFundingAt, T0 + 20 * 60_000 + 8 * HOUR);
+});
+
+test('Bitget 结算表已更新时批量盘口中的旧资金费不能跨期，缓存表与下一期零费率保持各自时间', async () => {
+  const due = T0 + 1_000;
+  const state = {
+    tickers: [ticker('ALTUSDT', '0.001')],
+    scheduleTime: due,
+    funding: [{ symbol: 'ALTUSDT', fundingRateInterval: '1', nextUpdate: String(due + HOUR) }],
+  };
+  const { fetchImpl, calls } = venue(state);
+  const read = async (prev, now) => {
+    const [update] = await fetchBookSnapshots('bitget', [market('ALTUSDT', 1)], { fetchImpl, now });
+    return mergePerpetualQuote(prev, update, now);
+  };
+  const stale = await read(null, due + 1);
+  assert.equal(normalizedFunding8h(stale, due + 1), null);
+  assert.deepEqual([stale.fundingAt, stale.nextFundingAtUpdatedAt, stale.bidAt], [T0, due, T0]);
+  state.tickers = [{ ...ticker('ALTUSDT', '0'), ts: String(due + 100) }];
+  const fresh = await read(stale, due + 100);
+  assert.equal(normalizedFunding8h(fresh, due + 100), 0);
+  assert.deepEqual([fresh.fundingAt, fresh.nextFundingAtUpdatedAt], [due + 100, due]);
+  assert.deepEqual(calls, { tickers: 2, funding: 1 });
 });
 
 test('资金费接口失败时盘口快照照常返回，周期退回合约目录', async () => {

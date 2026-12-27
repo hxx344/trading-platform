@@ -65,12 +65,12 @@ const FIELD_SPECS = fields.map(field => {
 });
 const OPTIONAL_STRING_META_FIELDS = ['displayBase', 'contractUnit', 'collateralCurrency'];
 const streamValueFields = [...fields, 'base', 'quoteCurrency', 'multiplier', 'displayBase', 'contractUnit', 'collateralCurrency', 'historyIdentity', 'metricsIdentity', 'comparable', 'transport', ...catalogFields];
-const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
+const streamTimeFields = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt', 'lastAt', 'fundingAt', 'fundingVenueAt', 'fundingIntervalHoursUpdatedAt', 'nextFundingAtUpdatedAt', 'receivedAt', 'sourceTime'];
 const equityUnitTimes = ['bidAt', 'askAt', 'bidAskAt', 'markAt', 'equityIndexAt'];
 const equityUnitTimeSet = new Set(equityUnitTimes);
 const streamTimeSpecs = streamTimeFields.map(field => ({
   field,
-  valueField: field === 'fundingAt' ? 'fundingRate' : field.endsWith('UpdatedAt') ? field.slice(0, -9) : field.slice(0, -2),
+  valueField: field === 'fundingAt' || field === 'fundingVenueAt' ? 'fundingRate' : field.endsWith('UpdatedAt') ? field.slice(0, -9) : field.slice(0, -2),
   isBidAsk: field === 'bidAskAt',
   isEquityUnit: equityUnitTimeSet.has(field),
 }));
@@ -265,7 +265,7 @@ export function carryBybitFunding(published, pending) {
     displayBase: pending.displayBase, contractUnit: pending.contractUnit, comparable: pending.comparable,
   };
   return { ...base, [fundingSources]: evidence,
-    fundingRate: pending.fundingRate, fundingAt: pending.fundingAt,
+    fundingRate: pending.fundingRate, fundingAt: pending.fundingAt, fundingVenueAt: pending.fundingVenueAt,
     fundingIntervalHours: pending.fundingIntervalHours, fundingIntervalHoursUpdatedAt: pending.fundingIntervalHoursUpdatedAt,
     nextFundingAt: pending.nextFundingAt, nextFundingAtUpdatedAt: pending.nextFundingAtUpdatedAt,
   };
@@ -349,8 +349,11 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
     const value = update[field], price = spec.isPrice;
     if (value !== null && (!Number.isFinite(value) || (price && value <= 0) || (field === 'fundingIntervalHours' && value <= 0))) continue;
     const stamp = spec.stamp;
+    const scheduleSource = field === 'nextFundingAt' && Number.isSafeInteger(update.nextFundingAtUpdatedAt) && update.nextFundingAtUpdatedAt > 0
+      ? update.nextFundingAtUpdatedAt : null;
     if (!price) {
-      if (fundingTime < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
+      const observed = scheduleSource ?? fundingTime;
+      if (observed > now + MAX_FUTURE_MS || observed < (previousFunding?.[field] ?? next[stamp] ?? -Infinity)) continue;
       if (field === 'fundingRate') {
         // A delayed rate cannot revive a value from before the current interval.
         if (fundingTime < (previousFunding?.fundingIntervalHours ?? next.fundingIntervalHoursUpdatedAt ?? -Infinity)) continue;
@@ -361,7 +364,7 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
       }
       const target = ensureWritable();
       if (target[fundingSources] === previousFunding) target[fundingSources] = { ...previousFunding };
-      target[fundingSources][field] = fundingSource;
+      target[fundingSources][field] = scheduleSource ?? fundingSource;
     } else if (equity && spec.isEquityField) {
       const old = previousEvidence?.[field];
       if (range && old && range[1] < old.fromUs) continue;
@@ -383,7 +386,7 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
     const prevValue = next[field];
     const target = ensureWritable();
     if (field === 'fundingIntervalHours' && target[field] !== null && value !== target[field] && !rateUpdated) target.fundingRate = null;
-    target[field] = value; target[stamp] = price ? time : fundingStamp; changed = true;
+    target[field] = value; target[stamp] = price ? time : scheduleSource === null ? fundingStamp : Math.min(now, scheduleSource); changed = true;
     if (field === 'bid' || field === 'ask') {
       const sizeField = field === 'bid' ? 'bidSize' : 'askSize';
       if (value === null) target[sizeField] = null;
@@ -411,6 +414,11 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
   }
   if (!changed) return previous;
   const out = ensureWritable();
+  // Preserve the accepted venue time only when capped at receipt. Prices and settlement-only updates
+  // cannot overwrite the source clock of the rate that is still in the quote.
+  const rateSource = fundingRateSourceAt(out);
+  if (out.fundingRate !== null && rateSource > out.fundingAt) out.fundingVenueAt = rateSource;
+  else if (out.fundingVenueAt !== undefined) delete out.fundingVenueAt;
   for (let i = 0; i < OPTIONAL_STRING_META_FIELDS.length; i++) {
     const field = OPTIONAL_STRING_META_FIELDS[i];
     if (typeof update[field] === 'string') out[field] = update[field];

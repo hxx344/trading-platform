@@ -149,6 +149,45 @@ test('币种详情和雷达在监控和 REST 的已知结算点撤下旧费率�
   assert.equal(live().fundingRate8h, 0);
 });
 
+test('雷达在结算前一秒只采样一次，后续纯读按各所期限重算中位数、费差、强度和标签', async t => {
+  for (const monitor of [true, false]) await t.test(monitor ? '监控费率与观察池' : 'REST 费率且未加入观察池', async t => {
+    const { f, clients } = fixture();
+    const due = f.premiumNext = start + 1_000;
+    // 0.1%/4h = 0.2%/8h，第二所真实零费率，合计中位数 0.1%/8h，年化费差 219 个百分点。
+    f.premiumRate = '0.001';
+    const first = { ...binanceMonitor(start), fundingRate: 0.002, nextFundingAt: due };
+    const second = { ...binanceMonitor(start), exchange: 'bybit', nextFundingAt: due + 1_000 };
+    const feed = createTokenRegimeFeed({ clients, now: () => f.now, perpetualQuotes: () => monitor ? [first, second] : [second] });
+    t.after(() => feed.close());
+    if (monitor) feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+    const initial = await feed.pollOnce();
+    const before = initial.radar.find(row => row.symbol === 'BN')!;
+    assert.equal(before.fundingRate8h, 0.001);
+    assert.equal(before.fundingSpreadAnnPct, 219);
+    assert.ok(before.tags.includes('funding_spread') && before.tags.includes('extreme_pos_funding'));
+    const requests = f.premiumRequests, samples = feed.radarUsage();
+    f.now = due - 1;
+    const cached = feed.stateView();
+    assert.equal(cached.radar.find(row => row.symbol === 'BN')!.fundingVenueCount, 2);
+    f.now = due;
+    const next = feed.stateView(), row = next.radar.find(r => r.symbol === 'BN')!;
+    assert.deepEqual([row.fundingRate8h, row.fundingAnnualizedPct, row.fundingSpreadAnnPct, row.fundingVenueCount], [0, 0, null, 1]);
+    assert.deepEqual([row.price, row.tags, row.intensity], [5, [], 0]);
+    assert.equal(next.kpis.radarCandidateCount, initial.kpis.radarCandidateCount - 1);
+    assert.equal(before.fundingVenueCount, 2);
+    if (monitor) {
+      const detail = feed.detailView('bn', '24h', '1h');
+      assert.equal(detail.perpQuotes.find(q => q.exchange === 'binance')!.fundingRate8h, null);
+      assert.equal(next.watchlist[0]!.fundingRate8h, 0);
+    }
+    f.now = due + 1_000;
+    const last = feed.stateView().radar.find(r => r.symbol === 'BN')!;
+    assert.deepEqual([last.fundingRate8h, last.fundingAnnualizedPct, last.fundingVenueCount, last.price], [null, null, 0, 5]);
+    assert.equal(f.premiumRequests, requests);
+    assert.deepEqual(feed.radarUsage(), samples);
+  });
+});
+
 test('Binance 费率来源择新，同刻优先 monitor，雷达、观察池、详情和历史末桶一致', async t => {
   const { f, clients } = fixture();
   const store = createTokenRegimeStore();

@@ -253,19 +253,62 @@ for (const restart of [false, true]) {
   });
 }
 
-test('成交回拨前已失败的退避立即失效，回拨后的新退避仍有效', async t => {
+for (const restart of [false, true]) {
+  test(`成交回拨前已失败的退避立即失效，回拨后的新退避仍有效，重启=${restart}`, async t => {
+    const f = fixture(); t.after(() => f.database.close()); await f.save();
+    let clock = at, calls = 0;
+    const open = () => createFillsService({ now: () => clock, read: async () => [], fills: async () => { calls++; throw new Error('离线'); } });
+    let service = open();
+    t.after(() => service.close());
+    const read = async () => scope(await service.read(() => f.database, f.unseal));
+    await read(); await service.idle();
+    clock += 1_000;
+    if (restart) { service.close(); service = open(); }
+    assert.equal((await read()).refreshing, false);
+    clock = at + 500;
+    assert.equal((await read()).refreshing, false, '回拨未跨过原失败时刻，不能把恢复时间当作失败时刻');
+    assert.equal(calls, 1);
+    clock -= 60 * minute;
+    assert.equal((await read()).refreshing, true);
+    await service.idle();
+    clock += minute - 1;
+    assert.equal((await read()).refreshing, false);
+    assert.equal(calls, 2);
+    clock++;
+    assert.equal((await read()).refreshing, true);
+    await service.idle();
+    assert.equal(calls, 3);
+  });
+}
+
+test('成交只读拒权与拒权后复查离线都按本次起点退避，回拨后仍先核权', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save();
-  let clock = at, calls = 0;
-  const service = createFillsService({ now: () => clock, read: async () => [], fills: async () => { calls++; throw new Error('离线'); } });
+  let clock = at, probes = 0, reads = 0, permission = 'denied';
+  const service = createFillsService({ now: () => clock,
+    permission: async () => {
+      probes++;
+      if (permission === 'denied') throw new PositionsPermissionError();
+      if (permission === 'offline') throw new Error('offline');
+    },
+    read: async () => [], fills: async () => { reads++; return []; } });
   t.after(() => service.close());
   const read = async () => scope(await service.read(() => f.database, f.unseal));
   await read(); await service.idle();
-  assert.equal((await read()).refreshing, false);
-  clock -= 60 * minute;
-  assert.equal((await read()).refreshing, true);
-  await service.idle();
-  assert.equal((await read()).refreshing, false);
-  assert.equal(calls, 2);
+  for (const [index, next] of ['offline', 'denied', 'verified'].entries()) {
+    clock += minute - 1;
+    const denied = await read();
+    assert.equal(denied.error, FILLS_PERMISSION);
+    assert.deepEqual(denied.fills, []);
+    assert.equal(denied.refreshing, false);
+    assert.deepEqual([probes, reads], [index + 1, 0]);
+    clock -= 60 * minute; permission = next;
+    const retry = await read();
+    assert.equal(retry.refreshing, true);
+    assert.deepEqual(retry.fills, []);
+    await service.idle();
+  }
+  assert.deepEqual([probes, reads], [4, 1]);
+  assert.equal((await read()).status, 'live');
 });
 
 test('incremental refresh overlaps ten minutes, deduplicates, recomputes all cached fills and rejects conflicts', async t => {

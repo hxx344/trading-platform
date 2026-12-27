@@ -88,6 +88,21 @@ test('旧绑定、跨组共用、无终态、残缺腿、错方向和生命周�
 });
 type Example = ReturnType<typeof example>;
 
+test('同一持仓号归零后又开仓，即使两轮开平数量吻合也不归属', async () => {
+  const f = example([bill('1', 0, '0.31')]);
+  const second = f.records.map(r => ({
+    rowid: r.rowid + 4, jobId: r.jobId + '-second',
+    order: { ...r.order, at: start + (r.order.reduceOnly ? 980000 : 600000) },
+  }));
+  for (const r of f.records) if (r.order.reduceOnly) r.order.at = start + 400000;
+  f.records.push(...second);
+  for (const position of f.closed) position.closed_qty = '20';
+  const history = await f.read();
+  assert.deepEqual(history.total, {});
+  assert.equal(history.unassigned, 1);
+  assert.equal(history.periods[0]!.verified, false);
+});
+
 test('单向 NONE 仍需完整开平证据，双向或缺模式不能推断方向', async () => {
   const f = example([bill('1', 0, '0.31')]);
   Object.assign(f.closed[0]!, { position_side: 'NONE' });

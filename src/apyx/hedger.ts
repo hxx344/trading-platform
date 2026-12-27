@@ -8,7 +8,7 @@
 import { randomBytes } from 'node:crypto';
 import type { AccountBinding, AccountSnapshot, Instrument } from '../contracts.ts';
 import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
-import { cancelStrcOrder, queryStrcOrder, rememberStrcWorkingOrder, strcFrozenReason, StrcOrderFrozen } from './strc-order-evidence.ts';
+import { cancelStrcOrder, queryStrcOrder, rememberStrcPlaceReport, strcFrozenReason, StrcOrderFrozen } from './strc-order-evidence.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import type { ApyxExecStore } from './exec-store.ts';
@@ -1324,6 +1324,12 @@ export class ApyxStrcHedger {
           gtxErr = error;
         }
         if (gtxReport !== null) {
+          try {
+            rememberStrcPlaceReport(this.store, gtxRec, gtxReport);
+          } catch (error) {
+            const reason = this.handleDbWriteFailure(clientOrderId, 'GTX 首次回报留证', error);
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+          }
           const ackAt = this.now();
           const filled = gtxReport.filledQuantity;
           const avg = gtxReport.averagePrice;
@@ -1344,7 +1350,6 @@ export class ApyxStrcHedger {
           } else {
             let resting: ApyxHedgeRecord;
             try {
-              rememberStrcWorkingOrder(this.store, this.binding, gtxReq, gtxReport);
               resting = this.store.saveHedgeAndAccruePosition({
                 ...gtxRec, filledQty: filled, avgPrice: avg, feeUsd, status: 'unknown', remoteId: gtxReport.remoteId, ackAt, error: 'GTX Maker 挂单等待中',
               }, ackAt, gtxReport).hedge;
@@ -1699,6 +1704,12 @@ export class ApyxStrcHedger {
         }
 
         if (report !== null) {
+          try {
+            rememberStrcPlaceReport(this.store, rec, report);
+          } catch (error) {
+            const reason = this.handleDbWriteFailure(clientOrderId, '首次回报留证', error);
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+          }
           const ackAt = this.now();
           const filled = report.filledQuantity;
           const avg = report.averagePrice;
@@ -1708,7 +1719,6 @@ export class ApyxStrcHedger {
           if (!report.terminal) {
             let saved: { hedge: ApyxHedgeRecord; deltaQty: string };
             try {
-              rememberStrcWorkingOrder(this.store, this.binding, orderReq, report);
               saved = this.store.saveHedgeAndAccruePosition({
                 ...rec,
                 filledQty: filled,

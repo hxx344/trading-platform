@@ -8,6 +8,7 @@ import { hedgeAccountKey, type ApyxHedgeRecord } from './exec-types.ts';
 
 // CoW 和循环贷各自持有原单与元数据。共享队列只负责串行，跨重启的依据留在原执行库。
 interface Ledger {
+  tx<T>(operation: () => T): T;
   getHedge(client: string): ApyxHedgeRecord | null;
   updateHedge(record: ApyxHedgeRecord): void;
   getMeta(key: string): string | null;
@@ -23,7 +24,13 @@ interface Evidence {
 }
 
 const FROZEN = 'STRC 原单冻结';
-export class StrcOrderFrozen extends Error {}
+export class StrcOrderFrozen extends Error {
+  readonly recorded: boolean;
+  constructor(message: string, recorded = false) {
+    super(message);
+    this.recorded = recorded;
+  }
+}
 export const strcEvidenceKey = (client: string) => 'strc_evidence:' + client;
 
 // 仅在原单和元数据两处都无法写入时兜底，防止本进程把普通查询当作解冻。
@@ -31,7 +38,7 @@ const failedWrites = new WeakMap<Ledger, Map<string, string>>();
 
 function readEvidence(store: Ledger, order: ApyxHedgeRecord): Evidence {
   const failure = failedWrites.get(store)?.get(order.clientOrderId);
-  if (failure || order.error?.startsWith(FROZEN)) throw new StrcOrderFrozen(failure ?? order.error!);
+  if (failure || order.error?.startsWith(FROZEN)) throw new StrcOrderFrozen(failure ?? order.error!, true);
   const account = order.binanceAccountKey;
   if (!account || order.mode !== 'live' || (order.status !== 'inflight' && order.status !== 'unknown')) {
     throw new StrcOrderFrozen('STRC 未找到原账户上的未决委托，须人工核对');
@@ -40,7 +47,7 @@ function readEvidence(store: Ledger, order: ApyxHedgeRecord): Evidence {
     const raw = store.getMeta(strcEvidenceKey(order.clientOrderId));
     if (raw === null) return { account, positionId: order.positionId, remoteId: order.remoteId };
     const data = JSON.parse(raw) as Evidence;
-    if (data.blocked) throw new StrcOrderFrozen(data.blocked);
+    if (data.blocked) throw new StrcOrderFrozen(data.blocked, true);
     if (data.account !== account || data.positionId !== order.positionId || !order.remoteId || data.remoteId !== order.remoteId
       || !data.floor || !Number.isSafeInteger(data.floor.updatedAt) || data.floor.updatedAt < 0
       || typeof data.floor.filledQuantity !== 'string' || cmp(data.floor.filledQuantity, '0') < 0
@@ -99,32 +106,55 @@ function freeze(store: Ledger, original: ApyxHedgeRecord, data: Evidence, detail
     pending.set(client, blocked);
     failedWrites.set(store, pending);
   }
-  throw new StrcOrderFrozen(blocked);
+  throw new StrcOrderFrozen(blocked, true);
 }
 
 /** 同步保留首号与独立时标、累计量下限。旧正量只用于阻止误结清，不能传给成交入账。 */
-function observe(store: Ledger, order: ApyxHedgeRecord, report: OrderReport, retained?: Evidence): boolean {
-  const data = readEvidence(store, order);
-  if (!report.remoteId || report.clientOrderId !== order.clientOrderId || (data.remoteId && data.remoteId !== report.remoteId)
-    || report.symbol !== order.symbol || report.side !== order.side || cmp(report.quantity, order.qty) !== 0) {
-    freeze(store, order, data, '交易所编号或委托归属冲突');
-  }
-  const eligible = report.status !== 'acknowledged' && meetsCancelEvidence(data.floor, report)
-    && cmp(report.filledQuantity, order.filledQty) >= 0;
-  const floor = mergeCancelEvidence(data.floor, report);
-  const next = { ...data, remoteId: report.remoteId, floor };
+function observe(store: Ledger, order: ApyxHedgeRecord, report: OrderReport, retained: Evidence): boolean {
+  // 先用发单意图或查撤前取出的原单校验回报。即使下一个 SQLite 读取失败，也能独立冻结首号和下限。
+  let next = retained;
   try {
-    if (!order.remoteId) store.updateHedge({ ...order, remoteId: report.remoteId });
-    if (!data.floor || floor.updatedAt !== data.floor.updatedAt || floor.filledQuantity !== data.floor.filledQuantity
-      || floor.nonIoc !== data.floor.nonIoc) {
-      store.setMeta(strcEvidenceKey(order.clientOrderId), JSON.stringify(next));
+    if (!report.remoteId || report.clientOrderId !== order.clientOrderId || (retained.remoteId && retained.remoteId !== report.remoteId)
+      || report.symbol !== order.symbol || report.side !== order.side || cmp(report.quantity, order.qty) !== 0) {
+      throw new OrderOwnerConflict('read-failed', '回报与原委托冲突');
     }
-  } catch {
-    freeze(store, order, next, '受理或成交证据写库失败');
+    const floor = mergeCancelEvidence(retained.floor, report);
+    next = { ...retained, remoteId: report.remoteId, floor };
+    const eligible = store.tx(() => {
+      const current = store.getHedge(order.clientOrderId);
+      if (!current || current.positionId !== retained.positionId || current.binanceAccountKey !== retained.account) {
+        throw new OrderOwnerConflict('read-failed', '原单账户或持仓变化');
+      }
+      if (current.remoteId && current.remoteId !== report.remoteId) {
+        // 兄弟引擎可能在网络等待期间已保存首号。不得把本次异号回报的量记到该编号下。
+        next = { ...retained, remoteId: current.remoteId };
+        next = readEvidence(store, current);
+        throw new OrderOwnerConflict('read-failed', '原交易所编号冲突');
+      }
+      const previous = readEvidence(store, current).floor;
+      const verified = report.status !== 'acknowledged' && meetsCancelEvidence(retained.floor, report)
+        && meetsCancelEvidence(previous, report) && cmp(report.filledQuantity, current.filledQty) >= 0;
+      // 合并网络等候期间留下的更强证据，独立比较交易所时标与累计量。
+      if (previous) {
+        floor.updatedAt = Math.max(floor.updatedAt, previous.updatedAt);
+        if (cmp(previous.filledQuantity, floor.filledQuantity) > 0) floor.filledQuantity = previous.filledQuantity;
+        if (previous.nonIoc) floor.nonIoc = true;
+      }
+      if (!current.remoteId) store.updateHedge({ ...current, remoteId: report.remoteId });
+      if (!previous || floor.updatedAt !== previous.updatedAt || floor.filledQuantity !== previous.filledQuantity
+        || floor.nonIoc !== previous.nonIoc) {
+        store.setMeta(strcEvidenceKey(order.clientOrderId), JSON.stringify(next));
+      }
+      return verified;
+    });
+    // DELETE 与后续 GET 之间保留最新证据，同号异主时不依赖第二次读取元数据才能冻结。
+    Object.assign(retained, next);
+    return eligible;
+  } catch (error) {
+    if (error instanceof StrcOrderFrozen && error.recorded) throw error;
+    // 必须已退出证据事务，否则随该事务回滚会一并丢失冻结。
+    freeze(store, order, next, error instanceof OrderOwnerConflict ? '交易所编号或委托归属冲突' : '受理或成交证据读写失败');
   }
-  // DELETE 与后续 GET 之间保留最新证据，同号异主时不依赖第二次读取元数据才能冻结。
-  if (retained) Object.assign(retained, next);
-  return eligible;
 }
 
 function original(store: Ledger, binding: AccountBinding, request: OrderRequest): ApyxHedgeRecord {
@@ -135,9 +165,10 @@ function original(store: Ledger, binding: AccountBinding, request: OrderRequest)
   return order;
 }
 
-/** 先保存非终态回执的起始时标，后续回报不能回退到它之前。 */
-export function rememberStrcWorkingOrder(store: Ledger, binding: AccountBinding, request: OrderRequest, report: OrderReport) {
-  observe(store, original(store, binding, request), report);
+/** 所有首次实盘回报都先保留证据，即使终态成交与持仓写入随后回滚。 */
+export function rememberStrcPlaceReport(store: Ledger, intent: ApyxHedgeRecord, report: OrderReport) {
+  if (!intent.binanceAccountKey) throw new StrcOrderFrozen('STRC 发单意图缺少原账户，须人工核对');
+  observe(store, intent, report, { account: intent.binanceAccountKey, positionId: intent.positionId, remoteId: intent.remoteId });
 }
 
 async function lookup(
@@ -155,10 +186,10 @@ async function lookup(
       ? await binance.cancel(binding, request, {
         ...options,
         beforeSend: () => { readEvidence(store, current()); },
-        onCancelEvidence: evidence => { observe(store, current(), evidence, data); },
+        onCancelEvidence: evidence => { observe(store, order, evidence, data); },
       })
       : await binance.query(binding, request, options);
-    if (report && !observe(store, current(), report)) {
+    if (report && !observe(store, order, report, data)) {
       throw new VenueError('read-failed', 'STRC 原单时标或累计成交尚未达到已见证据下限，保留待核');
     }
     return report;

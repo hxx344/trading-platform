@@ -1,5 +1,10 @@
 # `exdiv-arb`：美股 ETF 除息套利模块（路径 A / B / C 与 Bitget 50× 跨所四腿 + 海力士护盾）
 
+## 2026-12-28 · 四腿人工核单的查无观察窗（R3）
+
+- 当观察窗内发起的原号查询跨窗返回空结果时，仍显示原单待核。用于判定未创建的最后一次查无须在原观察窗已结束后发起。仍须连续三次查无、没有原单反证，并核实挂单、持仓、账户归属与原任务账本。查到委托后继续按原号与逐笔回报核量，不补发。
+- 影响 `src/exdiv-arb/bitget-koru/order-runner.ts` 以及 `test/exdiv-bitget-koru-orders.test.ts`。不变更观察窗长度、查无次数、交易量、价格、开平策略或落盘格式。回滚 `v0.396.0` 前暂停新增，先按原号核清全部未决和实仓，保留 UID 锁、原订单、历史和残腿记录。
+
 ## 2026-12-25 · 经典账户保证金、核单释放与成交页完整性（R3）
 
 - #291 四腿增仓按经典账户各合约的实际全仓杠杆、档位和账户名义上限共同核算，覆盖零仓。Binance standard 使用[合约配置](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config)，Bitget classic 使用[单合约账户](https://www.bitget.com/legacy-docs/classic/contract/account/Get-Single-Account)。本金、压力、预览、持锁首批、追价和成交后增量对冲使用相同约束。Bitget 经典合约设置遇明确限流时在原有读取期限内退避 1.05 秒并仅补读一次，不重试发单。缺失、过期、绑定改变、超出连续档位或可用保证金不足时停增，留存原号、成交与残腿，杠杆读取失败不单独阻挡只减。

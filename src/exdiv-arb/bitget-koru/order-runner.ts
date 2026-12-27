@@ -775,7 +775,11 @@ async function settleOriginal(
         if (err instanceof OrderOwnerConflict) freezeOwner(deps, account, job, order);
         throw err;
       });
-    const query = () => phase(sig => client.queryOrder(account.credentials, ref(), sig, mode));
+    let queryStartedAt = 0;
+    const query = () => phase(sig => {
+      queryStartedAt = deps.now();
+      return client.queryOrder(account.credentials, ref(), sig, mode);
+    });
     const cancel = async (): Promise<void> => {
       const beforeSend = () => {
         if (order.ownerConflict) throw new Error('原单归属冲突，禁止自动撤余');
@@ -861,7 +865,8 @@ async function settleOriginal(
       if (order.ownerConflict) return unresolved('原单归属冲突未核清，不能按查无归档');
       if (knownExternalQty === null) return unresolved('发单后查无原单，保留待核');
       const misses = ++order.consecutiveMisses;
-      const elapsed = deps.now() - (order.lastPossibleSendAt ?? order.createdAt);
+      // A pre-window lookup cannot become post-window evidence just because its reply was delayed.
+      const elapsed = Math.min(queryStartedAt, deps.now()) - (order.lastPossibleSendAt ?? order.createdAt);
       if (misses < L039_MIN_CLEAN_MISSES || elapsed < deps.l039MissWindowMs) {
         return unresolved(`L039 查无 ${misses}/${L039_MIN_CLEAN_MISSES} 次，已观察 ${Math.round(elapsed / 1000)}s`, 'still_working', false);
       }

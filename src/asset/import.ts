@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { ASSET_DB_FILE, openAssetDb } from './db.ts';
 import { readCashFlowAudit } from './cash-flows.ts';
+import { connectionExchange } from './validation.ts';
 import { assertDedicatedDataDir } from '../data-dir.ts';
 import type { ImportInfo } from './views.ts';
 
@@ -70,6 +71,17 @@ function cleanSetting(key: string, value: string): string {
   let cleaned: unknown = parsed;
   if (key === 'aster-accounts') {
     if (!Array.isArray(parsed) || !parsed.every(isRecord)) throw new Error('设置 aster-accounts 不是账号列表');
+    // Both positions and fills enumerate this directory before selecting a venue.
+    // Reject inconsistent metadata before replacing any existing ledger rows.
+    if (parsed.length > 10) throw new Error('设置 aster-accounts 超过 10 个账号');
+    const ids = new Set<string>();
+    for (const { id, name } of parsed) {
+      if (typeof id !== 'string' || (id !== 'default' && connectionExchange('aster:' + id) !== 'aster')
+        || ids.has(id) || typeof name !== 'string' || !name.trim() || name.length > 40) {
+        throw new Error('设置 aster-accounts 的账号编号或名称无效，或编号重复');
+      }
+      ids.add(id);
+    }
     cleaned = parsed.map(account => redactError(pick(account, ASTER_ACCOUNT_FIELDS)));
   } else if (key.endsWith('-status') && key !== 'fx-status') {
     if (!isRecord(parsed)) throw new Error(`设置 ${key} 格式无效`);

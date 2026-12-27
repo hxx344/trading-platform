@@ -88,6 +88,15 @@ test('资产导入：校验失败时已有数据原样保留，报错只说字�
     const broken = (sql: string, ...values: string[]) => { const db = new DatabaseSync(w.from); db.prepare(sql).run(...values); db.close(); };
     const secret = 'S'.repeat(24) + 'leak';
     const cases: [spoil: () => void, message: RegExp][] = [
+      ...[
+        [{ id: 'aster-1', name: secret }],
+        [{ id: 'default', name: secret.repeat(2) }],
+        [{ id: 'default', name: secret }, { id: 'default', name: '重名' }],
+        Array.from({ length: 11 }, (_, i) => ({ id: '00000000-0000-4000-9000-' + String(i).padStart(12, '0'), name: secret })),
+      ].map((accounts): [() => void, RegExp] => [
+        () => broken("UPDATE settings SET value = ? WHERE owner = ? AND key = 'aster-accounts'", JSON.stringify(accounts), OWNER),
+        /aster-accounts/,
+      ]),
       [() => broken("UPDATE snapshots SET data = json_set(data, '$.assets[0].apiKey', ?) WHERE owner = ? AND date = (SELECT MAX(date) FROM snapshots WHERE owner = ?)", secret, OWNER, OWNER), /快照 .*apiKey/],
       [() => broken("UPDATE settings SET value = json_set(value, '$.privateKey', ?) WHERE owner = ? AND key = 'fx-status'", secret, OWNER), /fx-status.*privateKey/],
       [() => broken("UPDATE assets SET data = '{oops' WHERE owner = ? AND id = 'row-2'", OWNER), /资产 row-2 不是有效的 JSON/],

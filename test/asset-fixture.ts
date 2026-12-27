@@ -90,7 +90,7 @@ export function writeWorkbenchLedger(file: string, { now = Date.now() }: { now?:
     insert('settings', OWNER, 'source-ledger', sourceLedger(now, OWNER));
     insert('settings', OWNER, 'withdrawals', [{ id: '8e7a9b2c-4d3f-4e5a-9b0c-3c4d5e6f7081', date: dayBefore(now, 5), amount: 300, note: '提现到银行卡', createdAt: recent, updatedAt: recent }]);
     insert('settings', OWNER, 'cash-flow-audit-v1', cashFlowAudit(now));
-    insert('settings', OWNER, 'aster-accounts', [{ id: 'aster-1', name: '主号', value: assets[1]!.value, details: assets[1]!.details, updatedAt: recent, includeSpot: false, configured: true, lastSync: recent, error: null, scope: '合约账户', walletAddress: WALLET, label: KEY_TAIL }]);
+    insert('settings', OWNER, 'aster-accounts', [{ id: '2fed2ab1-3636-4600-9a81-dee1fa4451ff', name: '主号', value: assets[1]!.value, details: assets[1]!.details, updatedAt: recent, includeSpot: false, configured: true, lastSync: recent, error: null, scope: '合约账户', walletAddress: WALLET, label: KEY_TAIL }]);
     insert('settings', OWNER, 'aster-status', { configured: true, lastSync: recent, error: null, scope: '合约账户', label: KEY_TAIL });
     insert('settings', OWNER, 'bybit-status', { configured: true, lastSync: recent, error: null, scope: '统一账户 + 资金账户', label: KEY_TAIL });
     insert('settings', OWNER, 'last-attempt', recent);

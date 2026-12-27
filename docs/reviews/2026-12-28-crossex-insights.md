@@ -30,3 +30,11 @@
 - 补充反例后重新运行 `pnpm check` 及带覆盖率的 `test/crossex-funding-history.test.ts`，7 项全部通过，`funding-history.ts` 单文件行覆盖率 99.51%，分支覆盖率 87.72%。
 - 替身 HTTP 服务和 Playwright 验收 1280 与 390 宽度，含 CSP、窄屏无页面溢出、分区、跨页、费用模拟、预览锁定、组合切换、急停及恢复。首轮 `web/browser/crossex-{insights,books,portfolio,maker-advice,history,balance,pairs}.test.mjs` 24 项通过。样式整理后复跑相关 12 项，后续修复后运行 `crossex-{insights,history,recovery,orders}.test.mjs` 9 项通过，包含切区后的请求和原号恢复。
 - 历史归属依赖交易所流水、持仓号和保留的本地成交证据。无法归属或分页不完整时仅列已核小计，未按共享腿的当前仓位分摊。未使用真实凭据、交易所接口、服务器或 WSL，全量 Linux 测试由主线 CI 执行。
+
+## 发布前浏览器补验
+
+`2446206a` 的 [主线 CI](https://github.com/hxx344/trading-platform/actions/runs/52174698690) 在自动复跑后仍有两项 CrossEx 浏览器断言失败。[发布门禁](https://github.com/hxx344/trading-platform/actions/runs/52174698412) 已拦截 `v0.400.0`，未签名或发布，保留原标签。可回滚的正式版本仍为 `v0.399.0`。
+
+`CrossExPage.tsx` 的新成本表把委托区的市价上限、名义配比错误重复列在多个模式行。R1 展示修复只在委托定价没有阻断错误或仅等待价差时显示成本比较。保留已有提示、预览禁用及用户输入。原有 `crossex-maker.test.mjs` 和 `crossex-sizing.test.mjs` 严格断言不变，补查有错误时隐藏比较，数量改正后恢复。
+
+修复后 Windows 原生 `pnpm check`、`pnpm build:web` 通过。对 `web/browser/crossex-*.test.mjs` 的 14 个文件执行 `node --test --test-concurrency=2`，46 项全部通过。

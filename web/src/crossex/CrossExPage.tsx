@@ -188,7 +188,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           </div>
         </details>
         <CostComparison key={state.sessionScope + ':' + state.bindingVersion + ':' + vm.activeKey} state={state} vm={vm}
-          visible={!preview && !vm.unavailable && !switchingShort && !emptyAmount && !!estimate?.plan && !estimate.error} />
+          visible={!preview && !vm.unavailable && !switchingShort && !emptyAmount && !!estimate?.plan && !estimate.error &&
+            !!p && (!p.errors.length || p.waitForSpread)} />
       </fieldset>
       {emptyAmount ? <small className="muted">填入金额后，按本批深度试算成交均价与费用。</small> : <div className="cx-line cx-estimate">
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>

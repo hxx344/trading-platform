@@ -108,9 +108,9 @@ async function oneTick(engine: FundingBookEngine): Promise<void> {
 test('组合当前年化和价格在两轮采集之间按原合约更新，结算、过期、停源不延用旧值', async t => {
   const h = harness(t);
   const quotes = h.market.source.quotes;
-  let rate = 0.001, fundingAt = START, mark = 100_000;
+  let rate = 0.001, fundingAt = START, mark = 100_000, nextFundingAt = START + 1_000;
   h.market.source.quotes = () => quotes().map(q => q.exchange === 'lighter' && q.base === 'BTC'
-    ? { ...q, fundingRate: rate, fundingAt, nextFundingAt: START + 1_000, mark }
+    ? { ...q, fundingRate: rate, fundingAt, nextFundingAt, nextFundingAtUpdatedAt: START, mark }
     : q);
   h.engine.views.settings(settingsFor());
   await oneTick(h.engine);
@@ -119,6 +119,9 @@ test('组合当前年化和价格在两轮采集之间按原合约更新，结�
   assert.equal(initial.currentApr, 8.76);
   h.advance(1_000);
   assert.equal(leg().currentApr, null);
+  nextFundingAt += 3_600_000;
+  fundingAt = START + 500;
+  assert.equal(leg().currentApr, null, '迟到的上期增量不续期');
   rate = 0;
   fundingAt = h.now();
   mark = 101_000;

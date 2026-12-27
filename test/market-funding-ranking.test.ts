@@ -260,6 +260,26 @@ test('Bybit 同毫秒更新倒计时不能把上一期费率带入下一期，�
   assert.deepEqual(replay.rank().rows.map(row => row.annualizedRate), [0, 0]);
 });
 
+test('Bybit 新倒计时先到、旧期费率后到时按费率源时跨期，保留新期零值与本机时效', async t => {
+  const replay = await replayVenue(t, 'bybit', ['AUSDT'], { directoryHours: () => 1 });
+  const due = NOW + 1_000;
+  replay.receive(bybitPacket('snapshot', NOW, { fundingRate: '0.001', nextFundingTime: due }));
+  replay.receive(bybitPacket('delta', due, { nextFundingTime: due + 3_600_000 }), NOW);
+  replay.receive(bybitPacket('delta', NOW + 500, { fundingRate: '0.002' }), NOW + 500);
+  const row = replay.legacy.get('AUSDT')!;
+  assert.deepEqual([row.nextFundingAtUpdatedAt, row.fundingAt, row.nextFundingAt], [NOW, NOW + 500, due + 3_600_000]);
+  replay.advance(due - 1);
+  assert.deepEqual(replay.rank().rows.map(r => r.annualizedRate), [17.52]);
+  replay.advance(due);
+  assert.deepEqual(replay.rank().rows, [], '较晚入队的上期费率不能跨结算');
+  replay.receive(bybitPacket('delta', due, { fundingRate: '0' }));
+  replay.receive(bybitPacket('delta', NOW + 750, { fundingRate: '0.003' }), due + 1);
+  replay.advance(due + 300_000);
+  assert.deepEqual(replay.rank().rows.map(r => r.annualizedRate), [0]);
+  replay.advance(due + 300_001);
+  assert.equal(replay.rank().coverage.stale, 1);
+});
+
 test('Bybit 交易所先于本机跨期的新零值不被截平时钟误杀，时效仍以上次接收为限', async t => {
   const replay = await replayVenue(t, 'bybit', ['AUSDT', 'BUSDT'], { directoryHours: () => 1 });
   const due = NOW + 1_000;

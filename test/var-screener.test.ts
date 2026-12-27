@@ -950,6 +950,9 @@ test('外所监控复用同版缓存时按结算边界撤销旧行，允许费�
   Object.assign(quote, { nextFundingAt: due + 3_600_000, nextFundingAtUpdatedAt: due });
   version++;
   assert.equal(row(), undefined);
+  Object.assign(quote, { nextFundingAtUpdatedAt: T0, fundingAt: T0 + 500 });
+  version++;
+  assert.equal(row(), undefined, '旧期增量晚于已被本机时间截平的新倒计时，仍不得跨期');
   Object.assign(quote, { nextFundingAt: due, fundingAt: due, fundingRate: 0 });
   version++;
   assert.equal(row()?.annualized, 0);

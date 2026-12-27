@@ -116,6 +116,12 @@ test('资金费快照与缓存同一毫秒跨期，倒计时先到不沿用旧�
   assert.equal(build(due).byAsset.get('crypto:CAP')![0]!.fundingAt, start);
   quote.fundingVenueAt = start + 6_000;
   assert.equal(build(due).byAsset.size, 0, '异常未来时钟不能证明是新一期');
+  Object.assign(quote, { fundingAt: start + 500, fundingVenueAt: undefined, fundingRate: 0.002 });
+  const late = build(due - 1);
+  assert.equal(late.byAsset.get('crypto:CAP')![0]!.annualized, 17.52);
+  assert.equal(snapshotExpiryAt(late, due - 1), due - 1);
+  assert.equal(reageSnapshot(late, due).byAsset.size, 0);
+  assert.equal(build(due).byAsset.size, 0);
 });
 
 test('公开资金费回退按合约原时刻判龄，不让本批抓取时间给旧行续期', () => {

@@ -14,6 +14,8 @@ import { dailyRealizedRow, type DailyRealizedRow } from './daily-realized.ts';
 import type { ApyxReceiptSearch, CowFinalizedFill } from './wallet.ts';
 import { verifiedKyberCancelKey } from './kyber-finality.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
+import type { OrderReport } from '../connector.ts';
+import { checkStrcBooking, strcEvidenceKey } from './strc-order-evidence.ts';
 import { computeCowOrderDigest, COW_INVALIDATED_FILLED_AMOUNT, COW_KNOWN_APP_DATA_HASHES, hashCowOrderStruct, packCowOrderUid, unpackCowOrderUid } from './cow-eip712.ts';
 import {
   DEFAULT_APYX_EXEC_CONFIG,
@@ -2626,7 +2628,9 @@ export class ApyxExecStore {
   rememberHedgeRemoteId(clientOrderId: string, accountKey: string, remoteId: string): void {
     this.db.prepare(`UPDATE apyx_hedges SET remote_id = ?
       WHERE client_order_id = ? AND binance_account_key = ? AND mode = 'live'
-        AND status IN ('inflight', 'unknown') AND remote_id IS NULL`).run(remoteId, clientOrderId, accountKey);
+        AND status IN ('inflight', 'unknown') AND remote_id IS NULL
+        AND COALESCE(error, '') NOT LIKE 'STRC 原单冻结%'
+        AND NOT EXISTS (SELECT 1 FROM apyx_exec_meta WHERE key = 'strc_evidence:' || apyx_hedges.client_order_id)`).run(remoteId, clientOrderId, accountKey);
   }
 
   rejectUncreatedHedge(rec: ApyxHedgeRecord): boolean {
@@ -2634,6 +2638,8 @@ export class ApyxExecStore {
     return this.db.prepare(`UPDATE apyx_hedges SET status = 'rejected', ack_at = ?, error = ?
       WHERE client_order_id = ? AND position_id = ? AND binance_account_key = ? AND mode = 'live'
         AND status IN ('inflight', 'unknown') AND remote_id IS NULL AND filled_qty = ?
+        AND COALESCE(error, '') NOT LIKE 'STRC 原单冻结%'
+        AND NOT EXISTS (SELECT 1 FROM apyx_exec_meta WHERE key = 'strc_evidence:' || apyx_hedges.client_order_id)
         AND EXISTS (SELECT 1 FROM apyx_positions p WHERE p.id = apyx_hedges.position_id
           AND p.mode = 'live' AND p.status <> 'closed' AND p.binance_account_key = apyx_hedges.binance_account_key)`)
       .run(rec.ackAt, rec.error, rec.clientOrderId, rec.positionId, rec.binanceAccountKey, rec.filledQty).changes === 1;
@@ -2642,7 +2648,7 @@ export class ApyxExecStore {
   updateHedge(rec: ApyxHedgeRecord): void {
     this.db.prepare(`
       UPDATE apyx_hedges
-      SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(?, remote_id), ack_at = ?, error = ?
+      SET filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = COALESCE(remote_id, ?), ack_at = ?, error = ?
       WHERE client_order_id = ?
     `).run(rec.filledQty, rec.avgPrice, rec.feeUsd, rec.status, rec.remoteId, rec.ackAt, rec.error, rec.clientOrderId);
   }
@@ -2650,11 +2656,12 @@ export class ApyxExecStore {
   /**
    * 单事务原子写入对冲单结果并按单调增量累加至所属持仓，杜绝 updateHedge 与 position 累加分裂或重复记账（L095 / L212）。
    */
-  saveHedgeAndAccruePosition(rec: ApyxHedgeRecord, now: number): { hedge: ApyxHedgeRecord; deltaQty: string } {
+  saveHedgeAndAccruePosition(rec: ApyxHedgeRecord, now: number, report?: OrderReport): { hedge: ApyxHedgeRecord; deltaQty: string } {
     // 即使后续累计成交与仓位账冲突，也要保留原账户已受理的证据，供断电后按交易所原号查询。
     if (rec.mode === 'live' && rec.binanceAccountKey && rec.remoteId) this.rememberHedgeRemoteId(rec.clientOrderId, rec.binanceAccountKey, rec.remoteId);
     return this.tx(() => {
       const existing = this.getHedge(rec.clientOrderId);
+      const clearEvidence = checkStrcBooking(this, existing, rec, report);
       if (existing && (existing.positionId !== rec.positionId || existing.mode !== rec.mode || existing.role !== rec.role
         || existing.binanceAccountKey !== (rec.binanceAccountKey ?? null) || cmp(existing.qty, rec.qty) !== 0)) {
         throw new Error('STRC 委托回报与原仓位、账户或委托数量不符，须人工核对');
@@ -2748,6 +2755,7 @@ export class ApyxExecStore {
             hedgeFeeUsd: Math.round((pos.hedgeFeeUsd + deltaFee) * 10000) / 10000, updatedAt: now });
         }
       }
+      if (clearEvidence) this.setMeta(strcEvidenceKey(saved.clientOrderId), null);
       return { hedge: saved, deltaQty };
     });
   }

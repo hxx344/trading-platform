@@ -9297,10 +9297,17 @@ test('v0.206.0 R3 #32 [P1 #4]: FlashLoopStrcHedger re-verifies shared L205 close
       binanceStateB.shortQty = '12.00';
     },
   };
+  const binanceB = makeFakeBinance(binanceStateB);
+  const cancelB = binanceB.cancel.bind(binanceB);
+  binanceB.cancel = async (account, order, options) => {
+    // 通用替身默认另编撤单编号。此处模拟原号查询已确认零成交终态，继续验证 ADL 后的平空上限。
+    assert.equal(options.remoteId, 'bn-1');
+    return { ...await cancelB(account, order, options), remoteId: 'bn-1' };
+  };
   const engineB = new ApyxFlashLoopEngine({
     dataDir: dirB,
     getMonitorSnapshot: () => snap,
-    binance: makeFakeBinance(binanceStateB),
+    binance: binanceB,
     binanceBinding: BINANCE_BINDING,
     l205Coordinator: coordinator,
     now: () => nowMs,
@@ -10912,30 +10919,16 @@ test('安全审计 [P1-7 / P2-1 / P2-3 / P2-4 / P2-7 / 原P2-2 / resetSupplyBase
           ): Promise<{ settled: boolean; reason: string | null }>;
         };
       }).hedger;
+      // 原单在发送前已落盘，只有后续成交与持仓的事务会失败。
+      const pending = {
+        clientOrderId: 'fl-h1-db-fail', positionId: hedgingPosId, mode: 'live', role: 'hedge', attempt: 1,
+        symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC',
+        limitPrice: '99.5', qty: '10', filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown',
+        remoteId: null, sentAt: nowMs - 10_000, ackAt: null, error: null, binanceAccountKey: BINANCE_ACCOUNT_KEY,
+      } as const;
+      engine.store.insertHedge(pending);
       const res = await hedger.reconcileUnknownHedge(
-        {
-          clientOrderId: 'fl-h1-db-fail',
-          positionId: hedgingPosId,
-          mode: 'live',
-          role: 'hedge',
-          attempt: 1,
-          symbol: 'STRCUSDT',
-          side: 'sell',
-          positionSide: 'BOTH',
-          reduceOnly: false,
-          orderType: 'ioc',
-          limitPrice: '99.5',
-          qty: '10',
-          filledQty: '0',
-          avgPrice: null,
-          feeUsd: null,
-          status: 'unknown',
-          remoteId: null,
-          sentAt: nowMs - 10_000,
-          ackAt: null,
-          error: null,
-          binanceAccountKey: BINANCE_ACCOUNT_KEY,
-        },
+        pending,
         { symbol: 'STRCUSDT', side: 'sell', positionSide: 'short', type: 'limit', quantity: '10', limitPrice: '99.5', timeInForce: 'ioc', clientOrderId: 'fl-h1-db-fail', reduceOnly: false },
         hedgingPosId,
         new AbortController().signal,
@@ -14924,7 +14917,7 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
         engine.store.setMeta('late_open_sale:b', null);
         engine.store.updatePosition({ ...engine.store.getPosition('b')!, status: 'attention', attentionReason: '旧仓待核' });
         state.shortQty = '14';
-        state.queryHook = req => { assert.equal(req.clientOrderId, 'a-original'); return { ...report(req, '10', true), status: 'filled' }; };
+        state.queryHook = req => { assert.equal(req.clientOrderId, 'a-original'); return { ...report(req, '10', true), remoteId: '193', status: 'filled' }; };
       }
       peerPending = false;
       await engine.drain();

@@ -1,6 +1,7 @@
 // Apyx 闪电循环贷专用 Binance STRCUSDT 串行对冲器（L205 / L212）。
 import { VenueError } from '../../connector.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../../connector.ts';
+import { cancelStrcOrder, queryStrcOrder, rememberStrcWorkingOrder, strcFrozenReason, StrcOrderFrozen } from '../strc-order-evidence.ts';
 import { ContractError } from '../../contracts.ts';
 import type { AccountBinding, AccountSnapshot, Instrument } from '../../contracts.ts';
 import { add, cmp, floorToStep, isZero, min, mul, sub } from '../../decimal.ts';
@@ -1133,7 +1134,7 @@ export class FlashLoopStrcHedger {
       if (report !== null) {
         // S5 / P2（docs/apyx.md:571）：非紧急 BBO GTX Maker 若挂在盘口未立刻终结，先落盘静置单并等待 2s；
         // 即使等待期 signal 已中止，仍须以独立 3s AbortController 尽责撤单，严禁留滞留挂单在盘口！
-        if (tryGtxMaker && !report.terminal && this.binance.cancel) {
+        if (tryGtxMaker && !report.terminal && typeof this.binance.cancel === 'function') {
           const restAt = this.now();
           const restFilled = report.filledQuantity;
           const restAvg = report.averagePrice;
@@ -1141,6 +1142,7 @@ export class FlashLoopStrcHedger {
             ? Number((Number(mul(restFilled, restAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4))
             : null;
           try {
+            rememberStrcWorkingOrder(this.store, this.binding, orderReq, report);
             const restSaved = this.store.saveHedgeAndAccruePosition({
               ...rec,
               filledQty: restFilled,
@@ -1150,7 +1152,7 @@ export class FlashLoopStrcHedger {
               remoteId: report.remoteId,
               ackAt: restAt,
               error: waitingGtxReceipt,
-            }, restAt);
+            }, restAt, report);
             if (!isZero(restSaved.deltaQty) && restAvg) {
               totalAvg = weightedAvg(totalFilled, totalAvg, restSaved.deltaQty, restAvg);
               totalFilled = add(totalFilled, restSaved.deltaQty);
@@ -1161,44 +1163,16 @@ export class FlashLoopStrcHedger {
             this.log(reason);
             this.onHaltNeeded?.(reason, 'security');
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
-            const cancelCtrl = new AbortController();
-            const cancelTimer = setTimeout(
-              () => cancelCtrl.abort(new DOMException('GTX 落库失败尽责撤单超时', 'TimeoutError')),
-              GTX_CANCEL_TIMEOUT_MS,
-            );
-            cancelTimer.unref?.();
-            try {
-              await this.binance.cancel(this.binding, orderReq, {
-                beforeSend: () => {},
-                signal: cancelCtrl.signal,
-                remoteId: report.remoteId,
-                expectedAssetClass: 'equity',
-              });
-            } catch { /* 尽责撤单失败已停机告警 */ } finally {
-              clearTimeout(cancelTimer);
-            }
+            await cancelStrcOrder(this.store, this.binance, this.binding, orderReq, report.remoteId, GTX_CANCEL_TIMEOUT_MS);
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
           }
           await this.sleep(GTX_MAKER_WAIT_MS, signal);
-          const cancelCtrl = new AbortController();
-          const cancelTimer = setTimeout(
-            () => cancelCtrl.abort(new DOMException('GTX Maker 撤单超时', 'TimeoutError')),
-            GTX_CANCEL_TIMEOUT_MS,
-          );
-          cancelTimer.unref?.();
-          try {
-            const cancelReport = await this.binance.cancel(this.binding, orderReq, {
-              beforeSend: () => {},
-              signal: cancelCtrl.signal,
-              remoteId: report.remoteId,
-              expectedAssetClass: 'equity',
-            });
-            if (cancelReport) report = cancelReport;
-          } catch {
-            // 撤单失败交由下方非终态查证或冷启动恢复闭环处理
-          } finally {
-            clearTimeout(cancelTimer);
+          const { report: cancelReport, blocked } = await cancelStrcOrder(this.store, this.binance, this.binding, orderReq, report.remoteId, GTX_CANCEL_TIMEOUT_MS);
+          if (blocked) {
+            this.escalateAttention(positionId, blocked);
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
           }
+          if (cancelReport) report = cancelReport;
         }
 
         const ackAt = this.now();
@@ -1209,6 +1183,7 @@ export class FlashLoopStrcHedger {
         if (!report.terminal) {
           let saved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
           try {
+            if (!tryGtxMaker) rememberStrcWorkingOrder(this.store, this.binding, orderReq, report);
             saved = this.store.saveHedgeAndAccruePosition({
               ...rec,
               filledQty: filled,
@@ -1218,7 +1193,7 @@ export class FlashLoopStrcHedger {
               remoteId: report.remoteId,
               ackAt,
               error: workingHedgeReceipt,
-            }, ackAt);
+            }, ackAt, report);
           } catch (dbErr) {
             const reason = `Binance 非终态回执（${clientOrderId}）落库失败，立即停机防重复发单：${sanitizeFlashLoopError(dbErr)}`;
             this.log(reason);
@@ -1268,7 +1243,7 @@ export class FlashLoopStrcHedger {
             remoteId: report.remoteId,
             ackAt,
             error: null,
-          }, ackAt);
+          }, ackAt, report);
         } catch (dbErr) {
           const reason = `Binance 成交回执（${clientOrderId}）落库失败，立即停机防重复对冲：${sanitizeFlashLoopError(dbErr)}`;
           this.log(reason);
@@ -1346,24 +1321,10 @@ export class FlashLoopStrcHedger {
         // P1-D6（对齐 hedger.ts:1441-1482）：非紧急 LIMIT_GTX 平空单落盘后遇 signal.aborted（非确定未受理），用独立超时 AbortController 尽责撤单防留置活单
         if (tryGtxMaker && signal.aborted) {
           const current = this.store.getHedge(clientOrderId) ?? { ...rec, binanceAccountKey: currentAccKey };
-          let cancelReport: OrderReport | null = null;
-          if (typeof this.binance.cancel === 'function') {
-            const cancelCtrl = new AbortController();
-            const cancelTimer = setTimeout(
-              () => cancelCtrl.abort(new DOMException('GTX Maker 中止尽责撤单超时', 'TimeoutError')),
-              GTX_CANCEL_TIMEOUT_MS,
-            );
-            cancelTimer.unref?.();
-            try {
-              cancelReport = await this.binance.cancel(this.binding, orderReq, {
-                beforeSend: () => {},
-                signal: cancelCtrl.signal,
-                remoteId: current.remoteId,
-                expectedAssetClass: 'equity',
-              });
-            } catch { /* 撤单失败保持 unknown 待后续恢复核对 */ } finally {
-              clearTimeout(cancelTimer);
-            }
+          const { report: cancelReport, blocked } = await cancelStrcOrder(this.store, this.binance, this.binding, orderReq, current.remoteId, GTX_CANCEL_TIMEOUT_MS);
+          if (blocked) {
+            this.escalateAttention(positionId, blocked);
+            return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: blocked };
           }
           if (cancelReport) {
             const cAt = this.now();
@@ -1371,7 +1332,7 @@ export class FlashLoopStrcHedger {
             try {
               const saved = this.store.saveHedgeAndAccruePosition({
                 ...latestCurrent, ...strcGtxCancelEvidence(latestCurrent, cancelReport, cAt),
-              }, cAt);
+              }, cAt, cancelReport);
               if (!isZero(saved.deltaQty) && saved.hedge.avgPrice) {
                 totalAvg = weightedAvg(totalFilled, totalAvg, saved.deltaQty, saved.hedge.avgPrice);
                 totalFilled = add(totalFilled, saved.deltaQty);
@@ -1465,6 +1426,8 @@ export class FlashLoopStrcHedger {
     const validityMs = Math.max(10_000, this.binance.capabilities.requestValidityMs ?? 10_000);
     const delays = isBootRecovery ? [0, 1500, 3000, 5000] : [1000, 2000, 3500, 5000, 6000, 7000];
     let current = this.store.getHedge(hedge.clientOrderId) ?? hedge;
+    const frozen = strcFrozenReason(this.store, current);
+    if (frozen) return { settled: false, filledQty: current.filledQty, deltaQty: '0', avgPrice: current.avgPrice, feeUsd: current.feeUsd ?? 0, reason: frozen };
     if (!signal.aborted) {
       try {
         await this.readBoundAccount(signal);
@@ -1488,11 +1451,7 @@ export class FlashLoopStrcHedger {
       current = this.store.getHedge(hedge.clientOrderId) ?? current;
       if (hasWorkingHedgeEvidence(current)) sawWorkingOrder = true;
       try {
-        const report = await this.binance.query(this.binding, orderReq, {
-          signal,
-          remoteId: current.remoteId,
-          expectedAssetClass: 'equity',
-        });
+        const report = await queryStrcOrder(this.store, this.binance, this.binding, orderReq, signal);
         if (report === null) {
           consecutiveNotFound++;
           const elapsed = this.now() - current.sentAt;
@@ -1566,29 +1525,14 @@ export class FlashLoopStrcHedger {
               remoteId: report.remoteId,
               ackAt: t,
               error: workingHedgeReceipt,
-            }, t);
+            }, t, report);
           } catch (dbErr) {
             const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）部分成交进度落库失败：${sanitizeFlashLoopError(dbErr)}`;
             this.log(reason);
             this.onHaltNeeded?.(reason, 'security');
             this.onAlert?.('apyx-fault', `【Apyx 循环贷数据库写失败】${reason}`);
             if (orderReq.timeInForce === 'gtx' && typeof this.binance.cancel === 'function') {
-              const cancelCtrl = new AbortController();
-              const cancelTimer = setTimeout(
-                () => cancelCtrl.abort(new DOMException('GTX 核查落库失败尽责撤单超时', 'TimeoutError')),
-                GTX_CANCEL_TIMEOUT_MS,
-              );
-              cancelTimer.unref?.();
-              try {
-                await this.binance.cancel(this.binding, orderReq, {
-                  beforeSend: () => {},
-                  signal: cancelCtrl.signal,
-                  remoteId: report.remoteId ?? current.remoteId,
-                  expectedAssetClass: 'equity',
-                });
-              } catch { /* 尽责撤单失败已停机告警 */ } finally {
-                clearTimeout(cancelTimer);
-              }
+              await cancelStrcOrder(this.store, this.binance, this.binding, orderReq, report.remoteId ?? current.remoteId, GTX_CANCEL_TIMEOUT_MS);
             }
             return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason };
           }
@@ -1598,33 +1542,16 @@ export class FlashLoopStrcHedger {
             totalDelta = add(totalDelta, partialSaved.deltaQty);
           }
           // P2（docs/apyx.md:571）：reconcileUnknownHedge 观测到滞留 GTX 挂单时主动撤清
-          if (orderReq.timeInForce === 'gtx' && this.binance.cancel) {
-            const cancelCtrl = new AbortController();
-            const cancelTimer = setTimeout(
-              () => cancelCtrl.abort(new DOMException('GTX 滞留挂单撤单超时', 'TimeoutError')),
-              GTX_CANCEL_TIMEOUT_MS,
-            );
-            cancelTimer.unref?.();
-            let canceled: OrderReport | null = null;
-            try {
-              canceled = await this.binance.cancel(this.binding, orderReq, {
-                beforeSend: () => {},
-                signal: cancelCtrl.signal,
-                remoteId: current.remoteId,
-                expectedAssetClass: 'equity',
-              });
-            } catch {
-              // 撤单网络异常留待下一轮继续查证
-            } finally {
-              clearTimeout(cancelTimer);
-            }
+          if (orderReq.timeInForce === 'gtx' && typeof this.binance.cancel === 'function') {
+            const { report: canceled, blocked } = await cancelStrcOrder(this.store, this.binance, this.binding, orderReq, current.remoteId, GTX_CANCEL_TIMEOUT_MS);
+            if (blocked) return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: blocked };
             if (canceled) {
               const cAt = this.now();
               let cSaved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
               try {
                 cSaved = this.store.saveHedgeAndAccruePosition({
                   ...current, ...strcGtxCancelEvidence(current, canceled, cAt),
-                }, cAt);
+                }, cAt, canceled);
               } catch (dbErr) {
                 const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）撤单回执落库失败：${sanitizeFlashLoopError(dbErr)}`;
                 this.log(reason);
@@ -1665,7 +1592,7 @@ export class FlashLoopStrcHedger {
             remoteId: report.remoteId,
             ackAt: t,
             error: null,
-          }, t);
+          }, t, report);
         } catch (dbErr) {
           const reason = `未知对冲单 ${current.clientOrderId}（持仓 ${positionId.slice(0, 8)}）终态成交落库失败：${sanitizeFlashLoopError(dbErr)}`;
           this.log(reason);
@@ -1683,6 +1610,7 @@ export class FlashLoopStrcHedger {
         }
         return { settled: true, filledQty: finalSaved.hedge.filledQty, deltaQty: totalDelta, avgPrice: effectiveAvg ?? lastAvg, feeUsd, reason: null };
       } catch (error) {
+        if (error instanceof StrcOrderFrozen) return { settled: false, filledQty: current.filledQty, deltaQty: totalDelta, avgPrice: lastAvg, feeUsd: current.feeUsd ?? 0, reason: error.message };
         consecutiveNotFound = 0;
         this.log(`核查未知对冲单 ${current.clientOrderId} 读失败：${sanitizeFlashLoopError(error)}`);
       }

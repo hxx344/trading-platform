@@ -9,11 +9,23 @@ const ROOT = join(import.meta.dirname, '..');
 
 function readUnixText(relPath: string): string {
   const raw = readFileSync(join(ROOT, relPath), 'utf8');
-  assert.equal(raw.includes('\r'), false, `${relPath} 必须保持 LF 行尾（发现 CR）`);
-  for (const [index, line] of raw.split('\n').entries()) {
+  if (process.platform !== 'win32') {
+    assert.equal(raw.includes('\r'), false, `${relPath} 必须保持 LF 行尾（发现 CR）`);
+  } else {
+    const eol = spawnSync('git', ['ls-files', '--eol', '--', relPath], { cwd: ROOT, encoding: 'utf8' });
+    const line = eol.stdout.trim();
+    if (line) {
+      assert.match(line, /^i\/lf\s/, `${relPath} 在 Git 索引中必须保持 LF 行尾，实际：${line}`);
+    } else {
+      assert.equal(raw.includes('\r'), false, `${relPath} 必须保持 LF 行尾（发现 CR）`);
+    }
+  }
+  const text = raw.replace(/\r\n/g, '\n');
+  assert.equal(text.includes('\r'), false, `${relPath} 含孤立 CR 字符`);
+  for (const [index, line] of text.split('\n').entries()) {
     assert.equal(/\s+$/.test(line), false, `${relPath}:${index + 1} 含尾随空白`);
   }
-  return raw;
+  return text;
 }
 
 function parseIniSections(content: string): Map<string, string[]> {
@@ -72,7 +84,7 @@ test('P2-9: install-mev-worker.sh node_supported 严格限定 Node 24.15+，拒�
 
   const bash = findBash();
   if (!bash) return;
-  const syntax = spawnSync(bash, ['-n', join(ROOT, 'deploy/install-mev-worker.sh')], { encoding: 'utf8' });
+  const syntax = spawnSync(bash, ['-n'], { input: script, encoding: 'utf8' });
   assert.equal(syntax.status, 0, syntax.stderr);
 
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-node-ver-'));

@@ -343,7 +343,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
              yt_price_usd = COALESCE(excluded.yt_price_usd, cap_yt_samples.yt_price_usd),
              cap_price_usd = COALESCE(excluded.cap_price_usd, cap_yt_samples.cap_price_usd),
              my_effective_yt = COALESCE(excluded.my_effective_yt, cap_yt_samples.my_effective_yt),
-             my_accrued_cap = COALESCE(excluded.my_accrued_cap, cap_yt_samples.my_accrued_cap)`,
+             my_accrued_cap = excluded.my_accrued_cap`,
         ).run(
           bucketAt,
           point.ytTotal,

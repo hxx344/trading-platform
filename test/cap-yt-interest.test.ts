@@ -280,6 +280,9 @@ test('累计覆盖率不能使用部分、跨期或过期钱包，恢复后 100 
     { ...two, accruedCap: null, error: '首次读取失败' },
     { ...two, accruedCap: 80, error: '保留旧值' },
     { ...two, accountReadAt: base.now - base.staleAfterMs - 1 },
+    { ...two, accountReadAt: Number.NaN },
+    { ...two, accountYtTotal: 19_000_000 },
+    { ...two, eligibleYt: Number.POSITIVE_INFINITY },
     { ...two, asOf: new Date(base.now - 7_200_000).toISOString() },
   ]) {
     const snap = check(unavailable);
@@ -290,6 +293,43 @@ test('累计覆盖率不能使用部分、跨期或过期钱包，恢复后 100 
   const recovered = check(two);
   assert.equal(recovered.position.accruedCapComplete, true);
   assert.equal(recovered.hedge.coverageAccruedPct, 50);
+});
+
+test('累计奖励核对钱包资格合计，份额 120% 时停止外推并撤下覆盖率、只读汇总和日报累计', async () => {
+  const base = input();
+  const one = { ...base.wallets[0]!, eligibleYt: 12e6, accountYtTotal: 20e6, allocatedShare: .6 };
+  const two = { ...one, walletId: 'two' };
+  const snap = buildCapYtSnapshot({ ...base, wallets: [one, two] });
+  assert.equal(snap.position.accruedCapComplete, false);
+  assert.equal(snap.position.liveAccrualCapPerDay, 0);
+  assert.deepEqual(snap.wallets.map(w => w.accruedCap), [100_000, 100_000], '保留各自官方已分配量');
+  assert.equal(snap.hedge.coverageAccruedPct, null);
+  assert.equal(snap.position.expectedTotalCap, null);
+  type Hedge = { coverageAccruedPct: number | null; totalHedgedCap: number | null };
+  const api = readTokenCapYtView(snap) as { position: { accruedCap: number | null }; hedge: Hedge };
+  const collectors = buildDailyReportCollectors({ host: async () => ({}), status: () => ({}), capYt: { view: () => snap } });
+  const daily = await collectors.capYt!() as { accruedCap: number | null; hedge: Hedge };
+  assert.deepEqual([api.position.accruedCap, api.hedge.coverageAccruedPct, api.hedge.totalHedgedCap], [null, null, 40_000]);
+  assert.deepEqual([daily.accruedCap, daily.hedge.coverageAccruedPct, daily.hedge.totalHedgedCap], [null, null, 40_000]);
+});
+
+test('累计奖励只核对官方总量与份额，缺失或异常时留空，正好 100% 且仅 RPC 中断仍可计算', () => {
+  const base = input();
+  for (const ytTotal of [null, -1, Number.NaN, 999_999]) {
+    const invalid = buildCapYtSnapshot({ ...base, campaign: { ...base.campaign, ytTotal } });
+    assert.equal(invalid.position.accruedCapComplete, false);
+    assert.equal(invalid.hedge.coverageAccruedPct, null);
+    assert.equal(invalid.position.liveAccrualCapPerDay, 0);
+  }
+  const one = { ...base.wallets[0]!, eligibleYt: 12e6, accountYtTotal: 20e6, allocatedShare: .6, onchainYt: null };
+  const snap = buildCapYtSnapshot({ ...base, onchainTotalSupply: null,
+    wallets: [one, { ...one, walletId: 'two', eligibleYt: 8e6, allocatedShare: .4 }],
+    sources: { ...base.sources, rpc: { ok: false, at: base.now, error: 'offline' } } });
+  assert.equal(snap.position.accruedCapComplete, true);
+  assert.ok(snap.campaign.dailyEmissionCap !== null && Math.abs(snap.position.liveAccrualCapPerDay - snap.campaign.dailyEmissionCap) < .0001);
+  assert.ok(snap.position.accruedCap > 200_000);
+  assert.ok(snap.hedge.coverageAccruedPct !== null);
+  assert.equal(snap.position.expectedTotalCap, null);
 });
 
 test('只读投影及日报均不得把未核清的奖励和空单小计当成总数', async () => {

@@ -727,7 +727,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const walletErrors = input.wallets.map(w => {
     if (w.error) return w.error;
     if (w.unreadable || !input.sources.asset.ok) return '钱包读取失败';
-    if (stale || w.accountReadAt === null || (w.accountReadAt !== undefined && (w.accountReadAt > now || now - w.accountReadAt > staleAfterMs))) return '账户奖励快照已过期';
+    if (stale || w.accountReadAt !== undefined && !capYtFreshAt(w.accountReadAt, now, staleAfterMs)) return '账户奖励快照已过期';
     if (finiteNonNeg(w.eligibleYt) === null || finiteNonNeg(w.accruedCap) === null) return '账户奖励数据缺失';
     if (epoch > now || !capAccountMatches(epoch, ytTotal, w.asOf, w.accountYtTotal)) return '账户与全网资格快照不一致';
     return null;
@@ -736,9 +736,11 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const eligibleSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.eligibleYt) ?? 0), 0);
   const balanceSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.onchainYt) ?? 0), 0);
   const hasWallets = input.assetEnabled && input.assetImported && input.wallets.length > 0;
-  const accruedCapComplete = hasWallets && !stale && sources.asset.ok && !walletErrors.some(Boolean);
+  // 官方累计和整点后的外推共用资格分母，只有余额预测另需本轮链上数据。
+  const eligibilityValid = ytTotal !== null && eligibleSum <= ytTotal;
+  const accruedCapComplete = hasWallets && eligibilityValid && !stale && sources.asset.ok && !walletErrors.some(Boolean);
   const balancesValid = accruedCapComplete && sources.rpc.ok && input.wallets.every(w => finiteNonNeg(w.onchainYt) !== null)
-    && onchainTotalSupply !== null && balanceSum <= onchainTotalSupply && ytTotal !== null && eligibleSum <= ytTotal;
+    && onchainTotalSupply !== null && balanceSum <= onchainTotalSupply;
   const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
   const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
     ? adjustedTotal : null;
@@ -756,7 +758,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const onchain = finiteNonNeg(w.onchainYt);
     const eligible = finiteNonNeg(w.eligibleYt);
     const accruedSnapshot = finiteNonNeg(w.accruedCap);
-    const share = !error && eligible !== null && ytTotal !== null && ytTotal > 0 ? Math.min(1, eligible / ytTotal) : 0;
+    const share = !error && eligible !== null && eligibilityValid && ytTotal > 0 ? eligible / ytTotal : 0;
     const accrued = accruedSnapshot === null ? null : accruedSnapshot + share * schedule.added;
     liveAccrualPerDay += share * (dailyEmissionCap ?? 0);
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);

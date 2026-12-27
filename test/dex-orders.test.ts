@@ -11,7 +11,7 @@ import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS } from '../src/varlighter/feeds.ts
 import { signL1Action, type PackValue } from '../src/varlighter/hyperliquid.ts';
 import type { LighterOrderInput, LighterSigner } from '../src/varlighter/lighter-signer.ts';
 import type { MarketSpec } from '../src/varlighter/model.ts';
-import { EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
+import { createHyperliquidAloTrader, EntropyExecStream } from '../src/varlighter/entropy-exec.ts';
 import { ORDER_EXPIRY_MS, cloidOf, createEntropyTrader, createLighterTrader, scrub, type ResolveOutcome, type VenueOrder } from '../src/varlighter/orders.ts';
 import { LighterPrivateStream } from '../src/varlighter/lighter-private.ts';
 import type { SocketLike } from '../src/varlighter/feeds.ts';
@@ -332,6 +332,41 @@ function lighterHarness(venue: 'lighter' | 'rh' = 'lighter', start = T0) {
 }
 const lighterOrder = (clientId: number, state: string, base: string, quote: string, extra: Record<string, unknown> = {}) => ({ order_index: 5, client_order_index: clientId, market_index: 7, status: state, filled_base_amount: base, filled_quote_amount: quote, ...extra });
 const orders = (...items: unknown[]): Answer => () => json({ code: 200, orders: items });
+
+for (const [label, status, sz] of [['查无附原单', 'unknownOid', '0'], ['已成有余量', 'filled', '0.5'], ['拒单有成交', 'rejected', '0.1']] as const) {
+  test(`DEX 原号反证：Hyperliquid ${label} 在 IOC 与 Maker 均不得结清`, async () => {
+    const target = order(IO, 6107, { verifyIdentity: true });
+    const inner = { coin: 'io:NVDA', side: 'B', origSz: '0.5', sz, oid: 77, cloid: cloidOf(target.clientId) };
+    const response = () => json({ status: status === 'unknownOid' ? status : 'order', order: { order: inner, status } });
+    const h = entropyHarness();
+    h.status = response;
+    const slow = createHyperliquidAloTrader({ venue: 'entropy', key: { address: ADDRESS, privateKey: ENTROPY_KEY }, now: () => T0, fetchImpl: async () => response() });
+    for (const trader of [h.trader, slow]) {
+      const query = await trader.queryOrderStatus!(target, signalFor);
+      const resolved = await trader.resolve!(target, T0, signalFor);
+      assert.equal(query.kind === 'unknown' && query.conflict, true);
+      assert.equal(resolved.kind === 'unknown' && resolved.conflict, true);
+    }
+    assert.equal(h.sent().length, 0);
+  });
+}
+
+for (const [label, response] of [
+  ['分页未完', { orders: [], next_cursor: 'next' }],
+  ['只返回其他客户号', { orders: [lighterOrder(999, 'filled', '0.5', '50')] }],
+  ['已成零量', { orders: [lighterOrder(6108, 'filled', '0', '0', { initial_base_amount: '0.5', is_ask: false })] }],
+  ['拒单有成交', { orders: [lighterOrder(6108, 'rejected', '0.1', '10', { initial_base_amount: '0.5', is_ask: false })] }],
+  ['撤销零量却有成交额', { orders: [lighterOrder(6108, 'canceled', '0', '10', { initial_base_amount: '0.5', is_ask: false })] }],
+] as const) {
+  test(`DEX 原号反证：Lighter ${label} 不得结清`, async () => {
+    const h = lighterHarness();
+    const target = order(M7, 6108, { verifyIdentity: true });
+    h.fallback = () => json({ code: 200, ...response });
+    unknownOnly(await h.trader.resolve(target, T0, signalFor), label);
+    assert.equal((await h.trader.queryOrderStatus!(target, signalFor)).kind, 'unknown');
+    assert.equal(h.count('sendTx'), 0);
+  });
+}
 
 test('原订单确认校验场所、市场、自编号、方向、数量和受权账户', async () => {
   const hl = entropyHarness(), strict = order(IO, 421, { verifyIdentity: true });
@@ -2175,6 +2210,29 @@ test('P1-2：Lighter REST lookup 先核对身份与重号再判状态，明确�
   const hAbsent = lighterHarness();
   hAbsent.fallback = orders(lighterOrder(9999, 'filled', '0.5', '50'));
   absentOnly(await hAbsent.trader.resolve(order(M7, 9204), T0, signalFor), '无匹配行');
+});
+
+test('DEX 原号反证：Lighter WS 数量与终态矛盾不得唤醒成交或挂单缓存', async t => {
+  const sock = makeMockSocket();
+  const stream = new LighterPrivateStream({
+    venue: 'lighter', accountIndex: ACCOUNT, connect: () => sock, now: () => T0,
+    signer: async () => ({ signCreateOrder: () => assert.fail('查单无需发单签名'), createAuthToken: () => 'fake' }),
+  });
+  t.after(() => stream.close());
+  stream.start();
+  sock.triggerOpen();
+  await new Promise(resolve => setImmediate(resolve));
+  const spec = { owner_account_index: ACCOUNT, initial_base_amount: '0.5', is_ask: false };
+  sock.push({ type: 'subscribed/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: {
+    '7': [lighterOrder(6111, 'filled', '0', '0', spec), lighterOrder(6112, 'rejected', '0.1', '10', spec),
+      lighterOrder(6113, 'canceled', '0', '10', spec), lighterOrder(6114, 'canceled', '0.1', '10', spec)],
+  } });
+  for (const id of [6111, 6112, 6113]) {
+    assert.equal(stream.getRecent(id), null);
+    assert.equal(stream.getLiveOrder(id), null);
+  }
+  assert.equal(stream.getLiveOrder(6114)?.filledQty, 0.1);
+  assert.equal(stream.getRecent(6114)?.outcome.kind, 'done');
 });
 
 test('P1-3：Lighter WS 事件校验 ownerAccountIndex/isAsk/initialBaseAmount 且 prepareWait 禁命中发单前 recent 历史回放', async t => {

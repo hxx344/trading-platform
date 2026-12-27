@@ -134,6 +134,13 @@ const unknown = (reason: string, meta?: { active?: true; conflict?: true; prepMs
   meta ? { kind: 'unknown', reason, ...meta } : { kind: 'unknown', reason };
 const absent = (reason: string): { kind: 'absent'; reason: string } => ({ kind: 'absent', reason });
 
+/** An unknownOid carrying an order cannot be used as evidence of absence. */
+export function inspectUnknownOid(body: Record<string, unknown>) {
+  return Object.keys(body).every(key => key === 'status' || (key === 'order' && body.order === null))
+    ? absent('交易所查无此单')
+    : unknown('查无委托的应答带有其他信息，无法确认结果', { conflict: true });
+}
+
 function notifyDispatched(callback?: () => void): void {
   if (!callback) return;
   try { callback(); } catch { /* 观测回调绝不抛入发包主链路 */ }
@@ -713,18 +720,21 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     catch (error) { return { kind: 'unknown', reason: `查单失败：${reasonOf(error)}` }; }
     const body = answer.body;
     if (answer.status !== 200 || !isRecord(body)) return { kind: 'unknown', reason: `查单应答读不懂（HTTP ${answer.status}）` };
-    if (body.status === 'unknownOid') return { kind: 'absent', reason: '交易所查无此单' };
+    if (body.status === 'unknownOid') return inspectUnknownOid(body);
     const wrapper = isRecord(body.order) ? body.order : null, inner = wrapper && isRecord(wrapper.order) ? wrapper.order : null;
     if (body.status !== 'order' || !wrapper || !inner) return { kind: 'unknown', reason: '查单应答读不懂' };
     const original = numberOf(inner.origSz), remaining = numberOf(inner.sz);
     if (order.verifyIdentity && (inner.cloid !== cloidOf(order.clientId) || inner.coin !== (order.market.coin ?? `${dex}:${order.market.symbol}`)
       || inner.side !== (order.side === 'buy' ? 'B' : 'A') || original !== order.qty)) {
-      return { kind: 'unknown', reason: '查单应答与原订单标的、自编号或委托不符' };
+      return unknown('查单应答与原订单标的、自编号或委托不符', { conflict: true });
     }
-    if (original === null || remaining === null || remaining < 0 || remaining > original) {
-      return { kind: 'unknown', reason: '查单应答缺少数量' };
+    if (original === null || original <= 0 || remaining === null || remaining < 0 || remaining > original) {
+      return unknown('查单应答缺少合法数量', { conflict: true });
     }
     const status = typeof wrapper.status === 'string' ? wrapper.status : '';
+    if ((status === 'filled' && remaining !== 0) || (/^(?:rejected|[A-Za-z]+Rejected)$/.test(status) && remaining !== original)) {
+      return unknown('查单应答状态与剩余或已成数量矛盾', { conflict: true });
+    }
     const terminalCanceled = /^(?:canceled|[A-Za-z]+Canceled|scheduledCancel)$/.test(status);
     const terminalDone = /^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(status);
     // 未识别状态按 working: true（fail-closed）处理，避免在簿挂单漏发防御性补撤（L039/L212）。
@@ -759,22 +769,13 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
     cancelByCloid,
     queryOrderStatus,
     async resolve(order, _sentAt, signalFor) {
-      let answer: { status: number; body: unknown };
-      try { answer = await call(fetchImpl, ENTROPY_ENDPOINTS.info, jsonPost({ type: 'orderStatus', user: key.address, oid: cloidOf(order.clientId) }, signalFor())); }
-      catch (error) { return unknown(`查单失败：${reasonOf(error)}`); }
-      const body = answer.body;
-      if (answer.status !== 200 || !isRecord(body)) return unknown(`查单应答读不懂（HTTP ${answer.status}）`);
-      if (body.status === 'unknownOid') return absent('交易所查无此单');
-      const wrapper = isRecord(body.order) ? body.order : null, inner = wrapper && isRecord(wrapper.order) ? wrapper.order : null;
-      if (body.status !== 'order' || !wrapper || !inner) return unknown('查单应答读不懂');
-      const original = numberOf(inner.origSz), remaining = numberOf(inner.sz);
-      if (order.verifyIdentity && (inner.cloid !== cloidOf(order.clientId) || inner.coin !== (order.market.coin ?? `${dex}:${order.market.symbol}`)
-        || inner.side !== (order.side === 'buy' ? 'B' : 'A') || original !== order.qty)) return unknown('查单应答与原订单标的、自编号或委托不符', { conflict: true });
-      // 还挂着说明这笔单还活着、随时可能成交：不是「查不到」，保持不明，不进入判零。
-      if (wrapper.status === 'open' || wrapper.status === 'triggered') return unknown('这笔单还挂着', { active: true });
-      if (typeof wrapper.status !== 'string' || !/^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(wrapper.status)) return unknown('交易所尚未确认订单终态', { active: true });
-      if (original === null || remaining === null || remaining < 0 || remaining > original) return unknown('查单应答缺少数量');
-      return done(original - remaining, null, `查单结果：${scrub(String(wrapper.status))}`, { confirmAt: now(), confirmSource: 'rest' });
+      const inspected = await queryOrderStatus(order, signalFor);
+      if (inspected.kind === 'absent') return inspected;
+      if (inspected.kind === 'unknown') return unknown(inspected.reason, inspected.conflict ? { conflict: true } : undefined);
+      if (inspected.working) {
+        return unknown(inspected.status === 'open' || inspected.status === 'triggered' ? '这笔单还挂着' : '交易所尚未确认订单终态', { active: true });
+      }
+      return done(inspected.filledQty, null, inspected.note, { confirmAt: now(), confirmSource: 'rest' });
     },
   };
 }
@@ -782,6 +783,13 @@ export function createEntropyTrader({ key, dex = 'io', nextNonce, fetchImpl, now
 // ---- Lighter（主网与 RH） ----
 /** 订单已有最终结果的状态：filled 或各种 canceled-*。 */
 export const lighterFinal = (status: unknown): status is string => typeof status === 'string' && (status === 'filled' || status.startsWith('canceled'));
+/** IOC and PostOnly share the same cumulative quantity contract over WS and REST. */
+export function lighterQuantityConflict(status: string, filled: number, quote: number | null, original: number | null): boolean {
+  return (original !== null && (original <= 0 || filled > original))
+    || (status === 'filled' && (filled <= 0 || (original !== null && filled !== original)))
+    || (status === 'rejected' && filled > 0)
+    || (filled === 0 && quote !== null && quote !== 0);
+}
 /** Lighter 明确客户端拒单码白名单（HTTP 与 WS sendTx 共用口径，排除 408/499/5xx 与内部未分类错误，L039/L212）。 */
 export const isLighterClientRejectCode = (code: number): boolean =>
   Number.isInteger(code) && ((code >= 20_000 && code < 29_000) || code === 400 || code === 422 || code === 429);
@@ -1177,12 +1185,16 @@ export function createLighterTrader({
     );
     if (status === 401 || status === 403) { shard.auth = null; throw new Error(`查单鉴权失败（HTTP ${status}）`); }
     if (status !== 200 || !isRecord(body) || body.code !== 200 || !Array.isArray(body.orders)) throw new Error(`查单应答读不懂（HTTP ${status}）`);
+    if (body.next_cursor != null && body.next_cursor !== '') throw new Error('按原号查单的订单列表尚未完整返回');
     const matches: Record<string, unknown>[] = [];
     for (const item of body.orders as unknown[]) {
       if (!isRecord(item)) throw new Error('查单应答包含格式无效的订单记录');
       const cid = numberOf(item.client_order_index);
       if (cid === null || !Number.isSafeInteger(cid)) throw new Error('查单应答包含缺少自编号的订单记录');
       if (cid === order.clientId) matches.push(item);
+    }
+    if (order.verifyIdentity && matches.length !== body.orders.length) {
+      return { kind: 'conflict', reason: '按原号查单返回与原委托自编号不符的订单' };
     }
     if (matches.length === 0) return { kind: 'absent', reason: '交易所查无此单' };
     if (matches.length > 1) return { kind: 'conflict', reason: '查单应答存在多笔同自编号订单' };
@@ -1204,7 +1216,9 @@ export function createLighterTrader({
     const origQty = numberOf(found.initial_base_amount);
     if (!working && (filled === null || filled < 0)) throw new Error('查单应答缺少成交数量');
     const filledQty = filled !== null && filled >= 0 ? filled : 0;
-    if (origQty !== null && (origQty < 0 || filledQty > origQty + 1e-9)) throw new Error('查单应答成交数量越界');
+    if (lighterQuantityConflict(statusText, filledQty, quote, origQty)) {
+      return { kind: 'conflict', reason: '查单应答状态、委托量与累计成交矛盾' };
+    }
     const avgPrice = filledQty > 0 && quote !== null && quote > 0 ? quote / filledQty : null;
     const rawOid = numberOf(found.order_index ?? found.order_id);
     const oid = rawOid !== null && Number.isSafeInteger(rawOid) && rawOid >= 0 ? rawOid : null;
@@ -1623,7 +1637,7 @@ export function createLighterTrader({
     try {
       const inspected = await lookupRawOnShard(shard, order, signalFor());
       if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
-      if (inspected.kind === 'conflict') return { kind: 'unknown', reason: inspected.reason };
+      if (inspected.kind === 'conflict') return { kind: 'unknown', reason: inspected.reason, conflict: true };
       if (inspected.origQty === null) return { kind: 'unknown', reason: '查单应答缺少原始委托数量' };
       return {
         kind: 'order',
@@ -1903,9 +1917,11 @@ export function createLighterTrader({
             ...(includeTransport ? { submitTransport } : {}),
           };
         }
-        return monoNow
-          ? unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport })
-          : unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, includeTransport ? { submitTransport } : undefined);
+        return unknown(`交易已被接受，还没查到成交结果（${polled.reason}）`, {
+          ...(polled.kind === 'unknown' && polled.active ? { active: true } : {}),
+          ...(polled.kind === 'unknown' && polled.conflict ? { conflict: true } : {}),
+          ...(monoNow ? { prepMs, totalMs: elapsedMs(t0, monoNow()), submitTransport } : includeTransport ? { submitTransport } : {}),
+        });
       } finally {
         activeWaiter?.cancel();
       }

@@ -3,7 +3,7 @@
 // 严格脱敏：任何错误文案、日志与视图状态均不带 auth token、私钥与账户索引（L207）；不使用 AbortSignal.any（L206）。
 import { LIGHTER_ENDPOINTS, type Connect, type SocketLike } from './feeds.ts';
 import type { LighterSigner } from './lighter-signer.ts';
-import { AUTH_RENEW_MS, AUTH_TTL_SEC, isLighterClientRejectCode, lighterFinal, scrub, type OrderOutcome } from './orders.ts';
+import { AUTH_RENEW_MS, AUTH_TTL_SEC, isLighterClientRejectCode, lighterFinal, lighterQuantityConflict, scrub, type OrderOutcome } from './orders.ts';
 
 export type LighterPrivateVenue = 'lighter' | 'rh';
 
@@ -707,7 +707,7 @@ export class LighterPrivateStream {
           const initialBaseAmount = numberOf(row.initial_base_amount);
           const filled = numberOf(row.filled_base_amount);
           const quote = numberOf(row.filled_quote_amount);
-          if (filled === null || filled < 0) continue;
+          if (filled === null || filled < 0 || lighterQuantityConflict(row.status, filled, quote, initialBaseAmount)) continue;
           const avgPrice = filled > 0 && quote !== null && quote > 0 ? quote / filled : null;
           const rawOrderIndex = numberOf(row.order_index ?? row.order_id);
           const orderIndex = rawOrderIndex !== null && Number.isSafeInteger(rawOrderIndex) && rawOrderIndex >= 0 ? rawOrderIndex : null;

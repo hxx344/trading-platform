@@ -150,12 +150,20 @@ test('币种详情和雷达在监控和 REST 的已知结算点撤下旧费率�
 });
 
 test('雷达在结算前一秒只采样一次，后续纯读按各所期限重算中位数、费差、强度和标签', async t => {
-  for (const monitor of [true, false]) await t.test(monitor ? '监控费率与观察池' : 'REST 费率且未加入观察池', async t => {
+  for (const [label, monitor, late] of [
+    ['监控费率与观察池', true, false],
+    ['REST 费率且未加入观察池', false, false],
+    ['倒计时先到、旧期增量后到', true, true],
+  ] as const) await t.test(label, async t => {
     const { f, clients } = fixture();
     const due = f.premiumNext = start + 1_000;
     // 0.1%/4h = 0.2%/8h，第二所真实零费率，合计中位数 0.1%/8h，年化费差 219 个百分点。
     f.premiumRate = '0.001';
     const first = { ...binanceMonitor(start), fundingRate: 0.002, nextFundingAt: due };
+    if (late) {
+      f.now = start + 500;
+      Object.assign(first, { fundingAt: f.now, nextFundingAt: due + 8 * hour, nextFundingAtUpdatedAt: start });
+    }
     const second = { ...binanceMonitor(start), exchange: 'bybit', nextFundingAt: due + 1_000 };
     const feed = createTokenRegimeFeed({ clients, now: () => f.now, perpetualQuotes: () => monitor ? [first, second] : [second] });
     t.after(() => feed.close());

@@ -11,9 +11,10 @@ export function fundingRateExpiresAt(
   const periodAt = venueAt !== undefined && Number.isSafeInteger(venueAt) && venueAt > fundingAt
     && venueAt - fundingAt <= MAX_FUTURE_MS ? venueAt : fundingAt;
   if (periodAt >= next) return Infinity;
-  // A countdown can roll in the very same millisecond as the last quote, including two distinct venue
-  // timestamps capped at one receive time. A rate at the new period start is already a valid replacement.
-  if (scheduleAt !== undefined && scheduleAt >= fundingAt && intervalHours && intervalHours > 0 && intervalHours <= 168) {
+  // An independently observed countdown establishes the current period, not the order of receipt.
+  // A late pre-settlement rate can follow a newer countdown capped at the local clock. A projection
+  // without a countdown timestamp supplies only its explicit next boundary (no inferred prior one).
+  if (scheduleAt !== undefined && Number.isSafeInteger(scheduleAt) && scheduleAt > 0 && intervalHours && intervalHours > 0 && intervalHours <= 168) {
     const start = next - Math.round(intervalHours * 3_600_000);
     if (periodAt < start) return start;
   }

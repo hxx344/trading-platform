@@ -57,7 +57,7 @@ export interface ReconcileHooks {
   record(outcome: OrderOutcome): void;
   /** Durable positive evidence. An empty id still identifies a row by our link. */
   seen?(orderId: string): void;
-  /** Recovery can wait for this order's pending fill read before committing a terminal receipt. */
+  /** Verify partial or zero terminal receipts against executions before deciding on a remainder. */
   confirmTerminal?(outcome: OrderOutcome): Promise<void>;
   /** Called only after every order lookup completed empty. Verifies executions and commits the final decision. */
   settleMissing?(): Promise<OrderOutcome | null>;
@@ -171,7 +171,8 @@ export async function followOrder(client: OptionsClient, spec: OrderSpec, hooks:
       if (attempted) {
         const order = await client.order(spec.symbol, spec.link, AbortSignal.timeout(CALL_MS), hooks.seen);
         const next = snapshot(order, spec.qty, spec.side, outcome);
-        hooks.record(next);
+        if (next.terminal && hooks.confirmTerminal) await hooks.confirmTerminal(next);
+        else hooks.record(next);
         outcome = next;
         if (outcome.terminal) break;
         hooks.checkStop();

@@ -20,9 +20,9 @@ const refused = (code: string) => (error: unknown) => error instanceof ContractE
 const INSTRUMENT = { qtyStep: '0.001', minQty: '0.001', maxQty: '100', tick: '0.1' };
 
 interface Setup { fake: FakeOptions; market: ReturnType<typeof createOptionMarket>; engine: OptionsEngine; store: OptionsStore; notes: string[]; logs: string[]; make(): OptionsEngine; reopen(): OptionsEngine; dispose(): void }
-async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs }: { side?: 'Put' | 'Call'; missingSettleMs?: number } = {}): Promise<Setup> {
+async function setup({ side = 'Put' as 'Put' | 'Call', missingSettleMs, clockOffset }: { side?: 'Put' | 'Call'; missingSettleMs?: number; clockOffset?: () => number } = {}): Promise<Setup> {
   const started = Date.now();
-  const now = () => FRIDAY + (Date.now() - started);
+  const now = () => FRIDAY + (Date.now() - started) + (clockOffset?.() ?? 0);
   const fake = new FakeOptions(now);
   fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
   // The index is 100 000: closes below it sell a Put, above it a Call.
@@ -253,6 +253,36 @@ test('永续下单应答丢失：任务转人工核对并拦下新交易，重�
     assert.equal(after.hedge!.message, null);
     assert.equal(engine.stateView().busy, false);
   } finally { await engine.close(); s.dispose(); }
+});
+
+test('M50 永续对冲：不能用时限内的五次查空和跨过时限的空成交页判未发送', async () => {
+  let offset = 0;
+  const s = await setup({ clockOffset: () => offset });
+  const fetch = s.fake.fetch;
+  s.fake.perpMode = 'lost';
+  s.fake.perpVisible = false;
+  s.fake.fetch = async (url, init) => {
+    const u = new URL(url);
+    if (!offset && u.pathname === '/v5/execution/list' && u.searchParams.get('category') === 'linear') {
+      offset = 121_000;
+      s.fake.perpVisible = true;
+      return ok({ category: 'linear', list: [], nextPageCursor: '' });
+    }
+    return fetch(url, init);
+  };
+  try {
+    const { task } = await open(s, 50);
+    assert.equal(s.fake.perpSize, -0.5, '卖出 1 张 Put 的 50% 永续对冲已在替身成交');
+    assert.deepEqual([task.status, task.hedge!.status], ['recovery_needed', 'unknown']);
+    await assert.rejects(s.engine.createPlan({ operation: 'open' }), refused('operation_active'));
+    await s.engine.close();
+    const restarted = s.reopen();
+    await restarted.reconcileOnce();
+    const hedge = restarted.state().tasks[task.id]!.hedge!;
+    assert.deepEqual([hedge.status, hedge.filledQty], ['filled', '0.5']);
+    assert.equal(s.fake.perpCreates.length, 1);
+    await restarted.close();
+  } finally { s.dispose(); }
 });
 
 test('永续下单没到交易所（应答 503）：接收时限内保持未知，过后连续查无委托与成交才按未下单结算', async () => {

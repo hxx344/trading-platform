@@ -9,6 +9,8 @@ import { BitgetKoruAccountsPanel } from './BitgetKoruAccountsPanel.tsx';
 import { ExecutionSettings, ParallelStatus } from './BitgetParallel.tsx';
 import {
   ACTION_LABELS,
+  BITGET_KORU_SHORTCUTS,
+  bitgetKoruStopButtonState,
   COUNTER_VENUE_LABELS,
   DIRECTION_GUARD_BANNER,
   executionRoute,
@@ -93,6 +95,13 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
     && vm.snapshotValid
     && vm.termsAckChecked
     && !serverTerms.confirmed;
+  const stopBtn = bitgetKoruStopButtonState({
+    activeJob,
+    busyKey: vm.busyKey,
+    pollBlocked,
+    stopping: vm.stopping,
+  });
+  const shortcuts = BITGET_KORU_SHORTCUTS.filter(([id]) => id !== 'settlement' || Boolean(state.desk));
 
   return (
     <div className="exdiv-stack exdiv-bg-tab" data-testid="bitget-koru-tab">
@@ -151,7 +160,8 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
               <button
                 type="button"
                 className="button danger exdiv-btn-sm"
-                disabled={vm.stopping}
+                disabled={stopBtn.disabled}
+                title={stopBtn.title}
                 onClick={() => void vm.onStopJob()}
                 data-testid="bg-stop-btn"
               >
@@ -162,7 +172,7 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
         </div>
         <div className="exdiv-card-body">
           <nav className="exdiv-summary-strip" aria-label="四腿快捷定位">
-            {[['controls', '分时委托'], ['capital-calc', '收益与压力'], ['market', '盘口'], ['terms', '派息条款'], ['settlement', '持仓与对账'], ['jobs', '委托记录']].map(([id, label]) =>
+            {shortcuts.map(([id, label]) =>
               <button key={id} type="button" className="button secondary exdiv-btn-sm"
                 onClick={() => document.getElementById('bk-' + id)?.scrollIntoView({ block: 'start' })}>{label}</button>)}
           </nav>

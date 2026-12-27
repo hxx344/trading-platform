@@ -2,11 +2,13 @@
 import { useMemo, useState } from 'react';
 import {
   DETAIL_TIME_RANGES,
-  PERP_HISTORY_INTERVALS,
   type DetailTimeRange,
   type PerpHistoryInterval,
   type TokenRegimeDetailView,
 } from '../../../src/token-regime/types.ts';
+
+/** 后台实际落盘采集的衍生品历史粒度（1h / 4h）。 */
+const COLLECTED_HISTORY_INTERVALS: readonly PerpHistoryInterval[] = ['1h', '4h'];
 import { createHoverStore, SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import {
   buildTokenRegimeOverlayData,
@@ -107,7 +109,7 @@ export function TokenRegimeTriplePlot({
             ))}
           </div>
           <div className="token-regime-seg" role="group" aria-label="采样粒度">
-            {PERP_HISTORY_INTERVALS.map(iv => (
+            {COLLECTED_HISTORY_INTERVALS.map(iv => (
               <button
                 key={iv}
                 type="button"

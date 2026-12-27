@@ -7,8 +7,8 @@ import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../.
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
+  baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  hasLighter, isTradingSymbol, lighterModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -44,6 +44,9 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig,
 const refusalHints = new Map([
   ...[
     '除息实仓不能与普通任务混合开仓', '除息服务不可用', '除息任务归属已变化', '净值配平仅能由除息计划授权', '收盘配平授权或时段失效',
+    'Lighter 下单请求额度不足，请等待额度恢复后重新核对',
+    'Lighter 不支持双 FOK，请使用 Maker + IOC', 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
+    'Lighter 低于开仓最低名义额', 'Lighter 单笔限额不可用', 'Lighter 当前仅允许减仓', 'Lighter 限价或数量超出合约规格',
     '等待收盘净值', '收盘净值已变化', '除息授权不可用或已执行',
   ].map((s): [string, string] => [s, s + '。']),
   [READ_ONLY_MARKET, '当前组合仅供查看行情，未开放交易。'],
@@ -176,7 +179,7 @@ for (const message of [
   '已按 EWY 总额或当日调仓新增上限封顶', '已按保护价和可用额度封顶', '持仓身份缺失，请刷新后重新核实', '最坏成交额超过档位或开仓容量', '预计可用保证金低于安全底线',
   '资金费缺失或超限', 'EWY 仓位或当日新增上限不足', '账户或开仓容量异常，不能补仓',
   '修复盘口或规则不可用', '缺口低于起订量，无法按此方式修复', '保护价内深度不足',
-  '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
+  '请重新确认执行模式', '请重新确认持续追价条件', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
   '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
@@ -242,6 +245,8 @@ for (const message of [
   '实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接', '两次实仓回读间隔不足', '结清前第二次实仓读数已过期，请重新核对',
   '仅可在全部未决委托均处于冲突态时执行冲突交接', '尚未过 120 秒冲突观察等待期，请稍后再交接',
   '空仓现场早于 120 秒等待期结束时间，请刷新后重试', '交接前第二次空仓读数已过期，请重新核对', '交接前状态或冲突证据已变化，请重新核对',
+  '当日亏损熔断已触发，已暂停新开仓，请到总览页核对后手动解除',
+  '当日亏损熔断状态无法读取，已暂停新开仓，平仓和减仓不受影响',
   'CrossEx KORUUSDT 存在跨策略 L205 冲突', 'L205 冲突检查缺少有效合约标的（fail-closed）',
   '执行器 locks 表存在无法解析的畸形合约锁（L205 fail-closed）',
   '执行器合约锁占用（含原油/海力士/金油在途或待人工处理任务）',
@@ -498,7 +503,7 @@ export const sizeLabel = (base: string) => shareUnit(base) ? '股' : base;
 export function entryDraft(pair?: PairConfig): Draft {
   if (!pair) return DEFAULT_DRAFT;
   const short = pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE';
-  return { ...DEFAULT_DRAFT, pair, short, shortLeverage: short === 'OKX' ? '12' : '20', amount: '' };
+  return { ...DEFAULT_DRAFT, pair, short, mode: hasLighter(pair) ? 'maker' : DEFAULT_DRAFT.mode, shortLeverage: short === 'OKX' ? '12' : '20', amount: '' };
 }
 
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
@@ -780,7 +785,7 @@ export function leverageBarrier(state: State, now: number) {
 }
 
 export function leverageDraft(state: State, venue: Venue, target: string, now: number, symbol?: string) {
-  if (!isTradingVenue(venue) || (symbol !== undefined && parseSymbolInfo(symbol)?.venue !== venue)) {
+  if (!isTradingVenue(venue) || (symbol !== undefined && !isTradingSymbol(venue, symbol))) {
     return { error: '该合约不支持调整杠杆', detail: '', request: null };
   }
   const { account, market, revision } = state;
@@ -1662,6 +1667,8 @@ function marketMatchesDraft(
   const pair = activePairOfDraft(draft);
   const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   if (!isTradingPair(pair)) return { pair, isLegacy, error: READ_ONLY_MARKET };
+  const modeIssue = lighterModeIssue(pair, draft.mode, draft.makerLeg);
+  if (modeIssue) return { pair, isLegacy, error: modeIssue };
   if (isLegacy) {
     if (market.short.venue !== draft.short || market.gate.venue !== 'GATE' ||
         (market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE')) ||
@@ -2142,12 +2149,13 @@ export function historyModeLabel(pair: {
   return pair.fokRepair === 'partial' ? base + ' · 含 FOK 补对冲' : base;
 }
 
-type RecoveryMode = 'generic' | 'prior' | 'none';
+type RecoveryMode = 'generic' | 'restore' | 'prior' | 'none';
 
 // 旧任务的自动核对授权不包含通用残腿处理。展示已有任务时只认本次确认窗口的授权。
-export function jobRecovery(job: Job, now: number, recovering: boolean): RecoveryMode {
+export function jobRecovery(job: Job, now: number, recovering: boolean, binding?: string): RecoveryMode {
   if ((!recovering && job.status !== 'running') || job.stopRequested || !job.autoResume ||
       job.autoResume.until !== job.validUntil || !(now < job.validUntil) || !canAutoResume(job.plan)) return 'none';
+  if (binding && closeRestoreGrant(job, binding)) return 'restore';
   return !isLegacyExecution(job.plan) && job.autoResume.generic === true ? 'generic' : 'prior';
 }
 
@@ -2160,7 +2168,10 @@ export function genericResidualRule(plan: Plan) {
 function recoverySummary(plan: Plan, mode: RecoveryMode) {
   if (mode === 'none' || !canAutoResume(plan)) return [];
   const residual = !isLegacyExecution(plan) ? mode === 'generic' ? genericResidualRule(plan) : '出现单腿时停下转人工。'
-    : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。' : '出现单腿时只减仓平掉。';
+    : plan.action === 'open' ? '出现单腿先按滑点上限补齐，连续 3 次补不上再只减仓平掉。'
+    : mode === 'restore' && canRestoreClose(plan)
+      ? '先只减 Binance 空仓。若合约规则明确拒单且零成交，将尝试在 Gate 按差额重新开多，受滑点上限约束。回补占用保证金，可能产生手续费，不计入已平股数。'
+      : '出现单腿时只减仓平掉。';
   return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
 }
 
@@ -2171,8 +2182,14 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
     : { label: '最低价差', admissionOnly: false, hint: '' };
 }
 
+export function makerRepriceHint(plan?: Plan | null, job?: Job) {
+  if (!plan || (job && job.status !== 'running' && !job.autoResume && canRepriceContinuously(plan))) return '';
+  const continuous = job ? hasContinuousReprice(job) : canRepriceContinuously(plan);
+  return continuous ? '，确认撤单且零成交后，在 24 小时授权内持续追价' : '，核实零成交后最多追价 8 次';
+}
+
 export function summary(plan: Plan, exitTriggered = false,
-  { portfolio, recovery = portfolio ? 'generic' : 'prior' }: { portfolio?: State['portfolio']; recovery?: RecoveryMode } = {}) {
+  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job }: { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job } = {}) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -2182,7 +2199,7 @@ export function summary(plan: Plan, exitTriggered = false,
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
     const chase = !plan.dividendMandate && (koreaPair(p) || portfolio)
-      ? '（私有 WS 监测成交，撤余核清后对冲，核实零成交后最多追价 8 次）' : '（单笔最长 45 秒）';
+      ? `（私有 WS 监测成交，撤余核清后对冲${makerRepriceHint(plan, job)}）` : '（单笔最长 45 秒）';
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker
@@ -2197,7 +2214,8 @@ export function summary(plan: Plan, exitTriggered = false,
   }
   const marketHedge = usesMarketHedge(plan);
   return [
-    opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
+    opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short]
+      : (canRestoreClose(plan) && recovery !== 'prior' ? '分批平仓' : '只减平仓') + ' · 卖出 Gate，买入 ' + VENUE[plan.short],
     maker
       ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + (marketHedge ? ' 按实际成交增量立即用市价单对冲（无保护限价）' : ' 按实际成交增量用限价 IOC 对冲')
       : '双腿限价 FOK',

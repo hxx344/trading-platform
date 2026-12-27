@@ -5,6 +5,8 @@
 # rollback with its own check; if it is still cut short, ExecStopPost marks the update as interrupted for the page.
 [Unit]
 Description=统一交易平台：在线更新（页面请求）
+StartLimitIntervalSec=60
+StartLimitBurst=30
 
 [Service]
 Type=oneshot
@@ -15,4 +17,5 @@ ExecStopPost=@NODE@ @APP_DIR@/current/src/service/update-helper.ts --recover --d
 TimeoutStartSec=1800
 # install.sh holds off TERM while it checks the restarted service and rolls back (about 95 s each): let it finish.
 TimeoutStopSec=300
+UMask=0077
 PrivateTmp=yes

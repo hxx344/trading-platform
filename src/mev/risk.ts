@@ -361,3 +361,5 @@ export function gate({ settings, spentTodayWei, requiredWei, walletWei, consecut
 }
 
 export const utcDayStart = (at: number): number => Math.floor(at / 86_400_000) * 86_400_000;
+const BEIJING_OFFSET_MS = 8 * 3_600_000;
+export const beijingDayStart = (at: number): number => utcDayStart(at + BEIJING_OFFSET_MS) - BEIJING_OFFSET_MS;

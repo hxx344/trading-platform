@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { insecurePage } from '../page-transport.ts';
 import { utc } from './MonitorFundingHistory.tsx';
 import {
   AUTO_REFRESH_LABELS, SESSION_STATUS_LABELS, VARIATIONAL_SESSION_ENDPOINT, VARIATIONAL_SESSION_REFRESH_ENDPOINT,
@@ -147,8 +148,10 @@ export function VariationalSessionForm({
 
   const status = view ? shownStatus(view, now) : null;
   const removable = Boolean(allowRemove && endpoints.remove && view?.available && (view.configured || view.canRemove));
+  const insecure = typeof window !== 'undefined' && insecurePage(window.location);
   return <section id={id} className="variational-session" aria-labelledby={`${id}-heading`}>
     <div className="variational-session-heading"><div><h3 id={`${id}-heading`}>{title}</h3><p id={`${id}-help`}>{helpText}</p></div><button type="button" className="variational-session-close" onClick={onClose} aria-label="收起 Var token 表单">收起</button></div>
+    {insecure ? <p className="variational-session-warning" role="status">当前页面通过未加密的明文 HTTP 打开（非本机回环或 Tailscale 隧道），粘贴的会话 token 在传输途中可能被截获。建议改用 HTTPS、SSH 端口转发或 Tailscale 访问后再填写。</p> : null}
     <div className="variational-session-status" aria-live="polite">
       {view && status ? <>
         <p>{view.available ? SESSION_STATUS_LABELS[status] : '当前环境无法更新会话'}</p>

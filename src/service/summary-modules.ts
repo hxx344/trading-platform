@@ -1,9 +1,11 @@
 // The oil and options sections of the scheduled summary card. They take only what the modules' pages already read
 // (the oil account snapshots and the executor's job table, the options engine's state view): no venue request, and
 // nothing here starts, recovers or settles anything.
+import { DatabaseSync } from 'node:sqlite';
 import type { SummaryModule } from './summary.ts';
 import { VENUE_NAMES, type Venue } from '../contracts.ts';
 import { POSITIONS_READ_MS } from '../dual-leg/read-timing.ts';
+import { readIncrementalJobCounts } from '../legs/job-history.ts';
 import { ACTIVE_STATUSES, type TaskStatus } from '../options/engine.ts';
 import { OPTIONS_RECONCILE_MS, OPTIONS_START_REASONS, type OptionsStartReason } from './options.ts';
 
@@ -23,6 +25,7 @@ interface JobsDb { prepare(sql: string): { get(): unknown } }
 
 /** Unfinished jobs and attention jobs nobody has acknowledged; the two jobs of a four-leg group count once. */
 export function oilJobCounts(db: JobsDb): { unfinished: number; review: number } {
+  if (db instanceof DatabaseSync) return readIncrementalJobCounts(db);
   const count = (where: string) => (db.prepare(`SELECT COUNT(DISTINCT COALESCE(json_extract(json, '$.group.id'), id)) AS count FROM jobs WHERE ${where}`).get() as { count: number }).count;
   return { unfinished: count('final = 0'), review: count("status = 'attention' AND json_extract(json, '$.acknowledgedAt') IS NULL") };
 }

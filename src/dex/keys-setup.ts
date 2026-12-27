@@ -8,7 +8,7 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, openSync, readF
 import { randomBytes } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { KEY_VENUES, configuredVenues, decodeDexKeysFile, encodeDexKeys, parseEntropyAccount, parseLighterAccount, type DexAccounts, type KeyVenue } from './keys.ts';
+import { KEY_VENUES, configuredVenues, decodeDexKeysFile, encodeDexKeys, normalizeLighterAccountIndices, parseEntropyAccount, parseLighterAccount, type DexAccounts, type KeyVenue, type LighterAccountConfig } from './keys.ts';
 
 const NAMES: Record<KeyVenue, string> = { lighter: 'Lighter', rh: 'Lighter RH', entropy: 'Entropy', xyz: 'XYZ', entropy_scalp: 'Entropy 剥头皮' };
 const FILE_LIMIT = 16 * 1024;
@@ -29,12 +29,25 @@ export function parseKeysInput(text: string): Partial<Record<KeyVenue, string | 
 
 const shape = (accounts: DexAccounts): string => JSON.stringify(KEY_VENUES.map(venue => accounts[venue] ?? null));
 
+function parseLighterSetupInput(raw: string, name: string, existing?: LighterAccountConfig): LighterAccountConfig {
+  if (raw.includes(',')) {
+    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+    const indices = normalizeLighterAccountIndices(parts, name, { allowNumericString: true });
+    return indices.length > 1 ? { accountIndex: indices[0]!, accountIndices: indices } : { accountIndex: indices[0]! };
+  }
+  const parsed = parseLighterAccount(raw, name);
+  if (existing?.accountIndices && existing.accountIndices.length > 1 && existing.accountIndex === parsed.accountIndex) {
+    return { accountIndex: parsed.accountIndex, accountIndices: [...existing.accountIndices] };
+  }
+  return parsed;
+}
+
 export function planKeys(existing: DexAccounts, input: Partial<Record<KeyVenue, string | null | 'none'>>): { accounts: DexAccounts; changed: boolean; summary: string } {
   const accounts: DexAccounts = { ...existing };
   for (const venue of ['lighter', 'rh'] as const) {
     const value = input[venue] ?? null;
     if (value === 'none') delete accounts[venue];
-    else if (value !== null) accounts[venue] = parseLighterAccount(value, NAMES[venue]);
+    else if (value !== null) accounts[venue] = parseLighterSetupInput(value, NAMES[venue], existing[venue]);
   }
   for (const venue of ['entropy', 'xyz', 'entropy_scalp'] as const) {
     const value = input[venue] ?? null;

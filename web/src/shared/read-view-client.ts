@@ -1,6 +1,7 @@
 import { READ_BASE, READ_VERSION, ReadViewCache, readVersion, restoreView, versionLength, type ReadView } from '../../../src/read-view.ts';
 
 const views = new ReadViewCache();
+const parsedViews = new WeakMap<ReadView, unknown>();
 const pending = new Map<string, { readers: number; latest: number; revision: number }>();
 let fallbackSha256: Promise<(data: Uint8Array) => string> | null = null;
 
@@ -65,11 +66,14 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
   }
 }
 
-async function decodeView<T>(response: Response, base: ReadView | undefined, version: string | null, from: string | null) {
+async function decodeView<T>(response: Response, base: ReadView | undefined, version: string | null, from: string | null): Promise<{ text: string; data: T; reusedBase?: ReadView }> {
   const length = versionLength(version);
   let text: string;
   if (response.status === 204) {
     if (!base || from !== null || version !== base.version) throw Error('缺少已核对的数据版本');
+    if (version !== null && length !== base.text.length) throw Error('数据版本无效');
+    const cached = parsedViews.get(base);
+    if (cached !== undefined) return { text: base.text, data: cached as T, reusedBase: base };
     text = base.text;
   } else if (from !== null) {
     if (!base || base.version !== from || length < 0) throw Error('缺少增量数据对应的版本');
@@ -127,8 +131,15 @@ export async function readDisplayView<T>(key: string, request: (known: string) =
       }
       if (decoded) {
         if (group.latest === order) {
-          if (version) views.set(key, { version, text: decoded.text });
-          else views.delete(key);
+          if (version) {
+            const record = decoded.reusedBase && decoded.reusedBase.version === version && decoded.reusedBase.text === decoded.text
+              ? decoded.reusedBase
+              : { version, text: decoded.text };
+            parsedViews.set(record, decoded.data);
+            views.set(key, record);
+          } else {
+            views.delete(key);
+          }
         }
         return decoded.data;
       }

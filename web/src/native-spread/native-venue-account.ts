@@ -369,3 +369,56 @@ export function classifyNativeAccountWriteFailure(
   }
   return { expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true };
 }
+
+export type NativeAccountBusy = 'loading' | 'saving' | 'removing' | null;
+
+const BUSY_REASON: Record<Exclude<NativeAccountBusy, null>, string> = {
+  loading: '正在读取账户状态，请稍候',
+  saving: '正在核实并保存账户，请稍候',
+  removing: '正在移除账户，请稍候',
+};
+
+/** 动态生成原生跨所账户「核实并保存」禁用态阻断原因（P2-15）。 */
+export function nativeAccountSaveDisabledReason({
+  busy,
+  view,
+  managed,
+  needsReload,
+  filled,
+  missingLabels,
+}: {
+  busy: NativeAccountBusy;
+  view: { available: boolean } | null;
+  managed: boolean;
+  needsReload: boolean;
+  filled: boolean;
+  missingLabels?: readonly string[];
+}): string | undefined {
+  if (busy !== null) return BUSY_REASON[busy];
+  if (managed) return '当前账户由执行账户配置托管，无需在此保存';
+  if (needsReload) return '上次操作结果未确认或读取失败，请先点击“刷新状态”';
+  if (!view) return '尚未读取账户状态，请先点击“刷新状态”';
+  if (!view.available) return '当前环境无法配置该交易所账户';
+  if (!filled) {
+    return missingLabels && missingLabels.length > 0
+      ? `请先填写必填项：${missingLabels.join('、')}`
+      : '请先完整填写所有必填凭据';
+  }
+  return undefined;
+}
+
+export function nativeAccountReloadDisabledReason(busy: NativeAccountBusy): string | undefined {
+  return busy !== null ? BUSY_REASON[busy] : undefined;
+}
+
+export function nativeAccountRemoveDisabledReason({
+  busy,
+  needsReload,
+}: {
+  busy: NativeAccountBusy;
+  needsReload: boolean;
+}): string | undefined {
+  if (busy !== null) return BUSY_REASON[busy];
+  if (needsReload) return '上次操作结果未确认，请先点击“刷新状态”核对后再移除';
+  return undefined;
+}

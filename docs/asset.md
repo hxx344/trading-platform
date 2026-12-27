@@ -566,3 +566,9 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 
 - **问题与修复（`src/asset/sources/rh-lighter.ts`）**：`readRhLighterSnapshot` 在启动共享 `load()` 前先检查 `signal?.aborted`（已中止则立即拒绝、不发请求），并为共享 `current.pending` 挂载 `.catch(() => {})`，确保单个调用方在途取消后若后台共享读取失败，绝不触发未捕获拒绝（`unhandledRejection`）导致进程异常退出。
 - **测试与回滚**：见 `test/asset-sources-rh-lighter.test.ts`（预中止零请求与在途取消后台 503 零 `unhandledRejection` 及后续恢复回归）。无库表或配置迁移，可无损回滚至 `v0.327.0` / `v0.326.1`。
+
+### HyperCore 热备盾统一保证金/HIP-3/逐仓追保适配与每日波动出金归因去重（2026-12-27，R2，回滚版本 `v0.392.1`）
+
+- **HyperCore 热备盾账户抽象、HIP-3 与逐仓追保（`src/asset/spot-shield-guardian.ts`）**：`readHyperCoreSpotShield` 并发读取 `userAbstraction` 与 `perpDexs` 下各 HIP-3 永续账本（计入 `xyz:HYPE` / `io:HYPE` 等 HIP-3 HYPE 空单与强平缓冲）；`unifiedAccount` / `portfolioMargin` 共享保证金模式下全仓腿不再建议无效的 `usdClassTransfer (Spot -> Perp)` 或误发 L1 内部划转告警；`isolated` 逐仓空腿明确给出 `updateIsolatedMargin` 追加保证金提示，且 `projectedLiqBufferPct` 仅按实际分配给最紧腿的追保额计算。
+- **每日波动出金台账归因不重复扣减（`src/asset/daily-changes.ts`）**：校准净值变动 `change = after.adjusted - before.adjusted` 已加回 `withdrawnChange`，`attribution.unexplained` 不再二次扣减 `withdrawnChange`；若 `cashFlows` 同时登记了同区间外部负向流出，仅扣减超出正向 `withdrawnChange` 的未覆盖部分，避免双重扣减或双重加回。
+- **验证与回滚**：覆盖 `test/research-quant-audit-fixes.test.ts`、`test/asset-hyperlend-spot-shield.test.ts`、`test/asset-daily-changes.test.ts`。不改动 `asset.sqlite` 表结构与配置契约，可无损回滚至 `v0.392.1`（兼容 `v0.391.2`）。

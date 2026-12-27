@@ -439,7 +439,9 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           const active = orders.filter(x => x.venue === 'bitget' && (x.status === 'live' || x.status === 'partially_filled'));
           return ok({ list: [...foreign, ...active.map(utaFields)] });
         }
-        if (p === '/api/v3/trade/unfilled-strategy-orders') return ok((cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })));
+        if (p === '/api/v3/trade/unfilled-strategy-orders') {
+          return ok({ list: (cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })) });
+        }
         if (p === '/api/v3/trade/place-order' && method === 'POST') {
           const body = JSON.parse(bodyText);
           const market = body.orderType === 'market';

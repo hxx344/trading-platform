@@ -789,6 +789,7 @@ test('P1-2 / P2-2 / P2-4：未启用定时手工备份 36h/35d 不误报、--dis
   assert.equal(sent.length, 1);
 
   // 3. P2-4: Both local and remote stale simultaneously -> remote alert MUST NOT claim "仅异地同步异常"
+  clock.now += 48 * HOUR_MS;
   const oldAt = iso(clock.now - 48 * HOUR_MS);
   writeJson(statusFile, makeHealthyStatus(clock.now, {
     local: {

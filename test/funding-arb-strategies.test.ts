@@ -1173,30 +1173,32 @@ test('R3 复核回归 [P1-2]：portfolio-allocation 期现合成腿 BigInt 缩�
     });
     assert.ok(state.rows.length >= 1);
 
-    // 1) 精确资本占用 = $10,000 * (1 + 1/10 + 12/100) = $12,200：预算 $12,200 恰好 1 槽位，$12,199.99 为 0 槽位
+    // 1) 按单账户真实职责拆分：合成现货户 $10,000 * (1 + 12/100) = $11,200，配对永续空头户 $10,000 / 10 = $1,000（合计 $12,200，消除双计）
     const exactBudgets: FundingBudget[] = [
-      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '12200', notionalLimit: '50000', blocked: [] },
-      { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '15000', notionalLimit: '50000', blocked: [] },
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '11200', notionalLimit: '50000', blocked: [] },
+      { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '1000', notionalLimit: '50000', blocked: [] },
     ];
     const allocExact = allocateFunding(state.rows, exactBudgets, state.query, 4, true, NOW);
-    assert.equal(allocExact.limits[0], 1, '$12,200 预算按 S^3/S^3 BigInt 约分应恰好算得 1 个 91/9+12%盾期现槽位');
+    assert.equal(allocExact.limits[0], 1, '$11,200 现货户预算恰好算得 1 个 100%现+12%盾槽位');
+    assert.equal(allocExact.limits[1], 1, '$1,000 永续户预算按 perpLeverage=10x 恰好算得 1 个配对空头槽位');
+    assert.deepEqual(allocExact.capitalUsed, [11_200, 1_000]);
     assert.equal(allocExact.allocations.length, 1, 'estimates=true 下应成功分配 hl-staked <-> hyperliquid 期现套利对');
     assert.equal(allocExact.allocations[0]!.row.longVenue, 'hl-staked');
     assert.equal(allocExact.allocations[0]!.row.shortVenue, 'hyperliquid');
     assert.equal(allocExact.allocations[0]!.canDraft, false, '未核实多档深度的期现合成腿绝不可开放原生自动下单草稿');
 
-    // 2) 差 $0.01 不足资本占用时（$12,199.99 < $12,200）必须严格为 0 槽位、0 分配（失败路径）
+    // 2) 差 $0.01 不足单户职责本金时（现货 $11,199.99 < $11,200 或空头 $999.99 < $1,000）必须严格为 0 槽位、0 分配（失败路径）
     const shortBudgets: FundingBudget[] = [
-      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '12199.99', notionalLimit: '50000', blocked: [] },
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '11199.99', notionalLimit: '50000', blocked: [] },
       { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '15000', notionalLimit: '50000', blocked: [] },
     ];
     const allocShort = allocateFunding(state.rows, shortBudgets, state.query, 4, true, NOW);
     assert.equal(allocShort.limits[0], 0);
     assert.equal(allocShort.allocations.length, 0);
 
-    // 3) 预算 $24,400 且名义上限 $25,000 时应算得 2 槽位；关闭 estimates=false 时未核实深度的期现腿不进入实盘已核实分配
+    // 3) 预算 $22,400 且名义上限 $25,000 时应算得 2 槽位；关闭 estimates=false 时未核实深度的期现腿不进入实盘已核实分配
     const doubleBudgets: FundingBudget[] = [
-      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '24400', notionalLimit: '25000', blocked: [] },
+      { id: 'b-staked', label: 'HL Staked', venue: 'hl-staked', native: false, budget: '22400', notionalLimit: '25000', blocked: [] },
       { id: 'b-hl', label: 'HL Perp', venue: 'hyperliquid', native: false, budget: '30000', notionalLimit: '25000', blocked: [] },
     ];
     const allocVerifiedOnly = allocateFunding(state.rows, doubleBudgets, state.query, 4, false, NOW);

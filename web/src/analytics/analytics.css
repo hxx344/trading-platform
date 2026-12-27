@@ -64,6 +64,12 @@ table.data.an-exec-table{min-width:920px}
 .an-pvl-cell{display:flex;flex-direction:column;gap:2px;font-family:var(--font-mono);font-size:.71875rem;min-width:138px}
 .an-note-cell{max-width:260px;font-size:.71875rem;color:var(--text-secondary);line-height:1.45;overflow-wrap:anywhere}
 .an-tfoot-row td{border-top:2px solid var(--surface-5);background:var(--surface-1);font-weight:650}
+.an-tfoot-subrow td{border-top:1px dashed var(--surface-4);background:var(--surface-1);color:var(--text-secondary);font-size:.71875rem}
+.an-sort-btn{display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;border:0;padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer;white-space:nowrap}
+.an-sort-btn:hover{color:var(--text-primary)}
+.an-sort-btn.active{color:var(--accent);font-weight:600}
+.an-readout-badge{display:inline-flex;align-items:center;padding:1px 6px;border-radius:var(--radius-pill);border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-secondary);font-size:.6875rem}
+.an-readout-badge.inspecting{border-color:var(--accent-border);background:var(--accent-subtle);color:var(--accent)}
 
 /* 口径与缺失数据源说明 */
 .an-notes-list{display:flex;flex-direction:column;gap:6px;padding:var(--space-md) 14px;font-size:.75rem;color:var(--text-secondary);line-height:1.55}

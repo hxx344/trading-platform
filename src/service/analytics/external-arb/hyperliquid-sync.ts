@@ -340,6 +340,7 @@ function parseHlPortfolioSnapshot(
 interface ParsedClearinghouseSlice {
   ok: boolean;
   accountValueUsd: number;
+  unrealizedPnlUsd: number;
   longUsd: number;
   shortUsd: number;
   positions: Array<{
@@ -351,39 +352,44 @@ interface ParsedClearinghouseSlice {
   }>;
 }
 
+const HL_SHARED_ABSTRACTION_MODES = new Set(['unifiedAccount', 'portfolioMargin']);
+
 function parseHlClearinghouseState(raw: unknown): ParsedClearinghouseSlice {
   if (Array.isArray(raw) && raw.length === 0) {
-    return { ok: true, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    return { ok: true, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
   }
   if (!isObj(raw) || 'error' in raw) {
-    return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    return { ok: false, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
   }
   const summary = isObj(raw.marginSummary) ? raw.marginSummary : (isObj(raw.crossMarginSummary) ? raw.crossMarginSummary : null);
   const accountValueUsd = summary ? (parseDecimalNum(summary.accountValue) ?? 0) : 0;
   if (raw.assetPositions !== undefined && !Array.isArray(raw.assetPositions)) {
-    return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+    return { ok: false, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
   }
+  let unrealizedPnlUsd = 0;
   let longUsd = 0;
   let shortUsd = 0;
   const positions: ParsedClearinghouseSlice['positions'] = [];
   for (const item of (raw.assetPositions ?? []) as unknown[]) {
     if (!isObj(item)) {
-      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+      return { ok: false, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
     }
     const pos = isObj(item.position) ? item.position : item;
     const coin = strOrNull(pos.coin);
     const szi = parseDecimalNum(pos.szi);
     if (!coin || szi === null) {
-      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+      return { ok: false, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
     }
     if (szi === 0) continue;
+    const upnl = parseDecimalNum(pos.unrealizedPnl);
+    if (upnl !== null) unrealizedPnlUsd += upnl;
     const posVal = parseDecimalNum(pos.positionValue);
     const entryPx = parseDecimalNum(pos.entryPx);
     const notionalUsd = posVal !== null
       ? Math.abs(posVal)
       : (entryPx !== null ? Math.abs(szi * entryPx) : null);
     if (notionalUsd === null || !Number.isFinite(notionalUsd)) {
-      return { ok: false, accountValueUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
+      return { ok: false, accountValueUsd: 0, unrealizedPnlUsd: 0, longUsd: 0, shortUsd: 0, positions: [] };
     }
     if (szi > 0) longUsd += notionalUsd;
     else shortUsd += notionalUsd;
@@ -398,7 +404,7 @@ function parseHlClearinghouseState(raw: unknown): ParsedClearinghouseSlice {
       impliedPx,
     });
   }
-  return { ok: true, accountValueUsd, longUsd, shortUsd, positions };
+  return { ok: true, accountValueUsd, unrealizedPnlUsd, longUsd, shortUsd, positions };
 }
 
 interface RawSpotBalanceEntry {
@@ -463,7 +469,7 @@ function parseHlOpenOrders(raw: unknown): { ok: boolean; count: number; restingN
   return { ok: true, count, restingNotionalUsd };
 }
 
-function parseSpotPricesFromMetaCtxs(raw: unknown): Map<string, number> {
+export function parseSpotPricesFromMetaCtxs(raw: unknown): Map<string, number> {
   const map = new Map<string, number>();
   if (!Array.isArray(raw) || raw.length < 2 || !isObj(raw[0]) || !Array.isArray(raw[1])) return map;
   const meta = raw[0];
@@ -476,17 +482,40 @@ function parseSpotPricesFromMetaCtxs(raw: unknown): Map<string, number> {
       }
     }
   }
+  // Hyperliquid spotMetaAndAssetCtxs 的 ctxs 以 ctx.coin（交易对名，如 @107 / PURR/USDC）为键，顺序不一定与 universe 下标对齐；
+  // 同一 token 存在多个 USDC 市场时优先取 isCanonical === true，其次取 24h 成交额最大者（与 asset/sources/hyperliquid.ts 对齐）。
+  const ctxByCoin = new Map<string, Record<string, unknown>>();
+  for (const item of ctxs) {
+    if (isObj(item) && typeof item.coin === 'string' && item.coin.trim() !== '') {
+      ctxByCoin.set(item.coin.trim(), item);
+    }
+  }
+  const bestByName = new Map<string, { px: number; canonical: boolean; volume: number }>();
   if (Array.isArray(meta.universe)) {
-    for (let i = 0; i < meta.universe.length && i < ctxs.length; i++) {
+    for (let i = 0; i < meta.universe.length; i++) {
       const u = meta.universe[i];
-      const ctx = ctxs[i];
-      if (!isObj(u) || !isObj(ctx) || !Array.isArray(u.tokens) || u.tokens.length < 2) continue;
-      if (u.tokens[1] === 0 && typeof u.tokens[0] === 'number') {
-        const name = tokensByIdx.get(u.tokens[0]);
-        const px = parseDecimalNum(ctx.midPx ?? ctx.markPx);
-        if (name && px !== null && px > 0) map.set(name, px);
+      if (!isObj(u) || !Array.isArray(u.tokens) || u.tokens.length < 2) continue;
+      if (u.tokens[1] !== 0 || typeof u.tokens[0] !== 'number') continue;
+      const name = tokensByIdx.get(u.tokens[0]);
+      if (!name) continue;
+      const pairName = typeof u.name === 'string' && u.name.trim() !== '' ? u.name.trim() : null;
+      const ctx = pairName !== null
+        ? (ctxByCoin.get(pairName)
+          ?? (ctxByCoin.size === 0 && i < ctxs.length && isObj(ctxs[i]) && typeof ctxs[i]!.coin !== 'string' ? ctxs[i] as Record<string, unknown> : undefined))
+        : (ctxByCoin.size === 0 && i < ctxs.length && isObj(ctxs[i]) && typeof ctxs[i]!.coin !== 'string' ? ctxs[i] as Record<string, unknown> : undefined);
+      if (!isObj(ctx)) continue;
+      const px = parseDecimalNum(ctx.midPx ?? ctx.markPx);
+      if (px === null || px <= 0) continue;
+      const canonical = u.isCanonical === true;
+      const volume = parseDecimalNum(ctx.dayNtlVlm) ?? 0;
+      const prev = bestByName.get(name);
+      if (!prev || (canonical && !prev.canonical) || (canonical === prev.canonical && volume > prev.volume)) {
+        bestByName.set(name, { px, canonical, volume });
       }
     }
+  }
+  for (const [name, entry] of bestByName) {
+    map.set(name, entry.px);
   }
   return map;
 }
@@ -912,9 +941,10 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
         const perpImpliedPx = new Map<string, number>();
         const perpShortByUnderlying = new Map<string, { perpCoin: string; shortUsd: number }>();
 
-        const recordClearinghouse = (parsed: ParsedClearinghouseSlice, isHip3: boolean) => {
-          if (isHip3) hip3EquityUsd += parsed.accountValueUsd;
-          else mainPerpEquityUsd += parsed.accountValueUsd;
+        const recordClearinghouse = (parsed: ParsedClearinghouseSlice, isHip3: boolean, deduplicateSpotMirror: boolean) => {
+          const equityContribution = deduplicateSpotMirror ? parsed.unrealizedPnlUsd : parsed.accountValueUsd;
+          if (isHip3) hip3EquityUsd += equityContribution;
+          else mainPerpEquityUsd += equityContribution;
           liveLongUsd += parsed.longUsd;
           liveShortUsd += parsed.shortUsd;
           for (const pos of parsed.positions) {
@@ -931,13 +961,15 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
           }
         };
 
-        // 5b. 主账户：clearinghouseState(主盘 + HIP-3 xyz/io/para) + spotClearinghouseState + openOrders
+        // 5b. 主账户：clearinghouseState(主盘 + HIP-3 xyz/io/para) + spotClearinghouseState + userAbstraction + openOrders
         const readAccountState = async (
           userAddr: string,
           isMaster: boolean,
           embedded?: Record<string, unknown>,
         ): Promise<boolean> => {
           let acctOk = true;
+          const acctClearinghouses: Array<{ parsed: ParsedClearinghouseSlice; isHip3: boolean }> = [];
+          const acctSpotBalances: RawSpotBalanceEntry[] = [];
 
           if (!isMaster) {
             if (subPacing > 0) await sleep(subPacing, signal);
@@ -969,14 +1001,14 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
           if (embedded && isObj(embedded.clearinghouseState)) {
             const parsed = parseHlClearinghouseState(embedded.clearinghouseState);
             if (!parsed.ok) acctOk = false;
-            else recordClearinghouse(parsed, false);
+            else acctClearinghouses.push({ parsed, isHip3: false });
           } else {
             if (subPacing > 0) await sleep(subPacing, signal);
             try {
               const chRaw = await postHl({ type: 'clearinghouseState', user: userAddr }, fetcher, signal);
               const parsed = parseHlClearinghouseState(chRaw);
               if (!parsed.ok) acctOk = false;
-              else recordClearinghouse(parsed, false);
+              else acctClearinghouses.push({ parsed, isHip3: false });
             } catch (err) {
               if (err instanceof HyperliquidRateLimitError) throw err;
               acctOk = false;
@@ -991,7 +1023,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
             if (embeddedHip3 && dex in embeddedHip3) {
               const parsed = parseHlClearinghouseState(embeddedHip3[dex]);
               if (!parsed.ok) acctOk = false;
-              else recordClearinghouse(parsed, true);
+              else acctClearinghouses.push({ parsed, isHip3: true });
               continue;
             }
             if (subPacing > 0) await sleep(subPacing, signal);
@@ -999,7 +1031,7 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
               const dexRaw = await postHl({ type: 'clearinghouseState', user: userAddr, dex }, fetcher, signal);
               const parsed = parseHlClearinghouseState(dexRaw);
               if (!parsed.ok) acctOk = false;
-              else recordClearinghouse(parsed, true);
+              else acctClearinghouses.push({ parsed, isHip3: true });
             } catch (err) {
               if (err instanceof HyperliquidRateLimitError) throw err;
               acctOk = false;
@@ -1010,19 +1042,54 @@ export async function syncHyperliquidAddress(opts: HyperliquidSyncOptions): Prom
           if (embedded && isObj(embedded.spotClearinghouseState)) {
             const sp = parseHlSpotClearinghouseState(embedded.spotClearinghouseState);
             if (!sp.ok) acctOk = false;
-            else allSpotBalances.push(...sp.balances);
+            else acctSpotBalances.push(...sp.balances);
           } else {
             if (subPacing > 0) await sleep(subPacing, signal);
             try {
               const spRaw = await postHl({ type: 'spotClearinghouseState', user: userAddr }, fetcher, signal);
               const sp = parseHlSpotClearinghouseState(spRaw);
               if (!sp.ok) acctOk = false;
-              else allSpotBalances.push(...sp.balances);
+              else acctSpotBalances.push(...sp.balances);
             } catch (err) {
               if (err instanceof HyperliquidRateLimitError) throw err;
               acctOk = false;
             }
           }
+
+          // userAbstraction：unifiedAccount / portfolioMargin 将全部余额留在 spotClearinghouseState，
+          // 主盘与各 HIP-3 clearinghouseState.marginSummary.accountValue 会重复回显同一份共享现货抵押品，必须去重以免稀释潜在杠杆分母。
+          let sharedAbstraction = false;
+          if (embedded && typeof embedded.userAbstraction === 'string') {
+            sharedAbstraction = HL_SHARED_ABSTRACTION_MODES.has(embedded.userAbstraction.trim());
+          } else {
+            const nonZeroSlices = acctClearinghouses.filter(c => Math.abs(c.parsed.accountValueUsd) > 1e-6).length
+              + (acctSpotBalances.length > 0 ? 1 : 0);
+            if (isMaster || nonZeroSlices >= 2) {
+              if (subPacing > 0) await sleep(subPacing, signal);
+              try {
+                const modeRaw = await postHl({ type: 'userAbstraction', user: userAddr }, fetcher, signal);
+                if (isObj(modeRaw) && 'error' in modeRaw) {
+                  acctOk = false;
+                } else if (typeof modeRaw === 'string') {
+                  sharedAbstraction = HL_SHARED_ABSTRACTION_MODES.has(modeRaw.trim());
+                }
+              } catch (err) {
+                if (err instanceof HyperliquidRateLimitError) throw err;
+                acctOk = false;
+              }
+            }
+          }
+
+          const hasSpotBalances = acctSpotBalances.length > 0;
+          let keptPrimaryFallback = false;
+          for (const { parsed, isHip3 } of acctClearinghouses) {
+            const deduplicateSpotMirror = sharedAbstraction && (hasSpotBalances || keptPrimaryFallback);
+            if (sharedAbstraction && !hasSpotBalances && !keptPrimaryFallback && Math.abs(parsed.accountValueUsd) > 1e-6) {
+              keptPrimaryFallback = true;
+            }
+            recordClearinghouse(parsed, isHip3, deduplicateSpotMirror);
+          }
+          allSpotBalances.push(...acctSpotBalances);
 
           // frontendOpenOrders（实时马丁挂单炸弹扫描：主盘 + HIP-3 xyz/io/para 全子盘，剔除 reduceOnly 减仓单）
           const openOrderDexes: Array<string | null> = [null, ...HL_HIP3_DEXES];

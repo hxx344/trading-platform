@@ -25,7 +25,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   db: Store['db'];
   connectors: readonly VenueConnector[];
   environment: Environment;
-  executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'recentJobStatuses' | 'retired'>;
+  executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'recentJobs' | 'recentJobStatuses' | 'retired'>;
   pairExecution: Core['pairExecution'];
   createNativeRules?: typeof CreateNativeRules;
   checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: Action) => void;
@@ -298,19 +298,16 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     };
   }
   function nativeStateView() {
-    const rows = db.prepare(`SELECT id FROM jobs WHERE id IN
-      (SELECT id FROM jobs INDEXED BY jobs_unfinished WHERE final=0 UNION SELECT job_id FROM locks) AND json_extract(json,'$.market')='native'
-      UNION SELECT id FROM (SELECT id FROM jobs WHERE json_extract(json,'$.market')='native' ORDER BY created_at DESC,rowid DESC LIMIT 20)`).all();
+    const jobs = executor.recentJobs(20, 'native');
     const activeVenues = [...byVenue.keys()].filter(venue => nativeRules && pairExecution.boundAccount(venue) && pairExecution.venueAvailable(venue));
     const rules = nativeRules?.view() ?? [];
     return {
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
-      jobs: rows.map(row => {
-        const job = jobView(String(row.id));
+      jobs: jobs.map(job => {
         const waiting = rules.some(rule => !rule.stopping && rule.lastJob === job.id && (rule.phase === 'waiting' || rule.phase === 'holding'));
         return waiting ? { ...job, ruleWaiting: true } : job;
-      }).sort((a, b) => b.createdAt - a.createdAt),
+      }),
       portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
       adl: adlGuard?.view() ?? { enabled: false, pendingReviewCount: 0, incidents: [] },
     };

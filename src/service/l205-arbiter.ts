@@ -87,6 +87,8 @@ export interface L205NormalizedKey {
 export interface L205Claim {
   /** 可选子模块（如 oil 提供方内的 hynix / goldoil）；缺省沿用提供方 module。 */
   readonly module?: L205ModuleKey;
+  /** 可选同域独立子账本标识（如 exdiv-arb 主库与 exdiv-bitget-koru 四腿子库双向互锁，禁止自豁免吞仓）。 */
+  readonly subOwner?: string;
   readonly venue: string;
   /** 账户键或 '*'（通配同场所全部账户）。 */
   readonly accountKey: string;
@@ -101,6 +103,13 @@ export interface L205AffectedAccount {
   readonly accountKey: string;
 }
 
+export interface L205SubProviderStatus {
+  readonly subOwner: string;
+  readonly status: 'ok' | 'degraded' | 'unknown';
+  readonly error?: string | null;
+  readonly affectedAccounts?: readonly L205AffectedAccount[];
+}
+
 export interface L205ProviderReading {
   readonly status: 'ok' | 'degraded' | 'unknown';
   readonly claims: readonly L205Claim[];
@@ -110,6 +119,8 @@ export interface L205ProviderReading {
    * 省略或为空时按全局 fail-closed 拦截全部账户与标的。
    */
   readonly affectedAccounts?: readonly L205AffectedAccount[];
+  /** 可选同域独立子账本健康度（用于在共享对外 module 时防止跨子库自豁免）。 */
+  readonly subStatuses?: readonly L205SubProviderStatus[];
 }
 
 export interface L205ClaimProvider {
@@ -480,11 +491,19 @@ interface NormalizedClaimEntry {
   readonly providerModule: L205DomainKey;
   readonly covers: ReadonlySet<L205ModuleKey>;
   readonly module: L205ModuleKey;
+  readonly subOwner?: string;
   readonly venue: string;
   readonly accountKey: string;
   readonly symbol: string;
   readonly kind: L205ClaimKind;
   readonly reason: string;
+}
+
+interface NormalizedSubProviderStatus {
+  readonly subOwner: string;
+  readonly status: 'ok' | 'degraded' | 'unknown';
+  readonly error: string | null;
+  readonly affectedAccounts: readonly L205AffectedAccount[];
 }
 
 interface EvaluatedProvider {
@@ -494,6 +513,7 @@ interface EvaluatedProvider {
   readonly error: string | null;
   readonly affectedAccounts: readonly L205AffectedAccount[];
   readonly scopedAccounts: readonly L205AffectedAccount[];
+  readonly subStatuses: readonly NormalizedSubProviderStatus[];
   readonly claims: readonly NormalizedClaimEntry[];
 }
 
@@ -745,6 +765,7 @@ export class L205Arbiter {
             error: `L205 提供方 ${provider.module} 返回结构无效（fail-closed）`,
             affectedAccounts: [],
             scopedAccounts,
+            subStatuses: [],
             claims: [],
           });
           continue;
@@ -754,6 +775,16 @@ export class L205Arbiter {
           const a = normalizeL205AccountKey(v, item.accountKey);
           return { venue: v, accountKey: a };
         });
+        const subStatuses: NormalizedSubProviderStatus[] = (reading.subStatuses ?? []).map(sub => ({
+          subOwner: sub.subOwner,
+          status: sub.status,
+          error: sub.error ? sanitizeL205Reason(sub.error) : null,
+          affectedAccounts: (sub.affectedAccounts ?? []).map(item => {
+            const v = normalizeL205Venue(item.venue);
+            const a = normalizeL205AccountKey(v, item.accountKey);
+            return { venue: v, accountKey: a };
+          }),
+        }));
         const claims: NormalizedClaimEntry[] = [];
         for (const raw of reading.claims) {
           const v = normalizeL205Venue(raw.venue);
@@ -765,6 +796,7 @@ export class L205Arbiter {
               providerModule: provider.module,
               covers,
               module: raw.module && isL205ModuleKey(raw.module) ? raw.module : provider.module,
+              ...(raw.subOwner ? { subOwner: raw.subOwner } : {}),
               venue: v,
               accountKey: a,
               symbol: '*',
@@ -777,6 +809,7 @@ export class L205Arbiter {
             providerModule: provider.module,
             covers,
             module: raw.module && isL205ModuleKey(raw.module) ? raw.module : provider.module,
+            ...(raw.subOwner ? { subOwner: raw.subOwner } : {}),
             venue: v,
             accountKey: a,
             symbol: s,
@@ -791,6 +824,7 @@ export class L205Arbiter {
           error: reading.error ? sanitizeL205Reason(reading.error) : null,
           affectedAccounts,
           scopedAccounts,
+          subStatuses,
           claims,
         });
       } catch (cause) {
@@ -801,6 +835,7 @@ export class L205Arbiter {
           error: `L205 提供方 ${provider.module} 读取失败（fail-closed）：${sanitizeL205Reason(cause)}`,
           affectedAccounts: [],
           scopedAccounts,
+          subStatuses: [],
           claims: [],
         });
       }
@@ -833,20 +868,43 @@ export class L205Arbiter {
     );
   }
 
+  private subStatusAffectsTarget(
+    sub: NormalizedSubProviderStatus,
+    scopedFallback: readonly L205AffectedAccount[],
+    venue: string,
+    accountKey: string,
+    action: 'open' | 'close' = 'open',
+  ): boolean {
+    if (sub.status === 'ok') return false;
+    if (action === 'close') {
+      const scopes = sub.affectedAccounts.length > 0 ? sub.affectedAccounts : scopedFallback;
+      return scopes.some(scope =>
+        (scope.venue !== '*' || scope.accountKey !== '*')
+        && matchesWildcard(scope.venue, venue)
+        && matchesWildcard(scope.accountKey, accountKey),
+      );
+    }
+    if (sub.affectedAccounts.length === 0) return true;
+    return sub.affectedAccounts.some(scope =>
+      matchesWildcard(scope.venue, venue) && matchesWildcard(scope.accountKey, accountKey),
+    );
+  }
+
   /**
    * 确定性标的冲突仲裁（fail-closed）：
    * - 开仓（默认）：任一其他已注册提供方读取抛错，或对目标账户处于 degraded/unknown 态时直接拒单；
    * - 平仓（action='close'，L084）：仍拦截同账户实际占标与明确共享该账户的异常提供方，但不被无关模块的全局故障阻断；
-   * - 任一其他提供方在归一化键 `(venue, accountKey, symbol)`（含通配 `'*'`）存在占用时直接拒单。
+   * - 任一其他提供方（或同域异 `subOwner` 子账本）在归一化键 `(venue, accountKey, symbol)`（含通配 `'*'`）存在占用时直接拒单。
    */
   checkSymbolConflict(
     requesterModule: L205ModuleKey,
     venue: string,
     accountKey: string,
     symbol: string,
-    options?: { action?: 'open' | 'close' },
+    options?: { action?: 'open' | 'close'; subOwner?: string },
   ): L205ConflictCheckResult {
     const action = options?.action ?? 'open';
+    const subOwner = options?.subOwner;
     const req = buildL205Key(venue, accountKey, symbol);
     if (!req.symbol) {
       return {
@@ -861,7 +919,33 @@ export class L205Arbiter {
     const evaluated = this.evaluateProviders();
     // 先查故障 / 未知态（fail-closed 优先级最高）
     for (const provider of evaluated) {
-      if (provider.covers.has(requesterModule)) continue;
+      if (provider.covers.has(requesterModule)) {
+        if (!subOwner) continue;
+        if (provider.status === 'error') {
+          return {
+            ok: false,
+            blocked: true,
+            failClosed: true,
+            blockerModule: provider.module,
+            blockerKind: 'error',
+            reason: provider.error ?? `L205 安全阻断：${provider.module} 处于 error 状态（fail-closed）`,
+          };
+        }
+        for (const sub of provider.subStatuses) {
+          if (sub.subOwner === subOwner) continue;
+          if (this.subStatusAffectsTarget(sub, provider.scopedAccounts, req.venue, req.accountKey, action)) {
+            return {
+              ok: false,
+              blocked: true,
+              failClosed: true,
+              blockerModule: provider.module,
+              blockerKind: sub.status === 'degraded' ? 'degraded' : 'unknown',
+              reason: sub.error ?? `L205 安全阻断：${provider.module} 子账本处于 ${sub.status} 状态（fail-closed）`,
+            };
+          }
+        }
+        continue;
+      }
       if (this.providerAffectsTarget(provider, req.venue, req.accountKey, action)) {
         const kind: L205ClaimKind | 'error' = provider.status === 'degraded'
           ? 'degraded'
@@ -880,8 +964,10 @@ export class L205Arbiter {
     }
     // 再查精确及通配占用声明（平仓路径对无具体账户定位的全局通配降级声明不误杀，仍严查具体占标）
     for (const provider of evaluated) {
-      if (provider.covers.has(requesterModule)) continue;
+      const sameProvider = provider.covers.has(requesterModule);
+      if (sameProvider && !subOwner) continue;
       for (const claim of provider.claims) {
+        if (sameProvider && (!claim.subOwner || claim.subOwner === subOwner)) continue;
         if (action === 'close' && claim.venue === '*' && claim.accountKey === '*' && claim.symbol === '*') {
           continue;
         }
@@ -1855,7 +1941,7 @@ export class L205Arbiter {
       const a = allClaims[i]!;
       for (let j = i + 1; j < allClaims.length; j++) {
         const b = allClaims[j]!;
-        if (a.providerModule === b.providerModule) continue;
+        if (a.providerModule === b.providerModule && !(a.subOwner && b.subOwner && a.subOwner !== b.subOwner)) continue;
         if (!matchesScope(a, b)) continue;
         const venue = a.venue !== '*' ? a.venue : b.venue;
         const acc = a.accountKey !== '*' ? a.accountKey : b.accountKey;

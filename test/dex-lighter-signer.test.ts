@@ -3,7 +3,7 @@
 // 本机没有时跳过需要它的用例。txInfo 的字段名对照 lighter-go（提交 e8687faa）的 L2CreateOrderTxInfo 与内嵌的 OrderInfo。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { LighterSignerError, createLighterSigner, lighterSignerProblem, type LighterOrderInput, type LighterSignerConfig } from '../src/varlighter/lighter-signer.ts';
+import { LighterSignerError, createLighterSigner, lighterSignerProblem, type LighterCancelOrderInput, type LighterOrderInput, type LighterSignerConfig } from '../src/varlighter/lighter-signer.ts';
 
 // 测试值，不对应任何真实账户：小端 40 字节，高 8 字节为 0。
 const TEST_KEY = '0123456789abcdef'.repeat(4) + '0'.repeat(16);
@@ -134,4 +134,51 @@ signerTest('越界入参报 LighterSignerError，文案不带私钥', async () =
   assert.throws(() => signer.signCreateOrder({ ...ORDER, timeInForce: 1 }), /OrderTimeInForce is not valid/, '上游的固定校验句式原样带出');
   // 出过错之后实例照常可用。
   assert.equal(signer.signCreateOrder(ORDER).txType, 14);
+});
+
+signerTest('P0-1 signCancelOrder：主网与 RH 签名包 txType=15 与入参一致、越界拒绝且文案脱敏', async t => {
+  const [main, rh, mainTwin] = await Promise.all([
+    createLighterSigner(MAIN),
+    createLighterSigner({ chainId: RH, privateKey: TEST_KEY, apiKeyIndex: 4, accountIndex: 654321 }),
+    createLighterSigner(MAIN),
+  ]);
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const cancelInput: LighterCancelOrderInput = { marketIndex: 1, orderIndex: 281_474_976_710_655, nonce: 77 };
+  const signed = main.signCancelOrder(cancelInput);
+  assert.equal(signed.txType, 15);
+  assert.match(signed.txHash, /^[0-9a-f]{80}$/);
+  const info = JSON.parse(signed.txInfo) as Record<string, unknown>;
+  const { Sig, ...rest } = info;
+  assert.deepEqual(rest, {
+    AccountIndex: 123456,
+    ApiKeyIndex: 3,
+    MarketIndex: 1,
+    Index: 281_474_976_710_655,
+    ExpiredAt: now + 599_000,
+    Nonce: 77,
+    L2TxAttributes: null,
+  });
+  assert.equal(typeof Sig, 'string');
+  assert.equal(Buffer.from(Sig as string, 'base64').length, 80);
+  assert.equal(mainTwin.signCancelOrder(cancelInput).txHash, signed.txHash);
+  assert.notEqual(rh.signCancelOrder(cancelInput).txHash, signed.txHash);
+  t.mock.timers.reset();
+
+  const badCancel: [string, Partial<Record<keyof LighterCancelOrderInput, unknown>>][] = [
+    ['orderIndex 为 0', { orderIndex: 0 }],
+    ['orderIndex 为负', { orderIndex: -1 }],
+    ['orderIndex 不是安全整数', { orderIndex: 2 ** 53 }],
+    ['orderIndex 为小数', { orderIndex: 1.5 }],
+    ['marketIndex 为 255', { marketIndex: 255 }],
+    ['nonce 为负', { nonce: -1 }],
+  ];
+  for (const [label, patch] of badCancel) {
+    assert.throws(() => main.signCancelOrder({ ...cancelInput, ...patch } as LighterCancelOrderInput), (error: unknown) => {
+      assert.ok(error instanceof LighterSignerError, label);
+      assert.ok(!error.message.includes(TEST_KEY), `${label}：文案不带私钥`);
+      assert.ok(!error.message.includes('123456'), `${label}：文案不带账户编号`);
+      return true;
+    }, label);
+  }
 });

@@ -301,6 +301,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      const startedAt = now();
       const key = credentialsOf(binding, false);
       if (symbols.length === 0) throw new VenueError('read-failed', '账户快照的合约无效');
       const wanted = new Map(symbols.map(symbol => [requireContract(symbol).coin, symbol]));
@@ -329,7 +330,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
           if (!isZero(size)) positions.push({ symbol, side: cmp(size, '0') > 0 ? 'long' : 'short', quantity: absolute(size) });
         }
       }
-      return { venue: profile.venue, accountId: key.address, positionModes, positions, openOrders, receivedAt: now() };
+      return { venue: profile.venue, accountId: key.address, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode, expectedAssetClass }: PlaceOptions): Promise<OrderReport> {
@@ -415,8 +416,8 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       const key = credentialsOf(binding, true);
       let action: { [key: string]: PackValue };
       try {
-        await ensureClock(signal);
-        action = cancelByCloidAction((await profile.loadContract(market, request.symbol, signal)).asset, cloid);
+        // 撤单是减险路径（L084）：仅解析 asset 序号，不因 BTC l2Book 时钟校对、下架或缺少标记价阻断撤单。
+        action = cancelByCloidAction(await market.assetIndex(resolved.dex, resolved.coin, signal), cloid);
       } catch (error) { throw new VenueError('not-sent', `${profile.label} 撤单未发送：${describe(error)}`); }
       const status = statusesOf(await send(binding, key, action, { signal, beforeSend }), 'cancel', '撤单')[0];
       // 撤单应答只说明是否受理（已成交或已撤的单会答 error）；委托的结局一律以查单为准。

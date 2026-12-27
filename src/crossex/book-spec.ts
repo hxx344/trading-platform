@@ -2,7 +2,10 @@ import type { BookSpec, Quote } from './market.ts';
 
 export function sameSpec(a: BookSpec, b: BookSpec) {
   return a.value === b.value && a.native === b.native && a.decimalSize === b.decimalSize
-    && a.step === b.step && a.tick === b.tick;
+    && a.step === b.step && a.tick === b.tick
+    && a.lighter?.maxQuote === b.lighter?.maxQuote && a.lighter?.minQuote === b.lighter?.minQuote
+    && a.lighter?.maxBase === b.lighter?.maxBase && a.lighter?.maxPrice === b.lighter?.maxPrice
+    && a.lighter?.reduceOnly === b.lighter?.reduceOnly;
 }
 
 export const needsBookSpec = (venue: string) => venue === 'GATE' || venue === 'OKX' || venue === 'HYPERLIQUID'

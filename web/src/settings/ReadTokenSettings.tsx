@@ -86,7 +86,7 @@ export const ReadTokenSettings = memo(function ReadTokenSettings({ resource }: {
     try { await navigator.clipboard.writeText(issued?.token ?? ''); setCopied(true); }
     catch { setMessage({ tone: 'err', text: '无法写入剪贴板，请手动选中复制' }); }
   };
-  return <section className="panel" aria-label="只读接口令牌" data-read-token>
+  return <section className="panel" id="settings-read-token" aria-label="只读接口令牌" data-read-token>
     <div className="section-head"><h2>只读接口令牌</h2><span className="small-note">供 MCP 客户端只读访问，90 天有效，最多 {view.max} 个</span></div>
     <div className="execution-live-state form-stack">
       {view.error ? <Callout tone="error">令牌文件无法读取，当前不接受任何令牌：{view.error}。生成新令牌即可替换。</Callout> : null}

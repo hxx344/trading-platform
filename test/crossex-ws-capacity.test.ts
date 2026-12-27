@@ -276,7 +276,7 @@ test('KORU 分批开仓复查遇专户新推送、容量不足或急停不能重
     t.mock.timers.tick(1100);
     f.publish('GATE'); f.publish('BINANCE');
     await f.service.tick();
-    assert.equal(f.ledger().job!.status, 'paused', cause + f.ledger().job!.message);
+    assert.equal(f.ledger().job!.status, cause === 'preempt' ? 'stopped' : 'paused', cause + f.ledger().job!.message);
     assert.equal(f.dispatched.length, 0);
   }
 });

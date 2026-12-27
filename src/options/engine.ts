@@ -16,7 +16,7 @@ import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedg
 import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, timeoutCancelMessage, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
-import { amount, amountText, buildPerformance, closureRowIdentity, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
+import { amount, amountText, buildPerformance, closureRowIdentity, dailyRealized, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
 import type { OpenGate } from '../service/loss-breaker.ts';
@@ -3109,6 +3109,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...performanceCache.result, positionsAt: positions?.at ?? null, error: performanceError };
   }
 
+  /** Net P&L realized in [from, until), from the complete fills ledger; read by the platform's daily loss breaker. */
+  const dailyRealizedView = (from: number, until: number) => { const at = now(); return dailyRealized(performanceInput(at), from, until, at); };
+
   function tradeRequestStatus(operation: string, id: string, subject: string): TradeRequestResolution {
     if (operation === 'rfq-cancel') {
       const link = readRfqCancelLink(id);
@@ -3202,7 +3205,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, rfqView, l205Claims, state: () => state, requests: store.requests, tradeRequestStatus,
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, dailyRealizedView, rfqView, l205Claims, state: () => state, requests: store.requests, tradeRequestStatus,
     replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

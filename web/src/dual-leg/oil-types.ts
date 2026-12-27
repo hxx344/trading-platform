@@ -29,6 +29,7 @@ export function crossPairs(rows: readonly CrossRow[]): { first: string; second: 
 export interface OilPositionAccount {
   venue: string; accountId: string; accountMode: string;
   long: Record<string, string> | null; short: Record<string, string> | null; openOrders: number | null;
+  availableMargin?: string | null; equity?: string | null; unrealizedPnl?: string | null; fundingPnl?: string | null;
   receivedAt: number | null; failedAt: number | null; error: string | null;
 }
 export interface OilOperation {

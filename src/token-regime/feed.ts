@@ -828,7 +828,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       ? cmp24h.sharedVenues
       : cmp4h.sharedVenues.length > 0
         ? cmp4h.sharedVenues
-        : Object.keys(oiNowByVenue).sort();
+        : cmp1h.sharedVenues.length > 0
+          ? cmp1h.sharedVenues
+          : Object.keys(oiNowByVenue).sort();
     const oiCoinTotal = oiSharedVenues.length > 0
       ? oiSharedVenues.reduce((sum, v) => sum + (oiNowByVenue[v] ?? 0), 0)
       : null;
@@ -1789,7 +1791,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const historyAsc = [...store.listRegimeHistory(token.id, 100)].reverse();
       let histCursor = 0;
       let activeRegime: TokenRegimePhase | null = historyAsc[0]?.fromRegime ?? summary.regime;
-      const targetVenues = summary.oiSharedVenues.length > 0 ? summary.oiSharedVenues : oiVenues;
+      const sharedInHistory = summary.oiSharedVenues.filter(v => venueSet.has(v));
+      const targetVenues = sharedInHistory.length > 0 ? sharedInHistory : oiVenues;
 
       const series: OverlaySeriesPoint[] = aggregated.map(b => {
         while (histCursor < historyAsc.length && historyAsc[histCursor]!.switchedAt <= b.bucketTs) {

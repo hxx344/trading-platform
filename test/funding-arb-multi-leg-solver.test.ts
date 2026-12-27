@@ -16,6 +16,8 @@ import {
   MULTI_LEG_BOOK_TIME_BIAS,
   MULTI_LEG_SCORE_WEIGHTS,
   MULTI_LEG_SORT_KEYS,
+  multiLegPositive,
+  multiLegWatchReason,
   normalizeMultiLegQuery,
   parseAnchorSymbolInput,
   parseMultiLegSearchParams,
@@ -269,6 +271,16 @@ function assertCandidateInvariants(row: MultiLegCandidateRow, minVolReductionPct
     assert.notEqual(row.yield.netRoeAnn, null);
     const expectedNetCheck = round2(row.yield.grossFundingUsd - row.wear.totalWearUsd!);
     assert.ok(Math.abs(row.yield.expectedNetUsd! - expectedNetCheck) <= 0.03);
+    if (row.yield.grossHistoryAnn !== null) {
+      const conservativeRate = Math.min(row.yield.grossCurrentAnn, row.yield.grossHistoryAnn);
+      const conservativeUsd = row.utilization.singleSideNotionalUsd * conservativeRate
+        * (row.yield.holdingHours / 8760) - row.wear.totalWearUsd!;
+      assert.ok(row.yield.conservativeNetUsd !== null);
+      assert.ok(Math.abs(row.yield.conservativeNetUsd - conservativeUsd) <= 0.03);
+      assert.ok(row.yield.conservativeNetUsd <= row.yield.expectedNetUsd!);
+    } else {
+      assert.equal(row.yield.conservativeNetUsd, null);
+    }
     const roeCheck = (row.yield.expectedNetUsd! / row.utilization.requiredMarginUsd) * (8760 / row.yield.holdingHours);
     assert.ok(Math.abs(row.yield.netRoeAnn! - roeCheck) <= 1e-3);
     if (row.wear.paybackDays !== null && row.wear.paybackHours !== null) {
@@ -279,6 +291,7 @@ function assertCandidateInvariants(row: MultiLegCandidateRow, minVolReductionPct
     assert.equal(row.wear.totalWearUsd, null);
     assert.equal(row.wear.paybackDays, null);
     assert.equal(row.yield.expectedNetUsd, null);
+    assert.equal(row.yield.conservativeNetUsd, null);
     assert.equal(row.yield.netRoeAnn, null);
     assert.ok(Boolean(row.wear.missingCostNote));
     assert.ok(row.score.total <= 49.9 + 1e-6, `缺成本组合评分须封顶 49.9，实际 ${row.score.total}`);
@@ -645,6 +658,23 @@ test('风险模型防线：半正定协方差、股票休市平线过滤、零�
   assert.equal(eqUniverse.indexByAssetKey.has('crypto:COIN'), false);
   assert.equal(eqUniverse.indexByAssetKey.has('equity:SPY'), true);
   assert.equal(eqUniverse.indexByAssetKey.has('equity:QQQ'), true);
+  const lazy = buildCategoryReturnUniverse(snapshot, 'equity', '3d', {
+    now: evalNow, varTier: '1k', lazyCorrelations: true,
+    getLegSeries: (ak, v) => baseSeries.get(`${ak}\0${v}`) ?? null,
+  });
+  assert.equal(lazy.pairwiseOverlap[1], -1);
+  assert.equal(lazy.pairCorrelation(1, 0), eqUniverse.pairwiseCorr[1]);
+  assert.equal(lazy.pairwiseOverlap[1], eqUniverse.pairwiseOverlap[1]);
+  assert.equal(lazy.pairCorrelation(0, 1), lazy.pairCorrelation(1, 0));
+  const noOverlap = buildCategoryReturnUniverse(snapshot, 'equity', '3d', {
+    now: evalNow, varTier: '1k', lazyCorrelations: true,
+    getLegSeries: (ak, v) => baseSeries.get(`${ak}\0${v}`) ?? null,
+  });
+  noOverlap.profiles[0]!.validMask.fill(0);
+  assert.ok(Number.isNaN(noOverlap.pairCorrelation(0, 1)));
+  assert.equal(noOverlap.pairwiseOverlap[1], 0);
+  noOverlap.profiles[0]!.validMask.fill(0xffffffff);
+  assert.ok(Number.isNaN(noOverlap.pairCorrelation(1, 0)), '反向也须记住共同样本不足');
 
   // 验证共同时间点协方差矩阵对 200 组随机持仓向量严格半正定 (x^T Σ x >= 0)
   const indices = eqUniverse.profiles.map((_, idx) => idx);
@@ -951,6 +981,7 @@ test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 
     assert.ok(starvedView.kpi.count4Leg > 0, '软预算触发时仍须保底产出 4 腿组合');
     assert.ok(starvedView.kpi.count6Leg > 0, '软预算触发时仍须保底产出 6 腿组合');
     assert.ok(starvedView.kpi.count8Leg > 0, '软预算触发时仍须保底产出 8 腿组合');
+    assert.equal(starvedView.diagnostics.budgetLimited, true);
     assert.ok(
       starvedView.diagnostics.evaluatedTopologies <= 32,
       `软预算触发后应有界剪枝，实际评估 ${starvedView.diagnostics.evaluatedTopologies}`,
@@ -958,8 +989,130 @@ test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 
     for (const row of starvedView.rows) {
       assertCandidateInvariants(row, 20);
     }
+    // 高息但公开手续费缺失的所不得占满首批精算，且同标的换所不能吃掉所有槽位。
+    const pulse = makeSnapshot(legs.map(leg => leg.venue === 'kraken'
+      ? { ...leg, annualized: leg.symbol.length % 2 ? 30 : -30, takerFeeBps: null } : leg), evalNow);
+    perfCalls = 0;
+    const scarce = solveMultiLegFundingArb(pulse, {
+      maxLeverage: 50, sort: 'capacityDesc', paybackBasis: 'current', pageSize: 50,
+    }, { now: evalNow, getLegSeries });
+    assert.ok(scarce.diagnostics.evaluatedTopologies <= 32);
+    const complete = scarce.rows.filter(r => r.costComplete);
+    assert.ok(complete.length >= 12, `预算内仅 ${complete.length} 组合成本完整`);
+    assert.ok(complete.some(r => r.quality.assetTier === 'large' || r.quality.isBlueChip));
+    assert.ok(new Set(complete.map(r => [...r.symbols].sort().join('/'))).size >= 6);
+    assert.ok(scarce.kpi.positiveCount > 0);
+    assert.equal(scarce.kpi.positiveCount, complete.filter(multiLegPositive).length);
+
+    // 精算前的生成阶段也必须按已启用的池检查时间，不能一直等未启用的 4 腿池。
+    const firstThree = venues.slice(0, 3);
+    for (const legCount of [6, 8] as const) {
+      perfCalls = 0;
+      const dual = solveMultiLegFundingArb(snapshot, {
+        legCount, topology: 'dual_venue', category: 'crypto', pageSize: 50,
+      }, { now: evalNow, getLegSeries });
+      assert.ok(dual.diagnostics.budgetLimited && dual.rows.length > 0);
+      assert.ok(dual.rows.every(r => r.venues.some(v => firstThree.includes(v))), `${legCount} 腿双所生成未及时截断`);
+    }
+    perfCalls = 0;
+    const threeVenues = makeSnapshot(legs.filter(leg => firstThree.includes(leg.venue)), evalNow);
+    const hubs = solveMultiLegFundingArb(threeVenues, {
+      legCount: 8, topology: 'multi_venue', category: 'crypto', pageSize: 50,
+    }, { now: evalNow, getLegSeries });
+    assert.ok(hubs.diagnostics.budgetLimited && hubs.rows.length > 0);
+    assert.ok(hubs.rows.every(r => r.venues[0] === firstThree[0]), '8 腿枢纽池保底后未及时截断');
   } finally {
     globalThis.performance.now = realPerfNow;
+  }
+});
+
+test('配比搜索保留满足最小单腿名义额的次优解，无可行配比时仍拒绝', () => {
+  const end = Date.UTC(2026, 11, 27);
+  const now = end + 15_000;
+  const legs: FundingArbVenueLeg[] = [];
+  const series = new Map<string, MultiLegSampleSeries>();
+  const rng = createRng(8346);
+  const mids = Array.from({ length: 97 }, () => 100 + nextGaussian(rng) * 0.07);
+  for (const [i, symbol] of ['BTC', 'ETH', 'SOL', 'XRP'].entries()) {
+    const assetKey = `crypto:${symbol}`;
+    for (const venue of ['binance', 'okx'] as const) {
+      const short = (i % 2 === 0) === (venue === 'okx');
+      const live = i % 2 === 0 ? 0.70 : 0.10;
+      legs.push(makeLeg({ assetKey, symbol, venue, category: 'crypto', now, annualized: short ? live : 0,
+        spreadBps: 1, takerFeeBps: 4.5 }));
+      series.set(`${assetKey}/${venue}`, makeCompactSeries(mids.map((mid, idx) => ({
+        bucketAt: end - (96 - idx) * FUNDING_ARB_STEP_MS, mid, annRate: short ? 0.50 : 0,
+      }))));
+    }
+  }
+  const options = { now, getLegSeries: (ak: string, venue: FundingArbVenueId) => series.get(`${ak}/${venue}`) };
+  for (const [legCount, minLegUsd] of [[4, 160], [6, 130], [8, 100]] as const) {
+    const snapshot = makeSnapshot(legs.slice(0, legCount), now);
+    const query = { window: '24h', legCount, capitalUsd: 100, minLegUsd } as const;
+    const view = solveMultiLegFundingArb(snapshot, query, options);
+    assert.ok(view.rows.length > 0, `${legCount} 腿等权可行，不能因收益最优点低于单腿下限整组消失`);
+    assert.ok(view.rows.some(row => row.yield.conservativeNetUsd! > 0));
+    for (const row of view.rows) {
+      assertCandidateInvariants(row, 20);
+      assert.ok(row.pairs.every(pair => pair.notionalUsd >= minLegUsd));
+    }
+    const blocked = solveMultiLegFundingArb(snapshot, { ...query, minLegUsd: 220 }, options);
+    assert.equal(blocked.rows.length, 0);
+    assert.match(blocked.diagnostics.degradedReason ?? '', /每腿至少 220 U/);
+    if (legCount === 4) assert.equal(blocked.diagnostics.prunedByVolReduction, 0);
+  }
+});
+
+test('错峰收息配比使用同窗历史与实时组合净额，达标筛选和极值先于分页', () => {
+  const end = Date.UTC(2026, 11, 27);
+  const now = end + 15_000;
+  const legs: FundingArbVenueLeg[] = [];
+  const series = new Map<string, MultiLegSampleSeries>();
+  const rng = createRng(8346);
+  const mids = Array.from({ length: 97 }, () => 100 + nextGaussian(rng) * 0.07);
+  for (const [i, symbol] of ['BTC', 'ETH', 'XRP', 'SOL', 'SUI', 'AVAX', 'LINK', 'BNB', 'BAD'].entries()) {
+    const assetKey = `crypto:${symbol}`;
+    for (const venue of ['binance', 'okx'] as const) {
+      const short = (i % 2 === 0) === (venue === 'okx');
+      const history = i % 2 === 0 ? 0.60 : 0.21;
+      const live = i % 2 === 0 ? 0.21 : 0.60;
+      legs.push(makeLeg({ assetKey, symbol, venue, category: 'crypto', now, annualized: short ? live : 0,
+        spreadBps: 1, takerFeeBps: symbol === 'BAD' ? null : 4.5 }));
+      series.set(`${assetKey}/${venue}`, makeCompactSeries(mids.map((mid, idx) => ({
+        bucketAt: end - (96 - idx) * FUNDING_ARB_STEP_MS, mid, annRate: short ? history : 0,
+      }))));
+    }
+  }
+  const snapshot = makeSnapshot(legs, now);
+  const options = { now, getLegSeries: (ak: string, venue: FundingArbVenueId) => series.get(`${ak}/${venue}`) };
+  const query = { window: '24h', legCount: 4, pageSize: 5, sort: 'capacityDesc' } as const;
+  const first = solveMultiLegFundingArb(snapshot, query, options);
+  const { kpi } = first;
+  assert.ok(kpi.totalCandidates > kpi.qualifiedCount && kpi.qualifiedCount > query.pageSize);
+  assert.ok(first.rows.every(row => !multiLegWatchReason(row)));
+  const best = first.rows[0]!;
+  assert.equal(best.yield.basisUsed, 'hist');
+  assert.ok(best.yield.conservativeNetUsd! > 0);
+  // 单对取低值只有 21%，两对等权取组合低值为 40.5%，足以覆盖往返成本。
+  assert.equal(best.yield.grossConservativeAnn, 0.405);
+  assert.deepEqual(best.pairs.map(p => p.weightSharePct), [50, 50]);
+  const filtered = solveMultiLegFundingArb(snapshot, { ...query, screen: 'qualified', page: 100 }, options);
+  assert.deepEqual(filtered.kpi, kpi);
+  assert.equal(filtered.totalFiltered, kpi.qualifiedCount);
+  assert.equal(filtered.query.page, Math.ceil(kpi.qualifiedCount / query.pageSize));
+  assert.ok(filtered.rows.length && filtered.rows.every(r => !multiLegWatchReason(r)));
+  const tooShort = solveMultiLegFundingArb(snapshot, { ...query, screen: 'positive', holdingHours: 1 }, options);
+  assert.equal(tooShort.rows.length, 0);
+  assert.ok(tooShort.kpi.totalCandidates > 0);
+  assert.equal(tooShort.kpi.qualifiedCount, 0);
+  assert.equal(tooShort.kpi.bestEffectiveLeverage, null);
+  for (const legCount of [6, 8] as const) {
+    const view = solveMultiLegFundingArb(snapshot, { ...query, legCount, screen: 'qualified' }, options);
+    assert.ok(view.rows.length > 0);
+    for (const row of view.rows) {
+      assertCandidateInvariants(row, 20);
+      assert.ok(row.yield.grossConservativeAnn > 0.39 && row.yield.conservativeNetUsd! > 0);
+    }
   }
 });
 
@@ -1091,6 +1244,13 @@ test('P1-1 稳定度同源与失败路径回归：settled 收益口径下不跨�
   assert.equal(viewHomogeneous.rows.length, 1);
   const rowA = viewHomogeneous.rows[0]!;
   assert.equal(rowA.yield.basisUsed, 'settled');
+  assert.ok(rowA.yield.expectedNetUsd! > 0 && rowA.yield.conservativeNetUsd! < 0);
+  assert.equal(multiLegWatchReason(rowA), '保守净额非正');
+  assert.equal(viewHomogeneous.kpi.positiveCount, 1);
+  assert.equal(viewHomogeneous.kpi.qualifiedCount, 0);
+  assert.equal(viewHomogeneous.kpi.bestNetRoeAnn, null);
+  assert.equal(viewHomogeneous.kpi.bestConservativeNetUsd, null);
+  assert.equal(viewHomogeneous.kpi.fastestPaybackDays, null);
   assert.ok(Math.abs((rowA.yield.grossHistoryAnn ?? 0) - 0.36) <= 1e-4);
   assert.equal(rowA.stability.source, 'sampled');
   assert.ok(rowA.stability.meanNetAnn !== null && Math.abs(rowA.stability.meanNetAnn - 0.18) <= 0.02);
@@ -1119,6 +1279,12 @@ test('P1-1 稳定度同源与失败路径回归：settled 收益口径下不跨�
   assert.equal(rowB.stability.source, 'sampled');
   assert.equal(rowB.stability.sufficient, false);
   assert.equal(rowB.stability.grade, 'insufficient');
+  const onlyCurrent = solveMultiLegFundingArb(normalSnap, { window: '3d', holdingHours: 168 }, {
+    now: evalNow, getLegSeries: (ak, v) => shortSeries.get(`${ak}\0${v}`) ?? null,
+  });
+  assert.ok(onlyCurrent.rows[0]!.yield.expectedNetUsd! > 0);
+  assert.equal(onlyCurrent.rows[0]!.yield.conservativeNetUsd, null);
+  assert.equal(onlyCurrent.kpi.qualifiedCount, 0);
 
   // (c) 反向方向反转：settled 历史为正 (+0.25 > +0.005)，而当前实时毛费差跌至负值 (-0.015 <= -0.005，仍 > -0.02 观察线)，
   //     即便本地采样处于短样本（sampledStab.meanDiff 近 0 为 flat），也必须通过 settled 双向死区准确标出 directionFlipped = true！
@@ -1154,6 +1320,7 @@ test('P1-1 稳定度同源与失败路径回归：settled 收益口径下不跨�
   const rowC = viewFlipped.rows[0]!;
   assert.ok(rowC.yield.grossCurrentAnn <= -0.005, `实时毛费差应 <= -0.005，实际 ${rowC.yield.grossCurrentAnn}`);
   assert.equal(rowC.stability.directionFlipped, true);
+  assert.equal(viewFlipped.kpi.qualifiedCount, 0);
   assert.ok(rowC.notes.some(n => n.includes('反转')));
 });
 
@@ -1402,6 +1569,7 @@ test('CrossEx 资金利用率对比与大容量优先排序：高息低利用率
 
   for (const sort of ['scoreDesc', 'capacityDesc', 'utilizationDesc'] as const) {
     const view = solveWithSort(sort);
+    assert.equal(view.kpi.qualifiedCount, 0, '大容量组合未回本，高息组合触发 ADL 或 CrossEx 标记，均不可作为达标展示');
     assert.ok(view.rows.length >= 4, `sort=${sort} 应同时产出 4/6 腿高容量组合与小币组合`);
     for (const r of view.rows) assertCandidateInvariants(r, 20);
 

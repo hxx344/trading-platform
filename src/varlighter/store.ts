@@ -10,6 +10,7 @@ import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { SAMPLE_FIELDS, decodeSampleFromLookup, isRegime, legacyKeyOf, upgradeKey, varHourly, type BaselinePoint, type PriceSample, type Regime, type Sample } from './model.ts';
 import { upgradePosition, type ClosedTrade, type LegFees, type Position } from './strategy.ts';
 import type { Settings } from './views.ts';
+import type { ClosedNetRow } from './daily-net.ts';
 import type { LivePosition } from './live.ts';
 import { FIRST_LEG_MISSED_NOTE } from './live-summary.ts';
 import {
@@ -556,6 +557,7 @@ export function openVarLighterStore(file: string) {
       AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)
       AND net_usd IS NOT NULL`);
   const liveNetSince = db.prepare("SELECT COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ?");
+  const liveClosedNet = db.prepare("SELECT COUNT(*) - COUNT(net_usd) AS missing, COALESCE(SUM(net_usd), 0) AS net FROM live_positions WHERE state = 'closed' AND closed_at >= ? AND closed_at < ?");
   const liveTotals = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(net_usd), 0) AS net, SUM(CASE WHEN net_usd > 0 THEN 1 ELSE 0 END) AS wins FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0)");
   const liveTradedClosed = db.prepare("SELECT json FROM live_positions WHERE state = 'closed' AND (json_extract(json, '$.a.qty') > 0 OR json_extract(json, '$.b.qty') > 0) ORDER BY closed_at DESC LIMIT ?");
   const liveSummary = db.prepare(`SELECT symbol, CAST(closed_at / 86400000 AS INTEGER) AS day, COALESCE(json_extract(json, '$.closeReason'), '') AS reason,
@@ -885,6 +887,7 @@ export function openVarLighterStore(file: string) {
   const selectMakerTradesPair = db.prepare(`SELECT ${makerTradeColumns} FROM maker_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ? ORDER BY closed_at DESC, id DESC LIMIT ?`);
   const countMakerTradesAll = db.prepare('SELECT COUNT(*) AS n FROM maker_trades WHERE closed_at >= ? AND closed_at <= ?');
   const countMakerTradesPair = db.prepare('SELECT COUNT(*) AS n FROM maker_trades WHERE pair_key = ? AND closed_at >= ? AND closed_at <= ?');
+  const makerLiveClosedNet = db.prepare("SELECT COUNT(*) - COUNT(net_usd) AS missing, COALESCE(SUM(net_usd), 0) AS net FROM maker_trades WHERE mode = 'live' AND closed_at >= ? AND closed_at < ?");
   const earliestMakerTradeAll = db.prepare('SELECT MIN(closed_at) AS first FROM maker_trades');
   const earliestMakerTradePair = db.prepare('SELECT MIN(closed_at) AS first FROM maker_trades WHERE pair_key = ?');
   const selectMakerTradePairs = db.prepare('SELECT pair_key FROM maker_trades GROUP BY pair_key ORDER BY COUNT(*) DESC, pair_key ASC');
@@ -1143,6 +1146,11 @@ export function openVarLighterStore(file: string) {
     },
     liveClosedVersion(): string { return `${externalVersion.get()!.data_version}:${closedLiveRev}`; },
     liveNetSince(since: number): number { return (liveNetSince.get(since) as { net: number }).net; },
+    /** [from, to) 内全部已结束实盘持仓的净额合计与净额缺失的笔数。 */
+    liveClosedNet(from: number, to: number): ClosedNetRow {
+      const row = liveClosedNet.get(from, to) as { missing: number; net: number };
+      return { missing: row.missing, netUsd: row.net };
+    },
     /** 实盘成交过的笔数（第一腿没成交、什么都没发生的不算）与净盈亏。 */
     liveTotals(): { trades: number; netUsd: number; wins: number } {
       const row = liveTotals.get() as { n: number; net: number; wins: number | null };
@@ -1477,6 +1485,11 @@ export function openVarLighterStore(file: string) {
     makerTradesCount(from: number, to: number, pairKey: string | null): number {
       const row = (pairKey ? countMakerTradesPair.get(pairKey, from, to) : countMakerTradesAll.get(from, to)) as { n: number };
       return row.n;
+    },
+    /** [from, to) 内全部实盘预测挂单成交的净额合计与净额缺失的笔数，不含观察盘。 */
+    makerLiveClosedNet(from: number, to: number): ClosedNetRow {
+      const row = makerLiveClosedNet.get(from, to) as { missing: number; net: number };
+      return { missing: row.missing, netUsd: row.net };
     },
     earliestMakerTradeAt(pairKey?: string | null): number | null {
       const row = (pairKey ? earliestMakerTradePair.get(pairKey) : earliestMakerTradeAll.get()) as { first: number | null } | undefined;

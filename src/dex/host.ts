@@ -57,16 +57,16 @@ export interface VarLighterViews {
   scalpConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   scalpClose(body: unknown, command?: DexCommandWrite): unknown;
   scalpDismiss(body: unknown, command?: DexCommandWrite): unknown;
-  scalpResume(command?: DexCommandWrite): unknown;
+  scalpResume(body?: unknown, command?: DexCommandWrite): unknown;
   maker(options?: { touch?: boolean }): unknown;
   makerTelemetry(hours: string | null, limit: string | null, symbol: string | null): unknown;
   makerConfig(body: unknown, command?: DexCommandWrite): unknown;
-  makerStop(body: unknown, command?: DexCommandWrite): unknown;
+  makerStop(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   makerResetPaper(command?: DexCommandWrite): unknown;
   makerClose(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
-  makerClearAttention(body: unknown, command?: DexCommandWrite): unknown;
+  makerClearAttention(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   doubleMaker(): unknown;
-  doubleMakerConfig(body: unknown, command?: DexCommandWrite): unknown;
+  doubleMakerConfig(body: unknown, command?: DexCommandWrite): Promise<unknown> | unknown;
   doubleMakerAcknowledge(body: unknown, command?: DexCommandWrite): unknown;
   arb(): unknown;
   arbHistory(symbol: string | null, hours: string | null, points?: string | null): Promise<unknown> | unknown;
@@ -148,7 +148,7 @@ export function varLighterViews(holder: VarLighterHolder): VarLighterViews {
     scalpConfig: (body, command) => engine().views.scalpConfig(body, command),
     scalpClose: (body, command) => engine().views.scalpClose(body, command),
     scalpDismiss: (body, command) => engine().views.scalpDismiss(body, command),
-    scalpResume: command => engine().views.scalpResume(command),
+    scalpResume: (body, command) => engine().views.scalpResume(body, command),
     maker: options => engine().views.maker(options),
     makerTelemetry: (hours, limit, symbol) => engine().views.makerTelemetry(hours, limit, symbol),
     makerConfig: (body, command) => engine().views.makerConfig(body, command),
@@ -388,19 +388,19 @@ export async function routePage(views: VarLighterViews, request: DexPageRequest,
     if (method === 'POST' && path === 'scalp/config') return { status: 200, body: await views.scalpConfig(body, command) };
     if (method === 'POST' && path === 'scalp/close') return { status: 200, body: views.scalpClose(body, command) };
     if (method === 'POST' && path === 'scalp/dismiss') return { status: 200, body: views.scalpDismiss(body, command) };
-    if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume(command) };
+    if (method === 'POST' && path === 'scalp/resume') return { status: 200, body: views.scalpResume(body, command) };
     if (method === 'GET' && path === 'maker') return { status: 200, body: views.maker({ touch: request.noFetch !== true }) };
     if (method === 'GET' && path === 'maker/telemetry') {
       const q = parseMakerTelemetryQuery(query);
       return { status: 200, body: views.makerTelemetry(q.hours, q.limit, q.symbol) };
     }
     if (method === 'POST' && path === 'maker/config') return { status: 200, body: views.makerConfig(body, command) };
-    if (method === 'POST' && path === 'maker/stop') return { status: 200, body: views.makerStop(body, command) };
+    if (method === 'POST' && path === 'maker/stop') return { status: 200, body: await views.makerStop(body, command) };
     if (method === 'POST' && path === 'maker/reset-paper') return { status: 200, body: views.makerResetPaper(command) };
     if (method === 'POST' && path === 'maker/close') return { status: 200, body: await views.makerClose(body, command) };
-    if (method === 'POST' && path === 'maker/clear-attention') return { status: 200, body: views.makerClearAttention(body, command) };
+    if (method === 'POST' && path === 'maker/clear-attention') return { status: 200, body: await views.makerClearAttention(body, command) };
     if (method === 'GET' && path === 'double-maker') return { status: 200, body: views.doubleMaker() };
-    if (method === 'POST' && path === 'double-maker/config') return { status: 200, body: views.doubleMakerConfig(body, command) };
+    if (method === 'POST' && path === 'double-maker/config') return { status: 200, body: await views.doubleMakerConfig(body, command) };
     if (method === 'POST' && path === 'double-maker/acknowledge') return { status: 200, body: views.doubleMakerAcknowledge(body, command) };
     if (method === 'GET' && path === 'arb') return { status: 200, body: views.arb() };
     if (method === 'GET' && path === 'arb/history') {

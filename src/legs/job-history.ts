@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { Action, Market, PositionSide } from '../contracts.ts';
 import { expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
 import type { Job, Preview } from './executor.ts';
@@ -21,6 +21,138 @@ export interface JobFillHistory {
   fills(id: string): JobFills;
 }
 
+const KNOWN_MARKETS = new Set<Market>(['oil', 'hynix', 'goldoil', 'native']);
+function normalizeKnownMarket(raw: unknown): Market | 'unknown' {
+  return typeof raw === 'string' && KNOWN_MARKETS.has(raw as Market) ? (raw as Market) : 'unknown';
+}
+
+interface AttentionEntry {
+  groupId: string;
+  market: Market | 'unknown';
+}
+
+interface IncrementalJobCountsState {
+  throughRowid: number;
+  trackedOpenRowids: Set<number>;
+  unackedAttention: Map<number, AttentionEntry>;
+  maxRowidStmt: StatementSync;
+  deltaStmt: StatementSync;
+  byRowidStmt: StatementSync;
+  openStmt: StatementSync;
+}
+
+const jobCountsIndexByDb = new WeakMap<DatabaseSync, IncrementalJobCountsState>();
+
+function directJobCounts(db: DatabaseSync): { unfinished: number; review: number } {
+  const count = (where: string) =>
+    Number((db.prepare(`SELECT COUNT(DISTINCT COALESCE(json_extract(json, '$.group.id'), id)) AS count FROM jobs WHERE ${where}`).get() as { count: number }).count);
+  return {
+    unfinished: count('final = 0'),
+    review: count("status = 'attention' AND json_extract(json, '$.acknowledgedAt') IS NULL"),
+  };
+}
+
+function syncIncrementalJobCounts(db: DatabaseSync): {
+  unfinished: number;
+  review: number;
+  byMarket: Record<Market, number>;
+} {
+  let idx = jobCountsIndexByDb.get(db);
+  if (!idx) {
+    idx = {
+      throughRowid: 0,
+      trackedOpenRowids: new Set(),
+      unackedAttention: new Map(),
+      maxRowidStmt: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM jobs'),
+      deltaStmt: db.prepare(`SELECT rowid, status, final,
+        json_extract(json, '$.acknowledgedAt') AS ack,
+        COALESCE(json_extract(json, '$.group.id'), id) AS grp,
+        json_extract(json, '$.market') AS mkt
+        FROM jobs WHERE rowid > ? AND rowid <= ?`),
+      byRowidStmt: db.prepare(`SELECT status, final,
+        json_extract(json, '$.acknowledgedAt') AS ack,
+        COALESCE(json_extract(json, '$.group.id'), id) AS grp,
+        json_extract(json, '$.market') AS mkt
+        FROM jobs WHERE rowid = ?`),
+      openStmt: db.prepare("SELECT rowid, COALESCE(json_extract(json, '$.group.id'), id) AS grp FROM jobs WHERE final = 0"),
+    };
+    jobCountsIndexByDb.set(db, idx);
+  }
+  const maxRowid = Number((idx.maxRowidStmt.get() as { m: number }).m);
+  if (maxRowid < idx.throughRowid) {
+    idx.throughRowid = 0;
+    idx.trackedOpenRowids.clear();
+    idx.unackedAttention.clear();
+  }
+  for (const rid of [...idx.trackedOpenRowids]) {
+    const row = idx.byRowidStmt.get(rid) as { status: string; final: number; ack: unknown; grp: string; mkt: unknown } | undefined;
+    if (!row) {
+      idx.trackedOpenRowids.delete(rid);
+      idx.unackedAttention.delete(rid);
+    } else if (Number(row.final) !== 0) {
+      idx.trackedOpenRowids.delete(rid);
+      if (row.status === 'attention' && row.ack === null) {
+        idx.unackedAttention.set(rid, { groupId: String(row.grp), market: normalizeKnownMarket(row.mkt) });
+      } else {
+        idx.unackedAttention.delete(rid);
+      }
+    }
+  }
+  if (maxRowid > idx.throughRowid) {
+    const rows = idx.deltaStmt.all(idx.throughRowid, maxRowid) as {
+      rowid: number; status: string; final: number; ack: unknown; grp: string; mkt: unknown;
+    }[];
+    for (const row of rows) {
+      const rid = Number(row.rowid);
+      if (Number(row.final) === 0) idx.trackedOpenRowids.add(rid);
+      if (row.status === 'attention' && row.ack === null) {
+        idx.unackedAttention.set(rid, { groupId: String(row.grp), market: normalizeKnownMarket(row.mkt) });
+      }
+    }
+    idx.throughRowid = maxRowid;
+  }
+  const openGroups = new Set<string>();
+  for (const row of idx.openStmt.all() as { rowid: number; grp: string }[]) {
+    idx.trackedOpenRowids.add(Number(row.rowid));
+    openGroups.add(String(row.grp));
+  }
+  const reviewGroups = new Set<string>();
+  const marketGroups: Record<Market, Set<string>> = {
+    oil: new Set(),
+    hynix: new Set(),
+    goldoil: new Set(),
+    native: new Set(),
+  };
+  for (const [rid] of [...idx.unackedAttention.entries()]) {
+    const row = idx.byRowidStmt.get(rid) as { status: string; final: number; ack: unknown; grp: string; mkt: unknown } | undefined;
+    if (!row || row.status !== 'attention' || row.ack !== null) {
+      idx.unackedAttention.delete(rid);
+      continue;
+    }
+    const entry: AttentionEntry = { groupId: String(row.grp), market: normalizeKnownMarket(row.mkt) };
+    idx.unackedAttention.set(rid, entry);
+    reviewGroups.add(entry.groupId);
+    if (entry.market !== 'unknown') marketGroups[entry.market].add(entry.groupId);
+  }
+  return {
+    unfinished: openGroups.size,
+    review: reviewGroups.size,
+    byMarket: {
+      oil: marketGroups.oil.size,
+      hynix: marketGroups.hynix.size,
+      goldoil: marketGroups.goldoil.size,
+      native: marketGroups.native.size,
+    },
+  };
+}
+
+/** Incremental watermark reader for unfinished & unacknowledged attention job counts (zero SQLite schema migration). */
+export function readIncrementalJobCounts(db: DatabaseSync): { unfinished: number; review: number } {
+  if (db.isTransaction) return directJobCounts(db);
+  const { unfinished, review } = syncIncrementalJobCounts(db);
+  return { unfinished, review };
+}
+
 const decodeHistoryRow = (r: SqliteRow): HistoryRow => ({
   row: expectSqliteNumber(r, 'row'),
   id: expectSqliteString(r, 'id'),
@@ -29,6 +161,7 @@ const decodeHistoryRow = (r: SqliteRow): HistoryRow => ({
 
 export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'], marketCondition: PairJobRecords['marketCondition']): JobFillHistory & {
   recent(count: number, market?: Market): { id: string }[];
+  unackedAttentionByMarket(): Record<Market, number>;
 } {
   // Jobs are retained. Their market and created_at never change, while fills, status
   // and locks do. Cache only the ordered ids, never a view or an uncommitted insert.
@@ -87,6 +220,20 @@ export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'
       }
       if (!db.isTransaction) recentByMarket.set(market, next);
       return next.rows.slice(0, count).map(({ id }) => ({ id }));
+    },
+    unackedAttentionByMarket() {
+      if (db.isTransaction) {
+        const out: Record<Market, number> = { oil: 0, hynix: 0, goldoil: 0, native: 0 };
+        for (const m of ['oil', 'hynix', 'goldoil', 'native'] as const) {
+          const { where, params } = marketCondition(m);
+          const row = db.prepare(
+            `SELECT COUNT(DISTINCT COALESCE(json_extract(json, '$.group.id'), id)) AS c FROM jobs WHERE status = 'attention' AND json_extract(json, '$.acknowledgedAt') IS NULL AND (${where})`,
+          ).get(...params) as { c: number };
+          out[m] = Number(row.c);
+        }
+        return out;
+      }
+      return syncIncrementalJobCounts(db).byMarket;
     },
   };
 }

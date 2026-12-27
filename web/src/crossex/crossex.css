@@ -81,6 +81,11 @@
 .cx-ticket .cx-control input{font-size:1rem;font-variant-numeric:tabular-nums}
 .cx-ticket .cx-control input:focus{outline:1px solid var(--accent);outline-offset:0}
 .cx-ticket .cx-seg[aria-label="挂单腿"] button{white-space:normal;overflow-wrap:anywhere}
+.cx-maker-advice{display:grid;gap:var(--space-xs);min-width:0;padding:var(--space-sm) var(--space-md);background:var(--cx-raised);border-radius:var(--radius-md)}
+.cx-maker-advice .cx-line{row-gap:var(--space-xs)}
+.cx-maker-advice strong{font-size:.8125rem;color:var(--accent)}
+.cx-maker-advice .cx-compare th,.cx-maker-advice .cx-compare td{padding-block:var(--space-xs);padding-right:0;overflow-wrap:anywhere}
+.cx-maker-advice th:first-child{width:29%;text-wrap:balance;word-break:keep-all}
 .cx-ticket .cx-line>.cx-seg button{flex:1 0 auto}
 .cx-ticket .cx-seg{min-width:0;max-width:100%}
 .cx-desk .cx-positions-compact{background:var(--surface-2)}
@@ -137,7 +142,7 @@
 .cx-depth tr.cx-bids+tr:not(.cx-bids)>*{border-top:1px solid var(--border)}
 .cx-compare tbody tr:hover{background:var(--surface-2)}
 .cx-desk .cx-depth th:first-child{padding-left:var(--space-sm)}
-.cx-quotes>.panel-body{display:grid;gap:var(--space-sm);padding-block:var(--space-sm)}
+.cx-quotes>.panel-body{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-sm);padding-block:var(--space-sm);min-width:0}
 .cx-desk details>summary{cursor:pointer}
 .cx-fees{padding:var(--space-sm) var(--space-md);font-size:.75rem;color:var(--text-secondary)}
 .cx-fees span{float:right}
@@ -161,6 +166,7 @@
 .cx-compare th:first-child{text-align:left;padding-left:0}
 .cx-compare td{font-family:var(--font-number)}
 .cx-compare tr:last-child td,.cx-compare tbody tr:last-child th{border-bottom:none}
+.cx-depth{min-width:460px}
 .cx-depth th:first-child{width:17%}
 .cx-depth th b,.cx-depth td b{color:var(--text-primary)}
 .cx-depth small{display:block;font-size:.6875rem;line-height:1.5}

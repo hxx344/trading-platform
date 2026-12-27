@@ -19,7 +19,8 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   assert.equal(await ticket.getByLabel('最低价差').count(), 1);
   await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
   await ticket.getByLabel('挂单准入价差').fill('5');
-  await ticket.getByText(/私有 WS 监测成交，核实零成交后最多追价 8 次/).waitFor();
+  const continuous = /确认撤单且零成交后，在 24 小时授权内持续追价/;
+  await ticket.getByText(continuous).waitFor();
   await ticket.getByText(/实际成交价差可能低于门槛/).waitFor();
   await ticket.getByText(/挂单时预估价差/).waitFor();
   assert.doesNotMatch(await ticket.innerText(), /最低价差|限价最差价差/);
@@ -28,19 +29,30 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   const preview = ticket.locator('.cx-preview');
   await preview.getByText(/挂单准入价差 5 bp/).waitFor();
   assert.match(await preview.innerText(), /IOC 试算限价/);
-  assert.match(await preview.innerText(), /核实零成交后最多追价 8 次[\s\S]*优先补差/);
+  assert.match(await preview.innerText(), /持续追价[\s\S]*优先补差/);
+  assert.doesNotMatch(await preview.innerText(), /最多追价 8 次/);
   await page.setViewportSize(mobile);
   await layout(page, '390-generic-maker-preview');
   await click('确认实盘计划');
+  assert.match(await dialog.innerText(), continuous);
   assert.match(await dialog.innerText(), /挂单准入价差 5 bp[\s\S]*实际成交价差可能低于门槛/);
   assert.match(await dialog.innerText(), /按原号核清本批实际成交.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
   await click('确认发送实盘委托');
   await page.locator('.cx-progress').getByText(/挂单准入价差 5 bp/).waitFor();
   await page.locator('.cx-progress').getByText(/优先补差/).waitFor();
+  const active = (await service.state('BINANCE')).job;
+  assert.equal(active.autoResume.continuousRepriceUntil, active.validUntil);
   await click('暂停');
   await click('确认暂停');
   await click('继续执行');
-  assert.match(await dialog.innerText(), /核实零成交后最多追价 8 次[\s\S]*优先补差/);
+  assert.match(await dialog.innerText(), /持续追价[\s\S]*优先补差/);
+  await click('确认继续实盘');
+  await page.locator('.cx-progress').getByRole('button', { name: '暂停', exact: true }).waitFor();
+  const resumed = (await service.state('BINANCE')).job;
+  assert.equal(resumed.autoResume.continuousRepriceUntil, resumed.validUntil);
+  await click('暂停');
+  await click('确认暂停');
+  await click('继续执行');
   await click('取消');
   await click('修改参数');
   const editor = page.getByRole('form', { name: '修改暂停任务' });
@@ -53,6 +65,36 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   assert.equal(await editor.getByLabel('挂单准入价差').inputValue(), '8');
   await click('保存参数');
   assert.match(await dialog.innerText(), /挂单准入价差 8 bp/);
+  assert.equal(orders.length, 0);
+});
+
+test('CrossEx 旧版普通 Maker 执行参数保留 8 次，手动继续确认后才切换持续追价', async t => {
+  const { site, service, orders } = await tradingSite(t);
+  const send = (op, payload) => service.command(op, { confirm: true, requestId: 'old-maker-' + op, ...payload }, 'fixture');
+  await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
+  const { previewId } = await service.preview({
+    action: 'open', short: 'BINANCE', mode: 'maker', makerLeg: 'B', qty: '20', slice: '10', intervalSec: 1,
+    spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'fixture');
+  await send('start', { previewId, mode: 'maker', makerLeg: 'B' });
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const progress = page.locator('.cx-progress');
+  await click('执行参数');
+  await progress.getByText(/核实零成交后最多追价 8 次/).waitFor();
+  assert.doesNotMatch(await progress.innerText(), /持续追价/);
+  await click('暂停');
+  await click('确认暂停');
+  await click('继续执行');
+  assert.match(await page.getByRole('dialog').innerText(), /在 24 小时授权内持续追价/);
+  await click('确认继续实盘');
+  await progress.getByRole('button', { name: '暂停', exact: true }).waitFor();
+  await progress.getByText(/在 24 小时授权内持续追价/).waitFor();
+  assert.doesNotMatch(await progress.innerText(), /最多追价 8 次/);
   assert.equal(orders.length, 0);
 });
 
@@ -122,9 +164,16 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     }
     await click('确认实盘计划');
     assert.match(await dialog.innerText(), /Gate 普通 Maker 挂单，Binance 按实际成交增量立即用市价单对冲（无保护限价）/);
-    if (closing) assert.match(await dialog.innerText(), /只减平仓.*卖出 Gate，买入 Binance/);
+    if (closing) {
+      assert.match(await dialog.innerText(), /分批平仓.*卖出 Gate，买入 Binance[\s\S]*规则明确拒单且零成交.*Gate 按差额重新开多.*保证金/);
+      assert.match(await preview.innerText(), /不计入已平股数/);
+      await layout(page, '390-close-restore');
+      await page.setViewportSize(viewport);
+      await layout(page, '1280-close-restore');
+    }
     await click('确认发送实盘委托');
     await progress.getByText('执行中', { exact: true }).waitFor();
+    if (closing) assert.equal(service.readonlyState().job.autoResume.restoreClose.base, '5');
     assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ 市价/);
     assert.match(await progress.innerText(), /挂单前滑点 10 bp/);
     await service.tick();
@@ -159,8 +208,10 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
       await click('继续执行');
       assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
       assert.match(await dialog.innerText(), /最低价差 1.5 bp/);
+      if (closing) assert.match(await dialog.innerText(), /Gate 按差额重新开多/);
       await click('确认继续实盘');
       await progress.getByText('执行中', { exact: true }).waitFor();
+      if (closing) assert.equal(service.readonlyState().job.autoResume.restoreClose.done, '3');
     }
     const due = service.readonlyState().job.nextAt;
     if (due > Date.now()) await new Promise(resolve => setTimeout(resolve, due - Date.now() + 5));

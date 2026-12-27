@@ -2,8 +2,8 @@ import './step-up-modal.css';
 import { LoaderCircle, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { StepUpMethod } from '../../../src/security/types.ts';
-import { api, ApiError } from '../api.ts';
+import type { StepUpIssueReply } from '../../../src/security/types.ts';
+import { acceptTradingSetup, api, ApiError } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   cancelStepUp,
@@ -22,14 +22,6 @@ interface StepUpModalProps {
   readonly prompt: ActiveStepUpPrompt;
 }
 
-interface StepUpIssueReply {
-  tradingMode?: true;
-  token: string;
-  expiresAt: number;
-  ttlMs: number;
-  method: StepUpMethod;
-}
-
 function preferredMode(methods: readonly StepUpFactor[]): StepUpFactor {
   return methods.includes('totp') ? 'totp' : 'password';
 }
@@ -46,6 +38,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
   const [mode, setMode] = useState<StepUpFactor>(() => preferredMode(prompt.methods));
   const [credential, setCredential] = useState('');
   const [tradingMode, setTradingMode] = useState(false);
+  const [tradingSetup, setTradingSetup] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lockUntilMs, setLockUntilMs] = useState<number | null>(null);
@@ -120,11 +113,19 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
     const body = mode === 'totp' ? { code: credential.trim() } : { password: credential };
     try {
       const issued = await api<StepUpIssueReply>('/api/security/step-up', {
-        body: { ...body, scope: prompt.scope, ...(tradingMode ? { tradingMode: true } : {}) },
+        body: {
+          ...body,
+          ...(tradingSetup ? { scope: 'trade', tradingSetup: true } : { scope: prompt.scope }),
+          ...(tradingMode ? { tradingMode: true } : {}),
+        },
       });
-      if (issued.tradingMode) trackTradingActivity(true);
+      if (!tradingSetup && issued.tradingMode) trackTradingActivity(true);
       if (!aliveRef.current) return;
       setCredential('');
+      if (tradingSetup) {
+        if (acceptTradingSetup(issued, flightId, tradingMode) && tradingMode) trackTradingActivity(true);
+        return;
+      }
       completeStepUp(
         { token: issued.token, expiresAt: resolveStepUpExpiresAt(issued), method: issued.method },
         flightId,
@@ -195,7 +196,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
           <div className="tp-dialog-body stepup-dialog-body">
             <div className="stepup-context" id="stepup-dialog-desc">
               <div className="stepup-context-head">
-                <span className="stepup-context-title">受保护的高危写操作</span>
+                <span className="stepup-context-title">本次操作</span>
                 {prompt.pendingCount > 1 ? (
                   <span className="stepup-pending-badge" data-stepup-pending-count={String(prompt.pendingCount)}>
                     待合并放行 {prompt.pendingCount} 个请求
@@ -207,7 +208,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
                   {prompt.labels.map(label => <li key={label}>{label}</li>)}
                 </ul>
               ) : null}
-              <p className="stepup-context-msg">{prompt.message}</p>
+              {!prompt.setupScope || !prompt.labels.length ? <p className="stepup-context-msg">{prompt.message}</p> : null}
             </div>
 
             {canTotp && canPassword ? (
@@ -267,20 +268,35 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
               </div>
             ) : null}
 
-            {prompt.scope === 'trade' ? (
+            {prompt.setupScope ? (
+              <label className="stepup-trading">
+                <input type="checkbox" data-trading-setup checked={tradingSetup} disabled={submitting}
+                  onChange={event => {
+                    setTradingSetup(event.target.checked);
+                    if (!event.target.checked && prompt.scope !== 'trade') setTradingMode(false);
+                  }} />
+                <span>同时验证交易、调杠杆和改策略
+                  <small>本页{tradingMode ? '策略参数' : '交易和策略参数'}有效 5 分钟，杠杆有效 30 分钟。</small>
+                  {tradingSetup ? <small>可改 CrossEx 暂停任务、原油规则、Bitget 四腿（含派息条款）和 Apyx 接针参数。配额和凭据另验。</small> : null}
+                </span>
+              </label>
+            ) : null}
+            {prompt.scope === 'trade' || tradingSetup ? (
               <label className="stepup-trading">
                 <input type="checkbox" data-trading-mode checked={tradingMode} disabled={submitting}
                   onChange={event => setTradingMode(event.target.checked)} />
-                <span>开启交易模式（最长 6 小时）<small>同一浏览器刷新后仍有效，30 分钟无操作自动锁定。可在设置中退出。</small></span>
+                <span>开启交易模式（最长 6 小时）<small>仅限日常交易。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。可在设置中退出。</small></span>
               </label>
             ) : null}
             <p className="stepup-note">
-              {singleUse(prompt.scope) ? '仅授权本次操作。'
+              {tradingSetup ? '只提交本次操作，后续操作仍需确认。'
+                : singleUse(prompt.scope) ? '仅授权本次操作。'
                 : prompt.scope === 'update' ? '本次验证仅用于系统更新，在同一浏览器和登录会话中有效 24 小时。刷新页面或重启服务后仍有效。'
                 : prompt.scope === 'risk' ? '本页调整杠杆和配额的验证有效期为 30 分钟。'
-                : tradingMode ? '交易模式仅适用于日常交易。'
+                : prompt.setupScope === 'strategy' ? '单独验证策略参数后，5 分钟内也可在本页管理凭据、钱包和金库。'
+                : tradingMode ? ''
                 : '本页同类操作的验证有效期为 5 分钟，刷新后需重新验证。'}
-              {prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。'}
+              {!tradingSetup && (prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。')}
             </p>
           </div>
 
@@ -302,7 +318,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
               aria-busy={submitting ? 'true' : undefined}
             >
               {submitting ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
-              {submitting ? '正在校验…' : locked ? `已限流（${lockRemainingSec}s）` : '验证并继续'}
+              {submitting ? '正在校验…' : locked ? `已限流（${lockRemainingSec}s）` : tradingSetup ? '验证三项并继续' : '验证并继续'}
             </button>
           </footer>
         </form>

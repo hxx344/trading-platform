@@ -72,17 +72,19 @@ export function createLossGateLease({ dir, monoNow = () => performance.now(), lo
   const file = join(dir, LOSS_GATE_FILE);
   let last: LossGatePush | null = null;
   let lastSignature = '';
-  let receivedMonoAt = 0;
+  let savedSignature = '';
+  /** 只有本进程收到过推送才有租约；磁盘上的状态重启后按已过期处理。 */
+  let receivedMonoAt = -Infinity;
   let persistenceError: string | null = null;
+  let unreadable = false;
   mkdirSync(dir, { recursive: true });
   try {
     const saved = parseLossGatePush(JSON.parse(readFileSync(file, 'utf8')));
     last = saved;
-    lastSignature = signature(saved);
-    // 租约不持久化：重启后只给磁盘上的最后状态一个新的本地接收窗口。
-    receivedMonoAt = monoNow();
+    lastSignature = savedSignature = signature(saved);
   } catch (error) {
     if ((error as { code?: unknown })?.code !== 'ENOENT') {
+      unreadable = true;
       persistenceError = `熔断副本无法读取：${textOf(error)}`;
       log(`亏损熔断：${persistenceError}，按状态未知暂停新开仓`);
     }
@@ -95,7 +97,7 @@ export function createLossGateLease({ dir, monoNow = () => performance.now(), lo
   }
 
   function openBlock(): LossGateBlock | null {
-    if (persistenceError) return UNKNOWN;
+    if (unreadable) return UNKNOWN;
     if (!last) return null;
     if (last.status === 'tripped') return TRIPPED;
     if (last.status === 'unknown') return UNKNOWN;
@@ -115,21 +117,23 @@ export function createLossGateLease({ dir, monoNow = () => performance.now(), lo
       const nextSignature = signature(push);
       if (last && push.instanceId === last.instanceId) {
         if (push.seq < last.seq || (push.seq === last.seq && nextSignature !== lastSignature)) return { accepted: false, persisted: persistenceError === null, view: view() };
-        if (push.seq === last.seq && persistenceError === null) return { accepted: true, persisted: true, view: view() };
       }
-      const changed = nextSignature !== lastSignature;
       last = push;
       lastSignature = nextSignature;
       receivedMonoAt = monoNow();
-      persistenceError = null;
-      if (changed) {
-        try { writeReplica(file, push); }
-        catch (error) {
-          // 新状态立即在内存生效；副本没落稳时不能按旧的 clear/disabled 继续放行。
-          persistenceError = `熔断副本写入失败：${textOf(error)}`;
-          log(`亏损熔断：${persistenceError}，按状态未知暂停新开仓`);
+      unreadable = false;
+      if (nextSignature !== savedSignature) {
+        try {
+          writeReplica(file, push);
+          savedSignature = nextSignature;
+          persistenceError = null;
+        } catch (error) {
+          // 内存状态已生效，不因磁盘故障误拦；每次续约都会重写，重启前没写成的状态由下一次推送补上。
+          const text = `熔断副本写入失败：${textOf(error)}`;
+          if (text !== persistenceError) log(`亏损熔断：${text}，内存状态继续生效，下次推送重试`);
+          persistenceError = text;
         }
-      }
+      } else persistenceError = null;
       return { accepted: true, persisted: persistenceError === null, view: view() };
     },
   };

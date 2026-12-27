@@ -234,6 +234,7 @@ interface LiveRigOptions {
   hedgeTraders?: Partial<Record<MakerHedgeVenue, MakerLiveHedgeTrader | null>>;
   accountIdOf?: (venue: CanonicalMakerSlowVenue | MakerHedgeVenue) => string | null;
   externalBlocker?: MakerLiveExecutionDeps['externalBlocker'];
+  hasSlowOpenOrder?: MakerLiveExecutionDeps['hasSlowOpenOrder'];
   fetchSlowFillsWindow?: MakerLiveExecutionDeps['fetchSlowFillsWindow'];
   readSlowPosition?: MakerLiveExecutionDeps['readSlowPosition'];
   readHedgePosition?: MakerLiveExecutionDeps['readHedgePosition'];
@@ -337,6 +338,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
     rh: opts?.hedgeTraders && 'rh' in opts.hedgeTraders ? opts.hedgeTraders.rh! : makeDefaultHedgeTrader('rh'),
   };
 
+  let hasSlowOpenOrderImpl = opts?.hasSlowOpenOrder;
   let fetchFillsImpl = opts?.fetchSlowFillsWindow;
   let readSlowPosImpl = opts?.readSlowPosition;
   let readHedgePosImpl = opts?.readHedgePosition;
@@ -374,6 +376,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
       getHedgeTrader: v => hedgeTraders[v],
       accountIdOf: opts?.accountIdOf,
       externalBlocker: opts?.externalBlocker,
+      hasSlowOpenOrder: (v, cloid, oid, sig) => (hasSlowOpenOrderImpl ? hasSlowOpenOrderImpl(v, cloid, oid, sig) : Promise.resolve(false)),
       fetchSlowFillsWindow: req => (fetchFillsImpl ? fetchFillsImpl(req) : Promise.resolve({ fills: [], complete: true, truncated: false, pages: 1, error: null })),
       readSlowPosition: (v, s, sig) => (readSlowPosImpl ? readSlowPosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
       readHedgePosition: (v, s, sig) => (readHedgePosImpl ? readHedgePosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
@@ -463,6 +466,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
     setSlowIocImpl: (fn: typeof slowIocImpl) => { slowIocImpl = fn; },
     setHedgePlaceImpl: (fn: typeof hedgePlaceImpl) => { hedgePlaceImpl = fn; },
     setHedgeResolveImpl: (fn: typeof hedgeResolveImpl) => { hedgeResolveImpl = fn; },
+    setHasSlowOpenOrderImpl: (fn: typeof hasSlowOpenOrderImpl) => { hasSlowOpenOrderImpl = fn; },
     setFetchFillsImpl: (fn: typeof fetchFillsImpl) => { fetchFillsImpl = fn; },
     setReadSlowPosImpl: (fn: typeof readSlowPosImpl) => { readSlowPosImpl = fn; },
     setReadHedgePosImpl: (fn: typeof readHedgePosImpl) => { readHedgePosImpl = fn; },
@@ -1126,9 +1130,10 @@ describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {
         assert.equal(vBoot.mode, 'live');
         assert.equal(vBoot.activeOrders[0]?.status, 'pending_reconcile', '进程重启后未决实盘单必须恢复为 pending_reconcile');
 
-        // 人工核清 attention 并查后现读持仓确认归 0 -> 安全核销闭环！
-        rebooted.clearLiveAttention('lighter:NVDA|entropy:NVDA');
+        // 人工核清 attention：慢腿仍为 +1.5 未配平时必须 409 阻断；确认双腿归 0 后方可放行核销闭环！
+        await assert.rejects(() => rebooted.clearLiveAttention('lighter:NVDA|entropy:NVDA'), /尚未配平或归零/);
         rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+        await rebooted.clearLiveAttention('lighter:NVDA|entropy:NVDA');
         rig.advanceClock(2_000);
         await rebooted.reconcileLive();
         await rebooted.waitLiveIdle();
@@ -1882,7 +1887,7 @@ describe('R3 Track-A 修复回归：减仓单豁免整点 pull 护盾、M2 多�
       assert.equal(posAfterAdlFail.qty, Number((fullQty - partialAdlQty).toFixed(2)), '[P1-2] ① 慢腿已发生的 ADL 数量即使对侧未满成也必须从慢腿预期实仓扣减');
       assert.equal(rig.engine.view({ touch: false }).liveStatus?.adlIncidents.at(-1)?.status, 'manual_review');
 
-      rig.engine.clearLiveAttention('lighter:NVDA|entropy:NVDA');
+      await rig.engine.clearLiveAttention('lighter:NVDA|entropy:NVDA');
       const vCleared = rig.engine.view({ touch: false });
       assert.deepEqual(vCleared.liveStatus?.attentionPairs, []);
       assert.equal(vCleared.liveStatus?.adlIncidents.some(a => a.status !== 'done'), false, '[P1-2] ① clearLiveAttention 必须同步结清 manual_review 的 adlIncidents 防永久阻塞');

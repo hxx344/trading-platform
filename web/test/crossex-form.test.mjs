@@ -7,7 +7,7 @@ import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/u
 import {
   activePairOfDraft, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
-  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
+  costUnavailableText, credentialsInputError, DEFAULT_DRAFT, entryDraft, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
   ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, calibratedLegView, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
   quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
@@ -75,8 +75,24 @@ const market = {
   short: { venue: 'BINANCE', mark: '10.01', rule: { step: '0.01' } },
 };
 
-test('四所合约可在任一腿查询，报价规则完整也不转换实盘草稿或杠杆请求', () => {
-  for (const symbol of ['DERIBIT_FUTURE_BTC_USDC', 'LIGHTER_FUTURE_BTC_USDC', 'ASTER_FUTURE_牛来_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
+test('Lighter 从价差或自定义进入默认普通挂单，双 FOK 和 Lighter RPI 不能生成委托', () => {
+  const a = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' };
+  const b = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' };
+  for (const [legA, legB] of [[a,b],[b,a]]) {
+    const pair = { id: 'custom', legA, legB, ratio: '1', ratioMode: 'qty' };
+    const quotes = { gate: { ...market.gate, ...legA }, short: { ...market.short, ...legB } };
+    const draft = { ...entryDraft(pair), unit: 'quantity', qty: '20', slice: '20' };
+    const account = { available: '1000', leverageBySymbol: { [a.symbol]: '3', [b.symbol]: '3' }, assetPrices: { USDC: '1' } };
+    assert.equal(draft.mode, 'maker');
+    assert.equal(toPlan(draft, quotes, account).mode, 'maker');
+    assert.throws(() => toPlan({ ...draft, mode: 'fok' }, quotes, account), /不支持双 FOK/);
+    assert.throws(() => toPlan({ ...draft, mode: 'rpi', makerLeg: legA === a ? 'A' : 'B' }, quotes, account), /不支持 RPI/);
+    assert.equal(leverageDraft({}, 'LIGHTER', '10', 200, 'LIGHTER_FUTURE_TRUMP_USDT').request, null);
+  }
+});
+
+test('三所只读合约可在任一腿查询，报价规则完整也不转换实盘草稿或杠杆请求', () => {
+  for (const symbol of ['DERIBIT_FUTURE_BTC_USDC', 'ASTER_FUTURE_牛来_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
     const venue = symbol.split('_')[0], other = PAIR_PRESETS[0].legA, selected = { symbol, venue, side: 'SHORT' };
     for (const [legA, legB] of [[other, selected], [selected, other]]) {
       const pair = { id: 'custom', legA, legB, ratio: '1', ratioMode: 'qty' };
@@ -217,6 +233,19 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   }
   assert.equal(confirmedRefusal('different-id', hint, rejected), null);
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
+});
+
+test('CrossEx 显示平台熔断的真实拒绝原因和解除指引', () => {
+  const messages = [
+    '当日亏损熔断已触发，已暂停新开仓，请到总览页核对后手动解除',
+    '当日亏损熔断状态无法读取，已暂停新开仓，平仓和减仓不受影响',
+  ];
+  for (const [index, text] of messages.entries()) {
+    const hint = refusalHint(409, 'precondition_failed', text);
+    assert.equal(hint, text + '。');
+    const rejected = new Error('原请求 loss-' + index + ' 已被拒绝，未派发。');
+    assert.equal(confirmedRefusal('loss-' + index, hint, rejected), rejected.message + hint);
+  }
 });
 
 test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续确认，Binance 显示市价对冲、OKX 保持限价 IOC', () => {

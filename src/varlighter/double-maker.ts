@@ -6,7 +6,9 @@
 // - 强制执行两道反马丁硬帽：① 单币（实仓 + 挂单）占账户净值 <= 2%..5%（默认 3%）；② 全户（|Live Gross Position USD| + ∑ Resting Open Orders Notional USD）/ Equity <= 1.25x（仅放行 reduceOnly 平仓/减险配平单，L084）。
 import { createHash } from 'node:crypto';
 
-import { IDENTITY_MAX_GAP_BPS, pairUnitProblem, type MarketSpec } from './model.ts';
+import { IDENTITY_MAX_GAP_BPS, isHyperliquidVenue, pairUnitProblem, type MarketSpec } from './model.ts';
+import { hyperliquidTickAt, roundEntropyPostOnlyPrice } from './maker-signal.ts';
+import { roundHyperliquidPrice } from './plan.ts';
 import {
   LIGHTER_POST_ONLY_EXPIRY_MS,
   ORDER_EXPIRY_MS,
@@ -425,6 +427,8 @@ export interface DoubleMakerOrderIntent {
   evidenceAt?: number;
   /** 首次撤单未完成的时刻，撤成前保留，用于告警。 */
   cancelPendingAt?: number;
+  /** 连续撤单未发出（notSent）次数，达上限锁入 attention 防止每秒重置 resting 死循环。 */
+  cancelNotSentCount?: number;
   note: string;
 }
 
@@ -557,16 +561,34 @@ function roundToDecimals(value: number, decimals: number, mode: 'floor' | 'ceil'
   return Number((rounded / factor).toFixed(d));
 }
 
-export function roundPassiveBuyPrice(rawPrice: number, bestAsk: number, market: MarketSpec): number {
+export function roundPassiveBuyPrice(rawPrice: number, bestAsk: number, market: MarketSpec, isHl = isHyperliquidVenue(market.venue)): number {
   const dec = market.priceDecimals ?? 2;
+  if (isHl) {
+    const lowBid = Math.min(bestAsk * 0.5, rawPrice * 0.5);
+    if (bestAsk > 0 && lowBid > 0 && bestAsk > lowBid && rawPrice > 0) {
+      const hlPx = roundEntropyPostOnlyPrice(rawPrice, 'buy', lowBid, bestAsk, dec);
+      if (hlPx !== null) return hlPx;
+    }
+    const step = hyperliquidTickAt(Math.max(1e-9, bestAsk * (1 - 1e-12)), dec);
+    return Math.max(step, roundHyperliquidPrice(Math.min(rawPrice, bestAsk - step), dec, false));
+  }
   const tick = tickOf(market);
   const maxPassive = bestAsk - tick;
   const clamped = Math.min(rawPrice, maxPassive);
   return Math.max(tick, roundToDecimals(clamped, dec, 'floor'));
 }
 
-export function roundPassiveSellPrice(rawPrice: number, bestBid: number, market: MarketSpec): number {
+export function roundPassiveSellPrice(rawPrice: number, bestBid: number, market: MarketSpec, isHl = isHyperliquidVenue(market.venue)): number {
   const dec = market.priceDecimals ?? 2;
+  if (isHl) {
+    const highAsk = Math.max(bestBid * 1.5 + 1, rawPrice * 1.5 + 1);
+    if (bestBid > 0 && highAsk > bestBid && rawPrice > 0) {
+      const hlPx = roundEntropyPostOnlyPrice(rawPrice, 'sell', bestBid, highAsk, dec);
+      if (hlPx !== null) return hlPx;
+    }
+    const step = hyperliquidTickAt(Math.max(1e-9, bestBid), dec);
+    return Math.max(step, roundHyperliquidPrice(Math.max(rawPrice, bestBid + step), dec, true));
+  }
   const tick = tickOf(market);
   const minPassive = bestBid + tick;
   const clamped = Math.max(rawPrice, minPassive);
@@ -574,12 +596,28 @@ export function roundPassiveSellPrice(rawPrice: number, bestBid: number, market:
 }
 
 function floorCommonQty(rawQty: number, m1: MarketSpec, m2: MarketSpec, ratio: number): { hlQty: number; ltQty: number } | null {
-  if (!Number.isFinite(rawQty) || rawQty <= 0) return null;
+  if (!Number.isFinite(rawQty) || rawQty <= 0 || !Number.isFinite(ratio) || ratio <= 0) return null;
   const hlDec = m1.sizeDecimals ?? 4;
   const ltDec = m2.sizeDecimals ?? 4;
-  const hlQty = roundToDecimals(rawQty, hlDec, 'floor');
-  const ltQty = roundToDecimals(hlQty / ratio, ltDec, 'floor');
-  if (hlQty <= 0 || ltQty <= 0) return null;
+  let hlQty = roundToDecimals(rawQty, hlDec, 'floor');
+  let ltQty = roundToDecimals(hlQty / ratio, ltDec, 'floor');
+  if (ltQty <= 0) return null;
+  const backHl = roundToDecimals(ltQty * ratio, hlDec, 'floor');
+  if (backHl < hlQty) {
+    hlQty = backHl;
+    ltQty = roundToDecimals(hlQty / ratio, ltDec, 'floor');
+  }
+  const ltStep = 10 ** -Math.max(0, Math.min(10, ltDec));
+  for (let i = 0; i < 64 && ltQty > 0 && Math.abs(hlQty - ltQty * ratio) > 1e-9; i++) {
+    const candidateHl = roundToDecimals(ltQty * ratio, hlDec, 'round');
+    if (candidateHl <= rawQty + 1e-12 && Math.abs(candidateHl - ltQty * ratio) <= 1e-9) {
+      hlQty = candidateHl;
+      break;
+    }
+    ltQty = roundToDecimals(ltQty - ltStep, ltDec, 'round');
+    hlQty = roundToDecimals(ltQty * ratio, hlDec, 'floor');
+  }
+  if (hlQty <= 0 || ltQty <= 0 || Math.abs(hlQty - ltQty * ratio) > 1e-9) return null;
   if (hlQty < (m1.minBase || 0) || ltQty < (m2.minBase || 0)) return null;
   return { hlQty, ltQty };
 }
@@ -611,6 +649,8 @@ const UNRESOLVED_ALERT_MS = 60_000;
 const SECOND_LEG_COOLDOWN_BASE_MS = 5_000;
 const SECOND_LEG_COOLDOWN_MAX_MS = 60_000;
 const SECOND_LEG_ALERT_COUNT = 5;
+/** 连续撤单未发出（notSent，如签名器缺失或前置异常）达上限即锁入 attention，破除每秒重置 resting 死循环。 */
+const MAX_CANCEL_NOT_SENT_STREAK = 3;
 /** 不短于 maxUnhedgedSec 的上限，正常等待配平不告警。 */
 const UNHEDGED_ALERT_MS = 5 * 60_000;
 
@@ -1143,7 +1183,9 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     if (trader.queryOrderStatus) {
       const inspected: OrderStatusInspect = await trader.queryOrderStatus(vo, defaultSignalFor);
       if (inspected.kind === 'absent') return { kind: 'absent', reason: inspected.reason };
-      if (inspected.kind === 'unknown') return { kind: 'unknown', reason: inspected.reason };
+      if (inspected.kind === 'unknown') {
+        return { kind: 'unknown', ...(inspected.conflict ? { conflict: true } : {}), reason: inspected.reason };
+      }
       if (inspected.working) {
         return { kind: 'working', filledQty: inspected.filledQty, oid: inspected.oid, note: inspected.note };
       }
@@ -1297,6 +1339,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
 
     const cancelRes: CancelOutcome = await trader.cancelByCloid(toVenueOrder(pair, ord, false), defaultSignalFor);
     if (cancelRes.kind === 'unknown') {
+      delete ord.cancelNotSentCount;
       ord.status = 'unknown';
       ord.note = `撤单结果未知：${scrub(cancelRes.reason)}`;
       st.phase = 'pending_reconcile';
@@ -1304,13 +1347,19 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       return 'pending';
     }
     if (cancelRes.kind === 'rejected' && cancelRes.notSent) {
-      // 撤单未离开进程：保持原挂单状态或下一轮重试，不能伪造已撤！
+      // 撤单未离开进程：保持原挂单状态；若连续达上限则立即锁入 attention，破除每秒重置 resting 死循环（P0-1）！
       ord.status = 'resting';
       ord.note = cancelRes.note;
       ord.cancelPendingAt ??= now();
+      ord.cancelNotSentCount = (ord.cancelNotSentCount ?? 0) + 1;
+      if (ord.cancelNotSentCount >= MAX_CANCEL_NOT_SENT_STREAK) {
+        st.phase = 'attention';
+        st.attentionReason = `委托 #${ord.clientId} 连续 ${ord.cancelNotSentCount} 次撤单未发出（${scrub(cancelRes.note)}），已锁入人工核对`;
+      }
       flush();
       return 'pending';
     }
+    delete ord.cancelNotSentCount;
 
     // L091 / L212：即便 cancelByCloid 返回 canceled 或 rejected（可能撤前刚满成），也必须再按原号查单核实最终成交量；若查无一律进入待核！
     const verify = await inspectOrderOnVenue(pair, ord);
@@ -1356,7 +1405,10 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     const active = st.orders.filter(o => isOrderActiveOrPending(o.status));
     const attention = st.phase === 'attention';
     if (!attention && !haltOpens && active.length > 1 && active.every(o => o.status === 'resting')) {
-      for (const ord of active) delete ord.cancelPendingAt;
+      for (const ord of active) {
+        delete ord.cancelPendingAt;
+        delete ord.cancelNotSentCount;
+      }
       return;
     }
     const unresolved = active.some(o => o.status === 'unknown' || o.status === 'sending');
@@ -1797,9 +1849,24 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         }
 
         const priceDec = deficitMarket.priceDecimals ?? 2;
-        const iocLimit = needSide === 'buy'
-          ? roundToDecimals(deficitQuote.ask * (1 + cfg.iocSlippageBps / 10_000), priceDec, 'ceil')
-          : Math.max(tickOf(deficitMarket), roundToDecimals(deficitQuote.bid * (1 - cfg.iocSlippageBps / 10_000), priceDec, 'floor'));
+        const isDeficitHl = deficitLeg === 'hl' || isHyperliquidVenue(deficitMarket.venue);
+        const rawIocLimit = needSide === 'buy'
+          ? deficitQuote.ask * (1 + cfg.iocSlippageBps / 10_000)
+          : Math.max(isDeficitHl ? hyperliquidTickAt(deficitQuote.bid, priceDec) : tickOf(deficitMarket), deficitQuote.bid * (1 - cfg.iocSlippageBps / 10_000));
+        const iocLimit = isDeficitHl
+          ? roundHyperliquidPrice(rawIocLimit, priceDec, needSide === 'buy')
+          : (needSide === 'buy'
+            ? roundToDecimals(rawIocLimit, priceDec, 'ceil')
+            : Math.max(tickOf(deficitMarket), roundToDecimals(rawIocLimit, priceDec, 'floor')));
+        if (!exchangeReduceOnly && (
+          iocQty < (deficitMarket.minBase || 0) - 1e-9
+          || (deficitMarket.minQuote > 0 && iocQty * iocLimit + 1e-9 < deficitMarket.minQuote)
+        )) {
+          st.phase = 'attention';
+          st.attentionReason = `待配平尾量 ${iocQty} 低于 ${deficitMarket.symbol} 最小委托门槛（minBase=${deficitMarket.minBase}, minQuote=${deficitMarket.minQuote}），交人工核对`;
+          flush();
+          return cloneState(runtime).pairs[pair.pairKey]!;
+        }
 
         await placeBoundedIocHedge(pair, st, {
           leg: deficitLeg,
@@ -1839,9 +1906,10 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       const skewedRawReservation = needSide === 'buy'
         ? unskewedReservation * (1 + skewBps / 10_000)
         : unskewedReservation * (1 - skewBps / 10_000);
+      const isDeficitHl = deficitLeg === 'hl' || isHyperliquidVenue(deficitMarket.venue);
       const skewedPassivePrice = needSide === 'buy'
-        ? roundPassiveBuyPrice(skewedRawReservation, deficitQuote.ask, deficitMarket)
-        : roundPassiveSellPrice(skewedRawReservation, deficitQuote.bid, deficitMarket);
+        ? roundPassiveBuyPrice(skewedRawReservation, deficitQuote.ask, deficitMarket, isDeficitHl)
+        : roundPassiveSellPrice(skewedRawReservation, deficitQuote.bid, deficitMarket, isDeficitHl);
 
       const existing = activeDeficitOrders[0] ?? null;
       if (existing) {
@@ -1851,6 +1919,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         const qtyMismatch = Math.abs(remExisting - targetHedgeQty) > sizeStepOf(deficitMarket) + 1e-9;
         if (!sideMismatch && !qtyMismatch && driftBps < cfg.requoteDriftBps) {
           delete existing.cancelPendingAt;
+          delete existing.cancelNotSentCount;
           flush();
           return cloneState(runtime).pairs[pair.pairKey]!;
         }
@@ -1866,6 +1935,15 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       const postCancelRaw = deficitLeg === 'hl' ? Math.abs(inv.netUnhedgedBase) : Math.abs(inv.netUnhedgedBase) / ratio;
       const postCancelQty = roundToDecimals(postCancelRaw, deficitDec, 'floor');
       if (postCancelQty <= 0) return cloneState(runtime).pairs[pair.pairKey]!;
+      if (!exchangeReduceOnly && (
+        postCancelQty < (deficitMarket.minBase || 0) - 1e-9
+        || (deficitMarket.minQuote > 0 && postCancelQty * skewedPassivePrice + 1e-9 < deficitMarket.minQuote)
+      )) {
+        st.phase = 'attention';
+        st.attentionReason = `待配平尾量 ${postCancelQty} 低于 ${deficitMarket.symbol} 最小委托门槛（minBase=${deficitMarket.minBase}, minQuote=${deficitMarket.minQuote}），交人工核对`;
+        flush();
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
 
       const rebalanceRisk = evaluateDoubleMakerRiskCaps({
         equityUsd: ctx.equityUsd,
@@ -1901,6 +1979,71 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       st.phase = 'quoting_dual';
       flush();
       await cancelUnpairedQuotes(pair, st, ctx.haltOpens);
+      const activeDual = st.orders.filter(o => isOrderActiveOrPending(o.status));
+      if (activeDual.length === 0 && (st.phase as DoubleMakerPhase) !== 'attention') {
+        const postCancelInv = computeConfirmedNetInventory(pair, st);
+        if (postCancelInv.netUnhedgedBase !== 0) {
+          st.unhedgedSinceAt ??= currentNow;
+          st.phase = 'passive_rebalance';
+          flush();
+        } else {
+          settleIfFlat(pair, st);
+        }
+        return cloneState(runtime).pairs[pair.pairKey]!;
+      }
+      if (
+        !ctx.haltOpens
+        && (st.phase as DoubleMakerPhase) !== 'attention'
+        && activeDual.length > 1
+        && activeDual.every(o => o.status === 'resting')
+        && hlQuote && ltQuote
+        && hlQuote.bid > 0 && hlQuote.ask >= hlQuote.bid
+        && ltQuote.bid > 0 && ltQuote.ask >= ltQuote.bid
+      ) {
+        const curHlMid = 0.5 * (hlQuote.bid + hlQuote.ask);
+        const curLtMidScaled = 0.5 * (ltQuote.bid + ltQuote.ask) * ratio;
+        const curRefMid = 0.5 * (curHlMid + curLtMidScaled);
+        const totalFee = hlMakerFee + ltMakerFee;
+        const halfOff = Math.max(0, 0.5 * (cfg.minEdgeBps + totalFee));
+        const hlOrd = activeDual.find(o => o.leg === 'hl') ?? null;
+        const ltOrd = activeDual.find(o => o.leg === 'lighter') ?? null;
+        let needRequote = false;
+        if (hlOrd && ltOrd && curRefMid > 0) {
+          const curBasisBps = ((curHlMid - curLtMidScaled) / curRefMid) * 10_000 - eqBasis;
+          const desiredHlSide: 'buy' | 'sell' = pair.closeOnly ? hlOrd.side : (curBasisBps >= 0 ? 'sell' : 'buy');
+          const targetHlPx = hlOrd.side === 'sell'
+            ? roundPassiveSellPrice(Math.max(hlQuote.ask, curRefMid * (1 + halfOff / 10_000)), hlQuote.bid, pair.hlMarket, true)
+            : roundPassiveBuyPrice(Math.min(hlQuote.bid, curRefMid * (1 - halfOff / 10_000)), hlQuote.ask, pair.hlMarket, true);
+          const curLtRefMid = curRefMid / ratio;
+          const targetLtPx = ltOrd.side === 'sell'
+            ? roundPassiveSellPrice(Math.max(ltQuote.ask, curLtRefMid * (1 + halfOff / 10_000)), ltQuote.bid, pair.lighterMarket, false)
+            : roundPassiveBuyPrice(Math.min(ltQuote.bid, curLtRefMid * (1 - halfOff / 10_000)), ltQuote.ask, pair.lighterMarket, false);
+          const hlDrift = (Math.abs(hlOrd.limit - targetHlPx) / Math.max(1e-9, hlOrd.limit)) * 10_000;
+          const ltDrift = (Math.abs(ltOrd.limit - targetLtPx) / Math.max(1e-9, ltOrd.limit)) * 10_000;
+          const curGrossEdge = hlOrd.side === 'sell'
+            ? ((hlOrd.limit - ltOrd.limit * ratio) / curRefMid) * 10_000 - eqBasis
+            : ((ltOrd.limit * ratio - hlOrd.limit) / curRefMid) * 10_000 + eqBasis;
+          const curNetEdge = curGrossEdge - totalFee;
+          const sideFlipped = !pair.closeOnly && desiredHlSide !== hlOrd.side && Math.abs(curBasisBps) >= cfg.minEdgeBps;
+          needRequote = hlDrift >= cfg.requoteDriftBps
+            || ltDrift >= cfg.requoteDriftBps
+            || (!pair.closeOnly && curNetEdge < -1e-6)
+            || sideFlipped;
+        }
+        if (needRequote) {
+          for (const ord of activeDual) {
+            await cancelAndVerifyRestingOrder(pair, st, ord);
+          }
+          const postCancelInv = computeConfirmedNetInventory(pair, st);
+          if (postCancelInv.netUnhedgedBase !== 0 && (st.phase as DoubleMakerPhase) === 'quoting_dual') {
+            st.unhedgedSinceAt ??= currentNow;
+            st.phase = 'passive_rebalance';
+            flush();
+          } else if (postCancelInv.netUnhedgedBase === 0 && !st.orders.some(o => isOrderActiveOrPending(o.status))) {
+            settleIfFlat(pair, st);
+          }
+        }
+      }
       return cloneState(runtime).pairs[pair.pairKey]!;
     }
     if (st.orders.length > 0) {
@@ -1989,12 +2132,20 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
     const totalMakerFeeBps = hlMakerFee + ltMakerFee;
     const halfOffsetBps = Math.max(0, 0.5 * (cfg.minEdgeBps + totalMakerFeeBps));
     const hlPassivePx = hlSide === 'sell'
-      ? roundPassiveSellPrice(Math.max(hlQuote.ask, refMid * (1 + halfOffsetBps / 10_000)), hlQuote.bid, pair.hlMarket)
-      : roundPassiveBuyPrice(Math.min(hlQuote.bid, refMid * (1 - halfOffsetBps / 10_000)), hlQuote.ask, pair.hlMarket);
+      ? roundPassiveSellPrice(Math.max(hlQuote.ask, refMid * (1 + halfOffsetBps / 10_000)), hlQuote.bid, pair.hlMarket, true)
+      : roundPassiveBuyPrice(Math.min(hlQuote.bid, refMid * (1 - halfOffsetBps / 10_000)), hlQuote.ask, pair.hlMarket, true);
     const ltRefMid = refMid / ratio;
     const ltPassivePx = ltSide === 'sell'
-      ? roundPassiveSellPrice(Math.max(ltQuote.ask, ltRefMid * (1 + halfOffsetBps / 10_000)), ltQuote.bid, pair.lighterMarket)
-      : roundPassiveBuyPrice(Math.min(ltQuote.bid, ltRefMid * (1 - halfOffsetBps / 10_000)), ltQuote.ask, pair.lighterMarket);
+      ? roundPassiveSellPrice(Math.max(ltQuote.ask, ltRefMid * (1 + halfOffsetBps / 10_000)), ltQuote.bid, pair.lighterMarket, false)
+      : roundPassiveBuyPrice(Math.min(ltQuote.bid, ltRefMid * (1 - halfOffsetBps / 10_000)), ltQuote.ask, pair.lighterMarket, false);
+    if (!isCloseOnly && (
+      (pair.hlMarket.minQuote > 0 && hlQty * hlPassivePx + 1e-9 < pair.hlMarket.minQuote)
+      || (pair.lighterMarket.minQuote > 0 && ltQty * ltPassivePx + 1e-9 < pair.lighterMarket.minQuote)
+    )) {
+      st.phase = 'idle';
+      flush();
+      return cloneState(runtime).pairs[pair.pairKey]!;
+    }
 
     const lockedGrossEdgeBps = hlSide === 'sell'
       ? ((hlPassivePx - ltPassivePx * ratio) / refMid) * 10_000 - eqBasis
@@ -2102,6 +2253,9 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
       st.attentionReason = null;
       st.reduceLocalRejects = 0;
       st.iocAttempts = 0;
+      for (const ord of st.orders) {
+        delete ord.cancelNotSentCount;
+      }
       const hasUnknown = st.orders.some(o => o.status === 'unknown' || o.status === 'sending');
       st.phase = hasUnknown ? 'pending_reconcile' : 'idle';
       flush();

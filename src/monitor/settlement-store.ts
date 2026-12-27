@@ -7,6 +7,7 @@ import { settlementGaps, type SettlementGap } from '../vendor/perpetual-funding-
 import { settlementSchedule, type SettlementSchedule } from '../vendor/funding-schedule.ts';
 
 export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
+export const SETTLEMENT_BUSY_TIMEOUT_MS = 25;
 export const EARLIEST = FUNDING_HISTORY_START;
 export const DAY = 86_400_000;
 export const CHUNK = 4 * DAY;
@@ -92,7 +93,7 @@ const decodeSettledRecord = (row: SqliteRow): SettledFundingRecord => ({
 
 export function openSettlementStore(file: string) {
   const managed = openManagedSqlite(file, {
-    busyTimeoutMs: 25,
+    busyTimeoutMs: SETTLEMENT_BUSY_TIMEOUT_MS,
     cacheSize: -2048,
     initSql: `
       CREATE TABLE IF NOT EXISTS settlement_contracts (
@@ -190,18 +191,23 @@ export function openSettlementStore(file: string) {
       return settlementGaps(anchors).find(gap => Math.floor(gap.from / 60_000) * 60_000 === start
         && gap.to <= end && gap.to + gap.interval > end) ?? null;
     }
-    const checkpointTimer = file !== ':memory:' ? setInterval(() => {
+    const checkpointPassive = () => {
       const res = managed.checkpointPassive();
       if (res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
         try {
           try { db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE);'); }
-          finally { db.exec('PRAGMA busy_timeout = 2000;'); }
+          finally { db.exec(`PRAGMA busy_timeout = ${SETTLEMENT_BUSY_TIMEOUT_MS};`); }
         } catch { /* best effort */ }
       }
+      return res;
+    };
+    const checkpointTimer = file !== ':memory:' ? setInterval(() => {
+      checkpointPassive();
     }, 10 * 60_000) : null;
     checkpointTimer?.unref?.();
     return {
-      checkpointPassive: () => managed.checkpointPassive(),
+      checkpointPassive,
+      pragmaSummary: () => managed.pragmaSummary(),
       close: () => { if (checkpointTimer) clearInterval(checkpointTimer); managed.close(); },
       cooldowns: () => new Map(selectHosts.all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,

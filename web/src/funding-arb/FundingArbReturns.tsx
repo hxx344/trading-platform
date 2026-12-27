@@ -37,14 +37,20 @@ export function ScenarioControls({
   value,
   strategyValue,
   showSpotControls = false,
+  more: controlledMore,
+  onMoreChange,
   apply,
 }: {
   value: FundingArbEconomicsParams;
   strategyValue?: Partial<FundingArbStrategyParams>;
   showSpotControls?: boolean;
+  more?: boolean;
+  onMoreChange?: (next: boolean) => void;
   apply: (v: FundingArbEconomicsParams & FundingArbStrategyParams) => void;
 }) {
-  const [more, setMore] = useState(false);
+  const [localMore, setLocalMore] = useState(false);
+  const more = controlledMore ?? localMore;
+  const setMore = onMoreChange ?? setLocalMore;
   const strat = strategyScenarioValues(strategyValue ?? {});
   return <form className="funding-arb-scenario" onSubmit={event => {
     event.preventDefault();
@@ -358,12 +364,12 @@ export function TrackingPanel({ report }: { report: FundingArbStateView['trackin
       <p className="muted">每 {report.intervalHours} 小时记录两榜前 {report.topN} 和自选，按固定基准独立跟踪 {report.retentionDays} 天内样本。深度抽查各组首位。掉榜样本保留，缺数与未成交不计入平均净额。</p>
       {!rows.some(r => r.total) ? <p>正在积累样本，首批到期后显示模拟结果。</p> : <>
         <div className="table-wrap"><table className="data"><thead><tr>
-          {['来源','入围','待结算','缺数据','未成交','完成','回本率','平均净额','最差单笔','最大回撤','规模衰减'].map(h => <th key={h}>{h}</th>)}
+          {['来源','入围','待结算','缺数据','未成交','完成','回本率','平均净额','最差单笔','最大回撤','规模衰减'].map((h, i) => <th key={h} className={i > 0 ? 'num' : undefined}>{h}</th>)}
         </tr></thead>
-        <tbody>{rows.map(r => <tr key={r.group}><td>{groupLabels[r.group]}</td><td>{r.total}</td><td>{r.pending}</td><td>{r.missing}</td>
-          <td>{r.unfilled}</td><td>{r.completed}</td><td>{fmtPctDirect(r.paybackPct, false, 1)}</td><td>{dollars(r.meanNetUsd)}</td>
-          <td>{dollars(r.worstNetUsd)}</td><td>{dollars(r.maxDrawdownUsd,false)} · {r.drawdownSamples} 笔</td>
-          <td>{fmtBps(r.sizeDecayBps, true)} · {r.matchedSizes} 对</td></tr>)}</tbody></table></div>
+        <tbody>{rows.map(r => <tr key={r.group}><td>{groupLabels[r.group]}</td><td className="num">{r.total}</td><td className="num">{r.pending}</td><td className="num">{r.missing}</td>
+          <td className="num">{r.unfilled}</td><td className="num">{r.completed}</td><td className="num">{fmtPctDirect(r.paybackPct, false, 1)}</td><td className="num">{dollars(r.meanNetUsd)}</td>
+          <td className="num">{dollars(r.worstNetUsd)}</td><td className="num">{dollars(r.maxDrawdownUsd,false)} · {r.drawdownSamples} 笔</td>
+          <td className="num">{fmtBps(r.sizeDecayBps, true)} · {r.matchedSizes} 对</td></tr>)}</tbody></table></div>
         <details><summary>按交易所组合查看模拟贡献</summary>{rows.map(r => <div key={r.group}>
           <strong>{groupLabels[r.group]}</strong>
           {r.contributions.map(c => <p key={c.longVenue + c.shortVenue}>多 {venueLabel(c.longVenue)} / 空 {venueLabel(c.shortVenue)} · {c.count} 笔 · {dollars(c.netUsd)}</p>)}

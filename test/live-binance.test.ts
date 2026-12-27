@@ -239,7 +239,14 @@ test('Binance 连接器：只有清单内的拒绝码算明确拒绝；其余错
     ['价格精度错误', () => json({ code: -4014 }, 400), 'rejected'],
     ['5xx 带价格码', () => json({ code: -4016 }, 502), 'uncertain'],
     ['保证金不足', () => json({ code: -2019, msg: 'Margin is insufficient.' }, 400), 'rejected'],
-    ['限流', () => json({ code: -1003, msg: 'Too many requests' }, 429), 'rejected'],
+    ['限流 429 -1003', () => json({ code: -1003, msg: 'Too many requests' }, 429), 'uncertain'],
+    ['限流 400 -1003', () => json({ code: -1003, msg: 'Too many requests' }, 400), 'uncertain'],
+    ['下单限频 -1015', () => json({ code: -1015, msg: 'Too many new orders' }, 400), 'uncertain'],
+    ['服务繁忙 -1008', () => json({ code: -1008, msg: 'Server is currently overloaded with other requests.' }, 400), 'uncertain'],
+    ['403 带拒绝码', () => json({ code: -2019, msg: 'WAF or gateway' }, 403), 'uncertain'],
+    ['408 带拒绝码', () => json({ code: -2019, msg: 'Request Timeout' }, 408), 'uncertain'],
+    ['418 IP 封禁带拒绝码', () => json({ code: -1003, msg: 'IP banned' }, 418), 'uncertain'],
+    ['429 带时间戳码不重发', () => json({ code: -1021, msg: 'Timestamp' }, 429), 'uncertain'],
     ['清单外错误码', () => json({ code: -1007, msg: 'Timeout waiting for response from backend server.' }, 408), 'uncertain'],
     ['重复客户订单号', () => json({ code: -4116, msg: 'ClientOrderId is duplicated.' }, 400), 'uncertain'],
     ['服务端错误', () => json({ code: -1001, msg: 'Internal error' }, 503), 'uncertain'],
@@ -255,6 +262,7 @@ test('Binance 连接器：只有清单内的拒绝码算明确拒绝；其余错
     venue.script('POST /fapi/v1/order', reply);
     await assert.rejects(connector.place(binding(), order(), send()),
       (error: unknown) => error instanceof VenueError && error.kind === expected && error.reasonCode === reasonCode, label);
+    assert.equal(venue.count('POST /fapi/v1/order'), 1, `${label}：绝不重发`);
   }
   // Cancel of an order the venue no longer knows (already filled) is not a refusal: it stays uncertain and is re-read.
   const { connector } = setup();
@@ -570,4 +578,23 @@ test('Binance -5021 仅识别纯 FOK 拒单，冲突的订单、非 FOK 和 5xx 
     await assert.rejects(connector.place(binding(), order({ timeInForce: tif }), send()), (e: unknown) =>
       e instanceof VenueError && (refusal ? e.kind === 'rejected' && e.reasonCode === 'price_moved' : e.kind === 'uncertain'));
   }
+});
+
+test('P2-13 Binance account()：多步请求耗时推进时钟时，receivedAt 取入口 startedAt 保守时刻', async () => {
+  let clock = NOW;
+  const venue = new FakeBinance();
+  venue.clock = clock;
+  const connector = createBinanceConnector({
+    credentials: () => ({ apiKey: KEY, apiSecret: SECRET }),
+    fetchImpl: async (url, init) => {
+      clock += 1_500;
+      venue.clock = clock;
+      return venue.fetch(url, init);
+    },
+    now: () => clock,
+  });
+  const entryAt = clock;
+  const snap = await connector.account(binding(), ['CLUSDT'], { signal: signal() });
+  assert.equal(snap.receivedAt, entryAt);
+  assert.ok(clock > entryAt);
 });

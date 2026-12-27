@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { layout, quote, tradingSite } from './crossex-fixture.mjs';
+
+test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转均不替用户改委托', { timeout: 30000 }, async t => {
+  const { site, service, flags, books, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'advice-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const a = 'BYBIT_FUTURE_FIGHT_USDT', b = 'GATE_FUTURE_FIGHT_USDT';
+  const snapshot = (venue, symbol, bid, ask, size) => {
+    const q = quote(venue, Date.now());
+    return { ...q, symbol, bid, ask, bids: [[bid, size]], asks: [[ask, size]], mark: '0.1',
+      rule: { ...q.rule, step: '1', min: '1', tick: '0.00001', supportRpi: venue === 'GATE' } };
+  };
+  flags.readPair = async () => ({
+    gate: snapshot('BYBIT', a, '0.09998', '0.10002', '10000'),
+    short: snapshot('GATE', b, '0.09999', '0.10001', '15000'),
+  });
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const writes = [];
+  let subscriptions = 0;
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/crossex/books') subscriptions++;
+    if (path.startsWith('/api/crossex/') && request.method() === 'POST') writes.push(path);
+  });
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
+    stale: false, error: null, items: [a, b].map(symbol => ({ venue: symbol.split('_')[0], symbol, base: 'FIGHT', quote: 'USDT' })),
+  } }));
+  const stream = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.ok());
+  await page.goto(site.origin + '/#/crossex/' + a + '/' + b);
+  await stream;
+  const ticket = page.locator('.cx-ticket');
+  const advice = ticket.getByRole('group', { name: '挂单腿建议' });
+  const maker = ticket.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲' });
+  const selection = ticket.getByRole('group', { name: '挂单腿', exact: true });
+  const bybit = selection.getByRole('button', { name: 'Bybit FIGHT 多' });
+  const gate = selection.getByRole('button', { name: 'Gate FIGHT 空' });
+  await ticket.getByRole('button', { name: '双 FOK' }).click();
+  assert.equal(await advice.count(), 0);
+  await maker.click();
+  await advice.getByText('建议挂 Bybit FIGHT 多').waitFor();
+  await advice.getByText('15,000 FIGHT').waitFor();
+  await gate.click();
+  await ticket.getByLabel('主腿参考金额').fill('1000');
+  await ticket.getByLabel('每批上限').fill('500');
+  await advice.getByText('3 倍').waitFor();
+  assert.equal(await gate.getAttribute('aria-pressed'), 'true');
+  await layout(page, '1280-maker-advice');
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await advice.screenshot({ path: 'output/playwright/crossex-maker-hint.png', caret: 'initial' });
+  const push = (size, withdrawn = false, at = Date.now()) => {
+    books.push('BINANCE', {
+      gate: { at, bids: [['0.09998', '10000']], asks: [['0.10002', '10000']] },
+      hedge: withdrawn ? { at, bids: [], asks: [] }
+        : { at, bids: [['0.09999', '500'], ['0.09992', size]], asks: [['0.10001', '15000']] },
+      rpi: { at, bids: [['0.09999', '90000']], asks: [['0.10001', '90000']] },
+    }, { legASymbol: a, legBSymbol: b });
+  };
+  await bybit.click();
+  await page.getByRole('group', { name: '显示档位' }).getByText('1 档').click();
+  push('5000');
+  await advice.getByText('建议挂 Gate FIGHT 空').waitFor();
+  await advice.getByText('7.30 bp').waitFor();
+  assert.equal(await bybit.getAttribute('aria-pressed'), 'true');
+  await page.setViewportSize(mobile);
+  push('500');
+  await advice.getByText('深度不足').waitFor();
+  await layout(page, '390-maker-advice');
+  // 保证撤盘晚于在途状态快照，随后用更新的普通盘恢复，不依赖下一次轮询。
+  const withdrawnAt = Date.now() + 800;
+  push('0', true, withdrawnAt);
+  await ticket.getByText(/等待两腿有效盘口/).waitFor();
+  assert.equal(await advice.count(), 0);
+  await ticket.getByRole('button', { name: /RPI 挂单/ }).click();
+  push('5000', false, withdrawnAt + 1);
+  assert.equal(await advice.count(), 0);
+  assert.equal(await bybit.isDisabled(), true);
+  await maker.click();
+  await bybit.click();
+  await advice.getByText('建议挂 Gate FIGHT 空').waitFor();
+  assert.deepEqual(writes, []);
+  assert.equal(subscriptions, 1);
+  const preview = page.waitForRequest(r => r.url().includes('/api/crossex/preview'));
+  await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
+  const { plan } = (await preview).postDataJSON();
+  // A 沿用原协议默认值，只有选择 B 才发送 makerLeg。
+  assert.deepEqual([plan.mode, plan.makerLeg, plan.qty, plan.slice], ['maker', undefined, '10000', '5000']);
+  await ticket.locator('.cx-preview').waitFor();
+  assert.equal(await advice.count(), 0);
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 同所 BTC 双多在挂单按钮、推荐和两条买入行区分 USDT 与 USDC', async t => {
+  const { site, flags } = await tradingSite(t);
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, mobile);
+  const items = ['USDT', 'USDC'].map(quote => ({
+    venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_' + quote, base: 'BTC', quote, defaultLeverage: '5',
+    supportCross: true, supportRpi: true, maxLimit: '100000', maxMarket: '40000',
+  }));
+  await page.route('**/api/crossex/catalog*', route => route.fulfill({ json: {
+    updatedAt: Date.now(), stale: false, error: null, items,
+  } }));
+  flags.readPair = pair => {
+    const at = Date.now();
+    const book = (leg, ask) => {
+      const q = quote('BYBIT', at);
+      q.rule.supportRpi = true;
+      return { ...q, symbol: leg.symbol, ask, asks: [[ask, '100000']] };
+    };
+    return { gate: book(pair.legA, '10.03'), short: book(pair.legB, '10.02') };
+  };
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: '自定义' }).click();
+  for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
+    await page.getByLabel(title + ' 交易所').selectOption('BYBIT');
+    await page.getByLabel(title + ' 合约').selectOption(items[i].symbol);
+    await page.getByRole('group', { name: title + ' 方向' }).getByText('多').click();
+  }
+  await page.getByRole('button', { name: '应用组合' }).click();
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲' }).click();
+  await ticket.getByRole('button', { name: '按数量' }).click();
+  await ticket.getByLabel('主腿总数量').fill('100');
+  for (const { quote } of items) {
+    await ticket.getByRole('button', { name: 'Bybit BTC/' + quote + ' 多' }).click();
+    await ticket.getByRole('rowheader', { name: 'Bybit BTC/' + quote + ' 买入' }).waitFor();
+  }
+  await ticket.getByText('建议挂 Bybit BTC/USDT 多').waitFor();
+  await ticket.getByText(/Bybit BTC\/USDC 对冲偏离中价更少/).waitFor();
+  await layout(page, '390-maker-same-venue');
+});

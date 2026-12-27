@@ -553,6 +553,20 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   stamp = Date.now();
   const rest = await feed.read('OKX', true);
   assert.equal(rest.short.bids[0][1], '0.02');
+  const tracking = new Socket();
+  const tracked = executionPrices(() => tracking as unknown as WebSocket, watch);
+  t.after(() => tracked.close());
+  assert.throws(() => tracked.track(feed, p, { gate: rest.short, short: rest.gate }), /合约不一致/);
+  tracked.track(feed, p, rest);
+  assert.equal(tracked.snapshot(p), undefined, '初始化保护信息不能把 REST 深度当成推送');
+  for (const [i, s] of watch.slice(0, 2).entries()) {
+    tracking.push({ event: 'update', channel: i ? 'order_book_5' : 'order_book_20',
+      result: { s, ts: Date.now(), b: [['10', '12.3']], a: [['11', '75.55']] } });
+    tracking.push({ event: 'update', channel: 'mark_price', result: { s, mp: '10.5' } });
+  }
+  assert.equal(tracked.snapshot(p)?.short.bids[0][1], '0.123');
+  assert.equal(tracked.snapshot(p)?.gate.asks[0][1], '7555');
+  assert.equal(tracked.snapshot(p)?.gate.capacityAt, rest.gate.capacityAt);
   prices.guard(rest.short);
   assert.equal(feed.isMarkCurrent!({ ...rest.short, bids: [], asks: [], at: 0 }), true);
   const independent = () => feed.readQuote!('OKX', { fresh: true, capacity: false, funding: false });
@@ -567,6 +581,7 @@ test('CrossEx 执行行情按所拆频道，Gate 与 OKX 张数各自转股，�
   assert.equal((await independent()).bid, null);
   assert.throws(() => prices.latest(rest, p), /已失效/);
   assert.throws(() => prices.guard(rest.short), /已变化/);
+  assert.equal(tracked.snapshot(p), undefined, '换规后不再采用原规格的跟踪盘口');
   assert.equal(feed.isMarkCurrent!(rest.short), false);
   t.mock.timers.tick(10);
   stamp = Date.now();

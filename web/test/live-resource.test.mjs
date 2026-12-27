@@ -11,6 +11,7 @@ import {
   attachCoarseClock,
   fundingBookRetention,
   isApyxKey,
+  isFundingArbKey,
   isFundingBookKey,
   isNewsKey,
   isOptionsIvKey,
@@ -18,6 +19,9 @@ import {
   movesRetention,
   newsRetention,
 } from '../src/use-live-resource.ts';
+import { foregroundReadsAllowed } from '../src/shared/read-activity.ts';
+import { invalidateReadViews, readDisplayView } from '../src/shared/read-view-client.ts';
+import { READ_BASE, READ_VERSION, readVersion } from '../../src/read-view.ts';
 
 function fakeEnvironment() {
   let now = 0, hidden = false, online = true, nextId = 0;
@@ -377,6 +381,12 @@ test('失效谓词覆盖全部公开/纸面复用路径，且不误伤告警或�
 
   assert.equal(isFundingBookKey('/api/fundingbook/state'), true);
   assert.equal(isFundingBookKey('/api/fundingbook/round?id=2'), false);
+
+  assert.equal(isFundingArbKey('/api/funding-arb/state'), true);
+  assert.equal(isFundingArbKey('/api/funding-arb/detail?symbol=BTC'), true);
+  assert.equal(isFundingArbKey('/api/funding-arb/multi-leg'), true);
+  assert.equal(isFundingArbKey('/api/funding-arb/multi-leg?legs=4'), true);
+  assert.equal(isFundingArbKey('/api/funding-arb/alerts'), false);
 });
 
 test('5 处 retain 与失效守卫：有效期内秒开复用、超期后台刷新、停用/401/403/423 清除保留', async () => {
@@ -755,4 +765,73 @@ test('审计回归[#77 §七 P1-1, P1-2, P1-21]：!entry 时 refresh/commit 清�
   for (const pct of [29, 57, 58]) {
     assert.equal(Math.round((pct / 100) * 100), pct);
   }
+});
+
+test('Perf #6：readDisplayView 在 HTTP 204 时零 JSON.parse 返回原对象引用，增量补丁与失效后分配新引用；foregroundReadsAllowed 在隐藏页返回 false', async () => {
+  invalidateReadViews();
+  const { createHash } = await import('node:crypto');
+  const versionOf = text => readVersion(createHash('sha256').update(text).digest('hex'), text.length);
+
+  const text1 = JSON.stringify({ items: [{ symbol: 'BTC', spreadBps: 12.5 }], generatedAt: 1000 });
+  const ver1 = versionOf(text1);
+  const text2 = JSON.stringify({ items: [{ symbol: 'BTC', spreadBps: 14.0 }], generatedAt: 2000 });
+  const ver2 = versionOf(text2);
+  const prefixLen = text1.indexOf('12.5');
+  const suffixStart = prefixLen + '12.5'.length;
+  const delta12 = JSON.stringify([[0, prefixLen], text2.slice(prefixLen), []].slice(0, 2));
+
+  let parseCalls = 0;
+  const origParse = JSON.parse;
+  JSON.parse = (...args) => {
+    parseCalls += 1;
+    return origParse(...args);
+  };
+  try {
+    const signal = new AbortController().signal;
+    const first = await readDisplayView('/api/var-screener', async known => {
+      assert.equal(known, '1');
+      return new Response(text1, { status: 200, headers: { [READ_VERSION]: ver1 } });
+    }, signal);
+    assert.ok(parseCalls >= 1);
+    const parsesAfterFirst = parseCalls;
+
+    // HTTP 204 with unchanged version: 0 JSON.parse calls and exact same object reference (===)!
+    const second = await readDisplayView('/api/var-screener', async known => {
+      assert.equal(known, ver1);
+      return new Response(null, { status: 204, headers: { [READ_VERSION]: ver1 } });
+    }, signal);
+    assert.equal(parseCalls, parsesAfterFirst, 'HTTP 204 版本未变时不得再次执行 JSON.parse');
+    assert.equal(second, first, 'HTTP 204 必须原引用返回以保持下游 useMemo([data]) 100% 命中');
+
+    // Delta patch 200: parses new view and updates cached reference for subsequent 204s.
+    const third = await readDisplayView('/api/var-screener', async known => {
+      assert.equal(known, ver1);
+      return new Response(delta12, { status: 200, headers: { [READ_BASE]: ver1, [READ_VERSION]: ver2 } });
+    }, signal);
+    assert.notEqual(third, first);
+    assert.equal(third.items[0].spreadBps, 14.0);
+    const parsesAfterDelta = parseCalls;
+
+    const fourth = await readDisplayView('/api/var-screener', async known => {
+      assert.equal(known, ver2);
+      return new Response(null, { status: 204, headers: { [READ_VERSION]: ver2 } });
+    }, signal);
+    assert.equal(parseCalls, parsesAfterDelta, '增量更新后的 204 同样零 JSON.parse 复用新引用');
+    assert.equal(fourth, third);
+
+    // After invalidation, known resets to '1' and a fresh object reference is parsed.
+    invalidateReadViews('/api/var-screener');
+    const fifth = await readDisplayView('/api/var-screener', async known => {
+      assert.equal(known, '1');
+      return new Response(text2, { status: 200, headers: { [READ_VERSION]: ver2 } });
+    }, signal);
+    assert.notEqual(fifth, third);
+  } finally {
+    JSON.parse = origParse;
+    invalidateReadViews();
+  }
+
+  assert.equal(foregroundReadsAllowed(true, false), true);
+  assert.equal(foregroundReadsAllowed(true, true), false, '隐藏标签页必须暂停后台深度核验请求');
+  assert.equal(foregroundReadsAllowed(false, false), false);
 });

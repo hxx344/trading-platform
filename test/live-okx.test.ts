@@ -254,7 +254,7 @@ test('OKX 零成交 IOC 区分未撮合、限价保护与人为或风控撤单',
   }
 });
 
-test('OKX 连接器：50011 限频与清单内拒绝码按已拒绝且不重发；5xx、未知码、坏回执、断线与超时按结果未知；守卫拒绝按未发送', async () => {
+test('OKX 连接器：清单内拒绝码按已拒绝且不重发；50011 限频、403/408/418/429、5xx、未知码、坏回执、断线与超时按结果未知；守卫拒绝按未发送', async () => {
   for (const [reply, expected, reasonCode] of [
     [() => failWrite('51006'), 'rejected', 'price_moved'], [() => fail('51006'), 'rejected', 'price_moved'],
     [() => json({ code: '1', data: [{ sCode: '51006', clOrdId: NATIVE, ordId: '' }] }), 'rejected', 'price_moved'],
@@ -267,7 +267,11 @@ test('OKX 连接器：50011 限频与清单内拒绝码按已拒绝且不重发�
     [() => json({ code: '51006', msg: { ordId: '123', accFillSz: '1' }, data: [] }), 'uncertain'],
     [() => json({ code: '1', inTime: [{ ordId: '123' }], data: [{ sCode: '51006' }] }), 'uncertain'],
     [() => failWrite('51006', 'price limit', 502), 'uncertain'],
-    [() => failWrite('50011', 'Too Many Requests', 429), 'rejected'], [() => fail('50011', 'Too Many Requests', 429), 'rejected'], [() => failWrite('51008', 'Insufficient balance'), 'rejected'],
+    [() => failWrite('50011', 'Too Many Requests', 429), 'uncertain'], [() => fail('50011', 'Too Many Requests', 429), 'uncertain'],
+    [() => failWrite('50011', 'Too Many Requests', 200), 'uncertain'], [() => fail('50011', 'Too Many Requests', 200), 'uncertain'],
+    [() => failWrite('51008', 'gateway 403', 403), 'uncertain'], [() => failWrite('51008', 'gateway 408', 408), 'uncertain'],
+    [() => failWrite('51008', 'gateway 418', 418), 'uncertain'], [() => fail('50102', 'timestamp on 429', 429), 'uncertain'],
+    [() => failWrite('51008', 'Insufficient balance'), 'rejected'],
     [() => failWrite('51016', 'Duplicated clOrdId'), 'uncertain'], [() => fail('50001', 'Service temporarily unavailable', 503), 'uncertain'], [() => failWrite('51008', 'x', 502), 'uncertain'],
     [() => json({ code: '0', msg: '', data: [] }), 'uncertain'], [() => json({ code: '0', msg: '', data: [{ clOrdId: NATIVE, ordId: '1', sCode: '1' }] }), 'uncertain'],
     [() => { throw new TypeError('socket hang up'); }, 'uncertain'],
@@ -403,8 +407,8 @@ test('OKX 连接器：再次 50102、重发前守卫拒绝、同步时钟失败�
   }
 });
 
-test('OKX 连接器：撤单拒绝 51400 / 51401 结果未知、50011 已拒绝；撤单异步时回报仍挂着，下一次查单才是已撤销', async () => {
-  for (const [code, expected] of [['51400', 'uncertain'], ['51401', 'uncertain'], ['50011', 'rejected']] as const) {
+test('OKX 连接器：撤单拒绝 51400 / 51401 / 50011 均按结果未知；撤单异步时回报仍挂着，下一次查单才是已撤销', async () => {
+  for (const [code, expected] of [['51400', 'uncertain'], ['51401', 'uncertain'], ['50011', 'uncertain']] as const) {
     const { venue, connector } = setup(fake => { fake.fill = 'rest'; });
     await connector.place(binding(), order({ timeInForce: 'gtc' }), send());
     venue.script('POST /api/v5/trade/cancel-order', () => failWrite(code, 'refused'));
@@ -519,14 +523,52 @@ test('OKX 对冲追价首次查无又返回异号，部分成交的异步撤单�
   });
 });
 
-test('端到端（OKX 同所）：首腿 50011 限频按已拒绝结束、不重发也不发对冲腿', async () => {
+test('端到端（OKX 同所）：首腿 50011 限频按结果未知原号核查，未入队时过观察窗结清且绝不重发，已入队成交时按原号对冲不发双倍单', async () => {
   await withExecutor(async ({ venue, run }) => {
     venue.script('POST /api/v5/trade/order', () => failWrite('50011', 'Too Many Requests', 429));
     const job = await run(sameOkx());
     assert.equal(job.status, 'failed', JSON.stringify(job.events.slice(-5)));
-    assert.equal(venue.count('POST /api/v5/trade/order'), 1);
+    assert.equal(venue.count('POST /api/v5/trade/order'), 1, '首腿未落地时绝不重发');
+    assert.ok(venue.count('GET /api/v5/trade/order') >= 3, '必须按原 clOrdId 查单核实');
     assert.equal(venue.net.size, 0);
+
+    // 网关报 50011 但请求实际已入撮合成交：按原号查到成交后仅发对冲腿，绝不换新号双倍开首腿
+    venue.script('POST /api/v5/trade/order', call => {
+      venue.create(call.body!);
+      return failWrite('50011', 'Too Many Requests', 429);
+    });
+    const landed = await run(sameOkx('1'));
+    assert.equal(landed.status, 'completed', JSON.stringify(landed.events.slice(-5)));
+    assert.equal(venue.count('POST /api/v5/trade/order'), 3, '仅原首腿 1 次 + 对冲腿 1 次，无重复首腿');
+    assert.deepEqual([venue.net.get('BZ-USDT-SWAP'), venue.net.get('CL-USDT-SWAP')], [-10, 10]);
   });
+});
+
+test('P2-10 & P2-13 OKX：place 显式拒绝 FOK 抛 not-sent（不落入 GTC limit），account() receivedAt 取入口 startedAt', async () => {
+  const { venue, connector } = setup();
+  await assert.rejects(
+    connector.place(binding(), order({ type: 'limit', limitPrice: '70.5', timeInForce: 'fok' }), send()),
+    kind('not-sent', /FOK/),
+  );
+  await assert.rejects(
+    connector.place(binding(), order({ type: 'market', limitPrice: null, timeInForce: 'fok' }), send()),
+    kind('not-sent', /FOK/),
+  );
+  assert.equal(venue.count('POST /api/v5/trade/order'), 0, '拒绝 FOK 时零写请求');
+
+  const slowVenue = new FakeOkx();
+  const slowConnector = createOkxConnector({
+    credentials: () => CREDENTIALS,
+    fetchImpl: async (url, init) => {
+      slowVenue.clock += 800;
+      return slowVenue.fetch(url, init);
+    },
+    now: () => slowVenue.clock,
+  });
+  const entryAt = slowVenue.clock;
+  const snap = await slowConnector.account(binding(), ['CLUSDT'], { signal: signal() });
+  assert.equal(snap.receivedAt, entryAt);
+  assert.ok(slowVenue.clock > entryAt);
 });
 
 test('原油行情：跨所价差按已配置交易所两两列出（Binance–Bybit、Binance–OKX、Bybit–OKX），OKX 盘口取自其连接器', async () => {

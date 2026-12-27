@@ -6,6 +6,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { PageCursor } from '../contracts.ts';
 import { cmp, fromUnits, isZero, units, sub } from '../decimal.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
+import { dailyRealizedRow, type DailyRealizedRow } from './daily-realized.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
   FLASH_LOOP_DB_FILE,
@@ -320,6 +321,7 @@ export class ApyxFlashLoopStore {
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 67108864;
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;
@@ -391,7 +393,8 @@ export class ApyxFlashLoopStore {
         attention_reason TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        closed_at INTEGER
+        closed_at INTEGER,
+        first_closed_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_fl_positions_status ON fl_positions (status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_fl_positions_closed ON fl_positions (closed_at DESC, id DESC);
@@ -495,12 +498,25 @@ export class ApyxFlashLoopStore {
     this.ensureColumn('fl_txs', 'finalized_block_hash', 'TEXT');
     this.ensureColumn('fl_txs', 'replacement_tx_hash', 'TEXT');
     this.ensureColumn('fl_txs', 'receipt_search_json', 'TEXT');
+    this.addFirstClosedAt();
     if (!this.db.prepare("SELECT 1 FROM fl_meta WHERE key = 'reviewed_strc_archives_v1'").get()) {
       this.tx(() => this.restoreUnsettledStrcArchives());
     }
     if (version < FLASH_LOOP_SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${FLASH_LOOP_SCHEMA_VERSION}`);
     }
+  }
+
+  /** 归档仓补还债或重开后再结清会改写 closed_at，净额却仍含往日盈亏，因此另记首次结清时刻。 */
+  private addFirstClosedAt(): void {
+    const cols = this.db.prepare('PRAGMA table_info(fl_positions)').all() as Array<{ name: string }>;
+    if (cols.some(c => c.name === 'first_closed_at')) return;
+    this.tx(() => {
+      this.db.exec('ALTER TABLE fl_positions ADD COLUMN first_closed_at INTEGER');
+      // 旧库没有留下首次结清时刻。已结清、待核对和抵押已全部撤出的仓都可能结清过，记 0 表示不明。
+      this.db.exec(`UPDATE fl_positions SET first_closed_at = 0
+        WHERE closed_at IS NOT NULL OR status IN ('closed', 'attention') OR closed_collateral_apy_raw = collateral_apy_raw`);
+    });
   }
 
   private restoreUnsettledStrcArchives(): void {
@@ -555,8 +571,8 @@ export class ApyxFlashLoopStore {
           open_tx_hash, close_tx_hash, hedge_symbol, hedge_ratio, target_hedge_qty,
           hedge_qty, unwound_hedge_qty, hedge_avg_price, unwind_avg_price, hedge_fee_usdc,
           realized_pnl_usdc, attention_reason, binance_account_key, market_key, market_id,
-          created_at, updated_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, closed_at, first_closed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       updatePosition: this.db.prepare(`
         UPDATE fl_positions SET
@@ -566,7 +582,7 @@ export class ApyxFlashLoopStore {
           close_tx_hash = ?, target_hedge_qty = ?, hedge_qty = ?, unwound_hedge_qty = ?,
           hedge_avg_price = ?, unwind_avg_price = ?, hedge_fee_usdc = ?,
           realized_pnl_usdc = ?, attention_reason = ?, binance_account_key = ?,
-          updated_at = ?, closed_at = ?
+          updated_at = ?, closed_at = ?, first_closed_at = COALESCE(first_closed_at, closed_at, ?)
         WHERE id = ?
       `),
       getPosition: this.db.prepare('SELECT * FROM fl_positions WHERE id = ?'),
@@ -923,7 +939,7 @@ export class ApyxFlashLoopStore {
       pos.hedgeQty, pos.unwoundHedgeQty, pos.hedgeAvgPrice, pos.unwindAvgPrice, pos.hedgeFeeUsdc,
       pos.realizedPnlUsdc, pos.attentionReason, pos.binanceAccountKey ?? null, pos.marketKey ?? null,
       pos.marketId ? pos.marketId.toLowerCase() : null,
-      pos.createdAt, pos.updatedAt, pos.closedAt,
+      pos.createdAt, pos.updatedAt, pos.closedAt, pos.closedAt,
     );
   }
 
@@ -935,7 +951,7 @@ export class ApyxFlashLoopStore {
       pos.closeTxHash, pos.targetHedgeQty, pos.hedgeQty, pos.unwoundHedgeQty,
       pos.hedgeAvgPrice, pos.unwindAvgPrice, pos.hedgeFeeUsdc,
       pos.realizedPnlUsdc, pos.attentionReason, pos.binanceAccountKey ?? null,
-      pos.updatedAt, pos.closedAt,
+      pos.updatedAt, pos.closedAt, pos.closedAt,
       pos.id,
     );
   }
@@ -989,6 +1005,19 @@ export class ApyxFlashLoopStore {
     const last = items.length > 0 ? items[items.length - 1]! : null;
     const nextCursor = hasMore && last ? `${last.closedAt ?? last.createdAt}.${last.id}` : null;
     return { items, nextCursor };
+  }
+
+  /**
+   * [from, until) 内结清的实盘仓净额聚合。
+   * 未结清仓的 realized_pnl_usdc 只是卖出回款减还债的现金流，不含本金与对冲盈亏，只计仓位数。
+   */
+  liveRealizedBetween(from: number, until: number): DailyRealizedRow {
+    return dailyRealizedRow(this.db.prepare(`SELECT COUNT(*) AS settled, COUNT(*) - COUNT(realized_pnl_usdc) AS unpriced,
+        COUNT(CASE WHEN COALESCE(first_closed_at, 0) < ? THEN 1 END) AS reclosed, COALESCE(SUM(realized_pnl_usdc), 0) AS net,
+        (SELECT COUNT(*) FROM fl_positions WHERE mode = 'live' AND status <> 'closed' AND closed_at IS NULL
+          AND (CAST(closed_collateral_apy_raw AS REAL) > 0 OR CAST(repaid_debt_usdc_raw AS REAL) > 0 OR CAST(unwound_hedge_qty AS REAL) > 0)) AS exiting
+      FROM fl_positions WHERE mode = 'live' AND status IN ('closed', 'attention') AND closed_at >= ? AND closed_at < ?`)
+      .get(from, from, until));
   }
 
   // ---- Onchain Txs (L095 / L212 / L213) ----

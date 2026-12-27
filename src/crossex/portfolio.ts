@@ -64,7 +64,12 @@ function stoppingChange(s: Ledger, halt: boolean, at: number) {
     if (s.rebalance) delete s.rebalance.authorization;
     disarmAdl(s, '急停已生效，请人工核查 ADL');
   }
-  if (!job || (!halt && job.plan.action !== 'open')) return;
+  if (!job) return;
+  if (!halt && job.plan.action !== 'open') {
+    // 暂停开仓撤销另一侧买开权限，原任务仍可只减和核对在途委托。
+    if (job.autoResume) delete job.autoResume.restoreClose;
+    return;
+  }
   delete job.autoResume;
   if (job.status !== 'running' && !(halt && job.status === 'paused')) return;
   if (halt) job.stopRequested = true;

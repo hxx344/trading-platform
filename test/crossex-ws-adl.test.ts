@@ -203,7 +203,7 @@ for (const trigger of ['pause', 'stop', 'kill', 'adl'] as const) {
     await f.service.tick();
     await pendingCtrl;
     const s = f.ledger(), job = s.job!;
-    assert.equal(job.status, trigger === 'stop' ? 'stopped' : 'paused', job.message);
+    assert.equal(job.status, trigger === 'stop' || trigger === 'kill' ? 'stopped' : 'paused', job.message);
     assert.equal(s.inBatch, false, job.message);
     assert.equal(job.pending, null);
     assert.equal(job.ioc, undefined);

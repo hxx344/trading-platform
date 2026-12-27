@@ -1,4 +1,4 @@
-import { alreadyCaptured, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol } from './pair.ts';
@@ -172,15 +172,30 @@ export function capturePush(book: Book, data: unknown, trade: boolean) {
   });
 }
 
+export function hasUnboundPendingCandidate(
+  current: Pick<PendingEvidence, 'pendingId' | 'pendingAliases'> | null | undefined,
+  sentAt: number | null | undefined,
+): boolean {
+  return Boolean(
+    current && !current.pendingId &&
+    current.pendingAliases?.some(row => !row.identityConflict && !beforeRebalanceWindow(row.at, sentAt ?? undefined)),
+  );
+}
+
 // A same-UID key rotation during the read does not erase execution evidence. Ignore
 // responses for a retired intent, another account, or a job that has already settled.
 export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch | undefined {
-  const { binding, job } = book.state;
+  const { binding, job, pendingAt } = book.state;
   const intent = intentFor(book, slot);
   if (!binding || !intent) return;
+  const rebalanceSentAt = slot === 'rebalance'
+    ? book.state.rebalance!.pending!.sentAt
+    : slot === 'pending' && pendingAt !== null
+      ? pendingAt
+      : undefined;
   return {
     uid: binding.uid, intent,
-    ...(slot === 'rebalance' ? { rebalanceSentAt: book.state.rebalance!.pending!.sentAt } : {}),
+    ...(rebalanceSentAt !== undefined ? { rebalanceSentAt } : {}),
     get orderId() { return evidence(book, slot)?.pendingId ?? null; },
     record(rows, aliases) {
       const s = book.state;

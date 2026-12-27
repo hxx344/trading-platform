@@ -97,6 +97,18 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         ? `${notionalTag} 稳健资金费`
         : `预设 · ${notionalTag}`;
 
+  const rwaAllChecked = ['equity', 'commodity', 'forex', 'index'].every(id => scanner.categories.includes(id as ScannerCategoryId));
+  const onlyCrypto = scanner.categories.length === 1 && categorySet.has('crypto');
+  const onlyRwa = rwaAllChecked && !categorySet.has('crypto') && !categorySet.has('unknown');
+  const categoryFiltered = scanner.categories.length < SCANNER_CATEGORIES.length;
+  const categoryMenuLabel = !categoryFiltered
+    ? `类别（${SCANNER_CATEGORIES.length} / ${SCANNER_CATEGORIES.length}）`
+    : onlyCrypto
+      ? '类别 · 仅加密'
+      : onlyRwa
+        ? '类别 · 仅 RWA'
+        : `类别（${scanner.categories.length} / ${SCANNER_CATEGORIES.length}）`;
+
   return <>
     <div className="scanner-toolbar" role="group" aria-label="行情筛选" id="spread-filters" tabIndex={-1}>
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
@@ -142,10 +154,12 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         <div className="scanner-menu-actions"><button type="button" onClick={onResetColumns}>恢复默认列</button></div>
         {SCANNER_COLUMNS.map(column => <label key={column.id}><input type="checkbox" checked={hasColumn(column.id)} onChange={() => onToggleColumn(column.id)}/>{column.label}</label>)}
       </ScannerMenu> : null}
-      <label className="scanner-asset-toggle"><input type="checkbox" checked={['equity', 'commodity', 'forex', 'index'].every(id => scanner.categories.includes(id as ScannerCategoryId))} onChange={event => onToggleRwa(event.target.checked)}/>RWA</label>
-      <label className="scanner-asset-toggle"><input type="checkbox" checked={categorySet.has('crypto')} onChange={() => onToggleCategory('crypto')}/>加密</label>
-      <ScannerMenu label={`类别（${scanner.categories.length} / ${SCANNER_CATEGORIES.length}）`}>
-        <div className="scanner-menu-actions"><button type="button" onClick={onResetCategories}>全部类别</button></div>
+      <ScannerMenu label={categoryMenuLabel} className={categoryFiltered ? 'is-active' : undefined}>
+        <div className="scanner-menu-actions">
+          <button type="button" onClick={onResetCategories}>全部类别</button>
+          <button type="button" onClick={() => onToggleRwa(!rwaAllChecked)}>{rwaAllChecked ? '取消 RWA' : '勾选 RWA'}</button>
+          <button type="button" onClick={() => onToggleCategory('crypto')}>{categorySet.has('crypto') ? '取消加密' : '勾选加密'}</button>
+        </div>
         {SCANNER_CATEGORIES.map(category => <label key={category.id}><input type="checkbox" checked={categorySet.has(category.id)} onChange={() => onToggleCategory(category.id)}/>{category.label}</label>)}
         <p>按交易所已核验分类；未知或两腿分类不一致归入未分类。</p>
       </ScannerMenu>

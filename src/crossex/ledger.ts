@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
+import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
@@ -54,10 +55,14 @@ export interface Ledger extends PendingEvidence {
   portfolioAdl?: import('./portfolio-adl.ts').PortfolioAdlJournal;
   /** 批次预留与第一笔原号一起写盘。终态核清前一直保留。 */
   reservation?: { usd: string; margin: string; notionalUsd: number; reservationId?: string };
+  // 近期平仓修复的拒绝或核零记录只作反证索引，不构成下单或发起回补的许可。
+  closeZeros?: { intent: NonNullable<Job['pending']>; at: number; id?: string; key?: string; reservation?: Ledger['reservation'] }[];
+  closeReview?: string;
   adl?: import('./adl.ts').AdlState;
   iocEvidence?: PendingEvidence;
   binding: { uid: string; fingerprint: string } | null;
   bindingVersion: string;
+  bindingExecFloor?: number;
   leverage: State['pendingLeverage'];
   notice: string | null;
   owned: Record<LegacyVenue, string>;
@@ -70,6 +75,14 @@ export interface Ledger extends PendingEvidence {
   // Persisted from before the first dispatch through BOTH terminal fills and the subsequent position read.
   inBatch: boolean;
   pendingAt: number | null;
+}
+export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
+  const intent = s.job?.pending;
+  if (!s.job?.autoResume?.restoreClose || !intent || intent.tif !== 'FOK' || !/^koru-b[rh]-/.test(intent.text) ||
+      !s.pendingAt || (order && (order.text !== intent.text || order.filled !== '0'))) return;
+  // 同进度至多 40 次只减复查和 3 次回补，显示用的 20 条成交记录不能覆盖全部原号。
+  s.closeZeros = [{ intent, at: s.pendingAt, id: order?.id, key, reservation: s.reservation },
+    ...(s.closeZeros ?? [])].slice(0, 48);
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
 type StoredExecution = Order & { _performanceBinding?: string; _scope?: string };
@@ -85,6 +98,14 @@ export interface ExecutionRecord { rowid: number; jobId: string | null; order: O
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
 export const conflict = (message: string) => new ContractError(409, 'precondition_failed', message);
 
+interface JoblessExecEntry { order: Order; scopeSuffixId?: boolean }
+const joblessExecs = new WeakMap<Ledger, JoblessExecEntry[]>();
+export function recordJoblessExecution(draft: Ledger, order: Order, opts?: { scopeSuffixId?: boolean }) {
+  const list = joblessExecs.get(draft) ?? [];
+  list.push({ order, scopeSuffixId: opts?.scopeSuffixId });
+  joblessExecs.set(draft, list);
+}
+
 type Stmt = ReturnType<DatabaseSync['prepare']>;
 interface PreparedStatements {
   selectCmd: Stmt;
@@ -92,6 +113,7 @@ interface PreparedStatements {
   updateCmdReject: Stmt;
   updateLedger: Stmt;
   insertExec: Stmt;
+  maxExecRowid: Stmt;
   pruneCmds: Stmt;
   pruneExecs: Stmt;
 }
@@ -133,6 +155,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance);
   let closed = false;
   let commits = 0;
+  let managedDb: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
   let stmts: PreparedStatements | null = null;
   const primary = id === 'primary';
@@ -169,14 +192,19 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   function close() {
     if (closed) return;
     closed = true;
+    const managed = managedDb;
     const handle = db;
+    managedDb = null;
     db = null;
     stmts = null;
     if (store.blocked.get(id) === blocked) {
       store.listeners.delete(id);
       store.blocked.delete(id);
     }
-    if (primary) handle?.close();
+    if (primary) {
+      if (managed) managed.close();
+      else handle?.close();
+    }
   }
   function ensureDb(): { db: DatabaseSync; stmts: PreparedStatements } {
     assertOpen();
@@ -187,12 +215,16 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       stmts = shared.stmts;
       return shared;
     }
-    const handle = new DatabaseSync(dbPath);
+    const managed = openManagedSqlite(dbPath, {
+      busyTimeoutMs: 0,
+      synchronous: 'FULL',
+      journalSizeLimitBytes: 67_108_864,
+      foreignKeys: true,
+      tempStore: 'FILE',
+    });
+    const handle = managed.db;
     try {
       handle.exec(`
-        PRAGMA busy_timeout = 0;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
         CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
@@ -210,24 +242,27 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         updateCmdReject: handle.prepare('UPDATE commands SET receipt=NULL, rejection=? WHERE requestId=?'),
         updateLedger: handle.prepare('UPDATE ledger SET payload=?, revision=revision+1 WHERE id=1 AND revision=?'),
         insertExec: handle.prepare('INSERT INTO executions VALUES(?,?,?)'),
+        maxExecRowid: handle.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM executions'),
         pruneCmds: handle.prepare(`
           DELETE FROM commands WHERE requestId IS NOT ? AND requestId IS NOT ? AND rowid NOT IN (
             SELECT rowid FROM commands ORDER BY rowid DESC LIMIT 500
           )
         `),
         pruneExecs: handle.prepare(`
-          DELETE FROM executions WHERE jobId IS NOT ? AND jobId NOT IN
+          DELETE FROM executions WHERE (jobId IS NULL OR (jobId IS NOT ? AND jobId NOT IN
             (SELECT json_extract(j.value, '$.state.job.id') FROM ledger l, json_each(l.payload, '$._portfolio.groups') j
-            WHERE json_extract(j.value, '$.state.job.id') IS NOT NULL) AND rowid NOT IN (
-            SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1000
+            WHERE json_extract(j.value, '$.state.job.id') IS NOT NULL))) AND rowid NOT IN (
+            SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 5000
           )
         `),
       };
+      managedDb = managed;
       db = handle;
       stmts = prepared;
       return { db, stmts };
     } catch (error) {
-      try { handle.close(); } catch { /* ignore */ }
+      managed.close();
+      managedDb = null;
       db = null;
       stmts = null;
       throw error;
@@ -278,9 +313,17 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const previous = state;
     const draft = structuredClone(state);
     change(draft);
-    if (!draft.inBatch && !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending && !draft.job?.pendingHedge) {
+    if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
+    if (!draft.inBatch || draft.job?.id !== previous.job?.id) delete draft.closeReview;
+    const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
+    // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
+    const clearedRestore = previous.job?.plan?.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
+      previous.owned.GATE === draft.owned.GATE;
+    if (idleOrders && (clearedRestore || (!draft.inBatch && !draft.job?.pendingHedge))) {
       delete draft.reservation;
-    } else if (store.reservations.has(id)) draft.reservation = store.reservations.get(id);
+    } else if (store.reservations.has(id) && !(idleOrders && draft.job?.plan?.action === 'close')) {
+      draft.reservation = store.reservations.get(id);
+    }
     const next = new Map(store.rows);
     next.set(id, { state: draft, revision: revision + 1 });
     if (next.size > 32) throw conflict(portfolioErrors.full);
@@ -344,6 +387,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
     }
+    const extraExecs: { scope: string; binding: string; order: Order; scopeSuffixId?: boolean }[] = [];
+    for (const [key, row] of next) {
+      if (store.rows.get(key) === row) continue;
+      for (const item of joblessExecs.get(row.state) ?? []) {
+        extraExecs.push({ scope: key, binding: row.state.bindingVersion, order: item.order, scopeSuffixId: item.scopeSuffixId });
+      }
+    }
     const main = next.get('primary')!;
     const saved: StoredRoot = { ...main.state };
     if (Object.keys(budgets).length) saved._rebalanceBudgets = budgets;
@@ -356,6 +406,14 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const { db: handle, stmts: s } = ensureDb();
     handle.exec('BEGIN IMMEDIATE');
     try {
+      if (bindingChanged) {
+        const floor = Number((s.maxExecRowid.get() as { m?: number } | undefined)?.m ?? 0);
+        main.state.bindingExecFloor = floor;
+        saved.bindingExecFloor = floor;
+        for (const [key, entry] of next) {
+          if (key !== 'primary') entry.state.bindingExecFloor = floor;
+        }
+      }
       if (s.updateLedger.run(JSON.stringify(saved), store.sequence).changes !== 1) throw conflict('执行账本已由其他实例接手');
       if (result) s.insertCmd.run(
         result.requestId, result.operation, result.subject, result.hash, result.at,
@@ -365,14 +423,25 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         throw conflict('未找到待更新的命令记录');
       }
       if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion, ...(!primary && { _scope: id }) }));
+      for (const extra of extraExecs) {
+        const storedOrder = extra.scopeSuffixId
+          ? { ...extra.order, id: `${extra.order.id}#${extra.scope.slice(0, 16)}` }
+          : extra.order;
+        s.insertExec.run(storedOrder.text, null, JSON.stringify({
+          ...storedOrder,
+          _performanceBinding: extra.binding,
+          ...(extra.scope !== 'primary' && { _scope: extra.scope }),
+        }));
+      }
       if ((commits + 1) % 64 === 0) {
         s.pruneCmds.run([...next.values()].find(row => row.state.leverage)?.state.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');
+      for (const row of next.values()) joblessExecs.delete(row.state);
       store.portfolioActive = !!saved._portfolio;
       store.budgets = budgets;
-      if (order || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
+      if (order || extraExecs.length || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
       store.sequence++;
       for (const key of store.rows.keys()) if (!next.has(key)) store.rows.delete(key);
       for (const [key, entry] of next) {
@@ -516,7 +585,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         if (existing) { state = existing.state; revision = existing.revision; }
         else {
           revision = main.portfolioStopEpoch ?? 0;
-          state.binding = main.binding; state.bindingVersion = main.bindingVersion; state.activePair = pair;
+          state.binding = main.binding; state.bindingVersion = main.bindingVersion; state.bindingExecFloor = main.bindingExecFloor; state.activePair = pair;
           syncBudget(store.budgets, state, nyDateYmd(now()));
         }
       }
@@ -596,16 +665,39 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
       const pending = !!(state.job?.pending || state.job?.ioc || state.rebalance?.pending || state.inBatch || blocked());
       const raw = db?.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT 5001').all() ?? [];
-      const orders: Order[] = [];
-      let gap = raw.length > 5000;
-      let previous = 0;
-      for (const row of raw.slice(0, 5000).reverse()) {
-        const rowid = Number(row.rowid);
-        if (rowid !== previous + 1) gap = true;
-        previous = rowid;
+      const olderTruncated = raw.length > 5000;
+      const parsed = raw.slice(0, 5000).reverse().map(row => {
         const { order, binding } = readExecution(String(row.payload));
-        if (binding === state.bindingVersion || (binding === undefined && state.job && row.jobId === state.job.id)) orders.push(order);
-        else if (!binding) gap = true;
+        const current = binding === state.bindingVersion || (binding === undefined && Boolean(state.job && row.jobId === state.job.id));
+        const kind: 'current' | 'other' | 'unknown' = current ? 'current' : binding ? 'other' : 'unknown';
+        return { rowid: Number(row.rowid), order, kind };
+      });
+      const orders = parsed.filter(r => r.kind === 'current').map(r => r.order);
+      const floor = state.bindingExecFloor;
+      const firstCurrent = parsed.findIndex(r => r.kind === 'current');
+      let gap = false;
+      if (firstCurrent === -1) {
+        if (floor !== undefined) {
+          gap = parsed.some(r => r.rowid > floor && r.kind === 'unknown');
+        } else {
+          let lastUnknown = -1, lastOther = -1;
+          for (let i = 0; i < parsed.length; i++) {
+            if (parsed[i]!.kind === 'unknown') lastUnknown = i;
+            else if (parsed[i]!.kind === 'other') lastOther = i;
+          }
+          gap = lastUnknown > lastOther;
+        }
+      } else {
+        const firstRow = parsed[firstCurrent]!;
+        const anchoredByStart = firstCurrent === 0 && !olderTruncated && firstRow.rowid === 1;
+        const anchoredByFloor = floor !== undefined && firstRow.rowid === floor + 1;
+        const anchoredByOther = firstCurrent > 0 && parsed[firstCurrent - 1]!.kind === 'other'
+          && firstRow.rowid === parsed[firstCurrent - 1]!.rowid + 1;
+        if (!anchoredByStart && !anchoredByFloor && !anchoredByOther) gap = true;
+        for (let i = firstCurrent; i < parsed.length; i++) {
+          if (i > firstCurrent && parsed[i]!.rowid !== parsed[i - 1]!.rowid + 1) gap = true;
+          if (parsed[i]!.kind !== 'current') gap = true;
+        }
       }
       return { orders, owned, pending, gap };
     },

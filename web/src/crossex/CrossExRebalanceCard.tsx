@@ -129,7 +129,18 @@ export function CrossExRebalanceCard({
     if (preview?.metrics.repair) previewBox.current?.scrollIntoView({ block: 'center' });
   }, [preview?.previewId, preview?.metrics.repair]);
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - vm.now) / 1000)) : 0;
-  const disabled = vm.busy || vm.unavailable || !state.configured || vm.busyJob || Boolean(reb?.pending);
+  const disabledReason = vm.busy
+    ? '请求处理中，请稍候'
+    : vm.unavailable
+      ? '等待服务刷新最新状态'
+      : !state.configured
+        ? '请先连接 CrossEx 专用账户'
+        : vm.busyJob
+          ? '当前有进行中的委托任务，请等待完成后再调仓'
+          : reb?.pending
+            ? '存在待核对的调仓或 ADL 保护委托，请先核清原单'
+            : undefined;
+  const disabled = Boolean(disabledReason);
 
   function updateDraft(patch: Partial<RebalanceConfigDraft>) {
     setFormError(null);
@@ -259,6 +270,7 @@ export function CrossExRebalanceCard({
           type="button"
           className="button primary"
           disabled={disabled}
+          title={disabledReason}
           onClick={() => void vm.getRebalancePreview(pair)}
         >
           一键立即对齐
@@ -342,6 +354,15 @@ export function CrossExRebalanceCard({
           type="button"
           className="button danger"
           disabled={vm.busy || vm.unavailable || remaining <= 0 || !preview.metrics.needsRebalance || !preview.metrics.orderQty}
+          title={vm.busy
+            ? '请求处理中，请稍候'
+            : vm.unavailable
+              ? '等待服务刷新最新状态'
+              : remaining <= 0
+                ? '调仓预览已失效，请重新生成预览'
+                : (!preview.metrics.needsRebalance || !preview.metrics.orderQty)
+                  ? (preview.metrics.blockedReason ?? preview.metrics.cappedReason ?? '当前偏离度在安全死区内，无需调仓')
+                  : undefined}
           onClick={() => void vm.executeRebalance()}
         >
           确认立即调仓
@@ -396,7 +417,13 @@ export function CrossExRebalanceCard({
             </select>
           </label>
         )}
-        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || !state.configured} onClick={() => void saveDraftRules()}>
+        <button
+          type="button"
+          className="button secondary"
+          disabled={vm.busy || vm.unavailable || !state.configured}
+          title={vm.busy ? '请求处理中，请稍候' : vm.unavailable ? '等待服务刷新最新状态' : !state.configured ? '请先连接 CrossEx 专用账户' : undefined}
+          onClick={() => void saveDraftRules()}
+        >
           保存规则
         </button>
       </div>

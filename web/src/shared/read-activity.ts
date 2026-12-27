@@ -4,7 +4,8 @@
 const hiddenNow = () => typeof document !== 'undefined' && document.hidden;
 
 export const backgroundReadDelay = (delay: number, hidden = hiddenNow()) => hidden ? Math.max(30_000, delay) : delay;
-export const readsAllowed = (active: boolean) => active && (typeof navigator === 'undefined' || navigator.onLine);
+export const readsAllowed = (active: boolean) => active && (typeof navigator === 'undefined' || navigator.onLine !== false);
+export const foregroundReadsAllowed = (active: boolean, hidden = hiddenNow()) => !hidden && readsAllowed(active);
 
 /** Resume selected reads after foreground/network/BFCache restoration without changing action state. */
 export function observeReadActivity(synchronize: () => void, refresh = synchronize) {

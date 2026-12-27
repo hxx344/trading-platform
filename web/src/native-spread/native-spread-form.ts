@@ -517,7 +517,8 @@ export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
 ): NativeForm {
-  return { ...setNativeTimed(prev, false), mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
+  const { funding: _dropFunding, ...base } = setNativeTimed(prev, false);
+  return { ...base, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
 }
 
 export function hasOkxMarginMismatch(venue: Venue, accountMode: string, positionMarginMode: string | null): boolean {

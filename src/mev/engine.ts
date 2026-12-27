@@ -23,12 +23,12 @@ import {
 import { enumerateCycles, poolDepthUsd, rankCandidates, selectFlashSource, tokenPricesUsd, type Candidate, type Cycle } from './cycles.ts';
 import { expectedRuntimeCode } from './deploy-data.ts';
 import { discoverPools, readPoolSnapshot, readPoolStates, readToken, MAX_POOLS, MAX_TOKENS, type Pool, type PoolState } from './pools.ts';
-import { freshHead, gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings, type TradingHead } from './risk.ts';
+import { beijingDayStart, freshHead, gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings, type TradingHead } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import { MAX_OPEN_PER_NONCE, sendRecorded, settleOpen, type ChainAccount } from './sender.ts';
 import { bestSize, COINBASE_BRIBE_GAS_OVERHEAD, estimateCosts, executeData } from './simulate.ts';
 import type { MevStore, StoredOpportunity } from './store.ts';
-import type { MevBuilderStatView, MevStateView, MevWorkerView } from './views.ts';
+import type { MevBuilderStatView, MevDailyLossView, MevStateView, MevWorkerView } from './views.ts';
 import type { BuilderEndpointResult } from '../eth/builder-client.ts';
 import { sanitizeEthError } from '../eth/endpoints.ts';
 import type { EthFetchImpl } from '../eth/http-pool.ts';
@@ -960,6 +960,21 @@ export function createMevEngine({
     };
   }
 
+  function dailyLossView(at: number, tokens: ReadonlyMap<string, TokenInfo>, usd: (value: bigint, address: string) => number | null): MevDailyLossView {
+    const dayStartMs = beijingDayStart(at);
+    const { feeWei, profits, incomplete } = store.settledSince(dayStartMs, dayStartMs + 86_400_000);
+    const unknown = (note: string): MevDailyLossView => ({ dayStartMs, netUsd: null, complete: false, note });
+    if (incomplete > 0) return unknown(`当日有 ${incomplete} 笔交易缺少利润或手续费，或回执尚未核对`);
+    let netUsd = 0;
+    for (const [address, value] of [...profits, [WETH, -feeWei] as const]) {
+      if (value === 0n) continue;
+      const part = usd(value, address);
+      if (part === null || !Number.isFinite(part)) return unknown(`缺少 ${tokens.get(address)?.symbol ?? address} 的美元价格，当日净额无法折算`);
+      netUsd += part;
+    }
+    return { dayStartMs, netUsd, complete: true, note: null };
+  }
+
   const views = {
     overviewStatus() {
       const at = now();
@@ -1051,6 +1066,7 @@ export function createMevEngine({
           profits: cachedTodayView.value.profits.map(p => ({ ...p })),
           observed: { ...cachedTodayView.value.observed },
         },
+        dailyLoss: dailyLossView(at, tokens, usd),
         totals: store.txTotals(), consecutiveReverts, counters,
         settings: { ...settings, builderEndpoints: [...settings.builderEndpoints] },
         tokens: tokenRows.map(token => ({ ...token })),

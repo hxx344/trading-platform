@@ -3,8 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_SETTINGS, parseSettings, VENUE_SPECS } from '../../src/fundingbook/model.ts';
 import {
-  FUNDINGBOOK_TABS, SETTING_FIELDS, SETTING_GROUPS, fundingBookHref, multiple, newAccount, notice, parseState, percent, price, quantity, resetConfirmText,
-  settingsChanged, settingsForm, settingsRequest, signedUsd, stepText, tone, usd, venueDefaults,
+  FUNDINGBOOK_TABS, MAX_FUNDINGBOOK_ACCOUNTS, SETTING_FIELDS, SETTING_GROUPS, addAccountBlocker, fundingBookHref, multiple, newAccount, notice, parseState, percent, planBlocker, price, quantity, resetConfirmText,
+  saveSettingsBlocker, settingsChanged, settingsForm, settingsRequest, signedUsd, stepText, tone, usd, venueDefaults,
   completenessLabel, knownQuantity, parseHoldings, sourceTime,
 } from '../src/fundingbook/fundingbook-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
@@ -160,4 +160,25 @@ test('真实持仓对照：未知数量与读取成功的 0 区分开，完整�
   assert.throws(() => parseHoldings({ schemaVersion: 1, rows: [] }), /应答格式不对/);
   const ok = { schemaVersion: 1, real: { accounts: [] }, plan: {}, paper: {}, rows: [], unmatched: [] };
   assert.equal(parseHoldings(ok), ok);
+});
+
+test('P2-15 资金费组合禁用按钮动态阻断原因：立即规划、添加账户与保存参数', () => {
+  const ready = { settings: { ...DEFAULT_SETTINGS, enabled: true }, running: true, recovery: { settings: null, book: null } };
+  assert.equal(planBlocker(ready, null), null);
+  assert.equal(planBlocker(ready, 'plan'), '正在排入下一轮规划');
+  assert.match(planBlocker({ ...ready, settings: DEFAULT_SETTINGS }, null) ?? '', /模块尚未启用/);
+  assert.match(planBlocker({ ...ready, running: false }, null) ?? '', /合约价差监控未运行/);
+  assert.match(planBlocker({ ...ready, settings: DEFAULT_SETTINGS, running: false }, null) ?? '', /模块尚未启用.*合约价差监控未运行/);
+  assert.match(planBlocker({ ...ready, recovery: { settings: 'err', book: null } }, null) ?? '', /恢复参数/);
+  assert.match(planBlocker({ ...ready, recovery: { settings: null, book: 'err' } }, null) ?? '', /重置模拟盘/);
+
+  assert.equal(addAccountBlocker(2, VENUE_SPECS.length, null), null);
+  assert.match(addAccountBlocker(MAX_FUNDINGBOOK_ACCOUNTS, VENUE_SPECS.length, null) ?? '', /最多添加 8 个/);
+  assert.match(addAccountBlocker(2, 0, null) ?? '', /暂无可用场所/);
+  assert.equal(addAccountBlocker(2, VENUE_SPECS.length, 'settings'), '另一项操作进行中');
+
+  assert.equal(saveSettingsBlocker(false, false, null), '尚未修改参数');
+  assert.equal(saveSettingsBlocker(true, false, null), null);
+  assert.equal(saveSettingsBlocker(false, true, null), null);
+  assert.equal(saveSettingsBlocker(true, false, 'settings'), '正在保存参数');
 });

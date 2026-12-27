@@ -5,6 +5,8 @@ import { add, cmp, sub } from '../../decimal.ts';
 import { lower } from '../../mev/codec.ts';
 import { scaleBigInt } from '../abi.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_HEDGE_SYMBOL } from '../contracts.ts';
+import { dailyRealizedView } from '../daily-realized.ts';
+import type { ApyxDailyRealized } from '../daily-realized.ts';
 import { computeApyFullNavUsd, computeBuyOrderAmounts, computeStrcHedgeQtyForAsset, hedgeAccountKey, idleAutoResumeView, parseApyxExecRuntimeIntent, sanitizeExecError, vaultBuyOrderSatisfiesGuard } from '../exec-types.ts';
 import type { ApyxBaseAsset, ApyxExecConfig, ApyxExecMode, ApyxExecRuntimeIntent, ApyxHedgeRecord, ApyxPositionRecord, ApyxWalletMode } from '../exec-types.ts';
 import { computeKyberCommittedUsdc, splitTierAmounts } from '../kyber-engine.ts';
@@ -1059,6 +1061,10 @@ export function stateView(eng: ExecEngineHost, options: { touch?: boolean } = {}
     autoResume: { ...eng.autoResumeView },
     updatedAt: eng.lastTickAt || t,
   };
+}
+
+export function dailyRealized(eng: ExecEngineHost, from: number, until: number): ApyxDailyRealized {
+  return dailyRealizedView(from, until, (start, end) => eng.store.liveRealizedBetween(start, end));
 }
 
 export function historyView(eng: ExecEngineHost, options: { before: PageCursor | null; limit: number; mode: ApyxExecMode | 'all' }): {

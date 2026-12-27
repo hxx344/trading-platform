@@ -201,10 +201,6 @@ test('暂停编辑双 FOK 校验持仓、剩余保证金与读取期间急停，
   f.a.available = '1';
   await assert.rejects(f.send('control', body), /保证金/);
   f.a.available = '100000';
-  f.flags.onAccount = async () => { f.service.preemptInFlight(); };
-  await assert.rejects(f.send('control', body), /正在停止/);
-  f.flags.onAccount = undefined;
-  assert.deepEqual((await f.read()).job, state.job);
   await f.tick(60000);
   await f.send('control', body);
   const next = (await f.read()).job!;
@@ -215,6 +211,16 @@ test('暂停编辑双 FOK 校验持仓、剩余保证金与读取期间急停，
   await f.control('resume');
   await f.tick();
   assert.equal((await f.read()).job!.done, '27');
+  await f.control('pause');
+  const paused2 = await f.read();
+  const body2 = { ...body, revision: paused2.revision, remaining: '24', qty: '63' };
+  f.flags.onAccount = async () => { f.service.preemptInFlight(); };
+  await assert.rejects(f.send('control', body2), /正在停止/);
+  f.flags.onAccount = undefined;
+  const haltedJob = (await f.read()).job!;
+  assert.equal(haltedJob.status, 'stopped');
+  assert.equal(haltedJob.stopRequested, true);
+  assert.deepEqual(haltedJob.plan, paused2.job!.plan);
 });
 
 test('CrossEx 真实账本分时开仓、暂停、重启、原号重放与只减平仓，停止后不得平外部仓', async t => {
@@ -437,7 +443,7 @@ test('KORU 分批开仓复查期间的人工控制、抢占、重启和风控变
     f.flags.onAccount = undefined;
     await f.tick(60_000);
     assert.equal(f.orders.length, 0, action);
-    assert.equal((await f.read()).job!.status, action === 'stop' ? 'stopped' : 'paused', action);
+    assert.equal((await f.read()).job!.status, action === 'stop' || action === 'kill' ? 'stopped' : 'paused', action);
   }
 });
 
@@ -2549,7 +2555,7 @@ test('CrossEx pruneCmds 与 pruneExecs 在墙钟回拨及第 64 次 rejectAccept
   await assert.rejects(f2.send('leverage', levConfig, 'lev-reject-64'), /拒绝调整/);
   assert.equal(f2.flags.setCalls, 1);
 
-  // 3) pruneExecs 保留活跃 job.id 与最新 1000 条执行记录，裁剪更旧执行记录
+  // 3) pruneExecs 保留活跃 job.id 与最新 5000 条执行记录，裁剪更旧执行记录
   const f3 = await fixture(t);
   const { jobId } = await f3.start({ qty: '45', slice: '15' });
   await f3.tick();
@@ -2558,7 +2564,7 @@ test('CrossEx pruneCmds 与 pruneExecs 在墙钟回拨及第 64 次 rejectAccept
   try {
     db3.exec('BEGIN IMMEDIATE');
     const ins = db3.prepare('INSERT INTO executions VALUES(?,?,?)');
-    for (let i = 0; i < 1050; i++) ins.run('retired-' + i, 'retired-job', '{}');
+    for (let i = 0; i < 5050; i++) ins.run('retired-' + i, 'retired-job', '{}');
     db3.exec('COMMIT');
   } finally { db3.close(); }
   f3.restart();
@@ -2569,12 +2575,12 @@ test('CrossEx pruneCmds 与 pruneExecs 在墙钟回拨及第 64 次 rejectAccept
   }
   const db3Check = new DatabaseSync(join(f3.dir, 'crossex-koru.sqlite'));
   try {
-    assert.equal(Number(db3Check.prepare('SELECT COUNT(*) AS c FROM executions').get()!.c), 1002);
+    assert.equal(Number(db3Check.prepare('SELECT COUNT(*) AS c FROM executions').get()!.c), 5002);
     assert.equal(Number(db3Check.prepare('SELECT COUNT(*) AS c FROM executions WHERE jobId=?').get(jobId!)!.c), 2);
     assert.equal(db3Check.prepare('SELECT 1 FROM executions WHERE text=?').get('retired-0'), undefined);
     assert.equal(db3Check.prepare('SELECT 1 FROM executions WHERE text=?').get('retired-49'), undefined);
     assert.ok(db3Check.prepare('SELECT 1 FROM executions WHERE text=?').get('retired-50'));
-    assert.ok(db3Check.prepare('SELECT 1 FROM executions WHERE text=?').get('retired-1049'));
+    assert.ok(db3Check.prepare('SELECT 1 FROM executions WHERE text=?').get('retired-5049'));
   } finally { db3Check.close(); }
 });
 

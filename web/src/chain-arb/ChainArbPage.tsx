@@ -5,7 +5,7 @@ import { CHAIN_ARB_MAX_IMPACT_BPS, VENUE_NAMES } from '../../../src/chain-arb/mo
 import { isDepositExecution } from '../../../src/chain-arb/scan-model.ts';
 import type { ShellView } from '../../../src/shell-view.ts';
 import { api } from '../api.ts';
-import { quoteExpiryDelay, chainArbQuery, chainNames, initialChainArbForm, readTimedChainArb, type ChainArbForm } from './chain-arb-form.ts';
+import { quoteExpiryDelay, chainArbQuery, chainNames, initialChainArbForm, isChainArbFormDirty, readTimedChainArb, type ChainArbForm } from './chain-arb-form.ts';
 import { reviewScanRow } from './chain-arb-scan-form.ts';
 import { ChainArbScan, LedgerConnectionHelp } from './ChainArbScan.tsx';
 import { clock } from '../labels.ts';
@@ -108,12 +108,13 @@ function Quote({ query, onExpired }: { query: Query; onExpired: () => void }) {
 type ManualSetup = { form: ChainArbForm; autoGas: boolean };
 function SingleEstimate({ initial, scopeKey, assetEnabled, onExpired }: { initial: ManualSetup; scopeKey: string; assetEnabled: boolean; onExpired: () => void }) {
   const [form, setForm] = useState(initial.form);
-  const [query, setQuery] = useState<Query | null>(() => chainArbQuery(initial.form, initial.autoGas));
   const [autoGas, setAutoGas] = useState(initial.autoGas);
+  const [submitted, setSubmitted] = useState<ManualSetup | null>(initial);
+  const [query, setQuery] = useState<Query | null>(() => chainArbQuery(initial.form, initial.autoGas));
   const [error, setError] = useState('');
   const [request, setRequest] = useState(0);
+  const dirty = query !== null && isChainArbFormDirty(form, autoGas, submitted);
   function edit(name: keyof ChainArbForm, value: string) {
-    setQuery(null);
     setError('');
     setForm(previous => {
       const next = { ...previous, [name]: value };
@@ -123,8 +124,15 @@ function SingleEstimate({ initial, scopeKey, assetEnabled, onExpired }: { initia
   }
   function submit(event: FormEvent) {
     event.preventDefault();
-    try { setQuery(chainArbQuery(form, autoGas)); setRequest(previous => previous + 1); setError(''); }
-    catch (failure) { setQuery(null); setError(failure instanceof Error ? failure.message : '查询参数无效'); }
+    try {
+      const nextQuery = chainArbQuery(form, autoGas);
+      setQuery(nextQuery);
+      setSubmitted({ form, autoGas });
+      setRequest(previous => previous + 1);
+      setError('');
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '查询参数无效');
+    }
   }
   const field = (name: Exclude<keyof ChainArbForm, 'chain'>, label: string, placeholder?: string) =>
     <label className={name === 'address' ? 'chain-arb-address' : undefined}>{label}
@@ -151,7 +159,7 @@ function SingleEstimate({ initial, scopeKey, assetEnabled, onExpired }: { initia
           <label>链上 Gas<select data-slot="select-trigger" name="swapGas" value={autoGas ? 'auto' : 'manual'}
             onChange={event => {
               setAutoGas(event.target.value === 'auto');
-              setQuery(null); setError('');
+              setError('');
               setForm(previous => ({ ...previous, spotCosts: '', perpCosts: '' }));
             }}>
             <option value="manual">计入手填成本</option><option value="auto">按路由报价自动扣除</option>
@@ -166,7 +174,7 @@ function SingleEstimate({ initial, scopeKey, assetEnabled, onExpired }: { initia
         <p className="muted">费率按账户填写，1 bp = 0.01%。核实充值地址模拟实收后，其他成本留空时仅显示毛差额，填 0 表示已确认没有其他成本。</p>
         {error ? <Callout tone="error">{error}</Callout> : null}
         <div className="toolbar"><button className="button primary" type="submit">{query ? '刷新报价' : '查询报价'}</button>
-          {query ? <small className="muted">每 10 秒刷新</small> : <small className="muted">提交后按当前参数查询</small>}
+          {query ? <small className="muted" role="status">{dirty ? '参数已修改，点击刷新报价' : '每 10 秒刷新'}</small> : <small className="muted">提交后按当前参数查询</small>}
         </div>
       </form>
     </section>
@@ -186,7 +194,7 @@ export function ChainArbPage({ shell, onExpired }: { shell: ResourceSnapshot<She
     <a className="button secondary" href="#/settings">打开设置</a></StatePanel></div>;
   if (!scope.enabled) return <div className="wb-page chain-arb-page">{CHAIN_ARB_HEADING}<StatePanel kind="empty" title="合约价差监控已关闭"
     detail="打开行情监控的「合约价差」页签，开启「运行监控」，即可在这里查看报价和配置扫描。">
-    <a className="button secondary" href="?monitor=perpetual#/monitor">打开合约价差监控</a></StatePanel></div>;
+    <a className="button secondary" href="#/monitor">打开合约价差监控</a></StatePanel></div>;
   return <ChainArbWorkspace shell={shell as ResourceSnapshot<ShellView> & { data: ShellView }} scope={scope} onExpired={onExpired} />;
 }
 

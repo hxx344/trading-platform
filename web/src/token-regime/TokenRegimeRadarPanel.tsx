@@ -170,7 +170,7 @@ export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuic
                           查看详情
                         </button>
                       ) : (
-                        <button type="button" className="button ghost" onClick={() => onQuickAdd(row)}>
+                        <button type="button" className="button secondary" onClick={() => onQuickAdd(row)}>
                           + 加入观察池
                         </button>
                       )}

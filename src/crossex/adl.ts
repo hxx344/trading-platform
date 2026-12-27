@@ -6,7 +6,7 @@ export { disarmAdl } from './adl-outcome.ts';
 import { autoResumeJob } from './auto-resume.ts';
 import type { Runtime } from './execution.ts';
 import { isFlat, matchedPairPositions, requireOwned, requireTradingPair } from './guards.ts';
-import { conflict, type Ledger } from './ledger.ts';
+import { conflict, recordJoblessExecution, type Ledger } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import {
   accountPosFor, activeOwnedSymbols, closeOrderSide, fxRateForCoin, koreaPair, ownedQtyFor, ownedSymbolMap,
@@ -19,7 +19,8 @@ import {
   checkAdlStep, hasAdlShares, observePortfolioAdl, outstandingAdlTime, portfolioAdlHistory, reportPortfolioAdl, sameAdlOrder as sameOrder,
   type AdlObservation,
 } from './portfolio-adl.ts';
-import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { lighterOrderIssue } from './lighter-rules.ts';
+import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig, type Venue } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
 const D = Decimal.clone({ precision: 320, rounding: Decimal.ROUND_DOWN });
@@ -193,6 +194,27 @@ export function ensureAdlRecovery(adl: AdlState, now: number): AdlRecoveryState 
     restarts: 0,
     lastHeartbeatAt: now,
   };
+}
+
+function recordAdlExecutions(draft: Ledger, events: readonly (AdlOrder & { sourceFilled?: string })[], venue: Venue) {
+  for (const ev of events) {
+    recordJoblessExecution(draft, {
+      id: ev.id,
+      text: 'cx-adl-' + randomUUID(),
+      venue,
+      symbol: ev.symbol,
+      side: ev.side,
+      qty: ev.filled,
+      filled: ev.filled,
+      price: '',
+      average: null,
+      reduceOnly: true,
+      orderType: 'MARKET',
+      status: 'FILLED',
+      terminal: true,
+      at: ev.at,
+    }, { scopeSuffixId: ev.sourceFilled !== undefined });
+  }
 }
 
 // Keep the original event ID bound to pending intents, but never extend time
@@ -502,7 +524,10 @@ function adlBatchSize(
       if (t < maxTier) continue;
       throw new AdlStopError('notional-cap', '单步长名义额超过单批 ' + notionalCap.toFixed() + ' USD 护栏上限，已停批转人工');
     }
-    const maxSingle = D.min(totalStep, maxLimitQty, maxNotionalQty);
+    // Lighter 的原生单笔上限按 USDC 而非 USD 计。买入按保护价上界，卖出按买一封顶。
+    const limits = q.venue === 'LIGHTER' ? q.bookSpec?.lighter : undefined;
+    const nativeQty = limits ? new D(limits.maxQuote).divToInt(worstBest.mul(step)).mul(step) : maxLimitQty;
+    const maxSingle = D.min(totalStep, maxLimitQty, maxNotionalQty, nativeQty);
     if (maxSingle.lt(minOrder)) {
       if (t < maxTier) continue;
       throw new AdlStopError('notional-cap', '受单笔限价或名义上限约束，单批数量低于合约最小下单量，已停批转人工');
@@ -576,6 +601,8 @@ function adlBatchSize(
     if (!limitPrice.gt(0) || !limitPrice.mod(tick).isZero()) {
       throw new AdlRetryError('book', '保护限价计算无效，等待盘口刷新', 'waiting-book');
     }
+    const issue = lighterOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true);
+    if (issue) throw new AdlStopError('unsupported', issue);
     return { side, qty, worst, best, limitPrice, tier: cfg.tier, depthShrunk, minOrder };
   }
   throw new AdlRetryError('depth', '护栏内可见盘口深度不足，等待回补', 'waiting-book');
@@ -1522,6 +1549,7 @@ export async function protectAdl(
           const cur = s.adl!;
           if (unappliedDelta.gt(0)) {
             setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+            recordAdlExecutions(s, unapplied, hitLeg.venue);
             if (cur.incident) delete cur.incident.requested;
           }
           if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
@@ -1695,6 +1723,7 @@ export async function protectAdl(
       const cur = s.adl!;
       if (unappliedDelta.gt(0)) {
         setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+        recordAdlExecutions(s, unapplied, hitLeg.venue);
       }
       if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
         cur.batchStartedAt = batchStartedAt;

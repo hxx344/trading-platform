@@ -1554,6 +1554,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 - **回补诊断（R3，回滚 v0.299.0）**　沿用机会榜的进度表与模块样式。点击全市场或场所的任务数量展开一个明细区，15 秒刷新，切换范围或停采取消旧请求。手机逐项排列，缺口和重试时间以 UTC 显示，汇总时间沿用本地时间。跨计价币复盘显示空减多的已结算费率差（%），没有汇率依据时不展示模拟净额。
 
+- **多腿配比和筛选（2026-12-28，R2，回滚 v0.397.0）**　沿用延迟加载的 `FundingArbMultiLeg` 和本页样式。标的旁列出观察原因、持有期净额和保守净额。摘要只给达标组合的极值。筛选记在现有偏好中，切换时回到第一页。手机主表分两列排列，展开后的两张明细表仍可分别横滑。计算和筛选规则见[多腿求解的配比和达标筛选](funding-arb.md#多腿求解的配比和达标筛选)。
+
 - **原生跨所 4/6/8 腿单所保证金对冲求解器（2026-12-26，R2，回滚 v0.389.1）**　工作台无同功能页面；挂载在 `#/funding-arb` 页内顶部 `section` 页签栏（「多腿求解」），不改动 `web/src/workspace-nav.ts` 全站 30 个顶层导航项与首屏包体积预算。组件 `web/src/funding-arb/FundingArbMultiLeg.tsx`、无 DOM 纯函数 `web/src/funding-arb/funding-arb-multi-leg-form.ts` 与 `.aster-desk .funding-arb-*` 作用域样式随本页按需懒加载，零内联 `style=`、零 `<style>`/`<script>`，宽表包裹 `.table-wrap` 内部横向滚动；使用 `useLiveResource` 仅在「多腿求解」页签激活时轮询 `GET /api/funding-arb/multi-leg`，切走即停，离线或失败保留上次快照并标明陈旧。提供 4/6/8 腿与双所/多所环路筛选、锚定标的 `anchorSymbol` 定向护盾求解、4 格 KPI、四维评分（资金利用率 / 收益 / 开平磨损 / 稳定性）排行榜及可展开的「单所保证金压力与配资建议表 + 逐标的跨所对拆解与 `#/native-spread/...` 跳转」。详见 [原生跨所 4/6/8 腿资金费率套利求解器](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03891)。
 
 ## CrossEx KORU / EWY 名义组合（2026-12-21，R3，回滚 v0.343.0）
@@ -1631,3 +1633,17 @@ web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-va
   - **多账户总览与预演交互**：4 格池级 KPI 总览（全池仓位/名义/40× 余量、全池 IM/MM 与综合有效杠杆/最低缓冲率、独立 `useCoarseNow` 单令牌持有人/轮转进度/批间冷却倒计时、故障隔离策略 `pause_all` [默认] 与 `isolate_faulty` [二次弹窗确认] 及同主号 SMP 提示）、池级默认硬帽条（默认 `935` 股 EWY / `50,000` 股 KORU 与 950 股跨档硬顶开关）、`.exdiv-table-wrap` 包裹的 7 列多账户表（含单号行内编辑/凭据轮换/启停/单号只减/残腿直达修复/安全移除及一键接入 `native`/`oil` 全仓账户）；开仓/平仓/调仓预演逐行展示各账户分摊与杠杆档位，收盘调仓支持 `tierCrossBlocked` 硬顶拦截与 `tierCrossRequiresConfirm` 950 股显式确认复选框；审计表支持按账户筛选。
   - **安全与权限边界**：新增 4 条池路由（`/accounts/{add,credentials,update,remove}`）全部纳入 `wallet_credential` Step-Up（共 14 条写/凭据路由，含 `/api/trade-requests/v1/write/*` 规范路径）并拒绝只读令牌（全模块 20 条路由均返回 403）；`/accounts/update` 与 `/accounts/remove` 走 `okx-account-update` / `okx-account-remove` 编号交易幂等，凭据录入/轮换走普通 `api()` 且在提交成功、取消/清零、SPA 切页组件卸载及 `window.pagehide` 4 处自动清零内存密钥（不因切换窗口或密码管理器复制粘贴触发清零），报错文本经 `redactCredentialError` 脱敏。
   - **双视口验收记录**：`web/test/okx-koru-form.test.mjs`（18/18 通过）与无头 Chrome `web/browser/exdiv-okx-koru.test.mjs`（4/4 通过，一期单账户回归 + 二期 3 账户多账户池全流程 + 二期 R3 凭据轮换/预演修订对齐/L089/孤儿行与满帽错误交互专项），在 `1280×800` 与 `390×844` 双视口实测零 `console.error`、零 `pageerror`、零 CSP 违规、零非空内联 `[style]`、页面主体零横向溢出，`.exdiv-okx-pool-table` / `.exdiv-okx-alloc-table` / `.exdiv-okx-audit-table` 在 `.exdiv-table-wrap` 内独立横向滚动，390px 下表单字号、`.exdiv-okx-scope-bar .exdiv-field` 高度与按钮可达性验收通过。
+
+## 全局壳层、设计令牌一致性、零内联图表与 17 页体验及前端性能升级（R2，回滚版本 `v0.392.2`，兼容 `v0.392.1` / `v0.391.2`）
+
+- **全局设计令牌、按钮与表格规范**：
+  - `tokens.css` 补充 `--backdrop-bg` 遮罩令牌（统一 `styles.css` 与 `updates-dialog.css` 弹窗背板），`crowdsec.css` 修正 `--font-mono` 引用。
+  - `styles.css` 用零特异性 `:where(.button)` 提供等同 `.secondary` 的默认底色与边框，并全局定义 `.button.ghost`；`LazyBoundary.tsx` 接入 `<StatePanel kind="error">` + `.button.primary`（区分分块加载失败与组件渲染异常）；`TokenRegime*`、`DailyReportPage`、`SecuritySettingsPanel`、`AssetPage`、`AssetConnections` 补齐 `.secondary` / `.danger` / `.ghost` 语义类与禁用按钮原因 `title`。
+  - `styles.css` 将 `table.data td` 默认文字色降为 `:where(table.data td)`，使 `.ok` / `.err` / `.an-up` / `.an-down` 涨绿跌红语义色在单元格上直接生效，并统一 `table.data :is(th, td).num { text-align: right; }` 与等宽 `tabular-nums`。
+- **零内联样式 `<SvgPlot>` 与实时轮询悬停保持**：
+  - `svg-plot.tsx` 移除运行时 `node.style.left` 写入，改为按光标处于绘图区左/右半幅切换 `[data-dock="left"|"right"]` 纯 CSS 停靠配合 SVG `<line>` 精确准星，悬停态全页保持 `0` 内联 `[style]`；实时轮询推进 `xDomain` 右边界时保留仍落在有效区间内的悬停时间点。
+- **壳层与 17 个非交易台页面体验升级**：
+  - **壳层（`TerminalShell` / `App` / `shell.css` / `ticker-tape.css`）**：31 模块展开侧栏紧凑间距阈值上调至 `max-height: 940px`（消除 `1280×900` 纵向裁切），`.open-pages` 补左分隔线与中键关闭标签，移动端顶栏消除 `6px` 透明漏缝并在横屏矮视口保留紧凑 `急停` 按钮；`chain-arb` 纳入 `aster` 容器包装；已关闭模块统一渲染带 `#/settings` 引导的空态面板。
+  - **总览 / 归因 / 资产 / 日报 / 机会 / 回放 / 运维与设置**：`OverviewPage` 统一两位小数 USD 金额并将双列断点调至 `1040px`；`AnalyticsPage` 开启悬停激活点与列头双向排序，底栏合计将完整闭环模块与局部记账模块分列展示以保持 `毛利 + 资金费 − 手续费 = 净收益` 恒等；`AssetPage` 固定页头与子页签栏、支持 `#/asset/<tab>` 路由并将后台同步与用户写锁解耦，`AssetPositions` 增加组合 KPI、搜索/非空筛选、窄屏首列 `sticky` 与失败账户快速定位；`DailyReportPage` 补折叠箭头、历史查看回顶与盈亏着色；`MonitorPerpetual` 合并重复类别控件并在分栏模式右缘固定 `交易入口` 列；`NewsPage` 与 `MonitorMoves` 补手动刷新与 `useCoarseNow` 相对时间推进；`VarScreenerPage` 补全列双向排序 + `aria-sort`；`TokenRegimeTriplePlot` 收敛为真实采集的 `1h / 4h` 粒度；`ReplayPage` `xTick` 统一本地时区并默认收拢低频高级参数；`LogsPage` / `AuditLogPage` 切换筛选时自动提交未回车草稿，`StatusPage` 顶栏刷新联动全页子面板，`SettingsPage` / `FeishuAlertsPage` 顶部补充页面内快速跳转条。
+- **前端包体、只读缓存与隐藏页零轮询（`perf(web)`）**：
+  - `MonitorPage.tsx` 剥离顶层 `../monitor-perpetual/perpetual*.css` 静态导入，仅随 `MonitorPerpetual` 懒加载按需拉取；`use-live-resource.ts` `isFundingArbKey` 纳入 `/api/funding-arb/multi-leg`；`read-view-client.ts` 缓存已解析只读快照引用，在 `HTTP 204` 版本未变时零 `JSON.parse` 原引用返回；`App.tsx` 在 `/api/shell` 结构未变时复用原引用并隔离 `TerminalShell` 重绘；`use-perpetual-depth-verify.ts` 与 `use-perpetual-feed.ts` 在 `document.hidden` 时暂停后台深度校验与超时 SSE，切回可见立即恢复。

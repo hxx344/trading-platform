@@ -1,5 +1,13 @@
 # Monitor 模块：实施方案 v1.0
 
+## 行情流式 IPC 预检退避、深度复核信号透传与会话/跨稳定币修复（2026-12-27，R2）
+
+- **流式 IPC 预检与首帧前断流退避**（`src/market/server.ts`、`src/market/ipc.ts`、`src/service/remote-monitor.ts`）：`createMarketServer` 在完成 `group.stream` 存在性校验与同步占锁预检后再刷出 `200` 响应头（`system.epoch` 保持立即刷头），使 `400/404/409/503` 以真实 HTTP 状态码与 JSON 返回；`ipc.ts` 对非 `200` 响应不置 `online`；`remote-monitor.ts` 在未收首帧即断流（含同步 `downDuringOpen`）时统一经 `waitRetry()` 指数退避（200ms–3000ms）后再重连。
+- **后台 2 万 U 深度复核中止信号透传**（`src/monitor/perpetual.ts`、`src/monitor/perpetual-depth-verify.ts`、`src/service/remote-monitor.ts`）：将 12 秒单次超时与 `reset()` 中止信号全链路组合透传至 `readFx` 与 `readBackgroundBooks`（远程模式经 `anySignal([stop.signal, signal])`），中止或超时后立即释放 `busy` 槽位。
+- **Var 会话无 `vr-ll-token` 地址落盘与磁盘异常提示**（`src/monitor/variational-session.ts`）：`update()` 无条件持久化 `/me` 已核验钱包地址以支持无存量绑定下的重启自动恢复；运行期 `!diskReady && refreshProblem` 时在 `view()` 与 `tradingView()` 显式透出文件异常原因。
+- **跨稳定币秒级持续性覆盖 `USD1` / `USDG`**（`src/monitor/perpetual-persistence.ts`）：`STABLE_QUOTES` 补齐 `USD1` 与 `USDG`，与价差筛选及汇率采集集合对齐。
+- **回滚**：无配置与数据库结构变更，可直接回滚至 `v0.392.1`。
+
 ## 合约价差排行与优先核对的阅读顺序（2026-12-27，R2）
 
 「发现机会」的资金费套利和价格套利首批结果立即显示。默认每 15 秒按最新结果重排一次，「固定顺序」保留当前排列，「立即重排」随时按现有排序条件重新排一次。切回自动模式、切换筛选或排序、行情流换代时重新取序。固定状态仅在当前页面内有效。点击行左侧的勾选框仍可暂停列表查看一个组合。恢复时自动模式重新取序，固定模式保留同一轮行情中仍合格的组合位置。

@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createBookStream } from '../src/crossex/books.ts';
+import { filterCatalogRows } from '../src/crossex/catalog.ts';
+import { lighterOrderIssue } from '../src/crossex/lighter-rules.ts';
+import { computePairPricing } from '../src/crossex/pair-pricing.ts';
+import type { Account, PairConfig, Plan } from '../src/crossex/types.ts';
 import { lighter } from '../src/crossex/lighter.ts';
 import { createMarket, type BookFrame, type BookSpec, type Quote } from '../src/crossex/market.ts';
 import type { Load, Row } from '../src/crossex/public-adapter.ts';
@@ -31,6 +35,104 @@ function load(book: Row = {}, items: Row[] = [details], time = at): Load {
 const quote = (): Quote => ({
   ...info, bids: [], asks: [], at: 0, bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
   rule: null, ruleAt: 0, capacity: null, capacityAt: 0, capacityError: null, error: null,
+});
+
+test('Lighter TRUMP/USDC 与 Bybit 实际规则形状，空数量上限、原生单笔金额、开仓容量和临发重验', async t => {
+  let now = at;
+  t.mock.method(Date, 'now', () => now);
+  const pair: PairConfig = { id: 'trump', ratio: '1', ratioMode: 'qty',
+    legA: { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' },
+    legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  const contract = {
+    symbol: a, exchange_type: 'LIGHTER', business_type: 'FUTURE', state: 'live', min_size: '3', min_notional: '10',
+    lot_size: '0.01', tick_size: '0.0001', max_market_size: null, max_limit_size: null, contract_size: null,
+    default_leverage: '10', delist_time: '0', support_rpi: 'false', support_cross: 'true', tag: '',
+  };
+  const bybit = { ...contract, symbol: b, exchange_type: 'BYBIT', min_size: '0.1', min_notional: '5',
+    lot_size: '0.1', tick_size: '0.001', max_market_size: '2600', max_limit_size: '13000', support_rpi: 'true' };
+  assert.deepEqual(filterCatalogRows([contract, bybit]).map(r => r.symbol).sort(), [b, a]);
+  const item = { ...details, symbol: 'TRUMP', market_id: 15, min_base_amount: '3.00', min_quote_amount: '10.000000',
+    order_quote_limit: '281474976.710655', supported_size_decimals: 2, supported_price_decimals: 4,
+    size_decimals: 2, price_decimals: 4, mark_price: '0.7537', market_config: { force_reduce_only: false } };
+  const tier = { min_risk_limit_value: '0', max_risk_limit_value: '999999999', quick_cal_amount: '0',
+    leverage_max: '10', maintenance_rate: '0.06', tier: '1' };
+  let override: Row = {}, rules: Row = {}, age = 0, detailsCalls = 0;
+  let caps: Row[] = [{ symbol: a, position_side: 'SHORT', available_to_open_notional: '0' }];
+  const feed = createMarket(async input => {
+    const url = new URL(String(input));
+    switch (url.pathname.split('/').at(-1)) {
+      case 'symbols': return Response.json([{ ...contract, ...rules }, bybit]);
+      case 'risk_limits': return Response.json([a, b].map(symbol => ({ symbol, tiers: [tier] })));
+      case 'open_capacity': return Response.json(caps);
+      case 'orderBookDetails':
+        detailsCalls++;
+        return Response.json({ code: 200, order_book_details: [{ ...item, ...override }] });
+      case 'orderBookOrders':
+        assert.equal(url.searchParams.get('market_id'), '15');
+        return Response.json({ code: 200, total_bids: 1, total_asks: 1,
+          bids: [order(1, '0.7536', '500')], asks: [order(2, '0.7538', '500')] }, { headers: { Age: String(age) } });
+      case 'orderbook': return Response.json({ retCode: 0, result: { s: 'TRUMPPERP', ts: now,
+        b: [['0.754', '500']], a: [['0.755', '500']] } });
+      case 'tickers': return Response.json({ retCode: 0, time: now, result: { category: 'linear',
+        list: [{ symbol: 'TRUMPPERP', markPrice: '0.754' }] } });
+      default: throw new Error('unexpected');
+    }
+  });
+  const plan: Plan = { pair, mode: 'maker', action: 'open', short: 'BINANCE', qty: '100', slice: '100',
+    intervalSec: 1, spreadBps: '0', slippageBps: '20', capital: '1000', gateLeverage: '5', shortLeverage: '5',
+    feeBps: '5', dividend: '0' };
+  const acc: Account = { uid: '19', at: now, available: '1000', equity: '1000', initialMargin: '0', risks: {},
+    positions: { GATE: '0', BINANCE: '0', OKX: '0' }, openOrders: [], openBlocked: null, assetPrices: { USDC: '0.99' },
+    leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [a]: '5', [b]: '5' } };
+  const read = () => feed.readPair!(pair, true);
+  const m = await read();
+  assert.equal(detailsCalls, 1);
+  assert.equal(m.gate.error, null);
+  assert.equal(m.gate.rule?.maxLimit, '2814749767106.55');
+  assert.equal(m.gate.rule?.maxMarket, '0');
+  assert.equal(m.gate.bookSpec?.lighter?.maxQuote, '281474976.710655');
+  assert.equal(m.gate.capacity, null);
+  assert.equal(feed.isBookCurrent!(m.gate), true);
+  for (const makerLeg of ['A', 'B'] as const) {
+    assert.deepEqual(computePairPricing(m, { ...plan, makerLeg }, acc, {}, now).errors, []);
+  }
+  assert.match(computePairPricing(m, { ...plan, mode: 'fok' }, acc, {}, now).errors.join(), /不支持双 FOK/);
+  assert.match(computePairPricing(m, plan, { ...acc, assetPrices: {} }, {}, now).errors.join(), /USDC/);
+  assert.match(lighterOrderIssue(m.gate, '1000', '300000', false) ?? '', /名义上限/);
+  assert.match(lighterOrderIssue(m.gate, '100', '500000', false) ?? '', /规格/);
+  assert.equal((await feed.protectionPair!(pair, true)).gate.rule?.step, '0.01');
+  assert.equal((await feed.readRuleBySymbol!(a, true)).rule?.tick, '0.0001');
+  assert.equal((await feed.readQuoteBySymbol!(a, 'SHORT', { fresh: true })).capacity, '0');
+  caps = [{ symbol: a, position_side: 'LONG', available_to_open_notional: 0 }];
+  assert.match(computePairPricing(await read(), plan, acc, {}, now).errors.join(), /可开额度不足/);
+  caps = [{ symbol: a, position_side: 'LONG' }];
+  assert.equal((await read()).gate.capacityError, '开仓容量不可用');
+  assert.equal((await feed.readAdlPair!(pair, 'legA', false)).gate.capacityError, null);
+  age = 6;
+  assert.equal((await read()).gate.bid, null);
+  age = 0;
+  caps = [];
+  rules = { max_limit_size: '50', max_market_size: '200', support_rpi: 'true' };
+  const limited = await read();
+  assert.equal(limited.gate.rule?.supportRpi, false);
+  assert.match(computePairPricing(limited, plan, acc, {}, now).errors.join(), /限价上限/);
+  rules = { contract_size: '100' };
+  assert.equal((await read()).gate.rule, null);
+  rules = {};
+  override = { market_config: { force_reduce_only: true }, order_quote_limit: '80' };
+  await read();
+  assert.equal(feed.isBookCurrent!(m.gate), false);
+  now += 1100;
+  const reduced = await read();
+  assert.match(lighterOrderIssue(reduced.gate, '100', '0.75', false) ?? '', /仅允许减仓/);
+  assert.equal(lighterOrderIssue(reduced.gate, '100', '0.75', true), undefined);
+  assert.match(lighterOrderIssue(reduced.gate, '100', '0.8001', true) ?? '', /名义上限/);
+  for (override of [{ order_quote_limit: null }, { min_quote_amount: 'oops' }, { size_decimals: -1 }, { size_decimals: 1 },
+    { market_config: {} }, { is_frozen: true }, { min_base_amount: '4' }]) {
+    assert.equal((await read()).gate.rule, null, JSON.stringify(override));
+    await assert.rejects(feed.protectionPair!(pair, true));
+  }
 });
 
 test('CrossEx Lighter 仅接受唯一、单位和精度吻合的主网 USDC 永续，支持编号 0', async () => {

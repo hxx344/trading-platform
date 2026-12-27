@@ -216,3 +216,15 @@ sudo bash install-mev-worker.sh --uninstall # 节点机执行
 - **影响面与改动文件**：`src/mev/{store,sender,backrun,pools,discovery,engine}.ts`、`src/service/mev.ts`、`src/mev-worker/server.ts`、`web/src/mev/{mev-form.ts,MevPage.tsx,MevSetup.tsx}` 及对应测试 `test/mev-{engine,backrun,setup,worker-remote}.test.ts`、`web/test/mev-form.test.mjs`。
 - **失败路径与回滚版本**：沿用既有 SQLite 表结构、私钥隔离与控制协议，无配置或库迁移；`get_dy` `success=true` 但解码畸形仍计 `unread` 触发刷新重试；状态窗外历史占号无法证实则继续保留预留待核。回滚基线为 **v0.326.1**（回滚前先停实盘并核清在途交易，主平台与 Worker 配套回退）。
 - **范围外**：不修改链上合约、`src/security/step-up.ts` 与其他业务模块。
+
+## MEV-Share 拒收熔断、反跑模拟块号锁定、节点流假在线防护与暂存停止回执查询（R3，回滚版本 `v0.392.1`）
+
+- **用户可见行为**：
+  - **MEV-Share 确定性拒收与连续拒收熔断闭合**：`submitMevShareBackrunBundle` 对 Relay 返回的 `-32000` `"simulation failed: execution reverted"` / `"bundle reverted"` / `"Target block is in the past"` / `"invalid bundle"` 等应用层确定性拒绝复用 `isDeterministicBuilderRpcReject` 归类为 `'rejected'`，经 `backrun.ts` 透传 `rejected: true` 正常计入 `SEND_REJECT_LIMIT = 3` 连续拒收熔断与 `builder_summary_json`；`"already known"` / `"nonce too low"` 等不确定措辞继续保持 `'unknown'`。
+  - **MEV-Share 反跑模拟锁定 `head.number`**：`backrun.ts` 构造模拟目标时将 `block` 由 `'latest'` 锁定为 `toQuantity(head.number)`，避免模拟期间节点推进至 `N + 1` 时混用新块状态与旧块 `baseFee` / `targetBlock`。
+  - **节点流 `onConnected` 订阅发送失败防假在线**：`src/eth/node-stream.ts` 在 `onConnected` 每次调用 `sendJson` 发送订阅后立即校验 `if (!ok || activeHandle !== handle) return;`，防止底层连接并发关闭或 `send` 同步抛错触发 `handleLoss` 降级 `http_fallback` 后又被尾部 `setState('connected', null)` 覆盖为假在线并抹除 `lastError`。
+  - **写锁繁忙期间 `live-stop` 原号查询回退读暂存回执**：`mevStopReceipts` 暴露只读 `pendingStatus(requestId, subject)`，当 `mev.sqlite` 写锁繁忙导致停止实盘回执暂存、客户端随即查询 `tradeRequestStatus('live-stop', requestId, subject)` 且主库返回 `unknown`（或暂不可读）时，按同一 `subject` 归属回退返回暂存的 `accepted` 回执。
+  - **SQLite WAL 日志尺寸上限**：`mev.sqlite` 打开连接时设置 `PRAGMA journal_size_limit = 67108864`（64 MiB）。
+- **影响面与待改文件**：`src/eth/{mev-share,node-stream}.ts`、`src/mev/{backrun,store}.ts`（`src/mev/store.ts` 仅补 `PRAGMA journal_size_limit = 67108864`）、`src/service/{mev,mev-stop-receipts}.ts` 及测试 `test/chain-quant-audit-fixes.test.ts`、`test/mev-{backrun,stop-receipts}.test.ts`、文档 `docs/mev.md`。
+- **失败路径与回滚版本**：不确定 Relay 错误保持 `'unknown'` 继续按原哈希核对；订阅发送失败保持 `http_fallback` 并按退避重连；异 `subject` 查询暂存停止回执仍返回 `unknown`，补记库锁冲突时 fail-closed 返回 `unavailable`。零库表 schema 与配置契约改动，回滚基线为 **`v0.392.1`**（同时无损兼容 `v0.391.2`；回滚前先停实盘并核清在途交易，主平台与 Worker 配套回退）。
+- **范围外**：不修改 `contracts/MevExecutor.sol`、远端 HMAC 协议、前端 `web/src/mev/**` 或 `scripts/test.ts`。

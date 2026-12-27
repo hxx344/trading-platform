@@ -74,6 +74,11 @@
 .aster-desk .capyt-kpi-action{text-decoration:none;transition:opacity .15s ease}
 .aster-desk .capyt-kpi-action:hover{opacity:.85}
 
+/* 非总览子页签紧凑单行摘要条 */
+.aster-desk .capyt-summary-strip{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;padding:8px 12px;min-width:0;font-size:.75rem;color:var(--text-tertiary)}
+.aster-desk .capyt-summary-item{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;flex-wrap:wrap}
+.aster-desk .capyt-summary-item strong{font-size:.8125rem;font-weight:600;color:var(--text-primary)}
+
 /* 分区子页签导航（复用 .vl-tabs 视觉规范，独立作用域零全局副作用） */
 .aster-desk .capyt-tabs{display:flex;gap:3px;padding:3px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-1);overflow-x:auto;max-width:100%;align-self:flex-start}
 .aster-desk .capyt-tabs a{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:0 14px;border-radius:var(--radius-sm);color:var(--text-secondary);font-size:.8125rem;white-space:nowrap;transition:background-color .15s ease,color .15s ease}
@@ -220,11 +225,13 @@
 /* 语义盈亏/提示色（置于组件与表格规则之后，确保覆盖 table.data td 与 KPI 默认字色） */
 .aster-desk .capyt-pos,
 .aster-desk .capyt-kpi-val.capyt-pos,
+.aster-desk .capyt-summary-item strong.capyt-pos,
 .aster-desk .capyt-verdict-row>strong.capyt-pos,
 .aster-desk .capyt-table-wrap table.data td.capyt-pos,
 .aster-desk .capyt-table-wrap table.data tfoot td.capyt-pos{color:var(--emerald);font-style:normal;font-weight:600}
 .aster-desk .capyt-neg,
 .aster-desk .capyt-kpi-val.capyt-neg,
+.aster-desk .capyt-summary-item strong.capyt-neg,
 .aster-desk .capyt-verdict-row>strong.capyt-neg,
 .aster-desk .capyt-table-wrap table.data td.capyt-neg,
 .aster-desk .capyt-table-wrap table.data tfoot td.capyt-neg{color:var(--error);font-style:normal;font-weight:600}

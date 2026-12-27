@@ -8,6 +8,7 @@ import {
   MULTI_LEG_SORT_KEYS,
   MULTI_LEG_SORT_LABELS,
   MULTI_LEG_TOPOLOGY_LABELS,
+  isMultiLegScreen,
   isMultiLegSortKey,
   isMultiLegTopologyFilter,
   normalizeMultiLegQuery,
@@ -123,6 +124,7 @@ export function buildFundingArbMultiLegPath(input?: Partial<MultiLegQuery> | nul
   params.set('paybackBasis', q.paybackBasis);
   params.set('slippageBps', String(q.slippageBps));
   params.set('minLegUsd', String(q.minLegUsd));
+  if (q.screen !== 'all') params.set('screen', q.screen);
   params.set('sort', q.sort);
   params.set('page', String(q.page));
   params.set('pageSize', String(q.pageSize));
@@ -269,6 +271,7 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
     paybackBasis,
     slippageBps: pickNum('slippageBps'),
     minLegUsd: pickNum('minLegUsd'),
+    screen: isMultiLegScreen(v.screen) ? v.screen : DEFAULT_MULTI_LEG_QUERY.screen,
     sort,
     page: 1,
     pageSize: pickNum('pageSize'),
@@ -381,9 +384,12 @@ export function formatQualitySummary(quality: MultiLegQualityMetrics | null | un
   } else {
     parts.push(assetTierLabel(quality.assetTier));
   }
-  const oi = quality.bottleneckOiUsd ?? quality.minAssetTotalOiUsd;
-  if (oi !== null) {
-    parts.push(`短板OI ${fmtCompactUsd(oi)}`);
+  if (quality.bottleneckOiUsd != null) {
+    parts.push(`短板OI ${fmtCompactUsd(quality.bottleneckOiUsd)}`);
+  } else if (quality.minAssetTotalOiUsd != null) {
+    parts.push(`全网OI最低 ${fmtCompactUsd(quality.minAssetTotalOiUsd)}`);
+  } else {
+    parts.push('腿OI未知');
   }
   parts.push(`抗ADL ${Math.round(quality.antiAdlScore)}`);
   return parts.join(' · ');

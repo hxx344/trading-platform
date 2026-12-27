@@ -18,7 +18,13 @@ import {
 import { lstat, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { gzip as gzipCallback, gzipSync } from 'node:zlib';
-import { decodeRecordingBuffer, extractWatermarks, legMapKey, streamTypeOf } from './format.ts';
+import {
+  decodeRecordingBuffer,
+  extractWatermarks,
+  legMapKey,
+  MAX_DECOMPRESSED_BYTES,
+  streamTypeOf,
+} from './format.ts';
 import {
   REPLAY_FORMAT_VERSION,
   type ReplayEvent,
@@ -211,6 +217,7 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
   const maxFileBytes = Math.max(1024, options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
   const maxTotalBytes = Math.max(maxFileBytes, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES);
   const gzip = options.fileName.endsWith('.gz');
+  const maxPlainBytes = gzip ? Math.min(MAX_DECOMPRESSED_BYTES, maxFileBytes * 8) : maxFileBytes;
   const log = options.log ?? (() => {});
   const now = options.now ?? Date.now;
 
@@ -253,10 +260,12 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
     const existingStat = lstatSync(targetPath, { throwIfNoEntry: false });
     if (existingStat && existingStat.size > 0) {
       const existingBuf = readFileSync(targetPath);
-      const existingText = decodeRecordingBuffer(existingBuf, maxFileBytes * 4);
+      const existingText = decodeRecordingBuffer(existingBuf, maxPlainBytes);
       const existingLines = existingText.split(/\r?\n/).filter(l => l.trim().length > 0);
-      lines.push(...existingLines);
-      for (let i = 0; i < existingLines.length; i++) lineWeights.push(0);
+      for (let i = 0; i < existingLines.length; i++) {
+        lines.push(existingLines[i]!);
+        lineWeights.push(0);
+      }
       plainBytes = existingLines.reduce((acc, l) => acc + Buffer.byteLength(l) + 1, 0);
       const recovered = extractWatermarks(existingText);
       for (const [k, wm] of recovered) {
@@ -326,15 +335,16 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       const pendingWeights: number[] = [];
       const shouldEmitResumeGap = resumedLegs.has(key) && input.type !== 'gap';
       let effectiveRecvTs = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
-      if (shouldEmitResumeGap && prev && effectiveRecvTs === prev.lastRecvTs && input.sourceTs < prev.lastSourceTs) {
-        effectiveRecvTs = prev.lastRecvTs + 1;
-      }
       let minNextRecordedSeq = prevLastSeq + 1;
       if (shouldEmitResumeGap) {
         const gapSeq = prevLastSeq + 1;
-        const minGapTs = Math.max(prev?.lastSourceTs ?? 0, prevStreamTs ?? 0);
-        const maxGapTs = Math.max(minGapTs, input.sourceTs);
+        const streamFloorTs = prevStreamTs ?? Math.min(prev?.lastSourceTs ?? 0, input.sourceTs);
+        const minGapTs = Math.min(streamFloorTs, input.sourceTs);
+        const maxGapTs = input.sourceTs;
         const gapTs = Math.max(minGapTs, Math.min(maxGapTs, now()));
+        if (prev && effectiveRecvTs === prev.lastRecvTs && (gapTs < prev.lastSourceTs || input.sourceTs < prev.lastSourceTs)) {
+          effectiveRecvTs = prev.lastRecvTs + 1;
+        }
         const gapEvent: ReplayEvent = {
           type: 'gap',
           venue: input.venue,
@@ -362,15 +372,10 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       pendingLines.push(JSON.stringify(fullEvent));
       pendingWeights.push(1);
 
-      // Quick O(1) uncompressed budget pre-check before growing buffer.
+      // Quick O(1) uncompressed budget pre-check before growing buffer (aligned with decode/load MAX_DECOMPRESSED_BYTES).
       const addedBytes = pendingLines.reduce((acc, l) => acc + Buffer.byteLength(l) + 1, 0);
       const estimatedPlainBytes = plainBytes + addedBytes;
-      if (!gzip && estimatedPlainBytes > maxFileBytes) {
-        droppedEvents++;
-        droppedQuota++;
-        return false;
-      }
-      if (gzip && estimatedPlainBytes > maxFileBytes * 8) {
+      if (estimatedPlainBytes > maxPlainBytes) {
         droppedEvents++;
         droppedQuota++;
         return false;

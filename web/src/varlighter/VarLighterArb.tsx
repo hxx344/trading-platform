@@ -356,11 +356,23 @@ export function VarLighterArb({
       <Callout tone="info">
         尚未开启 <strong>XYZ</strong> 自动配对组合（<code>XYZ ↔ Entropy</code> / <code>RH ↔ XYZ</code>），启用后会自动拉取 Hyperliquid HIP-3 <code>xyz</code> 目录与盘口。
         <div className="vl-live-inline">
-          <button type="button" className="button primary" disabled={comboWrite.busy !== null || !stateView} onClick={() => enableXyzCombo(['xyz|entropy'])}>
+          <button
+            type="button"
+            className="button primary"
+            disabled={comboWrite.busy !== null || !stateView}
+            title={comboWrite.busy !== null ? '自动配对组合切换中，请稍候' : !stateView ? (stateFailure ? `设置状态加载失败：${stateFailure}` : '正在同步设置状态，请稍候') : undefined}
+            onClick={() => enableXyzCombo(['xyz|entropy'])}
+          >
             {comboWrite.busy === 'combo' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
             开启 XYZ ↔ Entropy 组合
           </button>
-          <button type="button" className="button secondary" disabled={comboWrite.busy !== null || !stateView} onClick={() => enableXyzCombo(['rh|xyz'])}>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={comboWrite.busy !== null || !stateView}
+            title={comboWrite.busy !== null ? '自动配对组合切换中，请稍候' : !stateView ? (stateFailure ? `设置状态加载失败：${stateFailure}` : '正在同步设置状态，请稍候') : undefined}
+            onClick={() => enableXyzCombo(['rh|xyz'])}
+          >
             开启 RH ↔ XYZ 组合
           </button>
           {!stateView ? (
@@ -517,6 +529,7 @@ export function VarLighterArb({
               type="button"
               className={kuangeAlignment.aligned ? 'button secondary' : 'button primary'}
               disabled={write.busy !== null}
+              title={write.busy !== null ? '参数提交中，请稍候' : undefined}
               onClick={syncKuangePreset}
             >
               {write.busy === 'kuange-sync' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}
@@ -687,7 +700,13 @@ export function VarLighterArb({
       ) : null}
 
       <div className="vl-actions">
-        <button type="button" className="button primary" disabled={!parsed.ok || !dirty || write.busy !== null} onClick={saveConfig}>
+        <button
+          type="button"
+          className="button primary"
+          disabled={!parsed.ok || !dirty || write.busy !== null}
+          title={write.busy !== null ? '策略参数保存中，请稍候' : !parsed.ok ? parsed.error : !dirty ? '策略参数尚无未保存的修改' : undefined}
+          onClick={saveConfig}
+        >
           {write.busy === 'save' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}
           {dirty ? '保存策略参数' : '参数已同步'}
         </button>
@@ -830,7 +849,13 @@ export function VarLighterArb({
                       <td>
                         <div className="vl-actions">
                           {activeArb && !row.liveSelected ? (
-                            <button type="button" className="button primary" disabled={modeWrite.busy !== null} onClick={() => void changePairMode(row, 'adaptive')}>
+                            <button
+                              type="button"
+                              className="button primary"
+                              disabled={modeWrite.busy !== null}
+                              title={modeWrite.busy !== null ? '配对模式更新中，请稍候' : undefined}
+                              onClick={() => void changePairMode(row, 'adaptive')}
+                            >
                               纳入实盘
                             </button>
                           ) : null}
@@ -838,6 +863,7 @@ export function VarLighterArb({
                             type="button"
                             className="button secondary"
                             disabled={modeWrite.busy !== null}
+                            title={modeWrite.busy !== null ? '配对模式更新中，请稍候' : undefined}
                             onClick={() => void changePairMode(row, activeArb ? 'off' : 'adaptive')}
                           >
                             {activeArb ? '停用' : '启用自适应'}
@@ -855,7 +881,13 @@ export function VarLighterArb({
                           <button type="button" className="button secondary" onClick={() => setExpandedKey(isExpanded ? null : row.key)}>
                             {isExpanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />} 明细
                           </button>
-                          <button type="button" className="button secondary" disabled={!parsed.ok || btWrite.busy !== null} onClick={() => runBacktest(row.key)}>
+                          <button
+                            type="button"
+                            className="button secondary"
+                            disabled={!parsed.ok || btWrite.busy !== null}
+                            title={btWrite.busy !== null ? '自适应回测运行中，请稍候' : !parsed.ok ? `策略参数有误：${parsed.error}` : undefined}
+                            onClick={() => runBacktest(row.key)}
+                          >
                             回测
                           </button>
                         </div>
@@ -904,7 +936,13 @@ export function VarLighterArb({
             <option value="168">168 小时（7 天）</option>
           </select>
         </label>
-        <button type="button" className="button primary" disabled={!btSymbol || !data.candidates.some(c => c.key === btSymbol) || !parsed.ok || btWrite.busy !== null} onClick={() => runBacktest(btSymbol)}>
+        <button
+          type="button"
+          className="button primary"
+          disabled={!btSymbol || !data.candidates.some(c => c.key === btSymbol) || !parsed.ok || btWrite.busy !== null}
+          title={btWrite.busy !== null ? '自适应回测运行中，请稍候' : !parsed.ok ? `策略参数有误：${parsed.error}` : (!btSymbol || !data.candidates.some(c => c.key === btSymbol)) ? '请先选择有效的候选配对' : undefined}
+          onClick={() => runBacktest(btSymbol)}
+        >
           {btWrite.busy === 'backtest' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
           运行自适应回测
         </button>

@@ -505,6 +505,43 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
     || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
     || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
 
+  // Preserve per-leg recorded seq causal order within equal-recvTs slices when a gap marker is involved.
+  for (let start = 0; start < events.length;) {
+    const bucketRecvTs = events[start]!.recvTs;
+    let end = start + 1;
+    let hasGap = events[start]!.type === 'gap';
+    while (end < events.length && events[end]!.recvTs === bucketRecvTs) {
+      if (events[end]!.type === 'gap') hasGap = true;
+      end++;
+    }
+    if (hasGap && end - start > 1) {
+      const byLeg = new Map<string, { slots: number[]; items: ReplayEvent[]; hasLegGap: boolean }>();
+      for (let i = start; i < end; i++) {
+        const ev = events[i]!;
+        const key = legMapKey(ev.venue, ev.symbol);
+        let group = byLeg.get(key);
+        if (!group) {
+          group = { slots: [], items: [], hasLegGap: false };
+          byLeg.set(key, group);
+        }
+        group.slots.push(i);
+        group.items.push(ev);
+        if (ev.type === 'gap') group.hasLegGap = true;
+      }
+      for (const group of byLeg.values()) {
+        if (!group.hasLegGap || group.items.length < 2) continue;
+        group.items.sort((a, b) =>
+          a.seq - b.seq
+          || a.sourceTs - b.sourceTs
+          || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
+        for (let k = 0; k < group.slots.length; k++) {
+          events[group.slots[k]!] = group.items[k]!;
+        }
+      }
+    }
+    start = end;
+  }
+
   const finalMeta: ReplayMeta = meta ?? {
     type: 'meta',
     format: REPLAY_FORMAT_VERSION,
@@ -602,6 +639,26 @@ export function computeReplayInputHash(input: {
 export function isValidBookTop(bid: string, ask: string): boolean {
   try {
     return cmp(bid, '0') > 0 && cmp(ask, '0') > 0 && cmp(bid, ask) < 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Checks whether L2 depth levels have strictly descending bids, strictly ascending asks, and an uncrossed top (`bids[0].price < asks[0].price`). */
+export function isValidDepthBook(
+  bids: readonly ReplayDepthLevel[],
+  asks: readonly ReplayDepthLevel[],
+): boolean {
+  if (bids.length === 0 || asks.length === 0) return false;
+  if (!isValidBookTop(bids[0]!.price, asks[0]!.price)) return false;
+  try {
+    for (let i = 1; i < bids.length; i++) {
+      if (cmp(bids[i - 1]!.price, bids[i]!.price) <= 0) return false;
+    }
+    for (let i = 1; i < asks.length; i++) {
+      if (cmp(asks[i - 1]!.price, asks[i]!.price) >= 0) return false;
+    }
+    return true;
   } catch {
     return false;
   }

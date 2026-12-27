@@ -266,3 +266,17 @@ v0.93.0 起总览表格的「模拟盘」列排在标的后面，带复选框：
 - `node --test web/test/varlighter-rebate-form.test.mjs`：7 项通过（新增写入期间切换账户或代次时应答不应用、翻页查询串）。相关回归见交付记录。
 - 浏览器验收由集成阶段执行，结果由主代理写进审查记录；本节不记为已验收。
 - 待实测：首期真实返佣到账后用面板逐笔录入核对，复核 2% / 0.01 美元容差与结算期边界（见 [live-results.md](live-results.md)）。
+
+## 15 实盘撤单签名、双边/预测挂单与剥头皮风控修复及总览缓存（2026-12-27，R3/R2，回滚版本 v0.392.2）
+
+详细设计见 [dexspread.md](dexspread.md) 第 98 节与 [global-risk.md](global-risk.md) 第 8 节。按 R3 变更前对齐记录四要素如下：
+
+- **用户可见行为**：
+  1. `lighter-signer` 绑定 WASM `SignCancelOrder` 支持 Lighter / RH 实盘撤单；`orders.ts` 撤单缺 `order_index` 时保 `unknown` 待核；`double-maker` 连续 3 次撤单 `notSent` 锁入 `attention`，HL 腿被动单与降级 IOC 单遵守 5 位有效数字取整，双腿数量双向对齐公共步长并校验非 `reduceOnly` `minQuote`，`quoting_dual` 盘口漂移超限或边际失守时先撤核再重报，宿主循环透传双腿真实 Maker 费率。
+  2. 全局急停、总览驾驶舱与飞书 `liveAlerts()` 纳入 M2 实盘 `maker`、`double-maker` 与 `order-bench`；`maker/stop` 支持免 `sessionId` 冲突的内部急停并等待实盘撤单结束；`engine.loop()` 停机先等待在途任务排空再关闭签名器。
+  3. M2 `maker-engine` 快腿未知对冲单强制满 `ORDER_EXPIRY_MS`、连续 `>= 3` 次间隔 `absent` 且具备发单前新鲜全户无未决基线才允许核销；强平期间阻断同对新 `open` 单、落盘 `inFlightUnwinds`、保留残腿持仓与 L205 锁，`clearLiveAttention` 强制核验双腿实仓配平；开仓风控放行 `reduceOnly` 减仓单；观察盘对齐整点护盾、平仓冻结、`bboClip` 多切片建仓与 `${slowVenue}:${symbol}` 键隔离。
+  4. `scalp-live` 新开仓拦截远端野仓，`resume` 支持 `expectedHaltSeq` 并强制核验全户新鲜账实一致、立即开放对账；`trail` 止损豁免开仓 `maxQuoteAgeSec` 且忙态保留反向平仓信号；`l2_band` 跨零翻仓与 `backtest` 对齐整点后 4m 冻结；多分片 Lighter 历史合并全分片，`keys-setup` 保留同主号 `accountIndices`。
+  5. 性能（R2）：`engine.ts` 基线跟踪器 `INACTIVE_TRACKER_LIMIT` 提升至 `512`（对齐 `MAX_SAVED_SYMBOLS`），`views.state()` 增加 `1,000 ms` 短 TTL 快照复用（任何实盘状态、配置或行情写入立即递增修订号失效）。
+- **影响面与待改文件**：`src/core/lighter-signer.ts`、`scripts/build-lighter-signer.sh`、`src/varlighter/{orders,double-maker,maker-engine,maker-paper,maker-adaptive,scalp-live,engine,backtest,accounts,entropy-exec,lead-streams,lead,views}.ts`、`src/dex/{host,keys-setup}.ts`、`src/service/{cockpit-wiring,global-risk}.ts` 及 `test/` 下对应 `dex-*.test.ts`、`varlighter*.test.ts`、`kill-switch-confirmation.test.ts`、`global-risk.test.ts`。
+- **失败路径与回滚版本**：所有未知回执、缺 `order_index`、未撤清挂单或账实失配均 fail-closed 保留 `unknown` / `attention` 并拒绝盲目重发或盲目解锁。零数据库 DDL 变更、零 `config.json` / `secrets.json` 契约破坏，可无损回滚至 **`v0.392.2`**（同时兼容 `v0.392.1` 与 `v0.391.2`）。
+- **范围外事项**：不连接真实交易所或修改前端组件文件，不在急停中自动市价强平既有已对冲持仓。

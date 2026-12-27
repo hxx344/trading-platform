@@ -100,7 +100,7 @@ test('未达触发线不拦，刚好达到就锁存并只告警一次；盈亏�
   assert.equal(breaker.openBlock(), null);
   assert.equal(breaker.view().status, 'monitoring');
   await s.lose(breaker, 100);
-  assert.throws(() => breaker.assertOpenAllowed(), code('loss_breaker_open', 409));
+  assert.equal(breaker.openBlock()?.code, 'loss_breaker_open');
   await s.lose(breaker, 0);
   assert.equal(breaker.openBlock()?.code, 'loss_breaker_open');
   assert.equal(s.alerts.length, 1);
@@ -237,7 +237,7 @@ test('状态库打不开或记录损坏时为状态未知并拦开仓，修好�
   db.prepare('UPDATE loss_breaker_state SET json = ?').run('{"enabled":false}');
   breaker = s.start();
   assert.equal(breaker.view().status, 'unknown');
-  assert.throws(() => breaker.assertOpenAllowed(), code('loss_breaker_unknown', 409));
+  assert.equal(breaker.openBlock()?.code, 'loss_breaker_unknown');
   assert.throws(() => breaker.configure({ enabled: true, limitUsd: 1, revision: 0, requestId: randomUUID() }), code('loss_breaker_store_unavailable', 503));
   db.prepare('UPDATE loss_breaker_state SET json = ?').run(json);
   db.close();
@@ -287,7 +287,7 @@ test('来源状态：缺净额不当 0，模拟盘与未启用不计入', () => 
   assert.deepEqual(pick(dailySourceOf(row({ netPnlUsd: null }))), ['missing', null]);
   assert.deepEqual(pick(dailySourceOf(row({ dataQuality: 'unavailable' }))), ['missing', null]);
   assert.deepEqual(pick(dailySourceOf(row({ dataQuality: 'partial' }))), ['partial', -5]);
-  assert.deepEqual(pick(dailySourceOf(row({ tradeCount: 0, netPnlUsd: null, dataQuality: 'partial' }))), ['complete', 0]);
+  assert.deepEqual(pick(dailySourceOf(row({ tradeCount: 0, netPnlUsd: null, dataQuality: 'partial' }))), ['partial', null]);
   assert.deepEqual(pick(dailySourceOf(row({ module: 'dex-scalp' }))), ['uncovered', null]);
   function pick(item: DailyLossSource | null) { return [item!.coverage, item!.netUsd]; }
 });

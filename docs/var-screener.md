@@ -37,7 +37,7 @@
 | --- | --- | --- | --- |
 | 公开统计 REST | `https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/v2/stats` | 每轮完成后至少等 30 秒 | 全量标的（实测 597 个，含永续 `perpetual` 与差价/指数 `swap`）的 `open_interest.{long_open_interest, short_open_interest}`（单边交易者 USDC 持仓）、`base_spread_bps`、`quotes.{updated_at, base, size_1k, size_100k}`、`mark_price`、`volume_24h`、`funding`、`contract_type`；平台总 `open_interest` 为双边（交易者 + OLP）；边缘缓存约 30–60 秒；低流动性标的 `size_100k.bid` 可能为负数（实测如 `-0.002021`），解析为无效（`null`，界面显示 `—`） |
 | 市场状态 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/market_status` | 常驻一条公开 WS | 连接即推全量状态数组 `[[symbol, "open" \| "closed"], ...]`，实时区分开盘与休市标的 |
-| 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价，单标的超过 60 秒无有效推送（或时间戳超前 >5 秒）降级 `pending` 并同步失效 `directory()` 缓存，仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
+| 标记价 WS | `wss://omni-ws-server.prod.ap-northeast-1.variational.io/prices` | 按需公开 WS（有页面查看时连接，空闲 120 秒休眠并清理实时价缓存） | 仅推送标记价与指数价，不含 OI 与买卖价；需按类别传入合约编码（加密 `perpetual_future` 设 `funding_interval_s: 3600`；美股/ETF/商品/指数 `perpetual_rwa_future` 对应 `kind: equity \| etf \| commodity \| index`）；永久订阅哨兵 `BTC` 防止空退订断线；`pricing.timestamp` 重复推送去重，格式非法、缺失时区或超前本机 `> 60` 秒的 `tick` 帧直接丢弃（绝不回退 `receivedAt` 绕过新鲜度门控，L228）；收到 `unsupported instrument:` 时清除确认态按候选编码顺延并在耗尽后加入 1 小时黑名单；退订、断线与休眠时立即清除旧实时价，单标的超过 60 秒无有效推送（或时间戳超前 >5 秒）降级 `pending` 并同步失效 `directory()` 缓存，仅在 `pricesWs.active && pricesWs.state === 'open'` 门控下对外展示 |
 
 B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共用。快照记录本地接收时刻 `fetchedAt`，各档报价保留上游带时区的 `updated_at`。缺失、无效或超前接收时刻超过 60 秒的报价时间记为 `null`。OI 和成交额以美元计，持仓任一方向缺失时总 OI 为 `null`。资金费率保留年化小数，结算周期以秒计。Base 点差优先取 `base_spread_bps`，缺失或无效时用 Base 买卖报价计算。三档买卖报价分别校验，倒挂或非正价只使该档失效。旧调用仍可从 `src/var-screener/model.ts` 导入解析函数与类型。[公开元数据解析](../src/vendor/variational-stats.ts)
 
@@ -73,7 +73,7 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 - **资费稳定性（`24h` / `3d` / `7d`）**：全部均值、中位数、标准差与 IQR 均基于带符号费差 `diff_ann`（严禁用 `mean(|d|)` 高估震荡标的）；±0.5% 年化死区内的抖动不计方向翻转；主导方向门槛 `|meanDiff| >= 1%`（否则为 `flat` 且 `sameDirPct = null`）。冷启动样本门控：`24h` 须 `>= 16` 桶且跨度 `>= 4h`，`3d` 须 `>= 48` 桶 / `>= 12h`，`7d` 须 `>= 96` 桶 / `>= 24h`，不足统一标为 `insufficient`（样本不足）。样本充足时分档：`high`（高稳：同向 `>= 90%`、翻转 `<= 1` [7d `<= 2`]、`|meanDiff| >= 5%`、`std <= 0.6*|meanDiff|`）、`medium`（较稳：同向 `>= 75%`、翻转 `<= 4` [7d `<= 6`]、`|meanDiff| >= 3%`）、其余 `low`（易翻）。若当前即时方向与历史主导方向相反，界面标红「已反转」。
 - **点差回本时间（`web/src/var-screener.ts`）**：
   - 吃单模式（默认）：`totalCostBps = varSpreadBps + extSpreadBps + 2 * extTakerFeeBps`（Var 0 手续费；开+平穿过完整点差 `1×`，外所吃单开+平付 `2×`）；挂单 0 费模式：`totalCostBps = varSpreadBps`。
-  - 统一 `8760` 小时/年：`paybackHours = (totalCostBps / 10000) / (absGapAnnualized / 8760) = totalCostBps * 0.876 / absGapAnnualized`。支持「即时费差」与「历史均值（仅样本充足时计算）」两种收益口径；费差 `<= 0.01%/年` 显示 `∞`；吃单模式下缺外所点差或费率时按已知项算下界并前缀 `≥` 与中文标注（`仅含Var点差` / `未含外所点差` / `未含外所费率`），排序与顶部「最快回本」KPI 优先完整成本对。
+  - 统一 `8760` 小时/年：`paybackHours = (totalCostBps / 10000) / (absGapAnnualized / 8760) = totalCostBps * 0.876 / absGapAnnualized`。支持「即时费差」与「历史均值（仅样本充足时计算）」两种收益口径；费差 `<= 0.01%/年` 显示 `∞`；吃单模式下缺外所点差或费率时按已知项算下界并前缀 `≥` 与中文标注（`仅含Var点差` / `未含外所点差` / `未含外所费率`），排序与顶部「最快回本」KPI 优先完整成本对，且吃单模式下开启 `maxPaybackDays` 回本上限筛选时严格要求 `complete === true`（拒绝缺失外所成本的下界误命中）。（零库表/配置契约变更，可无损回滚 `v0.392.1` / `v0.391.2`。）
 
 ## 4 服务端与接口
 

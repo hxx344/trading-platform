@@ -73,6 +73,7 @@ test('执行面每轮推 token：status 读失败时照推，确知版本不兼�
     status: () => status(),
     accounts: async () => ({ accounts: {}, problem: null }),
     pushToken: async (push: DexTokenPush) => { pushes.push(push); return { instance: 'i', token: tokenDigest(push) }; },
+    pushLossGate: async () => ({ accepted: true, persisted: true, view: { received: true, expired: false, blocked: false, persistenceError: null } }),
   } satisfies DexClient;
   const link = createDexLink({ socketPath: '', dir, notifyOnce() {}, log() {}, client: fake });
   await link.tick();
@@ -106,6 +107,7 @@ test('实盘告警：别的来源写满 20 条也挤不掉实盘告警，执行�
     status: async () => ({ build: 'x', instance: 'i', protocol: DEX_PROTOCOL, process: {} as DexStatus['process'], crash: null, token: null, alerts }),
     accounts: async () => ({ accounts: {}, problem: null }),
     pushToken: async (push: DexTokenPush) => ({ instance: 'i', token: tokenDigest(push) }),
+    pushLossGate: async () => ({ accepted: true, persisted: true, view: { received: true, expired: false, blocked: false, persistenceError: null } }),
   } satisfies DexClient;
   const link = createDexLink({ socketPath: '', dir, notifyOnce: key => { sent.push(key); }, log() {}, client: fake });
   await link.tick();

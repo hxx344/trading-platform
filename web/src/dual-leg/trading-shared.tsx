@@ -19,7 +19,11 @@ import {
   executeOrderConfirm, executeOrderPreview, leaveOrderPreview, statusOf, type OrderPreviewController,
 } from './order-confirm.ts';
 import { StatePanel } from '../StateViews.tsx';
-import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
+import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
+import {
+  needsPerLegInputs, previewConfirmState, previewCountdown, summarizeDualLegAccountStrip,
+  type DualLegPnlSummary,
+} from './dual-leg-form-shared.ts';
 
 export const OIL_READ_TIMEOUT_MS = 10_000;
 export const MARKET_MS = 3_000, ACTIVE_MS = 2_000, IDLE_MS = 5_000;
@@ -122,9 +126,12 @@ function PreviewCardShell({
 }) {
   const action = intent.action === 'open' ? '开仓' : '平仓';
   const accounts = [...new Map(legs.map(leg => [`${leg.venue}:${leg.accountId}`, leg])).values()];
-  const expired = Date.now() > expiresAt;
+  const now = useCoarseNow(1_000, expiresAt);
+  const countdown = previewCountdown(expiresAt, now);
+  const expired = countdown.expired;
+  const confirmBtn = previewConfirmState({ busy, expired, unknown });
   return <section className="execution-review" id={`${idPrefix}Preview`} data-four-leg-preview={fourLeg ? '' : undefined} aria-labelledby={`${idPrefix}-review-title`} tabIndex={-1}>
-    <div className="execution-review-title"><div><h3 id={`${idPrefix}-review-title`}>确认{title}</h3><p>预览有效至 {clock(expiresAt)}（北京时间）</p></div><span className="execution-badge attention">实盘下单</span></div>
+    <div className="execution-review-title"><div><h3 id={`${idPrefix}-review-title`}>确认{title}</h3><p>预览有效至 {clock(expiresAt)}（北京时间） · <span className={`execution-countdown${countdown.urgent ? ' warning' : ''}`} role="timer" aria-live="off">{countdown.text}</span></p></div><span className="execution-badge attention">实盘下单</span></div>
     <div className="execution-review-accounts">{accounts.map(leg => <p key={`${leg.venue}:${leg.accountId}`}><strong>{venueName(leg.venue)}</strong> {label(ACCOUNT_MODE, leg.accountMode)} · 账户 {leg.accountId}</p>)}</div>
     <dl className="execution-review-settings">
       <div><dt>{size[0]}</dt><dd>{size[1]}</dd></div>
@@ -149,7 +156,7 @@ function PreviewCardShell({
     {unknown ? <p className="execution-warning">上次确认没有收到应答，可能已受理：请先再点“确认并实盘{action}”核对（沿用同一请求编号，不会重复下单）。</p>
       : expired ? <p className="execution-warning" role="status">预览已过期，确认会被执行器拒绝；请返回修改参数后重新预览。</p> : null}
     <div className="execution-actions">
-      <button className="button primary" type="button" id={`${idPrefix}ConfirmBtn`} disabled={busy} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘{action}</button>
+      <button className="button primary" type="button" id={`${idPrefix}ConfirmBtn`} disabled={confirmBtn.disabled} title={confirmBtn.title} onClick={onConfirm}>{busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowRightLeft size={16} aria-hidden="true" />}确认并实盘{action}</button>
       <button className="button secondary" type="button" disabled={busy} onClick={onEdit}>返回修改参数</button>
     </div>
   </section>;
@@ -513,7 +520,12 @@ export function TwoLegInputs({
   legName: (symbol: string) => string; idPrefix: string; hedgeAmountText: string;
   quantity?: { lead: string; hedge: string; onLead: (value: string) => void; onHedge: (value: string) => void };
 }) {
-  return <div className="execution-leg-inputs">{legs.map((leg, index) => {
+  const perLeg = needsPerLegInputs({
+    hasQuantity: Boolean(quantity),
+    leadOrderType: form.leadOrderType,
+    hedgeOrderType: form.hedgeOrderType,
+  });
+  return <div className={`execution-leg-inputs${perLeg ? ' per-leg' : ''}`}>{legs.map((leg, index) => {
     const symbol = leg.symbol ?? defaultSymbol;
     return <section key={index} className="execution-leg-input" aria-label={`${index === 0 ? '首腿' : '对冲腿'} ${VENUE_LABEL[leg.venue]} ${legName(symbol)} 交易参数`}>
       <header><strong>{VENUE_LABEL[leg.venue]} {legName(symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(form.action, leg.side)}</span><small className="oil-leg-role">{index === 0 ? '首腿' : '对冲腿'}</small></header>
@@ -818,15 +830,44 @@ export function DualLegOrderFormShell({
   </>;
 }
 
+/** Compact top summary strip for dual-leg trading desks: accounts, available margin/equity, uPnL, funding and open orders. */
+export const DualLegAccountStrip = memo(function DualLegAccountStrip({
+  idPrefix, state, pnl,
+}: {
+  idPrefix: string;
+  state: Pick<OilState, 'accounts' | 'positions'>;
+  pnl?: DualLegPnlSummary | null;
+}) {
+  const summary = useMemo(
+    () => summarizeDualLegAccountStrip({
+      accounts: state.accounts,
+      positionAccounts: state.positions.accounts,
+      pnl,
+      accountModeLabels: ACCOUNT_MODE,
+    }),
+    [state.accounts, state.positions.accounts, pnl],
+  );
+  const toneClass = (tone: 'positive' | 'negative' | null): string | undefined =>
+    tone === 'positive' ? 'trading-positive' : tone === 'negative' ? 'trading-negative' : undefined;
+  return <section className="trading-account-strip" id={`${idPrefix}AccountStrip`} aria-label="账户与盈亏摘要">
+    <div className="trading-account-cell"><span>执行账户</span><strong className="sans">{summary.accountsText}</strong></div>
+    <div className="trading-account-cell"><span>可用保证金 / 权益</span><strong>{summary.marginEquityText}</strong></div>
+    <div className="trading-account-cell"><span>持仓浮盈亏</span><strong className={toneClass(summary.unrealizedPnl.tone)}>{summary.unrealizedPnl.text}</strong></div>
+    <div className="trading-account-cell"><span>资金费</span><strong className={toneClass(summary.fundingPnl.tone)}>{summary.fundingPnl.text}</strong></div>
+    <div className="trading-account-cell"><span>当前挂单</span><strong>{summary.openOrdersText}</strong></div>
+  </section>;
+});
+
 /** Shared top-level dual-leg trading page shell: state/market polling, 404 empty view, positions, jobs and execution panel. */
 export function DualLegTradingPage<S extends OilState, M>({
   onExpired, statePath, marketPath, idPrefix, pageClassName, pageTitle, pageSubtitle,
   emptyTitle, emptyDetail, errorTitle, executionTitle, executionSubtitle, positionsKind,
-  renderMarket, renderBetween, renderOrderForm, renderAfter,
+  renderAccountSummary, renderMarket, renderBetween, renderOrderForm, renderAfter,
 }: {
   onExpired: () => void; statePath: string; marketPath: string; idPrefix: string; pageClassName: string;
   pageTitle: string; pageSubtitle: string; emptyTitle: string; emptyDetail: string; errorTitle: string;
   executionTitle: string; executionSubtitle: string; positionsKind: PositionsKind;
+  renderAccountSummary?: (state: S) => ReactNode;
   renderMarket: (market: LiveResource<M>) => ReactNode;
   renderBetween?: (state: S, stale: boolean, receivedAt: number | null, refresh: () => void, accepted: (job: OilJob) => void) => ReactNode;
   renderOrderForm: (state: S, accepted: (job: OilJob) => void) => ReactNode;
@@ -847,6 +888,7 @@ export function DualLegTradingPage<S extends OilState, M>({
   if (state.error && statusOf(state.error) === 404) return <StatePanel kind="empty" title={emptyTitle} detail={emptyDetail} />;
   return <div className={pageClassName}>
     <header className="wb-heading"><div><h1>{pageTitle}</h1><p>{pageSubtitle}</p></div></header>
+    {state.data ? (renderAccountSummary ? renderAccountSummary(state.data) : <DualLegAccountStrip idPrefix={idPrefix} state={state.data} />) : null}
     <div className="trading-trade-top">
       {renderMarket(market)}
       {state.data ? <PositionsPanel state={state.data} stale={stale} kind={positionsKind} /> : null}

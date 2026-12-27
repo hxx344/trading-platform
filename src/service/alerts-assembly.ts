@@ -211,8 +211,13 @@ export function createAlertInfra(input: AlertInfraInput) {
     }
   }
 
+  const checkpointOutboxes = (): void => {
+    try { notifier.checkpointPassive?.(); } catch { /* best effort */ }
+    try { monitorOutbox?.checkpointPassive?.(); } catch { /* best effort */ }
+  };
+
   lifecycle.registerFlush('notifier.flush', () => Promise.race([
-    Promise.allSettled([notifier.flush(), monitorOutbox?.flush()]),
+    Promise.allSettled([notifier.flush(), monitorOutbox?.flush()]).then(() => { checkpointOutboxes(); }),
     new Promise(resolve => setTimeout(resolve, FINAL_FLUSH_MS).unref()),
   ]));
 
@@ -334,6 +339,7 @@ export function createAlertInfra(input: AlertInfraInput) {
     summary,
     monitorOutbox,
     monitorOutboxError,
+    checkpointPassive: checkpointOutboxes,
     monitorRobot,
     monitorOutboxHooks,
     buildMarketAlertHooks,

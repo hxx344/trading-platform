@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Download, GitBranch, Search, X } from 'lucide-react';
+import { Download, GitBranch, RefreshCw, Search, X } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
 import { More } from '../shared/HistoryMore.tsx';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -186,13 +186,22 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     [live.data, controlState],
   );
 
+  const commitDraftInputs = () => {
+    const nextQuery = queryInput.trim().slice(0, 120);
+    const nextTrace = traceInput.trim().slice(0, 96);
+    if (nextQuery !== appliedQuery) setAppliedQuery(nextQuery);
+    if (nextTrace !== appliedTraceId) setAppliedTraceId(nextTrace);
+  };
+
   const selectPreset = (next: Exclude<LogWindowPreset, 'custom'>) => {
+    commitDraftInputs();
     setTimeError(null);
     setPreset(next);
     setPresetAnchorMs(Date.now());
   };
 
   const applyCustomTime = (nextFrom: string, nextTo: string) => {
+    commitDraftInputs();
     setFromInput(nextFrom);
     setToInput(nextTo);
     if (!nextFrom && !nextTo) {
@@ -304,7 +313,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
               data-slot="button"
               aria-pressed={key === filter}
               data-log-filter={key}
-              onClick={() => setFilter(key)}
+              onClick={() => { commitDraftInputs(); setFilter(key); }}
             >
               {text}
             </button>
@@ -314,8 +323,21 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
           <button
             type="button"
             className="button secondary"
+            data-log-refresh
+            onClick={() => {
+              commitDraftInputs();
+              void live.refresh();
+              if (!controlUnsupported) void controlResource.refresh();
+            }}
+          >
+            <RefreshCw size={14} />刷新
+          </button>
+          <button
+            type="button"
+            className="button secondary"
             data-log-export="csv"
             disabled={exporting !== null || timeError !== null}
+            title={timeError ?? undefined}
             onClick={() => void runExport('csv')}
           >
             <Download size={14} />{exporting === 'csv' ? '导出中…' : '导出 CSV'}
@@ -325,6 +347,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             className="button secondary"
             data-log-export="json"
             disabled={exporting !== null || timeError !== null}
+            title={timeError ?? undefined}
             onClick={() => void runExport('json')}
           >
             <Download size={14} />{exporting === 'json' ? '导出中…' : '导出 JSON'}
@@ -341,7 +364,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             id="logs-source"
             data-log-source-select
             value={source}
-            onChange={event => setSource(event.target.value as LogSourceFilter)}
+            onChange={event => { commitDraftInputs(); setSource(event.target.value as LogSourceFilter); }}
           >
             {LOG_SOURCE_OPTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
           </select>
@@ -473,7 +496,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         <div className="table-wrap">
           <table className="data log-table">
             <thead>
-              <tr><th>时间</th><th>来源</th><th>级别</th><th>链路 / Trace</th><th>内容</th></tr>
+              <tr><th className="num">时间</th><th>来源</th><th>级别</th><th>链路 / Trace</th><th>内容</th></tr>
             </thead>
             <tbody>
               {sorted.map(row => {

@@ -97,15 +97,15 @@ export function newestChange(now: number, ...observations: (SeenChange | undefin
 export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
-  const marketOnly = rest?.venue && !isTradingVenue(rest.venue);
+  const nativeSpec = rest?.venue && (rest.venue === 'LIGHTER' || !isTradingVenue(rest.venue));
   const validSpec = (s?: BookSpec) => s?.native && s.at <= now + 1000 && now - s.at < 30_000;
   if ((ws?.native && expected?.native && ws.native !== expected.native)
-    || (marketOnly && ws && (!validSpec(spec) || ws.native !== spec?.native))
-    || (marketOnly && recent && expected && !sameSpec(recent, expected))
+    || (nativeSpec && ws && (!validSpec(spec) || ws.native !== spec?.native))
+    || (nativeSpec && recent && expected && !sameSpec(recent, expected))
     || (spec && expected && !sameSpec(spec, expected) && now - spec.at < 30_000)) {
     return { book: null, source: '规格待确认', at: undefined };
   }
-  if (marketOnly && (!validSpec(rest?.bookSpec) || rest?.halted)) {
+  if (nativeSpec && (!validSpec(rest?.bookSpec) || rest?.halted)) {
     return { book: null, source: rest?.halted ? '暂停交易' : '规格不可用', at: rest?.withdrawnAt };
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
@@ -116,8 +116,8 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
     && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
-  const allowRest = !marketOnly || validSpec(rest?.bookSpec);
-  if (rest && (rest.venue === 'HYPERLIQUID' || (marketOnly && allowRest && !rest.bookTimeSource))
+  const allowRest = !nativeSpec || validSpec(rest?.bookSpec);
+  if (rest && (rest.venue === 'HYPERLIQUID' || (nativeSpec && allowRest && !rest.bookTimeSource))
     && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
     return { book: rest, source: 'REST 更新', at: rest.at };
   }
@@ -140,6 +140,55 @@ export function rememberWithdrawals(memory: Record<string, number>, quote: Quote
   if (quote.venue === 'GATE') remember('RPI:' + symbol, quote.bookSpec?.validAfter);
 }
 
+function sameLevels(a: [string, string][], b: [string, string][]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]![0] !== b[i]![0] || a[i]![1] !== b[i]![1]) return false;
+  }
+  return true;
+}
+
+function sameBook(a: Book | null, b: Book | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.at === b.at
+    && a.native === b.native
+    && a.change?.id === b.change?.id
+    && a.change?.at === b.change?.at
+    && a.change?.empty === b.change?.empty
+    && sameLevels(a.bids, b.bids)
+    && sameLevels(a.asks, b.asks);
+}
+
+function sameSpecEntry(a?: BookSpec, b?: BookSpec): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.at === b.at && a.validAfter === b.validAfter && sameSpec(a, b);
+}
+
+function sameChangeEntry(a?: BookChange, b?: BookChange): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.at === b.at && a.empty === b.empty;
+}
+
+function sameBookFrame(prev: BookFrame | null, next: BookFrame): boolean {
+  if (!prev) return false;
+  return prev.short === next.short
+    && prev.legASymbol === next.legASymbol
+    && prev.legBSymbol === next.legBSymbol
+    && sameBook(prev.gate, next.gate)
+    && sameBook(prev.rpi, next.rpi)
+    && sameBook(prev.hedge, next.hedge)
+    && (prev.withdrawn?.gate ?? 0) === (next.withdrawn?.gate ?? 0)
+    && (prev.withdrawn?.rpi ?? 0) === (next.withdrawn?.rpi ?? 0)
+    && (prev.withdrawn?.hedge ?? 0) === (next.withdrawn?.hedge ?? 0)
+    && sameSpecEntry(prev.specs?.gate, next.specs?.gate)
+    && sameSpecEntry(prev.specs?.hedge, next.specs?.hedge)
+    && sameChangeEntry(prev.changes?.gate, next.changes?.gate)
+    && sameChangeEntry(prev.changes?.hedge, next.changes?.hedge);
+}
+
 // 独立于状态与预览。仅同一订阅因标签隐藏暂停时保留展示帧，仍由 displayBook 校验时效与撤盘。
 export function useCrossExBooks(
   short: ShortVenue,
@@ -150,6 +199,7 @@ export function useCrossExBooks(
 ) {
   const pairId = pair ? `${pair.legASymbol}|${pair.legBSymbol}` : `legacy:${short}`;
   const [received, setReceived] = useState<BookFrame | null>(null);
+  const receivedRef = useRef<BookFrame | null>(null);
   // 断线只清快照，不能撤回校时或空盘证据，否则较早到达的 REST 会重新生效。
   const clockOffset = useRef(-Infinity);
   const withdrawn = useRef<Record<string, number>>({});
@@ -164,6 +214,10 @@ export function useCrossExBooks(
     let source: EventSource | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 1000;
+    function clearFrame() {
+      receivedRef.current = null;
+      setReceived(null);
+    }
     function close() {
       clearTimeout(timer);
       source?.close();
@@ -171,14 +225,14 @@ export function useCrossExBooks(
     }
     function retry() {
       close();
-      setReceived(null);
+      clearFrame();
       setStatus('重连中');
       timer = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 15_000);
     }
     function connect(resume = false) {
       close();
-      if (!resume) setReceived(null);
+      if (!resume) clearFrame();
       if (!enabled || document.hidden || !navigator.onLine) { setStatus('已暂停'); return; }
       setStatus('连接中');
       const qs = new URLSearchParams({ short });
@@ -187,7 +241,16 @@ export function useCrossExBooks(
         qs.set('legB', pair.legBSymbol);
       }
       const current = source = new EventSource('/api/crossex/books?' + qs.toString());
-      timer = setTimeout(retry, 8000);
+      // 仅对握手建立前的连接阶段施加 8s 超时；连接存活（readyState === OPEN）的低频静默期由 displayBook 6s 时效门控，不主动断开重连闪烁。
+      timer = setTimeout(() => {
+        if (source === current && current.readyState !== EventSource.OPEN) retry();
+      }, 8000);
+      current.onopen = () => {
+        if (source !== current) return;
+        clearTimeout(timer);
+        delay = 1000;
+        setStatus(prev => (prev ? '' : prev));
+      };
       current.onerror = () => { if (source === current) retry(); };
       current.onmessage = event => {
         if (source !== current) return;
@@ -204,7 +267,12 @@ export function useCrossExBooks(
           if (!matchPair || !Number.isSafeInteger(frame.now)
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
-          clockOffset.current = Math.max(clockOffset.current, frame.now - Date.now());
+          const prevOffset = clockOffset.current;
+          const nextOffset = frame.now - Date.now();
+          clockOffset.current = Math.max(prevOffset, nextOffset);
+          const clockJumped = prevOffset === -Infinity
+            ? Math.abs(nextOffset) > 500
+            : nextOffset > prevOffset + 500;
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
             const book = frame[key];
             const bucket = buckets[key];
@@ -224,17 +292,19 @@ export function useCrossExBooks(
             }
           }
           clearTimeout(timer);
-          timer = setTimeout(retry, 6000);
           delay = 1000;
-          setStatus('');
-          setReceived(frame);
+          setStatus(prev => (prev ? '' : prev));
+          if (clockJumped || !sameBookFrame(receivedRef.current, frame)) {
+            receivedRef.current = frame;
+            setReceived(frame);
+          }
         } catch { retry(); }
       };
     }
     function handleEnvChange() {
       if (!enabled || document.hidden || !navigator.onLine) {
         close();
-        if (!enabled || !navigator.onLine) setReceived(null);
+        if (!enabled || !navigator.onLine) clearFrame();
         setStatus('已暂停');
         return;
       }

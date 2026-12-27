@@ -48,7 +48,7 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
     }
     if (resource.status === 'error' || resource.status === 'offline') {
       return (
-        <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse-error="">
+        <section className="panel" id="settings-credential-reuse" aria-label="跨模块兼容 API 复用" data-credential-reuse-error="">
           <div className="section-head">
             <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
             <span className="small-note">{resource.status === 'offline' ? '连接中断' : '读取失败'}</span>
@@ -67,7 +67,7 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
       );
     }
     return (
-      <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse-loading="">
+      <section className="panel" id="settings-credential-reuse" aria-label="跨模块兼容 API 复用" data-credential-reuse-loading="">
         <div className="section-head">
           <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
           <span className="small-note">读取中…</span>
@@ -144,7 +144,7 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   const updatedMs = view.updatedAt ? Date.parse(view.updatedAt) : Number.NaN;
 
   return (
-    <section className="panel" aria-label="跨模块兼容 API 复用" data-credential-reuse="">
+    <section className="panel" id="settings-credential-reuse" aria-label="跨模块兼容 API 复用" data-credential-reuse="">
       <div className="section-head">
         <h2><Link2 size={15} aria-hidden="true" />跨模块兼容 API 复用</h2>
         <span className="small-note">

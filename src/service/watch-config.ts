@@ -5,8 +5,9 @@
 //   --from-sender <file> the address and token of the workbench's sender on this machine (/etc/main-watch/sender)
 //   --off                removes both
 // Nothing printed here carries the token.
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { parseArgs } from 'node:util';
+import { readBounded } from './handoff-file.ts';
 import { fileText, readExisting, writeBoth } from './import-workbench.ts';
 import { parseWatchConfig, parseWatchSecret } from './watch.ts';
 
@@ -50,11 +51,27 @@ export function planWatch(existing: { config: Json; secrets: Json }, change: Wat
   return { config, secrets, changed: !same(existing.config.watch, config.watch) || !same(existing.secrets.watch, secrets.watch), url: change.url };
 }
 
-function readSender(path: string): { url: string; token: string } {
-  let stat;
-  try { stat = lstatSync(path); } catch { throw new Error(`没有找到工作台心跳推送端的配置 ${path}；请改用 --watch-url 与 --watch-token`); }
-  if (!stat.isFile() || stat.size > MAX_SENDER_BYTES) throw new Error(`${path} 不是普通文件或过大，未读取`);
-  return parseSenderFile(readFileSync(path, 'utf8'));
+export function readSender(
+  path: string,
+  options: { currentUid?: number; read?: typeof readBounded } = {},
+): { url: string; token: string } {
+  const { currentUid = process.getuid?.(), read = readBounded } = options;
+  let entry;
+  try { entry = lstatSync(path); } catch { throw new Error(`没有找到工作台心跳推送端的配置 ${path}；请改用 --watch-url 与 --watch-token`); }
+  if (entry.isSymbolicLink()) throw new Error(`${path} 是符号链接，未读取`);
+  let text: string | null;
+  try {
+    text = read(path, MAX_SENDER_BYTES, stat => {
+      if (stat.nlink !== 1) throw new Error(`${path} 的硬链接数须为 1`);
+      if (currentUid === 0 && (stat.uid !== 0 || (stat.mode & 0o777) !== 0o600)) {
+        throw new Error(`${path} 须为 root 所有且权限为 0600`);
+      }
+    });
+  } catch (error) {
+    throw new Error(`${path} 不是受信任的普通文件或过大，未读取（${error instanceof Error ? error.message : String(error)}）`);
+  }
+  if (text === null) throw new Error(`没有找到工作台心跳推送端的配置 ${path}；请改用 --watch-url 与 --watch-token`);
+  return parseSenderFile(text);
 }
 
 async function main(): Promise<void> {

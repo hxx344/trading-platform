@@ -1,5 +1,6 @@
 /* exdiv-arb 除息套利工作区 */
 .exdiv-page{display:flex;flex-direction:column;gap:14px;min-width:0;max-width:100%}
+.exdiv-page [hidden]{display:none}
 .exdiv-page .panel,.exdiv-stack{min-width:0;max-width:100%}
 .exdiv-page a.button.primary,.exdiv-page a.button.primary:hover{color:var(--primary-foreground);text-decoration:none}
 .exdiv-header{display:flex;flex-direction:column}
@@ -11,7 +12,7 @@
 .exdiv-tab{display:inline-flex;align-items:center;gap:6px;padding:9px 12px;border-bottom:2px solid transparent;color:var(--text-secondary);font-size:.8125rem;white-space:nowrap}
 .exdiv-tab:hover{color:var(--text-primary)}
 .exdiv-tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
-.exdiv-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:var(--radius-pill);background:var(--error);color:#fff;font-size:.7rem;font-weight:700}
+.exdiv-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:var(--radius-pill);background:var(--error);color:var(--primary-foreground);font-size:.7rem;font-weight:700}
 .exdiv-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-pill);background:var(--surface-3);color:var(--text-secondary);font-size:.75rem;white-space:nowrap}
 .exdiv-pill.ok,.exdiv-pill.mode-shadow{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
 .exdiv-pill.warn{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
@@ -119,7 +120,8 @@ table.exdiv-opportunities{table-layout:fixed;min-width:1120px}
 @media(max-width:960px){.exdiv-cross-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.exdiv-cross-metrics div:first-child{grid-column:1/-1}}
 /* Bitget 50× 跨所四腿 + 海力士保证金护盾（#/exdiv-arb/bitget-koru，零内联样式，适配 1280/960/640/390px） */
 .exdiv-bg-tab{min-width:0;max-width:100%}
-.exdiv-bg-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.exdiv-bg-num,table.data th.exdiv-bg-num,table.data td.exdiv-bg-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+table.data td.exdiv-bg-num{font-family:var(--font-mono)}
 .exdiv-bg-direction-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border:1px solid var(--error-border);border-radius:var(--radius-sm);background:var(--error-soft);color:var(--error);font-size:.78rem;line-height:1.5}
 .exdiv-bg-direction-bar strong{color:var(--text-primary)}
 .exdiv-bg-overview-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -15,6 +15,7 @@ import { createReadTokens } from '../src/read-token.ts';
 import { submitImportRequest } from '../src/service/import-channel.ts';
 import { readImportResult } from '../src/service/import-handoff.ts';
 import { takeImportRequest, writeImportResult } from '../src/service/import-helper-channel.ts';
+import { TAKEN_QUARANTINE_TTL_MS, sweepStaleTaken } from '../src/service/take-handoff.ts';
 import { legacyUpdateJob } from '../src/service/update-legacy.ts';
 import { takeUpdateRequest } from '../src/service/update-helper.ts';
 import { createHarness } from './harness.ts';
@@ -156,4 +157,49 @@ test('页面助手将误投的目录移出监听路径，保留内容并能处�
       assert.equal((take(dir, owner) as { id: string }).id, request.id);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('P3-1: take-handoff 自动清理超期（>7 天）.taken-<uuid> 隔离项，保留未到期隔离项且不跟随符号链接', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-handoff-stale-'));
+  const dir = join(root, 'handoff');
+  const outside = join(root, 'outside');
+  mkdirSync(dir);
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'must-keep.txt'), 'protected');
+
+  try {
+    const now = 1_800_000_000_000;
+    const staleDir = join(dir, `request.json.taken-${randomUUID()}`);
+    const freshDir = join(dir, `update-request.json.taken-${randomUUID()}`);
+    const staleFile = join(dir, `update-request.json.taken-${randomUUID()}`);
+    const unrelatedOld = join(dir, 'result.json');
+
+    mkdirSync(join(staleDir, 'nested'), { recursive: true });
+    writeFileSync(join(staleDir, 'nested', 'payload'), 'stale');
+    // Place a directory junction inside the stale quarantine tree: cleanup MUST unlink the junction, never recurse into `outside`.
+    symlinkSync(outside, join(staleDir, 'escape-junction'), 'junction');
+
+    mkdirSync(freshDir);
+    writeFileSync(join(freshDir, 'keep'), 'fresh');
+    writeFileSync(staleFile, 'stale-file');
+    writeFileSync(unrelatedOld, '{"phase":"done"}');
+
+    const eightDaysAgo = new Date(now - TAKEN_QUARANTINE_TTL_MS - 86_400_000);
+    const sixDaysAgo = new Date(now - TAKEN_QUARANTINE_TTL_MS + 86_400_000);
+    utimesSync(staleDir, eightDaysAgo, eightDaysAgo);
+    utimesSync(staleFile, eightDaysAgo, eightDaysAgo);
+    utimesSync(unrelatedOld, eightDaysAgo, eightDaysAgo);
+    utimesSync(freshDir, sixDaysAgo, sixDaysAgo);
+
+    const removed = sweepStaleTaken(dir, { now });
+    assert.equal(removed, 2);
+    assert.equal(existsSync(staleDir), false, '超期隔离目录应被清理');
+    assert.equal(existsSync(staleFile), false, '超期隔离文件应被清理');
+    assert.equal(existsSync(join(outside, 'must-keep.txt')), true, '不得跟随隔离目录内的符号链接/junction 删除外部文件');
+    assert.equal(existsSync(freshDir), true, '未超期（<=7 天）隔离目录必须保留');
+    assert.equal(readFileSync(join(freshDir, 'keep'), 'utf8'), 'fresh');
+    assert.equal(existsSync(unrelatedOld), true, '非 .taken-<uuid> 文件不得被清理');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

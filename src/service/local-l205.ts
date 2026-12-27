@@ -1,5 +1,6 @@
 // Shared local executor SQLite L205 exclusion reader (contract locks + active native_spread_rules).
-// Fail-closed on corrupt/malformed rule rows so shared accounts never bypass L205 isolation.
+// Fail-closed on corrupt/malformed lock or rule rows so shared accounts never bypass L205 isolation.
+import { normalizeL205AccountKey, normalizeL205Symbol, normalizeL205Venue } from './l205-arbiter.ts';
 
 export type LocalL205Venue = 'binance' | 'bitget' | 'gate';
 
@@ -18,8 +19,9 @@ interface CachedL205Stmts {
 }
 
 interface ParsedRuleMeta {
-  symbol: string | null;
+  rawSymbol: string;
   venues: Set<string> | 'all';
+  accountKeysByVenue: Map<string, Set<string>>;
 }
 
 const l205StmtCache = new WeakMap<LocalL205Db, CachedL205Stmts>();
@@ -38,24 +40,72 @@ function getL205Stmts(db: LocalL205Db): CachedL205Stmts {
   return stmts;
 }
 
+function parseLocalLock(resource: unknown): { venue: string; accountKey: string; symbol: string } {
+  if (typeof resource !== 'string') {
+    throw new Error('locks 表存在非字符串合约锁，按 L205 fail-closed 拒绝放行');
+  }
+  const match = /^([^:]+):([^:]+):([^:]+):(.+)$/.exec(resource.trim());
+  if (!match) {
+    throw new Error('locks 表存在无法解析的畸形合约锁，按 L205 fail-closed 拒绝放行');
+  }
+  const rawVenue = match[1]!.trim();
+  const rawEnv = match[2]!.trim().toLowerCase();
+  const rawAccountId = match[3]!.trim();
+  const rawSymbol = match[4]!.trim();
+  if (!rawVenue || !rawEnv || !rawAccountId || !rawSymbol) {
+    throw new Error('locks 表存在字段缺失的畸形合约锁，按 L205 fail-closed 拒绝放行');
+  }
+  const venue = normalizeL205Venue(rawVenue);
+  const symbol = normalizeL205Symbol(rawSymbol, venue);
+  if (!symbol) {
+    throw new Error('locks 表存在无法归一化标的的合约锁，按 L205 fail-closed 拒绝放行');
+  }
+  return {
+    venue,
+    accountKey: normalizeL205AccountKey(venue, `${venue}:${rawEnv}:${rawAccountId}`),
+    symbol,
+  };
+}
+
 function parseRuleMeta(json: string): ParsedRuleMeta {
   const cached = l205RuleCache.get(json);
   if (cached) return cached;
   const parsed = JSON.parse(json) as {
-    ticket?: { symbol?: string; longVenue?: string; shortVenue?: string };
-    pair?: { symbol?: string; longVenue?: string; shortVenue?: string };
-    symbol?: string;
+    ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
+    pair?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
+    principals?: readonly { accountKey?: unknown }[];
+    symbol?: unknown;
   };
   const source = parsed.ticket ?? parsed.pair;
   const venues: Set<string> | 'all' = source
-    ? new Set([source.longVenue, source.shortVenue].filter((v): v is string => typeof v === 'string'))
+    ? new Set([source.longVenue, source.shortVenue].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(normalizeL205Venue))
     : 'all';
-  const rawSym = (source?.symbol ?? parsed.symbol ?? '').trim().toUpperCase();
-  if (!rawSym && (venues === 'all' || venues.has('binance') || venues.has('bitget') || venues.has('gate'))) {
+  const accountKeysByVenue = new Map<string, Set<string>>();
+  if (Array.isArray(parsed.principals)) {
+    for (const p of parsed.principals) {
+      if (typeof p?.accountKey !== 'string' || !p.accountKey.trim()) continue;
+      const head = p.accountKey.split(':')[0]?.trim() ?? '';
+      const pVenue = normalizeL205Venue(head);
+      if (!pVenue || pVenue === '*') continue;
+      const normAcc = normalizeL205AccountKey(pVenue, p.accountKey);
+      let bucket = accountKeysByVenue.get(pVenue);
+      if (!bucket) {
+        bucket = new Set<string>();
+        accountKeysByVenue.set(pVenue, bucket);
+      }
+      bucket.add(normAcc);
+    }
+  }
+  const rawSym = typeof source?.symbol === 'string'
+    ? source.symbol.trim().toUpperCase()
+    : typeof parsed.symbol === 'string'
+      ? parsed.symbol.trim().toUpperCase()
+      : '';
+  if (!rawSym && (venues === 'all' || venues.has('binance') || venues.has('bitget') || venues.has('gate')
+    || accountKeysByVenue.has('binance') || accountKeysByVenue.has('bitget') || accountKeysByVenue.has('gate'))) {
     throw new Error('native_spread_rules 存在缺少 symbol 的活动规则，按 L205 fail-closed 拒绝放行');
   }
-  const normalized = rawSym ? (rawSym.endsWith('USDT') ? rawSym : `${rawSym}USDT`) : null;
-  const entry: ParsedRuleMeta = { symbol: normalized, venues };
+  const entry: ParsedRuleMeta = { rawSymbol: rawSym, venues, accountKeysByVenue };
   if (l205RuleCache.size >= L205_RULE_CACHE_MAX) {
     const oldest = l205RuleCache.keys().next().value;
     if (oldest !== undefined) l205RuleCache.delete(oldest);
@@ -66,7 +116,7 @@ function parseRuleMeta(json: string): ParsedRuleMeta {
 
 /**
  * Synchronously read local executor SQLite L205 exclusions (contract `locks` + active `native_spread_rules`)
- * for a given venue (`binance`, `bitget`, or `gate`). Fail-closed on corrupt/malformed DB rows.
+ * for a given venue (`binance`, `bitget`, or `gate`) and `accountKey`. Fail-closed on corrupt/malformed DB rows.
  */
 export function readLocalVenueL205(
   db: LocalL205Db,
@@ -74,32 +124,39 @@ export function readLocalVenueL205(
   venue: LocalL205Venue,
 ): Map<string, string> {
   const blocked = new Map<string, string>();
-  const prefix = `${accountKey}:`;
+  const targetKey = normalizeL205AccountKey(venue, accountKey);
   const stmts = getL205Stmts(db);
-  const lockRows = stmts.locks.all() as { resource: string }[];
+  const lockRows = stmts.locks.all() as { resource?: unknown }[];
   for (const row of lockRows) {
-    if (typeof row.resource !== 'string') continue;
-    if (row.resource.startsWith(prefix) || row.resource.startsWith(`${venue}:`)) {
-      const idx = row.resource.lastIndexOf(':');
-      const raw = (idx >= 0 ? row.resource.slice(idx + 1) : '').trim().toUpperCase();
-      if (raw) {
-        blocked.set(raw.endsWith('USDT') ? raw : `${raw}USDT`, '执行器合约锁占用（含在途或待人工处理任务）');
-      }
-    }
+    const parsed = parseLocalLock(row?.resource);
+    if (parsed.venue !== venue) continue;
+    if (targetKey !== '*' && parsed.accountKey !== '*' && parsed.accountKey !== targetKey) continue;
+    blocked.set(parsed.symbol, '执行器合约锁占用（含在途或待人工处理任务）');
   }
   const hasNativeTable = stmts.nativeTableKnownTrue || Boolean(stmts.hasNative.get());
   if (hasNativeTable) {
     stmts.nativeTableKnownTrue = true;
     stmts.rules ??= db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0');
-    const ruleRows = stmts.rules.all() as { json: string }[];
+    const ruleRows = stmts.rules.all() as { json?: unknown }[];
     const label = venue === 'binance' ? 'Binance' : venue === 'bitget' ? 'Bitget' : 'Gate';
     for (const row of ruleRows) {
+      if (typeof row?.json !== 'string') {
+        throw new Error(`native_spread_rules 含非字符串记录，按 L205 fail-closed 拒绝放行`);
+      }
       const meta = parseRuleMeta(row.json);
-      if (meta.venues !== 'all' && !meta.venues.has(venue)) continue;
-      if (!meta.symbol) {
+      const venuePrincipals = meta.accountKeysByVenue.get(venue);
+      if (meta.venues !== 'all' && !meta.venues.has(venue) && !venuePrincipals) continue;
+      if (!meta.rawSymbol) {
         throw new Error(`native_spread_rules 存在缺少 symbol 的 ${label} 活动规则，按 L205 fail-closed 拒绝放行`);
       }
-      blocked.set(meta.symbol, `原生跨所套利规则占用（同 ${label} 账户 L205 隔离）`);
+      if (venuePrincipals && venuePrincipals.size > 0 && targetKey !== '*' && !venuePrincipals.has('*') && !venuePrincipals.has(targetKey)) {
+        continue;
+      }
+      const normalized = normalizeL205Symbol(meta.rawSymbol, venue);
+      if (!normalized) {
+        throw new Error(`native_spread_rules 存在无法解析 symbol 的 ${label} 活动规则，按 L205 fail-closed 拒绝放行`);
+      }
+      blocked.set(normalized, `原生跨所套利规则占用（同 ${label} 账户 L205 隔离）`);
     }
   }
   return blocked;

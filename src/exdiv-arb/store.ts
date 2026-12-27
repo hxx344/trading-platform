@@ -1,6 +1,7 @@
 // 除息套利独立 SQLite 状态库（<dataDir>/exdiv-arb.sqlite，不改动 executor-live.sqlite；docs/exdiv-arb.md）。
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
+import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   applyExemption, autoEntryTerms, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents,
@@ -130,6 +131,7 @@ export interface ExDivStore {
   listInFlightJobs(): ExDivJob[];
   lastCompletedOpenAt(eventId: string, mode: 'shadow' | 'live'): number | null;
   findLatestJobForPosition(positionId: string): ExDivJob | null;
+  dailyRealized(from: number, until: number): { coverage: 'complete' | 'missing'; netUsd: 0 | null; note: string | null };
   getJob(id: string): ExDivJob | null;
   upsertJob(job: ExDivJob): void;
   upsertJobLeg(leg: ExDivJobLeg): void;
@@ -206,9 +208,15 @@ function seedEvents(db: DatabaseSync, now: () => number): void {
 
 export function openExDivStore(dataDir: string, now: () => number = Date.now): ExDivStore {
   const file = join(dataDir, EXDIV_DB_FILE);
-  const db = new DatabaseSync(file);
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 5_000,
+    synchronous: 'NORMAL',
+    journalSizeLimitBytes: 67_108_864,
+    foreignKeys: true,
+    tempStore: 'FILE',
+  });
+  const { db } = managed;
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON;');
     const verRow = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
     const version = verRow?.user_version ?? 0;
     if (version > EXDIV_SCHEMA_VERSION) {
@@ -297,6 +305,10 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         PRAGMA user_version = ${EXDIV_SCHEMA_VERSION};
       `);
     }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_exdiv_jobs_event_completed ON jobs(event_id, mode, action, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_exdiv_jobs_inflight ON jobs(created_at DESC) WHERE status IN ('pending', 'running', 'attention');
+    `);
 
     // 首次建库写入默认设置与内置种子事件
     const hasSettings = db.prepare('SELECT 1 FROM settings WHERE id = 1').get();
@@ -310,7 +322,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     }
     seedEvents(db, now);
   } catch (err) {
-    try { db.close(); } catch { /* ignore */ }
+    managed.close();
     throw err;
   }
 
@@ -682,6 +694,32 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       const legs = loadLegsForJobs([row.id]).get(row.id) ?? [];
       return { ...(JSON.parse(row.json) as ExDivJob), legs };
     },
+    dailyRealized(from, until) {
+      const positionRows = db.prepare(`SELECT json FROM positions WHERE mode = 'live' AND (
+        updated_at >= ? AND updated_at < ?
+        OR json_extract(json, '$.closedAt') >= ? AND json_extract(json, '$.closedAt') < ?
+      )`).all(from, until, from, until) as { json: string }[];
+      const positionActivity = positionRows.some(row => {
+        const pos = JSON.parse(row.json) as ExDivPosition;
+        const closedToday = pos.closedAt !== null && pos.closedAt >= from && pos.closedAt < until;
+        const updatedToday = pos.updatedAt >= from && pos.updatedAt < until;
+        return closedToday || (updatedToday && (pos.status !== 'open' || (pos.realizedPnlUsd !== null && pos.realizedPnlUsd !== 0)));
+      });
+      const jobRows = db.prepare(`SELECT DISTINCT j.id, j.json FROM jobs j WHERE j.mode = 'live' AND j.action IN ('close', 'rebalance') AND (
+        j.updated_at >= ? AND j.updated_at < ?
+        OR EXISTS (SELECT 1 FROM job_legs l WHERE l.job_id = j.id AND l.updated_at >= ? AND l.updated_at < ?)
+      )`).all(from, until, from, until) as { id: string; json: string }[];
+      const legsByJob = loadLegsForJobs(jobRows.map(row => row.id));
+      const jobActivity = jobRows.some(row => {
+        const job = JSON.parse(row.json) as ExDivJob;
+        const legs = legsByJob.get(row.id) ?? [];
+        return job.status === 'pending' || job.status === 'running' || job.status === 'attention'
+          || legs.some(leg => Number(leg.filledQty) > 0 || leg.status === 'uncertain');
+      });
+      return positionActivity || jobActivity
+        ? { coverage: 'missing' as const, netUsd: null, note: '当日有实盘平仓或调仓活动，逐腿实际手续费与分次盈亏未完整落盘' }
+        : { coverage: 'complete' as const, netUsd: 0 as const, note: null };
+    },
     getJob(id) {
       const row = db.prepare('SELECT id, json FROM jobs WHERE id = ?').get(id) as { id: string; json: string } | undefined;
       if (!row) return null;
@@ -830,7 +868,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       });
     },
     close() {
-      db.close();
+      managed.close();
     },
   };
 }

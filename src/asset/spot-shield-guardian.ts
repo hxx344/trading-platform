@@ -117,6 +117,10 @@ export interface HyperCoreShieldSnapshot {
   /** 可用 Spot USDC 热备金 / 永续空头总名义额 * 100；无空头仓位时为 null。 */
   readonly spotShieldRatioPct: number | null;
   readonly tightestShortLeg: HyperCoreShortLeg | null;
+  /** Hyperliquid 账户保证金抽象模式（如 'default' | 'unifiedAccount' | 'portfolioMargin' | 'dexAbstraction'）。 */
+  readonly userAbstraction?: string | null;
+  /** 为 true 时 Spot USDC 已计入统一/组合共享保证金池，内部 usdClassTransfer (Spot -> Perp) 不增加全仓缓冲。 */
+  readonly sharedMarginPool?: boolean;
 }
 
 export type HyperCoreShieldReadResult =
@@ -345,6 +349,20 @@ function safeCoinSymbol(value: unknown): string {
   return typeof value === 'string' && /^[A-Za-z0-9+@._:-]{1,24}$/.test(value) ? value : 'UNKNOWN';
 }
 
+const SHARED_MARGIN_ABSTRACTIONS = new Set(['unifiedAccount', 'portfolioMargin', 'unified']);
+const MAX_HIP3_DEXES = 16;
+
+export function isSharedMarginAbstraction(mode: string | null | undefined): boolean {
+  return typeof mode === 'string' && SHARED_MARGIN_ABSTRACTIONS.has(mode.trim());
+}
+
+/** 识别主站 `HYPE` 与 HIP-3 `dex:HYPE`（如 `xyz:HYPE` / `io:HYPE`），不误伤 `kHYPE` / `WHYPE`。 */
+export function isHypePerpSymbol(coin: string): boolean {
+  const idx = coin.indexOf(':');
+  const base = idx >= 0 ? coin.slice(idx + 1) : coin;
+  return base === 'HYPE';
+}
+
 /**
  * 读取同 `0x` 账号在 HyperCore 的 `spotClearinghouseState`（可用 Spot USDC 热备盾）与 `clearinghouseState`
  * （永续空腿名义额、保证金与距 liquidationPx 百分比缓冲），带严格时间戳新鲜度与有界超时保护。
@@ -413,10 +431,12 @@ export async function readHyperCoreSpotShield(
   };
 
   try {
-    const [spotRes, perpRes, stakeRes] = await Promise.all([
+    const [spotRes, perpRes, stakeRes, absRes, dexRes] = await Promise.all([
       postInfo({ type: 'spotClearinghouseState', user }),
       postInfo({ type: 'clearinghouseState', user }),
       postInfo({ type: 'delegatorSummary', user }),
+      postInfo({ type: 'userAbstraction', user }),
+      postInfo({ type: 'perpDexs' }),
     ]);
 
     if (!spotRes.ok) {
@@ -534,78 +554,156 @@ export async function readHyperCoreSpotShield(
     const perpMarginUsedUsd = round2(Math.max(0, parseStrictDecimal(perpRaw.marginSummary.totalMarginUsed) ?? 0));
     const perpWithdrawableUsd = round2(Math.max(0, parseStrictDecimal(perpRaw.withdrawable) ?? 0));
 
+    let userAbstraction: string | null = null;
+    if (absRes.ok) {
+      if (typeof absRes.value === 'string' && absRes.value.trim().length <= 40) {
+        userAbstraction = absRes.value.trim();
+      } else if (isRecord(absRes.value) && typeof absRes.value.mode === 'string' && absRes.value.mode.trim().length <= 40) {
+        userAbstraction = absRes.value.mode.trim();
+      }
+    }
+    const sharedMarginPool = isSharedMarginAbstraction(userAbstraction);
+
+    // 读取 HIP-3 部署的附加永续 DEX（如 xyz / io）以计入 HIP-3 HYPE 空单；未提供数组时兼容单站响应。
+    const hip3DexNames: string[] = [];
+    if (dexRes.ok && Array.isArray(dexRes.value)) {
+      for (const item of dexRes.value.slice(1)) {
+        if (isRecord(item) && typeof item.name === 'string' && /^[A-Za-z0-9_-]{1,24}$/.test(item.name)) {
+          hip3DexNames.push(item.name);
+          if (hip3DexNames.length >= MAX_HIP3_DEXES) break;
+        }
+      }
+    }
+    const hip3States: { dex: string; state: Record<string, unknown> }[] = [];
+    if (hip3DexNames.length > 0) {
+      const hip3Reads = await Promise.all(
+        hip3DexNames.map(async dex => ({ dex, res: await postInfo({ type: 'clearinghouseState', user, dex }) })),
+      );
+      const hip3CheckNow = now();
+      for (const { dex, res } of hip3Reads) {
+        if (!res.ok) {
+          return { status: 'unavailable', observedAt, snapshotTs: null, data: null, errorCode: res.code, message: res.message };
+        }
+        if (!isRecord(res.value) || !Array.isArray(res.value.assetPositions)) {
+          return {
+            status: 'unavailable',
+            observedAt,
+            snapshotTs: null,
+            data: null,
+            errorCode: 'invalid_payload',
+            message: `HyperCore HIP-3 (${dex}) 永续账本返回结构无效`,
+          };
+        }
+        if (res.value.assetPositions.length > 0) {
+          const dexTs = typeof res.value.time === 'number' && Number.isSafeInteger(res.value.time) && res.value.time > 0
+            ? res.value.time
+            : null;
+          if (dexTs === null) {
+            return {
+              status: 'unavailable',
+              observedAt,
+              snapshotTs: null,
+              data: null,
+              errorCode: 'invalid_payload',
+              message: `HyperCore HIP-3 (${dex}) 永续账本缺少源时间戳`,
+            };
+          }
+          if (hip3CheckNow - dexTs > maxSnapshotAgeMs || dexTs - hip3CheckNow > FUTURE_TOLERANCE_MS) {
+            return {
+              status: 'stale',
+              observedAt,
+              snapshotTs: dexTs,
+              data: null,
+              errorCode: 'stale_snapshot',
+              message: `HyperCore HIP-3 (${dex}) 永续账本时间戳已陈旧`,
+            };
+          }
+        }
+        hip3States.push({ dex, state: res.value });
+      }
+    }
+
     const shortLegs: HyperCoreShortLeg[] = [];
     let perpHypeSignedQty = 0;
-    for (const rawItem of perpRaw.assetPositions) {
-      if (!isRecord(rawItem) || !isRecord(rawItem.position)) {
-        return {
-          status: 'unavailable',
-          observedAt,
-          snapshotTs,
-          data: null,
-          errorCode: 'invalid_payload',
-          message: 'HyperCore 永续持仓结构无效',
-        };
-      }
-      const pos = rawItem.position;
-      const coin = safeCoinSymbol(pos.coin);
-      const szi = parseStrictDecimal(pos.szi);
-      if (szi === null) {
-        return {
-          status: 'unavailable',
-          observedAt,
-          snapshotTs,
-          data: null,
-          errorCode: 'invalid_payload',
-          message: `HyperCore ${coin} 持仓数量无效`,
-        };
-      }
-      if (coin === 'HYPE') {
-        perpHypeSignedQty += szi;
-      }
-      if (szi >= 0) continue;
+    const allScopes: { dex: string; positions: unknown[] }[] = [
+      { dex: '', positions: perpRaw.assetPositions },
+      ...hip3States.map(s => ({ dex: s.dex, positions: s.state.assetPositions as unknown[] })),
+    ];
+    for (const scope of allScopes) {
+      for (const rawItem of scope.positions) {
+        if (!isRecord(rawItem) || !isRecord(rawItem.position)) {
+          return {
+            status: 'unavailable',
+            observedAt,
+            snapshotTs,
+            data: null,
+            errorCode: 'invalid_payload',
+            message: 'HyperCore 永续持仓结构无效',
+          };
+        }
+        const pos = rawItem.position;
+        const rawCoin = safeCoinSymbol(pos.coin);
+        const coin = scope.dex && rawCoin !== 'UNKNOWN' && !rawCoin.startsWith(`${scope.dex}:`)
+          ? `${scope.dex}:${rawCoin}`
+          : rawCoin;
+        const szi = parseStrictDecimal(pos.szi);
+        if (szi === null) {
+          return {
+            status: 'unavailable',
+            observedAt,
+            snapshotTs,
+            data: null,
+            errorCode: 'invalid_payload',
+            message: `HyperCore ${coin} 持仓数量无效`,
+          };
+        }
+        if (isHypePerpSymbol(coin)) {
+          perpHypeSignedQty += szi;
+        }
+        if (szi >= 0) continue;
 
-      const absQty = Math.abs(szi);
-      const posVal = parseStrictDecimal(pos.positionValue);
-      const entryPx = parseStrictDecimal(pos.entryPx);
-      const notionalUsd = posVal !== null && posVal > 0
-        ? round2(posVal)
-        : (entryPx !== null && entryPx > 0 ? round2(absQty * entryPx) : 0);
-      if (notionalUsd <= 0) {
-        return {
-          status: 'unavailable',
-          observedAt,
-          snapshotTs,
-          data: null,
-          errorCode: 'invalid_payload',
-          message: `HyperCore ${coin} 空单名义价值缺失`,
-        };
+        const absQty = Math.abs(szi);
+        const posVal = parseStrictDecimal(pos.positionValue);
+        const entryPx = parseStrictDecimal(pos.entryPx);
+        const notionalUsd = posVal !== null && posVal > 0
+          ? round2(posVal)
+          : (entryPx !== null && entryPx > 0 ? round2(absQty * entryPx) : 0);
+        if (notionalUsd <= 0) {
+          return {
+            status: 'unavailable',
+            observedAt,
+            snapshotTs,
+            data: null,
+            errorCode: 'invalid_payload',
+            message: `HyperCore ${coin} 空单名义价值缺失`,
+          };
+        }
+        const markPx = absQty > 0 ? round6(notionalUsd / absQty) : entryPx;
+        const rawLiq = pos.liquidationPx === null || pos.liquidationPx === undefined
+          ? null
+          : parseStrictDecimal(pos.liquidationPx);
+        const liquidationPx = rawLiq !== null && rawLiq > 0 ? round6(rawLiq) : null;
+        const liqBufferPct = liquidationPx !== null && markPx !== null && markPx > 0
+          ? round2(((liquidationPx - markPx) / markPx) * 100)
+          : null;
+
+        const levObj = isRecord(pos.leverage) ? pos.leverage : null;
+        const marginMode: 'cross' | 'isolated' = levObj?.type === 'isolated' ? 'isolated' : 'cross';
+        const leverage = levObj ? parseStrictDecimal(levObj.value) : null;
+
+        shortLegs.push({
+          coin,
+          szi: round4(szi),
+          absQty: round4(absQty),
+          notionalUsd,
+          entryPx: entryPx !== null ? round6(entryPx) : null,
+          markPx,
+          liquidationPx,
+          liqBufferPct,
+          marginMode,
+          leverage: leverage !== null && leverage > 0 ? round2(leverage) : null,
+        });
       }
-      const markPx = absQty > 0 ? round6(notionalUsd / absQty) : entryPx;
-      const rawLiq = pos.liquidationPx === null || pos.liquidationPx === undefined
-        ? null
-        : parseStrictDecimal(pos.liquidationPx);
-      const liquidationPx = rawLiq !== null && rawLiq > 0 ? round6(rawLiq) : null;
-      const liqBufferPct = liquidationPx !== null && markPx !== null && markPx > 0
-        ? round2(((liquidationPx - markPx) / markPx) * 100)
-        : null;
-
-      const levObj = isRecord(pos.leverage) ? pos.leverage : null;
-      const marginMode: 'cross' | 'isolated' = levObj?.type === 'isolated' ? 'isolated' : 'cross';
-      const leverage = levObj ? parseStrictDecimal(levObj.value) : null;
-
-      shortLegs.push({
-        coin,
-        szi: round4(szi),
-        absQty: round4(absQty),
-        notionalUsd,
-        entryPx: entryPx !== null ? round6(entryPx) : null,
-        markPx,
-        liquidationPx,
-        liqBufferPct,
-        marginMode,
-        leverage: leverage !== null && leverage > 0 ? round2(leverage) : null,
-      });
     }
 
     shortLegs.sort((a, b) => {
@@ -640,6 +738,8 @@ export async function readHyperCoreSpotShield(
         totalShortNotionalUsd,
         spotShieldRatioPct,
         tightestShortLeg,
+        userAbstraction,
+        sharedMarginPool,
       },
       errorCode: null,
       message: null,
@@ -654,7 +754,7 @@ export async function readHyperCoreSpotShield(
  * 目标是将距强平最近的空头腿缓冲一次性抬升回迟滞恢复线 `targetLiqBufferPct`（默认 15.0%）。
  */
 export function computeSpotToPerpTopUp(
-  snapshot: Pick<HyperCoreShieldSnapshot, 'availableSpotUsdc' | 'shortLegs' | 'tightestShortLeg'> | null,
+  snapshot: Pick<HyperCoreShieldSnapshot, 'availableSpotUsdc' | 'shortLegs' | 'tightestShortLeg' | 'userAbstraction' | 'sharedMarginPool'> | null,
   targetLiqBufferPct: number = SPOT_SHIELD_THRESHOLDS.l1RecoverLiqBufferPct,
 ): SpotToPerpTopUpAdvice {
   if (!snapshot || !snapshot.tightestShortLeg || snapshot.tightestShortLeg.liqBufferPct === null) {
@@ -693,43 +793,94 @@ export function computeSpotToPerpTopUp(
     };
   }
 
+  const sharedMargin = snapshot.sharedMarginPool === true || isSharedMarginAbstraction(snapshot.userAbstraction);
+
   // 全仓腿共享同一份新增全仓保证金（取最紧全仓腿所需增量），逐仓腿按各自缺口独立累加
   let maxCrossNeed = 0;
   let isolatedNeedSum = 0;
+  let isolatedCount = 0;
+  const tightestOwnNeed = Math.max(0, tightest.notionalUsd * ((targetLiqBufferPct - currentPct) / 100));
   for (const leg of snapshot.shortLegs) {
     if (leg.liqBufferPct === null || leg.liqBufferPct >= targetLiqBufferPct) continue;
     const legNeed = leg.notionalUsd * ((targetLiqBufferPct - leg.liqBufferPct) / 100);
     if (leg.marginMode === 'isolated') {
       isolatedNeedSum += legNeed;
+      isolatedCount += 1;
     } else if (legNeed > maxCrossNeed) {
       maxCrossNeed = legNeed;
     }
   }
-  const requiredTopUpUsd = Math.max(1, ceilUsd(maxCrossNeed + isolatedNeedSum));
+  const totalRawNeed = maxCrossNeed + isolatedNeedSum;
+  const requiredTopUpUsd = Math.max(1, ceilUsd(totalRawNeed));
   const availableWholeDollars = Math.max(0, Math.floor(snapshot.availableSpotUsdc));
-  const recommendedTransferUsd = availableWholeDollars > 0
-    ? Math.min(availableWholeDollars, requiredTopUpUsd)
+
+  // 统一账户 / 组合保证金下 Spot USDC 已在全仓共享池内，Spot -> Perp (usdClassTransfer) 对全仓腿无效；
+  // 仅逐仓腿可从闲置共享余额直接调用 updateIsolatedMargin 追保。
+  const internalCoverableUsd = sharedMargin
+    ? (isolatedNeedSum > 0 ? Math.max(1, ceilUsd(isolatedNeedSum)) : 0)
+    : requiredTopUpUsd;
+  const recommendedTransferUsd = availableWholeDollars > 0 && internalCoverableUsd > 0
+    ? Math.min(availableWholeDollars, internalCoverableUsd)
     : 0;
   const shortfallUsd = Math.max(0, requiredTopUpUsd - recommendedTransferUsd);
   const canCoverFromSpot = recommendedTransferUsd >= requiredTopUpUsd;
-  const projectedLiqBufferPct = tightest.notionalUsd > 0
-    ? round2(currentPct + (recommendedTransferUsd / tightest.notionalUsd) * 100)
+
+  // 仅按实际分配给最紧腿所属保证金池的金额估算补保后强平缓冲，避免把其他腿或未追入逐仓的全仓划转虚报到 tightest 腿上
+  let allocatedToTightestUsd = 0;
+  if (recommendedTransferUsd > 0) {
+    if (sharedMargin) {
+      if (tightest.marginMode === 'isolated' && isolatedNeedSum > 0) {
+        allocatedToTightestUsd = isolatedCount === 1
+          ? recommendedTransferUsd
+          : recommendedTransferUsd * (tightestOwnNeed / isolatedNeedSum);
+      }
+    } else {
+      const poolCount = (maxCrossNeed > 0 ? 1 : 0) + isolatedCount;
+      const tightestPoolNeed = tightest.marginMode === 'isolated' ? tightestOwnNeed : maxCrossNeed;
+      allocatedToTightestUsd = poolCount <= 1
+        ? recommendedTransferUsd
+        : (totalRawNeed > 0 ? recommendedTransferUsd * (tightestPoolNeed / totalRawNeed) : 0);
+    }
+  }
+  const projectedLiqBufferPct = tightest.notionalUsd > 0 && allocatedToTightestUsd > 0
+    ? round2(currentPct + (allocatedToTightestUsd / tightest.notionalUsd) * 100)
     : currentPct;
   const remainingSpotUsdcAfterTransfer = round2(Math.max(0, snapshot.availableSpotUsdc - recommendedTransferUsd));
 
   const urgency: SpotToPerpTopUpAdvice['urgency'] = currentPct < SPOT_SHIELD_THRESHOLDS.l1CriticalLiqBufferPct
     ? (recommendedTransferUsd > 0 ? 'critical' : 'depleted')
-    : currentPct < SPOT_SHIELD_THRESHOLDS.l1WarningLiqBufferPct
-      ? 'warning'
-      : 'warning';
+    : 'warning';
+
+  const isTightestIsolated = tightest.marginMode === 'isolated';
+  const hasAnyIsolated = isolatedCount > 0;
+  const isolatedAllocDisplay = fmtUsdInt(Math.max(1, Math.round(allocatedToTightestUsd)));
 
   let actionText: string;
-  if (recommendedTransferUsd > 0 && canCoverFromSpot) {
-    actionText = `立即执行 HyperCore 内部 Spot -> Perp（usdClassTransfer）划转 ${fmtUsdInt(recommendedTransferUsd)} USDC（零跨链延迟，<1s 到账，${tightest.coin} 强平缓冲预计由 ${currentPct.toFixed(2)}% 升至 ${projectedLiqBufferPct.toFixed(2)}%）`;
+  if (sharedMargin) {
+    const modeLabel = snapshot.userAbstraction === 'portfolioMargin' ? '组合保证金（portfolioMargin）' : '统一保证金（unifiedAccount）';
+    if (isTightestIsolated && recommendedTransferUsd > 0 && canCoverFromSpot) {
+      actionText = `账户处于${modeLabel}模式（无需 Spot -> Perp 划转），请直接对 ${tightest.coin} 逐仓空腿调用 updateIsolatedMargin 追加 ${isolatedAllocDisplay} USDC 保证金（预计强平缓冲由 ${currentPct.toFixed(2)}% 升至 ${projectedLiqBufferPct.toFixed(2)}%）`;
+    } else if (isTightestIsolated && recommendedTransferUsd > 0) {
+      actionText = `账户处于${modeLabel}模式（无需 Spot -> Perp 划转），请先对 ${tightest.coin} 逐仓空腿调用 updateIsolatedMargin 追加 ${isolatedAllocDisplay} USDC（缓冲升至 ~${projectedLiqBufferPct.toFixed(2)}%），并跨链经 Relay/Across/CCTP 紧急补足剩余 ${fmtUsdInt(shortfallUsd)} USDC 缺口`;
+    } else {
+      actionText = `账户处于${modeLabel}模式，Spot USDC 已计入共享保证金池（内部 Spot -> Perp 划转无效），${tightest.coin} 空腿距强平仅 ${currentPct.toFixed(2)}%，请立即经 Relay/Across/CCTP 跨链充入至少 ${fmtUsdInt(requiredTopUpUsd)} USDC${isTightestIsolated ? ' 并调用 updateIsolatedMargin 追加逐仓保证金' : ''}，或主动双腿减仓`;
+    }
+  } else if (recommendedTransferUsd > 0 && canCoverFromSpot) {
+    if (isTightestIsolated) {
+      actionText = `立即执行 HyperCore 内部 Spot -> Perp（usdClassTransfer）划转 ${fmtUsdInt(recommendedTransferUsd)} USDC，并对 ${tightest.coin} 逐仓空腿调用 updateIsolatedMargin 追加 ${isolatedAllocDisplay} USDC 保证金（不调 updateIsolatedMargin 逐仓强平价不变；追加后预计强平缓冲由 ${currentPct.toFixed(2)}% 升至 ${projectedLiqBufferPct.toFixed(2)}%）`;
+    } else if (hasAnyIsolated) {
+      actionText = `立即执行 HyperCore 内部 Spot -> Perp（usdClassTransfer）划转 ${fmtUsdInt(recommendedTransferUsd)} USDC（含逐仓空腿追保额，须同步对逐仓腿调用 updateIsolatedMargin；${tightest.coin} 全仓强平缓冲预计由 ${currentPct.toFixed(2)}% 升至 ${projectedLiqBufferPct.toFixed(2)}%）`;
+    } else {
+      actionText = `立即执行 HyperCore 内部 Spot -> Perp（usdClassTransfer）划转 ${fmtUsdInt(recommendedTransferUsd)} USDC（零跨链延迟，<1s 到账，${tightest.coin} 强平缓冲预计由 ${currentPct.toFixed(2)}% 升至 ${projectedLiqBufferPct.toFixed(2)}%）`;
+    }
   } else if (recommendedTransferUsd > 0) {
-    actionText = `立即将可用 Spot USDC ${fmtUsdInt(recommendedTransferUsd)} 全额划转至 Perp（usdClassTransfer，缓冲升至 ~${projectedLiqBufferPct.toFixed(2)}%），并跨链经 Relay/Across/CCTP 紧急补足剩余 ${fmtUsdInt(shortfallUsd)} USDC 缺口`;
+    if (isTightestIsolated) {
+      actionText = `立即将可用 Spot USDC ${fmtUsdInt(recommendedTransferUsd)} 全额划转至 Perp（usdClassTransfer）并对 ${tightest.coin} 逐仓空腿调用 updateIsolatedMargin 追加 ${isolatedAllocDisplay} USDC（缓冲升至 ~${projectedLiqBufferPct.toFixed(2)}%），同时跨链经 Relay/Across/CCTP 紧急补足剩余 ${fmtUsdInt(shortfallUsd)} USDC 缺口`;
+    } else {
+      actionText = `立即将可用 Spot USDC ${fmtUsdInt(recommendedTransferUsd)} 全额划转至 Perp（usdClassTransfer${hasAnyIsolated ? '，逐仓腿须同步调用 updateIsolatedMargin' : ''}，缓冲升至 ~${projectedLiqBufferPct.toFixed(2)}%），并跨链经 Relay/Across/CCTP 紧急补足剩余 ${fmtUsdInt(shortfallUsd)} USDC 缺口`;
+    }
   } else {
-    actionText = `${tightest.coin} 空腿距强平仅 ${currentPct.toFixed(2)}% 且同账号 Spot USDC 无可用整数热备金，请立即经 Relay/Across/CCTP 跨链充入至少 ${fmtUsdInt(requiredTopUpUsd)} USDC 或主动双腿减仓`;
+    actionText = `${tightest.coin} 空腿距强平仅 ${currentPct.toFixed(2)}% 且同账号 Spot USDC 无可用整数热备金，请立即经 Relay/Across/CCTP 跨链充入至少 ${fmtUsdInt(requiredTopUpUsd)} USDC${isTightestIsolated ? ' 并调用 updateIsolatedMargin 追保' : ''} 或主动双腿减仓`;
   }
 
   return {
@@ -1194,7 +1345,7 @@ export function createSpotShieldGuardian(options: SpotShieldGuardianOptions = {}
         }),
       ]);
       const hypeShortLeg = hyperCore.status === 'ok'
-        ? hyperCore.data.shortLegs.find(leg => leg.coin === 'HYPE')
+        ? hyperCore.data.shortLegs.find(leg => isHypePerpSymbol(leg.coin))
         : undefined;
       const hyperLend = await readHyperLendFn(addr, {
         fetcher,
@@ -1222,7 +1373,9 @@ export function createSpotShieldGuardian(options: SpotShieldGuardianOptions = {}
     const crossChainAdvisories: string[] = [];
 
     // ==================== L1：内部秒级补保层（< 10% 高优 / < 12% 预警 / >= 15% 迟滞恢复）====================
-    const hasSpotReserveForL1 = (hcData?.availableSpotUsdc ?? 0) >= 1;
+    // 统一保证金下全仓腿已共享 Spot USDC（spotToPerp.recommendedTransferUsd === 0），不再误发内部 Spot -> Perp 告警
+    const hasSpotReserveForL1 = (hcData?.availableSpotUsdc ?? 0) >= 1
+      && (!hcData?.sharedMarginPool || spotToPerp.recommendedTransferUsd >= 1);
     const rawLiqBuf = hcData
       ? (hcData.tightestShortLeg?.liqBufferPct ?? 100)
       : null;

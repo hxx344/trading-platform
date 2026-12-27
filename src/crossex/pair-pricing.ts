@@ -1,7 +1,8 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
-import { koreaPair } from './pair.ts';
+import { lighterOrderIssue } from './lighter-rules.ts';
+import { hasLighter, lighterModeIssue, koreaPair } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
@@ -255,6 +256,10 @@ export function computePairPricing(
     roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
   };
 
+  const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
+  if (modeIssue) result.errors.push(modeIssue);
+  if (hasLighter(pair) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
+      qB.symbol !== legB.symbol || qB.venue !== legB.venue)) result.errors.push('盘口与所选合约不匹配');
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
     result.errors.push('原生合约与除息授权不一致');
   quoteErrors(qA, now, opening, result, labelA);
@@ -301,8 +306,77 @@ export function computePairPricing(
   const passiveMakerB = sideB === 'BUY'
     ? D.min(up(new D(qB.bid), qB.rule.tick), down(new D(qB.ask).minus(qB.rule.tick), qB.rule.tick))
     : D.max(down(new D(qB.ask), qB.rule.tick), up(new D(qB.bid).plus(qB.rule.tick), qB.rule.tick));
-  const effMinPriceA = opening && makerMode && makerLeg === 'A' && passiveMakerA.gt(0) ? D.min(refPriceA, passiveMakerA) : refPriceA;
-  const effMinPriceB = opening && makerMode && makerLeg === 'B' && passiveMakerB.gt(0) ? D.min(refPriceB, passiveMakerB) : refPriceB;
+
+  const slip = new D(plan.slippageBps).div(10_000);
+  let limitA = sideA === 'BUY'
+    ? down(new D(qA.ask).times(new D(1).plus(slip)), qA.rule.tick)
+    : up(new D(qA.bid).times(new D(1).minus(slip)), qA.rule.tick);
+  let limitB = sideB === 'BUY'
+    ? down(new D(qB.ask).times(new D(1).plus(slip)), qB.rule.tick)
+    : up(new D(qB.bid).times(new D(1).minus(slip)), qB.rule.tick);
+  const bound = opening && plan.dividendMandate?.confirmed;
+  if (bound) {
+    limitA = sideA === 'BUY' ? D.min(limitA, bound.limitA) : D.max(limitA, bound.limitA);
+    limitB = sideB === 'BUY' ? D.min(limitB, bound.limitB) : D.max(limitB, bound.limitB);
+    if (!limitA.mod(qA.rule.tick).isZero() || !limitB.mod(qB.rule.tick).isZero())
+      result.errors.push('确认后价格步长已变更');
+  }
+  if ((!makerMode || makerLeg === 'B') && !limitA.gt(0)) {
+    result.errors.push(`${labelA} 无法按当前滑点生成有效限价`);
+    return result;
+  }
+  if ((!makerMode || makerLeg === 'A') && !limitB.gt(0)) {
+    result.errors.push(`${labelB} 无法按当前滑点生成有效限价`);
+    return result;
+  }
+  const effFxA = fxA ?? new D(1);
+  const effFxB = fxB ?? new D(1);
+  const spreadRatio = new D(1).plus(new D(plan.spreadBps).div(10_000));
+  const clampMakerPx = (
+    makerSide: 'BUY' | 'SELL', passiveMaker: Decimal, makerTick: string,
+    oppSide: 'BUY' | 'SELL', oppLast: Decimal | null, oppTick: string,
+    fxOpp: Decimal, fxMaker: Decimal,
+  ): Decimal => {
+    if (!oppLast) return passiveMaker;
+    const hedgeLast = (oppSide === 'SELL' ? down : up)(oppLast, oppTick);
+    const hedgeInMaker = hedgeLast.times(fxOpp).div(fxMaker);
+    return makerSide === 'BUY'
+      ? (spreadRatio.gt(0) ? D.min(passiveMaker, down(hedgeInMaker.div(spreadRatio), makerTick)) : passiveMaker)
+      : D.max(passiveMaker, up(hedgeInMaker.times(spreadRatio), makerTick));
+  };
+  let preClampedMakerA = passiveMakerA;
+  let preClampedMakerB = passiveMakerB;
+  if (opening && makerMode && pair.ratioMode === 'qty' && sideA !== sideB) {
+    const estA = D.min(remaining, slice);
+    if (makerLeg === 'A') {
+      const estB = computeLegBTargetQty(pair, estA, new D(qA.mark), new D(qB.mark), effFxA, effFxB, qB.rule.step);
+      const levelsOppB = sideB === 'BUY' ? qB.asks : qB.bids;
+      const estFillB = estB.gt(0) ? walkBook(levelsOppB, estB) : null;
+      const estOppLastB = estFillB
+        ? estFillB.last
+        : (levelsOppB.length ? new D(levelsOppB[levelsOppB.length - 1]![0]) : new D(sideB === 'BUY' ? qB.ask : qB.bid));
+      preClampedMakerA = clampMakerPx(sideA, passiveMakerA, qA.rule.tick, sideB, estOppLastB, qB.rule.tick, effFxB, effFxA);
+    } else {
+      const levelsOppA = sideA === 'BUY' ? qA.asks : qA.bids;
+      const estFillA = estA.gt(0) ? walkBook(levelsOppA, estA) : null;
+      const estOppLastA = estFillA
+        ? estFillA.last
+        : (levelsOppA.length ? new D(levelsOppA[levelsOppA.length - 1]![0]) : new D(sideA === 'BUY' ? qA.ask : qA.bid));
+      preClampedMakerB = clampMakerPx(sideB, passiveMakerB, qB.rule.tick, sideA, estOppLastA, qA.rule.tick, effFxA, effFxB);
+    }
+  }
+  const takerMinPxA = sideA === 'BUY' ? D.min(limitA, new D(qA.ask)) : limitA;
+  const takerMinPxB = sideB === 'BUY' ? D.min(limitB, new D(qB.ask)) : limitB;
+  const effMinPriceA = opening
+    ? (makerMode && makerLeg === 'A'
+      ? (preClampedMakerA.gt(0) ? D.min(refPriceA, preClampedMakerA) : refPriceA)
+      : takerMinPxA)
+    : refPriceA;
+  const effMinPriceB = opening
+    ? (makerMode && makerLeg === 'B'
+      ? (preClampedMakerB.gt(0) ? D.min(refPriceB, preClampedMakerB) : refPriceB)
+      : takerMinPxB)
+    : refPriceB;
   const minA = up(minQty(qA.rule, effMinPriceA, opening), qA.rule.step);
   const minB = up(minQty(qB.rule, effMinPriceB, opening), qB.rule.step);
   const ownedA = new D(ownedMap[legA.symbol] ?? '0').abs();
@@ -400,47 +474,25 @@ export function computePairPricing(
   if (!fillA) marketIssue(result, `${labelA} 盘口深度不足以覆盖 ${nextA.toFixed()} 股`);
   if (!fillB && nextB.gt(0)) marketIssue(result, `${labelB} 盘口深度不足以覆盖 ${nextB.toFixed()} 股`);
 
-  const slip = new D(plan.slippageBps).div(10_000);
-  let limitA = sideA === 'BUY'
-    ? down(new D(qA.ask).times(new D(1).plus(slip)), qA.rule.tick)
-    : up(new D(qA.bid).times(new D(1).minus(slip)), qA.rule.tick);
-  let limitB = sideB === 'BUY'
-    ? down(new D(qB.ask).times(new D(1).plus(slip)), qB.rule.tick)
-    : up(new D(qB.bid).times(new D(1).minus(slip)), qB.rule.tick);
-
-  const bound = opening && plan.dividendMandate?.confirmed;
-  if (bound) {
-    if (!nextB.eq(bound.qtyB)) result.errors.push('对冲数量与确认预览不符');
-    limitA = sideA === 'BUY' ? D.min(limitA, bound.limitA) : D.max(limitA, bound.limitA);
-    limitB = sideB === 'BUY' ? D.min(limitB, bound.limitB) : D.max(limitB, bound.limitB);
-    if (!limitA.mod(qA.rule.tick).isZero() || !limitB.mod(qB.rule.tick).isZero())
-      result.errors.push('确认后价格步长已变更');
+  if (bound && !nextB.eq(bound.qtyB)) {
+    result.errors.push('对冲数量与确认预览不符');
   }
-  const effFxA = fxA ?? new D(1);
-  const effFxB = fxB ?? new D(1);
-  const spreadRatio = new D(1).plus(new D(plan.spreadBps).div(10_000));
   let finalMakerPxA = passiveMakerA;
   let finalMakerPxB = passiveMakerB;
   if (makerMode && pair.ratioMode === 'qty' && sideA !== sideB) {
     if (makerLeg === 'A' && fillB) {
-      const hedgeLastB = (sideB === 'SELL' ? down : up)(fillB.last, qB.rule.tick);
-      const hedgeInA = hedgeLastB.times(effFxB).div(effFxA);
-      finalMakerPxA = sideA === 'BUY'
-        ? (spreadRatio.gt(0) ? D.min(passiveMakerA, down(hedgeInA.div(spreadRatio), qA.rule.tick)) : passiveMakerA)
-        : D.max(passiveMakerA, up(hedgeInA.times(spreadRatio), qA.rule.tick));
+      finalMakerPxA = clampMakerPx(sideA, passiveMakerA, qA.rule.tick, sideB, fillB.last, qB.rule.tick, effFxB, effFxA);
     } else if (makerLeg === 'B' && fillA) {
-      const hedgeLastA = (sideA === 'SELL' ? down : up)(fillA.last, qA.rule.tick);
-      const hedgeInB = hedgeLastA.times(effFxA).div(effFxB);
-      finalMakerPxB = sideB === 'BUY'
-        ? (spreadRatio.gt(0) ? D.min(passiveMakerB, down(hedgeInB.div(spreadRatio), qB.rule.tick)) : passiveMakerB)
-        : D.max(passiveMakerB, up(hedgeInB.times(spreadRatio), qB.rule.tick));
+      finalMakerPxB = clampMakerPx(sideB, passiveMakerB, qB.rule.tick, sideA, fillA.last, qA.rule.tick, effFxA, effFxB);
     }
   }
 
   if (makerMode && makerLeg === 'A') {
     if (finalMakerPxA.gt(0)) {
       result.gateLimit = finalMakerPxA.toFixed();
-      if (opening && nextA.lt(minQty(qA.rule, finalMakerPxA, true))) {
+      const finalMinA = up(minQty(qA.rule, D.min(refPriceA, finalMakerPxA), opening), qA.rule.step);
+      const finalEffMinA = up(D.max(finalMinA, minAFromB), step);
+      if (opening && (nextA.lt(minQty(qA.rule, finalMakerPxA, true)) || count.times(finalEffMinA).gt(remaining))) {
         result.errors.push(`${labelA} 夹紧挂单价后低于最低名义额要求，请增大每批股数`);
       }
     } else {
@@ -452,7 +504,12 @@ export function computePairPricing(
     result.gateLimit = limitA.toFixed();
     if (finalMakerPxB.gt(0)) {
       result.shortLimit = finalMakerPxB.toFixed();
-      if (opening && nextB.lt(minQty(qB.rule, finalMakerPxB, true))) {
+      const finalMinB = up(minQty(qB.rule, D.min(refPriceB, finalMakerPxB), opening), qB.rule.step);
+      const finalMinAFromB = pair.ratioMode === 'qty' || (opening && (pair.navQtyRatio || pair.indexQtyRatio))
+        ? up(finalMinB.div(pair.navQtyRatio ?? pair.indexQtyRatio ?? pair.ratio), qA.rule.step)
+        : minAFromB;
+      const finalEffMinA = up(D.max(minA, finalMinAFromB), step);
+      if (opening && (nextB.lt(minQty(qB.rule, finalMakerPxB, true)) || count.times(finalEffMinA).gt(remaining))) {
         result.errors.push(`${labelB} 夹紧挂单价后低于最低名义额要求，请增大每批股数`);
       }
     } else {
@@ -463,6 +520,13 @@ export function computePairPricing(
     result.gateLimit = limitA.toFixed();
     result.shortLimit = limitB.toFixed();
     result.shortEstimate = fillB?.last.toFixed() ?? null;
+  }
+
+  for (const [q, qty, limit] of [[qA, nextA, result.gateLimit], [qB, nextB, result.shortLimit]] as const) {
+    if (limit && q.venue === 'LIGHTER') {
+      const issue = lighterOrderIssue(q, qty.toFixed(), limit, !opening);
+      if (issue) result.errors.push(issue);
+    }
   }
 
   if ((!makerMode || makerLeg === 'B') && fillA) {
@@ -754,8 +818,8 @@ export function pairWaitRisk(
   if (posMaxA === null || posMaxB === null) return '持仓杠杆上限无效，请刷新后核对';
   const refA = (isMakerMode(plan.mode) && makerLeg === 'A' ? (sideA === 'BUY' ? qA.bid : qA.ask) : (sideA === 'BUY' ? qA.ask : qA.bid)) ?? qA.mark;
   const refB = (isMakerMode(plan.mode) && makerLeg === 'B' ? (sideB === 'BUY' ? qB.bid : qB.ask) : (sideB === 'BUY' ? qB.ask : qB.bid)) ?? qB.mark;
-  const limPxA = D.max(refA, qA.mark);
-  const limPxB = D.max(refB, qB.mark);
+  const limPxA = D.max(refA, qA.mark), lowPxA = D.min(refA, qA.mark);
+  const limPxB = D.max(refB, qB.mark), lowPxB = D.min(refB, qB.mark);
   const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? (qA.bid ?? '0') : '0');
   const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? (qB.bid ?? '0') : '0');
   const totalNotA = existingA.plus(remaining).times(qA.mark).times(effFxA);
@@ -775,14 +839,22 @@ export function pairWaitRisk(
   if (qB.capacity !== null && remainingB.times(worstPxB).times(effFxB).gt(qB.capacity)) {
     return `${legB.venue} 可开额度不足（剩余 ${qB.capacity}）`;
   }
-  const needA = requiredMarginForGenericLeg({
-    side: sideA, markUsd: new D(qA.mark).times(effFxA), limitUsd: limPxA.times(effFxA),
-    shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps,
-  });
-  const needB = requiredMarginForGenericLeg({
-    side: sideB, markUsd: new D(qB.mark).times(effFxB), limitUsd: limPxB.times(effFxB),
-    shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps,
-  });
+  const legWaitMargin = (
+    side: 'BUY' | 'SELL', markPx: string, highPx: Decimal, lowPx: Decimal,
+    fx: Decimal, shares: Decimal, held: Decimal, lev: string, tiers: readonly Tier[],
+  ) => {
+    const markUsd = new D(markPx).times(fx);
+    const highNeed = requiredMarginForGenericLeg({
+      side, markUsd, limitUsd: highPx.times(fx), shares, held, leverage: new D(lev), tiers, feeBps: plan.feeBps,
+    });
+    if (!highNeed || side !== 'SELL' || lowPx.eq(highPx)) return highNeed;
+    const lowNeed = requiredMarginForGenericLeg({
+      side, markUsd, limitUsd: lowPx.times(fx), shares, held, leverage: new D(lev), tiers, feeBps: plan.feeBps,
+    });
+    return lowNeed ? D.max(highNeed, lowNeed) : null;
+  };
+  const needA = legWaitMargin(sideA, qA.mark, limPxA, lowPxA, effFxA, remaining, existingA, levA, tiersA);
+  const needB = legWaitMargin(sideB, qB.mark, limPxB, lowPxB, effFxB, remainingB, existingB, levB, tiersB);
   if (!needA || !needB) return '无法核实已有仓位或计划仓位的保证金档位';
   const reqMargin = needA.plus(needB);
   const rawBudget = account?.available ?? partial?.available ?? null;

@@ -18,6 +18,7 @@ import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type L
 import { VENUE_NAMES, checkOffHoursIsolatedLeverage, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
+import { dailyNetView, type ClosedNetRow } from './daily-net.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
 import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
@@ -249,6 +250,7 @@ export interface LiveStore {
   liveClosed(limit: number): LivePosition[];
   liveClosedVersion?: () => string;
   liveNetSince(time: number): number;
+  liveClosedNet?(from: number, to: number): ClosedNetRow;
   liveTotals(): { trades: number; netUsd: number; wins: number };
   /** 最近若干笔有成交的已结束持仓，与全部已结束持仓的分组汇总（实盘页用；没有时页面少这几块）。 */
   liveTradedClosed?(limit: number): LivePosition[];
@@ -290,6 +292,8 @@ export interface LiveDeps {
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
   /** 外部开仓阻塞检查（如对应场所标的正在下单测速、单边剥头皮、M2 Maker 或保证金守卫占用；reduceOnly 平仓/减险可豁免守卫门禁 L084/L205）。 */
+  /** 平台亏损熔断；只核对新增敞口，纯减仓与已发首腿的第二腿不得调用。 */
+  openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
   externalBlock?: (venue: LiveVenue, symbol: string, options?: { reduceOnly?: boolean }) => { reason: string; attention: boolean } | null;
   /** 配对是否处于连续净库存滚动模式（inventoryMode === 'rolling'）。 */
   isRollingPair?: (symbol: string) => boolean;
@@ -765,6 +769,16 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     return store.liveNetSince(sinceMs);
   }
+  let dailyNetCache: { version: string; day: number; row: ClosedNetRow } | null = null;
+  function readClosedNet(from: number, to: number): ClosedNetRow {
+    const version = store.liveClosedVersion?.();
+    if (version !== undefined && dailyNetCache?.version === version && dailyNetCache.day === from) return dailyNetCache.row;
+    const row = store.liveClosedNet!(from, to);
+    dailyNetCache = version === undefined ? null : { version, day: from, row };
+    return row;
+  }
+  const unsavedFinishCount = (from: number, to: number): number =>
+    [...active.values()].filter(position => position.finishPending && position.finishPending.at >= from && position.finishPending.at < to).length;
   let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, blindSince: number | null = null;
   const mismatches = new PositionMismatchTracker();
   /**
@@ -1841,11 +1855,9 @@ export function createLiveTrader(deps: LiveDeps) {
         throw new Error('开仓信号已超过有效期');
       }
       // 同一批首腿已经通过发送前复核后，另一腿必须继续发出，不能因随后到的熔断留下裸腿。
-      if (openGuards.length > 0 && !anyPassedBeforeSend) {
-        for (const leg of [position.a, position.b]) {
-          const blocked = deps.externalBlock?.(leg.venue, leg.symbol, { reduceOnly: false });
-          if (blocked) throw new Error(blocked.reason);
-        }
+      if (openGuards.length > 0 && !anyPassedBeforeSend && position.l2NetExec?.mode !== 'cross_unwind') {
+        const blocked = deps.openGate?.();
+        if (blocked) throw new Error(blocked.message);
       }
       for (const entry of openGuards) entry.requireHedgeAgent?.();
     };
@@ -2140,10 +2152,8 @@ export function createLiveTrader(deps: LiveDeps) {
         ?? (l2Band ? l2QuoteLagProblem(a, b) : null);
     }
     if (!settings.on || !settings.pairs.includes(position.symbol) || runtime.halt) return '开仓意图已过期，没有下单';
-    for (const leg of [position.a, position.b]) {
-      const blocked = deps.externalBlock?.(leg.venue, leg.symbol, { reduceOnly: false });
-      if (blocked) return blocked.reason;
-    }
+    const lossBlock = deps.openGate?.();
+    if (lossBlock) return lossBlock.message;
     const checkUsd = meta?.mode === 'cross_zero_flip'
       ? Math.max(
           Math.max(10, a.market.minQuote, b.market.minQuote),
@@ -4768,7 +4778,7 @@ export function createLiveTrader(deps: LiveDeps) {
         privateStreams: deps.privateStreams?.() ?? {},
         ...(deps.entropyExec && { entropyExec: deps.entropyExec() }),
         positions: [...active.values()].sort((x, y) => x.openedAt - y.openedAt),
-        ...closedLists(), todayNetUsd, totals: summary?.totals() ?? store.liveTotals(),
+        ...closedLists(), todayNetUsd, dailyLoss: dailyNetView(time, store.liveClosedNet && readClosedNet, unsavedFinishCount), totals: summary?.totals() ?? store.liveTotals(),
         ...(summary && { outcomes: summary.outcomes(time), breakdown: summary.breakdown(time) }),
       };
     },

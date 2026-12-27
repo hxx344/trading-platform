@@ -797,6 +797,8 @@ export interface BitgetKoruEngineOptions {
   nativeOkx?: BitgetKoruAccountLoader<OkxAccountLoadValue> | null;
   oilOkx?: BitgetKoruAccountLoader<OkxAccountLoadValue> | null;
   legacyOkxBlocker?: string | null;
+  /** 仅在新开仓正式受理前复核；已受理任务的补腿和后续批次不得调用。 */
+  openGate?: () => { code: 'loss_breaker_open' | 'loss_breaker_unknown'; message: string } | null;
   renewL205Quota?: (params: { key: string }) => boolean;
   checkL205Conflict?: (params: BitgetKoruL205ConflictCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   checkL205Quota?: (params: BitgetKoruL205QuotaCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;

@@ -174,7 +174,16 @@ function Results({ result, picks, setPicks, onRun, busy }: { result: ImportResul
         <label className="import-pick"><input type="checkbox" id="importAssetPick" disabled={!assetImportable} checked={picks.asset && assetImportable} onChange={event => setPicks({ ...picks, asset: event.target.checked })} />导入资产账本（所选用户的账本整体替换本项目现有账本；本项目已启用资产账本时只重新导入、不重启服务）</label>
       </> : null}
       {assetError}
-      {oil.length || options || monitor || asset ? <p><button type="button" id="importRunBtn" className="button primary" disabled={busy} onClick={onRun}>{restarts(choicesOf(result, picks), asset?.enabled ?? false) ? '导入所选并重启服务' : '导入所选'}</button></p> : null}
+      {oil.length || options || monitor || asset ? (() => {
+        const pickedChoices = choicesOf(result, picks);
+        const hasPicked = importBody(pickedChoices) !== null;
+        const runDisabledReason = picks.asset && assetAvailable(asset) && picks.assetOwner === null && !hasPicked
+          ? '请先在资产账本表里选择要导入的工作台用户'
+          : !hasPicked
+            ? '请至少勾选一项要导入的内容'
+            : undefined;
+        return <p><button type="button" id="importRunBtn" className="button primary" disabled={busy || !hasPicked} title={runDisabledReason} onClick={onRun}>{restarts(pickedChoices, asset?.enabled ?? false) ? '导入所选并重启服务' : '导入所选'}</button></p>;
+      })() : null}
       {notes}
       {result.database ? <p className="muted">读取自 {result.database}（只读）</p> : null}
     </>;
@@ -215,7 +224,7 @@ const NO_PICKS: ModulePicks = { oil: false, options: false, monitor: false, moni
 
 
 /** Shown only where the service offers it (the ASTER service with the helper's directory); elsewhere the route is 404. */
-export function ImportPanel({ onImported }: { onImported: () => void }) {
+export function ImportPanel({ onImported, onOffered }: { onImported: () => void; onOffered?: (offered: boolean) => void }) {
   const dialog = useDialogGuard();
   const [offered, setOffered] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -225,9 +234,11 @@ export function ImportPanel({ onImported }: { onImported: () => void }) {
   const [picks, setPicks] = useState<ModulePicks>(NO_PICKS);
   const waiting = useRef(false);
   const mounted = useRef(true);
+  const onOfferedRef = useRef(onOffered);
+  onOfferedRef.current = onOffered;
   useEffect(() => {
     mounted.current = true;
-    api('/api/import').then(() => { if (mounted.current) setOffered(true); }).catch(() => {});
+    api('/api/import').then(() => { if (mounted.current) { setOffered(true); onOfferedRef.current?.(true); } }).catch(() => {});
     return () => { mounted.current = false; };
   }, []);
 

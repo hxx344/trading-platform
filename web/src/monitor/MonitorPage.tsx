@@ -14,12 +14,6 @@ import { StatePanel } from '../StateViews.tsx';
 import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
 import { shellMarkets, type MonitorScopes, type ShellView } from '../../../src/shell-view.ts';
 import { mainQuoteDisplay, mainQuoteRetention, monitorReadError } from './monitor-display.ts';
-// The scanner's styles stay in this chunk and ahead of monitor.css, the order they had while the panel was imported here:
-// rules of the two files with equal specificity (the focus outlines, for one) are decided by that order.
-import '../monitor-perpetual/perpetual.css';
-import '../monitor-perpetual/perpetual-execution.css';
-import '../monitor-perpetual/perpetual-exit.css';
-import '../monitor-perpetual/perpetual-manual-pairs.css';
 import './monitor.css';
 
 // One market shows at a time, so each of the other panels loads when its tab is first opened. The scanner and the moves

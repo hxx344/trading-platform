@@ -34,6 +34,12 @@ function PortfolioLimitsForm({ vm, limits }: { vm: CrossExVM; limits: PortfolioL
       onChange={event => setEdit({ base: edit?.base ?? limits, draft: { ...draft, [name]: event.target.value } })} />
   </label>;
   const disabled = !!conflict || !dirty || 'error' in parsed || vm.unavailable || vm.busy;
+  const saveTitle = conflict ? '服务端限额已变化，请先载入最新限额'
+    : 'error' in parsed ? parsed.error
+    : !dirty ? '限额未修改'
+    : vm.unavailable ? '组合状态待刷新'
+    : vm.busy ? '当前有操作进行中'
+    : undefined;
   return <form className="cx-portfolio-limits" aria-label="组合限额" onSubmit={event => {
     event.preventDefault();
     if (!disabled && 'limits' in parsed) void vm.changePortfolio({ action: 'limits', limits: parsed.limits });
@@ -42,7 +48,7 @@ function PortfolioLimitsForm({ vm, limits }: { vm: CrossExVM; limits: PortfolioL
     {field('maxTotalUsd', '全户名义限额（USD）')}
     {field('maxPairUsd', '单组名义限额（USD）')}
     <div className="toolbar">
-      <button type="submit" className="button primary" disabled={disabled}>保存限额</button>
+      <button type="submit" className="button primary" disabled={disabled} title={saveTitle}>保存限额</button>
       {dirty && <button type="button" className="button secondary" disabled={vm.busy} onClick={() => setEdit(null)}>
         {conflict ? '载入最新限额' : '还原'}</button>}
     </div>
@@ -84,15 +90,15 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
         </span>)}
       </button>
     </th>
-    <td data-label="本组 A / B">
+    <td className="num" data-label="本组 A / B">
       <b>{formatDecimal(row.ownedA, 8, { signed: true })} / {formatDecimal(row.ownedB, 8, { signed: true })}</b>
       <small>{pair.ratioMode === 'qty' ? '数量' : '名义'} 1:{pair.ratio}</small>
     </td>
-    <td data-label="开仓一档">
+    <td className="num" data-label="开仓一档">
       <b>{!stale && quote === 'fresh' ? formatDecimal(row.spreadBps, 2, { signed: true }) + ' bp' : '—'}</b>
       <small className={stale ? 'cx-warn' : undefined}>{stale ? '待刷新' : quote === 'fresh' ? clock(row.at!) : '暂无报价'}</small>
     </td>
-    <td data-label="名义 / 浮盈 · USD">
+    <td className="num" data-label="名义 / 浮盈 · USD">
       <b>{fresh ? usd(row.exposureUsd) : '—'}</b>
       <small className={fresh && row.pnlUsd && Number(row.pnlUsd) ? Number(row.pnlUsd) > 0 ? 'cx-up' : 'cx-down' : undefined}>
         {fresh ? formatDecimal(row.pnlUsd, 2, { signed: true }) : '—'}
@@ -104,7 +110,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
         <small>按成交币种，未计资金费</small>
       </details>}
     </td>
-    <td data-label="预留保证金 · USD">
+    <td className="num" data-label="预留保证金 · USD">
       <b>{usd(row.reservedUsd)}</b>
       <small>{protection || '—'}</small>
     </td>
@@ -184,8 +190,8 @@ export function CrossExPortfolio({ state, portfolio, vm }: { state: State; portf
     </div>}
     {items.length > 0 ? <div className="cx-portfolio-scroll">
       <table className="cx-portfolio-table" aria-label="组合持仓与任务">
-        <thead><tr><th>组合 · A / B</th><th>本组持仓 · A / B</th><th>开仓一档</th><th>名义 / 浮盈 · USD</th>
-          <th>预留保证金 · USD</th><th>任务与进度</th><th>操作</th></tr></thead>
+        <thead><tr><th>组合 · A / B</th><th className="num">本组持仓 · A / B</th><th className="num">开仓一档</th><th className="num">名义 / 浮盈 · USD</th>
+          <th className="num">预留保证金 · USD</th><th>任务与进度</th><th>操作</th></tr></thead>
         <tbody>{items.map(row => <PairRow key={row.key} vm={vm} row={row} fresh={!!account} />)}</tbody>
       </table>
     </div> : <TableEmpty>{pairs.length ? '没有符合条件的组合' : '收藏当前组合后，可在这里切换查看。运行中的任务会自动列出。'}</TableEmpty>}

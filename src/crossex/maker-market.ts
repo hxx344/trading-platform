@@ -174,6 +174,20 @@ export function executionPrices(
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
+    // Generic makers already obtained a full, fresh REST book for both legs.
+    // Seed only the protection fields used by quote(). Depth and marks still
+    // have to arrive independently on this connection, with their own clocks.
+    track(feed: MarketFeed, plan: Plan, market: Market) {
+      const pair = resolvePair(plan);
+      if (closed || market.gate.venue !== pair.legA.venue || market.short.venue !== pair.legB.venue ||
+          keyOf(market.gate) !== pair.legA.symbol || keyOf(market.short) !== pair.legB.symbol) {
+        throw new InvalidOpenProtection('跟踪盘口与本批合约不一致');
+      }
+      generation++;
+      isBookCurrent = feed.isBookCurrent;
+      protection = market;
+      connect();
+    },
     snapshot(plan: Plan, maxBookAgeMs = 1000): Market | undefined {
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);

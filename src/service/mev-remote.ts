@@ -254,8 +254,8 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     const at = now();
     let heartbeatOk = false;
     let receipt: { instanceId: string; ids: string[] } | null = null;
-    await pushGate(localAbort.signal);
-    if (epoch !== pollEpoch || shut) return;
+    // 不等推送结果，Worker 离线时不能推迟心跳判定。
+    void pushGate(localAbort.signal);
     try {
       const status = await requestWorker<MevWorkerStatusPayload>({
         method: 'GET', path: '/worker/v1/status', timeoutMs: READ_TIMEOUT_MS, extraSignal: localAbort.signal,

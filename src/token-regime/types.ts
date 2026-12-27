@@ -753,10 +753,22 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   const missingParts: string[] = [];
   if (input.price === null || !Number.isFinite(input.price) || input.price <= 0) missingParts.push('实时价格');
   if (input.pricePercentile14d === null || input.historyBarsCount < 4) missingParts.push('历史 K 线位置');
-  if (input.oiSharedVenues.length === 0 && input.oiChange4hPct === null && input.oiChange24hPct === null) {
+  const oiCompletelyMissing =
+    input.oiSharedVenues.length === 0
+    && input.oiChange1hPct === null
+    && input.oiChange4hPct === null
+    && input.oiChange24hPct === null;
+  if (oiCompletelyMissing || (input.oiSharedVenues.length === 0 && input.oiChange4hPct === null && input.oiChange24hPct === null)) {
     missingParts.push('按币 OI 趋势');
   }
-  if (missingParts.length >= 2 || input.price === null || !Number.isFinite(input.price) || input.price <= 0 || input.pricePercentile14d === null) {
+  if (
+    missingParts.length >= 2
+    || oiCompletelyMissing
+    || input.price === null
+    || !Number.isFinite(input.price)
+    || input.price <= 0
+    || input.pricePercentile14d === null
+  ) {
     push(
       'perp',
       'neutral',
@@ -781,8 +793,10 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
 
   const venuesText = input.oiSharedVenues.length > 0 ? input.oiSharedVenues.join('+') : '暂无同集合';
   const pct = input.pricePercentile14d;
-  const dd = input.drawdownFromHighPct ?? 0;
-  const gainFromLow = input.gainFromLowPct ?? 0;
+  const dd = input.drawdownFromHighPct;
+  const gainFromLow = input.gainFromLowPct;
+  const chg24Text = input.change24hPct !== null ? `24h ${fmtPctSigned(input.change24hPct)}` : '24h 涨跌未知';
+  const ddClause = dd !== null ? `，距高点回撤 ${dd.toFixed(1)}%` : '';
   const spanDays = input.priceSpanDays !== undefined && input.priceSpanDays !== null && Number.isFinite(input.priceSpanDays) && input.priceSpanDays > 0
     ? input.priceSpanDays
     : 14;
@@ -850,7 +864,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   };
 
   // 1. 高位派发预警（风控最高优先级）
-  const inHighZone = pct >= 65 || gainFromLow >= 100;
+  const inHighZone = pct >= 65 || (gainFromLow !== null && gainFromLow >= 100);
   if (inHighZone) {
     let distHits = 0;
     const distReasons: Array<{ dim: EvidenceDimension; key: string; text: string }> = [];
@@ -874,9 +888,11 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       distHits++;
       const dropVal = input.oiChange4hPct !== null && input.oiChange4hPct <= -12
         ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
-        : input.oiChange24hPct !== null
+        : input.oiChange24hPct !== null && input.oiChange24hPct <= -15
           ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
-          : `1h ${fmtPctSigned(input.oiChange1hPct ?? 0)}`;
+          : input.oiChange1hPct !== null
+            ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+            : '幅度未知';
       distReasons.push({
         dim: 'perp',
         key: 'dist-oi-drop',
@@ -928,11 +944,11 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
           'dist-extreme-inflow-pressure',
         );
       }
-      if (strongCexOutflow) {
+      if (strongCexOutflow && input.cexNetInflow24hUsd !== null) {
         push(
           'onchain',
           'conflicting',
-          `[链上·冲突保留] 近 24h CEX 仍呈净流出 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd ?? 0))}，需观察是否仅合约端减仓。`,
+          `[链上·冲突保留] 近 24h CEX 仍呈净流出 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd))}，需观察是否仅合约端减仓。`,
           'dist-conflict-outflow',
         );
       }
@@ -952,7 +968,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
 
   // 2. 高位洗盘（排除正在 1h 急拉反抽或 OI 骤降/显著缩减，避免截胡脉冲反抽或输出“OI 趋稳”的矛盾文案）
   const active1hRip = input.change1hPct !== null && input.change1hPct >= 5;
-  if (pct >= 60 && dd >= 8 && dd <= 25 && !active1hRip && !oiSharpDrop && !oiContracting && !fundingCollapse && !dexSellHeavy) {
+  if (pct >= 60 && dd !== null && dd >= 8 && dd <= 25 && !active1hRip && !oiSharpDrop && !oiContracting && !fundingCollapse && !dexSellHeavy) {
     push(
       'perp',
       'supporting',
@@ -1004,6 +1020,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
     && !dexSellHeavy;
   const highZoneStrongHold =
     pct >= 65
+    && dd !== null
     && dd < 8
     && input.aboveShortMa !== false
     && !oiContracting
@@ -1018,7 +1035,9 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
       : input.oiChange4hPct !== null
         ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
-        : '平稳';
+        : input.oiChange1hPct !== null
+          ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+          : '变化未知';
     if (markupByBreakout) {
       const oiPhrase = oiRising
         ? `${venuesText} 同集合按币 OI 同步增仓 ${oiDeltaStr}，属真增仓推进`
@@ -1028,14 +1047,14 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       push(
         'perp',
         'supporting',
-        `[衍生品·支持] 价格站稳上行（${spanLabel} 分位 ${pct.toFixed(0)}%，24h ${fmtPctSigned(input.change24hPct ?? 0)}），${oiPhrase}。`,
+        `[衍生品·支持] 价格站稳上行（${spanLabel} 分位 ${pct.toFixed(0)}%，${chg24Text}），${oiPhrase}。`,
         'markup-oi',
       );
     } else {
       push(
         'perp',
         'supporting',
-        `[衍生品·支持] 价格高位强势整理（${spanLabel} 分位 ${pct.toFixed(0)}%，距高点回撤 ${dd.toFixed(1)}%，24h ${fmtPctSigned(input.change24hPct ?? 0)}），站稳短期均线且 ${venuesText} 按币 OI ${oiDeltaStr}。`,
+        `[衍生品·支持] 价格高位强势整理（${spanLabel} 分位 ${pct.toFixed(0)}%${ddClause}，${chg24Text}），站稳短期均线且 ${venuesText} 按币 OI ${oiDeltaStr}。`,
         'markup-high-hold',
       );
     }
@@ -1061,7 +1080,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       push(
         'onchain',
         'supporting',
-        `[链上·支持] 链上筹码未向交易所散出${strongCexOutflow ? `（24h CEX 净流出 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd ?? 0))}）` : input.cexNetInflow24hUsd !== null && input.cexNetInflow24hUsd < 0 ? `（24h CEX 净流出 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd))}）` : ''}${input.top10HolderPct !== null ? `，Top10 集中度 ${input.top10HolderPct.toFixed(1)}%` : ''}。`,
+        `[链上·支持] 链上筹码未向交易所散出${input.cexNetInflow24hUsd < 0 ? `（24h CEX 净流出 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd))}）` : ''}${input.top10HolderPct !== null ? `，Top10 集中度 ${input.top10HolderPct.toFixed(1)}%` : ''}。`,
         'markup-onchain',
       );
     }
@@ -1100,31 +1119,43 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   if (pct <= 40 && (input.change24hPct === null || input.change24hPct >= -8)) {
     let squeezeHits = 0;
     const squeezeReasons: Array<{ dim: EvidenceDimension; key: string; text: string }> = [];
-    if (deepNegFunding || (input.fundingSpreadAnnPct !== null && input.fundingSpreadAnnPct >= 40 && (input.fundingRate8h ?? 0) < 0)) {
+    if (
+      input.fundingRate8h !== null
+      && (deepNegFunding || (input.fundingSpreadAnnPct !== null && input.fundingSpreadAnnPct >= 40 && input.fundingRate8h < 0))
+    ) {
       squeezeHits++;
       squeezeReasons.push({
         dim: 'perp',
         key: 'squeeze-funding',
-        text: `[衍生品·支持] 价格处于低位（${spanLabel} 分位 ${pct.toFixed(0)}%），8h 资金费率深负 ${fmtRate8hPct(input.fundingRate8h ?? 0)}，空头拥挤形成轧空燃料。`,
+        text: `[衍生品·支持] 价格处于低位（${spanLabel} 分位 ${pct.toFixed(0)}%），8h 资金费率深负 ${fmtRate8hPct(input.fundingRate8h)}，空头拥挤形成轧空燃料。`,
       });
     }
     if (oiRising) {
       squeezeHits++;
-      const oiDeltaStr = input.oiChange24hPct !== null ? `24h ${fmtPctSigned(input.oiChange24hPct)}` : `4h ${fmtPctSigned(input.oiChange4hPct ?? 0)}`;
+      const oiDeltaStr = input.oiChange24hPct !== null && input.oiChange24hPct >= 5
+        ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
+        : input.oiChange4hPct !== null
+          ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
+          : '幅度未知';
       squeezeReasons.push({
         dim: 'perp',
         key: 'squeeze-oi',
         text: `[衍生品·支持] 价格低位企稳同时 ${venuesText} 同集合按币 OI 逆势增仓 ${oiDeltaStr}，底部对抗加剧。`,
       });
     }
-    if (strongCexOutflow || (!heavyCexInflow && input.dexSellShareH1 !== null && input.dexSellShareH1 <= 0.48)) {
+    if (strongCexOutflow && input.cexNetInflow24hUsd !== null) {
       squeezeHits++;
       squeezeReasons.push({
-        dim: strongCexOutflow ? 'onchain' : 'dex',
+        dim: 'onchain',
         key: 'squeeze-supply',
-        text: strongCexOutflow
-          ? `[链上·支持] 24h CEX 净流出提币 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd ?? 0))}，现货流通筹码收紧。`
-          : `[DEX·支持] 近 1h DEX 卖笔占比回落至 ${((input.dexSellShareH1 ?? 0) * 100).toFixed(1)}%，链上抛压衰减。`,
+        text: `[链上·支持] 24h CEX 净流出提币 ${fmtUsdBrief(Math.abs(input.cexNetInflow24hUsd))}，现货流通筹码收紧。`,
+      });
+    } else if (!heavyCexInflow && input.dexSellShareH1 !== null && input.dexSellShareH1 <= 0.48) {
+      squeezeHits++;
+      squeezeReasons.push({
+        dim: 'dex',
+        key: 'squeeze-supply',
+        text: `[DEX·支持] 近 1h DEX 卖笔占比回落至 ${(input.dexSellShareH1 * 100).toFixed(1)}%，链上抛压衰减。`,
       });
     }
     if (squeezeHits >= 2) {
@@ -1152,17 +1183,32 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   const hollowRally = quickRally && oiContracting;
   const lowOrWeakBounce = quickRally && (pct <= 65 || weakStructure) && !oiRising;
   if (hollowRally || lowOrWeakBounce || quickRally) {
-    const oiStr = input.oiChange4hPct !== null && input.oiChange4hPct <= -5
-      ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
-      : input.oiChange24hPct !== null
-        ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
-        : `1h ${fmtPctSigned(input.oiChange1hPct ?? 0)}`;
+    const oiStr = hollowRally
+      ? (input.oiChange4hPct !== null && input.oiChange4hPct <= -5
+        ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
+        : input.oiChange24hPct !== null && input.oiChange24hPct <= -5
+          ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
+          : input.oiChange1hPct !== null
+            ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+            : '变化未知')
+      : (input.oiChange4hPct !== null
+        ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
+        : input.oiChange24hPct !== null
+          ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
+          : input.oiChange1hPct !== null
+            ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+            : '变化未知');
+    const rallyChgText = input.change24hPct !== null
+      ? `24h ${fmtPctSigned(input.change24hPct)}`
+      : input.change1hPct !== null
+        ? `1h ${fmtPctSigned(input.change1hPct)}，24h 涨跌未知`
+        : '24h 涨跌未知';
     push(
       'perp',
       'supporting',
       hollowRally
-        ? `[衍生品·支持] 短时急拉（${spanLabel} 分位 ${pct.toFixed(0)}%，24h ${fmtPctSigned(input.change24hPct ?? 0)}），但 ${venuesText} 同集合按币 OI 下降 ${oiStr}，属空头平仓主导的脉冲拉升。`
-        : `[衍生品·支持] 短时急拉（${spanLabel} 分位 ${pct.toFixed(0)}%，24h ${fmtPctSigned(input.change24hPct ?? 0)}，距高点回撤 ${dd.toFixed(1)}%），${venuesText} 同集合按币 OI（${oiStr}）尚未形成有效增仓主升共振，暂按脉冲反抽观察。`,
+        ? `[衍生品·支持] 短时急拉（${spanLabel} 分位 ${pct.toFixed(0)}%，${rallyChgText}），但 ${venuesText} 同集合按币 OI 下降 ${oiStr}，属空头平仓主导的脉冲拉升。`
+        : `[衍生品·支持] 短时急拉（${spanLabel} 分位 ${pct.toFixed(0)}%，${rallyChgText}${ddClause}），${venuesText} 同集合按币 OI（${oiStr}）尚未形成有效增仓主升共振，暂按脉冲反抽观察。`,
       'bounce-oi-drop',
     );
     if (heavyCexInflow) {
@@ -1191,13 +1237,20 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
 
   // 5.5 高位震荡保护：价格仍处高位区间（>=65%）但暂未满足主升或派发预警时，归入高位洗盘/震荡观察，绝不误标阴跌寻底
   if (pct >= 65) {
+    const sharpDropStr = input.oiChange4hPct !== null && input.oiChange4hPct <= -12
+      ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
+      : input.oiChange24hPct !== null && input.oiChange24hPct <= -15
+        ? `24h ${fmtPctSigned(input.oiChange24hPct)}`
+        : input.oiChange1hPct !== null
+          ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+          : '幅度未知';
     const oiNote = oiSharpDrop
-      ? `，但 ${venuesText} 按币 OI 出现骤降（${input.oiChange4hPct !== null ? `4h ${fmtPctSigned(input.oiChange4hPct)}` : `24h ${fmtPctSigned(input.oiChange24hPct ?? 0)}`}），需高度警惕是否转入高位派发`
+      ? `，但 ${venuesText} 按币 OI 出现骤降（${sharpDropStr}），需高度警惕是否转入高位派发`
       : '，短线震荡整固中，尚未触发派发预警';
     push(
       'perp',
       'supporting',
-      `[衍生品·支持] 价格仍处于 ${spanLabel} 高位区间（分位 ${pct.toFixed(0)}%，距高点回撤 ${dd.toFixed(1)}%，24h ${fmtPctSigned(input.change24hPct ?? 0)}）${oiNote}。`,
+      `[衍生品·支持] 价格仍处于 ${spanLabel} 高位区间（分位 ${pct.toFixed(0)}%${ddClause}，${chg24Text}）${oiNote}。`,
       'washout-high-consolidate',
     );
     if (heavyCexInflow) {
@@ -1218,10 +1271,17 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   }
 
   // 6. 阴跌寻底（中低位弱势下行或无共振钝化）
+  const downtrendOiText = input.oiChange24hPct !== null
+    ? fmtPctSigned(input.oiChange24hPct)
+    : input.oiChange4hPct !== null
+      ? `4h ${fmtPctSigned(input.oiChange4hPct)}`
+      : input.oiChange1hPct !== null
+        ? `1h ${fmtPctSigned(input.oiChange1hPct)}`
+        : '变化未知';
   push(
     'perp',
     'supporting',
-    `[衍生品·支持] 价格处于 ${spanLabel} 分位 ${pct.toFixed(0)}%（24h ${fmtPctSigned(input.change24hPct ?? 0)}），${venuesText} 同集合按币 OI ${input.oiChange24hPct !== null ? fmtPctSigned(input.oiChange24hPct) : '钝化'}，尚未形成主升或轧空共振。`,
+    `[衍生品·支持] 价格处于 ${spanLabel} 分位 ${pct.toFixed(0)}%（${chg24Text}），${venuesText} 同集合按币 OI ${downtrendOiText}，尚未形成主升或轧空共振。`,
     'downtrend-base',
   );
   if (deepNegFunding && input.fundingRate8h !== null) {

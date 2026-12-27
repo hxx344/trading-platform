@@ -14,40 +14,34 @@ import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
 import { ApyxAlertsPanel } from './ApyxAlertsPanel.tsx';
 import { ApyxCharts } from './ApyxCharts.tsx';
+import type { FlashLoopStateView } from '../../src/apyx/flash-loop-engine.ts';
+import { DEFAULT_FLASH_LOOP_CONFIG } from '../../src/apyx/flash-loop-types.ts';
 import { ApyxDeployMemoryBackup } from './ApyxDeployMemoryBackup.tsx';
 import { ApyxOfflineEmergencyFallback } from './ApyxOfflineEmergencyFallback.tsx';
-import { EMPTY_DEPLOY_SESSION, type DeploySessionMemory } from './apyx-vault-deploy.ts';
+import { EMPTY_DEPLOY_SESSION, type DeploySessionMemory } from './apyx-deploy-types.ts';
 import {
-  clearFlashLoopBinding,
-  readFlashLoopBinding,
-  saveFlashLoopBinding,
-  subscribeFlashLoopBinding,
-  type FlashLoopVaultBinding,
-} from './apyx-flash-loop-binding.ts';
-import {
-  readVaultBinding,
-  subscribeVaultBinding,
-  type VaultBinding,
-} from './apyx-vault-binding.ts';
-import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
-import { LazyBoundary } from './LazyBoundary.tsx';
-import {
+  APYX_EXEC_BASE,
   APYX_FLASH_LOOP_BASE,
-  DEFAULT_FLASH_LOOP_CONFIG,
+  APYX_TABS,
+  apyxHref,
+  clearFlashLoopBinding,
+  EXEC_STATUS_LABELS,
+  EXEC_STATUS_TONES,
   FLASH_LOOP_BACKGROUND_POLL_MS,
   FLASH_LOOP_POLL_MS,
   FLASH_LOOP_STATUS_LABELS,
   FLASH_LOOP_STATUS_TONES,
-  type FlashLoopStateView,
-} from './apyx-flash-loop-form.ts';
-import {
-  APYX_EXEC_BASE,
-  APYX_TABS,
-  apyxHref,
-  EXEC_STATUS_LABELS,
-  EXEC_STATUS_TONES,
+  readFlashLoopBinding,
+  readVaultBinding,
+  saveFlashLoopBinding,
+  subscribeFlashLoopBinding,
+  subscribeVaultBinding,
   type ApyxTab,
-} from './apyx-exec-form.ts';
+  type FlashLoopVaultBinding,
+  type VaultBinding,
+} from './apyx-flash-loop-storage.ts';
+import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
 import {
   APYX_HISTORY_PATH,
   APYX_HISTORY_POLL_MS,
@@ -507,7 +501,7 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
   return <section className="panel apyx-panel" aria-label="Apyx 监控与执行" data-apyx>
     <div className="section-head apyx-head">
       <div>
-        <h2>Apyx</h2>
+        <h1>Apyx</h1>
       </div>
       <div className="apyx-head-right">
         <div className="apyx-health-strip" role="status" aria-label="数据源与执行状态">

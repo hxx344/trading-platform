@@ -100,8 +100,8 @@ export function Scenario({ plan }: { plan: DeskPlan }) {
           : '两所按等股数逐档取价。混合费用按 KORU 吃单、海力士挂单。'}
           假设退出时跨所中价收敛。负支出为收入。资金费缺标记价时采用盘口中价。</small>
         {q && <details><summary>参考成交均价及逐期资金费 · 至 {formatTimeUtc8(q.until)}</summary>
-          <div className="exdiv-table-wrap"><table className="data exdiv-table"><thead><tr><th>合约</th><th>股数</th><th>入场</th><th>反向</th></tr></thead>
-            <tbody>{q.prices.map(p => <tr key={p.leg}><td>{p.leg}</td><td>{p.buy ? '+' : '−'}{p.qty}</td><td>{formatUsdPrice(p.open)}</td><td>{formatUsdPrice(p.close)}</td></tr>)}</tbody></table></div>
+          <div className="exdiv-table-wrap"><table className="data exdiv-table"><thead><tr><th>合约</th><th className="exdiv-bg-num">股数</th><th className="exdiv-bg-num">入场</th><th className="exdiv-bg-num">反向</th></tr></thead>
+            <tbody>{q.prices.map(p => <tr key={p.leg}><td>{p.leg}</td><td className="exdiv-bg-num">{p.buy ? '+' : '−'}{p.qty}</td><td className="exdiv-bg-num">{formatUsdPrice(p.open)}</td><td className="exdiv-bg-num">{formatUsdPrice(p.close)}</td></tr>)}</tbody></table></div>
           <small>按各腿本期费率及周期不变外推，未来结算会变化。</small>
           <div className="bk-periods">{q.periods.map(p => <div key={p.at}>{formatTimeUtc8(p.at)} · {signed(p.cost)} · {p.projected ? '外推' : '本期'}<div className="muted">{p.legs.join(' · ')}</div></div>)}</div>
         </details>}
@@ -112,7 +112,7 @@ export function Scenario({ plan }: { plan: DeskPlan }) {
         {plan.maximumInput != null && <small className="muted">对应目标输入 {usd(plan.maximumInput)}，按两所参考价折股并向下对齐共同步长。</small>}
         {plan.stressIssue && <div className="exdiv-unverified-note">{plan.stressIssue}</div>}
         {!!plan.stress.length && <div className="exdiv-table-wrap"><table className="data exdiv-table bk-stress">
-          <thead><tr><th>KORU ↓ / 海力士 →</th><th>−2%</th><th>0%</th><th>+2%</th></tr></thead>
+          <thead><tr><th>KORU ↓ / 海力士 →</th><th className="exdiv-bg-num">−2%</th><th className="exdiv-bg-num">0%</th><th className="exdiv-bg-num">+2%</th></tr></thead>
           <tbody>{[...new Set(plan.stress.map(r => r.k))].map(k => <tr key={k}><th>{formatPct(k)}</th>
             {plan.stress.filter(r => r.k === k).map(r => <td key={r.h} className={Math.min(r.bg,r.ct) <= 0 ? 'bk-loss' : Math.min(r.bg,r.ct) === plan.worst ? 'bk-low' : 'bk-safe'}>
               {usd(r.bg, 0)}<br/>{usd(r.ct, 0)}</td>)}</tr>)}</tbody></table></div>}
@@ -138,9 +138,9 @@ export function Positions({ desk, now, blocked }: { desk: DeskView; now: number;
       <small className="muted">{p.makerVenue ? `退出按${executionRoute(p.makerVenue)}估算，假设挂单全部成交。` : p.exit == null ? '退出估算待核。' : '退出按当前反向深度和 Taker 费估算。'}
         净额不含账户资金费及现金股息。继续持有假设现有费率和周期不变。</small>
       {p.rows.length > 0 && <div className="exdiv-table-wrap"><table className="data exdiv-table">
-        <thead><tr><th>场所 / 账户</th><th>合约</th><th>净股数</th><th>均价</th><th>中价</th><th>浮盈</th><th>退出毛盈亏</th></tr></thead>
-        <tbody>{p.rows.map(r => <tr key={r.venue + r.account + r.symbol}><td>{r.venue} · {r.account}</td><td>{r.symbol}</td><td>{formatShares(r.qty)}</td>
-          <td>{formatUsdPrice(r.avg)}</td><td>{fresh && p.floating != null ? formatUsdPrice(r.mid) : '—'}</td><td>{fresh && p.floating != null ? signed(r.pnl) : '—'}</td><td>{fresh && p.exit != null ? signed(r.exitPnl) : '—'}</td></tr>)}</tbody>
+        <thead><tr><th>场所 / 账户</th><th>合约</th><th className="exdiv-bg-num">净股数</th><th className="exdiv-bg-num">均价</th><th className="exdiv-bg-num">中价</th><th className="exdiv-bg-num">浮盈</th><th className="exdiv-bg-num">退出毛盈亏</th></tr></thead>
+        <tbody>{p.rows.map(r => <tr key={r.venue + r.account + r.symbol}><td>{r.venue} · {r.account}</td><td>{r.symbol}</td><td className="exdiv-bg-num">{formatShares(r.qty)}</td>
+          <td className="exdiv-bg-num">{formatUsdPrice(r.avg)}</td><td className="exdiv-bg-num">{fresh && p.floating != null ? formatUsdPrice(r.mid) : '—'}</td><td className="exdiv-bg-num">{fresh && p.floating != null ? signed(r.pnl) : '—'}</td><td className="exdiv-bg-num">{fresh && p.exit != null ? signed(r.exitPnl) : '—'}</td></tr>)}</tbody>
       </table></div>}
       <div className="exdiv-bg-panel-head"><strong>现金股息对账</strong><span>{s?.note ?? '快照前后 24 小时核对账户流水'}</span></div>
       {s && <>
@@ -149,9 +149,9 @@ export function Positions({ desk, now, blocked }: { desk: DeskView; now: number;
           <span>差额 {s.received != null && s.expected != null ? signed(s.received - s.expected) : '—'}</span><span>账户资金费净收 {signed(s.funding)}</span></div>
         <small className="muted">自快照前 24 小时至 {formatTimeUtc8(s.checked)} · 可包含同合约外仓，不并入模块交易净额。未列明现金股息的流水须人工核对。</small>
         <details><summary>最近 {s.bills.length} 笔相关流水</summary>
-          <div className="exdiv-table-wrap"><table className="data exdiv-table"><thead><tr><th>时间 UTC+8</th><th>场所 / 账户</th><th>合约</th><th>类型</th><th>金额</th><th>流水号</th></tr></thead>
+          <div className="exdiv-table-wrap"><table className="data exdiv-table"><thead><tr><th>时间 UTC+8</th><th>场所 / 账户</th><th>合约</th><th>类型</th><th className="exdiv-bg-num">金额</th><th>流水号</th></tr></thead>
           <tbody>{s.bills.map((b,i) => <tr key={i}><td>{formatTimeUtc8(b.time)}</td><td>{b.venue} · {b.account}</td><td>{b.symbol}</td>
-            <td>{b.kind === 'funding' ? '资金费' : b.kind === 'dividend' ? '现金股息' : '待核'}</td><td>{signed(b.amount, 6)}</td><td>{b.id}</td></tr>)}</tbody></table></div></details>
+            <td>{b.kind === 'funding' ? '资金费' : b.kind === 'dividend' ? '现金股息' : '待核'}</td><td className="exdiv-bg-num">{signed(b.amount, 6)}</td><td className="exdiv-mono-cell">{b.id}</td></tr>)}</tbody></table></div></details>
       </>}
     </div>
   </section>;

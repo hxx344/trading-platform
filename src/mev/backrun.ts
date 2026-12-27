@@ -9,7 +9,7 @@ import {
 import type { BuilderEndpointResult } from '../eth/builder-client.ts';
 import { sanitizeEthError } from '../eth/endpoints.ts';
 import type { EthFetchImpl } from '../eth/http-pool.ts';
-import type { Hex } from './codec.ts';
+import { toQuantity, type Hex } from './codec.ts';
 import { BALANCER_V2_VAULT, UNISWAP_V4_POOL_MANAGER, WETH, type TokenInfo } from './chain.ts';
 import { cyclesTouchingPools, selectFlashSource, type Cycle } from './cycles.ts';
 import { bestSize, COINBASE_BRIBE_GAS_OVERHEAD, estimateCosts, executeData } from './simulate.ts';
@@ -156,7 +156,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           operator: ctx.operator,
           cycle,
           deadlineBlock: BigInt(targetBlock + Math.max(0, settings.bundleBlockSpan - 1)),
-          block: 'latest',
+          block: toQuantity(head.number),
           flashSource,
         };
         const { best } = await bestSize(ctx.rpc, target, startUsd, start.decimals, settings.maxNotionalUsd);

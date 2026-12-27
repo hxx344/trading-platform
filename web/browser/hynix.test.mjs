@@ -281,4 +281,69 @@ test('跨所同合约抵扣：纯跨所显示正常无单所敞口、混合持�
     await visibleText(bnRow, /Variational（会话失效）/);
   }
 });
+
+test('P1-3 / P2-4：顶部账户摘要条、按数量平仓与本地追价动态 .per-leg、调平及下单预览 1s 倒计时与过期禁用（未决重核豁免）', async t => {
+  const { page } = await desk(t);
+  const strip = page.locator('#hynixAccountStrip');
+  await strip.waitFor();
+  await visibleText(strip, /执行账户[\s\S]*可用保证金 \/ 权益[\s\S]*—[\s\S]*持仓浮盈亏[\s\S]*—[\s\S]*资金费[\s\S]*—/);
+  assert.equal(await page.locator('.hynix-page [style]').count(), 0, '零内联 style');
+
+  // 默认等金额开仓+市价：无 .per-leg；切本地追价或按数量平仓：挂载 .per-leg
+  const legInputs = page.locator('.execution-leg-inputs');
+  assert.equal(await legInputs.evaluate(el => el.classList.contains('per-leg')), false);
+  await page.locator('#hynixLeadType button[data-value="local-chase"]').click();
+  assert.equal(await legInputs.evaluate(el => el.classList.contains('per-leg')), true, '本地追价挂载 .per-leg');
+  await page.locator('#hynixLeadType button[data-value="market"]').click();
+  assert.equal(await legInputs.evaluate(el => el.classList.contains('per-leg')), false);
+  await page.locator('#hynixAction button[data-value="close"]').click();
+  assert.equal(await legInputs.evaluate(el => el.classList.contains('per-leg')), true, '按数量平仓挂载 .per-leg');
+
+  // 1) 调平预览 1s 倒计时、<=5s 琥珀色与过期禁用 #hynixRebalanceConfirm
+  await page.route('**/api/preview', async route => {
+    const resp = await route.fetch();
+    const body = await resp.json();
+    body.expiresAt = (await page.evaluate(() => Date.now())) + 8_000;
+    return json(route, body);
+  });
+  await page.locator('[data-hynix-rebalance="binance:reduce"]').click();
+  const rebConfirm = page.locator('#hynixRebalanceConfirm');
+  await rebConfirm.waitFor();
+  const rebTimer = page.locator('#hynixRebalancePreview [role="timer"]');
+  await visibleText(rebTimer, /剩余 [678]s/);
+  assert.equal(await rebTimer.evaluate(el => el.classList.contains('warning')), false);
+  assert.equal(await rebConfirm.isDisabled(), false);
+  await page.clock.fastForward(4_000);
+  await visibleText(rebTimer, /剩余 [1-5]s/);
+  assert.equal(await rebTimer.evaluate(el => el.classList.contains('warning')), true, '<=5s 琥珀色告警类');
+  await page.clock.fastForward(5_000);
+  await visibleText(rebTimer, /已过期/);
+  assert.equal(await rebConfirm.isDisabled(), true, '过期后禁用调平确认钮');
+  assert.equal(await rebConfirm.getAttribute('title'), '预览已过期，请返回重新生成预览');
+  await page.locator('#hynixRebalancePreview').getByRole('button', { name: '取消' }).click();
+  await rebConfirm.waitFor({ state: 'detached' });
+
+  // 2) 双腿下单预览过期禁用 #hynixConfirmBtn，但原号未决重核态（unknown）过期仍保持可点
+  await page.locator('#hynixAction button[data-value="open"]').click();
+  await page.locator('#hynixNotional').fill('1000');
+  await page.locator('#hynixPreviewBtn').click();
+  const orderConfirm = page.locator('#hynixConfirmBtn');
+  await orderConfirm.waitFor();
+  await visibleText(page.locator('#hynixPreview [role="timer"]'), /剩余 [678]s/);
+  await page.clock.fastForward(9_000);
+  assert.equal(await orderConfirm.isDisabled(), true, '双腿预览过期后禁用 #hynixConfirmBtn');
+  assert.equal(await orderConfirm.getAttribute('title'), '预览已过期，请返回重新生成预览');
+  await page.locator('#hynixPreview').getByRole('button', { name: '返回修改参数' }).click();
+
+  // 模拟确认请求网络中断进入 unknown 原号重核态，随后时间推进至过期，按钮仍不禁用
+  await page.route('**' + tradeRequestWritePath('/api/confirm'), route => route.abort('connectionreset'), { times: 1 });
+  await page.locator('#hynixPreviewBtn').click();
+  await orderConfirm.waitFor();
+  await orderConfirm.click();
+  await page.getByRole('dialog', { name: '确认实盘执行' }).getByRole('button', { name: '确定发送' }).click();
+  await visibleText(page.locator('#hynixPreview'), /上次确认没有收到应答/);
+  await page.clock.fastForward(10_000);
+  assert.equal(await orderConfirm.isDisabled(), false, '原号未决重核态即使过期也不禁用确认钮');
+  assert.equal(await orderConfirm.getAttribute('title'), null);
+});
 });

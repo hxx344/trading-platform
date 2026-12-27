@@ -4,7 +4,7 @@ import { SCAN_HISTORY_MS, parseChainArbScan } from '../../src/chain-arb/scan-mod
 import { chainArbQuery } from '../src/chain-arb/chain-arb-form.ts';
 import { ALL_SCAN_VENUES, DEFAULT_BACKGROUND_SETTINGS } from '../../src/chain-arb/background-model.ts';
 import { backgroundBands, backgroundDraft, initialScanForm, readTimedScan, reviewScanRow, saveBackgroundDraft, scanBands,
-  scanQuery, toggleScanVenue, venueScanForm } from '../src/chain-arb/chain-arb-scan-form.ts';
+  scanQuery, scanSaveBlocker, toggleScanVenue, venueScanForm } from '../src/chain-arb/chain-arb-scan-form.ts';
 
 test('an all-chain scan needs no token identifiers and normalizes budgets, fees and explicit extra costs', () => {
   const { path, input } = scanQuery({ ...initialScanForm, amount: ' 2345.00 ', perpCosts: '0.9' });
@@ -242,4 +242,11 @@ test('P1-19 取消勾选交易所同时清理该所自定义费率，保存时�
     venues: ['binance'],
     fees: { binance: { spotFeeBps: 'bad', perpFeeBps: '4' } },
   }), /费率/);
+});
+
+test('P2-13 后台扫描保存按钮：未改参、保存中或版本冲突时返回阻断原因，改参就绪时返回 null', () => {
+  assert.equal(scanSaveBlocker({ changed: false, saving: false, conflict: false }), '尚未修改扫描设置');
+  assert.equal(scanSaveBlocker({ changed: true, saving: true, conflict: false }), '正在保存扫描设置');
+  assert.match(scanSaveBlocker({ changed: true, saving: false, conflict: true }) ?? '', /载入最新设置/);
+  assert.equal(scanSaveBlocker({ changed: true, saving: false, conflict: false }), null);
 });

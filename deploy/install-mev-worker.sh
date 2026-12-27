@@ -434,9 +434,9 @@ node_supported() {
   local bin=$1 ver major minor
   [[ -x "$bin" ]] || return 1
   ver=$("$bin" -v 2>/dev/null || true)
-  [[ "$ver" =~ ^v([0-9]+)\.([0-9]+)\. ]] || return 1
-  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
-  (( major > 24 || (major == 24 && minor >= 15) ))
+  [[ "$ver" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || return 1
+  major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]}))
+  (( major == 24 && minor >= 15 ))
 }
 
 NODE_BIN=''

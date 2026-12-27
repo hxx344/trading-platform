@@ -789,7 +789,13 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
           <button type="button" className="button secondary" disabled={busy} onClick={() => void handleStart('observe')}>
             <Play size={14} aria-hidden="true" /> 启动观察
           </button>
-          <button type="button" className="button primary" disabled={busy || !canStartLive} onClick={() => void handleStart('live')}>
+          <button
+            type="button"
+            className="button primary"
+            disabled={busy || !canStartLive}
+            title={!canStartLive ? `实盘未就绪：${effectiveBlockers.join('；')}` : busy ? '当前有操作进行中' : undefined}
+            onClick={() => void handleStart('live')}
+          >
             <Play size={14} aria-hidden="true" /> 启动实盘
           </button>
         </> : <>
@@ -1260,7 +1266,13 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               载入最新 v{state.configRevision}
             </button>
           ) : null}
-          <button type="button" className="button primary" disabled={busy || !draftState.dirty} onClick={() => void handleSaveConfig()}>
+          <button
+            type="button"
+            className="button primary"
+            disabled={busy || !draftState.dirty}
+            title={!draftState.dirty ? '参数未修改' : busy ? '当前有操作进行中' : undefined}
+            onClick={() => void handleSaveConfig()}
+          >
             <Save size={14} aria-hidden="true" /> 保存参数
           </button>
         </div>

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { test } from 'node:test';
 import { createSettlementCollector } from '../src/monitor/settlement-collector.ts';
-import { DAY, openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
+import { blankCheckpoint, DAY, openSettlementStore, SETTLEMENT_BUSY_TIMEOUT_MS, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
 import { openPerpetualCache, PERPETUAL_CACHE_FILE } from '../src/monitor/perpetual-cache.ts';
 import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
 import { createPerpetualFundingReader } from '../src/vendor/perpetual-funding-reader.mjs';
@@ -237,3 +237,37 @@ test('首段空读不当作成功，仍能接入更早历史；已知上市日�
     assert.equal(service.progress()!.archive!.get(market.id)!.state, 'unavailable');
   } finally { await service.stop(); store.close(); }
 });
+
+test('P2-2: settlement-store 执行空闲 WAL 检查点与 10 分钟定时检查点后 PRAGMA busy_timeout 恒为 25ms', t =>
+  withTempDir('tp-settlement-checkpoint-', async dir => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const store = openSettlementStore(join(dir, SETTLEMENT_FILE));
+    try {
+      assert.equal(SETTLEMENT_BUSY_TIMEOUT_MS, 25);
+      assert.equal(store.pragmaSummary().busyTimeoutMs, 25);
+      assert.equal(store.pragmaSummary().journalSizeLimitBytes, 4_194_304);
+
+      const cp = { ...blankCheckpoint(), from: NOW - HOUR, to: NOW };
+      const committed = store.commit(
+        { id: 0, identity: 'binance:BTCUSDT:USDT', listedAt: null, host: 'binance' },
+        cp,
+        [{ time: NOW - HOUR, rate: 0.0001 }, { time: NOW, rate: 0.0002 }],
+        NOW,
+      );
+      const manualRes = store.checkpointPassive();
+      assert.equal(manualRes.ok, true);
+      assert.ok(manualRes.logFrames > 0 && manualRes.checkpointedFrames === manualRes.logFrames, '须实际进入空闲 TRUNCATE 检查点分支');
+      assert.equal(store.pragmaSummary().busyTimeoutMs, 25, '手动检查点后 busy_timeout 须恢复为 25ms 而非 2000ms');
+
+      store.commit(
+        { id: committed.id, identity: 'binance:BTCUSDT:USDT', listedAt: null, host: 'binance' },
+        { ...committed.state, to: NOW + HOUR },
+        [{ time: NOW + HOUR, rate: 0.0003 }],
+        NOW + HOUR,
+      );
+      t.mock.timers.tick(10 * 60_000);
+      assert.equal(store.pragmaSummary().busyTimeoutMs, 25, '10 分钟定时检查点后 busy_timeout 仍须保持 25ms');
+    } finally {
+      store.close();
+    }
+  }));

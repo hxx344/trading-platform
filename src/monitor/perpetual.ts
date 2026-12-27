@@ -31,6 +31,7 @@ import { createPerpetualAlertService, type OpportunityNotifications } from '../v
 import type { PerpetualAlertStore } from '../vendor/perpetual-alert-store.mjs';
 import { randomUUID } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
+import { markImmutableView } from '../read-view-server.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants as zlibConstants, createGzip } from 'node:zlib';
 import type { ModuleSse } from '../module-routes.ts';
@@ -70,6 +71,7 @@ import { MAX_FUTURE_MS, PERPETUAL_STALE_MS, createPerpetualChangedPatch, perpetu
 
 /** A reader whose unsent frames pass this is dropped (the workbench's limit). */
 export const PERPETUAL_CLIENT_BACKLOG = 4_000_000;
+export const PERPETUAL_SNAPSHOT_CACHE_TTL_MS = 1_000;
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
 
 export interface PerpetualSummary {
@@ -90,7 +92,7 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
   /** M-5a: the depth / exit / FX reads' venues (tests and the local preview stand in for them). */
   execution?: Pick<PerpetualExecutionOptions, 'fetchImpl' | 'WebSocketImpl' | 'maxMarkets' | 'cacheMs'>;
   /** Bounded background 20k+ depth verification cadence (tests override for deterministic ticks). */
-  depthVerify?: { intervalMs?: number };
+  depthVerify?: { intervalMs?: number; timeoutMs?: number };
   /** M-5b1: the market-metrics reads' venues (tests and the local preview stand in for them) and the scheduler tick. */
   metrics?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; intervalMs?: number };
   /** M-5b2: the settled-funding history reads' venues (tests and the local preview stand in for them). */
@@ -175,6 +177,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let healthEventId = 0;
   let quotesVer = 0;
   let liveQuotesCache: { version: number; booksAfter: number; builtAt: number; validUntil: number; quotes: PerpetualQuote[] } | null = null;
+  let snapshotCache: { version: number; sequence: number; streamId: string; running: boolean; builtAt: number; validUntil: number; snapshot: PerpetualSnapshot } | null = null;
   const healthEvents: { id: number; exchange: string; at: number; reason: string }[] = [];
   function receive(event: FeedEvent): void {
     switch (event.type) {
@@ -186,7 +189,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
         quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
-        quotesVer++; liveQuotesCache = null;
+        quotesVer++; liveQuotesCache = null; snapshotCache = null;
         break;
       case 'catalog': {
         if (event.first) assembling.set(event.exchange, new Map());
@@ -197,7 +200,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           catalogs.set(event.exchange, group);
           assembling.delete(event.exchange);
           archive?.catalog(event.exchange, group);
-          quotesVer++; liveQuotesCache = null;
+          quotesVer++; liveQuotesCache = null; snapshotCache = null;
         }
         break;
       }
@@ -215,7 +218,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           quotes.set(key, quote); if (clients.size) publishDirty.add(key);
         }
         for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); fundingTimes.delete(key); deadMarks.delete(key); if (clients.size) publishDirty.add(key); }
-        if (event.quotes.length || event.removed.length) { quotesVer++; liveQuotesCache = null; }
+        if (event.quotes.length || event.removed.length) { quotesVer++; liveQuotesCache = null; snapshotCache = null; }
         break;
       case 'invalidate': {
         let changed = false;
@@ -234,15 +237,19 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           deadMarks.set(key, invalidatedMarkAt);
           changed = true;
         }
-        if (changed) { quotesVer++; liveQuotesCache = null; }
+        if (changed) { quotesVer++; liveQuotesCache = null; snapshotCache = null; }
         break;
       }
       case 'venues': {
         feedHealth = event.health;
         let onlineChanged = event.venues.length !== states.size;
+        let venueMetaChanged = onlineChanged;
         for (const venue of event.venues) {
           const previous = states.get(venue.id);
           if (!previous || previous.online !== venue.online) onlineChanged = true;
+          if (!previous || previous.online !== venue.online || previous.error !== venue.error || previous.marketCount !== venue.marketCount) {
+            venueMetaChanged = true;
+          }
           if (previous && (previous.online !== venue.online || previous.error !== venue.error)) {
             healthEvents.unshift({ id: ++healthEventId, exchange: venue.id, at: clock(), reason: venue.error ?? (venue.online ? '连接已建立' : '连接已关闭') });
           }
@@ -250,6 +257,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         healthEvents.length = Math.min(60, healthEvents.length);
         states = new Map(event.venues.map(state => [state.id, state])); connectionCount = event.connections;
         if (onlineChanged) { quotesVer++; liveQuotesCache = null; }
+        if (venueMetaChanged) snapshotCache = null;
         break;
       }
     }
@@ -260,13 +268,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     depthVerifyService.reset();
     feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); deadMarks.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
-    quotesVer++; liveQuotesCache = null;
+    quotesVer++; liveQuotesCache = null; snapshotCache = null;
   }
   let running = false, sequence = 0, streamId = randomUUID();
   let legReads: AbortController;
   // A new one per start: stop() aborts its controller for good (the workbench's service is never restarted).
-  let execution: Pick<PerpetualExecutionService, 'fx' | 'depth' | 'exit' | 'stop'> | null = null;
-  let bgBooksReader: ((legs: [PerpetualQuote, PerpetualQuote]) => Promise<MarketDepthResult[] | null>) | null = null;
+  let execution: (Pick<PerpetualExecutionService, 'depth' | 'exit' | 'stop'> & {
+    fx(signal?: AbortSignal): Promise<PerpetualFxSnapshot>;
+  }) | null = null;
+  let bgBooksReader: ((legs: [PerpetualQuote, PerpetualQuote], signal?: AbortSignal) => Promise<MarketDepthResult[] | null>) | null = null;
   async function inspect<T>(read: (service: NonNullable<typeof execution>) => Promise<T>): Promise<T> {
     if (!execution) throw new PerpetualInspectionError(503, '合约价差采集未运行，开启后再查询盘口');
     try { return await read(execution); }
@@ -345,11 +355,12 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     getLiveQuotes: () => monitor.liveQuotes(),
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     getMarket,
-    readBackgroundBooks: legs => bgBooksReader ? bgBooksReader(legs) : Promise.resolve(null),
-    readFx: () => execution ? captureFx(execution.fx()).catch(() => null) : Promise.resolve(null),
+    readBackgroundBooks: (legs, signal) => bgBooksReader ? bgBooksReader(legs, signal) : Promise.resolve(null),
+    readFx: signal => execution ? captureFx(execution.fx(signal)).catch(() => null) : Promise.resolve(null),
     clock,
     shouldDeferAuxiliary: isAuxiliaryDeferred,
     ...(options.depthVerify?.intervalMs ? { intervalMs: options.depthVerify.intervalMs } : {}),
+    ...(options.depthVerify?.timeoutMs ? { timeoutMs: options.depthVerify.timeoutMs } : {}),
   });
   // Both book sides must still belong to current, connected subscriptions. Display quotes may remain after one
   // contract's socket was lost while the venue's other sockets are still online.
@@ -412,9 +423,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   }
   let broadcastTimer: ReturnType<typeof setInterval> | undefined;
 
-  function snapshotMetadata(): Omit<PerpetualSnapshot, 'quotes'> {
-    const now = clock();
+  function snapshotMetadataWithBounds(now = clock()): { meta: Omit<PerpetualSnapshot, 'quotes'>; validUntil: number } {
     const isFresh = (time: number | undefined) => Number.isFinite(time) && time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS;
+    let validUntil = Infinity;
+    const bound = (edge: number) => { if (edge > now && edge < validUntil) validUntil = edge; };
+    const observeTime = (time: number | undefined) => {
+      if (!Number.isFinite(time)) return;
+      if (time! >= now - staleAfterMs && time! <= now + MAX_FUTURE_MS) bound(time! + staleAfterMs + 1);
+      else if (time! > now + MAX_FUTURE_MS) bound(time! - MAX_FUTURE_MS);
+    };
     const counts = new Map<string, { all: number; fresh: number; freshBook: number; staleBook: number; missingBook: number }>();
     for (const quote of quotes.values()) {
       let own = counts.get(quote.exchange);
@@ -423,7 +440,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         counts.set(quote.exchange, own);
       }
       own.all++;
-      const book = (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid! && Number.isFinite(quote.bidAskAt) && quote.bidAskAt! <= now + MAX_FUTURE_MS;
+      const hasBookPrices = (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid!;
+      if (hasBookPrices) observeTime(quote.bidAskAt);
+      if ((quote.mark ?? 0) > 0) observeTime(quote.markAt);
+      const book = hasBookPrices && Number.isFinite(quote.bidAskAt) && quote.bidAskAt! <= now + MAX_FUTURE_MS;
       if (book) { if (isFresh(quote.bidAskAt)) own.freshBook++; else own.staleBook++; } else own.missingBook++;
       if ((book && isFresh(quote.bidAskAt)) || ((quote.mark ?? 0) > 0 && isFresh(quote.markAt))) own.fresh++;
     }
@@ -442,11 +462,42 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         lastMessageAt: state.lastMessageAt, error: state.error,
       });
     }
-    return { schemaVersion: 1, monitorId: 'perpetual', streamId, sequence, status: liveCount === states.size && liveCount > 0 ? 'live' : liveCount ? 'partial' : quotes.size ? 'snapshot' : running ? 'connecting' : 'unavailable', generatedAt: now, staleAfterMs, exchanges: exchangeViews, storageError: null };
+    return {
+      meta: { schemaVersion: 1, monitorId: 'perpetual', streamId, sequence, status: liveCount === states.size && liveCount > 0 ? 'live' : liveCount ? 'partial' : quotes.size ? 'snapshot' : running ? 'connecting' : 'unavailable', generatedAt: now, staleAfterMs, exchanges: exchangeViews, storageError: null },
+      validUntil,
+    };
+  }
+
+  function snapshotMetadata(): Omit<PerpetualSnapshot, 'quotes'> {
+    return snapshotMetadataWithBounds().meta;
   }
 
   function snapshot(): PerpetualSnapshot {
-    return { ...snapshotMetadata(), quotes: [...quotes.values()] };
+    const now = clock();
+    if (
+      snapshotCache
+      && snapshotCache.version === quotesVer
+      && snapshotCache.sequence === sequence
+      && snapshotCache.streamId === streamId
+      && snapshotCache.running === running
+      && now >= snapshotCache.builtAt
+      && now - snapshotCache.builtAt < PERPETUAL_SNAPSHOT_CACHE_TTL_MS
+      && now < snapshotCache.validUntil
+    ) {
+      return snapshotCache.snapshot;
+    }
+    const { meta, validUntil } = snapshotMetadataWithBounds(now);
+    const built = markImmutableView<PerpetualSnapshot>({ ...meta, quotes: [...quotes.values()] });
+    snapshotCache = {
+      version: quotesVer,
+      sequence,
+      streamId,
+      running,
+      builtAt: now,
+      validUntil,
+      snapshot: built,
+    };
+    return built;
   }
 
   function broadcast(): void {
@@ -518,7 +569,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       if (running) return;
       legReads = new AbortController();
       running = true;
-      quotesVer++; liveQuotesCache = null;
+      quotesVer++; liveQuotesCache = null; snapshotCache = null;
       const generation = ++feedRun;
       const subscribe = remote?.subscribe ?? feed!.subscribe;
       unsubscribe = subscribe(event => { if (running && generation === feedRun) receive(event); }, () => { if (running && generation === feedRun) disconnected(); });
@@ -529,12 +580,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const remoteExec = remote ? remote.execution((exchange, symbol) => quotes.get(`${exchange}:${symbol}`)) : null;
       execution = remoteExec ?? localExec;
       bgBooksReader = remoteExec
-        ? (legs => remoteExec.backgroundBooks ? remoteExec.backgroundBooks(legs) : Promise.resolve(null))
-        : (legs => {
+        ? ((legs, signal) => remoteExec.backgroundBooks ? remoteExec.backgroundBooks(legs, signal) : Promise.resolve(null))
+        : ((legs, signal) => {
           if (!legs[0].historyIdentity || !legs[1].historyIdentity) {
             return Promise.resolve([{ reason: '合约目录尚未确认，稍后重试' }, { reason: '合约目录尚未确认，稍后重试' }]);
           }
-          return localExec!.backgroundBooks(legs.map(leg => ({ exchange: leg.exchange, symbol: leg.symbol, identity: leg.historyIdentity! })));
+          return (localExec!.backgroundBooks as (keys: { exchange: string; symbol: string; identity: string }[], signal?: AbortSignal) => Promise<MarketDepthResult[]>)(
+            legs.map(leg => ({ exchange: leg.exchange, symbol: leg.symbol, identity: leg.historyIdentity! })),
+            signal,
+          );
         });
       marketMetrics.start(); fundingHistory.start(); priceHistory.start(); quality.start(); depthVerifyService.start();
       // A pending import is merged before the paper service starts (the merge starts the rebuilt one); a merge still running
@@ -593,7 +647,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
       quotes.clear(); bookTimes.clear(); fundingTimes.clear(); deadMarks.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity; lastFx = null;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
-      quotesVer++; liveQuotesCache = null;
+      quotesVer++; liveQuotesCache = null; snapshotCache = null;
     },
     snapshot,
     alerts: opportunityAlerts.view,

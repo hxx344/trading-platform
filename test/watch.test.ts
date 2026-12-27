@@ -5,12 +5,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SIGNATURE_HEADER, createWatch, heartbeatBody, heartbeatSignature, parseWatchConfig, parseWatchSecret, watchLoop } from '../src/service/watch.ts';
-import { parseSenderFile, planWatch } from '../src/service/watch-config.ts';
+import { readBounded } from '../src/service/handoff-file.ts';
+import { parseSenderFile, planWatch, readSender } from '../src/service/watch-config.ts';
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 
 const TOKEN = 'watch-test-token-0123456789abcdefghij';
@@ -174,4 +175,60 @@ test('开启与关闭：只动 watch 两处，其余原样；不带令牌时沿�
   const off = planWatch(on, 'off');
   assert.deepEqual([off.config, off.secrets, off.changed, off.url], [existing.config, existing.secrets, true, null]);
   assert.equal(planWatch(existing, 'off').changed, false);
+});
+
+test('P2-9: readSender 复用 readBounded 并强制校验非符号链接、nlink===1、16KiB 上限及 root/0600 权限且错误不泄密', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-watch-sender-'));
+  try {
+    // 1) Missing file preserves operator hint.
+    assert.throws(() => readSender(join(dir, 'missing')), /没有找到工作台心跳推送端的配置.*请改用 --watch-url 与 --watch-token/);
+
+    // 2) Valid sender file under root (uid=0, mode=0600, nlink=1) succeeds via real readBounded.
+    const sender = join(dir, 'sender');
+    writeFileSync(sender, `HEARTBEAT_URL=${URL_}\nHEARTBEAT_TOKEN=${TOKEN}\n`);
+    const withStat = (uid: number, mode: number) => (p: string, limit: number, check?: (stat: Stats) => void) =>
+      readBounded(p, limit, st => check?.(Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid, mode })));
+    assert.deepEqual(readSender(sender, { currentUid: 0, read: withStat(0, 0o100600) }), { url: URL_, token: TOKEN });
+
+    // 3) Root mode rejects non-root owner or permissions wider/different than 0600, without leaking TOKEN.
+    for (const [uid, mode, label] of [
+      [1000, 0o100600, 'non-root uid'],
+      [0, 0o100644, 'world-readable 0644'],
+      [0, 0o100640, 'group-readable 0640'],
+      [0, 0o100700, 'executable 0700'],
+    ] as const) {
+      assert.throws(
+        () => readSender(sender, { currentUid: 0, read: withStat(uid, mode) }),
+        (err: unknown) => err instanceof Error && /须为 root 所有且权限为 0600/.test(err.message) && !err.message.includes(TOKEN),
+        label,
+      );
+    }
+
+    // 4) Multiple hard links (real NTFS/POSIX linkSync -> nlink === 2) rejected.
+    const hardLink = join(dir, 'sender-hardlink');
+    linkSync(sender, hardLink);
+    assert.throws(
+      () => readSender(sender, { currentUid: 1000 }),
+      (err: unknown) => err instanceof Error && /硬链接数须为 1/.test(err.message) && !err.message.includes(TOKEN),
+    );
+    rmSync(hardLink);
+
+    // 5) Symlink / junction rejected before open.
+    const subDir = join(dir, 'sub');
+    const linkPath = join(dir, 'sender-link');
+    mkdirSync(subDir);
+    symlinkSync(subDir, linkPath, 'junction');
+    assert.throws(() => readSender(linkPath, { currentUid: 0 }), /是符号链接/);
+    assert.throws(() => readSender(subDir, { currentUid: 0 }), /不是普通文件/);
+
+    // 6) Oversized (> 16 KiB) sender file rejected by readBounded.
+    const huge = join(dir, 'huge-sender');
+    writeFileSync(huge, `HEARTBEAT_URL=${URL_}\nHEARTBEAT_TOKEN=${TOKEN}\n#${'x'.repeat(16 * 1024 + 64)}\n`);
+    assert.throws(
+      () => readSender(huge, { currentUid: 1000 }),
+      (err: unknown) => err instanceof Error && /超过 16384 字节/.test(err.message) && !err.message.includes(TOKEN),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

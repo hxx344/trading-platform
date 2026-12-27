@@ -673,7 +673,16 @@ export function openMev(source: MevSource, dir: string, options: MevOptions, hoo
     tradeRequestStatus(operation, requestId, subject) {
       const requests = engine?.requests ?? deploymentRequests;
       if (shut || (!requests && requestsUnavailable)) return { state: 'unavailable' };
-      const result = requests?.status(operation, requestId, subject) ?? { state: 'unknown' };
+      let result: TradeRequestResolution;
+      try {
+        result = requests?.status(operation, requestId, subject) ?? { state: 'unknown' };
+      } catch {
+        result = { state: 'unavailable' };
+      }
+      if (operation === 'live-stop' && (result.state === 'unknown' || result.state === 'unavailable')) {
+        const fallback = stopReceipts.pendingStatus(requestId, subject);
+        if (fallback.state === 'accepted' || result.state === 'unknown') result = fallback;
+      }
       if (result.state !== 'accepted') return result;
       if (result.receipt.reference.kind === 'mev-deployment' && result.result.state === 'available' && wallet) {
         let proof = record(result.result.value);

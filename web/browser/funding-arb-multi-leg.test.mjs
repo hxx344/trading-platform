@@ -6,6 +6,8 @@ import { fundingArbHttp, fundingArbViews } from '../../src/funding-arb/http.ts';
 import {
   EMPTY_MULTI_LEG_HISTORY_META,
   MULTI_LEG_SCORE_WEIGHTS,
+  multiLegPositive,
+  multiLegWatchReason,
   normalizeMultiLegQuery,
   parseMultiLegSearchParams,
 } from '../../src/funding-arb/multi-leg-types.ts';
@@ -94,6 +96,7 @@ function buildFixtureCandidates(query) {
       holdingHours: query.holdingHours,
       grossFundingUsd: 66.58 * capScale,
       expectedNetUsd: 48.58 * capScale,
+      conservativeNetUsd: 48.58 * capScale,
       holdingReturnPct: 0.59,
     },
     wear: {
@@ -322,6 +325,7 @@ function buildFixtureCandidates(query) {
       ...row4Dual.yield,
       netRoeAnn: null,
       expectedNetUsd: null,
+      conservativeNetUsd: null,
       holdingReturnPct: null,
     },
     wear: {
@@ -445,7 +449,10 @@ function buildFixtureCandidates(query) {
 
 function buildMultiLegResponse(rawQuery, clock) {
   const q = normalizeMultiLegQuery(rawQuery);
-  const filtered = buildFixtureCandidates(q);
+  const all = buildFixtureCandidates(q);
+  const qualified = all.filter(row => multiLegWatchReason(row) === null);
+  const positive = all.filter(multiLegPositive);
+  const filtered = q.screen === 'all' ? all : q.screen === 'qualified' ? qualified : positive;
   return {
     generatedAt: clock,
     capturedAt: clock - 1_500,
@@ -456,10 +463,14 @@ function buildMultiLegResponse(rawQuery, clock) {
     historyMeta: { ...EMPTY_MULTI_LEG_HISTORY_META, persisted: true, legSeriesCount: 16 },
     query: q,
     kpi: {
-      totalCandidates: filtered.length,
-      count4Leg: filtered.filter(r => r.legCount === 4).length,
-      count6Leg: filtered.filter(r => r.legCount === 6).length,
-      count8Leg: filtered.filter(r => r.legCount === 8).length,
+      totalCandidates: all.length,
+      qualifiedCount: qualified.length,
+      positiveCount: positive.length,
+      bestConservativeNetUsd: qualified[0]?.yield.conservativeNetUsd ?? null,
+      bestConservativeLabel: qualified[0]?.symbols.join(' + ') ?? null,
+      count4Leg: all.filter(r => r.legCount === 4).length,
+      count6Leg: all.filter(r => r.legCount === 6).length,
+      count8Leg: all.filter(r => r.legCount === 8).length,
       bestNetRoeAnn: filtered.find(r => r.yield.netRoeAnn !== null)?.yield.netRoeAnn ?? null,
       bestNetRoeLabel: 'BTC + ETH · Hyperliquid ↔ Binance',
       bestVolReductionPct: filtered[0]?.utilization.worstVenueVolReductionPct ?? null,
@@ -477,6 +488,7 @@ function buildMultiLegResponse(rawQuery, clock) {
       commonReturnSamplesCrypto: 95,
       commonReturnSamplesEquity: 95,
       evaluatedTopologies: 18,
+      budgetLimited: true,
       prunedByCorrelation: 4,
       prunedByVolReduction: 2,
       degradedReason: null,
@@ -615,19 +627,23 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
 
     // KPI 4 格摘要渲染核对
     const kpi = region.getByLabel('多腿求解 KPI 摘要');
-    assert.match(await kpi.innerText(), /4腿 2 · 6腿 1 · 8腿 1[\s\S]*\+74\.2%[\s\S]*62\.4% · 5\.49×/);
+    assert.match(await kpi.innerText(), /2 \/ 4[\s\S]*4腿 2 · 6腿 1 · 8腿 1[\s\S]*最高保守净额[\s\S]*\+48\.58 U[\s\S]*62\.4% · 5\.49×/);
+    await region.getByText('已限时截断').waitFor();
 
     // 8 腿磨损不完整行显式提示缺项原因（绝不静默显示 0 bp）
     const table = region.getByRole('table', { name: '多腿资金费套利组合排行榜' });
     const incompleteRow = table.locator('tbody tr', { hasText: '8腿·双所对冲' });
     await incompleteRow.waitFor();
+    assert.match(await incompleteRow.innerText(), /观察 · 成本缺失[\s\S]*72h 净额 —[\s\S]*保守净额 —/);
     assert.match(await incompleteRow.innerText(), /磨损数据未齐[\s\S]*Kraken PF_XBTUSD 缺少公开 Taker 费率/);
 
     // 展开首行「4腿·双所对冲（BTC + ETH）」，核验五维评分拆解、CrossEx 利用率对比、低 ADL/高 FDV 标签、单所保证金压力表 + 逐对拆解原生跨所跳转链接 + 零内联 style=
     const firstRow = table.locator('tbody tr').first();
+    assert.match(await firstRow.innerText(), /达标 · [\s\S]*72h 净额 \+48\.58 U[\s\S]*净 ROE \+74\.2%/);
     assert.match(await firstRow.innerText(), /低ADL[\s\S]*BTC \+ ETH[\s\S]*短板FDV \$350B[\s\S]*容 94 · 用 90 · 稳 87 · 益 85 · 磨 82[\s\S]*vs CrossEx 4\.30× \(1\.28×\)/);
     // 核验低于 CrossEx 资金利用率的高息小币组合显式标记「低于CrossEx」「高ADL」并排在 BTC + ETH 之后
     const belowCxRow = table.locator('tbody tr', { hasText: 'INIT + JELLYJELLY + EDEN' });
+    assert.match(await belowCxRow.innerText(), /观察 · ADL 风险高/);
     assert.match(await belowCxRow.innerText(), /高ADL[\s\S]*INIT \+ JELLYJELLY \+ EDEN[\s\S]*低于CrossEx[\s\S]*单边 1\.52×[\s\S]*低于 CrossEx 4\.30×/);
 
     await firstRow.getByRole('button', { name: '保证金与拆解' }).click();
@@ -650,6 +666,16 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await legGroup.getByRole('button', { name: '6腿' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length === 1);
     assert.match(await table.innerText(), /6腿·3所环路/);
+    await kpi.getByText('本轮没有达标组合').waitFor();
+    assert.doesNotMatch(await kpi.innerText(), /最高保守净额|最快回本/);
+    const screen = region.getByRole('group', { name: '多腿方案筛选' });
+    await screen.getByRole('button', { name: '仅达标 0' }).click();
+    await region.getByText(/当前筛选下没有匹配组合/).waitFor();
+    assert.equal(multiLegRequests.at(-1).screen, 'qualified');
+    await screen.getByRole('button', { name: '净额为正 1' }).click();
+    await table.waitFor();
+    assert.equal(multiLegRequests.at(-1).screen, 'positive');
+    await screen.getByRole('button', { name: '全部 1' }).click();
 
     await legGroup.getByRole('button', { name: '全部' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length >= 4);

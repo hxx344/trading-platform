@@ -9,6 +9,7 @@
 //   SignCreateOrder(marketIndex, clientOrderIndex, baseAmount, price, isAsk, orderType, timeInForce, reduceOnly, triggerPrice,
 //     orderExpiry, integratorAccountIndex, integratorTakerFee, integratorMakerFee, selfTradeBehaviorMode, selfTradeEqualityMode,
 //     skipNonce, nonce, apiKeyIndex, accountIndex) → {txType, txInfo, txHash} 或 {error}
+//   SignCancelOrder(marketIndex, orderIndex, skipNonce, nonce, apiKeyIndex, accountIndex) → {txType, txInfo, txHash} 或 {error}
 //   CreateAuthToken(deadline, apiKeyIndex, accountIndex) → {authToken} 或 {error}
 // Go 侧对 price、triggerPrice 做 uint32()、对 isAsk 等做 uint8() 的静默截断，所以范围一律在这里先校验，
 // 签完再把 txInfo 里的字段与入参逐项比对。
@@ -24,8 +25,10 @@ import { fileURLToPath } from 'node:url';
 import { runInThisContext } from 'node:vm';
 
 export interface LighterOrderInput { marketIndex: number; clientOrderIndex: number; baseAmount: number; price: number; isAsk: boolean; /** 0 限价、1 市价 */ orderType: number; /** 0 IOC、1 GTT、2 只挂单 */ timeInForce: number; reduceOnly: boolean; triggerPrice: number; orderExpiry: number; nonce: number }
+export interface LighterCancelOrderInput { marketIndex: number; orderIndex: number; nonce: number }
 export interface LighterSignedTx { txType: number; txInfo: string; txHash: string }
-export interface LighterSigner { signCreateOrder(order: LighterOrderInput): LighterSignedTx; /** deadline 为秒级时间戳 */ createAuthToken(deadlineSec: number): string; close?(): void }
+export interface LighterSigner { signCreateOrder(order: LighterOrderInput): LighterSignedTx; signCancelOrder?(cancel: LighterCancelOrderInput): LighterSignedTx; /** deadline 为秒级时间戳 */ createAuthToken(deadlineSec: number): string; close?(): void }
+export interface LighterWasmSigner extends LighterSigner { signCancelOrder(cancel: LighterCancelOrderInput): LighterSignedTx }
 export interface LighterSignerConfig { chainId: number; /** 80 位十六进制，不带 0x */ privateKey: string; apiKeyIndex: number; accountIndex: number }
 
 export class LighterSignerError extends Error {
@@ -50,6 +53,7 @@ const NIL_MARKET_INDEX = 255;
 const MAX_ORDER_TYPE = 6;
 const MAX_TIME_IN_FORCE = 2;
 const TX_TYPE_CREATE_ORDER = 14;
+const TX_TYPE_CANCEL_ORDER = 15;
 
 function integer(name: string, value: unknown, min: number, max: number): number {
   // 文案只说字段与范围，不带收到的值（可能是账户编号）。
@@ -205,7 +209,7 @@ function loaded(): Promise<Loaded> {
 }
 
 // 上游的校验结果是固定句式（types/txtypes/errors.go），里面的数字是协议常量，不是本账户的值；只有这些原样透传。
-const VALIDATION = /^(AccountIndex|ApiKeyIndex|MarketIndex|ClientOrderIndex|BaseAmount|OrderPrice|IsAsk|OrderType|OrderTimeInForce|ReduceOnly|TriggerPrice|OrderExpiry|ExpiredAt|AccountNonce) (should not be (less|larger) than -?\d+|should be 0 or 1|is (not valid|invalid))$/;
+const VALIDATION = /^(AccountIndex|ApiKeyIndex|MarketIndex|ClientOrderIndex|OrderIndex|BaseAmount|OrderPrice|IsAsk|OrderType|OrderTimeInForce|ReduceOnly|TriggerPrice|OrderExpiry|ExpiredAt|AccountNonce) (should not be (less|larger) than -?\d+|should be 0 or 1|is (not valid|invalid))$/;
 
 /** 把上游的 error 字符串变成可以给人看的文案：不透传任何可能带私钥、账户编号或 API 密钥编号的内容。 */
 function describe(error: unknown): string {
@@ -230,7 +234,7 @@ function validateConfig(config: LighterSignerConfig): { chainId: number; private
   return { chainId, privateKey: config.privateKey, apiKeyIndex, accountIndex };
 }
 
-async function start(config: { chainId: number; privateKey: string; apiKeyIndex: number; accountIndex: number }): Promise<LighterSigner> {
+async function start(config: { chainId: number; privateKey: string; apiKeyIndex: number; accountIndex: number }): Promise<LighterWasmSigner> {
   const { Go, module } = await loaded();
   const go = new Go();
   let dead = false;
@@ -266,8 +270,8 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
       Reflect.deleteProperty(globalThis, name);
     }
   }
-  const createClient = taken.get('CreateClient'), signCreateOrder = taken.get('SignCreateOrder'), createAuthToken = taken.get('CreateAuthToken');
-  if (startFailed || dead || go.exited || typeof createClient !== 'function' || typeof signCreateOrder !== 'function' || typeof createAuthToken !== 'function') {
+  const createClient = taken.get('CreateClient'), signCreateOrder = taken.get('SignCreateOrder'), signCancelOrder = taken.get('SignCancelOrder'), createAuthToken = taken.get('CreateAuthToken');
+  if (startFailed || dead || go.exited || typeof createClient !== 'function' || typeof signCreateOrder !== 'function' || typeof signCancelOrder !== 'function' || typeof createAuthToken !== 'function') {
     throw new LighterSignerError('Lighter 签名器启动后没有提供预期的函数');
   }
 
@@ -327,6 +331,31 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
       if (typeof signed.Sig !== 'string' || !signed.Sig) throw new LighterSignerError('签名器返回的下单交易没有签名');
       return { txType, txInfo, txHash };
     },
+    signCancelOrder(cancel) {
+      if (!cancel || typeof cancel !== 'object') throw new LighterSignerError('撤单参数无效');
+      const expected: Record<string, number> = {
+        AccountIndex: accountIndex,
+        ApiKeyIndex: apiKeyIndex,
+        MarketIndex: integer('marketIndex', cancel.marketIndex, 0, MAX_48),
+        Index: integer('orderIndex', cancel.orderIndex, 1, Number.MAX_SAFE_INTEGER),
+        Nonce: integer('nonce', cancel.nonce, 0, Number.MAX_SAFE_INTEGER),
+      };
+      if (expected.MarketIndex === NIL_MARKET_INDEX) throw new LighterSignerError('marketIndex 不能是 255');
+      // 第 3 个参数 skipNonce 传 0（不带附加属性），nonce 必须由调用方明确给出。
+      const result = call(signCancelOrder, [expected.MarketIndex, expected.Index, 0, expected.Nonce, apiKeyIndex, accountIndex]);
+      const { txType, txInfo, txHash } = result;
+      if (txType !== TX_TYPE_CANCEL_ORDER || typeof txInfo !== 'string' || typeof txHash !== 'string' || !/^[0-9a-f]{80}$/.test(txHash)) throw new LighterSignerError('签名器返回的撤单交易格式不对');
+      let info: unknown;
+      try { info = JSON.parse(txInfo); } catch { throw new LighterSignerError('签名器返回的撤单交易不是 JSON'); }
+      if (!info || typeof info !== 'object') throw new LighterSignerError('签名器返回的撤单交易不是 JSON');
+      const signed = info as Record<string, unknown>;
+      for (const [field, value] of Object.entries(expected)) if (signed[field] !== value) throw new LighterSignerError(`签名器签出的 ${field} 与入参不一致`);
+      if (signed.L2TxAttributes != null) throw new LighterSignerError('签名器签出的交易带了未请求的附加属性');
+      const expiredAt = signed.ExpiredAt, signedAt = Date.now();
+      if (typeof expiredAt !== 'number' || !Number.isSafeInteger(expiredAt) || expiredAt <= signedAt || expiredAt > signedAt + 600_000) throw new LighterSignerError('签名器签出的交易有效期不在 10 分钟以内');
+      if (typeof signed.Sig !== 'string' || !signed.Sig) throw new LighterSignerError('签名器返回的撤单交易没有签名');
+      return { txType, txInfo, txHash };
+    },
     createAuthToken(deadlineSec) {
       // 上游把 0 换成「7 小时后」，这里要求明确给出。
       const deadline = integer('deadlineSec', deadlineSec, 1, MAX_48);
@@ -349,7 +378,7 @@ async function start(config: { chainId: number; privateKey: string; apiKeyIndex:
 // 实例启动时要短暂占用 globalThis 上的函数名，创建一个接一个地做。
 let queue: Promise<unknown> = Promise.resolve();
 
-export function createLighterSigner(config: LighterSignerConfig): Promise<LighterSigner> {
+export function createLighterSigner(config: LighterSignerConfig): Promise<LighterWasmSigner> {
   let valid: ReturnType<typeof validateConfig>;
   try { valid = validateConfig(config); } catch (error) { return Promise.reject(error); }
   const created = queue.then(() => start(valid));

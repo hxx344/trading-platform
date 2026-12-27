@@ -1,10 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { completeOpenOrderList, confirmedRuleIssue, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
+import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
-import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
+import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { canAutoResume, accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
@@ -74,6 +74,11 @@ export function markRestart(book: Book, now: number, autoResume = true) {
     const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) &&
       (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
+      if (s.closeReview) {
+        delete s.job!.autoResume;
+        transition(s, 'review', '平仓修复原号 ' + s.closeReview + ' 存在迟到推送冲突，请人工核对原单及持仓', now);
+        return;
+      }
       if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, until: s.job!.validUntil, nextAt: now };
       else delete s.job!.autoResume;
       transition(s, s.inBatch ? 'review' : 'paused', interrupted ? '挂单冲突自动核对中断，请人工核对原单及持仓'
@@ -136,6 +141,7 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
+  if (filled.isZero()) rememberCloseZero(s, order, fokZeroKey(order));
   s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
   if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
   job.pending = null;
@@ -231,6 +237,7 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
             applyFokTerminalDraft(s, order, runtime.now());
             if (failure) logCheck(s.job!, failure.at, failure.reason, '第 ' + (i + 1) + ' 次查询核实原号终态，未重发');
           }, undefined, order);
+          runtime.link?.closeEcho?.settle(order);
         });
         return order;
       }
@@ -264,8 +271,10 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
-        if (book.state.orderEvidence || book.state.pendingId ||
-            (book.state.pendingAliases?.length && splitOpenPlan(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
+        if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
+            book.evidence.pendingIdentityConflict || book.evidence.pendingConflict ||
+            (hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) && splitOpenPlan(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
+          if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }
         book.update(s => {
@@ -299,6 +308,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
+  const closeReview = book.state.closeReview;
   if (book.state.rebalance?.pending) {
     const msg = await resolvePendingRebalance(runtime);
     return (s: Ledger) => {
@@ -333,6 +343,8 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
   }
   return (s: Ledger) => {
+    // 人工核对期间才出现的反证，不在本次核对范围内。
+    if (s.closeReview !== closeReview) throw conflict('核实期间委托或账本已变化，请重新核对');
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
     if (s.job!.status === 'review') {
@@ -572,6 +584,11 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
       s.job.ioc = null;
       s.job.pendingHedge = null;
       s.job.stopRequested = true;
+      delete s.job.autoResume;
+      delete s.job.genericRepair;
+      delete s.job.hedgeCheck;
+      delete s.reservation;
+      delete s.dividendPosition;
       Object.assign(s, emptyEvidence());
       delete s.iocEvidence;
       s.pendingAt = null;
@@ -731,15 +748,26 @@ export interface HedgeTickOutcome {
 
 export async function executeHedgeTick(
   runtime: Runtime,
-  opts: { immediate?: boolean; beforeGate?: Record<LegacyVenue, string>; startedAt?: number } = {},
+  opts: { immediate?: boolean; beforeGate?: Record<LegacyVenue, string>; startedAt?: number; entryFence?: number } = {},
 ): Promise<HedgeTickOutcome> {
   const { book, market, client, now } = runtime;
   const job = book.state.job;
   if (!job || !job.pendingHedge || job.pending || job.ioc) return {};
   const { plan } = job, closing = plan.action === 'close';
   const immediate = Boolean(opts.immediate);
+  const fence = opts.entryFence ?? runtime.killFence?.();
+  const fenceChanged = () => runtime.stopping() || runtime.killFence?.() !== fence;
+  if (fenceChanged()) {
+    if (book.state.inBatch && book.state.job?.id === job.id) {
+      book.update(s => transition(s, 'review', '任务已暂停或停止，不再补对冲。请核对实际持仓和未决委托', now()));
+    }
+    return {};
+  }
   if (!immediate && (job.status !== 'running' || job.stopRequested)) return {};
   const requireWindow = () => {
+    if (fenceChanged() || (!immediate && (book.state.job?.status !== 'running' || book.state.job?.stopRequested))) {
+      throw conflict('任务已暂停或停止，不再补对冲');
+    }
     if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
       throw conflict('本次授权已满 24 小时或时钟异常，已停止自动补对冲。可点击「继续等价差补对冲」重新授权，或使用一键平衡');
     }
@@ -776,7 +804,7 @@ export async function executeHedgeTick(
     let updated: Account;
     const recordSpreadWait = (targetPrice: string | null): HedgeTickOutcome => {
       const currentJob = book.state.job!;
-      if (currentJob.status !== 'running' || currentJob.stopRequested) {
+      if (currentJob.status !== 'running' || currentJob.stopRequested || fenceChanged()) {
         book.update(s => transition(s, 'review', '目标价差暂未满足，且任务已暂停或停止。可继续等价差补对冲或一键平衡', now()));
         return {};
       }
@@ -818,7 +846,11 @@ export async function executeHedgeTick(
       if (pre.waitForSpread) return recordSpreadWait(pre.targetPrice);
       if (pre.errors.length) throw conflict(pre.errors[0]);
       updated = await client().account();
-      if (book.state.job?.id !== job.id || book.state.job.status !== 'running' || book.state.job.stopRequested || book.state.job.pending) {
+      if (book.state.job?.id !== job.id || book.state.job.pending) {
+        return {};
+      }
+      if (fenceChanged() || book.state.job.status !== 'running' || book.state.job.stopRequested) {
+        if (fenceChanged()) throw conflict('任务已暂停或停止，不再补对冲');
         return {};
       }
       requireOwned(book.state, updated, now());
@@ -838,6 +870,7 @@ export async function executeHedgeTick(
     const guardHedge = () => {
       const cur = book.state.job;
       if (!cur || cur.id !== job.id || !cur.pendingHedge) throw conflict('任务或待补状态已变化');
+      if (fenceChanged()) throw conflict('任务已暂停或停止，不再补对冲');
       if (!immediate) {
         requireWindow();
         if (cur.status !== 'running' || cur.stopRequested) throw conflict('任务已暂停或停止，不再补对冲');
@@ -854,7 +887,7 @@ export async function executeHedgeTick(
     };
     const handleNonFatalReject = (reasonText: string): HedgeTickOutcome => {
       const cur = book.state.job!;
-      if (cur.status !== 'running' || cur.stopRequested) {
+      if (cur.status !== 'running' || cur.stopRequested || fenceChanged()) {
         throw conflict('对冲委托未成交（' + reasonText + '），且任务已暂停或停止');
       }
       const nextRejects = (cur.pendingHedge?.consecutiveRejects ?? 0) + 1;
@@ -933,7 +966,7 @@ export async function executeHedgeTick(
       return {};
     }
     const cur = book.state.job!;
-    if (cur.status !== 'running' || cur.stopRequested) {
+    if (cur.status !== 'running' || cur.stopRequested || fenceChanged()) {
       book.update(s => transition(s, 'review', '已部分补对冲，仍有剩余残腿且任务已暂停或停止，请一键平衡或核对', now()));
       return {};
     }
@@ -971,6 +1004,14 @@ export async function executeAcceptedBalance(
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
   const api = runtime.client(guardDispatch);
+  const { job, bindingVersion } = book.state;
+  const automaticClose = !!job?.autoResume?.restoreClose;
+  // 原号可能在核仓期间被迟到成交重新置为待核。账户快照不能覆盖该决定。
+  const interrupted = (revision?: number) => automaticClose && (book.blocked || book.state.closeReview ||
+    book.state.bindingVersion !== bindingVersion || book.state.job?.id !== job!.id || !book.state.job.autoResume ||
+    book.state.job.ioc || (book.state.job.pending && book.state.job.pending.text !== intent.text) ||
+    (revision !== undefined && book.revision !== revision));
+  const hold = () => ({ status: 'pending' as const, message: book.state.job?.message ?? '原单待核对' });
   let id: string | undefined;
   try {
     id = await api.place(intent, watch);
@@ -1012,23 +1053,28 @@ export async function executeAcceptedBalance(
   try {
     order = await resolvePending(runtime, runtime.client());
   } catch (error) {
+    if (interrupted()) return hold();
     const reason = error instanceof ContractError ? error.message : '一键平衡结果未确认，请按原编号核对，未重发';
     book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     return { status: 'pending', message: reason };
   }
+  if (interrupted()) return hold();
   if (new D(order.filled).isZero()) {
     const msg = '一键平衡 FOK 未成交（' + (order.rejection ?? order.status) + '），仓位无变化，可刷新后重试或调高滑点';
     book.update(s => transition(s, 'review', msg, now()));
     return { status: 'done', matched: false, message: msg, ruleIssue: confirmedRuleIssue(order) };
   }
+  const revision = book.revision;
   try {
     const post = await waitOwned(runtime, beforeBalance, await runtime.client().account(), [250, 500, 750], now() + 3000);
     requireOwned(book.state, post, now());
   } catch (error) {
+    if (interrupted(revision)) return hold();
     const reason = error instanceof ContractError ? error.message : '一键平衡成交后持仓暂未能核实';
     book.update(s => transition(s, 'review', reason + '。请核对订单与持仓', now()));
     return { status: 'pending', message: reason };
   }
+  if (interrupted(revision)) return hold();
   const actionLabel = preview.strategy === 'reduce' ? '只减平仓 ' : '补齐缺失腿 ';
   if (matched(book.state.owned, preview.shortVenue)) {
     const msg = '双腿已一键平衡并核实持仓（' + actionLabel + order.filled + ' 股）';
@@ -1060,7 +1106,9 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   let preflightAsset: string | undefined;
   const requireWindow = () => {
     requireJobWindow(job, now());
-    if ((isMakerMode(plan.mode) || split) && runtime.killFence?.() !== fence) throw conflict('急停已生效，计划暂停');
+    if (runtime.stopping() || runtime.killFence?.() !== fence || book.state.job?.stopRequested) {
+      throw conflict('急停已生效，计划暂停');
+    }
   };
   let releaseL205Quota: (() => void) | undefined;
   try {
@@ -1229,8 +1277,10 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
           transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
         } else if (current.status !== 'running') {
           transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
-        } else if (runtime.stopping() || runtime.killFence?.() !== fence) {
-          transition(s, 'paused', (runtime.stopping() ? '服务正在停止' : '急停已生效') + '，余单已核实，计划暂停', now());
+        } else if (runtime.stopping() || runtime.killFence?.() !== fence || current.stopRequested) {
+          const stopped = Boolean(current.stopRequested);
+          transition(s, stopped ? 'stopped' : 'paused',
+            (runtime.stopping() && !stopped ? '服务正在停止' : '急停已生效') + '，余单已核实，计划' + (stopped ? '已停止' : '暂停'), now());
         } else {
           if (!outcome.pause) delete current.openRetry;
           transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
@@ -1260,11 +1310,15 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId });
     firstFok = false;
     if (new D(gate.filled).isZero()) {
-      if (gate.confirmedFokMiss && waitForOpen(runtime, job, fence, 'Gate 限价 FOK 已核实零成交', true)) return {};
+      if (!book.state.job?.stopRequested && runtime.killFence?.() === fence && !runtime.stopping() &&
+          gate.confirmedFokMiss && waitForOpen(runtime, job, fence, 'Gate 限价 FOK 已核实零成交', true)) return {};
       book.update(s => {
         s.inBatch = false;
         if (s.job!.status === 'running') {
-          transition(s, 'paused', gate.rejection ? 'Gate 限价 FOK 被拒：' + gate.rejection + '，已暂停' : 'Gate 限价全成或撤单未成交，已暂停', now());
+          const stopped = Boolean(s.job!.stopRequested);
+          transition(s, stopped ? 'stopped' : 'paused',
+            stopped ? '急停已生效，Gate 限价 FOK 未成交，已停止'
+              : gate.rejection ? 'Gate 限价 FOK 被拒：' + gate.rejection + '，已暂停' : 'Gate 限价全成或撤单未成交，已暂停', now());
         }
       });
       return {};
@@ -1273,12 +1327,14 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
 
     // No new batches after pause/stop. Finish the exact hedge of this confirmed Gate fill,
     // or enter persisted pendingHedge wait if spread/liquidity is temporarily insufficient.
-    return await executeHedgeTick(runtime, { immediate: true, beforeGate, startedAt: started });
+    return await executeHedgeTick(runtime, { immediate: true, beforeGate, startedAt: started, entryFence: fence });
   } catch (error) {
-    if (firstFok && error instanceof OrderRejected && error.marketMiss &&
-        waitForOpen(runtime, job, fence, 'Gate 限价 FOK 流动性不足')) return {};
-    if (firstFok && marketMoved && error instanceof ContractError &&
-        waitForOpen(runtime, job, fence, '临发盘口已变化')) return {};
+    if (!book.state.job?.stopRequested && runtime.killFence?.() === fence && !runtime.stopping()) {
+      if (firstFok && error instanceof OrderRejected && error.marketMiss &&
+          waitForOpen(runtime, job, fence, 'Gate 限价 FOK 流动性不足')) return {};
+      if (firstFok && marketMoved && error instanceof ContractError &&
+          waitForOpen(runtime, job, fence, '临发盘口已变化')) return {};
+    }
     let reason = executionReason(error, '账户、盘口或委托暂时无法核实');
     const asset = runtime.link?.job === job.id ? runtime.link.idleAssetIssue : undefined;
     for (const detail of [preflightAsset, asset?.reason]) {
@@ -1286,7 +1342,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     }
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => {
-      transition(s, 'paused', reason, now());
+      transition(s, s.job!.stopRequested ? 'stopped' : 'paused', reason, now());
       if (split && usesKoruOpenRecovery(plan) && !s.job!.pushChecks?.[0]?.reason.includes(reason)) {
         logCheck(s.job!, asset?.at ?? now(), '批前核仓时，' + reason, '未通过，禁止新增委托');
       }

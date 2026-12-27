@@ -137,6 +137,7 @@ interface LeadStreamCallbacks {
   onStatus: (connected: boolean, error: string | null, reconnects: number) => void;
   onTick: (bid: number, ask: number, exchangeMs: number | null) => void;
   onHeartbeat?: () => void;
+  onGap?: () => void;
 }
 
 export interface LeadSocketClient {
@@ -246,7 +247,10 @@ abstract class BaseLeadStream implements LeadSocketClient {
   }
 
   protected emitTop(bid: number | null, ask: number | null, exchangeMs: number | null, confirm = false): boolean {
-    if (bid === null || ask === null || !(bid > 0 && ask >= bid)) return false;
+    if (bid === null || ask === null || !(bid > 0 && ask >= bid)) {
+      this.notifyGap();
+      return false;
+    }
     const m = this.mono();
     this.attempt = 0;
     if (this.lastBid === bid && this.lastAsk === ask) {
@@ -267,6 +271,14 @@ abstract class BaseLeadStream implements LeadSocketClient {
     this.lastBid = null;
     this.lastAsk = null;
     this.lastTopMono = -Infinity;
+  }
+
+  protected notifyGap(): void {
+    const hadTop = this.lastBid !== null || this.lastAsk !== null;
+    this.resetTopCache();
+    if (hadTop || this.connected) {
+      this.cb.onGap?.();
+    }
   }
 
   private onInterval(): void {
@@ -463,7 +475,10 @@ export class HyperliquidBboStream extends BaseLeadStream {
       const top = readHyperliquidBbo(payload.bbo);
       if (!top) return;
       if (top.bid === null || top.ask === null) {
-        if (!request) return;
+        if (!request) {
+          this.notifyGap();
+          return;
+        }
         const combined = updateConfirmationSides(request, top.bid, top.ask, top.bidSz, top.askSz);
         if (!combined) return;
         this.emitTop(combined.bid[0], combined.ask[0], null, true);
@@ -628,7 +643,7 @@ export class BybitOrderBookTopStream extends BaseLeadStream {
     this.curBid = applySide(data.b, this.curBid, true);
     this.curAsk = applySide(data.a, this.curAsk, false);
     if (this.curBid === null || this.curAsk === null || !(this.curBid > 0 && this.curAsk >= this.curBid)) {
-      this.resetTopCache();
+      this.notifyGap();
       return;
     }
     this.emitTop(this.curBid, this.curAsk, safeTime(msg.ts), isSnap);
@@ -707,6 +722,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
   }
 
   private resyncBook(): void {
+    this.notifyGap();
     const m = this.mono();
     const wait = Math.min(BOOK_RESYNC_MIN_MS * 2 ** this.retries, BOOK_RESYNC_MAX_MS);
     if (m - this.askedAt < wait) {
@@ -754,7 +770,11 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       if (!ticker) return;
       const bid = decimal(isObject(ticker.b) ? ticker.b.price : null), ask = decimal(isObject(ticker.a) ? ticker.a.price : null);
       const updatedAt = Number.isSafeInteger(ticker.last_updated_at) ? ticker.last_updated_at as number : Number.isSafeInteger(msg.last_updated_at) ? msg.last_updated_at as number : null;
-      if (bid === null || ask === null || !(bid > 0 && ask >= bid) || updatedAt === null || (this.tickerUpdatedAt !== null && updatedAt < this.tickerUpdatedAt && this.mono() - this.tickerAt <= TICKER_AHEAD_MS)) return;
+      if (bid === null || ask === null || !(bid > 0 && ask > bid)) {
+        if (this.bestBid === null || this.bestAsk === null) this.notifyGap();
+        return;
+      }
+      if (updatedAt === null || (this.tickerUpdatedAt !== null && updatedAt < this.tickerUpdatedAt && this.mono() - this.tickerAt <= TICKER_AHEAD_MS)) return;
       this.tickerUpdatedAt = updatedAt;
       this.tickerAt = this.mono();
       // 盘口已经带着更晚的撮合时间到了：这条 ticker 是旧的，不发。
@@ -786,6 +806,7 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       return;
     }
 
+    let invalidLevel = false;
     const apply = (
       levels: Map<number, number>,
       rows: unknown,
@@ -798,8 +819,12 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
       for (const raw of rows) {
         const row = isObject(raw) ? raw : null;
         const price = decimal(row?.price), size = decimal(row?.size);
+        if (price !== null && size !== null && (price <= 0 || size < 0)) {
+          invalidLevel = true;
+          return { best, rescan };
+        }
         if (price === null || size === null || price <= 0 || outside(price)) continue;
-        if (size <= 0) {
+        if (size === 0) {
           if (levels.delete(price) && price === best) rescan = true;
         } else {
           levels.set(price, size);
@@ -818,18 +843,27 @@ export class LighterOrderBookTopStream extends BaseLeadStream {
 
     const bids = apply(this.bids, value.bids, p => this.bidFloor !== null && p < this.bidFloor, this.bestBid, higher);
     const asks = apply(this.asks, value.asks, p => this.askCeil !== null && p > this.askCeil, this.bestAsk, lower);
+    if (invalidLevel) {
+      this.resyncBook();
+      return;
+    }
     this.bestBid = bids.rescan ? extreme(this.bids, higher) : bids.best;
     this.bestAsk = asks.rescan ? extreme(this.asks, lower) : asks.best;
     this.nonce = nextNonce;
 
-    if (this.bestBid !== null && this.bestAsk !== null && this.bestBid > this.bestAsk) {
+    if (this.bids.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.bidFloor = trimSide(this.bids, true);
+    if (this.asks.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.askCeil = trimSide(this.asks, false);
+    if ((this.bidFloor !== null && this.bids.size < BOOK_KEEP_LEVELS / 2) || (this.askCeil !== null && this.asks.size < BOOK_KEEP_LEVELS / 2)) {
       this.resyncBook();
       return;
     }
 
-    if (this.bids.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.bidFloor = trimSide(this.bids, true);
-    if (this.asks.size > BOOK_KEEP_LEVELS + BOOK_TRIM_SLACK) this.askCeil = trimSide(this.asks, false);
-    if ((this.bidFloor !== null && this.bids.size < BOOK_KEEP_LEVELS / 2) || (this.askCeil !== null && this.asks.size < BOOK_KEEP_LEVELS / 2)) {
+    if (this.bestBid === null || this.bestAsk === null) {
+      if (snapshot) this.resyncBook();
+      else this.notifyGap();
+      return;
+    }
+    if (this.bestBid >= this.bestAsk) {
       this.resyncBook();
       return;
     }
@@ -1182,6 +1216,9 @@ export function createLeadTester(options: LeadTesterOptions) {
       onHeartbeat() {
         tracker.confirmAlive(source, monoNow(), now());
       },
+      onGap() {
+        tracker.recordGap(source, monoNow());
+      },
     });
 
     const streams: LeadSocketClient[] = [];
@@ -1291,12 +1328,35 @@ export function createLeadTester(options: LeadTesterOptions) {
       }
     };
 
+    const fetchBybitLinearPages = async (): Promise<unknown[]> => {
+      const MAX_BYBIT_PAGES = 10;
+      const pages: unknown[] = [];
+      const seenCursors = new Set<string>();
+      let cursor = '';
+      for (let pageIdx = 0; pageIdx < MAX_BYBIT_PAGES; pageIdx++) {
+        const url = cursor
+          ? `${BYBIT_LINEAR_INSTRUMENTS}&cursor=${encodeURIComponent(cursor)}`
+          : BYBIT_LINEAR_INSTRUMENTS;
+        const page = await readJson(fetchImpl, url, signal, CATALOG_OTHER_MAX_BYTES, {});
+        pages.push(page);
+        const resObj = isObject(page) && isObject(page.result) ? page.result : null;
+        const nextCursor = typeof resObj?.nextPageCursor === 'string' ? resObj.nextPageCursor.trim() : '';
+        if (!nextCursor) return pages;
+        if (seenCursors.has(nextCursor) || nextCursor.length > 4_096) {
+          throw new Error('Bybit 永续目录游标重复或无效（L093）');
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      throw new Error('Bybit 永续目录超过最大翻页上限仍未读完（L093）');
+    };
+
     catalogInflight = Promise.allSettled([
       fetchTask('binance_perp', () => readJson(fetchImpl, BINANCE_FAPI_EXCHANGE_INFO, signal, CATALOG_MAX_BYTES, {}), parseBinanceExchangeInfo),
       fetchTask('binance_spot', () => readJson(fetchImpl, BINANCE_SPOT_BOOK_TICKERS, signal, CATALOG_OTHER_MAX_BYTES, {}), parseBinanceSpotTickers),
       fetchTask('hl_xyz', () => readJson(fetchImpl, ENTROPY_ENDPOINTS.info, signal, CATALOG_OTHER_MAX_BYTES, {}, { type: 'metaAndAssetCtxs', dex: 'xyz' }), parseHyperliquidXyzCatalog),
       fetchTask('okx_perp', () => readJson(fetchImpl, OKX_SWAP_INSTRUMENTS, signal, CATALOG_OTHER_MAX_BYTES, {}), parseOkxSwapCatalog),
-      fetchTask('bybit_perp', () => readJson(fetchImpl, BYBIT_LINEAR_INSTRUMENTS, signal, CATALOG_OTHER_MAX_BYTES, {}), parseBybitLinearCatalog),
+      fetchTask('bybit_perp', fetchBybitLinearPages, parseBybitLinearCatalog),
       fetchTask('coinbase_spot', () => readJson(fetchImpl, COINBASE_PRODUCTS, signal, CATALOG_OTHER_MAX_BYTES, {}), parseCoinbaseSpotCatalog),
     ]).then(() => { /* 各任务自行记录成功或错误 */ }).finally(() => {
       catalogInflight = null;

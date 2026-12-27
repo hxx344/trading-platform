@@ -2724,6 +2724,50 @@ function buildMakerEngineForTest(
   });
 }
 
+test('Maker dailyLoss：按北京日聚合全部实盘成交，超出最近 100 笔仍计入，观察盘不计入，NULL 不当 0', () => withTempDir('tp-maker-daily-', dir => {
+  const file = join(dir, VARLIGHTER_FILE), DAY = 86_400_000;
+  // 表结构禁止 NULL 净额；放开约束来验证读取端遇到缺失值时的行为。
+  openVarLighterStore(file).close();
+  const raw = new DatabaseSync(file);
+  try {
+    const { sql } = raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'maker_trades'").get() as { sql: string };
+    raw.exec('DROP TABLE maker_trades');
+    raw.exec(sql.replace(/\bnet_usd REAL NOT NULL/, 'net_usd REAL'));
+  } finally { raw.close(); }
+  const store = openVarLighterStore(file);
+  const start = Date.parse('2026-11-22T16:00:00Z'); // 北京时间 11-23 零点
+  let clock = Date.parse('2026-11-23T15:00:00Z');
+  const save = (id: string, closedAt: number, netUsd: number | null, mode: 'live' | 'observe' = 'live') => store.upsertMakerTrade({
+    id, sessionId: 's', mode, pairKey: PAIR, symbol: 'NVDA', side: 'buy', strictness: 'strict', qty: 1, notionalUsd: 180, openedAt: closedAt - 1_000, closedAt,
+    entryPriceE: 180, entryPriceL: 180, exitPriceE: 180, exitPriceL: 180, grossUsd: 0, feesUsd: 0, grossFeesUsd: 0, rebateUsd: 0, netBeforeRebateUsd: 0,
+    netUsd: netUsd as number, reason: 'stop_loss', markout1sBps: null, markout3sBps: null, markout10sBps: null,
+  });
+  const engine = buildMakerEngineForTest(store, { now: () => clock });
+  const view = () => engine.view({ touch: false });
+  try {
+    save('previous', start - 1, -1_000);
+    save('first', start, -200);
+    for (let index = 0; index < 120; index++) save(`recent${index}`, clock - 120_000 + index * 1_000, -1);
+    save('next', start + DAY, -5_000);
+    save('observe', clock - 10, -700, 'observe');
+    save('observe-null', clock - 10, null, 'observe');
+    assert.ok(!view().trades.some(trade => trade.id === 'first'), '日初那笔已被挤出最近 100 笔');
+    assert.deepEqual(view().dailyLoss, { dayStartMs: start, netUsd: -320, complete: true, note: null });
+    assert.equal(view().todayNetUsd, engine.runtime().dayNetUsd);
+
+    save('unknown', clock - 5, null);
+    assert.deepEqual(view().dailyLoss, { dayStartMs: start, netUsd: null, complete: false, note: '当日有 1 笔已平仓记录缺少净额' });
+
+    clock = start + DAY - 1;
+    assert.equal(view().dailyLoss.dayStartMs, start);
+    clock = start + DAY;
+    assert.deepEqual(view().dailyLoss, { dayStartMs: start + DAY, netUsd: -5_000, complete: true, note: null });
+  } finally {
+    engine.close();
+    store.close();
+  }
+}));
+
 test('R3 P0-10（Maker）：growthMode=null 与目录费率缺失均 fail-closed 拦截开仓', () => {
   let clock = 2_000_000;
   const sim = createMakerPaperSimulator({ now: () => clock });

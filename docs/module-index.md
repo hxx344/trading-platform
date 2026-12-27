@@ -7,18 +7,22 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
-| 交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
+| 交易、杠杆与策略参数一起验证、交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
-| 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、四维评分与单所波动减震；R2，回滚 `v0.389.0`） | [docs/funding-arb.md](funding-arb.md#原生跨所-468-腿资金费率套利求解器2026-12-26r2回滚版本-v03890)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |
+| 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、配比、保守净额、达标筛选、五维评分与单所波动减震，R2，回滚 `v0.397.0`） | [docs/funding-arb.md](funding-arb.md#多腿求解的配比和达标筛选)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |
 | 五大中性套利升级（RWA 休市日历/1:1 映射/`onlyIsolated` 逐仓护栏，资金费 `dualPositive`/`varZeroRwa`/`91-9` 期现腿/`50-50` 双所分仓，原生跨所 DEX `automation.funding`/首腿 `Alo-PostOnly+IOC`/`:00..:04` 防踩踏，DEX M2 泛化 HL `Alo` + Lighter `1..4` 子号 `160 tx/min` + BBO 微切片 + `:58:30–:01:30` 防毒 + `litLease` 双 Maker 反马丁硬帽，双端 ADL 极速只减、HyperEVM `HyperLend` E-Mode + `Spot USDC` 热备盾双层告警与 `external-arb` 期现校准/全子号合并/马丁标注/Variational `SettlementPool` 自动发现；R3，回滚 `v0.385.0`） | [docs/dexspread.md](dexspread.md#95-中性套利微观执行升级rwa-休市日历与逐仓护栏m2-泛化-hl-alo--lighter-多子号分片整点防毒护盾litlease-双-maker-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/funding-arb.md](funding-arb.md#双边正费率var-0-rwa-专筛919-期现合成腿与双-dex-5050-抗-adl-分仓2026-12-25r3回滚版本-v03850)、[docs/native-spread.md](native-spread.md#dex-自动资金费规则整点防踩踏首腿-alopost-onlyioc-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/asset.md](asset.md#hyperevm-hyperlend-e-mode-健康度与-spot-usdc-热备盾双层告警2026-12-25r3回滚版本-v03850)、[docs/analytics.md](analytics.md#外部套利期现净利校准全子号树合并马丁挂单标注与-variational-结算池自动发现2026-12-25r3回滚版本-v03850) |
 | 四腿经典账户增仓保证金、双组对冲额度、核单释放与 Hyperliquid 成交页完整性 | [docs/exdiv-arb.md](exdiv-arb.md) |
 | CrossEx 多配对在线、分仓与共享腿、全户额度、原号恢复及急停 | [docs/crossex.md](crossex.md#同-uid-多配对持仓并发执行与共享合约r32026-12-26) |
+| CrossEx 通用双腿挂撤、查单、对冲与自动复核提速 | [docs/crossex.md](crossex.md#通用双腿挂撤查单对冲与自动复核提速2026-12-28r3回滚版本-v03980) |
+| CrossEx 挂单腿建议、对冲买卖点差与滑点内首批深度 | [docs/crossex.md](crossex.md#挂单腿建议2026-12-28r2) |
+| CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03950) |
 | CrossEx Maker 批次截止、通用组合价差准入与总览估值 | [docs/crossex.md](crossex.md) |
 | 币种雷达回拨、分所 OI 回补与阶段告警重试，资金费混合卡去重 | [docs/token-regime.md](token-regime.md)、[docs/funding-arb.md](funding-arb.md) |
 | 领先测速事件截断与 Morpho 空池手动刷新 | [docs/dexspread.md](dexspread.md)、[docs/apyx.md](apyx.md) |
 | 日报和期权 AI 停服清理，独立 MEV Worker 安装失败回滚 | [docs/daily-report.md](daily-report.md)、[docs/mev.md](mev.md) |
 | CrossEx KORU 普通 Maker 满成已配平后的挂单回报冲突自动核对与续批 | [docs/crossex.md](crossex.md#koru-已满成挂单冲突自动复核2026-12-24r3) |
+| CrossEx KORU 分批平仓只减拒单后回补 Gate、按实际已平股数续批 | [docs/crossex.md](crossex.md#koru-分批平仓只减被拒后回补-gate2026-12-27r3) |
 | CrossEx KORU 只减平仓单腿遭合约规则拒绝后的复查间隔与限制提示 | [docs/crossex.md](crossex.md#koru-平仓单腿规则拒绝后快速复查2026-12-24r3) |
 | DEX 双边被动挂单临发重验盘口、查无委托按签名期限与账户证据归档 | [docs/dexspread.md](dexspread.md#97-双边被动挂单临发重验盘口与查无委托归档2026-12-27r3回滚版本-v03921) |
 | CrossEx 一键平衡发送前重验盘口、规则、标记价与开仓容量 | [docs/crossex.md](crossex.md#一键平衡发送前重验2026-12-27r3回滚版本-v03910) |
@@ -39,7 +43,7 @@
 | KORU 分批开仓部分成交后资金快照失效、旧委托推送、撤余后原号复查与差额对冲 | [docs/crossex.md](crossex.md#koru-分批开仓部分成交后复查对冲2026-12-22r3) |
 | CrossEx 暂停后修改开平仓参数、KORU 普通 Maker 开平仓排位、Binance 原生一档保护撤单、开仓撤单期间的零成交旧活单复查、跟踪核仓时挂单列表提前返回撤单终态、分批开仓撤单查无与满成并发、KORU 分批开仓暂停条件、撤单期间原号暂时读不到、委托与私有推送自动复查记录、跨所多币种保证金、单一 USDT 快速额度、对冲前补读及自动续批、分批开仓滞后非终态回报兼容、批间无害推送回声与无敞口异常有界自动恢复 | [docs/crossex.md](crossex.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
-| CrossEx 双腿对照与任务提示分级、盘口显示档位、合约价差入口、KORU/EWY 名义组合条件交易与修复、双腿盘口与委托页、跨所全仓通用双腿与 KORU 分时开平仓、九所行情（Deribit、Lighter、Aster、Kraken 只读）及五所执行深度换算、OKX X-Perps 与 Bybit USDC、Hyperliquid 分市场只读行情、Gate 小数张与 Bybit 50 档增量盘口、按金额分批与总量/单批提示、开仓草稿与进度的每腿及合计保证金估算、双边可选 Maker 挂单腿与 RPI 智能默认、自动调仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 多 KORU 对 Binance 等股空的普通 Maker 买一排位与开仓进度追价、Post-Only 拒单识别、连续触价有界重挂与普通 Maker 私有连接中断后的原号复核及重连、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、开仓同毫秒中间仓位与跨批迟到推送核验、已结清委托 `open_orders` 滞留识别与有界重试、已结清延迟推送与 WS 空载荷撤单回执兼容、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
+| CrossEx 双腿对照与任务提示分级、盘口显示档位、合约价差入口、KORU/EWY 名义组合条件交易与修复、双腿盘口与委托页、跨所全仓通用双腿与 KORU 分时开平仓、九所行情（Deribit、Aster、Kraken 只读）、Lighter USDC 永续 Maker 与 IOC 交易及六所执行深度换算、OKX X-Perps 与 Bybit USDC、Hyperliquid 分市场只读行情、Gate 小数张与 Bybit 50 档增量盘口、按金额分批与总量/单批提示、开仓草稿与进度的每腿及合计保证金估算、双边可选 Maker 挂单腿与 RPI 智能默认、自动调仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 多 KORU 对 Binance 等股空的普通 Maker 买一排位与开仓进度追价、Post-Only 拒单识别、连续触价有界重挂与普通 Maker 私有连接中断后的原号复核及重连、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、开仓同毫秒中间仓位与跨批迟到推送核验、已结清委托 `open_orders` 滞留识别与有界重试、已结清延迟推送与 WS 空载荷撤单回执兼容、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
 | CEX 接针（已下线归档，旧配置与历史库静默兼容；原 `aster-wick` 一并归档） | 归档 [docs/archive/cex-wick.md](archive/cex-wick.md)、[docs/archive/cex-wick-recording.md](archive/cex-wick-recording.md)、[docs/archive/aster-wick.md](archive/aster-wick.md) |
 | 除息套利（A/B/C 自动匹配 CrossEx 专户，TQQQ/SQQQ 同所与跨所净盈亏比、收盘净值配平和飞书提醒；及 Bitget 50× + 对手所 Binance/OKX 跨所 KORU 除息四腿 + 海力士保证金护盾、Binance 与 Bitget 可换挂单方开平、两组并行分批与动态偏离上限、同合约增量市价对冲、联合压力、三所事件与流水对账子引擎 `src/exdiv-arb/bitget-koru/*`、凭据池 `exdiv-bitget-koru-accounts.json` v1、独立库 `exdiv-bitget-koru.sqlite` v1、L205 单组配额预留与续期、旧 OKX 账本隔离及 `#/exdiv-arb/bitget-koru` 页签） | [docs/exdiv-arb.md](exdiv-arb.md)、[docs/frontend.md](frontend.md) |
 | 原油双腿 | [docs/oil.md](oil.md) |

@@ -244,7 +244,18 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
   }
 
   const draft = editor?.draft ?? null;
-  const disabledSave = !data || !data.storageAvailable || saving || reloading || !dirty;
+  const saveBlocker = !data
+    ? '正在读取告警设置'
+    : !data.storageAvailable
+      ? (data.storageError ?? '存储不可用，暂不能保存设置')
+      : saving
+        ? '正在保存设置'
+        : reloading
+          ? '正在载入最新设置'
+          : !dirty
+            ? '尚未修改设置'
+            : null;
+  const disabledSave = saveBlocker !== null;
   const inputsDisabled = saving || reloading;
   return <details className="panel iv-alerts-panel" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="panel-h iv-alerts-summary">
@@ -299,10 +310,10 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
           </label>
         </div>
         <div className="iv-alert-actions">
-          <button type="button" className="button primary" disabled={disabledSave} data-busy={saving ? '' : undefined} onClick={() => void save()}>{saving ? '保存中…' : '保存设置'}</button>
-          <button type="button" className="button ghost" disabled={!dirty || inputsDisabled} onClick={() => { if (editor) { setEditor({ ...editor, draft: configToDraft(editor.baseConfig) }); setNotice(null); setStaleConflict(false); } }}>撤销修改</button>
-          <button type="button" className="button ghost" disabled={!data.robotAvailable || testing} data-busy={testing ? '' : undefined} onClick={() => void sendTest()}>{testing ? '发送中…' : '发送测试飞书'}</button>
-          {staleConflict || remoteChanged ? <button type="button" className="link-button" disabled={inputsDisabled} onClick={() => void reloadLatest()}>{reloading ? '载入中…' : '载入最新设置'}</button> : null}
+          <button type="button" className="button primary" disabled={disabledSave} title={saveBlocker ?? undefined} data-busy={saving ? '' : undefined} onClick={() => void save()}>{saving ? '保存中…' : '保存设置'}</button>
+          <button type="button" className="button ghost" disabled={!dirty || inputsDisabled} title={inputsDisabled ? '操作进行中' : !dirty ? '尚未修改设置' : undefined} onClick={() => { if (editor) { setEditor({ ...editor, draft: configToDraft(editor.baseConfig) }); setNotice(null); setStaleConflict(false); } }}>撤销修改</button>
+          <button type="button" className="button ghost" disabled={!data.robotAvailable || testing} title={testing ? '正在发送测试消息' : !data.robotAvailable ? '当前服务未配置飞书机器人' : undefined} data-busy={testing ? '' : undefined} onClick={() => void sendTest()}>{testing ? '发送中…' : '发送测试飞书'}</button>
+          {staleConflict || remoteChanged ? <button type="button" className="link-button" disabled={inputsDisabled} title={inputsDisabled ? '操作进行中' : undefined} onClick={() => void reloadLatest()}>{reloading ? '载入中…' : '载入最新设置'}</button> : null}
           {dirty ? <span className="muted">有未保存修改</span> : data.updatedAt ? <span className="muted">上次保存 {ivUtcTime(data.updatedAt)} UTC</span> : null}
         </div>
         {notice ? <p className={notice.tone === 'error' ? 'loss' : 'muted'} role="status">{notice.text}</p> : null}
@@ -498,7 +509,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
                 <td className="r num">{usdText(item.markUsd)}</td>
                 <td className="r num">{item.breakevenMovePct === null ? '--' : `±${item.breakevenMovePct.toFixed(1)}%`}</td>
                 <td className="r num">{ivPct(item.spreadPct)}</td>
-                <td className="r num">{item.totalOi.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
+                <td className="r num">{item.totalOi === null ? '—' : item.totalOi.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
               </tr>)}</tbody>
             </table>
           </div> : <div className="empty">当前 60–210 天到期区间暂无完整的平值双侧跨式报价。</div>}
@@ -558,7 +569,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
                 <td className="r num">{signedPt(row.ivVsAtm)}</td>
                 <td className="r num">{usdText(row.askUsd)} <small className="muted">/ {coinText(row.askCoin)}</small></td>
                 <td className="r num">{ivPct(row.spreadPct)}</td>
-                <td className="r num">{row.openInterest.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
+                <td className="r num">{row.openInterest === null ? '—' : row.openInterest.toLocaleString('en-US', { maximumFractionDigits: 1 })}</td>
                 <td className="r num">{usdText(row.volumeUsd)}</td>
               </tr>)}</tbody>
             </table>

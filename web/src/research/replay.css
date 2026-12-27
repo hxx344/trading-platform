@@ -17,6 +17,15 @@
 .aster-desk .aster-module .replay-checkbox input{width:auto;min-width:0;min-height:0;height:auto;margin:0;flex-shrink:0}
 
 .replay-dataset-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-xs) var(--space-md);padding:var(--space-sm) 14px;background:var(--surface-2);border-bottom:1px solid var(--surface-4);font-size:.75rem;color:var(--text-secondary)}
+.replay-adv-details{border-bottom:1px solid var(--surface-4);background:var(--surface-1)}
+.replay-adv-summary{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;padding:9px 14px;cursor:pointer;list-style:none;font-size:.75rem;font-weight:600;color:var(--text-secondary);background:var(--surface-2);user-select:none}
+.replay-adv-summary::-webkit-details-marker{display:none}
+.replay-adv-summary:hover{color:var(--text-primary);background:var(--surface-3)}
+.replay-adv-meta{margin-left:auto;color:var(--text-tertiary);font-weight:400;font-size:.6875rem}
+.replay-adv-caret{color:var(--text-tertiary);transition:transform var(--duration-fast) var(--ease-out);flex-shrink:0}
+.replay-adv-details[open] .replay-adv-caret{transform:rotate(180deg)}
+.replay-adv-details[open] .replay-adv-summary{border-bottom:1px solid var(--surface-4)}
+.replay-adv-grid{border-bottom:0}
 .replay-form-footer{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap;padding:var(--space-sm) 14px;background:var(--surface-2)}
 .replay-form-hint{font-size:.75rem;color:var(--text-tertiary)}
 

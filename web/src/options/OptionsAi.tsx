@@ -24,6 +24,9 @@ import {
   aiPayoffPreview,
   aiPlanAccess,
   aiPlanBody,
+  aiProposalPlanBlocker,
+  aiRefreshBlocker,
+  aiSettingsSaveBlocker,
   aiSettingsToDraft,
   describeProposalTaskLink,
   effectiveAiProposalStatus,
@@ -378,6 +381,20 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
   const takeawayText = thesisSum?.preview || marketSum?.preview || '';
   const showPrimaryCta = action === 'open' || (action === 'close' && !isMultiCloseAll);
   const canIgnore = proposal !== null && (proposal.status === 'active' || proposal.status === 'invalid');
+  const refreshReason = aiRefreshBlocker({
+    stale,
+    staleReason,
+    busyAction,
+    available: data.available,
+    storeError: data.storeError,
+    marketStale: data.market.stale,
+  });
+  const cancelReason = busyAction === 'cancel' ? '正在中止分析' : busyAction !== null ? '另一项操作进行中' : stale ? staleReason : null;
+  const proposalPlanReason = aiProposalPlanBlocker(data, stale, staleReason, Date.now(), busyAction);
+  const ignoreReason = busyAction === 'ignore' ? '正在忽略提案' : busyAction !== null ? '另一项操作进行中' : stale ? staleReason : null;
+  const trackedCloseReason = busyAction !== null ? '另一项操作进行中' : data.account.busy ? '有任务或订单未结束' : stale ? staleReason : null;
+  const settingsSaveReason = aiSettingsSaveBlocker({ stale, staleReason, dirty, busyAction, available: data.available });
+  const settingsRevertReason = busyAction !== null ? '另一项操作进行中' : !dirty ? '尚未修改设置' : null;
 
   return <div className="tab-pane ai-stack">
     <section className="panel ai-panel ai-toolbar-panel" aria-label="AI 提案控制栏">
@@ -409,8 +426,8 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
         </div>
         <div className="ai-actions-row">
           {data.running
-            ? <button type="button" className="button stop-execution" disabled={stale || busyAction !== null} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
-            : <button type="button" className="button primary" disabled={stale || busyAction !== null || !data.available || data.market.stale} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
+            ? <button type="button" className="button stop-execution" disabled={cancelReason !== null} title={cancelReason ?? undefined} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
+            : <button type="button" className="button primary" disabled={refreshReason !== null} title={refreshReason ?? undefined} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
         </div>
       </div>
       {stale && !resource.resuming ? <div className="ai-banner warn" role="status">{staleReason}。以下为上次同步的 AI 提案和持仓，刷新成功后才能带入确认框。</div> : null}
@@ -445,16 +462,16 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
           </div>
           {showPrimaryCta || canIgnore ? <div className="ai-hero-cta">
             {action === 'open' ? (
-              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan()}>
+              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} title={(!canUseProposal || busyAction !== null) ? (proposalPlanReason ?? '当前暂不可带入下单') : undefined} onClick={() => void prepareProposalPlan()}>
                 {busyAction === 'plan' ? '生成方案中…' : trackedGroups.length > 0 ? '带入确认框新增开仓' : '带入确认框开仓'}
               </button>
             ) : action === 'close' && !isMultiCloseAll ? (
-              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
+              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} title={(!canUseProposal || busyAction !== null) ? (proposalPlanReason ?? '当前暂不可带入下单') : undefined} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
                 {busyAction === 'plan' ? '生成方案中…' : proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? `带入确认框平仓 #${proposal.output.closeGroupId}` : '带入确认框平仓'}
               </button>
             ) : null}
             {canIgnore ? (
-              <button type="button" className="button ghost" disabled={stale || busyAction !== null} onClick={() => void ignoreLatest()}>
+              <button type="button" className="button ghost" disabled={ignoreReason !== null} title={ignoreReason ?? undefined} onClick={() => void ignoreLatest()}>
                 {busyAction === 'ignore' ? '处理中…' : '忽略此提案'}
               </button>
             ) : null}
@@ -556,7 +573,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
                     </span>)}
                   </div>
                 </div>
-                {isMultiCloseAll ? <button type="button" className="button primary ai-inline-cta" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
+                {isMultiCloseAll ? <button type="button" className="button primary ai-inline-cta" disabled={!canUseProposal || busyAction !== null} title={(!canUseProposal || busyAction !== null) ? (proposalPlanReason ?? '当前暂不可带入下单') : undefined} onClick={() => void prepareProposalPlan(group.groupId)}>
                   {busyAction === 'plan' ? '生成方案中…' : `带入确认框平仓 #${group.groupId}`}
                 </button> : null}
               </div>)}
@@ -607,7 +624,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
                 {group.originProposal ? <span>来源「{group.originProposal.title}」</span> : group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
                 {group.acceptedAt ? <span>{utcMinute(group.acceptedAt)} UTC</span> : null}
               </div>
-              <button type="button" className="button close-button tracked-group-close" disabled={stale || data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
+              <button type="button" className="button close-button tracked-group-close" disabled={trackedCloseReason !== null} title={trackedCloseReason ?? undefined} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
             </div>
             <div className="tracked-group-legs">
               {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
@@ -638,10 +655,10 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
         </div>
         {settingsError ? <p className="loss" role="status">{settingsError}</p> : null}
         <div className="ai-card-actions">
-          <button type="button" className="button primary" disabled={stale || !dirty || busyAction !== null || !data.available} onClick={() => void saveSettings()}>{busyAction === 'save' ? '保存中…' : '保存设置'}</button>
+          <button type="button" className="button primary" disabled={settingsSaveReason !== null} title={settingsSaveReason ?? undefined} onClick={() => void saveSettings()}>{busyAction === 'save' ? '保存中…' : '保存设置'}</button>
           {(settingsConflict || remoteChanged)
-            ? <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void reloadLatestSettings()}>{busyAction === 'reload' ? '载入中…' : '载入最新设置'}</button>
-            : <button type="button" className="button ghost" disabled={!dirty || busyAction !== null} onClick={() => { setEditor({ baseRevision: editor.baseRevision, baseSettings: editor.baseSettings, draft: aiSettingsToDraft(editor.baseSettings) }); setSettingsError(null); setSettingsConflict(false); }}>撤销修改</button>}
+            ? <button type="button" className="button ghost" disabled={busyAction !== null} title={busyAction !== null ? '另一项操作进行中' : undefined} onClick={() => void reloadLatestSettings()}>{busyAction === 'reload' ? '载入中…' : '载入最新设置'}</button>
+            : <button type="button" className="button ghost" disabled={settingsRevertReason !== null} title={settingsRevertReason ?? undefined} onClick={() => { setEditor({ baseRevision: editor.baseRevision, baseSettings: editor.baseSettings, draft: aiSettingsToDraft(editor.baseSettings) }); setSettingsError(null); setSettingsConflict(false); }}>撤销修改</button>}
         </div>
       </div>
     </details> : null}

@@ -267,6 +267,8 @@ export interface LiveOutcomeCounts {
   /** notFilled 里没发出第一腿就放弃的笔数（意图过期、发单前的报价或实时价差复核没过）；其余是第一腿发出去却没成交。 */
   unsent?: number;
 }
+/** 北京时间当日全部已平仓记录的净额（不受最近列表条数限制）。complete 为 false 时 netUsd 为 null，note 说明缺什么。 */
+export interface DailyNetView { dayStartMs: number; netUsd: number | null; complete: boolean; note: string | null }
 export interface LiveView {
   now: number; settings: LiveSettings; exec: LiveExecSettings; halt: string | null; haltSeq?: number; paused: Record<string, string>;
   /** v0.119.0 起：内存中的开仓自动暂停（旧服务没有）。 */
@@ -277,6 +279,8 @@ export interface LiveView {
   entropyExec?: EntropyExecStatus | null;
   /** trades 是最近 50 笔已结束的持仓（含第一腿没成交、什么都没发生的）；totals 只算有成交的。 */
   positions: LivePosition[]; trades: LivePosition[]; todayNetUsd: number; totals: { trades: number; netUsd: number; wins: number };
+  /** 平台亏损熔断用的北京时间当日净额；todayNetUsd 仍按 UTC 日。 */
+  dailyLoss: DailyNetView;
   /** 以下 v0.114.0 起，旧服务没有：未结束持仓的估值与平仓线（按持仓编号）。 */
   marks?: Record<string, LivePositionMark>;
   /** trades 里排不下的、更早的有成交持仓（新的在前）：与 trades 里有成交的合起来是最近 50 笔有成交的，没成交的再多也挤不掉它们。 */
@@ -1100,6 +1104,7 @@ export interface ScalpLiveView {
   config: ScalpLiveConfig;
   presets: readonly ScalpPreset[];
   halt: string | null;
+  haltSeq?: number;
   paused: Record<string, string>;
   cooldown: Record<string, number>;
   errors: Record<string, number>;
@@ -1288,6 +1293,8 @@ export interface MakerView extends MakerViewM2Ext {
   dbError: string | null;
   retentionDays: { orders: number; trades: number };
   todayNetUsd: number;
+  /** 平台亏损熔断用的北京时间当日实盘净额，不含观察盘；todayNetUsd 仍按 UTC 日。 */
+  dailyLoss: DailyNetView;
   todayGrossFeesUsd: number;
   todayRebateUsd: number;
   todayNetBeforeRebateUsd: number;

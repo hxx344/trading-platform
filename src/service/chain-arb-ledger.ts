@@ -6,7 +6,7 @@ import type { GateDepositSource } from '../chain-arb/gate-deposit-proof.ts';
 import { readDex } from '../chain-arb/dex.ts';
 import type { DexFetcher } from '../chain-arb/dex-request.ts';
 import { compareChainArb } from '../chain-arb/estimate.ts';
-import { CHAIN_ARB_TTL_MS, isDepositVenue, parseChainArb, VENUE_NAMES, type ChainArbView, type DepositVenue } from '../chain-arb/model.ts';
+import { CHAIN_ARB_MAX_IMPACT_BPS, CHAIN_ARB_TTL_MS, isDepositVenue, parseChainArb, VENUE_NAMES, type ChainArbView, type DepositVenue } from '../chain-arb/model.ts';
 import { assertOkxDirectory, type OkxDirectory, type OkxDirectorySource } from '../chain-arb/okx-network.ts';
 import { createQuoteBudget } from '../chain-arb/quote-budget.ts';
 import type { createChainArbMarket } from '../chain-arb/read.ts';
@@ -118,11 +118,32 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
       const current = () => !!proof && now() >= time && now() < proof.expiresAt && proof.current();
       const confirmed = !!buy.evidence?.transferRaw && current();
       const view = compareChainArb(input, buy, { ...book, minDeposit: proof?.minDeposit ?? book.minDeposit }, time);
+      const minDepositError = '预计到账数量低于该网络最低充值量';
+      const bought = new D(buy.rawQuantity + 'e-' + buy.decimals);
+      const hasPerpBook = 'bids' in book.perp && book.perp.bids.length > 0;
+      const verifiedBelowMinDeposit = !confirmed
+        && !!view.dex.execution
+        && view.dex.execution.impactBps <= CHAIN_ARB_MAX_IMPACT_BPS
+        && current()
+        && book.deposit === true
+        && !('error' in book.spot)
+        && bought.lt(proof!.minDeposit);
       if (!confirmed || !view.dex.execution) {
         if (view.dex.execution) {
           view.dex.execution.transferQuantity = null; view.dex.execution.transferAmount = null;
         }
         view.dex.swapGasUsdt = null;
+        if (verifiedBelowMinDeposit) {
+          if (scanning) {
+            view.screenedUnprofitable = true;
+            if (!hasPerpBook) view.screenedPerpFailed = true;
+          }
+          const spotRateLimited = 'error' in view.spot && view.spot.rateLimited;
+          const perpRateLimited = spotRateLimited || ('error' in book.perp && book.perp.rateLimited) || ('error' in view.perp && view.perp.rateLimited);
+          view.spot = { error: minDepositError, ...(spotRateLimited ? { rateLimited: true as const } : {}) };
+          view.perp = { error: minDepositError, ...(perpRateLimited ? { rateLimited: true as const } : {}) };
+          return view;
+        }
         if (unprofitable) {
           view.screenedUnprofitable = true;
           if (!perpScreened) view.screenedPerpFailed = true;
@@ -136,6 +157,10 @@ export function withChainArbLedger(market: Market, ledger?: OkxDirectorySource, 
         view.spot = blocked(view.spot, book.spot);
         view.perp = blocked(view.perp, 'error' in book.perp ? book.perp : book.spot);
         return view;
+      }
+      if (scanning && 'error' in view.spot && view.spot.error === minDepositError) {
+        view.screenedUnprofitable = true;
+        if (!hasPerpBook) view.screenedPerpFailed = true;
       }
       view.dex.execution.depositVenue = venue;
       view.dex.execution.depositExpiresAt = proof!.expiresAt;

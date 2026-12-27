@@ -867,8 +867,12 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       updatedAt: h.updatedAt,
     };
   });
-  const allHedges = [...input.autoHedges, ...manualViews];
-  const autoShortCap = input.autoHedges.reduce((acc, item) => acc + item.qty, 0);
+  const autoPositionsOk = sources.positions.ok && input.positionsStatus !== 'unavailable';
+  const activeAutoHedges = autoPositionsOk
+    ? input.autoHedges
+    : input.autoHedges.filter(h => h.source !== 'asset');
+  const allHedges = [...activeAutoHedges, ...manualViews];
+  const autoShortCap = activeAutoHedges.reduce((acc, item) => acc + item.qty, 0);
   const manualShortCap = manualViews.reduce((acc, item) => acc + item.qty, 0);
   const totalHedgedCap = autoShortCap + manualShortCap;
 
@@ -900,12 +904,12 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     }
   }
   const weightedEntryPriceUsd = weightedPriceDen > 0 ? weightedPriceNum / weightedPriceDen : null;
-  const lockedCapValueUsd = totalHedgedCap > 0
-    ? (missingLockedPrice ? null : lockedCapValueSum)
-    : 0;
-  const coverageAccruedPct = totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
-  const coverageExpectedPct = expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
-  const netUnhedgedCap = expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
+  const lockedCapValueUsd = autoPositionsOk
+    ? (totalHedgedCap > 0 ? (missingLockedPrice ? null : lockedCapValueSum) : 0)
+    : null;
+  const coverageAccruedPct = autoPositionsOk && totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
+  const coverageExpectedPct = autoPositionsOk && expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
+  const netUnhedgedCap = autoPositionsOk && expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
 
   // 锁价只配官方已分配量，剔除 ticking、预期底息、未对冲市值与反向合约按标记价折出的数量。
   const confirmed = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.accruedCap) ?? 0), 0);
@@ -1008,7 +1012,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const sRoi = sNetPnl !== null && basisUsd !== null && basisUsd > 0 ? (sNetPnl / basisUsd) * 100 : null;
     const sBreakeven = netBurnUsd !== null && totCap > 0 ? Math.max(0, netBurnUsd) / totCap : null;
     let hedgedNetPnlUsd: number | null = null;
-    if (netBurnUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null && settled !== null) {
+    if (autoPositionsOk && netBurnUsd !== null && capPriceUsd !== null && lockedCapValueUsd !== null && settled !== null) {
       const unhedgedVal = (totCap - totalHedgedCap) * capPriceUsd;
       hedgedNetPnlUsd = lockedCapValueUsd + unhedgedVal - netBurnUsd + settled;
     }

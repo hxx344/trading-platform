@@ -88,7 +88,8 @@
 .ns-desk.oil-page .ns-kv-grid { grid-template-columns: repeat(2,minmax(0,1fr)); border-top: 1px solid var(--border); padding-top: var(--space-sm); }
 .ns-desk.oil-page .ns-kv-grid > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .ns-desk.oil-page .ns-kv-grid dt { font-size: .75rem; }
-.ns-desk.oil-page .ns-kv-grid dd { font-family: var(--font-sans); font-size: .8125rem; }
+.ns-desk.oil-page .ns-kv-grid dd { font-size: .8125rem; }
+.ns-desk.oil-page .ns-kv-grid dd:not(.mono) { font-family: var(--font-sans); }
 .ns-desk .ns-annual { display: block; }
 .ns-desk .ns-formula { display: inline-block; }
 .ns-desk.oil-page .ns-kv-grid dd.ok, .ns-desk .ns-mini-table td.ok { color: var(--emerald); }

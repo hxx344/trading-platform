@@ -9,7 +9,7 @@ export const ALL_VENUES = [
 ] as const;
 export const MARKET_SUPPORTED_VENUES = ALL_VENUES;
 // 新增行情源不能自动获得实盘权限。
-const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID'] as const;
+const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
 export type TradingVenue = typeof TRADING_VENUES[number];
@@ -524,6 +524,7 @@ export interface CrossExClient {
     owned: Record<LegacyVenue, string>;
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
+    closeAudit?: 'reduce' | 'restore';
   }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
@@ -637,7 +638,20 @@ export interface Job {
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
-  autoResume?: { attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number; residual?: string; residualAt?: number; checkingConflict?: true; generic?: true };
+  autoResume?: {
+    attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number;
+    residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
+    // 仅新版启动或继续确认授予，旧任务重启不能从计划参数推断。
+    continuousRepriceUntil?: number;
+    // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。
+    restoreClose?: {
+      binding: string; until: number; base: string; done: string; sent: number;
+      reading?: true;
+      limits?: { at: number; value: string }[];
+      source?: { text: string; gate: string; short: string; before: string; done: string;
+        id?: string; filled?: string; gateAt?: number; shortAt?: number };
+    };
+  };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

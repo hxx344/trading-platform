@@ -21,6 +21,10 @@ small{font-size:.75rem}
 .spin{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:var(--control-height);padding:5px var(--space-md);border:1px solid transparent;border-radius:var(--radius-sm);font-size:.8125rem;font-weight:500;line-height:1.4;white-space:nowrap;transition:background-color .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease;cursor:pointer}
+/* 裸 .button 默认等同 .secondary 且使用 :where 零特异性，任何模块自有按钮类都能无冲突覆盖。 */
+:where(.button){background:var(--surface-3);border-color:var(--surface-5);color:var(--text-primary)}
+:where(.button:hover:not(:disabled)){background:var(--surface-4);border-color:var(--surface-6)}
+.button.ghost{background:transparent;border-color:var(--surface-5);color:var(--text-secondary)}.button.ghost:hover:not(:disabled){background:var(--surface-3);border-color:var(--surface-6);color:var(--text-primary)}
 .primary{background:var(--accent);color:var(--primary-foreground);border-color:var(--accent);font-weight:600}.primary:hover:not(:disabled){background:var(--accent-dim);border-color:var(--accent-dim)}
 .secondary{background:var(--surface-3);border-color:var(--surface-5);color:var(--text-primary)}.secondary:hover:not(:disabled){background:var(--surface-4);border-color:var(--surface-6)}
 .button.danger{background:var(--error-soft);border-color:var(--error-border);color:var(--error);font-weight:600}.button.danger:hover:not(:disabled){background:color-mix(in srgb,var(--error) 22%,transparent);border-color:var(--error)}
@@ -47,7 +51,7 @@ small{font-size:.75rem}
 @media(prefers-reduced-motion:reduce){.skeleton-card,.skeleton-bar,.spin{animation:none}}
 /* 全局暗色确认/提示框 */
 .tp-dialog{padding:0;border:1px solid var(--surface-5);border-radius:var(--radius-lg);width:min(460px,calc(100vw - 28px));max-height:calc(100dvh - 40px);background:var(--surface-2);color:var(--text-primary);box-shadow:var(--shadow-lg),var(--panel-highlight);overflow:hidden}
-.tp-dialog::backdrop{background:rgba(3,5,8,.76);backdrop-filter:blur(3px)}
+.tp-dialog::backdrop{background:var(--backdrop-bg);backdrop-filter:blur(3px)}
 .tp-dialog-danger{border-color:var(--error-border)}
 .tp-dialog-card{display:flex;flex-direction:column;max-height:calc(100dvh - 42px)}
 .tp-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-md);padding:14px 18px;border-bottom:1px solid var(--surface-4)}
@@ -70,6 +74,9 @@ small{font-size:.75rem}
 .callout.error{color:var(--error);background:var(--error-soft);border-color:var(--error-border)}
 .callout-action{flex-shrink:0;border:0;background:none;color:inherit;text-decoration:underline;font:inherit;cursor:pointer;padding:0}
 .state-panel.error>svg{color:var(--error)}
+.callout>.state-panel{flex:1;padding:var(--space-md)}
+.svg-plot-tooltip[data-dock="left"]{left:8px;right:auto}
+.svg-plot-tooltip[data-dock="right"]{right:8px;left:auto}
 .table-empty{text-align:center;color:var(--text-tertiary);padding:18px 20px;font-size:.75rem}
 .wb-page{display:flex;flex-direction:column;gap:var(--space-lg);min-width:0}
 .wb-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-lg)}
@@ -92,13 +99,16 @@ small{font-size:.75rem}
 .panel>.table-wrap{margin:10px 0 12px}
 table.data{border-collapse:collapse;width:100%;font-size:.75rem}
 table.data th{position:sticky;top:0;z-index:1;background:var(--surface-3);color:var(--text-tertiary);font-weight:500;text-align:left;white-space:nowrap;padding:7px 10px;border-bottom:1px solid var(--surface-4)}
-table.data td{padding:7px 10px;border-bottom:1px solid var(--surface-4);vertical-align:top;color:var(--text-primary);overflow-wrap:break-word}
+table.data td{padding:7px 10px;border-bottom:1px solid var(--surface-4);vertical-align:top;overflow-wrap:break-word}
+/* 默认文字色降为零特异性，单元格上的 .ok/.err/.an-up/.an-down 等语义色不再被覆盖。 */
+:where(table.data td){color:var(--text-primary)}
 table.data tbody tr{transition:background-color .15s ease}
 table.data tbody tr:hover{background:var(--surface-3)}
 /* On a phone the tables keep a readable width and scroll sideways inside their own box instead of breaking every word. */
 @media (max-width:720px){table.data{min-width:640px}}
 table.data tr:last-child td{border-bottom:0}
 table.data td.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+table.data :is(th,td).num{text-align:right}
 .mono{font-family:var(--font-mono)}
 .ok{color:var(--emerald)}
 .err{color:var(--error)}
@@ -147,8 +157,8 @@ table.data.module-switch-table{min-width:0}
 table.data.module-switch-table td{white-space:nowrap;vertical-align:middle}
 table.data.module-switch-table td.module-switch-name{white-space:normal;overflow-wrap:anywhere;width:100%}
 table.data.module-switch-table td.module-switch-name>small{display:block;margin-top:var(--space-xs);color:var(--text-tertiary);font-size:.6875rem;line-height:1.5}
-/* 研究室加入后，短桌面展开全部八个工作区时保持两列无需纵向滚动。 */
-@media(min-width:901px) and (max-height:840px){
+/* 研究室加入后，31 模块在 1280×900 等中短桌面展开八个工作区时保持两列无需纵向滚动或底部裁切。 */
+@media(min-width:761px) and (max-height:940px){
   .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-item{min-height:24px;padding-block:2px}
 }
 /* 统一未决交易回执条（UX-5）：三套恢复面板共用 .callout 视觉、一键复制原号与核对指引。 */
@@ -173,8 +183,16 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .tp-receipt-guide ol{margin:4px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:2px}
 .tp-receipt-actions{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;margin-top:2px}
 .ks-boundary-fallback{position:fixed;inset:auto 16px 16px auto;z-index:60;max-width:min(480px,calc(100vw - 32px));align-items:center;flex-wrap:wrap;box-shadow:var(--shadow-lg)}
+.panel[id]{scroll-margin-top:var(--space-md)}
+.tp-jump-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-2);min-width:0}
+.tp-jump-label{font-size:.75rem;color:var(--text-tertiary);margin-right:2px;white-space:nowrap}
+.aster-desk .tp-jump-chip{display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:2px 9px;border:1px solid var(--surface-5);border-radius:var(--radius-pill);background:var(--surface-1);color:var(--text-secondary);font:500 .75rem/1.3 var(--font-sans);cursor:pointer;white-space:nowrap}
+.aster-desk .tp-jump-chip:hover{background:var(--surface-3);color:var(--text-primary);border-color:var(--accent-border)}
+.aster-desk .tp-jump-chip:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.tp-jump-badge{padding:0 5px;border-radius:var(--radius-pill);background:var(--error-soft);color:var(--error);border:1px solid var(--error-border);font:600 .6875rem/1.25 var(--font-mono)}
 @media(max-width:760px){
   .tp-receipt-copy,.tp-receipt-actions .button{min-height:36px}
+  .aster-desk .tp-jump-chip{min-height:32px;padding:4px 10px}
 }
 
 /* Cap YT 持有临界条件 */

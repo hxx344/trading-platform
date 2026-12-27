@@ -3828,3 +3828,49 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **失败路径与回滚**　没有数据库结构变更，旧版本会忽略新增字段。回滚前须先核清全部待核委托，旧版本会在 11 分钟后按一整步容差归档。
 - **已知限制**　Lighter 查无且实仓不符时只提醒人工，页面没有按原号人工结单的入口，确认后仍会回到待核。Hyperliquid 停机过久、成交记录超过 6 页时可能一直读不全，会持续待核并告警。其他实盘策略正在占用同场所同标的时，该配对暂停推进并告警。Lighter 过期归档只核对原子账户实仓，不核对本单成交，同一子账户同标的恰有等量反向成交时可能漏记。
 - **范围外**　已并入结算底数的历史归档没有原号，无法自动复查，开启实盘前须人工核对双腿实仓。未接真实账户验证。
+
+## 98. Lighter 撤单签名、双边与预测挂单风控闭环及剥头皮恢复守卫（2026-12-27，R3，回滚版本 v0.392.2）
+
+### 98.1 用户可见行为
+
+1. **Lighter 实盘撤单与未知订单号保护（P0-1）**：
+   - `src/core/lighter-signer.ts` 正式绑定 `lighter-signer.wasm` 导出的 `SignCancelOrder` 并实现 `signCancelOrder`（`txType = 15`，逐项校验 `AccountIndex`、`ApiKeyIndex`、`MarketIndex`、`Index`、`Nonce`、`ExpiredAt` 与签名长度），使 Lighter / RH 实盘 `double-maker` 与 `order-bench` 被动挂单可正常签名撤单。
+   - `src/varlighter/orders.ts` 的 `cancelByCloid` 在撤单前未能取得交易所 `order_index`（`orderIndex === null`）时绝不拿 48-bit `clientOrderIndex` 顶替，直接返回 `{ kind: 'unknown' }` 转待核。
+   - `src/varlighter/double-maker.ts` 对单笔挂单连续 `>= 3` 次 `cancelByCloid` 返回 `notSent` 时立即将该配对锁入 `attention` 待人工核对并暂停盲目循环重试，消除每秒重置 `resting` 的死循环。
+2. **DEX 接入全局急停、总览风控、飞书告警与优雅停机排空（P0-2）**：
+   - 全局急停同步检查并关停 `double-maker`（`POST double-maker/config { enabled: false }` 立即驱动在簿开仓单撤销并由急停轮询确认，未撤清一律报 `unknown`）；对 `maker` 提供免 `sessionId` 冲突的内部急停路径（`POST maker/stop { emergency: true }`）且 `maker/stop` 等待实盘撤单任务执行完毕后再返回，若仍有未撤清或 `pending_reconcile` 实盘委托则急停报 `unknown`。
+   - `overviewSummary()`、`reportSummary()`、`/api/risk/overview` 与飞书 `liveAlerts()` 完整纳入 M2 实盘 `maker`、`double-maker` 与 `order-bench` 未决状态、单腿/待人工计数与实盘双腿名义敞口（观察盘不计入实盘敞口）。
+   - `engine.loop()` 停机时先等待在途后台任务 `Promise.allSettled([...jobs])` 排空并关闭 `makerEngine`，最后再调用 `closeAllSigners()`，防止停机瞬间截断在途撤单或减险签名。
+3. **双边被动挂单精度、公共步长与行情漂移重报（P0-3、P0-4、P1-9..P1-11）**：
+   - `double-maker` 的 Hyperliquid 腿（`entropy` / `xyz`）被动挂单价改用 `roundEntropyPostOnlyPrice`，超时/止损降级 IOC 限价改用 `roundHyperliquidPrice`，严格满足 HL `<= 5` 位有效数字与 `priceDecimals` 双向约束。
+   - `floorCommonQty` 按双腿较粗公共步长双向回对齐并强制验证 `|hlQty - ltQty * ratio| <= 1e-9`；非 `reduceOnly` 开仓与被动/IOC 补单校验双腿 `minQuote`，不足最小名义额的非 `reduceOnly` 残差尾量直接转 `attention` 人工处理，避免无界拒单循环。
+   - `engine.loop()` 驱动 `double-maker` 时注入双腿实时档位 Maker 费率；`quoting_dual` 双腿在簿期间若盘口漂移超 `requoteDriftBps`、方向翻转或锁定净边际跌破门槛，先撤清核实终态再重报。
+4. **M2 预测挂单实盘对冲防重发、强平持久化、残腿保锁与观察盘对齐（P0-5、P0-6、P1-9、P1-11、P1-14、P2-16、P2-20）**：
+   - 快腿 IOC 对冲返 `unknown` 时，`resolveUnknownInFlightHedge` 仅在原号明确返回 `done` 时即时入账；对于 `absent` 查无，强制要求满场所 `ORDER_EXPIRY_MS`、按对账间隔连续 `>= 3` 次 `absent` 且具备发单前无未决干扰的新鲜全账户实仓基线并在查单后现读全户实仓无变化才允许核销，否则保持 `unknown`/`attention`，彻底杜绝双倍 IOC 对冲。
+   - M2 慢腿 GTC `Alo` 未知单核销额外核查 `openOrders` 活跃挂单列表不在簿（未读全或仍在簿一律保持 `pending_reconcile`）；开仓风控（`MarginGuardian` 与休市逐仓杠杆）仅阻断新 `open` 单，放行 `reduceOnly` 被动减仓单（L084）。
+   - 强平期间统一配对锁并阻断同对 `role === 'open'` 新挂单；发单前持久化 `inFlightUnwinds` 原单号与阶段进度；重启恢复保留 `qty > 0 || (hedgedQty ?? 0) > 0 || Boolean(attentionReason)` 的残腿持仓与 L205 同账户锁；`clearLiveAttention` 强制现读核验双腿实仓已配平（或均归零）后才允许解除并对齐账实。
+   - 移除分片平仓对负毛费的 `Math.max(0, ...)` 截断，跨独立钱包地址不混用 `entropy` 费率快照；观察盘对齐整点护盾闪撤、整点后 4m 平仓冻结与 `bboClip` 多切片滚动建仓，并按 `${slowVenue}:${symbol}` 隔离同标的跨场所状态、将 `bboClip` 纳入自适应缓存签名。
+5. **剥头皮实盘野仓门禁、恢复核验与忙态平仓保留（P0-7、P1-12、P2-15）及其他连接器加固（P1-13、P2-14、P2-17..P2-19）**：
+   - `scalp-live` 新开仓 `openGate(!draft)` 拦截专用账户上的未记录远端野仓（遵守 L054 时间序）；`resume()` 支持校验 `expectedHaltSeq`、强制核验全户新鲜账实一致并将 `nextReconcileAt` 置为当前时刻；`updateAndCheckTrail` 移除开仓 `maxQuoteAgeSec` 限制并锁存止损触发态，`busy` 期间保留反向平仓脉冲并在前单结束后立即推进；补齐 `onlyIsolated` 休市逐仓杠杆门禁并保留有限负费率。
+   - `l2_band` 跨零翻仓与 `backtest.ts` 统一接入整点后 `[00m..04m] UTC` 顺资费平仓冻结守卫（保留止损/超时 L084 豁免）；Lighter 多分片历史查询遍历全部 `1..4` 分片合并，`keys-setup` 保留既有同主号 `accountIndices`；`entropy-exec` 查单身份冲突透传 `conflict: true` 并拦截矛盾终态与 WS 协议错误为 `unknown`；`lead-streams` Bybit 线性目录按 `nextPageCursor` 有界翻页，异常档位/空侧/倒挂即时 `resyncBook()` 并记 `onGap()` 断段。
+
+### 98.2 影响面与待改文件
+
+- **签名器与构建说明**：`src/core/lighter-signer.ts`、`scripts/build-lighter-signer.sh`。
+- **VarLighter / DEX 核心与宿主**：`src/varlighter/{orders,double-maker,maker-engine,maker-paper,maker-adaptive,scalp-live,engine,backtest,accounts,entropy-exec,lead-streams,lead,views}.ts`、`src/dex/{host,keys-setup}.ts`。
+- **执行面总览与全局急停接线**：`src/service/{cockpit-wiring,global-risk}.ts`（严守进程边界，不导入 `src/varlighter/**`）。
+- **文档与测试**：`docs/{dexspread,varlighter,global-risk}.md`、`test/{dex-lighter-signer,dex-orders,dex-keys,dex-accounts,dex-scalp-live,dex-maker-paper,dex-lead,varlighter,varlighter-double-maker-safety,varlighter-lighter-shards-double-maker,varlighter-m2-alo-shield,kill-switch-confirmation,global-risk}.test.ts`。
+
+### 98.3 失败路径与回滚版本
+
+- **失败路径（Fail-Closed）**：
+  - Lighter `cancelByCloid` 缺 `order_index`、签名器不可用或撤单后核单查无时一律保 `unknown` / 连续 `notSent` 锁入 `attention`，绝不伪造已撤或发双倍 IOC；
+  - 全局急停遇 `double-maker` 或 M2 `maker` 在途挂单未撤清、`pending_reconcile` 未决或 IPC 超时，一律如实报 `status: 'unknown'`（`allConfirmedStopped: false`）；
+  - M2 `clearLiveAttention` 与 `scalp/resume` 在账户快照缺失、陈旧或账实未配平时拒绝解除（409 / 503），不篡改未核实持仓。
+- **回滚版本**：**`v0.392.2`**（同时 100% 兼容回滚至 `v0.392.1` 与 `v0.391.2`）。零 `config.json` / `secrets.json` 契约变更、零 SQLite 表结构变更；新增的持久化 JSON 字段（如 `cancelNotSentCount`、`inFlightUnwinds`、`preSendAccountBaseline`、`trailTriggeredAt`）均为可选字段，旧版本读取时自动忽略。回滚前应先停用实盘开关并核清在途挂单与待人工配对。
+
+### 98.4 范围外事项
+
+- 不触碰真实交易所网络、真实账户或 `probes/`；不修改 `lighter-signer.wasm` 上游源码提交与 `SHA256SUMS`。
+- 不在全局急停中对已开双腿持仓自动发起市价强平（急停仅关停自动开仓并撤销在簿挂单）。
+- 前端页面布局与交互调整不在本节后端 R3 修复范围内。

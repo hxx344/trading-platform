@@ -3,8 +3,8 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  hasLighter, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -15,7 +15,7 @@ import {
   scopedStopQuestion, submitDomainTrade, type ScopedTradeStop,
 } from '../domain-trade-requests.ts';
 import { readAccessDenied } from '../live-resource.ts';
-import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
@@ -73,9 +73,21 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   if (clearCache) retained.current = null;
   else if (resource.data) retained.current = { data: resource.data, receivedAt: resource.receivedAt };
   const fallback = !clearCache && !resource.data && awaitingRead ? retained.current : null;
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
+  const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const state = accessDenied ? null : (resource.data ?? fallback?.data ?? null);
   const receivedAt = accessDenied ? null : (resource.data ? resource.receivedAt : (fallback?.receivedAt ?? null));
-  const clock = useCoarseNow(1000, receivedAt);
+  const receivedAtRef = useRef<number | null>(receivedAt);
+  receivedAtRef.current = receivedAt;
+  const needSecondClock = Boolean(preview || balancePreview || rebalancePreview || active(state?.job));
+  const [rawClock, setRawClock] = useState(() => Date.now());
+  useEffect(() => startCoarseClock(needSecondClock ? 1000 : 2000, tickNow => {
+    if (needSecondClock || tickNow - (receivedAtRef.current ?? 0) >= 2200) {
+      setRawClock(tickNow);
+    }
+  }), [needSecondClock]);
+  const clock = Math.max(rawClock, receivedAt ?? 0);
   const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
   const now = serverNow(clock);
   const stale = !receivedAt || clock - receivedAt > 12000;
@@ -105,9 +117,6 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const rebalanceDrafts = useMemo(() => new Map<string, RebalanceDraftEnvelope>(), [sessionScope, state?.bindingVersion]);
   const pausedDrafts = useMemo(() => new Map<string, { key: string; values: PausedDraft }>(), [sessionScope, state?.bindingVersion]);
   const unavailable = retired || switchingPair || status !== 'ready' || stale || !validSessionScope(sessionScope);
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
-  const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const previousScope = useRef(sessionScope);
   const previousBinding = useRef(state?.bindingVersion);
   useLayoutEffect(() => {
@@ -161,7 +170,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const saved = drafts.current.get(pairKey(nextPair));
       const next = saved ?? entryDraft(nextPair);
       // 没有操作过的初始试算保留既有默认值。手填金额、数量和条件只属于原组合。
-      if (!saved && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
+      if (!saved && !hasLighter(nextPair) && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
       if (!saved && isLegacyPair && isLegacyKoruPair(nextPair)) next.mode = draft.mode;
       updateDraft(next);
       return;
@@ -184,7 +193,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         pair: nextPair, conditions: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
-        mode: current.mode === 'rpi' ? 'fok' : current.mode,
+        mode: hasLighter(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
         ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
       };
     });
@@ -354,6 +363,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setPreview(response);
   });
 
+  const executionGrants = (plan: Job['plan']) => ({
+    ...(canRestoreClose(plan) && { restoreClose: true }),
+    ...(state?.portfolio && canRepriceContinuously(plan) && { continuousReprice: true }),
+  });
+
   const start = () => perform(async () => {
     if (!livePreview || deny) return;
     const { previewId, plan, expiresAt } = livePreview;
@@ -383,7 +397,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
-    await write('start', { previewId, ...confirmMode(plan) });
+    await write('start', { previewId, ...confirmMode(plan), ...executionGrants(plan) });
   });
 
   const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
@@ -699,7 +713,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       '账户 ' + scope.uid + ' · 任务 ' + job.id,
       '已完成 ' + job.done + '，剩余 ' + scope.remaining + ' → ' + remaining,
-      '原计划\n' + summary(job.plan, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
+      '原计划\n' + summary(job.plan, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none', job }),
       '修改后\n' + summary({ ...job.plan, ...fields }, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
       '保存后保持暂停，继续实盘需另行确认。',
     ].join('\n\n');
@@ -739,7 +753,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const body = groupHandoff
       ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
       : resume
-      ? { action, jobId: job.id, ...resume }
+      ? { action, jobId: job.id, ...resume, ...executionGrants(job.plan) }
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id };

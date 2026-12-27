@@ -1088,12 +1088,15 @@ test('Defect #16 [P1] src/crossex/pair-pricing.ts: multi-batch close zeroes post
   };
   const mkt: Market = {
     gate: cxQuote('BYBIT', 'BYBIT_FUTURE_BTC_USDC', '100', now),
-    short: cxQuote('LIGHTER', 'LIGHTER_FUTURE_BTC_USDC', '100', now),
+    short: { ...cxQuote('LIGHTER', 'LIGHTER_FUTURE_BTC_USDC', '100', now), bookSpec: {
+      at: now, native: 'BTC:1', value: '1',
+      lighter: { minQuote: '10', maxQuote: '100000', maxBase: '1000', maxPrice: '100000', reduceOnly: false },
+    } },
   };
 
   // 1) Multi-batch close (qty=100, slice=25 => 4 batches): post-close remaining on BOTH legs must be 0 notional!
   const closePlan: Plan = {
-    action: 'close', short: 'BINANCE', pair, qty: '100', slice: '25', intervalSec: 30,
+    action: 'close', mode: 'maker', short: 'BINANCE', pair, qty: '100', slice: '25', intervalSec: 30,
     slippageBps: '10', spreadBps: '-10', feeBps: '5', capital: '50000', dividend: '0',
     gateLeverage: '10', shortLeverage: '10', legALeverage: '10', legBLeverage: '10',
   };

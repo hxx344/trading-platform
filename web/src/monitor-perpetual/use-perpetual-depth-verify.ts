@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
 import { api, ApiError } from '../api.ts';
-import { observeReadActivity, readsAllowed } from '../shared/read-activity.ts';
+import { foregroundReadsAllowed, observeReadActivity } from '../shared/read-activity.ts';
 
 export const PERPETUAL_DEPTH_VERIFY_PATH = '/api/monitor/perpetual/depth-verify';
 const MAX_PAIRS = 12;
@@ -151,13 +151,13 @@ export function usePerpetualDepthVerifySync(
 
     const schedule = (ms: number) => {
       clearTimer();
-      if (stopped || unsupported || !readsAllowed(active)) return;
+      if (stopped || unsupported || !foregroundReadsAllowed(active)) return;
       timer = setTimeout(() => { void run(); }, ms);
     };
 
     const run = async () => {
       clearTimer();
-      if (stopped || unsupported || !readsAllowed(active)) return;
+      if (stopped || unsupported || !foregroundReadsAllowed(active)) return;
       controller?.abort();
       const current = new AbortController();
       controller = current;
@@ -200,18 +200,19 @@ export function usePerpetualDepthVerifySync(
     };
 
     const synchronize = () => {
-      if (!readsAllowed(active)) {
+      if (!foregroundReadsAllowed(active)) {
         clearTimer();
         controller?.abort();
+        setLoading(false);
       } else if (timer === null && !unsupported) {
         void run();
       }
     };
 
     const stopObserve = observeReadActivity(synchronize, () => {
-      if (readsAllowed(active) && !unsupported) void run();
+      if (foregroundReadsAllowed(active) && !unsupported) void run();
     });
-    if (readsAllowed(active)) void run();
+    if (foregroundReadsAllowed(active)) void run();
 
     return () => {
       stopped = true;

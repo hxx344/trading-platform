@@ -3,7 +3,8 @@ import { KeyRound, ShieldCheck } from 'lucide-react';
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { useDialogGuard } from '../AppDialog.tsx';
-import { Callout } from '../StateViews.tsx';
+import { LazyBoundary } from '../LazyBoundary.tsx';
+import { Callout, StatePanel } from '../StateViews.tsx';
 import { ApiError, api } from '../api.ts';
 import { hasPinnedPoolSwapAdapter, readFlashLoopBinding, sameFlAddress } from '../apyx-flash-loop-binding.ts';
 import type { FlashLoopVaultBinding } from '../apyx-flash-loop-binding.ts';
@@ -95,6 +96,7 @@ export function FlashLoopBindSection({
   useEffect(() => {
     onDeploySessionChange?.({
       operatorPrivateKey: deployOperatorKey,
+      operatorAddress: operatorAddressFromPrivateKey(deployOperatorKey),
       customKeyMode: deployCustomKeyMode,
       rpcUrl: deployRpcUrl,
       wsRpcUrl: deployWsRpcUrl,
@@ -224,6 +226,7 @@ export function FlashLoopBindSection({
         onDeploySessionChange?.(prev => ({
           ...prev,
           operatorPrivateKey: key,
+          operatorAddress: operatorAddressFromPrivateKey(key),
           rpcUrl: deployRpcUrlRef.current,
           wsRpcUrl: deployWsRpcUrlRef.current,
           lastDeployed: { result, profileFile },
@@ -240,6 +243,7 @@ export function FlashLoopBindSection({
             ? {
                 ...prev,
                 operatorPrivateKey: key,
+                operatorAddress: operatorAddressFromPrivateKey(key),
                 rpcUrl: deployRpcUrlRef.current,
                 wsRpcUrl: deployWsRpcUrlRef.current,
                 lastDeployed: { result, profileFile },
@@ -486,42 +490,44 @@ export function FlashLoopBindSection({
       ) : null}
 
       {setupMode === 'deploy' ? (
-        <Suspense fallback={null}>
-          <ApyxVaultDeployPanel
-            kind="loop"
-            operatorPrivateKey={deployOperatorKey}
-            onOperatorPrivateKeyChange={setDeployOperatorKey}
-            onRegenerateOperatorKey={handleRegenerateDeployKey}
-            customKeyMode={deployCustomKeyMode}
-            onCustomKeyModeChange={setDeployCustomKeyMode}
-            morphoOraclePrice={state.morpho.oraclePrice}
-            morphoOracleMarketKey={state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc'}
-            rpcUrl={deployRpcUrl}
-            onRpcUrlChange={setDeployRpcUrl}
-            wsRpcUrl={deployWsRpcUrl}
-            onWsRpcUrlChange={setDeployWsRpcUrl}
-            disabled={busy}
-            knownOperators={knownOperators}
-            otherModuleOperators={otherModuleOperators}
-            autoBind={autoBind}
-            onRetryBind={() => {
-              const last = lastDeployedRef.current;
-              if (last) void runAutoBind(last.result, last.profileFile);
-            }}
-            onSwitchToManualBind={switchFromDeployToManualBind}
-            onDeployed={(result, profileFile) => {
-              setVaultAddress(result.vaultAddress);
-              setExpectedCodeHash(result.expectedCodeHash);
-              setExpectedOwner(result.owner);
-              if (result.marketId) setMarketId(result.marketId);
-              setAdapterAddress('');
-              setAdapterCodeHash('');
-              lastDeployedRef.current = { result, profileFile };
-              void runAutoBind(result, profileFile);
-            }}
-          />
-          <ApyxVaultDeployGuide kind="loop" />
-        </Suspense>
+        <LazyBoundary what="金库一键部署面板" className="panel-note err">
+          <Suspense fallback={<StatePanel kind="loading" title="正在加载一键部署组件…" />}>
+            <ApyxVaultDeployPanel
+              kind="loop"
+              operatorPrivateKey={deployOperatorKey}
+              onOperatorPrivateKeyChange={setDeployOperatorKey}
+              onRegenerateOperatorKey={handleRegenerateDeployKey}
+              customKeyMode={deployCustomKeyMode}
+              onCustomKeyModeChange={setDeployCustomKeyMode}
+              morphoOraclePrice={state.morpho.oraclePrice}
+              morphoOracleMarketKey={state.morpho.marketKey ?? state.config.marketKey ?? 'apyusd-usdc'}
+              rpcUrl={deployRpcUrl}
+              onRpcUrlChange={setDeployRpcUrl}
+              wsRpcUrl={deployWsRpcUrl}
+              onWsRpcUrlChange={setDeployWsRpcUrl}
+              disabled={busy}
+              knownOperators={knownOperators}
+              otherModuleOperators={otherModuleOperators}
+              autoBind={autoBind}
+              onRetryBind={() => {
+                const last = lastDeployedRef.current;
+                if (last) void runAutoBind(last.result, last.profileFile);
+              }}
+              onSwitchToManualBind={switchFromDeployToManualBind}
+              onDeployed={(result, profileFile) => {
+                setVaultAddress(result.vaultAddress);
+                setExpectedCodeHash(result.expectedCodeHash);
+                setExpectedOwner(result.owner);
+                if (result.marketId) setMarketId(result.marketId);
+                setAdapterAddress('');
+                setAdapterCodeHash('');
+                lastDeployedRef.current = { result, profileFile };
+                void runAutoBind(result, profileFile);
+              }}
+            />
+            <ApyxVaultDeployGuide kind="loop" />
+          </Suspense>
+        </LazyBoundary>
       ) : <>
         <div className="apyx-subcard" aria-label="导入循环贷 profile.json">
           <div className="apyx-subcard-head">

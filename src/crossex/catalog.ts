@@ -36,9 +36,10 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
     const maxMarket = strOrNull(row.max_market_size);
     const defaultLeverage = strOrNull(row.default_leverage);
     if (!step || !tick || !min || !defaultLeverage) continue;
+    if (!supportsQuote(parsed)) continue;
     if (parsed.venue === 'HYPERLIQUID') {
-      if (parsed.quote !== 'USDC' || !isHyperliquidTag(row.tag)) continue;
-    } else if (!supportsQuote(parsed) || (isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket))) continue;
+      if (!isHyperliquidTag(row.tag)) continue;
+    } else if (parsed.venue !== 'LIGHTER' && isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket)) continue;
     items.push({
       symbol: parsed.symbol,
       ...(parsed.venue === 'HYPERLIQUID' && isHyperliquidTag(row.tag) ? { tag: row.tag } : {}),
@@ -52,7 +53,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
       maxLimit,
       maxMarket,
       defaultLeverage,
-      supportRpi: isTrue(row.support_rpi),
+      supportRpi: parsed.venue !== 'LIGHTER' && isTrue(row.support_rpi),
       supportCross: isTrue(row.support_cross),
     });
   }

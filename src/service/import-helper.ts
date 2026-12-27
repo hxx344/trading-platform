@@ -15,12 +15,12 @@ import { inspectPerpetualImport, stagePerpetualImport } from './import-perpetual
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { REQUEST_STALE_MS, readImportResult, type ImportRequest, type ImportResult } from './import-handoff.ts';
 import { takeImportRequest, writeImportResult } from './import-helper-channel.ts';
-import { assertNonRootOwner } from './take-handoff.ts';
+import { assertNonRootOwner, sweepStaleTaken } from './take-handoff.ts';
 export { assertNonRootOwner };
 import { checkSecretsTarget, fileText, filesUnchanged, planImport, previewImport, readExisting, readWorkbench, readWorkbenchOil, readerIdentity, replaceOne, restoreFiles, variationalInput, writeBoth, WORKBENCH_ENV, type FileOwner, type OilSource, type VariationalInput } from './import-workbench.ts';
 import { readBounded } from './handoff-file.ts';
@@ -169,11 +169,30 @@ export function recoverInterrupted(configFile: string, owner: FileOwner, check: 
 /** Interruption answers cannot know whether a ledger was chosen; they say so. */
 const LEDGER_NOTE = '（若勾选了资产账本，账本可能已写入并保留，请在资产页核对）';
 
+function configuredSecretsBase(jsonFile: string, confDir: string): string | null {
+  try {
+    if (lstatSync(jsonFile, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
+    const raw = readBounded(jsonFile, 1024 * 1024);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { secretsFile?: unknown };
+    if (typeof parsed?.secretsFile !== 'string' || !isAbsolute(parsed.secretsFile)) return null;
+    const target = resolve(parsed.secretsFile);
+    return dirname(target) === confDir ? basename(target) : null;
+  } catch { return null; }
+}
+
 /** Temporary files a stopped helper (or import) left next to the config: they may hold keys. */
-function sweepLeftovers(configFile: string, log: (line: string) => void): void {
-  const conf = dirname(resolve(configFile));
+export function sweepLeftovers(configFile: string, log: (line: string) => void): void {
+  const resolvedConfig = resolve(configFile);
+  const conf = dirname(resolvedConfig);
+  const managedBases = new Set<string>([basename(resolvedConfig), 'secrets.json', '.import-undo.json']);
+  for (const candidate of [configuredSecretsBase(resolvedConfig, conf), configuredSecretsBase(undoFile(resolvedConfig), conf)]) {
+    if (candidate) managedBases.add(candidate);
+  }
   for (const name of readdirSync(conf)) {
-    if (!/\.json\.import(-old)?\.\d+$/.test(name) && name !== '.import-undo.json.settled') continue;
+    const match = /^(.+)\.import(?:-old)?\.\d+$/.exec(name);
+    const isManagedTemp = match !== null && (match[1]!.endsWith('.json') || managedBases.has(match[1]!));
+    if (!isManagedTemp && name !== '.import-undo.json.settled') continue;
     try { rmSync(join(conf, name), { force: true }); log(`已删除残留的临时文件 ${name}`); } catch (error) { log(`无法删除 ${name}：${message(error)}`); }
   }
 }
@@ -227,6 +246,7 @@ export function recoverImportHelper(options: {
   const stat = readOwner(dataDir);
   const owner = { uid: stat.uid, gid: stat.gid };
   assertNonRootOwner(owner, dataDir, currentUid);
+  sweepStaleTaken(dir, { owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   const latest = (() => { try { return readImportResult(dir); } catch { return null; } })();
   const done = recoverInterrupted(configFile, owner);
   if (done) {
@@ -252,6 +272,7 @@ export async function runImportHelper(options: HelperOptions): Promise<number> {
   const owner = { uid: stat.uid, gid: stat.gid };
   assertNonRootOwner(owner, dataDir, currentUid);
   const started = now();
+  sweepStaleTaken(dir, { now: started, owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   sweepLeftovers(options.configFile, log);
   const recovered = recoverInterrupted(options.configFile, owner, options.checkConfig ?? checkAsService);
   if (recovered) {
@@ -262,7 +283,7 @@ export async function runImportHelper(options: HelperOptions): Promise<number> {
   }
   let handled = 0;
   for (; handled < MAX_PER_START && now() - started < TAKE_WINDOW_MS; handled++) {
-    const taken = takeImportRequest(dir, owner);
+    const taken = takeImportRequest(dir, owner, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
     if (taken === null) break;
     if ('invalid' in taken) {
       log(`导入请求无效：${taken.invalid}`);

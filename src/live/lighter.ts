@@ -510,6 +510,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      const startedAt = now();
       const key = credentialsOf(binding, false);
       if (symbols.length === 0) throw new VenueError('read-failed', '账户快照的合约无效');
       const specs = await Promise.all(symbols.map(symbol => market.contract(symbol, signal)));
@@ -569,7 +570,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         seenPositions.add(symbol);
         positions.push({ symbol, side: row.sign === 1 ? 'long' : 'short', quantity: absolute(size) });
       }
-      return { venue, accountId: key.accountId, positionModes, positions, openOrders, receivedAt: now() };
+      return { venue, accountId: key.accountId, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, positionMode, expectedAssetClass }: PlaceOptions): Promise<OrderReport> {

@@ -25,6 +25,10 @@ import {
   resolveAlertSeverity,
 } from '../src/service/alert-policy.ts';
 import { createNotifier } from '../src/service/feishu.ts';
+import { buildFeishuCard, cardText } from '../src/service/feishu-card.ts';
+import { createAlertInfra, type AlertInfraInput } from '../src/service/alerts-assembly.ts';
+import { createServiceLifecycle } from '../src/service/lifecycle.ts';
+import { createSummary } from '../src/service/summary.ts';
 import { ALERT_GROUPS, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { sessionCookieName } from '../src/http.ts';
@@ -814,6 +818,207 @@ test('P1-B2: 备用 Webhook（飞书/钉钉/Lark/企微）对 HTTP 200 HTML/空�
     assert.equal(fallback.view().webhook.lastError, null);
   } finally {
     fallback.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2: 飞书 429 限流退避消除 LIMIT 10 队头死锁：入队 15 条（第 1 条卡片触发 429，第 12 条为 P0），下一轮 flush() 立即经备用通道送达第 12 条且不重复投递，退避结束后主通道补发', async () => {
+  const dir = temp();
+  const file = join(dir, 'notify.sqlite');
+  let clock = Date.UTC(2026, 11, 20, 8, 0, 0);
+  let feishuCalls = 0;
+  let feishuMode: '429' | 'ok' = '429';
+  const feishuTexts: string[] = [];
+  const fallbackCalls: { url: string; body: string }[] = [];
+
+  const policy = openAlertPolicy(file, { now: () => clock, log: () => {} });
+  policy.save({ stormWindowSec: 60, stormThreshold: 50 });
+  const fallback = openAlertFallback(dir, {
+    now: () => clock,
+    lookupHost: PUBLIC_DNS,
+    log: () => {},
+    fetchImpl: async (url, init) => {
+      fallbackCalls.push({ url, body: String(init.body ?? '') });
+      return Response.json({ ok: true });
+    },
+  });
+  // 关闭入队期 P0 同步兜底，确保第 12 条 P0 完全依赖主通道触发 429 后的退避兜底链路，杜绝假阳性
+  fallback.save({
+    triggerOnP0: false,
+    triggerOnPrimaryFailure: true,
+    failureThreshold: 3,
+    telegram: { enabled: true, botToken: SAMPLE_TG_TOKEN, chatId: SAMPLE_TG_CHAT },
+  });
+
+  const openNotifier = () => createNotifier({
+    file,
+    feishu: FAKE_FEISHU,
+    policy,
+    fallback,
+    now: () => clock,
+    fetchImpl: async (_url, init) => {
+      feishuCalls += 1;
+      if (feishuMode === '429') {
+        return new Response(JSON.stringify({ code: 11233, msg: 'rate limited' }), { status: 429 });
+      }
+      feishuTexts.push(extractCardTexts(JSON.parse(String(init.body)) as Record<string, unknown>));
+      return Response.json({ code: 0 });
+    },
+    events: () => [],
+    latestSeq: () => 0,
+    log: () => {},
+  });
+
+  let notifier: ReturnType<typeof openNotifier> | null = openNotifier();
+  try {
+    // 场景 A：单条独立卡片（第 1 条）触发 429 break，队列共 15 条，第 12 条为 P0 紧急告警
+    notifier.notifyCard(
+      '【币种阶段异动】第 1 条独立卡片触发 429',
+      buildFeishuCard({ template: 'orange', title: '币种阶段异动 #1', summary: 'card-1', elements: [cardText('card-1 正文')] }),
+      'token-regime-fault',
+    );
+    for (let i = 2; i <= 15; i++) {
+      if (i === 12) {
+        notifier.notify('【服务异常停止】第 12 条 P0 写入租约已失去', 'service-fault');
+      } else {
+        notifier.notify(`【海力士两腿失衡·建议调平】队列第 ${i} 条偏差 ${i}%`, 'hynix-balance');
+      }
+    }
+    assert.equal(notifier.pending(), 15);
+    assert.equal(fallbackCalls.length, 0, '未发生 429 前 triggerOnP0=false 不提前发备用通道');
+
+    // 第 1 轮 flush()：第 1 条卡片触发 429，主通道进入限流退避
+    await notifier.flush();
+    assert.equal(feishuCalls, 1);
+    assert.equal(policy.primaryHealth(clock).rateLimited, true);
+
+    // 下一轮 flush()（仍在退避期内）：绝不撞击飞书，第 12 条 P0 已通过备用通道送达且全队列零重复兜底
+    clock += 2_000;
+    await notifier.flush();
+    assert.equal(feishuCalls, 1, '退避期内不得再次请求飞书');
+    const p0Fallbacks = fallbackCalls.filter(call => call.body.includes('第 12 条 P0 写入租约已失去'));
+    assert.equal(p0Fallbacks.length, 1, '第 12 条 P0 须立即经备用通道送达且仅投递 1 次');
+    assert.match(p0Fallbacks[0]!.body, /P0 紧急/);
+    assert.equal(fallbackCalls.length, 15, '15 条到期记录均应越过 LIMIT 10 队头完成单次备用兜底');
+
+    // 退避期内继续轮询 flush()：next_at 已推进至 rateLimitedUntil，不重复触发兜底
+    clock += 2_000;
+    await notifier.flush();
+    assert.equal(feishuCalls, 1);
+    assert.equal(fallbackCalls.length, 15);
+
+    // 退避结束后飞书恢复：主通道全量补发全部 15 条消息，不丢消息
+    clock += 30_000;
+    feishuMode = 'ok';
+    await notifier.flush();
+    await notifier.flush();
+    assert.equal(notifier.pending(), 0, '退避结束后主通道应全量补发完毕');
+    const joinedPrimary = feishuTexts.join('\n');
+    assert.match(joinedPrimary, /card-1 正文/);
+    assert.match(joinedPrimary, /第 12 条 P0 写入租约已失去/);
+    assert.match(joinedPrimary, /队列第 15 条/);
+
+    // 场景 B：主通道已处于 healthBefore.rateLimited 退避期，库内已有 15 条到期未兜底记录（第 12 条为 P0），单次 flush() 游标扫描立即送达第 12 条
+    fallbackCalls.length = 0;
+    feishuTexts.length = 0;
+    fallback.remove({ channel: 'all' });
+    for (let i = 1; i <= 15; i++) {
+      if (i === 12) {
+        notifier.notify('【服务异常停止】退避期积压第 12 条 P0 紧急告警', 'service-fault');
+      } else {
+        notifier.notify(`【海力士两腿失衡·建议调平】退避期积压第 ${i} 条`, 'hynix-balance');
+      }
+    }
+    assert.equal(fallbackCalls.length, 0);
+    policy.recordPrimaryFailure({ at: clock, rateLimited: true, retryAfterMs: 60_000, error: 'HTTP 429' });
+    fallback.save({
+      triggerOnP0: true,
+      triggerOnPrimaryFailure: true,
+      telegram: { enabled: true, botToken: SAMPLE_TG_TOKEN, chatId: SAMPLE_TG_CHAT },
+    });
+    const callsBeforeRateLimitedFlush = feishuCalls;
+    clock += 2_000;
+    await notifier.flush();
+    assert.equal(feishuCalls, callsBeforeRateLimitedFlush, 'healthBefore.rateLimited 分支不请求飞书');
+    assert.equal(
+      fallbackCalls.filter(call => call.body.includes('退避期积压第 12 条 P0 紧急告警')).length,
+      1,
+      'healthBefore.rateLimited 单轮 flush() 须游标扫描越过前 10 条立即送达第 12 条 P0',
+    );
+    assert.equal(fallbackCalls.length, 15);
+    clock += 2_000;
+    await notifier.flush();
+    assert.equal(fallbackCalls.length, 15, '再次 flush() 不重复投递备用通道');
+
+    clock += 60_000;
+    await notifier.flush();
+    await notifier.flush();
+    assert.equal(notifier.pending(), 0);
+    assert.match(feishuTexts.join('\n'), /退避期积压第 12 条 P0 紧急告警/);
+  } finally {
+    notifier?.close();
+    fallback.close();
+    policy.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-2: notify.sqlite 与 notify-monitor.sqlite 全部连接均设置 journal_size_limit=4194304，且复用既有轮询周期执行 PASSIVE WAL 检查点', async () => {
+  const dir = temp();
+  let clock = Date.UTC(2026, 11, 20, 9, 0, 0);
+  const mainDb = new DatabaseSync(':memory:');
+  mainDb.exec('CREATE TABLE events (seq INTEGER PRIMARY KEY)');
+  const lifecycle = createServiceLifecycle();
+  try {
+    const alerts = createAlertInfra({
+      dir,
+      lifecycle,
+      log: () => {},
+      db: mainDb,
+      executor: {} as AlertInfraInput['executor'],
+      config: { host: null, port: 0, secretsFile: '', budget: { limitPerMinute: 1 }, monitor: {} } as unknown as AlertInfraInput['config'],
+      secrets: {
+        accounts: new Map(),
+        feishu: FAKE_FEISHU,
+        feishuMonitor: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/monitor-hook-token', secret: null },
+      },
+      hasOptionsIv: false,
+      hasApyx: false,
+      hasFundingArb: true,
+      hasTokenRegime: true,
+      notifyFetch: async () => Response.json({ code: 0 }),
+      createNotifier: opts => createNotifier({ ...opts, now: () => clock, log: () => {} }),
+      createSummary: opts => createSummary({ ...opts, now: () => clock, log: () => {} }),
+      chainArbNotificationExpiry: () => null,
+      alertGroups: () => new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]),
+    });
+
+    assert.ok(alerts.monitorOutbox, '应开启独立 notify-monitor.sqlite 连接');
+    assert.equal(alerts.notifier.journalSizeLimitBytes(), 4_194_304, 'notify.sqlite outbox 连接须设 4 MiB WAL 上限');
+    assert.equal(alerts.monitorOutbox!.journalSizeLimitBytes(), 4_194_304, 'notify-monitor.sqlite 连接须设 4 MiB WAL 上限');
+    assert.equal(alerts.summary.journalSizeLimitBytes(), 4_194_304, 'notify.sqlite summary 连接须设 4 MiB WAL 上限');
+    assert.equal(alerts.alertSettings.journalSizeLimitBytes(), 4_194_304, 'notify.sqlite alertSettings 连接须设 4 MiB WAL 上限');
+
+    alerts.notifier.notify('【服务启动】WAL 检查点验证', 'service-lifecycle');
+    alerts.monitorOutbox!.notify('【永续行情提示】行情队列 WAL 检查点验证');
+    await alerts.notifier.flush();
+    await alerts.monitorOutbox!.flush();
+
+    // 推进 10 分钟，复用既有 flush() / tick() 轮询即可触发 PASSIVE 检查点，无需新建独立高频定时器
+    clock += 10 * 60_000;
+    await alerts.notifier.flush();
+    await alerts.monitorOutbox!.flush();
+    await alerts.summary.tick();
+
+    const mainCp = alerts.notifier.checkpointPassive();
+    const monitorCp = alerts.monitorOutbox!.checkpointPassive();
+    assert.equal(mainCp.ok, true);
+    assert.equal(mainCp.busy, 0);
+    assert.equal(monitorCp.ok, true);
+    assert.equal(monitorCp.busy, 0);
+  } finally {
+    await lifecycle.closeAll();
+    mainDb.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

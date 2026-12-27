@@ -1534,7 +1534,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       verifySendSession();
 
       try { beforeSend(); }
-      catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '发送前守卫拒绝'); }
+      catch (error) {
+        const reasonCode = error instanceof VenueError ? error.reasonCode : undefined;
+        throw new VenueError('not-sent', error instanceof Error ? error.message : '发送前守卫拒绝', reasonCode ? { reasonCode } : undefined);
+      }
 
       if (signal.aborted) refuse('请求已取消');
       const sendCreds = verifySendSession();

@@ -438,7 +438,9 @@ test('自动持仓按各永续范围的实际读取时间过期，失败、旧�
   state.now += 1000;
   assert.equal(plan(feed.view()), null);
   const failed = await poll({ positions: 'failed' });
-  assert.equal(failed.hedge.autoShortCap, 20_000);
+  assert.equal(failed.sources.positions.ok, false);
+  assert.equal(failed.hedge.autoShortCap, 0, '自动持仓源失败时剔除陈旧自动空单（#42 P2-17）');
+  assert.equal(failed.hedge.manualShortCap, 1000);
   assert.equal(plan(failed), null);
   assert.equal(plan(feed.saveManualHedge({ venue: '手动', qty: 500, entryPriceUsd: null, note: '' })), null);
   for (const positions of ['stale', 'error', 'loading']) assert.equal(plan(await poll({ positions, positionsAge: 0 })), null);

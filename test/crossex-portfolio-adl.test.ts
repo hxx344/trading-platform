@@ -3,11 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
+import { LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, pushedOrder } from '../src/crossex/client.ts';
+import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
-import { executePairBatch, repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -37,7 +38,18 @@ function makeJob(pair: PairConfig, at: number): Job {
   };
 }
 
-function fixture(t: TestContext) {
+const defaultPair = left;
+const lighterPair: PairConfig = {
+  id: 'lighter-trump', ratioMode: 'qty', ratio: '1',
+  legA: { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' },
+  legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC', side: 'SHORT' },
+};
+
+function fixture(t: TestContext, left = defaultPair) {
+  const right: PairConfig = { ...left, id: 'b', legB: left === defaultPair
+    ? { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' }
+    : { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_TRUMP_USDT', side: 'SHORT' } };
+  const hit = left.legA.symbol, x = left.legB.symbol, y = right.legB.symbol, secondary = digest(pairKey(right));
   const dir = mkdtempSync(join(tmpdir(), 'cx-portfolio-adl-'));
   let time = 1_800_000_000_000, writer = true;
   const now = () => time;
@@ -52,12 +64,15 @@ function fixture(t: TestContext) {
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
     ask: '100.01', bid: '99.99', asks: [['100.01', '200']], bids: [['99.99', '200']], funding: null,
     nextFunding: null, ruleAt: time, capacityAt: time, capacity: null, capacityError: null, error: null,
+    ...(leg.venue === 'LIGHTER' ? { bookSpec: { at: time, native: 'TRUMP:15', value: '1',
+      lighter: { minQuote: '10', maxQuote: '2000', maxPrice: '100000', maxBase: '1000', reduceOnly: false } } } : {}),
     rule: { tick: '0.01', min: '0.1', step: flags.invalidStep && leg.symbol === hit ? '3' : '0.1',
       minNotional: '5', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '5', supportRpi: true,
       tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.01', deduction: '0' }] },
   });
   const account = (): Account => ({
     at: time, uid, positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {},
+    ...(left !== defaultPair ? { assetPrices: { USDC: '1' } } : {}),
     initialMargin: '10', equity: '100000', available: '90000', openBlocked: null,
     leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [hit]: '5', [x]: '5', [y]: '5' },
   });
@@ -137,7 +152,7 @@ function fixture(t: TestContext) {
         },
       };
       const monitor = createAdlMonitor(runtime, () => interrupts.push(id), () => { flags.fail = true; }, () => {});
-      return { runtime, monitor, book };
+      return { runtime, monitor, book, readPair };
     }
     return { a: engine('primary', a, b), b: engine(secondary, b, a), interrupts,
       close() { b.close(); a.close(); } };
@@ -268,6 +283,185 @@ test('共享 ADL 写入失败不留下分配或唤醒，冲突、超额、反向
     assert.equal(f.a.book.state.adl?.incident?.status, 'review', problem);
     assert.equal(ownedQtyFor(f.a.book.state, hit), '6');
     assert.equal(f.orders.length, 0);
+  }
+});
+
+test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原批差额，保留共享仓位', async t => {
+  for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {
+    const f = fixture(t, lighterPair);
+    f.generic(maker, close);
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    const a = lighterPair.legA.symbol, b = lighterPair.legB.symbol;
+    assert.deepEqual(f.orders.map(o => [o.symbol, o.tif, o.reduceOnly, o.filled]),
+      [[maker === 'A' ? a : b, 'POC', close, '10'], [maker === 'A' ? b : a, 'IOC', close, '3']], f.a.book.state.job?.message);
+    f.restart();
+    f.flags.fill = o => o.qty;
+    await f.recover();
+    const last = f.orders.at(-1)!;
+    assert.deepEqual([last.symbol, last.qty, last.reduceOnly, last.tif],
+      [maker === 'A' ? b : a, '7', close, maker === 'A' ? 'FOK' : 'IOC'], f.a.book.state.job?.message);
+    assert.equal(f.a.book.state.job?.done, '10');
+    assert.equal(f.a.book.state.job?.batches, 1);
+    assert.equal(ownedQtyFor(f.b.book.state, a), '10');
+    await f.recover();
+    assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('Lighter 和 Hyperliquid 任一侧补差或只减回退不发 FOK', async t => {
+  const pair: PairConfig = { ...lighterPair,
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  for (const rollback of [false, true]) {
+    const f = fixture(t, pair);
+    f.generic(rollback ? 'B' : 'A');
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    f.restart();
+    f.flags.blocked = rollback;
+    f.flags.fill = o => o.qty;
+    for (let i = 0; i < 4 && f.orders.length < 3; i++) await f.recover();
+    assert.equal(f.orders.length, 3, f.a.book.state.job?.message);
+    const o = f.orders[2]!;
+    assert.deepEqual([o.venue, o.tif, o.qty, o.reduceOnly], ['HYPERLIQUID', 'IOC', '7', rollback]);
+    assert.match(o.text, rollback ? /^cx-br-/ : /^cx-i-/);
+    assert.equal(f.a.book.state.job?.done, rollback ? '3' : '10');
+  }
+});
+
+test('Lighter ADL 可减估算和真实减量共用 USDC 上限，缺少规格或不足最小量时均停止', async t => {
+  const f = fixture(t, lighterPair);
+  const a = lighterPair.legA.symbol, b = lighterPair.legB.symbol;
+  f.a.book.update(s => { setOwnedSymbol(s, a, '30'); setOwnedSymbol(s, b, '-30'); });
+  f.positions[a] = '40';
+  f.positions[b] = '-30';
+  const { book, monitor, runtime, readPair } = f.a;
+  await monitor.poll();
+  const account = await runtime.client().account();
+  const quotes = await readPair();
+  const now = runtime.now();
+  const before = book.state, after = structuredClone(before);
+  setOwnedSymbol(after, b, '0');
+  const reduce = () => adlReduction(lighterPair, before, after,
+    { id: '123', symbol: b, side: 'BUY', filled: '30', at: now, created: now }, account, quotes, runtime.market, now, false);
+  const view = () => monitor.view(account, undefined, quotes)?.capacity?.find(row => row.symbol === a);
+  const first = reduce();
+  assert.deepEqual([first.qty, first.remainingAfter, first.moreBatches], ['20', '10', true]);
+  assert.deepEqual([view()?.qty, view()?.batches], ['20', '2']);
+  quotes.gate.bookSpec!.lighter!.maxQuote = '1';
+  assert.throws(reduce, /上限/);
+  assert.equal(view(), undefined);
+  delete quotes.gate.bookSpec;
+  assert.throws(reduce, /限额不可用/);
+  assert.equal(view(), undefined);
+});
+
+test('Lighter 明确额度拒绝后单批和分批均停发，重启不重挂', async t => {
+  for (const closing of [false, true]) for (const kind of ['REJECT', 'FAIL', 'sync'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('A', closing);
+    if (kind === 'FAIL') f.a.book.update(s => { s.job!.plan.qty = '10'; delete s.job!.autoResume; });
+    f.flags.fill = () => '0';
+    f.flags.onPlace = o => {
+      if (kind === 'sync') throw new OrderRejected(LIGHTER_ORDER_LIMIT_MESSAGE, true, false, LIGHTER_ORDER_LIMIT);
+      Object.assign(o, { status: kind, rejection: LIGHTER_ORDER_LIMIT_MESSAGE, rejectionCode: LIGHTER_ORDER_LIMIT });
+    };
+    await executePairBatch(f.a.runtime);
+    const j = f.a.book.state.job!;
+    assert.equal(j.status, 'paused', j.message);
+    assert.equal(j.nextAt, null);
+    assert.match(j.message, /请求额度不足/);
+    assert.equal(j.autoResume, undefined);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    assert.equal(autoResumeAt(f.a.book.state), null);
+    assert.equal(f.orders.length, 1);
+    assert.equal(f.a.book.state.job!.done, '0');
+  }
+});
+
+test('Bybit 挂单成交后 Lighter 对冲额度拒绝，重启保留首腿及残差，不恢复自动授权', async t => {
+  for (const kind of ['REJECT', 'FAIL', 'sync'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('B');
+    f.flags.fill = o => o.venue === 'LIGHTER' ? '0' : o.qty;
+    f.flags.onPlace = o => {
+      if (o.venue !== 'LIGHTER') return;
+      if (kind === 'sync') throw new OrderRejected(LIGHTER_ORDER_LIMIT_MESSAGE, true, false, LIGHTER_ORDER_LIMIT);
+      Object.assign(o, { status: kind, rejection: LIGHTER_ORDER_LIMIT_MESSAGE, rejectionCode: LIGHTER_ORDER_LIMIT });
+    };
+    await executePairBatch(f.a.runtime);
+    assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.filled]), [['BYBIT', 'POC', '10'], ['LIGHTER', 'IOC', '0']]);
+    assert.equal(f.a.book.state.job!.status, 'review');
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    const state = f.a.book.state, job = state.job!;
+    assert.equal(job.status, 'review');
+    assert.equal(job.autoResume, undefined);
+    assert.equal(autoResumeAt(state), null);
+    assert.equal(job.genericRepair?.first?.text, f.orders[0]!.text);
+    assert.equal(job.genericRepair?.first?.filled, '10');
+    assert.equal(job.genericRepair?.hedged, '0');
+    assert.equal(ownedQtyFor(state, lighterPair.legA.symbol), '6');
+    assert.equal(ownedQtyFor(state, lighterPair.legB.symbol), '-16');
+    assert.equal(ownedQtyFor(f.b.book.state, lighterPair.legA.symbol), '10');
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('Lighter 只减回退使用专属批号，部分补差再次重启后按原进度，丢回执不重发', async t => {
+  for (const problem of ['rollback', 'lost', 'partial'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic(problem === 'rollback' ? 'A' : 'B');
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    f.flags.hidden = problem === 'lost';
+    f.flags.blocked = problem === 'rollback';
+    f.flags.fill = o => problem === 'partial' ? '2' : o.qty;
+    for (let i = 0; i < 4 && f.orders.length < 3; i++) await f.recover();
+    const o = f.orders[2]!;
+    assert.ok(o, f.a.book.state.job?.message);
+    assert.deepEqual([o.venue, o.tif, o.qty], ['LIGHTER', 'IOC', '7']);
+    if (problem === 'rollback') {
+      assert.match(o.text, /^cx-br-/);
+      assert.ok(o.reduceOnly);
+      assert.equal(f.a.book.state.job!.done, '3');
+      assert.equal(ownedQtyFor(f.b.book.state, o.symbol!), '10');
+    } else {
+      f.restart();
+      f.flags.fill = next => next.qty;
+      for (let i = 0; i < 4; i++) await f.recover();
+      if (problem === 'lost') {
+        assert.equal(f.orders.length, 3);
+        assert.equal(f.a.book.state.job!.pending?.text, o.text);
+        assert.ok(f.lookups.slice(-4).every(text => text === o.text));
+      } else {
+        assert.deepEqual(f.orders.slice(2).map(next => next.qty), ['7', '5']);
+        assert.equal(f.a.book.state.job!.done, '10');
+      }
+    }
+  }
+});
+
+test('Lighter 规格、汇率或容量失效不得发首单，对冲前新限额不足则保留残腿', async t => {
+  for (const problem of ['fx', 'cap', 'spec', 'reduce', 'hedge'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('B');
+    if (problem === 'fx') f.flags.changeAccount = a => { delete a.assetPrices; };
+    f.flags.changeQuote = q => {
+      if (q.venue !== 'LIGHTER') return;
+      if (problem === 'cap') q.capacity = '0';
+      if (problem === 'spec') delete q.bookSpec;
+      if (problem === 'reduce') q.bookSpec!.lighter!.reduceOnly = true;
+      if (problem === 'hedge' && f.orders.length) q.bookSpec!.lighter!.maxQuote = '1';
+    };
+    await executePairBatch(f.a.runtime);
+    assert.equal(f.orders.length, problem === 'hedge' ? 1 : 0, problem);
+    if (problem === 'hedge') {
+      assert.equal(f.a.book.state.job?.status, 'review');
+      assert.equal(f.a.book.state.job?.genericRepair?.first?.filled, '10');
+    }
   }
 });
 
@@ -426,15 +620,18 @@ test('通用残腿保护回执丢失只查原号，未核、授权撤销、外�
   }
 });
 
-async function repricingFixture(t: TestContext, zeroFills: number) {
-  const f = fixture(t);
-  f.generic();
+async function repricingFixture(t: TestContext, zeroFills: number, pair = left, maker: 'A' | 'B' = 'A') {
+  const f = fixture(t, pair);
+  f.generic(maker);
   const { runtime, book } = f.a;
   const ws = { uid, alive: true, close() {}, request: () => undefined };
   let update: ((venue: 'GATE') => void) | undefined;
-  const data = await runtime.market.readPair!(left, true);
+  const data = await runtime.market.readPair!(pair, true);
   const prices = {
-    read: async () => data,
+    track(_feed: Runtime['market'], _plan: Job['plan'], m: typeof data) {
+      assert.equal(m.gate.symbol, pair.legA.symbol);
+      assert.equal(m.short.symbol, pair.legB.symbol);
+    },
     snapshot: () => ({ gate: { ...data.gate, bid: '99.50' }, short: data.short }),
     onUpdate(fn: typeof update) { update = fn; return () => { update = undefined; }; },
   } as unknown as NonNullable<Runtime['link']>['prices'];
@@ -487,7 +684,7 @@ test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核�
   assert.equal(setup.update, undefined);
 });
 
-test('通用 Maker 只允许追价八次，第九张零成撤单撤销授权，重启仍须手动继续', async t => {
+test('未确认持续追价的通用 Maker 只允许追价八次，第九张零成撤单撤销授权，重启仍须手动继续', async t => {
   const setup = await repricingFixture(t, 9);
   const { f, runtime, book } = setup;
   const settle = runtime.reads.settle;
@@ -518,4 +715,601 @@ test('通用 Maker 只允许追价八次，第九张零成撤单撤销授权，�
     assert.ok(s.job!.autoResume?.generic);
   });
   assert.equal(f.a.book.state.job!.chaseCount, 0);
+});
+
+async function continuousFixture(t: TestContext, zeroFills: number) {
+  const setup = await repricingFixture(t, zeroFills);
+  setup.book.update(s => { s.job!.autoResume!.continuousRepriceUntil = s.job!.validUntil; });
+  return setup;
+}
+
+function orderFrame(o: Order) {
+  return {
+    user_id: uid, symbol: o.symbol, order_id: o.id, text: o.text, side: o.side, type: 'LIMIT', time_in_force: o.tif,
+    business_type: 'FUTURE', exchange_type: o.venue, attribute: 'COMMON', position_side: 'NONE',
+    reduce_only: String(o.reduceOnly), state: o.status, price: o.price, qty: o.qty,
+    executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
+  };
+}
+
+test('通用六所双向挂单，IOC 终态在查单途中先到，按原号提前核实且每腿仅记一次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const pairs: PairConfig[] = [
+    { ...left, legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_FIGHT_USDT', side: 'LONG' },
+      legB: { venue: 'GATE', symbol: 'GATE_FUTURE_FIGHT_USDT', side: 'SHORT' } },
+    { ...left, legA: { venue: 'OKX', symbol: 'OKX_FUTURE_ETH_USDT', side: 'LONG' } },
+    { ...lighterPair, legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } },
+  ];
+  for (const pair of pairs) for (const maker of ['A', 'B'] as const) {
+    const { f, runtime, book, sent } = await repricingFixture(t, 0, pair, maker);
+    const client = runtime.client, start = runtime.now();
+    let checks = 0;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        const order = await lookup(intent, id, watch);
+        if (intent.tif !== 'IOC') return order;
+        assert.equal(id, f.orders[1]!.id);
+        if (++checks === 1) {
+          for (let n = 0; n < 5; n++) runtime.link!.notify!('order', orderFrame(order!), runtime.now());
+          return null;
+        }
+        return order;
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.status, 'running', book.state.job!.message);
+    assert.equal(runtime.now(), start, pair.legA.venue);
+    assert.equal(checks, 2);
+    assert.deepEqual(sent, ['POC', 'IOC']);
+    assert.equal(book.state.job!.done, '10');
+    assert.equal(book.state.job!.lastOrders.length, 2);
+  }
+});
+
+test('IOC 查单只提前一次，限频、断线、无关或残缺帧、查询失败仍退避，查无或身份冲突不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const mode of ['silent', 'limited', 'lost', 'other', 'incomplete', 'failed', 'repeat', 'conflict'] as const) {
+    const { f, runtime, book } = await repricingFixture(t, 0);
+    const client = runtime.client, start = runtime.now(), reads: number[] = [];
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.readBackoff = () => mode === 'limited' ? 200 : 0;
+      api.lookup = async (intent, id, watch) => {
+        if (intent.tif !== 'IOC') return lookup(intent, id, watch);
+        reads.push(runtime.now() - start);
+        if (mode === 'lost') runtime.link!.lost!();
+        const row = orderFrame(f.orders[1]!);
+        if (mode === 'other') Object.assign(row, { text: 'other', order_id: '88' });
+        if (mode === 'conflict') row.order_id = '99';
+        if (mode === 'incomplete') row.attribute = '';
+        if (mode !== 'silent') runtime.link!.notify!('order', row, runtime.now());
+        if (mode === 'failed') throw new Error('offline');
+        return mode === 'conflict' ? lookup(intent, id, watch) : null;
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(reads, mode === 'conflict' ? [0] : [0, mode === 'repeat' ? 0 : 250, 750], mode);
+    assert.equal(book.state.job!.status, 'review', mode);
+    assert.equal(book.state.job!.pending!.text, f.orders[1]!.text, mode);
+    assert.equal(book.state.job!.genericRepair!.hedged, '0');
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('持续追价先撤已验证的活单，核零后扣除已挂时长，遇限频或无授权不抢跑', async t => {
+  for (const mode of ['short', 'long', 'limited', 'old'] as const) {
+    const setup = await continuousFixture(t, 1);
+    const { f, runtime, book } = setup;
+    if (mode === 'old') book.update(s => { delete s.job!.autoResume!.continuousRepriceUntil; });
+    f.flags.onPlace = o => Object.assign(o, { status: 'OPEN', terminal: false });
+    const advance = runtime.pause, start = runtime.now(), client = runtime.client;
+    const timeline: string[] = [];
+    let limited = 0;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.readBackoff = () => limited;
+      api.lookup = async (...args) => { timeline.push('lookup'); return lookup(...args); };
+      return api;
+    };
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => {
+      timeline.push('cancel');
+      await cancel(...args);
+      if (mode === 'limited') limited = 1100;
+    };
+    runtime.pause = async ms => {
+      if (ms !== 500) return advance(ms);
+      await advance(mode === 'short' ? 120 : 500);
+      setup.update!('GATE');
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(timeline, ['lookup', 'cancel', 'lookup'], mode);
+    assert.equal(book.state.job!.nextAt, start + (mode === 'limited' ? 1600 : mode === 'old' ? 1000 : 500), mode);
+    assert.equal(book.state.job!.pending, null);
+    assert.equal(setup.cancelled, 1);
+  }
+});
+
+test('挂单满成推送先查原号，未核清仍撤余，撤单后的终态推送唤醒一次并保留查单屏障', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const mode of ['full', 'unknown', 'cancel', 'partial'] as const) {
+    const setup = await continuousFixture(t, mode === 'cancel' ? 1 : 0);
+    const { f, runtime, book } = setup;
+    const client = runtime.client, advance = runtime.pause;
+    const calls: string[] = [];
+    let count = 0;
+    if (mode !== 'cancel') {
+      f.flags.fill = o => mode === 'partial' && o.tif === 'POC' ? '4' : o.qty;
+      f.flags.onPlace = o => {
+        if (o.tif !== 'POC') return;
+        const row = orderFrame(o);
+        if (mode === 'partial') row.state = 'PARTIALLY_FILLED';
+        runtime.link!.notify!('order', row, runtime.now());
+      };
+    }
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        if (intent.tif !== 'POC') return lookup(intent, id, watch);
+        calls.push('read');
+        count++;
+        if (mode === 'unknown' && count === 1) return null;
+        if (mode === 'cancel' && count === 2) return { ...f.orders[0]!, terminal: false, status: 'OPEN' };
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => {
+      calls.push('cancel');
+      if (mode === 'cancel') await cancel(...args);
+    };
+    let pendingSleep = false;
+    runtime.pause = async ms => {
+      if (mode !== 'cancel' || pendingSleep) return advance(ms);
+      pendingSleep = true;
+      assert.equal(ms, 250);
+      runtime.link!.notify!('order', orderFrame(f.orders[0]!), runtime.now());
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (count < 3) await advance(ms);
+    };
+    const before = runtime.now();
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.status, 'running', mode + ' ' + book.state.job!.message);
+    if (mode === 'cancel') {
+      assert.equal(pendingSleep, true);
+      assert.deepEqual(calls, ['read', 'cancel', 'read', 'read']);
+      assert.equal(runtime.now(), before, '原号核零无需等满 250ms');
+      assert.equal(f.orders.length, 1);
+    } else {
+      assert.deepEqual(calls, mode === 'full' ? ['read'] : mode === 'partial' ? ['cancel', 'read'] : ['read', 'cancel', 'read']);
+      assert.equal(f.orders.length, 2);
+      assert.equal(f.orders[1]!.qty, mode === 'partial' ? '4' : '10');
+    }
+  }
+});
+
+test('成交后并行核仓和取价，等待两路，过慢补读，账户更新须重核且不能覆盖较低余额', async t => {
+  for (const mode of ['normal', 'slow', 'account', 'quote', 'update', 'low', 'changed', 'again'] as const) {
+    const { f, runtime, book } = await repricingFixture(t, 0);
+    const read = runtime.market.readPair!, advance = runtime.pause;
+    let markets = 0, accounts = 0, overlap = false;
+    runtime.market.readPair = async (...args) => {
+      if (++markets !== 2) return read(...args);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      overlap = accounts === 2 && f.orders.length === 1;
+      if (mode === 'quote') throw new Error('no quotes');
+      if (mode === 'slow') await advance(2100);
+      if (['update', 'low', 'changed', 'again'].includes(mode)) runtime.link!.notify!('asset', {}, runtime.now());
+      return read(...args);
+    };
+    f.flags.changeAccount = a => {
+      accounts++;
+      if (mode === 'account' && accounts === 2) throw new Error('no account');
+      if (mode === 'low' && accounts === 2) a.available = '0';
+      if (mode === 'changed' && accounts === 3) a.positionVersion = 'different';
+      if (mode === 'again' && accounts === 3) runtime.link!.notify!('position', {}, runtime.now());
+    };
+    await executePairBatch(runtime);
+    assert.equal(overlap, true, mode);
+    assert.equal(markets, mode === 'slow' ? 3 : 2, mode);
+    const ok = ['normal', 'slow', 'update'].includes(mode);
+    if (mode === 'update') assert.equal(accounts, 4);
+    assert.equal(book.state.job!.status, ok ? 'running' : 'review', mode + ' ' + book.state.job!.message);
+    assert.equal(f.orders.length, ok ? 2 : 1);
+    if (!ok) assert.equal(book.state.job!.genericRepair!.first!.filled, '10');
+  }
+});
+
+test('对冲行情在途出现外部挂单、逐笔或失联必须重核，无流及 FOK 保持先取价后核仓', async t => {
+  for (const mode of ['order', 'usertrades', 'lost', 'silent-loss', 'no-stream', 'fok', 'quote-refresh', 'limited'] as const) {
+    const serial = mode === 'no-stream' || mode === 'fok';
+    const f = serial ? fixture(t) : (await repricingFixture(t, 0)).f;
+    const { runtime, book } = f.a;
+    const read = runtime.market.readPair!, advance = runtime.pause;
+    if (serial) f.generic();
+    if (mode === 'fok') book.update(s => { s.job!.plan.mode = 'fok'; });
+    let markets = 0, accounts = 0, changed = false, beforeAccount = -1;
+    runtime.market.readPair = async (...args) => {
+      const n = ++markets;
+      if (n === 1) return read(...args);
+      if (mode === 'quote-refresh' && n === 2) {
+        await advance(2100);
+        return read(...args);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      beforeAccount = accounts;
+      changed = true;
+      const row = { ...orderFrame(f.orders[0]!), text: 'external', order_id: '993', state: 'OPEN', executed_qty: '0' };
+      if (mode === 'limited') runtime.link!.notify!('asset', {}, runtime.now());
+      else if (mode === 'order' || mode === 'usertrades') runtime.link!.notify!(mode, row, runtime.now());
+      else if (mode === 'lost') runtime.link!.lost!();
+      else if (runtime.link) Object.assign(runtime.link.ws, { alive: false });
+      return read(...args);
+    };
+    if (mode === 'limited') {
+      const client = runtime.client;
+      runtime.client = guard => Object.assign(client(guard), { readBackoff: () => changed ? 1000 : 0 });
+    }
+    f.flags.changeAccount = a => {
+      accounts++;
+      if (changed) a.openOrders.push({ ...f.orders[0]!, id: '993', text: 'external', terminal: false,
+        status: 'OPEN', filled: '0', average: null });
+    };
+    await executePairBatch(runtime);
+    assert.equal(beforeAccount, mode === 'no-stream' || mode === 'fok' ? 1 : 2, mode);
+    assert.equal(f.orders.length, 1, mode);
+    assert.equal(book.state.job!.status, 'review', mode);
+    assert.equal(accounts, mode === 'limited' || mode === 'quote-refresh' ? beforeAccount : beforeAccount + 1, mode);
+    assert.equal(book.state.job!.genericRepair!.first!.filled, '10');
+  }
+});
+
+test('无流、FOK 或失联时，慢行情补读之后再核仓，外单、旧低余额和限频均能否决', async t => {
+  for (const mode of ['no-stream', 'fok', 'lost', 'slow-recheck', 'clean', 'low', 'limited'] as const) {
+    const loseStream = mode === 'lost' || mode === 'slow-recheck';
+    const f = loseStream ? (await repricingFixture(t, 0)).f : fixture(t);
+    const { runtime, book } = f.a;
+    if (!loseStream) f.generic();
+    if (mode === 'fok') book.update(s => { s.job!.plan.mode = 'fok'; });
+    const read = runtime.market.readPair!, advance = runtime.pause;
+    let markets = 0, accounts = 0, refreshed = false;
+    runtime.market.readPair = async (...args) => {
+      if (++markets === 2) {
+        if (loseStream) runtime.link!.lost!();
+        if (mode !== 'slow-recheck') await advance(2100);
+      } else if (markets === 3) {
+        refreshed = true;
+      }
+      return read(...args);
+    };
+    if (mode === 'limited') {
+      const client = runtime.client;
+      runtime.client = guard => Object.assign(client(guard), { readBackoff: () => refreshed ? 1000 : 0 });
+    }
+    f.flags.changeAccount = a => {
+      accounts++;
+      if (mode === 'low' && accounts === 2) a.available = '0';
+      if (mode === 'slow-recheck' && accounts === 3) void advance(2100);
+      if (refreshed && (loseStream || mode === 'no-stream' || mode === 'fok')) {
+        a.openOrders.push({ ...f.orders[0]!, id: '993', text: 'external', terminal: false,
+          status: 'OPEN', filled: '0', average: null });
+      }
+    };
+    await executePairBatch(runtime);
+    assert.equal(markets, 3, mode);
+    assert.equal(f.orders.length, mode === 'clean' ? 2 : 1, mode);
+    assert.equal(accounts, mode === 'limited' ? 2 : mode === 'clean' || mode === 'slow-recheck' ? 4 : 3, mode);
+    assert.equal(book.state.job!.status, mode === 'clean' ? 'running' : 'review', mode);
+    if (mode !== 'clean') assert.equal(book.state.job!.genericRepair!.first!.filled, '10', mode);
+  }
+});
+
+test('撤单核零推送先到、REST 返回旧活单时仅按原号查证，不用推送放行或覆盖异常', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
+  for (const mode of ['late', 'missing', 'wrong', 'regression', 'disconnect'] as const) {
+    const setup = await continuousFixture(t, 1);
+    const { f, runtime, book } = setup;
+    const cancel = runtime.cancelMaker, client = runtime.client;
+    let stale: Order, reads = 0;
+    runtime.cancelMaker = async (...args) => {
+      stale = { ...f.orders[0]! };
+      await cancel(...args);
+      await runtime.pause(30);
+      const final = f.orders[0]!;
+      final.at = runtime.now();
+      runtime.link!.notify!('order', orderFrame(final), runtime.now());
+      if (mode === 'disconnect') runtime.link!.lost!();
+    };
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        reads++;
+        if (reads === 2) {
+          const report = pushedOrder(orderFrame(stale), watch!);
+          if (mode === 'wrong') report.text = 'other-order';
+          if (mode === 'regression') { report.filled = '2'; report.average = intent.price; }
+          return report;
+        }
+        if (reads > 2 && mode === 'missing') return null;
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.equal(f.orders.length, 1, mode);
+    const job = book.state.job!;
+    if (mode === 'late') {
+      assert.equal(job.status, 'running', job.message);
+      assert.equal(reads, 3);
+      assert.equal(job.chaseCount, 0);
+      assert.equal(setup.cancelled, 1);
+    } else {
+      assert.equal(job.status, 'review', mode);
+      assert.equal(job.pending!.text, f.orders[0]!.text);
+      assert.equal(job.nextAt, null);
+    }
+  }
+});
+
+test('同号满成先查遇累计倒挂或畸形响应仍保护撤余，身份冲突不撤，全部保留原号', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
+  for (const { mode, during } of ['regressed', 'malformed', 'identity', 'cancel-failed'].flatMap(mode =>
+    [true, false].map(during => ({ mode, during })))) {
+    const { f, runtime, book } = await continuousFixture(t, 0);
+    const client = runtime.client, calls: string[] = [];
+    const notify = (o: Order) => runtime.link!.notify!('order', orderFrame(o), runtime.now());
+    if (!during) f.flags.onPlace = notify;
+    runtime.client = guard => {
+      const api = client(guard);
+      api.lookup = async (_intent, id, watch) => {
+        calls.push('lookup-' + id);
+        if (during) notify(f.orders[0]!);
+        if (mode === 'identity') watch!.record([{ identityConflict: true, conflict: true }]);
+        if (mode !== 'regressed') throw new OrderEvidence();
+        return { ...f.orders[0]!, status: 'PARTIALLY_FILLED', terminal: false, at: runtime.now() + 1, filled: '4' };
+      };
+      return api;
+    };
+    runtime.cancelMaker = async (_intent, id) => {
+      calls.push('cancel-' + id);
+      if (mode === 'cancel-failed') throw new Error('offline');
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(calls, mode === 'identity' ? ['lookup-10'] : ['lookup-10', 'cancel-10'],
+      mode + (during ? ' during lookup' : ' before lookup'));
+    assert.equal(book.state.job!.status, 'review');
+    assert.equal(book.state.job!.pending!.text, f.orders[0]!.text);
+    assert.equal(book.state.job!.done, '0');
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('活单等待期间持仓和满成同轮先查不撤，重复零成只唤醒一次且不穿透限频', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
+  for (const mode of ['filled', 'cancel', 'limited'] as const) {
+    const setup = await continuousFixture(t, 0);
+    const { f, runtime, book } = setup;
+    const client = runtime.client, start = runtime.now(), advance = runtime.pause, checks: number[] = [];
+    f.flags.fill = o => mode === 'filled' ? o.qty : '0';
+    let frame = false;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.readBackoff = () => mode === 'limited' && frame ? Math.max(0, start + 450 - runtime.now()) : 0;
+      api.lookup = async (...args) => {
+        const order = await lookup(...args);
+        if (args[0].tif === 'IOC') return order;
+        checks.push(runtime.now() - start);
+        if (checks.length === 1 || (mode !== 'filled' && checks.length === 2)) {
+          return { ...order!, status: 'OPEN', terminal: false, filled: '0', average: null };
+        }
+        return order;
+      };
+      return api;
+    };
+    runtime.pause = async ms => {
+      if (frame) return advance(ms);
+      frame = true;
+      await advance(10);
+      if (mode === 'filled') runtime.link!.notify!('position', {}, runtime.now());
+      for (let n = 0; n < 4; n++) runtime.link!.notify!('order', orderFrame(f.orders[0]!), runtime.now());
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (checks.length === 1) await advance(ms - 10);
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(checks, mode === 'filled' ? [0, 10] : mode === 'limited' ? [0, 500, 1000] : [0, 10, 510], mode);
+    assert.equal(setup.cancelled, 0);
+    assert.equal(f.orders.length, mode === 'filled' ? 2 : 1);
+    assert.equal(book.state.job!.status, mode === 'filled' ? 'running' : 'paused');
+  }
+});
+
+test('IOC 满成推送只容忍更早的空活单，更晚的成交倒挂保留原号待核', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
+  for (const skew of [-1, 1]) {
+    const { f, runtime, book } = await repricingFixture(t, 0);
+    const client = runtime.client;
+    let checks = 0;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (...args) => {
+        const order = await lookup(...args);
+        if (args[0].tif !== 'IOC' || ++checks > 1) return order;
+        runtime.link!.notify!('order', orderFrame(order!), runtime.now());
+        return { ...order!, at: order!.at + skew, status: 'OPEN', terminal: false, filled: '0', average: null };
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    const job = book.state.job!;
+    assert.equal(f.orders.length, 2);
+    assert.equal(checks, skew < 0 ? 2 : 1);
+    assert.equal(job.status, skew < 0 ? 'running' : 'review', job.message);
+    assert.equal(job.batches, skew < 0 ? 1 : 0);
+    assert.equal(job.pending?.text, skew < 0 ? undefined : f.orders[1]!.text);
+  }
+});
+
+test('原号核零后同轮自动复核只读一次账户，保留杠杆否决和下一批独立核仓', async t => {
+  for (const mode of ['clean', 'leverage', 'revoke'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => { await cancel(...args); f.flags.hidden = true; };
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.pending!.text, f.orders[0]!.text);
+    f.flags.hidden = false;
+    let reads = 0;
+    f.flags.changeAccount = a => {
+      reads++;
+      if (mode === 'leverage') a.leverageBySymbol![hit] = '3';
+      if (mode === 'revoke') book.update(s => { delete s.job!.autoResume; });
+    };
+    await f.recover();
+    const job = book.state.job!;
+    assert.equal(reads, 1, mode);
+    assert.equal(job.status, mode === 'clean' ? 'running' : 'paused', job.message);
+    assert.equal(job.chaseCount, 1);
+    assert.equal(job.pending, null);
+    assert.equal(f.orders.length, 1);
+    if (mode === 'clean') {
+      assert.equal(job.nextAt, runtime.now() + job.plan.intervalSec * 1000);
+      await runtime.pause(job.plan.intervalSec * 1000);
+      f.flags.changeAccount = a => { reads++; a.openBlocked = '外部风险'; };
+      await executePairBatch(runtime);
+      assert.equal(reads, 2);
+      assert.equal(f.orders.length, 1);
+      assert.equal(book.state.job!.status, 'paused');
+    }
+  }
+});
+
+test('普通 Maker 分批开仓连续核零 24 次后部分成交，只按实际成交对冲一次', async t => {
+  const setup = await continuousFixture(t, 24);
+  const { f, runtime, book } = setup;
+  const until = book.state.job!.validUntil;
+  for (let i = 1; i <= 24; i++) {
+    await executePairBatch(runtime);
+    const j = book.state.job!;
+    assert.equal(j.status, 'running', j.message);
+    assert.equal(j.nextAt, runtime.now() + 500);
+    assert.equal(j.autoResume?.continuousRepriceUntil, until);
+    assert.equal(j.validUntil, until);
+    assert.equal(j.chaseCount, 0);
+    assert.equal(j.pending, null);
+    assert.equal(j.genericRepair, undefined);
+    assert.equal(j.done, '0');
+    assert.equal(j.batches, 0);
+    assert.equal(setup.cancelled, i);
+    assert.equal(f.orders.length, i);
+    assert.equal(f.flags.quota, i);
+    await runtime.pause(500);
+  }
+  f.flags.fill = o => o.tif === 'POC' ? '3' : o.qty;
+  await executePairBatch(runtime);
+  assert.equal(f.orders.length, 26, book.state.job!.message);
+  assert.equal(new Set(f.orders.map(o => o.text)).size, 26);
+  assert.deepEqual(f.orders.slice(-2).map(o => [o.tif, o.qty, o.filled]), [['POC', '10', '3'], ['IOC', '3', '3']]);
+  assert.equal(book.state.job!.done, '3');
+  assert.equal(book.state.job!.batches, 1);
+  assert.equal(book.state.job!.status, 'running');
+  assert.equal(book.state.job!.nextAt, runtime.now() + 1000);
+  assert.deepEqual(f.positions, { [hit]: '19', [x]: '-9', [y]: '-10' });
+});
+
+test('持续追价仅豁免完整撤单证据，原号未核、失联、手停及额度或期限变化都不直接重挂', async t => {
+  for (const reason of ['unknown', 'uncertain', 'missing-reason', 'disconnect', 'pause', 'stop', 'quota', 'expiry'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    const cancel = runtime.cancelMaker!;
+    runtime.cancelMaker = async (intent, id) => {
+      await cancel(intent, id);
+      if (reason === 'unknown') f.flags.hidden = true;
+      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'missing-reason') delete f.orders[0]!.makerZero;
+      if (reason === 'disconnect') runtime.link!.lost!();
+      if (reason === 'pause') runtime.stopMaker!();
+      if (reason === 'stop') book.update(s => { s.job!.stopRequested = true; delete s.job!.autoResume; });
+    };
+    await executePairBatch(runtime);
+    if (reason === 'quota' || reason === 'expiry') {
+      assert.equal(book.state.job!.status, 'running');
+      f.flags.blocked = reason === 'quota';
+      await runtime.pause(reason === 'expiry' ? 86_400_000 : 500);
+      await executePairBatch(runtime);
+      assert.match(book.state.job!.message, reason === 'quota' ? /no quota/ : /24 小时/);
+    }
+    const j = book.state.job!;
+    assert.equal(j.status, reason === 'unknown' ? 'review' : reason === 'stop' ? 'stopped' : 'paused', reason);
+    assert.equal(j.nextAt, null, reason);
+    assert.equal(j.pending?.text, reason === 'unknown' ? f.orders[0]!.text : undefined, reason);
+    if (reason === 'uncertain' || reason === 'missing-reason' || reason === 'disconnect') assert.equal(j.chaseCount, 1, reason);
+    assert.doesNotMatch(j.message, /连续追价已达上限/, reason);
+    assert.equal(f.orders.length, 1, reason);
+    assert.equal(j.done, '0', reason);
+  }
+});
+
+test('持续追价授权只适用本次确认和正常原号撤单，重启保留有效授权及异常追价上限', async t => {
+  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'disconnect', 'rpi', 'single', 'close'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    if (reason === 'close') f.generic('A', true);
+    book.update(s => {
+      const job = s.job!;
+      job.chaseCount = 8;
+      job.autoResume!.continuousRepriceUntil = job.validUntil - (reason === 'stale' ? 1 : 0);
+      if (reason === 'rpi') job.plan.mode = 'rpi';
+      if (reason === 'single') job.plan.slice = job.plan.qty;
+    });
+    const cancel = runtime.cancelMaker!;
+    runtime.cancelMaker = async (intent, id) => {
+      await cancel(intent, id);
+      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'missing-receipt') delete f.orders[0]!.makerZero;
+      if (reason === 'disconnect') runtime.link!.lost!();
+    };
+    if (reason === 'close') {
+      const placed = f.flags.onPlace;
+      f.flags.onPlace = o => { placed(o); runtime.link!.notify!('position', {}, runtime.now()); };
+    }
+    await executePairBatch(runtime);
+    const eligible = reason === 'restart';
+    assert.equal(book.state.job!.status, eligible ? 'running' : 'paused', reason + ' ' + book.state.job!.message);
+    assert.equal(book.state.job!.chaseCount, eligible ? 0 : 9, reason);
+    if (!eligible) {
+      assert.equal(book.state.job!.autoResume, undefined, reason);
+      assert.equal(autoResumeAt(book.state), null, reason);
+    }
+    assert.equal(f.orders.length, 1, reason);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    const saved = f.a.book.state.job!;
+    assert.equal(saved.autoResume?.continuousRepriceUntil, eligible ? saved.validUntil : undefined, reason);
+    assert.equal(autoResumeAt(f.a.book.state) !== null, eligible, reason);
+  }
+});
+
+test('持续追价中途重启，恢复只按原号核对，不能把缺少收据的撤单当正常追价', async t => {
+  const { f, runtime, book } = await continuousFixture(t, 1);
+  book.update(s => { s.job!.chaseCount = 8; });
+  const cancel = runtime.cancelMaker;
+  runtime.cancelMaker = async (intent, id) => {
+    await cancel(intent, id);
+    f.flags.hidden = true;
+  };
+  await executePairBatch(runtime);
+  assert.equal(book.state.job!.pending?.text, f.orders[0]!.text);
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  f.flags.hidden = false;
+  await reconcileGenericPending(f.a.runtime);
+  const j = f.a.book.state.job!;
+  assert.equal(j.pending, null);
+  assert.equal(j.status, 'paused');
+  assert.equal(j.chaseCount, 9);
+  assert.equal(j.autoResume, undefined);
+  assert.equal(autoResumeAt(f.a.book.state), null);
+  assert.equal(f.orders.length, 1);
+  assert.ok(f.lookups.every(text => text === f.orders[0]!.text));
 });

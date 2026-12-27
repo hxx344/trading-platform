@@ -144,3 +144,15 @@
   - 清除上限：`maxNotionalUsd: null`（支持传 `scopeId` 或原范围字段）
 - **校验**：`module` 须为合法模块键或 `'*'`（非法返 `400 invalid_module`），`maxNotionalUsd` 须为正有限数（`<= 1_000_000_000`）或 `null`（非法返 `400 invalid_notional`）。
 - **返回**：`{ updatedAt, cleared, quota, quotas }`（全脱敏，无完整 UID）。
+
+---
+
+## 6. 2026-12 归属隔离与停用模块托管围栏加固（R3，回滚版本 `v0.392.2`）
+
+- **用户可见行为**：
+  - **原生规则持仓账户精确归属**：`native-spread` L205 提供方与本地 `readLocalVenueL205` 优先提取 `native_spread_rules.principals[].accountKey` 申报账户范围与标的占用，仅精确匹配目标 `accountKey` 前缀（畸形锁记录 fail-closed，标的统一经 `normalizeL205Symbol` 归一化），消除同所异 UID 误锁及删号/换绑后原持仓账户漏锁。
+  - **除息双子库独立子归属互锁**：`exdiv-arb` 主库与 `exdiv-bitget-koru` 四腿子库在保持对外 `module: 'exdiv-arb'` 配额与视图契约不变的前提下，按内部 `subOwner`（`exdiv-arb` vs `exdiv-bitget-koru`）隔离自豁免与子库降级影响范围，双向拦截共享 `oil` Binance 账户的同标的占用重叠与单子库损坏下的盲目认领。
+  - **停用 `oil` 模块时的托管账户围栏**：`disabledModules` 停用 `oil` 时，`configuredOilAccounts` 只读身份透传至 `wireL205Arbiter` 与 `assembleDomainRuntimes`，保持托管 OKX/Binance 的 `platformOkxAccountKey`、`oilBinanceBinding`、`legacyOkxBlocker` 与降级 fail-closed 围栏持续生效，同时不向业务引擎注入已停用模块交易凭据。
+- **影响面与待改文件**：`src/service/{l205-arbiter,l205-wiring,local-l205,main,domain-assembly,exdiv-arb,native-accounts-assembly}.ts` 及 `test/{l205-*,exdiv-*}.test.ts`。`l205-arbiter.sqlite` 零表结构与配额模块键变更。
+- **失败路径与回滚版本**：畸形锁、缺标的规则或任一共享账户子库降级均 fail-closed 阻断新开仓与全户实仓认领；零持久化 schema 变更，可直接无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
+- **范围外事项**：不变更 `GET /api/risk/l205` 与 `POST /api/risk/l205/quotas` 外部字段及 `L205_MODULE_KEYS` 枚举，不修改前端 `web/src/*`。

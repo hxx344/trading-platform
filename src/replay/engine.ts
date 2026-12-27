@@ -7,7 +7,7 @@
 //   and periodic setImmediate yields so live trading loops are never starved
 import { randomUUID } from 'node:crypto';
 import { cmp, fromUnits, units } from '../decimal.ts';
-import { computeReplayInputHash, isValidBookTop, legMapKey } from './format.ts';
+import { computeReplayInputHash, isValidBookTop, isValidDepthBook, legMapKey } from './format.ts';
 import {
   type ReplayDepthLevel,
   type ReplayEquityPoint,
@@ -224,6 +224,7 @@ function computeDefaultExitSpread(
 }
 
 const QUOTE_BOOK_VALID_CACHE = new WeakMap<object, boolean>();
+const DEPTH_BOOK_VALID_CACHE = new WeakMap<object, boolean>();
 
 function isQuoteTopValid(quote: NonNullable<LegMarketSnapshot['quote']>): boolean {
   let cached = QUOTE_BOOK_VALID_CACHE.get(quote);
@@ -232,6 +233,27 @@ function isQuoteTopValid(quote: NonNullable<LegMarketSnapshot['quote']>): boolea
     QUOTE_BOOK_VALID_CACHE.set(quote, cached);
   }
   return cached;
+}
+
+function isDepthBookValid(depth: NonNullable<LegMarketSnapshot['depth']>): boolean {
+  let cached = DEPTH_BOOK_VALID_CACHE.get(depth);
+  if (cached === undefined) {
+    cached = isValidDepthBook(depth.bids, depth.asks);
+    DEPTH_BOOK_VALID_CACHE.set(depth, cached);
+  }
+  return cached;
+}
+
+function legHasFreshDepth(
+  leg: LegMarketSnapshot,
+  nowTs: number,
+  execution: ReplayExecutionParams,
+): leg is LegMarketSnapshot & { quote: NonNullable<LegMarketSnapshot['quote']>; depth: NonNullable<LegMarketSnapshot['depth']> } {
+  return leg.quote !== null
+    && leg.depth !== null
+    && leg.depth.recvTs >= leg.quote.recvTs
+    && leg.depth.sourceTs >= leg.quote.sourceTs
+    && quoteAgeMs(nowTs, leg.depth.sourceTs, leg.depth.recvTs) <= execution.maxQuoteAgeMs;
 }
 
 /** Validates two-leg freshness, crossed books, and cross-window skew (L100). */
@@ -243,6 +265,10 @@ export function checkTwoLegWindow(
 ): ReplayRejectionReason | null {
   if (!legA?.quote || !legB?.quote) return 'missing_quote';
   if (!isQuoteTopValid(legA.quote) || !isQuoteTopValid(legB.quote)) {
+    return 'crossed_book';
+  }
+  if ((legHasFreshDepth(legA, nowTs, execution) && !isDepthBookValid(legA.depth))
+    || (legHasFreshDepth(legB, nowTs, execution) && !isDepthBookValid(legB.depth))) {
     return 'crossed_book';
   }
   if (quoteAgeMs(nowTs, legA.quote.sourceTs, legA.quote.recvTs) > execution.maxQuoteAgeMs
@@ -385,12 +411,10 @@ function simulateLegFill(
 
   let basePrice: number;
   // L100: never let an older L2 depth snapshot override a newer L1 quote.
-  const hasFreshDepth = leg.depth !== null
-    && leg.depth.recvTs >= leg.quote.recvTs
-    && leg.depth.sourceTs >= leg.quote.sourceTs
-    && quoteAgeMs(nowTs, leg.depth.sourceTs, leg.depth.recvTs) <= execution.maxQuoteAgeMs;
-
-  if (hasFreshDepth && leg.depth) {
+  if (legHasFreshDepth(leg, nowTs, execution)) {
+    if (!isDepthBookValid(leg.depth)) {
+      return { ok: false, reason: 'crossed_book' };
+    }
     const levels = side === 'buy' ? leg.depth.asks : leg.depth.bids;
     let remaining = qtyUnits;
     let weightedNotional = 0;
@@ -757,13 +781,15 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         lastKnownQuotes.set(legMapKey(ev.venue, ev.symbol), { bid: ev.bid, ask: ev.ask });
       }
     } else if (ev.type === 'depth') {
-      leg.depth = {
+      const nextDepth: NonNullable<LegMarketSnapshot['depth']> = {
         bids: ev.bids,
         asks: ev.asks,
         sourceTs: ev.sourceTs,
         recvTs: ev.recvTs,
         seq: ev.seq,
       };
+      DEPTH_BOOK_VALID_CACHE.set(nextDepth, isValidDepthBook(ev.bids, ev.asks));
+      leg.depth = nextDepth;
     } else if (ev.type === 'mark') {
       leg.mark = {
         markPrice: ev.markPrice,
@@ -780,9 +806,13 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         recvTs: ev.recvTs,
       };
     } else if (ev.type === 'gap') {
-      // Discontinuity clears cached book until fresh post-gap quotes arrive.
-      leg.quote = null;
-      leg.depth = null;
+      // Discontinuity clears cached book until fresh post-gap quotes arrive (never wipe a same-ms post-gap frame with seq > ev.seq).
+      if (leg.quote && (leg.quote.recvTs < ev.recvTs || (leg.quote.recvTs === ev.recvTs && leg.quote.seq <= ev.seq))) {
+        leg.quote = null;
+      }
+      if (leg.depth && (leg.depth.recvTs < ev.recvTs || (leg.depth.recvTs === ev.recvTs && leg.depth.seq <= ev.seq))) {
+        leg.depth = null;
+      }
     }
   };
 
@@ -854,7 +884,9 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         recordRejection('missing_quote');
         return;
       }
-      if (!isQuoteTopValid(legA.quote) || !isQuoteTopValid(legB.quote)) {
+      if (!isQuoteTopValid(legA.quote) || !isQuoteTopValid(legB.quote)
+        || (legHasFreshDepth(legA, nowTs, execution) && !isDepthBookValid(legA.depth))
+        || (legHasFreshDepth(legB, nowTs, execution) && !isDepthBookValid(legB.depth))) {
         recordRejection('crossed_book');
         return;
       }

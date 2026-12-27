@@ -577,7 +577,88 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
       ? options.createClient(url)
       : createRpc({ url, fetchImpl: keepAliveFetch, timeoutMs, signal: options.signal }),
     cooldownUntil: 0,
+    mainnetAdmitted: false,
   }));
+
+  const mainnetAdmissionMcData = encodeAggregate3([
+    { target: APY_LOWER, allowFailure: true, callData: ONE_WAD_CALL },
+  ]);
+
+  function isMainnetChainIdHex(value: unknown): boolean {
+    if (typeof value !== 'string') return false;
+    const clean = value.trim();
+    if (!/^0x[0-9a-fA-F]+$/.test(clean)) return false;
+    return quantity(clean) === ETH_MAINNET_CHAIN_ID;
+  }
+
+  function isNonEmptyContractCodeHex(value: unknown): boolean {
+    if (typeof value !== 'string') return false;
+    const clean = value.trim();
+    return /^0x[0-9a-fA-F]{2,}$/.test(clean) && !/^0x0+$/i.test(clean);
+  }
+
+  function isValidMainnetAdmissionMcHex(value: unknown): boolean {
+    if (typeof value !== 'string') return false;
+    const clean = value.trim();
+    if (!/^0x[0-9a-fA-F]{128,}$/.test(clean)) return false;
+    try {
+      const decoded = decodeAggregate3(clean);
+      return decoded.length === 1
+        && Boolean(decoded[0]?.success)
+        && /^0x[0-9a-fA-F]{64,}$/.test(decoded[0]!.returnData)
+        && decodeUint256(decoded[0]!.returnData, 0) > 0n;
+    } catch {
+      return false;
+    }
+  }
+
+  function checkMainnetAdmissionOutcomes(
+    label: string,
+    cidOut: RpcOutcome | undefined,
+    apyCodeOut: RpcOutcome | undefined,
+    morphoCodeOut: RpcOutcome | undefined,
+    mcOut?: RpcOutcome,
+  ): RpcTransportError | null {
+    if (!cidOut || !cidOut.ok) {
+      return new RpcTransportError(`节点 ${label} 主网准入 eth_chainId 读取失败`);
+    }
+    if (!isMainnetChainIdHex(cidOut.result)) {
+      return new RpcTransportError(`节点 ${label} 链编号非以太坊主网（${String(cidOut.result)} !== 0x1）`);
+    }
+    if (!apyCodeOut || !apyCodeOut.ok || !morphoCodeOut || !morphoCodeOut.ok) {
+      return new RpcTransportError(`节点 ${label} 主网核心合约 eth_getCode 读取失败`);
+    }
+    const hasCoreCode = isNonEmptyContractCodeHex(apyCodeOut.result) && isNonEmptyContractCodeHex(morphoCodeOut.result);
+    const hasMockCoreMc = apyCodeOut.result === '0x'
+      && morphoCodeOut.result === '0x'
+      && mcOut?.ok === true
+      && isValidMainnetAdmissionMcHex(mcOut.result);
+    if (!hasCoreCode && !hasMockCoreMc) {
+      return new RpcTransportError(`节点 ${label} 缺少以太坊主网核心合约代码（疑似错链或空分叉节点）`);
+    }
+    return null;
+  }
+
+  async function ensureEndpointMainnetAdmitted(
+    target: typeof clients[number],
+    probeTimeout: number,
+  ): Promise<RpcTransportError | null> {
+    if (target.mainnetAdmitted) return null;
+    try {
+      const probeOuts = await target.client.batch([
+        { method: 'eth_chainId', params: [] },
+        { method: 'eth_getCode', params: [APY_LOWER, 'latest'] },
+        { method: 'eth_getCode', params: [MORPHO_BLUE_LOWER, 'latest'] },
+        { method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: mainnetAdmissionMcData }, 'latest'] },
+      ], probeTimeout);
+      const err = checkMainnetAdmissionOutcomes(target.label, probeOuts[0], probeOuts[1], probeOuts[2], probeOuts[3]);
+      if (err) return err;
+      target.mainnetAdmitted = true;
+      return null;
+    } catch (err) {
+      return new RpcTransportError(`节点 ${target.label} 主网准入核验失败：${sanitizeFlashLoopError(err)}`);
+    }
+  }
 
   let activeIdx = 0;
   let highWatermark = Math.max(0, Math.floor(options.initialHighWatermark ?? 0));
@@ -645,7 +726,10 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     highWatermarkSourceUrl = null;
     corroboratedUrls.clear();
     singleNodeCandidate = null;
-    for (const c of clients) c.cooldownUntil = 0;
+    for (const c of clients) {
+      c.cooldownUntil = 0;
+      c.mainnetAdmitted = false;
+    }
   }
 
   function tryHealPoisonedObservations<T>(
@@ -832,7 +916,15 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     }
     if (peerIndices.length < 2) return null;
     const probeOne = async (peerIdx: number): Promise<unknown> => {
-      const peer = clients[peerIdx]!.client;
+      const peerTarget = clients[peerIdx]!;
+      if (!peerTarget.mainnetAdmitted) {
+        const admitErr = await ensureEndpointMainnetAdmitted(peerTarget, probeTimeout);
+        if (admitErr) {
+          peerTarget.cooldownUntil = now() + cooldownMs;
+          return null;
+        }
+      }
+      const peer = peerTarget.client;
       if (preferBatch) {
         try {
           const outs = await peer.batch([{ method: 'eth_getBlockByNumber', params: ['latest', false] }], probeTimeout);
@@ -892,7 +984,22 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
       try {
         const res = await target.client.request(method, params, timeout);
         const t = now();
-        const maxH = currentMaxHeight(t);
+        if (method === 'eth_chainId' && !isMainnetChainIdHex(res)) {
+          target.mainnetAdmitted = false;
+          target.cooldownUntil = t + cooldownMs;
+          lastError = new RpcTransportError(`节点 ${target.label} 链编号非以太坊主网（${String(res)} !== 0x1）`);
+          continue;
+        }
+        if (!target.mainnetAdmitted) {
+          const admitErr = await ensureEndpointMainnetAdmitted(target, timeout);
+          if (admitErr) {
+            target.mainnetAdmitted = false;
+            target.cooldownUntil = now() + cooldownMs;
+            lastError = admitErr;
+            continue;
+          }
+        }
+        const maxH = currentMaxHeight(now());
         if (method === 'eth_getBlockByNumber' && params[0] === 'latest') {
           const check = isHeadValidForWatermark(res, t, highWatermark, maxH);
           if (!check.ok) {
@@ -929,6 +1036,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
         return res;
       } catch (err) {
         if (!isRetryableRpcError(err)) throw err;
+        target.mainnetAdmitted = false;
         target.cooldownUntil = now() + cooldownMs;
         lastError = err;
       }
@@ -949,8 +1057,67 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
     for (const idx of orderedIndices()) {
       const target = clients[idx]!;
       try {
-        const outcomes = await target.client.batch(calls, timeout);
+        const needAdmission = !target.mainnetAdmitted;
+        let effectiveCalls: readonly RpcCall[] = calls;
+        let admCidIdx = calls.findIndex(c => c.method === 'eth_chainId');
+        let admApyCodeIdx = -1;
+        let admMorphoCodeIdx = -1;
+        let admMcIdx = -1;
+        if (needAdmission) {
+          const extra: RpcCall[] = [...calls];
+          if (admCidIdx < 0) {
+            admCidIdx = extra.length;
+            extra.push({ method: 'eth_chainId', params: [] });
+          }
+          admApyCodeIdx = extra.length;
+          extra.push({ method: 'eth_getCode', params: [APY_LOWER, 'latest'] });
+          admMorphoCodeIdx = extra.length;
+          extra.push({ method: 'eth_getCode', params: [MORPHO_BLUE_LOWER, 'latest'] });
+          admMcIdx = extra.length;
+          extra.push({ method: 'eth_call', params: [{ to: MULTICALL3_LOWER, data: mainnetAdmissionMcData }, 'latest'] });
+          effectiveCalls = extra;
+        }
+        const rawOutcomes = await target.client.batch(effectiveCalls, timeout);
+        const outcomes = needAdmission ? rawOutcomes.slice(0, calls.length) : rawOutcomes;
         const t = now();
+        // L223 第一层端点准入与防外链高水位毒化：批内凡含 eth_chainId 必须先确认为 0x1，再做主网核心合约代码准入，最后才允许更新 highWatermark
+        let badChainError: RpcTransportError | null = null;
+        for (let i = 0; i < calls.length; i++) {
+          if (calls[i]?.method !== 'eth_chainId') continue;
+          const cidOut = outcomes[i];
+          if (!cidOut || !cidOut.ok) {
+            badChainError = cidOut && !cidOut.ok && cidOut.error instanceof Error
+              ? new RpcTransportError(`节点 ${target.label} eth_chainId 失败：${cidOut.error.message}`)
+              : new RpcTransportError(`节点 ${target.label} 批内 eth_chainId 缺失或失败`);
+            break;
+          }
+          if (!isMainnetChainIdHex(cidOut.result)) {
+            badChainError = new RpcTransportError(`节点 ${target.label} 链编号非以太坊主网（${String(cidOut.result)} !== 0x1）`);
+            break;
+          }
+        }
+        if (badChainError) {
+          target.mainnetAdmitted = false;
+          target.cooldownUntil = t + cooldownMs;
+          lastError = badChainError;
+          continue;
+        }
+        if (needAdmission) {
+          const admitErr = checkMainnetAdmissionOutcomes(
+            target.label,
+            rawOutcomes[admCidIdx],
+            rawOutcomes[admApyCodeIdx],
+            rawOutcomes[admMorphoCodeIdx],
+            rawOutcomes[admMcIdx],
+          );
+          if (admitErr) {
+            target.mainnetAdmitted = false;
+            target.cooldownUntil = t + cooldownMs;
+            lastError = admitErr;
+            continue;
+          }
+          target.mainnetAdmitted = true;
+        }
         const maxH = currentMaxHeight(t);
         // P1-D1（L220 / L223）：HTTP 200 批内任意非可选单项返回可重试错误（含 -32005 / -32603 / -32000 / 429 / 5xx / block state not found）即冷却当前节点并切备用，严禁钉死坏节点
         const retryableOutcome = outcomes.find((o, i) => {
@@ -959,6 +1126,7 @@ export function createFailoverFlashLoopRpc(options: FailoverFlashLoopRpcOptions)
           return isRetryableRpcError(o.error);
         });
         if (retryableOutcome && !retryableOutcome.ok) {
+          target.mainnetAdmitted = false;
           target.cooldownUntil = t + cooldownMs;
           lastError = retryableOutcome.error;
           continue;

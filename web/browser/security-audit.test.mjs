@@ -11,6 +11,7 @@ import { createKillSwitchController } from '../../src/service/kill-switch.ts';
 import { createSecurityRuntime } from '../../src/service/security-wiring.ts';
 import { generateTotp } from '../../src/security/totp.ts';
 import { TOTP_FILE } from '../../src/security/types.ts';
+import { tradingSite } from './crossex-fixture.mjs';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 const PASSWORD = 'browser-sec-audit-pass-99';
@@ -21,6 +22,112 @@ before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
 for (const size of [viewport, mobile]) {
+  test(`CrossEx 从调杠杆到交易、暂停和修改策略只验证一次 ${size.width}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-trading-setup-'));
+    const runtime = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+    t.after(() => {
+      runtime.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+    runtime.stepUp.setRequireWithout2fa(true);
+    const { site, service, changes, orders } = await tradingSite(t, undefined, runtime.bridge);
+    await service.command('setup', {
+      confirm: true, requestId: 'setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+      credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    }, 'fixture');
+    const page = await openPage(t, browser, site, size);
+    const click = name => page.getByRole('button', { name, exact: true }).click();
+    const modal = page.locator('[data-stepup-modal]');
+    const setup = modal.locator('[data-trading-setup]');
+    const mode = modal.locator('[data-trading-mode]');
+    const writes = [];
+    let verifications = 0;
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path === '/api/security/step-up') verifications++;
+      if (path.startsWith('/api/trade-requests/v1/write/crossex/')) {
+        const body = request.postDataJSON();
+        writes.push({ op: body.action ?? path.split('/').at(-1), id: body.requestId, token: request.headers()['x-pa-stepup-token'] });
+      }
+    });
+    await page.goto(site.origin + '/#/crossex');
+    await click('账户与杠杆');
+    await page.getByText('Gate CrossEx · UID 31415').waitFor();
+    await page.getByLabel('调整实盘杠杆').selectOption('GATE');
+    await page.getByLabel('目标倍数').fill('21');
+    await click('修改杠杆');
+    await click('确认修改杠杆');
+    await modal.waitFor();
+    assert.equal(await setup.isChecked(), false);
+    assert.equal(await mode.count(), 0);
+    await setup.check();
+    await mode.check();
+    await setup.uncheck();
+    assert.equal(await mode.count(), 0);
+    await setup.check();
+    assert.equal(await mode.isChecked(), false, '取消组合后不得隐含开启长时交易模式');
+    await modal.getByText(/交易和策略参数有效 5 分钟，杠杆有效 30 分钟/).waitFor();
+    await modal.getByText(/含派息条款.*配额和凭据另验/).waitFor();
+    assert.equal(await modal.evaluate(el => el.scrollWidth > el.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth), false);
+    if (process.env.TP_STEPUP_SHOT_DIR) {
+      await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'setup-' + size.width + '.png') });
+    }
+    assert.deepEqual(changes, []);
+    await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
+    await click('验证三项并继续');
+    await page.getByText(/Gate · 21×/).waitFor();
+    assert.deepEqual(changes, [['GATE', '21']]);
+    await click('账户与杠杆');
+    await click('预览实盘开仓');
+    await click('确认实盘计划');
+    await click('确认发送实盘委托');
+    await click('暂停');
+    await click('确认暂停');
+    await click('修改参数');
+    const editor = page.getByRole('form', { name: '修改暂停任务' });
+    await editor.getByLabel('批次间隔').fill('8');
+    await click('保存参数');
+    await click('确认保存');
+    await page.locator('.cx-progress').getByText(/任务参数已保存/).first().waitFor();
+    assert.equal(service.readonlyState().job.status, 'paused');
+    assert.equal(orders.length, 0);
+    assert.equal(verifications, 1);
+    assert.equal(await modal.count(), 0);
+    assert.deepEqual(writes.map(w => w.op), ['leverage', 'leverage', 'start', 'pause', 'edit-plan']);
+    assert.ok(writes[0].id && writes[0].id === writes[1].id);
+    assert.equal(writes[0].token, undefined);
+    assert.ok(writes.slice(1).every(w => w.token?.startsWith('tps_')));
+    assert.equal(writes[2].token, writes[3].token);
+    assert.equal(new Set(writes.slice(1).map(w => w.token)).size, 3);
+    assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, document.cookie]).includes('tps_')), false);
+    await page.reload();
+    await click('修改参数');
+    await editor.getByLabel('批次间隔').fill('9');
+    await click('保存参数');
+    await click('确认保存');
+    await modal.getByText('修改策略参数', { exact: true }).waitFor();
+    assert.equal(await setup.isChecked(), false);
+    await modal.getByText(/单独验证策略参数后.*管理凭据、钱包和金库/).waitFor();
+    await setup.check();
+    assert.equal(await modal.getByText(/单独验证策略参数后/).count(), 0);
+    await modal.getByText(/配额和凭据另验/).waitFor();
+    if (size === mobile) {
+      await mode.check();
+      await page.route('**/api/security/step-up', route => route.fulfill({
+        json: { tradingMode: true, method: 'password', token: '', ttlMs: 21_600_000 },
+      }), { times: 1 });
+      await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
+      await click('验证三项并继续');
+      await page.getByText(/交易验证结果不完整/).first().waitFor();
+      assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), null);
+    } else {
+      await modal.locator('[data-stepup-modal-cancel]').click();
+    }
+    await modal.waitFor({ state: 'hidden' });
+    assert.equal(verifications, size === mobile ? 2 : 1);
+    assert.equal(service.readonlyState().job.plan.intervalSec, 8);
+  });
+
   test(`系统更新单独验证、取消、刷新后复用与到期 ${size.width}`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'tp-update-auth-'));
     let at = Date.now();

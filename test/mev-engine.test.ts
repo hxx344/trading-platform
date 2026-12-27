@@ -628,6 +628,94 @@ function walletTx(key: string, nonce: number, at: number) {
   return { ...signed, nonce, createdAt: at, deadlineBlock: 25, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, worstCostWei: 42_000n, opportunityId: null, start: WETH, path: '', expectedProfit: 0n };
 }
 
+const BEIJING_DAY = Date.UTC(2026, 10, 24, 16);
+/** 直接写入一笔已核对规范链的终态交易，createdAt 与 settledAt 相同。 */
+function putSettled(s: ReturnType<typeof setup>, nonce: number, status: 'success' | 'reverted', at: number, detail: { start?: string; feeWei?: bigint | null; profit?: bigint | null; bribeWei?: bigint; final?: boolean }): void {
+  const tx = { ...walletTx(KEY, nonce, at), start: detail.start ?? WETH };
+  s.store.recordTx(tx);
+  s.store.settleTx(tx.hash, status, at, {
+    block: 100, ...(detail.final === false ? {} : { blockHash: '0x' + 'cd'.repeat(32) }),
+    feeWei: detail.feeWei === undefined ? 0n : detail.feeWei, profit: detail.profit ?? null, bribeWei: detail.bribeWei ?? null,
+  });
+}
+const near = (actual: number | null, expected: number): void => {
+  assert.ok(actual !== null && Math.abs(actual - expected) < 1e-6, `${actual} 应约等于 ${expected}`);
+};
+
+test('当日净额按北京日统计全部结清交易：超过 60 笔不漏，成功扣 Gas 不重复扣贿赂，回滚计亏损', async t => {
+  const s = setup(t);
+  await s.ready();
+  const price = s.engine.views.state().tokens.find(token => token.address === WETH)!.priceUsd!;
+  const fee = 10n ** 14n;
+  putSettled(s, 0, 'reverted', BEIJING_DAY, { feeWei: 10n ** 17n });
+  putSettled(s, 1, 'success', BEIJING_DAY + 1, { start: USDC, feeWei: fee, profit: 7_000_000n });
+  for (let i = 0; i < 70; i++) putSettled(s, 2 + i, 'success', BEIJING_DAY + 60_000 + i, { feeWei: fee, profit: 10n ** 15n, bribeWei: 9n * 10n ** 15n });
+  const view = s.engine.views.state();
+  assert.equal(view.transactions.length, 60);
+  assert.ok(view.transactions.every(tx => tx.status === 'success' && tx.symbol === 'WETH'), '最早的回滚与 USDC 成交已不在近期列表');
+  assert.equal(view.dailyLoss.dayStartMs, BEIJING_DAY);
+  assert.equal(view.dailyLoss.complete, true);
+  assert.equal(view.dailyLoss.note, null);
+  near(view.dailyLoss.netUsd, 7 + (70 * 0.001 - 0.1 - 71 * 0.0001) * price);
+  assert.ok(view.dailyLoss.netUsd! < 0);
+});
+
+test('当日净额在北京零点换日，不受 UTC today 口径影响', async t => {
+  const s = setup(t);
+  await s.ready();
+  const price = s.engine.views.state().tokens.find(token => token.address === WETH)!.priceUsd!;
+  const nextDay = BEIJING_DAY + 86_400_000;
+  putSettled(s, 0, 'reverted', BEIJING_DAY - 1, { feeWei: 10n ** 18n });
+  putSettled(s, 1, 'reverted', BEIJING_DAY, { feeWei: 10n ** 15n });
+  putSettled(s, 2, 'reverted', nextDay - 1, { feeWei: 10n ** 15n });
+  putSettled(s, 3, 'reverted', nextDay, { feeWei: 3n * 10n ** 15n });
+  const before = s.engine.views.state();
+  near(before.dailyLoss.netUsd, -0.002 * price);
+  s.advanceClock(nextDay - before.checkedAt - 1);
+  assert.equal(s.engine.views.state().dailyLoss.dayStartMs, BEIJING_DAY);
+  s.advanceClock(1);
+  const after = s.engine.views.state();
+  assert.equal(after.dailyLoss.dayStartMs, nextDay);
+  near(after.dailyLoss.netUsd, -0.003 * price);
+  assert.equal(after.today.reverted, 2, 'today 仍从 UTC 零点起算');
+});
+
+test('当日净额缺价格或缺金额时返回 null，不当作 0；无交易时为完整的 0', async t => {
+  const s = setup(t);
+  const daily = () => s.engine.views.state().dailyLoss;
+  // 没有池子状态时重算价格，只剩 USDC 自身有价。
+  s.engine.views.settings({ settings: { ...TEST_SETTINGS, minNetUsd: 0.4 } });
+  const priceOf = (address: string) => s.engine.views.state().tokens.find(token => token.address === address)!.priceUsd;
+  assert.equal(priceOf(WETH), null);
+  assert.equal(priceOf(USDC), 1);
+  assert.deepEqual(daily(), { dayStartMs: BEIJING_DAY, netUsd: 0, complete: true, note: null });
+  putSettled(s, 0, 'success', BEIJING_DAY, { start: USDC, feeWei: 1n, profit: 5_000_000n });
+  assert.equal(daily().netUsd, null);
+  assert.equal(daily().complete, false);
+  assert.match(daily().note!, /WETH/);
+
+  const priced = async (put: (s: ReturnType<typeof setup>) => void) => {
+    const next = setup(t);
+    await next.ready();
+    putSettled(next, 0, 'reverted', BEIJING_DAY, { feeWei: 10n ** 15n });
+    assert.equal(next.engine.views.state().dailyLoss.complete, true);
+    put(next);
+    return next.engine.views.state().dailyLoss;
+  };
+  const cases: [string, (s: ReturnType<typeof setup>) => void, RegExp][] = [
+    ['利润代币没有价格', x => putSettled(x, 1, 'success', BEIJING_DAY, { start: '0x' + 'de'.repeat(20), profit: 1n }), /美元价格/],
+    ['成功但没有利润事件', x => putSettled(x, 1, 'success', BEIJING_DAY, { profit: null }), /1 笔/],
+    ['缺手续费', x => putSettled(x, 1, 'reverted', BEIJING_DAY, { feeWei: null }), /1 笔/],
+    ['旧版回执待核对', x => putSettled(x, 1, 'reverted', BEIJING_DAY, { feeWei: 1n, final: false }), /尚未核对/],
+  ];
+  for (const [name, put, note] of cases) {
+    const result = await priced(put);
+    assert.equal(result.netUsd, null, name);
+    assert.equal(result.complete, false, name);
+    assert.match(result.note!, note, name);
+  }
+});
+
 test('新版与旧版往返及直接升级旧库：同毫秒切换或时间回拨仍保留 C 的交易，排除 B 的 nonce 和熔断', t => {
   const bKey = '0x' + '22'.repeat(32), cKey = '0x' + '33'.repeat(32), c = addressOf(cKey), at = Date.UTC(2026, 10, 25, 12);
   for (const captured of [true, false]) for (const offset of [0, -60_000]) {

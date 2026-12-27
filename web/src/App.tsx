@@ -73,6 +73,67 @@ function isStale(read: ResourceSnapshot<unknown>) {
     || (read.status === 'loading' && (read.error !== null || old)));
 }
 
+function samePlainFlags(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+}
+
+function sameMonitorScopes(a: MonitorScopes | null, b: MonitorScopes | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ka = Object.keys(a) as (keyof MonitorScopes)[];
+  const kb = Object.keys(b) as (keyof MonitorScopes)[];
+  return ka.length === kb.length && ka.every(k => {
+    const sa = a[k], sb = b[k];
+    return Boolean(sa) === Boolean(sb) && sa?.enabled === sb?.enabled && sa?.revision === sb?.revision;
+  });
+}
+
+export function sameShellView(a: ShellView, b: ShellView): boolean {
+  return a.generation === b.generation
+    && a.retired === b.retired
+    && a.transport === b.transport
+    && a.tickerTape === b.tickerTape
+    && samePlainFlags(a.modules as Record<string, unknown>, b.modules as Record<string, unknown>)
+    && sameMonitorScopes(a.monitor, b.monitor);
+}
+
+const ShellStatusBar = memo(function ShellStatusBar({
+  state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, onRefresh, onExpired,
+}: {
+  state: ShellView | null;
+  serviceTone: string;
+  serviceLabel: string;
+  clockText: string | null;
+  stale: boolean;
+  status: ResourceSnapshot<ShellView>['status'];
+  errorMessage: string | null;
+  failed: boolean;
+  onRefresh: () => void;
+  onExpired: () => void;
+}) {
+  return <>
+    <details className={`connection-status service-status ${serviceTone}`} id="status">
+      <summary aria-label={`交易服务状态：${serviceLabel}`}>
+        <i className="service-dot" aria-hidden="true" />
+        <span>{serviceLabel}</span>
+        {state && clockText !== null ? <span className="service-clock">{clockText}</span> : null}
+      </summary>
+      <div className="connection-details">
+        <strong>统一交易平台 · 交易服务</strong>
+        {state ? <>
+          <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
+          <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clockText ?? '—'}）` : status === 'offline' ? `网络离线（停留在 ${clockText ?? '—'}）` : errorMessage ? `刷新失败：${errorMessage}（停留在 ${clockText ?? '—'}）` : `正在刷新，停留在 ${clockText ?? '—'}`) : `最近同步 ${clockText ?? '—'}`}</p>
+        </> : <p>{failed ? `读取失败：${errorMessage ?? '网络离线'}` : '正在连接服务…'}</p>}
+        <button type="button" className="host-open" onClick={onRefresh}>立即刷新</button>
+      </div>
+    </details>
+    <HostStatusBadge onExpired={onExpired} />
+    <ConnectionStatus onExpired={onExpired} />
+    <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" /></button>
+  </>;
+});
+
 const RETAINED_MODULES = [
   { key: 'varScreener', disabledMessage: '本服务没有开启 Var 标的筛选', invalidate: invalidateVarScreenerDisplay },
   { key: 'apyx', disabledMessage: '本服务未启用 Apyx 监控模块', invalidate: invalidateApyxDisplay },
@@ -86,6 +147,14 @@ const RETAINED_MODULES = [
 const ALWAYS: readonly NavEntry[] = ['overview', 'native-accounts', 'chain-arb', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
 const STEP_UP_RENDER_ERROR = '二次校验弹窗渲染异常，请刷新页面后重试';
+
+function DisabledModulePanel({ label }: { label: string }) {
+  return (
+    <StatePanel kind="empty" title={`${label}已关闭`} detail="该模块当前未启用，不会启动后台采集或接口读取。可在「设置 → 模块开关」中重新开启。">
+      <a className="button primary" href="#/settings">前往模块开关</a>
+    </StatePanel>
+  );
+}
 
 /** 专用错误边界：绝不在顶层 <dialog> 背后渲染不可达降级 div，立即 failStepUp 结算并把错误交回原调用方。 */
 class StepUpModalErrorBoundary extends Component<
@@ -151,7 +220,15 @@ export function App() {
   const handleKillSwitchDone = useCallback(() => {
     invalidateOverviewDisplay(null, true);
   }, []);
-  const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
+  const lastShellRef = useRef<ShellView | null>(null);
+  const parseShell = useCallback((raw: unknown): ShellView => {
+    const next = raw as ShellView;
+    const prev = lastShellRef.current;
+    if (prev && sameShellView(prev, next)) return prev;
+    lastShellRef.current = next;
+    return next;
+  }, []);
+  const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseShell, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
 
   // Retained public quotes are valid only for the observed collector generation, including while another page is open.
@@ -265,7 +342,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt', 'chain-arb'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -273,39 +350,53 @@ export function App() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} />;
       case 'analytics': return state?.modules.analytics === false
-        ? <StatePanel kind="empty" title="绩效归因已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="绩效归因" />
         : <AnalyticsPage onExpired={onExpired} />;
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return state?.modules.dailyReport === false
-        ? <StatePanel kind="empty" title="AI 每日汇报已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="AI 每日汇报" />
         : <DailyReportPage onExpired={onExpired} />;
       case 'replay': return state?.modules.replay === false
-        ? <StatePanel kind="empty" title="历史回放已关闭" detail="可在「设置 → 模块开关」重新开启。" />
+        ? <DisabledModulePanel label="历史回放" />
         : <ReplayPage onExpired={onExpired} />;
       case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
       case 'audit': return <AuditLogPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
-      case 'news': return <NewsPage onExpired={onExpired} />;
-      case 'var-screener': return <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
-      case 'token-regime': return <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
+      case 'news': return state?.modules.news === false
+        ? <DisabledModulePanel label="快讯" />
+        : <NewsPage onExpired={onExpired} />;
+      case 'var-screener': return state?.modules.varScreener === false
+        ? <DisabledModulePanel label="Var 标的筛选" />
+        : <VarScreenerPage hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
+      case 'token-regime': return state?.modules.tokenRegime === false
+        ? <DisabledModulePanel label="币种阶段研判" />
+        : <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
-      case 'asset': return <AssetPage onExpired={onExpired} />;
+      case 'asset': return <AssetPage tab={route.tab} onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} enabled={state ? state.modules.varlighter : null} onExpired={onExpired} />;
       case 'crossex': return !state ? <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />
         : state.modules.crossExKoru && !expired ? <CrossExPage key={route.contracts ?? 'default'} contracts={route.contracts} onExpired={onExpired} retired={state.retired} />
-          : <StatePanel kind="empty" title={expired ? '请重新登录' : 'CrossEx 未启用'} />;
-      case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
+          : expired ? <StatePanel kind="empty" title="请重新登录" /> : <DisabledModulePanel label="CrossEx" />;
+      case 'exdiv-arb': return state?.modules.exdivArb === false
+        ? <DisabledModulePanel label="除息套利" />
+        : <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
-      case 'funding-arb': return <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
+      case 'funding-arb': return state?.modules.fundingArb === false
+        ? <DisabledModulePanel label="资金费套利" />
+        : <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
-      case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
-      case 'cap-yt': return <CapYtPage tab={route.tab} onExpired={onExpired} />;
+      case 'apyx': return state?.modules.apyx === false
+        ? <DisabledModulePanel label="Apyx 监控" />
+        : <ApyxPage tab={route.tab} onExpired={onExpired} />;
+      case 'cap-yt': return state?.modules.capYt === false
+        ? <DisabledModulePanel label="Cap YT" />
+        : <CapYtPage tab={route.tab} onExpired={onExpired} />;
       case 'hynix': return <HynixPage onExpired={onExpired} />;
       case 'goldoil': return <GoldOilPage onExpired={onExpired} />;
       case 'oil': return <OilPage onExpired={onExpired} />;
@@ -313,26 +404,24 @@ export function App() {
     }
   }
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={<>
-      <details className={`connection-status service-status ${serviceTone}`} id="status">
-        <summary aria-label={`交易服务状态：${serviceLabel}`}>
-          <i className="service-dot" aria-hidden="true" />
-          <span>{serviceLabel}</span>
-          {state && receivedAt !== null ? <span className="service-clock">{clock(receivedAt)}</span> : null}
-        </summary>
-        <div className="connection-details">
-          <strong>统一交易平台 · 交易服务</strong>
-          {state ? <>
-            <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
-            <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clock(receivedAt)}）` : status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，停留在 ${clock(receivedAt)}`) : `最近同步 ${clock(receivedAt)}`}</p>
-          </> : <p>{failed ? `读取失败：${error?.message ?? '网络离线'}` : '正在连接服务…'}</p>}
-          <button type="button" className="host-open" onClick={changed}>立即刷新</button>
-        </div>
-      </details>
-      <HostStatusBadge onExpired={onExpired} />
-      <ConnectionStatus onExpired={onExpired} />
-      <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={changed}><RefreshCw size={15} aria-hidden="true" /></button>
-    </>}>
+  const clockText = state && receivedAt !== null ? clock(receivedAt) : null;
+  const errorMessage = error?.message ?? null;
+  const statusBar = useMemo(() => (
+    <ShellStatusBar
+      state={state}
+      serviceTone={serviceTone}
+      serviceLabel={serviceLabel}
+      clockText={clockText}
+      stale={stale}
+      status={status}
+      errorMessage={errorMessage}
+      failed={failed}
+      onRefresh={changed}
+      onExpired={onExpired}
+    />
+  ), [state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, changed, onExpired]);
+
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={statusBar}>
       <main className="app-content">
         <div className="app-content-inner">
           {expired ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>会话已失效，请刷新页面重新登录（或用数据目录 access-url 里的登录链接）。</Callout> : null}

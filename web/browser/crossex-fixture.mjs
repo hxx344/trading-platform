@@ -55,7 +55,7 @@ async function layout(page, label) {
   }
 }
 
-async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }) {
+async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }, security) {
   const books = mockBooks();
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
   const orders = [], changes = [];
@@ -125,7 +125,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
             maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
             maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
-            positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
+            assetPrices: flags.assetPrices, positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
             leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
         },
         async history() {
@@ -146,7 +146,10 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
             intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
           const execPrice = intent.price || (intent.side === 'SELL' ? '10.01' : '10.02');
-          positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+          const delta = Number(filled) * (intent.side === 'BUY' ? 1 : -1);
+          if (flags.positionsBySymbol && intent.symbol && Object.hasOwn(flags.positionsBySymbol, intent.symbol)) {
+            flags.positionsBySymbol[intent.symbol] = String(Number(flags.positionsBySymbol[intent.symbol]) + delta);
+          } else positions[intent.venue] = String(Number(positions[intent.venue]) + delta);
           orders.push({ ...intent, id, filled, average: filled === '0' ? null : execPrice, at: Date.now(),
             status: filled !== intent.qty ? 'CANCELLED' : 'FILLED', terminal: true });
           return id;
@@ -158,6 +161,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     });
     t.after(() => service.close());
     return {
+      security,
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
       moduleHttp: registerModuleHttp([crossExModule(service, books, {
         async read(symbols) { return { at: Date.now(), pools: flags.adlPools?.(symbols) ?? [] }; },

@@ -286,13 +286,23 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         </label>
         <label className="audit-filter-field" htmlFor="audit-filter-action">
           操作域
-          <select id="audit-filter-action" data-audit-action value={draft.action} onChange={event => setDraft(prev => ({ ...prev, action: event.target.value }))}>
+          <select id="audit-filter-action" data-audit-action value={draft.action} onChange={event => {
+            const next = { ...draft, action: event.target.value };
+            setNotice(null);
+            setDraft(next);
+            setApplied(next);
+          }}>
             {AUDIT_ACTION_PRESETS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
           </select>
         </label>
         <label className="audit-filter-field" htmlFor="audit-filter-outcome">
           结果
-          <select id="audit-filter-outcome" data-audit-outcome value={draft.outcome} onChange={event => setDraft(prev => ({ ...prev, outcome: event.target.value as '' | AuditOutcome }))}>
+          <select id="audit-filter-outcome" data-audit-outcome value={draft.outcome} onChange={event => {
+            const next = { ...draft, outcome: event.target.value as '' | AuditOutcome };
+            setNotice(null);
+            setDraft(next);
+            setApplied(next);
+          }}>
             <option value="">全部结果</option>
             <option value="ok">成功 (ok)</option>
             <option value="denied">已拒绝 (denied)</option>
@@ -301,7 +311,12 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         </label>
         <label className="audit-filter-field" htmlFor="audit-filter-window">
           时间窗口
-          <select id="audit-filter-window" data-audit-window value={draft.window} onChange={event => setDraft(prev => ({ ...prev, window: event.target.value as AuditTimeWindow }))}>
+          <select id="audit-filter-window" data-audit-window value={draft.window} onChange={event => {
+            const next = { ...draft, window: event.target.value as AuditTimeWindow };
+            setNotice(null);
+            setDraft(next);
+            setApplied(next);
+          }}>
             <option value="all">全部时间</option>
             <option value="1h">近 1 小时</option>
             <option value="24h">近 24 小时</option>
@@ -322,8 +337,8 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         <table className="data sec-audit-table" data-audit-table>
           <thead>
             <tr>
-              <th>序号</th>
-              <th>时间</th>
+              <th className="num">序号</th>
+              <th className="num">时间</th>
               <th>结果</th>
               <th>动作 · 目标</th>
               <th>方法 · 路径</th>

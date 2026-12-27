@@ -2,8 +2,9 @@
 // rollback crosses, judged against what can be read without writing anything. Only reports: no file, database or
 // service is changed and nothing is sent to a venue. Credential files are read for their field names only; values never
 // reach the answer, a log or an error message.
-import { readFileSync, statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { readBounded } from './handoff-file.ts';
 import { compareVersions, readInstalledVersion } from './update-handoff.ts';
 import { isVersion } from './update-legacy.ts';
 import {
@@ -99,9 +100,10 @@ export function evaluateRollback({ current, target: given, facts, rules = ROLLBA
 /** Parsed JSON object of a regular file, or null; the parse error (which can quote the file) is dropped. */
 function readJsonObject(path: string): Record<string, unknown> | null {
   try {
-    const stat = statSync(path);
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
-    const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
+    if (lstatSync(path).isSymbolicLink()) return null;
+    const text = readBounded(path, MAX_FILE_BYTES);
+    if (text === null) return null;
+    const value: unknown = JSON.parse(text);
     return isRecord(value) ? value : null;
   } catch { return null; }
 }
@@ -109,7 +111,7 @@ function readJsonObject(path: string): Record<string, unknown> | null {
 /** Only which fields the scalp entry has: the parsed object goes out of scope at once. */
 export function readLiveKeysShape(file: string): RollbackFacts['liveKeys'] {
   try {
-    if (statSync(file, { throwIfNoEntry: false }) === undefined) return 'absent';
+    if (lstatSync(file, { throwIfNoEntry: false }) === undefined) return 'absent';
   } catch { return null; }
   const value = readJsonObject(file);
   if (!value) return null;
@@ -174,7 +176,11 @@ export async function readRollbackFacts({
   const secrets = secretsFile ? readJsonObject(secretsFile) : null;
   let dataFiles: Record<string, boolean> | null = {};
   try {
-    for (const name of ROLLBACK_DATA_FILES) dataFiles[name] = statSync(join(dataDir, name), { throwIfNoEntry: false })?.isFile() === true;
+    for (const name of ROLLBACK_DATA_FILES) {
+      const entry = lstatSync(join(dataDir, name), { throwIfNoEntry: false });
+      if (entry !== undefined && !entry.isFile()) throw new Error('non-regular data entry');
+      dataFiles[name] = entry?.isFile() === true;
+    }
   } catch { dataFiles = null; }
   let scalp: RollbackFacts['scalp'] = null;
   if (scalpView && !signal?.aborted) {

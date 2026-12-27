@@ -5179,43 +5179,209 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     }
   }
 
-  function dismissPosition(positionId: string, requestId: string, subject: string, note?: string): ExDivPosition {
+  function hasUnsettledJobForDismiss(posId: string, at: number): boolean {
+    const jobs = store.listInFlightJobs().filter(j => j.positionId === posId);
+    return jobs.some(j =>
+      j.status !== 'attention'
+      || j.legs.some(l => (l.status === 'submitted' || l.status === 'uncertain') && !isBoundedNotFoundLeg(l, j, at)),
+    );
+  }
+
+  function commitDismissPosition(
+    positionId: string,
+    requestId: string,
+    subject: string,
+    pHash: string,
+    note: string | undefined,
+    expectedPosHash?: string,
+  ): ExDivPosition {
+    return store.transaction(() => {
+      const replayedInTx = idempotentReplay(requestId, subject, 'dismiss', pHash);
+      if (replayedInTx) return replayedInTx as ExDivPosition;
+      if (store.getTradeRequestAnySubject(requestId)) {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      const pos = store.getPosition(positionId);
+      if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
+      if (pos.status !== 'attention') {
+        throw new ContractError(409, 'not_attention', '只有处于「待人工核对」状态的记录才能执行解除异常');
+      }
+      if (expectedPosHash !== undefined && hashPayload(pos) !== expectedPosHash) {
+        throw new ContractError(409, 'position_changed', '核验期间持仓记录已变更，请刷新后重试');
+      }
+      const t = now();
+      if (pos.mode === 'live' && hasUnsettledJobForDismiss(pos.id, t)) {
+        throw new ContractError(409, 'unsettled_job', '该实盘持仓仍存在未核清的在途委托，请先点击「核单」确认委托终态后再解除异常');
+      }
+      const updated: ExDivPosition = {
+        ...pos,
+        status: 'closed',
+        attentionReason: note ? `已人工解除：${sanitizeErrorText(note, 120)}` : '已由人工确认处理并解除锁定',
+        closedAt: t,
+        updatedAt: t,
+      };
+      const jobs = store.listInFlightJobs().filter(j => j.positionId === pos.id);
+      store.upsertPosition(updated);
+      for (const j of jobs) {
+        store.upsertJob({ ...j, status: 'failed', message: updated.attentionReason, updatedAt: t });
+      }
+      recordAccepted(requestId, subject, 'dismiss', 'position', updated.id, updated, pHash);
+      return updated;
+    });
+  }
+
+  function dismissPosition(
+    positionId: string,
+    requestId: string,
+    subject: string,
+    note?: string,
+    signal?: AbortSignal,
+  ): ExDivPosition | Promise<ExDivPosition> {
     const pHash = hashPayload({ positionId, note: note ?? null });
+    const pending = pendingConfirmations.get(requestId);
+    if (pending) {
+      if (pending.subject !== subject || pending.hash !== pHash || pending.action !== 'dismiss') {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      return pending.result as Promise<ExDivPosition>;
+    }
     const replayed = idempotentReplay(requestId, subject, 'dismiss', pHash);
     if (replayed) return replayed as ExDivPosition;
 
-    try {
-      return store.transaction(() => {
-        const replayedInTx = idempotentReplay(requestId, subject, 'dismiss', pHash);
-        if (replayedInTx) return replayedInTx as ExDivPosition;
-        const pos = store.getPosition(positionId);
-        if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
-        if (busyPositions.has(positionId)) {
-          throw new ContractError(409, 'position_busy', '该持仓正在核单中，请稍候再解除异常');
-        }
-        if (pos.status !== 'attention') {
-          throw new ContractError(409, 'not_attention', '只有处于「待人工核对」状态的记录才能执行解除异常');
-        }
-        const t = now();
-        const updated: ExDivPosition = {
-          ...pos,
-          status: 'closed',
-          attentionReason: note ? `已人工解除：${sanitizeErrorText(note, 120)}` : '已由人工确认处理并解除锁定',
-          closedAt: t,
-          updatedAt: t,
-        };
-        const jobs = store.listInFlightJobs().filter(j => j.positionId === pos.id);
-        store.upsertPosition(updated);
-        for (const j of jobs) {
-          store.upsertJob({ ...j, status: 'failed', message: updated.attentionReason, updatedAt: t });
-        }
-        recordAccepted(requestId, subject, 'dismiss', 'position', updated.id, updated, pHash);
-        return updated;
-      });
-    } catch (err) {
+    const prePos = store.getPosition(positionId);
+    if (!prePos) {
+      const err = new ContractError(404, 'position_not_found', '持仓不存在');
       recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
       throw err;
     }
+    if (busyPositions.has(positionId)) {
+      const err = new ContractError(409, 'position_busy', '该持仓正在核单中，请稍候再解除异常');
+      recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
+      throw err;
+    }
+    if (prePos.status !== 'attention') {
+      const err = new ContractError(409, 'not_attention', '只有处于「待人工核对」状态的记录才能执行解除异常');
+      recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
+      throw err;
+    }
+    if (prePos.mode === 'live' && hasUnsettledJobForDismiss(prePos.id, now())) {
+      const err = new ContractError(409, 'unsettled_job', '该实盘持仓仍存在未核清的在途委托，请先点击「核单」确认委托终态后再解除异常');
+      recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
+      throw err;
+    }
+
+    const hasBnLeg = prePos.leg1Venue === 'binance' || prePos.leg2Venue === 'binance';
+    const hasHlLeg = prePos.leg1Venue === 'hyperliquid-xyz' || prePos.leg2Venue === 'hyperliquid-xyz';
+    const needsRemoteVerify = prePos.mode === 'live' && (
+      (hasBnLeg && (Boolean(binance.readAccountSnapshot) || signal !== undefined))
+      || (hasHlLeg && (Boolean(hlClient) || signal !== undefined))
+    );
+
+    if (!needsRemoteVerify) {
+      try {
+        return commitDismissPosition(positionId, requestId, subject, pHash, note);
+      } catch (err) {
+        recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
+        throw err;
+      }
+    }
+
+    const effSignal = signal ?? AbortSignal.timeout(15_000);
+    const prePosHash = hashPayload(prePos);
+    const run = (async (): Promise<ExDivPosition> => {
+      busyPositions.add(positionId);
+      try {
+        if (hasBnLeg) {
+          const resolved = resolveBn();
+          if (!resolved) {
+            throw new ContractError(409, 'binance_not_ready', 'Binance 账户凭据不可用，无法核实远端实仓与挂单');
+          }
+          const storedKey = store.getAccountKey('binance');
+          if (storedKey !== null && resolved.key !== storedKey) throw accountMismatch();
+          if (!binance.readAccountSnapshot) {
+            throw new ContractError(503, 'remote_position_unavailable', 'Binance 实仓查询适配未就绪，拒绝盲目解除实盘异常');
+          }
+          const bnLegs = [
+            ...(prePos.leg1Venue === 'binance' ? [{ symbol: prePos.leg1Symbol, side: prePos.leg1Side }] : []),
+            ...(prePos.leg2Venue === 'binance' ? [{ symbol: prePos.leg2Symbol, side: prePos.leg2Side }] : []),
+          ];
+          const bnSymbols = [...new Set(bnLegs.map(l => l.symbol))];
+          const snapshot = await binance.readAccountSnapshot({
+            binding: resolved.binding,
+            credentials: resolved.credentials,
+            symbols: bnSymbols,
+            signal: effSignal,
+          });
+          const activeOrders = snapshot.openOrders.filter(o => bnSymbols.includes(o.symbol));
+          if (activeOrders.length > 0) {
+            throw new ContractError(409, 'remote_open_orders', `币安远端仍有 ${activeOrders.length} 笔活动挂单，请先撤单后再解除异常`);
+          }
+          for (const leg of bnLegs) {
+            const remQty = positionOf(snapshot, leg.symbol, leg.side);
+            if (units(remQty) > 0n) {
+              throw new ContractError(
+                409,
+                'remote_position_exists',
+                `币安远端仍持有 ${leg.symbol}（${leg.side} ${remQty}）实仓，请先平仓或使用「按实仓同步」后再解除异常`,
+              );
+            }
+          }
+        }
+        if (hasHlLeg) {
+          const hl = resolveXyz();
+          if (!hl) {
+            throw new ContractError(409, 'hl_not_ready', 'Hyperliquid 账户凭据不可用，无法核实远端实仓与挂单');
+          }
+          const userAddr = (hl.credentials.master ?? hl.credentials.address).toLowerCase();
+          const storedHl = store.getAccountKey('hyperliquid-xyz');
+          if (storedHl !== null && storedHl.toLowerCase() !== userAddr) throw accountMismatch();
+          const hlLegs = [
+            ...(prePos.leg1Venue === 'hyperliquid-xyz' ? [{ symbol: prePos.leg1Symbol, side: prePos.leg1Side }] : []),
+            ...(prePos.leg2Venue === 'hyperliquid-xyz' ? [{ symbol: prePos.leg2Symbol, side: prePos.leg2Side }] : []),
+          ];
+          const normalizeHlCoin = (sym: string) => sym.trim().toUpperCase().replace(/^XYZ:/, '');
+          const hlCoins = new Set(hlLegs.map(l => normalizeHlCoin(l.symbol)));
+          const [ch, rawOpen] = await Promise.all([
+            hlClient.readClearinghouse(userAddr, effSignal),
+            hlClient.info({ type: 'frontendOpenOrders', user: userAddr, dex: 'xyz' }, effSignal),
+          ]);
+          if (!Array.isArray(rawOpen)) {
+            throw new ContractError(503, 'remote_position_unavailable', 'Hyperliquid 活动挂单返回格式异常，拒绝盲目解除实盘异常');
+          }
+          const openHit = rawOpen.filter(item => {
+            const coin = typeof (item as { coin?: unknown })?.coin === 'string'
+              ? normalizeHlCoin((item as { coin: string }).coin)
+              : '';
+            return coin !== '' && hlCoins.has(coin);
+          });
+          if (openHit.length > 0) {
+            throw new ContractError(409, 'remote_open_orders', `Hyperliquid 远端仍有 ${openHit.length} 笔活动挂单，请先撤单后再解除异常`);
+          }
+          for (const leg of hlLegs) {
+            const targetCoin = normalizeHlCoin(leg.symbol);
+            const hitPos = ch.positions.find(p => normalizeHlCoin(p.coin) === targetCoin && p.side === leg.side && units(p.size) > 0n);
+            if (hitPos) {
+              throw new ContractError(
+                409,
+                'remote_position_exists',
+                `Hyperliquid 远端仍持有 ${leg.symbol}（${leg.side} ${hitPos.size}）实仓，请先平仓后再解除异常`,
+              );
+            }
+          }
+        }
+        return commitDismissPosition(positionId, requestId, subject, pHash, note, prePosHash);
+      } finally {
+        busyPositions.delete(positionId);
+      }
+    })();
+
+    pendingConfirmations.set(requestId, { subject, hash: pHash, action: 'dismiss', result: run });
+    return run.catch(err => {
+      recordIfDeterministicContractError(requestId, subject, 'dismiss', pHash, err);
+      throw err;
+    }).finally(() => {
+      pendingConfirmations.delete(requestId);
+    });
   }
 
   async function evaluateAutoRules(signal: AbortSignal): Promise<void> {
@@ -5557,6 +5723,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     cross,
     stateView,
     overviewState,
+    dailyRealized: store.dailyRealized,
     heldPositionsSummary,
     refreshQuotes,
     refreshKoruHoldings,

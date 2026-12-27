@@ -449,7 +449,8 @@ export function parsePriceFrame(raw: unknown, receivedAt: number): ParsedPriceFr
   const markPrice = positiveNumber(pricing.price);
   if (markPrice === null) return null;
   const indexPrice = positiveNumber(pricing.underlying_price);
-  const at = parseVarTimestamp(pricing.timestamp, receivedAt) ?? receivedAt;
+  const at = parseVarTimestamp(pricing.timestamp, receivedAt);
+  if (at === null) return null;
   return {
     kind: 'tick',
     instrumentKey,

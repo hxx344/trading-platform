@@ -120,7 +120,7 @@ export function BitgetKoruAccountsPanel({
   const bnCapLimit = config.caps.binanceKoruUsd ?? DEFAULT_SWEET_SPOT_CAPS.binanceKoruUsd;
 
   return (
-    <section className="panel" data-testid="bg-accounts-panel">
+    <section className="panel" id="bk-accounts" data-testid="bg-accounts-panel">
       <div className="panel-heading">
         <div className="exdiv-bg-panel-head">
           <div>

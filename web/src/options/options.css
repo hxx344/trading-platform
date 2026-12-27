@@ -319,7 +319,7 @@
 .options-desk .execution-history>summary { min-height: 44px; padding: 13px 0; }
 .options-desk .execution-identifiers p { color: var(--quiet); font: 10px/1.8 var(--mono); overflow-wrap: anywhere; }
 .options-desk .trade-dialog { color: var(--text); background: var(--surface); border: 1px solid var(--surface-6); border-radius: 14px; padding: 24px; width: min(700px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); overscroll-behavior: contain; overflow-y: auto; }
-.options-desk .trade-dialog::backdrop { background: rgba(10,13,17,.8); }
+.options-desk .trade-dialog::backdrop { background: color-mix(in srgb, var(--surface-0) 80%, transparent); }
 .options-desk .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .options-desk .dialog-head h2 { margin: 0; font-size: 21px; }
 .options-desk .dialog-head button { min-height: 44px; min-width: 44px; }

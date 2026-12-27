@@ -198,10 +198,16 @@ export function filterCandidates(candidates: readonly IvCandidate[], filter: Can
     if (b === null) return -1;
     return a - b;
   };
+  const cmpDescNullLast = (a: number | null, b: number | null): number => {
+    if (a === null && b === null) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return b - a;
+  };
   return list.sort((a, b) => {
     if (filter.sortBy === 'ivVsAtm') return cmpNullLast(a.ivVsAtm, b.ivVsAtm) || a.markIv - b.markIv;
     if (filter.sortBy === 'spread') return cmpNullLast(a.spreadPct, b.spreadPct) || a.markIv - b.markIv;
-    if (filter.sortBy === 'oi') return b.openInterest - a.openInterest || a.markIv - b.markIv;
+    if (filter.sortBy === 'oi') return cmpDescNullLast(a.openInterest, b.openInterest) || a.markIv - b.markIv;
     if (filter.sortBy === 'dte') return a.dte - b.dte || a.markIv - b.markIv;
     return a.markIv - b.markIv || cmpNullLast(a.spreadPct, b.spreadPct);
   });

@@ -48,6 +48,7 @@ export interface ExDivOpportunitiesTabProps {
   onSelectEventForDesk: (eventId: string) => void;
   onEditEvent: (evt: ExDivEvent) => void;
   onDeleteEvent: (evt: ExDivEvent) => void;
+  active?: boolean;
 }
 
 export function ExDivOpportunitiesTab({
@@ -58,7 +59,7 @@ export function ExDivOpportunitiesTab({
   filteredEvents,
   pathFilter, onPathFilterChange, sortMode, onSortModeChange, onlyUpcoming, onOnlyUpcomingChange,
   showEventForm, onToggleEventForm, onCloseEventForm, eventDraft, onEventDraftChange,
-  busy, pollBlocked, onSaveEvent, onSelectEventForDesk, onEditEvent, onDeleteEvent,
+  busy, pollBlocked, onSaveEvent, onSelectEventForDesk, onEditEvent, onDeleteEvent, active = true,
 }: ExDivOpportunitiesTabProps) {
   const patchEvent = (patch: Partial<EventDraft>) => onEventDraftChange(d => ({
     ...d, ...('exDate' in patch || 'leg1Symbol' in patch || 'leg2Symbol' in patch
@@ -86,6 +87,7 @@ export function ExDivOpportunitiesTab({
           onCancelRebalancePreview={onCancelRebalancePreview}
           busyKey={busyKey}
           pollBlocked={pollBlocked}
+          active={active}
         />
       ) : null}
       <section className="panel">

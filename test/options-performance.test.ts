@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { units } from '../src/decimal.ts';
 import { parseExecution, type ExecutionRecord, type Position } from '../src/options/account.ts';
-import { buildPerformance, exact, expiryRange, optionExpiry, thinPoints, type GroupInput, type JournalInput, type Sample } from '../src/options/performance.ts';
+import { buildPerformance, dailyRealized, exact, expiryRange, optionExpiry, thinPoints, type GroupInput, type JournalInput, type Sample } from '../src/options/performance.ts';
 
 const NOW = Date.UTC(2026, 8, 1);
 const DAY = 86_400_000, HOUR = 3_600_000;
@@ -393,4 +393,45 @@ test('收益：同一到期日的组合先合并再跨到期日相加，买入�
   // 6SEP：卖 100000 看涨 + 买 110000 看涨，最高 198、最低 198 − 10000；13SEP：卖看跌 399 / −94601。
   assert.deepEqual(value.holdings[0]!.expiryPnl, { max: 597, min: -104403 });
   assert.equal(value.holdings[0]!.expiryBasis, 'sum');
+});
+
+const daily = (groups: Record<string, GroupInput>, executions: ExecutionRecord[], day: number, journal: Record<string, JournalInput> = {}, positions: Position[] | null = null) =>
+  dailyRealized({ groups, executions, journal, positions, samples: new Map(), sampleSeconds: 60 }, NOW + day * DAY, NOW + (day + 1) * DAY, NOW + (day + 1) * DAY - 1);
+
+test('当日净额：分日部分平仓只计当天部分，含分摊开仓费，组合仍持仓也计入', () => {
+  const records = [fill('open', 'Sell', 2, 100, 2, 0), fill('close1', 'Buy', 0.5, 80, 0.1, 1, 'close', 'a'), fill('close2', 'Buy', 0.5, 200, 0.3, 2, 'close', 'a')];
+  assert.deepEqual(daily({ a: group() }, records, 0), { netUsd: 0, coverage: 'complete', note: null });
+  assert.equal(daily({ a: group() }, records, 1).netUsd, 9.4);
+  assert.deepEqual(daily({ a: group() }, records, 2), { netUsd: -50.8, coverage: 'complete', note: null });
+  assert.equal(daily({ a: group() }, records, 3).netUsd, 0);
+});
+
+test('当日净额：区间左闭右开，超过一百笔平仓全部计入', () => {
+  const records = [fill('open', 'Sell', 150, 100, 0, 0)];
+  for (let i = 0; i < 150; i++) records.push(fill(`c${i}`, 'Buy', 1, 101, 0, 1 + i / 1000, 'close', 'a'));
+  assert.equal(daily({ a: group() }, records, 1).netUsd, -150);
+  const edge = [fill('open', 'Sell', 2, 100, 0, 0), { ...fill('before', 'Buy', 1, 110, 0, 1, 'close', 'a'), execTime: NOW + DAY - 1 }, fill('at', 'Buy', 1, 130, 0, 1, 'close', 'a')];
+  assert.equal(daily({ a: group() }, edge, 0).netUsd, -10);
+  assert.equal(daily({ a: group() }, edge, 1).netUsd, -30);
+});
+
+test('当日净额：交割证据替代成交，不重复计算', () => {
+  const close = { ...fill('close', 'Buy', 1, 0, 0, 5, 'c', 'a'), execTime: NOW + 5 * DAY + 8 * HOUR };
+  assert.deepEqual(daily({ a: expiryGroup() }, [fill('open', 'Sell', 1, 100, 1, 0), close], 5), { netUsd: 97, coverage: 'complete', note: null });
+  assert.equal(daily({ a: expiryGroup() }, [fill('open', 'Sell', 1, 100, 1, 0)], 4).netUsd, 0);
+});
+
+test('当日净额：平仓结果未确认、成交缺失或到期待核对时为缺失，不当作 0', () => {
+  const open = fill('open', 'Sell', 1, 100, 1, 0), groups = { a: group(), c: group({ type: 'close', openingGroup: 'a' }) };
+  assert.equal(daily(groups, [open], 1, { c1: entry('c', 'Buy', '0', true, false) }).coverage, 'missing');
+  const lost = { ...entry('c', 'Buy', '1', true, true), createdAt: NOW + DAY, updatedAt: NOW + DAY + HOUR };
+  assert.deepEqual([daily(groups, [open], 1, { c1: lost }).coverage, daily(groups, [open], 1, { c1: lost }).netUsd], ['missing', null]);
+  assert.equal(daily(groups, [open], 2, { c1: lost }).coverage, 'complete', '往日缺口不影响今天');
+  assert.equal(daily({ a: group() }, [open], 5).coverage, 'missing', '当日到期但没有交割净额');
+});
+
+test('当日净额：无法归属的平仓或持仓少于台账时标部分', () => {
+  const orphan = { ...fill('x', 'Buy', 1, 80, 0, 1), reduceOnly: true, closedSize: 1, taskId: null, orderLinkId: 'manual' } as unknown as ExecutionRecord;
+  assert.equal(daily({ a: group() }, [fill('open', 'Sell', 1, 100, 1, 0), orphan], 1).coverage, 'partial');
+  assert.equal(daily({ a: group() }, [fill('open', 'Buy', 1, 100, 1, 0)], 1, {}, []).coverage, 'partial');
 });

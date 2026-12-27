@@ -230,9 +230,8 @@
   .ticker-tape{
     left:0;
     right:0;
-    bottom:calc(var(--mobile-nav-height) + var(--ticker-mobile-gap,0px));
+    bottom:var(--mobile-nav-height);
     padding:0 6px;
-    border-bottom:1px solid var(--surface-4);
   }
   .ticker-status{padding-right:6px}
   .ticker-status-toggle{min-width:34px;min-height:34px;justify-content:center;padding:0 6px 0 4px}

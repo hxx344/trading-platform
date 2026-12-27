@@ -381,3 +381,8 @@ KRW-CAP 与 KRW-USDT 两份行情按各自时间判定，取请求开始、行�
   - 修改：`src/cap-yt/{contracts,model,clients,alerts,feed}.ts`、`src/read-projections.ts`、`web/src/route-parse.ts`、`web/src/cap-yt/{CapYtPage.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-alerts-form.ts,cap-yt.css}`、`scripts/dev-cap-yt.ts`、`test/{cap-yt-alerts,web,workspace-nav}.test.ts`、`web/test/{cap-yt-form,cap-yt-alerts-form}.test.mjs`、`web/browser/cap-yt.test.mjs`；
   - 独立审查记录见 [2026-12-22-cap-yt-upbit-monitor.md](reviews/2026-12-22-cap-yt-upbit-monitor.md)。
 - **回滚版本**：**`v0.352.5`**（基线提交 `77d6eeaf`，已核实正式版与 8 项签名附件完整）；回滚无需数据库或配置迁移。
+
+## 自动空单源失效门控对冲汇总与情景净盈亏（2026-12-27，R2，回滚版本 `v0.392.1`）
+
+- **自动空单完整性门控（`src/cap-yt/model.ts`）**：`buildCapYtSnapshot` 在 `!sources.positions.ok || input.positionsStatus === 'unavailable'` 时剔除 `source === 'asset'` 自动空单行，并将依赖自动空单完整性的 `hedge.coverageAccruedPct`、`hedge.coverageExpectedPct`、`hedge.netUnhedgedCap`、`hedge.lockedCapValueUsd` 及 `scenarios[*].hedgedNetPnlUsd` 统一置为 `null`（明确 `unconfigured` 且 `sources.positions.ok` 时仍按手动空单正常计算），保持视图字段类型完全兼容。
+- **验证与回滚**：覆盖 `test/research-quant-audit-fixes.test.ts` 与 `test/cap-yt*.test.ts`。零库表或配置变更，可无损回滚至 `v0.392.1`（兼容 `v0.391.2`）。

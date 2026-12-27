@@ -426,3 +426,9 @@ sudo -u trading-platform node /opt/trading-platform/current/src/service/sqlite-m
 - **审查记录**：初始接入审查见 [docs/reviews/2026-12-16-funding-arb.md](reviews/2026-12-16-funding-arb.md)，已结算历史接入审查见 [docs/reviews/2026-12-16-funding-arb-settled.md](reviews/2026-12-16-funding-arb-settled.md)，优先回补、显式回补状态与跨周期已结算稳定度审查见 [docs/reviews/2026-12-16-funding-arb-history-stability.md](reviews/2026-12-16-funding-arb-history-stability.md)。
 - **本机验证（Windows）**：`pnpm check`、`pnpm build:web`、`test/funding-arb.test.ts`、`test/funding-arb-alerts.test.ts`、`web/test/funding-arb-form.test.mjs`、`web/test/api.test.mjs`、`test/web-css.test.ts`、`test/any-signal.test.ts`、`test/architecture.test.ts`、`test/executor-modules.test.ts`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`，以及真实无头浏览器套件 `web/browser/loading.test.mjs`、`web/browser/sidebar.test.mjs`、`web/browser/funding-arb.test.mjs`（9/9，含 `1280×800` 与 `390×844`、首屏包预算、28 项侧栏零滚动、CSP 与 409 冲突重载）全部通过。
 - **Linux 与全套 CI**：Windows 上跳过的 Linux/安装/systemd 项交由 GitHub Actions 分支 CI 与主线 CI 完整覆验。
+
+## 10. 期现槽位本金拆分与多腿单对样本标准差统一（2026-12-27，R2，回滚版本 `v0.392.1`）
+
+- **期现组合单账户槽位本金拆分（`src/funding-arb/portfolio-allocation.ts`）**：导出纯函数 `fundingSlotRole(venue, pairedVenueOrSpot)` 与 `accountSlotCapitalUsd(venue, params, pairedVenueOrSpot)`。合成现货户（`hl-spot` / `hl-staked`）单槽占用 `notional * (1 + spotUsdcBufferPct / 100)`，配对永续空头户单槽占用 `notional / (perpLeverage ?? leverage)`，普通永续双腿单户占用 `notional / leverage * (1 + bufferPct / 100)`，使期现双户本金之和精确等于 `computeSpotPerpCapitalRequired`、消除永续保证金双计，并在 `allocateFunding` 返回逐户实际职责占用 `capitalUsed`。
+- **多腿单对费差无偏样本标准差（`src/funding-arb/multi-leg-solver.ts`）**：`pairStdAnn` 改为两遍中心化 $n-1$ 无偏样本标准差，与组合 `stdNetAnn`（`types.ts` `stdDiff`）统计口径严格一致并避免单遍平方和大均值浮点抵消。
+- **验证与回滚**：覆盖 `test/research-quant-audit-fixes.test.ts`、`test/funding-arb-strategies.test.ts`、`test/funding-arb-multi-leg-solver.test.ts`、`test/funding-arb-multi-leg-http.test.ts`。零库表或配置契约变更，可无损回滚至 `v0.392.1`（兼容 `v0.391.2`）。

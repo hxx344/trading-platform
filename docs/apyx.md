@@ -1272,3 +1272,26 @@ Morpho 开仓以实际预算变化计本金，减仓分别记录撤押量与实�
 
 - **CoW 近期订单只读证据展开（#153）**：不新增 HTTP 路由、不改库表结构、不放宽只读令牌白名单（`readTokenApyxExecView` 仍仅投影 `activeOrders` 白名单且不暴露 `recentOrders` 或最终性证明字段）。仅在 `ApyxCowOrderRecord`（`src/apyx/exec-types.ts`）补齐 3 个已落盘可选只读字段（`finalizedProofVersion`、`finalizedBlockHash`、`finalizedAnchorHash`），由 `src/apyx/exec-store.ts` `mapCowOrder` 读出；在 `web/src/ApyxTradeTab.tsx`「最近 CoW 订单」表复用 `ApyxHistoryTab.tsx` 的行内展开模式，纯只读展示 `validTo`、`rolloverState`、`provisionalState/BlockNumber/BlockHash/SellRaw/BuyRaw`、最终证明版本与状态块/规范锚哈希、`accountedApxRaw` 与待认领差额、关联 `positionId`（未落盘字段明确标「未留存」，严禁凭现状推造证明或提供放行/重试按钮）。
 - **循环贷确定性金额不变量回归（#195）**：新增纯离线回归 `test/apyx-flash-loop-math-invariants.test.ts`（内置固定版本与 mulberry32 种子生成器，另建独立样本集、不冒充历史未归档探针），CI 默认对 6d USDC 与 18d apxUSD 各跑 500 组确定性样本（支持 `APYX_MATH_INVARIANT_SAMPLES=5000` 扩展至各 5,000 组），以独立 BigInt 不等式校验 `planFlashLoopSizing`、`solveOptimalFlashLoopSize`、`verifyQuotePostLtvAndDiscount`、`computeBuyPrice1e8` 与相邻 1 wei / 报价重算 / 存量超线小额修复边界，失败时输出可重放最小 JSON 向量。
+
+## 36 MEV-Share 确定性拒收归类、循环贷多 RPC 主网准入与 WAL 上限加固（R3，回滚版本 `v0.392.1`）
+
+### 36.1 R3 变更前对齐
+
+- **用户可见行为**：
+  1. **MEV-Share 应用层确定性拒收不再误挂在途或误发故障告警**：开启 MEV-Share 同块反跑提交私有 `mev_sendBundle`（`canRevert: false`）时，若 Flashbots Relay 返回 HTTP 200 JSON-RPC 应用层确定性拒绝（如 `-32000` `"simulation failed: execution reverted"` / `"bundle reverted"` / `"Target block is in the past"` / `"invalid bundle"`），统一复用 `isDeterministicBuilderRpcReject` 归类为 `'rejected'`，不再误判 `'unknown'` 导致从未进入公开内存池的私有 Bundle 阻塞热钱包 Nonce 或误报 `apyx-fault`；含 `"already known"` / `"nonce too low"` 等不确定措辞的响应严格保持 `'unknown'` 走链上原号对账。
+  2. **循环贷多 RPC 故障转移补齐 L223 第一层主网端点准入与防毒化**：`createFailoverFlashLoopRpc` 对未准入端点同批校验 `eth_chainId === 0x1` 与以太坊主网核心合约非空代码，且凡批内包含 `eth_chainId` 时须先确认链编号等于 `0x1` 后才允许更新 `highWatermark`。网关或代理错配返回他链（如 Base `0x2105` / Arbitrum `0xa4b1`）或无主网核心合约的节点立即进入 `cooldown` 并自动切换至健康主网备用节点，外链高块号绝不毒化高水位或锁死健康因子 Keeper。
+  3. **SQLite WAL 日志尺寸上限**：`apyx.sqlite`、`apyx-exec.sqlite`、`apyx-flash-loop.sqlite` 打开连接时统一设置 `PRAGMA journal_size_limit = 67108864`（64 MiB），限制检查点后 WAL 文件膨胀。
+- **影响面与待改文件**：
+  - 代码：`src/eth/mev-share.ts`、`src/apyx/flash-loop-wallet.ts`、`src/apyx/{store,exec-store,flash-loop-store}.ts`（后三者仅补 `PRAGMA journal_size_limit = 67108864`）。
+  - 测试与文档：`test/chain-quant-audit-fixes.test.ts`、`test/apyx-flash-loop-infra.test.ts`、`docs/apyx.md`。
+  - **保持不变**：零 SQLite 表结构或版本号变更、零合约字节码变更、零 `config.json` / `secrets.json` / 钱包文件契约变更。
+- **失败路径与回滚版本**：
+  - 全部配置节点均非以太坊主网、缺少主网核心合约或不可达时 fail-closed 抛出 `RpcTransportError` 拒绝读取/签名；Relay 返回超时、5xx/429 或不确定措辞时继续保持 `'unknown'` 保留在途对账。
+  - **回滚版本**：**`v0.392.1`**（同时 100% 无损兼容 `v0.391.2`）。因零库表与配置契约变更，停盘并核清在途链上交易与对冲委托后可直接回退，无需任何数据迁移。
+- **范围外事项**：不修改链上合约、`src/apyx/wallet.ts`、前端页面 `web/src/**`、全局风控或真实主网/交易所连接（全程离线替身验收）。
+
+### 36.2 实际落地要点
+
+- **MEV-Share 确定性拒收对齐（`src/eth/mev-share.ts`）**：`submitMevShareBackrunBundle` 的 `rpc_error` 分支改为 `isDeterministicBuilderRpcReject(resp.code, resp.message) && !UNCERTAIN_MEV_SHARE_ERR_RE.test(resp.message)`，使 `-32000` `"simulation failed: execution reverted"` / `"bundle reverted"` / `"Target block is in the past"` / `"invalid bundle"` 在 Apyx 循环贷与 MEV 反跑两侧均统一返回 `disposition: 'rejected'`，而 `"already known"` / `"nonce too low"` / `"replacement transaction underpriced"` 及 `-32603` 保持 `'unknown'`。
+- **循环贷多 RPC 第一层主网准入与防毒化（`src/apyx/flash-loop-wallet.ts`）**：`createFailoverFlashLoopRpc` 为每个端点维护 `mainnetAdmitted` 状态（在重置水位或任一冷却切换时清零重验）；首次请求/批量调用及 3+ 节点冷启动同伴探测均同批核验 `eth_chainId === 0x1` 与主网核心合约（`apyUSD`、`MorphoBlue`）非空代码，且批内显式 `eth_chainId` 先于块头检查与 `recordHighWatermark` 执行，杜绝外链块高毒化 `highWatermark`。
+- **WAL 尺寸限制**：`src/apyx/{store,exec-store,flash-loop-store}.ts` 均已在建连初始化 SQL 中加入 `PRAGMA journal_size_limit = 67108864`。

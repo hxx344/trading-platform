@@ -1663,14 +1663,12 @@ function evaluatePortfolioHistoryAndStability(
       const portShortAnns = new Float64Array(slotCount);
       const portNetDiffs = new Float64Array(slotCount);
       const pairSums = new Float64Array(k);
-      const pairSumSq = new Float64Array(k);
 
       for (let p = 0; p < k; p++) {
         const longRow = legRateRows[2 * p]!;
         const shortRow = legRateRows[2 * p + 1]!;
         const wp = weights[p]!;
         let sum = 0;
-        let sumSq = 0;
         for (let i = 0; i < slotCount; i++) {
           const slot = slots[i]!;
           const lRate = longRow[slot]!;
@@ -1679,10 +1677,8 @@ function evaluatePortfolioHistoryAndStability(
           portLongAnns[i]! += wp * lRate;
           portShortAnns[i]! += wp * sRate;
           sum += diffP;
-          sumSq += diffP * diffP;
         }
         pairSums[p] = sum;
-        pairSumSq[p] = sumSq;
       }
       for (let i = 0; i < slotCount; i++) {
         ats[i] = cutoff + slots[i]! * FUNDING_ARB_STEP_MS;
@@ -1708,15 +1704,25 @@ function evaluatePortfolioHistoryAndStability(
           sortedDiffs.sort();
           iqrNetAnn = round6(Math.max(0, quantileSorted(sortedDiffs, 0.75) - quantileSorted(sortedDiffs, 0.25)));
           p10NetAnn = round6(quantileSorted(sortedDiffs, 0.10));
-          let worstPairStd = 0;
-          pairStdAnn = new Array<number | null>(k);
-          for (let p = 0; p < k; p++) {
-            const meanP = pairSums[p]! / n;
-            const stdP = round6(Math.sqrt(Math.max(0, pairSumSq[p]! / n - meanP * meanP)));
-            pairStdAnn[p] = stdP;
-            if (stdP > worstPairStd) worstPairStd = stdP;
+          if (n >= 2) {
+            let worstPairStd = 0;
+            pairStdAnn = new Array<number | null>(k);
+            for (let p = 0; p < k; p++) {
+              const longRow = legRateRows[2 * p]!;
+              const shortRow = legRateRows[2 * p + 1]!;
+              const meanP = pairSums[p]! / n;
+              let sq = 0;
+              for (let i = 0; i < n; i++) {
+                const slot = slots[i]!;
+                const delta = (shortRow[slot]! - longRow[slot]!) - meanP;
+                sq += delta * delta;
+              }
+              const stdP = round6(Math.sqrt(sq / (n - 1)));
+              pairStdAnn[p] = stdP;
+              if (stdP > worstPairStd) worstPairStd = stdP;
+            }
+            maxPairStdAnn = round6(worstPairStd);
           }
-          maxPairStdAnn = round6(worstPairStd);
         }
       }
     }

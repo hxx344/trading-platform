@@ -1146,17 +1146,21 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     perpOiGaps(tokenId, now) {
       if (!db || degraded || closed) return [];
       try {
-        // 以实际按币 OI 为准，Bybit 旧双边列不能证明新口径已回补。退避信息只是调度提示。
+        // 以实际按币 OI 为准，Bybit 旧双边列不能证明新口径已回补；排除当前未闭合的 1h/4h 活动桶。
+        const active1h = Math.floor(now / 3_600_000) * 3_600_000;
+        const active4h = Math.floor(now / (4 * 3_600_000)) * (4 * 3_600_000);
         return db.prepare(
           `SELECT b.exchange, b.interval, COUNT(*) AS missing, MIN(b.bucket_ts) AS oldest,
              COALESCE(MIN(CASE WHEN b.bucket_ts > r.scan_after THEN b.bucket_ts END), MIN(b.bucket_ts)) AS nextStart,
              COALESCE(r.attempts, 0) AS attempts, COALESCE(r.retry_at, 0) AS retryAt,
              COALESCE(r.scan_after, 0) AS scanAfter, COALESCE(r.venue_until, 0) AS venueUntil
            FROM perp_bar_samples b LEFT JOIN perp_oi_retry r USING(token_id, exchange, interval)
-           WHERE b.token_id = ? AND b.interval IN ('1h','4h') AND b.bucket_ts BETWEEN ? AND ?
+           WHERE b.token_id = ? AND b.interval IN ('1h','4h')
+             AND b.bucket_ts >= ? AND b.bucket_ts < ?
+             AND (b.interval = '1h' OR b.bucket_ts < ?)
              AND COALESCE(CASE WHEN b.exchange = 'bybit' THEN b.oi_coin_v2 ELSE b.oi_coin END, -1) < 0
            GROUP BY b.exchange, b.interval`,
-        ).all(tokenId, now - 30 * 86_400_000, now) as PerpOiGap[];
+        ).all(tokenId, now - 30 * 86_400_000, active1h, active4h) as PerpOiGap[];
       } catch (error) {
         lastError = sanitizeTokenRegimeError(error, '检查历史 OI 覆盖失败');
         return [];

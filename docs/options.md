@@ -585,3 +585,10 @@
   - 在 `#/options/ai` 底部「运行状态、记忆与历史记录 → 近期提案」表中为每行提供只读「展开 / 收起」按钮，完整展示存档原文（市场判断、核心逻辑、止盈条件、失效/认错条件、风险提示、合约腿与逐腿理由）、生成时 BTC 指数快照与时间、风控拦截原因（`validationErrors`）、平仓目标（`closeGroupId`）以及关联 `taskId` / `runId`（若关联 `runs` 已清理则明确标注「运行记录已清理」，`close-all` 与空 `taskId` 均如实说明可核实范围，不用当前行情或设置回填）。
   - 展开状态仅存本地 React 状态，轮询刷新不折叠不闪烁，零写入请求，桌面 1280 与手机 390 宽度均无整页横向溢出与 CSP 违例。
 - **影响面与回滚**：仅涉及 `web/src/options/{options-ai-form.ts,OptionsAi.tsx,options-ai.css}`、`test/options-ai-form.test.ts`、`web/browser/options-ai-multi-group.test.mjs`。纯前端只读展示，回滚直接切回上一版本即可。
+
+## Deribit IV 跨源时效门控、缺失持仓/成交额保留空值与负尾域精度修复（2026-12-27，R2，回滚版本 `v0.392.1`）
+
+- **跨源新鲜度对称门控（`src/options/iv-monitor.ts`、`src/options/iv-math.ts`，L217）**：`refreshCurrency` 按 `isHourlyFresh(cache, evalAt)` 与 `isBookFresh(cache, evalAt)` 门控传入 `buildCurrencyMetrics` 的 `hourlyDvol`（连同 `hourlyFresh` 抑制日线回退）与 `bookRows`，任一实时源超龄时禁止将陈旧 DVOL 与新鲜 RV / 期权链混算 `ivMinusRv`、`ivVsDvol` 或推进冻结盘口 `dte`；`view()` 的 `buildHistorySeries` 同步按 `isRvFresh(cache, at)` 门控 `rvPoints`。
+- **缺失持仓量与成交额禁强转零（`src/options/iv-math.ts`）**：期权行缺失 `openInterest` 或 `volumeUsd` 时保留 `null`（真实 `0` 仍保留 `0`）；期限桶全部行缺失时输出 `null`，跨式双腿任一侧缺失时 `totalOi` 输出 `null`，单腿候选排序将 `null` 排在全部已知值（含 `0`）之后。
+- **标准正态累积分布深负尾精度（`src/options/iv-math.ts`）**：`normalCdfWithExp` 改为 `halfTail = 0.5 * poly * expHalfX2`（`x < 0 ? halfTail : 1 - halfTail`），消除 $x \in (-37.5, -8.55]$ 时 `1 - poly * expHalfX2` 的双精度有效位抵消，确保深虚值 Black-76 定价与 IV 反解连续精确。
+- **验证与回滚**：覆盖 `test/research-quant-audit-fixes.test.ts`、`test/options-iv.test.ts`、`test/options-iv-math.test.ts`。不改动 `options.sqlite` / `options-iv.sqlite` 表结构与配置，可无损回滚至 `v0.392.1`（兼容 `v0.391.2`）。

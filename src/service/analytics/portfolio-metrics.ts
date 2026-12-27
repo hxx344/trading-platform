@@ -57,6 +57,61 @@ function parseTrendPoints(raw: unknown): RawTrendPoint[] {
   return [...byDate.values()].sort((a, b) => a.time - b.time);
 }
 
+export interface AnnualizedIntervalStats {
+  sharpeRatio: number | null;
+  sortinoRatio: number | null;
+  notes: string[];
+}
+
+/**
+ * 不等距区间的年化夏普/索提诺（365 日历年化，Rf=0 / MAR=0）。
+ * 每段区间收益 R_i 跨越 k_i 天：日均 μ = ΣR_i / Σk_i；日方差 σ² = Σ (R_i − k_i·μ)² / k_i / (m − 1)；
+ * 下行日方差 = Σ_{R_i<0} R_i² / k_i / m。k_i 全为 1 时与逐日样本公式完全一致；跨多日区间不会把 k 日收益当 1 个日样本放大 √k 倍。
+ */
+export function annualizedIntervalStats(intervals: ReadonlyArray<{ ret: number; days: number }>): AnnualizedIntervalStats {
+  const m = intervals.length;
+  const notes: string[] = [];
+  if (m < MIN_ANNUALIZED_SAMPLES) {
+    notes.push(`有效日收益样本不足（当前 ${m} 个，至少需要 ${MIN_ANNUALIZED_SAMPLES} 个有效日收益点）`);
+    return { sharpeRatio: null, sortinoRatio: null, notes };
+  }
+  let totalRet = 0;
+  let totalDays = 0;
+  for (const it of intervals) {
+    totalRet += it.ret;
+    totalDays += it.days;
+  }
+  const mean = totalRet / totalDays;
+  let sqDiff = 0;
+  let downsideSq = 0;
+  for (const it of intervals) {
+    const diff = it.ret - it.days * mean;
+    sqDiff += (diff * diff) / it.days;
+    if (it.ret < 0) downsideSq += (it.ret * it.ret) / it.days;
+  }
+  const std = Math.sqrt(sqDiff / (m - 1));
+  const annFactor = Math.sqrt(ANNUALIZATION_DAYS);
+  let sharpeRatio: number | null = null;
+  let sortinoRatio: number | null = null;
+  if (std > ZERO_STD_EPS) {
+    sharpeRatio = round2((mean / std) * annFactor);
+  } else {
+    notes.push(`样本期内日收益波动率为 0（${m} 个日点），夏普比率无定义`);
+  }
+  const downsideDev = Math.sqrt(downsideSq / m);
+  if (downsideDev > ZERO_STD_EPS) {
+    sortinoRatio = round2((mean / downsideDev) * annFactor);
+  } else {
+    notes.push(`样本期内无负收益日（${m} 个日点下行波动率为 0），索提诺比率无定义`);
+  }
+  if (notes.length === 0) {
+    notes.push(totalDays === m
+      ? `基于 ${m} 个有效日收益点按 365 日历年化计算（Rf=0）`
+      : `基于 ${m} 段有效区间收益（共 ${totalDays} 天，含跨日区间按天数加权）按 365 日历年化计算（Rf=0）`);
+  }
+  return { sharpeRatio, sortinoRatio, notes };
+}
+
 export function computePortfolioMetrics(input: PortfolioMetricsInput): PortfolioMetricsReport {
   const { range, nowMs, strategyRealizedNetPnlUsd, strategyRealizedPartial } = input;
   const { windowStartMs } = windowBounds(range, nowMs);
@@ -182,14 +237,19 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
     };
   }
 
-  const first = points[0]!;
-  const last = points[points.length - 1]!;
-  const startEquityUsd = round2(first.adjusted);
-  const endEquityUsd = round2(last.adjusted);
+  // 残缺快照（missingValues > 0 / partial）只在明细里标注，不参与期初期末、累计收益、回撤与日收益统计（与 #/asset 一致）。
+  const complete = points.filter(point => !point.partial);
+  const hasPartialSnapshot = complete.length < points.length;
+  const first = complete[0] ?? null;
+  const last = complete[complete.length - 1] ?? null;
+  const startEquityUsd = first ? round2(first.adjusted) : null;
+  const endEquityUsd = last ? round2(last.adjusted) : null;
 
   let cumulativeReturnUsd: number | null = null;
   let cumulativeReturnPct: number | null = null;
-  if (points.length >= 2) {
+  if (!first || !last) {
+    notes.push('窗口内仅有残缺估值快照，无法计算区间收益与回撤。');
+  } else if (complete.length >= 2) {
     cumulativeReturnUsd = round2(last.adjusted - first.adjusted);
     if (first.adjusted > 0) {
       cumulativeReturnPct = round2(((last.adjusted - first.adjusted) / first.adjusted) * 100);
@@ -197,7 +257,7 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
       notes.push('窗口起始表内净值非正，无法计算累计收益率百分比。');
     }
   } else {
-    notes.push('窗口内仅有 1 个净值快照，无法计算区间收益与回撤。');
+    notes.push('窗口内仅有 1 个完整净值快照，无法计算区间收益与回撤。');
   }
 
   let peakEquity = -Infinity;
@@ -208,38 +268,50 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
   let maxDdTroughDate: string | null = null;
   let maxDdPeakValue: number | null = null;
   let maxDdTroughIdx = -1;
-  let hasPartialSnapshot = false;
   let gapDaysDetected = false;
 
-  const dailyReturns: number[] = [];
+  // 每段区间收益 R 与跨越天数 k（相邻完整快照之间）。日频统计按时间加权估计，k=1 时与逐日样本公式完全一致。
+  const intervals: Array<{ ret: number; days: number }> = [];
   const series: PortfolioDailyPoint[] = [];
+  let prevComplete: RawTrendPoint | null = null;
 
   for (let i = 0; i < points.length; i++) {
     const pt = points[i]!;
-    if (pt.partial) hasPartialSnapshot = true;
+    if (pt.partial) {
+      series.push({
+        date: pt.date,
+        time: pt.time,
+        equityUsd: round2(pt.adjusted),
+        heldUsd: pt.held === null ? null : round2(pt.held),
+        dailyReturnUsd: null,
+        dailyReturnPct: null,
+        cumReturnUsd: null,
+        cumReturnPct: null,
+        drawdownUsd: null,
+        drawdownPct: null,
+        partial: true,
+      });
+      continue;
+    }
 
     let dailyReturnUsd: number | null = null;
     let dailyReturnPct: number | null = null;
-    if (i > 0) {
-      const prev = points[i - 1]!;
+    const prev = prevComplete;
+    if (prev) {
       const stepDays = Math.round((pt.time - prev.time) / DAY_MS);
       if (stepDays > 1) gapDaysDetected = true;
       dailyReturnUsd = round2(pt.adjusted - prev.adjusted);
       if (prev.adjusted > 0 && pt.time > prev.time) {
         const ratio = (pt.adjusted - prev.adjusted) / prev.adjusted;
         dailyReturnPct = round4(ratio * 100);
-        // 仅将相邻有效日收益率纳入夏普/索提诺统计；跨多日缺口折算等日均或跳过？为防止长停采样放大单日波动，按单步日均复利换算或仅计单日：
-        // 这里对多日跨度用几何日均收益 (1+r)^(1/stepDays)-1 避免单日方差扭曲，并在 notes 注明快照跨日缺口。
-        if (stepDays > 1 && 1 + ratio > 0) {
-          dailyReturns.push(Math.pow(1 + ratio, 1 / stepDays) - 1);
-        } else if (stepDays <= 1) {
-          dailyReturns.push(ratio);
-        }
+        intervals.push({ ret: ratio, days: Math.max(1, stepDays) });
       }
     }
+    prevComplete = pt;
 
-    const cumReturnUsd = i === 0 ? 0 : round2(pt.adjusted - first.adjusted);
-    const cumReturnPct = first.adjusted > 0 ? round2(((pt.adjusted - first.adjusted) / first.adjusted) * 100) : null;
+    const base = first!;
+    const cumReturnUsd = pt === base ? 0 : round2(pt.adjusted - base.adjusted);
+    const cumReturnPct = base.adjusted > 0 ? round2(((pt.adjusted - base.adjusted) / base.adjusted) * 100) : null;
 
     let drawdownUsd: number | null = null;
     let drawdownPct: number | null = null;
@@ -283,15 +355,16 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
   let maxDrawdownTroughDate: string | null = null;
   let maxDrawdownRecoveredDate: string | null = null;
 
-  if (points.length >= 2 && Number.isFinite(peakEquity) && peakEquity > 0) {
+  if (complete.length >= 2 && first && Number.isFinite(peakEquity) && peakEquity > 0) {
     maxDrawdownUsd = round2(maxDdUsd);
     maxDrawdownPct = round2(maxDdPct);
     if (maxDdUsd < 0 && maxDdTroughIdx >= 0 && maxDdPeakValue !== null) {
       maxDrawdownPeakDate = maxDdPeakDate;
       maxDrawdownTroughDate = maxDdTroughDate;
       for (let j = maxDdTroughIdx + 1; j < points.length; j++) {
-        if (points[j]!.adjusted >= maxDdPeakValue) {
-          maxDrawdownRecoveredDate = points[j]!.date;
+        const candidate = points[j]!;
+        if (!candidate.partial && candidate.adjusted >= maxDdPeakValue) {
+          maxDrawdownRecoveredDate = candidate.date;
           break;
         }
       }
@@ -303,46 +376,17 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
     }
   }
 
-  const validDailyReturnCount = dailyReturns.length;
-  let sharpeRatio: number | null = null;
-  let sortinoRatio: number | null = null;
-  const annualizedNotes: string[] = [];
-
-  if (validDailyReturnCount < MIN_ANNUALIZED_SAMPLES) {
-    annualizedNotes.push(`有效日收益样本不足（当前 ${validDailyReturnCount} 个，至少需要 ${MIN_ANNUALIZED_SAMPLES} 个有效日收益点）`);
-  } else {
-    const n = dailyReturns.length;
-    const mean = dailyReturns.reduce((acc, r) => acc + r, 0) / n;
-    let sqDiff = 0;
-    let downsideSq = 0;
-    for (const r of dailyReturns) {
-      const diff = r - mean;
-      sqDiff += diff * diff;
-      if (r < 0) downsideSq += r * r;
-    }
-    const std = Math.sqrt(sqDiff / (n - 1));
-    const annFactor = Math.sqrt(ANNUALIZATION_DAYS);
-    if (std > ZERO_STD_EPS) {
-      sharpeRatio = round2((mean / std) * annFactor);
-    } else {
-      annualizedNotes.push(`样本期内日收益波动率为 0（${n} 个日点），夏普比率无定义`);
-    }
-    const downsideDev = Math.sqrt(downsideSq / n);
-    if (downsideDev > ZERO_STD_EPS) {
-      sortinoRatio = round2((mean / downsideDev) * annFactor);
-    } else {
-      annualizedNotes.push(`样本期内无负收益日（${n} 个日点下行波动率为 0），索提诺比率无定义`);
-    }
-    if (annualizedNotes.length === 0) {
-      annualizedNotes.push(`基于 ${n} 个有效日收益点按 365 日历年化计算（Rf=0）`);
-    }
-  }
+  const stats = annualizedIntervalStats(intervals);
+  const validDailyReturnCount = intervals.length;
+  const sharpeRatio = stats.sharpeRatio;
+  const sortinoRatio = stats.sortinoRatio;
+  const annualizedNotes = stats.notes;
 
   if (hasPartialSnapshot) {
-    notes.push('窗口内存在部分估值/含旧值的资产快照，已于明细标记 partial。');
+    notes.push('窗口内存在部分估值/含旧值的资产快照，已于明细标记 partial，不计入收益、回撤与波动率统计。');
   }
   if (gapDaysDetected) {
-    notes.push('窗口内存在跨日采样缺口，跨日收益已按几何日均折算纳入波动率统计。');
+    notes.push('窗口内存在跨日采样缺口，跨日区间收益按跨越天数做时间加权方差估计，不按单日样本放大夏普/索提诺。');
   }
 
   return {
@@ -353,8 +397,8 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
     available: true,
     imported: true,
     dataKind,
-    startDate: first.date,
-    endDate: last.date,
+    startDate: first ? first.date : null,
+    endDate: last ? last.date : null,
     startEquityUsd,
     endEquityUsd,
     cumulativeReturnUsd,
@@ -372,7 +416,7 @@ export function computePortfolioMetrics(input: PortfolioMetricsInput): Portfolio
     strategyRealizedNote,
     series,
     dataQuality: {
-      partial: hasPartialSnapshot || points.length < 2 || validDailyReturnCount < MIN_ANNUALIZED_SAMPLES || missingSources.length > 0,
+      partial: hasPartialSnapshot || complete.length < 2 || validDailyReturnCount < MIN_ANNUALIZED_SAMPLES || missingSources.length > 0,
       missingSources,
       notes,
     },

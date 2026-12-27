@@ -116,6 +116,14 @@ export function calculateDailyChanges(input: { snapshots: readonly ChangeSnapsho
     const cashFlows = intervals[index - 1];
     const knownGroups = positions?.groups.filter(group => group.change !== null) ?? [];
     const knownPositionChange = knownGroups.length ? knownGroups.reduce((sum, group) => sum + group.change!, 0) : null;
+    // `change = after.adjusted - before.adjusted` 已通过 `+withdrawnChange` 中和出金台账变动，不能再二次扣减 `withdrawnChange`；
+    // 若用户同时在 cashFlows 录入了外部负向流出，仅扣减超出当期正向 `withdrawnChange` 的未覆盖部分，避免双重加回或双重扣减。
+    const knownExternalOutflowAbs = cashFlows.rows.reduce(
+      (sum, row) => row.status === 'external' && row.usdValue !== null && row.usdValue < 0 ? sum - row.usdValue : sum,
+      0,
+    );
+    const coveredOutflowUsd = withdrawnChange > 0 ? Math.min(withdrawnChange, knownExternalOutflowAbs) : 0;
+    const uncoveredKnownCashFlowUsd = (cashFlows.knownNetUsd ?? 0) + coveredOutflowUsd;
     result.push({
       date: current.date, previousDate: previous.date,
       gapDays: Math.round((Date.parse(current.date) - Date.parse(previous.date)) / DAY_MS),
@@ -126,8 +134,8 @@ export function calculateDailyChanges(input: { snapshots: readonly ChangeSnapsho
       sources, partial: !!previous.partial || !!current.partial || embedded.partial || sumKnownValues(previous.rows).partial || sumKnownValues(current.rows).partial,
       positions,
       attribution: { cashFlows, knownPositionChange,
-        unexplained: after.adjusted - before.adjusted - withdrawnChange - (cashFlows.knownNetUsd ?? 0) - (knownPositionChange ?? 0),
-        note: '总变化 = 已标注净资金流 + 已知持仓贡献 + 出金加回 + 未解释差额。缺失分项未被认定为零；差额包含未登记资金流、估值和周期证据缺口，不命名为交易收益。快照内余额明细的兑 USD 价格缺少独立时效元数据，无法证明其当时新鲜；带独立报价证据的行（Hyperliquid 的 USDC/USD）按持仓采样时刻核对时效，不新鲜即为未知。币安期权只使用同步成功且时效可核对的币安折算价或独立报价。' },
+        unexplained: cents(after.adjusted - before.adjusted - uncoveredKnownCashFlowUsd - (knownPositionChange ?? 0)),
+        note: '总变化（已加回出金台账变动）= 未被出金台账覆盖的已标注净资金流 + 已知持仓贡献 + 未解释差额。缺失分项未被认定为零；差额包含未登记资金流、估值和周期证据缺口，不命名为交易收益。快照内余额明细的兑 USD 价格缺少独立时效元数据，无法证明其当时新鲜；带独立报价证据的行（Hyperliquid 的 USDC/USD）按持仓采样时刻核对时效，不新鲜即为未知。币安期权只使用同步成功且时效可核对的币安折算价或独立报价。' },
     });
   }
   return { today: input.today, windowStart, days: result.reverse() };

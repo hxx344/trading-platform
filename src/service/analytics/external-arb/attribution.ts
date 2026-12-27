@@ -1655,7 +1655,9 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
     flowsByPoolKey.set(key, arr);
   }
 
-  const variationalPoolViews: VariationalSettlementPoolView[] = activeVarPools.map(pool => {
+  // 先按单池统计充值/提现/OLP 结算，再按 walletHash 汇总同地址名下全部 SettlementPool 的 OLP 净结算后再加一次 HL + Lighter，
+  // 杜绝同一观察地址拥有 >= 2 个 SettlementPool 时在每池重复扣减全量 HL + Lighter 盈亏。
+  const perPoolComputed = activeVarPools.map(pool => {
     const flows = flowsByPoolKey.get(`${pool.walletHash}:${pool.poolAddress}`) ?? [];
     let userDep = new TokenAmount(0);
     let userWdr = new TokenAmount(0);
@@ -1674,17 +1676,45 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
 
     const olpNet = olpIn.minus(olpOut);
     const estBal = userDep.minus(userWdr).plus(olpNet);
+    return {
+      pool,
+      txCount: flows.length,
+      userDep,
+      userWdr,
+      olpIn,
+      olpOut,
+      olpNet,
+      estBal,
+    };
+  });
+
+  const walletVarTotals = new Map<string, { olpNet: InstanceType<typeof TokenAmount>; allPoolsComplete: boolean }>();
+  for (const item of perPoolComputed) {
+    const prev = walletVarTotals.get(item.pool.walletHash);
+    walletVarTotals.set(item.pool.walletHash, {
+      olpNet: (prev?.olpNet ?? new TokenAmount(0)).plus(item.olpNet),
+      allPoolsComplete: (prev?.allPoolsComplete ?? true) && item.pool.completeness === 'complete',
+    });
+  }
+
+  const emittedClosedLoopWallets = new Set<string>();
+  const variationalPoolViews: VariationalSettlementPoolView[] = perPoolComputed.map(item => {
+    const { pool, txCount, userDep, userWdr, olpIn, olpOut, olpNet, estBal } = item;
     const olpNetSettlementUsdc = round2(olpNet.toNumber());
+    const walletAgg = walletVarTotals.get(pool.walletHash)!;
 
     const hlLeg = hlByWallet.get(pool.walletHash);
     const ltLeg = ltByWallet.get(pool.walletHash);
     const hasCounterVenuePnl = (hlLeg?.calibratedNetPnlUsd !== null && hlLeg?.calibratedNetPnlUsd !== undefined)
       || (ltLeg?.mergedTradePnlUsd !== null && ltLeg?.mergedTradePnlUsd !== undefined);
-    const crossVenueClosedLoopNetUsd = hasCounterVenuePnl
-      ? round2((hlLeg?.calibratedNetPnlUsd ?? 0) + (ltLeg?.mergedTradePnlUsd ?? 0) + olpNetSettlementUsdc)
+    const isPrimaryWalletPool = !emittedClosedLoopWallets.has(pool.walletHash);
+    emittedClosedLoopWallets.add(pool.walletHash);
+
+    const crossVenueClosedLoopNetUsd = isPrimaryWalletPool && hasCounterVenuePnl
+      ? round2((hlLeg?.calibratedNetPnlUsd ?? 0) + (ltLeg?.mergedTradePnlUsd ?? 0) + walletAgg.olpNet.toNumber())
       : null;
     const crossVenueCompleteness: CalibrationCompleteness = (
-      pool.completeness === 'complete'
+      walletAgg.allPoolsComplete
       && (!hlLeg || hlLeg.completeness === 'complete')
       && (!ltLeg || ltLeg.completeness === 'complete')
     ) ? 'complete' : 'incomplete';
@@ -1695,7 +1725,7 @@ export function buildExternalArbReport(input: BuildExternalArbReportInput): {
       completeness: pool.completeness,
       incompleteReason: pool.incompleteReason,
       createdBlock: pool.createdBlock,
-      txCount: flows.length,
+      txCount,
       userDepositUsdc: round2(userDep.toNumber()),
       userWithdrawUsdc: round2(userWdr.toNumber()),
       olpSettleInUsdc: round2(olpIn.toNumber()),

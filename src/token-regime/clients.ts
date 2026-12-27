@@ -292,14 +292,15 @@ class HttpStatusError extends Error {
   }
 }
 
-function parseRetryAfterMs(header: string | null): number | null {
-  if (!header) return null;
-  const sec = Number(header.trim());
+function parseRetryAfterMs(header: string | null, nowMs = Date.now()): number | null {
+  const trimmed = header?.trim();
+  if (!trimmed) return null;
+  const sec = Number(trimmed);
   if (Number.isFinite(sec) && sec > 0) return Math.min(900_000, Math.max(5_000, Math.round(sec * 1_000)));
-  const dateMs = Date.parse(header);
+  const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    const diff = dateMs - Date.now();
-    if (diff > 0) return Math.min(900_000, diff);
+    const diff = dateMs - nowMs;
+    if (diff > 0) return Math.min(900_000, Math.max(5_000, Math.round(diff)));
   }
   return null;
 }
@@ -346,7 +347,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       },
     });
     if (!response.ok) {
-      const retryMs = parseRetryAfterMs(response.headers.get('retry-after'));
+      const retryMs = parseRetryAfterMs(response.headers.get('retry-after'), now());
       try { void response.body?.cancel?.()?.catch?.(() => {}); } catch { /* ignore */ }
       throw new HttpStatusError(response.status, `HTTP ${response.status}`, retryMs);
     }
@@ -518,8 +519,8 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           const tk = tkMap.get(item.instId);
           const price = tk?.last ?? null;
           const change24hPct = tk?.last && tk.open24h && tk.open24h > 0 ? ((tk.last - tk.open24h) / tk.open24h) * 100 : null;
-          const oiCoin = toNum(item.oiCcy);
-          const oiUsd = toNum(item.oiUsd) ?? (oiCoin !== null && price !== null ? oiCoin * price : null);
+          const oiCoin = parseOi(item.oiCcy);
+          const oiUsd = parseOi(item.oiUsd) ?? (oiCoin !== null && price !== null && price >= 0 ? oiCoin * price : null);
           out.push({
             exchange: 'okx',
             symbol: item.instId,
@@ -662,7 +663,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           const price = toNum(ctx.markPx);
           const prevDay = toNum(ctx.prevDayPx);
           const fr1h = toNum(ctx.funding);
-          const oiCoin = toNum(ctx.openInterest);
+          const oiCoin = parseOi(ctx.openInterest);
           out.push({
             exchange: 'hyperliquid',
             symbol: `${name}-PERP`,
@@ -671,7 +672,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             change24hPct: price !== null && prevDay !== null && prevDay > 0 ? ((price - prevDay) / prevDay) * 100 : null,
             ...normalizeFunding(fr1h, 1, 'hyperliquid', at, now()),
             oiCoin,
-            oiUsd: oiCoin !== null && price !== null ? oiCoin * price : null,
+            oiUsd: oiCoin !== null && price !== null && price >= 0 ? oiCoin * price : null,
             volume24hUsd: toNum(ctx.dayNtlVlm),
             updatedAt: at,
           });
@@ -721,8 +722,8 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       signal,
     );
     const observedAt = toNum(data?.time);
-    const oiCoin = toNum(data?.openInterest);
-    if (data?.symbol !== symbol || !isFreshPerpTime(observedAt, now()) || oiCoin === null || oiCoin < 0) return null;
+    const oiCoin = parseOi(data?.openInterest);
+    if (data?.symbol !== symbol || !isFreshPerpTime(observedAt, now()) || oiCoin === null) return null;
     return { symbol, oiCoin, observedAt };
   }
 
@@ -862,6 +863,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             lastBar.fundingAt = current.fundingAt;
           }
         }
+        const bnOiErr = bnOnlyOi && !oiHistRes.ok ? sanitizeTokenRegimeError(oiHistRes.err) : null;
         results.push({
           exchange: 'binance',
           ok: bars.length > 0,
@@ -869,7 +871,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           bars,
           latestOiCoin,
           latestFunding8h,
-          error: bars.length ? null : '无 Binance 合约数据',
+          error: bars.length ? null : (bnOiErr ?? (bnOnlyOi ? 'Binance 未返回待补历史 OI' : '无 Binance 合约数据')),
         });
       } catch (error) {
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 418 || error.status === 451)) {
@@ -951,6 +953,13 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           }
           mergeGaps('okx', bars, ts => oiByBucket.get(ts));
           bars.sort((a, b) => a.bucketTs - b.bucketTs);
+          const okxOiErr = okxOnlyOi
+            ? (!oiRespRes.ok
+              ? sanitizeTokenRegimeError(oiRespRes.err)
+              : oiRespRes.data?.code !== undefined && oiRespRes.data.code !== '0'
+                ? `OKX 历史 OI 返回业务错误 code=${oiRespRes.data.code}`
+                : null)
+            : null;
           results.push({
             exchange: 'okx',
             ok: bars.length > 0,
@@ -958,7 +967,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             bars,
             latestOiCoin: bars.at(-1)?.oiCoin ?? null,
             latestFunding8h: null,
-            error: bars.length ? null : '无 OKX 合约数据',
+            error: bars.length ? null : (okxOiErr ?? (okxOnlyOi ? 'OKX 未返回待补历史 OI' : '无 OKX 合约数据')),
           });
         }
       } catch (error) {
@@ -1041,6 +1050,13 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           }
           mergeGaps('bybit', bars, ts => ({ oiCoin: oiByBucket.get(ts) ?? null, oiUsd: null }));
           bars.sort((a, b) => a.bucketTs - b.bucketTs);
+          const bbOiErr = bbOnlyOi
+            ? (!oiRespRes.ok
+              ? sanitizeTokenRegimeError(oiRespRes.err)
+              : oiRespRes.data?.retCode !== undefined && oiRespRes.data.retCode !== 0
+                ? `Bybit 历史 OI 返回业务错误 retCode=${oiRespRes.data.retCode}`
+                : null)
+            : null;
           results.push({
             exchange: 'bybit',
             ok: bars.length > 0,
@@ -1048,7 +1064,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             bars,
             latestOiCoin: bars.at(-1)?.oiCoin ?? null,
             latestFunding8h: null,
-            error: bars.length ? null : '无 Bybit 合约数据',
+            error: bars.length ? null : (bbOiErr ?? (bbOnlyOi ? 'Bybit 未返回待补历史 OI' : '无 Bybit 合约数据')),
           });
         }
       } catch (error) {

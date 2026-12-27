@@ -337,6 +337,13 @@
 
 ## 9. 实现回填与接口口径说明
 
+### 2026-12-27 修订（量化审计 P1-13..15 & P2-28 后端，回滚版本 `v0.392.1`）
+
+- **P1-13 历史 OI 缺口排除未闭合活动桶**：`store.perpOiGaps` 按 `1h`（`< floor(now / 3_600_000) * 3_600_000`）与 `4h`（`< floor(now / 14_400_000) * 14_400_000`）分别收紧上界，仅统计近 30 天已闭合 K 线桶的按币 OI 缺口，消除新周期开启后因活动桶 `oi_coin IS NULL` 造成的 `history_oi` 假降级、单币 `perpVenueCoverage.available` 误置 `false` 及提前写入 `perp_oi_retry` 退避计数。
+- **P1-14 同集合按币 OI 回退链与叠图集合对齐**：`feed.ts` 的 `oiSharedVenues` 回退顺序补齐 `cmp24h -> cmp4h -> cmp1h`（再回退实时所集合），`detailView` 将 `summary.oiSharedVenues` 与历史 K 线实际含 OI 的交易所集合 `oiVenues` 求交集（非空取交集，为空回退 `oiVenues`），避免冷启动 `< 4h` 时混入无历史表的 `gate` / `hyperliquid` 导致叠图 `oiCoinSameSet` 全序列置空。
+- **P1-15 按币 OI 全缺失门控与可空指标证据文案**：`evaluateTokenRegime` 在 `oiSharedVenues` 为空且 `oiChange1hPct / oiChange4hPct / oiChange24hPct` 全为 `null` 时返回 `insufficient_data`（运行期已确认阶段仍由 `applyRegimeDebounce` 断流保护保留，不误发切换告警）；清除证据文案中的全部 `?? 0`，对未知涨跌幅、回撤与 OI 变化显式标注未知或省略，杜绝伪造 `+0.0%` 与假「OI 平稳」。
+- **P2-28 客户端时钟、批量负 OI 过滤与单补错误透传**：`clients.ts` 的 `parseRetryAfterMs` 对齐注入 `now()` 并对 HTTP-date 同样施加 `5_000ms` 下限；OKX 与 Hyperliquid 批量行情统一复用 `parseOi` 过滤负值并保留实测零值；`oiOnly` 单补历史 OI 失败时透传子请求真实错误文案，不再覆写为「无合约数据」。零表结构与配置变更，可无损回滚 `v0.392.1`（兼容 `v0.391.2`）。
+
 ### 2026-12-19 修订（二批审计 P1-17..22，回滚版本 `v0.327.0`）
 
 - **P1-17 Bybit 单边 OI 口径归一与升级/回滚隔离**：Bybit V5 `/v5/market/tickers` 与 `/v5/market/open-interest` 优先读取 `singleOpenInterest` / `singleOpenInterestValue`，缺省将双边 `openInterest` / `openInterestValue` 折半对齐 Binance/OKX/Gate 单边口径；`perp_bar_samples` 通过 `ensureColumns` 新增独立列 `oi_coin_v2` / `oi_usd_v2` 隔离升级前 Bybit 双边历史桶（消除升级瞬间 `-50%` 误报），同时在旧列继续回填双边值以保证回滚至 `v0.327.0` 零跳变。

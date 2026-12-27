@@ -41,8 +41,8 @@
 ### 2.2 有界录制器（`src/replay/recorder.ts`）
 
 - 目标目录严格限定于 `<dataDir>/recordings/`，每次刷盘复核目录与目标文件的 `lstat`/`realpath`（L201/L207），拒绝符号链接与路径穿越。
-- 单文件大小上限（默认 16 MiB）与目录总配额上限（默认 128 MiB）；超限按配额丢弃并计数，绝不写满磁盘。
-- 重启续写先读取旧文件每腿末行高水位并在首条续录前插入 `gap` 标记（L214）；单腿 `recvTs` 跨时钟回拨保持单调不减，且仅在配额预检通过并确认入队后才清除待补 `gap` 状态。
+- 单文件大小上限（默认 16 MiB）与目录总配额上限（默认 128 MiB）；`.jsonl.gz` 未压缩原文预算统一按 `Math.min(MAX_DECOMPRESSED_BYTES, maxFileBytes * 8)`（默认 32 MiB）封顶，保证写入预检、重启续录解压与 `#/replay` 数据集加载三处上限完全一致；超限按配额丢弃并计数，绝不写满磁盘或产出无法回放的超大压缩包。
+- 重启续写先读取旧文件每腿末行高水位并在首条续录前插入 `gap` 标记（L214）；`restart_resume` 的 `gap.sourceTs` 按对应数据流（`book` / `mark` / `funding`）水位钳制且绝不超过恢复首帧 `sourceTs`（不取跨流更高 `lastSourceTs`），解析与回放引擎对同腿同 `recvTs` 涉及 `gap` 的事件严格按录制 `seq` 保持因果序，单腿 `recvTs` 跨时钟回拨保持单调不减，且仅在配额预检通过并确认入队后才清除待补 `gap` 状态。
 - 刷盘采用同目录 `flag: 'wx'` 临时文件 + 原子 `renameSync`；任何 I/O 错误仅记录降级原因并递增丢弃计数，**绝不向调用方主循环抛错**。
 
 ---
@@ -57,7 +57,7 @@
   - 单腿新鲜度按 `nowTs - Math.min(sourceTs, recvTs) <= maxQuoteAgeMs` 判定（`stale_quote`）；
   - 双腿同窗偏移按 `max(|recvA - recvB|, |sourceA - sourceB|) <= maxWindowSkewMs` 判定（`window_skew`）；
   - 使用 `src/decimal.ts` 定点 bigint 计算双腿共同步长（LCM）、`floorToStep`、最小数量（`min_qty`）、最小名义额（`min_notional`）以及多批分单的余单保留（`batch_remainder`，L227）。
-- **深度吃单、合约乘数与费用**：若存在有效且不早于当前一档报价的 L2 `depth` 盘口（`depth.recvTs >= quote.recvTs && depth.sourceTs >= quote.sourceTs`），按十进制逐档吃单计算 VWAP（深度不足整笔数量立即拒单 `insufficient_depth`），再叠加 `slippageBps` 附加滑点；无更新 L2 时回退至一档加滑点并校验一档挂单量。数量对齐、名义额、手续费、滑点、未实现及已实现盈亏均统一计入 `contractMultiplier`。期末结清（`end-of-stream`）在流末遇 `gap` 时按最后有效报价估值并保持当前策略价差口径（`bps` 或绝对价差）；全部统计指标基于全量闭环成交累积（不受明细表 `2,000` 条上限截断），无亏损成交时 `profitFactor` 返回 `null`。
+- **深度吃单、合约乘数与费用**：若存在不早于当前一档报价的 L2 `depth` 盘口（`depth.recvTs >= quote.recvTs && depth.sourceTs >= quote.sourceTs`），先校验 `bids` 严格降序、`asks` 严格升序且顶档不倒挂（`bids[0].price < asks[0].price`，违背时按 `crossed_book` 拒单），通过后再按十进制逐档吃单计算 VWAP（深度不足整笔数量立即拒单 `insufficient_depth`）并叠加 `slippageBps` 附加滑点；无更新 L2 时回退至一档加滑点并校验一档挂单量。数量对齐、名义额、手续费、滑点、未实现及已实现盈亏均统一计入 `contractMultiplier`。期末结清（`end-of-stream`）在流末遇 `gap` 时按最后有效报价估值并保持当前策略价差口径（`bps` 或绝对价差）；全部统计指标基于全量闭环成交累积（不受明细表 `2,000` 条上限截断），无亏损成交时 `profitFactor` 返回 `null`。
 
 ### 3.2 防主进程阻塞与 DoS 护栏
 
@@ -118,3 +118,13 @@ node scripts/replay-sim.mjs --dataset ./recordings/sample.jsonl.gz --strategy du
 - **影响面与改动文件**：`src/replay/{types,engine,strategies,format,recorder,store}.ts`、`web/src/research/{replay-model.ts,ReplayPage.tsx}` 及测试 `test/replay-sim.test.ts`。
 - **失败路径与回滚版本**：旧版 `sharpe_ratio REAL NOT NULL` 表在打开 `replay-sim.sqlite` 时事务内原地重建迁移，不触发内存降级；同一流内 `sourceTs` 回退或重复外部序号仍按 L214 拒收。回滚基线 **v0.326.1**。
 - **范围外**：不修改 `scripts/replay-sim.mjs` 与其他交易模块。
+
+## 7. 跨流续录因果序、L2 深度单调校验与 `.jsonl.gz` 解压预算统一（2026-12-27，R2）
+
+- **用户可见行为**：
+  - 重启续录（`restart_resume`）插入的 `gap.sourceTs` 不再受跨流更高 `mark`/`funding` 时间戳污染，且解析排序与回放引擎在同腿同 `recvTs` 涉及 `gap` 时按录制 `seq` 保因果序，消除新恢复盘口被同毫秒 `gap` 反向清空导致的误报 `missing_quote`。
+  - 采用更新 L2 `depth` 前强制校验 `bids` 严格降序、`asks` 严格升序及顶档 `bids[0].price < asks[0].price`，倒挂或乱序深度统一记 `crossed_book` 拒单，防止吃进倒挂档位产生虚假负滑点。
+  - `.jsonl.gz` 录制写入预检、重启续录读取与回放加载统一遵守 `MAX_DECOMPRESSED_BYTES`（32 MiB）未压缩原文上限，消除封盘成功但加载抛 `400 invalid_dataset_format` 的断层。
+- **影响面与改动文件**：`src/replay/{recorder,format,engine}.ts`、`test/replay-quant-audit-replay-var.test.ts`。
+- **失败路径与回滚版本**：零库表/配置结构变更，历史已落盘的跨流 `gap` 录制文件亦由解析器与引擎双层保序兼容；可无损回滚至 **v0.392.1**（并兼容 **v0.391.2**）。
+- **范围外**：不触碰前端页面与实盘执行模块。

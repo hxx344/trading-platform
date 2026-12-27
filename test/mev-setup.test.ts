@@ -570,15 +570,24 @@ test('MEV 编号停止经执行服务 HTTP 分发，在 SQLite 写锁内应答�
     assert.deepEqual(await reply.json(), { mode: 'observe' });
     assert.ok(ms < SEND_WINDOW_MS, `持锁 HTTP 停止耗时 ${ms} ms`);
     t.diagnostic(`持锁 v1 HTTP 停止 ${ms.toFixed(2)} ms`);
-    assert.equal((await lookup()).state, 'unknown');
+    const immediate = await lookup();
+    assert.equal(immediate.state, 'accepted');
+    assert.deepEqual(immediate.receipt.reference, { kind: 'mev-live-session', id: liveSession });
+    assert.equal(blocker.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId), undefined);
     assert.deepEqual(await (await post('/api/mev/live/stop', command)).json(), { mode: 'observe' });
     for (const path of ['/api/mev/live/start', '/api/mev/setup/deploy'] as const) {
       assert.equal(((await (await post(path, { requestId: stopId, confirm: OPERATOR })).json()) as { code: string }).code, 'request_reused');
     }
     assert.equal(((await (await post('/api/mev/live/stop', { ...command, liveSession: randomUUID() })).json()) as { code: string }).code, 'request_reused');
   } finally { blocker.close(); }
-  let proof = await lookup();
-  for (let i = 0; i < 150 && proof.state === 'unknown'; i++) { await pause(20); proof = await lookup(); }
+  const verifyDb = new DatabaseSync(join(f.dir, MEV_FILE));
+  try {
+    for (let i = 0; i < 150 && !verifyDb.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted; i++) {
+      await pause(20);
+    }
+    assert.ok(verifyDb.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, '主库解锁后异步补刷回执落盘');
+  } finally { verifyDb.close(); }
+  const proof = await lookup();
   assert.equal(proof.state, 'accepted');
   assert.deepEqual(proof.receipt.reference, { kind: 'mev-live-session', id: liveSession });
   assert.deepEqual([signs, f.chain.state.sent.length], [0, 0]);
@@ -602,12 +611,13 @@ for (const retryLocked of [false, true]) test(`MEV 停止补写前重启仍能�
     lock.exec('BEGIN IMMEDIATE');
     side?.exec('BEGIN IMMEDIATE');
     await f.views().stop(command, subject);
-    assert.equal((await read()).state, 'unknown');
+    assert.equal((await read()).state, 'accepted');
+    assert.equal(lock.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(id), undefined);
     if (side) {
       side.exec('ROLLBACK');
       await f.until(() => !!side.prepare("SELECT 1 FROM sqlite_schema WHERE name='stops'").get()
         && !!side.prepare('SELECT 1 FROM stops WHERE id=?').get(id), '主库仍锁住时重试保存去重标记');
-      assert.equal((await read()).state, 'unknown');
+      assert.equal((await read()).state, 'accepted');
     }
     await f.stop();
   } finally { side?.close(); lock.close(); }
@@ -646,16 +656,21 @@ for (const [write, refusal] of [['INSERT', "ABORT, 'receipt store full'"], ['UPD
     assert.equal(f.state().mode, 'live');
     const stopId = randomUUID();
     assert.deepEqual(await f.views().stop({ requestId: stopId, liveSession }, subject), { mode: 'observe' });
-    assert.deepEqual(await f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    const pendingRead = await f.views().tradeRequestStatus!('live-stop', stopId, subject);
+    assert.equal(pendingRead.state, 'accepted');
     assert.equal(db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, write === 'INSERT' ? undefined : null);
     await f.stop();
     f.reopen();
     f.start();
     await f.until(view => view.mode === 'observe', '重启保持观察');
-    assert.deepEqual(await f.views().tradeRequestStatus!('live-stop', stopId, subject), { state: 'unknown' });
+    assert.equal((await f.views().tradeRequestStatus!('live-stop', stopId, subject)).state, 'accepted');
+    assert.equal(db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, write === 'INSERT' ? undefined : null);
     db.exec('DROP TRIGGER fail_live_stop');
-    let recovered = await f.views().tradeRequestStatus!('live-stop', stopId, subject);
-    for (let i = 0; i < 200 && recovered.state !== 'accepted'; i++) { await pause(20); recovered = await f.views().tradeRequestStatus!('live-stop', stopId, subject); }
+    for (let i = 0; i < 200 && !db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted; i++) {
+      await pause(20);
+    }
+    assert.ok(db.prepare('SELECT accepted FROM domain_trade_requests WHERE id=?').get(stopId)?.accepted, '原库恢复后补记停止至主库');
+    const recovered = await f.views().tradeRequestStatus!('live-stop', stopId, subject);
     assert.equal(recovered.state, 'accepted', '原库恢复后补记停止');
     assert.equal(f.chain.state.sent.length, 0);
   } finally { db.close(); }

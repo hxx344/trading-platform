@@ -483,7 +483,9 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
         let hitRateLimit = false;
         let timedOutMidway = false;
 
-        const pnlStartMs = Math.max(0, lookbackStartMs ?? 0);
+        // lighter_wallet_calibrations 按 wallet_hash 单行存储全生命周期校准值，并与 HL portfolio.allTime 及全历史 Variational 池结算对账；
+        // 严禁随 7d/30d 展示窗口传入截断 lookbackStartMs，否则窗口前已爆仓停用的 2^48-k 子号会返回空序列把历史巨亏洗白为 0。
+        const pnlStartMs = 0;
         const pnlStarted = performance.now();
         for (let i = 0; i < cappedAccounts.length; i++) {
           if (signal?.aborted) {
@@ -510,7 +512,7 @@ export async function syncLighterAddress(opts: LighterSyncOptions): Promise<void
               by: 'index',
               value: String(item.account),
               resolution: '1d',
-              start_timestamp: String(pnlStartMs),
+              start_timestamp: '0',
               end_timestamp: String(now()),
               count_back: '0',
               ignore_transfers: 'true',

@@ -18,11 +18,11 @@
 - **用户可见行为与实际落地做法**：
   1. **Hyperliquid 期现合并净利校准、全子账户树合并与 `frontendOpenOrders` 马丁风险标注（`hyperliquid-sync.ts`、`attribution.ts`）**：
      - 对观察 `0x` 地址自动遍历 `subAccounts` 全树（上限 128 子账户）+ 主/子账户 `clearinghouseState`（主盘 + `xyz`/`io`/`para` 全 HIP-3 子盘）、`spotClearinghouseState` 与 `frontendOpenOrders`（精确剔除 `reduceOnly === true` 止盈止损单，30 分钟节流，后续轮次遇 HTTP 429 或超时严格置 `calibrationIncomplete` L093 告警，与 ANT/Apyx 主归因流故障隔离）。
-     - `ExternalArbReport.calibration.hyperliquid[]` 并列输出 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`；按 `potentialLeverage = (实仓 USD + 非 reduceOnly 挂单 USD) / 净值` 分级标注马丁挂单风险（`> 1.25x` `watch`、`> 3.0x` `critical`，展示挂单张数与倍数，对外仅输出脱敏地址）。
+     - `ExternalArbReport.calibration.hyperliquid[]` 并列输出 `portfolio.allTime`（现货 + 永续合并真实净收益）与 `perpAllTime`（单边永续 MTM），自动识别 `Spot-Perp MTM Illusion`；现货估值按 `spotMetaAndAssetCtxs` 的 `ctx.coin === pair.name` 匹配 canonical USDC 交易对现价，并结合 `userAbstraction` 在 `unifiedAccount` / `portfolioMargin` 模式下剔除主站与各 HIP-3 子盘重复回显的共享现货抵押品；按 `potentialLeverage = (实仓 USD + 非 reduceOnly 挂单 USD) / 净值` 分级标注马丁挂单风险（`> 1.25x` `watch`、`> 3.0x` `critical`，展示挂单张数与倍数，对外仅输出脱敏地址）。
   2. **Lighter 全子账户树（`2^48 - k`）合并与 `trade_pnl` / `staking_pnl` 剥离（`lighter-sync.ts`）**：
-     - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子号合并净值与持仓，识别「主号盈利、子号藏亏」；将 `/api/v1/pnl` 拆分为 `trade_pnl` 与 `staking_pnl`；公开池（`account_type = 2/3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利；硬编码剔除零地址 `0x0000000000000000000000000000000000000000`。
+     - 通过 `/api/v1/account?by=l1_address&active_only=false` 展开主号与全部 `2^48 - k` 子号合并净值与持仓，识别「主号盈利、子号藏亏」；全历史校准查询 `/api/v1/pnl` 固定 `start_timestamp=0` 以保留短窗口前已爆仓停用子号的历史亏损，并将序列拆分为 `trade_pnl` 与 `staking_pnl`；公开池（`account_type = 2/3`）按 `(trade_pnl + trade_spot_pnl) - (inflow - outflow)` 还原累计净利；硬编码剔除零地址 `0x0000000000000000000000000000000000000000`。
   3. **Variational（`Omni`）EIP-1167 `SettlementPool` 自动发现与跨所资金流闭环（`variational-pool-sync.ts`）**：
-     - 读取 Arbitrum `Settlement Pool Factory`（`0x0F820B9afC270d658a9fD7D16B1Bdc45b70f074C`）的 `PoolCreated`（`topic0 = 0x0b33722e...`，兼容 5-word 与索引两种布局，有界区块窗口与单窗超 1 万条二分拆窗），严格校验非零 20 字节地址、拒绝 `removed` 日志与伪造合约，汇总专属 `SettlementPool` 与 `Core OLP Vault`（`0x74bbbb0e7f0bad6938509dd4b556a39a4db1f2cd`）的 USDC 充提与结算净额并输出跨所闭环净额。
+     - 读取 Arbitrum `Settlement Pool Factory`（`0x0F820B9afC270d658a9fD7D16B1Bdc45b70f074C`）的 `PoolCreated`（`topic0 = 0x0b33722e...`，兼容 5-word 与索引两种布局，有界区块窗口与单窗超 1 万条二分拆窗），严格校验非零 20 字节地址、拒绝 `removed` 日志与伪造合约，汇总专属 `SettlementPool` 与 `Core OLP Vault`（`0x74bbbb0e7f0bad6938509dd4b556a39a4db1f2cd`）的 USDC 充提与结算净额，并按 `walletHash` 汇总同一地址名下全部结算池 OLP 净额后再加一次 `HL + Lighter` 输出跨所闭环净额。
      - 隔离库 `analytics-external-arb.sqlite` 仅追加 4 张表（`hl_wallet_calibrations`、`lighter_wallet_calibrations`、`variational_pools`、`variational_pool_flows`），`user_version` 不变；`ExternalArbPanel.tsx` 新增「反赌狗校准与跨所池」页签并在观察地址页签附带校准摘要。
 - **影响面与实际改动文件**：
   - 后端：`src/service/analytics/external-arb/{types,store,hyperliquid-sync,lighter-sync,variational-pool-sync,ethereum-sync,attribution,sync,schedule}.ts`。
@@ -175,7 +175,7 @@ STRC 复用同修订且连续授权的资产零仓样本。资产仓位表增加
 
 ### 3.1 PnL 归因口径（`src/service/analytics/pnl-attribution.ts`）
 
-统一记账符号约定：`grossPnlUsd` 为扣费/扣资金费前的已实现交易毛盈亏；`feesUsd` 为成本口径（正数表示支出，负数表示净返佣）；`fundingUsd` 为资金费净收支（正收负付）；`slippageUsd` 仅在账本直接记录美元滑点时输出；`netPnlUsd = grossPnlUsd + fundingUsd - feesUsd`（或取模块权威净值字段）。
+统一记账符号约定：`grossPnlUsd` 为扣费/扣资金费前的已实现交易毛盈亏；`feesUsd` 为成本口径（正数表示支出，负数表示净返佣）；`fundingUsd` 为资金费净收支（正收负付）；`slippageUsd` 仅在账本直接记录美元滑点时输出；`netPnlUsd = grossPnlUsd + fundingUsd - feesUsd`（或取模块权威净值字段）。底栏主合计行「实盘已启用合计（X/Y 具账本）」严格仅聚合 `netPnlUsd !== null` 的同集合实盘模块，未闭环模块（`netPnlUsd === null`）的局部毛盈亏或手续费仅在附注说明，保证主合计行 `Gross + Funding - Fees === Net` 恒等式闭合。
 
 | 模块键 | 数据来源（真实本地结构） | 已覆盖分项 | 诚实留空（`null`）与口径说明 |
 | --- | --- | --- | --- |
@@ -196,10 +196,10 @@ STRC 复用同修订且连续授权的资产零仓样本。资产仓位表增加
 
 ### 3.2 组合绩效口径（`src/service/analytics/portfolio-metrics.ts`）
 
-- 数据源：`asset.sqlite` 的 `history().trend`（以 `adjusted` 表内净值口径剔除已记账出金影响），按服务端北京时间 `today` 切分 `7d` / `30d` / `90d` / `all`。
-- 累计收益：需窗口内至少 2 个快照；起始表内净值非正时收益率百分比返回 `null`。
-- 最大回撤：按历史滚动高点计算 `drawdownUsd <= 0` 与 `drawdownPct <= 0`，并记录最大回撤峰日、谷日与恢复日（未恢复为 `null`）。
-- 年化夏普 / 索提诺比率：按 365 日历年（`Rf = 0`、`MAR = 0`）计算；**有效日收益样本数 `< 3` 时严格返回 `null` 并在 `annualizedNote` 注明当前样本数**；样本期波动率为 0 或无负收益日（下行波动率为 0）时同样诚实返回 `null` 而非 `Infinity`。
+- 数据源：`asset.sqlite` 的 `history().trend`（以 `adjusted` 表内净值口径剔除已记账出金影响），按服务端北京时间 `today` 切分 `7d` / `30d` / `90d` / `all`。存在 `missingValues > 0` 或 `partial: true` 的残缺资产快照仅在明细点保留标注，不参与期初期末、累计收益、最大回撤及日收益波动率统计（与 `#/asset` 口径一致）。
+- 累计收益：需窗口内至少 2 个完整快照；起始表内净值非正时收益率百分比返回 `null`。
+- 最大回撤：在完整快照序列上按历史滚动高点计算 `drawdownUsd <= 0` 与 `drawdownPct <= 0`，并记录最大回撤峰日、谷日与恢复日（未恢复为 `null`）。
+- 年化夏普 / 索提诺比率：按 365 日历年（`Rf = 0`、`MAR = 0`）计算；跨多日采样间隔（`stepDays = k > 1`）按跨越天数做时间加权残差方差估计（`k = 1` 时退化为标准逐日样本公式，不把多日累计收益折成单个日均点虚增 $\sqrt{k}$ 倍）；**有效区间样本数 `< 3` 时严格返回 `null` 并在 `annualizedNote` 注明当前样本数**；样本期波动率为 0 或无负收益区间（下行波动率为 0）时同样诚实返回 `null` 而非 `Infinity`。
 
 ### 3.3 执行质量口径（`src/service/analytics/execution-quality.ts`）
 

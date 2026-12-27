@@ -47,7 +47,12 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
       ] } });
   });
   await page.goto(site.origin + '/#/crossex');
-  await button('组合收益').click();
+  const stateRead = withHistory => page.waitForResponse(r => r.url().includes('/api/crossex/state?') &&
+    r.url().includes('history=0') !== withHistory && r.ok());
+  await Promise.all([stateRead(true), button('账户记录').click()]);
+  await page.locator('.cx-history[open]').waitFor();
+  await Promise.all([stateRead(false), button('组合收益').click()]);
+  assert.equal(await page.locator('.cx-history').isVisible(), false);
   const card = page.getByRole('region', { name: '当前组合收益' });
   await card.getByText('+24', { exact: true }).waitFor();
   assert.equal(calls.length, 0);

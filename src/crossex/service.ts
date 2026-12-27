@@ -2435,7 +2435,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const snapshot = hooks.latest();
       const account = snapshot?.uid === ledger.binding.uid && snapshot.at <= start && start - snapshot.at < 6000 ? snapshot : null;
       const result = await readFundingHistory({ api: client(), pair, ledger, scope: hooks.id, account,
-        executions: readRecentExecutions().groups, from, to, check });
+        executions: readRecentExecutions().groups, from, to, observedAt: start, check });
       check();
       return result;
     } catch (error) {

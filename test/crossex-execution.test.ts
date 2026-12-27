@@ -665,6 +665,39 @@ test('资金费按组只读查询，拒绝错误绑定、只读令牌和查询�
   await assert.rejects(async () => get(), /变化/);
 });
 
+test('资金费翻窗经真实组合账本核对已平双腿，保留原任务和订单', async t => {
+  const f = await fixture(t);
+  const pair = legacyKoruPair('BINANCE'), legs = [pair.legA, pair.legB];
+  const start = f.flags.now;
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const at = f.flags.now + 1000;
+  f.flags.now += 3000;
+  await f.start({ action: 'close', qty: '15', slice: '15' });
+  await f.tick();
+  assert.deepEqual(f.a.positions, flat());
+  const closed = f.flags.now;
+  const before = await f.read();
+  f.flags.reads.fundingPage = async (_from, to, page, symbol) => {
+    assert.equal(page, 1);
+    assert.equal(to, symbol ? closed : at + 500);
+    const rows = symbol ? legs.flatMap((l, i) => l.symbol === symbol ? [{
+      user_id: '42', symbol, position_id: String(i + 11), position_side: l.side,
+      closed_type: 'COMPLETE_CLOSED', create_time: String(start), update_time: String(closed), closed_qty: '15',
+    }] : []) : legs.map((l, i) => ({
+      user_id: '42', symbol: l.symbol, exchange_type: l.venue, id: String(i + 1), business_id: (i + 11) + '_' + at,
+      statement_type: 'FUNDING_FEE', coin: 'USDT', change: i ? '0.08' : '-0.03', create_time: String(at + 100 + i),
+    }));
+    return { rows, headers: { total: rows.length, limit: 1000, offset: 0, headerInvalid: false, hasContentRange: false } };
+  };
+  const result = await f.service.fundingHistory(pairKey(pair), before.bindingVersion, 7, at + 500);
+  assert.deepEqual(result.total, { USDT: '0.05' });
+  assert.equal(result.periods.length, 1);
+  assert.equal(result.periods[0]!.verified, true);
+  assert.equal(f.orders.length, 4);
+  assert.equal((await f.read()).revision, before.revision);
+});
+
 const heldPair = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
 const openPair = { qty: '151.8', slice: '151.8', gateLeverage: '5', shortLeverage: '5' };
 async function holding(t: TestContext) {

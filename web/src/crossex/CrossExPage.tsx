@@ -296,9 +296,10 @@ type Pane = 'all' | 'earnings' | 'trade' | 'risk' | 'history';
 
 function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const vm = useCrossEx(onExpired, retired, historyOpen, initialPair);
-  const [settings, setSettings] = useState(false);
   const [selected, setSelected] = useState<Pane>('all');
+  const showHistory = historyOpen && (selected === 'all' || selected === 'history');
+  const vm = useCrossEx(onExpired, retired, showHistory, initialPair);
+  const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
   if (!state) {
     if (status === 'loading') return <StatePanel kind="loading" title={vm.isLegacyPair ? '正在读取 CrossEx 规则与 KORU 盘口…' : '正在读取 CrossEx 规则与双腿盘口…'} />;

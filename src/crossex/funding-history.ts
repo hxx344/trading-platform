@@ -16,7 +16,7 @@ export interface FundingHistory {
 }
 interface Source {
   api: CrossExClient; pair: PairConfig; ledger: Ledger; scope: string; account: Account | null;
-  executions: Map<string, ExecutionRecord[]>; from: number; to: number; check: () => void;
+  executions: Map<string, ExecutionRecord[]>; from: number; to: number; observedAt: number; check: () => void;
 }
 interface Position { symbol: string; from: number; end?: number; closed?: string; side?: string }
 const valid = (x: unknown): x is string => typeof x === 'string' && /^[1-9]\d{0,39}$/.test(x);
@@ -41,7 +41,7 @@ function ownership(s: Source) {
       const leg = legs.find(l => l.symbol === symbol);
       if (scope === s.scope && rec.jobId) {
         const symbols = jobs.get(rec.jobId) ?? new Set<string>();
-        symbols.add(leg && rec.order.reduceOnly === (rec.order.side !== openOrderSide(leg.side)) ? symbol : 'mismatch');
+        symbols.add(leg && rec.order.terminal && rec.order.reduceOnly === (rec.order.side !== openOrderSide(leg.side)) ? symbol : 'mismatch');
         jobs.set(rec.jobId, symbols);
       }
       if (leg) {
@@ -72,8 +72,13 @@ function ownership(s: Source) {
       if (scope !== s.scope || !o.terminal || o.reduceOnly !== (o.side !== open)) return false;
       const syms = rec.jobId && jobs.get(rec.jobId);
       if (!syms || syms.size !== 2 || !legs.every(l => syms.has(l.symbol))) return false;
-      if (o.reduceOnly) exited = exited.plus(o.filled);
-      else entered = entered.plus(o.filled);
+      if (o.reduceOnly) {
+        exited = exited.plus(o.filled);
+        if (exited.gt(entered)) return false;
+      } else {
+        if (entered.gt(0) && exited.eq(entered)) return false;
+        entered = entered.plus(o.filled);
+      }
     }
     if (!entered.gt(0)) return false;
     if (p.end) return !!p.closed && entered.eq(exited) && exited.eq(p.closed);
@@ -84,7 +89,7 @@ function ownership(s: Source) {
 }
 
 export async function readFundingHistory(s: Source): Promise<FundingHistory> {
-  const { api, pair, ledger, from, to, account } = s;
+  const { api, pair, ledger, from, to, observedAt, account } = s;
   const result: FundingHistory = { key: pairKey(pair), bindingVersion: ledger.bindingVersion, from, to,
     complete: true, periods: [], total: {}, unassigned: 0, unmapped: 0 };
   const positions = new Map<string, Position>();
@@ -102,12 +107,15 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   }
 
   // 固定查询终点，检查跨页总量和偏移。截断时只提供已读小计。
-  const scan = async (accept: (row: Row) => boolean, symbol?: string) => {
+  const scan = async (accept: (row: Row) => boolean, symbol?: string, positionFrom = from) => {
     let received = 0, total: number | null = null;
     for (let page = 1; page <= 8; page++) {
       s.check();
       if (!api.fundingPage || api.readBackoff?.()) throw new Error('读取受限');
-      const { rows, headers: h } = await api.fundingPage(from, to, page, symbol);
+      // 账单按所选入账区间读取。为核对已平仓持仓号，需覆盖结算早于入账、平仓晚于区间的情况。
+      const { rows, headers: h } = symbol
+        ? await api.fundingPage(positionFrom, observedAt, page, symbol)
+        : await api.fundingPage(from, to, page);
       s.check();
       if (h.headerInvalid || h.hasContentRange || (h.offset !== null && h.offset !== received) ||
           (h.limit !== null && (h.limit > 1000 || rows.length > h.limit)) ||
@@ -145,25 +153,32 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   });
 
   for (const { symbol, venue } of legs) {
-    if (![...bills.values()].some(b => b.venue === venue && (!b.symbol || b.symbol === symbol) && !positions.has(b.pid))) continue;
+    const missing = [...bills.values()].filter(b => b.pid && b.venue === venue && (!b.symbol || b.symbol === symbol) && !positions.has(b.pid));
+    if (!missing.length) continue;
+    const positionFrom = missing.reduce((earliest, b) => Math.min(earliest, b.settled || b.created), from);
     await scan(row => {
       if (row.symbol !== symbol || !valid(row.position_id)) throw new Error('历史持仓不符');
       if (row.closed_type === 'PARTIAL_CLOSED') return true;
       const start = ms(row.create_time), end = ms(row.update_time);
-      if (row.closed_type !== 'COMPLETE_CLOSED' || !start || end < start || end > to ||
+      // 单向模式若只回 NONE，仍须由同任务两腿开平终态、方向、完整平仓量共同证明。
+      const single = row.position_mode === 'SINGLE' && row.position_side === 'NONE';
+      if (row.closed_type !== 'COMPLETE_CLOSED' || !start || end < start || end > observedAt ||
           typeof row.closed_qty !== 'string' || !/^\d+(\.\d+)?$/.test(row.closed_qty) ||
-          (row.position_side !== 'LONG' && row.position_side !== 'SHORT')) {
+          (!single && row.position_side !== 'LONG' && row.position_side !== 'SHORT')) {
         result.complete = false;
         return true;
       }
       const seen = positions.has(row.position_id);
-      remember(row.position_id, { symbol, from: start, end, closed: row.closed_qty, side: row.position_side });
+      remember(row.position_id, { symbol, from: start, end, closed: row.closed_qty,
+        side: single ? undefined : String(row.position_side) });
       return !seen;
-    }, symbol);
+    }, symbol, positionFrom);
   }
   const groups = new Map<string, FundingPeriod>();
   for (const bill of bills.values()) {
     const position = positions.get(bill.pid);
+    // 已知持仓号必须先核对合约，不能把矛盾的流水当成其他组合的无关记录跳过。
+    if (position && bill.symbol && position.symbol !== bill.symbol) throw new Error('资金费合约冲突');
     const symbol = bill.symbol ?? position?.symbol;
     if (!symbol) {
       if (legs.some(l => l.venue === bill.venue)) result.unmapped++;
@@ -171,7 +186,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     }
     const leg = legs.find(l => l.symbol === symbol);
     if (!leg) continue;
-    if (leg.venue !== bill.venue || (position && position.symbol !== symbol)) throw new Error('资金费合约冲突');
+    if (leg.venue !== bill.venue) throw new Error('资金费合约冲突');
     if (position && !known.has(bill.pid)) known.set(bill.pid, owns(position));
     const at = bill.settled || bill.created;
     // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。

@@ -93,7 +93,7 @@ test('资金费独占在仓从私有持仓编号核对，当前整仓与本组�
     order: { venue, terminal: true, filled: '100.3', reduceOnly: false, side: i ? 'SELL' : 'BUY', at: at + 20 } }));
   const ledger = { bindingVersion: 'test', binding: { uid: '19' }, bindingExecFloor: 0, owned: { ...snapshot.positions } };
   const read = () => readFundingHistory({ api: client, pair, ledger, scope: 'primary', account: snapshot,
-    executions: new Map([['primary', records]]), from: at, to: at + 1000, check() {} } as unknown as Parameters<typeof readFundingHistory>[0]);
+    executions: new Map([['primary', records]]), from: at, to: at + 1000, observedAt: at + 1000, check() {} } as unknown as Parameters<typeof readFundingHistory>[0]);
   assert.deepEqual((await read()).total, { USDT: '0.02' });
   ledger.owned.GATE = '50';
   assert.deepEqual((await read()).total, {});

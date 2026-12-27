@@ -15,36 +15,42 @@
 
 2026-11-15 用户决定：页面导航照工作台统一平台方案第 2 节按工作区组织（总览与资产、市场与机会、交易中心、策略与风险、期权、链上、研究室、系统），新页面登记所属工作区，做法见 [frontend.md](frontend.md)《导航按工作区组织》。
 
-## 当前状态（v0.306.0）
+## 当前状态（v0.392.2）
 
 | 模块 | 配置键 | 首发版本 | 现状 | 文档 |
 | --- | --- | --- | --- | --- |
 | 原油双腿 | `oil` | v0.8.0 | 第一批（O1a–O1d）完成，实盘开仓、平仓各两笔；价差自动规则 O2（v0.18.0 观察、v0.22.0 实盘）；O3 Binance 本地追价、追价界限与分批（v0.26.0，未实盘）；O4 盈亏、资金费与平仓账本（v0.28.0，只读）；O5 OKX 执行（v0.56.0，原油与海力士，未实盘）；O6 四腿（v0.58.0，未实盘）；O7 盘口优先用行情监控推送（v0.59.0）；O8 对冲腿本地追价（v0.65.0，未实盘） | [oil.md](oil.md) |
 | 海力士双腿 | `oil`（共用） | v0.49.0 | H1 同所 ADR/正股等金额与跨所同合约，与原油共用执行账户与执行器；H2（v0.52.0）两腿名义平衡读数、告警与一键单腿调平；H3（v0.53.0）分批与价差自动规则；OKX 执行随 O5（v0.56.0）；未实盘，自动调平、盈亏后置 | [hynix.md](hynix.md) |
 | 金油双腿 | `oil`（共用） | v0.74.0 | G1 同所 XAU 对 CL/BZ 等金额、跨所 XAU，与原油共用执行账户与执行器，任务按全部腿判定品种；未实盘，自动规则、名义平衡、四腿、盈亏后置 | [goldoil.md](goldoil.md) |
-| 原生跨所套利与交易账户 | `oil` / 页面独立账户（`#/native-accounts`） | v0.144.0（独立账户页 v0.269.0） | 支持 Binance、Bybit、OKX、Variational、Hyperliquid（主盘与 `xyz:`）、Aster、Bitget、Gate、Lighter、Lighter RH 等多所手动/自动规则、金额梯度（v0.271.0）、1:1 股票/ETF 永续、资金费开平条件（v0.292.0）与持仓归属；交易账户集中管理于 `#/native-accounts`，多所真实账户首次开平仓仍待实测 | [native-spread.md](native-spread.md) |
-| CrossEx（KORU 等股对冲） | `crossExKoru`（默认开启；旧 `crossex` 已于 v0.214.0 移除） | v0.303.0（双盘口 v0.305.0、成交历史手续费与差价损失 v0.306.0） | 独立全仓模块（`#/crossex`，`crossex-koru.sqlite`），Gate 多 KORU 对 Binance/OKX 空同股永续，支持单次/分时限价 FOK 开平仓、专用 UID 锁、逐腿带仓调杠杆（v0.304.0）、Gate 普通/含 RPI 双盘口 SSE 对照与成交历史配对成本统计；实盘专户与成交回报待实测 | [crossex.md](crossex.md) |
-| DEX 价差（原 Var / Lighter 价差回归） | `varLighter`（默认开启，支持 `false`；遗留 `"external"` 折算为 `false`） | v0.80.0（v0.88.0 推广两腿、v0.90.0 独立 `dex` 进程） | 覆盖 Var、Lighter 主网、Lighter RH、Entropy、XYZ 等多场所价差采集、逐笔录制（含 Binance/Arcus 参考腿）、自适应套利、预测挂单（Maker）、下单测速、单边剥头皮与返佣对账凭证 | [varlighter.md](varlighter.md)、[dexspread.md](dexspread.md) |
-| 除息套利 | 无（页面常驻只读，实盘显式启用，`exdiv-arb.sqlite`） | v0.257.0（KORU/EWY 自动调仓 v0.302.0） | 路径 A（杠杆 ETF+正股）、路径 B（站内多空双空）、路径 C（Hyperliquid `xyz:`+Binance 1:1）机会监控、Shadow 模拟盘、双腿实盘与 KORU/EWY 仅 EWY 侧美股收盘前自动/手动单腿调仓 | [exdiv-arb.md](exdiv-arb.md) |
+| 原生跨所套利与交易账户 | `oil` / 页面独立账户（`#/native-accounts`） | v0.144.0（独立账户页 v0.269.0） | 支持 Binance、Bybit、OKX、Variational、Hyperliquid（主盘与 `xyz:`）、Aster、Bitget、Gate、Lighter、Lighter RH 等多所手动/自动规则、金额梯度（v0.271.0）、1:1 股票/ETF 永续、资金费开平条件（v0.292.0）与持仓归属；按价差持续等待的分时开平仓（v0.308.0）、可成交深度与价差保护（v0.337.0）、六个 DEX 自动资金费（v0.386.0）；交易账户集中管理于 `#/native-accounts`，多所真实账户首次开平仓仍待实测 | [native-spread.md](native-spread.md) |
+| CrossEx 跨所双腿 | `crossExKoru`（默认开启；旧 `crossex` 已于 v0.214.0 移除） | v0.303.0 | 独立全仓模块（`#/crossex`，`crossex-koru.sqlite`）。Gate RPI 挂单与增量对冲（v0.307.0）、一键平衡（v0.314.0）、通用双腿组合（v0.329.0）、原生 ADL 监测与只减对侧（v0.352.0，重启后复核 v0.361.0）、同账户多配对与多组合并发（v0.392.0）。KORU 已实盘运行，其余核验项见 [live-results.md](live-results.md) | [crossex.md](crossex.md) |
+| DEX 价差（原 Var / Lighter 价差回归） | `varLighter`（默认开启，支持 `false`；遗留 `"external"` 折算为 `false`） | v0.80.0（v0.88.0 推广两腿、v0.90.0 独立 `dex` 进程） | 覆盖 Var、Lighter 主网、Lighter RH、Entropy、XYZ 等多场所价差采集、逐笔录制（含 Binance/Arcus 参考腿）、自适应套利、预测挂单（Maker）、下单测速、单边剥头皮与返佣对账凭证；三所 ALO 双边挂单（v0.386.0，临发重验与查无归档修复 v0.392.2）。实盘总开关默认关闭，开启须用户单独授权 | [varlighter.md](varlighter.md)、[dexspread.md](dexspread.md) |
+| 除息套利 | 无（页面常驻只读，实盘显式启用，`exdiv-arb.sqlite`） | v0.257.0（KORU/EWY 自动调仓 v0.302.0） | 路径 A（杠杆 ETF+正股）、路径 B（站内多空双空）、路径 C（Hyperliquid `xyz:`+Binance 1:1）机会监控、Shadow 模拟盘、双腿实盘与 KORU/EWY 仅 EWY 侧美股收盘前自动/手动单腿调仓；Bitget 跨所四腿（v0.368.0，并行开平 v0.378.0），取代原单所 OKX KORU 方案（v0.355.0） | [exdiv-arb.md](exdiv-arb.md) |
 | 期权 Greeks | `options`（及 Deribit IV 监控） | v0.11.0（M50 v0.99.0、M50+BTC 永续 v0.137.0） | G1/G2a–G2c、Deribit IV 监控、AI 方案与 M50 均线择边/同开 BTC 永续已发布；G1d 与 M50 实盘待用户实测 | [options.md](options.md) |
 | 资金费组合 | 无（页面开关，参数在 `fundingbook.sqlite`） | v0.105.0 | P1：多所多账户资金费套利的只读规划器与模拟盘（已结算资金费、安全距离求解与路径规划），默认不启用，不读账户、不下单；真实账户读取与执行后置 | [fundingbook.md](fundingbook.md) |
-| 跨所资金费套利监控 | 无（命令行入口默认启用，`funding-arb.sqlite`） | v0.288.0（回补诊断 v0.300.0） | 全市场 12 所任意两腿稳定度、已结算优先净年化、开平仓基差、深度复核、自选跟踪、飞书 Card 2.0 告警与原生跨所一键带入 | [funding-arb.md](funding-arb.md) |
+| 跨所资金费套利监控 | 无（命令行入口默认启用，`funding-arb.sqlite`） | v0.288.0（回补诊断 v0.300.0） | 全市场 12 所任意两腿稳定度、已结算优先净年化、开平仓基差、深度复核、自选跟踪、飞书 Card 2.0 告警与原生跨所一键带入；原生 4/6/8 腿求解器（v0.390.0），只求解不下单 | [funding-arb.md](funding-arb.md) |
 | MEV 套利 | `mev` | v0.84.0（Base V1）；v0.209.0（以太坊主网 PBS V2） | 同链 DEX 原子套利，已扩展至以太坊主网 PBS、二期订单流与本地托管/远端节点 Worker 双平面，支持页面启用向导与 `--set-mev`；未实盘 | [mev.md](mev.md) |
 | 链上折价套利 | `monitor.perpetual`（共用） | v0.96.0 | Gate、OKX、Binance 和 Bitget 使用资产账本实际充值地址模拟转账，按收款地址余额增量核算现货及永续净收益；Binance、Bitget 优先使用 WebSocket 行情 | [chain-arb.md](chain-arb.md) |
-| Apyx 监控、CoW Swap 与闪电循环贷 | 无（命令行入口默认启用，`apyx.sqlite` / `apyx-exec.sqlite`） | v0.182.0（监控）、v0.185.0（CoW 实盘）、v0.198.0（闪电循环贷） | 以太坊主网 `apxUSD`/`apyUSD`、Curve/Morpho 与 24/7 理论 CR 监控，通用无特征代理金库（冷热分权/Safe 签名）、CoW 限价单 + Binance `STRCUSDT` 自动对冲及 Morpho 单块闪电循环贷；主网小额闭环待实测 | [apyx.md](apyx.md) |
-| Cap Pendle `YT-stcUSD` 监控 | 无（命令行入口默认启用） | v0.255.0（建议对冲压力表 v0.284.0） | 复用资产 EVM 钱包与交易所 CAP 空单，直读链上 YT 余额与官方累计 `$CAP`、测算到期稀释、对冲覆盖、资金费率与 CAP 暴涨容错建议对冲 | [cap-yt.md](cap-yt.md) |
+| Apyx 监控、CoW Swap 与闪电循环贷 | 无（命令行入口默认启用，`apyx.sqlite` / `apyx-exec.sqlite`） | v0.182.0（监控）、v0.185.0（CoW 实盘）、v0.198.0（闪电循环贷） | 以太坊主网 `apxUSD`/`apyUSD`、Curve/Morpho 与 24/7 理论 CR 监控，通用无特征代理金库（冷热分权/Safe 签名）、CoW 限价单 + Binance `STRCUSDT` 自动对冲及 Morpho 单块闪电循环贷；apyUSD 循环贷主网小额试单入口（v0.325.0）；主网小额闭环待实测 | [apyx.md](apyx.md) |
+| Cap Pendle `YT-stcUSD` 监控 | 无（命令行入口默认启用） | v0.255.0（建议对冲；已领底息与锁定盈亏（v0.369.0）、持有临界条件（v0.380.0）压力表 v0.284.0） | 复用资产 EVM 钱包与交易所 CAP 空单，直读链上 YT 余额与官方累计 `$CAP`、测算到期稀释、对冲覆盖、资金费率与 CAP 暴涨容错建议对冲 | [cap-yt.md](cap-yt.md) |
 | 行情监控（含公开资金费率排行） | `monitor` | v0.12.0（资金费率排行 v0.166.0） | 覆盖 M-1 至 M-5f（Anthropic、原油、海力士溢价、金油比 M-2f、多所对比、已结算资金费、技术指标、合约价差、质量采样、持仓跟踪、EQN 异动行情页签及 `market` 独立进程公开资金费率排行）；M-2f 与 Var 自动续期仍待实测 | [monitor.md](monitor.md)、[funding-ranking.md](funding-ranking.md) |
 | EQN 快讯与异动行情 | `news`（默认开启，`"news": false` 关闭） | v0.72.0 | 服务端常驻 EQN WebSocket 接收快讯主频道（`#/news`）及四类异动频道（并入行情监控「异动行情」页签），纯只读 | [news.md](news.md) |
 | Var 标的筛选 | `varScreener`（默认开启，`"varScreener": false` 关闭） | v0.149.0 | OI 与点差双低扫描、WS 实时状态与标记价、历史资金费稳定性与点差回本（`var-screener.sqlite`），支持一键带入原生跨所 | [var-screener.md](var-screener.md) |
 | 币种阶段与见顶见底研判 | 无（命令行入口默认启用，`token-regime.sqlite`） | v0.267.0 | 纯只读研判与告警模块：复用 11 所永续行情与公开批量 REST 跑全市场初筛雷达，深度观察池（上限 20 币）四维采样、6 阶段可解释状态机、三联同步叠图复盘与 `monitorRobot` 飞书 Card 2.0 告警 | [token-regime.md](token-regime.md) |
 | 资产账本与持仓 | `asset` | v0.12.0（EVM 扫描 v0.247.0、双线对照 v0.291.0） | A-1 至 A-6 完成（多所连接与同步、DEX 价差账户并入去重、EVM 钱包 Zerion 扫描、持仓页、成交标记、走势双线对照与每日盈亏柱图），A14 不迁移 | [asset.md](asset.md) |
 | AI 每日汇报 | 无（常驻入口，`daily-report.sqlite`） | v0.211.0 | 复用无头 `agy` 运行器与独立飞书日报机器人（严禁复用告警/摘要机器人），聚合资产净值日变动、系统健康与各策略只读摘要、昨日 Delta 与飞书卡片 2.0 留档 | [daily-report.md](daily-report.md) |
-| 飞书告警开关 | 无（页面开关，存在 `notify.sqlite`） | v0.154.0 | 系统工作区「飞书告警」页按类别开关无独立页面设置的飞书通知；关闭后仅写日志，重开不补发 | [feishu-alerts.md](feishu-alerts.md) |
+| 飞书告警开关 | 无（页面开关，存在 `notify.sqlite`） | v0.154.0 | 系统工作区「飞书告警」页按类别开关无独立页面设置的飞书通知；关闭后仅写日志，重开不补发；值班治理、备用通道与重启合并（v0.309.0） | [feishu-alerts.md](feishu-alerts.md) |
 | CrowdSec 拦截统计 | 无（系统组常驻只读入口） | v0.273.0（封禁与告警明细 v0.275.0） | 独立只读定时器采集本机 CrowdSec 库防火墙汇总、近 20 条活跃封禁与 24h 告警明细，执行服务按需读快照 | [crowdsec.md](crowdsec.md) |
 | 只读 MCP 接入 | 无（设置页只读接口令牌） | v0.69.0 | 面向只读排查的 MCP 工具集与脱敏令牌机制（禁止写操作与外网写请求），真实服务器联调仍待实测 | [mcp.md](mcp.md) |
+| 总览驾驶舱与全局急停 | 无（内建） | v0.311.0 | 跨策略敞口聚合、平台风险等级与一键急停；Gate 双池保证金（v0.326.0）。平台级当日亏损熔断开发中，尚未发布 | [global-risk.md](global-risk.md) |
+| 共享账户占用与名义额度（L205） | `disabledModules` 可关 | v0.311.0 | 同账户、同标的的跨策略占用仲裁；名义上限未设置时不限额，目前只有接口、没有页面表单 | [l205-arbiter.md](l205-arbiter.md) |
+| 绩效归因与执行质量 | `disabledModules` 可关 | v0.312.0 | 按策略归因、组合绩效与执行质量；外部与链上套利自动增量同步（v0.338.0）、跨期成本重放（v0.381.0） | [analytics.md](analytics.md) |
+| 离线录制与回放 | `disabledModules` 可关 | v0.312.0 | 统一行情录制、确定性回放与多策略模拟，不下单 | [replay-sim.md](replay-sim.md) |
+| 登录安全与高危二次验证 | 无（设置页启用） | v0.311.0 | 2FA、防爆破、高危写入二次验证、哈希链审计；全部生产写入口门禁（v0.383.0） | [security-audit.md](security-audit.md) |
+| 自动备份与恢复演练 | 安装参数 `--enable-backup` | v0.309.0 | 定时备份、校验与恢复演练，状态与失败告警（v0.383.0）；默认不启用，由用户在服务器执行 | [backup.md](backup.md) |
 | 系统在线更新与发布验签 | 无（侧栏固定按钮 + root 更新助手） | v0.51.0（发布与安装验签 v0.297.0） | 页面确认触发 `trading-platform-update.*` 执行带起始版本校验、回退预览与内置公钥签名核验的安装/回滚 | [update.md](update.md) |
 | 副服务器巡检（main-watch） | `watch`（可选） | v0.47.0 | 主服务每 30 秒向副服务器推送签名心跳，副服务器断连/未就绪触发独立飞书告警 | [watch.md](watch.md) |
-| 可观测性与服务器状态 | 无（内建） | v0.75.0 | 四进程崩溃兜底与 `last-crash.json` 报告、依赖巡检、`GET /api/host` 负载/事件循环延迟与读索引 | [observability.md](observability.md) |
+| 可观测性与服务器状态 | 无（内建） | v0.75.0 | 四进程崩溃兜底与 `last-crash.json` 报告、依赖巡检、`GET /api/host` 负载/事件循环延迟与读索引；时序指标、跨四服务日志检索与链路串联（v0.311.0） | [observability.md](observability.md) |
 | 从工作台导入与模块开关 | `disabledModules`（模块开关） | 导入 v0.2.0/v0.3.0；开关 v0.155.0 | 设置页经 root 导入助手导入原油、期权、行情监控与资产账本，并在模块不忙时动态开关已配置模块（配对导入已于 v0.244.0 移除） | [module-import.md](module-import.md)、[module-switch.md](module-switch.md) |
 | ASTER 保证金平衡、ADL 与双边拆单（已下线） | `pairs`（已下线，平滑忽略） | v0.1.0 | 已于 v0.244.0 整体下线，双边 GTX 拆单一并下线；`pairs`、`budget.adlReserve` 与三账户凭据平滑忽略，旧库表与 `aster-unwind.sqlite`/`samples.sqlite` 保留不读，回退版本 v0.243.1 | [pair-removal.md](pair-removal.md)、[archive/aster-pairs.md](archive/aster-pairs.md)、[archive/aster-unwind.md](archive/aster-unwind.md) |
 | CEX 接针（已下线） | `cexWick`（已下线，平滑忽略） | v0.259.0 | 已于 v0.326.0 彻底移除（旧 `config.json`/`secrets.json`/历史库平滑忽略，路由 `#/cex-wick*` 回落总览页，回退版本 v0.325.0） | [archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md) |
@@ -162,7 +168,7 @@ trading-platform/
 
 ## 6 尚待实测（接真实账户时确认）
 
-**CrossEx KORU**　[专用跨所全仓模块](crossex.md)在「交易中心」独立接入，按等股单次或分时建仓与只减平仓。公开行情已读取，私有接口仅使用签名替身。待核实专用账户的模式、空仓时各合约杠杆返回、真实 FOK 受理与成交回报、仓位传播延迟和 KORU 本次股息规则。
+**CrossEx KORU**　[专用跨所全仓模块](crossex.md)在「交易中心」独立接入，KORU 已在专用账户实盘运行。尚未按清单逐项核对的内容（真实 ADL 自动只减、一键平衡、多组合并发、市价对冲回报等）登记在 [live-results.md](live-results.md) 总览表。
 
 配对已在 v0.244.0 下线：本节与划转、ADL、子账户推送、`--pairs` 有关的条目不再需要实测，保留作记录；原油 O7、行情监控 M-5a 两条仍有效。
 

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
-import { freeze, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { freeze, hash, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const venues = ['binance', 'bybit'];
 const symbol = 'BTCUSDT';
@@ -219,6 +219,169 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
     return range.getClientRects().length === 1;
   })), '手机端保护价不能拆行');
   await layout(page, '390-empty', batch);
+});
+
+test('原生跨所切换站内标签保留草稿，关闭标签或显式带入组合重新填写', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  const posts = [];
+  page.on('request', request => {
+    if (request.method() === 'POST') posts.push(new URL(request.url()).pathname);
+  });
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol, 'ETHUSDT'] }));
+  await page.route('**/api/native-spread/details*', route => {
+    const params = new URL(route.request().url()).searchParams;
+    const data = details();
+    data.base = params.get('symbol').replace(/USDT$/, '');
+    for (const side of ['long', 'short']) {
+      const venue = params.get(side + 'Venue');
+      Object.assign(data[side], { venue, venueName: venue === 'bybit' ? 'Bybit' : 'Binance', venueSymbol: params.get('symbol') });
+    }
+    return json(route, data);
+  });
+  const tabs = page.locator('.open-pages');
+  const nativeTab = tabs.getByRole('link', { name: '原生跨所套利' });
+  const logs = tabs.locator('a[href="#/logs"]');
+  const quantity = page.getByLabel('每腿数量');
+  const long = page.getByLabel('做多交易所');
+  const short = page.getByLabel('做空交易所');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(site.origin + '/#/logs');
+  await logs.waitFor();
+  await hash(page, '#/native-spread');
+  await button('ETH').click();
+  await button('互换多空交易所方向').click();
+  await quantity.fill('0.0370');
+  await page.getByLabel('价格保护').fill('17');
+  await logs.click();
+  await quantity.waitFor({ state: 'detached' });
+  await nativeTab.click();
+  assert.equal(await quantity.inputValue(), '0.0370');
+  assert.equal(await page.getByRole('combobox', { name: '1:1 原生永续合约' }).inputValue(), 'ETHUSDT');
+  assert.equal(await long.inputValue(), 'bybit');
+  assert.equal(await short.inputValue(), 'binance');
+  assert.equal(await page.getByLabel('价格保护').inputValue(), '17');
+  const cards = page.locator('.ns-leg-card');
+  await cards.first().getByText('ETHUSDT').waitFor();
+  assert.match(await cards.first().innerText(), /Bybit/);
+  assert.match(await cards.last().innerText(), /Binance/);
+  await layout(page, '1280-tab-return');
+
+  await button('自动开平仓').click();
+  await page.getByLabel('同时使用资金费条件').check();
+  await page.getByLabel('开仓年化费差').fill('25.5');
+  await page.getByLabel('开仓价差 ≥').fill('-0.');
+  await logs.click();
+  await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  await button('关闭标签 日志').click();
+  assert.equal(await page.getByLabel('开仓年化费差').inputValue(), '25.5');
+  assert.equal(await page.getByLabel('开仓价差 ≥').inputValue(), '-0.');
+
+  const pair = '#/native-spread/BTCUSDT/binance/bybit';
+  await hash(page, pair);
+  await page.getByLabel('每腿数量（BTC）').waitFor();
+  assert.equal(await quantity.inputValue(), '');
+  await button('互换多空交易所方向').click();
+  await button('分时').click();
+  await page.getByLabel('每腿总量').fill('0.09');
+  await page.getByLabel('每批上限').fill('0.03');
+  await hash(page, '#/logs');
+  await logs.waitFor();
+  await nativeTab.click();
+  assert.equal(await page.getByLabel('每腿总量').inputValue(), '0.09');
+  assert.equal(await page.getByLabel('每批上限').inputValue(), '0.03');
+  assert.equal(await long.inputValue(), 'bybit');
+  await logs.click();
+  await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  await hash(page, pair);
+  assert.equal(await quantity.inputValue(), '', '同一带腿地址重新导入也以新组合为准');
+  assert.equal(await long.inputValue(), 'binance');
+  await quantity.fill('0.013');
+  await button('关闭标签 原生跨所套利').click();
+  await nativeTab.waitFor({ state: 'detached' });
+  await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  await hash(page, '#/native-spread');
+  assert.equal(await quantity.inputValue(), '');
+
+  await quantity.fill('0.041');
+  await logs.click();
+  await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  await nativeTab.click({ button: 'middle' });
+  await nativeTab.waitFor({ state: 'detached' });
+  await hash(page, '#/native-spread');
+  assert.equal(await quantity.inputValue(), '', '中键关闭非当前标签也丢弃草稿');
+
+  await page.setViewportSize(mobile);
+  await button('自动开平仓').click();
+  await button('金额梯度').click();
+  await page.getByLabel('第 1 档累计 U').fill('1234');
+  await hash(page, '#/logs');
+  await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  await hash(page, '#/native-spread');
+  assert.equal(await page.getByLabel('第 1 档累计 U').inputValue(), '1234');
+  await layout(page, '390-tab-return');
+  await page.reload();
+  assert.equal(await quantity.inputValue(), '');
+  assert.deepEqual(posts, [], '切回仅恢复输入，不自动发起预览或交易');
+});
+
+test('原生跨所等账户返回再恢复，晚到的外壳状态不重置输入，账户变化和失权后清空', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const shellState = { generation: 1, transport: 'simulated', modules: { nativeSpread: true }, monitor: null };
+  const site = await serve(t, () => ({ shell: () => shellState }));
+  const page = await openPage(t, browser, site, viewport);
+  const shell = await nextRequest(page, '**/api/shell');
+  let accountId = '***1234';
+  await page.route('**/api/native-spread/state', route => {
+    const current = portfolio('0', []);
+    current.accounts[0].accountId = accountId;
+    return json(route, { venues, rules: [], portfolio: current, jobs: [], transport: 'simulated', error: null });
+  });
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.goto(site.origin + '/#/native-spread');
+  const quantity = page.getByLabel('每腿数量');
+  await quantity.fill('0.012');
+  await json(await shell.taken, shellState);
+  const leave = async () => {
+    await hash(page, '#/logs');
+    await page.locator('.ns-ticket').waitFor({ state: 'detached' });
+  };
+  const back = () => page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' }).click();
+  await leave();
+  const delayed = await nextRequest(page, '**/api/native-spread/state');
+  await back();
+  const pending = await delayed.taken;
+  assert.equal(await quantity.count(), 0);
+  await pending.fallback();
+  assert.equal(await quantity.inputValue(), '0.012');
+  await leave();
+  accountId = '***5678';
+  await back();
+  assert.equal(await quantity.inputValue(), '');
+  await quantity.fill('0.015');
+  await leave();
+  const denied = await nextRequest(page, '**/api/native-spread/state');
+  await back();
+  await json(await denied.taken, { message: '无权读取执行账户' }, 403);
+  await page.getByText('无权读取执行账户').waitFor();
+  await leave();
+  await back();
+  assert.equal(await quantity.inputValue(), '');
+  await quantity.fill('0.016');
+  const nextShell = await nextRequest(page, '**/api/shell');
+  shellState.generation++;
+  await json(await nextShell.taken, shellState);
+  await page.waitForFunction(() => document.querySelector('.ns-ticket input[inputmode="decimal"]')?.value === '');
+  await leave();
+  await back();
+  assert.equal(await quantity.inputValue(), '', '执行服务变化后旧参数不能写回');
 });
 
 test('原生跨所工作区定位保留委托草稿，盘口缺档与切换标的不会借用旧报价', async t => {

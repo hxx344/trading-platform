@@ -158,6 +158,7 @@ describe('standalone native accounts module & streamlined native spread page', {
 
     const okxLink = page.getByRole('link', { name: '去配置 OKX 账户' });
     await okxLink.waitFor();
+    await page.getByLabel('每腿数量').fill('0.099');
     await okxLink.click();
 
     // 2) 进入 #/native-accounts/okx，自动展开 OKX 账户配置表单
@@ -194,6 +195,8 @@ describe('standalone native accounts module & streamlined native spread page', {
     }));
     assert.equal(layout.overflow, 0, '1280 视口下交易账户页不应横向溢出');
     assert.equal(layout.inlineStyles, 0, '交易账户页不应包含内联 style=');
+    await page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' }).click();
+    assert.equal(await page.getByLabel('每腿数量').inputValue(), '', '保存或移除交易账户后不恢复旧草稿');
   });
 
   test('移动端 390×844 与 OKX 静态托管只读态：无横向溢出且禁止覆盖', async t => {

@@ -1,5 +1,6 @@
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useState } from 'react';
+import { NativeTabContext } from './native-tab-draft.ts';
 import { VENUES, VENUE_NAMES, type CexVenue, type Venue } from '../../../src/contracts.ts';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -115,12 +116,14 @@ export default function NativeAccountsPage({ focusVenue, onExpired }: { focusVen
     }
   }, [dialog, refreshDesk, refreshCex, refreshVar, refreshHl, refreshOkx, refreshAster, refreshBitget, refreshGate, refreshLighter, refreshRhLighter, refreshHlXyz]);
 
+  const nativeTab = useContext(NativeTabContext);
   const onAccountChanged = useCallback(() => {
+    if (nativeTab) nativeTab.draft = null;
     void refreshAll();
     void api('/api/native-spread/refresh', { body: {}, timeoutMs: 25_000 })
       .then(() => { if (dialog.isAlive()) void refreshDesk(); })
       .catch(() => {});
-  }, [dialog, refreshAll, refreshDesk]);
+  }, [dialog, refreshAll, refreshDesk, nativeTab]);
 
   const boundVenues = desk.data?.venues ?? [];
   const varInfo = varSessionRes.data;

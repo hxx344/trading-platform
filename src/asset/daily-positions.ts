@@ -110,7 +110,10 @@ function usdRate(currency: string | null, rows: BalanceRow[], scope: SnapshotSco
 const scopeKey = (scope: Pick<SnapshotScope, 'exchange' | 'account' | 'generation' | 'scope'>) => JSON.stringify([scope.exchange, scope.account, scope.generation, scope.scope]);
 const knownSum = (values: (number | null)[]) => values.some(value => value !== null) ? cents(values.reduce<number>((sum, value) => sum + (value ?? 0), 0)) : null;
 
-const lagging = (cycle: SnapshotCycle, at: string) => !cycle.updatedAt || Date.parse(at) - Date.parse(cycle.updatedAt) > CYCLE_MAX_LAG;
+function lagging(cycle: SnapshotCycle, at: string): boolean {
+  const age = cycle.updatedAt ? Date.parse(at) - Date.parse(cycle.updatedAt) : NaN;
+  return !(age >= 0 && age <= CYCLE_MAX_LAG);
+}
 function cashFlow(previous: SnapshotPosition | undefined, current: SnapshotPosition | undefined, previousAt: string, currentAt: string): number | null {
   const before = previous?.cycle, after = current?.cycle;
   if (!current || !after?.since || after.net === null || after.status === 'loading' || after.status === 'unavailable' || lagging(after, currentAt)) return null;

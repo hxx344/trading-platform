@@ -44,7 +44,7 @@ type ReadPositions = (credentials: Credentials, scope: string, signal: AbortSign
 type ReadFills = (credentials: Credentials, scope: string, request: FillsRequest, options: { signal: AbortSignal; fetcher: Fetcher; history: AccountHistory; verify: (fill: ReadFill) => void }) => Promise<ReadFill[]>;
 type Entry = {
   market: FillMarket; revision: string; scope: FillsScope; raw: ReadFill[]; touchedAt: number; retryAt: number; cursor: number | null;
-  historyCursor: number | null; cacheInvalidated?: boolean; restorePending?: boolean;
+  historyCursor: number | null; retryStartedAt?: number; cacheInvalidated?: boolean; restorePending?: boolean;
   snapshotOkAt?: number; snapshotHealthy?: boolean; pending?: Promise<void>; abort?: AbortController;
   timer?: ReturnType<typeof setTimeout>; retryScheduled: boolean; automaticRetries: number;
 };
@@ -148,14 +148,19 @@ export function createFillsService(options: FillsServiceOptions = {}) {
     if (historyPermission(database(), account, revision) !== 'verified') return null;
     const slot = slotOf(market, id);
     try {
-      const row = database()?.prepare('SELECT data FROM fill_cache WHERE account = ? AND scope = ? AND revision = ?').bind(account, slot, revision).get<{ data: string }>();
+      const row = database()?.prepare('SELECT data, updated_at FROM fill_cache WHERE account = ? AND scope = ? AND revision = ?').bind(account, slot, revision).get<{ data: string; updated_at: number }>();
       if (!row) return null;
       const stored = parseStored(row.data, id);
+      if (stored && row.updated_at > now()) stored.retryAt = 0;
       if (!stored) forget(database, account, slot, revision);
       return stored;
     } catch { return null; }
   }
   function expireFutureSnapshot(entry: Entry, tick: number) {
+    if (entry.retryStartedAt !== undefined && entry.retryStartedAt > tick) {
+      entry.retryAt = tick;
+      entry.retryStartedAt = undefined;
+    }
     if (entry.scope.status !== 'live' || !entry.scope.fetchedAt || Date.parse(entry.scope.fetchedAt) <= tick) return;
     // 只在 live 转 stale 时重排一次。失败后的退避仍然有效，历史记录与交易所时间偏差规则不变。
     entry.scope.status = 'stale';
@@ -284,7 +289,9 @@ export function createFillsService(options: FillsServiceOptions = {}) {
           if (!valid()) throw new Error(FILLS_FAILED);
           // The real observation anchors older windows; the newest history query has no local upper bound.
           const lookback = snapshotAt - CYCLE_LOOKBACK_MS;
-          const start = Math.max(lookback, entry.historyCursor === null ? lookback : Math.min(entry.historyCursor, snapshotAt) - HISTORY_OVERLAP);
+          // A backwards move opens an uncovered interval on the left. The normal tail overlap cannot fill it.
+          const start = entry.historyCursor === null || entry.historyCursor > snapshotAt
+            ? lookback : Math.max(lookback, entry.historyCursor - HISTORY_OVERLAP);
           const history = accountHistory(database, account.key, entry.revision, entry.scope.id, valid, generation);
           const known = new Map(entry.raw.filter(fill => Date.parse(fill.time) >= lookback).map(fill => [fill.id, fill]));
           const verify = (fill: ReadFill) => { verifyFill(known.get(fill.id), fill); known.set(fill.id, fill); };
@@ -322,7 +329,8 @@ export function createFillsService(options: FillsServiceOptions = {}) {
         // Only the presentation replay waits for a trustworthy snapshot; retries reuse the stored raw rows.
         entry.historyCursor = snapshotAt; entry.cacheInvalidated = false;
         if (!replayed.skew && positions !== null) entry.cursor = snapshotAt;
-        entry.retryAt = now() + (replayed.skew ? SKEW_RETRY : positions === null ? RETRY : TTL);
+        entry.retryStartedAt = now();
+        entry.retryAt = entry.retryStartedAt + (replayed.skew ? SKEW_RETRY : positions === null ? RETRY : TTL);
         entry.retryScheduled = replayed.skew && entry.automaticRetries < MAX_AUTO_RETRIES;
         if (entries.get(key) === entry && !abort.signal.aborted) save(database, account, entry);
       } catch (error) {
@@ -342,13 +350,17 @@ export function createFillsService(options: FillsServiceOptions = {}) {
         if (entries.get(key) === entry && still) {
           entry.scope = { ...entry.scope, status: error instanceof FillConflict ? 'error' : entry.scope.fetchedAt ? 'stale' : 'error',
             error: error instanceof FillConflict ? CONFLICT : FILLS_FAILED };
-          entry.retryAt = now() + RETRY;
+          entry.retryStartedAt = now();
+          entry.retryAt = entry.retryStartedAt + RETRY;
           // A later transport failure must not resurrect a cache invalidated by a content conflict.
           if (!entry.cacheInvalidated) save(database, account, entry);
         }
       } finally { clearTimeout(timer); if (onAbort) abort.signal.removeEventListener('abort', onAbort); }
     }).catch(() => {
-      if (generation.current() && entries.get(key) === entry) { entry.scope.status = entry.scope.fetchedAt ? 'stale' : 'error'; entry.scope.error = FILLS_FAILED; entry.retryAt = now() + RETRY; }
+      if (generation.current() && entries.get(key) === entry) {
+        entry.scope.status = entry.scope.fetchedAt ? 'stale' : 'error'; entry.scope.error = FILLS_FAILED;
+        entry.retryStartedAt = now(); entry.retryAt = entry.retryStartedAt + RETRY;
+      }
     }).finally(() => {
       entry.pending = undefined; entry.abort = undefined; jobs.delete(job);
       entry.scope.refreshing = entry.retryScheduled;

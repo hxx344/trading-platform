@@ -500,6 +500,15 @@ test('an exchange row with offsetting account moves stays visible', () => {
   assert.deepEqual(day.sources[0].details.map(item => item.change), [-20, 20]);
 });
 
+test('时钟回拨后每日归因不得纳入未来的周期现金流', () => {
+  const since = '2026-10-10T00:00:00.000Z';
+  const previous = capture('2026-10-21T15:00:00.000Z', [leg('CLUSDT', 'long', '10', '100', { since, net: '1' })]);
+  const current = capture('2026-10-22T15:00:00.000Z', [leg('CLUSDT', 'long', '10', '50', { since, net: '8', updatedAt: '2026-10-22T16:00:00.000Z' })]);
+  const [held] = legs(previous, current).positions;
+  assert.equal(held.cashFlowChange, null);
+  assert.equal(held.partial, true);
+});
+
 test('a stalled cycle summary is not mixed with fresh unrealized PnL', () => {
   const since = '2026-10-10T00:00:00.000Z';
   const previous = capture('2026-10-21T15:00:00.000Z', [leg('CLUSDT', 'long', '10', '100', { since, net: '0' })]);

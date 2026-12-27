@@ -418,6 +418,33 @@ test('exchange scopes refresh every 5 s, Variational and Lighter RH every 30 s',
   assert.deepEqual(await cycle(25_000), ['okx', 'rh-lighter', 'variational']);
 });
 
+for (const delayed of [false, true]) {
+  test(`持仓不变也不得沿用未来的周期金额，迟到回包=${delayed}`, async t => {
+    const f = fixture(); t.after(() => f.database.close()); await f.save();
+    let clock = at;
+    const started = deferred<void>(), release = deferred<void>();
+    const held = [{ ...position('BTCUSDT', 'long', '2', 'BTC'), pnlCurrency: 'USDT' }];
+    const service = createPositionsService({ now: () => clock, read: async (_c, id) => id === 'um' ? held : [], cycle: async (_c, _scope, request) => {
+      const old = request.snapshotAt === at;
+      if (old && delayed) { started.resolve(); await release.promise; }
+      return { status: 'complete', since: new Date(at - 7_200_000).toISOString(), closedQuantity: '1', closePrice: '100',
+        realizedPnl: '1', fees: '0', funding: old ? '7' : '2', net: old ? '8' : '3', currency: 'USDT', note: null, updatedAt: new Date(request.snapshotAt).toISOString() };
+    } });
+    t.after(() => { release.resolve(); service.close(); });
+    const read = async () => scope(await service.read(() => f.database, f.unseal)).positions[0]?.cycle;
+    const daily = () => service.peek(f.database).find(item => item.scope === 'um')?.positions[0]?.cycle;
+    await service.read(() => f.database, f.unseal, { wait: true });
+    if (delayed) await started.promise;
+    else { await service.idle(); assert.equal((await read())?.net, '8'); }
+    clock -= 3_600_000;
+    assert.notEqual(daily()?.net, '8');
+    assert.notEqual((await read())?.net, '8');
+    release.resolve(); await service.idle();
+    assert.equal((await read())?.net, '3');
+    assert.equal(daily()?.net, '3');
+  });
+}
+
 test('cycle summaries load in the background, stay cached by side and quantity, and retry after failures', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save(); let clock = at;
   let held = [{ ...position('BTCUSDT', 'long', '2', 'BTC'), pnlCurrency: 'USDT' }];

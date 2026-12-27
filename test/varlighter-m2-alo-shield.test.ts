@@ -2231,6 +2231,144 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
+  for (const path of ['夹在两笔间', '先到', '查无', '已有少量', '首次写失败', '聚合在先', '早于开仓'] as const) {
+    test(`首仓回补交接：ADL ${path}，不能按未减仓整单对冲`, async () => {
+      let shards: Record<number, number> = { 101: 0, 102: 0 };
+      const rig = createLiveTestRig({ hedgeAccountIndices: () => [101, 102], readHedgeShardPositions: async () => shards });
+      try {
+        const prior = path === '已有少量' ? 0.1 : 0;
+        await open(rig, prior ? [prior] : []);
+        const placed = rig.placedAloCalls[0]!, t = rig.now();
+        rig.advanceClock(100);
+        const entry = (n: number, sz: number) => parseHlUserFillItem({
+          tid: 95850 + n, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(placed.order.limit),
+          sz: String(sz), side: 'B', time: t + n,
+        }, rig.now())!;
+        const event = { ...adlFill(rig, 0.2), tid: 95890, time: t + (path === '早于开仓' ? -50 : 20) };
+        const start = entry(10, 0.5), end = entry(30, 0.5 - prior);
+        const fills = path === '先到' ? [event, end, start] : [start, event, end];
+        rig.setFetchFillsImpl(async () => ({ fills, complete: true, truncated: false, pages: 1, error: null }));
+        const confirmed = async (): Promise<OrderStatusInspect> => ({
+          kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: 1, origQty: 1,
+          oid: 50001, placeChainAt: t, statusChainAt: t + 30, note: '同号全成',
+        });
+        rig.setQueryStatusImpl(confirmed);
+        const fault = interruptWrites(rig, s => path === '首次写失败' && s.adlIncidents.length > 0);
+        if (path === '查无') {
+          rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '撤后查无' }));
+          rig.binanceQuotes.set('NVDAUSDT', {
+            bid: 198.5, ask: 198.6, bidQty: 5, askQty: 90, at: rig.now(), src: rig.now() - 2,
+          });
+          rig.engine.tick();
+        } else if (path === '聚合在先') {
+          const order = parseHlOrderUpdateItem({
+            status: 'open', statusTimestamp: rig.now(),
+            order: { oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', side: 'B', limitPx: String(placed.order.limit), origSz: '1', sz: '0.5' },
+          }, rig.now())!;
+          const delayed = pauseRequest();
+          rig.setFetchFillsImpl(async () => {
+            await delayed.wait();
+            return { fills, complete: true, truncated: false, pages: 1, error: null };
+          });
+          const reading = rig.engine.reconcileLive({ openOrders: [{ ...order, tif: 'Alo', timestamp: rig.now() }] });
+          await delayed.waiting;
+          try {
+            rig.engine.tick();
+            await rig.engine.onHlOrderUpdate(order);
+            assert.deepEqual(rig.hedgeIocCalls, [], '读取期间定时器和私有流不能抢发');
+          } finally { delayed.release(); }
+          await reading;
+        } else await rig.engine.onHlPrivateReconnected({ disconnectedSince: t });
+        await rig.engine.waitLiveIdle();
+        const sent = () => rig.hedgeIocCalls.map(c => c.order.qty);
+        if (path === '早于开仓') {
+          assert.deepEqual(sent(), [1]);
+          assert.equal(snapshot(rig).adlIncidents.length, 0);
+          return;
+        }
+        if (path === '首次写失败') {
+          assert.ok(fault.count >= 1);
+          assert.deepEqual(sent(), []);
+          fault.restored = true;
+        }
+        rig.setQueryStatusImpl(confirmed);
+        await rig.engine.reconcileLive();
+        await rig.engine.waitLiveIdle();
+        assert.deepEqual(sent(), prior ? [prior] : []);
+        const saved = snapshot(rig), o = saved.orders[0]!;
+        assert.deepEqual([o.cumFilledQty, o.hedgedQty, o.slowTerminal], [1, prior, true]);
+        assert.deepEqual(saved.adlIncidents.map(i => [i.status, i.reducedQty, i.attempts]), [['manual_review', 0, 0]]);
+        assert.equal(saved.positions[0]?.qty ?? 0, prior);
+        assert.ok(saved.attentionByPair[pairKey]);
+        rig.engine.close();
+        const reboot = rig.buildEngine();
+        try {
+          await reboot.reconcileLive();
+          assert.deepEqual(sent(), prior ? [prior] : []);
+          assert.equal(snapshot(rig).adlIncidents.length, 1);
+          rig.setReadSlowPosImpl(async () => ({ qty: 0.8, at: rig.now() }));
+          await assert.rejects(reboot.clearLiveAttention(pairKey), { code: 'unhedged_position' });
+          rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+          shards = { 101: 1, 102: -1 };
+          await assert.rejects(reboot.clearLiveAttention(pairKey), /分片/);
+          shards = { 101: 0, 102: 0 };
+          await reboot.clearLiveAttention(pairKey);
+          assert.deepEqual(snapshot(rig).orders, []);
+          const archived = rig.store.makerOrdersRecent(0, rig.now(), pairKey, 10)[0]!;
+          assert.deepEqual([archived.filledQty, archived.hedgedQty], [1, prior]);
+        } finally { reboot.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
+
+  test('旧平仓交接：原号仅确认 0.2 时不得按快照 0.4 扣仓，后续证实增量只交接一次', async () => {
+    const rig = createLiveTestRig();
+    try {
+      await open(rig);
+      const close = await quoteClose(rig);
+      const first = parseHlUserFillItem({
+        tid: 97121, oid: 50002, cloid: close.cloid, coin: 'io:NVDA', px: String(close.order.limit),
+        sz: '0.2', side: 'A', time: rig.now(), dir: 'Close Long', startPosition: '1',
+      }, rig.now())!;
+      await rig.engine.onHlUserFill(first);
+      await rig.engine.waitLiveIdle();
+      rig.engine.close();
+      const seeded = snapshot(rig), o = seeded.orders[0]!;
+      assert.deepEqual([o.cumFilledQty, o.hedgedQty, seeded.positions[0]?.qty], [0.2, 0.2, 0.8]);
+      delete o.tidFilledQty;
+      delete o.tidQuoteSum;
+      o.cumFilledQty = 0.4;
+      seeded.attentionByPair[pairKey] = 'ADL 待核';
+      seeded.adlIncidents.push(Object.assign({ status: 'manual_review', attempts: 0, reducedQty: 0 }, {
+        id: 'adl-previous', pairKey, slowVenue: 'entropy', hedgeVenue: 'lighter', symbol: 'NVDA', tid: 97122,
+        adlQty: 0.2, remainingQty: 0.2, tier: 1, note: 'ADL 待核', at: rig.now(),
+      }));
+      rig.store.setState(MAKER_LIVE_STATE_KEY, seeded, rig.now());
+      let qty = 0.2;
+      rig.setQueryStatusImpl(async () => ({
+        kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+        filledQty: qty, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '撤余',
+      }));
+      rig.setFetchFillsImpl(async () => ({
+        fills: qty === 0.2 ? [first] : [first, { ...first, tid: 97123 }], complete: true, truncated: false, pages: 1, error: null,
+      }));
+      const reboot = rig.buildEngine();
+      try {
+        await reboot.reconcileLive();
+        const conflict = snapshot(rig);
+        assert.deepEqual([conflict.positions[0]?.qty, conflict.orders[0]?.manualSlowClosedQty ?? 0], [0.8, 0]);
+        assert.ok(conflict.orders[0]?.fillCheckPending);
+        qty = 0.4;
+        rig.advanceClock(2000);
+        await reboot.reconcileLive();
+        await reboot.reconcileLive();
+        const checked = snapshot(rig);
+        assert.deepEqual([checked.positions[0]?.qty, checked.orders[0]?.manualSlowClosedQty], [0.6, 0.2]);
+        assert.deepEqual(rig.hedgeIocCalls.map(c => c.order.qty), [1, 0.2]);
+      } finally { reboot.close(); }
+    } finally { rig.cleanup(); }
+  });
+
   for (const reverse of [true, false]) {
     test(`断线 ADL 归属：同一原号较早的开仓成交迟到，回放${reverse ? '先见 ADL' : '先见成交'}仍计入本仓`, async () => {
       const rig = createLiveTestRig();

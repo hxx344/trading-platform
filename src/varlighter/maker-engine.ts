@@ -818,6 +818,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   const pairActionLocks = new Set<string>();
   const hedgeLoopPromises = new Map<string, Promise<void>>();
   const fillCheckRevisions = new WeakMap<LiveManagedOrder, number>();
+  const openingWindowReads = new WeakMap<LiveManagedOrder, number>();
   const adlLoopPromises = new Map<string, Promise<void>>();
   const liveEmergencyRetries = new Map<string, { count: number; lastAt: number }>();
   const lastHedgeFillAtByMarket = new Map<string, number>();
@@ -1646,8 +1647,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       && (hasUnresolvedAdl(order.record.pairKey) || Boolean(order.manualSlowClosedQty));
   }
 
+  function requiresAdlHandoff(order: LiveManagedOrder): boolean {
+    return requiresCloseHandoff(order) || (order.record.role === 'open'
+      && liveState.adlIncidents.some(i => i.pairKey === order.record.pairKey && i.status === 'manual_review'));
+  }
+
   function canSettleLiveOrder(managed: LiveManagedOrder, manual = false): boolean {
-    if (!manual && requiresCloseHandoff(managed)) return false;
+    if (!manual && requiresAdlHandoff(managed)) return false;
     // 人工处置已在解除入口逐笔核实。允许归档并不增加交易所原号的实际成交。
     return managed.slowTerminal && !managed.fillCheckPending && !managed.unverifiedLegacyFill && managed.inFlightHedge === null
       && (manual || managed.cumFilledQty - managed.hedgedQty <= QTY_EPS);
@@ -2244,6 +2250,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   function recordUnpairedClose(managed: LiveManagedOrder): boolean {
+    // 旧快照可能把逐笔和累计相加。反证补存不能把未核实的差额变成本地已减仓。
+    if (managed.unverifiedLegacyFill) return false;
     const { pairKey } = managed.record;
     const credited = managed.manualSlowClosedQty ?? 0;
     const delta = roundNear(managed.cumFilledQty - managed.hedgedQty - credited, LIVE_FILL_DECIMALS);
@@ -2260,8 +2268,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return true;
   }
 
-  function saveCloseTerminal(managed: LiveManagedOrder): boolean {
-    if (!requiresCloseHandoff(managed)) return true;
+  function saveHandoffTerminal(managed: LiveManagedOrder): boolean {
+    if (!requiresAdlHandoff(managed)) return true;
     return saveHedgeProgress(managed.record);
   }
 
@@ -2279,6 +2287,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function blockNewHedge(managed: LiveManagedOrder): boolean {
     if (managed.unverifiedLegacyFill) return true;
     const { pairKey, role } = managed.record;
+    if (role === 'open' && (openingWindowReads.has(managed) || requiresAdlHandoff(managed))) return true;
     if (role === 'close' && (hasUnresolvedAdl(pairKey) || managed.manualSlowClosedQty)) {
       if (recordUnpairedClose(managed)) saveHedgeProgress(managed.record);
       return true;
@@ -2687,6 +2696,53 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return { complete: complete && unchanged, qty };
   }
 
+  /** 同一开仓单可能同时读重连和查无窗口。读回前只准核快腿原号，避免定时器先按聚合量发新号。 */
+  function holdOpeningHedges(orders: Iterable<LiveManagedOrder>): () => void {
+    const opening = [...orders].filter(o => o.record.role === 'open');
+    for (const o of opening) openingWindowReads.set(o, (openingWindowReads.get(o) ?? 0) + 1);
+    return () => {
+      for (const o of opening) {
+        const active = openingWindowReads.get(o)! - 1;
+        if (active) openingWindowReads.set(o, active);
+        else openingWindowReads.delete(o);
+      }
+    };
+  }
+
+  /** 首笔快腿确认前，本地还没有足额持仓可承接 ADL。整窗预检，不能把事件截到旧仓量或猜净量发单。 */
+  function handOffOpeningAdls(order: LiveManagedOrder, fills: readonly HlUserFillEvent[], measured: number): void {
+    const { pairKey, role, side } = order.record;
+    if (role !== 'open' || Math.max(order.cumFilledQty, measured) <= order.hedgedQty + QTY_EPS
+      || liveOrdersByCloid.get(order.cloid) !== order || accountIdOf(order.slowVenue) !== order.slowAccountId) return;
+    const pos = livePositionsByPair.get(pairKey);
+    const entryAt = order.firstSlowFillAt;
+    const events = new Map<number, HlUserFillEvent>();
+    for (const fill of fills) {
+      if (!fill.isAdl || fill.isSnapshot || fill.slowVenue !== order.slowVenue || fill.coin !== order.slowCoin
+        || fill.side === side || !(fill.adlReducedQty > QTY_EPS) || liveState.processedAdlTids.includes(fill.tid)
+        || (entryAt !== undefined && Number.isSafeInteger(fill.time) && fill.time > 0 && fill.time < entryAt)) continue;
+      events.set(fill.tid, fill);
+    }
+    if (!events.size) return;
+    const total = [...events.values()].reduce((sum, event) => sum + event.adlReducedQty, 0);
+    if (pos && pos.side === side && pos.qty >= total - QTY_EPS) return;
+    const note = '开仓成交与慢腿 ADL 重叠，本地仓位不足以核对减仓归属，保留原号，请人工核实双腿及分片';
+    for (const fill of events.values()) {
+      markAdlProcessed(fill.tid);
+      liveState.adlIncidents.push({
+        id: `adl-${fill.slowVenue}-${fill.tid}`, pairKey, slowVenue: order.slowVenue,
+        hedgeVenue: order.hedgeVenue, symbol: fill.symbol, tid: fill.tid,
+        adlQty: fill.adlReducedQty, remainingQty: fill.adlReducedQty, reducedQty: 0,
+        attempts: 0, tier: 1, status: 'manual_review', note, at: fill.receivedAt,
+      });
+    }
+    if (pos) pos.attentionReason = note;
+    order.record.note = note;
+    liveState.attentionByPair[pairKey] = note;
+    saveHedgeProgress(order.record);
+    pushLiveEvent(pairKey, note, now());
+  }
+
   /** 同一原号的明细先归并，最后一行到达后再核单和对冲。中途 ADL 仍先接管已见平仓增量。 */
   async function replaySlowFillWindow(
     result: HlUserFillsWindowResult, revisions: ReadonlyMap<LiveManagedOrder, number | undefined>, venue: CanonicalMakerSlowVenue, target?: LiveManagedOrder,
@@ -2733,6 +2789,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
       inspected.set(order, checked);
       // 历史可能先返回 ADL，再返回更早的一笔开仓。仅预读源时，不提前记账。
       if (checked) for (const fill of checked.unique.values()) rememberSlowEntry(order, fill);
+    }
+    const adls = result.fills.filter(f => f.isAdl && !f.isSnapshot && f.slowVenue === venue);
+    if (adls.length) for (const order of revisions.keys()) {
+      handOffOpeningAdls(order, adls, inspected.get(order)?.qty ?? 0);
     }
     let measurement = { complete: complete && (!target || revisions.get(target) === fillCheckRevisions.get(target)), qty: 0 };
     for (const [i, fill] of result.fills.entries()) {
@@ -2946,7 +3006,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (outcome.kind === 'rejected') {
         if (managed.cumFilledQty > QTY_EPS) {
           managed.slowTerminal = true;
-          if (!saveCloseTerminal(managed)) return;
+          if (!saveHandoffTerminal(managed)) return;
           await runOrderHedgeLoop(managed);
           return;
         }
@@ -2993,7 +3053,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
         applyAggregateFillFloor(managed, outcome.filledQty, outcome.avgPrice ?? managed.record.quotePrice, outcome.ackAt ?? ackAt);
         managed.slowTerminal = true;
-        if (!saveCloseTerminal(managed)) return;
+        if (!saveHandoffTerminal(managed)) return;
         await runOrderHedgeLoop(managed);
         finalizeLiveOrderIfSettled(managed, ackAt);
         return;
@@ -3080,7 +3140,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (!statusOut.working) {
           managed.slowTerminal = true;
           managed.record.cancelTotalMs = Math.max(0, ackAt - (managed.record.cancelReqAt ?? ackAt));
-          if (!saveCloseTerminal(managed)) return;
+          if (!saveHandoffTerminal(managed)) return;
           await runOrderHedgeLoop(managed);
           finalizeLiveOrderIfSettled(managed, ackAt);
           return;
@@ -3174,7 +3234,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return;
       }
       managed.slowTerminal = true;
-      if (!saveCloseTerminal(managed)) return;
+      if (!saveHandoffTerminal(managed)) return;
       await runOrderHedgeLoop(managed);
       finalizeLiveOrderIfSettled(managed, now());
       return;
@@ -3191,13 +3251,17 @@ export function createMakerEngine(options: MakerEngineOptions) {
       let matchedWindowQty = 0;
       if (options.live?.fetchSlowFillsWindow) {
         const revisions = new Map([[managed, fillCheckRevisions.get(managed)]]);
-        const fillsRes = await options.live.fetchSlowFillsWindow({
-          venue: managed.slowVenue,
-          startTime: Math.max(0, managed.record.createdAt - 5_000),
-          endTime: now() + 5_000,
-          knownOwnCloids: knownOwnCloids(),
-          signal: liveSignalFor(),
-        }).catch(() => null);
+        const release = holdOpeningHedges(revisions.keys());
+        let fillsRes;
+        try {
+          fillsRes = await options.live.fetchSlowFillsWindow({
+            venue: managed.slowVenue,
+            startTime: Math.max(0, managed.record.createdAt - 5_000),
+            endTime: now() + 5_000,
+            knownOwnCloids: knownOwnCloids(),
+            signal: liveSignalFor(),
+          }).catch(() => null);
+        } finally { release(); }
         if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (fillsRes) {
           const measured = await replaySlowFillWindow(fillsRes, revisions, managed.slowVenue, managed);
@@ -3340,7 +3404,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             if (ord.oid !== null) managed.oid = ord.oid;
             const filled = Math.max(0, ord.origSz - ord.remainingSz);
             applyAggregateFillFloor(managed, filled, ord.limitPx, nowMs);
-            if (managed.cumFilledQty > managed.hedgedQty + QTY_EPS) {
+            if (managed.record.role === 'close' && managed.cumFilledQty > managed.hedgedQty + QTY_EPS) {
               await runOrderHedgeLoop(managed);
             }
           }
@@ -3361,13 +3425,17 @@ export function createMakerEngine(options: MakerEngineOptions) {
           const revisions = new Map([...liveOrdersByCloid.values()]
             .filter(o => o.slowVenue === venue)
             .map(o => [o, fillCheckRevisions.get(o)] as const));
-          const res = await options.live.fetchSlowFillsWindow({
-            venue,
-            startTime: Math.max(0, earliestOrderAt - 5_000),
-            endTime: now() + 5_000,
-            knownOwnCloids: knownOwnCloids(),
-            signal: liveSignalFor(),
-          }).catch(() => null);
+          const release = holdOpeningHedges(revisions.keys());
+          let res;
+          try {
+            res = await options.live.fetchSlowFillsWindow({
+              venue,
+              startTime: Math.max(0, earliestOrderAt - 5_000),
+              endTime: now() + 5_000,
+              knownOwnCloids: knownOwnCloids(),
+              signal: liveSignalFor(),
+            }).catch(() => null);
+          } finally { release(); }
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
           await replaySlowFillWindow(res, revisions, venue);
@@ -3452,6 +3520,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     options.onConfigOrStateChanged();
   }
 
+  function markAdlProcessed(tid: number): void {
+    liveState.processedAdlTids.push(tid);
+    while (liveState.processedAdlTids.length > PROCESSED_ADL_TIDS_LIMIT) liveState.processedAdlTids.shift();
+  }
+
   async function handleHlAdlFill(fill: HlUserFillEvent, replayed = false): Promise<void> {
     if (!fill.isAdl || !(fill.adlReducedQty > QTY_EPS)) return;
     if (liveState.processedAdlTids.includes(fill.tid)) return;
@@ -3470,10 +3543,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       && e.accountId === accountIdOf(fill.slowVenue));
     if (entry && fill.time < entry.at) return;
     const uncertainEntry = replayed && (!entry || !Number.isSafeInteger(fill.time) || fill.time === entry.at);
-    liveState.processedAdlTids.push(fill.tid);
-    while (liveState.processedAdlTids.length > PROCESSED_ADL_TIDS_LIMIT) {
-      liveState.processedAdlTids.shift();
-    }
+    markAdlProcessed(fill.tid);
 
     const parsedPair = parseMakerPairKey(matchedPos.pairKey);
     const hedgeSymbol = parsedPair?.hedgeSymbol ?? matchedPos.symbol;
@@ -5392,8 +5462,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
         for (const ord of pairOrders) {
           const inflight = ord.inFlightHedge;
-          if (inflight && ord.record.role === 'close' && (hasUnresolvedAdl || ord.manualSlowClosedQty)) {
-            throw new VarLighterError(409, 'inflight_hedge_unverified', '平仓与 ADL 并发，须先按快腿原号核清后再解除关注');
+          if (inflight && (hasUnresolvedAdl || ord.manualSlowClosedQty)) {
+            throw new VarLighterError(409, 'inflight_hedge_unverified', '委托与 ADL 并发，须先按快腿原号核清后再解除关注');
           }
           if (inflight?.status === 'unknown') {
             if (inflight.absenceBlocked || inflight.observedFilledQty) {
@@ -5425,7 +5495,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }
         }
 
-        const handoff = pairOrders.find(requiresCloseHandoff);
+        const handoff = pairOrders.find(requiresAdlHandoff);
         if (pairOrders.some(o => requiresCloseHandoff(o)
           && Math.abs(o.cumFilledQty - o.hedgedQty - (o.manualSlowClosedQty ?? 0)) > QTY_EPS)) {
           throw new VarLighterError(409, 'close_quantity_unresolved', '平仓原号待交接量尚未核清，请保留人工关注');

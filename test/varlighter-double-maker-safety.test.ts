@@ -381,6 +381,33 @@ test('撤单超过 1 分钟仍未完成会告警，撤成后消失', async () =>
   assert.deepEqual(alertKinds(h), []);
 });
 
+test('配平单改价撤单没有发出、随后价格回到原位时，保留委托且不误报撤单未完成', async () => {
+  const { h, start, ctx } = harness();
+  h.ackDelay.hl = 300;
+  h.hlFillOnPlace = 5;
+  const engine = start();
+  await engine.stepPair(PAIR, ctx(4_900));
+  await engine.stepPair(PAIR, ctx());
+  const pending = () => h.state!.pairs[PAIR.pairKey]!.orders.find(order => order.purpose === 'passive_rebalance')!;
+  assert.equal(pending().status, 'resting');
+  h.cancelNotSent = true;
+  const drifted = ctx();
+  drifted.quotes[PAIR.pairKey]!.lighter = { bid: 4.5, ask: 4.51, at: h.clock };
+  await engine.stepPair(PAIR, drifted);
+  assert.notEqual(pending().cancelPendingAt, undefined);
+  await engine.stepPair(PAIR, ctx());
+  assert.equal(pending().cancelPendingAt, undefined);
+  assert.equal(h.lt.size, 1);
+});
+
+test('不同委托的身份冲突各告警一次', () => {
+  const keyOf = (reason: string) => doubleMakerAlerts({
+    nextClientId: 1,
+    pairs: { [PAIR.pairKey]: { phase: 'attention', attentionReason: reason, unhedgedSinceAt: null, orders: [] } },
+  } as unknown as DoubleMakerPersistedState, START)[0]!.key;
+  assert.notEqual(keyOf('原号对账身份冲突（#101）：方向不符'), keyOf('原号对账身份冲突（#102）：方向不符'));
+});
+
 test('待人工期间实仓继续变化，告警 key 不变', async () => {
   const { h, engine, step } = await lostLighter();
   for (let i = 0; i < 3; i++) await step(2_000);

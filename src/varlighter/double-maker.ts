@@ -635,14 +635,14 @@ export function doubleMakerAlerts(state: DoubleMakerPersistedState | null, at: n
     const lastId = st.orders.reduce((max, ord) => Math.max(max, ord.clientId), 0);
     if (st.phase === 'attention') {
       const reason = st.attentionReason ?? '原因未记录';
-      const digest = createHash('sha256').update(reason.replace(/（[^）]*）|：.*$/g, '')).digest('hex').slice(0, 10);
+      const digest = createHash('sha256').update(reason.replace(/（-?\d[\d.e+-]*）|：.*$/g, '')).digest('hex').slice(0, 10);
       out.push({ key: `dm:attention:${lastId}:${digest}:${pairKey}`, text: `【双边挂单待人工】${pairKey}：${reason}` });
     }
     if (st.phase !== 'attention' && st.unhedgedSinceAt !== null && at - st.unhedgedSinceAt >= UNHEDGED_ALERT_MS) {
       out.push({ key: `dm:unhedged:${st.unhedgedSinceAt}:${pairKey}`, text: `【双边挂单单边敞口】${pairKey}：已成交部分超过 5 分钟仍未配平，请核对双腿持仓` });
     }
     if (st.secondLegFailure && st.secondLegFailure.count >= SECOND_LEG_ALERT_COUNT) {
-      out.push({ key: `dm:second-leg:${st.secondLegFailure.since}:${pairKey}`, text: `【双边挂单第二腿挂不上】${pairKey}：连续 ${st.secondLegFailure.count} 次，已放慢开仓重试，请检查 Lighter 限额与签名` });
+      out.push({ key: `dm:second-leg:${st.secondLegFailure.since}:${pairKey}`, text: `【双边挂单第二腿挂不上】${pairKey}：连续 ${st.secondLegFailure.count} 次，已放慢开仓重试，请检查盘口时效、Lighter 限额与签名` });
     }
     for (const ord of st.orders) {
       if ((ord.status === 'resting' || ord.status === 'canceling') && ord.cancelPendingAt !== undefined && at - ord.cancelPendingAt >= UNRESOLVED_ALERT_MS) {
@@ -1366,7 +1366,10 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         if (!attention && !unresolved) continue;
         const net = computeConfirmedNetInventory(pair, st).netUnhedgedBase;
         const remaining = (ord.side === 'buy' ? 1 : -1) * (ord.qty - ord.filledQty) * (ord.leg === 'hl' ? 1 : pair.ratio ?? 1);
-        if (Math.sign(remaining) === -Math.sign(net) && Math.abs(remaining) <= Math.abs(net) + 1e-9) continue;
+        if (Math.sign(remaining) === -Math.sign(net) && Math.abs(remaining) <= Math.abs(net) + 1e-9) {
+          delete ord.cancelPendingAt;
+          continue;
+        }
       } else if (ord.purpose !== 'dual_open') {
         continue;
       }
@@ -1847,6 +1850,7 @@ export function createDoubleMakerEngine(options: DoubleMakerEngineOptions): Doub
         const sideMismatch = existing.side !== needSide;
         const qtyMismatch = Math.abs(remExisting - targetHedgeQty) > sizeStepOf(deficitMarket) + 1e-9;
         if (!sideMismatch && !qtyMismatch && driftBps < cfg.requoteDriftBps) {
+          delete existing.cancelPendingAt;
           flush();
           return cloneState(runtime).pairs[pair.pairKey]!;
         }

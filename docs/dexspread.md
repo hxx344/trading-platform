@@ -3807,7 +3807,7 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 不改变 `saveLiveIntent` 的 `synchronous=FULL` 语义。
 - 不改动前端页面，不涉及实盘探测或服务器部署；外围 `onDepth` 链 `lstat`/`sha256` 优化留待后续评估。
 
-## 97. 双边被动挂单：临发重验盘口与查无委托归档（2026-12-27，R3，回滚版本 v0.391.2）
+## 97. 双边被动挂单：临发重验盘口与查无委托归档（2026-12-27，R3，回滚版本 v0.392.1）
 
 修复 [#294](https://github.com/hxx344/trading-platform/issues/294)、[#296](https://github.com/hxx344/trading-platform/issues/296)。DEX 实盘总开关当前关闭，开启前须先升级到包含本次修复的版本。
 

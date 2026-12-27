@@ -158,6 +158,16 @@ function confirmedMakerCancel(order: Order, receipts?: MakerReceipts) {
     order.status === 'CANCELLED' && order.makerZero === 'cancel';
 }
 
+function sameRestingZero(previous: Order, current: Order) {
+  return ['NEW', 'OPEN'].includes(previous.status) && previous.status === current.status &&
+    previous.id === current.id && previous.text === current.text && previous.at === current.at &&
+    previous.venue === current.venue && intentSymbol(previous) === intentSymbol(current) &&
+    previous.tif === current.tif && previous.side === current.side && previous.reduceOnly === current.reduceOnly &&
+    (current.orderType ?? 'LIMIT') === 'LIMIT' && new D(previous.price).eq(current.price) &&
+    new D(previous.qty).eq(current.qty) && previous.filled === '0' && current.filled === '0' &&
+    previous.average === null && current.average === null;
+}
+
 function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false, receipts?: MakerReceipts) {
   const job = s.job!;
   const pair = resolvePair(job.plan);
@@ -256,8 +266,8 @@ async function resolvePendingOrder(
     !book.evidence.pendingIdentityConflict && !(client.readBackoff?.() ?? 0);
   const terminalSeen = () => events?.terminal?.text === watch.intent.text && events.terminal.id === watch.orderId;
   let consumed = false;
-  const waitForTerminal = async (ms: number) => {
-    if (!events || consumed || !canExpedite()) return pollSleep(ms);
+  const waitForTerminal = async (ms: number, sleep = pollSleep) => {
+    if (!events || consumed || !canExpedite()) return sleep(ms);
     if (terminalSeen()) { consumed = true; return; }
     await new Promise<void>((resolve, reject) => {
       const wake = () => {
@@ -266,7 +276,7 @@ async function resolvePendingOrder(
         resolve();
       };
       events.wake = wake;
-      void pollSleep(ms).then(resolve, reject);
+      void sleep(ms).then(resolve, reject);
     }).finally(() => { events.wake = undefined; });
   };
   const tryCancel = async (orderId: string) => {
@@ -291,7 +301,7 @@ async function resolvePendingOrder(
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
-    let restingId: string | undefined;
+    let resting: Order | undefined;
     const korea = book.state.job && koreaPair(resolvePair(book.state.job.plan));
     const streamed = korea || !!runtime.link;
     while (true) {
@@ -301,41 +311,65 @@ async function resolvePendingOrder(
       // If the read is inconclusive the normal stopNow path still cancels.
       const full = terminalSeen() && events?.terminal?.status === 'FILLED' && canExpedite();
       if (streamed && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
-          ((!full && book.evidence.pendingPositive) || now() >= deadline ||
-            (restingId === known && opts?.shouldStop?.() && canExpedite()))) {
+          (now() >= deadline || (!full && (book.evidence.pendingPositive ||
+            (resting?.id === known && opts?.shouldStop?.() && canExpedite()))))) {
         cancelAttempts++;
         lastCancelAt = now();
         cancelNextAt = lastCancelAt + 1000;
         if (await tryCancel(known) === 'fatal') cancelAttempts = MAX_CANCEL_ATTEMPTS;
       }
       let order: Order | null = null;
-      let lookupFailed = false;
+      let lookupFailed = false, staleCopy = false;
+      // A lookup starting after the frame already covers it, even if the
+      // original wake was suppressed by rate limiting or another interruption.
+      if (terminalSeen()) consumed = true;
       try {
-        order = await client.lookup(watch.intent, watch.orderId, watch);
+        try {
+          order = await client.lookup(watch.intent, watch.orderId, watch);
+        } catch (error) {
+          if (error instanceof OrderEvidence) {
+            if (!error.unrelated) watch.record([{}]);
+            throw error;
+          }
+          if (error instanceof ContractError) throw error;
+          lookupFailed = true;
+        }
+        if (!order && opts?.receipts) opts.receipts.uncertain = true;
+        if (order) {
+          rememberEvidence(watch, [order]);
+          if (order.terminal) {
+            const terminal = order;
+            await runtime.reads.settle(watch.intent.text, () => {
+              validateReport(book, terminal);
+              // A recovered maker has lost the in-memory reason for its cancellation.
+              const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
+              book.update(s => applyGenericTerminal(s, terminal, now(), repricing, opts?.receipts), undefined, terminal);
+            });
+            return terminal;
+          }
+          const latest = events?.terminal;
+          // Discard only a copy of the original live order superseded by a
+          // matching cancellation. Neither report settles the pending order.
+          if (latest && terminalSeen() && canExpedite() && confirmedMakerCancel(latest, opts?.receipts) &&
+              cleanMakerReport(order) && resting && sameRestingZero(resting, order) &&
+              latest.filled === '0' && latest.at > order.at && now() - latest.at < 6000 &&
+              book.state.pendingAt !== null && order.at >= book.state.pendingAt - 1000 &&
+              !book.evidence.pendingOrderRegressed) {
+            validateReport(book, latest);
+            staleCopy = true;
+          } else {
+            validateReport(book, order, 'pending', {
+              cancelLaggingOpen: streamed || Boolean(book.state.job && splitOpenPlan(book.state.job.plan) && isMakerMode(book.state.job.plan.mode)),
+            });
+            resting = { ...order };
+          }
+        }
       } catch (error) {
-        if (error instanceof OrderEvidence) {
-          if (!error.unrelated) watch.record([{}]);
-          throw error;
-        }
-        if (error instanceof ContractError) throw error;
-        lookupFailed = true;
-      }
-      if (!order && opts?.receipts) opts.receipts.uncertain = true;
-      if (order) {
-        rememberEvidence(watch, [order]);
-        if (order.terminal) {
-          await runtime.reads.settle(watch.intent.text, () => {
-            validateReport(book, order);
-            // A recovered maker has lost the in-memory reason for its cancellation.
-            const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
-            book.update(s => applyGenericTerminal(s, order, now(), repricing, opts?.receipts), undefined, order);
-          });
-          return order;
-        }
-        validateReport(book, order, 'pending', {
-          cancelLaggingOpen: streamed || Boolean(book.state.job && splitOpenPlan(book.state.job.plan) && isMakerMode(book.state.job.plan.mode)),
-        });
-        restingId = order.id;
+        // A disputed or malformed lookup is not proof the reported full fill
+        // left no remainder. Restore the deferred protective cancel, once.
+        if (full && !cancelAttempts && known && book.state.job?.pending?.text === watch.intent.text &&
+            book.state.binding?.uid === watch.uid) await tryCancel(known);
+        throw error;
       }
       const partial = Boolean(streamed && book.evidence.pendingPositive);
       const stopNow = partial || Boolean(opts?.cancelNow)
@@ -345,7 +379,7 @@ async function resolvePendingOrder(
         || book.state.job?.status !== 'running'
         || now() >= deadline;
       const knownId = order?.id ?? book.evidence.pendingId;
-      if (stopNow && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
+      if (stopNow && !staleCopy && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
           book.evidence.pendingId === knownId && !book.evidence.pendingIdentityConflict) {
         cancelAttempts++;
         lastCancelAt = now();
@@ -375,8 +409,7 @@ async function resolvePendingOrder(
       const waitStepMs = streamed && !stopNow ? Math.min(backoff, Math.max(0, deadline - now())) : backoff;
       // Stop, network failure and ordinary book noise must not spin the poller (#88).
       if (lookupFailed) await pollSleep(waitStepMs);
-      else if (stopNow || (!consumed && terminalSeen() && canExpedite())) await waitForTerminal(waitStepMs);
-      else await interruptibleSleep(waitStepMs);
+      else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);
     }
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
@@ -748,19 +781,20 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     let reprice = false, streamLost = false;
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
-    const live = () => !notRunning() && !streamLost && !!link && link === runtime.link && link.ws.alive &&
+    const observing = () => !streamLost && !!link && link === runtime.link && link.ws.alive &&
       link.job === jobId && link.binding === book.state.bindingVersion && link.ws.uid === book.state.binding?.uid &&
       link.version === initialVersion;
+    const live = () => !notRunning() && observing();
     const events: OrderEvents | undefined = link ? { live } : undefined;
     let accountChanges = 0;
     if (link) {
       link.prices.track(market, job.plan, freshMarket);
       link.notify = (channel, data) => {
         if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
-        if (!book.state.job.pending) {
-          if (channel === 'asset' || channel === 'position') accountChanges++;
-          return;
-        }
+        // Unclassified orders and trades invalidate the account just as
+        // positions and assets do, even before the first IOC is on the wire.
+        if (book.state.job.pending?.text !== intentFirst.text) accountChanges++;
+        if (!book.state.job.pending) return;
         const pending = book.state.job.pending;
         if (channel === 'position' || channel === 'asset') {
           if (pending.text === intentFirst.text && (channel === 'position' || (opening &&
@@ -786,13 +820,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
                 order.at >= book.state.pendingAt - 1000 && order.at <= now() + 1000 && now() - order.at < 6000) {
               events.terminal = order;
               events.wake?.();
-              wakePending();
             }
           } catch { /* Incomplete frames still count as evidence, never as fast confirmation. */ }
         }
         if (book.evidence.pendingPositive || book.evidence.pendingConflict || streamLost) wakePending();
       };
-      link.lost = () => { streamLost = true; wakePending(); };
+      link.lost = () => { streamLost = true; accountChanges++; wakePending(); };
       const unsubscribe = link.prices.onUpdate(event => {
         if (event === 'disconnect') { streamLost = true; wakePending(); return; }
         if ((event !== firstLeg.venue && (korea || event !== secondLeg.venue)) ||
@@ -936,9 +969,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const staleAt = (at: number, ref: number, ttl: number) =>
       !Number.isSafeInteger(at) || at <= 0 || at > ref + 1000 || ref >= at + ttl;
     const marketReadAt = now();
-    const beforeReads = accountChanges;
+    const parallel = observing();
     const quotes = readPairMarket();
-    if (plan.dividendMandate) await quotes;
+    if (!parallel) await quotes;
+    const beforeReads = accountChanges;
     const [prices, owner] = await Promise.allSettled([
       quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap),
     ]);
@@ -946,14 +980,16 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (prices.status === 'rejected') throw prices.reason;
     let hedgeMarket = prices.value;
     let hedgeAcc = owner.value;
-    if (beforeReads !== accountChanges) {
+    if (beforeReads !== accountChanges || (parallel && !observing())) {
       // A private update during the new overlap can invalidate the earlier
       // account. Re-read once after the quote, retaining the stricter limits.
       requireOwned(book.state, hedgeAcc, now());
+      if ((api.readBackoff?.() ?? 0) > 0) throw conflict('接口限频，等待复核对冲前账户');
       const version = accountChanges;
+      const watching = observing();
       const next = await api.account(undefined, openReadCheck(runtime));
       const key = secondLeg.symbol;
-      if (version !== accountChanges || next.positionVersion !== hedgeAcc.positionVersion ||
+      if (version !== accountChanges || (watching && !observing()) || next.positionVersion !== hedgeAcc.positionVersion ||
           (opening && (hedgeAcc.openBlocked || accountLevFor(next, key) !== accountLevFor(hedgeAcc, key) ||
             accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key) ||
             next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key] ||
@@ -964,6 +1000,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
     }
     const verifiedChanges = accountChanges;
+    const observed = observing();
     if (now() - marketReadAt > 2000) {
       hedgeMarket = await readPairMarket();
     }
@@ -1171,7 +1208,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
-      if (accountChanges !== verifiedChanges || now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
+      if (accountChanges !== verifiedChanges || (observed && !observing()) ||
+          now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
         || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
         throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
       }

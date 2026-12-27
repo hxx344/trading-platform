@@ -788,7 +788,7 @@ export function lighterQuantityConflict(status: string, filled: number, quote: n
   return (original !== null && (original <= 0 || filled > original))
     || (status === 'filled' && (filled <= 0 || (original !== null && filled !== original)))
     || (status === 'rejected' && filled > 0)
-    || (filled === 0 && quote !== null && quote !== 0);
+    || ((lighterFinal(status) || status === 'rejected') && filled === 0 && quote !== null && quote !== 0);
 }
 /** Lighter 明确客户端拒单码白名单（HTTP 与 WS sendTx 共用口径，排除 408/499/5xx 与内部未分类错误，L039/L212）。 */
 export const isLighterClientRejectCode = (code: number): boolean =>

@@ -452,6 +452,7 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
   - 当 `native_spread_rules` 存在未结束规则（`ended = 0`，含 `holding` / `waiting` / `review` 阶段合约锁已释放）时，移除该场所账户或切换至不同 UID / 账户模式将被拦截并返回 `409 account_busy`，防止活动规则持仓失去 L205 隔离与 ADL 基线保护。
   - 在无在途合约锁（`locks`）时，允许同一 `(venue, environment, accountId, accountMode)` 进行同 UID API Key / 会话轮换（`credentialVersion` 单调递增），规则后续分批与自动平仓采纳新凭据版本而不误抛 `native_binding` 卡入 `review`。
   - 平台 L205 与本地 L205 读取器优先按 `rule.principals[].accountKey` 锁定规则实际持仓账户，ADL 巡检亦保留并纳管活动规则持仓对的基线。
-- **影响面与待改文件**：`src/service/{native-accounts-assembly,l205-wiring,local-l205}.ts`、`src/live/venue-account-store.ts`、`src/legs/executor.ts`、`src/native-spread/{rules,adl-guard}.ts` 及 `test/{native-*,l205-*,executor*}.test.ts`。零 `executor-live.sqlite` 表结构迁移。
+  - **零迁移读路径与公开盘口单飞微缓存（R2，Perf #7a / #8a）**：`nativeStateView()` 直接复用 `executor.recentJobs(20, 'native')`（内存增量 `JobHistory` + 活跃/持锁任务合并）消除三路临时 B-Tree 排序；`JobHistory` 与 `summary-modules.ts` `oilJobCounts`、`adl-guard.ts` 的 `operations.remoteId` 与近期完结任务检查均采用内存 `rowid` 水位增量索引（零 `executor-live.sqlite` 迁移）；`details.ts` 仅对无私密数据的公开行情/盘口拉取层按 `(venue, symbol)` 增加 singleflight 与 `300 ms` 微缓存（单请求中止互不污染，失败不负缓存），各请求 `quantity` 在本地逐档精确计算 VWAP，`nativePreview` 与实盘下单继续直连实时盘口。
+- **影响面与待改文件**：`src/service/{native-accounts-assembly,l205-wiring,local-l205,summary-modules}.ts`、`src/live/venue-account-store.ts`、`src/legs/{executor,job-history}.ts`、`src/native-spread/{rules,adl-guard,executor-runtime,details}.ts` 及 `test/{native-*,l205-*,executor*}.test.ts`。零 `executor-live.sqlite` 表结构迁移。
 - **失败路径与回滚版本**：`native_spread_rules` 记录损坏或缺少标识时按 L205 fail-closed 阻断换绑/删号与跨模块同账户开仓；凭据版本回退、跨 UID 换绑或在途锁占用均返回 409；零 schema 变更，可无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
 - **范围外事项**：不修改 `src/store.ts`、前端 `web/src/*` 及 `scripts/test.ts`。

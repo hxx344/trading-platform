@@ -697,6 +697,98 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       .run(incident.id, incident.pairKey, incident.status, incident.createdAt, incident.updatedAt, JSON.stringify(incident));
   }
 
+  // Incremental zero-migration watermark indexes for operations.remoteId and jobs.updated_at (Perf #7a).
+  let opThroughRowid = 0;
+  const unsettledOpRowids = new Set<number>();
+  const remoteIdRowids = new Map<string, Set<number>>();
+  let opStmts: {
+    maxRowid: ReturnType<typeof db.prepare>;
+    unsettled: ReturnType<typeof db.prepare>;
+    byRowid: ReturnType<typeof db.prepare>;
+    delta: ReturnType<typeof db.prepare>;
+  } | null = null;
+
+  function addRemoteIdIndex(remoteId: unknown, rowid: number): void {
+    if (typeof remoteId !== 'string' || remoteId.length === 0) return;
+    let bucket = remoteIdRowids.get(remoteId);
+    if (!bucket) {
+      bucket = new Set();
+      remoteIdRowids.set(remoteId, bucket);
+    }
+    bucket.add(rowid);
+  }
+
+  function hasKnownOperationRemoteId(eventRemoteId: string): boolean {
+    if (db.isTransaction) {
+      const hit = db.prepare("SELECT json_extract(json, '$.remoteId') AS rid FROM operations WHERE json_extract(json, '$.remoteId') = ? LIMIT 1").get(eventRemoteId) as { rid: string | null } | undefined;
+      return Boolean(hit?.rid);
+    }
+    opStmts ??= {
+      maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM operations'),
+      unsettled: db.prepare("SELECT rowid, json_extract(json, '$.remoteId') AS rid FROM operations WHERE settled = 0"),
+      byRowid: db.prepare("SELECT settled, json_extract(json, '$.remoteId') AS rid FROM operations WHERE rowid = ?"),
+      delta: db.prepare("SELECT rowid, settled, json_extract(json, '$.remoteId') AS rid FROM operations WHERE rowid > ? AND rowid <= ?"),
+    };
+    const maxRowid = Number((opStmts.maxRowid.get() as { m: number }).m);
+    if (maxRowid < opThroughRowid) {
+      opThroughRowid = 0;
+      unsettledOpRowids.clear();
+      remoteIdRowids.clear();
+    }
+    for (const rid of [...unsettledOpRowids]) {
+      const row = opStmts.byRowid.get(rid) as { settled: number; rid: string | null } | undefined;
+      if (!row) {
+        unsettledOpRowids.delete(rid);
+        continue;
+      }
+      addRemoteIdIndex(row.rid, rid);
+      if (Number(row.settled) !== 0) unsettledOpRowids.delete(rid);
+    }
+    for (const row of opStmts.unsettled.all() as { rowid: number; rid: string | null }[]) {
+      const rid = Number(row.rowid);
+      unsettledOpRowids.add(rid);
+      addRemoteIdIndex(row.rid, rid);
+    }
+    if (maxRowid > opThroughRowid) {
+      const rows = opStmts.delta.all(opThroughRowid, maxRowid) as { rowid: number; settled: number; rid: string | null }[];
+      for (const row of rows) {
+        const rid = Number(row.rowid);
+        if (Number(row.settled) === 0) unsettledOpRowids.add(rid);
+        addRemoteIdIndex(row.rid, rid);
+      }
+      opThroughRowid = maxRowid;
+    }
+    const candidates = remoteIdRowids.get(eventRemoteId);
+    if (!candidates || candidates.size === 0) return false;
+    for (const rid of [...candidates]) {
+      const row = opStmts.byRowid.get(rid) as { settled: number; rid: string | null } | undefined;
+      if (row?.rid === eventRemoteId) return true;
+      candidates.delete(rid);
+    }
+    if (candidates.size === 0) remoteIdRowids.delete(eventRemoteId);
+    return false;
+  }
+
+  let jobThroughRowid = 0;
+  const openJobRowids = new Set<number>();
+  const latestSettledByLeg = new Map<string, { rowid: number; updatedAt: number }>();
+  let jobStmts: {
+    maxRowid: ReturnType<typeof db.prepare>;
+    unfinished: ReturnType<typeof db.prepare>;
+    byRowid: ReturnType<typeof db.prepare>;
+    delta: ReturnType<typeof db.prepare>;
+    boundedFallback: ReturnType<typeof db.prepare>;
+  } | null = null;
+
+  function recordSettledLeg(accountKeyVal: unknown, symbolVal: unknown, rowid: number, updatedAt: number): void {
+    if (typeof accountKeyVal !== 'string' || !accountKeyVal || typeof symbolVal !== 'string' || !symbolVal) return;
+    const key = `${accountKeyVal}\0${symbolVal}`;
+    const prev = latestSettledByLeg.get(key);
+    if (!prev || updatedAt >= prev.updatedAt) {
+      latestSettledByLeg.set(key, { rowid, updatedAt });
+    }
+  }
+
   function hasLocalExecutorActivity(symbol: string, shortKey: string, longKey: string, eventClientOrderId?: string | null, eventRemoteId?: string | null): {
     hasJob: boolean;
     hasLock: boolean;
@@ -718,20 +810,83 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const hit = db.prepare('SELECT client_order_id FROM operations WHERE client_order_id = ? LIMIT 1').get(eventClientOrderId) as { client_order_id: string } | undefined;
       if (hit) knownClientIds.add(hit.client_order_id);
     }
-    if (eventRemoteId) {
-      const hit = db.prepare("SELECT json_extract(json, '$.remoteId') AS rid FROM operations WHERE json_extract(json, '$.remoteId') = ? LIMIT 1").get(eventRemoteId) as { rid: string | null } | undefined;
-      if (hit?.rid) knownRemoteIds.add(hit.rid);
+    if (eventRemoteId && hasKnownOperationRemoteId(eventRemoteId)) {
+      knownRemoteIds.add(eventRemoteId);
     }
     return { hasJob, hasLock, knownClientIds, knownRemoteIds };
   }
 
   function hasLocalSettledJobSince(symbol: string, shortKey: string, longKey: string, sinceMs: number): boolean {
-    return Boolean(
-      db.prepare(`SELECT 1 FROM jobs WHERE final = 1 AND updated_at >= ? AND (
+    jobStmts ??= {
+      maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM jobs'),
+      unfinished: db.prepare('SELECT rowid FROM jobs WHERE final = 0'),
+      byRowid: db.prepare(`SELECT final, updated_at,
+        json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+        json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+        FROM jobs WHERE rowid = ?`),
+      delta: db.prepare(`SELECT rowid, final, updated_at,
+        json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+        json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+        FROM jobs WHERE rowid > ? AND rowid <= ?`),
+      boundedFallback: db.prepare(`SELECT 1 FROM jobs WHERE created_at >= ? AND final = 1 AND updated_at >= ? AND (
         (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
         OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
-      ) LIMIT 1`).get(sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey),
-    );
+      ) LIMIT 1`),
+    };
+    const createdFloor = sinceMs - 7 * 86_400_000;
+    if (db.isTransaction) {
+      return Boolean(jobStmts.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey));
+    }
+    const maxRowid = Number((jobStmts.maxRowid.get() as { m: number }).m);
+    if (maxRowid < jobThroughRowid) {
+      jobThroughRowid = 0;
+      openJobRowids.clear();
+      latestSettledByLeg.clear();
+    }
+    for (const rid of [...openJobRowids]) {
+      const row = jobStmts.byRowid.get(rid) as {
+        final: number; updated_at: number; a0: unknown; s0: unknown; a1: unknown; s1: unknown;
+      } | undefined;
+      if (!row) {
+        openJobRowids.delete(rid);
+        continue;
+      }
+      if (Number(row.final) !== 0) {
+        openJobRowids.delete(rid);
+        const ts = Number(row.updated_at);
+        recordSettledLeg(row.a0, row.s0, rid, ts);
+        recordSettledLeg(row.a1, row.s1, rid, ts);
+      }
+    }
+    for (const row of jobStmts.unfinished.all() as { rowid: number }[]) {
+      openJobRowids.add(Number(row.rowid));
+    }
+    if (maxRowid > jobThroughRowid) {
+      const rows = jobStmts.delta.all(jobThroughRowid, maxRowid) as {
+        rowid: number; final: number; updated_at: number; a0: unknown; s0: unknown; a1: unknown; s1: unknown;
+      }[];
+      for (const row of rows) {
+        const rid = Number(row.rowid);
+        if (Number(row.final) === 0) {
+          openJobRowids.add(rid);
+        } else {
+          const ts = Number(row.updated_at);
+          recordSettledLeg(row.a0, row.s0, rid, ts);
+          recordSettledLeg(row.a1, row.s1, rid, ts);
+        }
+      }
+      jobThroughRowid = maxRowid;
+    }
+    for (const accountKeyVal of [shortKey, longKey]) {
+      const legKey = `${accountKeyVal}\0${symbol}`;
+      const hit = latestSettledByLeg.get(legKey);
+      if (!hit || hit.updatedAt < sinceMs) continue;
+      const verified = jobStmts.byRowid.get(hit.rowid) as { final: number; updated_at: number } | undefined;
+      if (verified && Number(verified.final) === 1 && Number(verified.updated_at) >= sinceMs) return true;
+      latestSettledByLeg.delete(legKey);
+      if (jobStmts.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey)) return true;
+    }
+    return false;
   }
 
   function noteLocalJobSettled(legs: readonly { accountKey: string; symbol: string }[]): void {

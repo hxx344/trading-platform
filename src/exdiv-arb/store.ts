@@ -1,6 +1,7 @@
 // 除息套利独立 SQLite 状态库（<dataDir>/exdiv-arb.sqlite，不改动 executor-live.sqlite；docs/exdiv-arb.md）。
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
+import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   applyExemption, autoEntryTerms, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents,
@@ -206,9 +207,15 @@ function seedEvents(db: DatabaseSync, now: () => number): void {
 
 export function openExDivStore(dataDir: string, now: () => number = Date.now): ExDivStore {
   const file = join(dataDir, EXDIV_DB_FILE);
-  const db = new DatabaseSync(file);
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: 5_000,
+    synchronous: 'NORMAL',
+    journalSizeLimitBytes: 67_108_864,
+    foreignKeys: true,
+    tempStore: 'FILE',
+  });
+  const { db } = managed;
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA foreign_keys=ON;');
     const verRow = db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
     const version = verRow?.user_version ?? 0;
     if (version > EXDIV_SCHEMA_VERSION) {
@@ -297,6 +304,10 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         PRAGMA user_version = ${EXDIV_SCHEMA_VERSION};
       `);
     }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_exdiv_jobs_event_completed ON jobs(event_id, mode, action, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_exdiv_jobs_inflight ON jobs(created_at DESC) WHERE status IN ('pending', 'running', 'attention');
+    `);
 
     // 首次建库写入默认设置与内置种子事件
     const hasSettings = db.prepare('SELECT 1 FROM settings WHERE id = 1').get();
@@ -310,7 +321,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     }
     seedEvents(db, now);
   } catch (err) {
-    try { db.close(); } catch { /* ignore */ }
+    managed.close();
     throw err;
   }
 
@@ -830,7 +841,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       });
     },
     close() {
-      db.close();
+      managed.close();
     },
   };
 }

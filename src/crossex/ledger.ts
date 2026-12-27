@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
+import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
@@ -154,6 +155,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance);
   let closed = false;
   let commits = 0;
+  let managedDb: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
   let stmts: PreparedStatements | null = null;
   const primary = id === 'primary';
@@ -190,14 +192,19 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   function close() {
     if (closed) return;
     closed = true;
+    const managed = managedDb;
     const handle = db;
+    managedDb = null;
     db = null;
     stmts = null;
     if (store.blocked.get(id) === blocked) {
       store.listeners.delete(id);
       store.blocked.delete(id);
     }
-    if (primary) handle?.close();
+    if (primary) {
+      if (managed) managed.close();
+      else handle?.close();
+    }
   }
   function ensureDb(): { db: DatabaseSync; stmts: PreparedStatements } {
     assertOpen();
@@ -208,12 +215,16 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       stmts = shared.stmts;
       return shared;
     }
-    const handle = new DatabaseSync(dbPath);
+    const managed = openManagedSqlite(dbPath, {
+      busyTimeoutMs: 0,
+      synchronous: 'FULL',
+      journalSizeLimitBytes: 67_108_864,
+      foreignKeys: true,
+      tempStore: 'FILE',
+    });
+    const handle = managed.db;
     try {
       handle.exec(`
-        PRAGMA busy_timeout = 0;
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
         CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
@@ -245,11 +256,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           )
         `),
       };
+      managedDb = managed;
       db = handle;
       stmts = prepared;
       return { db, stmts };
     } catch (error) {
-      try { handle.close(); } catch { /* ignore */ }
+      managed.close();
+      managedDb = null;
       db = null;
       stmts = null;
       throw error;

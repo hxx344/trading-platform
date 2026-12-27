@@ -3,7 +3,7 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLighter, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
@@ -363,6 +363,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setPreview(response);
   });
 
+  const executionGrants = (plan: Job['plan']) => ({
+    ...(canRestoreClose(plan) && { restoreClose: true }),
+    ...(state?.portfolio && canRepriceContinuously(plan) && { continuousReprice: true }),
+  });
+
   const start = () => perform(async () => {
     if (!livePreview || deny) return;
     const { previewId, plan, expiresAt } = livePreview;
@@ -392,7 +397,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
-    await write('start', { previewId, ...confirmMode(plan), ...(canRestoreClose(plan) && { restoreClose: true }) });
+    await write('start', { previewId, ...confirmMode(plan), ...executionGrants(plan) });
   });
 
   const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
@@ -708,7 +713,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       '账户 ' + scope.uid + ' · 任务 ' + job.id,
       '已完成 ' + job.done + '，剩余 ' + scope.remaining + ' → ' + remaining,
-      '原计划\n' + summary(job.plan, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
+      '原计划\n' + summary(job.plan, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none', job }),
       '修改后\n' + summary({ ...job.plan, ...fields }, job.exitTriggered, { portfolio: state.portfolio, recovery: 'none' }),
       '保存后保持暂停，继续实盘需另行确认。',
     ].join('\n\n');
@@ -748,7 +753,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const body = groupHandoff
       ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
       : resume
-      ? { action, jobId: job.id, ...resume, ...(canRestoreClose(job.plan) && { restoreClose: true }) }
+      ? { action, jobId: job.id, ...resume, ...executionGrants(job.plan) }
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id };

@@ -12,7 +12,7 @@ import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
 import { verifiedLeverageNotice } from './crossex-display.ts';
@@ -159,7 +159,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
           <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
         {maker && rpiHint && <small className="muted">{rpiHint}</small>}
-        {maker && <small className="muted">在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交，核实零成交后最多追价 8 次' : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
+        {maker && <small className="muted">在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交' + makerRepriceHint(estimate?.plan) : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
         <div className="cx-line cx-amount-row">
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>

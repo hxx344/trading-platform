@@ -78,7 +78,16 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
   assert.equal(jobRecovery({ ...job, status: 'review' }, 19999, true), 'generic');
   assert.equal(jobRecovery(job, 20000, false), 'none');
   const preview = summary(plan, false, { portfolio });
-  assert.match(preview, /私有 WS.*核实零成交后最多追价 8 次/);
+  assert.match(preview, /私有 WS.*确认撤单且零成交后，在 24 小时授权内持续追价/);
+  assert.doesNotMatch(preview, /最多追价 8 次/);
+  assert.match(summary(plan, false, { portfolio, job }), /核实零成交后最多追价 8 次/);
+  const approved = { ...job, autoResume: { ...job.autoResume, continuousRepriceUntil: job.validUntil } };
+  assert.match(summary(plan, false, { portfolio, job: approved }), /持续追价/);
+  assert.match(summary(plan, false, { portfolio, job: { ...approved, validUntil: 20001 } }), /最多追价 8 次/);
+  for (const patch of [{ mode: 'rpi' }, { action: 'close' }, { slice: '10' }, { pair: PAIR_PRESETS[2] }]) {
+    assert.match(summary({ ...plan, ...patch }, false, { portfolio }), /核实零成交后最多追价 8 次/);
+  }
+  assert.doesNotMatch(summary({ ...plan, makerLeg: 'A' }, false, { portfolio }), /持续追价/);
   assert.match(preview, /按原号核清本批实际成交.*优先补差.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
   assert.match(summary(plan, false, { portfolio, recovery: 'prior' }), /出现单腿时停下转人工/);
   assert.doesNotMatch(summary(plan, false, { portfolio, recovery: 'none' }), /补差|自动继续/);

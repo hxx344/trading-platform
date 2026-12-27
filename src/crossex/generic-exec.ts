@@ -21,6 +21,7 @@ import {
   closeOrderSide,
   formatLegShort,
   fxRateForCoin,
+  hasContinuousReprice,
   intentSymbol,
   hasLighter,
   lighterModeIssue,
@@ -151,15 +152,22 @@ function pauseLighterLimit(job: Job, code?: string) {
   job.message = LIGHTER_ORDER_LIMIT_MESSAGE;
 }
 
-function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false) {
+function confirmedMakerCancel(order: Order, receipts?: MakerReceipts) {
+  return !!receipts && !receipts.uncertain && receipts.accepted === order.id && receipts.cancelled === order.id &&
+    order.status === 'CANCELLED' && order.makerZero === 'cancel';
+}
+
+function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false, receipts?: MakerReceipts) {
   const job = s.job!;
   const pair = resolvePair(job.plan);
   const sym = intentSymbol(order);
   const filled = new D(order.filled);
-  // Retire the grant with the terminal report. A restart before the following
-  // batch transition must not grant another repost of this zero-fill maker.
+  // Decide in the terminal transaction. Recovery without the original receipts
+  // still consumes the bounded budget, even if the plan allows continuous repricing.
   if (repricing && filled.isZero() && isMakerTif(order.tif) && isGenericFirstText(order.text) && order.status === 'CANCELLED') {
-    job.chaseCount = (job.chaseCount ?? 0) + 1;
+    const continuous = job.status === 'running' && !job.stopRequested && order.tif === 'POC' && order.text.startsWith('cx-m-') &&
+      confirmedMakerCancel(order, receipts) && hasContinuousReprice(job);
+    job.chaseCount = continuous ? 0 : (job.chaseCount ?? 0) + 1;
     if (job.chaseCount > MAX_GENERIC_REPRICES) {
       delete job.autoResume;
       // markRestart can grant a running task a new recovery even without a saved grant.
@@ -286,7 +294,7 @@ async function resolvePendingOrder(
             validateReport(book, order);
             // A recovered maker has lost the in-memory reason for its cancellation.
             const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
-            book.update(s => applyGenericTerminal(s, order, now(), repricing), undefined, order);
+            book.update(s => applyGenericTerminal(s, order, now(), repricing, opts?.receipts), undefined, order);
           });
           return order;
         }
@@ -817,8 +825,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const confirmed = receipts && !receipts.uncertain && receipts.accepted === orderFirst.id;
       if (confirmed && orderFirst.status === 'REJECT' && orderFirst.makerZero === 'touch' &&
           waitForMarket(POST_ONLY_REJECTION, true)) return {};
-      const normalCancel = confirmed && receipts.cancelled === orderFirst.id &&
-        orderFirst.status === 'CANCELLED' && orderFirst.makerZero === 'cancel';
+      const normalCancel = confirmedMakerCancel(orderFirst, receipts);
       book.update(s => {
         const stopped = wantStopped();
         const paused = s.job!.status === 'paused' || stopSignal || streamLost ||
@@ -833,7 +840,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           : `${firstLabel} 未成交（${orderFirst.status}），任务已${nextStatus === 'stopped' ? '停止' : '暂停'}`;
         if (orderFirst.rejectionCode === LIGHTER_ORDER_LIMIT) s.job!.message = LIGHTER_ORDER_LIMIT_MESSAGE;
         else if (streamLost) s.job!.message = 'WS 中断，已核清撤单，请重新确认';
-        else if (reprice) s.job!.message = paused ? '连续追价已达上限，请复核' : '盘口变化，已核清撤单，等待重挂';
+        else if (reprice && nextStatus === 'running') s.job!.message = '盘口变化，已核清撤单，等待重挂';
+        else if (reprice && nextStatus === 'paused' && (s.job!.chaseCount ?? 0) > MAX_GENERIC_REPRICES) {
+          s.job!.message = '连续追价已达上限，请复核';
+        }
         s.job!.nextAt = nextStatus === 'running' ? now() + (reprice ? 500 : job.plan.intervalSec * 1000) : null;
         s.job!.updatedAt = now();
       });

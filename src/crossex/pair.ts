@@ -202,6 +202,13 @@ export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | '
   return isLegacyKoruPair(resolvePair(plan)) && resolveMakerLeg(plan) === 'A';
 }
 
+export const canRepriceContinuously = (plan: Plan) =>
+  plan.mode === 'maker' && !isLegacyExecution(plan) && splitOpenPlan(plan);
+
+export const hasContinuousReprice = (job: Job) =>
+  job.autoResume?.generic === true && job.autoResume.until === job.validUntil &&
+  job.autoResume.continuousRepriceUntil === job.validUntil && canRepriceContinuously(job.plan);
+
 export const canAutoResume = (plan: Plan) =>
   !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
 

@@ -35,6 +35,7 @@ import {
   activeOwnedSymbols,
   baseCoinOf,
   canReadOpeningHistory,
+  canRepriceContinuously,
   closeOrderSide,
   collectRequiredSymbols,
   collectTrackedSymbols,
@@ -253,9 +254,15 @@ export function openCrossEx(options: ServiceOptions) {
 }
 
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
-  const allowAutoResume = (draft: Ledger, restoreClose?: unknown) => {
+  const allowAutoResume = (draft: Ledger, { restoreClose, continuousReprice }: Record<string, unknown> = {}) => {
     const job = draft.job!;
     if (autoResume) grantAutoResume(job);
+    if (continuousReprice !== undefined) {
+      if (continuousReprice !== true || !job.autoResume?.generic || !canRepriceContinuously(job.plan)) {
+        throw conflict('请重新确认持续追价条件');
+      }
+      job.autoResume.continuousRepriceUntil = job.validUntil;
+    }
     if (restoreClose === undefined) return;
     if (restoreClose !== true || !canRestoreClose(job.plan) || !matched(draft.owned, job.plan.short) ||
         !draft.binding || draft.dividendPosition || job.pending || job.ioc || job.pendingHedge) {
@@ -1068,8 +1075,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
-    const restore = operation === 'start' || (operation === 'control' && action === 'resume') ? ['restoreClose'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...restore]);
+    const grants = operation === 'start' || (operation === 'control' && action === 'resume') ? ['restoreClose', 'continuousReprice'] : [];
+    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...grants]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
@@ -1456,7 +1463,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             delete draft.job!.openRetry;
             draft.job!.nextAt = now();
             draft.job!.validUntil = now() + 86_400_000;
-            allowAutoResume(draft, body.restoreClose);
+            allowAutoResume(draft, body);
           }
         });
         if (genericReviewStop) automaticCheck = false;
@@ -1762,7 +1769,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
             done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };
-          allowAutoResume(draft, body.restoreClose);
+          allowAutoResume(draft, body);
         });
       }
       if (s.leverage) throw conflict('上次杠杆变更结果待核实，暂不能解绑或再次调整');

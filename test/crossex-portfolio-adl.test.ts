@@ -8,7 +8,7 @@ import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
-import { executePairBatch, repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -679,7 +679,7 @@ test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核�
   assert.equal(setup.update, undefined);
 });
 
-test('通用 Maker 只允许追价八次，第九张零成撤单撤销授权，重启仍须手动继续', async t => {
+test('未确认持续追价的通用 Maker 只允许追价八次，第九张零成撤单撤销授权，重启仍须手动继续', async t => {
   const setup = await repricingFixture(t, 9);
   const { f, runtime, book } = setup;
   const settle = runtime.reads.settle;
@@ -710,4 +710,133 @@ test('通用 Maker 只允许追价八次，第九张零成撤单撤销授权，�
     assert.ok(s.job!.autoResume?.generic);
   });
   assert.equal(f.a.book.state.job!.chaseCount, 0);
+});
+
+async function continuousFixture(t: TestContext, zeroFills: number) {
+  const setup = await repricingFixture(t, zeroFills);
+  setup.book.update(s => { s.job!.autoResume!.continuousRepriceUntil = s.job!.validUntil; });
+  return setup;
+}
+
+test('普通 Maker 分批开仓连续核零 24 次后部分成交，只按实际成交对冲一次', async t => {
+  const setup = await continuousFixture(t, 24);
+  const { f, runtime, book } = setup;
+  const until = book.state.job!.validUntil;
+  for (let i = 1; i <= 24; i++) {
+    await executePairBatch(runtime);
+    const j = book.state.job!;
+    assert.equal(j.status, 'running', j.message);
+    assert.equal(j.nextAt, runtime.now() + 500);
+    assert.equal(j.autoResume?.continuousRepriceUntil, until);
+    assert.equal(j.validUntil, until);
+    assert.equal(j.chaseCount, 0);
+    assert.equal(j.pending, null);
+    assert.equal(j.genericRepair, undefined);
+    assert.equal(j.done, '0');
+    assert.equal(j.batches, 0);
+    assert.equal(setup.cancelled, i);
+    assert.equal(f.orders.length, i);
+    assert.equal(f.flags.quota, i);
+    await runtime.pause(500);
+  }
+  f.flags.fill = o => o.tif === 'POC' ? '3' : o.qty;
+  await executePairBatch(runtime);
+  assert.equal(f.orders.length, 26, book.state.job!.message);
+  assert.equal(new Set(f.orders.map(o => o.text)).size, 26);
+  assert.deepEqual(f.orders.slice(-2).map(o => [o.tif, o.qty, o.filled]), [['POC', '10', '3'], ['IOC', '3', '3']]);
+  assert.equal(book.state.job!.done, '3');
+  assert.equal(book.state.job!.batches, 1);
+  assert.equal(book.state.job!.status, 'running');
+  assert.equal(book.state.job!.nextAt, runtime.now() + 1000);
+  assert.deepEqual(f.positions, { [hit]: '19', [x]: '-9', [y]: '-10' });
+});
+
+test('持续追价仅豁免完整撤单证据，原号未核、失联、手停及额度或期限变化都不直接重挂', async t => {
+  for (const reason of ['unknown', 'uncertain', 'missing-reason', 'disconnect', 'pause', 'stop', 'quota', 'expiry'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    const cancel = runtime.cancelMaker!;
+    runtime.cancelMaker = async (intent, id) => {
+      await cancel(intent, id);
+      if (reason === 'unknown') f.flags.hidden = true;
+      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'missing-reason') delete f.orders[0]!.makerZero;
+      if (reason === 'disconnect') runtime.link!.lost!();
+      if (reason === 'pause') runtime.stopMaker!();
+      if (reason === 'stop') book.update(s => { s.job!.stopRequested = true; delete s.job!.autoResume; });
+    };
+    await executePairBatch(runtime);
+    if (reason === 'quota' || reason === 'expiry') {
+      assert.equal(book.state.job!.status, 'running');
+      f.flags.blocked = reason === 'quota';
+      await runtime.pause(reason === 'expiry' ? 86_400_000 : 500);
+      await executePairBatch(runtime);
+      assert.match(book.state.job!.message, reason === 'quota' ? /no quota/ : /24 小时/);
+    }
+    const j = book.state.job!;
+    assert.equal(j.status, reason === 'unknown' ? 'review' : reason === 'stop' ? 'stopped' : 'paused', reason);
+    assert.equal(j.nextAt, null, reason);
+    assert.equal(j.pending?.text, reason === 'unknown' ? f.orders[0]!.text : undefined, reason);
+    if (reason === 'uncertain' || reason === 'missing-reason') assert.equal(j.chaseCount, 1);
+    assert.doesNotMatch(j.message, /连续追价已达上限/, reason);
+    assert.equal(f.orders.length, 1, reason);
+    assert.equal(j.done, '0', reason);
+  }
+});
+
+test('持续追价授权只适用本次确认和正常原号撤单，重启保留有效授权及异常追价上限', async t => {
+  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'rpi', 'single', 'close'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    if (reason === 'close') f.generic('A', true);
+    book.update(s => {
+      const job = s.job!;
+      job.chaseCount = 8;
+      job.autoResume!.continuousRepriceUntil = job.validUntil - (reason === 'stale' ? 1 : 0);
+      if (reason === 'rpi') job.plan.mode = 'rpi';
+      if (reason === 'single') job.plan.slice = job.plan.qty;
+    });
+    const cancel = runtime.cancelMaker!;
+    runtime.cancelMaker = async (intent, id) => {
+      await cancel(intent, id);
+      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'missing-receipt') delete f.orders[0]!.makerZero;
+    };
+    if (reason === 'close') {
+      const placed = f.flags.onPlace;
+      f.flags.onPlace = o => { placed(o); runtime.link!.notify!('position', {}, runtime.now()); };
+    }
+    await executePairBatch(runtime);
+    const eligible = reason === 'restart';
+    assert.equal(book.state.job!.status, eligible ? 'running' : 'paused', reason + ' ' + book.state.job!.message);
+    assert.equal(book.state.job!.chaseCount, eligible ? 0 : 9, reason);
+    assert.equal(f.orders.length, 1, reason);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    const saved = f.a.book.state.job!;
+    assert.equal(saved.autoResume?.continuousRepriceUntil, eligible ? saved.validUntil : undefined, reason);
+    assert.equal(autoResumeAt(f.a.book.state) !== null, eligible, reason);
+  }
+});
+
+test('持续追价中途重启，恢复只按原号核对，不能把缺少收据的撤单当正常追价', async t => {
+  const { f, runtime, book } = await continuousFixture(t, 1);
+  book.update(s => { s.job!.chaseCount = 8; });
+  const cancel = runtime.cancelMaker;
+  runtime.cancelMaker = async (intent, id) => {
+    await cancel(intent, id);
+    f.flags.hidden = true;
+  };
+  await executePairBatch(runtime);
+  assert.equal(book.state.job!.pending?.text, f.orders[0]!.text);
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  f.flags.hidden = false;
+  await reconcileGenericPending(f.a.runtime);
+  const j = f.a.book.state.job!;
+  assert.equal(j.pending, null);
+  assert.equal(j.status, 'paused');
+  assert.equal(j.chaseCount, 9);
+  assert.equal(j.autoResume, undefined);
+  assert.equal(autoResumeAt(f.a.book.state), null);
+  assert.equal(f.orders.length, 1);
+  assert.ok(f.lookups.every(text => text === f.orders[0]!.text));
 });

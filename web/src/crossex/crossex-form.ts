@@ -7,7 +7,7 @@ import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../.
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, canAutoResume, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLighter, isTradingSymbol, lighterModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
@@ -179,7 +179,7 @@ for (const message of [
   '已按 EWY 总额或当日调仓新增上限封顶', '已按保护价和可用额度封顶', '持仓身份缺失，请刷新后重新核实', '最坏成交额超过档位或开仓容量', '预计可用保证金低于安全底线',
   '资金费缺失或超限', 'EWY 仓位或当日新增上限不足', '账户或开仓容量异常，不能补仓',
   '修复盘口或规则不可用', '缺口低于起订量，无法按此方式修复', '保护价内深度不足',
-  '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
+  '请重新确认执行模式', '请重新确认持续追价条件', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
   '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
@@ -2180,8 +2180,14 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
     : { label: '最低价差', admissionOnly: false, hint: '' };
 }
 
+export function makerRepriceHint(plan?: Plan | null, job?: Job) {
+  if (!plan || (job && job.status !== 'running' && !job.autoResume)) return '';
+  const continuous = job ? hasContinuousReprice(job) : canRepriceContinuously(plan);
+  return continuous ? '，确认撤单且零成交后，在 24 小时授权内持续追价' : '，核实零成交后最多追价 8 次';
+}
+
 export function summary(plan: Plan, exitTriggered = false,
-  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior' }: { portfolio?: State['portfolio']; recovery?: RecoveryMode } = {}) {
+  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job }: { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job } = {}) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -2191,7 +2197,7 @@ export function summary(plan: Plan, exitTriggered = false,
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
     const chase = !plan.dividendMandate && (koreaPair(p) || portfolio)
-      ? '（私有 WS 监测成交，撤余核清后对冲，核实零成交后最多追价 8 次）' : '（单笔最长 45 秒）';
+      ? `（私有 WS 监测成交，撤余核清后对冲${makerRepriceHint(plan, job)}）` : '（单笔最长 45 秒）';
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker

@@ -641,6 +641,8 @@ export interface Job {
   autoResume?: {
     attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number;
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
+    // 仅新版启动或继续确认授予，旧任务重启不能从计划参数推断。
+    continuousRepriceUntil?: number;
     // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。
     restoreClose?: {
       binding: string; until: number; base: string; done: string; sent: number;

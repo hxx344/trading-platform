@@ -277,7 +277,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           {!routine && unsettled && <p>当前未决委托和核对方式见上方提示。</p>}
           <OrderRows rows={job.lastOrders} />
         </>}
-        {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered, { portfolio: state.portfolio, recovery })}</p>}
+        {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered, { portfolio: state.portfolio, recovery, job })}</p>}
         {detail === 'log' && <>
           <p>任务 {job.id}</p>
           <p>创建于 {stamp(job.createdAt)} · 更新于 {stamp(job.updatedAt)}</p>

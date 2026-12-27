@@ -119,6 +119,38 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     restart() { svc.close(); svc = openCrossEx(opts); } };
 }
 
+test('仅普通 Maker 分批开仓的启动或继续确认可授予持续追价，旧命令重放不扩大授权', async t => {
+  const f = await fixture(t);
+  const portfolioKey = pairKey(btc);
+  const p = { ...plan(btc), mode: 'maker' as const, slice: '2' };
+  for (const patch of [{ slice: '10' }, { mode: 'fok' }]) {
+    const { previewId } = await f.svc.preview({ ...p, ...patch }, 'mock');
+    await assert.rejects(f.command('start', { previewId, portfolioKey, mode: patch.mode ?? p.mode, continuousReprice: true }),
+      /请重新确认持续追价条件/);
+    assert.ok(!(await f.state(btc)).job);
+  }
+  const { previewId } = await f.svc.preview(p, 'mock');
+  const start = { previewId, portfolioKey, mode: p.mode };
+  const { jobId } = await f.command('start', start, 'old-maker-start');
+  await assert.rejects(f.command('start', { ...start, continuousReprice: true }, 'old-maker-start'), /请求编号/);
+  assert.equal((await f.state(btc)).job!.autoResume?.continuousRepriceUntil, undefined);
+  await f.command('control', { action: 'pause', jobId, portfolioKey });
+  const paused = await f.state(btc);
+  const resume = { action: 'resume', jobId, portfolioKey, mode: p.mode, uid: f.a.uid, remaining: p.qty, revision: paused.revision };
+  await assert.rejects(f.command('control', { ...resume, continuousReprice: 'true' }), /请重新确认持续追价条件/);
+  assert.equal((await f.state(btc)).job!.status, 'paused');
+  await f.command('control', { ...resume, continuousReprice: true });
+  const resumed = (await f.state(btc)).job!;
+  assert.equal(resumed.autoResume?.continuousRepriceUntil, resumed.validUntil);
+  await f.manage('pause-opens');
+  assert.equal((await f.state(btc)).job!.autoResume, undefined);
+  f.restart();
+  const saved = (await f.state(btc)).job!;
+  assert.equal(saved.status, 'paused');
+  assert.equal(saved.autoResume, undefined);
+  assert.equal(f.orders.length, 0);
+});
+
 test('跨组合并发开仓使用一个 UID 锁，原号独立，两组可分别核仓和退出', async t => {
   const f = await fixture(t);
   const [v1, v2] = await Promise.all([btc, eth].map(p => f.svc.preview(plan(p), 'mock')));

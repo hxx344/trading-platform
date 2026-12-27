@@ -793,7 +793,7 @@ describe('M2 Maker 待核下界', () => {
   const snapshot = (rig: Rig) => rig.store.state<{
     orders: { inFlightHedge: Pending | null; hedgedQty: number }[];
     positions: { qty: number; hedgedQty: number }[];
-    adlIncidents: { pendingHedge?: Pending; status: string; reducedQty: number }[];
+    adlIncidents: { pendingHedge?: Pending; pendingSlow?: Pending; status: string; reducedQty: number; attempts: number }[];
     inFlightUnwinds: Record<string, { pendingHedge?: Pending; hedgeStatus: string }>;
   }>(MAKER_LIVE_STATE_KEY)!;
   async function open(rig: Rig, fills = [1]) {
@@ -930,6 +930,73 @@ describe('M2 Maker 待核下界', () => {
       } finally { fault.restored = true; rig.cleanup(); }
     });
   }
+
+  for (const source of ['事件', '发单前', '回执未知', '已确认部分'] as const) {
+    test(`反向 ADL 连续写入失败：${source}仅扣一次快腿，原地补写后验仓交接`, async () => {
+      const rig = createLiveTestRig();
+      const fault = interruptWrites(rig, state => {
+        const adl = state.adlIncidents[0];
+        if (!adl) return false;
+        if (source === '事件') return true;
+        if (source === '发单前') return adl.attempts > 0;
+        return source === '回执未知' ? adl.status === 'manual_review' : adl.reducedQty > 0;
+      });
+      const sent: number[] = [];
+      try {
+        await open(rig);
+        rig.setSlowIocImpl(async (_, order) => {
+          sent.push(order.clientId);
+          if (source === '回执未知') return { kind: 'unknown', reason: '回执超时' };
+          return { kind: 'done', filledQty: 0.2, avgPrice: 200, note: '原号真实成交 0.2' };
+        });
+        const event = { id: 90111, hedgeVenue: 'lighter', symbol: 'NVDA', side: 'buy', qty: 0.6, price: 200.3 } as const;
+        await rig.engine.onCounterpartyAdlFill(event);
+        await rig.engine.onCounterpartyAdlFill(event);
+        const credited = source === '已确认部分' ? 0.2 : 0;
+        assert.ok(fault.count >= 2);
+        assert.equal(sent.length, source === '事件' || source === '发单前' ? 0 : 1);
+        assert.equal(rig.engine.view({ touch: false }).liveStatus?.adlIncidents[0]?.status, 'manual_review');
+        await assert.rejects(rig.engine.clearLiveAttention(pairKey), { status: 409, code: 'hedge_write_pending' });
+        fault.restored = true;
+        rig.setReadSlowPosImpl(async () => ({ qty: 1 - credited, at: rig.now() }));
+        rig.setReadHedgePosImpl(async () => ({ qty: -0.4, at: rig.now() }));
+        if (source === '回执未知') {
+          await assert.rejects(rig.engine.clearLiveAttention(pairKey), /签名有效期/);
+          assert.equal(snapshot(rig).adlIncidents[0]?.pendingSlow?.clientId, sent[0]);
+          rig.advanceClock(ORDER_EXPIRY_MS.entropy + 1_000);
+        }
+        await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'unhedged_position' });
+        const saved = snapshot(rig);
+        assert.deepEqual([saved.positions[0]?.qty, saved.positions[0]?.hedgedQty, saved.adlIncidents[0]?.reducedQty], [1 - credited, 0.4, credited]);
+        rig.setReadSlowPosImpl(async () => ({ qty: 0.4, at: rig.now() }));
+        await rig.engine.clearLiveAttention(pairKey);
+        assert.equal(rig.engine.overviewSummary().adlUnresolvedCount, 0);
+        assert.deepEqual(rig.store.makerTradesRecent(0, rig.now() + 1, pairKey, 10).map(t => t.qty), credited ? [0.2] : []);
+      } finally { fault.restored = true; rig.cleanup(); }
+    });
+  }
+
+  test('ADL 事件已入库但发单前写入中断，重启后仍可人工复核且不自动发单', async () => {
+    const rig = createLiveTestRig();
+    const fault = interruptWrites(rig, state => !!state.adlIncidents[0]?.pendingHedge);
+    try {
+      await open(rig);
+      rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+      await rig.engine.onHlUserFill(adlFill(rig, 0.6));
+      rig.engine.close();
+      assert.equal(snapshot(rig).adlIncidents[0]?.status, 'reducing');
+      fault.restored = true;
+      const restarted = rig.buildEngine();
+      try {
+        assert.equal(restarted.view({ touch: false }).liveStatus?.adlIncidents[0]?.status, 'manual_review');
+        await assert.rejects(restarted.clearLiveAttention(pairKey), { code: 'unhedged_position' });
+        rig.setReadHedgePosImpl(async () => ({ qty: 0, at: rig.now() }));
+        await restarted.clearLiveAttention(pairKey);
+        assert.equal(restarted.overviewSummary().adlUnresolvedCount, 0);
+        assert.equal(rig.hedgeIocCalls.length, 1, '只有首次建仓');
+      } finally { restarted.close(); }
+    } finally { fault.restored = true; rig.cleanup(); }
+  });
 
   test('强平分片连续写入失败：前一分片先入账，后一分片保留原号，原地补存不重记', async () => {
     const opens = new Map<number, number>(), closes: VenueOrder[] = [];

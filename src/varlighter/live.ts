@@ -1135,11 +1135,11 @@ export function createLiveTrader(deps: LiveDeps) {
     for (const leg of [position.a, position.b]) net += (leg.qty > 0 ? (leg.side === 'buy' ? 1 : -1) * (leg.exitQuote - leg.entryQuote * Math.min(1, leg.exitQty / leg.qty)) : 0) - leg.feesUsd;
     return net;
   }
-  /** 必须在改动出场数量与手续费之前调用。 */
+  /** 必须在改动出场数量与手续费之前调用。没有标记的旧持仓从 0 起算，升级前的减仓计入本日，不漏计。 */
   function markExitDay(position: LivePosition, time: number): void {
     const startMs = beijingDayStart(time);
     if (position.exitDay?.startMs === startMs) return;
-    position.exitDay = { startMs, before: position.a.exitQty > 0 || position.b.exitQty > 0 ? netOf(position) : 0 };
+    position.exitDay = { startMs, before: position.exitDay ? netOf(position) : 0 };
   }
   /** 未结清持仓当日减仓已实现的净额。 */
   function openExitNet(from: number): number {

@@ -141,6 +141,40 @@ describe('standalone native accounts module & streamlined native spread page', {
         await held.abort();
       }
     });
+
+    test(`取消移除保留草稿，确认移除后不等回执就丢弃 · ${venue}`, async t => {
+      const site = await serve(t);
+      const page = await openPage(t, browser, site, viewport);
+      await mountMockApi(page);
+      const isVar = venue === 'variational';
+      const endpoint = '**/api/native-spread/' + (isVar ? 'var-session' : 'okx-account');
+      await page.route(endpoint, route => json(route, {
+        available: true, configured: true, status: 'ready', revision: 1, updatedAt: null, expiresAt: null,
+        accountMode: 'cross', managed: false, warnings: [], error: '',
+      }));
+      await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/' + venue);
+      const quantity = page.getByLabel('每腿数量');
+      const tab = page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' });
+      const remove = page.getByRole('button', { name: isVar ? '移除 token' : '移除账户', exact: true });
+      await quantity.fill('0.082');
+      await hash(page, '#/native-accounts/' + venue);
+      await remove.click();
+      await page.getByRole('dialog').getByRole('button', { name: '取消' }).click();
+      await tab.click();
+      assert.equal(await quantity.inputValue(), '0.082');
+      await page.locator('.open-pages').getByRole('link', { name: '交易账户' }).click();
+      await remove.click();
+      const write = await nextRequest(page, endpoint + '/remove');
+      await page.getByRole('button', { name: '确认移除' }).click();
+      const held = await write.taken;
+      try {
+        assert.equal(held.request().method(), 'POST');
+        await tab.click();
+        assert.equal(await quantity.inputValue(), '');
+      } finally {
+        await held.abort();
+      }
+    });
   }
 
   test('交易账户页读取原生状态失权后，恢复访问也不带回旧草稿', async t => {

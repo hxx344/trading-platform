@@ -368,6 +368,12 @@ interface LiveManagedOrder {
   hedgedQuoteSum: number;
   hedgedSlipWeightedSum: number;
   seenFillTids: number[];
+  /** 已保存的逐笔编号独立计量，不把聚合回报或旧快照下界作为逐笔起点。 */
+  tidFilledQty: number;
+  tidQuoteSum: number;
+  creditedSlowQuote: number;
+  exactFillCost?: boolean;
+  fillCheckPending?: boolean;
   inFlightHedge: LiveInFlightHedge | null;
   hedgeRetries: number;
   slowGrossFeeBps: number;
@@ -730,6 +736,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
   // 实盘未决单必须从 MAKER_LIVE_STATE_KEY 恢复为 pending_reconcile 并写回 maker_orders，阻塞同对新单直至原号对账闭环！
   for (const rawOrd of liveState.orders) {
     const cloid = rawOrd.cloid.toLowerCase();
+    const trustedTids = Array.isArray(rawOrd.seenFillTids) && rawOrd.seenFillTids.length <= SEEN_FILL_TIDS_LIMIT
+      && new Set(rawOrd.seenFillTids).size === rawOrd.seenFillTids.length
+      && Number.isFinite(rawOrd.tidFilledQty) && rawOrd.tidFilledQty >= 0 && rawOrd.tidFilledQty <= rawOrd.cumFilledQty + QTY_EPS
+      && Number.isFinite(rawOrd.tidQuoteSum) && rawOrd.tidQuoteSum >= 0;
     const copy: LiveManagedOrder = {
       ...rawOrd,
       cloid,
@@ -740,7 +750,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
         doneAt: null,
         note: rawOrd.reconcileNote ?? '进程重启后转入原号待核挂起，等待 REST 对账',
       },
-      seenFillTids: [...(rawOrd.seenFillTids ?? [])],
+      seenFillTids: trustedTids ? [...rawOrd.seenFillTids] : [],
+      tidFilledQty: trustedTids ? rawOrd.tidFilledQty : 0,
+      tidQuoteSum: trustedTids ? rawOrd.tidQuoteSum : 0,
+      creditedSlowQuote: Number.isFinite(rawOrd.creditedSlowQuote)
+        ? rawOrd.creditedSlowQuote : rawOrd.hedgedQty * currentAvgFillPriceE(rawOrd),
       inFlightHedge: rawOrd.inFlightHedge
         ? { ...rawOrd.inFlightHedge, status: 'unknown' }
         : null,
@@ -776,6 +790,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   const liveTasks = new Set<Promise<unknown>>();
   const pairActionLocks = new Set<string>();
   const hedgeLoopPromises = new Map<string, Promise<void>>();
+  const fillCheckRevisions = new WeakMap<LiveManagedOrder, number>();
   const adlLoopPromises = new Map<string, Promise<void>>();
   const liveEmergencyRetries = new Map<string, { count: number; lastAt: number }>();
   const lastHedgeFillAtByMarket = new Map<string, number>();
@@ -1545,6 +1560,33 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return managed.record.fillPrice ?? managed.record.quotePrice;
   }
 
+  function pendingFillPriceE(managed: LiveManagedOrder): number {
+    const qty = managed.cumFilledQty - managed.hedgedQty;
+    const quote = managed.fillQuoteSum - managed.creditedSlowQuote;
+    return qty > QTY_EPS && quote > 0 && Number.isFinite(quote) ? quote / qty : currentAvgFillPriceE(managed);
+  }
+
+  /** 聚合先到时只能暂用挂单价。完整逐笔补齐后仅校正本单仍完整持有的开仓，绝不改已结历史。 */
+  function reconcileOpenFillCost(order: LiveManagedOrder): void {
+    if (order.record.role !== 'open' || !(order.hedgedQty > QTY_EPS) || !order.exactFillCost || order.fillCheckPending
+      || Math.abs(order.cumFilledQty - order.hedgedQty) > QTY_EPS) return;
+    const pos = livePositionsByPair.get(order.record.pairKey);
+    if (!pos || pos.entryOrderId !== order.record.id || pos.attentionReason
+      || Math.abs(pos.qty - order.hedgedQty) > QTY_EPS
+      || Math.abs((pos.hedgedQty ?? pos.qty) - order.hedgedQty) > QTY_EPS
+      || Math.abs(pos.notionalUsd - order.creditedSlowQuote) > 1e-7) return;
+    const diff = order.fillQuoteSum - order.creditedSlowQuote;
+    if (Math.abs(diff) <= 1e-9) return;
+    const gross = diff * order.slowGrossFeeBps / 10_000;
+    const net = diff * order.slowNetFeeBps / 10_000;
+    pos.entryPriceE = order.fillQuoteSum / order.cumFilledQty;
+    pos.notionalUsd = order.fillQuoteSum;
+    pos.entryGrossFeeUsd += gross;
+    pos.entryRebateUsd = Math.max(0, pos.entryRebateUsd + gross - net);
+    pos.entryNetFeeUsd += net;
+    order.creditedSlowQuote = order.fillQuoteSum;
+  }
+
   function rememberSettledHlOrder(managed: LiveManagedOrder, settledAt: number, history = settledByCloid): void {
     const entry: SettledOwnHlOrder = {
       cloid: managed.cloid,
@@ -1566,7 +1608,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
   function canSettleLiveOrder(managed: LiveManagedOrder, manual = false): boolean {
     const handedOff = manual ? managed.manualSlowClosedQty ?? 0 : 0;
-    return managed.slowTerminal && managed.inFlightHedge === null && managed.cumFilledQty - managed.hedgedQty - handedOff <= QTY_EPS;
+    return managed.slowTerminal && !managed.fillCheckPending && managed.inFlightHedge === null
+      && managed.cumFilledQty - managed.hedgedQty - handedOff <= QTY_EPS;
   }
 
   function settleLiveOrder(managed: LiveManagedOrder, at: number, funnel: MakerFunnelStats, history: Map<string, SettledOwnHlOrder>): void {
@@ -1838,6 +1881,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const slipBps = expectedPx > 0 ? (dirHedge * (hedgeFillPx - expectedPx) / expectedPx) * 10_000 : 0;
 
     managed.hedgedQty = roundNear(managed.hedgedQty + filledQty, managed.sharedSizeDecimals);
+    managed.creditedSlowQuote += filledQty * fillPriceE;
     managed.hedgedQuoteSum += filledQty * hedgeFillPx;
     managed.hedgedSlipWeightedSum += filledQty * slipBps;
     managed.record.hedgedQty = managed.hedgedQty;
@@ -1934,6 +1978,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         at,
       );
     }
+    reconcileOpenFillCost(managed);
   }
 
   function buildHedgeIocLimit(
@@ -2272,7 +2317,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
           const sentAt = now();
           const hedgeClientId = allocateLiveClientId();
-          const fillPriceE = currentAvgFillPriceE(managed);
+          const fillPriceE = pendingFillPriceE(managed);
           const preSendHedgePosQty = ownedSignedHedgeQty(managed.hedgeVenue, managed.hedgeSymbol);
           const hedgeMarketKey = `${managed.hedgeVenue}:${managed.hedgeSymbol}`;
           const rawBaseline = options.live?.peekFreshHedgeAccountBaseline?.(managed.hedgeVenue, managed.hedgeSymbol, sentAt) ?? null;
@@ -2402,18 +2447,55 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return loop;
   }
 
+  function requestFillCheck(managed: LiveManagedOrder): void {
+    managed.fillCheckPending = true;
+    fillCheckRevisions.set(managed, (fillCheckRevisions.get(managed) ?? 0) + 1);
+  }
+
+  function rejectLowerTerminal(managed: LiveManagedOrder, filled: number): boolean {
+    if (filled >= managed.cumFilledQty - QTY_EPS && filled <= managed.record.qty + QTY_EPS) return false;
+    requestFillCheck(managed);
+    managed.record.note = '慢腿原号终态累计与已知成交冲突，保留原号继续核对';
+    saveHedgeProgress(managed.record);
+    return true;
+  }
+
+  function belongsToSlowOrder(managed: LiveManagedOrder, fill: HlUserFillEvent | HlOrderUpdateEvent): boolean {
+    return fill.slowVenue === managed.slowVenue && fill.coin === managed.slowCoin && fill.side === managed.record.side
+      && (fill.cloid ? fill.cloid.toLowerCase() === managed.cloid : managed.oid !== null && fill.oid === managed.oid)
+      && (fill.oid === null || managed.oid === null || fill.oid === managed.oid);
+  }
+
+  function applyMeasuredCost(managed: LiveManagedOrder, qty = managed.tidFilledQty, quote = managed.tidQuoteSum): void {
+    if (managed.fillCheckPending || !(qty > QTY_EPS) || Math.abs(qty - managed.cumFilledQty) > QTY_EPS) return;
+    managed.fillQuoteSum = quote;
+    managed.exactFillCost = true;
+    managed.record.fillPrice = currentAvgFillPriceE(managed);
+    reconcileOpenFillCost(managed);
+  }
+
   function applyLiveFillEventToOrder(managed: LiveManagedOrder, fill: HlUserFillEvent): boolean {
+    if (!belongsToSlowOrder(managed, fill)) return false;
     if (managed.seenFillTids.includes(fill.tid)) return false;
+    const nextTids = roundNear(managed.tidFilledQty + fill.sz, managed.sharedSizeDecimals);
+    if (managed.seenFillTids.length >= SEEN_FILL_TIDS_LIMIT || !(nextTids > managed.tidFilledQty)
+      || nextTids > managed.record.qty + QTY_EPS || !Number.isFinite(fill.sz * fill.px)) {
+      // 绝不逐出旧 tid 再把回放当新成交。达到上限后，新增量只认原号累计或完整去重历史。
+      requestFillCheck(managed);
+      saveHedgeProgress(managed.record);
+      return false;
+    }
+    if (managed.cumFilledQty > managed.tidFilledQty + QTY_EPS) requestFillCheck(managed);
     managed.seenFillTids.push(fill.tid);
-    while (managed.seenFillTids.length > SEEN_FILL_TIDS_LIMIT) managed.seenFillTids.shift();
+    managed.tidFilledQty = nextTids;
+    managed.tidQuoteSum += fill.sz * fill.px;
 
     managed.record.touched = true;
     const prevCum = managed.cumFilledQty;
-    const nextCum = Math.min(managed.record.qty, roundNear(prevCum + fill.sz, managed.sharedSizeDecimals));
-    const added = Math.max(0, nextCum - prevCum);
-    if (added > QTY_EPS) {
-      managed.cumFilledQty = nextCum;
-      managed.fillQuoteSum += added * fill.px;
+    if (managed.tidFilledQty > prevCum + QTY_EPS) {
+      managed.cumFilledQty = managed.tidFilledQty;
+      managed.fillQuoteSum += (managed.cumFilledQty - prevCum) * fill.px;
+      managed.exactFillCost = false;
       managed.record.filledQty = managed.cumFilledQty;
       managed.record.fillPrice = currentAvgFillPriceE(managed);
     }
@@ -2424,9 +2506,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
     if (managed.cumFilledQty >= managed.record.qty - QTY_EPS) {
       managed.slowTerminal = true;
+      managed.fillCheckPending = false;
     }
-    persistLiveSnapshot(fill.receivedAt, { orders: [managed.record] });
-    return added > QTY_EPS || managed.slowTerminal;
+    applyMeasuredCost(managed);
+    saveHedgeProgress(managed.record, [], fill.receivedAt);
+    return managed.cumFilledQty > prevCum + QTY_EPS || managed.slowTerminal;
   }
 
   function applyAggregateFillFloor(
@@ -2439,12 +2523,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (clamped <= managed.cumFilledQty + QTY_EPS) return false;
     const diff = clamped - managed.cumFilledQty;
     managed.cumFilledQty = clamped;
+    managed.exactFillCost = false;
     managed.fillQuoteSum += diff * fallbackPx;
     managed.record.touched = true;
     managed.record.filledQty = managed.cumFilledQty;
     managed.record.fillPrice = currentAvgFillPriceE(managed);
     if (managed.cumFilledQty >= managed.record.qty - QTY_EPS) {
       managed.slowTerminal = true;
+      managed.fillCheckPending = false;
     }
     persistLiveSnapshot(at, { orders: [managed.record] });
     return true;
@@ -2564,6 +2650,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
         hedgedQuoteSum: 0,
         hedgedSlipWeightedSum: 0,
         seenFillTids: [],
+        tidFilledQty: 0,
+        tidQuoteSum: 0,
+        creditedSlowQuote: 0,
         inFlightHedge: null,
         hedgeRetries: 0,
         slowGrossFeeBps: ctx.entropyMakerFee.grossFeeBps,
@@ -2652,6 +2741,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
 
       if (outcome.kind === 'filled') {
+        if (rejectLowerTerminal(managed, outcome.filledQty)) return;
         if (outcome.oid !== null) managed.oid = outcome.oid;
         if (managed.record.restingAt === null) {
           managed.record.restingAt = outcome.sendAt ?? ackAt;
@@ -2736,6 +2826,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
       const ackAt = now();
       if (statusOut.kind === 'order') {
+        if (!statusOut.working && rejectLowerTerminal(managed, statusOut.filledQty)) return;
         managed.absentStreak = 0;
         if (statusOut.oid !== null) managed.oid = statusOut.oid;
         applyAggregateFillFloor(managed, statusOut.filledQty, managed.record.quotePrice, ackAt);
@@ -2796,6 +2887,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
       verifyIdentity: true,
     };
 
+    const checkedRevision = fillCheckRevisions.get(managed);
+    const checkOverlap = managed.fillCheckPending && managed.record.status !== 'pending_reconcile'
+      && managed.record.cancelReqAt === null;
     const statusOut = await slowTrader.queryOrderStatus(venueOrder, () => liveSignalFor()).catch(error => ({
       kind: 'unknown' as const,
       reason: scrubHlPrivate(error instanceof Error ? error.message : String(error)),
@@ -2804,6 +2898,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
 
     if (statusOut.kind === 'order') {
+      if ((!statusOut.working || managed.fillCheckPending) && rejectLowerTerminal(managed, statusOut.filledQty)) return;
+      if (managed.fillCheckPending && (statusOut.origQty !== managed.record.qty
+        || (managed.oid !== null && statusOut.oid !== null && managed.oid !== statusOut.oid))) return;
+      if (checkedRevision === fillCheckRevisions.get(managed)) managed.fillCheckPending = false;
       managed.absentStreak = 0;
       managed.lastAbsentCheckAt = null;
       if (statusOut.oid !== null) managed.oid = statusOut.oid;
@@ -2812,6 +2910,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         bumpLiveFunnel('placed');
       }
       applyAggregateFillFloor(managed, statusOut.filledQty, managed.record.quotePrice, now());
+      applyMeasuredCost(managed);
       if (statusOut.working) {
         // 仍在交易所挂单簿中：若原已请求撤单、处于 pending_reconcile 或总开关已关，继续按原 cloid 撤回
         if (managed.record.cancelReqAt !== null || managed.record.status === 'pending_reconcile' || !sim.config().on) {
@@ -2830,6 +2929,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       return;
     }
 
+    // 重叠未核清时按原间隔继续查累计，不能因一次查询失败将正常在簿单转入撤单流程。
+    if (checkOverlap && statusOut.kind !== 'absent') return;
     if (statusOut.kind === 'absent') {
       if (managed.lastAbsentCheckAt === undefined || managed.lastAbsentCheckAt === null || t - managed.lastAbsentCheckAt >= 1_000) {
         managed.absentStreak++;
@@ -2847,14 +2948,36 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }).catch(() => null);
         if (!liveOrdersByCloid.has(managed.cloid) || (!force && pairActionLocks.has(managed.record.pairKey))) return;
         if (fillsRes) {
-          fillsComplete = fillsRes.complete;
+          fillsComplete = fillsRes.complete && !fillsRes.truncated && !fillsRes.error;
+          const windowTids = new Map<number, HlUserFillEvent>();
+          let windowQuote = 0;
           for (const fill of fillsRes.fills) {
             if (fill.cloid?.toLowerCase() === managed.cloid || (managed.oid !== null && fill.oid === managed.oid)) {
+              const previous = windowTids.get(fill.tid);
+              if (!belongsToSlowOrder(managed, fill) || (previous && (previous.sz !== fill.sz || previous.px !== fill.px))) {
+                fillsComplete = false;
+                continue;
+              }
+              if (previous) continue;
+              windowTids.set(fill.tid, fill);
               matchedWindowQty += fill.sz;
-              applyLiveFillEventToOrder(managed, fill);
+              windowQuote += fill.sz * fill.px;
+              if (managed.seenFillTids.length < SEEN_FILL_TIDS_LIMIT) applyLiveFillEventToOrder(managed, fill);
             } else if (fill.isAdl) {
               await handleHlAdlFill(fill);
             }
+          }
+          if (!liveOrdersByCloid.has(managed.cloid)) return;
+          // 完整历史独立求和，不能把超过本地 512 条上限的部分叠加在既有累计上。
+          const measured = roundNear(matchedWindowQty, managed.sharedSizeDecimals);
+          if (fillsComplete && measured > QTY_EPS && measured >= managed.cumFilledQty - QTY_EPS
+            && measured <= managed.record.qty + QTY_EPS && Number.isFinite(windowQuote)) {
+            managed.cumFilledQty = measured;
+            managed.record.filledQty = measured;
+            managed.record.touched = true;
+            managed.fillCheckPending = false;
+            applyMeasuredCost(managed, measured, windowQuote);
+            if (!saveHedgeProgress(managed.record)) return;
           }
         }
       }
@@ -2868,6 +2991,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         finalizeLiveOrderIfSettled(managed, now());
         return;
       }
+      if (checkOverlap) return;
 
       // L039 + L054 + L091 + L093 + L212：慢腿 GTC Alo 原号查无（absent）核销为 0 成交的充要条件：
       // 1) 按间隔累计连续 >= 3 次查无且已满最短存活观察期 absentClearExpiryMs；
@@ -3031,7 +3155,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       : (event.oid !== null ? [...liveOrdersByCloid.values()].find(o => o.oid === event.oid) : undefined);
     if (!managed) return;
 
+    if (!belongsToSlowOrder(managed, event) || Math.abs(event.origSz - managed.record.qty) > QTY_EPS) {
+      requestFillCheck(managed);
+      saveHedgeProgress(managed.record);
+      return;
+    }
     if (event.oid !== null) managed.oid = event.oid;
+    if (event.terminalDone && rejectLowerTerminal(managed, event.filledSz)) return;
     if (event.aloRejected && managed.cumFilledQty <= QTY_EPS && event.filledSz <= QTY_EPS) {
       managed.slowTerminal = true;
       managed.record.status = 'alo_rejected';
@@ -3503,6 +3633,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (changed || managed.cumFilledQty > managed.hedgedQty + QTY_EPS) {
       await runOrderHedgeLoop(managed);
     }
+    if (managed.fillCheckPending && flushHedgeEvidence()) {
+      await reconcileSingleLiveOrder(managed);
+      if (liveOrdersByCloid.get(managed.cloid) !== managed) return;
+    }
     if (managed.slowTerminal) {
       finalizeLiveOrderIfSettled(managed, fill.receivedAt);
     }
@@ -3814,7 +3948,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (ord.cumFilledQty > ord.hedgedQty + QTY_EPS && !hedgeLoopPromises.has(ord.cloid)) {
         void runOrderHedgeLoop(ord);
       }
-      if (ord.record.status === 'pending_reconcile') {
+      if (ord.record.status === 'pending_reconcile' || ord.fillCheckPending) {
         void reconcileSingleLiveOrder(ord, false);
       }
     }
@@ -4088,7 +4222,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (ord.cumFilledQty > ord.hedgedQty + QTY_EPS && !hedgeLoopPromises.has(ord.cloid)) {
           void runOrderHedgeLoop(ord);
         }
-        if (ord.record.status === 'pending_reconcile') {
+        if (ord.record.status === 'pending_reconcile' || ord.fillCheckPending) {
           void reconcileSingleLiveOrder(ord, false);
         }
       }
@@ -4961,7 +5095,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           && o.cumFilledQty <= QTY_EPS
           && o.hedgedQty <= QTY_EPS
           && o.inFlightHedge === null;
-        if (pairOrders.some(o => o.inFlightHedge?.status === 'sending' || (!o.slowTerminal && !isZeroFillPendingReconcile(o)))) {
+        if (pairOrders.some(o => o.fillCheckPending || o.inFlightHedge?.status === 'sending' || (!o.slowTerminal && !isZeroFillPendingReconcile(o)))) {
           throw new VarLighterError(409, 'order_still_active', '该配对仍有未终结慢腿挂单或在途快腿委托，请先撤单并核清终态后再解除关注');
         }
         const checkAt = now();
@@ -5210,6 +5344,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               || Math.abs(o.cumFilledQty - b.cumFilledQty) > QTY_EPS
               || Math.abs(o.hedgedQty - b.hedgedQty) > QTY_EPS
               || o.manualSlowClosedQty !== b.manualSlowClosedQty
+              || o.fillCheckPending
               || b.hedgeChanged(o.inFlightHedge)
               || (o.inFlightHedge?.status ?? null) !== b.inflightStatus
               || o.inFlightHedge?.absentStreak !== b.inflightAbsentStreak

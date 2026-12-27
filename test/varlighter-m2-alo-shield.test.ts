@@ -795,7 +795,11 @@ describe('M2 Maker 待核下界', () => {
   type Pending = { clientId: number; qty: number; accountIndex?: number; observedFilledQty?: number; absenceBlocked?: true };
   type Rig = ReturnType<typeof createLiveTestRig>;
   const snapshot = (rig: Rig) => rig.store.state<{
-    orders: { inFlightHedge: Pending | null; hedgedQty: number; hedgeRetries: number; manualSlowClosedQty?: number }[];
+    orders: {
+      inFlightHedge: Pending | null; hedgedQty: number; hedgeRetries: number; manualSlowClosedQty?: number;
+      cumFilledQty: number; seenFillTids: number[]; tidFilledQty?: number; tidQuoteSum?: number; creditedSlowQuote?: number;
+      fillCheckPending?: boolean;
+    }[];
     positions: { qty: number; hedgedQty: number; attentionReason?: string; hedgeShardQtys?: Record<string, number> }[];
     attentionByPair: Record<string, string>;
     adlIncidents: { pendingHedge?: Pending; pendingSlow?: Pending; status: string; reducedQty: number; attempts: number }[];
@@ -977,6 +981,11 @@ describe('M2 Maker 待核下界', () => {
           sz: String(qty), side: 'A', time: rig.now(), dir: 'Close Long', startPosition: '1',
         }, rig.now())!;
         const first = fill(93116, 0.4), next = fill(93117, 0.1);
+        let reported = 0.4;
+        rig.setQueryStatusImpl(async () => ({
+          kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+          filledQty: reported, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '同号撤余',
+        }));
         const pending = rig.engine.onHlUserFill(first);
         await counterpartyAdl(rig, 0.4);
         await pending;
@@ -987,6 +996,7 @@ describe('M2 Maker 待核下界', () => {
         const reboot = rig.buildEngine();
         try {
           await reboot.onHlUserFill(first);
+          reported = 0.5;
           await reboot.onHlUserFill(next);
           await reboot.onHlUserFill(next);
           await reboot.reconcileLive();
@@ -1038,6 +1048,10 @@ describe('M2 Maker 待核下界', () => {
         return confirmed ? { kind: 'done', filledQty: 0.2, avgPrice: 200, note: '同号已成' }
           : { kind: 'unknown', reason: '待核' };
       });
+      rig.setQueryStatusImpl(async () => ({
+        kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+        filledQty: 0.4, origQty: 1, oid: 50002, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '同号撤余',
+      }));
       const pending = rig.engine.onHlUserFill(parseHlUserFillItem({
         tid: 93118, oid: 50002, cloid: close.cloid, coin: 'io:NVDA', px: String(close.order.limit),
         sz: '0.4', side: 'A', time: rig.now(), dir: 'Close Long', startPosition: '1',
@@ -1225,6 +1239,220 @@ describe('M2 Maker 待核下界', () => {
     };
     return fault;
   }
+
+  async function twoUnitOrder(rig: Rig) {
+    rig.engine.updateConfig({
+      on: true, mode: 'live',
+      pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 400, minEdgeBps: 1.0 } },
+    });
+    rig.engine.tick();
+    await rig.engine.waitLiveIdle();
+    const placed = rig.placedAloCalls[0]!;
+    assert.equal(placed.order.qty, 2);
+    const fill = (tid: number, px: number, qty = 1) => parseHlUserFillItem({
+      tid, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(px), sz: String(qty), side: 'B', time: rig.now(),
+    }, rig.now())!;
+    const update = (qty: number, status = 'open') => parseHlOrderUpdateItem({
+      status, statusTimestamp: rig.now(),
+      order: {
+        oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', side: 'B',
+        limitPx: String(placed.order.limit), origSz: '2', sz: String(2 - qty),
+      },
+    }, rig.now())!;
+    const status = (qty: number, working = qty < 2): OrderStatusInspect => ({
+      kind: 'order', status: working ? 'open' : qty === 2 ? 'filled' : 'canceled', working,
+      terminalCanceled: !working && qty < 2, filledQty: qty, origQty: 2, oid: 50001,
+      placeChainAt: rig.now(), statusChainAt: rig.now(), note: '核对同号累计量',
+    });
+    return { fill, update, status, placed, sent: () => rig.hedgeIocCalls.map(c => c.order.qty) };
+  }
+
+  for (const path of ['写入中断重连', '重启', '旧快照重启'] as const) {
+    test(`逐笔与聚合重合：${path}后同一笔回放不增量，第二笔实际成交才再对冲`, async () => {
+      const rig = createLiveTestRig();
+      const fault = interruptWrites(rig, state => path === '写入中断重连' && state.positions[0]?.qty === 1);
+      let reboot: Rig['engine'] | undefined;
+      try {
+        const { fill, update, status, sent } = await twoUnitOrder(rig);
+        const first = fill(17001, 100), second = fill(17002, 120);
+        rig.setQueryStatusImpl(async () => status(1));
+        await rig.engine.onHlOrderUpdate(update(1));
+        await rig.engine.waitLiveIdle();
+        assert.deepEqual(sent(), [1]);
+        if (path === '写入中断重连') {
+          assert.ok(fault.count >= 2);
+          await rig.engine.onHlPrivateReconnected({ disconnectedSince: rig.now() - 5_000 });
+          fault.restored = true;
+        } else {
+          rig.engine.close();
+          if (path === '旧快照重启') {
+            const legacy = snapshot(rig);
+            const order = legacy.orders[0]!;
+            delete order.tidFilledQty;
+            delete order.tidQuoteSum;
+            delete order.creditedSlowQuote;
+            order.seenFillTids = [first.tid];
+            rig.store.setState(MAKER_LIVE_STATE_KEY, legacy, rig.now());
+          }
+          reboot = rig.buildEngine();
+        }
+        rig.setFetchFillsImpl(async () => ({ fills: [first, first], complete: true, truncated: false, pages: 1, error: null }));
+        const engine = reboot ?? rig.engine;
+        if (reboot) await reboot.reconcileLive();
+        else rig.engine.updateConfig({ on: true });
+        await engine.waitLiveIdle();
+        assert.deepEqual(sent(), [1], '原号累计 1 与同笔回放不可相加');
+        const state = snapshot(rig);
+        assert.equal(state.orders[0]?.tidFilledQty, 1);
+        assert.equal(state.orders[0]?.tidQuoteSum, 100);
+        await engine.onHlUserFill(second);
+        await engine.onHlUserFill(second);
+        await engine.waitLiveIdle();
+        assert.deepEqual(sent(), [1, 1]);
+        assert.equal(engine.positions()[0]?.qty, 2);
+        assert.equal(engine.positions()[0]?.entryPriceE, 110);
+      } finally { fault.restored = true; reboot?.close(); rig.cleanup(); }
+    });
+  }
+
+  test('逐笔与聚合重合：两个增量分别按 100 与 120 入账，持仓均价 110 而非 105', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, sent } = await twoUnitOrder(rig);
+      await rig.engine.onHlUserFill(fill(17003, 100));
+      await rig.engine.onHlUserFill(fill(17004, 120));
+      await rig.engine.waitLiveIdle();
+      assert.deepEqual(sent(), [1, 1]);
+      const pos = rig.engine.positions()[0]!;
+      assert.deepEqual([pos.qty, pos.entryPriceE, pos.notionalUsd], [2, 110, 220]);
+      assert.equal(rig.store.makerOrdersRecent(0, rig.now(), pairKey, 10)[0]?.fillPrice, 110);
+    } finally { rig.cleanup(); }
+  });
+
+  test('逐笔与聚合重合：只有一条逐笔但原号累计已到 2，按真实总量补齐且不撤正常在簿单', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, update, status, sent, placed } = await twoUnitOrder(rig);
+      const ids: number[] = [];
+      rig.setQueryStatusImpl(async (_, order) => {
+        ids.push(order.clientId);
+        return status(2);
+      });
+      await rig.engine.onHlOrderUpdate(update(1));
+      await rig.engine.onHlUserFill(fill(17005, 120));
+      await rig.engine.waitLiveIdle();
+      assert.deepEqual(ids, [placed.order.clientId]);
+      assert.deepEqual(sent(), [1, 1]);
+      assert.equal(rig.cancelCalls.length, 0);
+    } finally { rig.cleanup(); }
+  });
+
+  test('逐笔与聚合重合：核单低于已知量或暂不可用时不释放、不撤在簿，按原间隔再查', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, update, status, sent } = await twoUnitOrder(rig);
+      let reads = 0;
+      rig.setQueryStatusImpl(async () => ++reads === 1 ? status(0, false)
+        : reads === 2 ? { kind: 'unknown', reason: '未核清' } : status(1));
+      await rig.engine.onHlOrderUpdate(update(1));
+      await rig.engine.onHlUserFill(fill(17006, 100));
+      await rig.engine.onHlUserFill(fill(17006, 100));
+      assert.equal(reads, 1);
+      assert.equal(snapshot(rig).orders[0]?.fillCheckPending, true);
+      await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'order_still_active' });
+      assert.deepEqual(sent(), [1]);
+      assert.ok(rig.engine.liveOccupancy().some(o => o.reason === 'active_order'));
+      for (const elapsed of [1_500, 0, 1_500]) {
+        rig.advanceClock(elapsed);
+        await rig.engine.onHlUserFill(fill(17006, 100));
+        await rig.engine.waitLiveIdle();
+      }
+      assert.equal(reads, 3);
+      assert.equal(Boolean(snapshot(rig).orders[0]?.fillCheckPending), false);
+      assert.deepEqual(sent(), [1]);
+      assert.equal(rig.cancelCalls.length, 0);
+    } finally { rig.cleanup(); }
+  });
+
+  test('逐笔与聚合重合：512 个编号已满，重启收到新笔后再回放首笔，不把逐出编号重加', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, update, status, sent } = await twoUnitOrder(rig);
+      await rig.engine.onHlOrderUpdate(update(1));
+      rig.engine.close();
+      const seeded = snapshot(rig), ord = seeded.orders[0]!;
+      ord.seenFillTids = Array.from({ length: 512 }, (_, i) => i + 1);
+      ord.tidFilledQty = 1;
+      ord.tidQuoteSum = 100;
+      rig.store.setState(MAKER_LIVE_STATE_KEY, seeded, rig.now());
+      rig.setQueryStatusImpl(async () => status(1.2));
+      const reboot = rig.buildEngine();
+      try {
+        await reboot.onHlUserFill(fill(513, 120, 0.2));
+        await reboot.onHlUserFill(fill(1, 100, 0.1));
+        await reboot.waitLiveIdle();
+        assert.deepEqual(sent(), [1, 0.2]);
+        assert.ok(snapshot(rig).orders[0]?.seenFillTids.includes(1));
+      } finally { reboot.close(); }
+    } finally { rig.cleanup(); }
+  });
+
+  test('逐笔与聚合重合：512 个编号后查无，仅完整同号去重窗口可补累计，截断页不释放', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, update, sent } = await twoUnitOrder(rig);
+      await rig.engine.onHlOrderUpdate(update(1));
+      rig.engine.close();
+      const seeded = snapshot(rig), ord = seeded.orders[0]!;
+      ord.seenFillTids = Array.from({ length: 512 }, (_, i) => i + 1);
+      ord.tidFilledQty = 1;
+      ord.tidQuoteSum = 100;
+      rig.store.setState(MAKER_LIVE_STATE_KEY, seeded, rig.now());
+      const next = fill(513, 120, 0.2);
+      let complete = false;
+      rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '暂时查无' }));
+      rig.setFetchFillsImpl(async () => ({
+        fills: [fill(1, 100), next, next, { ...next, tid: 514, cloid: null, oid: 50011 }],
+        complete, truncated: !complete, pages: 1, error: null,
+      }));
+      const reboot = rig.buildEngine();
+      try {
+        await reboot.onHlUserFill(next);
+        await reboot.waitLiveIdle();
+        assert.deepEqual(sent(), [1]);
+        assert.equal(snapshot(rig).orders[0]?.fillCheckPending, true);
+        complete = true;
+        rig.advanceClock(2_000);
+        await reboot.onHlUserFill(next);
+        await reboot.waitLiveIdle();
+        assert.deepEqual(sent(), [1, 0.2]);
+        assert.equal(snapshot(rig).orders[0]?.cumFilledQty, 1.2);
+        assert.ok(snapshot(rig).orders[0]?.seenFillTids.includes(1));
+      } finally { reboot.close(); }
+    } finally { rig.cleanup(); }
+  });
+
+  test('逐笔与聚合重合：外号或反向逐笔不占编号，已知成交 1 后原号撤单报 0 不得释放', async () => {
+    const rig = createLiveTestRig();
+    try {
+      const { fill, update, status, sent } = await twoUnitOrder(rig);
+      const same = fill(17007, 100);
+      await rig.engine.onHlUserFill({ ...same, oid: 99991 });
+      await rig.engine.onHlUserFill({ ...same, side: 'sell' });
+      assert.deepEqual(sent(), []);
+      await rig.engine.onHlUserFill(same);
+      await rig.engine.onHlOrderUpdate(update(0, 'canceled'));
+      assert.equal(snapshot(rig).orders[0]?.fillCheckPending, true);
+      await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'order_still_active' });
+      rig.setQueryStatusImpl(async () => status(1, false));
+      rig.advanceClock(2_000);
+      await rig.engine.onHlUserFill(same);
+      await rig.engine.waitLiveIdle();
+      assert.deepEqual(sent(), [1]);
+      assert.equal(snapshot(rig).orders.length, 0);
+      assert.equal(rig.engine.positions()[0]?.qty, 1);
+    } finally { rig.cleanup(); }
+  });
 
   for (const owner of ['普通快腿', 'ADL', '强平'] as const) {
     test(`人工解除最终提交故障：${owner}整批保留，重试须重新读取双腿`, async () => {
@@ -1812,6 +2040,10 @@ describe('M2 Maker 待核下界', () => {
         const restarted = rig.buildEngine();
         try {
           rig.setHedgeResolveImpl(async (_, ord) => { queried.push(ord.clientId); return { kind: 'absent', reason: '暂时查无' }; });
+          rig.setQueryStatusImpl(async () => ({
+            kind: 'order', status: 'filled', working: false, terminalCanceled: false,
+            filledQty: 1, origQty: 1, oid: 50001, placeChainAt: rig.now(), statusChainAt: rig.now(), note: '慢腿全成',
+          }));
           rig.advanceClock(ORDER_EXPIRY_MS.lighter);
           for (let i = 0; i < 4; i++) {
             rig.advanceClock(2_000);
@@ -1914,7 +2146,7 @@ describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {
       // 推送两笔私有 WS 成交 -> 立即触发 Lighter 0.00 bps IOC 对冲
       const entFill = parseHlUserFillItem({
         tid: 3001,
-        oid: 50001,
+        oid: 50001 + rig.placedAloCalls.indexOf(entCall),
         cloid: entCall.cloid,
         coin: 'io:NVDA',
         px: String(entCall.order.limit),
@@ -1924,7 +2156,7 @@ describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {
       }, rig.now())!;
       const hlFill = parseHlUserFillItem({
         tid: 3002,
-        oid: 50002,
+        oid: 50001 + rig.placedAloCalls.indexOf(hlCall),
         cloid: hlCall.cloid,
         coin: 'BTC',
         px: String(hlCall.order.limit),
@@ -2996,13 +3228,13 @@ describe('R3 Track-A 修复回归：减仓单豁免整点 pull 护盾、M2 多�
       const part1 = Number((alo1.order.qty * 0.4).toFixed(2));
       const part2 = Number((alo1.order.qty - part1).toFixed(2));
       await rig.engine.onHlUserFill(parseHlUserFillItem({
-        tid: 95001, oid: 60001, cloid: alo1.cloid, coin: 'io:NVDA', px: String(alo1.order.limit), sz: String(part1), side: 'B', time: rig.now(),
+        tid: 95001, oid: 50001, cloid: alo1.cloid, coin: 'io:NVDA', px: String(alo1.order.limit), sz: String(part1), side: 'B', time: rig.now(),
       }, rig.now())!);
       await rig.engine.waitLiveIdle();
 
       rig.advanceClock(500);
       await rig.engine.onHlUserFill(parseHlUserFillItem({
-        tid: 95002, oid: 60001, cloid: alo1.cloid, coin: 'io:NVDA', px: String(alo1.order.limit), sz: String(part2), side: 'B', time: rig.now(),
+        tid: 95002, oid: 50001, cloid: alo1.cloid, coin: 'io:NVDA', px: String(alo1.order.limit), sz: String(part2), side: 'B', time: rig.now(),
       }, rig.now())!);
       await rig.engine.waitLiveIdle();
 
@@ -3024,7 +3256,7 @@ describe('R3 Track-A 修复回归：减仓单豁免整点 pull 护盾、M2 多�
       await rig.engine.waitLiveIdle();
       const alo3 = rig.placedAloCalls.at(-1)!;
       await rig.engine.onHlUserFill(parseHlUserFillItem({
-        tid: 95003, oid: 60003, cloid: alo3.cloid, coin: 'io:NVDA', px: String(alo3.order.limit), sz: String(alo3.order.qty), side: 'B', time: rig.now(),
+        tid: 95003, oid: 50001 + rig.placedAloCalls.indexOf(alo3), cloid: alo3.cloid, coin: 'io:NVDA', px: String(alo3.order.limit), sz: String(alo3.order.qty), side: 'B', time: rig.now(),
       }, rig.now())!);
       await rig.engine.waitLiveIdle();
       const fullQty = alo3.order.qty;

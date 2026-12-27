@@ -1747,9 +1747,10 @@ test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入�
         status: cancelUnknown ? 'open' : 'canceled',
         working: cancelUnknown,
         terminalCanceled: !cancelUnknown,
-        filledQty: slowPosQty,
+        // 第一单只成交 1 股。外部平仓改变实仓，不会抹掉原单成交。
+        filledQty: ord.clientId === aloPlaced[0]?.clientId ? 1 : ord.qty,
         origQty: ord.qty,
-        oid: 9101,
+        oid: 9101 + aloPlaced.findIndex(o => o.clientId === ord.clientId),
         placeChainAt: nowMs,
         statusChainAt: nowMs,
         note: cancelUnknown ? 'open' : 'canceled',
@@ -1923,10 +1924,11 @@ test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入�
       await mk.waitLiveIdle();
       assert.equal(aloPlaced.length, 3);
       const ord3 = aloPlaced[aloPlaced.length - 1]!;
-      slowPosQty = ord3.qty;
-      hedgePosQty = -ord3.qty;
+      slowPosQty = (ord3.side === 'buy' ? 1 : -1) * ord3.qty;
+      hedgePosQty = -slowPosQty;
       await mk.onHlUserFill(parseHlUserFillItem({
-        tid: 9003, oid: 9103, cloid: cloidOf(ord3.clientId).toLowerCase(), coin: 'io:NVDA', px: String(ord3.limit), sz: String(ord3.qty), side: 'B', time: nowMs + 10, dir: 'Open Long', startPosition: '0',
+        tid: 9003, oid: 9103, cloid: cloidOf(ord3.clientId).toLowerCase(), coin: 'io:NVDA', px: String(ord3.limit), sz: String(ord3.qty),
+        side: ord3.side === 'buy' ? 'B' : 'A', time: nowMs + 10, dir: ord3.side === 'buy' ? 'Open Long' : 'Open Short', startPosition: '0',
       }, nowMs + 10)!);
       await mk.waitLiveIdle();
       assert.deepEqual(mk.positions()[0]?.hedgeShardQtys, { '101': ord3.qty });
@@ -1998,9 +2000,10 @@ test('#110 P1: clearLiveAttention 远端核验挂起窗口持有 pairActionLocks
         status: 'canceled',
         working: false,
         terminalCanceled: true,
-        filledQty: Math.abs(slowPosQty),
+        // 第一单全成，第二单撤余时已成 0.5，随后才收到原号迟到增量。
+        filledQty: ord.clientId === aloPlaced[0]?.clientId ? ord.qty : 0.5,
         origQty: ord.qty,
-        oid: 9501,
+        oid: 9501 + aloPlaced.findIndex(o => o.clientId === ord.clientId),
         placeChainAt: nowMs,
         statusChainAt: nowMs,
         note: 'canceled',

@@ -73,6 +73,67 @@ function isStale(read: ResourceSnapshot<unknown>) {
     || (read.status === 'loading' && (read.error !== null || old)));
 }
 
+function samePlainFlags(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+}
+
+function sameMonitorScopes(a: MonitorScopes | null, b: MonitorScopes | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ka = Object.keys(a) as (keyof MonitorScopes)[];
+  const kb = Object.keys(b) as (keyof MonitorScopes)[];
+  return ka.length === kb.length && ka.every(k => {
+    const sa = a[k], sb = b[k];
+    return Boolean(sa) === Boolean(sb) && sa?.enabled === sb?.enabled && sa?.revision === sb?.revision;
+  });
+}
+
+export function sameShellView(a: ShellView, b: ShellView): boolean {
+  return a.generation === b.generation
+    && a.retired === b.retired
+    && a.transport === b.transport
+    && a.tickerTape === b.tickerTape
+    && samePlainFlags(a.modules as Record<string, unknown>, b.modules as Record<string, unknown>)
+    && sameMonitorScopes(a.monitor, b.monitor);
+}
+
+const ShellStatusBar = memo(function ShellStatusBar({
+  state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, onRefresh, onExpired,
+}: {
+  state: ShellView | null;
+  serviceTone: string;
+  serviceLabel: string;
+  clockText: string | null;
+  stale: boolean;
+  status: ResourceSnapshot<ShellView>['status'];
+  errorMessage: string | null;
+  failed: boolean;
+  onRefresh: () => void;
+  onExpired: () => void;
+}) {
+  return <>
+    <details className={`connection-status service-status ${serviceTone}`} id="status">
+      <summary aria-label={`交易服务状态：${serviceLabel}`}>
+        <i className="service-dot" aria-hidden="true" />
+        <span>{serviceLabel}</span>
+        {state && clockText !== null ? <span className="service-clock">{clockText}</span> : null}
+      </summary>
+      <div className="connection-details">
+        <strong>统一交易平台 · 交易服务</strong>
+        {state ? <>
+          <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
+          <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clockText ?? '—'}）` : status === 'offline' ? `网络离线（停留在 ${clockText ?? '—'}）` : errorMessage ? `刷新失败：${errorMessage}（停留在 ${clockText ?? '—'}）` : `正在刷新，停留在 ${clockText ?? '—'}`) : `最近同步 ${clockText ?? '—'}`}</p>
+        </> : <p>{failed ? `读取失败：${errorMessage ?? '网络离线'}` : '正在连接服务…'}</p>}
+        <button type="button" className="host-open" onClick={onRefresh}>立即刷新</button>
+      </div>
+    </details>
+    <HostStatusBadge onExpired={onExpired} />
+    <ConnectionStatus onExpired={onExpired} />
+    <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" /></button>
+  </>;
+});
+
 const RETAINED_MODULES = [
   { key: 'varScreener', disabledMessage: '本服务没有开启 Var 标的筛选', invalidate: invalidateVarScreenerDisplay },
   { key: 'apyx', disabledMessage: '本服务未启用 Apyx 监控模块', invalidate: invalidateApyxDisplay },
@@ -159,7 +220,15 @@ export function App() {
   const handleKillSwitchDone = useCallback(() => {
     invalidateOverviewDisplay(null, true);
   }, []);
-  const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
+  const lastShellRef = useRef<ShellView | null>(null);
+  const parseShell = useCallback((raw: unknown): ShellView => {
+    const next = raw as ShellView;
+    const prev = lastShellRef.current;
+    if (prev && sameShellView(prev, next)) return prev;
+    lastShellRef.current = next;
+    return next;
+  }, []);
+  const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseShell, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
 
   // Retained public quotes are valid only for the observed collector generation, including while another page is open.
@@ -335,26 +404,24 @@ export function App() {
     }
   }
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={<>
-      <details className={`connection-status service-status ${serviceTone}`} id="status">
-        <summary aria-label={`交易服务状态：${serviceLabel}`}>
-          <i className="service-dot" aria-hidden="true" />
-          <span>{serviceLabel}</span>
-          {state && receivedAt !== null ? <span className="service-clock">{clock(receivedAt)}</span> : null}
-        </summary>
-        <div className="connection-details">
-          <strong>统一交易平台 · 交易服务</strong>
-          {state ? <>
-            <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
-            <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clock(receivedAt)}）` : status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，停留在 ${clock(receivedAt)}`) : `最近同步 ${clock(receivedAt)}`}</p>
-          </> : <p>{failed ? `读取失败：${error?.message ?? '网络离线'}` : '正在连接服务…'}</p>}
-          <button type="button" className="host-open" onClick={changed}>立即刷新</button>
-        </div>
-      </details>
-      <HostStatusBadge onExpired={onExpired} />
-      <ConnectionStatus onExpired={onExpired} />
-      <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={changed}><RefreshCw size={15} aria-hidden="true" /></button>
-    </>}>
+  const clockText = state && receivedAt !== null ? clock(receivedAt) : null;
+  const errorMessage = error?.message ?? null;
+  const statusBar = useMemo(() => (
+    <ShellStatusBar
+      state={state}
+      serviceTone={serviceTone}
+      serviceLabel={serviceLabel}
+      clockText={clockText}
+      stale={stale}
+      status={status}
+      errorMessage={errorMessage}
+      failed={failed}
+      onRefresh={changed}
+      onExpired={onExpired}
+    />
+  ), [state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, changed, onExpired]);
+
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={statusBar}>
       <main className="app-content">
         <div className="app-content-inner">
           {expired ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>会话已失效，请刷新页面重新登录（或用数据目录 access-url 里的登录链接）。</Callout> : null}

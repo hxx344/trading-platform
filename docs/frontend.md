@@ -1632,7 +1632,7 @@ web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-va
   - **安全与权限边界**：新增 4 条池路由（`/accounts/{add,credentials,update,remove}`）全部纳入 `wallet_credential` Step-Up（共 14 条写/凭据路由，含 `/api/trade-requests/v1/write/*` 规范路径）并拒绝只读令牌（全模块 20 条路由均返回 403）；`/accounts/update` 与 `/accounts/remove` 走 `okx-account-update` / `okx-account-remove` 编号交易幂等，凭据录入/轮换走普通 `api()` 且在提交成功、取消/清零、SPA 切页组件卸载及 `window.pagehide` 4 处自动清零内存密钥（不因切换窗口或密码管理器复制粘贴触发清零），报错文本经 `redactCredentialError` 脱敏。
   - **双视口验收记录**：`web/test/okx-koru-form.test.mjs`（18/18 通过）与无头 Chrome `web/browser/exdiv-okx-koru.test.mjs`（4/4 通过，一期单账户回归 + 二期 3 账户多账户池全流程 + 二期 R3 凭据轮换/预演修订对齐/L089/孤儿行与满帽错误交互专项），在 `1280×800` 与 `390×844` 双视口实测零 `console.error`、零 `pageerror`、零 CSP 违规、零非空内联 `[style]`、页面主体零横向溢出，`.exdiv-okx-pool-table` / `.exdiv-okx-alloc-table` / `.exdiv-okx-audit-table` 在 `.exdiv-table-wrap` 内独立横向滚动，390px 下表单字号、`.exdiv-okx-scope-bar .exdiv-field` 高度与按钮可达性验收通过。
 
-## 全局壳层、设计令牌一致性、零内联图表与 17 页体验及前端性能升级（R2，回滚版本 `v0.392.1`）
+## 全局壳层、设计令牌一致性、零内联图表与 17 页体验及前端性能升级（R2，回滚版本 `v0.392.2`，兼容 `v0.392.1` / `v0.391.2`）
 
 - **全局设计令牌、按钮与表格规范**：
   - `tokens.css` 补充 `--backdrop-bg` 遮罩令牌（统一 `styles.css` 与 `updates-dialog.css` 弹窗背板），`crowdsec.css` 修正 `--font-mono` 引用。
@@ -1643,3 +1643,5 @@ web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-va
 - **壳层与 17 个非交易台页面体验升级**：
   - **壳层（`TerminalShell` / `App` / `shell.css` / `ticker-tape.css`）**：31 模块展开侧栏紧凑间距阈值上调至 `max-height: 940px`（消除 `1280×900` 纵向裁切），`.open-pages` 补左分隔线与中键关闭标签，移动端顶栏消除 `6px` 透明漏缝并在横屏矮视口保留紧凑 `急停` 按钮；`chain-arb` 纳入 `aster` 容器包装；已关闭模块统一渲染带 `#/settings` 引导的空态面板。
   - **总览 / 归因 / 资产 / 日报 / 机会 / 回放 / 运维与设置**：`OverviewPage` 统一两位小数 USD 金额并将双列断点调至 `1040px`；`AnalyticsPage` 开启悬停激活点与列头双向排序，底栏合计将完整闭环模块与局部记账模块分列展示以保持 `毛利 + 资金费 − 手续费 = 净收益` 恒等；`AssetPage` 固定页头与子页签栏、支持 `#/asset/<tab>` 路由并将后台同步与用户写锁解耦，`AssetPositions` 增加组合 KPI、搜索/非空筛选、窄屏首列 `sticky` 与失败账户快速定位；`DailyReportPage` 补折叠箭头、历史查看回顶与盈亏着色；`MonitorPerpetual` 合并重复类别控件并在分栏模式右缘固定 `交易入口` 列；`NewsPage` 与 `MonitorMoves` 补手动刷新与 `useCoarseNow` 相对时间推进；`VarScreenerPage` 补全列双向排序 + `aria-sort`；`TokenRegimeTriplePlot` 收敛为真实采集的 `1h / 4h` 粒度；`ReplayPage` `xTick` 统一本地时区并默认收拢低频高级参数；`LogsPage` / `AuditLogPage` 切换筛选时自动提交未回车草稿，`StatusPage` 顶栏刷新联动全页子面板，`SettingsPage` / `FeishuAlertsPage` 顶部补充页面内快速跳转条。
+- **前端包体、只读缓存与隐藏页零轮询（`perf(web)`）**：
+  - `MonitorPage.tsx` 剥离顶层 `../monitor-perpetual/perpetual*.css` 静态导入，仅随 `MonitorPerpetual` 懒加载按需拉取；`use-live-resource.ts` `isFundingArbKey` 纳入 `/api/funding-arb/multi-leg`；`read-view-client.ts` 缓存已解析只读快照引用，在 `HTTP 204` 版本未变时零 `JSON.parse` 原引用返回；`App.tsx` 在 `/api/shell` 结构未变时复用原引用并隔离 `TerminalShell` 重绘；`use-perpetual-depth-verify.ts` 与 `use-perpetual-feed.ts` 在 `document.hidden` 时暂停后台深度校验与超时 SSE，切回可见立即恢复。

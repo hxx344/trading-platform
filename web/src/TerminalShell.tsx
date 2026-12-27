@@ -205,7 +205,65 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
   </nav>;
 });
 
-export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, tickerSupported = false, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
+const TerminalTopbar = memo(function TerminalTopbar({
+  route, available, compact, activeSection, paletteOpen, tickerSupported, tickerCollapsed, tickerUnavailable,
+  onOpenKillSwitch, statusBar, show, openPalette, expandTicker,
+}: {
+  route: Route;
+  available: ReadonlySet<NavEntry>;
+  compact: boolean;
+  activeSection: MenuSection | null;
+  paletteOpen: boolean;
+  tickerSupported: boolean;
+  tickerCollapsed: boolean;
+  tickerUnavailable: boolean;
+  onOpenKillSwitch?: () => void;
+  statusBar: ReactNode;
+  show: (section: MenuSection, trigger: HTMLElement) => void;
+  openPalette: () => void;
+  expandTicker: () => void;
+}) {
+  const current = navEntries[route.page];
+  return <header className="topbar">
+    <div className="breadcrumb">
+      <button type="button" className="icon-button mobile-menu" aria-label="打开导航" aria-expanded={Boolean(activeSection)} onClick={e => show('all', e.currentTarget)}>
+        <Menu size={20} aria-hidden="true" />
+      </button>
+      <strong>{current.text}</strong>
+    </div>
+    <strong className="terminal-name">统一交易平台</strong>
+    <OpenPages route={route} available={available} />
+    {compact && <button type="button" aria-label="打开全部模块" title="打开全部模块" className="icon-button module-launcher"
+      aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
+    <button
+      type="button"
+      className="cmd-trigger"
+      data-cmd-trigger=""
+      aria-label="打开快捷命令面板（Ctrl+K）"
+      aria-haspopup="dialog"
+      aria-expanded={paletteOpen}
+      title="快捷跳转与命令搜索（Ctrl+K 或 /）"
+      onClick={openPalette}
+    >
+      <Search size={14} aria-hidden="true" />
+      <span className="cmd-trigger-text">速搜</span>
+      <kbd className="cmd-trigger-kbd">Ctrl+K</kbd>
+    </button>
+    <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
+    {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
+    <div className="topbar-right">
+      {statusBar}
+      {tickerSupported && tickerCollapsed && !tickerUnavailable ? (
+        <button type="button" className="icon-button ticker-restore" aria-label="展开行情滚动条" title="展开行情滚动条" onClick={expandTicker}>
+          <TrendingUp size={15} aria-hidden="true" />
+        </button>
+      ) : null}
+      <span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span>
+    </div>
+  </header>;
+});
+
+export const TerminalShell = memo(function TerminalShell({ route, available, tokenNotice, optionsNotice = null, tickerSupported = false, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
   const groups = useMemo(() => workspaceGroups(available), [available]);
   const [compact, setCompact] = useState(compactByDefault);
   const [tickerCollapsed, setTickerCollapsed] = useState(tickerCollapsedByDefault);
@@ -215,7 +273,7 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
   const opener = useRef<HTMLElement | null>(null);
   const menuRef = useRef<MenuSection | null>(null);
   menuRef.current = menu;
-  const current = navEntries[route.page];
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
   const closeMenu = useCallback(() => {
     setMenu(null);
     opener.current?.focus({ preventScroll: true });
@@ -271,43 +329,21 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
       toggleSidebar={toggleSidebar} closeMenu={closeMenu} show={show} setMenu={setMenu}
     />
     <div className="workspace">
-      <header className="topbar">
-        <div className="breadcrumb">
-          <button type="button" className="icon-button mobile-menu" aria-label="打开导航" aria-expanded={Boolean(activeSection)} onClick={e => show('all', e.currentTarget)}>
-            <Menu size={20} aria-hidden="true" />
-          </button>
-          <strong>{current.text}</strong>
-        </div>
-        <strong className="terminal-name">统一交易平台</strong>
-        <OpenPages route={route} available={available} />
-        {compact && <button type="button" aria-label="打开全部模块" title="打开全部模块" className="icon-button module-launcher"
-          aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
-        <button
-          type="button"
-          className="cmd-trigger"
-          data-cmd-trigger=""
-          aria-label="打开快捷命令面板（Ctrl+K）"
-          aria-haspopup="dialog"
-          aria-expanded={paletteOpen}
-          title="快捷跳转与命令搜索（Ctrl+K 或 /）"
-          onClick={() => setPaletteOpen(true)}
-        >
-          <Search size={14} aria-hidden="true" />
-          <span className="cmd-trigger-text">速搜</span>
-          <kbd className="cmd-trigger-kbd">Ctrl+K</kbd>
-        </button>
-        <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
-        {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
-        <div className="topbar-right">
-          {statusBar}
-          {tickerSupported && tickerCollapsed && !tickerUnavailable ? (
-            <button type="button" className="icon-button ticker-restore" aria-label="展开行情滚动条" title="展开行情滚动条" onClick={expandTicker}>
-              <TrendingUp size={15} aria-hidden="true" />
-            </button>
-          ) : null}
-          <span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span>
-        </div>
-      </header>
+      <TerminalTopbar
+        route={route}
+        available={available}
+        compact={compact}
+        activeSection={activeSection}
+        paletteOpen={paletteOpen}
+        tickerSupported={tickerSupported}
+        tickerCollapsed={tickerCollapsed}
+        tickerUnavailable={tickerUnavailable}
+        onOpenKillSwitch={onOpenKillSwitch}
+        statusBar={statusBar}
+        show={show}
+        openPalette={openPalette}
+        expandTicker={expandTicker}
+      />
       {children}
       {!tickerHidden ? (
         <TickerTape
@@ -330,7 +366,7 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
       onOpenKillSwitch={onOpenKillSwitch}
     />
   </div>;
-}
+});
 
 function BrandMark() {
   return <svg aria-hidden="true" className="brand-mark" viewBox="0 0 36 32" width="34" height="32" fill="currentColor">

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
-import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
+import { VenueError, checkOrderOwner, verifyZeroFillCancellation, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import type { BinanceLeverage } from '../connector.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
@@ -916,7 +916,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       if (!canOrder(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Binance 撤单未发送：合约或客户订单号无效');
-      return orderReport(await signed(binding, endpoints(binding.accountMode).cancel, orderParams(request, remoteId), { signal, beforeSend }), request, 'uncertain', remoteId, positionMode);
+      const receipt = orderReport(await signed(binding, endpoints(binding.accountMode).cancel, orderParams(request, remoteId), { signal, beforeSend }), request, 'uncertain', remoteId, positionMode);
+      return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id, positionMode }));
     },
   };
   return connector;

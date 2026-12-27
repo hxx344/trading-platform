@@ -131,6 +131,27 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   return report;
 }
 
+/** A cancel response can race a fill. Never settle zero from that response alone. */
+export async function verifyZeroFillCancellation(
+  receipt: OrderReport, readOriginal: (remoteId: string) => Promise<OrderReport | null>,
+): Promise<OrderReport> {
+  if (!receipt.terminal || cmp(receipt.filledQuantity, '0') !== 0) return receipt;
+  try {
+    // The connector's query checks the original request, account and order ID.
+    const current = await readOriginal(receipt.remoteId);
+    if (current && current.updatedAt >= receipt.updatedAt) {
+      if (receipt.reasonCode === 'non_ioc' && current.filledQuantity === '0'
+        && (current.status === 'canceled' || current.status === 'expired')) return { ...current, reasonCode: 'non_ioc' };
+      return current;
+    }
+  } catch (error) {
+    if (error instanceof OrderOwnerConflict) throw error;
+  }
+  // This may be the first response with the venue ID. Keep it for independent reconciliation.
+  const { reasonCode: _reason, ...accepted } = receipt;
+  return { ...accepted, status: 'acknowledged', terminal: false };
+}
+
 /** What the venue receives for a chase strategy; maxChasePrice is the worst price it may chase to. */
 export interface StrategyRequest {
   symbol: string;

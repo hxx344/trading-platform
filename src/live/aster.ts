@@ -3,7 +3,7 @@
 // 共用 src/live/aster-client.ts（与 ASTER 模块共享出口 IP 的额度时由调用方传入同一个 AsterClient）。
 // 应答分类：发送前的任何失败是 not-sent；交易所明确拒绝的错误码是 rejected；超时、断线、5xx、限流、读不懂的应答一律 uncertain，
 // 不重发（L039）。查单只有 -2013 才算查无，「查无」不等于未送达，由执行器按请求有效期与次数判断（L093、L212）。
-import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
+import { OrderOwnerConflict, VenueError, checkOrderOwner, verifyZeroFillCancellation, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
 import { parseQuote, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide, type Quote } from '../contracts.ts';
 import { cmp, isMultiple, isZero, mul, sub } from '../decimal.ts';
 import { verifyAsterAccount, AsterAccountDenied, type AsterKey } from './aster-account.ts';
@@ -282,7 +282,10 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       if (!isNativeSymbol(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Aster 撤单未发送：合约或客户订单号无效');
       const key = credentialsOf(binding, true);
       const { data, failure } = await signedWrite(binding, key, 'DELETE', lookupParams(request, remoteId), '撤单', { signal, beforeSend });
-      if (!failure) return orderReport(data, request, 'uncertain', remoteId);
+      if (!failure) {
+        const receipt = orderReport(data, request, 'uncertain', remoteId);
+        return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id }));
+      }
       // -2011 与其余明确拒绝只说明撤单没被受理（委托可能已成交或已撤，也可能还在）；结局以查单为准。
       if (failure.kind !== 'rejected' && failure.code !== CANCEL_UNKNOWN_ORDER_CODE) throw new VenueError('uncertain', `Aster 撤单结果未知：${failure.message}`);
       if (!isPlainCodeMsgRefusal(data, { clientOrderId: request.clientOrderId, symbol: request.symbol })) {

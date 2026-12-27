@@ -456,6 +456,56 @@ test('Binance 零成交 IOC 区分正常到期与自成交保护', async () => {
   }
 });
 
+for (const result of ['成交', '部分成交', '仍在挂', '查无', '超时', '旧终态', '异号', '异主'] as const) {
+  test(`Binance 零成交撤单须按原交易所编号复核（${result}），只撤一次`, async () => {
+    const { venue, connector } = setup();
+    const request = order({ timeInForce: 'gtc' });
+    const { remoteId } = await connector.place(binding(), request, send());
+    const zero = { ...venue.orders.get(request.clientOrderId)!, status: 'CANCELED', executedQty: '0', avgPrice: '0', cumQuote: '0' };
+    venue.script('DELETE /fapi/v1/order', () => json(zero));
+    venue.script('GET /fapi/v1/order', () => {
+      if (result === '查无') return json({ code: -2013, msg: 'Missing' }, 400);
+      if (result === '超时') throw new DOMException('timeout', 'TimeoutError');
+      if (result === '旧终态') return json({ ...zero, updateTime: NOW - 1 });
+      if (result === '异号') return json({ ...zero, orderId: 55 });
+      if (result === '异主') return json({ ...zero, clientOrderId: 'foreign' });
+      if (result === '仍在挂') return json({ ...zero, status: 'NEW' });
+      const full = result === '成交';
+      return json({ ...zero, status: full ? 'FILLED' : 'PARTIALLY_FILLED', executedQty: full ? '2' : '1',
+        avgPrice: '70', cumQuote: full ? '140' : '70', updateTime: NOW + 1 });
+    });
+    const pending = connector.cancel(binding(), request, send());
+    if (result === '异主') await assert.rejects(pending, OrderOwnerConflict);
+    else {
+      const report = await pending;
+      const expected = result === '成交' ? ['filled', true, '2'] : result === '部分成交' ? ['partially-filled', false, '1']
+        : result === '仍在挂' ? ['new', false, '0'] : ['acknowledged', false, '0'];
+      assert.deepEqual([report.status, report.terminal, report.filledQuantity], expected);
+      assert.equal(report.remoteId, remoteId);
+    }
+    const calls = venue.calls.filter(call => call.path === '/fapi/v1/order');
+    assert.deepEqual(calls.map(call => call.method), ['POST', 'DELETE', 'GET']);
+    assert.equal(calls.at(-1)!.params.get('orderId'), remoteId);
+  });
+}
+
+test('Binance 撤余：保留自成交保护原因，已成交部分不被空答覆盖', async () => {
+  for (const partial of [false, true]) {
+    const { venue, connector } = setup();
+    const request = order({ timeInForce: 'gtc' });
+    const { remoteId } = await connector.place(binding(), request, send());
+    const row = { ...venue.orders.get(request.clientOrderId)!, status: 'CANCELED', executedQty: partial ? '1' : '0',
+      avgPrice: partial ? '70' : '0', cumQuote: partial ? '70' : '0' };
+    venue.script('DELETE /fapi/v1/order', () => json(partial ? row : { ...row, status: 'EXPIRED_IN_MATCH' }));
+    venue.script('GET /fapi/v1/order', () => json(row));
+    const report = parseOrderReport(await connector.cancel(binding(), request, { ...send(), remoteId }), request, remoteId);
+    assert.equal(report.terminal, true);
+    assert.equal(report.filledQuantity, partial ? '1' : '0');
+    assert.equal(report.reasonCode, partial ? undefined : 'non_ioc');
+    assert.equal(venue.count('GET /fapi/v1/order'), partial ? 0 : 1);
+  }
+});
+
 test('Binance 连接器：按客户订单号查单与撤单；查无返回 null；回报与请求身份不符时读取失败', async () => {
   const { venue, connector } = setup();
   assert.equal(await connector.query(binding(), order(), { signal: signal() }), null);
@@ -504,7 +554,7 @@ test('Binance 标准与组合账户按已知 orderId 查撤，即使客户号已
     const canceled = await connector.cancel(account, request, cancel);
     assert.deepEqual([canceled.remoteId, canceled.status, original.status, other.status], ['9007199254740993', 'canceled', 'CANCELED', 'NEW']);
     const calls = venue.calls.filter(call => call.path === path && call.method !== 'POST');
-    assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'GET', 'GET', 'GET', 'DELETE', 'DELETE']);
+    assert.deepEqual(calls.map(call => call.method), ['GET', 'GET', 'GET', 'GET', 'GET', 'DELETE', 'DELETE', 'GET']);
     for (const { params } of calls) assert.deepEqual([params.get('symbol'), params.get('orderId'), params.has('origClientOrderId')], ['CLUSDT', remoteId, false]);
   }
 });

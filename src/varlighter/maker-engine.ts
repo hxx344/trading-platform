@@ -1615,7 +1615,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   }
 
+  function requiresCloseHandoff(order: LiveManagedOrder): boolean {
+    return order.record.role === 'close' && order.cumFilledQty > QTY_EPS
+      && (hasUnresolvedAdl(order.record.pairKey) || Boolean(order.manualSlowClosedQty));
+  }
+
   function canSettleLiveOrder(managed: LiveManagedOrder, manual = false): boolean {
+    if (!manual && requiresCloseHandoff(managed)) return false;
     const handedOff = manual ? managed.manualSlowClosedQty ?? 0 : 0;
     return managed.slowTerminal && !managed.fillCheckPending && managed.inFlightHedge === null
       && managed.cumFilledQty - managed.hedgedQty - handedOff <= QTY_EPS;
@@ -2086,6 +2092,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   ): boolean {
     managed.inFlightHedge = null;
     managed.hedgeRetries = filled >= requested - QTY_EPS ? 0 : managed.hedgeRetries + 1;
+    if (requiresCloseHandoff(managed)) recordUnpairedClose(managed);
     if (managed.hedgeRetries >= LIVE_HEDGE_MAX_RETRIES) {
       const remaining = roundNear(managed.cumFilledQty - managed.hedgedQty, managed.sharedSizeDecimals);
       const note = `快腿 ${managed.hedgeVenue} IOC 对冲连续 ${LIVE_HEDGE_MAX_RETRIES} 次未完全成交（残余 ${remaining}），保留残腿待人工确认`;
@@ -2196,24 +2203,38 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return false;
   }
 
+  function recordUnpairedClose(managed: LiveManagedOrder): boolean {
+    const { pairKey } = managed.record;
+    const credited = managed.manualSlowClosedQty ?? 0;
+    const delta = roundNear(managed.cumFilledQty - managed.hedgedQty - credited, managed.sharedSizeDecimals);
+    if (managed.inFlightHedge !== null || !(delta > QTY_EPS)) return false;
+    const pos = livePositionsByPair.get(pairKey);
+    const note = 'ALO 平仓与 ADL 同时发生，保留原号与未配对成交，请人工核实双腿残量';
+    if (pos && pos.id === managed.reducePositionId) {
+      syncSlowLegUnhedgedAdlReduction(pos, delta, managed.sharedSizeDecimals);
+      managed.manualSlowClosedQty = roundNear(credited + delta, managed.sharedSizeDecimals);
+      pos.attentionReason = note;
+    }
+    managed.record.note = note;
+    liveState.attentionByPair[pairKey] = note;
+    return true;
+  }
+
+  function saveCompletedAdl(pairKey: string): void {
+    // ADL 调整期间撤余回报可能已经结清。和 ADL 终态同一事务归档，不等下一次成交。
+    for (const order of liveOrdersForPair(pairKey)) {
+      if (order.record.role === 'close' && canSettleLiveOrder(order)) {
+        deferredHedgeOrders.set(order.record.id, order.record);
+      }
+    }
+    saveHedgeProgress();
+  }
+
   /** 冲突只拦新号。快腿原号未核清时先保留订单，查明后才单扣实际未配对的慢腿余量。 */
   function blockNewHedge(managed: LiveManagedOrder): boolean {
     const { pairKey, role } = managed.record;
     if (role === 'close' && (hasUnresolvedAdl(pairKey) || managed.manualSlowClosedQty)) {
-      const credited = managed.manualSlowClosedQty ?? 0;
-      const delta = roundNear(managed.cumFilledQty - managed.hedgedQty - credited, managed.sharedSizeDecimals);
-      if (managed.inFlightHedge === null && delta > QTY_EPS) {
-        const pos = livePositionsByPair.get(pairKey);
-        const note = 'ALO 平仓与 ADL 同时发生，保留原号与未配对成交，请人工核实双腿残量';
-        if (pos && pos.id === managed.reducePositionId) {
-          syncSlowLegUnhedgedAdlReduction(pos, delta, managed.sharedSizeDecimals);
-          managed.manualSlowClosedQty = roundNear(credited + delta, managed.sharedSizeDecimals);
-          pos.attentionReason = note;
-        }
-        managed.record.note = note;
-        liveState.attentionByPair[pairKey] = note;
-        saveHedgeProgress(managed.record);
-      }
+      if (recordUnpairedClose(managed)) saveHedgeProgress(managed.record);
       return true;
     }
     return Boolean(liveState.attentionByPair[pairKey]) || managed.hedgeRetries >= LIVE_HEDGE_MAX_RETRIES;
@@ -2712,6 +2733,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (outcome.kind === 'rejected') {
         if (managed.cumFilledQty > QTY_EPS) {
           managed.slowTerminal = true;
+          if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
           await runOrderHedgeLoop(managed);
           return;
         }
@@ -2758,6 +2780,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
         applyAggregateFillFloor(managed, outcome.filledQty, outcome.avgPrice ?? managed.record.quotePrice, outcome.ackAt ?? ackAt);
         managed.slowTerminal = true;
+        if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
         await runOrderHedgeLoop(managed);
         finalizeLiveOrderIfSettled(managed, ackAt);
         return;
@@ -2842,6 +2865,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (!statusOut.working) {
           managed.slowTerminal = true;
           managed.record.cancelTotalMs = Math.max(0, ackAt - (managed.record.cancelReqAt ?? ackAt));
+          if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
           await runOrderHedgeLoop(managed);
           finalizeLiveOrderIfSettled(managed, ackAt);
           return;
@@ -2933,6 +2957,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return;
       }
       managed.slowTerminal = true;
+      if (requiresCloseHandoff(managed) && !saveHedgeProgress(managed.record)) return;
       await runOrderHedgeLoop(managed);
       finalizeLiveOrderIfSettled(managed, now());
       return;
@@ -3441,7 +3466,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         if (incident.remainingQty <= QTY_EPS) {
           incident.status = 'done';
           incident.note = `ADL 对侧 reduceOnly IOC 已同步平齐 ${incident.reducedQty}（T${incident.tier}，共 ${incident.attempts} 次）`;
-          saveHedgeProgress();
+          saveCompletedAdl(incident.pairKey);
           pushLiveEvent(matchedPos.pairKey, incident.note, now());
         } else {
           handOffAdl(`ADL 对侧同步只减达独立重试上限 ${HL_ADL_MAX_ATTEMPTS} 次仍余 ${incident.remainingQty}，转人工确认`);
@@ -3633,7 +3658,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (incident.remainingQty <= QTY_EPS) {
       incident.status = 'done';
       incident.note = `慢腿 ${MAKER_SLOW_VENUE_NAMES[slowVenue]} reduceOnly IOC 已同步平齐 ${incident.reducedQty}`;
-      saveHedgeProgress();
+      saveCompletedAdl(incident.pairKey);
     } else {
       handOffCounterpartyAdl(`慢腿 ADL 同步只减仍余 ${incident.remainingQty}，转人工确认`);
     }
@@ -5182,7 +5207,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }
         }
 
-        const handoff = pairOrders.find(o => o.record.role === 'close' && o.manualSlowClosedQty);
+        const handoff = pairOrders.find(requiresCloseHandoff);
+        if (pairOrders.some(o => requiresCloseHandoff(o)
+          && Math.abs(o.cumFilledQty - o.hedgedQty - (o.manualSlowClosedQty ?? 0)) > QTY_EPS)) {
+          throw new VarLighterError(409, 'close_quantity_unresolved', '平仓原号待交接量尚未核清，请保留人工关注');
+        }
         const boundIndices = handoff ? closeAccountIndices(handoff, pos) : null;
         const baselinePos = pos
           ? { ref: pos, id: pos.id, side: pos.side, qty: pos.qty, hedgedQty: pos.hedgedQty }
@@ -5500,7 +5529,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               ord.record.note = ord.reconcileNote;
             }
             ord.inFlightHedge = null;
-            if (!ord.manualSlowClosedQty) ord.hedgedQty = ord.cumFilledQty;
+            if (!requiresCloseHandoff(ord)) ord.hedgedQty = ord.cumFilledQty;
             ord.hedgeRetries = 0;
             ord.record.hedgedQty = ord.hedgedQty;
             settledRecords.push(ord.record);

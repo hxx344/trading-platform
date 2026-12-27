@@ -2169,7 +2169,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => { const current = readOp(op.id); if (current.state !== 'sending') return; Object.assign(current, { ackStrategyId: acked, ackAt }); saveOp(current); });
     }
     const ack = strategyId === null ? null : await checkAck(op, binding, strategyId, ackAt);
-    const settled = write(() => {
+    const settled = writeOrderReceipt(op, report, () => {
       const current = readOp(op.id);
       if (current.state !== 'sending') return null;
       // An id some other operation already holds cannot name this create; the answer is as good as none.
@@ -2239,6 +2239,29 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     op.lastCheckedAt = now();
     op.note = '回报仍待核对原单时标和累计成交';
   }
+
+  // Place, lookup and both cancellation receipts share a single transaction
+  // boundary. A failed operation/event write must not erase an observed fill.
+  // Retry only the evidence, never the transport, accounting or callbacks.
+  function writeOrderReceipt<T>(op: Operation, report: OrderReport | null, commit: () => T): T {
+    if (!report || (op.venue !== 'binance' && op.venue !== 'aster')) return write(commit);
+    try {
+      return write(commit);
+    } catch (error) {
+      if (error instanceof WriterLostError || error instanceof OrderOwnerConflict) throw error;
+      write(() => {
+        const current = readOp(op.id);
+        if (current.jobId !== op.jobId || current.venue !== op.venue || current.request.type === 'chase'
+          || SETTLED.has(current.state) || current.releasedAt != null || current.identityMismatchAt != null
+          || readJob(current.jobId).acknowledgedAt != null) return;
+        const verified = parseOrderReport(report, current.request, current.remoteId);
+        retainCancelEvidence(current, verified);
+        saveOp(current);
+      });
+      throw error;
+    }
+  }
+
   function applyReport(op: Operation, report: OrderReport, reviewingQuantities = false): boolean {
     if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) {
       reject('report_identity', 'Variational 回报与原委托编号字段不符，保留原单待核对', 409);
@@ -2336,7 +2359,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     if (evidence.type === 'found') {
-      return write(() => {
+      return writeOrderReceipt(op, evidence.report, () => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state) || current.varDisputedFill !== op.varDisputedFill) return;
         if (current.varDisputedFill !== undefined && (!evidence.report.terminal || cmp(evidence.report.filledQuantity, current.varDisputedFill) < 0)) return;
@@ -2502,7 +2525,6 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const leg = legAt(job, op.leg), binding = guardedWithdrawal ? bindingStillValid(leg) : bindingOf(accountFor(leg.venue) ?? reject('account_missing', '账户绑定缺失，保留待核对', 409));
     const priorNotSentSince = op.cancelNotSentSince;
     let stopFailed: string | null = null;
-    let uncommitted: OrderReport | undefined;
     // Counted before transport so a crash mid-request stays counted; only a provable not-sent gives it back.
     write(() => { const current = readOp(op.id); current.cancelSent += 1; current.cancelRequestedAt = now(); current.cancelNotSentSince = null; saveOp(current); event(job.id, 'cancel-sent', { op: op.id, attempt: current.cancelSent, ...(reason ? { reason } : {}) }); });
     const beforeSend = () => {
@@ -2525,8 +2547,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           signal, beforeSend, remoteId: op.remoteId, positionMode: leg.positionMode,
           onCancelEvidence: raw => {
             const observed = parseOrderReport(raw, request, op.remoteId);
-            uncommitted = observed;
-            write(() => {
+            writeOrderReceipt(op, observed, () => {
               const current = readOp(op.id);
               if (SETTLED.has(current.state) || current.identityMismatchAt != null || readJob(job.id).acknowledgedAt != null) {
                 reject('withdrawal_changed', '撤单期间任务已交接或结清，停止自动核对', 409);
@@ -2534,12 +2555,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
               retainCancelEvidence(current, parseOrderReport(observed, request, current.remoteId));
               saveOp(current);
             });
-            uncommitted = undefined;
           },
           ...(op.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
         })), request, op.remoteId);
-        if (op.venue === 'binance' || op.venue === 'aster') uncommitted = report;
-        write(() => { const current = readOp(op.id); if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0; if (!SETTLED.has(current.state)) applyReport(current, report); saveOp(current); });
+        writeOrderReceipt(op, report, () => {
+          const current = readOp(op.id);
+          if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0;
+          if (!SETTLED.has(current.state)) applyReport(current, report);
+          saveOp(current);
+        });
       }
     } catch (error) {
       const note = `撤单未确认：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`;
@@ -2547,10 +2571,6 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const current = readOp(op.id);
         if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
-        // A one-off ledger error must not turn a verified receipt into a mere diagnostic.
-        if (uncommitted && !SETTLED.has(current.state) && current.identityMismatchAt == null && readJob(job.id).acknowledgedAt == null) {
-          retainCancelEvidence(current, parseOrderReport(uncommitted, op.request as OrderRequest, current.remoteId));
-        }
         if (error instanceof VenueError && error.kind === 'not-sent') {
           current.cancelSent = Math.max(0, current.cancelSent - 1);
           current.cancelNotSentSince = priorNotSentSince ?? now();

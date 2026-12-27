@@ -946,6 +946,79 @@ test('超过最长执行时间：撤销未成交挂单，任务失败', () => wi
   assert.equal(view.legs[0].operation?.state, 'canceled');
 }));
 
+for (const path of ['首报', '独立查单', '撤单末报'] as const) {
+  for (const failure of path === '撤单末报' ? ['委托行'] : ['委托行', '事件']) {
+    for (const kind of ['活动零量', '部分成交', '非正常撤单']) {
+      test(`收报事务中断只补存待核下限（${path} / ${failure} / ${kind}）`, () => withHarness(async h => {
+        bindAccounts(h.ex);
+        const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69', timeoutMs: 30_000 }));
+        const place = h.binance.place.bind(h.binance);
+        let original!: OrderReport;
+        let interrupted = 0;
+        const t = h.clock.now;
+        const newer = (): OrderReport => ({
+          ...original, updatedAt: t + 200, terminal: kind === '非正常撤单',
+          status: kind === '非正常撤单' ? 'canceled' : kind === '部分成交' ? 'partially-filled' : 'new',
+          filledQuantity: kind === '部分成交' ? '0.4' : '0', averagePrice: kind === '部分成交' ? '69' : null,
+          ...(kind === '非正常撤单' ? { reasonCode: 'non_ioc' as const } : {}),
+        });
+        const zero = (updatedAt: number): OrderReport => ({ ...original, status: 'canceled', terminal: true, updatedAt });
+        h.binance.place = async (...args) => {
+          original = await place(...args);
+          return path === '首报' ? newer() : original;
+        };
+        if (path !== '首报') {
+          await h.ex.tick();
+          h.advance(31_000);
+          h.binance.query = async () => ({ ...original, updatedAt: t + 50 });
+          h.binance.cancel = async (_binding, _request, options) => {
+            if (path === '撤单末报') return newer();
+            return verifyZeroFillCancellation(zero(t + 100), async () => null, options.onCancelEvidence);
+          };
+          if (path === '独立查单') {
+            await h.ex.tick();
+            h.binance.query = async () => newer();
+          }
+        }
+        h.store.db.function('fail_receipt_once', () => Number(interrupted++ === 0));
+        const trigger = failure === '事件'
+          ? `INSERT ON events WHEN NEW.type='${path === '首报' ? 'operation-sent' : 'operation-reconciled'}'`
+          : `UPDATE ON operations WHEN (json_extract(NEW.json,'$.cancelEvidence.updatedAt')=${t + 200}
+            OR json_extract(NEW.json,'$.reasonCode')='non_ioc')`;
+        h.store.db.exec(`CREATE TEMP TRIGGER abort_receipt BEFORE ${trigger} AND fail_receipt_once()
+          BEGIN SELECT RAISE(ABORT, '收报事务写入失败'); END`);
+        await h.ex.tick();
+        assert.ok(interrupted > 0, '确实中断了本次回报写入');
+        const row = h.store.db.prepare('SELECT json FROM operations WHERE job_id=? AND leg=0').get(jobId) as { json: string };
+        const op = JSON.parse(row.json) as Operation;
+        assert.equal(op.remoteId, original.remoteId);
+        assert.equal(op.cancelEvidence?.updatedAt, t + 200);
+        assert.equal(op.cancelEvidence?.filledQuantity, newer().filledQuantity);
+        assert.equal(op.cancelEvidence?.nonIoc, kind === '非正常撤单' ? true : undefined);
+        assert.equal(op.filledQuantity, '0', '独立待核证据不作已成交');
+        assert.equal(h.bybit.calls.place, 0);
+        h.ex.close();
+        assert.equal(h.restart().acquire(), true);
+        h.binance.query = h.binance.cancel = async () => zero(t + 150);
+        await h.ex.tick();
+        assert.equal(opState(h, jobId, 0), 'open');
+        assert.equal(h.ex.jobView(jobId).locked, true);
+        if (kind === '部分成交') {
+          h.binance.query = h.binance.cancel = async () => zero(t + 250);
+          await h.ex.tick();
+          assert.equal(opState(h, jobId, 0), 'open');
+          assert.equal(h.bybit.calls.place, 0);
+          h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0.4', '69');
+          h.binance.query = async () => ({ ...zero(t + 300), filledQuantity: '0.4', averagePrice: '69' });
+          assert.equal((await settle(h, jobId)).legs[1].operation?.quantity, '0.4');
+          assert.equal(h.bybit.calls.place, 1);
+        }
+        assert.equal(h.binance.calls.place, 1);
+      }));
+    }
+  }
+}
+
 for (const mode of ['撤后活动', '撤前活动', '撤单证据首写中断'] as const) {
   test(`活动回报抬高撤单时标，接管后不得采信中间旧终态（${mode}）`, () => withHarness(async h => {
     bindAccounts(h.ex);

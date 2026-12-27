@@ -278,13 +278,13 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
       return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
     },
 
-    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
+    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, onCancelEvidence }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       if (!isNativeSymbol(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Aster 撤单未发送：合约或客户订单号无效');
       const key = credentialsOf(binding, true);
       const { data, failure } = await signedWrite(binding, key, 'DELETE', lookupParams(request, remoteId), '撤单', { signal, beforeSend });
       if (!failure) {
         const receipt = orderReport(data, request, 'uncertain', remoteId);
-        return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id }));
+        return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id }), onCancelEvidence);
       }
       // -2011 与其余明确拒绝只说明撤单没被受理（委托可能已成交或已撤，也可能还在）；结局以查单为准。
       if (failure.kind !== 'rejected' && failure.code !== CANCEL_UNKNOWN_ORDER_CODE) throw new VenueError('uncertain', `Aster 撤单结果未知：${failure.message}`);

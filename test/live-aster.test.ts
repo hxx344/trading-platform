@@ -388,6 +388,20 @@ test('Aster 查单：成交、部分成交、按交易所编号、-2013 才算�
   await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed', /单向/));
 });
 
+test('Aster 撤单证据在查单前同步保存，过时正量保留下限', async () => {
+  const { venue, connector } = setup();
+  const original = venue.addOrder();
+  const observed: string[] = [];
+  venue.queue('DELETE /fapi/v3/order', () => json({ ...original, status: 'CANCELED', executedQty: '0', avgPrice: '0', updateTime: 1_800_000_000_001 }));
+  venue.queue('GET /fapi/v3/order', () => {
+    observed.push('GET');
+    return json({ ...original, updateTime: 1_800_000_000_000 });
+  });
+  const report = await connector.cancel(binding(), order(), { ...send(), onCancelEvidence: r => observed.push(r.filledQuantity) });
+  assert.deepEqual(observed, ['0', 'GET', '0.5']);
+  assert.equal(report.terminal, false);
+});
+
 for (const outcome of ['成交', '查无'] as const) {
   test(`Aster 零成交撤单须按原交易所编号复核（${outcome}）`, async () => {
     const { venue, connector } = setup();

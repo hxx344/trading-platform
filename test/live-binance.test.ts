@@ -95,6 +95,12 @@ test('Binance 只把原委托纯 HTTP 400 -2027 识别为杠杆限额，网关�
   assert.equal(venue.count('POST /fapi/v1/order'), 3);
 });
 
+test('Binance 鉴权失败夹带查无码不可判空', async () => {
+  const { venue, connector } = setup();
+  venue.script('GET /fapi/v1/order', () => json({ code: -2013, msg: 'No order' }, 401));
+  await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+});
+
 for (const body of [null, { code: -2013, msg: 'No order', orderId: 7, executedQty: '1' }]) {
   test(`原号证据 Binance：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
     const { venue, connector } = setup();
@@ -488,6 +494,22 @@ for (const result of ['成交', '部分成交', '仍在挂', '查无', '超时',
     assert.equal(calls.at(-1)!.params.get('orderId'), remoteId);
   });
 }
+
+test('Binance 撤单证据在查单前同步保存，过时正量保留下限', async () => {
+  const { venue, connector } = setup();
+  const request = order({ timeInForce: 'gtc' });
+  const { remoteId } = await connector.place(binding(), request, send());
+  const zero = { ...venue.orders.get(request.clientOrderId)!, status: 'EXPIRED_IN_MATCH', executedQty: '0', avgPrice: '0', cumQuote: '0', updateTime: NOW };
+  const observed: string[] = [];
+  venue.script('DELETE /fapi/v1/order', () => json(zero));
+  venue.script('GET /fapi/v1/order', () => {
+    observed.push('GET');
+    return json({ ...zero, status: 'PARTIALLY_FILLED', executedQty: '1', avgPrice: '70', cumQuote: '70', updateTime: NOW - 1 });
+  });
+  const report = await connector.cancel(binding(), request, { ...send(), onCancelEvidence: r => observed.push(`${r.remoteId}:${r.filledQuantity}:${r.reasonCode ?? '-'}`) });
+  assert.deepEqual(observed, [`${remoteId}:0:non_ioc`, 'GET', `${remoteId}:1:-`]);
+  assert.equal(report.terminal, false);
+});
 
 test('Binance 撤余：保留自成交保护原因，已成交部分不被空答覆盖', async () => {
   for (const partial of [false, true]) {

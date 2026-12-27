@@ -7,7 +7,7 @@ import { createHynixExecution } from '../src/hynix/execution-module.ts';
 import { createExecutorCore } from '../src/legs/executor.ts';
 import { legacyPairRecords } from '../src/legs/legacy-pair-records.ts';
 import { oilExecution } from '../src/oil/execution-module.ts';
-import { OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
+import { OrderOwnerConflict, VenueError, verifyZeroFillCancellation, type OrderRequest, type OrderReport } from '../src/connector.ts';
 import { SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { SESSION, bindAccounts, createHarness, openIntent, previewAndConfirm, settle, type Harness } from './harness.ts';
@@ -945,6 +945,43 @@ test('超过最长执行时间：撤销未成交挂单，任务失败', () => wi
   assert.equal(view.status, 'failed');
   assert.equal(view.legs[0].operation?.state, 'canceled');
 }));
+
+for (const staleFill of ['0', '0.4']) {
+  test(`撤单跨接管保留交易所时标和过时正量 ${staleFill}，新终态仅按实量补对冲`, () => withHarness(async h => {
+    bindAccounts(h.ex);
+    const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69', timeoutMs: 30_000 }));
+    await h.ex.tick();
+    const cancel = h.binance.cancel.bind(h.binance);
+    let receipt!: OrderReport;
+    h.binance.cancel = async (binding, request, options) => {
+      if (receipt) return { ...receipt, updatedAt: receipt.updatedAt - 1 };
+      receipt = await cancel(binding, request, options);
+      return verifyZeroFillCancellation(receipt, async () => ({ ...receipt, updatedAt: receipt.updatedAt - 1,
+        filledQuantity: staleFill, averagePrice: staleFill === '0' ? null : '69' }), options.onCancelEvidence);
+    };
+    h.advance(31_000);
+    await h.ex.tick();
+    assert.equal(opState(h, jobId, 0), 'open');
+    h.binance.query = async () => ({ ...receipt, updatedAt: receipt.updatedAt - 1 });
+    h.ex.close();
+    assert.equal(h.restart().acquire(), true);
+    await h.ex.tick();
+    assert.equal(opState(h, jobId, 0), 'open', '旧零终态不能释放原单');
+    if (staleFill !== '0') {
+      h.binance.query = async () => ({ ...receipt, updatedAt: receipt.updatedAt + 1 });
+      await h.ex.tick();
+      assert.equal(opState(h, jobId, 0), 'open', '新时标也不能抹掉已观察到的正量');
+    }
+    assert.equal(h.ex.jobView(jobId).locked, true);
+    assert.equal(h.bybit.calls.place, 0);
+    h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0.4', '69');
+    h.binance.query = async () => ({ ...receipt, updatedAt: receipt.updatedAt + 2, filledQuantity: '0.4', averagePrice: '69' });
+    const job = await settle(h, jobId);
+    assert.equal(job.status, 'completed', JSON.stringify([job.reason, job.legs.map(l => l.operation), job.events.slice(-2)]));
+    assert.equal(job.legs[1].operation?.quantity, '0.4');
+    assert.deepEqual([h.binance.calls.place, h.bybit.calls.place], [1, 1]);
+  }));
+}
 
 test('撤单结果不明：发送前计数，最多尝试上限次数且按间隔重试', () => withHarness(async h => {
   bindAccounts(h.ex);

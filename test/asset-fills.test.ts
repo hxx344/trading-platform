@@ -196,6 +196,38 @@ test('fresh reads are immediate loading, then expose closed trades; credentials 
   assert.equal(JSON.stringify(result).includes('synthetic'), false);
 });
 
+test('本地时钟回拨后成交重读一次，失败时保留过期标记和原退避', async t => {
+  const f = fixture(); t.after(() => f.database.close()); await f.save();
+  let clock = at, reads = 0, fail = false;
+  const service = createFillsService({ now: () => clock, read: async () => [],
+    fills: async () => {
+      reads++;
+      if (fail) throw new Error('不可用');
+      return [fill('1', at - 120 * minute, 'buy', '1'), fill('2', at - 119 * minute, 'sell', '1')];
+    } });
+  t.after(() => service.close());
+  const read = async () => scope(await service.read(() => f.database, f.unseal));
+  await read(); await service.idle();
+  assert.equal((await read()).status, 'live');
+  clock -= 60 * minute; fail = true;
+  const cached = await read();
+  assert.equal(cached.status, 'stale');
+  assert.equal(cached.refreshing, true);
+  await service.idle();
+  const retry = await read();
+  assert.equal(retry.status, 'stale');
+  assert.equal(retry.refreshing, false);
+  assert.equal(retry.fetchedAt, iso(at));
+  assert.equal(retry.fills.length, 2);
+  assert.equal(reads, 2);
+  clock += minute; fail = false;
+  await read(); await service.idle();
+  const fresh = await read();
+  assert.equal(fresh.status, 'live');
+  assert.equal(fresh.fetchedAt, iso(clock));
+  assert.equal(reads, 3);
+});
+
 test('incremental refresh overlaps ten minutes, deduplicates, recomputes all cached fills and rejects conflicts', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save();
   let clock = at, batch = 0; const requests: { start: number; end: number }[] = [];

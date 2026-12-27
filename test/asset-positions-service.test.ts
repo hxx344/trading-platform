@@ -262,6 +262,38 @@ test('OKX 持仓读取超时后再收到权限拒绝仍撤销缓存世代且无�
   assert.equal(unhandled, 0);
 });
 
+test('本地时钟回拨后持仓与每日快照撤下实时标记，合并刷新后恢复', async t => {
+  const f = fixture(); t.after(() => f.database.close()); await f.save();
+  let clock = at, reads = 0;
+  const waiting = deferred<Position[]>();
+  const service = createPositionsService({ now: () => clock, read: async () => {
+    reads++;
+    return clock === at ? sample : waiting.promise;
+  } });
+  t.after(() => service.close());
+  const read = async () => scope(await service.read(() => f.database, f.unseal));
+  await read(); await service.idle();
+  const before = reads;
+  const previous = await read();
+  assert.equal(previous.status, 'live');
+  clock -= 3_600_000;
+  const daily = service.peek(f.database).find(item => item.scope === 'um')!;
+  assert.equal(daily.status, 'stale');
+  assert.equal(reads, before);
+  for (let i = 0; i < 2; i++) {
+    const cached = await read();
+    assert.equal(cached.status, 'stale');
+    assert.equal(cached.fetchedAt, previous.fetchedAt);
+    assert.equal(cached.refreshing, true);
+  }
+  waiting.resolve([]); await service.idle();
+  const fresh = await read();
+  assert.equal(fresh.status, 'live');
+  assert.equal(fresh.fetchedAt, new Date(clock).toISOString());
+  assert.deepEqual(fresh.positions, []);
+  assert.equal(reads, before * 2);
+});
+
 test('TTL refresh keeps a full snapshot, 90s aging marks stale, and failed refresh preserves data and original fetch time', async t => {
   const f = fixture(); t.after(() => f.database.close()); await f.save(); let clock = at; let fail = false;
   const wait = deferred<Position[]>(); let mode = 'success';

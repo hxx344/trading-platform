@@ -215,12 +215,17 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     if (entry.restoredUnder.current() && age >= 0 && age < POSITION_DISPLAY_AGE) return;
     hideRevoked(entry.scope); entry.restoredUnder = undefined;
   }
+  function currentSample(fetchedAt: string | null) {
+    const age = fetchedAt ? now() - Date.parse(fetchedAt) : NaN;
+    return age >= 0 && age < STALE_AFTER;
+  }
   function inactiveScopes(account: SourceAccount, scopes: ScopeDefinition[], revision: string | null) {
     const healthyMode = (mode: ScopeDefinition['accountMode']) => scopes.some(scope => {
       if (!mode || scope.accountMode !== mode) return false;
       const entry = entries.get(cacheKey(account.key, scope.id));
       if (entry) checkRestored(entry);
-      return !!revision && entry?.revision === revision && entry.scope.status === 'live' && entry.positionGeneration?.permissionCurrent() !== false;
+      return !!revision && entry?.revision === revision && entry.scope.status === 'live'
+        && currentSample(entry.scope.fetchedAt) && entry.positionGeneration?.permissionCurrent() !== false;
     });
     // Binance account modes are exclusive; suppress an unread mode only if its counterpart is working.
     const classic = healthyMode('classic'), portfolio = healthyMode('portfolio');
@@ -498,7 +503,8 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           // Reuse it through the normal verified reader instead of waiting an entire Cap poll.
           const firstCapRead = account.exchange === 'binance' && (scope.id === 'um' || scope.id === 'pm-um')
             && now() - capRequestedAt <= 45_000 && !entry.capResult && !entry.capJob && entry.scope.status === 'live' && !options.read;
-          if (triggerRefresh && !entry.pending && (firstCapRead || sessionRotatedAfterError || now() - entry.attemptedAt >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
+          const attemptAge = now() - entry.attemptedAt;
+          if (triggerRefresh && !entry.pending && (firstCapRead || sessionRotatedAfterError || attemptAge < 0 || attemptAge >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
           if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current, clear: true });
@@ -510,7 +516,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             });
           }
           if (!overview && result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
-          if (result.status === 'live' && result.fetchedAt && now() - Date.parse(result.fetchedAt) >= STALE_AFTER) result.status = 'stale';
+          if (result.status === 'live' && !currentSample(result.fetchedAt)) result.status = 'stale';
           return [result];
         }) };
       }),
@@ -627,7 +633,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           }
           const cycles = cyclesFor(account.exchange, definition.id);
           scopes.push({ exchange: account.exchange, account: account.id, accountName: account.name, generation, scope: definition.id, fetchedAt,
-            status: authorized && entry.scope.status === 'live' && now() - Date.parse(fetchedAt) < STALE_AFTER ? 'live' : 'stale',
+            status: authorized && entry.scope.status === 'live' && currentSample(fetchedAt) ? 'live' : 'stale',
             positions: entry.scope.positions.map(item => {
               // Unlike the live view, a snapshot keeps a summary only while it still describes the held size and entry.
               const slot = cycles && entry.cycleGeneration?.current() && historyPermission(database, account.key, revision) === 'verified' ? entry.cycles?.get(item.id) : undefined;

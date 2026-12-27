@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useDeskJump } from './desk-navigation.ts';
 import './crossex-task.css';
 import { ChevronDown, Clock3, History, Info, Pause, ReceiptText, SlidersHorizontal, Square } from 'lucide-react';
 import type { Job, State } from '../../../src/crossex/types.ts';
@@ -61,6 +62,7 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
 }
 
 export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossExVM; job: Job; state: State; onExpired: () => void }) {
+  const jump = useDeskJump();
   const { plan, status, pending } = job;
   const pair = resolvePair(plan);
   const isLegacyPair = isLegacyKoruPair(pair);
@@ -140,10 +142,10 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       spreadBps: '0',
       slippageBps: plan.slippageBps,
     });
-    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+    jump('.cx-ticket');
   }
   function jumpBalance() {
-    document.querySelector('.cx-balance')?.scrollIntoView({ block: 'center' });
+    jump('.cx-balance');
   }
   return <section className="panel cx-progress" tabIndex={-1} aria-label="任务监控">
     <div className="panel-heading">

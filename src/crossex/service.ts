@@ -25,6 +25,8 @@ import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './hi
 import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
+import { readFundingHistory } from './funding-history.ts';
+import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import {
@@ -2425,6 +2427,46 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     }
     return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
   }
+  let fundingBusy = false;
+  async function fundingHistory(key: string, bindingVersion: string, days: number, before?: number) {
+    await ready;
+    const ledger = book.state, pair = currentPair(ledger), sequence = hooks.store.sequence;
+    const start = now(), to = before ?? start, from = to - days * 86400000 + 1;
+    const epoch = historyEpoch;
+    if (!pair || !isTradingPair(pair) || key !== pairKey(pair) || !ledger.binding ||
+        ![7, 30, 90].includes(days) || !Number.isSafeInteger(to) || to > start || from <= 0) {
+      throw new ContractError(409, 'funding_scope_changed', '配对或查询范围已变化，请刷新');
+    }
+    function check() {
+      assertActive();
+      if (book.blocked || ledger.bindingVersion !== bindingVersion || epoch !== historyEpoch ||
+          hooks.store.sequence !== sequence || unsettled(ledger) || ledger.job?.status === 'review' || now() - start > 17000) {
+        throw new ContractError(409, 'funding_read_changed', '配对正在核对或账户已变化，请稍后刷新资金费');
+      }
+      connected();
+    }
+    check();
+    if (fundingBusy) throw new ContractError(409, 'funding_busy', '正在核对配对资金费，请稍后再试');
+    fundingBusy = true;
+    try {
+      const snapshot = hooks.latest();
+      const account = snapshot?.uid === ledger.binding.uid && snapshot.at <= start && start - snapshot.at < 6000 ? snapshot : null;
+      const result = await readFundingHistory({ api: client(), pair, ledger, scope: hooks.id, account,
+        executions: readRecentExecutions().groups, from, to, observedAt: start, check });
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof ReadFailure && error.auth) {
+        if (book.state.bindingVersion === bindingVersion) clearHistoryCache();
+        throw new ContractError(502, 'crossex_auth_failed', 'CrossEx 鉴权失败，请核对连接');
+      }
+      if (error instanceof ContractError) throw error;
+      throw new ContractError(502, 'funding_history_failed', '资金费账单读取失败或记录不一致，请稍后重试');
+    } finally {
+      fundingBusy = false;
+    }
+  }
+
   async function openingHistory(jobId: string, bindingVersion: string, page: number, refresh: boolean) {
     await ready;
     assertActive();
@@ -3013,7 +3055,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     lockReady: (uid: string) => held?.uid === uid,
     previewFor: (id: string) => previews.get(id)?.view ?? balancePreviews.get(id)?.view ?? rebalancePreviews.get(id)?.view,
     currentCommand: () => commanding,
-    state, history, openingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
+    state, history, openingHistory, fundingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
     performanceOrders() {
       const account = latestAccount()?.account;
       return { ...book.performanceOrders(), account: account?.uid === book.state.binding?.uid ? account : undefined };

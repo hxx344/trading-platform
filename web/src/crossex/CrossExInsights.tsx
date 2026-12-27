@@ -1,0 +1,190 @@
+import { useCallback, useContext, useMemo, useState } from 'react';
+import { ChevronDown, Scale, WalletCards } from 'lucide-react';
+import type Decimal from '../../../src/vendor/decimal.mjs';
+import type { FundingHistory } from '../../../src/crossex/funding-history.ts';
+import type { PortfolioRow, State } from '../../../src/crossex/types.ts';
+import { api } from '../api.ts';
+import { stamp } from '../labels.ts';
+import { Callout } from '../StateViews.tsx';
+import { useLiveResource } from '../use-live-resource.ts';
+import { currentTaskAccount } from './crossex-display.ts';
+import { formatDecimal, marginLegLabels } from './crossex-form.ts';
+import { holdingView, orderImpact, tradeResult } from './desk-insights.ts';
+import { entryCosts, type CostRates } from './entry-costs.ts';
+import { MakerBookContext } from './CrossExMakerAdvice.tsx';
+import type { CrossExVM } from './use-crossex.ts';
+
+const money = (n?: Decimal | null, signed = false, places = 2) => formatDecimal(n?.toFixed(), places, { signed });
+const tone = (n?: Decimal | null) => !n || n.isZero() ? '' : n.gt(0) ? 'cx-up' : 'cx-down';
+const amounts = (values: Record<string, string>) => Object.entries(values)
+  .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
+const discard = () => true;
+
+function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: State; onExpired: () => void }) {
+  const [days, setDays] = useState(30);
+  const [ends, setEnds] = useState<number[]>([]);
+  const [page, setPage] = useState(0);
+  const before = ends.at(-1), bindingVersion = state.bindingVersion;
+  const path = '/api/crossex/funding-history?' + new URLSearchParams({ pairKey: row.key, bindingVersion, days: String(days),
+    ...(before && { before: String(before) }) });
+  const read = useCallback(async (signal: AbortSignal) => {
+    const data = await api<FundingHistory>(path, { signal, timeoutMs: 25000 });
+    if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
+    return data;
+  }, [path, bindingVersion, row.key]);
+  const { data, error, refresh, status } = useLiveResource(path + '#' + state.sessionScope, {
+    intervalMs: null, read, onExpired, clearOnError: discard,
+  });
+  const [a, b] = marginLegLabels(row.pair);
+  const offset = page * 12;
+  return <div className="cx-funding-history">
+    <div className="cx-line">
+      <div className="cx-seg" role="group" aria-label="资金费查询窗口">
+        {[7, 30, 90].map(n => <button type="button" key={n} aria-pressed={days === n}
+          onClick={() => { setDays(n); setEnds([]); setPage(0); }}>{n} 天</button>)}
+      </div>
+      <div className="toolbar">
+        <button type="button" className="button secondary" disabled={!data} onClick={() => {
+          if (data) { setEnds([...ends, data.from - 1]); setPage(0); }
+        }}>更早</button>
+        <button type="button" className="button secondary" disabled={!before}
+          onClick={() => { setEnds(ends.slice(0, -1)); setPage(0); }}>较新</button>
+        <button type="button" className="button secondary" disabled={status === 'loading'}
+          onClick={() => { setPage(0); void refresh(); }}>刷新账单</button>
+      </div>
+    </div>
+    {error ? <Callout tone="error">{error.message}</Callout> : !data ? <small role="status">正在核对交易所资金费账单…</small> : <>
+      <div className="cx-line cx-funding-total">
+        <span>本组已实现资金费{data.complete && !data.unmapped && !data.unassigned ? '合计' : ' · 已核小计'}
+          <b>{amounts(data.total)}</b></span>
+        <small>入账范围 {stamp(data.from)} 至 {stamp(data.to)}</small>
+      </div>
+      {(!data.complete || data.unassigned > 0 || data.unmapped > 0) && <small className="cx-warn">
+        {!data.complete && '分页不完整，仅展示已读部分。'}
+        {data.unassigned > 0 && `两合约有 ${data.unassigned} 笔归属待核，未计入本组。`}
+        {data.unmapped > 0 && `同场所另有 ${data.unmapped} 笔缺少合约映射。`}
+      </small>}
+      {data.periods.length ? <div className="table-wrap"><table className="data">
+        <caption className="muted">逐期资金费 · 本地时间，正收负付，按原币计</caption>
+        <thead><tr><th>结算时间</th><th>{a}</th><th>{b}</th><th>当期净额</th><th>归属</th></tr></thead>
+        <tbody>{data.periods.slice(offset, offset + 12).map(p => <tr key={[p.at, p.settlement, p.verified].join('/')}>
+          <td>{p.settlement ? stamp(p.at) : '结算期待核'}<small>入账 {stamp(p.recordedAt)}</small></td>
+          <td data-label={a}>{amounts(p.a)}</td><td data-label={b}>{amounts(p.b)}</td>
+          <td data-label="当期净额"><b>{amounts(p.net)}</b></td>
+          <td className={p.verified ? 'muted' : 'cx-warn'}>{p.verified ? '本组' : '未归属'}</td>
+        </tr>)}</tbody>
+      </table></div> : <small>该范围未查到可展示的两腿资金费流水。</small>}
+      {data.periods.length > 12 && <div className="toolbar">
+        <button type="button" className="button secondary" disabled={!page} onClick={() => setPage(page - 1)}>上页</button>
+        <small>{page + 1} / {Math.ceil(data.periods.length / 12)}</small>
+        <button type="button" className="button secondary" disabled={offset + 12 >= data.periods.length} onClick={() => setPage(page + 1)}>下页</button>
+      </div>}
+      <small>按本组两腿合约及方向核对，历史配比不另拆分。单腿缺单时仅列已入账金额，缺少期次的实收按入账时间单列。未归属行是合约流水，未按当前仓位分摊。股息调整可能并入资金费。</small>
+    </>}
+  </div>;
+}
+
+export function PairEarnings({ row, vm, state, onExpired }: {
+  row: PortfolioRow; vm: CrossExVM; state: State; onExpired: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const account = vm.unavailable || vm.switchingShort ? null : currentTaskAccount(state, vm.now);
+  const view = account && holdingView(state, row, vm.now);
+  const trading = tradeResult(row, account);
+  const [a, b] = marginLegLabels(row.pair);
+  const active = Number(row.ownedA) !== 0 || Number(row.ownedB) !== 0;
+  const waiting = !trading || (active && !view);
+  const balance = waiting ? '归属待核' : row.residual ? '待配平' : active ? '已配平' : '已空仓';
+  const net = waiting ? null : trading.net;
+  return <section className="cx-earnings" aria-label="当前组合收益">
+    <div className="cx-line">
+      <h3><WalletCards size={16} aria-hidden="true" />{a} / {b}
+        <small className={waiting || row.residual ? 'cx-warn' : 'muted'}>{balance}</small></h3>
+      <small>本组 · USD</small>
+    </div>
+    <dl className="cx-earning-values">
+      <div><dt>累计交易损益</dt><dd className={tone(net)}>{money(net, true)}</dd><small>扣手续费，未含资金费</small></div>
+      <div><dt>持仓浮盈</dt><dd className={tone(view?.floating)}>{money(view?.floating, true)}</dd>
+        <small>已实现毛利 {money(trading?.realized, true)}　费用 {money(trading?.fees)}</small></div>
+      <div><dt>在仓累计资金费</dt><dd className={tone(view?.paid)}>{money(view?.paid, true, 4)}</dd>
+        <small>{view?.shared ? '共享腿不分摊' : '当前仓位周期'}</small></div>
+      <div><dt>下期资金费预估</dt><dd className={tone(view?.next)}>{view?.separate ? '分期结算' : money(view?.next, true, 4)}</dd>
+        <small>{view?.next ? stamp(view.a.next?.at) : '按两腿结算时间核对'}</small></div>
+      <div><dt>在仓初始保证金</dt><dd>{money(view?.im)}</dd><small>任务预留 {formatDecimal(row.reservedUsd, 2)}</small></div>
+    </dl>
+    <div className="cx-line">
+      <details><summary>逐腿收支与口径</summary>
+        {view && [view.a, view.b].map(leg => <p key={leg.name}>{leg.name}　本组 {money(leg.qty, true, 8)}　
+          在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)}</p>)}
+        <p>交易损益按本组已实现毛盈亏加浮盈减手续费计算，按账户汇率折算。下期预估仅在两腿结算时间相差不超过 60 秒时汇总。缺证或缺汇率显示 —。</p>
+      </details>
+      <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && waiting}
+        onClick={() => setExpanded(!expanded)}>历史已实现资金费 <ChevronDown size={14} aria-hidden="true" /></button>
+    </div>
+    {expanded && (waiting ? <small className="cx-warn">账户或归属待核，暂停展示账单。</small>
+      : <FundingLedger row={row} state={state} onExpired={onExpired} />)}
+  </section>;
+}
+
+export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
+  const source = vm.preview ?? vm.estimate;
+  const account = vm.preview?.account ?? currentTaskAccount(state, vm.now);
+  if (!source?.plan || !source.pricing || !account || vm.unavailable || vm.switchingShort || vm.busyJob ||
+      (source.pricing.errors.length && !source.pricing.waitForSpread) ||
+      vm.now >= (vm.preview?.expiresAt ?? source.pricing.expiresAt) || (!vm.preview && vm.estimate?.error)) return null;
+  const view = orderImpact(source.plan, source.pricing, account);
+  if (!view) return null;
+  const batched = source.pricing.next !== source.plan.qty;
+  return <section className="cx-impact" aria-label="下单前后对照">
+    <h3>{vm.preview ? '预览快照' : '持仓试算'} · {batched ? '首批成交后' : '全部成交后'}</h3>
+    <table className="cx-compare"><thead><tr><th>本组仓位</th><th>当前</th><th>变动</th><th>预计</th></tr></thead>
+      <tbody>{view.rows.map(r => <tr key={r.name}><th>{r.name}</th><td>{money(r.before, true, 8)}</td>
+        <td className={tone(r.delta)}>{money(r.delta, true, 8)}</td><td><b>{money(r.after, true, 8)}</b></td></tr>)}</tbody>
+    </table>
+    {view.buffer ? <div className="cx-line"><span>整笔预留后可用 · {view.unit}</span>
+      <span>{money(view.available)} − {money(view.required)} → <b className={view.buffer.lt(0) ? 'cx-down' : ''}>{money(view.buffer)}</b></span>
+    </div> : source.plan.action === 'close' && <small>只减仓，释放保证金以成交后账户回报为准。</small>}
+    <small>仓位按标的数量，正多负空。{batched && '后续批次以当时试算为准。'}{vm.preview && '以上为生成预览时的读数。'}</small>
+  </section>;
+}
+
+export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: State; visible: boolean }) {
+  const books = useContext(MakerBookContext);
+  const [rates, setRates] = useState<CostRates>({ maker: '', taker: '', rpi: '' });
+  const { activePair, draft } = vm;
+  const labels = marginLegLabels(activePair);
+  const result = useMemo(() => visible ? entryCosts(books, activePair, draft, state, rates) : null,
+    [visible, books, activePair, draft, state, rates]);
+  if (!result) return null;
+  if (typeof result === 'string') return <small className="muted">首批成本 · {result}</small>;
+  return <section className="cx-costs" aria-label="首批成本比较">
+    <div className="cx-line">
+      <h3><Scale size={15} aria-hidden="true" />首批成本 · USD</h3>
+      {result.saving && <b className={tone(result.saving)}>较双 FOK {result.saving.lt(0) ? '多花' : '节省'} {money(result.saving.abs(), false, 4)}</b>}
+    </div>
+    <table className="cx-compare"><thead><tr><th>执行方式</th><th>手续费</th><th>盘口成本</th><th>合计</th></tr></thead>
+      <tbody>{result.rows.map(({ mode, makerLeg, value }) => {
+        const selected = draft.mode === mode && (mode === 'fok' || draft.makerLeg === makerLeg);
+        return <tr key={mode + makerLeg} data-selected={selected}>
+          <th>{mode === 'fok' ? '双 FOK' : (mode === 'rpi' ? 'RPI ' : '挂 ') + labels[makerLeg === 'A' ? 0 : 1]}
+            {selected && <small>已选</small>}</th>
+          {typeof value === 'string' ? <td colSpan={3}><small>{value}</small></td> : <>
+            <td>{money(value.fee, false, 4)}</td><td>{money(value.impact, false, 4)}</td>
+            <td><b>{money(value.total, false, 4)}</b>{value.waiting && <small>等待价差</small>}</td>
+          </>}
+        </tr>;
+      })}</tbody>
+    </table>
+    <details><summary>模拟费率与数量 · {Object.values(rates).some(Boolean) ? '自定义' : draft.feeBps + ' bp / 腿'}</summary>
+      <div className="cx-cost-rates">
+        {(['maker', 'taker', 'rpi'] as const).map(k => <label key={k}>{k === 'rpi' ? 'RPI' : k === 'maker' ? 'Maker' : 'Taker'} (bp)
+          <input inputMode="decimal" value={rates[k]} maxLength={15} placeholder={draft.feeBps}
+            onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }}
+            onChange={e => setRates({ ...rates, [k]: e.target.value })} /></label>)}
+      </div>
+      {result.rows.map(r => typeof r.value !== 'string' && <p key={r.mode + r.makerLeg}>
+        {r.mode === 'fok' ? '双 FOK' : r.mode + ' ' + labels[r.makerLeg === 'A' ? 0 : 1]}　A / B　{r.value.sizes}</p>)}
+      <p>按普通盘口中价衡量双腿成交偏离，负值为改善。假设挂单按试算价成交，未计等待期间变化。各模式按各自首批量试算，仅同量比较节省。费率留空沿用委托假设，仅用于此表。</p>
+    </details>
+  </section>;
+}

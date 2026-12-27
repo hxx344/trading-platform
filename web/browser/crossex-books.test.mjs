@@ -236,6 +236,9 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await panel.getByText('试算本批 0.8 股').waitFor();
   await button('预览实盘开仓').click();
   await panel.getByText('预览首批 0.7 股').waitFor();
+  const impact = page.getByRole('region', { name: '下单前后对照' });
+  await impact.getByText('预览快照 · 首批成交后').waitFor();
+  assert.deepEqual(await impact.locator('tbody tr td:last-child').allTextContents(), ['+0.7', '-0.7']);
   const confirm = button('确认实盘计划');
   const preview = await page.locator('.cx-preview').elementHandle();
   await Promise.all([books.closed('OKX'), hidden(page, true)]);

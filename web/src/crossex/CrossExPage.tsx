@@ -1,10 +1,12 @@
 import './crossex.css';
-import { hasLighter, koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
+import { flushSync } from 'react-dom';
+import { DeskJump } from './desk-navigation.ts';
+import { ImpactTable, CostComparison } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { accountLevFor, baseCoinOf, hasLighter, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
@@ -12,10 +14,10 @@ import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
-import { verifiedLeverageNotice } from './crossex-display.ts';
+import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
@@ -185,6 +187,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
             <div className="cx-two">{field('feeBps', '每腿单程费率假设', 'bp')}{(isLegacyExec || draft.dividend !== '0') && field('dividend', '每股股息差假设', legAQuote)}</div>
           </div>
         </details>
+        <CostComparison key={state.sessionScope + ':' + state.bindingVersion + ':' + vm.activeKey} state={state} vm={vm}
+          visible={!preview && !vm.unavailable && !switchingShort && !emptyAmount && !!estimate?.plan && !estimate.error} />
       </fieldset>
       {emptyAmount ? <small className="muted">填入金额后，按本批深度试算成交均价与费用。</small> : <div className="cx-line cx-estimate">
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>
@@ -195,6 +199,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
+      <ImpactTable state={state} vm={vm} />
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !vm.reviewing && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
@@ -284,12 +289,16 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
 function jumpTo(selector: string) {
   const target = document.querySelector<HTMLElement>('.cx-desk ' + selector);
   target?.focus({ preventScroll: true });
-  target?.scrollIntoView({ block: 'start' });
+  target?.scrollIntoView({ block: selector === '.cx-balance' ? 'center' : 'start' });
 }
+
+type Pane = 'all' | 'earnings' | 'trade' | 'risk' | 'history';
 
 function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const vm = useCrossEx(onExpired, retired, historyOpen, initialPair);
+  const [selected, setSelected] = useState<Pane>('all');
+  const showHistory = historyOpen && (selected === 'all' || selected === 'history');
+  const vm = useCrossEx(onExpired, retired, showHistory, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
   if (!state) {
@@ -303,19 +312,40 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
   const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} />;
-  return <div className="cx-desk">
+  const pane = !state.configured || (!state.portfolio && selected === 'earnings') ? 'all' : selected;
+  const account = vm.unavailable ? null : currentTaskAccount(state, now);
+  const risk = account && positionRiskThermometer(account);
+  const row = state.portfolio?.pairs.find(item => item.key === vm.activeKey);
+  const attention = row?.residual || row?.pending || row?.pendingLeverage || state.job?.status === 'review' || state.accountError;
+  function show(next: Pane, selector: string) {
+    flushSync(() => {
+      setSelected(next);
+      if (next === 'history') setHistoryOpen(true);
+    });
+    jumpTo(selector);
+  }
+  const jump = (selector: string) => show('all', selector);
+  return <DeskJump.Provider value={jump}><div className="cx-desk" data-pane={pane} data-attention={!!attention}>
     <div className="cx-route">
       <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M2 6h5c8 0 9 16 17 16h6l-4-5" /><path d="M2 22h5C15 22 16 6 24 6h6l-4 5" />
       </svg>CrossEx</strong>
       <nav aria-label="CrossEx 区域定位">
-        {!vm.switchingPair && state.job && <button type="button" onClick={() => jumpTo('.cx-progress')}><Activity size={15} aria-hidden="true" />任务监控</button>}
-        <button type="button" onClick={() => jumpTo('.cx-books-area')}><Rows3 size={15} aria-hidden="true" />{vm.marketOnly ? '双腿盘口' : '盘口与委托'}</button>
+        {state.configured && <button type="button" aria-pressed={pane === 'all'} onClick={() => jump('.cx-header')}>全部</button>}
+        {state.configured && state.portfolio && <button type="button" aria-pressed={pane === 'earnings'} onClick={() => show('earnings', '.cx-portfolio')}>组合收益</button>}
+        <button type="button" aria-pressed={pane === 'trade'} onClick={() => show('trade', '.cx-books-area')}><Rows3 size={15} aria-hidden="true" />{vm.marketOnly ? '双腿盘口' : '盘口与委托'}</button>
+        {!vm.switchingPair && state.job && <button type="button" onClick={() => jump('.cx-progress')}><Activity size={15} aria-hidden="true" />任务监控</button>}
         {state.configured && <>
-          <button type="button" onClick={() => jumpTo('.cx-positions-panel')}><Wallet size={15} aria-hidden="true" />持仓</button>
-          <button type="button" onClick={() => { setHistoryOpen(true); jumpTo('.cx-history summary'); }}><History size={15} aria-hidden="true" />账户记录</button>
+          <button type="button" aria-pressed={pane === 'risk'} onClick={() => show('risk', '.cx-positions-panel')}><Wallet size={15} aria-hidden="true" />持仓风险</button>
+          <button type="button" aria-pressed={pane === 'history'} onClick={() => show('history', '.cx-history summary')}><History size={15} aria-hidden="true" />账户记录</button>
         </>}
       </nav>
+      {state.configured && <div className="cx-desk-status">
+        {risk ? <><span>初始占用 <b>{risk.imr.pct == null ? '—' : risk.imr.pct.toFixed(1) + '%'}</b></span>
+          <span className={risk.mmr.level !== 'normal' ? 'cx-warn' : ''}>维持占用 <b>{risk.mmr.pct == null ? '—' : risk.mmr.pct.toFixed(1) + '%'}</b></span></>
+          : <span className="cx-warn">账户待刷新</span>}
+        {attention && <b className="cx-warn">需核对</b>}
+      </div>}
       {verified && <details className="cx-receipt" key={state.sessionScope + state.notice}>
         <summary><CheckCheck size={15} aria-hidden="true" />操作记录</summary>
         <p>{state.notice}</p>
@@ -326,7 +356,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         {vm.switchingShort ? <small role="status">切换中…</small>
           : vm.loadingHistory ? <small role="status">读取记录…</small> : null}
         <small>快照 {clock(state.now)}</small>
-        {!vm.marketOnly && <button type="button" className="button secondary cx-jump" onClick={() => jumpTo('.cx-ticket')}>去委托</button>}
+        {!vm.marketOnly && <button type="button" className="button secondary cx-jump" onClick={() => jump('.cx-ticket')}>去委托</button>}
         <button type="button" className="button secondary" disabled={busy} onClick={() => void refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
         <button type="button" className="button secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>
           <KeyRound size={14} aria-hidden="true" />{state.configured ? '账户与杠杆' : '连接账户'}
@@ -341,7 +371,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{state.notice}</Callout>}
     {!vm.switchingPair && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
-    {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} />}
+    {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} onExpired={onExpired} />}
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
     {settings && (
       <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err" onDismiss={() => setSettings(false)} dismissLabel="关闭">
@@ -358,7 +388,6 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       </LazyBoundary>
     )}
     {koreaPair(vm.activePair) && !vm.switchingShort && <KoreaPanel key={state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />}
-    {!vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />}
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
       {vm.switchingPair ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
         : <Quotes mainSymbol={vm.mainSymbol} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
@@ -368,6 +397,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         {!vm.switchingPair && vm.isLegacyExec && <Dividend pricing={pricing} />}
       </>}
     </div>
+    {!vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />}
     {!vm.switchingPair && state.configured && <HistorySection state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
-  </div>;
+  </div></DeskJump.Provider>;
 }

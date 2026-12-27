@@ -102,6 +102,19 @@ export function crossExModule(service?: CrossExService, books = createBookStream
         },
       },
       {
+        method: 'GET', path: '/api/crossex/funding-history', timeoutMs: 25_000,
+        async handle(request) {
+          const { service: active } = session(request);
+          const params = request.url.searchParams;
+          const key = params.get('pairKey'), binding = params.get('bindingVersion');
+          const days = params.get('days') ?? '30', before = params.get('before');
+          if (!binding || !key || !/^(7|30|90)$/.test(days) || (before !== null && !/^[1-9]\d{12}$/.test(before))) {
+            throw new ContractError(400, 'invalid_param', '配对资金费查询参数无效');
+          }
+          return { status: 200, body: await active.fundingHistory(key, binding, Number(days), before ? Number(before) : undefined) };
+        },
+      },
+      {
         method: 'GET', path: '/api/crossex/opening-history', timeoutMs: 25_000,
         async handle(request) {
           const { service: active } = session(request);

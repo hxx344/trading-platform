@@ -42,3 +42,11 @@ R3。目标为 CrossEx 现有专户内的永续双腿开平、调仓与恢复。
 ## 回退
 
 回退目标为已核实正式附件的 `v0.393.1`。停止新任务及自动操作，按原号核清未决委托、残腿和持仓。确认含 Lighter 的组合已空仓，再移除相关空闲组合和收藏，保留账本后回退。无法核清时保留当前版本。旧版仅可查看 Lighter 行情。
+
+## 主线门禁后的修正（2026-12-28，R2）
+
+[首次主线 CI](https://github.com/hxx344/trading-platform/actions/runs/52153811269) 两次在 `web/test/crossex-entry.test.mjs` 原第 183 行失败。原有断言将 Lighter 列入只读入口，与本次支持范围冲突。本地首轮只运行了表单与浏览器用例，遗漏了价差导入单测。首轮另有资金费多腿求解性能用例超时，自动重跑通过，未改求解代码和阈值。[原发布门禁](https://github.com/hxx344/trading-platform/actions/runs/52153811357) 阻止签名发布。保留 v0.394.0 标签，已核对该版本无正式附件。
+
+修正范围 `0bc694b5..51fcc5cb`。原测试继续覆盖 Deribit、Aster 和 Kraken 只读以及 Hyperliquid 主盘入口。为 Lighter 与 Bybit 的 TRUMP/USDC 增加双向合约映射、仅导入合约、默认 Maker、目录缺失与结算币不匹配断言。`src/service/rollback-rules.ts` 及 `test/rollback-preview.test.ts` 将首个有效边界改为 v0.394.1，排除 v0.394.0，回滚目标仍为 v0.393.1。同步 `docs/crossex.md`。无交易逻辑、界面源码和升级执行变动。
+
+本地 `pnpm check`、`git diff --check` 与 CrossEx 的 entry、form、portfolio、spread、write 五组前端单测及 rollback-preview 共 113 项通过。复用前文的构建、执行器和浏览器验收。未接实盘，Linux 全量重跑由新版本主线 CI 把关。独立增量只读复审通过，P0、P1、P2 均为 0。

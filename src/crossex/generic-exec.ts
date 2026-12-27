@@ -4,7 +4,7 @@ import { lighterOrderIssue } from './lighter-rules.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure } from './client.ts';
+import { cleanMakerReport, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure } from './client.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -59,6 +59,7 @@ const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
 const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
 const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
+const GENERIC_REPOST_MS = 500;
 export const MAX_GENERIC_REPRICES = 8;
 
 // Written with the first intent. The starting positions and confirmed fills
@@ -218,8 +219,16 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
 interface MakerReceipts {
   live: () => boolean;
   accepted?: string;
+  acceptedAt?: number;
   cancelled?: string;
   uncertain?: boolean;
+}
+
+// A complete push is a hint to re-read the original order, never a settlement.
+interface OrderEvents {
+  live: () => boolean;
+  terminal?: Order;
+  wake?: () => void;
 }
 
 async function resolvePendingOrder(
@@ -234,6 +243,7 @@ async function resolvePendingOrder(
     sleep?: (ms: number) => Promise<void>;
     pollSleep?: (ms: number) => Promise<void>;
     receipts?: MakerReceipts;
+    events?: OrderEvents;
   },
 ): Promise<Order> {
   const { book, now } = runtime;
@@ -241,6 +251,24 @@ async function resolvePendingOrder(
   const waitMs = opts?.waitMs ?? 0;
   const interruptibleSleep = opts?.sleep ?? runtime.pause;
   const pollSleep = opts?.pollSleep ?? runtime.pause;
+  const events = opts?.events;
+  const canExpedite = () => events?.live() && !book.evidence.pendingConflict &&
+    !book.evidence.pendingIdentityConflict && !(client.readBackoff?.() ?? 0);
+  const terminalSeen = () => events?.terminal?.text === watch.intent.text && events.terminal.id === watch.orderId;
+  let consumed = false;
+  const waitForTerminal = async (ms: number) => {
+    if (!events || consumed || !canExpedite()) return pollSleep(ms);
+    if (terminalSeen()) { consumed = true; return; }
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        if (!terminalSeen() || !canExpedite()) return;
+        consumed = true;
+        resolve();
+      };
+      events.wake = wake;
+      void pollSleep(ms).then(resolve, reject);
+    }).finally(() => { events.wake = undefined; });
+  };
   const tryCancel = async (orderId: string) => {
     if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict) {
       return 'skip' as const;
@@ -263,13 +291,18 @@ async function resolvePendingOrder(
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
+    let restingId: string | undefined;
     const korea = book.state.job && koreaPair(resolvePair(book.state.job.plan));
     const streamed = korea || !!runtime.link;
     while (true) {
       // 成交推送可能领先查询。仅按已绑定的原号撤余，仍等终态核账后才对冲。
       const known = book.evidence.pendingId;
+      // A clean full fill needs a lookup before a redundant cancellation.
+      // If the read is inconclusive the normal stopNow path still cancels.
+      const full = terminalSeen() && events?.terminal?.status === 'FILLED' && canExpedite();
       if (streamed && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
-          (book.evidence.pendingPositive || now() >= deadline)) {
+          ((!full && book.evidence.pendingPositive) || now() >= deadline ||
+            (restingId === known && opts?.shouldStop?.() && canExpedite()))) {
         cancelAttempts++;
         lastCancelAt = now();
         cancelNextAt = lastCancelAt + 1000;
@@ -302,6 +335,7 @@ async function resolvePendingOrder(
         validateReport(book, order, 'pending', {
           cancelLaggingOpen: streamed || Boolean(book.state.job && splitOpenPlan(book.state.job.plan) && isMakerMode(book.state.job.plan.mode)),
         });
+        restingId = order.id;
       }
       const partial = Boolean(streamed && book.evidence.pendingPositive);
       const stopNow = partial || Boolean(opts?.cancelNow)
@@ -319,6 +353,12 @@ async function resolvePendingOrder(
         const cancelRes = await tryCancel(knownId);
         if (cancelRes === 'fatal') {
           cancelAttempts = MAX_CANCEL_ATTEMPTS;
+        } else if (cancelRes === 'sent' && cancelAttempts === 1 && order && now() < Math.min(deadline, lastCancelAt + 3000) &&
+            (canExpedite() || (opts?.cancelNow && !runtime.stopping() && !book.state.job?.stopRequested &&
+              !(client.readBackoff?.() ?? 0)))) {
+          // One immediate REST confirmation after cancelling a verified live
+          // order. A stale reply then falls back to the normal bounded waits.
+          continue;
         }
       }
       const timedOut = (lastCancelAt > 0 && now() >= lastCancelAt + 3000) || now() >= deadline + 3000;
@@ -333,15 +373,23 @@ async function resolvePendingOrder(
       }
       const backoff = lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500);
       const waitStepMs = streamed && !stopNow ? Math.min(backoff, Math.max(0, deadline - now())) : backoff;
-      // 仅在尚未进入撤单/停止且本轮查单正常时使用可打断睡眠以便即时唤醒首次撤单；
-      // 进入 stopNow 或 lookupFailed 后的轮询必须走真实定时等待，避免 0ms 空转刷查单（#88 P1-1）。
-      await (stopNow || lookupFailed ? pollSleep(waitStepMs) : interruptibleSleep(waitStepMs));
+      // Stop, network failure and ordinary book noise must not spin the poller (#88).
+      if (lookupFailed) await pollSleep(waitStepMs);
+      else if (stopNow || (!consumed && terminalSeen() && canExpedite())) await waitForTerminal(waitStepMs);
+      else await interruptibleSleep(waitStepMs);
     }
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
-  let lastError: unknown;
+  let lookupFailed = false;
+  let finalPollAt = 0;
   for (let i = 0; i < 3; i++) {
-    if (i) await pollSleep(i * 250);
+    if (i === 1) {
+      finalPollAt = now() + 750;
+      if (lookupFailed) await pollSleep(250);
+      else await waitForTerminal(250);
+    }
+    // An early second lookup must not also bring the last fallback forward.
+    if (i === 2) await pollSleep(consumed ? Math.max(500, Math.min(750, finalPollAt - now())) : 500);
     let order: Order | null = null;
     try {
       order = await client.lookup(watch.intent, watch.orderId, watch);
@@ -351,7 +399,7 @@ async function resolvePendingOrder(
         throw error;
       }
       if (error instanceof ContractError) throw error;
-      lastError = error;
+      lookupFailed = true;
       continue;
     }
     if (!order) continue;
@@ -363,9 +411,8 @@ async function resolvePendingOrder(
       });
       return order;
     }
-    validateReport(book, order);
+    validateReport(book, order, 'pending', { cancelLaggingOpen: terminalSeen() });
   }
-  if (lastError instanceof Error) throw conflict('委托结果未确认，请按原编号核对，未重发');
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
 
@@ -374,7 +421,7 @@ async function submitAndWait(
   intent: Intent,
   guard: () => void,
   opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
-    firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; start?: GenericRepair; secondTarget?: string;
+    firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
     reduction?: boolean; repricing?: () => boolean },
 ): Promise<Order> {
   const { book, now, client } = runtime;
@@ -409,7 +456,10 @@ async function submitAndWait(
       (isMakerTif(intent.tif) || intent.tif === 'IOC') ? link.ws : undefined;
     const orderId = await placeApi.place(intent, watch, ws);
     watch.record([{ orderId }]);
-    if (opts?.receipts) opts.receipts.accepted = orderId;
+    if (opts?.receipts) {
+      opts.receipts.accepted = orderId;
+      opts.receipts.acceptedAt = now();
+    }
   } catch (error) {
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
@@ -698,9 +748,19 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     let reprice = false, streamLost = false;
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
+    const live = () => !notRunning() && !streamLost && !!link && link === runtime.link && link.ws.alive &&
+      link.job === jobId && link.binding === book.state.bindingVersion && link.ws.uid === book.state.binding?.uid &&
+      link.version === initialVersion;
+    const events: OrderEvents | undefined = link ? { live } : undefined;
+    let accountChanges = 0;
     if (link) {
+      link.prices.track(market, job.plan, freshMarket);
       link.notify = (channel, data) => {
-        if (book.state.job?.id !== jobId || !book.state.job.pending || book.state.bindingVersion !== link.binding) return;
+        if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
+        if (!book.state.job.pending) {
+          if (channel === 'asset' || channel === 'position') accountChanges++;
+          return;
+        }
         const pending = book.state.job.pending;
         if (channel === 'position' || channel === 'asset') {
           if (pending.text === intentFirst.text && (channel === 'position' || (opening &&
@@ -718,6 +778,18 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         try { capturePush(book, data, channel === 'usertrades'); }
         catch { streamLost = true; }
+        if (events && channel === 'order' && data.order_id === book.evidence.pendingId &&
+            events.terminal?.text !== pending.text && live() && !book.evidence.pendingConflict) {
+          try {
+            const order = pushedOrder(data, watchEvidence(book)!);
+            if (order.terminal && cleanMakerReport(order) && book.state.pendingAt !== null &&
+                order.at >= book.state.pendingAt - 1000 && order.at <= now() + 1000 && now() - order.at < 6000) {
+              events.terminal = order;
+              events.wake?.();
+              wakePending();
+            }
+          } catch { /* Incomplete frames still count as evidence, never as fast confirmation. */ }
+        }
         if (book.evidence.pendingPositive || book.evidence.pendingConflict || streamLost) wakePending();
       };
       link.lost = () => { streamLost = true; wakePending(); };
@@ -743,17 +815,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (top && !new D(top).eq(firstLimit)) { reprice = true; wakePending(); }
       });
       detach = () => { unsubscribe(); link.notify = undefined; link.lost = undefined; };
-      void link.prices.read(market, job.plan, true).catch(() => { streamLost = true; wakePending(); });
     }
     if (korea && closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) {
       book.update(s => { s.job!.exitTriggered = true; });
     }
     let orderFirst: Order;
     let quoteExpired = false;
-    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? {
-      // Recheck after private reads settle, including a disconnect during cancellation.
-      live: () => !notRunning() && !streamLost && !!link && link === runtime.link && link.ws.alive && link.version === initialVersion,
-    } : undefined;
+    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? { live } : undefined;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
         if (notRunning() || streamLost || reprice || (link && (link !== initialLink || runtime.link !== link ||
@@ -768,7 +836,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (quoteExpired || market.isBookCurrent?.(freshMarket.gate) === false
           || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {
-        receipts,
+        receipts, events,
         start: job.autoResume?.generic === true && job.autoResume.until === job.validUntil && canAutoResume(plan) ? {
           batch: batchId, binding: book.state.bindingVersion, until: job.validUntil, pair: pairKey(pair),
           beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0', beforeDone: job.done,
@@ -848,7 +916,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         else if (reprice && nextStatus === 'paused' && (s.job!.chaseCount ?? 0) > MAX_GENERIC_REPRICES) {
           s.job!.message = '连续追价已达上限，请复核';
         }
-        s.job!.nextAt = nextStatus === 'running' ? now() + (reprice ? 500 : job.plan.intervalSec * 1000) : null;
+        const at = now();
+        let delay = reprice ? GENERIC_REPOST_MS : job.plan.intervalSec * 1000;
+        if (reprice && normalCancel && receipts?.acceptedAt !== undefined && receipts.live() && hasContinuousReprice(s.job!)) {
+          // Count time already spent resting and confirming cancellation. Keep
+          // the full gap between orders even on an instantaneous round trip.
+          delay = Math.max(0, GENERIC_REPOST_MS - Math.max(0, at - receipts.acceptedAt), api.readBackoff?.() ?? 0);
+        }
+        s.job!.nextAt = nextStatus === 'running' ? at + delay : null;
         s.job!.updatedAt = now();
       });
       return {};
@@ -861,8 +936,34 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const staleAt = (at: number, ref: number, ttl: number) =>
       !Number.isSafeInteger(at) || at <= 0 || at > ref + 1000 || ref >= at + ttl;
     const marketReadAt = now();
-    let hedgeMarket = await readPairMarket();
-    const hedgeAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap);
+    const beforeReads = accountChanges;
+    const quotes = readPairMarket();
+    if (plan.dividendMandate) await quotes;
+    const [prices, owner] = await Promise.allSettled([
+      quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap),
+    ]);
+    if (owner.status === 'rejected') throw owner.reason;
+    if (prices.status === 'rejected') throw prices.reason;
+    let hedgeMarket = prices.value;
+    let hedgeAcc = owner.value;
+    if (beforeReads !== accountChanges) {
+      // A private update during the new overlap can invalidate the earlier
+      // account. Re-read once after the quote, retaining the stricter limits.
+      requireOwned(book.state, hedgeAcc, now());
+      const version = accountChanges;
+      const next = await api.account(undefined, openReadCheck(runtime));
+      const key = secondLeg.symbol;
+      if (version !== accountChanges || next.positionVersion !== hedgeAcc.positionVersion ||
+          (opening && (hedgeAcc.openBlocked || accountLevFor(next, key) !== accountLevFor(hedgeAcc, key) ||
+            accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key) ||
+            next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key] ||
+            JSON.stringify(accountRisksFor(next, key)) !== JSON.stringify(accountRisksFor(hedgeAcc, key))))) {
+        throw conflict('对冲前账户或风险条件变化，请复核持仓');
+      }
+      requireOwned(book.state, next, now());
+      hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
+    }
+    const verifiedChanges = accountChanges;
     if (now() - marketReadAt > 2000) {
       hedgeMarket = await readPairMarket();
     }
@@ -1070,11 +1171,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     );
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
-      if (now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
+      if (accountChanges !== verifiedChanges || now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
         || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
         throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
       }
-    }, { secondTarget: qtySecond.toFixed() });
+    }, { secondTarget: qtySecond.toFixed(), events });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);
     requireOwned(book.state, afterAcc, now());
@@ -1350,6 +1451,12 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
 }
 
 export async function reconcileGenericPending(runtime: Runtime): Promise<string> {
+  return (await reconcileGenericAccount(runtime)).message;
+}
+
+// Only this reconciliation pass may use the post-settlement account to
+// transition back to running. Every actual order gets a fresh preflight.
+export async function reconcileGenericAccount(runtime: Runtime) {
   const { book, client, now } = runtime;
   const api = client();
   if (book.state.job?.pending) {
@@ -1383,7 +1490,7 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
     });
-    return `已核清 ${order.id}`;
+    return { message: `已核清 ${order.id}`, account: acc, revision: book.revision };
   }
   const acc = await api.account();
   requireOwned(book.state, acc, now());
@@ -1411,7 +1518,7 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
       s.job.updatedAt = now();
     }
   });
-  return isMatched ? '实仓与账本一致' : '实仓与账本一致（存在残腿）';
+  return { message: isMatched ? '实仓与账本一致' : '实仓与账本一致（存在残腿）', account: acc, revision: book.revision };
 }
 
 export function describeLegSign(side: 'LONG' | 'SHORT'): 1 | -1 {

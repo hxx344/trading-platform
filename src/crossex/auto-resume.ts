@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericPending, repairGenericResidual } from './generic-exec.ts';
+import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
@@ -602,6 +602,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       });
     }
     if (!alive()) return;
+    let verified: Account | undefined;
     if (isLegacyExecution(plan)) {
       let change: ((s: Ledger) => void) | undefined;
       // 单腿处理自己会读取并核对实仓。没有未决原单时不重复读一轮账户。
@@ -623,8 +624,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);
     } else {
-      await reconcileGenericPending(runtime);
+      const checked = await reconcileGenericAccount(runtime);
       if (!alive()) return;
+      checkLock();
+      if (book.revision === checked.revision) verified = checked.account;
       if (!isPairCleanlyMatched(book.state, resolvePair(plan))) {
         const allow = () => {
           checkLock();
@@ -657,7 +660,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (restored && restored.done === settled.done && restored.sent >= MAX_CLOSE_RESTORES) {
       return giveUp('已配平，同一平仓进度已达回补上限');
     }
-    const account = await client().account();
+    const account = verified ?? await client().account();
     if (!alive()) return;
     requireJobWindow(settled, now());
     requirePlan(book.state, account, plan, now(), settled.done, settled.startOwned ?? '0');

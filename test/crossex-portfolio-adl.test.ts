@@ -618,15 +618,18 @@ test('通用残腿保护回执丢失只查原号，未核、授权撤销、外�
   }
 });
 
-async function repricingFixture(t: TestContext, zeroFills: number) {
-  const f = fixture(t);
-  f.generic();
+async function repricingFixture(t: TestContext, zeroFills: number, pair = left, maker: 'A' | 'B' = 'A') {
+  const f = fixture(t, pair);
+  f.generic(maker);
   const { runtime, book } = f.a;
   const ws = { uid, alive: true, close() {}, request: () => undefined };
   let update: ((venue: 'GATE') => void) | undefined;
-  const data = await runtime.market.readPair!(left, true);
+  const data = await runtime.market.readPair!(pair, true);
   const prices = {
-    read: async () => data,
+    track(_feed: Runtime['market'], _plan: Job['plan'], m: typeof data) {
+      assert.equal(m.gate.symbol, pair.legA.symbol);
+      assert.equal(m.short.symbol, pair.legB.symbol);
+    },
     snapshot: () => ({ gate: { ...data.gate, bid: '99.50' }, short: data.short }),
     onUpdate(fn: typeof update) { update = fn; return () => { update = undefined; }; },
   } as unknown as NonNullable<Runtime['link']>['prices'];
@@ -717,6 +720,240 @@ async function continuousFixture(t: TestContext, zeroFills: number) {
   setup.book.update(s => { s.job!.autoResume!.continuousRepriceUntil = s.job!.validUntil; });
   return setup;
 }
+
+function orderFrame(o: Order) {
+  return {
+    user_id: uid, symbol: o.symbol, order_id: o.id, text: o.text, side: o.side, type: 'LIMIT', time_in_force: o.tif,
+    business_type: 'FUTURE', exchange_type: o.venue, attribute: 'COMMON', position_side: 'NONE',
+    reduce_only: String(o.reduceOnly), state: o.status, price: o.price, qty: o.qty,
+    executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
+  };
+}
+
+test('通用六所双向挂单，IOC 终态在查单途中先到，按原号提前核实且每腿仅记一次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const pairs: PairConfig[] = [
+    { ...left, legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_FIGHT_USDT', side: 'LONG' },
+      legB: { venue: 'GATE', symbol: 'GATE_FUTURE_FIGHT_USDT', side: 'SHORT' } },
+    { ...left, legA: { venue: 'OKX', symbol: 'OKX_FUTURE_ETH_USDT', side: 'LONG' } },
+    { ...lighterPair, legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } },
+  ];
+  for (const pair of pairs) for (const maker of ['A', 'B'] as const) {
+    const { f, runtime, book, sent } = await repricingFixture(t, 0, pair, maker);
+    const client = runtime.client, start = runtime.now();
+    let checks = 0;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        const order = await lookup(intent, id, watch);
+        if (intent.tif !== 'IOC') return order;
+        assert.equal(id, f.orders[1]!.id);
+        if (++checks === 1) {
+          for (let n = 0; n < 5; n++) runtime.link!.notify!('order', orderFrame(order!), runtime.now());
+          return null;
+        }
+        return order;
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.status, 'running', book.state.job!.message);
+    assert.equal(runtime.now(), start, pair.legA.venue);
+    assert.equal(checks, 2);
+    assert.deepEqual(sent, ['POC', 'IOC']);
+    assert.equal(book.state.job!.done, '10');
+    assert.equal(book.state.job!.lastOrders.length, 2);
+  }
+});
+
+test('IOC 查单只提前一次，限频、断线、无关或残缺帧、查询失败仍退避，查无或身份冲突不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const mode of ['silent', 'limited', 'lost', 'other', 'incomplete', 'failed', 'repeat', 'conflict'] as const) {
+    const { f, runtime, book } = await repricingFixture(t, 0);
+    const client = runtime.client, start = runtime.now(), reads: number[] = [];
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.readBackoff = () => mode === 'limited' ? 200 : 0;
+      api.lookup = async (intent, id, watch) => {
+        if (intent.tif !== 'IOC') return lookup(intent, id, watch);
+        reads.push(runtime.now() - start);
+        if (mode === 'lost') runtime.link!.lost!();
+        const row = orderFrame(f.orders[1]!);
+        if (mode === 'other') Object.assign(row, { text: 'other', order_id: '88' });
+        if (mode === 'conflict') row.order_id = '99';
+        if (mode === 'incomplete') row.attribute = '';
+        if (mode !== 'silent') runtime.link!.notify!('order', row, runtime.now());
+        if (mode === 'failed') throw new Error('offline');
+        return mode === 'conflict' ? lookup(intent, id, watch) : null;
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(reads, mode === 'conflict' ? [0] : [0, mode === 'repeat' ? 0 : 250, 750], mode);
+    assert.equal(book.state.job!.status, 'review', mode);
+    assert.equal(book.state.job!.pending!.text, f.orders[1]!.text, mode);
+    assert.equal(book.state.job!.genericRepair!.hedged, '0');
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('持续追价先撤已验证的活单，核零后扣除已挂时长，遇限频或无授权不抢跑', async t => {
+  for (const mode of ['short', 'long', 'limited', 'old'] as const) {
+    const setup = await continuousFixture(t, 1);
+    const { f, runtime, book } = setup;
+    if (mode === 'old') book.update(s => { delete s.job!.autoResume!.continuousRepriceUntil; });
+    f.flags.onPlace = o => Object.assign(o, { status: 'OPEN', terminal: false });
+    const advance = runtime.pause, start = runtime.now(), client = runtime.client;
+    const timeline: string[] = [];
+    let limited = 0;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.readBackoff = () => limited;
+      api.lookup = async (...args) => { timeline.push('lookup'); return lookup(...args); };
+      return api;
+    };
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => {
+      timeline.push('cancel');
+      await cancel(...args);
+      if (mode === 'limited') limited = 1100;
+    };
+    runtime.pause = async ms => {
+      if (ms !== 500) return advance(ms);
+      await advance(mode === 'short' ? 120 : 500);
+      setup.update!('GATE');
+    };
+    await executePairBatch(runtime);
+    assert.deepEqual(timeline, ['lookup', 'cancel', 'lookup'], mode);
+    assert.equal(book.state.job!.nextAt, start + (mode === 'limited' ? 1600 : mode === 'old' ? 1000 : 500), mode);
+    assert.equal(book.state.job!.pending, null);
+    assert.equal(setup.cancelled, 1);
+  }
+});
+
+test('挂单满成推送先查原号，未核清仍撤余，撤单后的终态推送唤醒一次并保留查单屏障', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const mode of ['full', 'unknown', 'cancel', 'partial'] as const) {
+    const setup = await continuousFixture(t, mode === 'cancel' ? 1 : 0);
+    const { f, runtime, book } = setup;
+    const client = runtime.client, advance = runtime.pause;
+    const calls: string[] = [];
+    let count = 0;
+    if (mode !== 'cancel') {
+      f.flags.fill = o => mode === 'partial' && o.tif === 'POC' ? '4' : o.qty;
+      f.flags.onPlace = o => {
+        if (o.tif !== 'POC') return;
+        const row = orderFrame(o);
+        if (mode === 'partial') row.state = 'PARTIALLY_FILLED';
+        runtime.link!.notify!('order', row, runtime.now());
+      };
+    }
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        if (intent.tif !== 'POC') return lookup(intent, id, watch);
+        calls.push('read');
+        count++;
+        if (mode === 'unknown' && count === 1) return null;
+        if (mode === 'cancel' && count === 2) return { ...f.orders[0]!, terminal: false, status: 'OPEN' };
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => {
+      calls.push('cancel');
+      if (mode === 'cancel') await cancel(...args);
+    };
+    let pendingSleep = false;
+    runtime.pause = async ms => {
+      if (mode !== 'cancel' || pendingSleep) return advance(ms);
+      pendingSleep = true;
+      assert.equal(ms, 250);
+      runtime.link!.notify!('order', orderFrame(f.orders[0]!), runtime.now());
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (count < 3) await advance(ms);
+    };
+    const before = runtime.now();
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.status, 'running', mode + ' ' + book.state.job!.message);
+    if (mode === 'cancel') {
+      assert.equal(pendingSleep, true);
+      assert.deepEqual(calls, ['read', 'cancel', 'read', 'read']);
+      assert.equal(runtime.now(), before, '原号核零无需等满 250ms');
+      assert.equal(f.orders.length, 1);
+    } else {
+      assert.deepEqual(calls, mode === 'full' ? ['read'] : mode === 'partial' ? ['cancel', 'read'] : ['read', 'cancel', 'read']);
+      assert.equal(f.orders.length, 2);
+      assert.equal(f.orders[1]!.qty, mode === 'partial' ? '4' : '10');
+    }
+  }
+});
+
+test('成交后并行核仓和取价，等待两路，过慢补读，账户更新须重核且不能覆盖较低余额', async t => {
+  for (const mode of ['normal', 'slow', 'account', 'quote', 'update', 'low', 'changed', 'again'] as const) {
+    const { f, runtime, book } = await repricingFixture(t, 0);
+    const read = runtime.market.readPair!, advance = runtime.pause;
+    let markets = 0, accounts = 0, overlap = false;
+    runtime.market.readPair = async (...args) => {
+      if (++markets !== 2) return read(...args);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      overlap = accounts === 2 && f.orders.length === 1;
+      if (mode === 'quote') throw new Error('no quotes');
+      if (mode === 'slow') await advance(2100);
+      if (['update', 'low', 'changed', 'again'].includes(mode)) runtime.link!.notify!('asset', {}, runtime.now());
+      return read(...args);
+    };
+    f.flags.changeAccount = a => {
+      accounts++;
+      if (mode === 'account' && accounts === 2) throw new Error('no account');
+      if (mode === 'low' && accounts === 2) a.available = '0';
+      if (mode === 'changed' && accounts === 3) a.positionVersion = 'different';
+      if (mode === 'again' && accounts === 3) runtime.link!.notify!('position', {}, runtime.now());
+    };
+    await executePairBatch(runtime);
+    assert.equal(overlap, true, mode);
+    assert.equal(markets, mode === 'slow' ? 3 : 2, mode);
+    const ok = ['normal', 'slow', 'update'].includes(mode);
+    if (mode === 'update') assert.equal(accounts, 4);
+    assert.equal(book.state.job!.status, ok ? 'running' : 'review', mode + ' ' + book.state.job!.message);
+    assert.equal(f.orders.length, ok ? 2 : 1);
+    if (!ok) assert.equal(book.state.job!.genericRepair!.first!.filled, '10');
+  }
+});
+
+test('原号核零后同轮自动复核只读一次账户，保留杠杆否决和下一批独立核仓', async t => {
+  for (const mode of ['clean', 'leverage', 'revoke'] as const) {
+    const { f, runtime, book } = await continuousFixture(t, 1);
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => { await cancel(...args); f.flags.hidden = true; };
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.pending!.text, f.orders[0]!.text);
+    f.flags.hidden = false;
+    let reads = 0;
+    f.flags.changeAccount = a => {
+      reads++;
+      if (mode === 'leverage') a.leverageBySymbol![hit] = '3';
+      if (mode === 'revoke') book.update(s => { delete s.job!.autoResume; });
+    };
+    await f.recover();
+    const job = book.state.job!;
+    assert.equal(reads, 1, mode);
+    assert.equal(job.status, mode === 'clean' ? 'running' : 'paused', job.message);
+    assert.equal(job.chaseCount, 1);
+    assert.equal(job.pending, null);
+    assert.equal(f.orders.length, 1);
+    if (mode === 'clean') {
+      assert.equal(job.nextAt, runtime.now() + job.plan.intervalSec * 1000);
+      await runtime.pause(job.plan.intervalSec * 1000);
+      f.flags.changeAccount = a => { reads++; a.openBlocked = '外部风险'; };
+      await executePairBatch(runtime);
+      assert.equal(reads, 2);
+      assert.equal(f.orders.length, 1);
+      assert.equal(book.state.job!.status, 'paused');
+    }
+  }
+});
 
 test('普通 Maker 分批开仓连续核零 24 次后部分成交，只按实际成交对冲一次', async t => {
   const setup = await continuousFixture(t, 24);

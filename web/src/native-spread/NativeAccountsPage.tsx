@@ -1,6 +1,6 @@
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
-import { lazy, Suspense, useCallback, useContext, useEffect, useState } from 'react';
-import { NativeTabContext } from './native-tab-draft.ts';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { useDiscardNativeDraftOnDenial } from './native-tab-draft.ts';
 import { VENUES, VENUE_NAMES, type CexVenue, type Venue } from '../../../src/contracts.ts';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -78,6 +78,7 @@ export default function NativeAccountsPage({ focusVenue, onExpired }: { focusVen
   }, [focusVenue]);
 
   const desk = useLiveResource<DeskSummary>('/api/native-spread/state', { intervalMs: 10_000, onExpired });
+  useDiscardNativeDraftOnDenial(desk.error);
   const cexAccountsRes = useLiveResource<CexAccountsView>('/api/native-spread/cex-accounts', { intervalMs: 10_000, parse: parseCexAccountsView, onExpired });
   const varSessionRes = useLiveResource<SessionView>(NATIVE_VAR_SESSION_ENDPOINTS.session, { intervalMs: 10_000, parse: parseSessionView, onExpired });
   const hlAccountRes = useLiveResource<HlAccountView>(NATIVE_HL_ACCOUNT_ENDPOINT, { intervalMs: 10_000, parse: parseHlAccountView, onExpired });
@@ -116,14 +117,12 @@ export default function NativeAccountsPage({ focusVenue, onExpired }: { focusVen
     }
   }, [dialog, refreshDesk, refreshCex, refreshVar, refreshHl, refreshOkx, refreshAster, refreshBitget, refreshGate, refreshLighter, refreshRhLighter, refreshHlXyz]);
 
-  const nativeTab = useContext(NativeTabContext);
   const onAccountChanged = useCallback(() => {
-    if (nativeTab) nativeTab.draft = null;
     void refreshAll();
     void api('/api/native-spread/refresh', { body: {}, timeoutMs: 25_000 })
       .then(() => { if (dialog.isAlive()) void refreshDesk(); })
       .catch(() => {});
-  }, [dialog, refreshAll, refreshDesk, nativeTab]);
+  }, [dialog, refreshAll, refreshDesk]);
 
   const boundVenues = desk.data?.venues ?? [];
   const varInfo = varSessionRes.data;

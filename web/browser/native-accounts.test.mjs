@@ -1,7 +1,7 @@
 // 独立「交易账户」模块（#/native-accounts）与精简后的「原生跨所套利」页（#/native-spread）真实无头 Chrome 验收。
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hash, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -74,7 +74,7 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = 
     bybit: { venue: 'bybit', managedByOil: false, oilDisabled: false, active: false, accountIdMasked: null, accountMode: null },
     okx: { venue: 'okx', managedByOil: okxManaged, oilDisabled: false, active: okxManaged, accountIdMasked: okxManaged ? okxState.userIdMasked : null, accountMode: okxManaged ? okxState.accountMode : null },
   }));
-  await page.route('**/api/native-spread/var-session', route => json(route, { available: true, configured: false, status: 'missing', addressMasked: null, expiresAt: null, error: '' }));
+  await page.route('**/api/native-spread/var-session', route => json(route, { available: true, configured: false, status: 'missing', revision: 0, updatedAt: null, addressMasked: null, expiresAt: null, error: '' }));
   await page.route('**/api/native-spread/hl-account', route => json(route, { available: true, configured: false, status: 'missing', addressMasked: null, masterMasked: null, agentMasked: null, validUntil: null, updatedAt: null, credentialVersion: 0, error: '' }));
   for (const venue of ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz']) {
     await page.route(`**/api/native-spread/${venue}-account`, route => json(route, emptyVenueView()));
@@ -107,6 +107,59 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = 
 }
 
 describe('standalone native accounts module & streamlined native spread page', { concurrency: 2 }, () => {
+  for (const venue of ['okx', 'variational']) {
+    test(`账户保存回执未到就切回原生标签，不能恢复旧参数 · ${venue}`, async t => {
+      const site = await serve(t);
+      const page = await openPage(t, browser, site, viewport);
+      await mountMockApi(page);
+      await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/' + venue);
+      const quantity = page.getByLabel('每腿数量');
+      const tab = page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' });
+      await quantity.fill('0.075');
+      await hash(page, '#/native-accounts/' + venue);
+      const isVar = venue === 'variational';
+      const submit = page.getByRole('button', { name: isVar ? '保存 token' : '核实并保存' });
+      await submit.waitFor();
+      await tab.click();
+      assert.equal(await quantity.inputValue(), '0.075', '查看交易账户没有发起写入，草稿保留');
+      await page.locator('.open-pages').getByRole('link', { name: '交易账户' }).click();
+      if (isVar) {
+        await page.getByLabel('新的 vr-token').fill('fixture-session');
+      } else {
+        await page.getByLabel('API Key').fill('fixture_key_1234');
+        await page.getByLabel('API Secret').fill('fixture_secret_5678');
+        await page.getByLabel('口令（Passphrase）').fill('fixture-passphrase');
+      }
+      const write = await nextRequest(page, '**/api/native-spread/' + (isVar ? 'var-session' : 'okx-account'));
+      await submit.click();
+      const held = await write.taken;
+      assert.equal(held.request().method(), 'POST');
+      try {
+        await tab.click();
+        assert.equal(await quantity.inputValue(), '', '未收到回执且显示的账户信息不变也要丢弃草稿');
+      } finally {
+        await held.abort();
+      }
+    });
+  }
+
+  test('交易账户页读取原生状态失权后，恢复访问也不带回旧草稿', async t => {
+    const site = await serve(t);
+    const page = await openPage(t, browser, site, viewport);
+    await mountMockApi(page);
+    await page.goto(site.origin + '/#/native-spread');
+    const quantity = page.getByLabel('每腿数量');
+    await quantity.fill('0.031');
+    await page.getByRole('link', { name: '管理交易账户' }).click();
+    await page.getByText(/已绑定 Binance，再绑定/).waitFor();
+    const denied = await nextRequest(page, '**/api/native-spread/state');
+    await page.getByRole('button', { name: '刷新全部状态' }).click();
+    await json(await denied.taken, { message: '原生状态权限已撤销' }, 403);
+    await page.getByText(/尚未绑定可用执行账户/).waitFor();
+    await page.getByRole('link', { name: '前往原生跨所套利' }).click();
+    assert.equal(await quantity.inputValue(), '');
+  });
+
   for (const size of [viewport, mobile]) {
     test(`Bitget 统一账户核实保存和刷新 ${size.width}`, async t => {
       const site = await serve(t);

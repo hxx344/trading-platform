@@ -11,7 +11,7 @@ import { ENTROPY_ENDPOINTS, LIGHTER_ENDPOINTS, readJson, type FetchLike } from '
 import { cancelByCloidAction, hip3Asset, iocOrderAction, signL1Action } from './hyperliquid.ts';
 import type { LighterPrivateStream } from './lighter-private.ts';
 import { lighterKeyAccountIndices, type LighterKey, type EntropyKey } from './livekeys.ts';
-import type { LighterSignedTx, LighterSigner } from './lighter-signer.ts';
+import type { LighterCancelOrderInput, LighterSignedTx, LighterSigner } from './lighter-signer.ts';
 import type { MarketSpec } from './model.ts';
 
 export interface VenueOrder {
@@ -90,7 +90,7 @@ export type OrderStatusInspect =
       note: string;
     }
   | { kind: 'absent'; reason: string }
-  | { kind: 'unknown'; reason: string };
+  | { kind: 'unknown'; reason: string; conflict?: boolean };
 export interface VenueTrader {
   place(order: VenueOrder, signalFor: () => AbortSignal): Promise<OrderOutcome>;
   /** 可选同所批量下单：在一次签名、一次请求内原子发多笔单并逐笔返回结果。 */
@@ -793,11 +793,7 @@ export const LIGHTER_POST_ONLY_EXPIRY_MS = 24 * 3_600_000;
 const MAX_BOUND_ORDERS = 16_384;
 const MAX_CACHED_OIDS = 4_096;
 
-export interface LighterCancelOrderInput {
-  marketIndex: number;
-  orderIndex: number;
-  nonce: number;
-}
+export type { LighterCancelOrderInput };
 export interface LighterOrderSigner extends LighterSigner {
   signCancelOrder?(cancel: LighterCancelOrderInput): LighterSignedTx;
 }
@@ -1686,7 +1682,11 @@ export function createLighterTrader({
         return { kind: 'unknown', reason: `撤单前核单失败：${reasonOf(error)}` };
       }
     }
-    const cancelTargetIndex = orderIndex ?? order.clientId;
+    if (orderIndex === null) {
+      // 撤单前未能拿到交易所真实 order_index 时严禁拿 48-bit clientOrderIndex 冒充 order_index，保留 unknown 待核（L039/L212）。
+      return { kind: 'unknown', reason: '撤单前未能取得交易所订单编号（order_index），保留待核状态' };
+    }
+    const cancelTargetIndex = orderIndex;
     let waiter: ReturnType<LighterPrivateStream['prepareWait']> | null = null;
     // 撤单属纯减险操作（L084）：不占开仓每分钟令牌桶配额，直接进入对应分片签名队列。
     const submitted = await submitSignedTxOnShard(

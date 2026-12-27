@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 从固定的源码提交编译 Lighter 交易签名器（WASM），放进 src/core/lighter-signer/：
 #   lighter-signer.wasm  elliottech/lighter-go 的 ./wasm/（Apache-2.0），GOOS=js GOARCH=wasm
+#                        （宿主绑定导出：CreateClient、SignCreateOrder、SignCancelOrder、CreateAuthToken）
 #   wasm_exec.js         同一 Go 版本自带的 $(go env GOROOT)/lib/wasm/wasm_exec.js
 # 两个文件都不进仓库（.gitignore），也不下载任何预编译产物；仓库里只提交它们的 sha256（同目录 SHA256SUMS）。
 # 文件已在且与 SHA256SUMS 一致时直接成功返回（不需要 Go）。否则用固定版本的 Go 重新编译并核对：

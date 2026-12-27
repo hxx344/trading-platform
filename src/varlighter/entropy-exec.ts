@@ -883,12 +883,16 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
         || Math.abs(original - order.qty) > 1e-9
       )
     ) {
-      return { kind: 'unknown', reason: '查单应答与原订单标的、自编号或委托不符' };
+      return { kind: 'unknown', reason: '查单应答与原订单标的、自编号或委托不符', conflict: true };
     }
     if (original === null || remaining === null || remaining < 0 || remaining > original + 1e-9) {
       return { kind: 'unknown', reason: '查单应答缺少合法数量' };
     }
     const status = typeof wrapper.status === 'string' ? wrapper.status : '';
+    const filledQty = Math.max(0, original - remaining);
+    if ((/^filled$/i.test(status) && remaining > 1e-9) || (/(?:^rejected|[A-Za-z]+Rejected)$/.test(status) && filledQty > 1e-9)) {
+      return { kind: 'unknown', reason: `查单应答状态（${cleanText(status)}）与剩余/已成数量矛盾` };
+    }
     const terminalCanceled = /^(?:canceled|[A-Za-z]+Canceled|scheduledCancel)$/.test(status);
     const terminalDone = /^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(status);
     const working = !terminalDone;
@@ -899,7 +903,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
       status,
       working,
       terminalCanceled,
-      filledQty: Math.max(0, original - remaining),
+      filledQty,
       origQty: original,
       oid: numberOf(inner.oid),
       placeChainAt: rawPlaceAt !== null && rawPlaceAt > 0 ? rawPlaceAt : null,
@@ -930,6 +934,9 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
       return { kind: 'unknown', reason: sent.reason, ...(sent.submitTransport ? { submitTransport: sent.submitTransport } : {}) };
     }
     if (sent.kind === 'wsError') {
+      if (/unknown\s*method|unsupported|invalid\s*request/i.test(sent.message)) {
+        return { kind: 'unknown', reason: `WS 下单不被支持（${sent.message}）`, submitTransport: 'ws' };
+      }
       if (/^\s*(400|422|429)\b/.test(sent.message)) {
         return { kind: 'done', filledQty: 0, avgPrice: null, note: `交易所没有受理（WS ${cleanText(sent.message)}）`, rejected: true, ackAt: sent.ackAt, confirmAt: sent.ackAt, confirmSource: 'sync', submitTransport: 'ws' };
       }
@@ -973,7 +980,9 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
   async function resolve(order: VenueOrder, _sentAt: number, signalFor: () => AbortSignal): Promise<ResolveOutcome> {
     const inspected = await queryOrderStatus({ ...order, verifyIdentity: true }, signalFor);
     if (inspected.kind === 'absent') return inspected;
-    if (inspected.kind === 'unknown') return { kind: 'unknown', reason: inspected.reason };
+    if (inspected.kind === 'unknown') {
+      return { kind: 'unknown', reason: inspected.reason, ...(inspected.conflict ? { conflict: true } : {}) };
+    }
     if (inspected.working) return { kind: 'unknown', reason: '这笔单还挂着', active: true };
     return { kind: 'done', filledQty: inspected.filledQty, avgPrice: null, note: inspected.note, confirmAt: now(), confirmSource: 'rest' };
   }

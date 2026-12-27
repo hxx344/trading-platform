@@ -1,6 +1,6 @@
 // 单标的回测（docs/varlighter.md 第 6 节）：用已采集的对齐样本按时间重放，与模拟盘同一套基线、开平仓与风控规则。
 // 基线在每个样本判断之后才把该样本计入，不看未来；from 之前的样本只用来预热基线。
-import { computeAdaptiveParams, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { computeAdaptiveParams, evaluateArbPostSettlementTakerClose, summarizeSortedArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetryPosition } from './arb-adaptive.ts';
 import { adaptivePointFromSnapshot, capArbHistory, type ArbHistoryPoint } from './arb-history.ts';
 import { computeInvAddBps } from './l2-arb.ts';
 import { REGIMES, bothLive, isHyperliquidVenue, parsePairKey, spreadOf, upgradeKey, type AssetKind, type MarketSpec, type PairInfo, type Regime, type Sample, type VarPriceSource, type VenueId } from './model.ts';
@@ -213,6 +213,15 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
             const clipParams: SymbolParams = { ...effectiveL2, exitBps: baseExit, stopBps: clip.stopBps, maxHoldMinutes: clip.maxHoldMinutes };
             const closeDec = decide(sample, baseline, clipParams, clip.pos);
             if (closeDec.kind === 'close') {
+              const freezeCheck = evaluateArbPostSettlementTakerClose({
+                now: sample.t,
+                heldDirection: clip.pos.direction,
+                funding: { aHourly: sample.aFunding, bHourly: sample.bFunding },
+                closeReason: closeDec.reason,
+                stopLossHit: closeDec.reason === 'stop' || closeDec.reason === 'timeout',
+                freezeSec: adaptive.postSettlementFreezeSec,
+              });
+              if (freezeCheck.frozen) continue;
               const spreadUsed = closeSpread(sample, clip.pos) ?? closeDec.spread;
               if (rolling && closeDec.reason === 'revert') {
                 revertCandidates.push({ idx: i, pnlBps: markToMarket(clip.pos, spreadUsed).pnlBps, openedAt: clip.pos.openedAt, spreadUsed });
@@ -223,7 +232,14 @@ export function runBacktest(symbol: string, kind: AssetKind, samples: Iterable<S
           }
         }
         let rolledOutThisTick = false;
-        if (rolling && openClips.length > 0 && !closedThisTick && baseline && cachedAdaptive.ready
+        const rollingFrozen = openClips.length > 0 && evaluateArbPostSettlementTakerClose({
+          now: sample.t,
+          heldDirection: openClips[0]!.pos.direction,
+          funding: { aHourly: sample.aFunding, bHourly: sample.bFunding },
+          closeReason: 'rolling_unwind',
+          freezeSec: adaptive.postSettlementFreezeSec,
+        }).frozen;
+        if (rolling && !rollingFrozen && openClips.length > 0 && !closedThisTick && baseline && cachedAdaptive.ready
           && sample.t - lastRollingCloseAt >= adaptive.clipCooldownSec * 1_000) {
           const oppDir: Direction = openClips[0]!.pos.direction === 'a_rich' ? 'a_cheap' : 'a_rich';
           if (l2Band || effectiveL2.directions.includes(oppDir)) {

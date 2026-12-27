@@ -10,7 +10,7 @@ import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
 import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, type PositionMismatch } from './live-recovery.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
-import { IDENTITY_MAX_GAP_BPS, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
+import { IDENTITY_MAX_GAP_BPS, checkOffHoursIsolatedLeverage, type AssetKind, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
 import { floorTo, limitPrice } from './plan.ts';
 import { SCALP_PATH_MAX, SCALP_PATH_STEP_MS } from './scalp-stats.ts';
@@ -178,6 +178,7 @@ export interface ScalpLivePosition {
   };
   bestLeadMid?: number | null;
   bestLeadAt?: number | null;
+  trailTriggeredAt?: number | null;
   pending: ScalpPendingOrder | null;
   tries: number;
   closeNotSentTries?: number;
@@ -269,6 +270,7 @@ export interface ScalpLiveCandidate {
   quoteAsset: string;
   entropy: LegInfo;
   entropyCoin: string;
+  kind?: AssetKind;
 }
 
 export interface ScalpLiveDeps {
@@ -290,6 +292,7 @@ export interface ScalpLiveDeps {
   feeRate?(leg: LegInfo): ScalpFeeRate;
   account(): { at: number; snapshot: AccountSnapshot } | null;
   readAccount(signal: AbortSignal, accounts: LiveKeys): Promise<AccountSnapshot>;
+  maxLeverage?: () => number;
   entropyExec?: () => EntropyExecStatus | null;
   signalFor(): AbortSignal;
   onOrderSent?: (info: {
@@ -521,6 +524,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   let busy = false;
   let reschedule = false;
   let scheduled = false;
+  const busyClosePulses = new Map<string, number>();
   const idleWaiters: (() => void)[] = [];
   const flushIdleWaiters = () => {
     if (!busy && !reschedule && !scheduled) {
@@ -581,13 +585,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   const feeRateOf = (leg: LegInfo): ScalpFeeRate => {
     const custom = deps.feeRate?.(leg);
     if (custom) {
-      const gross = Number.isFinite(custom.grossFeeBps) && custom.grossFeeBps >= 0 ? custom.grossFeeBps : 0;
+      const gross = Number.isFinite(custom.grossFeeBps) ? custom.grossFeeBps : 0;
       const rate = Number.isFinite(custom.rebateRate) ? Math.min(ENTROPY_MAX_REBATE_RATE, Math.max(0, custom.rebateRate)) : 0;
-      const rebate = gross * rate;
+      const rebate = gross > 0 ? gross * rate : 0;
       return { grossFeeBps: gross, rebateRate: rate, rebateBps: rebate, netFeeBps: gross - rebate };
     }
     const raw = deps.takerFeeBps(leg);
-    const net = Number.isFinite(raw) && raw >= 0 ? raw : 0;
+    const net = Number.isFinite(raw) ? raw : 0;
     return { grossFeeBps: net, rebateRate: 0, rebateBps: 0, netFeeBps: net };
   };
   const persistState = (keys: { runtime?: boolean; active?: boolean; history?: boolean; summary?: boolean }, at = now(), command?: DexCommandWrite, reference = 'scalp/runtime'): boolean => {
@@ -715,6 +719,23 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       .reduce((sum, item) => sum + item.size, 0);
   };
 
+  const latestConfirmedAtForCoin = (entropySymbol: string): number => {
+    const target = normalizeHlCoin(entropySymbol);
+    let latest = -Infinity;
+    for (const pos of active.values()) {
+      if (isLegacyPosition(pos) || normalizeHlCoin(pos.entropySymbol) !== target) continue;
+      if (pos.updatedAt > latest) latest = pos.updatedAt;
+      for (const ord of pos.orders) {
+        if (ord.confirmAt > latest) latest = ord.confirmAt;
+      }
+    }
+    for (const trade of history) {
+      if (normalizeHlCoin(trade.entropySymbol) !== target) continue;
+      if (trade.closedAt > latest) latest = trade.closedAt;
+    }
+    return latest;
+  };
+
   const isPositionReflected = (pos: ScalpLivePosition, readAt: number): boolean => {
     let latestOpen = -Infinity;
     for (const order of pos.orders) {
@@ -837,6 +858,53 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (!read.snapshot.accountMode) return act('剥头皮账户模式尚未确认，禁止开仓（须为非统一账户）');
     if (!isSeparateHlMode(read.snapshot.accountMode)) {
       return act(`剥头皮账户当前为 ${read.snapshot.accountMode}（非独立模式），请先切换为非统一账户后再开仓`);
+    }
+    if (!draft) {
+      const targetCoin = normalizeHlCoin(candidate.entropyCoin);
+      const targetStep = stepOf(candidate.entropy.market);
+      const targetWant = expectedOnExchange(candidate.entropyCoin);
+      const targetHave = actualOnExchange(read.snapshot, candidate.entropyCoin);
+      if (Math.abs(targetHave - targetWant) > targetStep / 2) {
+        if (latestConfirmedAtForCoin(candidate.entropyCoin) > read.at) {
+          return wait(`Entropy ${candidate.entropyCoin} 上一笔成交尚未反映到最新账户快照，等待账户刷新后再开新仓`);
+        }
+        return act(`Entropy 剥头皮账户在 ${candidate.entropyCoin} 存在未记录实仓或账实不符（记录期望 ${fmt(targetWant, 6)}、账户实际 ${fmt(targetHave, 6)}），禁止开新仓`);
+      }
+      for (const item of read.snapshot.positions) {
+        if (!(Math.abs(item.size) > 1e-6)) continue;
+        const itemCoin = normalizeHlCoin(item.symbol);
+        if (itemCoin === targetCoin) continue;
+        const want = expectedOnExchange(item.symbol);
+        const have = actualOnExchange(read.snapshot, item.symbol);
+        let itemStep = 1e-6;
+        for (const pos of otherActive) {
+          if (normalizeHlCoin(pos.entropySymbol) === itemCoin) { itemStep = stepOf(pos.market); break; }
+        }
+        if (Math.abs(have - want) > itemStep / 2 && read.at >= latestConfirmedAtForCoin(item.symbol)) {
+          return act(`Entropy 剥头皮账户在 ${item.symbol} 存在未记录实仓或账实不符（记录期望 ${fmt(want, 6)}、账户实际 ${fmt(have, 6)}），禁止开新仓`);
+        }
+      }
+    }
+    if (candidate.entropy.market.onlyIsolated) {
+      const targetCoin = normalizeHlCoin(candidate.entropyCoin);
+      const snapPos = read.snapshot.positions.find(p => normalizeHlCoin(p.symbol) === targetCoin);
+      const configuredLev = deps.maxLeverage?.();
+      const baseLev = typeof configuredLev === 'number' && Number.isFinite(configuredLev) && configuredLev > 0
+        ? configuredLev
+        : (candidate.entropy.market.maxLeverage && candidate.entropy.market.maxLeverage > 0 ? candidate.entropy.market.maxLeverage : 1);
+      const effLev = snapPos?.leverage !== null && snapPos?.leverage !== undefined && Number.isFinite(snapPos.leverage) && snapPos.leverage > 0
+        ? Math.max(snapPos.leverage, baseLev)
+        : baseLev;
+      const isoCheck = checkOffHoursIsolatedLeverage({
+        onlyIsolated: true,
+        kind: candidate.kind ?? 'equity',
+        ts: time,
+        leverage: effLev,
+        reduceOnly: false,
+      });
+      if (!isoCheck.allowed) {
+        return wait(`Entropy ${candidate.entropyCoin}：${isoCheck.reason ?? '休市逐仓杠杆超过安全上限'}`);
+      }
     }
     const committed = selfCommittedSince(read.at, draft);
     const avail = Math.max(0, read.snapshot.available - committed);
@@ -1558,15 +1626,31 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (position.state === 'open') {
       const holdMs = position.plan.maxHoldSec * 1000;
       if (time - position.openedAt >= holdMs) {
+        busyClosePulses.delete(position.id);
         position.state = 'closing';
         position.closeReason = 'timeout';
         position.closeSignalAt = time;
         position.retryAt = 0;
       } else if (position.plan.exit === 'trail' && time >= position.retryAt) {
         if (!updateAndCheckTrail(position, time)) return;
+        busyClosePulses.delete(position.id);
         position.state = 'closing';
         position.closeReason = 'trail';
-        position.closeSignalAt = time;
+        position.closeSignalAt = position.trailTriggeredAt ?? time;
+        position.retryAt = 0;
+      } else if (!isLegacyPosition(position) && time >= position.retryAt && busyClosePulses.has(position.id)) {
+        const pulseAt = busyClosePulses.get(position.id)!;
+        busyClosePulses.delete(position.id);
+        const cand = deps.candidateOf(position.pairKey);
+        const effCfg = config.pairs[position.pairKey] ?? defaultScalpPairParams(position.pairKey);
+        const sig = cand ? evalPairSignal(cand, effCfg, position, time) : null;
+        if (sig && sig.kind === 'flip' && cand) {
+          await executeSignal(cand, effCfg, position, sig, pulseAt);
+          return;
+        }
+        position.state = 'closing';
+        position.closeReason = 'reverse';
+        position.closeSignalAt = pulseAt;
         position.retryAt = 0;
       } else {
         return;
@@ -1595,9 +1679,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
 
   function updateAndCheckTrail(position: ScalpLivePosition, at: number): boolean {
     if (isLegacyPosition(position) || position.plan.exit !== 'trail') return false;
+    if (typeof position.trailTriggeredAt === 'number' && Number.isFinite(position.trailTriggeredAt)) return true;
     const top = deps.leadQuoteAt(position.leadSymbol, at);
     if (!top || !(top.bid > 0 && top.ask >= top.bid)) return false;
-    if (at - top.at > config.limits.maxQuoteAgeSec * 1000) return false;
+    const freshAt = top.streamAt !== undefined ? Math.max(top.at, top.streamAt) : top.at;
+    if (position.bestLeadMid === undefined || position.bestLeadMid === null || !(position.bestLeadMid > 0)) {
+      if (at - freshAt > config.limits.maxQuoteAgeSec * 1000) return false;
+    }
     const mid = (top.bid + top.ask) / 2;
     if (!Number.isFinite(mid) || !(mid > 0)) return false;
     const curBest = typeof position.bestLeadMid === 'number' && Number.isFinite(position.bestLeadMid) && position.bestLeadMid > 0
@@ -1619,7 +1707,12 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
     const trailBps = position.plan.trailBps ?? DEFAULT_SCALP_TRAIL_BPS;
     const pullbackBps = dir * ((peak - mid) / peak) * 10_000;
-    return pullbackBps >= trailBps;
+    if (pullbackBps >= trailBps) {
+      position.trailTriggeredAt = at;
+      deferredActiveDirty = true;
+      return true;
+    }
+    return false;
   }
 
   function reconcile(): void {
@@ -1810,6 +1903,13 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
           reschedule = true;
         } else if (position.plan.exit === 'trail' && at >= position.retryAt && updateAndCheckTrail(position, at)) {
           reschedule = true;
+        } else if (at >= position.retryAt) {
+          const effCfg = config.pairs[candidate.pairKey] ?? defaultScalpPairParams(candidate.pairKey);
+          const sig = evalPairSignal(candidate, effCfg, position, at);
+          if (sig && (sig.kind === 'close' || sig.kind === 'flip')) {
+            if (!busyClosePulses.has(position.id)) busyClosePulses.set(position.id, at);
+            reschedule = true;
+          }
         }
       }
       return;
@@ -2213,15 +2313,72 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     return { ok: true };
   }
 
-  function resume(command?: DexCommandWrite): { ok: true } {
+  function resume(bodyOrCommand?: unknown, maybeCommand?: DexCommandWrite): { ok: true } {
+    const isCommandWrite = (v: unknown): v is DexCommandWrite =>
+      typeof v === 'function' || (isObject(v) && typeof v.requestId === 'string' && typeof v.operation === 'string');
+    const command = maybeCommand ?? (isCommandWrite(bodyOrCommand) ? bodyOrCommand : undefined);
+    const body = isCommandWrite(bodyOrCommand) ? null : (bodyOrCommand ?? null);
+    if (body !== null && body !== undefined) {
+      if (!isObject(body)) {
+        throw new LiveError('invalid_params', '恢复请求参数格式无效', 400);
+      }
+      const rawSeq = body.expectedHaltSeq !== undefined ? body.expectedHaltSeq : body.haltSeq;
+      if (rawSeq !== undefined) {
+        if (typeof rawSeq !== 'number' || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
+          throw new LiveError('invalid_params', 'expectedHaltSeq 须为非负整数', 400);
+        }
+        if (rawSeq !== runtime.haltSeq) {
+          throw new LiveError('conflict', `停机序号已变化（期望 ${rawSeq}，当前 ${runtime.haltSeq}），请刷新确认最新停机原因后再恢复`, 409);
+        }
+      }
+    }
     const positions = [...active.values()];
     if (positions.some(pos => pos.state === 'stuck')) {
       throw new LiveError('busy', '还有需要人工处理的剥头皮持仓，请先人工核对并结清', 409);
     }
-    if (runtime.halt && positions.some(pos => pos.pending && now() - pos.pending.sentAt >= SCALP_UNKNOWN_STUCK_MS)) {
-      throw new LiveError('busy', '还有超时订单正在核对，请稍后再恢复', 409);
+    if (positions.some(pos => pos.pending !== null)) {
+      throw new LiveError('busy', '还有在途订单正在核对，请等待原单确认后再恢复', 409);
     }
     const time = now();
+    const { keys, problem } = deps.keys.read();
+    if (problem) {
+      throw new LiveError('keys_unavailable', `凭据状态异常，无法核验账户持仓：${problem}`, 409);
+    }
+    if (keys.entropy_scalp) {
+      const read = deps.account();
+      if (!read || !freshAccountAt(read.at, time, SCALP_ACCOUNT_FRESH_MS)) {
+        throw new LiveError('account_stale', 'Entropy 剥头皮账户快照缺失或已过期，请先刷新账户确认账实一致后再恢复', 409);
+      }
+      const checks = new Map<string, { coin: string; step: number }>();
+      for (const pos of positions) {
+        if (isLegacyPosition(pos)) continue;
+        checks.set(normalizeHlCoin(pos.entropySymbol), { coin: pos.entropySymbol, step: stepOf(pos.market) });
+      }
+      for (const key of Object.keys(config.pairs)) {
+        const cand = deps.candidateOf(key);
+        if (cand && !checks.has(normalizeHlCoin(cand.entropyCoin))) {
+          checks.set(normalizeHlCoin(cand.entropyCoin), { coin: cand.entropyCoin, step: stepOf(cand.entropy.market) });
+        }
+      }
+      for (const item of read.snapshot.positions) {
+        if (!(Math.abs(item.size) > 1e-6)) continue;
+        const coin = normalizeHlCoin(item.symbol);
+        if (!checks.has(coin)) {
+          checks.set(coin, { coin: item.symbol, step: 1e-6 });
+        }
+      }
+      for (const [, item] of checks) {
+        const want = expectedOnExchange(item.coin);
+        const have = actualOnExchange(read.snapshot, item.coin);
+        if (Math.abs(want - have) > item.step / 2) {
+          throw new LiveError(
+            'position_mismatch',
+            `Entropy ${item.coin} 账户净持仓与剥头皮记录不一致（记录期望 ${fmt(want, 6)}、账户实际 ${fmt(have, 6)}），请先核清实仓后再恢复`,
+            409,
+          );
+        }
+      }
+    }
     const prevRuntime = runtime;
     const prevDirtyRuntime = dirtyKeys.runtime;
     runtime = { ...runtime, halt: null, paused: {}, errors: {} };
@@ -2239,7 +2396,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       throw error;
     }
     mismatches.reset();
-    nextReconcileAt = time + SCALP_RECONCILE_MS;
+    nextReconcileAt = time;
     lastOperationAt = time;
     event(null, '剥头皮实盘已恢复', time);
     return { ok: true };
@@ -2275,6 +2432,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       now: time,
       config,
       halt: runtime.halt,
+      haltSeq: runtime.haltSeq,
       paused: { ...runtime.paused },
       cooldown: Object.fromEntries(Object.entries(runtime.cooldown).filter(([, until]) => until > time)),
       errors: { ...runtime.errors },

@@ -843,32 +843,95 @@ export async function fetchAccountHistory({ fetchImpl, signalFor, venue, account
 
   const rest = LIGHTER_ENDPOINTS[venue].rest;
   const startSec = Math.floor(cutoff / 1000), endSec = Math.floor(now / 1000);
-  const [tradesRes, fundingRes, pnlRes] = await Promise.allSettled([
-    readLighterAuthed(fetchImpl, `${rest}/trades?account_index=${account.accountIndex}&sort_by=timestamp&sort_dir=desc&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
-      .then(raw => parseLighterTrades(raw, account.accountIndex, marketNames, venue)),
-    readLighterAuthed(fetchImpl, `${rest}/positionFunding?account_index=${account.accountIndex}&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
-      .then(raw => parseLighterFunding(raw, marketNames, venue)),
-    readLighterAuthed(fetchImpl, `${rest}/pnl?by=index&value=${account.accountIndex}&resolution=1d&start_timestamp=${startSec}&end_timestamp=${endSec}&count_back=30&ignore_transfers=false`, signalFor, authToken)
-      .then(parseLighterPnl),
-  ]);
+  const shardIndices = lighterAccountIndicesOf(account);
+  const shardResults = await Promise.all(
+    shardIndices.map(async shardAccountIndex => {
+      const [tradesRes, fundingRes, pnlRes] = await Promise.allSettled([
+        readLighterAuthed(fetchImpl, `${rest}/trades?account_index=${shardAccountIndex}&sort_by=timestamp&sort_dir=desc&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
+          .then(raw => parseLighterTrades(raw, shardAccountIndex, marketNames, venue)),
+        readLighterAuthed(fetchImpl, `${rest}/positionFunding?account_index=${shardAccountIndex}&limit=${LIGHTER_PAGE_LIMIT}`, signalFor, authToken)
+          .then(raw => parseLighterFunding(raw, marketNames, venue)),
+        readLighterAuthed(fetchImpl, `${rest}/pnl?by=index&value=${shardAccountIndex}&resolution=1d&start_timestamp=${startSec}&end_timestamp=${endSec}&count_back=30&ignore_transfers=false`, signalFor, authToken)
+          .then(parseLighterPnl),
+      ]);
+      return { tradesRes, fundingRes, pnlRes };
+    }),
+  );
 
   const isAuthErr = (res: PromiseSettledResult<unknown>) => res.status === 'rejected' && res.reason instanceof Error && res.reason.message === 'AUTH_REQUIRED';
-  const authRequired = isAuthErr(tradesRes) || isAuthErr(fundingRes) || isAuthErr(pnlRes);
+  const authRequired = shardResults.some(s => isAuthErr(s.tradesRes) || isAuthErr(s.fundingRes) || isAuthErr(s.pnlRes));
   const msgOf = (res: PromiseSettledResult<unknown>) => res.status === 'fulfilled' ? null : (res.reason instanceof Error && res.reason.message === 'AUTH_REQUIRED' ? '仅配置了只读账户；在「实盘准备」录入 API 凭据后可查看成交、资金费与盈亏' : cleanError(res.reason));
+  const firstErr = (list: readonly PromiseSettledResult<unknown>[]) => {
+    for (const r of list) {
+      const m = msgOf(r);
+      if (m !== null) return m;
+    }
+    return null;
+  };
 
-  const tradesError = msgOf(tradesRes);
-  const fundingError = msgOf(fundingRes);
-  const pnlError = msgOf(pnlRes);
+  const tradesError = firstErr(shardResults.map(s => s.tradesRes));
+  const fundingError = firstErr(shardResults.map(s => s.fundingRes));
+  const pnlError = firstErr(shardResults.map(s => s.pnlRes));
 
-  const rawTrades = tradesRes.status === 'fulfilled' ? tradesRes.value.trades : [];
-  const windowTrades = rawTrades.filter(item => item.at >= cutoff).sort((a, b) => b.at - a.at);
-  const tradesTruncated = tradesRes.status === 'fulfilled' && tradesRes.value.truncated && !reachedCutoffDescending(rawTrades, cutoff);
+  const mergedTrades: AccountTrade[] = [];
+  const seenTradeIds = new Set<string>();
+  let tradesTruncated = false;
+  for (let i = 0; i < shardResults.length; i++) {
+    const r = shardResults[i]!.tradesRes;
+    if (r.status !== 'fulfilled') continue;
+    const shardId = shardIndices[i]!;
+    if (r.value.truncated && !reachedCutoffDescending(r.value.trades, cutoff)) tradesTruncated = true;
+    for (const item of r.value.trades) {
+      if (item.at < cutoff) continue;
+      const dedupKey = `${shardId}:${item.id}`;
+      if (seenTradeIds.has(dedupKey)) continue;
+      seenTradeIds.add(dedupKey);
+      mergedTrades.push(item);
+    }
+  }
+  const windowTrades = mergedTrades.sort((a, b) => b.at - a.at);
 
-  const rawFunding = fundingRes.status === 'fulfilled' ? fundingRes.value.funding : [];
-  const windowFunding = rawFunding.filter(item => item.at >= cutoff).sort((a, b) => b.at - a.at);
-  const fundingTruncated = fundingRes.status === 'fulfilled' && fundingRes.value.truncated && !reachedCutoffDescending(rawFunding, cutoff);
+  const mergedFunding: AccountFunding[] = [];
+  const seenFundingIds = new Set<string>();
+  let fundingTruncated = false;
+  for (let i = 0; i < shardResults.length; i++) {
+    const r = shardResults[i]!.fundingRes;
+    if (r.status !== 'fulfilled') continue;
+    const shardId = shardIndices[i]!;
+    if (r.value.truncated && !reachedCutoffDescending(r.value.funding, cutoff)) fundingTruncated = true;
+    for (const item of r.value.funding) {
+      if (item.at < cutoff) continue;
+      const dedupKey = `${shardId}:${item.id}`;
+      if (seenFundingIds.has(dedupKey)) continue;
+      seenFundingIds.add(dedupKey);
+      mergedFunding.push(item);
+    }
+  }
+  const windowFunding = mergedFunding.sort((a, b) => b.at - a.at);
 
-  const pnlSeries = pnlRes.status === 'fulfilled' ? pnlRes.value : [];
+  const pnlSeries: AccountPnlPoint[] = (() => {
+    if (shardResults.length === 1) {
+      const r = shardResults[0]!.pnlRes;
+      return r.status === 'fulfilled' ? r.value : [];
+    }
+    if (pnlError !== null) return [];
+    const byAt = new Map<number, { pnlUsd: number; equityUsd: number | null }>();
+    for (const s of shardResults) {
+      if (s.pnlRes.status !== 'fulfilled') continue;
+      for (const pt of s.pnlRes.value) {
+        const cur = byAt.get(pt.at);
+        if (!cur) {
+          byAt.set(pt.at, { pnlUsd: pt.pnlUsd, equityUsd: pt.equityUsd });
+        } else {
+          cur.pnlUsd += pt.pnlUsd;
+          cur.equityUsd = cur.equityUsd !== null && pt.equityUsd !== null ? cur.equityUsd + pt.equityUsd : null;
+        }
+      }
+    }
+    return [...byAt.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([at, v]) => ({ at, pnlUsd: v.pnlUsd, equityUsd: v.equityUsd }));
+  })();
   return {
     at: now,
     trades: windowTrades.slice(0, ACCOUNT_HISTORY_LIMIT),

@@ -269,7 +269,7 @@ export class MakerAdaptiveTracker {
 
   /** 读取当前生效参数快照：配置不变且距上次刷新未满 5 秒直接复用缓存，零分配。 */
   resolve(pairCfg: MakerPairParams, nowMs: number, forceRefresh = false): MakerAdaptiveSnapshot {
-    const baseSig = `${pairCfg.adaptive ? 1 : 0}|${pairCfg.enabled ? 1 : 0}|${pairCfg.notionalUsd}|${pairCfg.maxHoldSec}|${pairCfg.stopLossBps}|${pairCfg.shortWindowMs}|${pairCfg.longWindowMs}|${pairCfg.kVel}|${pairCfg.minEdgeBps}|${pairCfg.exitEdgeBps}|${pairCfg.safetySkewBps}|${pairCfg.minQuoteOffsetBps}|${pairCfg.maxQuoteOffsetBps}|${pairCfg.requoteDriftBps}|${pairCfg.minQuoteLifeMs}|${pairCfg.toxicMoveBps}|${pairCfg.toxicOfiThreshold}|${pairCfg.toxicCooldownMs}|${pairCfg.kOfiBps}|${Math.round(this.cycleMs)}`;
+    const baseSig = `${pairCfg.adaptive ? 1 : 0}|${pairCfg.enabled ? 1 : 0}|${pairCfg.bboClip ? 1 : 0}|${pairCfg.notionalUsd}|${pairCfg.maxHoldSec}|${pairCfg.stopLossBps}|${pairCfg.shortWindowMs}|${pairCfg.longWindowMs}|${pairCfg.kVel}|${pairCfg.minEdgeBps}|${pairCfg.exitEdgeBps}|${pairCfg.safetySkewBps}|${pairCfg.minQuoteOffsetBps}|${pairCfg.maxQuoteOffsetBps}|${pairCfg.requoteDriftBps}|${pairCfg.minQuoteLifeMs}|${pairCfg.toxicMoveBps}|${pairCfg.toxicOfiThreshold}|${pairCfg.toxicCooldownMs}|${pairCfg.kOfiBps}|${Math.round(this.cycleMs)}`;
     const ready = this.samples >= MAKER_ADAPTIVE_MIN_SAMPLES;
     const readyChanged = this.cached !== null && this.cached.ready !== ready;
 

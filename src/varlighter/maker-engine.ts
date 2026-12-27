@@ -99,6 +99,7 @@ import {
   type PairInfo,
 } from './model.ts';
 import {
+  ORDER_EXPIRY_MS,
   cloidOf,
   type OrderOutcome,
   type ResolveOutcome,
@@ -176,7 +177,23 @@ export interface MakerLiveExecutionDeps {
     hedgeVenue: MakerHedgeVenue;
     hedgeAccountId: string;
     hedgeSymbol: string;
+    reduceOnly?: boolean;
   }) => string | null;
+  /** 核查慢腿（Hyperliquid / Entropy / XYZ）活跃挂单列表中是否仍存在本单（L039 / L212：返回 true 阻断查无归档，null 表示暂不可读）。 */
+  hasSlowOpenOrder?: (
+    venue: CanonicalMakerSlowVenue,
+    cloid: string,
+    oid: number | null,
+    signal: AbortSignal,
+  ) => Promise<boolean | null>;
+  /** 读取发单前已缓存的最新快腿全账户新鲜持仓快照（多正空负，不含异步等待；用于 L039/L054/L091 原号查无的全账户无变化证明）。 */
+  peekFreshHedgeAccountBaseline?: (
+    venue: MakerHedgeVenue,
+    symbol: string,
+    nowMs: number,
+  ) => { qty: number; at: number } | null;
+  /** 快腿原号查无（absent）允许核销的最短过期时间毫秒（缺省取 ORDER_EXPIRY_MS[venue]）。 */
+  hedgeOrderExpiryMs?: (venue: MakerHedgeVenue) => number;
   /** 断线重连或原号查无（unknownOid）时有界读取 Hyperliquid userFillsByTime（L039 / L093）。 */
   fetchSlowFillsWindow?: (opts: {
     venue: CanonicalMakerSlowVenue;
@@ -230,6 +247,8 @@ export interface MakerEngineOptions {
   streamsRunning: () => boolean;
   pairsSnapshot: () => readonly PairInfo[];
   feeSnapshot: () => StoredEntropyFeeSnapshot | null;
+  /** 校验非主 Entropy 慢腿（xyz / hl）是否与主 Entropy 费率快照共用同一钱包地址；不同钱包时禁止混用 VIP userFees 快照。 */
+  canShareEntropyFeeSnapshot?: (slowVenue: CanonicalMakerSlowVenue, snap: StoredEntropyFeeSnapshot) => boolean;
   fallbackEntropyFeeBps: (market: MarketSpec) => number | null;
   hedgeVenueFeeBps: (venue: 'lighter' | 'rh', market: MarketSpec) => number;
   binanceFeed: {
@@ -270,8 +289,31 @@ interface LiveInFlightHedge {
   sentAt: number;
   status: 'sending' | 'unknown';
   preSendHedgePosQty: number | null;
+  preSendAccountBaseline?: { qty: number; at: number; clean: boolean } | null;
+  absentStreak?: number;
+  lastQueryAt?: number | null;
   reason: string | null;
   accountIndex?: number;
+}
+
+interface LiveInFlightUnwind {
+  pairKey: string;
+  positionId: string;
+  slowVenue: CanonicalMakerSlowVenue;
+  slowSymbol: string;
+  hedgeVenue: MakerHedgeVenue;
+  hedgeSymbol: string;
+  reason: string;
+  startedAt: number;
+  closeQty: number;
+  slowClientId: number;
+  slowStatus: 'sending' | 'done' | 'unknown';
+  slowFilledQty: number;
+  slowAvgPx: number | null;
+  hedgeClientIds: number[];
+  hedgeStatus: 'idle' | 'sending' | 'done' | 'unknown' | 'partial';
+  hedgedQty: number;
+  note: string | null;
 }
 
 interface LiveManagedOrder {
@@ -304,6 +346,7 @@ interface LiveManagedOrder {
   hedgeTakerFeeBps: number;
   preOrderSlowPosQty: number | null;
   absentStreak: number;
+  lastAbsentCheckAt?: number | null;
   slowTerminal: boolean;
   reconcileNote: string | null;
   lastReconcileAt: number | null;
@@ -318,6 +361,7 @@ interface PersistedMakerLiveState {
   processedCounterpartyAdlIds: string[];
   settledOrders: SettledOwnHlOrder[];
   attentionByPair: Record<string, string>;
+  inFlightUnwinds?: Record<string, LiveInFlightUnwind>;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -421,6 +465,7 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
     processedCounterpartyAdlIds: [],
     settledOrders: [],
     attentionByPair: {},
+    inFlightUnwinds: {},
   };
   if (!isRecord(raw)) return empty;
   const nextId = typeof raw.nextClientId === 'number'
@@ -432,7 +477,15 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
   const isLiveManagedOrder = (o: unknown): o is LiveManagedOrder =>
     isRecord(o) && isRecord(o.record) && typeof o.cloid === 'string' && typeof o.clientId === 'number';
   const isMakerPosition = (p: unknown): p is MakerPosition =>
-    isRecord(p) && typeof p.id === 'string' && typeof p.pairKey === 'string' && typeof p.qty === 'number' && p.qty > 0;
+    isRecord(p)
+    && typeof p.id === 'string'
+    && typeof p.pairKey === 'string'
+    && typeof p.qty === 'number'
+    && (
+      p.qty > 0
+      || (typeof p.hedgedQty === 'number' && p.hedgedQty > 0)
+      || (typeof p.attentionReason === 'string' && p.attentionReason.trim().length > 0)
+    );
   const isMakerAdlIncident = (a: unknown): a is MakerAdlIncidentSummary =>
     isRecord(a) && typeof a.id === 'string' && typeof a.pairKey === 'string';
   const isSettledOwnOrder = (s: unknown): s is SettledOwnHlOrder =>
@@ -461,11 +514,33 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
       if (typeof v === 'string' && v.trim()) attentionByPair[k] = v.trim();
     }
   }
+  const inFlightUnwinds: Record<string, LiveInFlightUnwind> = {};
+  if (isRecord(raw.inFlightUnwinds)) {
+    for (const [k, u] of Object.entries(raw.inFlightUnwinds)) {
+      if (isRecord(u) && typeof u.pairKey === 'string' && typeof u.slowClientId === 'number') {
+        const hedgeClientIds = Array.isArray(u.hedgeClientIds)
+          ? u.hedgeClientIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id))
+          : [];
+        inFlightUnwinds[k] = {
+          ...(u as unknown as LiveInFlightUnwind),
+          hedgeClientIds,
+          slowStatus: u.slowStatus === 'done' ? 'done' : 'unknown',
+          hedgeStatus: u.hedgeStatus === 'done' || u.hedgeStatus === 'idle' || u.hedgeStatus === 'partial' ? u.hedgeStatus : 'unknown',
+        };
+      }
+    }
+  }
   let maxSeenId = nextId;
   for (const ord of orders) {
     if (ord.clientId >= maxSeenId) maxSeenId = ord.clientId + 1;
     if (ord.inFlightHedge && ord.inFlightHedge.clientId >= maxSeenId) {
       maxSeenId = ord.inFlightHedge.clientId + 1;
+    }
+  }
+  for (const unwind of Object.values(inFlightUnwinds)) {
+    if (unwind.slowClientId >= maxSeenId) maxSeenId = unwind.slowClientId + 1;
+    for (const hid of unwind.hedgeClientIds) {
+      if (hid >= maxSeenId) maxSeenId = hid + 1;
     }
   }
   return {
@@ -477,6 +552,7 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
     processedCounterpartyAdlIds,
     settledOrders,
     attentionByPair,
+    inFlightUnwinds,
   };
 }
 
@@ -578,6 +654,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
   for (const pos of liveState.positions) {
     livePositionsByPair.set(pos.pairKey, { ...pos });
   }
+  const liveInFlightUnwinds: Record<string, LiveInFlightUnwind> = { ...(liveState.inFlightUnwinds ?? {}) };
+  liveState.inFlightUnwinds = liveInFlightUnwinds;
+  for (const [pairKey, unwind] of Object.entries(liveInFlightUnwinds)) {
+    liveState.attentionByPair[pairKey] ??= `进程重启发现未决强平任务（慢腿 #${unwind.slowClientId} ${unwind.slowStatus}，快腿 ${unwind.hedgeStatus}），需核验双腿实仓后解除`;
+  }
   // 重启恢复铁律（L039 / L212）：store.reconcileStaleMakerOrders 会把库中未终结记录统一改成 canceled，
   // 实盘未决单必须从 MAKER_LIVE_STATE_KEY 恢复为 pending_reconcile 并写回 maker_orders，阻塞同对新单直至原号对账闭环！
   for (const rawOrd of liveState.orders) {
@@ -625,6 +706,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   const hedgeLoopPromises = new Map<string, Promise<void>>();
   const adlLoopPromises = new Map<string, Promise<void>>();
   const liveEmergencyRetries = new Map<string, { count: number; lastAt: number }>();
+  const lastHedgeFillAtByMarket = new Map<string, number>();
   let reconcileInFlight: Promise<void> | null = null;
   let liveOrderSeq = 0;
   let liveTradeSeq = 0;
@@ -774,6 +856,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       processedCounterpartyAdlIds: liveState.processedCounterpartyAdlIds.slice(-PROCESSED_ADL_TIDS_LIMIT),
       settledOrders: [...settledByCloid.values()].slice(-SETTLED_HL_ORDERS_LIMIT),
       attentionByPair: { ...liveState.attentionByPair },
+      ...(Object.keys(liveInFlightUnwinds).length > 0
+        ? {
+            inFlightUnwinds: Object.fromEntries(
+              Object.entries(liveInFlightUnwinds).map(([k, u]) => [k, { ...u, hedgeClientIds: [...u.hedgeClientIds] }]),
+            ),
+          }
+        : {}),
     };
   }
 
@@ -781,6 +870,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return liveOrdersByCloid.size > 0
       || livePositionsByPair.size > 0
       || Object.keys(liveState.attentionByPair).length > 0
+      || Object.keys(liveInFlightUnwinds).length > 0
       || liveState.adlIncidents.some(a => a.status === 'reducing' || a.status === 'manual_review');
   }
 
@@ -1043,9 +1133,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
 
     // D1 铁律：仅 Entropy (io) 享有 130% Early Bird T3 返佣；XYZ 与 HL 主盘 rebateRate 恒为 0，绝不虚记返佣。
+    // P2-16：仅当慢腿与主 Entropy 费率快照属于同一钱包地址时才复用 userFees 快照，跨钱包回退目录标准费率。
     const rebateRate = entry.slowVenue === 'entropy' ? ENTROPY_T3_REBATE_RATE : 0;
-    const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, snap, rebateRate);
-    const takerFee = entropyTier3Fee(entry.entropySpec.takerFeeBps, snap, rebateRate);
+    const effectiveSnap = entry.slowVenue === 'entropy'
+      || !snap
+      || (options.canShareEntropyFeeSnapshot ? options.canShareEntropyFeeSnapshot(entry.slowVenue, snap) : true)
+      ? snap
+      : null;
+    const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, effectiveSnap, rebateRate);
+    const takerFee = entropyTier3Fee(entry.entropySpec.takerFeeBps, effectiveSnap, rebateRate);
     const rawFallback = options.fallbackEntropyFeeBps(entry.entropySpec);
     const entropyFeeUnknown = makerFee === null;
     const emergencyTakerFee = rawFallback !== null && Number.isFinite(rawFallback) && rawFallback > 0 ? rawFallback : 9;
@@ -1120,9 +1216,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     f.cancelEscapeRate = denom > 0 ? f.canceled / denom : null;
   }
 
-  function ownedSignedSlowQty(slowVenue: CanonicalMakerSlowVenue, slowSymbol: string): number {
+  function ownedSignedSlowQty(slowVenue: CanonicalMakerSlowVenue, slowSymbol: string, excludePairKey?: string): number {
     let total = 0;
     for (const pos of livePositionsByPair.values()) {
+      if (excludePairKey && pos.pairKey === excludePairKey) continue;
       const pSlow = pos.slowVenue ?? parseMakerPairKey(pos.pairKey)?.slowVenue ?? 'entropy';
       if (pSlow === slowVenue && pos.entropySymbol === slowSymbol) {
         total += pos.side === 'buy' ? pos.qty : -pos.qty;
@@ -1131,9 +1228,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return total;
   }
 
-  function ownedSignedHedgeQty(hedgeVenue: MakerHedgeVenue, hedgeSymbol: string): number {
+  function ownedSignedHedgeQty(hedgeVenue: MakerHedgeVenue, hedgeSymbol: string, excludePairKey?: string): number {
     let total = 0;
     for (const pos of livePositionsByPair.values()) {
+      if (excludePairKey && pos.pairKey === excludePairKey) continue;
       const parsed = parseMakerPairKey(pos.pairKey);
       const hSym = parsed?.hedgeSymbol ?? pos.symbol;
       if (pos.hedgeVenue === hedgeVenue && hSym === hedgeSymbol) {
@@ -1219,6 +1317,24 @@ export function createMakerEngine(options: MakerEngineOptions) {
         },
       );
     }
+    for (const unwind of Object.values(liveInFlightUnwinds)) {
+      out.push(
+        {
+          accountId: accountIdOf(unwind.slowVenue),
+          venue: unwind.slowVenue,
+          symbol: unwind.slowSymbol,
+          pairKey: unwind.pairKey,
+          reason: 'in_flight_hedge',
+        },
+        {
+          accountId: accountIdOf(unwind.hedgeVenue),
+          venue: unwind.hedgeVenue,
+          symbol: unwind.hedgeSymbol,
+          pairKey: unwind.pairKey,
+          reason: 'in_flight_hedge',
+        },
+      );
+    }
     return out;
   }
 
@@ -1230,9 +1346,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return out;
   }
 
-  function livePairBlocker(entry: CandidateEntry): string | null {
+  function livePairBlocker(entry: CandidateEntry, reduceOnly = false): string | null {
     const attention = liveState.attentionByPair[entry.pairKey];
     if (attention) return `待人工确认：${attention}`;
+    if (liveInFlightUnwinds[entry.pairKey]) {
+      return `存在未决强平任务（#${liveInFlightUnwinds[entry.pairKey]!.slowClientId}），暂停同对新挂单`;
+    }
     for (const ord of liveOrdersByCloid.values()) {
       if (ord.record.pairKey === entry.pairKey) {
         if (ord.record.status === 'pending_reconcile') {
@@ -1268,6 +1387,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       hedgeVenue: entry.hedgeVenue,
       hedgeAccountId: hedgeAcc,
       hedgeSymbol: entry.hedgeSymbol,
+      reduceOnly,
     });
     if (extBlock) return extBlock;
     return null;
@@ -1415,16 +1535,19 @@ export function createMakerEngine(options: MakerEngineOptions) {
     };
   }
 
-  /** 当 HL 慢腿发生 ADL 但对侧快腿未能完全同步减仓即转入 manual_review 时，同步扣减已实际灭失的慢腿仓位，保留快腿残余锁定（L054）。 */
+  /** 当 HL 慢腿发生 ADL 或慢腿强平成功但对侧快腿未能完全同步减仓即转入 manual_review / attention 时，同步扣减已实际灭失的慢腿仓位，保留快腿残余 hedgedQty 锁定（L054 / L205）。 */
   function syncSlowLegUnhedgedAdlReduction(pos: MakerPosition, unhedgedAdlQtyRaw: number, sharedDec: number): void {
     const unhedged = roundNear(Math.min(pos.qty, Math.max(0, unhedgedAdlQtyRaw)), sharedDec);
     if (!(unhedged > QTY_EPS)) return;
     const prevQty = pos.qty;
+    if (typeof pos.hedgedQty !== 'number') {
+      pos.hedgedQty = prevQty;
+    }
     const nextSlowQty = roundNear(Math.max(0, prevQty - unhedged), sharedDec);
     const ratio = prevQty > QTY_EPS ? nextSlowQty / prevQty : 0;
     pos.qty = nextSlowQty;
     pos.notionalUsd = Math.max(0, pos.notionalUsd * ratio);
-    pos.entryGrossFeeUsd = Math.max(0, pos.entryGrossFeeUsd * ratio);
+    pos.entryGrossFeeUsd = pos.entryGrossFeeUsd * ratio;
     pos.entryRebateUsd = Math.max(0, pos.entryRebateUsd * ratio);
     pos.entryNetFeeUsd = pos.entryNetFeeUsd * ratio;
   }
@@ -1478,7 +1601,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       pos.hedgedQty = Math.min(remainQty, roundNear(Math.max(0, (pos.hedgedQty ?? pos.qty) - closeQty), sharedDec));
       deductPositionHedgeShardQty(pos, closedAccountIndex, closeQty, sharedDec);
       pos.notionalUsd = Math.max(0, pos.notionalUsd - sliceNotionalUsd);
-      pos.entryGrossFeeUsd = Math.max(0, pos.entryGrossFeeUsd - sliceEntryGrossFee);
+      pos.entryGrossFeeUsd = pos.entryGrossFeeUsd - sliceEntryGrossFee;
       pos.entryRebateUsd = Math.max(0, pos.entryRebateUsd - sliceEntryRebate);
       pos.entryNetFeeUsd = pos.entryNetFeeUsd - sliceEntryNetFee;
       pos.closingPending = false;
@@ -1713,10 +1836,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
     };
 
     if (hedgeTrader.resolve) {
+      const queryStartedAt = now();
       const resolved = await hedgeTrader.resolve(venueOrder, inflight.sentAt, () => liveSignalFor());
       if (resolved.kind === 'done') {
         const at = resolved.confirmAt ?? now();
         const boundAcc = resolvedAccountIndex ?? hedgeTrader.boundAccountOf?.(inflight.clientId) ?? null;
+        if (resolved.filledQty > QTY_EPS) {
+          lastHedgeFillAtByMarket.set(`${inflight.venue}:${inflight.symbol}`, at);
+        }
         const trades = resolved.filledQty > QTY_EPS
           ? creditLiveHedgeFill(managed, resolved.filledQty, resolved.avgPrice ?? inflight.expectedPx, inflight.expectedPx, inflight.fillPriceE, at, boundAcc)
           : [];
@@ -1724,13 +1851,42 @@ export function createMakerEngine(options: MakerEngineOptions) {
         persistLiveSnapshot(at, { orders: [managed.record], trades });
         return true;
       }
-      if (resolved.kind === 'absent' && options.live?.readHedgePosition && inflight.preSendHedgePosQty !== null) {
-        // L091：查无单记录后必须现读最新真实持仓确认未发生仓位变化，才允许安全清除在途对冲重试！
-        const freshPos = await options.live.readHedgePosition(inflight.venue, inflight.symbol, liveSignalFor());
-        if (freshPos && Math.abs(freshPos.qty - inflight.preSendHedgePosQty) <= 1e-9) {
-          managed.inFlightHedge = null;
-          persistLiveSnapshot(now(), { orders: [managed.record] });
-          return true;
+      if (resolved.kind === 'unknown') {
+        inflight.absentStreak = 0;
+        inflight.lastQueryAt = queryStartedAt;
+        inflight.reason = resolved.reason;
+        return false;
+      }
+      if (resolved.kind === 'absent') {
+        // L039 + L054 + L091 + L093 + L205 + L212：快腿 IOC 查无（absent）核销严禁零等待单次放行！
+        // 必须同时满足：
+        // 1) 已满快腿场所 ORDER_EXPIRY_MS 过期窗口；
+        // 2) 按 >= 1,000ms 间隔累计连续 >= 3 次查无（absent）；
+        // 3) 发单前具备无并发污染的全账户新鲜实仓基线（preSendAccountBaseline.clean === true，严禁用局部 ownedSignedHedgeQty 顶替）；
+        // 4) 在 resolve() 返回之后现读最新全户实仓（freshPos.at >= afterResolveAt）且与发单前全账户基线完全一致。
+        if (inflight.lastQueryAt === undefined || inflight.lastQueryAt === null || queryStartedAt - inflight.lastQueryAt >= 1_000) {
+          inflight.absentStreak = (inflight.absentStreak ?? 0) + 1;
+          inflight.lastQueryAt = queryStartedAt;
+        }
+        const expiryMs = options.live?.hedgeOrderExpiryMs?.(inflight.venue) ?? ORDER_EXPIRY_MS[inflight.venue];
+        const expired = queryStartedAt - inflight.sentAt >= expiryMs;
+        const baseline = inflight.preSendAccountBaseline ?? null;
+        if (
+          expired
+          && (inflight.absentStreak ?? 0) >= 3
+          && baseline?.clean === true
+          && options.live?.readHedgePosition
+        ) {
+          const afterResolveAt = now();
+          const freshPos = await options.live.readHedgePosition(inflight.venue, inflight.symbol, liveSignalFor()).catch(() => null);
+          if (freshPos && freshPos.at >= afterResolveAt && Math.abs(freshPos.qty - baseline.qty) <= 1e-9) {
+            managed.inFlightHedge = null;
+            persistLiveSnapshot(now(), { orders: [managed.record] });
+            return true;
+          }
+          if (freshPos && Math.abs(freshPos.qty - baseline.qty) > 1e-9) {
+            inflight.reason = `原号连续查无但查后全户实仓已变化（基线 ${baseline.qty}，实读 ${freshPos.qty}），保留待核严禁补发`;
+          }
         }
       }
     }
@@ -1812,6 +1968,25 @@ export function createMakerEngine(options: MakerEngineOptions) {
           const hedgeClientId = allocateLiveClientId();
           const fillPriceE = currentAvgFillPriceE(managed);
           const preSendHedgePosQty = ownedSignedHedgeQty(managed.hedgeVenue, managed.hedgeSymbol);
+          const hedgeMarketKey = `${managed.hedgeVenue}:${managed.hedgeSymbol}`;
+          const rawBaseline = options.live?.peekFreshHedgeAccountBaseline?.(managed.hedgeVenue, managed.hedgeSymbol, sentAt) ?? null;
+          const hasConcurrentSameHedgeMarket = [...liveOrdersByCloid.values()].some(
+            other => other.cloid !== managed.cloid
+              && other.hedgeVenue === managed.hedgeVenue
+              && other.hedgeSymbol === managed.hedgeSymbol
+              && (other.inFlightHedge !== null || other.cumFilledQty > other.hedgedQty + QTY_EPS),
+          ) || Object.values(liveInFlightUnwinds).some(
+            u => u.hedgeVenue === managed.hedgeVenue && u.hedgeSymbol === managed.hedgeSymbol,
+          );
+          const lastFillOnMarket = lastHedgeFillAtByMarket.get(hedgeMarketKey) ?? -Infinity;
+          const baselineClean = Boolean(
+            rawBaseline
+            && Number.isFinite(rawBaseline.qty)
+            && rawBaseline.at <= sentAt
+            && sentAt - rawBaseline.at <= 15_000
+            && rawBaseline.at > lastFillOnMarket
+            && !hasConcurrentSameHedgeMarket,
+          );
           managed.inFlightHedge = {
             clientId: hedgeClientId,
             venue: managed.hedgeVenue,
@@ -1826,6 +2001,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
             sentAt,
             status: 'sending',
             preSendHedgePosQty,
+            preSendAccountBaseline: rawBaseline ? { qty: rawBaseline.qty, at: rawBaseline.at, clean: baselineClean } : null,
+            absentStreak: 0,
+            lastQueryAt: null,
             reason: null,
             ...(targetAccountIndex !== undefined ? { accountIndex: targetAccountIndex } : {}),
           };
@@ -1868,6 +2046,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
           const ackAt = now();
           if (outcome.kind === 'done') {
             const actualFilled = Math.max(0, Math.min(stepDelta, outcome.filledQty));
+            if (actualFilled > QTY_EPS) {
+              lastHedgeFillAtByMarket.set(hedgeMarketKey, outcome.confirmAt ?? ackAt);
+            }
             const trades = actualFilled > QTY_EPS
               ? creditLiveHedgeFill(
                   managed,
@@ -1989,11 +2170,22 @@ export function createMakerEngine(options: MakerEngineOptions) {
     predFairE: number,
     nowMs: number,
   ): Promise<void> {
-    if (closed || pairActionLocks.has(entry.pairKey)) return;
+    if (
+      closed
+      || pairActionLocks.has(entry.pairKey)
+      || pairActionLocks.has(`unwind:${entry.pairKey}`)
+      || Boolean(liveInFlightUnwinds[entry.pairKey])
+    ) {
+      return;
+    }
+    const existingPos = livePositionsByPair.get(entry.pairKey) ?? null;
+    if (cand.role === 'open' && existingPos && (existingPos.closingPending || existingPos.hedgePending || Boolean(existingPos.attentionReason))) {
+      return;
+    }
     const slowTrader = options.live?.getSlowTrader(entry.slowVenue);
     const hedgeTrader = options.live?.getHedgeTrader(entry.hedgeVenue);
     if (!slowTrader || !hedgeTrader) return;
-    if (livePairBlocker(entry) !== null) return;
+    if (livePairBlocker(entry, cand.role === 'close') !== null) return;
     // 同对同侧已存在在途挂单时不重复发单
     if (liveOrdersForPair(entry.pairKey).some(o => o.record.side === cand.side)) return;
 
@@ -2315,6 +2507,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
     if (statusOut.kind === 'order') {
       managed.absentStreak = 0;
+      managed.lastAbsentCheckAt = null;
       if (statusOut.oid !== null) managed.oid = statusOut.oid;
       if (managed.record.restingAt === null && statusOut.placeChainAt !== null) {
         managed.record.restingAt = statusOut.placeChainAt;
@@ -2340,7 +2533,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
 
     if (statusOut.kind === 'absent') {
-      managed.absentStreak++;
+      if (managed.lastAbsentCheckAt === undefined || managed.lastAbsentCheckAt === null || t - managed.lastAbsentCheckAt >= 1_000) {
+        managed.absentStreak++;
+        managed.lastAbsentCheckAt = t;
+      }
       let fillsComplete = false;
       let matchedWindowQty = 0;
       if (options.live?.fetchSlowFillsWindow) {
@@ -2374,14 +2570,39 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return;
       }
 
-      // L039 + L054 + L091 + L093：原号查无（absent）核销为 0 成交的充要条件：
-      // 1) 连续 >= 2 次查无且已满最短存活观察期 absentClearExpiryMs；
-      // 2) userFillsByTime 分页完整（complete === true）且确认本 cloid 无任何成交（cumFilledQty === 0 且 matchedWindowQty === 0）；
-      // 3) 在上述查单与查成交全部返回之后，现读最新真实慢腿账户持仓（readSlowPosition），与发单前预期持仓一致！
+      // L039 + L054 + L091 + L093 + L212：慢腿 GTC Alo 原号查无（absent）核销为 0 成交的充要条件：
+      // 1) 按间隔累计连续 >= 3 次查无且已满最短存活观察期 absentClearExpiryMs；
+      // 2) 若注入 hasSlowOpenOrder，必须同步确认活跃挂单列表（frontendOpenOrders）中不存在本单（在簿或不可读一律阻断归档）；
+      // 3) userFillsByTime 分页完整（complete === true）且确认本 cloid 无任何成交（cumFilledQty === 0 且 matchedWindowQty === 0）；
+      // 4) 在上述查单与查成交全部返回之后，现读最新真实慢腿账户持仓（readSlowPosition），与发单前预期持仓一致！
+      if (options.live?.hasSlowOpenOrder) {
+        const stillOpen = await options.live.hasSlowOpenOrder(managed.slowVenue, managed.cloid, managed.oid, liveSignalFor()).catch(() => null);
+        if (stillOpen === true) {
+          managed.absentStreak = 0;
+          managed.lastAbsentCheckAt = null;
+          if (managed.record.cancelReqAt !== null || managed.record.status === 'pending_reconcile' || !sim.config().on) {
+            managed.record.cancelReqAt ??= now();
+            await slowTrader.cancelByCloid({ market: slowSpec, clientId: managed.clientId }, () => liveSignalFor()).catch(() => null);
+          }
+          managed.record.status = 'pending_reconcile';
+          managed.reconcileNote = '单笔查单返回查无但活跃挂单列表仍见原单在簿，已阻断归档并继续撤单核验（L039/L212）';
+          managed.record.note = managed.reconcileNote;
+          persistLiveSnapshot(now(), { orders: [managed.record] });
+          return;
+        }
+        if (stillOpen === null) {
+          managed.record.status = 'pending_reconcile';
+          managed.reconcileNote = '活跃挂单列表暂不可读，阻断原号查无核销（L039）';
+          managed.record.note = managed.reconcileNote;
+          persistLiveSnapshot(now(), { orders: [managed.record] });
+          return;
+        }
+      }
+
       const expiryMs = options.live?.absentClearExpiryMs ?? DEFAULT_ABSENT_CLEAR_EXPIRY_MS;
       const ageOk = now() - managed.record.createdAt >= expiryMs;
       if (
-        managed.absentStreak >= 2
+        managed.absentStreak >= 3
         && ageOk
         && fillsComplete
         && managed.cumFilledQty <= QTY_EPS
@@ -2983,33 +3204,39 @@ export function createMakerEngine(options: MakerEngineOptions) {
       return { ok: false, note: freeze.reason ?? '整点后 [00m..04m] UTC 顺资费持仓冻结主动 Taker 平仓' };
     }
 
-    if (pairActionLocks.has(`unwind:${entry.pairKey}`)) {
-      return { ok: false, note: '该配对已有减仓动作在途' };
+    if (pairActionLocks.has(`unwind:${entry.pairKey}`) || pairActionLocks.has(entry.pairKey)) {
+      return { ok: false, note: '该配对已有挂撤单或减仓动作在途' };
     }
-
-    // 先撤清同对全部在途 ALO 挂单，防止在途挂单与 Taker 急平双倍成交
-    const activePairOrders = liveOrdersForPair(entry.pairKey);
-    if (activePairOrders.length > 0) {
-      for (const ord of activePairOrders) {
-        await cancelLiveOrder(ord, `触发实盘减险平仓（${reason}），先撤在途 ALO 单`);
-      }
-      if (liveOrdersForPair(entry.pairKey).length > 0) {
-        return { ok: false, note: '在途 ALO 挂单尚未完全撤清，等待核实后再执行 Taker 平仓' };
-      }
-    }
-
-    const slowTrader = options.live?.getSlowTrader(entry.slowVenue);
-    const hedgeTrader = options.live?.getHedgeTrader(entry.hedgeVenue);
-    if (!slowTrader?.place || !hedgeTrader) {
-      return { ok: false, note: '实盘双腿 IOC 减仓接口未就绪' };
-    }
-    if (!ctx.entropyDepth || !ctx.lighterDepth || !(ctx.entropyDepth.bid > 0 && ctx.lighterDepth.bid > 0)) {
-      return { ok: false, note: '双腿盘口未就绪，暂缓 Taker 减仓' };
+    if (liveInFlightUnwinds[entry.pairKey]) {
+      return { ok: false, note: '该配对存在未决强平任务，请先核实双腿实仓' };
     }
 
     pairActionLocks.add(`unwind:${entry.pairKey}`);
     pos.closingPending = true;
+    let lockedPair = false;
     try {
+      // 先撤清同对全部在途 ALO 挂单，防止在途挂单与 Taker 急平双倍成交
+      const activePairOrders = liveOrdersForPair(entry.pairKey);
+      if (activePairOrders.length > 0) {
+        for (const ord of activePairOrders) {
+          await cancelLiveOrder(ord, `触发实盘减险平仓（${reason}），先撤在途 ALO 单`);
+        }
+        if (liveOrdersForPair(entry.pairKey).length > 0) {
+          return { ok: false, note: '在途 ALO 挂单尚未完全撤清，等待核实后再执行 Taker 平仓' };
+        }
+      }
+
+      const slowTrader = options.live?.getSlowTrader(entry.slowVenue);
+      const hedgeTrader = options.live?.getHedgeTrader(entry.hedgeVenue);
+      if (!slowTrader?.place || !hedgeTrader) {
+        return { ok: false, note: '实盘双腿 IOC 减仓接口未就绪' };
+      }
+      if (!ctx.entropyDepth || !ctx.lighterDepth || !(ctx.entropyDepth.bid > 0 && ctx.lighterDepth.bid > 0)) {
+        return { ok: false, note: '双腿盘口未就绪，暂缓 Taker 减仓' };
+      }
+
+      pairActionLocks.add(entry.pairKey);
+      lockedPair = true;
       const slowCloseSide: MakerSide = pos.side === 'buy' ? 'sell' : 'buy';
       const hedgeCloseSide: MakerSide = pos.side === 'buy' ? 'buy' : 'sell';
       const sharedDec = Math.max(0, Math.min(8, Math.min(ctx.entropySpec.sizeDecimals ?? 2, ctx.lighterSpec.sizeDecimals ?? 2)));
@@ -3022,7 +3249,34 @@ export function createMakerEngine(options: MakerEngineOptions) {
       if (!hedgePlan) return { ok: false, note: '快腿保护限价计算失败' };
 
       const slowClientId = allocateLiveClientId();
-      persistLiveSnapshot(now());
+      const unwindRecord: LiveInFlightUnwind = {
+        pairKey: entry.pairKey,
+        positionId: pos.id,
+        slowVenue: entry.slowVenue,
+        slowSymbol: entry.entropySymbol,
+        hedgeVenue: entry.hedgeVenue,
+        hedgeSymbol: entry.hedgeSymbol,
+        reason,
+        startedAt: now(),
+        closeQty,
+        slowClientId,
+        slowStatus: 'sending',
+        slowFilledQty: 0,
+        slowAvgPx: null,
+        hedgeClientIds: [],
+        hedgeStatus: 'idle',
+        hedgedQty: 0,
+        note: null,
+      };
+      liveInFlightUnwinds[entry.pairKey] = unwindRecord;
+      // L212：强平发单前原子落盘 inFlightUnwinds 与 slowClientId，写库失败立即中止发单
+      try {
+        persistLiveSnapshot(now());
+      } catch (error) {
+        delete liveInFlightUnwinds[entry.pairKey];
+        logDbError('紧急减仓发单前写库失败，已中止发单', error);
+        return { ok: false, note: '紧急减仓发单前写库失败' };
+      }
       const slowOut = await slowTrader.place(
         {
           market: ctx.entropySpec,
@@ -3040,28 +3294,46 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }));
 
       if (slowOut.kind === 'unknown') {
-        const note = `紧急减仓慢腿 IOC 回执未知（${slowOut.reason}），转人工确认严禁盲发`;
+        const note = `紧急减仓慢腿 IOC 回执未知（#${slowClientId}：${slowOut.reason}），转人工确认严禁盲发`;
+        unwindRecord.slowStatus = 'unknown';
+        unwindRecord.note = note;
         liveState.attentionByPair[entry.pairKey] = note;
         pos.attentionReason = note;
         persistLiveSnapshot(now());
         return { ok: false, note };
       }
       if (!(slowOut.filledQty > QTY_EPS)) {
+        delete liveInFlightUnwinds[entry.pairKey];
+        persistLiveSnapshot(now());
         return { ok: false, note: `慢腿 reduceOnly IOC 未成交：${slowOut.note}` };
       }
 
       const filledSlow = Math.min(closeQty, roundNear(slowOut.filledQty, sharedDec));
+      unwindRecord.slowStatus = 'done';
+      unwindRecord.slowFilledQty = filledSlow;
+      unwindRecord.slowAvgPx = slowOut.avgPrice ?? slowBest;
       let remHedge = filledSlow;
       let totalHedged = 0;
       const trades: MakerTradeRecord[] = [];
       let lastHedgeFailNote = '';
+      let hedgeWasUnknown = false;
       for (let shardStep = 0; shardStep < 5 && remHedge > QTY_EPS; shardStep++) {
         const curPos = livePositionsByPair.get(entry.pairKey) ?? pos;
         const shardPick = await pickPositionHedgeShard(curPos, hedgeCloseSide, remHedge, sharedDec);
         const sliceQty = Math.min(remHedge, shardPick.qty);
         if (!(sliceQty > QTY_EPS)) break;
         const hedgeClientId = allocateLiveClientId();
-        persistLiveSnapshot(now());
+        unwindRecord.hedgeClientIds.push(hedgeClientId);
+        unwindRecord.hedgeStatus = 'sending';
+        try {
+          persistLiveSnapshot(now());
+        } catch (error) {
+          unwindRecord.hedgeClientIds.pop();
+          hedgeWasUnknown = true;
+          lastHedgeFailNote = '快腿强平发单前写库失败';
+          logDbError('紧急减仓快腿发单前写库失败，已中止快腿发单并保留慢腿已减进度', error);
+          break;
+        }
         const hedgeOut = await hedgeTrader.place(
           {
             market: ctx.lighterSpec,
@@ -3080,13 +3352,17 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }));
 
         if (hedgeOut.kind === 'unknown') {
-          lastHedgeFailNote = hedgeOut.reason;
+          hedgeWasUnknown = true;
+          unwindRecord.hedgeStatus = 'unknown';
+          lastHedgeFailNote = `#${hedgeClientId}: ${hedgeOut.reason}`;
           break;
         }
         const hedgedSlice = Math.max(0, Math.min(sliceQty, hedgeOut.filledQty));
         if (hedgedSlice > QTY_EPS) {
+          lastHedgeFillAtByMarket.set(`${entry.hedgeVenue}:${entry.hedgeSymbol}`, now());
           totalHedged = roundNear(totalHedged + hedgedSlice, sharedDec);
           remHedge = roundNear(Math.max(0, remHedge - hedgedSlice), sharedDec);
+          unwindRecord.hedgedQty = totalHedged;
           const tr = recordLiveClosedSlice(
             curPos,
             hedgedSlice,
@@ -3103,6 +3379,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           if (tr) trades.push(tr);
         }
         if (hedgedSlice < sliceQty - QTY_EPS) {
+          unwindRecord.hedgeStatus = 'partial';
           lastHedgeFailNote = hedgeOut.note;
           break;
         }
@@ -3114,6 +3391,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
           syncSlowLegUnhedgedAdlReduction(curPos, remHedge, sharedDec);
         }
         const note = `紧急减仓快腿 reduceOnly IOC 未完全平齐（余 ${remHedge}，${lastHedgeFailNote || '部分成交'}），转人工确认`;
+        unwindRecord.hedgeStatus = hedgeWasUnknown ? 'unknown' : 'partial';
+        unwindRecord.note = note;
+        if (!hedgeWasUnknown) {
+          // 快腿回执已确定（非 unknown），残余快腿由保留 hedgedQty 的 MakerPosition 持有锁定，不再保留未决单号
+          delete liveInFlightUnwinds[entry.pairKey];
+        }
         liveState.attentionByPair[entry.pairKey] = note;
         if (livePositionsByPair.has(entry.pairKey)) {
           livePositionsByPair.get(entry.pairKey)!.attentionReason = note;
@@ -3122,10 +3405,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
         return { ok: false, note };
       }
 
+      delete liveInFlightUnwinds[entry.pairKey];
       persistLiveSnapshot(now(), { trades });
       return { ok: true, note: `实盘双腿 reduceOnly IOC 平仓完成（${reason}，数量 ${totalHedged}）` };
     } finally {
       pos.closingPending = false;
+      if (lockedPair) pairActionLocks.delete(entry.pairKey);
       pairActionLocks.delete(`unwind:${entry.pairKey}`);
       options.onConfigOrStateChanged();
     }
@@ -3163,7 +3448,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
     }
 
-    const blocker = livePairBlocker(entry);
+    const openBlocker = livePairBlocker(entry, false);
+    const closeBlocker = livePairBlocker(entry, true);
 
     // 检查实盘持仓止损（L084 100% 豁免整点冻结）与超时主动 Taker 平仓（[00m..04m] UTC 顺资费冻结防踩踏）
     if (pos && !pos.hedgePending && !pos.closingPending && !pos.attentionReason) {
@@ -3351,8 +3637,16 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
     }
 
-    // 新挂单门禁：同配对存在任何在途/待核挂单、待人工确认或 L205 锁冲突时绝不新发！
-    if (blocker !== null || pairOrders.length > 0 || !cfg.on || sim.dbStatus().paused || signal.predFairE === null) {
+    // 新挂单门禁：同配对存在任何在途/待核挂单、强平在途或全局停止时绝不新发！
+    if (
+      pairOrders.length > 0
+      || pairActionLocks.has(entry.pairKey)
+      || pairActionLocks.has(`unwind:${entry.pairKey}`)
+      || Boolean(liveInFlightUnwinds[entry.pairKey])
+      || !cfg.on
+      || sim.dbStatus().paused
+      || signal.predFairE === null
+    ) {
       return;
     }
 
@@ -3361,7 +3655,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const feeUnknown = Boolean(ctx.entropyFeeUnknown) || !Number.isFinite(ctx.entropyMakerFee.netFeeBps);
     const openNotional = [...livePositionsByPair.values()].reduce((s, p) => s + p.notionalUsd, 0);
 
-    // 优先挂减仓单；若无减仓单或空仓，再按边际择优挂开仓（或 BBO 滚动微切片补仓）单
+    // 优先挂减仓单（L084：closeBlocker 允许在保证金高水位或休市逐仓杠杆门禁下继续挂 reduceOnly 被动减仓单）；
+    // 强平/待对冲/人工关注期间严格阻断任何 role === 'open' 新单，防止 bboClip 同向叠加加仓！
     const candidatesToConsider = [signal.buyQuote, signal.sellQuote]
       .filter((q): q is MakerQuoteCandidate => q !== null)
       .sort((a, b) => {
@@ -3371,12 +3666,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
     for (const cand of candidatesToConsider) {
       if (cand.role === 'close') {
-        if (pos && !pos.hedgePending && !pos.closingPending) {
+        if (closeBlocker === null && pos && pos.qty > QTY_EPS && !pos.hedgePending && !pos.closingPending && !pos.attentionReason) {
           void placeLiveAloOrder(entry, cand, ctx, signal.predFairE, nowMs);
           break;
         }
         continue;
       }
+      if (openBlocker !== null) continue;
+      if (pos && (pos.closingPending || pos.hedgePending || Boolean(pos.attentionReason) || pos.qty <= QTY_EPS)) continue;
       const cooldownUntil = rt.cooldownUntil[`${entry.pairKey}:${cand.side}`] ?? 0;
       if (nowMs < cooldownUntil) continue;
       const newPairCount = pos ? livePositionsByPair.size : livePositionsByPair.size + 1;
@@ -3650,7 +3947,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const slotBlocked = (!depthSubE && isSlowDepthSlotFull(entry.slowVenue)) || (!depthSubH && options.isDepthSlotFull(entry.hedgeVenue));
 
       const rebateRate = entry.slowVenue === 'entropy' ? ENTROPY_T3_REBATE_RATE : 0;
-      const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, snap, rebateRate);
+      const effectiveSnap = entry.slowVenue === 'entropy'
+        || !snap
+        || (options.canShareEntropyFeeSnapshot ? options.canShareEntropyFeeSnapshot(entry.slowVenue, snap) : true)
+        ? snap
+        : null;
+      const makerFee = entropyTier3MakerFee(entry.entropySpec.takerFeeBps, effectiveSnap, rebateRate);
       const growthBlocked = cfg.limits.requireGrowthMode
         && (entry.slowVenue === 'hl' ? entry.entropySpec.growthMode === 'disabled' : entry.entropySpec.growthMode !== 'enabled');
       const feeUnknown = makerFee === null;
@@ -4005,26 +4307,32 @@ export function createMakerEngine(options: MakerEngineOptions) {
     return nextCfg;
   }
 
-  function stop(body: unknown, command?: DexCommandWrite): MakerConfig {
-    sim.assertStopSession(body);
+  function stop(body: unknown, command?: DexCommandWrite): MakerConfig | Promise<MakerConfig> {
+    const isEmergency = isRecord(body) && body.emergency === true;
+    if (!isEmergency) {
+      sim.assertStopSession(body);
+    }
     const t = now();
     const prevSessionId = sim.sessionId();
     let nextCfg = sim.config();
     withDbAtomicity(() => writeDexChange(
       command,
-      prevSessionId,
+      isEmergency ? `emergency:${prevSessionId}` : prevSessionId,
       () => store.writeLiveTransaction(() => {
-        nextCfg = sim.stopWithSession(body);
+        nextCfg = isEmergency ? sim.emergencyStop() : sim.stopWithSession(body);
         store.setState(MAKER_CONFIG_KEY, nextCfg, t);
         persistRuntimeAndPositions(t);
       }),
     ));
-    for (const ord of [...liveOrdersByCloid.values()]) {
-      void cancelLiveOrder(ord, '操作员手动停机撤单');
-    }
+    const toCancel = [...liveOrdersByCloid.values()];
+    const cancelReason = isEmergency ? '全局急停撤单' : '操作员手动停机撤单';
+    const cancelJobs = toCancel.map(ord => cancelLiveOrder(ord, cancelReason));
     cachedViewStats = null;
     lastDepthTargetSig = depthTargetSignature();
     options.onConfigOrStateChanged();
+    if (cancelJobs.length > 0) {
+      return Promise.allSettled(cancelJobs).then(() => nextCfg);
+    }
     return nextCfg;
   }
 
@@ -4065,14 +4373,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
     if (sim.config().mode === 'live') return;
     const spec = getSlowMarkets(venue).find(m => m.id === marketId);
     if (!spec) return;
-    const hasMatchingPaperOrder = venue === 'entropy'
-      ? !sim.activeOrders().some(o => (parseMakerPairKey(o.pairKey)?.slowVenue ?? 'entropy') !== 'entropy' && o.entropySymbol === spec.symbol)
-      : sim.activeOrders().some(o => parseMakerPairKey(o.pairKey)?.slowVenue === venue && o.entropySymbol === spec.symbol);
-    if (!hasMatchingPaperOrder) return;
     const t = now();
     const snap = feeSnapshot();
     sim.onEntropyTrades(
-      spec.symbol,
+      `${venue}:${spec.symbol}`,
       trades,
       pairKey => {
         const entry = candidateByPair.get(pairKey);
@@ -4177,10 +4481,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         const slowV = normalizeMakerSlowVenue(venue);
         const spec = getSlowMarkets(slowV).find(m => m.id === marketId);
         if (spec) {
-          const shouldRecord = slowV === 'entropy'
-            ? !sim.activeOrders().some(o => (parseMakerPairKey(o.pairKey)?.slowVenue ?? 'entropy') !== 'entropy' && o.entropySymbol === spec.symbol)
-            : sim.activeOrders().some(o => parseMakerPairKey(o.pairKey)?.slowVenue === slowV && o.entropySymbol === spec.symbol);
-          if (shouldRecord) sim.onEntropyDepth(spec.symbol, depth, medianLagMs);
+          sim.onEntropyDepth(`${slowV}:${spec.symbol}`, depth, medianLagMs);
         }
       }
       const entries = candidatesByVenueMarket.get(`${venue}:${marketId}`);
@@ -4229,24 +4530,87 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const t = now();
       return executeLiveTakerUnwind(entry, pos, contextOf(entry, t, feeSnapshot()), reason, t);
     },
-    clearLiveAttention(pairKey: string): void {
+    async clearLiveAttention(pairKey: string): Promise<void> {
+      if (!candidateList.length) rebuildCandidates();
+      const parsed = parseMakerPairKey(pairKey);
+      const entry = candidateByPair.get(pairKey);
+      const pos = livePositionsByPair.get(pairKey);
+      const pairOrders = liveOrdersForPair(pairKey);
+      const hasUnresolvedAdl = liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status !== 'done');
+      const hasAnyLivePairState = Boolean(
+        liveState.attentionByPair[pairKey]
+        || pos
+        || liveInFlightUnwinds[pairKey]
+        || hasUnresolvedAdl
+        || pairOrders.length > 0,
+      );
+      if (!hasAnyLivePairState) return;
+      const slowVenue = entry?.slowVenue ?? pos?.slowVenue ?? parsed?.slowVenue ?? 'entropy';
+      const slowSymbol = entry?.entropySymbol ?? pos?.entropySymbol ?? parsed?.slowSymbol ?? '';
+      const hedgeVenue = entry?.hedgeVenue ?? pos?.hedgeVenue ?? parsed?.hedgeVenue ?? 'lighter';
+      const hedgeSymbol = entry?.hedgeSymbol ?? parsed?.hedgeSymbol ?? pos?.symbol ?? '';
+      if (!options.live?.readSlowPosition || !options.live?.readHedgePosition || !slowSymbol || !hedgeSymbol) {
+        throw new VarLighterError(503, 'position_unreadable', '缺少双腿实仓读取接口，无法核验敞口以解除人工关注');
+      }
+      const [slowRead, hedgeRead] = await Promise.all([
+        options.live.readSlowPosition(slowVenue, slowSymbol, liveSignalFor()).catch(() => null),
+        options.live.readHedgePosition(hedgeVenue, hedgeSymbol, liveSignalFor()).catch(() => null),
+      ]);
+      if (!slowRead || !hedgeRead || !Number.isFinite(slowRead.qty) || !Number.isFinite(hedgeRead.qty)) {
+        throw new VarLighterError(503, 'position_unreadable', '双腿最新实盘持仓暂不可读，无法确认敞口已归零或配平');
+      }
+      const slowDec = entry?.entropySpec.sizeDecimals ?? 3;
+      const hedgeDec = entry?.hedgeSpec.sizeDecimals ?? 3;
+      const sharedDec = Math.max(0, Math.min(8, Math.min(slowDec, hedgeDec)));
+      const stepTol = Math.max(10 ** -slowDec, 10 ** -hedgeDec) / 2 + 1e-9;
+      const pairSlowSigned = slowRead.qty - ownedSignedSlowQty(slowVenue, slowSymbol, pairKey);
+      const pairHedgeSigned = hedgeRead.qty - ownedSignedHedgeQty(hedgeVenue, hedgeSymbol, pairKey);
+      if (Math.abs(pairSlowSigned + pairHedgeSigned) > stepTol) {
+        throw new VarLighterError(
+          409,
+          'unhedged_position',
+          `双腿实盘持仓尚未配平或归零（慢腿 ${slowVenue}:${slowSymbol}=${pairSlowSigned}，快腿 ${hedgeVenue}:${hedgeSymbol}=${pairHedgeSigned}），请先平齐残腿后再解除关注`,
+        );
+      }
+      if (Math.abs(pairSlowSigned) > stepTol) {
+        if (!pos || (pos.side === 'buy' ? 1 : -1) * pairSlowSigned < -stepTol) {
+          throw new VarLighterError(
+            409,
+            'unhedged_position',
+            `双腿实盘仍存在未纳管或反向持仓（慢腿 ${pairSlowSigned}，快腿 ${pairHedgeSigned}），请先归零后再解除关注`,
+          );
+        }
+      }
+
       const clearAt = now();
       delete liveState.attentionByPair[pairKey];
+      delete liveInFlightUnwinds[pairKey];
       for (const inc of liveState.adlIncidents) {
         if (inc.pairKey === pairKey && inc.status === 'manual_review') {
           inc.status = 'done';
-          inc.note = `${inc.note}（已人工确认结清）`;
+          inc.note = `${inc.note}（已人工确认双腿配平结清）`;
         }
       }
-      const pos = livePositionsByPair.get(pairKey);
-      if (pos) {
-        pos.attentionReason = null;
-        if (pos.qty <= QTY_EPS) {
+      if (Math.abs(pairSlowSigned) <= stepTol) {
+        if (pos) {
           livePositionsByPair.delete(pairKey);
           liveEmergencyRetries.delete(pos.id);
-        } else {
-          pos.hedgedQty = pos.qty;
         }
+      } else if (pos) {
+        const alignedQty = roundNear(Math.abs(pairSlowSigned), sharedDec);
+        const prevQty = pos.qty > QTY_EPS ? pos.qty : alignedQty;
+        const scale = prevQty > QTY_EPS ? alignedQty / prevQty : 1;
+        pos.qty = alignedQty;
+        pos.hedgedQty = alignedQty;
+        pos.notionalUsd = alignedQty * pos.entryPriceE;
+        if (Math.abs(scale - 1) > 1e-6 && pos.qty > QTY_EPS) {
+          pos.entryGrossFeeUsd *= scale;
+          pos.entryRebateUsd *= scale;
+          pos.entryNetFeeUsd *= scale;
+        }
+        pos.attentionReason = null;
+        pos.hedgePending = false;
+        pos.closingPending = false;
       }
       const settledRecords: MakerOrderRecord[] = [];
       for (const ord of [...liveOrdersByCloid.values()]) {
@@ -4263,6 +4627,87 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
       persistLiveSnapshot(clearAt, settledRecords.length > 0 ? { orders: settledRecords } : undefined);
       options.onConfigOrStateChanged();
+    },
+    overviewSummary() {
+      const cfg = sim.config();
+      const rt = sim.runtime();
+      const db = sim.dbStatus();
+      const isLive = cfg.mode === 'live' || hasLiveActiveState();
+      const pendingReconcileCount = [...liveOrdersByCloid.values()].filter(
+        o => o.record.status === 'pending_reconcile' || o.inFlightHedge?.status === 'unknown',
+      ).length;
+      const adlUnresolvedCount = liveState.adlIncidents.filter(a => a.status !== 'done').length;
+      const attentionPairSet = new Set<string>([
+        ...Object.keys(liveState.attentionByPair),
+        ...Object.keys(liveInFlightUnwinds),
+      ]);
+      const positions = isLive
+        ? [...livePositionsByPair.values()].map(p => {
+            const parsed = parseMakerPairKey(p.pairKey);
+            const slowVenue = p.slowVenue ?? parsed?.slowVenue ?? 'entropy';
+            const hedgeSymbol = parsed?.hedgeSymbol ?? p.symbol;
+            const hedgedQty = typeof p.hedgedQty === 'number' ? p.hedgedQty : p.qty;
+            return {
+              id: p.id,
+              pairKey: p.pairKey,
+              symbol: p.symbol,
+              side: p.side,
+              slowVenue,
+              slowSymbol: p.entropySymbol,
+              hedgeVenue: p.hedgeVenue,
+              hedgeSymbol,
+              qty: p.qty,
+              hedgedQty,
+              entryPriceE: p.entryPriceE,
+              entryPriceL: p.entryPriceL,
+              notionalUsd: p.notionalUsd,
+              attention: Boolean(p.attentionReason || attentionPairSet.has(p.pairKey)),
+            };
+          })
+        : [];
+      return {
+        mode: cfg.mode,
+        on: cfg.on,
+        liveActive: isLive && (cfg.on || hasLiveActiveState()),
+        halt: isLive ? rt.halt : null,
+        dbPaused: isLive ? db.paused : false,
+        activeOrderCount: isLive ? liveOrdersByCloid.size : 0,
+        pendingReconcileCount,
+        attentionCount: attentionPairSet.size,
+        adlUnresolvedCount,
+        positionCount: positions.length,
+        positions,
+      };
+    },
+    liveAlerts(): Array<{ key: string; text: string }> {
+      const cfg = sim.config();
+      if (cfg.mode !== 'live' && !hasLiveActiveState()) return [];
+      const out: Array<{ key: string; text: string }> = [];
+      const rt = sim.runtime();
+      const db = sim.dbStatus();
+      if (rt.halt) {
+        out.push({ key: `maker-halt:${rt.halt}`, text: `【DEX M2 预测挂单已熔断】${rt.halt}` });
+      }
+      if (db.paused) {
+        out.push({ key: 'maker-db-paused', text: `【DEX M2 预测挂单写库异常】已暂停新发单：${db.error ?? '数据库写失败'}` });
+      }
+      for (const [pk, reason] of Object.entries(liveState.attentionByPair)) {
+        out.push({ key: `maker-attn:${pk}`, text: `【DEX M2 预测挂单需人工核对】${pk}：${reason}` });
+      }
+      for (const inc of liveState.adlIncidents) {
+        if (inc.status === 'done') continue;
+        out.push({ key: `maker-adl:${inc.id}:${inc.status}`, text: `【DEX M2 预测挂单 ADL 减险】${inc.pairKey}（${inc.status}）：${inc.note}` });
+      }
+      const nowMs = now();
+      for (const ord of liveOrdersByCloid.values()) {
+        if (ord.record.status === 'pending_reconcile' && nowMs - ord.record.createdAt >= 60_000) {
+          out.push({
+            key: `maker-reconcile:${ord.cloid}`,
+            text: `【DEX M2 预测挂单原号待核超 60s】${ord.record.pairKey} (${ord.cloid})：${ord.reconcileNote ?? '等待原号复查'}`,
+          });
+        }
+      }
+      return out;
     },
     liveOccupancy,
     knownOwnCloids,

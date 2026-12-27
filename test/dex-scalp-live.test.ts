@@ -701,7 +701,11 @@ test('剥头皮对账：异常快照重复、无效和断源均不确认，新�
     trader.tick();
     await trader.idle();
     assert.equal(trader.view().halt, null);
-    assert.equal(trader.pairBlocker(SNDK_BIN)?.reason, usable ? undefined : 'Entropy 剥头皮账户读数不够新');
+    if (usable) {
+      assert.match(trader.pairBlocker(SNDK_BIN)?.reason ?? '', /存在未记录实仓或账实不符/);
+    } else {
+      assert.equal(trader.pairBlocker(SNDK_BIN)?.reason, 'Entropy 剥头皮账户读数不够新');
+    }
   }
   state.clock += 60_000;
   state.accountAt = state.clock;
@@ -1118,6 +1122,10 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
   assert.equal(stuckPos.state, 'stuck');
   assert.throws(() => rebooted.resume(), /人工核对/);
   rebooted.dismiss({ id: stuckPos.id, confirm: 'DISMISS' });
+  assert.throws(() => rebooted.resume(), /快照缺失或已过期|净持仓与剥头皮记录不一致/);
+  state.book.clear();
+  state.readFails = false;
+  state.accountAt = state.clock;
   rebooted.resume();
   assert.equal(rebooted.active().length, 0);
   assert.equal(rebooted.view().halt, null);
@@ -2514,6 +2522,7 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
   assert.ok(Math.abs((partialSummaryTrader.view().totals.netBeforeRebateUsd ?? 0) - 0.8) < 1e-12);
   assert.ok(Math.abs((partialSummaryTrader.view().byPair[0]!.netBeforeRebateUsd ?? 0) - 0.8) < 1e-12);
   partialSummaryTrader.dismiss({ id: dismissPos.id, confirm: 'DISMISS' });
+  state.book.clear();
   const dismissedTrade = partialSummaryTrader.history()[0]!;
   assert.equal(dismissedTrade.reason, 'dismissed');
   assert.ok(Math.abs((dismissedTrade.grossFeesUsd ?? 0) - (dismissedTrade.rebateUsd ?? 0) - dismissedTrade.feesUsd) < 1e-12);

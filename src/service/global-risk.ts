@@ -326,9 +326,68 @@ export function normalizeSymbolBase(raw: string): string {
   // 期权合约如 BTC-27MAR26-90000-C -> BTC
   const optMatch = /^([A-Z0-9]+)-\d{1,2}[A-Z]{3}\d{2}-\d+-[CP]$/i.exec(s);
   if (optMatch) return optMatch[1]!.toUpperCase();
-  s = s.replace(/[-_/](?:USDT|USDC|USDG|USD|PERP|SWAP).*$/i, '');
-  s = s.replace(/(?:USDT|USDC|USDG|PERP)$/i, '');
+  s = s.replace(/[-_/](?:USDT|USDC|USDG|USD1|FDUSD|USD|PERP|SWAP).*$/i, '');
+  s = s.replace(/^([A-Z0-9]{2,16})[-_/](?:BTC|ETH|EUR|GBP|JPY|KRW|AUD|CAD|CHF|SGD|HKD)(?:[-_/].*)?$/i, '$1');
+  s = s.replace(/(?:USDT|USDC|USDG|USD1|FDUSD|PERP)$/i, '');
+  if (s.endsWith('USD') && s.length > 3 && !/^(?:APX|APY|CRV|FD|PY|RL|LIS|GHO|MK|DE|US|SUS|[A-Z])USD$/i.test(s)) {
+    s = s.slice(0, -3);
+  }
   return s || raw.trim().toUpperCase();
+}
+
+const USD_EQUIVALENT_CURRENCIES = new Set(['USD', 'USDT', 'USDC', 'USDG', 'USD1', 'FDUSD', 'PYUSD', 'BUSD', 'DAI']);
+const isUsdEquivalentCurrency = (ccy: string | null): boolean =>
+  ccy !== null && USD_EQUIVALENT_CURRENCIES.has(ccy.trim().toUpperCase());
+
+function resolveAssetPositionUsdNotional(
+  position: JsonObj,
+  sym: string,
+): { ok: true; usd: number } | { ok: false } | null {
+  const notional = numOrNull(position.notional);
+  const notionalCcy = strOrNull(position.notionalCurrency);
+  const qty = numOrNull(position.quantity) ?? numOrNull(position.qty) ?? numOrNull(position.size);
+  const qtyUnit = strOrNull(position.quantityUnit);
+  const contractSizeRaw = numOrNull(position.contractSize);
+  const contractSize = contractSizeRaw !== null && Number.isFinite(contractSizeRaw) && contractSizeRaw > 0 ? contractSizeRaw : 1;
+  const markPrice = numOrNull(position.markPrice);
+  const priceCcy = strOrNull(position.priceCurrency);
+
+  if (notionalCcy === null || isUsdEquivalentCurrency(notionalCcy)) {
+    if (notional !== null && Number.isFinite(notional)) {
+      return { ok: true, usd: Math.abs(notional) };
+    }
+    if (qty !== null && Number.isFinite(qty)) {
+      if (qtyUnit !== null && isUsdEquivalentCurrency(qtyUnit)) {
+        return { ok: true, usd: Math.abs(qty) * contractSize };
+      }
+      if (markPrice !== null && Number.isFinite(markPrice) && markPrice > 0 && (priceCcy === null || isUsdEquivalentCurrency(priceCcy))) {
+        return { ok: true, usd: Math.abs(qty) * contractSize * markPrice };
+      }
+      if (Math.abs(qty) > 0) return { ok: false };
+    }
+    return null;
+  }
+
+  // 非 USD 名义币种（如 Bybit inverse 反向合约 notionalCurrency='BTC'/'XRP'）：
+  // 1) 若 quantityUnit 为 USD（Bybit inverse quantity 存 USD 面值张数），按 |quantity| * contractSize 取 USD 名义额；
+  // 2) 否则若具备 USD 计价 markPrice，按币本位数量 × USD markPrice 折算；
+  // 3) 无法折算时返回 { ok: false } 由调用方执行 exposure.markMissing(sym)（L228）。
+  if (qty !== null && Number.isFinite(qty) && qtyUnit !== null && isUsdEquivalentCurrency(qtyUnit)) {
+    return { ok: true, usd: Math.abs(qty) * contractSize };
+  }
+  const hasUsdMark = markPrice !== null && Number.isFinite(markPrice) && markPrice > 0 && (priceCcy === null || isUsdEquivalentCurrency(priceCcy));
+  if (hasUsdMark) {
+    if (notional !== null && Number.isFinite(notional) && (qtyUnit === null || notionalCcy.toUpperCase() === normalizeSymbolBase(sym))) {
+      return { ok: true, usd: Math.abs(notional) * markPrice! };
+    }
+    if (qty !== null && Number.isFinite(qty) && qtyUnit !== null && qtyUnit.toUpperCase() === notionalCcy.toUpperCase()) {
+      return { ok: true, usd: Math.abs(qty) * contractSize * markPrice! };
+    }
+  }
+  if ((notional !== null && Math.abs(notional) > 0) || (qty !== null && Math.abs(qty) > 0)) {
+    return { ok: false };
+  }
+  return null;
 }
 
 const ASSET_STALE_MS = 2 * 3_600_000;
@@ -1799,10 +1858,37 @@ export async function collectGlobalRiskOverview(
       const live = isObj(body.live) ? body.live : null;
       const scalp = isObj(body.scalp) ? body.scalp : null;
       const arb = isObj(body.arb) ? body.arb : null;
+      const maker = isObj(body.maker) ? body.maker : null;
+      const doubleMaker = isObj(body.doubleMaker) ? body.doubleMaker : null;
+      const orderBench = isObj(body.orderBench) ? body.orderBench : null;
       const liveSettings = live && isObj(live.settings) ? live.settings : null;
       const scalpCfg = scalp && isObj(scalp.config) ? scalp.config : null;
-      const liveOn = liveSettings?.on === true || scalpCfg?.on === true || arb?.liveOn === true;
-      const halt = cleanText(live?.halt ?? scalp?.halt ?? arb?.liveHalt, 100);
+      const makerIsLive = Boolean(maker && (maker.mode === 'live' || maker.liveActive === true));
+      const makerOn = makerIsLive && (maker?.on === true || maker?.liveActive === true);
+      const makerHalt = makerIsLive
+        ? cleanText(maker?.halt ?? (maker?.dbPaused === true ? '预测挂单数据库写暂停' : null), 100)
+        : null;
+      const makerPositions = makerIsLive && Array.isArray(maker?.positions) ? maker!.positions.filter(isObj) : [];
+      const makerActiveOrders = makerIsLive ? (numOrNull(maker?.activeOrderCount) ?? 0) : 0;
+      const makerPending = makerIsLive ? (numOrNull(maker?.pendingReconcileCount) ?? 0) : 0;
+      const makerAttention = makerIsLive
+        ? (numOrNull(maker?.attentionCount) ?? 0) + (numOrNull(maker?.adlUnresolvedCount) ?? 0)
+        : 0;
+
+      const dmCfg = doubleMaker && isObj(doubleMaker.config) ? doubleMaker.config : null;
+      const dmPositions = doubleMaker && Array.isArray(doubleMaker.positions) ? doubleMaker.positions.filter(isObj) : [];
+      const dmActiveOrders = numOrNull(doubleMaker?.activeOrderCount) ?? 0;
+      const dmPending = numOrNull(doubleMaker?.pendingCount) ?? 0;
+      const dmUnhedgedLegs = dmPositions.filter(p => p.unhedged === true).length;
+      const dmAttention = Math.max(numOrNull(doubleMaker?.attentionCount) ?? 0, dmUnhedgedLegs);
+      const dmOn = dmCfg?.enabled === true || dmActiveOrders > 0 || dmPositions.length > 0;
+
+      const benchRunning = Boolean(strOrNull(orderBench?.activeRunId));
+      const benchPending = numOrNull(orderBench?.pendingCount) ?? 0;
+      const benchStorageErr = cleanText(orderBench?.storageError, 80);
+
+      const liveOn = liveSettings?.on === true || scalpCfg?.on === true || arb?.liveOn === true || makerOn || dmOn || benchRunning;
+      const halt = cleanText(live?.halt ?? scalp?.halt ?? arb?.liveHalt ?? makerHalt ?? benchStorageErr, 100);
       const livePositions = live && Array.isArray(live.positions) ? live.positions.filter(isObj) : [];
       const scalpPositions = scalp && Array.isArray(scalp.positions) ? scalp.positions.filter(isObj) : [];
       const allDexPos = [...livePositions, ...scalpPositions].filter(p => p.state !== 'closed');
@@ -1868,7 +1954,66 @@ export async function collectGlobalRiskOverview(
           exposure.addLeg(sym, side, n, 'dex-scalp:entropy', 'entropy');
         }
       }
-      const state: StrategyRunState = halt ? 'error' : singleLegs > 0 ? 'attention' : liveOn ? 'running' : 'idle';
+
+      // 11c. DEX M2 预测挂单实盘持仓（仅实盘模式入账，观察盘严格隔离）：按慢腿 qty 与快腿 hedgedQty 独立入账。
+      let makerUnhedgedPosCount = 0;
+      for (const mp of makerPositions) {
+        const sym = strOrNull(mp.symbol);
+        const slowVenue = strOrNull(mp.slowVenue) ?? 'entropy';
+        const slowSym = strOrNull(mp.slowSymbol) ?? sym;
+        const hedgeVenue = strOrNull(mp.hedgeVenue) ?? 'lighter';
+        const hedgeSym = strOrNull(mp.hedgeSymbol) ?? sym;
+        const slowSide: 'long' | 'short' = mp.side === 'sell' ? 'short' : 'long';
+        const hedgeSide: 'long' | 'short' = slowSide === 'long' ? 'short' : 'long';
+        const qty = Math.max(0, numOrNull(mp.qty) ?? 0);
+        const hedgedQty = Math.max(0, numOrNull(mp.hedgedQty) ?? qty);
+        const pxE = numOrNull(mp.entryPriceE) ?? 0;
+        const pxL = numOrNull(mp.entryPriceL) ?? pxE;
+        const fallbackNotional = numOrNull(mp.notionalUsd) ?? 0;
+        const slowNotional = qty > 0 ? (pxE > 0 ? qty * pxE : fallbackNotional) : 0;
+        const hedgeNotional = hedgedQty > 0 ? (pxL > 0 ? hedgedQty * pxL : fallbackNotional) : 0;
+        if (slowNotional > 0) {
+          exposure.addLeg(slowSym, slowSide, slowNotional, `dex-maker:${slowVenue}`, slowVenue === 'hl' ? 'hyperliquid' : slowVenue);
+        }
+        if (hedgeNotional > 0) {
+          exposure.addLeg(hedgeSym, hedgeSide, hedgeNotional, `dex-maker:${hedgeVenue}`, hedgeVenue);
+        }
+        if (Math.abs(qty - hedgedQty) > 1e-6 || mp.attention === true) {
+          makerUnhedgedPosCount++;
+        }
+      }
+
+      // 11d. DEX 双边被动挂单实盘持仓（DoubleMaker）：双腿各自按真实已成交持仓方向独立入账。
+      for (const dp of dmPositions) {
+        const sym = strOrNull(dp.symbol);
+        const hlVenue = strOrNull(dp.hlVenue) ?? 'entropy';
+        const ltVenue = strOrNull(dp.lighterVenue) ?? 'lighter';
+        const hlQty = numOrNull(dp.hlQty) ?? 0;
+        const ltQty = numOrNull(dp.lighterQty) ?? 0;
+        const hlUsd = numOrNull(dp.hlNotionalUsd) ?? 0;
+        const ltUsd = numOrNull(dp.lighterNotionalUsd) ?? 0;
+        if (Math.abs(hlQty) > 1e-9 && hlUsd > 0) {
+          exposure.addLeg(sym, hlQty < 0 ? 'short' : 'long', hlUsd, `dex-dm:${hlVenue}`, hlVenue);
+        }
+        if (Math.abs(ltQty) > 1e-9 && ltUsd > 0) {
+          exposure.addLeg(sym, ltQty < 0 ? 'short' : 'long', ltUsd, `dex-dm:${ltVenue}`, ltVenue);
+        }
+      }
+
+      const totalPosCount = allDexPos.length + makerPositions.length + dmPositions.length;
+      const totalAttention = singleLegs + Math.max(makerAttention, makerUnhedgedPosCount) + dmAttention;
+      const totalPending = makerPending + dmPending + benchPending;
+      const state: StrategyRunState = halt
+        ? 'error'
+        : (totalAttention > 0 || totalPending > 0)
+          ? 'attention'
+          : liveOn
+            ? 'running'
+            : 'idle';
+      const extraParts: string[] = [];
+      if (totalAttention > 0) extraParts.push(`单腿/待核 ${totalAttention}`);
+      if (totalPending > 0) extraParts.push(`在途未决 ${totalPending}`);
+      if (makerActiveOrders + dmActiveOrders > 0) extraParts.push(`挂单 ${makerActiveOrders + dmActiveOrders}`);
       strategies.push({
         key: 'dex',
         label: 'DEX 价差',
@@ -1876,10 +2021,12 @@ export async function collectGlobalRiskOverview(
         enabled: true,
         state,
         level: state === 'error' || state === 'attention' ? 'danger' : 'normal',
-        activeCount: liveOn ? Math.max(1, allDexPos.length) : allDexPos.length,
-        attentionCount: singleLegs,
-        pendingCount: 0,
-        summary: halt ? `已熔断：${halt}` : `${liveOn ? '实盘开启' : '实盘关闭'} · 持仓 ${allDexPos.length}${singleLegs ? ` · 单腿 ${singleLegs}` : ''}`,
+        activeCount: liveOn ? Math.max(1, totalPosCount) : totalPosCount,
+        attentionCount: totalAttention,
+        pendingCount: totalPending,
+        summary: halt
+          ? `已熔断：${halt}`
+          : `${liveOn ? '实盘开启' : '实盘关闭'} · 持仓 ${totalPosCount}${extraParts.length ? ` · ${extraParts.join(' · ')}` : ''}`,
         canKillSwitch: true,
       });
     }
@@ -1981,7 +2128,16 @@ export async function collectGlobalRiskOverview(
         ? ['entropy', 'hyperliquid']
         : exchange === 'rh-lighter' ? ['rh-lighter', 'rh'] : [exchange];
     if (!aliases.some(v => exposure.hasVenueSide(v, sym, side))) {
-      exposure.addLeg(sym, side, numOrNull(position.notional), `asset:${aliases[0]}`);
+      const resolved = resolveAssetPositionUsdNotional(position, sym);
+      if (resolved === null) continue;
+      if (!resolved.ok) {
+        exposure.markMissing(sym);
+        if (!missingSources.includes('资产非美元持仓折算价')) {
+          missingSources.push('资产非美元持仓折算价');
+        }
+        continue;
+      }
+      exposure.addLeg(sym, side, resolved.usd, `asset:${aliases[0]}`);
     }
   }
 

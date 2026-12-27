@@ -165,8 +165,8 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   // Decide in the terminal transaction. Recovery without the original receipts
   // still consumes the bounded budget, even if the plan allows continuous repricing.
   if (repricing && filled.isZero() && isMakerTif(order.tif) && isGenericFirstText(order.text) && order.status === 'CANCELLED') {
-    const continuous = job.status === 'running' && !job.stopRequested && order.tif === 'POC' && order.text.startsWith('cx-m-') &&
-      confirmedMakerCancel(order, receipts) && hasContinuousReprice(job);
+    const continuous = order.tif === 'POC' && order.text.startsWith('cx-m-') &&
+      receipts?.live() && confirmedMakerCancel(order, receipts) && hasContinuousReprice(job);
     job.chaseCount = continuous ? 0 : (job.chaseCount ?? 0) + 1;
     if (job.chaseCount > MAX_GENERIC_REPRICES) {
       delete job.autoResume;
@@ -216,6 +216,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
 }
 
 interface MakerReceipts {
+  live: () => boolean;
   accepted?: string;
   cancelled?: string;
   uncertain?: boolean;
@@ -749,7 +750,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
     let orderFirst: Order;
     let quoteExpired = false;
-    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? {} : undefined;
+    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? {
+      // Recheck after private reads settle, including a disconnect during cancellation.
+      live: () => !notRunning() && !streamLost && !!link && link === runtime.link && link.ws.alive && link.version === initialVersion,
+    } : undefined;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
         if (notRunning() || streamLost || reprice || (link && (link !== initialLink || runtime.link !== link ||

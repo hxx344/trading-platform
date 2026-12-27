@@ -2181,7 +2181,7 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
 }
 
 export function makerRepriceHint(plan?: Plan | null, job?: Job) {
-  if (!plan || (job && job.status !== 'running' && !job.autoResume)) return '';
+  if (!plan || (job && job.status !== 'running' && !job.autoResume && canRepriceContinuously(plan))) return '';
   const continuous = job ? hasContinuousReprice(job) : canRepriceContinuously(plan);
   return continuous ? '，确认撤单且零成交后，在 24 小时授权内持续追价' : '，核实零成交后最多追价 8 次';
 }

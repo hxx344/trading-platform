@@ -92,6 +92,8 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
   assert.match(summary(plan, false, { portfolio, recovery: 'prior' }), /出现单腿时停下转人工/);
   assert.doesNotMatch(summary(plan, false, { portfolio, recovery: 'none' }), /补差|自动继续/);
   const close = summary({ ...plan, action: 'close' }, false, { portfolio });
+  const pausedClose = { ...job, plan: { ...plan, action: 'close' }, status: 'paused', autoResume: undefined };
+  assert.match(summary(pausedClose.plan, false, { portfolio, job: pausedClose }), /最多追价 8 次/);
   assert.match(close, /平仓补差只减仓/);
   assert.doesNotMatch(close, /优先补差/);
   for (const patch of [{ slice: '10' }, { pair: PAIR_PRESETS[2] }, { dividendMandate: {} }]) {

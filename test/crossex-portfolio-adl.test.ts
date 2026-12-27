@@ -776,7 +776,7 @@ test('持续追价仅豁免完整撤单证据，原号未核、失联、手停�
     assert.equal(j.status, reason === 'unknown' ? 'review' : reason === 'stop' ? 'stopped' : 'paused', reason);
     assert.equal(j.nextAt, null, reason);
     assert.equal(j.pending?.text, reason === 'unknown' ? f.orders[0]!.text : undefined, reason);
-    if (reason === 'uncertain' || reason === 'missing-reason') assert.equal(j.chaseCount, 1);
+    if (reason === 'uncertain' || reason === 'missing-reason' || reason === 'disconnect') assert.equal(j.chaseCount, 1, reason);
     assert.doesNotMatch(j.message, /连续追价已达上限/, reason);
     assert.equal(f.orders.length, 1, reason);
     assert.equal(j.done, '0', reason);
@@ -784,7 +784,7 @@ test('持续追价仅豁免完整撤单证据，原号未核、失联、手停�
 });
 
 test('持续追价授权只适用本次确认和正常原号撤单，重启保留有效授权及异常追价上限', async t => {
-  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'rpi', 'single', 'close'] as const) {
+  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'disconnect', 'rpi', 'single', 'close'] as const) {
     const { f, runtime, book } = await continuousFixture(t, 1);
     if (reason === 'close') f.generic('A', true);
     book.update(s => {
@@ -799,6 +799,7 @@ test('持续追价授权只适用本次确认和正常原号撤单，重启保�
       await cancel(intent, id);
       if (reason === 'uncertain') throw new Error('cancel reply lost');
       if (reason === 'missing-receipt') delete f.orders[0]!.makerZero;
+      if (reason === 'disconnect') runtime.link!.lost!();
     };
     if (reason === 'close') {
       const placed = f.flags.onPlace;
@@ -808,6 +809,10 @@ test('持续追价授权只适用本次确认和正常原号撤单，重启保�
     const eligible = reason === 'restart';
     assert.equal(book.state.job!.status, eligible ? 'running' : 'paused', reason + ' ' + book.state.job!.message);
     assert.equal(book.state.job!.chaseCount, eligible ? 0 : 9, reason);
+    if (!eligible) {
+      assert.equal(book.state.job!.autoResume, undefined, reason);
+      assert.equal(autoResumeAt(book.state), null, reason);
+    }
     assert.equal(f.orders.length, 1, reason);
     f.restart();
     markRestart(f.a.book, f.a.runtime.now());

@@ -11,12 +11,19 @@ import type { AccountBinding, AccountSnapshot, OpenOrder } from '../contracts.ts
 import type { VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, min, sub } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
-import { hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey, sanitizeExecError } from './exec-types.ts';
 
 export type ApyxL205EngineId = 'cow' | 'flash_loop';
 
 /** 同账户其他仓位的已归属原单待核。获取终态后仍须重新执行全部发单检查。 */
 export class ApyxPeerOrderPendingError extends Error {}
+
+/** receivedAt 是本机采样时间。查无后核销还要求快照来自最后一次查单之后发起的新读取。 */
+export function currentStrcSnapshot(
+  receivedAt: number, now: number, maxAgeMs = DEFAULT_APYX_EXEC_CONFIG.maxStrcStaleSec * 1000, notBefore = 0,
+): boolean {
+  return Number.isFinite(receivedAt) && receivedAt >= notBefore && receivedAt <= now && now - receivedAt <= maxAgeMs;
+}
 
 export interface ApyxL205KnownOrder {
   clientOrderId: string;

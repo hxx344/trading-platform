@@ -29,6 +29,7 @@ import type { StrcVenueQuote } from './model.ts';
 import {
   ApyxPeerOrderPendingError,
   computeSafeCloseShortCap,
+  currentStrcSnapshot,
   unattributedCloseOrderIssue,
   type ApyxL205Coordinator,
   type ApyxL205KnownOrder,
@@ -759,7 +760,7 @@ export class ApyxStrcHedger {
     if (quote.sourceTime !== null && quote.sourceTime > t + 10_000) {
       throw new Error('Binance STRCUSDT 盘口来源时间异常超前');
     }
-    if (t - quote.receivedAt > maxAgeMs) {
+    if (!currentStrcSnapshot(quote.receivedAt, t, maxAgeMs)) {
       throw new Error(`Binance STRCUSDT 盘口已过期（${Math.round((t - quote.receivedAt) / 1000)}s）`);
     }
     const spreadBps = ((askNum - bidNum) / ((askNum + bidNum) / 2)) * 10_000;
@@ -1235,7 +1236,11 @@ export class ApyxStrcHedger {
       if (cmp(rec.qty, targetLeft) > 0 || (reduceOnly && cmp(rec.qty, checked.maxCloseableRemoteShort) > 0)) {
         throw new Error('发单前本仓可执行的 STRC 数量已缩减，须按最新仓位和在途委托重新核对');
       }
-      rec.sentAt = this.now();
+      const now = this.now();
+      const maxAgeMs = config.maxStrcStaleSec * 1000;
+      if (!currentStrcSnapshot(book.receivedAt, now, maxAgeMs)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
+      if (!currentStrcSnapshot(account.receivedAt, now, maxAgeMs)) throw new Error('发单前 STRC 账户快照已过期，须重新核对');
+      rec.sentAt = now;
       this.store.tx(() => {
         if (persisted) this.store.upsertHedgeInflight(rec);
         else this.store.insertHedge(rec);
@@ -2153,11 +2158,15 @@ export class ApyxStrcHedger {
     if (!this.binance || !this.binding) {
       return { confirmedUncreated: false, reason: 'Binance 连接器不可用' };
     }
+    const requestedAt = this.now();
     let snap;
     try {
       snap = await this.readBoundAccount(signal);
     } catch (error) {
       return { confirmedUncreated: false, reason: `后置账户核对读取失败：${sanitizeExecError(error)}` };
+    }
+    if (!currentStrcSnapshot(snap.receivedAt, this.now(), undefined, requestedAt)) {
+      return { confirmedUncreated: false, reason: '后置账户快照已过期或并非本轮读取，保留原委托待核' };
     }
     // 查单/读取账户期间可能收到活动订单证据或有人调整仓位。最后一次 await 后再核对双方账本。
     const key = hedgeAccountKey(this.binding);

@@ -1344,6 +1344,10 @@ export class ApyxFlashLoopStore {
 
   /** 单事务原子落盘对冲单结果并按精确 BigInt orderValueDelta 单调累加至所属循环贷仓位（L095 / L212 / P2-7）。 */
   saveHedgeAndAccruePosition(rec: FlashLoopHedgeInsert, now = Date.now()): { hedge: FlashLoopHedgeRecord; deltaQty: string } {
+    // 受理证据独立于成交记账。即使仓位写入回滚，重启也不能把已知原单按查无结清。
+    if (rec.mode === 'live' && rec.binanceAccountKey && rec.remoteId) {
+      this.rememberHedgeRemoteId(rec.binanceAccountKey, rec.clientOrderId, rec.remoteId);
+    }
     return this.tx(() => {
       const existing = this.getHedge(rec.clientOrderId);
       if (existing && existing.positionId !== rec.positionId) {

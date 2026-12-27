@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { APYX_CONTRACTS, APYX_HEDGE_SYMBOL } from '../src/apyx/contracts.ts';
 import { packCowOrderUid } from '../src/apyx/cow-eip712.ts';
 import { ApyxExecEngine } from '../src/apyx/exec-engine.ts';
-import { hedgeAccountKey } from '../src/apyx/exec-types.ts';
+import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-types.ts';
 import { ApyxFlashLoopEngine, FlashLoopStrcHedger } from '../src/apyx/flash-loop-engine.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
 import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
@@ -102,6 +102,108 @@ function openEngines(dir: string, exchange: Exchange) {
   return { cow, loop, coordinator: common.l205Coordinator, close() { cow.close(); loop.close(); } };
 }
 type Engines = ReturnType<typeof openEngines>;
+
+function loopHedger(engines: Engines): FlashLoopStrcHedger {
+  return (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
+}
+
+test('循环贷成交事务回滚后重启，原单查无且净仓未更新仍保留受理单号，迟到成交只入账一次', async () => {
+  await withTempDir('apyx-shared-rollback-', async dir => {
+    const exchange = sharedBinance();
+    let engines = openEngines(dir, exchange);
+    try {
+      recordLoopOpen(engines.loop, exchange.now());
+      engines.loop.store.db.exec(`CREATE TEMP TRIGGER simulate_failure BEFORE UPDATE OF hedge_qty ON fl_positions
+        WHEN NEW.hedge_qty <> OLD.hedge_qty BEGIN SELECT RAISE(ABORT, '模拟仓位写入失败'); END`);
+      const failed = await loopHedger(engines).hedgePosition('loop', DEFAULT_FLASH_LOOP_CONFIG, signal);
+      assert.equal(failed.ok, false);
+      assert.match(failed.attentionReason ?? '', /模拟仓位写入失败/);
+      assert.equal(exchange.placed.length, 1);
+      const { clientOrderId } = exchange.placed[0]!;
+      const report = exchange.reports.get(clientOrderId)!;
+      assert.equal(report.filledQuantity, '4'); // 500 × 0.8 ÷ 100
+      assert.equal(engines.loop.store.getPosition('loop')!.hedgeQty, '0');
+      exchange.unindexed.add(clientOrderId);
+      exchange.state.shortQty = '0';
+      await exchange.sleep(30_000);
+      engines.close();
+      engines = openEngines(dir, exchange);
+      const recovered = await loopHedger(engines).recoverUnsettledHedges(signal);
+      assert.equal(recovered.settled, 0, '原单已受理，连续查无与净仓吻合不能推翻受理证据');
+      assert.equal(engines.loop.store.listUnsettledHedges()[0]?.remoteId, report.remoteId);
+      assert.ok(exchange.queries.length >= 2);
+      assert.ok(exchange.queries.every(q => q.client === clientOrderId && q.remote === report.remoteId));
+      exchange.unindexed.delete(clientOrderId);
+      exchange.state.shortQty = '4';
+      assert.equal((await loopHedger(engines).recoverUnsettledHedges(signal)).settled, 1);
+      assert.equal((await loopHedger(engines).recoverUnsettledHedges(signal)).checked, 0);
+      assert.equal(engines.loop.store.getPosition('loop')!.hedgeQty, '4');
+      assert.equal(exchange.placed.length, 1);
+    } finally { engines.close(); }
+  });
+});
+
+for (const owner of ['cow', 'loop'] as const) {
+  test(`${owner} 等待校时超过 STRC 有效期时，禁止使用旧盘口发单`, async () => {
+    await withTempDir('apyx-shared-expiry-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        if (owner === 'cow') recordCowFill(engines.cow, 'buy_apx', exchange.now());
+        else recordLoopOpen(engines.loop, exchange.now());
+        const place = exchange.connector.place;
+        let attempted = false;
+        exchange.connector.place = async (...args) => {
+          attempted = true;
+          await exchange.sleep(20_001);
+          return place(...args);
+        };
+        const result = owner === 'cow'
+          ? await engines.cow.hedger.hedgePosition(owner, DEFAULT_APYX_EXEC_CONFIG, signal)
+          : await loopHedger(engines).hedgePosition(owner, DEFAULT_FLASH_LOOP_CONFIG, signal);
+        assert.ok(attempted);
+        assert.equal(exchange.placed.length, 0);
+        assert.match(result.attentionReason ?? '', /过期/);
+        assert.equal(engines[owner].store.listHedgesByPosition(owner).length, 0);
+      } finally { engines.close(); }
+    });
+  });
+
+  test(`${owner} 连续查无后收到发单前缓存的空账户快照，保留原单待核`, async () => {
+    await withTempDir('apyx-shared-snapshot-', async dir => {
+      const exchange = sharedBinance();
+      const engines = openEngines(dir, exchange);
+      try {
+        if (owner === 'cow') recordCowFill(engines.cow, 'buy_apx', exchange.now());
+        else recordLoopOpen(engines.loop, exchange.now());
+        const sentAt = exchange.now();
+        const clientOrderId = 'pending-' + owner;
+        const store = engines[owner].store;
+        store.upsertHedgeInflight({
+          clientOrderId, binanceAccountKey: accountKey, positionId: owner, mode: 'live', role: 'hedge', attempt: 1,
+          symbol: APYX_HEDGE_SYMBOL, side: 'sell', positionSide: 'short', reduceOnly: false, orderType: 'LIMIT_IOC',
+          limitPrice: '99.75', qty: '4', filledQty: '0', avgPrice: null, feeUsd: null,
+          status: 'inflight', remoteId: null, sentAt, ackAt: null, error: null,
+        });
+        await exchange.sleep(10_001);
+        const account = exchange.connector.account;
+        exchange.connector.account = async (...args) => {
+          const snap = await account(...args);
+          return exchange.queries.length >= 2 ? { ...snap, receivedAt: sentAt - 1 } : snap;
+        };
+        const hedger = owner === 'cow' ? engines.cow.hedger : loopHedger(engines);
+        const result = await hedger.recoverUnsettledHedges(signal);
+        assert.ok(exchange.queries.length >= 2);
+        assert.equal(result.settled, 0);
+        assert.deepEqual(store.listUnsettledHedges().map(h => h.clientOrderId), [clientOrderId]);
+        assert.equal(exchange.placed.length, 0);
+        exchange.connector.account = account;
+        assert.equal((await hedger.recoverUnsettledHedges(signal)).settled, 1);
+        assert.equal(store.getHedge(clientOrderId)!.status, 'rejected');
+      } finally { engines.close(); }
+    });
+  });
+}
 
 function recordCowFill(cow: ApyxExecEngine, side: 'buy_apx' | 'sell_apx', now: number, apxAmount = 1000n) {
   const buying = side === 'buy_apx';

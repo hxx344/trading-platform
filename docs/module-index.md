@@ -15,7 +15,7 @@
 | 四腿经典账户增仓保证金、双组对冲额度、核单释放与 Hyperliquid 成交页完整性 | [docs/exdiv-arb.md](exdiv-arb.md) |
 | CrossEx 多配对在线、分仓与共享腿、全户额度、原号恢复及急停 | [docs/crossex.md](crossex.md#同-uid-多配对持仓并发执行与共享合约r32026-12-26) |
 | CrossEx 挂单腿建议、对冲买卖点差与滑点内首批深度 | [docs/crossex.md](crossex.md#挂单腿建议2026-12-28r2) |
-| CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03942) |
+| CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03950) |
 | CrossEx Maker 批次截止、通用组合价差准入与总览估值 | [docs/crossex.md](crossex.md) |
 | 币种雷达回拨、分所 OI 回补与阶段告警重试，资金费混合卡去重 | [docs/token-regime.md](token-regime.md)、[docs/funding-arb.md](funding-arb.md) |
 | 领先测速事件截断与 Morpho 空池手动刷新 | [docs/dexspread.md](dexspread.md)、[docs/apyx.md](apyx.md) |

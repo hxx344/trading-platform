@@ -30,6 +30,12 @@ function setup(configure: (venue: FakeOkx) => void = () => undefined) {
 }
 const NATIVE = 'pa10123456789abcdef012345670';
 
+test('OKX 鉴权失败夹带查无码不可判空', async () => {
+  const { venue, connector } = setup();
+  venue.script('GET /api/v5/trade/order', () => fail('51603', 'No order', 401));
+  await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+});
+
 for (const body of [{ code: '0', data: [null] }, { code: '51603', data: [{ ordId: '7', accFillSz: '0.5' }] }]) {
   test(`原号证据 OKX：损坏或矛盾的查单结果不能算查无 ${JSON.stringify(body)}`, async () => {
     const { venue, connector } = setup();

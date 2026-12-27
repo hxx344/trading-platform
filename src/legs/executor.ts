@@ -8,6 +8,7 @@ import {
 } from '../contracts.ts';
 import {
   STRATEGY_ID, OrderOwnerConflict, VarTerminalConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
+  mergeCancelEvidence, meetsCancelEvidence, type CancelEvidence,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type VenueConnector,
 } from '../connector.ts';
 import type { Store } from '../store.ts';
@@ -242,6 +243,8 @@ export interface Operation {
   varOrderIdentity?: VarOrderIdentity;
   /** Highest disputed terminal claim, never included in booked fills until the venue sources agree. */
   varDisputedFill?: string;
+  /** Exchange time and disputed volume survive a timeout or writer takeover. */
+  cancelEvidence?: CancelEvidence;
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
@@ -2226,9 +2229,23 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       childrenWaitSince: lagging ? op.childrenWaitSince ?? now() : null, identityVerifiedAt: now(), lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
   }
+  function retainCancelEvidence(op: Operation, report: OrderReport): void {
+    op.cancelEvidence = mergeCancelEvidence(op.cancelEvidence, report);
+    if (op.cancelEvidence.nonIoc) op.reasonCode = 'non_ioc';
+    op.state = 'open';
+    op.remoteId = report.remoteId;
+    op.absentChecks = 0;
+    op.absentAt = null;
+    op.lastCheckedAt = now();
+    op.note = '撤单回报仍待核对原单时标和累计成交';
+  }
   function applyReport(op: Operation, report: OrderReport, reviewingQuantities = false): boolean {
     if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) {
       reject('report_identity', 'Variational 回报与原委托编号字段不符，保留原单待核对', 409);
+    }
+    if (!meetsCancelEvidence(op.cancelEvidence, report)) {
+      retainCancelEvidence(op, report);
+      return false;
     }
     // Cumulative fills never go backwards; a lower count is a stale or foreign answer.
     if ((!reviewingQuantities || boundedFill(op) !== null) && cmp(report.filledQuantity, op.filledQuantity) < 0) reject('report_regressed', '委托回报的成交数量回退，保留原状态', 409);
@@ -2238,7 +2255,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
     if (working) op.verifiedWorking = true;
-    if (report.reasonCode) op.reasonCode = report.reasonCode;
+    if (op.cancelEvidence?.nonIoc && isZero(report.filledQuantity)) op.reasonCode = 'non_ioc';
+    else if (report.reasonCode) op.reasonCode = report.reasonCode;
     if (report.varOrderIdentity) op.varOrderIdentity = report.varOrderIdentity;
     Object.assign(op, { state, remoteId: report.remoteId, filledQuantity: report.filledQuantity, averagePrice: report.averagePrice, venueStatus: report.status, lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
@@ -2317,7 +2335,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const current = readOp(op.id);
         if (SETTLED.has(current.state) || current.varDisputedFill !== op.varDisputedFill) return;
         if (current.varDisputedFill !== undefined && (!evidence.report.terminal || cmp(evidence.report.filledQuantity, current.varDisputedFill) < 0)) return;
-        const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue); current.note = null;
+        current.note = null;
+        const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue);
         if (evidence.report.terminal) delete current.varDisputedFill;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
@@ -2498,6 +2517,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const request = op.request as OrderRequest;
         const report = parseOrderReport(await callVenue('write', signal => connectorFor(op.venue).cancel(binding, request, {
           signal, beforeSend, remoteId: op.remoteId, positionMode: leg.positionMode,
+          onCancelEvidence: raw => write(() => {
+            const current = readOp(op.id);
+            if (SETTLED.has(current.state) || current.identityMismatchAt != null || readJob(job.id).acknowledgedAt != null) {
+              reject('withdrawal_changed', '撤单期间任务已交接或结清，停止自动核对', 409);
+            }
+            retainCancelEvidence(current, parseOrderReport(raw, request, current.remoteId));
+            saveOp(current);
+          }),
           ...(op.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
         })), request, op.remoteId);
         write(() => { const current = readOp(op.id); if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0; if (!SETTLED.has(current.state)) applyReport(current, report); saveOp(current); });
@@ -3074,7 +3101,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const nativeCode = (nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
         : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'quote_unavailable' ? 'native_quote'
         : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'pre_send_transient' ? 'native_pre_send'
-        : nativeIoc && lead.state === 'canceled' && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
+        : nativeIoc && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
         : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined) ?? nativeChaseCode;
       const refusal = lead?.state === 'not-sent' ? lead.note : (nativeIoc || nativeChase) && lead?.state === 'rejected'
         ? nativeCode === 'native_price_rejected' ? '交易所因价格或只挂单/即时成交条件拒单' : '交易所拒绝，未确认是价格原因'

@@ -221,7 +221,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         await beforeClockRetry?.();
         continue;
       }
-      if (failure.kind === 'not-found' && !mutation && isPlainCodeMsgRefusal(reply.data, allowedEcho)) return null;
+      if (failure.kind === 'not-found' && reply.status === 400 && !mutation && isPlainCodeMsgRefusal(reply.data, allowedEcho)) return null;
       // USD-M -5021 is conclusive only for the FOK request itself. A 5xx
       // response or an echo with conflicting order evidence remains uncertain.
       const fokRejected = reply.status === 400 && endpoint.method === 'POST' && params.timeInForce === 'FOK' && failure.code === -5021;
@@ -914,10 +914,10 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       return row === null ? null : orderReport(row, request, 'read-failed', remoteId, positionMode);
     },
 
-    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
+    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, positionMode, onCancelEvidence }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       if (!canOrder(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('not-sent', 'Binance 撤单未发送：合约或客户订单号无效');
       const receipt = orderReport(await signed(binding, endpoints(binding.accountMode).cancel, orderParams(request, remoteId), { signal, beforeSend }), request, 'uncertain', remoteId, positionMode);
-      return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id, positionMode }));
+      return verifyZeroFillCancellation(receipt, id => connector.query(binding, request, { signal, remoteId: id, positionMode }), onCancelEvidence);
     },
   };
   return connector;

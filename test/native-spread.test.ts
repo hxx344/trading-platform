@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createExecutor, DEFAULT_BUDGETS, type PairPreview } from '../src/executor.ts';
 import { ContractError } from '../src/contracts.ts';
-import { VarTerminalConflict, VenueError, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
+import { VarTerminalConflict, VenueError, verifyZeroFillCancellation, type OrderReport, type QuoteOptions, type VenueConnector } from '../src/connector.ts';
 import { createVariationalConnector } from '../src/live/variational.ts';
 import { VARIATIONAL_SESSION_FILE, createVariationalSession } from '../src/monitor/variational-session.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
@@ -4097,6 +4097,42 @@ test('原生手动持仓边界：不完整快照禁止新标但可取消、余�
   } finally {
     h.store.db.exec = origExec;
   }
+}));
+
+test('原生撤单查单超时接管后保留自成交保护，不再自动重下', () => fixture(async h => {
+  h.binance.setBook('BTCUSDT', { bid: '99990', ask: '100000' });
+  h.bybit.setBook('BTCUSDT', { bid: '101100', ask: '101110' });
+  const plan = await h.ex.nativePreview(auto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  let working!: OrderReport, canceled = false, orders = 0;
+  h.binance.place = async (_binding, req, options) => {
+    options.beforeSend();
+    orders++;
+    working = { clientOrderId: req.clientOrderId, remoteId: '123', symbol: req.symbol, side: req.side,
+      quantity: req.quantity, status: 'new', terminal: false, averagePrice: null, filledQuantity: '0', updatedAt: h.clock.now };
+    return working;
+  };
+  h.binance.query = async () => canceled ? { ...working, status: 'canceled', terminal: true, updatedAt: h.clock.now } : working;
+  h.binance.cancel = async (_binding, _request, options) => {
+    options.beforeSend();
+    canceled = true;
+    return verifyZeroFillCancellation({ ...working, updatedAt: h.clock.now, status: 'expired', reasonCode: 'non_ioc', terminal: true },
+      () => new Promise(resolve => options.signal.addEventListener('abort', () => resolve(null), { once: true })), options.onCancelEvidence);
+  };
+  await h.ex.tickNative();
+  const id = h.ex.nativeState().rules.find(r => r.id === plan.id)!.jobId!;
+  await h.ex.tickJobs();
+  h.advance(610_000);
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try { await h.ex.tickJobs(); } finally { clearTimeout(keepAlive); }
+  assert.equal(canceled, true);
+  h.ex.close();
+  assert.equal(h.restart().acquire(), true);
+  const result = await settle(h, id);
+  assert.equal(result.endCode, 'native_non_ioc');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'review');
+  assert.equal(orders, 1);
 }));
 
 test('P1-2 原生非分时规则首腿遇 native_non_ioc 撤单必须转人工复核 review（删除原豁免）', () => fixture(async h => {

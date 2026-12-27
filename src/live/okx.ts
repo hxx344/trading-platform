@@ -268,7 +268,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
       }
-      if (failure.kind === 'not-found' && !mutation && isWriteRefusal(reply.data, NOT_FOUND_CODE, clOrdId)) return null;
+      if (failure.kind === 'not-found' && reply.status === 200 && !mutation && isWriteRefusal(reply.data, NOT_FOUND_CODE, clOrdId)) return null;
       if (mutation && (failure.kind === 'rejected' || failure.kind === 'timestamp')) {
         const expectedCode = failure.kind === 'timestamp' ? TIMESTAMP_CODE : failure.code;
         if (!isWriteRefusal(reply.data, expectedCode, clOrdId)) {

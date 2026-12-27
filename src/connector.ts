@@ -131,22 +131,41 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   return report;
 }
 
+/** A stale positive is a floor for future reconciliation, never a booked fill. */
+export interface CancelEvidence { updatedAt: number; filledQuantity: string; nonIoc?: true }
+export function mergeCancelEvidence(previous: CancelEvidence | undefined, report: OrderReport): CancelEvidence {
+  return {
+    updatedAt: Math.max(previous?.updatedAt ?? 0, report.updatedAt),
+    filledQuantity: previous && cmp(previous.filledQuantity, report.filledQuantity) > 0 ? previous.filledQuantity : report.filledQuantity,
+    ...(previous?.nonIoc || report.reasonCode === 'non_ioc' ? { nonIoc: true } : {}),
+  };
+}
+export function meetsCancelEvidence(evidence: CancelEvidence | undefined, report: OrderReport): boolean {
+  return !evidence || (report.status !== 'acknowledged' && report.updatedAt >= evidence.updatedAt
+    && cmp(report.filledQuantity, evidence.filledQuantity) >= 0);
+}
+
 /** A cancel response can race a fill. Never settle zero from that response alone. */
 export async function verifyZeroFillCancellation(
   receipt: OrderReport, readOriginal: (remoteId: string) => Promise<OrderReport | null>,
+  onCancelEvidence?: (report: OrderReport) => void,
 ): Promise<OrderReport> {
   if (!receipt.terminal || cmp(receipt.filledQuantity, '0') !== 0) return receipt;
+  // Save before the next await. An enclosing deadline can expire during the GET.
+  onCancelEvidence?.(receipt);
+  let current: OrderReport | null = null;
   try {
     // The connector's query checks the original request, account and order ID.
-    const current = await readOriginal(receipt.remoteId);
-    if (current && current.updatedAt >= receipt.updatedAt) {
-      if (receipt.reasonCode === 'non_ioc' && current.filledQuantity === '0'
-        && (current.status === 'canceled' || current.status === 'expired')) return { ...current, reasonCode: 'non_ioc' };
-      return current;
-    }
+    current = await readOriginal(receipt.remoteId);
   } catch (error) {
     if (error instanceof OrderOwnerConflict) throw error;
   }
+  if (current && current.updatedAt >= receipt.updatedAt) {
+    if (receipt.reasonCode === 'non_ioc' && current.filledQuantity === '0'
+      && (current.status === 'canceled' || current.status === 'expired')) return { ...current, reasonCode: 'non_ioc' };
+    return current;
+  }
+  if (current && (cmp(current.filledQuantity, '0') > 0 || current.reasonCode === 'non_ioc')) onCancelEvidence?.(current);
   // This may be the first response with the venue ID. Keep it for independent reconciliation.
   const { reasonCode: _reason, ...accepted } = receipt;
   return { ...accepted, status: 'acknowledged', terminal: false };
@@ -233,6 +252,8 @@ export interface PlaceOptions extends SendOptions {
   expectedAssetClass?: 'crypto' | 'equity' | 'commodity';
 }
 export interface OrderLookupOptions extends CallOptions {
+  /** Synchronous durable handoff of zero-cancel evidence and disputed lower bounds before returning to the caller. */
+  onCancelEvidence?: (report: OrderReport) => void;
   /** Use the original Gate conversion even if the catalog has changed or delisted the symbol. */
   expectedGateSpec?: Pick<Instrument, 'quantityStep' | 'tickSize'>;
   /** Use the mode that the original order was prepared for, including after a takeover. */

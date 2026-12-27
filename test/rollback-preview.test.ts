@@ -260,13 +260,15 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
 });
 
 test('CrossEx 回退至 Lighter 只读版本时核对交易与空仓收藏，不接受未发布的标签', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.394.0');
-  assert.equal(evaluateRollback({ current: 'v0.394.0', target: 'v0.393.0', facts: facts(), now: 123 }).supported, false);
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.394.1');
+  for (const target of ['v0.394.0', 'v0.393.0']) {
+    assert.equal(evaluateRollback({ current: 'v0.394.1', target, facts: facts(), now: 123 }).supported, false);
+  }
   const known = facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
-  const warning = item(report('v0.394.0', 'v0.393.1', known), 'crossex-lighter');
+  const warning = item(report('v0.394.1', 'v0.393.1', known), 'crossex-lighter');
   assert.equal(warning.verdict, 'unknown');
   assert.match(warning.steps.join(' '), /原号.*空仓.*收藏/);
-  assert.equal(item(report('v0.394.0', 'v0.392.2'), 'crossex-lighter').verdict, 'compatible');
+  assert.equal(item(report('v0.394.1', 'v0.392.2'), 'crossex-lighter').verdict, 'compatible');
 });
 
 test('旧版无法接管多组账本，回退须人工核实并移除连接', () => {

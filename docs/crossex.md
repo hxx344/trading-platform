@@ -9,7 +9,7 @@
 
 **额度与折算**　USDC 逐行核对账户和场所，同一场所重复或不同场所估值冲突时不给折算价。含 Lighter 的手动与自动补仓按标记价、限价、买一中的最大值计算方向容量、档位和全户预留，收紧后复验。自动减仓估算和执行按原生单笔金额缩批。收到明确的 Lighter 额度拒绝后停止自动重挂，保留已成交量及未决证据。
 
-**回退预览**　登记 `src/service/rollback-rules.ts` 与 `test/rollback-preview.test.ts`。v0.393.1 启动时会拒绝包含 Lighter 的附加组合，空仓的收藏也须移除。回退预览只能从 CrossEx 账本文件判断需要人工核对，不读取业务库或更改任何授权。无法确认时保留当前版本。
+**回退预览**　登记 `src/service/rollback-rules.ts` 与 `test/rollback-preview.test.ts`。首个正式版本边界为 v0.394.1。v0.394.0 未通过主线 CI，保留标签且不可作为回退目标。`web/test/crossex-entry.test.mjs` 单独验证从价差导入的双向 Lighter 合约与只读场所。v0.393.1 启动时会拒绝包含 Lighter 的附加组合，空仓的收藏也须移除。回退预览只能从 CrossEx 账本文件判断需要人工核对，不读取业务库或更改任何授权。无法确认时保留当前版本。
 
 依据 [Gate CrossEx 下单规则](https://www.gate.com/docs/developers/crossex/zh_CN/) 和 [Lighter 永续市场字段](https://github.com/elliottech/lighter-python/blob/main/docs/PerpsOrderBookDetail.md)，按 `LIGHTER_FUTURE_{Base}_USDC` 核对唯一的活跃主网合约。Gate 目录的 `max_limit_size` 可为 null，此时仍校验[原生编码边界](https://pkg.go.dev/github.com/elliottech/lighter-go@v1.0.16/types/txtypes)与 `order_quote_limit`，实际限价乘数量按 USDC 比较。若 Gate 明示更低的数量上限则同时遵守。开仓最小名义取两处较大值。原生只减时不增仓，缺交易规格保留行情。原生 REST 盘口按请求时间和 Date/Age 收紧，原生推送与执行器使用各自的行情校验。
 

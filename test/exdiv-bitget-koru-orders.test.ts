@@ -246,15 +246,60 @@ for (const filled of [false, true]) {
   });
 }
 
+function parallelMakerFixture(t: TestContext) {
+  const f = fixture(t);
+  f.job.id = 'bgj-123456789abc';
+  f.job.parallel = {
+    makerVenue: 'bitget', maxDeviationUsd: 2500, resumeDeviationUsd: 500, effectiveLimitUsd: null, deviationUsd: null,
+    koru: { completed: 0, total: 1, nextAt: null, pauseReason: null },
+    hynix: { completed: 0, total: 1, nextAt: null, pauseReason: null },
+  };
+  return f;
+}
+
+for (const mutation of ['price', 'size'] as const) {
+  test(`并行 Maker 同号详情冲突撤余前已清零待核，拒收冲突回报（${mutation}）`, async t => {
+    const f = parallelMakerFixture(t);
+    let inject = false;
+    const captures: Array<{ row: ReturnType<typeof f.read>; body: Record<string, unknown> }> = [];
+    f.mock.fetch = async (url, init) => {
+      if (url.includes('/cancel-order')) {
+        if (inject) captures.push({ row: f.read(), body: JSON.parse(String(init.body)) });
+        return Response.json({ code: '43004', msg: 'Order not found', data: null }, { status: 400 });
+      }
+      const response = await f.h.fetch(url, init);
+      if (url.includes('/place-order')) return Response.json({ code: '50001' }, { status: 503 });
+      if (!inject || !url.includes('/order/detail')) return response;
+      const body = await response.json() as { data: Record<string, unknown> };
+      Object.assign(body.data, { orderId: '995', [mutation]: mutation === 'price' ? '101' : '11', state: 'canceled' });
+      return Response.json(body);
+    };
+    f.h.behavior.queryMode = () => 'not_found';
+    assert.equal((await f.execute()).status, 'uncertain');
+    f.h.advance(125_000);
+    for (let i = 0; i < 2; i++) assert.equal((await f.reconcile()).status, 'still_working');
+    assert.equal(f.read().consecutiveMisses, 2);
+    f.h.behavior.queryMode = () => 'normal';
+    inject = true;
+    assert.equal((await f.reconcile()).status, 'error');
+    assert.equal(captures.length, 1);
+    const { row, body } = captures[0]!;
+    assert.equal(row.consecutiveMisses, 0, '撤余中断时数据库不能留着旧的两空');
+    assert.equal(row.status, 'uncertain');
+    assert.match(row.lastError ?? '', /冲突/);
+    assert.deepEqual([row.remoteOrdId, row.filledQty, row.bookedFilledQty, row.qty, row.price], [null, '0', '0', '10', '100']);
+    assert.deepEqual([body.clientOid, body.orderId], [row.clOrdId, undefined]);
+    assert.equal(f.owned(), '0');
+    inject = false;
+    assert.equal((await f.reconcile()).status, 'settled');
+    assert.equal(f.owned(), '10');
+    assert.equal(f.h.placedRequests.length, 1);
+  });
+}
+
 for (const result of ['already_closed', 'timeout', 'filled'] as const) {
   test(`并行 Maker 原号核查首读失败必须重置连续查无（${result}）`, async t => {
-    const f = fixture(t);
-    f.job.id = 'bgj-123456789abc';
-    f.job.parallel = {
-      makerVenue: 'bitget', maxDeviationUsd: 2500, resumeDeviationUsd: 500, effectiveLimitUsd: null, deviationUsd: null,
-      koru: { completed: 0, total: 1, nextAt: null, pauseReason: null },
-      hynix: { completed: 0, total: 1, nextAt: null, pauseReason: null },
-    };
+    const f = parallelMakerFixture(t);
     // 首次发单丢回执。发单现场及前两次人工核单都只能按原客户号查询和尝试撤余。
     f.h.behavior.placeMode = () => result === 'filled' ? 'fill' : 'timeout_5xx';
     f.h.behavior.queryMode = () => 'not_found';

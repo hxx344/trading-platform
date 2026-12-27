@@ -301,6 +301,7 @@ export function freezeOwner(deps: OrderRunnerDeps, account: ResolvedAccountCrede
   const error = new Error(`${order.venue}:${order.symbol} 原单归属冲突，禁止自动撤余，须人工核对`);
   order.ownerConflict = true;
   order.status = 'uncertain';
+  order.consecutiveMisses = 0;
   order.lastError = error.message;
   order.updatedAt = deps.now();
   deps.onHedgeFailure?.(error);
@@ -954,10 +955,12 @@ async function settleOriginal(
         // 同一原号已报终态但累计量倒退，只保留冲突待核，不重复撤已终止单。
         const sameTerminal = detail.terminal && detail.venue === order.venue && detail.symbol === symbol
           && detail.clOrdId === clOrdId && !!order.remoteOrdId && detail.ordId === order.remoteOrdId;
+        // 撤余可以跨越进程重启。先按自己的原号保存冲突与清零后的查无计数，不采用冲突详情的量价或编号。
+        const pending = unresolved(sanitizeErrorText(err));
         if (acceptedMaker && !canceled && !sameTerminal) {
           try { await cancelOnce(); } catch (cancelError) { return unresolved(sanitizeErrorText(cancelError)); }
         }
-        return unresolved(sanitizeErrorText(err));
+        return pending;
       }
       order.remoteOrdId = detail.ordId;
       order.filledQty = detail.filledQty;

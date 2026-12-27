@@ -841,12 +841,19 @@ async function settleOriginal(
       beginCleanup();
       await cancel();
     };
+    let firstQueryFailed = false;
     try {
       // 抢先核原号。短时查无可等索引，查询异常或持续查无必须按已受理原号撤余后复查。
       try {
         detail = await query();
       } catch (err) {
         if (err instanceof OrderOwnerConflict || (!acceptedMaker && !stopSignal?.aborted)) throw err;
+        // 兜底撤余和复查可以找回成交，不能把首查失败的这一轮算作连续查无。
+        firstQueryFailed = true;
+        if (order.consecutiveMisses > 0) {
+          order.consecutiveMisses = 0;
+          persist('原号首查失败，撤余前重置查无计数');
+        }
         detail = null;
         await cancelOnce();
       }
@@ -863,6 +870,7 @@ async function settleOriginal(
 
     if (detail === null) {
       if (order.ownerConflict) return unresolved('原单归属冲突未核清，不能按查无归档');
+      if (firstQueryFailed) return unresolved('原号首查失败，撤余后仍查无原单，已清零查无计数');
       if (knownExternalQty === null) return unresolved('发单后查无原单，保留待核');
       const misses = ++order.consecutiveMisses;
       // A pre-window lookup cannot become post-window evidence just because its reply was delayed.

@@ -47,12 +47,19 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
     let clock: ReturnType<typeof setInterval> | undefined;
     let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
     let hiddenSnapshot: PerpetualSnapshot | null = null;
+    let hiddenConnection: PerpetualConnection | null = null;
+    let hiddenError: string | null = null;
     let background = document.hidden;
     const clearHiddenTimer = () => {
       if (hiddenTimer !== undefined) {
         clearTimeout(hiddenTimer);
         hiddenTimer = undefined;
       }
+    };
+    const clearHiddenBuffers = () => {
+      hiddenSnapshot = null;
+      hiddenConnection = null;
+      hiddenError = null;
     };
     const openFeed = () => startPerpetualFeed({
       fetchSnapshot: signal => readServiceSnapshot(signal, () => expired.current()),
@@ -73,8 +80,22 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
         hiddenSnapshot = null;
         publisher.accept(snapshot);
       },
-      onConnection: state => { if (!document.hidden) setConnection(state); },
-      onError: message => { if (!document.hidden) setError(message); },
+      onConnection: state => {
+        if (document.hidden) {
+          hiddenConnection = state;
+          return;
+        }
+        hiddenConnection = null;
+        setConnection(state);
+      },
+      onError: message => {
+        if (document.hidden) {
+          hiddenError = message;
+          return;
+        }
+        hiddenError = null;
+        setError(message);
+      },
     });
     function synchronizeVisibility(event?: Event) {
       clearInterval(clock);
@@ -86,7 +107,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
       // retained quote cannot stay "fresh" indefinitely while the user reads it.
       if (paused) {
         clearHiddenTimer();
-        hiddenSnapshot = null;
+        clearHiddenBuffers();
         controls.current?.stop(); controls.current = null; publisher.reset();
         updateClock();
         if (!background) clock = setInterval(updateClock, 5_000);
@@ -95,7 +116,7 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
       }
       if (!navigator.onLine) {
         clearHiddenTimer();
-        hiddenSnapshot = null;
+        clearHiddenBuffers();
         controls.current?.stop(); controls.current = null;
         publisher.reset();
         updateClock();
@@ -104,6 +125,11 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
         return;
       }
       if (background) {
+        // Cancel any pending 200ms display timer so it cannot fire a React commit while hidden.
+        const pendingDisplay = publisher.takePending();
+        if (pendingDisplay && !hiddenSnapshot) {
+          hiddenSnapshot = pendingDisplay;
+        }
         // Avoid background React commits while hidden, and pause SSE after HIDDEN_STREAM_PAUSE_MS.
         if (controls.current && hiddenTimer === undefined) {
           hiddenTimer = setTimeout(() => {
@@ -111,12 +137,24 @@ export function usePerpetualFeed(onExpired: () => void, paused = false) {
             if (!document.hidden) return;
             controls.current?.stop();
             controls.current = null;
+            hiddenConnection = null;
+            hiddenError = null;
             publisher.reset();
           }, HIDDEN_STREAM_PAUSE_MS);
         }
         return;
       }
       clearHiddenTimer();
+      if (hiddenConnection !== null) {
+        const bufferedConnection = hiddenConnection;
+        hiddenConnection = null;
+        setConnection(bufferedConnection);
+      }
+      if (hiddenError !== null) {
+        const bufferedError = hiddenError;
+        hiddenError = null;
+        setError(bufferedError);
+      }
       if (hiddenSnapshot) {
         const buffered = hiddenSnapshot;
         hiddenSnapshot = null;

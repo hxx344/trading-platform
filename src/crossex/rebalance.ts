@@ -1473,49 +1473,55 @@ export async function executeRebalance(
     } catch (error) {
       if (acknowledged || book.blocked || book.state.rebalance?.pending?.intent.text !== intent.text) throw error;
       if (error instanceof OrderRejected) {
-        await runtime.reads.settle(intent.text, () => book.update(s => {
-          const reb = s.rebalance!;
-          if (hasRebalanceEvidence(reb.pending!)) throw conflict('委托拒绝与已见证据不符，保留原号');
-          reb.pending = null;
-          if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
-          const at = now();
-          let stopMsg: string | undefined;
-          if (auto) {
-            if (error.fatal) {
-              reb.config = { ...reb.config, enabled: false };
-              reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
-              stopMsg = '自动调仓委托未发出或被拒绝（' + intent.text + '）' + error.message + '，已自动暂停自动调仓';
-              s.notice = stopMsg;
-            } else {
-              reb.consecutiveZeroFills += 1;
-              const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
-              reb.cooldownUntil = at + backoffMs;
-              if (reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+        await runtime.reads.settle(intent.text, () => {
+          const curPending = book.state.rebalance?.pending;
+          if (curPending && hasRebalanceEvidence(curPending)) {
+            if (!curPending.conflict) watchRebalanceEvidence(book)?.record([{ conflict: true }]);
+            throw conflict('委托拒绝与已见证据不符，保留原号');
+          }
+          book.update(s => {
+            const reb = s.rebalance!;
+            reb.pending = null;
+            if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
+            const at = now();
+            let stopMsg: string | undefined;
+            if (auto) {
+              if (error.fatal) {
                 reb.config = { ...reb.config, enabled: false };
-                stopMsg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
+                reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
+                stopMsg = '自动调仓委托未发出或被拒绝（' + intent.text + '）' + error.message + '，已自动暂停自动调仓';
                 s.notice = stopMsg;
+              } else {
+                reb.consecutiveZeroFills += 1;
+                const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
+                reb.cooldownUntil = at + backoffMs;
+                if (reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+                  reb.config = { ...reb.config, enabled: false };
+                  stopMsg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
+                  s.notice = stopMsg;
+                }
               }
+            } else {
+              reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
             }
-          } else {
-            reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
-          }
-          if (sliceIdx > 0 && anySent && reb.lastResult) {
-            reb.lastResult = {
-              ...reb.lastResult,
-              at,
-              status: 'partial',
-              message: stopMsg ? `${reb.lastResult.message}；${stopMsg}` : `${reb.lastResult.message}；后续切片被拒绝：${error.message}`,
-            };
-          } else {
-            reb.lastResult = {
-              at,
-              status: 'failed',
-              message: stopMsg ?? ('调仓委托未发出或被拒绝（' + intent.text + '）' + error.message),
-              symbol: metrics.targetSymbol!,
-              auto,
-            };
-          }
-        }));
+            if (sliceIdx > 0 && anySent && reb.lastResult) {
+              reb.lastResult = {
+                ...reb.lastResult,
+                at,
+                status: 'partial',
+                message: stopMsg ? `${reb.lastResult.message}；${stopMsg}` : `${reb.lastResult.message}；后续切片被拒绝：${error.message}`,
+              };
+            } else {
+              reb.lastResult = {
+                at,
+                status: 'failed',
+                message: stopMsg ?? ('调仓委托未发出或被拒绝（' + intent.text + '）' + error.message),
+                symbol: metrics.targetSymbol!,
+                auto,
+              };
+            }
+          });
+        });
         if (sliceIdx > 0 && anySent) {
           return `${lastMessage}；后续切片被拒绝：${error.message}`;
         }

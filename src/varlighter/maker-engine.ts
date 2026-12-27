@@ -1896,7 +1896,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function runOrderHedgeLoop(managed: LiveManagedOrder): Promise<void> {
     const existing = hedgeLoopPromises.get(managed.cloid);
     if (existing) return existing;
+    if (
+      managed.inFlightHedge === null
+      && (Boolean(liveState.attentionByPair[managed.record.pairKey]) || managed.hedgeRetries >= LIVE_HEDGE_MAX_RETRIES)
+    ) {
+      return Promise.resolve();
+    }
 
+    let settledSync = false;
     const loop = trackLiveTask((async () => {
       try {
         while (!closed) {
@@ -1913,6 +1920,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
           const rawDelta = roundNear(managed.cumFilledQty - managed.hedgedQty, managed.sharedSizeDecimals);
           if (!(rawDelta > QTY_EPS)) break;
+
+          if (Boolean(liveState.attentionByPair[managed.record.pairKey]) || managed.hedgeRetries >= LIVE_HEDGE_MAX_RETRIES) {
+            return;
+          }
 
           if (!managed.slowTerminal && rawDelta < managed.minExecQty - QTY_EPS) {
             // 慢腿仍在簿且当前微小部分成交尚未满双腿最小执行额，等待后续增量或撤单终结后一次性收口。
@@ -1943,7 +1954,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
           const stepDelta = shardPick.qty;
           const targetAccountIndex = shardPick.accountIndex;
           const baseSlipBps = options.live?.hedgeMaxSlippageBps ?? 35;
-          const effSlipBps = baseSlipBps + managed.hedgeRetries * 20;
+          const cappedRetries = Math.min(Math.max(0, managed.hedgeRetries), LIVE_HEDGE_MAX_RETRIES);
+          const effSlipBps = baseSlipBps + cappedRetries * 20;
           const refPx = managed.record.hedgeExpectedPx ?? managed.record.refLighterMid ?? currentAvgFillPriceE(managed);
           const planned = buildHedgeIocLimit(hedgeSpec, hedgeDepth, hedgeSide, stepDelta, refPx, effSlipBps);
           if (!planned) {
@@ -2096,12 +2108,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
         finalizeLiveOrderIfSettled(managed, now());
       } finally {
+        settledSync = true;
         hedgeLoopPromises.delete(managed.cloid);
         options.onConfigOrStateChanged();
       }
     })());
 
-    hedgeLoopPromises.set(managed.cloid, loop);
+    if (!settledSync) {
+      hedgeLoopPromises.set(managed.cloid, loop);
+    }
     return loop;
   }
 
@@ -3613,8 +3628,25 @@ export function createMakerEngine(options: MakerEngineOptions) {
         continue;
       }
 
-      if (!cfg.on || sim.dbStatus().paused || (ord.record.role === 'open' && (!rawPairCfg.enabled || Boolean(rt.halt)))) {
-        void cancelLiveOrder(ord, !cfg.on ? '策略总开关已关闭' : '配对已停用或风控熔断');
+      if (
+        !cfg.on
+        || sim.dbStatus().paused
+        || (
+          ord.record.role === 'open'
+          && (
+            !rawPairCfg.enabled
+            || Boolean(rt.halt)
+            || Boolean(liveState.attentionByPair[entry.pairKey])
+            || Boolean(liveInFlightUnwinds[entry.pairKey])
+          )
+        )
+      ) {
+        const cancelReason = !cfg.on
+          ? '策略总开关已关闭'
+          : Boolean(liveState.attentionByPair[entry.pairKey]) || Boolean(liveInFlightUnwinds[entry.pairKey])
+            ? '同配对待人工核对或减险平仓中，撤回在簿开仓单'
+            : '配对已停用或风控熔断';
+        void cancelLiveOrder(ord, cancelReason);
         continue;
       }
 
@@ -4545,6 +4577,60 @@ export function createMakerEngine(options: MakerEngineOptions) {
         || pairOrders.length > 0,
       );
       if (!hasAnyLivePairState) return;
+      if (
+        pairActionLocks.has(pairKey)
+        || pairActionLocks.has(`unwind:${pairKey}`)
+        || pairOrders.some(o => hedgeLoopPromises.has(o.cloid))
+        || liveState.adlIncidents.some(inc => inc.pairKey === pairKey && inc.status === 'reducing')
+      ) {
+        throw new VarLighterError(409, 'pair_busy', '该配对仍有挂撤单、快腿对冲或 ADL 减仓动作在途，请等待收口后再解除关注');
+      }
+      if (pairOrders.some(o => !o.slowTerminal || o.inFlightHedge?.status === 'sending')) {
+        throw new VarLighterError(409, 'order_still_active', '该配对仍有未终结慢腿挂单或在途快腿委托，请先撤单并核清终态后再解除关注');
+      }
+      const checkAt = now();
+      for (const ord of pairOrders) {
+        const inflight = ord.inFlightHedge;
+        if (inflight?.status === 'unknown') {
+          const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(inflight.venue) ?? ORDER_EXPIRY_MS[inflight.venue];
+          if (checkAt - inflight.sentAt < hedgeExpMs) {
+            throw new VarLighterError(
+              409,
+              'inflight_hedge_unexpired',
+              `快腿 ${inflight.venue} 未决委托尚未满场所签名有效期（${Math.ceil(hedgeExpMs / 1000)}s），请等待过期或原号终态确认后再解除关注`,
+            );
+          }
+        }
+      }
+      const activeUnwind = liveInFlightUnwinds[pairKey];
+      if (activeUnwind) {
+        if (activeUnwind.slowStatus === 'sending' || activeUnwind.hedgeStatus === 'sending') {
+          throw new VarLighterError(409, 'unwind_in_progress', '该配对紧急减仓委托仍在发送中，请稍候核实后再解除关注');
+        }
+        const slowExpKey = activeUnwind.slowVenue === 'hl' ? 'entropy' : activeUnwind.slowVenue;
+        const slowExpMs = ORDER_EXPIRY_MS[slowExpKey];
+        const hedgeExpMs = options.live?.hedgeOrderExpiryMs?.(activeUnwind.hedgeVenue) ?? ORDER_EXPIRY_MS[activeUnwind.hedgeVenue];
+        if (
+          (activeUnwind.slowStatus === 'unknown' && checkAt - activeUnwind.startedAt < slowExpMs)
+          || (activeUnwind.hedgeStatus === 'unknown' && checkAt - activeUnwind.startedAt < hedgeExpMs)
+        ) {
+          throw new VarLighterError(409, 'unwind_unexpired', '该配对未决强平委托尚未满场所签名有效期，请等待过期或终态核清后再解除关注');
+        }
+      }
+      if (options.live?.hasSlowOpenOrder && pairOrders.length > 0) {
+        for (const ord of pairOrders) {
+          const stillOpen = await options.live.hasSlowOpenOrder(ord.slowVenue, ord.cloid, ord.oid, liveSignalFor()).catch(() => null);
+          if (stillOpen !== false) {
+            throw new VarLighterError(
+              409,
+              'slow_order_open_or_unverified',
+              stillOpen === true
+                ? '远端活跃挂单列表仍见该配对慢腿委托在簿，禁止解除人工关注'
+                : '远端活跃挂单列表暂不可读，无法确认零挂单以解除人工关注',
+            );
+          }
+        }
+      }
       const slowVenue = entry?.slowVenue ?? pos?.slowVenue ?? parsed?.slowVenue ?? 'entropy';
       const slowSymbol = entry?.entropySymbol ?? pos?.entropySymbol ?? parsed?.slowSymbol ?? '';
       const hedgeVenue = entry?.hedgeVenue ?? pos?.hedgeVenue ?? parsed?.hedgeVenue ?? 'lighter';
@@ -4608,6 +4694,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           pos.entryRebateUsd *= scale;
           pos.entryNetFeeUsd *= scale;
         }
+        delete pos.hedgeShardQtys;
         pos.attentionReason = null;
         pos.hedgePending = false;
         pos.closingPending = false;
@@ -4615,12 +4702,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const settledRecords: MakerOrderRecord[] = [];
       for (const ord of [...liveOrdersByCloid.values()]) {
         if (ord.record.pairKey !== pairKey) continue;
-        if (ord.inFlightHedge?.status === 'unknown') {
-          ord.inFlightHedge = null;
-          ord.hedgedQty = ord.cumFilledQty;
-        }
-        if (ord.slowTerminal && ord.inFlightHedge === null) {
-          ord.hedgedQty = ord.cumFilledQty;
+        ord.inFlightHedge = null;
+        ord.hedgedQty = ord.cumFilledQty;
+        ord.hedgeRetries = 0;
+        ord.record.hedgedQty = ord.cumFilledQty;
+        if (ord.slowTerminal) {
           finalizeLiveOrderIfSettled(ord, clearAt);
           settledRecords.push(ord.record);
         }

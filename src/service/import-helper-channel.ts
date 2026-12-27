@@ -3,16 +3,19 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fchownSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { MAX_REQUEST_BYTES, REQUEST_FILE, RESULT_FILE, parseImportRequest, type ImportRequest, type ImportResult } from './import-handoff.ts';
-import { takeHandoff } from './take-handoff.ts';
+import { takeHandoff, type SweepStaleTakenOptions } from './take-handoff.ts';
 
 /**
  * Takes the pending request, if any, as root: only a plain file of the service account with one link, small enough,
  * is read. The request is removed either way, so a bad one is answered once and not taken again.
  */
-export function takeImportRequest(dir: string, owner: { uid: number }): ImportRequest | { invalid: string } | null {
+export function takeImportRequest(dir: string, owner: { uid: number; gid?: number }, options?: SweepStaleTakenOptions): ImportRequest | { invalid: string } | null {
   const path = join(dir, REQUEST_FILE);
+  const sweepOpts: SweepStaleTakenOptions | undefined = owner.gid !== undefined
+    ? { ...options, owner: options?.owner ?? { uid: owner.uid, gid: owner.gid } }
+    : options;
   let text: string | null;
-  try { text = takeHandoff(path, MAX_REQUEST_BYTES, owner.uid); }
+  try { text = takeHandoff(path, MAX_REQUEST_BYTES, owner.uid, sweepOpts); }
   catch (error) { return { invalid: error instanceof Error ? error.message : String(error) }; }
   if (text === null) return null;
   try { return parseImportRequest(JSON.parse(text)); }

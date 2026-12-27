@@ -646,8 +646,12 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
     const rt = readRuntimeSources();
     const perpQuotes = config.sections.perpetual ? readPerpetualQuotes(rt.monitor) : [];
     const hasPerpVersion = typeof (rt.monitor?.perpetual as { quotesVersion?: unknown } | undefined)?.quotesVersion === 'function';
+    const held = config.autoImportPositions
+      ? collectHeldTickerSymbols(sources.heldPositions, now)
+      : { symbols: [], ready: false };
     const currentStamp = [
       `${rt.perpEnabled}:${rt.oilAvailable}:${rt.goldoilAvailable}:${rt.hynixAvailable}:${rt.anthropicAvailable}:${Boolean(rt.ivSource)}:${Boolean(rt.varDir)}`,
+      `${config.autoImportPositions}:${config.markPositions}:${held.ready}:${held.symbols.join(',')}`,
       config.sections.perpetual ? perpSourceStamp(rt.monitor, perpQuotes) : 'perp:off',
       specialistStamp(rt.monitor, config.sections),
       (config.sections.optionsIv || config.sections.perpetual) ? ivSourceStamp(rt.ivView) : 'iv:off',
@@ -661,7 +665,7 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
       && now < cachedView.staleBoundaryAt
       && cachedView.configRevision === config.revision
       && cachedView.sourceStamp === currentStamp
-      && (!hasPerpVersion || perpQuotes === cachedView.perpQuotesRef)
+      && (hasPerpVersion ? perpQuotes === cachedView.perpQuotesRef : (perpQuotes === cachedView.perpQuotesRef || perpQuotes.length <= 64))
       && (rt.varDir === cachedView.varDirRef || (rt.varDir !== null && rt.varDir.rows.length <= 32))
     ) {
       return cachedView.view;
@@ -677,9 +681,6 @@ export function createTickerTapeService(sources: TickerTapeSources): TickerTapeS
     if ((config.sections.optionsIv || config.sections.perpetual) && rt.ivSource) activeSources.push('optionsIv');
     if (config.sections.perpetual && rt.varDir) activeSources.push('varDirectory');
 
-    const held = config.autoImportPositions
-      ? collectHeldTickerSymbols(sources.heldPositions, now)
-      : { symbols: [], ready: false };
     const heldSet = new Set<string>(held.symbols);
     const shouldMark = config.autoImportPositions && config.markPositions;
 

@@ -246,7 +246,7 @@ export function recoverImportHelper(options: {
   const stat = readOwner(dataDir);
   const owner = { uid: stat.uid, gid: stat.gid };
   assertNonRootOwner(owner, dataDir, currentUid);
-  sweepStaleTaken(dir);
+  sweepStaleTaken(dir, { owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   const latest = (() => { try { return readImportResult(dir); } catch { return null; } })();
   const done = recoverInterrupted(configFile, owner);
   if (done) {
@@ -272,7 +272,7 @@ export async function runImportHelper(options: HelperOptions): Promise<number> {
   const owner = { uid: stat.uid, gid: stat.gid };
   assertNonRootOwner(owner, dataDir, currentUid);
   const started = now();
-  sweepStaleTaken(dir, { now: started });
+  sweepStaleTaken(dir, { now: started, owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   sweepLeftovers(options.configFile, log);
   const recovered = recoverInterrupted(options.configFile, owner, options.checkConfig ?? checkAsService);
   if (recovered) {
@@ -283,7 +283,7 @@ export async function runImportHelper(options: HelperOptions): Promise<number> {
   }
   let handled = 0;
   for (; handled < MAX_PER_START && now() - started < TAKE_WINDOW_MS; handled++) {
-    const taken = takeImportRequest(dir, owner);
+    const taken = takeImportRequest(dir, owner, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
     if (taken === null) break;
     if ('invalid' in taken) {
       log(`导入请求无效：${taken.invalid}`);

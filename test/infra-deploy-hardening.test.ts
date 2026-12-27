@@ -112,3 +112,74 @@ test('P2-9: install-mev-worker.sh node_supported 严格限定 Node 24.15+，拒�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#105 P0: sweepStaleTaken / takeHandoff 在 root (currentUid=0) 下绝不在进程内递归删除非空目录，防止 TOCTOU 符号链接越权删文件 (L201/D4)', async () => {
+  const { existsSync, mkdirSync, symlinkSync, utimesSync } = await import('node:fs');
+  const { sweepStaleTaken, takeHandoff, TAKEN_QUARANTINE_TTL_MS } = await import('../src/service/take-handoff.ts');
+  const sandbox = mkdtempSync(join(tmpdir(), 'tp-handoff-p0-'));
+  const handoffDir = join(sandbox, 'import');
+  const etcDir = join(sandbox, 'etc-trading-platform');
+  mkdirSync(handoffDir, { recursive: true });
+  mkdirSync(etcDir, { recursive: true });
+  const rootSecret = join(etcDir, 'secrets.json');
+  writeFileSync(rootSecret, '{"accounts":{"secret":"do-not-delete"}}');
+
+  const now = 1_800_000_000_000;
+  const staleSec = (now - TAKEN_QUARANTINE_TTL_MS - 60_000) / 1000;
+  try {
+    // 1) 顶层普通文件与顶层空目录在 currentUid=0 下仍安全单步清理
+    const staleFile = join(handoffDir, 'request.json.taken-11111111-1111-4111-8111-111111111111');
+    writeFileSync(staleFile, '{}');
+    utimesSync(staleFile, staleSec, staleSec);
+    const staleEmptyDir = join(handoffDir, 'request.json.taken-22222222-2222-4222-8222-222222222222');
+    mkdirSync(staleEmptyDir);
+    utimesSync(staleEmptyDir, staleSec, staleSec);
+
+    // 2) 顶层非空目录（内含子文件与指向外部敏感目录的符号链接）：
+    //    (a) 未传非 root owner 时，root 下必须跳过非空目录递归清理，绝不触碰子项或外部目录！
+    const staleTrapDir = join(handoffDir, 'request.json.taken-33333333-3333-4333-8333-333333333333');
+    mkdirSync(staleTrapDir);
+    const trapChild = join(staleTrapDir, 'login-password');
+    writeFileSync(trapChild, 'trap');
+    try {
+      symlinkSync(etcDir, join(staleTrapDir, 'etc-link'), 'dir');
+    } catch { /* Windows 无符号链接权限时仍验证非空目录不被 root 进程内递归 */ }
+    utimesSync(staleTrapDir, staleSec, staleSec);
+
+    const removedWithoutOwner = sweepStaleTaken(handoffDir, { now, currentUid: 0 });
+    assert.equal(removedWithoutOwner, 2, '仅单步删除顶层文件与空目录，跳过无非 root owner 的非空目录');
+    assert.equal(existsSync(staleFile), false);
+    assert.equal(existsSync(staleEmptyDir), false);
+    assert.equal(existsSync(staleTrapDir), true, 'root 下无非 root owner 时绝不进程内递归删非空目录');
+    assert.equal(existsSync(trapChild), true);
+    assert.equal(existsSync(rootSecret), true, '外部敏感 secrets.json 必须完好无损');
+
+    //    (b) 误传 root owner ({ uid: 0, gid: 0 }) 时同样拒绝在 root 进程内递归
+    assert.equal(sweepStaleTaken(handoffDir, { now, currentUid: 0, owner: { uid: 0, gid: 0 } }), 0);
+    assert.equal(existsSync(trapChild), true);
+    assert.equal(existsSync(rootSecret), true);
+
+    //    (c) 传入合法非 root owner ({ uid: 1007, gid: 1009 }) 时，root 进程严格通过 readerIdentity 降权委托，不走进程内递归
+    const delegatedCalls: Array<{ dir: string; name: string; identity: { uid: number; gid: number } }> = [];
+    const removedDelegated = sweepStaleTaken(handoffDir, {
+      now,
+      currentUid: 0,
+      owner: { uid: 1007, gid: 1009 },
+      spawnUnprivilegedRemove: (d, name, _owner, identity) => {
+        delegatedCalls.push({ dir: d, name, identity });
+        return true;
+      },
+    });
+    assert.equal(removedDelegated, 1);
+    assert.equal(delegatedCalls.length, 1);
+    assert.deepEqual(delegatedCalls[0]!.identity, { uid: 1007, gid: 1009 }, '必须以非 root 服务账户 uid/gid 降权执行');
+    assert.equal(existsSync(trapChild), true, 'root 父进程本身零进程内递归 unlink');
+    assert.equal(existsSync(rootSecret), true);
+
+    //    (d) takeHandoff 在 currentUid=0 且未传 spawn 钩子的模拟环境中同样 fail-closed 不在进程内递归
+    assert.equal(takeHandoff(join(handoffDir, 'request.json'), 4096, 1007, { now, currentUid: 0, owner: { uid: 1007, gid: 1009 } }), null);
+    assert.equal(existsSync(rootSecret), true);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});

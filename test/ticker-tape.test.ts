@@ -1162,7 +1162,7 @@ test('ticker-tape 1,000ms markImmutableView 微缓存：命中复用引用、1s 
   const baseHeldCalls = heldCalls;
   now += 150;
   assert.strictEqual(service.view(), vBase);
-  assert.equal(heldCalls, baseHeldCalls);
+  assert.equal(heldCalls, baseHeldCalls + 1, '轻量同步读取持仓摘要纳入 currentStamp，未变化时复用同一不可变视图引用');
 
   // 即使仍在 < 1,000ms 窗口内，BTC 跨过 staleAfterMs 过期阈值（BASE_NOW + 401）时必须立刻失效重算 stale=true
   now = BASE_NOW + 401;
@@ -1208,4 +1208,44 @@ test('ticker-tape 1,000ms markImmutableView 微缓存：命中复用引用、1s 
   const vAfterTtl = service.view();
   assert.notStrictEqual(vAfterTtl, vCfgChanged);
   assert.equal(isImmutableView(vAfterTtl), true);
+
+  // #105 P2: < 1,000ms 内新开/平仓改变 heldPositions 时必须立即失效，且无 quotesVersion 降级源 >64 条新数组也立即失效
+  let dynamicHeld = [{ exchange: 'binance' as const, scope: 'um', symbol: 'BTC', instrumentId: 'BTCUSDT', fetchedAt: now }];
+  let rawQuotes = Array.from({ length: 70 }, (_, idx) => perpQuote({
+    base: idx === 0 ? 'BTC' : idx === 69 ? 'TAIL' : `C${idx}`,
+    symbol: idx === 0 ? 'BTCUSDT' : idx === 69 ? 'TAILUSDT' : `C${idx}USDT`,
+    mark: 100 + idx,
+    markAt: now,
+  }));
+  const noVerMonitor = {
+    config: {},
+    control: { enabled: (m: string) => m === 'perpetual' },
+    perpetual: { liveQuotes: () => rawQuotes },
+    oil: null,
+    goldoil: null,
+    hynix: null,
+    anthropic: null,
+  } as unknown as MonitorRuntime;
+  const heldSvc = createTickerTapeService({
+    monitor: () => noVerMonitor,
+    heldPositions: { asset: () => ({ ready: true, positions: dynamicHeld }) },
+    now: () => now,
+  });
+  const vh1 = heldSvc.view();
+  assert.equal(vh1.items.some(i => i.id === 'perp:TAIL'), false);
+  // 100ms 内新增 TAIL 持仓 -> 立即出现在滚动条且置顶标记 fromPosition
+  now += 100;
+  dynamicHeld = [
+    ...dynamicHeld,
+    { exchange: 'binance' as const, scope: 'um', symbol: 'TAIL', instrumentId: 'TAILUSDT', fetchedAt: now },
+  ];
+  const vh2 = heldSvc.view();
+  assert.notStrictEqual(vh2, vh1);
+  assert.equal(vh2.items.find(i => i.id === 'perp:TAIL')?.fromPosition, true);
+  // 100ms 内无 quotesVersion 且长度 >64 的第 70 条报价变动（返回新数组引用）-> 立即失效重算
+  now += 100;
+  rawQuotes = rawQuotes.map((q, idx) => (idx === 69 ? perpQuote({ base: 'TAIL', symbol: 'TAILUSDT', mark: 999, markAt: now }) : q));
+  const vh3 = heldSvc.view();
+  assert.notStrictEqual(vh3, vh2);
+  assert.equal(vh3.items.find(i => i.id === 'perp:TAIL')?.value, 999);
 });

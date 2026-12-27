@@ -145,7 +145,7 @@
     right: 0;
     z-index: 1;
     background: var(--surface-1);
-    box-shadow: inset 1px 0 0 var(--border), -10px 0 14px -8px rgba(0, 0, 0, .55);
+    box-shadow: inset 1px 0 0 var(--border), var(--shadow-sticky-left);
   }
   .spread-monitor.perp-scanner .scanner-split .perp-scanner-table > thead > tr > [data-column="tradeEntry"] {
     z-index: 2;

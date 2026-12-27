@@ -17,6 +17,7 @@ import {
   type DoubleMakerPersistedState,
 } from '../src/varlighter/double-maker.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
+import { VarLighterError } from '../src/varlighter/errors.ts';
 import { accountHashOf as entropyAccountHashOf } from '../src/varlighter/entropy-cost.ts';
 import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrader } from '../src/varlighter/entropy-exec.ts';
 import type { DepthSnapshot, LiveStream, SocketLike } from '../src/varlighter/feeds.ts';
@@ -1694,4 +1695,264 @@ test('P2-14 & P2-17 & P2-18 & P2-19: Lighter 多分片历史合并与 keys-setup
   void routePage;
   void varLighterViews;
   void SCALP_LIVE_CONFIG_KEY;
+});
+
+test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入与滑点膨胀、自动撤回在簿开仓单，且 clearLiveAttention 拦截未终结/未满期单并结清残余差额与旧分片缓存', async () => {
+  await withTempStore('tp-r3-106-p0-', async (_dir, store) => {
+    let nowMs = Date.UTC(2026, 6, 16, 14, 20, 0);
+    const entSpec = makeSpec('entropy', 1, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const ltSpec = makeSpec('lighter', 101, 'NVDA', { sizeDecimals: 2, priceDecimals: 2 });
+    const books = {
+      entropy: makeDepth(199.90, 200.00, nowMs),
+      lighter: makeDepth(200.25, 200.35, nowMs),
+    };
+    const makeStream = (venue: 'entropy' | 'lighter'): LiveStream => ({
+      venue,
+      start() {},
+      close() {},
+      top: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      topAt: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      depth: () => books[venue],
+      subscribeDepth() {},
+      segmentAliveAt: () => nowMs,
+      status: () => ({ venue, connected: true, connectedAt: nowMs, lastMessageAt: nowMs, reconnects: 0, markets: 1, quoted: 1, bytes: 0, bytesSince: nowMs, lastError: null }),
+    } as unknown as LiveStream);
+
+    const aloPlaced: VenueOrder[] = [];
+    const canceledCloids: number[] = [];
+    const hedgePlaced: VenueOrder[] = [];
+    let hedgeMode: 'miss' | 'unknown' | 'fill' = 'miss';
+    let slowPosQty = 0;
+    let hedgePosQty = 0;
+    let slowOpenOrderExists: boolean | null = false;
+    let cancelUnknown = false;
+    let slowPlaceFillFraction = 1;
+    const shardReads: number[] = [];
+    let shardMapResult: Record<number, number> = { 101: -0.75 };
+
+    const slowTrader: HyperliquidAloTrader = {
+      placeAlo: async ord => {
+        aloPlaced.push(ord);
+        return { kind: 'resting', oid: 9100 + aloPlaced.length, note: 'resting', sendAt: nowMs, ackAt: nowMs } satisfies AloPlaceOutcome;
+      },
+      cancelByCloid: async ord => {
+        canceledCloids.push(ord.clientId);
+        if (cancelUnknown) {
+          return { kind: 'unknown', reason: 'cancel timeout', sendAt: nowMs } satisfies CancelOutcome;
+        }
+        return { kind: 'canceled', note: 'canceled', sendAt: nowMs, ackAt: nowMs } satisfies CancelOutcome;
+      },
+      queryOrderStatus: async ord => ({
+        kind: 'order',
+        status: cancelUnknown ? 'open' : 'canceled',
+        working: cancelUnknown,
+        terminalCanceled: !cancelUnknown,
+        filledQty: slowPosQty,
+        origQty: ord.qty,
+        oid: 9101,
+        placeChainAt: nowMs,
+        statusChainAt: nowMs,
+        note: cancelUnknown ? 'open' : 'canceled',
+      }),
+      place: async ord => ({
+        kind: 'done',
+        filledQty: Number((ord.qty * slowPlaceFillFraction).toFixed(2)),
+        avgPrice: ord.limit,
+        note: 'ok',
+      }),
+    };
+    const hedgeTrader: MakerLiveHedgeTrader = {
+      place: async ord => {
+        hedgePlaced.push(ord);
+        if (hedgeMode === 'miss') {
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: 'ioc zero fill', iocMiss: true };
+        }
+        if (hedgeMode === 'unknown') {
+          return { kind: 'unknown', reason: 'sendTx timeout' };
+        }
+        return { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'ok', confirmAt: nowMs };
+      },
+      resolve: async () => ({ kind: 'unknown', reason: 'still queued' }),
+      boundAccountOf: () => 101,
+    };
+
+    const mk = createMakerEngine({
+      store,
+      now: () => nowMs,
+      monoNow: () => nowMs,
+      log: () => {},
+      getVenueMarkets: (v: LiveVenue) => (v === 'entropy' ? [entSpec] : v === 'lighter' ? [ltSpec] : []),
+      getVenueMarket: (v: LiveVenue, s: string) => (s !== 'NVDA' ? undefined : v === 'entropy' ? entSpec : v === 'lighter' ? ltSpec : undefined),
+      getStream: (v: LiveVenue) => (v === 'entropy' || v === 'lighter' ? makeStream(v) : null),
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      live: {
+        getSlowTrader: () => slowTrader,
+        getHedgeTrader: () => hedgeTrader,
+        accountIdOf: v => `acc-${v}`,
+        hasSlowOpenOrder: async () => slowOpenOrderExists,
+        fetchSlowFillsWindow: async () => ({ fills: [], complete: true, truncated: false, pages: 1, error: null }),
+        readSlowPosition: async () => ({ qty: slowPosQty, at: nowMs }),
+        readHedgePosition: async () => ({ qty: hedgePosQty, at: nowMs }),
+        readHedgeShardPositions: async () => {
+          shardReads.push(nowMs);
+          return shardMapResult;
+        },
+        hedgeMaxSlippageBps: 35,
+      },
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 1.5,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => ({ bid: 200.18, ask: 200.26, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }),
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY' }),
+        streamAliveAt: t => t,
+        status: () => ({ catalogAt: nowMs, catalogOkAt: nowMs, catalogError: null, connected: true, lastMessageAt: nowMs, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1 }) as never,
+      },
+      onConfigOrStateChanged: () => {},
+    });
+    mk.rebuildCandidates();
+    try {
+      const pairKey = 'lighter:NVDA|entropy:NVDA';
+      mk.updateConfig({
+        on: true,
+        mode: 'live',
+        pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0.5, bboClip: true } },
+      });
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 1);
+      const ord1 = aloPlaced[0]!;
+      const cloid1 = cloidOf(ord1.clientId).toLowerCase();
+
+      // (a) 慢腿部分成交 1.00 股（!slowTerminal，仍在簿 resting），快腿 IOC 连续 4 次 0 成交锁入 attention
+      cancelUnknown = true; // 保持慢腿撤单后仍未终结以测试 !slowTerminal 门禁
+      slowOpenOrderExists = true;
+      slowPosQty = 1.0;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9001, oid: 9101, cloid: cloid1, coin: 'io:NVDA', px: String(ord1.limit), sz: '1.00', side: 'B', time: nowMs + 10, dir: 'Open Long', startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      assert.equal(hedgePlaced.length, 4, '快腿 IOC 达到 LIVE_HEDGE_MAX_RETRIES=4 次后立即停发转 attention');
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey));
+      for (const h of hedgePlaced) {
+        // 最佳买价 200.25，最大允许滑点 35 + 4*20 = 115 bps -> 卖单最低限价 >= 200.25 * (1 - 0.0115) ≈ 197.94
+        assert.ok(h.limit >= 197.90, `快腿保护限价 ${h.limit} 不得无界滑点膨胀`);
+      }
+
+      // 连续推送 15 次盘口与定时器 tick：严禁重入补发任何新 IOC 单，且同对在簿 role='open' 慢腿挂单必须被自动发起撤单！
+      for (let i = 0; i < 15; i++) {
+        nowMs += 200;
+        books.entropy = makeDepth(199.90, 200.00, nowMs);
+        books.lighter = makeDepth(200.25, 200.35, nowMs);
+        mk.onBinanceTick('NVDAUSDT', { bid: 200.18, ask: 200.26, bidQty: 40, askQty: 10, at: nowMs, src: nowMs - 5 }, nowMs);
+        mk.tick(nowMs);
+        await mk.waitLiveIdle();
+      }
+      assert.equal(hedgePlaced.length, 4, '锁入 attention / 达重试上限后任意后续 tick 严禁重入发单');
+      assert.ok(canceledCloids.includes(ord1.clientId), '进入 attention 后必须自动撤回同对在簿 role=open 慢腿挂单');
+
+      // (b1) 慢腿尚未终结（!ord.slowTerminal）时，即使操作员手动平清双腿（0/0），clearLiveAttention 也必须 409 拒绝！
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
+      );
+
+      // (b2) 慢腿本地查单终结，但远端活跃挂单列表仍见原单（hasSlowOpenOrder=true）时必须 409 拒绝！
+      cancelUnknown = false;
+      nowMs += 2_000;
+      await mk.reconcileLive();
+      await mk.waitLiveIdle();
+      // 注：reconcileSingleLiveOrder 在 !slowTerminal -> terminal 时仍保留 cumFilledQty=1 > hedgedQty=0，不删除订单
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'slow_order_open_or_unverified',
+      );
+
+      // (b3) 远端确认无慢腿挂单且双腿实仓 0/0 后，clearLiveAttention 放行并结清 ord.hedgedQty = ord.cumFilledQty；后续 tick 零补发！
+      slowOpenOrderExists = false;
+      await mk.clearLiveAttention(pairKey);
+      assert.equal(mk.view({ touch: false }).activeOrders.length, 0, '结清后残余部分成交单必须收口出队');
+      for (let i = 0; i < 5; i++) {
+        nowMs += 300;
+        mk.tick(nowMs);
+        await mk.waitLiveIdle();
+      }
+      assert.equal(hedgePlaced.length, 4, 'clearLiveAttention 结清后不得向已平清账户补发裸 IOC 单');
+
+      // (b4) 未满场所 ORDER_EXPIRY_MS 的 unknown 快腿委托严禁被 clearLiveAttention 提前抹除！
+      hedgeMode = 'unknown';
+      nowMs += 5_000;
+      books.entropy = makeDepth(199.90, 200.00, nowMs);
+      books.lighter = makeDepth(200.25, 200.35, nowMs);
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      const ord2 = aloPlaced[aloPlaced.length - 1]!;
+      slowPosQty = ord2.qty;
+      hedgePosQty = -ord2.qty;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9002, oid: 9102, cloid: cloidOf(ord2.clientId).toLowerCase(), coin: 'io:NVDA', px: String(ord2.limit), sz: String(ord2.qty), side: 'B', time: nowMs + 10, dir: 'Open Long', startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      assert.equal(hedgePlaced.length, 5);
+      // 尚未满 ORDER_EXPIRY_MS.lighter（仅过 1s）-> 409 inflight_hedge_unexpired！
+      nowMs += 1_000;
+      await assert.rejects(
+        () => mk.clearLiveAttention(pairKey),
+        (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'inflight_hedge_unexpired',
+      );
+      // 推进满 ORDER_EXPIRY_MS.lighter 且人工平清双腿至 0/0 后允许解除关注
+      nowMs += ORDER_EXPIRY_MS.lighter + 1_000;
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      await mk.clearLiveAttention(pairKey);
+
+      // (b5) 多分片持仓缩放解除关注时清除旧 hedgeShardQtys，下次减仓强制重读最新实盘分片（推进越过整点后 [00m..04m] UTC 冻结窗）
+      hedgeMode = 'fill';
+      nowMs += 6 * 60_000;
+      slowPosQty = 0;
+      hedgePosQty = 0;
+      books.entropy = makeDepth(199.90, 200.00, nowMs);
+      books.lighter = makeDepth(200.25, 200.35, nowMs);
+      mk.tick(nowMs);
+      await mk.waitLiveIdle();
+      assert.equal(aloPlaced.length, 3);
+      const ord3 = aloPlaced[aloPlaced.length - 1]!;
+      slowPosQty = ord3.qty;
+      hedgePosQty = -ord3.qty;
+      await mk.onHlUserFill(parseHlUserFillItem({
+        tid: 9003, oid: 9103, cloid: cloidOf(ord3.clientId).toLowerCase(), coin: 'io:NVDA', px: String(ord3.limit), sz: String(ord3.qty), side: 'B', time: nowMs + 10, dir: 'Open Long', startPosition: '0',
+      }, nowMs + 10)!);
+      await mk.waitLiveIdle();
+      assert.deepEqual(mk.positions()[0]?.hedgeShardQtys, { '101': ord3.qty });
+      // 模拟强平慢腿仅半成（0.5 * ord3.qty）、快腿 IOC 0 成交锁入 attention（保留 pos），人工外部配平至半仓并迁至分片 202
+      slowPlaceFillFraction = 0.5;
+      hedgeMode = 'miss';
+      const partialUnwind = await mk.closeLivePosition(pairKey, 'manual');
+      assert.equal(partialUnwind.ok, false);
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey), '半成残腿强平应锁入 attention');
+      const halfQty = Number((ord3.qty * 0.5).toFixed(2));
+      const shardReadsBeforeClear = shardReads.length;
+      slowPosQty = ord3.side === 'buy' ? halfQty : -halfQty;
+      hedgePosQty = -slowPosQty;
+      shardMapResult = { 202: hedgePosQty };
+      await mk.clearLiveAttention(pairKey);
+      assert.equal(mk.positions()[0]?.qty, halfQty);
+      assert.equal(mk.positions()[0]?.hedgeShardQtys, undefined, '缩放持仓后必须清除旧 hedgeShardQtys 缓存');
+      slowPlaceFillFraction = 1;
+      hedgeMode = 'fill';
+      nowMs += 2_000;
+      const finalClose = await mk.closeLivePosition(pairKey, 'manual');
+      assert.equal(finalClose.ok, true);
+      assert.ok(shardReads.length > shardReadsBeforeClear, '清除旧分片缓存后下次平仓必须重读 readHedgeShardPositions');
+      assert.equal(hedgePlaced[hedgePlaced.length - 1]?.accountIndex, 202);
+    } finally {
+      mk.close();
+    }
+  });
 });

@@ -5274,7 +5274,7 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
     const hasHlLeg = prePos.leg1Venue === 'hyperliquid-xyz' || prePos.leg2Venue === 'hyperliquid-xyz';
     const needsRemoteVerify = prePos.mode === 'live' && (
       (hasBnLeg && (Boolean(binance.readAccountSnapshot) || signal !== undefined))
-      || (hasHlLeg && signal !== undefined)
+      || (hasHlLeg && (Boolean(hlClient) || signal !== undefined))
     );
 
     if (!needsRemoteVerify) {
@@ -5345,16 +5345,17 @@ function buildEngine(options: ExDivEngineOptions, bridge?: CrossBridge) {
             hlClient.readClearinghouse(userAddr, effSignal),
             hlClient.info({ type: 'frontendOpenOrders', user: userAddr, dex: 'xyz' }, effSignal),
           ]);
-          if (Array.isArray(rawOpen)) {
-            const openHit = rawOpen.filter(item => {
-              const coin = typeof (item as { coin?: unknown })?.coin === 'string'
-                ? normalizeHlCoin((item as { coin: string }).coin)
-                : '';
-              return coin !== '' && hlCoins.has(coin);
-            });
-            if (openHit.length > 0) {
-              throw new ContractError(409, 'remote_open_orders', `Hyperliquid 远端仍有 ${openHit.length} 笔活动挂单，请先撤单后再解除异常`);
-            }
+          if (!Array.isArray(rawOpen)) {
+            throw new ContractError(503, 'remote_position_unavailable', 'Hyperliquid 活动挂单返回格式异常，拒绝盲目解除实盘异常');
+          }
+          const openHit = rawOpen.filter(item => {
+            const coin = typeof (item as { coin?: unknown })?.coin === 'string'
+              ? normalizeHlCoin((item as { coin: string }).coin)
+              : '';
+            return coin !== '' && hlCoins.has(coin);
+          });
+          if (openHit.length > 0) {
+            throw new ContractError(409, 'remote_open_orders', `Hyperliquid 远端仍有 ${openHit.length} 笔活动挂单，请先撤单后再解除异常`);
           }
           for (const leg of hlLegs) {
             const targetCoin = normalizeHlCoin(leg.symbol);

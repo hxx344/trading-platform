@@ -52,7 +52,8 @@ import {
   validateWalletSetupDraft,
   VAULT_TX_KIND_LABELS,
 } from './apyx-exec-form.ts';
-import { Callout, TableEmpty } from './StateViews.tsx';
+import { LazyBoundary } from './LazyBoundary.tsx';
+import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 
 const ApyxVaultDeployPanel = lazy(() => import('./ApyxVaultDeployPanel.tsx'));
 const ApyxVaultDeployGuide = lazy(() => import('./ApyxVaultDeployPanel.tsx').then(m => ({ default: m.ApyxVaultDeployGuide })));
@@ -832,31 +833,33 @@ export function ApyxWalletTab({
             ) : null}
 
             {setupMode === 'deploy' ? (
-              <Suspense fallback={null}>
-                <ApyxVaultDeployPanel
-                  kind="cow"
-                  operatorPrivateKey={deployOperatorKey}
-                  onOperatorPrivateKeyChange={setDeployOperatorKey}
-                  onRegenerateOperatorKey={handleRegenerateDeployKey}
-                  customKeyMode={deployCustomKeyMode}
-                  onCustomKeyModeChange={setDeployCustomKeyMode}
-                  rpcUrl={deployRpcUrl}
-                  onRpcUrlChange={setDeployRpcUrl}
-                  disabled={busy}
-                  knownOperators={knownOperators}
-                  otherModuleOperators={otherModuleOperators}
-                  autoBind={autoBind}
-                  onRetryBind={() => {
-                    const last = lastDeployedRef.current;
-                    if (last) void runAutoBind(last.result, last.profileFile);
-                  }}
-                  onSwitchToManualBind={switchFromDeployToManualBind}
-                  anchorCr={state.anchor.anchorCr}
-                  apyVaultRate={apyVaultRate}
-                  onDeployed={applyDeployedVault}
-                />
-                <ApyxVaultDeployGuide kind="cow" />
-              </Suspense>
+              <LazyBoundary what="金库一键部署面板" className="panel-note err">
+                <Suspense fallback={<StatePanel kind="loading" title="正在加载一键部署组件…" />}>
+                  <ApyxVaultDeployPanel
+                    kind="cow"
+                    operatorPrivateKey={deployOperatorKey}
+                    onOperatorPrivateKeyChange={setDeployOperatorKey}
+                    onRegenerateOperatorKey={handleRegenerateDeployKey}
+                    customKeyMode={deployCustomKeyMode}
+                    onCustomKeyModeChange={setDeployCustomKeyMode}
+                    rpcUrl={deployRpcUrl}
+                    onRpcUrlChange={setDeployRpcUrl}
+                    disabled={busy}
+                    knownOperators={knownOperators}
+                    otherModuleOperators={otherModuleOperators}
+                    autoBind={autoBind}
+                    onRetryBind={() => {
+                      const last = lastDeployedRef.current;
+                      if (last) void runAutoBind(last.result, last.profileFile);
+                    }}
+                    onSwitchToManualBind={switchFromDeployToManualBind}
+                    anchorCr={state.anchor.anchorCr}
+                    apyVaultRate={apyVaultRate}
+                    onDeployed={applyDeployedVault}
+                  />
+                  <ApyxVaultDeployGuide kind="cow" />
+                </Suspense>
+              </LazyBoundary>
             ) : <>
               <div className="apyx-subcard" aria-label="导入 profile.json">
                 <div className="apyx-subcard-head">

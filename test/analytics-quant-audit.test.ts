@@ -480,4 +480,17 @@ test('P2-22：归因底栏主合计行仅聚合 netPnlUsd !== null 同集合模�
     report.totals.netPnlUsd,
   );
   assert.ok(report.totals.notes.some(n => n.includes('exdiv-arb') && n.includes('crossex')));
+
+  // #105 P3: annualizedIntervalStats 防御过滤 days <= 0 / NaN 区间，绝不产生 NaN / Infinity
+  const { annualizedIntervalStats } = await import('../src/service/analytics/portfolio-metrics.ts');
+  const guarded = annualizedIntervalStats([
+    { ret: 0.02, days: 0 },
+    { ret: -0.01, days: -3 },
+    { ret: Number.NaN, days: 1 },
+    { ret: 0.01, days: 1 },
+    { ret: -0.005, days: 1 },
+    { ret: 0.015, days: 1 },
+  ]);
+  assert.ok(guarded.sharpeRatio !== null && Number.isFinite(guarded.sharpeRatio));
+  assert.ok(guarded.sortinoRatio !== null && Number.isFinite(guarded.sortinoRatio));
 });

@@ -573,6 +573,51 @@ test('P1-2 & P2-4 除息双子库 L205 独立 subOwner 互锁（禁止自豁免�
   remotePositions = [];
   const closed = await engine.dismissPosition(attnPos.id, 'req-dis-ok', 'sess-1', '已核实平清', new AbortController().signal);
   assert.equal(closed.status, 'closed');
+
+  // #106 P2: HL XYZ 实盘持仓在不传 signal 时同样默认启用 needsRemoteVerify，且 frontendOpenOrders 返回非数组畸形载荷时 fail-closed 抛 503
+  let hlOpenPayload: unknown = { malformed: true };
+  const hlAddr = '0x' + '33'.repeat(20);
+  const hlKey = '0x' + '44'.repeat(32);
+  const hlAgent = (await import('../src/core/secp256k1.ts')).addressOf(hlKey).toLowerCase();
+  const hlClientFailClosed = {
+    async info(body: { type: string; user?: string }) {
+      if (body.type === 'userRole') {
+        return String(body.user).toLowerCase() === hlAgent ? { role: 'agent', data: { user: hlAddr } } : { role: 'user' };
+      }
+      if (body.type === 'extraAgents') {
+        return [{ address: hlAgent, validUntil: clock + 86_400_000 }];
+      }
+      if (body.type === 'frontendOpenOrders') return hlOpenPayload;
+      return [];
+    },
+    async placeIocOrder() { return { outcome: 'rejected' as const, filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'noop' }; },
+    async reconcileOrder() { return { outcome: 'canceled' as const, filledQty: '0', avgPrice: null, remoteOrderId: null, error: null }; },
+    async cancelByCloid() { return true; },
+    async readClearinghouse() { return { accountValueUsd: 1000, withdrawableUsd: 1000, positions: [] }; },
+  };
+  const hlDir = mkdtempSync(join(tmpdir(), 'tp-l205-hl-dismiss-'));
+  const hlStore = openExDivStore(hlDir, () => clock);
+  t.after(() => { hlStore.close(); rmSync(hlDir, { recursive: true, force: true }); });
+  const hlAccounts = createExDivAccounts({ dataDir: hlDir, hlClient: hlClientFailClosed, now: () => clock });
+  await hlAccounts.saveHyperliquidXyz({ address: hlAddr, privateKey: hlKey }, new AbortController().signal);
+  const hlEngine = createExDivEngine({ store: hlStore, feed, accounts: hlAccounts, hlClient: hlClientFailClosed, now: () => clock });
+  const hlAttnPos: ExDivPosition = {
+    ...attnPos,
+    id: 'pos-hl-attn-1',
+    leg1Venue: 'hyperliquid-xyz',
+    leg1Symbol: 'xyz:NVDA',
+    leg2Venue: 'hyperliquid-xyz',
+    leg2Symbol: 'xyz:TSLA',
+  };
+  hlStore.upsertPosition(hlAttnPos);
+  await assert.rejects(
+    Promise.resolve(hlEngine.dismissPosition(hlAttnPos.id, 'req-hl-bad-json', 'sess-1', '无 signal 调用')),
+    (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'remote_position_unavailable',
+  );
+  assert.equal(hlStore.getPosition(hlAttnPos.id)?.status, 'attention');
+  hlOpenPayload = [];
+  const hlClosed = await hlEngine.dismissPosition(hlAttnPos.id, 'req-hl-ok', 'sess-1', '无 signal 正常核清');
+  assert.equal(hlClosed.status, 'closed');
 });
 
 test('Infra P1-4：disabledModules 关闭 oil 时透传 configuredOilAccounts 保持 OKX/Binance L205 与降级/遗留围栏，且禁止停用凭据开新仓', async t => {

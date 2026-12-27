@@ -576,10 +576,12 @@ export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {
     busy: () => (externalArb?.isRunning() ? ['外部与链上套利同步任务正在运行，请等待同步完成后再停用绩效归因模块'] : []),
     async drainClose() {
       closed = true;
+      invalidateViews();
       if (externalArb) await externalArb.drainClose();
     },
     close() {
       closed = true;
+      invalidateViews();
       externalArb?.close();
     },
   };

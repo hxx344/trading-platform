@@ -1186,3 +1186,191 @@ test('P2-7: supportsQuote 9 所显式稳定币白名单拦截反向与异计价�
   const kept = filterCatalogRows(catalogRows).map(item => item.symbol).sort();
   assert.deepEqual(kept, [...allowed].sort());
 });
+
+test('#106 P1: 旧版 KORU FOK submit 与 executeRebalance 在已见证据下遇 OrderRejected 均落盘 conflict=true 开放 120s handoff-conflict 恢复口', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_760_100_000_000 });
+  const koruPair = LEGACY_OKX_PAIR;
+
+  // 1) 旧版 KORU FOK submit (execution.ts)：place 在途期间 state() 观测到窗口内无号未决候选，随后 place 返回 400 OrderRejected -> pendingConflict=true & conflictHandoffAfter !== null
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-cx-106-p1-fok-'));
+    const placeInFlight = signal();
+    const releasePlace = signal();
+    let candidateTrades: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const u = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && u.pathname.endsWith('/crossex/accounts')) {
+        return Response.json({
+          user_id: '42',
+          account_mode: 'CROSS_EXCHANGE',
+          position_mode: 'SINGLE',
+          exchange_type: 'CROSSEX',
+          available_margin: '100000',
+          margin_balance: '100000',
+          initial_margin: '0',
+          maintenance_margin: '0',
+          initial_margin_rate: '0',
+          maintenance_margin_rate: '0',
+        });
+      }
+      if (method === 'GET' && u.pathname.endsWith('/crossex/positions/leverage')) {
+        return Response.json({ GATE_FUTURE_KORU_USDT: '20', BINANCE_FUTURE_KORU_USDT: '20', OKX_FUTURE_KORU_USDT: '20' });
+      }
+      if (method === 'GET' && (u.pathname.endsWith('/crossex/positions') || u.pathname.endsWith('/crossex/open_orders') || u.pathname.endsWith('/crossex/history_orders'))) {
+        return Response.json([]);
+      }
+      if (method === 'GET' && u.pathname.includes('/crossex/orders/')) {
+        return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
+      }
+      if (method === 'GET' && u.pathname.endsWith('/crossex/history_trades')) {
+        return Response.json(candidateTrades);
+      }
+      if (method === 'POST' && u.pathname.endsWith('/crossex/orders')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, string>;
+        const nowMs = Date.now();
+        candidateTrades = [{
+          user_id: '42',
+          order_id: '99101',
+          transaction_id: '99201',
+          text: '',
+          symbol: body.symbol,
+          exchange_type: body.symbol.split('_FUTURE_')[0],
+          side: body.side,
+          qty: body.qty,
+          price: body.price,
+          create_time: String(nowMs),
+        }];
+        placeInFlight.release();
+        await releasePlace.ready;
+        return Response.json({ label: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR', message: 'FOK rejected' }, { status: 400 });
+      }
+      throw new Error(`unexpected request: ${method} ${u.toString()}`);
+    };
+
+    const svc = openCrossEx({
+      dir,
+      assertWriter() {},
+      now: () => Date.now(),
+      pause: async ms => { t.mock.timers.tick(ms); },
+      holdLocks: async () => ({ release() {} }),
+      autoResume: false,
+      market: {
+        async read() {
+          const nowMs = Date.now();
+          return {
+            gate: quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', nowMs),
+            short: quoteOf('OKX', 'OKX_FUTURE_KORU_USDT', '101', nowMs),
+          };
+        },
+        async readQuote(venue) {
+          const nowMs = Date.now();
+          return venue === 'GATE'
+            ? quoteOf('GATE', 'GATE_FUTURE_KORU_USDT', '100', nowMs)
+            : quoteOf('OKX', 'OKX_FUTURE_KORU_USDT', '101', nowMs);
+        },
+      },
+      clientFactory: (creds, _f, beforeSubmit, expectedUid, _socket, tracked) => {
+        const { openMaker: _ws, openAdl: _adl, ...rest } = createClient(
+          creds, fetchMock, beforeSubmit, expectedUid, () => { throw new Error('no-ws'); }, tracked,
+        );
+        return { ...rest, subscribe: async () => () => {} };
+      },
+    });
+    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+
+    const init = await svc.state('OKX', 'tester', { pair: koruPair });
+    await svc.command('setup', {
+      confirm: true, requestId: 'p1-fok-setup', bindingVersion: init.bindingVersion,
+      credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+    }, 'tester');
+    const prev = await svc.preview(makePlan(koruPair, { mode: 'fok', short: 'OKX', qty: '2', slice: '1', intervalSec: 5 }), 'tester');
+    await svc.command('start', {
+      confirm: true, requestId: 'p1-fok-start', previewId: prev.previewId, mode: 'fok',
+    }, 'tester');
+
+    const tickRun = svc.tick();
+    await placeInFlight.ready;
+    await svc.state('OKX', 'tester', { pair: koruPair });
+    candidateTrades = [];
+    releasePlace.release();
+    await tickRun;
+
+    const stAfter = await svc.state('OKX', 'tester', { pair: koruPair });
+    assert.ok(stAfter.job?.pending, '冲突拒单必须保留原 pending 严禁清空');
+    assert.equal(stAfter.pendingConflict, true, 'execution.ts FOK 拒单与候选证据冲突时必须置 pendingConflict=true');
+    assert.ok(typeof stAfter.conflictHandoffAfter === 'number' && stAfter.conflictHandoffAfter > Date.now(), '必须开放 120s handoff-conflict 恢复口');
+  }
+
+  // 2) executeRebalance (rebalance.ts)：place 在途已见证据（evidenceSeen=true 且无 unbound candidate）后遇 OrderRejected -> rebalance.pending.conflict=true & rebalanceConflictHandoffAfter !== null
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-cx-106-p1-reb-'));
+    const { openLedger } = await import('../src/crossex/ledger.ts');
+    const { setOwnedSymbol } = await import('../src/crossex/pair.ts');
+    const { privateReads } = await import('../src/crossex/evidence.ts');
+    const {
+      DEFAULT_REBALANCE_CONFIG,
+      emptyRebalanceState,
+      executeRebalance,
+      rebalanceAbsentAfter,
+      rebalanceConflictHandoffAfter,
+    } = await import('../src/crossex/rebalance.ts');
+    const genPair = parsePairConfig({
+      id: 'btc-eth-reb-p1',
+      legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+      legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_BTC_USDT', side: 'SHORT' },
+      ratioMode: 'qty',
+      ratio: '1',
+    });
+    let rebClock = 1_760_200_000_000;
+    const book = openLedger(dir, () => {}, undefined, () => rebClock);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const livePos = { GATE_FUTURE_BTC_USDT: '10', BINANCE_FUTURE_BTC_USDT: '-6' };
+    const mkt = () => ({
+      gate: quoteOf('GATE', 'GATE_FUTURE_BTC_USDT', '100', rebClock),
+      short: quoteOf('BINANCE', 'BINANCE_FUTURE_BTC_USDT', '100', rebClock),
+    });
+    book.update(s => {
+      s.binding = { uid: '42', fingerprint: 'fp' };
+      s.activePair = genPair;
+      setOwnedSymbol(s, 'GATE_FUTURE_BTC_USDT', '10');
+      setOwnedSymbol(s, 'BINANCE_FUTURE_BTC_USDT', '-6');
+      s.rebalance = {
+        ...emptyRebalanceState(),
+        config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'interval', intervalMin: 5, minDeltaUsd: 100, minDriftPct: 1 },
+      };
+    });
+
+    const rt = {
+      book,
+      market: { async read() { return mkt(); }, async readPair() { return mkt(); } },
+      client: () => ({
+        async account() { return accountOf(rebClock, { positionsBySymbol: { ...livePos } }); },
+        async history() { return { orders: [], trades: [] }; },
+        async place(_intent: Intent, watch?: { record(rows: Array<Record<string, unknown>>): void }) {
+          // 模拟发单在途已观测到证据（置 evidenceSeen=true，conflict 仍为 false），随后回包抛 OrderRejected
+          watch?.record([{}]);
+          rebClock += 500;
+          throw new OrderRejected('gateway late reject', false);
+        },
+        async lookup() { return null; },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      now: () => rebClock,
+      pause: async () => {},
+      stopping: () => false,
+      reads: privateReads(book),
+      prepareMaker: async () => undefined,
+      cancelMaker: async () => {},
+    };
+
+    await assert.rejects(executeRebalance(rt, genPair, { auto: true }), /委托拒绝与已见证据不符/);
+    const rebPending = book.state.rebalance?.pending;
+    assert.ok(rebPending, '调仓冲突拒单必须保留 pending');
+    assert.equal(rebPending.evidenceSeen, true);
+    assert.equal(rebPending.conflict, true, 'executeRebalance 拒单与已见证据冲突时必须落盘 conflict=true');
+    assert.equal(rebalanceAbsentAfter(book.state), null, '有证据时 absentAfter 保持 null');
+    assert.equal(rebalanceConflictHandoffAfter(book.state), rebClock + 120_000, '必须开放调仓 120s handoff-conflict 恢复口，消除永久死锁');
+  }
+});

@@ -271,8 +271,10 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
-        if (book.state.orderEvidence || book.state.pendingId ||
+        if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
+            book.evidence.pendingIdentityConflict || book.evidence.pendingConflict ||
             (hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) && splitOpenPlan(book.state.job!.plan) && DUAL_FOK_FIRST.test(intent.text))) {
+          if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }
         book.update(s => {

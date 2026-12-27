@@ -69,7 +69,8 @@ export interface AnnualizedIntervalStats {
  * 下行日方差 = Σ_{R_i<0} R_i² / k_i / m。k_i 全为 1 时与逐日样本公式完全一致；跨多日区间不会把 k 日收益当 1 个日样本放大 √k 倍。
  */
 export function annualizedIntervalStats(intervals: ReadonlyArray<{ ret: number; days: number }>): AnnualizedIntervalStats {
-  const m = intervals.length;
+  const valid = intervals.filter(it => Number.isFinite(it.ret) && Number.isFinite(it.days) && it.days > 0);
+  const m = valid.length;
   const notes: string[] = [];
   if (m < MIN_ANNUALIZED_SAMPLES) {
     notes.push(`有效日收益样本不足（当前 ${m} 个，至少需要 ${MIN_ANNUALIZED_SAMPLES} 个有效日收益点）`);
@@ -77,14 +78,14 @@ export function annualizedIntervalStats(intervals: ReadonlyArray<{ ret: number; 
   }
   let totalRet = 0;
   let totalDays = 0;
-  for (const it of intervals) {
+  for (const it of valid) {
     totalRet += it.ret;
     totalDays += it.days;
   }
   const mean = totalRet / totalDays;
   let sqDiff = 0;
   let downsideSq = 0;
-  for (const it of intervals) {
+  for (const it of valid) {
     const diff = it.ret - it.days * mean;
     sqDiff += (diff * diff) / it.days;
     if (it.ret < 0) downsideSq += (it.ret * it.ret) / it.days;

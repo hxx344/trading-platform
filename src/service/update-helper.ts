@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { assertNonRootOwner, sweepStaleTaken, takeHandoff } from './take-handoff.ts';
+import { assertNonRootOwner, sweepStaleTaken, takeHandoff, type SweepStaleTakenOptions } from './take-handoff.ts';
 import {
   RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
   compareVersions, parseUpdateRequest, readInstalledVersion, writeHandoff,
@@ -88,10 +88,13 @@ function writeResult(dir: string, result: UpdateResult, owner: Owner): void {
  * Takes the pending request as root: only a plain file of the service account with one link, small enough, is read.
  * It is removed either way, so a bad one is answered once and not taken again.
  */
-export function takeUpdateRequest(dir: string, owner: { uid: number }): UpdateRequest | { invalid: string } | null {
+export function takeUpdateRequest(dir: string, owner: { uid: number; gid?: number }, options?: SweepStaleTakenOptions): UpdateRequest | { invalid: string } | null {
   const path = join(dir, UPDATE_REQUEST_FILE);
+  const sweepOpts: SweepStaleTakenOptions | undefined = owner.gid !== undefined
+    ? { ...options, owner: options?.owner ?? { uid: owner.uid, gid: owner.gid } }
+    : options;
   let text: string | null;
-  try { text = takeHandoff(path, UPDATE_REQUEST_MAX_BYTES, owner.uid); }
+  try { text = takeHandoff(path, UPDATE_REQUEST_MAX_BYTES, owner.uid, sweepOpts); }
   catch (error) { return { invalid: message(error) }; }
   if (text === null) return null;
   try { return parseUpdateRequest(JSON.parse(text)); }
@@ -204,7 +207,7 @@ export function recoverUpdateHelper(options: {
   checkHandoffDir(dir);
   const owner = requestOwner ?? readOwner(dataDir);
   assertNonRootOwner(owner, requestOwner ? '更新请求账户' : dataDir, currentUid);
-  sweepStaleTaken(dir, { now: now() });
+  sweepStaleTaken(dir, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   return recoverUpdate(dir, appDir, owner, now());
 }
 
@@ -215,9 +218,9 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
   checkHandoffDir(dir);
   const owner = options.requestOwner ?? readOwner(dataDir);
   assertNonRootOwner(owner, options.requestOwner ? '更新请求账户' : dataDir, currentUid);
-  sweepStaleTaken(dir, { now: now() });
+  sweepStaleTaken(dir, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   if (recoverUpdate(dir, appDir, owner, now())) log('上一次更新没有正常结束，已标为中断');
-  const request = takeUpdateRequest(dir, owner);
+  const request = takeUpdateRequest(dir, owner, { now: now(), owner, ...(currentUid !== undefined ? { currentUid } : {}) });
   if (!request) return false;
   const startedAt = now();
   const answer = (fields: Partial<UpdateResult> & Pick<UpdateResult, 'phase' | 'message'>): UpdateResult => {

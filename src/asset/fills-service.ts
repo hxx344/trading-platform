@@ -155,14 +155,22 @@ export function createFillsService(options: FillsServiceOptions = {}) {
       return stored;
     } catch { return null; }
   }
+  function expireFutureSnapshot(entry: Entry, tick: number) {
+    if (entry.scope.status !== 'live' || !entry.scope.fetchedAt || Date.parse(entry.scope.fetchedAt) <= tick) return;
+    // 只在 live 转 stale 时重排一次。失败后的退避仍然有效，历史记录与交易所时间偏差规则不变。
+    entry.scope.status = 'stale';
+    entry.retryAt = tick;
+    entry.snapshotHealthy = false;
+  }
   function hydrate(entry: Entry, stored: Stored) {
     const tick = now();
     entry.raw = stored.raw; entry.scope = { ...stored.scope, label: entry.scope.label };
     entry.retryAt = Math.min(stored.retryAt, tick + TTL); entry.cursor = stored.cursor;
     entry.historyCursor = stored.historyCursor === undefined ? stored.cursor : stored.historyCursor;
-    if (stored.snapshotOkAt !== undefined && tick - stored.snapshotOkAt < IDLE) {
+    if (stored.snapshotOkAt !== undefined && tick >= stored.snapshotOkAt && tick - stored.snapshotOkAt < IDLE) {
       entry.snapshotOkAt = stored.snapshotOkAt; entry.snapshotHealthy = stored.snapshotHealthy;
     }
+    expireFutureSnapshot(entry, tick);
     entry.cacheInvalidated = false;
   }
   function restoreVerified(database: DatabaseSource, account: string, entry: Entry) {
@@ -214,8 +222,10 @@ export function createFillsService(options: FillsServiceOptions = {}) {
     if (account.exchange !== 'binance' || !['um', 'pm-um', 'cm', 'pm-cm'].includes(scope)) return false;
     const own = entries.get(cacheKey(account.key, market, scope.startsWith('pm-') ? 'pm-um' : 'um'));
     const other = entries.get(cacheKey(account.key, market, scope.startsWith('pm-') ? 'um' : 'pm-um'));
-    return !(own?.revision === revision && own.snapshotOkAt !== undefined)
-      && other?.revision === revision && other.snapshotHealthy === true && other.snapshotOkAt !== undefined && now() - other.snapshotOkAt < IDLE;
+    const tick = now();
+    return !(own?.revision === revision && own.snapshotOkAt !== undefined && own.snapshotOkAt <= tick)
+      && other?.revision === revision && other.snapshotHealthy === true && other.snapshotOkAt !== undefined
+      && other.snapshotOkAt <= tick && tick - other.snapshotOkAt < IDLE;
   }
   function refresh(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string, unseal: Unseal, automatic = false) {
     if (closed || entry.pending) return;
@@ -385,6 +395,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
             if (!entry.pending && historyPermission(database(), account.key, revision) === 'verified') {
               if (!restoreVerified(database, account.key, entry) && entry.scope.error === FILLS_PERMISSION) entry.retryAt = -Infinity;
             }
+            expireFutureSnapshot(entry, tick);
             if (!entry.pending && tick >= entry.retryAt) refresh(database, account, entry, key, unseal, entry.retryScheduled);
             else arm(database, account, entry, key, unseal);
             const scope = { ...entry.scope, refreshing: !!entry.pending || entry.retryScheduled,

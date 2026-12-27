@@ -29,6 +29,10 @@
 .ov-kpi-meta .err-text{color:var(--error)}
 .ov-kpi-link{color:var(--accent);font-size:.71875rem;font-weight:500}
 .ov-kpi-link:hover{text-decoration:underline}
+.ov-kpi-meta{row-gap:var(--space-xs)}
+.ov-margin-peak.warn{color:var(--warning)}
+.ov-margin-peak.danger{color:var(--error)}
+.ov-margin-peak span{white-space:nowrap}
 
 /* 策略健康度矩阵 */
 .ov-strategy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:var(--space-sm);padding:var(--space-md) 14px}
@@ -107,7 +111,15 @@ table.data.ov-risk-table{min-width:480px}
   .ov-filter-btn{min-height:36px;padding:4px 12px}
 }
 @media(max-width:640px){
-  .ov-kpi-grid{grid-template-columns:1fr}
+  .ov-page{gap:var(--space-md)}
+  .ov-kpi-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:var(--space-sm)}
+  .ov-kpi{padding:var(--space-sm);gap:var(--space-xs)}
+  .ov-kpi-head{flex-wrap:wrap}
+  .ov-kpi-value{font-size:1.0625rem}
+  .ov-kpi-link{display:inline-flex;align-items:center;min-height:var(--control-height)}
+  .ov-kpi-meta{gap:var(--space-xs) var(--space-sm)}
+  .ov-kpi-meta span{overflow-wrap:anywhere}
+  .ov-actions .button{min-height:var(--control-height)}
   .ov-strategy-grid{grid-template-columns:1fr}
   .ov-defi-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 }

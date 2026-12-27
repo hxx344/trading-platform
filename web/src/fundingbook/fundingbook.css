@@ -14,3 +14,10 @@
 .fb-sources{flex-wrap:wrap;gap:6px}
 .fb-cell{display:block}
 .fb-cell + .fb-cell{margin-top:4px}
+.fb-target{display:inline-flex;align-items:baseline;justify-content:space-between;gap:var(--space-xs);margin:var(--space-xs) var(--space-sm) var(--space-xs) 0;font-variant-numeric:tabular-nums}
+.fb-targets :is(td,th):first-child{position:sticky;left:0;background:var(--surface-2);border-right:1px solid var(--surface-4);min-width:6rem;max-width:8rem;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:720px){
+  .fb-targets :is(td,th):first-child{max-width:6rem}
+  .fb-targets td.wrap{width:14rem}
+  .fb-target{display:flex;margin-right:0}
+}

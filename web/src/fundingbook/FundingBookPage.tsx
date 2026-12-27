@@ -53,7 +53,7 @@ export function FundingBookPage({ tab, onExpired }: { tab: FundingBookTab; onExp
   const hint = data ? notice(data) : null;
   return <div className="vl-page" data-fundingbook>
     <header className="wb-heading"><div><h1>资金费组合</h1>
-      <p>多所多账户的资金费套利组合：在资金费高的账户做空、低的账户做多，同一标的各账户合计为零；每个账户留足安全距离，相关的标的互相对冲以腾出额度。现在只做规划与模拟盘，不下单；总览底部另有真实持仓的只读对照。</p></div>
+      <p>同一标的跨账户多空配平，按账户核对安全距离。仅规划和模拟，不下单。真实持仓在总览底部只读对照。</p></div>
       {data ? <Chips view={data} /> : null}</header>
     {data ? <nav className="vl-tabs" aria-label="资金费组合页签">
       {FUNDINGBOOK_TABS.map(item => <a key={item.id} href={fundingBookHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
@@ -85,6 +85,13 @@ function Chips({ view }: { view: StateView }) {
   </div>;
 }
 
+function FundingCashFlow({ notional, apr }: { notional: number; apr: number | null }) {
+  if (apr === null || !Number.isFinite(apr)) return <Badge tone="warn">保持 · 缺统计</Badge>;
+  const income = -notional * apr;
+  if (income === 0) return <Badge>持平</Badge>;
+  return <Badge tone={income > 0 ? 'ok' : 'warn'}>{income > 0 ? '收' : '付'} {percent(Math.abs(apr))}</Badge>;
+}
+
 function Overview({ view }: { view: StateView }) {
   const round = view.round, book = view.book;
   const profit = book && book.equity !== null ? book.equity - book.initialCapital : null;
@@ -99,16 +106,21 @@ function Overview({ view }: { view: StateView }) {
     </section>
     <section className="panel" aria-label="账户">
       <div className="panel-heading"><h2>账户</h2><span className="muted">目标仓位与安全距离 · 下限 {view.settings.safetySigma}σ</span></div>
-      {round ? <div className="vl-table"><table>
-        <thead><tr><th>账户</th><th className="num">目标权益</th><th className="num">持仓名义</th><th className="num">1 日波动金额</th><th className="num">维持保证金</th><th className="num">安全距离</th><th>目标仓位</th></tr></thead>
+      {round ? <div className="vl-table fb-targets"><table>
+        <thead><tr><th>账户</th><th>目标仓位 · 预计年化收付</th><th className="num">安全距离</th><th className="num">目标权益</th><th className="num">持仓名义</th><th className="num">1 日波动金额</th><th className="num">维持保证金</th></tr></thead>
         <tbody>{round.accounts.map(account => <tr key={account.id}>
           <td><span className="vl-symbol">{account.id}</span><small>{view.venues.find(venue => venue.id === account.venue)?.name ?? account.venue}</small></td>
+          <td className="wrap">{account.positions.length ? account.positions.map(position => (
+            <span key={position.base} className="fb-target" title={position.statsNote ?? undefined}>
+              <span>{position.notional > 0 ? '多' : '空'} {position.base} {usd(Math.abs(position.notional))}</span>
+              <FundingCashFlow notional={position.notional} apr={position.adjustedApr} />
+            </span>
+          )) : <span className="vl-dim">空仓</span>}</td>
+          <td className={`num ${account.distance !== null && account.distance < view.settings.safetySigma ? 'vl-warn' : ''}`}>{multiple(account.distance)}</td>
           <td className="num">{usd(account.equity, 2)}<small>规划前 {usd(account.equityBefore, 2)}</small></td>
           <td className="num">{usd(account.gross)}</td>
           <td className="num">{usd(account.sigma, 2)}</td>
           <td className="num">{usd(account.mm, 2)}</td>
-          <td className={`num ${account.distance !== null && account.distance < view.settings.safetySigma ? 'vl-warn' : ''}`}>{multiple(account.distance)}</td>
-          <td className="wrap">{account.positions.length ? account.positions.map(position => <span key={position.base} title={position.statsNote ?? undefined}>{position.notional > 0 ? '多' : '空'} {position.base} {usd(Math.abs(position.notional))}{position.adjustedApr === null ? <Badge tone="warn">保持 · 缺统计</Badge> : <Badge tone={-position.notional * position.adjustedApr > 0 ? 'ok' : 'warn'}>{position.notional > 0 ? '付' : '收'} {percent(position.adjustedApr)}</Badge>} </span>) : <span className="vl-dim">空仓</span>}</td>
         </tr>)}</tbody></table></div>
         : <TableEmpty>{view.roundError ? '本轮没有账户风险估算或目标仓位。已有持仓可在模拟盘查看。' : '还没有规划。启用并补齐历史后给出第一轮。'}</TableEmpty>}
       <p className="vl-note">安全距离 =（目标权益 − 维持保证金）÷ 1 日波动金额：价格朝不利方向走这么多个日标准差才触及维持保证金。1 日波动金额按账户内各标的的波动率与相关性合算，方向相反的相关标的会互相抵掉。</p>

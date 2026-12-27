@@ -10,7 +10,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { clock, stamp } from '../labels.ts';
+import { stamp } from '../labels.ts';
 import {
   effectiveL205,
   effectiveOverallLevel,
@@ -71,7 +71,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
     retain: overviewRetention,
     onExpired,
   });
-  const { data, status, error, receivedAt, refresh } = res;
+  const { data, status, error, refresh } = res;
 
   const [abnormalOnly, setAbnormalOnly] = useState(false);
   const prevNonceRef = useRef(refreshNonce);
@@ -136,29 +136,20 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
     [data],
   );
 
-  const worstMargin = useMemo(() => {
-    if (!data || data.risk.venueMargins.length === 0) return null;
-    const measurable = data.risk.venueMargins.filter(
-      m => m.maintMarginRatePct !== null || m.marginUsagePct !== null,
-    );
-    if (measurable.length === 0) return null;
-    const rank = { normal: 0, warn: 1, danger: 2 };
-    let worst = measurable[0]!;
-    for (let i = 1; i < measurable.length; i++) {
-      const item = measurable[i]!;
-      const better =
-        rank[item.level] - rank[worst.level]
-        || (item.maintMarginRatePct ?? -1) - (worst.maintMarginRatePct ?? -1)
-        || (item.marginUsagePct ?? -1) - (worst.marginUsagePct ?? -1);
-      if (better > 0) worst = item;
+  const marginSummary = useMemo(() => {
+    const rows = data?.risk.venueMargins ?? [];
+    const fresh = rows.filter(m => !m.stale && !m.error && !m.permissionDenied);
+    function highest(key: 'maintMarginRatePct' | 'marginUsagePct') {
+      return fresh.reduce<(typeof rows)[number] | null>((best, row) =>
+        row[key] !== null && (!best || row[key] > best[key]!) ? row : best, null);
     }
-    return worst;
+    return { maintenance: highest('maintMarginRatePct'), usage: highest('marginUsagePct'), stale: rows.filter(m => m.stale).length };
   }, [data]);
 
   const marginProblemCount = useMemo(() => {
     if (!data) return 0;
     return data.risk.venueMargins.filter(
-      m => m.permissionDenied || (Boolean(m.error) && m.maintMarginRatePct === null && m.marginUsagePct === null),
+      m => m.permissionDenied || Boolean(m.error),
     ).length;
   }, [data]);
 
@@ -193,7 +184,9 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   }
 
   const { asset, strategySummary, strategies, risk, alerts, killSwitch } = data;
-  const missingCrossExPrice = risk.dataQuality.missingSources.includes('CrossEx 持仓参考价');
+  const incompleteExposure = risk.dataQuality.partial || risk.symbolExposures.some(row => row.partial);
+  const historyUnavailable = !killSwitch.available || Boolean(killSwitch.storeError);
+  const incompleteLevel = overallLevel === 'normal' && (historyUnavailable || !alerts.available || incompleteExposure);
   const effectiveL205View = l205!;
   const dailyTone = asset.dailyChangeUsd === null ? '' : asset.dailyChangeUsd > 0 ? 'up' : asset.dailyChangeUsd < 0 ? 'down' : '';
   const previous = status !== 'ready' || !!res.cached;
@@ -201,7 +194,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   const stratCardTone = strategySummary.error > 0 || strategySummary.attention > 0 || strategySummary.attentionTotal > 0
     ? 'danger' : strategySummary.paused > 0 || strategySummary.pendingTotal > 0 ? 'warn' : '';
   const alertCardTone = alerts.unackedCounts.p0 > 0 || effectiveL205View.conflictCount > 0 || effectiveL205View.failClosed
-    ? 'danger' : alerts.unackedCounts.p1 > 0 || effectiveL205View.degradedProviderCount > 0 ? 'warn' : '';
+    ? 'danger' : !alerts.available || alerts.unackedCounts.p1 > 0 || effectiveL205View.degradedProviderCount > 0 ? 'warn' : '';
   const lastUnresolvedKs = killSwitch.lastEvent && !killSwitch.lastEvent.allConfirmedStopped ? killSwitch.lastEvent : null;
 
   return (
@@ -210,12 +203,12 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
         <div className="ov-title-group">
           <div className="ov-title-row">
             <h1>全平台总览驾驶舱</h1>
-            <span className={`ov-pill ${overallLevel}`} data-overview-level={overallLevel}>
-              {previous ? '上次水位' : '全平台水位'}：{RISK_LEVEL_LABELS[overallLevel]}
+            <span className={`ov-pill ${incompleteLevel ? 'warn' : overallLevel}`} data-overview-level={overallLevel}>
+              {previous ? '上次水位' : '全平台水位'}：{incompleteLevel ? '来源待核' : RISK_LEVEL_LABELS[overallLevel]}
             </span>
           </div>
           <p className="ov-subtitle">
-            {previous ? '上次快照 · ' + stamp(data.generatedAt) : '本地缓存只读快照（0 外网阻塞） · 更新于 ' + clock(receivedAt ?? data.generatedAt)}
+            {previous ? '上次快照 · ' : '只读快照 · '}{stamp(data.generatedAt)}
             {status === 'error' || status === 'offline'
               ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）`
               : res.cached || (status === 'loading' && !res.resuming)
@@ -275,7 +268,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
       <div className="ov-kpi-grid" data-overview-kpis="">
         <article className={`ov-kpi ${assetCardTone}`}>
           <div className="ov-kpi-head">
-            <span className="ov-kpi-head-label"><Wallet size={14} aria-hidden="true" />全平台资产净值</span>
+            <span className="ov-kpi-head-label"><Wallet size={14} aria-hidden="true" />资产净值</span>
             <a className="ov-kpi-link" href="#/asset">资产账本</a>
           </div>
           <div className="ov-kpi-value">{asset.available && asset.imported ? formatUsd(asset.totalUsd) : '—'}</div>
@@ -290,7 +283,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                   日变动 {formatSignedUsd(asset.dailyChangeUsd)}
                   {asset.dailyChangePct !== null ? ` (${formatSignedPct(asset.dailyChangePct)})` : ''}
                 </span>
-                {asset.stale ? <span className="warn-text">· {asset.staleReason ?? '数据陈旧'}</span> : <span>· {previous ? '上次快照' : '快照正常'}</span>}
+                {asset.stale ? <span className="warn-text">{asset.staleReason ?? '数据陈旧'}</span> : <span>{previous ? '上次快照' : '快照正常'}</span>}
               </>
             )}
           </div>
@@ -298,14 +291,13 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
         <article className={`ov-kpi ${stratCardTone}`}>
           <div className="ov-kpi-head">
-            <span className="ov-kpi-head-label"><Activity size={14} aria-hidden="true" />策略运行健康度</span>
+            <span className="ov-kpi-head-label"><Activity size={14} aria-hidden="true" />运行策略</span>
             <a className="ov-kpi-link" href="#/status">运行状态</a>
           </div>
           <div className="ov-kpi-value">
             {strategySummary.running} / {strategySummary.totalEnabled}
           </div>
           <div className="ov-kpi-meta">
-            <span>运行中 {strategySummary.running}</span>
             <span>暂停 {strategySummary.paused}</span>
             <span className={strategySummary.error > 0 ? 'err-text' : ''}>异常 {strategySummary.error}</span>
             <span className={strategySummary.attentionTotal > 0 ? 'err-text' : ''}>待人工/残腿 {strategySummary.attentionTotal}</span>
@@ -316,17 +308,15 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
         <article className={`ov-kpi ${risk.level === 'normal' ? '' : risk.level}`}>
           <div className="ov-kpi-head">
-            <span className="ov-kpi-head-label"><Scale size={14} aria-hidden="true" />跨策略总敞口与净 Delta</span>
+            <span className="ov-kpi-head-label"><Scale size={14} aria-hidden="true" />{incompleteExposure ? '已知敞口' : '总敞口'}</span>
             <span className={`ov-pill ${risk.level}`}>{RISK_LEVEL_LABELS[risk.level]}</span>
           </div>
-          <div className="ov-kpi-value">{missingCrossExPrice && !risk.symbolExposures.length ? '待估价' : formatUsd(risk.totalGrossNotionalUsd)}</div>
+          <div className="ov-kpi-value">{incompleteExposure && !risk.symbolExposures.length ? '待估价' : formatUsd(risk.totalGrossNotionalUsd)}</div>
           <div className="ov-kpi-meta">
-            <span>{missingCrossExPrice ? '净 Delta 待核' : '净 Delta ' + formatSignedDelta(risk.totalNetDeltaUsd)}</span>
-            {worstMargin ? (
-              <span className={worstMargin.level === 'danger' ? 'err-text' : worstMargin.level === 'warn' ? 'warn-text' : ''}>
-                · 最高保证金 {worstMargin.venue} {formatPct(worstMargin.maintMarginRatePct ?? worstMargin.marginUsagePct)}
-              </span>
-            ) : null}
+            <span>{incompleteExposure ? '净 Delta 待核' : '净 Delta ' + formatSignedDelta(risk.totalNetDeltaUsd)}</span>
+            {marginSummary.maintenance && <span className={`ov-margin-peak ${marginSummary.maintenance.level}`}>最高保证金 {marginSummary.maintenance.venue} {formatPct(marginSummary.maintenance.maintMarginRatePct)}<span>（维持率）</span></span>}
+            {marginSummary.usage && <span className={`ov-margin-peak ${marginSummary.usage.level}`}>最高占用 {marginSummary.usage.venue} {formatPct(marginSummary.usage.marginUsagePct)}</span>}
+            {marginSummary.stale > 0 && <span className="warn-text">{marginSummary.stale} 个保证金快照陈旧</span>}
             {marginProblemCount > 0 ? (
               <span className="err-text">· {marginProblemCount} 个保证金权限不足/异常</span>
             ) : null}
@@ -340,17 +330,17 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
 
         <article className={`ov-kpi ${alertCardTone}`}>
           <div className="ov-kpi-head">
-            <span className="ov-kpi-head-label"><BellRing size={14} aria-hidden="true" />待确认告警与 L205</span>
+            <span className="ov-kpi-head-label"><BellRing size={14} aria-hidden="true" />待确认告警</span>
             <a className="ov-kpi-link" href="#/feishu-alerts">告警治理</a>
           </div>
           <div className="ov-kpi-value">
-            P0 {alerts.unackedCounts.p0} · P1 {alerts.unackedCounts.p1}
+            {alerts.available ? `P0 ${alerts.unackedCounts.p0} · P1 ${alerts.unackedCounts.p1}` : '告警待核'}
           </div>
           <div className="ov-kpi-meta" data-overview-l205="">
-            <span>未确认共 {alerts.unackedCounts.total} 条</span>
+            {alerts.available && <span>未确认共 {alerts.unackedCounts.total} 条</span>}
             {effectiveL205View.available ? (
               <span className={effectiveL205View.conflictCount > 0 || effectiveL205View.failClosed ? 'err-text' : ''}>
-                · L205 冲突 {effectiveL205View.conflictCount}（占用 {effectiveL205View.claimCount}）
+                L205 冲突 {effectiveL205View.conflictCount}（占用 {effectiveL205View.claimCount}）
               </span>
             ) : (
               <span>· L205 仲裁未接入（已降级）</span>
@@ -437,7 +427,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           <header className="panel-heading">
             <h2><Scale size={15} aria-hidden="true" />跨策略分标的净 Delta（多空轧差）</h2>
             <span className="ov-panel-meta">
-              {missingCrossExPrice ? '仅含已估价持仓 · 净敞口待核'
+              {incompleteExposure ? risk.symbolExposures.length ? `已估价部分净额 ${formatSignedDelta(risk.totalNetDeltaUsd)} · 总净敞口待核` : '净敞口待核'
                 : `总名义 ${formatUsd(risk.totalGrossNotionalUsd)} · 净敞口 ${formatSignedDelta(risk.totalNetDeltaUsd)}`}
             </span>
           </header>
@@ -478,7 +468,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               </table>
             </div>
           ) : (
-            <TableEmpty>{missingCrossExPrice ? 'CrossEx 持仓缺价，暂无可估价的敞口。' : '当前缓存中无跨策略持仓敞口。'}</TableEmpty>
+            <TableEmpty>{incompleteExposure ? '来源不完整，暂不能确认持仓敞口。' : '当前缓存中无跨策略持仓敞口。'}</TableEmpty>
           )}
         </section>
 
@@ -661,7 +651,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               ))}
             </div>
           ) : (
-            <TableEmpty>当前无待确认的 P0/P1 高危告警。</TableEmpty>
+            <TableEmpty>{alerts.available ? '当前无待确认的 P0/P1 高危告警。' : '告警来源不可用，请前往告警治理核对。'}</TableEmpty>
           )}
         </section>
 
@@ -669,7 +659,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           <header className="panel-heading">
             <h2><OctagonAlert size={15} aria-hidden="true" />近期全局急停记录</h2>
             <span className="ov-panel-meta">
-              {killSwitch.inProgress ? '急停执行中…' : `保留最近 ${killSwitch.recentEvents.length} 条`}
+              {killSwitch.inProgress ? '急停执行中…' : historyUnavailable ? '历史待核' : `保留最近 ${killSwitch.recentEvents.length} 条`}
             </span>
           </header>
           {killSwitch.storeError ? (
@@ -708,7 +698,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               ))}
             </div>
           ) : (
-            <TableEmpty>尚未触发过一键全局急停。</TableEmpty>
+            <TableEmpty>{historyUnavailable ? '急停历史不可用，请核对各模块状态。' : '尚未触发过一键全局急停。'}</TableEmpty>
           )}
         </section>
       </div>

@@ -718,7 +718,7 @@ test('第二腿与回补、平仓的单结果未知：同样只查不重发，�
 });
 
 for (const bindingChanges of [false, true]) {
-  test(`重开 DEX 账本后恢复并发减仓（${bindingChanges ? '查单期间换账户' : '按账户仓位确认'}）`, async t => {
+  test(`重开 DEX 账本后恢复并发减仓（${bindingChanges ? '查单期间换账户' : '查单未明后按原号确认'}）`, async t => {
     const h = harness(t), { s } = h, live = h.boot();
     h.enable(live, [NVDA]);
     assert.equal(await h.open(live, NVDA), null);
@@ -749,15 +749,19 @@ for (const bindingChanges of [false, true]) {
       assert.deepEqual(stopped.orders, saved.orders);
       assert.equal(s.sent.length, sends);
     } else {
-      // P1-7：未满 ORDER_EXPIRY_MS.entropy 前不走账户差额结单；满过期窗后按账户差额核对并继续平另一腿。
+      // P1-7：过期窗后现读账户，但只有原号确认成交才能继续平另一腿。
       await h.step(recovered, CHECK_ENTROPY_MS);
       assert.deepEqual(s.reads, []);
       await h.step(recovered, ORDER_EXPIRY_MS.entropy - CHECK_ENTROPY_MS);
       assert.deepEqual(s.reads, ['entropy']);
+      assert.deepEqual(h.orders(sends), []);
+      assert.equal(h.store.liveActive()[0]!.pendingB?.clientId, pending.clientId);
+      s.resolve.entropy.push(done(1, null));
+      await h.step(recovered, RETRY_MS);
       assert.deepEqual(h.orders(sends), ['lighter buy 0.6 R']);
       const trade = h.trades(recovered)[0]!;
       assert.deepEqual([trade.a.exitQty, trade.b.exitQty, trade.pending, trade.pendingB], [1, 1, null, null]);
-      assert.deepEqual(trade.orders?.filter(order => order.clientId === pending.clientId).map(order => order.confirmSource), ['account']);
+      assert.deepEqual(trade.orders?.filter(order => order.clientId === pending.clientId).map(order => order.confirmSource), ['rest']);
     }
     const lastResolved = s.resolved.at(-1)!;
     assert.deepEqual([lastResolved.venue, lastResolved.clientId, lastResolved.sentAt], ['entropy', pending.clientId, pending.sentAt]);
@@ -769,21 +773,51 @@ for (const bindingChanges of [false, true]) {
   });
 }
 
-test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定（成交、没成交、部分成交），过期前不读账户（P1-7）', async t => {
-  // Lighter 的第一腿：实际全部成交，满 ORDER_EXPIRY_MS.lighter（11 分钟）后按持仓认定，之前不读账户。
+for (const externalQty of [0, 0.4, 1]) {
+  test(`DEX 原号未知：到期后净仓变化 ${externalQty} 不能代替原号，重启不重发`, async t => {
+    const h = harness(t), live = h.boot(), { s } = h;
+    h.enable(live, [NVDA]);
+    s.place.lighter.push(lost(0));
+    await h.open(live, NVDA);
+    const clientId = s.sent[0]!.clientId;
+    // 原单从未成交；其他操作在同合约形成与委托同向的净持仓。
+    s.book.set('lighter:NVDA', -externalQty);
+    await h.step(live, ORDER_EXPIRY_MS.lighter + 1);
+    assert.equal(h.store.liveActive()[0]?.pending?.clientId, clientId);
+    assert.deepEqual(h.orders(), ['lighter sell 1']);
+    const recovered = h.boot();
+    s.book.set('lighter:NVDA', 0);
+    if (externalQty > 0) {
+      s.resolve.lighter.push(absent());
+      await h.step(recovered, RETRY_MS);
+      assert.equal(h.store.liveActive()[0]?.pending?.clientId, clientId, '曾见反证，重启后的一次空读不能推翻');
+    }
+    s.resolve.lighter.push(done(0, null, '原号终态未成交'));
+    await h.step(recovered, RETRY_MS);
+    assert.deepEqual([h.orders(), recovered.view().positions.length, h.trades(recovered)[0]?.closeReason], [['lighter sell 1'], 0, 'not_filled']);
+    assert.ok(s.resolved.every(query => query.clientId === clientId));
+    h.check();
+  });
+}
+
+test('查单暂时不明：到期后须有原号证据才能结清或按原量对冲，过期前不读账户（P1-7）', async t => {
+  // Lighter 的第一腿：满 ORDER_EXPIRY_MS.lighter（11 分钟）后现读账户，原号核实后继续。
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
   s.place.lighter.push(lost('all'));
   await h.open(live, NVDA);
   await h.run(live, ORDER_EXPIRY_MS.lighter - 10_000, 5_000);
   assert.deepEqual([s.sent.length, s.reads.length, h.position(live).pending !== null], [1, 0, true], '过期之前不按持仓判定');
-  await h.run(live, 15_000, 5_000);
+  await h.run(live, 10_000, 5_000);
+  assert.deepEqual([s.reads, h.orders()], [['lighter'], ['lighter sell 1']]);
+  s.resolve.lighter.push(done(1, null));
+  await h.step(live, RETRY_MS);
   assert.deepEqual([s.reads, h.orders()], [['lighter'], ['lighter sell 1', 'entropy buy 1']]);
   assert.deepEqual([h.position(live).state, h.position(live).a.qty, h.position(live).a.estimated], ['open', 1, true]);
   near(h.position(live).a.entryQuote, 100.25);
   h.check();
 
-  // 实际没有成交：过期前不读账户，过期之后按持仓认定为 0，放弃。
+  // 实际没有成交：过期前不读账户，过期后仍须原号明确查无。
   const g = harness(t), second = g.boot();
   g.enable(second, [NVDA]);
   g.s.place.lighter.push(lost(0));
@@ -793,10 +827,13 @@ test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定
   assert.deepEqual([g.orders(), g.position(second).state, g.position(second).pending?.clientId, second.view().halt], [['lighter sell 1'], 'opening', g.s.sent[0]!.clientId, null],
     'Lighter 的交易过期（约 11 分钟）之前，持仓没变不能算没成交：它还可能被打包');
   await g.run(second, 20_000, 5_000);
-  assert.deepEqual([g.orders(), second.view().positions.length, g.trades(second)[0]!.closeReason], [['lighter sell 1'], 0, 'not_filled'], '过期之后账户仍没有变化才放弃');
+  assert.equal(g.position(second).pending?.clientId, g.s.sent[0]!.clientId);
+  g.s.resolve.lighter.push(absent());
+  await g.step(second, RETRY_MS);
+  assert.deepEqual([g.orders(), second.view().positions.length, g.trades(second)[0]!.closeReason], [['lighter sell 1'], 0, 'not_filled'], '过期之后查无且账户没有变化才放弃');
   g.check();
 
-  // 过期之前这笔单晚到成交了：满过期窗后按持仓认定，接着对冲（不会留下没人管的仓位）。
+  // 过期之前这笔单晚到成交了：先保留原号，核实后接着对冲。
   const late = harness(t), lateLive = late.boot();
   late.enable(lateLive, [NVDA]);
   late.s.place.lighter.push(lost(0));
@@ -805,6 +842,9 @@ test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定
   assert.equal(late.s.sent.length, 1);
   late.s.book.set('lighter:NVDA', -1);
   await late.run(lateLive, ORDER_EXPIRY_MS.lighter - 5 * 60_000 + 10_000, 10_000);
+  assert.equal(late.s.sent.length, 1);
+  late.s.resolve.lighter.push(done(1, null));
+  await late.step(lateLive, RETRY_MS);
   assert.deepEqual([late.orders(), late.position(lateLive).state, late.position(lateLive).a.qty], [['lighter sell 1', 'entropy buy 1'], 'open', 1]);
   late.check();
 
@@ -831,14 +871,17 @@ test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定
   assert.deepEqual([early.s.sent.length, early.position(earlyLive).pending?.leg], [2, 'b']);
   early.check();
 
-  // Entropy 的第二腿：满 ORDER_EXPIRY_MS.entropy（60 秒）后按持仓认定成交了 0.4，A 回补 0.6。
+  // Entropy 的第二腿：满 ORDER_EXPIRY_MS.entropy（60 秒）后原号确认 0.4，A 回补 0.6。
   const e = harness(t), third = e.boot();
   e.enable(third, [NVDA]);
   e.s.place.entropy.push(lost(0.4));
   await e.open(third, NVDA);
   await e.run(third, ORDER_EXPIRY_MS.entropy - 5_000, 5_000);
   assert.deepEqual([e.s.sent.length, e.s.reads.length], [2, 0]);
-  await e.run(third, 10_000, 5_000);
+  await e.step(third, RETRY_MS);
+  assert.deepEqual(e.orders(2), []);
+  e.s.resolve.entropy.push(done(0.4, null));
+  await e.step(third, RETRY_MS);
   assert.deepEqual([e.s.reads, e.orders(2)], [['entropy'], ['lighter buy 0.6 R']]);
   assert.deepEqual([e.position(third).state, e.position(third).b.qty, e.position(third).b.estimated, e.position(third).singleLeg], ['open', 0.4, true, true]);
   e.check();
@@ -851,6 +894,9 @@ test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定
   await c.closeSignal(fourth, NVDA);
   assert.deepEqual(c.orders(2), ['lighter buy 1 R', 'entropy sell 1 R']);
   await c.run(fourth, ORDER_EXPIRY_MS.lighter + 3_000, 10_000);
+  assert.deepEqual([c.orders(4), c.position(fourth).b.exitQty], [[], 1]);
+  c.s.resolve.lighter.push(done(1, null));
+  await c.step(fourth, RETRY_MS);
   assert.deepEqual([c.orders(4), fourth.view().positions.length, c.trades(fourth)[0]!.a.exitQty, c.trades(fourth)[0]!.a.estimated], [[], 0, 1, true]);
   c.check();
 });
@@ -1843,7 +1889,7 @@ test('Lighter 等待 nonce 后仅在原 Entropy 对冲授权尚有效时发送�
   }
 });
 
-test('成交量超过委托量的回报不可信：按结果未知处理，不照着它对冲，等账户持仓核对', async t => {
+test('成交量超过委托量的回报不可信：按结果未知处理，不照着它对冲，等原号核对', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
   // 委托 1，回报说成交了 100（单位读错）；交易所那边实际成交 1。
@@ -1855,6 +1901,9 @@ test('成交量超过委托量的回报不可信：按结果未知处理，不�
   await h.run(live, 10_000);
   assert.deepEqual([s.sent.length, h.position(live).a.qty], [1, 0]);
   await h.run(live, ORDER_EXPIRY_MS.lighter, 10_000);
+  assert.deepEqual([s.sent.length, h.position(live).a.qty], [1, 0]);
+  s.resolve.lighter.push(done(1, 100.25));
+  await h.step(live, RETRY_MS);
   assert.deepEqual([h.orders(), h.position(live).state, h.position(live).a.qty, h.position(live).b.qty], [['lighter sell 1', 'entropy buy 1'], 'open', 1, 1]);
   // 负数、NaN 的成交量一样不信。
   await h.closeSignal(live, NVDA);
@@ -2793,7 +2842,7 @@ test('第 23 节 执行参数：新增的落在 liveExecMore，liveExec 保持�
   h.check();
 });
 
-test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知时只查不重发，按持仓判定后再发第二腿；窗口中途重启按库里的限价与笔数续做', async t => {
+test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知时只查不重发，按原号核实后再发第二腿；窗口中途重启按库里的限价与笔数续做', async t => {
   const { h, live, s } = modern(t);
   // 第一腿（Entropy，B 腿）发出后没有应答，交易所其实成交了；进程随即重启。
   s.place.entropy.push(lost('all'));
@@ -2804,8 +2853,11 @@ test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知
   await h.run(reborn, ORDER_EXPIRY_MS.entropy - RETRY_MS, RETRY_MS);
   assert.deepEqual([h.orders(), h.position(reborn).pending?.leg], [['entropy buy 1'], 'b'], '结果未知：过期前只查，不重发第一腿，也不发第二腿');
   assert.ok(h.resolvedCount() > 0);
-  // 过了按持仓判定的时刻（满 ORDER_EXPIRY_MS.entropy）：账户里多出 1，记第一腿成交（价格按限价估），再按它发第二腿；估的价格不用来算经济边界。
-  await h.run(reborn, 2 * RETRY_MS, RETRY_MS);
+  // 账户多出 1 不能推断成交，原号核清数量后才发第二腿，价格仍是估值。
+  await h.step(reborn, RETRY_MS);
+  assert.deepEqual(h.orders(), ['entropy buy 1']);
+  s.resolve.entropy.push(done(1, null));
+  await h.step(reborn, RETRY_MS);
   const opened = h.position(reborn);
   assert.deepEqual([sentRows(s), opened.state, opened.singleLeg, opened.a.qty, opened.b.qty, opened.b.estimated], [['entropy buy 1 @ 100.05', 'lighter sell 1 @ 99.98'], 'open', false, 1, 1, true]);
   assert.deepEqual([s.book.get('lighter:NVDA'), s.book.get('entropy:io:NVDA')], [-1, 1]);

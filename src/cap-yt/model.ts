@@ -384,6 +384,8 @@ export interface CapYtSnapshotView {
     currentValueUsd: number | null;
     expectedYieldUsd: number | null;
     netBurnUsd: number | null;
+    /** The numeric subtotal is retained for old clients. A false flag rules out use as a whole-wallet balance. */
+    accruedCapComplete?: boolean;
     accruedCap: number;
     expectedRemainingCap: number | null;
     expectedTotalCap: number | null;
@@ -399,6 +401,8 @@ export interface CapYtSnapshotView {
   hedge: {
     autoShortCap: number;
     manualShortCap: number;
+    /** Explicitly mark a partial subtotal when only one source is available. */
+    totalHedgedCapComplete?: boolean;
     totalHedgedCap: number;
     weightedEntryPriceUsd: number | null;
     hedgedNotionalUsd: number | null;
@@ -732,8 +736,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const eligibleSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.eligibleYt) ?? 0), 0);
   const balanceSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.onchainYt) ?? 0), 0);
   const hasWallets = input.assetEnabled && input.assetImported && input.wallets.length > 0;
-  const balancesValid = hasWallets && !stale && sources.rpc.ok && sources.asset.ok
-    && !walletErrors.some(Boolean) && input.wallets.every(w => finiteNonNeg(w.onchainYt) !== null)
+  const accruedCapComplete = hasWallets && !stale && sources.asset.ok && !walletErrors.some(Boolean);
+  const balancesValid = accruedCapComplete && sources.rpc.ok && input.wallets.every(w => finiteNonNeg(w.onchainYt) !== null)
     && onchainTotalSupply !== null && balanceSum <= onchainTotalSupply && ytTotal !== null && eligibleSum <= ytTotal;
   const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
   const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
@@ -913,7 +917,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const lockedCapValueUsd = hedgeSourcesOk
     ? (totalHedgedCap > 0 ? (missingLockedPrice ? null : lockedCapValueSum) : 0)
     : null;
-  const coverageAccruedPct = hedgeSourcesOk && totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
+  const coverageAccruedPct = hedgeSourcesOk && accruedCapComplete && totalAccruedCap > 0 ? (totalHedgedCap / totalAccruedCap) * 100 : null;
   const coverageExpectedPct = hedgeSourcesOk && expectedTotalCap !== null && expectedTotalCap > 0 ? (totalHedgedCap / expectedTotalCap) * 100 : null;
   const netUnhedgedCap = hedgeSourcesOk && expectedTotalCap !== null ? expectedTotalCap - totalHedgedCap : null;
 
@@ -1166,6 +1170,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),
       netBurnUsd: roundNum(netBurnUsd, 2),
+      accruedCapComplete,
       accruedCap: roundNum(totalAccruedCap, 2) ?? 0,
       expectedRemainingCap: roundNum(expectedRemainingCap, 2),
       expectedTotalCap: roundNum(expectedTotalCap, 2),
@@ -1180,6 +1185,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     hedge: {
       autoShortCap: roundNum(autoShortCap, 4) ?? 0,
       manualShortCap: roundNum(manualShortCap, 4) ?? 0,
+      totalHedgedCapComplete: hedgeSourcesOk,
       totalHedgedCap: roundNum(totalHedgedCap, 4) ?? 0,
       weightedEntryPriceUsd: roundNum(weightedEntryPriceUsd, 6),
       hedgedNotionalUsd: completeNotional ? roundNum(hedgedNotionalSum, 2) : null,

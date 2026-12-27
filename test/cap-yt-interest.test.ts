@@ -9,6 +9,8 @@ import { createCapYtClients } from '../src/cap-yt/clients.ts';
 import { CAP_YT_CAMPAIGN as campaign, CAP_YT_CONTRACTS } from '../src/cap-yt/contracts.ts';
 import { createInterestScanner, InterestUnavailable, REDEEM_INTEREST_TOPIC } from '../src/cap-yt/interest.ts';
 import { buildCapYtSnapshot, readCapHedges, type BuildCapYtSnapshotInput } from '../src/cap-yt/model.ts';
+import { readTokenCapYtView } from '../src/read-projections.ts';
+import { buildDailyReportCollectors } from '../src/service/daily-report-wiring.ts';
 
 const a = '0x' + '1'.repeat(40);
 const b = '0x' + '2'.repeat(40);
@@ -267,6 +269,43 @@ function input(): BuildCapYtSnapshotInput {
   };
 }
 
+test('累计覆盖率不能使用部分、跨期或过期钱包，恢复后 100 CAP 对冲 200 CAP 等于 50%', () => {
+  const base = input();
+  const one = { ...base.wallets[0]!, eligibleYt: 0, accruedCap: 100 };
+  const two = { ...one, walletId: 'two' };
+  const check = (other: typeof base.wallets[number]) => buildCapYtSnapshot({
+    ...base, wallets: [one, other], autoHedges: [{ ...base.autoHedges[0]!, qty: 100 }], manualHedges: [],
+  });
+  for (const unavailable of [
+    { ...two, accruedCap: null, error: '首次读取失败' },
+    { ...two, accruedCap: 80, error: '保留旧值' },
+    { ...two, accountReadAt: base.now - base.staleAfterMs - 1 },
+    { ...two, asOf: new Date(base.now - 7_200_000).toISOString() },
+  ]) {
+    const snap = check(unavailable);
+    assert.equal(snap.hedge.coverageAccruedPct, null);
+    assert.equal(snap.position.accruedCapComplete, false);
+    assert.equal(snap.hedge.totalHedgedCap, 100);
+  }
+  const recovered = check(two);
+  assert.equal(recovered.position.accruedCapComplete, true);
+  assert.equal(recovered.hedge.coverageAccruedPct, 50);
+});
+
+test('只读投影及日报均不得把未核清的奖励和空单小计当成总数', async () => {
+  const base = input();
+  for (const complete of [false, true]) {
+    const snapshot = buildCapYtSnapshot(complete ? base : { ...base, positionsStatus: 'unavailable',
+      wallets: [{ ...base.wallets[0]!, error: '钱包离线' }] });
+    const api = readTokenCapYtView(snapshot) as { position: { accruedCap: number | null }; hedge: { totalHedgedCap: number | null } };
+    const collectors = buildDailyReportCollectors({ host: async () => ({}), status: () => ({}), capYt: { view: () => snapshot } });
+    const daily = await collectors.capYt!() as { accruedCap: number | null; hedge: { totalHedgedCap: number | null } };
+    const expected = [complete ? snapshot.position.accruedCap : null, complete ? 40_000 : null];
+    assert.deepEqual([api.position.accruedCap, api.hedge.totalHedgedCap], expected);
+    assert.deepEqual([daily.accruedCap, daily.hedge.totalHedgedCap], expected);
+  }
+});
+
 test('空单美元合计按列核对全部来源，单笔缺失或手动账本失效不能冒充完整总额', () => {
   const base = input();
   const auto = base.autoHedges[0]!;
@@ -279,6 +318,7 @@ test('空单美元合计按列核对全部来源，单笔缺失或手动账本�
     buildCapYtSnapshot({ ...base, positionsStatus: 'unavailable' }),
   ]) {
     assert.equal(snap.hedge.weightedEntryPriceUsd, null);
+    assert.equal(snap.hedge.totalHedgedCapComplete, false);
     assert.equal(snap.hedge.hedgedNotionalUsd, null);
     assert.equal(snap.hedge.hedgedUnrealizedPnlUsd, null);
     assert.equal(snap.hedge.lockedCapValueUsd, null);

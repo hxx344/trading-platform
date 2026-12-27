@@ -258,6 +258,7 @@ export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
         ...data.hedge,
         autoShortCap: 0,
         manualShortCap,
+        totalHedgedCapComplete: false,
         totalHedgedCap: manualShortCap,
         weightedEntryPriceUsd: null,
         hedgedNotionalUsd: null,

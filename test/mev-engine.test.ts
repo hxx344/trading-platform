@@ -20,6 +20,7 @@ import { BATCH_CHUNKS, MAX_TOKENS, MULTICALL_CHUNK, multicall, readPoolSnapshot,
 import { callData, selector } from '../src/mev/codec.ts';
 import { POOL_CREATED_TOPICS } from '../src/mev/discovery.ts';
 import type { WebSocketLike } from '../src/eth/node-stream.ts';
+import type { LossGateOpenGate } from '../src/shared/loss-gate-lease.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
 const OPERATOR = addressOf(KEY), EXECUTOR = '0x00000000000000000000000000000000004d4556', OWNER = '0x000000000000000000000000000000000000b0b0';
@@ -62,7 +63,7 @@ const profitable = (call: FakeExecute): bigint | null => {
   return usd > 0 ? BigInt(Math.floor(usd / USD[call.start]! * unit)) : null;
 };
 
-function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExecute) => bigint | null; pools?: FakePool[]; chainTokens?: TokenInfo[] } = {}) {
+function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExecute) => bigint | null; pools?: FakePool[]; chainTokens?: TokenInfo[]; openGate?: LossGateOpenGate } = {}) {
   let clock = Date.UTC(2026, 10, 25, 12);
   const now = () => clock;
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'tp-mev-engine-'));
@@ -83,7 +84,7 @@ function setup(t: TestContext, options: { dir?: string; profit?: (call: FakeExec
     if (!store.readState('settings')) store.writeState('settings', TEST_SETTINGS, now());
     const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
     const sendRpc = { ...rpc, request: (...args: Parameters<typeof rpc.request>) => { attempts.broadcasts++; return rpc.request(...args); } };
-    const engine = createMevEngine({ store, rpc, sendRpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey,
+    const engine = createMevEngine({ store, rpc, sendRpc, chainId: ETH_CHAIN_ID, executor: EXECUTOR, owner: OWNER, privateKey, openGate: options.openGate,
       sign: (...args) => { attempts.signs++; return signTransaction(...args); },
       now, log: line => logs.push(line), notify: (_key, text) => { notices.push(text); } });
     engines.add(engine);
@@ -3353,4 +3354,31 @@ test('P2-16：Curve get_dy 双向已扣费边际率不重复扣费或反向虚�
   assert.ok(estimateDatas.length > 0, '应触发 eth_estimateGas');
   const reader = new AbiReader('0x' + estimateDatas[0]!.slice(10));
   assert.ok(reader.uint(128) > 0n && reader.uint(160) === 7000n, '主引擎 eth_estimateGas 须携带非零 bribeWei 与 bribeBps');
+});
+
+test('亏损熔断：无论在哪一步触发都不签名、不落库、不发送，也不停实盘；在途交易照常结清', async t => {
+  let passes = Infinity;
+  const openGate: LossGateOpenGate = () => passes-- > 0 ? null : { code: 'loss_breaker_open', message: '当日亏损熔断已触发' };
+  let reached = 0;
+  for (let allowed = 0; allowed < 2; allowed++) {
+    passes = Infinity;
+    const s = setup(t, { openGate });
+    await s.ready();
+    await s.goLive();
+    s.advanceClock(31_000);
+    passes = allowed;
+    await s.step();
+    assert.deepEqual([sends(s.chain), s.attempts.signs, s.store.recentTxs(10).length], [0, 0, 0], `放行 ${allowed} 次后触发`);
+    assert.equal(s.engine.isLive(), true, '熔断不得停实盘');
+    if (s.engine.views.state().opportunities.some(item => item.outcome === 'blocked' && /亏损熔断/.test(item.reason ?? ''))) reached++;
+    passes = Infinity;
+    await s.step();
+    assert.equal(sends(s.chain), 1, '解除后自动恢复');
+    passes = 0;
+    s.chain.mine(s.store.openTxs()[0]!.hash, 'success', { profit: 1n });
+    await s.step();
+    assert.equal(s.store.openTxs().length, 0);
+    assert.equal(sends(s.chain), 1);
+  }
+  assert.equal(reached, 2);
 });

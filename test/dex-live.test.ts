@@ -24,6 +24,7 @@ import type { Direction } from '../src/varlighter/strategy.ts';
 import type { LiveView } from '../src/varlighter/views.ts';
 import { openSettingsEngine } from './fixtures/dex-live-settings.ts';
 import { agentResponse } from './fixtures/dex-agent.ts';
+import type { LossGateBlock } from '../src/shared/loss-gate-lease.ts';
 
 const T0 = Date.parse('2026-11-27T15:00:00Z');
 // 假凭据：编号与地址挑不会偶然出现在别处的值，用来核对输出里不带它们。
@@ -98,7 +99,7 @@ function harness(t: test.TestContext) {
     /** v0.117.0 及以前的执行方式（先发 A 腿、第二腿不重试、回归平仓不收紧限价）：这个文件里 v0.118.0 以前的用例都按它跑；第 23 节的用例把它关掉用默认值。 */
     legacyExec: true, wakes: [] as number[], quoteReads: 0,
     /** 状态机请引擎在静默期满时复判的记录；recheckFails 让这个回调抛错。 */
-    rechecks: [] as { symbol: string; delayMs: number }[], recheckFails: false,
+    rechecks: [] as { symbol: string; delayMs: number }[], recheckFails: false, lossGate: null as LossGateBlock | null,
   };
   const quote = (info: LegInfo) => {
     s.quoteReads++;
@@ -142,6 +143,7 @@ function harness(t: test.TestContext) {
     if (s.legacyExec && !store.state(LIVE_EXEC_MORE_KEY)) store.setState(LIVE_EXEC_MORE_KEY, LEGACY_EXEC, s.clock);
     if (s.legacyExec && !store.state(LIVE_EXEC_BRAKES_KEY)) store.setState(LIVE_EXEC_BRAKES_KEY, LEGACY_BRAKES, s.clock);
     const live = createLiveTrader({
+      openGate: () => s.lossGate,
       wake: delayMs => { s.wakes.push(delayMs); },
       recheck: (symbol, delayMs) => { if (s.recheckFails) throw new Error('替身：复判排不上'); s.rechecks.push({ symbol, delayMs }); },
       store, stopped: () => s.stopped, now: () => s.clock, log: line => { s.logs.push(line); },
@@ -4167,4 +4169,45 @@ test('#273 Entropy 冲突回包在重启后仍按原 clientId 核单且不再发
   assert.equal(h.position(restarted).pending?.clientId, original);
   assert.deepEqual([sent, h.orders()], [1, []]);
   h.check();
+});
+
+const LOSS_TRIPPED: LossGateBlock = { code: 'loss_breaker_open', message: '当日亏损熔断已触发' };
+
+test('亏损熔断：新开仓不发首腿，已有持仓照常平仓，解除后可再开', async t => {
+  const h = harness(t), live = h.boot();
+  h.enable(live, [NVDA, GOLD], { maxOpen: 2 });
+  await h.open(live, NVDA);
+  const before = h.s.sent.length;
+  h.s.lossGate = LOSS_TRIPPED;
+  await h.open(live, GOLD);
+  assert.equal(h.s.sent.length, before, '熔断期间不得发新首腿');
+  await h.closeSignal(live, NVDA);
+  assert.deepEqual(h.orders(before), ['lighter buy 1 R', 'entropy sell 1 R']);
+  assert.equal(live.view().positions.length, 0);
+  h.s.lossGate = null;
+  await h.open(live, GOLD);
+  assert.equal(h.s.sent.length, before + 4);
+  h.check();
+});
+
+test('亏损熔断：首腿成交后才触发时第二腿照发，重启后补发的第二腿也不拦', async t => {
+  for (const restart of [false, true]) {
+    const h = harness(t), live = h.boot();
+    h.enable(live, [NVDA]);
+    if (restart) h.s.place.lighter.push(lost('all'));
+    else h.s.place.lighter.push({ outcome: order => { h.s.lossGate = LOSS_TRIPPED; return done(order.qty, order.limit); } });
+    await h.open(live, NVDA);
+    let current = live;
+    if (restart) {
+      h.s.lossGate = LOSS_TRIPPED;
+      const pending = h.store.liveActive()[0]!.pending!;
+      h.s.resolve.lighter.push({ kind: 'done', filledQty: pending.qty, avgPrice: pending.limit, note: '原单' });
+      current = h.reopen();
+      await h.step(current, UNKNOWN_FIRST_MS + 1);
+    }
+    assert.deepEqual(h.orders(), ['lighter sell 1', 'entropy buy 1'], restart ? '重启' : '同进程');
+    const position = h.position(current);
+    assert.deepEqual([position.state, position.singleLeg], ['open', false]);
+    h.check();
+  }
 });

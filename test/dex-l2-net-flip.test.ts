@@ -32,6 +32,7 @@ import { pickGuardianUnwindClip } from '../src/varlighter/margin-guardian.ts';
 import { pairKey, type LiveVenue, type PairInfo, type Sample } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
+import type { LossGateBlock } from '../src/shared/loss-gate-lease.ts';
 
 const T0 = Date.parse('2026-12-03T15:00:00Z'); // 周四 RTH 时段
 const MAIN_ADDR = '0x1111111111111111111111111111111111111111';
@@ -105,6 +106,7 @@ function setupNetEngineHarness(opts: {
   let clock = T0;
   let marginUsedUsd = opts.marginUsedPct ? (50_000 * opts.marginUsedPct / 100) : 100;
   let growthEnabled = opts.growthEnabled ?? true;
+  let lossGate: LossGateBlock | null = null;
   const orderLog: Array<{ venue: LiveVenue; coin?: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; batch: boolean }> = [];
   const sockets: SocketLike[] = [];
   const posByCoin: Record<string, number> = { 'xyz:NVDA': 0, 'io:NVDA': 0, 'xyz:TSLA': 0, 'io:TSLA': 0 };
@@ -270,6 +272,7 @@ function setupNetEngineHarness(opts: {
 
   const boot = () => createVarLighterEngine({
     store,
+    openGate: () => lossGate,
     liveKeys: keys,
     now: () => clock,
     fetchImpl,
@@ -313,6 +316,7 @@ function setupNetEngineHarness(opts: {
     set clock(v: number) { clock = v; },
     set marginUsedUsd(v: number) { marginUsedUsd = v; },
     set growthEnabled(v: boolean) { growthEnabled = v; },
+    set lossGate(v: LossGateBlock | null) { lossGate = v; },
     set fillScript(fn: typeof fillScript) { fillScript = fn; },
     set resolveScript(fn: typeof resolveScript) { resolveScript = fn; },
     posByCoin,
@@ -1889,4 +1893,32 @@ test('第 73 节：l2_band 协调单跨精度不可交易粉尘豁免、多片�
     assert.equal(repairCalls, 3, `${guardCase.name}: 必须尝试 3 次 reduceOnly 修平，不得静默豁免`);
     assert.equal(trader.active().some(p => p.state === 'stuck'), true, `${guardCase.name}: 拒单满 3 次必须转 stuck`);
   }
+});
+
+test('亏损熔断：开仓信号不发单，翻仓降级为两腿只减仓，解除后恢复开仓', async t => {
+  const h = setupNetEngineHarness({ profile: 'l2_band', openMode: 'parallel_ioc', l2ShortVolMult: 0, clipUsd: 65, maxPairNotionalUsd: 200 });
+  t.after(() => h.close());
+  await h.start();
+  const tripped: LossGateBlock = { code: 'loss_breaker_open', message: '当日亏损熔断已触发' };
+  const rich = async () => {
+    h.clock += 5_000;
+    h.pushL2Symbol('NVDA', [[100.10, 1.0]], [[100.12, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
+    await h.engine.live()!.idle();
+  };
+  h.lossGate = tripped;
+  await rich();
+  assert.equal(h.orderLog.length, 0);
+  h.lossGate = null;
+  await rich();
+  assert.equal(h.orderLog.length, 2);
+  const held = h.engine.live()!.active()[0]!.a.qty;
+
+  h.lossGate = tripped;
+  h.clock += 5_000;
+  h.pushL2Symbol('NVDA', [[99.88, 2.0]], [[99.90, 2.8]], [[100.00, 2.8]], [[100.02, 2.0]]);
+  await h.engine.live()!.idle();
+  const reduce = h.orderLog.slice(2);
+  assert.equal(reduce.length, 2, JSON.stringify(h.engine.views.live().lastSkip));
+  assert.ok(reduce.every(order => order.reduceOnly && order.qty === held), JSON.stringify(reduce));
+  assert.equal(h.engine.live()!.active().length, 0);
 });

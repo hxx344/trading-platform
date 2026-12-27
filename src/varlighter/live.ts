@@ -293,9 +293,9 @@ export interface LiveDeps {
   onOrderSent?: (info: { venue: LiveVenue; address: string; cloid: string; positionId: string; purpose: PendingOrder['purpose']; leg: LegInfo; assumedFeeBps: number; at: number }) => void;
   /** Entropy 实盘成交后触发一次延迟成本同步。 */
   onEntropyFill?: () => void;
-  /** 外部开仓阻塞检查（如对应场所标的正在下单测速、单边剥头皮、M2 Maker 或保证金守卫占用；reduceOnly 平仓/减险可豁免守卫门禁 L084/L205）。 */
   /** 平台亏损熔断；只核对新增敞口，纯减仓与已发首腿的第二腿不得调用。 */
   openGate?: import('../shared/loss-gate-lease.ts').LossGateOpenGate;
+  /** 外部开仓阻塞检查（如对应场所标的正在下单测速、单边剥头皮、M2 Maker 或保证金守卫占用；reduceOnly 平仓/减险可豁免守卫门禁 L084/L205）。 */
   externalBlock?: (venue: LiveVenue, symbol: string, options?: { reduceOnly?: boolean }) => { reason: string; attention: boolean } | null;
   /** 配对是否处于连续净库存滚动模式（inventoryMode === 'rolling'）。 */
   isRollingPair?: (symbol: string) => boolean;

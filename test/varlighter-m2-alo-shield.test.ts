@@ -77,6 +77,7 @@ import {
   type VenueOrder,
 } from '../src/varlighter/orders.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
+import type { LossGateBlock, LossGateOpenGate } from '../src/shared/loss-gate-lease.ts';
 import { routePage, varLighterViews } from '../src/dex/host.ts';
 import { createLiveKeysStore, effectiveEntropyKey } from '../src/varlighter/livekeys.ts';
 import { createVarLighterEngine } from '../src/varlighter/engine.ts';
@@ -239,6 +240,7 @@ interface LiveRigOptions {
   readSlowPosition?: MakerLiveExecutionDeps['readSlowPosition'];
   readHedgePosition?: MakerLiveExecutionDeps['readHedgePosition'];
   absentClearExpiryMs?: number;
+  openGate?: LossGateOpenGate;
 }
 
 function createLiveTestRig(opts?: LiveRigOptions) {
@@ -345,6 +347,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
 
   const buildEngine = () => createMakerEngine({
     store,
+    openGate: opts?.openGate,
     now: () => nowMs,
     monoNow: () => nowMs,
     log: () => {},
@@ -2010,4 +2013,62 @@ describe('R3 Track-A 修复回归：减仓单豁免整点 pull 护盾、M2 多�
       rmSync(hostDir, { recursive: true, force: true });
     }
   });
+});
+
+test('亏损熔断：预测挂单撤开仓单、发送前再核对，已成交照常对冲，减仓挂单照发且不被撤', async () => {
+  let block: LossGateBlock | null = null;
+  const tripped: LossGateBlock = { code: 'loss_breaker_open', message: '当日亏损熔断已触发' };
+  const rig = createLiveTestRig({ openGate: () => block });
+  const settle = async () => { rig.engine.tick(); await rig.engine.waitLiveIdle(); };
+  const pairKey = 'lighter:NVDA|entropy:NVDA';
+  try {
+    rig.engine.updateConfig({ on: true, mode: 'live', limits: { ...DEFAULT_MAKER_CONFIG.limits, fundingShieldPolicy: 'off' },
+      pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1.0, exitEdgeBps: -20, stopLossBps: 200, maxHoldSec: 3_600 } } });
+    let guarded = 0;
+    rig.setPlaceAloImpl(async (_venue, order) => {
+      block = tripped;
+      assert.throws(() => order.beforeSend?.(), /亏损熔断/);
+      guarded++;
+      return { kind: 'rejected', note: '发送前被拦', sendAt: rig.now(), ackAt: rig.now() } as AloPlaceOutcome;
+    });
+    await settle();
+    assert.equal(guarded, 1);
+    let oid = 60_000;
+    const placed: VenueOrder[] = [];
+    rig.setPlaceAloImpl(async (_venue, order) => {
+      order.beforeSend?.();
+      placed.push(order);
+      return { kind: 'resting', oid: ++oid, note: '已挂入簿', sendAt: rig.now(), ackAt: rig.now() };
+    });
+    rig.advanceClock(60_000);
+    await settle();
+    assert.equal(placed.length, 0, '熔断期间不发开仓挂单');
+    block = null;
+    await settle();
+    assert.equal(placed.length, 1);
+
+    block = tripped;
+    await settle();
+    assert.equal(rig.cancelCalls.length, 1, '在簿开仓单须撤');
+
+    block = null;
+    rig.advanceClock(60_000);
+    await settle();
+    const open = placed.at(-1)!;
+    assert.equal(placed.length, 2);
+    block = tripped;
+    await rig.engine.onHlUserFill(parseHlUserFillItem({ tid: 92001, oid, cloid: cloidOf(open.clientId), coin: 'io:NVDA', px: String(open.limit), sz: String(open.qty),
+      side: open.side === 'buy' ? 'B' : 'A', time: rig.now() }, rig.now())!);
+    await rig.engine.waitLiveIdle();
+    assert.equal(rig.hedgeIocCalls.length, 1, '熔断后已成交慢腿仍须对冲');
+    assert.equal(rig.engine.positions().length, 1);
+
+    rig.advanceClock(1_000);
+    await settle();
+    assert.equal(placed.length, 3, '减仓挂单照发');
+    assert.equal(placed[2]!.reduceOnly, true);
+    const cancels = rig.cancelCalls.length;
+    await settle();
+    assert.equal(rig.cancelCalls.length, cancels, '减仓挂单不因熔断被撤');
+  } finally { rig.cleanup(); }
 });

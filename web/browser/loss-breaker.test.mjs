@@ -19,7 +19,7 @@ const sources = [
   { module: 'native-spread', label: '原生跨所套利', coverage: 'complete', netUsd: -420.5, note: null, stale: false, asOf: now - 20_000 },
   { module: 'crossex', label: 'CrossEx', coverage: 'complete', netUsd: -110, note: null, stale: false, asOf: now - 20_000 },
   { module: 'options', label: '期权', coverage: 'missing', netUsd: null, note: '成交记录读取失败', stale: false, asOf: null },
-  { module: 'mev', label: 'MEV', coverage: 'uncovered', netUsd: null, note: '开仓尚未受控', stale: false, asOf: null },
+  { module: 'mev', label: 'MEV', coverage: 'uncovered', netUsd: null, note: '缺 ETH 价格', stale: false, asOf: null },
 ];
 
 const monitoring = (revision, limitUsd, extra = {}) => lossBreakerView({
@@ -111,12 +111,12 @@ describe('overview loss breaker and L205 quotas', { concurrency: 1 }, () => {
     const panel = page.locator('[data-loss-breaker-panel]');
     await panel.waitFor();
     await page.locator('[data-loss-breaker-status="disabled"]').waitFor();
-    await panel.getByText('不含浮亏；DEX 与 MEV 的开仓尚未受控；未覆盖策略自身亏损不会触发熔断。').waitFor();
+    await panel.getByText('不含浮亏；DEX 与 MEV 按各自推送租约受控；未覆盖策略自身亏损不会触发熔断。').waitFor();
     assert.equal(await page.locator('[data-overview-loss-breaker-alert]').count(), 0, '未启用时顶部不出现熔断告警');
 
     // 启用
     state.reply = (route, kind, body) => {
-      state.view = monitoring(1, body.limitUsd);
+      state.view = monitoring(1, body.limitUsd, { receivers: { dex: 'controlled', mev: 'uncontrolled' } });
       return json(route, state.view);
     };
     await panel.locator('[data-loss-breaker-limit]').fill('500');
@@ -132,6 +132,8 @@ describe('overview loss breaker and L205 quotas', { concurrency: 1 }, () => {
     assert.equal(enableBody.revision, 0);
     assert.match(enableBody.requestId, UUID);
     assert.equal(await panel.locator('[data-loss-breaker-pill]').textContent(), '监控中');
+    assert.equal(await panel.locator('[data-loss-breaker-dex-gate]').textContent(), '受控');
+    assert.equal(await panel.locator('[data-loss-breaker-mev-gate]').textContent(), '未受控');
     // 缺失来源不显示 0，正数净额写明亏损口径
     const missingRow = panel.locator('[data-loss-breaker-source="options"]');
     await missingRow.locator('.ov-pill').getByText('缺失').waitFor();

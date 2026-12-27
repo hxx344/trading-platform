@@ -397,12 +397,12 @@ test('L213/L220 保守分类：HTTP 400 JSON/纯文本返回 already known 与 n
   assert.equal(mevShareHuge.disposition, 'unknown', '超 16KB 4xx 正文仍应识别头部 already known 判 unknown');
 });
 
-for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高度换块'] as const) test(`Mempool Backrun 跨 await 复核：模拟期间${reason}不广播或落库`, async t => {
+for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高度换块', '亏损熔断'] as const) test(`Mempool Backrun 跨 await 复核：模拟期间${reason}不广播或落库`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-mempool-race-'));
   const store = openMevStore(join(dir, MEV_FILE));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
 
-  let live = true;
+  let live = true, blocked: string | null = null;
   let sendCalls = 0;
   let simStep = 0;
   let clock = 1_800_000_000_000, signs = 0, hash = '0x' + 'ab'.repeat(32);
@@ -424,6 +424,7 @@ for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高
       if (req.method === 'eth_callBundle') {
         simStep += 1;
         if (reason === '停实盘') live = false;
+        if (reason === '亏损熔断') blocked = '当日亏损熔断已触发';
         if (reason === '签名后过期') clock += 25_000;
         if (reason === '同高度换块') hash = '0x' + 'cd'.repeat(32);
         return Response.json({
@@ -449,7 +450,7 @@ for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高
     getPrices: () => new Map([[WETH, 3000 / 1e18], [USDC, 1 / 1e6]]),
     isLive: () => live,
     currentLiveSession: () => (live ? 'sess-1' : null),
-    canSend: () => null,
+    canSend: () => blocked,
     pathText: () => 'WETH -> USDC -> WETH',
     fetchImpl: async () => { sendCalls += 1; return Response.json({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0x11' } }); },
   });
@@ -460,7 +461,7 @@ for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高
     type: 2, raw: RAW_TX_A, receivedAt: Date.now(),
   });
   assert.equal(out.submitted, false);
-  assert.match(out.reason ?? '', reason === '停实盘' ? /实盘已停止/ : /区块/);
+  assert.match(out.reason ?? '', reason === '停实盘' ? /实盘已停止/ : reason === '亏损熔断' ? /亏损熔断/ : /区块/);
   assert.equal(signs, reason === '签名前过期' ? 0 : 1);
   assert.equal(simStep, signs);
   assert.equal(sendCalls, 0);
@@ -1217,6 +1218,50 @@ test('R3 #90 P1-5: MEV-Share 反跑在途中止 liveSignal 后仍落库 markSend
     gasUsed: null,
     receivedAt: Date.now(),
   });
+
+  // 0) 开仓被亏损熔断拦下：不投递、不落库
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-mev-loss-'));
+    const store = openMevStore(join(dir, MEV_FILE));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const chain = createFakeChain({
+      executor: EXECUTOR, owner: OWNER, operator: OPERATOR,
+      tokens: [{ address: WETH, symbol: 'WETH', decimals: 18 }, { address: USDC, symbol: 'USDC', decimals: 6 }],
+      pools: [],
+      profit: call => call.amountIn / 50n,
+    });
+    const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
+    const ac = new AbortController();
+    let fetchReturned = false;
+    const runner = createMevShareBackrunner({
+      rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
+      sign: signTransaction,
+      now: () => {
+        if (fetchReturned) ac.abort(); // 模拟应答刚落微任务队列时 stop()/halt() 中止 liveSignal
+        return chain.state.timestamp * 1000;
+      },
+      getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
+      getAccount: () => ({ head: chain.state.block, nonce: 0, balance: 2n * 10n ** 17n }),
+      getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
+      getCycles: () => [cycle],
+      getTokens: () => new Map([[WETH, { address: WETH, symbol: 'WETH', decimals: 18 }], [USDC, { address: USDC, symbol: 'USDC', decimals: 6 }]]),
+      getPrices: () => new Map([[WETH, 3_400 / 1e18], [USDC, 1 / 1e6]]),
+      getUsable: () => new Set([p1.id, p2.id]),
+      isLive: () => !ac.signal.aborted,
+      canSend: () => '当日亏损熔断已触发',
+      pathText: () => 'WETH -> USDC -> WETH',
+      relayUrl: 'https://relay.flashbots.net',
+      getSignal: () => ac.signal,
+      fetchImpl: async () => {
+        fetchReturned = true;
+        return Response.json({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0x11' } });
+      },
+    });
+    const res = await runner.handleHint(makeHint(('0x' + '11'.repeat(32)) as `0x${string}`));
+    assert.deepEqual([res.submitted, res.reason], [false, '当日亏损熔断已触发']);
+    assert.equal(fetchReturned, false);
+    assert.equal(store.openTxs().length, 0);
+  }
 
   // 1) 在途收到 stop/halt 中止信号，但 Relay 已受理返回 bundleHash -> 必须落库 sent 与 bundleHash，不得停留在 recorded
   {

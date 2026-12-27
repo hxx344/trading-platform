@@ -228,3 +228,7 @@ sudo bash install-mev-worker.sh --uninstall # 节点机执行
 - **影响面与待改文件**：`src/eth/{mev-share,node-stream}.ts`、`src/mev/{backrun,store}.ts`（`src/mev/store.ts` 仅补 `PRAGMA journal_size_limit = 67108864`）、`src/service/{mev,mev-stop-receipts}.ts` 及测试 `test/chain-quant-audit-fixes.test.ts`、`test/mev-{backrun,stop-receipts}.test.ts`、文档 `docs/mev.md`。
 - **失败路径与回滚版本**：不确定 Relay 错误保持 `'unknown'` 继续按原哈希核对；订阅发送失败保持 `http_fallback` 并按退避重连；异 `subject` 查询暂存停止回执仍返回 `unknown`，补记库锁冲突时 fail-closed 返回 `unavailable`。零库表 schema 与配置契约改动，回滚基线为 **`v0.392.1`**（同时无损兼容 `v0.391.2`；回滚前先停实盘并核清在途交易，主平台与 Worker 配套回退）。
 - **范围外**：不修改 `contracts/MevExecutor.sol`、远端 HMAC 协议、前端 `web/src/mev/**` 或 `scripts/test.ts`。
+
+## 平台当日亏损熔断接入（R3，回滚版本 v0.401.0）
+
+熔断期间三条发送路径都不签名投递、不落库，也不停实盘，已落库的交易继续核对，解除后自动恢复。远端 Worker 经 `POST /worker/v1/loss-breaker` 接收状态，主平台失联超过 60 秒且熔断处于启用状态时暂停发送。旧版 Worker 不受控，页面会显示「未受控」。推送、租约和回滚步骤见 [loss-breaker.md](loss-breaker.md)。

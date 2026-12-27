@@ -2236,3 +2236,37 @@ test('#269 #273 测速冲突后保留原号，超龄清理并重开数据库也�
   assert.equal(bench.view().pending[0]?.clientId, clientId);
   assert.deepEqual([starts, sends], [1, 1]);
 });
+
+test('亏损熔断：下单测速启动、下一笔和发送前都被拦', async t => {
+  const dir = makeTempDir('dex-bench-loss-'), store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE)), keys = setupKeys(dir);
+  const tripped = { code: 'loss_breaker_open' as const, message: '当日亏损熔断已触发' };
+  let block: typeof tripped | null = tripped, sends = 0, guard = false;
+  const bencher = createOrderBencher({
+    store, keys, openGate: () => block, now: Date.now, monoNow: () => performance.now(), stopped: () => false, stopSignal: new AbortController().signal, log() {},
+    fetchImpl: (async () => Response.json({ code: 200, order_book_details: [] })) as typeof fetch,
+    trader: () => ({
+      async place(order: VenueOrder): Promise<OrderOutcome> {
+        if (guard) block = tripped;
+        order.beforeSend?.();
+        sends++;
+        block = tripped;
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: '未成交' };
+      },
+      async resolve(): Promise<ResolveOutcome> { return { kind: 'absent', reason: '无' }; },
+    }),
+    venueProblem: () => null, markets: venue => [MARKET_NVDA(venue)], market: venue => MARKET_NVDA(venue),
+    quote: () => ({ bid: 182, ask: 182.2, at: Date.now() }), hasActivePosition: () => false, privateWsSubscribed: () => false,
+  });
+  t.after(async () => { await bencher.idle(); store.close(); removeTempDir(dir); });
+  const start = () => bencher.start({ confirmed: true, venue: 'lighter', symbol: 'NVDA', count: 2, intervalMs: 500 });
+  assert.throws(start, (error: unknown) => error instanceof OrderBenchError && error.code === 'loss_breaker_open' && error.status === 409);
+  block = null;
+  start();
+  const run = (await waitDone(() => bencher.view())).history[0]!;
+  assert.deepEqual([sends, run.status], [1, 'aborted']);
+  assert.match(run.error ?? '', /亏损熔断/);
+  block = null; guard = true;
+  start();
+  await waitDone(() => bencher.view());
+  assert.equal(sends, 1, '发送前触发时不得送单');
+});

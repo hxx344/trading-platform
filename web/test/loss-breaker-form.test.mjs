@@ -104,5 +104,8 @@ test('视图校验：未知状态值按状态未知，有熔断记录即为已�
   assert.equal(parsed.sources[0].coverage, 'missing');
   assert.equal(parsed.sources[0].netUsd, null);
   assert.throws(() => parseLossBreakerView({ status: 'monitoring' }));
+  // 接收端状态：旧主进程不返回该字段，未知取值不能显示为受控
+  assert.equal(parseLossBreakerView(baseView).receivers, undefined);
+  assert.deepEqual(parseLossBreakerView({ ...baseView, receivers: { dex: 'uncontrolled', mev: '???' } }).receivers, { dex: 'uncontrolled', mev: 'disconnected' });
   assert.throws(() => parseLossBreakerView(null));
 });

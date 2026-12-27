@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
@@ -16,7 +16,7 @@ export function Metric({ name, value, tone }: { name: string; value: ReactNode; 
   return <div className="cx-metric"><span>{name}</span><strong className={tone && 'cx-' + tone}>{value}</strong></div>;
 }
 
-function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; long: boolean; label?: string }) {
+const QuoteCard = memo(function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; long: boolean; label?: string }) {
   const { expired, continuous, next, rate, period } = quoteView(quote, now);
   const error = quote.error?.replace(READ_ONLY_MARKET, '').replace(/[、，]+$/, '');
   const title = label ?? `${VENUE[quote.venue]} · ${long ? '多' : '空'}`;
@@ -31,7 +31,7 @@ function QuoteCard({ quote, now, long, label }: { quote: Quote; now: number; lon
     </div>
     {error && <p className="err">状态快照 · {error}</p>}
   </section>;
-}
+});
 
 function top(level?: [string, string], unit = '股') {
   return level ? <><b>{formatDecimal(level[0], 18)}</b> <small>{formatDecimal(level[1], 18)} {unit}</small></> : '—';
@@ -45,7 +45,7 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired }: {
+export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired }: {
   onExpired: () => void;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
@@ -65,17 +65,6 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const levels = marketOnly ? 5 : displayDepth;
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
-  if (mainSymbol) {
-    const first = symA === mainSymbol;
-    const quote = first ? market.gate : market.short;
-    const ws = first ? frame?.gate : frame?.hedge;
-    const spec = quote.bookSpec;
-    const base = baseCoinOf(mainSymbol);
-    if (mismatched || !spec || spec.native !== base || !(spec.at <= time + 1000 && time - spec.at < 30_000)
-      || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)) {
-      return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
-    }
-  }
   const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
   const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[symB], restSpecs[symB], changes[symB]);
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
@@ -93,8 +82,23 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const showRpiB = !isLegacy && legAVenue !== 'GATE' && legBVenue === 'GATE' && market.short.rule?.supportRpi !== false;
   const showRpiCol = showRpiA || showRpiB;
   const legBQty = nextB ?? next;
-  const { ordinary, reference, short: other, regular, inclusive, fee, pnl } =
-    compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next);
+  const { ordinary, reference, short: other, regular, inclusive, fee, pnl } = useMemo(
+    () => compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next),
+    [gate.book, rpi.book, hedge.book, next, feeBps, legBQty, showRpiB],
+  );
+  const selected = useMemo(() => (isLegacy || !pair ? legacyKoruPair(short) : pair), [isLegacy, pair, short]);
+  const selectedTrend = useMemo(() => spreadPair(selected), [selected]);
+  if (mainSymbol) {
+    const first = symA === mainSymbol;
+    const quote = first ? market.gate : market.short;
+    const ws = first ? frame?.gate : frame?.hedge;
+    const spec = quote.bookSpec;
+    const base = baseCoinOf(mainSymbol);
+    if (mismatched || !spec || spec.native !== base || !(spec.at <= time + 1000 && time - spec.at < 30_000)
+      || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)) {
+      return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
+    }
+  }
   const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${quoteCoinOf(pair.legA.symbol) ?? 'USD'}` : 'Gate 普通';
   const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${quoteCoinOf(pair.legB.symbol) ?? 'USD'}` : VENUE[short];
   const a = { unit: isLegacy ? '股' : baseCoinOf(symA) ?? '', rest: market.gate };
@@ -122,11 +126,10 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
   const topReady = bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
   const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0]) : undefined;
   const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0]) : undefined;
-  const selected = isLegacy || !pair ? legacyKoruPair(short) : pair;
   // 分市场与主盘可能同名，不能用主盘小时线指代带前缀的合约。
   const mainBooks = [market.gate, market.short].every(q => q.venue !== 'HYPERLIQUID' ||
     (q.bookSpec?.native === baseCoinOf(q.symbol ?? '') && q.bookSpec.at <= time + 1000 && time - q.bookSpec.at < 30_000));
-  const trend = mainBooks ? spreadPair(selected) : null;
+  const trend = mainBooks ? selectedTrend : null;
   // 与盘口共用按合约记住的原生标识，暂缺规格时保留曲线，真正换约才重置。
   const trendKey = JSON.stringify([pairKey(selected), restSpecs[symA]?.native, restSpecs[symB]?.native]);
   const cards = !switching && <div className="cx-two">
@@ -197,7 +200,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired, preview, 
     </details>}
     {!showSpreadRows && <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : '各腿点差按本腿中间价计算。'}</small></div>}
   </section>;
-}
+});
 
 function capacity(quote: Quote, now: number) {
   if (quote.capacityError) return <span className="cx-warn">{quote.capacityError}</span>;
@@ -205,7 +208,7 @@ function capacity(quote: Quote, now: number) {
   return quote.capacity === null ? '未列低容量' : num(quote.capacity, 2);
 }
 
-export function Risk({ market, pricing, now, live, busyJob, existingQty, pair, marginUnit }: {
+export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, existingQty, pair, marginUnit }: {
   market: Market; pricing: Pricing | null; now: number; live: boolean; busyJob: boolean; existingQty?: string | null; pair?: PairConfig;
   marginUnit: 'USDT' | 'USD';
 }) {
@@ -252,9 +255,9 @@ export function Risk({ market, pricing, now, live, busyJob, existingQty, pair, m
       </details>
     </div>
   </section>;
-}
+});
 
-export function Dividend({ pricing }: { pricing: Pricing | null }) {
+export const Dividend = memo(function Dividend({ pricing }: { pricing: Pricing | null }) {
   return <details className="panel cx-dividend">
     <summary className="panel-heading"><h2>KORU 股息差情景</h2><strong>{num(pricing?.dividendPnl, 2)} USDT</strong></summary>
     <div className="panel-body">
@@ -262,4 +265,4 @@ export function Dividend({ pricing }: { pricing: Pricing | null }) {
       <p><a href="https://www.binance.com/zh-TC/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f" target="_blank" rel="noopener noreferrer">Binance 豁免 KORU</a>，<a href="https://www.okx.com/zh-hans/help/corporate-actions-handling-mechanism" target="_blank" rel="noopener noreferrer">OKX 豁免杠杆 ETF 现金分红</a>。普通资金费与除息跳空单独核算。</p>
     </div>
   </details>;
-}
+});

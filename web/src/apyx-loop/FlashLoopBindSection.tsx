@@ -95,6 +95,7 @@ export function FlashLoopBindSection({
   useEffect(() => {
     onDeploySessionChange?.({
       operatorPrivateKey: deployOperatorKey,
+      operatorAddress: operatorAddressFromPrivateKey(deployOperatorKey),
       customKeyMode: deployCustomKeyMode,
       rpcUrl: deployRpcUrl,
       wsRpcUrl: deployWsRpcUrl,
@@ -224,6 +225,7 @@ export function FlashLoopBindSection({
         onDeploySessionChange?.(prev => ({
           ...prev,
           operatorPrivateKey: key,
+          operatorAddress: operatorAddressFromPrivateKey(key),
           rpcUrl: deployRpcUrlRef.current,
           wsRpcUrl: deployWsRpcUrlRef.current,
           lastDeployed: { result, profileFile },
@@ -240,6 +242,7 @@ export function FlashLoopBindSection({
             ? {
                 ...prev,
                 operatorPrivateKey: key,
+                operatorAddress: operatorAddressFromPrivateKey(key),
                 rpcUrl: deployRpcUrlRef.current,
                 wsRpcUrl: deployWsRpcUrlRef.current,
                 lastDeployed: { result, profileFile },

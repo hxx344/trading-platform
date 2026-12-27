@@ -1,7 +1,7 @@
 import './crossex.css';
 import { hasLighter, koreaPair, legacyKoruPair } from '../../../src/crossex/pair.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
@@ -253,7 +253,7 @@ function HistorySection({
 
 type PageProps = { onExpired: () => void; retired: boolean };
 
-export function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
+export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
   const symbols = contracts && entrySymbols(contracts);
   const catalog = useLiveResource<CatalogResponse>(symbols ? '/api/crossex/catalog?q=' + symbols[0].base + '&limit=200' : '', {
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
@@ -274,7 +274,7 @@ export function CrossExPage({ contracts, ...props }: PageProps & { contracts?: s
       <a className="button secondary" href="#/crossex">打开默认组合</a>
     </div>
   </StatePanel>;
-}
+});
 
 function jumpTo(selector: string) {
   const target = document.querySelector<HTMLElement>('.cx-desk ' + selector);

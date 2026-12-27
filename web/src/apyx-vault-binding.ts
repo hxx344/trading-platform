@@ -2,10 +2,16 @@ import { isVaultRecoveryAction } from '../../src/apyx/contracts.ts';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { sameApyxAddress } from './apyx-address.ts';
 import {
+  clearVaultBinding,
+  readVaultBinding,
+  saveVaultBinding,
+  subscribeVaultBinding,
+  VAULT_BINDING_STORAGE_KEY,
+  type VaultBinding,
+} from './apyx-flash-loop-storage.ts';
+import {
   isNonZeroEthAddress,
   isValidExpectedCodeHashInput,
-  isValidVaultDomainNameInput,
-  isValidVaultDomainVersionInput,
   isZeroEthAddress,
   liveStartBlocker,
   vaultFundingBlocker,
@@ -13,92 +19,14 @@ import {
   type VaultIntent,
 } from './apyx-exec-form.ts';
 
-/** 本机核对的金库公开身份（地址、代码指纹与自定义 EIP-712 域），用于阻断服务端被篡改或错绑。 */
-export interface VaultBinding {
-  vaultAddress: string;
-  owner: string;
-  operator: string;
-  expectedCodeHash: string;
-  domainName: string;
-  domainVersion: string;
-  /** 可选：已知的金库合约版本（2 或 3），供离线应急恢复模式保留 v3 能力。 */
-  vaultVersion?: 2 | 3;
-}
-
-export const VAULT_BINDING_STORAGE_KEY = 'tp:apyx:vault-binding:v2';
-const BINDING_KEY = VAULT_BINDING_STORAGE_KEY;
-
-function loadPublicRecord<T>(key: string): T | null {
-  try {
-    return JSON.parse(localStorage.getItem(key) ?? 'null') as T | null;
-  } catch {
-    return null;
-  }
-}
-
-export function readVaultBinding(): VaultBinding | null {
-  const saved = loadPublicRecord<VaultBinding>(BINDING_KEY);
-  if (
-    !saved
-    || typeof saved.owner !== 'string' || !isNonZeroEthAddress(saved.owner)
-    || typeof saved.vaultAddress !== 'string' || !isNonZeroEthAddress(saved.vaultAddress)
-    || typeof saved.operator !== 'string' || (saved.operator !== '' && !isNonZeroEthAddress(saved.operator))
-    || typeof saved.expectedCodeHash !== 'string' || !isValidExpectedCodeHashInput(saved.expectedCodeHash)
-    || typeof saved.domainName !== 'string' || !isValidVaultDomainNameInput(saved.domainName)
-    || typeof saved.domainVersion !== 'string' || !isValidVaultDomainVersionInput(saved.domainVersion)
-  ) {
-    return null;
-  }
-  return {
-    vaultAddress: saved.vaultAddress.trim(),
-    owner: saved.owner.trim(),
-    operator: saved.operator.trim(),
-    expectedCodeHash: saved.expectedCodeHash.trim().toLowerCase(),
-    domainName: saved.domainName.trim(),
-    domainVersion: saved.domainVersion.trim(),
-    ...(saved.vaultVersion === 2 || saved.vaultVersion === 3 ? { vaultVersion: saved.vaultVersion } : {}),
-  };
-}
-
-export function saveVaultBinding(pin: VaultBinding): void {
-  try {
-    localStorage.setItem(BINDING_KEY, JSON.stringify({
-      vaultAddress: pin.vaultAddress.trim(),
-      owner: pin.owner.trim(),
-      operator: pin.operator.trim(),
-      expectedCodeHash: pin.expectedCodeHash.trim().toLowerCase(),
-      domainName: pin.domainName.trim(),
-      domainVersion: pin.domainVersion.trim(),
-      ...(pin.vaultVersion === 2 || pin.vaultVersion === 3 ? { vaultVersion: pin.vaultVersion } : {}),
-    }));
-  } catch { /* 当前页仍使用内存中已确认的记录。 */ }
-}
-
-export function clearVaultBinding(): void {
-  try { localStorage.removeItem(BINDING_KEY); } catch { /* ignore */ }
-}
-
-/** 订阅跨标签页 localStorage 变更，避免其他标签清除或更改本机绑定后本页仍保留陈旧状态。 */
-export function subscribeVaultBinding(onChange: (pin: VaultBinding | null) => void): () => void {
-  const win = (globalThis as unknown as {
-    window?: {
-      addEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-      removeEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-    };
-  }).window;
-  if (!win || typeof win.addEventListener !== 'function' || typeof win.removeEventListener !== 'function') {
-    return () => {};
-  }
-  const handler = (event: { key?: string | null }) => {
-    if (event.key === null || event.key === undefined || event.key === BINDING_KEY) {
-      onChange(readVaultBinding());
-    }
-  };
-  win.addEventListener('storage', handler);
-  return () => {
-    win.removeEventListener?.('storage', handler);
-  };
-}
+export {
+  clearVaultBinding,
+  readVaultBinding,
+  saveVaultBinding,
+  subscribeVaultBinding,
+  VAULT_BINDING_STORAGE_KEY,
+  type VaultBinding,
+};
 
 export function sameAddress(left: unknown, right: unknown): boolean {
   return typeof left === 'string' && isNonZeroEthAddress(left) && sameApyxAddress(left, right);

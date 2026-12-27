@@ -2,19 +2,33 @@
 // 覆盖路径 A/B/C 机会榜与日历、双腿预览与手动/自动执行、持仓与异常核对、账户与风控设置。
 // 严格零内联样式与脚本（满足 CSP），编号写请求经 submitDomainTrade / writeTradeRequest 发送。
 import './exdiv-arb.css';
-import { useEffect, useState } from 'react';
-import { CrossDesk } from './CrossDesk.tsx';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { CalendarClock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
+import { LazyBoundary } from '../LazyBoundary.tsx';
 import { EXDIV_TABS, type ExDivTab } from './exdiv-arb-form.ts';
-import { ExDivDeskTab } from './ExDivDeskTab.tsx';
-import { ExDivBitgetKoruTab } from './ExDivBitgetKoruTab.tsx';
 import { ExDivOpportunitiesTab } from './ExDivOpportunitiesTab.tsx';
-import { ExDivPositionsTab } from './ExDivPositionsTab.tsx';
-import { ExDivSettingsTab } from './ExDivSettingsTab.tsx';
 import { modeLabel } from './shared.tsx';
 import { useExDivArb } from './use-exdiv-arb.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
+
+const loadCrossDesk = () => import('./CrossDesk.tsx');
+const loadDeskTab = () => import('./ExDivDeskTab.tsx');
+const loadPositionsTab = () => import('./ExDivPositionsTab.tsx');
+const loadSettingsTab = () => import('./ExDivSettingsTab.tsx');
+const loadBitgetKoruTab = () => import('./ExDivBitgetKoruTab.tsx');
+
+const CrossDesk = lazy(() => loadCrossDesk().then(m => ({ default: m.CrossDesk })));
+const ExDivDeskTab = lazy(() => loadDeskTab().then(m => ({ default: m.ExDivDeskTab })));
+const ExDivPositionsTab = lazy(() => loadPositionsTab().then(m => ({ default: m.ExDivPositionsTab })));
+const ExDivSettingsTab = lazy(() => loadSettingsTab().then(m => ({ default: m.ExDivSettingsTab })));
+const ExDivBitgetKoruTab = lazy(() => loadBitgetKoruTab().then(m => ({ default: m.ExDivBitgetKoruTab })));
+
+const lazyExDiv = (what: string, node: ReactNode) => (
+  <LazyBoundary what={what} className="notice">
+    <Suspense fallback={<StatePanel kind="loading" title={`正在加载${what}…`} />}>{node}</Suspense>
+  </LazyBoundary>
+);
 
 type LegacyExDivTab = Exclude<ExDivTab, 'bitget-koru'>;
 
@@ -43,7 +57,7 @@ function ExDivLegacyWorkspace({
       {state.lastRefreshError ? <Callout tone="warning">最近行情抓取部分异常：{state.lastRefreshError}</Callout> : null}
 
       {active && state.crossSession ? <DomainTradeRecovery domain="crossex" sessionScope={state.crossSession} onAcknowledged={() => void refresh()} /> : null}
-      {state.cross && tab !== 'settings' ? <CrossDesk vm={vm} tab={tab} active={active} /> : null}
+      {state.cross && tab !== 'settings' ? lazyExDiv('CrossEx 联动面板', <CrossDesk vm={vm} tab={tab} active={active} />) : null}
       {/* === Tab 1: 机会榜与日历 === */}
       {tab === 'opportunities' ? (
         <ExDivOpportunitiesTab
@@ -86,7 +100,7 @@ function ExDivLegacyWorkspace({
       ) : null}
 
       {/* === Tab 2: 双腿预览与自动规则 === */}
-      {tab === 'desk' ? (
+      {tab === 'desk' ? lazyExDiv('双腿预览与自动规则',
         <ExDivDeskTab
           active={active}
           events={state.events}
@@ -112,11 +126,11 @@ function ExDivLegacyWorkspace({
           onDeleteAutoRule={() => void vm.onDeleteAutoRule()}
           busy={busy}
           pollBlocked={pollBlocked}
-        />
+        />,
       ) : null}
 
       {/* === Tab 3: 持仓、任务与异常核对 === */}
-      {tab === 'positions' ? (
+      {tab === 'positions' ? lazyExDiv('持仓、任务与核对',
         <ExDivPositionsTab
           active={active}
           positions={state.positions}
@@ -130,11 +144,11 @@ function ExDivLegacyWorkspace({
           onReconcile={pos => void vm.onReconcile(pos)}
           onSyncRemote={pos => void vm.onSyncRemote(pos)}
           onDismiss={pos => void vm.onDismiss(pos)}
-        />
+        />,
       ) : null}
 
       {/* === Tab 4: 账户与风控设置 === */}
-      {tab === 'settings' && vm.settingsDraft ? (
+      {tab === 'settings' && vm.settingsDraft ? lazyExDiv('账户与风控设置',
         <ExDivSettingsTab
           serverSettings={state.settings}
           accounts={state.accounts}
@@ -161,7 +175,7 @@ function ExDivLegacyWorkspace({
           onResetDedicatedBinance={() => void vm.onResetDedicatedBinance()}
           onSaveHl={() => void vm.onSaveHl()}
           onResetHl={() => void vm.onResetHl()}
-        />
+        />,
       ) : null}
     </div>
   );
@@ -174,6 +188,10 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   ));
   useEffect(() => {
     if (tab !== 'bitget-koru') setLastLegacyTab(tab);
+    if (tab === 'desk') void loadDeskTab().catch(() => {});
+    else if (tab === 'positions') void loadPositionsTab().catch(() => {});
+    else if (tab === 'settings') void loadSettingsTab().catch(() => {});
+    else if (tab === 'bitget-koru') void loadBitgetKoruTab().catch(() => {});
   }, [tab]);
 
   const vm = useExDivArb(tab, onExpired, active);
@@ -250,7 +268,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       </header>
 
       {state && legacyTab ? <ExDivLegacyWorkspace vm={vm} tab={legacyTab} active={active} /> : null}
-      {!active ? <ExDivBitgetKoruTab onExpired={onExpired} /> : null}
+      {!active ? lazyExDiv('Bitget 50× 四腿工作台', <ExDivBitgetKoruTab onExpired={onExpired} />) : null}
     </div>
   );
 }

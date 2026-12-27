@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
 import {
   accountDetailFor, accountLevFor, accountPosFor, koreaPair, isLegacyKoruPair, isLegacyVenue,
@@ -315,7 +315,7 @@ function RiskThermometer({
   </div>;
 }
 
-export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: State; onExpired: () => void }) {
+export const Positions = memo(function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: State; onExpired: () => void }) {
   const { account } = state;
   const [rebalanceDraft, setRebalanceDraft] = useState<RebalanceDraftEnvelope | null>(() =>
     state.portfolio ? vm.rebalanceDrafts.get(vm.activeKey) ?? null : null);
@@ -633,7 +633,19 @@ export function Positions({ vm, state, onExpired }: { vm: CrossExVM; state: Stat
       {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
     </div>
   </section>;
-}
+}, (prev, next) =>
+  prev.state === next.state
+  && prev.onExpired === next.onExpired
+  && prev.vm.now === next.vm.now
+  && prev.vm.busy === next.vm.busy
+  && prev.vm.unavailable === next.vm.unavailable
+  && prev.vm.stale === next.vm.stale
+  && prev.vm.marketOnly === next.vm.marketOnly
+  && prev.vm.activeKey === next.vm.activeKey
+  && prev.vm.draft.short === next.vm.draft.short
+  && prev.vm.busyJob === next.vm.busyJob
+  && prev.vm.mainSymbol === next.vm.mainSymbol
+);
 
 export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) {
   const pending = state.pendingLeverage;

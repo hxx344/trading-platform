@@ -133,6 +133,7 @@ export function ApyxWalletTab({
     if (state.wallet.configured) return;
     onDeploySessionChange?.({
       operatorPrivateKey: deployOperatorKey,
+      operatorAddress: operatorAddressFromPrivateKey(deployOperatorKey),
       customKeyMode: deployCustomKeyMode,
       rpcUrl: deployRpcUrl,
       wsRpcUrl: '',
@@ -346,6 +347,7 @@ export function ApyxWalletTab({
         onDeploySessionChange?.(prev => ({
           ...prev,
           operatorPrivateKey: key,
+          operatorAddress: operatorAddressFromPrivateKey(key),
           rpcUrl: deployRpcUrlRef.current,
           lastDeployed: { result, profileFile },
           autoBind: failedState,
@@ -360,6 +362,7 @@ export function ApyxWalletTab({
             ? {
                 ...prev,
                 operatorPrivateKey: key,
+                operatorAddress: operatorAddressFromPrivateKey(key),
                 rpcUrl: deployRpcUrlRef.current,
                 lastDeployed: { result, profileFile },
                 autoBind: {

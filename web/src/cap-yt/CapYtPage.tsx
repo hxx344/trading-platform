@@ -5,7 +5,7 @@ import { CAP_CASH_LOADING } from '../../../src/cap-yt/cash.ts';
 // - 零内联 style=、零 <script>，遵循严格 CSP。
 import './cap-yt.css';
 import { ChevronDown, Plus, RefreshCw, X } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
 import type { CapYtAlertsView } from '../../../src/cap-yt/alerts.ts';
 import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
@@ -86,14 +86,17 @@ import {
   validateCapYtDilutionTarget,
   type StoredHedgePlanDrafts,
 } from './cap-yt-hedge-plan.ts';
+import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { readFailure } from '../live-resource.ts';
-import { CapYtAlertsPanel, type CapYtAlertEditorState, type CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
-import { CapYtDumpPanel } from './CapYtDumpPanel.tsx';
-import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
-import { CapYtExitPanel } from './CapYtExitPanel.tsx';
+import type { CapYtAlertEditorState, CapYtAlertNotice } from './CapYtAlertsPanel.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+
+const CapYtAlertsPanel = lazy(() => import('./CapYtAlertsPanel.tsx').then(m => ({ default: m.CapYtAlertsPanel })));
+const CapYtDumpPanel = lazy(() => import('./CapYtDumpPanel.tsx').then(m => ({ default: m.CapYtDumpPanel })));
+const CapYtHedgePlanPanel = lazy(() => import('./CapYtHedgePlanPanel.tsx').then(m => ({ default: m.CapYtHedgePlanPanel })));
+const CapYtExitPanel = lazy(() => import('./CapYtExitPanel.tsx').then(m => ({ default: m.CapYtExitPanel })));
 
 const YT_LAYERS: readonly PlotLayer[] = [
   { kind: 'area', key: 'ytM', lower: 0, fill: 'var(--accent)', opacity: 0.12 },
@@ -955,9 +958,15 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
     {/* 页签 1：仓位与收益（#/cap-yt） */}
     {tab === 'overview' ? <>
-      {wallets.length ? <CapYtExitPanel
-        data={display.settlement === data.settlement && display.market.totalTvlUsd === data.market.totalTvlUsd ? data : display}
-        now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} /> : null}
+      {wallets.length ? (
+        <LazyBoundary what="退出与结算面板" className="notice">
+          <Suspense fallback={<StatePanel kind="loading" title="正在加载退出与结算测算…" />}>
+            <CapYtExitPanel
+              data={display.settlement === data.settlement && display.market.totalTvlUsd === data.market.totalTvlUsd ? data : display}
+              now={sourceNow} ready={snapRes.status === 'ready' && !snapRes.resuming} onExpired={onExpired} />
+          </Suspense>
+        </LazyBoundary>
+      ) : null}
       <section className="panel capyt-pulse-strip" aria-label="市场关键指标速览">
         <div className="capyt-pulse-cell">
           <span>$CAP 现价</span>
@@ -1141,22 +1150,26 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
     {/* 页签 2：对冲方案与空单（#/cap-yt/hedge） */}
     {tab === 'hedge' ? <>
-      <CapYtHedgePlanPanel
-        previous={!!snapRes.resuming}
-        drafts={hedgePlanDrafts}
-        setDrafts={setHedgePlanDrafts}
-        capPrice={hedgeCapPrice}
-        currentYtTotal={hedgeCurrentYtTotal}
-        waiting={hedgeWaiting}
-        dilutionError={hedgeDilutionError}
-        daysLeft={hedgeDaysLeft}
-        maturityAt={hedgeMaturityAt}
-        parsed={hedgeParsed}
-        activeMode={hedgeActiveMode}
-        tolerance={hedgeTolerance}
-        plan={hedgePlan}
-        positionsStatus={assetStatus.positionsStatus}
-      />
+      <LazyBoundary what="对冲方案测算" className="notice">
+        <Suspense fallback={<StatePanel kind="loading" title="正在加载对冲方案面板…" />}>
+          <CapYtHedgePlanPanel
+            previous={!!snapRes.resuming}
+            drafts={hedgePlanDrafts}
+            setDrafts={setHedgePlanDrafts}
+            capPrice={hedgeCapPrice}
+            currentYtTotal={hedgeCurrentYtTotal}
+            waiting={hedgeWaiting}
+            dilutionError={hedgeDilutionError}
+            daysLeft={hedgeDaysLeft}
+            maturityAt={hedgeMaturityAt}
+            parsed={hedgeParsed}
+            activeMode={hedgeActiveMode}
+            tolerance={hedgeTolerance}
+            plan={hedgePlan}
+            positionsStatus={assetStatus.positionsStatus}
+          />
+        </Suspense>
+      </LazyBoundary>
 
       <div className="capyt-two-col">
         <section className="panel capyt-panel" aria-label="CAP 空单对冲明细">
@@ -1565,33 +1578,41 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
     {/* 页签 4：主力与盘面（#/cap-yt/dump） */}
     {tab === 'dump' ? (
-      <CapYtDumpPanel
-        dump={display.dump}
-        funding={funding}
-        rawFunding={data.funding}
-        upbitHealth={sources.upbit}
-        rpcHealth={sources.rpc}
-        sourceNow={sourceNow}
-      />
+      <LazyBoundary what="主力与盘面监控" className="notice">
+        <Suspense fallback={<StatePanel kind="loading" title="正在加载主力与盘面面板…" />}>
+          <CapYtDumpPanel
+            dump={display.dump}
+            funding={funding}
+            rawFunding={data.funding}
+            upbitHealth={sources.upbit}
+            rpcHealth={sources.rpc}
+            sourceNow={sourceNow}
+          />
+        </Suspense>
+      </LazyBoundary>
     ) : null}
 
     {/* 页签 5：告警与配置（#/cap-yt/alerts） */}
     {tab === 'alerts' ? <>
-      <CapYtAlertsPanel
-        alerts={alertsRes}
-        summary={alertsSummary}
-        editor={alertsEditor}
-        staleConflict={alertsStaleConflict}
-        saving={alertsSaving}
-        reloading={alertsReloading}
-        testing={alertsTesting}
-        notice={alertsNotice}
-        onDraftChange={handleAlertsDraftChange}
-        onRevert={handleAlertsRevert}
-        onSave={() => { void handleAlertsSave(); }}
-        onReload={() => { void handleAlertsReload(); }}
-        onSendTest={() => { void handleAlertsTest(); }}
-      />
+      <LazyBoundary what="告警与飞书监控配置" className="notice">
+        <Suspense fallback={<StatePanel kind="loading" title="正在加载告警配置面板…" />}>
+          <CapYtAlertsPanel
+            alerts={alertsRes}
+            summary={alertsSummary}
+            editor={alertsEditor}
+            staleConflict={alertsStaleConflict}
+            saving={alertsSaving}
+            reloading={alertsReloading}
+            testing={alertsTesting}
+            notice={alertsNotice}
+            onDraftChange={handleAlertsDraftChange}
+            onRevert={handleAlertsRevert}
+            onSave={() => { void handleAlertsSave(); }}
+            onReload={() => { void handleAlertsReload(); }}
+            onSendTest={() => { void handleAlertsTest(); }}
+          />
+        </Suspense>
+      </LazyBoundary>
 
       <section className="panel capyt-panel" aria-label="数据源健康明细">
         <div className="section-head">

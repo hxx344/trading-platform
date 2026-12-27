@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Book } from '../../../src/crossex/market.ts';
 import { PRICE_HOUR_MS, priceHistoryIsStale, type PriceHistoryDays } from '../../../src/vendor/perpetual-price-history.ts';
 import { api, ApiError } from '../api.ts';
@@ -109,27 +109,60 @@ function Hourly({ pair, quote, label, days, now, onExpired, unit }: {
   </>;
 }
 
-export function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
+const EMPTY_SPREAD_ROWS: SpreadPoint[] = [];
+
+function sameSpreadPoint(a?: SpreadPoint, b?: SpreadPoint): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.time === b.time
+    && a.open === b.open
+    && a.close === b.close
+    && a.difference === b.difference
+    && a.first === b.first
+    && a.second === b.second
+    && a.firstBid === b.firstBid
+    && a.secondAsk === b.secondAsk;
+}
+
+export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
   pair: Pair; a: Book | null; b: Book | null; now: number; paused: boolean; onExpired: () => void;
 }) {
   const [days, setDays] = useState<Range>(0);
   const [byPrice, setByPrice] = useState(false);
-  const [trail, setTrail] = useState<Trail>({ rows: [], gap: true });
+  const [trail, setTrail] = useState<Trail>({ rows: EMPTY_SPREAD_ROWS, gap: true });
+  const trailRef = useRef<Trail>(trail);
+  const seenRef = useRef<{ seenA?: number; seenB?: number }>({});
   const { reverse, history } = pair;
   const raw = !history;
-  useLayoutEffect(() => {
-    setTrail(previous => recordSpread(previous, a, b, reverse, raw, paused));
+  useEffect(() => {
+    const next = recordSpread({ ...trailRef.current, ...seenRef.current }, a, b, reverse, raw, paused);
+    seenRef.current = { seenA: next.seenA, seenB: next.seenB };
+    setTrail(previous => {
+      if (next.rows === previous.rows && next.gap === previous.gap && sameSpreadPoint(next.last, previous.last)) {
+        return previous;
+      }
+      const updated: Trail = { rows: next.rows, last: next.last, gap: next.gap };
+      trailRef.current = updated;
+      return updated;
+    });
   }, [a, b, paused, reverse, raw]);
   const [first, second] = reverse ? [pair.b, pair.a] : [pair.a, pair.b];
   const unit = byPrice || raw ? first.quote : 'bp';
   const label = raw ? VENUE[first.venue] + ' ' + first.base + ' − ' + VENUE[second.venue] + ' ' + second.base
     : first.base + ' · 多 ' + VENUE[first.venue] + ' / 空 ' + VENUE[second.venue];
   const latest = trail.last;
+  const seenA = Math.max(seenRef.current.seenA ?? 0, a?.at ?? 0);
+  const seenB = Math.max(seenRef.current.seenB ?? 0, b?.at ?? 0);
   const stopped = paused || !a || !b || trail.gap || Math.abs(a.at - b.at) > 2000
-    || a.at !== trail.seenA || b.at !== trail.seenB;
+    || a.at !== seenA || b.at !== seenB;
   const current = stopped || !latest ? undefined : spreadUnit(latest, unit);
   const horizon = Math.floor(now / 1000) * 1000 - LIVE_WINDOW;
-  const rows = useMemo(() => trail.rows.filter(p => p.time > horizon), [trail.rows, horizon]);
+  const rows = useMemo(() => {
+    if (trail.rows.length === 0) return EMPTY_SPREAD_ROWS;
+    if (trail.rows[0]!.time > horizon) return trail.rows;
+    const filtered = trail.rows.filter(p => p.time > horizon);
+    return filtered.length === 0 ? EMPTY_SPREAD_ROWS : filtered;
+  }, [trail.rows, horizon]);
   return <section className="cx-trend" aria-label="双腿价差走势">
     <div className="cx-line"><h3>{raw ? '中间价差' : '价差走势'}</h3>
       {history && <div role="group" aria-label="价差时间范围" className="cx-seg">
@@ -153,4 +186,4 @@ export function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
       <small className="muted">{raw ? '每单位中间价相减，未按配比折算' : '普通盘一档'} · 每秒采样 · 本次配对近 15 分钟 · 本地时间</small>
     </>}
   </section>;
-}
+});

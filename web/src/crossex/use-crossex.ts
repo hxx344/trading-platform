@@ -15,7 +15,7 @@ import {
   scopedStopQuestion, submitDomainTrade, type ScopedTradeStop,
 } from '../domain-trade-requests.ts';
 import { readAccessDenied } from '../live-resource.ts';
-import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
@@ -73,9 +73,21 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   if (clearCache) retained.current = null;
   else if (resource.data) retained.current = { data: resource.data, receivedAt: resource.receivedAt };
   const fallback = !clearCache && !resource.data && awaitingRead ? retained.current : null;
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
+  const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const state = accessDenied ? null : (resource.data ?? fallback?.data ?? null);
   const receivedAt = accessDenied ? null : (resource.data ? resource.receivedAt : (fallback?.receivedAt ?? null));
-  const clock = useCoarseNow(1000, receivedAt);
+  const receivedAtRef = useRef<number | null>(receivedAt);
+  receivedAtRef.current = receivedAt;
+  const needSecondClock = Boolean(preview || balancePreview || rebalancePreview || active(state?.job));
+  const [rawClock, setRawClock] = useState(() => Date.now());
+  useEffect(() => startCoarseClock(needSecondClock ? 1000 : 2000, tickNow => {
+    if (needSecondClock || tickNow - (receivedAtRef.current ?? 0) >= 2200) {
+      setRawClock(tickNow);
+    }
+  }), [needSecondClock]);
+  const clock = Math.max(rawClock, receivedAt ?? 0);
   const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
   const now = serverNow(clock);
   const stale = !receivedAt || clock - receivedAt > 12000;
@@ -105,9 +117,6 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const rebalanceDrafts = useMemo(() => new Map<string, RebalanceDraftEnvelope>(), [sessionScope, state?.bindingVersion]);
   const pausedDrafts = useMemo(() => new Map<string, { key: string; values: PausedDraft }>(), [sessionScope, state?.bindingVersion]);
   const unavailable = retired || switchingPair || status !== 'ready' || stale || !validSessionScope(sessionScope);
-  const [preview, setPreview] = useState<Preview | null>(null);
-  const [balancePreview, setBalancePreview] = useState<BalancePreview | null>(null);
-  const [rebalancePreview, setRebalancePreview] = useState<RebalancePreview | null>(null);
   const previousScope = useRef(sessionScope);
   const previousBinding = useRef(state?.bindingVersion);
   useLayoutEffect(() => {

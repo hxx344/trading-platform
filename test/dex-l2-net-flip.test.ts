@@ -613,7 +613,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   assert.equal(downOrders[0]!.qty, 0.5);
   assert.equal(hGuard.engine.live()!.active().length, 0);
 
-  // 5) L039 崩溃恢复：placeBatch 返回 unknown 后重启，recoverFromAccount(actual - expected) 精确还原并晋升 P_new
+  // 5) L039 崩溃恢复：placeBatch 返回 unknown 后重启，逐笔核实原号再晋升 P_new。
   const hCrash = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
   t.after(() => hCrash.close());
   await hCrash.start();
@@ -643,7 +643,7 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
     'MarginGuardian 跳过 closingBy 锁定中的瞬态切片',
   );
 
-  // 崩溃重启且查单持续超时（unknown）并越过 ORDER_EXPIRY_MS.entropy（60s，P1-7）-> recoverFromAccount 自动还原 1.5 并晋升 P_new=0.5！
+  // 超过 ORDER_EXPIRY_MS.entropy 时原号仍未核实，不得按账户净差提前晋升。
   hCrash.fillScript = null;
   hCrash.resolveScript = () => ({ kind: 'unknown', reason: 'query_timeout' });
   await hCrash.restart();
@@ -651,9 +651,22 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   await hCrash.engine.refreshAccounts(() => new AbortController().signal);
   hCrash.engine.live()!.tick();
   await hCrash.engine.live()!.idle();
+  const unresolved = hCrash.engine.live()!.active().find(p => Boolean(p.l2NetExec));
+  assert.ok(unresolved?.pending && unresolved.pendingB);
+  assert.equal(hCrash.engine.live()!.active().filter(p => p.closingBy).length, 2);
+  const ids = [unresolved.pending.clientId, unresolved.pendingB.clientId];
+  const confirmed: number[] = [];
+  hCrash.resolveScript = order => {
+    confirmed.push(order.clientId!);
+    return { kind: 'done', filledQty: order.qty, avgPrice: null, note: '原号核实' };
+  };
+  hCrash.clock += 5_000;
+  hCrash.engine.live()!.tick();
+  await hCrash.engine.live()!.idle();
+  assert.deepEqual(confirmed.sort(), ids.sort());
   assert.equal(hCrash.engine.live()!.active().length, 1);
   assert.equal(hCrash.engine.live()!.active()[0]!.direction, 'a_cheap');
-  assert.ok(Math.abs(hCrash.engine.live()!.active()[0]!.a.qty - 0.5) < 1e-6, '重启通过 recoverFromAccount 精确还原 P_new=0.5');
+  assert.ok(Math.abs(hCrash.engine.live()!.active()[0]!.a.qty - 0.5) < 1e-6, '重启核清原号后精确还原 P_new=0.5');
 
   // 6) L095/L212：placeBatch 中 slotA 已确认成交落盘、slotB 仍为 unknown pendingB 崩溃重启
   const hCrash2 = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, l2ShortVolMult: 0 });
@@ -687,8 +700,20 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   await hCrash2.engine.refreshAccounts(() => new AbortController().signal);
   hCrash2.engine.live()!.tick();
   await hCrash2.engine.live()!.idle();
+  const stillPending = hCrash2.engine.live()!.active().find(p => Boolean(p.l2NetExec));
+  assert.ok(stillPending && stillPending.a.qty === 1.5 && stillPending.pending === null && stillPending.pendingB);
+  const awaitingId = stillPending.pendingB.clientId;
+  const reads: number[] = [];
+  hCrash2.resolveScript = order => {
+    reads.push(order.clientId!);
+    return { kind: 'done', filledQty: order.qty, avgPrice: null, note: '原号核实' };
+  };
+  hCrash2.clock += 5_000;
+  hCrash2.engine.live()!.tick();
+  await hCrash2.engine.live()!.idle();
+  assert.deepEqual(reads, [awaitingId]);
   assert.equal(hCrash2.engine.live()!.active().length, 1);
-  assert.ok(Math.abs(hCrash2.engine.live()!.active()[0]!.a.qty - 0.5) < 1e-6, '重启仅对 pendingB recoverFromAccount 并精确晋升 P_new=0.5');
+  assert.ok(Math.abs(hCrash2.engine.live()!.active()[0]!.a.qty - 0.5) < 1e-6, '重启仅核实 pendingB 并精确晋升 P_new=0.5');
 
   // 7) settleL2NetExec 写入事务异常重试幂等性 + stuck 协调单原子 dismiss
   const pFailDir = makeTempDir('dex-l2-txfail-');

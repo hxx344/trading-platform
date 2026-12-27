@@ -1091,16 +1091,22 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
   assert.equal(state.resolved.length, 1);
   assert.equal(rebooted.active()[0]!.state, 'opening', '未满 ORDER_EXPIRY_MS.entropy 前保持 opening');
 
-  // 满 ORDER_EXPIRY_MS.entropy 后无活动/冲突证据，方可按账户差额核对结单
+  // 过有效期仍不能仅凭账户持仓增量认领。原号核实成交后再推进。
   state.clock = T0 + 5_000 + 61_000;
   state.resolveQueue.push({ kind: 'unknown', reason: '交易所查询暂时超时' });
   await rebooted.drive();
   assert.equal(state.sent.length, 1);
   assert.equal(state.resolved.length, 2);
+  assert.equal(rebooted.active()[0]!.state, 'opening');
+  assert.equal(rebooted.active()[0]!.pending?.clientId, state.sent[0]!.clientId);
+  state.clock += 5_000;
+  state.resolveQueue.push({ kind: 'done', filledQty: state.sent[0]!.qty, avgPrice: null, note: '原号确认' });
+  await rebooted.drive();
+  assert.equal(state.sent.length, 1);
   assert.equal(rebooted.active()[0]!.state, 'open');
 
   // 3. 超期 unknown -> stuck -> DISMISS -> resume
-  state.clock = T0 + 5_000 + 62_000;
+  state.clock += 1_000;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'unknown', reason: '一直不明' }, real: 0 });
   rebooted.manualClose({ id: rebooted.active()[0]!.id });
@@ -2847,6 +2853,7 @@ test('P1-7：剥头皮未知单在活动单、身份冲突与查无叠加外部�
   const cases: Array<[string, ResolveOutcome, number]> = [
     ['活动单（这笔单还挂着）', { kind: 'unknown', reason: '这笔单还挂着', active: true }, 5],
     ['身份冲突', { kind: 'unknown', reason: '交易所返回的订单身份与原订单不符', conflict: true }, 5],
+    ['超量成交', { kind: 'done', filledQty: 10, avgPrice: 100, note: '回报量异常' }, 0],
     ['查无此单叠加外部/ADL 同向仓位变化', { kind: 'absent', reason: '交易所查无此单' }, 5],
   ];
   for (const [label, resolveOutcome, externalSize] of cases) {
@@ -2879,6 +2886,18 @@ test('P1-7：剥头皮未知单在活动单、身份冲突与查无叠加外部�
     await trader.drive();
     assert.equal(trader.active()[0]!.state, 'opening', `${label}：严禁按账户差额结单`);
     assert.ok(trader.active()[0]!.pending !== null, `${label}：必须保留 pending 待核对`);
+    const reboot = h.build();
+    state.book.set('SNDK', 0);
+    state.clock += 5_000;
+    state.resolveQueue.push({ kind: 'absent', reason: '交易所查无此单' });
+    await reboot.drive();
+    assert.equal(reboot.active()[0]?.pending?.clientId, state.sent[0]!.clientId, `${label}：重启后的查无和平仓不能抹掉此前的反证`);
+    assert.equal(state.sent.length, 1);
+    state.clock += 5_000;
+    state.book.set('SNDK', state.sent[0]!.qty);
+    state.resolveQueue.push({ kind: 'done', filledQty: state.sent[0]!.qty, avgPrice: 100, note: '原号核实' });
+    await reboot.drive();
+    assert.equal(reboot.active()[0]?.state, 'open', `${label}：原号核实后正常认领`);
   }
 });
 

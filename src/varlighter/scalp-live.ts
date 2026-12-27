@@ -8,7 +8,7 @@ import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
 import { ENTROPY_MAX_REBATE_RATE } from './entropy-cost.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
-import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, type PositionMismatch } from './live-recovery.ts';
+import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, recoverFromAccount, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { IDENTITY_MAX_GAP_BPS, checkOffHoursIsolatedLeverage, type AssetKind, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
@@ -80,6 +80,8 @@ export interface ScalpFeeRate {
 }
 
 export interface ScalpPendingOrder {
+  /** 已见原单或持仓反证，后续空答不得结清。 */
+  absenceBlocked?: true;
   accountHash: string;
   purpose: ScalpOrderRole;
   side: Side;
@@ -1257,13 +1259,6 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     emitTelemetry();
   }
 
-  function sane(outcome: ResolveOutcome, pending: ScalpPendingOrder, market: MarketSpec): ResolveOutcome | { kind: 'unknown'; reason: string } {
-    if (outcome.kind === 'done' && !(outcome.filledQty >= 0 && outcome.filledQty <= pending.qty + stepOf(market) / 2)) {
-      return { kind: 'unknown', reason: '回报成交量超过委托量' };
-    }
-    return outcome;
-  }
-
   async function sendOrder(
     position: ScalpLivePosition,
     orderInput: Omit<ScalpPendingOrder, 'clientId' | 'sentAt' | 'accountHash'>,
@@ -1402,9 +1397,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       : 0;
     const placePromise = deps.trader(keys).place(venueOrder, deps.signalFor);
 
-    let rawOutcome: ResolveOutcome;
+    let rawOutcome: OrderOutcome;
     try {
-      rawOutcome = sane(await placePromise, pending, position.market);
+      rawOutcome = validateOrderOutcome(await placePromise, pending, position);
     } catch (error) {
       const reason = scrub(message(error));
       if (beforeSendFailed) abortUnsent(reason, beforeSendKind);
@@ -1426,8 +1421,9 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
 
     linkOrder();
 
-    if (rawOutcome.kind === 'unknown' || rawOutcome.kind === 'absent') {
-      const reason = rawOutcome.kind === 'unknown' ? rawOutcome.reason : '连接器回报订单不存在';
+    if (rawOutcome.kind === 'unknown') {
+      if (isAccountRecoveryBlocked(rawOutcome)) pending.absenceBlocked = true;
+      const reason = rawOutcome.reason;
       log(`varlighter: 剥头皮 ${position.pairKey} 订单状态不明：${reason}`);
       recordOrderError(position.pairKey, reason);
       position.retryAt = now() + 2_000;
@@ -1452,7 +1448,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const age = now() - pending.sentAt;
     let queried: ResolveOutcome;
     try {
-      queried = sane(await deps.trader(keys).resolve({
+      queried = validateOrderOutcome(await deps.trader(keys).resolve({
         market: position.market,
         side: pending.side,
         qty: pending.qty,
@@ -1460,36 +1456,23 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
         reduceOnly: pending.reduceOnly,
         clientId: pending.clientId,
         verifyIdentity: true,
-      }, pending.sentAt, deps.signalFor), pending, position.market);
+      }, pending.sentAt, deps.signalFor), pending, position);
     } catch (error) {
       if (deps.stopped?.()) return;
       queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` };
     }
     if (deps.stopped?.()) return;
 
-    const queryNote = queried.kind === 'done' ? '' : (queried.kind === 'unknown' ? queried.reason : '查无此单');
-    let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
+    let outcome: OrderOutcome = queried.kind === 'absent' ? { kind: 'unknown', reason: queried.reason } : queried;
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(SCALP_POSITION_CHECK_MS, ORDER_EXPIRY_MS.entropy)) {
       try {
+        const accountStarted = now();
         const snapshot = await deps.readAccount(deps.signalFor(), keys);
         if (deps.stopped?.()) return;
-        const tol = stepOf(position.market) / 2;
-        const delta = (actualOnExchange(snapshot, position.entropySymbol) - expectedOnExchange(position.entropySymbol)) * (pending.side === 'buy' ? 1 : -1);
-        if (delta > tol && delta <= pending.qty + tol) {
-          if (queried.kind === 'absent') {
-            outcome = { kind: 'unknown', reason: `交易所查无此单但账户持仓出现变化，禁止按持仓差额结单（${queryNote}）` };
-          } else {
-            outcome = { kind: 'done', filledQty: Math.min(pending.qty, delta), avgPrice: null, note: '按账户持仓核对', confirmAt: now() };
-          }
-        } else if (Math.abs(delta) <= tol) {
-          if (now() - pending.sentAt >= ORDER_EXPIRY_MS.entropy && queried.kind === 'absent') {
-            outcome = { kind: 'done', filledQty: 0, avgPrice: null, note: '查无此单且账户持仓无变化', confirmAt: now() };
-          } else {
-            outcome = { kind: 'unknown', reason: `账户持仓暂未变化，继续核对（${queryNote}）` };
-          }
-        } else {
-          outcome = { kind: 'unknown', reason: '账户持仓与记录不匹配' };
-        }
+        const delta = actualOnExchange(snapshot, position.entropySymbol) - expectedOnExchange(position.entropySymbol);
+        outcome = freshAccountAt(accountStarted, now(), SCALP_ACCOUNT_FRESH_MS)
+          ? recoverFromAccount(pending, position, 'entropy', delta, queried, now)
+          : { kind: 'unknown', reason: '原号核对后的账户读取已过期，继续核对' };
       } catch (error) {
         if (deps.stopped?.()) return;
         outcome = { kind: 'unknown', reason: `读账户失败：${scrub(message(error))}` };
@@ -1504,6 +1487,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
 
     if (outcome.kind === 'unknown') {
+      if (isAccountRecoveryBlocked(outcome)) pending.absenceBlocked = true;
       pending.resolveAttempts = (pending.resolveAttempts ?? 0) + 1;
       if (age >= SCALP_UNKNOWN_STUCK_MS && pending.resolveAttempts >= SCALP_UNKNOWN_MIN_CHECKS) {
         stuck(position, `Entropy 订单状态长期未确认（已有效核对 ${pending.resolveAttempts} 次：${outcome.reason}）`);

@@ -175,6 +175,8 @@ export interface LiveSignal {
   strategy: Omit<LiveStrategy, 'notionalUsd'>;
 }
 export interface PendingOrder {
+  /** 已见原单或持仓反证，后续空答不得结清。 */
+  absenceBlocked?: true;
   accountHash?: string;
   accountIndex?: number;
   leg: LegName; purpose: 'open' | 'hedge' | 'flatten' | 'close'; side: Side; qty: number; limit: number; reduceOnly: boolean; clientId: number; sentAt: number;
@@ -1960,6 +1962,7 @@ export function createLiveTrader(deps: LiveDeps) {
             for (const [index, entry] of committed.entries()) {
               const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
               if (outcome.kind === 'unknown') {
+                if (isAccountRecoveryBlocked(outcome)) entry.pend.absenceBlocked = true;
                 anyUnknown = true;
                 log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
                 continue;
@@ -1982,6 +1985,7 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           const outcome = result.value;
           if (outcome.kind === 'unknown') {
+            if (isAccountRecoveryBlocked(outcome)) entry.pend.absenceBlocked = true;
             anyUnknown = true;
             log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
             continue;
@@ -2050,7 +2054,7 @@ export function createLiveTrader(deps: LiveDeps) {
     let queried: ResolveOutcome;
     try { queried = validateOrderOutcome(await trader.resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
-    let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queried.reason };
+    let outcome: OrderOutcome = queried.kind === 'absent' ? { kind: 'unknown', reason: queried.reason } : queried;
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
       if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
         // 同合约存在其他 stuck 或带在途 pending/pendingB 的切片时，禁止按账户净仓差额反推成交量（L039/L093/L205/L212）。
@@ -2058,8 +2062,11 @@ export function createLiveTrader(deps: LiveDeps) {
       } else {
         // 账户读回后才计算账本当前净仓，同批另一腿的确认可能已在等待期间入账。
         try {
+          const accountStarted = now();
           const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);
-          if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
+          if (!freshAccountAt(accountStarted, now(), ACCOUNT_FRESH_MS)) {
+            outcome = { kind: 'unknown', reason: '原号核对后的账户读取已过期，继续核对' };
+          } else if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
             outcome = { kind: 'unknown', reason: `${queried.reason}（查仓期间同标的另有未决或卡住切片，禁止按账户净仓反推）` };
           } else {
             outcome = recoverFromAccount(pending, info, venue, actual(snapshot, leg.symbol) - expected(venue, leg.symbol), queried, now);
@@ -2070,6 +2077,10 @@ export function createLiveTrader(deps: LiveDeps) {
     const changed = bindingProblem(position, deps.keys.read().keys);
     if (changed) return changed;
     if (outcome.kind === 'unknown') {
+      if (!pending.absenceBlocked && isAccountRecoveryBlocked(outcome)) {
+        pending.absenceBlocked = true;
+        save(position);
+      }
       if (age >= UNKNOWN_STUCK_MS) {
         const reason = `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`;
         if (position.pending && position.pendingB) halt(`${title(position)} 需要人工处理：${reason}`);

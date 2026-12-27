@@ -161,7 +161,9 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   }
 
   const { asset, strategySummary, strategies, risk, alerts, killSwitch } = data;
-  const incompleteExposure = risk.dataQuality.partial || risk.symbolExposures.some(row => row.partial);
+  const incompleteExposure = risk.dataQuality.partial || risk.symbolExposures.some(row => row.partial)
+    || strategies.some(s => s.enabled && s.state === 'error' && (s.key === 'native-spread' || s.key === 'options'));
+  const exposureLevel = incompleteExposure && risk.level === 'normal' ? 'warn' : risk.level;
   const historyUnavailable = !killSwitch.available || Boolean(killSwitch.storeError);
   const incompleteLevel = overallLevel === 'normal' && (historyUnavailable || !alerts.available || incompleteExposure);
   const effectiveL205View = l205!;
@@ -273,10 +275,10 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           </div>
         </article>
 
-        <article className={`ov-kpi ${risk.level === 'normal' ? '' : risk.level}`}>
+        <article className={`ov-kpi ${exposureLevel === 'normal' ? '' : exposureLevel}`}>
           <div className="ov-kpi-head">
             <span className="ov-kpi-head-label"><Scale size={14} aria-hidden="true" />{incompleteExposure ? '已知敞口' : '总敞口'}</span>
-            <span className={`ov-pill ${risk.level}`}>{RISK_LEVEL_LABELS[risk.level]}</span>
+            <span className={`ov-pill ${exposureLevel}`}>{RISK_LEVEL_LABELS[exposureLevel]}</span>
           </div>
           <div className="ov-kpi-value">{incompleteExposure && !risk.symbolExposures.length ? '待估价' : formatUsd(risk.totalGrossNotionalUsd)}</div>
           <div className="ov-kpi-meta">

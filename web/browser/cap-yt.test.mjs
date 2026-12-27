@@ -390,6 +390,26 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
+  test('旧版钱包局部失败但仍有小计时不报整仓奖励与覆盖率', async t => {
+    const { page } = await startCapYtPage(t, viewport, { seedCosts: true });
+    await page.route('**/api/cap-yt', async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      assert.equal(data.sources.cap.ok && data.sources.asset.ok, true);
+      delete data.position.accruedCapComplete;
+      data.wallets[1].error = '单户读取失败';
+      data.wallets[1].accruedCap = null;
+      data.position.accruedCap = 100;
+      data.hedge.coverageAccruedPct = 100;
+      await route.fulfill({ json: data });
+    });
+    await page.reload();
+    const reward = page.locator('.capyt-kpi').filter({ hasText: '已累计 $CAP 奖励' });
+    await reward.waitFor({ timeout: 5000 });
+    assert.match(await reward.innerText(), /等待钱包核对/);
+    assert.doesNotMatch(await page.locator('body').innerText(), /覆盖已累计\s+100(?:\.0+)?%/);
+  });
+
   test('官方整点延迟时标注快照时间，保留卖出与覆盖率测算，恢复后自动撤下提示', async t => {
     const initialClock = Date.UTC(2026, 11, 24, 16, 10);
     const { page, consoleErrors, refreshWith } = await startCapYtPage(t, viewport, { initialClock, seedCosts: true });

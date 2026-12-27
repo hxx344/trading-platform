@@ -10,6 +10,54 @@ before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
 const at = Date.UTC(2026, 11, 27, 1);
+test('总览兼容只标策略异常的旧响应，主日志查询失败时明示控制面部分结果', async t => {
+  const site = await loadingSite(t, 'nonempty');
+  const page = await openPage(t, browser, site, viewport);
+  const data = homeOverview('nonempty', at);
+  data.strategies[0].state = 'error';
+  data.risk.symbolExposures = [];
+  data.risk.totalGrossNotionalUsd = 0;
+  await page.route('**/api/risk/overview', r => json(r, data));
+  await page.goto(site.origin + '/#/overview');
+  const card = page.locator('.ov-kpi').filter({ hasText: '净 Delta' });
+  await card.waitFor();
+  assert.match(await card.innerText(), /待估价/);
+  assert.equal(await card.locator('.ov-pill.warn').count(), 1);
+  await page.route('**/api/logs?*', r => json(r, { message: '聚合源断开' }, 503));
+  await page.route('**/api/logs/control?*', r => json(r, { available: true, items: [
+    { seq: 1, at, level: 'info', source: 'control', traceId: null, text: '控制面在线' },
+  ] }));
+  await hash(page, '#/logs');
+  await page.getByText('控制面在线', { exact: true }).waitFor();
+  await page.getByText(/主日志读取失败，仅显示控制面记录/).waitFor({ timeout: 5000 });
+});
+
+test('日志相对窗口遇时钟回拨重新请求较早记录', async t => {
+  const site = await loadingSite(t, 'nonempty');
+  const page = await openPage(t, browser, site, viewport);
+  const hour = 3_600_000;
+  const starts = [];
+  await page.clock.setFixedTime(at);
+  await page.route('**/api/logs/control?*', r => json(r, { available: false }));
+  await page.route('**/api/logs?*', r => {
+    const start = Number(new URL(r.request().url()).searchParams.get('from'));
+    starts.push(start);
+    return json(r, { items: [{ id: '2', at, level: 'info', source: 'market', text: '当前' },
+      { id: '1', at: at - 1.25 * hour, level: 'info', source: 'market', text: '回拨后进入窗口' }].filter(row => row.at >= start),
+      next: null, sources: [] });
+  });
+  await page.goto(site.origin + '/#/logs');
+  await page.getByText('回拨后进入窗口').waitFor();
+  await page.getByRole('button', { name: '1 小时', exact: true }).click();
+  await page.getByText('回拨后进入窗口').waitFor({ state: 'hidden' });
+  await page.getByRole('cell', { name: '当前', exact: true }).waitFor();
+  await page.clock.setFixedTime(at - hour / 2);
+  await page.locator('[data-log-refresh]').click();
+  await page.getByText('回拨后进入窗口').waitFor({ timeout: 5000 });
+  assert.ok(starts.includes(at - hour));
+  assert.equal(starts.at(-1), at - 1.5 * hour);
+});
+
 function fundingView() {
   const accounts = ['binance', 'bybit'].map((venue, index) => ({
     id: venue, venue, equityBefore: 5000, equity: 5000, gross: 3000, sigma: 100, mm: 30, distance: 49.7,

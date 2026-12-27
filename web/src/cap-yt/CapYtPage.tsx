@@ -616,7 +616,8 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
   const { campaign, position, hedge, wallets, scenarios, assetStatus, storage, sources, market, funding } = display;
   const autoOk = sources.positions.ok && assetStatus.positionsStatus !== 'unavailable';
   const positionsOk = autoOk && !storage.degraded && hedge.totalHedgedCapComplete !== false;
-  const accruedCap = sources.cap.ok && sources.asset.ok && position.accruedCapComplete !== false ? position.accruedCap : null;
+  // Legacy snapshots can contain a numeric subtotal even when one wallet failed.
+  const accruedCap = sources.cap.ok && sources.asset.ok && position.accruedCapComplete === true ? position.accruedCap : null;
   const manualLabel = storage.degraded ? '手动记录不可用' : `手动登记 ${fmtCapQty(hedge.manualShortCap, 0)} CAP`;
   const morpho = display.morpho ?? { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] };
   const alertsSummary = display.alertsSummary;
@@ -834,7 +835,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             {accruedCap === null ? '等待钱包核对' : <><LiveCapQty remainingMs={campaign.maturityAt - data.generatedAt} value={accruedCap} perDay={position.liveAccrualCapPerDay} receivedAt={receivedAt} now={now} digits={1} /> CAP</>}
           </strong>
           <div className="capyt-kpi-sub">
-            <span>预期总 {fmtCapQty(position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(accruedCap !== null && market.capPriceUsd !== null ? accruedCap * market.capPriceUsd : null)}</span>
+            <span>预期总 {fmtCapQty(accruedCap === null ? null : position.expectedTotalCap, 0)} CAP · 现价估值 {fmtUsd(accruedCap !== null && market.capPriceUsd !== null ? accruedCap * market.capPriceUsd : null)}</span>
             <span>当前日增 {fmtCapQty(position.dailyAccrualCapNow, 0)} CAP/天（{fmtUsd(position.dailyAccrualUsdNow)}/天）</span>
           </div>
         </article>
@@ -869,7 +870,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
           <strong className="capyt-kpi-val num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
           <div className="capyt-kpi-sub">
             {positionsOk ? <>
-              <span>覆盖已累计 {fmtPct(accruedCap === null ? null : hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
+              <span>覆盖已累计 {fmtPct(accruedCap === null ? null : hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(accruedCap === null ? null : hedge.coverageExpectedPct, 1)}</span>
               <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
             </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
           </div>

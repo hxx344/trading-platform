@@ -1,7 +1,7 @@
 // Apyx 闪电循环贷专用 Binance STRCUSDT 串行对冲器（L205 / L212）。
 import { VenueError } from '../../connector.ts';
 import type { OrderReport, OrderRequest, VenueConnector } from '../../connector.ts';
-import { cancelStrcOrder, queryStrcOrder, rememberStrcWorkingOrder, strcFrozenReason, StrcOrderFrozen } from '../strc-order-evidence.ts';
+import { cancelStrcOrder, queryStrcOrder, rememberStrcPlaceReport, strcFrozenReason, StrcOrderFrozen } from '../strc-order-evidence.ts';
 import { ContractError } from '../../contracts.ts';
 import type { AccountBinding, AccountSnapshot, Instrument } from '../../contracts.ts';
 import { add, cmp, floorToStep, isZero, min, mul, sub } from '../../decimal.ts';
@@ -1132,6 +1132,15 @@ export class FlashLoopStrcHedger {
 
       if (holdAtSend && !persisted) return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: holdAtSend };
       if (report !== null) {
+        try {
+          rememberStrcPlaceReport(this.store, rec, report);
+        } catch (error) {
+          const reason = `Binance 首次回报（${clientOrderId}）留证失败，立即停机防重复对冲：${sanitizeFlashLoopError(error)}`;
+          this.log(reason);
+          this.onHaltNeeded?.(reason, 'security');
+          this.onAlert?.('apyx-fault', `【Apyx 循环贷原单待核】${reason}`);
+          return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: reason };
+        }
         // S5 / P2（docs/apyx.md:571）：非紧急 BBO GTX Maker 若挂在盘口未立刻终结，先落盘静置单并等待 2s；
         // 即使等待期 signal 已中止，仍须以独立 3s AbortController 尽责撤单，严禁留滞留挂单在盘口！
         if (tryGtxMaker && !report.terminal && typeof this.binance.cancel === 'function') {
@@ -1142,7 +1151,6 @@ export class FlashLoopStrcHedger {
             ? Number((Number(mul(restFilled, restAvg)) * BINANCE_TAKER_FEE_RATE).toFixed(4))
             : null;
           try {
-            rememberStrcWorkingOrder(this.store, this.binding, orderReq, report);
             const restSaved = this.store.saveHedgeAndAccruePosition({
               ...rec,
               filledQty: restFilled,
@@ -1183,7 +1191,6 @@ export class FlashLoopStrcHedger {
         if (!report.terminal) {
           let saved: { hedge: FlashLoopHedgeRecord; deltaQty: string };
           try {
-            if (!tryGtxMaker) rememberStrcWorkingOrder(this.store, this.binding, orderReq, report);
             saved = this.store.saveHedgeAndAccruePosition({
               ...rec,
               filledQty: filled,

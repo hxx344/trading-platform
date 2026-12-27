@@ -1154,6 +1154,7 @@ export async function collectGlobalRiskOverview(
         : activeRules.length > 0 || pairs.length > 0 || jobs.active > 0 ? 'running'
           : accountErrCount > 0 ? 'error'
             : 'idle';
+    if (err || topErr || accountErrCount || !isObj(raw)) missingSources.push('原生跨所持仓');
     strategies.push({
       key: 'native-spread',
       label: '原生跨所套利',
@@ -1673,6 +1674,7 @@ export async function collectGlobalRiskOverview(
       }
 
       const reconErr = recon ? cleanText(recon.error, 100) : null;
+      if (err || reconErr || !isObj(raw)) missingSources.push('期权持仓');
       const autoOn = schedule?.enabled === true;
       const state: StrategyRunState = err || reconErr ? 'error'
         : recoveryNeeded > 0 ? 'attention'

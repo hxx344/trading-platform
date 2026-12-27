@@ -3631,3 +3631,17 @@ test('Quant P1-10: Bybit inverse 反向合约按 USD 名义额精确折算（BTC
   assert.equal(solBucket.hedgeRatioPct, null, 'L228: markMissing 后对冲率必须置 null 不伪造完整度');
   assert.equal(solBucket.level, 'warn');
 });
+
+test('原生跨所和期权取数失败时不能把缺失敞口标成完整', async () => {
+  const fail = () => { throw new Error('读取中断'); };
+  for (const [nativeState, state] of [
+    [fail, fail],
+    [() => ({ error: '快照读取失败' }), () => ({ reconciliation: { error: '对账失败' } })],
+  ] as const) {
+    const { risk, strategies } = await collectGlobalRiskOverview({ nativeState, options: { running: () => true, state } });
+    assert.equal(risk.dataQuality.partial, true);
+    assert.ok(risk.dataQuality.missingSources.includes('原生跨所持仓'));
+    assert.ok(risk.dataQuality.missingSources.includes('期权持仓'));
+    assert.ok(['native-spread', 'options'].every(key => strategies.some(s => s.key === key && s.state === 'error')));
+  }
+});

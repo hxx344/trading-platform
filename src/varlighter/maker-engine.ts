@@ -292,6 +292,16 @@ interface LiveAdlIncident extends MakerAdlIncidentSummary {
   pendingHedge?: PendingHedge;
 }
 
+/** 人工核验期间不拦截原号查单。原对象可能被回调原地更新，故同时固定引用和证据值。 */
+function snapshotPendingHedge(pending: PendingHedge | null | undefined) {
+  if (!pending) return (current: PendingHedge | null | undefined) => current !== pending;
+  const { clientId, sentAt, qty, accountIndex, absenceBlocked, observedFilledQty } = pending;
+  return (current: PendingHedge | null | undefined) => current !== pending
+    || current.clientId !== clientId || current.sentAt !== sentAt || current.qty !== qty
+    || current.accountIndex !== accountIndex || current.absenceBlocked !== absenceBlocked
+    || current.observedFilledQty !== observedFilledQty;
+}
+
 interface LiveInFlightHedge extends PendingHedge {
   venue: MakerHedgeVenue;
   symbol: string;
@@ -4710,7 +4720,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
               slowFilledQty: activeUnwind.slowFilledQty,
               hedgeStatus: activeUnwind.hedgeStatus,
               hedgedQty: activeUnwind.hedgedQty,
-              hedgeClientIdsLen: activeUnwind.hedgeClientIds.length,
+              hedgeClientIds: [...activeUnwind.hedgeClientIds],
+              hedgeChanged: snapshotPendingHedge(activeUnwind.pendingHedge),
             }
           : null;
         const baselineOrders = new Map(
@@ -4723,15 +4734,20 @@ export function createMakerEngine(options: MakerEngineOptions) {
               absentStreak: o.absentStreak,
               cumFilledQty: o.cumFilledQty,
               hedgedQty: o.hedgedQty,
-              inflightClientId: o.inFlightHedge?.clientId ?? null,
+              hedgeChanged: snapshotPendingHedge(o.inFlightHedge),
               inflightStatus: o.inFlightHedge?.status ?? null,
+              inflightAbsentStreak: o.inFlightHedge?.absentStreak,
+              inflightLastQueryAt: o.inFlightHedge?.lastQueryAt,
             },
           ]),
         );
-        const baselineManualAdlIds = new Set(
+        const baselineManualAdls = new Map(
           liveState.adlIncidents
             .filter(inc => inc.pairKey === pairKey && inc.status === 'manual_review')
-            .map(inc => inc.id),
+            .map(inc => [inc.id, {
+              ref: inc, attempts: inc.attempts, reducedQty: inc.reducedQty, remainingQty: inc.remainingQty,
+              hedgeChanged: snapshotPendingHedge(inc.pendingHedge),
+            }]),
         );
 
         pairActionLocks.add(pairKey);
@@ -4866,7 +4882,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
                 || Math.abs(curUnwind.slowFilledQty - baselineUnwind.slowFilledQty) > QTY_EPS
                 || curUnwind.hedgeStatus !== baselineUnwind.hedgeStatus
                 || Math.abs(curUnwind.hedgedQty - baselineUnwind.hedgedQty) > QTY_EPS
-                || curUnwind.hedgeClientIds.length !== baselineUnwind.hedgeClientIdsLen
+                || curUnwind.hedgeClientIds.length !== baselineUnwind.hedgeClientIds.length
+                || curUnwind.hedgeClientIds.some((id, i) => id !== baselineUnwind.hedgeClientIds[i])
+                || baselineUnwind.hedgeChanged(curUnwind.pendingHedge)
               );
           const ordersChanged = curOrders.length !== baselineOrders.size || curOrders.some(o => {
             const b = baselineOrders.get(o.cloid);
@@ -4880,8 +4898,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
               || o.inFlightHedge?.status === 'sending'
               || Math.abs(o.cumFilledQty - b.cumFilledQty) > QTY_EPS
               || Math.abs(o.hedgedQty - b.hedgedQty) > QTY_EPS
-              || (o.inFlightHedge?.clientId ?? null) !== b.inflightClientId
+              || b.hedgeChanged(o.inFlightHedge)
               || (o.inFlightHedge?.status ?? null) !== b.inflightStatus
+              || o.inFlightHedge?.absentStreak !== b.inflightAbsentStreak
+              || o.inFlightHedge?.lastQueryAt !== b.inflightLastQueryAt
+              || o.inFlightHedge?.absenceBlocked || o.inFlightHedge?.observedFilledQty
             );
           });
           const posChanged = baselinePos === null
@@ -4894,9 +4915,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
                 || Math.abs(curPos.qty - baselinePos.qty) > QTY_EPS
                 || Math.abs((curPos.hedgedQty ?? curPos.qty) - (baselinePos.hedgedQty ?? baselinePos.qty)) > QTY_EPS
               );
-          const adlChanged = liveState.adlIncidents.some(
-            inc => inc.pairKey === pairKey && inc.status !== 'done' && (inc.status === 'reducing' || !baselineManualAdlIds.has(inc.id)),
-          );
+          const curAdls = liveState.adlIncidents.filter(inc => inc.pairKey === pairKey && inc.status !== 'done');
+          const adlChanged = curAdls.length !== baselineManualAdls.size || curAdls.some(inc => {
+            const baseline = baselineManualAdls.get(inc.id);
+            return inc.status !== 'manual_review' || !baseline || inc !== baseline.ref
+              || inc.attempts !== baseline.attempts || inc.reducedQty !== baseline.reducedQty
+              || inc.remainingQty !== baseline.remainingQty || baseline.hedgeChanged(inc.pendingHedge);
+          });
           if (
             pairActionLocks.has(`unwind:${pairKey}`)
             || curOrders.some(o => pairActionLocks.has(`cancel:${o.cloid}`) || hedgeLoopPromises.has(o.cloid))
@@ -4939,7 +4964,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           delete liveState.attentionByPair[pairKey];
           delete liveInFlightUnwinds[pairKey];
           for (const inc of liveState.adlIncidents) {
-            if (inc.pairKey === pairKey && inc.status === 'manual_review' && baselineManualAdlIds.has(inc.id)) {
+            if (inc.pairKey === pairKey && inc.status === 'manual_review' && baselineManualAdls.has(inc.id)) {
               inc.status = 'done';
               inc.note = `${inc.note}（已人工确认双腿配平结清）`;
             }

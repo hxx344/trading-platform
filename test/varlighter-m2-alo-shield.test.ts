@@ -811,6 +811,58 @@ describe('M2 Maker 待核下界', () => {
     await rig.engine.waitLiveIdle();
   }
 
+  const adlFill = (rig: Rig, qty = 1) => parseHlUserFillItem({
+    tid: 91212, coin: 'io:NVDA', px: '201', sz: String(qty), side: 'A', time: rig.now() + 50,
+    dir: 'Auto-Deleveraging', startPosition: '1',
+  }, rig.now() + 50)!;
+
+  for (const owner of ['普通快腿', 'ADL', '强平'] as const) {
+    test(`人工解除等待实仓时${owner}原号新增 0.4，拒绝旧请求并保留在途证据`, async () => {
+      const rig = createLiveTestRig();
+      let resume!: () => void, started!: () => void;
+      const gate = new Promise<void>(resolve => { resume = resolve; });
+      const reading = new Promise<void>(resolve => { started = resolve; });
+      const sent: VenueOrder[] = [];
+      const pending = () => owner === '普通快腿' ? snapshot(rig).orders[0]?.inFlightHedge
+        : owner === 'ADL' ? snapshot(rig).adlIncidents[0]?.pendingHedge : snapshot(rig).inFlightUnwinds?.[pairKey]?.pendingHedge;
+      try {
+        if (owner !== '普通快腿') await open(rig);
+        rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+        rig.setHedgePlaceImpl(async (_, order) => {
+          sent.push(order);
+          return owner === '普通快腿' ? { kind: 'unknown', reason: '无应答' } : { ...conflict, observedFilledQty: 0.2 };
+        });
+        if (owner === '普通快腿') await open(rig);
+        else if (owner === 'ADL') await rig.engine.onHlUserFill(adlFill(rig));
+        else await rig.engine.closeLivePosition(pairKey, 'manual');
+        await rig.engine.waitLiveIdle();
+        assert.equal(pending()?.clientId, sent[0]!.clientId);
+        rig.advanceClock(ORDER_EXPIRY_MS.lighter + 1_000);
+        rig.setReadHedgePosImpl(async () => {
+          started();
+          await gate;
+          return { qty: 0, at: rig.now() };
+        });
+        const clearing = rig.engine.clearLiveAttention(pairKey);
+        await Promise.race([reading, clearing.then(() => assert.fail('未读取实仓即解除'))]);
+        if (owner === '普通快腿') {
+          rig.setHedgeResolveImpl(async (_, order) => {
+            assert.equal(order.clientId, sent[0]!.clientId);
+            return conflict;
+          });
+          await rig.engine.reconcileLive();
+        } else sent[0]!.onUnconfirmed!(conflict);
+        assert.equal(pending()?.observedFilledQty, 0.4);
+        resume();
+        await assert.rejects(clearing, { status: 409, code: 'pair_busy' });
+        assert.deepEqual([sent.length, pending()?.clientId, pending()?.observedFilledQty], [1, sent[0]!.clientId, 0.4]);
+        assert.ok(rig.engine.liveOccupancy().some(item => item.pairKey === pairKey));
+        if (owner === '普通快腿') await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'inflight_hedge_unverified' });
+        else await rig.engine.clearLiveAttention(pairKey);
+      } finally { resume(); rig.cleanup(); }
+    });
+  }
+
   for (const source of ['发单', '发单回调', '查单回调', '反证写盘中断'] as const) {
     test(`${source} 0.4 后迟到的零终态和重启后三空不能触发补单，核清 0.4 只记一次`, async () => {
       const initialClock = Date.UTC(2026, 5, 15, 14, 20, 0);
@@ -902,10 +954,7 @@ describe('M2 Maker 待核下界', () => {
           beforeNext = pending()?.observedFilledQty;
           return { kind: 'done', filledQty: path === 'ADL 核清' ? 0.4 : 0, avgPrice: 200.35, note: '原号回报' };
         });
-        const adl = parseHlUserFillItem({
-          tid: 91212, coin: 'io:NVDA', px: '201', sz: '1', side: 'A', time: rig.now() + 50,
-          dir: 'Auto-Deleveraging', startPosition: '1',
-        }, rig.now() + 50)!;
+        const adl = adlFill(rig);
         if (isUnwind) await rig.engine.closeLivePosition(pairKey, 'manual');
         else await rig.engine.onHlUserFill(adl);
         await rig.engine.waitLiveIdle();

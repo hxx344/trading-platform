@@ -373,9 +373,39 @@ test('Lighter 明确额度拒绝后单批和分批均停发，重启不重挂', 
     assert.match(j.message, /请求额度不足/);
     assert.equal(j.autoResume, undefined);
     f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
     assert.equal(autoResumeAt(f.a.book.state), null);
     assert.equal(f.orders.length, 1);
     assert.equal(f.a.book.state.job!.done, '0');
+  }
+});
+
+test('Bybit 挂单成交后 Lighter 对冲额度拒绝，重启保留首腿及残差，不恢复自动授权', async t => {
+  for (const kind of ['REJECT', 'FAIL', 'sync'] as const) {
+    const f = fixture(t, lighterPair);
+    f.generic('B');
+    f.flags.fill = o => o.venue === 'LIGHTER' ? '0' : o.qty;
+    f.flags.onPlace = o => {
+      if (o.venue !== 'LIGHTER') return;
+      if (kind === 'sync') throw new OrderRejected(LIGHTER_ORDER_LIMIT_MESSAGE, true, false, LIGHTER_ORDER_LIMIT);
+      Object.assign(o, { status: kind, rejection: LIGHTER_ORDER_LIMIT_MESSAGE, rejectionCode: LIGHTER_ORDER_LIMIT });
+    };
+    await executePairBatch(f.a.runtime);
+    assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.filled]), [['BYBIT', 'POC', '10'], ['LIGHTER', 'IOC', '0']]);
+    assert.equal(f.a.book.state.job!.status, 'review');
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    const state = f.a.book.state, job = state.job!;
+    assert.equal(job.status, 'review');
+    assert.equal(job.autoResume, undefined);
+    assert.equal(autoResumeAt(state), null);
+    assert.equal(job.genericRepair?.first?.text, f.orders[0]!.text);
+    assert.equal(job.genericRepair?.first?.filled, '10');
+    assert.equal(job.genericRepair?.hedged, '0');
+    assert.equal(ownedQtyFor(state, lighterPair.legA.symbol), '6');
+    assert.equal(ownedQtyFor(state, lighterPair.legB.symbol), '-16');
+    assert.equal(ownedQtyFor(f.b.book.state, lighterPair.legA.symbol), '10');
+    assert.equal(f.orders.length, 2);
   }
 });
 

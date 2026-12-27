@@ -1628,6 +1628,111 @@ describe('M2 Maker 待核下界', () => {
     } finally { fault.restored = true; rig.cleanup(); }
   });
 
+  for (const failure of ['拒绝', '截断', '不完整', '部分错误'] as const) {
+    test(`断线成交窗口：仅余持仓时首次${failure}，重启仍从旧断点补读，完整才清除`, async () => {
+      const rig = createLiveTestRig();
+      try {
+        await open(rig);
+        const since = rig.now() - 100_000, starts: number[] = [];
+        const recordedSince = () => rig.store.state<{ reconnectSince?: number }>(MAKER_LIVE_STATE_KEY)?.reconnectSince;
+        rig.setFetchFillsImpl(async req => {
+          starts.push(req.startTime);
+          if (starts.length === 1) {
+            if (failure === '拒绝') throw new Error('断线');
+            return { fills: [], complete: failure !== '不完整', truncated: failure === '截断',
+              error: failure === '部分错误' ? '盘口不可用' : null, pages: 1 };
+          }
+          return { fills: [], complete: true, truncated: false, error: null, pages: 1 };
+        });
+        await rig.engine.onHlPrivateReconnected({ disconnectedSince: since });
+        await rig.engine.waitLiveIdle();
+        assert.deepEqual(starts, [since - 5_000], '失败不能触发微任务循环');
+        assert.equal(recordedSince(), since);
+        rig.engine.close();
+        const reboot = rig.buildEngine();
+        try {
+          await reboot.reconcileLive();
+          assert.equal(recordedSince(), undefined);
+          await reboot.reconcileLive();
+          assert.deepEqual(starts, [since - 5_000, since - 5_000, rig.now() - 65_000]);
+          assert.equal(rig.hedgeIocCalls.length, 1);
+        } finally { reboot.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
+
+  test('断线成交窗口：超过常规 65 秒的被动减仓，在截断、完整两次读取中只处理一次', async () => {
+    const rig = createLiveTestRig();
+    try {
+      await open(rig);
+      const since = rig.now(), event = adlFill(rig, 0.4);
+      rig.advanceClock(100_000);
+      const starts: number[] = [];
+      rig.setFetchFillsImpl(async req => {
+        starts.push(req.startTime);
+        const complete = starts.length > 1;
+        return { fills: req.startTime <= event.time ? [event] : [], complete, truncated: !complete, error: null, pages: 1 };
+      });
+      await rig.engine.onHlPrivateReconnected({ disconnectedSince: since });
+      await rig.engine.reconcileLive();
+      await rig.engine.waitLiveIdle();
+      assert.deepEqual(starts, [since - 5_000, since - 5_000]);
+      assert.equal(snapshot(rig).adlIncidents.length, 1);
+      assert.equal(snapshot(rig).positions[0]?.qty, 0.6);
+    } finally { rig.cleanup(); }
+  });
+
+  test('断线成交窗口：在途新断点比首次更早，完整回包不能清掉第二次请求', async () => {
+    const rig = createLiveTestRig(), paused = pauseRequest();
+    try {
+      await open(rig);
+      const starts: number[] = [], t = rig.now();
+      rig.setFetchFillsImpl(async req => {
+        starts.push(req.startTime);
+        if (starts.length === 1) await paused.wait();
+        return { fills: [], complete: true, truncated: false, error: null, pages: 1 };
+      });
+      const a = rig.engine.onHlPrivateReconnected({ disconnectedSince: t - 110_000 });
+      await paused.waiting;
+      const b = rig.engine.onHlPrivateReconnected({ disconnectedSince: t - 180_000 });
+      assert.equal(rig.store.state<{ reconnectSince?: number }>(MAKER_LIVE_STATE_KEY)?.reconnectSince, t - 180_000);
+      paused.release();
+      await Promise.all([a, b]);
+      await rig.engine.waitLiveIdle();
+      assert.deepEqual(starts, [t - 115_000, t - 185_000]);
+      assert.equal(rig.store.state<{ reconnectSince?: number }>(MAKER_LIVE_STATE_KEY)?.reconnectSince, undefined);
+    } finally { paused.release(); rig.cleanup(); }
+  });
+
+  test('断线成交窗口：自动重试有间隔和上限，仍未完成时告警，显式复核成功后恢复', async () => {
+    const rig = createLiveTestRig();
+    try {
+      await open(rig);
+      const since = rig.now() - 100_000, starts: number[] = [];
+      let ok = false;
+      rig.setFetchFillsImpl(async req => {
+        starts.push(req.startTime);
+        return { fills: [], complete: ok, truncated: !ok, error: null, pages: 1 };
+      });
+      await rig.engine.onHlPrivateReconnected({ disconnectedSince: since });
+      const tick = async (ms: number) => {
+        rig.advanceClock(ms);
+        rig.engine.tick();
+        await rig.engine.waitLiveIdle();
+      };
+      await tick(500);
+      assert.equal(starts.length, 1);
+      for (let i = 0; i < 5; i++) await tick(30_000);
+      assert.deepEqual(starts, Array(4).fill(since - 5_000));
+      assert.ok(rig.engine.liveAlerts().some(a => a.key === 'maker-reconnect-incomplete'));
+      ok = true;
+      await rig.engine.reconcileLive();
+      assert.equal(starts.length, 5);
+      assert.equal(starts[4], since - 5_000);
+      assert.ok(!rig.engine.liveAlerts().some(a => a.key === 'maker-reconnect-incomplete'));
+    } finally { rig.cleanup(); }
+  });
+
   for (const source of ['发单', '原号查询'] as const) {
     test(`快腿第四次部分成交补写：${source}回报到限时残余 0.6 必须保留关注且不发第五笔`, async () => {
       const rig = createLiveTestRig();

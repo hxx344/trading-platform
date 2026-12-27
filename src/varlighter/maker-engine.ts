@@ -390,6 +390,8 @@ interface LiveManagedOrder {
 
 interface PersistedMakerLiveState {
   nextClientId: number;
+  /** 最早尚未完整读回的私有流断线时间，含已发出的历史查询。 */
+  reconnectSince?: number;
   orders: LiveManagedOrder[];
   positions: MakerPosition[];
   adlIncidents: LiveAdlIncident[];
@@ -618,6 +620,8 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
   }
   return {
     nextClientId: maxSeenId,
+    ...(typeof raw.reconnectSince === 'number' && Number.isFinite(raw.reconnectSince) && raw.reconnectSince >= 0
+      ? { reconnectSince: raw.reconnectSince } : {}),
     orders,
     positions,
     adlIncidents,
@@ -795,7 +799,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
   const liveEmergencyRetries = new Map<string, { count: number; lastAt: number }>();
   const lastHedgeFillAtByMarket = new Map<string, number>();
   let reconcileInFlight: Promise<void> | null = null;
-  let pendingReconnectSince: number | null = null;
+  // 只有新通知可以立即排队。先前查询不完整时只允许定时退避或显式复核。
+  let reconnectRequested = false;
+  let reconnectFailures = 0;
+  let lastReconnectFailureAt = 0;
+  const reconnectDelays = [5_000, 10_000, 20_000];
   let reconnectQueued = false;
   let liveOrderSeq = 0;
   let liveTradeSeq = 0;
@@ -930,6 +938,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function serializeLiveState(): PersistedMakerLiveState {
     return {
       nextClientId: liveState.nextClientId,
+      ...(liveState.reconnectSince !== undefined ? { reconnectSince: liveState.reconnectSince } : {}),
       orders: [...liveOrdersByCloid.values()].map(o => ({
         ...o,
         record: { ...o.record },
@@ -3071,23 +3080,30 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   function schedulePendingReconnect(): void {
-    if (closed || pendingReconnectSince === null || reconnectQueued || reconcileInFlight || unsavedHedgeEvidence) return;
+    if (closed || !reconnectRequested || reconnectQueued || reconcileInFlight || unsavedHedgeEvidence) return;
     reconnectQueued = true;
     // 留到事务发布和当前调用栈结束后。补写失败时只保留最早时间，避免忙重试。
     void trackLiveTask(Promise.resolve().then(async () => {
       reconnectQueued = false;
-      if (!closed && pendingReconnectSince !== null && !unsavedHedgeEvidence) await reconcileLive();
+      if (!closed && reconnectRequested && !unsavedHedgeEvidence) await reconcileLive();
     })).catch(error => log(`varlighter: 重连补查失败：${scrubHlPrivate(error instanceof Error ? error.message : String(error))}`));
   }
 
   async function reconcileLive(opts?: { openOrders?: readonly HlOpenOrderEntry[]; disconnectedSince?: number | null }): Promise<void> {
-    if (opts && 'disconnectedSince' in opts) {
-      pendingReconnectSince = Math.min(pendingReconnectSince ?? Infinity, opts.disconnectedSince ?? now() - 60_000);
+    if (opts && 'disconnectedSince' in opts && (liveOrdersByCloid.size || livePositionsByPair.size)) {
+      const since = opts.disconnectedSince;
+      const from = typeof since === 'number' && Number.isFinite(since) && since >= 0 && since <= now()
+        ? since : Math.max(0, now() - 60_000);
+      reconnectRequested = true;
+      liveState.reconnectSince = Math.min(liveState.reconnectSince ?? Infinity, from);
+      if (!saveHedgeProgress()) return;
     }
     if (reconcileInFlight) return reconcileInFlight;
     if (!flushHedgeEvidence()) return;
-    const disconnectedSince = pendingReconnectSince;
-    pendingReconnectSince = null;
+    const disconnectedSince = liveState.reconnectSince;
+    reconnectRequested = false;
+    let historyComplete = true;
+    let processed = false;
     const task = trackLiveTask((async () => {
       const nowMs = now();
       if (opts?.openOrders) {
@@ -3107,7 +3123,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
       }
 
-      if (options.live?.fetchSlowFillsWindow && (liveOrdersByCloid.size > 0 || livePositionsByPair.size > 0)) {
+      const needsHistory = liveOrdersByCloid.size > 0 || livePositionsByPair.size > 0;
+      if (needsHistory && !options.live?.fetchSlowFillsWindow) historyComplete = false;
+      if (options.live?.fetchSlowFillsWindow && needsHistory) {
         const earliestOrderAt = [...liveOrdersByCloid.values()].reduce(
           (min, o) => Math.min(min, o.record.createdAt),
           disconnectedSince ?? nowMs - 60_000,
@@ -3123,6 +3141,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
             knownOwnCloids: knownOwnCloids(),
             signal: liveSignalFor(),
           }).catch(() => null);
+          if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
           for (const fill of res.fills) {
             await handleHlUserFill(fill);
@@ -3142,8 +3161,19 @@ export function createMakerEngine(options: MakerEngineOptions) {
     reconcileInFlight = task;
     try {
       await task;
+      processed = historyComplete && !unsavedHedgeEvidence;
     } finally {
       if (reconcileInFlight === task) reconcileInFlight = null;
+      if (disconnectedSince !== undefined) {
+        if (processed && !reconnectRequested) {
+          delete liveState.reconnectSince;
+          reconnectFailures = 0;
+          saveHedgeProgress();
+        } else if (!processed) {
+          reconnectFailures++;
+          lastReconnectFailureAt = now();
+        }
+      }
       schedulePendingReconnect();
     }
   }
@@ -4216,6 +4246,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
   }
 
   function stepTimersNow(nowMs: number): void {
+    if (liveState.reconnectSince !== undefined && !closed && !reconcileInFlight && !reconnectRequested
+      && !unsavedHedgeEvidence && reconnectFailures <= reconnectDelays.length
+      && (reconnectFailures === 0 || nowMs < lastReconnectFailureAt
+        || nowMs - lastReconnectFailureAt >= reconnectDelays[reconnectFailures - 1]!)) {
+      void reconcileLive().catch(error => log(`varlighter: 断线窗口复核失败：${scrubHlPrivate(error instanceof Error ? error.message : String(error))}`));
+    }
     const cfg = sim.config();
     if (cfg.mode === 'live') {
       for (const ord of [...liveOrdersByCloid.values()]) {
@@ -5547,6 +5583,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const cfg = sim.config();
       if (cfg.mode !== 'live' && !hasLiveActiveState()) return [];
       const out: Array<{ key: string; text: string }> = [];
+      if (liveState.reconnectSince !== undefined && reconnectFailures > reconnectDelays.length) {
+        out.push({ key: 'maker-reconnect-incomplete', text: '【DEX M2 断线成交回补未完成】已保留最早断点，请检查私有流和历史接口并核对原单与持仓。' });
+      }
       const rt = sim.runtime();
       const db = sim.dbStatus();
       if (rt.halt) {

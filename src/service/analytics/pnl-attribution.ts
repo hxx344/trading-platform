@@ -8,7 +8,7 @@ import { applyLegBalances, type OilSnapshot } from './position-ledger.ts';
 import { closedCapital } from './capital.ts';
 import { exDivClosedPnl } from './exdiv-pnl.ts';
 import { parsePage, type PageCursor } from '../../contracts.ts';
-import { readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
+import { createLegsReader, readLegsWindow, type LegsMarketModule, type LegsWindowSnapshot } from './legs-reader.ts';
 import {
   boundedLocalRead,
   errorSummary,
@@ -1445,31 +1445,47 @@ export async function collectPnlAttribution(
   const topNotes: string[] = [];
 
   let legsSnapshot: LegsWindowSnapshot | null = null;
+  let full: LegsWindowSnapshot | null = null;
   if (collectors.readLegs) {
     try {
       legsSnapshot = collectors.readLegs(windowStartMs);
+      full = legsSnapshot;
     } catch (error) {
       missingSources.push('executor-store');
       topNotes.push(`双腿执行库只读读取失败：${errorSummary(error)}`);
+    }
+    if (legsSnapshot && windowStartMs !== null) {
+      try {
+        full = collectors.fullLegs ? collectors.fullLegs() :
+          collectors.storeDb ? readLegsWindow(collectors.storeDb, null) : collectors.readLegs(null);
+      } catch {
+        full = null;
+        missingSources.push('executor-history');
+        topNotes.push('缺执行库期初历史，暂不确认策略成本');
+      }
     }
   } else if (collectors.storeDb) {
     try {
-      legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
+      if (windowStartMs !== null && !collectors.fullLegs) {
+        const reader = createLegsReader(collectors.storeDb);
+        full = reader.readFull();
+        legsSnapshot = reader.readWindow(windowStartMs);
+      } else {
+        legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
+        full = legsSnapshot;
+      }
     } catch (error) {
       missingSources.push('executor-store');
       topNotes.push(`双腿执行库只读读取失败：${errorSummary(error)}`);
     }
-  }
-
-  let full = legsSnapshot;
-  if (legsSnapshot && windowStartMs !== null) {
-    try {
-      full = collectors.fullLegs ? collectors.fullLegs() :
-        collectors.storeDb ? readLegsWindow(collectors.storeDb, null) : collectors.readLegs!(null);
-    } catch {
-      full = null;
-      missingSources.push('executor-history');
-      topNotes.push('缺执行库期初历史，暂不确认策略成本');
+    if (legsSnapshot && windowStartMs !== null && collectors.fullLegs) {
+      try {
+        full = collectors.fullLegs();
+      } catch {
+        full = null;
+        missingSources.push('executor-history');
+        topNotes.push('缺执行库期初历史，暂不确认策略成本');
+      }
     }
   }
   let oil: OilSnapshot | null = null;

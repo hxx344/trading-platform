@@ -143,7 +143,7 @@ STRC 复用同修订且连续授权的资产零仓样本。资产仓位表增加
 
 本模块为平台补齐纯本地只读的组合级归因分析、风险调整绩效与跨策略执行质量监控层：
 
-- **纯本地只读（0 阻塞外网请求）**：只读本进程 SQLite 账本（`asset.sqlite` 异步 `await asset.history()`、`executor-live.sqlite`、`oil-pnl.sqlite`）、各模块本地内存/视图快照与 DEX 本地 IPC（`DexForward.page(..., { noFetch: true })`，基于仓库统一 `anySignal` 有界超时 `1,500ms`，遵守 L206）；`overview()` 单次请求内对共享本地源与 DEX `live`/`maker` IPC 做请求级去重。
+- **纯本地只读（0 阻塞外网请求）与单飞短缓存**：只读本进程 SQLite 账本（`asset.sqlite` 异步 `await asset.history()`、`executor-live.sqlite`、`oil-pnl.sqlite`）、各模块本地内存/视图快照与 DEX 本地 IPC（`DexForward.page(..., { noFetch: true })`，基于仓库统一 `anySignal` 有界超时 `1,500ms`，遵守 L206）；`openAnalytics` 在实例级预编译 `executor-live.sqlite` 只读 SQL 并按 `(PRAGMA data_version, total_changes())` 缓存单份 `cachedFullLegs`、在内存按 `createdAt >= windowStartMs` 切片消除同请求二次全表 `JSON.parse`；`overview`、`attribution`、`execution` 提供按 `range` 的 `2,000ms` singleflight 合并短缓存并标记 `markImmutableView`（配合 `ReadViewCache` 204 协商）；`external-arb` 仅保留服务端 `2,000ms` singleflight 缓存且不标记 `markImmutableView`。
 - **零主库表结构改动**：不修改任何现有交易主库或策略库迁移脚本，回滚无需迁移数据。
 - **严守四进程隔离**：`src/service/analytics/**` 严禁导入 `src/varlighter/**`，所有 DEX 价差数据仅通过 `DexForward` IPC 读取。
 - **诚实口径（不臆造、不补 0）**：任一模块账本未记录的分项（如手续费明细缺证、资金费、美元滑点、ACK 毫秒延迟）严格输出 `null`，并在 `dataQuality` 与 `notes` 中如实注明统计口径；纯模拟盘策略（`fundingbook`）显式标注 `paperOnly: true` 并排除在实盘合计之外。

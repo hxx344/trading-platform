@@ -3,6 +3,7 @@
 // - 严格查询参数白名单与值域校验；导出路由强制 CSV 公式注入中和与 2,000 行 / 2 MiB 双上限
 import { ContractError } from '../../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleTextReply } from '../../module-routes.ts';
+import { markImmutableView } from '../../read-view-server.ts';
 import { formatAnalyticsExport } from './export.ts';
 import type { ExternalArbRange, ExternalArbReport } from './external-arb/types.ts';
 import {
@@ -129,12 +130,12 @@ export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp
           const report = await views.attribution(range, request.signal);
           if (!moduleKey) return ok(report);
           const matched = report.modules.find(item => item.module === moduleKey) ?? null;
-          return ok({
+          return ok(markImmutableView({
             ...report,
             module: moduleKey,
             selected: matched,
             modules: matched ? [matched] : [],
-          });
+          }));
         },
       },
       {

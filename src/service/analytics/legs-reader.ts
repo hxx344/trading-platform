@@ -1,7 +1,8 @@
 // 本地双腿执行主库（executor-live.sqlite）只读投影（docs/analytics.md）：
 // - 仅做 SELECT 只读查询，严禁写入或修改任何表结构
 // - 复用 src/contracts.ts 的 marketOfSymbols 归类 oil / hynix / goldoil / native-spread
-import type { DatabaseSync } from 'node:sqlite';
+// - 支持实例级预编译 SQL 语句与按 (PRAGMA data_version, total_changes()) 校验的 cachedFullLegs 内存窗口切片，消除同请求/跨请求重复 JSON.parse
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { units } from '../../decimal.ts';
 import { marketOfSymbols } from '../../contracts.ts';
 import { isObj, parseDecimalNum, strOrNull, type AnalyticsModuleKey } from './types.ts';
@@ -53,7 +54,30 @@ export interface LegsWindowSnapshot {
   malformed?: boolean;
 }
 
+interface FullLegsCacheRecord {
+  versionKey: string;
+  full: LegsWindowSnapshot;
+  overflowCreatedAt: number | null;
+}
+
+interface PreparedLegsStatements {
+  dataVersion: StatementSync;
+  totalChanges: StatementSync;
+  fullJobs: StatementSync;
+  windowJobs: StatementSync;
+  allOps: StatementSync;
+  opsByJobs: StatementSync;
+}
+
+export interface LegsReader {
+  readWindow(windowStartMs: number | null): LegsWindowSnapshot;
+  readFull(): LegsWindowSnapshot;
+  fingerprint(): string;
+}
+
 const MAX_JOBS_SCAN = 5_000;
+const LEGS_MODULES: readonly LegsMarketModule[] = ['oil', 'hynix', 'goldoil', 'native-spread'];
+const preparedByDb = new WeakMap<DatabaseSync, PreparedLegsStatements>();
 
 function emptyMap<T>(): Record<LegsMarketModule, T[]> {
   return {
@@ -70,18 +94,49 @@ function classifyJobModule(parsed: Record<string, unknown>, symbols: readonly st
   return market === 'native' ? 'native-spread' : market;
 }
 
-export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): LegsWindowSnapshot {
+function getPrepared(db: DatabaseSync): PreparedLegsStatements {
+  let stmts = preparedByDb.get(db);
+  if (!stmts) {
+    stmts = {
+      dataVersion: db.prepare('PRAGMA data_version'),
+      totalChanges: db.prepare('SELECT total_changes() AS tc'),
+      fullJobs: db.prepare('SELECT id, status, created_at, json FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?'),
+      windowJobs: db.prepare('SELECT id, status, created_at, json FROM jobs WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?'),
+      allOps: db.prepare('SELECT id, job_id, leg, venue, client_order_id, state, settled, json FROM operations ORDER BY rowid ASC'),
+      opsByJobs: db.prepare('SELECT id, job_id, leg, venue, client_order_id, state, settled, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC'),
+    };
+    preparedByDb.set(db, stmts);
+  }
+  return stmts;
+}
+
+function readDbFingerprint(db: DatabaseSync): string {
+  try {
+    if (!db.isOpen) return 'closed';
+    const stmts = getPrepared(db);
+    const dvRow = stmts.dataVersion.get() as { data_version?: number } | undefined;
+    const tcRow = stmts.totalChanges.get() as { tc?: number } | undefined;
+    return `${dvRow?.data_version ?? 0}:${tcRow?.tc ?? 0}:${db.isTransaction ? 1 : 0}`;
+  } catch {
+    return 'err';
+  }
+}
+
+function parseLegsRows(
+  rows: unknown[],
+  fetchOps: (jobIds: readonly string[], truncated: boolean) => unknown[],
+): { snapshot: LegsWindowSnapshot; overflowCreatedAt: number | null } {
   const jobsByModule = emptyMap<LegJobSummary>();
   const opsByModule = emptyMap<LegOperationSummary>();
   const jobToModule = new Map<string, LegsMarketModule>();
   const originals = new Map<string, Record<string, unknown>[]>();
 
-  const rows = windowStartMs === null
-    ? db.prepare('SELECT id, status, created_at, json FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(MAX_JOBS_SCAN + 1)
-    : db.prepare('SELECT id, status, created_at, json FROM jobs WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(windowStartMs, MAX_JOBS_SCAN + 1);
-
   let malformed = false;
   const truncated = rows.length > MAX_JOBS_SCAN;
+  const overflowRow = truncated ? rows[MAX_JOBS_SCAN] : null;
+  const overflowCreatedAt = isObj(overflowRow) && typeof overflowRow.created_at === 'number' && Number.isFinite(overflowRow.created_at)
+    ? overflowRow.created_at
+    : null;
   const keptRows = truncated ? rows.slice(0, MAX_JOBS_SCAN) : rows;
   const jobIds: string[] = [];
 
@@ -121,30 +176,41 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
       };
     });
 
-    jobsByModule[mod].push({ id, module: mod, status, createdAt, legs, action: strOrNull(parsed.action), manual: status === 'attention' || parsed.acknowledgedAt != null || !!parsed.fourLegQuantityIssue });
+    jobsByModule[mod].push({
+      id,
+      module: mod,
+      status,
+      createdAt,
+      legs,
+      action: strOrNull(parsed.action),
+      manual: status === 'attention' || parsed.acknowledgedAt != null || !!parsed.fourLegQuantityIssue,
+    });
     if (parsed.id === id && parsed.status === status) originals.set(id, rawLegs);
     jobToModule.set(id, mod);
     jobIds.push(id);
   }
 
   if (jobIds.length === 0) {
-    return { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) };
+    return {
+      snapshot: { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) },
+      overflowCreatedAt,
+    };
   }
 
-  const opRows = db.prepare(
-    'SELECT id, job_id, leg, venue, client_order_id, state, settled, json FROM operations WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC',
-  ).all(JSON.stringify(jobIds));
+  const opRows = fetchOps(jobIds, truncated);
 
   for (const rawOp of opRows) {
     if (!isObj(rawOp)) continue;
-    const id = strOrNull(rawOp.id);
     const jobId = strOrNull(rawOp.job_id);
+    const mod = jobId ? jobToModule.get(jobId) : undefined;
+    const id = strOrNull(rawOp.id);
     const leg = typeof rawOp.leg === 'number' && Number.isFinite(rawOp.leg) ? rawOp.leg : null;
     const state = strOrNull(rawOp.state);
     const jsonText = typeof rawOp.json === 'string' ? rawOp.json : null;
-    if (!id || !jobId || leg === null || !state || !jsonText) { malformed = true; continue; }
-
-    const mod = jobToModule.get(jobId);
+    if (!id || !jobId || leg === null || !state || !jsonText) {
+      if (mod || !jobId) malformed = true;
+      continue;
+    }
     if (!mod) continue;
 
     let parsed: unknown;
@@ -179,9 +245,10 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
       jobId,
       leg,
       state,
-      quantityText: strOrNull(parsed.filledQuantity), priceText: strOrNull(parsed.averagePrice),
+      quantityText: strOrNull(parsed.filledQuantity),
+      priceText: strOrNull(parsed.averagePrice),
       uncertain: !verified || parsed.releasedAt != null || !!parsed.varDisputedFill || parsed.state !== state ||
-        !['filled','canceled','rejected','not-sent','not-created'].includes(state),
+        !['filled', 'canceled', 'rejected', 'not-sent', 'not-created'].includes(state),
       requestedQty,
       filledQty,
       averagePrice,
@@ -190,5 +257,96 @@ export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): 
     });
   }
 
-  return { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) };
+  return {
+    snapshot: { jobsByModule, opsByModule, truncated, ...(malformed ? { malformed } : {}) },
+    overflowCreatedAt,
+  };
+}
+
+export function sliceLegsWindow(
+  full: LegsWindowSnapshot,
+  windowStartMs: number | null,
+  overflowCreatedAt: number | null = null,
+): LegsWindowSnapshot {
+  if (windowStartMs === null) return full;
+  const jobsByModule = emptyMap<LegJobSummary>();
+  const opsByModule = emptyMap<LegOperationSummary>();
+  const keptIds = new Set<string>();
+
+  for (const mod of LEGS_MODULES) {
+    const srcJobs = full.jobsByModule[mod];
+    const dstJobs = jobsByModule[mod];
+    for (let i = 0; i < srcJobs.length; i++) {
+      const job = srcJobs[i]!;
+      // srcJobs 按 created_at DESC 排列，一旦低于 windowStartMs 即可提前终止该模块后续遍历
+      if (job.createdAt < windowStartMs) break;
+      dstJobs.push(job);
+      keptIds.add(job.id);
+    }
+    if (dstJobs.length > 0) {
+      const srcOps = full.opsByModule[mod];
+      const dstOps = opsByModule[mod];
+      for (let i = 0; i < srcOps.length; i++) {
+        const op = srcOps[i]!;
+        if (keptIds.has(op.jobId)) dstOps.push(op);
+      }
+    }
+  }
+
+  const truncated = full.truncated && overflowCreatedAt !== null && overflowCreatedAt >= windowStartMs;
+  return {
+    jobsByModule,
+    opsByModule,
+    truncated,
+    ...(full.malformed ? { malformed: true } : {}),
+  };
+}
+
+function queryWindowInternal(
+  db: DatabaseSync,
+  windowStartMs: number | null,
+): { snapshot: LegsWindowSnapshot; overflowCreatedAt: number | null } {
+  const stmts = getPrepared(db);
+  const rows = windowStartMs === null
+    ? stmts.fullJobs.all(MAX_JOBS_SCAN + 1)
+    : stmts.windowJobs.all(windowStartMs, MAX_JOBS_SCAN + 1);
+  return parseLegsRows(rows, (jobIds, truncated) => (
+    windowStartMs === null && !truncated
+      ? stmts.allOps.all()
+      : stmts.opsByJobs.all(JSON.stringify(jobIds))
+  ));
+}
+
+export function readLegsWindow(db: DatabaseSync, windowStartMs: number | null): LegsWindowSnapshot {
+  return queryWindowInternal(db, windowStartMs).snapshot;
+}
+
+export function createLegsReader(db: DatabaseSync): LegsReader {
+  let cached: FullLegsCacheRecord | null = null;
+
+  const ensureFull = (): FullLegsCacheRecord => {
+    const inTx = db.isTransaction;
+    const versionKey = inTx ? '' : readDbFingerprint(db);
+    if (!inTx && cached && cached.versionKey === versionKey) {
+      return cached;
+    }
+    const { snapshot, overflowCreatedAt } = queryWindowInternal(db, null);
+    const next: FullLegsCacheRecord = { versionKey, full: snapshot, overflowCreatedAt };
+    if (!inTx && versionKey !== 'err' && versionKey !== 'closed') {
+      cached = next;
+    }
+    return next;
+  };
+
+  return {
+    fingerprint: () => readDbFingerprint(db),
+    readFull: () => ensureFull().full,
+    readWindow(windowStartMs: number | null): LegsWindowSnapshot {
+      const rec = ensureFull();
+      if (windowStartMs === null) return rec.full;
+      // 仅当全表存在损坏行时回退精确按窗 SQL，保证窗口外坏行不误标当前窗口 malformed
+      if (rec.full.malformed) return queryWindowInternal(db, windowStartMs).snapshot;
+      return sliceLegsWindow(rec.full, windowStartMs, rec.overflowCreatedAt);
+    },
+  };
 }

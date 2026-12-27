@@ -360,6 +360,7 @@ export class ApyxExecStore {
     try {
       this.db.exec(`
         PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 67108864;
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 2000;

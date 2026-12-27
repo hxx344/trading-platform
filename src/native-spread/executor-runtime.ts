@@ -140,6 +140,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     }
     signal?.throwIfAborted();
     protectNativePlan(pair.plan, pair.quoteEvidence, !!bounds, jointThreshold, requireFok);
+    // A fresh interactive preview can authorize the change. Automatic re-previews only inherit the original rule's grant.
+    const binance = pair.plan.legs.find(leg => leg.venue === 'binance' && leg.binanceOpposite !== undefined);
+    if (binance && (!bounds || budget?.binanceAutoLower === true)) binance.binanceAutoLower = true;
     if (bounds && nativeDepth?.owns(pair.quoteEvidence[0])) {
       protectedExecution({ action: ticket.action, legs: pair.plan.legs }, pair.quoteEvidence, nativeDepth);
     }

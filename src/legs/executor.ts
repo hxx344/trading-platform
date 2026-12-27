@@ -108,8 +108,9 @@ export interface PlannedLeg {
   accountMode: string;
   positionMode: 'one-way' | 'hedge';
   baseline: string;
-  /** Only new Binance native opens opt into automatic tier selection. Both sides share the limit. */
+  /** Both sides share the limit. Only new confirmations authorize automatic adjustment. */
   binanceOpposite?: string;
+  binanceAutoLower?: true;
   instrument: Instrument;
   /** Worst acceptable book price for this leg's side, fixed at preview. The lead sends it as an IOC limit (a chase lead as its maxChasePrice); the hedge only checks it before the lead goes out. Absent in rows written before it existed. */
   priceBound?: string | null;
@@ -1682,7 +1683,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const { counterContractSize: _counterContractSize, ...rest } = value as Preview & { counterContractSize?: string };
     return {
       ...rest,
-      legs: value.legs.map(({ accountKey: _key, accountId, binanceOpposite: _other, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
+      legs: value.legs.map(({ accountKey: _key, accountId, binanceOpposite: _other, binanceAutoLower: _lower, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
     };
   };
 
@@ -1699,7 +1700,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
   function limitRefusal(job: Job, op: Operation | undefined): op is Operation {
     return !!op && op.reasonCode === 'binance_position_limit' && op.state === 'rejected' && op.venue === 'binance'
-      && op.leg === capacityLeg(job)?.index && op.remoteId === null && op.venueStatus === null && op.averagePrice === null
+      && op.leg === capacityLeg(job)?.index && job.legs[op.leg]?.binanceAutoLower === true
+      && op.remoteId === null && op.venueStatus === null && op.averagePrice === null
       && op.identityMismatchAt == null && op.sentAt !== null && boundedFill(op) === 0n && originalOrder(job, op);
   }
   function capacityAccess(leg: PlannedLeg) {
@@ -1755,7 +1757,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
 
-  async function ensureCapacity(job: PairJob, leg: PlannedLeg, snapshot: AccountSnapshot, ask: string,
+  async function ensureCapacity(job: PairJob, leg: PlannedLeg, snapshot: AccountSnapshot, book: Quote,
     risk: Awaited<ReturnType<typeof readCapacity>>, hedgeQuantity?: string) {
     const { config, at } = risk, binding = bindingStillValid(leg), api = capacityAccess(leg);
     const opposite = positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long');
@@ -1767,13 +1769,23 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const until = Math.min(at, snapshot.receivedAt) + budgets.sendQuoteMaxAgeMs;
     if (now() > until) reject('venue_read_failed', 'Binance 持仓限额读取已过期', 409);
     const held = expectedPosition(job, leg.index, own), remaining = hedgeQuantity ?? unfilledOf(job, leg.index);
-    const demand = binanceDemand(leg, config, ask, held, remaining);
+    const demand = binanceDemand(leg, config, book.ask, held, remaining);
     assertCapacityOwner(job);
     if (previous && (previous.state !== 'verified' || config.leverage > previous.target || config.isolated !== previous.isolated)) {
       reject('binance_capacity', 'Binance 调档后的账户设置已变化，未继续开仓', 409);
     }
     const needsChange = forced || cmp(config.maxNotional, demand.required) < 0;
-    if (!needsChange && !previous) return until;
+    const evidence = (available?: string | null) => ({
+      until,
+      verifyAsk(ask: string) {
+        if (cmp(ask, book.ask) <= 0) return;
+        const latest = binanceDemand(leg, config, ask, held, remaining);
+        if (cmp(config.maxNotional, latest.required) < 0) reject('price_moved', '签名期间 Binance 所需持仓额度上升，未发送首腿', 409);
+        if (available !== undefined) latest.checkMargin(config.leverage, available, 'price_moved');
+      },
+    });
+    if (!needsChange && !previous) return evidence();
+    if (leg.binanceAutoLower !== true) reject('binance_capacity', 'Binance 持仓额度不足，旧规则未授权调档，未开仓', 409);
     if (needsChange && (previous?.count ?? 0) >= 3) reject('binance_capacity', 'Binance 已达本次开仓的 3 次自动调档上限', 409);
     const venue = connectorFor('binance');
     if (!venue.accountBalance) return reject('binance_capacity', '无法读取 Binance 可用保证金，未调整杠杆', 409);
@@ -1786,7 +1798,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const target = needsChange ? demand.target(tiers) : config.leverage;
     demand.checkMargin(target, balance.available);
-    if (!needsChange) return until;
+    if (!needsChange) return evidence(balance.available);
 
     // Tier and balance reads may have waited on the exchange. A concurrent close or new order must veto the write itself.
     await Promise.all(job.legs.map(async item => {
@@ -1802,6 +1814,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const count = (previous?.count ?? 0) + 1;
     const check = () => {
       assertSendable();
+      checkBook(book, now(), budgets.sendQuoteMaxAgeMs);
       const current = readJob(job.id);
       if (FINAL_JOB.has(current.status) || stopRequested(job.id) || now() > until ||
           (!hedgeQuantity && (current.holdNewSends || current.leadWithdraw || now() >= current.deadlineAt))) {
@@ -1915,8 +1928,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const books = checks.map(check => check.quote);
     const execution = protectedPair ? orderRules?.checkExecution?.(job, [books[0]!, books[1]!]) : undefined;
-    const capacityUntil = risk && binance
-      ? await ensureCapacity(job, binance, checks[binance.index]!.snapshot, books[binance.index]!.ask, risk) : Infinity;
+    const capacity = risk && binance
+      ? await ensureCapacity(job, binance, checks[binance.index]!.snapshot, books[binance.index]!, risk) : undefined;
     return {
       books,
       execution: execution && {
@@ -1931,6 +1944,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             checkBook(quote, now(), budgets.sendQuoteMaxAgeMs);
             orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }), quote);
           }
+          if (binance) capacity?.verifyAsk(latest[binance.index]!.ask);
           const revised = orderRules?.checkExecution?.(job, [latest[0]!, latest[1]!]);
           if (!revised || (job.action === 'open'
             ? cmp(execution.limit, revised.limit) > 0 || cmp(execution.limit, revised.worst) < 0
@@ -1940,7 +1954,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         },
       },
       accountsValidUntil: hasVar || protectedPair || risk
-        ? Math.min(capacityUntil, Math.min(...checks.map(({ snapshot }) => snapshot.receivedAt)) + budgets.sendQuoteMaxAgeMs) : undefined,
+        ? Math.min(capacity?.until ?? Infinity, Math.min(...checks.map(({ snapshot }) => snapshot.receivedAt)) + budgets.sendQuoteMaxAgeMs) : undefined,
     };
   }
   /**
@@ -2022,11 +2036,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     };
     // A delayed hedge can itself open an unpaired position after an external close.
     // Keep the fast path independent of the lead venue for immediate risk reduction.
-    const [snapshot, leadSnapshot, , risk] = await Promise.all([
+    const [snapshot, leadSnapshot, , risk, book] = await Promise.all([
       leadBinding ? readPairAccount(binding, leg.symbol, undefined, true) : readAccount(binding, leg.symbol, undefined, true),
       leadBinding ? readLead(leadBinding) : undefined,
       orderRules?.checkInstrument(job, leg, legRuleReads, { hedgeQuantity: quantity }),
       adjust ? readCapacity(leg) : undefined,
+      adjust ? legRuleReads.freshBook(leg.venue, leg.symbol) : undefined,
     ]);
     if (fastUntil !== null && now() > fastUntil) return guardHedge(job, quantity, null);
     // This job's own orders may still show in a snapshot read just after they ended (as in guardLead): a chasing hedge's post cancelled a moment ago.
@@ -2040,8 +2055,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (cmp(actual.baseline, expectedPosition(job, 0, own)) !== 0 || actual.positionMode !== lead.positionMode) {
       reject('position_changed', '首腿实际持仓与已确认成交不符，暂不补发对冲腿', 409);
     }
-    const capacityUntil = risk ? await ensureCapacity(job, leg, snapshot, leg.quote.ask, risk, quantity) : Infinity;
-    return { books: [], recovery: true, accountsValidUntil: Math.min(capacityUntil, Math.min(leadSnapshot.receivedAt, snapshot.receivedAt) + budgets.sendQuoteMaxAgeMs) };
+    if (book) checkBook(book, at, budgets.sendQuoteMaxAgeMs);
+    const capacity = risk && book ? await ensureCapacity(job, leg, snapshot, book, risk, quantity) : undefined;
+    return { books: book ? [book] : [], recovery: true, accountsValidUntil: Math.min(capacity?.until ?? Infinity, Math.min(leadSnapshot.receivedAt, snapshot.receivedAt) + budgets.sendQuoteMaxAgeMs) };
   }
   const legRuleReads: LegRuleReads = {
     instrument: (venue, symbol) => readInstrument(venue, symbol, undefined, venue === 'gate'),
@@ -2785,6 +2801,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const next = upcoming?.order;
     if (next) {
+      // A verified zero-fill refusal leaves the same empty batch as the first pre-send check.
+      // Only market conditions can requeue it. Account and adjustment failures still stop the rule.
+      const finishEmptyRetry = (error: unknown) => {
+        if (!(error instanceof ContractError) || hedges.length || job.binanceAdjustment?.state !== 'verified' ||
+            job.binanceAdjustment.source !== leads.at(-1)?.id || !leads.every(op => limitRefusal(job, op)) || stopRequested(job.id)) return false;
+        const code = error.code === 'price_moved' ? error.code : pairs.native.orders?.leadEndCode(error.code);
+        if (code !== 'price_moved' && code !== 'native_quote' && code !== 'native_budget') return false;
+        write(() => finish(readJob(job.id), 'failed', error.message.slice(0, 200), code));
+        return true;
+      };
       if (next.batch !== (leads.at(-1)?.batch ?? 0)) {
         // The interval counts from when the previous batch was found done, which survives a restart.
         const doneAt = job.batchDoneAt ?? now();
@@ -2795,6 +2821,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       try { evidence = await groupLeadEvidence(job, next.quantity); }
       catch (error) {
         if (error instanceof WriterLostError) throw error;
+        if (finishEmptyRetry(error)) return;
         if (error instanceof ContractError && error.code === 'binance_adjusting') return;
         if (error instanceof ContractError && ['binding_changed', 'binance_capacity'].includes(error.code)) { write(() => settleJob(readJob(job.id), error.message.slice(0, 120))); return; }
         // The lead's fills are hedged here (but for a local chase's small reserve), so a later send waits for books and accounts until the deadline ends the job.
@@ -2805,6 +2832,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       try { await sendLead(job, evidence, next.batch, leads.length, next.quantity); }
       catch (error) {
         if (!(error instanceof ContractError) || error.code !== 'price_moved') throw error;
+        if (finishEmptyRetry(error)) return;
         write(() => { const current = readJob(job.id); current.reason = `首腿等待发送：${error.message.slice(0, 160)}`; saveJob(current); });
         return;
       }

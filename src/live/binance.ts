@@ -171,7 +171,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
    * parameters (the same client id) after a clock sync; beforeSend runs again right before the second transmission.
    * Returns null only for the venue's "no such order" answer to a read.
    */
-  async function signed(binding: AccountBinding, endpoint: Endpoint, params: Record<string, string>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<unknown> {
+  async function signed(binding: AccountBinding, endpoint: Endpoint, params: Record<string, string>,
+    { signal, beforeSend, beforeClockRetry }: { signal: AbortSignal; beforeSend?: () => void; beforeClockRetry?: () => Promise<void> }): Promise<unknown> {
     const mutation = endpoint.method !== 'GET';
     const credentials = { ...credentialsOf(binding, mutation) };
     const checkSigner = () => {
@@ -214,6 +215,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         }
         // The refused request did not execute. A failed sync leaves that refusal as the answer.
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
+        await beforeClockRetry?.();
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
@@ -515,13 +517,16 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         throw new VenueError('not-sent', 'Binance 降杠杆目标无效');
       }
       const signer = { ...credentialsOf(binding, true) };
-      const current = await reading(() => leverageConfig(binding, symbol, signal)).catch(() => {
-        throw new VenueError('not-sent', 'Binance 调档前未能核实账户和当前杠杆');
-      });
-      if (current.leverage !== expected.leverage || current.isolated !== expected.isolated || cmp(current.maxNotional, expected.maxNotional) !== 0
-          || !sameLiveCredentials(signer, credentialsOf(binding, true))) throw new VenueError('not-sent', 'Binance 杠杆、限额或账户已变化，未调档');
+      const checkCurrent = async () => {
+        const current = await reading(() => leverageConfig(binding, symbol, signal)).catch(() => {
+          throw new VenueError('not-sent', 'Binance 调档前未能核实账户和当前杠杆');
+        });
+        if (current.leverage !== expected.leverage || current.isolated !== expected.isolated || cmp(current.maxNotional, expected.maxNotional) !== 0
+            || !sameLiveCredentials(signer, credentialsOf(binding, true))) throw new VenueError('not-sent', 'Binance 杠杆、限额或账户已变化，未调档');
+      };
+      await checkCurrent();
       // The executor always observes the effective limit via a new signed read, even on a lost response.
-      await signed(binding, endpoints(binding.accountMode).leverage, { symbol, leverage: String(target) }, { signal, beforeSend });
+      await signed(binding, endpoints(binding.accountMode).leverage, { symbol, leverage: String(target) }, { signal, beforeSend, beforeClockRetry: checkCurrent });
     },
   };
 

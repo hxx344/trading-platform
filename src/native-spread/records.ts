@@ -5,6 +5,8 @@ import type { TimedGrid } from './timed.ts';
 
 export type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
 export interface Principal {
+  binanceAutoLower?: true;
+  binanceOpposite?: string;
   accountKey: string; credentialVersion: number; accountMode: string; contractSize: string;
   requireFok?: true; quantityStep?: string; assetClass?: string; gateQuantityUnit?: 'base';
   offset?: string; positionMode?: string;

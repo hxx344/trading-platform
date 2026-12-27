@@ -2,7 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { VenueError, type BinanceLeverage, type OrderRequest } from '../src/connector.ts';
-import { SIM_ACCOUNTS } from '../src/simulation.ts';
+import { createExecutor } from '../src/executor.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
+import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
 const symbol = 'BTCUSDT';
@@ -111,13 +114,18 @@ test('部分对冲后 -2027，调档期间重启仅续补净差，不重发上�
   assert.equal(h.bybit.arrived.place, 1);
 }));
 
-test('自动规则首腿 -2027 后 FOK 零成交仍按空批次处理', () => fixture(async (h, state) => {
-  state.reject = i => i === 1 ? limit() : null;
-  h.bybit.instruments.get(symbol)!.minQuantity = '0.002';
+async function startTimed(h: Harness) {
   const plan = await h.ex.nativePreview({ ...lead, quantity: '0', automation: { timed: {
     totalQuantity: '0.01', maxQuantity: '0.01', intervalSec: 1, spreadPercent: '0.5', maxLegUsdt: '1500',
   } } }, SESSION);
   h.ex.startNative(confirm(plan.id), SESSION);
+  return plan.id;
+}
+
+test('自动规则首腿 -2027 后 FOK 零成交仍按空批次处理', () => fixture(async (h, state) => {
+  state.reject = i => i === 1 ? limit() : null;
+  h.bybit.instruments.get(symbol)!.minQuantity = '0.002';
+  await startTimed(h);
   await h.ex.tickNative();
   const id = h.ex.nativeState().jobs[0]!.id;
   h.binance.inject({ operation: 'place', mode: 'partial', filled: '0' });
@@ -126,6 +134,117 @@ test('自动规则首腿 -2027 后 FOK 零成交仍按空批次处理', () => fi
   assert.deepEqual(state.orders.map(order => order.timeInForce), ['fok', 'fok']);
   await h.ex.tickNative();
   assert.notEqual(h.ex.nativeState().rules[0]!.phase, 'review');
+}));
+
+for (const scenario of ['新规则', '旧规则额度不足', '旧规则额度足够']) {
+  test('重启只沿用确认时的调档权限，' + scenario, () => fixture(async (h, state) => {
+    const ruleId = await startTimed(h);
+    if (scenario !== '旧规则额度足够') state.config.maxNotional = '500';
+    if (scenario !== '新规则') {
+      h.store.db.prepare(`UPDATE native_spread_rules SET json=json_remove(json,
+        '$.principals[0].binanceAutoLower', '$.principals[0].binanceOpposite') WHERE id=?`).run(ruleId);
+    }
+    h.ex.close();
+    assert.ok(h.restart().acquire());
+    await h.ex.tickNative();
+    const result = await settle(h, h.ex.nativeState().jobs[0]!.id);
+    const refused = scenario === '旧规则额度不足';
+    assert.equal(result.status, refused ? 'failed' : 'completed', result.reason ?? '');
+    assert.deepEqual(state.changes, scenario === '新规则' ? [20] : []);
+    assert.equal(state.orders.length, refused ? 0 : 1);
+    assert.equal(h.bybit.arrived.place, refused ? 0 : 1);
+  }));
+}
+
+test('分时规则确认后新增反向仓，重新预览不能把外部仓纳入调档授权', () => fixture(async (h, state) => {
+  h.binance.setPositionMode(SIM_ACCOUNTS.binance, symbol, 'hedge');
+  await startTimed(h);
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.01');
+  await h.ex.tickNative();
+  const rule = h.ex.nativeState().rules[0]!;
+  assert.equal(rule.phase, 'review', rule.note);
+  assert.match(rule.note, /反向持仓/);
+  assert.deepEqual([h.ex.nativeState().jobs.length, state.orders.length, state.changes.length], [0, 0, 0]);
+}));
+
+test('分时首腿 -2027 调档核实后价格越界，按空批继续等价差', () => fixture(async (h, state) => {
+  state.reject = i => i === 1 ? limit() : null;
+  await startTimed(h);
+  await h.ex.tickNative();
+  const id = h.ex.nativeState().jobs[0]!.id;
+  await h.ex.tickJobs();
+  await h.ex.tickJobs();
+  assert.deepEqual(state.changes, [20]);
+  h.binance.setBook(symbol, { bid: '104999', ask: '105000' });
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).endCode, 'price_moved');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
+  assert.deepEqual([h.ex.nativeState().rules[0]!.held, state.orders.length, h.bybit.arrived.place], ['0', 1, 0]);
+}));
+
+for (const available of ['105', '104.99']) {
+  test('对冲拒单后按新卖一重算档位和保证金，可用 ' + available, () => fixture(async (h, state) => {
+    state.reject = i => i === 1 ? limit() : null;
+    state.config.maxNotional = '1000';
+    state.tiers = [{ leverage: 20, cap: '1020' }, { leverage: 10, cap: '2000' }];
+    const balance = h.binance.accountBalance.bind(h.binance);
+    h.binance.accountBalance = async (...args) => ({ ...await balance(...args), available });
+    const id = await start(h);
+    await h.ex.tickJobs();
+    await h.ex.tickJobs();
+    h.binance.setBook(symbol, { bid: '104999', ask: '105000' });
+    const result = await settle(h, id);
+    const enough = available === '105';
+    assert.deepEqual(state.changes, enough ? [10] : []);
+    assert.equal(result.status, enough ? 'completed' : 'attention', result.reason ?? '');
+    assert.equal(state.orders.length, enough ? 2 : 1);
+    assert.equal(h.bybit.arrived.place, 1);
+  }));
+}
+
+for (const [markPrice, available, enough] of [
+  ['100000', '80', true], ['100000', '79.999999999999999999', false],
+  ['100000.000000000000000001', '80', false], ['100000.000000000000000001', '80.000000000000000001', true],
+] as const) {
+  test(`双向仓位只补原仓保证金增量并向上取整，标记 ${markPrice}、可用 ${available}`, () => fixture(async (h, state) => {
+    h.binance.setPositionMode(SIM_ACCOUNTS.binance, symbol, 'hedge');
+    for (const side of ['long', 'short'] as const) h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, side, '0.005');
+    state.config.markPrice = markPrice;
+    const balance = h.binance.accountBalance.bind(h.binance);
+    h.binance.accountBalance = async (...args) => ({ ...await balance(...args), available });
+    const result = await settle(h, await start(h));
+    assert.equal(result.status, enough ? 'completed' : 'failed', result.reason ?? '');
+    assert.deepEqual(state.changes, enough ? [20] : []);
+    assert.equal(h.bybit.arrived.place, enough ? 1 : 0);
+  }));
+}
+
+test('Maker 首腿撤单期间又成交，先核撤再降档，仅对冲最终净差', () => fixture(async (h, state) => {
+  const maker = new SimulatedVenue('okx', () => h.clock.now);
+  maker.listInstrument(h.bybit.instruments.get(symbol)!, { bid: '99992', ask: '99993' });
+  maker.openAccount('OK01', { [symbol]: 'one-way' });
+  h.ex.close();
+  h.ex = createExecutor({ store: h.store, connectors: [maker, h.binance], now: () => h.clock.now, nativeRules: createNativeRules });
+  assert.ok(h.ex.acquire());
+  h.ex.registerAccount({ ...SIM_BINDINGS[1], accountId: 'OK01', venue: 'okx', accountMode: 'cross' });
+  state.reject = i => i === 1 ? limit() : null;
+  const id = await start(h, { ...opening, longVenue: 'okx', firstLegMaker: true });
+  await h.ex.tickJobs();
+  const first = [...maker.orders.values()][0]!.request.clientOrderId;
+  maker.fillResting(first, '0.005');
+  const cancel = maker.cancel.bind(maker);
+  maker.cancel = (...args) => {
+    assert.deepEqual(state.changes, []);
+    maker.fillResting(first, '0.002');
+    return cancel(...args);
+  };
+  const result = await settle(h, id);
+  assert.deepEqual(state.changes, [20]);
+  assert.deepEqual([maker.arrived.place, maker.arrived.cancel], [1, 1]);
+  assert.deepEqual(state.orders.map(order => order.quantity), ['0.005', '0.007']);
+  assert.deepEqual(result.legs.map(leg => leg.filledQuantity), ['0.007', '0.007']);
+  assert.equal(result.locked, false, result.reason ?? '');
 }));
 
 for (const failure of ['无更高额度', '可用保证金不足', '逐仓已有仓位', '反向持仓变化']) {

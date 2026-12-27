@@ -51,6 +51,21 @@ for (const mode of ['standard', 'portfolio-margin']) {
   });
 }
 
+for (const changed of [true, false]) {
+  test('Binance 降杠杆校时重试前重新读档，' + (changed ? '外部已降到更低倍数时不回升' : '现场未变时正常重试'), async () => {
+    const { connector, venue } = setup({ nativeSpreads: true });
+    const symbol = 'BTCUSDT', config = { leverage: 50, isolated: false, markPrice: '100000', maxNotional: '1000' };
+    const current = { symbol, marginType: 'CROSSED', maxNotionalValue: '1000', leverage: 50 };
+    venue.script('GET /fapi/v1/symbolConfig', () => json([current]), () => json([{ ...current, leverage: changed ? 10 : 50 }]));
+    venue.script('POST /fapi/v1/leverage', () => json({ code: -1021, msg: 'time' }, 400), () => json({ symbol, leverage: 20, maxNotionalValue: '2500' }));
+    const lowering = connector.binanceLeverage!.lower(binding(), symbol, config, 20, send());
+    if (changed) await assert.rejects(lowering, kind('not-sent'));
+    else await lowering;
+    assert.equal(venue.count('GET /fapi/v1/symbolConfig'), 2);
+    assert.equal(venue.count('POST /fapi/v1/leverage'), changed ? 1 : 2);
+  });
+}
+
 test('Binance 拒绝错合约、重复配置、过时标记价与断档，不猜测杠杆容量', async () => {
   const { connector, venue } = setup({ nativeSpreads: true });
   const api = connector.binanceLeverage!, owner = binding(), symbol = 'BTCUSDT';

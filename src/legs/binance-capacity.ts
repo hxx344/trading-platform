@@ -35,13 +35,13 @@ export function binanceDemand(leg: PlannedLeg, capacity: BinanceCapacity, ask: s
       const next = tiers.find(tier => tier.leverage < capacity.leverage && cmp(tier.cap, capacity.maxNotional) > 0 && cmp(tier.cap, required) >= 0);
       return next?.leverage ?? reject('binance_capacity', `Binance ${leg.symbol} 需要 ${required} USDT 持仓额度，当前 ${capacity.leverage} 倍上限 ${capacity.maxNotional} USDT，无可用的更高额度档位`, 409);
     },
-    checkMargin(target: number, available: string | null) {
+    checkMargin(target: number, available: string | null, code: 'binance_capacity' | 'price_moved' = 'binance_capacity') {
       // Existing exposure already consumes initial margin. Only charge the increase on that part.
       const from = BigInt(capacity.leverage), to = BigInt(target);
       const debit = (units(remaining) * from + units(gross) * (from - to)) * size * units(high);
       const minimum = ceil(debit, scale ** 2n * from * to);
       if (available === null || units(available) < minimum) {
-        reject('binance_capacity', `Binance 调至 ${target} 倍并开仓预计还需 ${fromUnits(minimum)} USDT 保证金，可用额度${available === null ? '无法核实' : '不足'}`, 409);
+        reject(code, `Binance 调至 ${target} 倍并开仓预计还需 ${fromUnits(minimum)} USDT 保证金，可用额度${available === null ? '无法核实' : '不足'}`, 409);
       }
     },
   };

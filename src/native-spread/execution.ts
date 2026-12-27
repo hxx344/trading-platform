@@ -2,6 +2,8 @@ import { reject, type Action, type Confirm, type Instrument, type Quote, type Ve
 import type { NativePair, NativeTicket } from '../native-contracts.ts';
 
 interface NativeRulePlanLeg {
+  binanceAutoLower?: true;
+  binanceOpposite?: string;
   nativeLead?: { tif: 'ioc' | 'fok' | 'gtx' };
   venue: Venue;
   symbol: string;
@@ -33,7 +35,7 @@ interface NativeRuleResult {
 /** A refusal throws. An unknown reply still requires a positive receipt for the original command. */
 type NativeRuleAcceptance = { accepted: true; job: { id: string } } | { accepted: 'unknown' };
 
-export interface NativeOpenBudget { cap: string; floor?: string }
+export interface NativeOpenBudget { cap: string; floor?: string; binanceAutoLower?: true }
 
 export interface NativeRuleExecution {
   /** onQuoteRead observes each internal leg read before the preview result is delivered. */

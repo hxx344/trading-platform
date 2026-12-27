@@ -141,7 +141,7 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   await review.getByText(/首批预估 0.03 BTC/).waitFor();
   assert.match(await review.innerText(), /预览时价差未达标/);
   assert.match(await review.innerText(), /FOK.*整笔取消/);
-  assert.match(await review.innerText(), /自动降低该合约杠杆.*保证金占用可能增加/);
+  assert.match(await review.innerText(), /实盘开仓时.*自动降低该合约杠杆.*保证金占用可能增加/);
   assert.equal(previews[0].quantity, '0');
   assert.deepEqual(previews[0].automation, { timed: {
     totalQuantity: '0.09', maxQuantity: '0.04', intervalSec: 12, spreadPercent: '0.6', maxLegUsdt: '6000',

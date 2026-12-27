@@ -183,7 +183,7 @@ function protectionText(plan: NativePreview) {
     : pair[1] === 'variational' ? 'OLP RFQ IOC' : 'IOC / 市价';
   const depth = plan.legs[0].tif && !maker && pair.includes('binance') && pair.includes('bybit') ? '发单前按整批数量核对两所深度。' : '';
   const leverage = plan.intent.native.action === 'open' && pair.includes('binance')
-    ? '开仓时若 Binance 持仓限额不足，将自动降低该合约杠杆并核实后继续。保证金占用可能增加，结束后保留新倍数。' : '';
+    ? '实盘开仓时若 Binance 持仓限额不足，将自动降低该合约杠杆并核实后继续。保证金占用可能增加，结束后保留新倍数。' : '';
   return order + depth + '按实际成交量以' + hedge + '对冲，对冲成交价可能越过预览界限。' + leverage + risk;
 }
 

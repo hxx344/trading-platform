@@ -21,6 +21,7 @@ import {
   ALO_REJECT_TEXT,
   IOC_MISS_TEXT,
   cloidOf,
+  inspectUnknownOid,
   verifyEntropyAgent,
   type AloPlaceOutcome,
   type CancelOutcome,
@@ -867,7 +868,7 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     }
     const body = answer.body;
     if (answer.status !== 200 || !isRecord(body)) return { kind: 'unknown', reason: `查单应答读不懂（HTTP ${answer.status}）` };
-    if (body.status === 'unknownOid') return { kind: 'absent', reason: '交易所查无此单' };
+    if (body.status === 'unknownOid') return inspectUnknownOid(body);
     const wrapper = isRecord(body.order) ? body.order : null;
     const inner = wrapper && isRecord(wrapper.order) ? wrapper.order : null;
     if (body.status !== 'order' || !wrapper || !inner) return { kind: 'unknown', reason: '查单应答读不懂' };
@@ -885,13 +886,13 @@ export function createHyperliquidAloTrader(options: CreateHyperliquidAloTraderOp
     ) {
       return { kind: 'unknown', reason: '查单应答与原订单标的、自编号或委托不符', conflict: true };
     }
-    if (original === null || remaining === null || remaining < 0 || remaining > original + 1e-9) {
-      return { kind: 'unknown', reason: '查单应答缺少合法数量' };
+    if (original === null || original <= 0 || remaining === null || remaining < 0 || remaining > original) {
+      return { kind: 'unknown', reason: '查单应答缺少合法数量', conflict: true };
     }
     const status = typeof wrapper.status === 'string' ? wrapper.status : '';
     const filledQty = Math.max(0, original - remaining);
-    if ((/^filled$/i.test(status) && remaining > 1e-9) || (/(?:^rejected|[A-Za-z]+Rejected)$/.test(status) && filledQty > 1e-9)) {
-      return { kind: 'unknown', reason: `查单应答状态（${cleanText(status)}）与剩余/已成数量矛盾` };
+    if ((/^filled$/i.test(status) && remaining > 0) || (/(?:^rejected|[A-Za-z]+Rejected)$/.test(status) && filledQty > 0)) {
+      return { kind: 'unknown', reason: `查单应答状态（${cleanText(status)}）与剩余/已成数量矛盾`, conflict: true };
     }
     const terminalCanceled = /^(?:canceled|[A-Za-z]+Canceled|scheduledCancel)$/.test(status);
     const terminalDone = /^(?:filled|canceled|rejected|scheduledCancel|[A-Za-z]+(?:Canceled|Rejected))$/.test(status);

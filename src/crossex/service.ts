@@ -345,7 +345,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     markRestart(book, now(), autoResume && (!fullMakerConflict(book.state) || canCheckMakerConflict(book.state)));
   } catch (error) { book.close(); throw error; }
   automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume &&
-    !book.state.rebalance?.pending && !fullMakerConflict(book.state));
+    !book.state.closeReview && !book.state.rebalance?.pending && !fullMakerConflict(book.state));
 
   let held: { uid: string; release(): void } | undefined;
   function release() {

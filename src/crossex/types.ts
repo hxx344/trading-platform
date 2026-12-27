@@ -644,6 +644,8 @@ export interface Job {
     // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。
     restoreClose?: {
       binding: string; until: number; base: string; done: string; sent: number;
+      reading?: true;
+      limits?: { at: number; value: string }[];
       source?: { text: string; gate: string; short: string; before: string; done: string;
         id?: string; filled?: string; gateAt?: number; shortAt?: number };
     };

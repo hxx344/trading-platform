@@ -56,7 +56,8 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
-    beforePositions: async () => {}, onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
+    beforePositions: async () => {}, positionsFailure: undefined as Response | undefined,
+    onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
     restAssets: (row: Row): Row[] => [row], beforeAssetAck: () => {}, onAssetsSubscribed: () => {},
@@ -282,6 +283,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     }
     if (path === 'positions') {
       await hooks.beforePositions();
+      if (hooks.positionsFailure) return hooks.positionsFailure.clone();
       return json(venues.filter(v => qty[v] !== '0').map(v =>
       hooks.omitId ? { ...position(v), position_id: undefined } : flags.trackRisk === 'tier' && v === 'BINANCE' ?
         { ...position(v), risk_limits: [{ symbol: symbol(v), tiers: [{

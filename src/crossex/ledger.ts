@@ -56,6 +56,7 @@ export interface Ledger extends PendingEvidence {
   reservation?: { usd: string; margin: string; notionalUsd: number; reservationId?: string };
   // 近期平仓修复的拒绝或核零记录只作反证索引，不构成下单或发起回补的许可。
   closeZeros?: { intent: NonNullable<Job['pending']>; at: number; id?: string; key?: string; reservation?: Ledger['reservation'] }[];
+  closeReview?: string;
   adl?: import('./adl.ts').AdlState;
   iocEvidence?: PendingEvidence;
   binding: { uid: string; fingerprint: string } | null;
@@ -289,6 +290,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const draft = structuredClone(state);
     change(draft);
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
+    if (!draft.inBatch || draft.job?.id !== previous.job?.id) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
     // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
     const clearedRestore = previous.job?.plan.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&

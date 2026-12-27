@@ -360,20 +360,30 @@ test('平仓回补重启后不只减同量换号的 Binance 空仓', async t => 
   assert.equal(f.ledger().job!.done, '9.8');
 });
 
-for (const first of ['权限拒绝', '持仓读取失败']) {
+for (const first of ['权限拒绝', '持仓读取失败', '持仓 403', '残留终态', '订阅失败', '低额后重启']) {
   test('平仓回补跨轮保留只减核仓的逐币低额 ' + first, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     const { attempts } = await closeGap(f);
     f.flags.asset = '0.01';
     const reject = f.hooks.restPlace;
+    if (first === '订阅失败') {
+      f.restart();
+      f.hooks.beforeAssetAck = () => f.ws.close(1006);
+    }
     if (first === '持仓读取失败') f.hooks.beforePositions = async () => { throw new Error('offline'); };
+    else if (first === '持仓 403') f.hooks.positionsFailure = Response.json({ label: 'DENIED' }, { status: 403 });
+    else if (first === '残留终态') f.hooks.openOrders = () => [f.orders[0]!];
     else f.hooks.restPlace = o => {
       attempts.push(o);
       return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 403 });
     };
     await f.service.tick();
-    assert.equal(attempts.length, first === '权限拒绝' ? 1 : 0);
+    assert.equal(attempts.length, ['权限拒绝', '订阅失败', '低额后重启'].includes(first) ? 1 : 0, f.ledger().job!.message);
+    if (first === '低额后重启') f.restart();
+    f.hooks.beforeAssetAck = () => {};
+    f.hooks.positionsFailure = undefined;
+    f.hooks.openOrders = rows => rows;
     f.hooks.beforePositions = async () => {};
     f.hooks.restPlace = reject;
     f.flags.asset = '100000';
@@ -388,7 +398,57 @@ for (const first of ['权限拒绝', '持仓读取失败']) {
   });
 }
 
-for (const timing of ['只减后取价', '回补拒单后', '回补在途', '原号已核零']) {
+test('平仓回补未完成的核仓跨重启禁买六秒，次低额独立到期', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  f.mutateLedger(s => { s.job!.autoResume!.restoreClose!.reading = true; });
+  f.restart();
+  await f.service.tick();
+  assert.equal(attempts.length, 1);
+  assert.equal(f.ledger().job!.autoResume!.restoreClose!.limits![0]!.value, '0');
+  t.mock.timers.tick(2000);
+  f.flags.asset = '0.01';
+  await f.service.tick();
+  assert.equal(attempts.length, 2);
+  f.flags.asset = '100000';
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  assert.equal(attempts.length, 3, f.ledger().job!.message);
+  assert.equal(f.ledger().job!.autoResume!.restoreClose!.limits![0]!.value, '0.01');
+  t.mock.timers.tick(2000);
+  await f.service.tick();
+  assert.equal(attempts.length, 5, f.ledger().job!.message);
+  assert.equal(f.ledger().owned.GATE, '10.2');
+});
+
+test('平仓回补在不同合约复用数字订单号时按客户端号归属', async t => {
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f);
+  let prior: Row | undefined;
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.flags.onMaker = o => {
+    if (o.text.startsWith('koru-br-')) {
+      prior = o;
+      Object.assign(o, { state: 'REJECT', reason: 'TRADE_ORDER_AMOUNT_MIN_ERROR' });
+      f.push('order', o);
+      return;
+    }
+    // 替身按数字单号查详情。旧单已核零，让新合约的查询返回本单。
+    o.order_id = prior!.order_id;
+    prior!.order_id = '777777';
+    f.fill(o, o.qty);
+  };
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.equal(attempts.length, 2, job!.message);
+  assert.equal(job!.lastOrders[0]!.id, job!.lastOrders[1]!.id);
+  assert.equal(owned.GATE, '10.2');
+  assert.ok(job!.autoResume, job!.message);
+});
+
+for (const timing of ['只减后取价', '回补拒单后', '回补在途', '原号已核零', '成交后核仓', '成交后核仓异常', '成交后原号已核零']) {
   test('平仓回补迟到的同号成交触发人工待核 ' + timing, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t, undefined, { pause: async () => {} });
@@ -409,17 +469,42 @@ for (const timing of ['只减后取价', '回补拒单后', '回补在途', '原
       f.hooks.restPlace = o => { attempts.push(o); return undefined; };
       f.flags.onMaker = o => { prior = o; f.cancel(o); };
     }
+    if (timing.startsWith('成交后')) {
+      if (timing === '成交后原号已核零') {
+        f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+        f.flags.onMaker = o => {
+          if (o.text.startsWith('koru-bh-')) return f.fill(o, o.qty);
+          prior = o;
+          Object.assign(o, { state: 'REJECT', reason: 'TRADE_ORDER_AMOUNT_MIN_ERROR' });
+          f.push('order', o);
+        };
+      }
+      let reads = 0;
+      f.hooks.beforeAccount = async () => {
+        if (++reads !== 3) return;
+        late(prior ?? attempts[0]!);
+        if (timing.endsWith('异常')) throw new Error('offline');
+      };
+    }
     await f.service.tick();
     if (timing === '回补拒单后') late(attempts[1]!);
     if (timing === '原号已核零') late(prior!);
     const s = f.ledger(), original = attempts[timing === '回补拒单后' ? 1 : 0]!;
     assert.equal(s.job!.autoResume, undefined);
+    assert.equal(s.job!.status, 'review', s.job!.message);
+    assert.ok(s.inBatch);
     assert.ok(s.job!.pushChecks!.some(c => (c.reason + c.result).includes(original.text)));
-    if (timing === '原号已核零') assert.equal(s.job!.pending, null);
+    if (timing.endsWith('原号已核零')) {
+      assert.equal(s.job!.pending, null);
+      if (timing.startsWith('成交后')) assert.equal(s.owned.GATE, '10.2');
+    }
     else {
-      assert.equal(s.job!.pending?.text, attempts.at(-1)!.text);
+      assert.equal(s.job!.pending?.text, timing === '回补在途' ? attempts.at(-1)!.text : original.text);
       if (timing !== '回补在途') assert.equal(s.pendingPositive, true);
-      assert.equal(!!s.reservation, attempts.length === 2);
+      if (timing.startsWith('成交后')) {
+        assert.equal(s.owned.GATE, '10.2');
+        assert.match(s.job!.message, /迟到推送/);
+      } else assert.equal(!!s.reservation, attempts.length === 2);
     }
     const n = attempts.length;
     t.mock.timers.tick(2000);
@@ -429,6 +514,8 @@ for (const timing of ['只减后取价', '回补拒单后', '回补在途', '原
     await f.service.tick();
     assert.equal(attempts.length, n);
     assert.equal(f.ledger().job!.autoResume, undefined);
+    assert.equal(f.ledger().job!.status, 'review');
+    assert.equal(f.ledger().closeReview, original.text);
     assert.equal(f.ledger().job!.done, '9.8');
   });
 }

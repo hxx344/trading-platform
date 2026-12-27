@@ -74,6 +74,11 @@ export function markRestart(book: Book, now: number, autoResume = true) {
     const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) &&
       (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
+      if (s.closeReview) {
+        delete s.job!.autoResume;
+        transition(s, 'review', '平仓修复原号 ' + s.closeReview + ' 存在迟到推送冲突，请人工核对原单及持仓', now);
+        return;
+      }
       if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, until: s.job!.validUntil, nextAt: now };
       else delete s.job!.autoResume;
       transition(s, s.inBatch ? 'review' : 'paused', interrupted ? '挂单冲突自动核对中断，请人工核对原单及持仓'
@@ -973,6 +978,14 @@ export async function executeAcceptedBalance(
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
   const api = runtime.client(guardDispatch);
+  const { job, bindingVersion } = book.state;
+  const automaticClose = !!job?.autoResume?.restoreClose;
+  // 原号可能在核仓期间被迟到成交重新置为待核。账户快照不能覆盖该决定。
+  const interrupted = (revision?: number) => automaticClose && (book.blocked || book.state.closeReview ||
+    book.state.bindingVersion !== bindingVersion || book.state.job?.id !== job!.id || !book.state.job.autoResume ||
+    book.state.job.ioc || (book.state.job.pending && book.state.job.pending.text !== intent.text) ||
+    (revision !== undefined && book.revision !== revision));
+  const hold = () => ({ status: 'pending' as const, message: book.state.job?.message ?? '原单待核对' });
   let id: string | undefined;
   try {
     id = await api.place(intent, watch);
@@ -1014,23 +1027,28 @@ export async function executeAcceptedBalance(
   try {
     order = await resolvePending(runtime, runtime.client());
   } catch (error) {
+    if (interrupted()) return hold();
     const reason = error instanceof ContractError ? error.message : '一键平衡结果未确认，请按原编号核对，未重发';
     book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     return { status: 'pending', message: reason };
   }
+  if (interrupted()) return hold();
   if (new D(order.filled).isZero()) {
     const msg = '一键平衡 FOK 未成交（' + (order.rejection ?? order.status) + '），仓位无变化，可刷新后重试或调高滑点';
     book.update(s => transition(s, 'review', msg, now()));
     return { status: 'done', matched: false, message: msg, ruleIssue: confirmedRuleIssue(order) };
   }
+  const revision = book.revision;
   try {
     const post = await waitOwned(runtime, beforeBalance, await runtime.client().account(), [250, 500, 750], now() + 3000);
     requireOwned(book.state, post, now());
   } catch (error) {
+    if (interrupted(revision)) return hold();
     const reason = error instanceof ContractError ? error.message : '一键平衡成交后持仓暂未能核实';
     book.update(s => transition(s, 'review', reason + '。请核对订单与持仓', now()));
     return { status: 'pending', message: reason };
   }
+  if (interrupted(revision)) return hold();
   const actionLabel = preview.strategy === 'reduce' ? '只减平仓 ' : '补齐缺失腿 ';
   if (matched(book.state.owned, preview.shortVenue)) {
     const msg = '双腿已一键平衡并核实持仓（' + actionLabel + order.filled + ' 股）';

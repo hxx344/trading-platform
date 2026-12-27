@@ -7,7 +7,7 @@ import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requir
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { canAutoResume, closeRestoreGrant, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
+import { canAutoResume, closeRestoreGrant, intentSymbol, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
 import { makerBatch, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
 
@@ -84,8 +84,12 @@ export function autoResumeAt(s: Ledger) {
 export function checkLateClosePush(book: Book, row: Record<string, unknown>, trade: boolean, at: number, now: number) {
   const { binding, closeZeros, job } = book.state;
   if (!binding || !job || row.user_id !== binding.uid) return false;
-  const prior = closeZeros?.find(({ intent, id }) => row.text === intent.text ||
-    row.client_order_id === intent.text || (id && row.order_id === id));
+  const original = (i: Intent) => row.text === i.text || row.client_order_id === i.text;
+  // 订单号只在合约内有意义。完整客户端号优先，错配字段仍交给 classify 判冲突。
+  const prior = closeZeros?.find(({ intent }) => original(intent)) ??
+    (job.pending && original(job.pending) ? undefined : closeZeros?.find(({ intent, id }) =>
+      id && row.order_id === id && (row.symbol == null || row.symbol === intentSymbol(intent)) &&
+      (row.exchange_type == null || row.exchange_type === intent.venue)));
   if (!prior || prior.intent.text === job.pending?.text) return false;
   const { intent, id, key } = prior;
   const watch = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
@@ -101,9 +105,10 @@ export function checkLateClosePush(book: Book, row: Record<string, unknown>, tra
   book.update(s => {
     const j = s.job!;
     delete j.autoResume;
+    s.inBatch = true;
+    s.closeReview = intent.text;
     // 只有同步拒绝尚无入账终态，才可恢复原号。已有另一张委托时绝不覆盖它。
     if (!id && !j.pending && !j.ioc && !s.rebalance?.pending) {
-      s.inBatch = true;
       j.pending = intent;
       s.pendingAt = prior.at;
       if (prior.reservation) s.reservation = prior.reservation;
@@ -130,7 +135,33 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
   const { book, now, link } = runtime;
   const { job, bindingVersion, binding, owned, ownedBySymbol } = book.state;
   if (!job || !binding) throw conflict('自动补齐时任务或专户已变化');
-  const { plan, id, lastOrders } = job, revision = book.revision;
+  const { plan, id, lastOrders } = job;
+  let revision = book.revision;
+  const close = closeRestoreGrant(job, bindingVersion);
+  // 在读账户前写下标志，结束时只承认自己的这一次落盘。读中断、鉴权失败、
+  // 挂单列表异常等统一禁买六秒，不依赖私有连接或某个 GET 的错误类型。
+  function trackCloseRead(start: boolean, account?: Account) {
+    const s = book.state;
+    if (!close || s.bindingVersion !== bindingVersion || s.binding?.uid !== binding!.uid || s.job?.id !== id ||
+        closeRestoreGrant(s.job, bindingVersion)?.until !== close.until) return;
+    const before = book.revision, at = now();
+    book.update(draft => {
+      const grant = draft.job!.autoResume!.restoreClose!;
+      const add = (value: string) => {
+        const limits = (grant.limits ?? []).filter(l => at - l.at < 6000 && new D(l.value).lt(value));
+        grant.limits = [...limits, { value, at }];
+      };
+      if (start) {
+        if (grant.reading) add('0');
+        grant.reading = true;
+      } else {
+        delete grant.reading;
+        add(account && account.uid === binding!.uid && !account.openBlocked && !makerBase(account)?.assetIssue
+          ? account.available : '0');
+      }
+    });
+    if (before === revision && book.revision === before + 1) revision = book.revision;
+  }
   const readFeed = () => plan.action === 'close' ? link?.closeFeed : link?.assetFeed;
   const feed = readFeed(), version = feed?.version;
   function current(a: Account) {
@@ -149,6 +180,7 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
   }
   return {
     expected: { owned, ownedBySymbol, plan, ...(plan.action === 'close' && { closeAudit: 'restore' as const }) },
+    trackCloseRead,
     // 读取期间的反证先交给同一授权。盘口失败、并发推送或持仓 GET 失败都不能丢失额度。
     remember(value: { available?: string; assetIssue?: { reason: string; retryable: boolean } }) {
       if (!link || runtime.link !== link || link.job !== id || link.binding !== bindingVersion ||
@@ -186,7 +218,9 @@ function hedgeAudit({ runtime, checkLock }: Pick<Deps, 'runtime' | 'checkLock'>)
       if (!new D(a.leverage.GATE).eq(plan.gateLeverage)) throw conflict('挂单腿实际杠杆已变化');
       // 读取完成后统一按一个时点裁决。第一条限制在等盘口期间过期时，次低额仍独立有效。
       const at = now();
-      for (const limit of [link.idleAvailable, ...link.repairLimits ?? []]) {
+      const grant = close && closeRestoreGrant(book.state.job!, bindingVersion);
+      if (close && (!grant || grant.reading)) throw conflict('平仓回补额度尚未核清');
+      for (const limit of [link.idleAvailable, ...link.repairLimits ?? [], ...grant?.limits ?? []]) {
         if (limit && at >= limit.at - 1000 && at - limit.at < 6000) a = tightenAccountAvailable(a, limit.value);
       }
       const issue = checkAssetFeed(link, a, version, book, feed);
@@ -346,11 +380,14 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     // 与账户并行预取减仓腿盘口。零头改为减仓时无需再等一轮行情。
     const reduceQuote = opening && strategy === 'hedge' ? readTarget(local.reduceOrder).catch(() => undefined) : undefined;
     const readAccount = async () => {
+      let observed: Account | undefined;
+      if (closeGrant) audit!.trackCloseRead(true);
       try {
         const a = await api.account(undefined, auditOpen ? audit!.expected : closeGrant ? {
           plan, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol, closeAudit: 'reduce',
         } : undefined);
         if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });
+        observed = a;
         return a;
       } catch (error) {
         const partial = error instanceof ReadFailure && readVeto(error);
@@ -361,6 +398,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           audit?.remember({ available: snapshot.available, assetIssue: makerBase(snapshot)?.assetIssue });
         }
         throw error;
+      } finally {
+        if (closeGrant) audit!.trackCloseRead(false, observed);
       }
     };
     const [quoteRead, accountRead] = await Promise.allSettled([readTarget(target), readAccount()]);

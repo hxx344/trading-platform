@@ -2237,7 +2237,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     op.absentChecks = 0;
     op.absentAt = null;
     op.lastCheckedAt = now();
-    op.note = '撤单回报仍待核对原单时标和累计成交';
+    op.note = '回报仍待核对原单时标和累计成交';
   }
   function applyReport(op: Operation, report: OrderReport, reviewingQuantities = false): boolean {
     if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) {
@@ -2254,6 +2254,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
+    // Track the last verified working state even if it predates the first cancel.
+    // A later read may return a stale terminal between the DELETE and a newer NEW.
+    if (working && (op.venue === 'binance' || op.venue === 'aster')) {
+      op.cancelEvidence = mergeCancelEvidence(op.cancelEvidence, report);
+    }
     if (working) op.verifiedWorking = true;
     if (op.cancelEvidence?.nonIoc && isZero(report.filledQuantity)) op.reasonCode = 'non_ioc';
     else if (report.reasonCode) op.reasonCode = report.reasonCode;
@@ -2497,6 +2502,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const leg = legAt(job, op.leg), binding = guardedWithdrawal ? bindingStillValid(leg) : bindingOf(accountFor(leg.venue) ?? reject('account_missing', '账户绑定缺失，保留待核对', 409));
     const priorNotSentSince = op.cancelNotSentSince;
     let stopFailed: string | null = null;
+    let uncommitted: OrderReport | undefined;
     // Counted before transport so a crash mid-request stays counted; only a provable not-sent gives it back.
     write(() => { const current = readOp(op.id); current.cancelSent += 1; current.cancelRequestedAt = now(); current.cancelNotSentSince = null; saveOp(current); event(job.id, 'cancel-sent', { op: op.id, attempt: current.cancelSent, ...(reason ? { reason } : {}) }); });
     const beforeSend = () => {
@@ -2517,16 +2523,22 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const request = op.request as OrderRequest;
         const report = parseOrderReport(await callVenue('write', signal => connectorFor(op.venue).cancel(binding, request, {
           signal, beforeSend, remoteId: op.remoteId, positionMode: leg.positionMode,
-          onCancelEvidence: raw => write(() => {
-            const current = readOp(op.id);
-            if (SETTLED.has(current.state) || current.identityMismatchAt != null || readJob(job.id).acknowledgedAt != null) {
-              reject('withdrawal_changed', '撤单期间任务已交接或结清，停止自动核对', 409);
-            }
-            retainCancelEvidence(current, parseOrderReport(raw, request, current.remoteId));
-            saveOp(current);
-          }),
+          onCancelEvidence: raw => {
+            const observed = parseOrderReport(raw, request, op.remoteId);
+            uncommitted = observed;
+            write(() => {
+              const current = readOp(op.id);
+              if (SETTLED.has(current.state) || current.identityMismatchAt != null || readJob(job.id).acknowledgedAt != null) {
+                reject('withdrawal_changed', '撤单期间任务已交接或结清，停止自动核对', 409);
+              }
+              retainCancelEvidence(current, parseOrderReport(observed, request, current.remoteId));
+              saveOp(current);
+            });
+            uncommitted = undefined;
+          },
           ...(op.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
         })), request, op.remoteId);
+        if (op.venue === 'binance' || op.venue === 'aster') uncommitted = report;
         write(() => { const current = readOp(op.id); if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0; if (!SETTLED.has(current.state)) applyReport(current, report); saveOp(current); });
       }
     } catch (error) {
@@ -2535,6 +2547,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const current = readOp(op.id);
         if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
+        // A one-off ledger error must not turn a verified receipt into a mere diagnostic.
+        if (uncommitted && !SETTLED.has(current.state) && current.identityMismatchAt == null && readJob(job.id).acknowledgedAt == null) {
+          retainCancelEvidence(current, parseOrderReport(uncommitted, op.request as OrderRequest, current.remoteId));
+        }
         if (error instanceof VenueError && error.kind === 'not-sent') {
           current.cancelSent = Math.max(0, current.cancelSent - 1);
           current.cancelNotSentSince = priorNotSentSince ?? now();

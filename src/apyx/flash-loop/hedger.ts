@@ -9,11 +9,17 @@ import { hedgeAccountKey, priceAtOffsetBps } from '../exec-types.ts';
 import type { ApyxFlashLoopStore, FlashLoopHedgeInsert, FlashLoopHedgeRecord, FlashLoopHedgeRole, FlashLoopPositionRecord } from '../flash-loop-store.ts';
 import { computeApyUsdHedgeQty, sanitizeFlashLoopError } from '../flash-loop-types.ts';
 import type { FlashLoopConfig } from '../flash-loop-types.ts';
-import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
+import { ApyxPeerOrderPendingError, computeSafeCloseShortCap, currentStrcSnapshot, unattributedCloseOrderIssue } from '../l205-coordinator.ts';
 import type { ApyxL205Coordinator, ApyxL205ParticipantLedger } from '../l205-coordinator.ts';
 import { hasWorkingHedgeEvidence, manualShortCloseReason, pendingLoopEvidence, unverifiedTip, waitingGtxReceipt, workingHedgeReceipt } from './receipt-events.ts';
 import { BINANCE_TAKER_FEE_RATE, FLASH_LOOP_FINAL_UNWIND_DEFAULT_MAX_SPREAD_BPS, FLASH_LOOP_FINAL_UNWIND_HARD_MAX_SPREAD_BPS, GTX_CANCEL_TIMEOUT_MS, GTX_MAKER_WAIT_MS, HEDGE_MAX_SLICES, HEDGE_SLICE_TARGET_USD, HEDGE_SLICE_THRESHOLD_USD, MAX_HEDGE_ATTEMPTS, MAX_MAINT_MARGIN_RATIO, MAX_TRANSIENT_HEDGE_PREFLIGHT_RETRIES, MAX_UNWIND_ATTEMPTS, MIN_AVAILABLE_MARGIN_RATIO, MIN_LIQUIDATION_DISTANCE_PCT, RULES_TTL_MS, STRC_MAX_STALE_MS, TRANSIENT_HEDGE_PREFLIGHT_BACKOFF_MS, defaultSleep, isSecurityAttentionReason, isTransientBinanceReadError, makeClientOrderId, weightedAvg } from './types.ts';
 import type { FlashLoopHaltKind, FlashLoopHedgeOutcome, FlashLoopStrcRules } from './types.ts';
+
+interface HedgePreflight {
+  maxCloseableRemoteShort: string | null;
+  adlReason: string | null;
+  accountReceivedAt: number;
+}
 
 /**
  * 专用 Binance STRCUSDT 串行对冲执行器（服务于 ApyxFlashLoopStore）。
@@ -151,7 +157,7 @@ export class FlashLoopStrcHedger {
     pos: FlashLoopPositionRecord,
     role: FlashLoopHedgeRole,
     signal: AbortSignal,
-  ): Promise<{ maxCloseableRemoteShort: string | null; adlReason: string | null }> {
+  ): Promise<HedgePreflight> {
     const issue = this.accountIssue(pos);
     if (issue) throw new Error(issue);
     const key = hedgeAccountKey(this.binding);
@@ -193,6 +199,8 @@ export class FlashLoopStrcHedger {
         if (check.driftKind === 'peer_unsettled') throw new ApyxPeerOrderPendingError(check.reason ?? '同账户兄弟引擎的 STRC 原单尚未核清');
         throw new Error(check.reason ?? 'Binance 发单前 L205 子账本核验未通过');
       }
+      if (!check.accountSnapshot) throw new Error('缺少 Binance 账户核对快照');
+      const accountReceivedAt = check.accountSnapshot.receivedAt;
       if (check.driftKind === 'adl_deficit') {
         const msg = check.reason ?? `检测到 Binance STRCUSDT 空仓少于本地账本（疑似 ADL）`;
         this.log(
@@ -202,12 +210,12 @@ export class FlashLoopStrcHedger {
           'apyx-fault',
           `【Apyx 循环贷 Binance ADL 漂移】${msg}；已保留其他仓位空单 ${check.otherOwnNetShort}，减险通道按安全上限 ${check.maxCloseableRemoteShort} 平清本仓裸空`,
         );
-        return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: msg };
+        return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: msg, accountReceivedAt };
       }
       if (role === 'unwind' && (check.driftKind === 'external_short' || check.driftKind === 'unattributed_orders')) {
         this.log(`减险平空放行（${check.driftKind}），保留他仓空单 ${check.otherOwnNetShort}，按安全上限 ${check.maxCloseableRemoteShort} 截断：${check.reason ?? ''}`);
       }
-      return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: null };
+      return { maxCloseableRemoteShort: check.maxCloseableRemoteShort, adlReason: null, accountReceivedAt };
     }
 
     // 无共享协调器时的独立强验回落（强制调用 binance.account() 校验 UID，并复用统一 computeSafeCloseShortCap 保护多仓隔离）
@@ -250,7 +258,7 @@ export class FlashLoopStrcHedger {
       if (role !== 'unwind') {
         throw new Error(`Binance 账户 ${APYX_HEDGE_SYMBOL} 空仓（${remoteShort}）超出本地循环贷账本（${localNetShort}）`);
       }
-      return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: null };
+      return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: null, accountReceivedAt: account.receivedAt };
     }
     if (diff < 0) {
       const deficit = sub(localNetShort, remoteShort);
@@ -260,9 +268,9 @@ export class FlashLoopStrcHedger {
       }
       this.log(`减险平空检测到 ADL 漂移，保留他仓空单 ${cap.otherOwnNetShort}，按安全上限 ${cap.maxCloseableShort} 截断平清：${msg}`);
       this.onAlert?.('apyx-fault', `【Apyx 循环贷 Binance ADL 漂移】${msg}；已保留其他仓位空单 ${cap.otherOwnNetShort}，减险通道按安全上限 ${cap.maxCloseableShort} 平清剩余裸空`);
-      return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: msg };
+      return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: msg, accountReceivedAt: account.receivedAt };
     }
-    return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: null };
+    return { maxCloseableRemoteShort: cap.maxCloseableShort, adlReason: null, accountReceivedAt: account.receivedAt };
   }
 
   /** P1-D5（对齐 hedger.ts:426-468）：开空前校验 Binance 可用保证金、维持保证金率（支持 Portfolio Margin marginBalance）与 STRC 空仓强平距离，缺字段/空串一律 fail-closed。 */
@@ -451,7 +459,7 @@ export class FlashLoopStrcHedger {
     if (quote.sourceTime !== null && quote.sourceTime > t + 10_000) {
       throw new Error('Binance STRCUSDT 盘口来源时间异常超前');
     }
-    if (t - quote.receivedAt > maxAgeMs) {
+    if (!currentStrcSnapshot(quote.receivedAt, t, maxAgeMs)) {
       throw new Error(`Binance STRCUSDT 盘口已过期（${Math.round((t - quote.receivedAt) / 1000)}s）`);
     }
     const spreadBps = ((askNum - bidNum) / ((askNum + bidNum) / 2)) * 10_000;
@@ -748,7 +756,7 @@ export class FlashLoopStrcHedger {
       return { ok: false, filledQty: '0', avgPrice: null, remainingQty: targetQtyOverride ?? '0', attentionReason: reason };
     }
 
-    let preCheck: { maxCloseableRemoteShort: string | null; adlReason: string | null };
+    let preCheck: HedgePreflight;
     try {
       preCheck = await this.runPreflightWithRetry(() => this.verifyBeforeSend(pos, role, signal), signal);
     } catch (error) {
@@ -941,17 +949,16 @@ export class FlashLoopStrcHedger {
         }
         // P1 #4（L091/L205，对齐 CoW hedger.ts）：减险平空跨切片、GTX 等待后或重试前必须重新核验远端空仓与安全上限，
         // 防止中途发生 ADL / 外部减仓后继续平空越权吃掉兄弟 CoW 引擎或同引擎他仓空单！
-        if (role === 'unwind') {
-          const freshPos = this.store.getPosition(positionId);
-          if (!freshPos || freshPos.status === 'closed') break;
-          let freshPre: { maxCloseableRemoteShort: string | null; adlReason: string | null };
+        const freshPos = this.store.getPosition(positionId);
+        if (!freshPos || freshPos.status === 'closed') break;
+        if (role === 'unwind' || !currentStrcSnapshot(preCheck.accountReceivedAt, this.now(), STRC_MAX_STALE_MS)) {
           try {
-            freshPre = await this.runPreflightWithRetry(() => this.verifyBeforeSend(freshPos, role, signal), signal);
+            preCheck = await this.runPreflightWithRetry(() => this.verifyBeforeSend(freshPos, role, signal), signal);
           } catch (error) {
             if (signal.aborted) {
               return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
             }
-            const reason = `Binance 减险平空第 ${attempt} 轮复验未通过：${sanitizeFlashLoopError(error)}`;
+            const reason = `Binance ${role === 'unwind' ? '减险平空' : '开空对冲'}第 ${attempt} 轮复验未通过：${sanitizeFlashLoopError(error)}`;
             if (error instanceof ApyxPeerOrderPendingError || params.sale && isTransientBinanceReadError(error)) {
               return { ok: false, retryable: true, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
             }
@@ -961,15 +968,17 @@ export class FlashLoopStrcHedger {
           if (signal.aborted) {
             return { ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining, attentionReason: null };
           }
-          if (freshPre.adlReason) adlReason = freshPre.adlReason;
+        }
+        if (role === 'unwind') {
+          if (preCheck.adlReason) adlReason = preCheck.adlReason;
           const freshNetShort = sub(freshPos.hedgeQty, freshPos.unwoundHedgeQty);
           if (cmp(remaining, freshNetShort) > 0) {
             remaining = cmp(freshNetShort, '0') > 0 ? floorToStep(freshNetShort, rules.qtyStep) : '0';
           }
-          if (freshPre.maxCloseableRemoteShort !== null && cmp(remaining, freshPre.maxCloseableRemoteShort) > 0) {
+          if (preCheck.maxCloseableRemoteShort !== null && cmp(remaining, preCheck.maxCloseableRemoteShort) > 0) {
             const prevRem = remaining;
-            remaining = cmp(freshPre.maxCloseableRemoteShort, '0') > 0
-              ? floorToStep(freshPre.maxCloseableRemoteShort, rules.qtyStep)
+            remaining = cmp(preCheck.maxCloseableRemoteShort, '0') > 0
+              ? floorToStep(preCheck.maxCloseableRemoteShort, rules.qtyStep)
               : '0';
             adlClamped = true;
             this.log(`减险平空第 ${attempt} 轮复验触发安全上限钳制：剩余 ${prevRem} → ${remaining}（保护同账户兄弟引擎/他仓空单）`);
@@ -1105,7 +1114,10 @@ export class FlashLoopStrcHedger {
             holdAtSend = current ? this.automaticLegHold(current, role, params.manual) : '循环贷持仓记录不存在';
             if (params.sale && !params.sale.verified()) holdAtSend = '原仓减仓回执或抵押分摊已变，等待核对';
             if (holdAtSend) throw new Error(holdAtSend);
-            rec.sentAt = this.now();
+            const now = this.now();
+            if (!currentStrcSnapshot(book.receivedAt, now, STRC_MAX_STALE_MS)) throw new Error('发单前 STRC 盘口已过期，须刷新后重试');
+            if (!currentStrcSnapshot(preCheck.accountReceivedAt, now, STRC_MAX_STALE_MS)) throw new Error('发单前 STRC 账户快照已过期，须重新核对');
+            rec.sentAt = now;
             const nextLastAttempt = params.sale ? Math.max(budget.lastAttempt, attempt) : budget.lastAttempt;
             const nextOrders = params.sale && !budget.orders.includes(clientOrderId)
               ? [...budget.orders, clientOrderId]
@@ -1745,6 +1757,7 @@ export class FlashLoopStrcHedger {
     }
 
     // L091 / P0-2：先完成末次异步账户查询，再在其返回之后重读本地原单、活跃仓与未结对冲台账做最终判定！
+    const requestedAt = this.now();
     let snap: AccountSnapshot | null = null;
     if (this.l205Coordinator) {
       const check = await this.l205Coordinator.verifyAccount({
@@ -1790,8 +1803,8 @@ export class FlashLoopStrcHedger {
       return { confirmedUncreated: false, reason: '存在其他待人工核对的循环贷持仓，拒绝按账户净仓推定未创建' };
     }
 
-    if (!snap) {
-      return { confirmedUncreated: false, reason: '缺少 Binance 账户核对快照' };
+    if (!snap || !currentStrcSnapshot(snap.receivedAt, this.now(), STRC_MAX_STALE_MS, requestedAt)) {
+      return { confirmedUncreated: false, reason: '后置账户快照已过期或并非本轮读取，保留原委托待核' };
     }
     if (this.l205Coordinator) {
       const recheck = this.l205Coordinator.evaluateAccountSnapshot({

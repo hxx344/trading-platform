@@ -388,7 +388,22 @@ test('Aster 查单：成交、部分成交、按交易所编号、-2013 才算�
   await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed', /单向/));
 });
 
-test('Aster 撤单：受理即采信回报；-2011 转查单，已终结回报终态、仍在交易所拒绝、查不到记 uncertain', async () => {
+for (const outcome of ['成交', '查无'] as const) {
+  test(`Aster 零成交撤单须按原交易所编号复核（${outcome}）`, async () => {
+    const { venue, connector } = setup();
+    const original = venue.addOrder();
+    venue.queue('DELETE /fapi/v3/order', () => json({ ...original, status: 'CANCELED', executedQty: '0', avgPrice: '0' }));
+    if (outcome === '查无') venue.queue('GET /fapi/v3/order', failure(-2013, 'Missing'));
+    const report = await connector.cancel(binding(), order(), send());
+    assert.deepEqual([report.status, report.terminal, report.filledQuantity], outcome === '成交'
+      ? ['filled', true, '0.5'] : ['acknowledged', false, '0']);
+    assert.equal(report.remoteId, '9001');
+    assert.equal(venue.last('GET', '/fapi/v3/order').params.orderId, '9001');
+    assert.equal(venue.count('DELETE', '/fapi/v3/order'), 1);
+  });
+}
+
+test('Aster 撤单：零成交时再查原单；-2011 转查单，已终结回报终态、仍在交易所拒绝、查不到记 uncertain', async () => {
   const { venue, connector } = setup();
   venue.addOrder({ status: 'NEW', executedQty: '0', avgPrice: '0' });
   const canceled = await connector.cancel(binding(), order(), send());

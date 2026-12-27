@@ -13,7 +13,7 @@ import { createDexCommandStore } from '../src/dex/command-store.ts';
 import { dexCommandFixtureId } from './dex-command-fixture.ts';
 import { dexCommandKey, type DexCommandWrite } from '../src/dex/command-write.ts';
 import type { TradeRequestStatus } from '../src/trade-request.ts';
-import type { AccountSnapshot } from '../src/varlighter/accounts.ts';
+import { fetchShardedLighterAccount, type AccountSnapshot } from '../src/varlighter/accounts.ts';
 import { DEFAULT_LIVE_EXEC, DEFAULT_LIVE_SETTINGS, LIVE_EXEC_BRAKES_KEY, LIVE_EXEC_KEY, LIVE_EXEC_MORE_KEY, LIVE_EXEC_STOP_KEY, LIVE_RUNTIME_KEY, LIVE_SETTINGS_KEY, LIVE_SKIP_STATS_KEY, LiveError, QUIET_RECHECK_GONE, REVERT_ABORT_COOLDOWN_MS, REVERT_ROOM_ABORT_COOLDOWN_MS, SKIP_EVENT_MS, createLiveTrader, type LiveAlert, type LiveLimits, type LivePosition, type LiveSignal, type LiveSkipStats, type LiveTrader } from '../src/varlighter/live.ts';
 import { accountHashOf, keyVenueOf, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { isHyperliquidVenue, pairKey, type LegInfo, type LiveVenue, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
@@ -92,6 +92,8 @@ function harness(t: test.TestContext) {
     place: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, Script[]>, resolve: { lighter: [], rh: [], entropy: [], xyz: [] } as Record<LiveVenue, ResolveOutcome[]>, stopped: false,
     resolveGate: {} as Partial<Record<LiveVenue, Promise<void>>>,
     realTrader: {} as Partial<Record<LiveVenue, VenueTrader>>,
+    boundShard: {} as Partial<Record<LiveVenue, number>>,
+    freshByVenue: {} as Partial<Record<LiveVenue, AccountSnapshot>>,
     sent: [] as Sent[], resolved: [] as { venue: LiveVenue; clientId: number; sentAt: number; at: number }[], reads: [] as LiveVenue[], logs: [] as string[], traders: [] as LiveTrader[],
     queriedOrders: [] as VenueOrder[],
     maxConcurrent: 0,
@@ -110,6 +112,7 @@ function harness(t: test.TestContext) {
     positions: [...book].filter(([key, size]) => key.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([key, size]) => ({ symbol: key.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 100 })) });
   const symbolOf = (venue: LiveVenue, order: VenueOrder) => isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol;
   const trader = (venue: LiveVenue) => ({
+    boundAccountOf() { return s.boundShard[venue] ?? null; },
     async place(order: VenueOrder): Promise<OrderOutcome> {
       assert.equal(++inFlight[venue], 1, `同一场所 ${venue} 同一时刻只有一笔单在途`);
       s.maxConcurrent = Math.max(s.maxConcurrent, inFlight.lighter + inFlight.rh + inFlight.entropy + inFlight.xyz);
@@ -159,7 +162,7 @@ function harness(t: test.TestContext) {
         if (s.readFails || venue === s.failedVenue) throw new Error(s.readError);
         return snapshot(venue);
       },
-      readAccount: async venue => { s.reads.push(venue); if (s.readGate) await s.readGate; if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
+      readAccount: async venue => { s.reads.push(venue); if (s.readGate) await s.readGate; if (s.readFails) throw new Error('HTTP 500'); return s.freshByVenue[venue] ?? snapshot(venue); },
       signalFor: () => new AbortController().signal,
     });
     s.traders.push(live);
@@ -832,6 +835,69 @@ for (const stage of ['下单', '查单', '查单截断', '下单轮询中断'] a
     assert.ok(s.resolved.every(query => query.clientId === clientId));
     h.check();
   });
+}
+
+for (const venue of ['lighter', 'rh'] as const) {
+  for (const issue of ['跨号抵消', '缺原单归属', '缺分片明细', '缺非主分片', '同号空仓', '原仓错号', '原仓同号'] as const) {
+    test(`DEX 逐分片核单：${venue} ${issue}`, async t => {
+      const h = harness(t), { s } = h;
+      const pair = venue === 'lighter' ? NVDA : SHARED;
+      const key = { ...ALL_KEYS[venue]!, accountIndex: 201, accountIndices: [201, 202] };
+      s.keys[venue] = key;
+      if (issue !== '缺原单归属') s.boundShard[venue] = 202;
+      const live = h.boot();
+      h.enable(live, [pair]);
+      const closing = issue === '原仓错号' || issue === '原仓同号';
+      if (closing) assert.equal(await h.open(live, pair), null);
+      s.place[venue].push(lost(0));
+      if (closing) await h.closeSignal(live, pair, 'manual');
+      else assert.equal(await h.open(live, pair), null);
+      const original = h.store.liveActive()[0]!.pending!;
+      assert.equal(original.accountIndex, s.boundShard[venue]);
+      const sent = s.sent.length;
+      const snapshot = await fetchShardedLighterAccount(async url => {
+        const index = Number(new URL(url).searchParams.get('value'));
+        const size = issue === '跨号抵消' ? (index === 202 ? -1 : 1)
+          : closing && index === (issue === '原仓同号' ? 202 : 201) ? -1 : 0;
+        return Response.json({ code: 200, accounts: [{
+          account_index: index, collateral: '500', available_balance: '400',
+          positions: size ? [{ symbol: 'NVDA', market_id: pair.a.market.id, sign: Math.sign(size), position: '1', position_value: '100' }] : [],
+        }] });
+      }, new AbortController().signal, venue, key, { aggregateLighterShards: true });
+      assert.equal(snapshot.positions.reduce((sum, p) => sum + p.size, 0), closing ? -1 : 0, '汇总读数与总账一致');
+      if (issue === '缺分片明细') delete snapshot.lighterShardPositions;
+      if (issue === '缺非主分片') delete snapshot.lighterShardPositions![202];
+      s.freshByVenue[venue] = snapshot;
+      s.resolve[venue].push(absent());
+      const reboot = h.reopen();
+      await h.step(reboot, ORDER_EXPIRY_MS[venue] + 1);
+      if (issue === '同号空仓') {
+        assert.equal(h.trades(reboot)[0]?.closeReason, 'not_filled');
+        assert.equal(s.sent.length, sent);
+      } else if (issue === '原仓同号') {
+        assert.notEqual(h.store.liveActive()[0]?.pending?.clientId, original.clientId);
+        assert.equal(s.queriedOrders[0]!.accountIndex, 202);
+        assert.deepEqual(h.orders(sent), [`${venue} buy 1 R`]);
+      } else {
+        assert.equal(h.store.liveActive()[0]?.pending?.clientId, original.clientId, '未核清时不能结单或补发');
+        assert.equal(s.sent.length, sent);
+        if (issue === '跨号抵消') {
+          snapshot.positions = [];
+          snapshot.lighterShardPositions = { 201: [], 202: [] };
+          const again = h.reopen();
+          s.resolve[venue].push(absent());
+          await h.step(again, RETRY_MS);
+          assert.equal(h.store.liveActive()[0]?.pending?.clientId, original.clientId, '重启后不能遗忘原分片变仓');
+          s.resolve[venue].push(done(1, 100, '按原号确认'));
+          await h.step(again, RETRY_MS);
+          assert.deepEqual(h.orders(sent), ['entropy buy 1']);
+          assert.equal(h.position(again, pair).a.qty, 1);
+          assert.ok(s.queriedOrders.every(order => order.clientId === original.clientId && order.accountIndex === 202));
+        }
+      }
+      h.check();
+    });
+  }
 }
 
 test('查单暂时不明：到期后须有原号证据才能结清或按原量对冲，过期前不读账户（P1-7）', async t => {

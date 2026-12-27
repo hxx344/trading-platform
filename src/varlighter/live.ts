@@ -14,7 +14,7 @@ import type { ArbInventoryMode, ArbL2HedgeMode, ArbOpenMode, ArbProfile } from '
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
-import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
+import { accountHashOf, effectiveEntropyKey, keyVenueOf, lighterKeyAccountIndices, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, checkOffHoursIsolatedLeverage, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
 import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
@@ -2031,6 +2031,40 @@ export function createLiveTrader(deps: LiveDeps) {
   }
   const actual = (snapshot: AccountSnapshot, symbol: string) => snapshot.positions.filter(item => item.symbol === symbol).reduce((sum, item) => sum + item.size, 0);
 
+  /** 原单查无必须同时满足分片账与总账，缺归属或缺账时不能用合计值判空。 */
+  function recoveryPositionDelta(snapshot: AccountSnapshot, keys: LiveKeys, pending: PendingOrder, leg: LiveLeg, info: LegInfo): number | null {
+    const { venue, symbol } = leg;
+    if (venue === 'lighter' || venue === 'rh') {
+      const account = keys[venue];
+      if (!account) return null;
+      const indices = lighterKeyAccountIndices(account);
+      if (indices.length > 1) {
+        const rows = snapshot.lighterShardPositions;
+        if (pending.accountIndex === undefined || !indices.includes(pending.accountIndex)
+          || (leg.accountIndex !== undefined && leg.accountIndex !== pending.accountIndex)
+          || !rows || snapshot.lighterShardCount !== indices.length || Object.keys(rows).length !== indices.length
+          || !indices.every(index => Array.isArray(rows[index]))) return null;
+        // 其他引擎占用只有场所总量，不能分摊到本单子账户。保留原号，等待独立终态。
+        if (deps.externalBlock?.(venue, symbol, { reduceOnly: true }) || (deps.otherExpectedPosition?.(venue, symbol) ?? 0) !== 0) return null;
+        const expectedByShard = new Map<number, number>();
+        for (const position of active.values()) for (const held of [position.a, position.b]) {
+          if (held.venue !== venue || held.symbol !== symbol || remainingOf(held) === 0) continue;
+          const index = held.accountIndex;
+          if (index === undefined || !indices.includes(index) || held.accountHash !== pending.accountHash) return null;
+          const signed = (held.side === 'buy' ? 1 : -1) * remainingOf(held);
+          expectedByShard.set(index, (expectedByShard.get(index) ?? 0) + signed);
+        }
+        for (const index of indices) {
+          const matching = rows[index]!.filter(item => item.symbol === symbol || item.marketId === info.market.id);
+          if (matching.length > 1 || matching.some(item => item.symbol !== symbol || (item.marketId != null && item.marketId !== info.market.id))) return null;
+          const delta = (matching[0]?.size ?? 0) - (expectedByShard.get(index) ?? 0);
+          if (!Number.isFinite(delta) || Math.abs(delta) > stepOf(info) / 2) return delta;
+        }
+      }
+    }
+    return actual(snapshot, symbol) - expected(venue, symbol);
+  }
+
   function hasSiblingAmbiguousOnLeg(position: LivePosition, venue: LiveVenue, symbol: string): boolean {
     for (const other of active.values()) {
       if (other.id === position.id || other.state === 'closed') continue;
@@ -2052,7 +2086,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const bound = (trader as { boundAccountOf?: (clientId: number) => number | null }).boundAccountOf?.(pending.clientId);
       if (typeof bound === 'number' && Number.isSafeInteger(bound)) {
         pending.accountIndex = bound;
-        if (leg.accountIndex === undefined) leg.accountIndex = bound;
+        if (leg.accountIndex === undefined && remainingOf(leg) === 0) leg.accountIndex = bound;
       }
     }
     let queried: ResolveOutcome;
@@ -2081,7 +2115,10 @@ export function createLiveTrader(deps: LiveDeps) {
           } else if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
             outcome = { kind: 'unknown', reason: `${queried.reason}（查仓期间同标的另有未决或卡住切片，禁止按账户净仓反推）` };
           } else {
-            outcome = recoverFromAccount(pending, info, venue, actual(snapshot, leg.symbol) - expected(venue, leg.symbol), queried, now);
+            const delta = recoveryPositionDelta(snapshot, keys, pending, leg, info);
+            outcome = delta === null
+              ? { kind: 'unknown', reason: '分片持仓或原账户归属证据不完整，继续按原号核对' }
+              : recoverFromAccount(pending, info, venue, delta, queried, now);
           }
         } catch (error) { outcome = { kind: 'unknown', reason: `读账户失败：${scrub(error instanceof Error ? error.message : String(error))}` }; }
       }

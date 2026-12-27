@@ -51,6 +51,7 @@ type Entry = {
 // Bump whenever readFills ids/normalization or mergeFills identity change: stored raw fills are merged with new reads.
 export const FILL_CACHE_FORMAT = 1;
 type Stored = Pick<Entry, 'scope' | 'raw' | 'cursor' | 'retryAt' | 'snapshotOkAt' | 'snapshotHealthy'> & { version: number; historyCursor?: number | null };
+type StoredSlot = Stored & { retryStartedAt: number };
 // One scope per exchange across all markets and service instances: exchanges rate-limit by IP,
 // so accounts of one exchange stay serial while Binance, Bybit and OKX read in parallel.
 const queues = new Map<string, Promise<void>>();
@@ -113,6 +114,10 @@ export function createFillsService(options: FillsServiceOptions = {}) {
   let closed = false;
   let observed: ReturnType<DatabaseSource> = null, unsubscribe: (() => void) | undefined;
   let permissionChanges = 0;
+  function deferRefresh(entry: Entry, delay: number) {
+    entry.retryStartedAt = now();
+    entry.retryAt = entry.retryStartedAt + delay;
+  }
   function observe(database: DatabaseSource) {
     const file = database();
     if (observed === file) return;
@@ -127,7 +132,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
         entry.cacheInvalidated = true; entry.restorePending = true; entry.raw = []; entry.cursor = null; entry.historyCursor = null;
         entry.snapshotOkAt = undefined; entry.snapshotHealthy = false; entry.retryScheduled = false; entry.automaticRetries = 0;
         entry.scope = { ...entry.scope, status: 'error', fills: [], fetchedAt: null, refreshing: false, truncated: false, coverageStart: null, coverageEnd: null, error: FILLS_PERMISSION };
-        entry.retryAt = now() + RETRY;
+        deferRefresh(entry, RETRY);
       }
     });
   }
@@ -138,7 +143,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
     const stored: Stored = { version: FILL_CACHE_FORMAT, scope: { ...scope, refreshing: false }, raw, cursor, historyCursor, retryAt, snapshotOkAt, snapshotHealthy };
     try {
       database()?.prepare('INSERT INTO fill_cache(account,scope,revision,data,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(account,scope) DO UPDATE SET revision=excluded.revision,data=excluded.data,updated_at=excluded.updated_at')
-        .bind(account.key, slotOf(market, scope.id), entry.revision, JSON.stringify(stored), now()).run();
+        .bind(account.key, slotOf(market, scope.id), entry.revision, JSON.stringify(stored), entry.retryStartedAt ?? now()).run();
     } catch { /* see above */ }
   }
   function forget(database: DatabaseSource, account: string, slot: string, revision: string) {
@@ -151,9 +156,9 @@ export function createFillsService(options: FillsServiceOptions = {}) {
       const row = database()?.prepare('SELECT data, updated_at FROM fill_cache WHERE account = ? AND scope = ? AND revision = ?').bind(account, slot, revision).get<{ data: string; updated_at: number }>();
       if (!row) return null;
       const stored = parseStored(row.data, id);
-      if (stored && row.updated_at > now()) stored.retryAt = 0;
       if (!stored) forget(database, account, slot, revision);
-      return stored;
+      // 时间回拨可能发生在恢复之后。保留原退避起点，不用重启时刻替代。
+      return stored ? { ...stored, retryStartedAt: row.updated_at } : null;
     } catch { return null; }
   }
   function expireFutureSnapshot(entry: Entry, tick: number) {
@@ -167,9 +172,10 @@ export function createFillsService(options: FillsServiceOptions = {}) {
     entry.retryAt = tick;
     entry.snapshotHealthy = false;
   }
-  function hydrate(entry: Entry, stored: Stored) {
+  function hydrate(entry: Entry, stored: StoredSlot) {
     const tick = now();
     entry.raw = stored.raw; entry.scope = { ...stored.scope, label: entry.scope.label };
+    entry.retryStartedAt = stored.retryStartedAt;
     entry.retryAt = Math.min(stored.retryAt, tick + TTL); entry.cursor = stored.cursor;
     entry.historyCursor = stored.historyCursor === undefined ? stored.cursor : stored.historyCursor;
     if (stored.snapshotOkAt !== undefined && tick >= stored.snapshotOkAt && tick - stored.snapshotOkAt < IDLE) {
@@ -187,7 +193,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
   }
   /** Stored scopes of one market for configured accounts that are not in memory; rows of replaced or removed credentials are deleted. */
   function restore(database: DatabaseSource, accounts: SourceAccount[], market: FillMarket) {
-    const restored = new Map<string, Stored | null>();
+    const restored = new Map<string, StoredSlot | null>();
     let rows: { account: string; scope: string; revision: string }[] = [];
     try { rows = database()?.prepare('SELECT account,scope,revision FROM fill_cache').rows<{ account: string; scope: string; revision: string }>() ?? []; } catch { /* no cache */ }
     for (const row of rows) {
@@ -329,8 +335,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
         // Only the presentation replay waits for a trustworthy snapshot; retries reuse the stored raw rows.
         entry.historyCursor = snapshotAt; entry.cacheInvalidated = false;
         if (!replayed.skew && positions !== null) entry.cursor = snapshotAt;
-        entry.retryStartedAt = now();
-        entry.retryAt = entry.retryStartedAt + (replayed.skew ? SKEW_RETRY : positions === null ? RETRY : TTL);
+        deferRefresh(entry, replayed.skew ? SKEW_RETRY : positions === null ? RETRY : TTL);
         entry.retryScheduled = replayed.skew && entry.automaticRetries < MAX_AUTO_RETRIES;
         if (entries.get(key) === entry && !abort.signal.aborted) save(database, account, entry);
       } catch (error) {
@@ -339,7 +344,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
           return;
         }
         if (!generation.current()) return;
-        if (historyPermission(database(), account.key, entry.revision) === 'denied') { entry.retryAt = now() + RETRY; return; }
+        if (historyPermission(database(), account.key, entry.revision) === 'denied') { deferRefresh(entry, RETRY); return; }
         // A conflicting stored history must not outlive this process; the next cold read starts over.
         if (error instanceof FillConflict) {
           entry.cacheInvalidated = true; entry.cursor = null; entry.historyCursor = null;
@@ -350,8 +355,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
         if (entries.get(key) === entry && still) {
           entry.scope = { ...entry.scope, status: error instanceof FillConflict ? 'error' : entry.scope.fetchedAt ? 'stale' : 'error',
             error: error instanceof FillConflict ? CONFLICT : FILLS_FAILED };
-          entry.retryStartedAt = now();
-          entry.retryAt = entry.retryStartedAt + RETRY;
+          deferRefresh(entry, RETRY);
           // A later transport failure must not resurrect a cache invalidated by a content conflict.
           if (!entry.cacheInvalidated) save(database, account, entry);
         }
@@ -359,7 +363,7 @@ export function createFillsService(options: FillsServiceOptions = {}) {
     }).catch(() => {
       if (generation.current() && entries.get(key) === entry) {
         entry.scope.status = entry.scope.fetchedAt ? 'stale' : 'error'; entry.scope.error = FILLS_FAILED;
-        entry.retryStartedAt = now(); entry.retryAt = entry.retryStartedAt + RETRY;
+        deferRefresh(entry, RETRY);
       }
     }).finally(() => {
       entry.pending = undefined; entry.abort = undefined; jobs.delete(job);

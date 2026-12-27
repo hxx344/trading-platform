@@ -966,6 +966,46 @@ test('对冲行情在途出现外部挂单、逐笔或失联必须重核，无�
   }
 });
 
+test('无流、FOK 或失联时，慢行情补读之后再核仓，外单、旧低余额和限频均能否决', async t => {
+  for (const mode of ['no-stream', 'fok', 'lost', 'slow-recheck', 'clean', 'low', 'limited'] as const) {
+    const loseStream = mode === 'lost' || mode === 'slow-recheck';
+    const f = loseStream ? (await repricingFixture(t, 0)).f : fixture(t);
+    const { runtime, book } = f.a;
+    if (!loseStream) f.generic();
+    if (mode === 'fok') book.update(s => { s.job!.plan.mode = 'fok'; });
+    const read = runtime.market.readPair!, advance = runtime.pause;
+    let markets = 0, accounts = 0, refreshed = false;
+    runtime.market.readPair = async (...args) => {
+      if (++markets === 2) {
+        if (loseStream) runtime.link!.lost!();
+        if (mode !== 'slow-recheck') await advance(2100);
+      } else if (markets === 3) {
+        refreshed = true;
+      }
+      return read(...args);
+    };
+    if (mode === 'limited') {
+      const client = runtime.client;
+      runtime.client = guard => Object.assign(client(guard), { readBackoff: () => refreshed ? 1000 : 0 });
+    }
+    f.flags.changeAccount = a => {
+      accounts++;
+      if (mode === 'low' && accounts === 2) a.available = '0';
+      if (mode === 'slow-recheck' && accounts === 3) void advance(2100);
+      if (refreshed && (loseStream || mode === 'no-stream' || mode === 'fok')) {
+        a.openOrders.push({ ...f.orders[0]!, id: '993', text: 'external', terminal: false,
+          status: 'OPEN', filled: '0', average: null });
+      }
+    };
+    await executePairBatch(runtime);
+    assert.equal(markets, 3, mode);
+    assert.equal(f.orders.length, mode === 'clean' ? 2 : 1, mode);
+    assert.equal(accounts, mode === 'limited' ? 2 : mode === 'clean' || mode === 'slow-recheck' ? 4 : 3, mode);
+    assert.equal(book.state.job!.status, mode === 'clean' ? 'running' : 'review', mode);
+    if (mode !== 'clean') assert.equal(book.state.job!.genericRepair!.first!.filled, '10', mode);
+  }
+});
+
 test('撤单核零推送先到、REST 返回旧活单时仅按原号查证，不用推送放行或覆盖异常', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
   for (const mode of ['late', 'missing', 'wrong', 'regression', 'disconnect'] as const) {
@@ -1015,14 +1055,17 @@ test('撤单核零推送先到、REST 返回旧活单时仅按原号查证，不
 
 test('同号满成先查遇累计倒挂或畸形响应仍保护撤余，身份冲突不撤，全部保留原号', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_001_000 });
-  for (const mode of ['regressed', 'malformed', 'identity', 'cancel-failed'] as const) {
+  for (const { mode, during } of ['regressed', 'malformed', 'identity', 'cancel-failed'].flatMap(mode =>
+    [true, false].map(during => ({ mode, during })))) {
     const { f, runtime, book } = await continuousFixture(t, 0);
     const client = runtime.client, calls: string[] = [];
-    f.flags.onPlace = o => runtime.link!.notify!('order', orderFrame(o), runtime.now());
+    const notify = (o: Order) => runtime.link!.notify!('order', orderFrame(o), runtime.now());
+    if (!during) f.flags.onPlace = notify;
     runtime.client = guard => {
       const api = client(guard);
       api.lookup = async (_intent, id, watch) => {
         calls.push('lookup-' + id);
+        if (during) notify(f.orders[0]!);
         if (mode === 'identity') watch!.record([{ identityConflict: true, conflict: true }]);
         if (mode !== 'regressed') throw new OrderEvidence();
         return { ...f.orders[0]!, status: 'PARTIALLY_FILLED', terminal: false, at: runtime.now() + 1, filled: '4' };
@@ -1034,7 +1077,8 @@ test('同号满成先查遇累计倒挂或畸形响应仍保护撤余，身份�
       if (mode === 'cancel-failed') throw new Error('offline');
     };
     await executePairBatch(runtime);
-    assert.deepEqual(calls, mode === 'identity' ? ['lookup-10'] : ['lookup-10', 'cancel-10'], mode);
+    assert.deepEqual(calls, mode === 'identity' ? ['lookup-10'] : ['lookup-10', 'cancel-10'],
+      mode + (during ? ' during lookup' : ' before lookup'));
     assert.equal(book.state.job!.status, 'review');
     assert.equal(book.state.job!.pending!.text, f.orders[0]!.text);
     assert.equal(book.state.job!.done, '0');

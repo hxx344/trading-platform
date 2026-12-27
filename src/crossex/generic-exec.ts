@@ -258,6 +258,7 @@ async function resolvePendingOrder(
 ): Promise<Order> {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
+  const jobId = book.state.job?.id;
   const waitMs = opts?.waitMs ?? 0;
   const interruptibleSleep = opts?.sleep ?? runtime.pause;
   const pollSleep = opts?.pollSleep ?? runtime.pause;
@@ -365,10 +366,12 @@ async function resolvePendingOrder(
           }
         }
       } catch (error) {
-        // A disputed or malformed lookup is not proof the reported full fill
-        // left no remainder. Restore the deferred protective cancel, once.
-        if (full && !cancelAttempts && known && book.state.job?.pending?.text === watch.intent.text &&
-            book.state.binding?.uid === watch.uid) await tryCancel(known);
+        // The fill may have arrived while lookup or settlement was pending.
+        // Recheck the current binding and original order before protecting it.
+        const report = events?.terminal;
+        if (!cancelAttempts && report?.status === 'FILLED' && terminalSeen() && (!known || known === report.id) &&
+            book.state.job?.id === jobId && book.state.job?.pending?.text === watch.intent.text &&
+            book.state.binding?.uid === watch.uid) await tryCancel(report.id);
         throw error;
       }
       const partial = Boolean(streamed && book.evidence.pendingPositive);
@@ -980,9 +983,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (prices.status === 'rejected') throw prices.reason;
     let hedgeMarket = prices.value;
     let hedgeAcc = owner.value;
-    if (beforeReads !== accountChanges || (parallel && !observing())) {
-      // A private update during the new overlap can invalidate the earlier
-      // account. Re-read once after the quote, retaining the stricter limits.
+    const recheckAccount = async () => {
+      // Re-read after the quote, retaining the stricter limits from both reads.
       requireOwned(book.state, hedgeAcc, now());
       if ((api.readBackoff?.() ?? 0) > 0) throw conflict('接口限频，等待复核对冲前账户');
       const version = accountChanges;
@@ -998,11 +1000,18 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
       requireOwned(book.state, next, now());
       hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
-    }
+    };
+    // With no private stream the account must follow the *last* quote.
+    // Coalesce a disconnect and an already due refresh into one account read.
     const verifiedChanges = accountChanges;
     const observed = observing();
-    if (now() - marketReadAt > 2000) {
+    const refreshFirst = !observed && now() - marketReadAt > 2000;
+    if (!refreshFirst && (beforeReads !== verifiedChanges || (parallel && !observed))) {
+      await recheckAccount();
+    }
+    if (refreshFirst || now() - marketReadAt > 2000) {
       hedgeMarket = await readPairMarket();
+      if (!observed) await recheckAccount();
     }
     const tCheck = now();
     const failHedge = (msg: string) => {

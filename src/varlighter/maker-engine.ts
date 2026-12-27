@@ -370,6 +370,7 @@ interface LiveManagedOrder {
   seenFillTids: number[];
   /** 已保存的逐笔编号独立计量，不把聚合回报或旧快照下界作为逐笔起点。 */
   tidFilledQty: number;
+  firstSlowFillAt?: number;
   tidQuoteSum: number;
   creditedSlowQuote: number;
   exactFillCost?: boolean;
@@ -392,6 +393,8 @@ interface PersistedMakerLiveState {
   nextClientId: number;
   /** 最早尚未完整读回的私有流断线时间，含已发出的历史查询。 */
   reconnectSince?: number;
+  /** 内部恢复证据，不能以晚到的快腿确认时间代替慢腿初次成交。 */
+  entryEvidence?: { pairKey: string; positionId: string; orderId: string; accountId: string; at: number }[];
   orders: LiveManagedOrder[];
   positions: MakerPosition[];
   adlIncidents: LiveAdlIncident[];
@@ -620,6 +623,9 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
   }
   return {
     nextClientId: maxSeenId,
+    ...(Array.isArray(raw.entryEvidence) ? { entryEvidence: raw.entryEvidence.filter(e => isRecord(e)
+      && typeof e.pairKey === 'string' && typeof e.positionId === 'string' && typeof e.orderId === 'string'
+      && typeof e.accountId === 'string' && typeof e.at === 'number' && Number.isSafeInteger(e.at) && e.at > 0) } : {}),
     ...(typeof raw.reconnectSince === 'number' && Number.isFinite(raw.reconnectSince) && raw.reconnectSince >= 0
       ? { reconnectSince: raw.reconnectSince } : {}),
     orders,
@@ -938,6 +944,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function serializeLiveState(): PersistedMakerLiveState {
     return {
       nextClientId: liveState.nextClientId,
+      ...(liveState.entryEvidence?.length ? {
+        entryEvidence: liveState.entryEvidence.filter(e => livePositionsByPair.get(e.pairKey)?.id === e.positionId),
+      } : {}),
       ...(liveState.reconnectSince !== undefined ? { reconnectSince: liveState.reconnectSince } : {}),
       orders: [...liveOrdersByCloid.values()].map(o => ({
         ...o,
@@ -1986,6 +1995,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
         };
         addPositionHedgeShardQty(createdPos, hedgeAccountIndex, rem, managed.sharedSizeDecimals);
         livePositionsByPair.set(managed.record.pairKey, createdPos);
+        liveState.entryEvidence = (liveState.entryEvidence ?? []).filter(e =>
+          e.pairKey !== createdPos.pairKey && livePositionsByPair.get(e.pairKey)?.id === e.positionId);
+        if (managed.firstSlowFillAt) {
+          liveState.entryEvidence.push({
+            pairKey: createdPos.pairKey, positionId: createdPos.id, orderId: managed.record.id,
+            accountId: managed.slowAccountId, at: managed.firstSlowFillAt,
+          });
+        }
       }
       pushLiveEvent(
         managed.record.pairKey,
@@ -2515,6 +2532,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function applyLiveFillEventToOrder(managed: LiveManagedOrder, fill: HlUserFillEvent): boolean {
     if (!belongsToSlowOrder(managed, fill)) return false;
     if (managed.seenFillTids.includes(fill.tid)) return false;
+    if (managed.record.role === 'open' && accountIdOf(managed.slowVenue) === managed.slowAccountId
+      && Number.isSafeInteger(fill.time) && fill.time > 0) {
+      managed.firstSlowFillAt = Math.min(managed.firstSlowFillAt ?? Infinity, fill.time);
+    }
     const nextTids = roundNear(managed.tidFilledQty + fill.sz, managed.sharedSizeDecimals);
     if (managed.seenFillTids.length >= SEEN_FILL_TIDS_LIMIT || !(nextTids > managed.tidFilledQty)
       || nextTids > managed.record.qty + QTY_EPS || !Number.isFinite(fill.sz * fill.px)) {
@@ -3012,7 +3033,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               windowQuote += fill.sz * fill.px;
               if (managed.seenFillTids.length < SEEN_FILL_TIDS_LIMIT) applyLiveFillEventToOrder(managed, fill);
             } else if (fill.isAdl) {
-              await handleHlAdlFill(fill);
+              if (fill.slowVenue === managed.slowVenue) await handleHlAdlFill(fill, true);
             }
           }
           if (!liveOrdersByCloid.has(managed.cloid)) return;
@@ -3183,7 +3204,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
           for (const fill of res.fills) {
-            await handleHlUserFill(fill);
+            if (fill.slowVenue !== venue) continue;
+            if (fill.isAdl && !fill.isSnapshot) await handleHlAdlFill(fill, true);
+            else await handleHlUserFill(fill);
           }
         }
       }
@@ -3266,7 +3289,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     options.onConfigOrStateChanged();
   }
 
-  async function handleHlAdlFill(fill: HlUserFillEvent): Promise<void> {
+  async function handleHlAdlFill(fill: HlUserFillEvent, replayed = false): Promise<void> {
     if (!fill.isAdl || !(fill.adlReducedQty > QTY_EPS)) return;
     if (liveState.processedAdlTids.includes(fill.tid)) return;
 
@@ -3279,6 +3302,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
     });
     if (!matchedPos) return;
 
+    const entry = liveState.entryEvidence?.find(e => e.pairKey === matchedPos.pairKey
+      && e.positionId === matchedPos.id && e.orderId === matchedPos.entryOrderId
+      && e.accountId === accountIdOf(fill.slowVenue));
+    if (entry && fill.time < entry.at) return;
+    const uncertainEntry = replayed && (!entry || !Number.isSafeInteger(fill.time) || fill.time === entry.at);
     liveState.processedAdlTids.push(fill.tid);
     while (liveState.processedAdlTids.length > PROCESSED_ADL_TIDS_LIMIT) {
       liveState.processedAdlTids.shift();
@@ -3308,6 +3336,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
       at: fill.receivedAt,
     };
     liveState.adlIncidents.push(incident);
+    if (uncertainEntry) {
+      incident.status = 'manual_review';
+      incident.note = '历史 ADL 无法核实对应的开仓订单和成交时刻，未调整当前仓位，请人工核对双腿';
+      matchedPos.attentionReason = incident.note;
+      liveState.attentionByPair[matchedPos.pairKey] = incident.note;
+      saveHedgeProgress();
+      pushLiveEvent(matchedPos.pairKey, incident.note, now());
+      return;
+    }
     const handOffAdl = (note: string) => {
       // 事件本身已发生。即使首次落盘或发单前落盘失败也要扣减被动减仓的一侧，不能重复扣。
       if (incident.status !== 'manual_review') {

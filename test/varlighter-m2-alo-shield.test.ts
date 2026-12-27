@@ -1797,6 +1797,41 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
+  for (const kind of ['旧仓', '原号缺证', '正常迟到'] as const) {
+    test(`断线 ADL 归属：${kind}，重启后按开仓慢腿成交时刻与原号归属核实`, async () => {
+      const rig = createLiveTestRig();
+      try {
+        const start = rig.now();
+        await open(rig);
+        const event = { ...adlFill(rig, 0.4), time: kind === '旧仓' ? start - 90_000 : start + 20 };
+        rig.advanceClock(500);
+        rig.engine.close();
+        const live = rig.store.state<{ entryEvidence?: unknown; positions: {openedAt: number}[] }>(MAKER_LIVE_STATE_KEY)!;
+        if (kind === '原号缺证') delete live.entryEvidence;
+        live.positions[0]!.openedAt = start + 300;
+        rig.store.setState(MAKER_LIVE_STATE_KEY, live, rig.now());
+        const reboot = rig.buildEngine();
+        try {
+          let calls = 0;
+          rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+          rig.setFetchFillsImpl(async req => {
+            if (++calls === 1) throw new Error('断线');
+            return { fills: req.startTime <= event.time ? [event] : [], complete: true, truncated: false, error: null, pages: 1 };
+          });
+          await reboot.onHlPrivateReconnected({ disconnectedSince: start - 100_000 });
+          await reboot.reconcileLive();
+          await reboot.reconcileLive();
+          await reboot.waitLiveIdle();
+          assert.equal(snapshot(rig).positions[0]?.qty, kind === '正常迟到' ? 0.6 : 1);
+          if (kind === '原号缺证') assert.equal(snapshot(rig).adlIncidents[0]?.status, 'manual_review');
+          if (kind === '旧仓') assert.equal(snapshot(rig).adlIncidents.length, 0);
+          if (kind !== '正常迟到') assert.equal(rig.hedgeIocCalls.length, 1);
+          else assert.equal(snapshot(rig).adlIncidents.length, 1);
+        } finally { reboot.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
+
   test('断线成交窗口：超过常规 65 秒的被动减仓，在截断、完整两次读取中只处理一次', async () => {
     const rig = createLiveTestRig();
     try {

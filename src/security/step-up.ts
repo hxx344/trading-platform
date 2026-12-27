@@ -45,7 +45,7 @@ export const HIGH_RISK_CATEGORIES: readonly { id: string; label: string }[] = [
   { id: 'leverage', label: '调整杠杆' },
   { id: 'force_unwind', label: '人工强平 / 平仓减险' },
   { id: 'emergency_stop', label: '急停 / 紧急撤单 / 紧急暂停' },
-  { id: 'risk_quota', label: '修改跨策略账户保证金配额（L205）' },
+  { id: 'risk_quota', label: '修改跨策略账户保证金配额（L205）与当日亏损熔断' },
   { id: 'wallet_credential', label: '钱包、私钥或交易所凭据导入与移除' },
   { id: 'vault_deploy_approve', label: '金库授权与部署' },
   { id: 'security_policy', label: '绑定/关闭 2FA、重置恢复码或修改二次校验策略' },
@@ -279,6 +279,7 @@ const ROUTE_PATTERN_EMERGENCY_STOP: readonly HighRiskPolicyEntry[] = [
 
 const ROUTE_PATTERN_RISK_QUOTA: readonly HighRiskPolicyEntry[] = [
   { id: 'pattern:l205_quotas', category: 'risk_quota', path: /^\/api\/risk\/l205\/quotas(?:\/|$)/ },
+  { id: 'pattern:loss_breaker', category: 'risk_quota', path: /^\/api\/risk\/loss-breaker\/(?:config|release)$/ },
 ];
 
 const ROUTE_PATTERN_LIVE_START: readonly HighRiskPolicyEntry[] = [
@@ -363,7 +364,7 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
   },
   {
     id: 'risk_quota',
-    label: '修改跨策略账户保证金配额（L205）',
+    label: '修改跨策略账户保证金配额（L205）与当日亏损熔断',
     match: p => matchesPatternList(ROUTE_PATTERN_RISK_QUOTA, p),
   },
   {

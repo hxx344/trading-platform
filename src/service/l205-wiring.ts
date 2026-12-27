@@ -28,6 +28,7 @@ import {
   type L205ModuleKey,
   type L205ProviderReading,
 } from './l205-arbiter.ts';
+import type { OpenGate } from './loss-breaker.ts';
 import type { OilRulesRuntime, OilRuntime } from './oil.ts';
 import type { OptionsSupervisor } from './options.ts';
 
@@ -78,6 +79,7 @@ export interface L205Wiring {
     symbol: string;
     notionalUsd: string;
     environment?: string;
+    purpose?: 'new-risk' | 'hedge';
   }) => { blocked: boolean; reason?: string };
   readonly exdivBitgetKoruReserveQuota: (params: {
     venue: 'bitget' | 'binance' | 'okx';
@@ -86,9 +88,11 @@ export interface L205Wiring {
     notionalUsd: string;
     key: string;
     environment?: string;
+    purpose?: 'new-risk' | 'hedge';
   }) => { blocked: boolean; reason?: string };
   readonly exdivBitgetKoruReserveQuotaGroup: (params: {
     key: string;
+    purpose?: 'new-risk' | 'hedge';
     moduleNotionalUsd: string;
     legs: { venue: 'bitget' | 'binance' | 'okx'; uid: string; symbol: string; notionalUsd: string; environment?: string }[];
   }) => { blocked: boolean; reason?: string };
@@ -297,7 +301,10 @@ interface OilRulesViewShape {
   }[];
 }
 
-export function wireL205Arbiter(sources: L205WiringSources, options: L205ArbiterOptions = {}): L205Wiring {
+export function wireL205Arbiter(
+  sources: L205WiringSources,
+  { openGate, ...options }: L205ArbiterOptions & { openGate?: OpenGate } = {},
+): L205Wiring {
   const arbiter = createL205Arbiter({ ...options, readExecutorQuotas: () => {
     const entries = readExecutorQuotas(sources.executorDb());
     for (const q of sources.crossEx()?.pendingQuotas?.() ?? []) {
@@ -857,7 +864,18 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
 
   // ---- 对外冲突检查与配额仲裁钩子 ----
 
+  // 熔断闸门只用于新增敞口。补腿、恢复与减险误经此处会留下裸露仓位。
+  const requireOpenAllowed = (): void => {
+    const block = openGate?.();
+    if (block) throw new ContractError(409, block.code, block.message);
+  };
+  const newRiskBlock = (purpose: 'new-risk' | 'hedge' | undefined): { blocked: true; reason: string } | null => {
+    const block = purpose === 'hedge' ? null : openGate?.();
+    return block ? { blocked: true, reason: block.message } : null;
+  };
+
   const checkExternalNativeConflict = (symbol: string, venues: readonly Venue[], action: Action = 'open'): void => {
+    if (action === 'open') requireOpenAllowed();
     const normalized = normalizeL205Symbol(symbol);
     for (const venue of venues) {
       const accKey = resolveVenueAccountKey(venue);
@@ -886,6 +904,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     }
     // 仅开仓检查名义配额（L084：减险平仓绝不受开仓配额阻断）
     if (request.action !== 'open') return;
+    requireOpenAllowed();
     if (request.stage === 'preview' && request.notionalUsd === null) return; // 首轮只核对标的冲突
     if (request.notionalUsd === null || !Number.isFinite(request.notionalUsd) || request.notionalUsd <= 0) {
       throw new ContractError(409, 'invalid_input', '无法核实开仓名义金额');
@@ -946,6 +965,9 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       return health.ok ? { ok: true } : { ok: false, reason: health.reason };
     }
     if (input.reserve) {
+      // 会话启动和自动恢复也做 reserve=false 核对，在那里拦会让已有持仓失去自动退出，因此只拦发单前的预留。
+      const block = openGate?.();
+      if (block) return { ok: false, reason: block.message };
       const res = arbiter.reserveQuota({
         module: 'apyx',
         venue: 'binance',
@@ -990,6 +1012,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   };
 
   const exdivQuotaCheck = (input: ExDivL205QuotaCheck): (() => void) | void => {
+    if (input.action === 'open') requireOpenAllowed();
     if (input.action !== 'open' || !Number.isFinite(input.moduleNotionalUsd) || input.moduleNotionalUsd <= 0) {
       return;
     }
@@ -1040,7 +1063,10 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     symbol: string;
     notionalUsd: string;
     environment?: string;
+    purpose?: 'new-risk' | 'hedge';
   }): { blocked: boolean; reason?: string } => {
+    const block = newRiskBlock(params.purpose);
+    if (block) return block;
     const notional = Number(params.notionalUsd);
     if (!Number.isFinite(notional) || notional <= 0) {
       const health = arbiter.checkStoreHealth();
@@ -1063,7 +1089,10 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     notionalUsd: string;
     key: string;
     environment?: string;
+    purpose?: 'new-risk' | 'hedge';
   }): { blocked: boolean; reason?: string } => {
+    const block = newRiskBlock(params.purpose);
+    if (block) return block;
     const key = params.key.trim();
     if (!key) {
       return { blocked: true, reason: 'L205 配额预留缺少 key' };
@@ -1097,9 +1126,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
 
   const exdivBitgetKoruReserveQuotaGroup = (params: {
     key: string;
+    purpose?: 'new-risk' | 'hedge';
     moduleNotionalUsd: string;
     legs: { venue: 'bitget' | 'binance' | 'okx'; uid: string; symbol: string; notionalUsd: string; environment?: string }[];
   }): { blocked: boolean; reason?: string } => {
+    const block = newRiskBlock(params.purpose);
+    if (block) return block;
     const key = params.key.trim();
     if (!key) {
       return { blocked: true, reason: 'L205 配额预留缺少 key' };
@@ -1164,6 +1196,8 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         }
       }
     }
+    // 恢复执行和改参不带名义额，也属于继续新开仓。
+    if (input.action === 'open' && input.purpose !== 'hedge') requireOpenAllowed();
     if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
       return;
     }

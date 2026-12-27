@@ -410,7 +410,7 @@ function collectCrossExAttribution(
   };
 }
 
-function collectExDivAttribution(
+export function collectExDivAttribution(
   collectors: PnlAttributionCollectors,
   windowStartMs: number | null,
   missingSources: string[],
@@ -484,7 +484,7 @@ function collectExDivAttribution(
   }, liveWins !== null ? livePriced : 0);
 }
 
-async function collectApyxExecAttribution(
+export async function collectApyxExecAttribution(
   collectors: PnlAttributionCollectors,
   windowStartMs: number | null,
   timeoutMs: number,
@@ -605,7 +605,7 @@ async function collectApyxExecAttribution(
   }, hasLivePnl ? livePriced : 0);
 }
 
-async function collectApyxFlashLoopAttribution(
+export async function collectApyxFlashLoopAttribution(
   collectors: PnlAttributionCollectors,
   windowStartMs: number | null,
   timeoutMs: number,
@@ -726,7 +726,7 @@ async function collectApyxFlashLoopAttribution(
   }, hasLivePnl ? livePriced : 0);
 }
 
-function collectOptionsAttribution(
+export function collectOptionsAttribution(
   collectors: PnlAttributionCollectors,
   windowStartMs: number | null,
   missingSources: string[],
@@ -887,7 +887,7 @@ function collectFundingBookAttribution(
   };
 }
 
-function collectMevAttribution(
+export function collectMevAttribution(
   collectors: PnlAttributionCollectors,
   windowStartMs: number | null,
   missingSources: string[],
@@ -1061,7 +1061,7 @@ function collectMevAttribution(
   }, hasLive && winsMeasurable ? liveCount : 0);
 }
 
-async function collectDexAttributionRows(
+export async function collectDexAttributionRows(
   collectors: PnlAttributionCollectors,
   range: AnalyticsRange,
   windowStartMs: number | null,

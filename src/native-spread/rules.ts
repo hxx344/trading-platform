@@ -731,6 +731,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
             'quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed',
             'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout',
             'l205_quota_exceeded', 'l205_store_unavailable', 'l205_conflict', 'apyx_busy', 'exdiv_arb_busy', 'symbol_locked',
+            'loss_breaker_open', 'loss_breaker_unknown',
             'funding_payback', 'funding_exit_confirming', 'settlement_freeze',
           ].includes(error.code)
             || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'

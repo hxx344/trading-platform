@@ -20,6 +20,7 @@ import {
   type DexAttributionReader,
   type PnlAttributionCollectors,
 } from './pnl-attribution.ts';
+import { collectDailyLoss, type DailyLossReport } from './daily-loss.ts';
 import { computePortfolioMetrics } from './portfolio-metrics.ts';
 import {
   boundedLocalRead,
@@ -280,6 +281,13 @@ function buildCollectorPair(
   };
 
   return { attribution, execution };
+}
+
+/** 平台熔断用的当日净额读取，与绩效页面的启停无关。 */
+export function createDailyLossReader(input: AnalyticsWiringInput) {
+  const { attribution } = buildCollectorPair(input, input.now ?? Date.now, false, null);
+  return (dayStartMs: number, now: number, signal: AbortSignal): Promise<DailyLossReport> =>
+    collectDailyLoss(attribution, dayStartMs, now, signal);
 }
 
 export function openAnalytics(input: AnalyticsWiringInput): AnalyticsRuntime {

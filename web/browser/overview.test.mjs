@@ -5,7 +5,7 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { cockpitHttp } from '../../src/service/cockpit-http.ts';
 import { createKillSwitchController, KillSwitchUnknownError } from '../../src/service/kill-switch.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
-import { homeViews } from './loading-fixture.mjs';
+import { homeViews, lossBreakerFixture } from './loading-fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -344,6 +344,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
           views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
           shell: () => ({ modules: { asset: true, oil: true, crossExKoru: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
           moduleHttp: registerModuleHttp([cockpitHttp({
+          lossBreaker: lossBreakerFixture(),
             overview: async () => {
               const snapshot = buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true });
               snapshot.risk.dataQuality = { partial: true, missingSources: ['CrossEx 持仓参考价'],
@@ -474,6 +475,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       return {
         views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
         moduleHttp: registerModuleHttp([cockpitHttp({
+          lossBreaker: lossBreakerFixture(),
           overview: async () => buildCockpitOverview(now, {
             available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,
           }, { embeddedL205: false }),
@@ -599,6 +601,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       return {
         views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
         moduleHttp: registerModuleHttp([cockpitHttp({
+          lossBreaker: lossBreakerFixture(),
           overview: async () => {
             callCount += 1;
             const snap = buildCockpitOverview(now + callCount * 1000, {
@@ -660,6 +663,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       return {
         views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
         moduleHttp: registerModuleHttp([cockpitHttp({
+          lossBreaker: lossBreakerFixture(),
           overview: async () => buildCockpitOverview(now, {
             available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,
           }),

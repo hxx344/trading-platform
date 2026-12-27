@@ -51,8 +51,8 @@ export interface Runtime {
     wait(text: string, ms: number): Promise<boolean>;
     markUnsafe(text: string): void;
   };
-  /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
-  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean, singleMargin?: string) => (() => void) | void;
+  /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。补已成交腿时须传 hedge，避免被开仓熔断拦下。 */
+  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean, singleMargin?: string, purpose?: 'new-risk' | 'hedge') => (() => void) | void;
 }
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {
@@ -831,7 +831,7 @@ export async function executeHedgeTick(
 
     // Per L084/L205: hedging an already-filled Gate first leg reduces net exposure; check symbol conflict only, do not reserve duplicate open quota.
     if (!immediate && !closing && runtime.checkL205BeforeOpen) {
-      runtime.checkL205BeforeOpen(plan, null, false);
+      runtime.checkL205BeforeOpen(plan, null, false, undefined, 'hedge');
     }
 
     const started = opts.startedAt ?? now();

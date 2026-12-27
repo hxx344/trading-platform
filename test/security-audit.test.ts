@@ -355,6 +355,8 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     '/api/native-spread/okx-account',
     '/api/risk/kill-switch',
     '/api/risk/l205/quotas',
+    '/api/risk/loss-breaker/config',
+    '/api/risk/loss-breaker/release',
     '/api/trade-requests/v1/write/risk/l205/quotas',
     '/api/credential-reuse',
   ];

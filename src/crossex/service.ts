@@ -171,8 +171,12 @@ const options = {
   balance: ['previewId'], rebalance: ['previewId'], 'rebalance-config': ['config'],
 };
 export type Operation = keyof typeof options;
+/** new-risk 为新开仓，hedge 为已成交腿的对冲、补腿与残腿恢复，不受开仓熔断限制。 */
+export type CrossExL205Purpose = 'new-risk' | 'hedge';
 export interface CrossExL205CheckInput {
   readonly action: 'open' | 'close';
+  /** 缺省按新开仓处理。 */
+  readonly purpose?: CrossExL205Purpose;
   readonly uid: string;
   readonly venues: readonly Venue[];
   readonly symbol: string;
@@ -392,7 +396,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const p = parseSymbolInfo(sym);
     return p ? `${p.base}${p.quote}` : 'KORUUSDT';
   };
-  const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string): (() => void) | void => {
+  const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string, purpose: CrossExL205Purpose = 'new-risk'): (() => void) | void => {
     if (reserve && (notionalUsd === null || !Number.isFinite(notionalUsd) || notionalUsd <= 0)) {
       throw conflict('L205 配额预留名义金额须为正有限数');
     }
@@ -401,7 +405,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const syms = [...new Set([normL205Sym(activeP.legA.symbol), normL205Sym(activeP.legB.symbol)])];
     const vs = [...new Set<Venue>([activeP.legA.venue, activeP.legB.venue])];
     return hooks.reserve(activeP, notionalUsd, reserve, () =>
-      checkL205?.({ action: 'open', uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }), singleMargin);
+      checkL205?.({ action: 'open', purpose, uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }), singleMargin);
   };
   const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
   const reads = privateReads(book);
@@ -505,8 +509,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     stopping: () => stopping || Boolean(context?.stopped()),
     killFence: () => killFence,
     priceRisk: hooks.priceRisk,
-    checkL205BeforeOpen: (plan, notionalUsd, reserve = true, singleMargin) =>
-      guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan), singleMargin),
+    checkL205BeforeOpen: (plan, notionalUsd, reserve = true, singleMargin, purpose) =>
+      guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan), singleMargin, purpose),
     // During drain only this exact cancellation is authorized. The writer and account lock
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
@@ -946,7 +950,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     }
     if (strategy === 'hedge') {
       const est = Number(new D(bp.estimatedNotional).toFixed(2));
-      guardL205Open(info.shortVenue, Number.isFinite(est) && est > 0 ? est : null, false);
+      guardL205Open(info.shortVenue, Number.isFinite(est) && est > 0 ? est : null, false, undefined, undefined, 'hedge');
     }
     const view: BalancePreview = {
       previewId: randomUUID(),
@@ -1346,7 +1350,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
                 !new D(job.plan.gateLeverage).eq(account.leverage.GATE)) {
               throw conflict('Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡');
             }
-            guardL205Open(job.plan.short, null, false);
+            guardL205Open(job.plan.short, null, false, undefined, undefined, 'hedge');
           }
           const at = now();
           const msg = '已恢复自动等待价差补对冲（待补 ' + unhedged + ' 股，Gate 均价 ' + inferred.gateAvgPrice + '）';
@@ -1510,7 +1514,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (!view.reduceOnly) {
           const est = Number(new D(view.qty).times(D.max(actualLimit, targetQuote.mark ?? 0, targetQuote.bid ?? 0)).toFixed(2, D.ROUND_UP));
           const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true,
-            undefined, freshPricing.requiredMargin ?? String(est));
+            undefined, freshPricing.requiredMargin ?? String(est), 'hedge');
           if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
         }
         const jobId = book.state.job!.id;
@@ -1637,7 +1641,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             positionVersion: item.positionVersion,
             onDispatched: () => { dispatched = true; },
             assertCanSend: assertNotPreempted,
-            checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n)),
+            checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n),
+              item.view.metrics.repair === 'hedge' ? 'hedge' : 'new-risk'),
           });
           const receipt: Receipt = { message: msg };
           book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });

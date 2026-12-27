@@ -13,6 +13,7 @@ import { exdivArbHttp, exdivArbTradeRequests } from '../../src/exdiv-arb/http.ts
 import { createBitgetKoruEngine } from '../../src/exdiv-arb/bitget-koru/engine.ts';
 import { createFakeBitgetKoruHarness } from '../../test/helpers/fake-bitget-koru.ts';
 import { hash, hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
+import { lossBreakerView } from './loading-fixture.mjs';
 
 function makeLegacyExDivState(now) {
   return {
@@ -513,6 +514,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       consoleErrors.push(`HTTP ${res.status()} ${new URL(res.url()).pathname}`);
     });
     await page.route('**/api/risk/overview', route => json(route, { generatedAt: now, overallLevel: 'normal', asset: { available: false, imported: false }, strategySummary: { totalEnabled: 0, running: 0, paused: 0, stopped: 0, error: 0, attention: 0, idle: 0, attentionTotal: 0, pendingTotal: 0 }, strategies: [], risk: { level: 'normal', totalGrossNotionalUsd: 0, totalNetDeltaUsd: 0, symbolExposures: [], venueMargins: [], defiHealth: [], dataQuality: { partial: false, missingSources: [], note: null } }, alerts: { available: true, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null }, l205: { available: true, updatedAt: now, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] }, killSwitch: { available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null } }));
+    await page.route('**/api/risk/loss-breaker', route => json(route, lossBreakerView()));
     await page.route('**/api/ticker-tape', route => json(route, { generatedAt: now, staleCount: 0, items: [] }));
     await page.route('**/api/update', route => json(route, { enabled: false }));
     await page.route('**/api/host', route => json(route, {

@@ -37,7 +37,7 @@ export function stepUpScope(path: string, controlAction?: unknown): StepUpScope 
   if (path === '/api/security/totp/disable') return 'disable';
   if (path === '/api/security/totp/regenerate-recovery') return 'regenerate';
   if (path === '/api/crossex/settle-leverage' || /\/leverage(?:\/|$)/.test(path) ||
-      /^\/api\/risk\/l205\/quotas(?:\/|$)/.test(path)) return 'risk';
+      /^\/api\/risk\/(?:l205\/quotas(?:\/|$)|loss-breaker\/(?:config|release)$)/.test(path)) return 'risk';
   if (trades.has(path) || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(path) ||
       /^\/api\/options\/tasks\/[^/]+\/stop$/.test(path) ||
       /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(path) ||

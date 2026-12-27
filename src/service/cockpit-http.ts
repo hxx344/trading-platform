@@ -6,6 +6,8 @@ import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-route
 import type { CredentialReuseView } from './credential-reuse.ts';
 import type { GlobalRiskOverview } from './global-risk.ts';
 import type { KillSwitchEvent, KillSwitchTriggerInput } from './kill-switch.ts';
+import { lossBreakerRoutes } from './loss-breaker-http.ts';
+import type { LossBreaker } from './loss-breaker.ts';
 
 export interface CockpitHttpViews {
   overview(signal: AbortSignal): Promise<GlobalRiskOverview>;
@@ -13,6 +15,7 @@ export interface CockpitHttpViews {
   killSwitchHistory(limit: number): { items: KillSwitchEvent[]; storeError: string | null };
   credentialReuseView?(): CredentialReuseView;
   credentialReuseUpdate?(body: unknown): CredentialReuseView;
+  lossBreaker?: Pick<LossBreaker, 'view' | 'configure' | 'release'>;
 }
 
 const MAX_KILL_SWITCH_BYTES = 8 * 1024;
@@ -114,6 +117,7 @@ export function cockpitHttp(views: CockpitHttpViews | undefined): ModuleHttp {
           return ok(views.credentialReuseUpdate(body));
         },
       },
+      ...lossBreakerRoutes(() => views?.lossBreaker),
     ],
   };
 }

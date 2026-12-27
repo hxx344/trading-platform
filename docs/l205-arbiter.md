@@ -41,7 +41,7 @@
 
 ### 1.4 本次不做而单独登记的事项
 
-- `web/` 页面展示与配额编辑表单交由总览驾驶舱切片（`w2-cockpit`）对接 `GET /api/risk/l205` / `POST /api/risk/l205/quotas`。
+- 总览页额度表单已随当日亏损熔断一并实现，账户级上限的页面限制见 [loss-breaker.md](loss-breaker.md)。
 - `fundingbook` 当前一期仍为模拟盘规划（未绑定真实交易所 UID 凭据）；未来接通实盘账户映射时，通过 `L205WiringSources.resolveFundingBookAccountKey` 将逻辑账户名映射到真实 `<venue>:mainnet:<uid>` 即可无缝复用本仲裁层。
 
 ---

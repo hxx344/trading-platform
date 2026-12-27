@@ -1279,7 +1279,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
     orderType: 'LIMIT', tif: 'FOK', text: (rollback ? 'cx-br-' : 'cx-h-') + batch.batch + '-' + randomBytes(8).toString('hex'),
   };
-  const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin) : undefined;
+  const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin, 'hedge') : undefined;
   try {
     const order = await submitAndWait(runtime, intent, () => {
       authorize();

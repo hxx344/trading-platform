@@ -10,8 +10,8 @@ import { buildInfo, instrument, loadingSite, network } from './loading-fixture.m
 let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
-// The default page is 总览驾驶舱 (#/overview): its overview snapshot, besides the shell's reads.
-const homeApis = ['/api/host', '/api/read-token', '/api/risk/overview', '/api/shell', '/api/ticker-tape', '/api/update'];
+// The default page is 总览驾驶舱 (#/overview): its overview snapshot and the daily loss breaker, besides the shell's reads.
+const homeApis = ['/api/host', '/api/read-token', '/api/risk/loss-breaker', '/api/risk/overview', '/api/shell', '/api/ticker-tape', '/api/update'];
 const entryAsset = /^(?:index|OverviewPage|overview-model|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
 const pathname = url => new URL(url).pathname + new URL(url).search;
 const unique = list => [...new Set(list)].sort();

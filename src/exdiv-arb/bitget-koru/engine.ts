@@ -2920,6 +2920,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       // L205 跨模块冲突与配额预留（优先单组原子预留避免 strategy 级双倍计额，任务 finally 必释放；L084 只减豁免）
       try {
         if (!preview.l084Exempt) {
+          const purpose = action === 'open' ? 'new-risk' as const : 'hedge' as const;
           for (const rec of targetRecs) {
             const acctLegs = preview.legs.filter(l => l.accountId === rec.accountId);
             const symbols = [...new Set(acctLegs.map(l => l.symbol))];
@@ -2942,7 +2943,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             const bitgetSide = groupLegs.filter(l => l.venue === 'bitget').reduce((acc, l) => add(acc, l.notionalUsd), '0');
             const counterSide = groupLegs.filter(l => l.venue !== 'bitget').reduce((acc, l) => add(acc, l.notionalUsd), '0');
             const moduleNotionalUsd = decMax(bitgetSide, counterSide);
-            const quota = await options.reserveL205QuotaGroup({ key, moduleNotionalUsd, legs: groupLegs });
+            const quota = await options.reserveL205QuotaGroup({ key, purpose, moduleNotionalUsd, legs: groupLegs });
             if (quota.blocked) {
               throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `总单边名义 $${moduleNotionalUsd} 超出 L205 配额`);
             }
@@ -2961,6 +2962,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                   symbol: quotaSymbol,
                   notionalUsd: totalNotionalUsd,
                   key,
+                  purpose,
                 });
                 if (quota.blocked) {
                   throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);
@@ -2972,6 +2974,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
                   uid: rec.uid,
                   symbol: quotaSymbol,
                   notionalUsd: totalNotionalUsd,
+                  purpose,
                 });
                 if (quota.blocked) {
                   throw new BitgetKoruError(409, 'l205_quota_exceeded', quota.reason ?? `账户 ${rec.venue} 总名义 $${totalNotionalUsd} 超出 L205 配额`);

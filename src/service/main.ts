@@ -42,6 +42,7 @@ import { submitImportRequest } from './import-channel.ts';
 import { readImportResult } from './import-handoff.ts';
 import { independentTradeRequestReaders } from './independent-trade-requests.ts';
 import { wireL205Arbiter } from './l205-wiring.ts';
+import { createLossBreaker } from './loss-breaker.ts';
 import { createServiceLifecycle, runIsolatedShutdownSteps } from './lifecycle.ts';
 import { guardModuleSwitch } from './module-guard.ts';
 import { buildServiceModuleManifest } from './module-registry.ts';
@@ -249,6 +250,8 @@ async function startWired(
     let optionsSupervisor: OptionsSupervisor | undefined;
     let venuesRef: ReturnType<typeof assembleNativeVenues> | undefined;
     const refs: LateDomainRefs = {};
+    const lossBreaker = createLossBreaker({ dir, log: moduleLog });
+    lifecycle.register('lossBreaker.close', () => lossBreaker.close());
     const l205 = wireL205Arbiter({
       executorDb: () => storeRef?.db,
       oil: () => oil,
@@ -273,7 +276,7 @@ async function startWired(
       crossEx: () => refs.crossEx,
       options: () => optionsSupervisor,
       fundingbook: () => refs.fundingbook,
-    }, { dir, log: moduleLog });
+    }, { dir, log: moduleLog, openGate: lossBreaker.openBlock });
     lifecycle.register('l205.close', () => l205.close());
 
     let optionsNotify: ((text: string) => void) | null = null;
@@ -292,6 +295,7 @@ async function startWired(
           ...(optionsRetryMs === undefined ? {} : { retryMs: optionsRetryMs }),
           aiRunner: gatedOptionsAiRunner,
           checkL205Order: l205.optionsCheck,
+          openGate: lossBreaker.openBlock,
           ...(newsEnabled ? { readNewsFlash: () => readNewsFlash ? readNewsFlash() : Promise.resolve(null) } : {}),
         },
         { notify: text => { if (optionsNotify) optionsNotify(text); else optionsEarly.push(text); }, log: moduleLog },
@@ -399,7 +403,7 @@ async function startWired(
 
     const domains = assembleDomainRuntimes({
       config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
-      db: store.db, executor, oil, options: optionsSupervisor, marketClient, logs, l205, venues, alerts,
+      db: store.db, executor, oil, options: optionsSupervisor, marketClient, logs, l205, lossBreaker, venues, alerts,
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
       readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,

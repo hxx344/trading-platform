@@ -8,6 +8,7 @@ import type { CredentialReuseManager } from './credential-reuse.ts';
 import type { DexForward } from './dex.ts';
 import type { CrossExLiveAccountSnapshot, GateMarginCache } from './gate-margin-cache.ts';
 import { cockpitHttp, type CockpitHttpViews } from './cockpit-http.ts';
+import type { LossBreaker } from './loss-breaker.ts';
 import { collectGlobalRiskOverview, type GlobalRiskCollectors, type GlobalRiskOverview } from './global-risk.ts';
 import {
   createKillSwitchController,
@@ -158,6 +159,7 @@ export interface CockpitWiringInput {
   gateMarginCache?: GateMarginCache | null;
   nativeGateUidHash?: () => string | null;
   readL205?: (() => unknown) | null;
+  lossBreaker?: LossBreaker;
 }
 
 export interface CockpitRuntime {
@@ -1203,6 +1205,7 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       }
     },
     killSwitchHistory: limit => controller.history(limit),
+    ...(input.lossBreaker ? { lossBreaker: input.lossBreaker } : {}),
     ...(input.credentialReuse ? {
       credentialReuseView: () => input.credentialReuse!.view(),
       credentialReuseUpdate: body => {

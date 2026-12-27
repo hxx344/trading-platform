@@ -19,6 +19,7 @@ import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconci
 import { amount, amountText, buildPerformance, closureRowIdentity, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
+import type { OpenGate } from '../service/loss-breaker.ts';
 import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
 import { TRADE_REQUEST_CONFLICT_CODE, type TradeRequestResolution } from '../trade-request.ts';
 import { CUSTOM_MAX_EXPIRY_MS, CUSTOM_MIN_EXPIRY_MS, M50_MIN_MS, StrategyError, buildStrategy, evaluateCustomCombo, isCustomMode, legCount, marginBound, maximumLoss, reserveCustomRisk, reserveShortMargin, shortOrderMargin, trendSignal, validateStructure, type CustomComboEvaluation, type CustomLegInput, type CustomRiskType, type Estimates, type MarginContext, type Preview, type RiskLeg, type Side, type StrategyMode, type TaskStrategyMode, type TrendSignal } from './strategy.ts';
@@ -220,6 +221,8 @@ export interface EngineOptions {
   recheckCustomProposal?: (proposalId: string) => { customLimits?: CustomRiskLimits };
   /** 可选平台级 L205 发单前仲裁检查钩子（覆盖永续对冲占用与跨策略配额）。 */
   checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void;
+  /** 平台级当日亏损熔断：只核对新开仓与询价，平仓、对冲和已受理任务不经过。 */
+  openGate?: OpenGate;
   sleep?: (ms: number) => Promise<void>; pollMs?: number; sampleMs?: number; newId?: () => string;
   /** How long after its create an order with no id that Bybit does not know settles as not submitted (reconcileOrder). */
   missingSettleMs?: number;
@@ -349,7 +352,7 @@ function restore(raw: unknown, uid: string): OptionsState {
   return value as OptionsState;
 }
 
-export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
+export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order, openGate, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
   const state = restore(store.load(), uid);
   const plans = new Map<string, SavedPlan>();
   const workers = new Map<string, Promise<void>>();
@@ -359,6 +362,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (!release) return;
     taskL205Releases.delete(taskId);
     try { release(); } catch { /* best effort */ }
+  };
+  const requireOpenAllowed = (): void => {
+    const block = openGate?.();
+    if (block) conflict(block.code, block.message);
   };
   const wakers = new Map<string, Set<() => void>>();
   let positions: { rows: Position[]; at: number } | null = null;
@@ -1227,6 +1234,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       let openingBaseline: PmBaseline | null = null;
       let resolvedCloseGroupId: string | null = null;
       if (plan.operation === 'open') {
+        requireOpenAllowed();
         if (isCustomMode(plan.mode)) {
           const comboMode = plan.mode;
           const currentPositions = await syncPositions();
@@ -1285,6 +1293,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       }
       for (const leg of plan.legs) if (legIdentity([planLeg(leg.symbol, leg.side, leg.qty)]) !== legIdentity([leg])) conflict('instrument_changed', '已确认合约的参数变了，请重新生成计划');
       freshSnapshot();
+      if (plan.operation === 'open') requireOpenAllowed(); // The reads above awaited.
       const accepted = now();
       if (scheduled) {
         if (shutdown || plan.operation !== 'open' || !inOpenWindow(accepted)) conflict('window_closed', shutdown ? '服务正在停止，本次定时开仓不受理' : '定时开仓窗口已结束');
@@ -1473,6 +1482,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     }
     if (request.confirmLive !== true) invalid('confirm_required', '发起实盘询价需要明确确认');
     return admitted(async () => {
+      requireOpenAllowed();
       if (hasAnyTracked()) await syncPositions();
       if (hasAnyTracked()) conflict('strategy_open', '先平掉跟踪中的策略再询价开仓');
       await market.refresh();
@@ -1488,6 +1498,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       let counterparties: string[];
       try { counterparties = counterpartiesFrom(config); } catch (error) { return conflict('rfq_unavailable', describe(error)); }
       if (shutdown) conflict('shutting_down', '服务正在停止');
+      requireOpenAllowed();
       freshSnapshot();
       const id = newId().replace(/[^0-9a-zA-Z]/g, '').slice(0, 16), created = now();
       if (id.length < 8) throw new Error('询价编号生成失败');
@@ -1543,6 +1554,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const prices = Object.fromEntries(chosen.sell.map(leg => [leg.symbol, leg.price]));
       const check = () => {
         executable();
+        requireOpenAllowed();
         const problem = quoteProblem(rfq, chosen, now());
         if (problem) conflict('quote_invalid', problem);
         freshSnapshot();
@@ -1584,6 +1596,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         const reply = await client.executeQuote(rfqId, chosen.quoteId, AbortSignal.timeout(READ_MS), () => {
           const at = now();
           if (shutdown) throw new VenueError('not-sent', '服务正在停止');
+          const block = openGate?.();
+          if (block) throw new VenueError('not-sent', block.message);
           if (approvedEpoch !== client.marketEpoch?.() || approvedSnapshot.at > at || at - approvedSnapshot.at > QUOTE_STALE_MS
             || Math.min(rfq.expiresAt ?? 0, chosen.expiresAt) - at < QUOTE_MIN_LEFT_MS) throw new VenueError('not-sent', '询价或行情依据已经失效');
         });

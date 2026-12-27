@@ -766,11 +766,15 @@ export interface BitgetKoruL205ConflictCheckParams {
   symbols: string[];
 }
 
+/** hedge 为补齐已有持仓的缺腿，不受开仓熔断限制；缺省按新开仓处理。 */
+export type BitgetKoruL205Purpose = 'new-risk' | 'hedge';
+
 export interface BitgetKoruL205QuotaCheckParams {
   venue: BitgetKoruVenue;
   uid: string;
   symbol: string;
   notionalUsd: string;
+  purpose?: BitgetKoruL205Purpose;
 }
 
 export interface BitgetKoruL205CheckResult {
@@ -796,9 +800,10 @@ export interface BitgetKoruEngineOptions {
   renewL205Quota?: (params: { key: string }) => boolean;
   checkL205Conflict?: (params: BitgetKoruL205ConflictCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   checkL205Quota?: (params: BitgetKoruL205QuotaCheckParams) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
-  reserveL205Quota?: (params: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string; key: string }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
+  reserveL205Quota?: (params: BitgetKoruL205QuotaCheckParams & { key: string }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;
   reserveL205QuotaGroup?: (params: {
     key: string;
+    purpose?: BitgetKoruL205Purpose;
     moduleNotionalUsd: string;
     legs: { venue: BitgetKoruVenue; uid: string; symbol: string; notionalUsd: string }[];
   }) => BitgetKoruL205CheckResult | Promise<BitgetKoruL205CheckResult>;

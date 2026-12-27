@@ -19,7 +19,7 @@ import type { PerpetualMonitor } from '../monitor/perpetual.ts';
 import { createReadTokens } from '../read-token.ts';
 import { openReplaySim, type ReplaySimRuntime } from '../replay/wiring.ts';
 import type { AlertInfraRuntime } from './alerts-assembly.ts';
-import { openAnalytics, type AnalyticsRuntime } from './analytics/wiring.ts';
+import { createDailyLossReader, openAnalytics, type AnalyticsRuntime } from './analytics/wiring.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
 import { openCockpit } from './cockpit-wiring.ts';
@@ -36,6 +36,7 @@ import { openFundingBook, perpetualSource, type FundingBookManager } from './fun
 import { createGateMarginCache, type GateMarginCache } from './gate-margin-cache.ts';
 import { createHealthWatch, type HealthWatch } from './health-watch.ts';
 import type { L205Wiring } from './l205-wiring.ts';
+import type { LossBreaker } from './loss-breaker.ts';
 import type { ServiceLifecycle } from './lifecycle.ts';
 import { readLocalVenueL205 } from './local-l205.ts';
 import { openMev, type MevOptions } from './mev.ts';
@@ -79,6 +80,7 @@ export interface DomainAssemblyInput {
   readonly marketClient?: MarketClient;
   readonly logs: ServiceLog | null;
   readonly l205: L205Wiring;
+  readonly lossBreaker: LossBreaker;
   readonly venues: NativeVenuesRuntime;
   readonly alerts: AlertInfraRuntime;
   readonly lifecycle: ServiceLifecycle;
@@ -110,7 +112,7 @@ export interface DomainAssemblyInput {
 export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const {
     config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
-    db, executor, oil, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
+    db, executor, oil, options, marketClient, logs, l205, lossBreaker, venues, alerts, lifecycle, refs,
     varDirectory, readNewsFlash, readVarScreener,
     fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
@@ -622,6 +624,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     gateMarginCache,
     nativeGateUidHash: () => hashGateUid(venues.gateAccount.credentials()?.userId),
     readL205: () => l205.httpViews.snapshot(),
+    lossBreaker,
   });
   lifecycle.register('cockpit.close', () => cockpit.close(), { phase: 'drain' });
 
@@ -633,9 +636,29 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     })()
     : undefined;
 
+  const pnlSources = {
+    storeDb: db,
+    executor,
+    oilPnl,
+    oilEnabled: Boolean(oil),
+    hynixEnabled: Boolean(hynixViewSet),
+    goldoilEnabled: Boolean(goldoilViewSet),
+    exdivArb,
+    apyx,
+    crossEx: () => crossEx,
+    options,
+    mev,
+    fundingbook,
+    dexForward: dex?.forward ?? null,
+  };
+  lossBreaker.bindCollector(createDailyLossReader(pnlSources));
+  lossBreaker.bindAlert((key, text) => { notifier.notifyOnce(key, text, 'service-fault'); });
+  lossBreaker.start();
+
   const analytics: AnalyticsRuntime | undefined = !isDefaultModuleDisabled(config, 'analytics')
     ? (() => {
       const opened = openAnalytics({
+        ...pnlSources,
         dataDir: dir,
         ...(fetchImpl ? { externalArbFetcher: fetchImpl as typeof fetch } : {}),
         getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
@@ -648,19 +671,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
           log(`[analytics.external-arb] Binance 读权拒绝 (${rev.slice(0, 8)}): ${msg}`);
         },
         asset,
-        storeDb: db,
-        executor,
-        oilPnl,
-        oilEnabled: Boolean(oil),
-        hynixEnabled: Boolean(hynixViewSet),
-        goldoilEnabled: Boolean(goldoilViewSet),
-        exdivArb,
-        apyx,
-        crossEx: () => crossEx,
-        options,
-        mev,
-        fundingbook,
-        dexForward: dex?.forward ?? null,
       });
       lifecycle.register('analytics.close', () => opened.drainClose(), { phase: 'drain' });
       return opened;

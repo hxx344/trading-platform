@@ -111,3 +111,43 @@ table.data.ov-risk-table{min-width:520px}
   .ov-strategy-grid{grid-template-columns:1fr}
   .ov-defi-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+
+/* 当日亏损熔断与 L205 额度（docs/loss-breaker.md）；只用设计令牌，窄屏表格在 .table-wrap 内横向滚动。 */
+.ov-page .warn-text{color:var(--warning)}
+.lb-panel.warn{border-color:var(--warning-border)}
+.lb-panel.danger{border-color:var(--error-border)}
+.lb-facts dd .muted{margin-left:var(--space-xs)}
+.lb-facts dd.err{color:var(--error)}
+.lb-note{padding:0}
+.lb-scope-note{line-height:1.6}
+.panel-body>.table-wrap{margin:0}
+table.data.lb-source-table td.lb-source-note{white-space:normal;color:var(--text-secondary);min-width:180px}
+.lb-form,.lq-form{display:flex;flex-direction:column;gap:6px;padding-top:var(--space-sm);border-top:1px solid var(--surface-4)}
+.lb-field{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:.75rem;color:var(--text-secondary)}
+.lb-field input,.lb-field select,.lq-input{min-height:var(--control-height);width:100%;min-width:0;padding:4px 10px;border:1px solid var(--input-border);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary)}
+.lb-field input[aria-invalid="true"],.lq-input[aria-invalid="true"]{border-color:var(--error-border)}
+.lb-form .lb-field{max-width:320px}
+.lb-actions{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;margin-top:var(--space-xs)}
+.lb-form small.err,.lq-form small.err{color:var(--error)}
+.lb-events h3{font-size:.75rem;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
+.lb-events ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.lb-events li{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;font-size:.71875rem}
+.lb-event-detail{color:var(--text-secondary);overflow-wrap:anywhere;min-width:0}
+table.data.lq-table td{vertical-align:middle}
+table.data.lq-table td.lq-scope{white-space:normal;min-width:140px}
+table.data.lq-table td.lq-scope small{display:block;margin-top:2px}
+.lq-input{min-width:120px}
+.lq-actions{display:flex;gap:6px;white-space:nowrap}
+.lq-panel>summary{list-style:none;cursor:pointer}
+.lq-panel>summary::-webkit-details-marker{display:none}
+.lq-panel:not([open])>summary{border-bottom:0}
+.lq-toggle{color:var(--accent);font-weight:500}
+.lq-fieldset{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto auto;align-items:end;gap:var(--space-sm);margin:0;padding:0;border:0;min-width:0}
+.lq-fieldset legend{padding:0;margin-bottom:6px;font-size:.75rem;font-weight:600;color:var(--text-secondary)}
+@media(max-width:760px){
+  .lb-actions .button,.lq-fieldset .button,.lq-actions .button{min-height:36px}
+  .lb-form .lb-field{max-width:none}
+}
+@media(max-width:640px){
+  .lq-fieldset{grid-template-columns:minmax(0,1fr)}
+}

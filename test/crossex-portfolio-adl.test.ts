@@ -44,7 +44,7 @@ function fixture(t: TestContext) {
   const assertWriter = () => { if (!writer) throw new Error('lost writer'); };
   const positions: Record<string, string> = { [hit]: '16', [x]: '-6', [y]: '-10' };
   const orders: Order[] = [], events: AdlOrder[] = [], lookups: string[] = [];
-  const reservations: [number | null, string | undefined][] = [];
+  const reservations: [number | null, string | undefined][] = [], purposes: (string | undefined)[] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
     changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account) => {},
     onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
@@ -92,9 +92,10 @@ function fixture(t: TestContext) {
       const runtime: Runtime = {
         book, reads: privateReads(book), now, market: { read: readPair, readPair },
         pause: async ms => { time += ms; }, stopping: () => false, cancelMaker: async () => { assert.fail(); },
-        checkL205BeforeOpen(_plan, amount, _take, margin) {
+        checkL205BeforeOpen(_plan, amount, _take, margin, purpose) {
           flags.quota++;
           reservations.push([amount, margin]);
+          purposes.push(purpose);
           if (flags.blocked) throw new Error('no quota');
         },
         client(guard) {
@@ -145,7 +146,7 @@ function fixture(t: TestContext) {
   t.after(() => { session.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
     get a() { return session.a; }, get b() { return session.b; }, get interrupts() { return session.interrupts; },
-    orders, events, positions, flags, lookups, reservations, writer(ok: boolean) { writer = ok; },
+    orders, events, positions, flags, lookups, reservations, purposes, writer(ok: boolean) { writer = ok; },
     restart() { session.close(); session = connect(false); },
     fire(qty: string) {
       events.push({ id: String(events.length + 900), symbol: hit, side: 'SELL', filled: qty, created: time - 5, at: time });
@@ -304,6 +305,7 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
     assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
     assert.equal(f.orders.length, 3);
     assert.equal(f.flags.quota, close ? 0 : 2);
+    assert.deepEqual(f.purposes, close ? [] : [undefined, 'hedge'], '新批次按新开仓受熔断限制，补差额按对冲放行');
     if (!close) assert.deepEqual(f.reservations[1], maker === 'A' ? [700, '142.44895'] : [701.47, '142.816205']);
     assert.equal(ownedQtyFor(f.b.book.state, hit), '10');
   }
@@ -374,7 +376,7 @@ test('KORU 仅按七股缺口预留，卖出保护价低于标记价不低估名
   let args: unknown[] | undefined;
   await runAutoResume({ runtime, lock: async () => {}, checkLock() {},
     guardL205(...values) { args = values; throw new Error('no quota'); } });
-  assert.deepEqual(args, ['BINANCE', 700, true, undefined, '142.44895'], book.state.job?.message);
+  assert.deepEqual(args, ['BINANCE', 700, true, undefined, '142.44895', 'hedge'], book.state.job?.message);
   assert.equal(f.orders.length, 0);
   assert.equal(book.state.job?.pending, null);
 });

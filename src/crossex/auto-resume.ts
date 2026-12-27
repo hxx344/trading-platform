@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { ContractError } from '../contracts.ts';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
@@ -82,7 +83,7 @@ interface Deps {
   runtime: Runtime;
   lock: () => Promise<void>;
   checkLock: () => void;
-  guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string) => (() => void) | void;
+  guardL205: (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string, purpose?: 'new-risk' | 'hedge') => (() => void) | void;
   notify?: (key: string, text: string) => void;
 }
 
@@ -212,7 +213,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (book.state.leverage) throw conflict('杠杆变更结果待核对');
       if (account.openBlocked) throw conflict(account.openBlocked);
       if (!new D(account.leverage[plan.short]).eq(plan.shortLeverage)) throw conflict('补齐腿实际杠杆已变化');
-      guardL205(plan.short, null, false);
+      guardL205(plan.short, null, false, undefined, undefined, 'hedge');
     }
     book.update(s => {
       s.inBatch = true;
@@ -314,7 +315,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         const worst = D.max(quoted.limitPrice, quote.mark!, target.side === 'BUY' ? quote.ask! : quote.bid!);
         const amount = Number(worst.times(quoted.qty).toFixed(2, D.ROUND_UP));
         if (!Number.isFinite(amount) || amount <= 0) throw conflict('自动补齐额度无法核实');
-        release = guardL205(plan.short, amount, true, undefined, quoted.requiredMargin ?? String(amount));
+        release = guardL205(plan.short, amount, true, undefined, quoted.requiredMargin ?? String(amount), 'hedge');
       }
       view = {
         previewId: randomUUID(), expiresAt: now(), revision: book.revision, strategy, venue: target.venue, side: target.side,
@@ -426,7 +427,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       guard();
       return await checkMakerConflict(runtime, guard, () => {
         if ((book.state.job!.autoResume!.reduces ?? 0) >= MAX_REDUCES) throw conflict('已达到自动减仓次数上限');
-        guardL205(plan.short, null, false, resolvePair(plan));
+        guardL205(plan.short, null, false, resolvePair(plan), undefined, 'hedge');
       });
     }
     if (!alive()) return;
@@ -484,6 +485,10 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     });
   } catch (error) {
     if (!authorized()) return;
+    // 走到新批次复核时两腿已配平。熔断只能人工解除，继续重试会在解除后自行开仓。
+    if (error instanceof ContractError && (error.code === 'loss_breaker_open' || error.code === 'loss_breaker_unknown')) {
+      return giveUp(error.message);
+    }
     const residual = hasResidual(book.state);
     const reason = closeBackoff > 0 && residual ? '接口限频'
       : closeRuleIssue ? closeRuleIssue + '，只减仓委托已拒绝' : executionReason(error, '账户、盘口或委托暂时无法核实');

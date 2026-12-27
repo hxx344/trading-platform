@@ -101,9 +101,25 @@ export function homeOverview(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
   };
 }
 
+/** 当日亏损熔断（docs/loss-breaker.md）的未启用替身：总览首屏会读取它，写接口在这些用例里不应被调用。 */
+export function lossBreakerView(overrides = {}) {
+  return {
+    status: 'disabled', revision: 0, limitUsd: null, lossUsd: null, thresholdUsd: null, day: '2026-11-13',
+    evaluatedAt: null, stale: false, covered: 0, total: 0, sources: [], trip: null, baselineUsd: null, error: null, events: [],
+    ...overrides,
+  };
+}
+
+export function lossBreakerFixture() {
+  const view = lossBreakerView();
+  const refuse = () => { throw new Error('loss breaker fixture is read-only'); };
+  return { view: () => view, configure: refuse, release: refuse };
+}
+
 export function homeCockpitHttp(dataset, now = Date.UTC(2026, 10, 13, 8, 15), measure = (_name, read) => read) {
   const overview = homeOverview(dataset, now);
   return cockpitHttp({
+    lossBreaker: lossBreakerFixture(),
     overview: measure('overview', async () => overview),
     killSwitch: async () => ({
       id: 'ks-fixture-1',

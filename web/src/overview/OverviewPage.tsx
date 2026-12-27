@@ -9,7 +9,7 @@ import {
   ShieldAlert,
   Wallet,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { clock, stamp } from '../labels.ts';
 import {
   effectiveL205,
@@ -29,17 +29,34 @@ import {
   OVERVIEW_PATH,
   OVERVIEW_REFRESH_MS,
   OVERVIEW_TIMEOUT_MS,
-  parseExternalL205,
   pickWorstDefiPosition,
   RISK_LEVEL_LABELS,
   sortStrategiesByRisk,
   STRATEGY_STATE_LABELS,
   type GlobalRiskOverview,
-  type L205OverviewSummary,
 } from './overview-model.ts';
+import { ApiError } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { overviewRetention, useLiveResource } from '../use-live-resource.ts';
+import { L205QuotaPanel } from './L205QuotaPanel.tsx';
+import { L205_REFRESH_MS, parseL205Panel, type L205PanelData } from './l205-quota-form.ts';
+import { LossBreakerPanel } from './LossBreakerPanel.tsx';
+import {
+  LOSS_BREAKER_PATH,
+  LOSS_BREAKER_REFRESH_MS,
+  lossBreakerRiskLevel,
+  parseLossBreakerView,
+  type LossBreakerView,
+} from './loss-breaker-form.ts';
 import './overview.css';
+
+/** 404 表示服务没有这块接口，403 表示当前会话无权访问；两者都只让这一块降级，不再轮询。 */
+function blockUnavailable(error: Error | null, what: string): string | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.status === 404) return `服务未提供${what}接口（旧版本或未接入）。`;
+  if (error.status === 403) return `当前会话无权读取${what}：${error.message}`;
+  return null;
+}
 
 interface OverviewPageProps {
   onExpired: () => void;
@@ -56,56 +73,62 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   });
   const { data, status, error, receivedAt, refresh } = res;
 
-  // 兼容外部独立挂载的 GET /api/risk/l205：当 overview.l205 尚未内置接入时温和探测一次，遇 404/403 立即静默降级不重复刷屏。
-  const [externalL205, setExternalL205] = useState<L205OverviewSummary | null>(null);
   const [abnormalOnly, setAbnormalOnly] = useState(false);
-  const l205ProbedRef = useRef<'idle' | 'available' | 'absent'>('idle');
   const prevNonceRef = useRef(refreshNonce);
+
+  // GET /api/risk/l205 只在 overview.l205 未内置（补冲突摘要）或展开额度表单时读取，两处共用一份；404/403 后停读，不重复刷屏。
+  const [l205Unavailable, setL205Unavailable] = useState<string | null>(null);
+  const [quotaOpen, setQuotaOpen] = useState(false);
+  const overviewL205Available = Boolean(data?.l205.available);
+  const l205Enabled = Boolean(data) && l205Unavailable === null && (!overviewL205Available || quotaOpen);
+  const l205Res = useLiveResource<L205PanelData>(L205_RISK_PATH, {
+    intervalMs: L205_REFRESH_MS,
+    timeoutMs: OVERVIEW_TIMEOUT_MS,
+    parse: parseL205Panel,
+    enabled: l205Enabled,
+    onExpired,
+  });
+  const [lbUnavailable, setLbUnavailable] = useState<string | null>(null);
+  const lbRes = useLiveResource<LossBreakerView>(LOSS_BREAKER_PATH, {
+    intervalMs: LOSS_BREAKER_REFRESH_MS,
+    timeoutMs: OVERVIEW_TIMEOUT_MS,
+    parse: parseLossBreakerView,
+    enabled: Boolean(data) && lbUnavailable === null,
+    onExpired,
+  });
+  useEffect(() => {
+    const reason = blockUnavailable(l205Res.error, ' L205 额度');
+    if (reason) setL205Unavailable(reason);
+  }, [l205Res.error]);
+  useEffect(() => {
+    const reason = blockUnavailable(lbRes.error, '当日亏损熔断');
+    if (reason) setLbUnavailable(reason);
+  }, [lbRes.error]);
+
+  const refreshL205 = l205Res.refresh;
+  const refreshLossBreaker = lbRes.refresh;
+  const refreshAll = useCallback(() => {
+    void refresh();
+    if (lbUnavailable === null && data) void refreshLossBreaker();
+    if (l205Enabled) void refreshL205();
+  }, [refresh, refreshLossBreaker, refreshL205, lbUnavailable, l205Enabled, data]);
 
   useEffect(() => {
     if (refreshNonce !== prevNonceRef.current) {
       prevNonceRef.current = refreshNonce;
-      void refresh();
+      refreshAll();
     }
-  }, [refreshNonce, refresh]);
+  }, [refreshNonce, refreshAll]);
 
-  const overviewL205Available = Boolean(data?.l205.available);
-  useEffect(() => {
-    if (!data || overviewL205Available || l205ProbedRef.current === 'absent') return;
-    const ctrl = new AbortController();
-    let active = true;
-    const timer = window.setTimeout(() => ctrl.abort(), OVERVIEW_TIMEOUT_MS);
-    void fetch(L205_RISK_PATH, { credentials: 'same-origin', signal: ctrl.signal })
-      .then(async response => {
-        if (!active) return;
-        if (response.status === 401) {
-          onExpired();
-          return;
-        }
-        if (response.status === 404 || response.status === 403) {
-          l205ProbedRef.current = 'absent';
-          setExternalL205(null);
-          return;
-        }
-        if (!response.ok) return;
-        const parsed = parseExternalL205(await response.json().catch(() => null));
-        if (active && parsed) {
-          l205ProbedRef.current = 'available';
-          setExternalL205(parsed);
-        }
-      })
-      .catch(() => { /* 缺席或网络中断平滑降级，不报错 */ })
-      .finally(() => { window.clearTimeout(timer); });
-    return () => { active = false; window.clearTimeout(timer); ctrl.abort(); };
-  }, [data?.generatedAt, onExpired, overviewL205Available]);
-
+  const externalL205 = l205Unavailable === null ? l205Res.data?.summary ?? null : null;
   const l205 = useMemo(
     () => (data ? effectiveL205(data, externalL205) : null),
     [data, externalL205],
   );
+  const lossBreakerStatus = lbUnavailable === null ? lbRes.data?.status ?? null : null;
   const overallLevel = useMemo(
-    () => (data && l205 ? effectiveOverallLevel(data, l205) : 'normal'),
-    [data, l205],
+    () => lossBreakerRiskLevel(data && l205 ? effectiveOverallLevel(data, l205) : 'normal', lossBreakerStatus),
+    [data, l205, lossBreakerStatus],
   );
 
   const worstDefi = useMemo(
@@ -202,7 +225,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
         </div>
 
         <div className="ov-actions">
-          <button type="button" className="button secondary" onClick={() => void refresh()}>
+          <button type="button" className="button secondary" onClick={refreshAll}>
             <RefreshCw size={14} aria-hidden="true" />
             立即刷新
           </button>
@@ -217,6 +240,16 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
           </button>
         </div>
       </header>
+
+      {lossBreakerStatus === 'tripped' || lossBreakerStatus === 'unknown' ? (
+        <Callout tone="error">
+          <span data-overview-loss-breaker-alert="">
+            {lossBreakerStatus === 'tripped'
+              ? '当日亏损熔断已触发：受控策略的新开仓已暂停，平仓、减仓和对冲照常。请在下方「当日亏损熔断」核对后手动解除。'
+              : '当日亏损熔断状态未知：已暂停受控策略的新开仓。请在下方「当日亏损熔断」查看原因。'}
+          </span>
+        </Callout>
+      ) : null}
 
       {lastUnresolvedKs ? (
         <Callout
@@ -323,6 +356,19 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
             )}
           </div>
         </article>
+      </div>
+
+      {/* 当日亏损熔断与 L205 额度（docs/loss-breaker.md），各自降级，不影响其他区块 */}
+      <div className="ov-two-col" data-overview-risk-controls="">
+        <LossBreakerPanel res={lbRes} unavailable={lbUnavailable} onExpired={onExpired} />
+        <L205QuotaPanel
+          res={l205Res}
+          unavailable={l205Unavailable}
+          open={quotaOpen}
+          onToggle={setQuotaOpen}
+          quotaCount={effectiveL205View.available ? effectiveL205View.quotaCount : null}
+          onExpired={onExpired}
+        />
       </div>
 
       {/* 全策略运行健康度矩阵 */}

@@ -25,6 +25,7 @@ import { SCHEDULE_TICK_MS, createOptionsEngine, type CustomHedgeInput, type Engi
 import { MARKET_REFRESH_MS, createOptionMarket, type OptionMarket } from '../options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../options/store.ts';
 import { CUSTOM_MAX_LEGS, DEFAULT_ESTIMATES, OPTION_SYMBOL_RE, STRATEGY_MODES, type CustomLegInput, type Side, type StrategyMode, type TaskStrategyMode } from '../options/strategy.ts';
+import type { OpenGate } from './loss-breaker.ts';
 import type { OptionsConfig } from './options-config.ts';
 import { anySignal } from '../any-signal.mjs';
 
@@ -135,10 +136,10 @@ export function reopenUnfilledProposals(engine: Pick<OptionsEngine, 'state'>, ai
   for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) ai.reopenUnfilled(task.id);
 }
 
-export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } }; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void }): OptionsEngine {
+export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order, openGate }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } }; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void; openGate?: OpenGate }): OptionsEngine {
   const { config } = runtime;
   return createOptionsEngine({
-    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(onTaskFinished ? { onTaskFinished } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}), ...(checkL205Order ? { checkL205Order } : {}),
+    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(onTaskFinished ? { onTaskFinished } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}), ...(checkL205Order ? { checkL205Order } : {}), ...(openGate ? { openGate } : {}),
     settings: {
       maxRiskUsd: config.limits.maxRiskUsd, maxMarginUsd: config.limits.maxMarginUsd, legQty: config.legQty, strategyMode: config.strategyMode,
       orderTimeoutMs: config.orderTimeoutSeconds * 1000, estimates: { ...DEFAULT_ESTIMATES, feeRate: config.feeRate, marginBufferPct: config.marginBufferPct, marginMode: config.marginMode },
@@ -428,7 +429,7 @@ export function optionsSwitchBlockers(options: Pick<OptionsSupervisor, 'running'
  * the config parser should have refused (no bybitOptions key).
  */
 export function createOptionsSupervisor(config: OptionsConfig, credentials: LiveCredentials | undefined, dir: string,
-  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient, aiRunner, readNewsFlash, checkL205Order }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number; aiRunner?: AiRunner; readNewsFlash?: () => Promise<FlashView | null>; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void } = {},
+  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient, aiRunner, readNewsFlash, checkL205Order, openGate }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number; aiRunner?: AiRunner; readNewsFlash?: () => Promise<FlashView | null>; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void; openGate?: OpenGate } = {},
   { notify, log }: { notify: (text: string) => void; log: (line: string) => void }): OptionsSupervisor {
   if (!credentials) throw new Error('配置了 options，但密钥文件里没有 bybitOptions');
   const aborter = new AbortController(), startedAt = Date.now(), every = retryMs >= 1000 ? `每 ${Math.round(retryMs / 1000)} 秒重试` : `每 ${retryMs} 毫秒重试`;
@@ -447,7 +448,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
         try {
           if (aborter.signal.aborted) throw new OptionsStartError('unreachable', '服务正在停止');
           try {
-            engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}), ...optionsAiHooks(() => aiRef), ...(checkL205Order ? { checkL205Order } : {}) });
+            engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}), ...optionsAiHooks(() => aiRef), ...(checkL205Order ? { checkL205Order } : {}), ...(openGate ? { openGate } : {}) });
           } catch (error) { throw new OptionsStartError('state', describe(error)); }
           aiStore = openOptionsAiStore(join(dir, OPTIONS_AI_DATABASE), { defaultQty: config.legQty, log });
           aiRef = createOptionsAiService({

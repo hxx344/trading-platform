@@ -293,6 +293,7 @@ export function createOilRules({ file, venues, books, now = Date.now, executor, 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 /** Codes a preview or confirm answers that mean the books moved or the plan aged: count again, no failure. */
 const RECOUNT = new Set(['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window', 'preview_invalid', 'preview_generation', 'price_moved']);
+const LOSS_BREAKER = new Set(['loss_breaker_open', 'loss_breaker_unknown']);
 
 function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readonly BookRow[], now: () => number, executor: RuleExecutor | undefined, assertWriter?: () => void) {
   const selectAll = db.prepare('SELECT id, revision, created_at AS createdAt, config, state FROM rules ORDER BY created_at, rowid');
@@ -484,6 +485,12 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     if (code !== 'implicit_reduce') live.blocked = null;
     // A locked contract says nothing about the rule: wait.
     if (code === 'symbol_locked') { live.retryAt = now() + RETRY_MS; event(rule.state, `${text}；等待 ${RETRY_MS / 1000} 秒，不计失败`); }
+    // The platform's daily-loss breaker lasts until a person releases it: wait like a lock, with one record for the whole wait.
+    else if (LOSS_BREAKER.has(code)) {
+      live.retryAt = now() + RETRY_MS;
+      const note = `${actionName(action)}未受理：${message(error)}；每 ${RETRY_MS / 1000} 秒重试，不计失败`;
+      if (rule.state.events.at(-1)?.message !== note) event(rule.state, note);
+    }
     // A one-way account holding the other side of this contract, e.g. the oil leg of a gold-oil job (docs/goldoil.md 2):
     // not the rule's failure, and it may last as long as that position does, so it waits without disabling (L110); the
     // note is written once while the reason stays the same, so a long wait does not push the rule's other events out.

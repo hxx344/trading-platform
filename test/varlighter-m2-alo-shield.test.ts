@@ -69,6 +69,7 @@ import {
 import type { LiveVenue, MarketSpec } from '../src/varlighter/model.ts';
 import {
   cloidOf,
+  ORDER_EXPIRY_MS,
   type AloPlaceOutcome,
   type CancelOutcome,
   type OrderOutcome,
@@ -238,6 +239,7 @@ interface LiveRigOptions {
   fetchSlowFillsWindow?: MakerLiveExecutionDeps['fetchSlowFillsWindow'];
   readSlowPosition?: MakerLiveExecutionDeps['readSlowPosition'];
   readHedgePosition?: MakerLiveExecutionDeps['readHedgePosition'];
+  peekFreshHedgeAccountBaseline?: MakerLiveExecutionDeps['peekFreshHedgeAccountBaseline'];
   absentClearExpiryMs?: number;
 }
 
@@ -380,6 +382,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
       fetchSlowFillsWindow: req => (fetchFillsImpl ? fetchFillsImpl(req) : Promise.resolve({ fills: [], complete: true, truncated: false, pages: 1, error: null })),
       readSlowPosition: (v, s, sig) => (readSlowPosImpl ? readSlowPosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
       readHedgePosition: (v, s, sig) => (readHedgePosImpl ? readHedgePosImpl(v, s, sig) : Promise.resolve({ qty: 0, at: nowMs })),
+      peekFreshHedgeAccountBaseline: opts?.peekFreshHedgeAccountBaseline,
       privateStreamsConnected: () => 1,
       absentClearExpiryMs: opts?.absentClearExpiryMs ?? 5_000,
     },
@@ -780,6 +783,158 @@ describe('§66.5 M2 泛化场所（entropy / xyz / hl 主盘）、ALO 连接器�
     });
     assert.equal(posSnap?.byCoin.get('xyz:NVDA'), -1.5);
   });
+});
+
+describe('M2 Maker 待核下界', () => {
+  const pairKey = 'lighter:NVDA|entropy:NVDA';
+  const conflict = { kind: 'unknown', conflict: true, observedFilledQty: 0.4, reason: '原号订单页被截断' } as const;
+  type Pending = { clientId: number; qty: number; observedFilledQty?: number; absenceBlocked?: true };
+  type Rig = ReturnType<typeof createLiveTestRig>;
+  const snapshot = (rig: Rig) => rig.store.state<{
+    orders: { inFlightHedge: Pending | null; hedgedQty: number }[];
+    adlIncidents: { pendingHedge?: Pending; status: string; reducedQty: number }[];
+    inFlightUnwinds: Record<string, { pendingHedge?: Pending; hedgeStatus: string }>;
+  }>(MAKER_LIVE_STATE_KEY)!;
+  async function open(rig: Rig) {
+    rig.engine.updateConfig({
+      on: true, mode: 'live',
+      pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 200, minEdgeBps: 1.0 } },
+    });
+    rig.engine.tick();
+    await rig.engine.waitLiveIdle();
+    const placed = rig.placedAloCalls[0]!;
+    assert.equal(placed.order.qty, 1);
+    await rig.engine.onHlUserFill(parseHlUserFillItem({
+      tid: 91211, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA', px: String(placed.order.limit),
+      sz: '1', side: 'B', time: rig.now(),
+    }, rig.now())!);
+    await rig.engine.waitLiveIdle();
+  }
+
+  for (const source of ['发单', '发单回调', '查单回调', '反证写盘中断'] as const) {
+    test(`${source} 0.4 后迟到的零终态和重启后三空不能触发补单，核清 0.4 只记一次`, async () => {
+      const initialClock = Date.UTC(2026, 5, 15, 14, 20, 0);
+      const rig = createLiveTestRig({ initialClock, peekFreshHedgeAccountBaseline: () => ({ qty: 0, at: initialClock }) });
+      const sent: number[] = [], queried: number[] = [];
+      const seen = () => snapshot(rig).orders[0]?.inFlightHedge;
+      let beforeNext: number | undefined;
+      let writeFault = false;
+      const save = rig.store.setState;
+      if (source === '反证写盘中断') rig.store.setState = (key, value, at) => {
+        if (key === MAKER_LIVE_STATE_KEY && !writeFault && JSON.stringify(value).includes('"observedFilledQty":0.4')) {
+          writeFault = true;
+          throw new Error('首次落盘失败');
+        }
+        save(key, value, at);
+      };
+      try {
+        rig.setHedgePlaceImpl(async (_, ord) => {
+          sent.push(ord.clientId);
+          if (sent.length > 1) return { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: '误补单' };
+          if (source === '发单' || source === '反证写盘中断') return conflict;
+          if (source === '发单回调') {
+            ord.onUnconfirmed?.(conflict);
+            beforeNext = seen()?.observedFilledQty;
+            return { kind: 'done', filledQty: 0, avgPrice: null, note: '迟到零量' };
+          }
+          return { kind: 'unknown', reason: '超时' };
+        });
+        rig.setHedgeResolveImpl(async (_, ord) => {
+          queried.push(ord.clientId);
+          if (source === '查单回调') ord.onUnconfirmed?.(conflict);
+          beforeNext ??= seen()?.observedFilledQty;
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: '迟到零量' };
+        });
+        await open(rig);
+        assert.equal(writeFault, source === '反证写盘中断');
+        assert.deepEqual([sent.length, beforeNext, seen()?.clientId, seen()?.observedFilledQty, snapshot(rig).orders[0]?.hedgedQty],
+          [1, 0.4, sent[0], 0.4, 0]);
+        rig.engine.close();
+        const restarted = rig.buildEngine();
+        try {
+          rig.setHedgeResolveImpl(async (_, ord) => { queried.push(ord.clientId); return { kind: 'absent', reason: '暂时查无' }; });
+          rig.advanceClock(ORDER_EXPIRY_MS.lighter);
+          for (let i = 0; i < 4; i++) {
+            rig.advanceClock(2_000);
+            await restarted.reconcileLive();
+            await restarted.waitLiveIdle();
+          }
+          assert.equal(seen()?.observedFilledQty, 0.4);
+          await assert.rejects(restarted.clearLiveAttention(pairKey), /原号.*核/);
+          rig.setHedgeResolveImpl(async (_, ord) => {
+            queried.push(ord.clientId);
+            return { kind: 'done', filledQty: 0.4, avgPrice: 200.25, note: '累计 0.4 已核清' };
+          });
+          for (let i = 0; i < 2; i++) {
+            rig.advanceClock(2_000);
+            await restarted.reconcileLive();
+            await restarted.waitLiveIdle();
+          }
+          assert.equal(restarted.positions()[0]?.qty, 0.4);
+          assert.deepEqual([sent.length, ...new Set(queried)], [1, sent[0]]);
+          assert.ok(!seen());
+        } finally { restarted.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
+
+  for (const path of ['ADL 冲突', 'ADL 核清', '强平冲突'] as const) {
+    test(`${path}时保留同号证据，未核清不动已确认量`, async () => {
+      const rig = createLiveTestRig();
+      try {
+        await open(rig);
+        assert.equal(rig.engine.positions()[0]?.qty, 1);
+        rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+        const sent: VenueOrder[] = [];
+        const isUnwind = path === '强平冲突';
+        const pending = () => isUnwind ? snapshot(rig).inFlightUnwinds[pairKey]?.pendingHedge : snapshot(rig).adlIncidents[0]?.pendingHedge;
+        let beforeSend: number | undefined, beforeNext: number | undefined;
+        rig.setHedgePlaceImpl(async (_, ord) => {
+          sent.push(ord);
+          if (sent.length > 1) return { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: '后续确认' };
+          beforeSend = pending()?.clientId;
+          if (!isUnwind) return conflict;
+          ord.onUnconfirmed?.(conflict);
+          beforeNext = pending()?.observedFilledQty;
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: '迟到零量' };
+        });
+        rig.setHedgeResolveImpl(async () => {
+          beforeNext = pending()?.observedFilledQty;
+          return { kind: 'done', filledQty: path === 'ADL 核清' ? 0.4 : 0, avgPrice: 200.35, note: '原号回报' };
+        });
+        const adl = parseHlUserFillItem({
+          tid: 91212, coin: 'io:NVDA', px: '201', sz: '1', side: 'A', time: rig.now() + 50,
+          dir: 'Auto-Deleveraging', startPosition: '1',
+        }, rig.now() + 50)!;
+        if (isUnwind) await rig.engine.closeLivePosition(pairKey, 'manual');
+        else await rig.engine.onHlUserFill(adl);
+        await rig.engine.waitLiveIdle();
+        assert.deepEqual(sent.map(o => o.qty), path === 'ADL 核清' ? [1, 0.6] : [1]);
+        assert.deepEqual([beforeSend, beforeNext], [sent[0]!.clientId, 0.4]);
+        if (path === 'ADL 核清') {
+          assert.equal(snapshot(rig).adlIncidents[0]?.reducedQty, 1);
+          assert.ok(!pending());
+          return;
+        }
+        if (isUnwind) assert.equal(snapshot(rig).inFlightUnwinds[pairKey]?.hedgeStatus, 'unknown');
+        else assert.deepEqual([snapshot(rig).adlIncidents[0]?.status, snapshot(rig).adlIncidents[0]?.reducedQty], ['manual_review', 0]);
+        rig.engine.close();
+        const restarted = rig.buildEngine();
+        try {
+          if (!isUnwind) await restarted.onHlUserFill(adl);
+          await restarted.reconcileLive();
+          await restarted.waitLiveIdle();
+          assert.deepEqual([sent.length, pending()?.clientId, pending()?.observedFilledQty], [1, sent[0]!.clientId, 0.4]);
+          assert.ok(restarted.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey));
+          rig.setReadHedgePosImpl(async () => ({ qty: 0, at: rig.now() }));
+          await assert.rejects(restarted.clearLiveAttention(pairKey), /签名有效期/);
+          rig.advanceClock(ORDER_EXPIRY_MS.lighter + 1_000);
+          await restarted.clearLiveAttention(pairKey);
+          assert.equal(restarted.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey), false);
+        } finally { restarted.close(); }
+      } finally { rig.cleanup(); }
+    });
+  }
 });
 
 describe('§66.5 M2 R3 实盘幂等状态机与全部失败路径', () => {

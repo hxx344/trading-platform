@@ -3,6 +3,7 @@
 ## 2026-12-28 Maker、ADL 与双腿的部分成交保护（R3 二审整改）
 
 - 普通 Maker 快腿、ADL 减险和双 Maker 的 IOC、Post-Only 都须保留原号活动单、异常页及其已见累计量。在途反证单列，不先当作已确认成交入账。撤余、重启、迟到低量终态或查无不能抹掉反证。核清原号后以实际成交处理一次，不能按未核实的零量再发全量。ADL 的数量冲突交人工处理，保留原号和已确认减险进度。
+- 同一快腿交易器还用于强平，在原强平记录中保存本次分片的原号、数量与已见下界，出现回退同样保留残腿待人工。ADL 与强平保留双腿实仓核对后的人工交接，未决单在签名有效期内不得提前释放。复用 `test/varlighter-m2-alo-shield.test.ts` 的 SQLite 模拟器检查发单、复查、落盘及重启。
 - 双腿恢复过程中，原单反证入库失败单独处理，明确标记待补写。在再次读原单或按账户查无前先补写，避免重复相同回报时跳过持久化；本轮退出也尝试补写。持续写入失败时保留未决，禁止按空答结单、重复发单或自动释放保护。
 - 涉及 `src/varlighter/{maker-engine,maker-types,double-maker,orders,live,live-recovery,live-send,scalp-live}.ts` 内相关调用链与直接回归，主要使用 `test/{dex-live,dex-orders,varlighter-dex-risk-r3-audit,varlighter-double-maker-safety,varlighter-lighter-shards-double-maker}.test.ts`。在原在途 JSON 上增加可选证据字段，不迁移表，不改信号、下单量、限额、观察时间、执行权限或真实账户。回滚 `v0.396.0` 前暂停新增，保留账本并按原号核清所有在途、分片和残腿。旧版不识别新增字段，不能带未知任务恢复自动交易。
 

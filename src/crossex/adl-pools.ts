@@ -119,7 +119,11 @@ export function createAdlPools({ fetchImpl = fetch, now = Date.now, paceMs = 100
 
   async function getJson(url: string, maxBytes = MB): Promise<unknown> {
     const signal = anySignal([stop.signal], 8000);
-    const res = await fetchImpl(url, { redirect: 'error', cache: 'no-store', signal, headers: { Accept: 'application/json' } });
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(url.startsWith(GATE) ? { 'X-Gate-Size-Decimal': '1' } : {}),
+    };
+    const res = await fetchImpl(url, { redirect: 'error', cache: 'no-store', signal, headers });
     if (!res.ok) {
       void res.body?.cancel().catch(() => {});
       throw new HttpError(res.status);
@@ -154,8 +158,8 @@ export function createAdlPools({ fetchImpl = fetch, now = Date.now, paceMs = 100
       await Promise.all(Array.from({ length: SCAN_WORKERS }, async () => {
         while (index < queue.length) {
           const name = queue[index++];
-          const wait = Math.max(0, slot - Date.now());
-          slot = Math.max(slot, Date.now()) + paceMs;
+          const wait = Math.max(0, slot - now());
+          slot = Math.max(slot, now()) + paceMs;
           if (wait) await sleep(wait, undefined, { signal: stop.signal, ref: false });
           try {
             days.set(name, parseGateHistory(await getJson(`${GATE}/insurance/${encodeURIComponent(name)}`)).slice(0, SCAN_DAYS));

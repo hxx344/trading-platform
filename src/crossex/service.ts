@@ -1929,11 +1929,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now()));
         }
       } else if ((autoResumeAt(book.state) ?? Infinity) <= now()) {
+        const autoFence = killFence;
         await runAutoResume({ runtime, lock: acquireRecoveryLock, guardL205: guardL205Open, notify: notifyOnce,
           checkLock() {
             assertActive();
             connected();
-            if (blocked() || batchAdlFence !== adlFence) throw conflict('连接或执行授权已变化');
+            if (blocked() || batchAdlFence !== adlFence || killFence !== autoFence) throw conflict('连接或执行授权已变化');
           },
         });
         nextCheck = now() + 3000;
@@ -2903,30 +2904,44 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     rebalancePreviews.clear();
     balancePreviews.clear();
     idleGrant = undefined;
-    if (book.state.adl?.arm) {
-      orderStream.close();
-      try { book.update(s => disarmAdl(s, '急停已生效，请人工核查 ADL')); }
-      catch { halted = true; book.holdAdlRestart(); }
-    }
-    if (book.state.job?.autoResume) {
-      try { book.update(s => { delete s.job!.autoResume; }); }
-      catch { halted = true; }
-    }
-    if (book.state.job?.status === 'running' && book.state.job.openRetry && !book.state.inBatch) {
-      try { book.update(s => transition(s, 'paused', '急停已生效，自动复查已取消', now())); }
-      catch { halted = true; }
-    }
-    if (book.state.rebalance?.config.enabled) {
+    const cur = book.state;
+    const hadAdlArm = Boolean(cur.adl?.arm);
+    const hadActiveJob = Boolean(cur.job && (cur.job.status === 'running' || cur.job.status === 'paused'));
+    const hadRebalance = Boolean(cur.rebalance?.config.enabled || cur.rebalance?.authorization);
+    if (hadAdlArm) orderStream.close();
+    if (hadAdlArm || hadActiveJob || cur.job?.autoResume || hadRebalance) {
       try {
-        book.update(draft => {
-          if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
+        book.update(s => {
+          if (s.adl?.arm) disarmAdl(s, '急停已生效，请人工核查 ADL');
+          if (s.rebalance) {
+            if (s.rebalance.config.enabled) s.rebalance.config.enabled = false;
+            delete s.rebalance.authorization;
+          }
+          if (s.job) {
+            delete s.job.autoResume;
+            if (s.job.status === 'running' || s.job.status === 'paused') {
+              s.job.stopRequested = true;
+              delete s.job.openRetry;
+              if (!working && !s.inBatch && !s.job.pending && !s.job.ioc) {
+                transition(s, s.job.pendingHedge ? 'review' : 'stopped',
+                  s.job.pendingHedge ? '急停已生效，已停止自动补对冲，仍有残腿待核对' : '急停已生效，已停止执行计划', now());
+              }
+            }
+          }
         });
-      } catch { /* best effort during kill switch */ }
+      } catch {
+        halted = true;
+        if (hadAdlArm) book.holdAdlRestart();
+        if (hadActiveJob || cur.job?.autoResume || hadRebalance) {
+          stopPending = true;
+          book.holdPortfolioStop();
+        }
+      }
     }
     runtime.stopMaker?.();
     wake();
     return {
-      preempted: Boolean(commanding || working),
+      preempted: Boolean(commanding || working || hadActiveJob),
       commanding: Boolean(commanding),
       working,
     };

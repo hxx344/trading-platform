@@ -3,7 +3,7 @@ import { ContractError } from '../contracts.ts';
 import {
   CancelReplyError, cleanMakerReport, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError, verifiedAssets,
 } from './client.ts';
-import { capturePush, FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, FULL_FILL_TIME_SKEW_MS, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
@@ -113,13 +113,17 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
   } catch (error) {
     if (error instanceof OrderRejected) {
       await reads.settle(intent.text, () => {
-        if (unexplainedPosition && (unexplainedPosition() || book.evidence.pendingAliases?.length)) {
+        if ((unexplainedPosition && unexplainedPosition()) ||
+            (slot === 'pending' && hasUnboundPendingCandidate(book.evidence, book.state.pendingAt))) {
           // A position update is a veto, never evidence sufficient to book a fill.
           watch.record([{ conflict: true }]);
           throw conflict('拒绝与委托证据冲突，请核对原号');
         }
         const e = slot === 'ioc' ? book.iocEvidence! : book.evidence;
-        if (e.orderEvidence || e.pendingId) throw conflict('拒绝与委托证据冲突，请核对原号');
+        if (e.orderEvidence || e.pendingId) {
+          if (!e.pendingConflict) watch.record([{ conflict: true }]);
+          throw conflict('拒绝与委托证据冲突，请核对原号');
+        }
         book.update(s => {
           clearIntent(s, slot);
           if (slot === 'pending' && !continuingBatch) s.inBatch = false;

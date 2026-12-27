@@ -242,6 +242,13 @@ export function createHyperliquidMarket(options: HyperliquidMarketOptions = {}) 
       if (!resolved) throw new VenueError('read-failed', `${symbol} 在 Hyperliquid XYZ 没有已核对的 1:1 永续合约`);
       return contractOf(symbol, resolved, await dexSnapshot(HYPERLIQUID_XYZ_DEX, signal, maxAgeMs));
     },
+    /** 任一盘指定合约的资产编号（撤单用，不要求未下架或有标记价，L084）。 */
+    async assetIndex(dex: HyperliquidAnyDex, coin: string, signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<number> {
+      const snapshot = await dexSnapshot(dex, signal, maxAgeMs);
+      const row = snapshot.rows.get(coin);
+      if (!row) throw new ShapeError(`Hyperliquid 没有 ${coin} 合约`);
+      return dex === '' ? row.index : hip3Asset(snapshot.dexIndex, row.index);
+    },
     /** `xyz` 盘指定合约的 HIP-3 资产编号（100000 + dexIndex * 10000 + localIndex）。 */
     async xyzAssetIndex(coin: string, signal: AbortSignal, maxAgeMs = metaTtlMs): Promise<number> {
       const snapshot = await dexSnapshot(HYPERLIQUID_XYZ_DEX, signal, maxAgeMs);

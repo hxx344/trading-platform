@@ -6,7 +6,7 @@ export { disarmAdl } from './adl-outcome.ts';
 import { autoResumeJob } from './auto-resume.ts';
 import type { Runtime } from './execution.ts';
 import { isFlat, matchedPairPositions, requireOwned, requireTradingPair } from './guards.ts';
-import { conflict, type Ledger } from './ledger.ts';
+import { conflict, recordJoblessExecution, type Ledger } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import {
   accountPosFor, activeOwnedSymbols, closeOrderSide, fxRateForCoin, koreaPair, ownedQtyFor, ownedSymbolMap,
@@ -20,7 +20,7 @@ import {
   type AdlObservation,
 } from './portfolio-adl.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
-import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig, type Venue } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
 const D = Decimal.clone({ precision: 320, rounding: Decimal.ROUND_DOWN });
@@ -194,6 +194,27 @@ export function ensureAdlRecovery(adl: AdlState, now: number): AdlRecoveryState 
     restarts: 0,
     lastHeartbeatAt: now,
   };
+}
+
+function recordAdlExecutions(draft: Ledger, events: readonly (AdlOrder & { sourceFilled?: string })[], venue: Venue) {
+  for (const ev of events) {
+    recordJoblessExecution(draft, {
+      id: ev.id,
+      text: 'cx-adl-' + randomUUID(),
+      venue,
+      symbol: ev.symbol,
+      side: ev.side,
+      qty: ev.filled,
+      filled: ev.filled,
+      price: '',
+      average: null,
+      reduceOnly: true,
+      orderType: 'MARKET',
+      status: 'FILLED',
+      terminal: true,
+      at: ev.at,
+    }, { scopeSuffixId: ev.sourceFilled !== undefined });
+  }
 }
 
 // Keep the original event ID bound to pending intents, but never extend time
@@ -1528,6 +1549,7 @@ export async function protectAdl(
           const cur = s.adl!;
           if (unappliedDelta.gt(0)) {
             setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+            recordAdlExecutions(s, unapplied, hitLeg.venue);
             if (cur.incident) delete cur.incident.requested;
           }
           if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
@@ -1701,6 +1723,7 @@ export async function protectAdl(
       const cur = s.adl!;
       if (unappliedDelta.gt(0)) {
         setOwnedSymbol(s, event.symbol, ownedQtyFor(after, event.symbol));
+        recordAdlExecutions(s, unapplied, hitLeg.venue);
       }
       if (!cur.initialHitPrior || !cur.initialTargetHeld || cur.batchStartedAt === undefined) {
         cur.batchStartedAt = batchStartedAt;

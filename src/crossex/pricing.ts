@@ -1269,7 +1269,8 @@ export function priceBalance(
     errors.push('无法按当前滑点生成有效限价');
     return empty();
   }
-  const minOrder = up(minimum(q.rule, slipLimit, opening), q.rule.step);
+  const minPrice = buying ? D.min(slipLimit, new D(q.ask)) : slipLimit;
+  const minOrder = up(minimum(q.rule, minPrice, opening), q.rule.step);
   let qty = rawQty;
   if (rawQty.gt(q.rule.maxLimit)) {
     qty = down(new D(q.rule.maxLimit), q.rule.step);

@@ -78,7 +78,7 @@ function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void
     const expectedVenue = shortLead
       ? (i === 0 ? rule.ticket.shortVenue : rule.ticket.longVenue)
       : (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue);
-    if (!binding || binding.accountKey !== leg.accountKey || binding.credentialVersion !== leg.credentialVersion || binding.accountMode !== leg.accountMode
+    if (!binding || binding.accountKey !== leg.accountKey || leg.credentialVersion < binding.credentialVersion || binding.accountMode !== leg.accountMode
       || binding.contractSize !== leg.instrument.contractSize || leg.venue !== expectedVenue || leg.symbol !== rule.ticket.symbol
       || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
       || (rule.ticket.automation.funding && !fundingAssetClassAllowed(rule.ticket.symbol, binding.assetClass))
@@ -687,6 +687,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
       const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session, sampleAcceptanceTime);
       rule.pending = { jobId, action, ...(move || timed ? { quantity: ticket.quantity } : {}) }; rule.lastJob = jobId;
+      for (const [i, leg] of plan.legs.entries()) {
+        if (rule.principals[i] && leg.credentialVersion > rule.principals[i]!.credentialVersion) {
+          rule.principals[i] = { ...rule.principals[i]!, credentialVersion: leg.credentialVersion };
+        }
+      }
       if (timed) rule.nextAt = 0;
       rule.phase = 'working'; rule.note = (move ? `第 ${move.index + 1} 档 · ${move.quantity} · ` : '') + (action === 'open' ? '开仓执行中' : fundingExit ? '费差收窄，平仓执行中' : '平仓执行中');
       // A job cannot survive without its owning rule's progress, or vice versa.

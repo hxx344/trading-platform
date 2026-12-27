@@ -497,3 +497,13 @@
 ## 路径 C 数量精度（R3）
 
 src/exdiv-arb/market-feed.ts 与 executor.ts 在行情、预览、执行及恢复时拒绝缺失或异常的 HL 数量精度，发单前复核精度和格式化后的价量与预览一致。恢复先等目录返回，再取实仓和挂单，连续查无且满足其余核销条件时仍要求实仓精确相等。目录无效、持仓存在任何差异时继续待核。保留原单证据、头寸与对冲保护，不改路径 A/B、存储与密钥。暂停自动执行并按原号核清在途后可回退 v0.345.1。
+
+## 2026-12 双子库 L205 互锁、实盘解除核验与托管围栏加固（R3，回滚版本 `v0.392.2`）
+
+- **用户可见行为**：
+  - 主除息引擎（`exdiv-arb.sqlite`）与 Bitget 50× 四腿子引擎（`exdiv-bitget-koru.sqlite`）在 L205 仲裁中按独立子归属（`subOwner`）互锁：共用 `oil` Binance 账户时，任一引擎持仓、在途或状态库降级均阻断另一引擎在同标的开仓、`sync-remote` 全户实仓认领及 L039 查无实仓反证，防止跨子库自豁免吞仓。
+  - 实盘（`mode === 'live'`）的 `attention` 仓位调用 `dismissPosition`（「解除异常」）前，强制核验无未决在途腿（否则返 `409 unsettled_job`），并在实盘快照适配就绪或经 HTTP 请求时核实远端零活动挂单与目标方向零实仓（否则返 `409 remote_open_orders` / `409 remote_position_exists`），防止远端仍有实仓/挂单时提前释放共享账户 L205 锁。
+  - 当设置页通过 `disabledModules` 停用 `oil` 模块时，`configuredOilAccounts` 只读身份继续透传至除息与 L205 装配层，保持 `legacyOkxBlocker` 与 `bitgetKoruDegradedReason` / `degradedReason` 的 L205 fail-closed 围栏生效，同时不注入已停用 `oil` 模块的交易密钥，严禁以停用模块凭据发起新开仓。
+- **影响面与待改文件**：`src/exdiv-arb/{executor,http}.ts`、`src/service/{exdiv-arb,domain-assembly,main,l205-wiring,l205-arbiter}.ts` 及 `test/{exdiv-*,l205-*}.test.ts`。
+- **失败路径与回滚版本**：任一子库损坏、远端快照不可读、仍存在未决委托或远端非空仓/挂单时均 fail-closed 拒绝操作并保留原有锁与 `attention` 状态；零表结构破坏，可无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
+- **范围外事项**：不修改前端 `web/src/*`、`src/asset/*`、`src/store.ts` 及 `config.json` / `secrets.json` 顶层结构。

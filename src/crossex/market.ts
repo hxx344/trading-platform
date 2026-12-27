@@ -109,12 +109,12 @@ export function parseTiers(raw: unknown): Tier[] {
 }
 function liveContract(targetSymbol: string, contracts: unknown) {
   const parsed = parseSymbolInfo(targetSymbol);
-  requireData(parsed);
+  requireData(parsed && supportsQuote(parsed));
   const match = (r: Row) => r.symbol === targetSymbol;
   const info = unique(contracts, match);
   requireData(info.exchange_type === parsed.venue && info.business_type === 'FUTURE' && info.state === 'live'
     && String(info.delist_time) === '0');
-  if (parsed.venue === 'HYPERLIQUID') requireData(parsed.quote === 'USDC' && isHyperliquidTag(info.tag));
+  if (parsed.venue === 'HYPERLIQUID') requireData(isHyperliquidTag(info.tag));
   return info;
 }
 function ruleOfSymbol(targetSymbol: string, contracts: unknown, risks: unknown, spec?: BookSpec): Rule {
@@ -254,7 +254,7 @@ async function publicSpec(info: ParsedSymbol, catalog: Result | null, load: Load
 // 页面 WS 单独读取规格，执行行情从自己的规则请求和原生规格核对同一标的。
 export async function loadBookMultiplier(venue: Venue, fetchImpl: typeof fetch, sym: string, load = marketLoader(fetchImpl)): Promise<BookSpec> {
   const parsed = parseSymbolInfo(sym);
-  requireData(parsed && parsed.venue === venue);
+  requireData(parsed && parsed.venue === venue && supportsQuote(parsed));
   if (publicAdapter(venue)) {
     return publicSpec(parsed, await load(`${GATE}/crossex/rule/symbols?symbols=${sym}`, 0), load);
   }
@@ -278,6 +278,13 @@ function bybitResult(wrapper: Row) {
   return row(wrapper.result);
 }
 
+function recordEmptySide(q: Quote, at: number, bids: unknown, asks: unknown): void {
+  if (at > 0 && at <= Date.now() + 1000 && Date.now() - at < 6000 &&
+      Array.isArray(bids) && Array.isArray(asks) && (!bids.length || !asks.length)) {
+    q.withdrawnAt = at;
+  }
+}
+
 function readBook(q: Quote, targetSymbol: string, raw: unknown): void {
   const parsed = parseSymbolInfo(targetSymbol);
   requireData(parsed);
@@ -285,6 +292,7 @@ function readBook(q: Quote, targetSymbol: string, raw: unknown): void {
     const data = bybitResult(row(raw));
     requireData(data.s === bybitNative(parsed.base, parsed.quote));
     const at = timestamp(data.ts);
+    recordEmptySide(q, at, data.b, data.a);
     const { bids, asks } = bookDepth(data.b, data.a, '1');
     Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
     return;
@@ -302,9 +310,7 @@ function readBook(q: Quote, targetSymbol: string, raw: unknown): void {
       });
     };
     const at = timestamp(data.time);
-    if (at <= Date.now() + 1000 && Date.now() - at < 6000 && bookLevels.some(side => Array.isArray(side) && !side.length)) {
-      q.withdrawnAt = at;
-    }
+    recordEmptySide(q, at, bookLevels[0], bookLevels[1]);
     const { bids, asks } = bookDepth(toPair(bookLevels[0]), toPair(bookLevels[1]), '1');
     Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
     return;
@@ -318,6 +324,7 @@ function readBook(q: Quote, targetSymbol: string, raw: unknown): void {
   const multiplier = q.bookSpec?.value ?? '1';
   // update 与 T 才是行情源时刻，current / E 或收到 HTTP 响应的时刻都不能给旧深度续期。
   const at = parsed.venue === 'GATE' ? timestamp(book.update, true) : timestamp(parsed.venue === 'BINANCE' ? book.T : book.ts);
+  recordEmptySide(q, at, book.bids, book.asks);
   const { bids, asks } = bookDepth(book.bids, book.asks, multiplier);
   Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
 }

@@ -147,23 +147,26 @@ async function gatePair(dir: string) {
   const now = () => other.clock;
   const gate = {
     row: btcRow(), net: 0, maxFill: Infinity, loseAck: false, offline: false,
-    orders: [] as Array<{ size: number; price: string; text: string; id: string; left: number; reduce_only: boolean }>,
+    orders: [] as Array<{ size: string; price: string; text: string; id: string; left: string; reduce_only: boolean }>,
     queries: [] as string[],
   };
   const fetchImpl: FetchLike = async (url, init) => {
+    assert.equal(new Headers(init.headers).get('X-Gate-Size-Decimal'), '1');
     const { pathname, searchParams } = new URL(url);
     const path = pathname.slice(GATE_FUTURES_PREFIX.length);
     if (path === '/contracts') return jsonReply(200, [gate.row]);
-    if (path === '/order_book') return jsonReply(200, { update: now() / 1_000, bids: [{ p: '64999', s: 100 }], asks: [{ p: '65000', s: 100 }] });
+    if (path === '/order_book') return jsonReply(200, { update: now() / 1_000, bids: [{ p: '64999', s: '100' }], asks: [{ p: '65000', s: '100' }] });
     if (path === '/accounts') return jsonReply(200, { in_dual_mode: false, user: UID });
-    if (path === '/positions') return jsonReply(200, [{ contract: 'BTC_USDT', size: gate.net }]);
+    if (path === '/positions') return jsonReply(200, [{ contract: 'BTC_USDT', size: String(gate.net) }]);
     if (path === '/orders' && init.method === 'GET') return jsonReply(200, []);
     if (path === '/price_orders' && init.method === 'GET') return jsonReply(200, []);
     if (path === '/orders' && init.method === 'POST') {
       const order = JSON.parse(String(init.body)) as typeof gate.orders[number];
-      const filled = Math.sign(order.size) * Math.min(Math.abs(order.size), gate.maxFill);
+      assert.equal(typeof order.size, 'string');
+      const sizeNum = Number(order.size);
+      const filled = Math.sign(sizeNum) * Math.min(Math.abs(sizeNum), gate.maxFill);
       order.id = String(70001 + gate.orders.length);
-      order.left = order.size - filled;
+      order.left = String(sizeNum - filled);
       gate.orders.push(order);
       gate.net += filled;
       if (gate.loseAck) throw new Error('lost Gate response');
@@ -174,11 +177,11 @@ async function gatePair(dir: string) {
       gate.queries.push(id);
       if (gate.offline) return jsonReply(503, {});
       const order = gate.orders.find(o => o.text === id || o.id === id)!;
-      return jsonReply(200, { ...order, is_reduce_only: order.reduce_only, status: 'finished', finish_as: order.left ? 'ioc' : 'filled', finish_time_ms: now() });
+      return jsonReply(200, { ...order, is_reduce_only: order.reduce_only, status: 'finished', finish_as: Number(order.left) ? 'ioc' : 'filled', finish_time_ms: now() });
     }
     if (path === '/my_trades') {
       const order = gate.orders.find(o => o.id === searchParams.get('order_id'))!;
-      return jsonReply(200, [{ contract: 'BTC_USDT', order_id: order.id, id: '123', size: order.size - order.left, price: '65000' }]);
+      return jsonReply(200, [{ contract: 'BTC_USDT', order_id: order.id, id: '123', size: String(Number(order.size) - Number(order.left)), price: '65000' }]);
     }
     throw new Error('Unexpected Gate request ' + path);
   };
@@ -231,7 +234,7 @@ for (const ticket of [pair, reversed]) {
         assert.equal(result.status, 'completed', result.reason ?? '');
         assert.deepEqual(result.legs.map(leg => leg.filledBarrels), ['0.001', '0.001']);
         const signed = ticket.longVenue === 'gate' ? 10 : -10;
-        assert.deepEqual([gate.orders.at(-1)!.size, gate.orders.at(-1)!.reduce_only], [action === 'open' ? signed : -signed, action === 'close']);
+        assert.deepEqual([gate.orders.at(-1)!.size, gate.orders.at(-1)!.reduce_only], [String(action === 'open' ? signed : -signed), action === 'close']);
         assert.deepEqual([gate.net, other.net.get('BTC-USDT-SWAP')], action === 'open' ? [signed, -signed] : [0, 0]);
       }
     } finally { close(); }
@@ -249,7 +252,7 @@ test('Gate 规则：首腿部分成交且回执丢失，重启后按原号核对
     h.gate.loseAck = h.gate.offline = true;
     h.gate.maxFill = 6;
     await h.ex.tickJobs();
-    assert.deepEqual(h.gate.orders.map(o => o.size), [10]);
+    assert.deepEqual(h.gate.orders.map(o => o.size), ['10']);
     assert.equal(h.other.orders.size, 0);
     h.restart();
     h.gate.loseAck = h.gate.offline = false;
@@ -263,7 +266,7 @@ test('Gate 规则：首腿部分成交且回执丢失，重启后按原号核对
     assert.notEqual(rule().jobId, id);
     assert.equal((await h.settle(rule().jobId!)).status, 'completed');
     await h.ex.tickNative();
-    assert.deepEqual(h.gate.orders.map(o => o.size), [10, -6]);
+    assert.deepEqual(h.gate.orders.map(o => o.size), ['10', '-6']);
     assert.deepEqual([rule().phase, rule().held, h.gate.net, h.other.net.get('BTC-USDT-SWAP')], ['ended', '0', 0, 0]);
   } finally { h.close(); }
 }));
@@ -405,7 +408,7 @@ test('Gate 旧任务按原乘数和原号核对既有 100000 张，禁止补单�
         '$.legs[0].instrument.contractSize','0.0001','$.legs[0].instrument.catalogVersion','gt-0123456789abcdef') WHERE id=?`).run(id);
     h.db.prepare("UPDATE operations SET json=json_set(json,'$.request.quantity','10') WHERE job_id=?").run(id);
     h.db.exec(`UPDATE native_spread_rules SET json=json_remove(json_set(json,'$.principals[0].contractSize','0.0001'),'$.principals[0].gateQuantityUnit')`);
-    h.gate.net = h.gate.orders[0]!.size = 100_000;
+    h.gate.net = 100_000; h.gate.orders[0]!.size = '100000';
     h.gate.row = btcRow({ quanto_multiplier: '0.0002' });
     h.gate.offline = false;
     h.restart();
@@ -641,6 +644,7 @@ test('Gate 下单：发送前检查（含非整张拒绝）、HMAC-SHA512 签名
         body: rawBody,
         timestamp: headers.get('Timestamp')!,
       });
+      assert.equal(headers.get('X-Gate-Size-Decimal'), '1');
       assert.equal(headers.get('KEY'), expected.KEY);
       assert.equal(headers.get('SIGN'), expected.SIGN);
       const parsed = JSON.parse(rawBody) as Record<string, unknown>;
@@ -727,7 +731,7 @@ test('Gate 下单：发送前检查（含非整张拒绝）、HMAC-SHA512 签名
   assert.equal(ack.remoteId, '70002');
   assert.deepEqual(seenPosts[0]!.body, {
     contract: 'BTC_USDT',
-    size: 25,
+    size: '25',
     price: '65000.5',
     tif: 'ioc',
     reduce_only: false,
@@ -755,7 +759,7 @@ test('Gate 下单：发送前检查（含非整张拒绝）、HMAC-SHA512 签名
   assert.equal(mktReport.averagePrice, '65000.22');
   assert.deepEqual(seenPosts[1]!.body, {
     contract: 'BTC_USDT',
-    size: -25,
+    size: '-25',
     price: '0',
     tif: 'ioc',
     reduce_only: true,
@@ -1538,4 +1542,117 @@ test('P0-1/P1-6/P1-7/P2-15 Gate：全部写/撤拒单载荷冲突降级 uncertai
     connector.nativePositions!(binding(), { signal: signal(), symbols: ['ETHUSDT'] }),
     kind('read-failed', /缺少合约 ETH_USDT 的规格信息/),
   );
+});
+
+test('P0-11 Gate 小数张协议（X-Gate-Size-Decimal: 1）：BTW_USDT 盘口 0.2 张=20 BTW，持仓 0.4/-1.4 张=40/140 BTW，查单与成交明细支持小数张（L208）', async () => {
+  const btwRow = btcRow({
+    name: 'BTW_USDT',
+    enable_decimal: true,
+    quanto_multiplier: '100',
+    order_price_round: '0.001',
+    order_size_min: '0.1',
+    order_size_max: '100000',
+    mark_price: '2.412',
+  });
+  let posSize = '0.4';
+  const encoded = encodeGateClientOrderId('pa1-0123456789abcdef01234567-0');
+  const seenHeaders: Array<[string, string | null]> = [];
+  const fetchImpl: FetchLike = async (url, init) => {
+    const decimal = new Headers(init?.headers).get('X-Gate-Size-Decimal');
+    const { pathname } = new URL(url);
+    seenHeaders.push([pathname, decimal]);
+    // 模拟真实 Gate APIv4：未带 X-Gate-Size-Decimal: 1 时向零截断为整数
+    const trunc = (v: string): string | number => (decimal === '1' ? v : Math.trunc(Number(v)));
+    if (pathname === `${GATE_FUTURES_PREFIX}/contracts`) {
+      return jsonReply(200, [{ ...btwRow, order_size_min: decimal === '1' ? '0.1' : 0 }]);
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/order_book`) {
+      return jsonReply(200, {
+        id: 1,
+        update: NOW / 1000,
+        bids: [{ p: '2.410', s: trunc('0.2') }],
+        asks: [{ p: '2.413', s: trunc('1.4') }],
+      });
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/accounts`) {
+      return jsonReply(200, { user: Number(UID), in_dual_mode: false });
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/orders` || pathname === `${GATE_FUTURES_PREFIX}/price_orders`) {
+      return jsonReply(200, []);
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/positions`) {
+      return jsonReply(200, [{
+        contract: 'BTW_USDT',
+        size: trunc(posSize),
+        mode: 'single',
+        entry_price: '2.400',
+        mark_price: '2.412',
+        unrealised_pnl: '0.48',
+        leverage: '0',
+        cross_leverage_limit: '5',
+      }]);
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/orders/9901`) {
+      return jsonReply(200, {
+        id: 9901,
+        contract: 'BTW_USDT',
+        size: trunc('-1.4'),
+        left: trunc('-0.4'),
+        price: '2.410',
+        fill_price: '2.411',
+        tif: 'ioc',
+        is_reduce_only: true,
+        status: 'finished',
+        finish_as: 'ioc',
+        text: encoded,
+        finish_time_ms: NOW,
+      });
+    }
+    if (pathname === `${GATE_FUTURES_PREFIX}/my_trades`) {
+      return jsonReply(200, [
+        { id: 1, order_id: '9901', contract: 'BTW_USDT', size: trunc('-0.4'), price: '2.410' },
+        { id: 2, order_id: '9901', contract: 'BTW_USDT', size: trunc('-0.6'), price: '2.412' },
+      ]);
+    }
+    throw new Error(`unexpected ${pathname}`);
+  };
+
+  const market = createGateMarket({ fetchImpl, now: () => NOW });
+  const connector = createGateConnector({ credentials: () => creds(), market, fetchImpl, now: () => NOW });
+
+  const book = await market.book('BTWUSDT', signal());
+  assert.deepEqual(book.bids, [{ price: '2.41', quantity: '20' }]);
+  assert.deepEqual(book.asks, [{ price: '2.413', quantity: '140' }]);
+
+  const snap04 = await connector.account(binding(), ['BTWUSDT'], { signal: signal() });
+  assert.deepEqual(snap04.positions, [{ symbol: 'BTWUSDT', side: 'long', quantity: '40' }]);
+
+  posSize = '-1.4';
+  const snap14 = await connector.account(binding(), ['BTWUSDT'], { signal: signal() });
+  assert.deepEqual(snap14.positions, [{ symbol: 'BTWUSDT', side: 'short', quantity: '140' }]);
+
+  const native14 = await connector.nativePositions!(binding(), { signal: signal(), symbols: ['BTWUSDT'] });
+  assert.equal(native14.positions.length, 1);
+  assert.deepEqual(
+    [native14.positions[0]!.side, native14.positions[0]!.contracts, native14.positions[0]!.quantity, native14.positions[0]!.tradableNative],
+    ['short', '1.4', '140', true],
+  );
+
+  const decOrder = orderReq({
+    symbol: 'BTWUSDT',
+    side: 'sell',
+    positionSide: 'long',
+    reduceOnly: true,
+    quantity: '140',
+    limitPrice: '2.41',
+  });
+  const queried = await connector.query(binding(), decOrder, { signal: signal(), remoteId: '9901' });
+  assert.equal(queried?.status, 'canceled');
+  assert.equal(queried?.filledQuantity, '100');
+  assert.equal(queried?.averagePrice, '2.4112');
+
+  assert.ok(seenHeaders.length >= 6);
+  for (const [p, h] of seenHeaders) {
+    assert.equal(h, '1', `${p} 必须携带 X-Gate-Size-Decimal: 1`);
+  }
 });

@@ -1371,4 +1371,27 @@ test('P1-5/P1-8/P2-16/P2-18/P2-19 Lighter：单飞 429 防惊群与防 DOMExcept
       `HTML ${status} 不应误判为 LighterAccountDenied`,
     );
   }
+
+  // 6) P2-13: account() 多请求读取耗时推进虚拟时钟时，receivedAt 取入口 startedAt 保守时刻
+  let acctClock = NOW_MS;
+  const slowAcctConnector = createLighterConnector({
+    venue: 'lighter',
+    credentials: () => keyOf('lighter'),
+    now: () => acctClock,
+    signerFactory: async cfg => createStubSigner(cfg),
+    signerProblem: () => null,
+    fetchImpl: async url => {
+      acctClock += 1_500;
+      if (url.includes('/orderBookDetails')) return jsonResponse(sampleOrderBookDetails('lighter'));
+      if (url.includes('/accountActiveOrders')) return jsonResponse({ code: 200, orders: [] });
+      if (url.includes('/account?')) {
+        return jsonResponse({ code: 200, accounts: [{ account_index: 123456, collateral: '100', available_balance: '100', positions: [] }] });
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+  const entryAt = acctClock;
+  const acctSnap = await slowAcctConnector.account(bindingOf('lighter'), ['BTCUSDT'], { signal: AbortSignal.timeout(5_000) });
+  assert.equal(acctSnap.receivedAt, entryAt);
+  assert.ok(acctClock > entryAt);
 });

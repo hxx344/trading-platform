@@ -14,7 +14,7 @@ import { riskHeld } from './pricing.ts';
 import { recordRebalanceCost } from './portfolio-cost.ts';
 import { pickTierForNotional, readAccountAfterGenericSettled } from './generic-exec.ts';
 import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireTradingPair } from './guards.ts';
-import { conflict, flat, type Book, type Ledger } from './ledger.ts';
+import { conflict, flat, recordJoblessExecution, type Book, type Ledger } from './ledger.ts';
 import type { Market, Quote, Tier } from './market.ts';
 import {
   accountLevFor, accountPosFor,
@@ -568,8 +568,8 @@ function repairMetrics(input: ComputeRebalanceInput, base: RebalanceMetrics, rep
 // 只使用当前账户快照的持仓标识，不将交易所原始持仓号下发。
 export function rebalancePositionVersion(account: Account, pair: PairConfig) {
   const identities = makerBase(account)?.positionsBySymbol;
-  if (koreaPair(pair) && (!account.positionVersion || (identities && [pair.legA, pair.legB].some(leg =>
-      !new D(accountPosFor(account, leg.symbol)).isZero() && !identities[leg.symbol])))) {
+  if (!account.positionVersion || (identities && [pair.legA, pair.legB].some(leg =>
+      !new D(accountPosFor(account, leg.symbol)).isZero() && !identities[leg.symbol]))) {
     throw conflict('持仓身份缺失，请刷新后重新核实');
   }
   return account.positionVersion;
@@ -590,6 +590,7 @@ export function isDueAutoRebalance(state: RebalanceState, metrics: RebalanceMetr
   if (state.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) return false;
   if (state.cooldownUntil && now < state.cooldownUntil) return false;
   if (!metrics || !metrics.ready || !metrics.needsRebalance || !metrics.orderQty) return false;
+  if (state.daily && state.daily.date === metrics.nyDate && state.daily.attempts >= 48) return false;
   if (state.config.mode === 'close') {
     if (!metrics.inCloseWindow) return false;
     return state.lastAutoNyDate !== metrics.nyDate;
@@ -832,6 +833,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     const delta = order.side === 'BUY' ? filled : filled.neg();
     const nextOwned = new D(pending.baseOwned).plus(delta);
     setOwnedSymbol(draft, sym, nextOwned.toFixed());
+    recordJoblessExecution(draft, order);
   }
   const reb = draft.rebalance ?? emptyRebalanceState();
   reb.pending = null;
@@ -957,13 +959,20 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     ? `调仓委托 ${order.id} 未成交（${order.status}）`
     : `${full ? '委托已成交' : '调仓部分成交'}：${sym} ${order.side === 'BUY' ? '买入' : '卖出'} ${order.filled} 股`;
   if (filled.isZero()) {
-    reb.consecutiveZeroFills += 1;
-    const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
-    reb.cooldownUntil = now + backoffMs;
-    if (auto && reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+    if (auto && isFatalOrderRejection(order.rejection)) {
       reb.config = { ...reb.config, enabled: false };
-      msg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
+      reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
+      msg = `自动调仓委托 ${order.id} 被拒绝（${order.rejection}），已自动暂停自动调仓`;
       draft.notice = msg;
+    } else {
+      reb.consecutiveZeroFills += 1;
+      const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
+      reb.cooldownUntil = now + backoffMs;
+      if (auto && reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+        reb.config = { ...reb.config, enabled: false };
+        msg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
+        draft.notice = msg;
+      }
     }
   } else {
     reb.consecutiveZeroFills = 0;
@@ -1247,7 +1256,7 @@ export async function executeRebalance(
     const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
     requireCurrent(account, now());
     requireOwned(book.state, account, now());
-    if (preview && koreaPair(pair) && rebalancePositionVersion(account, pair) !== opts.positionVersion) {
+    if (preview && rebalancePositionVersion(account, pair) !== opts.positionVersion) {
       throw conflict('调仓预览已失效，请重新预览');
     }
     // 配比依赖两腿标记价，非下单腿可以没有深度，但不能借用已切换的原生合约。
@@ -1430,9 +1439,13 @@ export async function executeRebalance(
         }
       };
       const placeApi = client(beforeSend);
+      if (auto && sliceIdx > 0 && anySent) {
+        const curDaily = book.state.rebalance?.daily;
+        if (curDaily?.date === metrics.nyDate && curDaily.attempts >= 48) break;
+      }
       book.update(s => {
         const reb = s.rebalance ?? emptyRebalanceState();
-        if (auto && (koreaPair(pair) || pair.navQtyRatio)) {
+        if (auto) {
           const daily = reb.daily?.date === metrics.nyDate ? reb.daily : { date: metrics.nyDate, added: '0', attempts: 0 };
           if (daily.attempts >= 48) throw conflict('今日调仓尝试已达上限');
           daily.attempts++;
@@ -1465,17 +1478,42 @@ export async function executeRebalance(
           if (hasRebalanceEvidence(reb.pending!)) throw conflict('委托拒绝与已见证据不符，保留原号');
           reb.pending = null;
           if (!s.job?.pending && !s.job?.ioc && !s.job?.pendingHedge) s.inBatch = false;
-          reb.cooldownUntil = now() + REBALANCE_COOLDOWN_MS;
+          const at = now();
+          let stopMsg: string | undefined;
+          if (auto) {
+            if (error.fatal) {
+              reb.config = { ...reb.config, enabled: false };
+              reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
+              stopMsg = '自动调仓委托未发出或被拒绝（' + intent.text + '）' + error.message + '，已自动暂停自动调仓';
+              s.notice = stopMsg;
+            } else {
+              reb.consecutiveZeroFills += 1;
+              const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
+              reb.cooldownUntil = at + backoffMs;
+              if (reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+                reb.config = { ...reb.config, enabled: false };
+                stopMsg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
+                s.notice = stopMsg;
+              }
+            }
+          } else {
+            reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
+          }
           if (sliceIdx > 0 && anySent && reb.lastResult) {
             reb.lastResult = {
               ...reb.lastResult,
-              at: now(),
+              at,
               status: 'partial',
-              message: `${reb.lastResult.message}；后续切片被拒绝：${error.message}`,
+              message: stopMsg ? `${reb.lastResult.message}；${stopMsg}` : `${reb.lastResult.message}；后续切片被拒绝：${error.message}`,
             };
           } else {
-            reb.lastResult = { at: now(), status: 'failed', message: '调仓委托未发出或被拒绝（' + intent.text + '）' + error.message,
-              symbol: metrics.targetSymbol!, auto };
+            reb.lastResult = {
+              at,
+              status: 'failed',
+              message: stopMsg ?? ('调仓委托未发出或被拒绝（' + intent.text + '）' + error.message),
+              symbol: metrics.targetSymbol!,
+              auto,
+            };
           }
         }));
         if (sliceIdx > 0 && anySent) {

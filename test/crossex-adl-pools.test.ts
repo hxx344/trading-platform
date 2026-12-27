@@ -218,3 +218,50 @@ test('接口限页面会话，校验并去重合约代码', async () => {
   await assert.rejects(call(['A', 'B', 'C', 'D', 'E'].map(b => 'GATE_FUTURE_' + b + '_USDT').join(',')), { status: 400 });
   assert.equal(seen.length, 1);
 });
+
+test('P2-9 Gate /futures/ 请求携带 X-Gate-Size-Decimal: 1 解析小数张盘口深度，分组限速统一使用注入的 now()', async t => {
+  const seenHeaders: Array<[string, string | null]> = [];
+  let virtualNow = NOW + 500_000_000; // 远大于真实 Date.now()，若混用 Date.now() 会触发长时间 sleep 超时
+  const pools = createAdlPools({
+    now: () => virtualNow,
+    paceMs: 1,
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const dec = new Headers(init?.headers).get('X-Gate-Size-Decimal');
+      seenHeaders.push([url, dec]);
+      virtualNow += 2;
+      if (url.includes('/usdt/tickers')) {
+        return Response.json([
+          { contract: 'BTW_USDT', total_size: dec === '1' ? '2.8' : '2', quanto_multiplier: '100', mark_price: '2.5', change_percentage: '1' },
+          { contract: 'A_USDT', total_size: '2', quanto_multiplier: '10', mark_price: '5', change_percentage: '0' },
+        ]);
+      }
+      if (url.includes('/insurance/')) return Response.json(days(50, 49, 48, 47, 46));
+      if (url.includes('/contract_stats')) return Response.json([{ long_liq_usd: 1, short_liq_usd: 2 }]);
+      if (url.includes('/order_book')) {
+        const s = dec === '1' ? '0.2' : '0';
+        return Response.json({ bids: [{ p: '2.5', s }], asks: [{ p: '2.51', s: dec === '1' ? '0.4' : '0' }] });
+      }
+      if (url.includes('/insuranceBalance')) {
+        return Response.json({ symbols: ['BTWUSDT'], assets: [{ asset: 'USDT', marginBalance: '1000', updateTime: virtualNow }] });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch,
+  });
+  t.after(() => pools.stop());
+
+  const pool = await settled(pools, 'GATE_FUTURE_BTW_USDT');
+  // total_size 2.8 / 2 * 100 * 2.5 = 350；盘口 0.2 * 100 * 2.5 = 50, 0.4 * 100 * 2.51 = 100.4
+  assert.equal(pool.contractNotional, 350);
+  const btw = pool.contracts!.find(c => c.contract === 'BTW_USDT')!;
+  assert.deepEqual(btw.depth1pct, { bid: 50, ask: 100.4, capped: true });
+
+  await pools.read(['BINANCE_FUTURE_BTW_USDT']);
+  for (const [url, dec] of seenHeaders) {
+    if (url.includes('gateio.ws/api/v4/futures/')) {
+      assert.equal(dec, '1', `${url} 须携带 X-Gate-Size-Decimal: 1`);
+    } else {
+      assert.equal(dec, null, `${url} 非 Gate 请求不应携带 X-Gate-Size-Decimal`);
+    }
+  }
+});

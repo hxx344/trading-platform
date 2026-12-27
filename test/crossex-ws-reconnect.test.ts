@@ -315,7 +315,7 @@ test('普通 Maker 重连期间原单、账户或任务异常绝不放行下一�
     const job = f.ledger().job!;
     assert.equal(job.done, '0', what);
     if (what !== 'writer') {
-      assert.equal(job.status, ['missing', 'mismatch', 'position', 'open', 'conflict'].includes(what) ? 'review' : 'paused',
+      assert.equal(job.status, ['missing', 'mismatch', 'position', 'open', 'conflict'].includes(what) ? 'review' : what === 'kill' ? 'stopped' : 'paused',
         what + ' ' + job.message);
     }
     if (what === 'kill') assert.match(job.message, /急停/);

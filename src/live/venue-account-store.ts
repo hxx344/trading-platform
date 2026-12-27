@@ -35,14 +35,19 @@ export interface VenueAccountErrorCodes {
   remove: string;
 }
 
+export interface VenueAccountChangeIntent<TTarget = unknown> {
+  readonly action: 'update' | 'remove';
+  readonly target?: TTarget;
+}
+
 export interface VenueAccountBaseOptions<TTarget> {
   dir: string;
   now?: () => number;
   log?: (line: string) => void;
   /** 执行器里已登记的凭据版本：新保存的版本须在它之上（凭据版本不能回退）。 */
   storedVersion?: () => number;
-  /** 更换或移除前调用；账户有未结束任务时抛错（HTTP 409）。 */
-  beforeChange?: () => void;
+  /** 更换或移除前调用；账户有未结束任务或活动规则跨 UID 换绑/删号时抛错（HTTP 409）。 */
+  beforeChange?: (intent?: VenueAccountChangeIntent<TTarget>) => void;
   /** 把账户登记到执行器或从中移除。不会在连接器的同步路径里被调用。 */
   onChange?: (target: TTarget) => void;
 }
@@ -311,7 +316,7 @@ export function createVenueAccountStore<
           if (now() - lastSave < saveIntervalMs) throw new ContractError(429, codes.rate, '保存过于频繁，请稍后再试');
           lastSave = now();
           refresh();
-          beforeChange?.();
+          beforeChange?.({ action: 'update' });
           const verifying = new AbortController(), timer = setTimeout(() => verifying.abort(), VERIFY_TIMEOUT_MS);
           let verified: TVerified;
           try { verified = await verifyInput(input, verifying.signal); }
@@ -327,10 +332,11 @@ export function createVenueAccountStore<
           refresh();
           const credentialVersion = Math.max(epoch, state?.credentialVersion ?? 0, storedVersion?.() ?? 0) + 1;
           const next = buildSaved(input, verified, credentialVersion, new Date(now()).toISOString());
+          const nextTarget = toTarget(next);
           saving = true;
           try {
-            // 改名前再核对一次占用：核对凭据期间可能有任务开始。
-            seen = await writeAccountFile(file, serialize(next), seen, codes.changed, venueName, () => beforeChange?.());
+            // 改名前再核对一次占用（含已解析出的新 UID / 账户模式）：核对凭据期间可能有任务或规则开始，跨 UID 换绑在此拦截不落盘。
+            seen = await writeAccountFile(file, serialize(next), seen, codes.changed, venueName, () => beforeChange?.({ action: 'update', target: nextTarget }));
             state = next; problem = ''; retryRead = false; epoch = credentialVersion; unsaved = false; flushWarned = false;
           } finally { saving = false; }
           log(formatSavedLog(next, verified));
@@ -345,7 +351,7 @@ export function createVenueAccountStore<
       return serial(async () => {
         exactSecretKeys(body, []);
         refresh();
-        beforeChange?.();
+        beforeChange?.({ action: 'remove' });
         saving = true;
         try {
           if (identityOf(file) !== seen) throw new ContractError(409, codes.changed, `${venueName} 账户文件在移除前被改动，未删除；请刷新后重试`);

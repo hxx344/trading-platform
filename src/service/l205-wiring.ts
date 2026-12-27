@@ -39,6 +39,7 @@ export type L205ExDivSource = Pick<
 export interface L205WiringSources {
   readonly executorDb: () => DatabaseSync | undefined;
   readonly oil: () => OilRuntime | undefined;
+  readonly configuredOilAccounts?: () => readonly AccountBinding[] | undefined;
   readonly oilRules: () => OilRulesRuntime | undefined;
   readonly oilBinanceBinding: () => AccountBinding | undefined;
   readonly platformOkxAccountKey?: () => string | null | undefined;
@@ -263,18 +264,41 @@ function readAccountKeys(db: DatabaseSync): Map<string, string> {
 interface ParsedNativeRule {
   symbol: string;
   venues: readonly string[] | 'all';
+  accountKeysByVenue: ReadonlyMap<string, ReadonlySet<string>>;
+  principalAccounts: readonly L205AffectedAccount[];
 }
 
 function parseNativeRuleRow(json: string): ParsedNativeRule {
   const parsed = JSON.parse(json) as {
     ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
     pair?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
+    principals?: readonly { accountKey?: unknown }[];
     symbol?: unknown;
   };
   const source = parsed.ticket ?? parsed.pair;
   const venues: readonly string[] | 'all' = source
     ? [source.longVenue, source.shortVenue].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(normalizeL205Venue)
     : 'all';
+  const accountKeysByVenue = new Map<string, Set<string>>();
+  const principalAccounts: L205AffectedAccount[] = [];
+  if (Array.isArray(parsed.principals)) {
+    for (const p of parsed.principals) {
+      if (typeof p?.accountKey !== 'string' || !p.accountKey.trim()) continue;
+      const head = p.accountKey.split(':')[0]?.trim() ?? '';
+      const pVenue = normalizeL205Venue(head);
+      if (!pVenue || pVenue === '*') continue;
+      const normAcc = normalizeL205AccountKey(pVenue, p.accountKey);
+      let bucket = accountKeysByVenue.get(pVenue);
+      if (!bucket) {
+        bucket = new Set<string>();
+        accountKeysByVenue.set(pVenue, bucket);
+      }
+      if (!bucket.has(normAcc)) {
+        bucket.add(normAcc);
+        principalAccounts.push({ venue: pVenue, accountKey: normAcc });
+      }
+    }
+  }
   const rawSym = typeof source?.symbol === 'string'
     ? source.symbol.trim().toUpperCase()
     : typeof parsed.symbol === 'string'
@@ -283,7 +307,7 @@ function parseNativeRuleRow(json: string): ParsedNativeRule {
   if (!rawSym) {
     throw new Error('native_spread_rules 存在缺少 symbol 的活动规则（L205 fail-closed）');
   }
-  return { symbol: normalizeL205Symbol(rawSym), venues };
+  return { symbol: normalizeL205Symbol(rawSym), venues, accountKeysByVenue, principalAccounts };
 }
 
 interface OilRulesViewShape {
@@ -316,9 +340,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     return normalizeL205AccountKey(venue, `${venue}:${env}:${trimmed}`);
   };
 
+  const allOilAccounts = (): readonly AccountBinding[] =>
+    sources.oil()?.config.accounts ?? sources.configuredOilAccounts?.() ?? [];
+
   const oilAccountKeyForVenue = (venue: string): string => {
     const normVenue = normalizeL205Venue(venue);
-    const oilBinding = sources.oil()?.config.accounts.find(a => normalizeL205Venue(a.venue) === normVenue);
+    const oilBinding = allOilAccounts().find(a => normalizeL205Venue(a.venue) === normVenue);
     if (oilBinding) return accountKey(oilBinding);
     if (normVenue === 'binance') {
       const bn = sources.oilBinanceBinding();
@@ -368,7 +395,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     coversModules: ['oil', 'hynix', 'goldoil'],
     scopedAccounts(): L205AffectedAccount[] {
       const out: L205AffectedAccount[] = [];
-      for (const acc of sources.oil()?.config.accounts ?? []) {
+      for (const acc of allOilAccounts()) {
         out.push({ venue: acc.venue, accountKey: accountKey(acc) });
       }
       const oilBin = sources.oilBinanceBinding();
@@ -491,8 +518,28 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       const db = sources.executorDb();
       if (!db) return [];
       const out: L205AffectedAccount[] = [];
-      for (const [venue, accKey] of readAccountKeys(db)) {
+      const seen = new Set<string>();
+      const push = (venue: string, accKey: string): void => {
+        const k = `${venue}|${accKey}`;
+        if (seen.has(k)) return;
+        seen.add(k);
         out.push({ venue, accountKey: accKey });
+      };
+      for (const [venue, accKey] of readAccountKeys(db)) {
+        push(venue, accKey);
+      }
+      if (hasTable(db, 'native_spread_rules')) {
+        try {
+          const cache = stmtCacheFor(db);
+          cache.nativeRules ??= db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0');
+          for (const row of cache.nativeRules.all() as Record<string, unknown>[]) {
+            if (typeof row.json !== 'string') continue;
+            const parsed = parseNativeRuleRow(row.json);
+            for (const acc of parsed.principalAccounts) push(acc.venue, acc.accountKey);
+          }
+        } catch {
+          // read() 阶段将按 fail-closed 上报损坏记录
+        }
       }
       return out;
     },
@@ -534,16 +581,25 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
             throw new Error('native_spread_rules 含非字符串记录（L205 fail-closed）');
           }
           const rule = parseNativeRuleRow(row.json);
-          const venues = rule.venues === 'all' ? ['*'] : rule.venues;
+          const venues = rule.venues === 'all'
+            ? ['*']
+            : [...new Set([...rule.venues, ...rule.accountKeysByVenue.keys()])];
           for (const venue of venues) {
-            const accKey = venue === '*' ? '*' : (accountsByVenue.get(venue) ?? oilAccountKeyForVenue(venue));
-            claims.push({
-              venue,
-              accountKey: accKey,
-              symbol: rule.symbol,
-              kind: 'rule',
-              reason: `原生跨所套利活动规则占用（同 ${venue} 账户 L205 隔离）`,
-            });
+            const principalKeys = venue === '*' ? undefined : rule.accountKeysByVenue.get(venue);
+            const accKeys = venue === '*'
+              ? ['*']
+              : (principalKeys && principalKeys.size > 0
+                  ? [...principalKeys]
+                  : [accountsByVenue.get(venue) ?? oilAccountKeyForVenue(venue)]);
+            for (const accKey of accKeys) {
+              claims.push({
+                venue,
+                accountKey: accKey,
+                symbol: rule.symbol,
+                kind: 'rule',
+                reason: `原生跨所套利活动规则占用（同 ${venue} 账户 L205 隔离）`,
+              });
+            }
           }
         }
       }
@@ -652,6 +708,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       const claims: L205Claim[] = [];
       const degradedErrors: string[] = [];
       const affectedAccounts: L205AffectedAccount[] = [];
+      const subStatuses: NonNullable<L205ProviderReading['subStatuses']>[number][] = [];
       const seenAffected = new Set<string>();
       const pushAffected = (venue: string, accKey: string): void => {
         const dedup = `${venue}|${accKey}`;
@@ -661,30 +718,52 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       };
 
       if (exdiv.degradedReason !== null) {
-        degradedErrors.push(`除息套利状态库不可用（fail-closed）：${exdiv.degradedReason}`);
+        const mainErr = `除息套利状态库不可用（fail-closed）：${exdiv.degradedReason}`;
+        degradedErrors.push(mainErr);
+        const mainAffected: L205AffectedAccount[] = mainUsesOilBinance
+          ? [{ venue: 'binance', accountKey: oilBinKey }]
+          : [{ venue: 'hl-xyz', accountKey: '*' }];
+        for (const item of mainAffected) pushAffected(item.venue, item.accountKey);
+        subStatuses.push({
+          subOwner: 'exdiv-arb',
+          status: 'degraded',
+          error: mainErr,
+          affectedAccounts: mainAffected,
+        });
+      } else {
+        subStatuses.push({ subOwner: 'exdiv-arb', status: 'ok', affectedAccounts: [] });
         if (mainUsesOilBinance) {
-          pushAffected('binance', oilBinKey);
-        } else {
-          pushAffected('hl-xyz', '*');
-        }
-      } else if (mainUsesOilBinance) {
-        for (const sym of exdiv.busySymbols()) {
-          claims.push({
-            venue: 'binance',
-            accountKey: oilBinKey,
-            symbol: sym,
-            kind: 'position',
-            reason: `${normalizeL205Symbol(sym, 'binance')} 正在「除息套利」中使用同一 Binance 账户持仓或待核对异常（L205 隔离）`,
-          });
+          for (const sym of exdiv.busySymbols()) {
+            claims.push({
+              subOwner: 'exdiv-arb',
+              venue: 'binance',
+              accountKey: oilBinKey,
+              symbol: sym,
+              kind: 'position',
+              reason: `${normalizeL205Symbol(sym, 'binance')} 正在「除息套利」中使用同一 Binance 账户持仓或待核对异常（L205 隔离）`,
+            });
+          }
         }
       }
 
       if (exdiv.bitgetKoruDegradedReason) {
-        degradedErrors.push(`除息套利 Bitget 50× 四腿状态库不可用（fail-closed）：${exdiv.bitgetKoruDegradedReason}`);
+        const bkErr = `除息套利 Bitget 50× 四腿状态库不可用（fail-closed）：${exdiv.bitgetKoruDegradedReason}`;
+        degradedErrors.push(bkErr);
         // 状态库不可读时无法确认原配置来源，按 bitget/binance/okx 通配保护共享账户且不波及其他场所
-        pushAffected('bitget', '*');
-        pushAffected('binance', '*');
-        pushAffected('okx', '*');
+        const bkAffected: L205AffectedAccount[] = [
+          { venue: 'bitget', accountKey: '*' },
+          { venue: 'binance', accountKey: '*' },
+          { venue: 'okx', accountKey: '*' },
+        ];
+        for (const item of bkAffected) pushAffected(item.venue, item.accountKey);
+        subStatuses.push({
+          subOwner: 'exdiv-bitget-koru',
+          status: 'degraded',
+          error: bkErr,
+          affectedAccounts: bkAffected,
+        });
+      } else {
+        subStatuses.push({ subOwner: 'exdiv-bitget-koru', status: 'ok', affectedAccounts: [] });
       }
       const seenClaimKeys = new Set<string>();
       for (const claim of exdiv.bitgetKoruL205Claims?.() ?? []) {
@@ -696,10 +775,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           : (claim.inFlight || claim.attention || claim.owning ? ['*'] : []);
         for (const sym of syms) {
           const normSym = normalizeL205Symbol(sym, claim.venue);
-          const dedupKey = `${claim.venue}|${accKey}|${normSym}`;
+          const dedupKey = `exdiv-bitget-koru|${claim.venue}|${accKey}|${normSym}`;
           if (seenClaimKeys.has(dedupKey)) continue;
           seenClaimKeys.add(dedupKey);
           claims.push({
+            subOwner: 'exdiv-bitget-koru',
             venue: claim.venue,
             accountKey: accKey,
             symbol: sym,
@@ -714,10 +794,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           status: 'degraded',
           error: degradedErrors.join('；'),
           affectedAccounts,
+          subStatuses,
           claims,
         };
       }
-      return { status: 'ok', claims };
+      return { status: 'ok', subStatuses, claims };
     },
   });
 
@@ -899,13 +980,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         ? leg.notionalUsd
         : request.notionalUsd;
       const existing = seenIdx.get(k);
-      if (existing !== undefined) {
-        if (leg.notionalUsd !== undefined && leg.notionalUsd !== request.notionalUsd) {
-          // 四腿预览若两笔同所子计划落在同账户，累加对应账户实际承担额（避免单计划两腿重复累加）
-          continue;
-        }
-        continue;
-      }
+      if (existing !== undefined) continue;
       seenIdx.set(k, uniqueLegs.length);
       uniqueLegs.push({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol, notionalUsd: legUsd });
     }
@@ -981,7 +1056,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     const binKey = oilBin ? accountKey(oilBin) : '*';
     const conflicts: string[] = [];
     for (const sym of symbols) {
-      const check = arbiter.checkSymbolConflict('exdiv-arb', 'binance', binKey, sym, { action });
+      const check = arbiter.checkSymbolConflict('exdiv-arb', 'binance', binKey, sym, { action, subOwner: 'exdiv-arb' });
       if (!check.ok && check.reason) {
         conflicts.push(check.reason);
       }
@@ -1025,7 +1100,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     const acc = bitgetKoruAccountKey(params.venue, params.uid || '*', params.environment);
     const conflicts: string[] = [];
     for (const sym of params.symbols) {
-      const check = arbiter.checkSymbolConflict('exdiv-arb', params.venue, acc, sym, { action: 'open' });
+      const check = arbiter.checkSymbolConflict('exdiv-arb', params.venue, acc, sym, { action: 'open', subOwner: 'exdiv-bitget-koru' });
       if (!check.ok && check.reason) {
         conflicts.push(check.reason);
       }

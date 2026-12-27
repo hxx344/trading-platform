@@ -445,3 +445,13 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - **影响面与改动文件**：`src/native-spread/{rules,details,funding}.ts`、`web/src/native-spread/{NativeSpreadDetails.tsx,native-spread-form.ts,NativeVenueAccount.tsx,native-venue-account.ts}` 及对应单测。零 SQLite 表结构变更。
 - **失败路径与回滚版本**：OKX 合约面值缺失、账户读取失败、连接器不可用与非 4xx 账户写操作均 fail-closed 提示；无持久化迁移，可直接回滚至 `v0.326.1`（`3729d78e`）。
 - **范围外事项**：不改动服务层路由装配、其他策略模块及浏览器端外部 API 契约。
+
+## 2026-12 活动规则账户归属保护、同 UID 轮换与读路径加速（R3，回滚版本 `v0.392.2`）
+
+- **用户可见行为**：
+  - 当 `native_spread_rules` 存在未结束规则（`ended = 0`，含 `holding` / `waiting` / `review` 阶段合约锁已释放）时，移除该场所账户或切换至不同 UID / 账户模式将被拦截并返回 `409 account_busy`，防止活动规则持仓失去 L205 隔离与 ADL 基线保护。
+  - 在无在途合约锁（`locks`）时，允许同一 `(venue, environment, accountId, accountMode)` 进行同 UID API Key / 会话轮换（`credentialVersion` 单调递增），规则后续分批与自动平仓采纳新凭据版本而不误抛 `native_binding` 卡入 `review`。
+  - 平台 L205 与本地 L205 读取器优先按 `rule.principals[].accountKey` 锁定规则实际持仓账户，ADL 巡检亦保留并纳管活动规则持仓对的基线。
+- **影响面与待改文件**：`src/service/{native-accounts-assembly,l205-wiring,local-l205}.ts`、`src/live/venue-account-store.ts`、`src/legs/executor.ts`、`src/native-spread/{rules,adl-guard}.ts` 及 `test/{native-*,l205-*,executor*}.test.ts`。零 `executor-live.sqlite` 表结构迁移。
+- **失败路径与回滚版本**：`native_spread_rules` 记录损坏或缺少标识时按 L205 fail-closed 阻断换绑/删号与跨模块同账户开仓；凭据版本回退、跨 UID 换绑或在途锁占用均返回 409；零 schema 变更，可无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
+- **范围外事项**：不修改 `src/store.ts`、前端 `web/src/*` 及 `scripts/test.ts`。

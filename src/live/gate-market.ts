@@ -10,6 +10,7 @@ import { ShapeError, cacheBounded, cashAmount, list, record } from './values.ts'
 
 export const GATE_HOST = 'https://api.gateio.ws';
 export const GATE_FUTURES_PREFIX = '/api/v4/futures/usdt';
+export const GATE_SIZE_HEADERS = { 'X-Gate-Size-Decimal': '1' } as const;
 /** Gate 的 EDGE_USDT 对应 Definitive（Base），与别所 edgeX 不是同一标的，排除原生跨所。 */
 const ISOLATED_CRYPTO_BASES = new Set(['EDGE']);
 const GATE_CONTRACT_NAME = /^[A-Z0-9]{1,32}_USDT$/;
@@ -54,12 +55,6 @@ export function gateDecimal(value: unknown, name: string, sign: 'positive' | 'no
 
 const optionalGateDecimal = (value: unknown, name: string, sign: 'positive' | 'nonnegative' | 'any' = 'positive'): string | null =>
   value === undefined || value === null || value === '' ? null : gateDecimal(value, name, sign);
-
-function positiveIntegerString(value: unknown, name: string): string {
-  const text = gateDecimal(value, name, 'positive');
-  if (!/^\d+$/.test(text)) throw new ShapeError(`${name}须为正整数`);
-  return text;
-}
 
 /** Gate `funding_interval` 为秒；能整除 3600 且在 1–24 小时之间时返回正整数小时，否则返回 null（不猜默认值）。 */
 export function parseGateFundingIntervalHours(value: unknown): number | null {
@@ -148,9 +143,9 @@ export function gateSpecOf(symbol: string, row: Record<string, unknown>, receive
   }
   const quantoMultiplier = gateDecimal(row.quanto_multiplier, '合约乘数', 'positive');
   const tickSize = gateDecimal(row.order_price_round, '价格步长', 'positive');
-  const minContracts = positiveIntegerString(row.order_size_min, '最小下单张数');
-  const maxContracts = positiveIntegerString(row.order_size_max, '最大下单张数');
-  if (BigInt(minContracts) > BigInt(maxContracts)) throw new ShapeError('合约张数上下限不一致');
+  const minContracts = gateDecimal(row.order_size_min, '最小下单张数', 'positive');
+  const maxContracts = gateDecimal(row.order_size_max, '最大下单张数', 'positive');
+  if (cmp(minContracts, maxContracts) > 0) throw new ShapeError('合约张数上下限不一致');
   const minQuantity = mul(minContracts, quantoMultiplier);
   const maxQuantity = mul(maxContracts, quantoMultiplier);
   if (cmp(minQuantity, '0') <= 0 || cmp(minQuantity, maxQuantity) > 0) throw new ShapeError('合约数量规则不一致');
@@ -255,7 +250,7 @@ export function createGateMarket(options: GateMarketOptions = {}) {
     const reply = await exchange(
       fetchImpl,
       timeoutMs,
-      { url, method: 'GET', headers: { Accept: 'application/json' }, allowUnparsed: true, maxBytes, ...(idKeys ? { idKeys } : {}) },
+      { url, method: 'GET', headers: { Accept: 'application/json', ...GATE_SIZE_HEADERS }, allowUnparsed: true, maxBytes, ...(idKeys ? { idKeys } : {}) },
       { signal },
     );
     if (reply.status !== 200) {

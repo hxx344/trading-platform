@@ -77,7 +77,7 @@ const CHILD_STATES = [2, 3, 4, 5, 6, 7] as const;
  * other code stay uncertain for a write.
  */
 const KNOWN_REJECTIONS = new Set([
-  10001, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10017, 10024, 10027, 10028, 100029,
+  10001, 10003, 10004, 10005, 10007, 10008, 10009, 10010, 10017, 10024, 10027, 100029,
   110003, 110004, 110007, 110009, 110012, 110016, 110017, 110020, 110021, 110022, 110032, 110094,
   60063, 60064, 60066, 60067, 60069, 60070, 60075, 60077, 60078, 60079, 60081,
 ]);
@@ -92,6 +92,7 @@ const LEDGER_MAX_PAGES = 200;
 const LEDGER_TYPES = new Set(['SETTLEMENT', 'TRADE', 'LIQUIDATION', 'ADL']);
 const BASE_COINS: Record<string, string> = { BZUSDT: 'BZ', CLUSDT: 'CL' };
 
+const GATEWAY_UNCERTAIN_STATUS = new Set([403, 408, 418, 429]);
 type Mode = 'one-way' | 'hedge';
 type Failure = { kind: 'timestamp' | 'rejected' | 'unknown'; message: string; code?: number };
 function classify(reply: HttpReply): Failure | null {
@@ -100,7 +101,7 @@ function classify(reply: HttpReply): Failure | null {
   if (reply.status >= 200 && reply.status < 300 && code === 0) return null;
   const text = (data as { retMsg?: unknown } | null)?.retMsg;
   const message = `Bybit HTTP ${reply.status}${code === undefined ? '' : ` 错误码 ${code}`}${typeof text === 'string' ? `：${text.slice(0, 120)}` : ''}`;
-  if (reply.status >= 500 || code === undefined) return { kind: 'unknown', message };
+  if (reply.status >= 500 || GATEWAY_UNCERTAIN_STATUS.has(reply.status) || code === undefined) return { kind: 'unknown', message };
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
 }
@@ -703,6 +704,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+      const startedAt = now();
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const accountId = await readIdentity(binding, signal);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>(), seenStrategies = new Set<string>();
@@ -735,7 +737,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         positionModes[symbol] = read.mode;
         positions.push(...read.positions);
       }
-      return { venue: 'bybit', accountId, positionModes, positions, openOrders, receivedAt: now() };
+      return { venue: 'bybit', accountId, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, ackOnly, positionMode }: PlaceOptions): Promise<OrderReport> {

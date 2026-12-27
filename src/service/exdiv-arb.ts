@@ -301,19 +301,22 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
   let loopDone: Promise<void> | null = null;
   let closed = false;
 
+  const hasConfiguredOilBinance = () => Boolean(oilBinanceLoader?.load() || options.oilBinanceBinding);
+  const hasConfiguredOilOkx = () => Boolean(oilOkxLoader?.load() || options.oilOkxBinding);
+
   const currentClaims = (): BitgetKoruL205Claim[] => {
     if (bitgetKoru) return bitgetKoru.l205Claims();
     if (bitgetKoruDegradedReason !== null) {
       const degradedClaims: BitgetKoruL205Claim[] = [];
-      const oilBin = oilBinanceLoader?.load() ?? null;
+      const oilBinUid = oilBinanceLoader?.load()?.uid ?? options.oilBinanceBinding?.accountId ?? null;
       const nativeBin = options.nativeBinance?.load() ?? null;
-      const oilOkxSnap = oilOkxLoader?.load() ?? null;
+      const oilOkxUid = oilOkxLoader?.load()?.uid ?? options.oilOkxBinding?.accountId ?? null;
       const nativeOkxSnap = options.nativeOkx?.load() ?? null;
       const nativeBgSnap = options.nativeBitget?.load() ?? null;
       if (nativeBgSnap) degradedClaims.push({ venue: 'bitget', uid: nativeBgSnap.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
-      if (oilBin) degradedClaims.push({ venue: 'binance', uid: oilBin.uid ?? '*', accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (oilBinUid) degradedClaims.push({ venue: 'binance', uid: oilBinUid, accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
       if (nativeBin) degradedClaims.push({ venue: 'binance', uid: nativeBin.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
-      if (oilOkxSnap) degradedClaims.push({ venue: 'okx', uid: oilOkxSnap.uid ?? '*', accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
+      if (oilOkxUid) degradedClaims.push({ venue: 'okx', uid: oilOkxUid, accountSource: 'oil', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
       if (nativeOkxSnap) degradedClaims.push({ venue: 'okx', uid: nativeOkxSnap.uid ?? '*', accountSource: 'native', symbols: ['*'], inFlight: false, attention: true, owning: true, qtyBySymbol: {} });
       return degradedClaims;
     }
@@ -374,13 +377,13 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     },
     engineUsesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding)),
     usesOilBinance: () => (engine ? engine.usesOilBinance() : Boolean(options.oilBinanceBinding))
-      || (bitgetKoru ? bitgetKoru.usesOilBinance() : (bitgetKoruDegradedReason !== null && Boolean(oilBinanceLoader?.load()))),
-    usesOilOkx: () => (legacyBlocker !== null && Boolean(oilOkxLoader || options.oilOkxBinding))
-      || (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && Boolean(oilOkxLoader?.load()))),
+      || (bitgetKoru ? bitgetKoru.usesOilBinance() : (bitgetKoruDegradedReason !== null && hasConfiguredOilBinance())),
+    usesOilOkx: () => (legacyBlocker !== null && hasConfiguredOilOkx())
+      || (bitgetKoru ? bitgetKoru.usesOilOkx() : (bitgetKoruDegradedReason !== null && hasConfiguredOilOkx())),
     busySymbols: () => (engine ? engine.busyBinanceSymbols() : new Set<string>()),
     oilSwitchBlockers(): string[] {
       const blockers: string[] = [];
-      if (legacyBlocker && (oilOkxLoader || options.oilOkxBinding)) blockers.push(legacyBlocker);
+      if (legacyBlocker && hasConfiguredOilOkx()) blockers.push(legacyBlocker);
       if (engine) {
         blockers.push(...engine.oilSwitchBlockers());
       } else if (degradedReason !== null && options.oilBinanceBinding) {
@@ -397,10 +400,10 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
           blockers.push('除息套利（Bitget 50× 四腿）正在使用主服务托管 OKX 账户且存在持仓或未结束任务，请先平仓或核清');
         }
       } else if (bitgetKoruDegradedReason !== null) {
-        if (oilBinanceLoader?.load()) {
+        if (hasConfiguredOilBinance()) {
           blockers.push(`除息套利 Bitget 四腿状态库不可用（${bitgetKoruDegradedReason}），暂无法确认是否占用主服务 Binance`);
         }
-        if (oilOkxLoader?.load()) {
+        if (hasConfiguredOilOkx()) {
           blockers.push(`除息套利 Bitget 四腿状态库不可用（${bitgetKoruDegradedReason}），暂无法确认是否占用主服务 OKX`);
         }
       }

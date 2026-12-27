@@ -44,6 +44,7 @@ import {
 import {
   GATE_FUTURES_PREFIX,
   GATE_HOST,
+  GATE_SIZE_HEADERS,
   createGateMarket,
   gateDecimal,
   gateInstrument,
@@ -200,15 +201,16 @@ const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide
 
 const absolute = (value: string): string => (cmp(value, '0') < 0 ? sub('0', value) : value);
 
-function parseSignedInteger(value: unknown, name: string): bigint {
+/** 解析有符号十进制张数（支持 `X-Gate-Size-Decimal: 1` 字符串小数张与整张数值），返回定点 18 位小数整数（L208）。 */
+function parseSignedContracts(value: unknown, name: string): bigint {
   if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value)) throw new ShapeError(`${name}须为安全整数`);
-    return BigInt(value);
+    if (!Number.isFinite(value)) throw new ShapeError(`${name}须为有限十进制数`);
+    return units(gateDecimal(value, name, 'any'));
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (!/^-?\d{1,30}$/.test(trimmed)) throw new ShapeError(`${name}须为整数`);
-    return BigInt(trimmed);
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) throw new ShapeError(`${name}须为十进制张数`);
+    return units(gateDecimal(trimmed, name, 'any'));
   }
   throw new ShapeError(`${name}缺失或无效`);
 }
@@ -317,6 +319,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       const ts = String(Math.floor(now() / 1000));
       headers = {
         Accept: 'application/json',
+        ...GATE_SIZE_HEADERS,
         ...(body !== '' ? { 'Content-Type': 'application/json' } : {}),
         ...gateAuthHeaders(key, { method, path, query, body, timestamp: ts }),
       };
@@ -378,7 +381,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         const tradeId = identifier(row.id, '成交编号');
         if (seen.has(tradeId)) throw new ShapeError('成交编号重复');
         seen.add(tradeId);
-        const signedContracts = parseSignedInteger(row.size, '成交张数');
+        const signedContracts = parseSignedContracts(row.size, '成交张数');
         if (signedContracts === 0n) throw new ShapeError('成交张数为零');
         const tradeSide: 'buy' | 'sell' = signedContracts > 0n ? 'buy' : 'sell';
         if (tradeSide !== side) throw new ShapeError('成交明细的方向与委托不一致');
@@ -429,22 +432,24 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       checkOrderOwner(id, row.text, byId ? remoteId : null, encodedText, kind, GATE_TEXT_PATTERN);
       if (row.text !== encodedText) throw new ShapeError('委托的客户订单号与请求不一致');
 
-      const sizeContracts = parseSignedInteger(row.size, '委托张数');
+      const sizeContracts = parseSignedContracts(row.size, '委托张数');
       if (sizeContracts === 0n) throw new ShapeError('委托张数为零');
       const orderSide: 'buy' | 'sell' = sizeContracts > 0n ? 'buy' : 'sell';
       if (orderSide !== request.side) throw new ShapeError('委托方向与请求不一致');
       const absSizeContracts = sizeContracts > 0n ? sizeContracts : -sizeContracts;
-      const quantity = mul(String(absSizeContracts), spec.quantityStep);
+      const quantity = mul(fromUnits(absSizeContracts), spec.quantityStep);
+      if (cmp(quantity, '0') <= 0) throw new ShapeError('委托数量无效');
       if (cmp(quantity, request.quantity) !== 0) throw new ShapeError('委托数量与请求不一致');
 
-      const leftContracts = parseSignedInteger(row.left, '剩余张数');
+      const leftContracts = parseSignedContracts(row.left, '剩余张数');
       if (leftContracts !== 0n && (leftContracts > 0n) !== (sizeContracts > 0n)) {
         throw new ShapeError('剩余张数方向与委托不一致');
       }
       const absLeftContracts = leftContracts > 0n ? leftContracts : -leftContracts;
       if (absLeftContracts > absSizeContracts) throw new ShapeError('剩余张数超过委托张数');
       const filledContracts = absSizeContracts - absLeftContracts;
-      const filledQuantity = filledContracts === 0n ? '0' : mul(String(filledContracts), spec.quantityStep);
+      const filledQuantity = filledContracts === 0n ? '0' : mul(fromUnits(filledContracts), spec.quantityStep);
+      if (filledContracts > 0n && cmp(filledQuantity, '0') <= 0) throw new ShapeError('成交数量无效');
 
       if (row.is_reduce_only !== undefined && row.is_reduce_only !== request.reduceOnly) {
         throw new ShapeError('委托的只减仓标记与请求不一致');
@@ -671,13 +676,14 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           if (row.mode === 'dual_long' || row.mode === 'dual_short') {
             throw new VenueError('read-failed', 'Gate 账户是双向持仓，只支持单向持仓');
           }
-          const sizeContracts = parseSignedInteger(row.size, '持仓张数');
+          const sizeContracts = parseSignedContracts(row.size, '持仓张数');
           if (sizeContracts === 0n) continue;
           const meta = catalog.get(row.contract);
           if (!meta) throw new ShapeError(`缺少合约 ${row.contract} 的规格信息`);
           const contractSize = gateDecimal(meta.quanto_multiplier, '合约乘数', 'positive');
-          const absContracts = sizeContracts > 0n ? sizeContracts : -sizeContracts;
-          const quantity = mul(String(absContracts), contractSize);
+          const absContracts = fromUnits(sizeContracts > 0n ? sizeContracts : -sizeContracts);
+          const quantity = mul(absContracts, contractSize);
+          if (cmp(quantity, '0') <= 0) throw new ShapeError('持仓数量无效');
           if (seenPositions.has(symbol)) throw new ShapeError('同一合约的持仓重复');
           seenPositions.add(symbol);
           positions.push({ symbol, side: sizeContracts > 0n ? 'long' : 'short', quantity });
@@ -737,7 +743,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
 
       const body = {
         contract: spec.venueSymbol,
-        size: signedSize,
+        size: String(signedSize),
         price: request.type === 'market' ? '0' : request.limitPrice!,
         tif: 'ioc',
         reduce_only: request.reduceOnly,
@@ -876,13 +882,13 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           const row = record(item, '持仓');
           if (typeof row.contract !== 'string' || row.contract.trim() === '') throw new ShapeError('持仓合约名无效');
           const venueSymbol = row.contract;
-          const sizeContracts = parseSignedInteger(row.size, '持仓张数');
+          const sizeContracts = parseSignedContracts(row.size, '持仓张数');
           if (sizeContracts === 0n) continue;
           if (row.mode === 'dual_long' || row.mode === 'dual_short') {
             throw new ShapeError('Gate 账户是双向持仓，只支持单向持仓');
           }
           const side: PositionSide = sizeContracts > 0n ? 'long' : 'short';
-          const absContracts = String(sizeContracts > 0n ? sizeContracts : -sizeContracts);
+          const absContracts = fromUnits(sizeContracts > 0n ? sizeContracts : -sizeContracts);
           const verified = verifiedEquityBase('gate', venueSymbol);
           const rawBase = venueSymbol.endsWith('_USDT') && venueSymbol.length > 5 ? venueSymbol.slice(0, -5) : venueSymbol;
           const canonicalBase = verified ?? rawBase;
@@ -898,6 +904,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           }
           const contractSize = gateDecimal(meta.quanto_multiplier, '合约乘数', 'positive');
           const quantity = mul(absContracts, contractSize);
+          if (cmp(quantity, '0') <= 0) throw new ShapeError('持仓数量无效');
 
           let tradableNative = false;
           let resolvedClass: 'crypto' | 'equity' | null = null;

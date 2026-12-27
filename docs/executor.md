@@ -210,3 +210,13 @@ ASTER 配对已在 v0.244.0 下线（[pair-removal.md](pair-removal.md)）。迁
 双腿执行器在获得串行执行权后核对追价策略列表与最新账户，账户时效从本轮读取开始计算，证据缺失、绑定变化或持仓不符时保留未决与合约锁。预留对冲量按两次定点截断反推最小整步，避免长循环。修改 src/legs/executor.ts 和相关测试。原生跨所通过 src/dual-leg/native-portfolio.ts 恢复 Lighter RH 数字资产的规则归属，阻止残腿被手工隐藏。保持唯一写者、按原号恢复、人工确认和既有减险限制。
 
 联动范围见 [CrossEx](crossex.md)、[除息套利](exdiv-arb.md) 与 [页面](frontend.md)。另修复 src/asset/sources/zerion.ts 的跨页重叠（冲突拒绝替换快照）和 src/candle-blocks-server.ts 的乱序增量读取。统一基准按等价输入和缓存状态分别报告，不用耗时倍数替代正确性测试。不变更鉴权、表结构、依赖及服务配置。失败时先暂停自动执行，逐笔核清在途和残腿，保留账本、配置和锁，兼容回退至 v0.345.1，避免重新启用 v0.345.2 的已知缺陷。
+
+## 2026-12 实盘连接器、请求回执与账户归属加固（R3，回滚版本 `v0.392.2`）
+
+- **用户可见行为**：
+  - **过载/限流错误统一归 `uncertain` 严禁换号重发**：Binance（移除 `-1008/-1003/-1015`）、Bybit（移除 `10006/10028`）、OKX（移除 `50011`）将服务端繁忙/限流码及 HTTP `403/408/418/429` 前置判定为 `'unknown'`（写操作转 `VenueError('uncertain')`），强制走原 `clientOrderId` L039 查单恢复，杜绝拥塞行情下换新号双倍下单。
+  - **Gate 小数张合约、Bitget UTA V3 策略单翻页与 Hyperliquid 减险撤单**：`gate` 与 `gate-market` 全路径附加 `'X-Gate-Size-Decimal': '1'` 并按有符号十进制张数乘 `quanto_multiplier` 解析持仓与盘口（L208）；Bitget UTA V3 `unfilled-strategy-orders` 按 `{ list, cursor }` 循环翻页并拦截满页缺游标截断（L093）；Hyperliquid `cancel()` 仅解析 `asset` 序号直发撤单，不因主盘 `BTC l2Book` 失败、合约 `isDelisted` 或缺 `markPx` 阻断撤单（L084）；OKX 显式拒绝 `timeInForce: 'fok'`（抛 `not-sent`），Variational `beforeSend` 保留 `VenueError.reasonCode`，各连接器 `account()` 的 `receivedAt` 统一取请求入口保守时刻（L049/L091）。
+  - **未派发瞬态错误回执清理与动态账户规则保护**：`domain-request-journal` 在 `perform` 未派发且未写回执前遇非确定性错误（如 502/503）时清理 `accepted IS NULL` 占位行，避免 `requestId` 永久死锁 `409 trade_request_pending`；`legs/executor` 的 `registerAccount` / `unregisterAccount` 同步核查 `native_spread_rules WHERE ended = 0`，拦截活动规则下的跨 UID 换绑与删号并放行无锁期同 UID Key 轮换。
+- **影响面与待改文件**：`src/live/{binance,bybit,okx,gate,gate-market,bitget-uta,hyperliquid,hyperliquid-market,variational,lighter,venue-account-store}.ts`、`src/legs/{executor,job-history}.ts`、`src/service/{domain-request-journal,native-accounts-assembly}.ts` 及 `test/{live-*,executor*,native-*}.test.ts`。零 `executor-live.sqlite` 迁移。
+- **失败路径与回滚版本**：已进入派发或回执写入阶段的异常一律保留 `trade_request_pending` / `uncertain` 按原号核对；过载、限流、翻页截断均 fail-closed；零数据库表结构变更，核清在途单后可无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
+- **范围外事项**：不修改 `src/store.ts`、`src/varlighter/*`（独立专项负责）、`web/src/*` 与 `scripts/test.ts`。

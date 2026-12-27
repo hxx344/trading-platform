@@ -8,7 +8,7 @@ import { isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
-import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matchedPairPositions, requireCurrent, requireJobWindow, requireOwned, requirePlan, requireTradingPair } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -405,7 +405,9 @@ async function submitAndWait(
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
         if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
-            book.evidence.pendingAliases?.length || book.evidence.pendingIdentityConflict || book.evidence.pendingConflict) {
+            hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) ||
+            book.evidence.pendingIdentityConflict || book.evidence.pendingConflict) {
+          if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }
         book.update(s => {

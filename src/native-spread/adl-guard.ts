@@ -1367,8 +1367,54 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     if (advanceError !== null) throw advanceError;
   }
 
+  interface ActiveRulePairOwner {
+    pairKey: string;
+    symbol: string;
+    longVenue: Venue;
+    shortVenue: Venue;
+    longAccountKey: string;
+    shortAccountKey: string;
+  }
+
+  function readActiveRulePairOwners(): Map<string, ActiveRulePairOwner[]> {
+    const map = new Map<string, ActiveRulePairOwner[]>();
+    try {
+      const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+      if (!hasRules) return map;
+      const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
+      for (const row of rows) {
+        if (typeof row.json !== 'string') continue;
+        const parsed = JSON.parse(row.json) as {
+          held?: unknown;
+          ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown; firstLegMaker?: unknown; makerLeadSide?: unknown };
+          principals?: readonly { accountKey?: unknown }[];
+        };
+        const t = parsed.ticket;
+        if (!t || typeof t.symbol !== 'string' || typeof t.longVenue !== 'string' || typeof t.shortVenue !== 'string') continue;
+        if (typeof parsed.held === 'string' && cmp(parsed.held, '0') <= 0) continue;
+        if (!Array.isArray(parsed.principals) || parsed.principals.length < 2) continue;
+        const p0 = typeof parsed.principals[0]?.accountKey === 'string' ? parsed.principals[0].accountKey : '';
+        const p1 = typeof parsed.principals[1]?.accountKey === 'string' ? parsed.principals[1].accountKey : '';
+        if (!p0 || !p1) continue;
+        const longVenue = t.longVenue as Venue;
+        const shortVenue = t.shortVenue as Venue;
+        const longAccountKey = p0.startsWith(`${longVenue}:`) ? p0 : (p1.startsWith(`${longVenue}:`) ? p1 : '');
+        const shortAccountKey = p1.startsWith(`${shortVenue}:`) ? p1 : (p0.startsWith(`${shortVenue}:`) ? p0 : '');
+        if (!longAccountKey || !shortAccountKey) continue;
+        const pKey = pairKeyOf(t.symbol, longVenue, shortVenue);
+        const bucket = map.get(pKey) ?? [];
+        bucket.push({ pairKey: pKey, symbol: t.symbol, longVenue, shortVenue, longAccountKey, shortAccountKey });
+        map.set(pKey, bucket);
+      }
+    } catch {
+      // ignore parse errors in auxiliary baseline retention
+    }
+    return map;
+  }
+
   async function inspectBaselines(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!bound.length || bound.some(slot => slot.positions.data === null || slot.positions.error !== null)) return;
+    const ruleOwnersByPair = readActiveRulePairOwners();
 
     type LegRow = {
       venue: Venue;
@@ -1406,7 +1452,13 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const longVenue = longVenueRaw as Venue, shortVenue = shortVenueRaw as Venue;
       const shortSlot = bound.find(s => s.binding.venue === shortVenue && accountKey(s.binding) === prev.shortAccountKey);
       const longSlot = bound.find(s => s.binding.venue === longVenue && accountKey(s.binding) === prev.longAccountKey);
-      if (!shortSlot || !longSlot) { baselines.delete(pKey); continue; }
+      if (!shortSlot || !longSlot) {
+        const ownedByActiveRule = (ruleOwnersByPair.get(pKey) ?? []).some(
+          r => r.shortAccountKey === prev.shortAccountKey && r.longAccountKey === prev.longAccountKey,
+        );
+        if (!ownedByActiveRule) baselines.delete(pKey);
+        continue;
+      }
       const shortRow = (shortSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'short');
       const longRow = (longSlot.positions.data ?? []).find(p => p.tradableNative && p.symbol === symbol && p.side === 'long');
       const curShortQty = shortRow?.quantity ?? '0';
@@ -1476,6 +1528,34 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         });
       } else {
         baselines.delete(pKey);
+      }
+    }
+
+    // 优先按活动 native_spread_rules 的 principals[].accountKey 锚定规则持仓基线（不受同标的跨场所多仓干扰）。
+    for (const [pKey, owners] of ruleOwnersByPair.entries()) {
+      if (baselines.has(pKey)) continue;
+      for (const owner of owners) {
+        const rows = bySymbol.get(owner.symbol) ?? [];
+        const l = rows.find(r => r.side === 'long' && r.venue === owner.longVenue && r.accountKey === owner.longAccountKey);
+        const s = rows.find(r => r.side === 'short' && r.venue === owner.shortVenue && r.accountKey === owner.shortAccountKey);
+        if (!l || !s) continue;
+        const local = hasLocalExecutorActivity(owner.symbol, s.accountKey, l.accountKey);
+        if (local.hasJob || local.hasLock) continue;
+        const effLongQty = subtractManualLong(l.quantity, readManualLongQuantity(l.accountKey, l.venue, owner.symbol));
+        if (cmp(effLongQty, '0') <= 0) continue;
+        baselines.set(pKey, {
+          shortAccountKey: s.accountKey,
+          longAccountKey: l.accountKey,
+          rawShortQuantity: s.quantity,
+          rawLongQuantity: l.quantity,
+          pairedQuantity: min(s.quantity, effLongQty),
+          longQuantity: effLongQty,
+          shortUnrealizedPnl: s.unrealizedPnl,
+          shortEntryPrice: s.entryPrice,
+          shortMarkPrice: s.markPrice,
+          observedAt: now(),
+        });
+        break;
       }
     }
 

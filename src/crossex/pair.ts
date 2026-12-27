@@ -73,11 +73,20 @@ export function lighterModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?
 
 export const READ_ONLY_MARKET = '仅供查看行情，未开放交易';
 
-export function supportsQuote({ venue, quote }: ParsedSymbol) {
-  if (venue === 'DERIBIT' || venue === 'LIGHTER') return quote === 'USDC';
-  if (venue === 'KRAKEN') return quote === 'USD';
-  if (venue === 'ASTER') return quote === 'USDT';
-  return true;
+const VENUE_QUOTES: Readonly<Record<Venue, ReadonlySet<string>>> = {
+  GATE: new Set(['USDT', 'USDC']),
+  BINANCE: new Set(['USDT', 'USDC']),
+  OKX: new Set(['USDT', 'USDC']),
+  BYBIT: new Set(['USDT', 'USDC']),
+  HYPERLIQUID: new Set(['USDC']),
+  DERIBIT: new Set(['USDC']),
+  LIGHTER: new Set(['USDC']),
+  ASTER: new Set(['USDT']),
+  KRAKEN: new Set(['USD']),
+};
+
+export function supportsQuote({ venue, quote }: ParsedSymbol): boolean {
+  return VENUE_QUOTES[venue]?.has(quote) === true;
 }
 
 export const isHyperliquidTag = (tag: unknown): tag is '' | 'xyz' | 'para' | 'io' =>

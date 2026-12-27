@@ -858,8 +858,29 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const accountFor = (venue: Venue): AccountRow | undefined => db.prepare('SELECT * FROM accounts WHERE venue = ? AND environment = ?').get(venue, environment) as AccountRow | undefined;
   const bindingOf = (row: AccountRow): AccountBinding => ({ venue: row.venue, environment: row.environment, accountId: row.account_id, accountMode: row.account_mode, credentialVersion: row.credential_version });
   const lockedBy = (key: string): boolean => !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(key.length + 1, `${key}:`);
+  const activeRuleUsesAccount = (venue: Venue, key: string): boolean => {
+    const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
+    if (!hasRules) return false;
+    const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
+    for (const row of rows) {
+      if (typeof row.json !== 'string') return true;
+      try {
+        const parsed = JSON.parse(row.json) as {
+          ticket?: { longVenue?: unknown; shortVenue?: unknown };
+          pair?: { longVenue?: unknown; shortVenue?: unknown };
+          principals?: readonly { accountKey?: unknown }[];
+        };
+        if (Array.isArray(parsed.principals) && parsed.principals.some(p => p?.accountKey === key)) return true;
+        const src = parsed.ticket ?? parsed.pair;
+        if (!src || src.longVenue === venue || src.shortVenue === venue) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  /** Binds a verified principal. Rotation keeps the account key; changing principal needs no unfinished job on the old one. */
+  /** Binds a verified principal. Rotation keeps the account key; changing principal/mode needs no unfinished job or active rule on the old one. */
   function registerAccount(input: unknown): { accountKey: string; credentialVersion: number } {
     const binding = parseBinding(input);
     if (binding.environment !== environment) reject('environment', '账户环境与执行器环境不一致', 409);
@@ -870,6 +891,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (binding.credentialVersion === current.credential_version && binding.accountMode === current.account_mode) return { accountKey: key, credentialVersion: binding.credentialVersion };
       }
       if (current && lockedBy(current.account_key)) reject('account_busy', '该账户有未结束任务，先完成核对再更换连接', 409);
+      if (current && (current.account_id !== binding.accountId || current.account_mode !== binding.accountMode) && activeRuleUsesAccount(binding.venue, current.account_key)) {
+        reject('account_busy', '该账户仍有未结束的原生跨所规则，先平仓并停止规则再更换账号或账户模式', 409);
+      }
       if (current && current.account_key !== key) db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       db.prepare(`INSERT INTO accounts(account_key, venue, environment, account_id, account_mode, credential_version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_key) DO UPDATE SET account_mode = excluded.account_mode, credential_version = excluded.credential_version, updated_at = excluded.updated_at`)
@@ -880,12 +904,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
 
-  /** Removes a dynamic venue binding when no open lock holds it (e.g. Var session removed, L207). */
+  /** Removes a dynamic venue binding when no open lock or active native_spread_rules holds it (e.g. Var session removed, L205/L207). */
   function unregisterAccount(venue: Venue): boolean {
     return write(() => {
       const current = accountFor(venue);
       if (!current) return true;
-      if (lockedBy(current.account_key)) return false;
+      if (lockedBy(current.account_key) || activeRuleUsesAccount(venue, current.account_key)) return false;
       db.prepare('DELETE FROM accounts WHERE account_key = ?').run(current.account_key);
       event(null, 'account-removed', { accountKey: current.account_key });
       afterCommit(() => lifecycle.accountChanged());

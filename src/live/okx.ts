@@ -57,10 +57,10 @@ export { INSTRUMENT_IDS } from './instrument-ids.ts';
 /** Strategy orders of any of these kinds can trade on the account at any time; each one counts as foreign activity. */
 const ALGO_TYPES = ['conditional,oco', 'trigger', 'move_order_stop', 'iceberg', 'twap', 'chase'];
 /**
- * Codes that prove a write did not execute, copied from the workbench (providerFailure). 50011 is the rate limit: refused
- * outright, never retried here. Every other code stays uncertain for a write.
+ * Codes that prove a write did not execute, copied from the workbench (providerFailure). Rate-limit (50011), overload and
+ * every other code stay uncertain for a write and must be verified by clOrdId (L039).
  */
-const KNOWN_REJECTIONS = new Set(['50011', '50101', '50103', '50104', '50105', '50106', '50107', '50108', '50109', '50110', '50111', '50113', '50114',
+const KNOWN_REJECTIONS = new Set(['50101', '50103', '50104', '50105', '50106', '50107', '50108', '50109', '50110', '50111', '50113', '50114',
   '51000', '51001', '51004', '51005', '51006', '51007', '51008', '51010', '51020', '51120', '51121', '51122', '51131', '51201', '51202']);
 const TIMESTAMP_CODE = '50102';
 const NOT_FOUND_CODE = '51603';
@@ -95,6 +95,7 @@ function okxNativeAssetClass(instId: string, symbol: string, row: Record<string,
   return null;
 }
 
+const GATEWAY_UNCERTAIN_STATUS = new Set([403, 408, 418, 429]);
 type Mode = 'one-way' | 'hedge';
 type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string; code?: string };
 /** A write that fails answers code 1 with its one row's sCode; that code is the one that counts. */
@@ -106,7 +107,7 @@ function classify(reply: HttpReply): Failure | null {
   const inner = code === '1' && typeof row?.sCode === 'string' && /^\d{1,8}$/.test(row.sCode) && row.sCode !== '0' ? row.sCode : undefined;
   const effective = inner ?? code, text = inner ? row?.sMsg : data?.msg;
   const message = `OKX HTTP ${reply.status}${effective === undefined ? '' : ` 错误码 ${effective}`}${typeof text === 'string' && text ? `：${text.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120)}` : ''}`;
-  if (reply.status >= 500 || effective === undefined) return { kind: 'unknown', message };
+  if (reply.status >= 500 || GATEWAY_UNCERTAIN_STATUS.has(reply.status) || effective === undefined) return { kind: 'unknown', message };
   if (effective === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   if (effective === NOT_FOUND_CODE) return { kind: 'not-found', message };
   return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message, code: effective };
@@ -125,7 +126,13 @@ function isWriteRefusal(data: unknown, expectedCode: string | undefined, clOrdId
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'buy' || value === 'sell' ? value : (() => { throw new ShapeError('方向无效'); })();
 /** The position a one-way order acts on follows from its side and reduceOnly. */
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide => (side === 'buy') !== reduceOnly ? 'long' : 'short';
-const ordTypeOf = (request: OrderRequest): string => request.type === 'market' ? 'market' : request.timeInForce === 'ioc' ? 'ioc' : request.timeInForce === 'gtx' ? 'post_only' : 'limit';
+const ordTypeOf = (request: OrderRequest): string => {
+  if (request.type === 'market') return 'market';
+  if (request.timeInForce === 'ioc') return 'ioc';
+  if (request.timeInForce === 'gtx') return 'post_only';
+  if (request.timeInForce === undefined || request.timeInForce === 'gtc') return 'limit';
+  throw new VenueError('not-sent', 'OKX 委托未发送：本连接器不支持 FOK');
+};
 const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
   if (signal.aborted) { reject(new VenueError('read-failed', 'OKX 账单读取已取消')); return; }
   const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, ms);
@@ -478,6 +485,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     }),
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal, refreshMode }: CallOptions & { refreshMode?: boolean }) => reading(async (): Promise<AccountSnapshot> => {
+      const startedAt = now();
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const config = await readConfig(binding, signal, refreshMode);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>();
@@ -526,7 +534,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         positionModes[symbol] = config.mode;
         for (const { side, quantity } of await positionRows(binding, symbol, config.mode, signal)) positions.push({ symbol, side, quantity });
       }
-      return { venue: 'okx', accountId: config.uid, positionModes, positions, openOrders, receivedAt: now() };
+      return { venue: 'okx', accountId: config.uid, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
     async place(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, ackOnly, positionMode }: PlaceOptions): Promise<OrderReport> {
@@ -536,6 +544,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       const clOrdId = toClOrdId(request.clientOrderId);
       if (!clOrdId) return refuse('客户订单号格式无效');
       try { amount(request.quantity, '数量'); if (request.limitPrice !== null) amount(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
+      if (request.timeInForce === 'fok') refuse('本连接器不支持 FOK');
       if (request.type === 'market' && (request.limitPrice !== null || request.timeInForce === 'gtc' || request.timeInForce === 'gtx')) refuse('市价单不带限价，只能 IOC');
       if (request.type === 'limit' && request.limitPrice === null) refuse('限价单缺少价格');
       credentialsOf(binding, true);

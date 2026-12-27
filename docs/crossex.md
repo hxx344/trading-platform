@@ -953,3 +953,13 @@ src/crossex/ 公共行情与试算、私有客户端和专用凭据、任务账�
 ## v0.345.2 开仓与历史核对修复（R3）
 
 src/crossex 的 guards、pair-pricing、generic-exec 及配额入口在首腿前核实开仓所需汇率和美元额度，缺失则拒绝或暂停且零发单。保留只减平仓、成交后对冲复核、原单待核及 UID 锁。bybit-book 保留裸数字盘口精度。历史两处明细按实际场所、计价币和标的列示。不改变费率、策略阈值与订单协议。异常按 [执行器回退步骤](executor.md#v03452-回归修复范围r3) 核清后回退 v0.345.1。
+
+## 2026-12 全平台执行与账本深度加固（R3，回滚版本 `v0.392.2`）
+
+- **用户可见行为**：
+  - **未决证据窗口过滤与恢复口闭环**：分批开仓（Maker/RPI）在发单在途期间重叠 `GET /api/crossex/state` 拉取历史时，按 `pendingAt` 与 `!row.identityConflict && !beforeRebalanceWindow(row.at, sentAt)` 排除异号旧历史污染，Post-Only 触盘等明确拒单正常清零 `job.pending` 且不误锁 KORU；仅在时间窗内真命中无客户原号的同方向未决候选时同步置 `pendingConflict = true`，开放 `handoff-conflict` 人工交接恢复口，消除 409 账本死锁。
+  - **滑点与夹紧后最小名义额前置核算**：双腿开仓定价与余额调平（`computePairPricing`、`priceBalance`）先计算滑点限价与 Maker 夹紧价，吃单腿按 `BUY ? min(limit, ask) : limit` 核算 `minQty` 与多批余量预留，在首腿发单前直接阻断次腿因滑点折价跌破 `minNotional` 的组合；等待重试风险（`pairWaitRisk`）对 `SELL` 腿取高低参考价保证金上限。
+  - **急停抢占、调仓退避与归因账本完整性**：全局急停 `preemptInFlight()` 对 `running`/`paused` 任务同步置 `stopRequested`（无在途时直迁 `stopped`）并在单批/平仓 FOK 与 `executeHedgeTick` 核查 `killFence`，不因并发只读调用占用 `commanding` 而漏停；自动调仓同步 `OrderRejected` 计入 `consecutiveZeroFills` 指数退避（满 5 次停用，`fatal` 立即停用）并对全组合施加每日 48 次上限；手动调仓确认对全部组合统一核验 `positionVersion`；`executions` 裁剪按当前 `bindingVersion` 判定序列缺口（保留上限提升至 5,000）并将调仓与已核实 ADL 成交以 `jobId = null` 记入 `executions`，保持 `#/analytics` 归因完整；REST 盘口空侧即时写 `withdrawnAt`，`supportsQuote` 收紧为 9 所显式稳定币白名单，风险池 Gate 深度请求统一携带 `X-Gate-Size-Decimal: 1`。
+- **影响面与待改文件**：`src/crossex/{client,generic-exec,rpi,evidence,pair-pricing,pricing,service,execution,rebalance,ledger,adl,adl-pools,market,pair,catalog,portfolio-ledger}.ts` 及 `test/crossex-*.test.ts`。保持 `v0.392.1` 多组合并发（`portfolio-*.ts`）兼容，零破坏性 SQLite 迁移。
+- **失败路径与回滚版本**：时间窗内存在无法排除的无号未决候选时 fail-closed 置 `pendingConflict = true` 转人工交接；滑点后名义不足、仓位版本漂移或急停栅栏触发均在发单前拦截；无破坏性 schema 变更，核清在途委托后可无损回滚至 `v0.392.2`（兼容 `v0.392.1` / `v0.391.2`）。
+- **范围外事项**：不修改前端 `web/src/*`、`src/store.ts` 及 `config.json` / `secrets.json` 顶层契约。

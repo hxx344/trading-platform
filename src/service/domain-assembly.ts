@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiRunner } from '../ai/agy-runner.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
-import { accountKey } from '../contracts.ts';
+import { accountKey, type AccountBinding } from '../contracts.ts';
 import { openCrossEx } from '../crossex/service.ts';
 import { createDailyReportService, type DailyReportService } from '../daily-report/service.ts';
 import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/store.ts';
@@ -75,6 +75,7 @@ export interface DomainAssemblyInput {
   readonly db: DatabaseSync;
   readonly executor: Executor;
   readonly oil?: OilRuntime;
+  readonly configuredOilAccounts?: readonly AccountBinding[];
   readonly options?: OptionsSupervisor;
   readonly marketClient?: MarketClient;
   readonly logs: ServiceLog | null;
@@ -110,7 +111,7 @@ export interface DomainAssemblyInput {
 export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const {
     config, secrets, dir, port, socketPath, marketSocketPath, effectiveDexSocketPath, password,
-    db, executor, oil, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
+    db, executor, oil, configuredOilAccounts, options, marketClient, logs, l205, venues, alerts, lifecycle, refs,
     varDirectory, readNewsFlash, readVarScreener,
     fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
@@ -312,14 +313,16 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     : undefined;
   if (optionsIv) lifecycle.register('optionsIv.close', () => optionsIv.close());
 
+  const oilAccountsSnapshot = oil?.config.accounts ?? configuredOilAccounts ?? config.oil?.accounts ?? [];
+  const activeOilBinanceBinding = oil?.config.accounts.find(a => a.venue === 'binance');
+  const configuredOilBinanceBinding = activeOilBinanceBinding ?? oilAccountsSnapshot.find(a => a.venue === 'binance');
   const oilBinanceConnector = oil?.connectors.find(c => c.venue === 'binance');
-  const oilBinanceBinding = oil?.config.accounts.find(a => a.venue === 'binance');
-  const oilBinanceKey = oilBinanceBinding ? accountKey(oilBinanceBinding) : null;
+  const oilBinanceKey = configuredOilBinanceBinding ? accountKey(configuredOilBinanceBinding) : null;
   const apyx = apyxOptions
     ? openApyx(dir, {
       perpetualQuotes: () => monitor?.perpetual?.liveQuotes() ?? [],
       getEthPriceUsd: () => resolveLiveEthPriceUsd(monitor?.perpetual?.liveQuotes() ?? []),
-      ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
+      ...(oilBinanceConnector && activeOilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: activeOilBinanceBinding } : {}),
       otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(refs.exdivArb?.hlSignerAddresses() ?? [])],
       ...(oilBinanceKey ? { readLocalL205: () => readLocalVenueL205(db, oilBinanceKey, 'binance') } : {}),
       peerBusySymbols: l205.apyxPeerBusySymbols,
@@ -386,10 +389,12 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   refs.fundingArb = fundingArb;
   if (fundingArb) lifecycle.register('fundingArb.close', () => fundingArb.close(), { phase: 'drain' });
 
-  const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
-  const oilOkxBinding = oil?.config.accounts.find(a => a.venue === 'okx')
-    ?? config.oil?.accounts.find(a => a.venue === 'okx');
-  const oilOkxCredentials = oilOkxBinding ? secrets.exchanges?.get('okx') : undefined;
+  // 当 oil 模块在 disabledModules 中停用（oil === undefined）时，仅透传只读身份绑定供 L205 / legacyOkxBlocker / 降级围栏生效，
+  // 绝不向业务引擎注入已停用 oil 模块的实盘密钥（严禁以已停用模块凭据发起新开仓）。
+  const oilBinanceCredentials = activeOilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
+  const activeOilOkxBinding = oil?.config.accounts.find(a => a.venue === 'okx');
+  const configuredOilOkxBinding = activeOilOkxBinding ?? oilAccountsSnapshot.find(a => a.venue === 'okx');
+  const oilOkxCredentials = activeOilOkxBinding ? secrets.exchanges?.get('okx') : undefined;
   const nativeBitget: NonNullable<BitgetKoruEngineOptions['nativeBitget']> = {
     load: () => {
       const creds = venues.bitgetAccount.credentials();
@@ -419,26 +424,26 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       };
     },
   };
-  const oilBinance: BitgetKoruEngineOptions['oilBinance'] = oilBinanceBinding && oilBinanceCredentials
+  const oilBinance: BitgetKoruEngineOptions['oilBinance'] = activeOilBinanceBinding && oilBinanceCredentials
     ? {
         load: () => ({
           apiKey: oilBinanceCredentials.apiKey,
           apiSecret: oilBinanceCredentials.apiSecret,
-          uid: oilBinanceBinding.accountId,
-          credentialVersion: oilBinanceBinding.credentialVersion,
-          accountType: oilBinanceBinding.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
+          uid: activeOilBinanceBinding.accountId,
+          credentialVersion: activeOilBinanceBinding.credentialVersion,
+          accountType: activeOilBinanceBinding.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard',
           label: '主服务托管 Binance',
         }),
       }
     : null;
-  const oilOkx: BitgetKoruEngineOptions['oilOkx'] = oilOkxBinding && oilOkxCredentials?.passphrase
+  const oilOkx: BitgetKoruEngineOptions['oilOkx'] = activeOilOkxBinding && oilOkxCredentials?.passphrase
     ? {
         load: () => ({
           apiKey: oilOkxCredentials.apiKey,
           apiSecret: oilOkxCredentials.apiSecret,
           passphrase: oilOkxCredentials.passphrase!,
-          uid: oilOkxBinding.accountId,
-          credentialVersion: oilOkxBinding.credentialVersion,
+          uid: activeOilOkxBinding.accountId,
+          credentialVersion: activeOilOkxBinding.credentialVersion,
           label: '主服务托管 OKX',
         }),
       }
@@ -448,8 +453,10 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const exdivArb = exdivArbOptions
     ? openExDivArb({
       dataDir: dir,
-      ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
-      ...(oilOkxBinding && oilOkxCredentials ? { oilOkxBinding, oilOkxCredentials } : {}),
+      ...(configuredOilBinanceBinding ? { oilBinanceBinding: configuredOilBinanceBinding } : {}),
+      ...(activeOilBinanceBinding && oilBinanceCredentials ? { oilBinanceCredentials } : {}),
+      ...(configuredOilOkxBinding ? { oilOkxBinding: configuredOilOkxBinding } : {}),
+      ...(activeOilOkxBinding && oilOkxCredentials ? { oilOkxCredentials } : {}),
       nativeBitget,
       nativeBinance: null,
       oilBinance,

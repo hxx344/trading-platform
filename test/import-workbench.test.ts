@@ -624,3 +624,48 @@ test('P2-7: import-helper 在 plan.config.monitor.perpetual 未启用时绝不�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('P2-9: sweepLeftovers 按 config.json 与撤销记录中实际非 .json secretsFile 基名清理 .import* 残留文件', async () => {
+  const { sweepLeftovers, undoFile } = await import('../src/service/import-helper.ts');
+  const confDir = mkdtempSync(join(tmpdir(), 'tp-sweep-leftovers-'));
+  try {
+    const configFile = join(confDir, 'config.json');
+    const customSecrets = join(confDir, 'custom-secrets.key');
+    writeFileSync(configFile, JSON.stringify({ secretsFile: customSecrets, pairs: [] }, null, 2) + '\n');
+    writeFileSync(customSecrets, '{"accounts":{}}\n');
+
+    // Leftovers from an interrupted import using custom non-.json secretsFile:
+    const leftoverA = join(confDir, 'custom-secrets.key.import.4242');
+    const leftoverB = join(confDir, 'custom-secrets.key.import-old.4242');
+    const leftoverCfg = join(confDir, 'config.json.import.4242');
+    const leftoverSettled = join(confDir, '.import-undo.json.settled');
+    const unrelatedNote = join(confDir, 'operator-notes.txt');
+    const unmanagedTemp = join(confDir, 'unmanaged.key.import.9999');
+    for (const file of [leftoverA, leftoverB, leftoverCfg, leftoverSettled, unrelatedNote, unmanagedTemp]) {
+      writeFileSync(file, 'temp');
+    }
+
+    const logs: string[] = [];
+    sweepLeftovers(configFile, line => logs.push(line));
+
+    assert.equal(existsSync(leftoverA), false, '非 .json secretsFile 的 .import.<pid> 残留应被清理');
+    assert.equal(existsSync(leftoverB), false, '非 .json secretsFile 的 .import-old.<pid> 残留应被清理');
+    assert.equal(existsSync(leftoverCfg), false, 'config.json.import.<pid> 应被清理');
+    assert.equal(existsSync(leftoverSettled), false, '.import-undo.json.settled 应被清理');
+    assert.equal(existsSync(customSecrets), true, '正式自定义密钥文件必须保留');
+    assert.equal(existsSync(configFile), true, '正式 config.json 必须保留');
+    assert.equal(existsSync(unrelatedNote), true, '无关文件不得误删');
+    assert.equal(existsSync(unmanagedTemp), true, '非受管基名的文件不得误删');
+
+    // Fallback when config.json was absent/unreadable mid-crash and only .import-undo.json names secretsFile:
+    rmSync(configFile);
+    const undoSecrets = join(confDir, 'undo-only.secret');
+    const undoTemp = join(confDir, 'undo-only.secret.import.777');
+    writeFileSync(undoFile(configFile), JSON.stringify({ secretsFile: undoSecrets }));
+    writeFileSync(undoTemp, 'secret-temp');
+    sweepLeftovers(configFile, line => logs.push(line));
+    assert.equal(existsSync(undoTemp), false, '仅出现在 .import-undo.json 中的自定义 secretsFile 残留也应清理');
+  } finally {
+    rmSync(confDir, { recursive: true, force: true });
+  }
+});

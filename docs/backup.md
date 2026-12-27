@@ -1,5 +1,49 @@
 # 自动化灾备备份与恢复演练
 
+## L063 争议标记纳管、受控恢复增量隔离、维护锁互斥与重启用宽限期（R3）
+
+2026-12-27，R3（高风险灾备恢复完整性、凭据隔离与特权维护锁边界）。回滚基线版本为 `v0.392.1`（同时完全兼容回滚至 `v0.391.2`）。
+
+### R3 变更前对齐（四项）
+
+#### 1. 用户可见行为
+
+- **纳管数据目录环境标记与 CAP 争议失效标记（L063）**：
+  - `deploy/backup.sh` 与 `deploy/restore.sh` 基于 `dir_fd + O_NOFOLLOW` 白名单新增纳管 `<DATA_DIR>/environment`（实盘/模拟环境永久绑定标记）与 `<DATA_DIR>/asset.sqlite.cap-disputed-<64位小写hex>/*`（资产账本跨连接争议失效标记目录）。
+  - `restore.sh` 的 `--dry-run`、`--drill`、`--apply` 及恢复前 `pre-restore-*` 现场保底备份全部完整校验、保留并还原上述标记，防止旧账本快照恢复后丢失 `cap-yt` fail-closed 争议围栏或环境绑定标记。
+- **受控恢复（`restore.sh --apply`）增量受管文件安全移出**：
+  - `restore.sh --apply` 在完成 `pre-restore-<时间戳>`（`0700 root:root`）保底备份后，扫描 `conf`、`dex-conf`、`data`、`dex-state`、`market-state` 五类目标目录中符合受管模式但不在目标归档 `manifest.json` 内的增量秘密/状态文件（如备份点之后新增的 `totp.json`、`keys.env`、`*-account.json`、新模块 `*.sqlite` 及其 `-wal/-shm/-journal` 旁路、新增 `asset.sqlite.cap-disputed-*` 标记等），确认其已完整落盘校验至 `pre-restore-*` 保底目录后从目标生产目录移出（绝不直接销毁删除），消除跨时间线混合状态与意外 2FA 锁死风险；非受管示例文件（如 `*.example.json`）保持不动。
+- **跨进程维护锁互斥（`.install.lock` 与 `.backup.lock`）**：
+  - `deploy/backup.sh` 与 `deploy/restore.sh --apply` 统一以非阻塞 `flock -n` 协调 `$APP_DIR/.install.lock` 与 `.backup.lock`。当 `install.sh` 或 `import-helper` 持 `.install.lock` 原子双写配置（`writeBoth` 短暂硬链接 `st_nlink === 2`）或另一备份/恢复正在运行时，立即拒绝并给出清晰锁冲突提示，不采样未落定候选文件。
+- **重新启用自动备份首周期宽限**：
+  - `src/service/backup-health.ts` 在 `schedule.json` 处于已启用且 `enabledAtMs !== null` 时，本地备份、异地同步、恢复演练的超期起算点均取 `Math.max(lastSuccessAtMs, enabledAtMs)`；早于 `enabledAtMs` 的历史失败记录在启用后的首个周期窗口内显示为「等待启用后首轮运行」（`unknown`），不再在执行 `install.sh --enable-backup` 后 15 秒内因历史旧 `status.json` 误报三条飞书故障告警。启用后发生的新失败或超出首周期仍未成功运行则照常告警。
+
+#### 2. 影响面与待改文件
+
+- **待改文件**：
+  - `deploy/backup.sh`（保持 LF）：`TP_BACKUP_PY` 基于 `dir_fd + O_NOFOLLOW` 纳管 `<DATA_DIR>/environment` 与 `^asset\.sqlite\.cap-disputed-[0-9a-f]{64}$` 下的标记文件，`classify_state_file` 将 `totp.json` 归为 `secret`；增加 `$APP_DIR/.install.lock` 非阻塞互斥校验（只读描述符加锁以兼容 systemd `ProtectSystem=strict` 只读挂载）。
+  - `deploy/restore.sh`（保持 LF）：`TP_RESTORE_PY` 校验、演练、现场保底快照与原子安装同步支持 `data/environment` 及 `^asset\.sqlite\.cap-disputed-[0-9a-f]{64}$`；`--apply` 增加 `.install.lock` / `.backup.lock` 非阻塞互斥，以及两阶段（先保底落盘核验 SHA-256、再降权 `dir_fd + O_NOFOLLOW` 移除）增量受管文件移出逻辑。
+  - `src/service/backup-health.ts`：`evaluateBackupHealth` 在 `enabledAtMs !== null` 时对本地/异地/演练三阶段应用 `Math.max(lastSuccessAtMs, enabledAtMs)` 超期起算点与启用前旧失败首周期等待态。
+  - `test/backup.test.ts`：补充停用 5 天后重启用不误报、`asset.sqlite.cap-disputed-*` 与 `data/environment` 闭环纳管、`restore --apply` 移出增量受管文件至保底目录（含保底失败不删生产文件）、`.install.lock` / `.backup.lock` 锁冲突拒绝等失败场景单测。
+  - `docs/backup.md`：记录本 R3 四要素与更新备份范围说明。
+
+#### 3. 失败路径与回滚（基线 `v0.392.1`，兼容 `v0.391.2`）
+
+- **维护锁冲突**：任一进程持有 `.install.lock` 或 `.backup.lock` 时，`backup.sh` 与 `restore.sh --apply` 非阻塞立即失败退出并打印锁冲突路径；`backup.sh` 锁冲突退出时不篡改已有归档与 `status.json` 的最近成功记录，`restore.sh --apply` 在触碰任何服务或生产文件前中止。
+- **争议目录或增量文件异常**：若 `asset.sqlite.cap-disputed-*` 或待移出增量路径存在符号链接、多硬链接、陌生 UID 或非普通文件，`dir_fd + O_NOFOLLOW` 立即拒绝；若保底目录磁盘满或摘要不匹配，两阶段移出在第一阶段中止，生产目录原文件零删除。
+- **重启用后首轮仍失败或超期**：若重启用后执行的新一轮备份/同步/演练失败（`lastAttemptAtMs >= enabledAtMs`），立即触发告警；若超过首周期（`36h` / `35d`）仍无启用后成功记录，按新启用世代生成独立事件 ID 正常告警，不被 7 天去重表静默吞没。
+- **回滚至 `v0.392.1`（或 `v0.391.2`）**：
+  - 执行 `sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.392.1`（或 `v0.391.2`）即可无损回滚。
+  - 本次改动不修改 `config.json`、`secrets.json`、`status.json`（仍为 `schemaVersion: 1`）、`schedule.json` 或任何 SQLite 表结构，也不改动 `.install.lock` 既有锁协议，回滚后旧版本可直接运行。
+
+#### 4. 范围外事项（单独登记）
+
+- **不修改 `deploy/install.sh`、`deploy/trading-platform-backup.service` 或 `deploy/test-backup.sh`**。
+- **不自动删除 `pre-restore-*` 保底目录中的任何历史或移出文件**（统一由管理员核对后人工清理）。
+- **不改变 `status.json` / `schedule.json` 字段结构或默认超期阈值（`36h` / `35d`）**。
+
+---
+
 ## 脱敏状态文件与执行面只读告警通知（R3，#258）
 
 2026-12-25，R3（高风险权限边界、root 只读交接与部署单元变更）。回滚基线版本为 `v0.382.0`。
@@ -145,7 +189,7 @@
 | 主配置目录 | `/etc/trading-platform` | `config.json`、`secrets.json`、`login-password`、`environment`，以及 `config.json` 中 `secretsFile` 指向且位于该目录内的自定义密钥普通文件 | `*.example.json`、`*.tmp`、隐藏文件；若 `secretsFile` 指向配置目录外，仅在清单记录告警，不以 root 越界读取 |
 | DEX 账户目录 | `/etc/trading-platform-dex` | `keys.env`（存在时） | 其他非托管文件 |
 | 备份配置目录 | `/etc/trading-platform-backup` | 不进入归档（避免把远端同步凭据打包再上传至远端） | 单独线下保管 `backup.conf` / `rclone.conf` / SSH 私钥 |
-| 主数据目录 | `/var/lib/trading-platform` | 全部活动 `*.sqlite`（通过 SQLite Online Backup API 生成单文件快照）、`asset-credential.key`、CrossEx 未决证据闭锁标记 `*.hold`（`crossex-koru-<sha256>.hold`）、策略账户/凭据/状态 `*.json`（如 `*-account.json`、`*-credentials.json`、`live-keys.json`、`apyx-vault-setup.json`、`monitor-variational-session.json`、`opportunity-alerts.json`、`alert-fallback.json` 等） | **L207 显式排除**：`read-token.json`、`http-session`、`access-url`、`.read-token-start-pending`；**瞬态文件排除**：`*-wal`、`*-shm`、`*-journal`、`*.tmp`、`.partial-*`、`before-import-*.sqlite`、`*.bak-*` |
+| 主数据目录 | `/var/lib/trading-platform` | 全部活动 `*.sqlite`（通过 SQLite Online Backup API 生成单文件快照）、`environment`（数据目录环境绑定标记）、`asset-credential.key`、CrossEx 未决证据闭锁标记 `*.hold`（`crossex-koru-<sha256>.hold`）、资产账本争议失效标记 `asset.sqlite.cap-disputed-<64hex>/*`（L063）、`perpetual/opportunity-alerts.json`、策略账户/凭据/状态 `*.json`（如 `totp.json`、`*-account.json`、`*-credentials.json`、`live-keys.json`、`apyx-vault-setup.json`、`monitor-variational-session.json`、`alert-fallback.json` 等） | **L207 显式排除**：`read-token.json`、`http-session`、`access-url`、`.read-token-start-pending`；**瞬态文件排除**：`*-wal`、`*-shm`、`*-journal`、`*.tmp`、`.partial-*`、`before-import-*.sqlite`、`*.bak-*` |
 | DEX 状态目录 | `/var/lib/trading-platform-dex` | 全部活动 `*.sqlite`（如 `varlighter.sqlite`、`lead.sqlite`、`ticks.sqlite`）及 `*.json`（如 `live-keys.json`） | 同上瞬态与备份旁路文件；可通过 `TP_BACKUP_EXCLUDE_DBS` 按精确文件名排除超大录制库 |
 | 行情状态目录 | `/var/lib/trading-platform-market` | 全部活动 `*.sqlite` 及策略状态文件（`*.json`、`var-screener-retry-at`） | 同上瞬态与备份旁路文件 |
 | 交接队列目录 | `/var/lib/trading-platform-import`、`/var/lib/trading-platform-update` | 均不纳入（一次性 IPC 交接队列） | 全部排除 |

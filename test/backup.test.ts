@@ -19,6 +19,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import {
+  createBackupHealthMonitor,
+  stableBackupEventId,
+} from '../src/service/backup-health.ts';
+import { createHealthWatch } from '../src/service/health-watch.ts';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const readRaw = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
@@ -1408,4 +1413,666 @@ test('#258 脱敏状态原子写入契约（TP_STATUS_PY / TP_RESTORE_STATUS_PY�
     assert.notEqual(checkDrillSafe('/etc/trading-platform-backup/sub/status.json').status, 0, 'restore.sh 禁止写入 BACKUP_CONF_DIR');
     assert.notEqual(checkDrillSafe('/tmp/tp-drill-out/status.json').status, 0, 'restore.sh 禁止写入 DRILL_DIR');
   }
+});
+
+test('P1-6: 重新启用 5 天前停用的自动备份（含历史成功与启用前旧失败）首周期内不误报警，超期或启用后新失败正常告警', async t => {
+  const root = makeSandbox(t);
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 86_400_000;
+  const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+  // Case 1: Backup ran 5 days ago (drill 40 days ago), was disabled, and re-enabled today at T0.
+  const t0 = Date.UTC(2026, 11, 27, 10, 0, 0);
+  const statusDir1 = join(root, 'reenable-ok');
+  mkdirSync(statusDir1, { recursive: true });
+  const statusFile1 = join(statusDir1, 'status.json');
+  const scheduleFile1 = join(statusDir1, 'schedule.json');
+
+  const oldLocalIso = iso(t0 - 5 * DAY_MS);
+  const oldDrillIso = iso(t0 - 40 * DAY_MS);
+  writeFileSync(statusFile1, JSON.stringify({
+    schemaVersion: 1,
+    updatedAt: oldLocalIso,
+    local: {
+      lastAttemptAt: oldLocalIso,
+      lastSuccessAt: oldLocalIso,
+      firstSuccessAt: iso(t0 - 60 * DAY_MS),
+      ok: true,
+      exitCode: 0,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261222T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261222T031500Z',
+      entryCount: 14,
+      reason: null,
+    },
+    remote: {
+      enabled: true,
+      mode: 'rclone',
+      lastAttemptAt: oldLocalIso,
+      lastSuccessAt: oldLocalIso,
+      ok: true,
+      exitCode: 0,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261222T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261222T031500Z',
+      reason: null,
+    },
+    drill: {
+      mode: 'drill',
+      lastAttemptAt: oldDrillIso,
+      lastSuccessAt: oldDrillIso,
+      ok: true,
+      exitCode: 0,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261117T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261117T031500Z',
+      sqliteCount: 4,
+      reason: null,
+    },
+  }, null, 2) + '\n', 'utf8');
+  writeFileSync(scheduleFile1, JSON.stringify({
+    schemaVersion: 1,
+    enabled: true,
+    enabledAt: iso(t0),
+  }, null, 2) + '\n', 'utf8');
+
+  const clock1 = { now: t0 + 15_000 }; // 15s after install.sh --enable-backup
+  const alerts1: string[] = [];
+  const watch1 = createHealthWatch({
+    notify: text => { alerts1.push(text); },
+    backup: { statusFile: statusFile1, scheduleFile: scheduleFile1, requireRootOwner: false },
+    now: () => clock1.now,
+  });
+
+  await watch1.tick();
+  assert.equal(watch1.view().backup?.state, 'ok', '重启用 15 秒内不应判为 error/warn');
+  assert.equal(watch1.view().backup?.local.state, 'ok');
+  assert.equal(watch1.view().backup?.remote.state, 'ok');
+  assert.equal(watch1.view().backup?.drill.state, 'ok');
+  assert.equal(alerts1.length, 0, '停用 5 天后重新启用不得在首周期内误发飞书故障告警');
+
+  // Still within 36h window (20h after re-enabling) -> zero alerts
+  clock1.now = t0 + 20 * HOUR_MS;
+  await watch1.tick();
+  assert.equal(alerts1.length, 0);
+
+  // Past 36h after re-enabling without any new backup -> local & remote overdue alerts fire, drill (35d) still within grace
+  clock1.now = t0 + 37 * HOUR_MS;
+  await watch1.tick();
+  assert.equal(watch1.view().backup?.local.state, 'error');
+  assert.equal(watch1.view().backup?.remote.state, 'warn');
+  assert.equal(watch1.view().backup?.drill.state, 'ok');
+  assert.equal(alerts1.some(a => a.startsWith('【本地备份异常】')), true);
+  assert.equal(alerts1.some(a => a.startsWith('【异地备份同步异常】')), true);
+  assert.equal(alerts1.some(a => a.startsWith('【灾备演练异常】')), false);
+
+  // Past 35d after re-enabling without any new drill -> drill overdue alert fires
+  clock1.now = t0 + 36 * DAY_MS;
+  await watch1.tick();
+  assert.equal(watch1.view().backup?.drill.state, 'warn');
+  assert.equal(alerts1.some(a => a.startsWith('【灾备演练异常】')), true);
+
+  // Case 2: Historical status.json has pre-enable FAILURES (lastAttemptAt < enabledAtMs).
+  const statusDir2 = join(root, 'reenable-prev-fail');
+  mkdirSync(statusDir2, { recursive: true });
+  const statusFile2 = join(statusDir2, 'status.json');
+  const scheduleFile2 = join(statusDir2, 'schedule.json');
+  const prevSuccessIso = iso(t0 - 6 * DAY_MS);
+  const prevFailIso = iso(t0 - 5 * DAY_MS);
+
+  writeFileSync(statusFile2, JSON.stringify({
+    schemaVersion: 1,
+    updatedAt: prevFailIso,
+    local: {
+      lastAttemptAt: prevFailIso,
+      lastSuccessAt: prevSuccessIso,
+      firstSuccessAt: prevSuccessIso,
+      ok: false,
+      exitCode: 1,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261222T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261221T031500Z',
+      entryCount: null,
+      reason: 'snapshot_failed',
+    },
+    remote: {
+      enabled: true,
+      mode: 'rsync',
+      lastAttemptAt: prevFailIso,
+      lastSuccessAt: prevSuccessIso,
+      ok: false,
+      exitCode: 3,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261222T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261221T031500Z',
+      reason: 'remote_sync_failed',
+    },
+    drill: {
+      mode: 'dry-run',
+      lastAttemptAt: prevFailIso,
+      lastSuccessAt: oldDrillIso,
+      ok: false,
+      exitCode: 1,
+      version: 'v0.391.2',
+      backupId: 'tp-backup-20261222T031500Z',
+      lastSuccessBackupId: 'tp-backup-20261117T031500Z',
+      sqliteCount: null,
+      reason: 'verify_failed',
+    },
+  }, null, 2) + '\n', 'utf8');
+  writeFileSync(scheduleFile2, JSON.stringify({
+    schemaVersion: 1,
+    enabled: true,
+    enabledAt: iso(t0),
+  }, null, 2) + '\n', 'utf8');
+
+  const clock2 = { now: t0 + 15_000 };
+  const monitor2 = createBackupHealthMonitor({
+    statusFile: statusFile2,
+    scheduleFile: scheduleFile2,
+    requireRootOwner: false,
+    now: () => clock2.now,
+  });
+
+  const firstEval = await monitor2.check();
+  assert.equal(firstEval.view.state, 'unknown');
+  assert.equal(firstEval.view.local.state, 'unknown');
+  assert.equal(firstEval.view.remote.state, 'unknown');
+  assert.equal(firstEval.view.drill.state, 'unknown');
+  assert.match(firstEval.view.local.detail, /等待启用后首轮/);
+  assert.match(firstEval.view.remote.detail, /等待启用后首轮/);
+  assert.match(firstEval.view.drill.detail, /等待启用后首轮/);
+  assert.equal(firstEval.reports.every(r => r.problem === null), true, '启用前旧失败在首周期内不得告警');
+
+  // If a NEW attempt after enabledAtMs fails (lastAttemptAt >= enabledAtMs), it MUST alert immediately with a fresh generation eventId!
+  const postEnableFailIso = iso(t0 + 10 * 60_000);
+  clock2.now = t0 + 11 * 60_000;
+  const doc2 = JSON.parse(readFileSync(statusFile2, 'utf8')) as Record<string, any>;
+  doc2.updatedAt = postEnableFailIso;
+  doc2.local.lastAttemptAt = postEnableFailIso;
+  writeFileSync(statusFile2, JSON.stringify(doc2, null, 2) + '\n', 'utf8');
+
+  const secondEval = await monitor2.check();
+  assert.equal(secondEval.view.local.state, 'error', '启用后新发生的失败必须立即报错');
+  const localRep = secondEval.reports.find(r => r.key === 'backup:local');
+  assert.ok(localRep?.problem);
+  assert.notEqual(
+    localRep?.eventId,
+    stableBackupEventId('local', prevSuccessIso),
+    '重启用世代的新失败应生成不同于停用前旧世代的事件ID，防止被 7 天 once 表静默吞没',
+  );
+});
+
+test('P1-5 (1): backup.sh / restore.sh 基于 dir_fd+O_NOFOLLOW 闭环纳管 DATA_DIR/environment 与 asset.sqlite.cap-disputed-<64hex>（含超 128 字符争议标记与失败路径拒绝）', t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const helperBackup = join(root, 'backup_helper.py');
+  const helperRestore = join(root, 'restore_helper.py');
+  writeFileSync(helperBackup, BACKUP_PY, 'utf8');
+  writeFileSync(helperRestore, RESTORE_PY, 'utf8');
+
+  const dataDir = join(root, 'data');
+  const capHash = createHash('sha256').update('rev-2026-12-27').digest('hex');
+  const capDirName = `asset.sqlite.cap-disputed-${capHash}`;
+  const capDir = join(dataDir, capDirName);
+  const invalidCapDir = join(dataDir, 'asset.sqlite.cap-disputed-not64hex');
+  const stageRoot = join(root, 'stage');
+  const backupId = 'tp-backup-20261227T031500Z';
+  const bundleDir = join(stageRoot, backupId);
+  mkdirSync(capDir, { recursive: true });
+  mkdirSync(invalidCapDir, { recursive: true });
+  mkdirSync(bundleDir, { recursive: true });
+
+  // Real capDisputeJournal marker with long hex key (> 128 chars total filename) + 0-byte payload
+  const longScopeSlotHex = Buffer.from(`${'a'.repeat(40)}/${'b'.repeat(40)}`).toString('hex'); // 162 hex chars
+  const longMarker = `${longScopeSlotHex}-1766800000000-01234567-89ab-4cde-8f01-23456789abcd`;
+  assert.ok(longMarker.length > 128, '真实 CAP 争议标记文件名可超过 128 字符');
+  writeFileSync(join(capDir, longMarker), '');
+  writeFileSync(join(dataDir, 'environment'), 'mainnet\n', 'utf8');
+  writeFileSync(join(dataDir, 'totp.json'), '{"enabled":true}\n', 'utf8');
+  writeFileSync(join(invalidCapDir, 'ignored-marker'), '');
+
+  // 1. scan-group discovers DATA_DIR/environment, totp.json (classified as secret), and asset.sqlite.cap-disputed-<64hex>/<marker>
+  const scanRes = spawnSync(py, ['-I', '-B', helperBackup, 'scan-group', dataDir, 'data', 'any', ''], { encoding: 'utf8' });
+  assert.equal(scanRes.status, 0, scanRes.stderr);
+  const scanJson = JSON.parse(scanRes.stdout) as { entries: Array<{ name: string; kind: string; ownerRole: string }> };
+  assert.deepEqual(scanJson.entries, [
+    { name: `${capDirName}/${longMarker}`, kind: 'state', ownerRole: 'service' },
+    { name: 'environment', kind: 'state', ownerRole: 'service' },
+    { name: 'totp.json', kind: 'secret', ownerRole: 'service' },
+  ]);
+
+  // 2. Stream, stage, pack archive, verify-and-extract, and materialize-drill
+  const manifestEntries: Array<Record<string, unknown>> = [];
+  for (const item of scanJson.entries) {
+    const stream: SpawnSyncReturns<Buffer> = item.name.includes('/')
+      ? spawnSync(py, ['-I', '-B', helperBackup, 'stream-subfile', dataDir, item.name, 'any', '16777216'])
+      : spawnSync(py, ['-I', '-B', helperBackup, 'stream-file', join(dataDir, item.name), 'any', '16777216']);
+    assert.equal(stream.status, 0, stream.stderr.toString('utf8'));
+    const dst = join(bundleDir, 'data', ...item.name.split('/'));
+    const recv: SpawnSyncReturns<Buffer> = spawnSync(py, ['-I', '-B', helperBackup, 'receive-stream', dst], { input: stream.stdout });
+    assert.equal(recv.status, 0, recv.stderr.toString('utf8'));
+    const meta = JSON.parse(recv.stdout.toString('utf8')) as { size: number; sha256: string };
+    manifestEntries.push({
+      path: `data/${item.name}`,
+      group: 'data',
+      name: item.name,
+      kind: item.kind,
+      size: meta.size,
+      sha256: meta.sha256,
+      mode: '0600',
+      ownerRole: item.ownerRole,
+    });
+  }
+
+  writeFileSync(join(bundleDir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    backupId,
+    createdAt: '2026-12-27T03:15:00Z',
+    platformVersion: 'v0.392.1',
+    entries: manifestEntries,
+    excluded: [],
+    warnings: [],
+  }, null, 2) + '\n', 'utf8');
+
+  const archivePath = join(root, `${backupId}.tar.gz`);
+  const shaPath = `${archivePath}.sha256`;
+  const packRes = spawnSync(py, ['-I', '-B', helperBackup, 'pack-archive', stageRoot, backupId, archivePath, shaPath], { encoding: 'utf8' });
+  assert.equal(packRes.status, 0, packRes.stderr);
+
+  const verifiedDir = join(root, 'verified');
+  const verifyRes = spawnSync(py, ['-I', '-B', helperRestore, 'verify-and-extract', archivePath, shaPath, verifiedDir], { encoding: 'utf8' });
+  assert.equal(verifyRes.status, 0, verifyRes.stderr);
+
+  const drillDir = join(root, 'drill');
+  const drillRes = spawnSync(py, ['-I', '-B', helperRestore, 'materialize-drill', join(verifiedDir, backupId), drillDir], { encoding: 'utf8' });
+  assert.equal(drillRes.status, 0, drillRes.stderr);
+  assert.equal(readFileSync(join(drillDir, 'data', 'environment'), 'utf8'), 'mainnet\n');
+  assert.equal(existsSync(join(drillDir, 'data', capDirName, longMarker)), true);
+  assert.equal(readFileSync(join(drillDir, 'data', capDirName, longMarker)).length, 0);
+
+  // 3. pre-restore-* live snapshot (export-live-dir -> receive-live-dir) preserves environment & cap-disputed dir
+  const preRestoreData = join(root, 'pre-restore-data');
+  const expLive = spawnSync(py, ['-I', '-B', helperRestore, 'export-live-dir', dataDir, 'any', '0', '1']);
+  assert.equal(expLive.status, 0, expLive.stderr.toString('utf8'));
+  const recLive = spawnSync(py, ['-I', '-B', helperRestore, 'receive-live-dir', preRestoreData], { input: expLive.stdout });
+  assert.equal(recLive.status, 0, recLive.stderr.toString('utf8'));
+  assert.equal(readFileSync(join(preRestoreData, 'environment'), 'utf8'), 'mainnet\n');
+  assert.equal(existsSync(join(preRestoreData, capDirName, longMarker)), true);
+
+  // 4. install-file atomically restores environment & cap-disputed marker into clean target DATA_DIR
+  const applyTarget = join(root, 'apply-data');
+  mkdirSync(applyTarget);
+  for (const item of scanJson.entries) {
+    const srcFile = join(verifiedDir, backupId, 'data', ...item.name.split('/'));
+    const s: SpawnSyncReturns<Buffer> = spawnSync(py, ['-I', '-B', helperRestore, 'stream-verified-file', srcFile]);
+    assert.equal(s.status, 0);
+    const inst: SpawnSyncReturns<Buffer> = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', applyTarget, item.name, '0', 'any', '0'], { input: s.stdout });
+    assert.equal(inst.status, 0, inst.stderr.toString('utf8'));
+  }
+  assert.equal(readFileSync(join(applyTarget, 'environment'), 'utf8'), 'mainnet\n');
+  assert.equal(existsSync(join(applyTarget, capDirName, longMarker)), true);
+
+  // 5. Failure paths: symlink/junction on cap-disputed directory & non-64hex subdir rejected fail-closed
+  const badSubStream = spawnSync(py, ['-I', '-B', helperBackup, 'stream-subfile', dataDir, 'asset.sqlite.cap-disputed-not64hex/ignored-marker', 'any', '1024'], { encoding: 'utf8' });
+  assert.notEqual(badSubStream.status, 0);
+
+  const badSubInstall = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', applyTarget, 'asset.sqlite.cap-disputed-not64hex/ignored-marker', '0', 'any', '0'], {
+    input: '{"size":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n',
+    encoding: 'utf8',
+  });
+  assert.notEqual(badSubInstall.status, 0);
+
+  const symDataDir = join(root, 'sym-cap-data');
+  const outsideDir = join(root, 'outside-cap');
+  mkdirSync(symDataDir);
+  mkdirSync(outsideDir);
+  writeFileSync(join(outsideDir, longMarker), '');
+  symlinkSync(outsideDir, join(symDataDir, capDirName), process.platform === 'win32' ? 'junction' : 'dir');
+  const symScan = spawnSync(py, ['-I', '-B', helperBackup, 'scan-group', symDataDir, 'data', 'any', ''], { encoding: 'utf8' });
+  assert.notEqual(symScan.status, 0, '符号链接/junction 的 cap-disputed 目录必须被拒绝');
+  assert.match(symScan.stderr, /符号链接/);
+  const symExport = spawnSync(py, ['-I', '-B', helperRestore, 'export-live-dir', symDataDir, 'any', '0', '1'], { encoding: 'utf8' });
+  assert.notEqual(symExport.status, 0, 'pre-restore 导出遇符号链接 cap-disputed 目录必须拒绝');
+});
+
+test('P1-5 (2): restore.sh --apply 两阶段移出不在 manifest.json 内的增量受管秘密/状态文件至保底目录（保底失败或中途篡改零误删）', t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const helperBackup = join(root, 'backup_helper.py');
+  const helperRestore = join(root, 'restore_helper.py');
+  writeFileSync(helperBackup, BACKUP_PY, 'utf8');
+  writeFileSync(helperRestore, RESTORE_PY, 'utf8');
+
+  const confDir = join(root, 'live-conf');
+  const dexConfDir = join(root, 'live-dex-conf');
+  const dataDir = join(root, 'live-data');
+  const preRestoreDir = join(root, 'pre-restore-20261227T040000Z');
+  const oldCapHash = '1'.repeat(64);
+  const newCapHash = '2'.repeat(64);
+  const oldCapSub = `asset.sqlite.cap-disputed-${oldCapHash}`;
+  const newCapSub = `asset.sqlite.cap-disputed-${newCapHash}`;
+  mkdirSync(confDir, { recursive: true });
+  mkdirSync(dexConfDir, { recursive: true });
+  mkdirSync(join(dataDir, 'perpetual'), { recursive: true });
+  mkdirSync(join(dataDir, oldCapSub), { recursive: true });
+  mkdirSync(join(dataDir, newCapSub), { recursive: true });
+  mkdirSync(join(preRestoreDir, 'conf'), { recursive: true });
+
+  // Pre-restore conf/config.json had a custom secretsFile custom-post.json; archive manifest only had config.json & secrets.json
+  const preConfPayload = JSON.stringify({ secretsFile: join(confDir, 'custom-post.json'), port: 4720 }) + '\n';
+  writeFileSync(join(preRestoreDir, 'conf', 'config.json'), preConfPayload, 'utf8');
+  writeFileSync(join(confDir, 'config.json'), JSON.stringify({ secretsFile: join(confDir, 'secrets.json'), port: 4720 }) + '\n', 'utf8');
+  writeFileSync(join(confDir, 'secrets.json'), '{"accounts":{}}\n', 'utf8');
+  writeFileSync(join(confDir, 'login-password'), 'scrypt:added-later\n', 'utf8');
+  writeFileSync(join(confDir, 'custom-post.json'), '{"accounts":{"added":"later"}}\n', 'utf8');
+  // Non-managed example files in CONF_DIR must NOT be touched
+  writeFileSync(join(confDir, 'config.example.json'), '{"example":true}\n', 'utf8');
+  writeFileSync(join(confDir, 'secrets.example.json'), '{"example":true}\n', 'utf8');
+
+  // dex-conf gained keys.env after backup (archive manifest had 0 dex-conf entries)
+  writeFileSync(join(dexConfDir, 'keys.env'), 'TP_DEX_KEYS=post-backup-dex-key\n', 'utf8');
+
+  // data dir has manifest entries + post-backup incremental files (totp.json, *-account.json, new *.sqlite + -wal/-shm, alerts, new cap-disputed)
+  writeFileSync(join(dataDir, 'environment'), 'mainnet\n', 'utf8');
+  const createMiniDb = (dbFile: string) => {
+    const r = spawnSync(py, ['-I', '-B', '-c', 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE t(x INT)"); c.commit(); c.close()', dbFile], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  createMiniDb(join(dataDir, 'executor-live.sqlite'));
+  createMiniDb(join(dataDir, 'security-audit.sqlite'));
+  writeFileSync(join(dataDir, 'security-audit.sqlite-wal'), 'audit-wal-bytes', 'utf8');
+  writeFileSync(join(dataDir, 'security-audit.sqlite-shm'), 'audit-shm-bytes', 'utf8');
+  writeFileSync(join(dataDir, 'totp.json'), '{"secretBase32":"JBSWY3DPEHPK3PXP"}\n', 'utf8');
+  writeFileSync(join(dataDir, 'bybit-account.json'), '{"uid":"u-post-backup"}\n', 'utf8');
+  writeFileSync(join(dataDir, 'perpetual', 'opportunity-alerts.json'), '{"rules":[]}\n', 'utf8');
+  writeFileSync(join(dataDir, oldCapSub, 'kept-marker'), '');
+  writeFileSync(join(dataDir, oldCapSub, 'post-backup-marker'), '');
+  writeFileSync(join(dataDir, newCapSub, 'new-dispute-marker'), '');
+
+  const manifestPath = join(root, 'manifest.json');
+  writeFileSync(manifestPath, JSON.stringify({
+    schemaVersion: 1,
+    backupId: 'tp-backup-20261220T031500Z',
+    entries: [
+      { path: 'conf/config.json', group: 'conf', name: 'config.json', kind: 'config', ownerRole: 'service' },
+      { path: 'conf/secrets.json', group: 'conf', name: 'secrets.json', kind: 'secret', ownerRole: 'service' },
+      { path: 'data/environment', group: 'data', name: 'environment', kind: 'state', ownerRole: 'service' },
+      { path: 'data/executor-live.sqlite', group: 'data', name: 'executor-live.sqlite', kind: 'sqlite', ownerRole: 'service' },
+      { path: `data/${oldCapSub}/kept-marker`, group: 'data', name: `${oldCapSub}/kept-marker`, kind: 'state', ownerRole: 'service' },
+    ],
+  }, null, 2) + '\n', 'utf8');
+
+  const buildKeep = (group: string) => {
+    const res = spawnSync(py, ['-I', '-B', helperRestore, 'build-keep-spec', manifestPath, group, join(preRestoreDir, 'conf', 'config.json'), confDir], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return res.stdout;
+  };
+
+  // Failure Path 1: If archive-unlisted fails (e.g. target path is a regular file instead of a directory), NO live files are removed!
+  const blockedDst = join(root, 'blocked-file-not-dir');
+  writeFileSync(blockedDst, 'blocker', 'utf8');
+  const dataKeepJson = buildKeep('data');
+  const expData1 = spawnSync(py, ['-I', '-B', helperRestore, 'export-unlisted', dataDir, 'data', 'any', '0'], {
+    input: Buffer.from(dataKeepJson, 'utf8'),
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(expData1.status, 0, expData1.stderr.toString('utf8'));
+  const failedArchive = spawnSync(py, ['-I', '-B', helperRestore, 'archive-unlisted', blockedDst], { input: expData1.stdout, encoding: 'utf8' });
+  assert.notEqual(failedArchive.status, 0, '保底目录不可写或非目录时 archive-unlisted 必须失败中止');
+  assert.equal(existsSync(join(dataDir, 'totp.json')), true, '保底落盘失败时严禁删除任何生产文件');
+  assert.equal(existsSync(join(dataDir, 'bybit-account.json')), true);
+  assert.equal(existsSync(join(dataDir, 'security-audit.sqlite')), true);
+
+  // Failure Path 2: Archive succeeds, then totp.json is modified before commit-unlisted -> commit-unlisted detects SHA mismatch and aborts!
+  const archivePlanRes = spawnSync(py, ['-I', '-B', helperRestore, 'archive-unlisted', join(preRestoreDir, 'data')], {
+    input: expData1.stdout,
+    encoding: 'utf8',
+  });
+  assert.equal(archivePlanRes.status, 0, archivePlanRes.stderr);
+  const origTotp = readFileSync(join(dataDir, 'totp.json'), 'utf8');
+  writeFileSync(join(dataDir, 'totp.json'), '{"tamperedAfterArchive":true}\n', 'utf8');
+  const tamperedCommit = spawnSync(py, ['-I', '-B', helperRestore, 'commit-unlisted', dataDir, 'data', 'any', '0'], {
+    input: archivePlanRes.stdout,
+    encoding: 'utf8',
+  });
+  assert.notEqual(tamperedCommit.status, 0, '保底核验后文件发生变更时 commit-unlisted 必须拒绝删除');
+  assert.equal(existsSync(join(dataDir, 'totp.json')), true);
+  // Restore original totp.json content for clean full displacement run
+  writeFileSync(join(dataDir, 'totp.json'), origTotp, 'utf8');
+
+  // Success Path: Full two-phase displacement across conf, dex-conf, and data
+  for (const [grp, dir, deny] of [
+    ['conf', confDir, '1'],
+    ['dex-conf', dexConfDir, '1'],
+    ['data', dataDir, '0'],
+  ] as const) {
+    const keepSpec = buildKeep(grp);
+    const exp: SpawnSyncReturns<Buffer> = spawnSync(py, ['-I', '-B', helperRestore, 'export-unlisted', dir, grp, 'any', deny], {
+      input: Buffer.from(keepSpec, 'utf8'),
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    assert.equal(exp.status, 0, exp.stderr.toString('utf8'));
+    const arc: SpawnSyncReturns<string> = spawnSync(py, ['-I', '-B', helperRestore, 'archive-unlisted', join(preRestoreDir, grp)], {
+      input: exp.stdout,
+      encoding: 'utf8',
+    });
+    assert.equal(arc.status, 0, arc.stderr);
+    const com: SpawnSyncReturns<string> = spawnSync(py, ['-I', '-B', helperRestore, 'commit-unlisted', dir, grp, 'any', deny], {
+      input: arc.stdout,
+      encoding: 'utf8',
+    });
+    assert.equal(com.status, 0, com.stderr);
+  }
+
+  // Unlisted managed files are gone from live directories AND preserved byte-for-byte in preRestoreDir
+  assert.equal(existsSync(join(confDir, 'login-password')), false);
+  assert.equal(existsSync(join(confDir, 'custom-post.json')), false);
+  assert.equal(readFileSync(join(preRestoreDir, 'conf', 'login-password'), 'utf8'), 'scrypt:added-later\n');
+  assert.equal(readFileSync(join(preRestoreDir, 'conf', 'custom-post.json'), 'utf8'), '{"accounts":{"added":"later"}}\n');
+  // Non-managed *.example.json files in CONF_DIR remain untouched
+  assert.equal(existsSync(join(confDir, 'config.example.json')), true);
+  assert.equal(existsSync(join(confDir, 'secrets.example.json')), true);
+
+  assert.equal(existsSync(join(dexConfDir, 'keys.env')), false);
+  assert.equal(readFileSync(join(preRestoreDir, 'dex-conf', 'keys.env'), 'utf8'), 'TP_DEX_KEYS=post-backup-dex-key\n');
+
+  for (const rel of [
+    ['totp.json'],
+    ['bybit-account.json'],
+    ['security-audit.sqlite'],
+    ['security-audit.sqlite-wal'],
+    ['security-audit.sqlite-shm'],
+    ['perpetual', 'opportunity-alerts.json'],
+    [oldCapSub, 'post-backup-marker'],
+    [newCapSub, 'new-dispute-marker'],
+  ]) {
+    assert.equal(existsSync(join(dataDir, ...rel)), false, `增量受管文件 ${rel.join('/')} 应已从生产目录移出`);
+    assert.equal(existsSync(join(preRestoreDir, 'data', ...rel)), true, `增量受管文件 ${rel.join('/')} 必须保留在保底目录`);
+  }
+  assert.equal(readFileSync(join(preRestoreDir, 'data', 'totp.json'), 'utf8'), origTotp);
+  assert.equal(readFileSync(join(preRestoreDir, 'data', 'security-audit.sqlite-wal'), 'utf8'), 'audit-wal-bytes');
+  assert.equal(existsSync(join(dataDir, newCapSub)), false, '已排空的增量 cap-disputed 子目录应被清理');
+
+  // Manifest entries remain intact, and re-scanning live directories matches manifest.json 1-to-1
+  assert.equal(readFileSync(join(dataDir, 'environment'), 'utf8'), 'mainnet\n');
+  assert.equal(existsSync(join(dataDir, 'executor-live.sqlite')), true);
+  assert.equal(existsSync(join(dataDir, oldCapSub, 'kept-marker')), true);
+
+  const postDataScan = JSON.parse(
+    spawnSync(py, ['-I', '-B', helperBackup, 'scan-group', dataDir, 'data', 'any', ''], { encoding: 'utf8' }).stdout,
+  ) as { entries: Array<{ name: string }> };
+  assert.deepEqual(
+    postDataScan.entries.map(e => e.name),
+    [`${oldCapSub}/kept-marker`, 'environment', 'executor-live.sqlite'],
+  );
+});
+
+test('P1-5 (3): backup.sh 与 restore.sh --apply 协调 .install.lock 与 .backup.lock（非阻塞锁冲突立即拒绝、释放已持锁并兼容只读 APP_DIR）', t => {
+  const bash = nativeBash();
+  if (!bash) {
+    t.skip('当前环境缺少原生 bash');
+    return;
+  }
+  const root = makeSandbox(t);
+  const shellPath = (p: string) => p.replaceAll('\\', '/');
+
+  const backupSrc = readUnix('deploy/backup.sh');
+  const bHelpersStart = backupSrc.indexOf('mode_denies_other_writers() {');
+  const bHelpersEnd = backupSrc.indexOf('\nload_backup_conf() {', bHelpersStart);
+  const bLockStart = backupSrc.indexOf('acquire_maintenance_locks() {');
+  const bLockEnd = backupSrc.indexOf('\nacquire_maintenance_locks\n', bLockStart);
+  assert.ok(bHelpersStart > 0 && bHelpersEnd > bHelpersStart && bLockStart > 0 && bLockEnd > bLockStart);
+  const backupHelpersFn = backupSrc.slice(bHelpersStart, bHelpersEnd);
+  const backupLockFn = backupSrc.slice(bLockStart, bLockEnd);
+
+  const restoreSrc = readUnix('deploy/restore.sh');
+  const rHelpersStart = restoreSrc.indexOf('mode_denies_other_writers() {');
+  const rHelpersEnd = restoreSrc.indexOf('\nif [[ -z "$BACKUP_STATUS_FILE" ]]; then', rHelpersStart);
+  const rLockStart = restoreSrc.indexOf('acquire_restore_locks() {');
+  const rLockEnd = restoreSrc.indexOf('\nacquire_restore_locks\n', rLockStart);
+  assert.ok(rHelpersStart > 0 && rHelpersEnd > rHelpersStart && rLockStart > 0 && rLockEnd > rLockStart);
+  const restoreHelpersFn = restoreSrc.slice(rHelpersStart, rHelpersEnd);
+  const restoreLockFn = restoreSrc.slice(rLockStart, rLockEnd);
+
+  const appDir = join(root, 'opt-tp');
+  const backupDir = join(root, 'backups');
+  mkdirSync(appDir, { recursive: true });
+  mkdirSync(backupDir, { recursive: true });
+  const archiveFile = join(backupDir, 'tp-backup-20261227T031500Z.tar.gz');
+  writeFileSync(archiveFile, 'stub', 'utf8');
+
+  // Windows Git Bash lacks util-linux flock(1); stub stat/flock deterministically while exercising the exact bash lock functions.
+  const runBackupLocks = (opts: { busyFd?: 8 | 9; readOnlyAppDir?: boolean; badInstallMode?: boolean }) => {
+    const traceFile = join(root, `trace-b-${Math.random().toString(16).slice(2)}.log`);
+    const script = [
+      'set -euo pipefail',
+      'TEST_MODE=1 STATUS_ARMED=1 INSTALL_LOCK_HELD=0 BACKUP_LOCK_HELD=0',
+      `APP_DIR=${JSON.stringify(shellPath(appDir))} BACKUP_DIR=${JSON.stringify(shellPath(backupDir))}`,
+      `TRACE_FILE=${JSON.stringify(shellPath(traceFile))}`,
+      'fail() { printf "FAIL|armed=%s|%s\\n" "$STATUS_ARMED" "$*" >&2; exit 1; }',
+      'stat() {',
+      '  local fmt="$2" target="${!#}" uid',
+      '  uid=$(id -u)',
+      '  if [[ "$fmt" == "%u" ]]; then printf "%s\\n" "$uid"; return 0; fi',
+      '  if [[ "$fmt" == "%u:%h" ]]; then printf "%s:1\\n" "$uid"; return 0; fi',
+      `  if [[ "$fmt" == "%a" ]]; then`,
+      `    if [[ "$target" == */.install.lock ]]; then printf "${opts.badInstallMode ? '666' : '644'}\\n"; else printf "600\\n"; fi`,
+      '    return 0',
+      '  fi',
+      '  command stat "$@"',
+      '}',
+      'flock() {',
+      '  printf "flock:%s\\n" "$*" >>"$TRACE_FILE"',
+      `  if [[ "$1" == "-n" && "$2" == "${opts.busyFd ?? 0}" ]]; then return 1; fi`,
+      '  return 0',
+      '}',
+      backupHelpersFn,
+      backupLockFn,
+      opts.readOnlyAppDir ? 'test() { if [[ "$1" == "-w" && "$2" == "$APP_DIR" ]]; then return 1; fi; builtin test "$@"; }' : ':',
+      'acquire_maintenance_locks',
+      'printf "OK|install=%s|backup=%s|armed=%s\\n" "$INSTALL_LOCK_HELD" "$BACKUP_LOCK_HELD" "$STATUS_ARMED"',
+    ].join('\n') + '\n';
+    const res = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+      input: script,
+      encoding: 'utf8',
+      env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' },
+    });
+    const trace = existsSync(traceFile) ? readFileSync(traceFile, 'utf8') : '';
+    return { res, trace };
+  };
+
+  // 1. Normal acquisition creates & locks both .install.lock (fd 8) and .backup.lock (fd 9)
+  const okB = runBackupLocks({});
+  assert.equal(okB.res.status, 0, okB.res.stderr);
+  assert.equal(okB.res.stdout.trim(), 'OK|install=1|backup=1|armed=1');
+  assert.match(okB.trace, /flock:-n 8/);
+  assert.match(okB.trace, /flock:-n 9/);
+  assert.equal(existsSync(join(appDir, '.install.lock')), true);
+  assert.equal(existsSync(join(backupDir, '.backup.lock')), true);
+
+  // 2. .install.lock busy -> immediate non-blocking failure with clear conflict message & STATUS_ARMED=0
+  const busyInstallB = runBackupLocks({ busyFd: 8 });
+  assert.notEqual(busyInstallB.res.status, 0);
+  assert.match(busyInstallB.res.stderr, /armed=0/);
+  assert.match(busyInstallB.res.stderr, /锁冲突.*\.install\.lock/);
+  assert.doesNotMatch(busyInstallB.trace, /flock:-n 9/, '.install.lock 冲突时应立即退出不继续抢 .backup.lock');
+
+  // 3. .backup.lock busy -> immediate non-blocking failure AND releases already-acquired .install.lock (flock -u 8)
+  const busyBackupB = runBackupLocks({ busyFd: 9 });
+  assert.notEqual(busyBackupB.res.status, 0);
+  assert.match(busyBackupB.res.stderr, /armed=0/);
+  assert.match(busyBackupB.res.stderr, /锁冲突.*\.backup\.lock/);
+  assert.match(busyBackupB.trace, /flock:-u 8/, '.backup.lock 冲突退出前必须释放已持有的 .install.lock');
+
+  // 4. World-writable .install.lock (0666) rejected fail-closed with STATUS_ARMED=1
+  const badModeB = runBackupLocks({ badInstallMode: true });
+  assert.notEqual(badModeB.res.status, 0);
+  assert.match(badModeB.res.stderr, /armed=1/);
+  assert.match(badModeB.res.stderr, /安装锁文件未通过安全校验/);
+
+  // 5. Read-only APP_DIR (systemd ProtectSystem=strict) with existing 0644 .install.lock opens fd 8 read-only and succeeds
+  const roAppB = runBackupLocks({ readOnlyAppDir: true });
+  assert.equal(roAppB.res.status, 0, roAppB.res.stderr);
+  assert.equal(roAppB.res.stdout.trim(), 'OK|install=1|backup=1|armed=1');
+
+  // 6. Test restore.sh --apply acquire_restore_locks on .install.lock & .backup.lock conflicts
+  const runRestoreLocks = (busyFd?: 8 | 9) => {
+    const traceFile = join(root, `trace-r-${Math.random().toString(16).slice(2)}.log`);
+    const script = [
+      'set -euo pipefail',
+      'TEST_MODE=1 INSTALL_LOCK_HELD=0 BACKUP_LOCK_HELD=0 BACKUP_DIR=""',
+      `APP_DIR=${JSON.stringify(shellPath(appDir))} ARCHIVE=${JSON.stringify(shellPath(archiveFile))}`,
+      `TRACE_FILE=${JSON.stringify(shellPath(traceFile))}`,
+      'fail() { printf "FAIL|%s\\n" "$*" >&2; exit 1; }',
+      'stat() {',
+      '  local fmt="$2" target="${!#}" uid',
+      '  uid=$(id -u)',
+      '  if [[ "$fmt" == "%u" ]]; then printf "%s\\n" "$uid"; return 0; fi',
+      '  if [[ "$fmt" == "%u:%h" ]]; then printf "%s:1\\n" "$uid"; return 0; fi',
+      '  if [[ "$fmt" == "%a" ]]; then',
+      '    if [[ "$target" == */.install.lock ]]; then printf "644\\n"; elif [[ "$target" == */backups ]]; then printf "700\\n"; else printf "600\\n"; fi',
+      '    return 0',
+      '  fi',
+      '  command stat "$@"',
+      '}',
+      'flock() {',
+      '  printf "flock:%s\\n" "$*" >>"$TRACE_FILE"',
+      `  if [[ "$1" == "-n" && "$2" == "${busyFd ?? 0}" ]]; then return 1; fi`,
+      '  return 0',
+      '}',
+      restoreHelpersFn,
+      restoreLockFn,
+      'acquire_restore_locks',
+      'printf "OK|install=%s|backup=%s\\n" "$INSTALL_LOCK_HELD" "$BACKUP_LOCK_HELD"',
+    ].join('\n') + '\n';
+    const res = spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+      input: script,
+      encoding: 'utf8',
+      env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' },
+    });
+    const trace = existsSync(traceFile) ? readFileSync(traceFile, 'utf8') : '';
+    return { res, trace };
+  };
+
+  const okR = runRestoreLocks();
+  assert.equal(okR.res.status, 0, okR.res.stderr);
+  assert.equal(okR.res.stdout.trim(), 'OK|install=1|backup=1');
+
+  const busyInstallR = runRestoreLocks(8);
+  assert.notEqual(busyInstallR.res.status, 0);
+  assert.match(busyInstallR.res.stderr, /锁冲突.*\.install\.lock.*已拒绝执行恢复/);
+
+  const busyBackupR = runRestoreLocks(9);
+  assert.notEqual(busyBackupR.res.status, 0);
+  assert.match(busyBackupR.res.stderr, /锁冲突.*\.backup\.lock.*已拒绝执行恢复/);
+  assert.match(busyBackupR.trace, /flock:-u 8/);
 });

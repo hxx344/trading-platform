@@ -1,5 +1,24 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
+## 审计链去噪与增量水位核验、二次校验会话/全局限速及控制面预检审计校准（2026-12-27，R3）
+
+- **用户可见行为**：
+  - 只读展示/查询与下单前试算预览类 `POST`（`isDisplayRead`、`EXEMPT_WRITE_ROUTES` 中的 `readonly_query` 与 `readonly_preview`）、交易模式无状态活动心跳（`POST /api/security/trading-mode/activity`）以及关注标的未发生变更的周期续期（`POST /api/var-screener/watch`）不再写入 `security-audit.sqlite`，消除只读轮询伪写记录淹没 `#/audit` 流水与 `synchronous=FULL` 同步刷盘抖动；关注标的列表实际变更或失败响应、以及全部真实配置/交易/鉴权/安全策略写操作照常完整入链。
+  - 拆分部署（`control` + `executor`）下执行面对 `POST /api/update/apply` 的 `204` 内部授权预检在审计流水中记为 `system.update_authorize`，不再误记为更新已应用的 `system.update_apply`；未携带 `Sec-Fetch-Site` 头的同源 `https://<host>` 密码登录请求正常放行。
+  - 状态轮询（`GET /api/security/status`）与审计列表查询（`GET /api/security/audit`）基于已验证锚点水位做增量链校验并在过期时有界分段复核历史记录；手动触发「全量校验」（`POST /api/security/audit/verify`）与导出（`GET /api/security/audit/export`）保持从 `#1` 起全表逐行复验。
+  - 二次校验（`POST /api/security/step-up`）失败计数同时写入来源地址桶、会话摘要桶（`stepup-sid:<sha256>`）与全局退避桶（`__stepup_global__`），同一会话切换来源 IP 连续失败同样触发 `429` 退避锁定；密钥轮换后台到期巡检降频至 60 秒并按 `asset.sqlite`（含 `-wal`）元数据指纹复用连接发现缓存。
+- **影响面与待改文件**：
+  - `src/http.ts`：排除只读查询/预览与无状态续期心跳的写审计拦截、跟踪 `var-screener/watch` 关注列表变更、区分控制面 `204` 更新预检审计动作 `system.update_authorize`、`sameOrigin` 补齐 `https://${host}` 同源校验。
+  - `src/security/audit-log.ts`：引入已验证锚点水位增量校验与有界历史分段复核，`query()` 复用增量校验，`verifyChain()` 与 `exportEntries()` 保持 `#1` 全量核验。
+  - `src/security/login-throttle.ts`、`src/service/security-wiring.ts`：`stepUpFailed`/`stepUpWaitMs`/`stepUpSucceeded` 纳入会话摘要桶与全局退避桶；`discoverAssetConnectionMetadata` 按 `asset.sqlite` 及 `-wal` 的 `dev:ino:mtimeMs:size` 缓存元数据。
+  - `src/security/key-rotation.ts`、`src/service/runtime-assembly.ts`：`dueReminders()` 改用 `refreshDiscovery(false)` 复用发现 TTL，后台轮换提醒巡检周期调整为 60 秒。
+  - `test/security-audit.test.ts`、`test/http.test.ts`、`test/control-update.test.ts`、`docs/security-audit.md`：补齐失败路径与契约一致性回归测试及文档记录。
+- **失败路径与回滚版本**：
+  - 增量水位校验一旦发现链头回退、总行数与尾序号不一致、锚点行缺失/哈希失配或历史分段哈希断裂，立即清空锚点并回退全量校验定位精确 `brokenAtSeq`；`login_throttle` 仅落盘会话 ID 的单向 SHA-256 摘要，绝不落盘会话原文；`asset.sqlite` 缺失、权限异常或为符号链接时保持空列表安全回退。
+  - 无 `config.json`、`secrets.json` 或 SQLite 表结构破坏性变更，核清在途操作后可直接无损回滚至已发布正式版 **`v0.392.1`**（亦兼容回滚至 **`v0.391.2`**）。
+- **范围外事项**：
+  - 不修改 2FA 绑定/恢复码算法、高危写路由二次校验分级矩阵（`src/security/step-up.ts`、`src/security/write-route-policy.ts`）、只读令牌白名单或任何实盘交易下单与风控逻辑。
+
 ## 生产写路由二次校验全覆盖清单与策略补齐（2026-12-25，R3）
 
 - **用户可见行为**：

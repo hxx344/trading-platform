@@ -5,12 +5,12 @@
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { verifyPassword, type PasswordHash } from '../login-password.ts';
+import { throttleAddress, verifyPassword, type PasswordHash } from '../login-password.ts';
 import { registerModuleHttp } from '../module-routes.ts';
 import type { ServiceSecrets } from './config.ts';
 import { openSecurityDatabase, type SecurityDatabase } from '../security/db.ts';
 import { openTotpManager, type TotpManager } from '../security/totp.ts';
-import { createPersistentLoginThrottle, type PersistentLoginThrottle } from '../security/login-throttle.ts';
+import { createPersistentLoginThrottle, encodeStepUpThrottleKey, type PersistentLoginThrottle } from '../security/login-throttle.ts';
 import { createAuditLogStore, type AuditLogStore } from '../security/audit-log.ts';
 import { advanceUpdateFactorEpoch, createStepUpManager, type StepUpManager } from '../security/step-up.ts';
 import { createKeyRotationTracker, type DiscoveredKeyMetadata, type KeyRotationTracker } from '../security/key-rotation.ts';
@@ -18,6 +18,12 @@ import { securityHttp } from '../security/http.ts';
 import type { SecurityHttpBridge } from '../security/types.ts';
 
 const MAX_SESSION_IPS = 256;
+const MAX_ASSET_DISCOVERY_CACHE_DIRS = 32;
+
+const assetDiscoveryCache = new Map<string, {
+  sig: string;
+  rows: readonly { exchange: string; parsedTs: number | null }[];
+}>();
 
 const DYNAMIC_CREDENTIAL_FILES: readonly { file: string; id: string; kind: 'api_key' | 'hot_wallet'; label: string }[] = [
   { file: 'apyx-wallet.json', id: 'wallet:apyx:cow', kind: 'hot_wallet', label: 'Apyx CoW 执行热钱包' },
@@ -47,33 +53,68 @@ function safeMtimeMs(filePath: string | undefined, fallback: number): number {
   }
 }
 
-/** 仅读取 asset.sqlite connections 表的非敏感连接名与更新时间，绝不读取 encrypted 列。 */
+/** 仅读取 asset.sqlite connections 表的非敏感连接名与更新时间，绝不读取 encrypted 列；文件与 -wal 未变化时直接复用缓存。 */
 function discoverAssetConnectionMetadata(dir: string, fallbackNow: number): DiscoveredKeyMetadata[] {
   const assetDbPath = join(dir, 'asset.sqlite');
-  if (!existsSync(assetDbPath)) return [];
+  if (!existsSync(assetDbPath)) {
+    assetDiscoveryCache.delete(dir);
+    return [];
+  }
   let db: DatabaseSync | null = null;
   try {
-    const stat = lstatSync(assetDbPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) return [];
+    const stat = lstatSync(assetDbPath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+      assetDiscoveryCache.delete(dir);
+      return [];
+    }
+    const walStat = lstatSync(`${assetDbPath}-wal`, { throwIfNoEntry: false });
+    if (walStat && walStat.isSymbolicLink()) {
+      assetDiscoveryCache.delete(dir);
+      return [];
+    }
+    const walPart = walStat && walStat.isFile() ? `${walStat.mtimeMs}:${walStat.size}` : 'none';
+    const sig = `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}|${walPart}`;
+    const cached = assetDiscoveryCache.get(dir);
+    if (cached && cached.sig === sig) {
+      return cached.rows.map(item => ({
+        id: `asset:conn:${item.exchange}`,
+        kind: 'api_key',
+        label: `资产账本 ${item.exchange} 连接凭据`,
+        source: 'asset.sqlite',
+        createdAt: item.parsedTs ?? fallbackNow,
+      }));
+    }
+
     db = new DatabaseSync(assetDbPath, { readOnly: true });
     const table = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'connections'").get();
-    if (!table) return [];
+    if (!table) {
+      assetDiscoveryCache.set(dir, { sig, rows: [] });
+      return [];
+    }
     const rows = db.prepare('SELECT exchange, updated_at FROM connections ORDER BY exchange ASC LIMIT 64').all();
-    const out: DiscoveredKeyMetadata[] = [];
+    const parsedRows: { exchange: string; parsedTs: number | null }[] = [];
     for (const row of rows) {
       const exchange = String(row.exchange ?? '').trim();
       if (!exchange || exchange.startsWith('evm-') || exchange === 'variational') continue;
       const parsedTs = Date.parse(String(row.updated_at ?? ''));
-      const createdAt = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : fallbackNow;
-      out.push({
-        id: `asset:conn:${exchange}`,
-        kind: 'api_key',
-        label: `资产账本 ${exchange} 连接凭据`,
-        source: 'asset.sqlite',
-        createdAt,
+      parsedRows.push({
+        exchange,
+        parsedTs: Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : null,
       });
     }
-    return out;
+    if (assetDiscoveryCache.has(dir)) assetDiscoveryCache.delete(dir);
+    assetDiscoveryCache.set(dir, { sig, rows: parsedRows });
+    while (assetDiscoveryCache.size > MAX_ASSET_DISCOVERY_CACHE_DIRS) {
+      const oldest = assetDiscoveryCache.keys().next().value;
+      if (oldest !== undefined) assetDiscoveryCache.delete(oldest);
+    }
+    return parsedRows.map(item => ({
+      id: `asset:conn:${item.exchange}`,
+      kind: 'api_key',
+      label: `资产账本 ${item.exchange} 连接凭据`,
+      source: 'asset.sqlite',
+      createdAt: item.parsedTs ?? fallbackNow,
+    }));
   } catch {
     return [];
   } finally {
@@ -198,7 +239,7 @@ export function createSecurityRuntime({
     const totp = openTotpManager({ dir, now, log, beforeFactorChange: () => advanceUpdateFactorEpoch(database.db, now()) });
     const throttle = createPersistentLoginThrottle(database.db, { now });
     const audit = createAuditLogStore(database.db, { now });
-    const stepUp = createStepUpManager({
+    const rawStepUp = createStepUpManager({
       db: database.db,
       totp,
       throttle,
@@ -212,6 +253,13 @@ export function createSecurityRuntime({
         hasLoginPassword: () => false,
       }),
     });
+    const stepUp: StepUpManager = {
+      ...rawStepUp,
+      issue: input => rawStepUp.issue({
+        ...input,
+        ipKey: encodeStepUpThrottleKey(input.ipKey, input.sessionId),
+      }),
+    };
     const keyRotation = createKeyRotationTracker(database.db, {
       now,
       discover: () => [
@@ -240,7 +288,11 @@ export function createSecurityRuntime({
         audit,
         stepUp,
         keyRotation,
-        clientIp: sid => sessionIps.get(sid) ?? sid,
+        clientIp: sid => {
+          const rawIp = sessionIps.get(sid);
+          const normIp = rawIp && (rawIp.includes('.') || rawIp.includes(':')) ? throttleAddress(rawIp) : (rawIp ?? sid);
+          return encodeStepUpThrottleKey(normIp, sid);
+        },
       }),
     ]);
 

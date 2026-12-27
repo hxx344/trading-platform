@@ -229,7 +229,10 @@ export function createMarketClient(socketPath: string): MarketClient & { close()
         try {
           const res = await open(socketPath, MARKET_PATH + 'stream/' + op, body, streamAbort.signal);
           try {
-            if (res.statusCode !== 200 || instanceOf(res) !== lease.instance || active !== lease) throw new MarketError('行情订阅未就绪');
+            if (res.statusCode !== 200 || instanceOf(res) !== lease.instance || active !== lease) {
+              res.resume();
+              throw new MarketError('行情订阅未就绪', res.statusCode && res.statusCode !== 200 ? res.statusCode : 503);
+            }
             online = true;
             await frames(res, value => { if (active === lease && !signal.aborted) callbacks.data(value); });
           } finally { res.destroy(); }

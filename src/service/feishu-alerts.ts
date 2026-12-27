@@ -2,6 +2,7 @@
 // queues through the notifier names its category; a category switched off here is logged and not queued. The switches
 // live in notify.sqlite beside the outbox (a table older versions never read), on a connection of their own.
 import { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT, runPassiveCheckpoint, type WalCheckpointResult } from '../core/sqlite-base.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { FeishuCard } from './feishu-card.ts';
 
@@ -174,7 +175,7 @@ export function openAlertSettings(file: string, { robot, groups, onChange, now =
   let db: DatabaseSync | null = null, error: string | null = null;
   try {
     db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=${DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT};
       CREATE TABLE IF NOT EXISTS alert_switches (category TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL);`);
     for (const row of db.prepare('SELECT category, enabled, updated_at AS at FROM alert_switches').all() as { category: string; enabled: number; at: number }[]) {
       if (!BY_ID.has(row.category)) continue;
@@ -220,6 +221,12 @@ export function openAlertSettings(file: string, { robot, groups, onChange, now =
       try { onChange?.(text); } catch (failure) { log(`飞书告警设置已保存，但修改通知未能入队：${failure instanceof Error ? failure.message.slice(0, 160) : String(failure)}`); }
       return view();
     },
+    journalSizeLimitBytes: (): number => (db
+      ? Number((db.prepare('PRAGMA journal_size_limit').get() as { journal_size_limit?: number } | undefined)?.journal_size_limit ?? -1)
+      : -1),
+    checkpointPassive: (): WalCheckpointResult => (db
+      ? runPassiveCheckpoint(db)
+      : { ok: false, skipped: true, busy: 0, logFrames: 0, checkpointedFrames: 0 }),
     close: (): void => { try { db?.close(); } catch { /* best effort */ } db = null; },
   };
 }

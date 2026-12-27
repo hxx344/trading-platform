@@ -1,4 +1,5 @@
 // Execution-side public data adapters. Page projections, resume checkpoints, paper positions and tokens remain local.
+import { anySignal } from '../any-signal.mjs';
 import type { MarketClient } from '../market/ipc.ts';
 import type { OkxDirectory } from '../chain-arb/okx-network.ts';
 import { parseChainArb, type DepositVenue } from '../chain-arb/model.ts';
@@ -12,6 +13,7 @@ import type { Exchange, ExchangeQuote, SpreadMarket } from '../vendor/exchange-c
 import type { ReadFundingLeg } from '../monitor/funding-archive.ts';
 import { variationalRequestError, type VariationalPublicFunding } from '../vendor/variational-market.mjs';
 import { createPerpetualEstimates, type MarketDepthResult } from '../vendor/perpetual-estimates.mjs';
+import type { PerpetualFxSnapshot } from '../vendor/perpetual-fx.ts';
 import { applyIpcPerpetualQuote, perpetualPriceIdentity, type IpcPerpetualQuotePatchTuple, type PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import type { PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
@@ -33,8 +35,9 @@ export interface RemoteComparison {
 export interface RemotePerpetual {
   subscribe: SubscribeFeed;
   epoch(): string | null;
-  execution: (getQuote: (exchange: string, symbol: string) => PerpetualQuote | undefined) => Pick<PerpetualExecutionService, 'depth' | 'exit' | 'fx' | 'stop'> & {
-    backgroundBooks?: (legs: PerpetualQuote[]) => Promise<MarketDepthResult[] | null>;
+  execution: (getQuote: (exchange: string, symbol: string) => PerpetualQuote | undefined) => Pick<PerpetualExecutionService, 'depth' | 'exit' | 'stop'> & {
+    fx: (signal?: AbortSignal) => Promise<PerpetualFxSnapshot>;
+    backgroundBooks?: (legs: PerpetualQuote[], signal?: AbortSignal) => Promise<MarketDepthResult[] | null>;
   };
   metrics: NonNullable<PerpetualMarketMetricsServiceOptions['reader']>;
   funding: PerpetualFundingReader;
@@ -142,18 +145,32 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
         prev?.();
       };
 
-      const waitRetry = (): Promise<void> => new Promise(resolve => {
-        if (life.signal.aborted) { resolve(); return; }
-        const timer = setTimeout(() => { life.signal.removeEventListener('abort', onAbort); resolve(); }, 200);
-        timer.unref?.();
-        const onAbort = () => { clearTimeout(timer); resolve(); };
-        life.signal.addEventListener('abort', onAbort, { once: true });
-      });
+      let retryDelay = 200;
+      const waitRetry = (): Promise<void> => {
+        if (life.signal.aborted) return Promise.resolve();
+        const delay = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, 3_000);
+        const deadline = performance.now() + delay;
+        return new Promise(resolve => {
+          let timer: ReturnType<typeof setTimeout>;
+          const finish = () => { life.signal.removeEventListener('abort', onAbort); resolve(); };
+          const arm = () => {
+            const remaining = deadline - performance.now();
+            if (remaining <= 0 || life.signal.aborted) { finish(); return; }
+            timer = setTimeout(arm, Math.ceil(remaining));
+            timer.unref?.();
+          };
+          const onAbort = () => { clearTimeout(timer); finish(); };
+          life.signal.addEventListener('abort', onAbort, { once: true });
+          arm();
+        });
+      };
 
-      const connectOnce = async (): Promise<void> => {
+      const connectOnce = async (backoffFirst = false): Promise<void> => {
         if (connecting || life.signal.aborted) return;
         connecting = true;
         try {
+          if (backoffFirst) await waitRetry();
           while (!life.signal.aborted && !stopInner) {
             const epochBefore = client.epoch();
             let wideHistory = false;
@@ -192,7 +209,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
             const stop = client.stream(streamOp, null, {
               data(raw) {
                 if (life.signal.aborted || myToken !== streamToken) return;
-                if (!gotFrame) { gotFrame = true; clearWatch(); }
+                if (!gotFrame) { gotFrame = true; retryDelay = 200; clearWatch(); }
                 const event = raw as FeedEvent | { type: 'quotePatches'; patches: IpcPerpetualQuotePatchTuple[]; removed: string[] };
                 if (event.type === 'reset') {
                   hydratedQuotes.clear();
@@ -220,6 +237,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
               },
               down() {
                 if (life.signal.aborted || myToken !== streamToken) return;
+                const hadFrame = gotFrame;
                 supportsBackgroundBooks = false;
                 hydratedQuotes.clear();
                 cached.clear();
@@ -228,11 +246,12 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                 clearInner();
                 down();
                 if (connecting) { downDuringOpen = true; return; }
-                if (!life.signal.aborted) void connectOnce();
+                if (!life.signal.aborted) void connectOnce(!hadFrame);
               },
             });
             if (myToken !== streamToken || downDuringOpen) {
               stop();
+              if (!gotFrame) await waitRetry();
               continue;
             }
             stopInner = stop;
@@ -262,17 +281,20 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     },
     execution(getQuote) {
       const stop = new AbortController();
+      const execSignal = (signal?: AbortSignal) => signal ? anySignal([stop.signal, signal]) : stop.signal;
+      const fx = (signal?: AbortSignal) => read<PerpetualFxSnapshot>('perpetual.fx', null, execSignal(signal));
       return {
         ...createPerpetualEstimates({ getQuote, clock,
           books: legs => read('perpetual.books', { legs: legs.map(({ exchange, symbol, historyIdentity }) => ({ exchange, symbol, identity: historyIdentity })) }, stop.signal),
-          fx: () => read('perpetual.fx', null, stop.signal),
+          fx: () => fx(),
         }),
-        async backgroundBooks(legs) {
+        fx,
+        async backgroundBooks(legs, signal) {
           if (!supportsBackgroundBooks) return null;
           try {
             return await read<MarketDepthResult[]>('perpetual.backgroundBooks', {
               legs: legs.map(({ exchange, symbol, historyIdentity }) => ({ exchange, symbol, identity: historyIdentity })),
-            }, stop.signal);
+            }, execSignal(signal));
           } catch (error) {
             if (error instanceof Error && error.message === '未知公开行情操作') {
               supportsBackgroundBooks = false;

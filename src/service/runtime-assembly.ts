@@ -29,6 +29,7 @@ import type { createServiceUpdates, UpdateFetch } from './update.ts';
 import { createWatch, watchLoop, type Watch } from './watch.ts';
 
 const NOTIFY_MS = 2_000;
+export const KEY_ROTATION_CHECK_MS = 60_000;
 const SUMMARY_TICK_MS = 5_000;
 /** How often the update loop looks whether a version check is due (update.ts decides). */
 const UPDATE_TICK_MS = 15_000;
@@ -157,11 +158,16 @@ export function buildServiceBackgroundTasks(deps: {
   const { config, secrets, domains, alerts, updates, runBoundModules, watchOptions, setWatch, log } = deps;
   return context => [
     (async () => {
+      let lastKeyRotationCheckAt = -Infinity;
       while (!context.stopped()) {
         try { domains.readTokens.dueReminders(text => alerts.notifier.notify(text, 'read-token')); }
         catch (error) { log(`只读接口令牌到期提醒失败：${error instanceof Error ? error.message : String(error)}`); }
-        try { domains.security.keyRotation.dueReminders(text => alerts.notifier.notify(text, 'key-rotation')); }
-        catch (error) { log(`密钥轮换提醒失败：${error instanceof Error ? error.message : String(error)}`); }
+        const checkNow = Date.now();
+        if (checkNow - lastKeyRotationCheckAt >= KEY_ROTATION_CHECK_MS || checkNow < lastKeyRotationCheckAt) {
+          lastKeyRotationCheckAt = checkNow;
+          try { domains.security.keyRotation.dueReminders(text => alerts.notifier.notify(text, 'key-rotation')); }
+          catch (error) { log(`密钥轮换提醒失败：${error instanceof Error ? error.message : String(error)}`); }
+        }
         try { alerts.notifier.poll(); }
         catch (error) { log(`告警巡检失败：${error instanceof Error ? error.message : String(error)}`); }
         try { await alerts.notifier.flush(); }

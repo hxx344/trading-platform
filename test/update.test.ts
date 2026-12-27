@@ -785,3 +785,98 @@ test('在线更新助手：root 身份下拒绝由 root 拥有的请求账户或
     );
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('P2-9: 在线更新助手下载 SHA256SUMS 与 .sig 强制施加 curl --max-filesize（1048576 / 4096）并拒绝超限载荷', async () => {
+  const {
+    RELEASE_MANIFEST_MAX_BYTES,
+    RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES,
+    curlArgs,
+  } = await import('../src/service/update-helper.ts');
+  assert.equal(RELEASE_MANIFEST_MAX_BYTES, 1_048_576);
+  assert.equal(RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES, 4_096);
+
+  const sumsCurl = curlArgs('https://github.com/hxx344/trading-platform/releases/download/v0.50.0/SHA256SUMS', '/tmp/sums', RELEASE_MANIFEST_MAX_BYTES);
+  const sumsIdx = sumsCurl.indexOf('--max-filesize');
+  assert.ok(sumsIdx >= 0 && sumsCurl[sumsIdx + 1] === '1048576');
+
+  const sigCurl = curlArgs('https://github.com/hxx344/trading-platform/releases/download/v0.50.0/SHA256SUMS.sig', '/tmp/sig', RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES);
+  const sigIdx = sigCurl.indexOf('--max-filesize');
+  assert.ok(sigIdx >= 0 && sigCurl[sigIdx + 1] === '4096');
+
+  const installerCurl = curlArgs('https://github.com/hxx344/trading-platform/releases/download/v0.50.0/install.sh', '/tmp/install.sh');
+  assert.equal(installerCurl.includes('--max-filesize'), false);
+
+  const l = helperLayout();
+  try {
+    // 1) Normal run passes exact maxBytes caps to download() for SHA256SUMS and SHA256SUMS.sig.
+    const seenCaps: Array<[string, number | undefined]> = [];
+    const baseDownload = l.download(l.signed());
+    l.request('v0.50.0');
+    await runUpdateHelper({
+      ...l.unit,
+      log: () => undefined,
+      download(url, target, maxBytes) {
+        seenCaps.push([url.slice(url.lastIndexOf('/') + 1), maxBytes]);
+        baseDownload(url, target);
+      },
+      async runInstaller() {
+        writeFileSync(join(l.app, 'releases', 'new', 'VERSION'), 'v0.50.0 0123456789ab\n');
+        l.switchTo('new');
+        return 0;
+      },
+    });
+    assert.deepEqual(seenCaps, [
+      ['SHA256SUMS', 1_048_576],
+      ['SHA256SUMS.sig', 4_096],
+      ['install.sh', undefined],
+    ]);
+    assert.equal(l.result()?.phase, 'done');
+
+    // Reset back to v0.49.1 for failure-path checks.
+    l.switchTo('old');
+
+    // 2) Failure path: oversized SHA256SUMS (> 1 MiB) aborts before verification or install.sh download.
+    let installs = 0;
+    const fetchedA: string[] = [];
+    l.request('v0.50.0');
+    await runUpdateHelper({
+      ...l.unit,
+      log: () => undefined,
+      download(url, target) {
+        const name = url.slice(url.lastIndexOf('/') + 1);
+        fetchedA.push(name);
+        if (name === 'SHA256SUMS') writeFileSync(target, Buffer.alloc(RELEASE_MANIFEST_MAX_BYTES + 1, 0x61));
+        else writeFileSync(target, Buffer.alloc(64));
+      },
+      async runInstaller() { installs++; return 0; },
+    });
+    assert.equal(installs, 0);
+    assert.equal(fetchedA.includes('install.sh'), false);
+    assert.equal(l.result()?.phase, 'failed');
+    assert.match(l.result()?.message ?? '', /SHA256SUMS 超过 1048576 字节上限/);
+    assert.equal(readInstalledVersion(join(l.app, 'current')).version, 'v0.49.1');
+
+    // 3) Failure path: oversized SHA256SUMS.sig (> 4096 bytes) aborts before verification or install.sh download.
+    const fetchedB: string[] = [];
+    const signed = l.signed();
+    l.request('v0.50.0');
+    await runUpdateHelper({
+      ...l.unit,
+      log: () => undefined,
+      download(url, target) {
+        const name = url.slice(url.lastIndexOf('/') + 1);
+        fetchedB.push(name);
+        if (name === 'SHA256SUMS') writeFileSync(target, signed['SHA256SUMS']!);
+        else if (name === 'SHA256SUMS.sig') writeFileSync(target, Buffer.alloc(RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES + 1, 0x30));
+      },
+      async runInstaller() { installs++; return 0; },
+    });
+    assert.equal(installs, 0);
+    assert.equal(fetchedB.includes('install.sh'), false);
+    assert.equal(l.result()?.phase, 'failed');
+    assert.match(l.result()?.message ?? '', /SHA256SUMS\.sig 超过 4096 字节上限/);
+    assert.equal(readInstalledVersion(join(l.app, 'current')).version, 'v0.49.1');
+  } finally {
+    rmSync(l.root, { recursive: true, force: true });
+  }
+});

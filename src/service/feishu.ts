@@ -6,7 +6,17 @@ import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { expectSqliteNullableNumber, expectSqliteNullableString, expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
+import {
+  DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT,
+  expectSqliteNullableNumber,
+  expectSqliteNullableString,
+  expectSqliteNumber,
+  expectSqliteString,
+  queryRows,
+  runPassiveCheckpoint,
+  type SqliteRow,
+  type WalCheckpointResult,
+} from '../core/sqlite-base.ts';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
 import { resolveAlertSeverity, type AlertPolicy } from './alert-policy.ts';
@@ -29,7 +39,7 @@ const RETRY_MAX_MS = 5 * 60_000;
 const RATE_LIMIT_DEFAULT_MS = 30_000;
 const MAX_RETRY_AFTER_MS = 30 * 60_000;
 const MAX_FALLBACK_DEDUP = 500;
-const RETENTION_MS = 7 * 24 * 3_600_000, PRUNE_EVERY_MS = 3_600_000;
+const RETENTION_MS = 7 * 24 * 3_600_000, PRUNE_EVERY_MS = 3_600_000, CHECKPOINT_EVERY_MS = 10 * 60_000;
 const EVENTS_PER_POLL = 500;
 /** Messages joined into one robot post; the robot allows a few posts per second at most. */
 const LINES_PER_POST = 10;
@@ -446,7 +456,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     }
   };
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=${DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT};
       CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, text TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, sent_at INTEGER, last_error TEXT, repeat_key TEXT, guarded_due_at INTEGER, card_json TEXT);
@@ -777,10 +787,66 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     await sendFeishu(feishu, { msg_type: 'interactive', card }, { fetchImpl, now });
   }
 
-  let sending = false, pruneAt = 0;
+  let sending = false, pruneAt = 0, checkpointAt = now() + CHECKPOINT_EVERY_MS;
   const expireOutbox = db.prepare('DELETE FROM outbox WHERE created_at < ?');
   const expireRepeats = db.prepare('DELETE FROM repeats WHERE at < ?');
   const expireOnce = db.prepare('DELETE FROM once WHERE at < ?');
+
+  /**
+   * 飞书限流退避期内游标扫描全部到期未发记录：
+   * - 按 `id > lastId` 分页遍历，消除 `LIMIT 10` 队头死锁导致第 11 条之后的 P0/P1 告警向备用通道兜底饥饿；
+   * - 每条仅触发一次备用通道（`fallbackSentOutboxIds` 去重），受保护链上机会先复核时效并清理过期行；
+   * - 将未过期记录的下次投递时刻推进至 `rateLimitedUntil`（受保护行只推 `guarded_due_at`，保持 `next_at` 回退兼容），避免退避期内每轮重复扫描与 `lstatSync`。
+   */
+  const drainRateLimitedDueRows = (scanAt: number): void => {
+    const health = primaryHealthSnapshot(scanAt);
+    if (!health.rateLimited) return;
+    const deferUntil = health.rateLimitedUntil;
+    let lastId = 0;
+    for (;;) {
+      const batch = stmt(
+        'SELECT id, text, attempts, repeat_key AS key, created_at AS created, card_json AS cardJson FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? AND id > ? ORDER BY id LIMIT ?',
+      ).all(scanAt, lastId, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number; cardJson: string | null }[];
+      if (!batch.length) break;
+      lastId = batch.at(-1)!.id;
+      const items = batch.map(row => ({ row, deadline: rowDeadline(row.key, row.text) }));
+      const checkNow = now();
+      if (fallback) {
+        for (const item of items) {
+          if (item.deadline <= checkNow) continue;
+          const { row } = item;
+          const severity = resolveAlertSeverity(row.text);
+          const decision = fallback.shouldDispatch({
+            severity,
+            primaryConfigured: true,
+            primaryConsecutiveFailures: health.consecutiveFailures,
+            primaryRateLimited: true,
+          });
+          if (decision.send) {
+            launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: checkNow, outboxId: row.id });
+          }
+        }
+      }
+      const settleNow = now();
+      tx(() => {
+        for (const { row, deadline } of items) {
+          if (deadline <= settleNow) {
+            const removed = stmt('DELETE FROM outbox WHERE id = ? AND sent_at IS NULL').run(row.id);
+            if (removed.changes > 0 && row.key) stmt('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
+            continue;
+          }
+          if (deferUntil !== null && deferUntil > settleNow) {
+            if (row.key === null) {
+              stmt('UPDATE outbox SET next_at = MAX(next_at, ?) WHERE id = ? AND sent_at IS NULL').run(deferUntil, row.id);
+            } else {
+              stmt('UPDATE outbox SET guarded_due_at = MAX(COALESCE(guarded_due_at, 0), ?) WHERE id = ? AND sent_at IS NULL').run(deferUntil, row.id);
+            }
+          }
+        }
+      });
+    }
+  };
+
   /** Sends what is due, oldest first, as Feishu Card 2.0 messages (custom cards sent solo, plain rows grouped per post). */
   async function flush(options: { forceDigests?: boolean } = {}): Promise<void> {
     if (sending) return;
@@ -802,13 +868,29 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       // more than the interval prunes at once instead of waiting for the old time to come round again.
       if (at >= pruneAt || at < pruneAt - PRUNE_EVERY_MS) {
         const cutoff = at - RETENTION_MS;
-        expireOutbox.run(cutoff);
-        expireRepeats.run(cutoff);
-        expireOnce.run(cutoff);
+        const hadPriorPrune = pruneAt !== 0;
+        const prunedRows = Number(expireOutbox.run(cutoff).changes)
+          + Number(expireRepeats.run(cutoff).changes)
+          + Number(expireOnce.run(cutoff).changes);
         policy?.pruneHistory(at);
         pruneAt = at + PRUNE_EVERY_MS;
+        if (hadPriorPrune || prunedRows > 0) {
+          runPassiveCheckpoint(db);
+          checkpointAt = at + CHECKPOINT_EVERY_MS;
+        }
+      }
+      if (at >= checkpointAt || at < checkpointAt - CHECKPOINT_EVERY_MS) {
+        runPassiveCheckpoint(db);
+        checkpointAt = at + CHECKPOINT_EVERY_MS;
       }
       if (!feishu) {
+        if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
+        return;
+      }
+      // 若主通道处于飞书限流冷却期，不继续撞击飞书接口，改为游标扫描全部到期记录触发备用通道兜底并推进至退避截止时刻。
+      const healthBefore = primaryHealthSnapshot(at);
+      if (healthBefore.rateLimited) {
+        drainRateLimitedDueRows(at);
         if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
         return;
       }
@@ -829,30 +911,6 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
           }
         });
       };
-      // 若主通道处于飞书限流冷却期，不继续撞击飞书接口，改为触发备用通道兜底（每条仅兜底一次，受保护机会先核时效与资格）。
-      const healthBefore = primaryHealthSnapshot(at);
-      if (healthBefore.rateLimited) {
-        const checkNow = now();
-        if (fallback) {
-          for (const item of candidates) {
-            if (item.deadline <= checkNow) continue;
-            const { row } = item;
-            const severity = resolveAlertSeverity(row.text);
-            const decision = fallback.shouldDispatch({
-              severity,
-              primaryConfigured: true,
-              primaryConsecutiveFailures: healthBefore.consecutiveFailures,
-              primaryRateLimited: true,
-            });
-            if (decision.send) {
-              launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: checkNow, outboxId: row.id });
-            }
-          }
-        }
-        pruneExpiredCandidates(now());
-        if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
-        return;
-      }
       // A later account check or earlier batch post may have used the last milliseconds of an earlier quote.
       let postedBatches = 0;
       for (let offset = 0; offset < candidates.length;) {
@@ -963,6 +1021,9 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
               }
             }
           }
+          if (primaryHealthSnapshot(verifyNow).rateLimited) {
+            drainRateLimitedDueRows(verifyNow);
+          }
           break;
         }
       }
@@ -1003,6 +1064,8 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       }
       return result;
     },
+    journalSizeLimitBytes: (): number => Number((stmt('PRAGMA journal_size_limit').get() as { journal_size_limit?: number } | undefined)?.journal_size_limit ?? -1),
+    checkpointPassive: (): WalCheckpointResult => runPassiveCheckpoint(db),
     close: (): void => { stmtCache.clear(); db.close(); },
   };
 }

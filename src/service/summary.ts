@@ -6,6 +6,7 @@
 // interval comes from config.json until it is set on the 设置 page, which then wins; the page can also ask for a card now.
 // A service with no module section sends nothing.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT, runPassiveCheckpoint, type WalCheckpointResult } from '../core/sqlite-base.ts';
 import type { FeishuSecret } from './config.ts';
 import { FeishuSendError, sendFeishu } from './feishu.ts';
 import { MIN_SUMMARY_MINUTES } from './alert-policy.ts';
@@ -15,6 +16,7 @@ import { reject } from '../contracts.ts';
 /** The first card after a fresh start, once the modules have been read. */
 export const FIRST_SUMMARY_MS = 2 * 60_000;
 const RETRY_MS = 60_000;
+const CHECKPOINT_EVERY_MS = 10 * 60_000;
 const RATE_LIMIT_BACKOFF_BASE_MS = 5 * 60_000;
 const RATE_LIMIT_BACKOFF_MAX_MS = 30 * 60_000;
 const TRIES = 3;
@@ -119,7 +121,7 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     return stmt;
   };
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=${DEFAULT_SQLITE_JOURNAL_SIZE_LIMIT};
       CREATE TABLE IF NOT EXISTS summary_schedule (id INTEGER PRIMARY KEY CHECK (id = 1), next_due_at INTEGER NOT NULL, interval_ms INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, last_sent_at INTEGER, last_error TEXT, last_error_at INTEGER);`);
     // Added in v0.10.1, after the table: the page's interval (null: follow config.json), the robot the schedule was made
@@ -157,10 +159,16 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
   let sending = false;
   let rateLimitStreak = 0;
   let rateLimitedUntil: number | null = null;
+  let checkpointAt = startedAt + CHECKPOINT_EVERY_MS;
 
   async function tick(): Promise<void> {
-    if (!robot || sending) return;
+    if (sending) return;
     const at = now();
+    if (at >= checkpointAt || at < checkpointAt - CHECKPOINT_EVERY_MS) {
+      runPassiveCheckpoint(db);
+      checkpointAt = at + CHECKPOINT_EVERY_MS;
+    }
+    if (!robot) return;
     const row = read();
     const interval = intervalOf(row);
     if (interval <= 0) return;
@@ -248,6 +256,8 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       prepareCached('UPDATE summary_schedule SET next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(now());
       return status();
     },
+    journalSizeLimitBytes: (): number => Number((prepareCached('PRAGMA journal_size_limit').get() as { journal_size_limit?: number } | undefined)?.journal_size_limit ?? -1),
+    checkpointPassive: (): WalCheckpointResult => runPassiveCheckpoint(db),
     close: (): void => {
       stmtCache.clear();
       if (db.isOpen) db.close();

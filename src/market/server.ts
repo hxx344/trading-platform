@@ -85,24 +85,41 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
         finally { signal.removeEventListener('abort', abort); }
         return;
       }
-      let sequence = 0;
+      if (group && !group.stream) throw new MarketError('未知公开行情订阅', 404);
+      let sequence = 0, opened = false;
       const write = (bytes: string) => {
         if (signal.aborted) return;
         const buf = Buffer.from(bytes, 'utf8');
         if (buf.length > FRAME_LIMIT + 1 || res.writableLength + buf.length > OUTPUT_LIMIT) { res.destroy(); finish(); return; }
         res.write(buf);
       };
-      res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
-      res.flushHeaders();
-      heartbeat = setInterval(() => write('\n'), HEARTBEAT_MS);
-      heartbeat.unref();
+      const openStream = () => {
+        if (opened || signal.aborted) return;
+        opened = true;
+        res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
+        res.flushHeaders();
+        heartbeat = setInterval(() => write('\n'), HEARTBEAT_MS);
+        heartbeat.unref();
+      };
       // The owner may subscribe synchronously and register its cleanup on signal, or run an asynchronous feed.
-      if (group && !group.stream) throw new MarketError('未知公开行情订阅', 404);
-      if (group?.stream) await group.stream(op, input, value => {
-        if (signal.aborted) return;
-        try { write(JSON.stringify([++sequence, value]) + '\n'); }
-        catch { res.destroy(); finish(); }
-      }, signal);
+      if (group?.stream) {
+        const pending = group.stream(op, input, value => {
+          if (signal.aborted) return;
+          let frame: string;
+          try { frame = JSON.stringify([++sequence, value]) + '\n'; }
+          catch { res.destroy(); finish(); return; }
+          openStream();
+          write(frame);
+        }, signal);
+        if (pending && typeof pending.then === 'function') {
+          let settled = false;
+          pending.then(() => { settled = true; }, () => { settled = true; });
+          await Promise.resolve();
+          if (!settled) openStream();
+          await pending;
+        }
+      }
+      openStream();
       if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     } finally {
       clearInterval(heartbeat); finish(); res.off('close', finish);

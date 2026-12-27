@@ -90,7 +90,7 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
   /** M-5a: the depth / exit / FX reads' venues (tests and the local preview stand in for them). */
   execution?: Pick<PerpetualExecutionOptions, 'fetchImpl' | 'WebSocketImpl' | 'maxMarkets' | 'cacheMs'>;
   /** Bounded background 20k+ depth verification cadence (tests override for deterministic ticks). */
-  depthVerify?: { intervalMs?: number };
+  depthVerify?: { intervalMs?: number; timeoutMs?: number };
   /** M-5b1: the market-metrics reads' venues (tests and the local preview stand in for them) and the scheduler tick. */
   metrics?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; intervalMs?: number };
   /** M-5b2: the settled-funding history reads' venues (tests and the local preview stand in for them). */
@@ -265,8 +265,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let running = false, sequence = 0, streamId = randomUUID();
   let legReads: AbortController;
   // A new one per start: stop() aborts its controller for good (the workbench's service is never restarted).
-  let execution: Pick<PerpetualExecutionService, 'fx' | 'depth' | 'exit' | 'stop'> | null = null;
-  let bgBooksReader: ((legs: [PerpetualQuote, PerpetualQuote]) => Promise<MarketDepthResult[] | null>) | null = null;
+  let execution: (Pick<PerpetualExecutionService, 'depth' | 'exit' | 'stop'> & {
+    fx(signal?: AbortSignal): Promise<PerpetualFxSnapshot>;
+  }) | null = null;
+  let bgBooksReader: ((legs: [PerpetualQuote, PerpetualQuote], signal?: AbortSignal) => Promise<MarketDepthResult[] | null>) | null = null;
   async function inspect<T>(read: (service: NonNullable<typeof execution>) => Promise<T>): Promise<T> {
     if (!execution) throw new PerpetualInspectionError(503, '合约价差采集未运行，开启后再查询盘口');
     try { return await read(execution); }
@@ -345,11 +347,12 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     getLiveQuotes: () => monitor.liveQuotes(),
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     getMarket,
-    readBackgroundBooks: legs => bgBooksReader ? bgBooksReader(legs) : Promise.resolve(null),
-    readFx: () => execution ? captureFx(execution.fx()).catch(() => null) : Promise.resolve(null),
+    readBackgroundBooks: (legs, signal) => bgBooksReader ? bgBooksReader(legs, signal) : Promise.resolve(null),
+    readFx: signal => execution ? captureFx(execution.fx(signal)).catch(() => null) : Promise.resolve(null),
     clock,
     shouldDeferAuxiliary: isAuxiliaryDeferred,
     ...(options.depthVerify?.intervalMs ? { intervalMs: options.depthVerify.intervalMs } : {}),
+    ...(options.depthVerify?.timeoutMs ? { timeoutMs: options.depthVerify.timeoutMs } : {}),
   });
   // Both book sides must still belong to current, connected subscriptions. Display quotes may remain after one
   // contract's socket was lost while the venue's other sockets are still online.
@@ -529,12 +532,15 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const remoteExec = remote ? remote.execution((exchange, symbol) => quotes.get(`${exchange}:${symbol}`)) : null;
       execution = remoteExec ?? localExec;
       bgBooksReader = remoteExec
-        ? (legs => remoteExec.backgroundBooks ? remoteExec.backgroundBooks(legs) : Promise.resolve(null))
-        : (legs => {
+        ? ((legs, signal) => remoteExec.backgroundBooks ? remoteExec.backgroundBooks(legs, signal) : Promise.resolve(null))
+        : ((legs, signal) => {
           if (!legs[0].historyIdentity || !legs[1].historyIdentity) {
             return Promise.resolve([{ reason: '合约目录尚未确认，稍后重试' }, { reason: '合约目录尚未确认，稍后重试' }]);
           }
-          return localExec!.backgroundBooks(legs.map(leg => ({ exchange: leg.exchange, symbol: leg.symbol, identity: leg.historyIdentity! })));
+          return (localExec!.backgroundBooks as (keys: { exchange: string; symbol: string; identity: string }[], signal?: AbortSignal) => Promise<MarketDepthResult[]>)(
+            legs.map(leg => ({ exchange: leg.exchange, symbol: leg.symbol, identity: leg.historyIdentity! })),
+            signal,
+          );
         });
       marketMetrics.start(); fundingHistory.start(); priceHistory.start(); quality.start(); depthVerifyService.start();
       // A pending import is merged before the paper service starts (the merge starts the rebuilt one); a merge still running

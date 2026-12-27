@@ -1,6 +1,7 @@
 // 持久化防爆破限速（security-audit.sqlite / login_throttle，docs/security-audit.md）：
 // - 将登录密码、2FA 验证码与高危二次校验失败计数及退避锁定落盘，服务重启不丢失锁定状态；
-// - 完整保留按来源 IP（IPv6 /64，IPv4-mapped 归并 IPv4）+ 全局退避与 access-url 一键解锁语义。
+// - 完整保留按来源 IP（IPv6 /64，IPv4-mapped 归并 IPv4）+ 会话摘要桶 + 全局退避与 access-url 一键解锁语义。
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   ADDRESS_LOGIN_LIMITS,
@@ -10,9 +11,35 @@ import {
 } from '../login-password.ts';
 
 const GLOBAL_BUCKET = '__global__';
+const STEP_UP_GLOBAL_BUCKET = '__stepup_global__';
 const IP_PREFIX = 'ip:';
 const STEP_UP_PREFIX = 'stepup:';
+const STEP_UP_SID_PREFIX = 'stepup-sid:';
+const STEP_UP_COMPOSITE_PREFIX = 'su1|';
 const MAX_BUCKETS = 2_048;
+
+function decodeStepUpThrottleKey(rawKey: string, explicitSessionId?: string): { ipKey: string; sessionId: string | null } {
+  if (rawKey.startsWith(STEP_UP_COMPOSITE_PREFIX)) {
+    const rest = rawKey.slice(STEP_UP_COMPOSITE_PREFIX.length);
+    const sep = rest.indexOf('|');
+    if (sep >= 0) {
+      const ipKey = Buffer.from(rest.slice(0, sep), 'base64url').toString('utf8') || rawKey;
+      const decodedSid = Buffer.from(rest.slice(sep + 1), 'base64url').toString('utf8');
+      const sid = explicitSessionId?.trim() || decodedSid.trim() || null;
+      return { ipKey, sessionId: sid };
+    }
+  }
+  return { ipKey: rawKey, sessionId: explicitSessionId?.trim() || null };
+}
+
+/** 将来源地址键与登录会话 ID 组合为不含 `.` 与 `:` 的幂等复合限速键（落库仅存会话单向 SHA-256 摘要）。 */
+export function encodeStepUpThrottleKey(addressKey: string, sessionId?: string): string {
+  const { ipKey, sessionId: resolvedSid } = decodeStepUpThrottleKey(addressKey, sessionId);
+  if (!resolvedSid) return ipKey;
+  const ipPart = Buffer.from(ipKey, 'utf8').toString('base64url');
+  const sidPart = Buffer.from(resolvedSid, 'utf8').toString('base64url');
+  return `${STEP_UP_COMPOSITE_PREFIX}${ipPart}|${sidPart}`;
+}
 
 interface ThrottleRow {
   bucket: string;
@@ -33,12 +60,12 @@ export interface PersistentLoginThrottle {
   succeeded(addressKey: string): void;
   /** access-url 应急登录成功：清除全部锁定桶。 */
   clearAll(): void;
-  /** 高危二次校验当前来源等待毫秒数。 */
-  stepUpWaitMs(addressKey: string): number;
-  /** 记录一次高危二次校验失败。 */
-  stepUpFailed(addressKey: string): void;
-  /** 高危二次校验成功：清除该来源二次校验失败计数。 */
-  stepUpSucceeded(addressKey: string): void;
+  /** 高危二次校验当前来源/会话/全局等待毫秒数。 */
+  stepUpWaitMs(addressKey: string, sessionId?: string): number;
+  /** 记录一次高危二次校验失败（同时计入来源地址桶、会话摘要桶与全局退避桶）。 */
+  stepUpFailed(addressKey: string, sessionId?: string): void;
+  /** 高危二次校验成功：清除该来源与会话二次校验失败计数。 */
+  stepUpSucceeded(addressKey: string, sessionId?: string): void;
   /** 当前锁定概览（脱敏，不含原 IP 列表）。 */
   summary(): { lockedBuckets: number; totalTracked: number };
 }
@@ -79,11 +106,11 @@ export function createPersistentLoginThrottle(
   const deleteOne = db.prepare('DELETE FROM login_throttle WHERE bucket = ?');
   const deleteAll = db.prepare('DELETE FROM login_throttle');
   const countAll = db.prepare('SELECT COUNT(*) AS cnt FROM login_throttle');
-  const deleteStale = db.prepare('DELETE FROM login_throttle WHERE bucket != ? AND locked_until <= ? AND last_failure < ?');
+  const deleteStale = db.prepare('DELETE FROM login_throttle WHERE bucket NOT IN (?, ?) AND locked_until <= ? AND last_failure < ?');
   const deleteOldestUnlocked = db.prepare(`
     DELETE FROM login_throttle WHERE bucket IN (
       SELECT bucket FROM login_throttle
-      WHERE bucket != ? AND locked_until <= ?
+      WHERE bucket NOT IN (?, ?) AND locked_until <= ?
       ORDER BY updated_at ASC
       LIMIT ?
     )
@@ -129,10 +156,10 @@ export function createPersistentLoginThrottle(
   function pruneIfNeeded(at: number): void {
     const total = readCount(countAll.get());
     if (total <= MAX_BUCKETS) return;
-    deleteStale.run(GLOBAL_BUCKET, at, at - FAILURE_MEMORY_MS);
+    deleteStale.run(GLOBAL_BUCKET, STEP_UP_GLOBAL_BUCKET, at, at - FAILURE_MEMORY_MS);
     const afterStale = readCount(countAll.get());
     if (afterStale > MAX_BUCKETS) {
-      deleteOldestUnlocked.run(GLOBAL_BUCKET, at, afterStale - MAX_BUCKETS + 64);
+      deleteOldestUnlocked.run(GLOBAL_BUCKET, STEP_UP_GLOBAL_BUCKET, at, afterStale - MAX_BUCKETS + 64);
     }
   }
 
@@ -150,6 +177,8 @@ export function createPersistentLoginThrottle(
 
   const ipBucket = (key: string) => `${IP_PREFIX}${key}`;
   const stepUpBucket = (key: string) => `${STEP_UP_PREFIX}${key}`;
+  const stepUpSessionBucket = (sid: string) =>
+    `${STEP_UP_SID_PREFIX}${createHash('sha256').update(`stepup-session:${sid}`).digest('hex').slice(0, 32)}`;
 
   return {
     waitMs(addressKey: string): number {
@@ -187,22 +216,32 @@ export function createPersistentLoginThrottle(
       });
     },
 
-    stepUpWaitMs(addressKey: string): number {
+    stepUpWaitMs(addressKey: string, sessionId?: string): number {
       const at = now();
-      return rowWaitMs(readBucket(stepUpBucket(addressKey)), at);
+      const { ipKey, sessionId: sid } = decodeStepUpThrottleKey(addressKey, sessionId);
+      const ipWait = rowWaitMs(readBucket(stepUpBucket(ipKey)), at);
+      const sidWait = sid ? rowWaitMs(readBucket(stepUpSessionBucket(sid)), at) : 0;
+      const globalWait = rowWaitMs(readBucket(STEP_UP_GLOBAL_BUCKET), at);
+      return Math.max(ipWait, sidWait, globalWait);
     },
 
-    stepUpFailed(addressKey: string): void {
+    stepUpFailed(addressKey: string, sessionId?: string): void {
       const at = now();
+      const { ipKey, sessionId: sid } = decodeStepUpThrottleKey(addressKey, sessionId);
       withTx(() => {
-        recordBucketFailure(stepUpBucket(addressKey), addressLimits, at);
+        recordBucketFailure(stepUpBucket(ipKey), addressLimits, at);
+        if (sid) recordBucketFailure(stepUpSessionBucket(sid), addressLimits, at);
+        recordBucketFailure(STEP_UP_GLOBAL_BUCKET, globalLimits, at);
         pruneIfNeeded(at);
       });
     },
 
-    stepUpSucceeded(addressKey: string): void {
+    stepUpSucceeded(addressKey: string, sessionId?: string): void {
+      const { ipKey, sessionId: sid } = decodeStepUpThrottleKey(addressKey, sessionId);
       withTx(() => {
-        deleteOne.run(stepUpBucket(addressKey));
+        deleteOne.run(stepUpBucket(ipKey));
+        if (sid) deleteOne.run(stepUpSessionBucket(sid));
+        deleteOne.run(STEP_UP_GLOBAL_BUCKET);
       });
     },
 

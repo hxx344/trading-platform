@@ -339,6 +339,7 @@ export const QUIET_RECHECK_GONE = '对冲腿静默期满复判时入场信号已
 const HEDGE_FAIL_ALERT_MS = 60_000, HEDGE_FAIL_STUCK_MS = 10 * 60_000;
 /** 单还没交给连接器就失败了（停止中、凭据不在、落自编号或意图失败）：这笔单肯定没发出，调用方可以退回进度。其余错误一律不能这样推断。 */
 class NotSentError extends Error {}
+class EvidenceWriteError extends Error {}
 /** 有实盘持仓而账户一直读不到：过这么久告警。 */
 const ACCOUNT_BLIND_ALERT_MS = 10 * 60_000;
 const ACCOUNT_FRESH_MS = 3 * 60_000, RECONCILE_MS = 60_000, RECONCILE_SETTLE_MS = 10_000;
@@ -506,6 +507,7 @@ export function createLiveTrader(deps: LiveDeps) {
   const withKeysSnapshot = <T>(fn: () => T): T =>
     deps.keys.withSyncSnapshot ? deps.keys.withSyncSnapshot(fn) : fn();
   const unsavedDrafts = new WeakSet<LivePosition>();
+  const unsavedEvidence = new WeakSet<LivePosition>();
   const parallelDepthTier = new WeakMap<LivePosition, 'both' | 'partial' | 'unverified'>();
   const unsavedFinishes = new WeakSet<LivePosition>();
   const skipEventAt = new Map<string, number>();
@@ -804,7 +806,18 @@ export function createLiveTrader(deps: LiveDeps) {
     if (position.finishPending) finishAlert(position);
     else if (position.state === 'stuck') stuckAlert(position);
   }
-  const save = (position: LivePosition) => { position.updatedAt = now(); store.saveLive(position); unsavedDrafts.delete(position); };
+  const save = (position: LivePosition) => {
+    position.updatedAt = now();
+    store.saveLive(position);
+    unsavedDrafts.delete(position);
+    unsavedEvidence.delete(position);
+  };
+  function recordEvidence(position: LivePosition, pending: PendingOrder, outcome: Extract<OrderOutcome, { kind: 'unknown' }>, defer = false): void {
+    if (rememberOrderEvidence(pending, outcome)) unsavedEvidence.add(position);
+    if (defer || !unsavedEvidence.has(position)) return;
+    try { save(position); }
+    catch (error) { throw new EvidenceWriteError('原单反证写盘失败，保留待核并重试保存', { cause: error }); }
+  }
   const title = (position: LivePosition) => position.symbol;
   /** 一条腿的合约规格：目录里有就用目录的，配对已被移出目录时用开仓时存下的。 */
   const legInfo = (position: LivePosition, name: LegName): LegInfo | null => {
@@ -1859,7 +1872,7 @@ export function createLiveTrader(deps: LiveDeps) {
         signalFor: deps.signalFor,
         onDispatched: () => flushPostSendFor(position),
         onUnconfirmed(entry, outcome) {
-          if (position[entry.slot] === entry.pend && rememberOrderEvidence(entry.pend, outcome)) save(position);
+          if (position[entry.slot] === entry.pend) recordEvidence(position, entry.pend, outcome);
         },
         batchGuard() {
           const openEntries = committed.filter(entry => entry.openGuard), firstOpen = openEntries[0];
@@ -1935,7 +1948,7 @@ export function createLiveTrader(deps: LiveDeps) {
             for (const [index, entry] of committed.entries()) {
               const outcome = validateOrderOutcome(rawOutcomes[index]!, entry.pend, entry.info);
               if (outcome.kind === 'unknown') {
-                rememberOrderEvidence(entry.pend, outcome);
+                recordEvidence(position, entry.pend, outcome, true);
                 anyUnknown = true;
                 log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
                 continue;
@@ -1958,7 +1971,7 @@ export function createLiveTrader(deps: LiveDeps) {
           }
           const outcome = result.value;
           if (outcome.kind === 'unknown') {
-            rememberOrderEvidence(entry.pend, outcome);
+            recordEvidence(position, entry.pend, outcome, true);
             anyUnknown = true;
             log(`varlighter: 实盘 ${position.symbol} ${VENUE_NAMES[entry.venue]} 的单结果未知：${outcome.reason}`);
             continue;
@@ -2063,12 +2076,15 @@ export function createLiveTrader(deps: LiveDeps) {
       const original = pendingVenueOrder(pending, info);
       if (venue === 'lighter' || venue === 'rh') {
         original.onUnconfirmed = outcome => {
-          if (position[slot] === pending && rememberOrderEvidence(pending, outcome)) save(position);
+          if (position[slot] === pending) recordEvidence(position, pending, outcome);
         };
       }
       queried = validateOrderOutcome(await trader.resolve(original, pending.sentAt, deps.signalFor), pending, info);
     }
-    catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
+    catch (error) {
+      if (error instanceof EvidenceWriteError) throw error;
+      queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` };
+    }
     let outcome: OrderOutcome = queried.kind === 'absent' ? { kind: 'unknown', reason: queried.reason } : queried;
     if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
       if (hasSiblingAmbiguousOnLeg(position, venue, leg.symbol)) {
@@ -2095,7 +2111,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const changed = bindingProblem(position, deps.keys.read().keys);
     if (changed) return changed;
     if (outcome.kind === 'unknown') {
-      if (rememberOrderEvidence(pending, outcome)) save(position);
+      recordEvidence(position, pending, outcome);
       if (age >= UNKNOWN_STUCK_MS) {
         const reason = `${VENUE_NAMES[venue]} 有一笔单的结果一直定不下来（${outcome.reason}）`;
         if (position.pending && position.pendingB) halt(`${title(position)} 需要人工处理：${reason}`);
@@ -2236,6 +2252,8 @@ export function createLiveTrader(deps: LiveDeps) {
       for (let guard = 0; guard < 40; guard++) {
         if (deps.stopped?.()) return;
         if (active.get(position.id) !== position) return;
+        // 在途单早已落库，仍可能有更高的成交下界尚未写入。补写失败不能再查单或推进。
+        if (unsavedEvidence.has(position)) save(position);
         const isSyncFast = guard === 0 && isSyncFastEntry && Boolean(
           syncOpenFast && !syncOpenFast.yielded && syncOpenFast.position === position && syncOpenFast.epoch === stateEpoch,
         );
@@ -3086,7 +3104,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (pendingHook && pendingHook.deferred && !pendingHook.inFlightDispatch) {
         flushPostSendFor(position);
       }
-      if (active.get(position.id) === position && unsavedDrafts.has(position) && !position.finishPending && position.state !== 'closed') {
+      if (active.get(position.id) === position && (unsavedDrafts.has(position) || unsavedEvidence.has(position)) && !position.finishPending && position.state !== 'closed') {
         try { save(position); } catch { /* 留待下一轮保存 */ }
       }
     }

@@ -121,6 +121,7 @@ function makeSampleCandidateRow(overrides: Partial<MultiLegCandidateRow> = {}): 
       holdingHours: 72,
       grossFundingUsd: 42.74,
       expectedNetUsd: 26.74,
+      conservativeNetUsd: 26.74,
       holdingReturnPct: 0.67,
     },
     wear: {
@@ -432,6 +433,7 @@ test('GET /api/funding-arb/multi-leg：未登录 401、只读令牌权限与显�
         historyMeta: opts?.historyMeta ?? { ...EMPTY_MULTI_LEG_HISTORY_META },
         query: q,
         kpi: {
+          positiveCount: all.length, qualifiedCount: all.length, bestConservativeNetUsd: null, bestConservativeLabel: null,
           totalCandidates: all.length,
           count4Leg: all.filter(r => r.legCount === 4).length,
           count6Leg: all.filter(r => r.legCount === 6).length,
@@ -452,6 +454,7 @@ test('GET /api/funding-arb/multi-leg：未登录 401、只读令牌权限与显�
           returnReadyAssets: snapshot.byAsset.size,
           commonReturnSamplesCrypto: 96,
           commonReturnSamplesEquity: 0,
+          budgetLimited: false,
           evaluatedTopologies: 3,
           prunedByCorrelation: 0,
           prunedByVolReduction: 0,
@@ -549,6 +552,7 @@ test('GET /api/funding-arb/multi-leg：未登录 401、只读令牌权限与显�
     historyMeta: { ...EMPTY_MULTI_LEG_HISTORY_META },
     query: { ...DEFAULT_MULTI_LEG_QUERY },
     kpi: {
+      positiveCount: 1, qualifiedCount: 1, bestConservativeNetUsd: null, bestConservativeLabel: null,
       totalCandidates: 1, count4Leg: 1, count6Leg: 0, count8Leg: 0,
       bestNetRoeAnn: 0.5, bestNetRoeLabel: '4腿', bestVolReductionPct: 40,
       bestEffectiveLeverage: 8, bestUtilizationLabel: '4腿', fastestPaybackDays: 1, fastestPaybackLabel: '4腿',
@@ -558,6 +562,7 @@ test('GET /api/funding-arb/multi-leg：未登录 401、只读令牌权限与显�
     rows: [makeSampleCandidateRow()],
     diagnostics: {
       eligibleAssets: 2, returnReadyAssets: 2, commonReturnSamplesCrypto: 64, commonReturnSamplesEquity: 0,
+      budgetLimited: false,
       evaluatedTopologies: 1, prunedByCorrelation: 0, prunedByVolReduction: 0, degradedReason: null,
     },
     storageAvailable: true,
@@ -618,6 +623,8 @@ test('GET /api/funding-arb/multi-leg：未登录 401、只读令牌权限与显�
     'slippageBps=101',
     'minLegUsd=5',
     'sort=badSort',
+    'screen=trusted',
+    'screen=positive&screen=all',
     'page=0',
     'page=1.5',
     'pageSize=4',
@@ -697,6 +704,7 @@ test('GET /api/funding-arb/multi-leg：缓存命中复用、多查询并存、L2
         historyMeta: opts?.historyMeta ?? { ...EMPTY_MULTI_LEG_HISTORY_META },
         query: q,
         kpi: {
+          positiveCount: rows.length, qualifiedCount: rows.length, bestConservativeNetUsd: null, bestConservativeLabel: null,
           totalCandidates: rows.length,
           count4Leg: rows.filter(r => r.legCount === 4).length,
           count6Leg: rows.filter(r => r.legCount === 6).length,
@@ -717,6 +725,7 @@ test('GET /api/funding-arb/multi-leg：缓存命中复用、多查询并存、L2
           returnReadyAssets: snapshot.byAsset.size,
           commonReturnSamplesCrypto: 0,
           commonReturnSamplesEquity: 0,
+          budgetLimited: false,
           evaluatedTopologies: 1,
           prunedByCorrelation: 0,
           prunedByVolReduction: 0,
@@ -840,6 +849,7 @@ test('GET /api/funding-arb/multi-leg：缓存命中复用、多查询并存、L2
         historyMeta: { ...EMPTY_MULTI_LEG_HISTORY_META },
         query: q,
         kpi: {
+          positiveCount: 1, qualifiedCount: 1, bestConservativeNetUsd: null, bestConservativeLabel: null,
           totalCandidates: 1, count4Leg: 1, count6Leg: 0, count8Leg: 0,
           bestNetRoeAnn: 0.5, bestNetRoeLabel: null, bestVolReductionPct: null,
           bestEffectiveLeverage: null, bestUtilizationLabel: null, fastestPaybackDays: null, fastestPaybackLabel: null,
@@ -849,6 +859,7 @@ test('GET /api/funding-arb/multi-leg：缓存命中复用、多查询并存、L2
         rows: [makeSampleCandidateRow()],
         diagnostics: {
           eligibleAssets: 1, returnReadyAssets: 1, commonReturnSamplesCrypto: 0, commonReturnSamplesEquity: 0,
+          budgetLimited: false,
           evaluatedTopologies: 1, prunedByCorrelation: 0, prunedByVolReduction: 0, degradedReason: null,
         },
         storageAvailable: true,
@@ -1075,4 +1086,16 @@ test('openFundingArb -> fundingArbModule -> HTTP 端到端真实求解：4/6/8 �
   assert.equal(typeof sessBody.rows[0]!.quality.antiAdlScore, 'number');
   assert.equal(typeof sessBody.rows[0]!.utilization.belowCrossEx, 'boolean');
   assert.deepEqual(pubBody, sessBody);
+  for (const screen of ['positive', 'qualified'] as const) {
+    const qs = `window=24h&legCount=4&sort=capacityDesc&screen=${screen}`;
+    const screened = await getMultiLeg(qs);
+    assert.equal(screened.query.screen, screen);
+    assert.equal(screened.totalFiltered, screen === 'positive' ? screened.kpi.positiveCount : screened.kpi.qualifiedCount);
+    assert.ok(screened.rows.every(r => r.costComplete && r.yield.expectedNetUsd! > 0));
+    const pubScreen = await fetch(`${base}/api/funding-arb/multi-leg?${qs}`, {
+      headers: { authorization: `Bearer ${pubTok}` },
+    });
+    assert.equal(pubScreen.status, 200);
+    assert.deepEqual(await pubScreen.json(), screened);
+  }
 });

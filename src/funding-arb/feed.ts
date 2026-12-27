@@ -1006,7 +1006,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const cxAtKey = freshCx ? freshCx.at : 0;
     const trSnap = options.tokenRegimeMetrics?.(ts) ?? null;
     const trRev = trSnap ? trSnap.revision : 0;
-    const queryKey = `${query.legCount}|${query.topology}|${query.category}|${query.venue}|${query.anchorSymbol}|${query.window}|${query.capitalUsd}|${query.maxLeverage}|${query.safetySigma}|${query.bufferPct}|${query.minVolReductionPct}|${query.holdingHours}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.slippageBps}|${query.minLegUsd}|${query.sort}|${query.page}|${query.pageSize}`;
+    const queryKey = `${query.legCount}|${query.topology}|${query.category}|${query.venue}|${query.anchorSymbol}|${query.window}|${query.capitalUsd}|${query.maxLeverage}|${query.safetySigma}|${query.bufferPct}|${query.minVolReductionPct}|${query.holdingHours}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.slippageBps}|${query.minLegUsd}|${query.screen}|${query.sort}|${query.page}|${query.pageSize}`;
     const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     if (canCache) {
       const hit = cachedMultiLegViews.get(cacheKey);

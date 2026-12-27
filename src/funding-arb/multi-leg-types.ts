@@ -55,6 +55,11 @@ export const MULTI_LEG_SORT_KEYS = [
   'stabilityDesc',
 ] as const;
 export type MultiLegSortKey = typeof MULTI_LEG_SORT_KEYS[number];
+export type MultiLegScreen = 'all' | 'positive' | 'qualified';
+
+export function isMultiLegScreen(value: unknown): value is MultiLegScreen {
+  return value === 'all' || value === 'positive' || value === 'qualified';
+}
 
 export const MULTI_LEG_PAIR_ROLES = ['dual_positive', 'primary_carry', 'margin_shield'] as const;
 export type MultiLegPairRole = typeof MULTI_LEG_PAIR_ROLES[number];
@@ -116,6 +121,7 @@ export interface MultiLegQuery {
   slippageBps: number;
   /** 单腿最低名义金额门槛（USD）。 */
   minLegUsd: number;
+  screen: MultiLegScreen;
   sort: MultiLegSortKey;
   page: number;
   pageSize: number;
@@ -139,6 +145,7 @@ export const DEFAULT_MULTI_LEG_QUERY: Readonly<MultiLegQuery> = Object.freeze({
   paybackBasis: 'hist',
   slippageBps: 2,
   minLegUsd: 100,
+  screen: 'all',
   sort: 'scoreDesc',
   page: 1,
   pageSize: 25,
@@ -263,6 +270,7 @@ const SUPPORTED_QUERY_KEYS = new Set<string>([
   'paybackBasis',
   'slippageBps',
   'minLegUsd',
+  'screen',
   'sort',
   'page',
   'pageSize',
@@ -344,6 +352,10 @@ export function parseMultiLegSearchParams(
     return { ok: false, error: 'paybackBasis 仅支持 hist 或 current' };
   }
 
+  const screen = params.get('screen')?.trim() || DEFAULT_MULTI_LEG_QUERY.screen;
+  if (!isMultiLegScreen(screen)) {
+    return { ok: false, error: 'screen 仅支持 all、positive 或 qualified' };
+  }
   const sortRaw = (params.get('sort') ?? '').trim();
   const sort = sortRaw === '' ? DEFAULT_MULTI_LEG_QUERY.sort : sortRaw;
   if (!isMultiLegSortKey(sort)) {
@@ -399,6 +411,7 @@ export function parseMultiLegSearchParams(
       paybackBasis,
       slippageBps: slipRes.value,
       minLegUsd: minLegRes.value,
+      screen,
       sort,
       page: pageRes.value,
       pageSize: pageSizeRes.value,
@@ -451,6 +464,7 @@ export function normalizeMultiLegQuery(input?: Partial<MultiLegQuery> | null): M
     paybackBasis,
     slippageBps: pickNum('slippageBps'),
     minLegUsd: pickNum('minLegUsd'),
+    screen: isMultiLegScreen(input.screen) ? input.screen : DEFAULT_MULTI_LEG_QUERY.screen,
     sort,
     page: pickNum('page'),
     pageSize: pickNum('pageSize'),
@@ -644,6 +658,8 @@ export interface MultiLegYieldMetrics {
   grossFundingUsd: number;
   /** 持有期内扣除全部腿开平磨损后的预期净收益（USD；缺成本时为 null）。 */
   expectedNetUsd: number | null;
+  /** 实时、同窗历史两种组合费差取低值，扣一次往返成本。缺历史或成本时未知。 */
+  conservativeNetUsd: number | null;
   /** 持有期净本金回报率 = expectedNetUsd / requiredMarginUsd * 100（%；缺成本时为 null）。 */
   holdingReturnPct: number | null;
 }
@@ -889,8 +905,31 @@ export interface MultiLegCandidateRow {
   notes: string[];
 }
 
+/** 排序、筛选和页面共用同一判定。只针对测算结果，未覆盖的 CrossEx 基准不作比较。 */
+export function multiLegWatchReason(row: MultiLegCandidateRow): string | null {
+  if (!row.costComplete) return '成本缺失';
+  if (!multiLegPositive(row)) return '持有期净额非正';
+  if (row.stability.directionFlipped) return '费差已反转';
+  if (row.yield.conservativeNetUsd == null) return '缺同窗历史';
+  if (row.yield.conservativeNetUsd <= 0) return '保守净额非正';
+  if (row.quality.adlRiskLevel === 'high') return 'ADL 风险高';
+  if (!row.stability.sufficient) return '稳定度样本不足';
+  if (row.stability.grade !== 'high' && row.stability.grade !== 'medium') return '稳定度低';
+  if (row.utilization.belowCrossEx) return '资金利用率低于 CrossEx';
+  return null;
+}
+
+export function multiLegPositive(row: MultiLegCandidateRow): boolean {
+  return row.costComplete && (row.yield.expectedNetUsd ?? 0) > 0;
+}
+
 export interface MultiLegKpiSummary {
+  /** 计数覆盖筛选及分页前的全部候选，极值只统计达标组合。 */
   totalCandidates: number;
+  positiveCount: number;
+  qualifiedCount: number;
+  bestConservativeNetUsd: number | null;
+  bestConservativeLabel: string | null;
   count4Leg: number;
   count6Leg: number;
   count8Leg: number;
@@ -909,6 +948,7 @@ export interface MultiLegSolverDiagnostics {
   commonReturnSamplesCrypto: number;
   commonReturnSamplesEquity: number;
   evaluatedTopologies: number;
+  budgetLimited: boolean;
   prunedByCorrelation: number;
   prunedByVolReduction: number;
   degradedReason: string | null;

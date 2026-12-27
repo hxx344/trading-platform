@@ -223,9 +223,11 @@ export interface CategoryReturnUniverse {
   eligibleAssetCount: number;
   profiles: readonly AssetReturnProfile[];
   indexByAssetKey: ReadonlyMap<string, number>;
-  /** 预计算两两共同时间点皮尔逊相关系数（无足够共同样本时为 NaN），供搜索剪枝 O(1) 读取。 */
+  /** 仅按需扫描参与搜索的标的对，同一对两个方向复用同一结果。 */
+  pairCorrelation: (i: number, j: number) => number;
+  /** 共同桶相关系数，未计算或无效时为 NaN。 */
   pairwiseCorr: Float64Array;
-  /** 预计算两两共同有效收益样本数。 */
+  /** 两两共同有效收益样本数，延迟计算时未访问项为 -1。 */
   pairwiseOverlap: Int32Array;
   /** 全候选标的共同有效样本数（诊断指标）。 */
   globalCommonSamples: number;
@@ -446,6 +448,7 @@ export function buildCategoryReturnUniverse(
   options: {
     now?: number;
     alreadyAged?: boolean;
+    lazyCorrelations?: boolean;
     varTier: FundingArbVarTier;
     getLegSeries?: (assetKey: string, venue: FundingArbVenueId) => MultiLegSampleSeries | null | undefined;
   },
@@ -497,57 +500,65 @@ export function buildCategoryReturnUniverse(
   pairwiseCorr.fill(Number.NaN);
   const pairwiseOverlap = new Int32Array(n * n);
 
+  // -1 表示未访问。共同样本不足或零方差的 NaN 也要缓存，避免在每条环路反复扫描。
+  pairwiseOverlap.fill(-1);
+  const pairCorrelation = (i: number, j: number): number => {
+    if (pairwiseOverlap[i * n + j]! >= 0) return pairwiseCorr[i * n + j]!;
+    const pA = profiles[i]!;
+    const pB = profiles[j]!;
+    let count = 0;
+    let sumA = 0;
+    let sumB = 0;
+    for (let w = 0; w < wordCount; w++) {
+      let word = pA.validMask[w]! & pB.validMask[w]!;
+      if (word === 0) continue;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const slot = base + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        count++;
+        sumA += pA.returns[slot]!;
+        sumB += pB.returns[slot]!;
+      }
+    }
+    pairwiseOverlap[i * n + j] = count;
+    pairwiseOverlap[j * n + i] = count;
+    if (count < MIN_COMMON_RETURN_SAMPLES) return Number.NaN;
+
+    const meanA = sumA / count;
+    const meanB = sumB / count;
+    let sqA = 0;
+    let sqB = 0;
+    let dot = 0;
+    for (let w = 0; w < wordCount; w++) {
+      let word = pA.validMask[w]! & pB.validMask[w]!;
+      if (word === 0) continue;
+      const base = w << 5;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const slot = base + (31 - Math.clz32(lsb));
+        word ^= lsb;
+        const dA = pA.returns[slot]! - meanA;
+        const dB = pB.returns[slot]! - meanB;
+        sqA += dA * dA;
+        sqB += dB * dB;
+        dot += dA * dB;
+      }
+    }
+    if (sqA > 0 && sqB > 0) {
+      const c = Math.max(-1, Math.min(1, dot / Math.sqrt(sqA * sqB)));
+      pairwiseCorr[i * n + j] = c;
+      pairwiseCorr[j * n + i] = c;
+    }
+    return pairwiseCorr[i * n + j]!;
+  };
+
   for (let i = 0; i < n; i++) {
     pairwiseCorr[i * n + i] = 1;
     pairwiseOverlap[i * n + i] = profiles[i]!.sampleCount;
-    const pA = profiles[i]!;
-    for (let j = i + 1; j < n; j++) {
-      const pB = profiles[j]!;
-      let count = 0;
-      let sumA = 0;
-      let sumB = 0;
-      for (let w = 0; w < wordCount; w++) {
-        let word = pA.validMask[w]! & pB.validMask[w]!;
-        if (word === 0) continue;
-        const base = w << 5;
-        while (word !== 0) {
-          const lsb = word & -word;
-          const slot = base + (31 - Math.clz32(lsb));
-          word ^= lsb;
-          count++;
-          sumA += pA.returns[slot]!;
-          sumB += pB.returns[slot]!;
-        }
-      }
-      pairwiseOverlap[i * n + j] = count;
-      pairwiseOverlap[j * n + i] = count;
-      if (count < MIN_COMMON_RETURN_SAMPLES) continue;
-
-      const meanA = sumA / count;
-      const meanB = sumB / count;
-      let sqA = 0;
-      let sqB = 0;
-      let dot = 0;
-      for (let w = 0; w < wordCount; w++) {
-        let word = pA.validMask[w]! & pB.validMask[w]!;
-        if (word === 0) continue;
-        const base = w << 5;
-        while (word !== 0) {
-          const lsb = word & -word;
-          const slot = base + (31 - Math.clz32(lsb));
-          word ^= lsb;
-          const dA = pA.returns[slot]! - meanA;
-          const dB = pB.returns[slot]! - meanB;
-          sqA += dA * dA;
-          sqB += dB * dB;
-          dot += dA * dB;
-        }
-      }
-      if (sqA > 0 && sqB > 0) {
-        const c = Math.max(-1, Math.min(1, dot / Math.sqrt(sqA * sqB)));
-        pairwiseCorr[i * n + j] = c;
-        pairwiseCorr[j * n + i] = c;
-      }
+    if (!options.lazyCorrelations) {
+      for (let j = i + 1; j < n; j++) pairCorrelation(i, j);
     }
   }
 
@@ -574,6 +585,7 @@ export function buildCategoryReturnUniverse(
     eligibleAssetCount,
     profiles,
     indexByAssetKey,
+    pairCorrelation,
     pairwiseCorr,
     pairwiseOverlap,
     globalCommonSamples,

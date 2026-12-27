@@ -1102,6 +1102,49 @@
   width: 220px;
 }
 
+.aster-desk .funding-arb-ml-no-match {
+  grid-column: 2 / -1;
+  justify-content: center;
+}
+
+.aster-desk .funding-arb-ml-nowrap {
+  white-space: nowrap;
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-pos {
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-neg {
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-ml-table .funding-arb-cell-sub.funding-arb-warn {
+  color: var(--warning);
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 136px;
+  max-width: 264px;
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td .funding-arb-cell-sub {
+  white-space: normal;
+}
+
+@media (min-width: 1081px) {
+  .aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td:nth-child(2) {
+    min-width: 170px;
+  }
+}
+
+.aster-desk .funding-arb-ml-table > tbody > tr > td:first-child > .funding-arb-cell-stack > button {
+  align-self: flex-start;
+  margin-top: var(--space-xs);
+}
+
 .aster-desk .funding-arb-ml-venue-list {
   gap: 4px;
 }
@@ -1303,8 +1346,54 @@
     grid-template-columns: 1fr;
   }
 
-  .aster-desk .funding-arb-ml-table {
-    min-width: 820px;
+  .aster-desk .funding-arb-ml-no-match {
+    grid-column: 1 / -1;
+  }
+
+  .aster-desk .funding-arb-multileg .funding-arb-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .aster-desk .funding-arb-multileg .funding-arb-kpi-grid:has(.funding-arb-ml-no-match) {
+    grid-template-columns: 1fr;
+  }
+
+  .aster-desk .funding-arb-multileg table.funding-arb-ml-table,
+  .aster-desk .funding-arb-ml-table > tbody {
+    display: block;
+    min-width: 0;
+  }
+
+  .aster-desk .funding-arb-ml-table > thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    height: auto;
+    padding: var(--space-xs);
+    border-bottom: 1px solid var(--surface-5);
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr:not(.funding-arb-ml-detail-row) > td,
+  .aster-desk .funding-arb-ml-table > tbody > tr.funding-arb-ml-detail-row > td {
+    display: block;
+    min-width: 0;
+    max-width: none;
+    height: auto;
+    padding: var(--space-xs);
+    white-space: normal;
+    border: 0;
+  }
+
+  .aster-desk .funding-arb-ml-table > tbody > tr > td:nth-child(3),
+  .aster-desk .funding-arb-ml-table > tbody > tr.funding-arb-ml-detail-row > td {
+    grid-column: 1 / -1;
   }
 
   .aster-desk .funding-arb-ml-subtable {

@@ -15,9 +15,11 @@ const displayGets = [
   /^\/api\/apyx(?:\/history)?$/,
   /^\/api\/cap-yt(?:\/history)?$/,
   /^\/api\/token-regime\/(?:state|detail)$/,
-  /^\/api\/funding-arb\/(?:state|detail)$/,
+  /^\/api\/funding-arb\/(?:state|detail|multi-leg)$/,
   // Pure read-only historical/catalog/paper views (never live positions, balances, pending orders, wallets, previews, or credential status).
   // Note: arb/history and active fundingbook/state advance timestamps and gain bandwidth savings via READ_BASE delta patches.
+  /^\/api\/metrics\/(?:history|runtime)$/,
+  /^\/api\/analytics\/(?:overview|attribution|execution)$/,
   /^\/api\/varlighter\/(?:arb\/history|scalp\/(?:telemetry|profit)|maker\/telemetry)$/,
   /^\/api\/fundingbook\/(?:state|round)$/,
   /^\/api\/native-spread\/symbols$/,

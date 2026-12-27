@@ -13,6 +13,7 @@ import { VAR_DIRECTORY_TTL_MS } from '../src/market/observer-protocol.ts';
 import { createOptionsIvMonitor, type DeribitIvSource, type IvMonitorView } from '../src/options/iv-monitor.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { READ_BASE, READ_CACHE, READ_VERSION, restoreView, versionLength } from '../src/read-view.ts';
+import { isImmutableView } from '../src/read-view-server.ts';
 import type { MonitorRuntime } from '../src/service/monitor.ts';
 import { createTickerTapeConfigStore, TICKER_TAPE_CONFIG_FILE } from '../src/service/ticker-tape-config.ts';
 import {
@@ -20,7 +21,7 @@ import {
   normalizeHeldTickerSymbol,
   POSITION_SNAPSHOT_MAX_AGE_MS,
 } from '../src/service/ticker-tape-positions.ts';
-import { createTickerTapeReader, createTickerTapeService } from '../src/service/ticker-tape.ts';
+import { createTickerTapeReader, createTickerTapeService, TICKER_TAPE_CACHE_TTL_MS } from '../src/service/ticker-tape.ts';
 import {
   DEFAULT_TICKER_SYMBOLS,
   MAX_AUTO_POSITION_SYMBOLS,
@@ -1097,4 +1098,114 @@ test('HTTP GET/PUT /api/ticker-tape/config 鉴权、CSRF、409 冲突与底栏�
   const bareLogin = await fetch(bareBase + '/login?token=bare-cfg', { redirect: 'manual' });
   const bareCookie = bareLogin.headers.get('set-cookie')!.split(';')[0]!;
   assert.equal((await fetch(bareBase + TICKER_TAPE_CONFIG_PATH, { headers: { cookie: bareCookie } })).status, 404);
+});
+
+test('ticker-tape 1,000ms markImmutableView 微缓存：命中复用引用、1s 到期/行情修订/配置保存/过期翻转立即失效', () => {
+  assert.equal(TICKER_TAPE_CACHE_TTL_MS, 1_000);
+  let now = BASE_NOW;
+  let quotesVer = 1;
+  let liveQuotesArr = [perpQuote({ base: 'BTC', symbol: 'BTCUSDT', mark: 95_000, markAt: now - (PERPETUAL_STALE_MS - 400) })];
+  let oilPrice = 74.5;
+  let heldCalls = 0;
+
+  const monitor = {
+    config: { anthropic: {} },
+    control: { enabled: (m: string) => m === 'perpetual' || m === 'oil' },
+    perpetual: {
+      quotesVersion: () => quotesVer,
+      liveQuotes: () => liveQuotesArr,
+    },
+    oil: {
+      quote: () => ({
+        source: 'Binance',
+        status: 'live',
+        fetchedAt: new Date(now - 2_000).toISOString(),
+        staleAfterMs: 60_000,
+        brent: { markPx: oilPrice },
+        wti: { markPx: 71.0 },
+      }),
+    },
+    goldoil: null,
+    hynix: null,
+    anthropic: null,
+  } as unknown as MonitorRuntime;
+
+  const service = createTickerTapeService({
+    monitor: () => monitor,
+    heldPositions: {
+      asset: () => {
+        heldCalls++;
+        return { ready: true, positions: [{ exchange: 'binance', scope: 'um', symbol: 'BTC', instrumentId: 'BTCUSDT', fetchedAt: now - 1_000 }] };
+      },
+    },
+    now: () => now,
+  });
+
+  const v0 = service.view();
+  assert.equal(isImmutableView(v0), true);
+  assert.equal(heldCalls, 1);
+  assert.equal(v0.items.find(i => i.id === 'perp:BTC')?.stale, false);
+
+  // < 1,000ms 且未跨过过期边界、行情与配置未变时直接复用同一不可变视图引用，不重复扫描持仓源
+  now += 200;
+  // 保持 oil fetchedAt 不随 now 漂移，先用固定 fetchedAt 验证纯微缓存命中
+  const fixedOilFetchedAt = new Date(BASE_NOW - 2_000).toISOString();
+  (monitor.oil as { quote: () => unknown }).quote = () => ({
+    source: 'Binance',
+    status: 'live',
+    fetchedAt: fixedOilFetchedAt,
+    staleAfterMs: 60_000,
+    brent: { markPx: oilPrice },
+    wti: { markPx: 71.0 },
+  });
+  const vBase = service.view();
+  const baseHeldCalls = heldCalls;
+  now += 150;
+  assert.strictEqual(service.view(), vBase);
+  assert.equal(heldCalls, baseHeldCalls);
+
+  // 即使仍在 < 1,000ms 窗口内，BTC 跨过 staleAfterMs 过期阈值（BASE_NOW + 401）时必须立刻失效重算 stale=true
+  now = BASE_NOW + 401;
+  const vStaleFlip = service.view();
+  assert.notStrictEqual(vStaleFlip, vBase);
+  assert.equal(vStaleFlip.items.find(i => i.id === 'perp:BTC')?.stale, true);
+
+  // < 1,000ms 内永续 quotesVersion 递增且返回新快照数组时立即失效
+  assert.strictEqual(service.view(), vStaleFlip);
+  quotesVer++;
+  liveQuotesArr = [perpQuote({ base: 'BTC', symbol: 'BTCUSDT', mark: 96_200, markAt: now })];
+  const vQuoteChanged = service.view();
+  assert.notStrictEqual(vQuoteChanged, vStaleFlip);
+  assert.equal(vQuoteChanged.items.find(i => i.id === 'perp:BTC')?.value, 96_200);
+  assert.equal(vQuoteChanged.items.find(i => i.id === 'perp:BTC')?.stale, false);
+
+  // < 1,000ms 内专项原油价格变化立即失效
+  oilPrice = 75.8;
+  const vOilChanged = service.view();
+  assert.notStrictEqual(vOilChanged, vQuoteChanged);
+  assert.equal(vOilChanged.items.find(i => i.id === 'oil:brent')?.value, 75.8);
+
+  // < 1,000ms 内 saveConfig 立即失效
+  const saved = service.saveConfig({
+    expectedRevision: 0,
+    sections: { perpetual: true, oil: false, goldoil: false, hynix: false, anthropic: false, optionsIv: false },
+    symbols: ['BTC'],
+    autoImportPositions: true,
+    pinPositionsFirst: true,
+    markPositions: true,
+    speed: 'fast',
+  });
+  assert.equal(saved.conflict, false);
+  const vCfgChanged = service.view();
+  assert.notStrictEqual(vCfgChanged, vOilChanged);
+  assert.equal(vCfgChanged.speed, 'fast');
+  assert.equal(vCfgChanged.items.some(i => i.id === 'oil:brent'), false);
+
+  // 满 1,000ms 后自动到期重算
+  now += 999;
+  assert.strictEqual(service.view(), vCfgChanged);
+  now += 1;
+  const vAfterTtl = service.view();
+  assert.notStrictEqual(vAfterTtl, vCfgChanged);
+  assert.equal(isImmutableView(vAfterTtl), true);
 });

@@ -8,6 +8,7 @@ import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { HostStatus } from '../host-status.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
+import { markImmutableView } from '../read-view-server.ts';
 import { SQLITE_TOP_LIMIT, compareSqliteFiles, encodeSqliteFiles, scanSqliteFootprint, sqliteSnapshot, type SqliteFileSize } from './metrics-sqlite.ts';
 
 export { scanSqliteFootprint };
@@ -17,6 +18,7 @@ export const METRICS_SAMPLE_MS = 60_000;
 export const METRICS_RETENTION_MS = 7 * 24 * 3_600_000;
 export const METRICS_MAX_ROWS = 12_000;
 export const METRICS_MAX_POINTS = 240;
+export const METRICS_VIEW_CACHE_TTL_MS = 15_000;
 const PRUNE_EVERY_MS = 3_600_000;
 const BUSY_TIMEOUT_MS = 200;
 const MAX_REST_VENUES = 16;
@@ -819,11 +821,19 @@ export function openMetricsHistory({
   const deleteExpiredStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts < ?');
   const countStmt: StatementSync = db.prepare('SELECT COUNT(*) AS n FROM metrics_samples');
   const deleteOverflowStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts IN (SELECT ts FROM metrics_samples ORDER BY ts ASC LIMIT ?)');
+  const dataVersionStmt: StatementSync = db.prepare('PRAGMA data_version');
 
   let closed = false;
   let prunedAt = -Infinity;
   let failingSince: number | null = null;
   let lastError: string | null = null;
+  const viewCache = new Map<MetricsRange, { builtAt: number; dataVersion: number; view: MetricsHistoryView }>();
+
+  function readDataVersion(): number {
+    const row = dataVersionStmt.get();
+    const raw = row?.data_version;
+    return typeof raw === 'number' ? raw : Number(raw ?? 0);
+  }
 
   function prune(at = now()): void {
     if (closed) return;
@@ -834,6 +844,7 @@ export function openMetricsHistory({
       deleteOverflowStmt.run(total - METRICS_MAX_ROWS);
     }
     prunedAt = at;
+    viewCache.clear();
   }
 
   function record(sample: MetricsSampleInput): boolean {
@@ -896,6 +907,7 @@ export function openMetricsHistory({
         failingSince = null;
         lastError = null;
       }
+      viewCache.clear();
       return true;
     } catch (error) {
       const reason = metricsOpenError(error, file);
@@ -904,6 +916,7 @@ export function openMetricsHistory({
         log(`时序指标历史写入失败（监控与交易照常）：${reason}`);
       }
       lastError = reason;
+      viewCache.clear();
       return false;
     }
   }
@@ -912,10 +925,20 @@ export function openMetricsHistory({
     const at = now();
     const safeRange: MetricsRange = isMetricsRange(range) ? range : '24h';
     if (closed) return unavailableMetricsHistory('指标库已关闭', safeRange, at);
-    const span = METRICS_RANGES[safeRange];
-    const from = at - span;
-    const to = at;
     try {
+      const dataVersion = readDataVersion();
+      const cached = viewCache.get(safeRange);
+      if (
+        cached
+        && at >= cached.builtAt
+        && at - cached.builtAt <= METRICS_VIEW_CACHE_TTL_MS
+        && cached.dataVersion === dataVersion
+      ) {
+        return cached.view;
+      }
+      const span = METRICS_RANGES[safeRange];
+      const from = at - span;
+      const to = at;
       const reduce = !!shouldReduce.get(from, to, METRICS_MAX_POINTS);
       const { points, bucketMs, append } = createBuckets(from, to, reduce);
       const rest = createRestTotals();
@@ -963,7 +986,7 @@ export function openMetricsHistory({
       const sqliteGrowthBytes = first && last && first.ts !== last.ts && first.total !== null && last.total !== null
         ? last.total - first.total : null;
 
-      return {
+      const view = markImmutableView<MetricsHistoryView>({
         available: true,
         error: null,
         range: safeRange,
@@ -999,8 +1022,11 @@ export function openMetricsHistory({
         },
         alerts: computeMetricsAlerts(buildAlertPoints(recent, to), { recentAnchorTs: to }),
         writes: { failing: failingSince !== null, since: failingSince, lastError },
-      };
+      });
+      viewCache.set(safeRange, { builtAt: at, dataVersion, view });
+      return view;
     } catch (error) {
+      viewCache.delete(safeRange);
       return unavailableMetricsHistory(metricsOpenError(error, file), safeRange, at);
     }
   }
@@ -1021,6 +1047,7 @@ export function openMetricsHistory({
     close(): void {
       if (closed) return;
       closed = true;
+      viewCache.clear();
       managed.close();
     },
   };

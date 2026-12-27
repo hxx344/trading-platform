@@ -7,7 +7,10 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { isDisplayRead, MAX_VIEW_LENGTH, READ_BASE, READ_CACHE, READ_VERSION, ReadViewCache, restoreView, versionLength } from '../src/read-view.ts';
-import { markImmutableView, readViewReply } from '../src/read-view-server.ts';
+import { isImmutableView, markImmutableView, readViewReply } from '../src/read-view-server.ts';
+import { createPerpetualMonitor, PERPETUAL_SNAPSHOT_CACHE_TTL_MS } from '../src/monitor/perpetual.ts';
+import type { FeedEvent } from '../src/monitor/perpetual-feed.ts';
+import { PERPETUAL_STALE_MS } from '../src/vendor/perpetual-stream.mjs';
 import { api, ApiError } from '../web/src/api.ts';
 import { createHarness } from './harness.ts';
 
@@ -38,7 +41,9 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history',
     '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history', '/api/cap-yt', '/api/cap-yt/history',
     '/api/token-regime/state', '/api/token-regime/detail',
-    '/api/funding-arb/state', '/api/funding-arb/detail',
+    '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/multi-leg',
+    '/api/metrics/history', '/api/metrics/runtime',
+    '/api/analytics/overview', '/api/analytics/attribution', '/api/analytics/execution',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/native-spread/symbols', '/api/ticker-tape']) {
@@ -59,6 +64,8 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/native-spread/state', '/api/native-spread/details', '/api/native-spread/var-session', '/api/native-spread/hl-account',
     '/api/native-spread/aster-account', '/api/native-spread/bitget-account',
     '/api/native-spread/gate-account', '/api/native-spread/lighter-account', '/api/native-spread/rh-lighter-account', '/api/native-spread/hl-xyz-account',
+    '/api/analytics/external-arb', '/api/analytics/external-arb/wallets', '/api/analytics/external-arb/wallets/update',
+    '/api/analytics/external-arb/wallets/delete', '/api/analytics/external-arb/sync', '/api/analytics/export',
     '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan', '/api/monitor/perpetual/chain-arb-background']) {
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);
@@ -680,12 +687,31 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
     executor: harness.ex,
     accessToken: 'disp-extra-token',
     views: {
+      metricsHistory: range => markImmutableView({ available: true, range, points: [] }),
+      runtimeMetrics: before => ({ now: 1000, before, stale: false, points: [], nextBefore: null }),
       feishuAlerts: {
         view: () => ({ available: true, error: null, robot: false, groups: [] }),
         save: () => ({ available: true, error: null, robot: false, groups: [] }),
       },
     },
     moduleHttp: registerModuleHttp([
+      {
+        key: 'fundingArb',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/funding-arb/multi-leg', handle: () => ({ status: 200, body: markImmutableView({ legCount: 4, combos: [] }) }) },
+        ],
+      },
+      {
+        key: 'analytics',
+        enabled: () => true,
+        routes: [
+          { method: 'GET', path: '/api/analytics/overview', handle: () => ({ status: 200, body: { generatedAt: arbNow, range: '30d', points: arbPoints } }) },
+          { method: 'GET', path: '/api/analytics/attribution', handle: () => ({ status: 200, body: { generatedAt: 1000, range: '30d', modules: [] } }) },
+          { method: 'GET', path: '/api/analytics/execution', handle: () => ({ status: 200, body: { generatedAt: 1000, range: '30d', modules: [] } }) },
+          { method: 'GET', path: '/api/analytics/external-arb', handle: () => ({ status: 200, body: { wallets: ['0x1111111111111111111111111111111111111111'] } }) },
+        ],
+      },
       {
         key: 'mev',
         enabled: () => true,
@@ -730,6 +756,12 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
   const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
 
   for (const path of [
+    '/api/metrics/history?range=7d',
+    '/api/metrics/runtime',
+    '/api/funding-arb/multi-leg?legCount=4',
+    '/api/analytics/overview?range=30d',
+    '/api/analytics/attribution?range=30d',
+    '/api/analytics/execution?range=30d',
     '/api/native-spread/symbols',
     '/api/fundingbook/state',
     '/api/fundingbook/round?id=1',
@@ -744,15 +776,21 @@ test('新纳入 displayGets 路由支持 ReadViewCache 204 与增量，红线接
     assert.equal(r2.status, 204, `${path} 数据未变时应返回 204`);
   }
 
-  // 动态时间戳类只读视图验证 READ_BASE 增量补丁
+  // 动态时间戳类只读视图（含未调 markImmutableView 的 analytics/overview）验证 READ_BASE 增量补丁
   const arb1 = await rawHttp(base + '/api/varlighter/arb/history', { headers: { cookie, [READ_CACHE]: '1' } });
   const arbVer = String(arb1.headers[READ_VERSION] ?? '');
+  const ov1 = await rawHttp(base + '/api/analytics/overview?range=30d', { headers: { cookie, [READ_CACHE]: '1' } });
+  const ovVer = String(ov1.headers[READ_VERSION] ?? '');
   arbNow = 2005;
   const arb2 = await rawHttp(base + '/api/varlighter/arb/history', { headers: { cookie, [READ_CACHE]: arbVer } });
   assert.equal(arb2.status, 200);
   assert.equal(arb2.headers[READ_BASE], arbVer);
+  const ov2 = await rawHttp(base + '/api/analytics/overview?range=30d', { headers: { cookie, [READ_CACHE]: ovVer } });
+  assert.equal(ov2.status, 200);
+  assert.equal(ov2.headers[READ_BASE], ovVer);
 
   for (const redline of [
+    '/api/analytics/external-arb',
     '/api/mev/state', '/api/native-spread/state',
     '/api/varlighter/symbol', '/api/varlighter/readiness', '/api/varlighter/entropy-cost', '/api/feishu-alerts',
   ]) {
@@ -888,4 +926,162 @@ test('连续命中与交错轮询遵守同一 LRU 次序，前一版本、前缀
   cache.set('more', b);
   assert.equal(cache.getVersion('more', 'a'), undefined);
   assert.strictEqual(cache.get('more'), b);
+});
+
+test('perpetual quote 快照在修订号未变且 <1,000ms 内复用 markImmutableView 引用返回 204，保持真实 sourceTime 并在更新/过期/1s 到期时立即失效', async t => {
+  assert.equal(PERPETUAL_SNAPSHOT_CACHE_TTL_MS, 1_000);
+  const baseNow = Date.UTC(2026, 11, 26, 12, 0, 0);
+  let now = baseNow;
+  let emitFeed!: (event: FeedEvent) => void;
+  const unused = async (): Promise<never> => { throw new Error('unused'); };
+  const perpetual = createPerpetualMonitor({
+    exchanges: [{ id: 'binance', name: 'Binance', kind: 'cex' }],
+    now: () => now,
+    log() {},
+    remote: {
+      epoch: () => 'quote-cache-epoch',
+      subscribe(receive) {
+        emitFeed = receive;
+        return () => {};
+      },
+      execution: () => ({ fx: unused, depth: unused, exit: unused, stop() {} }),
+      metrics: unused,
+      funding: unused,
+      price: unused,
+      positioning: unused,
+      fundamentals: { refresh: unused, get: () => null, describe: base => ({ base, coinId: null, status: 'pending', reason: 'unused' }) },
+    },
+  });
+  const harness = createHarness();
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'perp-snap-cache-token',
+    views: {
+      monitor: {
+        state: () => ({ markets: ['perpetual'], controls: { perpetual: { enabled: true, revision: 1 } } }),
+        enabled: () => true,
+        quote: () => null,
+        candles: () => null,
+        perpetual: () => perpetual,
+      },
+    },
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    perpetual.stop();
+    await perpetual.settled();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    harness.dispose();
+  });
+
+  perpetual.start();
+  emitFeed({ type: 'reset' });
+  emitFeed({
+    type: 'venues',
+    connections: 1,
+    venues: [{ id: 'binance', name: 'Binance', kind: 'cex', marketCount: 1, lastMessageAt: now, error: null, reconnects: 0, lastProtocolError: null, online: true }],
+  });
+  emitFeed({
+    type: 'catalog',
+    exchange: 'binance',
+    first: true,
+    last: true,
+    markets: [{ id: 'binance:BTCUSDT', exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1 }],
+  });
+
+  const realSourceTime = baseNow - (PERPETUAL_STALE_MS - 600);
+  emitFeed({
+    type: 'quotes',
+    quotes: [{
+      exchange: 'binance',
+      symbol: 'BTCUSDT',
+      base: 'BTC',
+      quoteCurrency: 'USDT',
+      contractUnit: 'base',
+      bid: 95_000,
+      ask: 95_001,
+      mark: 95_000.5,
+      last: 95_000,
+      fundingRate: 0.0001,
+      fundingIntervalHours: 8,
+      nextFundingAt: baseNow + 3_600_000,
+      bidAskAt: realSourceTime,
+      markAt: realSourceTime,
+      fundingAt: realSourceTime,
+      sourceTime: realSourceTime,
+      receivedAt: realSourceTime + 20,
+      comparable: true,
+      delisting: false,
+      transport: 'ws',
+      historyIdentity: 'binance:BTCUSDT:USDT:USDT:1',
+    }],
+    removed: [],
+    bookTimes: [[realSourceTime, realSourceTime + 20]],
+    fundingTimes: [realSourceTime],
+  });
+
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const login = await rawHttp(base + '/login?token=perp-snap-cache-token');
+  const rawSetCookie = login.headers['set-cookie'];
+  const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
+
+  // 1) 首次快照标记为 markImmutableView 且保留真实 sourceTime
+  const s0 = perpetual.snapshot();
+  assert.equal(isImmutableView(s0), true);
+  assert.equal(s0.quotes[0]!.sourceTime, realSourceTime);
+  const r1 = await rawHttp(base + '/api/monitor/perpetual/quote', { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(r1.status, 200);
+  const ver1 = String(r1.headers[READ_VERSION] ?? '');
+  assert.ok(ver1);
+
+  // 2) < 1,000ms 内且未越过 staleAfterMs 边界时复用同一不可变快照引用，HTTP 直接返回 204（而非增量 200），sourceTime 不伪造
+  now = baseNow + 450;
+  assert.strictEqual(perpetual.snapshot(), s0);
+  assert.equal(perpetual.snapshot().quotes[0]!.sourceTime, realSourceTime);
+  const r2 = await rawHttp(base + '/api/monitor/perpetual/quote', { headers: { cookie, [READ_CACHE]: ver1 } });
+  assert.equal(r2.status, 204);
+  assert.equal(r2.body.length, 0);
+
+  // 3) 即使仍在 < 1,000ms 内，一旦真实 sourceTime/bidAskAt 跨过 staleAfterMs（baseNow + 601），立即失效更新过期计数与状态
+  now = baseNow + 601;
+  const sStale = perpetual.snapshot();
+  assert.notStrictEqual(sStale, s0);
+  assert.equal(sStale.exchanges[0]!.status, 'stale');
+  assert.equal(sStale.quotes[0]!.sourceTime, realSourceTime, '过期后仍保持真实 sourceTime 不变');
+
+  // 4) < 1,000ms 内收到新报价修订（quotesVer 递增）时立即失效返回 200 新数据
+  const nextSourceTime = now - 50;
+  emitFeed({
+    type: 'quotes',
+    quotes: [{
+      ...s0.quotes[0]!,
+      bid: 95_500,
+      ask: 95_501,
+      mark: 95_500.5,
+      bidAskAt: nextSourceTime,
+      markAt: nextSourceTime,
+      sourceTime: nextSourceTime,
+    }],
+    removed: [],
+    bookTimes: [[nextSourceTime, now]],
+    fundingTimes: [nextSourceTime],
+  });
+  const sUpdated = perpetual.snapshot();
+  assert.notStrictEqual(sUpdated, sStale);
+  assert.equal(sUpdated.quotes[0]!.bid, 95_500);
+  assert.equal(sUpdated.quotes[0]!.sourceTime, nextSourceTime);
+
+  const r3 = await rawHttp(base + '/api/monitor/perpetual/quote', { headers: { cookie, [READ_CACHE]: ver1 } });
+  assert.equal(r3.status, 200);
+  const ver3 = String(r3.headers[READ_VERSION] ?? '');
+  assert.notEqual(ver3, ver1);
+
+  // 5) 满 1,000ms 后自动重建快照以推进 generatedAt，同时 quotes[0].sourceTime 依然保持真实 nextSourceTime
+  now += 999;
+  assert.strictEqual(perpetual.snapshot(), sUpdated);
+  now += 1;
+  const sAfter1s = perpetual.snapshot();
+  assert.notStrictEqual(sAfter1s, sUpdated);
+  assert.equal(sAfter1s.generatedAt, now);
+  assert.equal(sAfter1s.quotes[0]!.sourceTime, nextSourceTime);
 });

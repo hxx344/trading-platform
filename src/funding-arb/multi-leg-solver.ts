@@ -46,6 +46,7 @@ import {
   type MultiLegAdlRiskLevel,
   type MultiLegAssetTier,
   type MultiLegCandidateRow,
+  type MultiLegCandidateSet,
   type MultiLegCompositeScore,
   type MultiLegCount,
   type MultiLegCrossExCatalogItem,
@@ -58,6 +59,7 @@ import {
   type MultiLegQualityMetrics,
   type MultiLegQuery,
   type MultiLegSampleSeries,
+  type MultiLegSolveQuery,
   type MultiLegSolverDiagnostics,
   type MultiLegSolverOptions,
   type MultiLegSortKey,
@@ -330,7 +332,7 @@ function evaluatePairCrossExBenchmark(
   longVenue: FundingArbVenueId,
   shortVenue: FundingArbVenueId,
   dailyVolP: number,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   options: MultiLegSolverOptions,
 ): {
   available: boolean;
@@ -606,7 +608,7 @@ function compareSearchEdges(a: DirectedPairEdge, b: DirectedPairEdge): number {
 function buildDirectedEdges(
   universe: CategoryReturnUniverse,
   assetCaps: readonly AssetCapacityProfile[],
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   evalNow: number,
   options: MultiLegSolverOptions,
   evalCache: CategoryEvalCache,
@@ -1077,7 +1079,7 @@ function generateTopologyProposals(
   universe: CategoryReturnUniverse,
   byVenuePair: ReadonlyMap<string, readonly DirectedPairEdge[]>,
   outgoingByVenue: ReadonlyMap<FundingArbVenueId, readonly DirectedPairEdge[]>,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
   deadlineMs: number,
@@ -1113,8 +1115,9 @@ function generateTopologyProposals(
 
   // 1) 双所对冲篮子（2 Venues, 4 / 6 / 8 腿）
   if (wantDual) {
-    for (let ui = 0; ui < sortedVenues.length; ui++) {
-      if (ui >= 3 && pool4.length >= 16 && overBudget()) break;
+    for (let ui = 0; ui + 1 < sortedVenues.length; ui++) {
+      if (ui >= 3 && (!want4 || pool4.length >= 16) && (!want6 || pool6Dual.length >= 16)
+        && (!want8 || pool8Dual.length >= 12) && overBudget()) break;
       const u = sortedVenues[ui]!;
       for (let vi = ui + 1; vi < sortedVenues.length; vi++) {
         const v = sortedVenues[vi]!;
@@ -1467,6 +1470,7 @@ function generateTopologyProposals(
       // (ii) 3 所 8 腿枢纽平衡图：枢纽所 u 同时对所 v 做双腿闭环、对所 w 做双腿闭环（u 持 2多+2空，v/w 各持 1多+1空）
       if (pool8Multi.length < 12 || !overBudget()) {
         for (let ui = 0; ui < sortedVenues.length; ui++) {
+          if (ui > 0 && pool8Multi.length >= 12 && overBudget()) break;
           const u = sortedVenues[ui]!;
           for (let vi = 0; vi < sortedVenues.length; vi++) {
             if (vi === ui) continue;
@@ -1616,7 +1620,7 @@ function quantileSorted(sorted: Float64Array, q: number): number {
 /** 与最终收益共用一个结算截止时刻。预筛用的逐对费差不得直接混在配比目标里。 */
 function alignedSettledRates(
   edges: readonly DirectedPairEdge[],
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   lookup: PairSettledLookup | undefined,
 ): number[] | null {
   if (!lookup) return null;
@@ -1727,7 +1731,7 @@ function evaluatePortfolioHistoryAndStability(
   weights: Float64Array,
   tupleCov: TuplePsdCovariance,
   universe: CategoryReturnUniverse,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   minIntraVenueCorr: number,
   avgIntraVenueCorr: number,
   currentWeightedNetAnn: number,
@@ -1880,7 +1884,7 @@ function optimizeAndEvaluateProposal(
   universe: CategoryReturnUniverse,
   assetCaps: readonly AssetCapacityProfile[],
   cxCtx: CrossExBenchmarkContext,
-  query: MultiLegQuery,
+  query: MultiLegSolveQuery,
   anchorAssetIdx: number | null,
   diagnostics: MultiLegSolverDiagnostics,
   options: MultiLegSolverOptions,
@@ -1957,6 +1961,8 @@ function optimizeAndEvaluateProposal(
   const safetySigma = query.safetySigma;
   // 即便用户将 minVolReductionPct 调至 0，仍严格要求 σ_e < σ_{e,raw}（至少 0.1% 严格减震，满足 D1 硬不变量）
   const minVolRedRatio = Math.max(0.001, query.minVolReductionPct / 100);
+  const meetsLegFloor = (weight: number, req: number): boolean =>
+    query.capitalUsd / req * weight + 1e-6 >= query.minLegUsd;
   // 两个情景内各自汇总全组合再取低值，保留不同对之间的互补。缺成本只估观察权重。
   const settledRates = alignedSettledRates(edges, query, options.lookupSettled);
   const samples = commonRateSamples(edges, universe, evalCache);
@@ -1993,6 +1999,7 @@ function optimizeAndEvaluateProposal(
 
     let bestObj = -Infinity;
     let bestW0 = -1;
+    let passedVolReduction = false;
     for (let gi = 0; gi < gridPoints.length; gi++) {
       const w0 = gridPoints[gi]!;
       const w1 = 1 - w0;
@@ -2002,6 +2009,7 @@ function optimizeAndEvaluateProposal(
       if (rawSig <= 0) continue;
       const volRed = 1 - sig / rawSig;
       if (volRed < minVolRedRatio) continue;
+      passedVolReduction = true;
       if (w0 * (historyRates?.[0] ?? edges[0]!.currentNetAnn) + w1 * (historyRates?.[1] ?? edges[1]!.currentNetAnn) <= 0) continue;
 
       let totalReqUnit = 0;
@@ -2010,6 +2018,7 @@ function optimizeAndEvaluateProposal(
         const im = w0 * invLevMat[e * 2]! + w1 * invLevMat[e * 2 + 1]!;
         totalReqUnit += Math.max(mm + safetySigma * sig, im * bufferFactor);
       }
+      if (!meetsLegFloor(Math.min(w0, w1), totalReqUnit)) continue;
       const previewCarry = w0 * pairNetCarryPreview[0]! + w1 * pairNetCarryPreview[1]!;
       const netCarry = compareLive
         ? Math.min(previewCarry, w0 * edges[0]!.currentNetAfterWearAnn + w1 * edges[1]!.currentNetAfterWearAnn)
@@ -2022,7 +2031,7 @@ function optimizeAndEvaluateProposal(
     }
 
     if (bestW0 < 0) {
-      diagnostics.prunedByVolReduction++;
+      if (!passedVolReduction) diagnostics.prunedByVolReduction++;
       return null;
     }
     weights[0] = bestW0;
@@ -2159,6 +2168,14 @@ function optimizeAndEvaluateProposal(
                 if (nextVolRed[e]! < candWorstVolRed) candWorstVolRed = nextVolRed[e]!;
               }
 
+              // 保证金需求随权重变化，未调仓的腿也可能跌破名义额下限。
+              if (!meetsLegFloor(baseMinShare, candTotalReq)) {
+                let minWeight = Math.min(weights[p]! + delta, weights[q]! - delta);
+                for (let m = 0; m < k; m++) {
+                  if (m !== p && m !== q) minWeight = Math.min(minWeight, weights[m]!);
+                }
+                if (!meetsLegFloor(minWeight, candTotalReq)) continue;
+              }
               const candNetCarry = netCarryUnit + delta * (pairNetCarryPreview[p]! - pairNetCarryPreview[q]!);
               const candLiveCarry = liveCarryUnit + delta * (edges[p]!.currentNetAfterWearAnn - edges[q]!.currentNetAfterWearAnn);
               let accept = false;
@@ -2211,6 +2228,10 @@ function optimizeAndEvaluateProposal(
     };
 
     syncState();
+    if (!meetsLegFloor(Math.min(...weights), totalReqUnit)) {
+      weights.fill(1 / k);
+      syncState();
+    }
     runCoordinateAscent('feasibility');
     if (worstVolRed < minVolRedRatio) {
       diagnostics.prunedByVolReduction++;
@@ -2293,7 +2314,7 @@ function optimizeAndEvaluateProposal(
 
   // 检查每腿最低名义额约束
   for (let p = 0; p < k; p++) {
-    if (singleSideNotionalUsd * weights[p]! + 1e-6 < query.minLegUsd) {
+    if (!meetsLegFloor(weights[p]!, unitTotalReq)) {
       return null;
     }
   }
@@ -3237,9 +3258,17 @@ export function solveMultiLegFundingArb(
   partialQuery?: Partial<MultiLegQuery> | null,
   options: MultiLegSolverOptions = {},
 ): FundingArbMultiLegView {
+  const query = normalizeMultiLegQuery(partialQuery);
+  return projectMultiLegView(solveMultiLegCandidates(snapshot, query, options), query);
+}
+
+export function solveMultiLegCandidates(
+  snapshot: FundingArbMarketSnapshot,
+  query: MultiLegSolveQuery,
+  options: MultiLegSolverOptions = {},
+): MultiLegCandidateSet {
   const startMs = nowPerf();
   const deadlineMs = startMs + SOLVE_TIME_BUDGET_MS;
-  const query = normalizeMultiLegQuery(partialQuery);
   const evalNow = options.now ?? snapshot.capturedAt;
   const agedSnapshot = options.alreadyAged ? snapshot : reageSnapshot(snapshot, evalNow);
 
@@ -3341,7 +3370,7 @@ export function solveMultiLegFundingArb(
         );
         if (!row) continue;
         const prev = dedupedCandidates.get(row.id);
-        if (!prev || compareMultiLegCandidates(row, prev, query.sort) < 0) {
+        if (!prev || compareMultiLegCandidates(row, prev, 'scoreDesc') < 0) {
           dedupedCandidates.set(row.id, row);
         }
       }
@@ -3355,23 +3384,13 @@ export function solveMultiLegFundingArb(
       } else if (diagnostics.returnReadyAssets < 2) {
         diagnostics.degradedReason = '15 分钟历史盘口收益样本仍在积累（至少需 16 个共同有效开市桶），请稍后查看';
       } else {
-        diagnostics.degradedReason = `在当前相关性与最低单所减震率（${query.minVolReductionPct}%）约束下暂无满足净收息的多腿组合`;
+        diagnostics.degradedReason = `本轮未找到同时满足相关性、最低单所减震率 ${query.minVolReductionPct}%、每腿至少 ${query.minLegUsd} U 和净收息条件的组合`;
       }
     }
   }
 
   const allRows = [...dedupedCandidates.values()];
-  allRows.sort((a, b) => compareMultiLegCandidates(a, b, query.sort));
-
   const kpi = buildKpiSummary(allRows);
-  const filtered = query.screen === 'all' ? allRows
-    : allRows.filter(row => query.screen === 'positive' ? multiLegPositive(row) : multiLegWatchReason(row) === null);
-  const totalFiltered = filtered.length;
-  const totalPages = Math.max(1, Math.ceil(totalFiltered / query.pageSize));
-  const safePage = Math.max(1, Math.min(totalPages, query.page));
-  const startIdx = (safePage - 1) * query.pageSize;
-  const pagedRows = filtered.slice(startIdx, startIdx + query.pageSize);
-
   const solveElapsedMs = round2(Math.max(0, nowPerf() - startMs));
 
   return {
@@ -3382,13 +3401,27 @@ export function solveMultiLegFundingArb(
     varSource: agedSnapshot.varSource,
     venues: agedSnapshot.venues,
     historyMeta: options.historyMeta ?? { ...EMPTY_MULTI_LEG_HISTORY_META },
-    query: { ...query, page: safePage },
     kpi,
-    totalFiltered,
-    totalPages,
-    rows: pagedRows,
+    rows: allRows,
     diagnostics,
     storageAvailable: options.storageAvailable ?? true,
     storageError: options.storageError ?? null,
+  };
+}
+
+/** 仅排序副本，保持原候选、已返回的页面及统计不变。 */
+export function projectMultiLegView(solved: MultiLegCandidateSet, query: MultiLegQuery): FundingArbMultiLegView {
+  const filtered = query.screen === 'all' ? solved.rows.slice()
+    : solved.rows.filter(row => query.screen === 'positive' ? multiLegPositive(row) : multiLegWatchReason(row) === null);
+  filtered.sort((a, b) => compareMultiLegCandidates(a, b, query.sort));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / query.pageSize));
+  const page = Math.max(1, Math.min(totalPages, query.page));
+  const start = (page - 1) * query.pageSize;
+  return {
+    ...solved,
+    query: { ...query, page },
+    totalFiltered: filtered.length,
+    totalPages,
+    rows: filtered.slice(start, start + query.pageSize),
   };
 }

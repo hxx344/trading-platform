@@ -1003,8 +1003,63 @@ test('性能基准：12 所 × 32 标的 × 3 天（288 个 15m 桶）全市场 
     assert.ok(new Set(complete.map(r => [...r.symbols].sort().join('/'))).size >= 6);
     assert.ok(scarce.kpi.positiveCount > 0);
     assert.equal(scarce.kpi.positiveCount, complete.filter(multiLegPositive).length);
+
+    // 精算前的生成阶段也必须按已启用的池检查时间，不能一直等未启用的 4 腿池。
+    const firstThree = venues.slice(0, 3);
+    for (const legCount of [6, 8] as const) {
+      perfCalls = 0;
+      const dual = solveMultiLegFundingArb(snapshot, {
+        legCount, topology: 'dual_venue', category: 'crypto', pageSize: 50,
+      }, { now: evalNow, getLegSeries });
+      assert.ok(dual.diagnostics.budgetLimited && dual.rows.length > 0);
+      assert.ok(dual.rows.every(r => r.venues.some(v => firstThree.includes(v))), `${legCount} 腿双所生成未及时截断`);
+    }
+    perfCalls = 0;
+    const threeVenues = makeSnapshot(legs.filter(leg => firstThree.includes(leg.venue)), evalNow);
+    const hubs = solveMultiLegFundingArb(threeVenues, {
+      legCount: 8, topology: 'multi_venue', category: 'crypto', pageSize: 50,
+    }, { now: evalNow, getLegSeries });
+    assert.ok(hubs.diagnostics.budgetLimited && hubs.rows.length > 0);
+    assert.ok(hubs.rows.every(r => r.venues[0] === firstThree[0]), '8 腿枢纽池保底后未及时截断');
   } finally {
     globalThis.performance.now = realPerfNow;
+  }
+});
+
+test('配比搜索保留满足最小单腿名义额的次优解，无可行配比时仍拒绝', () => {
+  const end = Date.UTC(2026, 11, 27);
+  const now = end + 15_000;
+  const legs: FundingArbVenueLeg[] = [];
+  const series = new Map<string, MultiLegSampleSeries>();
+  const rng = createRng(8346);
+  const mids = Array.from({ length: 97 }, () => 100 + nextGaussian(rng) * 0.07);
+  for (const [i, symbol] of ['BTC', 'ETH', 'SOL', 'XRP'].entries()) {
+    const assetKey = `crypto:${symbol}`;
+    for (const venue of ['binance', 'okx'] as const) {
+      const short = (i % 2 === 0) === (venue === 'okx');
+      const live = i % 2 === 0 ? 0.70 : 0.10;
+      legs.push(makeLeg({ assetKey, symbol, venue, category: 'crypto', now, annualized: short ? live : 0,
+        spreadBps: 1, takerFeeBps: 4.5 }));
+      series.set(`${assetKey}/${venue}`, makeCompactSeries(mids.map((mid, idx) => ({
+        bucketAt: end - (96 - idx) * FUNDING_ARB_STEP_MS, mid, annRate: short ? 0.50 : 0,
+      }))));
+    }
+  }
+  const options = { now, getLegSeries: (ak: string, venue: FundingArbVenueId) => series.get(`${ak}/${venue}`) };
+  for (const [legCount, minLegUsd] of [[4, 160], [6, 130], [8, 100]] as const) {
+    const snapshot = makeSnapshot(legs.slice(0, legCount), now);
+    const query = { window: '24h', legCount, capitalUsd: 100, minLegUsd } as const;
+    const view = solveMultiLegFundingArb(snapshot, query, options);
+    assert.ok(view.rows.length > 0, `${legCount} 腿等权可行，不能因收益最优点低于单腿下限整组消失`);
+    assert.ok(view.rows.some(row => row.yield.conservativeNetUsd! > 0));
+    for (const row of view.rows) {
+      assertCandidateInvariants(row, 20);
+      assert.ok(row.pairs.every(pair => pair.notionalUsd >= minLegUsd));
+    }
+    const blocked = solveMultiLegFundingArb(snapshot, { ...query, minLegUsd: 220 }, options);
+    assert.equal(blocked.rows.length, 0);
+    assert.match(blocked.diagnostics.degradedReason ?? '', /每腿至少 220 U/);
+    if (legCount === 4) assert.equal(blocked.diagnostics.prunedByVolReduction, 0);
   }
 });
 

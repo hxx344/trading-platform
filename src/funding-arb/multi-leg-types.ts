@@ -983,8 +983,12 @@ export const EMPTY_MULTI_LEG_HISTORY_META: Readonly<FundingArbHistoryMeta> = Obj
   error: null,
 });
 
+/** 同一组求解参数共享一轮候选。筛选、排序和分页只在生成视图时生效。 */
+export type MultiLegSolveQuery = Omit<MultiLegQuery, 'screen' | 'sort' | 'page' | 'pageSize'>;
+export type MultiLegCandidateSet = Omit<FundingArbMultiLegView, 'query' | 'totalFiltered' | 'totalPages'>;
+
 export type MultiLegSolverFn = (
   snapshot: FundingArbMarketSnapshot,
-  query?: Partial<MultiLegQuery> | null,
+  query: MultiLegSolveQuery,
   options?: MultiLegSolverOptions,
-) => FundingArbMultiLegView;
+) => MultiLegCandidateSet;

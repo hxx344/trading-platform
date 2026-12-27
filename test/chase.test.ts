@@ -277,6 +277,26 @@ test('追价确认未创建：策略列表为空但账户模式已变，保留�
   assert.deepEqual(sends(h), [1, 0, 0]);
 }));
 
+for (const mode of ['one-way', 'hedge'] as const) {
+  test(`追价查无原单的反向持仓证据（${mode}）：单向拒绝人工确认，双向分仓独立`, () => withHarness(async h => {
+    h.bybit.setPositionMode('BY2002', 'CLUSDT', mode);
+    h.bybit.inject({ operation: 'strategy-place', mode: 'lost-request' });
+    const { jobId } = await previewAndConfirm(h, chaseIntent());
+    await h.ex.tick();
+    h.advance(121_000);
+    h.bybit.setPosition('BY2002', 'CLUSDT', 'short', '1');
+    const input = { jobId, requestId: randomUUID() };
+    if (mode === 'one-way') {
+      await assert.rejects(h.ex.confirmNotCreated(input, SESSION), code('position_mismatch'));
+      assert.equal(lead(h, jobId).state, 'unknown');
+      assert.equal(h.ex.jobView(jobId).locked, true);
+    } else {
+      assert.equal((await h.ex.confirmNotCreated(input, SESSION)).legs[0].operation?.state, 'not-created');
+    }
+    assert.deepEqual(sends(h), [1, 0, 0]);
+  }));
+}
+
 test('追价接管：发送中崩溃记为未知并立即转人工，不重发；按交易所策略编号认领后结清', () => withHarness(async h => {
   const { jobId } = await previewAndConfirm(h, chaseIntent());
   await h.ex.tick();

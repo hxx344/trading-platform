@@ -1620,7 +1620,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const afterLookup = now();
       const snapshot = await readPairAccount(binding, leg.symbol, undefined, true);
       checkAbsenceSnapshot(leg, snapshot, afterLookup);
-      if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0 || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
+      if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0
+        || (leg.positionMode === 'one-way' && !isZero(positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long')))
+        || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
         reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
       }
       write(() => {
@@ -2355,7 +2357,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     const expected = expectedPosition(job, op.leg);
-    const traceFree = cmp(positionOf(snapshot, leg.symbol, leg.side), expected) === 0 && !snapshot.openOrders.some(order => order.symbol === leg.symbol);
+    const traceFree = cmp(positionOf(snapshot, leg.symbol, leg.side), expected) === 0
+      && (leg.positionMode !== 'one-way' || isZero(positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long')))
+      && !snapshot.openOrders.some(order => order.symbol === leg.symbol);
     write(() => {
       const current = readOp(op.id);
       if (current.state !== 'unknown' || readJob(job.id).acknowledgedAt != null) return;

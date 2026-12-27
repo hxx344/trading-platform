@@ -367,6 +367,30 @@ for (const fault of ['过期', '早于查单', '慢读', '未来', '模式缺失
   }));
 }
 
+for (const mode of ['one-way', 'hedge'] as const) {
+  test(`查无原单的反向持仓证据（${mode}）：单向保锁且保留反证，双向分仓独立`, () => withHarness(async h => {
+    bindAccounts(h.ex);
+    h.binance.setPositionMode('BN1001', 'CLUSDT', mode);
+    h.binance.inject({ operation: 'place', mode: 'lost-request' });
+    const { jobId } = await previewAndConfirm(h);
+    await h.ex.tick();
+    h.binance.setPosition('BN1001', 'CLUSDT', 'short', '1');
+    h.advance(121_000); await h.ex.tick();
+    h.advance(5_000); await h.ex.tick();
+    if (mode === 'one-way') {
+      assert.equal(opState(h, jobId, 0), 'unknown');
+      assert.equal(h.ex.jobView(jobId).locked, true);
+      assert.equal(h.ex.jobView(jobId).events.filter(event => event.type === 'operation-mismatch').length, 1);
+      h.binance.setPosition('BN1001', 'CLUSDT', 'short', '0');
+      h.advance(5_000); await h.ex.tick();
+      assert.equal(opState(h, jobId, 0), 'unknown', '外仓回平不能抹去反证');
+    } else {
+      assert.equal(opState(h, jobId, 0), 'not-created');
+    }
+    assert.deepEqual([h.binance.calls.place, h.bybit.calls.place], [1, 0]);
+  }));
+}
+
 test('查无原号的请求发起时仍在观察窗内，迟到空答不能计入窗外两次查无', () => withHarness(async h => {
   bindAccounts(h.ex);
   h.binance.inject({ operation: 'place', mode: 'lost-request' });

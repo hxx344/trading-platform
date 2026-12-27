@@ -139,13 +139,18 @@ export function clearVaultBinding(): void {
   try { localStorage.removeItem(VAULT_BINDING_STORAGE_KEY); } catch { /* ignore */ }
 }
 
+interface WindowStorageTarget {
+  addEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
+  removeEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
+}
+
+function browserStorageWindow(): WindowStorageTarget | null {
+  const win = (globalThis as { window?: WindowStorageTarget }).window;
+  return win && typeof win === 'object' ? win : null;
+}
+
 export function subscribeVaultBinding(onChange: (pin: VaultBinding | null) => void): () => void {
-  const win = (globalThis as unknown as {
-    window?: {
-      addEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-      removeEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-    };
-  }).window;
+  const win = browserStorageWindow();
   if (!win || typeof win.addEventListener !== 'function' || typeof win.removeEventListener !== 'function') {
     return () => {};
   }
@@ -242,12 +247,7 @@ export function clearFlashLoopBinding(): void {
 }
 
 export function subscribeFlashLoopBinding(onChange: (pin: FlashLoopVaultBinding | null) => void): () => void {
-  const win = (globalThis as unknown as {
-    window?: {
-      addEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-      removeEventListener?: (type: string, listener: (e: { key?: string | null }) => void) => void;
-    };
-  }).window;
+  const win = browserStorageWindow();
   if (!win || typeof win.addEventListener !== 'function' || typeof win.removeEventListener !== 'function') {
     return () => {};
   }

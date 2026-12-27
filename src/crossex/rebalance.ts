@@ -1202,9 +1202,9 @@ export async function resolvePendingRebalance(
   }
   // A textless candidate is never proof of a fill or of absence. Give the exact lookup
   // time to bind before requiring a separate, manual two-snapshot flat handoff.
-  if (hasUnboundCandidate(current()) && now() >= initial.sentAt + REBALANCE_SETTLEMENT_DELAY_MS) {
+  if (hasRebalanceEvidence(current()) && now() >= initial.sentAt + REBALANCE_SETTLEMENT_DELAY_MS) {
     await runtime.reads.settle(initial.intent.text, () => {
-      if (hasUnboundCandidate(current())) watch.record([{ conflict: true }]);
+      if (hasRebalanceEvidence(current()) && !current().conflict) watch.record([{ conflict: true }]);
     });
     if (current().conflict) {
       throw conflict('调仓委托存在冲突证据，不能自动结清，请人工核对或在外部全平满 120 秒后交接');
@@ -1476,7 +1476,12 @@ export async function executeRebalance(
         await runtime.reads.settle(intent.text, () => {
           const curPending = book.state.rebalance?.pending;
           if (curPending && hasRebalanceEvidence(curPending)) {
-            if (!curPending.conflict) watchRebalanceEvidence(book)?.record([{ conflict: true }]);
+            const hasDirectEvidence = Boolean(
+              curPending.evidenceSeen || curPending.orderId || curPending.positive || curPending.filled !== '0',
+            );
+            if (hasDirectEvidence && !curPending.conflict) {
+              watchRebalanceEvidence(book)?.record([{ conflict: true }]);
+            }
             throw conflict('委托拒绝与已见证据不符，保留原号');
           }
           book.update(s => {

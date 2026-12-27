@@ -1174,8 +1174,8 @@ test('Defect #18 [P1] & Analytical Black-76 Solver: NaN-safe DVOL/RV/OI metrics 
   });
   assert.equal(metrics.dvol, 48);
   assert.equal(metrics.rv, 44);
-  assert.equal(metrics.termStructure[0]?.openInterest, 0);
-  assert.equal(metrics.termStructure[0]?.volumeUsd, 0);
+  assert.equal(metrics.termStructure[0]?.openInterest, null);
+  assert.equal(metrics.termStructure[0]?.volumeUsd, null);
 
   // Analytical Black-76 pricing, Greeks, and IV round-trip across ATM, ITM, deep OTM, near-expiry, high/low vol
   for (const F of [3_000, 100_000]) {

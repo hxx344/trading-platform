@@ -522,10 +522,23 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
           ? u.hedgeClientIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id))
           : [];
         inFlightUnwinds[k] = {
-          ...(u as unknown as LiveInFlightUnwind),
-          hedgeClientIds,
+          pairKey: u.pairKey,
+          positionId: typeof u.positionId === 'string' ? u.positionId : '',
+          slowVenue: u.slowVenue === 'hl' ? 'hl' : 'entropy',
+          slowSymbol: typeof u.slowSymbol === 'string' ? u.slowSymbol : '',
+          hedgeVenue: u.hedgeVenue === 'rh' ? 'rh' : 'lighter',
+          hedgeSymbol: typeof u.hedgeSymbol === 'string' ? u.hedgeSymbol : '',
+          reason: typeof u.reason === 'string' ? u.reason : '',
+          startedAt: typeof u.startedAt === 'number' && Number.isFinite(u.startedAt) ? u.startedAt : 0,
+          closeQty: typeof u.closeQty === 'number' && Number.isFinite(u.closeQty) ? u.closeQty : 0,
+          slowClientId: u.slowClientId,
           slowStatus: u.slowStatus === 'done' ? 'done' : 'unknown',
+          slowFilledQty: typeof u.slowFilledQty === 'number' && Number.isFinite(u.slowFilledQty) ? u.slowFilledQty : 0,
+          slowAvgPx: typeof u.slowAvgPx === 'number' && Number.isFinite(u.slowAvgPx) ? u.slowAvgPx : null,
+          hedgeClientIds,
           hedgeStatus: u.hedgeStatus === 'done' || u.hedgeStatus === 'idle' || u.hedgeStatus === 'partial' ? u.hedgeStatus : 'unknown',
+          hedgedQty: typeof u.hedgedQty === 'number' && Number.isFinite(u.hedgedQty) ? u.hedgedQty : 0,
+          note: typeof u.note === 'string' ? u.note : null,
         };
       }
     }

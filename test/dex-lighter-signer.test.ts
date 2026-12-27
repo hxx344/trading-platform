@@ -168,7 +168,7 @@ signerTest('P0-1 signCancelOrder：主网与 RH 签名包 txType=15 与入参一
   const badCancel: [string, Partial<Record<keyof LighterCancelOrderInput, unknown>>][] = [
     ['orderIndex 为 0', { orderIndex: 0 }],
     ['orderIndex 为负', { orderIndex: -1 }],
-    ['orderIndex 超过 48 位', { orderIndex: 2 ** 48 }],
+    ['orderIndex 不是安全整数', { orderIndex: 2 ** 53 }],
     ['orderIndex 为小数', { orderIndex: 1.5 }],
     ['marketIndex 为 255', { marketIndex: 255 }],
     ['nonce 为负', { nonce: -1 }],

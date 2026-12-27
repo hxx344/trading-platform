@@ -1100,64 +1100,73 @@ test('Deribit IV 365D 极值机会完整度与时效门控离线集成（#230）
   }) => {
     const baseAt = Date.UTC(2026, 11, 8, 4, 0, 0);
     let clock = baseAt;
-    const source: DeribitIvSource = {
-      async dvol({ currency, resolution }) {
-        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
-        const ts = clock - (cfg.staleShiftMs ?? 0);
-        if (resolution === '1D') {
+    const makeMonitorFor = async (shiftMs: number) => {
+      let localClock = baseAt - shiftMs;
+      const source: DeribitIvSource = {
+        async dvol({ currency, resolution }) {
+          const cfg = currency === 'BTC' ? spec.btc : spec.eth;
+          const ts = localClock;
+          if (resolution === '1D') {
+            return {
+              candles: makeDaily(ts, cfg.dailyDays, cfg.minDaily, cfg.maxDaily),
+              complete: cfg.dailyComplete,
+              sourceAt: ts,
+              receivedAt: ts,
+            };
+          }
           return {
-            candles: makeDaily(ts, cfg.dailyDays, cfg.minDaily, cfg.maxDaily),
-            complete: cfg.dailyComplete,
+            candles: makeHourly(ts, cfg.dvol),
+            complete: true,
             sourceAt: ts,
             receivedAt: ts,
           };
-        }
-        return {
-          candles: makeHourly(ts, cfg.dvol),
-          complete: true,
-          sourceAt: ts,
-          receivedAt: ts,
-        };
-      },
-      async rv(currency) {
-        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
-        const ts = clock - (cfg.staleShiftMs ?? 0);
-        return { points: [{ time: ts - HOUR, value: 45 }, { time: ts, value: 46 }], sourceAt: ts, receivedAt: ts };
-      },
-      async bookSummary(currency) {
-        const cfg = currency === 'BTC' ? spec.btc : spec.eth;
-        const ts = clock - (cfg.staleShiftMs ?? 0);
-        return {
-          rows: [{
-            instrumentName: `${currency}-25DEC26-90000-C`,
-            markIv: 50, bidPrice: 0.05, askPrice: 0.06, midPrice: 0.055, markPrice: 0.055,
-            underlyingPrice: currency === 'BTC' ? 90_000 : 3_000, underlyingIndex: `${currency}-USD`,
-            openInterest: 100, volume: 10, volumeUsd: 100_000, creationTimestamp: ts,
-          }],
-          sourceAt: ts,
-          receivedAt: ts,
-        };
-      },
-      async instruments(currency) {
-        const ts = clock;
-        return {
-          rows: [{
-            instrumentName: `${currency}-25DEC26-90000-C`,
-            strike: 90_000, optionType: 'call', expirationTimestamp: baseAt + 20 * DAY,
-            isActive: true, tickSize: 0.0001, minTradeAmount: 0.1,
-          }],
-          sourceAt: ts,
-          receivedAt: ts,
-        };
-      },
+        },
+        async rv() {
+          const ts = localClock;
+          return { points: [{ time: ts - HOUR, value: 45 }, { time: ts, value: 46 }], sourceAt: ts, receivedAt: ts };
+        },
+        async bookSummary(currency) {
+          const ts = localClock;
+          return {
+            rows: [{
+              instrumentName: `${currency}-25DEC26-90000-C`,
+              markIv: 50, bidPrice: 0.05, askPrice: 0.06, midPrice: 0.055, markPrice: 0.055,
+              underlyingPrice: currency === 'BTC' ? 90_000 : 3_000, underlyingIndex: `${currency}-USD`,
+              openInterest: 100, volume: 10, volumeUsd: 100_000, creationTimestamp: ts,
+            }],
+            sourceAt: ts,
+            receivedAt: ts,
+          };
+        },
+        async instruments(currency) {
+          const ts = localClock;
+          return {
+            rows: [{
+              instrumentName: `${currency}-25DEC26-90000-C`,
+              strike: 90_000, optionType: 'call', expirationTimestamp: baseAt + 20 * DAY,
+              isActive: true, tickSize: 0.0001, minTradeAmount: 0.1,
+            }],
+            sourceAt: ts,
+            receivedAt: ts,
+          };
+        },
+      };
+      const mon = createOptionsIvMonitor({ source, staleMs: 180_000, now: () => clock, log: () => undefined });
+      clock = localClock;
+      await mon.refreshOnce();
+      localClock = baseAt;
+      clock = baseAt;
+      return mon;
     };
-    const monitor = createOptionsIvMonitor({ source, staleMs: 180_000, now: () => clock, log: () => undefined });
-    await monitor.refreshOnce();
+    const btcShift = spec.btc.staleShiftMs ?? 0;
+    const ethShift = spec.eth.staleShiftMs ?? 0;
+    const btcMonitor = await makeMonitorFor(btcShift);
+    const ethMonitor = ethShift === btcShift ? btcMonitor : await makeMonitorFor(ethShift);
     if (spec.collectAdvanceMs) clock += spec.collectAdvanceMs;
     const wired = buildDailyReportCollectors({
       host: async () => ({ cpu: { usagePercent: 10 }, memory: { usedPercent: 30 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [{ id: 'market', state: 'ok' }] }),
       status: () => ({ health: { walBytes: 1024, loops: [{ name: 'iv', failures: 0, lastOkAt: clock }] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } }),
-      optionsIv: { view: (ccy, win) => monitor.view(ccy, win) },
+      optionsIv: { view: (ccy, win) => (ccy === 'BTC' ? btcMonitor : ethMonitor).view(ccy, win) },
     });
     const collected = await collectDailyReportContext(wired, { includeNews: false, includeOpportunities: false, now: clock, signal: new AbortController().signal });
     const delta = computeDailyDelta(collected, emptyDailyReportMemory());

@@ -101,7 +101,7 @@ interface StorageLike {
 
 export function localDeployStore(): StorageLike | null {
   try {
-    const s = (globalThis as unknown as { localStorage?: StorageLike }).localStorage;
+    const s = typeof localStorage === 'object' ? localStorage : null;
     return s && typeof s.getItem === 'function' ? s : null;
   } catch {
     return null;

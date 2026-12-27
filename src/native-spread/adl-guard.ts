@@ -773,6 +773,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   const openJobRowids = new Set<number>();
   const latestSettledByLeg = new Map<string, { rowid: number; updatedAt: number }>();
   let jobStmts: {
+    hasCreatedAt: boolean;
     maxRowid: ReturnType<typeof db.prepare>;
     unfinished: ReturnType<typeof db.prepare>;
     byRowid: ReturnType<typeof db.prepare>;
@@ -817,25 +818,35 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   }
 
   function hasLocalSettledJobSince(symbol: string, shortKey: string, longKey: string, sinceMs: number): boolean {
-    jobStmts ??= {
-      maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM jobs'),
-      unfinished: db.prepare('SELECT rowid FROM jobs WHERE final = 0'),
-      byRowid: db.prepare(`SELECT final, updated_at,
-        json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
-        json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
-        FROM jobs WHERE rowid = ?`),
-      delta: db.prepare(`SELECT rowid, final, updated_at,
-        json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
-        json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
-        FROM jobs WHERE rowid > ? AND rowid <= ?`),
-      boundedFallback: db.prepare(`SELECT 1 FROM jobs WHERE created_at >= ? AND final = 1 AND updated_at >= ? AND (
-        (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
-        OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
-      ) LIMIT 1`),
-    };
+    if (!jobStmts) {
+      const jobCols = db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>;
+      const hasCreatedAt = jobCols.some(col => col.name === 'created_at');
+      jobStmts = {
+        hasCreatedAt,
+        maxRowid: db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM jobs'),
+        unfinished: db.prepare('SELECT rowid FROM jobs WHERE final = 0'),
+        byRowid: db.prepare(`SELECT final, updated_at,
+          json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+          json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+          FROM jobs WHERE rowid = ?`),
+        delta: db.prepare(`SELECT rowid, final, updated_at,
+          json_extract(json, '$.legs[0].accountKey') AS a0, json_extract(json, '$.legs[0].symbol') AS s0,
+          json_extract(json, '$.legs[1].accountKey') AS a1, json_extract(json, '$.legs[1].symbol') AS s1
+          FROM jobs WHERE rowid > ? AND rowid <= ?`),
+        boundedFallback: db.prepare(`SELECT 1 FROM jobs WHERE ${hasCreatedAt ? 'created_at >= ? AND ' : ''}final = 1 AND updated_at >= ? AND (
+          (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
+          OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
+        ) LIMIT 1`),
+      };
+    }
     const createdFloor = sinceMs - 7 * 86_400_000;
+    const runBoundedFallback = () => Boolean(
+      jobStmts!.hasCreatedAt
+        ? jobStmts!.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey)
+        : jobStmts!.boundedFallback.get(sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey),
+    );
     if (db.isTransaction) {
-      return Boolean(jobStmts.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey));
+      return runBoundedFallback();
     }
     const maxRowid = Number((jobStmts.maxRowid.get() as { m: number }).m);
     if (maxRowid < jobThroughRowid) {
@@ -884,7 +895,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const verified = jobStmts.byRowid.get(hit.rowid) as { final: number; updated_at: number } | undefined;
       if (verified && Number(verified.final) === 1 && Number(verified.updated_at) >= sinceMs) return true;
       latestSettledByLeg.delete(legKey);
-      if (jobStmts.boundedFallback.get(createdFloor, sinceMs, symbol, shortKey, longKey, symbol, shortKey, longKey)) return true;
+      if (runBoundedFallback()) return true;
     }
     return false;
   }

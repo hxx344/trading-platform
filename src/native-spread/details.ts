@@ -782,7 +782,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         publicJson(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(venueSymbol)}`, own, 256 * 1024),
         monitorHasFunding ? Promise.resolve(monitor!.fundingIntervalHours!) : binanceFundingInterval(venueSymbol, own),
       ]);
-      return { kind: 'binance' as const, depthRes, premRes, intervalRes };
+      return { kind: 'binance' as const, depthRes, premRes, intervalRes, intervalFromMonitor: monitorHasFunding };
     }
     if (venue === 'bybit') {
       const [depthRes, tickerRes, infoRes] = await Promise.allSettled([
@@ -803,13 +803,31 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
   }
 
   type PublicCexBookAndFund = Awaited<ReturnType<typeof loadPublicCexBookAndFund>>;
-  const cexPublicCache = new Map<string, { value: PublicCexBookAndFund; expiresAt: number }>();
+  const hasCustomClock = deps.now !== undefined;
+  const cexPublicCache = new Map<string, { value: PublicCexBookAndFund; cachedAt: number; expiresAt: number }>();
   const cexPublicInFlight = new Map<string, Promise<PublicCexBookAndFund>>();
 
   function canCachePublicCexBook(res: PublicCexBookAndFund): boolean {
-    if (res.kind === 'hyperliquid' || res.kind === 'market') return res.bookRes.status === 'fulfilled';
-    if (res.kind === 'okx') return res.metaRes.status === 'fulfilled' && res.depthRes.status === 'fulfilled';
-    return res.depthRes.status === 'fulfilled';
+    if (res.kind === 'hyperliquid' || res.kind === 'market') {
+      return res.bookRes.status === 'fulfilled' && res.contractRes.status === 'fulfilled';
+    }
+    if (res.kind === 'binance') {
+      return res.depthRes.status === 'fulfilled'
+        && res.premRes.status === 'fulfilled'
+        && !res.intervalFromMonitor
+        && res.intervalRes.status === 'fulfilled'
+        && res.intervalRes.value !== null;
+    }
+    if (res.kind === 'bybit') {
+      return res.depthRes.status === 'fulfilled'
+        && res.tickerRes.status === 'fulfilled'
+        && res.infoRes.status === 'fulfilled'
+        && res.infoRes.value.expiresAt > 0;
+    }
+    return res.metaRes.status === 'fulfilled'
+      && res.depthRes.status === 'fulfilled'
+      && res.fundingRes.status === 'fulfilled'
+      && res.markRes.status === 'fulfilled';
   }
 
   async function getPublicCexBookAndFund(
@@ -822,15 +840,23 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
   ): Promise<PublicCexBookAndFund> {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     const key = `${venue}:${venueSymbol}`;
+    const time = now();
     const hit = cexPublicCache.get(key);
-    if (hit && now() < hit.expiresAt) return hit.value;
+    if (hit && time < hit.expiresAt && (hasCustomClock ? time > hit.cachedAt : time >= hit.cachedAt)) {
+      return hit.value;
+    }
     let flight = cexPublicInFlight.get(key);
     if (!flight) {
       const own = anySignal([], timeoutMs);
       flight = loadPublicCexBookAndFund(venue, symbol, venueSymbol, base, monitor, own)
         .then(res => {
           if (!own.aborted && canCachePublicCexBook(res)) {
-            cexPublicCache.set(key, { value: res, expiresAt: now() + PUBLIC_BOOK_CACHE_TTL_MS });
+            const settledAt = now();
+            cexPublicCache.set(key, {
+              value: res,
+              cachedAt: settledAt,
+              expiresAt: settledAt + PUBLIC_BOOK_CACHE_TTL_MS,
+            });
           }
           return res;
         })

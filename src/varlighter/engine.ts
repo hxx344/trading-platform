@@ -2617,7 +2617,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const tierRead = lighterTierReads.get(lighterVenue);
     const validTier = tierRead && ltHash && tierRead.hash === ltHash ? tierRead.tier : null;
     const tier = (ltRead && ltRead.hash === ltHash ? ltRead.snapshot?.lighterTier : null) ?? validTier ?? null;
-    const rawLtMakerFee = (lighterMarket as unknown as { makerFeeBps?: unknown }).makerFeeBps;
+    const rawLtMakerFee = 'makerFeeBps' in lighterMarket
+      ? (lighterMarket as { makerFeeBps?: unknown }).makerFeeBps
+      : undefined;
     const lighterMakerFeeBps = tier && Number.isFinite(tier.makerFeeBps)
       ? tier.makerFeeBps
       : (typeof rawLtMakerFee === 'number' && Number.isFinite(rawLtMakerFee) ? rawLtMakerFee : 0);

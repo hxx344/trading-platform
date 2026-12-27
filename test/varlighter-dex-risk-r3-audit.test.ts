@@ -2566,3 +2566,149 @@ test('#114 P0: clearLiveAttention 对 pending_reconcile 待核单强制远端 0 
     }
   });
 });
+
+test('#124 P1-1: xyz 慢腿未决强平 inFlightUnwinds 重启后完整保留 slowVenue=xyz 与 liveOccupancy() L205 账户锁定', async () => {
+  await withTempStore('tp-r3-124-xyz-unwind-', async (_dir, store) => {
+    let nowMs = Date.UTC(2026, 6, 16, 14, 20, 0);
+    const ltSpec = makeSpec('lighter', 11, 'TSLA', { sizeDecimals: 2, priceDecimals: 2 });
+    const xyzSpec = {
+      ...makeSpec('xyz', 22, 'TSLA', { sizeDecimals: 2, priceDecimals: 2 }),
+      coin: 'xyz:TSLA',
+    };
+    const books = {
+      xyz: makeDepth(299.90, 300.00, nowMs),
+      lighter: makeDepth(300.25, 300.35, nowMs),
+    };
+    const makeStream = (venue: 'xyz' | 'lighter'): LiveStream => ({
+      venue,
+      start() {},
+      close() {},
+      top: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      topAt: () => ({ bid: books[venue].bid, ask: books[venue].ask, mid: (books[venue].bid + books[venue].ask) / 2, at: nowMs }),
+      depth: () => books[venue],
+      subscribeDepth() {},
+      segmentAliveAt: () => nowMs,
+      status: () => ({ venue, connected: true, connectedAt: nowMs, lastMessageAt: nowMs, reconnects: 0, markets: 1, quoted: 1, bytes: 0, bytesSince: nowMs, lastError: null }),
+    } as never);
+
+    const aloPlaced: VenueOrder[] = [];
+    let hedgeMode: 'done' | 'unknown' = 'done';
+    const build = () => createMakerEngine({
+      store,
+      now: () => nowMs,
+      monoNow: () => nowMs,
+      log: () => {},
+      getVenueMarkets: (v: LiveVenue) => (v === 'xyz' ? [xyzSpec] : v === 'lighter' ? [ltSpec] : []),
+      getVenueMarket: (v: LiveVenue, s: string) => (s !== 'TSLA' ? undefined : v === 'xyz' ? xyzSpec : v === 'lighter' ? ltSpec : undefined),
+      getStream: (v: LiveVenue) => (v === 'xyz' || v === 'lighter' ? makeStream(v) : null),
+      isDepthSubscribed: () => true,
+      isDepthSlotFull: () => false,
+      live: {
+        getSlowTrader: () => ({
+          placeAlo: async ord => {
+            aloPlaced.push(ord);
+            return { kind: 'resting', oid: 8800 + aloPlaced.length, note: 'resting', sendAt: nowMs, ackAt: nowMs } satisfies AloPlaceOutcome;
+          },
+          cancelByCloid: async () => ({ kind: 'canceled', note: 'canceled', sendAt: nowMs, ackAt: nowMs } satisfies CancelOutcome),
+          queryOrderStatus: async ord => ({
+            kind: 'order', status: 'canceled', working: false, terminalCanceled: true,
+            filledQty: 0, origQty: ord.qty, oid: 8801, placeChainAt: nowMs, statusChainAt: nowMs, note: 'canceled',
+          }),
+          place: async ord => ({ kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'slow unwind filled' }),
+        }),
+        getHedgeTrader: () => ({
+          place: async ord => (
+            hedgeMode === 'unknown'
+              ? { kind: 'unknown', reason: 'lighter unwind ioc timeout', sendAt: nowMs }
+              : { kind: 'done', filledQty: ord.qty, avgPrice: ord.limit, note: 'ok', confirmAt: nowMs }
+          ),
+          resolve: async () => ({ kind: 'unknown', reason: 'still pending' }),
+          boundAccountOf: () => 101,
+        }),
+        accountIdOf: v => `acc-${v}`,
+        hasSlowOpenOrder: async () => false,
+        readSlowPosition: async () => ({ qty: 0, at: nowMs }),
+        readHedgePosition: async () => ({ qty: -2, at: nowMs }),
+        hedgeMaxSlippageBps: 35,
+      },
+      streamsRunning: () => true,
+      pairsSnapshot: () => [],
+      feeSnapshot: () => null,
+      fallbackEntropyFeeBps: () => 1.5,
+      hedgeVenueFeeBps: () => 0,
+      binanceFeed: {
+        top: () => ({ bid: 300.38, ask: 300.46, bidQty: 60, askQty: 10, at: nowMs, src: nowMs - 5 }),
+        isSubscribed: () => true,
+        matchMakerSymbol: () => ({ symbol: 'TSLAUSDT', baseAsset: 'TSLA', quoteAsset: 'USDT', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY' }),
+        streamAliveAt: t => t,
+        status: () => ({ catalogAt: nowMs, catalogOkAt: nowMs, catalogError: null, connected: true, lastMessageAt: nowMs, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1 }) as never,
+      },
+      onConfigOrStateChanged: () => {},
+    });
+
+    const pairKey = 'lighter:TSLA|xyz:TSLA';
+    const mk1 = build();
+    mk1.rebuildCandidates();
+    try {
+      mk1.updateConfig({
+        on: true,
+        mode: 'live',
+        limits: { requireGrowthMode: false },
+        pairs: {
+          [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 600, minEdgeBps: 0.5, bboClip: false },
+        },
+      });
+      for (let step = 0; step < 6; step++) {
+        nowMs += 400;
+        mk1.tick(nowMs);
+        await mk1.waitLiveIdle();
+        if (aloPlaced.length >= 1) break;
+      }
+      assert.equal(aloPlaced.length, 1);
+      const openOrd = aloPlaced[0]!;
+      await mk1.onHlUserFill(parseHlUserFillItem({
+        tid: 9910,
+        oid: 8801,
+        cloid: cloidOf(openOrd.clientId),
+        coin: 'xyz:TSLA',
+        px: String(openOrd.limit),
+        sz: String(openOrd.qty),
+        side: openOrd.side === 'buy' ? 'B' : 'A',
+        time: nowMs,
+        dir: openOrd.side === 'buy' ? 'Open Long' : 'Open Short',
+        startPosition: '0',
+      }, nowMs)!);
+      await mk1.waitLiveIdle();
+      assert.equal(mk1.positions().length, 1);
+
+      // 触发紧急减仓：慢腿 xyz reduceOnly IOC 全成（原持仓 qty 减至 0），快腿 Lighter IOC 回执 unknown 留下 inFlightUnwinds！
+      hedgeMode = 'unknown';
+      const unwindRes = await mk1.closeLivePosition(pairKey, 'manual');
+      assert.equal(unwindRes.ok, false);
+      assert.equal(mk1.positions()[0]?.qty, 0, '慢腿减至 0');
+    } finally {
+      mk1.close();
+    }
+
+    // 进一步模拟原持仓记录已清空、仅靠孤立 inFlightUnwinds 维持 L205 锁定的重启窗口
+    const rawSaved = store.state<Record<string, unknown>>('maker_live_state')!;
+    assert.ok(rawSaved);
+    store.setState('maker_live_state', { ...rawSaved, positions: [] }, nowMs);
+
+    // 模拟进程重启重新加载持久化状态
+    const mk2 = build();
+    try {
+      const occ = mk2.liveOccupancy();
+      assert.ok(
+        occ.some(o => o.venue === 'xyz' && o.accountId === 'acc-xyz' && o.symbol === 'TSLA' && o.pairKey === pairKey && o.reason === 'in_flight_hedge'),
+        '重启后 xyz 未决强平必须继续上报 venue=xyz 的 L205 账户锁定，严禁被篡改为 entropy',
+      );
+      assert.equal(occ.some(o => o.venue === 'entropy'), false, '重启后绝不得误锁无关的 entropy:TSLA');
+      mk2.flush(true);
+      const persisted = store.state<{ inFlightUnwinds?: Record<string, { slowVenue?: string }> }>('maker_live_state');
+      assert.equal(persisted?.inFlightUnwinds?.[pairKey]?.slowVenue, 'xyz');
+    } finally {
+      mk2.close();
+    }
+  });
+});

@@ -1373,4 +1373,164 @@ test('#106 P1: 旧版 KORU FOK submit 与 executeRebalance 在已见证据下遇
     assert.equal(rebalanceAbsentAfter(book.state), null, '有证据时 absentAfter 保持 null');
     assert.equal(rebalanceConflictHandoffAfter(book.state), rebClock + 120_000, '必须开放调仓 120s handoff-conflict 恢复口，消除永久死锁');
   }
+
+  // 3) #124 P2-1: resolvePendingRebalance 在 >120s 查回合法非终态 OPEN 活单时绝不误标 conflict=true（终态成交后正常入账），而 >120s 查无且有证据时兜底升级 conflict=true
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-cx-124-p2-reb-'));
+    const { openLedger } = await import('../src/crossex/ledger.ts');
+    const { setOwnedSymbol } = await import('../src/crossex/pair.ts');
+    const { privateReads } = await import('../src/crossex/evidence.ts');
+    const {
+      DEFAULT_REBALANCE_CONFIG,
+      emptyRebalanceState,
+      rebalanceConflictHandoffAfter,
+      resolvePendingRebalance,
+    } = await import('../src/crossex/rebalance.ts');
+    const genPair = parsePairConfig({
+      id: 'btc-eth-reb-p2-124',
+      legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+      legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_BTC_USDT', side: 'SHORT' },
+      ratioMode: 'qty',
+      ratio: '1',
+    });
+    const sentAt = 1_760_300_000_000;
+    let rebClock = sentAt + 130_000; // 已超过 REBALANCE_SETTLEMENT_DELAY_MS (120s)
+    const book = openLedger(dir, () => {}, undefined, () => rebClock);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const intentText = 't-tp-reb-open120';
+    let lookupMode: 'open' | 'filled' | 'null' = 'open';
+    const livePos = { GATE_FUTURE_BTC_USDT: '10', BINANCE_FUTURE_BTC_USDT: '-6' };
+    const mkt = () => ({
+      gate: quoteOf('GATE', 'GATE_FUTURE_BTC_USDT', '100', rebClock),
+      short: quoteOf('BINANCE', 'BINANCE_FUTURE_BTC_USDT', '100', rebClock),
+    });
+    book.update(s => {
+      s.binding = { uid: '42', fingerprint: 'fp' };
+      s.activePair = genPair;
+      setOwnedSymbol(s, 'GATE_FUTURE_BTC_USDT', '10');
+      setOwnedSymbol(s, 'BINANCE_FUTURE_BTC_USDT', '-6');
+      s.rebalance = {
+        ...emptyRebalanceState(),
+        config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'interval', intervalMin: 5, minDeltaUsd: 100, minDriftPct: 1 },
+        pending: {
+          pair: genPair,
+          action: 'add',
+          targetLeg: 'legB',
+          reason: 'rebalance',
+          nyDate: '2025-10-12',
+          intent: {
+            text: intentText,
+            venue: 'BINANCE',
+            symbol: 'BINANCE_FUTURE_BTC_USDT',
+            side: 'SELL',
+            qty: '4',
+            price: '100',
+            orderType: 'LIMIT',
+            tif: 'IOC',
+            reduceOnly: false,
+          },
+          orderId: 'ord-open-120',
+          reads: 0,
+          baseOwned: '-6',
+          filled: '0',
+          positive: false,
+          evidenceSeen: true,
+          conflict: false,
+          sentAt,
+          updatedAt: sentAt,
+        },
+      };
+    });
+
+    const rt = {
+      book,
+      market: { async read() { return mkt(); }, async readPair() { return mkt(); } },
+      client: () => ({
+        async account() { return accountOf(rebClock, { positionsBySymbol: { ...livePos } }); },
+        async history() { return { orders: [], trades: [] }; },
+        async place() { return 'ord-open-120'; },
+        async lookup() {
+          if (lookupMode === 'null') return null;
+          const filled = lookupMode === 'filled';
+          return {
+            id: 'ord-open-120',
+            text: intentText,
+            venue: 'BINANCE' as const,
+            symbol: 'BINANCE_FUTURE_BTC_USDT',
+            orderType: 'LIMIT' as const,
+            tif: 'IOC' as const,
+            side: 'SELL' as const,
+            reduceOnly: false,
+            qty: '4',
+            price: '100',
+            filled: filled ? '4' : '1',
+            average: '100',
+            fee: '0',
+            feeCoin: 'USDT',
+            status: filled ? 'FILLED' : 'OPEN',
+            terminal: filled,
+            at: rebClock,
+          };
+        },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      now: () => rebClock,
+      pause: async () => {},
+      stopping: () => false,
+      reads: privateReads(book),
+      prepareMaker: async () => undefined,
+      cancelMaker: async () => {},
+    };
+
+    // >120s 查到合法非终态 OPEN 活单：保留部分成交进度但绝不误标 conflict=true
+    await assert.rejects(resolvePendingRebalance(rt), /调仓委托结果未确认，请按原编号核对，未重发/);
+    assert.equal(book.state.rebalance?.pending?.conflict, false, '>120s 合法非终态 OPEN 活单严禁被误标 conflict=true');
+    assert.equal(book.state.rebalance?.pending?.filled, '1');
+    assert.equal(rebalanceConflictHandoffAfter(book.state), null);
+
+    // 随后订单终态成交 -> 顺利自动结清入账
+    lookupMode = 'filled';
+    livePos.BINANCE_FUTURE_BTC_USDT = '-10';
+    rebClock += 1_000;
+    await resolvePendingRebalance(rt);
+    assert.equal(book.state.rebalance?.pending, null, '非终态活单终态成交后必须正常自动结清');
+    assert.equal(book.state.ownedBySymbol?.BINANCE_FUTURE_BTC_USDT, '-10');
+
+    // 对照：>120s lookup 返回 null 且已有 evidenceSeen -> 兜底升级 conflict=true 开放 120s handoff-conflict 恢复口
+    lookupMode = 'null';
+    book.update(s => {
+      s.rebalance!.pending = {
+        pair: genPair,
+        action: 'add',
+        targetLeg: 'legB',
+        reason: 'rebalance',
+        nyDate: '2025-10-12',
+        intent: {
+          text: 't-tp-reb-miss120',
+          venue: 'BINANCE',
+          symbol: 'BINANCE_FUTURE_BTC_USDT',
+          side: 'SELL',
+          qty: '2',
+          price: '100',
+          orderType: 'LIMIT',
+          tif: 'IOC',
+          reduceOnly: false,
+        },
+        orderId: null,
+        reads: 0,
+        baseOwned: '-10',
+        filled: '0',
+        positive: false,
+        evidenceSeen: true,
+        conflict: false,
+        sentAt,
+        updatedAt: sentAt,
+      };
+    });
+    await assert.rejects(resolvePendingRebalance(rt), /调仓委托存在冲突证据/);
+    const afterMiss = () => book.state.rebalance?.pending;
+    assert.equal(afterMiss()?.conflict, true);
+    assert.ok(rebalanceConflictHandoffAfter(book.state) !== null);
+  }
 });

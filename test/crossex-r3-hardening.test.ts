@@ -3046,15 +3046,16 @@ test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核
       }),
     };
     const checkL205 = (usd: number | null) => { reserved.push(usd); };
+    const positionVersion = account.positionVersion;
     await executeRebalance(rt, pair, { auto: true, checkL205 });
-    await executeRebalance(rt, pair, { preview: { ...preview, limitPrice: '101.05' }, checkL205 });
+    await executeRebalance(rt, pair, { preview: { ...preview, limitPrice: '101.05' }, positionVersion, checkL205 });
     assert.deepEqual(sent.map(i => [i.symbol, i.qty, i.price]), [[b, '9.8', '101.1'], [b, '9.8', '101.05']]);
     assert.deepEqual(reserved, [990.78, 990.29]);
     market.short.rule!.tiers = [{ ...defaultTiers[0]!, max: '2000' }];
     assert.equal(estimate().orderQty, '9.4');
     market.short.rule!.supportCross = false;
     account.assetCoins = ['USDT'];
-    await assert.rejects(executeRebalance(rt, pair, { preview, checkL205 }), /逐仓/);
+    await assert.rejects(executeRebalance(rt, pair, { preview, positionVersion, checkL205 }), /逐仓/);
     account.assetCoins = ['USDC'];
     account.available = '0';
     assert.equal(estimate().orderQty, null);
@@ -3064,7 +3065,7 @@ test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核
     if (!reverse) {
       market.short.capacity = '1000';
       q.bookSpec.lighter!.maxQuote = '950';
-      await assert.rejects(executeRebalance(rt, pair, { preview, checkL205 }), /单笔名义上限/);
+      await assert.rejects(executeRebalance(rt, pair, { preview, positionVersion, checkL205 }), /单笔名义上限/);
     }
     assert.equal(sent.length, 2);
     assert.equal(reserved.length, 2);

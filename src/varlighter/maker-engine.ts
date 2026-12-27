@@ -64,6 +64,7 @@ import {
   MAKER_TELEMETRY_MAX_LIMIT,
   MAKER_TELEMETRY_MAX_SCAN,
   MAKER_TRADES_RETENTION_DAYS,
+  isMakerSlowVenue,
   loadMakerConfig,
   makerSlowCoinOf,
   normalizeMakerSlowVenue,
@@ -517,17 +518,26 @@ function loadPersistedLiveState(raw: unknown): PersistedMakerLiveState {
   const inFlightUnwinds: Record<string, LiveInFlightUnwind> = {};
   if (isRecord(raw.inFlightUnwinds)) {
     for (const [k, u] of Object.entries(raw.inFlightUnwinds)) {
-      if (isRecord(u) && typeof u.pairKey === 'string' && typeof u.slowClientId === 'number') {
+      if (
+        isRecord(u)
+        && typeof u.pairKey === 'string'
+        && typeof u.slowClientId === 'number'
+        && Number.isSafeInteger(u.slowClientId)
+      ) {
         const hedgeClientIds = Array.isArray(u.hedgeClientIds)
           ? u.hedgeClientIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id))
           : [];
+        const parsedPair = parseMakerPairKey(u.pairKey);
+        const slowVenue: CanonicalMakerSlowVenue = isMakerSlowVenue(u.slowVenue)
+          ? normalizeMakerSlowVenue(u.slowVenue)
+          : (parsedPair?.slowVenue ?? 'entropy');
         inFlightUnwinds[k] = {
           pairKey: u.pairKey,
           positionId: typeof u.positionId === 'string' ? u.positionId : '',
-          slowVenue: u.slowVenue === 'hl' ? 'hl' : 'entropy',
-          slowSymbol: typeof u.slowSymbol === 'string' ? u.slowSymbol : '',
-          hedgeVenue: u.hedgeVenue === 'rh' ? 'rh' : 'lighter',
-          hedgeSymbol: typeof u.hedgeSymbol === 'string' ? u.hedgeSymbol : '',
+          slowVenue,
+          slowSymbol: typeof u.slowSymbol === 'string' ? u.slowSymbol : (parsedPair?.slowSymbol ?? ''),
+          hedgeVenue: u.hedgeVenue === 'rh' ? 'rh' : (parsedPair?.hedgeVenue ?? 'lighter'),
+          hedgeSymbol: typeof u.hedgeSymbol === 'string' ? u.hedgeSymbol : (parsedPair?.hedgeSymbol ?? ''),
           reason: typeof u.reason === 'string' ? u.reason : '',
           startedAt: typeof u.startedAt === 'number' && Number.isFinite(u.startedAt) ? u.startedAt : 0,
           closeQty: typeof u.closeQty === 'number' && Number.isFinite(u.closeQty) ? u.closeQty : 0,

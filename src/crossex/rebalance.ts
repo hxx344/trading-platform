@@ -1166,6 +1166,7 @@ export async function resolvePendingRebalance(
     markWsUnsafe();
   }
   const ladder = opts?.keepArmForAdl ? [0, 60, 150, 300] : [0, 250, 500];
+  let sawNonTerminal = false;
   for (let i = 0; i < ladder.length; i++) {
     const waitMs = ladder[i]!;
     if (waitMs > 0) await pause(waitMs);
@@ -1195,6 +1196,7 @@ export async function resolvePendingRebalance(
     const pending = current();
     try {
       validateRebalanceReport(pending, order);
+      sawNonTerminal = true;
     } catch (error) {
       watch.record([{ conflict: true }]);
       throw error;
@@ -1202,7 +1204,7 @@ export async function resolvePendingRebalance(
   }
   // A textless candidate is never proof of a fill or of absence. Give the exact lookup
   // time to bind before requiring a separate, manual two-snapshot flat handoff.
-  if (hasRebalanceEvidence(current()) && now() >= initial.sentAt + REBALANCE_SETTLEMENT_DELAY_MS) {
+  if (!sawNonTerminal && hasRebalanceEvidence(current()) && now() >= initial.sentAt + REBALANCE_SETTLEMENT_DELAY_MS) {
     await runtime.reads.settle(initial.intent.text, () => {
       if (hasRebalanceEvidence(current()) && !current().conflict) watch.record([{ conflict: true }]);
     });

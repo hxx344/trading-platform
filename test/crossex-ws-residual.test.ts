@@ -485,6 +485,21 @@ test('平仓回补重启时钟回拨仍遵守前一轮低额', async t => {
   assert.equal(attempts.length, 2, f.ledger().job!.message);
   assert.ok(attempts.every(o => o.text.startsWith('koru-br-')));
   assert.equal(f.ledger().owned.GATE, '10');
+  // 回拨后又读到同样的低额，不能用较早到期的样本替换回拨前的读数。
+  t.mock.timers.tick(1000);
+  f.flags.asset = '0.01';
+  await f.service.tick();
+  assert.equal(attempts.length, 3);
+  f.flags.asset = '100000';
+  t.mock.timers.tick(6000);
+  f.restart();
+  await f.service.tick();
+  assert.equal(attempts.length, 4, f.ledger().job!.message);
+  assert.ok(attempts.every(o => o.text.startsWith('koru-br-')));
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.equal(attempts.length, 6, f.ledger().job!.message);
+  assert.equal(f.ledger().owned.GATE, '10.2');
 });
 
 test('平仓回补在不同合约复用数字订单号时按客户端号归属', async t => {

@@ -427,8 +427,14 @@ export function mergeJsonExportText(
     kept.push(row);
     bytes += itemBytes;
   }
+  // The server cursor follows insertion IDs, not wall time. Resume before the
+  // last contiguous server row even when a clock step changed the display order.
+  const present = new Set(kept);
+  const gap = baseRows.findIndex(row => !present.has(row));
+  const next = gap < 0 ? envelope.next : gap === 0 ? null : baseRows[gap - 1]!.id;
   return JSON.stringify({
     ...envelope,
+    next,
     count: kept.length,
     truncated,
     items: kept,

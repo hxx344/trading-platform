@@ -250,8 +250,8 @@ export function createServiceLog({
     timer ??= setTimeout(onFlushTimer, FLUSH_MS).unref();
   }
 
-  function append(raw: string, meta?: LogAppendMeta): void {
-    if (closed) return;
+  function ingest(raw: string, meta?: LogAppendMeta, laterSameLevel = 0): boolean {
+    if (closed) return false;
     const clockNow = now();
     const at = typeof meta?.at === 'number' && Number.isFinite(meta.at) && meta.at >= 0 ? Math.trunc(meta.at) : clockNow;
     const current = Math.floor(clockNow / 60_000);
@@ -265,19 +265,36 @@ export function createServiceLog({
     }
     // Control characters (escape sequences included) are not shown; tabs become spaces.
     const text = sanitizeLogLine(raw, LOG_LINE_MAX);
-    if (!text.trim()) return;
+    if (!text.trim()) return false;
     const level = meta?.level ?? logLevel(text);
     const source: LogSource = meta?.source && isLogSource(meta.source) ? meta.source : inferLogSource(text, 'executor');
     const traceId = meta?.traceId !== undefined ? normalizeTraceId(meta.traceId) : extractTraceId(text);
     for (const listener of listeners) {
       try { listener({ at, level, source, traceId, text }); } catch { /* observer error never blocks logging */ }
     }
-    if (written[level] >= MINUTE_LIMIT[level]) {
+    // Reserve space for newer entries of the same remote batch. Observers
+    // above see every event, including those omitted from the bounded page.
+    if (written[level] + laterSameLevel >= MINUTE_LIMIT[level] || buffered[level] + laterSameLevel >= BUFFER_LIMIT[level]) {
       dropped += 1;
-      return;
+      return false;
     }
     written[level]++;
     write(text, at, level, source, traceId);
+    return true;
+  }
+
+  function append(raw: string, meta?: LogAppendMeta): void {
+    ingest(raw, meta);
+  }
+
+  function appendRecent(rows: readonly LogLineEvent[]): number {
+    const remaining = { info: 0, problem: 0, alert: 0 };
+    for (const row of rows) remaining[row.level]++;
+    let accepted = 0;
+    for (const row of rows) {
+      if (ingest(row.text, row, --remaining[row.level])) accepted++;
+    }
+    return accepted;
   }
 
   function query(input: LogQueryInput = {}): LogPageResult {
@@ -409,6 +426,7 @@ export function createServiceLog({
 
   return {
     append,
+    appendRecent,
     /** Text written to a stream in pieces: whole lines are kept, the rest waits for its newline (bounded, per stream). */
     take(chunk: string, streamKey = '', logSource?: LogSource): void {
       if (closed) return;

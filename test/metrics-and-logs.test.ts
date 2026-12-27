@@ -1233,6 +1233,55 @@ test('P1-2 长窗口降采样预警口径回归：7d 降采样不得放大低频
   }
 });
 
+test('升级带实例号的日志服务时独立重置旧游标', async t => {
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => START });
+  t.after(() => serviceLog.close());
+  let seq = 90;
+  const aggregator = createLogAggregator({ serviceLog, remotes: {
+    market: async ({ since }) => ({ supported: true, ...(seq < 90 ? { instance: 'new' } : {}),
+      items: seq > since ? [{ seq, at: START, source: 'market', text: '行情 ' + seq, level: 'info', traceId: null }] : [] }),
+  } });
+  for (seq of [90, 1, 2, 2]) await aggregator.syncRemote({ force: true });
+  assert.deepEqual(serviceLog.query().items.map(row => row.text), ['行情 2', '行情 1', '行情 90']);
+});
+
+test('旧协议日志身份不受其他来源连续数轮满环和读取失败影响', async t => {
+  let now = START;
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => now });
+  t.after(() => serviceLog.close());
+  let round = 0;
+  const aggregator = createLogAggregator({ serviceLog, remotes: {
+    dex: async () => {
+      if (round === 2) throw new Error('中断');
+      return { supported: true, items: [{ seq: 1, at: START, source: 'dex', text: '低频来源', level: 'info', traceId: null }] };
+    },
+    market: async () => ({ supported: true, instance: 'run', items: Array.from({ length: 500 }, (_, i) => ({
+      seq: round * 500 + i + 1, at: now, source: 'market' as const, text: '行情 ' + i, level: 'info' as const, traceId: null,
+    })) }),
+  } });
+  for (; round < 5; round++) {
+    await aggregator.syncRemote({ force: true });
+    serviceLog.flush();
+    now += 60_000;
+  }
+  assert.equal(serviceLog.query({ source: 'dex' }).items.length, 1);
+});
+
+test('远端突发超出问题日志配额只保留最新可写行且计数与写入一致', async t => {
+  const serviceLog = createServiceLog({ file: ':memory:', now: () => START });
+  t.after(() => serviceLog.close());
+  serviceLog.append('本地问题', { level: 'problem' });
+  const aggregator = createLogAggregator({ serviceLog, remotes: {
+    market: async () => ({ supported: true, instance: 'run', items: Array.from({ length: 250 }, (_, i) => ({
+      seq: i + 1, at: START, source: 'market' as const, text: '问题 ' + (i + 1), level: 'problem' as const, traceId: null,
+    })) }),
+  } });
+  await aggregator.syncRemote({ force: true });
+  assert.equal(serviceLog.query().items[0]?.text, '问题 250');
+  assert.equal(aggregator.sources().find(row => row.source === 'market')?.ingested, 239);
+  assert.equal(serviceLog.query({ source: 'market', limit: 500, maxLimit: 500 }).items.at(-1)?.text, '问题 12');
+});
+
 test('日志按进程实例和序号识别，同毫秒长前缀、重启同文与旧进程重读分别处理', async t => {
   const serviceLog = createServiceLog({ file: ':memory:', now: () => START });
   t.after(() => serviceLog.close());
@@ -1293,6 +1342,11 @@ test('控制面同毫秒消息按序号区分和排序，保留不同链路，�
   assert.deepEqual(csv.trim().split('\n').slice(1).map(line => line.split(',')[0]), ['control-11', 'control-10', 'control-9']);
   const json = JSON.parse(mergeJsonExportText('{"items":[]}', [...rows, ...rows]));
   assert.deepEqual(json.items, mergeLogRows([], rows));
+  const base = [4, 3, 2].map(id => ({ id: String(id), at: START - 1, level: 'info', source: 'market', text: '行情' }));
+  const trimmed = JSON.parse(mergeJsonExportText(JSON.stringify({ items: base, next: '2' }), rows.slice(0, 1), 3));
+  assert.equal(trimmed.truncated, true);
+  assert.equal(trimmed.next, '3');
+  assert.deepEqual(base.filter(row => Number(row.id) < Number(trimmed.next)).map(row => row.id), ['2']);
   const criteria = { filter: 'all', source: 'all', q: 'REQ-A', traceId: '已收到', fromMs: null, toMs: null } as const;
   assert.deepEqual(rows.filter(row => matchesLogCriteria(row, criteria)), [rows[0]]);
 });

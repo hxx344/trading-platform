@@ -167,10 +167,16 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
 
   // Keep the pagination cursor stable, but slide the visible and exported time
   // window with the most recent successful poll, including control ring rows.
+  useEffect(() => {
+    if (windowSpanMs(preset) !== null && live.receivedAt !== null && live.receivedAt < presetAnchorMs) {
+      // A backwards clock step requires an earlier first page and fresh cursors.
+      setPresetAnchorMs(live.receivedAt);
+    }
+  }, [preset, presetAnchorMs, live.receivedAt]);
   const visibleCriteria = useMemo(() => {
     const span = windowSpanMs(preset);
     if (span === null || !live.receivedAt) return criteria;
-    return { ...criteria, fromMs: Math.max(0, live.receivedAt - span) };
+    return { ...criteria, fromMs: Math.max(criteria.fromMs ?? 0, live.receivedAt - span) };
   }, [criteria, live.receivedAt, preset]);
   const baseRows = useMemo(
     () => rows.filter((row): row is LogLine => !isUnreadable(row)
@@ -484,6 +490,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     {timeError ? <p className="panel-note err" role="alert">{timeError}</p> : null}
     {exportError ? <p className="panel-note err" role="alert">导出失败：{exportError}</p> : null}
     {live.error && (live.data || rows.length) ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
+    {live.error && !live.data && !rows.length && sorted.length > 0
+      ? <p className="panel-note err" role="alert">主日志读取失败，仅显示控制面记录。{live.error.message}</p> : null}
 
     {appliedTraceId ? (
       <div className="log-trace-panel" data-trace-panel>

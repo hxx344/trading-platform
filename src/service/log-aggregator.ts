@@ -15,6 +15,7 @@ import { redactDiagnostic } from '../redact-diagnostic.ts';
 import {
   LOG_PAGE_MAX,
   type LogFilter,
+  type LogLineEvent,
   type LogPageResult,
   type LogQueryInput,
   type LogRow,
@@ -27,7 +28,6 @@ export const REMOTE_LOG_UNSUPPORTED_RETRY_MS = 5 * 60_000;
 // Both IPC readers and the default process rings support 500. Reading only the newest
 // 200 would permanently advance past still-retained entries after a burst.
 const REMOTE_LOG_FETCH_LIMIT = 500;
-const MAX_RECENT_FINGERPRINTS = 1_500;
 
 export interface RemoteLogFetchResult {
   supported: boolean;
@@ -70,6 +70,7 @@ export interface LogAggregatorOptions {
 
 interface RemoteCursor {
   instance: string | null;
+  legacyRing: Set<string>;
   lastSeq: number;
   supported: boolean;
   unsupportedAt: number | null;
@@ -108,6 +109,7 @@ export function createLogAggregator({
     if (source === 'executor') continue;
     cursors.set(source, {
       instance: null,
+      legacyRing: new Set(),
       lastSeq: 0,
       supported: true,
       unsupportedAt: null,
@@ -116,18 +118,6 @@ export function createLogAggregator({
       ingested: 0,
     });
   }
-
-  // Bounded dedup set across sibling restarts so overlapping ring entries are not written twice.
-  const fingerprints = new Set<string>();
-  const rememberFingerprint = (key: string): boolean => {
-    if (fingerprints.has(key)) return false;
-    fingerprints.add(key);
-    if (fingerprints.size > MAX_RECENT_FINGERPRINTS) {
-      const oldest = fingerprints.values().next().value;
-      if (oldest !== undefined) fingerprints.delete(oldest);
-    }
-    return true;
-  };
 
   let inFlightSync: Promise<void> | null = null;
   let lastGlobalSyncAt = -Infinity;
@@ -158,7 +148,7 @@ export function createLogAggregator({
         return;
       }
       const remoteInstance = typeof result.instance === 'string' && result.instance ? result.instance : null;
-      if (cursor.instance && remoteInstance !== cursor.instance) {
+      if (remoteInstance !== cursor.instance) {
         cursor.instance = remoteInstance;
         cursor.lastSeq = 0;
         if (requestedSince > 0) {
@@ -179,30 +169,28 @@ export function createLogAggregator({
           cursor.instance = typeof replay.instance === 'string' && replay.instance ? replay.instance : null;
           result = replay;
         }
-      } else if (remoteInstance) {
-        cursor.instance = remoteInstance;
       }
       cursor.lastError = null;
 
-      const sorted = [...result.items].sort((a, b) => a.seq - b.seq);
+      const sorted = [...result.items].sort((a, b) => a.seq - b.seq).slice(-REMOTE_LOG_FETCH_LIMIT);
+      const legacyRing = new Set<string>();
+      const recent: LogLineEvent[] = [];
+      let lastSeq = cursor.lastSeq;
       for (const item of sorted) {
-        if (cursor.instance && item.seq <= cursor.lastSeq) continue;
-        // Different requests can log identical text in one millisecond. Only older
-        // readers without a process identity need a content-based replay key.
-        const fp = cursor.instance
-          ? JSON.stringify([source, cursor.instance, item.seq])
-          : JSON.stringify([source, item.seq, item.at, item.level, item.traceId, item.text]);
-        if (rememberFingerprint(fp)) {
-          serviceLog.append(item.text, {
-            source,
-            at: item.at,
-            level: item.level,
-            traceId: item.traceId,
-          });
-          cursor.ingested += 1;
+        if (cursor.instance) {
+          if (item.seq <= lastSeq) continue;
+          lastSeq = item.seq;
+        } else {
+          const key = JSON.stringify([item.seq, item.at, item.level, item.traceId, item.text]);
+          if (legacyRing.has(key)) continue;
+          legacyRing.add(key);
+          if (cursor.legacyRing.has(key)) continue;
         }
-        if (item.seq > cursor.lastSeq) cursor.lastSeq = item.seq;
+        recent.push({ source, at: item.at, level: item.level, traceId: item.traceId, text: item.text });
       }
+      cursor.ingested += serviceLog.appendRecent(recent);
+      cursor.legacyRing = legacyRing;
+      cursor.lastSeq = lastSeq;
     } catch (error) {
       cursor.lastSyncAt = now();
       cursor.lastError = cleanError(error);

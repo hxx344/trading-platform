@@ -2057,12 +2057,13 @@ export function createLiveTrader(deps: LiveDeps) {
     }
     let queried: ResolveOutcome;
     try {
-      queried = validateOrderOutcome(await trader.resolve({
-        ...pendingVenueOrder(pending, info),
-        onUnconfirmed(outcome) {
+      const original = pendingVenueOrder(pending, info);
+      if (venue === 'lighter' || venue === 'rh') {
+        original.onUnconfirmed = outcome => {
           if (position[slot] === pending && rememberOrderEvidence(pending, outcome)) save(position);
-        },
-      }, pending.sentAt, deps.signalFor), pending, info);
+        };
+      }
+      queried = validateOrderOutcome(await trader.resolve(original, pending.sentAt, deps.signalFor), pending, info);
     }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     let outcome: OrderOutcome = queried.kind === 'absent' ? { kind: 'unknown', reason: queried.reason } : queried;

@@ -59,7 +59,8 @@ export function startCommittedOrders<T extends CommittedOrder>(
     const outcome = await trader.place({
       ...pendingVenueOrder(entry.pend, entry.info),
       beforeSend: () => options.beforeSend(entry),
-      onUnconfirmed: outcome => options.onUnconfirmed?.(entry, outcome),
+      ...(entry.venue === 'lighter' || entry.venue === 'rh'
+        ? { onUnconfirmed: (outcome: UnconfirmedOrder) => options.onUnconfirmed?.(entry, outcome) } : {}),
       ...(onLegDispatched ? { onDispatched: onLegDispatched } : {}),
     }, options.signalFor);
     if (entry.pend.accountIndex === undefined) {

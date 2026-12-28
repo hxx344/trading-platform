@@ -1,6 +1,6 @@
 import './var-screener.css';
 import { Fragment, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { useListFilters } from '../shared/use-list-filters.ts';
+import { clearListFilters, useListFilters } from '../shared/use-list-filters.ts';
 import type { AssetCategory, ContractType } from '../../../src/var-screener/model.ts';
 import { ApiError, api } from '../api.ts';
 import { clock } from '../labels.ts';
@@ -399,6 +399,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   }, []);
 
   const updateFilters = (patch: Partial<VarScreenerFilters>) => {
+    if (patch.historyWindow && patch.historyWindow !== filters.historyWindow) clearListFilters('varScreener.history');
     setFilters(prev => {
       const next = { ...prev, ...patch };
       saveVarScreenerFilters(next);
@@ -407,6 +408,8 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   };
 
   const resetFilters = () => {
+    clearListFilters('varScreener.history');
+    clearListFilters('varScreener.historyVenue');
     const next = { ...DEFAULT_VAR_SCREENER_FILTERS };
     saveVarScreenerFilters(next);
     setFilters(next);

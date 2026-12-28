@@ -22,9 +22,16 @@ export function parseListFilters<const F extends Fields>(fields: F, raw: unknown
   })) as FilterValues<F>;
 }
 
+const storageKey = (list: string) => `tp.filters.${list}.v1`;
+
+/** 父列表恢复默认或切换主窗口时，清除即将卸载或已折叠的详情偏好。 */
+export function clearListFilters(list: string) {
+  try { localStorage.removeItem(storageKey(list)); } catch { /* 存储受限 */ }
+}
+
 /** 每个列表使用固定的独立键。首次读取不回写，避免其他标签页或响应式默认值覆盖已选条件。 */
 export function useListFilters<const F extends Fields>(list: string, fields: F) {
-  const key = `tp.filters.${list}.v1`;
+  const key = storageKey(list);
   const [schema] = useState(fields);
   const [value, setValue] = useState(() => {
     let saved: unknown;

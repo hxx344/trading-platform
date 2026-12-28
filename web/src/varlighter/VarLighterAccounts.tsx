@@ -220,7 +220,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
 }
 
 function VenueCard({ venue, now, windowDays }: { venue: LighterAwareVenueAccountView; now: number; windowDays: number }) {
-  const [{ kind }, changeChart] = useListFilters('dex.accountChart', { kind: ['equity', 'pnl'] });
+  const [{ kind }, changeChart] = useListFilters('dex.accountChart.' + venue.venue, { kind: ['equity', 'pnl'] });
   const health = accountHealthBadge(venue);
   const currency = venue.collateralAsset;
   const equity = equityChartPoints(venue.equityCurve);

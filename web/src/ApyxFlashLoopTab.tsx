@@ -3227,6 +3227,7 @@ export function ApyxFlashLoopTab({
                 aria-selected={historyMode === m}
                 className={`apyx-seg-btn${historyMode === m ? ' active' : ''}`}
                 onClick={() => {
+                  if (historyMode !== m) setHistoryData(null);
                   changeHistory({ historyMode: m });
                   void loadHistory(m);
                 }}
@@ -3256,7 +3257,7 @@ export function ApyxFlashLoopTab({
               </tr>
             </thead>
             <tbody>
-              {!historyData || historyData.items.length === 0 ? (
+              {historyError && !historyData ? null : !historyData || historyData.items.length === 0 ? (
                 <tr><td colSpan={7}><TableEmpty>{historyLoading ? '正在读取循环贷历史…' : '暂无循环贷历史记录'}</TableEmpty></td></tr>
               ) : historyData.items.map(item => (
                 <tr key={item.id}>

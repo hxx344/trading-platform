@@ -195,10 +195,29 @@ test('Var 标的筛选恢复表头排序方向和更多筛选，重置后不残�
     assert.equal(await score.getAttribute('aria-sort'), 'ascending');
     await sort.selectOption('score');
     assert.equal(await score.getAttribute('aria-sort'), 'descending');
+    const expand = page.getByRole('button', { name: /^展开 .* 他所资金费明细与曲线$/ }).first();
+    const chart = page.getByRole('group', { name: '历史曲线窗口' });
+    const tableWindow = page.getByRole('group', { name: '历史资金费窗口' });
+    const activeWindow = () => chart.locator('[aria-pressed="true"]').textContent();
+    await page.evaluate(() => localStorage.setItem('tp.filters.perpetual.varHistory.v1', JSON.stringify({ window: '3d' })));
+    await expand.click();
+    assert.equal(await activeWindow(), '24h');
+    await chart.getByText('7d', { exact: true }).click();
+    await page.reload();
+    await expand.click();
+    assert.equal(await activeWindow(), '7d');
+    await tableWindow.getByText('3d', { exact: true }).click();
+    assert.equal(await activeWindow(), '3d');
+    await tableWindow.getByText('24h', { exact: true }).click();
+    assert.equal(await activeWindow(), '24h');
+    await chart.getByText('7d', { exact: true }).click();
     await price.getByRole('button').click();
     await page.locator('.var-screener-reset').click();
     await page.reload();
     assert.equal(await price.getAttribute('aria-sort'), 'none');
+    await expand.click();
+    assert.equal(await activeWindow(), '24h');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tp.filters.perpetual.varHistory.v1')).window), '3d');
   }
 });
 

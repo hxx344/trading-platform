@@ -29,7 +29,8 @@ test('日志仅恢复有效的本地时间区间，允许单边时间，倒置�
   assert.deepEqual(savedLogRange(a, b), { fromMs: parseLocalDateTimeMs(a), toMs: parseLocalDateTimeMs(b) });
   assert.deepEqual(savedLogRange('', b), { fromMs: null, toMs: parseLocalDateTimeMs(b) });
   assert.deepEqual(savedLogRange(a, ''), { fromMs: parseLocalDateTimeMs(a), toMs: null });
-  for (const [from, to] of [[b, a], ['broken', b], [a, 'bad'], ['', ''], [a, b + 'Z']]) {
+  for (const [from, to] of [[b, a], ['broken', b], [a, 'bad'], ['', ''], [a, b + 'Z'],
+    ['2026-02-30T08:00', ''], ['', '2026-01-01T24:00']]) {
     assert.equal(savedLogRange(from, to), null);
   }
 });

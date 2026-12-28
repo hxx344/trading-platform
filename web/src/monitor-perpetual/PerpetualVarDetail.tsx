@@ -103,6 +103,8 @@ export function PerpetualVarDetail({
       </div>
 
       <VarPairFundingHistoryChart
+        key={pageWindow}
+        list="perpetual.varHistory"
         symbol={varItem.symbol}
         venue={extVenue}
         pageWindow={pageWindow}

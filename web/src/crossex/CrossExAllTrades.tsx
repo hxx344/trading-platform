@@ -53,7 +53,7 @@ export function CrossExAllTrades({
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
 
-  const fetchPage = useCallback(async (params: RequestState) => {
+  const fetchPage = useCallback(async (params: RequestState, remember = false) => {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -70,7 +70,7 @@ export function CrossExAllTrades({
         return;
       }
       // 只记住当前绑定成功返回的条件，失败时仍沿用上次成功的表格。
-      saveFilters({ view: result.view, venue: result.venue, pageSize: result.pageSize });
+      if (remember) saveFilters({ view: result.view, venue: result.venue, pageSize: result.pageSize });
       setSnapshot(result);
       setError(null);
     } catch (err) {
@@ -101,17 +101,17 @@ export function CrossExAllTrades({
 
   const changeView = (next: HistoryView) => {
     if (next === view) return;
-    void fetchPage({ view: next, venue, page: 1, pageSize });
+    void fetchPage({ view: next, venue, page: 1, pageSize }, true);
   };
 
   const changeVenue = (next: HistoryVenueFilter) => {
     if (next === venue) return;
-    void fetchPage({ view, venue: next, page: 1, pageSize });
+    void fetchPage({ view, venue: next, page: 1, pageSize }, true);
   };
 
   const changePageSize = (next: 20 | 50 | 100) => {
     if (next === pageSize) return;
-    void fetchPage({ view, venue, page: 1, pageSize: next });
+    void fetchPage({ view, venue, page: 1, pageSize: next }, true);
   };
 
   const goPage = (next: number) => {

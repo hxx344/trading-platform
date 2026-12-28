@@ -783,7 +783,7 @@ export function ArbAdaptivePanel({
   }, [candidates, selectedCandidates, selectedRow, showAllRail]);
   const targetKey = selectedRow?.key ?? '';
   const scopeKey = JSON.stringify([
-    targetKey,
+    targetKey, hours,
     config.refreshSec, config.openMode, config.profile, config.inventoryMode, config.l2HedgeMode, config.l2PreSendGuard,
     config.clipUsd, config.maxPairNotionalUsd, config.maxClipsPerPair, config.clipCooldownSec, config.clipStepBps,
     config.minEntryBps, config.maxEntryBps, config.minExitBps, config.maxExitBps,
@@ -815,6 +815,7 @@ export function ArbAdaptivePanel({
         timeoutMs: 18_000,
       });
       if (ctrl.signal.aborted) return;
+      if (res.symbol !== sym || res.hours !== hrs) throw new Error('返回的配对或时间窗与当前选择不符');
       setHistoryState({ scopeKey: scope, view: res });
       if (onSparkHydratedRef.current && res.points.length) {
         onSparkHydratedRef.current(
@@ -1038,8 +1039,8 @@ export function ArbAdaptivePanel({
       <ArbFormulaBar hud={hud} maxFundingTiltBps={bounds.maxFundingTiltBps} />
 
       <div className="vl-arb-viz-canvas">
-        {error ? <Callout tone="warning" role="status">{error}</Callout> : null}
-        {loading && !points.length ? (
+        {error ? <Callout tone="warning" role="status">{error}{history ? '，仍显示该窗口上次成功读取的轨迹' : ''}</Callout> : null}
+        {error && !history ? null : loading && !points.length ? (
           <div className="vl-arb-viz-loading"><LoaderCircle size={16} className="spin" aria-hidden="true" /> 正在因果重放 {hours} 小时参数轨迹…</div>
         ) : (
           <ArbOscilloscopeCharts

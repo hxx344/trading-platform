@@ -72,7 +72,13 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   }));
   await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
   await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
-  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.route('**/api/native-spread/details*', route => {
+    const data = details();
+    for (const leg of [data.long, data.short]) {
+      leg.topBids = Array.from({ length: 10 }, (_, n) => ({ price: String(Number(leg.bid) - n), quantity: '1' }));
+    }
+    return json(route, data);
+  });
   await page.route('**/api/native-spread/preview', route => {
     const input = route.request().postDataJSON();
     previews.push(input);
@@ -123,6 +129,11 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   const dialog = page.getByRole('dialog');
   const single = button('单次');
   await single.waitFor();
+  const depth = page.getByRole('group', { name: '双腿盘口深度' });
+  await depth.getByText('展开前 10 档').first().click();
+  await page.reload();
+  await depth.getByText('只看前 5 档').waitFor();
+  assert.deepEqual(await depth.getByRole('button').allTextContents(), ['只看前 5 档', '展开前 10 档']);
   await page.locator('#oilHistory summary').click();
   const batch = page.locator('[data-oil-job="' + empty.id + '"]');
   await batch.getByText('等待下一次机会').waitFor();

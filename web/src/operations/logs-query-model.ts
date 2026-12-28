@@ -65,19 +65,20 @@ export type ControlFetchState =
   | { status: 'unavailable'; items: LogLine[]; error: string; lastSyncAt: number | null };
 
 export function parseLocalDateTimeMs(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const parsed = Date.parse(trimmed);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
+  const parts = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?$/.exec(raw);
+  if (!parts) return null;
+  const date = new Date(raw);
+  // Date 会将无效的日、24:00 或不存在的本地时间自动进位，不能拿进位后的时间查询。
+  const local = [date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours(), date.getMinutes(), date.getSeconds()];
+  return date.getTime() >= 0 && local.every((value, i) => value === Number(parts[i + 1] ?? 0)) ? date.getTime() : null;
 }
 
 /** 自定义区间必须是本机时间输入框能展示的有效值，倒置时整个区间回落。 */
 export function savedLogRange(from: string, to: string) {
   const fromMs = parseLocalDateTimeMs(from);
   const toMs = parseLocalDateTimeMs(to);
-  const local = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/;
-  if ((!from && !to) || (from && (!local.test(from) || fromMs === null))
-    || (to && (!local.test(to) || toMs === null)) || (fromMs !== null && toMs !== null && fromMs > toMs)) return null;
+  if ((!from && !to) || (from && fromMs === null) || (to && toMs === null)
+    || (fromMs !== null && toMs !== null && fromMs > toMs)) return null;
   return { fromMs, toMs };
 }
 

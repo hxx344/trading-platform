@@ -84,6 +84,23 @@ test('资金费行情连续反超时卡片、排行和首行预览同批换位�
   assert.equal(await order.count(), 0);
 });
 
+test('价差图记住手选稳定度窗口，显式链接只覆盖当次', async t => {
+  const { page, row } = await openRanking(t);
+  const open = row.getByRole('button', { name: /创建价差图表/ });
+  const days = n => page.getByRole('button', { name: `查看 ${n} 天资金费稳定度` });
+  await open.click();
+  await days(3).click();
+  const url = new URL(page.url());
+  assert.equal(url.searchParams.get('chartDays'), '3');
+  url.searchParams.set('chartDays', '30');
+  await page.goto(url.href);
+  assert.equal(await days(30).getAttribute('aria-pressed'), 'true');
+  await page.getByRole('button', { name: '返回机会' }).click();
+  await page.reload();
+  await open.click();
+  assert.equal(await days(3).getAttribute('aria-pressed'), 'true');
+});
+
 test('合约排行和稳定度图共同排除缺一笔结算的窗口，完整日仍可核对', async t => {
   const { page, row } = await openRanking(t, { settlementGap: true });
   const cell = row.locator('[data-history-hours="24"]');

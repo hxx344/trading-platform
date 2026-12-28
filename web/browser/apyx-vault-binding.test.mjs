@@ -347,6 +347,68 @@ async function checkApyxLayout(page, label) {
 }
 
 describe('apyx-vault-binding', { concurrency: 2 }, () => {
+  test('两类历史独立恢复，切换后首页失败不沿用旧记录和游标，重试从首页读取', async t => {
+    const now = Date.now();
+    const site = await serve(t, () => ({
+      shell: () => ({ modules: { apyx: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([{
+        key: 'apyx', enabled: () => true, fallbacks: [],
+        routes: [
+          { method: 'GET', path: '/api/apyx', handle: () => ({ status: 200, body: makeMinimalSnapshot(now) }) },
+          { method: 'GET', path: '/api/apyx/exec/state', handle: () => ({ status: 200, body: makeExecState(PINNED_VAULT, PINNED_OWNER, now) }) },
+          { method: 'GET', path: '/api/apyx/flash-loop/state', handle: () => ({ status: 200, body: makeFlashState(PINNED_VAULT, PINNED_OWNER, now) }) },
+        ],
+      }]),
+    }));
+    for (const size of [viewport, mobile]) {
+      const page = await openPage(t, browser, site, size);
+      for (const flash of [false, true]) {
+        const app = flash ? 'flash-loop' : 'exec';
+        const calls = [];
+        let fail = false;
+        await page.route(`**/api/apyx/${app}/history?*`, route => {
+          const query = new URL(route.request().url()).searchParams;
+          const mode = query.get('mode') ?? 'all';
+          calls.push([mode, query.get('before')]);
+          if (fail) return route.fulfill({ status: 500, json: { message: '模拟历史查询失败' } });
+          const item = flash
+            ? { id: 'fl-1', mode, createdAt: now - 1000, closedAt: now, status: 'closed', equityUsdc: 100, debtUsdc: 20,
+                collateralApy: 0.2, routerUsed: 'kyber', realizedPnlUsdc: 1 }
+            : { id: 'cow-1', mode, closedAt: now, apxQtyRaw: '1', hedges: [], entryAvgPriceUsd: 1, exitAvgPriceUsd: 1,
+                realizedPnlUsd: 0, hedgedStrcQty: '0' };
+          const nextCursor = flash ? 'old-cursor' : { at: now, id: item.id };
+          return route.fulfill({ json: { items: [item], txs: [], nextCursor: mode === 'live' ? null : nextCursor } });
+        });
+        const openHistory = async () => {
+          if (flash) await page.locator('#fl-history summary').click();
+          await page.getByRole('tablist', { name: '历史模式筛选' }).waitFor();
+        };
+        const panel = flash ? page.locator('#fl-history') : page.getByRole('region', { name: '已结清成交与对冲历史' });
+        const more = panel.getByRole('button', { name: flash ? '加载更早记录' : '加载更多' });
+        await page.goto(site.origin + '/#/apyx/' + (flash ? 'flash-loop' : 'history'));
+        await openHistory();
+        await more.waitFor();
+        assert.deepEqual(calls[0], ['all', null]);
+        await panel.getByRole('tab', { name: '观察' }).click();
+        await panel.locator('tbody').getByText('观察', { exact: true }).waitFor();
+        await page.reload();
+        await openHistory();
+        await more.waitFor();
+        assert.deepEqual(calls.at(-1), ['observe', null]);
+        fail = true;
+        await panel.getByRole('tab', { name: '实盘' }).click();
+        await panel.getByText('模拟历史查询失败').waitFor();
+        assert.equal(await more.count(), 0);
+        assert.equal(await panel.getByText(/暂无循环贷历史记录|暂无已平仓记录/).count(), 0);
+        assert.equal(await panel.locator('tbody').getByText('观察', { exact: true }).count(), 0);
+        fail = false;
+        await panel.getByRole('button', { name: flash ? '刷新历史' : '重试' }).click();
+        await panel.locator('tbody').getByText('实盘', { exact: true }).waitFor();
+        assert.deepEqual(calls.slice(-2), [['live', null], ['live', null]]);
+      }
+    }
+  });
+
   test('同库 Operator 换钥核对角色与回执，丢回包或本机保存失败后可只读恢复绑定', async t => {
     const key = '0x' + '92'.repeat(32);
     const operator = computeAddress(key).toLowerCase();

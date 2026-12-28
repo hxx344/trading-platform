@@ -112,6 +112,34 @@ async function createArbSite(t, onStore = null, withLiveKeys = false) {
   return { site, engine, growthBySym, pairKeys, tick };
 }
 
+test('DEX 自适应切换窗口时丢弃旧图和统计，拒绝错窗响应，重进按新窗口恢复', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const { site } = await createArbSite(t);
+  const page = await openPage(t, browser, site, viewport);
+  const viz = page.getByRole('region', { name: '配对自适应参数演化示波器' });
+  const footer = viz.locator('.vl-arb-viz-footer');
+  await page.goto(site.origin + '/#/varlighter/arb');
+  await footer.waitFor();
+  const short = viz.getByRole('button', { name: '6 小时', exact: true });
+  const held = await nextRequest(page, '**/api/varlighter/arb/history*hours=6*');
+  await short.click();
+  const route = await held.taken;
+  await viz.getByText(/正在因果重放 6 小时/).waitFor();
+  assert.equal(await footer.count(), 0);
+  assert.equal(await viz.locator('.vl-arb-viz-canvas .svg-plot-surface').count(), 0);
+  const response = await route.fetch();
+  assert.equal(response.status(), 200);
+  assert.equal((await response.json()).hours, 6);
+  await route.fulfill({ json: { ...await response.json(), hours: 24 } });
+  await viz.getByText(/时间窗与当前选择不符/).waitFor();
+  assert.equal(await footer.count(), 0);
+  assert.equal(await viz.getByText(/暂无可绘制/).count(), 0);
+  await page.reload();
+  await footer.waitFor();
+  assert.equal(await short.getAttribute('aria-pressed'), 'true');
+});
+
 test('DEX 总览和自适应候选各自恢复筛选、排序，不触发策略写入', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

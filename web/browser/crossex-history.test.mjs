@@ -480,6 +480,11 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   assert.doesNotMatch(await page.locator('.cx-history').innerText(), /未配对|残腿/);
   assert.match(await page.locator('.cx-history').innerText(), /本批已达 5 页上限，可继续加载/);
 
+  // 首次读取及单纯翻页都不能覆盖另一个标签页刚设置的条件。
+  const allTradesKey = 'tp.filters.crossex.allTrades.v1';
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), allTradesKey), null);
+  await page.evaluate(key => localStorage.setItem(key, JSON.stringify({ view: 'pairs', venue: 'ALL', pageSize: 20 })), allTradesKey);
+
   // Pagination: next, last, prev, first
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 2 / 11 页').waitFor();
@@ -490,6 +495,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '首页', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 11 页').waitFor();
 
+  assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).pageSize, allTradesKey), 20);
   // Page size change
   await page.getByLabel('每页条数').selectOption('100');
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();

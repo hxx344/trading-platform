@@ -109,7 +109,39 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
     // 2. #/varlighter/maker 路径别名同样直达同一页签并支持桌面端遥测窗口切换与参数保存
     await page.goto(`${site.origin}/#/varlighter/maker`);
     await page.getByText('挂单寿命、毒流逃逸、Markout 遥测与模拟盘成交流水').first().waitFor();
+    await page.getByRole('heading', { name: /近期挂单审计/ }).waitFor();
     await checkMakerLayout(page, `${label}:route-alias`);
+
+    const telemetry = page.getByRole('region', { name: '预测挂单全链路遥测与平仓流水' });
+    const pair = 'lighter:NVDA|entropy:NVDA';
+    await telemetry.getByRole('tab', { name: '1 小时' }).click();
+    await telemetry.getByLabel('按配对筛选遥测').selectOption(pair);
+    await telemetry.getByRole('heading', { name: /近期挂单审计/ }).waitFor();
+    const source = '**/api/varlighter/maker/telemetry?*';
+    let request;
+    await page.route(source, route => {
+      request = new URL(route.request().url()).searchParams;
+      return route.fulfill({ status: 500, json: { message: '模拟遥测超时' } });
+    });
+    await page.reload();
+    await telemetry.getByText(/模拟遥测超时/).waitFor();
+    assert.equal(request.get('symbol'), pair);
+    assert.equal(request.get('hours'), '1');
+    assert.equal(await telemetry.locator('table').count(), 0, '不能用主视图的全量订单或成交代替指定配对');
+    const metrics = page.getByRole('region', { name: '预测挂单核心指标' }).locator('.vl-metric > strong');
+    assert.deepEqual((await metrics.allTextContents()).slice(-3), ['—', '—', '—']);
+    await checkMakerLayout(page, `${label}:telemetry-failure`);
+    await page.unroute(source);
+    await page.route(source, async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.fulfill({ json: { ...await response.json(), symbol: null } });
+    }, { times: 1 });
+    await telemetry.getByRole('button', { name: '重试遥测' }).click();
+    await telemetry.getByText(/时间窗与当前选择不符/).waitFor();
+    assert.equal(await telemetry.locator('table').count(), 0);
+    await telemetry.getByRole('button', { name: '重试遥测' }).click();
+    await telemetry.getByRole('heading', { name: /近期挂单审计/ }).waitFor();
 
     if (label === 'desktop-1280') {
       const saveAllBtn = page.getByRole('button', { name: '保存全部配置' });
@@ -127,8 +159,6 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
       assert.equal(makerTableCheck.tablesMissingNum, 0, '预测挂单页全部 5 张表均须包含 .num 数值列');
       assert.equal(makerTableCheck.nonRightNumTh, 0, '预测挂单页全部 th.num 须右对齐');
 
-      await page.getByRole('tab', { name: '1 小时' }).click();
-      await page.getByLabel('按配对筛选遥测').selectOption('lighter:NVDA|entropy:NVDA');
       assert.equal(await page.getByLabel('按配对筛选遥测').inputValue(), 'lighter:NVDA|entropy:NVDA');
 
       // 切换严格度为 optimistic 并开启 NVDA 自适应参数，点击「保存全部配置」-> 校验后端生效且页面零溢出

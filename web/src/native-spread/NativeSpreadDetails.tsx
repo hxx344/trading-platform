@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { ArrowDownRight, ArrowUpRight, ChevronsDown } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
 import type { Venue } from '../../../src/contracts.ts';
@@ -80,8 +81,8 @@ function toneOf(value: number | string | null): string {
   return n > 0 ? 'ok' : 'err';
 }
 
-function DepthTable({ leg, base }: { leg: NativeLegDetail; base: string }) {
-  const [showTen, setShowTen] = useState(false);
+function DepthTable({ leg, base, side }: { leg: NativeLegDetail; base: string; side: 'long' | 'short' }) {
+  const [{ showTen }, changeDepth] = useListFilters('native.depth.' + side, { showTen: false });
   if (leg.depthKind === 'olp_tiers') {
     return <div className="ns-depth-box">
       <div className="ns-depth-head">
@@ -119,7 +120,7 @@ function DepthTable({ leg, base }: { leg: NativeLegDetail; base: string }) {
       <div className="ns-depth-meta">
         <span>5档 买/卖：{formatUsdCompact(leg.bidDepth5Usd)} / {formatUsdCompact(leg.askDepth5Usd)}</span>
         <span>10档 买/卖：{formatUsdCompact(leg.bidDepth10Usd)} / {formatUsdCompact(leg.askDepth10Usd)}</span>
-        {leg.topBids.length > 5 || leg.topAsks.length > 5 ? <button type="button" className="text-button" onClick={() => setShowTen(prev => !prev)}>{showTen ? '只看前 5 档' : '展开前 10 档'}</button> : null}
+        {leg.topBids.length > 5 || leg.topAsks.length > 5 ? <button type="button" className="text-button" onClick={() => changeDepth({ showTen: !showTen })}>{showTen ? '只看前 5 档' : '展开前 10 档'}</button> : null}
       </div>
     </div>
     {leg.impacts.length > 0 ? <div className="table-wrap"><table className="data ns-mini-table" aria-label={`${leg.venueName} 吃单滑点估算`}>
@@ -314,8 +315,8 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
       </div>
 
       <div className="ns-depth-grid" id="native-depth" tabIndex={-1} aria-label="双腿盘口深度" role="group">
-        <DepthTable leg={data.long} base={data.base} />
-        <DepthTable leg={data.short} base={data.base} />
+        <DepthTable side="long" leg={data.long} base={data.base} />
+        <DepthTable side="short" leg={data.short} base={data.base} />
       </div>
     </> : null}
   </section>;

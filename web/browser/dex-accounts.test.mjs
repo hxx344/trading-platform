@@ -44,6 +44,9 @@ test('DEX 资产页签只取资产与曲线，按账户切换权益与盈亏曲�
       await main.getByRole('group', { name: 'Entropy 曲线口径' }).getByRole('button', { name: '盈亏' }).click();
       await main.getByText('累计净盈亏（含手续费与资金费）').waitFor();
       await main.getByText('成交历史分页截断，无法计算全期累计净盈亏', { exact: true }).waitFor();
+      await page.reload();
+      assert.equal(await main.getByRole('button', { name: '盈亏', exact: true }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await scalp.getByRole('button', { name: '权益', exact: true }).getAttribute('aria-pressed'), 'true');
       await scalp.getByRole('group', { name: 'Entropy 剥头皮 曲线口径' }).getByRole('button', { name: '盈亏' }).click();
       await scalp.getByLabel('Entropy 剥头皮 累计净盈亏（含手续费与资金费）').waitFor();
       // 主账户成交被截断（XYZ 复用主账户地址时同样截断），近 30 天已实现只含剥头皮。

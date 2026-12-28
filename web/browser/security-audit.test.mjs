@@ -350,10 +350,30 @@ for (const size of [viewport, mobile]) {
 
     // 已经生效的结果条件要恢复，未提交的输入不应进入查询或导出。
     await auditPage.locator('[data-audit-q]').fill('unsubmitted');
+    const auditPath = '**/api/security/audit?*';
+    await page.route(auditPath, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), nextBefore: 7 } });
+    }, { times: 1 });
     await page.reload();
     await auditPage.getByText('step_up_required').waitFor();
     assert.equal(await auditPage.locator('[data-audit-outcome]').inputValue(), 'denied');
     assert.equal(await auditPage.locator('[data-audit-q]').inputValue(), '');
+    const older = auditPage.getByRole('button', { name: '加载更早记录' });
+    await older.waitFor();
+    await page.route(auditPath, route => route.fulfill({ status: 500, json: { message: '模拟新查询失败' } }), { times: 1 });
+    await auditPage.locator('[data-audit-outcome]').selectOption('ok');
+    await auditPage.getByText(/模拟新查询失败/).waitFor();
+    assert.equal(await older.count(), 0);
+    assert.equal(await auditPage.locator('[data-audit-table]').count(), 0);
+    const firstPage = page.waitForRequest(req => req.url().includes('/api/security/audit?'));
+    await auditPage.getByRole('button', { name: '刷新', exact: true }).click();
+    const retried = new URL((await firstPage).url()).searchParams;
+    assert.equal(retried.get('outcome'), 'ok');
+    assert.equal(retried.has('before'), false);
+    await auditPage.locator('[data-audit-table] tbody tr').first().waitFor();
+    await auditPage.locator('[data-audit-outcome]').selectOption('denied');
+    await auditPage.getByText('step_up_required').waitFor();
 
     // Trigger JSON & CSV export calls and confirm HTTP 200 responses.
     const csvRespPromise = page.waitForResponse(res => res.url().includes('/api/security/audit/export?format=csv') && res.status() === 200);

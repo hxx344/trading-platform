@@ -278,11 +278,16 @@ export function VarLighterMaker({
   const telemetryPairOptions = telemetryPair && !pairOptionsBase.includes(telemetryPair)
     ? [telemetryPair, ...pairOptionsBase]
     : pairOptionsBase;
-  const activeFunnel = telemetryData ? telemetryData.funnel : data.funnel;
-  const activeMarkout = telemetryData ? telemetryData.markoutSummary : data.markoutSummary;
-  const activeSlip = telemetryData ? telemetryData.hedgeSlipDist : data.hedgeSlipDist;
-  const ordersShown = telemetryData ? telemetryData.orders : data.recentOrders;
-  const tradesShown = telemetryData ? telemetryData.trades : data.trades;
+  // 主视图的全量记录没有按遥测配对或窗口过滤，不能作为筛选结果兜底。
+  const telemetryFailure = readFailure(telemetry) ?? (telemetry.data && !telemetryData ? '返回的配对或时间窗与当前选择不符' : null);
+  const telemetryStatus = telemetryFailure
+    ? (telemetryData ? '遥测刷新失败，仍显示上次结果' : '当前筛选的遥测读取失败')
+    : '正在读取当前筛选的遥测…';
+  const activeFunnel = telemetryData?.funnel;
+  const activeMarkout = telemetryData?.markoutSummary;
+  const activeSlip = telemetryData?.hedgeSlipDist;
+  const ordersShown = telemetryData?.orders ?? [];
+  const tradesShown = telemetryData?.trades ?? [];
   const enabledCount = Object.values(data.config.pairs).filter(p => p.enabled).length;
   const liveStatus = m2Data?.liveStatus;
   const shieldStatus = m2Data?.shieldStatus;
@@ -376,19 +381,19 @@ export function VarLighterMaker({
       />
       <Metric
         label="ALO 挂单漏斗与撤单逃逸率"
-        value={formatPct(activeFunnel.cancelEscapeRate)}
-        foot={formatFunnelSummary(activeFunnel)}
+        value={activeFunnel ? formatPct(activeFunnel.cancelEscapeRate) : '—'}
+        foot={activeFunnel && !telemetryFailure ? formatFunnelSummary(activeFunnel) : telemetryStatus}
       />
       <Metric
         label="毒流 Markout (+1s / +3s / +10s)"
-        value={formatSignedBps(activeMarkout.avg3sBps)}
-        tone={activeMarkout.avg3sBps !== null ? tone(activeMarkout.avg3sBps) : ''}
-        foot={`Binance：${formatMarkoutRow(activeMarkout)}`}
+        value={activeMarkout ? formatSignedBps(activeMarkout.avg3sBps) : '—'}
+        tone={activeMarkout && activeMarkout.avg3sBps !== null ? tone(activeMarkout.avg3sBps) : ''}
+        foot={activeMarkout && !telemetryFailure ? `Binance：${formatMarkoutRow(activeMarkout)}` : telemetryStatus}
       />
       <Metric
         label="Lighter 对冲滑点（250+320ms）"
-        value={activeSlip.n > 0 ? formatSignedBps(activeSlip.p50Bps) : '—'}
-        foot={`${formatHedgeSlipSummary(activeSlip)} · HL 滞后 ${data.entropyMedianLagMs !== null ? `${Math.round(data.entropyMedianLagMs)} ms` : '—'}`}
+        value={activeSlip && activeSlip.n > 0 ? formatSignedBps(activeSlip.p50Bps) : '—'}
+        foot={activeSlip && !telemetryFailure ? `${formatHedgeSlipSummary(activeSlip)} · HL 滞后 ${data.entropyMedianLagMs !== null ? `${Math.round(data.entropyMedianLagMs)} ms` : '—'}` : telemetryStatus}
       />
     </section>
 
@@ -945,7 +950,7 @@ export function VarLighterMaker({
         <div>
           <h2>挂单寿命、毒流逃逸、Markout 遥测与模拟盘成交流水</h2>
           <p className="vl-note">
-            窗口：{makerTelemetryRangeLabel(telemetryHours)} · 共 {telemetryData ? telemetryData.ordersTotal : ordersShown.length} 条订单遥测（保留 {data.retentionDays.orders} 天）
+            窗口：{makerTelemetryRangeLabel(telemetryHours)}{telemetryData ? ` · 共 ${telemetryData.ordersTotal} 条订单遥测` : ''}（保留 {data.retentionDays.orders} 天）
           </p>
         </div>
         <div className="vl-toolbar">
@@ -979,6 +984,11 @@ export function VarLighterMaker({
         </div>
       </div>
 
+      {telemetryFailure ? <Callout tone="warning" role="status">{telemetryStatus}，{telemetryFailure}
+        <button type="button" className="button ghost" onClick={() => void telemetry.refresh().catch(() => {})}>重试遥测</button>
+      </Callout> : null}
+      {!telemetryData && !telemetryFailure ? <p role="status">{telemetryStatus}</p> : null}
+      {telemetryData ? <>
       <h3 className="vl-maker-subhead">近期挂单审计（{ordersShown.length}）</h3>
       <div className="vl-table">
         <table>
@@ -1089,9 +1099,11 @@ export function VarLighterMaker({
         </table>
       </div>
 
+      </> : null}
+
       {data.events.length ? (
         <div className="vl-maker-events">
-          <h3 className="vl-maker-subhead">最近运行事件</h3>
+          <h3 className="vl-maker-subhead">最近运行事件（全部配对）</h3>
           <ul>
             {data.events.slice(0, 20).map(ev => (
               <li key={ev.id}>

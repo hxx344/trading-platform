@@ -103,6 +103,9 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
   }, [onExpired]);
 
   useEffect(() => {
+    setItems([]);
+    setNextBefore(null);
+    setTotalMatched(0);
     void loadFirstPage(applied);
     return () => {
       reqSeq.current += 1;
@@ -335,7 +338,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </form>
 
       {loading && items.length === 0 ? <StatePanel kind="loading" title="正在读取操作审计流水…" /> : null}
-      {!loading && items.length === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
+      {!loading && !error && items.length === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
 
       {items.length > 0 ? <div className="table-wrap">
         <table className="data sec-audit-table" data-audit-table>

@@ -59,6 +59,9 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
   }, [mode, onExpired]);
 
   useEffect(() => {
+    setItems([]);
+    setNextCursor(null);
+    setExpanded({});
     void loadPage(null, false);
     return () => {
       abortRef.current?.abort();

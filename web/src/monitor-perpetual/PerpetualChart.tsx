@@ -18,6 +18,7 @@ interface Props {
   active: boolean;
   now: number;
   onSelectionChange: (selection: PerpetualChartSelection) => void;
+  onWindowChange: (days: PerpetualChartSelection['days']) => void;
   onBack: () => void;
   connectionError: string;
   onExpired: () => void;
@@ -168,7 +169,7 @@ function priceState(leg: PerpetualPriceLeg | undefined, start: number, end: numb
 }
 const noSeries: Series[] = [];
 
-function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, onBack, connectionError, onExpired }: Props) {
+function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, onWindowChange, onBack, connectionError, onExpired }: Props) {
   useEffect(() => { document.getElementById('perpetual-chart-heading')?.focus({ preventScroll: true }); }, []);
   const [cursorTime, setCursorTime] = useState<number | null>(null);
   const [copied, setCopied] = useState({ key: '', message: '' });
@@ -258,7 +259,7 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
     {!usable ? <p role="status" className="perp-chart-warning">{hasVariational ? 'Variational 无公开小时成交价与历史已结算接口，不适用本图表；请返回「资金费套利」展开该组合查看 15 分钟桶历史资金费走势。' : snapshot ? '当前目录中缺少所选合约或该合约不可比较。已保留组合名称与已有历史，暂停发起新读取。' : '正在读取所选合约目录…'}</p> : null}
     {connectionError ? <p role="status" className="perp-chart-warning">{connectionError} · 已取得的历史继续保留。</p> : null}
     <div className="perp-chart-direction"><QuoteBrief quote={longQuote} contract={selection.longKey} side="long" name={names[0]} now={clock} staleAfter={snapshot?.staleAfterMs ?? 30000}/><QuoteBrief quote={shortQuote} contract={selection.shortKey} side="short" name={names[1]} now={clock} staleAfter={snapshot?.staleAfterMs ?? 30000}/></div>
-    <div className="perp-chart-windows" aria-label="资金费稳定度窗口">{analyses.map(item => <button type="button" key={item.days} aria-label={`查看 ${item.days} 天资金费稳定度`} aria-pressed={selection.days === item.days} onClick={() => onSelectionChange({ ...selection, days: item.days })}>
+    <div className="perp-chart-windows" aria-label="资金费稳定度窗口">{analyses.map(item => <button type="button" key={item.days} aria-label={`查看 ${item.days} 天资金费稳定度`} aria-pressed={selection.days === item.days} onClick={() => onWindowChange(item.days)}>
       <span><b>{item.days} 天</b><small>{funding.error ? '更新失败' : labels[item.status]}</small></span><strong>{item.positiveRatio === null ? '—' : `${Math.round(item.positiveRatio * 100)}%`}</strong><span>正收益日占比</span><small>{item.positiveRatio === null ? `有效 ${item.validDays} / ${item.totalDays} 天` : `${item.positiveDays} / ${item.totalDays} 天净收款`}</small><span className="perp-chart-window-total">累计 <b className={polarity(item.total.netPercent)}>{percent(item.total.netPercent)}</b></span>
     </button>)}</div>
     <div className="perp-chart-window-context"><p>{analysis.asOf !== null ? <>{stamp(start)} — {stamp(end)} · 两腿共同截止</> : '等待共同资金费覆盖；价格先按当前时间展示。'}{!active ? ' · 读取已暂停' : ''}</p><span>{funding.loading ? '结算资料更新中' : '实际结算 · 单腿等名义金额'}</span></div>

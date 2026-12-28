@@ -56,6 +56,7 @@ export function formatVarHistoryTooltipTime(time: number): string {
 }
 
 export function VarPairFundingHistoryChart({
+  list,
   symbol,
   venue,
   pageWindow,
@@ -65,6 +66,7 @@ export function VarPairFundingHistoryChart({
   diffLegendLabel,
   onExpired,
 }: {
+  list: 'varScreener.history' | 'perpetual.varHistory';
   symbol: string;
   venue: string;
   pageWindow: FundingHistoryWindow;
@@ -75,10 +77,7 @@ export function VarPairFundingHistoryChart({
   diffLegendLabel?: string;
   onExpired?: () => void;
 }) {
-  const [saved, changeWindow] = useListFilters('varScreener.history', {
-    parent: [null, ...FUNDING_HISTORY_WINDOWS], window: [null, ...FUNDING_HISTORY_WINDOWS],
-  });
-  const chartWindow = saved.parent === pageWindow && saved.window ? saved.window : pageWindow;
+  const [{ window: chartWindow }, changeWindow] = useListFilters(list, { window: [pageWindow, ...FUNDING_HISTORY_WINDOWS] });
   const [history, setHistory] = useState<VarScreenerHistoryView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -156,7 +155,7 @@ export function VarPairFundingHistoryChart({
                 type="button"
                 className={chartWindow === w ? 'active' : ''}
                 aria-pressed={chartWindow === w}
-                onClick={() => changeWindow({ parent: pageWindow, window: w })}
+                onClick={() => changeWindow({ window: w })}
               >
                 {w}
               </button>
@@ -324,6 +323,8 @@ export function VarScreenerHistoryPanel({
 
     {selectedVenue ? (
       <VarPairFundingHistoryChart
+        key={filters.historyWindow}
+        list="varScreener.history"
         symbol={item.symbol}
         venue={selectedVenue}
         pageWindow={filters.historyWindow}

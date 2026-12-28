@@ -5,7 +5,7 @@ import './perpetual.css';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { ApiError } from '../api.ts';
 import { useLiveResource } from '../use-live-resource.ts';
-import { useListFilters } from '../shared/use-list-filters.ts';
+import { clearListFilters, useListFilters } from '../shared/use-list-filters.ts';
 import { usePerpetualFeed } from './use-perpetual-feed.ts';
 import { usePerpetualFx } from './use-perpetual-fx.ts';
 import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
@@ -119,6 +119,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const [workspace, setWorkspace] = useState<PerpetualWorkspace | "chart">("opportunities");
   const [chartSelection, setChartSelection] = useState<PerpetualChartSelection | null>(null);
   const [chartLinkError, setChartLinkError] = useState("");
+  const [{ days: chartDays }, saveChartDays] = useListFilters('perpetual.chart', { days: [null, 3, 7, 30] });
   const opportunitiesActive = workspace === "opportunities";
   const marketActive = opportunitiesActive || workspace === "chart";
   const [inspection, setInspection] = useState<{
@@ -728,7 +729,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     requestAnimationFrame(() => { const heading = document.getElementById("perpetual-chart-heading"); heading?.focus({ preventScroll: true }); heading?.scrollIntoView({ block: "nearest" }); });
   }
   function openChart(row: PerpetualSpread, days?: 3 | 7 | 30) {
-    selectChart({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, days: days ?? (fundingSort ? 30 : chartSelection?.days ?? 7) });
+    selectChart({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, days: days ?? chartDays ?? (fundingSort ? 30 : 7) });
   }
   function openChartWorkspace() {
     if (chartSelection) return selectChart(chartSelection);
@@ -828,6 +829,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     }));
   }
   function updateVarPrefs(patch: Partial<VarFundingPreferences>) {
+    if (patch.stabilityWindow && patch.stabilityWindow !== varPrefs.stabilityWindow) clearListFilters('perpetual.varHistory');
     setInspection(null);
     setPage(1);
     setVarPrefs(previous => ({ ...previous, ...patch }));
@@ -837,7 +839,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setPage(1);
     setTruthPrefs(previous => ({ ...previous, ...patch }));
     if (patch.fundingStability?.allowVarSampled && !truthPrefs.fundingStability.allowVarSampled && varPrefs.stabilityWindow !== '7d') {
-      setVarPrefs(previous => ({ ...previous, stabilityWindow: '7d' }));
+      updateVarPrefs({ stabilityWindow: '7d' });
     }
   }
   function applyTruthPreset(preset: TruthPresetId) {
@@ -851,13 +853,12 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setRangeInputs(built.rangeInputs);
     setTruthPrefs(previous => ({ ...previous, ...built.truthPatch }));
     if (preset === 'curated-high-fdv-low-vol' && fundingSort && varScreenerAvailable) {
-      setVarPrefs(previous => ({
-        ...previous,
+      updateVarPrefs({
         includeVariational: true,
         onlyVariational: false,
         stabilityWindow: '7d',
         stabilityFilter: 'medium_plus',
-      }));
+      });
     }
     updateFilters(built.filtersPatch);
   }
@@ -934,6 +935,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setFilters(previous => ({ ...previous, favoritePairs: (previous.favoritePairs ?? []).includes(key) ? previous.favoritePairs!.filter(item => item !== key) : [...(previous.favoritePairs ?? []), key].slice(-1000) }));
   }
   function resetFilters() {
+    clearListFilters('perpetual.varHistory');
     clearRanges();
     setScanner(previous => ({ ...previous, categories: defaultScannerPreferences.categories }));
     setVarPrefs(previous => ({ ...previous, onlyVariational: false, stabilityFilter: 'all' }));
@@ -1025,7 +1027,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
       }}>{label}</a>)}<button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={openChartWorkspace}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
     {workspace === "funding-ranking" ? <LazyBoundary key="funding-ranking" what="资金费率排行" className="perp-notice"><Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense></LazyBoundary>
-      : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={data} active={marketActive} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
+      : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={data} active={marketActive} now={now} onSelectionChange={selectChart} onWindowChange={days => { saveChartDays({ days }); selectChart({ ...chartSelection, days }); }} onBack={() => leaveChart()} connectionError={problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
     <PerpetualToolbar
       view={view}
       fundingSort={fundingSort}

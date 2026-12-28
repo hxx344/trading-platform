@@ -1,5 +1,6 @@
 // CrossEx 精简自动调仓引擎（提炼自 exdiv-arb EWY-KORU 思路，直接内嵌 CrossEx 页面与执行器）。
 // 安全边界：独立 cx-reb- 前缀、发单前落盘意图与 inBatch 互斥、避开单腿杠杆降档红线、未知结果只按原号核对禁盲重发。
+import { pepeOpeningIssue } from './pepe.ts';
 import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
@@ -238,6 +239,8 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     inCloseWindow,
   };
 
+  const unitIssue = pepeOpeningIssue(pair);
+  if (unitIssue) return { ...base, blockedReason: unitIssue };
   const absA = new D(legAQty).abs();
   const absB = new D(legBQty).abs();
   const korea = koreaPair(pair);

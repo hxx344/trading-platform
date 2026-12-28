@@ -24,10 +24,9 @@ test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始
       return { ...q, symbol, bid, ask, mark: ask, bids: [[bid, '50000000']], asks: [[ask, '50000000']],
         rule: { ...q.rule, step, min: step, tick, maxLimit: '50000000', maxMarket: '50000000', supportCross: true } };
     };
-    return {
-      gate: mk(pair.legA, '0.0099999', '0.01', '1', '0.0000001'),
-      short: mk(pair.legB, '0.0000101', '0.0000101001', '1000000', '0.0000000001'),
-    };
+    const book = leg => leg.venue === 'BINANCE' ? mk(leg, '0.0099999', '0.01', '1', '0.0000001')
+      : mk(leg, '0.0000101', '0.0000101001', '1000000', '0.0000000001');
+    return { gate: book(pair.legA), short: book(pair.legB) };
   };
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
   await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
@@ -42,6 +41,23 @@ test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始
   assert.equal(await page.locator('[data-spread=open] strong').innerText(), '100 bp');
   await page.setViewportSize(mobile);
   await layout(page, '390-pepe');
+  await page.locator('.cx-rules summary').click();
+  await page.locator('.cx-rules').getByText('5 / 0.0000000001', { exact: true }).waitFor();
+  await page.setViewportSize(viewport);
+  await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).reverse().join('/'));
+  await page.locator('.cx-instrument').getByText('多 OKX').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Binance').waitFor();
+  assert.equal(await amount.inputValue(), '');
+  await page.getByText('展开详情', { exact: true }).click();
+  await page.locator('.cx-rebalance-grid').getByText('1:0.001 数量', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '自定义' }).click();
+  const ratio = page.getByLabel('腿B / 腿A 倍数');
+  assert.equal(await ratio.inputValue(), '0.001');
+  await page.getByRole('button', { name: '互换两条腿' }).click();
+  assert.equal(await ratio.inputValue(), '1000');
+  assert.equal(await ratio.isEditable(), false);
+  await page.getByRole('button', { name: '互换两条腿' }).click();
+  assert.equal(await ratio.inputValue(), '0.001');
   assert.deepEqual(orders, []);
 });
 

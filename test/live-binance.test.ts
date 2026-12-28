@@ -21,6 +21,20 @@ function setup(options: { timeoutMs?: number; nativeSpreads?: boolean } = {}) {
   return { venue, connector, credentials };
 }
 
+test('PEPE 目录失效只冻结该行，保留 ADL 占位、原始份数和其他持仓', async () => {
+  const { connector, venue } = setup({ nativeSpreads: true });
+  const raw = '1000PEPEUSDT', symbol = 'PEPEUSDT', opts = { signal: signal() }, owner = binding();
+  const coin = { contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: [], deliveryDate: 4_133_404_800_000 };
+  venue.info = [symbolInfo({ ...coin, symbol: raw, status: 'BREAK' }), symbolInfo({ ...coin, symbol: 'ETHUSDT' })];
+  venue.positions = [raw, 'ETHUSDT'].map(s => ({ symbol: s, marginAsset: 'USDT', positionSide: 'BOTH',
+    positionAmt: s === raw ? '2000' : '1', markPrice: s === raw ? '0.01' : '3000' }));
+  const { positions } = await connector.nativePositions!(owner, opts);
+  assert.deepEqual(positions.map(row => [row.symbol, row.venueSymbol, row.quantity, row.markPrice, row.tradableNative]), [
+    [symbol, raw, '2000', '0.01', false], ['ETHUSDT', 'ETHUSDT', '1', '3000', true],
+  ]);
+  await assert.rejects(connector.nativePositions!(owner, { ...opts, symbols: [symbol] }), kind('read-failed'));
+});
+
 test('PEPE 原生签名接口核实面值、原号、部分成交和两种持仓口径', async () => {
   const { connector, venue } = setup({ nativeSpreads: true });
   const raw = '1000PEPEUSDT', symbol = 'PEPEUSDT', opts = { signal: signal() }, owner = binding();

@@ -201,7 +201,8 @@ function batchSize(result: Pricing, plan: Plan, remaining: Decimal, gate: Rule, 
 }
 
 // FOK 两腿必须各自覆盖整批。用最后一档而非均价验证最坏成交，再把价差余量分给两腿。
-function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: string, sellTick: string,
+export function fokLimits(result: Pricing, plan: Pick<Plan, 'action' | 'spreadBps'>,
+  buy: Pick<Fill, 'last'>, sell: Pick<Fill, 'last'>, buyTick: string, sellTick: string,
   maxBuy: Decimal, minSell: Decimal): boolean {
   const requiredBuy = up(buy.last, buyTick), requiredSell = down(sell.last, sellTick);
   if (requiredBuy.gt(maxBuy) || requiredSell.lt(minSell)) {
@@ -615,7 +616,7 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   if (maker) {
     if (!venueMismatch) makerLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy);
   } else if (!buyer || !seller) marketIssue(result, '所选方向盘口深度不足以覆盖整批');
-  else below = limits(result, plan, buyer, seller, buy.rule!.tick, sell.rule!.tick, maxBuy, minSell);
+  else below = fokLimits(result, plan, buyer, seller, buy.rule!.tick, sell.rule!.tick, maxBuy, minSell);
   checkMargin(result, market, plan, account, remaining, prior);
   return finish(below);
 }

@@ -152,6 +152,7 @@ export function varScreenerNativeHref(
   const eligibleExt = item.externalFunding.flatMap(ext => {
     const peer = ext.venue === 'entropy' ? (isVerifiedEquity ? 'hyperliquid' : null) : ext.venue;
     if (peer === null || !(SCREENER_PEER_VENUES as readonly string[]).includes(peer)) return [];
+    if (!nativePair(symbol, peer, 'variational')) return [];
     if (isVenueExcludedTicker(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (isCrypto && isEquityCollidingCrypto(peer as ScreenerPeerVenue, item.symbol)) return [];
     if (ext.symbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, item.symbol)) return [];
@@ -188,7 +189,8 @@ export function varScreenerNativeHref(
       shortVenue = 'variational';
     }
   }
-  return `#/native-spread/${symbol}/${longVenue}/${shortVenue}`;
+  const pair = nativePair(symbol, longVenue, shortVenue);
+  return pair ? nativeSpreadHref(pair) : null;
 }
 
 export interface VarNativeSpreadImportMeta {

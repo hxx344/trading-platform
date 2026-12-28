@@ -1,7 +1,8 @@
 import { accountKey, ContractError, exactKeys, oneOf, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
-import { manualBaseQuantity, manualStoredQuantity } from '../live/pepe-units.ts';
+import { PEPE_SYMBOL, manualStoredQuantity } from '../live/pepe-units.ts';
+import { nativeVenueSymbol } from '../live/native-symbols.ts';
 import { add, cmp, mul } from '../decimal.ts';
 import { createNativePortfolio, emptyNativePortfolioView, matchesNativePositionSize, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
@@ -156,6 +157,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     const owner = requireNative().guard(ticket, session);
+    checkPepeManual(ticket);
     checkIncrease(pair.plan, owner);
     storePreview(pair.plan, session);
     return pair;
@@ -234,7 +236,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const binding = bindings.get(String(row.account_key));
       if (!binding) continue;
       marks.set(`${binding.venue}:${maskAccountId(binding.accountId)}:${String(row.venue_symbol)}:${String(row.side)}:${String(row.margin_mode)}`,
-        manualBaseQuantity(binding.venue, String(row.venue_symbol), String(row.quantity)));
+        String(row.quantity));
     }
     return marks;
   }
@@ -269,8 +271,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               && item.venueSymbol === venueSymbol && item.side === side && (item.marginMode ?? '') === mode);
             if (!leg || leg.ruleId !== null || cmp(leg.quantity, '0') <= 0) {
               remove.run(key, venueSymbol, side, mode);
-            } else if (cmp(leg.quantity, manualBaseQuantity(acc.venue, venueSymbol, storedQty)) < 0) {
-              tighten.run(manualStoredQuantity(acc.venue, venueSymbol, leg.quantity), key, venueSymbol, side, mode);
+            } else {
+              const remaining = leg.tradableNative ? manualStoredQuantity(acc.venue, venueSymbol, leg.quantity) : leg.quantity;
+              if (cmp(remaining, storedQty) < 0) tighten.run(remaining, key, venueSymbol, side, mode);
             }
           }
           return;
@@ -285,12 +288,11 @@ export function createNativeExecution({ db, connectors, environment, executor, p
             for (const position of positions.data) {
               if ((position.venueSymbol ?? position.symbol) === venueSymbol
                 && position.side === side && (position.marginMode ?? '') === mode && cmp(position.quantity, '0') > 0) {
-                gross = add(gross, position.quantity);
+                gross = add(gross, position.tradableNative ? manualStoredQuantity(binding.venue, venueSymbol, position.quantity) : position.quantity);
               }
             }
             if (cmp(gross, '0') <= 0) remove.run(key, venueSymbol, side, mode);
-            else if (cmp(gross, manualBaseQuantity(binding.venue, venueSymbol, storedQty)) < 0)
-              tighten.run(manualStoredQuantity(binding.venue, venueSymbol, gross), key, venueSymbol, side, mode);
+            else if (cmp(gross, storedQty) < 0) tighten.run(gross, key, venueSymbol, side, mode);
           }
         }
       });
@@ -304,6 +306,19 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     const view = nativePortfolio.view(rules, activeVenues, manualMarks());
     adlGuard?.describePairs(nativePortfolio.boundPositions(), view.pairs);
     return view;
+  }
+
+  // 分时规则可从非零底仓启动。预览和受理之间也可能新增手动标记，受理事务内须再查一次。
+  function checkPepeManual(ticket: NativeTicket) {
+    if (!ticket.automation || ticket.symbol !== PEPE_SYMBOL || (ticket.longVenue !== 'binance' && ticket.shortVenue !== 'binance')) return;
+    if (!manualTable) reject('native_unavailable', '手动持仓标记表不可用，无法核对 PEPE 自动规则', 503);
+    const mark = db.prepare('SELECT 1 FROM native_manual_positions WHERE account_key=? AND side=? AND venue_symbol IN (?,?)');
+    for (const side of ['long', 'short'] as const) {
+      const venue = ticket[`${side}Venue`], binding = pairExecution.boundAccount(venue);
+      if (binding && mark.get(accountKey(binding), side, nativeVenueSymbol(venue, ticket.symbol), ticket.symbol)) {
+        reject('native_manual', 'PEPE 同方向仓位已标记为手动，不能由自动规则接管', 409);
+      }
+    }
   }
 
   /** 从配对带入的增量不能因换绑、平仓、仓量变化或重新配对而退化成普通开仓。 */
@@ -368,6 +383,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
       adlGuard?.guardPair(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
       pairExecution.checkPreviewLegs(plan.legs);
+      checkPepeManual(plan.intent.native);
       checkIncrease(plan);
       return plan as PairPreview;
     });
@@ -457,7 +473,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           if (!leg || leg.ruleId !== null) return reject('native_manual', leg ? '该单腿由自动规则占用，不能标记为手动持仓' : '该单腿已不在未配平列表中，请刷新后重新核对', 409);
           db.prepare(`INSERT INTO native_manual_positions(account_key,venue_symbol,side,margin_mode,quantity,session,created_at) VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(account_key,venue_symbol,side,margin_mode) DO UPDATE SET quantity=excluded.quantity,session=excluded.session,created_at=excluded.created_at`)
-            .run(key, venueSymbol, side, mode, manualStoredQuantity(venue, venueSymbol, leg.quantity), session, now());
+            .run(key, venueSymbol, side, mode, leg.tradableNative ? manualStoredQuantity(venue, venueSymbol, leg.quantity) : leg.quantity, session, now());
         } else {
           db.prepare('DELETE FROM native_manual_positions WHERE account_key=? AND venue_symbol=? AND side=? AND margin_mode=?').run(key, venueSymbol, side, mode);
         }

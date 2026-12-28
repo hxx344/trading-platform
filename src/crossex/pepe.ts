@@ -10,7 +10,15 @@ export function pepeUnits(a: string, b: string) {
   return null;
 }
 
-export function pepeHedge({ legA, legB, ratioMode, ratio }: Pick<PairConfig, 'legA' | 'legB' | 'ratioMode' | 'ratio'>) {
+type PairUnits = Pick<PairConfig, 'legA' | 'legB' | 'ratioMode' | 'ratio'>;
+
+export function pepeHedge({ legA, legB, ratioMode, ratio }: PairUnits) {
   const sizes = pepeUnits(legA.symbol, legB.symbol);
   return sizes && ratioMode === 'qty' && legA.side !== legB.side && ratio === sizes.ratio ? sizes : null;
+}
+
+// 旧的自定义数量组合仍可查账、只减退出。新开仓按确切合约校验，不信任来源标识。
+export function pepeOpeningIssue(pair: PairUnits) {
+  return pair.ratioMode === 'qty' && pepeUnits(pair.legA.symbol, pair.legB.symbol) && !pepeHedge(pair)
+    ? 'PEPE 合约方向或数量配比不符' : null;
 }

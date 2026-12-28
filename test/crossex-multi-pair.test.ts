@@ -8,7 +8,7 @@ import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
 import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
 import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
-import { executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { computeLegATargetQty, computePairPricing } from '../src/crossex/pair-pricing.ts';
 import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
@@ -149,21 +149,58 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
       assert.ok(new D(maker.worstBps!).gte(120));
     }
     assert.throws(() => parsePlan({ ...plan, pair: { ...pair, ratio: '1000', legB: { ...pair.legB, symbol: 'OKX_FUTURE_ETH_USDT', venue: 'OKX' } } }));
-    if (!forward) continue;
-    for (const makerLeg of ['A', 'B'] as const) {
+    const wrong = { ...pair, id: 'custom', ratio: forward ? '0.001' : '1' };
+    assert.throws(() => parsePlan({ ...plan, pair: wrong }), /PEPE/);
+    assert.match(price({ pair: wrong }).errors.join(), /PEPE/);
+    assert.equal(parsePlan({ ...plan, action: 'close', pair: wrong }).action, 'close');
+    const drift = computeRebalanceMetrics({ pair: wrong, owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+      ownedBySymbol: held, account, market, config: DEFAULT_REBALANCE_CONFIG, now: clock });
+    assert.match(drift.blockedReason ?? '', /PEPE/);
+    assert.equal(drift.orderQty, null);
+    // 价格均以每枚 PEPE 对比。两腿各自都打到最差限价时，仍须达到门槛。
+    for (const opening of [true, false]) {
+      const spreadBps = opening === forward ? '100' : '-100';
+      const priced = opening ? price({ spreadBps }) : computePairPricing(market, { ...plan, action: 'close', spreadBps },
+        { ...account, positionsBySymbol: held }, held, clock);
+      assert.deepEqual(priced.errors, []);
+      const a = new D(priced.gateLimit!).div(forward ? 1000 : 1), b = new D(priced.shortLimit!).div(forward ? 1 : 1000);
+      const worst = (opening ? b.div(a) : a.div(b)).minus(1).times(10000);
+      assert.ok(worst.gte(spreadBps) && worst.minus(priced.worstBps!).abs().lt('0.00000001'));
+    }
+    if (forward) {
+      const shallow = { ...market, short: { ...market.short, bids: [['0.0000101', '1000000'], ['0.00001009', '1000000']] } } as Market;
+      const blocked = computePairPricing(shallow, { ...plan, spreadBps: '94' }, account, {}, clock);
+      assert.ok(blocked.waitForSpread && Number(blocked.open?.spreadBps) > 94 && Number(blocked.worstBps) < 94);
+    }
+    for (const scenario of ['A', 'B', 'moved', 'mismatch'] as const) {
+      const makerLeg = scenario === 'B' ? 'B' : 'A';
+      const fok = scenario === 'moved' || scenario === 'mismatch';
       const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-'));
-      const book = openLedger(dir, () => {});
+      let book = openLedger(dir, () => {}, undefined, () => clock);
       t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
       const orders = new Map<string, Order>(), positions: Record<string, string> = { [bn]: '0', [ok]: '0' };
       book.update(s => {
         s.binding = { uid: account.uid, fingerprint: 'fp' };
         s.activePair = pair;
-        s.job = { id: 'job-pepe', plan: { ...plan, mode: 'maker', makerLeg }, status: 'running', message: '',
+        s.job = { id: 'job-pepe', plan: fok ? { ...plan, qty: new D(qty).mul(2).toFixed(), spreadBps: forward ? '100' : '-100' }
+          : { ...plan, mode: 'maker', makerLeg }, status: 'running', message: '',
+          ...(fok ? { autoResume: { attempts: 0, until: clock + 86_400_000, generic: true as const } } : {}),
           done: '0', batches: 0, nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [] };
       });
-      const read = async () => ({ gate: quote(true), short: quote(false) });
-      await executePairBatch({
-        book, market: { read, readPair: read },
+      let normal = false;
+      const read = async () => {
+        const short = quote(!forward);
+        if (fok && orders.size && !normal) {
+          if (scenario === 'mismatch') short.symbol = 'BINANCE_FUTURE_BTC_USDT';
+          else {
+            short.bid = forward ? '0.00001009' : '0.009999';
+            short.bids = [[short.bid, '5000000']];
+          }
+        }
+        return { gate: quote(forward), short };
+      };
+      const runtime = (): Parameters<typeof executePairBatch>[0] => ({
+        book, market: { read, readPair: read }, checkL205BeforeOpen: () => () => {},
         client: guard => ({
           async account() { return { ...account, at: clock, positionsBySymbol: { ...positions } }; },
           async history() { return { orders: [], trades: [] }; },
@@ -171,9 +208,9 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
             assert.equal(book.state.job?.pending?.text, intent.text);
             guard!();
             const id = String(orders.size + 1);
-            const filled = intent.symbol === bn ? '1000' : '1000000';
+            const filled = fok ? intent.qty : intent.symbol === bn ? '1000' : '1000000';
             orders.set(intent.text, { ...intent, id, at: clock, filled, average: intent.price, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
-            positions[intent.symbol!] = intent.side === 'BUY' ? filled : '-' + filled;
+            positions[intent.symbol!] = new D(positions[intent.symbol!]!).add(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
             return id;
           },
           async lookup(intent) { return orders.get(intent.text) ?? null; },
@@ -182,8 +219,35 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
         now: () => clock, pause: async ms => { clock += ms; }, stopping: () => false, reads: privateReads(book),
         async cancelMaker() { assert.fail('替身首单已终态'); },
       });
-      assert.deepEqual([...orders.values()].map(o => [o.symbol, o.qty]), makerLeg === 'A' ? [[bn, qty], [ok, '1000000']] : [[ok, other], [bn, '1000']], book.state.job!.message);
-      assert.equal(book.state.job!.done, '1000');
+      await executePairBatch(runtime());
+      if (fok) {
+        assert.equal(orders.size, 1, book.state.job!.message);
+        assert.equal(book.state.job!.status, 'review');
+        assert.match(book.state.job!.message, scenario === 'moved' ? /深度不足/ : /盘口或合约不可用/);
+        if (scenario === 'mismatch') continue;
+        assert.equal(book.state.job!.genericRepair?.hedged, '0');
+        await assert.rejects(repairGenericResidual(runtime(), () => {}, false, 3), /深度不足/);
+        // 原号核对已确认部分对冲后重启，只补足剩余量，零头不向上凑整。
+        const credit = (v: string) => book.update(s => {
+          s.job!.genericRepair!.hedged = v;
+          setOwnedSymbol(s, pair.legB.symbol, positions[pair.legB.symbol] = '-' + v);
+        });
+        normal = true;
+        credit('0.5');
+        await assert.rejects(repairGenericResidual(runtime(), () => {}, false, 3), /数量规则不符/);
+        assert.equal(orders.size, 1);
+        credit(new D(other).div(2).toFixed());
+        book.close();
+        book = openLedger(dir, () => {}, undefined, () => clock);
+        assert.equal(await repairGenericResidual(runtime(), () => {}, false, 3), 'hedged');
+        assert.deepEqual([...orders.values()].map(o => [o.symbol, o.qty]), [[pair.legA.symbol, qty], [pair.legB.symbol, new D(other).div(2).toFixed()]]);
+        assert.equal(positions[pair.legB.symbol], '-' + other);
+        continue;
+      }
+      const half = (v: string) => new D(v).div(2).toFixed();
+      assert.deepEqual([...orders.values()].map(o => [o.symbol, o.qty]), makerLeg === 'A'
+        ? [[pair.legA.symbol, qty], [pair.legB.symbol, half(other)]] : [[pair.legB.symbol, other], [pair.legA.symbol, half(qty)]], book.state.job!.message);
+      assert.equal(book.state.job!.done, half(qty));
     }
   }
 });

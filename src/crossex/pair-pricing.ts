@@ -1,5 +1,5 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
-import { pepeHedge } from './pepe.ts';
+import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
@@ -19,7 +19,7 @@ import {
   resolveMakerLeg,
   resolvePair,
 } from './pair.ts';
-import { marketIssue, quoteErrors, riskHeld, type Margin, type Pricing } from './pricing.ts';
+import { fokLimits, marketIssue, quoteErrors, riskHeld, type Margin, type Pricing } from './pricing.ts';
 import { isMakerMode, type Account, type PairConfig, type Plan } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
@@ -260,6 +260,8 @@ export function computePairPricing(
 
   const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
   if (modeIssue) result.errors.push(modeIssue);
+  const unitIssue = opening && pepeOpeningIssue(pair);
+  if (unitIssue) result.errors.push(unitIssue);
   if ((sizes || hasLighter(pair)) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
       qB.symbol !== legB.symbol || qB.venue !== legB.venue)) result.errors.push('盘口与所选合约不匹配');
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
@@ -525,6 +527,20 @@ export function computePairPricing(
     result.shortEstimate = fillB?.last.toFixed() ?? null;
   }
 
+  // FOK 限价按每 PEPE 的末档与 tick 分配价差余量，再转回各腿的原始价格。
+  let spreadIssue: string | undefined;
+  if (sizes && !makerMode && fillA && fillB) {
+    const a = { last: fillA.last.div(sizes.a), tick: new D(qA.rule.tick).div(sizes.a).toFixed(), limit: limitA.div(sizes.a) };
+    const b = { last: fillB.last.div(sizes.b), tick: new D(qB.rule.tick).div(sizes.b).toFixed(), limit: limitB.div(sizes.b) };
+    const [buy, sell] = sideA === 'BUY' ? [a, b] : [b, a];
+    const below = fokLimits(result, { action: sideA === 'BUY' ? 'open' : 'close', spreadBps: plan.spreadBps },
+      buy, sell, buy.tick, sell.tick, buy.limit, sell.limit);
+    if (result.errors.length) return result;
+    result.gateLimit = new D(result.gateLimit!).times(sizes.a).toFixed();
+    result.shortLimit = new D(result.shortLimit!).times(sizes.b).toFixed();
+    if (below) spreadIssue = `末档价差 ${result.worstBps} bp 低于目标 ${plan.spreadBps} bp`;
+  }
+
   for (const [q, qty, limit] of [[qA, nextA, result.gateLimit], [qB, nextB, result.shortLimit]] as const) {
     if (limit && q.venue === 'LIGHTER') {
       const issue = lighterOrderIssue(q, qty.toFixed(), limit, !opening);
@@ -545,7 +561,6 @@ export function computePairPricing(
     }
   }
 
-  let spreadIssue: string | undefined;
   if (pair.ratioMode === 'qty' && fillA && fillB) {
     const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
     const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
@@ -559,8 +574,8 @@ export function computePairPricing(
       const sellUnit = sideA === 'SELL' ? unitAUsd : unitBUsd;
       const buyUnit = sideA === 'BUY' ? unitAUsd : unitBUsd;
       const spread = sellUnit.minus(buyUnit).times(10_000).div(buyUnit);
-      result.worstBps = spread.toFixed(4);
-      if (!makerMode && spread.lt(plan.spreadBps)) {
+      if (!sizes || makerMode) result.worstBps = spread.toFixed(4);
+      if (!makerMode && !sizes && spread.lt(plan.spreadBps)) {
         spreadIssue = `当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`;
       }
       const gross = sellUnit.minus(buyUnit).times(matched);

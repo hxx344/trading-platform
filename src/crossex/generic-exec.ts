@@ -1,6 +1,6 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
-import { pepeHedge } from './pepe.ts';
+import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
@@ -57,6 +57,16 @@ import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type 
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
+
+// 二腿换盘和重启补齐都要遵守首腿已成交价格对应的最低价差。缺均价时沿用首腿委托限价。
+function pepeSecondLimit(sizes: NonNullable<ReturnType<typeof pepeHedge>>, aFirst: boolean, first: Order,
+  buy: boolean, spreadBps: string, tick: string, limit: Decimal) {
+  const anchor = new D(first.average ?? first.price).mul(aFirst ? sizes.b : sizes.a).div(aFirst ? sizes.a : sizes.b);
+  const ratio = new D(1).plus(new D(spreadBps).div(10_000));
+  if (!anchor.gt(0) || ratio.lt(0)) throw conflict('首腿成交价或价差无效');
+  if (ratio.isZero()) return limit;
+  return buy ? D.min(limit, down(anchor.div(ratio), tick)) : D.max(limit, up(anchor.times(ratio), tick));
+}
 const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
 const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
@@ -1043,7 +1053,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const ruleSecond = qSecondAfter.rule;
     const markFirst = qFirstAfter.mark;
     const markSecond = qSecondAfter.mark;
-    if (hasLighter(pair) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
+    const sizes = pepeHedge(pair);
+    if ((sizes || hasLighter(pair)) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
         qFirstAfter.symbol !== firstLeg.symbol || qFirstAfter.venue !== firstLeg.venue || qSecondAfter.error || qSecondAfter.halted)) {
       return failHedge('首腿已成交，对冲盘口或合约不可用，请核对持仓');
     }
@@ -1125,6 +1136,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const price = pricing.shortLimit!;
       limitSecond = secondSide === 'BUY' ? D.min(limitSecond, price) : D.max(limitSecond, price);
       if (!limitSecond.mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
+    }
+    if (sizes && !makerMode) {
+      const bound = makerLeg === 'A' ? pricing.shortLimit : pricing.gateLimit;
+      if (!bound || !new D(bound).mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
+      limitSecond = secondSide === 'BUY' ? D.min(limitSecond, bound) : D.max(limitSecond, bound);
+      limitSecond = pepeSecondLimit(sizes, makerLeg === 'A', orderFirst, secondSide === 'BUY', plan.spreadBps, ruleSecond.tick, limitSecond);
     }
     const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
     const limitIssue = lighterOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing);
@@ -1346,6 +1363,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     : batch.target ? new D(batch.target) : filled.eq(firstMax) ? maxOther : null;
   const rollback = opening && (reduce || !remaining.eq(filled));
   const add = opening && !rollback;
+  if (add && pepeOpeningIssue(pair)) return;
   if ((!add && batch.reductions >= maxReductions) || (opening && batch.priorReductions >= maxReductions)) return;
   if (!target?.gt(0) && !(rollback && hedged.isZero())) {
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
@@ -1378,6 +1396,10 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const slip = new D(plan.slippageBps).div(10_000);
   let limit = buy ? down(new D(q.ask!).times(slip.plus(1)), rule.tick)
     : up(new D(q.bid!).times(new D(1).minus(slip)), rule.tick);
+  const sizes = pepeHedge(pair);
+  if (sizes && !rollback && (add || !isMakerMode(plan.mode))) {
+    limit = pepeSecondLimit(sizes, aFirst, first, buy, plan.spreadBps, rule.tick, limit);
+  }
   let expires = account.at + 6000;
   let reserve: number | undefined;
   let singleMargin: string | undefined;
@@ -1417,10 +1439,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (!wholeA.mod(quotes.gate.rule!.step).isZero() || !expected.eq(wholeB)) {
       throw conflict('自动补齐时原批次配比已变化');
     }
-    if (pair.ratioMode === 'qty' && lead.side !== other.side) {
-      const sizes = pepeHedge(pair);
-      const original = new D(first.average ?? first.price).times(leadFx).div(fx);
-      const anchor = sizes ? (aFirst ? original.mul(sizes.b).div(sizes.a) : original.mul(sizes.a).div(sizes.b)) : original;
+    if (!sizes && pair.ratioMode === 'qty' && lead.side !== other.side) {
+      const anchor = new D(first.average ?? first.price).times(leadFx).div(fx);
       const ratio = new D(1).plus(new D(plan.spreadBps).div(10_000));
       if (!anchor.gt(0) || !ratio.gt(0)) throw conflict('首腿成交价或价差无效');
       limit = buy ? D.min(limit, down(anchor.div(ratio), rule.tick)) : D.max(limit, up(anchor.times(ratio), rule.tick));

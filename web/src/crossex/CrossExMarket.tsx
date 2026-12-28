@@ -4,7 +4,7 @@ import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
-import { pepeHedge } from '../../../src/crossex/pepe.ts';
+import { pepeHedge, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { comparableSymbols } from './crossex-entry.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
@@ -239,7 +239,7 @@ export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, ex
     ['单笔限价上限 · ' + unit, q => num(q.rule?.maxLimit, 8)],
     ['单笔市价上限 · ' + unit, q => q.venue === 'LIGHTER' ? '不支持' : num(q.rule?.maxMarket, 8)],
     ['最小数量 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
-    ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + num(q.rule?.tick, 8)],
+    ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + (q.symbol === OK_PEPE_CONTRACT ? formatDecimal(q.rule?.tick, 12) : num(q.rule?.tick, 8))],
   ];
   if (gate.venue === 'LIGHTER' || short.venue === 'LIGHTER') {
     rows.push(['单笔名义上限 · USDC', q => num(q.bookSpec?.lighter?.maxQuote, 6)]);

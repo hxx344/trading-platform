@@ -3,7 +3,7 @@ import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRo
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from '../native-contracts.ts';
-import { BINANCE_PEPE, nativePairSupported } from '../live/pepe-units.ts';
+import { BINANCE_PEPE, manualBaseQuantity, nativePairSupported } from '../live/pepe-units.ts';
 import { isNativeSymbol, nativeBaseOf, verifiedEquityBase } from '../live/native-symbols.ts';
 
 export { NATIVE_PORTFOLIO_READ_MS };
@@ -320,14 +320,18 @@ export function summarizeNativePortfolio(
   const pairLegRefs: Array<{ pair: NativeSpreadPositionPair; long: MutableLeg; short: MutableLeg }> = [];
   const pairIndexByBase = new Map<string, number>();
 
-  const manualMark = (leg: MutableLeg) => manualMarks.get(nativeManualKey({
-    venue: leg.account.venue, accountId: leg.account.accountId, venueSymbol: leg.venueSymbol, side: leg.row.side, marginMode: leg.row.marginMode,
-  }));
+  const manualMark = (leg: MutableLeg) => {
+    const stored = manualMarks.get(nativeManualKey({
+      venue: leg.account.venue, accountId: leg.account.accountId, venueSymbol: leg.venueSymbol, side: leg.row.side, marginMode: leg.row.marginMode,
+    }));
+    return stored === undefined || !leg.tradableNative ? stored : manualBaseQuantity(leg.account.venue, leg.venueSymbol, stored);
+  };
   const takeMatch = (long: MutableLeg, short: MutableLeg, rule: NativeRuleSummary | null) => {
     if (!nativePairSupported(long.row.symbol, long.account.venue, short.account.venue)) return;
     let matchedQuantity = min(long.rem, short.rem);
     // 升级前不参与配对的 1000PEPE 不能吸收任一侧已标记的手动底仓。
-    if (!rule && (long.venueSymbol === BINANCE_PEPE || short.venueSymbol === BINANCE_PEPE)) {
+    if (long.venueSymbol === BINANCE_PEPE || short.venueSymbol === BINANCE_PEPE) {
+      if (!long.tradableNative || !short.tradableNative) return;
       matchedQuantity = min(sub(long.rem, manualMark(long) ?? '0'), sub(short.rem, manualMark(short) ?? '0'));
     }
     if (cmp(matchedQuantity, '0') <= 0) return;

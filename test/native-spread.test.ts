@@ -1607,11 +1607,17 @@ test('PEPE 深度按每币价和原生份数扫单，资金费与账户锁使用
     const bn = exchange === 'binance';
     assert.equal(raw, bn ? '1000PEPEUSDT' : 'PEPE-USDT-SWAP');
     return { exchange, symbol: raw, base: 'PEPE', rawBase: bn ? '1000PEPE' : 'PEPE', multiplier: bn ? 1000 : 1,
-      assetClass: 'crypto', quoteCurrency: 'USDT', historyIdentity: raw, fundingAt: now, bidAskAt: now,
+      assetClass: 'crypto', quoteCurrency: 'USDT', identitySource: 'catalog', identityVerified: true, historyIdentity: raw, fundingAt: now, bidAskAt: now,
       fundingRate: bn ? 0.0001 : 0.0002, nextFundingAt: now + 3_000, fundingIntervalHours: 8 };
   };
   assert.ok(Math.abs(fundingSignal(pair, read, now)!.gapPct - 10.95) < 1e-8);
   assert.equal(fundingSignal(pair, (v, s) => ({ ...read(v, s), multiplier: 1 }), now), null);
+  for (const v of ['binance', 'okx']) {
+    for (const patch of [{ rawBase: undefined }, { multiplier: undefined }, { reduceOnly: true }, { counterCurrency: 'USDC' },
+      { identityVerified: false }, { identitySource: '' }, { identityVerified: undefined }]) {
+      assert.equal(fundingSignal(pair, (ex, s) => ex === v ? { ...read(ex, s), ...patch } : read(ex, s), now), null);
+    }
+  }
   assert.equal(fundingSignal(pair, read, now + 121_000), null);
   assert.equal(normalizeL205Symbol('1000PEPEUSDT', 'binance'), symbol);
   assert.equal(normalizeL205Symbol('BINANCE_FUTURE_1000PEPE_USDT'), symbol);
@@ -1633,7 +1639,8 @@ test('PEPE 旧手动仓仍以 1000PEPE 落库，汇总只配对手动底仓之�
   });
   const key = 'binance:***1001:1000PEPEUSDT:long:';
   const view = (old: string) => summarizeNativePortfolio(accounts, [], ['binance', 'okx'], 1, undefined, 1,
-    new Map([[key, manualBaseQuantity('binance', '1000PEPEUSDT', old)]]));
+    new Map([[key, old]]));
+  assert.equal(manualBaseQuantity('binance', '1000PEPEUSDT', '2000'), '2000000');
   assert.equal(view('2000').pairs.length, 0);
   assert.equal(view('2000').summary.manualCount, 1);
   assert.equal(view('1000').pairs[0]!.matchedQuantity, '1000000');
@@ -1656,6 +1663,35 @@ test('PEPE 两腿按面值开平，禁止不符合共同步长的数量和错配
   assert.equal(h.ex.acquire(), true);
   h.ex.registerAccount({ ...ok.binding({ accountId: 'OK123' }), environment: 'simulated' });
   const ticket: NativeTicket = { ...manual, symbol, shortVenue: 'okx', quantity: '2000000' };
+  const read = h.binance.nativePositions.bind(h.binance);
+  h.binance.nativePositions = async (...args) => {
+    const result = await read(...args);
+    return { ...result, positions: result.positions.map(p => p.symbol === symbol ? { ...p, venueSymbol: '1000PEPEUSDT' } : p) };
+  };
+  const timed = { ...ticket, quantity: '0', automation: { timed: {
+    totalQuantity: '2000000', maxQuantity: '1000000', intervalSec: 15, spreadPercent: '5', maxLegUsdt: '30',
+  } } };
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '2000', '0.000008');
+  const pre = await h.ex.nativePreview(timed, SESSION);
+  const leg = (await h.ex.refreshNativePortfolio()).portfolio.unmatched.find(p => p.venueSymbol === '1000PEPEUSDT')!;
+  const mark = { venue: leg.venue, accountId: leg.accountId, venueSymbol: leg.venueSymbol, side: leg.side, marginMode: leg.marginMode, manual: true };
+  h.ex.markNativeManual(mark, SESSION);
+  const stored = () => h.store.db.prepare("SELECT quantity FROM native_manual_positions WHERE venue_symbol='1000PEPEUSDT'").get()?.quantity;
+  assert.equal(stored(), '2000');
+  okx.setPosition('OK123', symbol, 'short', '0.2', '0.000012');
+  assert.throws(() => h.ex.startNative(confirm(pre.id), SESSION), { code: 'native_manual' });
+  await assert.rejects(h.ex.nativePreview(timed, SESSION), { code: 'native_manual' });
+  const state = await h.ex.refreshNativePortfolio();
+  assert.equal(state.rules.length, 0);
+  assert.equal(state.portfolio.pairs.length, 0);
+  assert.equal(state.portfolio.summary.manualCount, 1);
+  okx.setPosition('OK123', symbol, 'short', '0');
+  h.clock.now += 100;
+  await h.ex.refreshNativePortfolio();
+  assert.equal(stored(), '2000');
+  assert.equal(h.binance.arrived.place + okx.arrived.place, 0);
+  h.ex.markNativeManual({ ...mark, manual: false }, SESSION);
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0');
   await assert.rejects(h.ex.nativePreview({ ...ticket, quantity: '2001000' }, SESSION));
   await assert.rejects(h.ex.nativePreview({ ...ticket, shortVenue: 'bybit' }, SESSION));
   assert.equal(h.binance.arrived.place + okx.arrived.place, 0);

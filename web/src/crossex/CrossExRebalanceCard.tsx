@@ -1,5 +1,6 @@
 import { Copy, Check } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
 import { koreaPair, pairKey, DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, RebalanceConfig, State } from '../../../src/crossex/types.ts';
 import { copyTextSafe } from '../apyx-browser-utils.ts';
@@ -285,8 +286,8 @@ export function CrossExRebalanceCard({
     {koreaPair(pair) && <small className="muted">调仓口径为{cfg.indexTarget ? '指数价折股' : '标记价'} · 今日 EWY 调仓新增按保护价计 ${reb?.dailyAdded ?? '0'} · 限额按美东日期累计</small>}
     {metrics && <div className="cx-rebalance-grid">
       <div className="cx-metric">
-        <span>{pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
-        <strong>{pair.ratioMode === 'qty' ? `1:${num(pair.ratio, 2)} 等股` : `${metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:${num(pair.ratio, 2)}`}</strong>
+        <span>{pepeHedge(pair) ? '数量比 / 目标' : pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
+        <strong>{pepeHedge(pair) ? `1:${pair.ratio} 数量` : pair.ratioMode === 'qty' ? `1:${num(pair.ratio, 2)} 等股` : `${metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:${num(pair.ratio, 2)}`}</strong>
         <small>腿A ${num(metrics.legANotionalUsd, 0)} · 腿B ${num(metrics.legBNotionalUsd, 0)}</small>
       </div>
       <div className="cx-metric">

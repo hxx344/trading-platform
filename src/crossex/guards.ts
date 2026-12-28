@@ -1,3 +1,4 @@
+import { pepeOpeningIssue } from './pepe.ts';
 import { koreaPair } from './pair.ts';
 import { parseKoreaRules } from './korea.ts';
 import { exactKeys } from '../contracts.ts';
@@ -278,6 +279,8 @@ export function parsePlan(raw: unknown): Plan {
   const short = parseShort(p.short);
   const resolvedPair = pair ?? legacyKoruPair(short);
   requireTradingPair(resolvedPair);
+  const issue = p.action === 'open' && pepeOpeningIssue(resolvedPair);
+  if (issue) throw conflict(issue);
   const modeIssue = lighterModeIssue(resolvedPair, p.mode, p.makerLeg);
   if (modeIssue) throw conflict(modeIssue);
   let korea: Plan['korea'];

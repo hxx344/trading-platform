@@ -1,5 +1,5 @@
 import { fromUnits, mul, units } from '../decimal.ts';
-import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
+import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 
 // 原生任务按 PEPE 计价，委托量和执行深度仍是交易所份数。只认这两份 USDT 永续。
 export const PEPE_SYMBOL = 'PEPEUSDT';
@@ -15,15 +15,22 @@ export function nativePairSupported(symbol: string, a: string, b: string) {
   return symbol !== PEPE_SYMBOL || (a !== 'binance' && b !== 'binance') || a === 'okx' || b === 'okx';
 }
 
-/** 不从任意数字前缀猜测面值，也不接收已经按 1 倍标记的同名报价。 */
-export function verifiedPepePair(a: PerpetualQuote, b: PerpetualQuote) {
-  const [bn, ok] = a.exchange === 'binance' ? [a, b] : [b, a];
-  return bn.exchange === 'binance' && bn.symbol === BINANCE_PEPE && bn.rawBase === '1000PEPE' && bn.multiplier === 1000
-    && ok.exchange === 'okx' && ok.symbol === OKX_PEPE && ok.rawBase === 'PEPE' && ok.multiplier === 1
-    && [bn, ok].every(q => q.base === 'PEPE' && q.assetClass === 'crypto' && q.quoteCurrency === 'USDT'
-      && q.contractKind !== 'quanto' && q.comparable !== false && q.identityVerified !== false && q.identitySource?.trim()
-      && !q.reduceOnly && !q.delisting && !(q.delistingAt && q.delistingAt > 0)
-      && [q.counterCurrency, q.collateralCurrency, q.settlementCurrency].every(v => v === undefined || v === 'USDT'));
+type PepeIdentity = Pick<PerpetualQuote, 'exchange' | 'symbol' | 'base' | 'rawBase' | 'multiplier' | 'assetClass'
+  | 'quoteCurrency' | 'counterCurrency' | 'collateralCurrency' | 'settlementCurrency' | 'comparable'
+  | 'identityVerified' | 'identitySource' | 'reduceOnly' | 'delisting' | 'delistingAt'> & { contractKind?: string };
+
+/** 行情导入与运行中资金费规则使用同一份合约身份条件，绝不从任意数字前缀猜测面值。 */
+export function verifiedPepeLeg(q: PepeIdentity) {
+  const exact = q.exchange === 'binance' ? q.symbol === BINANCE_PEPE && q.rawBase === '1000PEPE' && q.multiplier === 1000
+    : q.exchange === 'okx' && q.symbol === OKX_PEPE && q.rawBase === 'PEPE' && q.multiplier === 1;
+  return exact && q.base === 'PEPE' && q.assetClass === 'crypto' && q.quoteCurrency === 'USDT'
+    && q.contractKind !== 'quanto' && q.comparable !== false && q.identityVerified === true && !!q.identitySource?.trim()
+    && !q.reduceOnly && !q.delisting && !(q.delistingAt && q.delistingAt > 0)
+    && [q.counterCurrency, q.collateralCurrency, q.settlementCurrency].every(v => v === undefined || v === 'USDT');
+}
+
+export function verifiedPepePair(a: PepeIdentity, b: PepeIdentity) {
+  return a.exchange !== b.exchange && verifiedPepeLeg(a) && verifiedPepeLeg(b);
 }
 
 export function perPepe(value: string): string {

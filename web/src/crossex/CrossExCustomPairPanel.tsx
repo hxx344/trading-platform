@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { pepeHedge } from '../../../src/crossex/pepe.ts';
+import { pepeUnits } from '../../../src/crossex/pepe.ts';
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
 import {
   PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, parseSymbolInfo, samePair, VENUE_SHORT_NAME,
@@ -136,9 +136,10 @@ export function CrossExCustomPairPanel({
   const [ratioMode, setRatioMode] = useState<'qty' | 'notional'>(pair.ratioMode);
   const [ratio, setRatio] = useState(pair.ratio);
   const [customErr, setCustomErr] = useState<string | null>(null);
+  const sizes = ratioMode === 'qty' ? pepeUnits(legA.symbol, legB.symbol) : null;
 
   function applyCustom() {
-    const cleanRatio = ratio.trim();
+    const cleanRatio = sizes?.ratio ?? ratio.trim();
     if (!isPairSelectionVenue(legA.venue) || !isPairSelectionVenue(legB.venue)
       || parseSymbolInfo(legA.symbol)?.venue !== legA.venue || parseSymbolInfo(legB.symbol)?.venue !== legB.venue) {
       setCustomErr('请先为两条腿各选一个合约');
@@ -148,9 +149,12 @@ export function CrossExCustomPairPanel({
       setCustomErr('两条腿不能选择完全相同的合约');
       return;
     }
-    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || (Number(cleanRatio) > PAIR_RATIO_MAX
-      && !pepeHedge({ legA: { ...legA, venue: legA.venue }, legB: { ...legB, venue: legB.venue }, ratioMode, ratio: String(Number(cleanRatio)) }))) {
+    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || (!sizes && Number(cleanRatio) > PAIR_RATIO_MAX)) {
       setCustomErr(`配比须为 0 至 ${PAIR_RATIO_MAX} 之间的正数`);
+      return;
+    }
+    if (sizes && legA.side === legB.side) {
+      setCustomErr('PEPE 数量配对须一多一空');
       return;
     }
     const [rawWhole = '0', rawFrac = ''] = cleanRatio.split('.');
@@ -185,12 +189,12 @@ export function CrossExCustomPairPanel({
     </div>
     <div className="cx-custom-ratio">
       <div className="cx-seg" role="group" aria-label="配比方式">
-        <button type="button" aria-pressed={ratioMode === 'notional'} onClick={() => setRatioMode('notional')}>按名义比例（如 1:3）</button>
+        <button type="button" aria-pressed={ratioMode === 'notional'} onClick={() => { if (sizes) setRatio('1'); setRatioMode('notional'); }}>按名义比例（如 1:3）</button>
         <button type="button" aria-pressed={ratioMode === 'qty'} onClick={() => setRatioMode('qty')}>按等股比例（如 1:1）</button>
       </div>
       <label>
         腿B / 腿A 倍数
-        <input maxLength={12} inputMode="decimal" value={ratio} onChange={e => setRatio(e.target.value)} />
+        <input maxLength={12} inputMode="decimal" readOnly={!!sizes} value={sizes?.ratio ?? ratio} onChange={e => setRatio(e.target.value)} />
       </label>
       <button type="button" className="button secondary" onClick={() => setRefreshNonce(n => n + 1)}>
         <RefreshCw size={13} aria-hidden="true" />刷新目录

@@ -1,5 +1,5 @@
 import { VENUE_NAMES, VENUE_SETTLE_ASSET, type SettleAsset, type Venue } from '../contracts.ts';
-import { BINANCE_PEPE, nativePairSupported } from '../live/pepe-units.ts';
+import { PEPE_SYMBOL, nativePairSupported, verifiedPepeLeg } from '../live/pepe-units.ts';
 import { isVenueExcludedTicker, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../live/native-symbols.ts';
 import { FUNDING_RULE_VENUES, type NativeFundingGuard, type NativePair } from '../native-contracts.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
@@ -18,7 +18,7 @@ export interface FundingSignal {
 export type FundingQuoteRow = Pick<PerpetualQuote,
   'exchange' | 'symbol' | 'base' | 'quoteCurrency' | 'multiplier' | 'collateralCurrency' | 'assetClass' | 'comparable'
   | 'historyIdentity' | 'listedAt' | 'delisting' | 'delistingAt' | 'fundingAt' | 'fundingRate' | 'fundingIntervalHours'
-  | 'nextFundingAt' | 'bidAskAt'> & { rawBase?: string; contractKind?: string; settlementCurrency?: string };
+  | 'nextFundingAt' | 'bidAskAt' | 'identitySource' | 'identityVerified' | 'reduceOnly' | 'counterCurrency'> & { rawBase?: string; contractKind?: string; settlementCurrency?: string };
 
 export type FundingQuoteReader = (exchange: string, symbol: string) => FundingQuoteRow | undefined;
 
@@ -38,9 +38,6 @@ function matchesVenueSettlement(venue: Venue, q: FundingQuoteRow): boolean {
 }
 
 function matchesAssetIdentity(venue: Venue, expectedExchange: string, expectedSymbol: string, base: string, q: FundingQuoteRow): boolean {
-  if (venue === 'binance' && expectedSymbol === BINANCE_PEPE) {
-    return q.assetClass === 'crypto' && q.base === 'PEPE' && q.rawBase === '1000PEPE' && q.multiplier === 1000;
-  }
   if ((q.multiplier ?? 1) !== 1) return false;
   if (q.assetClass === 'crypto') {
     if (q.base !== base || (q.rawBase !== undefined && q.rawBase !== base)) return false;
@@ -64,6 +61,7 @@ export function fundingSignal(pair: NativePair, read: FundingQuoteReader, now: n
     return null;
   }
   const base = pair.symbol.slice(0, -4);
+  const pepe = pair.symbol === PEPE_SYMBOL && (pair.longVenue === 'binance' || pair.shortVenue === 'binance');
   const rates: number[] = [], identities: unknown[] = [], nexts: number[] = [], fundingStamps: number[] = [];
   let expectedAssetClass: 'crypto' | 'equity' | null = null;
   for (const venue of [pair.longVenue, pair.shortVenue]) {
@@ -75,7 +73,7 @@ export function fundingSignal(pair: NativePair, read: FundingQuoteReader, now: n
       if (q) expectedExchange = 'entropy';
     }
     if (!q || q.exchange !== expectedExchange || q.symbol !== symbol
-      || !matchesAssetIdentity(venue, expectedExchange, symbol, base, q)
+      || !(pepe ? verifiedPepeLeg(q) : matchesAssetIdentity(venue, expectedExchange, symbol, base, q))
       || q.comparable === false || q.delisting || (q.delistingAt ?? 0) > 0
       || !q.historyIdentity || q.contractKind === 'quanto'
       || !matchesVenueSettlement(venue, q)) return null;

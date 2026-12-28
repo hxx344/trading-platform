@@ -668,8 +668,15 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       }
       const bySymbol = await readCatalog(signal);
       const positions: NativePositionRow[] = matched.map(({ rawSymbol, ...row }) => {
-        if (rawSymbol === BINANCE_PEPE) return pepePosition(row, parseInstrument(bySymbol, PEPE_SYMBOL));
-        if (rawSymbol === PEPE_SYMBOL) throw new ShapeError('Binance PEPE 持仓合约名称冲突');
+        if (rawSymbol === BINANCE_PEPE || rawSymbol === PEPE_SYMBOL) {
+          if (rawSymbol === BINANCE_PEPE) {
+            try { return pepePosition(row, parseInstrument(bySymbol, PEPE_SYMBOL)); }
+            catch { /* 保留原始份数。单独读取该合约时仍要求核验成功。 */ }
+          }
+          // ADL 仍按 PEPE 查找占位行，遇到不可交易的腿立即撤下该组基线，不能当成零仓。
+          return { ...row, symbol: PEPE_SYMBOL, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4),
+            assetClass: 'other', tradableNative: false };
+        }
         const candidates = bySymbol.get(rawSymbol) ?? [];
         const rawMeta = candidates.length === 1 && candidates[0] && typeof candidates[0] === 'object' && !Array.isArray(candidates[0])
           ? candidates[0] as Record<string, unknown>

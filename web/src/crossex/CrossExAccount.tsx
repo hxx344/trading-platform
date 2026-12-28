@@ -1,4 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
@@ -561,6 +562,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             </tr>;
           })}{extraSymbols.map(sym => {
             const parsed = parseSymbolInfo(sym);
+            const priceDigits = sym === BN_PEPE_CONTRACT || sym === OK_PEPE_CONTRACT ? 12 : 6;
             const posQty = accountPosFor(account, sym);
             const ownedQty = ownedMap[sym] ?? '0';
             const mismatch = !new Decimal(posQty).eq(ownedQty);
@@ -583,8 +585,8 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
               <td>{lev}×</td>
               <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!isLegacyPair && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
               <td>
-                {leg.entryPrice ? formatDecimal(leg.entryPrice, 6) : '—'}
-                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, 6)}</small> : null}
+                {leg.entryPrice ? formatDecimal(leg.entryPrice, priceDigits) : '—'}
+                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, priceDigits)}</small> : null}
               </td>
               <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
               <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
@@ -596,7 +598,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
                     ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
                     : null}
               </td>
-              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
+              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, priceDigits) : '—'}</td>
               <td>{view?.rate ?? '—'}{view && <small className="cx-cell-note">
                 {view.period && view.period + ' · '}{view.continuous ? '连续结算' : view.next ? stamp(view.next) : '—'}
               </small>}</td>

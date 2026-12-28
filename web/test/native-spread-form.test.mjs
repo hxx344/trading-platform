@@ -243,6 +243,14 @@ test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永�
   }), '#/native-spread/WIFUSDT/variational/okx');
   assert.equal(varScreenerNativeHref({ ...baseItem, fundingIntervalS: null }), '#/native-spread/KAITOUSDT/variational/okx');
   assert.equal(varScreenerNativeHref(baseItem, 'kraken'), null);
+  const pepe = { ...baseItem, symbol: 'PEPE', externalFunding: [
+    { ...baseItem.externalFunding[0], symbol: '1000PEPEUSDT', annualized: -3 },
+    { ...baseItem.externalFunding[1], symbol: 'PEPE-USDT-SWAP' },
+  ] };
+  assert.equal(varScreenerNativeHref(pepe), '#/native-spread/PEPEUSDT/variational/okx');
+  assert.equal(varScreenerNativeHref(pepe, 'binance'), null);
+  assert.equal(varScreenerNativeHref({ ...pepe, externalFunding: [] }), null);
+  assert.equal(varScreenerNativeHref({ ...pepe, externalFunding: pepe.externalFunding.slice(0, 1) }), null);
   assert.equal(varScreenerNativeHref({
     ...baseItem,
     externalFunding: [{ venue: 'gate', symbol: 'KAITO_USDT', annualized: 0.5, rate: 0.0005, intervalHours: 8, nextAt: null }],

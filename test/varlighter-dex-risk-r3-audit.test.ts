@@ -2545,10 +2545,16 @@ test('#114 P0: clearLiveAttention 对 pending_reconcile 待核单强制远端 0 
         (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'order_still_active',
       );
 
-      // (4d) 恢复完整 0 成交证明后，clearLiveAttention 放行：缩放底仓至 2.50，且将 ord2 原子归档为 canceled 移出活跃队列！
+      // (4d) 完整零成交只证明原号未成交。实仓超出已知归属时不能借人工解除认领同向外仓。
       fillsWindowImpl = async () => ({ fills: [], complete: true, truncated: false, pages: 1, error: null });
+      await assert.rejects(mk.clearLiveAttention(pairKey), { code: 'unhedged_position' });
+      assert.equal(mk.positions()[0]?.qty, ordBase.qty);
+      assert.ok(mk.view({ touch: false }).liveStatus?.attentionPairs.includes(pairKey));
+      const reducedBase = Number((ordBase.qty - 0.5).toFixed(2));
+      slowPosQty = dir * reducedBase;
+      hedgePosQty = -slowPosQty;
       await mk.clearLiveAttention(pairKey);
-      assert.equal(mk.positions()[0]?.qty, targetScaledQty);
+      assert.equal(mk.positions()[0]?.qty, reducedBase);
       assert.equal(mk.view({ touch: false }).activeOrders.length, 0, '解除关注后该配对活跃队列必须 100% 清空归档');
       assert.equal(mk.view({ touch: false }).recentOrders[0]?.status, 'canceled');
 

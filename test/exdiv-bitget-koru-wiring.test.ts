@@ -478,14 +478,20 @@ test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓
     assert.doesNotMatch(JSON.stringify(report), /90120088|ek10123456789/);
     assert.deepEqual(readFileSync(file), before);
     assert.deepEqual(readdirSync(dir), [legacyName]);
+    for (const conflict of [{ jobId: 'job2' }, { remoteOrdId: '999' }]) {
+      const changed = new DatabaseSync(file);
+      try { changed.prepare('UPDATE orders SET json=?').run(JSON.stringify({ ...order, ...conflict })); }
+      finally { changed.close(); }
+      assert.match(auditLegacyOkx(dir, [evidence]).orders[0]!.gaps.join(), /任务归属/);
+    }
     const old = new DatabaseSync(file);
     try {
-      old.prepare('UPDATE orders SET json=?').run(JSON.stringify({ ...order, jobId: 'job2', remoteOrdId: '999',
+      old.prepare('UPDATE orders SET json=?').run(JSON.stringify({ ...order,
         filledSz: '0', bookedFilledSz: '0', fee: '0', bookedFee: '0' }));
     } finally { old.close(); }
     const overwritten = auditLegacyOkx(dir, [{ ...evidence, filledSz: '0', fee: '0', fills: [] }]);
     assert.match(overwritten.orders[0]!.gaps.join(), /旧单已见/);
-    assert.match(overwritten.orders[0]!.gaps.join(), /任务归属/);
+    assert.doesNotMatch(overwritten.orders[0]!.gaps.join(), /任务归属/);
     writeFileSync(file + '-wal', 'pending');
     assert.throws(() => auditLegacyOkx(dir), /完整可读/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

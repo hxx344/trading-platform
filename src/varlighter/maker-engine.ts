@@ -2132,7 +2132,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         addPositionHedgeShardQty(createdPos, hedgeAccountIndex, rem, LIVE_FILL_DECIMALS);
         livePositionsByPair.set(managed.record.pairKey, createdPos);
         liveState.entryEvidence = (liveState.entryEvidence ?? []).filter(e =>
-          e.pairKey !== createdPos.pairKey && livePositionsByPair.get(e.pairKey)?.id === e.positionId);
+          e.pairKey !== createdPos.pairKey && (livePositionsByPair.get(e.pairKey)?.id === e.positionId || liveState.attentionByPair[e.pairKey]));
         liveState.entryEvidence.push({
           pairKey: createdPos.pairKey, positionId: createdPos.id, orderId: managed.record.id,
           accountId: managed.slowAccountId, hedgeAccountId: managed.hedgeAccountId, at: managed.firstSlowFillAt ?? 0,
@@ -3655,6 +3655,20 @@ export function createMakerEngine(options: MakerEngineOptions) {
           if (!res?.complete || res.truncated || res.error !== null) historyComplete = false;
           if (!res) continue;
           await replaySlowFillWindow(res, revisions, venue);
+          // 较早的已结原号单独读成交时间段，不能扩大全账户 ADL 和活动单的重放范围。
+          for (const e of liveState.entryEvidence ?? []) {
+            const order = e.pendingCost;
+            const pos = livePositionsByPair.get(e.pairKey);
+            if (!order || order.slowVenue !== venue || order.record.createdAt >= earliestOrderAt || !order.record.doneAt
+              || !pos || pos.id !== e.positionId || !matchesEntryAccount(pos) || pos.attentionReason
+              || Math.abs(pos.qty - order.hedgedQty) > QTY_EPS || closed) continue;
+            const saved = await options.live.fetchSlowFillsWindow({
+              venue, startTime: Math.max(0, order.record.createdAt - 5_000), endTime: order.record.doneAt + 5_000,
+              knownOwnCloids: new Set([order.cloid]), signal: liveSignalFor(),
+            }).catch(() => null);
+            if (closed || !saved?.complete || saved.truncated || saved.error || !matchesEntryAccount(pos)) continue;
+            for (const fill of saved.fills) if (!fill.isAdl && belongsToSlowOrder(order, fill)) updateArchivedCost(fill);
+          }
           if ([...revisions.keys()].some(o => o.pendingOpeningAdls?.length)) historyComplete = false;
         }
       }
@@ -5633,6 +5647,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     const out = new Set<string>();
     for (const cloid of liveOrdersByCloid.keys()) out.add(cloid);
     for (const cloid of settledByCloid.keys()) out.add(cloid);
+    for (const e of liveState.entryEvidence ?? []) if (e.pendingCost) out.add(e.pendingCost.cloid);
     return out;
   }
 
@@ -6213,8 +6228,8 @@ export function createMakerEngine(options: MakerEngineOptions) {
             || accountIdOf(i.hedgeVenue) !== i.basis.hedgeAccountId))) {
             throw new VarLighterError(409, 'account_changed', '减险账户已变化，请按原账户核实');
           }
-          if (reduction && !flat && curPos && Math.abs(pairSlowSigned) > Math.min(curPos.qty, curPos.hedgedQty ?? curPos.qty) + QTY_EPS) {
-            throw new VarLighterError(409, 'unhedged_position', '实仓尚未反映已知减仓，禁止用旧仓位增加归属');
+          if (!flat && curPos && Math.abs(pairSlowSigned) > Math.min(curPos.qty, curPos.hedgedQty ?? curPos.qty) + QTY_EPS) {
+            throw new VarLighterError(409, 'unhedged_position', '实仓超过原号已证实的数量，禁止增加归属');
           }
           const clearAt = now();
           // 这次人工授权仅适用于上述现场。候选结果只提交一次，写入失败不进入后台补写。
@@ -6232,6 +6247,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
           }
           const aligned = manual.positions.find(p => p.pairKey === pairKey);
           if (flat) {
+            manual.entryEvidence = manual.entryEvidence?.filter(e => e.pairKey !== pairKey);
             manual.positions = manual.positions.filter(p => p.pairKey !== pairKey);
           } else if (aligned) {
             const alignedQty = Math.abs(pairSlowSigned);
@@ -6278,6 +6294,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
               previous.ref.note = inc.note;
             }
           }
+          if (flat) liveState.entryEvidence = manual.entryEvidence;
           if (curPos && flat) {
             livePositionsByPair.delete(pairKey);
             liveEmergencyRetries.delete(curPos.id);

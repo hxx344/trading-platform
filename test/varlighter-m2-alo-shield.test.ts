@@ -843,7 +843,7 @@ describe('M2 Maker 待核下界', () => {
     return { release, waiting, wait: async () => { started(); await gate; } };
   }
 
-  for (const scenario of ['重读失败', '恢复', '换户', '撤销', '换向', '持续危险', '全池危险', '统一转分账', '全池转分账'] as const) {
+  for (const scenario of ['重读失败', '恢复', '换户', '撤销', '换向', '持续危险', '全池危险', '统一转分账', '全池转分账', '空仓转分账'] as const) {
     test('#300 逐仓复核 ' + scenario + '，二读完成前审计不能触发 M2 平仓', async () => {
       const accounts = { entropy: { address: '0x' + '1'.repeat(40) }, lighter: { accountIndex: 101 } };
       const rig = createLiveTestRig({ accountIdOf: v => accountHashOf(v, accounts) });
@@ -861,7 +861,7 @@ describe('M2 Maker 待核下界', () => {
           readAccount: venue => ({ at: rig.now(), error: null, snapshot: {
             accountMode: shared ? (switched && venue === 'entropy' ? 'default' : 'unifiedAccount') : undefined,
             collateral: 1000, equity: 1000, marginUsed: pool ? 800 : 200, available: pool ? 200 : 800,
-            positions: venue === 'xyz' ? [] : [{ symbol: 'io:NVDA', size, valueUsd: 100, liquidationPrice, marginMode: pool ? 'cross' : 'isolated' }],
+            positions: venue === 'xyz' || (switched && scenario === '空仓转分账') ? [] : [{ symbol: 'io:NVDA', size, valueUsd: 100, liquidationPrice, marginMode: pool ? 'cross' : 'isolated' }],
           } }),
           makerTargets: rig.engine.guardianTargets, openPositions: () => [], requestClosePosition: () => false,
           refreshAccounts: async () => {}, onAuditEvent: e => { audit.push(e.kind); },
@@ -889,7 +889,15 @@ describe('M2 Maker 待核下界', () => {
           await run();
           await run();
         }
-        const allowed = scenario === '持续危险' || (pool && !shared);
+        if (scenario === '空仓转分账') {
+          assert.equal(audit.includes('recovered'), false);
+          assert.equal(rig.slowIocCalls.length, 0);
+          switched = false;
+          liquidationPrice = 88;
+          await run();
+          assert.equal(guardian.canSendOrder(cfg, 'entropy').allowed, false);
+        }
+        const allowed = scenario === '持续危险' || (pool && !shared) || scenario === '空仓转分账';
         assert.deepEqual(rig.slowIocCalls.map(c => c.order.reduceOnly), allowed ? [true] : []);
         assert.deepEqual(rig.hedgeIocCalls.slice(1).map(c => c.order.reduceOnly), allowed ? [true] : []);
       } finally { gate.release(); rig.cleanup(); }
@@ -1005,6 +1013,46 @@ describe('M2 Maker 待核下界', () => {
       } finally { rig.cleanup(); }
     });
   }
+
+  test('#298 其他配对新建仓后保留已平待复查的归属，重启仍能核查解除', async () => {
+    const rig = createLiveTestRig({ hedgeAccountIndices: () => [101], accountIdOf: v => 'owner-' + v });
+    const oldPair = 'lighter:BTC|hl:BTC';
+    let engine: Rig['engine'] | undefined;
+    try {
+      rig.engine.close();
+      rig.store.setState(MAKER_LIVE_STATE_KEY, {
+        orders: [], positions: [], attentionByPair: { [oldPair]: '原号已核清，双腿待复查' },
+        entryEvidence: [{ pairKey: oldPair, positionId: 'closed', orderId: 'old', at: rig.now(),
+          accountId: 'owner-hl', hedgeAccountId: 'owner-lighter' }],
+      }, rig.now());
+      engine = rig.buildEngine();
+      engine.rebuildCandidates();
+      await open({ ...rig, engine });
+      assert.ok(snapshot(rig).attentionByPair[oldPair]);
+      engine.close();
+      engine = rig.buildEngine();
+      await engine.clearLiveAttention(oldPair);
+      assert.equal(snapshot(rig).attentionByPair[oldPair], undefined);
+      assert.equal(snapshot(rig).positions[0]?.qty, 1);
+    } finally { engine?.close(); rig.cleanup(); }
+  });
+
+  test('#301 多分片快腿 ADL 缺来源子号，只留待核，不扣已证实归属', async () => {
+    const rig = createLiveTestRig({
+      hedgeAccountIndices: () => [101, 102],
+      hedgeTraders: { lighter: { boundAccountOf: () => 101,
+        async place(o) { return { kind: 'done', filledQty: o.qty, avgPrice: 201, note: '101 成交' }; } } },
+    });
+    try {
+      await open(rig);
+      await counterpartyAdl(rig, 0.4);
+      const state = snapshot(rig);
+      assert.equal(state.positions[0]?.hedgedQty, 1);
+      assert.deepEqual(state.positions[0]?.hedgeShardQtys, { 101: 1 });
+      assert.equal(state.adlIncidents[0]?.status, 'manual_review');
+      assert.equal(rig.slowIocCalls.length, 0);
+    } finally { rig.cleanup(); }
+  });
 
   for (const slow of [true, false]) for (const qty of [0.004, 0.006, 0.010, 0.016]) {
     test('#301 ' + (slow ? '慢腿' : '快腿') + '被动 ' + qty + ' 原量入账，向下对齐，重启重复不多扣', async () => {
@@ -1739,8 +1787,13 @@ describe('M2 Maker 待核下界', () => {
         assert.equal(rig.engine.guardianTargets().length, 2);
         if (replay) {
           rig.engine.close();
+          rig.advanceClock(120_000);
           reboot = rig.buildEngine();
-          rig.setFetchFillsImpl(async () => ({ fills: [detail, detail], complete: true, truncated: false, pages: 1, error: null }));
+          rig.setFetchFillsImpl(async req => ({
+            fills: req.knownOwnCloids.has(detail.cloid!) && req.startTime <= detail.time && req.endTime >= detail.time
+              ? [detail, detail, adlFill(rig)] : [],
+            complete: true, truncated: false, pages: 1, error: null,
+          }));
           await reboot.reconcileLive();
         } else {
           await rig.engine.onHlUserFill(detail);
@@ -3139,14 +3192,16 @@ describe('M2 Maker 待核下界', () => {
     });
   }
 
-  test('#298 查无次数有界，过期与相抵净仓不能换号，人工仅按原号核查', async () => {
+  for (const multi of [true, false]) test('#298 查无次数有界，人工仅按原号核查，拒绝' + (multi ? '跨片相抵' : '单号外仓'), async () => {
+    const queried: number[] = [];
     let queries = 0, sends = 0, done = false;
     const rig = createLiveTestRig({
-      hedgeAccountIndices: () => [101, 102], readHedgeShardPositions: async () => ({ 101: -0.4, 102: 0.4 }),
+      hedgeAccountIndices: () => multi ? [101, 102] : [101], readHedgeShardPositions: async () => ({ 101: -0.4, 102: 0.4 }),
       hedgeTraders: { lighter: {
         boundAccountOf: () => 101,
         async place() { sends++; return { kind: 'unknown', reason: '超时' }; },
-        async resolve() {
+        async resolve(o) {
+          queried.push(o.clientId);
           queries++;
           return done ? { kind: 'done', filledQty: 0.4, avgPrice: 201, note: '晚到终态' } : { kind: 'absent', reason: '暂查无' };
         },
@@ -3163,7 +3218,13 @@ describe('M2 Maker 待核下界', () => {
       done = true;
       await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'inflight_hedge_unverified' });
       assert.equal(rig.engine.positions()[0]?.qty, 0.4);
-      await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: 'hedge_shard_unverified' });
+      if (!multi) {
+        rig.setReadSlowPosImpl(async () => ({ qty: 1, at: rig.now() }));
+        rig.setReadHedgePosImpl(async () => ({ qty: -1, at: rig.now() }));
+      }
+      await assert.rejects(rig.engine.clearLiveAttention(pairKey), { code: multi ? 'hedge_shard_unverified' : 'unhedged_position' });
+      assert.deepEqual([...new Set(queried)], [original]);
+      assert.equal(rig.engine.positions()[0]?.qty, 0.4);
       assert.ok(rig.engine.liveOccupancy().length);
       assert.equal(queries, 17);
       assert.equal(sends, 1);

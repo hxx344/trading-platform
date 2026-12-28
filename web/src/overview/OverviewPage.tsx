@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import {
   Activity,
   BellRing,
@@ -73,7 +74,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
   });
   const { data, status, error, refresh } = res;
 
-  const [abnormalOnly, setAbnormalOnly] = useState(false);
+  const [{ abnormalOnly }, changeFilters] = useListFilters('overview.strategies', { abnormalOnly: false });
   const prevNonceRef = useRef(refreshNonce);
 
   // GET /api/risk/l205 只在 overview.l205 未内置（补冲突摘要）或展开额度表单时读取，两处共用一份；404/403 后停读，不重复刷屏。
@@ -377,7 +378,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               className="ov-filter-btn"
               data-overview-abnormal-filter=""
               aria-pressed={abnormalOnly}
-              onClick={() => setAbnormalOnly(prev => !prev)}
+              onClick={() => changeFilters({ abnormalOnly: !abnormalOnly })}
             >
               仅看异常（{abnormalStrategyCount}）
             </button>

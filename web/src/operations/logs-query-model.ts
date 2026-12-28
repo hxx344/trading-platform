@@ -71,6 +71,16 @@ export function parseLocalDateTimeMs(raw: string): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
 }
 
+/** 自定义区间必须是本机时间输入框能展示的有效值，倒置时整个区间回落。 */
+export function savedLogRange(from: string, to: string) {
+  const fromMs = parseLocalDateTimeMs(from);
+  const toMs = parseLocalDateTimeMs(to);
+  const local = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?$/;
+  if ((!from && !to) || (from && (!local.test(from) || fromMs === null))
+    || (to && (!local.test(to) || toMs === null)) || (fromMs !== null && toMs !== null && fromMs > toMs)) return null;
+  return { fromMs, toMs };
+}
+
 export function windowSpanMs(preset: LogWindowPreset): number | null {
   const found = LOG_WINDOW_PRESETS.find(([key]) => key === preset);
   return found ? found[2] : null;

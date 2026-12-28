@@ -1,5 +1,6 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
-import { lazy, Suspense, useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import { analyzeCrossExHistory } from '../../../src/crossex/history.ts';
 import { isMakerMode, type State } from '../../../src/crossex/types.ts';
 import { canReadOpeningHistory } from '../../../src/crossex/pair.ts';
@@ -11,7 +12,7 @@ import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
 const CrossExAllTrades = lazy(() => import('./CrossExAllTrades.tsx').then(m => ({ default: m.CrossExAllTrades })));
 
 export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpired: () => void }) {
-  const [tab, setTab] = useState<'open' | 'orders' | 'trades' | 'all'>('open');
+  const [{ tab }, changeHistory] = useListFilters('crossex.history', { tab: ['open', 'orders', 'trades', 'all'] });
   const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交', all: '全部成交' };
   const unloaded = state.historyLoaded === false;
   const hasCachedHistory = Boolean(state.historyError && (state.orders.length || state.trades.length));
@@ -32,11 +33,11 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
   const s = analysis?.summary;
   const limitText = s && recentHistoryLimitText(s);
-  const showAll = () => setTab('all');
+  const showAll = () => changeHistory({ tab: 'all' });
 
   return <div className="panel-body">
     <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
-      <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+      <button key={key} type="button" aria-pressed={tab === key} onClick={() => changeHistory({ tab: key })}>{labels[key]}</button>)}</div>
     {tab === 'trades' && state.job && canReadOpeningHistory(state.job) && <div className="cx-line">
       <span>近期成交仅展示账户最近 100 条。本次开仓会按原单自动补查。</span>
       <button type="button" className="button secondary" onClick={() => {

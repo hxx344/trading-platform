@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Book } from '../../../src/crossex/market.ts';
 import { PRICE_HOUR_MS, priceHistoryIsStale, type PriceHistoryDays } from '../../../src/vendor/perpetual-price-history.ts';
@@ -11,7 +12,6 @@ import { formatDecimal, VENUE } from './crossex-form.ts';
 import { hourlySpread, LIVE_WINDOW, readSpreadHistory, recordSpread, spreadUnit, type spreadPair, type SpreadPoint, type Trail } from './spread-series.ts';
 
 type Pair = NonNullable<ReturnType<typeof spreadPair>>;
-type Range = 0 | PriceHistoryDays;
 const ranges = [0, 3, 7, 30] as const;
 const liveLines: PlotLayer[] = [
   { kind: 'line', key: 'open', color: 'var(--info)', width: 2, active: true },
@@ -127,8 +127,7 @@ function sameSpreadPoint(a?: SpreadPoint, b?: SpreadPoint): boolean {
 export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
   pair: Pair; a: Book | null; b: Book | null; now: number; paused: boolean; onExpired: () => void;
 }) {
-  const [days, setDays] = useState<Range>(0);
-  const [byPrice, setByPrice] = useState(false);
+  const [{ days, byPrice }, changeChart] = useListFilters('crossex.spread', { days: ranges, byPrice: false });
   const [trail, setTrail] = useState<Trail>({ rows: EMPTY_SPREAD_ROWS, gap: true });
   const trailRef = useRef<Trail>(trail);
   const seenRef = useRef<{ seenA?: number; seenB?: number }>({});
@@ -166,13 +165,13 @@ export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b,
   return <section className="cx-trend" aria-label="双腿价差走势">
     <div className="cx-line"><h3>{raw ? '中间价差' : '价差走势'}</h3>
       {history && <div role="group" aria-label="价差时间范围" className="cx-seg">
-        {ranges.map(n => <button type="button" key={n} aria-pressed={days === n} onClick={() => setDays(n)}>{n ? n + ' 天' : '实时'}</button>)}
+        {ranges.map(n => <button type="button" key={n} aria-pressed={days === n} onClick={() => changeChart({ days: n })}>{n ? n + ' 天' : '实时'}</button>)}
       </div>}
     </div>
     <div className="cx-line"><span>{label}</span>
       {history && <div role="group" aria-label="价差单位" className="cx-seg">
-        <button type="button" aria-pressed={!byPrice} onClick={() => setByPrice(false)}>bp</button>
-        <button type="button" aria-pressed={byPrice} onClick={() => setByPrice(true)}>{first.quote}</button>
+        <button type="button" aria-pressed={!byPrice} onClick={() => changeChart({ byPrice: false })}>bp</button>
+        <button type="button" aria-pressed={byPrice} onClick={() => changeChart({ byPrice: true })}>{first.quote}</button>
       </div>}</div>
     {history && days ? <Hourly key={days} pair={history} quote={first.quote} label={label} days={days} now={now} onExpired={onExpired} unit={unit} /> : <>
       <div className="cx-line">{raw ? <b>{signed(current?.difference, first.quote)}</b> : <div className="cx-trend-key">

@@ -1,10 +1,11 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LineChart, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { stamp } from '../labels.ts';
 import { useCoarseNow, useLiveResource, type LiveResource } from '../use-live-resource.ts';
 import {
-  GC_VIEWS, runtimeSeries, type GcView,
+  GC_VIEWS, runtimeSeries,
   MEMORY_VIEWS,
   METRICS_RANGE_OPTIONS,
   buildChartGeometry,
@@ -14,10 +15,8 @@ import {
   memorySeries,
   metricsHistoryPath,
   nearestPointIndex,
-  type MemoryView,
   type MetricsHistoryPayload,
   type MetricsPointView,
-  type MetricsRange,
   type SeriesDescriptor,
   type SqliteFileChange,
 } from './metrics-trend-model.ts';
@@ -180,7 +179,7 @@ type Latest = NonNullable<MetricsHistoryPayload['latest']>;
 
 function SqliteFiles({ latest }: { latest: Latest }) {
   const report = latest.sqliteByFile;
-  const [sort, setSort] = useState<'growthBytes' | 'endBytes'>('growthBytes');
+  const [{ sort }, changeSort] = useListFilters('status.sqlite', { sort: ['growthBytes', 'endBytes'] });
   const rows = useMemo(() => {
     const entries: SqliteFileChange[] = report?.rows ?? latest.sqliteTop.map(file => ({
       name: file.name, startBytes: null, endBytes: file.bytes, growthBytes: null,
@@ -207,7 +206,7 @@ function SqliteFiles({ latest }: { latest: Latest }) {
           <th className="num metrics-start">起始</th>
           {(['endBytes', 'growthBytes'] as const).map(key => (
             <th className="num" key={key} aria-sort={sort === key ? 'descending' : 'none'}>
-              <button type="button" onClick={() => setSort(key)}>
+              <button type="button" onClick={() => changeSort({ sort: key })}>
                 {key === 'endBytes' ? '最新占用' : '区间净增'}{sort === key ? ' ↓' : ''}
               </button>
             </th>
@@ -259,10 +258,11 @@ function SampleStatus({ live }: { live: LiveResource<MetricsHistoryPayload> }) {
 }
 
 export function MetricsTrendPanel({ onExpired, refreshSeq = 0 }: { onExpired: () => void; refreshSeq?: number }) {
-  const [range, setRange] = useState<MetricsRange>('24h');
-  const [memory, setMemory] = useState<MemoryView>('exec');
+  const [{ range, memory, gc }, changeTrend] = useListFilters('status.metrics', {
+    range: ['24h', '1h', '6h', '7d'], memory: ['exec', ...MEMORY_VIEWS.map(([key]) => key)],
+    gc: ['gcPct', ...GC_VIEWS.map(([key]) => key)],
+  });
   const series = useMemo(() => memorySeries(memory), [memory]);
-  const [gc, setGc] = useState<GcView>('gcPct');
   const gcSeries = useMemo(() => runtimeSeries(gc), [gc]);
   const path = metricsHistoryPath(range);
   const live = useLiveResource<MetricsHistoryPayload>(path, { intervalMs: REFRESH_MS, onExpired });
@@ -286,7 +286,7 @@ export function MetricsTrendPanel({ onExpired, refreshSeq = 0 }: { onExpired: ()
             data-slot="button"
             aria-pressed={value === range}
             data-metrics-range={value}
-            onClick={() => setRange(value)}
+            onClick={() => changeTrend({ range: value })}
           >
             {label}
           </button>
@@ -363,7 +363,7 @@ export function MetricsTrendPanel({ onExpired, refreshSeq = 0 }: { onExpired: ()
                   {...chart} series={gcSeries} minFloor={1} testId="gc"
                   controls={<div className="account-controls" role="group" aria-label="垃圾回收指标">
                     {GC_VIEWS.map(([key, label]) => (
-                      <button className="button secondary" key={key} type="button" aria-pressed={gc === key} onClick={() => setGc(key)}>{label}</button>
+                      <button className="button secondary" key={key} type="button" aria-pressed={gc === key} onClick={() => changeTrend({ gc: key })}>{label}</button>
                     ))}
                   </div>}
                   note={gc === 'gcPct' ? '主线程 GC 耗时占采样时长的比例，合并时取峰值。后台线程 CPU 另计。'
@@ -373,7 +373,7 @@ export function MetricsTrendPanel({ onExpired, refreshSeq = 0 }: { onExpired: ()
                 <TrendCard title="进程内存" unit="MiB" {...chart} series={series} minFloor={64} testId="rss"
                   controls={<div className="account-controls" role="group" aria-label="内存对照进程">
                     {MEMORY_VIEWS.map(([key, label]) => (
-                      <button className="button secondary" key={key} type="button" aria-pressed={memory === key} onClick={() => setMemory(key)}>{label}</button>
+                      <button className="button secondary" key={key} type="button" aria-pressed={memory === key} onClick={() => changeTrend({ memory: key })}>{label}</button>
                     ))}
                   </div>}
                   note={memory === 'all' ? '各进程常驻内存，选择单个进程可对照 JS 堆。' : 'RSS 包含工作线程，虚线为主线程已用 JS 堆。'}

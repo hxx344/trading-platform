@@ -4,6 +4,7 @@
 // - ParaSwap V6.2 / Pendle V4 实时比价（附 Direct 只读参考基准）+ 单块原子执行控制 + 策略参数乐观锁表单（L089）
 // - 活动持仓处置、UnlockReceipt 3–20 天只读凭证追踪表与单块交易/多 Builder 回执表 + 历史分页
 // 严守 docs/frontend.md：禁止内联样式、禁止脚本与外链图标，全部沿用 tokens.css 与 .aster-desk .apyx-* 体系。
+import { useListFilters } from './shared/use-list-filters.ts';
 import {
   AlertTriangle,
   ChevronDown,
@@ -231,7 +232,7 @@ export function ApyxFlashLoopTab({
   const trackLoadingRef = useRef(false);
 
   // 历史记录按需加载
-  const [historyMode, setHistoryMode] = useState<'all' | FlashLoopMode>('all');
+  const [{ historyMode }, changeHistory] = useListFilters('apyx.flashHistory', { historyMode: ['all', 'live', 'observe'] });
   const [historyData, setHistoryData] = useState<FlashLoopHistoryView | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -3226,7 +3227,7 @@ export function ApyxFlashLoopTab({
                 aria-selected={historyMode === m}
                 className={`apyx-seg-btn${historyMode === m ? ' active' : ''}`}
                 onClick={() => {
-                  setHistoryMode(m);
+                  changeHistory({ historyMode: m });
                   void loadHistory(m);
                 }}
               >

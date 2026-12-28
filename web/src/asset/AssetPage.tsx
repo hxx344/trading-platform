@@ -4,6 +4,7 @@
 // ledger (A-2, docs/asset.md); the sync and the connections view are A-3 (AssetConnections.tsx); the workbook import
 // dialog is A-6 (AssetImport.tsx, opened from the example-data notice); dialogs became panels opened in place; the toasts
 // are a status line under the alerts.
+import { useListFilters } from '../shared/use-list-filters.ts';
 import './asset.css';
 import { Check, ChevronRight, Eye, Info, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -13,7 +14,7 @@ import { newRequestId } from '../shared/request-ids.ts';
 import { StatePanel } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
-import { AssetChange, AssetPerformance, AssetTrend, selectedTrend, type AssetRange } from './AssetTrend.tsx';
+import { AssetChange, AssetPerformance, AssetTrend, selectedTrend } from './AssetTrend.tsx';
 import { AssetComposition } from './AssetComposition.tsx';
 import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, pendingText, type CardExchange } from './asset-connection-form.ts';
 import { startRefreshLoop } from './asset-refresh-loop.ts';
@@ -77,7 +78,7 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
   const matched = generation && history.data?.generation === generation && history.data.imported && ledger.data?.ledger && history.data.importedAt === ledger.data.importedAt
     && history.data.dataKind === ledger.data.ledger.dataKind ? history.data : null;
   const withdrawals = useLiveResource<AssetWithdrawalsView>('/api/asset/withdrawals', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view === 'withdrawals', onExpired });
-  const [range, setRange] = useState<AssetRange>(90);
+  const [{ range }, changeTrend] = useListFilters('asset.trend', { range: [90, 7, 30, 'all'] });
   const [showSource, setShowSource] = useState(false);
   const trend = useMemo(() => selectedTrend(matched, range), [matched, range]);
   const version = state.data?.generation ?? '';
@@ -208,7 +209,7 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
       {!data?.ledger || !data.summary ? (ledgerError ? <StatePanel kind="error" title="读取资产明细失败" detail={ledgerError} /> : <StatePanel kind="loading" title="加载中…" />)
         : <Fragment key={generation + '/' + data.ledger.dataKind}>
           {view !== 'overview' ? example : null}
-          {view === 'overview' ? <Overview data={data as LoadedLedger} now={now} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
+          {view === 'overview' ? <Overview data={data as LoadedLedger} now={now} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={range => changeTrend({ range })} onHistory={goHistory} />
               : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onShield={goShield} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History key={matched?.generation ?? 'waiting'} history={matched} error={historyError} onMismatch={onWritten} />
             : view === 'withdrawals' ? <Withdrawals key={withdrawalView?.generation ?? 'waiting'} view={withdrawalView} today={data.today} error={readFailure(withdrawals) ?? (withdrawals.data && !withdrawalView ? '账本已变更，等待匹配的出金记录。' : null)} writer={writer} />
@@ -387,7 +388,9 @@ function CultivationBar({ cny, partial }: { cny: number; partial: boolean }) {
 }
 
 function Overview({ data, now, history, chart, version, example, writer, onWithdrawals, onShield, onConnect, onExpired }: { data: LoadedLedger; now: number; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onShield: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
-  const [filter, setFilter] = useState<Filter>('all');
+  const [saved, changeTable] = useListFilters('asset.rows', { filter: ['all', 'auto', 'manual'] });
+  const [showDetails, setShowDetails] = useState(false);
+  const filter = showDetails ? 'all' : saved.filter;
   const [editing, setEditing] = useState<string | null>(null), [fxOpen, setFxOpen] = useState(false);
   // The original row: the table shows recorded withdrawals merged in, the edit changes what the ledger stores.
   const edited = editing ? data.ledger.assets.find(row => row.id === editing) ?? null : null;
@@ -404,7 +407,7 @@ function Overview({ data, now, history, chart, version, example, writer, onWithd
   );
   const details = useRef<HTMLElement>(null);
   const openDetails = useCallback(() => {
-    setFilter('all');
+    setShowDetails(true);
     details.current?.focus({ preventScroll: true });
     details.current?.scrollIntoView({ block: 'start' });
   }, []);
@@ -416,7 +419,7 @@ function Overview({ data, now, history, chart, version, example, writer, onWithd
     </div>
     <section className="panel holdings" ref={details} tabIndex={-1} aria-label="资产明细">
       <div className="holdings-heading"><h2>资产明细 <span className="count-chip">{rows.length}</span></h2>
-        <div data-slot="tabs-list" role="group" aria-label="筛选资产">{FILTERS.map(item => <button type="button" key={item.id} data-slot="tabs-trigger" data-state={filter === item.id ? 'active' : 'inactive'} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.label}</button>)}</div>
+        <div data-slot="tabs-list" role="group" aria-label="筛选资产">{FILTERS.map(item => <button type="button" key={item.id} data-slot="tabs-trigger" data-state={filter === item.id ? 'active' : 'inactive'} aria-pressed={filter === item.id} onClick={() => { setShowDetails(false); changeTable({ filter: item.id }); }}>{item.label}</button>)}</div>
         <span className="panel-h-right">单价、估值单位 USD · 北京时间</span></div>
       {edited ? <EditPanel key={edited.id} asset={edited} writer={writer} onClose={() => setEditing(null)} /> : null}
       <AssetTable assets={rows} current now={now} data={data} busy={writer.busy} onEdit={edit} />

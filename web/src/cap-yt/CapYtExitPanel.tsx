@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { useMemo, useState } from 'react';
 import { capYtExitWindow, evaluateCapYtExit, exitAllocationTiming, type ExitAssumptions } from '../../../src/cap-yt/exit.ts';
 import type { CapYtExitSample, CapYtHistoryView, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
@@ -29,7 +30,7 @@ function allocationNote(timing: ReturnType<typeof exitAllocationTiming>) {
 function ExitCurve({ current, params, end, onExpired }: {
   current: CapYtExitSample | null; params: ExitAssumptions; end: number; onExpired: () => void;
 }) {
-  const [hours, setHours] = useState(24);
+  const [{ hours }, changeWindow] = useListFilters('capYt.exitChart', { hours: [24, 168] });
   const hist = useLiveResource<CapYtHistoryView>(CAP_YT_HISTORY_PATH + '?range=7d', {
     intervalMs: CAP_YT_HISTORY_POLL_MS, timeoutMs: CAP_YT_READ_TIMEOUT_MS, parse: parseCapYtHistory, onExpired,
   });
@@ -44,9 +45,9 @@ function ExitCurve({ current, params, end, onExpired }: {
         <span className="capyt-note">1× 持平</span>
       </div>
       <div className="capyt-seg" role="group" aria-label="退出曲线区间">
-        {[24, 168].map(n => <button type="button" key={n} aria-pressed={hours === n}
+        {([24, 168] as const).map(n => <button type="button" key={n} aria-pressed={hours === n}
           className={'capyt-seg-btn' + (hours === n ? ' active' : '')}
-          onClick={() => setHours(n)}>{n === 24 ? '24 小时' : '7 天'}</button>)}
+          onClick={() => changeWindow({ hours: n })}>{n === 24 ? '24 小时' : '7 天'}</button>)}
       </div>
     </div>
     {hist.error || hist.data?.storage?.error

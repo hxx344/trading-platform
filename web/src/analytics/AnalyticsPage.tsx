@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import {
   Activity,
   BarChart3,
@@ -38,8 +39,6 @@ import {
   shortDayLabel,
   valueTone,
   type AnalyticsOverviewReport,
-  type AnalyticsRange,
-  type ExternalArbRange,
   type ModuleExecutionQualityRow,
   type PortfolioDailyPoint,
   type StrategyAttributionRow,
@@ -72,8 +71,10 @@ const DRAWDOWN_LAYERS: readonly PlotLayer[] = [
 const DRAWDOWN_REFS = [{ y: 0, color: 'var(--border)', dash: '3 4' }] as const;
 
 type SortDir = 'desc' | 'asc';
-type AttrSortKey = 'grossPnlUsd' | 'feesUsd' | 'fundingUsd' | 'slippageUsd' | 'netPnlUsd' | 'tradeCount' | 'winRate';
-type ExecSortKey = 'orderCount' | 'fillRate' | 'latencyP50Ms' | 'latencyP95Ms' | 'avgSlippageBps' | 'partialFillRate' | 'residualLegRate' | 'stuckOrderRate';
+const ATTR_SORT_KEYS = ['grossPnlUsd', 'feesUsd', 'fundingUsd', 'slippageUsd', 'netPnlUsd', 'tradeCount', 'winRate'] as const;
+const EXEC_SORT_KEYS = ['orderCount', 'fillRate', 'latencyP50Ms', 'latencyP95Ms', 'avgSlippageBps', 'partialFillRate', 'residualLegRate', 'stuckOrderRate'] as const;
+type AttrSortKey = typeof ATTR_SORT_KEYS[number];
+type ExecSortKey = typeof EXEC_SORT_KEYS[number];
 
 function compareNullableNum(a: number | null | undefined, b: number | null | undefined, dir: SortDir): number {
   const aOk = a !== null && a !== undefined && Number.isFinite(a);
@@ -135,21 +136,22 @@ function DrawdownReadout({ series, hover }: { series: readonly PortfolioDailyPoi
 }
 
 export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
-  const [range, setRange] = useState<AnalyticsRange>('30d');
-  const [extRange, setExtRange] = useState<ExternalArbRange>(range);
-  const [showAllAttr, setShowAllAttr] = useState(false);
-  const [showAllExec, setShowAllExec] = useState(false);
-  const [attrSort, setAttrSort] = useState<{ key: AttrSortKey; dir: SortDir } | null>(null);
-  const [execSort, setExecSort] = useState<{ key: ExecSortKey; dir: SortDir } | null>(null);
-  const [extTab, setExtTab] = useState<ExternalArbTab>('apyx-onchain-arb');
+  const [filters, changeFilters] = useListFilters('analytics', {
+    range: ['30d', '7d', '90d', 'all'], extRange: ['30d', '7d', '90d', '180d', '365d', 'all'],
+    extTab: ['apyx-onchain-arb', 'ant-arb', 'calibration', 'wallets'], showAllAttr: false, showAllExec: false,
+    attrKey: [null, ...ATTR_SORT_KEYS], attrDir: ['desc', 'asc'],
+    execKey: [null, ...EXEC_SORT_KEYS], execDir: ['desc', 'asc'],
+  });
+  const { range, extRange, extTab, showAllAttr, showAllExec, attrKey, attrDir, execKey, execDir } = filters;
+  const attrSort = useMemo(() => attrKey && { key: attrKey, dir: attrDir }, [attrKey, attrDir]);
+  const execSort = useMemo(() => execKey && { key: execKey, dir: execDir }, [execKey, execDir]);
   const extSectionRef = useRef<HTMLDivElement | null>(null);
   const [hover] = useState(createHoverStore);
 
   const focusExternalArb = useCallback((tab: ExternalArbTab) => {
-    setExtRange(range);
-    setExtTab(tab);
+    changeFilters({ extRange: range, extTab: tab });
     extSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, [range]);
+  }, [range, changeFilters]);
 
   const path = useMemo(() => analyticsOverviewPath(range), [range]);
   const res = useLiveResource<AnalyticsOverviewReport>(path, {
@@ -210,10 +212,10 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
   }, [data]);
 
   const toggleAttrSort = (key: AttrSortKey) => {
-    setAttrSort(prev => prev?.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+    changeFilters({ attrKey: key, attrDir: attrKey === key && attrDir === 'desc' ? 'asc' : 'desc' });
   };
   const toggleExecSort = (key: ExecSortKey) => {
-    setExecSort(prev => prev?.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+    changeFilters({ execKey: key, execDir: execKey === key && execDir === 'desc' ? 'asc' : 'desc' });
   };
   const attrAriaSort = (key: AttrSortKey): 'ascending' | 'descending' | 'none' =>
     attrSort?.key === key ? (attrSort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
@@ -266,7 +268,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
                 className={`an-range-btn${range === opt.value ? ' active' : ''}`}
                 aria-pressed={range === opt.value}
                 data-analytics-range={opt.value}
-                onClick={() => { setRange(opt.value); setExtRange(opt.value); }}
+                onClick={() => { changeFilters({ range: opt.value, extRange: opt.value }); }}
               >
                 {opt.label}
               </button>
@@ -467,7 +469,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             <button
               type="button"
               className={`an-toggle-btn${showAllAttr ? ' active' : ''}`}
-              onClick={() => setShowAllAttr(prev => !prev)}
+              onClick={() => changeFilters({ showAllAttr: !showAllAttr })}
             >
               {showAllAttr ? '仅看已启用' : `显示全部 (${attribution.modules.length})`}
             </button>
@@ -631,9 +633,9 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
       <div ref={extSectionRef}>
         <ExternalArbPanel
           range={extRange}
-          onRangeChange={setExtRange}
+          onRangeChange={extRange => changeFilters({ extRange })}
           activeTab={extTab}
-          onTabChange={setExtTab}
+          onTabChange={extTab => changeFilters({ extTab })}
           onExpired={onExpired}
           onOverviewRefresh={handleOverviewRefresh}
         />
@@ -647,7 +649,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             <button
               type="button"
               className={`an-toggle-btn${showAllExec ? ' active' : ''}`}
-              onClick={() => setShowAllExec(prev => !prev)}
+              onClick={() => changeFilters({ showAllExec: !showAllExec })}
             >
               {showAllExec ? '仅看已启用' : `显示全部 (${execution.modules.length})`}
             </button>

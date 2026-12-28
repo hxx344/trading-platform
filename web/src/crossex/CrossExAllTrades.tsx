@@ -1,7 +1,8 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { historyRowKey } from '../../../src/crossex/history.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CrossExHistoryPage, HistoryVenueFilter, HistoryView } from '../../../src/crossex/types.ts';
+import { ALL_VENUES, type CrossExHistoryPage, type HistoryVenueFilter, type HistoryView } from '../../../src/crossex/types.ts';
 import { api, ApiError } from '../api.ts';
 import { stamp } from '../labels.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
@@ -27,7 +28,6 @@ type RequestState = {
   refresh?: boolean;
   loadMore?: boolean;
 };
-const INITIAL_PAGE: RequestState = { view: 'trades', venue: 'ALL', page: 1, pageSize: 50 };
 
 export function CrossExAllTrades({
   bindingVersion,
@@ -36,11 +36,15 @@ export function CrossExAllTrades({
   bindingVersion: string;
   onExpired: () => void;
 }) {
+  const [preferences, saveFilters] = useListFilters('crossex.allTrades', {
+    view: ['trades', 'pairs', 'unmatched'], venue: ['ALL', ...ALL_VENUES], pageSize: [50, 20, 100],
+  });
+  const [initial] = useState<RequestState>(() => ({ ...preferences, page: 1 }));
   const [snapshot, setSnapshot] = useState<CrossExHistoryPage | null>(null);
   const [pending, setPending] = useState<RequestState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loading = pending !== null;
-  const { view, venue, page, pageSize } = pending ?? snapshot ?? INITIAL_PAGE;
+  const { view, venue, page, pageSize } = pending ?? snapshot ?? initial;
   // A failed request restores the previous table and its filters together.
   const data = snapshot?.view === view && snapshot.venue === venue && snapshot.pageSize === pageSize ? snapshot : null;
 
@@ -65,6 +69,8 @@ export function CrossExAllTrades({
         setError('账户连接已变化，请重新打开或刷新记录。');
         return;
       }
+      // 只记住当前绑定成功返回的条件，失败时仍沿用上次成功的表格。
+      saveFilters({ view: result.view, venue: result.venue, pageSize: result.pageSize });
       setSnapshot(result);
       setError(null);
     } catch (err) {
@@ -84,14 +90,14 @@ export function CrossExAllTrades({
     } finally {
       if (!controller.signal.aborted && seq === reqSeq.current) setPending(null);
     }
-  }, [bindingVersion]);
+  }, [bindingVersion, saveFilters]);
 
   useEffect(() => {
-    void fetchPage(INITIAL_PAGE);
+    void fetchPage(initial);
     return () => {
       controllerRef.current?.abort();
     };
-  }, [fetchPage]);
+  }, [fetchPage, initial]);
 
   const changeView = (next: HistoryView) => {
     if (next === view) return;

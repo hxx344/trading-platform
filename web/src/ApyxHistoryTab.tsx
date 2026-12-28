@@ -1,7 +1,8 @@
 // Apyx「成交记录」页签（#/apyx/history，docs/apyx.md 第 6 节）：复合游标分页与 Binance STRC 对冲明细。
+import { useListFilters } from './shared/use-list-filters.ts';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
-import type { ApyxExecMode, ApyxHedgeRecord, ApyxPositionRecord } from '../../src/apyx/exec-types.ts';
+import type { ApyxHedgeRecord, ApyxPositionRecord } from '../../src/apyx/exec-types.ts';
 import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { pageCursor, type PageCursor } from '../../src/contracts.ts';
 import { api, ApiError } from './api.ts';
@@ -16,7 +17,7 @@ interface HistoryReply {
 }
 
 export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
-  const [mode, setMode] = useState<ApyxExecMode | 'all'>('all');
+  const [{ mode }, changeHistory] = useListFilters('apyx.history', { mode: ['all', 'live', 'observe'] });
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [nextCursor, setNextCursor] = useState<PageCursor | null>(null);
   const [loading, setLoading] = useState(true);
@@ -76,7 +77,7 @@ export function ApyxHistoryTab({ onExpired }: { onExpired: () => void }) {
               role="tab"
               aria-selected={mode === m}
               className={`apyx-seg-btn${mode === m ? ' active' : ''}`}
-              onClick={() => setMode(m)}
+              onClick={() => changeHistory({ mode: m })}
             >
               {m === 'all' ? '全部' : m === 'live' ? '实盘' : '观察'}
             </button>

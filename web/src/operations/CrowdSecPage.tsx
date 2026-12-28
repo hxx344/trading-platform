@@ -1,7 +1,8 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import './crowdsec.css';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Activity, ArrowDownToLine, ListFilter, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
-import type { CrowdSecFirewall, CrowdSecSnapshot, CrowdSecView, DropCounts } from '../../../src/service/crowdsec.ts';
+import type { CrowdSecFirewall, CrowdSecSnapshot, CrowdSecView } from '../../../src/service/crowdsec.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
 import { SvgPlot } from '../svg-plot.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -24,7 +25,7 @@ function sum(values: (number | null)[]) {
 }
 
 function Trend({ firewall, sampledAt }: { firewall: CrowdSecFirewall; sampledAt: number }) {
-  const [metric, setMetric] = useState<keyof DropCounts>('packets');
+  const [{ metric }, changeMetric] = useListFilters('crowdsec.trend', { metric: ['packets', 'bytes'] });
   const start = sampledAt - 24 * HOUR;
   const rows = firewall.hours.map((row, index) => ({ ...row, time: start + (index + 0.5) * HOUR }));
   const peak = Math.max(...rows.map(row => row[metric] ?? -1));
@@ -35,7 +36,7 @@ function Trend({ firewall, sampledAt }: { firewall: CrowdSecFirewall; sampledAt:
       <h2><Activity size={16} aria-hidden />每小时拦截量</h2>
       <div role="group" className="cs-controls" aria-label="趋势指标">
         {(['packets', 'bytes'] as const).map(key => <button key={key} className={'button ' + (metric === key ? 'primary' : 'secondary')}
-          type="button" aria-pressed={metric === key} onClick={() => setMetric(key)}>{key === 'packets' ? '数据包' : '流量'}</button>)}
+          type="button" aria-pressed={metric === key} onClick={() => changeMetric({ metric: key })}>{key === 'packets' ? '数据包' : '流量'}</button>)}
       </div>
     </div>
     {peak < 0 ? <StatePanel kind="empty" title="暂无拦截计数" detail="当前时段内防火墙未上报该指标。" />
@@ -112,11 +113,13 @@ function Firewall({ data, firewall: f, now, children }: { data: CrowdSecSnapshot
 
 export function CrowdSecPage({ onExpired }: { onExpired: () => void }) {
   const { data, status, error, refresh, receivedAt } = useLiveResource<CrowdSecView>('/api/crowdsec', { intervalMs: 30_000, onExpired });
+  const [{ firewall }, changeFilters] = useListFilters('crowdsec.firewall', { firewall: '' });
   const [choice, setChoice] = useState<number>();
   const snapshot = data?.snapshot;
   const first = snapshot?.firewalls[0]?.id;
-  useEffect(() => { if (first !== undefined) setChoice(previous => previous ?? first); }, [first]);
-  const selected = snapshot?.firewalls.find(f => f.id === (choice ?? first));
+  const initial = snapshot?.firewalls.find(f => String(f.id) === firewall)?.id ?? first;
+  useEffect(() => { if (initial !== undefined) setChoice(previous => previous ?? initial); }, [initial]);
+  const selected = snapshot?.firewalls.find(f => f.id === (choice ?? initial));
   const failed = status === 'offline' || status === 'error' || !!error;
   const details = data && snapshot && <ActivityPanel data={snapshot.activity} sampledAt={snapshot.sampledAt}
     now={data.now} receivedAt={receivedAt} failed={failed || data.state === 'stale'} />;
@@ -124,7 +127,10 @@ export function CrowdSecPage({ onExpired }: { onExpired: () => void }) {
     <header className="wb-heading"><div>
       <h1>拦截统计</h1><p>CrowdSec · 近 24 小时流量与告警 · 北京时间</p>
     </div><div className="cs-controls">
-      {snapshot && first !== undefined && (snapshot.firewalls.length > 1 || !selected) && <select aria-label="防火墙组件" value={selected?.id ?? ''} onChange={event => setChoice(Number(event.target.value))}>
+      {snapshot && first !== undefined && (snapshot.firewalls.length > 1 || !selected) && <select aria-label="防火墙组件" value={selected?.id ?? ''} onChange={event => {
+        setChoice(Number(event.target.value));
+        changeFilters({ firewall: event.target.value });
+      }}>
         {!selected && <option value="" disabled>请选择防火墙</option>}
         {snapshot.firewalls.map(f => <option value={f.id} key={f.id}>防火墙 #{f.id}</option>)}
       </select>}

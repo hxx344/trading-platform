@@ -1,7 +1,8 @@
 // 资产页签（#/varlighter/accounts，docs/dexspread.md 第 75 节）：DEX 价差各实盘账户（Lighter 主网、Lighter RH、Entropy、XYZ、Entropy 剥头皮）
 // 的权益、可用余额、未实现盈亏，以及每个账户的权益走势与交易所盈亏曲线。数据来自既有的 GET /api/varlighter/accounts（第 14 节），
 // 本页只取资产与曲线，不展示成交、资金费与策略实盘明细；页面与接口都不含账户编号、地址或密钥。
-import { useEffect, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
+import { useEffect } from 'react';
 import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { api } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -11,7 +12,7 @@ import type { AccountsRefreshResult, AccountsView, VenueAccountView } from '../.
 import { AccountLineChart, Badge, Metric, stampText, useWrite } from './parts.tsx';
 import {
   ACCOUNTS_VIEW_PATH, VARLIGHTER_BASE, accountHealthBadge, age, duplicateAccountNote, equityChartPoints, formatCurrencyAmount, parseAccountsView, signedCurrencyAmount, summaryCoverage, tone, usd,
-  varLighterHref, venueEquityEmpty, venuePnlChart, type AccountChartKind,
+  varLighterHref, venueEquityEmpty, venuePnlChart,
 } from './varlighter-form.ts';
 
 export type LighterAwareVenueAccountView = VenueAccountView & {
@@ -219,7 +220,7 @@ export function VarLighterAccounts({ onExpired }: { onExpired: () => void }) {
 }
 
 function VenueCard({ venue, now, windowDays }: { venue: LighterAwareVenueAccountView; now: number; windowDays: number }) {
-  const [kind, setKind] = useState<AccountChartKind>('equity');
+  const [{ kind }, changeChart] = useListFilters('dex.accountChart', { kind: ['equity', 'pnl'] });
   const health = accountHealthBadge(venue);
   const currency = venue.collateralAsset;
   const equity = equityChartPoints(venue.equityCurve);
@@ -259,8 +260,8 @@ function VenueCard({ venue, now, windowDays }: { venue: LighterAwareVenueAccount
     <div className="panel-heading">
       <h3>{kind === 'equity' ? '权益走势' : pnl.title}</h3>
       <div className="vl-seg" role="group" aria-label={`${venue.name} 曲线口径`}>
-        <button type="button" aria-pressed={kind === 'equity'} onClick={() => setKind('equity')}>权益</button>
-        <button type="button" aria-pressed={kind === 'pnl'} onClick={() => setKind('pnl')}>盈亏</button>
+        <button type="button" aria-pressed={kind === 'equity'} onClick={() => changeChart({ kind: 'equity' })}>权益</button>
+        <button type="button" aria-pressed={kind === 'pnl'} onClick={() => changeChart({ kind: 'pnl' })}>盈亏</button>
       </div>
     </div>
     {kind === 'equity'

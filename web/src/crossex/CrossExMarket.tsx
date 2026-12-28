@@ -1,4 +1,5 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
+import { memo, useMemo, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
@@ -63,7 +64,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
       || market.gate.venue !== legAVenue || market.short.venue !== legBVenue));
   const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
-  const [displayDepth, setDisplayDepth] = useState(3);
+  const [{ displayDepth }, changeDepth] = useListFilters('crossex.depth', { displayDepth: [3, 1, 5] });
   const levels = marketOnly ? 5 : displayDepth;
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
@@ -144,7 +145,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     <div className="panel-heading"><h2>双腿盘口</h2>
       <small className={status && status !== '连接中' ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
       {!marketOnly && <div className="cx-seg cx-levels" role="group" aria-label="显示档位">
-        {[1, 3, 5].map(n => <button type="button" key={n} aria-pressed={n === levels} onClick={() => setDisplayDepth(n)}>{n} 档</button>)}
+        {([1, 3, 5] as const).map(n => <button type="button" key={n} aria-pressed={n === levels} onClick={() => changeDepth({ displayDepth: n })}>{n} 档</button>)}
       </div>}
     </div>
     {showSpreadRows && <div className="cx-spreads">

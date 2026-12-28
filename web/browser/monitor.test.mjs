@@ -41,6 +41,30 @@ async function monitor(t, initial = { oil: control(1) }, news = false) {
 }
 
 describe('monitor', { concurrency: 2 }, () => {
+  for (const width of [1280, 390]) test(`原油和海力士的图表口径分开保存 ${width}`, async t => {
+    const { page } = await monitor(t, { oil: control(1), hynix: control(1) });
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 800 });
+    const charts = page.getByRole('region', { name: '历史价差图表' });
+    const modes = charts.getByRole('group', { name: '图表指标' }).getByRole('button');
+    const oil = page.getByRole('tab', { name: '原油', exact: true });
+    const hynix = page.getByRole('tab', { name: '海力士', exact: true });
+    await oil.click();
+    await modes.last().click();
+    await charts.getByRole('button', { name: '1 月', exact: true }).click();
+    await hynix.click();
+    assert.equal(await modes.first().getAttribute('aria-pressed'), 'true');
+    await modes.nth(1).click();
+    await oil.click();
+    assert.equal(await modes.last().getAttribute('aria-pressed'), 'true');
+    await page.reload();
+    await oil.click();
+    assert.equal(await modes.last().getAttribute('aria-pressed'), 'true');
+    await hynix.click();
+    assert.equal(await modes.nth(1).getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tp.filters.monitor.oil.v1')).requestedRange), 30);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tp.filters.monitor.hynix.v1')).requestedRange), null);
+  });
+
 test('#67 完整行情或导航先换代都卸载旧报价；旧写确认和旧报价迟到', async t => {
   const { page, model, tick, checking, mark } = await monitor(t);
   await visibleText(mark, /91\.11/);

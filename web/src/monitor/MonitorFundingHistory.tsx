@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { EXCHANGE_CONTRACTS, EXCHANGE_NAMES, exchangeDefinition, type Exchange, type SpreadMarket } from '../../../src/vendor/exchange-comparison.mjs';
@@ -41,7 +42,13 @@ export function FundingHistoryPanel({ id, market, selection, now, onClose, onExp
   const history = live.data ?? undefined, error = readable(live.error, live.data !== null);
   useEffect(() => { setRetry(live.data === null && live.error !== null); }, [live.data, live.error]);
   const [refreshing, setRefreshing] = useState(false);
-  const [rangeSelection, setRangeSelection] = useState<RangeSelection>({ days: 60 });
+  const [saved, changeRange] = useListFilters('monitor.fundingHistory.' + market, {
+    days: [60, 7, 30, null], from: '', to: '',
+  });
+  const startMs = parseFundingRangeInput(saved.from), endMs = parseFundingRangeInput(saved.to);
+  const rangeSelection: RangeSelection = saved.days === null && startMs !== null && endMs !== null
+    && endMs > startMs && endMs - startMs <= HISTORY_WINDOW_MS
+    ? { from: startMs, to: endMs } : { days: saved.days ?? 60 };
   const [rangeDraft, setRangeDraft] = useState<{ from: string; to: string } | null>(null);
   const [rangeError, setRangeError] = useState('');
   const [pages, setPages] = useState({ key: '', left: 1, right: 1 });
@@ -79,12 +86,12 @@ export function FundingHistoryPanel({ id, market, selection, now, onClose, onExp
       setRangeError('区间最长为 60 天，请缩小起止范围。');
       return;
     }
-    setRangeSelection({ from: start, to: end });
+    changeRange({ days: null, from: draft.from, to: draft.to });
     setRangeDraft(null);
     setRangeError('');
   }
   function chooseDays(days: 7 | 30 | 60) {
-    setRangeSelection({ days });
+    changeRange({ days, from: '', to: '' });
     setRangeDraft(null);
     setRangeError('');
   }

@@ -1,5 +1,6 @@
 // 区域三：单币三联同步时间轴叠图（价格 + 按币 OI + 资金费率 + 大额充所锚点）。
-import { useMemo, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
+import { useMemo } from 'react';
 import {
   DETAIL_TIME_RANGES,
   type DetailTimeRange,
@@ -17,7 +18,6 @@ import {
   fmtDateTime,
   fmtPrice,
   REGIME_PHASE_META,
-  type OiChartMode,
 } from './token-regime-form.ts';
 import { PLOT_MARGIN, VENUE_COLORS } from './shared.ts';
 
@@ -36,8 +36,9 @@ export function TokenRegimeTriplePlot({
   onChangeRange,
   onChangeInterval,
 }: Props) {
-  const [oiMode, setOiMode] = useState<OiChartMode>('same_set');
-  const [overlayNormOi, setOverlayNormOi] = useState(true);
+  const [{ oiMode, overlayNormOi }, changePlot] = useListFilters('tokenRegime.plot', {
+    oiMode: ['same_set', 'per_venue'], overlayNormOi: true,
+  });
   const hoverStore = useMemo(() => createHoverStore(), []);
 
   const overlay = useMemo(
@@ -126,7 +127,7 @@ export function TokenRegimeTriplePlot({
               type="button"
               className={`token-regime-seg-btn ${oiMode === 'same_set' ? 'active' : ''}`}
               aria-pressed={oiMode === 'same_set'}
-              onClick={() => setOiMode('same_set')}
+              onClick={() => changePlot({ oiMode: 'same_set' })}
             >
               同集合合计
             </button>
@@ -134,13 +135,13 @@ export function TokenRegimeTriplePlot({
               type="button"
               className={`token-regime-seg-btn ${oiMode === 'per_venue' ? 'active' : ''}`}
               aria-pressed={oiMode === 'per_venue'}
-              onClick={() => setOiMode('per_venue')}
+              onClick={() => changePlot({ oiMode: 'per_venue' })}
             >
               分所对比
             </button>
           </div>
           <label className="token-regime-check">
-            <input type="checkbox" checked={overlayNormOi} onChange={e => setOverlayNormOi(e.target.checked)} />
+            <input type="checkbox" checked={overlayNormOi} onChange={e => changePlot({ overlayNormOi: e.target.checked })} />
             <span>主图叠 OI 归一化</span>
           </label>
         </div>

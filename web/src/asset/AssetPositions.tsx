@@ -5,6 +5,7 @@
 //   代替工作台的 positions-cache 与它自己的唤醒/离线处理；
 // - 筛选只放在页面状态里（工作台写进地址栏查询参数，本服务的路由在 hash 里）；
 // - 服务没有配置资产账本（404）时显示与资产页相同含义的空状态。
+import { useListFilters } from '../shared/use-list-filters.ts';
 import './positions.css';
 import { memo, useMemo, useState } from 'react';
 import { ArrowUpRight, ChevronDown, CircleAlert, LoaderCircle, RefreshCw, Search, ShieldCheck } from 'lucide-react';
@@ -73,7 +74,9 @@ const ScopePositions = memo(function ScopePositions({ scope, positions, hasQuery
 
 export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   const live = useLiveResource<HubPositions>(POSITIONS_PATH, { intervalMs: POSITIONS_EVERY_MS, timeoutMs: POSITIONS_READ_TIMEOUT_MS, onExpired });
-  const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
+  const [saved, saveFilters] = useListFilters('asset.positions', EMPTY_FILTERS);
+  // 异常定位临时展开全部持仓，不改写手动筛选。只读账户条件只用于本页列表。
+  const [locating, setLocating] = useState(false);
   const now = useCoarseNow(20_000, live.receivedAt);
   const { data, status } = live;
   const offline = status === 'offline';
@@ -81,6 +84,12 @@ export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   const error = offline ? '网络已断开，恢复连接后自动更新。' : live.error?.message;
   const stale = offline || !!live.resuming || status === 'paused' || !!error || !!data && oldTime(data.generatedAt, now);
   const exchanges = data?.exchanges ?? [];
+  const exchangeFilter = exchanges.find(exchange => exchange.id === saved.exchange);
+  const hasAccount = saved.account && (exchangeFilter ? [exchangeFilter] : exchanges)
+    .some(exchange => exchange.accounts.some(account => accountKey(exchange.id, account) === saved.account));
+  const filters = locating ? EMPTY_FILTERS : {
+    ...saved, exchange: exchangeFilter?.id ?? '', account: hasAccount ? saved.account : '',
+  };
   const normalizedQuery = filters.query.trim().toLowerCase();
 
   const summary = useMemo(() => {
@@ -134,7 +143,10 @@ export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   }, [exchanges, now]);
 
   if (live.error instanceof ApiError && live.error.status === 404) return <StatePanel kind="empty" title="本服务没有配置资产账本" detail="在「设置」页「从工作台导入」启用资产账本后，这里显示各交易所账户的持仓。" />;
-  const changeFilter = <K extends keyof Filters>(key: K, value: Filters[K]) => setFilters(prev => ({ ...prev, [key]: value, ...(key === 'exchange' ? { account: '' } : {}) }));
+  const changeFilter = <K extends keyof Filters>(key: K, value: Filters[K]) => {
+    setLocating(false);
+    saveFilters({ ...filters, [key]: value, ...(key === 'exchange' ? { account: '' } : {}) });
+  };
   const hasAnyFilter = Boolean(filters.exchange || filters.account || filters.query.trim() || filters.nonEmptyOnly);
   const exchangeOptions = exchanges.map(exchange => [exchange.id, exchange.name] as const);
   const groups = exchanges.filter(exchange => !filters.exchange || exchange.id === filters.exchange);
@@ -164,7 +176,7 @@ export function AssetPositions({ onExpired }: { onExpired: () => void }) {
   const invalidFilter = !!filters.exchange && !exchangeOptions.some(([id]) => id === filters.exchange) || !!filters.account && !accountOptions.some(account => account.id === filters.account);
   const issues = summary.issueAccounts.length > 0;
   const jumpToAccount = (anchor: string) => {
-    if (filters.exchange || filters.account || filters.nonEmptyOnly || normalizedQuery) setFilters(EMPTY_FILTERS);
+    if (hasAnyFilter) setLocating(true);
     requestAnimationFrame(() => {
       document.getElementById(anchor)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
     });
@@ -205,7 +217,7 @@ export function AssetPositions({ onExpired }: { onExpired: () => void }) {
         <label>账户<select value={filters.account} onChange={event => changeFilter('account', event.target.value)}><option value="">全部账户</option>{filters.account && !accountOptions.some(account => account.id === filters.account) ? <option value={filters.account}>账户已变更</option> : null}{accountOptions.map(account => <option key={account.id} value={account.id}>{account.label}</option>)}</select></label>
         <label className="positions-search">币种 / 合约<div className="positions-search-box"><Search size={14} aria-hidden="true" /><input type="search" placeholder="搜索 BTC、ETH…" value={filters.query} onChange={event => changeFilter('query', event.target.value)} /></div></label>
         <label className="positions-toggle"><input type="checkbox" checked={filters.nonEmptyOnly} onChange={event => changeFilter('nonEmptyOnly', event.target.checked)} /><span>仅看有持仓</span></label>
-        {hasAnyFilter ? <button type="button" className="button secondary" onClick={() => setFilters(EMPTY_FILTERS)}>清除筛选</button> : null}
+        {hasAnyFilter ? <button type="button" className="button secondary" onClick={() => { setLocating(false); saveFilters(EMPTY_FILTERS); }}>清除筛选</button> : null}
       </div>
       {invalidFilter ? <Callout tone="warning" role="status">所选交易所或账户已变更，请清除筛选后重新选择。</Callout> : null}
       {visibleGroups.map(({ exchange, accounts }) => <section className="positions-exchange" key={exchange.id} aria-label={exchange.name}><div className="positions-exchange-heading"><h2>{exchange.name}</h2><span>本服务资产账本</span></div>{accounts.map(({ account, filteredScopes }) => <section className="positions-account" id={accountAnchor(exchange.id, account.id)} key={account.id}><div className="positions-account-heading"><h3>{account.name}</h3>{!account.configured ? <span className="positions-status unconfigured">未配置账户</span> : null}</div>{account.scopes.length ? filteredScopes.map(({ scope, positions }) => <ScopePositions key={scope.id} scope={scope} positions={positions} hasQuery={Boolean(normalizedQuery)} stale={stale} now={now} context={`${exchange.name} · ${account.name}`} />) : <p className="positions-scope-empty">{account.configured ? '资产账本尚未提供此账户的产品范围。' : '在资产页配置此账户后显示仓位。'}</p>}</section>)}</section>)}

@@ -1,3 +1,4 @@
+import { filterText, useListFilters } from '../shared/use-list-filters.ts';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, GitBranch, RefreshCw, Search, X } from 'lucide-react';
 import { api, ApiError } from '../api.ts';
@@ -21,6 +22,7 @@ import {
   mergeLogRows,
   mergeLogSources,
   parseLocalDateTimeMs,
+  savedLogRange,
   toControlLogLines,
   windowSpanMs,
   type ControlFetchState,
@@ -68,18 +70,20 @@ function triggerDownload(blob: Blob, filename: string): void {
 }
 
 export function LogsPage({ onExpired }: { onExpired: () => void }) {
-  const [filter, setFilter] = useState<LogFilter>('all');
-  const [source, setSource] = useState<LogSourceFilter>('all');
-  const [preset, setPreset] = useState<LogWindowPreset>('all');
+  const [saved, changeFilters] = useListFilters('logs', {
+    filter: ['all', 'problems'], source: ['all', ...LOG_SOURCE_OPTIONS.map(([id]) => id)],
+    preset: ['all', ...LOG_WINDOW_PRESETS.map(([id]) => id), 'custom'], from: '', to: '',
+    q: filterText(120), trace: filterText(96, /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/),
+  });
+  const { filter, source, q: appliedQuery, trace: appliedTraceId } = saved;
+  const customRange = useMemo(() => savedLogRange(saved.from, saved.to), [saved.from, saved.to]);
+  const preset = saved.preset === 'custom' && !customRange ? 'all' : saved.preset;
   const [presetAnchorMs, setPresetAnchorMs] = useState<number>(() => Date.now());
-  const [fromInput, setFromInput] = useState('');
-  const [toInput, setToInput] = useState('');
-  const [customRange, setCustomRange] = useState<{ fromMs: number | null; toMs: number | null }>({ fromMs: null, toMs: null });
+  const [fromInput, setFromInput] = useState(preset === 'custom' ? saved.from : '');
+  const [toInput, setToInput] = useState(preset === 'custom' ? saved.to : '');
   const [editingTime, setEditingTime] = useState(false);
-  const [queryInput, setQueryInput] = useState('');
-  const [appliedQuery, setAppliedQuery] = useState('');
-  const [traceInput, setTraceInput] = useState('');
-  const [appliedTraceId, setAppliedTraceId] = useState('');
+  const [queryInput, setQueryInput] = useState(appliedQuery);
+  const [traceInput, setTraceInput] = useState(appliedTraceId);
   const [timeError, setTimeError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -140,7 +144,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   }, [controlUnsupported, controlResource.data, controlResource.error]);
 
   const { fromMs, toMs } = useMemo(() => {
-    if (preset === 'custom') {
+    if (preset === 'custom' && customRange) {
       return customRange;
     }
     const span = windowSpanMs(preset);
@@ -205,8 +209,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const commitDraftInputs = () => {
     const nextQuery = queryInput.trim().slice(0, 120);
     const nextTrace = traceInput.trim().slice(0, 96);
-    if (nextQuery !== appliedQuery) setAppliedQuery(nextQuery);
-    if (nextTrace !== appliedTraceId) setAppliedTraceId(nextTrace);
+    changeFilters({ q: nextQuery, trace: nextTrace });
   };
 
   const selectPreset = (next: Exclude<LogWindowPreset, 'custom'>) => {
@@ -215,7 +218,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     setEditingTime(false);
     setFromInput('');
     setToInput('');
-    setPreset(next);
+    changeFilters({ preset: next, from: '', to: '' });
     setPresetAnchorMs(Date.now());
   };
 
@@ -224,7 +227,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     setFromInput(nextFrom);
     setToInput(nextTo);
     if (!nextFrom && !nextTo) {
-      setPreset('all');
+      changeFilters({ preset: 'all', from: '', to: '' });
       setTimeError(null);
       return;
     }
@@ -235,40 +238,34 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     } else if (a !== null && b !== null && a > b) {
       setTimeError('起始时间不能晚于结束时间，仍按上次有效范围显示');
     } else {
-      setPreset('custom');
-      setCustomRange({ fromMs: a, toMs: b });
+      changeFilters({ preset: 'custom', from: nextFrom, to: nextTo });
       setTimeError(null);
     }
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    setAppliedQuery(queryInput.trim().slice(0, 120));
-    setAppliedTraceId(traceInput.trim().slice(0, 96));
+    commitDraftInputs();
     if (preset !== 'all' && preset !== 'custom') setPresetAnchorMs(Date.now());
   };
 
   const openTrace = useCallback((id: string) => {
     setTraceInput(id);
-    setAppliedTraceId(id);
-  }, []);
+    changeFilters({ trace: id });
+  }, [changeFilters]);
 
   const clearTrace = () => {
     setTraceInput('');
-    setAppliedTraceId('');
+    changeFilters({ trace: '' });
   };
 
   const resetAll = () => {
     setEditingTime(false);
-    setFilter('all');
-    setSource('all');
-    setPreset('all');
+    changeFilters({ filter: 'all', source: 'all', preset: 'all', from: '', to: '', q: '', trace: '' });
     setFromInput('');
     setToInput('');
     setQueryInput('');
-    setAppliedQuery('');
     setTraceInput('');
-    setAppliedTraceId('');
     setTimeError(null);
     setExportError(null);
   };
@@ -338,7 +335,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
               data-slot="button"
               aria-pressed={key === filter}
               data-log-filter={key}
-              onClick={() => { commitDraftInputs(); setFilter(key); }}
+              onClick={() => { commitDraftInputs(); changeFilters({ filter: key }); }}
             >
               {text}
             </button>
@@ -389,7 +386,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
             id="logs-source"
             data-log-source-select
             value={source}
-            onChange={event => { commitDraftInputs(); setSource(event.target.value as LogSourceFilter); }}
+            onChange={event => { commitDraftInputs(); changeFilters({ source: event.target.value as LogSourceFilter }); }}
           >
             {LOG_SOURCE_OPTIONS.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
           </select>

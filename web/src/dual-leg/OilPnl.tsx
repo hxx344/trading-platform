@@ -2,6 +2,7 @@
 // TradingPnlChart.tsx (styles from its trading.css, commit a12e583, in trading.css). Read only: the curve, each account's
 // legs and ledger coverage, and the range's ledger rows, read every 30 s through useLiveResource. Switching the range or
 // page keeps the last answer on screen, marked, until the new one arrives.
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { CircleAlert } from 'lucide-react';
 import { memo, useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
 import { SvgPlot, createHoverStore, nearestTimeIndex, type PlotLayer } from '../svg-plot.tsx';
@@ -90,7 +91,8 @@ function Coverage({ account }: { account: OilPnlAccount }) {
 }
 
 export function OilPnl({ onExpired }: { onExpired: () => void }) {
-  const [range, setRange] = useState<string>('7d'), [page, setPage] = useState(0);
+  const [{ range }, changeFilters] = useListFilters('oil.pnl', { range: ['7d', '1d', '30d', '90d'] });
+  const [page, setPage] = useState(0);
   const live = useLiveResource<OilPnlView | OilPnlUnavailable>(`/api/oil/pnl?range=${range}&page=${page}`, { intervalMs: PNL_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   // The last answer of any range or page stays on screen until the chosen one arrives.
   const [shown, setShown] = useState<OilPnlView | OilPnlUnavailable | null>(null);
@@ -106,7 +108,7 @@ export function OilPnl({ onExpired }: { onExpired: () => void }) {
     : <StatePanel kind="loading" title="加载盈亏…" />;
   if ('available' in shown) return <StatePanel kind="error" title="原油盈亏不可用" detail={shown.error} />;
   const data = shown, pending = data.range !== range || data.entries.page !== page;
-  const changeRange = (value: string) => { setRange(value); setPage(0); };
+  const changeRange = (value: typeof range) => { changeFilters({ range: value }); setPage(0); };
   const rows = data.entries.rows;
   return <>
     <section className="trading-panel trading-pnl" id="oilPnl" aria-labelledby="oil-pnl-title">

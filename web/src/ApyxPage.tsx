@@ -3,12 +3,13 @@
 // - CoW 执行与对冲（#/apyx/trade）：以太坊主网 apxUSD/USDC 动态限价单 + Binance STRCUSDT 自动对冲；
 // - 热钱包与授权（#/apyx/wallet）：专用主网热钱包、自定义 RPC 与 GPv2VaultRelayer 有界授权；
 // - 成交记录（#/apyx/history）：已平仓交易与 STRC 对冲明细复合分页。
+import { useListFilters } from './shared/use-list-filters.ts';
 import './apyx.css';
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
-import type { ApyxHistoryRange, ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
+import type { ApyxHistoryView, ApyxSnapshotView, CurvePoolMetrics } from '../../src/apyx/model.ts';
 import { APYX_CONTRACTS, COW_CONTRACTS } from '../../src/apyx/contracts.ts';
 import type { ApyxRefreshResult } from '../../src/apyx/feed.ts';
 import { api, ApiError } from './api.ts';
@@ -68,7 +69,6 @@ import {
   parseApyxSnapshot,
   venueDisplayName,
   zoneMeta,
-  type ApyxChartTab,
 } from './apyx-form.ts';
 import { clock } from './labels.ts';
 import { copyTextSafe } from './apyx-browser-utils.ts';
@@ -321,8 +321,9 @@ function CurvePoolCard({ pool }: { pool: CurvePoolMetrics }) {
 }
 
 export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => void }) {
-  const [range, setRange] = useState<ApyxHistoryRange>('7d');
-  const [chartTab, setChartTab] = useState<ApyxChartTab>('ratios');
+  const [{ range, chartTab }, changeChart] = useListFilters('apyx.chart', {
+    range: ['7d', '24h', '30d', '90d', 'all'], chartTab: ['ratios', 'prices', 'morpho'],
+  });
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -759,8 +760,8 @@ export function ApyxPage({ tab, onExpired }: { tab: ApyxTab; onExpired: () => vo
         error={histLive.error ? histLive.error.message : null}
         range={range}
         tab={chartTab}
-        onRangeChange={setRange}
-        onTabChange={setChartTab}
+        onRangeChange={range => changeChart({ range })}
+        onTabChange={chartTab => changeChart({ chartTab })}
       />
 
       <section className="apyx-card" aria-label="Curve 流动性与滑点">

@@ -364,10 +364,9 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   });
 
   const [filters, setFilters] = useState<VarScreenerFilters>(loadVarScreenerFilters);
-  const [{ markPrice, reverse: isSortReversed, showAdvanced }, changeDisplay] = useListFilters('varScreener', {
-    markPrice: false, reverse: false, showAdvanced: false,
+  const [{ markPrice, reverse: isSortReversed, showAdvanced, showAll }, changeDisplay] = useListFilters('varScreener', {
+    markPrice: false, reverse: false, showAdvanced: false, showAll: false,
   });
-  const [showAll, setShowAll] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
   const [expandedTickers, setExpandedTickers] = useState<Set<string>>(() => new Set());
   const deferredQuery = useDeferredValue(filters.query);
@@ -411,8 +410,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     const next = { ...DEFAULT_VAR_SCREENER_FILTERS };
     saveVarScreenerFilters(next);
     setFilters(next);
-    changeDisplay({ markPrice: false, reverse: false });
-    setShowAll(false);
+    changeDisplay({ markPrice: false, reverse: false, showAll: false });
     setExpandedTickers(new Set());
   };
 
@@ -863,7 +861,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
       {result.rows.length > PAGE_LIMIT ? (
         <div className="var-screener-more">
           <span className="muted">当前显示前 {visibleRows.length} / {result.rows.length} 条</span>
-          <button type="button" className="button secondary" data-slot="button" onClick={() => setShowAll(prev => !prev)}>
+          <button type="button" className="button secondary" data-slot="button" onClick={() => changeDisplay({ showAll: !showAll })}>
             {showAll ? `收起到前 ${PAGE_LIMIT} 条` : `显示全部 ${result.rows.length} 条`}
           </button>
         </div>

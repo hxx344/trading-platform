@@ -270,7 +270,7 @@ sudo -u trading-platform node /opt/trading-platform/current/src/asset/import.ts 
   - 持仓服务与成交服务由 `createAssetStore` 持有，测试与示例可以注入 `positions` / `fills` 选项，替换交易所读取；
   - 每日快照通过 `peek` 取持仓缓存。
 - **页面**：
-  - 持仓页见 [frontend.md](frontend.md)《持仓页与成交标记（Asset A-5）》；
+  - 持仓页见 [frontend.md](frontend.md)《持仓页与成交标记（Asset A-5）》及[只读账户筛选与临时定位](frontend.md#全平台筛选记忆)；
   - 原油、海力士详情的成交标记、套利成交面板与关联交易见 [monitor.md](monitor.md)《M14：成交标记与关联交易》；
   - 页面里「关联持仓」的标题沿用工作台 `related-positions.tsx` 的实际文案「关联交易」。
 - **与工作台的差别**：

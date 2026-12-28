@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
+import { useMemo } from 'react';
 import { chainLegSummary, chainLines, chainStrikeRefs, formatExpiryOption, strategyLegsText, utcDate } from './options-form.ts';
 import type { ChainRow, OptionType, Preview, Side } from './options-types.ts';
 import { Bar, formatUs, number } from './OptionsShared.tsx';
@@ -61,7 +62,7 @@ export interface ChainPanelProps {
 }
 
 export function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingExpiry, recommendedExpiry, referenceAt, canReset, onSelectExpiry, preview, manualCustom = false, customLegs = [], onQuickToggleLeg }: ChainPanelProps) {
-  const [full, setFull] = useState(false);
+  const [{ full }, changeDepth] = useListFilters('options.chain', { full: false });
   const rows = market?.rows ?? [];
   const customLegFull = manualCustom && customLegs.length >= 4;
   const legSummary = useMemo(
@@ -143,7 +144,7 @@ export function ChainPanel({ market, marketStatus, marketReadError, expiries, vi
       <span className={`leg-summary${legSummary.otherExpiry ? ' other-expiry' : ''}`}>{legSummary.text}</span>
       <span className="toolbar-right">
         <span className="legend"><i className="legend-buy" />Bid 买价<i className="legend-sell" />Ask 卖价</span>
-        <button className="table-toggle" type="button" aria-pressed={full} onClick={() => setFull(value => !value)}>{full ? '精简盘口 ↙' : '完整盘口 ↗'}</button>
+        <button className="table-toggle" type="button" aria-pressed={full} onClick={() => changeDepth({ full: !full })}>{full ? '精简盘口 ↙' : '完整盘口 ↗'}</button>
       </span>
     </div>
     <div className="chain-wrap" tabIndex={0} role="region" aria-label="双侧期权盘口，可横向滚动">

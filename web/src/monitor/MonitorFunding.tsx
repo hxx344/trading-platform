@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { RefreshCw } from 'lucide-react';
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import { calculateShortSpreadFunding } from '../../../src/vendor/oil-market.mjs';
@@ -20,7 +21,6 @@ const FUNDING_MS = 300_000, FUNDING_TIMEOUT_MS = 30_000;
 const BASIS_KEY = 'monitor:oil:basis:v1';
 const emptyRows: FundingRow[] = [];
 const modes = [{ id: 'rate', label: '小时费率', short: 'shortRate', long: 'longRate' }, { id: 'cumulative', label: '累计资金费', short: 'shortCumulative', long: 'longCumulative' }, { id: 'annualized', label: '累计年化', short: 'shortAnnualized', long: 'longAnnualized' }] as const;
-type Mode = typeof modes[number]['id'];
 const percent = (value: number | null | undefined, digits = 2) => value == null ? '—' : `${value > 0 ? '+' : value < 0 ? '−' : ''}${Math.abs(value * 100).toFixed(digits)}%`;
 const stamp = (value: number | string | null) => value === null ? '尚无记录' : `${new Date(value).toISOString().replace('T', ' ').slice(0, 16)} UTC`;
 const fundingTick = (value: number) => `${Number((value * 100).toPrecision(3))}%`;
@@ -62,7 +62,7 @@ function SettledFundingPanel({ market, range, onRangeChange, feed, current }: { 
   const { history, error, loading, refreshing, refresh } = feed;
   const config = CONFIGS[market], { intervalMs } = FUNDING_SCHEDULE[market];
   const firstSettlement = fundingFirst(history, market);
-  const [mode, setMode] = useState<Mode>('rate');
+  const [{ mode }, changeMode] = useListFilters('monitor.funding.' + market, { mode: ['rate', ...modes.map(item => item.id)] });
   const [details, setDetails] = useState(false);
   const detailsId = useId();
   const rows = history?.rows ?? emptyRows;
@@ -94,7 +94,7 @@ function SettledFundingPanel({ market, range, onRangeChange, feed, current }: { 
   return <section className="chart-panel hynix-funding-panel" aria-label={config.label}>
     <div className="chart-heading"><div><div className="section-kicker">SETTLED FUNDING</div><h2>多空价差资金费</h2><p className="history-timestamp">已结算资金费 · 按小时折算 · 两腿等名义金额</p></div><div className="segmented range-control" aria-label="资金费时间范围">{ranges.map(item => <button type="button" key={item.label} aria-pressed={range === item.days} className={range === item.days ? 'active' : ''} onClick={() => onRangeChange(item.days)}>{item.label}</button>)}</div></div>
     <div className="funding-return-readings" aria-label="区间累计资金费与年化">{readings.map(item => <article key={item.key}><div className="funding-return-label"><span><i className={`funding-sample ${item.key}`} />{item.name}</span><small>{item.position}</small></div><span className="funding-return-caption">区间累计年化</span><strong className={item.annualized === null ? '' : item.annualized >= 0 ? 'positive' : 'negative'}>{percent(item.annualized)}</strong><p>区间累计资金费 <b>{percent(item.cumulative, 4)}</b></p></article>)}</div>
-    <div className="chart-toolbar"><div className="chart-tabs" aria-label="资金费图表指标">{modes.map(item => <button type="button" key={item.id} aria-pressed={mode === item.id} className={mode === item.id ? 'active' : ''} onClick={() => setMode(item.id)}>{item.label}</button>)}</div><span className="chart-unit">{unit}</span></div>
+    <div className="chart-toolbar"><div className="chart-tabs" aria-label="资金费图表指标">{modes.map(item => <button type="button" key={item.id} aria-pressed={mode === item.id} className={mode === item.id ? 'active' : ''} onClick={() => changeMode({ mode: item.id })}>{item.label}</button>)}</div><span className="chart-unit">{unit}</span></div>
     <div className="funding-chart-key"><span><i className="funding-sample short" />做空价差</span><span><i className="funding-sample long" />做多价差</span><small>正值收款 · 负值付款</small><span className="funding-mobile-unit">{unit}</span></div>
     <div className="chart-container funding-curve" aria-label={`${selectedMode.label}曲线`}>
       {!summary.count ? <div className="empty-chart" role="status"><p>{loading ? '正在载入历史结算费率…' : '所选区间没有共同结算数据'}</p><span>{error || '仅计算双方都有费率的结算时点'}</span></div> : <SvgPlot rows={plotted} hoverRows={summary.chart} xDomain={xDomain} yDomain={yAxis.domain} yTicks={yAxis.ticks} yTick={fundingTick} layers={layers} references={zeroLine}

@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useRef, useState } from 'react';
 import {
   SHORT_REASONS, type BackfillDetails, type BackfillFilter, type BackfillGap, type BackfillIssue,
@@ -55,7 +56,10 @@ type Props = Pick<BackfillQuery, 'venue' | 'filter'> & {
 };
 
 export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpired }: Props) {
-  const [query, setQuery] = useState<BackfillQuery>({ venue, filter, page: 1 });
+  const [{ reason }, changeReason] = useListFilters('funding.backfill', { reason: ['short', ...SHORT_REASONS] });
+  const [query, setQuery] = useState<BackfillQuery>(() => ({
+    venue, page: 1, filter: filter === 'short' && reason !== 'short' && row.shortReasons?.[reason] ? reason : filter,
+  }));
   const [single, focusGaps] = useState<BackfillQuery | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, notify] = useState<{ tone: CalloutTone; text: string } | null>(null);
@@ -126,7 +130,7 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
         {(['short', ...SHORT_REASONS] as const).map(reason => {
           const count = reason === 'short' ? breakdown.scannedWithout30d : breakdown.shortReasons![reason];
           return <button key={reason} type="button" className={`funding-arb-mini-btn${query.filter === reason ? ' accent' : ''}`}
-            disabled={!count} aria-pressed={query.filter === reason} onClick={() => setQuery({ venue, filter: reason, page: 1 })}>
+            disabled={!count} aria-pressed={query.filter === reason} onClick={() => { changeReason({ reason }); setQuery({ venue, filter: reason, page: 1 }); }}>
             {reason === 'short' ? '全部' : issueLabels[reason]} {count}
           </button>;
         })}

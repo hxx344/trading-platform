@@ -496,6 +496,9 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByLabel('复盘持有时长').selectOption('24');
     await page.getByLabel('复盘成交口径').selectOption('depth10000');
     await page.getByRole('heading', { name: '机会复盘' }).waitFor();
+    await page.reload();
+    assert.equal(await page.getByLabel('复盘持有时长').inputValue(), '24');
+    assert.equal(await page.getByLabel('复盘成交口径').inputValue(), 'depth10000');
     await watch.click();
 
     // 1) 12 所健康胶囊展开

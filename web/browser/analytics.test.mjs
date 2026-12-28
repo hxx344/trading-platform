@@ -477,6 +477,27 @@ async function checkWarnings(page, includes, excludes) {
 }
 
 describe('analytics page', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`绩效区间、归因与执行表独立恢复 ${size.width}`, async t => {
+    const { page, cspViolations } = await openAnalyticsSite(t, size);
+    const attr = page.locator('[data-analytics-attribution]');
+    const exec = page.locator('[data-analytics-execution]');
+    const window = page.locator('[data-ext-lookback]');
+    await page.locator('[data-analytics-range="7d"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-ext-lookback]')?.value === '7');
+    await window.selectOption('365');
+    await attr.locator('.an-toggle-btn').click();
+    await attr.locator('.an-sort-btn').first().click();
+    await attr.locator('.an-sort-btn').first().click();
+    await exec.locator('.an-sort-btn').first().click();
+    const [first] = await Promise.all([page.waitForRequest('**/api/analytics/overview?*'), page.reload()]);
+    assert.equal(new URL(first.url()).searchParams.get('range'), '7d');
+    assert.equal(await window.inputValue(), '365');
+    await attr.locator('.an-toggle-btn.active').waitFor();
+    assert.equal(await attr.locator('th[aria-sort]').first().getAttribute('aria-sort'), 'ascending');
+    assert.equal(await exec.locator('th[aria-sort]').first().getAttribute('aria-sort'), 'descending');
+    assert.deepEqual(cspViolations, []);
+  });
+
   test('桌面 1280×800：展示 KPI、净值与回撤双 SVG 曲线、策略归因/执行表、切换窗口及 CSV/JSON 导出下载（0 溢出 / 0 内联 style）', async t => {
     const { page, cspViolations } = await openAnalyticsSite(t, viewport);
 

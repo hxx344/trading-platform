@@ -348,6 +348,13 @@ for (const size of [viewport, mobile]) {
     await auditPage.locator('[data-audit-search-btn]').click();
     await auditPage.getByText('step_up_required').waitFor();
 
+    // 已经生效的结果条件要恢复，未提交的输入不应进入查询或导出。
+    await auditPage.locator('[data-audit-q]').fill('unsubmitted');
+    await page.reload();
+    await auditPage.getByText('step_up_required').waitFor();
+    assert.equal(await auditPage.locator('[data-audit-outcome]').inputValue(), 'denied');
+    assert.equal(await auditPage.locator('[data-audit-q]').inputValue(), '');
+
     // Trigger JSON & CSV export calls and confirm HTTP 200 responses.
     const csvRespPromise = page.waitForResponse(res => res.url().includes('/api/security/audit/export?format=csv') && res.status() === 200);
     await auditPage.locator('[data-audit-export-csv]').click();

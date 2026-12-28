@@ -1,3 +1,4 @@
+import { filterText, useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BAND_CELLS, isBandKey, type BandKey } from '../../../src/service/dependency-bands.ts';
 import type { ServiceConnection } from './host-status.ts';
@@ -8,7 +9,7 @@ import { stamp } from '../labels.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import {
   HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyBands, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows,
-  type DependencyEvent, type DependencyHistoryPage, type HistoryRange, type OlderEvents,
+  type DependencyEvent, type DependencyHistoryPage, type OlderEvents,
 } from './dependency-history-view.ts';
 import './dependency-history.css';
 
@@ -74,8 +75,9 @@ function IncidentBands({ connections, hostFailed, page, items, partial, filter }
 }
 
 export function DependencyHistory({ onExpired, connections, hostFailed, refreshSeq = 0 }: Links & { onExpired: () => void; refreshSeq?: number }) {
-  const [key, setKey] = useState('');
-  const [range, setRange] = useState<HistoryRange>('24h');
+  const [{ key, range }, changeFilters] = useListFilters('status.dependencies', {
+    key: filterText(80, /^[0-9A-Za-z:_.*-]+$/), range: ['24h', ...HISTORY_RANGES.map(([id]) => id)],
+  });
   const path = historyPath({ key, range });
   const live = useLiveResource<DependencyHistoryPage>(path, { intervalMs: REFRESH_MS, onExpired });
   const liveRefreshRef = useRef(live.refresh);
@@ -132,13 +134,13 @@ export function DependencyHistory({ onExpired, connections, hostFailed, refreshS
     <div className="section-head">
       <h2>依赖巡检</h2>
       <div className="account-controls" role="group" aria-label="时间范围">
-        {HISTORY_RANGES.map(([value, text]) => <button key={value} type="button" className={`button ${value === range ? 'primary' : 'secondary'}`} data-slot="button" aria-pressed={value === range} data-dep-range={value} onClick={() => setRange(value)}>{text}</button>)}
+        {HISTORY_RANGES.map(([value, text]) => <button key={value} type="button" className={`button ${value === range ? 'primary' : 'secondary'}`} data-slot="button" aria-pressed={value === range} data-dep-range={value} onClick={() => changeFilters({ range: value })}>{text}</button>)}
       </div>
     </div>
     {page?.available && <IncidentBands page={page} items={items} partial={partial} filter={key} connections={connections} hostFailed={hostFailed} />}
     <div className="dep-history-filters">
       <label htmlFor="dep-history-key">依赖</label>
-      <select id="dep-history-key" value={key} onChange={event => setKey(event.target.value)}>
+      <select id="dep-history-key" value={key} onChange={event => changeFilters({ key: event.target.value })}>
         <option value="">全部</option>
         {(page?.keys ?? []).map(item => <option key={item.key} value={item.key}>{item.title} · {item.subject}</option>)}
         {key && !(page?.keys ?? []).some(item => item.key === key) ? <option value={key}>{key}</option> : null}

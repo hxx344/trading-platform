@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -11,11 +12,7 @@ import {
   FUNDING_ARB_BASIS_LABEL as BASIS_LABEL,
   FUNDING_ARB_WINDOW_RULES,
   type FundingArbDetailView,
-  type FundingArbExecMode,
-  type FundingArbHours,
-  type FundingArbPaybackBasis,
   type FundingArbStateView,
-  type FundingArbVarTier,
   type FundingArbVenueId,
 } from '../../../src/funding-arb/types.ts';
 import { api, ApiError } from '../api.ts';
@@ -122,12 +119,21 @@ export function FundingArbDetailViewPanel({
   const initialQuery = initialLegs?.assetKey === assetKey ? initialLegs.query : null;
   const [scenario, setScenario] = useState(() => scenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
   const [strategyScenario, setStrategyScenario] = useState(() => strategyScenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
-  const [detailScenarioMore, setDetailScenarioMore] = useState(false);
   const hover = useMemo(createHoverStore, []);
-  const [hours, setHours] = useState<FundingArbHours>(initialQuery ? FUNDING_ARB_WINDOW_RULES[initialQuery.window].hours : 72);
-  const [execMode, setExecMode] = useState<FundingArbExecMode>(initialQuery?.execMode ?? 'taker');
-  const [varTier, setVarTier] = useState<FundingArbVarTier>(initialQuery?.varTier ?? '1k');
-  const [paybackBasis, setPaybackBasis] = useState<FundingArbPaybackBasis>(initialQuery?.paybackBasis ?? 'hist');
+  const [saved, rememberDetail] = useListFilters('funding.detail', {
+    hours: [72, 24, 168, 720], execMode: ['taker', 'maker'], varTier: ['1k', 'base', '100k'],
+    paybackBasis: ['hist', 'current'], detailScenarioMore: false,
+  });
+  // 从机会榜带入的测算口径仅供本次查看，只有详情里的手动调整才保存。
+  const [detailFilters, setDetailFilters] = useState(() => initialQuery ? {
+    ...saved, hours: FUNDING_ARB_WINDOW_RULES[initialQuery.window].hours,
+    execMode: initialQuery.execMode, varTier: initialQuery.varTier, paybackBasis: initialQuery.paybackBasis,
+  } : saved);
+  const { hours, execMode, varTier, paybackBasis, detailScenarioMore } = detailFilters;
+  const changeDetail = (patch: Partial<typeof saved>) => {
+    setDetailFilters(current => ({ ...current, ...patch }));
+    rememberDetail(patch);
+  };
 
   const [wlDraft, setWlDraft] = useState<WatchlistFormDraft | null>(null);
   const [wlSaving, setWlSaving] = useState(false);
@@ -365,28 +371,28 @@ export function FundingArbDetailViewPanel({
 
           <div className="funding-arb-seg" role="group" aria-label="历史曲线时间窗">
             {([24, 72, 168, 720] as const).map(h => (
-              <button key={h} type="button" aria-pressed={hours === h} onClick={() => setHours(h)}>
+              <button key={h} type="button" aria-pressed={hours === h} onClick={() => changeDetail({ hours: h })}>
                 {h === 24 ? '24h' : h === 72 ? '3d' : h === 168 ? '7d' : '30d'}
               </button>
             ))}
           </div>
 
           <div className="funding-arb-seg" role="group" aria-label="执行模式">
-            <button type="button" aria-pressed={execMode === 'taker'} onClick={() => setExecMode('taker')}>Taker</button>
-            <button type="button" aria-pressed={execMode === 'maker'} onClick={() => setExecMode('maker')}>Maker</button>
+            <button type="button" aria-pressed={execMode === 'taker'} onClick={() => changeDetail({ execMode: 'taker' })}>Taker</button>
+            <button type="button" aria-pressed={execMode === 'maker'} onClick={() => changeDetail({ execMode: 'maker' })}>Maker</button>
           </div>
 
           <div className="funding-arb-seg" role="group" aria-label="Variational 深度档">
             {(['base', '1k', '100k'] as const).map(tier => (
-              <button key={tier} type="button" aria-pressed={varTier === tier} onClick={() => setVarTier(tier)}>
+              <button key={tier} type="button" aria-pressed={varTier === tier} onClick={() => changeDetail({ varTier: tier })}>
                 Var {tier === 'base' ? '基础' : tier}
               </button>
             ))}
           </div>
 
           <div className="funding-arb-seg" role="group" aria-label="回本口径">
-            <button type="button" aria-pressed={paybackBasis === 'hist'} onClick={() => setPaybackBasis('hist')}>历史均值回本</button>
-            <button type="button" aria-pressed={paybackBasis === 'current'} onClick={() => setPaybackBasis('current')}>实时费差回本</button>
+            <button type="button" aria-pressed={paybackBasis === 'hist'} onClick={() => changeDetail({ paybackBasis: 'hist' })}>历史均值回本</button>
+            <button type="button" aria-pressed={paybackBasis === 'current'} onClick={() => changeDetail({ paybackBasis: 'current' })}>实时费差回本</button>
           </div>
         </div>
 
@@ -395,7 +401,7 @@ export function FundingArbDetailViewPanel({
           strategyValue={strategyScenario}
           showSpotControls={Boolean(pair?.spotPerp)}
           more={detailScenarioMore}
-          onMoreChange={setDetailScenarioMore}
+          onMoreChange={detailScenarioMore => changeDetail({ detailScenarioMore })}
           apply={next => {
             setScenario(scenarioValues(next));
             setStrategyScenario(strategyScenarioValues(next));

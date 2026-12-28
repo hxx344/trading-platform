@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Activity, ArrowUpRight, ChevronDown, Clock3, Info, RefreshCw } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 import { date, stamp } from './MonitorChart.tsx';
@@ -5,7 +6,7 @@ import { AlertSettings } from './MonitorAlerts.tsx';
 import { sampleChartPoints } from './monitor-history.ts';
 import {
   GOLDOIL_DEFAULT_RANGE, GOLDOIL_INSTRUMENTS, GOLDOIL_QUOTE_MS, GOLDOIL_RANGES, GOLDOIL_UNITS, goldOilGaps, goldOilPoints, goldOilQuote, goldOilStatistics,
-  selectGoldOilRange, withGoldOilBreaks, type GoldOilPoint, type GoldOilQuote, type GoldOilRange, type GoldOilType, type GoldOilView,
+  selectGoldOilRange, withGoldOilBreaks, type GoldOilPoint, type GoldOilQuote, type GoldOilType, type GoldOilView,
 } from './monitor-goldoil.ts';
 import { mainQuoteDisplay, mainQuoteRetention, monitorReadError } from './monitor-display.ts';
 import { createHoverStore, SvgPlot, type PlotLayer } from '../svg-plot.tsx';
@@ -47,9 +48,9 @@ function axis(points: readonly GoldOilPoint[], key: 'ratio' | 'xau' | 'oil', ext
 }
 
 export function GoldOilMonitorPanel({ onExpired }: { onExpired: () => void }) {
-  const [type, setType] = useState<GoldOilType>('cl');
-  const [view, setView] = useState<GoldOilView>('ratio');
-  const [requestedRange, setRange] = useState<GoldOilRange>(GOLDOIL_DEFAULT_RANGE);
+  const [{ type, view, requestedRange }, changeChart] = useListFilters('monitor.goldOil', {
+    type: ['cl', 'bz'], view: ['ratio', 'price'], requestedRange: [GOLDOIL_DEFAULT_RANGE, ...GOLDOIL_RANGES.map(item => item.days)],
+  });
   const [details, setDetails] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [hover] = useState(createHoverStore);
@@ -88,7 +89,7 @@ export function GoldOilMonitorPanel({ onExpired }: { onExpired: () => void }) {
 
   return <>
     <div className="page-heading detail-toolbar"><div className="toolbar-identity"><div className="eyebrow">GOLD / OIL <span>/</span> XAU ÷ {instrument.code}</div><h1>黄金 / 原油 · 金油比<span className="small-tag">15 分钟</span></h1><p>XAUUSDT 与 {instrument.symbol} 永续合约 · 15 分钟标记价格</p></div><div className="refresh-area"><button type="button" className="refresh-button" onClick={refresh} disabled={loading}><RefreshCw size={15} className={loading ? 'spinning' : ''} aria-hidden="true" />{loading ? '加载行情' : '刷新行情'}</button><span>每 30 秒自动刷新</span></div></div>
-    <div className="goldoil-controls"><span>原油合约</span><div className="segmented range-control" role="group" aria-label="原油合约">{(['cl', 'bz'] as const).map(id => <button type="button" key={id} aria-pressed={type === id} className={type === id ? 'active' : ''} onClick={() => setType(id)}>{GOLDOIL_INSTRUMENTS[id].code} · {GOLDOIL_INSTRUMENTS[id].name}</button>)}</div></div>
+    <div className="goldoil-controls"><span>原油合约</span><div className="segmented range-control" role="group" aria-label="原油合约">{(['cl', 'bz'] as const).map(id => <button type="button" key={id} aria-pressed={type === id} className={type === id ? 'active' : ''} onClick={() => changeChart({ type: id })}>{GOLDOIL_INSTRUMENTS[id].code} · {GOLDOIL_INSTRUMENTS[id].name}</button>)}</div></div>
     <div className="data-status" role="status"><span className="status-left"><Clock3 size={14} aria-hidden="true" />{quoteDisplay.label}{quote && ` ${date(quote.fetchedAt, true)} ${new Date(quote.fetchedAt).toISOString().slice(11, 19)} UTC`}</span><span className="status-right">Binance 标记价 · 金油比单位 {GOLDOIL_UNITS.ratio}</span></div>
     {quoteDisplay.notice && <div className="notice error" role="alert"><Info size={16} aria-hidden="true" />{quoteDisplay.notice}</div>}
     {error && <div className="notice error" role="alert"><Info size={16} aria-hidden="true" />历史行情：{error}{data ? ' 当前保留上次成功加载的数据。' : ''}</div>}
@@ -105,10 +106,10 @@ export function GoldOilMonitorPanel({ onExpired }: { onExpired: () => void }) {
     <section className="chart-panel" aria-label="金油比历史走势">
       <div className="chart-heading goldoil-chart-heading">
         <div><div className="section-kicker">GOLD / OIL RATIO</div><h2>{view === 'ratio' ? `黄金相对原油 · XAU / ${instrument.code}` : '黄金与原油标记价格'}</h2><p className="history-timestamp">15 分钟标记价收盘 · 每分钟检查更新{stats ? ` · 最近收盘 ${stamp(stats.last.time + 900_000)}` : ''}</p></div>
-        <div className="segmented range-control" role="group" aria-label="时间范围">{GOLDOIL_RANGES.map(item => <button type="button" key={item.label} aria-pressed={requestedRange === item.days} className={requestedRange === item.days ? 'active' : ''} onClick={() => setRange(item.days)}>{item.label}</button>)}</div>
+        <div className="segmented range-control" role="group" aria-label="时间范围">{GOLDOIL_RANGES.map(item => <button type="button" key={item.label} aria-pressed={requestedRange === item.days} className={requestedRange === item.days ? 'active' : ''} onClick={() => changeChart({ requestedRange: item.days })}>{item.label}</button>)}</div>
       </div>
       <div className="chart-toolbar">
-        <div className="chart-tabs" role="group" aria-label="图表视图">{VIEWS.map(item => <button type="button" key={item.id} aria-pressed={view === item.id} className={view === item.id ? 'active' : ''} onClick={() => setView(item.id)}>{item.label}</button>)}</div>
+        <div className="chart-tabs" role="group" aria-label="图表视图">{VIEWS.map(item => <button type="button" key={item.id} aria-pressed={view === item.id} className={view === item.id ? 'active' : ''} onClick={() => changeChart({ view: item.id })}>{item.label}</button>)}</div>
         <span className="chart-unit">{view === 'ratio' ? `${GOLDOIL_UNITS.ratio} · XAU ÷ ${instrument.code}` : `${GOLDOIL_UNITS.xau} · ${GOLDOIL_UNITS.oil}`}</span>
       </div>
       {!stats ? <div className="chart-container"><div className="empty-chart"><Activity size={28} aria-hidden="true" /><p>{empty}</p><span>Binance XAUUSDT / {instrument.symbol} 同一时段已收盘的 15 分钟标记价</span></div></div>

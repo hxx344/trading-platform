@@ -1,5 +1,6 @@
 // 实盘（docs/dexspread.md 第 13 节）：按场所录入下单凭据、实盘总开关与配对、限额、实盘持仓与成交。
 // 凭据只往服务器写、不回读：页面只知道每个场所「已录入」与否，输入框提交后立即清空。
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { ApiError, api } from '../api.ts';
@@ -722,8 +723,9 @@ const COST_ACCOUNTS: readonly { id: EntropyCostAccountFilter; label: string }[] 
 const PURPOSE_TEXT: Record<string, string> = { open: '开仓', hedge: '对冲', flatten: '回补', close: '平仓', flip: '反手' };
 
 function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
-  const [range, setRange] = useState<CostRange>('14d');
-  const [account, setAccount] = useState<EntropyCostAccountFilter>('all');
+  const [{ range, account }, changeCostFilters] = useListFilters('dex.entropyCost', {
+    range: ['14d', '30d', 'all'], account: ['all', 'entropy', 'entropy_scalp'],
+  });
   const [mountNow] = useState(() => Math.floor(Date.now() / 60_000) * 60_000);
   const path = useMemo(() => {
     if (range === '14d') return `${ENTROPY_COST_PATH}?limit=100&account=${account}`;
@@ -799,10 +801,10 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
     </div>
     <div className="vl-toolbar">
       <div className="vl-seg" role="group" aria-label="统计区间">
-        {COST_RANGES.map(item => <button type="button" key={item.id} aria-pressed={range === item.id} onClick={() => setRange(item.id)}>{item.label}</button>)}
+        {COST_RANGES.map(item => <button type="button" key={item.id} aria-pressed={range === item.id} onClick={() => changeCostFilters({ range: item.id })}>{item.label}</button>)}
       </div>
       <div className="vl-seg" role="group" aria-label="筛选账户">
-        {COST_ACCOUNTS.map(item => <button type="button" key={item.id} aria-pressed={account === item.id} onClick={() => setAccount(item.id)}>{item.label}</button>)}
+        {COST_ACCOUNTS.map(item => <button type="button" key={item.id} aria-pressed={account === item.id} onClick={() => changeCostFilters({ account: item.id })}>{item.label}</button>)}
       </div>
       <span className="grow" />
       <button type="button" className="button secondary" disabled={!hasAnyAccount || write.busy !== null} onClick={syncNow}>

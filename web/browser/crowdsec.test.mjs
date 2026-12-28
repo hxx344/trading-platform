@@ -64,6 +64,10 @@ for (const size of [viewport, mobile]) test('拦截统计，趋势切换、缺�
     assert.equal(await panel.getByLabel('防火墙组件').inputValue(), '1');
   }
   await panel.getByLabel('防火墙组件').selectOption('7');
+  await page.reload();
+  await panel.getByLabel('防火墙组件').locator('option[value="7"]').waitFor({ state: 'attached' });
+  assert.equal(await panel.getByLabel('防火墙组件').inputValue(), '7');
+  assert.equal(await panel.getByRole('button', { name: '流量', exact: true }).getAttribute('aria-pressed'), 'true');
   view = { now, state: 'ok', snapshot };
   await refresh.click();
   await panel.getByText(/#7 已不在列表中/).waitFor();
@@ -106,6 +110,8 @@ for (const size of [viewport, mobile]) test('封禁与告警明细，搜索、�
     await events.screenshot({ path: join(process.env.TP_CROWDSEC_SHOTS, size.width + '.png') });
   }
   await search.fill('AS64501');
+  await page.reload();
+  assert.equal(await search.inputValue(), 'AS64501');
   assert.equal(await events.locator('details').count(), 1);
   await events.getByText('HTTP 路径探测').waitFor();
   await search.fill('不可匹配');

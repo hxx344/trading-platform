@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useMemo, useState } from 'react';
 import type { VarScreenerItem } from '../../../src/var-screener/model.ts';
 import { ApiError, api } from '../api.ts';
@@ -74,15 +75,14 @@ export function VarPairFundingHistoryChart({
   diffLegendLabel?: string;
   onExpired?: () => void;
 }) {
-  const [chartWindow, setChartWindow] = useState<FundingHistoryWindow>(pageWindow);
+  const [saved, changeWindow] = useListFilters('varScreener.history', {
+    parent: [null, ...FUNDING_HISTORY_WINDOWS], window: [null, ...FUNDING_HISTORY_WINDOWS],
+  });
+  const chartWindow = saved.parent === pageWindow && saved.window ? saved.window : pageWindow;
   const [history, setHistory] = useState<VarScreenerHistoryView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
-
-  useEffect(() => {
-    setChartWindow(pageWindow);
-  }, [pageWindow]);
 
   const hours = windowToHours(chartWindow);
 
@@ -156,7 +156,7 @@ export function VarPairFundingHistoryChart({
                 type="button"
                 className={chartWindow === w ? 'active' : ''}
                 aria-pressed={chartWindow === w}
-                onClick={() => setChartWindow(w)}
+                onClick={() => changeWindow({ parent: pageWindow, window: w })}
               >
                 {w}
               </button>
@@ -248,14 +248,10 @@ export function VarScreenerHistoryPanel({
   statsUnsupported: boolean;
   onExpired?: () => void;
 }) {
-  const [selectedVenue, setSelectedVenue] = useState<string | null>(
-    () => defaultVenue ?? visibleExternalFunding[0]?.venue ?? null,
-  );
-
-  useEffect(() => {
-    if (selectedVenue && visibleExternalFunding.some(e => e.venue === selectedVenue)) return;
-    setSelectedVenue(defaultVenue ?? visibleExternalFunding[0]?.venue ?? null);
-  }, [selectedVenue, defaultVenue, visibleExternalFunding]);
+  const [{ venue }, changeVenue] = useListFilters('varScreener.historyVenue', { venue: '' });
+  const selectedVenue = visibleExternalFunding.find(item => item.venue === venue)?.venue
+    ?? visibleExternalFunding.find(item => item.venue === defaultVenue)?.venue
+    ?? visibleExternalFunding[0]?.venue ?? null;
 
   return <div className="var-ext-detail-wrap">
     <div className="var-ext-detail-grid">
@@ -279,7 +275,7 @@ export function VarScreenerHistoryPanel({
                 <button
                   type="button"
                   className={`var-ext-curve-btn${active ? ' active' : ''}`}
-                  onClick={() => setSelectedVenue(ext.venue)}
+                  onClick={() => changeVenue({ venue: ext.venue })}
                 >
                   {active ? '查看中' : '历史曲线'}
                 </button>

@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { CAP_CASH_LOADING } from '../../../src/cap-yt/cash.ts';
 // Cap Pendle YT-stcUSD 独立监控页（#/cap-yt、#/cap-yt/hedge、#/cap-yt/market、#/cap-yt/dump、#/cap-yt/alerts，docs/cap-yt.md）：
 // - 顶部持久概览区（页头 + 折叠数据源健康抽屉、双进度细条、4 关键 KPI、5 URL 子页签导航）；
@@ -8,7 +9,7 @@ import { ChevronDown, Plus, RefreshCw, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CAP_YT_CAMPAIGN } from '../../../src/cap-yt/contracts.ts';
 import type { CapYtAlertsView } from '../../../src/cap-yt/alerts.ts';
-import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
+import type { CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView } from '../../../src/cap-yt/model.ts';
 import { api, ApiError } from '../api.ts';
 import {
   CAP_YT_ALERTS_CONFIG_PATH,
@@ -159,8 +160,9 @@ function HealthGrid({ items }: { items: readonly CapYtHealthItem[] }) {
 }
 
 export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => void }) {
-  const [range, setRange] = useState<CapYtHistoryRange>('all');
-  const [chartTab, setChartTab] = useState<CapYtChartTab>('yt');
+  const [{ range, chartTab }, changeChart] = useListFilters('capYt.chart', {
+    range: ['all', '7d', '30d'], chartTab: ['yt', 'cap', 'decay'],
+  });
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const [healthOpen, setHealthOpen] = useState(false);
@@ -1478,7 +1480,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                 aria-selected={chartTab === item.id}
                 aria-controls="capyt-chart-tabpanel"
                 className={`capyt-seg-btn${chartTab === item.id ? ' active' : ''}`}
-                onClick={() => setChartTab(item.id)}
+                onClick={() => changeChart({ chartTab: item.id })}
               >
                 {item.label}
               </button>
@@ -1491,7 +1493,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
                 type="button"
                 aria-pressed={range === opt.id}
                 className={`capyt-seg-btn${range === opt.id ? ' active' : ''}`}
-                onClick={() => setRange(opt.id)}
+                onClick={() => changeChart({ range: opt.id })}
               >
                 {opt.label}
               </button>

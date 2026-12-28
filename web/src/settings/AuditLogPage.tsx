@@ -1,3 +1,4 @@
+import { filterText, useListFilters } from '../shared/use-list-filters.ts';
 import './security-audit.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
@@ -39,8 +40,11 @@ function triggerDownload(filename: string, mimeType: string, content: string): v
 }
 
 export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
-  const [draft, setDraft] = useState<AuditFilterState>(DEFAULT_AUDIT_FILTERS);
-  const [applied, setApplied] = useState<AuditFilterState>(DEFAULT_AUDIT_FILTERS);
+  const [applied, setApplied] = useListFilters('audit', {
+    q: filterText(100), action: ['', ...AUDIT_ACTION_PRESETS.map(option => option.value)],
+    outcome: ['', 'ok', 'denied', 'error'], window: ['all', '1h', '24h', '7d', '30d'],
+  });
+  const [draft, setDraft] = useState<AuditFilterState>(applied);
   const [items, setItems] = useState<AuditLogEntry[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [totalMatched, setTotalMatched] = useState<number>(0);

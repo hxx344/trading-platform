@@ -47,7 +47,6 @@ import {
   type MakerPairNumericKey,
   type MakerPaperNumericKey,
   type MakerSettlementShieldPolicy,
-  type MakerTelemetryHours,
   type MakerViewM2Ext,
 } from './varlighter-maker-form.ts';
 
@@ -76,8 +75,10 @@ export function VarLighterMaker({
   const [draft, setDraft] = useState<MakerDraftState | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>('');
   const [{ query, venueFilter }, change] = useListFilters('dex.maker', { query: '', venueFilter: ['', ...MAKER_SLOW_VENUES] });
-  const [telemetryHours, setTelemetryHours] = useState<MakerTelemetryHours>(DEFAULT_MAKER_TELEMETRY_HOURS);
-  const [telemetryPair, setTelemetryPair] = useState<string>('');
+  const [{ telemetryHours, telemetryPair }, changeTelemetry] = useListFilters('dex.makerTelemetry', {
+    telemetryHours: [DEFAULT_MAKER_TELEMETRY_HOURS, ...MAKER_TELEMETRY_RANGES.map(item => item.hours)],
+    telemetryPair: value => parseMakerPairKey(value) ? value : '',
+  });
   const pairSearchId = useId();
   const venueFilterId = useId();
   const telemetryPairId = useId();
@@ -956,7 +957,7 @@ export function VarLighterMaker({
                 role="tab"
                 aria-selected={telemetryHours === item.hours}
                 className={telemetryHours === item.hours ? 'button primary' : 'button ghost'}
-                onClick={() => setTelemetryHours(item.hours)}
+                onClick={() => changeTelemetry({ telemetryHours: item.hours })}
               >
                 {item.label}
               </button>
@@ -967,7 +968,7 @@ export function VarLighterMaker({
             id={telemetryPairId}
             className="vl-scalp-profit-select"
             value={telemetryPair}
-            onChange={e => setTelemetryPair(e.target.value)}
+            onChange={e => changeTelemetry({ telemetryPair: e.target.value })}
             aria-label="按配对筛选遥测"
           >
             <option value="">全部配对</option>

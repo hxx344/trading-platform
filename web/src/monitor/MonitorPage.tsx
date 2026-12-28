@@ -1,8 +1,9 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronDown, Clock3, Info, MoveRight, RefreshCw } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ANTHROPIC_COMPARISON_LEGS, ANTHROPIC_LEGS, anthropicPremium, anthropicSharesPerUnit, perShare, type AnthropicComparisonLeg, type AnthropicShares } from '../../../src/vendor/anthropic-market.mjs';
+import { ANTHROPIC_COMPARISON_LEGS, ANTHROPIC_LEGS, anthropicPremium, anthropicSharesPerUnit, perShare, type AnthropicShares } from '../../../src/vendor/anthropic-market.mjs';
 import { api, ApiError } from '../api.ts';
-import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicPoints, anthropicQuote, dailyPoints, ranges, selectRange, type AnthropicQuote, type ChartMode, type Point } from './monitor-history.ts';
+import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicPoints, anthropicQuote, dailyPoints, ranges, selectRange, type AnthropicQuote, type Point } from './monitor-history.ts';
 import { candleReadDenied } from './monitor-candle-cache.ts';
 import { anthropicCandles, useMonitorCandles } from './use-monitor-candles.ts';
 import { SpreadChart, date, stamp } from './MonitorChart.tsx';
@@ -166,9 +167,9 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
 }
 
 function AnthropicPanel({ outstanding, diluted, onExpired }: { outstanding: number; diluted: number; onExpired: () => void }) {
-  const [requestedRange, setRange] = useState<number | null>(7);
-  const [leg, setLeg] = useState<AnthropicComparisonLeg>('xyz');
-  const [mode, setMode] = useState<ChartMode>('premium');
+  const [{ requestedRange, leg, mode }, changeChart] = useListFilters('monitor.anthropic', {
+    requestedRange: [7, ...ranges.map(item => item.days)], leg: ['xyz', ...ANTHROPIC_COMPARISON_LEGS], mode: ['premium', 'spread', 'price'],
+  });
   const [details, setDetails] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const shares = useMemo<AnthropicShares>(() => ({ outstanding, diluted }), [outstanding, diluted]);
@@ -205,7 +206,7 @@ function AnthropicPanel({ outstanding, diluted, onExpired }: { outstanding: numb
   const contract = ANTHROPIC_LEGS[leg], symbol = contract.symbol, rhLeg = leg === 'rh';
   const comparisonShares = anthropicSharesPerUnit(leg, shares);
   return <DetailLayout side={<RelatedPositions market="anthropic" onExpired={onExpired} />}>
-      <div className="page-heading detail-toolbar"><div className="toolbar-identity"><div className="eyebrow">ANTHROPIC <span>/</span> {ANTHROPIC_LEGS.binance.symbol} · {contract.label}</div><h1>Anthropic 价差<span className="small-tag">每股口径</span></h1><p>Binance 相对 {contract.label} 的每股溢价 · 15 分钟 K 线</p></div><div className="refresh-area"><div className="segmented" role="group" aria-label="对比合约">{ANTHROPIC_COMPARISON_LEGS.map(key => <button type="button" key={key} aria-pressed={leg === key} className={leg === key ? 'active' : ''} onClick={() => setLeg(key)}>{ANTHROPIC_LEGS[key].name}</button>)}</div><button type="button" className="refresh-button" onClick={refresh} disabled={loading}><RefreshCw size={15} className={loading ? 'spinning' : ''} aria-hidden="true" />{loading ? '加载行情' : '刷新行情'}</button><span>每 10 秒自动刷新</span></div></div>
+      <div className="page-heading detail-toolbar"><div className="toolbar-identity"><div className="eyebrow">ANTHROPIC <span>/</span> {ANTHROPIC_LEGS.binance.symbol} · {contract.label}</div><h1>Anthropic 价差<span className="small-tag">每股口径</span></h1><p>Binance 相对 {contract.label} 的每股溢价 · 15 分钟 K 线</p></div><div className="refresh-area"><div className="segmented" role="group" aria-label="对比合约">{ANTHROPIC_COMPARISON_LEGS.map(key => <button type="button" key={key} aria-pressed={leg === key} className={leg === key ? 'active' : ''} onClick={() => changeChart({ leg: key })}>{ANTHROPIC_LEGS[key].name}</button>)}</div><button type="button" className="refresh-button" onClick={refresh} disabled={loading}><RefreshCw size={15} className={loading ? 'spinning' : ''} aria-hidden="true" />{loading ? '加载行情' : '刷新行情'}</button><span>每 10 秒自动刷新</span></div></div>
       <div className="data-status" role="status"><span className="status-left"><Clock3 size={14} aria-hidden="true" />{quoteDisplay.label}{quote && ` ${date(quote.fetchedAt, true)} ${new Date(quote.fetchedAt).toISOString().slice(11, 19)} UTC`}</span><span className="status-right">USD · 每股标记价格</span></div>
       <div className="notice" role="status"><Info size={16} aria-hidden="true" />{sharesNote}</div>
       {quoteDisplay.notice && <div className="notice error" role="alert"><Info size={16} aria-hidden="true" />{quoteDisplay.notice}</div>}
@@ -221,7 +222,7 @@ function AnthropicPanel({ outstanding, diluted, onExpired }: { outstanding: numb
         <article className="metric"><div className="metric-label"><span className="legend-dot ordinary" />{contract.venue}<span className="ticker">{symbol}</span></div><div className="metric-value">{usd(other ? perShare(leg, other.markPx, shares) : null)}</div><div className="metric-foot">标记价 {native(other?.markPx)}{rhLeg ? ' USDG' : ''}{comparisonShares === 1 ? '' : ` ÷ ${comparisonShares ?? '—'}`} <span>· {rhLeg ? '资金费暂未接入' : `资金费 ${fundingText(other?.fundingRate)} / 小时`}</span></div></article>
         <article className="metric"><div className="metric-label">区间平均溢价<span className="ticker">{ranges.find(r => r.days === range)?.label}</span></div><div className="metric-value">{signed(stats?.mean)}</div><div className="metric-foot">{stats ? `${signed(stats.min)} 至 ${signed(stats.max)}` : '等待行情数据'}</div></article>
       </section>
-      <SpreadChart data={allPoints} loading={historyPending} range={range} onRangeChange={setRange} mode={mode} onModeChange={setMode} config={config} />
+      <SpreadChart data={allPoints} loading={historyPending} range={range} onRangeChange={days => changeChart({ requestedRange: ranges.find(item => item.days === days)?.days ?? null })} mode={mode} onModeChange={mode => changeChart({ mode })} config={config} />
       <p className="chart-footnote"><Info size={13} aria-hidden="true" />缺失时段曲线断开，不补 0 · 采样 15 分钟 · 每股价格依赖股数假设</p></div>
       <div className="bottom-grid"><section className="table-panel"><div className="section-heading"><h2>近期观察</h2><span>每日最后共同 15 分钟 K 线 · 起点 UTC</span></div><div className="table-scroll"><table><thead><tr><th>日期</th><th>Binance / 股</th><th>{contract.name} / 股</th><th>溢价</th></tr></thead><tbody>{recent.map(p => <tr key={p.time}><td>{date(p.time, true)}<small>{new Date(p.time).toISOString().slice(11, 16)}</small></td><td>{usd(p.adr)}</td><td>{usd(p.equivalent)}</td><td><span className={`premium-pill ${p.premium >= 0 ? 'positive' : 'negative'}`}>{p.premium >= 0 ? <ArrowUpRight size={13} aria-hidden="true" /> : <ArrowDownRight size={13} aria-hidden="true" />}{signed(p.premium)}</span></td></tr>)}{!recent.length && <tr><td colSpan={4} className="empty-table">{historyPending ? '正在加载记录…' : '暂无记录'}</td></tr>}</tbody></table></div></section>
       <aside className="method-panel"><div className="section-heading"><h2>如何比较</h2><span className="info-icon"><Info size={17} aria-hidden="true" /></span></div><div className="conversion"><div><span className="instrument-label">Binance</span><strong>{anthropicSharesPerUnit('binance', shares) ?? '—'} <small>股 / 单位</small></strong><span>{ANTHROPIC_LEGS.binance.symbol} · 1 股</span></div><MoveRight size={22} aria-hidden="true" /><div><span className="instrument-label">{contract.venue}</span><strong>{comparisonShares ?? '—'} <small>股 / 单位</small></strong><span>{symbol} · {leg === 'xyz' ? '1 股' : '完全稀释股数'}</span></div></div><div className="formula"><span>溢价</span><code>Binance 每股 ÷ {contract.name} 每股 − 1</code></div><p className="method-note">各所合约按不同口径报价：Binance ANTUSDT 与 xyz:ANT 为每股价格，io:ANTH 以每 10 亿完全稀释股估值报价；Binance 于 2026-11-17 以 ANTUSDT 取代按每 10 亿流通股估值报价的 ANTHROPICUSDT，此前的历史按 Binance 的合约换算系数 13.116 折算为每股价格；Lighter RH ANTHROPIC 按 Lighter Pre-IPO 规则以假设 10 亿总股本中的 1 股报价（价格 × 10 亿 = 估值），IPO 后按股价 × 完全稀释股数 ÷ 10 亿结算，与 io:ANTH 同口径。{sharesNote}。io:ANTH 与 Lighter RH 的实时与历史每股价格均按这份股数换算，修改服务配置的股数后重新计算；换算基于估算，收敛不保证。正数表示 Binance 较贵。Binance 以 USDT、Hyperliquid 以 USDC 等稳定币、Lighter RH 以 USDG 结算，未做稳定币汇率调整。</p><div className="listing-note"><span>历史起点</span><b>{data ? date(data.coverage.firstObservation, true) : '—'}</b></div></aside></div>

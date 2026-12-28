@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { StateRow } from '../../../src/varlighter/views.ts';
@@ -59,7 +60,7 @@ const HistoryPlot = memo(function HistoryPlot({ data, minutes }: { data: ReturnT
 type ChartProps = { row: StateRow; signalTime: number | null; onExpired: () => void };
 
 export function OverviewChart({ row, signalTime, onExpired }: ChartProps) {
-  const [minutes, setMinutes] = useState(60);
+  const [{ minutes }, changeRange] = useListFilters('dex.chart', { minutes: [60, ...OVERVIEW_RANGES.map(r => r.minutes)] });
   const hours = Math.ceil(minutes / 60);
   const history = useLiveResource(historyPath(row.key, hours), {
     intervalMs: REFRESH_MS, timeoutMs: 15_000, onExpired,
@@ -102,7 +103,7 @@ export function OverviewChart({ row, signalTime, onExpired }: ChartProps) {
         <div className="vl-history-actions">
           <div className="vl-seg" role="group" aria-label="价差时间范围">
             {OVERVIEW_RANGES.map(range => <button type="button" key={range.minutes} aria-pressed={minutes === range.minutes}
-              onClick={() => setMinutes(range.minutes)}>{range.label}</button>)}
+              onClick={() => changeRange({ minutes: range.minutes })}>{range.label}</button>)}
           </div>
           {document.fullscreenEnabled && <button type="button" className="vl-expand" aria-label={fullscreen ? '退出全屏' : '全屏查看配对历史'} onClick={() => void expand()}>
             {fullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}

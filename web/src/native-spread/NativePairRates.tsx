@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
+import { useMemo } from 'react';
 import type { NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
 import type { NativeSpreadFunding } from '../../../src/native-spread/funding.ts';
 import type { ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
@@ -12,7 +13,7 @@ const requirements: ScannerDataRequirements = { metrics: false, historyHours: [2
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function useNativePairRates(pairs: readonly NativeSpreadPositionPair[], onExpired: () => void) {
-  const [window, select] = useState<RateWindow>('24');
+  const [{ window }, changeWindow] = useListFilters('native.rates', { window: ['24', '168', '720'] });
   const path = nativeFundingPath(pairs);
   const current = useLiveResource<NativeSpreadFunding>(path ?? '/api/native-spread/funding', {
     intervalMs: 30_000, timeoutMs: 20_000, enabled: !!path, onExpired,
@@ -30,7 +31,7 @@ export function useNativePairRates(pairs: readonly NativeSpreadPositionPair[], o
     const settled = realizedRates(nativeHistoryPair(pair), history.report, window, now, history.error);
     return { settled, item: issue ? undefined : item, issue };
   };
-  return { window, select, read };
+  return { window, select: (window: RateWindow) => changeWindow({ window }), read };
 }
 
 export type PairRates = ReturnType<typeof useNativePairRates>;

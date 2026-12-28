@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useState } from 'react';
 import { CircleStop, Layers3, Pause, Settings2, Star } from 'lucide-react';
 import { baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf } from '../../../src/crossex/pair.ts';
@@ -144,7 +145,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
   state: State; portfolio: PortfolioView; vm: CrossExVM; onExpired: () => void;
 }) {
   const [settings, setSettings] = useState(false);
-  const [filter, setFilter] = useState<'all' | 'running' | 'attention'>('all');
+  const [{ filter }, changeFilters] = useListFilters('crossex.portfolio', { filter: ['all', 'running', 'attention'] });
   const { pairs, limits } = portfolio;
   const current = pairs.find(row => row.key === vm.activeKey);
   const account = vm.unavailable ? null : currentTaskAccount(state, vm.now);
@@ -194,7 +195,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
       </small>
       {(pairs.length > 4 || filter !== 'all') && <div className="cx-seg" role="group" aria-label="筛选组合">
         {([['all', '全部'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>
-          <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}</button>)}
+          <button type="button" key={key} aria-pressed={filter === key} onClick={() => changeFilters({ filter: key })}>{label}</button>)}
       </div>}
     </div>}
     {items.length > 0 ? <div className="cx-portfolio-scroll">

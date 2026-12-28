@@ -395,6 +395,11 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       await cockpit.getByText('Apyx Morpho').waitFor();
       await cockpit.getByText('bn***01').waitFor();
       await cockpit.getByText('模拟/观察 1（不计入）').waitFor();
+      const abnormal = cockpit.getByRole('button', { name: /仅看异常/ });
+      await abnormal.click();
+      await page.reload();
+      assert.equal(await abnormal.getAttribute('aria-pressed'), 'true');
+      await abnormal.click();
       await cockpit.locator('[data-strategy-card="mev"].simulated').getByText('不计入').waitFor();
       await cockpit.getByText(/含手动 .*44,500/).waitFor();
       await assertCleanLayout(page, `${label}:overview`);

@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronDown, Clock3, Info, MoveRight, RefreshCw } from 'lucide-react';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import { OIL_CANDLE_MS, oilSpread } from '../../../src/vendor/oil-market.mjs';
@@ -63,8 +64,10 @@ export function DualLegMonitorPanel<Q extends MainQuote, D extends MonitorCandle
   footerLeft: string;
   onExpired: () => void;
 }) {
-  const [requestedRange, setRange] = useState<number | null>(defaultRange);
-  const [mode, setMode] = useState<ChartMode>(defaultMode);
+  const [{ requestedRange, mode }, changeChart] = useListFilters('monitor.' + market, {
+    requestedRange: [defaultRange, ...ranges.map(item => item.days)], mode: [defaultMode, ...chartConfig.modes],
+  });
+  const setRange = (requestedRange: number | null) => changeChart({ requestedRange });
   const [details, setDetails] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const quoteLive = useLiveResource<Q>(quotePath, { intervalMs: QUOTE_MS, timeoutMs: READ_TIMEOUT_MS, parse: parseQuote, retain: mainQuoteRetention, onExpired });
@@ -103,7 +106,7 @@ export function DualLegMonitorPanel<Q extends MainQuote, D extends MonitorCandle
       : data?.status === 'snapshot' && <div className="notice"><Info size={16} aria-hidden="true" />K 线采集暂停{data.lastError ? `（${data.lastError}）` : ''}，图表展示 {stamp(data.fetchedAt)} 保存的行情。</div>}
     {notices.map(text => <div className="notice" key={text}><Info size={16} aria-hidden="true" />{text}</div>)}
     <div className="hynix-chart-group"><section className="metrics readout" aria-label="最新价差概览">{renderMetrics({ quote, stats, rangeLabel })}</section>
-    <SpreadChart data={chartPoints} loading={historyPending} range={range} onRangeChange={setRange} mode={mode} onModeChange={setMode} config={chartConfig} trades={trades} tradeMarket={market} />
+    <SpreadChart data={chartPoints} loading={historyPending} range={range} onRangeChange={setRange} mode={mode} onModeChange={mode => changeChart({ mode })} config={chartConfig} trades={trades} tradeMarket={market} />
     <p className="chart-footnote"><Info size={13} aria-hidden="true" />{chartFootnote}</p></div>
     <ExchangeComparison market={market} onExpired={onExpired} onSpreads={setVenueSpreads} />
     {renderFunding({ range: requestedRange, onRangeChange: setRange, currentQuote: quoteDisplay.current ? quote : null })}

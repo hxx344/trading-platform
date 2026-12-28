@@ -74,6 +74,75 @@ for (const size of [viewport, mobile]) {
     assert.ok(await node.evaluate(element => element.isConnected));
   });
 
+  test(`持仓页仅保存只读筛选，重载校验当前账户目录，${size.width}px`, async t => {
+    const site = await loadingSite(t, 'nonempty');
+    const page = await openPage(t, browser, site, size);
+    const snapshot = { schemaVersion: 1, generatedAt: new Date().toISOString(), exchanges: ['Binance', 'Gate'].map(name => ({
+      id: name.toLowerCase(), name, accounts: [{ id: 'default', name: name + ' 模拟账户', configured: true, scopes: [] }],
+    })) };
+    await page.route('**/api/asset/positions', route => json(route, snapshot));
+    await page.goto(site.origin + '/#/positions');
+    const filters = page.locator('.positions-filters');
+    const exchange = filters.locator('select').first(), account = filters.locator('select').last();
+    const search = filters.getByRole('searchbox'), toggle = filters.getByRole('checkbox');
+    await exchange.selectOption('gate');
+    await account.selectOption({ index: 1 });
+    const selected = await account.inputValue();
+    assert.ok(selected);
+    await search.fill('ETH');
+    await toggle.check();
+    await page.reload();
+    await account.locator('option').nth(1).waitFor({ state: 'attached' });
+    assert.equal(await exchange.inputValue(), 'gate');
+    assert.equal(await account.inputValue(), selected);
+    assert.equal(await search.inputValue(), 'ETH');
+    assert.equal(await toggle.isChecked(), true);
+    assert.doesNotMatch(await page.evaluate(() => localStorage.getItem('tp.filters.asset.positions.v1')), /模拟账户|configured|scopes/);
+    snapshot.exchanges.pop();
+    await page.reload();
+    await exchange.locator('option[value="binance"]').waitFor({ state: 'attached' });
+    assert.equal(await exchange.inputValue(), '');
+    assert.equal(await account.inputValue(), '');
+    assert.equal(await search.inputValue(), 'ETH');
+    await filters.getByRole('button', { name: '清除筛选' }).click();
+    await page.reload();
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await toggle.isChecked(), false);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  });
+
+  test(`日志恢复有效筛选和时间，拒绝倒置输入，清空后不残留，${size.width}px`, async t => {
+    const site = await loadingSite(t, 'nonempty');
+    const page = await openPage(t, browser, site, size);
+    await page.goto(site.origin + '/#/logs');
+    const logs = page.locator('[data-logs]');
+    const problems = logs.locator('[data-log-filter="problems"]');
+    const source = logs.locator('[data-log-source-select]');
+    const custom = logs.getByRole('button', { name: '自定义' });
+    const from = logs.locator('[data-log-from]'), to = logs.locator('[data-log-to]');
+    await problems.click();
+    await source.selectOption('market');
+    await custom.click();
+    await from.fill('2026-12-01T00:00');
+    await to.fill('2026-12-02T00:00');
+    await to.fill('2026-11-30T23:59');
+    await logs.getByText(/起始时间不能晚于结束时间/).waitFor();
+    await page.reload();
+    assert.equal(await problems.getAttribute('aria-pressed'), 'true');
+    assert.equal(await source.inputValue(), 'market');
+    await custom.click();
+    assert.equal(await from.inputValue(), '2026-12-01T00:00');
+    assert.equal(await to.inputValue(), '2026-12-02T00:00');
+    await logs.locator('[data-log-window="6h"]').click();
+    await page.reload();
+    assert.equal(await logs.locator('[data-log-window="6h"]').getAttribute('aria-pressed'), 'true');
+    await logs.locator('[data-log-reset]').click();
+    await page.reload();
+    assert.equal(await source.inputValue(), 'all');
+    assert.equal(await logs.locator('[data-log-window="all"]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await problems.getAttribute('aria-pressed'), 'false');
+  });
+
   test(`持仓切回不显示加载条，保留筛选，拒权撤下数据，${size.width}px`, async t => {
     const site = await loadingSite(t, 'nonempty');
     const page = await openPage(t, browser, site, size);

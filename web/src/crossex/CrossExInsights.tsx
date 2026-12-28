@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { useCallback, useContext, useMemo, useState } from 'react';
 import { ChevronDown, Scale, WalletCards } from 'lucide-react';
 import type Decimal from '../../../src/vendor/decimal.mjs';
@@ -21,7 +22,7 @@ const amounts = (values: Record<string, string>) => Object.entries(values)
 const discard = () => true;
 
 function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: State; onExpired: () => void }) {
-  const [days, setDays] = useState(30);
+  const [{ days }, changeWindow] = useListFilters('crossex.funding', { days: [30, 7, 90] });
   const [ends, setEnds] = useState<number[]>([]);
   const [page, setPage] = useState(0);
   const before = ends.at(-1), bindingVersion = state.bindingVersion;
@@ -40,8 +41,8 @@ function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: St
   return <div className="cx-funding-history">
     <div className="cx-line">
       <div className="cx-seg" role="group" aria-label="资金费查询窗口">
-        {[7, 30, 90].map(n => <button type="button" key={n} aria-pressed={days === n}
-          onClick={() => { setDays(n); setEnds([]); setPage(0); }}>{n} 天</button>)}
+        {([7, 30, 90] as const).map(n => <button type="button" key={n} aria-pressed={days === n}
+          onClick={() => { changeWindow({ days: n }); setEnds([]); setPage(0); }}>{n} 天</button>)}
       </div>
       <div className="toolbar">
         <button type="button" className="button secondary" disabled={!data} onClick={() => {

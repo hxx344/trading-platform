@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import './options.css';
 import { m50SignalDay } from '../../../src/options/m50-day.ts';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -77,7 +78,13 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const [preparing, setPreparing] = useState<'open' | 'close' | null>(null);
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
   const [stops, setStops] = useState<Set<string>>(() => new Set());
-  const [performanceChoice, setPerformanceChoice] = useState<PerformanceChoice>(() => ({ currency: null, expanded: new Set() }));
+  const [{ currency }, changePerformance] = useListFilters('options.performance', { currency: '' });
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const performanceChoice: PerformanceChoice = { currency: currency || null, expanded };
+  const setPerformanceChoice = (choice: PerformanceChoice) => {
+    if (choice.currency !== performanceChoice.currency) changePerformance({ currency: choice.currency ?? '' });
+    setExpanded(choice.expanded);
+  };
   const [toggling, setToggling] = useState(false);
   const [selectedCloseGroup, setSelectedCloseGroup] = useState('');
   // M50: the BTC perpetual beside the opening, off unless picked; 'custom' takes the typed percentage.

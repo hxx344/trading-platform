@@ -1,3 +1,4 @@
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Fragment, memo, useMemo, useState } from 'react';
 import type {
   FundingArbDetailView,
@@ -345,17 +346,18 @@ export function ReplayCharts({ tracking, domain, hover, hours }: {
 
 const groupLabels = { net: '净收益榜', gap: '实时年化榜', watch: '自选组合' };
 export function TrackingPanel({ report }: { report: FundingArbStateView['tracking'] }) {
-  const [hours, setHours] = useState(72);
-  const [basis, setBasis] = useState('book1000');
+  const [{ hours, basis }, changeFilters] = useListFilters('funding.tracking', {
+    hours: [72, 24, 168], basis: ['book1000', 'depth1000', 'depth10000'],
+  });
   const rows = report.stats.filter(r => r.hours === hours && r.method + r.amountUsd === basis);
   return <section className="panel funding-arb-report" aria-label="机会复盘">
     <div className="panel-heading">
       <h2>机会复盘</h2>
       <div className="funding-arb-filter-row">
-        <select className="funding-arb-select" aria-label="复盘持有时长" value={hours} onChange={e => setHours(Number(e.target.value))}>
+        <select className="funding-arb-select" aria-label="复盘持有时长" value={hours} onChange={e => changeFilters({ hours: Number(e.target.value) as typeof hours })}>
           {[24,72,168].map(h => <option key={h} value={h}>持有 {h} 小时</option>)}
         </select>
-        <select className="funding-arb-select" aria-label="复盘成交口径" value={basis} onChange={e => setBasis(e.target.value)}>
+        <select className="funding-arb-select" aria-label="复盘成交口径" value={basis} onChange={e => changeFilters({ basis: e.target.value as typeof basis })}>
           <option value="book1000">买卖一价 · 1,000 U</option><option value="depth1000">深度 · 1,000 U</option><option value="depth10000">深度 · 10,000 U</option>
         </select>
       </div>

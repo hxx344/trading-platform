@@ -494,6 +494,14 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByLabel('每页条数').selectOption('100');
   await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
 
+  // 应恢复本地的每页条数，重进时从第一页加载。
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 2 / 6 页').waitFor();
+  await page.getByRole('button', { name: '近期成交', exact: true }).click();
+  await page.getByRole('button', { name: '全部成交', exact: true }).click();
+  await page.locator('.cx-pagination').getByText('共 501 条 · 第 1 / 6 页').waitFor();
+  assert.equal(await page.getByLabel('每页条数').inputValue(), '100');
+
   // Venue filter
   await page.getByRole('group', { name: '场所筛选' }).getByRole('button', { name: 'Binance', exact: true }).click();
   await page.locator('.cx-pagination').getByText('共 1 条 · 第 1 / 1 页').waitFor();
@@ -569,7 +577,9 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   await page.getByRole('button', { name: '近期成交', exact: true }).click();
   await allPairs.filter({ hasText: '普通 Maker + FOK 补对冲' }).waitFor();
   await page.getByRole('button', { name: '全部成交', exact: true }).click();
-  await page.locator('.cx-pagination').getByText('共 2 条 · 第 1 / 1 页').waitFor();
+  await allPairs.filter({ hasText: '普通 Maker + FOK 补对冲' }).waitFor();
+  assert.equal(await page.getByLabel('每页条数').inputValue(), '100');
+  assert.equal(await page.getByRole('group', { name: '明细视图' }).getByRole('button', { name: /双腿配对明细/ }).getAttribute('aria-pressed'), 'true');
 
   // Auth error clears snapshot and shows error
   batchMode = 'auth-err';

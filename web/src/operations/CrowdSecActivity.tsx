@@ -1,10 +1,10 @@
+import { filterText, useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useState } from 'react';
 import { ChevronDown, Search, Shield } from 'lucide-react';
 import type { CrowdSecActivity, CrowdSecAlert, CrowdSecBan } from '../../../src/service/crowdsec.ts';
 import { useCoarseNow } from '../use-live-resource.ts';
 
 type Row = CrowdSecBan | CrowdSecAlert;
-type Tab = 'bans' | 'alerts';
 const PAGE_SIZE = 5;
 const countries = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['zh-CN'], { type: 'region' }) : null;
 const rules: Record<string, string> = {
@@ -67,8 +67,9 @@ function EventRow({ row, now, stale }: { row: Row; now: number; stale: boolean }
 export function ActivityPanel({ data, sampledAt, now, receivedAt, failed }: {
   data: CrowdSecActivity | null | undefined; sampledAt: number; now: number; receivedAt: number | null; failed: boolean;
 }) {
-  const [tab, setTab] = useState<Tab>();
-  const [query, setQuery] = useState('');
+  const [{ tab, query }, changeFilters] = useListFilters('crowdsec.activity', {
+    tab: [null, 'bans', 'alerts'], query: filterText(96),
+  });
   const [page, setPage] = useState(0);
   const local = useCoarseNow(10_000, receivedAt);
   const [wake, setWake] = useState(0);
@@ -101,12 +102,12 @@ export function ActivityPanel({ data, sampledAt, now, receivedAt, failed }: {
       <h2><Shield size={16} aria-hidden />封禁与告警</h2>
       <div className="cs-tabs" role="group" aria-label="查看明细">
         {(['bans','alerts'] as const).map(key => <button type="button" key={key} aria-pressed={active === key}
-          onClick={() => { setTab(key); setPage(0); }}>
+          onClick={() => { changeFilters({ tab: key }); setPage(0); }}>
           {key === 'bans' ? '封禁快照' : '24 小时告警'} <b>{data[key].length}{(key === 'bans' ? data.moreBans : data.moreAlerts) ? '+' : ''}</b>
         </button>)}
       </div>
       <div className="cs-search"><Search size={14} aria-hidden /><input type="search" aria-label="筛选明细" placeholder="搜索 IP、地区、AS 或规则"
-        value={query} maxLength={96} onChange={event => { setQuery(event.target.value); setPage(0); }} /></div>
+        value={query} maxLength={96} onChange={event => { changeFilters({ query: event.target.value }); setPage(0); }} /></div>
     </div>
     <div className="cs-hint">{stale && <b>历史快照 · </b>}{stamp(sampledAt)} · {bans
       ? '采样时全库生效的引擎和手动封禁，含网段。社区与订阅名单仅计入汇总。'

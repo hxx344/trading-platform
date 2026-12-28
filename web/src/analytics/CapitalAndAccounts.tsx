@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Download, Layers, ListOrdered } from 'lucide-react';
 import {
   analyticsExportFilename, analyticsExportUrl, formatSignedPct, formatSignedUsd, formatUsd,
@@ -16,7 +16,12 @@ const tone = (n: number | null | undefined) => n == null || !Number.isFinite(n) 
 type EffSortKey = 'score' | 'netUsd' | 'trades' | 'principalUsd' | 'returnPct' | 'simpleAnnualPct' | 'realizedDrawdownUsd' | 'grossPnlUsd' | 'turnoverUsd' | 'afterFeesUsd';
 
 function RankTable({ rows, principal }: { rows: StrategyAttributionRow[]; principal: boolean }) {
-  const [sort, setSort] = useState<{ key: EffSortKey; dir: 'desc' | 'asc' }>({ key: 'score', dir: 'desc' });
+  const [sort, changeSort] = useListFilters(principal ? 'analytics.principal' : 'analytics.turnover', {
+    key: principal
+      ? ['score', 'netUsd', 'trades', 'principalUsd', 'returnPct', 'simpleAnnualPct', 'realizedDrawdownUsd'] as const
+      : ['score', 'grossPnlUsd', 'turnoverUsd', 'afterFeesUsd'] as const,
+    dir: ['desc', 'asc'],
+  });
   const base = rows.flatMap(row => {
     const score = principal ? row.efficiency?.dailyPer10k :
       row.grossPnlUsd != null && row.turnoverUsd && row.turnoverUsd > 0 ? 10_000 * row.grossPnlUsd / row.turnoverUsd : null;
@@ -44,7 +49,7 @@ function RankTable({ rows, principal }: { rows: StrategyAttributionRow[]; princi
     const diff = valOf(b, sort.key) - valOf(a, sort.key);
     return sort.dir === 'desc' ? diff : -diff;
   });
-  const toggle = (key: EffSortKey) => setSort(prev => prev.key === key ? { key, dir: prev.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' });
+  const toggle = (key: EffSortKey) => changeSort({ key, dir: sort.key === key && sort.dir === 'desc' ? 'asc' : 'desc' });
   const ariaOf = (key: EffSortKey): 'ascending' | 'descending' | 'none' => sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
   const headBtn = (key: EffSortKey, label: string) => (
     <th className="num" aria-sort={ariaOf(key)}>
@@ -89,7 +94,7 @@ function RankTable({ rows, principal }: { rows: StrategyAttributionRow[]; princi
 }
 
 export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport }) {
-  const [principal, setPrincipal] = useState(true);
+  const [{ principal }, changeDisplay] = useListFilters('analytics.capital', { principal: true });
   const { portfolio, attribution, range } = report;
   const rows = attribution.modules.filter(r => r.enabled && !r.paperOnly);
   const holdings = attribution.sharedHoldings ?? [];
@@ -105,14 +110,14 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
         <h2><ListOrdered size={16} aria-hidden="true" />资金效率</h2>
         <div className="an-range-group" role="group" aria-label="资金效率排名口径">
           {[true, false].map(v => <button type="button" key={String(v)} className={'an-range-btn' + (principal === v ? ' active' : '')}
-            aria-pressed={principal === v} onClick={() => setPrincipal(v)}>{v ? '已平本金' : '名义成交额'}</button>)}
+            aria-pressed={principal === v} onClick={() => changeDisplay({ principal: v })}>{v ? '已平本金' : '名义成交额'}</button>)}
         </div>
       </header>
       <div className="an-book-period">
         <span>北京时间　{report.windowStartMs == null ? '最早留存' : when(report.windowStartMs)} 至 {when(report.windowEndMs)}</span>
         <span>资产日快照　{portfolio.startDate && portfolio.endDate ? portfolio.startDate + ' 至 ' + portfolio.endDate : '暂无'}</span>
       </div>
-      <RankTable rows={rows} principal={principal} />
+      <RankTable key={principal ? 'principal' : 'turnover'} rows={rows} principal={principal} />
       <div className="an-book-copy">{principal
         ? '按窗口内已平实盘的净额 ÷ 全持有期本金日 × 10,000 排序。平均占用按首开至末平计算，同时持有的本金相加。简单年化按 365 天折算，短期样本波动较大。'
         : '已平毛额 ÷ 窗口内开平成交额 × 10,000。分母包含尚未平仓的交易，不能用作本金回报。扣交易费后仍未计入资金费和股息。'}

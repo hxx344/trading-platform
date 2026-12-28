@@ -2,12 +2,11 @@
 // - 零内联 style=、零 <script>、零外域 <img>，严格遵守生产 CSP；
 // - 四大区块：页头+KPI+健康胶囊、区域一全市场初筛雷达、区域二深度观察池总览与人工核验添加、
 //   区域三单币四维详情+三联同步 SvgPlot/createHoverStore() 叠图复盘+2×2 四维明细卡片、区域四飞书告警。
+import { useListFilters } from '../shared/use-list-filters.ts';
 import './token-regime.css';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { TokenRegimeChainId } from '../../../src/token-regime/contracts.ts';
 import type {
-  DetailTimeRange,
-  PerpHistoryInterval,
   RadarRowView,
   SearchCandidateResult,
   TokenChainBinding,
@@ -83,8 +82,9 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     return data.watchlist[0]?.id ?? null;
   }, [data, selectedId]);
 
-  const [detailRange, setDetailRange] = useState<DetailTimeRange>('7d');
-  const [detailInterval, setDetailInterval] = useState<PerpHistoryInterval>('1h');
+  const [{ detailRange, detailInterval }, changeDetail] = useListFilters('tokenRegime.detail', {
+    detailRange: ['7d', '24h', '3d', '30d'], detailInterval: ['1h', '4h'],
+  });
 
   const detailPath = activeTokenId
     ? `${TOKEN_REGIME_DETAIL_PATH}?id=${encodeURIComponent(activeTokenId)}&range=${detailRange}&interval=${detailInterval}`
@@ -484,8 +484,8 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           storageAvailable={data.storageAvailable}
           detailRange={detailRange}
           detailInterval={detailInterval}
-          onChangeRange={setDetailRange}
-          onChangeInterval={setDetailInterval}
+          onChangeRange={detailRange => changeDetail({ detailRange })}
+          onChangeInterval={interval => changeDetail({ detailInterval: interval === '4h' ? '4h' : '1h' })}
           onRetryDetail={() => void detailRes.refresh()}
           tagDraft={tagDraft}
           onChangeTagDraft={setTagDraft}

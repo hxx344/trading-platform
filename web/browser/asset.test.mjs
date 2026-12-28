@@ -205,8 +205,14 @@ test('总览按实际持有绘制构成，区间联动只改变走势和区间�
   const ranges = await trend.boundingBox(), map = await composition.boundingBox();
   assert.ok(map.y > ranges.y + ranges.height);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const manual = page.getByRole('group', { name: '筛选资产' }).getByRole('button', { name: '手动维护' });
+  await manual.click();
   await composition.getByRole('button', { name: '全部明细' }).click();
   assert.ok(await page.getByRole('region', { name: '资产明细' }).evaluate(element => document.activeElement === element));
+  assert.equal(await manual.getAttribute('aria-pressed'), 'false');
+  await page.reload();
+  await trend.getByRole('button', { name: '7天', pressed: true }).waitFor();
+  assert.equal(await manual.getAttribute('aria-pressed'), 'true');
 });
 
 test('每日变化保留中间缺日，选中无快照日时不借用邻日金额，方向键定位左右快照', async t => {

@@ -358,6 +358,12 @@ for (const size of [viewport, mobile]) {
       await page.setViewportSize(size);
     }
 
+    await memory.getByRole('button', { name: '行情' }).click();
+    await page.reload();
+    await memory.locator('path[data-series="market-heap"]').waitFor();
+    assert.equal(await trend.locator('[data-metrics-range="1h"]').getAttribute('aria-pressed'), 'true');
+    assert.match(await rows.first().innerText(), /monitor\.sqlite/);
+
     // 2. 日志页：经真实拆分控制面拉取 /api/logs/control，校验来源连通、筛选、跨 4 进程 Trace 与 CSV/JSON 导出
     await page.goto(site.origin + '/#/logs');
     const logs = page.locator('[data-logs]');
@@ -384,12 +390,19 @@ for (const size of [viewport, mobile]) {
     await logs.getByText('页面资源热切换完成').waitFor();
     assert.equal(await logs.locator('tbody tr').count(), 1);
 
+    await logs.locator('[data-log-search]').fill('尚未提交');
+    await page.reload();
+    await logs.getByText('页面资源热切换完成').waitFor();
+    assert.equal(await logs.locator('[data-log-search]').inputValue(), '热切换');
+
     // 清空并点击表格中的 traceId 芯片，验证跨 4 进程（control -> executor -> market -> dex）Trace 链路视图
     await logs.locator('[data-log-reset]').click();
     await logs.locator(`[data-trace-chip="${traceId}"]`).first().click();
     const tracePanel = logs.locator('[data-trace-panel]');
     await tracePanel.waitFor();
+    await page.reload();
     await tracePanel.locator('[data-trace-step]').nth(3).waitFor();
+    assert.equal(await logs.locator('[data-log-trace-input]').inputValue(), traceId);
     assert.equal(await tracePanel.locator('[data-trace-step]').count(), 4);
     assert.deepEqual(
       await tracePanel.locator('[data-trace-step]').evaluateAll(nodes => nodes.map(n => n.getAttribute('data-trace-step'))),

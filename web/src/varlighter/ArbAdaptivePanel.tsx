@@ -1,5 +1,6 @@
 // 自适应套利（#/varlighter/arb）每配对参数演化可视化示波器与回测轨迹组件：
 // 严格遵守 CSP（零内联 style= / <style>）与全站 design tokens（tokens.css）。
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { Activity, AlertTriangle, Crosshair, LoaderCircle, RefreshCw, Sparkles, Waves } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { api, ApiError } from '../api.ts';
@@ -751,13 +752,14 @@ export function ArbAdaptivePanel({
   onExpired: () => void;
   onSparkHydrated?: (symbol: string, spark: ArbSparkPoint[]) => void;
 }) {
-  const [hours, setHours] = useState<number>(24);
+  const [{ hours, showAllRail }, changeDisplay] = useListFilters('dex.adaptiveChart', {
+    hours: [24, ...HOURS_OPTIONS.map(item => item.value)], showAllRail: false,
+  });
   const [historyState, setHistoryState] = useState<{ scopeKey: string; view: ArbHistoryView } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hover] = useState(createHoverStore);
   const hoverTime = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
-  const [showAllRail, setShowAllRail] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const onExpiredRef = useRef(onExpired);
   onExpiredRef.current = onExpired;
@@ -919,7 +921,7 @@ export function ArbAdaptivePanel({
                   key={opt.value}
                   type="button"
                   aria-pressed={hours === opt.value}
-                  onClick={() => setHours(opt.value)}
+                  onClick={() => changeDisplay({ hours: opt.value })}
                 >
                   {opt.label}
                 </button>
@@ -961,7 +963,7 @@ export function ArbAdaptivePanel({
             <button
               type="button"
               className="vl-arb-rail-toggle"
-              onClick={() => setShowAllRail(prev => !prev)}
+              onClick={() => changeDisplay({ showAllRail: !showAllRail })}
             >
               {showAllRail ? `只看已启用 (${selectedCandidates.length})` : `全部候选 (${candidates.length})`}
             </button>

@@ -158,7 +158,8 @@ describe('options manual_custom UI', { concurrency: 2 }, () => {
     await page.locator('#customAddLegBtn').click();
     assert.equal(await page.locator('.custom-leg-card').count(), 3);
     const expiryPattern = `**/api/options/market?expiry=${NEXT_EXPIRY}`;
-    await page.route(expiryPattern, route => route.fulfill({ status: 502, json: { message: '期权链临时不可用' } }), { times: 1 });
+    // 在验证错误态和开仓拦截之前，轮询与重试不能抢先用正常快照消除故障。
+    await page.route(expiryPattern, route => route.fulfill({ status: 502, json: { message: '期权链临时不可用' } }));
     await page.getByLabel('第 3 条腿到期日').selectOption(String(NEXT_EXPIRY));
     await visibleText(page.locator('.strategy-panel'), /期权链加载失败：期权链临时不可用/);
     assert.equal(await page.getByRole('button', { name: '实盘开仓自定义组合' }).isDisabled(), true);

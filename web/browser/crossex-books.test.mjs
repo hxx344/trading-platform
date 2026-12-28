@@ -146,8 +146,12 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
   await page.getByLabel('每批上限').fill('1518');
   const hold = Promise.withResolvers();
-  const statePath = '**/api/crossex/state?short=BINANCE*';
-  await page.route(statePath, async route => { await hold.promise; await route.continue(); });
+  // 只阻塞替身的 REST 读取。浏览器可以自行取消过期轮询，不会在解锁时二次处理已取消的 route。
+  const readState = service.state.bind(service);
+  const pausedState = t.mock.method(service, 'state', async (short, ...args) => {
+    if (short === 'BINANCE') await hold.promise;
+    return readState(short, ...args);
+  });
   try {
     books.push('BINANCE', snapshot());
     await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
@@ -182,8 +186,8 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     assert.match(await cell('买一', 0).innerText(), /9\.99/);
     assert.match(await spread('open', true).innerText(), /—/);
   } finally {
+    pausedState.mock.restore();
     hold.resolve();
-    await page.unroute(statePath);
   }
 
   flags.stale = true;

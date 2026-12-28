@@ -142,4 +142,9 @@
 .ns-desk .ns-phase[data-phase="working"] { color: var(--info); background: var(--info-soft); }
 .ns-desk .ns-phase[data-phase="review"] { color: var(--warning); background: var(--warning-soft); }
 .ns-desk .ns-progress-line strong { font-size: 1rem; color: var(--text-primary); }
+.ns-desk .ns-increase-rates { margin-top: var(--space-sm); padding: var(--space-md); border-radius: var(--radius-md); background: var(--surface-2); }
+.ns-desk .ns-increase-rates dl { display: grid; gap: var(--space-xs); margin-block: var(--space-sm); font-size: .8125rem; }
+.ns-desk .ns-increase-rates dl > div { display: flex; justify-content: space-between; gap: var(--space-sm); }
+.ns-desk .ns-increase-rates dd { margin: 0; font-weight: 600; }
+.ns-desk .ns-increase-rates small { color: var(--text-secondary); }
 .ns-desk .ns-details-panel > .ns-settle.ns-warning-note { margin-inline: var(--ns-pad); }

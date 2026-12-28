@@ -122,3 +122,17 @@ test('加仓预览分别按面值核对真正原仓和本次两腿委托量', ()
   preview.legs[1].quantity = '4';
   assert.throws(() => nativePreview(preview), /新增/);
 });
+
+test('分时加仓确认必须收到选定首腿的被动挂单证据和正确执行顺序', () => {
+  const preview = openPreview(randomUUID(), false);
+  Object.assign(preview.intent.native, { increase: { baselineId: randomUUID(), held: '3' }, firstLegMaker: true, makerLeadSide: 'short',
+    automation: { timed: { totalQuantity: '2', maxQuantity: '1', intervalSec: 5, spreadPercent: '0', maxLegUsdt: '3000' } } });
+  for (const leg of preview.legs) leg.baseline = '3';
+  assert.throws(() => nativePreview(preview));
+  preview.legs.reverse();
+  assert.throws(() => nativePreview(preview));
+  preview.legs[0].nativeLead = { tif: 'ioc' };
+  assert.throws(() => nativePreview(preview));
+  preview.legs[0].nativeLead = { tif: 'gtx' };
+  assert.equal(nativePreview(preview).legs[0].venue, 'binance');
+});

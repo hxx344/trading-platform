@@ -10,7 +10,7 @@ import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type Na
 import { advanceNegativeFundingStreak, detectFundingLegSwitchFromSignal, evaluateFundingPayback, evaluateSettlementCloseFreeze } from './funding-guard.ts';
 import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { closeCandidates, openCandidate, ladderTargets, quantityGrid, type LadderMove } from './ladder.ts';
-import { timedOpenCap, timedQuantity, timedVarBound, type TimedGrid } from './timed.ts';
+import { timedInputs, timedOpenCap, timedQuantity, timedVarBound, type TimedGrid } from './timed.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
@@ -70,7 +70,7 @@ function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void
   const spec = rule.ticket.automation;
   const shortLead = nativeMakerLeadIsShort(rule.ticket);
   if (spec.timed) {
-    const grid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+    const { grid } = timedInputs(rule.ticket, plan.legs);
     if (action !== rule.ticket.action || grid.step !== rule.timedGrid!.step) {
       reject('native_binding', '分时计划方向或两所步长变化，请重新核对', 409);
     }
@@ -140,7 +140,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   });
   /** Called again inside the executor's confirm transaction, including for manual previews issued before the rule started. */
   function guard(pair: NativePair, session: string) {
-    if (active().some(rule => sameNativePair(pair, rule.ticket) && ruleSession(rule.id) !== session)) reject('native_owned', '该账户合约由自动规则占用，请先结束规则', 409);
+    const owners = active().filter(rule => sameNativePair(pair, rule.ticket));
+    if (owners.some(rule => ruleSession(rule.id) !== session)) reject('native_owned', '该账户合约由自动规则占用，请先结束规则', 409);
+    return owners[0];
   }
   function start(input: unknown, session: string, takePlan: (id: string) => NativeRulePreview) {
     const body = parseConfirm(input);
@@ -168,7 +170,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         rule.phase = ticket.action === 'close' ? 'holding' : 'waiting';
         rule.note = timedWaiting(ticket.action);
         rule.nextAt = 0;
-        rule.timedGrid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+        rule.timedGrid = timedInputs(ticket, plan.legs).grid;
         rule.principals = plan.legs.map(leg => {
           const offset = sub(mul(leg.baseline, leg.instrument.contractSize), rule.held);
           if (cmp(offset, '0') < 0) reject('close_exceeds_position', '分时平仓总量超过可平持仓', 409);
@@ -679,11 +681,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (!current()) return;
     validatePlan(rule, plan, action);
     if (timed) {
-      const planGrid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+      const { grid: planGrid, books: planBooks } = timedInputs(ticket, plan.legs, plan.quoteEvidence);
       liveTimedGrids.set(rule.id, planGrid);
       if (openCap && cmp(plan.notional, openCap) > 0) reject('native_budget', '当前价格超出分时计划开仓额度，等待新报价', 409);
       if (openCap && !plan.quoteEvidence) reject('quote_incomplete', '开仓最小下单量变化，等待重新询价', 409);
-      if (timedBatchQuantity(timed, planGrid, rule.timedGrid!, left, openCap ? plan.quoteEvidence : undefined) !== ticket.quantity) {
+      if (timedBatchQuantity(timed, planGrid, rule.timedGrid!, left, openCap ? planBooks : undefined) !== ticket.quantity) {
         reject('quote_incomplete', '本批数量限制变化，等待重新询价', 409);
       }
     }

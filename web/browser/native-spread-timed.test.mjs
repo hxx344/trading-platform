@@ -634,3 +634,93 @@ test('配对加仓与双向 ADL 自动平衡，双视口经原生 HTTP 执行和
   await page.setViewportSize(viewport);
   await layout(page, '1280-adl', history);
 });
+
+test('配对分时加仓在两种宽度共用费率区间，确认按新增总量，空腿先挂再对冲', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  let h;
+  const site = await serve(t, async harness => {
+    h = harness;
+    bindAccounts(h.ex);
+    h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.05');
+    h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.05');
+    h.binance.setBook(symbol, { bid: '101000', ask: '101001' });
+    await h.ex.refreshNativePortfolio();
+    return {};
+  }, { nativeSpread: true });
+  const page = await openPage(t, browser, site, viewport);
+  await page.clock.setFixedTime(new Date(h.clock.now));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => {
+    const data = details();
+    Object.assign(data.long, { venue: 'bybit', venueName: 'Bybit' });
+    Object.assign(data.short, { venue: 'binance', venueName: 'Binance' });
+    data.pair.funding = { netAnnualized: 0.1095, net8h: 0.0001, direction: 'earn' };
+    return json(route, data);
+  });
+  await page.route('**/api/native-spread/funding*', route => json(route, { fetchedAt: h.clock.now, pairs: [{
+    symbol, longVenue: 'bybit', shortVenue: 'binance', net8h: 0.0001, netAnnualized: 0.1095, direction: 'earn',
+    long: { rate8h: 0.0001 }, short: { rate8h: 0.0002 },
+  }] }));
+  const historyRequests = [];
+  await page.route('**/api/monitor/perpetual/scanner-data', route => {
+    historyRequests.push(route.request().postDataJSON());
+    const total = (hours, netPercent) => ({ hours, asOf: h.clock.now, longCount: hours / 8, shortCount: hours / 8,
+      longPercent: 0.1, shortPercent: 0.1 + netPercent, netPercent, status: 'ready', reason: '' });
+    return json(route, { schemaVersion: 1, generatedAt: h.clock.now, metrics: {}, history: {
+      '["BTC","binance:BTCUSDT","bybit:BTCUSDT"]': { 24: total(24, -0.04), 168: total(168, 0.14), 720: total(720, 0) },
+    } });
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const table = page.getByRole('table', { name: '跨所套利配对仓位' });
+  const review = page.getByRole('region', { name: '原生交易预览' });
+  const form = page.locator('#native-ticket');
+  await page.goto(site.origin + '/#/native-spread');
+  await table.getByText('+0.0400%').waitFor();
+  assert.match(await table.innerText(), /\+14.60%/);
+  assert.match(await table.innerText(), /\+10.95%/);
+  await layout(page, '1280-settled', table);
+  await button('带入加仓').click();
+  await form.getByRole('button', { name: '7 天' }).click();
+  assert.match(await form.innerText(), /-0.1400%/);
+  assert.match(await table.innerText(), /-7.30%/);
+  assert.equal(historyRequests.length, 1);
+  assert.deepEqual(historyRequests[0].pairs, [{ base: 'BTC', longKey: 'bybit:BTCUSDT', shortKey: 'binance:BTCUSDT' }]);
+  const venue = form.getByLabel('首腿挂单交易所');
+  assert.equal(await venue.locator('option[value="long"]').getAttribute('disabled'), '');
+  await venue.selectOption('short');
+  await page.getByLabel('每腿新增数量').fill('0.01');
+  await button('分时').click();
+  assert.equal(await venue.inputValue(), 'short');
+  assert.equal(await page.getByLabel('每腿新增总量').inputValue(), '0.01');
+  await page.getByLabel('每批上限').fill('0.006');
+  await page.getByLabel('最短间隔').fill('15');
+  await page.getByLabel('开仓价差 ≥').fill('0.5');
+  await page.getByLabel('每腿新增额度').fill('1500');
+  await layout(page, '1280-split-increase');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-settled', table);
+  await layout(page, '390-split-increase');
+  await button('预览分时加仓').click();
+  await review.getByText(/首批预估 0.006 BTC/).waitFor();
+  assert.match(await review.innerText(), /空腿 · 首腿被动挂单 · Binance/);
+  await layout(page, '390-split-review', review);
+  await button('确认启动分时加仓').click();
+  const body = await page.getByRole('dialog').innerText();
+  assert.match(body, /原有 0.05 BTC.*计划新增 0.01 BTC.*每腿 0.06 BTC/);
+  assert.match(body, /首腿 Binance Post-Only/);
+  assert.equal(h.ex.nativeState().rules.length, 0);
+  await button('确定发送').click();
+  await form.getByText(/分时加仓已启动/).waitFor();
+  await page.locator('#native-rules').getByText(/首腿挂单 Binance/).waitFor();
+  assert.equal(await venue.count(), 0);
+  await h.ex.tickNative();
+  await h.ex.tickJobs();
+  const first = [...h.binance.orders.values()][0].request;
+  assert.deepEqual([first.timeInForce, first.side, first.quantity, h.bybit.arrived.place], ['gtx', 'sell', '0.006', 0]);
+  h.binance.fillResting(first.clientOrderId, first.quantity);
+  await settle(h, h.ex.nativeState().rules[0].jobId);
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0].held, '0.006');
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, symbol, 'long'), '0.056');
+});

@@ -10,8 +10,9 @@ import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeP
 import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
 import type { NativeOpenBudget } from './execution.ts';
+import type { Rule } from './records.ts';
 import { initialLadderQuantity, quantityGrid, sizeLadder } from './ladder.ts';
-import { timedQuantity } from './timed.ts';
+import { timedInputs, timedQuantity } from './timed.ts';
 import { mailbox, type LoopContext } from './wakeup.ts';
 import type { NativeDepth } from './execution-depth.ts';
 import { dynamicPair, protectNativePlan, protectedExecution, triggerBands } from './execution-price.ts';
@@ -57,8 +58,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
     const automation = ticket.automation;
-    const jointThreshold = bounds && dynamicPair(ticket) ? threshold : undefined;
-    if (bounds && jointThreshold !== undefined) bounds = triggerBands(ticket, bounds, budget?.cap);
+    const jointThreshold = bounds && (dynamicPair(ticket) || (ticket.increase && ticket.firstLegMaker)) ? threshold : undefined;
+    if (bounds && jointThreshold !== undefined && dynamicPair(ticket)) bounds = triggerBands(ticket, bounds, budget?.cap);
     let pair!: Awaited<ReturnType<typeof planPair>>;
     if (automation?.ladder) {
       const ladder = automation.ladder;
@@ -127,9 +128,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           }
           throw error;
         }
-        const [long, short] = pair.plan.legs;
-        const quantity = timedQuantity(timed, quantityGrid([long.instrument, short.instrument]), timed.totalQuantity,
-          ticket.action === 'open' ? pair.quoteEvidence : undefined);
+        const { grid, books } = timedInputs(ticket, pair.plan.legs, pair.quoteEvidence);
+        if (grid.step !== firstGrid.step) reject('native_instrument', '换算期间两所数量步长发生变化，请重新预览', 409);
+        const quantity = timedQuantity(timed, grid, timed.totalQuantity, ticket.action === 'open' ? books : undefined);
         if (quantity === ticket.quantity) break;
         if (attempt >= 3) reject('native_timed', '首批询价时最小下单量变化，请重新预览', 409);
         ticket = { ...ticket, quantity };
@@ -152,8 +153,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     }
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
-    requireNative().guard(ticket, session);
-    checkIncrease(pair.plan);
+    const owner = requireNative().guard(ticket, session);
+    checkIncrease(pair.plan, owner);
     storePreview(pair.plan, session);
     return pair;
   }
@@ -302,15 +303,29 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   }
 
   /** 从配对带入的增量不能因换绑、平仓、仓量变化或重新配对而退化成普通开仓。 */
-  function checkIncrease(plan: PairPreview) {
+  function checkIncrease(plan: PairPreview, owner?: Rule) {
     const ticket = plan.intent.native;
     if (!ticket?.increase) return;
     const { baselineId, held } = ticket.increase;
+    // 仅执行器内部带触发价的二次预览可使用本规则的底仓，网页不能指定规则身份。
+    const batch = plan.legs[0].nativeLead?.automatic === true;
+    if (batch) {
+      if (!owner || owner.phase !== 'waiting' || owner.stopping || owner.pending || !owner.positionVerified
+        || !owner.ticket.automation.timed || owner.ticket.action !== 'open' || owner.ticket.increase?.baselineId !== baselineId
+        || owner.ticket.increase.held !== held || owner.ticket.firstLegMaker !== ticket.firstLegMaker
+        || owner.ticket.makerLeadSide !== ticket.makerLeadSide) {
+        reject('native_increase_changed', '加仓计划归属或首腿已变化，请核实原计划', 409);
+      }
+      if (!adlGuard?.portfolioReady()) reject('venue_read_failed', '等待完整持仓刷新，再核对配对加仓', 409);
+      if (!adlGuard?.uniquePair(ticket)) reject('native_increase_changed', '加仓配对已不再唯一，请核对持仓', 409);
+    }
+    const expected = batch ? add(held, owner!.held) : held;
     const view = portfolioView(requireNative().view(), activeNativeBindings().map(binding => binding.venue));
-    const pair = view.pairs.find(p => p.increaseBaselineId === baselineId && p.symbol === ticket.symbol
+    const pair = view.pairs.find(p => (batch ? p.ruleId === owner!.id : p.increaseBaselineId === baselineId) && p.symbol === ticket.symbol
       && p.longVenue === ticket.longVenue && p.shortVenue === ticket.shortVenue);
-    if (!pair || cmp(pair.matchedQuantity, held) !== 0 || plan.legs.some(leg =>
-      cmp(mul(leg.baseline, leg.instrument.contractSize), held) !== 0 || (leg.instrument.assetClass ?? 'crypto') !== pair.assetClass
+    if (!pair || cmp(pair.matchedQuantity, expected) !== 0 || plan.legs.some(leg =>
+      cmp(pair[leg.side].totalQuantity, expected) !== 0 || cmp(mul(leg.baseline, leg.instrument.contractSize), expected) !== 0
+      || (leg.instrument.assetClass ?? 'crypto') !== pair.assetClass
       || !matchesNativePositionSize(leg.instrument, pair[leg.side].contractSize))) {
       reject('native_increase_changed', '配对账户、持仓或监控状态已变化，请刷新持仓后重新带入加仓', 409);
     }
@@ -349,6 +364,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
       adlGuard?.guardPair(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
       pairExecution.checkPreviewLegs(plan.legs);
+      checkIncrease(plan);
       return plan as PairPreview;
     });
     if (listening && !result.duplicate) rulesWake.push(result.rule.id);
@@ -566,6 +582,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     api,
     checkIncreaseOwnership(legs: PairPreview['legs']) {
       if (!legs[0].nativeIncrease) return;
+      if (legs[0].nativeLead?.automatic && !adlGuard?.portfolioReady()) {
+        reject('venue_read_failed', '等待完整持仓刷新，再核对配对加仓', 409);
+      }
       const long = legs[0].side === 'long' ? legs[0] : legs[1], short = legs[0] === long ? legs[1] : legs[0];
       if (!adlGuard?.uniquePair({ symbol: long.symbol, longVenue: long.venue, shortVenue: short.venue })) {
         reject('native_increase_changed', '配对持仓归属已变化或正在刷新，请重新核仓后再加仓', 409);
@@ -577,8 +596,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (ticket.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
       checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
       adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
-      requireNative().guard(ticket, session);
-      checkIncrease(plan);
+      const owner = requireNative().guard(ticket, session);
+      checkIncrease(plan, owner);
     },
     accountChanged() { nativePortfolioDirty = true; },
     jobFinalized(job: Job) {

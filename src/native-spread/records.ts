@@ -1,6 +1,6 @@
 import type { Action } from '../contracts.ts';
 import { cmp, isMultiple } from '../decimal.ts';
-import { parseNativeTicket, type NativeAutomation, type NativeLadder, type NativeOpenStrategyId, type NativeTicket, type NativeTimed } from '../native-contracts.ts';
+import { nativeMakerLeadIsShort, parseNativeTicket, type NativeAutomation, type NativeLadder, type NativeOpenStrategyId, type NativeTicket, type NativeTimed } from '../native-contracts.ts';
 import type { TimedGrid } from './timed.ts';
 
 export type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
@@ -29,8 +29,10 @@ interface SustainedOpen {
   continuing?: { jobId: string; generation: number };
   firstLegMaker?: true;
 }
+type StoredTimed = SustainedOpen & { action: Action; timed: NativeTimed };
 type StoredRule = Omit<Rule, 'renewContinuation'> & {
-  timedPlan?: SustainedOpen & { action: Action; timed: NativeTimed };
+  timedPlan?: StoredTimed;
+  increasePlan?: StoredTimed & { increase: NonNullable<NativeTicket['increase']>; makerLeadSide: 'long' | 'short' | null };
   fundingGuard?: SustainedOpen & { funding: NonNullable<NativeAutomation['funding']>; openStrategy?: NativeOpenStrategyId };
   sustainedOpen?: SustainedOpen;
   amountLadder?: SustainedOpen & { ladder: NativeLadder; openStrategy?: NativeOpenStrategyId };
@@ -46,7 +48,7 @@ export const gateReviewNote = 'Gate 旧规则的持仓数量单位未核实，�
 export function unverifiedGateUnits(rule: Rule): boolean {
   return [rule.ticket.longVenue, rule.ticket.shortVenue].some((venue, i) => {
     if (venue !== 'gate') return false;
-    const leg = rule.principals?.[i];
+    const leg = rule.principals?.[nativeMakerLeadIsShort(rule.ticket) ? 1 - i : i];
     return leg?.gateQuantityUnit !== 'base' || leg.contractSize !== '1' || !leg.quantityStep;
   });
 }
@@ -60,11 +62,15 @@ export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: R
   const automation = timed ? { openPercent: '0', closePercent: '-1', maxLegUsdt: '1', rounds: 1 }
     : { openPercent: rule.ticket.automation.openPercent, closePercent: rule.ticket.automation.closePercent,
       maxLegUsdt: rule.ticket.automation.maxLegUsdt, rounds: rule.ticket.automation.rounds };
-  const { firstLegMaker: _maker, emergencyClose: _emergency, ...downgradeTicket } = rule.ticket;
+  const { firstLegMaker: _maker, makerLeadSide, increase, emergencyClose: _emergency, ...downgradeTicket } = rule.ticket;
   const stored: StoredRule = { ...rule, ticket: { ...downgradeTicket, action: 'open', automation } };
   // Do not expose a sustainedOpen marker for ladders. v0.269.2 would resume a single-size rule.
   const recovery: SustainedOpen = firstLegMaker ? { firstLegMaker: true } : {};
-  if (timed) stored.timedPlan = Object.assign(recovery, { action: rule.ticket.action, timed });
+  // 旧版见到 timedGrid 却没有 timedPlan，只能复核/停止，不会按普通分时继续发单。
+  if (timed && increase) stored.increasePlan = Object.assign(recovery, {
+    action: rule.ticket.action, timed, increase, makerLeadSide: makerLeadSide ?? null,
+  });
+  else if (timed) stored.timedPlan = Object.assign(recovery, { action: rule.ticket.action, timed });
   else if (funding) stored.fundingGuard = Object.assign(recovery, { funding, openStrategy });
   else if (ladder) stored.amountLadder = Object.assign(recovery, { ladder, openStrategy });
   else if (openStrategy === 'sustained-30s') stored.sustainedOpen = recovery;
@@ -98,21 +104,28 @@ export function decodeRule(json: string, ended: number, writerGeneration: number
 }
 
 function restoreRule(json: string, ended: number, writerGeneration: number | null): Rule {
-  const { sustainedOpen, amountLadder, fundingGuard, timedPlan, makerGuard, ...stored } = JSON.parse(json) as StoredRule;
+  const { sustainedOpen, amountLadder, fundingGuard, timedPlan: ordinary, increasePlan, makerGuard, ...stored } = JSON.parse(json) as StoredRule;
+  const timedPlan = increasePlan ?? ordinary;
   const rule: Rule = stored;
   if (ended) rule.phase = 'ended';
   const recovery = timedPlan ?? fundingGuard ?? amountLadder ?? sustainedOpen ?? makerGuard;
   if (recovery?.firstLegMaker) rule.ticket = { ...rule.ticket, firstLegMaker: true };
   if (timedPlan || rule.timedGrid || rule.ticket.automation.timed) {
     try {
-      if (!timedPlan || fundingGuard || amountLadder || sustainedOpen || rule.closeOnly) throw new Error();
+      if (!timedPlan || fundingGuard || amountLadder || sustainedOpen || makerGuard || rule.closeOnly ||
+          rule.ticket.increase || rule.ticket.makerLeadSide || (increasePlan && ordinary)) throw new Error();
       const { action, timed } = timedPlan;
-      const parsed = parseNativeTicket({ ...rule.ticket, action, automation: { timed } });
+      if (increasePlan && (!increasePlan.increase || (increasePlan.firstLegMaker === true
+        ? !increasePlan.makerLeadSide : increasePlan.makerLeadSide !== null))) throw new Error();
+      const parsed = parseNativeTicket({ ...rule.ticket, action, automation: { timed },
+        ...(increasePlan ? { increase: increasePlan.increase, makerLeadSide: increasePlan.makerLeadSide ?? undefined } : {}) });
       const grid = rule.timedGrid;
       if (!parsed.automation?.timed || !grid || parsed.quantity === '0' || cmp(rule.held, '0') < 0 ||
           cmp(rule.held, timed.totalQuantity) > 0 || !isMultiple(rule.held, grid.step) || !isMultiple(timed.totalQuantity, grid.step) ||
           !Number.isSafeInteger(rule.nextAt) || rule.nextAt! < 0 || !Number.isSafeInteger(rule.completed) || rule.completed < 0 ||
           rule.principals.length !== 2 || rule.principals.some(p => !p.offset || cmp(p.offset, '0') < 0 || !p.positionMode) ||
+          (parsed.increase && rule.principals.some((p, i) => cmp(p.offset!, parsed.increase!.held) !== 0 ||
+            !p.accountKey.startsWith((i === (nativeMakerLeadIsShort(parsed) ? 1 : 0) ? parsed.longVenue : parsed.shortVenue) + ':'))) ||
           (rule.phase === 'working') !== !!rule.pending || (rule.pending && (rule.pending.action !== action || !rule.pending.quantity))) throw new Error();
       rule.ticket = { ...parsed, automation: parsed.automation };
     } catch {

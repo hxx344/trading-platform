@@ -114,10 +114,33 @@ test('单腿读取失败只留空该腿，不缓存失败；Variational 失败�
   close(retry.net8h, 0.00005 - 0.0002);
 });
 
+test('缓存和未更新的监控值不能跨结算复用，也不能用同标的另一合约补足', async () => {
+  const start = Date.UTC(2026, 11, 6);
+  let now = start;
+  const fake = venues(start);
+  const quote: PerpetualQuoteSnapshot = {
+    exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', bid: 1, ask: 1, mark: 1,
+    fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: start + 1000, receivedAt: start, fundingAt: start,
+  };
+  const read = createNativeSpreadFunding({ fetchImpl: fake.publicFetch, variationalFetch: fake.variationalFetch, perpetualQuotes: () => [quote], now: () => now });
+  const pair = async () => (await read({ pairs: 'BTCUSDT:binance:bybit' })).pairs[0]!;
+  assert.equal((await pair()).long.validUntil, start + 1000);
+  now += 1000;
+  quote.nextFundingAt = now + 8 * HOUR;
+  assert.equal((await pair()).long.source, 'rest');
+  now += 46_000;
+  quote.fundingAt = now;
+  quote.symbol = 'BTCUSDC';
+  assert.equal((await pair()).long.source, 'rest');
+  now = start + HOUR;
+  assert.equal((await pair()).netAnnualized, null);
+});
+
 test('一次查询的对外读取并发不超过 6 个', async () => {
   let active = 0, peak = 0;
-  const fake = venues(Date.UTC(2026, 11, 6), { onRequest: async () => { active++; peak = Math.max(peak, active); await new Promise(resolve => setTimeout(resolve, 5)); active--; } });
-  const read = createNativeSpreadFunding({ fetchImpl: fake.publicFetch, variationalFetch: fake.variationalFetch });
+  const start = Date.UTC(2026, 11, 6);
+  const fake = venues(start, { onRequest: async () => { active++; peak = Math.max(peak, active); await new Promise(resolve => setTimeout(resolve, 5)); active--; } });
+  const read = createNativeSpreadFunding({ fetchImpl: fake.publicFetch, variationalFetch: fake.variationalFetch, now: () => start });
   const view = await read({ pairs: NATIVE_SYMBOLS.map(symbol => `${symbol}:bybit:okx`).join(',') });
   assert.equal(view.pairs.length, NATIVE_SYMBOLS.length);
   assert.ok(view.pairs.every(pair => pair.direction === 'earn'));

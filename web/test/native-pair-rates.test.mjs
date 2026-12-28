@@ -1,0 +1,47 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { currentRateStatus, nativeHistoryPair, realizedRates } from '../src/native-spread/native-pair-rates.ts';
+import { formatFundingRate } from '../src/native-spread/native-spread-form.ts';
+import { fundingWindowTotal } from '../../src/vendor/perpetual-funding-history.ts';
+
+const now = 1_800_000_000_000;
+test('配对历史按持仓合约和资产取键，股票与同名加密分开，非 1:1 和无公开结算历史不猜测', () => {
+  const pair = { symbol: 'BTCUSDT', base: 'BTC', assetClass: 'crypto', tradableNative: true, longVenue: 'okx', shortVenue: 'binance',
+    long: { venue: 'okx', venueSymbol: 'BTC-USDT-SWAP', quoteCurrency: 'USDT' }, short: { venue: 'binance', venueSymbol: 'BTCUSDT', quoteCurrency: 'USDT' } };
+  assert.deepEqual(nativeHistoryPair(pair), { base: 'BTC', longKey: 'okx:BTC-USDT-SWAP', shortKey: 'binance:BTCUSDT' });
+  assert.equal(nativeHistoryPair({ ...pair, tradableNative: false }), null);
+  assert.equal(nativeHistoryPair({ ...pair, long: { ...pair.long, venueSymbol: 'BTC-USDC-SWAP' } }), null);
+  assert.equal(nativeHistoryPair({ ...pair, longVenue: 'variational', long: { venue: 'variational', venueSymbol: 'BTC', quoteCurrency: 'USDC' } }), null);
+  const equity = { ...pair, symbol: 'NVDAUSDT', base: 'NVDA', assetClass: 'equity', longVenue: 'hyperliquid',
+    long: { venue: 'hyperliquid', venueSymbol: 'io:NVDA', quoteCurrency: 'USDC' }, short: { ...pair.short, venueSymbol: 'NVDAUSDT' } };
+  assert.deepEqual(nativeHistoryPair(equity), { base: 'EQUITY:NVDA', longKey: 'entropy:io:NVDA', shortKey: 'binance:NVDAUSDT' });
+});
+
+test('共同截止与异周期结算，按多空恢复方向，年化不重复乘百分比，零与缺口分开', () => {
+  const hour = 3_600_000;
+  const leg = (step, rate, tail) => ({ status: 'ready', coverage: { from: now - 48 * hour, to: now + tail * hour },
+    records: Array.from({ length: (48 + tail) / step + 1 }, (_, i) => ({ time: now + (i * step - 48) * hour, rate })) });
+  const binance = leg(8, 0.0002, 0), bybit = leg(4, 0.00005, 4);
+  const request = { base: 'BTC', longKey: 'bybit:BTCUSDT', shortKey: 'binance:BTCUSDT' };
+  const total = fundingWindowTotal(binance, bybit, 24, now);
+  function result(changes = {}, at = now, window = '24') {
+    const report = { history: { '["BTC","binance:BTCUSDT","bybit:BTCUSDT"]': { [window]: { ...total, hours: Number(window), ...changes } } } };
+    return realizedRates(request, report, window, at, '');
+  }
+  assert.equal(result().asOf, now);
+  assert.equal(formatFundingRate(result().net), '+0.0300%');
+  assert.equal(formatFundingRate(result().annualized, 2), '+10.95%');
+  assert.equal(formatFundingRate(result({ netPercent: 0.7 }, now, '168').annualized, 2), '-36.50%');
+  assert.equal(formatFundingRate(result({ netPercent: -3 }, now, '720').annualized, 2), '+36.50%');
+  assert.equal(result({ netPercent: 0 }).net, 0);
+  assert.equal(result({}, now + hour).annualized, null);
+  bybit.records.splice(-4, 1);
+  const missing = fundingWindowTotal(binance, bybit, 24, now);
+  assert.equal(missing.status, 'partial');
+  assert.equal(result(missing).net, null);
+  assert.equal(result({ status: 'error' }).annualized, null);
+  const current = { long: { validUntil: now + hour }, short: { nextAt: now + 1 }, netAnnualized: 0, net8h: 0 };
+  assert.equal(currentRateStatus(current, now, now, false), '');
+  assert.match(currentRateStatus(current, now, now + 1, false), /过期/);
+  assert.match(currentRateStatus(current, now, now, true), /失败/);
+});

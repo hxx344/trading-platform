@@ -47,13 +47,16 @@ export interface NativeTicket extends NativePair {
   quantity: string;
   slippageBps: number;
   firstLegMaker?: true;
+  /** 配对加仓选择挂单场所，不改变原多空方向。 */
+  makerLeadSide?: 'long' | 'short';
   emergencyClose?: true;
-  /** 单次加仓绑定服务端已核实的双腿基线，quantity 仍只表示本次增量。 */
+  /** 绑定服务端已核实的双腿底仓，单次或分时数量均只计新增。 */
   increase?: { baselineId: string; held: string };
   automation?: NativeAutomation;
 }
-export function nativeMakerLeadIsShort(ticket: Pick<NativeTicket, 'longVenue' | 'shortVenue' | 'firstLegMaker'>): boolean {
-  return Boolean(ticket.firstLegMaker && !supportsFirstLegMaker(ticket.longVenue) && supportsFirstLegMaker(ticket.shortVenue));
+export function nativeMakerLeadIsShort(ticket: Pick<NativeTicket, 'longVenue' | 'shortVenue' | 'firstLegMaker' | 'makerLeadSide'>): boolean {
+  return Boolean(ticket.firstLegMaker && (ticket.makerLeadSide ? ticket.makerLeadSide === 'short'
+    : !supportsFirstLegMaker(ticket.longVenue) && supportsFirstLegMaker(ticket.shortVenue)));
 }
 
 function parseLadder(value: unknown): NativeLadder {
@@ -93,7 +96,7 @@ function parseLadder(value: unknown): NativeLadder {
   return ladder;
 }
 export function parseNativeTicket(input: unknown): NativeTicket {
-  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation', 'firstLegMaker', 'emergencyClose', 'increase']);
+  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation', 'firstLegMaker', 'makerLeadSide', 'emergencyClose', 'increase']);
   if (typeof row.symbol !== 'string' || !isNativeSymbol(row.symbol)) return reject('invalid_value', '原生 USDT 永续合约无效');
   const symbol = row.symbol;
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所'), shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
@@ -120,14 +123,23 @@ export function parseNativeTicket(input: unknown): NativeTicket {
     ...(firstLegMaker ? { firstLegMaker: true } : {}),
     ...(emergencyClose ? { emergencyClose: true } : {}),
   };
+  const isTimed = isObject(row.automation) && Object.hasOwn(row.automation, 'timed');
   if (row.increase !== undefined) {
-    if (action !== 'open' || row.automation !== undefined) reject('native_increase', '配对加仓仅支持单次手动开仓');
+    if (action !== 'open' || (row.automation !== undefined && !isTimed)) reject('native_increase', '配对加仓仅支持单次或分时开仓');
     const increase = exactKeys(row.increase, ['baselineId', 'held']);
     ticket.increase = { baselineId: text(increase.baselineId, '配对基线', UUID), held: decimalField(increase.held, '每腿现有数量') };
   }
+  if (row.makerLeadSide !== undefined) {
+    if (!ticket.increase || !firstLegMaker) reject('native_maker', '仅配对加仓的被动挂单可指定首腿');
+    const side = oneOf(row.makerLeadSide, ['long', 'short'] as const, '首腿挂单交易所');
+    if (!supportsFirstLegMaker(side === 'short' ? shortVenue : longVenue)) reject('native_maker', '所选首腿不支持被动只挂单');
+    ticket.makerLeadSide = side;
+  } else if (firstLegMaker && ticket.increase && isTimed) {
+    ticket.makerLeadSide = nativeMakerLeadIsShort(ticket) ? 'short' : 'long';
+  }
   if (row.automation === undefined) return ticket;
-  if (isObject(row.automation) && Object.hasOwn(row.automation, 'timed')) {
-    if (firstLegMaker) reject('native_maker', '首腿被动挂单（Alo / Post-Only）仅支持单次双腿委托与固定数量自动规则');
+  if (isTimed) {
+    if (firstLegMaker && !ticket.increase) reject('native_maker', '分时委托仅配对加仓支持首腿被动挂单');
     const rule = exactKeys(row.automation, ['timed']);
     const params = exactKeys(rule.timed, ['totalQuantity', 'maxQuantity', 'intervalSec', 'spreadPercent',
       ...(action === 'open' ? ['maxLegUsdt'] : [])]);

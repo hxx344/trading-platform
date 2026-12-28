@@ -1646,7 +1646,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
   type ObservedLeg = { binding: AccountBinding; row: NativePositionRow };
   const portfolioTtl = 2 * NATIVE_PORTFOLIO_READ_MS + callTimeoutMs;
-  function portfolioReady(bound: readonly NativeBoundPositionsSlot[]) {
+  function portfolioReady(bound: readonly NativeBoundPositionsSlot[] = deps.currentPositions?.() ?? []) {
     return bound.length > 0 && bound.every(({ positions }) => positions.data !== null && positions.error === null
       && fresh(positions.receivedAt, portfolioTtl));
   }
@@ -1876,7 +1876,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (next) settleBaseline(next);
       return next;
     }),
-    describePairs, uniquePair,
+    describePairs, uniquePair, portfolioReady,
     noteLocalJobSettled,
     acknowledge,
     guardPair,

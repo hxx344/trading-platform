@@ -587,4 +587,17 @@ test('带入加仓清空上次委托的数量和条件，锁定配对基线，�
   assert.throws(() => prefillNativeIncrease(old, { ...pair, canCloseManually: false }));
   assert.equal(exitNativeIncrease({ ...form, quantity: '0.1' }).quantity, '');
   assert.equal(prefillNativeClose(form, pair).increase, undefined);
+  const maker = { ...form, quantity: '1.2', firstLegMaker: true, makerLeadSide: 'short' };
+  assert.equal(makeNativeTicket(maker).makerLeadSide, 'short');
+  const split = setNativeTimed(maker, true);
+  Object.assign(split.timed, { maxQuantity: '0.4', intervalSec: '30', spreadPercent: '0.03', maxLegUsdt: '2000' });
+  const sent = makeNativeTicket(split);
+  assert.deepEqual([sent.increase.held, sent.quantity, sent.automation.timed.totalQuantity, sent.makerLeadSide], ['3', '0', '1.2', 'short']);
+  const received = { ...sent, quantity: '0.4' };
+  checkNativePreview(sent, received);
+  assert.throws(() => checkNativePreview(sent, { ...received, makerLeadSide: 'long' }), /不一致/);
+  assert.throws(() => checkNativePreview(sent, { ...received, increase: undefined }));
+  const clean = exitNativeIncrease(split);
+  assert.deepEqual([clean.increase, clean.timed, clean.firstLegMaker, clean.makerLeadSide, clean.quantity], [undefined, undefined, undefined, undefined, '']);
+  assert.equal(setNativeTimed(split, false).quantity, '');
 });

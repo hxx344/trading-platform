@@ -1,10 +1,20 @@
 import { reject, type Action } from '../contracts.ts';
 import { fromUnits, min, units } from '../decimal.ts';
-import type { LadderSizing, NativeBooks, NativeTimed } from '../native-contracts.ts';
+import { nativeMakerLeadIsShort, type LadderSizing, type NativeBooks, type NativeTicket, type NativeTimed } from '../native-contracts.ts';
+import type { NativeRulePreview } from './execution.ts';
+import { quantityGrid } from './ladder.ts';
 
 export type TimedGrid = Omit<LadderSizing, 'price'>;
 const scale = units('1');
 const ceil = (n: bigint, d: bigint) => (n + d - 1n) / d;
+
+/** 预览按执行顺序返回，分时行情和跨批缓存始终按多、空存放。 */
+export function timedInputs(ticket: NativeTicket, legs: NativeRulePreview['legs'], quotes?: NativeBooks) {
+  const reverse = nativeMakerLeadIsShort(ticket);
+  const [long, short] = reverse ? [legs[1], legs[0]] : legs;
+  const books: NativeBooks | undefined = reverse && quotes ? [quotes[1], quotes[0]] : quotes;
+  return { grid: quantityGrid([long.instrument, short.instrument]), books };
+}
 
 /** Leave enough lots for every later order, including when a partial fill changes the split. */
 export function timedQuantity(spec: NativeTimed, grid: TimedGrid, remaining: string, openBooks?: NativeBooks): string {

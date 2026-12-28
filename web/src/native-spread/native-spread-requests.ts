@@ -86,7 +86,8 @@ export function nativePreview(raw: unknown): NativePreview {
     }
     const policy = leg.nativeLead;
     if (policy !== undefined && (!isLead || !isObject(policy) || (policy.tif !== 'ioc' && policy.tif !== 'fok' && policy.tif !== 'gtx'))) throw invalid();
-    if (ticket.firstLegMaker && isLead && isObject(policy) && policy.tif !== 'gtx') throw invalid();
+    if (isLead && ticket.firstLegMaker && (!isObject(policy) || policy.tif !== 'gtx')) throw invalid();
+    if (!ticket.firstLegMaker && isObject(policy) && policy.tif === 'gtx') throw invalid();
     return { ...(isObject(policy) ? { tif: policy.tif as 'ioc' | 'fok' | 'gtx' } : {}), side, venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
       priceBound: decimal(leg.priceBound, 'positive'), instrument: { contractSize },
       quote: { bid: decimal(leg.quote.bid, 'positive'), ask: decimal(leg.quote.ask, 'positive'), receivedAt: leg.quote.receivedAt } };

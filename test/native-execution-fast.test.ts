@@ -123,6 +123,44 @@ test('Bybit 签名期间 Binance 卖一突破持仓上限，买一仍符合保�
   } finally { h.ex.close(); h.dispose(); }
 });
 
+for (const moved of [false, true]) {
+  test('空腿挂单加仓签名期间更新深度，' + (moved ? '卖一变化拦住原价' : '同价刷新仍可挂单'), async () => {
+    const { depth, sockets, warm } = feed();
+    const h = createHarness({ nativeSpread: true, nativeDepth: depth });
+    try {
+      bindAccounts(h.ex);
+      h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.03');
+      h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.03');
+      h.binance.setBook(symbol, { bid: '99000', ask: '99001' });
+      const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+      await depth.read('binance', symbol, new AbortController().signal);
+      const plan = await h.ex.nativePreview({ ...timed, longVenue: 'bybit', shortVenue: 'binance',
+        automation: { timed: { ...timed.automation.timed, spreadPercent: '-2' } },
+        firstLegMaker: true, makerLeadSide: 'short', increase: { baselineId: pair.increaseBaselineId!, held: '0.03' } }, SESSION);
+      warm();
+      h.ex.startNative(command(plan.id), SESSION);
+      await h.ex.tickNative();
+      const id = h.ex.nativeState().jobs[0]!.id;
+      const place = h.binance.place.bind(h.binance);
+      h.binance.place = (...args) => {
+        sockets[0]!.push({ ...bn(11), a: [[moved ? '99002' : '99001','1']] });
+        return place(...args);
+      };
+      await h.ex.tickJobs();
+      assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [moved ? 0 : 1, 0]);
+      if (moved) {
+        assert.match(h.ex.jobView(id).legs[0]!.operation?.note ?? '', /签名期间可成交价格已变化/);
+        assert.equal(h.ex.nativeState().rules[0]!.held, '0');
+      } else {
+        const lead = [...h.binance.orders.values()][0]!.request;
+        assert.deepEqual([lead.side, lead.timeInForce, lead.limitPrice], ['sell', 'gtx', '99001']);
+        h.binance.fillResting(lead.clientOrderId, '0.01');
+        assert.equal((await settle(h, id)).status, 'completed');
+      }
+    } finally { h.ex.close(); h.dispose(); }
+  });
+}
+
 for (const issue of ['thin', 'lost', 'moved', 'account', 'tick'] as const) {
   test('临发撤盘保护 ' + issue + ' 不发送任一腿，零成交不推进分时数量', async () => {
     const { depth, warm, sockets } = feed();

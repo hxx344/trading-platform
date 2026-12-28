@@ -281,6 +281,7 @@ export interface NativeForm extends NativePair {
   increase?: NativeTicket['increase'];
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
   firstLegMaker?: boolean;
+  makerLeadSide?: NativeTicket['makerLeadSide'];
   emergencyClose?: boolean;
   timed?: { totalQuantity: string; maxQuantity: string; intervalSec: string; spreadPercent: string; maxLegUsdt: string };
   openStrategy?: NativeOpenStrategyId;
@@ -333,12 +334,13 @@ export function makeNativeTicket(form: NativeForm) {
     action: form.mode === 'close' ? 'close' : 'open',
     slippageBps,
     ...(form.increase ? { increase: form.increase } : {}),
-    ...(form.firstLegMaker && !form.timed && !draft ? { firstLegMaker: true } : {}),
+    ...(form.firstLegMaker ? { firstLegMaker: true } : {}),
+    ...(form.makerLeadSide ? { makerLeadSide: form.makerLeadSide } : {}),
     ...(form.emergencyClose && form.mode === 'close' && !form.timed ? { emergencyClose: true } : {}),
   };
   if (form.timed) {
     if (form.mode === 'auto') throw new Error('分时计划只能选择一个开平仓方向。');
-    if (form.firstLegMaker) throw new Error('首腿 Alo / Post-Only 仅支持单次双腿委托与固定数量自动规则。');
+    if (form.firstLegMaker && !form.increase) throw new Error('分时委托仅配对加仓支持首腿被动挂单。');
     const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = form.timed;
     if (!/^\d+$/.test(intervalSec.trim())) throw new Error('最短间隔须为 1 至 86400 秒的整数。');
     return parseNativeTicket({ ...common, quantity: '0', automation: { timed: {
@@ -529,7 +531,7 @@ export function prefillNativeIncrease(
 
 export function exitNativeIncrease(form: NativeForm): NativeForm {
   if (!form.increase) return form;
-  const { increase: _increase, firstLegMaker: _maker, ...base } = form;
+  const { increase: _increase, firstLegMaker: _maker, makerLeadSide: _side, timed: _timed, ...base } = form;
   return { ...base, quantity: '' };
 }
 

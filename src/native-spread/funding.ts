@@ -12,12 +12,14 @@ import type { VarListingDetail } from '../var-screener/feed.ts';
 import { VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher } from '../vendor/variational-market.mjs';
 import { finiteNumber, fundingNumbers, isExternalMarketVenue, normalizeTimestampMs, type ExternalMarketVenue, type LegFundingDetail, type NativeVenueMarket, type PerpetualQuoteSnapshot } from './details.ts';
 
+type PairLegRate = LegFundingDetail & { validUntil?: number };
+
 export interface NativePairFunding {
   symbol: string;
   longVenue: Venue;
   shortVenue: Venue;
-  long: LegFundingDetail;
-  short: LegFundingDetail;
+  long: PairLegRate;
+  short: PairLegRate;
   /** Short-leg rate minus long-leg rate: positive means the held pair collects funding. */
   net8h: number | null;
   netAnnualized: number | null;
@@ -80,7 +82,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
   const fetchImpl: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = deps.now ?? Date.now;
   const timeoutMs = deps.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const legCache = new Map<string, { funding: LegFundingDetail; expiresAt: number }>();
+  const legCache = new Map<string, { funding: PairLegRate; expiresAt: number }>();
   let binanceIntervals: { map: Map<string, number>; expiresAt: number } | null = null;
   let binanceIntervalsReading: Promise<void> | null = null;
 
@@ -92,25 +94,22 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return reply.data;
   }
 
-  function monitorFunding(venue: Venue, venueSymbol: string, base: string): LegFundingDetail | null {
+  function monitorFunding(venue: Venue, venueSymbol: string, base: string): PairLegRate | null {
     const currentTime = now();
-    let fallback: LegFundingDetail | null = null;
     for (const q of deps.perpetualQuotes?.() ?? []) {
-      if (q.exchange !== venue) continue;
-      const exactSymbol = q.symbol === venueSymbol;
-      if (!exactSymbol && !(q.base === base && q.quoteCurrency === 'USDT' && (q.multiplier ?? 1) === 1 && q.contractKind !== 'quanto')) continue;
+      if (q.exchange !== venue || q.symbol !== venueSymbol || (q.base !== base && q.base !== `EQUITY:${base}`)
+        || (q.multiplier ?? 1) !== 1 || q.contractKind === 'quanto') continue;
       const ts = q.fundingAt ?? q.receivedAt;
       if (q.fundingRate === null || q.fundingIntervalHours === null || typeof ts !== 'number' || !Number.isFinite(ts)
-        || ts > currentTime + 5_000 || currentTime - ts > MONITOR_FUNDING_MAX_AGE_MS) {
+        || ts > currentTime + 5_000 || currentTime - ts >= MONITOR_FUNDING_MAX_AGE_MS
+        || (q.nextFundingAt !== null && (q.nextFundingAt <= currentTime || ts < q.nextFundingAt - q.fundingIntervalHours * 3_600_000))) {
         continue;
       }
       const nums = fundingNumbers(q.fundingRate, q.fundingIntervalHours);
       if (nums.rate === null) continue;
-      const detail: LegFundingDetail = { ...nums, nextAt: q.nextFundingAt, source: 'monitor' };
-      if (exactSymbol) return detail;
-      fallback ??= detail;
+      return { ...nums, nextAt: q.nextFundingAt, source: 'monitor', validUntil: ts + MONITOR_FUNDING_MAX_AGE_MS };
     }
-    return fallback;
+    return null;
   }
 
   function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -215,17 +214,17 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return seconds !== null && seconds !== undefined && seconds >= 60 && seconds <= 86_400 ? Math.round((seconds / 3600) * 1000) / 1000 : 1;
   }
 
-  async function readVariational(base: string, signal: AbortSignal): Promise<LegFundingDetail> {
+  async function readVariational(base: string, signal: AbortSignal): Promise<PairLegRate> {
     const detail = deps.varScreenerDetail?.(base) ?? null;
     const listing = detail && now() - detail.fetchedAt <= VAR_LISTING_MAX_AGE_MS ? detail.listing : null;
     const equity = listing ? listing.category === 'equity' || listing.category === 'etf' : knownEquityTickerOf(base) === base;
     // Same listing rules as the details reader: only perpetual crypto and verified 1:1 equity/ETF contracts.
     if (listing && (listing.contractType !== 'perpetual' || (equity ? knownEquityTickerOf(base) !== base : listing.category !== 'crypto'))) return NO_FUNDING;
-    const fromListing = (): LegFundingDetail => {
+    const fromListing = (): PairLegRate => {
       if (listing?.fundingAnnualized === null || listing?.fundingAnnualized === undefined) return NO_FUNDING;
       const hours = intervalHoursOf(listing.fundingIntervalS);
       const nums = fundingNumbers(listing.fundingAnnualized * (hours / 8760), hours);
-      return nums.rate === null ? NO_FUNDING : { ...nums, nextAt: null, source: 'stats' };
+      return nums.rate === null ? NO_FUNDING : { ...nums, nextAt: null, source: 'stats', validUntil: detail!.fetchedAt + VAR_LISTING_MAX_AGE_MS };
     };
     try {
       // L207: the public /funding/v2 read never carries the session cookie (token = null).
@@ -248,11 +247,11 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return fromListing();
   }
 
-  async function readLeg(venue: Venue, symbol: string, base: string, signal: AbortSignal): Promise<LegFundingDetail> {
+  async function readLeg(venue: Venue, symbol: string, base: string, signal: AbortSignal): Promise<PairLegRate> {
     const key = `${venue}:${symbol}`;
     const hit = legCache.get(key);
     if (hit && now() < hit.expiresAt) return hit.funding;
-    let funding: LegFundingDetail;
+    let funding: PairLegRate;
     try {
       if (venue === 'variational') funding = await readVariational(base, signal);
       else if (venue === 'hyperliquid') funding = await readHyperliquid(symbol, signal);
@@ -265,9 +264,12 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
       return NO_FUNDING;
     }
     if (funding.rate === null || funding.intervalHours === null) return NO_FUNDING;
-    // A statistics fallback is retried on the next read instead of standing in for the live rate.
-    if (funding.source !== 'stats') legCache.set(key, { funding, expiresAt: now() + LEG_TTL_MS });
-    return funding;
+    // 缓存命中不延长源时效，结算切换后不能沿用上一期。
+    const validUntil = Math.min(funding.nextAt ?? Infinity, funding.validUntil ?? now() + MONITOR_FUNDING_MAX_AGE_MS);
+    if (!Number.isFinite(validUntil) || validUntil <= now()) return NO_FUNDING;
+    const result = { ...funding, validUntil };
+    if (funding.source === 'rest') legCache.set(key, { funding: result, expiresAt: Math.min(validUntil, now() + LEG_TTL_MS) });
+    return result;
   }
 
   return async function readFunding(input: unknown, caller = new AbortController().signal): Promise<NativeSpreadFunding> {
@@ -280,18 +282,23 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
       for (const venue of [pair.longVenue, pair.shortVenue]) legs.set(`${venue}:${pair.symbol}`, { venue, symbol: pair.symbol, base: pair.base });
     }
     const queue = [...legs];
-    const results = new Map<string, LegFundingDetail>();
+    const results = new Map<string, PairLegRate>();
     await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_READS, queue.length) }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
         const [key, leg] = next;
         results.set(key, await readLeg(leg.venue, leg.symbol, leg.base, signal));
       }
     }));
+    const fetchedAt = now();
+    const fresh = (key: string) => {
+      const leg = results.get(key);
+      return leg?.validUntil && leg.validUntil > fetchedAt ? leg : NO_FUNDING;
+    };
     return {
-      fetchedAt: now(),
+      fetchedAt,
       pairs: pairs.map(pair => {
-        const long = results.get(`${pair.longVenue}:${pair.symbol}`) ?? NO_FUNDING;
-        const short = results.get(`${pair.shortVenue}:${pair.symbol}`) ?? NO_FUNDING;
+        const long = fresh(`${pair.longVenue}:${pair.symbol}`);
+        const short = fresh(`${pair.shortVenue}:${pair.symbol}`);
         const net8h = long.rate8h !== null && short.rate8h !== null ? short.rate8h - long.rate8h : null;
         const netAnnualized = long.annualized !== null && short.annualized !== null ? short.annualized - long.annualized : null;
         return {

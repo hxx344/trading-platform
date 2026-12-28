@@ -62,6 +62,10 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   if (!policy) return;
   const open = job.action === 'open';
   const makerLead = policy.tif === 'gtx' || lead.orderType === 'local-chase';
+  if (makerLead && lead.nativeIncrease && policy.threshold !== undefined
+    && !meetsThreshold(job.action, lead.side === 'long' ? books : [books[1], books[0]], policy.threshold)) {
+    reject('price_moved', '分时加仓毛价差已越过阈值，未发送首腿挂单', 409);
+  }
   const quote = (leg: PlannedLeg) => {
     const top = books[leg.index];
     if (makerLead && leg.index === 0) {
@@ -104,6 +108,14 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
         reject('price_moved', '整批可成交毛价差未达到 ' + policy.threshold + '%，未发送', 409);
       }
     }
+  }
+  // For a passive increase the signed price is the resting quote. Pin the
+  // send guard to it so a depth update rechecks that price on either side.
+  if (makerLead && lead.nativeIncrease) {
+    if (lead.chaseCeiling && cmp(a.worst, lead.chaseCeiling) > 0) {
+      reject('price_moved', '卖一已超过加仓挂单上限，未发送', 409);
+    }
+    limit = a.worst;
   }
   return {
     limit, worst: a.worst,

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { VenueError, type VenueConnector } from '../src/connector.ts';
-import { parseNativeTicket } from '../src/native-contracts.ts';
+import { nativeIntent, parseNativeTicket } from '../src/native-contracts.ts';
 import { timedVarBound } from '../src/native-spread/timed.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { decodeRule } from '../src/native-spread/records.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
@@ -629,4 +630,167 @@ test('有底仓的分时开仓未成交时按规则身份监控，触发只减�
   assert.equal(updated.adl.incidents[0]?.pausedRuleId, pair.ruleId);
   assert.equal(rule(h).phase, 'review');
   assert.deepEqual(positions(h), ['0.02', '0.02']);
+}));
+
+async function increaseTicket(h: Harness) {
+  seed(h, '0.03', '0.03');
+  quote(h, 'open', true);
+  const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+  assert.ok(pair.increaseBaselineId);
+  return { ...ticket('open', { totalQuantity: '0.006' }),
+    increase: { baselineId: pair.increaseBaselineId, held: pair.matchedQuantity } };
+}
+
+test('配对分时加仓从底仓续加，部分成交只记新增，跨重启等待完整读仓，尾批不重发', () => fixture(async h => {
+  const input = await increaseTicket(h);
+  const plan = await h.ex.nativePreview(input, SESSION);
+  const cmd = command(plan.id);
+  h.ex.startNative(cmd, SESSION);
+  assert.equal(h.ex.startNative(cmd, SESSION).duplicate, true);
+  quote(h, 'open', false);
+  await h.ex.tickNative();
+  progress(h, 'waiting', '0', 0, 0);
+  quote(h, 'open', true);
+  const first = await accept(h, 'open');
+  h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.003' });
+  await reconcile(h, first);
+  progress(h, 'waiting', '0.003', 1, 1);
+  assert.deepEqual(positions(h), ['0.033', '0.033']);
+  restart(h);
+  h.advance(15_000);
+  await h.ex.tickNative();
+  progress(h, 'waiting', '0.003', 1, 1);
+  assert.match(rule(h).note, /持仓刷新/);
+  await h.ex.refreshNativePortfolio();
+  const tail = await accept(h, 'open', '0.003');
+  await reconcile(h, tail);
+  progress(h, 'ended', '0.006', 2, 2);
+  assert.deepEqual(positions(h), ['0.036', '0.036']);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [2, 2]);
+}));
+
+test('配对分时加仓在启动事务重新核实原基线，拒绝换仓或伪造底仓', () => fixture(async h => {
+  const input = await increaseTicket(h);
+  await assert.rejects(h.ex.nativePreview({ ...input, increase: { ...input.increase, held: '0.02' } }, SESSION), { code: 'native_increase_changed' });
+  const plan = await h.ex.nativePreview(input, SESSION);
+  seed(h, '0.04', '0.04');
+  await h.ex.refreshNativePortfolio();
+  assert.throws(() => h.ex.startNative(command(plan.id), SESSION), { code: 'native_increase_changed' });
+  assert.equal(h.ex.nativeState().rules.length, 0);
+}));
+
+test('配对加仓可明确指定两所中的挂单腿，不支持的场所和普通分时不可借用该授权', () => {
+  const increase = { baselineId: randomUUID(), held: '1' };
+  const input = { ...ticket('open'), increase, shortVenue: 'okx', firstLegMaker: true };
+  for (const makerLeadSide of ['long', 'short']) {
+    const parsed = parseNativeTicket({ ...input, makerLeadSide });
+    const [lead, hedge] = nativeIntent(parsed, ['10', '20']).legs;
+    assert.deepEqual([lead.side, lead.orderType, lead.priceBound, hedge.priceBound],
+      [makerLeadSide, 'local-chase', makerLeadSide === 'short' ? '20' : '10', makerLeadSide === 'short' ? '10' : '20']);
+  }
+  for (const changes of [{ shortVenue: 'bybit' }, { firstLegMaker: false }, { increase: undefined }]) {
+    assert.throws(() => parseNativeTicket({ ...input, makerLeadSide: 'short', ...changes }), { code: 'native_maker' });
+  }
+  assert.throws(() => parseNativeTicket({ ...ticket('open'), firstLegMaker: true }), { code: 'native_maker' });
+  assert.throws(() => parseNativeTicket({ ...ticket('close'), increase }), { code: 'native_increase' });
+});
+
+test('空腿挂单的分时加仓跨重启按多空分别核对最低名义额，成交前不对冲，异常底仓或首腿禁止续跑', () => fixture(async h => {
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.03');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.03');
+  h.binance.setBook(symbol, { bid: '110000', ask: '110001' });
+  h.bybit.setBook(symbol, { bid: '99999', ask: '100000' });
+  h.binance.instruments.get(symbol)!.minNotional = '210';
+  const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+  const input = { ...ticket('open', { totalQuantity: '0.006' }), longVenue: 'bybit', shortVenue: 'binance',
+    firstLegMaker: true, makerLeadSide: 'short', increase: { baselineId: pair.increaseBaselineId!, held: '0.03' } };
+  const plan = await h.ex.nativePreview(input, SESSION);
+  assert.deepEqual(plan.legs.map(l => [l.venue, l.quantity]), [['binance', '0.004'], ['bybit', '0.004']]);
+  h.ex.startNative(command(plan.id), SESSION);
+  const raw = JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules').get()!.json));
+  assert.equal(raw.phase, 'review');
+  assert.equal(raw.timedPlan, undefined);
+  assert.equal(raw.ticket.increase, undefined);
+  assert.equal(raw.timedGrid.shortMinimum, '210');
+  assert.equal(raw.timedGrid.longMinimum, '5');
+  for (const broken of [{ makerLeadSide: undefined }, { makerLeadSide: 'long' }, { increase: { ...input.increase, held: '0.05' } }]) {
+    const record = { ...raw, increasePlan: { ...raw.increasePlan, ...broken } };
+    assert.equal(decodeRule(JSON.stringify(record), 0, null).phase, 'review');
+  }
+  restart(h);
+  await h.ex.refreshNativePortfolio();
+  assert.equal(rule(h).ticket.makerLeadSide, 'short');
+  const first = await accept(h, 'open');
+  await h.ex.tickJobs();
+  const lead = [...h.binance.orders.values()][0]!.request;
+  assert.deepEqual([lead.side, lead.timeInForce, lead.limitPrice, h.bybit.arrived.place], ['sell', 'gtx', '110001', 0]);
+  h.binance.fillResting(lead.clientOrderId, '0.004');
+  await reconcile(h, first);
+  h.advance(15_000);
+  await h.ex.refreshNativePortfolio();
+  const tail = await accept(h, 'open', '0.002');
+  await h.ex.tickJobs();
+  const last = [...h.binance.orders.values()][1]!.request;
+  assert.equal(last.timeInForce, 'gtx');
+  h.binance.fillResting(last.clientOrderId, '0.002');
+  await reconcile(h, tail);
+  progress(h, 'ended', '0.006', 2, 2);
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, symbol, 'short'), '0.036');
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, symbol, 'long'), '0.036');
+}));
+
+test('加仓首批后持仓与底仓加已成数量不符，后续批次转人工', () => fixture(async h => {
+  const plan = await h.ex.nativePreview(await increaseTicket(h), SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  await reconcile(h, await accept(h, 'open'));
+  h.advance(15_000);
+  seed(h, '0.035', '0.035');
+  await h.ex.refreshNativePortfolio();
+  await h.ex.tickNative();
+  progress(h, 'review', '0.004', 1, 1);
+  assert.equal(h.binance.arrived.place, 1);
+}));
+
+test('配对分时挂单临发价差不足，即使被动价达标也不发送，零成交保留全部增量', () => fixture(async h => {
+  const input = { ...await increaseTicket(h), firstLegMaker: true, makerLeadSide: 'long' };
+  const plan = await h.ex.nativePreview(input, SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const id = await accept(h, 'open');
+  quote(h, 'open', false);
+  await reconcile(h, id, 'failed');
+  progress(h, 'waiting', '0', 0, 1);
+  assert.equal(h.binance.arrived.place, 0);
+  assert.deepEqual(positions(h), ['0.03', '0.03']);
+}));
+
+test('配对加仓的挂单丢回执，重启、查无和请求停止均不重发，仍按原单补齐已成交增量', () => fixture(async h => {
+  const input = { ...await increaseTicket(h), firstLegMaker: true, makerLeadSide: 'long' };
+  const plan = await h.ex.nativePreview(input, SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const id = await accept(h, 'open');
+  const place = h.binance.place.bind(h.binance);
+  h.binance.place = async (...args) => {
+    await place(...args);
+    throw new VenueError('uncertain', '挂单应答超时');
+  };
+  await h.ex.tickJobs();
+  const lead = [...h.binance.orders.values()][0]!.request;
+  assert.equal(lead.timeInForce, 'gtx');
+  h.binance.fillResting(lead.clientOrderId, lead.quantity);
+  restart(h);
+  h.binance.inject({ operation: 'query', mode: 'not-found', times: 1 });
+  h.advance(5_000);
+  await h.ex.tickJobs();
+  await h.ex.tickNative();
+  progress(h, 'working', '0', 0, 1);
+  assert.equal(rule(h).jobId, id);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+  h.ex.stopNative(plan.id);
+  await reconcile(h, id);
+  h.advance(60_000);
+  await h.ex.refreshNativePortfolio();
+  await h.ex.tickNative();
+  progress(h, 'ended', '0.004', 1, 1);
+  assert.deepEqual(positions(h), ['0.034', '0.034']);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 1]);
 }));

@@ -171,7 +171,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const watchSlots = (/scenario:\s*\[([^\]]+)\]/.exec(watchBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length || 1;
   assert.equal(testShards, 5);
   assert.equal(browserShards, 5);
-  assert.match(browserBlock, /TP_BROWSER_CONCURRENCY: '3'/);
+  assert.match(browserBlock, /TP_BROWSER_CONCURRENCY: '4'/);
   assert.match(testBlock, /node scripts\/check-test-snapshot\.mjs "\$dest\/test-durations-snapshot\.json"\s+exit 0/);
   assert.equal(watchSlots, 2);
   const release = rootFile('.github/workflows/release.yml').split('\njobs:')[1];
@@ -316,7 +316,7 @@ test('安装分组按部分限时并保留日志，CI 自动重跑只处理同�
   for (const block of runBlocks) assert.doesNotMatch(block, /\$\{\{/, 'ci-retry.yml 的 shell run 块须经 env 传值');
 });
 
-test('浏览器调度按每片可用进程分配长任务，单并发与双并发均无遗漏或重复', () => {
+test('浏览器调度按每片可用进程分配长任务，单、双和 CI 四并发均无遗漏或重复', () => {
   // #155 snapshot. With one aggregate queue per shard, XYZ and Apyx both landed in shard 3.
   const times = {
     'monitor-loading': 24514, asset: 18758, 'xyz-lab': 17447, 'apyx-vault-deploy': 16103,
@@ -332,6 +332,11 @@ test('浏览器调度按每片可用进程分配长任务，单并发与双并�
   const serial = [1, 2, 3].map(i => shardBrowserFiles(names, times, i, 3, 1));
   assert.deepEqual(serial[2].slice(0, 2), ['xyz-lab', 'apyx-vault-deploy']);
   assert.deepEqual(serial.flat().sort(), names.toSorted());
+  const files = Array.from({ length: 59 }, (_, i) => 'browser-' + i);
+  const weights = Object.fromEntries(files.map((f, i) => [f, 100 - i]));
+  const ci = [1, 2, 3, 4, 5].map(i => shardBrowserFiles(files, weights, i, 5, 4));
+  assert.deepEqual(ci.flat().sort(), files.toSorted());
+  assert.deepEqual(ci.map(s => s.slice(0, 4)), ci.map((_, n) => [0, 5, 10, 15].map(i => files[i + n])));
 });
 
 test('本地源码检查要求五项真实通过，空理由跳过、待办、预期失败、空套件和缺项都不计入', async () => {

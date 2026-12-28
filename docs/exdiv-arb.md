@@ -6,7 +6,7 @@
 
 使用停写且已合并日志的独立副本，在仓库根目录运行 `node scripts/audit-legacy-okx.ts <副本目录> [证据.json]`。不传证据先列全量订单和交接、修复任务的 SQLite 行号，按同一份副本的 orders 与 jobs 表 rowid 回查。输出不含明文账户、原号、原始错误或交易数据。发现隔离、缺证或未匹配证据退出 2，读取失败退出 1。退出 0 仅表示本次未检出差异，任何结果都不授权解封。
 
-证据文件是从独立保存的原始请求和交易所记录整理的 JSON 数组。每项用字符串 uid、clOrdId、instId、side、ordId、status、filledSz、fee 标识账户、原单、合约、方向、交易所号、终态和带符号费用。传入原请求实际 expTime、交易所最后更新时间 updatedAt、窗口后取证时间 checkedAt、再读实仓时间 positionAt，均为同源毫秒时间戳。fills 是完整逐笔数组，逐项包含 tradeId、ordId、ts、fillSz、fee。openOrders 为该户该合约挂单数，position 和 external 是同一时点带符号的实仓与已独立证明的外仓基数，数量和费用均为十进制字符串。工具逐项比对资料，不核实文件来源，也不能从旧库发送时间推定真实到期或外仓。缺明细、时钟偏差不明、历史覆盖不全或仍有归属余量时继续保留原库和通配占用。
+证据文件是从独立保存的原始请求和交易所记录整理的 JSON 数组。每项用字符串 uid、clOrdId、instId、side、ordId、status、filledSz、fee 标识账户、原单、合约、方向、交易所号、终态和带符号费用。传入原请求实际 expTime、交易所最后更新时间 updatedAt、窗口后取证时间 checkedAt、再读实仓时间 positionAt，均为同源毫秒时间戳。fills 是完整逐笔数组，逐项包含 tradeId、ordId、ts、fillSz、fillPx、fee。openOrders 为该户该合约挂单数，position 和 external 是同一时点带符号的实仓与已独立证明的外仓基数，数量和费用均为十进制字符串。工具检查旧逐笔、已记费、交易所更新时间和原号唯一性。签名前后若有负时钟偏差，实际 expTime 可能早于本地发送时间加 35 秒，工具保守列为待核。工具不核实文件来源，也不能从旧库发送时间推定真实到期或外仓。缺明细、时钟偏差不明、历史覆盖不全或仍有归属余量时继续保留原库和通配占用。
 
 ## 2026-12-28 · 冲突详情撤余前持久化（R3 二审整改）
 

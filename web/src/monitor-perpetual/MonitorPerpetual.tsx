@@ -96,14 +96,15 @@ type OpportunityOverrides = {
   view?: 'rank';
   search?: string;
   favoritesOnly?: false;
-  spread?: { min: '0'; max: '' };
+  spreadMin?: '0' | '';
+  spreadMax?: '';
 };
 const emptyPair: NonNullable<OpportunityOverrides['pair']> = {};
 function opportunityOverrides(params: URLSearchParams): OpportunityOverrides {
   const { symbol, ...pair } = opportunityLink(params);
   const overrides: OpportunityOverrides = {};
   if (pair.longExchange || pair.shortExchange) overrides.pair = pair;
-  return symbol ? { ...overrides, view: 'rank', search: symbol, favoritesOnly: false, spread: { min: '0', max: '' } } : overrides;
+  return symbol ? { ...overrides, view: 'rank', search: symbol, favoritesOnly: false, spreadMin: '0', spreadMax: '' } : overrides;
 }
 
 // Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
@@ -160,11 +161,16 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     ...savedFilters,
     search: overrides.search ?? savedFilters.search,
     favoritesOnly: overrides.favoritesOnly ?? savedFilters.favoritesOnly,
-    minSpreadPercent: overrides.spread ? 0 : savedFilters.minSpreadPercent,
+    minSpreadPercent: overrides.spreadMin !== undefined ? 0 : savedFilters.minSpreadPercent,
   }), [savedFilters, overrides]);
-  const rangeInputs = useMemo(() => overrides.spread
-    ? { ...savedRanges, spread: overrides.spread }
-    : savedRanges, [savedRanges, overrides.spread]);
+  const rangeInputs = useMemo(() => {
+    const { spreadMin, spreadMax } = overrides;
+    if (spreadMin === undefined && spreadMax === undefined) return savedRanges;
+    return { ...savedRanges, spread: {
+      min: spreadMin ?? savedRanges.spread.min,
+      max: spreadMax ?? savedRanges.spread.max,
+    } };
+  }, [savedRanges, overrides]);
   const netSort = filters.sortBy === "net";
   const fundingSort = filters.sortBy === "funding";
   const varModeActive = opportunitiesActive && view === "rank" && fundingSort && varScreenerAvailable && varPrefs.includeVariational;
@@ -238,9 +244,12 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     const restore = () => {
       const params = new URL(window.location.href).searchParams;
       const selection = opportunityOverrides(params);
+      const view = params.get('perpView');
       if (location.hash !== '#/monitor') {
         // 站内导航只改 hash，清掉新页面继承的临时条件。后退仍能回到原链接。
-        if (location.search === activeSearch && (selection.search || selection.pair)) {
+        if (view === 'new-chart') {
+          history.replaceState(history.state, '', withoutMonitorLink(location.href));
+        } else if (location.search === activeSearch && (selection.search || selection.pair)) {
           history.replaceState(history.state, '', withoutOpportunityLink(location.href));
         }
         return;
@@ -248,12 +257,11 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       activeSearch = location.search;
       setOverrides(selection);
       const chart = readPerpetualChartSelection(params);
-      if (params.get('perpView') === 'chart') {
-        setChartSelection(chart); setChartLinkError(chart ? '' : '图表链接中的合约或时间范围无效，请从套利组合重新选择。');
+      if (view === 'chart' || view === 'new-chart') {
+        setChartSelection(chart); setChartLinkError(chart || view === 'new-chart' ? '' : '图表链接中的合约或时间范围无效，请从套利组合重新选择。');
         setInspection(null); setWorkspace('chart');
         return;
       }
-      const view = params.get('perpView');
       setWorkspace(view === 'positions' || view === 'funding-ranking' ? view : 'opportunities');
       setChartLinkError('');
       setInspection(null);
@@ -722,6 +730,14 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   function openChart(row: PerpetualSpread, days?: 3 | 7 | 30) {
     selectChart({ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, days: days ?? (fundingSort ? 30 : chartSelection?.days ?? 7) });
   }
+  function openChartWorkspace() {
+    if (chartSelection) return selectChart(chartSelection);
+    const url = new URL(withoutMonitorLink(location.href));
+    url.searchParams.set('monitor', 'perpetual');
+    url.searchParams.set('perpView', 'new-chart');
+    setInspection(null); setChartLinkError(''); setWorkspace('chart');
+    pushWorkspace(url.href);
+  }
   function leaveChart(next: PerpetualWorkspace = "opportunities") {
     setInspection(null); setWorkspace(next);
     pushWorkspace(perpetualWorkspaceLink(withoutOpportunityLink(location.href), next));
@@ -781,19 +797,19 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setCapitalAssumptions(previous => normalizeCapitalAssumptions({ ...previous, ...update }));
   }
   function updateRange(id: ScannerRangeId, bound: "min" | "max", value: string) {
-    const temporary = id === 'spread' ? overrides.spread : undefined;
-    if (id === 'spread') releaseOverrides('spread');
+    if (id === 'spread') releaseOverrides(bound === 'min' ? 'spreadMin' : 'spreadMax');
     setInspection(null); setPage(1); setRangeInputs(previous => ({
-      ...previous, [id]: { ...(temporary ?? previous[id]), [bound]: value },
+      ...previous, [id]: { ...previous[id], [bound]: value },
     }));
   }
-  function clearRanges() { releaseOverrides('spread'); setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
+  function clearRanges() { releaseOverrides('spreadMin', 'spreadMax'); setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
   function closeRanges() { changeDisplay({ filtersOpen: false }); document.getElementById("perpetual-filter-toggle")?.focus({ preventScroll: true }); }
   function changeView(next: "rank" | "quotes") { releaseOverrides('view'); setInspection(null); changeDisplay({ view: next }); setPage(1); }
   function clearDefaultSpreadBoundIfNeeded() {
-    setRangeInputs(previous => previous.spread.min.trim() === "0" && previous.spread.max.trim() === "" && !previous.fundingSpread.min.trim() && !previous.fundingSpread.max.trim()
-      ? { ...previous, spread: { min: "", max: "" } }
-      : previous);
+    const { spread, fundingSpread } = rangeInputs;
+    if (spread.min.trim() !== '0' || spread.max.trim() || fundingSpread.min.trim() || fundingSpread.max.trim()) return;
+    if (overrides.spreadMin !== undefined) setOverrides(current => ({ ...current, spreadMin: '' }));
+    else if (overrides.spreadMax === undefined) setRangeInputs(previous => ({ ...previous, spread: { min: '', max: '' } }));
   }
   function changeOpportunityMode(funding: boolean) {
     changeView("rank");
@@ -831,7 +847,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       fundingMode: fundingSort,
     });
     changeView("rank");
-    releaseOverrides('spread');
+    releaseOverrides('spreadMin', 'spreadMax');
     setRangeInputs(built.rangeInputs);
     setTruthPrefs(previous => ({ ...previous, ...built.truthPatch }));
     if (preset === 'curated-high-fdv-low-vol' && fundingSort && varScreenerAvailable) {
@@ -1007,7 +1023,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         url.hash = event.currentTarget.hash;
         history.pushState(null, '', url);
         window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-      }}>{label}</a>)}<button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={() => { if (chartSelection) selectChart(chartSelection); else { setInspection(null); setWorkspace("chart"); pushWorkspace(withoutOpportunityLink(location.href)); } }}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
+      }}>{label}</a>)}<button type="button" aria-current={workspace === "chart" ? "page" : undefined} onClick={openChartWorkspace}>创建价差图表</button><button id="perp-positions-tab" type="button" aria-current={workspace === "positions" ? "page" : undefined} onClick={() => leaveChart("positions")}>持仓跟踪</button></nav>
     {workspace === "funding-ranking" ? <LazyBoundary key="funding-ranking" what="资金费率排行" className="perp-notice"><Suspense fallback={<p role="status">正在加载资金费率排行…</p>}><FundingRanking onExpired={onExpired}/></Suspense></LazyBoundary>
       : workspace === "positions" ? <LazyBoundary key="positions" what="持仓跟踪" className="perp-notice"><Suspense fallback={<p role="status">正在加载持仓跟踪…</p>}><PerpetualPaper active onExpired={onExpired}/></Suspense></LazyBoundary> : workspace === "chart" ? chartSelection ? <LazyBoundary key="chart" what="组合图表" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合图表…</p>}><PerpetualChart onExpired={onExpired} key={JSON.stringify([chartSelection.base, chartSelection.longKey, chartSelection.shortKey])} selection={chartSelection} snapshot={data} active={marketActive} now={now} onSelectionChange={selectChart} onBack={() => leaveChart()} connectionError={problem}/></Suspense></LazyBoundary> : <div className="perp-empty"><h3 id="perpetual-chart-heading" tabIndex={-1}>创建价差图表</h3><p>{chartLinkError || "从套利列表点击组合，自动带入做多和做空合约，查看价差与 3、7、30 天资金费稳定度。"}</p><button type="button" onClick={() => leaveChart()}>选择套利组合</button></div> : <>
     <PerpetualToolbar
@@ -1094,7 +1110,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       sortPending={sortPending}
       varModeActive={varModeActive}
       hasSpreadRangeInput={Boolean(rangeInputs.spread.min.trim() || rangeInputs.spread.max.trim())}
-      onClearSpreadRange={() => { releaseOverrides('spread'); setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
+      onClearSpreadRange={() => { releaseOverrides('spreadMin', 'spreadMax'); setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
       problem={problem}
       equityReviews={equityReviews}
       anomalyReviews={anomalyReviews}

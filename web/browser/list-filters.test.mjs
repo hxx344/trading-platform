@@ -25,9 +25,11 @@ for (const size of [viewport, mobile]) {
     const search = page.getByLabel('搜索币种', { exact: true });
     const quotes = page.getByRole('button', { name: '全部报价', exact: true });
     const spread = page.locator('[name="scanner-spread-min"]');
+    const spreadMax = page.locator('[name="scanner-spread-max"]');
     const volume = page.locator('[name="scanner-longVolume-min"]');
     await page.locator('#perpetual-filter-toggle').click();
     await spread.fill('0.35');
+    await spreadMax.fill('1.5');
     await volume.fill('2.5M');
     await search.fill('eth');
     await quotes.click();
@@ -36,6 +38,7 @@ for (const size of [viewport, mobile]) {
       assert.equal(await quotes.getAttribute('aria-pressed'), 'true');
       assert.equal(await search.inputValue(), 'ETH');
       assert.equal(await spread.inputValue(), '0.35');
+      assert.equal(await spreadMax.inputValue(), '1.5');
       assert.equal(await volume.inputValue(), '2.5M');
     };
     await hash(page, '/status');
@@ -67,6 +70,17 @@ for (const size of [viewport, mobile]) {
     await page.goBack();
     assert.equal(await search.inputValue(), 'BTC');
     assert.equal(page.url(), linked.href);
+    await nav.getByRole('button', { name: '创建价差图表', exact: true }).click();
+    const choosePair = page.getByRole('button', { name: '选择套利组合', exact: true });
+    await choosePair.waitFor();
+    assert.equal(new URL(page.url()).searchParams.has('symbol'), false);
+    await page.goBack();
+    assert.equal(await search.inputValue(), 'BTC');
+    await page.goForward();
+    await choosePair.waitFor();
+    assert.equal(await page.getByText(/图表链接中的合约或时间范围无效/).count(), 0);
+    await page.goBack();
+    assert.equal(await search.inputValue(), 'BTC');
     await funding.click();
     await nav.getByRole('button', { name: '发现机会', exact: true }).click();
     await restored();
@@ -80,10 +94,19 @@ for (const size of [viewport, mobile]) {
     assert.equal(await search.inputValue(), 'BTC');
     assert.equal(await quotes.getAttribute('aria-pressed'), 'false');
     assert.equal(await spread.inputValue(), '0.2');
+    assert.equal(await spreadMax.inputValue(), '');
     await page.reload();
     assert.equal(await search.inputValue(), 'ETH');
     assert.equal(await quotes.getAttribute('aria-pressed'), 'true');
     assert.equal(await spread.inputValue(), '0.2');
+    assert.equal(await spreadMax.inputValue(), '1.5');
+    await page.goto(linked.href);
+    await spreadMax.fill('1.2');
+    assert.equal(await spread.inputValue(), '0');
+    assert.equal(await spreadMax.inputValue(), '1.2');
+    await page.reload();
+    assert.equal(await spread.inputValue(), '0.2');
+    assert.equal(await spreadMax.inputValue(), '1.2');
     await page.goto(linked.href);
     await search.fill('SOL');
     assert.equal(await spread.inputValue(), '0');
@@ -91,6 +114,7 @@ for (const size of [viewport, mobile]) {
     await page.reload();
     assert.equal(await search.inputValue(), 'SOL');
     assert.equal(await spread.inputValue(), '0.2');
+    assert.equal(await spreadMax.inputValue(), '1.2');
     assert.equal(await quotes.getAttribute('aria-pressed'), 'true');
     await page.getByRole('button', { name: '价格套利', exact: true }).click();
     await page.locator('[data-curated-preset-toggle="all"]').click();
@@ -102,6 +126,7 @@ for (const size of [viewport, mobile]) {
     await page.locator('#perpetual-filter-toggle').click();
     assert.equal(await volume.inputValue(), '');
     assert.equal(await spread.inputValue(), '');
+    assert.equal(await spreadMax.inputValue(), '');
   });
 
   test(`快讯和异动行情的频道与搜索互不覆盖 ${size.width}`, async t => {

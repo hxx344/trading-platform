@@ -1638,7 +1638,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       if (accountsScheduleEpoch === epoch) nextAccounts = monoNow() + ACCOUNT_POLL_MS;
     },
     recheckAccountBeforeUnwind: async (venue, signal) => {
+      const previous = accountReads.get(venue)?.snapshot;
       await refreshSingleAccount(venue, () => anySignal([liveStop.signal, signal], REQUEST_TIMEOUT_MS), signal);
+      const updated = accountReads.get(venue);
+      if (signal.aborted || !updated?.snapshot || updated.snapshot === previous || updated.error) {
+        throw new Error('减险前未取得新账户快照');
+      }
     },
     isOnlyIsolatedMarket: (venue, symbol) => {
       const norm = normalizeRiskSymbol(symbol);
@@ -1656,20 +1661,13 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return spec.mark !== null && spec.mark > 0 ? spec.mark : null;
     },
     openPositions: () => liveTrader?.active() ?? [],
+    makerTargets: () => makerEngine?.guardianTargets() ?? [],
     requestClosePosition: (positionId, reason, at) => {
       const closedLive = liveTrader?.signalClosePosition(positionId, reason, at) ?? false;
       return closedLive;
     },
     onAuditEvent: ev => {
       try { store.event(ev.at, 'live', ev.pairKey ?? null, ev.note); } catch (error) { log(`varlighter: 保证金守卫事件写入失败：${message(error)}`); }
-      if ((ev.kind === 'triggered' || ev.kind === 'liq_triggered') && makerEngine?.config().mode === 'live') {
-        const targetSym = ev.symbol ? normalizeRiskSymbol(ev.symbol) : null;
-        for (const occ of makerEngine.liveOccupancy()) {
-          if (occ.venue === ev.venue && occ.reason === 'open_position' && (!targetSym || normalizeRiskSymbol(occ.symbol) === targetSym)) {
-            void makerEngine.closeLivePosition(occ.pairKey, 'margin_guardian');
-          }
-        }
-      }
     },
     log,
   });

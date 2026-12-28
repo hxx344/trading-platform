@@ -1912,10 +1912,16 @@ test('#106 P0: M2 maker 对冲满上限/进入 attention 后阻断 tick 重入�
         () => mk.clearLiveAttention(pairKey),
         (err: unknown) => err instanceof VarLighterError && err.status === 409 && err.code === 'inflight_hedge_unexpired',
       );
-      // 推进满 ORDER_EXPIRY_MS.lighter 且人工平清双腿至 0/0 后允许解除关注
+      // 过期和双腿归零仍须核实原号终态，不能以净仓代替查单。
       nowMs += ORDER_EXPIRY_MS.lighter + 1_000;
       slowPosQty = 0;
       hedgePosQty = 0;
+      await assert.rejects(mk.clearLiveAttention(pairKey), { code: 'inflight_hedge_unverified' });
+      hedgeTrader.resolve = async order => {
+        assert.equal(order.clientId, hedgePlaced[4]?.clientId);
+        return { kind: 'done', filledQty: 0, avgPrice: null, note: '已核原号零成交' };
+      };
+      await mk.reconcileLive();
       await mk.clearLiveAttention(pairKey);
 
       // (b5) 多分片持仓缩放解除关注时清除旧 hedgeShardQtys，下次减仓强制重读最新实盘分片（推进越过整点后 [00m..04m] UTC 冻结窗）

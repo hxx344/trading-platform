@@ -104,7 +104,19 @@ export interface GuardianPoolInfo {
   venues: LiveVenue[];
 }
 
+/** 单次巡检开始时固定的 M2 归属。执行端在撤挂单后、首腿落盘前再次检查。 */
+export interface GuardianMakerTarget {
+  id: string;
+  pairKey: string;
+  venue: LiveVenue;
+  symbol: string;
+  accountId: string;
+  signedQty: number;
+  close: (stillTriggered: () => boolean) => Promise<boolean>;
+}
+
 export interface MarginGuardianDeps {
+  makerTargets?: () => readonly GuardianMakerTarget[];
   now: () => number;
   store?: Pick<VarLighterStore, 'state' | 'saveLiveState'>;
   maxAgeMs: number;
@@ -1143,6 +1155,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
 
       // 逐场所巡检逐仓（onlyIsolated / isolated）持仓距 liquidationPx 的百分比安全缓冲（<15% 告警、<10% 双腿 reduceOnly 自动减险、>=15% 迟滞恢复）。
       const accountsNow = deps.accounts();
+      const makerTargets = deps.makerTargets?.() ?? [];
+      const accountScopes = new Map(deps.activeVenues().map(v => [v, accountHashOf(v, accountsNow)]));
       const activeVenueSet = new Set<LiveVenue>();
       const isolatedUnwindTargets: { venue: LiveVenue; risk: IsolatedPositionRiskView }[] = [];
       let isoRiskChanged = false;
@@ -1246,7 +1260,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       }
       // 清理已平仓结束的减险失败计数器，保留在途未平持仓的有界重试状态。
       const activePositionsSnapshot = deps.openPositions();
-      const activeIds = new Set(activePositionsSnapshot.map(p => p.id));
+      const activeIds = new Set([...activePositionsSnapshot.map(p => p.id), ...makerTargets.map(t => t.id)]);
       for (const targetId of [...unwindFailures.keys()]) {
         if (targetId.startsWith('iso_bucket:')) {
           const [, bVenue, bSym] = targetId.split(':');
@@ -1269,16 +1283,60 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       const closingVenues = new Set<LiveVenue>();
       const errors: unknown[] = [];
 
+      // 不通过告警回调交易。二读、撤单期间任何换户、持仓变化、撤销或过期都使本次授权失效。
+      const tryMakerClose = async (
+        target: GuardianMakerTarget, recheckAt: number, risk?: IsolatedPositionRiskView, pool?: ResolvedPool,
+      ) => {
+        const { venue, symbol, id, pairKey, signedQty, accountId } = target;
+        const norm = normalizeIsolatedSymbol(symbol);
+        if (attempted.has(id) || unwindFailures.get(id)?.exhausted || !deps.recheckAccountBeforeUnwind) return;
+        const valid = () => {
+          if (parentSignal.aborted || epochAtStart !== configEpoch || !isActive(config)
+            || !accountId || accountScopes.get(venue) !== accountId || !deps.activeVenues().includes(venue)
+            || accountHashOf(venue, deps.accounts()) !== accountId) return false;
+          const current = deps.readAccount(venue);
+          const at = deps.now();
+          if (!current?.snapshot || current.error !== null || current.at === null || !Number.isFinite(current.at)
+            || current.at < recheckAt || current.at > at || at - current.at > deps.maxAgeMs) return false;
+          const rows = current.snapshot.positions.filter(p => normalizeIsolatedSymbol(p.symbol) === norm);
+          if (rows.length !== 1 || !(Math.abs(rows[0]!.size - signedQty) <= 1e-12)) return false;
+          if (risk) {
+            const latest = evaluateVenueIsolatedPositions(venue, current.snapshot, at, deps.accounts())
+              .find(r => r.normalizedSymbol === norm);
+            return latest?.status === 'triggered' && latest.side === risk.side && latest.size === risk.size;
+          }
+          return pool !== undefined && resolvePoolsNow(at).some(p => p.stateKey === pool.stateKey && p.venues.includes(venue))
+            && (computeMarginUsagePct(current.snapshot).usagePct ?? -1) > settings.recoverPct;
+        };
+        if (!valid()) return;
+        attempted.add(id);
+        try {
+          if (!await target.close(valid)) {
+            if (valid()) recordUnwindFailure(id, venue, pairKey, 'M2 减险被否决或未完成', deps.now());
+            return;
+          }
+        } catch {
+          recordUnwindFailure(id, venue, pairKey, 'M2 减险执行异常，保留待核', deps.now());
+          return;
+        }
+        clearUnwindFailure(id);
+        closingVenues.add(venue);
+        pushEvent({ at: deps.now(), venue, kind: 'unwind', usagePct: null, positionId: id, pairKey,
+          symbol, note: '已核验 M2 持仓并执行双腿只减 ' + pairKey });
+      };
+
       // 1) 优先处理逐仓距 liquidationPx < 10%（含迟滞区间 < 15%）的精确标的自动双腿 reduceOnly 减险（遵守 L091 与 L084）。
       isolatedUnwindTargets.sort((a, b) => (a.risk.bufferPct ?? -101) - (b.risk.bufferPct ?? -101));
       for (const { venue, risk } of isolatedUnwindTargets) {
         if (parentSignal.aborted || configEpoch !== epochAtStart) break;
         if (closingVenues.has(venue)) continue;
 
+        const recheckAt = deps.now();
         if (deps.recheckAccountBeforeUnwind) {
           const recheckSig = anySignal([parentSignal], timeoutMs);
           try {
             await deps.recheckAccountBeforeUnwind(venue, recheckSig);
+            if (recheckSig.aborted) continue;
           } catch {
             // 二次核验失败时按 L091 fail-closed：不凭二次核验前的旧现场盲发减仓，留待下轮重试。
             continue;
@@ -1289,6 +1347,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         // L091：所有异步读取完成后重新取最新账户快照与最新活跃持仓现场核验！
         const at = deps.now();
         const latestAccounts = deps.accounts();
+        if (accountScopes.get(venue) !== accountHashOf(venue, latestAccounts)) continue;
         const latestRead = deps.readAccount(venue);
         if (
           !latestRead
@@ -1337,7 +1396,11 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         if (unwindFailures.get(bucketScopeId)?.exhausted) continue;
         const candidates = positions.filter(pos => !attempted.has(pos.id) && !(unwindFailures.get(pos.id)?.exhausted));
         const target = pickIsolatedGuardianUnwindClip(candidates, venue, risk.symbol);
-        if (!target) continue;
+        if (!target) {
+          const matches = makerTargets.filter(m => m.venue === venue && normalizeIsolatedSymbol(m.symbol) === risk.normalizedSymbol);
+          if (matches.length === 1) await tryMakerClose(matches[0]!, recheckAt, risk);
+          continue;
+        }
         attempted.add(target.id);
         try {
           if (!deps.requestClosePosition(target.id, 'margin_guardian', at)) {
@@ -1383,7 +1446,18 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           && (pool.venues.includes(pos.a.venue) || pool.venues.includes(pos.b.venue)))) continue;
         const candidates = positions.filter(pos => !attempted.has(pos.id) && !(unwindFailures.get(pos.id)?.exhausted));
         const target = pickGuardianUnwindClip(candidates, pool.venues);
-        if (!target) continue;
+        if (!target) {
+          const maker = makerTargets.find(m => pool.venues.includes(m.venue) && !attempted.has(m.id)
+            && !unwindFailures.get(m.id)?.exhausted
+            && !isolatedUnwindTargets.some(t => t.venue === m.venue && t.risk.normalizedSymbol === normalizeIsolatedSymbol(m.symbol)));
+          if (maker && deps.recheckAccountBeforeUnwind) {
+            const recheckAt = deps.now();
+            const signal = anySignal([parentSignal], timeoutMs);
+            try { await deps.recheckAccountBeforeUnwind(maker.venue, signal); } catch { continue; }
+            if (!signal.aborted) await tryMakerClose(maker, recheckAt, undefined, pool);
+          }
+          continue;
+        }
         attempted.add(target.id);
         try {
           if (!deps.requestClosePosition(target.id, 'margin_guardian', at)) {

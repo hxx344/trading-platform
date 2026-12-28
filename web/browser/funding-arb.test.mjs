@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { createFundingArbFeed } from '../../src/funding-arb/feed.ts';
-import { fundingArbHttp } from '../../src/funding-arb/http.ts';
+import { fundingArbHttp, fundingArbViews } from '../../src/funding-arb/http.ts';
 import { legIdentity } from '../../src/funding-arb/tracking.ts';
 import { openFundingArbStore } from '../../src/funding-arb/store.ts';
 import { FUNDING_ARB_STEP_MS, fundingArbBucketFloor } from '../../src/funding-arb/types.ts';
@@ -446,6 +446,9 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const { site, page, sentTests, feed } = await startFundingArbSite(t, viewport);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
+    const presetBar = page.getByRole('group', { name: '精选与全市场切换' });
+    assert.equal(await presetBar.getByRole('button', { name: '精选：高FDV低波强流动', exact: true }).getAttribute('aria-pressed'), 'true');
+    await presetBar.getByRole('button', { name: '全市场', exact: true }).click();
     const tabs = page.getByRole('navigation', { name: '资金费套利工作区' });
     const market = tabs.getByRole('button', { name: '机会榜' });
     const watch = tabs.getByRole('button', { name: /^自选/ });
@@ -685,6 +688,8 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const { site, page } = await startFundingArbSite(t, mobile);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
+    await assertCleanLayout(page, '移动端精选态总览');
+    await page.getByRole('group', { name: '精选与全市场切换' }).getByRole('button', { name: '全市场', exact: true }).click();
     await page.locator('.funding-arb-market tbody tr').first().waitFor();
     await assertCleanLayout(page, '移动端总览');
     const panel = page.getByRole('region', { name: '全市场回补进度' });
@@ -845,6 +850,8 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await issues.getByText(/排队结果未知/).waitFor();
 
     const searchBox = page.getByLabel('搜索标的代码');
+    await page.getByRole('group', { name: '精选与全市场切换' }).getByRole('button', { name: '全市场', exact: true }).click();
+    await page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr').first().waitFor();
     await searchBox.focus();
     await page.evaluate(() => { window.__faSearchEl = document.activeElement; });
     await searchBox.type('CAP', { delay: 30 });
@@ -883,5 +890,100 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.ok(btcRequests.length >= 1);
     assert.deepEqual(btcRequests[0], { longVenue: null, shortVenue: null }, '切币首帧不得携带旧标的腿参数');
     assert.equal(await page.getByText(/已保存自选：crypto:CAP/).count(), 0, '切币后旧标的 wlNotice 须立即清除');
+  });
+
+  test('精选默认筛选：保留高FDV低波强流动 ETH（含 Lighter OI按量核验徽章），隐藏低FDV MICRO 与 Kraken，一键切全市场可见且双视口无溢出', async t => {
+    const clock = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const site = await serve(t, async h => {
+      const feed = createFundingArbFeed({
+        dir: h.dir,
+        now: () => clock,
+        asyncHydrate: false,
+        enableExternalFallback: false,
+        perpetual: () => ({
+          running: () => true,
+          venueOnline: () => true,
+          liveQuotes: () => [
+            { exchange: 'binance', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 3400, ask: 3401, mark: 3400.5, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+            { exchange: 'lighter', symbol: 'ETH', base: 'ETH', quoteCurrency: 'USDC', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 3399.5, ask: 3400.5, mark: 3400, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+            { exchange: 'kraken', symbol: 'PF_ETHUSD', base: 'ETH', quoteCurrency: 'USD', assetClass: 'crypto', fundingRate: -0.0002, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 3399, ask: 3401, mark: 3400, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+            { exchange: 'binance', symbol: 'MICROUSDT', base: 'MICRO', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0012, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.1, ask: 0.1002, mark: 0.1001, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+            { exchange: 'bybit', symbol: 'MICROUSDT', base: 'MICRO', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.1, ask: 0.1002, mark: 0.1001, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          ],
+          peekFundamentals: base => ({
+            ETH: { marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: clock },
+            MICRO: { marketCapRank: 750, fdvUsd: 30e6, marketCapUsd: 25e6, updatedAt: clock },
+          })[base.toUpperCase()] ?? null,
+          fundamentalsStatus: () => ({ ready: true, count: 2, error: null }),
+          fundamentalsExpiresAt: () => clock + 3_600_000,
+          fundamentalsRevision: () => 1,
+          peekAllMetrics: () => ({
+            schemaVersion: 1,
+            generatedAt: clock,
+            legs: {
+              'binance:ETHUSDT': { key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 80e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+              'lighter:ETH': { key: 'lighter:ETH', exchange: 'lighter', symbol: 'ETH', identity: 'lighter:ETH', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 12e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: null, currency: null, source: '', observedAt: null, error: 'unsupported' } },
+              'kraken:PF_ETHUSD': { key: 'kraken:PF_ETHUSD', exchange: 'kraken', symbol: 'PF_ETHUSD', identity: 'kraken:PF_ETHUSD', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USD', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 15e6, currency: 'USD', source: 'fixture', observedAt: clock, error: '' } },
+              'binance:MICROUSDT': { key: 'binance:MICROUSDT', exchange: 'binance', symbol: 'MICROUSDT', identity: 'binance:MICROUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 10e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+              'bybit:MICROUSDT': { key: 'bybit:MICROUSDT', exchange: 'bybit', symbol: 'MICROUSDT', identity: 'bybit:MICROUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 10e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+            },
+          }),
+          metricsRevision: () => 1,
+          async marketMetrics({ pairs }) {
+            const legs = {};
+            for (const key of new Set(pairs.flatMap(p => [p.longKey, p.shortKey]))) {
+              const [exchange, symbol] = key.split(':');
+              legs[key] = {
+                key, exchange, symbol, identity: key, status: 'ready', fetchedAt: clock, error: '',
+                volume24h: { value: exchange === 'lighter' ? 12e6 : 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' },
+                openInterest: exchange === 'lighter'
+                  ? { value: null, currency: null, source: '', observedAt: null, error: 'unsupported' }
+                  : { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' },
+              };
+            }
+            return { schemaVersion: 1, generatedAt: clock, legs };
+          },
+          async fundingHistory({ pairs }) {
+            const legs = {};
+            const coverage = { from: clock - 31 * 86_400_000, to: clock };
+            for (const key of new Set(pairs.flatMap(p => [p.longKey, p.shortKey]))) {
+              const [exchange, symbol] = key.split(':');
+              const hours = exchange === 'lighter' || exchange === 'kraken' ? 1 : 8;
+              const ann = exchange === 'binance' ? (symbol.startsWith('MICRO') ? 0.80 : 0.30) : exchange === 'kraken' ? -0.15 : 0.05;
+              const records = [];
+              for (let time = coverage.from; time <= clock; time += hours * 3_600_000) {
+                records.push({ time, rate: ann * hours / 8760 });
+              }
+              legs[key] = { key, exchange, symbol, identity: key, status: 'ready', fetchedAt: clock, coverage, records, error: '', backfillComplete: true };
+            }
+            return { schemaVersion: 1, generatedAt: clock, legs };
+          },
+        }),
+        log: () => {},
+      });
+      t.after(() => feed.close());
+      await feed.sampleOnce();
+      return {
+        moduleHttp: registerModuleHttp([fundingArbHttp(fundingArbViews(feed))]),
+        shell: () => ({ modules: { fundingArb: true, nativeSpread: true }, monitor: {} }),
+      };
+    });
+
+    const page = await openPage(t, browser, site, viewport);
+    await page.clock.setFixedTime(new Date(clock));
+    await page.goto(`${site.origin}/#/funding-arb`);
+    const table = page.locator('.funding-arb-market tbody');
+    await table.locator('tr', { hasText: 'ETH' }).first().waitFor();
+    assert.equal(await table.locator('tr', { hasText: 'MICRO' }).count(), 0, '精选默认须过滤低 FDV MICRO');
+    assert.equal(await table.locator('tr', { hasText: 'Kraken' }).count(), 0, '精选默认须排除 Kraken');
+    assert.match(await table.locator('tr', { hasText: 'ETH' }).first().innerText(), /#2[\s\S]*Lighter[\s\S]*Binance[\s\S]*OI 未披露·按量核验/);
+    await assertCleanLayout(page, '精选桌面 1280×800');
+
+    await page.setViewportSize(mobile);
+    await assertCleanLayout(page, '精选移动 390×844');
+    await page.setViewportSize(viewport);
+
+    await page.getByRole('group', { name: '精选与全市场切换' }).getByRole('button', { name: '全市场', exact: true }).click();
+    await table.locator('tr', { hasText: 'MICRO' }).first().waitFor();
   });
 });

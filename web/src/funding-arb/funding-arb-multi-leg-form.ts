@@ -2,6 +2,7 @@
 // 严禁被首屏入口（App.tsx / route-parse.ts / workspace-nav.ts / TerminalShell.tsx）静态导入。
 import {
   DEFAULT_MULTI_LEG_QUERY,
+  MULTI_LEG_CURATED_QUERY,
   MULTI_LEG_PAIR_ROLE_LABELS,
   MULTI_LEG_QUERY_BOUNDS,
   MULTI_LEG_SCORE_WEIGHTS,
@@ -36,6 +37,7 @@ import {
 } from '../../../src/funding-arb/multi-leg-types.ts';
 import {
   FUNDING_ARB_BASIS_LABEL,
+  FUNDING_ARB_CURATED_EXCLUDE_VENUES,
   FUNDING_ARB_VENUES,
   isFundingArbCategory,
   isFundingArbExecMode,
@@ -44,6 +46,7 @@ import {
   isFundingArbVenueId,
   isFundingArbWindow,
   isSyntheticSpotVenue,
+  round2,
   type FundingArbCategory,
   type FundingArbVenueId,
 } from '../../../src/funding-arb/types.ts';
@@ -58,9 +61,68 @@ import {
 export const FUNDING_ARB_MULTI_LEG_PATH = '/api/funding-arb/multi-leg';
 export const FUNDING_ARB_MULTI_LEG_POLL_MS = 8_000;
 export const FUNDING_ARB_MULTI_LEG_TIMEOUT_MS = 15_000;
-export const FUNDING_ARB_MULTI_LEG_PREFS_KEY = 'tp.fundingArb.multiLeg.v1';
+export const FUNDING_ARB_MULTI_LEG_PREFS_KEY = 'tp.fundingArb.multiLeg.v2';
+export const FUNDING_ARB_MULTI_LEG_LEGACY_PREFS_KEY = 'tp.fundingArb.multiLeg.v1';
 export const FUNDING_ARB_MULTI_LEG_STALE_MS = 90_000;
 export const FUNDING_ARB_MULTI_LEG_FUTURE_SKEW_MS = 5_000;
+
+export const CURATED_MULTI_LEG_QUERY: MultiLegQuery = {
+  ...DEFAULT_MULTI_LEG_QUERY,
+  ...MULTI_LEG_CURATED_QUERY,
+  excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+};
+
+export function isCuratedMultiLegPreset(q: MultiLegQuery): boolean {
+  const hasFdv = (q.minFdvUsd != null && q.minFdvUsd > 0) || (q.maxRank != null && q.maxRank > 0);
+  const hasLiq = (q.minLegVolume24hUsd != null && q.minLegVolume24hUsd > 0) || (q.minLegOiUsd != null && q.minLegOiUsd > 0);
+  const hasVol = q.maxPairStdAnnPct != null && q.maxPairStdAnnPct > 0;
+  return hasFdv && hasLiq && hasVol;
+}
+
+export function applyMultiLegPreset(prev: MultiLegQuery, mode: 'curated' | 'all'): MultiLegQuery {
+  const kept: Partial<MultiLegQuery> = {
+    legCount: prev.legCount,
+    topology: prev.topology,
+    capitalUsd: prev.capitalUsd,
+    maxLeverage: prev.maxLeverage,
+    safetySigma: prev.safetySigma,
+    bufferPct: prev.bufferPct,
+    minVolReductionPct: prev.minVolReductionPct,
+    holdingHours: prev.holdingHours,
+    execMode: prev.execMode,
+    varTier: prev.varTier,
+    paybackBasis: prev.paybackBasis,
+    slippageBps: prev.slippageBps,
+    minLegUsd: prev.minLegUsd,
+    screen: prev.screen,
+    sort: prev.sort,
+    pageSize: prev.pageSize,
+  };
+  if (mode === 'curated') {
+    return {
+      ...CURATED_MULTI_LEG_QUERY,
+      ...kept,
+      excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+      venue: prev.venue === 'kraken' ? 'all' : prev.venue,
+      anchorSymbol: '',
+      page: 1,
+    };
+  }
+  return {
+    ...DEFAULT_MULTI_LEG_QUERY,
+    ...kept,
+    venue: prev.venue,
+    anchorSymbol: prev.anchorSymbol,
+    excludeVenues: undefined,
+    minFdvUsd: undefined,
+    maxRank: undefined,
+    minLegVolume24hUsd: undefined,
+    minLegOiUsd: undefined,
+    allowUnsupportedOiByVolume: undefined,
+    maxPairStdAnnPct: undefined,
+    page: 1,
+  };
+}
 
 export const MULTI_LEG_COUNT_OPTIONS: readonly { id: MultiLegCountFilter; label: string }[] = [
   { id: 'all', label: '全部' },
@@ -124,6 +186,21 @@ export function buildFundingArbMultiLegPath(input?: Partial<MultiLegQuery> | nul
   params.set('paybackBasis', q.paybackBasis);
   params.set('slippageBps', String(q.slippageBps));
   params.set('minLegUsd', String(q.minLegUsd));
+  if (q.excludeVenues && q.excludeVenues.length > 0) params.set('excludeVenues', q.excludeVenues.join(','));
+  if (q.minFdvUsd != null && Number.isFinite(q.minFdvUsd) && q.minFdvUsd > 0) params.set('minFdvUsd', String(q.minFdvUsd));
+  if (q.maxRank != null && Number.isInteger(q.maxRank) && q.maxRank > 0) params.set('maxRank', String(q.maxRank));
+  if (q.minLegVolume24hUsd != null && Number.isFinite(q.minLegVolume24hUsd) && q.minLegVolume24hUsd > 0) {
+    params.set('minLegVolume24hUsd', String(q.minLegVolume24hUsd));
+  }
+  if (q.minLegOiUsd != null && Number.isFinite(q.minLegOiUsd) && q.minLegOiUsd > 0) {
+    params.set('minLegOiUsd', String(q.minLegOiUsd));
+  }
+  if (q.allowUnsupportedOiByVolume !== undefined && q.minLegOiUsd != null && q.minLegOiUsd > 0) {
+    params.set('allowUnsupportedOiByVolume', q.allowUnsupportedOiByVolume ? '1' : '0');
+  }
+  if (q.maxPairStdAnnPct != null && Number.isFinite(q.maxPairStdAnnPct) && q.maxPairStdAnnPct > 0) {
+    params.set('maxPairStdAnnPct', String(q.maxPairStdAnnPct));
+  }
   if (q.screen !== 'all') params.set('screen', q.screen);
   params.set('sort', q.sort);
   params.set('page', String(q.page));
@@ -232,13 +309,14 @@ function prefsStorage(): Storage | null {
 
 export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ...DEFAULT_MULTI_LEG_QUERY };
+    return { ...CURATED_MULTI_LEG_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
   }
   const v = raw as Record<string, unknown>;
   const pickNum = (key: MultiLegNumericParamKey): number => {
     const res = validateMultiLegNumberParam(v[key], key);
     return res.ok ? res.value : DEFAULT_MULTI_LEG_QUERY[key];
   };
+  const numberIn = (x: unknown, lo: number, hi: number) => typeof x === 'number' && Number.isFinite(x) && x >= lo && x <= hi;
   const legCount = parseMultiLegCountFilter(v.legCount) ?? DEFAULT_MULTI_LEG_QUERY.legCount;
   const topology = isMultiLegTopologyFilter(v.topology) ? v.topology : DEFAULT_MULTI_LEG_QUERY.topology;
   const category = v.category === 'all' || isFundingArbCategory(v.category)
@@ -252,6 +330,16 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
   const varTier = isFundingArbVarTier(v.varTier) ? v.varTier : DEFAULT_MULTI_LEG_QUERY.varTier;
   const paybackBasis = isFundingArbPaybackBasis(v.paybackBasis) ? v.paybackBasis : DEFAULT_MULTI_LEG_QUERY.paybackBasis;
   const sort = isMultiLegSortKey(v.sort) ? v.sort : DEFAULT_MULTI_LEG_QUERY.sort;
+
+  const excludeVenues = Array.isArray(v.excludeVenues)
+    ? [...new Set(v.excludeVenues.filter((item): item is FundingArbVenueId => isFundingArbVenueId(item)))]
+    : undefined;
+  const minFdvUsd = numberIn(v.minFdvUsd, 1, 1e13) ? round2(v.minFdvUsd as number) : undefined;
+  const maxRank = Number.isInteger(v.maxRank) && numberIn(v.maxRank, 1, 10_000) ? (v.maxRank as number) : undefined;
+  const minLegVolume24hUsd = numberIn(v.minLegVolume24hUsd, 1, 1e12) ? round2(v.minLegVolume24hUsd as number) : undefined;
+  const minLegOiUsd = numberIn(v.minLegOiUsd, 1, 1e12) ? round2(v.minLegOiUsd as number) : undefined;
+  const allowUnsupportedOiByVolume = typeof v.allowUnsupportedOiByVolume === 'boolean' ? v.allowUnsupportedOiByVolume : undefined;
+  const maxPairStdAnnPct = numberIn(v.maxPairStdAnnPct, 0.1, 500) ? round2(v.maxPairStdAnnPct as number) : undefined;
 
   return {
     legCount,
@@ -271,6 +359,13 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
     paybackBasis,
     slippageBps: pickNum('slippageBps'),
     minLegUsd: pickNum('minLegUsd'),
+    ...(excludeVenues && excludeVenues.length > 0 ? { excludeVenues } : {}),
+    ...(minFdvUsd !== undefined ? { minFdvUsd } : {}),
+    ...(maxRank !== undefined ? { maxRank } : {}),
+    ...(minLegVolume24hUsd !== undefined ? { minLegVolume24hUsd } : {}),
+    ...(minLegOiUsd !== undefined ? { minLegOiUsd } : {}),
+    ...(allowUnsupportedOiByVolume !== undefined ? { allowUnsupportedOiByVolume } : {}),
+    ...(maxPairStdAnnPct !== undefined ? { maxPairStdAnnPct } : {}),
     screen: isMultiLegScreen(v.screen) ? v.screen : DEFAULT_MULTI_LEG_QUERY.screen,
     sort,
     page: 1,
@@ -281,9 +376,15 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
 export function loadMultiLegPrefs(storage: Storage | null = prefsStorage()): MultiLegQuery {
   try {
     const text = storage?.getItem(FUNDING_ARB_MULTI_LEG_PREFS_KEY);
-    return parseMultiLegPrefs(text ? JSON.parse(text) : null);
+    if (text) return parseMultiLegPrefs(JSON.parse(text));
+    const legacyText = storage?.getItem(FUNDING_ARB_MULTI_LEG_LEGACY_PREFS_KEY);
+    if (legacyText) {
+      const legacy = parseMultiLegPrefs(JSON.parse(legacyText));
+      return applyMultiLegPreset(legacy, 'curated');
+    }
+    return { ...CURATED_MULTI_LEG_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
   } catch {
-    return { ...DEFAULT_MULTI_LEG_QUERY };
+    return { ...CURATED_MULTI_LEG_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
   }
 }
 
@@ -379,6 +480,9 @@ export function formatCrossExComparison(
 export function formatQualitySummary(quality: MultiLegQualityMetrics | null | undefined): string {
   if (!quality) return '';
   const parts: string[] = [];
+  if (quality.maxMarketCapRank != null && quality.maxMarketCapRank > 0) {
+    parts.push(`Top#${quality.maxMarketCapRank}`);
+  }
   if (quality.minFdvUsd !== null) {
     parts.push(`短板FDV ${fmtCompactUsd(quality.minFdvUsd)}`);
   } else {

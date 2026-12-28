@@ -37,6 +37,8 @@ export interface FundingStabilityMetrics {
   longestNegativeDays: number;
   maxDrawdownPercent: number;
   meanDayPercent: number;
+  /** Annualized sample standard deviation of daily net funding rate (percent, e.g. 8.5 means 8.5%/yr). */
+  stdAnnPercent?: number;
 }
 export interface CanonicalWindowStability {
   days: FundingStabilityDays;
@@ -84,6 +86,8 @@ export interface FundingStabilityReport {
   longestNegativeDays: number | null;
   maxDrawdownPercent: number | null;
   meanDayPercent: number | null;
+  /** Annualized sample standard deviation of daily net funding rate (percent, e.g. 8.5 means 8.5%/yr). */
+  stdAnnPercent?: number | null;
 }
 
 const zeroNorm = (value: number) => (value === 0 ? 0 : value);
@@ -210,11 +214,12 @@ function gapsForLeg(
 /** Composite stability-weighted daily return score for ranking funding arbitrage opportunities.
  * Rewards steady positive daily carry across 30d and 7d while penalizing drawdown and consecutive losing streaks. */
 export function fundingStabilityRankScore(
-  s30: Pick<FundingStabilityMetrics, 'meanDayPercent' | 'positiveRatio' | 'maxDrawdownPercent' | 'longestNegativeDays'>,
+  s30: Pick<FundingStabilityMetrics, 'meanDayPercent' | 'positiveRatio' | 'maxDrawdownPercent' | 'longestNegativeDays' | 'stdAnnPercent'>,
   s7?: Pick<FundingStabilityMetrics, 'positiveRatio'> | null,
 ): number {
   if (!Number.isFinite(s30.meanDayPercent) || !Number.isFinite(s30.positiveRatio)
-    || !Number.isFinite(s30.maxDrawdownPercent) || !Number.isFinite(s30.longestNegativeDays)) {
+    || !Number.isFinite(s30.maxDrawdownPercent) || !Number.isFinite(s30.longestNegativeDays)
+    || (s30.stdAnnPercent !== undefined && (!Number.isFinite(s30.stdAnnPercent) || s30.stdAnnPercent < 0))) {
     return Number.NEGATIVE_INFINITY;
   }
   if (s30.meanDayPercent <= 0) return zeroNorm(s30.meanDayPercent);
@@ -222,7 +227,8 @@ export function fundingStabilityRankScore(
   const pos7 = s7 && Number.isFinite(s7.positiveRatio) ? Math.max(0, Math.min(1, s7.positiveRatio)) : pos30;
   const dd = Math.max(0, s30.maxDrawdownPercent);
   const neg = Math.max(0, s30.longestNegativeDays);
-  return (s30.meanDayPercent * pos30 * (0.5 + 0.5 * pos7)) / ((1 + dd / 0.15) * (1 + 0.25 * neg));
+  const std = s30.stdAnnPercent !== undefined ? Math.max(0, s30.stdAnnPercent) : 0;
+  return (s30.meanDayPercent * pos30 * (0.5 + 0.5 * pos7)) / ((1 + dd / 0.15) * (1 + 0.25 * neg) * (1 + std / 10));
 }
 
 /** Allocation-light bidirectional stability calculation for scanner-data canonical pairs.
@@ -291,6 +297,8 @@ export function analyzeFundingStabilityPair(
   let longestNegFwd = 0;
   let negRunRev = 0;
   let longestNegRev = 0;
+  let meanAnn = 0;
+  let m2Ann = 0;
 
   for (let day = 0; day < days; day++) {
     const start = from + day * DAY_MS;
@@ -318,6 +326,10 @@ export function analyzeFundingStabilityPair(
     const netFwd = lPercent === null || sPercent === null ? null : net(lPercent, sPercent);
     if (netFwd !== null) {
       validDays++;
+      const ann = netFwd * 365;
+      const delta = ann - meanAnn;
+      meanAnn += delta / validDays;
+      m2Ann += delta * (ann - meanAnn);
       const netRev = netFwd === 0 ? 0 : -netFwd;
       if (netFwd > 0) posFwd++;
       if (netRev > 0) posRev++;
@@ -372,6 +384,7 @@ export function analyzeFundingStabilityPair(
     if (ddRev > drawdownRev) drawdownRev = ddRev;
   }
 
+  const stdAnnPercent = zeroNorm(days >= 2 ? Math.sqrt(Math.max(0, m2Ann / (days - 1))) : 0);
   const finalState = state(true);
   return {
     days,
@@ -386,6 +399,7 @@ export function analyzeFundingStabilityPair(
       longestNegativeDays: longestNegFwd,
       maxDrawdownPercent: zeroNorm(drawdownFwd),
       meanDayPercent: zeroNorm(totalNetFwd / days),
+      stdAnnPercent,
     },
     reverse: {
       positiveDays: posRev,
@@ -394,6 +408,7 @@ export function analyzeFundingStabilityPair(
       longestNegativeDays: longestNegRev,
       maxDrawdownPercent: zeroNorm(drawdownRev),
       meanDayPercent: zeroNorm(totalNetRev / days),
+      stdAnnPercent,
     },
   };
 }
@@ -409,7 +424,7 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   const result: FundingStabilityReport = { days, from: null, to: null, asOf: null, total,
     status: total.status, reason: total.reason, daily: [], events: [], cumulative: [], longEvents: [], shortEvents: [],
     positiveDays: 0, validDays: 0, totalDays: days, positiveRatio: null, worstDayPercent: null,
-    longestNegativeDays: null, maxDrawdownPercent: null, meanDayPercent: null };
+    longestNegativeDays: null, maxDrawdownPercent: null, meanDayPercent: null, stdAnnPercent: null };
   const finish = (status: FundingStabilityStatus, reason: string) => {
     result.status = total.status = status; result.reason = total.reason = reason;
     return result;
@@ -571,16 +586,22 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   if (result.cumulative[result.cumulative.length - 1]!.time < asOf) {
     result.cumulative.push({ time: asOf, netPercent: total.netPercent });
   }
-  let negative = 0, longest = 0;
+  let negative = 0, longest = 0, meanAnn = 0, m2Ann = 0;
   for (let i = 0; i < result.daily.length; i++) {
-    negative = result.daily[i]!.netPercent! < 0 ? negative + 1 : 0;
+    const dayNet = result.daily[i]!.netPercent!;
+    negative = dayNet < 0 ? negative + 1 : 0;
     if (negative > longest) longest = negative;
+    const ann = dayNet * 365;
+    const delta = ann - meanAnn;
+    meanAnn += delta / (i + 1);
+    m2Ann += delta * (ann - meanAnn);
   }
   result.positiveRatio = positiveDays / days;
   result.worstDayPercent = zeroNorm(worstDay);
   result.longestNegativeDays = longest;
   result.maxDrawdownPercent = zeroNorm(drawdown);
   result.meanDayPercent = zeroNorm(total.netPercent / days);
+  result.stdAnnPercent = zeroNorm(days >= 2 ? Math.sqrt(Math.max(0, m2Ann / (days - 1))) : 0);
   const status = state(true);
   return finish(status.status, status.reason);
 }

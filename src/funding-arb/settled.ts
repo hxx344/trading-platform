@@ -681,21 +681,30 @@ export function createSettledHistory(
     if (stop.aborted || !perp?.running()) return () => null;
     if (!perp.fundingArchive && entriesWithData <= 0) return () => null;
     // 一轮排序按 leg 对象引用只查每腿一次，避免 C(n,2) 重复拼接 key 与校验 sameLeg。
-    const seen = new Map<Entry, PerpetualFundingLeg | undefined>();
-    const legData = new Map<FundingArbVenueLeg, PerpetualFundingLeg | undefined>();
-    const read = (entry: Entry) => {
-      if (!seen.has(entry)) seen.set(entry, readData(perp, entry));
-      return seen.get(entry);
+    // 24h/3d/7d 走 7d 裁剪记录；30d 走完整 32d 归档记录（经 fullRecords 还原）。
+    const seenShort = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const seenFull = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const legShort = new Map<FundingArbVenueLeg, PerpetualFundingLeg | undefined>();
+    const legFull = new Map<FundingArbVenueLeg, PerpetualFundingLeg | undefined>();
+    const read = (entry: Entry, full: boolean) => {
+      const cache = full ? seenFull : seenShort;
+      if (!cache.has(entry)) {
+        const raw = readData(perp, entry, full);
+        cache.set(entry, full && raw ? (fullRecords.get(raw) ?? raw) : raw);
+      }
+      return cache.get(entry);
     };
-    const readLeg = (leg: FundingArbVenueLeg): PerpetualFundingLeg | undefined => {
-      if (legData.has(leg)) return legData.get(leg);
+    const readLeg = (leg: FundingArbVenueLeg, full: boolean): PerpetualFundingLeg | undefined => {
+      const cache = full ? legFull : legShort;
+      if (cache.has(leg)) return cache.get(leg);
       const entry = entries.get(keyOf(leg));
-      const data = entry && sameLeg(entry.leg, leg) ? read(entry) : undefined;
-      legData.set(leg, data);
+      const data = entry && sameLeg(entry.leg, leg) ? read(entry, full) : undefined;
+      cache.set(leg, data);
       return data;
     };
     return (long, short, window, through) => {
-      const da = readLeg(long), db = readLeg(short);
+      const full = window === '30d';
+      const da = readLeg(long, full), db = readLeg(short, full);
       if (!da || !db) return null;
       const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
       const t = total(da, db, hours, ts, through);
@@ -716,7 +725,8 @@ export function createSettledHistory(
     const perp = source();
     const running = !stop.aborted && Boolean(perp?.running());
     const legEntry = new Map<FundingArbVenueLeg, Entry | null>();
-    const legData = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const legDataShort = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const legDataFull = new Map<Entry, PerpetualFundingLeg | undefined>();
     const resolveEntry = (leg: FundingArbVenueLeg): Entry | null => {
       if (legEntry.has(leg)) return legEntry.get(leg)!;
       const e = entries.get(keyOf(leg));
@@ -724,9 +734,13 @@ export function createSettledHistory(
       legEntry.set(leg, matched);
       return matched;
     };
-    const resolveData = (entry: Entry): PerpetualFundingLeg | undefined => {
-      if (!legData.has(entry)) legData.set(entry, readData(perp!, entry));
-      return legData.get(entry);
+    const resolveData = (entry: Entry, full: boolean): PerpetualFundingLeg | undefined => {
+      const cache = full ? legDataFull : legDataShort;
+      if (!cache.has(entry)) {
+        const raw = readData(perp!, entry, full);
+        cache.set(entry, full && raw ? (fullRecords.get(raw) ?? raw) : raw);
+      }
+      return cache.get(entry);
     };
     return (long, short, window) => {
       if (!supported(long) || !supported(short) || long.historyIdentity === null || short.historyIdentity === null) {
@@ -735,7 +749,8 @@ export function createSettledHistory(
       if (!running || !perp) return 'unavailable';
       const a = resolveEntry(long), b = resolveEntry(short);
       if (!a || !b) return 'unavailable';
-      const da = resolveData(a), db = resolveData(b);
+      const full = window === '30d';
+      const da = resolveData(a, full), db = resolveData(b, full);
       if (!perp?.fundingHistory && (!da || !db)) return 'unavailable';
       if (da?.status === 'unsupported' || db?.status === 'unsupported') return 'unsupported';
       if (a.batchError || b.batchError || da?.status === 'error' || db?.status === 'error' || da?.error || db?.error) {

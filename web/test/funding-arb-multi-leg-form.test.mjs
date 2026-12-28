@@ -9,11 +9,13 @@ import {
 import {
   adlRiskLabel,
   adlRiskTone,
+  applyMultiLegPreset,
   assetTierLabel,
   buildFundingArbMultiLegPath,
   buildMultiLegNativeLinks,
   buildMultiLegScorePillars,
   clampMeterValue,
+  CURATED_MULTI_LEG_QUERY,
   draftFromMultiLegQuery,
   fmtCompactUsd,
   fmtCorr,
@@ -28,7 +30,9 @@ import {
   formatQualitySummary,
   formatVenueHedgeSummary,
   formatWearStatusNote,
+  FUNDING_ARB_MULTI_LEG_LEGACY_PREFS_KEY,
   FUNDING_ARB_MULTI_LEG_PREFS_KEY,
+  isCuratedMultiLegPreset,
   isMultiLegAutoRefreshPaused,
   isMultiLegViewStale,
   loadMultiLegPrefs,
@@ -234,18 +238,47 @@ test('本机偏好记忆：保留风控参数与排序筛选，不记页码与�
     sort: 'sqlInjection',
   });
   assert.deepEqual(bad, DEFAULT_MULTI_LEG_QUERY);
-  assert.deepEqual(parseMultiLegPrefs([1, 2, 3]), DEFAULT_MULTI_LEG_QUERY);
+  assert.deepEqual(parseMultiLegPrefs([1, 2, 3]), CURATED_MULTI_LEG_QUERY);
 
   data.set(FUNDING_ARB_MULTI_LEG_PREFS_KEY, '{corrupted');
-  assert.deepEqual(loadMultiLegPrefs(storage), DEFAULT_MULTI_LEG_QUERY);
+  assert.deepEqual(loadMultiLegPrefs(storage), CURATED_MULTI_LEG_QUERY);
 
   const brokenStorage = {
     getItem: () => { throw new Error('SecurityError'); },
     setItem: () => { throw new Error('QuotaExceededError'); },
   };
-  assert.deepEqual(loadMultiLegPrefs(brokenStorage), DEFAULT_MULTI_LEG_QUERY);
+  assert.deepEqual(loadMultiLegPrefs(brokenStorage), CURATED_MULTI_LEG_QUERY);
   assert.doesNotThrow(() => saveMultiLegPrefs(query, brokenStorage));
-  assert.deepEqual(loadMultiLegPrefs(null), DEFAULT_MULTI_LEG_QUERY);
+  assert.deepEqual(loadMultiLegPrefs(null), CURATED_MULTI_LEG_QUERY);
+});
+
+test('多腿精选预设往返校验、全市场切换与 v1->v2 迁移保留风控参数', () => {
+  assert.equal(isCuratedMultiLegPreset(CURATED_MULTI_LEG_QUERY), true);
+  assert.equal(isCuratedMultiLegPreset(DEFAULT_MULTI_LEG_QUERY), false);
+  const curatedUrl = buildFundingArbMultiLegPath(CURATED_MULTI_LEG_QUERY);
+  const parsed = parseMultiLegSearchParams(new URL(`http://127.0.0.1${curatedUrl}`).searchParams, { rejectUnknownKeys: true });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(parsed.value.excludeVenues, ['kraken']);
+    assert.equal(parsed.value.minFdvUsd, 1_000_000_000);
+    assert.equal(parsed.value.maxRank, 100);
+    assert.equal(parsed.value.minLegVolume24hUsd, 5_000_000);
+    assert.equal(parsed.value.minLegOiUsd, 5_000_000);
+    assert.equal(parsed.value.allowUnsupportedOiByVolume, true);
+    assert.equal(parsed.value.maxPairStdAnnPct, 10);
+  }
+  const allMode = applyMultiLegPreset({ ...CURATED_MULTI_LEG_QUERY, capitalUsd: 50_000 }, 'all');
+  assert.equal(isCuratedMultiLegPreset(allMode), false);
+  assert.equal(allMode.capitalUsd, 50_000);
+  assert.equal(allMode.minFdvUsd, undefined);
+
+  const legacyData = new Map([[FUNDING_ARB_MULTI_LEG_LEGACY_PREFS_KEY, JSON.stringify({ capitalUsd: 40_000, maxLeverage: 8, venue: 'kraken' })]]);
+  const legacyStorage = { getItem: k => legacyData.get(k) ?? null, setItem: (k, v) => legacyData.set(k, v) };
+  const migrated = loadMultiLegPrefs(legacyStorage);
+  assert.equal(isCuratedMultiLegPreset(migrated), true);
+  assert.equal(migrated.capitalUsd, 40_000);
+  assert.equal(migrated.maxLeverage, 8);
+  assert.equal(migrated.venue, 'all');
 });
 
 test('4/6/8 腿格式化、四维评分拆解与磨损不完整显式提示（严禁静默当 0）', () => {

@@ -7,10 +7,12 @@ import {
   accountSlotCapitalUsd,
   accountUsedCapitalUsd,
   alertConfigDraftDirty,
+  applyFundingArbPreset,
   backfillHasErrors,
   buildFundingArbDetailPath,
   buildFundingArbPlotData,
   buildFundingArbStatePath,
+  CURATED_FUNDING_ARB_QUERY,
   draftFromAlertConfig,
   draftFromOpportunity,
   draftFromWatchlistRecord,
@@ -24,8 +26,10 @@ import {
   fundingArbDetailHash,
   fundingArbNativeHref,
   fundingArbXTick,
+  FUNDING_ARB_LEGACY_PREFS_KEY,
   FUNDING_ARB_PREFS_KEY,
   FUNDING_ARB_SECTION_KEY,
+  isCuratedFundingArbPreset,
   loadFundingArbPrefs,
   loadFundingArbSection,
   parseAlertConfigDraft,
@@ -360,14 +364,48 @@ test('机会榜参数在本机记忆：不记搜索与页码，坏值回落默�
 
   const bad = parseFundingArbPrefs({ window: '1y', venue: 'nowhere', notional: -1, pageSize: 7.5, minGapAnnPct: 'x', sort: 'drop table' });
   assert.deepEqual(bad, { ...DEFAULT_FUNDING_ARB_QUERY, page: 1, search: '' });
-  assert.deepEqual(parseFundingArbPrefs([1, 2]), { ...DEFAULT_FUNDING_ARB_QUERY });
+  assert.deepEqual(parseFundingArbPrefs([1, 2]), { ...CURATED_FUNDING_ARB_QUERY });
 
   data.set(FUNDING_ARB_PREFS_KEY, '{not json');
-  assert.deepEqual(loadFundingArbPrefs(storage), { ...DEFAULT_FUNDING_ARB_QUERY });
+  assert.deepEqual(loadFundingArbPrefs(storage), { ...CURATED_FUNDING_ARB_QUERY });
   const broken = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => { throw new Error('QuotaExceededError'); } };
-  assert.deepEqual(loadFundingArbPrefs(broken), { ...DEFAULT_FUNDING_ARB_QUERY });
+  assert.deepEqual(loadFundingArbPrefs(broken), { ...CURATED_FUNDING_ARB_QUERY });
   assert.doesNotThrow(() => saveFundingArbPrefs(query, broken));
-  assert.deepEqual(loadFundingArbPrefs(null), { ...DEFAULT_FUNDING_ARB_QUERY });
+  assert.deepEqual(loadFundingArbPrefs(null), { ...CURATED_FUNDING_ARB_QUERY });
+});
+
+test('跨所资金费精选预设切换、URL 序列化与 v1->v2 迁移保留仓位参数', () => {
+  assert.equal(isCuratedFundingArbPreset(CURATED_FUNDING_ARB_QUERY), true);
+  assert.equal(isCuratedFundingArbPreset(DEFAULT_FUNDING_ARB_QUERY), false);
+  const allMode = applyFundingArbPreset({ ...CURATED_FUNDING_ARB_QUERY, notional: 5000 }, 'all');
+  assert.equal(isCuratedFundingArbPreset(allMode), false);
+  assert.equal(allMode.notional, 5000);
+  assert.equal(allMode.excludeVenues, undefined);
+  assert.equal(allMode.minFdvUsd, undefined);
+  const backCurated = applyFundingArbPreset(allMode, 'curated');
+  assert.equal(isCuratedFundingArbPreset(backCurated), true);
+  assert.equal(backCurated.notional, 5000);
+  assert.deepEqual(backCurated.excludeVenues, ['kraken']);
+  assert.equal(backCurated.window, '30d');
+  assert.equal(backCurated.maxStdAnnPct, 10);
+
+  const curatedUrl = new URL(`http://127.0.0.1${buildFundingArbStatePath(CURATED_FUNDING_ARB_QUERY)}`);
+  assert.equal(curatedUrl.searchParams.get('window'), '30d');
+  assert.equal(curatedUrl.searchParams.get('excludeVenues'), 'kraken');
+  assert.equal(curatedUrl.searchParams.get('minFdvUsd'), '1000000000');
+  assert.equal(curatedUrl.searchParams.get('maxRank'), '100');
+  assert.equal(curatedUrl.searchParams.get('minVolume24h'), '5000000');
+  assert.equal(curatedUrl.searchParams.get('minOi'), '5000000');
+  assert.equal(curatedUrl.searchParams.get('allowUnsupportedOiByVolume'), '1');
+  assert.equal(curatedUrl.searchParams.get('maxStdAnn'), '10');
+  assert.equal(curatedUrl.searchParams.get('excludeFlipped'), '1');
+
+  const legacyData = new Map([[FUNDING_ARB_LEGACY_PREFS_KEY, JSON.stringify({ notional: 25_000, holdingHours: 168, window: '24h' })]]);
+  const legacyStorage = { getItem: k => legacyData.get(k) ?? null, setItem: (k, v) => legacyData.set(k, v) };
+  const migrated = loadFundingArbPrefs(legacyStorage);
+  assert.equal(isCuratedFundingArbPreset(migrated), true);
+  assert.equal(migrated.notional, 25_000);
+  assert.equal(migrated.holdingHours, 168);
 });
 
 test('accountSlotCapitalUsd 与 accountUsedCapitalUsd：合成现货按 spotUsdcBufferPct、永续按对应杠杆拆分占用', () => {

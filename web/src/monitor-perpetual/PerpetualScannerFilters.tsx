@@ -1,7 +1,8 @@
 // 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-filters.tsx（提交 c84ba27）。改动：导入路径与真实性防线配置。
 import type { ScannerRangeId, ScannerRangeInputs, CompiledScannerRanges } from "./perpetual-scanner-filters.ts";
 import {
-  defaultStrictFundingStabilityFilter, normalizeTargetNotional,
+  defaultCuratedFundingStabilityFilter, defaultStrictFundingStabilityFilter,
+  hasCuratedFdvGuard, normalizeTargetNotional,
   type FundingStabilityFilter, type PerpetualTruthPreferences,
 } from "./perpetual-truth.ts";
 
@@ -66,22 +67,38 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode 
     </fieldset>)}
     {truthPrefs && fs && onUpdateTruth ? <fieldset className="scanner-stability-fieldset">
       <legend><span>30天资金费稳健门槛</span><details className="scanner-range-help" name="scanner-range-help">
-        <summary aria-label="30天资金费稳健门槛说明">?</summary><p>基于实际已结算资金费筛选长期稳定收款组合；开启后严格排除未满 30 天新合约、结算缺口、Kraken 末笔缺失、已过期/失败及 Variational。</p>
+        <summary aria-label="30天资金费稳健门槛说明">?</summary><p>基于实际已结算资金费筛选长期稳定收款组合；可叠加年化波动 σ 上限。开启 Variational 7d 采样回退后，Variational 将透明按 7 天 15 分钟采样核验并标注。</p>
       </details></legend>
       <div className="scanner-stability-head">
         <label><input name="stability-enabled" type="checkbox" checked={fs.enabled} onChange={event => updateStability({ enabled: event.target.checked })}/>启用 30 天稳健筛选{fundingMode ? "" : "（仅在资金费套利模式生效）"}</label>
-        <button type="button" className="scanner-stability-reset" onClick={() => onUpdateTruth({ activePreset: null, fundingStability: { ...defaultStrictFundingStabilityFilter } })}>恢复严格默认</button>
+        <button type="button" className="scanner-stability-reset" onClick={() => onUpdateTruth({ activePreset: null, fundingStability: hasCuratedFdvGuard(truthPrefs) ? { ...defaultCuratedFundingStabilityFilter } : { ...defaultStrictFundingStabilityFilter } })}>恢复严格默认</button>
       </div>
       <div className="scanner-truth-grid">
         <label><span>30天正收益日 ≥ (%)</span><input name="stability-min-pos-30d" type="number" min={0} max={100} step={1} placeholder="不限" value={fs.minPositiveRatio30d ?? ""} onChange={event => updateStability({ minPositiveRatio30d: parseOpt(event.target.value, 0, 100) })}/></label>
         <label><span>7天正收益日 ≥ (%)</span><input name="stability-min-pos-7d" type="number" min={0} max={100} step={1} placeholder="不限" value={fs.minPositiveRatio7d ?? ""} onChange={event => updateStability({ minPositiveRatio7d: parseOpt(event.target.value, 0, 100) })}/></label>
         <label><span>30天最长连负 ≤ (天)</span><input name="stability-max-neg-30d" type="number" min={0} max={30} step={1} placeholder="不限" value={fs.maxLongestNegativeDays30d ?? ""} onChange={event => updateStability({ maxLongestNegativeDays30d: parseOptInt(event.target.value, 0, 30) })}/></label>
         <label><span>30天回撤上限 (%)</span><input name="stability-max-dd-30d" type="number" min={0} max={100} step={0.05} placeholder="不限" value={fs.maxDrawdown30dPercent ?? ""} onChange={event => updateStability({ maxDrawdown30dPercent: parseOpt(event.target.value, 0, 100) })}/></label>
+        <label><span>年化波动 σ ≤ (%)</span><input name="stability-max-std-ann" type="number" min={0} max={500} step={0.5} placeholder="不限" value={fs.maxStdAnnPercent ?? ""} onChange={event => updateStability({ maxStdAnnPercent: parseOpt(event.target.value, 0, 500) })}/></label>
       </div>
       <div className="scanner-truth-checks">
         <label><input name="stability-req-pos-30d" type="checkbox" checked={fs.requirePositiveNet30d} onChange={event => updateStability({ requirePositiveNet30d: event.target.checked })}/>30天累计净费 &gt; 0</label>
         <label><input name="stability-req-pos-7d" type="checkbox" checked={fs.requirePositiveNet7d} onChange={event => updateStability({ requirePositiveNet7d: event.target.checked })}/>7天累计净费 &gt; 0</label>
         <label><input name="stability-req-pos-8h" type="checkbox" checked={fs.requirePositiveCurrent8h} onChange={event => updateStability({ requirePositiveCurrent8h: event.target.checked })}/>当前 8h 费差 &gt; 0</label>
+        <label><input name="stability-allow-var-sampled" type="checkbox" checked={fs.allowVarSampled} onChange={event => updateStability({ allowVarSampled: event.target.checked })}/>Variational 按 7d 采样回退</label>
+      </div>
+    </fieldset> : null}
+    {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">
+      <legend><span>精选高 FDV 与双腿流动性</span><details className="scanner-range-help" name="scanner-range-help">
+        <summary aria-label="精选高 FDV 与双腿流动性说明">?</summary><p>加密标的满足 Top-N 排名或有效估值 ≥ 门槛即通过（两者均填为 OR）；弱腿 24h 成交额无豁免；Lighter / rh-Lighter / Aster 未披露持仓量，勾选按量核验后按 24h 成交额 ≥ max(量门槛, OI门槛) 放行并显式标注。</p>
+      </details></legend>
+      <div className="scanner-truth-grid">
+        <label><span>最低 FDV / 市值 (M USD)</span><input name="curated-min-fdv-m" type="number" min={0} max={10000000} step={100} placeholder="不限" value={truthPrefs.minFdvUsd !== null ? Math.round(truthPrefs.minFdvUsd / 1_000_000) : ""} onChange={event => { const v = parseOpt(event.target.value, 0, 10_000_000); onUpdateTruth({ activePreset: null, minFdvUsd: v === null ? null : v * 1_000_000 }); }}/></label>
+        <label><span>市值排名 ≤ (Top N)</span><input name="curated-max-rank" type="number" min={1} max={10000} step={10} placeholder="不限" value={truthPrefs.maxMarketCapRank ?? ""} onChange={event => onUpdateTruth({ activePreset: null, maxMarketCapRank: parseOptInt(event.target.value, 1, 10_000) })}/></label>
+        <label><span>弱腿 24h 成交额 ≥ (M USD)</span><input name="curated-min-vol-m" type="number" min={0} max={1000000} step={1} placeholder="不限" value={truthPrefs.minWeakVolume24hUsd !== null ? Number((truthPrefs.minWeakVolume24hUsd / 1_000_000).toFixed(2)) : ""} onChange={event => { const v = parseOpt(event.target.value, 0, 1_000_000); onUpdateTruth({ activePreset: null, minWeakVolume24hUsd: v === null ? null : v * 1_000_000 }); }}/></label>
+        <label><span>弱腿持仓量 OI ≥ (M USD)</span><input name="curated-min-oi-m" type="number" min={0} max={1000000} step={1} placeholder="不限" value={truthPrefs.minWeakOiUsd !== null ? Number((truthPrefs.minWeakOiUsd / 1_000_000).toFixed(2)) : ""} onChange={event => { const v = parseOpt(event.target.value, 0, 1_000_000); onUpdateTruth({ activePreset: null, minWeakOiUsd: v === null ? null : v * 1_000_000 }); }}/></label>
+      </div>
+      <div className="scanner-truth-checks">
+        <label><input name="curated-allow-oi-fallback" type="checkbox" checked={truthPrefs.allowUnsupportedOiByVolume} onChange={event => onUpdateTruth({ activePreset: null, allowUnsupportedOiByVolume: event.target.checked })}/>OI 未披露场所按 24h 成交额核验（Lighter / rh-Lighter / Aster）</label>
       </div>
     </fieldset> : null}
     {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">

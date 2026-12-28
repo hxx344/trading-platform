@@ -451,6 +451,29 @@
   background: var(--surface-1);
 }
 
+.aster-desk .funding-arb-preset-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--surface-4);
+  background: var(--surface-2);
+}
+
+.aster-desk .funding-arb-preset-summary {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.aster-desk .funding-arb-curated-row {
+  padding-top: 6px;
+  border-top: 1px dashed var(--surface-4);
+}
+
 .aster-desk .funding-arb-form-panel {
   display: flex;
   flex-direction: column;

@@ -39,10 +39,11 @@ import {
 import {
   adlRiskLabel,
   adlRiskTone,
+  applyMultiLegPreset,
   buildFundingArbMultiLegPath,
   buildMultiLegScorePillars,
   clampMeterValue,
-  DEFAULT_MULTI_LEG_QUERY,
+  CURATED_MULTI_LEG_QUERY,
   draftFromMultiLegQuery,
   fmtCompactUsd,
   fmtCorr,
@@ -57,6 +58,7 @@ import {
   formatWearStatusNote,
   FUNDING_ARB_MULTI_LEG_POLL_MS,
   FUNDING_ARB_MULTI_LEG_TIMEOUT_MS,
+  isCuratedMultiLegPreset,
   isMultiLegAutoRefreshPaused,
   isMultiLegViewStale,
   loadMultiLegPrefs,
@@ -85,6 +87,7 @@ import {
   type MultiLegParamsDraft,
   type MultiLegPinnedState,
 } from './funding-arb-multi-leg-form.ts';
+import { FUNDING_ARB_CURATED_EXCLUDE_VENUES } from '../../../src/funding-arb/types.ts';
 
 const ANCHOR_DEBOUNCE_MS = 250;
 const AUTH_OR_DISABLED_STATUSES = new Set([401, 403, 404, 423]);
@@ -285,6 +288,7 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
                         </div>
                         <span className="funding-arb-cell-sub">
                           {pair.category === 'equity' ? '股票 / ETF' : '加密永续'} · 1d 波动 {(pair.dailyVol * 100).toFixed(2)}%
+                          {pair.marketCapRank != null ? ` · #${pair.marketCapRank}` : ''}
                           {pair.fdvUsd !== null ? ` · FDV ${fmtCompactUsd(pair.fdvUsd)}` : ''}
                           {pair.minLegOiUsd !== null
                             ? ` · 腿OI ${fmtCompactUsd(pair.minLegOiUsd)}`
@@ -376,12 +380,14 @@ const MultiLegExpandedDetail = memo(function MultiLegExpandedDetail({
 
 const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
   row,
+  historyWindow,
   expanded,
   hasNativeSpread,
   onToggle,
   onOpenDetail,
 }: {
   row: MultiLegCandidateRow;
+  historyWindow: MultiLegQuery['window'];
   expanded: boolean;
   hasNativeSpread: boolean;
   onToggle: (id: string) => void;
@@ -407,6 +413,9 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
                 <span className={`funding-arb-badge ${adlRiskTone(row.quality.adlRiskLevel)}`}>
                   {adlRiskLabel(row.quality.adlRiskLevel)}
                 </span>
+              ) : null}
+              {row.quality?.oiFallbackUsed ? (
+                <span className="funding-arb-badge info">OI 未披露·按量核验</span>
               ) : null}
               {row.hasAnchor ? <span className="funding-arb-badge warn">含锚定</span> : null}
             </div>
@@ -519,6 +528,9 @@ const MultiLegCandidateTableRow = memo(function MultiLegCandidateTableRow({
               <span className={`funding-arb-badge ${stabilityGradeTone(row.stability.grade)}`}>
                 {stabilityGradeLabel(row.stability.grade)}
               </span>
+              {historyWindow === '30d' && row.stability.source === 'sampled' ? (
+                <span className="funding-arb-badge info">7d采样</span>
+              ) : null}
               <span className="funding-arb-cell-sub">{multiLegStabilitySourceLabel(row.stability)}</span>
               {row.stability.directionFlipped ? <span className="funding-arb-badge err">已反转</span> : null}
             </div>
@@ -727,8 +739,26 @@ export function FundingArbMultiLeg({
     setParamsError(null);
     setExpandedIds(new Set());
     setPinned(null);
-    setParamsDraft(draftFromMultiLegQuery(DEFAULT_MULTI_LEG_QUERY));
-    setQuery({ ...DEFAULT_MULTI_LEG_QUERY });
+    const nextCurated: MultiLegQuery = {
+      ...CURATED_MULTI_LEG_QUERY,
+      excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+    };
+    setParamsDraft(draftFromMultiLegQuery(nextCurated));
+    setQuery(nextCurated);
+  }, []);
+
+  const handlePresetMode = useCallback((mode: 'curated' | 'all') => {
+    if (anchorTimerRef.current !== undefined) {
+      clearTimeout(anchorTimerRef.current);
+      anchorTimerRef.current = undefined;
+    }
+    if (mode === 'curated') {
+      setAnchorInput('');
+      setAnchorError(null);
+    }
+    setExpandedIds(new Set());
+    setPinned(null);
+    setQuery(prev => applyMultiLegPreset(prev, mode));
   }, []);
 
   const handlePageChange = useCallback((nextPage: number) => {
@@ -768,6 +798,40 @@ export function FundingArbMultiLeg({
       </StatePanel>
     );
   }
+
+  const curatedActive = isCuratedMultiLegPreset(query);
+  const krakenExcluded = Boolean(query.excludeVenues?.includes('kraken'));
+  const fdvPresetValue = query.maxRank === 100 && query.minFdvUsd === 1e9
+    ? 'top100_1b'
+    : query.maxRank === 100 && query.minFdvUsd === 5e8
+      ? 'top100_500m'
+      : query.maxRank == null && query.minFdvUsd === 5e9
+        ? '5b'
+        : (query.minFdvUsd != null || query.maxRank != null)
+          ? 'custom'
+          : 'none';
+  const liqPresetValue = query.minLegVolume24hUsd === 5e6 && query.minLegOiUsd === 5e6
+    ? '5m'
+    : query.minLegVolume24hUsd === 2e6 && query.minLegOiUsd === 2e6
+      ? '2m'
+      : query.minLegVolume24hUsd === 1e6 && query.minLegOiUsd === 1e6
+        ? '1m'
+        : query.minLegVolume24hUsd === 10e6 && query.minLegOiUsd === 10e6
+          ? '10m'
+          : (query.minLegVolume24hUsd != null || query.minLegOiUsd != null)
+            ? 'custom'
+            : 'none';
+  const stdPresetValue = query.maxPairStdAnnPct === 10
+    ? '10'
+    : query.maxPairStdAnnPct === 15
+      ? '15'
+      : query.maxPairStdAnnPct === 20
+        ? '20'
+        : query.maxPairStdAnnPct === 30
+          ? '30'
+          : query.maxPairStdAnnPct != null
+            ? 'custom'
+            : 'none';
 
   return (
     <div className="funding-arb-multileg" role="region" aria-label="原生跨所 4/6/8 腿资金费率套利求解器">
@@ -858,6 +922,30 @@ export function FundingArbMultiLeg({
           </div>
         </div>
 
+        <div className="funding-arb-preset-bar" role="region" aria-label="多腿筛选模式预设">
+          <div className="funding-arb-seg" role="group" aria-label="多腿精选与全市场切换">
+            <button
+              type="button"
+              aria-pressed={curatedActive}
+              onClick={() => handlePresetMode('curated')}
+            >
+              精选：高FDV低波强流动
+            </button>
+            <button
+              type="button"
+              aria-pressed={!curatedActive}
+              onClick={() => handlePresetMode('all')}
+            >
+              全市场
+            </button>
+          </div>
+          <span className="funding-arb-preset-summary">
+            {curatedActive
+              ? 'Top100 / FDV≥$1B · 单腿量/OI≥$5M · 单对σ≤10% · 30d · 排除 Kraken'
+              : '全市场原生永续求解，可随时切回「精选：高FDV低波强流动」'}
+          </span>
+        </div>
+
         <div className="funding-arb-filters funding-arb-ml-controls">
           <div className="funding-arb-filter-row">
             <div className="funding-arb-field">
@@ -919,7 +1007,7 @@ export function FundingArbMultiLeg({
             </div>
 
             <div className="funding-arb-seg" role="group" aria-label="多腿统计窗口">
-              {(['24h', '3d', '7d'] as const).map(w => (
+              {(['24h', '3d', '7d', '30d'] as const).map(w => (
                 <button key={w} type="button" aria-pressed={query.window === w} onClick={() => updateQuery({ window: w })}>
                   {w}
                 </button>
@@ -981,8 +1069,102 @@ export function FundingArbMultiLeg({
             </label>
 
             <button type="button" className="funding-arb-mini-btn" onClick={resetAll}>
-              重置求解参数
+              恢复精选参数
             </button>
+          </div>
+
+          <div className="funding-arb-filter-row funding-arb-curated-row">
+            <label className="funding-arb-field">
+              估值/排名
+              <select
+                aria-label="多腿估值与排名门槛"
+                className="funding-arb-select"
+                value={fdvPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === 'top100_1b') updateQuery({ minFdvUsd: 1e9, maxRank: 100 });
+                  else if (v === 'top100_500m') updateQuery({ minFdvUsd: 5e8, maxRank: 100 });
+                  else if (v === '5b') updateQuery({ minFdvUsd: 5e9, maxRank: undefined });
+                  else if (v === 'none') updateQuery({ minFdvUsd: undefined, maxRank: undefined });
+                }}
+              >
+                <option value="top100_1b">Top100 或 FDV≥$1B</option>
+                <option value="top100_500m">Top100 或 FDV≥$500M</option>
+                <option value="5b">FDV ≥ $5B</option>
+                <option value="none">不限估值</option>
+                {fdvPresetValue === 'custom' ? <option value="custom">自定义估值</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-field">
+              单腿流动性
+              <select
+                aria-label="多腿单腿成交额与OI门槛"
+                className="funding-arb-select"
+                value={liqPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === '5m') updateQuery({ minLegVolume24hUsd: 5e6, minLegOiUsd: 5e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '2m') updateQuery({ minLegVolume24hUsd: 2e6, minLegOiUsd: 2e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '1m') updateQuery({ minLegVolume24hUsd: 1e6, minLegOiUsd: 1e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '10m') updateQuery({ minLegVolume24hUsd: 10e6, minLegOiUsd: 10e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === 'none') updateQuery({ minLegVolume24hUsd: undefined, minLegOiUsd: undefined, allowUnsupportedOiByVolume: undefined });
+                }}
+              >
+                <option value="5m">单腿量 & OI ≥ $5M</option>
+                <option value="2m">单腿量 & OI ≥ $2M</option>
+                <option value="1m">单腿量 & OI ≥ $1M</option>
+                <option value="10m">单腿量 & OI ≥ $10M</option>
+                <option value="none">不限流动性</option>
+                {liqPresetValue === 'custom' ? <option value="custom">自定义流动性</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-field">
+              单对波动 σ
+              <select
+                aria-label="多腿单对最大费差年化标准差"
+                className="funding-arb-select"
+                value={stdPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === 'none') updateQuery({ maxPairStdAnnPct: undefined });
+                  else if (v !== 'custom') updateQuery({ maxPairStdAnnPct: Number(v) });
+                }}
+              >
+                <option value="10">σ ≤ 10%</option>
+                <option value="15">σ ≤ 15%</option>
+                <option value="20">σ ≤ 20%</option>
+                <option value="30">σ ≤ 30%</option>
+                <option value="none">不限波动</option>
+                {stdPresetValue === 'custom' ? <option value="custom">σ ≤ {query.maxPairStdAnnPct}%</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-check-label">
+              <input
+                type="checkbox"
+                checked={query.allowUnsupportedOiByVolume !== false}
+                disabled={query.minLegOiUsd == null}
+                onChange={e => updateQuery({ allowUnsupportedOiByVolume: e.target.checked })}
+              />
+              OI未披露场所按24h量核验
+            </label>
+
+            <label className="funding-arb-check-label">
+              <input
+                type="checkbox"
+                checked={krakenExcluded}
+                onChange={e => {
+                  const prevList = query.excludeVenues ?? [];
+                  const nextList = e.target.checked
+                    ? (prevList.includes('kraken') ? [...prevList] : [...prevList, 'kraken' as const])
+                    : prevList.filter(v => v !== 'kraken');
+                  updateQuery({ excludeVenues: nextList.length > 0 ? nextList : undefined });
+                }}
+              />
+              排除 Kraken
+            </label>
           </div>
           {anchorError ? <p className="err" role="alert">{anchorError}</p> : null}
         </div>
@@ -1071,6 +1253,7 @@ export function FundingArbMultiLeg({
                   <MultiLegCandidateTableRow
                     key={row.id}
                     row={row}
+                    historyWindow={view.query.window}
                     expanded={expandedIds.has(row.id)}
                     hasNativeSpread={hasNativeSpread}
                     onToggle={toggleExpanded}

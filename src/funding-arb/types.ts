@@ -3,6 +3,13 @@
 import type { FundingArbBasisProjection } from './basis.ts';
 import { fundingRateExpiresAt } from '../vendor/perpetual-funding-period.ts';
 import {
+  CURATED_DEFAULTS,
+  CURATED_EXCLUDED_VENUES,
+  evaluateLegLiquidity,
+  isOiSupportedVenue,
+  matchesHighFdv,
+} from '../vendor/perpetual-curated.ts';
+import {
   DEFAULT_FUNDING_ARB_ECONOMICS,
   computeFundingArbEconomics,
   inspectDepth,
@@ -95,12 +102,26 @@ export const FUNDING_ARB_VENUES = [
 
 export const FUNDING_ARB_CORE_VENUES = FUNDING_ARB_VENUES.filter(v => v.corePerp);
 
+/** 精选模式默认排除的场所（当前代码库中无 qfex / backpack）。 */
+export const FUNDING_ARB_CURATED_EXCLUDE_VENUES: readonly FundingArbVenueId[] = Object.freeze(
+  (CURATED_EXCLUDED_VENUES as readonly string[]).filter((id): id is FundingArbVenueId =>
+    FUNDING_ARB_VENUES.some(v => v.id === id),
+  ),
+);
+
+/** 精选模式默认保留的 11 家核心永续场所（排除 Kraken）。 */
+export const FUNDING_ARB_CURATED_VENUES: readonly FundingArbCoreVenueId[] = Object.freeze(
+  FUNDING_ARB_CORE_VENUES
+    .map(v => v.id)
+    .filter(id => !(FUNDING_ARB_CURATED_EXCLUDE_VENUES as readonly string[]).includes(id)),
+);
+
 export type FundingArbVenueId = typeof FUNDING_ARB_VENUES[number]['id'];
 export type FundingArbCoreVenueId = Extract<typeof FUNDING_ARB_VENUES[number], { corePerp: true }>['id'];
 export type FundingArbVenueKind = 'cex' | 'dex' | 'spot';
 export type FundingArbCategory = 'crypto' | 'equity';
-export type FundingArbWindow = '24h' | '3d' | '7d';
-export type FundingArbHours = 24 | 72 | 168;
+export type FundingArbWindow = '24h' | '3d' | '7d' | '30d';
+export type FundingArbHours = 24 | 72 | 168 | 720;
 export type FundingArbExecMode = 'taker' | 'maker';
 export type FundingArbVarTier = 'base' | '1k' | '100k';
 export type FundingArbPaybackBasis = 'hist' | 'current';
@@ -108,7 +129,7 @@ export type FundingArbMetricBasis = 'settled' | 'hist' | 'current';
 export type FundingArbSettledStatus = 'ready' | 'pending' | 'partial' | 'stale' | 'error' | 'unsupported' | 'unavailable';
 export type FundingArbStabilitySource = 'settled' | 'sampled';
 export type FundingArbViewMode = 'bestPerAsset' | 'allPairs';
-export type FundingArbSortKey = 'netDesc' | 'gapDesc' | 'histGapDesc' | 'paybackAsc' | 'stabilityDesc' | 'openSpreadDesc';
+export type FundingArbSortKey = 'netDesc' | 'gapDesc' | 'histGapDesc' | 'paybackAsc' | 'stabilityDesc' | 'openSpreadDesc' | 'qualityDesc';
 export type FundingArbStabilityFilter = 'all' | 'high' | 'medium_plus' | 'sufficient';
 export type FundingArbStabilityGrade = 'high' | 'medium' | 'low' | 'insufficient';
 export type FundingArbDominantDir = 'positive' | 'negative' | 'flat';
@@ -181,20 +202,27 @@ export const FUNDING_ARB_WINDOW_RULES: Readonly<Record<FundingArbWindow, Funding
   '24h': { window: '24h', hours: 24, ms: 24 * 3_600_000, minSamples: 16, minSpanHours: 4, maxHighFlips: 1, maxMediumFlips: 4 },
   '3d': { window: '3d', hours: 72, ms: 72 * 3_600_000, minSamples: 48, minSpanHours: 12, maxHighFlips: 1, maxMediumFlips: 4 },
   '7d': { window: '7d', hours: 168, ms: 168 * 3_600_000, minSamples: 96, minSpanHours: 24, maxHighFlips: 2, maxMediumFlips: 6 },
+  '30d': { window: '30d', hours: 720, ms: 30 * 24 * 3_600_000, minSamples: 30, minSpanHours: 648, maxHighFlips: 4, maxMediumFlips: 10 },
 };
 
+/** 本地 15m 采样最多保留 8 天：30d 视图下用于协方差/基差或不支持已结算历史场所的透明回退窗口为 7d。 */
+export function sampledWindowFor(window: FundingArbWindow): '24h' | '3d' | '7d' {
+  return window === '30d' ? '7d' : window;
+}
+
 export function isFundingArbWindow(value: unknown): value is FundingArbWindow {
-  return value === '24h' || value === '3d' || value === '7d';
+  return value === '24h' || value === '3d' || value === '7d' || value === '30d';
 }
 
 export function windowForHours(hours: FundingArbHours): FundingArbWindow {
   if (hours === 24) return '24h';
   if (hours === 72) return '3d';
-  return '7d';
+  if (hours === 168) return '7d';
+  return '30d';
 }
 
 export function isFundingArbHours(value: unknown): value is FundingArbHours {
-  return value === 24 || value === 72 || value === 168;
+  return value === 24 || value === 72 || value === 168 || value === 720;
 }
 
 export function isFundingArbExecMode(value: unknown): value is FundingArbExecMode {
@@ -219,7 +247,8 @@ export function isFundingArbSortKey(value: unknown): value is FundingArbSortKey 
     || value === 'histGapDesc'
     || value === 'paybackAsc'
     || value === 'stabilityDesc'
-    || value === 'openSpreadDesc';
+    || value === 'openSpreadDesc'
+    || value === 'qualityDesc';
 }
 
 export function isFundingArbStabilityFilter(value: unknown): value is FundingArbStabilityFilter {
@@ -375,11 +404,41 @@ export interface FundingArbPairLiquidity {
   notionalPctOfVolume: number | null;
 }
 
+export interface FundingArbRowFundamentals {
+  marketCapRank: number | null;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  updatedAt: number | null;
+}
+
+export interface FundingArbRowLiquidityMeta {
+  longOiSupported: boolean;
+  shortOiSupported: boolean;
+  passedByVolumeFallback: boolean;
+}
+
+export interface FundingArbFundamentalsStatus {
+  ready: boolean;
+  count: number;
+  error: string | null;
+}
+
+export type PairFundamentalsLookup = (
+  symbol: string,
+  category: FundingArbCategory,
+) => FundingArbRowFundamentals | null;
+
+export type PairLegLiquidityLookup = (
+  leg: FundingArbVenueLeg,
+) => { openInterestUsd: number | null; volume24hUsd: number | null } | null;
+
 export interface FundingArbOpportunityRow {
   /** 仅在分页后和详情补齐。 */
   basis?: FundingArbBasisProjection;
   trend?: Record<6 | 24 | 72 | 168 | 720, number | null>;
   liquidity?: FundingArbPairLiquidity;
+  fundamentals?: FundingArbRowFundamentals | null;
+  liquidityMeta?: FundingArbRowLiquidityMeta;
   assetKey: string;
   symbol: string;
   category: FundingArbCategory;
@@ -495,6 +554,24 @@ export interface FundingArbStateQuery extends FundingArbEconomicsParams {
   paybackBasis: FundingArbPaybackBasis;
   category: 'all' | FundingArbCategory;
   venue: 'all' | FundingArbVenueId;
+  /** 可选白名单：非空时要求多空双腿均在该场所集合内。 */
+  venues?: FundingArbVenueId[];
+  /** 可选黑名单：多空任一腿命中则排除。 */
+  excludeVenues?: FundingArbVenueId[];
+  /** 可选估值门槛（USD）：加密货币要求 FDV/市值 >= minFdvUsd（与 maxRank 同开时取 OR）。 */
+  minFdvUsd?: number | null;
+  /** 可选市值排名门槛：加密货币要求 marketCapRank <= maxRank（与 minFdvUsd 同开时取 OR）。 */
+  maxRank?: number | null;
+  /** 可选弱腿最低 24h 成交额（USD，双腿均须满足）。 */
+  minVolume24hUsd?: number | null;
+  /** 可选弱腿最低持仓量 OI（USD）。 */
+  minOiUsd?: number | null;
+  /** OI 未披露场所（Lighter / rh-Lighter / Aster）是否允许按 24h 成交额 >= max(minVol, minOi) 兜底核验并显式标注。 */
+  allowUnsupportedOiByVolume?: boolean;
+  /** 可选最大费差年化标准差（%，如 10 表示 <= 10%，缺失或不足严格不通过）。 */
+  maxStdAnnPct?: number | null;
+  /** 是否剔除当前方向相对历史主导方向已反转的组合。 */
+  excludeFlipped?: boolean;
   strategy?: FundingArbStrategyFilter;
   perpLeverage?: number;
   spotUsdcBufferPct?: number;
@@ -508,6 +585,21 @@ export interface FundingArbStateQuery extends FundingArbEconomicsParams {
   page: number;
   pageSize: number;
 }
+
+export const FUNDING_ARB_CURATED_QUERY: Readonly<Partial<FundingArbStateQuery>> = Object.freeze({
+  category: 'crypto',
+  window: '30d',
+  sort: 'qualityDesc',
+  stability: 'medium_plus',
+  excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+  minFdvUsd: CURATED_DEFAULTS.minFdvUsd,
+  maxRank: CURATED_DEFAULTS.maxMarketCapRank,
+  minVolume24hUsd: CURATED_DEFAULTS.minVolume24hUsd,
+  minOiUsd: CURATED_DEFAULTS.minOiUsd,
+  allowUnsupportedOiByVolume: CURATED_DEFAULTS.allowUnsupportedOiByVolume,
+  maxStdAnnPct: CURATED_DEFAULTS.maxStdAnnPct,
+  excludeFlipped: true,
+});
 
 export const DEFAULT_FUNDING_ARB_QUERY: FundingArbStateQuery = {
   ...DEFAULT_FUNDING_ARB_ECONOMICS,
@@ -630,6 +722,7 @@ export interface FundingArbBackfill {
 export interface FundingArbStateView {
   backfill: FundingArbBackfill;
   tracking: import('./tracking.ts').FundingArbTrackingReport;
+  fundamentalsStatus?: FundingArbFundamentalsStatus;
   generatedAt: number;
   capturedAt: number | null;
   writeEpoch: number;
@@ -1631,6 +1724,75 @@ export function comparableSettlements(
   return current?.asOf === target.asOf ? { current: current.ann, target: target.ann } : null;
 }
 
+/**
+ * 解析双腿在指定窗口的已结算与本地采样稳定度：
+ * - 非 30d 窗口：同时查 settled 与本地同窗采样；
+ * - 30d 窗口：若任一腿为官方无公开已结算历史的场所（如 Variational / HL XYZ / 现货合成腿），
+ *   透明回退 7d 本地 15m 采样（stability.window 诚实标为 '7d'，source = 'sampled'）；
+ *   若双腿均支持已结算历史，不静默回退 7d 采样，严格要求 30d 已结算历史就绪。
+ */
+function lookupPairLocalStability(
+  lookupStability: PairStabilityLookup | undefined,
+  assetKey: string,
+  longVenue: FundingArbVenueId,
+  shortVenue: FundingArbVenueId,
+  window: FundingArbWindow,
+): FundingArbPairStability | null {
+  if (!lookupStability) return null;
+  if (window !== '30d') {
+    return lookupStability(assetKey, longVenue, shortVenue, window);
+  }
+  const longSettled = VENUE_META_MAP.get(longVenue)?.settledSupported ?? false;
+  const shortSettled = VENUE_META_MAP.get(shortVenue)?.settledSupported ?? false;
+  if (longSettled && shortSettled) return null;
+  return lookupStability(assetKey, longVenue, shortVenue, '7d');
+}
+
+function qualityRankFromParts(
+  anyClosed: boolean,
+  costComplete: boolean,
+  openSpreadBps: number | null,
+  dirFlipped: boolean,
+  historyMeanAnn: number | null,
+  depthStatus: FundingArbEconomics['depthStatus'],
+  stability: FundingArbPairStability | null,
+  netUsd: number | null,
+): number {
+  if (
+    anyClosed
+    || !costComplete
+    || openSpreadBps === null
+    || dirFlipped
+    || (historyMeanAnn !== null && historyMeanAnn <= 0)
+    || depthStatus === 'stale'
+    || depthStatus === 'insufficient'
+  ) {
+    return 0;
+  }
+  if (
+    stability?.sufficient
+    && (stability.grade === 'high' || stability.grade === 'medium')
+    && historyMeanAnn !== null
+    && historyMeanAnn > 0
+    && (netUsd === null || netUsd > 0)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function qualityScoreFromParts(
+  historyMeanAnn: number | null,
+  netAnn: number,
+  stability: FundingArbPairStability | null,
+): number {
+  if (historyMeanAnn === null || historyMeanAnn <= 0 || !stability?.sufficient) return -Infinity;
+  const baseAnn = netAnn > 0 ? Math.min(historyMeanAnn, netAnn) : historyMeanAnn * 0.5;
+  const sameDir = (stability.sameDirPct ?? 50) / 100;
+  const std = stability.stdDiff ?? 0.25;
+  return round6((baseAnn * sameDir) / (1 + std / 0.10));
+}
+
 export function buildOpportunityRow(
   longLeg: FundingArbVenueLeg,
   shortLeg: FundingArbVenueLeg,
@@ -1643,6 +1805,11 @@ export function buildOpportunityRow(
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
     lookupSettledStatus?: PairSettledStatusLookup;
+    lookupFundamentals?: PairFundamentalsLookup;
+    lookupLegLiquidity?: PairLegLiquidityLookup;
+    minVolume24hUsd?: number | null;
+    minOiUsd?: number | null;
+    allowUnsupportedOiByVolume?: boolean;
     watchedId?: string | null;
   },
 ): FundingArbOpportunityRow {
@@ -1653,9 +1820,13 @@ export function buildOpportunityRow(
   const netAnn = round6(agedShort.annualized - agedLong.annualized);
   const rate8hPct = round4((netAnn / 1095) * 100);
   const dailyBps = round2((netAnn * 10_000) / 365);
-  const localStability = options.lookupStability
-    ? options.lookupStability(agedLong.assetKey, agedLong.venue, agedShort.venue, options.window)
-    : null;
+  const localStability = lookupPairLocalStability(
+    options.lookupStability,
+    agedLong.assetKey,
+    agedLong.venue,
+    agedShort.venue,
+    options.window,
+  );
   const settled = options.lookupSettled?.(agedLong, agedShort, options.window) ?? null;
   const rawStability = settled?.stability?.sufficient
     ? settled.stability
@@ -1730,7 +1901,36 @@ export function buildOpportunityRow(
       })
     : null;
 
+  const fundamentals = options.lookupFundamentals
+    ? options.lookupFundamentals(agedLong.symbol, agedLong.category)
+    : undefined;
+  let liquidityMeta: FundingArbRowLiquidityMeta | undefined;
+  if (options.lookupLegLiquidity) {
+    const lLiq = options.lookupLegLiquidity(agedLong);
+    const sLiq = options.lookupLegLiquidity(agedShort);
+    const liqOpts = {
+      minVolume24hUsd: options.minVolume24hUsd,
+      minOiUsd: options.minOiUsd,
+      allowUnsupportedOiByVolume: options.allowUnsupportedOiByVolume,
+    };
+    const lEval = evaluateLegLiquidity(
+      { venue: agedLong.venue, volume24hUsd: lLiq?.volume24hUsd ?? null, openInterestUsd: lLiq?.openInterestUsd ?? null },
+      liqOpts,
+    );
+    const sEval = evaluateLegLiquidity(
+      { venue: agedShort.venue, volume24hUsd: sLiq?.volume24hUsd ?? null, openInterestUsd: sLiq?.openInterestUsd ?? null },
+      liqOpts,
+    );
+    liquidityMeta = {
+      longOiSupported: lEval.oiSupported,
+      shortOiSupported: sEval.oiSupported,
+      passedByVolumeFallback: lEval.passedByVolumeFallback || sEval.passedByVolumeFallback,
+    };
+  }
+
   return {
+    ...(fundamentals !== undefined ? { fundamentals } : {}),
+    ...(liquidityMeta !== undefined ? { liquidityMeta } : {}),
     assetKey: agedLong.assetKey,
     symbol: agedLong.symbol,
     category: agedLong.category,
@@ -2056,6 +2256,17 @@ export function compareOpportunityRows(
     const bMean = b.stability?.meanDiff ?? -Infinity;
     return bMean - aMean || tieBreak();
   }
+  if (sort === 'qualityDesc') {
+    const aQRank = qualityRankFromParts(a.anyClosed, a.cost.complete, a.book.openSpreadBps, Boolean(a.stability?.directionFlipped), a.historyMeanAnn, a.economics.depthStatus, a.stability, a.economics.netUsd);
+    const bQRank = qualityRankFromParts(b.anyClosed, b.cost.complete, b.book.openSpreadBps, Boolean(b.stability?.directionFlipped), b.historyMeanAnn, b.economics.depthStatus, b.stability, b.economics.netUsd);
+    if (aQRank !== bQRank) return bQRank - aQRank;
+    const aScore = qualityScoreFromParts(a.historyMeanAnn, a.netAnn, a.stability);
+    const bScore = qualityScoreFromParts(b.historyMeanAnn, b.netAnn, b.stability);
+    if (aScore !== bScore) return bScore - aScore;
+    return opportunityRank(b) - opportunityRank(a)
+      || (b.economics.netUsd ?? -Infinity) - (a.economics.netUsd ?? -Infinity)
+      || tieBreak();
+  }
   // openSpreadDesc
   const aValid = a.book.openSpreadBps !== null ? 1 : 0;
   const bValid = b.book.openSpreadBps !== null ? 1 : 0;
@@ -2122,6 +2333,8 @@ interface LightweightCandidate {
   shortLeg: FundingArbVenueLeg;
   venueCount: number;
   oppRank: number;
+  qualityRank: number;
+  qualityScore: number;
   stratRank: number;
   stratNetScore: number;
   netUsd: number;
@@ -2154,6 +2367,13 @@ function compareLightweight(
       return (b.stratRank - a.stratRank) || (b.stratNetScore - a.stratNetScore) || tieBreak();
     }
     return (b.oppRank - a.oppRank) || (b.netUsd - a.netUsd) || tieBreak();
+  }
+  if (sort === 'qualityDesc') {
+    return (b.qualityRank - a.qualityRank)
+      || (b.qualityScore - a.qualityScore)
+      || (b.oppRank - a.oppRank)
+      || (b.netUsd - a.netUsd)
+      || tieBreak();
   }
   if (sort === 'gapDesc') {
     return (b.netAnn - a.netAnn) || tieBreak();
@@ -2199,6 +2419,8 @@ export function queryStateOpportunities(
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
     lookupSettledStatus?: PairSettledStatusLookup;
+    lookupFundamentals?: PairFundamentalsLookup;
+    lookupLegLiquidity?: PairLegLiquidityLookup;
     watchlistMap?: ReadonlyMap<string, string>;
     alreadyAged?: boolean;
     hasLocalAsset?: (assetKey: string) => boolean;
@@ -2215,6 +2437,17 @@ export function queryStateOpportunities(
     category, venue, stability: stabilityFilter, minGapAnnPct, maxPaybackDays, viewMode, sort,
   } = query;
   const strategy = query.strategy ?? 'all';
+  const venueIncludeSet = query.venues && query.venues.length > 0 ? new Set<FundingArbVenueId>(query.venues) : null;
+  const venueExcludeSet = query.excludeVenues && query.excludeVenues.length > 0 ? new Set<FundingArbVenueId>(query.excludeVenues) : null;
+  const minFdvUsd = query.minFdvUsd ?? null;
+  const maxRank = query.maxRank ?? null;
+  const hasFdvFilter = (minFdvUsd !== null && minFdvUsd > 0) || (maxRank !== null && maxRank > 0);
+  const minVolume24hUsd = query.minVolume24hUsd ?? null;
+  const minOiUsd = query.minOiUsd ?? null;
+  const allowUnsupportedOiByVolume = query.allowUnsupportedOiByVolume ?? false;
+  const hasLiqFilter = (minVolume24hUsd !== null && minVolume24hUsd > 0) || (minOiUsd !== null && minOiUsd > 0);
+  const maxStdAnnPct = query.maxStdAnnPct ?? null;
+  const excludeFlipped = Boolean(query.excludeFlipped);
   const perpLeverage = query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage;
   const spotUsdcBufferPct = query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct;
   const spotCapMultiplier = 1 + 1 / (perpLeverage > 0 ? perpLeverage : 10) + (spotUsdcBufferPct >= 0 ? spotUsdcBufferPct : 12) / 100;
@@ -2246,6 +2479,11 @@ export function queryStateOpportunities(
     const hasLocal = Boolean(options.lookupStability && (options.hasLocalAsset ? options.hasLocalAsset(assetKey) : true));
     const assetCategoryMatch = category === 'all' || legs[0]!.category === category;
     const symBaseMatch = !searchUpper || legs[0]!.symbol.toUpperCase().includes(searchUpper);
+    const assetFdvPass = !hasFdvFilter || legs[0]!.category !== 'crypto'
+      || matchesHighFdv(options.lookupFundamentals?.(legs[0]!.symbol, legs[0]!.category), {
+        maxMarketCapRank: maxRank,
+        minFdvUsd,
+      });
 
     // Per-leg O(n) precomputation (eliminates O(n^2) redundant cost/book/schedule work)
     const legTotalBps = new Float64Array(n);
@@ -2264,10 +2502,25 @@ export function queryStateOpportunities(
     const legSchedOk = new Uint8Array(n);
     const legSchedRate = new Float64Array(n);
     const legHoldPay = new Float64Array(n);
+    const legVenuePass = new Uint8Array(n);
+    const legLiqPass = new Uint8Array(n);
     const legSearchHit = searchUpper ? new Uint8Array(n) : null;
 
     for (let k = 0; k < n; k++) {
       const leg = legs[k]!;
+      const venueAllowed = (!venueIncludeSet || venueIncludeSet.has(leg.venue))
+        && (!venueExcludeSet || !venueExcludeSet.has(leg.venue));
+      legVenuePass[k] = venueAllowed ? 1 : 0;
+      if (hasLiqFilter) {
+        const liq = options.lookupLegLiquidity?.(leg) ?? null;
+        const evalRes = evaluateLegLiquidity(
+          { venue: leg.venue, volume24hUsd: liq?.volume24hUsd ?? null, openInterestUsd: liq?.openInterestUsd ?? null },
+          { minVolume24hUsd, minOiUsd, allowUnsupportedOiByVolume },
+        );
+        legLiqPass[k] = evalRes.pass ? 1 : 0;
+      } else {
+        legLiqPass[k] = 1;
+      }
       const fundFresh = isLegFundingFresh(leg, evalNow);
       legFundFresh[k] = fundFresh ? 1 : 0;
       const c = computeLegRoundTripCostBps(leg, execMode, varTier);
@@ -2329,7 +2582,9 @@ export function queryStateOpportunities(
         if (!anyClosed && netAnn >= 0.30) strongGapPairs++;
 
         // Fast skip when asset has no local or settled history AND fails category/venue/search/minGap/stability/strategy filters
-        const localStability = hasLocal ? options.lookupStability!(assetKey, longLeg.venue, shortLeg.venue, window) : null;
+        const localStability = hasLocal
+          ? lookupPairLocalStability(options.lookupStability, assetKey, longLeg.venue, shortLeg.venue, window)
+          : null;
         const settled = hasSettled ? (options.lookupSettled!(longLeg, shortLeg, window) ?? null) : null;
 
         let stability: FundingArbPairStability | null = null;
@@ -2360,12 +2615,20 @@ export function queryStateOpportunities(
           }))
           || (strategy === 'spotPerp' && legIsSpot[li] === 1 && legIsSpot[si] === 0);
 
+        const stdPass = maxStdAnnPct === null
+          || (stability !== null && stability.sufficient && stability.stdDiff !== null && stability.stdDiff * 100 <= maxStdAnnPct);
+
         // Check query-independent KPI bestRow and query filters
         const mayMatchFilter = assetCategoryMatch
+          && assetFdvPass
+          && legVenuePass[li] === 1 && legVenuePass[si] === 1
+          && legLiqPass[li] === 1 && legLiqPass[si] === 1
           && strategyMatch
           && (venue === 'all' || longLeg.venue === venue || shortLeg.venue === venue)
           && (!legSearchHit || legSearchHit[li] === 1 || legSearchHit[si] === 1)
           && (minGapDec === null || netAnn >= minGapDec)
+          && (!excludeFlipped || dirFlipped === 0)
+          && stdPass
           && (stabilityFilter === 'all'
             || (stabilityFilter === 'high' && stability?.grade === 'high')
             || (stabilityFilter === 'medium_plus' && (stability?.grade === 'high' || stability?.grade === 'medium'))
@@ -2515,11 +2778,18 @@ export function queryStateOpportunities(
           }
         }
 
+        const qualityRank = qualityRankFromParts(
+          anyClosed, costComplete, openSpreadBps, dirFlipped === 1, historyMeanAnn, depthStatus, stability, netUsd,
+        );
+        const qualityScore = qualityScoreFromParts(historyMeanAnn, netAnn, stability);
+
         const cand: LightweightCandidate = {
           longLeg,
           shortLeg,
           venueCount: n,
           oppRank,
+          qualityRank,
+          qualityScore,
           stratRank,
           stratNetScore,
           netUsd: netUsd ?? -Infinity,
@@ -2536,9 +2806,11 @@ export function queryStateOpportunities(
         };
 
         if (viewMode === 'bestPerAsset') {
-          const rankDiff = strategy !== 'all' && sort === 'netDesc'
-            ? assetBest ? assetBest.stratRank - cand.stratRank : 0
-            : assetBest ? assetBest.oppRank - cand.oppRank : 0;
+          const rankDiff = sort === 'qualityDesc'
+            ? (assetBest ? assetBest.qualityRank - cand.qualityRank : 0)
+            : strategy !== 'all' && sort === 'netDesc'
+              ? (assetBest ? assetBest.stratRank - cand.stratRank : 0)
+              : (assetBest ? assetBest.oppRank - cand.oppRank : 0);
           if (!assetBest || (rankDiff || compareLightweight(cand, assetBest, sort, strategy)) < 0) {
             assetBest = cand;
           }
@@ -2568,6 +2840,8 @@ export function queryStateOpportunities(
     lookupStability: options.lookupStability,
     lookupSettled: options.lookupSettled,
     lookupSettledStatus: options.lookupSettledStatus,
+    lookupFundamentals: options.lookupFundamentals,
+    lookupLegLiquidity: options.lookupLegLiquidity,
     watchedId: null as string | null,
   };
   const rows = pageSlice.map(c => {
@@ -2600,16 +2874,47 @@ export function filterAndPaginateOpportunities(
   const searchUpper = query.search.trim().toUpperCase();
   const minGapDec = query.minGapAnnPct !== null ? query.minGapAnnPct / 100 : null;
   const strategy = query.strategy ?? 'all';
+  const venueIncludeSet = query.venues && query.venues.length > 0 ? new Set<FundingArbVenueId>(query.venues) : null;
+  const venueExcludeSet = query.excludeVenues && query.excludeVenues.length > 0 ? new Set<FundingArbVenueId>(query.excludeVenues) : null;
+  const hasFdvFilter = (query.minFdvUsd != null && query.minFdvUsd > 0) || (query.maxRank != null && query.maxRank > 0);
+  const hasLiqFilter = (query.minVolume24hUsd != null && query.minVolume24hUsd > 0) || (query.minOiUsd != null && query.minOiUsd > 0);
 
   const filtered = allPairs.filter(row => {
     if (!matchesOpportunityStrategyFilter(row, strategy)) return false;
     if (query.category !== 'all' && row.category !== query.category) return false;
     if (query.venue !== 'all' && row.longVenue !== query.venue && row.shortVenue !== query.venue) return false;
+    if (venueIncludeSet && (!venueIncludeSet.has(row.longVenue) || !venueIncludeSet.has(row.shortVenue))) return false;
+    if (venueExcludeSet && (venueExcludeSet.has(row.longVenue) || venueExcludeSet.has(row.shortVenue))) return false;
+    if (hasFdvFilter && row.category === 'crypto') {
+      if (!matchesHighFdv(row.fundamentals ?? null, { maxMarketCapRank: query.maxRank, minFdvUsd: query.minFdvUsd })) return false;
+    }
+    if (hasLiqFilter) {
+      const liqOpts = {
+        minVolume24hUsd: query.minVolume24hUsd,
+        minOiUsd: query.minOiUsd,
+        allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume,
+      };
+      const lEval = evaluateLegLiquidity(
+        { venue: row.longVenue, volume24hUsd: row.liquidity?.longVolume24hUsd ?? null, openInterestUsd: row.liquidity?.longOpenInterestUsd ?? null },
+        liqOpts,
+      );
+      const sEval = evaluateLegLiquidity(
+        { venue: row.shortVenue, volume24hUsd: row.liquidity?.shortVolume24hUsd ?? null, openInterestUsd: row.liquidity?.shortOpenInterestUsd ?? null },
+        liqOpts,
+      );
+      if (!lEval.pass || !sEval.pass) return false;
+    }
     if (searchUpper) {
       const symHit = row.symbol.toUpperCase().includes(searchUpper)
         || row.longSymbol.toUpperCase().includes(searchUpper)
         || row.shortSymbol.toUpperCase().includes(searchUpper);
       if (!symHit) return false;
+    }
+    if (query.excludeFlipped && row.stability?.directionFlipped) return false;
+    if (query.maxStdAnnPct != null) {
+      if (!row.stability?.sufficient || row.stability.stdDiff === null || row.stability.stdDiff * 100 > query.maxStdAnnPct) {
+        return false;
+      }
     }
     if (query.stability === 'high' && row.stability?.grade !== 'high') return false;
     if (query.stability === 'medium_plus' && row.stability?.grade !== 'high' && row.stability?.grade !== 'medium') return false;
@@ -2630,10 +2935,13 @@ export function filterAndPaginateOpportunities(
       const prev = bestByAsset.get(row.assetKey);
       const rankDiff = !prev
         ? 0
-        : strategy !== 'all' && query.sort === 'netDesc'
-          ? strategyValidRank(prev.anyClosed, prev.cost.complete, Boolean(prev.stability?.directionFlipped), prev.economics.depthStatus)
-            - strategyValidRank(row.anyClosed, row.cost.complete, Boolean(row.stability?.directionFlipped), row.economics.depthStatus)
-          : opportunityRank(prev) - opportunityRank(row);
+        : query.sort === 'qualityDesc'
+          ? qualityRankFromParts(prev.anyClosed, prev.cost.complete, prev.book.openSpreadBps, Boolean(prev.stability?.directionFlipped), prev.historyMeanAnn, prev.economics.depthStatus, prev.stability, prev.economics.netUsd)
+            - qualityRankFromParts(row.anyClosed, row.cost.complete, row.book.openSpreadBps, Boolean(row.stability?.directionFlipped), row.historyMeanAnn, row.economics.depthStatus, row.stability, row.economics.netUsd)
+          : strategy !== 'all' && query.sort === 'netDesc'
+            ? strategyValidRank(prev.anyClosed, prev.cost.complete, Boolean(prev.stability?.directionFlipped), prev.economics.depthStatus)
+              - strategyValidRank(row.anyClosed, row.cost.complete, Boolean(row.stability?.directionFlipped), row.economics.depthStatus)
+            : opportunityRank(prev) - opportunityRank(row);
       if (!prev || (rankDiff || compareOpportunityRows(row, prev, query.sort, strategy)) < 0) {
         bestByAsset.set(row.assetKey, row);
       }

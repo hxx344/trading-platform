@@ -5,6 +5,7 @@ import type { PerpetualQuote } from "../../../src/vendor/perpetual-types.ts";
 export const SCANNER_COLUMNS = [
   { id: "type", label: "类型", defaultVisible: true },
   { id: "pair", label: "组合", defaultVisible: true },
+  { id: "fdv", label: "FDV / 排名", defaultVisible: true },
   { id: "funding", label: "资金费率", defaultVisible: true },
   { id: "fundingSpread", label: "资金费差", defaultVisible: true },
   { id: "fundingStability30d", label: "30天稳健", defaultVisible: true },
@@ -38,10 +39,10 @@ export const SCANNER_CATEGORIES = [
 
 export type ScannerCategoryId = typeof SCANNER_CATEGORIES[number]["id"];
 /** `groupByBase` shows one row per asset with its other combinations behind a toggle. */
-export interface ScannerPreferences { version: 5; columns: ScannerColumnId[]; categories: ScannerCategoryId[]; groupByBase: boolean }
+export interface ScannerPreferences { version: 6; columns: ScannerColumnId[]; categories: ScannerCategoryId[]; groupByBase: boolean }
 
 export const defaultScannerPreferences: ScannerPreferences = {
-  version: 5,
+  version: 6,
   columns: SCANNER_COLUMNS.filter(column => column.defaultVisible).map(column => column.id),
   categories: SCANNER_CATEGORIES.map(category => category.id),
   groupByBase: true,
@@ -49,10 +50,11 @@ export const defaultScannerPreferences: ScannerPreferences = {
 
 /** Columns introduced after each saved version; explicitly hidden older columns stay hidden. */
 const addedColumns: Record<number, ScannerColumnId[]> = {
-  1: ["capital", "roc", "fundingStability", "fundingStability30d", "breakEven", "depth"],
-  2: ["fundingStability", "fundingStability30d", "breakEven", "depth"],
-  3: ["fundingStability30d", "depth"],
-  4: ["fundingStability30d"],
+  1: ["fdv", "capital", "roc", "fundingStability", "fundingStability30d", "breakEven", "depth"],
+  2: ["fdv", "fundingStability", "fundingStability30d", "breakEven", "depth"],
+  3: ["fdv", "fundingStability30d", "depth"],
+  4: ["fdv", "fundingStability30d"],
+  5: ["fdv"],
 };
 
 const columnIds = new Set<string>(SCANNER_COLUMNS.map(column => column.id));
@@ -60,7 +62,7 @@ const categoryIds = new Set<string>(SCANNER_CATEGORIES.map(category => category.
 
 /** Display preferences are independent of trading filters; an explicit empty list stays empty. */
 export function parseScannerPreferences(raw: string | null): ScannerPreferences {
-  const defaults = (): ScannerPreferences => ({ version: 5, columns: [...defaultScannerPreferences.columns], categories: [...defaultScannerPreferences.categories], groupByBase: true });
+  const defaults = (): ScannerPreferences => ({ version: 6, columns: [...defaultScannerPreferences.columns], categories: [...defaultScannerPreferences.categories], groupByBase: true });
   try {
     const value: unknown = JSON.parse(raw ?? "null");
     if (!value || typeof value !== "object" || Array.isArray(value)) return defaults();
@@ -70,11 +72,11 @@ export function parseScannerPreferences(raw: string | null): ScannerPreferences 
       : [...defaultScannerPreferences.columns];
     // Older versions saved a smaller default list. Keep explicitly hidden columns
     // hidden, but make new first-class metrics visible to existing users.
-    const added = saved.version === 5 || columns.length === 0 ? []
-      : addedColumns[saved.version === 4 ? 4 : saved.version === 3 ? 3 : saved.version === 2 ? 2 : 1];
+    const added = saved.version === 6 || columns.length === 0 ? []
+      : addedColumns[saved.version === 5 ? 5 : saved.version === 4 ? 4 : saved.version === 3 ? 3 : saved.version === 2 ? 2 : 1];
     const migrated = [...new Set<ScannerColumnId>([...columns, ...added])];
     return {
-      version: 5,
+      version: 6,
       columns: migrated,
       groupByBase: typeof saved.groupByBase === "boolean" ? saved.groupByBase : true,
       categories: Array.isArray(saved.categories)

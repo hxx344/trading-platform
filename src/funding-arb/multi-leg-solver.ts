@@ -6,9 +6,14 @@
 //    压降各所 1d 组合波动 σ_e < σ_{e,raw} 并最大化风险调整保证金净年化 ROE；
 // 3) 严格执行 L208 时效、L230 同源历史结算对齐、[0.5, 2.0] 中价防护、crypto/equity 命名空间隔离与磨损缺项显式降级。
 import {
+  evaluateLegLiquidity,
+  matchesHighFdv,
+} from '../vendor/perpetual-curated.ts';
+import {
   FUNDING_ARB_FLIP_DEADBAND_ABS,
   FUNDING_ARB_STEP_MS,
   FUNDING_ARB_WINDOW_RULES,
+  VENUE_META_MAP,
   attachCurrentDirectionFlip,
   computeLegRoundTripCostBps,
   computeOpenCloseSpread,
@@ -19,6 +24,7 @@ import {
   round2,
   round4,
   round6,
+  sampledWindowFor,
   selectLegSpreadBps,
   stabilityGradeRank,
   venueDisplayName,
@@ -131,6 +137,7 @@ const posFinite = (v: number | null | undefined): number | null =>
 
 interface AssetCapacityProfile {
   tier: MultiLegAssetTier;
+  marketCapRank: number | null;
   fdvUsd: number | null;
   marketCapUsd: number | null;
   /** 估值计算口径 = fdvUsd ?? marketCapUsd（兼容 ETH/DOGE 等无固定上限币种；两者均缺失时严格为 null）。 */
@@ -168,6 +175,8 @@ function buildAssetCapacityProfiles(
     const p = profiles[idx]!;
     const sym = p.symbol.toUpperCase();
     const hint = options.lookupAssetMetrics?.(p.assetKey, p.symbol, p.category) ?? null;
+    const marketCapRank = typeof hint?.marketCapRank === 'number' && Number.isSafeInteger(hint.marketCapRank) && hint.marketCapRank > 0
+      ? hint.marketCapRank : null;
     const fdvUsd = posFinite(hint?.fdvUsd);
     const marketCapUsd = posFinite(hint?.marketCapUsd);
     const effectiveValUsd = fdvUsd ?? marketCapUsd;
@@ -224,6 +233,7 @@ function buildAssetCapacityProfiles(
 
     out[idx] = {
       tier,
+      marketCapRank,
       fdvUsd,
       marketCapUsd,
       effectiveValUsd,
@@ -621,6 +631,13 @@ function buildDirectedEdges(
   void evalNow;
   const { profiles } = universe;
   const holdFactor = 8760 / query.holdingHours;
+  const sampledWin = sampledWindowFor(query.window);
+  const excludeVenueSet = query.excludeVenues && query.excludeVenues.length > 0
+    ? new Set<FundingArbVenueId>(query.excludeVenues) : null;
+  const hasFdvFilter = (query.minFdvUsd != null && query.minFdvUsd > 0) || (query.maxRank != null && query.maxRank > 0);
+  const hasLiqFilter = (query.minLegVolume24hUsd != null && query.minLegVolume24hUsd > 0)
+    || (query.minLegOiUsd != null && query.minLegOiUsd > 0);
+  const maxPairStdAnnPct = query.maxPairStdAnnPct ?? null;
   const allEdges: DirectedPairEdge[] = [];
   const byVenuePair = new Map<string, DirectedPairEdge[]>();
   const outgoingByVenue = new Map<FundingArbVenueId, DirectedPairEdge[]>();
@@ -629,14 +646,37 @@ function buildDirectedEdges(
   for (let assetIdx = 0; assetIdx < profiles.length; assetIdx++) {
     const profile = profiles[assetIdx]!;
     const { legs, assetKey, symbol, category } = profile;
+    const capProf = assetCaps[assetIdx]!;
+    if (hasFdvFilter && category === 'crypto') {
+      if (!matchesHighFdv(capProf, { maxMarketCapRank: query.maxRank, minFdvUsd: query.minFdvUsd })) {
+        continue;
+      }
+    }
     const n = legs.length;
     const positiveEdgesForAsset: DirectedPairEdge[] = [];
     const shieldEdgesForAsset: DirectedPairEdge[] = [];
 
     const legMargins = new Array<ReturnType<typeof resolveVenueLegMargin>>(n);
     const legCosts = new Array<ReturnType<typeof computeLegRoundTripCostBps>>(n);
+    const legAllowed = new Uint8Array(n);
     for (let k = 0; k < n; k++) {
       const leg = legs[k]!;
+      let ok = !excludeVenueSet || !excludeVenueSet.has(leg.venue);
+      if (ok && hasLiqFilter) {
+        const liq = options.lookupLegLiquidity?.(leg) ?? null;
+        const vol = posFinite(liq?.volume24hUsd) ?? (leg.venue === 'variational' ? posFinite(leg.volume24hUsd) : null);
+        const oi = posFinite(liq?.openInterestUsd) ?? (leg.venue === 'variational' ? posFinite(leg.openInterestUsd) : null);
+        const evalRes = evaluateLegLiquidity(
+          { venue: leg.venue, volume24hUsd: vol, openInterestUsd: oi },
+          {
+            minVolume24hUsd: query.minLegVolume24hUsd,
+            minOiUsd: query.minLegOiUsd,
+            allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume,
+          },
+        );
+        ok = evalRes.pass;
+      }
+      legAllowed[k] = ok ? 1 : 0;
       legMargins[k] = resolveVenueLegMargin(
         leg.venue, category, symbol, query.maxLeverage, options.venueSpecOverrides,
       );
@@ -657,14 +697,14 @@ function buildDirectedEdges(
       if (!gL || !gS) {
         mean = null;
       } else if (gL.gridAligned && gS.gridAligned) {
-        mean = computeGridPairSampledMean(gL, gS, universe.cutoff, evalCache.wordCount, query.window);
+        mean = computeGridPairSampledMean(gL, gS, universe.cutoff, evalCache.wordCount, sampledWin);
       } else {
         mean = computeQuickPairSampledMean(
           options.getLegSeries(assetKey, lLeg.venue),
           options.getLegSeries(assetKey, sLeg.venue),
           universe.cutoff,
           universe.refBucketAt,
-          query.window,
+          sampledWin,
         );
       }
       pairQuickMeans[iIdx * n + jIdx] = mean;
@@ -673,12 +713,13 @@ function buildDirectedEdges(
     };
 
     for (let i = 0; i < n; i++) {
+      if (legAllowed[i] !== 1) continue;
       const longLeg = legs[i]!;
       const longMargin = legMargins[i]!;
       const longCost = legCosts[i]!;
 
       for (let j = 0; j < n; j++) {
-        if (i === j) continue;
+        if (i === j || legAllowed[j] !== 1) continue;
         const shortLeg = legs[j]!;
         const book = computeOpenCloseSpread(longLeg, shortLeg, query.varTier);
         // [0.5, 2.0] 中间价比异常防护
@@ -692,15 +733,41 @@ function buildDirectedEdges(
         const shortCost = legCosts[j]!;
 
         const currentNetAnn = round6(shortLeg.annualized - longLeg.annualized);
-        const settled = query.paybackBasis === 'hist'
+        const needSettled = query.paybackBasis === 'hist' || maxPairStdAnnPct !== null;
+        const settled = needSettled
           ? (options.lookupSettled?.(longLeg, shortLeg, query.window) ?? null)
           : null;
+        let pairStability: ReturnType<NonNullable<MultiLegSolverOptions['lookupStability']>> = null;
+        const allowSampledFor30d = query.window !== '30d'
+          || !(VENUE_META_MAP.get(longLeg.venue)?.settledSupported ?? false)
+          || !(VENUE_META_MAP.get(shortLeg.venue)?.settledSupported ?? false);
         let sampledMeanAnn: number | null = null;
-        if (query.paybackBasis === 'hist' && !settled) {
-          const st = options.lookupStability?.(assetKey, longLeg.venue, shortLeg.venue, query.window) ?? null;
-          if (st?.sufficient) sampledMeanAnn = st.meanDiff;
-          else if (!st && options.getLegSeries) {
-            sampledMeanAnn = getQuickSampledMean(i, j);
+        if ((query.paybackBasis === 'hist' && !settled) || (maxPairStdAnnPct !== null && !settled?.stability?.sufficient)) {
+          if (allowSampledFor30d) {
+            pairStability = options.lookupStability?.(assetKey, longLeg.venue, shortLeg.venue, sampledWin) ?? null;
+          }
+          if (query.paybackBasis === 'hist' && !settled) {
+            if (pairStability?.sufficient) sampledMeanAnn = pairStability.meanDiff;
+            else if (!pairStability && options.getLegSeries) {
+              sampledMeanAnn = getQuickSampledMean(i, j);
+            }
+          }
+        }
+
+        if (maxPairStdAnnPct !== null) {
+          const rawStab = settled?.stability?.sufficient
+            ? settled.stability
+            : pairStability?.sufficient
+              ? pairStability
+              : null;
+          const checkedStab = attachCurrentDirectionFlip(rawStab, currentNetAnn);
+          if (
+            !checkedStab?.sufficient
+            || checkedStab.stdDiff === null
+            || checkedStab.directionFlipped
+            || checkedStab.stdDiff * 100 > maxPairStdAnnPct
+          ) {
+            continue;
           }
         }
 
@@ -741,7 +808,6 @@ function buildDirectedEdges(
           (1 / Math.max(1, staticLevHint)) * bufScale,
         );
         const effLevHint = Math.min(staticLevHint, 1 / Math.max(0.02, unitReqHint));
-        const capProf = assetCaps[assetIdx]!;
         // 搜索阶段对费差做对数压缩，避免单次脉冲淹没容量、点差和杠杆。最终测算保留原值。
         const netPreview = previewEffectiveAnn - wearAnnPenalty;
         const dampedCarry = netPreview >= 0
@@ -1739,7 +1805,7 @@ function evaluatePortfolioHistoryAndStability(
   samples: ReturnType<typeof commonRateSamples>,
 ): HomogeneousHistoryEvaluation {
   const k = edges.length;
-  const window = query.window;
+  const window = sampledWindowFor(query.window);
   let sampledStab: ReturnType<typeof computePairStabilityFromArrays> = null;
   let sampledPairMeans: number[] | null = null;
   let pairStdAnn: (number | null)[] = new Array<number | null>(k).fill(null);
@@ -2547,6 +2613,9 @@ function optimizeAndEvaluateProposal(
   }
 
   let worstAssetTier: MultiLegAssetTier = 'bluechip';
+  let allPairsHaveRank = true;
+  let maxMarketCapRankVal = 0;
+  let oiFallbackUsed = false;
   let allPairsHaveFdv = true;
   let minFdvVal = Infinity;
   let weightedLogFdvSum = 0;
@@ -2585,6 +2654,11 @@ function optimizeAndEvaluateProposal(
         : 'primary_carry';
 
     const capProf = assetCaps[edge.assetIdx]!;
+    if (capProf.marketCapRank !== null) {
+      if (capProf.marketCapRank > maxMarketCapRankVal) maxMarketCapRankVal = capProf.marketCapRank;
+    } else {
+      allPairsHaveRank = false;
+    }
     if (ASSET_TIER_RANK[capProf.tier] < ASSET_TIER_RANK[worstAssetTier]) {
       worstAssetTier = capProf.tier;
     }
@@ -2616,6 +2690,18 @@ function optimizeAndEvaluateProposal(
     const shortOi = posFinite(shortLiq?.openInterestUsd) ?? (edge.shortLeg.venue === 'variational' ? posFinite(edge.shortLeg.openInterestUsd) : null);
     const longVol = posFinite(longLiq?.volume24hUsd) ?? (edge.longLeg.venue === 'variational' ? posFinite(edge.longLeg.volume24hUsd) : null);
     const shortVol = posFinite(shortLiq?.volume24hUsd) ?? (edge.shortLeg.venue === 'variational' ? posFinite(edge.shortLeg.volume24hUsd) : null);
+
+    if (query.minLegOiUsd != null && query.minLegOiUsd > 0 && query.allowUnsupportedOiByVolume) {
+      const lEval = evaluateLegLiquidity(
+        { venue: edge.longVenue, volume24hUsd: longVol, openInterestUsd: longOi },
+        { minVolume24hUsd: query.minLegVolume24hUsd, minOiUsd: query.minLegOiUsd, allowUnsupportedOiByVolume: true },
+      );
+      const sEval = evaluateLegLiquidity(
+        { venue: edge.shortVenue, volume24hUsd: shortVol, openInterestUsd: shortOi },
+        { minVolume24hUsd: query.minLegVolume24hUsd, minOiUsd: query.minLegOiUsd, allowUnsupportedOiByVolume: true },
+      );
+      if (lEval.passedByVolumeFallback || sEval.passedByVolumeFallback) oiFallbackUsed = true;
+    }
 
     const conservativeEstVenueOi = capProf.totalOiUsd !== null
       ? capProf.totalOiUsd / Math.max(4, universe.profiles[edge.assetIdx]!.legs.length * 2)
@@ -2735,6 +2821,7 @@ function optimizeAndEvaluateProposal(
       costComplete: edge.costComplete,
       missingCostNote: edge.missingCostNote,
       dailyVol: round4(dailyVol[p]!),
+      marketCapRank: capProf.marketCapRank,
       fdvUsd: capProf.effectiveValUsd !== null ? round2(capProf.effectiveValUsd) : null,
       marketCapUsd: capProf.marketCapUsd !== null ? round2(capProf.marketCapUsd) : null,
       totalOiUsd: capProf.totalOiUsd !== null ? round2(capProf.totalOiUsd) : null,
@@ -2812,6 +2899,8 @@ function optimizeAndEvaluateProposal(
   const quality: MultiLegQualityMetrics = {
     assetTier: worstAssetTier,
     isBlueChip: worstAssetTier === 'bluechip',
+    maxMarketCapRank: allPairsHaveRank && maxMarketCapRankVal > 0 ? maxMarketCapRankVal : null,
+    oiFallbackUsed,
     minFdvUsd,
     weightedFdvUsd: allPairsHaveFdv ? weightedFdvUsd : null,
     fdvComplete: allPairsHaveFdv,
@@ -3304,7 +3393,7 @@ export function solveMultiLegCandidates(
         diagnostics.budgetLimited = true;
         break;
       }
-      const universe = buildCategoryReturnUniverse(agedSnapshot, cat, query.window, {
+      const universe = buildCategoryReturnUniverse(agedSnapshot, cat, sampledWindowFor(query.window), {
         now: evalNow,
         alreadyAged: true,
         lazyCorrelations: true,

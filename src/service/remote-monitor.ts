@@ -319,6 +319,18 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
           fundamentalsRev++;
         },
         get(base: string) { const row = assets.get(base); return row && row.expiresAt > clock() ? row.value : null; },
+        snapshot(bases?: Iterable<string>) {
+          const out: Record<string, import('../vendor/perpetual-quality.ts').TokenFundamentals> = Object.create(null);
+          const now = clock();
+          const iter = bases ?? assets.keys();
+          for (const raw of iter) {
+            const key = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+            if (!key || key in out) continue;
+            const row = assets.get(key);
+            if (row && row.expiresAt > now && row.value) out[key] = row.value;
+          }
+          return out;
+        },
         expiresAt(base: string) { const row = assets.get(base); return row ? row.expiresAt : null; },
         revision: () => fundamentalsRev,
         describe(base: string) {

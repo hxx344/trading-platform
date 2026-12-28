@@ -1,5 +1,14 @@
 # Monitor 模块：实施方案 v1.0
 
+## 合约价差与资金费率排行精选默认筛选（2026-12-29，R2，回滚版本 v0.402.0）
+
+为使「合约价差」（`#/monitor?monitor=perpetual`）与「资金费率排行」（`#/monitor?monitor=perpetual&perpView=funding-ranking`）打开即聚焦高 FDV、低波动、双腿强流动标的，复用共享契约 `src/vendor/perpetual-curated.ts` 实现统一默认精选预设与一键「全市场」切换，不改底层行情采集协议、私有下单边界或 SQLite 表结构。
+
+- **零网络筛选元数据接口**：新增 `GET /api/monitor/perpetual/screen-meta`（已纳入 `read-token` 显式只读路由与 `security-audit` 鉴权校验），同步聚合 CoinGecko 基本面（含 `marketCapRank` / `fdvUsd` / `marketCapUsd`）、永续市场指标缓存及 `tokenRegime` 回退快照，不触发任何上游网络请求。
+- **资金费率排行服务端预筛**：`GET /api/monitor/perpetual/funding-ranking` 支持 `preset`、`excludeVenues`、`category`、`minFdvUsd`、`maxRank`、`minVolume24h`、`minOi`、`allowUnsupportedOiByVolume` 参数（严格拒绝未知与越界参数），在 Top-30 截断**之前**执行精选过滤（默认 `preset=curated`，排除 `kraken`，满足 Top 100 或 FDV `>= $1B`，24h 成交额 `>= $5M` 且 OI `>= $5M`；对 `lighter`、`rh-lighter`、`aster` 默认按量核验并标记 `oiFallback` / `OI 未披露 · 按量核验`，可一键切全市场或关闭按量放行）。
+- **合约价差两段式预筛与年化波动率**：`src/vendor/perpetual-funding-stability.ts` 新增年化标准差 `stdAnnPercent`（精选默认 `<= 10%`）；前端扫描器在资金费套利与价差模式下均默认启用「精选：高FDV低波强流动」，先基于 `screen-meta` 做零网络两段预筛再发起批量历史与指标补读，减少冷启动噪声与无效查询；浏览器偏好版本升至 `v3` / `v6`，平滑迁移旧默认配置并支持一键切换「全市场」。
+- **场所范围与回滚**：当前未接入 `qfex` 与 `backpack`（代码库无对应连接器）；默认排除 `kraken`。可直接回滚至 [v0.402.0](https://github.com/hxx344/trading-platform/releases/tag/v0.402.0)（`32639b71`），无需迁移。
+
 ## 结算切换时的费率时效（2026-12-28，R2）
 
 二审补充先到的新倒计时与随后迟到的上期费率。已知倒计时来源时刻、结算点和周期时，以费率源时是否达到本期起点区分新旧，不以两条消息在本机的接收先后判定。上期数据至多保留到边界前 1 ms。没有独立倒计时证据的旧快照和按周期推算的下次结算时间只使用明确给出的边界，不反推上一次结算。保留新期真实零值、乱序保护及既有时效上限。范围为共享期次判断和行情、套利、筛选、组合、雷达回归，无执行或存储格式改动。

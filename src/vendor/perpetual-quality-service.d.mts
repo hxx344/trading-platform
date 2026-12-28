@@ -29,6 +29,6 @@ export interface PerpetualQualityService {
   collectSample(): void;
   collectFundamentals(): Promise<void>;
   collectPositioning(): Promise<void>;
-  metrics(): { trackedPairs: number; pricePoints: number; fundingPoints: number; convergencePoints: number; watchedPairs: number; positioningCache: number; restoring: boolean; metadataRetryAt: number; auxiliaryDeferredAt: number | null; error: string | null };
+  metrics(): { trackedPairs: number; pricePoints: number; fundingPoints: number; convergencePoints: number; watchedPairs: number; positioningCache: number; restoring: boolean; metadataRetryAt: number; auxiliaryDeferredAt: number | null; metadataError: string | null; error: string | null };
 }
 export declare function createPerpetualQualityService(options: PerpetualQualityServiceOptions): PerpetualQualityService;

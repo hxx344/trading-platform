@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| 跨所套利三板块精选筛选（`#/funding-arb` 机会榜与多腿求解、合约价差、资金费率排行默认高 FDV / 低波动 / 双腿强流动预设、`screen-meta`、OI 未披露按量核验、Variational 7d 采样降级与一键全市场切换，R2，回滚 `v0.402.0`） | [docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020)、[docs/monitor.md](monitor.md#合约价差与资金费率排行精选默认筛选2026-12-29r2回滚版本-v04020) |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
 | 交易、杠杆与策略参数一起验证、交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |

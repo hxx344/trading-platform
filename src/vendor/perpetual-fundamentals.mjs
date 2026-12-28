@@ -16,6 +16,18 @@ const DEFAULT_COIN_IDS = {
   FIL: 'filecoin', INJ: 'injective-protocol', SEI: 'sei-network', TIA: 'celestia',
   LDO: 'lido-dao', JUP: 'jupiter-exchange-solana', ENA: 'ethena', WLD: 'worldcoin-wld',
   ONDO: 'ondo-finance', TAO: 'bittensor', RENDER: 'render-token', PYTH: 'pyth-network', PENDLE: 'pendle', ATOM: 'cosmos',
+  HYPE: 'hyperliquid', PAXG: 'pax-gold', XAUT: 'tether-gold', TON: 'the-open-network',
+  SHIB: 'shiba-inu', PEPE: 'pepe', BONK: 'bonk', FLOKI: 'floki', WIF: 'dogwifcoin',
+  POL: 'polygon-ecosystem-token', MKR: 'maker', CRV: 'curve-dao-token', FET: 'fetch-ai',
+  STX: 'blockstack', IMX: 'immutable-x', GRT: 'the-graph', KAS: 'kaspa', MNT: 'mantle',
+  ZEC: 'zcash', XMR: 'monero', DYDX: 'dydx-chain', EIGEN: 'eigenlayer', ZRO: 'layerzero',
+  STRK: 'starknet', ZK: 'zksync', RAY: 'raydium', AERO: 'aerodrome-finance', MORPHO: 'morpho',
+  ETHFI: 'ether-fi', CAKE: 'pancakeswap-token', TRUMP: 'official-trump', PENGU: 'pudgy-penguins',
+  VIRTUAL: 'virtual-protocol', FARTCOIN: 'fartcoin', SPX: 'spx6900', S: 'sonic-3', SKY: 'sky',
+  OKB: 'okb', BGB: 'bitget-token', CRO: 'crypto-com-chain', ALGO: 'algorand', VET: 'vechain',
+  QNT: 'quant-network', SAND: 'the-sandbox', MANA: 'decentraland', AXS: 'axie-infinity',
+  GALA: 'gala', CHZ: 'chiliz', ENS: 'ethereum-name-service', SNX: 'havven',
+  COMP: 'compound-governance-token', RUNE: 'thorchain',
 };
 
 const baseKey = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
@@ -25,6 +37,11 @@ function nonnegative(value) {
   if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && !value.trim())) return null;
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : null;
+}
+function positiveInt(value) {
+  if ((typeof value !== 'number' && typeof value !== 'string') || (typeof value === 'string' && !value.trim())) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 function sourceTimestamp(value) {
   const time = typeof value === 'string' && value.trim() ? Date.parse(value) : typeof value === 'number' ? value : NaN;
@@ -42,10 +59,12 @@ function requestError(status, message, name = 'Error') {
  * https://docs.coingecko.com/demo/reference/coins-markets
  * https://docs.coingecko.com/demo/reference/coins-list
  */
-export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiKey = '', clock = Date.now } = {}) {
-  const explicitIds = new Map(Object.entries({ ...DEFAULT_COIN_IDS, ...coinIds }).map(([base, id]) => [baseKey(base), id]));
+export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiKey = '', clock = Date.now, syncTopMarkets = false } = {}) {
+  const defaultIds = new Map(Object.entries(DEFAULT_COIN_IDS).map(([base, id]) => [baseKey(base), id]));
+  const userIds = new Map(Object.entries(coinIds).map(([base, id]) => [baseKey(base), id]));
   const cache = new Map();
-  let directory = null, directoryAt = null, queue = Promise.resolve(), revision = 0;
+  const knownBases = new Set([...defaultIds.keys(), ...userIds.keys()]);
+  let directory = null, directoryAt = null, topBySymbol = null, topMarketsAt = null, queue = Promise.resolve(), revision = 0;
 
   async function request(path, signal) {
     const requestSignal = anySignal([signal], REQUEST_TIMEOUT_MS);
@@ -89,15 +108,96 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     revision++;
   }
 
+  function toMarketValue(row, fallbackName) {
+    return {
+      coinId: row.id,
+      name: typeof row.name === 'string' && row.name.trim() ? row.name : (fallbackName ?? row.id),
+      marketCapRank: positiveInt(row.market_cap_rank),
+      marketCapUsd: nonnegative(row.market_cap),
+      fdvUsd: nonnegative(row.fully_diluted_valuation),
+      circulatingSupply: nonnegative(row.circulating_supply),
+      totalSupply: nonnegative(row.total_supply),
+      maxSupply: nonnegative(row.max_supply),
+      updatedAt: sourceTimestamp(row.last_updated),
+      source: 'coingecko',
+    };
+  }
+
+  function pruneCache() {
+    if (cache.size <= 4000) return;
+    const oldest = [...cache].sort((a, b) => a[1].fetchedAt - b[1].fetchedAt);
+    for (const [id] of oldest.slice(0, cache.size - 4000)) cache.delete(id);
+  }
+
+  async function ensureTopMarkets(signal) {
+    if (!syncTopMarkets) return;
+    if (topBySymbol && fresh(topMarketsAt, clock(), MARKETS_TTL_MS)) return;
+    const query = new URLSearchParams({
+      vs_currency: 'usd',
+      order: 'market_cap_desc',
+      per_page: '250',
+      page: '1',
+      sparkline: 'false',
+    });
+    const rows = await request(`/coins/markets?${query}`, signal);
+    const fetchedAt = clock();
+    const nextBySymbol = new Map();
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string' || !row.id.trim()) continue;
+      const value = toMarketValue(row, directory?.byId.get(row.id)?.name);
+      cache.set(row.id, { fetchedAt, value });
+      const sym = typeof row.symbol === 'string' ? baseKey(row.symbol) : '';
+      if (sym && supportedBase(sym)) {
+        knownBases.add(sym);
+        let list = nextBySymbol.get(sym);
+        if (!list) { list = []; nextBySymbol.set(sym, list); }
+        if (!list.some(item => item.coinId === row.id)) {
+          list.push({ coinId: row.id, marketCapRank: value.marketCapRank, marketCapUsd: value.marketCapUsd });
+        }
+      }
+    }
+    topBySymbol = nextBySymbol;
+    topMarketsAt = fetchedAt;
+    pruneCache();
+    revision++;
+  }
+
+  function resolveTopSymbol(base) {
+    if (!syncTopMarkets || !topBySymbol || !fresh(topMarketsAt, clock(), MARKETS_TTL_MS)) return null;
+    const list = topBySymbol.get(base);
+    if (!list || !list.length) return null;
+    if (list.length === 1) return list[0].coinId;
+    const sorted = [...list].sort((a, b) => (b.marketCapUsd ?? -1) - (a.marketCapUsd ?? -1));
+    const first = sorted[0], second = sorted[1];
+    if (first.marketCapUsd !== null && first.marketCapUsd > 0
+      && (second.marketCapUsd === null || second.marketCapUsd === 0 || first.marketCapUsd >= 10 * second.marketCapUsd)) {
+      return first.coinId;
+    }
+    return null;
+  }
+
   function resolve(base) {
     if (!supportedBase(base)) return { status: 'unsupported', coinId: null, reason: '独立合约规格或无效币种，未自动映射' };
-    if (!directory) return { status: 'pending', coinId: null, reason: '等待资产目录' };
-    if (explicitIds.has(base)) {
-      const id = explicitIds.get(base);
+    if (!directory) {
+      const topId = resolveTopSymbol(base);
+      if (topId && !userIds.has(base)) return { status: 'mapped', coinId: topId };
+      return { status: 'pending', coinId: null, reason: '等待资产目录' };
+    }
+    if (userIds.has(base)) {
+      const id = userIds.get(base);
       return typeof id === 'string' && directory.byId.has(id)
         ? { status: 'mapped', coinId: id }
         : { status: 'unmapped', coinId: null, reason: '指定的资产 ID 不在当前目录中' };
     }
+    if (defaultIds.has(base)) {
+      const id = defaultIds.get(base);
+      if (typeof id === 'string' && directory.byId.has(id)) return { status: 'mapped', coinId: id };
+      const topFallback = resolveTopSymbol(base);
+      if (topFallback) return { status: 'mapped', coinId: topFallback };
+      return { status: 'unmapped', coinId: null, reason: '指定的资产 ID 不在当前目录中' };
+    }
+    const topId = resolveTopSymbol(base);
+    if (topId) return { status: 'mapped', coinId: topId };
     const candidates = [...(directory.bySymbol.get(base) ?? [])];
     if (candidates.length > 1) return { status: 'ambiguous', coinId: null, candidates, reason: '存在同名代币，需要明确资产 ID' };
     if (!candidates.length) return { status: 'unmapped', coinId: null, reason: '资产目录中未找到该币种' };
@@ -109,6 +209,18 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     if (!mapping.coinId) return null;
     const entry = cache.get(mapping.coinId);
     return entry?.value && fresh(entry.fetchedAt, clock(), MARKETS_TTL_MS) ? { ...entry.value } : null;
+  }
+
+  function snapshot(bases) {
+    const out = Object.create(null);
+    const iterable = bases ?? knownBases;
+    for (const raw of iterable) {
+      const base = baseKey(raw);
+      if (!base || base in out) continue;
+      const value = get(base);
+      if (value) out[base] = value;
+    }
+    return out;
   }
 
   function describe(value) {
@@ -125,7 +237,9 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     signal?.throwIfAborted();
     const bases = [...new Set(values.map(baseKey).filter(Boolean))];
     if (!bases.some(supportedBase)) return {};
+    for (const base of bases) if (supportedBase(base)) knownBases.add(base);
     await ensureDirectory(signal);
+    await ensureTopMarkets(signal);
     const ids = [...new Set(bases.map(base => resolve(base).coinId).filter(Boolean))];
     const pending = ids.filter(id => !fresh(cache.get(id)?.fetchedAt ?? null, clock(), MARKETS_TTL_MS))
       .sort((left, right) => (cache.get(left)?.fetchedAt ?? -Infinity) - (cache.get(right)?.fetchedAt ?? -Infinity))
@@ -137,21 +251,12 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
       const fetchedAt = clock(), results = new Map();
       for (const row of rows) {
         if (!row || !requested.has(row.id)) continue;
-        const value = {
-          coinId: row.id, name: typeof row.name === 'string' ? row.name : directory.byId.get(row.id).name,
-          marketCapUsd: nonnegative(row.market_cap), fdvUsd: nonnegative(row.fully_diluted_valuation),
-          circulatingSupply: nonnegative(row.circulating_supply), totalSupply: nonnegative(row.total_supply), maxSupply: nonnegative(row.max_supply),
-          updatedAt: sourceTimestamp(row.last_updated), source: 'coingecko',
-        };
-        results.set(row.id, value);
+        results.set(row.id, toMarketValue(row, directory.byId.get(row.id)?.name));
       }
       // Cache missing rows too, so an unsupported coin cannot trigger a retry storm.
       for (const id of batch) cache.set(id, { fetchedAt, value: results.get(id) ?? null });
       if (batch.length > 0) revision++;
-      if (cache.size > 4000) {
-        const oldest = [...cache].sort((a, b) => a[1].fetchedAt - b[1].fetchedAt);
-        for (const [id] of oldest.slice(0, cache.size - 4000)) cache.delete(id);
-      }
+      pruneCache();
     }
     return Object.fromEntries(bases.map(base => [base, get(base)]).filter(([, value]) => value !== null));
   }
@@ -167,5 +272,5 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     const entry = cache.get(resolve(baseKey(base)).coinId);
     return entry ? entry.fetchedAt + MARKETS_TTL_MS : null;
   };
-  return { refresh, get, describe, expiresAt, revision: () => revision };
+  return { refresh, get, snapshot, describe, expiresAt, revision: () => revision };
 }

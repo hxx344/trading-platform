@@ -71,7 +71,7 @@ export interface MonitorHttpViews {
   variationalSession?(): { view(): unknown; update(body: unknown): Promise<unknown>; refreshNow?(body: unknown): Promise<unknown> } | undefined;
   /** M-4a: the perpetual collector's table, summary and SSE stream; undefined when it is not configured. */
   perpetual?(): {
-    snapshot(): unknown; summary(): unknown; streamSse?(stream: ModuleSse): void;
+    snapshot(): unknown; summary(): unknown; screenMeta?(): unknown; streamSse?(stream: ModuleSse): void;
     /** M-5a: one-shot public depth, the close estimate and the FX rates; refusals carry an HTTP `status`. */
     depth?(input: unknown): Promise<unknown>; exit?(input: unknown): Promise<unknown>; fx?(): Promise<unknown>; marketMetrics?(input: unknown): Promise<unknown>;
     fundingHistory?(input: unknown): Promise<unknown>; scannerData?(input: unknown): Promise<unknown>; priceHistory?(input: unknown): Promise<unknown>;
@@ -149,7 +149,7 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
       }
     }
     // M-4a: the perpetual table (whole), its summary, and the SSE stream of patches (frames as the workbench's).
-    const perpetualRoute = request.method === 'GET' ? /^\/api\/monitor\/perpetual\/(quote|summary|stream)$/.exec(url.pathname)?.[1] : undefined;
+    const perpetualRoute = request.method === 'GET' ? /^\/api\/monitor\/perpetual\/(quote|summary|stream|screen-meta)$/.exec(url.pathname)?.[1] : undefined;
     if (perpetualRoute) {
       if (!monitor) return answer(404, { code: 'not_found', message: '本服务没有配置行情监控' });
       const state = monitor.state();
@@ -160,6 +160,11 @@ export function monitorHttp(monitor: MonitorHttpViews | undefined): ModuleHttp {
         if (!streamSse) return answer(404, { code: 'not_found', message: '本服务没有配置合约价差行情监控' });
         guardMonitorReply(request, monitor, 'perpetual', state.controls?.perpetual?.revision);
         return { kind: 'sse', start: stream => streamSse.call(perpetual, stream) };
+      }
+      if (perpetualRoute === 'screen-meta') {
+        if (!perpetual.screenMeta) return answer(404, { code: 'not_found', message: '本服务暂不支持精选元数据' });
+        if (url.searchParams.size !== 0) return answer(400, { code: 'invalid_query', message: '精选元数据不接受查询参数' });
+        return answer(200, perpetual.screenMeta());
       }
       if (perpetualRoute === 'quote') {
         const snap = perpetual.snapshot();

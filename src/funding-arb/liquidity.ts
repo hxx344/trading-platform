@@ -3,6 +3,7 @@
 // 所以这里只登记当页前列、自选和详情的少量合约，不做全市场筛选。
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
+import { DOLLAR_METRIC_CURRENCIES } from '../vendor/perpetual-curated.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetric, type PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
 import { isSyntheticSpotVenue } from './strategies.ts';
 import { legIdentity } from './tracking.ts';
@@ -19,8 +20,8 @@ const CHUNK_PAIRS = 6;
 const CHUNK_LEGS = 6;
 const REFRESH_GAP_MS = 10_000;
 const READ_TIMEOUT_MS = 4_000;
-// 稳定币计价的金额按美元量级展示，其他计价（如按币数）不换算。
-const DOLLAR = new Set(['USDT', 'USDC', 'USD']);
+// 稳定币计价的金额按美元量级展示（含 rh-Lighter 的 USDG 及 USD1），其他计价（如按币数）不换算。
+const DOLLAR = DOLLAR_METRIC_CURRENCIES;
 
 interface Reading { value: number; at: number }
 interface Cached { identity: string; volume: Reading | null; openInterest: Reading | null }

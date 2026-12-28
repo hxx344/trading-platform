@@ -551,6 +551,7 @@ export function readTokenFundingArbStateView(view: FundingArbStateView, includeP
     varSource: view.varSource,
     venues: view.venues,
     historyMeta: view.historyMeta,
+    ...(view.fundamentalsStatus !== undefined ? { fundamentalsStatus: view.fundamentalsStatus } : {}),
     kpi,
     query: view.query,
     totalFiltered: view.totalFiltered,

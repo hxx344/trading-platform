@@ -30,7 +30,9 @@ function isStabilityMetrics(raw: unknown, totalDays: number): boolean {
     && typeof raw.worstDayPercent === 'number' && Number.isFinite(raw.worstDayPercent)
     && timestamp(raw.longestNegativeDays) && Number(raw.longestNegativeDays) <= totalDays
     && typeof raw.maxDrawdownPercent === 'number' && Number.isFinite(raw.maxDrawdownPercent) && raw.maxDrawdownPercent >= 0
-    && typeof raw.meanDayPercent === 'number' && Number.isFinite(raw.meanDayPercent);
+    && typeof raw.meanDayPercent === 'number' && Number.isFinite(raw.meanDayPercent)
+    && (raw.stdAnnPercent === undefined || raw.stdAnnPercent === null
+      || (typeof raw.stdAnnPercent === 'number' && Number.isFinite(raw.stdAnnPercent) && raw.stdAnnPercent >= 0));
 }
 
 function isCanonicalWindowStability(raw: unknown, hours: number): boolean {

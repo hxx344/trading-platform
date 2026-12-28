@@ -9,7 +9,7 @@ import {
   type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
 } from './perpetual-scanner.ts';
 import {
-  countActiveTruthGuards, formatNotionalTag, normalizeTargetNotional,
+  countActiveTruthGuards, formatNotionalTag, isCuratedPresetActive, normalizeTargetNotional,
   type PerpetualTruthPreferences, type TruthPresetId,
 } from './perpetual-truth.ts';
 import type { VarFundingPreferences } from './perpetual-variational.ts';
@@ -61,6 +61,7 @@ export interface PerpetualToolbarProps {
   onCloseRanges: () => void;
   onUpdateVarPrefs: (patch: Partial<VarFundingPreferences>) => void;
   onApplyPreset: (preset: TruthPresetId) => void;
+  onSwitchToAllMarket: () => void;
   onClearTruthGuards: () => void;
   onUpdateTruthPrefs: (patch: Partial<PerpetualTruthPreferences>) => void;
   onToggleCrossExHyperliquid: (checked: boolean) => void;
@@ -77,10 +78,11 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
     onChangeOpportunityMode, onChangeView, onToggleIncludeVariational, onUpdateFilters,
     onToggleExchange, onToggleFiltersOpen, onResetColumns, onToggleColumn, onToggleRwa,
     onToggleCategory, onResetCategories, onToggleGrouping, onUpdateRange, onClearRanges,
-    onCloseRanges, onUpdateVarPrefs, onApplyPreset, onClearTruthGuards, onUpdateTruthPrefs,
+    onCloseRanges, onUpdateVarPrefs, onApplyPreset, onSwitchToAllMarket, onClearTruthGuards, onUpdateTruthPrefs,
     onToggleCrossExHyperliquid, onToggleFundingStability,
   } = props;
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
+  const curatedActive = isCuratedPresetActive(truthPrefs, fundingSort);
   const truthGuardCount = countActiveTruthGuards(truthPrefs, fundingSort);
   const totalFilterCount = ranges.active.length + truthGuardCount;
   const notionalTag = formatNotionalTag(truthPrefs.targetNotional);
@@ -88,8 +90,11 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
   const stabilityTag = [
     fs.minPositiveRatio30d !== null ? `≥${fs.minPositiveRatio30d}%` : '',
     fs.maxLongestNegativeDays30d !== null ? `≤${fs.maxLongestNegativeDays30d}天` : '',
+    fs.maxStdAnnPercent !== null ? `σ≤${fs.maxStdAnnPercent}%` : '',
   ].filter(Boolean).join('/') || '已开启';
-  const presetLabel = truthPrefs.activePreset === 'crossex-funding-20k' && crossExAvailable
+  const presetLabel = truthPrefs.activePreset === 'curated-high-fdv-low-vol'
+    ? '精选 · 高FDV低波'
+    : truthPrefs.activePreset === 'crossex-funding-20k' && crossExAvailable
     ? `CrossEx ${notionalTag} 稳健`
     : truthPrefs.activePreset === 'crossex-spread-20k' && crossExAvailable
       ? `CrossEx ${notionalTag} 价差`
@@ -110,6 +115,31 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         : `类别（${scanner.categories.length} / ${SCANNER_CATEGORIES.length}）`;
 
   return <>
+    {view === 'rank' ? <div className="scanner-curated-bar" role="region" aria-label="精选筛选预设">
+      <div className="scanner-var-seg" role="group" aria-label="行情筛选模式">
+        <button
+          type="button"
+          className={curatedActive ? 'is-active' : ''}
+          aria-pressed={curatedActive}
+          data-curated-preset-toggle="curated"
+          onClick={() => onApplyPreset('curated-high-fdv-low-vol')}
+        >精选：高FDV低波强流动</button>
+        <button
+          type="button"
+          className={!curatedActive ? 'is-active' : ''}
+          aria-pressed={!curatedActive}
+          data-curated-preset-toggle="all"
+          onClick={onSwitchToAllMarket}
+        >全市场</button>
+      </div>
+      <span className="scanner-curated-summary">
+        {curatedActive
+          ? (fundingSort
+              ? 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 30d稳健 + σ≤10% · 排除 Kraken（OI未披露按量核验 · Var 7d采样）'
+              : 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 排除 Kraken（OI未披露按量核验）')
+          : '全市场模式：不限市值/FDV、流动性与波动门槛，可点「精选」一键聚焦主流高流动性标的'}
+      </span>
+    </div> : null}
     <div className="scanner-toolbar" role="group" aria-label="行情筛选" id="spread-filters" tabIndex={-1}>
       <div className="perp-view-tabs" role="group" aria-label="行情视图">
         <button type="button" aria-pressed={view === 'rank' && fundingSort} onClick={() => onChangeOpportunityMode(true)}>资金费套利</button>
@@ -126,6 +156,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
       >30天稳健{fs.enabled ? <span>{stabilityTag}</span> : null}</button> : null}
       {view === 'rank' ? <ScannerMenu label={presetLabel} className={`scanner-preset-menu${truthPrefs.activePreset || truthGuardCount ? ' is-active' : ''}`}>
         <div className="scanner-preset-list">
+          <button type="button" className={truthPrefs.activePreset === 'curated-high-fdv-low-vol' ? 'is-selected' : ''} onClick={() => onApplyPreset('curated-high-fdv-low-vol')}>精选：高FDV低波强流动<small>Top100 / FDV≥$1B · 弱腿量/OI≥$5M · σ≤10% · 排除 Kraken</small></button>
           {crossExAvailable ? <>
             <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 稳定资金费<small>4 所全执行 · 30天稳健 + 过滤宽点差 / 下架 / 短闪</small></button>
             <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>4 所净价差 · 过滤宽点差与偏离</small></button>

@@ -1,9 +1,15 @@
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { normalizedFunding8h } from '../vendor/perpetual-spreads.ts';
+import { matchesHighFdv, type FundamentalValuationInput } from '../vendor/perpetual-curated.ts';
 
 // Called with the monitor's current, connection-checked live quotes. Choose
 // contracts, not all directed combinations. Rates only decide collection order.
-export function perpetualWarmup(quotes: readonly PerpetualQuote[], now: number) {
+// When fundamentals are cached, Top-250 / high-FDV assets are warmed ahead of tail tokens.
+export function perpetualWarmup(
+  quotes: readonly PerpetualQuote[],
+  now: number,
+  peekFundamentals?: (base: string) => FundamentalValuationInput | null | undefined,
+) {
   const groups = new Map<string, PerpetualQuote[]>();
   for (const q of quotes) {
     // A live mark is enough to schedule public data. It never substitutes
@@ -27,9 +33,11 @@ export function perpetualWarmup(quotes: readonly PerpetualQuote[], now: number) 
     const pair = low && high && spread > 0 ? {
       base, longKey: low.q.exchange + ':' + low.q.symbol, shortKey: high.q.exchange + ':' + high.q.symbol,
     } : null;
-    eligible.push({ group, spread, pair });
+    const fund = peekFundamentals ? peekFundamentals(base) : null;
+    const priority = fund && matchesHighFdv(fund, { maxMarketCapRank: 250, minFdvUsd: 1_000_000_000 }) ? 0 : 1;
+    eligible.push({ group, spread, pair, priority });
   }
-  eligible.sort((a, b) => b.spread - a.spread);
+  eligible.sort((a, b) => a.priority - b.priority || b.spread - a.spread);
   return {
     quotes: eligible.flatMap(item => item.group),
     pairs: eligible.flatMap(item => item.pair ? [item.pair] : []).slice(0, 12),

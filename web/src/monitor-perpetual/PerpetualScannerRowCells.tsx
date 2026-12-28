@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { PerpetualDepthVerifyEntry } from '../../../src/monitor/perpetual-depth-verify.ts';
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
+import { effectiveValuationUsd, isOiSupportedVenue, type PerpetualScreenMeta } from '../../../src/vendor/perpetual-curated.ts';
 import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
 import { analyzeFundingStabilityPair, type DirectedFundingStability, type FundingStabilityDays } from '../../../src/vendor/perpetual-funding-stability.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
@@ -63,6 +64,8 @@ export interface BuildScannerCellsArgs {
   scannerHistoryHours: readonly number[];
   scannerStabilityActive: boolean;
   scannerData: PerpetualScannerDataReport | null;
+  screenMeta?: PerpetualScreenMeta | null;
+  oiFallback?: boolean;
   onInspect: (row: PerpetualSpread, toggle?: boolean, tab?: DetailTab) => void;
   onOpenChart: (row: PerpetualSpread, days?: 3 | 7 | 30) => void;
 }
@@ -103,6 +106,7 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
+    screenMeta = null, oiFallback = false,
     onInspect, onOpenChart,
   } = args;
 
@@ -135,6 +139,11 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     row.shortMarkDevPct != null ? `空偏离标记 ${row.shortMarkDevPct.toFixed(2)}%` : '',
   ].filter(Boolean).join(' · ') || undefined;
 
+  const fund = screenMeta?.fundamentals[row.base];
+  const fundVal = effectiveValuationUsd(fund);
+  const fundRank = fund?.marketCapRank ?? null;
+  const hasUnsupportedOiLeg = !isOiSupportedVenue(row.long.exchange) || !isOiSupportedVenue(row.short.exchange);
+
   return {
     tradeEntry: <div className="scanner-trade-entries">
       <NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/>
@@ -142,23 +151,42 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     </div>,
     type: <span className="scanner-type-tag" title={categoryLabel} aria-label={categoryLabel}>{category === 'crypto' ? 'C' : category === 'unknown' ? '?' : 'R'}</span>,
     pair: <button type="button" className="scanner-pair scanner-chart-link" aria-label={isVar ? `展开 Variational 资金费历史与稳定度：${pairLabel}` : `创建价差图表：${pairLabel}`} onClick={() => isVar ? onInspect(row, true, 'execution') : onOpenChart(row)}><ScannerLeg quote={row.long} name={allVenues.get(row.long.exchange)?.name ?? row.long.exchange} side="long" now={now}/><ScannerLeg quote={row.short} name={allVenues.get(row.short.exchange)?.name ?? row.short.exchange} side="short" now={now}/></button>,
+    fdv: <div className="scanner-fdv-cell" title={fund ? `${fund.name} · 市值排名 ${fundRank !== null ? `#${fundRank}` : '未知'} · FDV ${formatCompactUsd(fund.fdvUsd)} · 市值 ${formatCompactUsd(fund.marketCapUsd)}` : category === 'equity' ? '股票 / RWA 合约，不适用 CoinGecko 加密市值排名' : '暂未映射到 CoinGecko 基本面目录'}>
+      <strong>{fundVal !== null ? formatCompactUsd(fundVal) : '—'}</strong>
+      <small className="secondary">{fundRank !== null ? `#${fundRank}` : fundVal !== null ? (fund?.fdvUsd ? 'FDV' : '市值') : category === 'equity' ? '股票/RWA' : '未映射'}</small>
+    </div>,
     funding: <><ScannerFundingRate quote={row.long} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'long' && varMeta.fundingIntervalInferred)}/><ScannerFundingRate quote={row.short} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'short' && varMeta.fundingIntervalInferred)}/></>,
     fundingSpread: <span className={scannerPolarity(fundingSpread)}>{scannerPercent(fundingSpread === null ? null : fundingSpread * 100)}</span>,
     fundingStability30d: (() => {
       if (isVar) {
-        return <span className="scanner-var-unsupported" title="Variational 无公开已结算资金费接口，无法计算 30 天已结算稳定度">— 仅支持已结算</span>;
+        if (varStab?.sufficient) {
+          const stdText = varStab.stdDiff !== null && Number.isFinite(varStab.stdDiff) ? `σ ${(varStab.stdDiff * 100).toFixed(1)}%` : 'σ —';
+          const tone = !varMeta!.reversedAgainstRow && !varMeta!.flipped && (varStab.grade === 'high' || varStab.grade === 'medium')
+            ? 'positive' : 'warning';
+          return <button
+            type="button"
+            className={`scanner-stability-cell is-${tone}`}
+            title={`Variational 无 30 天已结算接口，透明回退 ${varPrefs.stabilityWindow} 15 分钟采样：年化均差 ${formatFunding(varMeta!.orientedMeanDiffAnn)}，${stdText}，同向率 ${varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(1)}%` : '—'}，翻转 ${varStab.flips} 次`}
+            onClick={() => onInspect(row, true, 'execution')}
+          >
+            <strong>7d采样 · {varMeta!.reversedAgainstRow ? '反向' : stabilityGradeLabel(varStab.grade)}</strong>
+            <small className="secondary">{stdText} · 同向 {varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(0)}%` : '—'}</small>
+          </button>;
+        }
+        return <span className="scanner-var-unsupported" title="Variational 无公开已结算资金费接口；7d 15 分钟采样样本暂不足">7d采样 · 样本不足</span>;
       }
       if (stability30d?.status === 'ready' && stability30d.metrics) {
         const m30 = stability30d.metrics;
         const pct30 = Math.round(m30.positiveRatio * 100);
         const pct7 = stability7d?.status === 'ready' && stability7d.metrics ? Math.round(stability7d.metrics.positiveRatio * 100) : null;
         const pct3 = stability3d?.status === 'ready' && stability3d.metrics ? Math.round(stability3d.metrics.positiveRatio * 100) : null;
+        const stdText = typeof m30.stdAnnPercent === 'number' && Number.isFinite(m30.stdAnnPercent) ? `σ ${m30.stdAnnPercent.toFixed(1)}%` : '';
         const tone = m30.meanDayPercent > 0 && pct30 >= 80 && m30.longestNegativeDays <= 2 && m30.maxDrawdownPercent <= 0.15
           ? 'positive'
           : m30.meanDayPercent > 0 ? 'warning' : 'negative';
         const stabTitle = [
           `30天正收益日 ${pct30}%（${m30.positiveDays}/30天）· 累计 ${percent(stability30d.netPercent, 4)} · 日均 ${percent(m30.meanDayPercent, 4)}`,
-          `最差 24h ${percent(m30.worstDayPercent, 4)} · 最长连续负收益 ${m30.longestNegativeDays} 天 · 累计资金费回撤 ${m30.maxDrawdownPercent.toFixed(4)}%`,
+          `最差 24h ${percent(m30.worstDayPercent, 4)} · 最长连续负收益 ${m30.longestNegativeDays} 天 · 累计资金费回撤 ${m30.maxDrawdownPercent.toFixed(4)}%${stdText ? ` · 年化波动 ${stdText}` : ''}`,
           pct7 !== null ? `7天正收益日 ${pct7}%（${stability7d!.metrics!.positiveDays}/7天）· 累计 ${percent(stability7d!.netPercent, 4)}` : '',
           pct3 !== null ? `3天正收益日 ${pct3}%（${stability3d!.metrics!.positiveDays}/3天）· 累计 ${percent(stability3d!.netPercent, 4)}` : '',
           '点击查看 30 天价差与资金费稳定度图表',
@@ -167,12 +195,12 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
           type="button"
           className={`scanner-stability-cell is-${tone}`}
           title={stabTitle}
-          aria-label={`${pairLabel} 30天稳健：正收益日 ${pct30}%，日均 ${percent(m30.meanDayPercent, 4)}，最长连负 ${m30.longestNegativeDays} 天，回撤 ${m30.maxDrawdownPercent.toFixed(3)}%，点击查看 30 天图表`}
+          aria-label={`${pairLabel} 30天稳健：正收益日 ${pct30}%，日均 ${percent(m30.meanDayPercent, 4)}，最长连负 ${m30.longestNegativeDays} 天，回撤 ${m30.maxDrawdownPercent.toFixed(3)}%${stdText ? `，年化波动 ${stdText}` : ''}，点击查看 30 天图表`}
           onClick={() => onOpenChart(row, 30)}
         >
           <strong>30d {pct30}% · 日均 {percent(m30.meanDayPercent, 4)}</strong>
           <small className="secondary">
-            {pct7 !== null ? `7d ${pct7}% · ` : ''}{pct3 !== null ? `3d ${pct3}% · ` : ''}连负 {m30.longestNegativeDays}天 · 回撤 {m30.maxDrawdownPercent.toFixed(3)}%
+            {pct7 !== null ? `7d ${pct7}% · ` : ''}{pct3 !== null ? `3d ${pct3}% · ` : ''}连负 {m30.longestNegativeDays}天 · 回撤 {m30.maxDrawdownPercent.toFixed(3)}%{stdText ? ` · ${stdText}` : ''}
           </small>
         </button>;
       }
@@ -202,7 +230,12 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     })(),
     annualized: <span className={scannerPolarity(annualized)} title="当前 8h 资金费差 × 3 × 365；按单腿等名义本金简单外推，未扣费用，不复利">{scannerPercent(annualized, 1)}</span>,
     volume: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="volume24h" now={now}/>,
-    openInterest: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="openInterest" now={now}/>,
+    openInterest: <div className="scanner-oi-cell">
+      <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="openInterest" now={now}/>
+      {oiFallback
+        ? <small className="scanner-oi-fallback-badge" title="该场所公开接口未披露持仓量，当前按 24h 成交额 ≥ 门槛核验">OI 未披露·按量核验</small>
+        : hasUnsupportedOiLeg ? <small className="secondary">含 OI 未披露场所</small> : null}
+    </div>,
     quote: isVar
       ? <div className="scanner-stack">
           <div title={row.long.exchange === VARIATIONAL_EXCHANGE_ID ? `Variational 参考标记价；点差 Base ${formatBps(varMeta!.varItem.spreadBaseBps)} / 1k ${formatBps(varMeta!.varItem.spread1kBps)} / 100k ${formatBps(varMeta!.varItem.spread100kBps)}` : String(row.buyPrice)}>

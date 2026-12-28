@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
 import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
+import { fundingRankingHttp } from '../../src/service/funding-ranking.ts';
 import { mobile, openPage, serve } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 import { browser } from './monitor-loading-fixture.mjs';
@@ -32,16 +33,24 @@ function buildLegRecords(now, dailyNetPercents, days = dailyNetPercents.length, 
 
 function stabilityPattern(kind) {
   if (kind === 'STEADY') {
-    // 27/30 positive (90%), 7d 6/7 (86%), max streak 1d, max drawdown 0.03%, daily mean ~+0.075%, 30d net ~+2.25%
-    return Array.from({ length: 30 }, (_, i) => (i === 5 || i === 15 || i === 25 ? -0.03 : 0.086));
+    // 27/30 positive (90%), 7d 6/7 (86%), max streak 1d, max drawdown 0.03%, stdAnn ~9.47% (<=10%), 30d net ~+1.395%
+    return Array.from({ length: 30 }, (_, i) => (i === 5 || i === 15 || i === 25 ? -0.03 : 0.055));
   }
   if (kind === 'CAP') {
-    // 26/30 positive (87%), 7d 6/7 (86%), max streak 3d (indices 10,11,12), drawdown ~0.075%, daily mean ~+0.0715%
+    // 26/30 positive (87%), 7d 6/7 (86%), max streak 3d (indices 10,11,12), drawdown ~0.075%, stdAnn ~9.69% (<=10%)
     return Array.from({ length: 30 }, (_, i) => {
       if (i === 10 || i === 11 || i === 12) return -0.025;
       if (i === 28) return -0.024;
-      return 0.086;
+      return 0.052;
     });
+  }
+  if (kind === 'VOLATILE') {
+    // 27/30 positive (90%), 7d 6/7 (86%), max streak 1d, drawdown 0.03%, BUT stdAnn > 15% (>10% curated cap)
+    return Array.from({ length: 30 }, (_, i) => (i === 5 || i === 15 || i === 25 ? -0.03 : (i % 2 === 0 ? 0.14 : 0.02)));
+  }
+  if (kind === 'MICRO') {
+    // Same steady funding as STEADY, but low FDV ($50M, rank 500) so curated default filters it out
+    return Array.from({ length: 30 }, (_, i) => (i === 5 || i === 15 || i === 25 ? -0.03 : 0.055));
   }
   if (kind === 'CHOPPY') {
     // 18/30 positive (60%), 4d neg streak, drawdown ~0.36%, 30d net > 0
@@ -55,9 +64,13 @@ function stabilityPattern(kind) {
   return Array.from({ length: 12 }, () => 0.09);
 }
 
-async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0 } = {}) {
+async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0, includeCuratedEdge = false } = {}) {
   let streamId = 'stability-fixture';
-  const bases = [...Array.from({ length: cold }, (_, i) => 'A' + i), 'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY'];
+  const bases = [
+    ...Array.from({ length: cold }, (_, i) => 'A' + i),
+    'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY',
+    ...(includeCuratedEdge ? ['MICRO', 'VOLATILE'] : []),
+  ];
   const venues = ['binance', 'bybit'];
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
   // The quote observation advances on every read. The published settlement
@@ -166,8 +179,36 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
     fullArchive: cold > 0,
     fundingHistory: scannerFundingHistory,
   });
+  const screenMeta = () => {
+    const liveNow = Date.now();
+    const fundamentals = Object.create(null);
+    const metrics = Object.create(null);
+    bases.forEach((base, idx) => {
+      fundamentals[base] = base === 'MICRO'
+        ? { coinId: 'micro-coin', name: 'Micro', marketCapRank: 500, fdvUsd: 50_000_000, marketCapUsd: 40_000_000, updatedAt: liveNow }
+        : { coinId: base.toLowerCase(), name: base, marketCapRank: idx + 1, fdvUsd: 5_000_000_000, marketCapUsd: 4_500_000_000, updatedAt: liveNow };
+      for (const exchange of venues) {
+        metrics[`${exchange}:${base}USDT`] = {
+          volume24hUsd: 8_000_000,
+          volume24hAt: liveNow,
+          openInterestUsd: 6_000_000,
+          openInterestAt: liveNow,
+          oiSupported: true,
+          source: 'metrics',
+        };
+      }
+    });
+    return {
+      schemaVersion: 1,
+      generatedAt: liveNow,
+      fundamentalsStatus: { ready: true, count: bases.length, error: null },
+      fundamentals,
+      metrics,
+    };
+  };
   const collector = {
     snapshot,
+    screenMeta,
     scannerData: input => scanner.read(input),
     marketMetrics: input => marketMetrics.read(input),
     fundingHistory: input => fundingHistory.read(input),
@@ -455,4 +496,100 @@ test('存在成交额筛选时暂闭30天稳健，表格30天稳健列回退实�
   const steadyRow = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'STEADY' }).first();
   await steadyRow.waitFor();
   await steadyRow.locator('[data-column="fundingStability30d"]').getByText(/90%/).waitFor();
+});
+
+test('精选默认过滤低FDV与高波动标的，切全市场后立即可见且双视口无溢出', async t => {
+  const { page } = await openStabilityWorkspace(t, { includeCuratedEdge: true });
+  const table = page.locator('.scanner-table-wrap');
+  const curatedBar = page.locator('.scanner-curated-bar');
+  await table.locator('tbody tr').filter({ hasText: 'STEADY' }).first().waitFor();
+  assert.equal(await curatedBar.getByRole('button', { name: '精选：高FDV低波强流动' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'MICRO' }).count(), 0);
+  assert.equal(await table.locator('tbody tr').filter({ hasText: 'VOLATILE' }).count(), 0);
+  assert.match(await table.locator('tbody tr').first().locator('[data-column="fdv"]').innerText(), /\$5\.0B|#\d+/);
+
+  await curatedBar.getByRole('button', { name: '全市场', exact: true }).click();
+  await table.locator('tbody tr').filter({ hasText: 'MICRO' }).first().waitFor();
+  await table.locator('tbody tr').filter({ hasText: 'VOLATILE' }).first().waitFor();
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `overflow at ${size.width}`);
+  }
+});
+
+test('资金费率排行默认精选排除低FDV与Kraken、标注Lighter按量核验，切全市场立即可见且双视口无溢出', async t => {
+  const { page } = await openStabilityWorkspace(t);
+  const now = Date.now();
+  const quotes = [
+    { exchange: 'binance', symbol: 'MICROUSDT', base: 'MICRO', quoteCurrency: 'USDT', assetClass: 'crypto', comparable: true, fundingRate: 0.008, fundingIntervalHours: 8, fundingAt: now, receivedAt: now, sourceTime: now, transport: 'ws' },
+    { exchange: 'kraken', symbol: 'PF_XBTUSD', base: 'BTC', quoteCurrency: 'USD', assetClass: 'crypto', comparable: true, fundingRate: 0.004, fundingIntervalHours: 8, fundingAt: now, receivedAt: now, sourceTime: now, transport: 'ws' },
+    { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', assetClass: 'crypto', comparable: true, fundingRate: 0.0009, fundingIntervalHours: 8, fundingAt: now, receivedAt: now, sourceTime: now, transport: 'ws' },
+    { exchange: 'lighter', symbol: 'ETH', base: 'ETH', quoteCurrency: 'USDC', assetClass: 'crypto', comparable: true, fundingRate: 0.0007, fundingIntervalHours: 8, fundingAt: now, receivedAt: now, sourceTime: now, transport: 'ws' },
+  ];
+  const rankingMod = fundingRankingHttp(
+    async () => ({
+      schemaVersion: 1, status: 'live', generatedAt: now,
+      coverage: { venues: 3, onlineVenues: 3, contracts: 4, eligible: 4, missing: 0, stale: 0 },
+      topAbsApr: 8.76,
+      rows: quotes.map(q => ({
+        exchange: q.exchange, exchangeName: q.exchange === 'binance' ? 'Binance' : q.exchange === 'kraken' ? 'Kraken' : 'Lighter',
+        symbol: q.symbol, quoteCurrency: q.quoteCurrency, fundingRate: q.fundingRate, intervalHours: 8,
+        rate8h: q.fundingRate, annualizedRate: q.fundingRate * 1095, sourceAt: now, receivedAt: now, transport: 'ws',
+      })),
+    }),
+    undefined,
+    {
+      liveQuotes: () => quotes,
+      exchanges: () => [
+        { id: 'binance', name: 'Binance', status: 'live' },
+        { id: 'kraken', name: 'Kraken', status: 'live' },
+        { id: 'lighter', name: 'Lighter', status: 'live' },
+      ],
+      screenMeta: () => ({
+        schemaVersion: 1,
+        generatedAt: now,
+        fundamentalsStatus: { ready: true, count: 3, error: null },
+        fundamentals: {
+          BTC: { coinId: 'bitcoin', name: 'Bitcoin', marketCapRank: 1, fdvUsd: 2e12, marketCapUsd: 1.9e12, updatedAt: now },
+          ETH: { coinId: 'ethereum', name: 'Ethereum', marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: now },
+          MICRO: { coinId: 'micro', name: 'Micro', marketCapRank: 800, fdvUsd: 20e6, marketCapUsd: 15e6, updatedAt: now },
+        },
+        metrics: {
+          'binance:MICROUSDT': { volume24hUsd: 20e6, volume24hAt: now, openInterestUsd: 10e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
+          'kraken:PF_XBTUSD': { volume24hUsd: 20e6, volume24hAt: now, openInterestUsd: 10e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
+          'binance:BTCUSDT': { volume24hUsd: 500e6, volume24hAt: now, openInterestUsd: 300e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
+          'lighter:ETH': { volume24hUsd: 9e6, volume24hAt: now, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
+        },
+      }),
+    },
+  );
+  await page.route('**/api/monitor/perpetual/funding-ranking*', async route => {
+    const reply = await rankingMod.routes[0].handle({
+      url: new URL(route.request().url()),
+      method: 'GET',
+      access: 'session',
+      sessionId: 'browser-test',
+      params: [],
+      signal: new AbortController().signal,
+      readJson: async () => ({}),
+      guardReply() {},
+    });
+    await route.fulfill({ status: reply.status, json: reply.body });
+  });
+
+  await page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('button', { name: '资金费率排行', exact: true }).click();
+  const region = page.getByRole('region', { name: '公开资金费率排行' });
+  await region.locator('tbody tr').filter({ hasText: 'BTCUSDT' }).first().waitFor();
+  assert.equal(await region.getByRole('button', { name: '精选：高FDV强流动', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).count(), 0);
+  assert.equal(await region.locator('tbody tr').filter({ hasText: 'PF_XBTUSD' }).count(), 0);
+  await region.locator('tbody tr').filter({ hasText: 'Lighter' }).getByText('OI 未披露 · 按量核验').waitFor();
+
+  await region.getByRole('button', { name: '全市场', exact: true }).click();
+  await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).first().waitFor();
+  await region.locator('tbody tr').filter({ hasText: 'PF_XBTUSD' }).first().waitFor();
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `funding-ranking overflow at ${size.width}`);
+  }
 });

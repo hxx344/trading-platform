@@ -70,7 +70,7 @@ test('超限、未知键和损坏的规则集在写入前拒绝', () => {
   assert.equal(dest.data.size, 0);
 });
 
-test('v5 显示列与 v2 稳健资金费偏好可完整导入导出，旧工作台脚本保持 8 键不变', () => {
+test('v5/v6 显示列与 v2/v3 稳健精选偏好可完整导入导出与迁移，旧工作台脚本保持 8 键不变', () => {
   const truthKey = prefix + '-truth:v1';
   const scannerKey = prefix + '-scanner:v1';
   const v2Truth = json({
@@ -92,12 +92,41 @@ test('v5 显示列与 v2 稳健资金费偏好可完整导入导出，旧工作�
   assert.equal(preview.length, 2);
   importPreferences(preview, false, dst);
   const importedTruth = JSON.parse(dst.data.get(truthKey));
-  assert.equal(importedTruth.version, 2);
+  assert.equal(importedTruth.version, 3);
   assert.equal(importedTruth.fundingStability.enabled, true);
   assert.equal(importedTruth.fundingStability.minPositiveRatio30d, 85);
   assert.equal(importedTruth.fundingStability.maxDrawdown30dPercent, 0.1);
+  assert.equal(importedTruth.minFdvUsd, null);
   const importedScanner = JSON.parse(dst.data.get(scannerKey));
-  assert.equal(importedScanner.version, 5);
-  assert.deepEqual(importedScanner.columns, ['pair', 'fundingStability30d']);
+  assert.equal(importedScanner.version, 6);
+  assert.deepEqual(importedScanner.columns, ['pair', 'fundingStability30d', 'fdv']);
   assert.equal(workbenchPreferenceScript.includes(truthKey), false);
+
+  const v3Truth = json({
+    version: 3,
+    targetNotional: 20_000,
+    activePreset: 'curated-high-fdv-low-vol',
+    excludeDelisting: true,
+    minFdvUsd: 1_000_000_000,
+    maxMarketCapRank: 100,
+    minWeakVolume24hUsd: 5_000_000,
+    minWeakOiUsd: 5_000_000,
+    allowUnsupportedOiByVolume: true,
+    fundingStability: {
+      enabled: true, minPositiveRatio30d: 80, minPositiveRatio7d: 70,
+      maxLongestNegativeDays30d: 2, maxDrawdown30dPercent: 0.15,
+      maxStdAnnPercent: 10, allowVarSampled: true,
+      requirePositiveNet30d: true, requirePositiveNet7d: true, requirePositiveCurrent8h: true,
+    },
+  });
+  const v6Scanner = json({ version: 6, categories: ['crypto'], columns: ['pair', 'fdv', 'fundingStability30d'], groupByBase: true });
+  const dst2 = store();
+  importPreferences(previewPreferences(exportPreferences(store({ [truthKey]: v3Truth, [scannerKey]: v6Scanner })), dst2), false, dst2);
+  const rtTruth = JSON.parse(dst2.data.get(truthKey));
+  assert.equal(rtTruth.version, 3);
+  assert.equal(rtTruth.activePreset, 'curated-high-fdv-low-vol');
+  assert.equal(rtTruth.minFdvUsd, 1_000_000_000);
+  assert.equal(rtTruth.fundingStability.maxStdAnnPercent, 10);
+  assert.equal(rtTruth.fundingStability.allowVarSampled, true);
+  assert.equal(JSON.parse(dst2.data.get(scannerKey)).version, 6);
 });

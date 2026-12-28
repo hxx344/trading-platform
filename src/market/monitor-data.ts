@@ -62,7 +62,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
   const funding = createPerpetualFundingReader({ clock: now, fetchImpl: fundingFetch, requestSpacingMs: 350, wideHistory: true });
   const price = createPerpetualPriceReader({ ...source(options.priceHistory?.fetchImpl), requestSpacingMs: 350 });
   const aux = options.quality;
-  const fundamentals = aux?.fundamentals ?? createFundamentalsClient({ ...source(aux?.fetchImpl), ...perpetualQualityEnv(env, log) });
+  const fundamentals = aux?.fundamentals ?? createFundamentalsClient({ ...source(aux?.fetchImpl), ...perpetualQualityEnv(env, log), syncTopMarkets: true });
   let execution: ReturnType<typeof createPerpetualExecutionService> | null = null;
 
   function roundTime(input: unknown): number {

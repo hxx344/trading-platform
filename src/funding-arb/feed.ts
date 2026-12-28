@@ -9,6 +9,8 @@ import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { RenderPendingAlerts } from '../service/feishu.ts';
 import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
+import { DOLLAR_METRIC_CURRENCIES } from '../vendor/perpetual-curated.ts';
+import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetric, type PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
 import { fundingBackfill } from './backfill.ts';
 import { projectBasis } from './basis.ts';
 import type { PerpetualFundingProgress } from '../vendor/perpetual-funding-history-service.mjs';
@@ -83,12 +85,14 @@ import {
   type FundingArbDetailView,
   type FundingArbEconomicsParams,
   type FundingArbExecMode,
+  type FundingArbFundamentalsStatus,
   type FundingArbHours,
   type FundingArbKpiSummary,
   type FundingArbMarketSnapshot,
   type FundingArbOpportunityRow,
   type FundingArbPaybackBasis,
   type FundingArbRefreshResult,
+  type FundingArbRowFundamentals,
   type FundingArbStateQuery,
   type FundingArbStateView,
   type FundingArbStrategyParams,
@@ -144,10 +148,14 @@ export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader 
     expected?: string,
     listedAt?: number | null,
   ) => Promise<{ time: number; rate: number }[]>;
-  /** 可选：零网络同步读取内存中的 CoinGecko 估值缓存（市值 / FDV）。 */
-  peekFundamentals?: (base: string) => { marketCapUsd: number | null; fdvUsd: number | null; updatedAt: number | null } | null;
+  /** 可选：零网络同步读取内存中的 CoinGecko 估值缓存（市值 / FDV / 排名）。 */
+  peekFundamentals?: (base: string) => { marketCapRank?: number | null; marketCapUsd: number | null; fdvUsd: number | null; updatedAt: number | null } | null;
+  fundamentalsStatus?: () => FundingArbFundamentalsStatus;
   fundamentalsExpiresAt?: (base: string) => number | null;
   fundamentalsRevision?: () => number;
+  /** 可选：零网络同步读取内存中的全市场流动性指标缓存（含 cache + standby）。 */
+  peekAllMetrics?: () => PerpetualMarketMetricsReport;
+  metricsRevision?: () => number;
 }
 
 export interface FundingArbFeedOptions {
@@ -466,8 +474,98 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     return next;
   }
 
-  function attachLiquidity(row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number) {
-    row.liquidity = liquidity.pair(long, short, notional);
+  function attachLiquidity(
+    row: FundingArbOpportunityRow,
+    long: FundingArbVenueLeg,
+    short: FundingArbVenueLeg,
+    notional: number,
+    lookupLeg?: (leg: FundingArbVenueLeg) => { volume24hUsd: number | null; openInterestUsd: number | null },
+  ) {
+    if (!lookupLeg) {
+      row.liquidity = liquidity.pair(long, short, notional);
+      return;
+    }
+    const a = lookupLeg(long), b = lookupLeg(short);
+    const minVolume = a.volume24hUsd === null || b.volume24hUsd === null ? null : Math.min(a.volume24hUsd, b.volume24hUsd);
+    row.liquidity = {
+      longVolume24hUsd: a.volume24hUsd,
+      shortVolume24hUsd: b.volume24hUsd,
+      longOpenInterestUsd: a.openInterestUsd,
+      shortOpenInterestUsd: b.openInterestUsd,
+      notionalPctOfVolume: minVolume !== null && minVolume > 0 ? Math.round(notional / minVolume * 10_000) / 100 : null,
+    };
+  }
+
+  function makeZeroNetworkLookups(
+    perp: FundingArbPerpetualReader | null | undefined,
+    perpRunning: boolean,
+    trSnap: FundingArbExternalMarketMetricsSnapshot | null,
+    ts: number,
+    onFundExpiry?: (edge: number) => void,
+    onMetricExpiry?: (edge: number) => void,
+  ) {
+    const peekedLegs = perpRunning ? (perp?.peekAllMetrics?.()?.legs ?? null) : null;
+    const readPeekedDollar = (metric: PerpetualMarketMetric | undefined): number | null => {
+      if (!metric || metric.value === null || !Number.isFinite(metric.value) || metric.value < 0) return null;
+      if (!metric.currency || !DOLLAR_METRIC_CURRENCIES.has(metric.currency.toUpperCase())) return null;
+      const at = metric.observedAt;
+      if (at === null || !Number.isFinite(at)) return null;
+      if (at > ts + 5_000) {
+        onMetricExpiry?.(at - 5_001);
+        return null;
+      }
+      if (ts - at > PERPETUAL_MARKET_METRICS_STALE_MS) return null;
+      onMetricExpiry?.(at + PERPETUAL_MARKET_METRICS_STALE_MS);
+      return metric.value;
+    };
+
+    const lookupFundamentals = (symbol: string, category: 'crypto' | 'equity'): FundingArbRowFundamentals | null => {
+      if (category !== 'crypto') return null;
+      const base = symbol.toUpperCase();
+      const cg = perpRunning ? (perp?.peekFundamentals?.(base) ?? null) : null;
+      if (cg) {
+        const exp = perp?.fundamentalsExpiresAt?.(base) ?? null;
+        if (exp !== null && Number.isFinite(exp) && exp >= ts) onFundExpiry?.(exp);
+      }
+      const tr = trSnap?.byBase.get(base) ?? null;
+      const marketCapRank = typeof cg?.marketCapRank === 'number' && Number.isSafeInteger(cg.marketCapRank) && cg.marketCapRank > 0
+        ? cg.marketCapRank : null;
+      const fdvUsd = cg?.fdvUsd ?? tr?.fdvUsd ?? null;
+      const marketCapUsd = cg?.marketCapUsd ?? tr?.marketCapUsd ?? null;
+      const updatedAt = cg?.updatedAt ?? null;
+      if (marketCapRank === null && fdvUsd === null && marketCapUsd === null) return null;
+      return { marketCapRank, fdvUsd, marketCapUsd, updatedAt };
+    };
+
+    const lookupLegLiquidity = (leg: FundingArbVenueLeg): { volume24hUsd: number | null; openInterestUsd: number | null } => {
+      const cached = liquidity.leg(leg);
+      let volume24hUsd = cached.volume24hUsd;
+      let openInterestUsd = cached.openInterestUsd;
+      if ((volume24hUsd === null || openInterestUsd === null)
+        && peekedLegs && leg.venue !== 'variational' && !isSyntheticSpotVenue(leg.venue)) {
+        const row = peekedLegs[`${leg.venue}:${leg.contractSymbol}`];
+        if (row && row.exchange === leg.venue && row.symbol === leg.contractSymbol) {
+          if (volume24hUsd === null) volume24hUsd = readPeekedDollar(row.volume24h);
+          if (openInterestUsd === null) openInterestUsd = readPeekedDollar(row.openInterest);
+        }
+      }
+      if ((volume24hUsd === null || openInterestUsd === null)
+        && trSnap && leg.category === 'crypto' && DOLLAR_METRIC_CURRENCIES.has(leg.quoteCurrency.toUpperCase())) {
+        const base = (leg.monitorBase || leg.symbol || '').toUpperCase();
+        const tr = base ? (trSnap.byBase.get(base) ?? null) : null;
+        if (tr) {
+          if (openInterestUsd === null && tr.venueOiUsd && Number.isFinite(tr.venueOiUsd[leg.venue])) {
+            openInterestUsd = tr.venueOiUsd[leg.venue]!;
+          }
+          if (volume24hUsd === null && tr.venueVolume24hUsd && Number.isFinite(tr.venueVolume24hUsd[leg.venue])) {
+            volume24hUsd = tr.venueVolume24hUsd[leg.venue]!;
+          }
+        }
+      }
+      return { volume24hUsd, openInterestUsd };
+    };
+
+    return { lookupFundamentals, lookupLegLiquidity };
   }
 
   function persistSnapshotBuckets(snapshot: FundingArbMarketSnapshot): number {
@@ -836,10 +934,19 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     }
     const rawSnapshot = viewSnapshot();
     const progress = rawSnapshot.monitorSource === 'monitor' && perpRunning ? perp?.fundingProgress?.() ?? null : null;
-    const canCache = !progress && (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function');
+    const canCache = !progress
+      && (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function')
+      && (!perp?.peekFundamentals || typeof perp.fundamentalsRevision === 'function')
+      && (!perp?.peekAllMetrics || typeof perp.metricsRevision === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
-    const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${query.strategy ?? 'all'}|${query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage}|${query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct}|${query.stakedHypeAprPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct}|${query.adlSplitMinUsd ?? FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
-    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    const fundRev = perpRunning ? (perp?.fundamentalsRevision?.() ?? 0) : 0;
+    const metricsRev = perpRunning ? (perp?.metricsRevision?.() ?? 0) : 0;
+    const trSnap = options.tokenRegimeMetrics?.(ts) ?? null;
+    const trRev = trSnap ? trSnap.revision : 0;
+    const venuesKey = query.venues?.join(',') ?? '';
+    const excludeVenuesKey = query.excludeVenues?.join(',') ?? '';
+    const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${venuesKey}|${excludeVenuesKey}|${query.minFdvUsd ?? ''}|${query.maxRank ?? ''}|${query.minVolume24hUsd ?? ''}|${query.minOiUsd ?? ''}|${query.allowUnsupportedOiByVolume ? 1 : 0}|${query.maxStdAnnPct ?? ''}|${query.excludeFlipped ? 1 : 0}|${query.strategy ?? 'all'}|${query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage}|${query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct}|${query.stakedHypeAprPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct}|${query.adlSplitMinUsd ?? FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${fundRev}|${metricsRev}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     // 未开归档进度（无实时进度变化）且在精确有效窗口内命中不可变缓存视图，使重复 GET 跳过全市场计算与 JSON 序列化。
     if (
       canCache
@@ -881,6 +988,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const SAMPLED_STALE_MS = 30 * 60_000;
     let sampledValidUntil = Infinity;
+    let fundamentalsValidUntil = Infinity;
+    let metricsValidUntil = Infinity;
     const boundSampled = (latestAt: number) => {
       if (!Number.isFinite(latestAt) || latestAt <= 0) return;
       let edge: number | null = null;
@@ -888,6 +997,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       else if (latestAt > ts + 5_000) edge = latestAt - 5_001;
       if (edge !== null && edge >= ts && edge < sampledValidUntil) sampledValidUntil = edge;
     };
+    const { lookupFundamentals, lookupLegLiquidity } = makeZeroNetworkLookups(
+      perp,
+      perpRunning,
+      trSnap,
+      ts,
+      edge => { if (edge >= ts && edge < fundamentalsValidUntil) fundamentalsValidUntil = edge; },
+      edge => { if (edge >= ts && edge < metricsValidUntil) metricsValidUntil = edge; },
+    );
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) => {
       const stability = store.pairStability(assetKey, longVenue, shortVenue, window, ts);
       if (stability) boundSampled(stability.latestAt);
@@ -907,6 +1024,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       lookupStability,
       lookupSettled,
       lookupSettledStatus,
+      lookupFundamentals,
+      lookupLegLiquidity,
       watchlistMap,
     });
     const { totalFiltered, totalPages, rows, multiVenueAssets, totalCandidatePairs, highStabilityPairs, strongGapPairs, bestPair } = evaluated;
@@ -918,7 +1037,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
       if (!a || !b) continue;
       attachReturns(row, a, b, query.window, query.varTier, ts, boundSampled);
-      attachLiquidity(row, a, b, query.notional);
+      attachLiquidity(row, a, b, query.notional, lookupLegLiquidity);
       if (index < LIQUIDITY_PAGE_ROWS) liquidityLegs.push(a, b);
     }
     if (viewOpts?.touch) triggerDepthProbes(rows, snapshot, query);
@@ -953,6 +1072,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     };
 
     const historyMeta = store.meta();
+    const perpFundStatus = perpRunning ? perp?.fundamentalsStatus?.() : undefined;
+    const fundamentalsStatus: FundingArbFundamentalsStatus = perpFundStatus
+      ? (perpFundStatus.ready ? perpFundStatus : {
+          ready: (trSnap?.byBase.size ?? 0) > 0,
+          count: Math.max(perpFundStatus.count, trSnap?.byBase.size ?? 0),
+          error: perpFundStatus.error,
+        })
+      : { ready: (trSnap?.byBase.size ?? 0) > 0, count: trSnap?.byBase.size ?? 0, error: null };
     const built = markImmutableView<FundingArbStateView>({
       generatedAt: ts,
       capturedAt: snapshot.capturedAt,
@@ -961,6 +1088,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       varSource: snapshot.varSource,
       venues: snapshot.venues,
       historyMeta,
+      fundamentalsStatus,
       kpi,
       query: { ...query, page: Math.max(1, Math.min(totalPages, query.page)) },
       tracking: store.trackingReport(),
@@ -974,12 +1102,17 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     });
     if (canCache) {
       const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;
+      const trValidUntil = trSnap && Number.isFinite(trSnap.validUntil) && trSnap.validUntil >= ts
+        ? trSnap.validUntil : Infinity;
       const validUntil = Math.min(
         snapshotExpiryAt(rawSnapshot, ts, query.holdingHours),
         sampledValidUntil,
         history.earliestExpiryAt(ts),
         depth.earliestExpiryAt(ts),
         liquidity.earliestExpiryAt(ts),
+        fundamentalsValidUntil,
+        metricsValidUntil,
+        trValidUntil,
         nextBucket,
       );
       cachedStateView = { key: cacheKey, snapshot: rawSnapshot, evalTs: ts, validUntil, view: built };
@@ -1000,9 +1133,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const perpRunning = Boolean(perp?.running());
     const rawSnapshot = readOnlyMultiLegSnapshot();
     const canCache = (!perp?.fundingArchive || typeof perp.fundingArchiveVersion === 'function')
-      && (!perp?.peekFundamentals || typeof perp.fundamentalsRevision === 'function');
+      && (!perp?.peekFundamentals || typeof perp.fundamentalsRevision === 'function')
+      && (!perp?.peekAllMetrics || typeof perp.metricsRevision === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
     const fundRev = perpRunning ? (perp?.fundamentalsRevision?.() ?? 0) : 0;
+    const metricsRev = perpRunning ? (perp?.metricsRevision?.() ?? 0) : 0;
     const liqRev = liquidity.revision();
     const rawCx = options.crossExCatalog?.() ?? null;
     const freshCx = rawCx && rawCx.at <= ts + 5_000 && ts - rawCx.at <= CROSSEX_CATALOG_STALE_MS ? rawCx : null;
@@ -1013,7 +1148,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const { screen, sort, page, pageSize, ...solveQuery } = query;
     const queryKey = JSON.stringify(solveQuery);
     const pageKey = `${screen}|${sort}|${page}|${pageSize}`;
-    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${metricsRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     if (canCache) {
       const hit = cachedMultiLegViews.get(cacheKey);
       if (hit && hit.snapshot === rawSnapshot && ts >= hit.evalTs && ts <= hit.validUntil) {
@@ -1031,6 +1166,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const SAMPLED_STALE_MS = 30 * 60_000;
     let sampledValidUntil = Infinity;
     let fundamentalsValidUntil = Infinity;
+    let metricsValidUntil = Infinity;
     const boundSampled = (latestAt: number) => {
       if (!Number.isFinite(latestAt) || latestAt <= 0) return;
       let edge: number | null = null;
@@ -1038,6 +1174,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       else if (latestAt > ts + 5_000) edge = latestAt - 5_001;
       if (edge !== null && edge >= ts && edge < sampledValidUntil) sampledValidUntil = edge;
     };
+    const { lookupFundamentals, lookupLegLiquidity } = makeZeroNetworkLookups(
+      perp,
+      perpRunning,
+      trSnap,
+      ts,
+      edge => { if (edge >= ts && edge < fundamentalsValidUntil) fundamentalsValidUntil = edge; },
+      edge => { if (edge >= ts && edge < metricsValidUntil) metricsValidUntil = edge; },
+    );
 
     const getLegSeries = (assetKey: string, venue: FundingArbVenueId) => {
       const leg = snapshot.byAsset.get(assetKey)?.find(item => item.venue === venue);
@@ -1072,22 +1216,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     ): MultiLegAssetMetricsHint | null => {
       if (category !== 'crypto') return null;
       const base = symbol.toUpperCase();
-      const cg = perpRunning ? (perp?.peekFundamentals?.(base) ?? null) : null;
-      if (cg) {
-        const exp = perp?.fundamentalsExpiresAt?.(base) ?? null;
-        if (exp !== null && Number.isFinite(exp) && exp >= ts && exp < fundamentalsValidUntil) {
-          fundamentalsValidUntil = exp;
-        }
-      }
+      const fund = lookupFundamentals(base, category);
       const tr = trSnap?.byBase.get(base) ?? null;
-      const fdvUsd = cg?.fdvUsd ?? tr?.fdvUsd ?? null;
-      const marketCapUsd = cg?.marketCapUsd ?? tr?.marketCapUsd ?? null;
+      const marketCapRank = fund?.marketCapRank ?? null;
+      const fdvUsd = fund?.fdvUsd ?? null;
+      const marketCapUsd = fund?.marketCapUsd ?? null;
       const totalOiUsd = tr?.totalOiUsd ?? null;
       const totalVolume24hUsd = tr?.totalVolume24hUsd ?? null;
       const venueOiUsd = tr?.venueOiUsd ?? null;
       const venueVolume24hUsd = tr?.venueVolume24hUsd ?? null;
       if (
-        fdvUsd === null
+        marketCapRank === null
+        && fdvUsd === null
         && marketCapUsd === null
         && totalOiUsd === null
         && totalVolume24hUsd === null
@@ -1096,26 +1236,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       ) {
         return null;
       }
-      return { fdvUsd, marketCapUsd, totalOiUsd, totalVolume24hUsd, venueOiUsd, venueVolume24hUsd };
-    };
-
-    const lookupLegLiquidity = (leg: FundingArbVenueLeg) => {
-      const cached = liquidity.leg(leg);
-      let openInterestUsd = cached.openInterestUsd;
-      let volume24hUsd = cached.volume24hUsd;
-      if ((openInterestUsd === null || volume24hUsd === null) && trSnap && parseAssetKey(leg.assetKey)?.category === 'crypto') {
-        const base = (leg.monitorBase || parseAssetKey(leg.assetKey)?.symbol || '').toUpperCase();
-        const tr = base ? (trSnap.byBase.get(base) ?? null) : null;
-        if (tr) {
-          if (openInterestUsd === null && tr.venueOiUsd && Number.isFinite(tr.venueOiUsd[leg.venue])) {
-            openInterestUsd = tr.venueOiUsd[leg.venue]!;
-          }
-          if (volume24hUsd === null && tr.venueVolume24hUsd && Number.isFinite(tr.venueVolume24hUsd[leg.venue])) {
-            volume24hUsd = tr.venueVolume24hUsd[leg.venue]!;
-          }
-        }
-      }
-      return { openInterestUsd, volume24hUsd };
+      return { marketCapRank, fdvUsd, marketCapUsd, totalOiUsd, totalVolume24hUsd, venueOiUsd, venueVolume24hUsd };
     };
 
     const solver = options.multiLegSolver ?? solveMultiLegCandidates;
@@ -1151,6 +1272,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         history.earliestExpiryAt(ts),
         liquidity.earliestExpiryAt(ts),
         fundamentalsValidUntil,
+        metricsValidUntil,
         cxValidUntil,
         trValidUntil,
         nextBucket,
@@ -1360,6 +1482,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         store.pairStability(ak, lv, sv, w, settledTs);
       const lookupSettled = history.lookup(settledTs);
       const lookupSettledStatus = history.status(settledTs);
+      const detailPerp = options.perpetual?.();
+      const detailPerpRunning = Boolean(detailPerp?.running());
+      const detailTrSnap = options.tokenRegimeMetrics?.(settledTs) ?? null;
+      const detailLookups = makeZeroNetworkLookups(detailPerp, detailPerpRunning, detailTrSnap, settledTs);
       const selectedPair = agedLong && agedShort
         ? buildOpportunityRow(agedLong, agedShort, postAssetLegs.length, {
             ...detailOpts, ...strategyParams, now: settledTs, lookupDepth: depth.lookup,
@@ -1370,13 +1496,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             lookupStability: lookupStabilitySettled,
             lookupSettled,
             lookupSettledStatus,
+            lookupFundamentals: detailLookups.lookupFundamentals,
+            lookupLegLiquidity: detailLookups.lookupLegLiquidity,
             watchedId: postWatchlistMap.get(`${parsed.assetKey}\0${agedLong.venue}\0${agedShort.venue}`) ?? null,
           })
         : null;
 
       if (selectedPair && agedLong && agedShort) {
         attachReturns(selectedPair, agedLong, agedShort, window, varTier, settledTs);
-        attachLiquidity(selectedPair, agedLong, agedShort, notional);
+        attachLiquidity(selectedPair, agedLong, agedShort, notional, detailLookups.lookupLegLiquidity);
       }
 
       // 策略 5A：大额空头（默认名义 >= $50,000）且 HL 与 Lighter 均有可用流动性时，输出 50/50 双所空单抗 ADL 分仓方案

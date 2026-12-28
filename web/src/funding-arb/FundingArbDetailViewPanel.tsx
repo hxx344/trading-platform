@@ -364,9 +364,9 @@ export function FundingArbDetailViewPanel({
           </label>
 
           <div className="funding-arb-seg" role="group" aria-label="历史曲线时间窗">
-            {([24, 72, 168] as const).map(h => (
+            {([24, 72, 168, 720] as const).map(h => (
               <button key={h} type="button" aria-pressed={hours === h} onClick={() => setHours(h)}>
-                {h === 24 ? '24h' : h === 72 ? '3d' : '7d'}
+                {h === 24 ? '24h' : h === 72 ? '3d' : h === 168 ? '7d' : '30d'}
               </button>
             ))}
           </div>
@@ -423,11 +423,14 @@ export function FundingArbDetailViewPanel({
                 ) : null}
                 <span className="funding-arb-kpi-sub">
                   {pair.stability?.sufficient ? `${stabilitySourceText(pair)} ` : null}
+                  {detail.window === '30d' && pair.stability?.source === 'sampled' ? (
+                    <span className="funding-arb-badge info">7d采样</span>
+                  ) : null}
                   <span className={`funding-arb-badge ${stabilityGradeTone(pair.stability?.grade)}`}>
                     {stabilityLabel(pair)}
                   </span>
                   {pair.stability
-                    ? ` · 同向 ${pair.stability.sameDirPct !== null ? `${pair.stability.sameDirPct.toFixed(0)}%` : '—'} · 翻转 ${pair.stability.flips} 次`
+                    ? `${pair.stability.stdDiff != null ? ` · σ ${(pair.stability.stdDiff * 100).toFixed(1)}%` : ''} · 同向 ${pair.stability.sameDirPct !== null ? `${pair.stability.sameDirPct.toFixed(0)}%` : '—'} · 翻转 ${pair.stability.flips} 次`
                     : null}
                 </span>
               </div>

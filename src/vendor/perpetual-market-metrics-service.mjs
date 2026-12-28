@@ -53,7 +53,7 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
   let standby = new Map();
   const cooldown = { key: '@metrics:host-cooldowns', dirty: false, storageRetryAt: 0 };
   const lastWarm = new Map();
-  let warmOrder = 0;
+  let warmOrder = 0, metricsRev = 0;
   const current = entry => (cache.get(entry.key) ?? standby.get(entry.key)) === entry;
   let running = false, initialized = false, timer, collection, cacheWake, storageError = '';
   function savedEntry(raw) {
@@ -296,6 +296,7 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
           volume24h: retain(entry.value.volume24h, volume24h), openInterest: retain(entry.value.openInterest, openInterest), error: hasFresh ? '' : '本合约暂未取得有效指标' };
         entry.readerState = sanitizePerpetualMetricsReaderState(result?.readerState, market, completed) ?? entry.readerState;
         entry.retryAt = completed + PERPETUAL_MARKET_METRICS_REFRESH_MS; entry.failures = 0;
+        metricsRev++;
         holdHost(host, reader.retryAt?.(market)); persist(entry);
         if (!cacheHit || cachedOnly) wakeCached();
       }).catch(error => {
@@ -323,8 +324,23 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
   }
   return {
     start() { if (running) return; initialize(); running = true; timer = setInterval(() => { void collect(); }, intervalMs); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
-    async stop() { running = false; clearInterval(timer); clearTimeout(cacheWake); cacheWake = undefined; for (const entry of cache.values()) entry.controller?.abort(); for (const entry of standby.values()) entry.controller?.abort(); standby.clear(); lastWarm.clear(); reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of dirtyEntries) flush(entry, true); },
+    async stop() { running = false; clearInterval(timer); clearTimeout(cacheWake); cacheWake = undefined; for (const entry of cache.values()) entry.controller?.abort(); for (const entry of standby.values()) entry.controller?.abort(); standby.clear(); lastWarm.clear(); metricsRev++; reader.stop?.(); await Promise.allSettled([...jobs]); for (const entry of dirtyEntries) flush(entry, true); },
     collect, warm,
+    /** Pure in-memory full snapshot of valid cached + standby readings (zero network, zero registration side-effects). */
+    peekAll() {
+      const now = clock();
+      const legs = Object.create(null);
+      const visit = entry => {
+        if (!entry || entry.key in legs) return;
+        if (entry.value.volume24h.value === null && entry.value.openInterest.value === null) return;
+        if (!catalogFor(entry)) return;
+        legs[entry.key] = structuredClone(entry.value);
+      };
+      for (const entry of cache.values()) visit(entry);
+      for (const entry of standby.values()) visit(entry);
+      return { schemaVersion: 1, generatedAt: now, legs };
+    },
+    revision: () => metricsRev,
     read(input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid();
       const hasPairs = Object.hasOwn(input, 'pairs') && input.pairs !== undefined;

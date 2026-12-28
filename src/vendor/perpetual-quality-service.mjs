@@ -181,6 +181,6 @@ export function createPerpetualQualityService({ getSnapshot, store, clock = Date
     },
     // Testable collector operations also power the timers; no alternate implementation.
     collectSample, collectFundamentals, collectPositioning,
-    metrics: () => ({ ...history.metrics(), watchedPairs: watches.size, positioningCache: positioning.size, restoring, metadataRetryAt, auxiliaryDeferredAt, error: historyError || metadataError }),
+    metrics: () => ({ ...history.metrics(), watchedPairs: watches.size, positioningCache: positioning.size, restoring, metadataRetryAt, auxiliaryDeferredAt, metadataError, error: historyError || metadataError }),
   };
 }

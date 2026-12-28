@@ -619,14 +619,19 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     const multiLegTab = tabs.getByRole('button', { name: '多腿求解' });
     assert.equal(multiLegRequests.length, 0);
 
-    // 切入「多腿求解」页签
+    // 切入「多腿求解」页签：默认开启「精选：高FDV低波强流动」（仅加密类，过滤股票 KORU+AAPL）
     await multiLegTab.click();
     const region = page.getByRole('region', { name: '原生跨所 4/6/8 腿资金费率套利求解器' });
     await region.waitFor();
     assert.ok(multiLegRequests.length >= 1);
-
-    // KPI 4 格摘要渲染核对
+    const mlPreset = region.getByRole('group', { name: '多腿精选与全市场切换' });
+    assert.equal(await mlPreset.getByRole('button', { name: '精选：高FDV低波强流动', exact: true }).getAttribute('aria-pressed'), 'true');
     const kpi = region.getByLabel('多腿求解 KPI 摘要');
+    assert.match(await kpi.innerText(), /1 \/ 3[\s\S]*4腿 1 · 6腿 1 · 8腿 1/);
+
+    // 一键切「全市场」后展示完整 4 组候选（含股票 KORU + AAPL）
+    await mlPreset.getByRole('button', { name: '全市场', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.funding-arb-ml-table tbody tr').length === 4);
     assert.match(await kpi.innerText(), /2 \/ 4[\s\S]*4腿 2 · 6腿 1 · 8腿 1[\s\S]*最高保守净额[\s\S]*\+48\.58 U[\s\S]*62\.4% · 5\.49×/);
     await region.getByText('已限时截断').waitFor();
 
@@ -840,6 +845,7 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
 
     const region = page.getByRole('region', { name: '原生跨所 4/6/8 腿资金费率套利求解器' });
     await region.waitFor();
+    await region.getByRole('group', { name: '多腿精选与全市场切换' }).getByRole('button', { name: '全市场', exact: true }).click();
     await region.getByRole('group', { name: '多腿统计窗口' }).getByRole('button', { name: '24h' }).click();
 
     const table = region.getByRole('table', { name: '多腿资金费套利组合排行榜' });
@@ -952,7 +958,7 @@ describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, 
     await page.clock.fastForward(8_500);
     await page.waitForFunction(() => {
       const tbl = document.querySelector('.funding-arb-ml-table');
-      return Boolean(tbl) && !tbl.textContent?.includes('+88.6%') && tbl.querySelectorAll('tbody tr').length === 3;
+      return Boolean(tbl) && !tbl.textContent?.includes('+88.6%') && tbl.querySelectorAll('tbody tr').length === 2;
     });
     assert.ok(multiLegRequests.length > beforeResumePoll, '收起详情后应恢复 8s 自动轮询并更新列表');
   });

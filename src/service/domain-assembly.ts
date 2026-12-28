@@ -191,6 +191,9 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       monitor = openMonitor(config.monitor, dir, {
         ...(monitorFetch ? { fetchImpl: monitorFetch } : {}),
         fundingArchive: fundingArbEnabled,
+        perpetualOptions: {
+          tokenRegimeMetrics: at => refs.tokenRegime?.peekMarketMetrics(at) ?? null,
+        },
         variationalSession: venues.variationalSession,
         variationalFetch: venues.varFetch,
         okxLedger: asset ?? undefined,

@@ -24,5 +24,11 @@ export function monitorModules(
   }, { owner: 'executor', capabilities: {
     state: 'required', enabled: 'required', readSnapshot: 'optional',
   } }, { state: views.state, enabled: views.enabled, readSnapshot: readFundingRanking });
-  return { monitor, fundingRanking: { http: fundingRankingHttp(readSnapshot, { state, enabled }) } };
+  const perp = runtime.perpetual;
+  const live = {
+    liveQuotes: () => perp.liveQuotes(),
+    screenMeta: () => perp.screenMeta(),
+    exchanges: () => perp.snapshot().exchanges,
+  };
+  return { monitor, fundingRanking: { http: fundingRankingHttp(readSnapshot, { state, enabled }, live) } };
 }

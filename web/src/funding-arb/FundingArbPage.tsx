@@ -31,6 +31,7 @@ import type {
 import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_BASIS_LABEL as BASIS_LABEL,
+  FUNDING_ARB_CURATED_EXCLUDE_VENUES,
   FUNDING_ARB_VENUES,
 } from '../../../src/funding-arb/types.ts';
 import { api, ApiError } from '../api.ts';
@@ -48,7 +49,9 @@ import {
   type PendingLegs,
 } from './FundingArbShared.tsx';
 import {
+  applyFundingArbPreset,
   buildFundingArbStatePath,
+  CURATED_FUNDING_ARB_QUERY,
   draftFromOpportunity,
   draftFromWatchlistRecord,
   fmtAge,
@@ -58,8 +61,10 @@ import {
   fmtCountdown,
   fmtDateTime,
   fmtDays,
+  fmtFundamentalsLabel,
   fmtInterval,
   fmtPctDirect,
+  fmtStdAnnPct,
   FUNDING_ARB_POLL_MS,
   FUNDING_ARB_READ_TIMEOUT_MS,
   FUNDING_ARB_REFRESH_PATH,
@@ -68,7 +73,7 @@ import {
   fundingArbDetailHash,
   fundingArbNativeHref,
   isCoreFundingArbVenueId,
-  isSyntheticSpotVenue,
+  isCuratedFundingArbPreset,
   loadFundingArbPrefs,
   loadFundingArbSection,
   parseFundingArbNumberFilter,
@@ -151,13 +156,24 @@ function StrategySummaryLine({ row }: { row: FundingArbOpportunityRow }) {
 /** 两腿 24h 成交量与持仓量。只有当页前列、自选与详情会读取，其余行留空。 */
 function LiquidityLine({ row }: { row: FundingArbOpportunityRow }) {
   const l = row.liquidity;
-  if (!l || [l.longVolume24hUsd, l.shortVolume24hUsd, l.longOpenInterestUsd, l.shortOpenInterestUsd].every(v => v === null)) return null;
+  const meta = row.liquidityMeta;
+  if (!l || [l.longVolume24hUsd, l.shortVolume24hUsd, l.longOpenInterestUsd, l.shortOpenInterestUsd].every(v => v === null)) {
+    return meta?.passedByVolumeFallback
+      ? <span className="funding-arb-badge info">OI 未披露·按量核验</span>
+      : null;
+  }
   const thin = l.notionalPctOfVolume !== null && l.notionalPctOfVolume > 1;
+  const fmtLegOi = (val: number | null, supported: boolean | undefined) => (
+    val !== null ? fmtCompactUsd(val) : (supported === false ? '未披露' : '—')
+  );
   return (
     <>
       <span className="funding-arb-cell-sub">
-        24h 量 {fmtCompactUsd(l.longVolume24hUsd)} / {fmtCompactUsd(l.shortVolume24hUsd)} · OI {fmtCompactUsd(l.longOpenInterestUsd)} / {fmtCompactUsd(l.shortOpenInterestUsd)}
+        24h 量 {fmtCompactUsd(l.longVolume24hUsd)} / {fmtCompactUsd(l.shortVolume24hUsd)} · OI {fmtLegOi(l.longOpenInterestUsd, meta?.longOiSupported)} / {fmtLegOi(l.shortOpenInterestUsd, meta?.shortOiSupported)}
       </span>
+      {meta?.passedByVolumeFallback ? (
+        <span className="funding-arb-badge info">OI 未披露·按量核验</span>
+      ) : null}
       {thin ? (
         <span className="funding-arb-cell-sub funding-arb-warn">金额占较小一腿 24h 量 {l.notionalPctOfVolume!.toFixed(1)}%</span>
       ) : null}
@@ -330,9 +346,10 @@ function WatchlistCard({
 }
 
 const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRow({
-  row, hasNativeSpread, storageAvailable, now, stale, onOpenDetail, onWatchRow,
+  row, historyWindow, hasNativeSpread, storageAvailable, now, stale, onOpenDetail, onWatchRow,
 }: {
   row: FundingArbOpportunityRow;
+  historyWindow: FundingArbWindow;
   hasNativeSpread: boolean;
   storageAvailable: boolean;
   now: number;
@@ -341,6 +358,9 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
   onWatchRow: (row: FundingArbOpportunityRow) => void;
 }) {
   const nativeHref = hasNativeSpread ? fundingArbNativeHref(row) : null;
+  const fundLabel = fmtFundamentalsLabel(row.fundamentals);
+  const stdLabel = fmtStdAnnPct(row.stability?.stdDiff);
+  const showSampled7dBadge = historyWindow === '30d' && row.stability?.source === 'sampled';
   return (
     <tr>
       <td>
@@ -359,7 +379,9 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
             {row.anyClosed ? <span className="funding-arb-badge warn">休市</span> : null}
             {(row.longScaled || row.shortScaled) ? <span className="funding-arb-badge warn">倍率</span> : null}
           </div>
-          <span className="funding-arb-cell-sub">{row.venueCount} 家在线</span>
+          <span className="funding-arb-cell-sub">
+            {fundLabel ? `${fundLabel} · ` : ''}{row.venueCount} 家在线
+          </span>
         </div>
       </td>
       <td>
@@ -408,8 +430,10 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
             <span className={`funding-arb-badge ${stabilityGradeTone(row.stability?.grade)}`}>
               {stabilityLabel(row)}
             </span>
+            {showSampled7dBadge ? <span className="funding-arb-badge info">7d采样</span> : null}
             {row.stability ? (
               <span className="funding-arb-cell-sub">
+                {stdLabel ? `${stdLabel} · ` : ''}
                 同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
                 {' · '}翻转 {row.stability.flips} · {stabilityCountText(row)}
               </span>
@@ -589,8 +613,35 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     setMinGapError(null);
     setMaxPaybackError(null);
     setSearchInput('');
-    setQuery(DEFAULT_FUNDING_ARB_QUERY);
+    setQuery(prev => (
+      isCuratedFundingArbPreset(prev)
+        ? { ...CURATED_FUNDING_ARB_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] }
+        : { ...DEFAULT_FUNDING_ARB_QUERY }
+    ));
   }, [clearFilterTimers]);
+
+  const handlePresetMode = useCallback((mode: 'curated' | 'all') => {
+    clearFilterTimers();
+    setMinGapInput('');
+    setMaxPaybackInput('');
+    setMinGapError(null);
+    setMaxPaybackError(null);
+    setQuery(prev => applyFundingArbPreset(prev, mode));
+  }, [clearFilterTimers]);
+
+  const handleStrategySelect = useCallback((strategy: FundingArbStrategyFilter) => {
+    setQuery(prev => {
+      const next: FundingArbStateQuery = { ...prev, strategy, page: 1 };
+      if (strategy === 'varZeroRwa') {
+        next.category = 'all';
+        next.minFdvUsd = undefined;
+        next.maxRank = undefined;
+      } else if (strategy === 'spotPerp') {
+        next.venues = undefined;
+      }
+      return next;
+    });
+  }, []);
 
   const handleRefresh = useCallback(async () => {
     if (refreshingRef.current) return;
@@ -739,6 +790,40 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     );
   }
   const healthTone = onlineVenues >= 8 ? 'ok' : onlineVenues >= 2 ? 'warn' : 'err';
+  const curatedActive = isCuratedFundingArbPreset(query);
+  const fdvFilterActive = (query.minFdvUsd != null && query.minFdvUsd > 0) || (query.maxRank != null && query.maxRank > 0);
+  const krakenExcluded = Boolean(query.excludeVenues?.includes('kraken'));
+  const fdvPresetValue = query.maxRank === 100 && query.minFdvUsd === 1e9
+    ? 'top100_1b'
+    : query.maxRank === 100 && query.minFdvUsd === 5e8
+      ? 'top100_500m'
+      : query.maxRank == null && query.minFdvUsd === 5e9
+        ? '5b'
+        : fdvFilterActive
+          ? 'custom'
+          : 'none';
+  const liqPresetValue = query.minVolume24hUsd === 5e6 && query.minOiUsd === 5e6
+    ? '5m'
+    : query.minVolume24hUsd === 2e6 && query.minOiUsd === 2e6
+      ? '2m'
+      : query.minVolume24hUsd === 1e6 && query.minOiUsd === 1e6
+        ? '1m'
+        : query.minVolume24hUsd === 10e6 && query.minOiUsd === 10e6
+          ? '10m'
+          : (query.minVolume24hUsd != null || query.minOiUsd != null)
+            ? 'custom'
+            : 'none';
+  const stdPresetValue = query.maxStdAnnPct === 10
+    ? '10'
+    : query.maxStdAnnPct === 15
+      ? '15'
+      : query.maxStdAnnPct === 20
+        ? '20'
+        : query.maxStdAnnPct === 30
+          ? '30'
+          : query.maxStdAnnPct != null
+            ? 'custom'
+            : 'none';
 
   return (
     <div className="funding-arb-page">
@@ -956,6 +1041,40 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
 
+        <div className="funding-arb-preset-bar" role="region" aria-label="筛选模式预设">
+          <div className="funding-arb-seg" role="group" aria-label="精选与全市场切换">
+            <button
+              type="button"
+              aria-pressed={curatedActive}
+              onClick={() => handlePresetMode('curated')}
+            >
+              精选：高FDV低波强流动
+            </button>
+            <button
+              type="button"
+              aria-pressed={!curatedActive}
+              onClick={() => handlePresetMode('all')}
+            >
+              全市场
+            </button>
+          </div>
+          <span className="funding-arb-preset-summary">
+            {curatedActive
+              ? 'Top100 / FDV≥$1B · 弱腿量/OI≥$5M · σ≤10% · 30d · 排除 Kraken（Variational 透明回退 7d 采样）'
+              : '展示全市场所有跨所组合，可随时切回「精选：高FDV低波强流动」'}
+          </span>
+        </div>
+
+        {fdvFilterActive && data.fundamentalsStatus && !data.fundamentalsStatus.ready ? (
+          <div className="panel-body">
+            <Callout tone={data.fundamentalsStatus.error ? 'warning' : 'info'}>
+              {data.fundamentalsStatus.error
+                ? `Top100 / FDV 基本面同步暂时受限（${data.fundamentalsStatus.error}），高FDV 精选结果可能偏少，可先切至「全市场」查看。`
+                : 'Top100 / FDV 基本面正在后台预热，完成后将自动刷新高FDV 精选列表。'}
+            </Callout>
+          </div>
+        ) : null}
+
         <ScenarioControls
           key={JSON.stringify([scenarioValues(query), strategyScenarioValues(query)])}
           value={query}
@@ -973,7 +1092,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 key={opt.id}
                 type="button"
                 aria-pressed={(query.strategy ?? 'all') === opt.id}
-                onClick={() => updateQuery({ strategy: opt.id as FundingArbStrategyFilter })}
+                onClick={() => handleStrategySelect(opt.id as FundingArbStrategyFilter)}
               >
                 {opt.label}
               </button>
@@ -1003,7 +1122,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
             </div>
 
             <div className="funding-arb-seg" role="group" aria-label="历史均值与稳定度统计窗口">
-              {(['24h', '3d', '7d'] as const).map(w => (
+              {(['24h', '3d', '7d', '30d'] as const).map(w => (
                 <button
                   key={w}
                   type="button"
@@ -1090,6 +1209,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 value={query.sort}
                 onChange={e => updateQuery({ sort: e.target.value as FundingArbSortKey })}
               >
+                <option value="qualityDesc">综合稳健（高FDV低波优先）</option>
                 <option value="netDesc">基差不变 · 净收益优先</option>
                 <option value="gapDesc">实时净年化高→低</option>
                 <option value="histGapDesc">历史均值高→低</option>
@@ -1135,6 +1255,109 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
 
             <button type="button" className="funding-arb-mini-btn" onClick={resetFilters}>重置筛选</button>
           </div>
+
+          <div className="funding-arb-filter-row funding-arb-curated-row">
+            <label className="funding-arb-field">
+              估值/排名
+              <select
+                aria-label="估值与市值排名筛选"
+                className="funding-arb-select"
+                value={fdvPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === 'top100_1b') updateQuery({ minFdvUsd: 1e9, maxRank: 100 });
+                  else if (v === 'top100_500m') updateQuery({ minFdvUsd: 5e8, maxRank: 100 });
+                  else if (v === '5b') updateQuery({ minFdvUsd: 5e9, maxRank: undefined });
+                  else if (v === 'none') updateQuery({ minFdvUsd: undefined, maxRank: undefined });
+                }}
+              >
+                <option value="top100_1b">Top100 或 FDV≥$1B</option>
+                <option value="top100_500m">Top100 或 FDV≥$500M</option>
+                <option value="5b">FDV ≥ $5B</option>
+                <option value="none">不限估值</option>
+                {fdvPresetValue === 'custom' ? <option value="custom">自定义估值</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-field">
+              弱腿流动性
+              <select
+                aria-label="弱腿24h成交额与OI门槛"
+                className="funding-arb-select"
+                value={liqPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === '5m') updateQuery({ minVolume24hUsd: 5e6, minOiUsd: 5e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '2m') updateQuery({ minVolume24hUsd: 2e6, minOiUsd: 2e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '1m') updateQuery({ minVolume24hUsd: 1e6, minOiUsd: 1e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === '10m') updateQuery({ minVolume24hUsd: 10e6, minOiUsd: 10e6, allowUnsupportedOiByVolume: query.allowUnsupportedOiByVolume ?? true });
+                  else if (v === 'none') updateQuery({ minVolume24hUsd: undefined, minOiUsd: undefined, allowUnsupportedOiByVolume: undefined });
+                }}
+              >
+                <option value="5m">量 & OI ≥ $5M</option>
+                <option value="2m">量 & OI ≥ $2M</option>
+                <option value="1m">量 & OI ≥ $1M</option>
+                <option value="10m">量 & OI ≥ $10M</option>
+                <option value="none">不限流动性</option>
+                {liqPresetValue === 'custom' ? <option value="custom">自定义流动性</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-field">
+              费差波动 σ
+              <select
+                aria-label="最大费差年化标准差"
+                className="funding-arb-select"
+                value={stdPresetValue}
+                onChange={e => {
+                  const v = e.target.value;
+                  if (v === 'none') updateQuery({ maxStdAnnPct: undefined });
+                  else if (v !== 'custom') updateQuery({ maxStdAnnPct: Number(v) });
+                }}
+              >
+                <option value="10">σ ≤ 10%</option>
+                <option value="15">σ ≤ 15%</option>
+                <option value="20">σ ≤ 20%</option>
+                <option value="30">σ ≤ 30%</option>
+                <option value="none">不限波动</option>
+                {stdPresetValue === 'custom' ? <option value="custom">σ ≤ {query.maxStdAnnPct}%</option> : null}
+              </select>
+            </label>
+
+            <label className="funding-arb-check-label">
+              <input
+                type="checkbox"
+                checked={query.allowUnsupportedOiByVolume !== false}
+                disabled={query.minOiUsd == null}
+                onChange={e => updateQuery({ allowUnsupportedOiByVolume: e.target.checked })}
+              />
+              OI未披露场所按24h量核验
+            </label>
+
+            <label className="funding-arb-check-label">
+              <input
+                type="checkbox"
+                checked={Boolean(query.excludeFlipped)}
+                onChange={e => updateQuery({ excludeFlipped: e.target.checked || undefined })}
+              />
+              剔除已反转
+            </label>
+
+            <label className="funding-arb-check-label">
+              <input
+                type="checkbox"
+                checked={krakenExcluded}
+                onChange={e => {
+                  const prevList = query.excludeVenues ?? [];
+                  const nextList = e.target.checked
+                    ? (prevList.includes('kraken') ? [...prevList] : [...prevList, 'kraken' as const])
+                    : prevList.filter(v => v !== 'kraken');
+                  updateQuery({ excludeVenues: nextList.length > 0 ? nextList : undefined });
+                }}
+              />
+              排除 Kraken
+            </label>
+          </div>
           {minGapError || maxPaybackError ? (
             <p className="err" role="alert">{[minGapError, maxPaybackError].filter(Boolean).join('；')}</p>
           ) : null}
@@ -1165,6 +1388,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                   <FundingArbOpportunityTableRow
                     key={`${row.assetKey}:${row.longVenue}:${row.shortVenue}`}
                     row={row}
+                    historyWindow={data.query.window}
                     hasNativeSpread={hasNativeSpread}
                     storageAvailable={data.storageAvailable}
                     now={now}

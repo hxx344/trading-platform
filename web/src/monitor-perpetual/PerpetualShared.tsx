@@ -16,7 +16,7 @@ export type ScannerRowCapital = { capitalPercent: number | null; reason: string 
 export type ScannerRowRoc = { rocPercent: number | null; fundingRocAnnualizedPercent: number | null; fundingAvailable: boolean; reason: string };
 export type ScannerRowBreakEven = ReturnType<typeof scannerCapitalMetrics>['breakEven'];
 
-export const sortableScannerColumns = new Set<string>(['fundingSpread', 'fundingStability30d', 'depth', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d', 'quality']);
+export const sortableScannerColumns = new Set<string>(['fdv', 'fundingSpread', 'fundingStability30d', 'depth', 'annualized', 'volume', 'openInterest', 'quote', 'spread', 'capital', 'roc', 'history24h', 'history7d', 'history30d', 'quality']);
 export const primaryColumns: readonly ScannerColumnId[] = ['pair', 'spread', 'fundingSpread', 'quote'];
 export const rankColumns = [
   ...primaryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),

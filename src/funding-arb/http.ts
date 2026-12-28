@@ -19,6 +19,7 @@ import {
 import type { SaveWatchlistPairInput } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  FUNDING_ARB_CURATED_QUERY,
   FUNDING_ARB_STRATEGY_DEFAULTS,
   SHORT_REASONS, type BackfillFilter, type BackfillQuery, type BackfillRetry,
   isFundingArbCategory,
@@ -157,32 +158,84 @@ function parseEconomics(params: URLSearchParams) {
     leverage: field('leverage', 1, 20), bufferPct: field('bufferPct', 0, 100), slippageBps: field('slippageBps', 0, 1000) };
 }
 
+function parseVenueCsvParam(params: URLSearchParams, key: string): { present: boolean; value: FundingArbVenueId[] | undefined } {
+  const all = params.getAll(key);
+  if (all.length === 0) return { present: false, value: undefined };
+  if (all.length > 1) throw new ContractError(400, 'invalid_input', `${key} 参数不能重复`);
+  const trimmed = all[0]!.trim();
+  if (trimmed === '') return { present: true, value: [] };
+  const parts = trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  if (parts.length > 16) throw new ContractError(400, 'invalid_input', `${key} 场所数量超出上限`);
+  const seen = new Set<FundingArbVenueId>();
+  const out: FundingArbVenueId[] = [];
+  for (const part of parts) {
+    if (!isFundingArbVenueId(part)) throw new ContractError(400, 'invalid_input', `${key} 含无效场所：${part}`);
+    if (!seen.has(part)) {
+      seen.add(part);
+      out.push(part);
+    }
+  }
+  return { present: true, value: out };
+}
+
+function parseOptionalBoolParam(params: URLSearchParams, key: string): { present: boolean; value: boolean | undefined } {
+  const all = params.getAll(key);
+  if (all.length === 0) return { present: false, value: undefined };
+  if (all.length > 1) throw new ContractError(400, 'invalid_input', `${key} 参数不能重复`);
+  const raw = all[0]!.trim().toLowerCase();
+  if (raw === '') return { present: false, value: undefined };
+  if (raw === '1' || raw === 'true') return { present: true, value: true };
+  if (raw === '0' || raw === 'false') return { present: true, value: false };
+  throw new ContractError(400, 'invalid_input', `${key} 须为 1/0 或 true/false`);
+}
+
+function parseOptionalThreshold(params: URLSearchParams, key: string, max: number, integer = false): { present: boolean; value: number | null } {
+  const all = params.getAll(key);
+  if (all.length === 0) return { present: false, value: null };
+  if (all.length > 1) throw new ContractError(400, 'invalid_input', `${key} 参数不能重复`);
+  const raw = all[0]!.trim();
+  if (raw === '') return { present: true, value: null };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > max || (integer && !Number.isInteger(n))) {
+    throw new ContractError(400, 'invalid_input', `${key} 须为 0–${max} 的${integer ? '整数' : '有限数'}`);
+  }
+  return { present: true, value: n === 0 ? null : (integer ? n : round2(n)) };
+}
+
 function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
-  const viewMode = params.get('viewMode') ?? DEFAULT_FUNDING_ARB_QUERY.viewMode;
+  const presetRaw = (params.get('preset') ?? '').trim();
+  if (presetRaw !== '' && presetRaw !== 'curated') {
+    throw new ContractError(400, 'invalid_input', 'preset 仅支持 curated');
+  }
+  const base: FundingArbStateQuery = presetRaw === 'curated'
+    ? { ...DEFAULT_FUNDING_ARB_QUERY, ...FUNDING_ARB_CURATED_QUERY }
+    : DEFAULT_FUNDING_ARB_QUERY;
+
+  const viewMode = params.get('viewMode') ?? base.viewMode;
   if (!isFundingArbViewMode(viewMode)) {
     throw new ContractError(400, 'invalid_input', 'viewMode 仅支持 bestPerAsset 或 allPairs');
   }
-  const window = params.get('window') ?? DEFAULT_FUNDING_ARB_QUERY.window;
+  const window = params.get('window') ?? base.window;
   if (!isFundingArbWindow(window)) {
-    throw new ContractError(400, 'invalid_input', 'window 仅支持 24h、3d 或 7d');
+    throw new ContractError(400, 'invalid_input', 'window 仅支持 24h、3d、7d 或 30d');
   }
-  const execMode = params.get('execMode') ?? DEFAULT_FUNDING_ARB_QUERY.execMode;
+  const execMode = params.get('execMode') ?? base.execMode;
   if (!isFundingArbExecMode(execMode)) {
     throw new ContractError(400, 'invalid_input', 'execMode 仅支持 taker 或 maker');
   }
-  const varTier = params.get('varTier') ?? DEFAULT_FUNDING_ARB_QUERY.varTier;
+  const varTier = params.get('varTier') ?? base.varTier;
   if (!isFundingArbVarTier(varTier)) {
     throw new ContractError(400, 'invalid_input', 'varTier 仅支持 base、1k 或 100k');
   }
-  const paybackBasis = params.get('paybackBasis') ?? DEFAULT_FUNDING_ARB_QUERY.paybackBasis;
+  const paybackBasis = params.get('paybackBasis') ?? base.paybackBasis;
   if (!isFundingArbPaybackBasis(paybackBasis)) {
     throw new ContractError(400, 'invalid_input', 'paybackBasis 仅支持 hist 或 current');
   }
-  const categoryRaw = params.get('category') ?? DEFAULT_FUNDING_ARB_QUERY.category;
+  const categoryRaw = params.get('category') ?? base.category;
   if (categoryRaw !== 'all' && !isFundingArbCategory(categoryRaw)) {
     throw new ContractError(400, 'invalid_input', 'category 仅支持 all、crypto 或 equity');
   }
-  const venueRaw = params.get('venue') ?? DEFAULT_FUNDING_ARB_QUERY.venue;
+  const venueRaw = params.get('venue') ?? base.venue;
   if (venueRaw !== 'all' && !isFundingArbVenueId(venueRaw)) {
     throw new ContractError(400, 'invalid_input', 'venue 参数无效');
   }
@@ -191,11 +244,11 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
     throw new ContractError(400, 'invalid_input', 'strategy 仅支持 all、dualPositive、varZeroRwa 或 spotPerp');
   }
   const strategyParams = parseStrategyParams(params);
-  const stability = params.get('stability') ?? DEFAULT_FUNDING_ARB_QUERY.stability;
+  const stability = params.get('stability') ?? base.stability;
   if (!isFundingArbStabilityFilter(stability)) {
     throw new ContractError(400, 'invalid_input', 'stability 仅支持 all、high、medium_plus 或 sufficient');
   }
-  const sort = params.get('sort') ?? DEFAULT_FUNDING_ARB_QUERY.sort;
+  const sort = params.get('sort') ?? base.sort;
   if (!isFundingArbSortKey(sort)) {
     throw new ContractError(400, 'invalid_input', 'sort 参数无效');
   }
@@ -203,7 +256,27 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
   const maxPaybackDays = parseOptionalNumberParam(params.get('maxPaybackDays'), 0, 365, 'maxPaybackDays');
   const search = (params.get('search') ?? '').trim().slice(0, 40);
 
-  let page = DEFAULT_FUNDING_ARB_QUERY.page;
+  const venuesP = parseVenueCsvParam(params, 'venues');
+  const excludeVenuesP = parseVenueCsvParam(params, 'excludeVenues');
+  const minFdvP = parseOptionalThreshold(params, 'minFdvUsd', 1e13);
+  const maxRankP = parseOptionalThreshold(params, 'maxRank', 10_000, true);
+  const minVolP = parseOptionalThreshold(params, 'minVolume24h', 1e12);
+  const minOiP = parseOptionalThreshold(params, 'minOi', 1e12);
+  const allowOiFbP = parseOptionalBoolParam(params, 'allowUnsupportedOiByVolume');
+  const maxStdP = parseOptionalThreshold(params, 'maxStdAnn', 500);
+  const excludeFlippedP = parseOptionalBoolParam(params, 'excludeFlipped');
+
+  const venues = venuesP.present ? venuesP.value : base.venues;
+  const excludeVenues = excludeVenuesP.present ? excludeVenuesP.value : base.excludeVenues;
+  const minFdvUsd = minFdvP.present ? minFdvP.value : base.minFdvUsd;
+  const maxRank = maxRankP.present ? maxRankP.value : base.maxRank;
+  const minVolume24hUsd = minVolP.present ? minVolP.value : base.minVolume24hUsd;
+  const minOiUsd = minOiP.present ? minOiP.value : base.minOiUsd;
+  const allowUnsupportedOiByVolume = allowOiFbP.present ? allowOiFbP.value : base.allowUnsupportedOiByVolume;
+  const maxStdAnnPct = maxStdP.present ? maxStdP.value : base.maxStdAnnPct;
+  const excludeFlipped = excludeFlippedP.present ? excludeFlippedP.value : base.excludeFlipped;
+
+  let page = base.page;
   const pageRaw = params.get('page');
   if (pageRaw !== null && pageRaw.trim() !== '') {
     const n = Number(pageRaw.trim());
@@ -213,7 +286,7 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
     page = n;
   }
 
-  let pageSize = DEFAULT_FUNDING_ARB_QUERY.pageSize;
+  let pageSize = base.pageSize;
   const pageSizeRaw = params.get('pageSize');
   if (pageSizeRaw !== null && pageSizeRaw.trim() !== '') {
     const n = Number(pageSizeRaw.trim());
@@ -234,6 +307,15 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
     paybackBasis,
     category: categoryRaw,
     venue: venueRaw,
+    ...(venues !== undefined ? { venues } : {}),
+    ...(excludeVenues !== undefined ? { excludeVenues } : {}),
+    ...(minFdvUsd !== undefined ? { minFdvUsd } : {}),
+    ...(maxRank !== undefined ? { maxRank } : {}),
+    ...(minVolume24hUsd !== undefined ? { minVolume24hUsd } : {}),
+    ...(minOiUsd !== undefined ? { minOiUsd } : {}),
+    ...(allowUnsupportedOiByVolume !== undefined ? { allowUnsupportedOiByVolume } : {}),
+    ...(maxStdAnnPct !== undefined ? { maxStdAnnPct } : {}),
+    ...(excludeFlipped !== undefined ? { excludeFlipped } : {}),
     stability,
     minGapAnnPct,
     maxPaybackDays,
@@ -452,7 +534,7 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
           if (rawHours !== null && rawHours.trim() !== '') {
             const parsedH = Number(rawHours.trim());
             if (!isFundingArbHours(parsedH)) {
-              return { status: 400, body: { code: 'invalid_input', message: 'hours 仅支持 24、72 或 168' } };
+              return { status: 400, body: { code: 'invalid_input', message: 'hours 仅支持 24、72、168 或 720' } };
             }
             hours = parsedH;
           }

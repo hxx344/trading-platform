@@ -958,6 +958,8 @@ export function openFundingArbStore({
   ): FundingArbPairStability | null {
     if (longVenue === shortVenue) return null;
     if (hydrating) requireHydrated();
+    // 本地 15m 采样最多留存 8 天，不缓存也不伪造 30d 采样稳定度；30d 视图的回退窗口由调用方显式请求 '7d'。
+    if (window === '30d') return null;
     const vLong = venueIndexOf(longVenue);
     const vShort = venueIndexOf(shortVenue);
     if (vLong < 0 || vShort < 0) return null;
@@ -1214,10 +1216,11 @@ export function openFundingArbStore({
     },
 
     pairBasis(long, short, window, currentNow) {
-      const rule = FUNDING_ARB_WINDOW_RULES[window];
+      const effectiveWindow = window === '30d' ? '7d' : window;
+      const rule = FUNDING_ARB_WINDOW_RULES[effectiveWindow];
       let samples = 0;
       let latestAt: number | null = null;
-      const unavailable = (note: string): FundingArbBasisHistory => ({ window, samples, latestAt, meanBps: null, note });
+      const unavailable = (note: string): FundingArbBasisHistory => ({ window: effectiveWindow, samples, latestAt, meanBps: null, note });
       if (!Number.isFinite(currentNow)) return unavailable('统计时间无效');
       if (long.assetKey !== short.assetKey || long.venue === short.venue || long.historyIdentity === null
         || short.historyIdentity === null || !long.contractSymbol || !short.contractSymbol) {

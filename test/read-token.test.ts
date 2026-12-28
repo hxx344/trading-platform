@@ -141,7 +141,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
     const dynamic = ['/api/transfer-pairs/xau/balances', '/api/jobs/00000000-0000-4000-8000-000000000000', '/api/monitor/oil/exchanges/gate', '/api/monitor/oil/exchanges/gate/funding-history',
-      '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
+      '/api/monitor/oil/funding', '/api/monitor/perpetual/quote', '/api/monitor/perpetual/summary', '/api/monitor/perpetual/stream', '/api/monitor/perpetual/screen-meta', '/api/monitor/perpetual/depth', '/api/monitor/perpetual/fx',
       '/api/monitor/perpetual/chain-arb', '/api/monitor/perpetual/chain-arb-scan',
       '/api/options/market', '/api/options/preview', '/api/options/rfq', '/api/options/ai',
       '/api/options/iv', '/api/options/iv/alerts', '/api/options/iv/alerts/test',
@@ -208,6 +208,9 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/feishu-alerts', 'http://x')), 'system');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/diagnostics', 'http://x')), 'system');
     assert.equal(readTokenScope(new URL('/api/monitor/perpetual/summary', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/monitor/perpetual/screen-meta', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/monitor/perpetual/funding-ranking?preset=curated&minFdvUsd=1000000000&maxRank=100&minVolume24h=5000000&minOi=5000000&allowUnsupportedOiByVolume=1&excludeVenues=kraken', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/funding-ranking?unknownParam=1', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/options/iv', 'http://x')), 'public');
     assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&window=90d', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/options/iv?currency=BTC&extra=1', 'http://x')), false);

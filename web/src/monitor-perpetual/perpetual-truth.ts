@@ -1,9 +1,17 @@
 import type { PerpetualDepthVerifyEntry, PerpetualDepthVerifyReport } from '../../../src/monitor/perpetual-depth-verify.ts';
+import {
+  CURATED_DEFAULTS, CURATED_PERPETUAL_EXCHANGES, DOLLAR_METRIC_CURRENCIES,
+  evaluateLegLiquidity, matchesHighFdv,
+  type PerpetualScreenMeta,
+} from '../../../src/vendor/perpetual-curated.ts';
+import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
+import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
-import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
+import { parseScannerRangeInputs, scannerAmountValue, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { matchesSettledDays } from './perpetual-stability-match.ts';
+import type { VarPairMeta } from './perpetual-variational.ts';
 
 export const PERPETUAL_TRUTH_PREFS_KEY = 'market-monitor:perpetual-truth:v1';
 export const DEFAULT_TARGET_NOTIONAL = 20_000;
@@ -12,7 +20,7 @@ export const CROSSEX_ALL_VENUES = ['binance', 'bybit', 'okx', 'gate', 'hyperliqu
 /** Venues supported by the isolated background REST depth lane (mirrors REST_DEPTH_EXCHANGES without pulling Node-only WS modules into the browser bundle). */
 export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy']);
 
-export type TruthPresetId = 'crossex-funding-20k' | 'crossex-spread-20k' | 'funding-20k';
+export type TruthPresetId = 'curated-high-fdv-low-vol' | 'crossex-funding-20k' | 'crossex-spread-20k' | 'funding-20k';
 
 export interface FundingStabilityFilter {
   enabled: boolean;
@@ -24,9 +32,13 @@ export interface FundingStabilityFilter {
   maxLongestNegativeDays30d: number | null;
   /** Maximum cumulative funding drawdown within 30d in percentage points (0..100). */
   maxDrawdown30dPercent: number | null;
+  /** Maximum annualized funding-spread std dev in percentage points (e.g. 10 = 10%/yr). */
+  maxStdAnnPercent: number | null;
   requirePositiveNet30d: boolean;
   requirePositiveNet7d: boolean;
   requirePositiveCurrent8h: boolean;
+  /** Allow Variational pairs to use transparent 7d 15m sampled stability when 30d settled history is unsupported. */
+  allowVarSampled: boolean;
 }
 
 export const defaultStrictFundingStabilityFilter: FundingStabilityFilter = {
@@ -35,9 +47,17 @@ export const defaultStrictFundingStabilityFilter: FundingStabilityFilter = {
   minPositiveRatio7d: 70,
   maxLongestNegativeDays30d: 2,
   maxDrawdown30dPercent: 0.15,
+  maxStdAnnPercent: null,
   requirePositiveNet30d: true,
   requirePositiveNet7d: true,
   requirePositiveCurrent8h: true,
+  allowVarSampled: false,
+};
+
+export const defaultCuratedFundingStabilityFilter: FundingStabilityFilter = {
+  ...defaultStrictFundingStabilityFilter,
+  maxStdAnnPercent: CURATED_DEFAULTS.maxStdAnnPct,
+  allowVarSampled: true,
 };
 
 export const defaultDisabledFundingStabilityFilter: FundingStabilityFilter = {
@@ -46,7 +66,7 @@ export const defaultDisabledFundingStabilityFilter: FundingStabilityFilter = {
 };
 
 export interface PerpetualTruthPreferences {
-  version: 2;
+  version: 3;
   /** Target single-leg notional in USDT for auto-depth & manual execution checks. */
   targetNotional: number;
   activePreset: TruthPresetId | null;
@@ -58,11 +78,21 @@ export interface PerpetualTruthPreferences {
   minTopBookUsd: number | null;
   minPersistenceSec: number | null;
   onlyDepthVerified: boolean;
+  /** Minimum effective FDV/market cap in USD for crypto pairs (OR with maxMarketCapRank when both set). */
+  minFdvUsd: number | null;
+  /** Maximum CoinGecko market-cap rank for crypto pairs (OR with minFdvUsd when both set). */
+  maxMarketCapRank: number | null;
+  /** Minimum weak-leg 24h volume in USD (strict, no exemption). */
+  minWeakVolume24hUsd: number | null;
+  /** Minimum weak-leg open interest in USD (OI-unsupported venues may verify via volume when enabled). */
+  minWeakOiUsd: number | null;
+  /** Allow OI-unsupported venues (Lighter / rh-Lighter / Aster) to pass weak-leg OI via 24h volume >= max(minVol, minOi). */
+  allowUnsupportedOiByVolume: boolean;
   fundingStability: FundingStabilityFilter;
 }
 
 export const defaultPerpetualTruthPreferences: PerpetualTruthPreferences = {
-  version: 2,
+  version: 3,
   targetNotional: DEFAULT_TARGET_NOTIONAL,
   activePreset: null,
   includeHyperliquidInCrossEx: false,
@@ -72,16 +102,27 @@ export const defaultPerpetualTruthPreferences: PerpetualTruthPreferences = {
   minTopBookUsd: null,
   minPersistenceSec: null,
   onlyDepthVerified: false,
+  minFdvUsd: null,
+  maxMarketCapRank: null,
+  minWeakVolume24hUsd: null,
+  minWeakOiUsd: null,
+  allowUnsupportedOiByVolume: CURATED_DEFAULTS.allowUnsupportedOiByVolume,
   fundingStability: { ...defaultDisabledFundingStabilityFilter },
 };
 
 export const defaultNewUserPerpetualTruthPreferences: PerpetualTruthPreferences = {
   ...defaultPerpetualTruthPreferences,
+  activePreset: 'curated-high-fdv-low-vol',
   excludeDelisting: true,
-  fundingStability: { ...defaultStrictFundingStabilityFilter },
+  minFdvUsd: CURATED_DEFAULTS.minFdvUsd,
+  maxMarketCapRank: CURATED_DEFAULTS.maxMarketCapRank,
+  minWeakVolume24hUsd: CURATED_DEFAULTS.minVolume24hUsd,
+  minWeakOiUsd: CURATED_DEFAULTS.minOiUsd,
+  allowUnsupportedOiByVolume: CURATED_DEFAULTS.allowUnsupportedOiByVolume,
+  fundingStability: { ...defaultCuratedFundingStabilityFilter },
 };
 
-const PRESET_IDS = new Set<string>(['crossex-funding-20k', 'crossex-spread-20k', 'funding-20k']);
+const PRESET_IDS = new Set<string>(['curated-high-fdv-low-vol', 'crossex-funding-20k', 'crossex-spread-20k', 'funding-20k']);
 
 export function normalizeTargetNotional(value: unknown): number {
   const numeric = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
@@ -120,9 +161,13 @@ export function parseFundingStabilityFilter(raw: unknown, fallbackEnabled = fals
     maxDrawdown30dPercent: Object.hasOwn(saved, 'maxDrawdown30dPercent')
       ? parseOptionalNumber(saved.maxDrawdown30dPercent, 0, 100)
       : defaultStrictFundingStabilityFilter.maxDrawdown30dPercent,
+    maxStdAnnPercent: Object.hasOwn(saved, 'maxStdAnnPercent')
+      ? parseOptionalNumber(saved.maxStdAnnPercent, 0, 500)
+      : null,
     requirePositiveNet30d: typeof saved.requirePositiveNet30d === 'boolean' ? saved.requirePositiveNet30d : true,
     requirePositiveNet7d: typeof saved.requirePositiveNet7d === 'boolean' ? saved.requirePositiveNet7d : true,
     requirePositiveCurrent8h: typeof saved.requirePositiveCurrent8h === 'boolean' ? saved.requirePositiveCurrent8h : true,
+    allowVarSampled: saved.allowVarSampled === true,
   };
 }
 
@@ -131,7 +176,7 @@ export function parsePerpetualTruthPreferences(
   options?: { freshUser?: boolean },
 ): PerpetualTruthPreferences {
   const defaults = (): PerpetualTruthPreferences => options?.freshUser
-    ? { ...defaultNewUserPerpetualTruthPreferences, fundingStability: { ...defaultStrictFundingStabilityFilter } }
+    ? { ...defaultNewUserPerpetualTruthPreferences, fundingStability: { ...defaultCuratedFundingStabilityFilter } }
     : { ...defaultPerpetualTruthPreferences, fundingStability: { ...defaultDisabledFundingStabilityFilter } };
   if (raw === null) return defaults();
   try {
@@ -142,7 +187,7 @@ export function parsePerpetualTruthPreferences(
       ? parseFundingStabilityFilter(saved.fundingStability, false)
       : { ...defaultDisabledFundingStabilityFilter };
     return {
-      version: 2,
+      version: 3,
       targetNotional: normalizeTargetNotional(saved.targetNotional),
       activePreset: typeof saved.activePreset === 'string' && PRESET_IDS.has(saved.activePreset) ? saved.activePreset as TruthPresetId : null,
       includeHyperliquidInCrossEx: saved.includeHyperliquidInCrossEx === true,
@@ -152,11 +197,32 @@ export function parsePerpetualTruthPreferences(
       minTopBookUsd: parseOptionalNumber(saved.minTopBookUsd, 0, 100_000_000),
       minPersistenceSec: parseOptionalNumber(saved.minPersistenceSec, 0, 180),
       onlyDepthVerified: saved.onlyDepthVerified === true,
+      minFdvUsd: parseOptionalNumber(saved.minFdvUsd, 0, 10_000_000_000_000),
+      maxMarketCapRank: parseOptionalInt(saved.maxMarketCapRank, 1, 10_000),
+      minWeakVolume24hUsd: parseOptionalNumber(saved.minWeakVolume24hUsd, 0, 1_000_000_000_000),
+      minWeakOiUsd: parseOptionalNumber(saved.minWeakOiUsd, 0, 1_000_000_000_000),
+      allowUnsupportedOiByVolume: typeof saved.allowUnsupportedOiByVolume === 'boolean'
+        ? saved.allowUnsupportedOiByVolume
+        : CURATED_DEFAULTS.allowUnsupportedOiByVolume,
       fundingStability,
     };
   } catch {
     return defaults();
   }
+}
+
+export function hasCuratedFdvGuard(prefs: Pick<PerpetualTruthPreferences, 'minFdvUsd' | 'maxMarketCapRank'>): boolean {
+  return prefs.minFdvUsd !== null || prefs.maxMarketCapRank !== null;
+}
+
+export function hasCuratedLiquidityGuard(prefs: Pick<PerpetualTruthPreferences, 'minWeakVolume24hUsd' | 'minWeakOiUsd'>): boolean {
+  return prefs.minWeakVolume24hUsd !== null || prefs.minWeakOiUsd !== null;
+}
+
+export function isCuratedPresetActive(prefs: PerpetualTruthPreferences, fundingMode = true): boolean {
+  if (prefs.activePreset === 'curated-high-fdv-low-vol') return true;
+  if (!hasCuratedFdvGuard(prefs) || !hasCuratedLiquidityGuard(prefs)) return false;
+  return !fundingMode || prefs.fundingStability.enabled;
 }
 
 export function countActiveStabilityRules(filter: FundingStabilityFilter): number {
@@ -166,6 +232,7 @@ export function countActiveStabilityRules(filter: FundingStabilityFilter): numbe
   if (filter.minPositiveRatio7d !== null) count++;
   if (filter.maxLongestNegativeDays30d !== null) count++;
   if (filter.maxDrawdown30dPercent !== null) count++;
+  if (filter.maxStdAnnPercent !== null) count++;
   if (filter.requirePositiveNet30d) count++;
   if (filter.requirePositiveNet7d) count++;
   if (filter.requirePositiveCurrent8h) count++;
@@ -180,21 +247,194 @@ export function countActiveTruthGuards(prefs: PerpetualTruthPreferences, funding
   if (prefs.minTopBookUsd !== null) count++;
   if (prefs.minPersistenceSec !== null && prefs.minPersistenceSec > 0) count++;
   if (prefs.onlyDepthVerified) count++;
+  if (hasCuratedFdvGuard(prefs)) count++;
+  if (prefs.minWeakVolume24hUsd !== null) count++;
+  if (prefs.minWeakOiUsd !== null) count++;
   if (fundingMode && prefs.fundingStability.enabled) count++;
   return count;
 }
 
+const NON_CRYPTO_ASSET_CLASSES = new Set(['equity', 'stock', 'stocks', 'commodity', 'commodities', 'metals', 'forex', 'index', 'indices']);
+
+function isCryptoAssetPair(row: Pick<PerpetualSpread, 'long' | 'short'>): boolean {
+  const lc = typeof row.long.assetClass === 'string' ? row.long.assetClass.trim().toLowerCase() : '';
+  const sc = typeof row.short.assetClass === 'string' ? row.short.assetClass.trim().toLowerCase() : '';
+  return !NON_CRYPTO_ASSET_CLASSES.has(lc) && !NON_CRYPTO_ASSET_CLASSES.has(sc);
+}
+
+function readVarMetricUsd(leg: PerpetualMarketMetricsLeg | undefined): { vol: number | null; oi: number | null } | null {
+  if (!leg || leg.status !== 'ready') return null;
+  const vol = leg.volume24h.value !== null && Number.isFinite(leg.volume24h.value)
+    && leg.volume24h.currency && DOLLAR_METRIC_CURRENCIES.has(leg.volume24h.currency.toUpperCase())
+    ? leg.volume24h.value : null;
+  const oi = leg.openInterest.value !== null && Number.isFinite(leg.openInterest.value)
+    && leg.openInterest.currency && DOLLAR_METRIC_CURRENCIES.has(leg.openInterest.currency.toUpperCase())
+    ? leg.openInterest.value : null;
+  return { vol, oi };
+}
+
+export type CuratedScreenState = 'match' | 'pending' | 'missing' | 'reject';
+
+/**
+ * Stage 1 pre-filter before scanner-data batching:
+ * - Applies High-FDV / Top-N gate strictly via screenMeta.fundamentals (cutting tail tokens early).
+ * - Fast-rejects pairs whose legs already have known screenMeta/Variational liquidity failing the threshold.
+ * - Flags `needsMetricsFetch` when a leg is not yet in screenMeta.metrics so scanner-data can fetch it.
+ */
+export function evaluateCuratedPreFilter(
+  row: PerpetualSpread,
+  truth: PerpetualTruthPreferences,
+  screenMeta: PerpetualScreenMeta | null,
+  varMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined,
+): { state: CuratedScreenState; needsMetricsFetch: boolean } {
+  const fdvActive = hasCuratedFdvGuard(truth);
+  const liqActive = hasCuratedLiquidityGuard(truth);
+  if (!fdvActive && !liqActive) return { state: 'match', needsMetricsFetch: false };
+
+  if (fdvActive && isCryptoAssetPair(row)) {
+    if (!screenMeta) return { state: 'pending', needsMetricsFetch: false };
+    const fund = screenMeta.fundamentals[row.base];
+    if (!fund) {
+      if (!screenMeta.fundamentalsStatus.ready) return { state: 'pending', needsMetricsFetch: false };
+      return { state: 'reject', needsMetricsFetch: false };
+    }
+    if (!matchesHighFdv(fund, { maxMarketCapRank: truth.maxMarketCapRank, minFdvUsd: truth.minFdvUsd })) {
+      return { state: 'reject', needsMetricsFetch: false };
+    }
+  }
+
+  if (!liqActive) return { state: 'match', needsMetricsFetch: false };
+
+  let needsMetricsFetch = false;
+  const checkPreLeg = (quote: PerpetualSpread['long']): 'ok' | 'reject' | 'unknown' => {
+    const key = `${quote.exchange}:${quote.symbol}`;
+    if (quote.exchange === 'variational') {
+      const vm = readVarMetricUsd(varMetrics?.[key]);
+      if (!vm) return 'unknown';
+      const evalRes = evaluateLegLiquidity(
+        { venue: quote.exchange, volume24hUsd: vm.vol, openInterestUsd: vm.oi },
+        { minVolume24hUsd: truth.minWeakVolume24hUsd, minOiUsd: truth.minWeakOiUsd, allowUnsupportedOiByVolume: truth.allowUnsupportedOiByVolume },
+      );
+      return evalRes.pass ? 'ok' : 'reject';
+    }
+    const sm = screenMeta?.metrics[key];
+    if (!sm) {
+      needsMetricsFetch = true;
+      return 'unknown';
+    }
+    const evalRes = evaluateLegLiquidity(
+      { venue: quote.exchange, volume24hUsd: sm.volume24hUsd, openInterestUsd: sm.openInterestUsd },
+      { minVolume24hUsd: truth.minWeakVolume24hUsd, minOiUsd: truth.minWeakOiUsd, allowUnsupportedOiByVolume: truth.allowUnsupportedOiByVolume },
+    );
+    if (evalRes.pass) return 'ok';
+    // Missing field in partial token-regime cache can still be populated by live marketMetrics; low numeric values reject immediately.
+    if (evalRes.reason === 'missing_volume' || evalRes.reason === 'missing_oi') {
+      needsMetricsFetch = true;
+      return 'unknown';
+    }
+    return 'reject';
+  };
+
+  if (checkPreLeg(row.long) === 'reject' || checkPreLeg(row.short) === 'reject') {
+    return { state: 'reject', needsMetricsFetch: false };
+  }
+  return { state: 'match', needsMetricsFetch };
+}
+
+/**
+ * Stage 2 dual-leg liquidity gate combining screenMeta.metrics + live scannerData/Variational metrics.
+ * Returns `oiFallback: true` when an OI-unsupported venue passed via 24h volume fallback.
+ */
+export function evaluateCuratedLiquidity(
+  row: PerpetualSpread,
+  truth: PerpetualTruthPreferences,
+  context: {
+    screenMeta: PerpetualScreenMeta | null;
+    metrics: Record<string, PerpetualMarketMetricsLeg> | undefined;
+    fx: PerpetualFxSnapshot | null;
+    now: number;
+  },
+): { state: CuratedScreenState; oiFallback: boolean } {
+  if (!hasCuratedLiquidityGuard(truth)) return { state: 'match', oiFallback: false };
+  const { screenMeta, metrics, fx, now } = context;
+
+  const evalLeg = (quote: PerpetualSpread['long']): { state: CuratedScreenState; oiFallback: boolean } => {
+    const key = `${quote.exchange}:${quote.symbol}`;
+    const sm = quote.exchange === 'variational' ? undefined : screenMeta?.metrics[key];
+    let vol: number | null = sm?.volume24hUsd ?? null;
+    let oi: number | null = sm?.openInterestUsd ?? null;
+    let volPending = false;
+    let oiPending = false;
+
+    if (vol === null) {
+      const liveVol = scannerAmountValue(quote, 'volume24h', { metrics, fx, now }, 'USDT');
+      if (typeof liveVol === 'number') vol = liveVol;
+      else if (liveVol === 'pending') volPending = true;
+    }
+    if (oi === null) {
+      const liveOi = scannerAmountValue(quote, 'openInterest', { metrics, fx, now }, 'USDT');
+      if (typeof liveOi === 'number') oi = liveOi;
+      else if (liveOi === 'pending') oiPending = true;
+    }
+
+    const res = evaluateLegLiquidity(
+      { venue: quote.exchange, volume24hUsd: vol, openInterestUsd: oi },
+      {
+        minVolume24hUsd: truth.minWeakVolume24hUsd,
+        minOiUsd: truth.minWeakOiUsd,
+        allowUnsupportedOiByVolume: truth.allowUnsupportedOiByVolume,
+      },
+    );
+    if (res.pass) return { state: 'match', oiFallback: res.passedByVolumeFallback };
+    if (res.reason === 'missing_volume' && volPending) return { state: 'pending', oiFallback: false };
+    if (res.reason === 'missing_oi' && oiPending) return { state: 'pending', oiFallback: false };
+    if (res.reason === 'missing_volume' || res.reason === 'missing_oi') return { state: 'missing', oiFallback: false };
+    return { state: 'reject', oiFallback: false };
+  };
+
+  const l = evalLeg(row.long);
+  const s = evalLeg(row.short);
+  if (l.state === 'reject' || s.state === 'reject') return { state: 'reject', oiFallback: false };
+  if (l.state === 'pending' || s.state === 'pending') return { state: 'pending', oiFallback: false };
+  if (l.state === 'missing' || s.state === 'missing') return { state: 'missing', oiFallback: false };
+  return { state: 'match', oiFallback: l.oiFallback || s.oiFallback };
+}
+
 export type FundingStabilityFilterState = 'match' | 'pending' | 'missing' | 'reject';
 
-/** Strict 30d/7d settled-funding stability filter (fail-closed on <30d, gaps, stale, error, and Variational). */
+/** Strict 30d/7d settled-funding stability filter (with transparent 7d sampled fallback for Variational when allowVarSampled is enabled). */
 export function evaluateFundingStabilityFilter(
   row: PerpetualSpread,
   filter: FundingStabilityFilter,
   scannerData: Pick<PerpetualScannerDataReport, 'history'> | null | undefined,
   now: number,
+  varContext?: { varMeta?: VarPairMeta; varStatsLoaded?: boolean },
 ): FundingStabilityFilterState {
   if (!filter.enabled) return 'match';
-  if (row.long.exchange === 'variational' || row.short.exchange === 'variational') return 'reject';
+  if (row.long.exchange === 'variational' || row.short.exchange === 'variational') {
+    if (!filter.allowVarSampled) return 'reject';
+    if (filter.requirePositiveCurrent8h) {
+      const long8h = normalizedFunding8h(row.long, now);
+      const short8h = normalizedFunding8h(row.short, now);
+      if (long8h === null || short8h === null || short8h - long8h <= 0) return 'reject';
+    }
+    const meta = varContext?.varMeta;
+    if (!meta || !meta.stability) {
+      return varContext?.varStatsLoaded ? 'missing' : 'pending';
+    }
+    const st = meta.stability;
+    if (!st.sufficient) return 'missing';
+    if (meta.reversedAgainstRow || meta.flipped) return 'reject';
+    if (st.grade !== 'high' && st.grade !== 'medium') return 'reject';
+    if ((filter.requirePositiveNet30d || filter.requirePositiveNet7d) && (meta.orientedMeanDiffAnn === null || meta.orientedMeanDiffAnn <= 0)) {
+      return 'reject';
+    }
+    if (filter.maxStdAnnPercent !== null) {
+      if (st.stdDiff === null || !Number.isFinite(st.stdDiff)) return 'missing';
+      if (st.stdDiff * 100 > filter.maxStdAnnPercent + 1e-9) return 'reject';
+    }
+    return 'match';
+  }
   if (filter.requirePositiveCurrent8h) {
     const long8h = normalizedFunding8h(row.long, now);
     const short8h = normalizedFunding8h(row.short, now);
@@ -234,7 +474,7 @@ export function crossExPresetVenues(includeHyperliquid: boolean): string[] {
 
 export function buildTruthPreset(
   preset: TruthPresetId,
-  options: { targetNotional?: number; includeHyperliquid?: boolean } = {},
+  options: { targetNotional?: number; includeHyperliquid?: boolean; fundingMode?: boolean } = {},
 ): {
   filtersPatch: Partial<PerpetualFilters>;
   rangeInputs: ScannerRangeInputs;
@@ -242,6 +482,36 @@ export function buildTruthPreset(
 } {
   const targetNotional = normalizeTargetNotional(options.targetNotional);
   const includeHyperliquid = options.includeHyperliquid === true;
+  if (preset === 'curated-high-fdv-low-vol') {
+    const fundingMode = options.fundingMode ?? true;
+    return {
+      filtersPatch: {
+        exchanges: [...CURATED_PERPETUAL_EXCHANGES],
+        pairMode: 'all',
+        priceMode: 'book',
+        crossCurrency: true,
+        sortBy: fundingMode ? 'funding' : 'net',
+        favoritesOnly: false,
+      },
+      rangeInputs: parseScannerRangeInputs(null),
+      truthPatch: {
+        activePreset: preset,
+        targetNotional,
+        excludeDelisting: true,
+        maxLegSpreadPercent: null,
+        maxMarkDeviationPercent: null,
+        minTopBookUsd: null,
+        minPersistenceSec: null,
+        onlyDepthVerified: false,
+        minFdvUsd: CURATED_DEFAULTS.minFdvUsd,
+        maxMarketCapRank: CURATED_DEFAULTS.maxMarketCapRank,
+        minWeakVolume24hUsd: CURATED_DEFAULTS.minVolume24hUsd,
+        minWeakOiUsd: CURATED_DEFAULTS.minOiUsd,
+        allowUnsupportedOiByVolume: CURATED_DEFAULTS.allowUnsupportedOiByVolume,
+        fundingStability: { ...defaultCuratedFundingStabilityFilter },
+      },
+    };
+  }
   if (preset === 'crossex-funding-20k') {
     return {
       filtersPatch: {
@@ -263,6 +533,10 @@ export function buildTruthPreset(
         minTopBookUsd: 3000,
         minPersistenceSec: 30,
         onlyDepthVerified: false,
+        minFdvUsd: null,
+        maxMarketCapRank: null,
+        minWeakVolume24hUsd: null,
+        minWeakOiUsd: null,
         fundingStability: { ...defaultStrictFundingStabilityFilter },
       },
     };
@@ -288,6 +562,10 @@ export function buildTruthPreset(
         minTopBookUsd: 5000,
         minPersistenceSec: 15,
         onlyDepthVerified: false,
+        minFdvUsd: null,
+        maxMarketCapRank: null,
+        minWeakVolume24hUsd: null,
+        minWeakOiUsd: null,
         fundingStability: { ...defaultDisabledFundingStabilityFilter },
       },
     };
@@ -311,6 +589,10 @@ export function buildTruthPreset(
       minTopBookUsd: 2000,
       minPersistenceSec: 30,
       onlyDepthVerified: false,
+      minFdvUsd: null,
+      maxMarketCapRank: null,
+      minWeakVolume24hUsd: null,
+      minWeakOiUsd: null,
       fundingStability: { ...defaultStrictFundingStabilityFilter },
     },
   };
@@ -488,6 +770,8 @@ export function formatNotionalTag(notional: number): string {
 
 export function formatCompactUsd(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '—';
+  if (value >= 1_000_000_000_000) return `$${(value / 1_000_000_000_000).toFixed(2)}T`;
+  if (value >= 1_000_000_000) return `$${(value / 1_000_000_000).toFixed(2)}B`;
   if (value >= 1_000_000) return `$${(value / 1_000_000).toFixed(2)}M`;
   if (value >= 10_000) return `$${(value / 1_000).toFixed(1)}k`;
   if (value >= 1_000) return `$${(value / 1_000).toFixed(2)}k`;

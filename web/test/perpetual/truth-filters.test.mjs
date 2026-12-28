@@ -4,8 +4,9 @@ import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
 import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
   AUTO_DEPTH_VERIFY_EXCHANGES, buildTruthPreset, countActiveStabilityRules, countActiveTruthGuards,
-  CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES, DEFAULT_TARGET_NOTIONAL, defaultStrictFundingStabilityFilter,
-  evaluateFundingStabilityFilter, evaluateRowTruthState, parsePerpetualTruthPreferences,
+  CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES, DEFAULT_TARGET_NOTIONAL, defaultCuratedFundingStabilityFilter,
+  defaultStrictFundingStabilityFilter, evaluateCuratedLiquidity, evaluateCuratedPreFilter,
+  evaluateFundingStabilityFilter, evaluateRowTruthState, isCuratedPresetActive, parsePerpetualTruthPreferences,
   PERPETUAL_TRUTH_PREFS_KEY, selectDepthVerifyPairs, selectQualityPairs, summarizeDepthEntry,
 } from '../../src/monitor-perpetual/perpetual-truth.ts';
 import { createPerpetualQualityCache } from '../../src/monitor-perpetual/perpetual-quality-cache.ts';
@@ -248,13 +249,15 @@ test('summarizeDepthEntry and evaluateFundingReadiness surface break-even, spike
 });
 
 test('scanner v3->v4 depth column migration, depth/quality sorting, 9-key preference transfer and shortlist filtering', () => {
-  // 1. v3 -> v5 auto-inserts both depth and fundingStability30d columns once.
+  // 1. v3 -> v6 auto-inserts depth, fdv and fundingStability30d columns once.
   const v3 = parseScannerPreferences(JSON.stringify({ version: 3, categories: ['crypto'], columns: ['pair', 'fundingSpread', 'spread'], groupByBase: true }));
-  assert.equal(v3.version, 5);
+  assert.equal(v3.version, 6);
   assert.ok(v3.columns.includes('depth'));
+  assert.ok(v3.columns.includes('fdv'));
   assert.ok(v3.columns.includes('fundingStability30d'));
   const v4 = parseScannerPreferences(JSON.stringify({ version: 4, categories: ['crypto'], columns: ['pair', 'fundingSpread'], groupByBase: true }));
-  assert.equal(v4.version, 5);
+  assert.equal(v4.version, 6);
+  assert.ok(v4.columns.includes('fdv'));
   assert.ok(v4.columns.includes('fundingStability30d'));
   assert.equal(v4.columns.includes('depth'), false);
 
@@ -517,25 +520,37 @@ test('P1-5: depthVerifyPairs and qualityPairs prevent head-of-line blocking, mat
   for (let i = 30; i < 35; i++) assert.ok(bases.includes(`Q${i}`), `missing backfilled Q${i}`);
 });
 
-test('30d funding stability filter enforces strict defaults, CAP-like streak/drawdown boundaries, fail-closed missing states, and v1->v2 migration', () => {
-  // Fresh user defaults to strict stability enabled + excludeDelisting; existing v1 migrates with stability disabled.
+test('30d funding stability filter enforces strict/curated defaults, CAP-like streak/drawdown boundaries, fail-closed missing states, and v1->v3 migration', () => {
+  // Fresh user defaults to curated high-FDV low-vol preset + excludeDelisting; existing v1 migrates with curated/stability disabled.
   const fresh = parsePerpetualTruthPreferences(null, { freshUser: true });
-  assert.equal(fresh.version, 2);
+  assert.equal(fresh.version, 3);
+  assert.equal(fresh.activePreset, 'curated-high-fdv-low-vol');
   assert.equal(fresh.excludeDelisting, true);
+  assert.equal(fresh.minFdvUsd, 1_000_000_000);
+  assert.equal(fresh.maxMarketCapRank, 100);
+  assert.equal(fresh.minWeakVolume24hUsd, 5_000_000);
+  assert.equal(fresh.minWeakOiUsd, 5_000_000);
+  assert.equal(fresh.allowUnsupportedOiByVolume, true);
   assert.equal(fresh.fundingStability.enabled, true);
   assert.equal(fresh.fundingStability.minPositiveRatio30d, 80);
   assert.equal(fresh.fundingStability.minPositiveRatio7d, 70);
   assert.equal(fresh.fundingStability.maxLongestNegativeDays30d, 2);
   assert.equal(fresh.fundingStability.maxDrawdown30dPercent, 0.15);
-  assert.equal(countActiveStabilityRules(fresh.fundingStability), 7);
-  assert.equal(countActiveTruthGuards(fresh, true), 2);
-  assert.equal(countActiveTruthGuards(fresh, false), 1);
+  assert.equal(fresh.fundingStability.maxStdAnnPercent, 10);
+  assert.equal(fresh.fundingStability.allowVarSampled, true);
+  assert.equal(isCuratedPresetActive(fresh, true), true);
+  assert.equal(countActiveStabilityRules(fresh.fundingStability), 8);
+  assert.equal(countActiveTruthGuards(fresh, true), 5);
+  assert.equal(countActiveTruthGuards(fresh, false), 4);
 
   const migrated = parsePerpetualTruthPreferences(JSON.stringify({ version: 1, targetNotional: 30_000, excludeDelisting: true }));
-  assert.equal(migrated.version, 2);
+  assert.equal(migrated.version, 3);
   assert.equal(migrated.targetNotional, 30_000);
   assert.equal(migrated.fundingStability.enabled, false);
   assert.equal(migrated.fundingStability.minPositiveRatio30d, 80);
+  assert.equal(migrated.minFdvUsd, null);
+  assert.equal(migrated.maxMarketCapRank, null);
+  assert.equal(isCuratedPresetActive(migrated, true), false);
 
   const preset = buildTruthPreset('crossex-funding-20k');
   assert.equal(preset.truthPatch.fundingStability?.enabled, true);
@@ -630,4 +645,73 @@ test('30d funding stability filter enforces strict defaults, CAP-like streak/dra
   });
   assert.ok(spike30.spikeWarning && spike30.spikeWarning.includes('30d 日均'));
   assert.notEqual(spike30.status, 'ready');
+});
+
+test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPercent and Variational 7d sampled fallback', () => {
+  const curatedTruth = parsePerpetualTruthPreferences(null, { freshUser: true });
+  const ethRow = makeRow('ETH');
+  const microRow = makeRow('MICRO');
+  const lighterRow = makeRow('ETH', { short: { exchange: 'lighter', symbol: 'ETH', quoteCurrency: 'USDC' } });
+  const rwaRow = makeRow('NVDA', { long: { assetClass: 'equity' }, short: { assetClass: 'equity' } });
+
+  const screenMeta = {
+    schemaVersion: 1,
+    generatedAt: NOW,
+    fundamentalsStatus: { ready: true, count: 2, updatedAt: NOW, error: null },
+    fundamentals: {
+      ETH: { marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: NOW },
+      MICRO: { marketCapRank: 450, fdvUsd: 80e6, marketCapUsd: 60e6, updatedAt: NOW },
+    },
+    metrics: {
+      'binance:ETHUSDT': { volume24hUsd: 80e6, openInterestUsd: 50e6, observedAt: NOW },
+      'bybit:ETHUSDT': { volume24hUsd: 40e6, openInterestUsd: 30e6, observedAt: NOW },
+      'lighter:ETH': { volume24hUsd: 8e6, openInterestUsd: null, observedAt: NOW },
+      'binance:NVDAUSDT': { volume24hUsd: 10e6, openInterestUsd: 8e6, observedAt: NOW },
+      'bybit:NVDAUSDT': { volume24hUsd: 9e6, openInterestUsd: 7e6, observedAt: NOW },
+    },
+  };
+
+  // Stage 1: High-FDV crypto passes without extra metrics fetch; micro-cap rejected immediately; RWA skips crypto FDV check.
+  assert.deepEqual(evaluateCuratedPreFilter(ethRow, curatedTruth, screenMeta, undefined), { state: 'match', needsMetricsFetch: false });
+  assert.deepEqual(evaluateCuratedPreFilter(microRow, curatedTruth, screenMeta, undefined), { state: 'reject', needsMetricsFetch: false });
+  assert.deepEqual(evaluateCuratedPreFilter(rwaRow, curatedTruth, screenMeta, undefined), { state: 'match', needsMetricsFetch: false });
+  // Warming fundamentals stays pending (fail-closed) rather than passing tail coins.
+  assert.equal(evaluateCuratedPreFilter(microRow, curatedTruth, { ...screenMeta, fundamentals: {}, fundamentalsStatus: { ready: false, count: 0, updatedAt: null, error: null } }, undefined).state, 'pending');
+
+  // Stage 2: Lighter (OI-unsupported) passes via 24h volume fallback with oiFallback=true, and fails when allowUnsupportedOiByVolume=false.
+  const lighterPass = evaluateCuratedLiquidity(lighterRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });
+  assert.deepEqual(lighterPass, { state: 'match', oiFallback: true });
+  const lighterStrict = evaluateCuratedLiquidity(lighterRow, { ...curatedTruth, allowUnsupportedOiByVolume: false }, { screenMeta, metrics: undefined, fx: null, now: NOW });
+  assert.equal(lighterStrict.state, 'reject');
+
+  // maxStdAnnPercent enforces <= 10% annualized volatility ceiling on 30d settled stability.
+  const pairKey = JSON.stringify(['ETH', 'binance:ETHUSDT', 'bybit:ETHUSDT']);
+  const makeStdScanner = stdAnnPercent => ({
+    history: {
+      [pairKey]: {
+        720: {
+          hours: 720, asOf: NOW, longPercent: 0, shortPercent: 1.5, netPercent: 1.5, longCount: 90, shortCount: 90, status: 'ready', reason: '',
+          stability: { days: 30, status: 'ready', reason: '', validDays: 30, totalDays: 30, forward: { positiveDays: 27, positiveRatio: 0.9, worstDayPercent: -0.02, longestNegativeDays: 1, maxDrawdownPercent: 0.03, meanDayPercent: 0.05, stdAnnPercent }, reverse: { positiveDays: 27, positiveRatio: 0.9, worstDayPercent: -0.02, longestNegativeDays: 1, maxDrawdownPercent: 0.03, meanDayPercent: 0.05, stdAnnPercent } },
+        },
+        168: {
+          hours: 168, asOf: NOW, longPercent: 0, shortPercent: 0.35, netPercent: 0.35, longCount: 21, shortCount: 21, status: 'ready', reason: '',
+          stability: { days: 7, status: 'ready', reason: '', validDays: 7, totalDays: 7, forward: { positiveDays: 6, positiveRatio: 6 / 7, worstDayPercent: -0.01, longestNegativeDays: 1, maxDrawdownPercent: 0.01, meanDayPercent: 0.05 }, reverse: { positiveDays: 6, positiveRatio: 6 / 7, worstDayPercent: -0.01, longestNegativeDays: 1, maxDrawdownPercent: 0.01, meanDayPercent: 0.05 } },
+        },
+      },
+    },
+  });
+  assert.equal(evaluateFundingStabilityFilter(ethRow, defaultCuratedFundingStabilityFilter, makeStdScanner(8.5), NOW), 'match');
+  assert.equal(evaluateFundingStabilityFilter(ethRow, defaultCuratedFundingStabilityFilter, makeStdScanner(12.4), NOW), 'reject');
+
+  // Variational 7d sampled fallback: passes when sufficient, medium/high, non-flipped, non-reversed, positive mean and stdDiff <= 10%.
+  const varRow = makeRow('ETH', { short: { exchange: 'variational', symbol: 'ETH', quoteCurrency: 'USDC' } });
+  const goodVarMeta = {
+    stability: { sufficient: true, grade: 'high', stdDiff: 0.06, positiveRatio: 0.92, signFlips: 0, meanDiff: 0.14 },
+    reversedAgainstRow: false, flipped: false, orientedMeanDiffAnn: 0.14,
+  };
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: goodVarMeta, varStatsLoaded: true }), 'match');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, flipped: true }, varStatsLoaded: true }), 'reject');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, stability: { ...goodVarMeta.stability, stdDiff: 0.15 } }, varStatsLoaded: true }), 'reject');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: false }), 'pending');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: true }), 'missing');
 });

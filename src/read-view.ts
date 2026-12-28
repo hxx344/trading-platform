@@ -6,7 +6,7 @@ export const READ_BASE = 'x-pa-read-base';
 const displayGets = [
   /^\/api\/monitor\/(?:oil|goldoil|hynix|anthropic)\/quote$/,
   /^\/api\/monitor\/(?:oil|hynix)\/(?:funding|exchanges\/[a-z]{1,20}(?:\/funding-history)?)$/,
-  /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper)$/,
+  /^\/api\/monitor\/perpetual\/(?:quote|summary|fx|paper|screen-meta)$/,
   /^\/api\/asset\/(?:positions|fills|state|ledger|period|history|daily-changes|withdrawals|cash-flows)$/,
   /^\/api\/(?:oil\/pnl|options\/(?:performance|iv)|logs(?:\/problems)?)$/,
   // The page reads these every 2 and 5 seconds, and between two reads the lists mostly stay as they were.

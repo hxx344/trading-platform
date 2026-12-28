@@ -47,7 +47,12 @@ export interface PerpetualStatusNoticesProps {
   anomalyReviews: readonly string[];
   truthGuardCount: number;
   truthPending: number;
+  curatedPending?: number;
+  curatedMissing?: number;
+  fundamentalsNotice?: string | null;
+  onSwitchToAllMarket?: () => void;
   stabilityFilterActive: boolean;
+  stabilityAllowVarSampled?: boolean;
   stabilityPending: number;
   stabilityMissing: number;
   onDisableStabilityFilter: () => void;
@@ -73,12 +78,13 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     scannerError, scannerLoading, scannerProgressDeferred, sortPending,
     varModeActive, hasSpreadRangeInput, onClearSpreadRange,
     problem, equityReviews, anomalyReviews, truthGuardCount, truthPending,
-    stabilityFilterActive, stabilityPending, stabilityMissing, onDisableStabilityFilter,
+    curatedPending = 0, curatedMissing = 0, fundamentalsNotice = null, onSwitchToAllMarket,
+    stabilityFilterActive, stabilityAllowVarSampled = false, stabilityPending, stabilityMissing, onDisableStabilityFilter,
     depthVerifyError, depthDeferred, depthUnavailableReason,
     effectiveScannerSort, sortNeedsFx,
     fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
   } = props;
-  const rejected = Math.max(0, categoryRankingLength - rankingLength - rangePending - rangeMissing - stabilityPending - stabilityMissing - truthPending);
+  const rejected = Math.max(0, categoryRankingLength - rankingLength - curatedPending - curatedMissing - rangePending - rangeMissing - stabilityPending - stabilityMissing - truthPending);
   const warning = expired || error || problem || props.interrupted || dataStatus === 'unavailable' || dataStatus === 'snapshot';
   const current = !props.paused && (dataStatus === 'live' || dataStatus === 'partial');
 
@@ -106,16 +112,19 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
       {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <>
         <span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>
         {rejected > 0 ? <span>未达条件 {rejected}</span> : null}
+        {curatedPending > 0 ? <span className="scanner-filter-pending">精选元数据/流动性待补齐 {curatedPending}</span> : null}
         {stabilityPending > 0 ? <span className="scanner-filter-pending">30天稳健待补齐 {stabilityPending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}
         {rangePending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? '30天历史待补齐' : '待采集'} {rangePending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}
         {truthPending > 0 ? <span className="scanner-filter-pending">真实性核验中 {truthPending}</span> : null}
+        {curatedMissing > 0 ? <span>流动性缺失或过期 {curatedMissing}</span> : null}
         {stabilityMissing > 0 ? <span>未满30天或历史缺失 {stabilityMissing}</span> : null}
         {rangeMissing > 0 ? <span>缺失或过期 {rangeMissing}</span> : null}
         {scannerProgressDeferred > 0 ? <span>部分数据稍后重试</span> : null}
       </>}
-      {varModeActive && stabilityFilterActive ? <span className="scanner-var-spread-note">30天稳健筛选正排除 Variational 组合（无已结算历史接口）<button type="button" onClick={onDisableStabilityFilter}>暂闭30天稳健</button></span> : null}
+      {varModeActive && stabilityFilterActive && !stabilityAllowVarSampled ? <span className="scanner-var-spread-note">30天稳健筛选正排除 Variational 组合（无已结算历史接口）<button type="button" onClick={onDisableStabilityFilter}>暂闭30天稳健</button></span> : null}
       {varModeActive && hasSpreadRangeInput ? <span className="scanner-var-spread-note">开仓价差范围正排除 Variational 组合（无实时盘口）<button type="button" onClick={onClearSpreadRange}>清除开仓价差范围</button></span> : null}
     </div> : null}
+    {view === 'rank' && fundamentalsNotice ? <div className="perp-notice" role="status">{fundamentalsNotice}{onSwitchToAllMarket ? <> <button type="button" className="scanner-inline-link" onClick={onSwitchToAllMarket}>切全市场</button></> : null}</div> : null}
     {problem ? <div className="perp-notice" role="status">{problem}</div> : null}
     {view === 'rank' && equityReviews.length > 0 ? <details className="perp-notice">
       <summary>每股报价口径待复核 · {equityReviews.length} 个组合暂停排名（类别与多空方向筛选前）</summary>

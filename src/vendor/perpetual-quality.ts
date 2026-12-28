@@ -6,7 +6,7 @@ import { defaultQualityBudget, pairTakerFees, validFeePercent, type PairTakerFee
 export { defaultQualityBudget, parseQualityBudget, type QualityBudget } from './perpetual-fees.ts';
 
 export interface TokenFundamentals {
-  coinId: string; name: string; marketCapUsd: number | null; fdvUsd: number | null;
+  coinId: string; name: string; marketCapRank?: number | null; marketCapUsd: number | null; fdvUsd: number | null;
   circulatingSupply: number | null; totalSupply: number | null; maxSupply: number | null;
   updatedAt: number | null; source: string;
 }

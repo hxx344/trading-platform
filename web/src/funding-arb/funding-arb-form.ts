@@ -13,6 +13,9 @@ import {
 import type { SaveWatchlistPairInput } from '../../../src/funding-arb/store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  FUNDING_ARB_CURATED_EXCLUDE_VENUES,
+  FUNDING_ARB_CURATED_QUERY,
+  FUNDING_ARB_CURATED_VENUES,
   FUNDING_ARB_STEP_MS,
   FUNDING_ARB_STRATEGY_BOUNDS,
   FUNDING_ARB_STRATEGY_DEFAULTS,
@@ -44,6 +47,7 @@ import {
   type FundingArbHours,
   type FundingArbOpportunityRow,
   type FundingArbPaybackBasis,
+  type FundingArbRowFundamentals,
   type FundingArbStabilityGrade,
   type FundingArbStateQuery,
   type FundingArbStrategyFilter,
@@ -55,6 +59,7 @@ import {
   type WatchlistPairEvalView,
   type WatchlistPairRecord,
 } from '../../../src/funding-arb/types.ts';
+import { CURATED_DEFAULTS, effectiveValuationUsd } from '../../../src/vendor/perpetual-curated.ts';
 import { isNativeBase, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
 import { nativePair, nativeSpreadHref } from '../native-spread/native-spread-form.ts';
@@ -253,6 +258,61 @@ function scenarioSearch(source: Partial<FundingArbEconomicsParams>) {
   return params;
 }
 
+export const CURATED_FUNDING_ARB_QUERY: FundingArbStateQuery = {
+  ...DEFAULT_FUNDING_ARB_QUERY,
+  ...FUNDING_ARB_CURATED_QUERY,
+  excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+};
+
+export function isCuratedFundingArbPreset(q: FundingArbStateQuery): boolean {
+  const hasFdv = (q.minFdvUsd != null && q.minFdvUsd > 0) || (q.maxRank != null && q.maxRank > 0);
+  const hasLiq = (q.minVolume24hUsd != null && q.minVolume24hUsd > 0) || (q.minOiUsd != null && q.minOiUsd > 0);
+  const hasVol = q.maxStdAnnPct != null && q.maxStdAnnPct > 0;
+  return hasFdv && hasLiq && hasVol;
+}
+
+export function applyFundingArbPreset(
+  prev: FundingArbStateQuery,
+  mode: 'curated' | 'all',
+): FundingArbStateQuery {
+  const kept: Partial<FundingArbStateQuery> = {
+    ...scenarioValues(prev),
+    ...normalizeStrategyParams(prev),
+    viewMode: prev.viewMode,
+    execMode: prev.execMode,
+    varTier: prev.varTier,
+    paybackBasis: prev.paybackBasis,
+    pageSize: prev.pageSize,
+    search: prev.search,
+  };
+  if (mode === 'curated') {
+    return {
+      ...CURATED_FUNDING_ARB_QUERY,
+      ...kept,
+      excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+      venues: undefined,
+      strategy: 'all',
+      venue: 'all',
+      page: 1,
+    };
+  }
+  return {
+    ...DEFAULT_FUNDING_ARB_QUERY,
+    ...kept,
+    strategy: prev.strategy ?? 'all',
+    venues: undefined,
+    excludeVenues: undefined,
+    minFdvUsd: undefined,
+    maxRank: undefined,
+    minVolume24hUsd: undefined,
+    minOiUsd: undefined,
+    allowUnsupportedOiByVolume: undefined,
+    maxStdAnnPct: undefined,
+    excludeFlipped: undefined,
+    page: 1,
+  };
+}
+
 export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): string {
   const q: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY, ...query };
   const params = scenarioSearch(q);
@@ -264,6 +324,17 @@ export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): 
   params.set('paybackBasis', q.paybackBasis);
   if (q.category !== 'all') params.set('category', q.category);
   if (q.venue !== 'all') params.set('venue', q.venue);
+  if (q.venues && q.venues.length > 0) params.set('venues', q.venues.join(','));
+  if (q.excludeVenues && q.excludeVenues.length > 0) params.set('excludeVenues', q.excludeVenues.join(','));
+  if (q.minFdvUsd != null && Number.isFinite(q.minFdvUsd) && q.minFdvUsd > 0) params.set('minFdvUsd', String(q.minFdvUsd));
+  if (q.maxRank != null && Number.isInteger(q.maxRank) && q.maxRank > 0) params.set('maxRank', String(q.maxRank));
+  if (q.minVolume24hUsd != null && Number.isFinite(q.minVolume24hUsd) && q.minVolume24hUsd > 0) params.set('minVolume24h', String(q.minVolume24hUsd));
+  if (q.minOiUsd != null && Number.isFinite(q.minOiUsd) && q.minOiUsd > 0) params.set('minOi', String(q.minOiUsd));
+  if (q.allowUnsupportedOiByVolume !== undefined && q.minOiUsd != null && q.minOiUsd > 0) {
+    params.set('allowUnsupportedOiByVolume', q.allowUnsupportedOiByVolume ? '1' : '0');
+  }
+  if (q.maxStdAnnPct != null && Number.isFinite(q.maxStdAnnPct) && q.maxStdAnnPct > 0) params.set('maxStdAnn', String(q.maxStdAnnPct));
+  if (q.excludeFlipped) params.set('excludeFlipped', '1');
   if (q.strategy && q.strategy !== 'all') params.set('strategy', q.strategy);
   if (q.stability !== 'all') params.set('stability', q.stability);
   if (q.minGapAnnPct !== null && Number.isFinite(q.minGapAnnPct)) params.set('minGap', String(q.minGapAnnPct));
@@ -297,19 +368,44 @@ export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsPa
   return `${FUNDING_ARB_DETAIL_PATH}?${params.toString()}`;
 }
 
-/** 本机记住的机会榜参数。搜索词与页码不记，按页面上一次的选择恢复。 */
-export const FUNDING_ARB_PREFS_KEY = 'tp.fundingArb.query.v1';
+/** 本机记住的机会榜参数（v2 默认开启精选：高FDV低波强流动）。搜索词与页码不记，按页面上一次的选择恢复。 */
+export const FUNDING_ARB_PREFS_KEY = 'tp.fundingArb.query.v2';
+export const FUNDING_ARB_LEGACY_PREFS_KEY = 'tp.fundingArb.query.v1';
 
 function prefsStorage(): Storage | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage; }
   catch { return null; }
 }
 
+function parseVenueListPref(raw: unknown): FundingArbVenueId[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<FundingArbVenueId>();
+  const out: FundingArbVenueId[] = [];
+  for (const item of raw) {
+    if (isFundingArbVenueId(item) && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...CURATED_FUNDING_ARB_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
+  }
   const base: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY };
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
   const v = raw as Record<string, unknown>;
   const numberIn = (x: unknown, lo: number, hi: number) => typeof x === 'number' && Number.isFinite(x) && x >= lo && x <= hi;
+  const venues = parseVenueListPref(v.venues);
+  const excludeVenues = parseVenueListPref(v.excludeVenues);
+  const minFdvUsd = numberIn(v.minFdvUsd, 1, 1e13) ? round2(v.minFdvUsd as number) : undefined;
+  const maxRank = Number.isInteger(v.maxRank) && numberIn(v.maxRank, 1, 10_000) ? (v.maxRank as number) : undefined;
+  const minVolume24hUsd = numberIn(v.minVolume24hUsd, 1, 1e12) ? round2(v.minVolume24hUsd as number) : undefined;
+  const minOiUsd = numberIn(v.minOiUsd, 1, 1e12) ? round2(v.minOiUsd as number) : undefined;
+  const allowUnsupportedOiByVolume = typeof v.allowUnsupportedOiByVolume === 'boolean' ? v.allowUnsupportedOiByVolume : undefined;
+  const maxStdAnnPct = numberIn(v.maxStdAnnPct, 0.1, 500) ? round2(v.maxStdAnnPct as number) : undefined;
+  const excludeFlipped = typeof v.excludeFlipped === 'boolean' ? v.excludeFlipped : undefined;
   return {
     ...base,
     ...scenarioValues(v as Partial<FundingArbEconomicsParams>),
@@ -322,6 +418,15 @@ export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
     paybackBasis: isFundingArbPaybackBasis(v.paybackBasis) ? v.paybackBasis : base.paybackBasis,
     category: v.category === 'all' || isFundingArbCategory(v.category) ? v.category : base.category,
     venue: v.venue === 'all' || isFundingArbVenueId(v.venue) ? v.venue : base.venue,
+    ...(venues && venues.length > 0 ? { venues } : {}),
+    ...(excludeVenues && excludeVenues.length > 0 ? { excludeVenues } : {}),
+    ...(minFdvUsd !== undefined ? { minFdvUsd } : {}),
+    ...(maxRank !== undefined ? { maxRank } : {}),
+    ...(minVolume24hUsd !== undefined ? { minVolume24hUsd } : {}),
+    ...(minOiUsd !== undefined ? { minOiUsd } : {}),
+    ...(allowUnsupportedOiByVolume !== undefined ? { allowUnsupportedOiByVolume } : {}),
+    ...(maxStdAnnPct !== undefined ? { maxStdAnnPct } : {}),
+    ...(excludeFlipped ? { excludeFlipped: true } : {}),
     stability: isFundingArbStabilityFilter(v.stability) ? v.stability : base.stability,
     minGapAnnPct: numberIn(v.minGapAnnPct, -500, 1000) ? v.minGapAnnPct as number : null,
     maxPaybackDays: numberIn(v.maxPaybackDays, 0, 365) ? v.maxPaybackDays as number : null,
@@ -335,9 +440,15 @@ export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
 export function loadFundingArbPrefs(storage: Storage | null = prefsStorage()): FundingArbStateQuery {
   try {
     const text = storage?.getItem(FUNDING_ARB_PREFS_KEY);
-    return parseFundingArbPrefs(text ? JSON.parse(text) : null);
+    if (text) return parseFundingArbPrefs(JSON.parse(text));
+    const legacyText = storage?.getItem(FUNDING_ARB_LEGACY_PREFS_KEY);
+    if (legacyText) {
+      const legacy = parseFundingArbPrefs(JSON.parse(legacyText));
+      return applyFundingArbPreset(legacy, 'curated');
+    }
+    return { ...CURATED_FUNDING_ARB_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
   } catch {
-    return { ...DEFAULT_FUNDING_ARB_QUERY };
+    return { ...CURATED_FUNDING_ARB_QUERY, excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES] };
   }
 }
 
@@ -879,6 +990,24 @@ export function fmtCompactUsd(usd: number | null | undefined): string {
   return `$${usd.toFixed(0)}`;
 }
 
+export function fmtFundamentalsLabel(fund: FundingArbRowFundamentals | null | undefined): string | null {
+  if (!fund) return null;
+  const parts: string[] = [];
+  if (fund.marketCapRank != null && fund.marketCapRank > 0) {
+    parts.push(`#${fund.marketCapRank}`);
+  }
+  const val = effectiveValuationUsd(fund);
+  if (val != null) {
+    parts.push(`${fund.fdvUsd != null && fund.fdvUsd > 0 ? 'FDV' : '市值'} ${fmtCompactUsd(val)}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+export function fmtStdAnnPct(stdDiff: number | null | undefined): string | null {
+  if (stdDiff === null || stdDiff === undefined || !Number.isFinite(stdDiff) || stdDiff < 0) return null;
+  return `σ ${(stdDiff * 100).toFixed(1)}%`;
+}
+
 export function fmtAge(ts: number | null | undefined, now: number): string {
   if (ts === null || ts === undefined || !Number.isFinite(ts)) return '—';
   const sec = Math.max(0, Math.round((now - ts) / 1000));
@@ -970,6 +1099,9 @@ export function venueLabel(id: string): string {
 }
 
 export {
+  CURATED_DEFAULTS,
+  FUNDING_ARB_CURATED_EXCLUDE_VENUES,
+  FUNDING_ARB_CURATED_VENUES,
   FUNDING_ARB_VENUES,
   FUNDING_ARB_STRATEGY_DEFAULTS,
   isCoreFundingArbVenueId,

@@ -26,6 +26,9 @@ export interface PerpetualMarketMetricsService {
   warm(quotes: Iterable<PerpetualQuote>): void;
   /** Accepts `{ pairs }` (<=30 pairs) or `{ legs }` (<=30 single legs). Throws an Error with `status: 400` for an invalid batch. */
   read(input: PerpetualMarketMetricsReadInput | unknown): PerpetualMarketMetricsReport;
+  /** Pure in-memory full snapshot of valid cached + standby readings (zero network, zero registration side-effects). */
+  peekAll(): PerpetualMarketMetricsReport;
+  revision(): number;
   metrics(): { cached: number; inFlight: number; storageError: string };
 }
 export declare function perpetualMetricsIdentity(market: PerpetualMarket): string;

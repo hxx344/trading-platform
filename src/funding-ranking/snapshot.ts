@@ -14,6 +14,20 @@ export interface FundingRankingRow {
   sourceAt: number | null;
   receivedAt: number;
   transport: 'ws' | 'rest';
+  base?: string;
+  assetClass?: 'crypto' | 'equity';
+  marketCapRank?: number | null;
+  fdvUsd?: number | null;
+  volume24hUsd?: number | null;
+  openInterestUsd?: number | null;
+  oiSupported?: boolean;
+  oiFallback?: boolean;
+}
+
+export interface FundingRankingFundamentalsStatus {
+  ready: boolean;
+  count: number;
+  error: string | null;
 }
 
 export interface FundingRankingCoverage {
@@ -33,6 +47,7 @@ export interface FundingRankingSnapshot {
   coverage: FundingRankingCoverage;
   /** Full-universe max |annualizedRate| across all eligible contracts before top-30 truncation. */
   topAbsApr?: number | null;
+  fundamentalsStatus?: FundingRankingFundamentalsStatus;
   rows: FundingRankingRow[];
 }
 
@@ -42,6 +57,9 @@ const count = (value: unknown): value is number => typeof value === 'number' && 
 const timestamp = (value: unknown): value is number => count(value) && value > 0 && value <= 8.64e15;
 const label = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 256;
 const rate = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+const optNonNegNum = (value: unknown): boolean => value === undefined || value === null || (rate(value) && value >= 0);
+const optPosInt = (value: unknown): boolean => value === undefined || value === null || (count(value) && value > 0);
+const optBool = (value: unknown): boolean => value === undefined || typeof value === 'boolean';
 
 function validRow(value: unknown): value is FundingRankingRow {
   return record(value)
@@ -49,7 +67,22 @@ function validRow(value: unknown): value is FundingRankingRow {
     && rate(value.fundingRate) && rate(value.intervalHours) && value.intervalHours > 0 && value.intervalHours <= 168
     && rate(value.rate8h) && rate(value.annualizedRate)
     && (value.sourceAt === null || timestamp(value.sourceAt)) && timestamp(value.receivedAt)
-    && (value.transport === 'ws' || value.transport === 'rest');
+    && (value.transport === 'ws' || value.transport === 'rest')
+    && (value.base === undefined || label(value.base))
+    && (value.assetClass === undefined || value.assetClass === 'crypto' || value.assetClass === 'equity')
+    && optPosInt(value.marketCapRank)
+    && optNonNegNum(value.fdvUsd)
+    && optNonNegNum(value.volume24hUsd)
+    && optNonNegNum(value.openInterestUsd)
+    && optBool(value.oiSupported)
+    && optBool(value.oiFallback);
+}
+
+function validFundamentalsStatus(value: unknown): value is FundingRankingFundamentalsStatus {
+  return record(value)
+    && typeof value.ready === 'boolean'
+    && count(value.count)
+    && (value.error === null || typeof value.error === 'string');
 }
 
 export function parseFundingRankingSnapshot(value: unknown): FundingRankingSnapshot {
@@ -58,12 +91,15 @@ export function parseFundingRankingSnapshot(value: unknown): FundingRankingSnaps
     const { venues, onlineVenues, contracts, eligible, missing, stale } = value.coverage;
     const rawTopAbsApr = value.topAbsApr;
     const validTopAbsApr = rawTopAbsApr === undefined || rawTopAbsApr === null || (rate(rawTopAbsApr) && rawTopAbsApr >= 0);
-    if (validTopAbsApr && count(venues) && count(onlineVenues) && onlineVenues <= venues && count(contracts) && count(eligible)
+    const rawFundStatus = value.fundamentalsStatus;
+    const validFundStatus = rawFundStatus === undefined || validFundamentalsStatus(rawFundStatus);
+    if (validTopAbsApr && validFundStatus && count(venues) && count(onlineVenues) && onlineVenues <= venues && count(contracts) && count(eligible)
       && count(missing) && count(stale) && contracts === eligible + missing + stale && value.rows.length === Math.min(eligible, FUNDING_RANK_LIMIT)
       && Boolean(value.rows.length) === (value.status === 'live' || value.status === 'partial' || value.status === 'snapshot')) {
       return { schemaVersion: 1, status: value.status as FundingRankingSnapshot['status'], generatedAt: value.generatedAt,
         coverage: { venues, onlineVenues, contracts, eligible, missing, stale },
         ...(rawTopAbsApr !== undefined ? { topAbsApr: rawTopAbsApr } : {}),
+        ...(rawFundStatus !== undefined ? { fundamentalsStatus: rawFundStatus } : {}),
         rows: value.rows };
     }
   }

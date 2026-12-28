@@ -1,6 +1,10 @@
 // 原生跨所 4/6/8 腿资金费率套利求解器共享类型契约、参数边界与校验模块（docs/funding-arb.md）。
 // 零 node:* 依赖：供服务端求解器、HTTP 路由与前端懒加载工作区共享同一套类型与参数规则。
 import {
+  CURATED_DEFAULTS,
+} from '../vendor/perpetual-curated.ts';
+import {
+  FUNDING_ARB_CURATED_EXCLUDE_VENUES,
   FUNDING_ARB_STEP_MINUTES,
   FUNDING_ARB_RETENTION_DAYS,
   isFundingArbCategory,
@@ -121,11 +125,37 @@ export interface MultiLegQuery {
   slippageBps: number;
   /** 单腿最低名义金额门槛（USD）。 */
   minLegUsd: number;
+  /** 可选黑名单场所（任一腿命中则剪枝）。 */
+  excludeVenues?: FundingArbVenueId[];
+  /** 可选估值门槛（USD，与 maxRank 同开时对加密货币取 OR）。 */
+  minFdvUsd?: number | null;
+  /** 可选市值排名门槛（Top N，与 minFdvUsd 同开时对加密货币取 OR）。 */
+  maxRank?: number | null;
+  /** 可选每腿最低 24h 成交额（USD）。 */
+  minLegVolume24hUsd?: number | null;
+  /** 可选每腿最低持仓量 OI（USD）。 */
+  minLegOiUsd?: number | null;
+  /** OI 未披露场所是否允许按 24h 成交额 >= max(minVol, minOi) 兜底核验。 */
+  allowUnsupportedOiByVolume?: boolean;
+  /** 可选单对最大费差年化标准差（%，缺失或超限剪枝）。 */
+  maxPairStdAnnPct?: number | null;
   screen: MultiLegScreen;
   sort: MultiLegSortKey;
   page: number;
   pageSize: number;
 }
+
+export const MULTI_LEG_CURATED_QUERY: Readonly<Partial<MultiLegQuery>> = Object.freeze({
+  category: 'crypto',
+  window: '30d',
+  excludeVenues: [...FUNDING_ARB_CURATED_EXCLUDE_VENUES],
+  minFdvUsd: CURATED_DEFAULTS.minFdvUsd,
+  maxRank: CURATED_DEFAULTS.maxMarketCapRank,
+  minLegVolume24hUsd: CURATED_DEFAULTS.minVolume24hUsd,
+  minLegOiUsd: CURATED_DEFAULTS.minOiUsd,
+  allowUnsupportedOiByVolume: CURATED_DEFAULTS.allowUnsupportedOiByVolume,
+  maxPairStdAnnPct: CURATED_DEFAULTS.maxStdAnnPct,
+});
 
 export const DEFAULT_MULTI_LEG_QUERY: Readonly<MultiLegQuery> = Object.freeze({
   legCount: 'all',
@@ -253,10 +283,12 @@ export function validateMultiLegNumberParam(
 }
 
 const SUPPORTED_QUERY_KEYS = new Set<string>([
+  'preset',
   'legCount',
   'topology',
   'category',
   'venue',
+  'excludeVenues',
   'anchorSymbol',
   'window',
   'capitalUsd',
@@ -270,11 +302,61 @@ const SUPPORTED_QUERY_KEYS = new Set<string>([
   'paybackBasis',
   'slippageBps',
   'minLegUsd',
+  'minFdvUsd',
+  'maxRank',
+  'minLegVolume24hUsd',
+  'minLegOiUsd',
+  'allowUnsupportedOiByVolume',
+  'maxPairStdAnnPct',
   'screen',
   'sort',
   'page',
   'pageSize',
 ]);
+
+function parseOptNonNegBound(raw: string | null, max: number, label: string): { ok: true; value: number | null; present: boolean } | { ok: false; error: string } {
+  if (raw === null || raw.trim() === '') return { ok: true, value: null, present: raw !== null };
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < 0 || n > max) {
+    return { ok: false, error: `${label} 须在 0–${max} 之间` };
+  }
+  return { ok: true, value: n === 0 ? null : round2(n), present: true };
+}
+
+function parseOptPosIntBound(raw: string | null, max: number, label: string): { ok: true; value: number | null; present: boolean } | { ok: false; error: string } {
+  if (raw === null || raw.trim() === '') return { ok: true, value: null, present: raw !== null };
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0 || n > max) {
+    return { ok: false, error: `${label} 须为 0–${max} 的整数` };
+  }
+  return { ok: true, value: n === 0 ? null : n, present: true };
+}
+
+function parseOptBool(raw: string | null, label: string): { ok: true; value: boolean | undefined } | { ok: false; error: string } {
+  if (raw === null || raw.trim() === '') return { ok: true, value: undefined };
+  const v = raw.trim().toLowerCase();
+  if (v === '1' || v === 'true') return { ok: true, value: true };
+  if (v === '0' || v === 'false') return { ok: true, value: false };
+  return { ok: false, error: `${label} 须为 1/0 或 true/false` };
+}
+
+function parseVenueCsv(raw: string | null, label: string): { ok: true; value: FundingArbVenueId[] | undefined; present: boolean } | { ok: false; error: string } {
+  if (raw === null) return { ok: true, value: undefined, present: false };
+  const trimmed = raw.trim();
+  if (trimmed === '') return { ok: true, value: [], present: true };
+  const parts = trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  if (parts.length > 16) return { ok: false, error: `${label} 数量超出上限` };
+  const seen = new Set<FundingArbVenueId>();
+  const list: FundingArbVenueId[] = [];
+  for (const part of parts) {
+    if (!isFundingArbVenueId(part)) return { ok: false, error: `${label} 含不支持的场所：${part}` };
+    if (!seen.has(part)) {
+      seen.add(part);
+      list.push(part);
+    }
+  }
+  return { ok: true, value: list, present: true };
+}
 
 /**
  * 解析并严格校验 `GET /api/funding-arb/multi-leg` 查询参数（前后端通用，零 node:* 依赖）。
@@ -294,28 +376,36 @@ export function parseMultiLegSearchParams(
     }
   }
 
+  const presetRaw = (params.get('preset') ?? '').trim();
+  if (presetRaw !== '' && presetRaw !== 'curated') {
+    return { ok: false, error: 'preset 仅支持 curated' };
+  }
+  const baseQuery: MultiLegQuery = presetRaw === 'curated'
+    ? { ...DEFAULT_MULTI_LEG_QUERY, ...MULTI_LEG_CURATED_QUERY }
+    : { ...DEFAULT_MULTI_LEG_QUERY };
+
   const legCountRaw = params.get('legCount');
   const legCount = legCountRaw === null || legCountRaw.trim() === ''
-    ? DEFAULT_MULTI_LEG_QUERY.legCount
+    ? baseQuery.legCount
     : parseMultiLegCountFilter(legCountRaw.trim());
   if (legCount === null) {
     return { ok: false, error: 'legCount 仅支持 all、4、6 或 8' };
   }
 
   const topologyRaw = (params.get('topology') ?? '').trim();
-  const topology = topologyRaw === '' ? DEFAULT_MULTI_LEG_QUERY.topology : topologyRaw;
+  const topology = topologyRaw === '' ? baseQuery.topology : topologyRaw;
   if (!isMultiLegTopologyFilter(topology)) {
     return { ok: false, error: 'topology 仅支持 all、dual_venue 或 multi_venue' };
   }
 
   const categoryRaw = (params.get('category') ?? '').trim();
-  const category = categoryRaw === '' ? DEFAULT_MULTI_LEG_QUERY.category : categoryRaw;
+  const category = categoryRaw === '' ? baseQuery.category : categoryRaw;
   if (category !== 'all' && !isFundingArbCategory(category)) {
     return { ok: false, error: 'category 仅支持 all、crypto 或 equity' };
   }
 
   const venueRaw = (params.get('venue') ?? '').trim();
-  const venue = venueRaw === '' ? DEFAULT_MULTI_LEG_QUERY.venue : venueRaw;
+  const venue = venueRaw === '' ? baseQuery.venue : venueRaw;
   if (venue !== 'all' && (!isFundingArbVenueId(venue) || isSyntheticSpotVenue(venue))) {
     return { ok: false, error: 'venue 须为 all 或受支持的原生永续场所' };
   }
@@ -329,35 +419,35 @@ export function parseMultiLegSearchParams(
   }
 
   const windowRaw = (params.get('window') ?? '').trim();
-  const window = windowRaw === '' ? DEFAULT_MULTI_LEG_QUERY.window : windowRaw;
+  const window = windowRaw === '' ? baseQuery.window : windowRaw;
   if (!isFundingArbWindow(window)) {
-    return { ok: false, error: 'window 仅支持 24h、3d 或 7d' };
+    return { ok: false, error: 'window 仅支持 24h、3d、7d 或 30d' };
   }
 
   const execModeRaw = (params.get('execMode') ?? '').trim();
-  const execMode = execModeRaw === '' ? DEFAULT_MULTI_LEG_QUERY.execMode : execModeRaw;
+  const execMode = execModeRaw === '' ? baseQuery.execMode : execModeRaw;
   if (!isFundingArbExecMode(execMode)) {
     return { ok: false, error: 'execMode 仅支持 taker 或 maker' };
   }
 
   const varTierRaw = (params.get('varTier') ?? '').trim();
-  const varTier = varTierRaw === '' ? DEFAULT_MULTI_LEG_QUERY.varTier : varTierRaw;
+  const varTier = varTierRaw === '' ? baseQuery.varTier : varTierRaw;
   if (!isFundingArbVarTier(varTier)) {
     return { ok: false, error: 'varTier 仅支持 base、1k 或 100k' };
   }
 
   const paybackBasisRaw = (params.get('paybackBasis') ?? '').trim();
-  const paybackBasis = paybackBasisRaw === '' ? DEFAULT_MULTI_LEG_QUERY.paybackBasis : paybackBasisRaw;
+  const paybackBasis = paybackBasisRaw === '' ? baseQuery.paybackBasis : paybackBasisRaw;
   if (!isFundingArbPaybackBasis(paybackBasis)) {
     return { ok: false, error: 'paybackBasis 仅支持 hist 或 current' };
   }
 
-  const screen = params.get('screen')?.trim() || DEFAULT_MULTI_LEG_QUERY.screen;
+  const screen = params.get('screen')?.trim() || baseQuery.screen;
   if (!isMultiLegScreen(screen)) {
     return { ok: false, error: 'screen 仅支持 all、positive 或 qualified' };
   }
   const sortRaw = (params.get('sort') ?? '').trim();
-  const sort = sortRaw === '' ? DEFAULT_MULTI_LEG_QUERY.sort : sortRaw;
+  const sort = sortRaw === '' ? baseQuery.sort : sortRaw;
   if (!isMultiLegSortKey(sort)) {
     return { ok: false, error: 'sort 参数无效' };
   }
@@ -365,7 +455,7 @@ export function parseMultiLegSearchParams(
   const readNum = (key: MultiLegNumericParamKey): { ok: true; value: number } | { ok: false; error: string } => {
     const raw = params.get(key);
     if (raw === null || raw.trim() === '') {
-      return { ok: true, value: DEFAULT_MULTI_LEG_QUERY[key] };
+      return { ok: true, value: baseQuery[key] };
     }
     return validateMultiLegNumberParam(raw, key);
   };
@@ -391,6 +481,29 @@ export function parseMultiLegSearchParams(
   const pageSizeRes = readNum('pageSize');
   if (!pageSizeRes.ok) return pageSizeRes;
 
+  const excludeVenuesRes = parseVenueCsv(params.get('excludeVenues'), 'excludeVenues');
+  if (!excludeVenuesRes.ok) return excludeVenuesRes;
+  const minFdvRes = parseOptNonNegBound(params.get('minFdvUsd'), 1e13, 'minFdvUsd');
+  if (!minFdvRes.ok) return minFdvRes;
+  const maxRankRes = parseOptPosIntBound(params.get('maxRank'), 10_000, 'maxRank');
+  if (!maxRankRes.ok) return maxRankRes;
+  const minLegVolRes = parseOptNonNegBound(params.get('minLegVolume24hUsd'), 1e12, 'minLegVolume24hUsd');
+  if (!minLegVolRes.ok) return minLegVolRes;
+  const minLegOiRes = parseOptNonNegBound(params.get('minLegOiUsd'), 1e12, 'minLegOiUsd');
+  if (!minLegOiRes.ok) return minLegOiRes;
+  const allowOiFbRes = parseOptBool(params.get('allowUnsupportedOiByVolume'), 'allowUnsupportedOiByVolume');
+  if (!allowOiFbRes.ok) return allowOiFbRes;
+  const maxPairStdRes = parseOptNonNegBound(params.get('maxPairStdAnnPct'), 500, 'maxPairStdAnnPct');
+  if (!maxPairStdRes.ok) return maxPairStdRes;
+
+  const excludeVenues = excludeVenuesRes.present ? excludeVenuesRes.value : baseQuery.excludeVenues;
+  const minFdvUsd = minFdvRes.present ? minFdvRes.value : baseQuery.minFdvUsd;
+  const maxRank = maxRankRes.present ? maxRankRes.value : baseQuery.maxRank;
+  const minLegVolume24hUsd = minLegVolRes.present ? minLegVolRes.value : baseQuery.minLegVolume24hUsd;
+  const minLegOiUsd = minLegOiRes.present ? minLegOiRes.value : baseQuery.minLegOiUsd;
+  const allowUnsupportedOiByVolume = allowOiFbRes.value !== undefined ? allowOiFbRes.value : baseQuery.allowUnsupportedOiByVolume;
+  const maxPairStdAnnPct = maxPairStdRes.present ? maxPairStdRes.value : baseQuery.maxPairStdAnnPct;
+
   return {
     ok: true,
     value: {
@@ -411,6 +524,13 @@ export function parseMultiLegSearchParams(
       paybackBasis,
       slippageBps: slipRes.value,
       minLegUsd: minLegRes.value,
+      ...(excludeVenues !== undefined ? { excludeVenues } : {}),
+      ...(minFdvUsd !== undefined ? { minFdvUsd } : {}),
+      ...(maxRank !== undefined ? { maxRank } : {}),
+      ...(minLegVolume24hUsd !== undefined ? { minLegVolume24hUsd } : {}),
+      ...(minLegOiUsd !== undefined ? { minLegOiUsd } : {}),
+      ...(allowUnsupportedOiByVolume !== undefined ? { allowUnsupportedOiByVolume } : {}),
+      ...(maxPairStdAnnPct !== undefined ? { maxPairStdAnnPct } : {}),
       screen,
       sort,
       page: pageRes.value,
@@ -446,6 +566,29 @@ export function normalizeMultiLegQuery(input?: Partial<MultiLegQuery> | null): M
   const paybackBasis = isFundingArbPaybackBasis(input.paybackBasis) ? input.paybackBasis : DEFAULT_MULTI_LEG_QUERY.paybackBasis;
   const sort = isMultiLegSortKey(input.sort) ? input.sort : DEFAULT_MULTI_LEG_QUERY.sort;
 
+  const normOptNum = (v: unknown, max: number): number | null | undefined => {
+    if (v === undefined) return undefined;
+    if (v === null) return null;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= max) return round2(v);
+    return null;
+  };
+  const normOptRank = (v: unknown): number | null | undefined => {
+    if (v === undefined) return undefined;
+    if (v === null) return null;
+    if (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 10_000) return v;
+    return null;
+  };
+  const excludeVenues = Array.isArray(input.excludeVenues)
+    ? [...new Set(input.excludeVenues.filter(isFundingArbVenueId))]
+    : undefined;
+  const minFdvUsd = normOptNum(input.minFdvUsd, 1e13);
+  const maxRank = normOptRank(input.maxRank);
+  const minLegVolume24hUsd = normOptNum(input.minLegVolume24hUsd, 1e12);
+  const minLegOiUsd = normOptNum(input.minLegOiUsd, 1e12);
+  const allowUnsupportedOiByVolume = typeof input.allowUnsupportedOiByVolume === 'boolean'
+    ? input.allowUnsupportedOiByVolume : undefined;
+  const maxPairStdAnnPct = normOptNum(input.maxPairStdAnnPct, 500);
+
   return {
     legCount,
     topology,
@@ -464,6 +607,13 @@ export function normalizeMultiLegQuery(input?: Partial<MultiLegQuery> | null): M
     paybackBasis,
     slippageBps: pickNum('slippageBps'),
     minLegUsd: pickNum('minLegUsd'),
+    ...(excludeVenues !== undefined ? { excludeVenues } : {}),
+    ...(minFdvUsd !== undefined ? { minFdvUsd } : {}),
+    ...(maxRank !== undefined ? { maxRank } : {}),
+    ...(minLegVolume24hUsd !== undefined ? { minLegVolume24hUsd } : {}),
+    ...(minLegOiUsd !== undefined ? { minLegOiUsd } : {}),
+    ...(allowUnsupportedOiByVolume !== undefined ? { allowUnsupportedOiByVolume } : {}),
+    ...(maxPairStdAnnPct !== undefined ? { maxPairStdAnnPct } : {}),
     screen: isMultiLegScreen(input.screen) ? input.screen : DEFAULT_MULTI_LEG_QUERY.screen,
     sort,
     page: pickNum('page'),
@@ -517,6 +667,7 @@ export type MultiLegAssetTier = 'bluechip' | 'large' | 'mid' | 'small';
 export type MultiLegAdlRiskLevel = 'low' | 'medium' | 'high';
 
 export interface MultiLegAssetMetricsHint {
+  marketCapRank?: number | null;
   fdvUsd: number | null;
   marketCapUsd: number | null;
   totalOiUsd: number | null;
@@ -830,6 +981,8 @@ export interface MultiLegPairBreakdown {
   missingCostNote: string | null;
   /** 该标的 1 日对数收益波动率（小数）。 */
   dailyVol: number;
+  /** 市值排名（CoinGecko Top N；缺失时为 null）。 */
+  marketCapRank?: number | null;
   /** 完全稀释估值 FDV（USD；缺失真实外部估值时为 null）。 */
   fdvUsd: number | null;
   /** 流通市值（USD；缺失真实外部估值时为 null）。 */
@@ -855,6 +1008,10 @@ export interface MultiLegQualityMetrics {
   assetTier: MultiLegAssetTier;
   /** 是否全部组成标的均为头部蓝筹大容量标的（如 BTC + ETH）。 */
   isBlueChip: boolean;
+  /** 各组成标的最靠后的市值排名（越大越靠后；任一缺失时为 null）。 */
+  maxMarketCapRank?: number | null;
+  /** 组合是否包含 OI 未披露场所按 24h 成交额兜底核验的腿。 */
+  oiFallbackUsed?: boolean;
   /** 各组成标的最低真实估值 FDV（USD；任一标的缺失外部估值时诚实置 null）。 */
   minFdvUsd: number | null;
   /** 按单边名义权重加权的几何均值真实估值 FDV（USD；全部缺失外部估值时为 null）。 */

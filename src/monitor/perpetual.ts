@@ -59,14 +59,16 @@ import { confirmedListing, listingChanged, type PriceHistoryReply } from '../ven
 import { createPerpetualQualityService, type PerpetualQualityStore } from '../vendor/perpetual-quality-service.mjs';
 import { createFundamentalsClient, type FundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
 import { fetchPositioning, type PositioningFetch } from '../vendor/perpetual-positioning.mjs';
-import type { PerpetualQualityReport } from '../vendor/perpetual-quality.ts';
+import type { PerpetualQualityReport, TokenFundamentals } from '../vendor/perpetual-quality.ts';
+import { DOLLAR_METRIC_CURRENCIES, isOiSupportedVenue, type PerpetualScreenMeta, type PerpetualScreenMetaFundamental, type PerpetualScreenMetaLegMetric } from '../vendor/perpetual-curated.ts';
 import { createPerpetualPaperService, type PerpetualPaperStore } from '../vendor/perpetual-paper-service.mjs';
 import { PERPETUAL_PAPER_FILE, perpetualPaperAdoptionLine, type PerpetualPaperAdoption, type PerpetualPaperFileStore } from './perpetual-paper-store.ts';
 import type { PerpetualPaperView } from '../vendor/perpetual-paper.ts';
 import type { PerpetualFundingHistoryReport } from '../vendor/perpetual-funding-history.ts';
 import type { PerpetualScannerDataReport } from '../vendor/perpetual-scanner-data.ts';
 import { createPerpetualMetricsReader } from '../vendor/perpetual-metrics-reader.mjs';
-import type { PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
+import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
+import type { TokenRegimeMarketMetricsSnapshot } from '../token-regime/feed.ts';
 import { MAX_FUTURE_MS, PERPETUAL_STALE_MS, createPerpetualChangedPatch, perpetualPriceIdentity, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualSnapshot, type PerpetualStatus } from '../vendor/perpetual-stream.mjs';
 
 /** A reader whose unsent frames pass this is dropped (the workbench's limit). */
@@ -107,7 +109,9 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
    * M-5d2: the quality service's sources. `coinIds` / `apiKey` are PERPETUAL_COIN_IDS and COINGECKO_DEMO_API_KEY (service/monitor.ts);
    * `fetchImpl` stands in for CoinGecko and the ratio venues; `fundamentals` / `positioningFetch` replace the clients outright.
    */
-  quality?: { fetchImpl?: Fetcher; coinIds?: Record<string, string>; apiKey?: string; fundamentals?: FundamentalsClient; positioningFetch?: PositioningFetch };
+  quality?: { fetchImpl?: Fetcher; coinIds?: Record<string, string>; apiKey?: string; fundamentals?: FundamentalsClient; positioningFetch?: PositioningFetch; syncTopMarkets?: boolean };
+  /** Optional read-only memory feed from token-regime for bulk per-venue 24h volume & OI enrichment. */
+  tokenRegimeMetrics?: (at: number) => TokenRegimeMarketMetricsSnapshot | null;
   /** M-5b1/M-5b2/M-5c/M-5d2: the metrics, funding and price history and quality-sample cache (perpetual-cache.sqlite); without it all live in memory. */
   cache?: (PerpetualContractMetricsStore & Partial<PerpetualFundingHistoryStore> & Partial<PerpetualPriceHistoryStore> & PerpetualQualityStore) | null;
   /** M-5b1: set when the cache file could not be opened; every metrics report then carries it as its storageError. */
@@ -151,7 +155,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const {
     exchanges = EXCHANGES, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
     staleAfterMs = PERPETUAL_STALE_MS, broadcastIntervalMs = STREAM_OBSERVATION_MS, fetchImpl, execution: executionOptions,
-    metrics: metricsOptions, fundingHistory: fundingOptions, fundingGuard: providedFundingGuard, priceHistory: priceOptions, quality: qualityOptions, cache = null, cacheUnavailable,
+    metrics: metricsOptions, fundingHistory: fundingOptions, fundingGuard: providedFundingGuard, priceHistory: priceOptions, quality: qualityOptions, tokenRegimeMetrics, cache = null, cacheUnavailable,
     paper: paperOptions, remote,
   } = options;
   const localFundingGuard = remote ? null : (providedFundingGuard ?? createBinanceFundingGuard({ now: clock }));
@@ -340,7 +344,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const persistence = createPerpetualPersistence({ clock, staleAfterMs });
   const qualityFetch = qualityOptions?.fetchImpl ?? fetchImpl;
   const fundamentalsClient: FundamentalsClient = remote?.fundamentals ?? qualityOptions?.fundamentals ?? createFundamentalsClient({
-    clock, ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}), ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}), ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
+    clock,
+    syncTopMarkets: qualityOptions?.syncTopMarkets ?? true,
+    ...(qualityOptions?.coinIds ? { coinIds: qualityOptions.coinIds } : {}),
+    ...(qualityOptions?.apiKey ? { apiKey: qualityOptions.apiKey } : {}),
+    ...(qualityFetch ? { fetchImpl: qualityFetch } : {}),
   });
   const quality = createPerpetualQualityService({
     getSnapshot: () => snapshot(), store: cache, clock,
@@ -617,7 +625,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           marketMetrics.warm([]);
           return;
         }
-        const plan = perpetualWarmup(monitor.liveQuotes(), now);
+        const plan = perpetualWarmup(monitor.liveQuotes(), now, base => fundamentalsClient.get(base) ?? null);
         marketMetrics.warm(plan.quotes);
         if (!plan.quotes.length) nextWarm = now + 1000;
         // An enabled settlement archive already follows the full directory.
@@ -932,15 +940,129 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     legPrice(exchange: string, symbol: string, range: { from: number; to: number }, signal: AbortSignal, expected?: string, listedAt?: number | null) {
       return readLeg(priceReader, exchange, symbol, range, signal, expected, listedAt);
     },
-    /** 纯内存只读查询已缓存的 CoinGecko 基本面（市值 / FDV），零外部网络请求；未运行或过期时返回 null。 */
+    /** 纯内存只读查询已缓存的 CoinGecko 基本面（市值 / FDV / Top 排名），零外部网络请求；未运行或过期时返回 null。 */
     peekFundamentals(base: string) {
       return running ? (fundamentalsClient.get(base) ?? null) : null;
+    },
+    /** 纯内存全量导出当前在线可比标的的新鲜基本面快照（零外部网络请求）。 */
+    peekAllFundamentals(): Record<string, TokenFundamentals> {
+      const out: Record<string, TokenFundamentals> = Object.create(null);
+      if (!running) return out;
+      const bases = new Set<string>();
+      for (const quote of quotes.values()) {
+        if (quote.comparable !== false && quote.base) bases.add(quote.base);
+      }
+      if (fundamentalsClient.snapshot) return fundamentalsClient.snapshot(bases);
+      for (const base of bases) {
+        const value = fundamentalsClient.get(base);
+        if (value) out[base] = value;
+      }
+      return out;
+    },
+    fundamentalsStatus(): { ready: boolean; count: number; error: string | null } {
+      const count = Object.keys(monitor.peekAllFundamentals()).length;
+      const qm = quality.metrics();
+      return { ready: count > 0, count, error: qm.metadataError ?? null };
     },
     fundamentalsExpiresAt(base: string): number | null {
       return running ? (fundamentalsClient.expiresAt?.(base) ?? null) : null;
     },
     fundamentalsRevision(): number {
       return running ? (fundamentalsClient.revision?.() ?? 0) : 0;
+    },
+    /** 纯内存全量导出已采集的市场指标快照（含 cache + standby，零网络请求与登记副作用）。 */
+    peekAllMetrics(): PerpetualMarketMetricsReport {
+      return running ? marketMetrics.peekAll() : { schemaVersion: 1, generatedAt: clock(), legs: Object.create(null) };
+    },
+    metricsRevision(): number {
+      return running ? marketMetrics.revision() : 0;
+    },
+    /** 供合约价差与资金费率排行首帧全市场精选使用的轻量元数据快照（纯内存只读，零外网请求）。 */
+    screenMeta(): PerpetualScreenMeta {
+      const now = clock();
+      const fundamentals: Record<string, PerpetualScreenMetaFundamental> = Object.create(null);
+      const metrics: Record<string, PerpetualScreenMetaLegMetric> = Object.create(null);
+      if (!running) {
+        return { schemaVersion: 1, generatedAt: now, fundamentalsStatus: { ready: false, count: 0, error: null }, fundamentals, metrics };
+      }
+      const live = monitor.liveQuotes();
+      const bases = new Set<string>();
+      for (const q of live) {
+        if (q.comparable !== false && q.base) bases.add(q.base);
+      }
+      const fundSnap = fundamentalsClient.snapshot ? fundamentalsClient.snapshot(bases) : null;
+      for (const base of bases) {
+        const value = fundSnap ? fundSnap[base] : fundamentalsClient.get(base);
+        if (!value) continue;
+        fundamentals[base] = {
+          coinId: value.coinId,
+          name: value.name,
+          marketCapRank: value.marketCapRank ?? null,
+          marketCapUsd: value.marketCapUsd ?? null,
+          fdvUsd: value.fdvUsd ?? null,
+          updatedAt: value.updatedAt ?? null,
+        };
+      }
+      const peeked = marketMetrics.peekAll();
+      const regime = tokenRegimeMetrics?.(now) ?? null;
+      const validDollarMetric = (
+        m: { value: number | null; currency: string | null; observedAt: number | null } | undefined,
+      ): { value: number; at: number } | null => {
+        if (!m || m.value === null || !Number.isFinite(m.value) || m.value < 0) return null;
+        if (!m.currency || !DOLLAR_METRIC_CURRENCIES.has(m.currency.toUpperCase())) return null;
+        if (m.observedAt === null || !Number.isFinite(m.observedAt) || m.observedAt > now + 5_000 || now - m.observedAt > PERPETUAL_MARKET_METRICS_STALE_MS) return null;
+        return { value: m.value, at: m.observedAt };
+      };
+      for (const q of live) {
+        if (q.comparable === false || !q.base) continue;
+        const key = `${q.exchange}:${q.symbol}`;
+        const leg = peeked.legs[key];
+        const vol = validDollarMetric(leg?.volume24h);
+        const oi = validDollarMetric(leg?.openInterest);
+        let volume24hUsd = vol?.value ?? null;
+        let volume24hAt = vol?.at ?? null;
+        let openInterestUsd = oi?.value ?? null;
+        let openInterestAt = oi?.at ?? null;
+        let source: 'metrics' | 'token-regime' = 'metrics';
+        if ((volume24hUsd === null || openInterestUsd === null) && regime && q.assetClass !== 'equity' && DOLLAR_METRIC_CURRENCIES.has(q.quoteCurrency.toUpperCase())) {
+          const bulk = regime.byBase.get(q.base.toUpperCase());
+          if (bulk) {
+            if (volume24hUsd === null) {
+              const rv = bulk.venueVolume24hUsd[q.exchange];
+              if (typeof rv === 'number' && Number.isFinite(rv) && rv >= 0) {
+                volume24hUsd = rv;
+                if (oi === null) source = 'token-regime';
+              }
+            }
+            if (openInterestUsd === null) {
+              const ro = bulk.venueOiUsd[q.exchange];
+              if (typeof ro === 'number' && Number.isFinite(ro) && ro >= 0) {
+                openInterestUsd = ro;
+                if (vol === null) source = 'token-regime';
+              }
+            }
+          }
+        }
+        if (volume24hUsd !== null || openInterestUsd !== null) {
+          metrics[key] = {
+            volume24hUsd,
+            volume24hAt,
+            openInterestUsd,
+            openInterestAt,
+            oiSupported: isOiSupportedVenue(q.exchange),
+            source,
+          };
+        }
+      }
+      const count = Object.keys(fundamentals).length;
+      const qm = quality.metrics();
+      return {
+        schemaVersion: 1,
+        generatedAt: now,
+        fundamentalsStatus: { ready: count > 0, count, error: qm.metadataError ?? null },
+        fundamentals,
+        metrics,
+      };
     },
     /** M-5b1/M-5e1: resolves once the last stop has written the metrics, histories and paper positions back (the cache file may close then). */
     settled: (): Promise<void> => metricsStopping,

@@ -2785,6 +2785,7 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
       perpetual: () => ({
         snapshot: () => ({}),
         summary: () => ({}),
+        screenMeta: () => ({}),
         depth: okAsync,
         exit: okAsync,
         fx: okAsync,
@@ -2838,7 +2839,7 @@ test('Issue #268: 生产写路由与高危二次校验全覆盖门禁（真实�
     const knownMonitorRegexes = new Set<string>([
       '/^\\/api\\/monitor\\/(anthropic|oil|goldoil|hynix|perpetual)\\/control$/',
       '/^\\/api\\/monitor\\/(anthropic|oil|goldoil|hynix|perpetual)\\//',
-      '/^\\/api\\/monitor\\/perpetual\\/(quote|summary|stream)$/',
+      '/^\\/api\\/monitor\\/perpetual\\/(quote|summary|stream|screen-meta)$/',
       '/^\\/api\\/monitor\\/perpetual\\/(depth|exit|fx|metrics|funding-history|scanner-data|price-history|quality|depth-verify)$/',
       '/^\\/api\\/monitor\\/perpetual\\/(diagnostics|alerts(?:\\/reviews)?)$/',
       '/^\\/api\\/monitor\\/(oil|goldoil|hynix)\\/alerts(\\/test)?$/',

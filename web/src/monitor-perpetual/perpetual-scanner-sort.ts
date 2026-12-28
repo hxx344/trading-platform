@@ -1,5 +1,6 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-sort.ts（提交 c84ba27）。改动：capital-metrics 与资金费历史指向 src/vendor 的副本。
 import type { PerpetualDepthVerifyReport } from "../../../src/monitor/perpetual-depth-verify.ts";
+import { effectiveValuationUsd, type PerpetualScreenMeta } from "../../../src/vendor/perpetual-curated.ts";
 import type { FundingWindowHours } from "../../../src/vendor/perpetual-funding-history.ts";
 import { fundingStabilityRankScore } from "../../../src/vendor/perpetual-funding-stability.ts";
 import { scannerDataStabilityForRow } from "../../../src/vendor/perpetual-scanner-data.ts";
@@ -11,10 +12,10 @@ import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, perpetualSpreadKey, quoteIsFresh, type PerpetualFilters, type PerpetualSpread } from "../../../src/vendor/perpetual-spreads.ts";
 import { compareVarStabilityMeta, hasVarStabilityScore, type VarPairMeta } from "./perpetual-variational.ts";
 
-export type ScannerSortColumn = "fundingSpread" | "fundingStability" | "fundingStability30d" | "depth" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d" | "quality";
+export type ScannerSortColumn = "fdv" | "fundingSpread" | "fundingStability" | "fundingStability30d" | "depth" | "annualized" | "volume" | "openInterest" | "quote" | "spread" | "capital" | "roc" | "history24h" | "history7d" | "history30d" | "quality";
 export interface ScannerSort { column: ScannerSortColumn; direction: "asc" | "desc"; leg?: "long" | "short" }
 
-const columns = new Set<string>(["fundingSpread", "fundingStability", "fundingStability30d", "depth", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d", "quality"]);
+const columns = new Set<string>(["fdv", "fundingSpread", "fundingStability", "fundingStability30d", "depth", "annualized", "volume", "openInterest", "quote", "spread", "capital", "roc", "history24h", "history7d", "history30d", "quality"]);
 const legColumns = new Set<ScannerSortColumn>(["volume", "openInterest", "quote"]);
 const historyWindows: Partial<Record<ScannerSortColumn, FundingWindowHours>> = { history24h: 24, history7d: 168, history30d: 720 };
 
@@ -57,13 +58,28 @@ type SortData = ScannerRangeData & {
   varMetaByKey?: ReadonlyMap<string, VarPairMeta>;
   depthReport?: PerpetualDepthVerifyReport | null;
   qualities?: ReadonlyMap<string, OpportunityQuality>;
+  screenMeta?: PerpetualScreenMeta | null;
 };
 const finite = (value: number | null | undefined): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 const numeric = (value: ScannerRangeValue): number | null => typeof value === "number" ? finite(value) : null;
 
 function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): number | null {
+  if (sort.column === "fdv") {
+    return finite(effectiveValuationUsd(data.screenMeta?.fundamentals[row.base]));
+  }
   if (sort.column === "fundingStability30d") {
-    if (row.long.exchange === "variational" || row.short.exchange === "variational") return null;
+    if (row.long.exchange === "variational" || row.short.exchange === "variational") {
+      const meta = data.varMetaByKey?.get(perpetualSpreadKey(row));
+      const st = meta?.stability;
+      if (!st || !st.sufficient || meta?.reversedAgainstRow || meta?.flipped) return null;
+      const meanAnn = finite(meta?.orientedMeanDiffAnn);
+      if (meanAnn === null || meanAnn <= 0) return null;
+      const meanDayPct = (meanAnn * 100) / 365;
+      const sameDir = Math.max(0, Math.min(1, (st.sameDirPct ?? 0) / 100));
+      const flips = Math.max(0, st.flips);
+      const stdAnnPct = st.stdDiff !== null && Number.isFinite(st.stdDiff) ? Math.max(0, st.stdDiff * 100) : 100;
+      return finite((meanDayPct * sameDir * (0.5 + 0.5 * sameDir)) / ((1 + 0.25 * flips) * (1 + stdAnnPct / 10)));
+    }
     const report = data.history ? { history: data.history } : null;
     const s30 = scannerDataStabilityForRow(report, row, 720, data.now);
     if (!s30 || s30.status !== "ready" || !s30.metrics || s30.validDays !== 30) return null;

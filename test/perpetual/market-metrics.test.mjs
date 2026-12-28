@@ -496,3 +496,21 @@ test('staggered quote recovery does not retire a registered contract with an unc
   f.service.warm(f.quotes);
   assert.equal(f.service.metrics().cached, 2);
 });
+
+test('metrics revision advances on disk cache load during initialize and on contract turnover eviction', async t => {
+  const first = fixture(t);
+  first.read();
+  await first.service.collect();
+  await first.service.stop();
+
+  const second = fixture(t, { store: first.store, start: false });
+  assert.equal(second.service.revision(), 0);
+  second.service.start();
+  assert.ok(second.service.revision() > 0, 'initialize() loading persisted metrics must advance revision');
+
+  const revBeforeTurnover = second.service.revision();
+  const binMarket = second.markets.get('binance:BTCUSDT');
+  binMarket.listedAt = NOW + 1_000;
+  second.service.warm(second.quotes);
+  assert.ok(second.service.revision() > revBeforeTurnover, 'warm() evicting replaced contract generation must advance revision');
+});

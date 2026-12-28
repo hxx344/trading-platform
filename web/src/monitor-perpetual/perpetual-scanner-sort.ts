@@ -56,6 +56,7 @@ type SortData = ScannerRangeData & {
   staleAfterMs: number;
   capital?: CapitalAssumptions;
   varMetaByKey?: ReadonlyMap<string, VarPairMeta>;
+  varStatsWindow?: string | null;
   depthReport?: PerpetualDepthVerifyReport | null;
   qualities?: ReadonlyMap<string, OpportunityQuality>;
   screenMeta?: PerpetualScreenMeta | null;
@@ -69,6 +70,7 @@ function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): num
   }
   if (sort.column === "fundingStability30d") {
     if (row.long.exchange === "variational" || row.short.exchange === "variational") {
+      if (data.varStatsWindow !== "7d") return null;
       const meta = data.varMetaByKey?.get(perpetualSpreadKey(row));
       const st = meta?.stability;
       if (!st || !st.sufficient || meta?.reversedAgainstRow || meta?.flipped) return null;

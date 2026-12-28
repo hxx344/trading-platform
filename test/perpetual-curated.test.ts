@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { createFundingArbFeed } from '../src/funding-arb/feed.ts';
+import { fundingArbHttp, fundingArbViews } from '../src/funding-arb/http.ts';
+import { openFundingArbStore } from '../src/funding-arb/store.ts';
+import { FUNDING_ARB_CURATED_QUERY, FUNDING_ARB_STEP_MS, fundingArbBucketFloor, legIdentity } from '../src/funding-arb/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
+import { readTokenFundingArbMultiLegView } from '../src/read-token.ts';
 import { fundingRankingHttp, parseFundingRankingQuery } from '../src/service/funding-ranking.ts';
 import {
   CURATED_DEFAULTS,
@@ -31,8 +39,11 @@ test('perpetual-curated 常量与高 FDV / 流动性判据边界（含 OI 未披
   assert.equal(OI_UNSUPPORTED_VENUES.has('lighter'), true);
   assert.equal(OI_UNSUPPORTED_VENUES.has('rh-lighter'), true);
   assert.equal(OI_UNSUPPORTED_VENUES.has('aster'), true);
+  assert.equal(OI_UNSUPPORTED_VENUES.has('hl-spot'), true);
+  assert.equal(OI_UNSUPPORTED_VENUES.has('hl-staked'), true);
   assert.equal(isOiSupportedVenue('binance'), true);
   assert.equal(isOiSupportedVenue('lighter'), false);
+  assert.equal(isOiSupportedVenue('hl-spot'), false);
 
   // effectiveValuationUsd: fdvUsd ?? marketCapUsd，忽略非法值
   assert.equal(effectiveValuationUsd({ fdvUsd: 2e9, marketCapUsd: 1e9 }), 2e9);
@@ -261,4 +272,217 @@ test('fundingRankingHttp 精选过滤在 Top-30 截断之前执行，排除 Krak
   assert.equal(strictOiReply.status, 200);
   const strictOiBody = strictOiReply.body as { rows: { exchange: string; base?: string }[] };
   assert.deepEqual(strictOiBody.rows.map(r => `${r.exchange}:${r.base}`), ['binance:BTC']);
+});
+
+test('fundingRankingHttp 离线快照回退对 category 失败关闭，且 excludeVenues 剔除截断行后降级为 partial', async () => {
+  const now = Date.now();
+  const offlineSnap = {
+    schemaVersion: 1 as const,
+    status: 'live' as const,
+    generatedAt: now,
+    coverage: { venues: 2, onlineVenues: 2, contracts: 2, eligible: 2, missing: 0, stale: 0 },
+    topAbsApr: 0.4,
+    rows: [
+      { exchange: 'kraken', exchangeName: 'Kraken', symbol: 'PF_BTCUSD', quoteCurrency: 'USD', fundingRate: 0.0005, intervalHours: 1, rate8h: 0.004, annualizedRate: 0.4, sourceAt: now, receivedAt: now, transport: 'ws' as const },
+      { exchange: 'binance', exchangeName: 'Binance', symbol: 'BTCUSDT', quoteCurrency: 'USDT', fundingRate: 0.0002, intervalHours: 8, rate8h: 0.0002, annualizedRate: 0.22, sourceAt: now, receivedAt: now, transport: 'ws' as const },
+    ],
+  };
+  const mod = fundingRankingHttp(
+    async () => offlineSnap,
+    undefined,
+    {
+      liveQuotes: () => [],
+      exchanges: () => [],
+      screenMeta: () => ({
+        schemaVersion: 1, generatedAt: now,
+        fundamentalsStatus: { ready: false, count: 0, error: null },
+        fundamentals: {}, metrics: {},
+      }),
+    },
+  );
+  const route = mod.routes[0]!;
+  const call = (query: string) => route.handle({
+    url: new URL(`http://127.0.0.1/api/monitor/perpetual/funding-ranking${query}`),
+    method: 'GET',
+    access: 'session',
+    sessionId: 's1',
+    params: [],
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+    guardReply() {},
+  } as ModuleRequest);
+
+  // category 筛选在无 liveQuotes 离线快照下无法核验 assetClass，必须 fail-closed
+  const equityReply = await call('?category=equity');
+  if (!('status' in equityReply)) assert.fail('expected json reply');
+  const equityBody = equityReply.body as { status: string; rows: unknown[] };
+  assert.equal(equityBody.status, 'unavailable');
+  assert.deepEqual(equityBody.rows, []);
+
+  // 仅 excludeVenues 剔除了已截断快照里的行时，不得伪报 live，须降级为 partial
+  const excludeReply = await call('?excludeVenues=kraken');
+  if (!('status' in excludeReply)) assert.fail('expected json reply');
+  const excludeBody = excludeReply.body as { status: string; rows: { exchange: string }[] };
+  assert.equal(excludeBody.status, 'partial');
+  assert.deepEqual(excludeBody.rows.map(r => r.exchange), ['binance']);
+});
+
+test('fundingArb 端到端精选边界：token-regime 无估值不误报 ready、负均值死区/过期拒放、spotPerp hl-spot 按量放行、parseStateQuery 拒绝未知/重复参数及多腿 fundamentalsStatus 缓存失效', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-curated-arb-'));
+  let closeFeed: (() => void) | null = null;
+  t.after(() => {
+    closeFeed?.();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const clock = Date.UTC(2026, 11, 20, 10, 0, 0);
+  // 为合成现货腿（hl-spot）预置 7 天 15m 本地采样桶，验证 30d 精选透明回退 7d 采样与 hl-spot 按量核验
+  {
+    const seedStore = openFundingArbStore({ dir, now: () => clock });
+    const ethSpotId = legIdentity({ assetKey: 'crypto:ETH', venue: 'hl-spot', contractSymbol: 'UETH/USDC', quoteCurrency: 'USDC', scaled: false, historyIdentity: 'hl-spot:UETH/USDC', listedAt: null });
+    const ethBinId = legIdentity({ assetKey: 'crypto:ETH', venue: 'binance', contractSymbol: 'ETHUSDT', quoteCurrency: 'USDT', scaled: false, historyIdentity: 'binance:ETHUSDT', listedAt: null });
+    const solSpotId = legIdentity({ assetKey: 'crypto:SOL', venue: 'hl-spot', contractSymbol: 'USOL/USDC', quoteCurrency: 'USDC', scaled: false, historyIdentity: 'hl-spot:USOL/USDC', listedAt: null });
+    const solBinId = legIdentity({ assetKey: 'crypto:SOL', venue: 'binance', contractSymbol: 'SOLUSDT', quoteCurrency: 'USDT', scaled: false, historyIdentity: 'binance:SOLUSDT', listedAt: null });
+    const endBucket = fundingArbBucketFloor(clock);
+    for (let offset = 7 * DAY; offset >= 0; offset -= FUNDING_ARB_STEP_MS) {
+      const bucketAt = endBucket - offset;
+      seedStore.recordBuckets([
+        { assetKey: 'crypto:ETH', venue: 'hl-spot', identity: ethSpotId, annRate: 0, rate: 0, intervalH: 1, spreadBps: null, spread1kBps: null, spread100kBps: null, takerFeeBps: null },
+        { assetKey: 'crypto:ETH', venue: 'binance', identity: ethBinId, annRate: 0.25, rate: 0.000228, intervalH: 8, spreadBps: null, spread1kBps: null, spread100kBps: null, takerFeeBps: null },
+        { assetKey: 'crypto:SOL', venue: 'hl-spot', identity: solSpotId, annRate: 0, rate: 0, intervalH: 1, spreadBps: null, spread1kBps: null, spread100kBps: null, takerFeeBps: null },
+        { assetKey: 'crypto:SOL', venue: 'binance', identity: solBinId, annRate: 0.25, rate: 0.000228, intervalH: 8, spreadBps: null, spread1kBps: null, spread100kBps: null, takerFeeBps: null },
+      ], bucketAt);
+    }
+    seedStore.close();
+  }
+  let cgError: string | null = 'HTTP 429 rate limited';
+  let cgReady = false;
+  let fundRev = 1;
+
+  const feed = createFundingArbFeed({
+    dir,
+    now: () => clock,
+    asyncHydrate: false,
+    enableExternalFallback: false,
+    tokenRegimeMetrics: () => ({
+      revision: 1,
+      validUntil: clock + 300_000,
+      byBase: new Map([
+        // 仅有 OI/成交额，fdvUsd 与 marketCapUsd 均为 null
+        ['ETH', { marketCapRank: null, fdvUsd: null, marketCapUsd: null, totalOiUsd: 500e6, totalVolume24hUsd: 900e6, venueOiUsd: { binance: 100e6, bybit: 80e6 }, venueVolume24hUsd: { binance: 200e6, bybit: 150e6 } }],
+        ['NEG', { marketCapRank: null, fdvUsd: null, marketCapUsd: null, totalOiUsd: 200e6, totalVolume24hUsd: 300e6, venueOiUsd: { binance: 50e6, bybit: 50e6 }, venueVolume24hUsd: { binance: 80e6, bybit: 80e6 } }],
+      ]),
+    }),
+    hlSpot: () => [
+      { symbol: 'ETH', pairSymbol: 'UETH/USDC', bid: 3400, ask: 3400.5, mark: 3400.25, updatedAt: clock - 1_000, bidAskAt: clock - 1_000, volume24hUsd: 12e6 },
+      { symbol: 'SOL', pairSymbol: 'USOL/USDC', bid: 150, ask: 150.1, mark: 150.05, updatedAt: clock - 1_000, bidAskAt: clock - 1_000, volume24hUsd: 1.5e6 },
+    ],
+    perpetual: () => ({
+      running: () => true,
+      venueOnline: () => true,
+      liveQuotes: () => [
+        { exchange: 'binance', symbol: 'ETHUSDT', base: 'ETH', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'binance:ETHUSDT', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 3400, ask: 3401, mark: 3400.5, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+        { exchange: 'binance', symbol: 'SOLUSDT', base: 'SOL', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'binance:SOLUSDT', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 150, ask: 150.1, mark: 150.05, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+        // NEG: 当前现值处于 +0.5%/yr 死区（< 1%），但 30d 已结算历史为长期负均值 -15%/yr
+        { exchange: 'binance', symbol: 'NEGUSDT', base: 'NEG', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'binance:NEGUSDT', fundingRate: 0.0000045, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 50, ask: 50.02, mark: 50.01, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+        { exchange: 'bybit', symbol: 'NEGUSDT', base: 'NEG', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'bybit:NEGUSDT', fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 50, ask: 50.02, mark: 50.01, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+        // STALE: 费率已过期（fundingOk = false），30d 历史负均值 -15%/yr
+        { exchange: 'binance', symbol: 'STALEUSDT', base: 'STALE', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'binance:STALEUSDT', fundingRate: 0.0001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 20 * 60_000, bid: 50, ask: 50.02, mark: 50.01, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+        { exchange: 'bybit', symbol: 'STALEUSDT', base: 'STALE', quoteCurrency: 'USDT', assetClass: 'crypto', historyIdentity: 'bybit:STALEUSDT', fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 50, ask: 50.02, mark: 50.01, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+      ],
+      peekFundamentals: base => {
+        if (!cgReady) return null;
+        return ({
+          ETH: { marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: clock },
+          SOL: { marketCapRank: 5, fdvUsd: 80e9, marketCapUsd: 80e9, updatedAt: clock },
+          NEG: { marketCapRank: 20, fdvUsd: 10e9, marketCapUsd: 10e9, updatedAt: clock },
+          STALE: { marketCapRank: 21, fdvUsd: 10e9, marketCapUsd: 10e9, updatedAt: clock },
+        })[base.toUpperCase()] ?? null;
+      },
+      fundamentalsStatus: () => ({ ready: cgReady, count: cgReady ? 4 : 0, error: cgError }),
+      fundamentalsExpiresAt: () => clock + 3_600_000,
+      fundamentalsRevision: () => fundRev,
+      peekAllMetrics: () => ({
+        schemaVersion: 1,
+        generatedAt: clock,
+        legs: {
+          'binance:ETHUSDT': { key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 80e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+          'binance:SOLUSDT': { key: 'binance:SOLUSDT', exchange: 'binance', symbol: 'SOLUSDT', identity: 'binance:SOLUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 20e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+          'binance:NEGUSDT': { key: 'binance:NEGUSDT', exchange: 'binance', symbol: 'NEGUSDT', identity: 'binance:NEGUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+          'bybit:NEGUSDT': { key: 'bybit:NEGUSDT', exchange: 'bybit', symbol: 'NEGUSDT', identity: 'bybit:NEGUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+          'binance:STALEUSDT': { key: 'binance:STALEUSDT', exchange: 'binance', symbol: 'STALEUSDT', identity: 'binance:STALEUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+          'bybit:STALEUSDT': { key: 'bybit:STALEUSDT', exchange: 'bybit', symbol: 'STALEUSDT', identity: 'bybit:STALEUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
+        },
+      }),
+      metricsRevision: () => 1,
+      async fundingHistory(input: unknown) {
+        const { pairs } = input as { pairs: { longKey: string; shortKey: string }[] };
+        const legs: Record<string, { key: string; exchange: string; symbol: string; identity: string; status: 'ready'; fetchedAt: number; coverage: { from: number; to: number }; records: { time: number; rate: number }[]; error: string; backfillComplete: boolean }> = {};
+        const coverage = { from: clock - 31 * DAY, to: clock };
+        for (const key of new Set(pairs.flatMap(p => [p.longKey, p.shortKey]))) {
+          const [exchange, symbol] = key.split(':');
+          // NEG & STALE: binance 历史为 -15%/yr、bybit 历史为 0 -> 多 bybit / 空 binance 历史均值 = -15%/yr（长期倒贴）
+          const ann = (symbol === 'NEGUSDT' || symbol === 'STALEUSDT')
+            ? (exchange === 'binance' ? -0.15 : 0)
+            : (exchange === 'binance' ? 0.25 : 0);
+          const records: { time: number; rate: number }[] = [];
+          for (let time = coverage.from; time <= clock; time += 8 * HOUR) {
+            records.push({ time, rate: (ann * 8) / 8760 });
+          }
+          legs[key] = { key, exchange: exchange!, symbol: symbol!, identity: key, status: 'ready', fetchedAt: clock, coverage, records, error: '', backfillComplete: true };
+        }
+        return { schemaVersion: 1, generatedAt: clock, legs };
+      },
+    }),
+    log: () => {},
+  });
+  closeFeed = () => feed.close();
+  await feed.sampleOnce();
+
+  // 1) token-regime 仅有 OI/成交额无估值时，fundamentalsStatus.ready 必须为 false 并保留错误，且多腿视图与只读令牌同步透出
+  const coldState = feed.stateView(FUNDING_ARB_CURATED_QUERY);
+  assert.equal(coldState.fundamentalsStatus?.ready, false);
+  assert.equal(coldState.fundamentalsStatus?.count, 0);
+  assert.equal(coldState.fundamentalsStatus?.error, 'HTTP 429 rate limited');
+  const coldMl = feed.multiLegView();
+  assert.equal(coldMl.fundamentalsStatus?.ready, false);
+  assert.equal(coldMl.fundamentalsStatus?.error, 'HTTP 429 rate limited');
+  const projectedMl = readTokenFundingArbMultiLegView(coldMl) as { fundamentalsStatus?: { ready: boolean; error: string | null } };
+  assert.deepEqual(projectedMl.fundamentalsStatus, { ready: false, count: 0, error: 'HTTP 429 rate limited' });
+
+  // 仅 metadataError 变化（fundamentalsRevision 未递增）时缓存仍须失效刷新
+  cgError = 'HTTP 503 upstream down';
+  assert.equal(feed.stateView(FUNDING_ARB_CURATED_QUERY).fundamentalsStatus?.error, 'HTTP 503 upstream down');
+  assert.equal(feed.multiLegView().fundamentalsStatus?.error, 'HTTP 503 upstream down');
+
+  // 2) 基本面就绪后：验证死区负均值 NEG 与费率过期负均值 STALE 被精选剔除；spotPerp 下 hl-spot 按量核验放行 ETH 并剔除薄量 THIN
+  cgReady = true;
+  cgError = null;
+  fundRev++;
+  const curatedAll = feed.stateView({ ...FUNDING_ARB_CURATED_QUERY, viewMode: 'allPairs' });
+  const symbolsAll = new Set(curatedAll.rows.map(r => r.symbol));
+  assert.equal(symbolsAll.has('NEG'), false, '历史负均值处于现值死区时不得通过精选');
+  assert.equal(symbolsAll.has('STALE'), false, '历史负均值且实时费率过期时不得通过精选');
+
+  const spotCurated = feed.stateView({ ...FUNDING_ARB_CURATED_QUERY, strategy: 'spotPerp', viewMode: 'allPairs' });
+  assert.deepEqual(spotCurated.rows.map(r => `${r.symbol}:${r.longVenue}->${r.shortVenue}`), ['ETH:hl-spot->binance']);
+  assert.equal(spotCurated.rows[0]?.liquidity?.longVolume24hUsd, 12e6);
+  assert.equal(spotCurated.rows[0]?.liquidity?.longOpenInterestUsd, null);
+  const spotStrictOi = feed.stateView({ ...FUNDING_ARB_CURATED_QUERY, strategy: 'spotPerp', viewMode: 'allPairs', allowUnsupportedOiByVolume: false });
+  assert.deepEqual(spotStrictOi.rows, [], '关闭 OI 未披露按量核验后 hl-spot 须被严格拒绝');
+
+  // 3) parseStateQuery 严格拒绝未知参数与重复参数
+  const mod = fundingArbHttp(fundingArbViews(feed));
+  const stateRoute = mod.routes.find(r => r.path === '/api/funding-arb/state')!;
+  const callState = (qs: string) => stateRoute.handle({
+    url: new URL(`http://127.0.0.1/api/funding-arb/state${qs}`),
+    method: 'GET',
+    access: 'session',
+    sessionId: 's1',
+    params: [],
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+    guardReply() {},
+  } as ModuleRequest);
+  assert.throws(() => callState('?unknownParam=1'), (e: unknown) => e instanceof ContractError && e.status === 400);
+  assert.throws(() => callState('?preset=curated&preset=invalid'), (e: unknown) => e instanceof ContractError && e.status === 400);
 });

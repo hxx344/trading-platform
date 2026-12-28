@@ -190,6 +190,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   });
   const varStatsUnsupported = varStatsLive.error instanceof ApiError && varStatsLive.error.status === 501;
   const varStatsData = varStatsUnsupported ? null : varStatsLive.data;
+  const activeVarStatsWindow = varStatsData && varStatsData.window === varPrefs.stabilityWindow ? varStatsData.window : null;
   const screenMetaLive = useLiveResource<PerpetualScreenMeta>('/api/monitor/perpetual/screen-meta', {
     intervalMs: 30_000,
     timeoutMs: 8_000,
@@ -311,7 +312,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     let pending = 0;
     let needsMetricsFetch = false;
     for (const row of categoryRanking) {
-      const res = evaluateCuratedPreFilter(row, truthPrefs, screenMeta, activeVarMetrics);
+      const res = evaluateCuratedPreFilter(row, truthPrefs, screenMeta, activeVarMetrics, now);
       if (res.state === "match") {
         matching.push(row);
         if (res.needsMetricsFetch) needsMetricsFetch = true;
@@ -320,7 +321,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       }
     }
     return { matching, pending, needsMetricsFetch };
-  }, [paused, curatedFdvActive, curatedLiquidityActive, categoryRanking, truthPrefs, screenMeta, activeVarMetrics]);
+  }, [paused, curatedFdvActive, curatedLiquidityActive, categoryRanking, truthPrefs, screenMeta, activeVarMetrics, now]);
   // Apply inexpensive quote conditions first; the data queue always sees all
   // remaining candidates, before metric/history filtering and pagination.
   const quoteRangeSelection = useMemo(() => {
@@ -435,24 +436,24 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     if (paused || !stabilityFilterActive) return { matching: curatedLiquiditySelection.matching, pending: 0, missing: 0 };
     const matching: PerpetualSpread[] = [];
     let pending = 0, missing = 0;
-    const varStatsLoaded = Boolean(varStatsData) || varStatsUnsupported || Boolean(varStatsLive.error);
+    const varStatsLoaded = Boolean(activeVarStatsWindow) || varStatsUnsupported || Boolean(varStatsLive.error);
     for (const row of curatedLiquiditySelection.matching) {
       if (delistingDue(row.long, now) || delistingDue(row.short, now)) { missing++; continue; }
       const varMeta = activeVarMetaByKey.get(perpetualSpreadKey(row));
-      const state = evaluateFundingStabilityFilter(row, truthPrefs.fundingStability, scannerData, now, { varMeta, varStatsLoaded });
+      const state = evaluateFundingStabilityFilter(row, truthPrefs.fundingStability, scannerData, now, { varMeta, varStatsLoaded, varStatsWindow: activeVarStatsWindow });
       if (state === "match") matching.push(row);
       else if (state === "pending") pending++;
       else if (state === "missing") missing++;
     }
     return { matching, pending, missing };
-  }, [paused, stabilityFilterActive, curatedLiquiditySelection.matching, truthPrefs.fundingStability, scannerData, now, activeVarMetaByKey, varStatsData, varStatsUnsupported, varStatsLive.error]);
+  }, [paused, stabilityFilterActive, curatedLiquiditySelection.matching, truthPrefs.fundingStability, scannerData, now, activeVarMetaByKey, activeVarStatsWindow, varStatsUnsupported, varStatsLive.error]);
   const truthPostFilterActive = (truthPrefs.minPersistenceSec !== null && truthPrefs.minPersistenceSec > 0) || truthPrefs.onlyDepthVerified;
   const sortUsesAsyncTruth = effectiveScannerSort?.column === "depth" || effectiveScannerSort?.column === "quality";
   const preliminaryRanking = useMemo(() => paused || !effectiveScannerSort || sortUsesAsyncTruth ? stabilitySelection.matching : sortScannerRows(stabilitySelection.matching, effectiveScannerSort, {
     metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now, net: netSort, fundingMode: fundingSort,
     priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
-    varMetaByKey: activeVarMetaByKey, screenMeta,
-  }), [paused, effectiveScannerSort, sortUsesAsyncTruth, stabilitySelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, screenMeta]);
+    varMetaByKey: activeVarMetaByKey, varStatsWindow: activeVarStatsWindow, screenMeta,
+  }), [paused, effectiveScannerSort, sortUsesAsyncTruth, stabilitySelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, activeVarStatsWindow, screenMeta]);
   const [qualityReport, setQualityReport] = useState<PerpetualQualityReportState>(null);
   const [depthReportRaw, setDepthReportRaw] = useState<PerpetualDepthVerifyReport | null>(null);
   const depthReport = depthReportRaw && depthReportRaw.notional === Math.round(truthPrefs.targetNotional) ? depthReportRaw : null;
@@ -480,9 +481,9 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     return sortScannerRows(truthSelection.matching, effectiveScannerSort, {
       metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now, net: netSort, fundingMode: fundingSort,
       priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
-      varMetaByKey: activeVarMetaByKey, depthReport, qualities: sortQualities, screenMeta,
+      varMetaByKey: activeVarMetaByKey, varStatsWindow: activeVarStatsWindow, depthReport, qualities: sortQualities, screenMeta,
     });
-  }, [paused, rangeSelection.matching, effectiveScannerSort, sortUsesAsyncTruth, truthSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, depthReport, sortQualities, screenMeta]);
+  }, [paused, rangeSelection.matching, effectiveScannerSort, sortUsesAsyncTruth, truthSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, activeVarStatsWindow, depthReport, sortQualities, screenMeta]);
   const liveResults = opportunitiesActive && view === "rank" && !expired
     && !error && connection !== "error" && (data?.status === "live" || data?.status === "partial")
     && ranges.valid && search === filters.search;
@@ -767,6 +768,9 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setInspection(null);
     setPage(1);
     setTruthPrefs(previous => ({ ...previous, ...patch }));
+    if (patch.fundingStability?.allowVarSampled && !truthPrefs.fundingStability.allowVarSampled && varPrefs.stabilityWindow !== '7d') {
+      setVarPrefs(previous => ({ ...previous, stabilityWindow: '7d' }));
+    }
   }
   function applyTruthPreset(preset: TruthPresetId) {
     const built = buildTruthPreset(preset, {
@@ -1114,6 +1118,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         activeSort={activeSort}
         varModeActive={varModeActive}
         varPrefs={varPrefs}
+        varStatsWindow={activeVarStatsWindow}
         varStatsUnsupported={varStatsUnsupported}
         activeVarMetaByKey={activeVarMetaByKey}
         activeVarRestAt={activeVarRestAt}

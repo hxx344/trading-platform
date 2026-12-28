@@ -180,7 +180,7 @@ export function createFundamentalsClient({ fetchImpl = fetch, coinIds = {}, apiK
     if (!supportedBase(base)) return { status: 'unsupported', coinId: null, reason: '独立合约规格或无效币种，未自动映射' };
     if (!directory) {
       const topId = resolveTopSymbol(base);
-      if (topId && !userIds.has(base)) return { status: 'mapped', coinId: topId };
+      if (topId && !userIds.has(base) && !defaultIds.has(base)) return { status: 'mapped', coinId: topId };
       return { status: 'pending', coinId: null, reason: '等待资产目录' };
     }
     if (userIds.has(base)) {

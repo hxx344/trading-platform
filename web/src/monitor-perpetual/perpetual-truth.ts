@@ -5,7 +5,7 @@ import {
   type PerpetualScreenMeta,
 } from '../../../src/vendor/perpetual-curated.ts';
 import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
-import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
+import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } from '../../../src/vendor/perpetual-quality.ts';
 import { scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
@@ -254,7 +254,39 @@ export function countActiveTruthGuards(prefs: PerpetualTruthPreferences, funding
   return count;
 }
 
-const NON_CRYPTO_ASSET_CLASSES = new Set(['equity', 'stock', 'stocks', 'commodity', 'commodities', 'metals', 'forex', 'index', 'indices']);
+const NON_CRYPTO_ASSET_CLASSES = new Set(['equity', 'stock', 'stocks', 'rwa', 'commodity', 'commodities', 'metals', 'forex', 'index', 'indices']);
+const SCREEN_META_TOKEN_REGIME_STALE_MS = 5 * 60_000;
+
+function isFreshTimestamp(at: number | null | undefined, now: number, maxAgeMs: number): boolean {
+  return typeof at === 'number' && Number.isFinite(at) && at <= now + 5_000 && now - at <= maxAgeMs;
+}
+
+function readFreshScreenMetaMetric(
+  screenMeta: PerpetualScreenMeta | null,
+  key: string,
+  now: number,
+): { vol: number | null; oi: number | null } | null {
+  const sm = screenMeta?.metrics[key];
+  if (!sm || !screenMeta) return null;
+  const generatedFresh = isFreshTimestamp(screenMeta.generatedAt, now, SCREEN_META_TOKEN_REGIME_STALE_MS);
+  if (sm.source === 'token-regime') {
+    return generatedFresh ? { vol: sm.volume24hUsd, oi: sm.openInterestUsd } : null;
+  }
+  const volFresh = sm.volume24hUsd !== null && (
+    sm.volume24hAt !== null
+      ? isFreshTimestamp(sm.volume24hAt, now, PERPETUAL_MARKET_METRICS_STALE_MS)
+      : generatedFresh
+  );
+  const oiFresh = sm.openInterestUsd !== null && (
+    sm.openInterestAt !== null
+      ? isFreshTimestamp(sm.openInterestAt, now, PERPETUAL_MARKET_METRICS_STALE_MS)
+      : generatedFresh
+  );
+  const vol = volFresh ? sm.volume24hUsd : null;
+  const oi = oiFresh ? sm.openInterestUsd : null;
+  if (vol === null && oi === null) return null;
+  return { vol, oi };
+}
 
 function isCryptoAssetPair(row: Pick<PerpetualSpread, 'long' | 'short'>): boolean {
   const lc = typeof row.long.assetClass === 'string' ? row.long.assetClass.trim().toLowerCase() : '';
@@ -262,14 +294,17 @@ function isCryptoAssetPair(row: Pick<PerpetualSpread, 'long' | 'short'>): boolea
   return !NON_CRYPTO_ASSET_CLASSES.has(lc) && !NON_CRYPTO_ASSET_CLASSES.has(sc);
 }
 
-function readVarMetricUsd(leg: PerpetualMarketMetricsLeg | undefined): { vol: number | null; oi: number | null } | null {
+function readVarMetricUsd(leg: PerpetualMarketMetricsLeg | undefined, now: number): { vol: number | null; oi: number | null } | null {
   if (!leg || leg.status !== 'ready') return null;
   const vol = leg.volume24h.value !== null && Number.isFinite(leg.volume24h.value)
     && leg.volume24h.currency && DOLLAR_METRIC_CURRENCIES.has(leg.volume24h.currency.toUpperCase())
+    && isFreshTimestamp(leg.volume24h.observedAt, now, PERPETUAL_MARKET_METRICS_STALE_MS)
     ? leg.volume24h.value : null;
   const oi = leg.openInterest.value !== null && Number.isFinite(leg.openInterest.value)
     && leg.openInterest.currency && DOLLAR_METRIC_CURRENCIES.has(leg.openInterest.currency.toUpperCase())
+    && isFreshTimestamp(leg.openInterest.observedAt, now, PERPETUAL_MARKET_METRICS_STALE_MS)
     ? leg.openInterest.value : null;
+  if (vol === null && oi === null) return null;
   return { vol, oi };
 }
 
@@ -278,14 +313,15 @@ export type CuratedScreenState = 'match' | 'pending' | 'missing' | 'reject';
 /**
  * Stage 1 pre-filter before scanner-data batching:
  * - Applies High-FDV / Top-N gate strictly via screenMeta.fundamentals (cutting tail tokens early).
- * - Fast-rejects pairs whose legs already have known screenMeta/Variational liquidity failing the threshold.
- * - Flags `needsMetricsFetch` when a leg is not yet in screenMeta.metrics so scanner-data can fetch it.
+ * - Fast-rejects pairs whose legs already have fresh screenMeta/Variational liquidity failing the threshold.
+ * - Flags `needsMetricsFetch` when a leg is missing or stale in screenMeta.metrics so scanner-data can fetch it.
  */
 export function evaluateCuratedPreFilter(
   row: PerpetualSpread,
   truth: PerpetualTruthPreferences,
   screenMeta: PerpetualScreenMeta | null,
   varMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined,
+  now = Date.now(),
 ): { state: CuratedScreenState; needsMetricsFetch: boolean } {
   const fdvActive = hasCuratedFdvGuard(truth);
   const liqActive = hasCuratedLiquidityGuard(truth);
@@ -309,7 +345,7 @@ export function evaluateCuratedPreFilter(
   const checkPreLeg = (quote: PerpetualSpread['long']): 'ok' | 'reject' | 'unknown' => {
     const key = `${quote.exchange}:${quote.symbol}`;
     if (quote.exchange === 'variational') {
-      const vm = readVarMetricUsd(varMetrics?.[key]);
+      const vm = readVarMetricUsd(varMetrics?.[key], now);
       if (!vm) return 'unknown';
       const evalRes = evaluateLegLiquidity(
         { venue: quote.exchange, volume24hUsd: vm.vol, openInterestUsd: vm.oi },
@@ -317,17 +353,17 @@ export function evaluateCuratedPreFilter(
       );
       return evalRes.pass ? 'ok' : 'reject';
     }
-    const sm = screenMeta?.metrics[key];
+    const sm = readFreshScreenMetaMetric(screenMeta, key, now);
     if (!sm) {
       needsMetricsFetch = true;
       return 'unknown';
     }
     const evalRes = evaluateLegLiquidity(
-      { venue: quote.exchange, volume24hUsd: sm.volume24hUsd, openInterestUsd: sm.openInterestUsd },
+      { venue: quote.exchange, volume24hUsd: sm.vol, openInterestUsd: sm.oi },
       { minVolume24hUsd: truth.minWeakVolume24hUsd, minOiUsd: truth.minWeakOiUsd, allowUnsupportedOiByVolume: truth.allowUnsupportedOiByVolume },
     );
     if (evalRes.pass) return 'ok';
-    // Missing field in partial token-regime cache can still be populated by live marketMetrics; low numeric values reject immediately.
+    // Missing field in partial/stale screenMeta can still be populated by live marketMetrics; fresh low numeric values reject immediately.
     if (evalRes.reason === 'missing_volume' || evalRes.reason === 'missing_oi') {
       needsMetricsFetch = true;
       return 'unknown';
@@ -342,7 +378,8 @@ export function evaluateCuratedPreFilter(
 }
 
 /**
- * Stage 2 dual-leg liquidity gate combining screenMeta.metrics + live scannerData/Variational metrics.
+ * Stage 2 dual-leg liquidity gate combining fresh live scannerData/Variational metrics (preferred)
+ * with freshness-checked screenMeta.metrics fallback.
  * Returns `oiFallback: true` when an OI-unsupported venue passed via 24h volume fallback.
  */
 export function evaluateCuratedLiquidity(
@@ -360,22 +397,14 @@ export function evaluateCuratedLiquidity(
 
   const evalLeg = (quote: PerpetualSpread['long']): { state: CuratedScreenState; oiFallback: boolean } => {
     const key = `${quote.exchange}:${quote.symbol}`;
-    const sm = quote.exchange === 'variational' ? undefined : screenMeta?.metrics[key];
-    let vol: number | null = sm?.volume24hUsd ?? null;
-    let oi: number | null = sm?.openInterestUsd ?? null;
-    let volPending = false;
-    let oiPending = false;
+    const freshSm = quote.exchange === 'variational' ? null : readFreshScreenMetaMetric(screenMeta, key, now);
+    const liveVol = scannerAmountValue(quote, 'volume24h', { metrics, fx, now }, 'USDT');
+    const liveOi = scannerAmountValue(quote, 'openInterest', { metrics, fx, now }, 'USDT');
 
-    if (vol === null) {
-      const liveVol = scannerAmountValue(quote, 'volume24h', { metrics, fx, now }, 'USDT');
-      if (typeof liveVol === 'number') vol = liveVol;
-      else if (liveVol === 'pending') volPending = true;
-    }
-    if (oi === null) {
-      const liveOi = scannerAmountValue(quote, 'openInterest', { metrics, fx, now }, 'USDT');
-      if (typeof liveOi === 'number') oi = liveOi;
-      else if (liveOi === 'pending') oiPending = true;
-    }
+    let vol: number | null = typeof liveVol === 'number' ? liveVol : (freshSm?.vol ?? null);
+    let oi: number | null = typeof liveOi === 'number' ? liveOi : (freshSm?.oi ?? null);
+    const volPending = vol === null && liveVol === 'pending';
+    const oiPending = oi === null && liveOi === 'pending';
 
     const res = evaluateLegLiquidity(
       { venue: quote.exchange, volume24hUsd: vol, openInterestUsd: oi },
@@ -408,7 +437,7 @@ export function evaluateFundingStabilityFilter(
   filter: FundingStabilityFilter,
   scannerData: Pick<PerpetualScannerDataReport, 'history'> | null | undefined,
   now: number,
-  varContext?: { varMeta?: VarPairMeta; varStatsLoaded?: boolean },
+  varContext?: { varMeta?: VarPairMeta; varStatsLoaded?: boolean; varStatsWindow?: string | null },
 ): FundingStabilityFilterState {
   if (!filter.enabled) return 'match';
   if (row.long.exchange === 'variational' || row.short.exchange === 'variational') {
@@ -417,6 +446,9 @@ export function evaluateFundingStabilityFilter(
       const long8h = normalizedFunding8h(row.long, now);
       const short8h = normalizedFunding8h(row.short, now);
       if (long8h === null || short8h === null || short8h - long8h <= 0) return 'reject';
+    }
+    if (varContext?.varStatsWindow !== '7d') {
+      return varContext?.varStatsLoaded ? 'missing' : 'pending';
     }
     const meta = varContext?.varMeta;
     if (!meta || !meta.stability) {

@@ -2616,7 +2616,9 @@ export function queryStateOpportunities(
           || (strategy === 'spotPerp' && legIsSpot[li] === 1 && legIsSpot[si] === 0);
 
         const stdPass = maxStdAnnPct === null
-          || (stability !== null && stability.sufficient && stability.stdDiff !== null && stability.stdDiff * 100 <= maxStdAnnPct);
+          || (stability !== null && stability.sufficient && stability.stdDiff !== null && Number.isFinite(stability.stdDiff) && stability.stdDiff >= 0 && stability.stdDiff * 100 <= maxStdAnnPct + 1e-9);
+        const dirAligned = !excludeFlipped
+          || (dirFlipped === 0 && (!stability?.sufficient || (stability.dominantDir === 'positive' && (historyMeanAnn ?? stability.meanDiff) > 0)));
 
         // Check query-independent KPI bestRow and query filters
         const mayMatchFilter = assetCategoryMatch
@@ -2627,7 +2629,7 @@ export function queryStateOpportunities(
           && (venue === 'all' || longLeg.venue === venue || shortLeg.venue === venue)
           && (!legSearchHit || legSearchHit[li] === 1 || legSearchHit[si] === 1)
           && (minGapDec === null || netAnn >= minGapDec)
-          && (!excludeFlipped || dirFlipped === 0)
+          && dirAligned
           && stdPass
           && (stabilityFilter === 'all'
             || (stabilityFilter === 'high' && stability?.grade === 'high')
@@ -2910,9 +2912,14 @@ export function filterAndPaginateOpportunities(
         || row.shortSymbol.toUpperCase().includes(searchUpper);
       if (!symHit) return false;
     }
-    if (query.excludeFlipped && row.stability?.directionFlipped) return false;
+    if (query.excludeFlipped) {
+      if (row.stability?.directionFlipped) return false;
+      if (row.stability?.sufficient && (row.stability.dominantDir !== 'positive' || (row.historyMeanAnn ?? row.stability.meanDiff) <= 0)) {
+        return false;
+      }
+    }
     if (query.maxStdAnnPct != null) {
-      if (!row.stability?.sufficient || row.stability.stdDiff === null || row.stability.stdDiff * 100 > query.maxStdAnnPct) {
+      if (!row.stability?.sufficient || row.stability.stdDiff === null || !Number.isFinite(row.stability.stdDiff) || row.stability.stdDiff < 0 || row.stability.stdDiff * 100 > query.maxStdAnnPct + 1e-9) {
         return false;
       }
     }

@@ -946,6 +946,18 @@ export function FundingArbMultiLeg({
           </span>
         </div>
 
+        {(Boolean(query.minFdvUsd) || Boolean(query.maxRank)) && view.fundamentalsStatus && (!view.fundamentalsStatus.ready || Boolean(view.fundamentalsStatus.error)) ? (
+          <div className="panel-body">
+            <Callout tone={view.fundamentalsStatus.error ? 'warning' : 'info'}>
+              {view.fundamentalsStatus.error
+                ? `Top100 / FDV 基本面同步暂时受限（${view.fundamentalsStatus.error}），高FDV 精选结果可能偏少。`
+                : 'Top100 / FDV 基本面正在后台预热，完成后将自动刷新高FDV 多腿精选组合。'}
+              {' '}
+              <button type="button" className="funding-arb-mini-btn" onClick={() => handlePresetMode('all')}>切至全市场</button>
+            </Callout>
+          </div>
+        ) : null}
+
         <div className="funding-arb-filters funding-arb-ml-controls">
           <div className="funding-arb-filter-row">
             <div className="funding-arb-field">

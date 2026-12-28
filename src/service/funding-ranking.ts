@@ -323,13 +323,14 @@ export function fundingRankingHttp(
         if (readSnapshot) {
           try {
             const snap = await readSnapshot(request.signal);
-            const hasMetaFilter = query.minFdvUsd !== null || query.maxRank !== null
-              || query.minVolume24hUsd !== null || query.minOiUsd !== null;
-            const filtered = hasMetaFilter
+            const hasUnverifiableFilter = query.minFdvUsd !== null || query.maxRank !== null
+              || query.minVolume24hUsd !== null || query.minOiUsd !== null || query.category !== 'all';
+            const filtered = hasUnverifiableFilter
               ? []
               : snap.rows.filter(r => !query.excludeVenues.has(r.exchange));
+            const excludedSome = !hasUnverifiableFilter && filtered.length < snap.rows.length;
             const nextStatus: FundingRankingSnapshot['status'] = filtered.length > 0
-              ? snap.status
+              ? (excludedSome && snap.status === 'live' ? 'partial' : snap.status)
               : (snap.coverage.onlineVenues > 0 ? 'unavailable' : 'connecting');
             const nextVenues = Math.max(0, snap.coverage.venues - query.excludeVenues.size);
             const nextOnline = Math.min(nextVenues, snap.coverage.onlineVenues);

@@ -5,9 +5,9 @@
 针对跨所资金费套利机会榜与多腿求解默认展示大量微市值、高波动脉冲币和流动性薄弱组合的问题，在 `#/funding-arb` 两个页签（并与合约价差、资金费率排行共用 `src/vendor/perpetual-curated.ts` 统一口径）默认启用 **「精选：高FDV低波强流动」** 预设，并提供顶部一键切换 **「全市场」** 与模式感知的「重置筛选」。
 
 - **共享默认口径（`CURATED_DEFAULTS`）**：加密标的须满足市值排名 `<= 100`（Top 100）**或**有效估值（`fdvUsd ?? marketCapUsd`）`>= $1B`（非加密 RWA/权益标的跳过 CoinGecko 加密估值门槛；基本面预热或缺失时 fail-closed 不放行）；双腿短板 24h 成交额 `>= $5M` 且短板 OI `>= $5M`；跨所年化费差标准差 `σ <= 10%`（`maxStdAnn = 0.10`）并满足 30 天/7 天稳健度与排除方向翻转；默认排除 `kraken`。
-- **OI 未披露场所与 Variational 透明降级**：对公开接口不披露 OI 的场所（`lighter`、`rh-lighter`、`aster`），精选默认开启 `allowUnsupportedOiByVolume = true`，当该腿 24h 成交额 `>= max(minVol, minOi)`（默认 `$5M`）时放行并显式标注 `OI 未披露·按量核验`（支持一键关闭为严格拒放）；对无 30 天已结算 API 的 `variational`，在 30 天窗口下透明降级采用 7 天 15 分钟采样并标注 `7d采样`，仍严格要求样本覆盖充足、未反转、未翻转且 `stdDiff <= 0.10`（不满足即 fail-closed）。
+- **OI 未披露场所与 Variational 透明降级**：对公开接口不披露 OI 的场所（`lighter`、`rh-lighter`、`aster` 及期现套利的 HyperCore 合成现货腿 `hl-spot`、`hl-staked`），精选默认开启 `allowUnsupportedOiByVolume = true`，当该腿 24h 成交额 `>= max(minVol, minOi)`（默认 `$5M`）时放行并显式标注 `OI 未披露·按量核验`（支持一键关闭为严格拒放）；对无 30 天已结算 API 的 `variational`，在 30 天窗口下透明降级采用 7 天 15 分钟采样并标注 `7d采样`，仍严格要求样本覆盖充足、主导方向为正、未翻转且 `stdDiff <= 0.10`（不满足即 fail-closed）。
 - **场所范围与边界说明**：当前代码库已接入场所为 `binance`、`bybit`、`okx`、`bitget`、`gate`、`hyperliquid`、`lighter`、`aster`、`rh-lighter`、`entropy` 与 `variational`（`kraken` 默认排除）；**`qfex` 与 `backpack` 尚未接入本仓库**。本批不改动 `资金费组合`（`#/fundingbook`）、下单执行、凭据、SQLite 表结构或服务器部署。
-- **缓存、只读令牌与回滚**：机会榜与多腿求解沿用 `peekFundamentals` / `peekAllMetrics` / `tokenRegimeMetrics` 零网络内存快照并将修订号与源过期时刻纳入缓存失效（L208）；会话与公共只读令牌均经既有显式投影与参数白名单校验，拒绝未知与非法参数。无存储迁移，可直接回滚至 [v0.402.0](https://github.com/hxx344/trading-platform/releases/tag/v0.402.0)（`32639b71`）。
+- **缓存、只读令牌与回滚**：机会榜与多腿求解沿用 `peekFundamentals` / `peekAllMetrics` / `tokenRegimeMetrics` 零网络内存快照，并将基本面就绪状态、修订号与源过期时刻纳入缓存失效（L208），多腿求解页同步暴露 `fundamentalsStatus` 预热提示；会话与公共只读令牌均经既有显式投影与参数白名单校验，拒绝未知、重复与非法参数。无存储迁移，可直接回滚至 [v0.402.0](https://github.com/hxx344/trading-platform/releases/tag/v0.402.0)（`32639b71`）。
 
 ## 多腿求解的配比和达标筛选
 

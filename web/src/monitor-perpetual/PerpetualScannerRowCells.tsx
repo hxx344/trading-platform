@@ -58,6 +58,7 @@ export interface BuildScannerCellsArgs {
   capitalAssumptions: CapitalAssumptions;
   principal: number;
   varPrefs: VarFundingPreferences;
+  varStatsWindow?: string | null;
   varStatsUnsupported: boolean;
   effectivePageMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined;
   fundingHistoryReport: PerpetualFundingHistoryReport | null;
@@ -104,7 +105,7 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const {
     row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
     staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
-    rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
+    rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsWindow = null, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
     screenMeta = null, oiFallback = false,
     onInspect, onOpenChart,
@@ -159,21 +160,22 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
     fundingSpread: <span className={scannerPolarity(fundingSpread)}>{scannerPercent(fundingSpread === null ? null : fundingSpread * 100)}</span>,
     fundingStability30d: (() => {
       if (isVar) {
+        const actualVarWindow = varStatsWindow ?? varPrefs.stabilityWindow;
         if (varStab?.sufficient) {
           const stdText = varStab.stdDiff !== null && Number.isFinite(varStab.stdDiff) ? `σ ${(varStab.stdDiff * 100).toFixed(1)}%` : 'σ —';
-          const tone = !varMeta!.reversedAgainstRow && !varMeta!.flipped && (varStab.grade === 'high' || varStab.grade === 'medium')
+          const tone = actualVarWindow === '7d' && !varMeta!.reversedAgainstRow && !varMeta!.flipped && (varStab.grade === 'high' || varStab.grade === 'medium')
             ? 'positive' : 'warning';
           return <button
             type="button"
             className={`scanner-stability-cell is-${tone}`}
-            title={`Variational 无 30 天已结算接口，透明回退 ${varPrefs.stabilityWindow} 15 分钟采样：年化均差 ${formatFunding(varMeta!.orientedMeanDiffAnn)}，${stdText}，同向率 ${varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(1)}%` : '—'}，翻转 ${varStab.flips} 次`}
+            title={`Variational 无 30 天已结算接口，当前采用 ${actualVarWindow} 15 分钟采样（30d 精选回退要求 7d 窗口）：年化均差 ${formatFunding(varMeta!.orientedMeanDiffAnn)}，${stdText}，同向率 ${varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(1)}%` : '—'}，翻转 ${varStab.flips} 次`}
             onClick={() => onInspect(row, true, 'execution')}
           >
-            <strong>7d采样 · {varMeta!.reversedAgainstRow ? '反向' : stabilityGradeLabel(varStab.grade)}</strong>
+            <strong>{actualVarWindow}采样 · {varMeta!.reversedAgainstRow ? '反向' : stabilityGradeLabel(varStab.grade)}</strong>
             <small className="secondary">{stdText} · 同向 {varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(0)}%` : '—'}</small>
           </button>;
         }
-        return <span className="scanner-var-unsupported" title="Variational 无公开已结算资金费接口；7d 15 分钟采样样本暂不足">7d采样 · 样本不足</span>;
+        return <span className="scanner-var-unsupported" title={`Variational 无公开已结算资金费接口；${actualVarWindow} 15 分钟采样样本暂不足`}>{actualVarWindow}采样 · 样本不足</span>;
       }
       if (stability30d?.status === 'ready' && stability30d.metrics) {
         const m30 = stability30d.metrics;

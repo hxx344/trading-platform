@@ -18,6 +18,7 @@ import {
   round2,
   type FundingArbCategory,
   type FundingArbExecMode,
+  type FundingArbFundamentalsStatus,
   type FundingArbHistoryMeta,
   type FundingArbMarketSnapshot,
   type FundingArbMetricBasis,
@@ -1119,6 +1120,7 @@ export interface FundingArbMultiLegView {
   varSource: 'var_directory' | 'var_screener' | 'none';
   venues: FundingArbVenueHealth[];
   historyMeta: FundingArbHistoryMeta;
+  fundamentalsStatus?: FundingArbFundamentalsStatus;
   query: MultiLegQuery;
   kpi: MultiLegKpiSummary;
   totalFiltered: number;

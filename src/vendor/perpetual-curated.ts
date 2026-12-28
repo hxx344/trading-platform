@@ -3,10 +3,11 @@
 import { EXCHANGES } from './perpetual-venues.mjs';
 
 /**
- * 官方公开接口未提供核实口径持仓量（OI）的永续场所（对应 perpetual-metrics-reader.mjs）。
+ * 官方公开接口未提供核实口径持仓量（OI）的永续场所（对应 perpetual-metrics-reader.mjs），
+ * 以及天然无合约持仓量的 HyperCore 现货合成腿（`hl-spot`、`hl-staked`）。
  * 这些场所支持 24h 成交额；在精选预设下可通过 `allowUnsupportedOiByVolume` 按 24h 成交额兜底核验，并显式标注。
  */
-export const OI_UNSUPPORTED_VENUES: ReadonlySet<string> = new Set(['lighter', 'rh-lighter', 'aster']);
+export const OI_UNSUPPORTED_VENUES: ReadonlySet<string> = new Set(['lighter', 'rh-lighter', 'aster', 'hl-spot', 'hl-staked']);
 
 export function isOiSupportedVenue(venue: string): boolean {
   return !OI_UNSUPPORTED_VENUES.has(venue);

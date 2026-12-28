@@ -49,6 +49,7 @@ export interface PerpetualScannerTableProps {
   activeSort: ScannerSort;
   varModeActive: boolean;
   varPrefs: VarFundingPreferences;
+  varStatsWindow?: string | null;
   varStatsUnsupported: boolean;
   activeVarMetaByKey: Map<string, VarPairMeta>;
   activeVarRestAt: number | null;
@@ -108,7 +109,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
   const {
     view, fundingSort, netSort, filters, totalItems, quotes, quoteRows, rows, venues, allVenues, fx = null,
     now, readNow, staleAfterMs, dataStatus, dataGeneratedAt, paused, previewOnly, expanded, previewKey,
-    visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsUnsupported,
+    visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsWindow = null, varStatsUnsupported,
     activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable, crossExAvailable,
     depthReport, targetNotional,
     qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
@@ -173,7 +174,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const cells = buildScannerRowCells({
           row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
           staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, shortTerm, qualityGeneratedAt: qualityReport?.generatedAt ?? null, fundingSpread, annualized,
-          rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
+          rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsWindow, varStatsUnsupported,
           effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
           screenMeta, oiFallback: Boolean(curatedOiFallbackKeys?.has(rowKey)),
           onInspect: (target, toggle, tab) => onInspect(target, toggle, tab),

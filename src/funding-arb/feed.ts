@@ -9,7 +9,7 @@ import { markImmutableView } from '../read-view-server.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { RenderPendingAlerts } from '../service/feishu.ts';
 import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
-import { DOLLAR_METRIC_CURRENCIES } from '../vendor/perpetual-curated.ts';
+import { DOLLAR_METRIC_CURRENCIES, effectiveValuationUsd } from '../vendor/perpetual-curated.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetric, type PerpetualMarketMetricsReport } from '../vendor/perpetual-market-metrics.ts';
 import { fundingBackfill } from './backfill.ts';
 import { projectBasis } from './basis.ts';
@@ -525,7 +525,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const cg = perpRunning ? (perp?.peekFundamentals?.(base) ?? null) : null;
       if (cg) {
         const exp = perp?.fundamentalsExpiresAt?.(base) ?? null;
-        if (exp !== null && Number.isFinite(exp) && exp >= ts) onFundExpiry?.(exp);
+        if (exp !== null && Number.isFinite(exp) && exp - 1 >= ts) onFundExpiry?.(exp - 1);
       }
       const tr = trSnap?.byBase.get(base) ?? null;
       const marketCapRank = typeof cg?.marketCapRank === 'number' && Number.isSafeInteger(cg.marketCapRank) && cg.marketCapRank > 0
@@ -920,6 +920,28 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     }
   }
 
+  function resolveFundamentalsStatus(
+    perpFundStatus: FundingArbFundamentalsStatus | undefined,
+    trSnap: FundingArbExternalMarketMetricsSnapshot | null,
+  ): FundingArbFundamentalsStatus {
+    let trValCount = 0;
+    if (trSnap) {
+      for (const item of trSnap.byBase.values()) {
+        if (effectiveValuationUsd(item) !== null) trValCount++;
+      }
+    }
+    if (perpFundStatus) {
+      return perpFundStatus.ready
+        ? perpFundStatus
+        : {
+            ready: trValCount > 0,
+            count: Math.max(perpFundStatus.count, trValCount),
+            error: perpFundStatus.error,
+          };
+    }
+    return { ready: trValCount > 0, count: trValCount, error: null };
+  }
+
   function buildStateView(partialQuery?: Partial<FundingArbStateQuery>, viewOpts?: { touch?: boolean }): FundingArbStateView {
     store.requireHydrated();
     const query: FundingArbStateQuery = {
@@ -940,13 +962,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       && (!perp?.peekAllMetrics || typeof perp.metricsRevision === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
     const fundRev = perpRunning ? (perp?.fundamentalsRevision?.() ?? 0) : 0;
+    const perpFundStatus = perpRunning ? perp?.fundamentalsStatus?.() : undefined;
+    const fundStatusKey = `${perpFundStatus?.ready ? 1 : 0}|${perpFundStatus?.count ?? 0}|${perpFundStatus?.error ?? ''}`;
     const metricsRev = perpRunning ? (perp?.metricsRevision?.() ?? 0) : 0;
     const trSnap = options.tokenRegimeMetrics?.(ts) ?? null;
     const trRev = trSnap ? trSnap.revision : 0;
     const venuesKey = query.venues?.join(',') ?? '';
     const excludeVenuesKey = query.excludeVenues?.join(',') ?? '';
     const queryKey = `${query.viewMode}|${query.category}|${query.venue}|${venuesKey}|${excludeVenuesKey}|${query.minFdvUsd ?? ''}|${query.maxRank ?? ''}|${query.minVolume24hUsd ?? ''}|${query.minOiUsd ?? ''}|${query.allowUnsupportedOiByVolume ? 1 : 0}|${query.maxStdAnnPct ?? ''}|${query.excludeFlipped ? 1 : 0}|${query.strategy ?? 'all'}|${query.perpLeverage ?? FUNDING_ARB_STRATEGY_DEFAULTS.perpLeverage}|${query.spotUsdcBufferPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.spotUsdcBufferPct}|${query.stakedHypeAprPct ?? FUNDING_ARB_STRATEGY_DEFAULTS.stakedHypeAprPct}|${query.adlSplitMinUsd ?? FUNDING_ARB_STRATEGY_DEFAULTS.adlSplitMinUsd}|${query.window}|${query.execMode}|${query.varTier}|${query.paybackBasis}|${query.stability}|${query.sort}|${query.search}|${query.minGapAnnPct ?? ''}|${query.maxPaybackDays ?? ''}|${query.page}|${query.pageSize}|${query.notional}|${query.holdingHours}|${query.leverage}|${query.bufferPct}|${query.slippageBps}`;
-    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${fundRev}|${metricsRev}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${depth.revision()}|${liquidity.revision()}|${fundRev}|${fundStatusKey}|${metricsRev}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     // 未开归档进度（无实时进度变化）且在精确有效窗口内命中不可变缓存视图，使重复 GET 跳过全市场计算与 JSON 序列化。
     if (
       canCache
@@ -1072,14 +1096,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     };
 
     const historyMeta = store.meta();
-    const perpFundStatus = perpRunning ? perp?.fundamentalsStatus?.() : undefined;
-    const fundamentalsStatus: FundingArbFundamentalsStatus = perpFundStatus
-      ? (perpFundStatus.ready ? perpFundStatus : {
-          ready: (trSnap?.byBase.size ?? 0) > 0,
-          count: Math.max(perpFundStatus.count, trSnap?.byBase.size ?? 0),
-          error: perpFundStatus.error,
-        })
-      : { ready: (trSnap?.byBase.size ?? 0) > 0, count: trSnap?.byBase.size ?? 0, error: null };
+    const fundamentalsStatus = resolveFundamentalsStatus(perpFundStatus, trSnap);
     const built = markImmutableView<FundingArbStateView>({
       generatedAt: ts,
       capturedAt: snapshot.capturedAt,
@@ -1137,6 +1154,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       && (!perp?.peekAllMetrics || typeof perp.metricsRevision === 'function');
     const archiveVer = perp?.fundingArchiveVersion?.() ?? 0;
     const fundRev = perpRunning ? (perp?.fundamentalsRevision?.() ?? 0) : 0;
+    const perpFundStatus = perpRunning ? perp?.fundamentalsStatus?.() : undefined;
+    const fundStatusKey = `${perpFundStatus?.ready ? 1 : 0}|${perpFundStatus?.count ?? 0}|${perpFundStatus?.error ?? ''}`;
     const metricsRev = perpRunning ? (perp?.metricsRevision?.() ?? 0) : 0;
     const liqRev = liquidity.revision();
     const rawCx = options.crossExCatalog?.() ?? null;
@@ -1148,7 +1167,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const { screen, sort, page, pageSize, ...solveQuery } = query;
     const queryKey = JSON.stringify(solveQuery);
     const pageKey = `${screen}|${sort}|${page}|${pageSize}`;
-    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${metricsRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
+    const cacheKey = `${writeEpoch}|${store.revision()}|${history.revision()}|${archiveVer}|${fundRev}|${fundStatusKey}|${metricsRev}|${liqRev}|${cxAtKey}|${trRev}|${perpRunning ? 1 : 0}|${store.isAvailable() ? 1 : 0}|${store.storageError() ?? ''}|${queryKey}`;
     if (canCache) {
       const hit = cachedMultiLegViews.get(cacheKey);
       if (hit && hit.snapshot === rawSnapshot && ts >= hit.evalTs && ts <= hit.validUntil) {
@@ -1240,7 +1259,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     };
 
     const solver = options.multiLegSolver ?? solveMultiLegCandidates;
-    const candidates = solver(snapshot, solveQuery, {
+    const rawCandidates = solver(snapshot, solveQuery, {
       now: ts,
       alreadyAged: true,
       getLegSeries,
@@ -1253,6 +1272,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       storageAvailable: store.isAvailable(),
       storageError: store.storageError(),
     });
+    const candidates = {
+      ...rawCandidates,
+      fundamentalsStatus: resolveFundamentalsStatus(perpFundStatus, trSnap),
+    };
     const built = markImmutableView(projectMultiLegView(candidates, query));
     if (canCache) {
       const nextBucket = fundingArbBucketFloor(ts) + FUNDING_ARB_STEP_MS - 1;

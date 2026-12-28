@@ -1065,7 +1065,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
 
-        {fdvFilterActive && data.fundamentalsStatus && !data.fundamentalsStatus.ready ? (
+        {fdvFilterActive && data.fundamentalsStatus && (!data.fundamentalsStatus.ready || Boolean(data.fundamentalsStatus.error)) ? (
           <div className="panel-body">
             <Callout tone={data.fundamentalsStatus.error ? 'warning' : 'info'}>
               {data.fundamentalsStatus.error

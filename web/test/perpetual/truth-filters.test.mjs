@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { parsePerpetualScreenMeta } from '../../../src/vendor/perpetual-curated.ts';
+import { PERPETUAL_MARKET_METRICS_STALE_MS } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
 import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
@@ -647,36 +649,108 @@ test('30d funding stability filter enforces strict/curated defaults, CAP-like st
   assert.notEqual(spike30.status, 'ready');
 });
 
-test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPercent and Variational 7d sampled fallback', () => {
+test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPercent, staleness and Variational 7d sampled fallback', () => {
   const curatedTruth = parsePerpetualTruthPreferences(null, { freshUser: true });
   const ethRow = makeRow('ETH');
   const microRow = makeRow('MICRO');
   const lighterRow = makeRow('ETH', { short: { exchange: 'lighter', symbol: 'ETH', quoteCurrency: 'USDC' } });
-  const rwaRow = makeRow('NVDA', { long: { assetClass: 'equity' }, short: { assetClass: 'equity' } });
+  const equityRow = makeRow('NVDA', { long: { assetClass: 'equity' }, short: { assetClass: 'equity' } });
+  const rwaRow = makeRow('XAUT', { long: { assetClass: 'rwa' }, short: { assetClass: 'rwa' } });
 
-  const screenMeta = {
+  const screenMeta = parsePerpetualScreenMeta({
     schemaVersion: 1,
     generatedAt: NOW,
-    fundamentalsStatus: { ready: true, count: 2, updatedAt: NOW, error: null },
+    fundamentalsStatus: { ready: true, count: 2, error: null },
     fundamentals: {
-      ETH: { marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: NOW },
-      MICRO: { marketCapRank: 450, fdvUsd: 80e6, marketCapUsd: 60e6, updatedAt: NOW },
+      ETH: { coinId: 'ethereum', name: 'Ethereum', marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: NOW },
+      MICRO: { coinId: 'micro', name: 'Micro', marketCapRank: 450, fdvUsd: 80e6, marketCapUsd: 60e6, updatedAt: NOW },
     },
     metrics: {
-      'binance:ETHUSDT': { volume24hUsd: 80e6, openInterestUsd: 50e6, observedAt: NOW },
-      'bybit:ETHUSDT': { volume24hUsd: 40e6, openInterestUsd: 30e6, observedAt: NOW },
-      'lighter:ETH': { volume24hUsd: 8e6, openInterestUsd: null, observedAt: NOW },
-      'binance:NVDAUSDT': { volume24hUsd: 10e6, openInterestUsd: 8e6, observedAt: NOW },
-      'bybit:NVDAUSDT': { volume24hUsd: 9e6, openInterestUsd: 7e6, observedAt: NOW },
+      'binance:ETHUSDT': { volume24hUsd: 80e6, volume24hAt: NOW, openInterestUsd: 50e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'bybit:ETHUSDT': { volume24hUsd: 40e6, volume24hAt: NOW, openInterestUsd: 30e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'lighter:ETH': { volume24hUsd: 8e6, volume24hAt: NOW, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
+      'binance:NVDAUSDT': { volume24hUsd: 10e6, volume24hAt: NOW, openInterestUsd: 8e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'bybit:NVDAUSDT': { volume24hUsd: 9e6, volume24hAt: NOW, openInterestUsd: 7e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'binance:XAUTUSDT': { volume24hUsd: 12e6, volume24hAt: NOW, openInterestUsd: 10e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'bybit:XAUTUSDT': { volume24hUsd: 11e6, volume24hAt: NOW, openInterestUsd: 9e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+    },
+  });
+
+  // Stage 1: High-FDV crypto passes without extra metrics fetch; micro-cap rejected immediately; equity & RWA skip crypto FDV check.
+  assert.deepEqual(evaluateCuratedPreFilter(ethRow, curatedTruth, screenMeta, undefined, NOW), { state: 'match', needsMetricsFetch: false });
+  assert.deepEqual(evaluateCuratedPreFilter(microRow, curatedTruth, screenMeta, undefined, NOW), { state: 'reject', needsMetricsFetch: false });
+  assert.deepEqual(evaluateCuratedPreFilter(equityRow, curatedTruth, screenMeta, undefined, NOW), { state: 'match', needsMetricsFetch: false });
+  assert.deepEqual(evaluateCuratedPreFilter(rwaRow, curatedTruth, screenMeta, undefined, NOW), { state: 'match', needsMetricsFetch: false });
+  // Warming fundamentals stays pending (fail-closed) rather than passing tail coins.
+  assert.equal(evaluateCuratedPreFilter(microRow, curatedTruth, parsePerpetualScreenMeta({ ...screenMeta, fundamentals: {}, fundamentalsStatus: { ready: false, count: 0, error: null } }), undefined, NOW).state, 'pending');
+
+  // Stage 1 & 2 staleness: expired screenMeta metrics (> PERPETUAL_MARKET_METRICS_STALE_MS) or expired token-regime (> 5m) must NOT be trusted.
+  const staleAt = NOW - PERPETUAL_MARKET_METRICS_STALE_MS - 1_000;
+  const staleScreenMeta = parsePerpetualScreenMeta({
+    ...screenMeta,
+    metrics: {
+      ...screenMeta.metrics,
+      'binance:ETHUSDT': { volume24hUsd: 80e6, volume24hAt: staleAt, openInterestUsd: 50e6, openInterestAt: staleAt, oiSupported: true, source: 'metrics' },
+    },
+  });
+  const staleLiveMetrics = {
+    'binance:ETHUSDT': {
+      key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: staleAt, error: '',
+      volume24h: { value: 80e6, currency: 'USDT', observedAt: staleAt, source: 'live', error: '' },
+      openInterest: { value: 50e6, currency: 'USDT', observedAt: staleAt, source: 'live', error: '' },
+    },
+    'bybit:ETHUSDT': {
+      key: 'bybit:ETHUSDT', exchange: 'bybit', symbol: 'ETHUSDT', identity: 'bybit:ETHUSDT', status: 'ready', fetchedAt: staleAt, error: '',
+      volume24h: { value: 40e6, currency: 'USDT', observedAt: staleAt, source: 'live', error: '' },
+      openInterest: { value: 30e6, currency: 'USDT', observedAt: staleAt, source: 'live', error: '' },
     },
   };
+  assert.deepEqual(evaluateCuratedPreFilter(ethRow, curatedTruth, staleScreenMeta, undefined, NOW), { state: 'match', needsMetricsFetch: true });
+  assert.equal(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta: staleScreenMeta, metrics: undefined, fx: null, now: NOW }).state, 'pending');
+  assert.equal(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta: staleScreenMeta, metrics: staleLiveMetrics, fx: null, now: NOW }).state, 'missing');
 
-  // Stage 1: High-FDV crypto passes without extra metrics fetch; micro-cap rejected immediately; RWA skips crypto FDV check.
-  assert.deepEqual(evaluateCuratedPreFilter(ethRow, curatedTruth, screenMeta, undefined), { state: 'match', needsMetricsFetch: false });
-  assert.deepEqual(evaluateCuratedPreFilter(microRow, curatedTruth, screenMeta, undefined), { state: 'reject', needsMetricsFetch: false });
-  assert.deepEqual(evaluateCuratedPreFilter(rwaRow, curatedTruth, screenMeta, undefined), { state: 'match', needsMetricsFetch: false });
-  // Warming fundamentals stays pending (fail-closed) rather than passing tail coins.
-  assert.equal(evaluateCuratedPreFilter(microRow, curatedTruth, { ...screenMeta, fundamentals: {}, fundamentalsStatus: { ready: false, count: 0, updatedAt: null, error: null } }, undefined).state, 'pending');
+  // Expired token-regime screenMeta (generatedAt > 5m) is rejected even when numeric values look high.
+  const staleTrScreenMeta = parsePerpetualScreenMeta({
+    ...screenMeta,
+    generatedAt: NOW - 6 * 60_000,
+    metrics: {
+      'binance:ETHUSDT': { volume24hUsd: 90e6, volume24hAt: null, openInterestUsd: 60e6, openInterestAt: null, oiSupported: true, source: 'token-regime' },
+      'bybit:ETHUSDT': { volume24hUsd: 90e6, volume24hAt: null, openInterestUsd: 60e6, openInterestAt: null, oiSupported: true, source: 'token-regime' },
+    },
+  });
+  assert.deepEqual(evaluateCuratedPreFilter(ethRow, curatedTruth, staleTrScreenMeta, undefined, NOW), { state: 'match', needsMetricsFetch: true });
+  assert.equal(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta: staleTrScreenMeta, metrics: undefined, fx: null, now: NOW }).state, 'pending');
+  assert.equal(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta: staleTrScreenMeta, metrics: staleLiveMetrics, fx: null, now: NOW }).state, 'missing');
+
+  // Fresh live scannerData metrics override both stale AND older screenMeta readings.
+  const freshLiveThin = {
+    'binance:ETHUSDT': {
+      key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: NOW, error: '',
+      volume24h: { value: 1e6, currency: 'USDT', observedAt: NOW, source: 'live', error: '' },
+      openInterest: { value: 1e6, currency: 'USDT', observedAt: NOW, source: 'live', error: '' },
+    },
+  };
+  assert.equal(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta, metrics: freshLiveThin, fx: null, now: NOW }).state, 'reject');
+  const freshLiveStrong = {
+    'binance:ETHUSDT': {
+      key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: NOW, error: '',
+      volume24h: { value: 25e6, currency: 'USDT', observedAt: NOW, source: 'live', error: '' },
+      openInterest: { value: 15e6, currency: 'USDT', observedAt: NOW, source: 'live', error: '' },
+    },
+  };
+  assert.deepEqual(evaluateCuratedLiquidity(ethRow, curatedTruth, { screenMeta: staleScreenMeta, metrics: freshLiveStrong, fx: null, now: NOW }), { state: 'match', oiFallback: false });
+
+  // Stale Variational metrics (> PERPETUAL_MARKET_METRICS_STALE_MS) are treated as unknown rather than passing/rejecting on stale readings.
+  const varRow = makeRow('ETH', { short: { exchange: 'variational', symbol: 'ETH', quoteCurrency: 'USDC' } });
+  const staleVarMetrics = {
+    'variational:ETH': {
+      key: 'variational:ETH', exchange: 'variational', symbol: 'ETH', identity: 'variational:ETH', status: 'ready', fetchedAt: staleAt, error: '',
+      volume24h: { value: 1e5, currency: 'USDC', observedAt: staleAt, source: 'var', error: '' },
+      openInterest: { value: 1e5, currency: 'USDC', observedAt: staleAt, source: 'var', error: '' },
+    },
+  };
+  assert.deepEqual(evaluateCuratedPreFilter(varRow, curatedTruth, screenMeta, staleVarMetrics, NOW), { state: 'match', needsMetricsFetch: false });
+  assert.equal(evaluateCuratedLiquidity(varRow, curatedTruth, { screenMeta, metrics: staleVarMetrics, fx: null, now: NOW }).state, 'missing');
 
   // Stage 2: Lighter (OI-unsupported) passes via 24h volume fallback with oiFallback=true, and fails when allowUnsupportedOiByVolume=false.
   const lighterPass = evaluateCuratedLiquidity(lighterRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });
@@ -703,15 +777,29 @@ test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPer
   assert.equal(evaluateFundingStabilityFilter(ethRow, defaultCuratedFundingStabilityFilter, makeStdScanner(8.5), NOW), 'match');
   assert.equal(evaluateFundingStabilityFilter(ethRow, defaultCuratedFundingStabilityFilter, makeStdScanner(12.4), NOW), 'reject');
 
-  // Variational 7d sampled fallback: passes when sufficient, medium/high, non-flipped, non-reversed, positive mean and stdDiff <= 10%.
-  const varRow = makeRow('ETH', { short: { exchange: 'variational', symbol: 'ETH', quoteCurrency: 'USDC' } });
+  // Variational 7d sampled fallback: requires actual varStatsWindow === '7d' (fails closed on 24h/3d), sufficient, medium/high, non-flipped, non-reversed, positive mean and stdDiff <= 10%.
   const goodVarMeta = {
-    stability: { sufficient: true, grade: 'high', stdDiff: 0.06, positiveRatio: 0.92, signFlips: 0, meanDiff: 0.14 },
+    stability: { sufficient: true, grade: 'high', stdDiff: 0.06, sameDirPct: 92, flips: 0, meanDiff: 0.14 },
     reversedAgainstRow: false, flipped: false, orientedMeanDiffAnn: 0.14,
   };
-  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: goodVarMeta, varStatsLoaded: true }), 'match');
-  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, flipped: true }, varStatsLoaded: true }), 'reject');
-  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, stability: { ...goodVarMeta.stability, stdDiff: 0.15 } }, varStatsLoaded: true }), 'reject');
-  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: false }), 'pending');
-  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: true }), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: goodVarMeta, varStatsLoaded: true, varStatsWindow: '7d' }), 'match');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: goodVarMeta, varStatsLoaded: true, varStatsWindow: '24h' }), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: goodVarMeta, varStatsLoaded: true, varStatsWindow: '3d' }), 'missing');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, flipped: true }, varStatsLoaded: true, varStatsWindow: '7d' }), 'reject');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: { ...goodVarMeta, stability: { ...goodVarMeta.stability, stdDiff: 0.15 } }, varStatsLoaded: true, varStatsWindow: '7d' }), 'reject');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: false, varStatsWindow: null }), 'pending');
+  assert.equal(evaluateFundingStabilityFilter(varRow, defaultCuratedFundingStabilityFilter, null, NOW, { varMeta: undefined, varStatsLoaded: true, varStatsWindow: '7d' }), 'missing');
+
+  // 30d stability sorting ignores Variational rows when varStatsWindow !== '7d'.
+  const varMetaMap = new Map([[JSON.stringify(['ETH', 'binance:ETHUSDT', 'variational:ETH']), goodVarMeta]]);
+  const sorted7d = sortScannerRows([ethRow, varRow], { column: 'fundingStability30d', direction: 'desc' }, {
+    now: NOW, net: false, fundingMode: true, priceMode: 'book', staleAfterMs: 30_000,
+    varMetaByKey: varMetaMap, varStatsWindow: '7d', history: makeStdScanner(8.5).history,
+  });
+  const sorted24h = sortScannerRows([varRow, ethRow], { column: 'fundingStability30d', direction: 'desc' }, {
+    now: NOW, net: false, fundingMode: true, priceMode: 'book', staleAfterMs: 30_000,
+    varMetaByKey: varMetaMap, varStatsWindow: '24h', history: makeStdScanner(8.5).history,
+  });
+  assert.equal(sorted7d.length, 2);
+  assert.equal(sorted24h[0].short.exchange, 'bybit', '24h Var window must sort after real 30d settled row');
 });

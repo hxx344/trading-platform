@@ -110,14 +110,17 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
           hostBackoffUntil.set(pair[0], Math.min(pair[1], now + RATE_LIMIT_MAX_MS));
       }
     } catch { storageError = '持久指标缓存读取失败，正在重新采集'; }
+    let loaded = false;
     for (const entry of load()) if (cache.size < cacheLimit && !cache.has(entry.key)) {
       cache.set(entry.key, entry);
+      loaded = true;
       const host = hostOf(entry.market.exchange);
       hostBackoffUntil.set(host, Math.max(hostBackoffUntil.get(host) ?? 0, entry.hostRetryAt ?? 0));
     }
+    if (loaded) metricsRev++;
   }
   function prune(protectedKeys) {
-    if (cache.size < cacheLimit) return;
+    if (cache.size < cacheLimit) return false;
     // A sweep can pass the cache limit between polls. Evict a completed
     // projection before discarding another request's recent cold registration.
     let oldest, earliest = Infinity;
@@ -126,7 +129,8 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
       const retainUntil = entry.lastAccessAt + (entry.value.status === 'pending' ? 30_000 : 0);
       if (retainUntil < earliest) { oldest = key; earliest = retainUntil; }
     }
-    if (oldest) cache.delete(oldest);
+    if (oldest) { cache.delete(oldest); return true; }
+    return false;
   }
   function checkedMarket(quote) {
     const catalog = getMarket(quote.exchange, quote.symbol);
@@ -180,6 +184,7 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
     if (!running) return;
     if (quotes.length !== 0) observeUniverse(quoteIndex?.values() ?? getSnapshot()?.quotes ?? [], clock());
     const next = new Map();
+    let invalidated = false;
     for (const quote of quotes) {
       if (next.size >= 4096) break;
       const market = checkedMarket(quote);
@@ -187,15 +192,23 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
       const key = keyOf(market), registered = cache.get(key);
       if (registered && !matches(registered, market)) {
         registered.controller?.abort(); dirtyEntries.delete(registered); cache.delete(key);
+        invalidated = true;
       }
       const previous = cache.get(key) ?? standby.get(key);
       if (previous && matches(previous, market)) next.set(key, previous);
-      else next.set(key, freshEntry({ ...market }, clock(), Boolean(previous || registered)));
+      else {
+        if (previous && (previous.value.volume24h.value !== null || previous.value.openInterest.value !== null)) invalidated = true;
+        next.set(key, freshEntry({ ...market }, clock(), Boolean(previous || registered)));
+      }
     }
     for (const [key, entry] of standby) {
-      if (cache.get(key) !== entry && next.get(key) !== entry) entry.controller?.abort();
+      if (cache.get(key) !== entry && next.get(key) !== entry) {
+        entry.controller?.abort();
+        if (entry.value.volume24h.value !== null || entry.value.openInterest.value !== null) invalidated = true;
+      }
     }
     standby = next;
+    if (invalidated) metricsRev++;
   }
   function catalogFor(entry) {
     const catalog = getMarket(entry.market.exchange, entry.market.symbol);
@@ -374,13 +387,13 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
       initialize();
       if (!universe && requested.size) observeUniverse(quotes.values(), clock());
       const now = clock(), legs = Object.create(null), protectedKeys = new Set(requested.keys());
-      let registered = false;
+      let registered = false, revDirty = false;
       for (const [key, market] of requested) {
         let entry = cache.get(key);
         const changed = entry && !matches(entry, market);
-        if (changed) { entry.controller?.abort(); dirtyEntries.delete(entry); cache.delete(key); entry = null; }
+        if (changed) { entry.controller?.abort(); dirtyEntries.delete(entry); cache.delete(key); entry = null; revDirty = true; }
         if (!entry) {
-          prune(protectedKeys);
+          if (prune(protectedKeys)) revDirty = true;
           if (cache.size >= cacheLimit) { legs[key] = { ...empty(market), error: '指标缓存队列繁忙，稍后重试' }; continue; }
           const prepared = standby.get(key);
           const ready = prepared && matches(prepared, market) ? prepared : undefined;
@@ -390,10 +403,18 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
           else if (changed || (prepared && !ready)) entry = freshEntry(market, now, true);
           else {
             const saved = load(key).find(row => row.key === key);
-            entry = saved ? (matches(saved, market) ? saved : freshEntry(market, now, true)) : ready ?? freshEntry(market, now);
+            if (saved && matches(saved, market)) {
+              entry = saved;
+              revDirty = true;
+            } else {
+              entry = saved ? freshEntry(market, now, true) : ready ?? freshEntry(market, now);
+            }
           }
           if (prepared) {
-            if (entry !== prepared) prepared.controller?.abort();
+            if (entry !== prepared) {
+              prepared.controller?.abort();
+              if (prepared.value.volume24h.value !== null || prepared.value.openInterest.value !== null) revDirty = true;
+            }
             standby.set(key, entry);
           }
           const host = hostOf(market.exchange);
@@ -406,6 +427,7 @@ export function createPerpetualMarketMetricsService({ quoteIndex, getSnapshot, g
         entry.lastAccessAt = now; entry.market = market;
         legs[key] = structuredClone(entry.value);
       }
+      if (revDirty) metricsRev++;
       if (running && registered) queueMicrotask(() => { void collect(); });
       return { schemaVersion: 1, generatedAt: now, legs, ...(storageError ? { storageError } : {}) };
     },

@@ -728,6 +728,13 @@ export function readTokenFundingArbMultiLegView(view: FundingArbMultiLegView): u
       legSeriesCount: view.historyMeta.legSeriesCount,
       error: view.historyMeta.error,
     },
+    ...(view.fundamentalsStatus ? {
+      fundamentalsStatus: {
+        ready: Boolean(view.fundamentalsStatus.ready),
+        count: view.fundamentalsStatus.count,
+        error: view.fundamentalsStatus.error,
+      },
+    } : {}),
     query: {
       legCount: view.query.legCount,
       topology: view.query.topology,

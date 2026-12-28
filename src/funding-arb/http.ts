@@ -202,7 +202,26 @@ function parseOptionalThreshold(params: URLSearchParams, key: string, max: numbe
   return { present: true, value: n === 0 ? null : (integer ? n : round2(n)) };
 }
 
+const STATE_QUERY_ALLOWED_KEYS = new Set([
+  'preset', 'viewMode', 'window', 'execMode', 'varTier', 'paybackBasis', 'category', 'venue',
+  'venues', 'excludeVenues', 'minFdvUsd', 'maxRank', 'minVolume24h', 'minOi',
+  'allowUnsupportedOiByVolume', 'maxStdAnn', 'excludeFlipped',
+  'stability', 'minGap', 'maxPaybackDays', 'search', 'sort', 'page', 'pageSize',
+  'notional', 'holdingHours', 'leverage', 'bufferPct', 'slippageBps',
+  'strategy', 'perpLeverage', 'spotUsdcBufferPct', 'stakedHypeAprPct', 'adlSplitMinUsd',
+]);
+
 function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
+  const seenKeys = new Set<string>();
+  for (const key of params.keys()) {
+    if (!STATE_QUERY_ALLOWED_KEYS.has(key)) {
+      throw new ContractError(400, 'invalid_input', `不支持的查询参数：${key}`);
+    }
+    if (seenKeys.has(key)) {
+      throw new ContractError(400, 'invalid_input', `${key} 参数不能重复`);
+    }
+    seenKeys.add(key);
+  }
   const presetRaw = (params.get('preset') ?? '').trim();
   if (presetRaw !== '' && presetRaw !== 'curated') {
     throw new ContractError(400, 'invalid_input', 'preset 仅支持 curated');

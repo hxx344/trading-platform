@@ -44,7 +44,7 @@ export default function FundingRanking({ onExpired }: { onExpired: () => void })
 
   return <section aria-label="公开资金费率排行">
     <div className="scanner-curated-bar" role="region" aria-label="资金费率排行筛选模式">
-      <div className="scanner-mode-group" role="group" aria-label="精选与全市场切换">
+      <div className="scanner-var-seg" role="group" aria-label="精选与全市场切换">
         <button
           type="button"
           className={curated ? 'is-active' : undefined}

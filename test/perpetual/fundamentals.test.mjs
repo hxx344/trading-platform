@@ -168,3 +168,37 @@ test('fundamentals serialize concurrent refreshes and reuse successful cached re
   assert.equal(calls.length, 3);
   assert.equal(calls.at(-1).url.searchParams.get('ids'), 'ethereum');
 });
+
+test('syncTopMarkets resolves 10x market-cap dominance, rejects close ambiguity, and expires with MARKETS_TTL_MS', async () => {
+  const topRows = [
+    market('meme-one', { symbol: 'meme', market_cap: 5_000_000_000, fully_diluted_valuation: 6_000_000_000, market_cap_rank: 35 }),
+    market('meme-two', { symbol: 'meme', market_cap: 200_000_000, fully_diluted_valuation: 250_000_000, market_cap_rank: 210 }),
+    market('close-a', { symbol: 'clos', market_cap: 500_000_000, fully_diluted_valuation: 600_000_000, market_cap_rank: 120 }),
+    market('close-b', { symbol: 'clos', market_cap: 100_000_000, fully_diluted_valuation: 120_000_000, market_cap_rank: 240 }),
+  ];
+  const extCoins = [
+    ...coins,
+    { id: 'close-a', symbol: 'clos', name: 'Close A' },
+    { id: 'close-b', symbol: 'clos', name: 'Close B' },
+  ];
+  const { client, setTime } = setup({
+    syncTopMarkets: true,
+    fetchImpl: async url => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/list')) return { ok: true, status: 200, json: async () => extCoins };
+      if (parsed.searchParams.get('order') === 'market_cap_desc') return { ok: true, status: 200, json: async () => topRows };
+      const ids = (parsed.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+      return { ok: true, status: 200, json: async () => ids.map(id => market(id)) };
+    },
+  });
+  await client.refresh(['BTC']);
+  assert.equal(client.get('MEME')?.coinId, 'meme-one', '10x market-cap dominance disambiguates same-symbol coin');
+  assert.equal(client.get('MEME')?.marketCapRank, 35);
+  assert.equal(client.get('CLOS'), null, '5x ratio (< 10x) remains ambiguous');
+  assert.equal(client.describe('CLOS').status, 'ambiguous');
+
+  // After MARKETS_TTL_MS (30m), top-markets mapping and cached valuation expire together.
+  setTime(NOW + HALF_HOUR);
+  assert.equal(client.get('MEME'), null);
+  assert.equal(client.describe('MEME').status, 'ambiguous');
+});

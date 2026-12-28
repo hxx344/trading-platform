@@ -351,7 +351,9 @@ export function evaluateCuratedPreFilter(
         { venue: quote.exchange, volume24hUsd: vm.vol, openInterestUsd: vm.oi },
         { minVolume24hUsd: truth.minWeakVolume24hUsd, minOiUsd: truth.minWeakOiUsd, allowUnsupportedOiByVolume: truth.allowUnsupportedOiByVolume },
       );
-      return evalRes.pass ? 'ok' : 'reject';
+      if (evalRes.pass) return 'ok';
+      if (evalRes.reason === 'missing_volume' || evalRes.reason === 'missing_oi') return 'unknown';
+      return 'reject';
     }
     const sm = readFreshScreenMetaMetric(screenMeta, key, now);
     if (!sm) {

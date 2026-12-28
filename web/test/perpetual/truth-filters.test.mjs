@@ -751,6 +751,17 @@ test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPer
   };
   assert.deepEqual(evaluateCuratedPreFilter(varRow, curatedTruth, screenMeta, staleVarMetrics, NOW), { state: 'match', needsMetricsFetch: false });
   assert.equal(evaluateCuratedLiquidity(varRow, curatedTruth, { screenMeta, metrics: staleVarMetrics, fx: null, now: NOW }).state, 'missing');
+  // Partial-fresh Variational metrics (fresh volume, stale OI) stay unknown in Stage 1 so Stage 2 uniformly classifies as missing instead of silent reject.
+  const partialVarMetrics = {
+    'variational:ETH': {
+      key: 'variational:ETH', exchange: 'variational', symbol: 'ETH', identity: 'variational:ETH', status: 'ready', fetchedAt: NOW, error: '',
+      volume24h: { value: 12e6, currency: 'USDC', observedAt: NOW, source: 'var', error: '' },
+      openInterest: { value: 10e6, currency: 'USDC', observedAt: staleAt, source: 'var', error: '' },
+    },
+  };
+  const fxUsdc = { baseCurrency: 'USDT', generatedAt: NOW, staleAfterMs: 180_000, rates: { USDC: { bid: 1, ask: 1, at: NOW, source: 'fixture' } } };
+  assert.deepEqual(evaluateCuratedPreFilter(varRow, curatedTruth, screenMeta, partialVarMetrics, NOW), { state: 'match', needsMetricsFetch: false });
+  assert.equal(evaluateCuratedLiquidity(varRow, curatedTruth, { screenMeta, metrics: partialVarMetrics, fx: fxUsdc, now: NOW }).state, 'missing');
 
   // Stage 2: Lighter (OI-unsupported) passes via 24h volume fallback with oiFallback=true, and fails when allowUnsupportedOiByVolume=false.
   const lighterPass = evaluateCuratedLiquidity(lighterRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });

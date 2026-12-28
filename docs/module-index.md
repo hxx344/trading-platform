@@ -82,7 +82,7 @@
 | 策略级绩效归因、已平本金效率、逐腿成交与原油共仓核对、外部与链上套利自动同步（ANT 跨场所 / Apyx 链上+STRC 对冲、钱包首笔回补、Ethereum 与 BSC 跨链成本、LP 及 Morpho 借还核对）及执行质量（`#/analytics`） | [docs/analytics.md](analytics.md) |
 | 平台级当日亏损熔断（`#/overview`，开仓闸门、当日已实现净额）与 L205 额度表单 | [docs/loss-breaker.md](loss-breaker.md)、[docs/l205-arbiter.md](l205-arbiter.md) |
 | 全平台总览驾驶舱、Gate 双池保证金（统一/经典 + CrossEx）与跨模块兼容 API 互通复用（`credential-reuse.json`、`#/settings`） | [docs/global-risk.md](global-risk.md) |
-| 页面在线更新（系统更新）、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md) |
+| 系统更新、确认前的服务与策略影响预览、`trading-platform-update.*` 单元、`update-helper.ts` | [docs/update.md](update.md)、[策略健康度口径](global-risk.md#41-不计入的模拟模块与手动仓位) |
 | 只读 MCP 接入、执行器分钟采样 `runtime_metrics`、只读接口令牌、增量历史与持仓风险、资金费机会、执行质量和策略诊断 | [docs/mcp.md](mcp.md) |
 | AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](daily-report.md) |
 | 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](watch.md) |

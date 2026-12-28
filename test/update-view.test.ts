@@ -1,6 +1,9 @@
 // The 系统更新 button's wording and when the page lets the update start (web/src/update-view.ts, docs/update.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { impactText, parseImpact, strategyImpact, unavailable } from '../web/src/operations/update-impact-view.ts';
+import type { GlobalRiskOverview } from '../src/service/global-risk.ts';
+import type { UpdateImpact } from '../src/service/update-types.ts';
 import { BACKGROUND_SILENCE_MS, blockedReason, nextLoaded, nextWatched, outputExpandedByDefault, parseUpdateView, readsInBackground, reloading, summaryOf, toneOf, updating, type UpdatePageState, type UpdateView } from '../web/src/operations/update-view.ts';
 
 const base = (over: Partial<UpdateView> = {}): UpdateView => ({
@@ -10,6 +13,45 @@ const base = (over: Partial<UpdateView> = {}): UpdateView => ({
 });
 const page = (view: UpdateView | null, over: Partial<UpdatePageState> = {}): UpdatePageState => ({ view, offline: false, busy: null, watched: null, ...over });
 const job = (phase: 'running' | 'done' | 'failed', extra: object = {}) => ({ id: 'job-1', version: 'v0.50.0', from: 'v0.49.1', startedAt: 1, at: 2, phase, message: 'm', output: [], ...extra });
+
+test('服务预览绑定两个版本，异常响应不沿用安全结论', () => {
+  const review = { from: 'v0.49.1', version: 'v0.50.0' };
+  const impact: UpdateImpact = { services: { control: 'reload', executor: 'keep', market: 'keep', dex: 'keep' } };
+  assert.deepEqual(parseImpact(base({ impact }), review), impact);
+  assert.equal(parseImpact(base({ impact }), { ...review, version: 'v0.50.1' }), 'changed');
+  assert.equal(parseImpact(base({ impact }), { ...review, from: 'v0.49.2' }), 'changed');
+  assert.equal(parseImpact(base({ impact, job: job('running') }), review), 'changed');
+  assert.deepEqual(parseImpact(base(), review), { ...unavailable, reason: 'unsupported' });
+  assert.deepEqual(parseImpact({ ...base(), impact: { services: { ...impact.services, executor: 'reload' } } }, review), unavailable);
+  assert.match(impactText(impact), /策略预计继续运行/);
+  assert.match(impactText(unavailable), /无法排除策略中断/);
+  for (const [name, text] of [['executor', /对冲/], ['control', /页面连接/], ['market', /新盘口/], ['dex', /DEX 价差策略/]] as const) {
+    assert.match(impactText({ services: { ...impact.services, [name]: 'restart' } }), text);
+  }
+});
+
+test('运行影响区分 DEX、模拟和有未决任务的暂停策略，缺失或陈旧总览不当作零风险', () => {
+  const running = { key: 'dex', label: 'DEX 价差', state: 'running', activeCount: 1, enabled: true, pendingCount: 0, attentionCount: 0 };
+  const overview = {
+    generatedAt: 100_000, risk: { dataQuality: { partial: false } },
+    strategies: [running, { ...running, key: 'mev', simulated: true, label: '观察' },
+      { ...running, key: 'oil', label: '原油', state: 'paused', activeCount: 0, pendingCount: 2, attentionCount: 1 }],
+    strategySummary: { running: 1, pendingTotal: 2, attentionTotal: 1, totalEnabled: 2 },
+  } as unknown as GlobalRiskOverview;
+  const impact: UpdateImpact = { services: { control: 'reload', executor: 'restart', market: 'keep', dex: 'keep' } };
+  assert.deepEqual(strategyImpact(overview, impact, 101_000), {
+    generatedAt: 100_000, running: ['DEX 价差'], affected: ['原油'], issues: ['原油'], pendingTotal: 2, attentionTotal: 1, partial: false,
+  });
+  impact.services.executor = 'keep';
+  impact.services.dex = 'restart';
+  overview.risk.dataQuality.partial = true;
+  assert.deepEqual(strategyImpact(overview, impact, 101_000)?.affected, ['DEX 价差']);
+  assert.equal(strategyImpact(overview, impact, 101_000)?.partial, true);
+  assert.equal(strategyImpact(overview, impact, 120_000), null);
+  assert.equal(strategyImpact(null, impact, 101_000), null);
+  overview.strategies.pop();
+  assert.equal(strategyImpact(overview, impact, 101_000), null);
+});
 
 test('系统更新：有新版本时可查看更新，按钮高亮', () => {
   const state = page(base());

@@ -400,7 +400,7 @@ if [[ -f "$root/web/dist/index.html" && -f "$root/src/core/lighter-signer/lighte
   cp -R "$root/web/dist" "$src_copy/web/"
   cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$src_copy/scripts/"
   cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,backup.sh,restore.sh,trading-platform-backup.service,trading-platform-backup.timer,trading-platform-crowdsec.service,trading-platform-crowdsec.timer,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$src_copy/deploy/"
-  ci_pin_fixture_key "$src_copy/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$src_copy/src/service/update-helper.ts"
+  ci_pin_fixture_key "$src_copy/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$src_copy/src/service/update-manifest.ts"
   sed -i 's/gzip -n -9/gzip -n -1/' "$src_copy/deploy/package.sh"
   bash "$src_copy/deploy/package.sh" "$inst_tmp/pkg" >/dev/null
   ci_sign_release "$inst_tmp/pkg" "v$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version' "$root/package.json")"

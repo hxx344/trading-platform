@@ -314,3 +314,18 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .cx-cost-rates input {font-size:1rem}
   .cx-route .cx-desk-status {font-size:.6875rem}
 }
+
+/* 系统更新 · 确认前的服务与策略影响 */
+.update-impact {color:var(--text-primary);font-size:.8125rem}
+.update-impact .impact-warning {color:var(--warning)}
+.impact-services {
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-sm) var(--space-lg);
+  list-style:none;margin:var(--space-md) 0;padding:var(--space-sm) var(--space-md);
+  background:var(--surface-2);border-radius:var(--radius-md)
+}
+.impact-services li {display:flex;align-items:center;justify-content:space-between;gap:var(--space-xs)}
+.impact-strategies time {font-size:.75rem;font-variant-numeric:tabular-nums;color:var(--text-secondary)}
+.update-impact p.impact-note {font-size:.75rem;color:var(--text-secondary)}
+@media(max-width:540px) {
+  .impact-services {grid-template-columns:minmax(0,1fr)}
+}

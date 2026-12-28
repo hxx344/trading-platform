@@ -6,6 +6,8 @@ import {
   type UpdateJob, type UpdatePageState, type UpdateView,
 } from './update-view.ts';
 import { RollbackPreviewPanel } from './RollbackPreview.tsx';
+import { ImpactPreview, useImpactReview } from './UpdateImpact.tsx';
+import type { Review } from './update-impact-view.ts';
 import './updates-dialog.css';
 
 function JobProgress({ job }: { job: UpdateJob }) {
@@ -59,7 +61,10 @@ export function UpdateDialog({
   onCheck, onApply, onRefresh, onClose, onExpired,
 }: UpdateDialogProps) {
   const { view } = state;
-  const [review, setReview] = useState<string | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const reviewInvalid = review !== null && (view?.latest?.version !== review.version || view.current.version !== review.from);
+  const preview = useImpactReview(reviewInvalid ? null : review, onExpired);
+  const cannotConfirm = reviewInvalid || preview.invalid || preview.loading || blockedReason(state) !== null;
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const reviewElement = useRef<HTMLElement>(null);
@@ -72,12 +77,14 @@ export function UpdateDialog({
   useEffect(() => {
     if (!review) return;
     reviewElement.current?.focus({ preventScroll: true });
-    reviewElement.current?.scrollIntoView({ block: 'nearest' });
   }, [review]);
+  useEffect(() => {
+    if (review) reviewElement.current?.scrollIntoView({ block: 'nearest' });
+  }, [review, preview.loading]);
 
   const apply = async () => {
-    if (!review || blockedReason(state) !== null) return;
-    if (await onApply(review)) {
+    if (!review || cannotConfirm) return;
+    if (await onApply(review.version)) {
       setReview(null);
       closeButton.current?.focus();
     }
@@ -86,7 +93,6 @@ export function UpdateDialog({
   const summary = summaryOf(state);
   const tone = toneOf(state);
   const blocked = blockedReason(state);
-  const reviewInvalid = review !== null && view?.latest?.version !== review;
   const icon = running || checking || !view ? <LoaderCircle size={22} className="spin" /> : tone === 'attention' ? <CircleAlert size={22} /> : view.available ? <Download size={22} /> : <Check size={22} />;
 
   return <dialog ref={dialog} className="update-dialog" aria-labelledby="update-title" aria-describedby="update-description" onCancel={event => { event.preventDefault(); onClose(); }}><div className="update-dialog-content">
@@ -102,19 +108,18 @@ export function UpdateDialog({
       {reload ? <div className="update-message setup" role="status"><RefreshCw size={18} className="spin" /><p>更新已完成，正在刷新页面以载入新版本。</p></div> : null}
       {view?.job ? <JobProgress job={view.job} /> : null}
       {view ? <section aria-labelledby="update-modules-title"><div className="update-section-heading"><h3 id="update-modules-title">版本</h3><span>GitHub 正式版</span></div><Versions view={view} /></section> : null}
-      {view ? <RollbackPreviewPanel onExpired={onExpired} /> : null}
+      {view ? <div hidden={review !== null}><RollbackPreviewPanel onExpired={onExpired} /></div> : null}
       {review ? <section ref={reviewElement} tabIndex={-1} className="update-review" aria-labelledby="update-review-title"><h3 id="update-review-title">{UPDATE_LABEL}</h3>
-        <p>将从 {view?.current.version} 更新到 {review}。服务器会校验程序包和配置，按组件更新。更新结果和回退情况可在此查看。</p>
-        <p>只更新页面或控制面时，交易会继续运行。执行面需要重启时，任务会短暂停顿，随后按已保存的进度恢复。</p>
-        {reviewInvalid ? <p role="alert">最新版本已变化，请返回重新查看。</p> : null}
+        <p>{review.from} → {review.version}</p>
+        {reviewInvalid ? <p role="alert">版本已变化，请返回重新查看。</p> : <ImpactPreview result={preview} />}
       </section> : view?.available && !running ? <p className="update-footnote">可在这里升级到最新正式版。</p> : null}
     </div>
     <footer className="update-footer">{review ? <>
       <button type="button" className="button secondary" disabled={busy === 'apply'} onClick={() => setReview(null)}>返回</button>
-      <button type="button" className="button primary" disabled={blocked !== null || reviewInvalid} onClick={() => void apply()}>{busy === 'apply' ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}确认更新到 {review}</button>
+      <button type="button" className="button primary" disabled={cannotConfirm} onClick={() => void apply()}>{busy === 'apply' ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}确认更新到 {review.version}</button>
     </> : <>
       <button type="button" className="button secondary" disabled={busy !== null || checking || running || needsSetup || !view} onClick={() => { setReview(null); onCheck(); }}><RefreshCw size={16} className={checking ? 'spin' : ''} />{checking ? '正在检查' : '检查更新'}</button>
-      {view?.available && view.latest ? <button type="button" className="button primary" disabled={blocked !== null} title={blocked ?? undefined} onClick={() => { if (view.latest) setReview(view.latest.version); }}>{running ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}{running ? '正在更新' : '查看更新'}</button> : <span className="update-channel">正式版本</span>}
+      {view?.available && view.latest ? <button type="button" className="button primary" disabled={blocked !== null} title={blocked ?? undefined} onClick={() => { if (view.latest) setReview({ from: view.current.version, version: view.latest.version }); }}>{running ? <LoaderCircle size={16} className="spin" /> : <Download size={16} />}{running ? '正在更新' : '查看更新'}</button> : <span className="update-channel">正式版本</span>}
     </>}</footer>
   </div></dialog>;
 }

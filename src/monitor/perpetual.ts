@@ -625,7 +625,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
           marketMetrics.warm([]);
           return;
         }
-        const plan = perpetualWarmup(monitor.liveQuotes(), now, base => fundamentalsClient.get(base) ?? null);
+        const plan = perpetualWarmup(monitor.liveQuotes(), now, base => (typeof fundamentalsClient.get === 'function' ? fundamentalsClient.get(base) : null) ?? null);
         marketMetrics.warm(plan.quotes);
         if (!plan.quotes.length) nextWarm = now + 1000;
         // An enabled settlement archive already follows the full directory.
@@ -942,7 +942,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     },
     /** 纯内存只读查询已缓存的 CoinGecko 基本面（市值 / FDV / Top 排名），零外部网络请求；未运行或过期时返回 null。 */
     peekFundamentals(base: string) {
-      return running ? (fundamentalsClient.get(base) ?? null) : null;
+      return running && typeof fundamentalsClient.get === 'function' ? (fundamentalsClient.get(base) ?? null) : null;
     },
     /** 纯内存全量导出当前在线可比标的的新鲜基本面快照（零外部网络请求）。 */
     peekAllFundamentals(): Record<string, TokenFundamentals> {
@@ -953,6 +953,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         if (quote.comparable !== false && quote.base) bases.add(quote.base);
       }
       if (fundamentalsClient.snapshot) return fundamentalsClient.snapshot(bases);
+      if (typeof fundamentalsClient.get !== 'function') return out;
       for (const base of bases) {
         const value = fundamentalsClient.get(base);
         if (value) out[base] = value;
@@ -991,8 +992,9 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         if (q.comparable !== false && q.base) bases.add(q.base);
       }
       const fundSnap = fundamentalsClient.snapshot ? fundamentalsClient.snapshot(bases) : null;
+      const readFundamental = typeof fundamentalsClient.get === 'function' ? fundamentalsClient.get.bind(fundamentalsClient) : null;
       for (const base of bases) {
-        const value = fundSnap ? fundSnap[base] : fundamentalsClient.get(base);
+        const value = fundSnap ? fundSnap[base] : readFundamental?.(base);
         if (!value) continue;
         fundamentals[base] = {
           coinId: value.coinId,

@@ -66,7 +66,7 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   let reads = 0;
   await page.route('**/api/funding-arb/state*', route => json(route, state));
   await page.route('**/api/funding-arb/detail*', route => json(route, { generatedAt: now, capturedAt: now, assetKey: 'crypto:BTC', legs,
-    symbol: 'BTC', category: 'crypto', hours: 24, window: '24h', history: { points: [], stepMinutes: 15 }, selectedPair: row }));
+    symbol: 'BTC', category: 'crypto', hours: 720, window: '30d', history: { points: [], stepMinutes: 15 }, selectedPair: row }));
   await page.route('**/api/asset/positions*', route => {
     reads++;
     return json(route, positions(new URL(route.request().url()).searchParams.get('exchange')));
@@ -103,7 +103,7 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   const params = new URL((await nextDetail).url()).searchParams;
   assert.equal(params.get('longVenue'), 'binance');
   assert.equal(params.get('shortVenue'), 'bybit');
-  assert.equal(params.get('hours'), '24', '沿用机会榜窗口，不回退成详情默认的 72 小时');
+  assert.equal(params.get('hours'), '720', '沿用机会榜默认 30d 窗口，不回退成详情默认的 72 小时');
   assert.equal(await page.getByLabel('详情做多场所').inputValue(), 'binance');
   assert.equal(await page.getByLabel('详情做空场所').inputValue(), 'bybit');
   await page.getByRole('link', { name: '返回总览' }).click();

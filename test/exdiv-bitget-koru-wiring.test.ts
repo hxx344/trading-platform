@@ -10,6 +10,7 @@ import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
 import { createExDivScheduler } from '../src/exdiv-arb/scheduler.ts';
 import { openCockpit } from '../src/service/cockpit-wiring.ts';
 import { KILL_SWITCH_CONFIRM_PHRASE } from '../src/service/kill-switch.ts';
+import { auditLegacyOkx } from '../scripts/audit-legacy-okx.ts';
 import { legacyOkxBlocker } from '../src/exdiv-arb/bitget-koru/legacy.ts';
 import { BitgetKoruError, type BitgetKoruEngine, type BitgetKoruL205Claim } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { ModuleJsonReply, ModuleReply, ModuleRequest, ModuleRoute } from '../src/module-routes.ts';
@@ -405,6 +406,61 @@ test('旧 OKX 总账、分户账、锁停、委托和作业分别检查，核清
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓、重复证据和费用差异均保留隔离', () => {
+  const dir = makeTempDir('tp-bg-legacy-reconcile-');
+  const clOrdId = 'ek10123456789abcdrr000100';
+  const uid = '90120088';
+  const instId = 'KORU-USDT-SWAP';
+  const order = { clOrdId, bindingUid: uid, instId, role: 'rr', sentAt: 1000, side: 'buy',
+    remoteOrdId: '133', requestedSz: '42', status: 'canceled', filledSz: '40', bookedFilledSz: '40', bookedFee: '-0.5',
+    errorMessage: 'L233 人工双读交接结清（sync_remote）' };
+  const evidence = { uid, clOrdId, ordId: '133', instId, side: 'buy', updatedAt: 35_500,
+    expTime: 36_000, checkedAt: 40_000, positionAt: 41_000, status: 'canceled', filledSz: '40', fee: '-0.5',
+    fills: [{ tradeId: 't1', ordId: '133', ts: 35_000, fillSz: '40', fee: '-0.5' }],
+    position: '-2', external: '-2', openOrders: 0 };
+  try {
+    seedLegacy(dir, 2, `
+      ALTER TABLE jobs ADD COLUMN id TEXT;
+      ALTER TABLE jobs ADD COLUMN action TEXT;
+      ALTER TABLE jobs ADD COLUMN binding_uid TEXT;
+      UPDATE jobs SET id='job'||rowid, action=json_extract(json,'$.action');
+      UPDATE jobs SET action='handoff', json=json_set(json,'$.action','handoff') WHERE rowid=2;
+      ALTER TABLE orders ADD COLUMN job_id TEXT DEFAULT 'job1';
+      ALTER TABLE orders ADD COLUMN uid TEXT;
+      ALTER TABLE orders ADD COLUMN role TEXT;
+      ALTER TABLE orders ADD COLUMN inst_id TEXT;
+      ALTER TABLE orders ADD COLUMN cl_ord_id TEXT;
+    `);
+    const file = join(dir, legacyName);
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare('UPDATE orders SET uid=?,role=?,inst_id=?,cl_ord_id=?,json=?').run(uid, 'rr', instId, clOrdId, JSON.stringify(order));
+    } finally { db.close(); }
+    const before = readFileSync(file);
+    for (const [rows, reason] of [
+      [[], /缺交易所/], [[{ ...evidence, uid: 'another' }], /缺交易所/],
+      [[evidence, evidence], /重复/], [[{ ...evidence, checkedAt: 35_999 }], /窗口/],
+      [[{ ...evidence, status: 'filled', filledSz: '42' }], /累计/],
+      [[{ ...evidence, positionAt: 34_000 }], /终态后/], [[{ ...evidence, position: '-42' }], /余量/],
+      [[{ ...evidence, fee: '0' }], /费用/], [[{ ...evidence, openOrders: 1 }], /挂单/],
+    ] as const) {
+      const report = auditLegacyOkx(dir, rows);
+      assert.match(report.orders[0]!.gaps.join(), reason);
+      assert.ok(report.blocker);
+      assert.equal(report.manualReviewRequired, true);
+    }
+    const report = auditLegacyOkx(dir, [evidence]);
+    assert.deepEqual(report.tasks, [2]);
+    assert.deepEqual(report.orders, [{ row: 1, jobRow: 1, handoff: true, repair: true, gaps: [] }]);
+    assert.ok(report.blocker, '离线证据一致也不能自动清除隔离');
+    assert.doesNotMatch(JSON.stringify(report), /90120088|ek10123456789/);
+    assert.deepEqual(readFileSync(file), before);
+    assert.deepEqual(readdirSync(dir), [legacyName]);
+    writeFileSync(file + '-wal', 'pending');
+    assert.throws(() => auditLegacyOkx(dir), /完整可读/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('旧 OKX 账本缺失时不建库，损坏或 WAL 未合并时不得依据空主库放行', () => {

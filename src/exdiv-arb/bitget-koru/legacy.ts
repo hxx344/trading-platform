@@ -57,8 +57,18 @@ function inspect(db: DatabaseSync): string | null {
       OR json_extract(json,'$.action') NOT IN ('open','close','rebalance','reconcile') LIMIT 1`).get()) {
     return blocked('存在历史交接、修复或归属不明的订单，须人工核清');
   }
+  // 旧版另存检索列，不能让被覆盖的 JSON 掩盖交接、修复或错号。
+  if (db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='action'").get()
+    && db.prepare("SELECT 1 FROM jobs WHERE action IS NOT json_extract(json, '$.action') LIMIT 1").get()) {
+    return blocked('历史任务操作与记录冲突');
+  }
+  if (db.prepare("SELECT 1 FROM pragma_table_info('orders') WHERE name='role'").get()
+    && db.prepare("SELECT 1 FROM orders WHERE role IS NOT json_extract(json, '$.role') OR cl_ord_id IS NOT json_extract(json, '$.clOrdId') LIMIT 1").get()) {
+    return blocked('历史订单角色或原号与记录冲突');
+  }
   for (const row of db.prepare('SELECT json FROM orders').iterate()) {
     const order = JSON.parse(String(row.json));
+    if (/^ek1[0-9a-f]{14}(?:rh|rr)\d{6}$/.test(order.clOrdId)) return blocked('原号包含历史修复，须人工核清');
     try {
       const filled = decimal(order.filledSz, 'nonnegative');
       const booked = decimal(order.bookedFilledSz === undefined ? '0' : order.bookedFilledSz, 'nonnegative');
@@ -74,7 +84,7 @@ function inspect(db: DatabaseSync): string | null {
 }
 
 /** 仅在唯一写者启动时读一次。L063：有遗留日志时不能忽略 WAL，也不能在旧目录创建或重建 SHM。 */
-export function legacyOkxBlocker(dataDir: string): string | null {
+export function readLegacyOkx<T>(dataDir: string, read: (db: DatabaseSync, blocker: string | null) => T): T | string | null {
   const file = join(dataDir, OLD_DB);
   try {
     const main = lstatSync(file, { throwIfNoEntry: false });
@@ -86,7 +96,7 @@ export function legacyOkxBlocker(dataDir: string): string | null {
     if (!main.isFile()) return blocked('不是普通文件');
     const db = new DatabaseSync(pathToFileURL(file).href + '?immutable=1', { readOnly: true });
     try {
-      return inspect(db);
+      return read(db, inspect(db));
     } finally {
       db.close();
     }
@@ -94,4 +104,8 @@ export function legacyOkxBlocker(dataDir: string): string | null {
     // 文件路径、旧委托原文、UID 和底层异常均不得透传。
     return blocked('无法读取或账本结构损坏');
   }
+}
+
+export function legacyOkxBlocker(dataDir: string): string | null {
+  return readLegacyOkx(dataDir, (_db, blocker) => blocker);
 }

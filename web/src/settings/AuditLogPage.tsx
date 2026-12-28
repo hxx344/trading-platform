@@ -130,6 +130,8 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       const data = await api<AuditQueryResult>(url, { signal: controller.signal });
       if (id !== reqSeq.current || controller.signal.aborted) return;
       setItems(prev => {
+        // totalMatched 不含翻页游标。相对窗口滚动后，所有已读行都可能过期。
+        if (data.totalMatched === 0) return [];
         const seen = new Set(prev.map(row => row.seq));
         return [...prev, ...data.items.filter(row => !seen.has(row.seq))];
       });
@@ -340,7 +342,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </form>
 
       {loading && items.length === 0 ? <StatePanel kind="loading" title="正在读取操作审计流水…" /> : null}
-      {!loading && !queryError && totalMatched === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
+      {!loading && !queryError && totalMatched === 0 && items.length === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
 
       {items.length > 0 ? <div className="table-wrap">
         <table className="data sec-audit-table" data-audit-table>

@@ -353,13 +353,23 @@ for (const size of [viewport, mobile]) {
     const auditPath = '**/api/security/audit?*';
     await page.route(auditPath, async route => {
       const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), nextBefore: 7 } });
-    }, { times: 1 });
+      const paging = new URL(route.request().url()).searchParams.has('before');
+      const result = await response.json();
+      await route.fulfill({ json: paging
+        ? { ...result, items: [], nextBefore: null, totalMatched: 0 }
+        : { ...result, nextBefore: 7 } });
+    }, { times: 3 });
     await page.reload();
     await auditPage.getByText('step_up_required').waitFor();
     assert.equal(await auditPage.locator('[data-audit-outcome]').inputValue(), 'denied');
     assert.equal(await auditPage.locator('[data-audit-q]').inputValue(), '');
     const older = auditPage.getByRole('button', { name: '加载更早记录' });
+    // 时间窗滚动后，全量命中数可能已经归零，此时不能在空态下保留旧页。
+    await older.click();
+    await auditPage.getByText('暂无匹配的审计记录').waitFor();
+    assert.equal(await auditPage.locator('[data-audit-table]').count(), 0);
+    assert.equal(await older.count(), 0);
+    await auditPage.getByRole('button', { name: '刷新', exact: true }).click();
     await older.waitFor();
     await page.route(auditPath, route => route.fulfill({ status: 500, json: { message: '模拟新查询失败' } }), { times: 1 });
     await auditPage.locator('[data-audit-outcome]').selectOption('ok');

@@ -530,6 +530,7 @@ export function computePairPricing(
   // FOK 限价按每 PEPE 的末档与 tick 分配价差余量，再转回各腿的原始价格。
   let spreadIssue: string | undefined;
   if (sizes && !makerMode && fillA && fillB) {
+    if (result.errors.length) return result;
     const a = { last: fillA.last.div(sizes.a), tick: new D(qA.rule.tick).div(sizes.a).toFixed(), limit: limitA.div(sizes.a) };
     const b = { last: fillB.last.div(sizes.b), tick: new D(qB.rule.tick).div(sizes.b).toFixed(), limit: limitB.div(sizes.b) };
     const [buy, sell] = sideA === 'BUY' ? [a, b] : [b, a];

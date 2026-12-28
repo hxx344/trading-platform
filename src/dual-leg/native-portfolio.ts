@@ -3,7 +3,7 @@ import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRo
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair } from '../native-contracts.ts';
-import { BINANCE_PEPE, manualBaseQuantity, nativePairSupported } from '../live/pepe-units.ts';
+import { BINANCE_PEPE, PEPE_SYMBOL, manualBaseQuantity, nativePairSupported } from '../live/pepe-units.ts';
 import { isNativeSymbol, nativeBaseOf, verifiedEquityBase } from '../live/native-symbols.ts';
 
 export { NATIVE_PORTFOLIO_READ_MS };
@@ -416,6 +416,15 @@ export function summarizeNativePortfolio(
     const base = symbol.replace(/USDT$/, '');
     const ruleClass = longVenue === 'hl-xyz' || shortVenue === 'hl-xyz' ? 'equity'
       : usesRh ? (verifiedEquityBase('rh-lighter', base) ? 'equity' : 'crypto') : null;
+    // 目录失效时 1000PEPE 仍可能有未结清的规则仓位，只保留归属，禁止转为手动仓。
+    if (symbol === PEPE_SYMBOL && (longVenue === 'binance' || shortVenue === 'binance')) {
+      for (const leg of rawLegs) {
+        if (!leg.tradableNative && leg.account.venue === 'binance' && leg.row.symbol === symbol
+          && leg.venueSymbol === BINANCE_PEPE && (leg.row.side === 'long' ? longVenue : shortVenue) === 'binance') {
+          leg.ruleId ??= rule.id;
+        }
+      }
+    }
     // The RH position feed still reports the original contract when its
     // catalog entry is missing. Keep ownership without making it tradable.
     if (usesRh) {

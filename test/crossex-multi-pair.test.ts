@@ -149,6 +149,10 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
       assert.ok(new D(maker.worstBps!).gte(120));
     }
     assert.throws(() => parsePlan({ ...plan, pair: { ...pair, ratio: '1000', legB: { ...pair.legB, symbol: 'OKX_FUTURE_ETH_USDT', venue: 'OKX' } } }));
+    const capped = computePairPricing({ ...market, gate: { ...market.gate, rule: { ...market.gate.rule!, maxLimit: '1' } } },
+      plan, account, {}, clock);
+    assert.match(capped.errors.join(), /超过限价上限/);
+    assert.ok(new D(forward ? capped.gateLimit! : capped.shortLimit!).gt('0.009'), '超限返回仍使用 Binance 原始报价单位');
     const wrong = { ...pair, id: 'custom', ratio: forward ? '0.001' : '1' };
     assert.throws(() => parsePlan({ ...plan, pair: wrong }), /PEPE/);
     assert.match(price({ pair: wrong }).errors.join(), /PEPE/);

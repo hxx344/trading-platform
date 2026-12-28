@@ -1664,9 +1664,13 @@ test('PEPE 两腿按面值开平，禁止不符合共同步长的数量和错配
   h.ex.registerAccount({ ...ok.binding({ accountId: 'OK123' }), environment: 'simulated' });
   const ticket: NativeTicket = { ...manual, symbol, shortVenue: 'okx', quantity: '2000000' };
   const read = h.binance.nativePositions.bind(h.binance);
+  let suspended = false;
   h.binance.nativePositions = async (...args) => {
     const result = await read(...args);
-    return { ...result, positions: result.positions.map(p => p.symbol === symbol ? { ...p, venueSymbol: '1000PEPEUSDT' } : p) };
+    return { ...result, positions: result.positions.map(p => p.symbol !== symbol ? p : {
+      ...p, venueSymbol: '1000PEPEUSDT', ...(suspended ? { tradableNative: false, assetClass: 'other' as const,
+        canonicalBase: '1000PEPE', contractSize: '1', quantity: p.contracts } : {}),
+    }) };
   };
   const timed = { ...ticket, quantity: '0', automation: { timed: {
     totalQuantity: '2000000', maxQuantity: '1000000', intervalSec: 15, spreadPercent: '5', maxLegUsdt: '30',
@@ -1690,6 +1694,10 @@ test('PEPE 两腿按面值开平，禁止不符合共同步长的数量和错配
   await h.ex.refreshNativePortfolio();
   assert.equal(stored(), '2000');
   assert.equal(h.binance.arrived.place + okx.arrived.place, 0);
+  suspended = true;
+  const paused = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  assert.deepEqual([paused.quantity, paused.tradableNative, paused.manual, stored()], ['2000', false, true, '2000']);
+  suspended = false;
   h.ex.markNativeManual({ ...mark, manual: false }, SESSION);
   h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0');
   await assert.rejects(h.ex.nativePreview({ ...ticket, quantity: '2001000' }, SESSION));
@@ -1702,6 +1710,17 @@ test('PEPE 两腿按面值开平，禁止不符合共同步长的数量和错配
     assert.equal(result.status, 'completed', result.reason ?? '');
     assert.deepEqual([h.binance.position(SIM_ACCOUNTS.binance, symbol, 'long'), okx.position('OK123', symbol, 'short')],
       action === 'open' ? ['2000', '0.2'] : ['0', '0']);
+  }
+  const pending = await h.ex.nativePreview(timed, SESSION);
+  const ruleId = h.ex.startNative(confirm(pending.id), SESSION).rule.id;
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '1000', '0.000008');
+  for (suspended of [true, false]) {
+    const view = (await h.ex.refreshNativePortfolio()).portfolio;
+    const residual = view.unmatched.find(p => p.venueSymbol === '1000PEPEUSDT')!;
+    assert.deepEqual([residual.ruleId, residual.tradableNative, residual.quantity, residual.manual],
+      [ruleId, !suspended, suspended ? '1000' : '1000000', false]);
+    assert.throws(() => h.ex.markNativeManual(mark, SESSION), { code: 'native_manual', status: 409 });
+    assert.equal(stored(), undefined);
   }
 }));
 

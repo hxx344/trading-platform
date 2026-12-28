@@ -47,13 +47,14 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
   const [draft, setDraft] = useState<AuditFilterState>(applied);
   const [items, setItems] = useState<AuditLogEntry[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
-  const [totalMatched, setTotalMatched] = useState<number>(0);
+  const [totalMatched, setTotalMatched] = useState<number | null>(null);
   const [chain, setChain] = useState<AuditChainVerification | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [queryError, setQueryError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const reqSeq = useRef(0);
@@ -78,7 +79,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
     loadingMoreRef.current = false;
     setLoading(true);
     setLoadingMore(false);
-    setError(null);
+    setQueryError(null);
     try {
       const url = buildAuditQueryUrl(filters, { limit: PAGE_LIMIT });
       const data = await api<AuditQueryResult>(url, { signal: controller.signal });
@@ -93,7 +94,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         onExpired();
         return;
       }
-      setError(errorText(failure));
+      setQueryError(errorText(failure));
     } finally {
       if (id === reqSeq.current) {
         if (abortRef.current === controller) abortRef.current = null;
@@ -105,7 +106,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
   useEffect(() => {
     setItems([]);
     setNextBefore(null);
-    setTotalMatched(0);
+    setTotalMatched(null);
     void loadFirstPage(applied);
     return () => {
       reqSeq.current += 1;
@@ -123,7 +124,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
     const id = ++reqSeq.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
-    setError(null);
+    setQueryError(null);
     try {
       const url = buildAuditQueryUrl(applied, { before: nextBefore, limit: PAGE_LIMIT });
       const data = await api<AuditQueryResult>(url, { signal: controller.signal });
@@ -141,7 +142,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         onExpired();
         return;
       }
-      setError(errorText(failure));
+      setQueryError(errorText(failure));
     } finally {
       if (id === reqSeq.current) {
         if (abortRef.current === controller) abortRef.current = null;
@@ -155,7 +156,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
     if (verifyingRef.current) return;
     verifyingRef.current = true;
     setVerifying(true);
-    setError(null);
+    setActionError(null);
     setNotice(null);
     try {
       const result = await api<AuditChainVerification>('/api/security/audit/verify', { body: {} });
@@ -170,7 +171,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         onExpired();
         return;
       }
-      setError(errorText(failure));
+      setActionError(errorText(failure));
     } finally {
       verifyingRef.current = false;
       if (mountedRef.current) setVerifying(false);
@@ -181,7 +182,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
     if (exportingRef.current) return;
     exportingRef.current = true;
     setExporting(format);
-    setError(null);
+    setActionError(null);
     setNotice(null);
     try {
       const result = await api<AuditExportResult>(buildAuditExportUrl(applied, format));
@@ -195,7 +196,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
         onExpired();
         return;
       }
-      setError(errorText(failure));
+      setActionError(errorText(failure));
     } finally {
       exportingRef.current = false;
       if (mountedRef.current) setExporting(null);
@@ -227,7 +228,8 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </div>
     </header>
 
-    {error ? <Callout tone="error">操作审计请求失败：{error}</Callout> : null}
+    {queryError ? <Callout tone="error">操作审计查询失败：{queryError}</Callout> : null}
+    {actionError ? <Callout tone="error">操作审计请求失败：{actionError}</Callout> : null}
     {notice ? <Callout tone={chain && !chain.ok ? 'error' : 'info'}>{notice}</Callout> : null}
 
     {chain ? <section className={`audit-chain-banner ${chain.ok ? 'ok' : 'broken'}`} aria-label="哈希链完整性状态" data-audit-chain>
@@ -258,8 +260,8 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </div>
       <div className="audit-kpi">
         <span>筛选命中条数</span>
-        <strong>{totalMatched}</strong>
-        <small>当前已展示 {items.length} 条</small>
+        <strong>{totalMatched ?? '—'}</strong>
+        <small>{totalMatched === null ? (loading ? '正在查询…' : '未取得查询结果') : `当前已展示 ${items.length} 条`}</small>
       </div>
       <div className="audit-kpi">
         <span>最新序号</span>
@@ -338,7 +340,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </form>
 
       {loading && items.length === 0 ? <StatePanel kind="loading" title="正在读取操作审计流水…" /> : null}
-      {!loading && !error && items.length === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
+      {!loading && !queryError && totalMatched === 0 ? <StatePanel kind="empty" title="暂无匹配的审计记录" detail="可放宽筛选条件，或执行登录/设置等写操作后刷新查看。" /> : null}
 
       {items.length > 0 ? <div className="table-wrap">
         <table className="data sec-audit-table" data-audit-table>
@@ -384,7 +386,7 @@ export function AuditLogPage({ onExpired }: { onExpired: () => void }) {
       </div> : null}
 
       <div className="audit-pager">
-        <span className="muted">共 {totalMatched} 条匹配，当前显示 {items.length} 条；仅页面会话可访问（只读令牌 403）。</span>
+        <span className="muted">{totalMatched !== null ? `共 ${totalMatched} 条匹配，当前显示 ${items.length} 条。` : ''}仅页面会话可访问（只读令牌 403）。</span>
         {nextBefore !== null ? <button type="button" className="button secondary" disabled={loading || loadingMore} onClick={() => void loadOlder()}>
           {loadingMore ? '加载中…' : '加载更早记录'}
         </button> : null}

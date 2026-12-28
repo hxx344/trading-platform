@@ -366,12 +366,26 @@ for (const size of [viewport, mobile]) {
     await auditPage.getByText(/模拟新查询失败/).waitFor();
     assert.equal(await older.count(), 0);
     assert.equal(await auditPage.locator('[data-audit-table]').count(), 0);
+    const matches = auditPage.locator('.audit-kpi', { hasText: '筛选命中条数' }).locator('strong');
+    assert.equal(await matches.innerText(), '—');
+    assert.doesNotMatch(await auditPage.locator('.audit-pager').innerText(), /共 0 条匹配/);
+    await auditPage.locator('[data-audit-verify]').click();
+    await auditPage.getByText(/共复验/).waitFor();
+    assert.equal(await auditPage.getByText(/模拟新查询失败/).count(), 1);
+    assert.equal(await auditPage.getByText('暂无匹配的审计记录').count(), 0);
     const firstPage = page.waitForRequest(req => req.url().includes('/api/security/audit?'));
     await auditPage.getByRole('button', { name: '刷新', exact: true }).click();
     const retried = new URL((await firstPage).url()).searchParams;
     assert.equal(retried.get('outcome'), 'ok');
     assert.equal(retried.has('before'), false);
     await auditPage.locator('[data-audit-table] tbody tr').first().waitFor();
+    assert.ok(Number(await matches.innerText()) > 0);
+    assert.equal(await auditPage.getByText(/模拟新查询失败/).count(), 0);
+    await auditPage.locator('[data-audit-q]').fill('missing-row-filter-test');
+    await auditPage.locator('[data-audit-search-btn]').click();
+    await auditPage.getByText('暂无匹配的审计记录').waitFor();
+    assert.equal(await matches.innerText(), '0');
+    await auditPage.locator('[data-audit-q]').clear();
     await auditPage.locator('[data-audit-outcome]').selectOption('denied');
     await auditPage.getByText('step_up_required').waitFor();
 

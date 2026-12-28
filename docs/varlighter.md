@@ -274,7 +274,7 @@ v0.93.0 起总览表格的「模拟盘」列排在标的后面，带复选框：
 - **用户可见行为**：
   1. `lighter-signer` 绑定 WASM `SignCancelOrder` 支持 Lighter / RH 实盘撤单；`orders.ts` 撤单缺 `order_index` 时保 `unknown` 待核；`double-maker` 连续 3 次撤单 `notSent` 锁入 `attention`，HL 腿被动单与降级 IOC 单遵守 5 位有效数字取整，双腿数量双向对齐公共步长并校验非 `reduceOnly` `minQuote`，`quoting_dual` 盘口漂移超限或边际失守时先撤核再重报，宿主循环透传双腿真实 Maker 费率。
   2. 全局急停、总览驾驶舱与飞书 `liveAlerts()` 纳入 M2 实盘 `maker`、`double-maker` 与 `order-bench`；`maker/stop` 支持免 `sessionId` 冲突的内部急停并等待实盘撤单结束；`engine.loop()` 停机先等待在途任务排空再关闭签名器。
-  3. M2 `maker-engine` 快腿未知对冲单强制满 `ORDER_EXPIRY_MS`、连续 `>= 3` 次间隔 `absent` 且具备发单前新鲜全户无未决基线才允许核销；强平期间阻断同对新 `open` 单、落盘 `inFlightUnwinds`、保留残腿持仓与 L205 锁，`clearLiveAttention` 强制核验双腿实仓配平；开仓风控放行 `reduceOnly` 减仓单；观察盘对齐整点护盾、平仓冻结、`bboClip` 多切片建仓与 `${slowVenue}:${symbol}` 键隔离。
+  3. M2 快腿未知单保留原号并按成交终态核销。紧急减仓先保存原号与各腿进度，残腿保持持仓与账户占用。人工核对、逐仓复核和 ADL 步长处理见 [DEX 价差](dexspread.md) 第 99 节。
   4. `scalp-live` 新开仓拦截远端野仓，`resume` 支持 `expectedHaltSeq` 并强制核验全户新鲜账实一致、立即开放对账；`trail` 止损豁免开仓 `maxQuoteAgeSec` 且忙态保留反向平仓信号；`l2_band` 跨零翻仓与 `backtest` 对齐整点后 4m 冻结；多分片 Lighter 历史合并全分片，`keys-setup` 保留同主号 `accountIndices`。
   5. 性能（R2）：`engine.ts` 基线跟踪器 `INACTIVE_TRACKER_LIMIT` 提升至 `512`（对齐 `MAX_SAVED_SYMBOLS`），`views.state()` 增加 `1,000 ms` 短 TTL 快照复用（任何实盘状态、配置或行情写入立即递增修订号失效）。
 - **影响面与待改文件**：`src/core/lighter-signer.ts`、`scripts/build-lighter-signer.sh`、`src/varlighter/{orders,double-maker,maker-engine,maker-paper,maker-adaptive,scalp-live,engine,backtest,accounts,entropy-exec,lead-streams,lead,views}.ts`、`src/dex/{host,keys-setup}.ts`、`src/service/{cockpit-wiring,global-risk}.ts` 及 `test/` 下对应 `dex-*.test.ts`、`varlighter*.test.ts`、`kill-switch-confirmation.test.ts`、`global-risk.test.ts`。

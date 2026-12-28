@@ -228,8 +228,11 @@ function checkProtocolError(exchangeId, message) {
   if (exchangeId === 'okx' && message.event === 'notice') return;
   const postError = message.channel === 'post' && message.data?.response?.type === 'error';
   if (message.error || postError || message.success === false || message.result?.status === 'fail' || message.data?.failTopics?.length || message.event === 'error' || message.type === 'error' || message.channel === 'error' || ((exchangeId === 'binance' || exchangeId === 'aster') && message.code !== undefined) || (message.retCode !== undefined && Number(message.retCode) !== 0) || (message.code !== undefined && !['0', '00000', '200'].includes(String(message.code)))) {
+    const errCode = message.error?.code ?? message.code ?? message.retCode;
     const detail = message.msg || message.ret_msg || message.retMsg || message.message || message.error?.message || message.error || message.data?.response?.payload || message.data || message.code || message.result;
-    throw new Error(`${exchangeId} WebSocket: ${String(typeof detail === 'object' ? JSON.stringify(detail) : detail).slice(0, 300)}`);
+    const text = String(typeof detail === 'object' ? JSON.stringify(detail) : detail);
+    const prefix = errCode !== undefined && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
+    throw new Error(`${exchangeId} WebSocket: ${(prefix + text).slice(0, 300)}`);
   }
 }
 
@@ -518,7 +521,7 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
       const usNum = number(us, true);
       const usIsMicro = usNum !== null && usNum > 1e14;
       const usMs = usNum === null ? null : usIsMicro ? Math.floor(usNum / 1000) : usNum < 1e11 ? usNum * 1000 : usNum;
-      const sourceTime = timestamp(decoded.timestamp) ?? usMs;
+      const sourceTime = usMs ?? timestamp(decoded.timestamp);
       if (m && (row.s === undefined || row.s === m.symbol)) {
         context.bboTimes ??= new Map();
         if (sourceTime !== null && sourceTime < (context.bboTimes.get(m.id) ?? 0)) return out;

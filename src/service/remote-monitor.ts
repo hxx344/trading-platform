@@ -99,7 +99,15 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     const at = clock();
     if (retries.size > 32) for (const [exchange, retryAt] of retries) if (retryAt <= at) retries.delete(exchange);
     for (const [key, expires] of batch.cached) cached.set(key, expires);
-    if (cached.size > 800) for (const [key, expires] of cached) if (expires <= at || cached.size > 800) cached.delete(key);
+    if (cached.size > 1200) {
+      for (const [key, expires] of cached) if (expires <= at) cached.delete(key);
+      if (cached.size > 1200) {
+        for (const key of cached.keys()) {
+          cached.delete(key);
+          if (cached.size <= 1200) break;
+        }
+      }
+    }
     return unwrapMarketRead(batch.reading);
   }, {
     retryAt: (market: PerpetualMarket) => retries.get(market.exchange) ?? 0,

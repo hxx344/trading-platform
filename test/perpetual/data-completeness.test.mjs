@@ -5,7 +5,7 @@ import { createPerpetualMetricsReader } from '../../src/vendor/perpetual-metrics
 import { createSubscriptions, discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
 import { discoverLinearContracts } from '../../src/vendor/perpetual-contracts.mjs';
 import { createAdditionalSubscriptions, discoverAdditionalMarkets, parseAdditionalMessage } from '../../src/vendor/perpetual-additional-exchanges.mjs';
-import { discoverKrakenMarkets } from '../../src/vendor/perpetual-kraken.mjs';
+import { discoverKrakenMarkets, parseKrakenMessage } from '../../src/vendor/perpetual-kraken.mjs';
 import { createInspectionBudget, createPerpetualExecutionService, estimateDepthPair, REST_DEPTH_EXCHANGES } from '../../src/vendor/perpetual-depth.mjs';
 import { createPerpetualFeed } from '../../src/monitor/perpetual-feed.ts';
 import { normalizedFunding8h } from '../../src/vendor/perpetual-spreads.ts';
@@ -191,6 +191,7 @@ test('Item 3: all crypto venues emit fail-closed identityVerified and render as 
   assert.equal(bb.get('SPYUSDT').takerFeeRate, 0.00055);
   assert.equal(bb.get('INNOVUSDT').takerFeeRate, 0.0011);
   assert.equal(bb.get('XAUUSDT').takerFeeRate, null);
+  assert.equal(bb.get('MISSINGUSDT').takerFeeRate, null, 'missing symbolType fails closed on fee rate too');
 
   const gate = await discoverLinearContracts('gate', {
     now: NOW,
@@ -291,6 +292,7 @@ test('Item 3: all crypto venues emit fail-closed identityVerified and render as 
       code: 200,
       order_book_details: [
         { symbol: 'ETH', market_id: 1, status: 'active', market_type: 'perp', funding_premium_multiplier: 100, multiplier: 1, quote_multiplier: 1 },
+        { symbol: 'BTC', market_id: 4, status: 'active', market_type: 'perp', funding_premium_multiplier: 100, multiplier: 10, quote_multiplier: 1 },
         { symbol: 'OPENAI', market_id: 2, status: 'active', market_type: 'perp', funding_premium_multiplier: 1, multiplier: 1, quote_multiplier: 1 },
         { symbol: 'MYSTERY', market_id: 3, status: 'active', market_type: 'perp', funding_premium_multiplier: 100, multiplier: 1, quote_multiplier: 1 },
       ],
@@ -298,6 +300,7 @@ test('Item 3: all crypto venues emit fail-closed identityVerified and render as 
   });
   const rhMap = bySym(rh);
   assert.equal(rhMap.get('ETH').identityVerified, true);
+  assert.equal(rhMap.get('BTC').identityVerified, false, 'rh-lighter non-1 multiplier must fail closed');
   assert.equal(rhMap.get('OPENAI').identityVerified, false);
   assert.equal(rhMap.get('MYSTERY').identityVerified, false);
 
@@ -315,6 +318,10 @@ test('Item 3: all crypto venues emit fail-closed identityVerified and render as 
   const kr = bySym(kraken);
   assert.equal(kr.get('PF_XBTUSD').identityVerified, true);
   assert.equal(kr.get('PF_WEIRDUSD').identityVerified, false);
+  const [krUpdate] = parseKrakenMessage({ feed: 'ticker', tag: 'perpetual', product_id: 'PF_XBTUSD', pair: 'XBT:USD', time: NOW, bid: 90000, bid_size: 2, ask: 90001, ask_size: 2 }, kraken, NOW, {});
+  assert.equal(krUpdate.assetClass, 'crypto');
+  assert.equal(krUpdate.identityVerified, true);
+  assert.ok(krUpdate.identitySource);
 
   // End-to-end scannerPairCategory check: Gate + Hyperliquid ENA -> 'crypto', unverified pair -> 'unknown', equity -> 'equity'.
   const [hlUpdate] = parseMessage('hyperliquid', { channel: 'bbo', data: { coin: 'ENA', time: NOW, bbo: [{ px: '0.5', sz: '100' }, { px: '0.501', sz: '100' }] } }, hl, NOW, {});
@@ -535,6 +542,7 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
     { id: 'rh-lighter:SPY', exchange: 'rh-lighter', symbol: 'SPY', base: 'EQUITY:SPY', marketId: 2, quoteCurrency: 'USDG', comparable: true, identityVerified: false, fundingIntervalHours: 1 },
   ];
   let venueState = null;
+  let lastEthBookTime = null;
   const feed = createPerpetualFeed({
     exchanges: [{ id: 'rh-lighter', name: 'rh-Lighter', kind: 'dex' }],
     discover: async () => markets,
@@ -542,7 +550,13 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
     observationIntervalMs: 0,
     retryMs: 50,
   });
-  t.after(feed.subscribe(e => { if (e.type === 'venues') venueState = e.venues[0]; }));
+  t.after(feed.subscribe(e => {
+    if (e.type === 'venues') venueState = e.venues[0];
+    if (e.type === 'quotes') {
+      const idx = e.quotes.findIndex(q => q.exchange === 'rh-lighter' && q.symbol === 'ETH');
+      if (idx >= 0) lastEthBookTime = e.bookTimes[idx];
+    }
+  }));
   await settle();
   const tick = ms => t.mock.timers.tick(ms);
   tick(0);
@@ -568,13 +582,20 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
   assert.ok(aux.sent.some(m => m.channel === 'ticker/1'));
   assert.ok(aux.sent.some(m => m.channel === 'ticker/2'));
 
-  // 1) Cold subscribed/ticker with older last_updated_at still patches bidSize/askSize when prices match.
+  // 1) Cold subscribed/ticker with older last_updated_at still patches bidSize/askSize when prices match,
+  //    AND must NOT block a fresh primary market_stats price update arriving 100ms later (P1-3).
   aux.emit('message', {
     channel: 'ticker:1', type: 'subscribed/ticker', timestamp: Date.now(),
     ticker: { last_updated_at: String((Date.now() - 120_000) * 1_000), b: { price: '3000', size: '12' }, a: { price: '3001', size: '15' } },
   });
   assert.equal(feed.quote('rh-lighter', 'ETH')?.bidSize, 12);
   assert.equal(feed.quote('rh-lighter', 'ETH')?.askSize, 15);
+  tick(100);
+  primary.emit('message', {
+    channel: 'market_stats:all', type: 'update/market_stats', timestamp: Date.now(),
+    market_stats: { 1: { market_id: 1, symbol: 'ETH', best_bid_price: '3000.5', best_ask_price: '3001.5', current_funding_rate: '0.0002' } },
+  });
+  assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3000.5, 'cold subscribed/ticker must not block immediate primary price update');
 
   // 2) Equity ticker patches bidSize/askSize on exact price match WITHOUT altering equityEvidence or bid/ask when price differs.
   const spyBefore = feed.quote('rh-lighter', 'SPY');
@@ -620,13 +641,18 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
   }
   assert.equal(aux.closed, false, 'quiet auxiliary ticker shard must not be disconnected for quote inactivity');
 
-  // 5) Auxiliary 429/20558 rate limit clears bidSize/askSize, applies >=120s host backoff, and never impacts primary online/error/reconnects.
+  // 5) Auxiliary 20558 rate limit (even without "rate limit" text in message) preserves error code, clears bidSize/askSize,
+  //    keeps primary book liveness (isBookLive + bookTimes) intact, applies >=120s host backoff, and never impacts primary online/error/reconnects.
   const reconnectsBefore = venueState?.reconnects ?? 0;
-  aux.emit('message', { channel: 'error', error: { code: 20558, message: 'rate limit exceeded' } });
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), true);
+  aux.emit('message', { channel: 'error', error: { code: 20558, message: 'quota exceeded' } });
   assert.equal(aux.closed, true);
   assert.equal(feed.quote('rh-lighter', 'ETH')?.bidSize ?? null, null, 'aux disconnect must clear stale bidSize');
   assert.equal(feed.quote('rh-lighter', 'ETH')?.askSize ?? null, null, 'aux disconnect must clear stale askSize');
   assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3002, 'primary price remains intact');
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), true, 'P1-1: aux disconnect must never drop primary book liveness');
+  assert.ok(Array.isArray(lastEthBookTime), 'P1-1: bookTimes must stay valid while primary is live');
+  assert.match(String(venueState?.lastProtocolError), /20558[\s\S]*quota exceeded/, 'P2-3: numeric error code & upstream message preserved');
   assert.equal(venueState?.online, true);
   assert.equal(venueState?.error, null);
   assert.equal(venueState?.reconnects, reconnectsBefore);
@@ -647,4 +673,125 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
   }
   assert.equal(sockets.length, 3, 'aux reconnects cleanly after host backoff expires');
   assert.equal(primary.closed, false, 'primary socket remained undisturbed throughout aux rate-limit backoff');
+
+  // 6) Primary disconnect immediately invalidates book liveness even while auxiliary socket stays open (P1-1 reverse check).
+  const aux2 = sockets[2];
+  assert.equal(aux2.closed, false);
+  primary.listeners.get('close')[0]({ code: 1006, reason: 'drop' });
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), false, 'P1-1: primary disconnect must drop isBookLive even if aux is open');
+});
+
+test('Item 6 review fixes: mainnet Lighter cold snapshot anti-rejuvenation, single-side withdrawal anti-cross, & multi-shard host backoff with staggered reconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: NOW });
+  const sockets = [];
+  class FakeWs {
+    readyState = 0; binaryType = 'blob'; sent = []; closed = false; openedAt = Date.now();
+    listeners = new Map();
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+      setTimeout(() => { if (!this.closed) { this.readyState = 1; this.emit('open'); } }, 0);
+    }
+    addEventListener(type, fn) { this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]); }
+    emit(type, data) { for (const fn of this.listeners.get(type) ?? []) fn({ data }); }
+    send(text) { this.sent.push(JSON.parse(text)); }
+    close() { this.closed = true; this.readyState = 3; }
+  }
+
+  // 90 markets -> 1 primary + 3 auxiliary shards on mainnet Lighter (40 + 40 + 10).
+  const markets = Array.from({ length: 90 }, (_, i) => ({
+    id: `lighter:M${i}`, exchange: 'lighter', symbol: `M${i}`, base: i === 0 ? 'BTC' : `M${i}`,
+    marketId: i + 1, quoteCurrency: 'USDC', comparable: true, identityVerified: true, fundingIntervalHours: 1,
+  }));
+  const feed = createPerpetualFeed({
+    exchanges: [{ id: 'lighter', name: 'Lighter', kind: 'dex' }],
+    discover: async () => markets,
+    WebSocketImpl: FakeWs,
+    observationIntervalMs: 0,
+    retryMs: 50,
+  });
+  t.after(feed.subscribe(() => {}));
+  await settle();
+  const tick = ms => t.mock.timers.tick(ms);
+  const keepPrimary = (primary, bid = '100', ask = '101') => {
+    primary.emit('message', {
+      channel: 'market_stats:all', type: 'subscribed/market_stats', timestamp: Date.now(),
+      market_stats: {
+        1: { market_id: 1, symbol: 'M0', best_bid_price: bid, best_ask_price: ask, current_funding_rate: '0.0001' },
+        2: { market_id: 2, symbol: 'M1', best_bid_price: '50', best_ask_price: '51', current_funding_rate: '0.0001' },
+      },
+    });
+  };
+
+  tick(0);
+  const primary = sockets[0];
+  keepPrimary(primary, '100', '101');
+
+  // Shard 1 opens at t=2s.
+  tick(2_100);
+  assert.equal(sockets.length, 2);
+  const shard1 = sockets[1];
+
+  // P1-3: Mainnet Lighter cold subscribed/ticker (outer timestamp=now, inner last_updated_at=2m old) with STALE price must NOT overwrite primary!
+  shard1.emit('message', {
+    channel: 'ticker:1', type: 'subscribed/ticker', timestamp: Date.now(),
+    ticker: { s: 'M0', last_updated_at: String((Date.now() - 120_000) * 1_000), b: { price: '95', size: '10' }, a: { price: '96', size: '10' } },
+  });
+  assert.equal(feed.quote('lighter', 'M0')?.bid, 100, 'P1-3: mainnet Lighter cold snapshot must not rejuvenate via outer timestamp');
+  // Cold snapshot with matching price patches size AND does not block immediate primary move 100ms later.
+  shard1.emit('message', {
+    channel: 'ticker:1', type: 'subscribed/ticker', timestamp: Date.now(),
+    ticker: { s: 'M0', last_updated_at: String((Date.now() - 120_000) * 1_000), b: { price: '100', size: '7' }, a: { price: '101', size: '8' } },
+  });
+  assert.equal(feed.quote('lighter', 'M0')?.bidSize, 7);
+  tick(100);
+  keepPrimary(primary, '102', '103');
+  assert.equal(feed.quote('lighter', 'M0')?.bid, 102, 'P1-3: cold match must not block fresh primary move');
+
+  // P2-1: Single-side bid withdrawal on active aux ticker must prevent lagging market_stats from reviving bid and crossing ask.
+  tick(100);
+  shard1.emit('message', {
+    channel: 'ticker:1', type: 'update/ticker', timestamp: Date.now(),
+    ticker: { s: 'M0', last_updated_at: String(Date.now() * 1_000), b: { price: '102', size: '0' }, a: { price: '101.5', size: '5' } },
+  });
+  assert.equal(feed.quote('lighter', 'M0')?.bid, null);
+  assert.equal(feed.quote('lighter', 'M0')?.ask, 101.5);
+  tick(100);
+  primary.emit('message', {
+    channel: 'market_stats:all', type: 'update/market_stats', timestamp: Date.now(),
+    market_stats: { 1: { market_id: 1, symbol: 'M0', best_bid_price: '102', best_ask_price: '103', current_funding_rate: '0.0001' } },
+  });
+  assert.equal(feed.quote('lighter', 'M0')?.bid, null, 'P2-1: lagging market_stats must not resurrect withdrawn bid to create crossed book');
+  assert.equal(feed.quote('lighter', 'M0')?.ask, 101.5);
+
+  // P1-2 & P2-4: Shard 2 opens at ~15s and hits 20558 -> triggers 120s host backoff.
+  // Shard 1 stays alive and keeps receiving ticker messages, which MUST NOT clear auxHostBackoff.
+  // Shard 3 (scheduled at ~28s) MUST stay blocked during the 120s window, then Shard 2 and Shard 3 reconnect staggered!
+  tick(13_000); // ~15.4s -> shard 2 opens
+  assert.equal(sockets.length, 3);
+  const shard2 = sockets[2];
+  const banStart = Date.now();
+  shard2.emit('message', { channel: 'error', error: { code: 20558, message: 'quota exceeded' } });
+  assert.equal(shard2.closed, true);
+
+  // Advance across Shard 3's original 28s start time up to +115s after ban, feeding active messages on Shard 1 & primary.
+  for (let i = 0; i < 11; i++) {
+    tick(10_000);
+    keepPrimary(primary, '102', '103');
+    shard1.emit('message', {
+      channel: 'ticker:2', type: 'update/ticker', timestamp: Date.now(),
+      ticker: { s: 'M1', last_updated_at: String(Date.now() * 1_000), b: { price: '50', size: String(i + 1) }, a: { price: '51', size: '5' } },
+    });
+  }
+  assert.equal(sockets.length, 3, 'P1-2: Shard 1 traffic must never wipe host backoff or let Shard 3 connect early');
+
+  // Advance past banStart + 120s + stagger: Shard 2 (stagger ~13s) and Shard 3 (stagger ~26s) reconnect staggered (not simultaneously).
+  for (let i = 0; i < 5; i++) {
+    tick(10_000);
+    keepPrimary(primary, '102', '103');
+  }
+  assert.equal(sockets.length, 5, 'P2-4: Shard 2 and Shard 3 both reconnect after host backoff + stagger');
+  const [reconnA, reconnB] = sockets.slice(3).map(s => s.openedAt).sort((a, b) => a - b);
+  assert.ok(reconnA >= banStart + 120_000, 'first reconnect respects >=120s host ban');
+  assert.ok(reconnB - reconnA >= 5_000, `P2-4: reconnects must stay staggered (gap=${reconnB - reconnA}ms)`);
 });

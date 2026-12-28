@@ -310,7 +310,7 @@ for (const exchange of ['lighter', 'rh-lighter']) test(exchange + ' 实际微秒
   step(stats(4_102, 299, 301), 4_102, 2);
   const [crypto] = parseMessage(exchange, book(1_000, 400, 99, 101), [{ ...market, base: 'BTC' }], now + 1_100, {});
   assert.equal(Object.hasOwn(crypto, 'equitySourceUs'), false);
-  assert.equal(crypto.sourceTime, now + (exchange === 'lighter' ? 1_100 : 1_000), '非股票保留原渠道的毫秒口径');
+  assert.equal(crypto.sourceTime, now + 1_000, '非股票同样优先内层盘口变更时刻，防止冷快照返青');
 });
 
 test('Bybit 同毫秒的分帧和同一市场行只为实际采纳的字段提供证明', () => {

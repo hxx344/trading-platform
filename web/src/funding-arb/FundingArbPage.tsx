@@ -1331,7 +1331,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 disabled={query.minOiUsd == null}
                 onChange={e => updateQuery({ allowUnsupportedOiByVolume: e.target.checked })}
               />
-              OI未披露场所按24h量核验
+              无合约OI场所按24h量核验
             </label>
 
             <label className="funding-arb-check-label">

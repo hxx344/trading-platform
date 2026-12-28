@@ -109,5 +109,6 @@ export function parseKrakenMessage(payload, markets, receivedAt = Date.now(), co
   return [{ id: market.id, exchange: 'kraken', symbol: market.symbol, base: market.base,
     quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, settlementCurrency: market.settlementCurrency,
     multiplier: 1, contractUnit: market.contractUnit, comparable: market.comparable,
+    assetClass: market.assetClass, identitySource: market.identitySource, identityVerified: market.identityVerified,
     receivedAt, sourceTime, transport: 'ws', ...fields }];
 }

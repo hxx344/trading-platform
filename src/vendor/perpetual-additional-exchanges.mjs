@@ -214,7 +214,10 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
         : share ? '每股' : crypto ? '每枚' : preipo ? '平台独立 Pre-IPO 规格' : 'rh-Lighter 独立合约规格';
       const assetClass = share ? 'equity' : crypto ? 'crypto' : 'other';
       const identitySource = share ? 'rh-lighter:verified-equity' : crypto ? 'rh-lighter:verified-crypto' : 'rh-lighter:unverified';
-      const identityVerified = crypto && (item.funding_premium_multiplier === undefined || Number(item.funding_premium_multiplier) === 100);
+      const identityVerified = crypto
+        && (item.funding_premium_multiplier === undefined || Number(item.funding_premium_multiplier) === 100)
+        && (item.multiplier === undefined || Number(item.multiplier) === 1)
+        && (item.quote_multiplier === undefined || Number(item.quote_multiplier) === 1);
       return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, assetClass, identitySource, identityVerified, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
     });
   }
@@ -291,7 +294,13 @@ export function createAdditionalSubscriptions(exchangeId, markets) {
 
 export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt = Date.now(), context = {}) {
   if (!payload || typeof payload !== 'object') return [];
-  if (payload.error || payload.channel === 'error' || (payload.channel === 'post' && payload.data?.response?.type === 'error')) throw new Error(`${exchangeId} WebSocket: ${String(payload.error?.message || payload.error || payload.data?.response?.payload || payload.data).slice(0, 300)}`);
+  if (payload.error || payload.channel === 'error' || (payload.channel === 'post' && payload.data?.response?.type === 'error')) {
+    const errCode = payload.error?.code ?? payload.code;
+    const raw = payload.error?.message || payload.error || payload.data?.response?.payload || payload.data;
+    const text = String(typeof raw === 'object' ? JSON.stringify(raw) : raw);
+    const prefix = errCode !== undefined && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
+    throw new Error(`${exchangeId} WebSocket: ${(prefix + text).slice(0, 300)}`);
+  }
   if (context.indexMarkets !== markets || context.indexExchange !== exchangeId) {
     context.indexMarkets = markets; context.indexExchange = exchangeId;
     context.marketIndex = new Map(); context.marketIdIndex = new Map();

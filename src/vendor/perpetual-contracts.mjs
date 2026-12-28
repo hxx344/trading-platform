@@ -57,8 +57,8 @@ function takerMetadata(value, source, now, scale = 1) {
  * https://bybit-exchange.github.io/docs/v5/market/instrument
  */
 function bybitTakerMetadata(row, now) {
-  const type = String(row.symbolType ?? '').toLowerCase();
-  const rate = type === 'innovation' ? 0.0011 : ['', 'crypto', 'stock', 'etf'].includes(type) ? 0.00055 : null;
+  const type = typeof row.symbolType === 'string' ? row.symbolType.toLowerCase() : null;
+  const rate = type === 'innovation' ? 0.0011 : type !== null && ['', 'crypto', 'stock', 'etf'].includes(type) ? 0.00055 : null;
   return takerMetadata(rate, 'bybit-standard', now);
 }
 

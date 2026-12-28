@@ -62,10 +62,13 @@ export function strategyImpact(data: GlobalRiskOverview | null, impact: UpdateIm
       live.reduce((n, row) => n + row.pendingCount, 0) !== pendingTotal ||
       live.reduce((n, row) => n + row.attentionCount, 0) !== attentionTotal) return null;
 
-  const affected = live.filter(row => (row.state === 'running' || row.activeCount || row.pendingCount || row.attentionCount) &&
+  // The overview combines local and remote MEV. A remote Worker can keep trading during an executor restart.
+  const affected = live.filter(row => row.key !== 'mev' && (row.state === 'running' || row.activeCount || row.pendingCount || row.attentionCount) &&
     impact.services[row.key === 'dex' ? 'dex' : 'executor'] === 'restart');
   return {
     generatedAt: data.generatedAt,
+    checkMev: impact.services.executor !== 'keep' && live.some(row => row.key === 'mev'),
+    checkDexOrders: live.some(row => row.key === 'dex') && impact.services.dex !== 'keep',
     running: live.filter(row => row.state === 'running').map(row => row.label),
     affected: affected.map(row => row.label),
     issues: live.filter(row => row.pendingCount || row.attentionCount || row.state === 'attention' || row.state === 'error').map(row => row.label),

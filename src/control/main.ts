@@ -129,7 +129,13 @@ export function createControl(options: {
       sendWebAsset(response, asset, request.headers['accept-encoding']);
       return;
     }
-    if (route === 'apply') { sendJson(response, 200, updates.apply(await readJson(request))); return; }
+    if (route === 'apply') {
+      const body = await readJson(request);
+      reload();
+      if (active !== release || failedRoot) throw new ContractError(409, 'update_changed', '当前版本已变化，请返回重新查看');
+      sendJson(response, 200, updates.apply(body));
+      return;
+    }
     if (route === 'check') exactKeys(await readJson(request), []);
     let view = route === 'check' ? await updates.check() : updates.status();
     if (legacyJob && !view.pending && (!view.job || legacyJob.startedAt > view.job.startedAt ||

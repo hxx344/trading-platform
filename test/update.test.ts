@@ -84,6 +84,8 @@ test('更新交接沿用旧入口的结构错误和 root 助手的回执消息',
     assert.deepEqual(takeUpdateRequest(dir, owner), { invalid: message });
   }
   assert.deepEqual(parseUpdateRequest(valid), valid);
+  assert.throws(() => parseUpdateRequest({ ...valid, from: 'latest' }), /起始版本无效/);
+  assert.deepEqual(parseUpdateRequest({ ...valid, from: 'v0.49.1' }), { ...valid, from: 'v0.49.1' });
 });
 
 test('在线更新：检查成功后显示可更新；手动检查 60 秒内只一次；失败后退避', async () => {
@@ -371,6 +373,30 @@ function helperLayout() {
   const unit = { dir, appDir: app, dataDir: data, confDir: join(root, 'etc'), importDir: join(root, 'workbench'), dexConfDir: join(root, 'etc-dex'), releasePublicKey };
   return { root, app, dir, data, unit, request, switchTo, script, sums, signed, download, result: () => readUpdateResult(dir) };
 }
+
+test('确认时已装版本在预览后变化，即使目标仍较新也不交接', async t => {
+  const s = setup([() => answer(200, release('v0.51.0'))]);
+  t.after(() => rmSync(s.dir!, { recursive: true, force: true }));
+  await s.updates.check();
+  s.updates.setCurrent({ ...CURRENT, version: 'v0.50.0' });
+  assert.throws(() => s.updates.apply({ from: CURRENT.version, version: 'v0.51.0' }), /当前版本已变化/);
+  assert.throws(() => s.updates.apply({ from: null, version: 'v0.51.0' }), /起始版本/);
+  assert.equal(existsSync(join(s.dir!, UPDATE_REQUEST_FILE)), false);
+});
+
+test('助手取件前版本切换，拒绝旧预览且不下载或执行安装器', async t => {
+  const l = helperLayout();
+  t.after(() => rmSync(l.root, { recursive: true, force: true }));
+  const id = randomUUID();
+  writeFileSync(join(l.dir, UPDATE_REQUEST_FILE), JSON.stringify({ id, version: 'v0.51.0', from: 'v0.49.1', at: Date.now() }));
+  l.switchTo('new');
+  let calls = 0;
+  await runUpdateHelper({ ...l.unit, log() {}, download() { calls++; }, runInstaller: async () => { calls++; return 0; } });
+  assert.equal(calls, 0);
+  assert.equal(l.result()?.phase, 'failed');
+  assert.equal(l.result()?.id, id);
+  assert.match(l.result()!.message, /预览不一致/);
+});
 
 test('在线更新助手：核对 install.sh 后传入持锁升级条件，成功写“已更新”并带输出', async () => {
   const l = helperLayout();

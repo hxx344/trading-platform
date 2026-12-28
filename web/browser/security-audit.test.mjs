@@ -173,13 +173,13 @@ for (const size of [viewport, mobile]) {
     await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
     await modal.locator('[data-stepup-modal-submit]').click();
     await dialog.getByRole('button', { name: '查看更新' }).waitFor();
-    assert.deepEqual(applied, [{ version: 'v1.1.0' }]);
+    assert.deepEqual(applied, [{ from: 'v1.0.0', version: 'v1.1.0' }]);
     at += 86_400_000 - 1;
     await page.reload();
     await review();
     await confirm.click();
     await dialog.getByRole('button', { name: '查看更新' }).waitFor();
-    assert.deepEqual(applied, [{ version: 'v1.1.0' }, { version: 'v1.1.0' }]);
+    assert.deepEqual(applied, [{ from: 'v1.0.0', version: 'v1.1.0' }, { from: 'v1.0.0', version: 'v1.1.0' }]);
     at++;
     await dialog.getByRole('button', { name: '查看更新' }).click();
     await confirm.click();

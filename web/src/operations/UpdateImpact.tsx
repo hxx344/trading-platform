@@ -29,7 +29,9 @@ function Strategies({ resource, impact }: { resource: LiveResource<GlobalRiskOve
     {affected.length ? <p className="impact-warning">可能暂停 · {affected.join('、')}</p> : null}
     {others.length ? <p>{affected.length ? '其他运行中模块' : '运行中'} · {others.join('、')}</p> : null}
     {!running.length && !partial ? <p>总览未显示运行中模块。</p> : null}
-    {issues.length ? <p className="impact-warning">更新前请核对 {issues.join('、')}。{pendingTotal ? `未决任务或挂单 ${pendingTotal} 项。` : ''}{attentionTotal ? `待人工处理或残腿 ${attentionTotal} 项。` : ''}</p> : null}
+    {summary.checkMev ? <p className="impact-warning">本机托管的 MEV 可能暂停。远端 Worker 仍可能继续发单，请单独核对。</p> : null}
+    {issues.length ? <p className="impact-warning">更新前请核对 {issues.join('、')}。{pendingTotal ? `总览未决 ${pendingTotal} 项。` : ''}{attentionTotal ? `待人工处理或残腿 ${attentionTotal} 项。` : ''}</p> : null}
+    {summary.checkDexOrders ? <p className="impact-warning">DEX 在簿挂单需另行核对，未决数仅统计待核项。</p> : null}
     {partial ? <p className="impact-warning">总览数据不完整，请核对相关策略页面。</p> : null}
   </div>;
 }

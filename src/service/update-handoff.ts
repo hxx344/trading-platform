@@ -38,15 +38,16 @@ export const UPDATE_REQUEST_FIELDS = Object.freeze(['id', 'version', 'at']);
 
 export function parseUpdateRequest(raw: unknown): UpdateRequest {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('参数必须是对象');
-  const unknownField = Object.keys(raw).find(key => !UPDATE_REQUEST_FIELDS.includes(key));
+  const unknownField = Object.keys(raw).find(key => key !== 'from' && !UPDATE_REQUEST_FIELDS.includes(key));
   if (unknownField !== undefined) throw new Error(`不支持的字段：${unknownField.slice(0, 40)}`);
   const missingField = UPDATE_REQUEST_FIELDS.find(key => !Object.hasOwn(raw, key));
   if (missingField !== undefined) throw new Error(`缺少字段：${missingField}`);
-  const { id, version, at } = raw as Record<string, unknown>;
+  const { id, version, at, from } = raw as Record<string, unknown>;
   if (typeof id !== 'string' || !UUID.test(id)) throw new Error('请求编号无效');
   if (!isVersion(version)) throw new Error('目标版本无效');
   if (typeof at !== 'number' || !Number.isSafeInteger(at)) throw new Error('请求时间无效');
-  return { id, version, at };
+  if (from !== undefined && !isVersion(from)) throw new Error('起始版本无效');
+  return { id, version, at, ...(from !== undefined ? { from } : {}) };
 }
 
 /** Writes a small file under dir by a private temporary name and a rename, so a reader never sees half of it. */

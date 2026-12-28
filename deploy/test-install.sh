@@ -111,6 +111,7 @@ check '执行面导入 src/mev-worker 运行时时打包失败并说明原因' '
 check '发布包含原表转换脚本（资产 A-6）' 'grep -q "/scripts/import-workbook.py$" "$tmp/a.list"'
 check '发布包含 Apyx 回滚清理脚本（docs/apyx.md §11.1）' 'grep -q "/scripts/apyx-rollback-config.ts$" "$tmp/a.list"'
 check '发布文件含巡检与 MEV Worker 安装脚本，且与源码、校验清单一致' 'cmp -s "$tmp/src-a/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$tmp/src-a/deploy/install-mev-worker.sh" "$tmp/a/install-mev-worker.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 5 ]]'
+  (cd "$tmp/a" && sha256sum components.json >>SHA256SUMS)
 fi
 ci_sign_release "$tmp/a" "$base_tag"
 
@@ -156,8 +157,11 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 const [root, dist, version] = process.argv.slice(2);
+const { verifyRelease } = await import(root + '/src/service/update-manifest.ts');
+const verified = verifyRelease(readFileSync(dist + '/SHA256SUMS'), readFileSync(dist + '/SHA256SUMS.sig'), version);
 const meta = JSON.parse(readFileSync(dist + '/components.json', 'utf8'));
 const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+assert.equal(verified.get('components.json'), sha(dist + '/components.json'));
 assert.equal(meta.version, version);
 assert.equal(meta.schema, 1);
 assert.equal(readFileSync(root + '/.installer-sha256', 'utf8').trim(), sha(dist + '/install.sh'));

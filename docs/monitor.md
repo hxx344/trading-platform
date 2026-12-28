@@ -1436,7 +1436,7 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 
 启用 CrossEx 后，合约价差工作区显示直达入口。价格套利、资金费套利的机会表和组合详情可将已核对的同标的等量合约按当前多空方向带入 [CrossEx](crossex.md)。只读场所标注「CrossEx 行情」。自 2026-12-29 起，任一腿为 Hyperliquid 时不显示 CrossEx 导入按钮，保留独立行情和原生入口。点击其他组合时重查行情时效，到达后复核合约目录。监控金额、费率、目标价和账户信息不随链接传递。
 
-CrossEx 稳定资金费与价差预设固定选择 Binance、Bybit、OKX 和 Gate，默认仅比较相同计价币。恢复筛选时，若仍处于这两种预设之一，且正好选择这四所和 Hyperliquid 并开启跨币换算，则恢复为四所同币比较。保留搜索和自选。手动改选交易所会退出 CrossEx 预设，仍可在全市场查看 Hyperliquid。
+CrossEx 稳定资金费与价差预设固定选择 Binance、Bybit、OKX 和 Gate，默认仅比较相同计价币。刷新或导入偏好时，只有旧版专用开关明确开启、仍处于这两种预设之一、正好选择这四所和 Hyperliquid 并开启跨币换算时，才恢复为四所同币比较。手选的相同五所不变。保留搜索和自选。手动改选交易所会退出 CrossEx 预设，仍可在全市场查看 Hyperliquid。
 
 ### 主盘合约结算身份（2026-12-24，R3）
 

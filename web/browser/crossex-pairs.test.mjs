@@ -105,7 +105,7 @@ test('CrossEx 拒绝 Gate 与 Hyperliquid 的双向 PUMP 旧链接，不发目�
   assert.deepEqual(paths, []);
 });
 
-test('存量 Hyperliquid 组合可核对，打开自定义时仅清空旧腿且不可原样应用', async t => {
+test('存量 Hyperliquid 同币组合保留开平价差，打开自定义时仅清空旧腿且不可原样应用', async t => {
   const { site, service } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'saved-hl-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -116,8 +116,8 @@ test('存量 Hyperliquid 组合可核对，打开自定义时仅清空旧腿且�
   const page = await openPage(t, browser, site);
   const pair = {
     id: 'saved', ratioMode: 'qty', ratio: '1',
-    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_PUMP_USDT', side: 'LONG' },
-    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_PUMP_USDC', side: 'SHORT' },
+    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'LONG' },
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', side: 'SHORT' },
   };
   await page.route('**/api/crossex/state?*', async route => {
     const state = await (await route.fetch()).json();
@@ -131,8 +131,13 @@ test('存量 Hyperliquid 组合可核对，打开自定义时仅清空旧腿且�
     return route.fulfill({ json: { items: [], stale: false, error: null } });
   });
   await page.goto(site.origin + '/#/crossex');
-  await page.getByRole('button', { name: /查看 Gate PUMP 多.*HL PUMP 空/ }).click();
-  const refreshed = page.waitForResponse(r => r.url().includes('/api/crossex/catalog?venue=GATE') && r.ok());
+  await page.getByRole('button', { name: /查看 Bybit BTC 多.*HL BTC 空/ }).click();
+  await page.locator('.cx-instrument').getByText('空 Hyperliquid').waitFor();
+  for (const side of ['open', 'close']) {
+    const row = page.locator('.cx-spreads [data-spread=' + side + ']');
+    await row.getByText('0 bp', { exact: true }).waitFor();
+  }
+  const refreshed = page.waitForResponse(r => r.url().includes('/api/crossex/catalog?venue=BYBIT') && r.ok());
   await page.getByRole('button', { name: '自定义' }).click();
   await refreshed;
   const panel = page.locator('.cx-picker');
@@ -142,7 +147,7 @@ test('存量 Hyperliquid 组合可核对，打开自定义时仅清空旧腿且�
   await panel.getByRole('button', { name: '应用组合' }).click();
   await panel.getByText('请先为两条腿各选一个合约').waitFor();
   assert.equal(await panel.locator('option[value^="HYPERLIQUID"]').count(), 0);
-  assert.deepEqual([...new Set(venues)], ['GATE']);
+  assert.deepEqual([...new Set(venues)], ['BYBIT']);
 });
 
 test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换修复失败清除旧确认', { timeout: 30000 }, async t => {

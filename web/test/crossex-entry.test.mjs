@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseRoute } from '../src/route-parse.ts';
 import { tabHref } from '../src/workspace-nav.ts';
-import { entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
+import { comparableSymbols, entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
 import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
 import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
 import { isTradingPair, parseSymbolInfo } from '../../src/crossex/pair.ts';
@@ -184,6 +184,7 @@ test('旧链接与缓存目录均不能恢复 Hyperliquid 主盘或分市场，�
   for (const reverse of [false, true]) {
     const symbols = ['BYBIT_FUTURE_BTC_USDC', 'HYPERLIQUID_FUTURE_BTC_USDC'];
     if (reverse) symbols.reverse();
+    assert.deepEqual(comparableSymbols(...symbols), symbols.map(parseSymbolInfo));
     assert.equal(entrySymbols(symbols.join('/')), null);
     const legs = symbols.map(parseSymbolInfo);
     for (const tag of [undefined, '', 'xyz', 'para', 'io']) {

@@ -143,8 +143,7 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     key: preferencesKey,
     parse: raw => raw === null
       ? (freshBrowser ? freshFilterDefault() : { ...defaultPerpetualFilters, sortBy: 'funding' })
-      : rankingBasis(restorePresetFilters(parsePerpetualPreferences(raw),
-        parsePerpetualTruthPreferences(storedValue(PERPETUAL_TRUTH_PREFS_KEY)).activePreset)),
+      : rankingBasis(restorePresetFilters(parsePerpetualPreferences(raw), storedValue(PERPETUAL_TRUTH_PREFS_KEY))),
     serialize: value => JSON.stringify({ version: 2, ...value }),
     onRestore: resetInspection,
   });

@@ -501,14 +501,16 @@ export function isCrossExPreset(preset: TruthPresetId | null) {
   return preset === 'crossex-funding-20k' || preset === 'crossex-spread-20k';
 }
 
-// 两个筛选键分开保存。只有旧版 CrossEx 五所预设同时开启跨币时才收回自动加上的场所。
-export function restorePresetFilters(filters: PerpetualFilters, preset: TruthPresetId | null): PerpetualFilters {
+// 两个筛选键分开保存。手选也能组成同样的五所，须从迁移前的原文确认专用开关。
+export function restorePresetFilters(filters: PerpetualFilters, rawTruth: string | null): PerpetualFilters {
   const venues = filters.exchanges;
-  if (isCrossExPreset(preset) && filters.crossCurrency && venues?.length === CROSSEX_CORE_VENUES.length + 1
-    && venues.includes('hyperliquid') && CROSSEX_CORE_VENUES.every(id => venues.includes(id))) {
-    return { ...filters, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false };
-  }
-  return filters;
+  if (!rawTruth || !filters.crossCurrency || venues?.length !== CROSSEX_CORE_VENUES.length + 1
+    || !venues.includes('hyperliquid') || !CROSSEX_CORE_VENUES.every(id => venues.includes(id))) return filters;
+  try {
+    const saved = JSON.parse(rawTruth);
+    if (saved?.includeHyperliquidInCrossEx !== true || !isCrossExPreset(saved.activePreset)) return filters;
+  } catch { return filters; }
+  return { ...filters, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false };
 }
 
 export function buildTruthPreset(

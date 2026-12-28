@@ -131,14 +131,18 @@ test('CrossEx 两个预设只选原四所，旧开关不会启用 Hyperliquid �
 
 test('恢复旧 CrossEx 五所预设时保留搜索与自选，不改全市场或手选场所', () => {
   const saved = { exchanges: [...CROSSEX_CORE_VENUES, 'hyperliquid'], crossCurrency: true, search: 'PUMP', favorites: ['PUMP'] };
+  const raw = (activePreset, includeHyperliquidInCrossEx) => JSON.stringify({ activePreset, includeHyperliquidInCrossEx });
   for (const id of ['crossex-funding-20k', 'crossex-spread-20k']) {
-    assert.deepEqual(restorePresetFilters(saved, id), { ...saved, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false });
+    assert.deepEqual(restorePresetFilters(saved, raw(id, true)), { ...saved, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false });
+    for (const source of [raw(id, false), raw(id, undefined), raw(id, 'true'), null, '{']) {
+      assert.equal(restorePresetFilters(saved, source), saved);
+    }
     for (const exchanges of [null, ['gate', 'hyperliquid'], ['binance', 'okx', 'bybit', 'hyperliquid', 'bitget']]) {
       const custom = { ...saved, exchanges };
-      assert.equal(restorePresetFilters(custom, id), custom);
+      assert.equal(restorePresetFilters(custom, raw(id, true)), custom);
     }
   }
-  for (const id of [null, 'curated-high-fdv-low-vol', 'funding-20k']) assert.equal(restorePresetFilters(saved, id), saved);
+  for (const id of [null, 'curated-high-fdv-low-vol', 'funding-20k']) assert.equal(restorePresetFilters(saved, raw(id, true)), saved);
 });
 
 test('evaluateRowTruthState separates persistence warmup pending vs reject vs match and depth verification expiry', () => {

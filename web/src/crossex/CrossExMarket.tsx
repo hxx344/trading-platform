@@ -4,7 +4,7 @@ import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
-import { entrySymbols } from './crossex-entry.ts';
+import { comparableSymbols } from './crossex-entry.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
 import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex-form.ts';
@@ -116,7 +116,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const currency = isLegacy || !pair ? 'USDT' : quoteCoinOf(pair.legA.symbol);
   const mixed = Boolean(!isLegacy && pair && (!currency || currency !== quoteCoinOf(pair.legB.symbol)));
   const showSpreadRows = isLegacy || (!marketOnly && !mixed && Boolean(
-    pair && entrySymbols(symA + '/' + symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
+    pair && comparableSymbols(symA, symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
     && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
   ));
   const skew = showSpreadRows && (regular.skew || (showRpiA && inclusive.skew));

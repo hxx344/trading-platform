@@ -1,5 +1,5 @@
 // The root side of the page's online update (docs/update.md), started by trading-platform-update.path when the service
-// leaves update-request.json in the update hand-off directory. It takes the request (a version only), checks it is a
+// leaves update-request.json in the update hand-off directory. It checks any preview's starting version and requires a
 // vX.Y.Z newer than the installed release, verifies the signed SHA256SUMS for that version, checks install.sh against
 // the sums and runs `bash install.sh --version <version>`: the same download, config check, restart, health check and
 // rollback as the one-line install. Its progress and the installer's last lines go to update-result.json for the page.
@@ -182,6 +182,10 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
   const from = installedVersion(appDir);
   if (startedAt - request.at > UPDATE_REQUEST_STALE_MS) { answer({ phase: 'failed', from, message: '更新请求已过期（超过 2 分钟没被处理），请重新确认' }); return true; }
   if (!from) { answer({ phase: 'failed', from, message: `${appDir}/current 不是 install.sh 安装的版本，无法在线更新` }); return true; }
+  if (request.from !== undefined && request.from !== from) {
+    answer({ phase: 'failed', from, installed: from, message: '当前版本与更新预览不一致，请重新查看后再确认' });
+    return true;
+  }
   if (compareVersions(request.version, from) <= 0) { answer({ phase: 'failed', from, installed: from, message: `目标版本 ${request.version} 不比已装版本 ${from} 新，未更新` }); return true; }
 
   const { confDir, importDir, dexConfDir } = options;

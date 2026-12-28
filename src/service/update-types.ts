@@ -16,7 +16,7 @@ export interface UpdateImpact {
   reason?: 'unavailable' | 'unsupported' | 'unverified' | 'installer' | 'local';
 }
 
-export interface UpdateRequest { id: string; version: string; at: number }
+export interface UpdateRequest { id: string; version: string; at: number; from?: string }
 
 export type UpdatePhase = 'running' | 'done' | 'failed';
 

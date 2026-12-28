@@ -41,11 +41,21 @@ test('运行影响区分 DEX、模拟和有未决任务的暂停策略，缺失�
   const impact: UpdateImpact = { services: { control: 'reload', executor: 'restart', market: 'keep', dex: 'keep' } };
   assert.deepEqual(strategyImpact(overview, impact, 101_000), {
     generatedAt: 100_000, running: ['DEX 价差'], affected: ['原油'], issues: ['原油'], pendingTotal: 2, attentionTotal: 1, partial: false,
+    checkMev: false, checkDexOrders: false,
   });
+  overview.strategies[1].simulated = false;
+  overview.strategies[1].label = 'MEV 套利';
+  overview.strategySummary.totalEnabled++;
+  overview.strategySummary.running++;
+  const withMev = strategyImpact(overview, impact, 101_000);
+  assert.equal(withMev?.checkMev, true);
+  assert.deepEqual(withMev?.running, ['DEX 价差', 'MEV 套利']);
+  assert.deepEqual(withMev?.affected, ['原油']);
   impact.services.executor = 'keep';
   impact.services.dex = 'restart';
   overview.risk.dataQuality.partial = true;
   assert.deepEqual(strategyImpact(overview, impact, 101_000)?.affected, ['DEX 价差']);
+  assert.equal(strategyImpact(overview, impact, 101_000)?.checkDexOrders, true);
   assert.equal(strategyImpact(overview, impact, 101_000)?.partial, true);
   assert.equal(strategyImpact(overview, impact, 120_000), null);
   assert.equal(strategyImpact(null, impact, 101_000), null);

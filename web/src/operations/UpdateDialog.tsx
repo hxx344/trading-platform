@@ -50,7 +50,7 @@ export interface UpdateDialogProps {
   notice: string;
   reload: boolean;
   onCheck: () => void;
-  onApply: (version: string) => Promise<boolean>;
+  onApply: (review: Review) => Promise<boolean>;
   onRefresh: () => void;
   onClose: () => void;
   onExpired: () => void;
@@ -84,7 +84,7 @@ export function UpdateDialog({
 
   const apply = async () => {
     if (!review || cannotConfirm) return;
-    if (await onApply(review.version)) {
+    if (await onApply(review)) {
       setReview(null);
       closeButton.current?.focus();
     }

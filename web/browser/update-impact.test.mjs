@@ -24,8 +24,8 @@ for (const size of [viewport, mobile]) {
     await page.route('**/api/risk/overview', route => json(route, {
       generatedAt: Date.now() - (stale ? 90_000 : 0), risk: { dataQuality: { partial: false } },
       strategies: [active, { ...active, key: 'dex', label: 'DEX 价差', state: 'paused', pendingCount: 2, attentionCount: 1 },
-        { ...active, key: 'mev', label: '模拟模块', simulated: true }],
-      strategySummary: { running: 1, pendingTotal: 2, attentionTotal: 1, totalEnabled: 2 },
+        { ...active, key: 'mev', label: 'MEV 套利' }, { ...active, key: 'fundingbook', label: '模拟模块', simulated: true }],
+      strategySummary: { running: 2, pendingTotal: 2, attentionTotal: 1, totalEnabled: 3 },
     }));
     const { taken } = await nextRequest(page, target);
     await page.goto(site.origin + '/#/settings');
@@ -41,8 +41,9 @@ for (const size of [viewport, mobile]) {
     await json(pending, { ...view, impact });
     await dialog.getByText(/可能暂停 · 原油/).waitFor();
     const panel = dialog.locator('.update-impact');
-    assert.match(await panel.innerText(), /未决任务或挂单 2 项。待人工处理或残腿 1 项/);
-    assert.doesNotMatch(await panel.innerText(), /模拟模块|可能暂停 · 原油、DEX/);
+    assert.match(await panel.innerText(), /总览未决 2 项。待人工处理或残腿 1 项/);
+    assert.match(await panel.innerText(), /远端 Worker 仍可能继续发单/);
+    assert.doesNotMatch(await panel.innerText(), /模拟模块|可能暂停 · 原油、/);
     assert.deepEqual(await panel.locator('.update-tag').allTextContents(), ['预计重启', '预计重启', '继续运行', '仅重载页面']);
     assert.equal(await confirm.isEnabled(), true);
     assert.equal(await dialog.evaluate(el => [el, el.querySelector('.update-body'), document.documentElement]

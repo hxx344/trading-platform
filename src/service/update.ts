@@ -1,7 +1,7 @@
 // Online update (docs/update.md), the service's side: it reads the latest stable release from GitHub on a timer, and when
 // the page confirms an update it leaves one request in the update hand-off directory for the root update helper
 // (update-helper.ts, started by trading-platform-update.path), whose answer it reads back for the page. The request
-// carries a version only; the helper checks it again and runs that release's install.sh.
+// carries the target and, for previews, the starting version. The helper checks both before installation.
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -41,7 +41,7 @@ const MAX_NOTES = 4000;
 
 /** Preserves ContractError for callers of the original update entry. */
 export function parseUpdateRequest(raw: unknown): UpdateRequest {
-  return parseHandoffRequest(exactKeys(raw, UPDATE_REQUEST_FIELDS));
+  return parseHandoffRequest(exactKeys(raw, UPDATE_REQUEST_FIELDS, ['from']));
 }
 
 /**
@@ -277,8 +277,10 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
     abort(): void { stop.abort(); },
     /** The page's 「确认更新」 to `version`, which must be the latest release seen and newer than this one. */
     apply(body: unknown): UpdateView {
-      const { version } = exactKeys(body, ['version']);
+      const { version, from } = exactKeys(body, ['version'], ['from']);
       if (!isVersion(version)) throw new ContractError(400, 'update_version', '目标版本须形如 v0.1.0');
+      if (from !== undefined && !isVersion(from)) throw new ContractError(400, 'update_version', '起始版本须形如 v0.1.0');
+      if (from !== undefined && current.version !== from) throw new ContractError(409, 'update_changed', '当前版本已变化，请返回重新查看');
       if (!dir || readyFile === null || !existsSync(readyFile)) throw new ContractError(409, 'update_disabled', '在线更新尚未启用：先在服务器上执行一次一键部署命令');
       if (!latest || latest.version !== version) throw new ContractError(409, 'update_changed', '最新正式版已变化，请重新检查');
       if (error !== null) throw new ContractError(409, 'update_check_failed', '上次检查没有成功，请重新检查后再更新');
@@ -288,7 +290,7 @@ export function createUpdates({ current, dir, readyFile, fetchImpl = fetch, now 
       if (jobError) throw new ContractError(503, 'update_unavailable', jobError);
       if (pending && !pending.stale) throw new ContractError(409, 'update_busy', '上一个更新请求还没有被处理，请稍候');
       if (job && job.phase === 'running' && !job.stale) throw new ContractError(409, 'update_busy', '正在更新，请等待结束');
-      const request: UpdateRequest = { id: randomUUID(), version, at: now() };
+      const request: UpdateRequest = { id: randomUUID(), version, at: now(), ...(from !== undefined ? { from } : {}) };
       try { writeHandoff(dir, UPDATE_REQUEST_FILE, JSON.stringify(request)); }
       catch (cause) { throw new ContractError(503, 'update_unavailable', `无法提交更新请求：${(cause as NodeJS.ErrnoException).code ?? message(cause)}`); }
       submitted = request;

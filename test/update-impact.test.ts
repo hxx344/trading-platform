@@ -79,10 +79,21 @@ test('合并并发附件请求，每次重读本机状态，缺失、未完成�
   writeFileSync(join(old, '.market-sha256'), sha('out of sync'));
   unlinkSync(join(app, 'dex'));
   assert.deepEqual(await read(), { services: { ...unchanged, executor: 'restart', market: 'unknown', dex: 'unlinked' }, reason: 'local' });
-  writeFileSync(join(root, '.installer-sha256'), sha('previous installer'));
+  writeFileSync(join(root, '.installer-sha256'), sha('previous installer') + '\n');
   assert.deepEqual(await read(), { services: { ...unknown, executor: 'restart', dex: 'unlinked' }, reason: 'installer' });
   assert.deepEqual(calls, ['SHA256SUMS', 'SHA256SUMS.sig', 'components.json']);
   await assert.rejects(preview.read(root, '../other'), /无效版本/);
+});
+
+test('本机摘要必须和安装器逐字节比较一致，缺换行、多空格和额外换行均为未知', async t => {
+  const { root, old, meta } = install(t);
+  const { preview } = fixture(signed(meta));
+  for (const suffix of ['', ' ', '\n\n']) {
+    writeFileSync(join(old, '.executor-sha256'), sha('executor') + suffix);
+    assert.deepEqual(await preview.read(root, version), { services: { ...unchanged, executor: 'unknown' }, reason: 'local' });
+  }
+  writeFileSync(join(root, '.installer-sha256'), sha('installer'));
+  assert.deepEqual(await preview.read(root, version), { services: unknown, reason: 'local' });
 });
 
 test('预览拒绝错误签名、版本、错配或畸形附件，旧版缺清单与响应超限显式降级', async t => {

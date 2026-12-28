@@ -18,6 +18,7 @@ import {
   type UpdatePageState, type UpdateView,
 } from './update-view.ts';
 import { useLiveResource } from '../use-live-resource.ts';
+import type { Review } from './update-impact-view.ts';
 import './updates.css';
 
 const IDLE_MS = 60_000;
@@ -99,12 +100,12 @@ export function UpdateStatus({ onExpired, onOpen }: { onExpired: () => void; onO
     catch (error) { if (!failed(error)) { setNotice(error instanceof Error ? error.message : String(error)); void live.refresh(); } }
     finally { setBusy(null); }
   };
-  const apply = async (version: string): Promise<boolean> => {
-    if (!version || blockedReason(state) !== null) return false;
+  const apply = async ({ from, version }: Review): Promise<boolean> => {
+    if (view?.current.version !== from || view.latest?.version !== version || blockedReason(state) !== null) return false;
     setBusy('apply'); setNotice('');
     let answered = false;
     try {
-      const raw = await api<unknown>('/api/update/apply', { body: { version } });
+      const raw = await api<unknown>('/api/update/apply', { body: { from, version } });
       answered = true;
       const next = parseUpdateView(raw);
       if (next.pending) setWatched(next.pending.id);

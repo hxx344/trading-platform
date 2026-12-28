@@ -12,6 +12,11 @@ import type { UpdateImpact, UpdateService } from '../service/update-types.ts';
 const names = ['executor', 'market', 'dex', 'control'] as const;
 const validHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+// install.sh compares the files byte-for-byte. Extra spaces or a missing LF must not match.
+function installedHash(path: string): string | undefined {
+  const raw = readBounded(path, 65);
+  return raw && /^[a-f0-9]{64}\n$/.test(raw) ? raw.slice(0, 64) : undefined;
+}
 type Components = Record<UpdateService, { code: string; unit: string }>;
 type Target = { services: Components; installer: string } | { error: 'unavailable' | 'unsupported' | 'unverified' };
 
@@ -67,7 +72,7 @@ function compare(root: string, target: Target): UpdateImpact {
   let installer: string | undefined;
   try {
     if (basename(releases) !== 'releases' || realpathSync(join(app, 'current')) !== root) return { services, reason: 'local' };
-    installer = readBounded(join(root, '.installer-sha256'), 128)?.trim();
+    installer = installedHash(join(root, '.installer-sha256'));
   } catch { return { services, reason: 'local' }; }
   for (const name of names) {
     try {
@@ -79,8 +84,8 @@ function compare(root: string, target: Target): UpdateImpact {
       const pin = realpathSync(link);
       if (dirname(pin) !== releases) continue;
       const file = `.${name}-sha256`;
-      const code = readBounded(join(pin, file), 128)?.trim();
-      if (!validHash(code) || code !== readBounded(join(root, file), 128)?.trim()) continue;
+      const code = installedHash(join(pin, file));
+      if (!code || code !== installedHash(join(root, file))) continue;
       const unit = name === 'executor' ? 'trading-platform.service' : `trading-platform-${name}.service`;
       const template = readBounded(join(root, 'deploy', unit), 64 * 1024);
       if (!template) continue;

@@ -130,7 +130,7 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   assert.equal(existsSync(file), false, '预览不写入交接目录');
   assert.equal((await post(apply, headers, '{"version":"v0.64.1"}')).status, 409);
   assert.equal(existsSync(file), false);
-  const body = '{"version":"v0.65.0"}';
+  const body = '{"from":"v0.64.0","version":"v0.65.0"}';
   security.stepUp.setRequireWithout2fa(true);
   assert.equal((await post(apply, headers, body)).status, 403);
   assert.equal(existsSync(file), false, '验证前不能交接更新');
@@ -139,11 +139,14 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   const proof = verified.headers.getSetCookie()[0]!;
   assert.match(proof, /_update=.*Path=\/api\/update\/apply; HttpOnly; SameSite=Strict/);
   headers.cookie += '; ' + proof.split(';')[0];
+  assert.equal((await post(apply, headers, '{"from":"v0.63.0","version":"v0.65.0"}')).status, 409,
+    '二次验证后，即使目标仍是最新版也拒绝与预览起点不符的请求');
+  assert.equal(existsSync(file), false);
   const accepted = await post(apply, headers, body);
   assert.equal(accepted.status, 200);
   const { pending } = await accepted.json() as { pending: { id: string } };
   const saved = JSON.parse(readFileSync(file, 'utf8'));
-  assert.deepEqual([saved.id, saved.version], [pending.id, 'v0.65.0']);
+  assert.deepEqual([saved.id, saved.version, saved.from], [pending.id, 'v0.65.0', 'v0.64.0']);
   assert.deepEqual(await statusJob(), earlier, '新目录已有待处理请求时优先显示新目录的记录');
   assert.equal((await post(apply, headers, body)).status, 409);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), saved);

@@ -29,7 +29,7 @@ cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py"
 cp -R "$root/web/dist" "$pkg/web/"
 cp "$root/deploy/backup.sh" "$root/deploy/restore.sh" "$root/deploy/trading-platform-backup.service" "$root/deploy/trading-platform-backup.timer" "$root/deploy/trading-platform-crowdsec.service" "$root/deploy/trading-platform-crowdsec.timer" "$root/deploy/trading-platform.service" "$root/deploy/trading-platform-control.service" "$root/deploy/trading-platform-market.service" "$root/deploy/trading-platform-dex.service" "$root/deploy/trading-platform-mev-worker.service" "$root/deploy/trading-platform-import.service" "$root/deploy/trading-platform-import.path" "$root/deploy/trading-platform-update.service" "$root/deploy/trading-platform-update.path" "$root/deploy/config.example.json" "$root/deploy/secrets.example.json" "$pkg/deploy/"
 printf 'v%s %s\n' "$version" "$commit" >"$pkg/VERSION"
-node "$root/deploy/component-digests.mjs" "$pkg"
+node "$root/deploy/component-digests.mjs" "$pkg" "$out/components.json"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$stage" -cf - trading-platform \
   | gzip -n -9 >"$out/trading-platform.tar.gz"
 cp "$root/deploy/install.sh" "$out/install.sh"

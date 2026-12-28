@@ -74,11 +74,13 @@ test('发布权限隔离，所有安装入口与签名作业共用同一公钥�
   assert.doesNotMatch(sign + publish, /actions\/checkout|pnpm |npm run/);
   assert.match(sign, /environment: release-signing/);
   assert.match(sign, /secrets\.RELEASE_SIGNING_KEY/);
+  assert.match(sign, /sha256sum bootstrap\.sh components\.json/);
+  assert.match(publish, /gh release create [^\n]+dist\/components\.json/);
   assert.match(publish, /contents: write/);
   assert.match(publish, /openssl dgst [^\n]+-verify [^\n]+SHA256SUMS\.sig SHA256SUMS[\s\S]+sha256sum --strict -c SHA256SUMS[\s\S]+gh release create [^\n]+dist\/SHA256SUMS\.sig/);
   const key = /RELEASE_PUBLIC_KEY: '([^']+)'/.exec(release)![1];
   assert.equal(createPublicKey({ key: Buffer.from(key, 'base64'), type: 'spki', format: 'der' }).asymmetricKeyDetails?.namedCurve, 'prime256v1');
-  for (const file of ['deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/install-watch.sh', 'deploy/install-mev-worker.sh', 'src/service/update-helper.ts']) {
+  for (const file of ['deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/install-watch.sh', 'deploy/install-mev-worker.sh', 'src/service/update-manifest.ts']) {
     assert.equal(/RELEASE_PUBLIC_KEY\s*=\s*'([^']+)'/.exec(rootFile(file))?.[1], key, file);
   }
   const bootstrapRaw = readLfGuardedFile('deploy/bootstrap.sh');
@@ -87,7 +89,7 @@ test('发布权限隔离，所有安装入口与签名作业共用同一公钥�
   assert.match(bootstrapText, /IFS= read -r -d '' _ <"\$dir\/SHA256SUMS"/, 'bootstrap.sh 须拒绝含 NUL 字节的清单');
   assert.match(bootstrapText, /local dir=\$1 LC_ALL=C /, 'bootstrap.sh 须在 LC_ALL=C 下严格解析清单');
   assert.match(bootstrapText, /while IFS= read -r line \|\| \[\[ -n \$line \]\]; do/, 'bootstrap.sh 须逐行校验整份清单并防重名');
-  assert.match(rootFile('src/service/update-helper.ts'), /RELEASE_SIGNATURE_MAX_BYTES\s*=\s*72[\s\S]*?signature\.length\s*>\s*RELEASE_SIGNATURE_MAX_BYTES/, 'update-helper.ts 须显式限制 P-256 DER 签名长度 <= 72 字节');
+  assert.match(rootFile('src/service/update-manifest.ts'), /RELEASE_SIGNATURE_MAX_BYTES\s*=\s*72[\s\S]*?signature\.length\s*>\s*RELEASE_SIGNATURE_MAX_BYTES/, 'update-manifest.ts 须显式限制 P-256 DER 签名长度 <= 72 字节');
   const hash = createHash('sha256').update(rootFile('deploy/bootstrap.sh')).digest('hex');
   for (const file of ['README.md', 'docs/watch.md', 'docs/mev.md', 'web/src/mev/mev-deploy-guide.ts']) {
     const commands = rootFile(file).split('\n').filter(line => line.includes('/bootstrap.sh)'));

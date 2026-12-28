@@ -75,7 +75,7 @@ for (const entry of readdirSync(join(root, 'src'), { recursive: true, withFileTy
   if (!entry.isFile() || /\.d\.(?:ts|mts|cts)$/.test(entry.name)) continue;
   const path = packagePath(join(entry.parentPath, entry.name));
   if (path.startsWith('src/control/') || [
-    'src/web-assets.ts', 'src/service/update.ts', 'src/service/update-handoff.ts', 'src/service/update-types.ts',
+    'src/web-assets.ts', 'src/service/update.ts', 'src/service/update-handoff.ts', 'src/service/update-types.ts', 'src/service/update-manifest.ts',
   ].includes(path)) control.add(path);
   // Preserve the conservative executor default for sources whose runtime owner is unknown.
   // Engine sources nobody imports at the moment still belong to the DEX service, never to the executor.
@@ -99,4 +99,19 @@ for (const [name, files] of Object.entries({ control, executor, market, dex, 'me
     hash.update(path + '\0').update(createHash('sha256').update(readFileSync(join(root, path))).digest());
   }
   writeFileSync(join(root, '.' + name + '-sha256'), hash.digest('hex') + '\n');
+}
+
+// Only package.sh supplies an output path. Use the exact files going into this archive, including unit templates.
+if (process.argv[3]) {
+  const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const services = {};
+  for (const name of ['executor', 'control', 'market', 'dex']) {
+    const unit = name === 'executor' ? 'trading-platform.service' : `trading-platform-${name}.service`;
+    services[name] = {
+      code: readFileSync(join(root, `.${name}-sha256`), 'utf8').trim(),
+      unit: sha(join(root, 'deploy', unit)),
+    };
+  }
+  writeFileSync(join(root, '.installer-sha256'), sha(new URL('./install.sh', import.meta.url)) + '\n');
+  writeFileSync(process.argv[3], JSON.stringify({ schema: 1, version: 'v' + pkg.version, services }) + '\n');
 }

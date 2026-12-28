@@ -76,7 +76,7 @@ copy_source_tree() {
   mkdir -p "$dest/web" && cp -R "$root/web/dist" "$dest/web/"
   mkdir -p "$dest/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$dest/scripts/"
   cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,backup.sh,restore.sh,trading-platform-backup.service,trading-platform-backup.timer,trading-platform-crowdsec.service,trading-platform-crowdsec.timer,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
-  ci_pin_fixture_key "$dest/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$dest/src/service/update-helper.ts"
+  ci_pin_fixture_key "$dest/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$dest/src/service/update-manifest.ts"
 }
 
 copy_source_tree "$tmp/src-a"
@@ -150,6 +150,24 @@ check 'DEX 价差单元以专用账户运行、状态目录 700，执行单元�
 first=$(readlink -f "$TP_APP_DIR/current")
 
 if part_is 1; then
+# The signed preview must describe the installed bytes, including unit-only changes.
+node --input-type=module - "$first" "$tmp/a" "$base_tag" <<'JS'
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+const [root, dist, version] = process.argv.slice(2);
+const meta = JSON.parse(readFileSync(dist + '/components.json', 'utf8'));
+const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+assert.equal(meta.version, version);
+assert.equal(meta.schema, 1);
+assert.equal(readFileSync(root + '/.installer-sha256', 'utf8').trim(), sha(dist + '/install.sh'));
+for (const name of ['executor', 'market', 'dex', 'control']) {
+  const unit = name === 'executor' ? 'trading-platform.service' : 'trading-platform-' + name + '.service';
+  assert.deepEqual(meta.services[name], {
+    code: readFileSync(root + '/.' + name + '-sha256', 'utf8').trim(), unit: sha(root + '/deploy/' + unit),
+  });
+}
+JS
 # a2 contains the same bytes as the cached installation. Missing signatures must still fail.
 cp "$tmp/a/SHA256SUMS" "$tmp/a2/"
 run --package "$tmp/a2" && status=0 || status=$?

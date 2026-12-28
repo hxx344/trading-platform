@@ -9,6 +9,13 @@ export interface InstalledVersion {
 
 export interface ReleaseInfo { version: string; name: string; notes: string; publishedAt: string | null; url: string }
 
+export type UpdateService = 'executor' | 'market' | 'dex' | 'control';
+export type UpdateAction = 'keep' | 'reload' | 'restart' | 'unlinked' | 'unknown';
+export interface UpdateImpact {
+  services: Record<UpdateService, UpdateAction>;
+  reason?: 'unavailable' | 'unsupported' | 'unverified' | 'installer' | 'local';
+}
+
 export interface UpdateRequest { id: string; version: string; at: number }
 
 export type UpdatePhase = 'running' | 'done' | 'failed';
@@ -35,6 +42,8 @@ export interface UpdateResult {
 export interface UpdateView {
   current: InstalledVersion;
   latest: ReleaseInfo | null;
+  /** Only an authenticated browser's explicit preview. Never an authorization to install. */
+  impact?: UpdateImpact;
   /** When the last check succeeded. */
   checkedAt: number | null;
   checking: boolean;

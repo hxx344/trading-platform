@@ -61,5 +61,5 @@ git push --atomic origin HEAD:main v<版本>
 - `git fetch origin` 后用 `git merge-base --is-ancestor <提交> origin/main` 核对目标已包含该提交。发版还要用 `git ls-remote origin refs/tags/v<版本>` 核对标签等于发布 SHA。
 - 用 `git worktree list` 找到检出本地 `main` 的主工作树。仅当其干净且可快进时执行 `git -C <主工作树> merge --ff-only origin/main`，否则跳过并说明原因。
 - 正式发布按发布 SHA 查询 [主线 CI](../.github/workflows/ci.yml) 及 [发布工作流](../.github/workflows/release.yml)，按标签核实发布运行，确认主线 CI 或门禁认可的补验通过，并单独确认对应发布运行成功。补验不能替代签名和发布，发布已失败时还须重跑失败任务并核实结果。主线登记需时间，优先等待运行结束，异常按 [CI 与验收](ci.md#发布门禁) 处理。
-- 核对 GitHub Release 为正式版、附件已锁定、说明包含本次更新。确认签名和校验步骤通过，附件齐全，包括 `trading-platform.tar.gz`、`install.sh`、`install-watch.sh`、`install-mev-worker.sh`、`main_watch.py`、`bootstrap.sh`、`SHA256SUMS` 和 `SHA256SUMS.sig`。
+- 核对 GitHub Release 为正式版、附件已锁定、说明包含本次更新。确认签名和校验步骤通过，附件齐全，包括 `trading-platform.tar.gz`、`install.sh`、`install-watch.sh`、`install-mev-worker.sh`、`main_watch.py`、`bootstrap.sh`、`components.json`、`SHA256SUMS` 和 `SHA256SUMS.sig`。
 - 汇报提交、目标、验收结果与未验证项。发版时提供版本、正式版和运行链接、主要变化及适用的回滚版本。服务器升级由用户自行执行。

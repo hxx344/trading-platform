@@ -198,7 +198,7 @@ fi
 # Build all candidates with the production packager. Their independently changed files exercise component selection.
 source="$fixture/source"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$root/deploy" "$root/scripts" "$source/"
-ci_pin_fixture_key "$source/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$source/src/service/update-helper.ts"
+ci_pin_fixture_key "$source/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$source/src/service/update-manifest.ts"
 mkdir "$source/web"
 cp -R "$root/web/dist" "$source/web/"
 # The fixture probe reports only pass/fail under its real control UID. Enable observation for

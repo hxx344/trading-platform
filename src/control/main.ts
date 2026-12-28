@@ -13,6 +13,7 @@ import { parseListenConfig, urlHost } from '../service/listen-config.ts';
 import { createUpdates, readInstalledVersion, updateReadyFile, type UpdateFetch, type UpdateView } from '../service/update.ts';
 import { loadWebApp } from '../web-assets.ts';
 import { PROBE_HEADER, probeResponse } from './probe.ts';
+import { createImpactPreview } from './update-impact.ts';
 import { createProcessLogRing, teeProcessLogStream, type ProcessLogRing } from '../core/log-ring.ts';
 import { installCrashGuard } from '../crash-guard.ts';
 
@@ -87,6 +88,7 @@ export function createControl(options: {
   let failedRoot: string | undefined;
   const updates = createUpdates({ current: active.version, dir: options.importDir ?? null, readyFile: updateReadyFile(active.root),
     fetchImpl: options.updateFetch, log });
+  const preview = createImpactPreview(options.updateFetch);
 
   function schedulePreviousAssetsCleanup(): void {
     if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; }
@@ -129,9 +131,28 @@ export function createControl(options: {
     }
     if (route === 'apply') { sendJson(response, 200, updates.apply(await readJson(request))); return; }
     if (route === 'check') exactKeys(await readJson(request), []);
-    const view = route === 'check' ? await updates.check() : updates.status();
+    let view = route === 'check' ? await updates.check() : updates.status();
     if (legacyJob && !view.pending && (!view.job || legacyJob.startedAt > view.job.startedAt ||
         (legacyJob.id === view.job.id && legacyJob.at > view.job.at))) view.job = legacyJob;
+    if (route === 'update' && request.headers.authorization === undefined) {
+      const targets = new URL(request.url!, 'http://localhost').searchParams.getAll('preview');
+      if (targets.length) {
+        const target = targets[0];
+        const checkPreview = () => {
+          if (targets.length !== 1 || active !== release || failedRoot || !view.enabled || !view.current.packaged ||
+              !view.available || view.latest?.version !== target || view.error || view.checking || view.jobError ||
+              (view.pending && !view.pending.stale) || (view.job?.phase === 'running' && !view.job.stale)) {
+            throw new ContractError(409, 'update_changed', '更新状态已变化，请返回重新查看');
+          }
+        };
+        checkPreview();
+        const impact = await preview.read(release.root, target);
+        reload();
+        view = updates.status();
+        checkPreview();
+        view.impact = impact;
+      }
+    }
     // The executor hands a read-only token's GET over only after checking the token; this answer skips its masking, so a
     // token gets the projection without free text (docs/mcp.md 3.1).
     sendJson(response, 200, request.headers.authorization !== undefined && route === 'update' ? readTokenUpdateView(view) : view);
@@ -246,7 +267,7 @@ export function createControl(options: {
     server,
     reload,
     logs: (opts?: { since?: number; limit?: number }) => logRing.list(opts),
-    close() { runtime.close(); clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); },
+    close() { runtime.close(); clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; preview.abort(); updates.abort(); server.closeAllConnections(); },
   };
 }
 

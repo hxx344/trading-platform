@@ -115,9 +115,19 @@ test('在线更新经执行面授权，控制面校验原请求并沿用 root �
   assert.equal(submissions, 1);
 
   assert.equal((await post(apply, headers, '{"version":"v0.65.0"}')).status, 409, '迁移更新仍在进行');
+  const preview = base + '/api/update?preview=v0.65.0';
+  assert.equal((await fetch(preview, { headers })).status, 409);
   oldJob.phase = 'done';
   writeFileSync(oldResult, JSON.stringify(oldJob));
   assert.deepEqual(await statusJob(), oldJob, '旧浏览器继续跟踪原请求编号');
+  assert.equal((await fetch(preview)).status, 401);
+  assert.equal((await fetch(preview, { headers: bearer })).status, 403);
+  assert.equal((await fetch(base + '/api/update?preview=v0.66.0', { headers })).status, 409);
+  assert.equal(checks, 1, '普通轮询、未授权、在途更新与目标不匹配不触发下载');
+  const impact = await (await fetch(preview, { headers })).json() as { impact: { reason: string } };
+  assert.equal(impact.impact.reason, 'unverified', '替身返回版本 JSON 而非签名清单，预览不推断安全');
+  assert.equal(checks, 3);
+  assert.equal(existsSync(file), false, '预览不写入交接目录');
   assert.equal((await post(apply, headers, '{"version":"v0.64.1"}')).status, 409);
   assert.equal(existsSync(file), false);
   const body = '{"version":"v0.65.0"}';

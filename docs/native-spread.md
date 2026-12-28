@@ -9,6 +9,8 @@
 
 ## 配对加仓与默认双向 ADL 自动平衡（2026-12-29，R3）
 
+本节记录 v0.402.0 的配对与 ADL 行为。后续加仓可选分时和挂单交易所，详见上节及[本次审查](reviews/2026-12-29-native-increase.md)。
+
 - **用户操作**　配对持仓表可带入加仓，锁定原合约、账户和多空方向。只填本次每腿新增量，预览核对原仓、增量和预计总量，再确认一次手动双腿委托。规则管理、持仓过期、共腿归属不清、双腿不等量或有在途任务时不能由该行加仓。原手动开平、分时和梯度规则沿用各自流程。
 - **默认保护**　符合条件的自然配对与有明确归属的规则配对均自动双向巡检。盈利多腿发生单边外部减仓时买回多出的空仓，盈利空腿发生单边外部减仓时卖掉多出的多仓。沿用盈利与持仓变化推断或 ADL 标记、双所重读、规则暂停和三档保护限价，始终只减。盈利时在交易所手动单边减仓也可能触发。页面随现有持仓刷新展示各组实际监控状态和事件方向，缺失和陈旧数据不显示为正常保护。
 - **影响范围**　修改 `src/native-contracts.ts`、`src/native-spread/{executor-runtime,adl-guard}.ts`、`src/dual-leg/native-portfolio.ts`、`src/native-spread/execution-module.ts`、`src/legs/{executor,native-adl-claims}.ts`、`src/service/{executor-capabilities,l205-wiring,local-l205}.ts`、`web/src/native-spread/` 的表单、委托校验和配对表、对应测试与模块索引。沿用表格和已有轮询，不增加行情订阅、图表或浏览器持久存储。替身验收 1280 和 390 两档。

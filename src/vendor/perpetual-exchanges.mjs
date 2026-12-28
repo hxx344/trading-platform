@@ -231,7 +231,7 @@ function checkProtocolError(exchangeId, message) {
     const errCode = message.error?.code ?? message.code ?? message.retCode;
     const detail = message.msg || message.ret_msg || message.retMsg || message.message || message.error?.message || message.error || message.data?.response?.payload || message.data || message.code || message.result;
     const text = String(typeof detail === 'object' ? JSON.stringify(detail) : detail);
-    const prefix = errCode !== undefined && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
+    const prefix = errCode != null && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
     throw new Error(`${exchangeId} WebSocket: ${(prefix + text).slice(0, 300)}`);
   }
 }

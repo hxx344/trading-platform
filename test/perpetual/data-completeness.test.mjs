@@ -642,15 +642,23 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
   assert.equal(aux.closed, false, 'quiet auxiliary ticker shard must not be disconnected for quote inactivity');
 
   // 5) Auxiliary 20558 rate limit (even without "rate limit" text in message) preserves error code, clears bidSize/askSize,
-  //    keeps primary book liveness (isBookLive + bookTimes) intact, applies >=120s host backoff, and never impacts primary online/error/reconnects.
+  //    keeps primary book liveness (isBookLive + bookTimes) intact right after aux updates BBO (no primary frame in between),
+  //    applies >=120s host backoff, and never impacts primary online/error/reconnects.
+  tick(200);
+  aux.emit('message', {
+    channel: 'ticker:1', type: 'update/ticker', timestamp: Date.now(),
+    ticker: { last_updated_at: String(Date.now() * 1_000), b: { price: '3002.5', size: '19' }, a: { price: '3003.5', size: '21' } },
+  });
+  assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3002.5);
+  assert.equal(feed.quote('rh-lighter', 'ETH')?.bidSize, 19);
   const reconnectsBefore = venueState?.reconnects ?? 0;
   assert.equal(feed.isBookLive('rh-lighter:ETH'), true);
   aux.emit('message', { channel: 'error', error: { code: 20558, message: 'quota exceeded' } });
   assert.equal(aux.closed, true);
   assert.equal(feed.quote('rh-lighter', 'ETH')?.bidSize ?? null, null, 'aux disconnect must clear stale bidSize');
   assert.equal(feed.quote('rh-lighter', 'ETH')?.askSize ?? null, null, 'aux disconnect must clear stale askSize');
-  assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3002, 'primary price remains intact');
-  assert.equal(feed.isBookLive('rh-lighter:ETH'), true, 'P1-1: aux disconnect must never drop primary book liveness');
+  assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3002.5, 'aux-updated price remains intact while primary stays live');
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), true, 'P1-1: aux disconnect right after aux BBO update must never drop primary book liveness');
   assert.ok(Array.isArray(lastEthBookTime), 'P1-1: bookTimes must stay valid while primary is live');
   assert.match(String(venueState?.lastProtocolError), /20558[\s\S]*quota exceeded/, 'P2-3: numeric error code & upstream message preserved');
   assert.equal(venueState?.online, true);
@@ -660,7 +668,7 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
     tick(10_000);
     primary.emit('message', {
       channel: 'market_stats:all', type: 'subscribed/market_stats', timestamp: Date.now(),
-      market_stats: { 1: { market_id: 1, symbol: 'ETH', best_bid_price: '3002', best_ask_price: '3003', current_funding_rate: '0.0002' } },
+      market_stats: { 1: { market_id: 1, symbol: 'ETH', best_bid_price: '3002.5', best_ask_price: '3003.5', current_funding_rate: '0.0002' } },
     });
   }
   assert.equal(sockets.length, 2, 'host backoff must hold off aux reconnect for at least 120s while primary stays live');
@@ -668,17 +676,24 @@ test('Item 6: auxiliary ticker patches L1 sizes, protects active crypto from mar
     tick(10_000);
     primary.emit('message', {
       channel: 'market_stats:all', type: 'subscribed/market_stats', timestamp: Date.now(),
-      market_stats: { 1: { market_id: 1, symbol: 'ETH', best_bid_price: '3002', best_ask_price: '3003', current_funding_rate: '0.0002' } },
+      market_stats: { 1: { market_id: 1, symbol: 'ETH', best_bid_price: '3002.5', best_ask_price: '3003.5', current_funding_rate: '0.0002' } },
     });
   }
   assert.equal(sockets.length, 3, 'aux reconnects cleanly after host backoff expires');
   assert.equal(primary.closed, false, 'primary socket remained undisturbed throughout aux rate-limit backoff');
 
-  // 6) Primary disconnect immediately invalidates book liveness even while auxiliary socket stays open (P1-1 reverse check).
+  // 6) Primary disconnect immediately invalidates book liveness even right after reconnected aux2 pushes a fresh BBO (P1-1 reverse check).
   const aux2 = sockets[2];
   assert.equal(aux2.closed, false);
+  tick(200);
+  aux2.emit('message', {
+    channel: 'ticker:1', type: 'update/ticker', timestamp: Date.now(),
+    ticker: { last_updated_at: String(Date.now() * 1_000), b: { price: '3004', size: '14' }, a: { price: '3005', size: '16' } },
+  });
+  assert.equal(feed.quote('rh-lighter', 'ETH')?.bid, 3004);
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), true);
   primary.listeners.get('close')[0]({ code: 1006, reason: 'drop' });
-  assert.equal(feed.isBookLive('rh-lighter:ETH'), false, 'P1-1: primary disconnect must drop isBookLive even if aux is open');
+  assert.equal(feed.isBookLive('rh-lighter:ETH'), false, 'P1-1: primary disconnect must drop isBookLive even right after aux2 BBO update');
 });
 
 test('Item 6 review fixes: mainnet Lighter cold snapshot anti-rejuvenation, single-side withdrawal anti-cross, & multi-shard host backoff with staggered reconnect', async t => {

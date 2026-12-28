@@ -298,7 +298,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     const errCode = payload.error?.code ?? payload.code;
     const raw = payload.error?.message || payload.error || payload.data?.response?.payload || payload.data;
     const text = String(typeof raw === 'object' ? JSON.stringify(raw) : raw);
-    const prefix = errCode !== undefined && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
+    const prefix = errCode != null && !text.includes(String(errCode)) ? `[code=${errCode}] ` : '';
     throw new Error(`${exchangeId} WebSocket: ${(prefix + text).slice(0, 300)}`);
   }
   if (context.indexMarkets !== markets || context.indexExchange !== exchangeId) {

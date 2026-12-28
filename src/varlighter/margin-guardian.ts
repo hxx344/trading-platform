@@ -112,6 +112,7 @@ export interface GuardianMakerTarget {
   symbol: string;
   accountId: string;
   signedQty: number;
+  signedShards?: Record<number, number>;
   close: (stillTriggered: () => boolean) => Promise<boolean>;
 }
 
@@ -1157,6 +1158,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       const accountsNow = deps.accounts();
       const makerTargets = deps.makerTargets?.() ?? [];
       const accountScopes = new Map(deps.activeVenues().map(v => [v, accountHashOf(v, accountsNow)]));
+      const initialModes = new Map([...accountScopes.keys()].map(v => [v, deps.readAccount(v)?.snapshot?.accountMode]));
       const activeVenueSet = new Set<LiveVenue>();
       const isolatedUnwindTargets: { venue: LiveVenue; risk: IsolatedPositionRiskView }[] = [];
       let isoRiskChanged = false;
@@ -1219,7 +1221,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
                   note: `${VENUE_NAMES[venue]} 逐仓 ${r.symbol}（${r.side === 'long' ? '多' : '空'}）距强平缓冲 ${r.bufferPct}% < 预警阈值 ${isolatedWarnPct}%`,
                 });
               }
-            } else if (r.status === 'normal') {
+            } else if (r.status === 'normal' && !risks.some(other =>
+              other.normalizedSymbol === r.normalizedSymbol && other.status !== 'normal')) {
               warnedIsolatedKeys.delete(isoKey);
               if (wasIsoTriggered) {
                 delIsoKey(isoKey);
@@ -1298,14 +1301,41 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           const at = deps.now();
           if (!current?.snapshot || current.error !== null || current.at === null || !Number.isFinite(current.at)
             || current.at < recheckAt || current.at > at || at - current.at > deps.maxAgeMs) return false;
+          const original = pool ?? pools.find(p => p.venues.includes(venue));
+          const latestPool = resolvePoolsNow(at).find(p => p.venues.includes(venue));
+          if (!original || !latestPool || original.stateKey !== latestPool.stateKey || modeConflictPools.has(original.stateKey)
+            || original.unified !== latestPool.unified || original.venues.join() !== latestPool.venues.join()) return false;
+          for (const v of original.venues) {
+            const read = deps.readAccount(v);
+            if (accountScopes.get(v) !== accountHashOf(v, deps.accounts()) || !read?.snapshot || read.error !== null
+              || read.at === null || !Number.isFinite(read.at) || read.at > at || at - read.at > deps.maxAgeMs
+              || read.snapshot.accountMode !== initialModes.get(v)
+              || (original.unified && read.snapshot.accountMode !== 'unifiedAccount')) return false;
+          }
           const rows = current.snapshot.positions.filter(p => normalizeIsolatedSymbol(p.symbol) === norm);
-          if (rows.length !== 1 || !(Math.abs(rows[0]!.size - signedQty) <= 1e-12)) return false;
+          const shards = current.snapshot.lighterShardPositions;
+          const expected = target.signedShards;
+          if (expected || shards) {
+            if (!expected || !shards || Object.keys(expected).length !== Object.keys(shards).length) return false;
+            const remaining = [...rows];
+            for (const [key, qty] of Object.entries(expected)) {
+              const slice = shards[Number(key)]?.filter(p => normalizeIsolatedSymbol(p.symbol) === norm);
+              if (!slice || slice.length !== (qty ? 1 : 0)) return false;
+              if (!qty) continue;
+              if (!(qty * signedQty > 0 && Math.abs(slice[0]!.size - qty) <= 1e-12)) return false;
+              const index = remaining.findIndex(p => p.size === slice[0]!.size && p.marginMode === slice[0]!.marginMode
+                && p.liquidationPrice === slice[0]!.liquidationPrice);
+              if (index < 0) return false;
+              remaining.splice(index, 1);
+            }
+            if (remaining.length || !(Math.abs(rows.reduce((sum, p) => sum + p.size, 0) - signedQty) <= 1e-12)) return false;
+          } else if (rows.length !== 1 || !(Math.abs(rows[0]!.size - signedQty) <= 1e-12)) return false;
           if (risk) {
             const latest = evaluateVenueIsolatedPositions(venue, current.snapshot, at, deps.accounts())
-              .find(r => r.normalizedSymbol === norm);
-            return latest?.status === 'triggered' && latest.side === risk.side && latest.size === risk.size;
+              .find(r => r.normalizedSymbol === norm && r.status === 'triggered' && r.side === risk.side && r.size === risk.size);
+            return latest !== undefined;
           }
-          return pool !== undefined && resolvePoolsNow(at).some(p => p.stateKey === pool.stateKey && p.venues.includes(venue))
+          return pool !== undefined
             && (computeMarginUsagePct(current.snapshot).usagePct ?? -1) > settings.recoverPct;
         };
         if (!valid()) return;
@@ -1363,7 +1393,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         }
         const recheckedRisks = evaluateVenueIsolatedPositions(venue, latestRead.snapshot, at, latestAccounts);
         venueIsolatedRisks.set(venue, recheckedRisks);
-        const latestSymRisk = recheckedRisks.find(r => r.normalizedSymbol === risk.normalizedSymbol);
+        const sameSymbol = recheckedRisks.filter(r => r.normalizedSymbol === risk.normalizedSymbol);
+        const latestSymRisk = sameSymbol.find(r => r.status === 'triggered') ?? sameSymbol.find(r => r.status !== 'normal') ?? sameSymbol[0];
         const isoKey = isolatedTriggerKeyOf(venue, risk.normalizedSymbol, latestAccounts);
         if (!latestSymRisk || latestSymRisk.status === 'normal') {
           if (triggeredIsolated.delete(isoKey)) {
@@ -1447,14 +1478,16 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         const candidates = positions.filter(pos => !attempted.has(pos.id) && !(unwindFailures.get(pos.id)?.exhausted));
         const target = pickGuardianUnwindClip(candidates, pool.venues);
         if (!target) {
-          const maker = makerTargets.find(m => pool.venues.includes(m.venue) && !attempted.has(m.id)
+          const makers = makerTargets.filter(m => pool.venues.includes(m.venue) && !attempted.has(m.id)
             && !unwindFailures.get(m.id)?.exhausted
             && !isolatedUnwindTargets.some(t => t.venue === m.venue && t.risk.normalizedSymbol === normalizeIsolatedSymbol(m.symbol)));
-          if (maker && deps.recheckAccountBeforeUnwind) {
+          for (const maker of makers) {
+            if (!deps.recheckAccountBeforeUnwind || parentSignal.aborted || epochAtStart !== configEpoch) break;
             const recheckAt = deps.now();
             const signal = anySignal([parentSignal], timeoutMs);
             try { await deps.recheckAccountBeforeUnwind(maker.venue, signal); } catch { continue; }
             if (!signal.aborted) await tryMakerClose(maker, recheckAt, undefined, pool);
+            if (attempted.has(maker.id)) break;
           }
           continue;
         }

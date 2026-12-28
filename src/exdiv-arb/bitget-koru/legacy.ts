@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { decimal, isZero } from '../../decimal.ts';
+import { add, cmp, decimal, isZero } from '../../decimal.ts';
 
 const OLD_DB = 'exdiv-okx-koru.sqlite';
 
@@ -72,6 +72,19 @@ function inspect(db: DatabaseSync): string | null {
     try {
       const filled = decimal(order.filledSz, 'nonnegative');
       const booked = decimal(order.bookedFilledSz === undefined ? '0' : order.bookedFilledSz, 'nonnegative');
+      // 旧版累计可被滞后回报下修。逐笔可能不全，但已经看见的成交是不可抹去的下界。
+      if (order.fillsByTradeId !== undefined) {
+        const fills = order.fillsByTradeId;
+        if (!fills || typeof fills !== 'object' || Array.isArray(fills)) return blocked('逐笔成交证据无法核实');
+        let seen = '0';
+        for (const [id, fill] of Object.entries(fills)) {
+          if (!id || !fill || typeof fill !== 'object' || !('tradeId' in fill) || fill.tradeId !== id || !('fillSz' in fill)) {
+            return blocked('逐笔成交证据无法核实');
+          }
+          seen = add(seen, decimal(fill.fillSz, 'positive'));
+        }
+        if (cmp(seen, filled) > 0) return blocked('已见逐笔超过订单累计成交，归属不明');
+      }
       if (filled !== booked || (order.status === 'filled' && isZero(filled)) ||
           (!['filled', 'canceled', 'expired'].includes(order.status) && !isZero(filled))) {
         return blocked('订单累计成交与已记数量或终态存在冲突，归属不明');

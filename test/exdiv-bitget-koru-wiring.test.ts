@@ -364,8 +364,21 @@ function seedLegacy(dir: string, version: 1 | 2, mutate = ''): void {
 }
 
 test('旧 OKX 总账、分户账、锁停、委托和作业分别检查，核清后的历史 attention 不永久拦截', () => {
+  const indexed = `
+    ALTER TABLE jobs ADD COLUMN action TEXT;
+    UPDATE jobs SET action=json_extract(json,'$.action');
+    ALTER TABLE orders ADD COLUMN role TEXT DEFAULT 'ew';
+    ALTER TABLE orders ADD COLUMN cl_ord_id TEXT DEFAULT 'ek10123456789abcdew000100';
+    UPDATE orders SET json=json_set(json, '$.role', role, '$.clOrdId', cl_ord_id);
+  `;
   for (const [version, mutate, expected] of [
     [1, '', null],
+    [2, indexed, null],
+    [2, indexed + "UPDATE jobs SET action='handoff'", /任务操作/],
+    [2, indexed + "UPDATE orders SET role='rr'", /订单角色/],
+    [2, indexed + "UPDATE orders SET cl_ord_id='other'", /原号与记录/],
+    [2, indexed + "UPDATE orders SET cl_ord_id='ek10123456789abcdrr000100'; UPDATE orders SET json=json_set(json,'$.clOrdId',cl_ord_id)", /原号包含历史修复/],
+    [2, indexed + "UPDATE orders SET json=json_set(json,'$.fillsByTradeId.t1',json_object('tradeId','t1','fillSz','40'))", /已见逐笔/],
     [2, '', null],
     [1, `UPDATE ledger_state SET json = json_set(json, '$.position.ewyQty', '0.00000001')`, /总账/],
     [2, `UPDATE ledger_state SET json = json_set(json, '$.position.status', 'attention')`, /总账/],
@@ -413,12 +426,14 @@ test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓
   const clOrdId = 'ek10123456789abcdrr000100';
   const uid = '90120088';
   const instId = 'KORU-USDT-SWAP';
-  const order = { clOrdId, bindingUid: uid, instId, role: 'rr', sentAt: 1000, side: 'buy',
+  const fill = { tradeId: 't1', ordId: '133', ts: 35_000, fillSz: '40', fillPx: '80', fee: '-0.5' };
+  const order = { clOrdId, bindingUid: uid, instId, role: 'rr', sentAt: 1000, side: 'buy', jobId: 'job1',
+    fillsByTradeId: { t1: fill }, fee: '-0.5', exchangeUpdatedAt: 35_400,
     remoteOrdId: '133', requestedSz: '42', status: 'canceled', filledSz: '40', bookedFilledSz: '40', bookedFee: '-0.5',
     errorMessage: 'L233 人工双读交接结清（sync_remote）' };
   const evidence = { uid, clOrdId, ordId: '133', instId, side: 'buy', updatedAt: 35_500,
     expTime: 36_000, checkedAt: 40_000, positionAt: 41_000, status: 'canceled', filledSz: '40', fee: '-0.5',
-    fills: [{ tradeId: 't1', ordId: '133', ts: 35_000, fillSz: '40', fee: '-0.5' }],
+    fills: [fill],
     position: '-2', external: '-2', openOrders: 0 };
   try {
     seedLegacy(dir, 2, `
@@ -429,6 +444,7 @@ test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓
       UPDATE jobs SET action='handoff', json=json_set(json,'$.action','handoff') WHERE rowid=2;
       ALTER TABLE orders ADD COLUMN job_id TEXT DEFAULT 'job1';
       ALTER TABLE orders ADD COLUMN uid TEXT;
+      ALTER TABLE orders ADD COLUMN remote_ord_id TEXT DEFAULT '133';
       ALTER TABLE orders ADD COLUMN role TEXT;
       ALTER TABLE orders ADD COLUMN inst_id TEXT;
       ALTER TABLE orders ADD COLUMN cl_ord_id TEXT;
@@ -444,6 +460,10 @@ test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓
       [[evidence, evidence], /重复/], [[{ ...evidence, checkedAt: 35_999 }], /窗口/],
       [[{ ...evidence, status: 'filled', filledSz: '42' }], /累计/],
       [[{ ...evidence, positionAt: 34_000 }], /终态后/], [[{ ...evidence, position: '-42' }], /余量/],
+      [[{ ...evidence, updatedAt: 35_100 }], /回退/],
+      [[{ ...evidence, fills: [] }], /旧单已见/],
+      [[{ ...evidence, fills: [{ ...fill, fillPx: '81' }] }], /旧单已见/],
+      [[evidence, { ...evidence, clOrdId: 'another' }], /重复使用/],
       [[{ ...evidence, fee: '0' }], /费用/], [[{ ...evidence, openOrders: 1 }], /挂单/],
     ] as const) {
       const report = auditLegacyOkx(dir, rows);
@@ -458,6 +478,14 @@ test('旧 OKX 交接与修复按户按原号核对，迟到成交、滞后持仓
     assert.doesNotMatch(JSON.stringify(report), /90120088|ek10123456789/);
     assert.deepEqual(readFileSync(file), before);
     assert.deepEqual(readdirSync(dir), [legacyName]);
+    const old = new DatabaseSync(file);
+    try {
+      old.prepare('UPDATE orders SET json=?').run(JSON.stringify({ ...order, jobId: 'job2', remoteOrdId: '999',
+        filledSz: '0', bookedFilledSz: '0', fee: '0', bookedFee: '0' }));
+    } finally { old.close(); }
+    const overwritten = auditLegacyOkx(dir, [{ ...evidence, filledSz: '0', fee: '0', fills: [] }]);
+    assert.match(overwritten.orders[0]!.gaps.join(), /旧单已见/);
+    assert.match(overwritten.orders[0]!.gaps.join(), /任务归属/);
     writeFileSync(file + '-wal', 'pending');
     assert.throws(() => auditLegacyOkx(dir), /完整可读/);
   } finally { rmSync(dir, { recursive: true, force: true }); }

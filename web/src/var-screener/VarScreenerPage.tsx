@@ -96,6 +96,11 @@ const WINDOW_OPTIONS: readonly (readonly [FundingHistoryWindow, string])[] = FUN
 const PAYBACK_BASIS_OPTIONS: readonly (readonly [PaybackBasis, string])[] = [['current', '即时费差'], ['history', '历史均值']];
 const EXEC_MODE_OPTIONS: readonly (readonly [ExternalExecMode, string])[] = [['taker', '吃单 Taker'], ['maker', '挂单 0费']];
 
+const SORT_NAMES: Record<SortMode, string> = {
+  score: '双低综合分', spreadAsc: '点差', oiAsc: '总 OI', volumeDesc: '24h 成交额',
+  fundingAbsDesc: '年化资金费绝对值', fundingGapDesc: '跨所资金费差', paybackAsc: '点差回本',
+  stabilityDesc: '资费稳定度', histGapDesc: '历史均值费差',
+};
 const PAGE_LIMIT = 100;
 const WATCH_RENEW_MS = 60_000;
 const TABLE_COLUMNS = 10;
@@ -485,6 +490,13 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   const naturalDirOf = (col: TableSortCol): 'descending' | 'ascending' =>
     col === 'oiAsc' || col === 'spreadAsc' || col === 'paybackAsc' ? 'ascending' : 'descending';
   const activeSortCol: TableSortCol = markPrice ? 'markPrice' : filters.sort;
+  const headerSort = markPrice || isSortReversed;
+  const sortLabel = (col: TableSortCol, reverse = false) => {
+    const name = col === 'markPrice' ? '标记价' : SORT_NAMES[col];
+    const ascending = (naturalDirOf(col) === 'ascending') !== reverse;
+    const order = col === 'paybackAsc' ? (ascending ? '快→慢' : '慢→快') : (ascending ? '低→高' : '高→低');
+    return `${name}（${order}）`;
+  };
 
   const sortedRows = useMemo(() => {
     if (!result) return [];
@@ -657,21 +669,15 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             <label htmlFor="vs-sort">排序</label>
             <select
               id="vs-sort"
-              value={filters.sort}
+              value={headerSort ? 'header' : filters.sort}
               onChange={event => {
+                if (event.target.value === 'header') return;
                 changeDisplay({ markPrice: false, reverse: false });
                 updateFilters({ sort: event.target.value as SortMode });
               }}
             >
-              <option value="score">双低综合分（高→低）</option>
-              <option value="spreadAsc">点差（低→高）</option>
-              <option value="oiAsc">总 OI（低→高）</option>
-              <option value="volumeDesc">24h 成交额（高→低）</option>
-              <option value="fundingAbsDesc">年化资金费绝对值</option>
-              <option value="fundingGapDesc">跨所资金费差（高→低）</option>
-              <option value="paybackAsc">点差回本（快→慢）</option>
-              <option value="stabilityDesc">资费稳定度（高→低）</option>
-              <option value="histGapDesc">历史均值费差（高→低）</option>
+              {headerSort && <option value="header" disabled>{sortLabel(activeSortCol, isSortReversed)}</option>}
+              {(Object.keys(SORT_NAMES) as SortMode[]).map(col => <option key={col} value={col}>{sortLabel(col)}</option>)}
             </select>
           </div>
 

@@ -106,7 +106,7 @@ market 和 executor 在各自私有状态目录使用同名 `var-screener-retry-
 
 ## 5 页面（`#/var-screener`）
 
-表头的标记价排序、反向排序和「更多筛选」开合也会[在本机记住](frontend.md#行情与机会列表的筛选记忆)。重置或改用下拉排序会清除表头覆盖。
+表头的标记价排序、反向排序和「更多筛选」开合也会[在本机记住](frontend.md#行情与机会列表的筛选记忆)。排序下拉框同步显示当前表头和方向。重置或选择任一下拉排序会清除表头覆盖。
 
 - **入口**：侧栏「市场与机会 → Var 标的筛选」（位于「快讯」之后），`GET /api/shell` 返回 `modules.varScreener: true` 时显示。
 - **分类修正与 `nativeBases()`（`src/vendor/variational-stats.ts`、`src/var-screener/feed.ts`）**：`classifyAsset` 修正误分类——将 `DIA` 从 `KNOWN_ETF` 移除并收窄 `Trust`/`Fund` 正则使 `TWT`/`GIGGLE` 保持 `'crypto'`，扩充企业法律后缀（`Incorporated|S.p.A.|A/S|Oyj|N.V.|PBC|& Co.`）及非冲突白名单代码（如 `BRKB`/`XIAOMI`/`NVDL`）使 `BSP`/`JPM`/`NVO`/`NOK`/`TXN` 等准确识别为 `'equity'`/`'etf'`；`listingDetail()` 透传 `/prices` WS 实测确认的 `confirmedRwaKind`（`P-RWA/EQY-*` → `'equity'`，`P-RWA/ETF-*` → `'etf'`）；`nativeBases()` 额外按 24h 成交额排序补充已核对 1:1 股票/ETF 永续，同时保持 `cryptoBases()` 仅含加密永续；`scripts/variational-request.py` 与 `src/monitor/variational-transport.ts` 同步允许 `perpetual_rwa_future` 携带 `kind: 'etf'`。

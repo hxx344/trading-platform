@@ -133,7 +133,9 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   const active = chosen && markets.includes(chosen) ? chosen : markets[0];
   const choose = (market: string) => {
     setChosen(market); try { localStorage.setItem(TAB_KEY, market); } catch { /* the choice only lasts this visit */ }
-    if (market !== 'perpetual' && linkedMonitorTab(location.href)) history.replaceState(history.state, '', withoutMonitorLink(location.href));
+    if (market !== 'perpetual' && (active === 'perpetual' || linkedMonitorTab(location.href))) {
+      history.replaceState(history.state, '', withoutMonitorLink(location.href));
+    }
   };
   const shares = current.anthropic?.shares;
   const control = current.controls?.[active];

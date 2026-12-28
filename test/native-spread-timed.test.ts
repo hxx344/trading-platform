@@ -812,6 +812,39 @@ for (const change of [false, true]) {
   }));
 }
 
+for (const restored of [false, true]) {
+  test('加仓追挂冲突释放对冲保留量，' + (restored ? '核清两腿后只补实际缺口' : '首腿已减回底仓不单开对冲腿'), () => fixture(async h => {
+    h.bybit.instruments.get(symbol)!.minNotional = '150';
+    const input = { ...await increaseTicket(h), firstLegMaker: true, makerLeadSide: 'long' };
+    const plan = await h.ex.nativePreview(input, SESSION);
+    h.ex.startNative(command(plan.id), SESSION);
+    const id = await accept(h, 'open');
+    await h.ex.tickJobs();
+    h.advance(3_000);
+    h.binance.fillResting([...h.binance.orders.values()][0]!.request.clientOrderId, '0.002');
+    h.binance.setBook(symbol, { bid: '99998', ask: '100000' });
+    const place = h.binance.place.bind(h.binance);
+    h.binance.place = async (...args) => {
+      assert.deepEqual(positions(h), ['0.032', '0.03']);
+      h.advance(1);
+      seed(h, '0.03', '0.03');
+      await h.ex.refreshNativePortfolio();
+      return place(...args);
+    };
+    for (let i = 0; i < 10 && h.binance.calls.place < 2; i++) { await h.ex.tickJobs(); h.advance(500); }
+    assert.deepEqual([h.binance.calls.place, h.binance.arrived.place, h.bybit.arrived.place], [2, 1, 0]);
+    await h.ex.tickJobs();
+    assert.equal(h.bybit.arrived.place, 0);
+    assert.match(h.ex.jobView(id).reason ?? '', /等待持仓核对/);
+    if (restored) seed(h, '0.032', '0.03');
+    else h.advance(61_000);
+    await reconcile(h, id, 'attention');
+    assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, restored ? 1 : 0]);
+    assert.deepEqual(positions(h), restored ? ['0.032', '0.032'] : ['0.03', '0.03']);
+    assert.equal(rule(h).phase, 'review');
+  }));
+}
+
 test('分时加仓签名时刷新尚未完成，明确未发送才回到等待，按原增量续跑', () => fixture(async h => {
   const plan = await h.ex.nativePreview(await increaseTicket(h), SESSION);
   h.ex.startNative(command(plan.id), SESSION);

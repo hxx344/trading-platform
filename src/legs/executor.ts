@@ -2849,7 +2849,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       const lastLead = leads.at(-1)!;
       const fastUntil = (lastLead.sentAt ?? lastLead.preparedAt) + budgets.sendQuoteMaxAgeMs;
-      const recovery = adjustHedge || job.holdNewSends || job.hedgeWaitSince != null || hedges.some(item => item.state === 'not-created') || now() > fastUntil;
+      // A blocked repost can release a hedge reserve even though the lead position has already gone.
+      const recovery = adjustHedge || !!job.nativeIncreaseConflict || job.holdNewSends || job.hedgeWaitSince != null
+        || hedges.some(item => item.state === 'not-created') || now() > fastUntil;
       let hedgeEvidence: SendEvidence;
       try { hedgeEvidence = await guardHedge(job, hedgeNow, recovery ? null : fastUntil, adjustHedge); }
       catch (error) {

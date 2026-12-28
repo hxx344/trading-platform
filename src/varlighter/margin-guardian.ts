@@ -1286,6 +1286,21 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       const closingVenues = new Set<LiveVenue>();
       const errors: unknown[] = [];
 
+      const poolStillMatches = (venue: LiveVenue, at: number, pool?: ResolvedPool) => {
+        const original = pool ?? pools.find(p => p.venues.includes(venue));
+        const latestPool = resolvePoolsNow(at).find(p => p.venues.includes(venue));
+        if (!original || !latestPool || original.stateKey !== latestPool.stateKey || modeConflictPools.has(original.stateKey)
+          || original.unified !== latestPool.unified || original.venues.join() !== latestPool.venues.join()) return false;
+        for (const v of original.venues) {
+          const read = deps.readAccount(v);
+          if (accountScopes.get(v) !== accountHashOf(v, deps.accounts()) || !read?.snapshot || read.error !== null
+            || read.at === null || !Number.isFinite(read.at) || read.at > at || at - read.at > deps.maxAgeMs
+            || read.snapshot.accountMode !== initialModes.get(v)
+            || (original.unified && read.snapshot.accountMode !== 'unifiedAccount')) return false;
+        }
+        return true;
+      };
+
       // 不通过告警回调交易。二读、撤单期间任何换户、持仓变化、撤销或过期都使本次授权失效。
       const tryMakerClose = async (
         target: GuardianMakerTarget, recheckAt: number, risk?: IsolatedPositionRiskView, pool?: ResolvedPool,
@@ -1301,17 +1316,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           const at = deps.now();
           if (!current?.snapshot || current.error !== null || current.at === null || !Number.isFinite(current.at)
             || current.at < recheckAt || current.at > at || at - current.at > deps.maxAgeMs) return false;
-          const original = pool ?? pools.find(p => p.venues.includes(venue));
-          const latestPool = resolvePoolsNow(at).find(p => p.venues.includes(venue));
-          if (!original || !latestPool || original.stateKey !== latestPool.stateKey || modeConflictPools.has(original.stateKey)
-            || original.unified !== latestPool.unified || original.venues.join() !== latestPool.venues.join()) return false;
-          for (const v of original.venues) {
-            const read = deps.readAccount(v);
-            if (accountScopes.get(v) !== accountHashOf(v, deps.accounts()) || !read?.snapshot || read.error !== null
-              || read.at === null || !Number.isFinite(read.at) || read.at > at || at - read.at > deps.maxAgeMs
-              || read.snapshot.accountMode !== initialModes.get(v)
-              || (original.unified && read.snapshot.accountMode !== 'unifiedAccount')) return false;
-          }
+          if (!poolStillMatches(venue, at, pool)) return false;
           const rows = current.snapshot.positions.filter(p => normalizeIsolatedSymbol(p.symbol) === norm);
           const shards = current.snapshot.lighterShardPositions;
           const expected = target.signedShards;
@@ -1391,6 +1396,8 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           venueIsolatedRisks.delete(venue);
           continue;
         }
+        // 模式切换时空仓快照可能来自另一分账，不能清除原统一账户的减险锁。
+        if (!poolStillMatches(venue, at) || (deps.recheckAccountBeforeUnwind && latestRead.at < recheckAt)) continue;
         const recheckedRisks = evaluateVenueIsolatedPositions(venue, latestRead.snapshot, at, latestAccounts);
         venueIsolatedRisks.set(venue, recheckedRisks);
         const sameSymbol = recheckedRisks.filter(r => r.normalizedSymbol === risk.normalizedSymbol);

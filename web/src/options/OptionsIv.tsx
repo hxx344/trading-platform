@@ -2,6 +2,7 @@
 // Zero inline styles (CSP strict); charts reuse SvgPlot; alert edits stay protected across polls (L089).
 import './options-iv.css';
 import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import type { PaneRefreshRef } from './options-types.ts';
 import { api, ApiError } from '../api.ts';
 import { niceAxis } from '../svg-plot-geometry.ts';
@@ -15,7 +16,7 @@ import {
   type CandidateFilter, type CandidateSortKey, type HistoryPlotRow, type IvAlertDraft, type TermPlotRow,
 } from './options-iv-form.ts';
 import type {
-  IvAlertConfig, IvAlertsView, IvCandidateBucket, IvCurrency, IvHistoryPoint, IvMonitorView, IvTermPoint, IvWindow,
+  IvAlertConfig, IvAlertsView, IvCandidateBucket, IvCurrency, IvHistoryPoint, IvMonitorView, IvTermPoint,
 } from './options-iv-types.ts';
 
 const IV_REFRESH_MS = 30_000;
@@ -338,9 +339,14 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
 }
 
 export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refreshRef: PaneRefreshRef }) {
-  const [currency, setCurrency] = useState<IvCurrency>('BTC');
-  const [window, setWindow] = useState<IvWindow>('90d');
-  const [filter, setFilter] = useState<CandidateFilter>(DEFAULT_CANDIDATE_FILTER);
+  const [filter, setFilter] = useListFilters('optionsIv', {
+    currency: ['BTC', 'ETH'], window: ['90d', ...IV_WINDOW_OPTIONS.map(option => option.value)],
+    side: [DEFAULT_CANDIDATE_FILTER.side, 'call', 'put'],
+    bucket: [DEFAULT_CANDIDATE_FILTER.bucket, 'atm', 'otm25', 'tail'],
+    sortBy: [DEFAULT_CANDIDATE_FILTER.sortBy, 'ivVsAtm', 'spread', 'oi', 'dte'],
+    quotedOnly: DEFAULT_CANDIDATE_FILTER.quotedOnly,
+  });
+  const { currency, window } = filter;
   const read = useLiveResource<IvMonitorView>(ivPath(currency, window), {
     intervalMs: IV_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, retain: optionsIvRetention, onExpired,
   });
@@ -389,7 +395,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
             role="tab"
             aria-selected={active}
             className={`iv-coin-card${active ? ' active' : ''}`}
-            onClick={() => setCurrency(coin)}
+            onClick={() => setFilter({ currency: coin })}
           >
             <div className="iv-coin-head">
               <strong>{coin}</strong>
@@ -456,7 +462,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
                 type="button"
                 className={`table-toggle${window === opt.value ? ' active' : ''}`}
                 aria-pressed={window === opt.value}
-                onClick={() => setWindow(opt.value)}
+                onClick={() => setFilter({ window: opt.value })}
               >{opt.label}</button>)}
             </div>
           </div>
@@ -523,14 +529,14 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
         </div>
         <div className="iv-filter-bar">
           <label>方向
-            <select aria-label="按期权方向筛选" value={filter.side} onChange={e => setFilter({ ...filter, side: e.target.value as CandidateFilter['side'] })}>
+            <select aria-label="按期权方向筛选" value={filter.side} onChange={e => setFilter({ side: e.target.value as CandidateFilter['side'] })}>
               <option value="all">全部（Call + Put）</option>
               <option value="call">仅看涨 Call</option>
               <option value="put">仅看跌 Put</option>
             </select>
           </label>
           <label>档位
-            <select aria-label="按 Delta 档位筛选" value={filter.bucket} onChange={e => setFilter({ ...filter, bucket: e.target.value as 'all' | IvCandidateBucket })}>
+            <select aria-label="按 Delta 档位筛选" value={filter.bucket} onChange={e => setFilter({ bucket: e.target.value as 'all' | IvCandidateBucket })}>
               <option value="all">全部档位</option>
               <option value="atm">平值 ATM（|Δ|≥0.40）</option>
               <option value="otm25">~25Δ 虚值（0.18–0.40）</option>
@@ -538,7 +544,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
             </select>
           </label>
           <label>排序
-            <select aria-label="候选合约排序" value={filter.sortBy} onChange={e => setFilter({ ...filter, sortBy: e.target.value as CandidateSortKey })}>
+            <select aria-label="候选合约排序" value={filter.sortBy} onChange={e => setFilter({ sortBy: e.target.value as CandidateSortKey })}>
               <option value="iv">Mark IV 从低到高</option>
               <option value="ivVsAtm">相对本到期 ATM 便宜</option>
               <option value="spread">买卖价差从窄到宽</option>
@@ -547,7 +553,7 @@ export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refre
             </select>
           </label>
           <label className="iv-inline-check">
-            <input type="checkbox" checked={filter.quotedOnly} onChange={e => setFilter({ ...filter, quotedOnly: e.target.checked })} />
+            <input type="checkbox" checked={filter.quotedOnly} onChange={e => setFilter({ quotedOnly: e.target.checked })} />
             <span>仅看双边有报价</span>
           </label>
         </div>

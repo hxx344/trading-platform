@@ -235,6 +235,8 @@ Entropy 与 XYZ 的一档确认请求通过 WebSocket 的 `post(l2Book)` 发出�
 
 ## 7 接口、只读工具与页面
 
+价差总览[在本机记住](frontend.md#行情与机会列表的筛选记忆)标的搜索、只看已启用和表头排序。自适应套利与预测挂单分别记住候选搜索和筛选。策略开关、选中配对和未保存的参数不在筛选记忆范围内。
+
 - `/api/varlighter/*` 路径不变；应答里每行多出 `legs: [{ venue, venueName, symbol }, { … }]`，原有 `venue`、`symbol` 字段在 D1 仍给（含 Var 的配对填 B 腿场所与代码），D3 之后再评估删除。`samples` 接口的 `columns` 换成两腿列名。
 - 新增 `POST settings` 的 `pairs` 字段（增、改乘数、删手动配对）；删除有持仓的配对返回 409。
 - 只读 MCP 的 `varlighter_backtest` 与 `tools/varlighter/*`：本机缓存按格式版本分目录，格式变了重新拉取；同时能读旧缓存做对比。

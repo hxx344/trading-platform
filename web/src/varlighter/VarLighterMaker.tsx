@@ -3,6 +3,7 @@
 // - 实盘模式开关锁定禁用至 M2 接入；停机操作强校验 sessionId + mode（L202）；
 // - 实时展示挂单漏斗、撤单逃逸率、+1s/+3s/+10s 毒流 Markout、返佣前后盈亏拆账与分标的预测参数编辑器。
 import { useEffect, useId, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { LoaderCircle, PauseOctagon, RotateCcw, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { dexCommand } from './dex-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -74,8 +75,7 @@ export function VarLighterMaker({
 
   const [draft, setDraft] = useState<MakerDraftState | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>('');
-  const [query, setQuery] = useState('');
-  const [venueFilter, setVenueFilter] = useState<'' | CanonicalMakerSlowVenue>('');
+  const [{ query, venueFilter }, change] = useListFilters('dex.maker', { query: '', venueFilter: ['', ...MAKER_SLOW_VENUES] });
   const [telemetryHours, setTelemetryHours] = useState<MakerTelemetryHours>(DEFAULT_MAKER_TELEMETRY_HOURS);
   const [telemetryPair, setTelemetryPair] = useState<string>('');
   const pairSearchId = useId();
@@ -544,7 +544,7 @@ export function VarLighterMaker({
             id={venueFilterId}
             className="vl-scalp-profit-select"
             value={venueFilter}
-            onChange={e => setVenueFilter(e.target.value as '' | CanonicalMakerSlowVenue)}
+            onChange={e => change({ venueFilter: e.target.value as '' | CanonicalMakerSlowVenue })}
             aria-label="按慢腿场所筛选"
           >
             <option value="">全部慢腿场所</option>
@@ -558,7 +558,7 @@ export function VarLighterMaker({
             type="search"
             className="vl-search"
             value={query}
-            onChange={e => setQuery(e.target.value)}
+            onChange={e => change({ query: e.target.value })}
             placeholder="过滤配对 / 代码 / Binance"
             aria-label="过滤配对候选"
           />

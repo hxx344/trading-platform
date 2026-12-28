@@ -380,7 +380,11 @@ test('同流待补变为零匹配要即时撤销快照，切页后重开也不�
   await page.getByRole('button', { name: '全部报价', exact: true }).click();
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
   await page.reload();
+  assert.equal(await page.getByRole('button', { name: '全部报价', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await preview.count(), 0);
+  await page.getByRole('button', { name: '资金费套利', exact: true }).click();
   await page.locator('[data-funding-stability-toggle][aria-pressed=true]').waitFor();
+  await page.getByLabel('全量筛选状态').getByText('匹配 0', { exact: true }).waitFor();
   assert.equal(await preview.count(), 0);
   assert.equal(await page.evaluate(key => localStorage.getItem(key), key), null);
 });
@@ -590,6 +594,9 @@ test('资金费率排行默认精选排除低FDV与Kraken、标注Lighter按量�
   await region.getByRole('button', { name: '全市场', exact: true }).click();
   await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).first().waitFor();
   await region.locator('tbody tr').filter({ hasText: 'PF_XBTUSD' }).first().waitFor();
+  await page.reload();
+  await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).first().waitFor();
+  assert.equal(await region.getByRole('button', { name: '全市场', exact: true }).getAttribute('aria-pressed'), 'true');
   for (const size of [{ width: 1280, height: 800 }, mobile]) {
     await page.setViewportSize(size);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `funding-ranking overflow at ${size.width}`);

@@ -1,6 +1,7 @@
 // 改写自 project-aggregation 工作台 modules/monitor/app/perpetual-manual-pairs.tsx（提交 c84ba27）。改动：导入路径；汇率
 // 读取走本服务的 usePerpetualFx（401 转登录），因此多一个 onExpired 参数。localStorage 键与格式不变。
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { usePerpetualFx } from './use-perpetual-fx.ts';
 import { evaluateManualPair, manualQuoteKey, maxManualPairs, parseManualPairs, validManualPair, type ManualPair } from './perpetual-manual-pairs.ts';
 import type { PerpetualPriceMode, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
@@ -19,7 +20,7 @@ export default function PerpetualManualPairs({ snapshot, mode, now, budget, acti
   const [ready, setReady] = useState(false);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(freshDraft);
-  const [search, setSearch] = useState('');
+  const [{ search }, change] = useListFilters('perpetual.manual', { search: '' });
   const [message, setMessage] = useState('');
   const [storageError, setStorageError] = useState('');
   useEffect(() => {
@@ -73,7 +74,7 @@ export default function PerpetualManualPairs({ snapshot, mode, now, budget, acti
       <p>自行指定两个合约，独立计算双向价差。手动配对不代表合约规格已核实；只对所选两份合约生效。</p>
       <p>换算价 = 页面报价 × 各侧倍数，再按需换汇。例如 A 报价 100、B 报价 10，若代表相同估值，可设 A × 1、B × 10。两侧必须换算到同一单位。</p>
       <form onSubmit={save}>
-        <label className="perp-manual-search">搜索可选合约<input value={search} onChange={event => setSearch(event.target.value)} placeholder="如 POLYMARKET、BTC、Aster" maxLength={100}/><small>{matches.length} 个匹配，最多显示前 100 个；已选合约保留</small></label>
+        <label className="perp-manual-search">搜索可选合约<input value={search} onChange={event => change({ search: event.target.value })} placeholder="如 POLYMARKET、BTC、Aster" maxLength={100}/><small>{matches.length} 个匹配，最多显示前 100 个；已选合约保留</small></label>
         <div className="perp-manual-fields">{(['first', 'second'] as const).map((side, index) => <div key={side}>
           <label>合约 {index === 0 ? 'A' : 'B'}<select value={draft[side]} onChange={event => setDraft({ ...draft, [side]: event.target.value })} required><option value="">选择合约</option>{draft[side] && !byKey.has(draft[side]) ? <option value={draft[side]}>{draft[side]} · 暂未加载</option> : null}{options.map(q => <option key={q.key} value={q.key}>{q.label}</option>)}</select></label>
           <label>{index === 0 ? 'A' : 'B'} 价格换算倍数<input type="number" min="0.000000000001" max="1000000000000" step="any" required value={draft[`${side}Factor`]} onChange={event => setDraft({ ...draft, [`${side}Factor`]: event.target.value })}/></label>

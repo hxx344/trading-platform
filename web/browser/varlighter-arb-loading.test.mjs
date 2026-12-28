@@ -112,6 +112,41 @@ async function createArbSite(t, onStore = null, withLiveKeys = false) {
   return { site, engine, growthBySym, pairKeys, tick };
 }
 
+test('DEX 总览和自适应候选各自恢复筛选、排序，不触发策略写入', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const { site } = await createArbSite(t);
+  for (const size of [viewport, mobile]) {
+    const page = await openPage(t, browser, site, size);
+    const writes = [];
+    page.on('request', request => {
+      if (request.url().includes('/api/varlighter/') && request.method() !== 'GET') writes.push(request.url());
+    });
+    await page.goto(site.origin + '/#/varlighter');
+    const overview = page.getByRole('searchbox', { name: '筛选标的' });
+    const symbol = page.locator('.vl-overview th').filter({ hasText: '标的' });
+    await symbol.getByRole('button').click();
+    await overview.fill('NVDA');
+    await page.goto(site.origin + '/#/varlighter/arb');
+    const candidates = page.getByRole('region', { name: '自适应配对面板' });
+    const all = candidates.getByRole('button', { name: /全部候选/ });
+    await all.click();
+    await candidates.getByRole('searchbox').fill('AAPL');
+    await page.reload();
+    assert.equal(await all.getAttribute('aria-pressed'), 'true');
+    assert.equal(await candidates.getByRole('searchbox').inputValue(), 'AAPL');
+    await candidates.locator('tbody tr', { hasText: 'AAPL' }).first().waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/arb-' + size.width + '.png' });
+    await page.goto(site.origin + '/#/varlighter');
+    assert.equal(await overview.inputValue(), 'NVDA');
+    assert.equal(await symbol.getAttribute('aria-sort'), 'ascending');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/dex-' + size.width + '.png' });
+    assert.deepEqual(writes, []);
+  }
+});
+
 test('DEX 总览只有选中配对读取历史，切换、筛选与查看过期样本均不触发策略写入', async t => {
   const browser = await launchBrowser();
   try {

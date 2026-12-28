@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { DEFAULT_CAPITAL_ASSUMPTIONS, parseCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
+import { parseCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { CURATED_PERPETUAL_EXCHANGES } from '../../../src/vendor/perpetual-curated.ts';
-import { defaultQualityBudget, parseQualityBudget } from '../../../src/vendor/perpetual-fees.ts';
+import { parseQualityBudget } from '../../../src/vendor/perpetual-fees.ts';
 import { defaultPerpetualFilters, parsePerpetualPreferences, type PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
 import { rankingBasis } from './perpetual-preview.ts';
 import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
-import { defaultScannerPreferences, normalizeScannerPrincipal, parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
-import { defaultVarFundingPreferences, parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
-import { defaultCuratedFundingStabilityFilter, defaultNewUserPerpetualTruthPreferences, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
+import { parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
+import { parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
+import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';
@@ -18,21 +18,24 @@ const principalKey = 'market-monitor:perpetual-principal:v1';
 const preferencesKey = 'market-monitor:perpetual:v1';
 const qualityBudgetKey = 'market-monitor:perpetual-quality-budget:v1';
 
+function storedValue(key: string): string | null {
+  try { return localStorage.getItem(key); }
+  catch { return null; }
+}
+
 function useStoredPreference<T>({
   key,
-  initialValue,
   parse,
   serialize = JSON.stringify,
   onRestore,
 }: {
   key: string;
-  initialValue: T | (() => T);
   parse: (raw: string | null) => T;
   serialize?: (value: T) => string;
-  onRestore?: (isStorageEvent: boolean) => void;
+  onRestore?: () => void;
 }) {
-  const [value, setValue] = useState<T>(initialValue);
-  const [ready, setReady] = useState(false);
+  // 首帧就使用已保存的筛选，避免先按默认模式订阅、展示或缓存另一套结果。
+  const [value, setValue] = useState<T>(() => parse(storedValue(key)));
   const parseRef = useRef(parse);
   parseRef.current = parse;
   const serializeRef = useRef(serialize);
@@ -41,27 +44,24 @@ function useStoredPreference<T>({
   onRestoreRef.current = onRestore;
 
   useEffect(() => {
-    const restore = (event?: StorageEvent) => {
-      if (event && event.key !== key) return;
-      onRestoreRef.current?.(Boolean(event));
+    const restore = (event: StorageEvent) => {
+      if (event.key !== key) return;
+      onRestoreRef.current?.();
       try {
         setValue(parseRef.current(localStorage.getItem(key)));
       } catch { /* Storage is optional. */ }
-      setReady(true);
     };
-    restore();
     window.addEventListener('storage', restore);
     return () => window.removeEventListener('storage', restore);
   }, [key]);
 
   useEffect(() => {
-    if (!ready) return;
     try {
       localStorage.setItem(key, serializeRef.current(value));
     } catch { /* Storage is optional. */ }
-  }, [key, value, ready]);
+  }, [key, value]);
 
-  return [value, setValue, ready] as const;
+  return [value, setValue] as const;
 }
 
 export function usePerpetualPreferences(onResetInspection: () => void, onResetPage: () => void) {
@@ -75,18 +75,7 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     resetPageRef.current();
   };
 
-  const freshBrowserRef = useRef<boolean | null>(null);
-  const isFreshBrowser = () => {
-    if (freshBrowserRef.current === null) {
-      try {
-        freshBrowserRef.current = localStorage.getItem(preferencesKey) === null
-          && localStorage.getItem(PERPETUAL_TRUTH_PREFS_KEY) === null;
-      } catch {
-        freshBrowserRef.current = true;
-      }
-    }
-    return freshBrowserRef.current;
-  };
+  const [freshBrowser] = useState(() => storedValue(preferencesKey) === null && storedValue(PERPETUAL_TRUTH_PREFS_KEY) === null);
   const freshVarDefault = (): VarFundingPreferences => ({
     version: 1,
     includeVariational: true,
@@ -103,45 +92,39 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
 
   const [varPrefs, setVarPrefs] = useStoredPreference<VarFundingPreferences>({
     key: PERPETUAL_VAR_PREFS_KEY,
-    initialValue: () => isFreshBrowser() ? freshVarDefault() : defaultVarFundingPreferences,
-    parse: raw => raw === null && isFreshBrowser() ? freshVarDefault() : parseVarFundingPreferences(raw),
+    parse: raw => raw === null && freshBrowser ? freshVarDefault() : parseVarFundingPreferences(raw),
     onRestore: resetInspection,
   });
 
   const [scanner, setScanner] = useStoredPreference<ScannerPreferences>({
     key: scannerPreferencesKey,
-    initialValue: defaultScannerPreferences,
     parse: parseScannerPreferences,
     onRestore: resetInspection,
   });
 
-  const [scannerSort, setScannerSort, sortReady] = useStoredPreference<ScannerSort | null>({
+  const [scannerSort, setScannerSort] = useStoredPreference<ScannerSort | null>({
     key: scannerSortKey,
-    initialValue: null,
     parse: parseScannerSort,
     onRestore: resetInspectionAndPage,
   });
 
   const [capitalAssumptions, setCapitalAssumptions] = useStoredPreference<CapitalAssumptions>({
     key: capitalAssumptionsKey,
-    initialValue: () => ({ ...DEFAULT_CAPITAL_ASSUMPTIONS }),
     parse: parseCapitalAssumptions,
     onRestore: resetInspection,
   });
 
   const [principal, setPrincipal] = useStoredPreference<number>({
     key: principalKey,
-    initialValue: () => normalizeScannerPrincipal(undefined),
     parse: parseScannerPrincipal,
     serialize: value => JSON.stringify({ version: 1, principal: value }),
   });
 
-  const [rangeInputs, setRangeInputs, rangesReady] = useStoredPreference<ScannerRangeInputs>({
+  const [rangeInputs, setRangeInputs] = useStoredPreference<ScannerRangeInputs>({
     key: scannerRangesKey,
-    initialValue: () => parseScannerRangeInputs(null),
     parse: saved => {
       if (saved !== null) return parseScannerRangeInputs(saved);
-      const legacyRaw = localStorage.getItem(preferencesKey);
+      const legacyRaw = storedValue(preferencesKey);
       if (legacyRaw === null) return parseScannerRangeInputs(null);
       // Make the old active threshold visible once, then persist the new
       // independent ranges. Clearing a range really removes its bound.
@@ -155,9 +138,8 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
 
   const [filters, setFilters] = useStoredPreference<PerpetualFilters>({
     key: preferencesKey,
-    initialValue: freshFilterDefault,
     parse: raw => raw === null
-      ? (isFreshBrowser() ? freshFilterDefault() : { ...defaultPerpetualFilters, sortBy: 'funding' })
+      ? (freshBrowser ? freshFilterDefault() : { ...defaultPerpetualFilters, sortBy: 'funding' })
       : rankingBasis(parsePerpetualPreferences(raw)),
     serialize: value => JSON.stringify({ version: 2, ...value }),
     onRestore: resetInspection,
@@ -165,18 +147,14 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
 
   const [qualityBudget, setQualityBudget] = useStoredPreference({
     key: qualityBudgetKey,
-    initialValue: defaultQualityBudget,
     parse: parseQualityBudget,
     serialize: value => JSON.stringify({ version: 2, ...value }),
-    onRestore: isStorageEvent => {
-      if (isStorageEvent) resetInspection();
-    },
+    onRestore: resetInspection,
   });
 
-  const [truthPrefs, setTruthPrefs, truthReady] = useStoredPreference<PerpetualTruthPreferences>({
+  const [truthPrefs, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
     key: PERPETUAL_TRUTH_PREFS_KEY,
-    initialValue: () => ({ ...defaultNewUserPerpetualTruthPreferences, fundingStability: { ...defaultCuratedFundingStabilityFilter } }),
-    parse: raw => parsePerpetualTruthPreferences(raw, { freshUser: isFreshBrowser() }),
+    parse: raw => parsePerpetualTruthPreferences(raw, { freshUser: freshBrowser }),
     onRestore: resetInspectionAndPage,
   });
 
@@ -188,7 +166,6 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     capitalAssumptions, setCapitalAssumptions,
     principal, setPrincipal,
     rangeInputs, setRangeInputs,
-    rangesReady, sortReady, truthReady,
     qualityBudget, setQualityBudget,
     truthPrefs, setTruthPrefs,
   };

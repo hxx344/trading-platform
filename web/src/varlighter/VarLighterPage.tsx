@@ -4,6 +4,7 @@
 // 页签在地址里，刷新或分享链接回到同一处；已去掉的子页地址回到总览。
 import './varlighter.css';
 import { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { clock } from '../labels.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -18,7 +19,7 @@ import { dexCommand } from './dex-trade-requests.ts';
 import {
   IDENTITY_LABELS, LIVE_STATE_LABELS, OVERVIEW_PAGE_SIZE, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, VARLIGHTER_TABS, age, baselineMissing, bps, directionShort, directionSides, entryProgress, gateNote, isLegacyUnlinked, isVarPair,
   matchesQuery, overviewRowMatchesEnabled, paginateOverviewRows, pairModeBody, pairModeConfirmOptions, pairStrategyMode, parseState, plain, sampleStale, signal, signedUsd, sortRows, varLighterHref, venueShort,
-  type PairStrategyMode, type SortKey, type VarLighterTab,
+  type PairStrategyMode, type VarLighterTab,
 } from './varlighter-form.ts';
 
 const loadArb = () => import('./VarLighterArb.tsx');
@@ -127,9 +128,10 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
   const dialog = useDialogGuard();
   const dialogRef = useRef(dialog);
   dialogRef.current = dialog;
-  const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: 'gap', descending: true });
-  const [query, setQuery] = useState('');
-  const [onlyEnabled, setOnlyEnabled] = useState(false);
+  const [filters, change] = useListFilters('dex.overview', {
+    query: '', onlyEnabled: false, sort: ['gap', 'symbol', 'mid'], descending: true,
+  });
+  const { query, onlyEnabled, sort, descending } = filters;
   const [page, setPage] = useState(1);
   const orphanWrite = useWrite(), enableWrite = useWrite();
   const viewRef = useRef(view);
@@ -142,8 +144,8 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
   onChangedRef.current = onChanged;
   const deferred = useDeferredValue(query);
   const rows = useMemo(
-    () => sortRows(view.rows.filter(row => matchesQuery(row, deferred) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime),
-    [view.rows, deferred, onlyEnabled, sort.key, sort.descending, signalTime],
+    () => sortRows(view.rows.filter(row => matchesQuery(row, deferred) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort, descending, signalTime),
+    [view.rows, deferred, onlyEnabled, sort, descending, signalTime],
   );
   useEffect(() => { setPage(1); }, [deferred, onlyEnabled]);
   const paged = useMemo(
@@ -162,8 +164,8 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
   // 样本过期的行不算机会：最后一个样本到过线不代表现在还在线上。
   const hits = useMemo(() => view.rows.filter(row => !sampleStale(row, signalTime) && (signal(row)?.gap ?? -1) >= 0).length, [view.rows, signalTime]);
   const trading = view.trading;
-  const header = (key: SortKey, text: string, num = true) => <th className={num ? 'num' : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>
-    <button type="button" aria-pressed={sort.key === key} onClick={() => setSort(current => ({ key, descending: current.key === key ? !current.descending : key !== 'symbol' }))}>{text}{sort.key === key ? sort.descending ? ' ↓' : ' ↑' : ''}</button></th>;
+  const header = (key: typeof sort, text: string, num = true) => <th className={num ? 'num' : undefined} aria-sort={sort === key ? descending ? 'descending' : 'ascending' : undefined}>
+    <button type="button" aria-pressed={sort === key} onClick={() => change({ sort: key, descending: sort === key ? !descending : key !== 'symbol' })}>{text}{sort === key ? descending ? ' ↓' : ' ↑' : ''}</button></th>;
   const onChangeMode = useCallback((row: StateRow, targetMode: PairStrategyMode) => {
     void (async () => {
       if (writeBusyRef.current !== null) return;
@@ -220,8 +222,8 @@ function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView;
         <h2>配对列表</h2>
         <span className="muted">{rows.length} / {view.rows.length} · 单位基点</span>
         <span className="grow" />
-        <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索代码" aria-label="筛选标的" />
-        <label><input type="checkbox" checked={onlyEnabled} onChange={event => setOnlyEnabled(event.target.checked)} />只看已启用</label>
+        <input type="search" value={query} onChange={event => change({ query: event.target.value })} placeholder="搜索代码" aria-label="筛选标的" />
+        <label><input type="checkbox" checked={onlyEnabled} onChange={event => change({ onlyEnabled: event.target.checked })} />只看已启用</label>
       </div>
       {enableWrite.message ? <div className="vl-actions vl-pause"><Callout tone={enableWrite.message.tone}>{enableWrite.message.text}</Callout></div> : null}
       {rows.length ? <>

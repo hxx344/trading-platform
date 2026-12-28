@@ -609,6 +609,44 @@ async function assertCleanMultiLegLayout(page, label) {
 }
 
 describe('funding-arb multi-leg solver browser acceptance', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`机会榜与多腿输入后立即离开，首个请求恢复各自筛选 ${size.width}`, async t => {
+    const { site, page } = await startMultiLegSite(t, size);
+    await page.goto(site.origin + '/#/funding-arb');
+    const toggle = page.locator('.funding-arb-filter-toggle');
+    const search = page.getByLabel('搜索标的代码');
+    const minGap = page.getByLabel('最低净年化百分比');
+    if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    await minGap.fill('12.5');
+    await search.fill('BTC');
+    const [first] = await Promise.all([page.waitForRequest('**/api/funding-arb/state?*'), page.reload()]);
+    const params = new URL(first.url()).searchParams;
+    assert.equal(params.get('search'), 'BTC');
+    assert.equal(params.get('minGap'), '12.5');
+    assert.equal(params.get('page'), '1');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await search.inputValue(), 'BTC');
+    assert.equal(await minGap.inputValue(), '12.5');
+    await assertCleanMultiLegLayout(page, '机会榜恢复');
+    await page.getByRole('button', { name: '重置筛选' }).click();
+    const tabs = page.getByRole('navigation', { name: '资金费套利工作区' });
+    await tabs.getByRole('button', { name: '多腿求解' }).click();
+    const anchor = page.getByLabel('锚定标的代码');
+    await page.getByRole('button', { name: '缓冲与滑点' }).click();
+    await anchor.fill('sol');
+    const [next] = await Promise.all([page.waitForRequest('**/api/funding-arb/multi-leg?*'), page.reload()]);
+    assert.equal(new URL(next.url()).searchParams.get('anchorSymbol'), 'SOL');
+    assert.equal(await anchor.inputValue(), 'SOL');
+    await page.getByRole('button', { name: '收起进阶参数' }).waitFor();
+    await assertCleanMultiLegLayout(page, '多腿恢复');
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/multi-' + size.width + '.png', caret: 'initial' });
+    await page.getByRole('button', { name: '恢复精选参数' }).click();
+    await page.reload();
+    assert.equal(await anchor.inputValue(), '');
+    await tabs.getByRole('button', { name: '机会榜' }).click();
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await minGap.inputValue(), '');
+  });
+
   test('桌面 1280×800：按需轮询、4/6/8 腿切换、锚定 KORU、展开单所保证金与逐对原生跳转、磨损缺项与离线标陈旧', async t => {
     const { site, page, multiLegRequests } = await startMultiLegSite(t, viewport);
     await page.goto(`${site.origin}/#/funding-arb`);

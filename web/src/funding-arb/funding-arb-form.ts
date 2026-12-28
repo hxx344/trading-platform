@@ -339,7 +339,7 @@ export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): 
   if (q.stability !== 'all') params.set('stability', q.stability);
   if (q.minGapAnnPct !== null && Number.isFinite(q.minGapAnnPct)) params.set('minGap', String(q.minGapAnnPct));
   if (q.maxPaybackDays !== null && Number.isFinite(q.maxPaybackDays)) params.set('maxPaybackDays', String(q.maxPaybackDays));
-  const search = q.search.trim().slice(0, 40);
+  const search = fundingArbSearch(q.search);
   if (search) params.set('search', search);
   params.set('sort', q.sort);
   params.set('page', String(Math.max(1, Math.trunc(q.page))));
@@ -368,7 +368,11 @@ export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsPa
   return `${FUNDING_ARB_DETAIL_PATH}?${params.toString()}`;
 }
 
-/** 本机记住的机会榜参数（v2 默认开启精选：高FDV低波强流动）。搜索词与页码不记，按页面上一次的选择恢复。 */
+export function fundingArbSearch(value: unknown): string {
+  return typeof value === 'string' ? value.trim().slice(0, 40) : '';
+}
+
+/** 本机记住的机会榜参数（v2 默认开启精选：高FDV低波强流动），每次从第一页读取。 */
 export const FUNDING_ARB_PREFS_KEY = 'tp.fundingArb.query.v2';
 export const FUNDING_ARB_LEGACY_PREFS_KEY = 'tp.fundingArb.query.v1';
 
@@ -433,7 +437,7 @@ export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
     sort: isFundingArbSortKey(v.sort) ? v.sort : base.sort,
     pageSize: Number.isInteger(v.pageSize) && numberIn(v.pageSize, 10, 200) ? v.pageSize as number : base.pageSize,
     page: 1,
-    search: '',
+    search: fundingArbSearch(v.search),
   };
 }
 
@@ -453,7 +457,8 @@ export function loadFundingArbPrefs(storage: Storage | null = prefsStorage()): F
 }
 
 export function saveFundingArbPrefs(query: FundingArbStateQuery, storage: Storage | null = prefsStorage()): void {
-  const { page: _page, search: _search, ...kept } = query;
+  const { page: _page, ...kept } = query;
+  kept.search = fundingArbSearch(kept.search);
   try { storage?.setItem(FUNDING_ARB_PREFS_KEY, JSON.stringify(kept)); }
   catch { /* 隐私模式或配额已满时只在本次会话内生效 */ }
 }

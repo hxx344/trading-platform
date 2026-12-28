@@ -5,6 +5,7 @@ import './perpetual.css';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { ApiError } from '../api.ts';
 import { useLiveResource } from '../use-live-resource.ts';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { usePerpetualFeed } from './use-perpetual-feed.ts';
 import { usePerpetualFx } from './use-perpetual-fx.ts';
 import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
@@ -24,7 +25,7 @@ import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 import { pendingScannerSortCount, nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { normalizeCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
-import { perpetualWorkspaceLink, withoutMonitorLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
+import { opportunityLink, perpetualWorkspaceLink, withoutMonitorLink, withoutOpportunityLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
 import { classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRankingSelector, defaultPerpetualFilters, normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { defaultScannerPreferences, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
@@ -125,18 +126,26 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const resetPage = useCallback(() => setPage(1), []);
   const {
     varPrefs, setVarPrefs,
-    filters, setFilters,
+    filters: savedFilters, setFilters,
     scanner, setScanner,
     scannerSort, setScannerSort,
     capitalAssumptions, setCapitalAssumptions,
     principal, setPrincipal,
-    rangeInputs, setRangeInputs,
-    rangesReady, sortReady, truthReady,
+    rangeInputs: savedRanges, setRangeInputs,
     qualityBudget, setQualityBudget,
     truthPrefs, setTruthPrefs,
   } = usePerpetualPreferences(resetInspection, resetPage);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
-  const [view, setView] = useState<"rank" | "quotes">("rank");
+  const [{ view: savedView, filtersOpen }, changeDisplay] = useListFilters('perpetual', { view: ['rank', 'quotes'], filtersOpen: false });
+  // 链接只临时覆盖指定条件。进入链接和刷新本身不能改写手动选择。
+  const [hubPair, setHubPair] = useState(() => opportunityLink(new URL(location.href).searchParams));
+  const view = hubPair.symbol ? 'rank' : savedView;
+  const filters = useMemo(() => hubPair.symbol
+    ? { ...savedFilters, search: hubPair.symbol, favoritesOnly: false, minSpreadPercent: 0 }
+    : savedFilters, [savedFilters, hubPair.symbol]);
+  const rangeInputs = useMemo(() => hubPair.symbol
+    ? { ...savedRanges, spread: { min: '0', max: '' } }
+    : savedRanges, [savedRanges, hubPair.symbol]);
   const netSort = filters.sortBy === "net";
   const fundingSort = filters.sortBy === "funding";
   const varModeActive = opportunitiesActive && view === "rank" && fundingSort && varScreenerAvailable && varPrefs.includeVariational;
@@ -156,8 +165,6 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const [toolsVisited, setToolsVisited] = useState(false);
   const visibleColumns = useMemo(() => (fundingSort ? fundingRankColumns : rankColumns).filter(column => column.id === "tradeEntry" || scanner.columns.includes(column.id)), [fundingSort, scanner.columns]);
   const categorySet = useMemo(() => new Set(scanner.categories), [scanner.categories]);
-  const [hubPair, setHubPair] = useState<{ longExchange?: string; shortExchange?: string }>({});
-  const [filtersOpen, setFiltersOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [alertsVisited, setAlertsVisited] = useState(false);
@@ -208,8 +215,19 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     }
   }, [paused, inspection, varModeActive]);
   useEffect(() => {
+    let activeSearch = location.search;
     const restore = () => {
       const params = new URL(window.location.href).searchParams;
+      const selection = opportunityLink(params);
+      if (location.hash !== '#/monitor') {
+        // 站内导航只改 hash，清掉新页面继承的临时条件。后退仍能回到原链接。
+        if (location.search === activeSearch && (selection.symbol || selection.longExchange || selection.shortExchange)) {
+          history.replaceState(history.state, '', withoutOpportunityLink(location.href));
+        }
+        return;
+      }
+      activeSearch = location.search;
+      setHubPair(selection);
       const chart = readPerpetualChartSelection(params);
       if (params.get('perpView') === 'chart') {
         setChartSelection(chart); setChartLinkError(chart ? '' : '图表链接中的合约或时间范围无效，请从套利组合重新选择。');
@@ -219,16 +237,12 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       const view = params.get('perpView');
       setWorkspace(view === 'positions' || view === 'funding-ranking' ? view : 'opportunities');
       setChartLinkError('');
-      if (view === 'positions' || view === 'funding-ranking') { setInspection(null); return; }
-      const input = Object.fromEntries(['symbol', 'longExchange', 'shortExchange'].flatMap(key => params.has(key) ? [[key, params.get(key)!]] : []));
-      const query = input;
-      if (Object.values(query).some(value => !/^[A-Za-z0-9._-]{1,48}$/.test(value))) return;
-      if (query.symbol) { setFilters(previous => ({ ...previous, search: query.symbol!, favoritesOnly: false, minSpreadPercent: 0 })); setRangeInputs(previous => ({ ...previous, spread: { min: "0", max: "" } })); setInspection(null); setWorkspace('opportunities'); setView('rank'); setPage(1); }
-      setHubPair({ longExchange: query.longExchange, shortExchange: query.shortExchange });
+      setInspection(null);
+      setPage(1);
     };
-    // Preference hydration runs first; URL selection has priority.
-    const timer = setTimeout(restore, 0); window.addEventListener('popstate', restore);
-    return () => { clearTimeout(timer); window.removeEventListener('popstate', restore); };
+    restore();
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
   }, []);
 
   const search = useDeferredValue(filters.search);
@@ -393,7 +407,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     }
     return selectScannerPairs(hydrated);
   }, [selectScannerPairs, scannerPartition.backendPairs, scannerCandidates, quoteByKey]);
-  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && rangesReady && sortReady && truthReady && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId, readNow, truthPrefs.fundingStability);
+  const { report: scannerData, loading: scannerLoading, error: scannerError } = usePerpetualScannerData(scannerPairs, scannerRequirements, opportunitiesActive && view === "rank" && ranges.valid && needsScannerData && scannerPairs.length > 0 && !paused, onExpired, data?.streamId, readNow, truthPrefs.fundingStability);
   const effectiveScannerMetrics = useMemo(
     () => varModeActive || activeVarMetaByKey.size
       ? mergeEffectiveMetrics(scannerData?.metrics, activeVarMetrics, scannerPartition.unsupportedExtKeys)
@@ -520,8 +534,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     return counts;
   }, [opportunitiesActive, quoteSelection, filters.priceMode, now, data?.staleAfterMs]);
   const itemPageSize = groups ? SCANNER_GROUP_PAGE_SIZE : 30;
-  const cacheable = opportunitiesActive && view === "rank" && fundingSort && !varModeActive && !paused && rangesReady
-    && sortReady && truthReady && ranges.valid && search === filters.search;
+  const cacheable = opportunitiesActive && view === "rank" && fundingSort && !varModeActive && !paused && ranges.valid && search === filters.search;
   const criteria = useMemo(() => cacheable ? criteriaId({ cacheRevision, rankingFilters, scanner, rangeInputs, activeSort,
     truthPrefs, qualityBudget, capitalAssumptions, hubPair }) : null,
   [cacheable, cacheRevision, rankingFilters, scanner, rangeInputs, activeSort, truthPrefs, qualityBudget, capitalAssumptions, hubPair]);
@@ -721,7 +734,13 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       }
     });
   }
+  function clearOpportunityLink() {
+    if (!hubPair.symbol && !hubPair.longExchange && !hubPair.shortExchange) return;
+    setHubPair({});
+    history.replaceState(history.state, '', withoutOpportunityLink(location.href));
+  }
   function updateFilters(update: Partial<PerpetualFilters>) {
+    if (Object.hasOwn(update, 'search') || Object.hasOwn(update, 'favoritesOnly')) clearOpportunityLink();
     setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
     if (Object.hasOwn(update, "sortBy")) setScannerSort(null);
   }
@@ -733,11 +752,14 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setCapitalAssumptions(previous => normalizeCapitalAssumptions({ ...previous, ...update }));
   }
   function updateRange(id: ScannerRangeId, bound: "min" | "max", value: string) {
-    setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, [id]: { ...previous[id], [bound]: value } }));
+    if (id === 'spread' && hubPair.symbol) clearOpportunityLink();
+    setInspection(null); setPage(1); setRangeInputs(previous => ({
+      ...previous, [id]: { ...(id === 'spread' && hubPair.symbol ? rangeInputs.spread : previous[id]), [bound]: value },
+    }));
   }
-  function clearRanges() { setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
-  function closeRanges() { setFiltersOpen(false); document.getElementById("perpetual-filter-toggle")?.focus({ preventScroll: true }); }
-  function changeView(next: "rank" | "quotes") { setInspection(null); setView(next); setPage(1); }
+  function clearRanges() { clearOpportunityLink(); setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
+  function closeRanges() { changeDisplay({ filtersOpen: false }); document.getElementById("perpetual-filter-toggle")?.focus({ preventScroll: true }); }
+  function changeView(next: "rank" | "quotes") { clearOpportunityLink(); setInspection(null); changeDisplay({ view: next }); setPage(1); }
   function clearDefaultSpreadBoundIfNeeded() {
     setRangeInputs(previous => previous.spread.min.trim() === "0" && previous.spread.max.trim() === "" && !previous.fundingSpread.min.trim() && !previous.fundingSpread.max.trim()
       ? { ...previous, spread: { min: "", max: "" } }
@@ -795,7 +817,6 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   function switchToAllMarket() {
     setInspection(null);
     setPage(1);
-    setHubPair({});
     clearRanges();
     setVarPrefs(previous => ({ ...previous, onlyVariational: false, stabilityFilter: 'all' }));
     setTruthPrefs(previous => ({
@@ -866,7 +887,6 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setFilters(previous => ({ ...previous, favoritePairs: (previous.favoritePairs ?? []).includes(key) ? previous.favoritePairs!.filter(item => item !== key) : [...(previous.favoritePairs ?? []), key].slice(-1000) }));
   }
   function resetFilters() {
-    setHubPair({});
     clearRanges();
     setScanner(previous => ({ ...previous, categories: defaultScannerPreferences.categories }));
     setVarPrefs(previous => ({ ...previous, onlyVariational: false, stabilityFilter: 'all' }));
@@ -992,7 +1012,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       onToggleIncludeVariational={toggleIncludeVariational}
       onUpdateFilters={updateFilters}
       onToggleExchange={toggleExchange}
-      onToggleFiltersOpen={() => setFiltersOpen(value => !value)}
+      onToggleFiltersOpen={() => changeDisplay({ filtersOpen: !filtersOpen })}
       onResetColumns={() => setScanner(previous => ({ ...previous, columns: defaultScannerPreferences.columns }))}
       onToggleColumn={toggleColumn}
       onToggleRwa={toggleRwa}
@@ -1043,7 +1063,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       sortPending={sortPending}
       varModeActive={varModeActive}
       hasSpreadRangeInput={Boolean(rangeInputs.spread.min.trim() || rangeInputs.spread.max.trim())}
-      onClearSpreadRange={() => { setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
+      onClearSpreadRange={() => { clearOpportunityLink(); setInspection(null); setPage(1); setRangeInputs(previous => ({ ...previous, spread: { min: "", max: "" } })); }}
       problem={problem}
       equityReviews={equityReviews}
       anomalyReviews={anomalyReviews}

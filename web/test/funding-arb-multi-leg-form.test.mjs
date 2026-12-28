@@ -195,7 +195,7 @@ test('参数表单校验与锚定标的类别冲突拦截', () => {
   );
 });
 
-test('本机偏好记忆：保留风控参数与排序筛选，不记页码与临时锚定标的，异常存储零崩溃', () => {
+test('本机偏好记忆：保留风控参数与排序筛选，记住有效锚定标的且回到第一页，异常存储零崩溃', () => {
   const data = new Map();
   const storage = {
     getItem: k => data.get(k) ?? null,
@@ -215,7 +215,8 @@ test('本机偏好记忆：保留风控参数与排序筛选，不记页码与�
   };
   saveMultiLegPrefs(query, storage);
   const rawSaved = JSON.parse(data.get(FUNDING_ARB_MULTI_LEG_PREFS_KEY));
-  assert.equal('anchorSymbol' in rawSaved || 'page' in rawSaved, false);
+  assert.equal('page' in rawSaved, false);
+  assert.equal(rawSaved.anchorSymbol, 'KORU');
 
   const loaded = loadMultiLegPrefs(storage);
   assert.equal(loaded.legCount, 8);
@@ -225,7 +226,13 @@ test('本机偏好记忆：保留风控参数与排序筛选，不记页码与�
   assert.equal(loaded.safetySigma, 4);
   assert.equal(loaded.minVolReductionPct, 25);
   assert.equal(loaded.sort, 'netRoeDesc');
-  assert.equal(loaded.anchorSymbol, '');
+  assert.equal(loaded.anchorSymbol, 'KORU');
+  assert.equal(parseMultiLegPrefs({ category: 'equity', anchorSymbol: ' equity:koru ' }).anchorSymbol, 'equity:KORU');
+  for (const anchorSymbol of ['crypto:BTC', '???', 123, ['KORU']]) {
+    assert.equal(parseMultiLegPrefs({ category: 'equity', anchorSymbol }).anchorSymbol, '');
+  }
+  saveMultiLegPrefs({ ...loaded, anchorSymbol: '' }, storage);
+  assert.equal(loadMultiLegPrefs(storage).anchorSymbol, '');
   assert.equal(loaded.page, 1);
 
   // 非法字段自动回退默认

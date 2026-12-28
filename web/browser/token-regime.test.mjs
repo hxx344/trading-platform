@@ -252,6 +252,24 @@ async function startTokenRegimePage(t, size, { alertOutboxAvailable = true } = {
 }
 
 describe('token-regime browser', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`雷达记住标签、口径、排序和币种 ${size.width}`, async t => {
+    const { page } = await startTokenRegimePage(t, size);
+    const search = page.getByLabel('搜索雷达币种');
+    const toolbar = page.locator('.token-regime-toolbar').filter({ has: search });
+    const tag = toolbar.getByRole('button', { name: '跨所费差' });
+    await tag.click();
+    await toolbar.getByLabel('口径').selectOption('all');
+    await toolbar.getByLabel('排序').selectOption('oiUsd');
+    await search.fill('ONDO');
+    await page.reload();
+    assert.equal(await search.inputValue(), 'ONDO');
+    assert.equal(await tag.getAttribute('aria-pressed'), 'true');
+    assert.equal(await toolbar.getByLabel('口径').inputValue(), 'all');
+    assert.equal(await toolbar.getByLabel('排序').inputValue(), 'oiUsd');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: join(process.env.TP_FILTER_SHOTS, `radar-${size.width}.png`), caret: 'initial' });
+  });
+
   for (const size of [viewport, mobile]) test(`#278 行情队列不可用时保留机器人名称并禁用测试卡片 ${size.width}`, async t => {
     const { page, sentTests } = await startTokenRegimePage(t, size, { alertOutboxAvailable: false });
     await page.locator('.token-regime-alerts-summary').click();

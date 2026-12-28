@@ -1,6 +1,7 @@
 import './news.css';
 import { RefreshCw } from 'lucide-react';
-import { useDeferredValue, useMemo, useState } from 'react';
+import { useDeferredValue, useMemo } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { NewsList } from './NewsList.tsx';
 import { StatePanel, TableEmpty } from '../StateViews.tsx';
 import { clock } from '../labels.ts';
@@ -14,7 +15,8 @@ const REFRESH_MS = 2_000;
 
 export function NewsPage({ onExpired }: { onExpired: () => void }) {
   const live = useLiveResource<FlashView>(NEWS_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseFlash, retain: newsRetention, onExpired });
-  const [query, setQuery] = useState('');
+  const [{ query }, change] = useListFilters('news', { query: '' });
+  const setQuery = (query: string) => change({ query });
   const deferred = useDeferredValue(query);
   const { data, status, error, receivedAt } = live;
   const coarseNow = useCoarseNow(10_000, receivedAt);

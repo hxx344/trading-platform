@@ -300,7 +300,7 @@ export function resolveMultiLegCategoryChange(
   return { anchorSymbol: '', anchorError: check.error };
 }
 
-// ============ 本地浏览器偏好存储（不记临时锚定标的与页码） ============
+// ============ 本地浏览器偏好存储（不记页码） ============
 
 function prefsStorage(): Storage | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage; }
@@ -322,6 +322,7 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
   const category = v.category === 'all' || isFundingArbCategory(v.category)
     ? v.category
     : DEFAULT_MULTI_LEG_QUERY.category;
+  const anchor = validateMultiLegAnchorInput(typeof v.anchorSymbol === 'string' ? v.anchorSymbol : '', category);
   const venue = v.venue === 'all' || (isFundingArbVenueId(v.venue) && !isSyntheticSpotVenue(v.venue))
     ? v.venue
     : DEFAULT_MULTI_LEG_QUERY.venue;
@@ -346,7 +347,7 @@ export function parseMultiLegPrefs(raw: unknown): MultiLegQuery {
     topology,
     category,
     venue,
-    anchorSymbol: '',
+    anchorSymbol: anchor.ok ? anchor.anchorSymbol : '',
     window,
     capitalUsd: pickNum('capitalUsd'),
     maxLeverage: pickNum('maxLeverage'),
@@ -389,7 +390,9 @@ export function loadMultiLegPrefs(storage: Storage | null = prefsStorage()): Mul
 }
 
 export function saveMultiLegPrefs(query: MultiLegQuery, storage: Storage | null = prefsStorage()): void {
-  const { page: _page, anchorSymbol: _anchorSymbol, ...kept } = query;
+  const { page: _page, ...kept } = query;
+  const anchor = validateMultiLegAnchorInput(kept.anchorSymbol, kept.category);
+  kept.anchorSymbol = anchor.ok ? anchor.anchorSymbol : '';
   try {
     storage?.setItem(FUNDING_ARB_MULTI_LEG_PREFS_KEY, JSON.stringify(kept));
   } catch {

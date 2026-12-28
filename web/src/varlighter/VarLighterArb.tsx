@@ -2,6 +2,7 @@
 // 基于 0xde2f5bdd 策略（双腿并发保护 IOC、0 挂单、资金费非对称倾斜、快回归过冲平仓、分档切片、growthMode 10× 费率拦截）
 // 展示自适应实时参数、实盘切片/成交质量遥测与因果步进回测。
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { ChevronDown, ChevronUp, LoaderCircle, Play, RotateCcw, Save, SlidersHorizontal } from 'lucide-react';
 import { api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
@@ -17,7 +18,7 @@ import {
   KUANGE_IO_XYZ_TIERS, KUANGE_LIVE_EXEC_PRESET, applyKuangeIoXyzPreset, arbCollapsedConflictCount, arbCollapsedErrorCount, arbConfigForm,
   arbFieldErrors, arbFundingCarryBpsPerHour, arbLimitConflicts, arbMinOrderFloorUsd, arbVisibleFields, computeKuangeLiveLimits,
   inspectKuangeAlignment, kuangeTierSpec, pairGrowthModeBadge, parseArbConfigForm, sameArbForm, sortArbCandidates,
-  type ArbCandidateFilter, type ArbConfigForm, type ArbNumberField, type KuangeScaleTier,
+  type ArbConfigForm, type ArbNumberField, type KuangeScaleTier,
 } from './varlighter-arb-form.ts';
 import { IDENTITY_LABELS, REGIME_LABELS, VARLIGHTER_AGENT_CHECK_TIMEOUT_MS, VARLIGHTER_BASE, age, bps, pairModeBody, pairModeConfirmOptions, pairStrategyMode, percent, plain, settingsBody, signedUsd, usd, varLighterHref, venueShort } from './varlighter-form.ts';
 
@@ -50,8 +51,7 @@ export function VarLighterArb({
   const modeWrite = useGuardedWrite();
   const comboWrite = useWrite();
   const [kuangeTier, setKuangeTier] = useState<KuangeScaleTier>('conservative');
-  const [filter, setFilter] = useState<ArbCandidateFilter>('selected');
-  const [query, setQuery] = useState('');
+  const [{ filter, query }, change] = useListFilters('dex.arb', { filter: ['selected', 'all', 'xyz'], query: '' });
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [advOpen, setAdvOpen] = useState(false);
   const [btSymbol, setBtSymbol] = useState('');
@@ -742,11 +742,11 @@ export function VarLighterArb({
       </div>
       <div className="vl-toolbar">
         <div className="vl-seg" role="group" aria-label="配对筛选">
-          <button type="button" aria-pressed={filter === 'selected'} onClick={() => setFilter('selected')}>已启用自适应（{activeSelectedCount}）</button>
-          <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部候选（{data.candidates.length}）</button>
-          <button type="button" aria-pressed={filter === 'xyz'} onClick={() => setFilter('xyz')}>含 XYZ</button>
+          <button type="button" aria-pressed={filter === 'selected'} onClick={() => change({ filter: 'selected' })}>已启用自适应（{activeSelectedCount}）</button>
+          <button type="button" aria-pressed={filter === 'all'} onClick={() => change({ filter: 'all' })}>全部候选（{data.candidates.length}）</button>
+          <button type="button" aria-pressed={filter === 'xyz'} onClick={() => change({ filter: 'xyz' })}>含 XYZ</button>
         </div>
-        <label>搜索<input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="代码 / 名称" /></label>
+        <label>搜索<input type="search" value={query} onChange={e => change({ query: e.target.value })} placeholder="代码 / 名称" /></label>
         <span className="grow" />
         <span className="muted">{sortedCandidates.length} / {data.candidates.length}</span>
       </div>
@@ -910,7 +910,7 @@ export function VarLighterArb({
         <TableEmpty>
           {filter === 'selected' && !query.trim()
             ? <>还没有启用自适应套利的配对。请在 <a href={varLighterHref('overview')}>总览</a> 将双行情流配对切换为「自适应」，或{' '}
-                <button type="button" className="vl-inline-link" onClick={() => setFilter('all')}>查看全部候选</button> 预览参数与回测。</>
+                <button type="button" className="vl-inline-link" onClick={() => change({ filter: 'all' })}>查看全部候选</button> 预览参数与回测。</>
             : '当前筛选下没有双实时行情流配对；如尚未开启 XYZ ↔ Entropy，请先在顶部开启。'}
         </TableEmpty>
       )}

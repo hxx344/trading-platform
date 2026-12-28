@@ -1,6 +1,7 @@
 // 区域一：全市场初筛雷达（支持标签、交易所、资产口径、排序与搜索过滤，并可一键加入观察池）。
 import { ChevronDown } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { RADAR_TAG_LABELS, type RadarRowView } from '../../../src/token-regime/types.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import {
@@ -12,9 +13,10 @@ import {
   fmtSignedPct,
   type RadarAssetScope,
   type RadarSortKey,
-  type RadarTagFilter,
 } from './token-regime-form.ts';
 import { signTone } from './shared.ts';
+
+const radarTags = ['all', 'extreme_neg_funding', 'extreme_pos_funding', 'funding_spread', 'oi_surge', 'oi_drop', 'price_spike'] as const;
 
 interface Props {
   radar: readonly RadarRowView[];
@@ -25,11 +27,10 @@ interface Props {
 
 export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuickAdd }: Props) {
   const [radarOpen, setRadarOpen] = useState(true);
-  const [radarTag, setRadarTag] = useState<RadarTagFilter>('all');
-  const [radarVenue, setRadarVenue] = useState('all');
-  const [radarQuery, setRadarQuery] = useState('');
-  const [radarAssetScope, setRadarAssetScope] = useState<RadarAssetScope>('crypto');
-  const [radarSort, setRadarSort] = useState<RadarSortKey>('intensity');
+  const [filters, change] = useListFilters('tokenRadar', {
+    tag: radarTags, venue: 'all', query: '', assetScope: ['crypto', 'all'],
+    sortBy: ['intensity', 'funding8h', 'fundingSpread', 'oi1h', 'change1h', 'change24h', 'oiUsd'],
+  });
 
   const radarVenues = useMemo(() => {
     const set = new Set<string>();
@@ -37,13 +38,8 @@ export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuic
     return [...set].sort();
   }, [radar]);
 
-  const filteredRadar = useMemo(() => filterAndSortRadar(radar, {
-    tag: radarTag,
-    venue: radarVenue,
-    query: radarQuery,
-    assetScope: radarAssetScope,
-    sortBy: radarSort,
-  }), [radar, radarTag, radarVenue, radarQuery, radarAssetScope, radarSort]);
+  const venue = radarVenues.includes(filters.venue) ? filters.venue : 'all';
+  const filteredRadar = useMemo(() => filterAndSortRadar(radar, { ...filters, venue }), [radar, filters, venue]);
 
   return (
     <details className="panel token-regime-details" open={radarOpen} onToggle={e => setRadarOpen(e.currentTarget.open)}>
@@ -61,13 +57,13 @@ export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuic
       <div className="token-regime-section-body">
         <div className="token-regime-toolbar">
           <div className="token-regime-seg" role="group" aria-label="异动标签筛选">
-            {(['all', 'extreme_neg_funding', 'extreme_pos_funding', 'funding_spread', 'oi_surge', 'oi_drop', 'price_spike'] as const).map(tag => (
+            {radarTags.map(tag => (
               <button
                 key={tag}
                 type="button"
-                className={`token-regime-seg-btn ${radarTag === tag ? 'active' : ''}`}
-                aria-pressed={radarTag === tag}
-                onClick={() => setRadarTag(tag)}
+                className={`token-regime-seg-btn ${filters.tag === tag ? 'active' : ''}`}
+                aria-pressed={filters.tag === tag}
+                onClick={() => change({ tag })}
               >
                 {tag === 'all' ? '全部' : RADAR_TAG_LABELS[tag]}
               </button>
@@ -75,21 +71,21 @@ export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuic
           </div>
           <label className="token-regime-inline-field">
             <span>交易所</span>
-            <select value={radarVenue} onChange={e => setRadarVenue(e.target.value)}>
+            <select value={venue} onChange={e => change({ venue: e.target.value })}>
               <option value="all">全部所</option>
               {radarVenues.map(v => <option key={v} value={v}>{v}</option>)}
             </select>
           </label>
           <label className="token-regime-inline-field">
             <span>口径</span>
-            <select value={radarAssetScope} onChange={e => setRadarAssetScope(e.target.value as RadarAssetScope)}>
+            <select value={filters.assetScope} onChange={e => change({ assetScope: e.target.value as RadarAssetScope })}>
               <option value="crypto">仅加密</option>
               <option value="all">全部标的</option>
             </select>
           </label>
           <label className="token-regime-inline-field">
             <span>排序</span>
-            <select value={radarSort} onChange={e => setRadarSort(e.target.value as RadarSortKey)}>
+            <select value={filters.sortBy} onChange={e => change({ sortBy: e.target.value as RadarSortKey })}>
               <option value="intensity">综合异动</option>
               <option value="funding8h">8h 费率极值</option>
               <option value="fundingSpread">跨所费差</option>
@@ -104,8 +100,8 @@ export function TokenRegimeRadarPanel({ radar, stateStale, onSelectToken, onQuic
             className="token-regime-search-input"
             aria-label="搜索雷达币种"
             placeholder="搜币种符号…"
-            value={radarQuery}
-            onChange={e => setRadarQuery(e.target.value)}
+            value={filters.query}
+            onChange={e => change({ query: e.target.value })}
           />
         </div>
 

@@ -1,5 +1,6 @@
 import './var-screener.css';
 import { Fragment, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import type { AssetCategory, ContractType } from '../../../src/var-screener/model.ts';
 import { ApiError, api } from '../api.ts';
 import { clock } from '../labels.ts';
@@ -358,9 +359,10 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   });
 
   const [filters, setFilters] = useState<VarScreenerFilters>(loadVarScreenerFilters);
-  const [tableSort, setTableSort] = useState<{ col: SortMode | 'markPrice'; reverse: boolean } | null>(null);
+  const [{ markPrice, reverse: isSortReversed, showAdvanced }, changeDisplay] = useListFilters('varScreener', {
+    markPrice: false, reverse: false, showAdvanced: false,
+  });
   const [showAll, setShowAll] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [showHealth, setShowHealth] = useState(false);
   const [expandedTickers, setExpandedTickers] = useState<Set<string>>(() => new Set());
   const deferredQuery = useDeferredValue(filters.query);
@@ -404,7 +406,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     const next = { ...DEFAULT_VAR_SCREENER_FILTERS };
     saveVarScreenerFilters(next);
     setFilters(next);
-    setTableSort(null);
+    changeDisplay({ markPrice: false, reverse: false });
     setShowAll(false);
     setExpandedTickers(new Set());
   };
@@ -482,8 +484,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
   type TableSortCol = SortMode | 'markPrice';
   const naturalDirOf = (col: TableSortCol): 'descending' | 'ascending' =>
     col === 'oiAsc' || col === 'spreadAsc' || col === 'paybackAsc' ? 'ascending' : 'descending';
-  const activeSortCol: TableSortCol = tableSort?.col === 'markPrice' ? 'markPrice' : filters.sort;
-  const isSortReversed = tableSort !== null && tableSort.col === activeSortCol && tableSort.reverse;
+  const activeSortCol: TableSortCol = markPrice ? 'markPrice' : filters.sort;
 
   const sortedRows = useMemo(() => {
     if (!result) return [];
@@ -548,16 +549,8 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
     return isSortReversed ? (nat === 'descending' ? 'ascending' : 'descending') : nat;
   };
   const handleHeaderSort = (col: TableSortCol) => {
-    if (col === 'markPrice') {
-      setTableSort(prev => prev?.col === 'markPrice' ? { col: 'markPrice', reverse: !prev.reverse } : { col: 'markPrice', reverse: false });
-      return;
-    }
-    if (activeSortCol === col) {
-      setTableSort({ col, reverse: !isSortReversed });
-    } else {
-      setTableSort({ col, reverse: false });
-      updateFilters({ sort: col });
-    }
+    changeDisplay({ markPrice: col === 'markPrice', reverse: col === activeSortCol && !isSortReversed });
+    if (col !== 'markPrice' && col !== filters.sort) updateFilters({ sort: col });
   };
   const sortTh = (col: TableSortCol, label: string, num = true) => {
     const active = activeSortCol === col;
@@ -666,7 +659,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
               id="vs-sort"
               value={filters.sort}
               onChange={event => {
-                setTableSort(null);
+                changeDisplay({ markPrice: false, reverse: false });
                 updateFilters({ sort: event.target.value as SortMode });
               }}
             >
@@ -738,7 +731,7 @@ export function VarScreenerPage({ hasNativeSpread = true, onExpired }: { hasNati
             aria-expanded={showAdvanced}
             aria-controls={showAdvanced ? 'vs-advanced' : undefined}
             data-var-advanced-toggle
-            onClick={() => setShowAdvanced(prev => !prev)}
+            onClick={() => changeDisplay({ showAdvanced: !showAdvanced })}
           >
             {showAdvanced ? '收起更多筛选' : '更多筛选'}{advancedCount > 0 ? `（已设 ${advancedCount} 项）` : ''}
           </button>

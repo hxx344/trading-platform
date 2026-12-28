@@ -76,5 +76,15 @@ test('除息 CrossEx 比价、确认与交易入口仅使用专户，桌面与�
     await page.locator('.exdiv-tabs').getByText('账户与风控设置').click();
     await page.getByText('最低净盈亏比', { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.goto(site.origin + '/#/exdiv-arb');
+    const time = page.getByRole('button', { name: '按时间临近' });
+    const path = page.getByRole('group', { name: '按路径筛选' }).getByRole('button').nth(2);
+    await path.click();
+    await time.click();
+    await page.reload();
+    assert.equal(await time.getAttribute('aria-pressed'), 'true');
+    assert.match(await path.getAttribute('class'), /active/);
+    assert.equal(writes.length, 2);
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/calendar-' + size.width + '.png' });
   }
 });

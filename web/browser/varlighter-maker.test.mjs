@@ -94,6 +94,17 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
     const liveBtn = page.getByRole('button', { name: '实盘模式（M2 开放）' });
     assert.equal(await liveBtn.isDisabled(), true, `${label}: M1 阶段实盘模式按钮须禁用`);
     await checkMakerLayout(page, `${label}:tab-query`);
+    const search = page.getByLabel('过滤配对候选');
+    const venue = page.getByLabel('按慢腿场所筛选');
+    await venue.selectOption({ index: 1 });
+    const selected = await venue.inputValue();
+    await search.fill('NVDA');
+    await page.reload();
+    assert.equal(await search.inputValue(), 'NVDA');
+    assert.equal(await venue.inputValue(), selected);
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/maker-' + size.width + '.png', caret: 'initial' });
+    await venue.selectOption('');
+    await search.clear();
 
     // 2. #/varlighter/maker 路径别名同样直达同一页签并支持桌面端遥测窗口切换与参数保存
     await page.goto(`${site.origin}/#/varlighter/maker`);

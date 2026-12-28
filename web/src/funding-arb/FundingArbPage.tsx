@@ -76,6 +76,7 @@ import {
   isCuratedFundingArbPreset,
   loadFundingArbPrefs,
   loadFundingArbSection,
+  fundingArbSearch,
   parseFundingArbNumberFilter,
   parseWatchlistDraft,
   saveFundingArbPrefs,
@@ -91,6 +92,7 @@ import {
 } from './funding-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { useListFilters } from '../shared/use-list-filters.ts';
 
 const FundingArbAlertsPanel = lazy(() => import('./FundingArbAlertsPanel.tsx').then(m => ({ default: m.FundingArbAlertsPanel })));
 const FundingArbMultiLeg = lazy(() => import('./FundingArbMultiLeg.tsx').then(m => ({ default: m.FundingArbMultiLeg })));
@@ -496,16 +498,25 @@ const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRo
 
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
   const [query, setQuery] = useState<FundingArbStateQuery>(() => loadFundingArbPrefs());
-  const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
+  const [expandedByDefault] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
+  const [{ showFilters, scenarioMore }, changeDisplay] = useListFilters('funding.market', {
+    showFilters: expandedByDefault, scenarioMore: false,
+  });
   const [section, setSection] = useState<FundingArbSection>(() => loadFundingArbSection());
-  const [scenarioMore, setScenarioMore] = useState(false);
   const [minGapInput, setMinGapInput] = useState(() => query.minGapAnnPct === null ? '' : String(query.minGapAnnPct));
   const [maxPaybackInput, setMaxPaybackInput] = useState(() => query.maxPaybackDays === null ? '' : String(query.maxPaybackDays));
   const [minGapError, setMinGapError] = useState<string | null>(null);
   const [maxPaybackError, setMaxPaybackError] = useState<string | null>(null);
-  useEffect(() => { saveFundingArbPrefs(query); }, [query]);
+  const [searchInput, setSearchInput] = useState(() => query.search);
+  // 请求仍防抖，离开页面前已经输入的条件立即记住。
+  useEffect(() => {
+    saveFundingArbPrefs({
+      ...query, search: searchInput,
+      minGapAnnPct: parseFundingArbNumberFilter(minGapInput, -500, 1000, '最低净年化').value,
+      maxPaybackDays: parseFundingArbNumberFilter(maxPaybackInput, 0, 365, '最大回本天数').value,
+    });
+  }, [query, searchInput, minGapInput, maxPaybackInput]);
   useEffect(() => { saveFundingArbSection(section); }, [section]);
-  const [searchInput, setSearchInput] = useState('');
 
   const [showHealth, setShowHealth] = useState(false);
   const [showAlerts, setShowAlerts] = useState(false);
@@ -602,7 +613,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     if (filterTimersRef.current.search !== undefined) clearTimeout(filterTimersRef.current.search);
     filterTimersRef.current.search = setTimeout(() => {
       filterTimersRef.current.search = undefined;
-      updateQuery({ search: raw.trim().slice(0, 40) });
+      updateQuery({ search: fundingArbSearch(raw) });
     }, FILTER_DEBOUNCE_MS);
   }, [updateQuery]);
 
@@ -626,8 +637,8 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     setMaxPaybackInput('');
     setMinGapError(null);
     setMaxPaybackError(null);
-    setQuery(prev => applyFundingArbPreset(prev, mode));
-  }, [clearFilterTimers]);
+    setQuery(prev => applyFundingArbPreset({ ...prev, search: fundingArbSearch(searchInput) }, mode));
+  }, [clearFilterTimers, searchInput]);
 
   const handleStrategySelect = useCallback((strategy: FundingArbStrategyFilter) => {
     setQuery(prev => {
@@ -1081,7 +1092,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           strategyValue={query}
           showSpotControls={(query.strategy ?? 'all') === 'spotPerp'}
           more={scenarioMore}
-          onMoreChange={setScenarioMore}
+          onMoreChange={scenarioMore => changeDisplay({ scenarioMore })}
           apply={updateQuery}
         />
         <div className="funding-arb-strategy-bar">
@@ -1099,7 +1110,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
             ))}
           </div>
         </div>
-        <button type="button" className="funding-arb-filter-toggle" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
+        <button type="button" className="funding-arb-filter-toggle" aria-expanded={showFilters} onClick={() => changeDisplay({ showFilters: !showFilters })}>
           {showFilters ? '收起筛选' : '筛选与排序'} · {query.window} · {query.viewMode === 'bestPerAsset' ? '每币最优' : '所有组合'} · {data.totalFiltered} 条
         </button>
         <div className="funding-arb-filters" hidden={!showFilters}>
@@ -1247,6 +1258,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
             <input
               aria-label="搜索标的代码"
               type="search"
+              maxLength={40}
               className="funding-arb-input search"
               value={searchInput}
               placeholder="搜币种，如 CAP / BTC"

@@ -1,6 +1,7 @@
 import '../news/news.css';
 import { RefreshCw } from 'lucide-react';
-import { useCallback, useDeferredValue, useMemo, useState } from 'react';
+import { useCallback, useDeferredValue, useMemo } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { NewsList } from '../news/NewsList.tsx';
 import { StatePanel } from '../StateViews.tsx';
 import { clock } from '../labels.ts';
@@ -15,8 +16,10 @@ const REFRESH_MS = 5_000;
 
 export function MovesPanel({ onExpired }: { onExpired: () => void }) {
   const live = useLiveResource<MovesView>(MOVES_PATH, { intervalMs: REFRESH_MS, timeoutMs: NEWS_READ_TIMEOUT_MS, parse: parseMoves, retain: movesRetention, onExpired });
-  const [channel, setChannel] = useState('all');
-  const [query, setQuery] = useState('');
+  const [{ channel: preferredChannel, query }, change] = useListFilters('moves', { channel: 'all', query: '' });
+  const channel = live.data?.channels.some(item => item.key === preferredChannel) ? preferredChannel : 'all';
+  const setChannel = (channel: string) => change({ channel });
+  const setQuery = (query: string) => change({ query });
   const deferred = useDeferredValue(query);
   const { data, status, error, receivedAt } = live;
   const coarseNow = useCoarseNow(10_000, receivedAt);

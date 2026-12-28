@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import type {
   ExDivAutoRule, ExDivEvent, ExDivEventRowView, ExDivPath, ExDivPosition,
   ExDivPreview, ExDivRebalancePreview, ExDivSettings, ExDivStateView, KoruRebalanceConfig,
@@ -44,9 +45,9 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !
   const openDeadlineNow = useActiveCoarseNow(5_000, active, resource.receivedAt);
 
   // Tab 1: Opportunities & Calendar state
-  const [pathFilter, setPathFilter] = useState<'ALL' | ExDivPath>('ALL');
-  const [onlyUpcoming, setOnlyUpcoming] = useState(true);
-  const [sortMode, setSortMode] = useState<ExDivSortMode>('yield');
+  const [{ pathFilter, onlyUpcoming, sortMode }, changeFilters] = useListFilters('exDiv.calendar', {
+    pathFilter: ['ALL', 'B', 'C', 'A'], onlyUpcoming: true, sortMode: ['yield', 'time'],
+  });
   const [showEventForm, setShowEventForm] = useState(false);
   const [eventDraft, setEventDraft] = useState<EventDraft>(() => defaultEventDraft('B'));
 
@@ -1007,11 +1008,11 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !
     // Tab 1 & Koru Rebalance
     filteredEvents,
     pathFilter,
-    setPathFilter,
+    setPathFilter: (pathFilter: 'ALL' | ExDivPath) => changeFilters({ pathFilter }),
     onlyUpcoming,
-    setOnlyUpcoming,
+    setOnlyUpcoming: (onlyUpcoming: boolean) => changeFilters({ onlyUpcoming }),
     sortMode,
-    setSortMode,
+    setSortMode: (sortMode: ExDivSortMode) => changeFilters({ sortMode }),
     showEventForm,
     setShowEventForm,
     onToggleEventForm,

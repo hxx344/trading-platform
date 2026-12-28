@@ -25,6 +25,7 @@ import type {
 import { ApiError } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { useListFilters } from '../shared/use-list-filters.ts';
 import { dollars } from './FundingArbReturns.tsx';
 import {
   fmtAge,
@@ -569,7 +570,7 @@ export function FundingArbMultiLeg({
   const [query, setQuery] = useState<MultiLegQuery>(() => loadMultiLegPrefs());
   const [paramsDraft, setParamsDraft] = useState<MultiLegParamsDraft>(() => draftFromMultiLegQuery(query));
   const [paramsError, setParamsError] = useState<string | null>(null);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [{ showAdvanced }, changeDisplay] = useListFilters('funding.multiLeg', { showAdvanced: false });
   const [anchorInput, setAnchorInput] = useState(() => query.anchorSymbol);
   const [anchorError, setAnchorError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -577,8 +578,9 @@ export function FundingArbMultiLeg({
   const anchorTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
-    saveMultiLegPrefs(query);
-  }, [query]);
+    const anchor = validateMultiLegAnchorInput(anchorInput, query.category);
+    saveMultiLegPrefs(anchor.ok ? { ...query, anchorSymbol: anchor.anchorSymbol } : query);
+  }, [query, anchorInput]);
 
   useEffect(() => () => {
     if (anchorTimerRef.current !== undefined) clearTimeout(anchorTimerRef.current);
@@ -701,7 +703,7 @@ export function FundingArbMultiLeg({
     event.preventDefault();
     const res = validateMultiLegParamsDraft(paramsDraft);
     if (!res.ok) {
-      if (res.advancedError) setShowAdvanced(true);
+      if (res.advancedError) changeDisplay({ showAdvanced: true });
       setParamsError(res.error);
       return;
     }
@@ -727,7 +729,7 @@ export function FundingArbMultiLeg({
     if (nextPath === multiLegPath) {
       handleManualRefresh();
     }
-  }, [anchorInput, handleManualRefresh, multiLegPath, paramsDraft, query]);
+  }, [anchorInput, changeDisplay, handleManualRefresh, multiLegPath, paramsDraft, query]);
 
   const resetAll = useCallback(() => {
     if (anchorTimerRef.current !== undefined) {
@@ -758,8 +760,14 @@ export function FundingArbMultiLeg({
     }
     setExpandedIds(new Set());
     setPinned(null);
-    setQuery(prev => applyMultiLegPreset(prev, mode));
-  }, []);
+    const next = applyMultiLegPreset(query, mode);
+    if (mode === 'all') {
+      const resolved = resolveMultiLegCategoryChange(anchorInput, next.category);
+      setAnchorError(resolved.anchorError);
+      next.anchorSymbol = resolved.anchorSymbol;
+    }
+    setQuery(next);
+  }, [anchorInput, query]);
 
   const handlePageChange = useCallback((nextPage: number) => {
     setExpandedIds(new Set());
@@ -1216,7 +1224,7 @@ export function FundingArbMultiLeg({
             type="button"
             className="funding-arb-mini-btn"
             aria-expanded={showAdvanced}
-            onClick={() => setShowAdvanced(prev => !prev)}
+            onClick={() => changeDisplay({ showAdvanced: !showAdvanced })}
           >
             {showAdvanced ? '收起进阶参数' : '缓冲与滑点'}
           </button>

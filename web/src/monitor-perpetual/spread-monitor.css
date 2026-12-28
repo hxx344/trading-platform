@@ -187,10 +187,8 @@
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
   color: var(--text-primary); font-size: .8125rem; cursor: pointer;
 }
-.spread-monitor .scanner-preset-list > button small,
-.spread-monitor .scanner-preset-toggle small { display: block; color: var(--text-secondary); font-size: .6875rem; font-weight: 400; }
+.spread-monitor .scanner-preset-list > button small { display: block; color: var(--text-secondary); font-size: .6875rem; font-weight: 400; }
 .spread-monitor .scanner-preset-list > button:is(:hover,.is-selected) { border-color: var(--accent); background: var(--accent-subtle); color: var(--accent); }
-.spread-monitor .scanner-preset-toggle { display: flex; align-items: flex-start; gap: var(--space-xs); padding: var(--space-xs); font-size: .75rem; color: var(--text-primary); cursor: pointer; }
 .spread-monitor .scanner-preset-notional { margin-top: var(--space-sm); padding-top: var(--space-sm); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: var(--space-xs); font-size: .75rem; color: var(--text-secondary); }
 .spread-monitor .scanner-preset-chips { display: flex; gap: var(--space-xs); flex-wrap: wrap; }
 .spread-monitor .scanner-preset-chips button {

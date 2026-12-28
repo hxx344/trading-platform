@@ -67,14 +67,13 @@ test('合约价差独立启用 CrossEx，交易列与详情保留方向，失效
   assert.deepEqual(paths, Array(2).fill(['GET', '/api/crossex/catalog']));
 });
 
-test('Hyperliquid 双向导入 CrossEx 行情，价格榜与资金费详情沿用各自方向', async t => {
+test('Hyperliquid 在价差榜和资金费详情保留双向报价，不能导入 CrossEx', async t => {
   const { page, row, table } = await openRanking(t, { crossEx: true, hyperliquid: true });
   const requests = [];
   await page.route('**/api/crossex/**', route => {
     requests.push([route.request().method(), new URL(route.request().url()).pathname]);
     return route.fulfill({ json: { stale: false, items: [] } });
   });
-  const hl = 'HYPERLIQUID_FUTURE_ETH_USDC', bn = 'BINANCE_FUTURE_ETH_USDT';
   for (const funding of [false, true]) {
     if (funding) {
       await page.getByRole('button', { name: '资金费套利', exact: true }).click();
@@ -87,18 +86,49 @@ test('Hyperliquid 双向导入 CrossEx 行情，价格榜与资金费详情沿�
       await page.setViewportSize(mobile);
     }
     const container = funding ? table.locator('.perp-detail-actions') : row;
-    const entry = container.getByRole('button', { name: /导入CrossEx 行情/ });
+    const entry = container.getByRole('button', { name: /导入原生套利/ });
     await entry.scrollIntoViewIfNeeded();
-    assert.ok(await entry.isEnabled());
+    assert.equal(await container.getByRole('button', { name: /导入CrossEx/ }).count(), 0);
+    assert.equal(await container.locator('.scanner-crossex').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/hl-entry-' + page.viewportSize().width + '.png' });
-    await entry.click();
-    await page.getByText('无法带入 CrossEx 组合').waitFor();
-    assert.equal(new URL(page.url()).hash, '#/crossex/' + (funding ? [hl, bn] : [bn, hl]).join('/'));
-    assert.equal(await page.locator('.cx-ticket').count(), 0);
-    if (!funding) await page.goBack();
   }
-  assert.deepEqual(requests, Array(2).fill(['GET', '/api/crossex/catalog']));
+  assert.deepEqual(requests, []);
+});
+
+test('旧 CrossEx 五所预设刷新后收回 Hyperliquid，手选全市场后仍可查看', async t => {
+  const { page, row } = await openRanking(t, { crossEx: true, hyperliquid: true });
+  await page.evaluate(() => {
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'gross',
+      exchanges: ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'], crossCurrency: true, search: 'ETH' }));
+    localStorage.setItem('market-monitor:perpetual-truth:v1', JSON.stringify({ version: 3,
+      activePreset: 'crossex-spread-20k', includeHyperliquidInCrossEx: true }));
+  });
+  await page.reload();
+  const summary = page.locator('.scanner-preset-menu summary');
+  await summary.filter({ hasText: /CrossEx 2万U 价差/ }).waitFor();
+  const menu = page.locator('.scanner-exchange-menu');
+  await menu.locator('summary').click();
+  const hl = menu.getByRole('checkbox', { name: /Hyperliquid/ });
+  assert.equal(await hl.isChecked(), false);
+  assert.equal(await page.getByLabel('搜索币种', { exact: true }).inputValue(), 'ETH');
+  const filters = await page.evaluate(() => JSON.parse(localStorage.getItem('market-monitor:perpetual:v1')));
+  assert.deepEqual(filters.exchanges, ['binance', 'bybit', 'okx', 'gate']);
+  assert.equal(filters.crossCurrency, false);
+  await menu.getByRole('button', { name: '全选', exact: true }).click();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
+  await page.reload();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
+  // 旧版手动更改场所后仍可能带着预设名，刷新时保留手选范围并撤下错误标签。
+  await page.evaluate(() => {
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, exchanges: ['binance', 'hyperliquid'] }));
+    localStorage.setItem('market-monitor:perpetual-truth:v1', JSON.stringify({ version: 3, activePreset: 'crossex-funding-20k' }));
+  });
+  await page.reload();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
 });
 
 test('未启用 CrossEx 时合约价差保留原生入口', async t => {
@@ -142,7 +172,7 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
 // Exercise the packaged app and the real HTTP body limit, including a 30-pair
 // registration followed by a healthy tail. Only the public market data is synthetic.
 
-test('合约价差 2 万 U 往返深度核验、CrossEx 4/5 所预设与真实性防线（含桌面与手机无溢出）', async t => {
+test('合约价差 2 万 U 往返深度核验、CrossEx 四所预设与真实性防线（含桌面与手机无溢出）', async t => {
   const { page, table, row } = await openRanking(t, { crossEx: true });
 
   // 1. 点击深度列进入按金额校验盘口，默认 20000 USDT，校验后展示往返摩擦成本与回本信息
@@ -161,12 +191,14 @@ test('合约价差 2 万 U 往返深度核验、CrossEx 4/5 所预设与真实�
   await page.setViewportSize({ width: 1280, height: 800 });
   await table.locator('.perp-inspection-bar button').click();
 
-  // 2. 预设菜单应用 CrossEx · 2万U 稳定资金费，并切换含 Hyperliquid，确认筛选器真实性防线与 30 天稳健门槛同时生效
+  // 2. 两项 CrossEx 预设均不再提供 Hyperliquid，保留资金费的真实性与稳健门槛
   const presetSummary = page.locator('.scanner-preset-menu summary');
   await presetSummary.click();
+  assert.equal(await page.locator('.scanner-preset-list').getByText(/Hyperliquid/).count(), 0);
+  await page.locator('.scanner-preset-list').getByRole('button', { name: /CrossEx · 2万U 价差/ }).click();
+  assert.match(await presetSummary.innerText(), /CrossEx 2万U 价差/);
   await page.locator('.scanner-preset-list').getByRole('button', { name: /CrossEx · 2万U 稳定资金费/ }).click();
   assert.match(await presetSummary.innerText(), /CrossEx 2万U 稳健/);
-  await page.locator('.scanner-preset-toggle input[type="checkbox"]').check();
   await presetSummary.click();
 
   await page.locator('#perpetual-filter-toggle').click();

@@ -1,5 +1,5 @@
 import { parseSymbolInfo, type ParsedSymbol } from '../../../src/crossex/pair.ts';
-import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
+import { isPairSelectionVenue, type CatalogResponse, type PairConfig } from '../../../src/crossex/types.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 
 // URL 只是合约选择。只从在售目录恢复同标的两腿，方向和数量比例固定。
@@ -7,6 +7,7 @@ export function entrySymbols(contracts: string): [ParsedSymbol, ParsedSymbol] | 
   const [a, b, extra] = contracts.split('/');
   const long = parseSymbolInfo(a), short = parseSymbolInfo(b);
   if (extra !== undefined || !long || !short || long.venue === short.venue || long.base !== short.base) return null;
+  if (!isPairSelectionVenue(long.venue) || !isPairSelectionVenue(short.venue)) return null;
   const aId = entryIdentity(long.venue, long.base, long.quote);
   const bId = entryIdentity(short.venue, short.base, short.quote);
   return aId && bId && aId.equity === bId.equity ? [long, short] : null;
@@ -17,8 +18,7 @@ export function resolveEntry([long, short]: [ParsedSymbol, ParsedSymbol], catalo
   for (const leg of [long, short]) {
     const matches = catalog.items.filter(item => item.symbol === leg.symbol);
     const item = matches[0];
-    if (matches.length !== 1 || !item || item.venue !== leg.venue || item.base !== leg.base || item.quote !== leg.quote
-      || (leg.venue === 'HYPERLIQUID' && item.tag !== '')) {
+    if (!isPairSelectionVenue(leg.venue) || matches.length !== 1 || !item || item.venue !== leg.venue || item.base !== leg.base || item.quote !== leg.quote) {
       throw new Error('无法在 CrossEx 在售目录中唯一确认 ' + leg.symbol);
     }
   }

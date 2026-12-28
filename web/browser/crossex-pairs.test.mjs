@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pairKey } from '../../src/crossex/pair.ts';
 import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
-import { quote, layout, tradingSite } from './crossex-fixture.mjs';
+import { layout, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录失败后可重试', async t => {
   const { site, service, flags } = await tradingSite(t);
@@ -81,40 +82,67 @@ test('CrossEx 导入 KORU 后双向切换空腿，Maker 保护价与滑点提示
   }
 });
 
-test('CrossEx 导入 Hyperliquid 只读主盘，现盘分市场冲突或无规格时隐藏报价', async t => {
-  const { site, flags } = await tradingSite(t);
-  let native = 'xyz:BTC';
-  flags.readPair = pair => {
-    const at = Date.now();
-    return {
-      gate: { ...quote('HYPERLIQUID', at), rule: null, symbol: pair.legA.symbol, bookSpec: native ? { native, at, value: '1' } : undefined },
-      short: { ...quote('BYBIT', at), symbol: pair.legB.symbol },
-    };
-  };
+test('CrossEx 拒绝 Gate 与 Hyperliquid 的双向 PUMP 旧链接，不发目录、盘口、状态或交易请求', async t => {
+  const { site } = await tradingSite(t);
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site);
-  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
-    stale: false, items: ['HYPERLIQUID', 'BYBIT'].map(venue =>
-      ({ venue, symbol: venue + '_FUTURE_BTC_USDC', base: 'BTC', quote: 'USDC', tag: '', maxLimit: null, maxMarket: null })),
-  } }));
-  const writes = [];
-  page.on('request', req => {
-    if (req.url().includes('/api/crossex/') && req.method() !== 'GET') writes.push(req.url());
+  const paths = [];
+  await page.route('**/api/crossex/**', route => {
+    paths.push(new URL(route.request().url()).pathname);
+    return route.abort();
   });
-  await page.goto(site.origin + '/#/crossex/HYPERLIQUID_FUTURE_BTC_USDC/BYBIT_FUTURE_BTC_USDC');
-  await page.getByText(/当前组合仅供查看行情/).waitFor();
-  const warning = page.getByText(/暂时无法确认 Hyperliquid 主盘/);
-  await warning.waitFor();
-  assert.equal(await page.locator('.cx-quotes, .cx-ticket, .cx-risk, .cx-dividend').count(), 0);
-  for (const next of ['BTC', null]) {
-    native = next;
-    await page.getByRole('button', { name: '刷新', exact: true }).click();
-    if (next) await page.locator('.cx-depth').getByText('买五').waitFor();
-    else await warning.waitFor();
-    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend').count(), 0);
+  const legs = ['GATE_FUTURE_PUMP_USDT', 'HYPERLIQUID_FUTURE_PUMP_USDC'];
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await page.goto(site.origin + '/#/crossex/' + legs.join('/'));
+    await page.getByText('CrossEx 双腿组合不支持 Hyperliquid').waitFor();
+    assert.equal(await page.locator('.cx-desk, .cx-quotes, .cx-ticket').count(), 0);
+    assert.equal(await page.getByRole('link', { name: '打开默认组合' }).getAttribute('href'), '#/crossex');
+    await layout(page, size.width + '-hl-unsupported');
+    legs.reverse();
   }
-  assert.deepEqual(writes, []);
+  assert.deepEqual(paths, []);
+});
+
+test('存量 Hyperliquid 组合可核对，打开自定义时仅清空旧腿且不可原样应用', async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'saved-hl-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const pair = {
+    id: 'saved', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_PUMP_USDT', side: 'LONG' },
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_PUMP_USDC', side: 'SHORT' },
+  };
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    state.portfolio = { ...state.portfolio, pairs: [{ key: pairKey(pair), pair, revision: 1, saved: true,
+      ownedA: '0', ownedB: '0', reservedUsd: '0', exposureUsd: '0', job: null, pnlUsd: null }] };
+    await route.fulfill({ json: state });
+  });
+  const venues = [];
+  await page.route('**/api/crossex/catalog?*', route => {
+    venues.push(new URL(route.request().url()).searchParams.get('venue'));
+    return route.fulfill({ json: { items: [], stale: false, error: null } });
+  });
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: /查看 Gate PUMP 多.*HL PUMP 空/ }).click();
+  const refreshed = page.waitForResponse(r => r.url().includes('/api/crossex/catalog?venue=GATE') && r.ok());
+  await page.getByRole('button', { name: '自定义' }).click();
+  await refreshed;
+  const panel = page.locator('.cx-picker');
+  assert.equal(await panel.getByLabel('主腿 A（先发/挂单腿） 合约').inputValue(), pair.legA.symbol);
+  assert.equal(await panel.getByLabel('对冲腿 B（自动配平腿） 交易所').inputValue(), '');
+  assert.equal(await panel.getByLabel('对冲腿 B（自动配平腿） 合约').inputValue(), '');
+  await panel.getByRole('button', { name: '应用组合' }).click();
+  await panel.getByText('请先为两条腿各选一个合约').waitFor();
+  assert.equal(await panel.locator('option[value^="HYPERLIQUID"]').count(), 0);
+  assert.deepEqual([...new Set(venues)], ['GATE']);
 });
 
 test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换修复失败清除旧确认', { timeout: 30000 }, async t => {

@@ -1,5 +1,9 @@
 # 跨所资金费套利监控（fundingArb）
 
+## 多腿求解的 CrossEx 对比范围（2026-12-29，R2，回滚 v0.408.0）
+
+实时合约目录与静态回退均只用 Gate、Binance、OKX 和 Bybit 计算 CrossEx 资金利用率基准。Hyperliquid 主盘及 xyz 不计入覆盖。若同标的可对比场所不足两家，该标的不提供 CrossEx 基准。原生多腿仍按原条件纳入 Hyperliquid 行情与费率，候选排名可能随基准覆盖变化。
+
 ## 机会榜和多腿求解筛选记忆（2026-12-29，R2，回滚 v0.405.0）
 
 机会榜在本机记住搜索词（最多 40 字符）、最低净年化、最大回本天数和筛选面板开合。多腿求解记住通过格式及类别校验的锚定标的，其他测算参数沿用已应用的值。两页继续分开保存，首次请求使用恢复后的筛选，页码从 1 开始。输入后立即离开也会保存有效条件，查询仍按原间隔防抖。机会榜切换预设保留搜索词，重置筛选时清空。多腿求解重置或恢复精选参数会清空锚定标的。详见[各页筛选记忆](frontend.md#行情与机会列表的筛选记忆)。
@@ -38,7 +42,7 @@
   2. **五维综合评分与大容量低 ADL 优先**：综合评分支柱升级为透明五维（权重合计 `1.0`）——**大容量与抗 ADL（`25%`）+ 资金利用率（`25%`）+ 低波与相关性（`22%`）+ 保证金净收益（`16%`）+ 低开平磨损（`12%`）**（列表紧凑摘要为 `容 · 用 · 稳 · 益 · 磨`，展开详情展示 5 卡片拆解）；排序下拉新增 `capacityDesc`（`大容量 / 低 ADL / 高 FDV`）；列表与展开详情展示 `低ADL / 中ADL / 高ADL` 徽章、短板 FDV / 短板 OI / 抗 ADL 分、费差标准差 `费差σ` 及逐对 FDV / 腿 OI / 单对 `σ` / CrossEx 基准。
 - **求解与跨模块零网络快照口径**：
   1. **抗剪枝双通道留边与对数阻尼效用**：上游有向边效用对高毛费差采用 `log1p` 对数阻尼，纳入单标的 1 日波动率与 `safetySigma` 对实际有效杠杆的压缩，叠加标的容量先验、低利用率折价与单边极端费率（`|ann| > 60%`）拥挤惩罚；场所对边池（`byVenuePair`）、单所出边池（`outgoingByVenue`）、拓扑候选束（`selectBeamEdges`）、二跳环路池（`pathsByEnds`）及全部 4/6/8 腿拓扑候选池（`pushBoundedProposal`）全链路设立独立高容量保底配额（+ 锚定保底槽位），防止多所环境下 10+ 个脉冲妖币交叉组合在未填锚定标的时把 `BTC`、`ETH`、`SOL` 等稳健高容量组合挤出拓扑池。
-  2. **CrossEx 基准与抗 ADL / 估值 / 短板流动性诚实降级**：对齐 `src/crossex/pair-pricing.ts` 全仓互抵与逐仓（如 `hl-xyz` `supportCross = false`）保证金口径及 `0.075%`（`0.00075`）预留率；无固定供应上限币种（如 `ETH`）在 `fdvUsd` 为空时自动回退采用真实流通市值 `marketCapUsd`，外部估值缺失或任一腿缺失单腿 OI / 成交额时（如仅单侧场所在批量快照中有 OI）严格将 `minFdvUsd`、`pair.minLegOiUsd`、`quality.bottleneckOiUsd` 置 `null`（绝不把已知长板腿冒充短板），真实低 FDV（`< $500M`）强制归入 `small` 层级；抗 ADL 分（`0~100`）综合惩罚单腿极端费率拥挤度、高日波动、建议名义占 OI 比与宽盘口点差。
+  2. **CrossEx 基准与抗 ADL / 估值 / 短板流动性诚实降级**：对齐 `src/crossex/pair-pricing.ts` 全仓互抵与逐仓（`supportCross = false`）保证金口径及 `0.075%`（`0.00075`）预留率；无固定供应上限币种（如 `ETH`）在 `fdvUsd` 为空时自动回退采用真实流通市值 `marketCapUsd`，外部估值缺失或任一腿缺失单腿 OI / 成交额时（如仅单侧场所在批量快照中有 OI）严格将 `minFdvUsd`、`pair.minLegOiUsd`、`quality.bottleneckOiUsd` 置 `null`（绝不把已知长板腿冒充短板），真实低 FDV（`< $500M`）强制归入 `small` 层级；抗 ADL 分（`0~100`）综合惩罚单腿极端费率拥挤度、高日波动、建议名义占 OI 比与宽盘口点差。
   3. **纯内存零网络聚合与 L208 缓存失效**：`buildMultiLegView` 纯同步读取 `perpetual.peekFundamentals`（CoinGecko 内存估值）、`tokenRegime.peekMarketMetrics`（全网及单所 OI / 24h 成交额）与 `crossex.peekCatalog`（内存合约目录，未就绪或超龄回退静态保守规则；仅由后台 `sampleOnce` 在开启外部回退时以 `>= 10min` 间隔非阻塞预热）。`GET /api/funding-arb/multi-leg`（含已登录会话与 `public` 只读令牌）严格保持 **0 外部网络请求**，并将基本面/流动性/CrossEx/TokenRegime 内存修订号与真实源过期时刻纳入缓存键与 `validUntil`。
 - **影响文件与回滚版本**：
   - 跨模块只读快照：`src/vendor/perpetual-fundamentals.{mjs,d.mts}`、`src/service/remote-monitor.ts`、`src/monitor/perpetual.ts`、`src/crossex/service.ts`、`src/token-regime/feed.ts`、`src/service/token-regime.ts`、`src/service/domain-assembly.ts`；

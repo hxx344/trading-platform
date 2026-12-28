@@ -1,25 +1,36 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
 import {
-  MARKET_SUPPORTED_VENUES, PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, samePair, VENUE_SHORT_NAME,
+  PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, parseSymbolInfo, samePair, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
-import { isTradingVenue, type CatalogItem, type CatalogResponse, type LegSide, type PairConfig, type Venue } from '../../../src/crossex/types.ts';
+import { isPairSelectionVenue, isTradingVenue, PAIR_SELECTION_VENUES, type CatalogItem, type CatalogResponse, type LegSide, type LegSpec, type PairConfig, type Venue } from '../../../src/crossex/types.ts';
 import { api } from '../api.ts';
 
 interface LegDraft {
-  venue: Venue;
+  venue: Venue | '';
   symbol: string;
   side: LegSide;
   query: string;
 }
 
-function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
+function legDraft(leg: LegSpec): LegDraft {
+  // 旧组合只清空未开放的腿，须由用户重新选所和合约。
+  return isPairSelectionVenue(leg.venue) ? { ...leg, query: '' } : { venue: '', symbol: '', side: leg.side, query: '' };
+}
+
+function useCatalogSearch(venue: LegDraft['venue'], query: string, refreshNonce: number) {
   const refreshed = useRef(refreshNonce);
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   useEffect(() => {
+    if (!isPairSelectionVenue(venue)) {
+      setLoading(false);
+      setError(null);
+      setStale(false);
+      return;
+    }
     const ctrl = new AbortController();
     setStale(false);
     const timer = setTimeout(async () => {
@@ -51,7 +62,7 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
       ctrl.abort();
     };
   }, [venue, query, refreshNonce]);
-  return { items: items.filter(item => item.venue === venue), loading, error, stale };
+  return { items: items.filter(item => item.venue === venue && parseSymbolInfo(item.symbol)?.venue === venue), loading, error, stale };
 }
 
 function LegPicker({
@@ -77,7 +88,8 @@ function LegPicker({
     </div>
     <div className="cx-custom-leg-row">
       <select aria-label={`${title} 交易所`} value={value.venue} onChange={e => onChange({ ...value, venue: e.target.value as Venue, symbol: '', query: '' })}>
-        {MARKET_SUPPORTED_VENUES.map(v => <option key={v} value={v}>{VENUE_SHORT_NAME[v]} ({v}){!isTradingVenue(v) && ' · 只读'}</option>)}
+        {!value.venue && <option value="">请选择交易所…</option>}
+        {PAIR_SELECTION_VENUES.map(v => <option key={v} value={v}>{VENUE_SHORT_NAME[v]} ({v}){!isTradingVenue(v) && ' · 只读'}</option>)}
       </select>
       <input
         aria-label={`${title} 搜索合约`}
@@ -100,7 +112,7 @@ function LegPicker({
         </option>
       ))}
     </select>
-    {!isTradingVenue(value.venue) && <small className="muted">{VENUE_SHORT_NAME[value.venue]} 仅供查看行情</small>}
+    {value.venue && !isTradingVenue(value.venue) && <small className="muted">{VENUE_SHORT_NAME[value.venue]} 仅供查看行情</small>}
     {selectedItem && isTradingVenue(value.venue) && !selectedItem.supportCross && (
       <small className="cx-warn">仅逐仓，不与全仓互抵保证金</small>
     )}
@@ -118,15 +130,16 @@ export function CrossExCustomPairPanel({
   onClose: () => void;
 }) {
   const [refreshNonce, setRefreshNonce] = useState(0);
-  const [legA, setLegA] = useState<LegDraft>({ venue: pair.legA.venue, symbol: pair.legA.symbol, side: pair.legA.side, query: '' });
-  const [legB, setLegB] = useState<LegDraft>({ venue: pair.legB.venue, symbol: pair.legB.symbol, side: pair.legB.side, query: '' });
+  const [legA, setLegA] = useState(() => legDraft(pair.legA));
+  const [legB, setLegB] = useState(() => legDraft(pair.legB));
   const [ratioMode, setRatioMode] = useState<'qty' | 'notional'>(pair.ratioMode);
   const [ratio, setRatio] = useState(pair.ratio);
   const [customErr, setCustomErr] = useState<string | null>(null);
 
   function applyCustom() {
     const cleanRatio = ratio.trim();
-    if (!legA.symbol || !legB.symbol) {
+    if (!isPairSelectionVenue(legA.venue) || !isPairSelectionVenue(legB.venue)
+      || parseSymbolInfo(legA.symbol)?.venue !== legA.venue || parseSymbolInfo(legB.symbol)?.venue !== legB.venue) {
       setCustomErr('请先为两条腿各选一个合约');
       return;
     }
@@ -184,6 +197,6 @@ export function CrossExCustomPairPanel({
       <button type="button" className="button primary" onClick={applyCustom}>应用组合</button>
     </div>
     {customErr && <small className="cx-warn" role="alert">{customErr}</small>}
-    <small className="muted">目录来自 Gate CrossEx 永续清单，已接入 {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
+    <small className="muted">目录来自 Gate CrossEx 永续清单，可选 {PAIR_SELECTION_VENUES.length} 家交易所。Deribit、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
   </div>;
 }

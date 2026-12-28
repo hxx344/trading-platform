@@ -19,6 +19,11 @@ export type LegacyVenue = typeof LEGACY_VENUES[number];
 const MARKET_SUPPORTED_SET: ReadonlySet<string> = new Set(MARKET_SUPPORTED_VENUES);
 export const isMarketSupportedVenue = (raw: unknown): raw is MarketSupportedVenue =>
   typeof raw === 'string' && MARKET_SUPPORTED_SET.has(raw);
+// 通用双腿只开放这些场所。历史仓位、估值和除息策略仍需识别完整目录。
+export const isPairSelectionVenue = (raw: unknown): raw is Exclude<MarketSupportedVenue, 'HYPERLIQUID'> =>
+  isMarketSupportedVenue(raw) && raw !== 'HYPERLIQUID';
+export const PAIR_SELECTION_VENUES = MARKET_SUPPORTED_VENUES.filter(isPairSelectionVenue);
+export const UNSUPPORTED_HYPERLIQUID_PAIR = 'CrossEx 双腿组合不支持 Hyperliquid';
 export type ShortVenue = 'BINANCE' | 'OKX';
 export type LegSide = 'LONG' | 'SHORT';
 export type MakerLeg = 'A' | 'B';

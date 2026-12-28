@@ -5,7 +5,7 @@ import { ImpactTable, CostComparison } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
-import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
+import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, UNSUPPORTED_HYPERLIQUID_PAIR, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, hasLighter, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
@@ -270,7 +270,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
   });
   if (!contracts) return <CrossExDesk {...props} />;
-  let detail = catalog.error?.message;
+  let detail = contracts.includes('HYPERLIQUID_FUTURE_') ? UNSUPPORTED_HYPERLIQUID_PAIR : catalog.error?.message;
   if (symbols && catalog.data) {
     try {
       const pair = resolveEntry(symbols, catalog.data);

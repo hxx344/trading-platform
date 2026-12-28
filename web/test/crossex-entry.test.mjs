@@ -5,7 +5,9 @@ import { tabHref } from '../src/workspace-nav.ts';
 import { entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
 import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
 import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
-import { isTradingPair } from '../../src/crossex/pair.ts';
+import { isTradingPair, parseSymbolInfo } from '../../src/crossex/pair.ts';
+import { crossExContract } from '../../src/crossex/entry-identity.ts';
+import { quoteIsFresh } from '../../src/vendor/perpetual-spreads.ts';
 import { discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
 import { createPerpetualChangedPatch, mergePerpetualQuote, withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
 import { createPerpetualSnapshotAccumulator } from '../src/monitor-perpetual/perpetual-feed.ts';
@@ -33,8 +35,8 @@ function streamQuote(market, ...messages) {
   return quote;
 }
 
-test('主盘目录经盘口和资金费推送到 CrossEx，计价币与结算币分开核对，双向只带行情', async () => {
-  const names = ['INIT', 'BTC', 'HYPE', 'PURR', 'kPEPE', 'xyz:INIT'];
+test('Hyperliquid 主盘保留独立报价与估值身份，价差和资金费均不能双向带入 CrossEx', async () => {
+  const names = ['PUMP', 'INIT', 'BTC', 'HYPE', 'PURR', 'kPEPE', 'xyz:INIT'];
   const markets = await discoverMarkets('hyperliquid', {
     fetchImpl: async () => Response.json({ universe: names.map(name => ({ name })) }), now,
   });
@@ -46,30 +48,36 @@ test('主盘目录经盘口和资金费推送到 CrossEx，计价币与结算币
       { channel: 'activeAssetCtx', data: { coin, ctx: { markPx: '100', funding: '-0.0001' } } });
     const peer = leg('binance', base + 'USDT', { base, rawBase: base });
     if (coin === 'kPEPE') {
-      assert.equal(prepare({ base, long: peer, short: hl }).reason, '空腿非已核对的等量合约');
+      assert.equal(hl.multiplier, 1000);
+      assert.equal(prepare({ base, long: peer, short: hl }).href, null);
       continue;
     }
     assert.equal(hl.quoteCurrency, ['HYPE', 'PURR'].includes(coin) ? 'USDC' : 'USDT');
     const okx = leg('okx', base + '-USDT-SWAP', { base, rawBase: base });
     const bybit = leg('bybit', base + 'USDT', { base, rawBase: base });
     const symbol = 'HYPERLIQUID_FUTURE_' + base + '_USDC';
+    assert.equal(crossExContract(hl, base, 'HYPERLIQUID'), symbol);
+    if (coin === 'PURR') {
+      assert.equal(crossExContract(okx, base, 'OKX'), null);
+      assert.equal(crossExContract(bybit, base, 'BYBIT'), null);
+    }
     for (const controls of [{}, { opportunityKind: 'funding' }, { opportunityKind: 'funding', priceMode: 'mark' }]) {
-      const forward = prepare({ base, long: okx, short: hl }, controls);
-      const reverse = prepare({ base, long: hl, short: bybit }, controls);
-      if (coin === 'PURR') {
-        // The same ticker on OKX and Bybit is a share.
-        assert.equal(forward.href, null);
-        assert.equal(reverse.href, null);
-        assert.equal(prepare({ base, long: peer, short: hl }, controls).href, '#/crossex/BINANCE_FUTURE_PURR_USDT/' + symbol);
-        continue;
+      const gate = leg('gate', base + '_USDT', { base, rawBase: base });
+      for (const other of [peer, gate, okx, bybit]) {
+        for (const [long, short] of [[hl, other], [other, hl]]) {
+          const result = prepare({ base, long, short }, controls);
+          assert.equal(result.href, null);
+          assert.equal(result.marketOnly, false);
+          assert.equal(result.hidden, true);
+          if (coin === 'PUMP') assert.match(result.reason, /不支持 Hyperliquid/);
+        }
       }
-      assert.deepEqual(forward, { href: '#/crossex/OKX_FUTURE_' + base + '_USDT/' + symbol, reason: null, marketOnly: true });
-      assert.deepEqual(reverse, { href: '#/crossex/' + symbol + '/BYBIT_FUTURE_' + base + '_USDT', reason: null, marketOnly: true });
     }
     assert.equal(hl.settlementCurrency, 'USDC');
     for (const change of [{ settlementCurrency: undefined }, { settlementCurrency: 'USDT' }, { symbol: 'xyz:' + coin },
       { rawBase: 'WRONG' }, { counterCurrency: 'USD' }, { contractKind: 'quanto' }]) {
       const bad = withMarketMetadata(hl, { ...market, ...change });
+      if (!change.contractKind) assert.equal(crossExContract(bad, base, 'HYPERLIQUID'), null, JSON.stringify(change));
       assert.equal(prepare({ base, long: peer, short: bad }).href, null, JSON.stringify(change));
     }
   }
@@ -104,7 +112,8 @@ test('同一 SSE 窗口内换约且价格相同，新合约不能继承旧盘口
   const [received] = consume(JSON.parse(JSON.stringify(patch))).quotes;
   const okx = leg('okx', 'INIT-USDT-SWAP', { base: 'INIT', rawBase: 'INIT' });
   for (const priceMode of ['book', 'mark']) {
-    assert.equal(prepare({ base: 'INIT', long: okx, short: received }, { now: now + 1000, priceMode }).reason, '空腿报价无效或已过期');
+    assert.equal(quoteIsFresh(received, priceMode, now + 1000, options.staleAfterMs), false);
+    assert.equal(prepare({ base: 'INIT', long: okx, short: received }, { now: now + 1000, priceMode }).href, null);
   }
   assert.deepEqual(received, JSON.parse(JSON.stringify(next)));
 });
@@ -126,9 +135,11 @@ test('结算证据随 SSE 增量撤回与恢复，目录刷新不能续鲜', () 
     assert.equal(received.settlementCurrency ?? null, settlementCurrency ?? null);
     assert.equal(received.bidAskAt, now);
     assert.equal(received.receivedAt, now);
-    assert.equal(prepare({ short: received }).marketOnly, settlementCurrency === 'USDC');
+    assert.equal(!!crossExContract(received, 'BTC', 'HYPERLIQUID'), settlementCurrency === 'USDC');
+    assert.equal(prepare({ short: received }).href, null);
   }
-  assert.equal(prepare({ long: quote, short }, { now: now + 11_000 }).reason, '多腿报价无效或已过期');
+  assert.equal(quoteIsFresh(quote, 'book', now + 11_000, options.staleAfterMs), false);
+  assert.equal(prepare({ long: quote, short }, { now: now + 11_000 }).href, null);
 });
 
 test('CrossEx 方向随行，原生账户独立，标签只记合约；新草稿不带金额', () => {
@@ -165,15 +176,21 @@ test('Gate 多 OKX 空 KORU 股份保留方向和旧预设，未核实股票和�
   assert.equal(prepare({ long: { ...long, assetClass: 'equity' }, short: { ...short, assetClass: 'equity' } }).href, null);
 });
 
-test('按原合约与结算币映射，Bybit USDC、HL 主盘与只读行情分别核对', () => {
+test('旧链接与缓存目录均不能恢复 Hyperliquid 主盘或分市场，其他只读行情可用', () => {
   const usdc = leg('bybit', 'BTCPERP', { quoteCurrency: 'USDC', settlementCurrency: 'USDC' });
   const hl = leg('hyperliquid', 'BTC', { settlementCurrency: 'USDC' });
   const selected = prepare({ long: usdc, short: hl });
-  assert.equal(selected.href, '#/crossex/BYBIT_FUTURE_BTC_USDC/HYPERLIQUID_FUTURE_BTC_USDC');
-  assert.equal(selected.marketOnly, true);
-  const legs = entrySymbols(parseRoute(selected.href).contracts);
-  for (const tag of [undefined, 'xyz', 'io']) assert.throws(() => resolveEntry(legs, live([legs[0], { ...legs[1], tag }])));
-  assert.equal(isTradingPair(resolveEntry(legs, live([legs[0], { ...legs[1], tag: '' }]))), true);
+  assert.equal(selected.href, null);
+  for (const reverse of [false, true]) {
+    const symbols = ['BYBIT_FUTURE_BTC_USDC', 'HYPERLIQUID_FUTURE_BTC_USDC'];
+    if (reverse) symbols.reverse();
+    assert.equal(entrySymbols(symbols.join('/')), null);
+    const legs = symbols.map(parseSymbolInfo);
+    for (const tag of [undefined, '', 'xyz', 'para', 'io']) {
+      const items = legs.map(leg => leg.venue === 'HYPERLIQUID' ? { ...leg, tag } : leg);
+      assert.throws(() => resolveEntry(legs, live(items)), /在售目录/);
+    }
+  }
   for (const other of [
     leg('kraken', 'PF_XBTUSD', { quoteCurrency: 'USD', settlementCurrency: 'USD', collateralCurrency: 'MULTI' }),
     leg('aster', 'BTCUSDT'),

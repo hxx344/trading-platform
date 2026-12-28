@@ -6,7 +6,7 @@ import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
 import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
   AUTO_DEPTH_VERIFY_EXCHANGES, buildTruthPreset, countActiveStabilityRules, countActiveTruthGuards,
-  CROSSEX_ALL_VENUES, CROSSEX_CORE_VENUES, DEFAULT_TARGET_NOTIONAL, defaultCuratedFundingStabilityFilter,
+  CROSSEX_CORE_VENUES, DEFAULT_TARGET_NOTIONAL, defaultCuratedFundingStabilityFilter, restorePresetFilters,
   defaultStrictFundingStabilityFilter, evaluateCuratedLiquidity, evaluateCuratedPreFilter,
   evaluateFundingStabilityFilter, evaluateRowTruthState, isCuratedPresetActive, parsePerpetualTruthPreferences,
   PERPETUAL_TRUTH_PREFS_KEY, selectDepthVerifyPairs, selectQualityPairs, summarizeDepthEntry,
@@ -103,13 +103,14 @@ test('parsePerpetualTruthPreferences defaults to 20,000 USDT with guards off and
   }));
   assert.equal(clamped.targetNotional, 100);
   assert.equal(clamped.activePreset, null);
-  assert.equal(clamped.includeHyperliquidInCrossEx, true);
+  assert.equal(Object.hasOwn(clamped, 'includeHyperliquidInCrossEx'), false);
   assert.equal(clamped.maxMarkDeviationPercent, null);
   assert.equal(countActiveTruthGuards(clamped), 5);
 });
 
-test('buildTruthPreset builds CrossEx 4-venue, 5-venue (+Hyperliquid/crossCurrency), and global funding presets', () => {
-  const core = buildTruthPreset('crossex-funding-20k', { targetNotional: 30_000, includeHyperliquid: false });
+test('CrossEx 两个预设只选原四所，旧开关不会启用 Hyperliquid 或跨币换算', () => {
+  assert.deepEqual(CROSSEX_CORE_VENUES, ['binance', 'bybit', 'okx', 'gate']);
+  const core = buildTruthPreset('crossex-funding-20k', { targetNotional: 30_000, includeHyperliquid: true });
   assert.deepEqual(core.filtersPatch.exchanges, [...CROSSEX_CORE_VENUES]);
   assert.equal(core.filtersPatch.crossCurrency, false);
   assert.equal(core.filtersPatch.sortBy, 'funding');
@@ -117,18 +118,27 @@ test('buildTruthPreset builds CrossEx 4-venue, 5-venue (+Hyperliquid/crossCurren
   assert.equal(core.truthPatch.minPersistenceSec, 30);
   assert.equal(core.truthPatch.excludeDelisting, true);
 
-  const withHl = buildTruthPreset('crossex-funding-20k', { includeHyperliquid: true });
-  assert.deepEqual(withHl.filtersPatch.exchanges, [...CROSSEX_ALL_VENUES]);
-  assert.equal(withHl.filtersPatch.crossCurrency, true);
-  assert.equal(withHl.truthPatch.includeHyperliquidInCrossEx, true);
-
-  const spread = buildTruthPreset('crossex-spread-20k', { includeHyperliquid: false });
+  const spread = buildTruthPreset('crossex-spread-20k', { includeHyperliquid: true });
+  assert.deepEqual(spread.filtersPatch.exchanges, [...CROSSEX_CORE_VENUES]);
+  assert.equal(spread.filtersPatch.crossCurrency, false);
   assert.equal(spread.filtersPatch.sortBy, 'net');
   assert.equal(spread.rangeInputs.spread.min, '0.05');
 
   const all = buildTruthPreset('funding-20k');
   assert.equal(all.filtersPatch.exchanges, null);
   assert.equal(all.filtersPatch.sortBy, 'funding');
+});
+
+test('恢复旧 CrossEx 五所预设时保留搜索与自选，不改全市场或手选场所', () => {
+  const saved = { exchanges: [...CROSSEX_CORE_VENUES, 'hyperliquid'], crossCurrency: true, search: 'PUMP', favorites: ['PUMP'] };
+  for (const id of ['crossex-funding-20k', 'crossex-spread-20k']) {
+    assert.deepEqual(restorePresetFilters(saved, id), { ...saved, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false });
+    for (const exchanges of [null, ['gate', 'hyperliquid'], ['binance', 'okx', 'bybit', 'hyperliquid', 'bitget']]) {
+      const custom = { ...saved, exchanges };
+      assert.equal(restorePresetFilters(custom, id), custom);
+    }
+  }
+  for (const id of [null, 'curated-high-fdv-low-vol', 'funding-20k']) assert.equal(restorePresetFilters(saved, id), saved);
 });
 
 test('evaluateRowTruthState separates persistence warmup pending vs reject vs match and depth verification expiry', () => {
@@ -381,7 +391,7 @@ test('P1-1: shortTerm freshness survives poll intervals without flash-reject, re
   feed.stop();
 });
 
-test('P1-4: cross-currency (CrossEx + Hyperliquid) pairs match in funding mode and avoid permanent pending in spread mode', () => {
+test('P1-4: cross-currency Binance + Hyperliquid pairs match in funding mode and avoid permanent pending in spread mode', () => {
   const row = makeRow('HYPE', {
     crossCurrency: true,
     long: { exchange: 'binance', symbol: 'HYPEUSDT', quoteCurrency: 'USDT' },

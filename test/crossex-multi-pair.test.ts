@@ -158,10 +158,22 @@ test('catalog 保留原五所与扩展行情，过滤不支持的报价币、保
   assert.equal(calls, 1);
   assert.equal(cached.items.length, 1);
 
+  const choices = await catalog.search({ q: 'EWY', forPairSelection: true });
+  assert.deepEqual(choices.items, filtered.slice(0, 3));
+  assert.deepEqual([choices.totalCrossPerps, choices.totalMatches], [3, 3]);
+  const rejected = await catalog.search({ venue: 'HYPERLIQUID', forPairSelection: true, refresh: true });
+  assert.match(rejected.error ?? '', /不支持 Hyperliquid/);
+  assert.deepEqual([rejected.totalCrossPerps, rejected.totalMatches, rejected.items], [3, 0, []]);
+  assert.equal(calls, 1);
+  assert.deepEqual(catalog.peek()?.items, filtered, '通用选择不能修改其他模块共享的目录');
+
   fail = true;
   const staleRes = await catalog.search({ q: 'EWY', refresh: true });
   assert.equal(staleRes.stale, true);
   assert.equal(staleRes.items.length, 4);
+  const staleChoices = await catalog.search({ q: 'EWY', refresh: true, forPairSelection: true });
+  assert.equal(staleChoices.stale, true);
+  assert.deepEqual(staleChoices.items, choices.items);
 });
 
 test('预设组合均不含逐仓 HL 或纯行情交易所，且 1:3 名义定价对缺失 USDC 汇率开仓 fail-closed', () => {

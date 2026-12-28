@@ -1,4 +1,4 @@
-import { isTradingVenue, type Venue } from './types.ts';
+import type { Venue } from './types.ts';
 import { isNativeBase, isVenueExcludedTicker, verifiedEquityBase } from '../live/native-symbols.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { canonicalBase } from '../vendor/asset-identity.mjs';
@@ -26,11 +26,7 @@ export function entryIdentity(venue: Venue, base: string, quote: string) {
   return equity && equity !== base ? null : { native, equity };
 }
 
-// 监控没有交易限额数据。当前 HL 目录缺少单笔上限，价差入口只提供主盘行情。
-export function entryMarketOnly(venue: Venue) {
-  return venue === 'HYPERLIQUID' || !isTradingVenue(venue);
-}
-
+// 存量仓位估值也使用原生合约映射。能识别不代表可以带入新组合。
 export function crossExContract(leg: PerpetualQuote, base: string, venue: Venue): string | null {
   const quote = leg.quoteCurrency;
   const settle = venue === 'HYPERLIQUID' ? 'USDC' : quote;

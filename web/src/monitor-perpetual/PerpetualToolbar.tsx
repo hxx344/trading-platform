@@ -64,7 +64,6 @@ export interface PerpetualToolbarProps {
   onSwitchToAllMarket: () => void;
   onClearTruthGuards: () => void;
   onUpdateTruthPrefs: (patch: Partial<PerpetualTruthPreferences>) => void;
-  onToggleCrossExHyperliquid: (checked: boolean) => void;
   onToggleFundingStability: () => void;
 }
 
@@ -79,7 +78,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
     onToggleExchange, onToggleFiltersOpen, onResetColumns, onToggleColumn, onToggleRwa,
     onToggleCategory, onResetCategories, onToggleGrouping, onUpdateRange, onClearRanges,
     onCloseRanges, onUpdateVarPrefs, onApplyPreset, onSwitchToAllMarket, onClearTruthGuards, onUpdateTruthPrefs,
-    onToggleCrossExHyperliquid, onToggleFundingStability,
+    onToggleFundingStability,
   } = props;
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
   const curatedActive = isCuratedPresetActive(truthPrefs, fundingSort);
@@ -160,7 +159,6 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
           {crossExAvailable ? <>
             <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 稳定资金费<small>4 所全执行 · 30天稳健 + 过滤宽点差 / 下架 / 短闪</small></button>
             <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>4 所净价差 · 过滤宽点差与偏离</small></button>
-            <label className="scanner-preset-toggle"><input type="checkbox" checked={truthPrefs.includeHyperliquidInCrossEx} onChange={event => onToggleCrossExHyperliquid(event.target.checked)}/><span>含 Hyperliquid<small>CrossEx 仅市价 · 启用跨币换算</small></span></label>
           </> : null}
           <button type="button" className={truthPrefs.activePreset === 'funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('funding-20k')}>全所 · {notionalTag} 稳定资金费<small>全交易所 30天稳健 · 排除下架与闪现</small></button>
         </div>

@@ -55,7 +55,6 @@ import {
   type MultiLegCandidateSet,
   type MultiLegCompositeScore,
   type MultiLegCount,
-  type MultiLegCrossExCatalogItem,
   type MultiLegCrossExMode,
   type MultiLegCrossExSource,
   type MultiLegKpiSummary,
@@ -98,15 +97,8 @@ const MIN_SHIELD_EDGE_ANN = -0.20;
 const CROSSEX_CATALOG_STALE_MS = 30 * 60_000;
 /** CrossEx 保证金预留率（与 src/crossex/pair-pricing.ts RESERVE_RATE = 0.00075 即 0.075% 对齐）。 */
 const CROSSEX_RESERVE_RATE = 0.00075;
-/** CrossEx 支持建仓对冲的 5 家底层场所映射到 fundingArb 场所 ID。 */
-const CROSSEX_STATIC_VENUES: ReadonlySet<FundingArbVenueId> = new Set<FundingArbVenueId>([
-  'gate',
-  'binance',
-  'okx',
-  'bybit',
-  'hyperliquid',
-  'hl-xyz',
-]);
+/** 实时目录和静态回退使用同一组 CrossEx 对标场所，独立于原生多腿的候选范围。 */
+const CROSSEX_BENCHMARK_VENUES = ['gate', 'binance', 'okx', 'bybit'] as const;
 
 const BLUECHIP_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set(['BTC', 'ETH']);
 const LARGE_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set([
@@ -246,16 +238,6 @@ function buildAssetCapacityProfiles(
   return out;
 }
 
-function mapCrossExCatalogVenue(item: MultiLegCrossExCatalogItem): FundingArbVenueId | null {
-  const v = item.venue.trim().toUpperCase();
-  if (v === 'GATE') return 'gate';
-  if (v === 'BINANCE') return 'binance';
-  if (v === 'OKX') return 'okx';
-  if (v === 'BYBIT') return 'bybit';
-  if (v === 'HYPERLIQUID') return item.tag === 'xyz' ? 'hl-xyz' : 'hyperliquid';
-  return null;
-}
-
 function buildCrossExBenchmarkContext(
   universe: CategoryReturnUniverse,
   evalNow: number,
@@ -273,7 +255,8 @@ function buildCrossExBenchmarkContext(
     const byBase = new Map<string, CrossExVenueEntry[]>();
     for (const item of rawCat.items) {
       if (!item.maxLimit || !item.maxMarket) continue;
-      const mappedVenue = mapCrossExCatalogVenue(item);
+      const venue = item.venue.trim().toLowerCase();
+      const mappedVenue = CROSSEX_BENCHMARK_VENUES.find(id => id === venue);
       if (!mappedVenue) continue;
       const defLev = Number(item.defaultLeverage);
       if (!Number.isFinite(defLev) || defLev < 1) continue;
@@ -301,7 +284,6 @@ function buildCrossExBenchmarkContext(
       const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
       const matches = byBase.get(p.symbol.toUpperCase()) ?? [];
       for (const entry of matches) {
-        if (p.category === 'crypto' && entry.venue === 'hl-xyz') continue;
         const prev = map.get(entry.venue);
         if (
           !prev
@@ -320,11 +302,10 @@ function buildCrossExBenchmarkContext(
     const p = universe.profiles[idx]!;
     const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
     for (const leg of p.legs) {
-      if (!CROSSEX_STATIC_VENUES.has(leg.venue)) continue;
-      if (p.category === 'crypto' && leg.venue === 'hl-xyz') continue;
+      if (!CROSSEX_BENCHMARK_VENUES.some(id => id === leg.venue)) continue;
       map.set(leg.venue, {
         venue: leg.venue,
-        supportCross: leg.venue !== 'hl-xyz',
+        supportCross: true,
         defaultLeverage: 10,
         explicitMaxLeverage: null,
       });

@@ -1,6 +1,7 @@
 // Real Binance USDT-M connector (3.0b). Endpoints, the recvWindow and the list of codes that prove a refusal mirror the
 // production client server/trading-execution-exchanges.mjs, which stays unchanged; only orders by client id are used here.
 import { createHash } from 'node:crypto';
+import { BINANCE_PEPE, PEPE_SIZE, PEPE_SYMBOL, binanceSymbol, perPepe } from './pepe-units.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase } from './native-symbols.ts';
 import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
@@ -118,6 +119,13 @@ const MULTIPLIER_CRYPTO_SYMBOL = /^(?:10{3,7}|1M)[A-Z0-9]{1,16}USDT$/;
 export function createBinanceConnector(options: BinanceConnectorOptions): VenueConnector {
   const MAX_CACHED_RULES = 256;
   const nativeSpreads = options.nativeSpreads === true;
+  const wireSymbol = (symbol: string) => nativeSpreads ? binanceSymbol(symbol) : symbol;
+  const wireLimit = (symbol: string, price: string) => wireSymbol(symbol) === symbol ? price : mul(price, PEPE_SIZE);
+  function unitPrice(symbol: string, price: string) {
+    if (wireSymbol(symbol) === symbol) return price;
+    try { return perPepe(price); }
+    catch { throw new ShapeError('Binance 1000PEPE 单价无法精确换算'); }
+  }
   const allowMultiplierCrypto = options.allowMultiplierCrypto === true;
   const allowTradfiPerpetual = options.allowTradfiPerpetual === true;
   const isMultiplierCrypto = (symbol: string): boolean => allowMultiplierCrypto && MULTIPLIER_CRYPTO_SYMBOL.test(symbol);
@@ -265,7 +273,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     try {
       const row = record(value, '委托回报');
       // Binance assigns order IDs per symbol. Another symbol's row says nothing about this ID's owner.
-      if (row.symbol !== request.symbol) throw new ShapeError('委托回报合约与请求不一致');
+      if (row.symbol !== wireSymbol(request.symbol)) throw new ShapeError('委托回报合约与请求不一致');
       const id = checkedOrderId(row.orderId, remoteId);
       checkOrderOwner(id, row.clientOrderId, remoteId, request.clientOrderId, kind, CLIENT_ID);
       if (row.clientOrderId !== request.clientOrderId) throw new ShapeError('委托回报的客户订单号与请求不一致');
@@ -273,7 +281,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (side !== request.side) throw new ShapeError('委托回报方向与请求不一致');
       if (row.type !== (request.type === 'market' ? 'MARKET' : 'LIMIT')) throw new ShapeError('委托回报类型与请求不一致');
       if (request.type === 'limit') {
-        if (row.timeInForce !== timeInForceOf(request) || request.limitPrice === null || cmp(amount(row.price, '委托价格'), request.limitPrice) !== 0) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
+        if (row.timeInForce !== timeInForceOf(request) || request.limitPrice === null || cmp(amount(row.price, '委托价格'), wireLimit(request.symbol, request.limitPrice)) !== 0) throw new ShapeError('委托回报的价格或有效方式与请求不一致');
       }
       if (positionMode !== undefined && positionMode !== (row.positionSide === 'BOTH' ? 'one-way' : 'hedge')) throw new ShapeError('委托回报持仓模式与原委托不一致');
       if (row.positionSide === 'BOTH') { if (row.reduceOnly !== request.reduceOnly) throw new ShapeError('委托回报只减仓标记与请求不一致'); }
@@ -288,7 +296,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       const averagePrice = isZero(filledQuantity) ? null : optionalPrice(row.avgPrice, '成交均价');
       if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('有成交但没有成交均价');
       return {
-        clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side, quantity, filledQuantity, averagePrice,
+        clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side, quantity, filledQuantity,
+        averagePrice: averagePrice === null ? null : unitPrice(request.symbol, averagePrice),
         status, terminal: Object.hasOwn(TERMINAL, row.status as string), updatedAt: millis(firstTimestamp(row.updateTime, row.time), '委托更新时间'),
         // EXPIRED_IN_MATCH 是自成交保护，普通 IOC 到期为 EXPIRED。
         ...(row.status === 'EXPIRED_IN_MATCH' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}),
@@ -387,10 +396,13 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
   }
 
   function parseInstrument(bySymbol: Map<string, unknown[]>, symbol: string): Instrument {
-    const matches = bySymbol.get(symbol) ?? [];
+    const rawSymbol = wireSymbol(symbol);
+    const scaled = rawSymbol !== symbol;
+    if (scaled && bySymbol.has(symbol)) throw new ShapeError('Binance PEPE 合约名称冲突');
+    const matches = bySymbol.get(rawSymbol) ?? [];
     if (matches.length !== 1) throw new ShapeError(`合约目录里没有唯一的 ${symbol}`);
     const row = record(matches[0], '合约');
-    const base = symbol.slice(0, -4);
+    const base = rawSymbol.slice(0, -4);
     if (isDedicatedCommodityBase(base) && row.baseAsset !== base) throw new ShapeError(`${symbol} 的商品数量单位不符`);
     const isNative = isNativeSymbol(symbol) || isMultiplierCrypto(symbol) || isExtraTradfi(symbol);
     let assetClass: 'crypto' | 'equity' | undefined;
@@ -415,7 +427,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         && noPreMarket
         && subTypes.every(value => !['commodities', 'commodity', 'forex', 'index', 'indices'].includes(value))
         && validDelivery;
-      if (!isCrypto && !isVerifiedEquity) {
+      if (!isCrypto && (scaled || !isVerifiedEquity)) {
         throw new ShapeError(`${symbol} 基础币或永续合约身份不符`);
       }
       assetClass = isVerifiedEquity ? 'equity' : 'crypto';
@@ -435,11 +447,12 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     if (cmp(amount(market.stepSize, '市价数量步长'), quantityStep) !== 0) throw new ShapeError(`${symbol} 市价单与限价单数量步长不同`);
     const lotMin = amount(lot.minQty, '最小数量'), marketMin = amount(market.minQty, '市价最小数量');
     const fields = {
-      tickSize: amount(price.tickSize, '价格步长'), quantityStep, minQuantity: cmp(marketMin, lotMin) > 0 ? marketMin : lotMin,
+      tickSize: unitPrice(symbol, amount(price.tickSize, '价格步长')), quantityStep, minQuantity: cmp(marketMin, lotMin) > 0 ? marketMin : lotMin,
       maxQuantity: amount(lot.maxQty, '最大数量'), maxMarketQuantity: amount(market.maxQty, '市价最大数量'), minNotional: amount(notional.notional, '最小名义金额', 'nonnegative'),
     };
     const catalogVersion = `bn-${createHash('sha256').update(JSON.stringify(assetClass ? [assetClass, row.contractType, fields] : [row.contractType, fields])).digest('hex').slice(0, 16)}`;
-    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', ...fields, catalogVersion, ...(timeInForce.includes('FOK') ? { supportsFok: true as const } : {}), ...(assetClass ? { assetClass } : {}) };
+    return { venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: scaled ? PEPE_SIZE : '1', ...fields,
+      catalogVersion: scaled ? 'pepe-' + catalogVersion : catalogVersion, ...(timeInForce.includes('FOK') ? { supportsFok: true as const } : {}), ...(assetClass ? { assetClass } : {}) };
   }
 
   function checkOrder(request: OrderRequest): void {
@@ -453,7 +466,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
     if (request.type === 'market' && request.timeInForce === 'gtx') refuse('市价单不能只挂单');
   }
   const orderParams = (request: OrderRequest, remoteId?: string | null): Record<string, string> =>
-    remoteId == null ? { symbol: request.symbol, origClientOrderId: request.clientOrderId } : { symbol: request.symbol, orderId: remoteId };
+    remoteId == null ? { symbol: wireSymbol(request.symbol), origClientOrderId: request.clientOrderId } : { symbol: wireSymbol(request.symbol), orderId: remoteId };
 
   const capabilities: ConnectorCapabilities = {
     transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 36, postOnly: true,
@@ -472,14 +485,14 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
   function symbolRow(raw: unknown, symbol: string) {
     const rows = Array.isArray(raw) ? raw : [raw];
     const row = record(rows[0], '合约杠杆');
-    if (rows.length !== 1 || row.symbol !== symbol) throw new ShapeError('合约杠杆与请求不一致');
+    if (rows.length !== 1 || row.symbol !== wireSymbol(symbol)) throw new ShapeError('合约杠杆与请求不一致');
     return row;
   }
   async function leverageConfig(binding: AccountBinding, symbol: string, signal: AbortSignal) {
     if (!nativeSpreads || !isNativeSymbol(symbol)) throw new ShapeError('只能读取原生跨所合约的杠杆');
     const [uid, raw] = await Promise.all([
       readIdentity(binding, signal),
-      signed(binding, endpoints(binding.accountMode).symbolConfig, { symbol }, { signal }),
+      signed(binding, endpoints(binding.accountMode).symbolConfig, { symbol: wireSymbol(symbol) }, { signal }),
     ]);
     if (uid !== binding.accountId) throw new ShapeError('账户身份不符');
     const row = symbolRow(raw, symbol);
@@ -491,16 +504,16 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (!isNativeSymbol(symbol)) throw new ShapeError('原生跨所合约无效');
       const [config, mark] = await Promise.all([
         leverageConfig(binding, symbol, signal),
-        publicRead('/fapi/v1/premiumIndex', { symbol }, signal),
+        publicRead('/fapi/v1/premiumIndex', { symbol: wireSymbol(symbol) }, signal),
       ]);
       const row = symbolRow(mark, symbol);
       const age = now() + offset - millis(row.time, '标记价格时间');
       if (age < -2000 || age > 10_000) throw new ShapeError('标记价格已失效');
-      return { ...config, markPrice: amount(row.markPrice, '标记价格') };
+      return { ...config, markPrice: unitPrice(symbol, amount(row.markPrice, '标记价格')) };
     }),
     tiers: (binding, symbol, { signal }) => reading(async () => {
       if (!isNativeSymbol(symbol)) throw new ShapeError('原生跨所合约无效');
-      const raw = await signed(binding, endpoints(binding.accountMode).brackets, { symbol }, { signal });
+      const raw = await signed(binding, endpoints(binding.accountMode).brackets, { symbol: wireSymbol(symbol) }, { signal });
       const rows = list(symbolRow(raw, symbol).brackets, '杠杆档位', 256);
       if (!rows.length) throw new ShapeError('杠杆档位为空');
       let previous = '0', previousLeverage = Infinity;
@@ -529,7 +542,7 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       };
       await checkCurrent();
       // The executor always observes the effective limit via a new signed read, even on a lost response.
-      await signed(binding, endpoints(binding.accountMode).leverage, { symbol, leverage: String(target) }, { signal, beforeSend, beforeClockRetry: checkCurrent });
+      await signed(binding, endpoints(binding.accountMode).leverage, { symbol: wireSymbol(symbol), leverage: String(target) }, { signal, beforeSend, beforeClockRetry: checkCurrent });
     },
   };
 
@@ -566,7 +579,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       let wantedSet: Set<string> | null = null;
       if (restricted) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol) && !isMultiplierCrypto(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
-        wantedSet = new Set(symbols);
+        wantedSet = new Set(symbols.map(wireSymbol));
+        if (wantedSet.size !== new Set(symbols).size) throw new ShapeError('不能混用 Binance PEPE 的两种数量单位');
       }
       const routes = endpoints(binding.accountMode);
       const [accountId, rawRows] = await Promise.all([readIdentity(binding, signal), signed(binding, routes.positions, {}, { signal })]);
@@ -613,6 +627,17 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
           quoteCurrency: 'USDT', marginMode,
         });
       }
+      // 原生账户与委托按份，持仓面板按基础币。显式使用原始代码的独立调用保持原口径。
+      const mapPepe = !restricted || symbols.includes(PEPE_SYMBOL);
+      function pepePosition(row: NativePositionRow, instrument: Instrument): NativePositionRow {
+        if (instrument.assetClass !== 'crypto' || instrument.contractSize !== PEPE_SIZE) throw new ShapeError('Binance PEPE 合约面值未确认');
+        const price = (value: string | null | undefined) => value == null ? null : unitPrice(PEPE_SYMBOL, value);
+        return {
+          ...row, symbol: PEPE_SYMBOL, venueSymbol: BINANCE_PEPE, canonicalBase: 'PEPE', assetClass: 'crypto', tradableNative: true,
+          contractSize: PEPE_SIZE, quantity: mul(row.contracts, PEPE_SIZE),
+          entryPrice: price(row.entryPrice), markPrice: price(row.markPrice), liquidationPrice: price(row.liquidationPrice),
+        };
+      }
       if (matched.length === 0) return { venue: 'binance', accountId, positions: [], receivedAt: now() };
       if (restricted) {
         const uniqueSymbols = [...new Set(matched.map(item => item.rawSymbol))];
@@ -620,8 +645,9 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         const skippedSymbols = new Set<string>();
         await Promise.all(uniqueSymbols.map(async symbol => {
           try {
-            instruments.set(symbol, await connector.instrument(symbol, { signal }));
+            instruments.set(symbol, await connector.instrument(mapPepe && symbol === BINANCE_PEPE ? PEPE_SYMBOL : symbol, { signal }));
           } catch (error) {
+            if (mapPepe && symbol === BINANCE_PEPE) throw error;
             const msg = error instanceof Error ? error.message : '';
             if (error instanceof VenueError && error.kind === 'read-failed' && (
               msg.includes('基础币或永续合约身份不符')
@@ -635,13 +661,15 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         }));
         const positions: NativePositionRow[] = matched
           .filter(item => !skippedSymbols.has(item.rawSymbol))
-          .map(({ rawSymbol, ...row }) => ({
+          .map(({ rawSymbol, ...row }) => mapPepe && rawSymbol === BINANCE_PEPE ? pepePosition(row, instruments.get(rawSymbol)!) : ({
             ...row, venueSymbol: rawSymbol, canonicalBase: rawSymbol.slice(0, -4), assetClass: nativePositionAssetClass(instruments.get(rawSymbol)?.assetClass), tradableNative: true,
           }));
         return { venue: 'binance', accountId, positions, receivedAt: now() };
       }
       const bySymbol = await readCatalog(signal);
       const positions: NativePositionRow[] = matched.map(({ rawSymbol, ...row }) => {
+        if (rawSymbol === BINANCE_PEPE) return pepePosition(row, parseInstrument(bySymbol, PEPE_SYMBOL));
+        if (rawSymbol === PEPE_SYMBOL) throw new ShapeError('Binance PEPE 持仓合约名称冲突');
         const candidates = bySymbol.get(rawSymbol) ?? [];
         const rawMeta = candidates.length === 1 && candidates[0] && typeof candidates[0] === 'object' && !Array.isArray(candidates[0])
           ? candidates[0] as Record<string, unknown>
@@ -836,25 +864,26 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       const [accountId, mode] = await Promise.all([readIdentity(binding, signal), readMode(binding, signal)]);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {};
       for (const symbol of symbols) {
+        const target = wireSymbol(symbol);
         positionModes[symbol] = mode;
         // Orders before positions: an order that fills between the two reads still shows up in the later position read.
-        const [ordinary, conditional] = await Promise.all([signed(binding, routes.openOrders, { symbol }, { signal }), signed(binding, routes.openAlgoOrders, { symbol }, { signal })]);
+        const [ordinary, conditional] = await Promise.all([signed(binding, routes.openOrders, { symbol: target }, { signal }), signed(binding, routes.openAlgoOrders, { symbol: target }, { signal })]);
         for (const item of list(ordinary, '活动委托')) {
           const row = record(item, '活动委托');
-          if (row.symbol !== symbol) throw new ShapeError('活动委托合约与请求不一致');
+          if (row.symbol !== target) throw new ShapeError('活动委托合约与请求不一致');
           const clientOrderId = typeof row.clientOrderId === 'string' && /^[\x21-\x7e]{1,64}$/.test(row.clientOrderId) ? row.clientOrderId : null;
           openOrders.push({ symbol, clientOrderId, remoteId: identifier(row.orderId, '交易所订单号') });
         }
         // Conditional orders live apart from ordinary ones and never carry our client ids: any of them is foreign.
         for (const item of list(conditional, '条件委托')) {
           const row = record(item, '条件委托');
-          if (row.symbol !== symbol) throw new ShapeError('条件委托合约与请求不一致');
+          if (row.symbol !== target) throw new ShapeError('条件委托合约与请求不一致');
           openOrders.push({ symbol, clientOrderId: null, remoteId: `algo-${identifier(row.algoId, '条件委托编号')}` });
         }
         const seen = new Set<string>();
-        for (const item of list(await signed(binding, routes.positions, { symbol }, { signal }), '持仓', 20)) {
+        for (const item of list(await signed(binding, routes.positions, { symbol: target }, { signal }), '持仓', 20)) {
           const row = record(item, '持仓');
-          if (row.symbol !== symbol || (binding.accountMode === 'standard' && row.marginAsset !== 'USDT') || (Object.hasOwn(row, 'marginAsset') && row.marginAsset !== 'USDT')) throw new ShapeError('持仓合约或保证金币种与请求不一致');
+          if (row.symbol !== target || (binding.accountMode === 'standard' && row.marginAsset !== 'USDT') || (Object.hasOwn(row, 'marginAsset') && row.marginAsset !== 'USDT')) throw new ShapeError('持仓合约或保证金币种与请求不一致');
           const positionSide = row.positionSide;
           if (positionSide !== 'BOTH' && positionSide !== 'LONG' && positionSide !== 'SHORT') throw new ShapeError('持仓方向无效');
           if ((positionSide === 'BOTH') !== (mode === 'one-way') || seen.has(positionSide)) throw new ShapeError('持仓记录与持仓模式不一致');
@@ -901,8 +930,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       if (positionMode !== undefined && positionMode !== mode) throw new VenueError('not-sent', 'Binance 持仓模式与已确认的委托不一致，委托未发送');
       if (mode === 'hedge' && hedgeClose(request.side, request.positionSide) !== request.reduceOnly) throw new VenueError('not-sent', 'Binance 双向持仓模式下只减仓标记与方向不一致，委托未发送');
       const params: Record<string, string> = {
-        symbol: request.symbol, side: request.side === 'buy' ? 'BUY' : 'SELL', type: request.type === 'market' ? 'MARKET' : 'LIMIT', quantity: request.quantity,
-        ...(request.type === 'limit' ? { price: request.limitPrice as string, timeInForce: timeInForceOf(request) } : {}),
+        symbol: wireSymbol(request.symbol), side: request.side === 'buy' ? 'BUY' : 'SELL', type: request.type === 'market' ? 'MARKET' : 'LIMIT', quantity: request.quantity,
+        ...(request.type === 'limit' ? { price: wireLimit(request.symbol, request.limitPrice as string), timeInForce: timeInForceOf(request) } : {}),
         ...(mode === 'hedge' ? { positionSide } : { positionSide: 'BOTH', reduceOnly: String(request.reduceOnly) }),
         newClientOrderId: request.clientOrderId, newOrderRespType: 'RESULT',
       };

@@ -1,5 +1,6 @@
 // CrossEx 通用双腿组合模型、常用预设、符号解析、FX 折算与账本归属兼容层。
 // 零破坏兼容既有 GATE/BINANCE/OKX KORU 账本（owned 仅镜像 3 个旧 KORU 合约，ownedBySymbol 覆盖全量 9 所合约）。
+import { pepeHedge, pepeUnits } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import {
   ALL_VENUES,
@@ -261,7 +262,7 @@ export function formatLegShort(leg: LegSpec): string {
 
 export function formatPairLabel(pair: PairConfig): string {
   const ratio = (() => { try { return new D(pair.ratio).toFixed(); } catch { return pair.ratio; } })();
-  const tag = pair.ratioMode === 'notional' ? `1:${ratio} 名义` : `1:${ratio} 同量`;
+  const tag = pair.ratioMode === 'notional' ? `1:${ratio} 名义` : `1:${ratio} ${pepeHedge(pair) ? '数量' : '同量'}`;
   return `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)} · ${tag}`;
 }
 
@@ -319,7 +320,9 @@ export function parsePairConfig(raw: unknown): PairConfig {
     throw new Error('配比倍数格式无效');
   }
   const ratioDec = new D(rawRatio);
-  if (!ratioDec.isFinite() || ratioDec.lte(0) || ratioDec.gt(PAIR_RATIO_MAX)) {
+  const scaled = pepeHedge({ legA, legB, ratioMode, ratio: ratioDec.toFixed() });
+  if (row.id === 'spread' && pepeUnits(legA.symbol, legB.symbol) && !scaled) throw new Error('PEPE 合约方向或数量配比不符');
+  if (!ratioDec.isFinite() || ratioDec.lte(0) || (ratioDec.gt(PAIR_RATIO_MAX) && !scaled)) {
     throw new Error(`配比倍数须在 0 到 ${PAIR_RATIO_MAX} 之间`);
   }
   const id = typeof row.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(row.id) ? row.id : 'custom';

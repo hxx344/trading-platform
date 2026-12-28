@@ -9,6 +9,7 @@ import {
 import { add, cmp, decimal, fromUnits, isZero, mul, sub, units } from '../decimal.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
 import { hyperliquidCoinOf, type HyperliquidMarket } from '../live/hyperliquid-market.ts';
+import { BINANCE_PEPE, PEPE_SIZE, perPepe } from '../live/pepe-units.ts';
 import { variationalProbeQty } from '../live/variational.ts';
 import { ShapeError, amount, describe, list, record } from '../live/values.ts';
 import type { VariationalSession } from '../monitor/variational-session.ts';
@@ -385,7 +386,7 @@ interface ParsedBookLevel {
   qtyNum: number;
 }
 
-function parseBookSide(rawLevels: unknown, contractSize: string, descending: boolean): ParsedBookLevel[] {
+function parseBookSide(rawLevels: unknown, contractSize: string, descending: boolean, scaledPrice = false): ParsedBookLevel[] {
   if (!Array.isArray(rawLevels)) return [];
   const parsed: ParsedBookLevel[] = [];
   for (const item of rawLevels.slice(0, 50)) {
@@ -394,6 +395,7 @@ function parseBookSide(rawLevels: unknown, contractSize: string, descending: boo
     let rawQtyStr: string;
     try {
       priceStr = amount(item[0], '盘口价格', 'positive');
+      if (scaledPrice) priceStr = perPepe(priceStr);
       rawQtyStr = amount(item[1], '盘口数量', 'positive');
     } catch {
       continue;
@@ -608,6 +610,10 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     if (!list) return null;
     for (const q of list) {
       if (q.exchange !== venue) continue;
+      if (venue === 'binance' && venueSymbol === BINANCE_PEPE) {
+        if (q.symbol === venueSymbol && q.base === base && q.multiplier === 1000 && q.quoteCurrency === 'USDT' && q.contractKind !== 'quanto') return q;
+        continue;
+      }
       if (q.symbol === venueSymbol || (q.base === base && q.quoteCurrency === 'USDT' && (q.multiplier ?? 1) === 1 && q.contractKind !== 'quanto')) {
         return q;
       }
@@ -888,7 +894,9 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
 
     let rawBids: unknown = null;
     let rawAsks: unknown = null;
-    let contractSize = instrument?.contractSize ?? (venue === 'okx' ? null : '1');
+    const scaled = venue === 'binance' && venueSymbol === BINANCE_PEPE;
+    let contractSize = scaled ? (instrument?.contractSize === PEPE_SIZE ? PEPE_SIZE : null)
+      : instrument?.contractSize ?? (venue === 'okx' ? null : '1');
     let bid: string | null = null;
     let ask: string | null = null;
     let markPrice: string | null = monitor?.mark !== null && monitor?.mark !== undefined ? formatPriceNumber(monitor.mark) : null;
@@ -962,6 +970,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       if (bookAndFund.depthRes.status === 'fulfilled') {
         try {
           const d = record(bookAndFund.depthRes.value, 'Binance 深度');
+          if (scaled && d.s !== undefined && d.s !== venueSymbol) throw new ShapeError('盘口合约不符');
           rawBids = d.bids;
           rawAsks = d.asks;
           quoteTime = normalizeTimestampMs(d.E ?? d.T);
@@ -975,12 +984,13 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       if (bookAndFund.premRes.status === 'fulfilled') {
         try {
           const p = record(bookAndFund.premRes.value, 'Binance 溢价指数');
+          if (scaled && p.symbol !== venueSymbol) throw new ShapeError('标记价格合约不符');
           const mp = positiveNum(p.markPrice);
           const ip = positiveNum(p.indexPrice);
           const fr = finiteNumber(p.lastFundingRate);
           const nt = normalizeTimestampMs(p.nextFundingTime);
-          if (mp !== null) markPrice = formatPriceNumber(mp);
-          if (ip !== null) indexPrice = formatPriceNumber(ip);
+          if (mp !== null) markPrice = scaled ? perPepe(amount(p.markPrice, '标记价')) : formatPriceNumber(mp);
+          if (ip !== null) indexPrice = scaled ? perPepe(amount(p.indexPrice, '指数价')) : formatPriceNumber(ip);
           const freshMonitorHours = isFreshMonitorFunding(monitor, now()) && monitor.fundingIntervalHours !== null
             ? monitor.fundingIntervalHours
             : null;
@@ -1149,10 +1159,10 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
     }
 
-    // OKX account() reports raw contracts; convert using verified contractSize to base units (D1).
+    // OKX and Binance 1000PEPE account() report raw contracts; convert using verified contractSize to base units (D1).
     let position: LegPositionDetail | null = posResult.position;
     let positionStatus: LegPositionStatus = posResult.status;
-    if (venue === 'okx' && position !== null) {
+    if ((venue === 'okx' || scaled) && position !== null) {
       if (contractSize !== null) {
         position = {
           side: position.side,
@@ -1163,7 +1173,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       } else {
         position = null;
         positionStatus = 'error';
-        warnings.push('OKX 合约面值未确认，暂无法换算当前持仓数量');
+        warnings.push(VENUE_NAMES[venue] + ' 合约面值未确认，暂无法换算当前持仓数量');
       }
     }
     if (position !== null && posResult.dualSide && position.longQuantity && position.shortQuantity) {
@@ -1175,8 +1185,8 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     }
 
     const effectiveSize = contractSize ?? '1';
-    const parsedBids = rawBids && contractSize ? parseBookSide(rawBids, effectiveSize, true) : [];
-    const parsedAsks = rawAsks && contractSize ? parseBookSide(rawAsks, effectiveSize, false) : [];
+    const parsedBids = rawBids && contractSize ? parseBookSide(rawBids, effectiveSize, true, scaled) : [];
+    const parsedAsks = rawAsks && contractSize ? parseBookSide(rawAsks, effectiveSize, false, scaled) : [];
     if (parsedBids[0] && parsedAsks[0] && parsedBids[0].priceNum < parsedAsks[0].priceNum) {
       bid = parsedBids[0].price;
       ask = parsedAsks[0].price;

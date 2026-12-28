@@ -116,11 +116,11 @@ function fill(levels: Quote['bids'], qty: Decimal): Fill | null {
   }
   return null;
 }
-function trade(gate: Fill | null, short: Fill | null, opening: boolean, qty: Decimal, feeBps: string): Trade | null {
+function trade(gate: Fill | null, short: Fill | null, opening: boolean, qty: Decimal, feeBps: string, hedgeQty = qty): Trade | null {
   if (!gate || !short) return null;
   const [sell, buy] = opening ? [short.value, gate.value] : [gate.value, short.value];
   return {
-    gateVwap: gate.value.div(qty).toFixed(12), shortVwap: short.value.div(qty).toFixed(12),
+    gateVwap: gate.value.div(qty).toFixed(12), shortVwap: short.value.div(hedgeQty).toFixed(12),
     spreadBps: bps(sell, buy), gross: sell.minus(buy).toFixed(),
     fee: sell.plus(buy).times(feeBps).div(10000).toFixed(),
   };
@@ -135,6 +135,7 @@ export function compareDepth(
   feeBps: string,
   hedgeNext = next,
   rpiNext = next,
+  sizes?: { a: number; b: number } | null,
 ) {
   const qty = new D(next), hedgeQty = new D(hedgeNext), rpiQty = new D(rpiNext);
   function depth(book: Book | null, size: Decimal) {
@@ -150,10 +151,11 @@ export function compareDepth(
   const ordinary = depth(gate, qty), reference = depth(rpi, rpiQty), short = depth(hedge, hedgeQty);
   function pair(book: Book | null, long: ReturnType<typeof depth>, longQty: Decimal) {
     const skew = !!book && !!hedge && Math.abs(book.at - hedge.at) > 2000;
-    if (!long || !short || skew || !longQty.eq(qty) || !hedgeQty.eq(qty)) return { skew, open: null, close: null };
+    const matched = sizes ? hedgeQty.mul(sizes.b).eq(qty.mul(sizes.a)) : hedgeQty.eq(qty);
+    if (!long || !short || skew || !longQty.eq(qty) || !matched) return { skew, open: null, close: null };
     return {
-      skew, open: trade(long.buy, short.sell, true, qty, feeBps),
-      close: trade(long.sell, short.buy, false, qty, feeBps),
+      skew, open: trade(long.buy, short.sell, true, qty, feeBps, hedgeQty),
+      close: trade(long.sell, short.buy, false, qty, feeBps, hedgeQty),
     };
   }
   const regular = pair(gate, ordinary, qty);

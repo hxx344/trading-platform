@@ -1,5 +1,11 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## PEPE 配比与价差（2026-12-29，R3）
+
+从监控带入 Binance `BINANCE_FUTURE_1000PEPE_USDT` 和 OKX `OKX_FUTURE_PEPE_USDT` 时按方向选择多空，重新核对在售目录。两腿均保留各自交易单位，1 份 1000PEPE 对应 1000 PEPE。表单、委托与账本沿用原合约数量，价差与挂单保护折成相同单位。以交易所实时步长、限额和核验结果为准。
+
+涉及 `src/crossex/` 的配对、定价、补齐与组合风险，`web/src/crossex/` 的目录导入、盘口与价差走势，以及 `web/src/monitor-perpetual/crossex-import.ts`。目录缺失、身份不明、比例失配、行情过期或余量不可对冲时不得按等份成交，未决委托保留原号和归属。其他合约、历史账本、凭据、调仓授权不变。回滚前停止该组合，核清委托、持仓及残腿，保留账本和配置回到 `v0.408.1`。
+
 ## 通用双腿可选场所（2026-12-29，R2）
 
 通用组合不支持 Hyperliquid。自定义的两条腿都可选 Gate、Binance、OKX、Bybit、Lighter 和只读的 Deribit、Aster、Kraken。[合约价差](monitor.md#crossex-交易入口)不再向 CrossEx 导入含 Hyperliquid 的组合。打开旧链接会说明原因，可返回合约价差或主动打开默认组合，不自动换腿或加载委托。

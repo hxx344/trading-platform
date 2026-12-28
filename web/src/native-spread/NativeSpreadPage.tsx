@@ -25,6 +25,7 @@ import {
   nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
+import { nativePairSupported } from '../../../src/live/pepe-units.ts';
 import { nativeSpreadHref } from '../native-pair-route.ts';
 import { NativeTabContext, type NativeTab } from './native-tab-draft.ts';
 import { readAccessDenied } from '../live-resource.ts';
@@ -759,7 +760,9 @@ function Ticket({
   const missingVenues = selectedVenues.filter(venue => !state.venues.includes(venue));
   const missingPageConfigurable = missingVenues.filter(venue => venue !== 'binance' && venue !== 'bybit');
   const missingManagedCex = missingVenues.filter(venue => venue === 'binance' || venue === 'bybit');
-  const unavailable = state.error || (missingVenues.length > 0
+  const pepe = base === 'PEPE' && selectedVenues.includes('binance');
+  const unsupported = !nativePairSupported(form.symbol, form.longVenue, form.shortVenue);
+  const unavailable = state.error || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
     ? (missingVenues.length === 1
       ? `所选方向包含 ${VENUE_NAMES[missingVenues[0]!]}，尚未绑定可用的 ${VENUE_NAMES[missingVenues[0]!]} 账户。`
       : state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' : '所选组合有交易所尚未绑定执行账户。')
@@ -969,7 +972,7 @@ function Ticket({
           </div> : <>
           <NativeSymbolInput
             className="ns-span-all"
-            label="1:1 原生永续合约"
+            label={pepe ? 'PEPE 原生永续合约' : '1:1 原生永续合约'}
             value={form.symbol}
             symbols={availableSymbols}
             placeholder="如 BTCUSDT / INTC"
@@ -999,6 +1002,7 @@ function Ticket({
             </label>
           </div>
           </>}
+          {pepe && !unsupported && <small className="muted ns-span-all">按 PEPE 数量填写。1 份 Binance 1000PEPE = 1,000 PEPE，OKX 张数按当前合约面值换算。</small>}
           {form.mode === 'auto' && <div className="ns-span-all"><Choice label="仓位管理" value={form.sizingMode ?? 'fixed'}
             options={[['fixed', '固定数量'], ['ladder', '金额梯度']] as const} onChange={value => form.funding ? requireFixed() : set('sizingMode', value)} /></div>}
           {form.mode !== 'auto' && <div className="ns-span-all"><Choice label="拆单方式" value={timed ? 'timed' : 'single'}

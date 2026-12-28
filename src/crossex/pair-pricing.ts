@@ -1,4 +1,5 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
+import { pepeHedge } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
@@ -191,7 +192,7 @@ export function estimatePairBatchUsd(
       && quoteCoinOf(pair.legA.symbol) === quoteCoinOf(pair.legB.symbol)
       && pair.legA.side !== pair.legB.side
       && new D(pair.ratio).eq(1);
-    const combined = sameUnderlying1x ? D.max(estA, estB) : estA.plus(estB);
+    const combined = sameUnderlying1x || pepeHedge(pair) ? D.max(estA, estB) : estA.plus(estB);
     const total = Number(combined.toFixed(2));
     return Number.isFinite(total) && total > 0 ? total : null;
   } catch {
@@ -231,6 +232,7 @@ export function computePairPricing(
 ): Pricing {
   const pair = resolvePair(plan);
   const { legA, legB } = pair;
+  const sizes = pepeHedge(pair);
   const { gate: qA, short: qB } = market;
   const opening = plan.action === 'open';
   const makerMode = isMakerMode(plan.mode);
@@ -258,7 +260,7 @@ export function computePairPricing(
 
   const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
   if (modeIssue) result.errors.push(modeIssue);
-  if (hasLighter(pair) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
+  if ((sizes || hasLighter(pair)) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
       qB.symbol !== legB.symbol || qB.venue !== legB.venue)) result.errors.push('盘口与所选合约不匹配');
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
     result.errors.push('原生合约与除息授权不一致');
@@ -340,9 +342,10 @@ export function computePairPricing(
     if (!oppLast) return passiveMaker;
     const hedgeLast = (oppSide === 'SELL' ? down : up)(oppLast, oppTick);
     const hedgeInMaker = hedgeLast.times(fxOpp).div(fxMaker);
+    const comparable = sizes ? (makerLeg === 'A' ? hedgeInMaker.mul(sizes.a).div(sizes.b) : hedgeInMaker.mul(sizes.b).div(sizes.a)) : hedgeInMaker;
     return makerSide === 'BUY'
-      ? (spreadRatio.gt(0) ? D.min(passiveMaker, down(hedgeInMaker.div(spreadRatio), makerTick)) : passiveMaker)
-      : D.max(passiveMaker, up(hedgeInMaker.times(spreadRatio), makerTick));
+      ? (spreadRatio.gt(0) ? D.min(passiveMaker, down(comparable.div(spreadRatio), makerTick)) : passiveMaker)
+      : D.max(passiveMaker, up(comparable.times(spreadRatio), makerTick));
   };
   let preClampedMakerA = passiveMakerA;
   let preClampedMakerB = passiveMakerB;
@@ -546,8 +549,9 @@ export function computePairPricing(
   if (pair.ratioMode === 'qty' && fillA && fillB) {
     const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
     const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
-    const unitAUsd = pxA.times(effFxA);
-    const unitBUsd = pxB.times(effFxB);
+    const unitAUsd = pxA.times(effFxA).div(sizes?.a ?? 1);
+    const unitBUsd = pxB.times(effFxB).div(sizes?.b ?? 1);
+    const matched = sizes ? D.min(nextA.mul(sizes.a), nextB.mul(sizes.b)) : D.min(nextA, nextB);
     const notAUsd = pxA.times(nextA).times(effFxA);
     const notBUsd = pxB.times(nextB).times(effFxB);
     const feeTotal = notAUsd.plus(notBUsd).times(plan.feeBps).div(10_000);
@@ -559,10 +563,10 @@ export function computePairPricing(
       if (!makerMode && spread.lt(plan.spreadBps)) {
         spreadIssue = `当前价差 ${spread.toFixed(2)} bp 低于目标 ${plan.spreadBps} bp`;
       }
-      const gross = sellUnit.minus(buyUnit).times(D.min(nextA, nextB));
+      const gross = sellUnit.minus(buyUnit).times(matched);
       const activeTrade = {
-        gateVwap: pxA.toFixed(8),
-        shortVwap: pxB.toFixed(8),
+        gateVwap: pxA.toFixed(sizes ? 12 : 8),
+        shortVwap: pxB.toFixed(sizes ? 12 : 8),
         spreadBps: spread.toFixed(4),
         gross: gross.toFixed(4),
         fee: feeTotal.toFixed(4),
@@ -573,16 +577,16 @@ export function computePairPricing(
       if (oppFillA && oppFillB) {
         const oppPxA = oppFillA.value.div(nextA);
         const oppPxB = oppFillB.value.div(nextB);
-        const oppUnitA = oppPxA.times(effFxA);
-        const oppUnitB = oppPxB.times(effFxB);
+        const oppUnitA = oppPxA.times(effFxA).div(sizes?.a ?? 1);
+        const oppUnitB = oppPxB.times(effFxB).div(sizes?.b ?? 1);
         const oppSell = sideA === 'BUY' ? oppUnitA : oppUnitB;
         const oppBuy = sideA === 'SELL' ? oppUnitA : oppUnitB;
         const oppSpread = oppSell.minus(oppBuy).times(10_000).div(oppBuy);
         const oppFee = oppFillA.value.times(effFxA).plus(oppFillB.value.times(effFxB)).times(plan.feeBps).div(10_000);
-        const oppGross = oppSell.minus(oppBuy).times(D.min(nextA, nextB));
+        const oppGross = oppSell.minus(oppBuy).times(matched);
         oppTrade = {
-          gateVwap: oppPxA.toFixed(8),
-          shortVwap: oppPxB.toFixed(8),
+          gateVwap: oppPxA.toFixed(sizes ? 12 : 8),
+          shortVwap: oppPxB.toFixed(sizes ? 12 : 8),
           spreadBps: oppSpread.toFixed(4),
           gross: oppGross.toFixed(4),
           fee: oppFee.toFixed(4),

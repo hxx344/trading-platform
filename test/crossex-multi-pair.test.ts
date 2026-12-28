@@ -103,6 +103,91 @@ function accountOf(now: number, extra: Partial<Account> = {}): Account {
   };
 }
 
+test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Maker 保护价使用一致单位', async t => {
+  const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
+  let clock = 1797759445000;
+  const account = accountOf(clock, { leverageBySymbol: { [bn]: '5', [ok]: '5' } });
+  function quote(isBn: boolean): Quote {
+    const mark = isBn ? '0.01' : '0.0000101';
+    const bid = isBn ? '0.0099999' : '0.0000101', ask = isBn ? '0.01' : '0.0000101001';
+    const step = isBn ? '1' : '1000000';
+    const rule = ruleOf({ step, min: step, tick: isBn ? '0.0000001' : '0.0000000001', maxLimit: '1000000000', maxMarket: '1000000000' });
+    const size = isBn ? '5000' : '5000000';
+    return { ...quoteOf(isBn ? 'BINANCE' : 'OKX', isBn ? bn : ok, mark, clock, rule), bid, ask, bids: [[bid, size]], asks: [[ask, size]] };
+  }
+  for (const forward of [true, false]) {
+    const qty = forward ? '2000' : '2000000', other = forward ? '2000000' : '2000';
+    const pair: PairConfig = {
+      id: 'spread', ratioMode: 'qty', ratio: forward ? '1000' : '0.001',
+      legA: { venue: forward ? 'BINANCE' : 'OKX', symbol: forward ? bn : ok, side: 'LONG' },
+      legB: { venue: forward ? 'OKX' : 'BINANCE', symbol: forward ? ok : bn, side: 'SHORT' },
+    };
+    const plan = parsePlan({ action: 'open', mode: 'fok', pair, short: forward ? 'OKX' : 'BINANCE', qty, slice: qty, intervalSec: 60,
+      spreadBps: '-150', slippageBps: '20', capital: '100000', gateLeverage: '5', shortLeverage: '5',
+      legALeverage: '5', legBLeverage: '5', feeBps: '5', dividend: '0' });
+    const market = { gate: quote(forward), short: quote(!forward) };
+    const price = (change: Partial<Plan> = {}) => computePairPricing(market, { ...plan, ...change }, account, {}, clock);
+    const p = price();
+    assert.deepEqual(p.errors, []);
+    assert.deepEqual([p.next, p.nextB, p.step], [qty, other, forward ? '1000' : '1000000']);
+    assert.equal(Number((forward ? p.open : p.close)?.spreadBps), 100);
+    assert.equal(Number((forward ? p.open : p.close)?.gross), 0.2);
+    assert.equal(Number((forward ? p.open : p.close)?.fee), 0.0201);
+    assert.match(price({ qty: forward ? '2100' : '2000100' }).errors.join(), /整数倍/);
+    assert.ok(price({ spreadBps: '101' }).waitForSpread);
+    assert.ok(computePairPricing({ ...market, gate: { ...market.gate, symbol: 'BINANCE_FUTURE_BTC_USDT' } }, plan, account, {}, clock).errors.length);
+    const held = { [pair.legA.symbol]: qty, [pair.legB.symbol]: '-' + other };
+    const closed = computePairPricing(market, { ...plan, action: 'close' }, { ...account, positionsBySymbol: held }, held, clock);
+    assert.deepEqual(closed.errors, []);
+    assert.deepEqual([closed.next, closed.nextB], [qty, other]);
+    for (const makerLeg of ['A', 'B'] as const) {
+      const maker = price({ mode: 'maker', makerLeg, spreadBps: '120' });
+      assert.deepEqual(maker.errors, []);
+      const limit = new D(makerLeg === 'A' ? maker.gateLimit! : maker.shortLimit!);
+      const ref = new D((makerLeg === 'A') === forward ? '0.01' : '0.00001');
+      assert.ok(limit.div(ref).minus(1).abs().lt('0.04'), limit.toFixed());
+      assert.ok(new D(maker.worstBps!).gte(120));
+    }
+    assert.throws(() => parsePlan({ ...plan, pair: { ...pair, ratio: '1000', legB: { ...pair.legB, symbol: 'OKX_FUTURE_ETH_USDT', venue: 'OKX' } } }));
+    if (!forward) continue;
+    for (const makerLeg of ['A', 'B'] as const) {
+      const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-'));
+      const book = openLedger(dir, () => {});
+      t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+      const orders = new Map<string, Order>(), positions: Record<string, string> = { [bn]: '0', [ok]: '0' };
+      book.update(s => {
+        s.binding = { uid: account.uid, fingerprint: 'fp' };
+        s.activePair = pair;
+        s.job = { id: 'job-pepe', plan: { ...plan, mode: 'maker', makerLeg }, status: 'running', message: '',
+          done: '0', batches: 0, nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [] };
+      });
+      const read = async () => ({ gate: quote(true), short: quote(false) });
+      await executePairBatch({
+        book, market: { read, readPair: read },
+        client: guard => ({
+          async account() { return { ...account, at: clock, positionsBySymbol: { ...positions } }; },
+          async history() { return { orders: [], trades: [] }; },
+          async place(intent) {
+            assert.equal(book.state.job?.pending?.text, intent.text);
+            guard!();
+            const id = String(orders.size + 1);
+            const filled = intent.symbol === bn ? '1000' : '1000000';
+            orders.set(intent.text, { ...intent, id, at: clock, filled, average: intent.price, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
+            positions[intent.symbol!] = intent.side === 'BUY' ? filled : '-' + filled;
+            return id;
+          },
+          async lookup(intent) { return orders.get(intent.text) ?? null; },
+          async proveMissing() {}, async setLeverage() {},
+        }),
+        now: () => clock, pause: async ms => { clock += ms; }, stopping: () => false, reads: privateReads(book),
+        async cancelMaker() { assert.fail('替身首单已终态'); },
+      });
+      assert.deepEqual([...orders.values()].map(o => [o.symbol, o.qty]), makerLeg === 'A' ? [[bn, qty], [ok, '1000000']] : [[ok, other], [bn, '1000']], book.state.job!.message);
+      assert.equal(book.state.job!.done, '1000');
+    }
+  }
+});
+
 test('nyse-calendar 精确处理夏令时、2026-12-24 半日市 13:00 ET 与圣诞节休市', () => {
   const summer = nyseMarketCloseInfo(Date.parse('2026-07-01T18:00:00Z')); // 14:00 EDT
   assert.equal(summer.nyDate, '2026-07-01');

@@ -350,6 +350,41 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
   }
 });
 
+test('PEPE 详情按每币价、基础币数量与真实名义金额显示两侧深度，面值未知时不展示份数', async () => {
+  const now = bn.NOW;
+  const fake = new bn.FakeBinance();
+  const raw = '1000PEPEUSDT';
+  fake.info = [bn.symbolInfo({ symbol: raw, contractType: 'PERPETUAL', underlyingType: 'COIN',
+    underlyingSubType: ['Meme'], deliveryDate: 4_133_404_800_000 })];
+  fake.positions = [{ symbol: raw, positionSide: 'BOTH', marginAsset: 'USDT', positionAmt: '2000', markPrice: '0.01' }];
+  const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fake.fetch, now: () => now });
+  const fakeOk = new ok.FakeOkx();
+  fakeOk.instruments = [ok.instrumentRow('PEPE-USDT-SWAP', { ctValCcy: 'PEPE', instCategory: '1', ruleType: 'normal', expTime: '', ctVal: '10000000', lotSz: '0.1', minSz: '0.1', tickSz: '0.0000000001' })];
+  const okConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: fakeOk.fetch, now: () => now });
+  const read = (known: boolean) => createNativeSpreadDetails({
+    fetchImpl: async url => {
+      const u = new URL(String(url));
+      if (u.searchParams.get('symbol') === raw) {
+        if (u.pathname === '/fapi/v1/depth') return json({ E: now, bids: [['0.0099999', '3000']], asks: [['0.01', '2000']] });
+        if (u.pathname === '/fapi/v1/premiumIndex') return json({ symbol: raw, markPrice: '0.01', indexPrice: '0.0099999', time: now });
+      }
+      if (u.pathname === '/api/v5/market/books' && u.searchParams.get('instId') === 'PEPE-USDT-SWAP') {
+        return json({ code: '0', data: [{ ts: String(now), bids: [['0.0000101', '0.2']], asks: [['0.0000102', '0.3']] }] });
+      }
+      return json({}, 404);
+    },
+    variationalFetch: async () => { throw new Error('unexpected'); },
+    variationalSession: { tradingCredentials: () => { throw new Error('unexpected'); } },
+    connectors: known ? [bnConn, okConn] : [okConn], accounts: () => [bn.binding()], now: () => now,
+  })({ symbol: 'PEPEUSDT', longVenue: 'binance', shortVenue: 'okx' });
+  const { long, short } = await read(true);
+  assert.deepEqual([long.ask, long.markPrice, long.indexPrice], ['0.00001', '0.00001', '0.0000099999']);
+  assert.deepEqual([long.topAsks[0]?.quantity, long.topAsks[0]?.notionalUsd], ['2000000', '20']);
+  assert.deepEqual([short.topBids[0]?.quantity, short.topBids[0]?.notionalUsd], ['2000000', '20.2'], short.warnings.join(' / '));
+  assert.equal(long.position?.quantity, '2000000');
+  assert.equal((await read(false)).long.topAsks.length, 0);
+});
+
 test('跨所详情：OKX 盘口按 ctVal 精确换算基础币深度，缺少合约面值时降级不误算 (L208)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-okx-'));
   const now = Date.UTC(2026, 11, 2, 6, 0, 0);

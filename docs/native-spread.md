@@ -1,5 +1,13 @@
 # 合约价差原生跨所套利
 
+## PEPE 交易单位（2026-12-29，R3）
+
+稳定资金费排行和价差榜可双向带入 Binance `1000PEPEUSDT` 与 OKX `PEPE-USDT-SWAP`。原生表单的数量以 PEPE 计，价格以 USDT/PEPE 计。点击只预填方向与合约，仍须重新预览和确认。
+
+- `src/live/{native-symbols,binance,public-books}.ts`、`src/native-spread/{details,execution-depth,funding,funding-guard}.ts`、`src/dual-leg/pushed-books.ts` 与原生导入表单核对代码、面值、价格和数量。Binance 订单、原号成交和执行盘口保留原生份数，执行器按面值 1000 换算。OKX 按在售目录面值和步长换算。已归一的监控数据和资金费率不再缩放。
+- `src/service/l205-arbiter.ts`、原生持仓配对、执行运行时及 ADL 守卫核对同账户占用与手动底仓。既有 Binance 手动标记保留原合约和原数量单位，不迁库。身份不一致、行情过期、数量不符或深度不足时拦截，回报未核清仍按原号核查，禁止重发。
+- 其他倍率合约、账户授权、资金费排名算法及杠杆策略不变。回滚前停止相关规则，按原号核清委托并结清持仓、残腿和保护任务，保留账本和配置回到 `v0.408.1`。旧版不支持此组合。
+
 ## 配对分时加仓、挂单首腿与已结算费率（2026-12-29，R3）
 
 - **操作与数量**　从配对表带入加仓，默认单次，可改为分时。多空方向与原账户保持锁定。每腿计划总量、每批上限、额度及成交进度只计新增量。预览、确认与规则进度分开标明底仓、增量、首批和加完后的目标。单次及分时加仓均可选择支持只挂单的多腿或空腿作首腿。另一腿只对冲已确认的净成交。
@@ -201,7 +209,7 @@
   - **Bybit**：仅放行 `symbolType`（大小写不敏感）为 `stock`/`etf`、`Boolean(marketRegion)`、`underlyingTicker === verifiedEquityUnderlyingOf('bybit', symbol)`、`!isPreListing`、`deliveryTime === '0'` 且 `verifiedEquityBase('bybit', symbol) === base` 的 1:1 合约；`AMDSTOCKUSDT`、`BRKBUSDT`、`xstocks`/`mstocks` 继续拒绝。
   - **OKX**：仅放行 `instCategory === '3'`、`ruleType === 'normal'`、无交割时间、`Number(ctMult) === 1` 且 `verifiedEquityBase('okx', instId) === base` 的合约（按 `ctVal * ctMult` 换算标的数量，支持非 1 面值如 `0.1`），`instCategory === '4'` 与 `pre_market` 继续拒绝。
   - **Variational**：仅放行 `contract_type === 'perpetual'` 且 `knownEquityTickerOf(base) === base` 的 `equity`/`etf` 标的（映射 `perpetual_rwa_future` + `kind: 'equity' | 'etf'`）；优先采用 WS `/prices` 实测 `confirmedKey` 确认的 `confirmedRwaKind`（解决如 `SPCX` 名称似 ETF 但 OLP 实为 `kind: 'equity'` 的分类差异），若缺省并在 OLP 询价遇到非拒签/非拦截 `400`/`404`/`422` 时对 `equity <-> etf` 做**单次重试**并写入有界 `rwaKindCache`（上限 256，绝不跨 `perpetual_rwa_future <-> perpetual_future`）；传输层 `scripts/variational-request.py` 与 `src/monitor/variational-transport.ts` 同步允许 `kind: 'etf'`；L084 `reduceOnly` 平仓从执行器 `PlaceOptions.expectedAssetClass`（`order/query` 同步传入）明确锁定资产类别、统计缓存暂不可用时不阻断平仓，仅在未传 `expectedAssetClass` 的冷启动旧记录上允许同名加密/股票安全回退；`account()` 与 `query()`（L212）均兼容 `perpetual_rwa_future` 与省略 `kind` 的已核对 RWA 持仓并校验 `statsCache` TTL。
-- 界面建议列表保留 BTC、ETH、SOL、XRP、DOGE、ADA、AVAX、LINK、LTC、BCH、DOT、SUI；继续严格排除专用合约（`CL`、`BZ`、`SKHY`、`SKHYNIX`、`XAU`、`ANT`）、`USDT` 本身、倍数代币（`1000PEPE` 等）、非 1:1 股票别名（`AMDSTOCKUSDT`/`BRKBUSDT`/`QNTXUSDT` 等）、未核对股票、商品/外汇/指数、`swap`/`perpetual_cfd`、盘前与下架中合约；不修改 SQLite 表结构，旧版本 `v0.143.0` 仍兼容读取历史库。两腿按相同的基础币数量换算各所下单数量；当一边为 Variational（USDC 结算）对另一边 CEX（USDT 结算）时，界面与详情明确提示 `跨币结算` 保证金与计价币种差异（不做自动汇率换算）。每次预览核对交易目录、两腿盘口与账户。倍数代币、非 1:1 股票别名、自动划转和杠杆变更另行评估。
+- 界面建议列表保留 BTC、ETH、SOL、XRP、DOGE、ADA、AVAX、LINK、LTC、BCH、DOT、SUI；继续严格排除专用合约（`CL`、`BZ`、`SKHY`、`SKHYNIX`、`XAU`、`ANT`）、`USDT` 本身、直接输入的倍数代码（`1000PEPE` 等，已核对的 Binance 与 OKX 组合统一输入 `PEPE`）、非 1:1 股票别名（`AMDSTOCKUSDT`/`BRKBUSDT`/`QNTXUSDT` 等）、未核对股票、商品/外汇/指数、`swap`/`perpetual_cfd`、盘前与下架中合约；不修改 SQLite 表结构，旧版本 `v0.143.0` 仍兼容读取历史库。两腿按相同的基础币数量换算各所下单数量；当一边为 Variational（USDC 结算）对另一边 CEX（USDT 结算）时，界面与详情明确提示 `跨币结算` 保证金与计价币种差异（不做自动汇率换算）。每次预览核对交易目录、两腿盘口与账户。其他倍数代币、非 1:1 股票别名、自动划转和杠杆变更另行评估。
 
 Variational（`variational`）的实盘连接器与双边详情优先复用筛选器的目录数据。各自回退到公开 `/metadata/v2/stats` 时，与筛选器使用同一解析器读取资产类别、标记价和结算周期。可交易性仍由原生跨所业务与连接器核对，认证询价沿用共享的 `VariationalSession`。[Var 公共行情解析](../src/vendor/variational-stats.ts)
 

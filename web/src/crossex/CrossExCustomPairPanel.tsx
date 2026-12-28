@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
 import { ArrowLeftRight, RefreshCw } from 'lucide-react';
 import {
   PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, parseSymbolInfo, samePair, VENUE_SHORT_NAME,
@@ -147,7 +148,8 @@ export function CrossExCustomPairPanel({
       setCustomErr('两条腿不能选择完全相同的合约');
       return;
     }
-    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || Number(cleanRatio) > PAIR_RATIO_MAX) {
+    if (!/^\d{1,6}(?:\.\d{1,6})?$/.test(cleanRatio) || Number(cleanRatio) <= 0 || (Number(cleanRatio) > PAIR_RATIO_MAX
+      && !pepeHedge({ legA: { ...legA, venue: legA.venue }, legB: { ...legB, venue: legB.venue }, ratioMode, ratio: String(Number(cleanRatio)) }))) {
       setCustomErr(`配比须为 0 至 ${PAIR_RATIO_MAX} 之间的正数`);
       return;
     }

@@ -134,7 +134,7 @@ export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b,
   const { reverse, history } = pair;
   const raw = !history;
   useEffect(() => {
-    const next = recordSpread({ ...trailRef.current, ...seenRef.current }, a, b, reverse, raw, paused);
+    const next = recordSpread({ ...trailRef.current, ...seenRef.current }, a, b, reverse, raw, paused, history);
     seenRef.current = { seenA: next.seenA, seenB: next.seenB };
     setTrail(previous => {
       if (next.rows === previous.rows && next.gap === previous.gap && sameSpreadPoint(next.last, previous.last)) {
@@ -144,11 +144,11 @@ export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b,
       trailRef.current = updated;
       return updated;
     });
-  }, [a, b, paused, reverse, raw]);
+  }, [a, b, paused, reverse, raw, history]);
   const [first, second] = reverse ? [pair.b, pair.a] : [pair.a, pair.b];
   const unit = byPrice || raw ? first.quote : 'bp';
   const label = raw ? VENUE[first.venue] + ' ' + first.base + ' − ' + VENUE[second.venue] + ' ' + second.base
-    : first.base + ' · 多 ' + VENUE[first.venue] + ' / 空 ' + VENUE[second.venue];
+    : (history?.base === 'PEPE' ? 'PEPE' : first.base) + ' · 多 ' + VENUE[first.venue] + ' / 空 ' + VENUE[second.venue];
   const latest = trail.last;
   const seenA = Math.max(seenRef.current.seenA ?? 0, a?.at ?? 0);
   const seenB = Math.max(seenRef.current.seenB ?? 0, b?.at ?? 0);

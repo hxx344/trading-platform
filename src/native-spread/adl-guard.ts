@@ -8,6 +8,7 @@ import { matchesNativePositionSize, maskAccountId, type NativeReadSlot, type Nat
 import { nativeAdlRecoveryFinished, openNativeAdlRows } from '../legs/native-adl-claims.ts';
 import { WriterLostError } from '../legs/executor.ts';
 import { hyperliquidPriceValid, hyperliquidTick } from '../live/hyperliquid-market.ts';
+import { manualBaseQuantity, nativePairSupported } from '../live/pepe-units.ts';
 import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair, type NativePair } from '../native-contracts.ts';
 import { evaluateSettlementCloseFreeze } from './funding-guard.ts';
@@ -95,7 +96,7 @@ export function classifyExternalAdlEvent(input: ExternalAdlSignalInput): Externa
     tagMatched: false,
     profitable: false,
   };
-  if (!isNativeSymbol(input.symbol) || input.shortVenue === input.longVenue) {
+  if (!isNativeSymbol(input.symbol) || input.shortVenue === input.longVenue || !nativePairSupported(input.symbol, input.longVenue, input.shortVenue)) {
     return { ...zero, excludedBy: 'invalid_pair' };
   }
   if (input.hasLocalInFlightJob || input.hasLocalSymbolLock) {
@@ -922,7 +923,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     for (const row of rows) {
       if (!symbols.has(row.venue_symbol)) continue;
       if (cmp(row.quantity, '0') < 0) throw new Error('手动底仓保护量无效');
-      total = add(total, row.quantity);
+      total = add(total, manualBaseQuantity(venue, row.venue_symbol, row.quantity));
     }
     return total;
   }
@@ -1700,6 +1701,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const long = rows.find(l => l.row.side === 'long'), short = rows.find(l => l.row.side === 'short');
       if (rows.length !== 2 || !long || !short || long.binding.venue === short.binding.venue) continue;
       const longVenue = long.binding.venue, shortVenue = short.binding.venue;
+      if (!nativePairSupported(symbol, longVenue, shortVenue)) continue;
       candidates.set(pairKeyOf(symbol, longVenue, shortVenue), { symbol, longVenue, shortVenue });
     }
     const open = listOpenIncidents();

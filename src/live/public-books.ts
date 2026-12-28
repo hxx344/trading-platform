@@ -1,5 +1,6 @@
 import { VenueError } from '../connector.ts';
 import { isBookSymbol, parseQuote, type CexVenue, type Quote, type Venue } from '../contracts.ts';
+import { binanceSymbol, PEPE_SYMBOL, perPepe } from './pepe-units.ts';
 import { cmp } from '../decimal.ts';
 import { exchange, type FetchLike } from './http.ts';
 import { okxInstrumentId } from './instrument-ids.ts';
@@ -30,7 +31,7 @@ export async function readPublicBook(
   const okxInstId = venue === 'okx' ? okxInstrumentId(symbol, true) : null;
   const symbolAllowed = options?.allowExtraSymbol ? SAFE_SYMBOL.test(symbol) : isBookSymbol(venue, symbol);
   if (!symbolAllowed || (venue === 'okx' && !okxInstId)) throw new VenueError('read-failed', `${symbol} 不在可读合约内`);
-  const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?' + new URLSearchParams({ symbol, limit: '5' })
+  const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?' + new URLSearchParams({ symbol: binanceSymbol(symbol), limit: '5' })
     : venue === 'bybit' ? 'https://api.bybit.com/v5/market/orderbook?' + new URLSearchParams({ category: 'linear', symbol, limit: '1' })
     : 'https://www.okx.com/api/v5/market/books?' + new URLSearchParams({ instId: okxInstId!, sz: '1' });
   const reply = await exchange(fetchImpl, timeoutMs, { method: 'GET', url, maxBytes: 16_384 }, { signal });
@@ -57,6 +58,11 @@ export async function readPublicBook(
       };
       bid = parseSide(value.bids, '买盘', true);
       ask = parseSide(value.asks, '卖盘', false);
+      if (symbol === PEPE_SYMBOL) {
+        if (value.s !== undefined && value.s !== binanceSymbol(symbol)) throw new ShapeError('Binance 盘口合约与请求不一致');
+        bid = perPepe(bid);
+        ask = perPepe(ask);
+      }
       sourceTime = millis(value.E ?? value.T, '盘口时间');
     } else {
       const bybit = venue === 'bybit';

@@ -1,3 +1,4 @@
+import { BINANCE_PEPE } from './pepe-units.ts';
 import { verifiedEquityTicker, verifiedEquityUnderlying } from '../vendor/perpetual-equities.mjs';
 import {
   EXCLUDED_NATIVE_BASES, isDynamicNativeSymbol, isNativeBase, isNativeSymbol,
@@ -10,6 +11,7 @@ export {
 };
 export function nativeVenueSymbol(venue: string, baseOrSymbol: string): string {
   const base = baseOrSymbol.endsWith('USDT') && baseOrSymbol.length > 4 ? baseOrSymbol.slice(0, -4) : baseOrSymbol;
+  if (venue === 'binance' && base === 'PEPE') return BINANCE_PEPE;
   if (venue === 'variational' || venue === 'lighter' || venue === 'rh-lighter') return base;
   // Hyperliquid：主盘合约名就是标的；已核对的 HIP-3 股票 / ETF 合约在 io 盘，名为 io:<标的>。
   if (venue === 'hyperliquid') return verifiedEquityTicker('entropy', `io:${base}`) === base ? `io:${base}` : base;

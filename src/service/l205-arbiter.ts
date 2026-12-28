@@ -377,6 +377,7 @@ export function normalizeL205Symbol(rawSymbol: string, venue?: string): string {
   }
   const noSuffix = unprefixed.replace(/(?:[-_/](?:SWAP|PERP|FUTURE))+$/, '');
   const v = venue ? normalizeL205Venue(venue) : '';
+  if ((v === 'binance' || (!v && trimmed.startsWith('BINANCE_FUTURE_'))) && /^1000PEPE(?:[-_/]?USDT)?$/.test(noSuffix)) return 'PEPEUSDT';
   const sepMatch = /^([A-Z0-9]+)[-_/](USDT|USDC|USD)$/.exec(noSuffix);
   if (sepMatch) {
     const [, base, quote] = sepMatch;

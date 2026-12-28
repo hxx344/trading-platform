@@ -5,7 +5,9 @@ import { tabHref } from '../src/workspace-nav.ts';
 import { comparableSymbols, entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
 import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
 import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
-import { isTradingPair, parseSymbolInfo } from '../../src/crossex/pair.ts';
+import { prepareNativeSpreadImport } from '../src/native-spread/native-spread-form.ts';
+import { spreadPair, recordSpread } from '../src/crossex/spread-series.ts';
+import { isTradingPair, parsePairConfig, parseSymbolInfo } from '../../src/crossex/pair.ts';
 import { crossExContract } from '../../src/crossex/entry-identity.ts';
 import { quoteIsFresh } from '../../src/vendor/perpetual-spreads.ts';
 import { discoverMarkets, parseMessage } from '../../src/vendor/perpetual-exchanges.mjs';
@@ -34,6 +36,56 @@ function streamQuote(market, ...messages) {
   }
   return quote;
 }
+
+test('PEPE 排行从真实目录格式和行情帧双向带入两种预填，禁止错倍率、过期和目录缺失', async () => {
+  const s = '1000PEPEUSDT', instId = 'PEPE-USDT-SWAP', settle = now + 3_600_000;
+  const [binance] = await discoverMarkets('binance', { now, fetchImpl: async url => Response.json(url.endsWith('fundingInfo') ? [] : {
+    symbols: [{ symbol: s, baseAsset: '1000PEPE', status: 'TRADING', contractType: 'PERPETUAL', quoteAsset: 'USDT',
+      marginAsset: 'USDT', underlyingType: 'COIN', underlyingSubType: ['Meme'], deliveryDate: 4133404800000 }],
+  }) });
+  const [okx] = await discoverMarkets('okx', { now, fetchImpl: async () => Response.json({ code: '0', data: [{
+    instId, state: 'live', instType: 'SWAP', ctType: 'linear', settleCcy: 'USDT', ctValCcy: 'PEPE', ctVal: '10000000',
+    ctMult: '1', instCategory: '1', ruleType: 'normal', expTime: '',
+  }] }) });
+  const bn = streamQuote(binance,
+    { e: 'bookTicker', s, b: '0.0099999', a: '0.01', B: '2500', A: '2000', T: now },
+    { e: 'markPriceUpdate', s, E: now, p: '0.01', r: '0.00001', T: settle });
+  const ok = streamQuote(okx,
+    { arg: { channel: 'tickers' }, data: [{ instId, bidPx: '0.0000101', askPx: '0.0000102', bidSz: '0.2', askSz: '1', ts: now }] },
+    { arg: { channel: 'funding-rate' }, data: [{ instId, fundingTime: settle, nextFundingTime: settle + 28_800_000, fundingRate: '0.0001', ts: now }] });
+  assert.deepEqual([bn.ask, bn.askSize, ok.bidSize], [0.00001, 2000000, 2000000]);
+  const opts = { ...options, connected: true, opportunityKind: 'funding' };
+  for (const [long, short, ratio] of [[bn, ok, '1000'], [ok, bn, '0.001']]) {
+    const selected = { long, short, base: 'PEPE' };
+    const native = prepareNativeSpreadImport(selected, opts);
+    assert.equal(native.href, '#/native-spread/PEPEUSDT/' + long.exchange + '/' + short.exchange, native.reason);
+    const link = prepareCrossExImport(selected, opts);
+    assert.ok(link.href, link.reason);
+    const legs = entrySymbols(parseRoute(link.href).contracts);
+    assert.deepEqual(legs.map(l => l.base), [long.rawBase, short.rawBase]);
+    const items = legs.map(leg => ({ ...leg, supportCross: true }));
+    const pair = resolveEntry(legs, live(items));
+    assert.deepEqual([pair.legA.side, pair.legB.side, pair.ratioMode, pair.ratio], ['LONG', 'SHORT', 'qty', ratio]);
+    assert.equal(entryDraft(pair).amount, '');
+    assert.deepEqual(parsePairConfig(pair), pair);
+    assert.throws(() => resolveEntry(legs, live(items.slice(1))));
+    assert.throws(() => resolveEntry(legs, live([items[0], ...items])));
+    assert.throws(() => resolveEntry(legs, live([{ ...items[0], supportCross: false }, items[1]])));
+    assert.throws(() => parsePairConfig({ ...pair, ratio: '1' }));
+    const { history, reverse } = spreadPair(pair);
+    const book = q => ({ at: now, bids: [[String(q.bid * q.multiplier), '1']], asks: [[String(q.ask * q.multiplier), '1']] });
+    const point = recordSpread({ gap: true, rows: [] }, book(long), book(short), reverse, false, false, history).last;
+    assert.ok(Math.abs(point.open - (short.bid / long.ask - 1) * 10000) < 1e-6);
+    assert.equal(history.base, 'PEPE');
+  }
+  for (const change of [{ symbol: 'PEPEUSDT' }, { symbol: 'PEPEUSDT', rawBase: 'PEPE', multiplier: 1 }, { multiplier: 1 }, { rawBase: 'PEPE' }, { rawBase: undefined }, { identityVerified: false }, { assetClass: 'equity' },
+    { settlementCurrency: 'USDC' }, { delisting: true }, { reduceOnly: true }, { bidAskAt: now - 11000 }, { fundingAt: now - 301000 }]) {
+    const selected = { base: 'PEPE', long: { ...bn, ...change }, short: ok };
+    assert.ok(prepareNativeSpreadImport(selected, opts).reason, JSON.stringify(change));
+    assert.ok(prepareCrossExImport(selected, opts).reason, JSON.stringify(change));
+  }
+  assert.equal(entrySymbols('BINANCE_FUTURE_1000PEPE_USDT/OKX_FUTURE_SHIB_USDT'), null);
+});
 
 test('Hyperliquid 主盘保留独立报价与估值身份，价差和资金费均不能双向带入 CrossEx', async () => {
   const names = ['PUMP', 'INIT', 'BTC', 'HYPE', 'PURR', 'kPEPE', 'xyz:INIT'];

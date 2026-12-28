@@ -1,5 +1,6 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
+import { pepeHedge } from './pepe.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
@@ -1417,7 +1418,9 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       throw conflict('自动补齐时原批次配比已变化');
     }
     if (pair.ratioMode === 'qty' && lead.side !== other.side) {
-      const anchor = new D(first.average ?? first.price).times(leadFx).div(fx);
+      const sizes = pepeHedge(pair);
+      const original = new D(first.average ?? first.price).times(leadFx).div(fx);
+      const anchor = sizes ? (aFirst ? original.mul(sizes.b).div(sizes.a) : original.mul(sizes.a).div(sizes.b)) : original;
       const ratio = new D(1).plus(new D(plan.spreadBps).div(10_000));
       if (!anchor.gt(0) || !ratio.gt(0)) throw conflict('首腿成交价或价差无效');
       limit = buy ? D.min(limit, down(anchor.div(ratio), rule.tick)) : D.max(limit, up(anchor.times(ratio), rule.tick));

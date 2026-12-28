@@ -1,5 +1,6 @@
 import { UUID, text, VENUES, decimalField, exactKeys, integer, isObject, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
 import { cmp, fromUnits, units } from './decimal.ts';
+import { nativePairSupported } from './live/pepe-units.ts';
 import { isNativeSymbol } from './live/native-symbols.ts';
 
 export interface NativePair { symbol: string; longVenue: Venue; shortVenue: Venue }
@@ -100,6 +101,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   if (typeof row.symbol !== 'string' || !isNativeSymbol(row.symbol)) return reject('invalid_value', '原生 USDT 永续合约无效');
   const symbol = row.symbol;
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所'), shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
+  if (!nativePairSupported(symbol, longVenue, shortVenue)) reject('invalid_value', 'Binance 1000PEPE 仅支持与 OKX PEPE 配对');
   if (longVenue === shortVenue) reject('same_venue', '多空两腿须选择不同交易所');
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
   if (row.firstLegMaker !== undefined && typeof row.firstLegMaker !== 'boolean') {

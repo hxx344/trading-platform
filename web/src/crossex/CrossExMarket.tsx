@@ -4,6 +4,7 @@ import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
 import { comparableSymbols } from './crossex-entry.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
@@ -85,9 +86,10 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const showRpiB = !isLegacy && legAVenue !== 'GATE' && legBVenue === 'GATE' && market.short.rule?.supportRpi !== false;
   const showRpiCol = showRpiA || showRpiB;
   const legBQty = nextB ?? next;
+  const sizes = useMemo(() => pair && pepeHedge(pair), [pair]);
   const { ordinary, reference, short: other, regular, inclusive, fee, pnl } = useMemo(
-    () => compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next),
-    [gate.book, rpi.book, hedge.book, next, feeBps, legBQty, showRpiB],
+    () => compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0', legBQty, showRpiB ? legBQty : next, sizes),
+    [gate.book, rpi.book, hedge.book, next, feeBps, legBQty, showRpiB, sizes],
   );
   const selected = useMemo(() => (isLegacy || !pair ? legacyKoruPair(short) : pair), [isLegacy, pair, short]);
   const selectedTrend = useMemo(() => spreadPair(selected), [selected]);
@@ -116,7 +118,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const currency = isLegacy || !pair ? 'USDT' : quoteCoinOf(pair.legA.symbol);
   const mixed = Boolean(!isLegacy && pair && (!currency || currency !== quoteCoinOf(pair.legB.symbol)));
   const showSpreadRows = isLegacy || (!marketOnly && !mixed && Boolean(
-    pair && comparableSymbols(symA, symB) && pair.ratioMode === 'qty' && Number(pair.ratio) === 1
+    pair && pair.ratioMode === 'qty' && (sizes || (comparableSymbols(symA, symB) && Number(pair.ratio) === 1 && a.unit === b.unit))
     && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
   ));
   const skew = showSpreadRows && (regular.skew || (showRpiA && inclusive.skew));
@@ -127,8 +129,8 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   // 不用一档价格替代深度不足或已过期的批量试算。
   const bbo = emptyAmount && !preview;
   const topReady = bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
-  const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0]) : undefined;
-  const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0]) : undefined;
+  const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0], sizes?.b, sizes?.a) : undefined;
+  const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0], sizes?.a, sizes?.b) : undefined;
   // 分市场与主盘可能同名，不能用主盘小时线指代带前缀的合约。
   const mainBooks = [market.gate, market.short].every(q => q.venue !== 'HYPERLIQUID' ||
     (q.bookSpec?.native === baseCoinOf(q.symbol ?? '') && q.bookSpec.at <= time + 1000 && time - q.bookSpec.at < 30_000));
@@ -161,8 +163,9 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     </div>}
     {marketOnly && cards}
     <div className="panel-body">
+      {sizes && <small className="muted">1 份 Binance 1000PEPE = 1,000 PEPE。盘口和委托使用各腿原单位，价差按每 PEPE 计算。</small>}
       {!marketOnly && !bbo && <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} {a.unit}{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} ${b.unit}` : ''}</b>
-        <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : '同量'}）` : ''}</span></div>}
+        <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : sizes ? '数量' : '同量'}）` : ''}</span></div>}
       <div className="table-wrap">
         <table className="cx-compare cx-depth" aria-label="双腿盘口对照">
           <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit, rest }) =>
@@ -181,7 +184,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
             {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
               <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
                 {columns.map(({ name, depth, qty }) => <td key={name}>
-                  {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
+                  {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], sizes ? 12 : 6)}
                 </td>)}
               </tr>)}
             {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>

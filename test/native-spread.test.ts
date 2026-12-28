@@ -16,6 +16,10 @@ import { SimulatedVenue } from '../src/sim-venue.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import { meetsThreshold, parseNativeTicket, spreadPercent, type NativeTicket } from '../src/native-contracts.ts';
+import { manualBaseQuantity, manualStoredQuantity } from '../src/live/pepe-units.ts';
+import { consumeLevels, depthFrame } from '../src/native-spread/execution-depth.ts';
+import { fundingSignal, type FundingQuoteRow } from '../src/native-spread/funding-guard.ts';
+import { normalizeL205Symbol } from '../src/service/l205-arbiter.ts';
 import { NATIVE_MANUAL_REFRESH_MIN_MS, createNativePortfolio, summarizeNativePortfolio, type NativeAccountPortfolioView } from '../src/dual-leg/native-portfolio.ts';
 import { isDedicatedCommodityBase, isDynamicNativeSymbol, isKnownEquityTicker, knownEquityTickerOf, normalizeNativeSymbol, verifiedEquityBase } from '../src/live/native-symbols.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
@@ -1585,6 +1589,85 @@ test('开平阈值用盘口两侧和精确十进制，等号触发', () => {
   assert.equal(meetsThreshold('close', books, '2.02'), true);
   assert.equal(meetsThreshold('close', books, '2.019999999999999999'), false);
 });
+
+test('PEPE 深度按每币价和原生份数扫单，资金费与账户锁使用确切的两腿身份', () => {
+  const symbol = 'PEPEUSDT', now = Date.now();
+  const bids = [['0.0099999', '2000']], asks = [['0.01', '2000']];
+  const ws = { s: '1000PEPEUSDT', e: 'depthUpdate', E: now, u: 201, b: bids, a: asks };
+  for (const frame of [depthFrame('binance', symbol, ws, true),
+    depthFrame('binance', symbol, { lastUpdateId: 202, E: now, bids, asks }, false)]) {
+    assert.ok(frame);
+    assert.deepEqual(consumeLevels(frame.asks, '2000'), { worst: '0.00001', vwap: '0.00001' });
+    assert.equal(consumeLevels(frame.bids, '1').worst, '0.0000099999');
+    assert.throws(() => consumeLevels(frame.asks, '2001'));
+  }
+  assert.throws(() => depthFrame('binance', symbol, { ...ws, s: symbol }, true));
+  const pair = { symbol, longVenue: 'binance', shortVenue: 'okx' } as const;
+  const read = (exchange: string, raw: string): FundingQuoteRow => {
+    const bn = exchange === 'binance';
+    assert.equal(raw, bn ? '1000PEPEUSDT' : 'PEPE-USDT-SWAP');
+    return { exchange, symbol: raw, base: 'PEPE', rawBase: bn ? '1000PEPE' : 'PEPE', multiplier: bn ? 1000 : 1,
+      assetClass: 'crypto', quoteCurrency: 'USDT', historyIdentity: raw, fundingAt: now, bidAskAt: now,
+      fundingRate: bn ? 0.0001 : 0.0002, nextFundingAt: now + 3_000, fundingIntervalHours: 8 };
+  };
+  assert.ok(Math.abs(fundingSignal(pair, read, now)!.gapPct - 10.95) < 1e-8);
+  assert.equal(fundingSignal(pair, (v, s) => ({ ...read(v, s), multiplier: 1 }), now), null);
+  assert.equal(fundingSignal(pair, read, now + 121_000), null);
+  assert.equal(normalizeL205Symbol('1000PEPEUSDT', 'binance'), symbol);
+  assert.equal(normalizeL205Symbol('BINANCE_FUTURE_1000PEPE_USDT'), symbol);
+  assert.notEqual(normalizeL205Symbol('1000PEPEUSDT', 'bybit'), symbol);
+});
+
+test('PEPE 旧手动仓仍以 1000PEPE 落库，汇总只配对手动底仓之外的 PEPE', () => {
+  const accounts = (['binance', 'okx'] as const).map((venue): NativeAccountPortfolioView => {
+    const bn = venue === 'binance';
+    return {
+      venue, accountId: '***1001', accountMode: 'standard',
+      balance: { data: null, receivedAt: null, failedAt: null, error: null },
+      positions: { data: [{
+        symbol: 'PEPEUSDT', venueSymbol: bn ? '1000PEPEUSDT' : 'PEPE-USDT-SWAP', side: bn ? 'long' : 'short',
+        quantity: '2000000', contracts: bn ? '2000' : '0.2', contractSize: bn ? '1000' : '10000000',
+        entryPrice: '0.00001', markPrice: '0.00001', notional: '20', unrealizedPnl: '0', quoteCurrency: 'USDT', marginMode: null,
+      }], receivedAt: 1, failedAt: null, error: null },
+    };
+  });
+  const key = 'binance:***1001:1000PEPEUSDT:long:';
+  const view = (old: string) => summarizeNativePortfolio(accounts, [], ['binance', 'okx'], 1, undefined, 1,
+    new Map([[key, manualBaseQuantity('binance', '1000PEPEUSDT', old)]]));
+  assert.equal(view('2000').pairs.length, 0);
+  assert.equal(view('2000').summary.manualCount, 1);
+  assert.equal(view('1000').pairs[0]!.matchedQuantity, '1000000');
+  assert.equal(manualStoredQuantity('binance', '1000PEPEUSDT', '1500000'), '1500');
+  assert.equal(manualStoredQuantity('okx', 'PEPE-USDT-SWAP', '1500000'), '1500000');
+});
+
+test('PEPE 两腿按面值开平，禁止不符合共同步长的数量和错配场所', () => fixture(async h => {
+  h.ex.close();
+  const now = () => h.clock.now;
+  const okx = new SimulatedVenue('okx', now);
+  const symbol = 'PEPEUSDT';
+  const rules = { symbol, kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, tickSize: '0.0000000001',
+    maxQuantity: '10000000', maxMarketQuantity: '10000000', minNotional: '5', catalogVersion: 'v1', assetClass: 'crypto' as const };
+  h.binance.listInstrument({ ...rules, supportsFok: true, contractSize: '1000', quantityStep: '1', minQuantity: '1' }, { bid: '0.0000099999', ask: '0.00001' });
+  okx.listInstrument({ ...rules, contractSize: '10000000', quantityStep: '0.1', minQuantity: '0.1' }, { bid: '0.0000101', ask: '0.0000101001' });
+  h.binance.setPositionMode(SIM_ACCOUNTS.binance, symbol, 'one-way');
+  okx.openAccount('OK123', { [symbol]: 'one-way' });
+  h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, okx], now, nativeRules: createNativeRules });
+  assert.equal(h.ex.acquire(), true);
+  h.ex.registerAccount({ ...ok.binding({ accountId: 'OK123' }), environment: 'simulated' });
+  const ticket: NativeTicket = { ...manual, symbol, shortVenue: 'okx', quantity: '2000000' };
+  await assert.rejects(h.ex.nativePreview({ ...ticket, quantity: '2001000' }, SESSION));
+  await assert.rejects(h.ex.nativePreview({ ...ticket, shortVenue: 'bybit' }, SESSION));
+  assert.equal(h.binance.arrived.place + okx.arrived.place, 0);
+  for (const action of ['open', 'close'] as const) {
+    const preview = await h.ex.nativePreview({ ...ticket, action }, SESSION);
+    const jobId = h.ex.confirm(confirm(preview.id), SESSION).job.id;
+    const result = await settle(h, jobId);
+    assert.equal(result.status, 'completed', result.reason ?? '');
+    assert.deepEqual([h.binance.position(SIM_ACCOUNTS.binance, symbol, 'long'), okx.position('OK123', symbol, 'short')],
+      action === 'open' ? ['2000', '0.2'] : ['0', '0']);
+  }
+}));
 
 test('三所原生签名适配器核对 BTC 合约身份、OKX 面值和原生委托代码', async () => {
   const a = new bn.FakeBinance(), b = new by.FakeBybit(), c = new ok.FakeOkx(), symbol = 'BTCUSDT';

@@ -1,4 +1,5 @@
 import { VENUE_NAMES, VENUE_SETTLE_ASSET, type SettleAsset, type Venue } from '../contracts.ts';
+import { BINANCE_PEPE, nativePairSupported } from '../live/pepe-units.ts';
 import { isVenueExcludedTicker, knownEquityTickerOf, nativeVenueSymbol, verifiedEquityBase } from '../live/native-symbols.ts';
 import { FUNDING_RULE_VENUES, type NativeFundingGuard, type NativePair } from '../native-contracts.ts';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
@@ -37,6 +38,10 @@ function matchesVenueSettlement(venue: Venue, q: FundingQuoteRow): boolean {
 }
 
 function matchesAssetIdentity(venue: Venue, expectedExchange: string, expectedSymbol: string, base: string, q: FundingQuoteRow): boolean {
+  if (venue === 'binance' && expectedSymbol === BINANCE_PEPE) {
+    return q.assetClass === 'crypto' && q.base === 'PEPE' && q.rawBase === '1000PEPE' && q.multiplier === 1000;
+  }
+  if ((q.multiplier ?? 1) !== 1) return false;
   if (q.assetClass === 'crypto') {
     if (q.base !== base || (q.rawBase !== undefined && q.rawBase !== base)) return false;
     if (isVenueExcludedTicker(venue, base)) return false;
@@ -54,7 +59,8 @@ function matchesAssetIdentity(venue: Venue, expectedExchange: string, expectedSy
 
 /** Read both sides synchronously from the connected monitor. No REST fallback at the send boundary. */
 export function fundingSignal(pair: NativePair, read: FundingQuoteReader, now: number): FundingSignal | null {
-  if (!FUNDING_RULE_VENUES.includes(pair.longVenue) || !FUNDING_RULE_VENUES.includes(pair.shortVenue) || pair.longVenue === pair.shortVenue) {
+  if (!nativePairSupported(pair.symbol, pair.longVenue, pair.shortVenue)
+    || !FUNDING_RULE_VENUES.includes(pair.longVenue) || !FUNDING_RULE_VENUES.includes(pair.shortVenue) || pair.longVenue === pair.shortVenue) {
     return null;
   }
   const base = pair.symbol.slice(0, -4);
@@ -71,7 +77,7 @@ export function fundingSignal(pair: NativePair, read: FundingQuoteReader, now: n
     if (!q || q.exchange !== expectedExchange || q.symbol !== symbol
       || !matchesAssetIdentity(venue, expectedExchange, symbol, base, q)
       || q.comparable === false || q.delisting || (q.delistingAt ?? 0) > 0
-      || !q.historyIdentity || (q.multiplier ?? 1) !== 1 || q.contractKind === 'quanto'
+      || !q.historyIdentity || q.contractKind === 'quanto'
       || !matchesVenueSettlement(venue, q)) return null;
     const legClass = q.assetClass === 'equity' ? 'equity' : 'crypto';
     if (expectedAssetClass !== null && expectedAssetClass !== legClass) return null;

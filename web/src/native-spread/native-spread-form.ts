@@ -8,6 +8,7 @@ import {
 import type { NativePositionAssetClass } from '../../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, isVenueExcludedTicker, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
+import { verifiedPepePair } from '../../../src/live/pepe-units.ts';
 import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
 import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
@@ -69,6 +70,8 @@ export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | '
   const shortVenue = nativeTargetVenue(row.short.exchange, shortClass);
   const pair = isNativeBase(ticker) && longVenue && shortVenue ? nativePair(ticker + 'USDT', longVenue, shortVenue) : null;
   if (!pair) return null;
+  const verified = verifiedPepePair(row.long, row.short);
+  if (ticker === 'PEPE' && [longVenue, shortVenue].includes('binance') && !verified) return null;
   const legs = [[row.long, longVenue!], [row.short, shortVenue!]] as const;
   if (legs.some(([leg, targetVenue]) => leg.base !== row.base
     || !matchesVenueCurrency(targetVenue, leg)
@@ -77,15 +80,15 @@ export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | '
     || leg.symbol !== nativeVenueSymbol(targetVenue, ticker)
     || canonicalBase(leg.exchange, ticker) !== ticker
     || leg.delisting || (typeof leg.delistingAt === 'number' && Number.isFinite(leg.delistingAt) && leg.delistingAt > 0)
-    || leg.comparable === false || (leg.multiplier ?? 1) !== 1 || leg.contractKind === 'quanto'
+    || leg.comparable === false || (!verified && (leg.multiplier ?? 1) !== 1) || leg.contractKind === 'quanto'
     || !(leg.assetClass === undefined || leg.assetClass === 'crypto' || (leg.assetClass === 'equity' && verifiedEquityBase(leg.exchange, leg.symbol) === ticker)))) return null;
   return nativeSpreadHref(pair);
 }
 
-function checkNativeLeg(quote: PerpetualQuote): string | null {
+function checkNativeLeg(quote: PerpetualQuote, scaled: boolean): string | null {
   const targetVenue = nativeTargetVenue(quote.exchange, quote.assetClass);
   if (!targetVenue) return '交易所不支持原生';
-  if (quote.multiplier !== 1) return '倍率合约暂不支持';
+  if (!scaled && (quote.multiplier !== 1 || (targetVenue === 'binance' && quote.base === 'PEPE'))) return '未核对的倍率合约';
   const ticker = nativeSpreadTicker(quote.base, quote.assetClass);
   const isCrypto = quote.assetClass === 'crypto';
   const isVerifiedEquity = quote.assetClass === 'equity' && verifiedEquityBase(quote.exchange, quote.symbol) === ticker;
@@ -99,16 +102,17 @@ function checkNativeLeg(quote: PerpetualQuote): string | null {
   if (isCrypto && isEquityCollidingCrypto(targetVenue, ticker)) return '该场所同名标的为已核对股票代码，不支持按加密合约导入';
   if (quote.symbol !== nativeVenueSymbol(targetVenue, ticker)) return '原生合约代码不匹配';
   if (canonicalBase(quote.exchange, ticker) !== ticker) return '别名合约暂不支持';
-  if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== ticker)) return '原生币名不匹配';
+  if (quote.rawBase !== undefined && (typeof quote.rawBase !== 'string' || quote.rawBase !== (scaled ? '1000PEPE' : ticker))) return '原生币名不匹配';
   return null;
 }
 
 export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'long' | 'short'>, options: NativeSpreadImportOptions): NativeSpreadImportResult {
   const unavailable = (reason: string): NativeSpreadImportResult => ({ pair: null, href: null, reason });
   if (!options.connected) return unavailable('未配置原生执行账户');
-  const longProblem = checkNativeLeg(row.long);
+  const verified = verifiedPepePair(row.long, row.short);
+  const longProblem = checkNativeLeg(row.long, verified && row.long.exchange === 'binance');
   if (longProblem) return unavailable(`多腿：${longProblem}`);
-  const shortProblem = checkNativeLeg(row.short);
+  const shortProblem = checkNativeLeg(row.short, verified && row.short.exchange === 'binance');
   if (shortProblem) return unavailable(`空腿：${shortProblem}`);
   if (row.long.assetClass !== row.short.assetClass) return unavailable('双腿资产类别不一致，不可跨类配对');
   const longVenue = nativeTargetVenue(row.long.exchange, row.long.assetClass);

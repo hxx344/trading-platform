@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
 import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
+import { monitorScopes } from '../../src/shell-view.ts';
+import { emptyNativePortfolioView } from '../../src/dual-leg/native-portfolio.ts';
 import { fundingRankingHttp } from '../../src/service/funding-ranking.ts';
 import { mobile, openPage, serve } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
@@ -64,14 +66,15 @@ function stabilityPattern(kind) {
   return Array.from({ length: 12 }, () => 0.09);
 }
 
-async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0, includeCuratedEdge = false } = {}) {
+async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnly = false, cold = 0, includeCuratedEdge = false, pepe = false } = {}) {
   let streamId = 'stability-fixture';
-  const bases = [
+  const bases = pepe ? ['PEPE'] : [
     ...Array.from({ length: cold }, (_, i) => 'A' + i),
     'STEADY', 'CAP', 'NEWCOIN', 'CHOPPY',
     ...(includeCuratedEdge ? ['MICRO', 'VOLATILE'] : []),
   ];
-  const venues = ['binance', 'bybit'];
+  const venues = ['binance', pepe ? 'okx' : 'bybit'];
+  const symbolOf = (exchange, base) => pepe ? (exchange === 'binance' ? '1000PEPEUSDT' : 'PEPE-USDT-SWAP') : base + 'USDT';
   const now = Math.floor(Date.now() / (8 * HOUR)) * (8 * HOUR) + 60_000;
   // The quote observation advances on every read. The published settlement
   // slot must remain fixed even if the test crosses a minute boundary.
@@ -79,17 +82,19 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   const listedOld = now - 120 * DAY;
   const listedNew = now - 15 * DAY;
   const exchanges = venues.map(id => ({
-    id, name: id === 'binance' ? 'Binance' : 'Bybit', kind: 'cex', status: 'live',
+    id, name: id === 'binance' ? 'Binance' : id === 'okx' ? 'OKX' : 'Bybit', kind: 'cex', status: 'live',
     marketCount: bases.length, quoteCount: bases.length, lastMessageAt: now, error: null,
   }));
   const catalog = new Map();
   for (const base of bases) {
     for (const exchange of venues) {
-      const symbol = `${base}USDT`;
+      const symbol = symbolOf(exchange, base);
       catalog.set(`${exchange}:${symbol}`, {
         exchange, base, symbol, quoteCurrency: 'USDT',
         listedAt: base === 'NEWCOIN' ? listedNew : listedOld,
         assetClass: 'crypto', identityVerified: true, identitySource: 'fixture', contractSize: 1,
+        ...(pepe ? { rawBase: exchange === 'binance' ? '1000PEPE' : 'PEPE', multiplier: exchange === 'binance' ? 1000 : 1 } : {}),
+        ...(exchange === 'okx' ? { takerFeeRate: 0.0005, takerFeeSource: 'okx-standard' } : {}),
         ...(exchange === 'bybit' ? { takerFeeRate: 0.00055, takerFeeSource: 'bybit-standard' } : {}),
       });
     }
@@ -97,16 +102,18 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   const snapshot = () => {
     const liveNow = Date.now();
     const quotes = [...catalog.values()].map(market => {
-      const bybit = market.exchange === 'bybit';
-      const mid = 100;
-      const resolvedMarket = bybit ? { ...market, takerFeeAt: liveNow } : market;
+      const short = market.exchange !== 'binance';
+      const mid = pepe ? (short ? 0.0000101 : 0.00001) : 100;
+      const half = pepe ? 0.0000000001 : 0.01;
+      const size = pepe ? 5_000_000_000 : 500;
+      const resolvedMarket = short ? { ...market, takerFeeAt: liveNow } : market;
       return withMarketMetadata({
         ...resolvedMarket,
-        bid: mid - 0.01, ask: mid + 0.01, bidSize: 500, askSize: 500,
+        bid: mid - half, ask: mid + half, bidSize: size, askSize: size,
         mark: mid, last: mid, bidAskAt: liveNow, bidAt: liveNow, askAt: liveNow, markAt: liveNow,
         receivedAt: liveNow, sourceTime: liveNow, transport: 'ws',
         // Current 8h funding spread = +0.025% (~0.075%/24h, intentionally < 0.30% round-trip cost so 30d shortlist horizon is tested).
-        fundingRate: bybit ? 0.00035 : 0.0001,
+        fundingRate: short ? 0.00035 : 0.0001,
         fundingAt: liveNow, nextFundingAt, fundingIntervalHours: 8,
       }, resolvedMarket, liveNow);
     });
@@ -119,10 +126,10 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   // Precompute deterministic settled funding legs per base.
   const fundingLegs = new Map(), original = new Map(snapshot().quotes.map(q => [q.exchange + ':' + q.symbol, q]));
   for (const base of bases) {
-    const pattern = stabilityPattern(base);
+    const pattern = stabilityPattern(pepe ? 'STEADY' : base);
     const { longRecords, shortRecords, coverage } = buildLegRecords(now, pattern, pattern.length);
     for (const exchange of venues) {
-      const key = `${exchange}:${base}USDT`;
+      const key = `${exchange}:${symbolOf(exchange, base)}`;
       const market = catalog.get(key);
       const liveSnap = original.get(key);
       const isPending = allPending || base.startsWith('A');
@@ -188,7 +195,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
         ? { coinId: 'micro-coin', name: 'Micro', marketCapRank: 500, fdvUsd: 50_000_000, marketCapUsd: 40_000_000, updatedAt: liveNow }
         : { coinId: base.toLowerCase(), name: base, marketCapRank: idx + 1, fdvUsd: 5_000_000_000, marketCapUsd: 4_500_000_000, updatedAt: liveNow };
       for (const exchange of venues) {
-        metrics[`${exchange}:${base}USDT`] = {
+        metrics[`${exchange}:${symbolOf(exchange, base)}`] = {
           volume24hUsd: 8_000_000,
           volume24hAt: liveNow,
           openInterestUsd: 6_000_000,
@@ -218,7 +225,10 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
     fx: () => ({ baseCurrency: 'USDT', generatedAt: Date.now(), staleAfterMs: 180_000, rates: { USD: { bid: 1, ask: 1, at: Date.now(), source: 'fixture' } } }),
   };
   const monitor = { state: () => ({ markets: ['perpetual'], anthropic: null }), perpetual: () => collector };
-  const site = await serve(t, () => ({ views: { ...homeViews('nonempty'), monitor } }));
+  const site = await serve(t, () => ({
+    views: { ...homeViews('nonempty'), monitor },
+    ...(pepe && { shell: () => ({ modules: { nativeSpread: true, crossExKoru: true }, monitor: monitorScopes(monitor.state()) }) }),
+  }));
   const page = await openPage(t, browser, site), requests = [];
   page.on('request', request => {
     if (request.url().endsWith('/perpetual/scanner-data')) requests.push(request.postDataJSON());
@@ -234,6 +244,46 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
     for (const leg of fundingLegs.values()) Object.assign(leg, { status: 'pending', coverage: null, records: [], backfillComplete: false });
   } };
 }
+
+test('PEPE 稳定资金费排行可分别导入原生套利和 CrossEx，不发出交易请求', async t => {
+  const { page } = await openStabilityWorkspace(t, { pepe: true });
+  const row = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: '1000PEPEUSDT' }).first();
+  const native = row.getByRole('button', { name: /导入原生套利/ });
+  const cross = row.getByRole('button', { name: /导入CrossEx/ });
+  const writes = [];
+  page.on('request', request => {
+    if (request.method() !== 'GET' && /\/api\/(native-spread|crossex)\//.test(request.url())) writes.push(request.url());
+  });
+  await page.route('**/api/native-spread/state', route => route.fulfill({ json: {
+    venues: ['binance', 'okx'], transport: 'simulated', error: null, rules: [], jobs: [], portfolio: emptyNativePortfolioView(),
+  } }));
+  await page.route('**/api/native-spread/symbols', route => route.fulfill({ json: { symbols: ['PEPEUSDT'] } }));
+  await native.waitFor();
+  assert.ok(await native.isEnabled() && await cross.isEnabled(), await row.innerText());
+  await native.scrollIntoViewIfNeeded();
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/pepe-ranking.png' });
+  await native.click();
+  await page.getByText(/按 PEPE 数量填写/).waitFor();
+  assert.equal(new URL(page.url()).hash, '#/native-spread/PEPEUSDT/binance/okx');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await page.setViewportSize(mobile);
+  await page.goBack();
+  await cross.waitFor();
+  const symbols = ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'];
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
+    stale: false, items: symbols.map(symbol => {
+      const [venue, , base, quote] = symbol.split('_');
+      return { venue, base, symbol, quote, supportCross: true };
+    }),
+  } }));
+  const read = page.waitForRequest('**/api/crossex/state?*');
+  await cross.click();
+  const pair = JSON.parse(new URL((await read).url()).searchParams.get('pair'));
+  assert.equal(new URL(page.url()).hash, '#/crossex/' + symbols.join('/'));
+  assert.deepEqual([pair.legA.symbol, pair.legB.symbol, pair.legA.side, pair.legB.side, pair.ratio],
+    [...symbols, 'LONG', 'SHORT', '1000']);
+  assert.deepEqual(writes, []);
+});
 
 test('重开先显示上次匹配的只读排行，随后只补待回补及换代合约', async t => {
   const { page, requests, catalog } = await openStabilityWorkspace(t, { cold: 1 });

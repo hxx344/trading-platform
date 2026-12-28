@@ -2,7 +2,48 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pairKey } from '../../src/crossex/pair.ts';
 import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
-import { layout, tradingSite } from './crossex-fixture.mjs';
+import { layout, quote, tradingSite } from './crossex-fixture.mjs';
+
+test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
+  const { site, service, flags, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'pepe-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const items = ['BINANCE', 'OKX'].map(venue => {
+    const base = venue === 'BINANCE' ? '1000PEPE' : 'PEPE';
+    return { venue, symbol: venue + '_FUTURE_' + base + '_USDT', base, quote: 'USDT', supportCross: true };
+  });
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  flags.readPair = pair => {
+    const mk = ({ venue, symbol }, bid, ask, step, tick) => {
+      const q = quote(venue, Date.now());
+      return { ...q, symbol, bid, ask, mark: ask, bids: [[bid, '50000000']], asks: [[ask, '50000000']],
+        rule: { ...q.rule, step, min: step, tick, maxLimit: '50000000', maxMarket: '50000000', supportCross: true } };
+    };
+    return {
+      gate: mk(pair.legA, '0.0099999', '0.01', '1', '0.0000001'),
+      short: mk(pair.legB, '0.0000101', '0.0000101001', '1000000', '0.0000000001'),
+    };
+  };
+  await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
+  await page.getByText(/价差按每 PEPE 计算/).waitFor();
+  const amount = page.getByLabel('主腿参考金额');
+  assert.equal(await amount.inputValue(), '');
+  assert.equal(await page.locator('[data-spread=open] strong').innerText(), '100 bp');
+  await layout(page, '1280-pepe');
+  await amount.fill('20');
+  await page.getByText('本批开仓价差').waitFor();
+  assert.equal(await page.locator('[data-spread=open] strong').innerText(), '100 bp');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-pepe');
+  assert.deepEqual(orders, []);
+});
 
 test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录失败后可重试', async t => {
   const { site, service, flags } = await tradingSite(t);

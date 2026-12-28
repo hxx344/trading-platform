@@ -1,6 +1,7 @@
 import { checkQuoteFresh, parseQuote, reject, type OrderSide, type Quote, type Venue } from '../contracts.ts';
 import { decimal, fromUnits, units } from '../decimal.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
+import { PEPE_SYMBOL, binanceSymbol, perPepe } from '../live/pepe-units.ts';
 import { isNativeSymbol } from '../live/native-symbol-rules.ts';
 import { list, millis, record } from '../live/values.ts';
 
@@ -138,7 +139,7 @@ function ensureCompiled(side: readonly Level[]): CompiledSide {
   return compiled;
 }
 
-function levels(raw: unknown, bids: boolean, previous?: Level[]): Level[] {
+function levels(raw: unknown, bids: boolean, previous?: Level[], scaled = false): Level[] {
   const entries = list(raw, '深度', previous ? 100 : 50);
   if (!previous) {
     const n = entries.length;
@@ -150,7 +151,7 @@ function levels(raw: unknown, bids: boolean, previous?: Level[]): Level[] {
     for (let i = 0; i < n; i++) {
       const entry = entries[i];
       if (!Array.isArray(entry) || entry.length !== 2) invalid();
-      const p = fastParseDecimal(entry[0], false);
+      const p = fastParseDecimal(scaled ? perPepe(decimal(entry[0], 'positive')) : entry[0], false);
       const s = fastParseDecimal(entry[1], false);
       if (i > 0 && (bids ? p.val >= lastPrice : p.val <= lastPrice)) invalid();
       lastPrice = p.val;
@@ -249,7 +250,8 @@ export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: bool
   if (!bn && ws && !msg.topic && (msg.op === 'pong' || msg.op === 'ping' || msg.op === 'subscribe') && msg.success !== false) return null;
   if (!bn && (ws ? msg.topic !== 'orderbook.50.' + symbol : msg.retCode !== 0)) invalid();
   const data = bn ? msg : record(ws ? msg.data : msg.result, 'Bybit 深度');
-  if ((!bn || ws) && data.s !== symbol) invalid();
+  const scaled = bn && symbol === PEPE_SYMBOL;
+  if ((!bn || ws || data.s !== undefined) && data.s !== (bn ? binanceSymbol(symbol) : symbol)) invalid();
   if (ws && (bn ? data.e !== 'depthUpdate' : msg.type !== 'snapshot' && msg.type !== 'delta')) invalid();
   const delta = ws && !bn && msg.type === 'delta';
   const at = millis(bn ? data.E ?? data.T : ws ? msg.ts : data.ts, '深度时间');
@@ -258,8 +260,8 @@ export function depthFrame(venue: Source, symbol: string, raw: unknown, ws: bool
   identified?.({ at, seq });
   if (previous && (at < previous.at || seq <= previous.seq || update <= previous.update)) invalid();
   if (delta && (!previous || update !== previous.update + 1 || update === 1)) invalid();
-  const bids = levels(bn && !ws ? data.bids : data.b, true, delta ? previous?.bids : undefined);
-  const asks = levels(bn && !ws ? data.asks : data.a, false, delta ? previous?.asks : undefined);
+  const bids = levels(bn && !ws ? data.bids : data.b, true, delta ? previous?.bids : undefined, scaled);
+  const asks = levels(bn && !ws ? data.asks : data.a, false, delta ? previous?.asks : undefined, scaled);
   if (delta && !(data.b as unknown[]).length && !(data.a as unknown[]).length) invalid();
   const bestBid = compiledSides.get(bids)!.prices[0]!;
   const bestAsk = compiledSides.get(asks)!.prices[0]!;
@@ -440,7 +442,7 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
   function connect(s: Stream, venue: Source, symbol: string) {
     const binance = venue === 'binance';
     try {
-      const ws = socket(binance ? 'wss://fstream.binance.com/public/ws/' + symbol.toLowerCase() + '@depth20@100ms' : 'wss://stream.bybit.com/v5/public/linear');
+      const ws = socket(binance ? 'wss://fstream.binance.com/public/ws/' + binanceSymbol(symbol).toLowerCase() + '@depth20@100ms' : 'wss://stream.bybit.com/v5/public/linear');
       s.socket = ws;
       s.opened = s.lastPing = now();
       s.generation = ++generation;
@@ -479,7 +481,7 @@ export function createNativeDepth({ now = Date.now, fetchImpl = fetch, socket = 
     s.touched = at;
     if (!s.socket && at >= s.retryAt && [...streams.values()].filter(item => item.socket).length < 32) connect(s, venue, symbol);
     if (s.quote && s.quote === s.latest && at >= s.quote.receivedAt && at - Math.min(s.quote.receivedAt, s.quote.sourceTime!) <= MAX_AGE) return s.quote;
-    const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?limit=20&symbol=' + symbol
+    const url = venue === 'binance' ? 'https://fapi.binance.com/fapi/v1/depth?limit=20&symbol=' + binanceSymbol(symbol)
       : 'https://api.bybit.com/v5/market/orderbook?category=linear&limit=50&symbol=' + symbol;
     const invalidations = s.invalidations;
     const reply = await exchange(fetchImpl, 2500, { method: 'GET', url, maxBytes: 65536 }, { signal });

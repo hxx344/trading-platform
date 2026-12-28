@@ -3,6 +3,8 @@ import type { Book } from '../../../src/crossex/market.ts';
 import { parseSymbolInfo } from '../../../src/crossex/pair.ts';
 import type { PairConfig } from '../../../src/crossex/types.ts';
 import { PRICE_HOUR_MS, validatePerpetualPriceHistory, type PriceHistoryDays } from '../../../src/vendor/perpetual-price-history.ts';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
+import { BINANCE_PEPE, OKX_PEPE } from '../../../src/live/pepe-units.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 
 export const LIVE_WINDOW = 15 * 60_000;
@@ -12,6 +14,13 @@ export function spreadPair({ legA, legB, ratioMode, ratio }: PairConfig) {
   if (!a || !b || a.venue !== legA.venue || b.venue !== legB.venue || a.quote !== b.quote || a.symbol === b.symbol) return null;
   const raw = { a, b, history: null, reverse: false };
   // 异标的或非等量多空仅对比每单位中间价，不能当作开平仓价差。
+  const sizes = pepeHedge({ legA, legB, ratioMode, ratio });
+  if (sizes) {
+    const reverse = legA.side === 'SHORT';
+    const bn = 'binance:' + BINANCE_PEPE, ok = 'okx:' + OKX_PEPE;
+    const longBn = (a.venue === 'BINANCE') !== reverse;
+    return { a, b, reverse, history: { base: 'PEPE', longKey: longBn ? bn : ok, shortKey: longBn ? ok : bn } };
+  }
   if (a.base !== b.base) return raw;
   const left = entryIdentity(a.venue, a.base, a.quote), right = entryIdentity(b.venue, b.base, b.quote);
   if (!left || !right || left.equity !== right.equity) return null;
@@ -41,8 +50,12 @@ function spread(sell?: string, buy?: string) {
   }
 }
 
-export function topSpread(sell?: string, buy?: string) {
-  return spread(sell, buy)?.bp;
+function unitPrice(price?: string, size = 1) {
+  return price && size !== 1 ? new Decimal(price).div(size).toFixed() : price;
+}
+
+export function topSpread(sell?: string, buy?: string, sellSize = 1, buySize = 1) {
+  return spread(unitPrice(sell, sellSize), unitPrice(buy, buySize))?.bp;
 }
 
 export type SpreadPoint = {
@@ -60,7 +73,7 @@ export type Trail = { rows: SpreadPoint[]; last?: SpreadPoint; gap: boolean; see
 
 // 调用方先经 displayBook 核对规格、撤盘和时效。以两腿中较新的源时刻落点，
 // 每秒保留首个有效样本。只重绘页面、改变委托量或收到同一盘口时不增加样本。
-export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean, paused = false): Trail {
+export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean, paused = false, history?: HistoryPair | null): Trail {
   // 同秒的后续帧、单腿更新也要推进各腿时钟，防止断流时回退到较旧的 REST 报价。
   const seenA = Math.max(previous.seenA ?? 0, a?.at ?? 0);
   const seenB = Math.max(previous.seenB ?? 0, b?.at ?? 0);
@@ -70,8 +83,10 @@ export function recordSpread(previous: Trail, a: Book | null, b: Book | null, re
   if (paused || !a || !b || a.at < seenA || b.at < seenB || Math.abs(a.at - b.at) > 2000) return pause();
   const time = Math.max(a.at, b.at);
   const [first, second] = reverse ? [b, a] : [a, b];
-  const bid = first.bids[0]?.[0], ask = first.asks[0]?.[0];
-  const bid2 = second.bids[0]?.[0], ask2 = second.asks[0]?.[0];
+  const size1 = history?.longKey === 'binance:' + BINANCE_PEPE ? 1000 : 1;
+  const size2 = history?.shortKey === 'binance:' + BINANCE_PEPE ? 1000 : 1;
+  const bid = unitPrice(first.bids[0]?.[0], size1), ask = unitPrice(first.asks[0]?.[0], size1);
+  const bid2 = unitPrice(second.bids[0]?.[0], size2), ask2 = unitPrice(second.asks[0]?.[0], size2);
   if (!bid || !ask || !bid2 || !ask2 || new Decimal(bid).gt(ask) || new Decimal(bid2).gt(ask2)) return pause();
   const point: SpreadPoint = { time };
   if (raw) {
@@ -108,7 +123,7 @@ export function readSpreadHistory(value: unknown, pair: HistoryPair, quote: stri
     const leg = value.legs[key];
     if (!leg || leg.currency !== quote) return null;
     const identity = JSON.parse(leg.identity);
-    if (identity[2] !== pair.base || identity[5] !== 1) return null;
+    if (identity[2] !== pair.base || identity[5] !== (key === 'binance:' + BINANCE_PEPE ? 1000 : 1)) return null;
   }
   return value;
 }

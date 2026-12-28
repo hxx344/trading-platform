@@ -1,6 +1,7 @@
 import { accountKey, ContractError, exactKeys, oneOf, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
+import { manualBaseQuantity, manualStoredQuantity } from '../live/pepe-units.ts';
 import { add, cmp, mul } from '../decimal.ts';
 import { createNativePortfolio, emptyNativePortfolioView, matchesNativePositionSize, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
@@ -232,7 +233,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     for (const row of db.prepare('SELECT account_key,venue_symbol,side,margin_mode,quantity FROM native_manual_positions').all()) {
       const binding = bindings.get(String(row.account_key));
       if (!binding) continue;
-      marks.set(`${binding.venue}:${maskAccountId(binding.accountId)}:${String(row.venue_symbol)}:${String(row.side)}:${String(row.margin_mode)}`, String(row.quantity));
+      marks.set(`${binding.venue}:${maskAccountId(binding.accountId)}:${String(row.venue_symbol)}:${String(row.side)}:${String(row.margin_mode)}`,
+        manualBaseQuantity(binding.venue, String(row.venue_symbol), String(row.quantity)));
     }
     return marks;
   }
@@ -256,7 +258,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
         const tighten = db.prepare('UPDATE native_manual_positions SET quantity=? WHERE account_key=? AND venue_symbol=? AND side=? AND margin_mode=?');
         const allComplete = bound.every(({ positions }) => positions.data !== null && !positions.error);
         if (allComplete) {
-          const view = nativePortfolio!.view(nativeRules!.view(), [], new Map());
+          const view = nativePortfolio!.view(nativeRules!.view(), [], manualMarks());
           const byKey = new Map(bound.map(({ binding }) => [accountKey(binding), { venue: binding.venue, masked: maskAccountId(binding.accountId) }]));
           for (const row of rows) {
             const key = String(row.account_key);
@@ -267,8 +269,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               && item.venueSymbol === venueSymbol && item.side === side && (item.marginMode ?? '') === mode);
             if (!leg || leg.ruleId !== null || cmp(leg.quantity, '0') <= 0) {
               remove.run(key, venueSymbol, side, mode);
-            } else if (cmp(leg.quantity, storedQty) < 0) {
-              tighten.run(leg.quantity, key, venueSymbol, side, mode);
+            } else if (cmp(leg.quantity, manualBaseQuantity(acc.venue, venueSymbol, storedQty)) < 0) {
+              tighten.run(manualStoredQuantity(acc.venue, venueSymbol, leg.quantity), key, venueSymbol, side, mode);
             }
           }
           return;
@@ -287,7 +289,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               }
             }
             if (cmp(gross, '0') <= 0) remove.run(key, venueSymbol, side, mode);
-            else if (cmp(gross, storedQty) < 0) tighten.run(gross, key, venueSymbol, side, mode);
+            else if (cmp(gross, manualBaseQuantity(binding.venue, venueSymbol, storedQty)) < 0)
+              tighten.run(manualStoredQuantity(binding.venue, venueSymbol, gross), key, venueSymbol, side, mode);
           }
         }
       });
@@ -454,7 +457,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           if (!leg || leg.ruleId !== null) return reject('native_manual', leg ? '该单腿由自动规则占用，不能标记为手动持仓' : '该单腿已不在未配平列表中，请刷新后重新核对', 409);
           db.prepare(`INSERT INTO native_manual_positions(account_key,venue_symbol,side,margin_mode,quantity,session,created_at) VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(account_key,venue_symbol,side,margin_mode) DO UPDATE SET quantity=excluded.quantity,session=excluded.session,created_at=excluded.created_at`)
-            .run(key, venueSymbol, side, mode, leg.quantity, session, now());
+            .run(key, venueSymbol, side, mode, manualStoredQuantity(venue, venueSymbol, leg.quantity), session, now());
         } else {
           db.prepare('DELETE FROM native_manual_positions WHERE account_key=? AND venue_symbol=? AND side=? AND margin_mode=?').run(key, venueSymbol, side, mode);
         }

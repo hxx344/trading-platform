@@ -1,3 +1,4 @@
+import { pepeHedge } from './pepe.ts';
 import { active, D, isFlat } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore } from './ledger.ts';
 import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
@@ -257,7 +258,12 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
           quoteCoinOf(pair.legA.symbol) === quoteCoinOf(pair.legB.symbol)) {
         const buy = pair.legA.side === 'LONG' ? m.gate.ask : m.short.ask;
         const sell = pair.legA.side === 'SHORT' ? m.gate.bid : m.short.bid;
-        if (buy && sell && +buy > 0 && +sell > 0) spreadBps = new D(sell).div(buy).minus(1).times(10000).toFixed(2);
+        if (buy && sell && +buy > 0 && +sell > 0) {
+          const sizes = pepeHedge(pair);
+          const longA = pair.legA.side === 'LONG';
+          const factor = sizes ? new D(longA ? sizes.a : sizes.b).div(longA ? sizes.b : sizes.a) : 1;
+          spreadBps = new D(sell).mul(factor).div(buy).minus(1).times(10000).toFixed(2);
+        }
       }
       const ownedA = s ? ownedQtyFor(s, pair.legA.symbol) : '0', ownedB = s ? ownedQtyFor(s, pair.legB.symbol) : '0';
       let pnl: Amount | null = new D(0);

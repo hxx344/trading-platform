@@ -16,6 +16,7 @@ import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
+import { pepeUnits } from '../../../src/crossex/pepe.ts';
 import { entrySymbols, resolveEntry } from './crossex-entry.ts';
 import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -266,7 +267,8 @@ type PageProps = { onExpired: () => void; retired: boolean };
 
 export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
   const symbols = contracts && entrySymbols(contracts);
-  const catalog = useLiveResource<CatalogResponse>(symbols ? '/api/crossex/catalog?q=' + symbols[0].base + '&limit=200' : '', {
+  const base = symbols && (pepeUnits(symbols[0].symbol, symbols[1].symbol) ? 'PEPE' : symbols[0].base);
+  const catalog = useLiveResource<CatalogResponse>(base ? '/api/crossex/catalog?q=' + base + '&limit=200' : '', {
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
   });
   if (!contracts) return <CrossExDesk {...props} />;

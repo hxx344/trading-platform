@@ -6,6 +6,7 @@ import { VENUES, exactKeys, oneOf, reject, type Venue } from '../contracts.ts';
 import { exchange, type FetchLike } from '../live/http.ts';
 import { hyperliquidCoinOf, type HyperliquidMarket } from '../live/hyperliquid-market.ts';
 import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../live/native-symbols.ts';
+import { BINANCE_PEPE } from '../live/pepe-units.ts';
 import { list, record } from '../live/values.ts';
 import { NATIVE_FUNDING_MAX_PAIRS } from '../native-contracts.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
@@ -98,7 +99,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     const currentTime = now();
     for (const q of deps.perpetualQuotes?.() ?? []) {
       if (q.exchange !== venue || q.symbol !== venueSymbol || (q.base !== base && q.base !== `EQUITY:${base}`)
-        || (q.multiplier ?? 1) !== 1 || q.contractKind === 'quanto') continue;
+        || (q.multiplier ?? 1) !== (venue === 'binance' && venueSymbol === BINANCE_PEPE ? 1000 : 1) || q.contractKind === 'quanto') continue;
       const ts = q.fundingAt ?? q.receivedAt;
       if (q.fundingRate === null || q.fundingIntervalHours === null || typeof ts !== 'number' || !Number.isFinite(ts)
         || ts > currentTime + 5_000 || currentTime - ts >= MONITOR_FUNDING_MAX_AGE_MS
@@ -171,7 +172,7 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
         binanceInterval(venueSymbol, signal),
       ]);
       const row = record(premium, 'Binance 溢价指数');
-      if (hours === null) return NO_FUNDING;
+      if (hours === null || (venueSymbol === BINANCE_PEPE && row.symbol !== venueSymbol)) return NO_FUNDING;
       return { ...fundingNumbers(finiteNumber(row.lastFundingRate), hours), nextAt: normalizeTimestampMs(row.nextFundingTime), source: 'rest' };
     }
     if (venue === 'bybit') {

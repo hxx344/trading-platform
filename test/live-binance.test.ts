@@ -21,6 +21,53 @@ function setup(options: { timeoutMs?: number; nativeSpreads?: boolean } = {}) {
   return { venue, connector, credentials };
 }
 
+test('PEPE 原生签名接口核实面值、原号、部分成交和两种持仓口径', async () => {
+  const { connector, venue } = setup({ nativeSpreads: true });
+  const raw = '1000PEPEUSDT', symbol = 'PEPEUSDT', opts = { signal: signal() }, owner = binding();
+  const meta = symbolInfo({ symbol: raw, contractType: 'PERPETUAL', underlyingType: 'COIN', underlyingSubType: ['Meme'], deliveryDate: 4_133_404_800_000 });
+  (meta.filters as Record<string, string>[])[0]!.tickSize = '0.0000001';
+  venue.info = [{ ...meta, baseAsset: 'PEPE' }];
+  await assert.rejects(connector.instrument(symbol, opts), kind('read-failed'));
+  venue.info = [meta, { ...meta, symbol }];
+  await assert.rejects(connector.instrument(symbol, opts), kind('read-failed'));
+  venue.info = [meta];
+  const inst = await connector.instrument(symbol, opts);
+  assert.deepEqual([inst.symbol, inst.contractSize, inst.tickSize, inst.minNotional], [symbol, '1000', '0.0000000001', '5']);
+  await assert.rejects(connector.instrument(raw, opts), kind('read-failed'));
+  venue.script('GET /fapi/v1/depth', () => json({ E: NOW, bids: [['0.0099999', '8000']], asks: [['0.01', '9000']] }));
+  const book = await connector.quote(symbol, opts);
+  assert.deepEqual([book.bid, book.ask, venue.last('GET /fapi/v1/depth').params.get('symbol')], ['0.0000099999', '0.00001', raw]);
+  venue.script('GET /fapi/v1/premiumIndex', () => json({ symbol: raw, markPrice: '0.01', time: NOW }));
+  assert.equal((await connector.binanceLeverage!.read(owner, symbol, opts)).markPrice, '0.00001');
+  assert.equal(venue.last('GET /fapi/v1/symbolConfig').params.get('symbol'), raw);
+  venue.positions = [{ symbol: raw, marginAsset: 'USDT', positionSide: 'BOTH', positionAmt: '2000', entryPrice: '0.009', markPrice: '0.01', liquidationPrice: '0.001' }];
+  venue.openOrders = [{ symbol: raw, orderId: 4, clientOrderId: 'external' }];
+  const snapshot = await connector.account(owner, [symbol], opts);
+  assert.deepEqual([snapshot.positions[0]?.symbol, snapshot.positions[0]?.quantity, snapshot.openOrders[0]?.symbol], [symbol, '2000', symbol]);
+  assert.equal(venue.last('GET /fapi/v3/positionRisk').params.get('symbol'), raw);
+  for (const symbols of [[symbol], undefined]) {
+    const [p] = (await connector.nativePositions!(owner, { ...opts, symbols })).positions;
+    assert.deepEqual([p?.symbol, p?.venueSymbol, p?.contractSize, p?.contracts, p?.quantity, p?.entryPrice, p?.markPrice, p?.liquidationPrice, p?.notional],
+      [symbol, raw, '1000', '2000', '2000000', '0.000009', '0.00001', '0.000001', '20']);
+  }
+  const request = order({ symbol, quantity: '2000', limitPrice: '0.0000100001' });
+  const ack = await connector.place(owner, request, send());
+  const params = venue.last('POST /fapi/v1/order').params;
+  assert.deepEqual([params.get('symbol'), params.get('price'), params.get('quantity')], [raw, '0.0100001', '2000']);
+  const row = venue.orders.get(request.clientOrderId)!;
+  Object.assign(row, { status: 'NEW', avgPrice: '0.0100001', executedQty: '1000' });
+  const lookup = { ...send(), remoteId: ack.remoteId };
+  const canceled = await connector.cancel(owner, request, lookup);
+  assert.deepEqual([canceled.symbol, canceled.quantity, canceled.filledQuantity, canceled.averagePrice], [symbol, '2000', '1000', '0.0000100001']);
+  assert.equal(venue.last('DELETE /fapi/v1/order').params.get('symbol'), raw);
+  const restarted = createBinanceConnector({ nativeSpreads: true, fetchImpl: venue.fetch, credentials: () => ({ apiKey: KEY, apiSecret: SECRET }), now: () => venue.clock });
+  assert.deepEqual(await restarted.query(owner, request, lookup), canceled);
+  assert.equal(venue.last('GET /fapi/v1/order').params.get('symbol'), raw);
+  row.symbol = symbol;
+  await assert.rejects(restarted.query(owner, request, { ...opts, remoteId: null }), kind('read-failed'));
+  assert.equal(venue.count('POST /fapi/v1/order'), 1);
+});
+
 for (const mode of ['standard', 'portfolio-margin']) {
   test(`Binance ${mode} 原生合约空仓读取当前额度、账户分档及降档，调档前再次核对当前倍数`, async () => {
     const { connector, venue } = setup({ nativeSpreads: true });

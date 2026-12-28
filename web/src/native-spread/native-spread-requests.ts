@@ -77,6 +77,10 @@ export function nativePreview(raw: unknown): NativePreview {
       || typeof leg.accountId !== 'string' || !isObject(leg.instrument) || !isObject(leg.quote)
       || typeof leg.quote.receivedAt !== 'number' || !Number.isSafeInteger(leg.quote.receivedAt)) throw invalid();
     const quantity = decimal(leg.quantity, 'positive'), contractSize = decimal(leg.instrument.contractSize, 'positive');
+    if (ticket.increase && (units(quantity) * units(contractSize) !== units(ticket.quantity) * units('1')
+      || units(decimal(leg.baseline, 'positive')) * units(contractSize) !== units(ticket.increase.held) * units('1'))) {
+      throw new Error('加仓预览的原仓或新增数量与配对不一致，请重新带入。');
+    }
     if (ticket.automation?.timed && units(quantity) * units(contractSize) !== units(ticket.quantity) * units('1')) {
       throw new Error('分时首批合约数量与每腿基础币数量不一致，请重新预览。');
     }

@@ -4297,3 +4297,94 @@ test('原生跨所总览快照：未确认 attention 任务计入待核，确认
   assert.equal(afterCard.state, 'idle');
   assert.equal(afterCard.level, 'normal');
 }));
+
+test('配对加仓只增本次数量，按面值核对原仓、受理幂等，重启后重新核仓', () => fixture(async h => {
+  const hedge = h.bybit.instruments.get(manual.symbol)!;
+  hedge.contractSize = '0.01'; hedge.quantityStep = '1'; hedge.minQuantity = '1';
+  h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', '0.03');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', '3');
+  const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+  assert.equal(pair.adlStatus, 'monitoring');
+  assert.ok(pair.increaseBaselineId);
+  const increase = { baselineId: pair.increaseBaselineId, held: '0.03' };
+  assert.equal((await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!.increaseBaselineId, increase.baselineId);
+  const preview = await h.ex.nativePreview({ ...manual, increase }, SESSION);
+  assert.deepEqual(preview.legs.map(leg => [leg.baseline, leg.quantity, leg.orderSide]), [['0.03', '0.01', 'buy'], ['3', '1', 'sell']]);
+  const command = confirm(preview.id), id = h.ex.confirm(command, SESSION).job.id;
+  assert.equal(h.ex.confirm(command, SESSION).job.id, id);
+  assert.equal(h.ex.nativeState().portfolio.pairs[0]?.increaseBaselineId, undefined);
+  assert.equal((await settle(h, id)).status, 'completed');
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, manual.symbol, 'long'), '0.04');
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, manual.symbol, 'short'), '4');
+  h.ex.close(); h.restart(); assert.ok(h.ex.acquire());
+  const after = await h.ex.refreshNativePortfolio();
+  assert.equal(after.portfolio.pairs[0]?.matchedQuantity, '0.04');
+  assert.notEqual(after.portfolio.pairs[0]?.increaseBaselineId, increase.baselineId);
+  assert.equal(after.adl.incidents.length, 0);
+  assert.equal(h.ex.confirm(command, SESSION).job.id, id);
+  await assert.rejects(h.ex.nativePreview({ ...manual, increase }, SESSION), { code: 'native_increase_changed' });
+}));
+
+test('配对加仓不接受伪造、过期、非等量或已变化的原仓，预览后再次守卫', () => fixture(async h => {
+  h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', '0.03');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', '0.03');
+  const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+  const increase = { baselineId: pair.increaseBaselineId!, held: '0.03' };
+  assert.throws(() => parseNativeTicket({ ...auto, increase }), { code: 'native_increase' });
+  assert.throws(() => parseNativeTicket({ ...manual, action: 'close', increase }), { code: 'native_increase' });
+  await assert.rejects(h.ex.nativePreview({ ...manual, increase: { ...increase, held: '0.02' } }, SESSION), { code: 'native_increase_changed' });
+  const plan = await h.ex.nativePreview({ ...manual, increase }, SESSION);
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', '0.02');
+  await assert.rejects(h.ex.nativePreview({ ...manual, increase }, SESSION), { code: 'native_increase_changed' });
+  const changed = await h.ex.refreshNativePortfolio();
+  assert.equal(changed.portfolio.pairs[0]?.increaseBaselineId, undefined);
+  assert.throws(() => h.ex.confirm(confirm(plan.id), SESSION), { code: 'native_increase_changed' });
+  assert.equal(h.ex.nativeState().jobs.length, 0);
+  assert.equal(h.binance.arrived.place, 0);
+  h.advance(80_000);
+  assert.equal(h.ex.nativeState().portfolio.pairs[0]?.adlStatus, 'waiting');
+}));
+
+test('双向 ADL 默认监控，多腿被减只买回空腿，打标底仓受保护，随后反向事件独立处理', () => fixture(async h => {
+  const setLong = (qty: string) => h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', qty, '80000');
+  const setShort = (qty: string) => h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', qty, '120000');
+  setLong('0.03'); setShort('0.04');
+  const base = await h.ex.refreshNativePortfolio();
+  const extra = base.portfolio.unmatched[0]!;
+  h.ex.markNativeManual({ venue: extra.venue, accountId: extra.accountId, venueSymbol: extra.venueSymbol,
+    side: extra.side, marginMode: extra.marginMode, manual: true }, SESSION);
+  h.advance(100);
+  setLong('0.02');
+  const first = await h.ex.refreshNativePortfolio();
+  const item = first.adl.incidents[0]!;
+  assert.deepEqual([item.triggerSide, item.status, item.confirmedLongQuantity, item.reducedQuantity], ['long', 'completed', '0.02', '0.01']);
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, manual.symbol, 'short'), '0.03');
+  assert.equal(h.binance.arrived.place, 0);
+  assert.ok(!JSON.stringify(first.adl).includes(SIM_ACCOUNTS.bybit));
+  h.advance(100);
+  await h.ex.refreshNativePortfolio();
+  assert.equal(h.bybit.arrived.place, 1);
+  setShort('0.01');
+  h.advance(100);
+  const second = await h.ex.refreshNativePortfolio();
+  assert.equal(second.adl.incidents.length, 2);
+  assert.equal(second.adl.incidents[0]!.triggerSide, 'short');
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, manual.symbol, 'long'), '0.01');
+  assert.equal(h.bybit.arrived.place, 1);
+}));
+
+test('无盈利证据、同步减仓及任务自身平仓均不触发反向 ADL', () => fixture(async h => {
+  const setLong = (qty: string) => h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', qty, '105000');
+  const setShort = (qty: string) => h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', qty, '120000');
+  setLong('0.04'); setShort('0.04');
+  await h.ex.refreshNativePortfolio();
+  setLong('0.03'); setShort('0.03');
+  await h.ex.refreshNativePortfolio();
+  setLong('0.02');
+  assert.equal((await h.ex.refreshNativePortfolio()).adl.incidents.length, 0);
+  setShort('0.02');
+  await h.ex.refreshNativePortfolio();
+  const close = await h.ex.nativePreview({ ...manual, action: 'close' }, SESSION);
+  assert.equal((await settle(h, h.ex.confirm(confirm(close.id), SESSION).job.id)).status, 'completed');
+  assert.equal((await h.ex.refreshNativePortfolio()).adl.incidents.length, 0);
+}));

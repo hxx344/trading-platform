@@ -1,7 +1,7 @@
 import { accountKey, ContractError, exactKeys, oneOf, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
-import { add, cmp } from '../decimal.ts';
+import { add, cmp, mul } from '../decimal.ts';
 import { createNativePortfolio, emptyNativePortfolioView, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
@@ -153,6 +153,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
+    checkIncrease(pair.plan);
     storePreview(pair.plan, session);
     return pair;
   }
@@ -213,6 +214,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       fence: pairExecution.fence,
       now,
       callTimeoutMs: executor.budgets.callTimeoutMs,
+      maxAgeMs: executor.budgets.sendQuoteMaxAgeMs,
+      futureToleranceMs: executor.budgets.futureToleranceMs,
+      checkConflict: (symbol, venues) => checkExternalNativeConflict?.(symbol, venues, 'close'),
       pauseOwnedRule: (pair, reason) => nativeRules?.pauseForAdl(pair, reason) ?? null,
     });
   }
@@ -289,6 +293,28 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       throw error;
     }
   }
+  function portfolioView(rules: ReturnType<ReturnType<typeof CreateNativeRules>['view']>, activeVenues: Venue[]) {
+    if (!nativePortfolio) return emptyNativePortfolioView(now());
+    const view = nativePortfolio.view(rules, activeVenues, manualMarks());
+    adlGuard?.describePairs(nativePortfolio.boundPositions(), view.pairs);
+    return view;
+  }
+
+  /** 从配对带入的增量不能因换绑、平仓、仓量变化或重新配对而退化成普通开仓。 */
+  function checkIncrease(plan: PairPreview) {
+    const ticket = plan.intent.native;
+    if (!ticket?.increase) return;
+    const { baselineId, held } = ticket.increase;
+    const view = portfolioView(requireNative().view(), activeNativeBindings().map(binding => binding.venue));
+    const pair = view.pairs.find(p => p.increaseBaselineId === baselineId && p.symbol === ticket.symbol
+      && p.longVenue === ticket.longVenue && p.shortVenue === ticket.shortVenue);
+    if (!pair || cmp(pair.matchedQuantity, held) !== 0 || plan.legs.some(leg =>
+      cmp(mul(leg.baseline, leg.instrument.contractSize), held) !== 0 || (leg.instrument.assetClass ?? 'crypto') !== pair.assetClass
+      || cmp(leg.instrument.contractSize, pair[leg.side].contractSize) !== 0)) {
+      reject('native_increase_changed', '配对账户、持仓或监控状态已变化，请刷新持仓后重新带入加仓', 409);
+    }
+  }
+
   function nativeOverviewStateView() {
     const activeVenues = [...byVenue.keys()].filter(venue => nativeRules && pairExecution.boundAccount(venue) && pairExecution.venueAvailable(venue));
     const rules = nativeRules?.view() ?? [];
@@ -296,7 +322,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
       jobs: executor.recentJobStatuses(20, 'native'),
-      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
+      portfolio: portfolioView(rules, activeVenues),
       adl: adlGuard?.view() ?? { enabled: false, pendingReviewCount: 0, incidents: [] },
     };
   }
@@ -311,7 +337,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
         const waiting = rules.some(rule => !rule.stopping && rule.lastJob === job.id && (rule.phase === 'waiting' || rule.phase === 'holding'));
         return waiting ? { ...job, ruleWaiting: true } : job;
       }),
-      portfolio: nativePortfolio ? nativePortfolio.view(rules, activeVenues, manualMarks()) : emptyNativePortfolioView(now()),
+      portfolio: portfolioView(rules, activeVenues),
       adl: adlGuard?.view() ?? { enabled: false, pendingReviewCount: 0, incidents: [] },
     };
   }
@@ -544,6 +570,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
       adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
       requireNative().guard(ticket, session);
+      checkIncrease(plan);
     },
     accountChanged() { nativePortfolioDirty = true; },
     jobFinalized(job: Job) {

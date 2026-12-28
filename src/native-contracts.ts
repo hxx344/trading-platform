@@ -1,4 +1,4 @@
-import { VENUES, decimalField, exactKeys, integer, isObject, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
+import { UUID, text, VENUES, decimalField, exactKeys, integer, isObject, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
 import { cmp, fromUnits, units } from './decimal.ts';
 import { isNativeSymbol } from './live/native-symbols.ts';
 
@@ -48,6 +48,8 @@ export interface NativeTicket extends NativePair {
   slippageBps: number;
   firstLegMaker?: true;
   emergencyClose?: true;
+  /** 单次加仓绑定服务端已核实的双腿基线，quantity 仍只表示本次增量。 */
+  increase?: { baselineId: string; held: string };
   automation?: NativeAutomation;
 }
 export function nativeMakerLeadIsShort(ticket: Pick<NativeTicket, 'longVenue' | 'shortVenue' | 'firstLegMaker'>): boolean {
@@ -91,7 +93,7 @@ function parseLadder(value: unknown): NativeLadder {
   return ladder;
 }
 export function parseNativeTicket(input: unknown): NativeTicket {
-  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation', 'firstLegMaker', 'emergencyClose']);
+  const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation', 'firstLegMaker', 'emergencyClose', 'increase']);
   if (typeof row.symbol !== 'string' || !isNativeSymbol(row.symbol)) return reject('invalid_value', '原生 USDT 永续合约无效');
   const symbol = row.symbol;
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所'), shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
@@ -118,6 +120,11 @@ export function parseNativeTicket(input: unknown): NativeTicket {
     ...(firstLegMaker ? { firstLegMaker: true } : {}),
     ...(emergencyClose ? { emergencyClose: true } : {}),
   };
+  if (row.increase !== undefined) {
+    if (action !== 'open' || row.automation !== undefined) reject('native_increase', '配对加仓仅支持单次手动开仓');
+    const increase = exactKeys(row.increase, ['baselineId', 'held']);
+    ticket.increase = { baselineId: text(increase.baselineId, '配对基线', UUID), held: decimalField(increase.held, '每腿现有数量') };
+  }
   if (row.automation === undefined) return ticket;
   if (isObject(row.automation) && Object.hasOwn(row.automation, 'timed')) {
     if (firstLegMaker) reject('native_maker', '首腿被动挂单（Alo / Post-Only）仅支持单次双腿委托与固定数量自动规则');

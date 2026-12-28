@@ -6,7 +6,7 @@ import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } 
 import { ACCOUNT_MODES, accountKey, VENUE_SETTLE_ASSET, type AccountBinding, type Venue } from '../src/contracts.ts';
 import { isZero, sub } from '../src/decimal.ts';
 import { WriterLostError } from '../src/legs/executor.ts';
-import { adlClientOrderId, createNativeAdlGuard, type NativeAdlAttemptRecord, type NativeAdlIncident } from '../src/native-spread/adl-guard.ts';
+import { adlClientOrderId, createNativeAdlGuard, planNativeAdlReduction, type NativeAdlAttemptRecord, type NativeAdlIncident } from '../src/native-spread/adl-guard.ts';
 
 const START = Date.UTC(2026, 11, 27, 2, 10, 0);
 const LONG: Venue = 'aster', SHORT: Venue = 'hyperliquid';
@@ -47,7 +47,7 @@ function venueFake(venue: Venue, now: () => number) {
       state.calls.push(`place:${request.clientOrderId}`);
       state.placed.push(request);
       if (state.onPlace) return state.onPlace(request);
-      state.long = sub(state.long, request.quantity);
+      state[request.positionSide] = sub(state[request.positionSide], request.quantity);
       return report(request, 'filled', request.quantity, now());
     },
     query: async (_b: AccountBinding, request: OrderRequest) => {
@@ -60,7 +60,7 @@ function venueFake(venue: Venue, now: () => number) {
 
 function report(request: OrderRequest, status: 'filled' | 'canceled', filled: string, at: number): OrderReport {
   return {
-    clientOrderId: request.clientOrderId, remoteId: `r-${request.clientOrderId}`, symbol: request.symbol, side: 'sell', quantity: request.quantity,
+    clientOrderId: request.clientOrderId, remoteId: `r-${request.clientOrderId}`, symbol: request.symbol, side: request.side, quantity: request.quantity,
     filledQuantity: filled, averagePrice: isZero(filled) ? null : '2995', status, terminal: true, updatedAt: at,
   };
 }
@@ -302,7 +302,7 @@ test('坏的历史记录不挡旧库补核，旧事件推进失败也不挡新�
   h.short.state.short = '10';
   const slots = () => ([[h.long, 'long'], [h.short, 'short']] as const).map(([venue, side]) => ({
     binding: venue.state.binding,
-    positions: { data: [{ symbol: 'ETHUSDT', tradableNative: true, side, quantity: venue.state[side], unrealizedPnl: '100', entryPrice: '3100', markPrice: '3000' }], error: null },
+    positions: { data: [{ symbol: 'ETHUSDT', tradableNative: true, side, quantity: venue.state[side], contractSize: '1', unrealizedPnl: '100', entryPrice: '3100', markPrice: '3000' }], receivedAt: h.clock.now, error: null },
   })) as unknown as Parameters<ReturnType<typeof h.start>['inspectPortfolio']>[0];
   const guard = h.start();
   await assert.rejects(guard.inspectPortfolio(slots()), SyntaxError);
@@ -324,4 +324,74 @@ test('旧库补核写库失败后，下一轮继续补核', async () => {
   h.db.exec('DROP TRIGGER busy; DROP TRIGGER busy2;');
   await guard.inspectPortfolio([]);
   assert.equal(h.read(old.id).attempts[0]?.state, 'filled');
+});
+
+const longDrop = {
+  symbol: 'ETHUSDT', shortVenue: SHORT, longVenue: LONG, triggerSide: 'long' as const,
+  previousLongQuantity: '10', longProfitable: true,
+};
+
+test('盈利多腿下降，空腿买回按卖一向内取整，重启先查买单，部成仅补差额', async () => {
+  const h = harness();
+  h.long.state.long = '8';
+  h.short.state.short = '10';
+  h.short.state.onPlace = request => {
+    assert.deepEqual([request.side, request.positionSide, request.reduceOnly, request.timeInForce, request.limitPrice], ['buy', 'short', true, 'ioc', '3007']);
+    h.loseWriter();
+    return report(request, 'canceled', '0.5', h.clock.now);
+  };
+  await assert.rejects(h.start().evaluateAndGuard(longDrop), WriterLostError);
+  const [first] = h.short.state.placed;
+  const id = String(h.db.prepare('SELECT id FROM native_adl_incidents').get()!.id);
+  const pending = h.read(id);
+  assert.deepEqual([pending.triggerSide, pending.status, pending.attempts[0]?.state], ['long', 'awaiting_reconcile', 'sending']);
+  h.regainWriter();
+  h.short.state.short = '9.5';
+  h.short.state.onPlace = null;
+  h.short.state.onQuery = request => {
+    assert.deepEqual(request, first);
+    return report(request, 'canceled', '0.5', h.clock.now);
+  };
+  const restarted = h.start();
+  await restarted.inspectPortfolio([]);
+  assert.deepEqual(h.short.state.placed.map(r => [r.side, r.positionSide, r.quantity]), [['buy', 'short', '2'], ['buy', 'short', '1.5']]);
+  assert.deepEqual([h.read(id).status, h.read(id).reducedQuantity, h.short.state.short], ['completed', '2', '8']);
+  assert.equal(h.long.state.placed.length, 0);
+});
+
+test('买空原号查无或被误报为卖单均转人工，补回、活动挂单和过期行情不触发多减', async () => {
+  for (const scenario of ['missing', 'side', 'restored', 'active', 'stale']) {
+    const h = harness();
+    h.long.state.long = '8'; h.short.state.short = '10';
+    if (scenario === 'restored') h.long.state.long = '10';
+    if (scenario === 'active') {
+      const account = h.short.connector.account.bind(h.short.connector);
+      h.short.connector.account = async (...args) => ({ ...await account(...args), openOrders: [{ symbol: 'ETHUSDT', clientOrderId: null, remoteId: 'ext' }] });
+    }
+    if (scenario === 'stale') {
+      const quote = h.short.connector.quote.bind(h.short.connector);
+      h.short.connector.quote = async (...args) => ({ ...await quote(...args), sourceTime: START - 60_000 });
+    }
+    h.short.state.onPlace = () => { throw new VenueError('uncertain', '断线'); };
+    if (scenario === 'side') h.short.state.onQuery = req => ({ ...report(req, 'filled', req.quantity, START), side: 'sell' });
+    const guard = h.start();
+    const result = await guard.evaluateAndGuard(longDrop);
+    for (let i = 0; i < 4; i++) await guard.inspectPortfolio([]);
+    assert.equal(h.short.state.placed.length, scenario === 'missing' || scenario === 'side' ? 1 : 0, scenario);
+    if (result.triggered) {
+      assert.equal(h.read(result.incident!.id).status, 'manual_review', scenario);
+      assert.throws(() => guard.guardPair('ETHUSDT', [SHORT]), { code: 'native_adl_active' });
+    }
+  }
+});
+
+test('买空保护价按卖一和合约面值计算，最小一张也不越过单档额度', () => {
+  const input = { venue: 'okx' as const, quote: { bid: '2499', ask: '2500' },
+    instrument: { contractSize: '0.1', quantityStep: '1', minQuantity: '1', maxQuantity: '500', maxMarketQuantity: '500', tickSize: '0.1' },
+    positionSide: 'short' as const, liveShortQuantity: '2', remainingQuantity: '0.65', attemptIndex: 0 };
+  const plan = planNativeAdlReduction(input);
+  assert.ok(plan.ok);
+  assert.deepEqual([plan.quantity, plan.orderQuantity, plan.limitPrice, plan.side], ['0.6', '6', '2505', 'buy']);
+  assert.equal(planNativeAdlReduction({ ...input, sweepWorstAsk: '2504' }).ok, false);
+  assert.equal(planNativeAdlReduction({ ...input, quote: { bid: '120000', ask: '120001' } }).ok, false);
 });

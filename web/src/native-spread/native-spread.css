@@ -138,6 +138,8 @@
 .native-tag.accent{background:var(--accent-subtle);color:var(--accent)}
 .native-table-wide td .button{min-height:28px;padding:4px 10px;font-size:11px}
 /* 跨所配对持仓：两腿列左对齐成块，数值列右对齐，行间加分隔线。 */
+.native-pair-actions{display:flex;flex-direction:column;align-items:flex-end;gap:var(--space-xs)}
+@media(max-width:760px){.native-pair-actions{flex-direction:row;flex-wrap:wrap;gap:var(--space-sm)}}
 .native-pairs-table th.native-text-col,.native-pairs-table td.native-text-col{text-align:left}
 .native-pairs-table .trading-leg-name>span.trading-warning{color:var(--warning)}
 .native-leg{display:flex;flex-direction:column;align-items:flex-start;gap:3px}

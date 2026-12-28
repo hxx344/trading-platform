@@ -278,6 +278,7 @@ export interface NativeFundingDraft {
   settlementFreeze?: boolean;
 }
 export interface NativeForm extends NativePair {
+  increase?: NativeTicket['increase'];
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
   firstLegMaker?: boolean;
   emergencyClose?: boolean;
@@ -331,6 +332,7 @@ export function makeNativeTicket(form: NativeForm) {
     shortVenue: form.shortVenue,
     action: form.mode === 'close' ? 'close' : 'open',
     slippageBps,
+    ...(form.increase ? { increase: form.increase } : {}),
     ...(form.firstLegMaker && !form.timed && !draft ? { firstLegMaker: true } : {}),
     ...(form.emergencyClose && form.mode === 'close' && !form.timed ? { emergencyClose: true } : {}),
   };
@@ -513,11 +515,29 @@ export function matchNativeSymbols(symbols: readonly string[], query: string, li
   }
   return { items: [...starts, ...contains].slice(0, limit), total: starts.length + contains.length };
 }
+export function prefillNativeIncrease(
+  prev: NativeForm,
+  pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity' | 'increaseBaselineId' | 'canCloseManually'>,
+): NativeForm {
+  if (!pair.increaseBaselineId || !pair.canCloseManually) throw new Error('配对尚未核实，暂不能加仓');
+  return {
+    mode: 'open', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue,
+    increase: { baselineId: pair.increaseBaselineId, held: pair.matchedQuantity },
+    quantity: '', slippage: prev.slippage, open: '', close: '', budget: '', rounds: '1',
+  };
+}
+
+export function exitNativeIncrease(form: NativeForm): NativeForm {
+  if (!form.increase) return form;
+  const { increase: _increase, firstLegMaker: _maker, ...base } = form;
+  return { ...base, quantity: '' };
+}
+
 export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
 ): NativeForm {
-  const { funding: _dropFunding, ...base } = setNativeTimed(prev, false);
+  const { funding: _dropFunding, ...base } = setNativeTimed(exitNativeIncrease(prev), false);
   return { ...base, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
 }
 

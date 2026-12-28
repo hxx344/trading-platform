@@ -4,7 +4,7 @@ import {
   balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
-  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
+  prefillNativeClose, prefillNativeIncrease, exitNativeIncrease, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
 } from '../src/native-spread/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -571,4 +571,20 @@ test('#89 P2-5：formatNativeLegPosition 清晰展示双向持仓（含等量净
     formatNativeLegPosition({ bound: true, position: { side: 'short', quantity: '1.5', longQuantity: '1', shortQuantity: '2.5' }, positionStatus: 'ok' }, 'ETH'),
     '双向 多 1 / 空 2.5 ETH（净空 1.5）',
   );
+});
+
+test('带入加仓清空上次委托的数量和条件，锁定配对基线，退出及带入平仓不保留加仓指令', () => {
+  const id = '11223344-2222-4333-8444-555555555555';
+  const pair = { symbol: 'ETHUSDT', longVenue: 'okx', shortVenue: 'binance', matchedQuantity: '3', canCloseManually: true, increaseBaselineId: id };
+  const old = { mode: 'auto', quantity: '55', timed: {}, ladder: { repeat: true }, firstLegMaker: true, funding: {}, emergencyClose: true, slippage: '12' };
+  const form = prefillNativeIncrease(old, pair);
+  assert.equal(form.quantity, '');
+  assert.throws(() => makeNativeTicket(form));
+  const ticket = makeNativeTicket({ ...form, quantity: '0.25' });
+  assert.deepEqual(ticket, { action: 'open', symbol: 'ETHUSDT', longVenue: 'okx', shortVenue: 'binance', quantity: '0.25',
+    slippageBps: 12, increase: { baselineId: id, held: '3' } });
+  assert.throws(() => checkNativePreview(ticket, { ...ticket, increase: undefined }));
+  assert.throws(() => prefillNativeIncrease(old, { ...pair, canCloseManually: false }));
+  assert.equal(exitNativeIncrease({ ...form, quantity: '0.1' }).quantity, '');
+  assert.equal(prefillNativeClose(form, pair).increase, undefined);
 });

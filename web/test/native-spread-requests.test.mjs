@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { nativeCommandStore, nativeResolution } from '../src/native-spread/native-spread-requests.ts';
+import { nativeCommandStore, nativePreview, nativeResolution } from '../src/native-spread/native-spread-requests.ts';
 
 function tab() {
   const data = new Map();
@@ -108,4 +108,17 @@ test('同会话的预览须匹配原编号、操作类型和两腿交易所，�
   assert.throws(() => nativeResolution(command, { state: 'accepted' }));
   assert.deepEqual(nativeResolution(command, { state: 'unknown', preview }), { state: 'unknown' });
   assert.deepEqual(nativeResolution(command, { state: 'expired' }), { state: 'expired' });
+});
+
+test('加仓预览分别按面值核对真正原仓和本次两腿委托量', () => {
+  const preview = openPreview(randomUUID(), false);
+  preview.intent.native.increase = { baselineId: randomUUID(), held: '3' };
+  Object.assign(preview.legs[0], { baseline: '30', quantity: '10', instrument: { contractSize: '0.1' } });
+  preview.legs[1].baseline = '3';
+  assert.equal(nativePreview(preview).intent.native.increase.held, '3');
+  preview.legs[0].baseline = '3';
+  assert.throws(() => nativePreview(preview), /原仓/);
+  preview.legs[0].baseline = '30';
+  preview.legs[1].quantity = '4';
+  assert.throws(() => nativePreview(preview), /新增/);
 });

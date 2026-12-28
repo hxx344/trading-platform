@@ -76,6 +76,8 @@ export interface NativeSpreadPositionPair {
   ruleId: string | null;
   rulePhase: string | null;
   canCloseManually: boolean;
+  adlStatus?: 'monitoring' | 'pending' | 'waiting' | 'unavailable';
+  increaseBaselineId?: string;
 }
 
 export interface NativeUnmatchedPosition {

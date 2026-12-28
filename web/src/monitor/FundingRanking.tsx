@@ -69,13 +69,13 @@ export default function FundingRanking({ onExpired }: { onExpired: () => void })
       </span>
       {curated ? (
         <div className="scanner-curated-checks">
-          <label className="scanner-curated-check">
+          <label className="scanner-curated-check" title="全部已接入永续场所均已提供单边 OI；若存在无合约 OI 场所则按 24h 成交额 ≥ 门槛核验">
             <input
               type="checkbox"
               checked={query.allowUnsupportedOiByVolume}
               onChange={e => setQuery(prev => ({ ...prev, allowUnsupportedOiByVolume: e.target.checked }))}
             />
-            OI未披露场所按24h量核验
+            无合约OI场所按24h量核验
           </label>
           <label className="scanner-curated-check">
             <input

@@ -135,8 +135,8 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
       <span className="scanner-curated-summary">
         {curatedActive
           ? (fundingSort
-              ? 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 30d稳健 + σ≤10% · 排除 Kraken（OI未披露按量核验 · Var 7d采样）'
-              : 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 排除 Kraken（OI未披露按量核验）')
+              ? 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 30d稳健 + σ≤10% · 排除 Kraken（Var 7d采样）'
+              : 'Top100 或 FDV≥$1B · 弱腿量/OI≥$5M · 排除 Kraken')
           : '全市场模式：不限市值/FDV、流动性与波动门槛，可点「精选」一键聚焦主流高流动性标的'}
       </span>
     </div> : null}

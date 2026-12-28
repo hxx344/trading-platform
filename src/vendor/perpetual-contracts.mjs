@@ -12,8 +12,6 @@ const STABLE_QUOTES = new Set(['USDT', 'USDC', 'USD1']);
 const SCALED_BASES = new Set(['PEPE', 'SHIB', 'BONK', 'FLOKI', 'LUNC', 'XEC', 'SATS', 'RATS', 'CAT', 'CHEEMS', 'BABYDOGE', 'WHY', 'MOG', 'TOSHI', 'NOT', 'BTT', 'DOGS', 'TURBO', 'MUMU', 'NEIRO', 'APU']);
 const HL_SCALED = new Set(['kPEPE', 'kSHIB', 'kBONK', 'kFLOKI', 'kLUNC', 'kDOGS']);
 const VERIFIED_US_SHARES = new Set(['SNDK', 'NBIS', 'GPRO', 'IONQ']);
-// Bybit's ordinary crypto category is an explicit empty string, not a missing field.
-const STANDARD_CRYPTO = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'LTC', 'BCH', 'DOT', 'BNB', 'SUI', 'TRX', 'TON']);
 
 function number(value, positive = false) {
   if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
@@ -52,14 +50,15 @@ function takerMetadata(value, source, now, scale = 1) {
 }
 
 /** Retail VIP0 rates; fee-group-info contains Pro/MM schedules instead.
- * Innovation contracts have a separate schedule, e.g. AKEUSDT. TradFi and
- * unknown categories must not silently inherit the normal crypto fee.
+ * Innovation contracts use 0.11%; standard crypto and TradFi stock/ETF linear
+ * perpetuals use VIP0 0.055%. Other categories (commodity/forex/index or
+ * unknown) remain null and require an account override.
  * https://www.bybit.com/en/help-center/article/Trading-Fee-Structure
  * https://bybit-exchange.github.io/docs/v5/market/instrument
  */
 function bybitTakerMetadata(row, now) {
   const type = String(row.symbolType ?? '').toLowerCase();
-  const rate = type === 'innovation' ? 0.0011 : ['', 'crypto'].includes(type) ? 0.00055 : null;
+  const rate = type === 'innovation' ? 0.0011 : ['', 'crypto', 'stock', 'etf'].includes(type) ? 0.00055 : null;
   return takerMetadata(rate, 'bybit-standard', now);
 }
 
@@ -254,7 +253,14 @@ export async function discoverLinearContracts(exchangeId, { fetchImpl = fetch, s
       if (page.length > BYBIT_CATALOG_PAGE_SIZE) throw new Error('Bybit: market page exceeds requested limit');
       rows.push(...page
         .filter(row => row.status === 'Trading' && row.contractType === 'LinearPerpetual' && !row.isPreListing && STABLE_QUOTES.has(row.quoteCoin) && row.settleCoin === row.quoteCoin)
-        .map(row => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...classifyMarketIdentity(exchangeId, row.baseCoin, row), ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, identityVerified: row.symbolType === 'innovation' || (row.symbolType === '' && STANDARD_CRYPTO.has(row.baseCoin)), fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 })));
+        .map(row => {
+          const identity = classifyMarketIdentity(exchangeId, row.baseCoin, row);
+          const symbolType = typeof row.symbolType === 'string' ? row.symbolType.toLowerCase() : null;
+          const identityVerified = identity.assetClass === 'crypto' && identity.comparable !== false
+            && !row.isPreListing && !row.marketRegion && !row.underlyingTicker
+            && symbolType !== null && ['', 'crypto', 'innovation'].includes(symbolType);
+          return market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.launchTime, now), ...bybitTakerMetadata(row, now), collateralCurrency: row.settleCoin, identityVerified, fundingIntervalHours: number(row.fundingInterval, true) === null ? null : Number(row.fundingInterval) / 60 });
+        }));
       cursor = data.result.nextPageCursor ?? '';
       if (typeof cursor !== 'string' || cursor.length > 4096) throw new Error('Bybit: invalid pagination cursor');
       if (cursor && seen.has(cursor)) throw new Error('Bybit: repeated pagination cursor');
@@ -267,7 +273,13 @@ export async function discoverLinearContracts(exchangeId, { fetchImpl = fetch, s
       // Keep announced delistings while trading. A true flag with zero open
       // positions is explicitly already delisted in Gate's contract schema.
       .filter(row => row.type === 'direct' && row.name?.endsWith('_USDT') && (!row.status || row.status === 'trading') && !(row.in_delisting === true && number(row.position_size) === 0))
-      .map(row => market(exchangeId, row.name, row.name.slice(0, -5), 'USDT', { ...classifyMarketIdentity(exchangeId, row.name.slice(0, -5), row), ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), contractSize: number(row.quanto_multiplier, true), fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 }));
+      .map(row => {
+        const rawBase = row.name.slice(0, -5);
+        const identity = classifyMarketIdentity(exchangeId, rawBase, row);
+        const identityVerified = identity.assetClass === 'crypto' && identity.comparable !== false
+          && (row.contract_type === '' || row.contract_type === 'crypto') && row.is_pre_market === false;
+        return market(exchangeId, row.name, rawBase, 'USDT', { ...identity, identityVerified, ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), contractSize: number(row.quanto_multiplier, true), fundingIntervalHours: number(row.funding_interval, true) === null ? null : Number(row.funding_interval) / 3600 });
+      });
   } else {
     throw new Error(`Unsupported exchange: ${exchangeId}`);
   }

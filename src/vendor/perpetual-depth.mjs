@@ -34,7 +34,7 @@ export class NodeWebSocket extends WsCompatibleSocket {
 // https://docs.kraken.com/api-reference/market-data/get-order-book
 const LEVELS = 50;
 // Background auto-verification only touches REST depth venues; never open periodic one-shot WS connections in background.
-export const REST_DEPTH_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy']);
+export const REST_DEPTH_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy', 'lighter', 'rh-lighter']);
 
 /** Shared bounded budget for depth, metadata and FX. Errors never grow a queue. */
 export function createInspectionBudget({ clock = Date.now, spacingMs = 500, maxPerMinute = 60, concurrency = 2, maxQueue = 12 } = {}) {
@@ -101,7 +101,7 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       const data = await readBoundedJson(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal });
       const code = data?.retCode ?? data?.code;
       if (code !== undefined && !['0', '00000', '200'].includes(String(code))) {
-        if (['429', '10006', '50011', '-1003'].includes(String(code))) noteRateLimit();
+        if (['429', '10006', '50011', '-1003', '20558'].includes(String(code))) noteRateLimit();
         throw failure(`公开接口返回错误 ${String(code).slice(0, 25)}`, 502);
       }
       return data;
@@ -193,9 +193,9 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       });
     }));
   }
-  async function loadBook(quote, market, lane = budget) {
+  async function loadBook(quote, market, lane = budget, background = false) {
     const { exchange, symbol } = quote, symbolParam = encodeURIComponent(symbol);
-    let data, source, sourceTime, bids, asks, transport = 'rest';
+    let data, source, sourceTime, bids, asks, transport = 'rest', omitTimeFallback = false, verifyUncrossed = false;
     const unit = await contractSize(quote, market, lane);
     if (['binance', 'aster'].includes(exchange)) {
       source = `https://fapi.${exchange === 'binance' ? 'binance.com' : 'asterdex.com'}/fapi/v1/depth?symbol=${symbolParam}&limit=${LEVELS}`;
@@ -225,13 +225,43 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       if (data.coin !== symbol) throw failure('Hyperliquid 返回合约与请求不一致');
       [bids, asks] = data.levels ?? []; sourceTime = data.time;
     } else if (['lighter', 'rh-lighter'].includes(exchange)) {
-      const result = await lighterSnapshot(quote, market); ({ data, source, transport } = result);
-      bids = data.order_book?.bids; asks = data.order_book?.asks; sourceTime = data.timestamp;
+      if (background) {
+        if (!Number.isInteger(market?.marketId) || market.marketId < 0 || market.marketId > 32767) throw failure('合约目录缺少 Lighter market_id');
+        const host = exchange === 'lighter' ? 'mainnet.zklighter.elliot.ai' : 'api.rh.lighter.xyz';
+        source = `https://${host}/api/v1/orderBookOrders?market_id=${market.marketId}&limit=250`;
+        data = await json(source, undefined, lane);
+        if (!Array.isArray(data?.bids) || !Array.isArray(data?.asks)) throw failure('Lighter 盘口格式异常', 502);
+        for (const sideRows of [data.bids, data.asks]) {
+          for (const item of sideRows.slice(0, 250)) {
+            if (!item || typeof item !== 'object') continue;
+            const idx = item.market_index ?? item.market_id;
+            if (idx !== undefined && Number(idx) !== market.marketId) throw failure('Lighter 盘口返回合约与请求不一致', 502);
+          }
+        }
+        bids = data.bids; asks = data.asks;
+        const rawTs = data.timestamp ?? data.last_updated_at;
+        if (rawTs === undefined || rawTs === null) {
+          omitTimeFallback = true;
+          sourceTime = null;
+        } else {
+          const parsedTs = Number(rawTs);
+          sourceTime = Number.isFinite(parsedTs) && parsedTs > 1e14 ? Math.floor(parsedTs / 1000)
+            : Number.isFinite(parsedTs) && parsedTs > 0 && parsedTs < 1e11 ? parsedTs * 1000 : parsedTs;
+        }
+        verifyUncrossed = true;
+      } else {
+        const result = await lighterSnapshot(quote, market); ({ data, source, transport } = result);
+        bids = data.order_book?.bids; asks = data.order_book?.asks; sourceTime = data.timestamp;
+      }
     } else throw failure('该交易所的盘口暂未接入');
     const receivedAt = clock();
-    return { exchange, symbol, base: quote.base, quoteCurrency: quote.quoteCurrency, source, sourceTime: validTime(sourceTime, receivedAt), receivedAt, transport,
-      bids: normalizeDepthLevels(bids, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'bids' }),
-      asks: normalizeDepthLevels(asks, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'asks' }) };
+    const normBids = normalizeDepthLevels(bids, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'bids' });
+    const normAsks = normalizeDepthLevels(asks, { multiplier: positive(market?.multiplier ?? quote.multiplier) ?? 1, contractSize: unit, side: 'asks' });
+    if (verifyUncrossed && (!normBids.length || !normAsks.length || normBids[0][0] >= normAsks[0][0])) {
+      throw failure('Lighter 盘口为空或买卖价格倒挂', 502);
+    }
+    return { exchange, symbol, base: quote.base, quoteCurrency: quote.quoteCurrency, source, sourceTime: omitTimeFallback ? receivedAt : validTime(sourceTime, receivedAt), receivedAt, transport,
+      bids: normBids, asks: normAsks };
   }
   function bookIdentity(quote, market) {
     return JSON.stringify([perpetualContractIdentity(quote), market?.marketId ?? null, market?.multiplier ?? quote.multiplier ?? 1,
@@ -247,7 +277,8 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
     const secondaryStore = background ? books : bgBooks;
     const primaryCap = background ? backgroundMaxMarkets : maxMarkets;
     const lane = background ? bgBudget : budget;
-    for (const store of [primaryStore, secondaryStore]) {
+    const stores = !background && ['lighter', 'rh-lighter'].includes(quote.exchange) ? [primaryStore] : [primaryStore, secondaryStore];
+    for (const store of stores) {
       const cached = store.get(key);
       if (!cached || cached.identity !== identity) continue;
       if (store === primaryStore && cached.flight) return cached.flight;
@@ -259,7 +290,7 @@ export function createPerpetualExecutionService({ getQuote, getMarket = () => nu
       return Promise.resolve({ reason: background ? '后台深度校验队列已满，稍后自动重试' : '全站最多同时校验 10 个合约，请 30 秒后重试' });
     }
     const entry = { at: now, identity, value: null, flight: null };
-    entry.flight = loadBook(quote, market, lane).catch(error => ({ reason: error.message })).then(value => { entry.value = value; entry.at = clock(); entry.flight = null; return value; });
+    entry.flight = loadBook(quote, market, lane, background).catch(error => ({ reason: error.message })).then(value => { entry.value = value; entry.at = clock(); entry.flight = null; return value; });
     primaryStore.set(key, entry); return entry.flight;
   }
   async function fx() {

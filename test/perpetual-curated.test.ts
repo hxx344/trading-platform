@@ -36,13 +36,15 @@ test('perpetual-curated 常量与高 FDV / 流动性判据边界（含 OI 未披
   assert.equal(CURATED_PERPETUAL_EXCHANGES.includes('aster'), true);
   assert.equal(CURATED_PERPETUAL_EXCHANGES.includes('rh-lighter'), true);
   assert.equal(CURATED_PERPETUAL_EXCHANGES.includes('entropy'), true);
-  assert.equal(OI_UNSUPPORTED_VENUES.has('lighter'), true);
-  assert.equal(OI_UNSUPPORTED_VENUES.has('rh-lighter'), true);
-  assert.equal(OI_UNSUPPORTED_VENUES.has('aster'), true);
+  assert.equal(OI_UNSUPPORTED_VENUES.has('lighter'), false);
+  assert.equal(OI_UNSUPPORTED_VENUES.has('rh-lighter'), false);
+  assert.equal(OI_UNSUPPORTED_VENUES.has('aster'), false);
   assert.equal(OI_UNSUPPORTED_VENUES.has('hl-spot'), true);
   assert.equal(OI_UNSUPPORTED_VENUES.has('hl-staked'), true);
   assert.equal(isOiSupportedVenue('binance'), true);
-  assert.equal(isOiSupportedVenue('lighter'), false);
+  assert.equal(isOiSupportedVenue('lighter'), true);
+  assert.equal(isOiSupportedVenue('rh-lighter'), true);
+  assert.equal(isOiSupportedVenue('aster'), true);
   assert.equal(isOiSupportedVenue('hl-spot'), false);
 
   // effectiveValuationUsd: fdvUsd ?? marketCapUsd，忽略非法值
@@ -77,16 +79,24 @@ test('perpetual-curated 常量与高 FDV / 流动性判据边界（含 OI 未披
     'missing_oi',
   );
   assert.deepEqual(
-    evaluateLegLiquidity({ venue: 'lighter', volume24hUsd: 5e6, openInterestUsd: null }, thresholds),
+    evaluateLegLiquidity({ venue: 'lighter', volume24hUsd: 8e6, openInterestUsd: 6e6 }, thresholds),
+    { pass: true, oiSupported: true, passedByVolumeFallback: false, reason: 'ok' },
+  );
+  assert.equal(
+    evaluateLegLiquidity({ venue: 'lighter', volume24hUsd: 8e6, openInterestUsd: null }, thresholds).reason,
+    'missing_oi',
+  );
+  assert.equal(
+    evaluateLegLiquidity({ venue: 'aster', volume24hUsd: 4e6, openInterestUsd: 8e6 }, thresholds).reason,
+    'low_volume',
+  );
+  assert.deepEqual(
+    evaluateLegLiquidity({ venue: 'hl-spot', volume24hUsd: 5e6, openInterestUsd: null }, thresholds),
     { pass: true, oiSupported: false, passedByVolumeFallback: true, reason: 'ok' },
   );
   assert.equal(
-    evaluateLegLiquidity({ venue: 'aster', volume24hUsd: 4e6, openInterestUsd: null }, thresholds).reason,
-    'low_volume',
-  );
-  assert.equal(
     evaluateLegLiquidity(
-      { venue: 'rh-lighter', volume24hUsd: 20e6, openInterestUsd: null },
+      { venue: 'hl-staked', volume24hUsd: 20e6, openInterestUsd: null },
       { ...thresholds, allowUnsupportedOiByVolume: false },
     ).reason,
     'oi_unsupported_strict',
@@ -202,21 +212,24 @@ test('fundingRankingHttp 精选过滤在 Top-30 截断之前执行，排除 Krak
     transport: 'ws' as const,
   });
 
-  // 35 个高年化但低 FDV 的垃圾币 + Kraken 的 BTC + Binance 的 BTC + Lighter 的 ETH（OI 未披露但 24h 量达标）
+  // 35 个高年化但低 FDV 的垃圾币 + Kraken 的 BTC + Binance 的 BTC + Lighter 的 ETH（实盘单边 OI 达标）+ Lighter 的 SOL（缺 OI 须严格剔除）
   const quotes = [
     ...Array.from({ length: 35 }, (_, i) => makeQuote('binance', `SHIT${i}`, 0.01)),
     makeQuote('kraken', 'BTC', 0.005),
     makeQuote('binance', 'BTC', 0.0008),
     makeQuote('lighter', 'ETH', 0.0006),
+    makeQuote('lighter', 'SOL', 0.0007),
   ];
   const fundamentals: Record<string, { coinId: string; name: string; marketCapRank: number; fdvUsd: number; marketCapUsd: number; updatedAt: number }> = {
     BTC: { coinId: 'bitcoin', name: 'Bitcoin', marketCapRank: 1, fdvUsd: 2e12, marketCapUsd: 1.9e12, updatedAt: now },
     ETH: { coinId: 'ethereum', name: 'Ethereum', marketCapRank: 2, fdvUsd: 400e9, marketCapUsd: 400e9, updatedAt: now },
+    SOL: { coinId: 'solana', name: 'Solana', marketCapRank: 5, fdvUsd: 80e9, marketCapUsd: 80e9, updatedAt: now },
   };
   const metrics: Record<string, { volume24hUsd: number | null; volume24hAt: number | null; openInterestUsd: number | null; openInterestAt: number | null; oiSupported: boolean; source: 'metrics' }> = {
     'kraken:BTCUSDT': { volume24hUsd: 20e6, volume24hAt: now, openInterestUsd: 10e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
     'binance:BTCUSDT': { volume24hUsd: 500e6, volume24hAt: now, openInterestUsd: 300e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
-    'lighter:ETH': { volume24hUsd: 9e6, volume24hAt: now, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
+    'lighter:ETH': { volume24hUsd: 9e6, volume24hAt: now, openInterestUsd: 8e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
+    'lighter:SOL': { volume24hUsd: 15e6, volume24hAt: now, openInterestUsd: null, openInterestAt: null, oiSupported: true, source: 'metrics' },
   };
   for (let i = 0; i < 35; i++) {
     fundamentals[`SHIT${i}`] = { coinId: `shit-${i}`, name: `Shit ${i}`, marketCapRank: 800 + i, fdvUsd: 10e6, marketCapUsd: 8e6, updatedAt: now };
@@ -258,16 +271,17 @@ test('fundingRankingHttp 精选过滤在 Top-30 截断之前执行，排除 Krak
     guardReply() {},
   } as ModuleRequest);
 
-  // 精选模式：35 个垃圾币与 Kraken 均被过滤在 Top-30 截断前，Binance BTC 与 Lighter ETH 保留
+  // 精选模式：35 个垃圾币、Kraken 与缺失 OI 的 Lighter SOL 均被剔除，Binance BTC 与达标 OI 的 Lighter ETH 保留且非回退
   const curatedReply = await call('?preset=curated');
   if (!('status' in curatedReply)) assert.fail('expected json reply');
   assert.equal(curatedReply.status, 200);
-  const curatedBody = curatedReply.body as { rows: { exchange: string; base?: string; oiFallback?: boolean }[] };
+  const curatedBody = curatedReply.body as { rows: { exchange: string; base?: string; oiFallback?: boolean; openInterestUsd?: number | null }[] };
   assert.deepEqual(curatedBody.rows.map(r => `${r.exchange}:${r.base}`), ['binance:BTC', 'lighter:ETH']);
-  assert.equal(curatedBody.rows[1]?.oiFallback, true);
+  assert.equal(Boolean(curatedBody.rows[1]?.oiFallback), false);
+  assert.equal(curatedBody.rows[1]?.openInterestUsd, 8e6);
 
-  // 关闭 OI 未披露按量核验后，Lighter 被剔除
-  const strictOiReply = await call('?preset=curated&allowUnsupportedOiByVolume=0');
+  // 提高 OI 门槛至 10M 后，Lighter ETH（OI 8M）按真实 OI 被剔除
+  const strictOiReply = await call('?preset=curated&minOi=10000000');
   if (!('status' in strictOiReply)) assert.fail('expected json reply');
   assert.equal(strictOiReply.status, 200);
   const strictOiBody = strictOiReply.body as { rows: { exchange: string; base?: string }[] };

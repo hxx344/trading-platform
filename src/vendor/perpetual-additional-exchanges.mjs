@@ -1,12 +1,55 @@
 // 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/additional-exchanges.mjs（提交 c84ba27），改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）；另按 perpetual-equities.mjs 的核对清单扩充两处的每股合约（docs/monitor.md《股票类合约跨所配对》）。
 // Public feeds only. Robinhood Lighter is a separate deployment and order book;
 // Entropy is the `io` HIP-3 namespace, not Hyperliquid's native perpetual venue.
-import { AUXILIARY_BOOK_POLL_MS, MAX_CATALOG_BYTES, RH_LIGHTER_BOOK_CONFIRM_MS } from './perpetual-collection-policy.mjs';
+import {
+  AUXILIARY_BOOK_POLL_MS, LIGHTER_TICKER_RECONNECT_BASE_MS, LIGHTER_TICKER_SHARD_GAP_MS,
+  LIGHTER_TICKER_START_DELAY_MS, MAX_CATALOG_BYTES, RH_LIGHTER_BOOK_CONFIRM_MS,
+  RH_LIGHTER_TICKER_MAX_SHARDS, RH_LIGHTER_TICKER_SEND_MS, RH_LIGHTER_TICKER_SHARD_SIZE,
+} from './perpetual-collection-policy.mjs';
 import { readJsonResponse } from './response.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { verifiedEquityTicker } from './perpetual-equities.mjs';
 import { equitySourceWindow } from './perpetual-stream.mjs';
 export { ADDITIONAL_EXCHANGES } from './perpetual-venues.mjs';
+
+const HOUR = 3_600_000;
+const LIGHTER_TICKER_PRIORITY = new Map([
+  'BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'DOGE', 'SUI', 'BNB', 'AVAX', 'LINK',
+  'ARB', 'OP', 'ADA', 'LTC', 'AAVE', 'UNI', 'NEAR', 'APT', 'ENA', 'TON', 'ZEC', 'PUMP',
+  'EQUITY:SPY', 'EQUITY:NVDA', 'EQUITY:TSLA', 'EQUITY:AAPL', 'EQUITY:AMD', 'EQUITY:COIN', 'EQUITY:HOOD', 'EQUITY:MSTR',
+].map((base, idx) => [base, idx]));
+
+/** Build bounded, serially staggered auxiliary ticker/<market_id> specs isolated from market_stats/all. */
+export function createLighterTickerSpecs(url, markets, { shardSize, maxShards, sendIntervalMs }) {
+  const eligible = markets
+    .filter(m => m.comparable !== false && Number.isInteger(m.marketId) && m.marketId >= 0)
+    .sort((a, b) => {
+      const pa = LIGHTER_TICKER_PRIORITY.get(a.base) ?? Number.MAX_SAFE_INTEGER;
+      const pb = LIGHTER_TICKER_PRIORITY.get(b.base) ?? Number.MAX_SAFE_INTEGER;
+      if (pa !== pb) return pa - pb;
+      return a.symbol.localeCompare(b.symbol);
+    })
+    .slice(0, shardSize * maxShards);
+  const specs = [];
+  let startDelayMs = LIGHTER_TICKER_START_DELAY_MS;
+  for (let i = 0; i < eligible.length; i += shardSize) {
+    const batch = eligible.slice(i, i + shardSize);
+    specs.push({
+      url,
+      markets: batch,
+      context: {},
+      auxiliary: true,
+      reconnectBaseMs: LIGHTER_TICKER_RECONNECT_BASE_MS,
+      subscribe: batch.map(m => ({ type: 'subscribe', channel: `ticker/${m.marketId}` })),
+      sendIntervalMs,
+      startDelayMs,
+      heartbeat: { type: 'ping' },
+      heartbeatMs: 30_000,
+    });
+    startDelayMs += batch.length * sendIntervalMs + LIGHTER_TICKER_SHARD_GAP_MS;
+  }
+  return specs;
+}
 
 const RH_API = 'https://api.rh.lighter.xyz';
 const HL_API = 'https://api.hyperliquid.xyz/info';
@@ -130,7 +173,7 @@ function timestamp(value) {
 }
 function quote(market, receivedAt, sourceTime, fields, venueTime = sourceTime, unit = 'ms') {
   const equity = market.base.startsWith('EQUITY:'), range = equity ? equitySourceWindow(venueTime, unit) : null;
-  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.assetClass === 'string' ? { assetClass: market.assetClass } : {}), ...(typeof market.identitySource === 'string' ? { identitySource: market.identitySource } : {}), ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
+  return { id: market.id, exchange: market.exchange, symbol: market.symbol, base: market.base, displayBase: market.displayBase, quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, multiplier: market.multiplier, ...(typeof market.assetClass === 'string' ? { assetClass: market.assetClass } : {}), ...(typeof market.identitySource === 'string' ? { identitySource: market.identitySource } : {}), ...(typeof market.identityVerified === 'boolean' ? { identityVerified: market.identityVerified } : {}), ...(typeof market.contractUnit === 'string' ? { contractUnit: market.contractUnit } : {}), ...(typeof market.comparable === 'boolean' ? { comparable: market.comparable } : {}), receivedAt, sourceTime: range ? Math.floor(range[0] / 1_000) : sourceTime, ...(equity ? { equitySourceUs: range } : {}), transport: 'ws', ...fields };
 }
 async function request(url, options, fetchImpl, signal) {
   const requestSignal = anySignal([signal], 15_000);
@@ -171,7 +214,8 @@ export async function discoverAdditionalMarkets(exchangeId, { fetchImpl = fetch,
         : share ? '每股' : crypto ? '每枚' : preipo ? '平台独立 Pre-IPO 规格' : 'rh-Lighter 独立合约规格';
       const assetClass = share ? 'equity' : crypto ? 'crypto' : 'other';
       const identitySource = share ? 'rh-lighter:verified-equity' : crypto ? 'rh-lighter:verified-crypto' : 'rh-lighter:unverified';
-      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, assetClass, identitySource, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
+      const identityVerified = crypto && (item.funding_premium_multiplier === undefined || Number(item.funding_premium_multiplier) === 100);
+      return { id: `rh-lighter:${item.symbol}`, exchange: 'rh-lighter', symbol: item.symbol, base, displayBase: item.symbol, quoteCurrency: 'USDG', collateralCurrency: 'USDG', multiplier: 1, assetClass, identitySource, identityVerified, fundingIntervalHours: 1, marketId: item.market_id, contractUnit, comparable: share || crypto, takerFeeRate, takerFeeAt: takerFeeRate === null ? null : now, takerFeeSource: takerFeeRate === null ? null : 'rh-lighter-standard' };
     });
   }
   if (exchangeId === 'entropy') {
@@ -223,10 +267,13 @@ export function createAdditionalSubscriptions(exchangeId, markets) {
   const selected = markets.filter(market => market.exchange === exchangeId);
   if (!selected.length) return [];
   if (exchangeId === 'rh-lighter') {
-    // The official market_stats stream carries current best_bid/ask_price.
-    // Refresh its snapshot for unchanged markets without per-market tickers.
-    return [{ url: `${RH_API.replace('https:', 'wss:')}/stream?readonly=true`, markets: selected, context: {}, subscribe: [{ type: 'subscribe', channel: 'market_stats/all' }], sendIntervalMs: 400, heartbeat: { type: 'ping' }, heartbeatMs: 30000,
-      poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: RH_LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 400 } }];
+    const wsUrl = `${RH_API.replace('https:', 'wss:')}/stream?readonly=true`;
+    // Primary connection carries market_stats/all only; auxiliary ticker/<id> shards supply L1 bidSize/askSize under strict throttling.
+    return [
+      { url: wsUrl, markets: selected, context: {}, subscribe: [{ type: 'subscribe', channel: 'market_stats/all' }], sendIntervalMs: 400, heartbeat: { type: 'ping' }, heartbeatMs: 30000,
+        poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: RH_LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 400, afterSnapshot: 'subscribed/market_stats' } },
+      ...createLighterTickerSpecs(wsUrl, selected, { shardSize: RH_LIGHTER_TICKER_SHARD_SIZE, maxShards: RH_LIGHTER_TICKER_MAX_SHARDS, sendIntervalMs: RH_LIGHTER_TICKER_SEND_MS }),
+    ];
   }
   if (exchangeId === 'entropy') {
     const chunks = [];
@@ -258,15 +305,17 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
     if (match && payload.ticker && ['subscribed/ticker', 'update/ticker'].includes(payload.type)) {
       if (!isExternalMarketOpen(payload.ticker, exchangeId)) return [];
       const market = context.marketIdIndex.get(Number(match[1]));
-      if (!market || payload.ticker.s !== market.symbol) return [];
-      const sourceTime = timestamp(payload.ticker.last_updated_at ?? payload.last_updated_at ?? payload.timestamp);
+      if (!market || (payload.ticker.s !== undefined && payload.ticker.s !== market.symbol)) return [];
+      const us = payload.ticker.last_updated_at ?? payload.last_updated_at;
+      const usNum = price(us);
+      const usIsMicro = usNum !== null && usNum > 1e14;
+      const sourceTime = timestamp(us ?? payload.timestamp);
       context.bboTimes ??= new Map();
       if (sourceTime !== null && sourceTime < (context.bboTimes.get(market.id) ?? 0)) return [];
       if (sourceTime !== null) context.bboTimes.set(market.id, sourceTime);
       const side = value => price(value?.size) === null ? null : price(value?.price);
       const sideSize = value => side(value) === null ? null : price(value?.size);
-      const us = payload.ticker.last_updated_at ?? payload.last_updated_at;
-      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a), bidSize: sideSize(payload.ticker.b), askSize: sideSize(payload.ticker.a) }, us ?? payload.timestamp, us == null ? 'ms' : 'us')];
+      return [quote(market, receivedAt, sourceTime, { bid: side(payload.ticker.b), ask: side(payload.ticker.a), bidSize: sideSize(payload.ticker.b), askSize: sideSize(payload.ticker.a) }, us ?? payload.timestamp, usIsMicro ? 'us' : 'ms')];
     }
     if (!/^market_stats:(?:all|\d+)$/.test(payload.channel ?? '') || !['subscribed/market_stats', 'update/market_stats'].includes(payload.type) || !payload.market_stats) return [];
     const stats = payload.channel === 'market_stats:all' ? Object.values(payload.market_stats) : [payload.market_stats];
@@ -288,6 +337,7 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
         const rate = finite(item.current_funding_rate);
         fields.fundingRate = rate === null ? null : rate / 100;
         fields.fundingIntervalHours = 1;
+        fields.nextFundingAt = rate === null ? null : Math.floor((parsedTime || receivedAt) / HOUR + 1) * HOUR;
         hasFields = true;
       }
       // Only present price fields confirm a book. Mark/funding-only frames
@@ -317,7 +367,12 @@ export function parseAdditionalMessage(exchangeId, payload, markets, receivedAt 
       const fields = {};
       if (present(data.ctx.markPx)) fields.mark = price(data.ctx.markPx);
       if (market.base.startsWith('EQUITY:') && present(data.ctx.oraclePx)) fields.equityIndex = price(data.ctx.oraclePx);
-      if (present(data.ctx.funding)) { fields.fundingRate = finite(data.ctx.funding); fields.fundingIntervalHours = 1; }
+      if (present(data.ctx.funding)) {
+        const rate = finite(data.ctx.funding);
+        fields.fundingRate = rate;
+        fields.fundingIntervalHours = 1;
+        fields.nextFundingAt = rate === null ? null : Math.floor(receivedAt / HOUR + 1) * HOUR;
+      }
       return Object.keys(fields).length ? [quote(market, receivedAt, null, fields)] : [];
     }
   }

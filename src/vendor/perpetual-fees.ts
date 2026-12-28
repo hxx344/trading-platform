@@ -74,6 +74,7 @@ export function resolveTakerFee(quote: TakerFeeQuote, overrides: TakerFeeOverrid
     if (quote.base.includes(':')) return missing('独立合约费率待核实，可填写账户费率');
     if (quote.quoteCurrency === 'USDT') return published(0.05, '普通账户 USDT 永续 · 未计 BNB / VIP 优惠', 'https://www.binance.com/en/support/faq/detail/360033544231');
     if (quote.quoteCurrency === 'USDC') return published(0.04, 'USDC 永续公开活动费率 · 未计账户优惠', 'https://www.binance.com/en/support/announcement/detail/03180947641b414ebcb9a6c407fe80e2');
+    if (quote.quoteCurrency === 'USD1') return published(0.04, 'USD1 永续公开活动费率 · 未计账户优惠', 'https://www.binance.com/en/support/faq/detail/360033544231');
   }
   if (quote.exchange === 'gate' && !quote.base.includes(':') && quote.quoteCurrency === 'USDT') return published(0.05, 'VIP 0 · 不使用点卡；目录点卡费率不作普通账户费率', 'https://www.gate.com/futures');
   // The existing adapter uses the oracle quote currency for native markets

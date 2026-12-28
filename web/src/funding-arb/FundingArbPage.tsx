@@ -1324,7 +1324,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
               </select>
             </label>
 
-            <label className="funding-arb-check-label">
+            <label className="funding-arb-check-label" title="针对无合约 OI 的现货合成腿（如 HyperCore hl-spot / hl-staked）按 24h 成交额核验；全部永续场所均已接入单边 OI">
               <input
                 type="checkbox"
                 checked={query.allowUnsupportedOiByVolume !== false}

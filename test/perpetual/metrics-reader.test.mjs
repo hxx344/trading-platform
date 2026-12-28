@@ -88,19 +88,55 @@ test('Hyperliquid matches metadata positions and preserves native vs HIP-3 names
   await assert.rejects(f.reader(market('entropy', 'SNDK', { dex: 'io', quoteCurrency: 'USDC' })), /命名空间/);
 });
 
-test('Lighter deployments never share a cache or assume the undocumented OI denomination', async () => {
-  const f = fixture(() => reply({ code: 200, order_book_details: [{ market_id: 1, symbol: 'BTC', market_type: 'perp', daily_quote_token_volume: 900, open_interest: 999, mark_price: '50000' }] }));
+test('Lighter deployments isolate caches and compute single-sided OI from open_interest times mark or last trade price without reapplying multiplier', async () => {
+  const f = fixture(() => reply({ code: 200, order_book_details: [
+    { market_id: 1, symbol: 'BTC', market_type: 'perp', daily_quote_token_volume: 900, open_interest: 999, mark_price: '50000', last_trade_price: '49000' },
+    { market_id: 2, symbol: '1000PEPE', market_type: 'perp', daily_quote_token_volume: 500, open_interest: 200, mark_price: '', last_trade_price: '0.02' },
+    { market_id: 3, symbol: 'ZERO', market_type: 'perp', daily_quote_token_volume: 0, open_interest: 0, mark_price: '10' },
+  ] }));
   const a = await f.reader(market('lighter', 'BTC', { marketId: 1, quoteCurrency: 'USDC' }));
   const b = await f.reader(market('rh-lighter', 'BTC', { marketId: 1, quoteCurrency: 'USDG' }));
+  const fallback = await f.reader(market('lighter', '1000PEPE', { marketId: 2, quoteCurrency: 'USDC', multiplier: 1000 }));
+  const zero = await f.reader(market('lighter', 'ZERO', { marketId: 3, quoteCurrency: 'USDC' }));
   assert.equal(a.volume24h.currency, 'USDC'); assert.equal(b.volume24h.currency, 'USDG');
-  assert.equal(a.openInterest.value, null); assert.match(a.openInterest.error, /单位/); assert.equal(new Set(f.calls.map(row => new URL(row.url).host)).size, 2);
+  assert.equal(a.openInterest.value, 999 * 50000); assert.equal(a.openInterest.currency, 'USDC'); assert.equal(a.openInterest.error, '');
+  assert.equal(b.openInterest.value, 999 * 50000); assert.equal(b.openInterest.currency, 'USDG');
+  assert.equal(fallback.openInterest.value, 200 * 0.02); assert.match(fallback.openInterest.source, /last_trade_price/);
+  assert.equal(zero.openInterest.value, 0); assert.equal(zero.volume24h.value, 0);
+  assert.equal(new Set(f.calls.map(row => new URL(row.url).host)).size, 2);
   await assert.rejects(f.reader(market('lighter', 'ETH', { marketId: 1, quoteCurrency: 'USDC' })), /标识不匹配/);
 });
 
-test('Aster uses documented bulk quote volume without inventing an OI endpoint', async () => {
-  const f = fixture(() => reply([{ symbol: 'BTCUSD1', quoteVolume: '1000', closeTime: NOW }]));
+test('Aster computes single-sided OI from openInterest times premiumIndex markPrice with lastPrice fallback and anti-rejuvenation timestamp', async () => {
+  const f = fixture((url, _init, now) => {
+    if (url.includes('ticker/24hr')) return reply([{ symbol: 'BTCUSD1', quoteVolume: '1000', lastPrice: '98000', closeTime: now }]);
+    if (url.includes('openInterest')) return reply({ symbol: 'BTCUSD1', openInterest: '2.5', time: now - 5_000 });
+    if (url.includes('premiumIndex')) return reply([{ symbol: 'BTCUSD1', markPrice: '100000', time: now - 2_000 }]);
+    return { ok: false, status: 404 };
+  });
   const result = await f.reader(market('aster', 'BTCUSD1', { quoteCurrency: 'USD1' }));
-  assert.equal(result.volume24h.currency, 'USD1'); assert.equal(result.openInterest.value, null); assert.equal(f.calls.length, 1); assert.match(f.calls[0].url, /ticker\/24hr$/);
+  assert.equal(result.volume24h.currency, 'USD1'); assert.equal(result.volume24h.value, 1000);
+  assert.equal(result.openInterest.value, 250_000); assert.equal(result.openInterest.currency, 'USD1');
+  assert.equal(result.openInterest.observedAt, NOW - 5_000);
+  assert.equal(f.calls.length, 3);
+  assert.ok(f.calls.some(c => c.url.includes('ticker/24hr')) && f.calls.some(c => c.url.includes('openInterest?symbol=BTCUSD1')) && f.calls.some(c => c.url.includes('premiumIndex')));
+
+  // 30s ticker/premiumIndex refresh keeps 5m OI bucket cached and never rejuvenates observedAt past the OI timestamp.
+  f.advance(30_000);
+  const next = await f.reader(market('aster', 'BTCUSD1', { quoteCurrency: 'USD1' }));
+  assert.equal(f.calls.filter(c => c.url.includes('openInterest')).length, 1);
+  assert.equal(next.openInterest.observedAt, NOW - 5_000);
+
+  // When premiumIndex fails, Aster falls back to ticker/24hr lastPrice without losing OI.
+  const fb = fixture(url => {
+    if (url.includes('ticker/24hr')) return reply([{ symbol: 'ETHUSDT', quoteVolume: '2000', lastPrice: '3000', closeTime: NOW - 1_000 }]);
+    if (url.includes('openInterest')) return reply({ symbol: 'ETHUSDT', openInterest: '10', time: NOW - 3_000 });
+    return { ok: false, status: 500 };
+  });
+  const fbRes = await fb.reader(market('aster', 'ETHUSDT'));
+  assert.equal(fbRes.openInterest.value, 30_000);
+  assert.equal(fbRes.openInterest.observedAt, NOW - 3_000);
+  assert.match(fbRes.openInterest.source, /lastPrice/);
 });
 
 const candles = (end, { hole, unconfirmed = false } = {}) => Array.from({ length: 289 }, (_, index) => {

@@ -8,9 +8,12 @@
  * Prices are per underlying coin; fundingRate is a decimal per funding interval.
  * parseMessage returns PARTIAL updates. Missing fields must never refresh old BBOs.
  */
-import { discoverAdditionalMarkets, createAdditionalSubscriptions, parseAdditionalMessage, getAdditionalControlResponse } from './perpetual-additional-exchanges.mjs';
+import { discoverAdditionalMarkets, createAdditionalSubscriptions, createLighterTickerSpecs, parseAdditionalMessage, getAdditionalControlResponse } from './perpetual-additional-exchanges.mjs';
 import { discoverKrakenMarkets, createKrakenSubscriptions, parseKrakenMessage } from './perpetual-kraken.mjs';
-import { AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS, MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
+import {
+  AUXILIARY_BOOK_POLL_MS, BULK_BOOK_CONFIRM_MS, LIGHTER_BOOK_CONFIRM_MS,
+  LIGHTER_TICKER_MAX_SHARDS, LIGHTER_TICKER_SEND_MS, LIGHTER_TICKER_SHARD_SIZE, MAX_CATALOG_BYTES,
+} from './perpetual-collection-policy.mjs';
 import { ExchangeResponseError } from './response.mjs';
 import {
   STABLE_QUOTES, activeMarkets, assertArray, classifyMarketIdentity, delistingMetadata, discoverLinearContracts,
@@ -49,8 +52,8 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         const asterRate = ['rwa', 'equity'].includes(identity.assetClass) ? 0.00009 : identity.assetClass === 'crypto' ? row.quoteAsset === 'USDT' ? 0.0004 : row.quoteAsset === 'USD1' ? 0.00005 : null : null;
         return market(exchangeId, row.symbol, row.baseAsset, row.quoteAsset, {
           ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.onboardDate, now),
-          ...(exchangeId === 'binance' ? { collateralCurrency: row.marginAsset, identitySource: `${identity.identitySource};underlyingType=${row.underlyingType ?? 'unknown'}`, identityVerified: row.underlyingType === 'COIN' && identity.assetClass === 'crypto' } : {}),
-          ...(exchangeId === 'aster' ? takerMetadata(asterRate, 'aster-standard', now) : {}),
+          ...(exchangeId === 'binance' ? { collateralCurrency: row.marginAsset, identitySource: `${identity.identitySource};underlyingType=${row.underlyingType ?? 'unknown'}`, identityVerified: row.underlyingType === 'COIN' && identity.assetClass === 'crypto' && identity.comparable !== false } : {}),
+          ...(exchangeId === 'aster' ? { ...takerMetadata(asterRate, 'aster-standard', now), identityVerified: identity.assetClass === 'crypto' && identity.comparable !== false && row.underlyingType === 'COIN' && Number(row.symbolType) !== 1 } : {}),
           // Binance fundingInfo lists adjusted intervals; unlisted contracts use 8h.
           // On a failed metadata read, keep the interval unknown.
           fundingIntervalHours: fundingBySymbol.get(row.symbol) ?? (exchangeId === 'binance' && funding ? 8 : null),
@@ -66,7 +69,9 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         // L208: OKX ticker sizes are contract counts; only retain ctVal when linear base-denominated and standard ctMult === 1.
         const contractSize = row.ctType === 'linear' && row.ctValCcy === row.instId.split('-')[0] && (!row.ctMult || Number(row.ctMult) === 1)
           ? number(row.ctVal, true) : null;
-        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), contractSize });
+        const identityVerified = identity.assetClass === 'crypto' && identity.comparable !== false
+          && ['1', '2'].includes(String(row.instCategory ?? '')) && row.ruleType === 'normal';
+        return market(exchangeId, row.instId, rawBase, row.settleCcy, { ...identity, identityVerified, ...delistingMetadata(exchangeId, row), ...listingTime(row.listTime, now), ...takerMetadata(rate, 'okx-standard', now), contractSize });
       });
   } else if (exchangeId === 'bitget') {
     const results = await Promise.allSettled(['USDT-FUTURES', 'USDC-FUTURES'].map(async productType => {
@@ -75,7 +80,7 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
         .filter(row => row.symbolStatus === 'normal' && row.symbolType === 'perpetual' && STABLE_QUOTES.has(row.quoteCoin))
         // RWA rows carry no stock / commodity / index field: keep only the verified share contracts.
         .map(row => ({ row, identity: (productType === 'USDT-FUTURES' ? equityIdentity(exchangeId, String(row.baseCoin).toUpperCase(), row) : null) ?? (row.isRwa === 'YES' ? null : { assetClass: 'crypto', identitySource: `symbolType=${row.symbolType};isRwa=${row.isRwa ?? ''}` }) })).filter(item => item.identity)
-        .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
+        .map(({ row, identity }) => market(exchangeId, row.symbol, row.baseCoin, row.quoteCoin, { productType, ...identity, identityVerified: identity.assetClass === 'crypto' && identity.comparable !== false && row.isRwa === 'NO', ...delistingMetadata(exchangeId, row), ...reduceOnlyMetadata(exchangeId, row, now), ...takerMetadata(row.takerFeeRate, 'bitget-contract', now), fundingIntervalHours: number(row.fundInterval, true) }));
     }));
     // Publishing the other product alone would retire contracts from the last complete catalog.
     const limited = results.find(result => result.status === 'rejected' && result.reason instanceof ExchangeResponseError && result.reason.code === 'response_limit');
@@ -86,14 +91,17 @@ export async function discoverMarkets(exchangeId, { fetchImpl = fetch, signal, n
     const data = await request('https://api.hyperliquid.xyz/info', options, { type: 'meta' });
     rows = assertArray(data.universe, exchangeId)
       .filter(row => !row.isDelisted && row.name && !row.name.includes(':'))
-      .map(row => market(exchangeId, row.name, row.name, ['HYPE', 'PURR'].includes(row.name) ? 'USDC' : 'USDT', { settlementCurrency: 'USDC', fundingIntervalHours: 1, assetClass: 'crypto', identitySource: 'Hyperliquid native meta.universe + independently verified Binance COIN identity; contract-specifications USDC settlement' }));
+      .map(row => market(exchangeId, row.name, row.name, ['HYPE', 'PURR'].includes(row.name) ? 'USDC' : 'USDT', { settlementCurrency: 'USDC', fundingIntervalHours: 1, assetClass: 'crypto', identityVerified: true, identitySource: 'Hyperliquid native meta.universe + independently verified Binance COIN identity; contract-specifications USDC settlement' }));
   } else if (exchangeId === 'lighter') {
     const data = await request('https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails', options);
     rows = assertArray(data.order_book_details, exchangeId)
       .filter(row => row.status === 'active' && row.market_type === 'perp' && Number.isInteger(row.market_id))
       // Lighter's public market fee fields are percentages, not fractions.
       // https://apidocs.lighter.xyz/reference/orderbooks
-      .map(row => market(exchangeId, row.symbol, row.symbol, 'USDC', { ...classifyMarketIdentity(exchangeId, row.symbol, row), ...takerMetadata(row.taker_fee, 'lighter-standard', now, 100), marketId: row.market_id, fundingIntervalHours: 1 }));
+      .map(row => {
+        const identity = classifyMarketIdentity(exchangeId, row.symbol, row);
+        return market(exchangeId, row.symbol, row.symbol, 'USDC', { ...identity, identityVerified: identity.assetClass === 'crypto' && identity.comparable !== false, ...takerMetadata(row.taker_fee, 'lighter-standard', now, 100), marketId: row.market_id, fundingIntervalHours: 1 });
+      });
   } else {
     throw new Error(`Unsupported exchange: ${exchangeId}`);
   }
@@ -174,12 +182,17 @@ export function createSubscriptions(exchangeId, inputMarkets) {
         poll: { messages: group.map((row, id) => ({ method: 'post', id, request: { type: 'info', payload: { type: 'l2Book', coin: row.symbol } } })), intervalMs: AUXILIARY_BOOK_POLL_MS, sendIntervalMs: 100, staleBookAfterMs: 15_000, maxPerMinute: 60 } }));
   }
   if (exchangeId === 'lighter') {
+    const wsUrl = 'wss://mainnet.zklighter.elliot.ai/stream?readonly=true';
     // Request unchanged real BBOs with room for a 5s pair-time gap.
     // Public data only. Do not interrupt a slow initial snapshot with a timed unsubscribe.
-    return [connection('wss://mainnet.zklighter.elliot.ai/stream?readonly=true', markets,
-      [{ type: 'subscribe', channel: 'market_stats/all' }],
-      { heartbeat: { type: 'ping' }, heartbeatMs: 30_000, sendIntervalMs: 400,
-        poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 10, afterSnapshot: 'subscribed/market_stats' } })];
+    // Auxiliary ticker/<id> shards run on separate throttled connections so L1 sizes never disturb market_stats/all.
+    return [
+      connection(wsUrl, markets,
+        [{ type: 'subscribe', channel: 'market_stats/all' }],
+        { heartbeat: { type: 'ping' }, heartbeatMs: 30_000, sendIntervalMs: 400,
+          poll: { messages: [{ type: 'unsubscribe', channel: 'market_stats/all' }, { type: 'subscribe', channel: 'market_stats/all' }], intervalMs: LIGHTER_BOOK_CONFIRM_MS, sendIntervalMs: 10, afterSnapshot: 'subscribed/market_stats' } }),
+      ...createLighterTickerSpecs(wsUrl, markets, { shardSize: LIGHTER_TICKER_SHARD_SIZE, maxShards: LIGHTER_TICKER_MAX_SHARDS, sendIntervalMs: LIGHTER_TICKER_SEND_MS }),
+    ];
   }
   throw new Error(`Unsupported exchange: ${exchangeId}`);
 }
@@ -220,7 +233,7 @@ function checkProtocolError(exchangeId, message) {
   }
 }
 
-const ROW_META_KEYS = ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource'];
+const ROW_META_KEYS = ['displayBase', 'assetClass', 'comparable', 'contractUnit', 'identitySource', 'identityVerified'];
 const SCALED_PRICE_KEYS = ['bid', 'ask', 'mark', 'equityIndex', 'last'];
 const SCALED_SIZE_KEYS = ['bidSize', 'askSize'];
 const RAW_QUOTE_KEYS = ['fundingRate', 'fundingIntervalHours', 'nextFundingAt'];
@@ -502,7 +515,16 @@ export function parseMessage(exchangeId, payload, markets, receivedAt = Date.now
     if (decoded.channel?.startsWith('ticker:') && decoded.ticker) {
       const row = decoded.ticker, m = byMarket.get(decoded.channel.split(':')[1]);
       const us = row.last_updated_at ?? decoded.last_updated_at;
-      if (m && (row.s === undefined || row.s === m.symbol)) add(m.symbol, decoded.timestamp ?? timestamp(us, 'us'), { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size), bidSize: bestSize(row.b?.price ?? null, row.b?.size), askSize: bestSize(row.a?.price ?? null, row.a?.size) }, us ?? decoded.timestamp, us == null ? 'ms' : 'us');
+      const usNum = number(us, true);
+      const usIsMicro = usNum !== null && usNum > 1e14;
+      const usMs = usNum === null ? null : usIsMicro ? Math.floor(usNum / 1000) : usNum < 1e11 ? usNum * 1000 : usNum;
+      const sourceTime = timestamp(decoded.timestamp) ?? usMs;
+      if (m && (row.s === undefined || row.s === m.symbol)) {
+        context.bboTimes ??= new Map();
+        if (sourceTime !== null && sourceTime < (context.bboTimes.get(m.id) ?? 0)) return out;
+        if (sourceTime !== null) context.bboTimes.set(m.id, sourceTime);
+        add(m.symbol, sourceTime, { bid: bestPrice(row.b?.price ?? null, row.b?.size), ask: bestPrice(row.a?.price ?? null, row.a?.size), bidSize: bestSize(row.b?.price ?? null, row.b?.size), askSize: bestSize(row.a?.price ?? null, row.a?.size) }, us ?? decoded.timestamp, usIsMicro ? 'us' : 'ms');
+      }
     } else if (decoded.channel?.startsWith('market_stats:') && decoded.market_stats) {
       const stats = decoded.market_stats;
       const entries = stats.market_id !== undefined ? [stats] : Object.values(stats);

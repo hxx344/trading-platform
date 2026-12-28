@@ -922,7 +922,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
             generatedAt: clock,
             legs: {
               'binance:ETHUSDT': { key: 'binance:ETHUSDT', exchange: 'binance', symbol: 'ETHUSDT', identity: 'binance:ETHUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 80e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
-              'lighter:ETH': { key: 'lighter:ETH', exchange: 'lighter', symbol: 'ETH', identity: 'lighter:ETH', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 12e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: null, currency: null, source: '', observedAt: null, error: 'unsupported' } },
+              'lighter:ETH': { key: 'lighter:ETH', exchange: 'lighter', symbol: 'ETH', identity: 'lighter:ETH', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 12e6, currency: 'USDC', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 8e6, currency: 'USDC', source: 'fixture', observedAt: clock, error: '' } },
               'kraken:PF_ETHUSD': { key: 'kraken:PF_ETHUSD', exchange: 'kraken', symbol: 'PF_ETHUSD', identity: 'kraken:PF_ETHUSD', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USD', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 15e6, currency: 'USD', source: 'fixture', observedAt: clock, error: '' } },
               'binance:MICROUSDT': { key: 'binance:MICROUSDT', exchange: 'binance', symbol: 'MICROUSDT', identity: 'binance:MICROUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 10e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
               'bybit:MICROUSDT': { key: 'bybit:MICROUSDT', exchange: 'bybit', symbol: 'MICROUSDT', identity: 'bybit:MICROUSDT', status: 'ready', fetchedAt: clock, error: '', volume24h: { value: 20e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' }, openInterest: { value: 10e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' } },
@@ -935,9 +935,9 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
               const [exchange, symbol] = key.split(':');
               legs[key] = {
                 key, exchange, symbol, identity: key, status: 'ready', fetchedAt: clock, error: '',
-                volume24h: { value: exchange === 'lighter' ? 12e6 : 50e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' },
+                volume24h: { value: exchange === 'lighter' ? 12e6 : 50e6, currency: exchange === 'lighter' ? 'USDC' : 'USDT', source: 'fixture', observedAt: clock, error: '' },
                 openInterest: exchange === 'lighter'
-                  ? { value: null, currency: null, source: '', observedAt: null, error: 'unsupported' }
+                  ? { value: 8e6, currency: 'USDC', source: 'fixture', observedAt: clock, error: '' }
                   : { value: 30e6, currency: 'USDT', source: 'fixture', observedAt: clock, error: '' },
               };
             }
@@ -976,7 +976,9 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await table.locator('tr', { hasText: 'ETH' }).first().waitFor();
     assert.equal(await table.locator('tr', { hasText: 'MICRO' }).count(), 0, '精选默认须过滤低 FDV MICRO');
     assert.equal(await table.locator('tr', { hasText: 'Kraken' }).count(), 0, '精选默认须排除 Kraken');
-    assert.match(await table.locator('tr', { hasText: 'ETH' }).first().innerText(), /#2[\s\S]*Lighter[\s\S]*Binance[\s\S]*OI 未披露·按量核验/);
+    const ethRowText = await table.locator('tr', { hasText: 'ETH' }).first().innerText();
+    assert.match(ethRowText, /#2[\s\S]*Lighter[\s\S]*Binance/);
+    assert.doesNotMatch(ethRowText, /OI 未披露/);
     await assertCleanLayout(page, '精选桌面 1280×800');
 
     await page.setViewportSize(mobile);

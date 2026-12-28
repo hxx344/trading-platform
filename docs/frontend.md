@@ -2,6 +2,10 @@
 
 2026-11-12 定稿。当时的页面是 `src/page.ts` 里手写的单个 HTML 字符串，功能少、难扩展（它现在只在发布包缺少页面构建产物时兜底显示）。改为 React + Vite：在 CI 里预构建成静态文件，随发布包分发，服务器运行时仍然不需要任何依赖。
 
+## 2026-12-29 永续监控 6 项数据完备性补齐与文案同步（R2，回滚 v0.404.1）
+
+三板块同步适配全永续场所单边 OI 接入（`lighter`、`rh-lighter`、`aster` 不再标示 `OI 未披露·按量核验`，仅保留现货合成腿 `hl-spot`、`hl-staked` 兜底与参数兼容）、`AUTO_DEPTH_VERIFY_EXCHANGES` 纳入 `lighter` / `rh-lighter`、主流加密对类型列正确渲染 `C`、Binance `USD1` 与 Bybit TradFi 股票/ETF 显示含费净价差/ROC/回本、`rh-Lighter` 与 `Entropy` 显示整点倒计时、Lighter 部署展示一档挂单量。详见 [docs/monitor.md](monitor.md#永续监控数据完备性与防限流补齐2026-12-29r2回滚版本-v04041)。
+
 ## 2026-12-29 跨所套利三板块精选预设与全市场切换（R2，回滚 v0.402.0）
 
 `#/funding-arb`（机会榜与多腿求解）、`#/monitor?monitor=perpetual`（合约价差）与 `#/monitor?monitor=perpetual&perpView=funding-ranking`（资金费率排行）默认激活「精选：高FDV低波强流动」（排行页为「精选：高FDV强流动」），顶部均提供一键切换「全市场」分段开关与条件摘要条，按需展示市值排名 `#Rank`、FDV、年化费差标准差 `σ`、`OI 未披露·按量核验` 与 Variational `7d采样` 徽章。三板块均在替身后端通过 1280×800 桌面与 390×844 手机无横向溢出、零 CSP 违规浏览器验收，详见 [docs/funding-arb.md](funding-arb.md) 与 [docs/monitor.md](monitor.md)。

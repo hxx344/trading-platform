@@ -566,7 +566,7 @@ export interface FundingArbStateQuery extends FundingArbEconomicsParams {
   minVolume24hUsd?: number | null;
   /** 可选弱腿最低持仓量 OI（USD）。 */
   minOiUsd?: number | null;
-  /** OI 未披露场所（Lighter / rh-Lighter / Aster）是否允许按 24h 成交额 >= max(minVol, minOi) 兜底核验并显式标注。 */
+  /** 无合约 OI 的现货合成腿（`hl-spot` / `hl-staked`）是否允许按 24h 成交额 >= max(minVol, minOi) 兜底核验并显式标注。 */
   allowUnsupportedOiByVolume?: boolean;
   /** 可选最大费差年化标准差（%，如 10 表示 <= 10%，缺失或不足严格不通过）。 */
   maxStdAnnPct?: number | null;

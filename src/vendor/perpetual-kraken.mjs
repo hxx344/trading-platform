@@ -50,7 +50,7 @@ export async function discoverKrakenMarkets({ fetchImpl = fetch, signal, now = D
       id: `kraken:${row.symbol}`, exchange: 'kraken', symbol: row.symbol, rawBase: row.base, base,
       quoteCurrency: 'USD', collateralCurrency: 'MULTI', settlementCurrency: 'USD', counterCurrency: 'USD',
       contractKind: 'linear', multiplier: 1, contractUnit: '每枚', fundingIntervalHours: 1, listedAt,
-      assetClass: isolated ? 'other' : 'crypto', comparable: !isolated, identityVerified: true,
+      assetClass: isolated ? 'other' : 'crypto', comparable: !isolated, identityVerified: !isolated,
       identitySource: `Kraken instruments: base=${row.base};quote=USD;type=flexible_futures;contractSize=1;tradfi=false;isExpired=false`,
       delisting: delistingAt !== null, delistingAt,
     });

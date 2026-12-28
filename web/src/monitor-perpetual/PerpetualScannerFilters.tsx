@@ -89,7 +89,7 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode 
     </fieldset> : null}
     {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">
       <legend><span>精选高 FDV 与双腿流动性</span><details className="scanner-range-help" name="scanner-range-help">
-        <summary aria-label="精选高 FDV 与双腿流动性说明">?</summary><p>加密标的满足 Top-N 排名或有效估值 ≥ 门槛即通过（两者均填为 OR）；弱腿 24h 成交额无豁免；Lighter / rh-Lighter / Aster 未披露持仓量，勾选按量核验后按 24h 成交额 ≥ max(量门槛, OI门槛) 放行并显式标注。</p>
+        <summary aria-label="精选高 FDV 与双腿流动性说明">?</summary><p>加密标的满足 Top-N 排名或有效估值 ≥ 门槛即通过（两者均填为 OR）；弱腿 24h 成交额无豁免；全部已接入永续场所均已提供单边持仓量，若存在无合约 OI 的场所，勾选按量核验后按 24h 成交额 ≥ max(量门槛, OI门槛) 放行并显式标注。</p>
       </details></legend>
       <div className="scanner-truth-grid">
         <label><span>最低 FDV / 市值 (M USD)</span><input name="curated-min-fdv-m" type="number" min={0} max={10000000} step={100} placeholder="不限" value={truthPrefs.minFdvUsd !== null ? Math.round(truthPrefs.minFdvUsd / 1_000_000) : ""} onChange={event => { const v = parseOpt(event.target.value, 0, 10_000_000); onUpdateTruth({ activePreset: null, minFdvUsd: v === null ? null : v * 1_000_000 }); }}/></label>
@@ -98,7 +98,7 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode 
         <label><span>弱腿持仓量 OI ≥ (M USD)</span><input name="curated-min-oi-m" type="number" min={0} max={1000000} step={1} placeholder="不限" value={truthPrefs.minWeakOiUsd !== null ? Number((truthPrefs.minWeakOiUsd / 1_000_000).toFixed(2)) : ""} onChange={event => { const v = parseOpt(event.target.value, 0, 1_000_000); onUpdateTruth({ activePreset: null, minWeakOiUsd: v === null ? null : v * 1_000_000 }); }}/></label>
       </div>
       <div className="scanner-truth-checks">
-        <label><input name="curated-allow-oi-fallback" type="checkbox" checked={truthPrefs.allowUnsupportedOiByVolume} onChange={event => onUpdateTruth({ activePreset: null, allowUnsupportedOiByVolume: event.target.checked })}/>OI 未披露场所按 24h 成交额核验（Lighter / rh-Lighter / Aster）</label>
+        <label><input name="curated-allow-oi-fallback" type="checkbox" checked={truthPrefs.allowUnsupportedOiByVolume} onChange={event => onUpdateTruth({ activePreset: null, allowUnsupportedOiByVolume: event.target.checked })}/>无合约 OI 场所按 24h 成交额核验</label>
       </div>
     </fieldset> : null}
     {truthPrefs && onUpdateTruth ? <fieldset className="scanner-truth-fieldset">

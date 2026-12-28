@@ -31,7 +31,8 @@ interface VenueState {
 }
 interface BookSide { connection: Connection; at: number; source: number | null }
 interface FundingObservation { rate: number; connectionId: number; sourceAt: number | null; receivedAt: number; transport: 'ws' | 'rest' }
-interface Connection { id: number; exchange: string; socket: SocketLike | null; timers: Set<ReturnType<typeof setTimeout>>; closed: boolean; lastMessageAt: number; lastQuoteAt: number; snapshotController?: AbortController; dispose(): void }
+interface Connection { id: number; exchange: string; auxiliary: boolean; socket: SocketLike | null; timers: Set<ReturnType<typeof setTimeout>>; closed: boolean; lastMessageAt: number; lastQuoteAt: number; snapshotController?: AbortController; dispose(): void }
+interface AuxTopEntry { connection: Connection; bid: number | null; ask: number | null; bidSize: number | null; askSize: number | null; updatedAt: number; sourceAt: number | null }
 interface PollBudget { startedAt: number; sent: number; nextAt: number; blockedUntil: number; failures: number }
 type GenerationSpec = PerpetualSpec & { generation: number };
 
@@ -65,7 +66,11 @@ export type SubscribeFeed = (receive: (event: FeedEvent) => void, down: () => vo
 const BATCH_SIZE = 256;
 const SWEEP_INTERVAL_MS = 30_000;
 const DISCOVERY_STAGGER_MS = 2_000;
+const AUX_TOP_FRESH_MS = 1_500;
+const AUX_RATE_LIMIT_BASE_MS = 120_000;
+const AUX_RATE_LIMIT_MAX_MS = 300_000;
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
+const isAuxRateLimit = (text: string, code?: unknown): boolean => code === 1008 || /\b(?:429|20558)\b|rate\s*limit|too\s*many/i.test(text);
 
 function catalogSignature(markets: readonly PerpetualMarket[]): string {
   const sorted = [...markets].sort((left, right) => (left.symbol < right.symbol ? -1 : left.symbol > right.symbol ? 1 : 0));
@@ -97,6 +102,8 @@ export function createPerpetualFeed({
   const quotes = new Map<string, PerpetualQuote>(), pendingQuotes = new Map<string, PerpetualQuote>(), pendingCatalogRevs = new Map<string, number>();
   const dirty = new Set<string>(), listeners = new Set<(event: FeedEvent) => void>();
   const sides = new Map<string, { bid?: BookSide; ask?: BookSide }>();
+  const auxTop = new Map<string, AuxTopEntry>();
+  const auxHostBackoff = new Map<string, { blockedUntil: number; failures: number }>();
   const connections = new Set<Connection>(), timers = new Set<ReturnType<typeof setTimeout>>(), pollBudgets = new Map<string, PollBudget>();
   const discoveries = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   const fresh = (): Map<string, VenueState> => new Map(exchanges.map(exchange => [exchange.id, { id: exchange.id, name: exchange.name, kind: exchange.kind, marketCount: 0, lastMessageAt: null, error: null, snapshotError: null, sourceLagMs: null, sourceLagObservedAt: null, rejectedFuture: 0, discovering: false, retryPending: false, discoveryFailing: false, catalogRev: 0, generation: 0, reconnects: 0, lastProtocolError: null, funding: new Map() }]));
@@ -122,7 +129,7 @@ export function createPerpetualFeed({
   function publish(event: FeedEvent): void { for (const listener of listeners) listener(event); }
   function onlineExchanges(): Set<string> {
     const online = new Set<string>();
-    for (const connection of connections) if (connection.socket?.readyState === 1) online.add(connection.exchange);
+    for (const connection of connections) if (connection.socket?.readyState === 1 && !connection.auxiliary) online.add(connection.exchange);
     return online;
   }
   function publishVenues(emit: (event: FeedEvent) => void = publish, force = true): void {
@@ -198,6 +205,7 @@ export function createPerpetualFeed({
     markOwners.delete(key);
     pendingMarkOwners.delete(key);
     sides.delete(key);
+    auxTop.delete(key);
     states.get(exchange)?.funding.delete(symbol);
     dirty.add(key);
   }
@@ -296,9 +304,18 @@ export function createPerpetualFeed({
   function connect(exchange: string, spec: GenerationSpec, attempt = 0): void {
     const state = states.get(exchange);
     if (!running || !state || spec.generation !== state.generation) return;
-    const connection: Connection = { id: ++connectionId, exchange, socket: null, timers: new Set(), closed: false, lastMessageAt: clock(), lastQuoteAt: clock(), dispose: () => undefined };
-    const context = structuredClone(spec.context ?? {});
+    const isAux = spec.auxiliary === true;
     const pollHost = new URL(spec.url).host;
+    if (isAux) {
+      const blockedUntil = auxHostBackoff.get(pollHost)?.blockedUntil ?? 0;
+      const now = clock();
+      if (blockedUntil > now) {
+        later(() => connect(exchange, spec, attempt), blockedUntil - now + Math.floor(Math.random() * 2_000));
+        return;
+      }
+    }
+    const connection: Connection = { id: ++connectionId, exchange, auxiliary: isAux, socket: null, timers: new Set(), closed: false, lastMessageAt: clock(), lastQuoteAt: clock(), dispose: () => undefined };
+    const context = structuredClone(spec.context ?? {});
     let pollCursor = 0;
     // Only acknowledged snapshot polls use this state. It belongs to this socket generation.
     let awaitingSnapshotSince: number | null = null;
@@ -335,6 +352,19 @@ export function createPerpetualFeed({
       for (const [key, connId] of pendingMarkOwners) {
         if (connId === connection.id) pendingMarkOwners.delete(key);
       }
+      for (const [key, entry] of auxTop) {
+        if (entry.connection !== connection) continue;
+        auxTop.delete(key);
+        const pending = pendingQuotes.get(key);
+        if (pending && (pending.bidSize != null || pending.askSize != null)) {
+          pendingQuotes.set(key, { ...pending, bidSize: null, askSize: null });
+        }
+        const committed = quotes.get(key);
+        if (committed && (committed.bidSize != null || committed.askSize != null)) {
+          quotes.set(key, { ...committed, bidSize: null, askSize: null });
+          lost.add(key);
+        }
+      }
       for (const [key, owner] of sides) {
         if (owner.bid?.connection !== connection && owner.ask?.connection !== connection) continue;
         if (owner.bid?.connection === connection) delete owner.bid;
@@ -359,15 +389,95 @@ export function createPerpetualFeed({
         publishQuotes(lost, publish);
       }
     };
-    const fail = (message: string) => {
+    const fail = (message: string, rateLimited = false) => {
       if (connection.closed) return;
+      if (isAux) {
+        if (rateLimited) {
+          const now = clock();
+          const prev = auxHostBackoff.get(pollHost) ?? { blockedUntil: 0, failures: 0 };
+          const failures = prev.failures + 1;
+          const blockMs = Math.min(AUX_RATE_LIMIT_MAX_MS, AUX_RATE_LIMIT_BASE_MS * 2 ** Math.min(failures - 1, 2));
+          auxHostBackoff.set(pollHost, { blockedUntil: Math.max(prev.blockedUntil, now + blockMs), failures });
+          state.lastProtocolError = `${exchange} auxiliary ticker: ${message}`.slice(0, 300);
+        }
+        venuesDirty = true; connection.dispose(); publishVenues();
+        if (running) {
+          const baseMs = spec.reconnectBaseMs ?? 15_000;
+          const backoff = Math.min(AUX_RATE_LIMIT_MAX_MS, baseMs * 2 ** Math.min(attempt, 4)) + Math.floor(Math.random() * Math.min(baseMs / 4, 3_000));
+          const hostWait = Math.max(0, (auxHostBackoff.get(pollHost)?.blockedUntil ?? 0) - clock());
+          later(() => connect(exchange, spec, attempt + 1), Math.max(backoff, hostWait));
+        }
+        return;
+      }
       state.error = message; state.reconnects++; venuesDirty = true; connection.dispose(); publishVenues();
       if (running) later(() => connect(exchange, spec, attempt + 1), Math.min(60_000, retryMs * 2 ** Math.min(attempt, 4)) + Math.floor(Math.random() * retryMs / 4));
+    };
+    const patchAuxSizes = (key: string, previous: PerpetualQuote, market: PerpetualMarket | undefined, update: PerpetualUpdate, now: number): boolean => {
+      let bidSize = previous.bidSize;
+      let askSize = previous.askSize;
+      let changed = false;
+      if (previous.bid !== null && Object.hasOwn(update, 'bid') && update.bid === previous.bid && Object.hasOwn(update, 'bidSize')) {
+        const nextSz = typeof update.bidSize === 'number' && Number.isFinite(update.bidSize) && update.bidSize > 0 ? update.bidSize : null;
+        if ((previous.bidSize ?? null) !== nextSz) { bidSize = nextSz; changed = true; }
+      }
+      if (previous.ask !== null && Object.hasOwn(update, 'ask') && update.ask === previous.ask && Object.hasOwn(update, 'askSize')) {
+        const nextSz = typeof update.askSize === 'number' && Number.isFinite(update.askSize) && update.askSize > 0 ? update.askSize : null;
+        if ((previous.askSize ?? null) !== nextSz) { askSize = nextSz; changed = true; }
+      }
+      if (!changed) return false;
+      pendingQuotes.set(key, withMarketMetadata({ ...previous, bidSize, askSize, receivedAt: now }, market, now));
+      pendingCatalogRevs.set(key, state.catalogRev);
+      if (observationIntervalMs <= 0) observe();
+      return true;
     };
     const acceptUpdates = (updates: PerpetualUpdate[], now: number, transport: 'ws' | 'rest' = 'ws') => {
       let accepted = false;
       for (const update of updates) {
         if (update.exchange !== exchange) continue;
+        const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
+        if (isAux) {
+          if (source !== null && source > now + MAX_FUTURE_MS) continue;
+          const key = `${exchange}:${update.symbol}`, previous = pendingQuotes.get(key) ?? quotes.get(key);
+          const market = state.markets?.get(update.symbol);
+          if (market?.delistingAt != null && market.delistingAt <= now) continue;
+          const auxBid = typeof update.bid === 'number' && Number.isFinite(update.bid) && update.bid > 0 ? update.bid : null;
+          const auxAsk = typeof update.ask === 'number' && Number.isFinite(update.ask) && update.ask > 0 ? update.ask : null;
+          const auxBidSize = typeof update.bidSize === 'number' && Number.isFinite(update.bidSize) && update.bidSize > 0 ? update.bidSize : null;
+          const auxAskSize = typeof update.askSize === 'number' && Number.isFinite(update.askSize) && update.askSize > 0 ? update.askSize : null;
+          auxTop.set(key, { connection, bid: auxBid, ask: auxAsk, bidSize: auxBidSize, askSize: auxAskSize, updatedAt: now, sourceAt: source });
+          connection.lastQuoteAt = now; attempt = 0;
+          if (auxHostBackoff.has(pollHost)) auxHostBackoff.delete(pollHost);
+          const isEquity = update.base.startsWith('EQUITY:');
+          const freshForFullMerge = !isEquity && source !== null && now - source <= staleAfterMs
+            && (!previous || ((!Number.isFinite(previous.bidAt) || source >= previous.bidAt!) && (!Number.isFinite(previous.askAt) || source >= previous.askAt!)));
+          if (!freshForFullMerge) {
+            if (previous && patchAuxSizes(key, previous, market, update, now)) accepted = true;
+            continue;
+          }
+          const next = mergePerpetualQuote(previous, update, now, market?.fundingIntervalHours);
+          if (next && next !== previous) {
+            const stamped = Math.min(now, source);
+            if (update.bid != null || update.ask != null) {
+              let owner = sides.get(key);
+              if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) {
+                if (!owner) { owner = {}; sides.set(key, owner); }
+                if (owner.bid) { owner.bid.connection = connection; owner.bid.at = stamped; owner.bid.source = source; }
+                else owner.bid = { connection, at: stamped, source };
+              }
+              if (update.ask != null && update.ask === next.ask && next.askAt === stamped) {
+                if (!owner) { owner = {}; sides.set(key, owner); }
+                if (owner.ask) { owner.ask.connection = connection; owner.ask.at = stamped; owner.ask.source = source; }
+                else owner.ask = { connection, at: stamped, source };
+              }
+              if (owner && !owner.bid && !owner.ask) sides.delete(key);
+            }
+            pendingQuotes.set(key, withMarketMetadata(next, market, now));
+            pendingCatalogRevs.set(key, state.catalogRev);
+            accepted = true;
+            if (observationIntervalMs <= 0) observe();
+          }
+          continue;
+        }
         if (Number.isFinite(update.sourceTime)) {
           state.sourceLagMs = now - update.sourceTime!; state.sourceLagObservedAt = now; venuesDirty = true;
           if (state.sourceLagMs < -MAX_FUTURE_MS) { state.rejectedFuture++; state.error = '行情时间领先服务器，请检查服务器时钟。'; }
@@ -375,9 +485,25 @@ export function createPerpetualFeed({
         const key = `${exchange}:${update.symbol}`, previous = pendingQuotes.get(key) ?? quotes.get(key);
         const market = state.markets?.get(update.symbol);
         if (market?.delistingAt != null && market.delistingAt <= now) continue;
-        const next = mergePerpetualQuote(previous, transport === 'rest' ? { ...update, transport } : update, now, market?.fundingIntervalHours);
+        let effectiveUpdate: PerpetualUpdate = update;
+        const aux = auxTop.get(key);
+        if (aux && !aux.connection.closed && aux.connection.socket?.readyState === 1) {
+          const isEquity = update.base.startsWith('EQUITY:');
+          const auxRecent = !isEquity && now >= aux.updatedAt && now - aux.updatedAt <= AUX_TOP_FRESH_MS;
+          let cloned: PerpetualUpdate | null = null;
+          const clone = () => (cloned ??= { ...update });
+          if (Object.hasOwn(update, 'bid') && !Object.hasOwn(update, 'bidSize')) {
+            if (aux.bid !== null && update.bid === aux.bid) clone().bidSize = aux.bidSize;
+            else if (auxRecent && aux.bid !== null && previous && previous.bid === aux.bid) delete clone().bid;
+          }
+          if (Object.hasOwn(update, 'ask') && !Object.hasOwn(update, 'askSize')) {
+            if (aux.ask !== null && update.ask === aux.ask) clone().askSize = aux.askSize;
+            else if (auxRecent && aux.ask !== null && previous && previous.ask === aux.ask) delete clone().ask;
+          }
+          if (cloned) effectiveUpdate = cloned;
+        }
+        const next = mergePerpetualQuote(previous, transport === 'rest' ? { ...effectiveUpdate, transport } : effectiveUpdate, now, market?.fundingIntervalHours);
         if (next && next !== previous) {
-          const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
           const stamped = source === null ? now : Math.min(now, source);
           const fundingSource = fundingRateSourceAt(next);
           // Two accepted venue times may share one clamped freshness stamp.
@@ -385,19 +511,19 @@ export function createPerpetualFeed({
           else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
             state.funding.set(update.symbol, { rate: next.fundingRate, connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
           }
-          if (update.mark != null && update.mark === next.mark && next.markAt === stamped) {
+          if (effectiveUpdate.mark != null && effectiveUpdate.mark === next.mark && next.markAt === stamped) {
             pendingMarkOwners.set(key, connection.id);
           } else if (next.mark === null) {
             pendingMarkOwners.delete(key);
           }
-          if (update.bid != null || update.ask != null) {
+          if (effectiveUpdate.bid != null || effectiveUpdate.ask != null) {
             let owner = sides.get(key);
-            if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) {
+            if (effectiveUpdate.bid != null && effectiveUpdate.bid === next.bid && next.bidAt === stamped) {
               if (!owner) { owner = {}; sides.set(key, owner); }
               if (owner.bid) { owner.bid.connection = connection; owner.bid.at = stamped; owner.bid.source = source; }
               else owner.bid = { connection, at: stamped, source };
             }
-            if (update.ask != null && update.ask === next.ask && next.askAt === stamped) {
+            if (effectiveUpdate.ask != null && effectiveUpdate.ask === next.ask && next.askAt === stamped) {
               if (!owner) { owner = {}; sides.set(key, owner); }
               if (owner.ask) { owner.ask.connection = connection; owner.ask.at = stamped; owner.ask.source = source; }
               else owner.ask = { connection, at: stamped, source };
@@ -407,9 +533,9 @@ export function createPerpetualFeed({
           pendingQuotes.set(key, withMarketMetadata(next, market, now));
           pendingCatalogRevs.set(key, state.catalogRev);
           // 显式 null 仍须清退旧值，只有真实行情能确认快照。周期、下次结算和心跳均不能续期。
-          if (!spec.poll?.afterSnapshot || (update.fundingRate != null && next.fundingAt === stamped)
-            || (update.bid != null && next.bidAt === stamped) || (update.ask != null && next.askAt === stamped)
-            || (update.mark != null && next.markAt === stamped) || (update.last != null && next.lastAt === stamped)) {
+          if (!spec.poll?.afterSnapshot || (effectiveUpdate.fundingRate != null && next.fundingAt === stamped)
+            || (effectiveUpdate.bid != null && next.bidAt === stamped) || (effectiveUpdate.ask != null && next.askAt === stamped)
+            || (effectiveUpdate.mark != null && next.markAt === stamped) || (effectiveUpdate.last != null && next.lastAt === stamped)) {
             accepted = true;
             if (transport === 'ws') connection.lastQuoteAt = now;
             state.lastMessageAt = now; state.error = null; attempt = 0; venuesDirty = true;
@@ -506,7 +632,7 @@ export function createPerpetualFeed({
         }
         const watchdog = setInterval(() => {
           if (clock() - connection.lastMessageAt > quoteTimeoutMs) fail('WebSocket 未收到数据，正在重连。');
-          else if (clock() - connection.lastQuoteAt > quoteTimeoutMs) fail('WebSocket 只有心跳，未收到有效行情，正在重订阅。');
+          else if (!isAux && clock() - connection.lastQuoteAt > quoteTimeoutMs) fail('WebSocket 只有心跳，未收到有效行情，正在重订阅。');
           else if (awaitingSnapshotSince !== null && (clock() < awaitingSnapshotSince || clock() - awaitingSnapshotSince > quoteTimeoutMs)) {
             fail('WebSocket 等待订阅全量快照超时，正在重连。');
           }
@@ -554,17 +680,22 @@ export function createPerpetualFeed({
             awaitingSnapshotSince = null;
             scheduleTask(poll, spec.poll.intervalMs ?? 10_000);
           }
-        } catch (error) { state.lastProtocolError = reason(error).slice(0, 300); fail('行情消息无效，正在重新订阅。'); }
+        } catch (error) {
+          const detail = reason(error).slice(0, 300);
+          if (!isAux) state.lastProtocolError = detail;
+          fail('行情消息无效，正在重新订阅。', isAux && isAuxRateLimit(detail));
+        }
       });
       socket.addEventListener('error', (event?: unknown) => {
         const message = (event as { message?: unknown } | undefined)?.message;
         const status = typeof message === 'string' && /握手失败：HTTP ([1-5]\d{2})\b/.exec(message)?.[1];
-        fail(status ? `WebSocket 握手失败（HTTP ${status}），正在重连。` : 'WebSocket 暂不可用，正在重连。');
+        fail(status ? `WebSocket 握手失败（HTTP ${status}），正在重连。` : 'WebSocket 暂不可用，正在重连。', isAux && isAuxRateLimit(String(message ?? '')));
       });
       socket.addEventListener('close', (event?: unknown) => {
         const code = (event as { code?: unknown } | undefined)?.code;
+        const closeReason = (event as { reason?: unknown } | undefined)?.reason;
         const suffix = typeof code === 'number' && Number.isInteger(code) && code >= 1000 && code < 5000 ? `（关闭码 ${code}）` : '';
-        fail(`WebSocket 已断开${suffix}，正在重连。`);
+        fail(`WebSocket 已断开${suffix}，正在重连。`, isAux && isAuxRateLimit(String(closeReason ?? ''), code));
       });
     } catch { fail('无法建立 WebSocket，正在重试。'); }
   }
@@ -673,12 +804,12 @@ export function createPerpetualFeed({
     for (const item of discoveries.values()) item.controller.abort();
     discoveries.clear();
     for (const connection of [...connections]) connection.dispose();
-    quotes.clear(); committedFunding.clear(); markOwners.clear(); pendingMarkOwners.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
+    quotes.clear(); committedFunding.clear(); markOwners.clear(); pendingMarkOwners.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); auxTop.clear(); auxHostBackoff.clear(); pollBudgets.clear();
     states = fresh();
   }
   return {
     online(exchange: string): boolean {
-      for (const item of connections) if (item.exchange === exchange && item.socket?.readyState === 1) return true;
+      for (const item of connections) if (item.exchange === exchange && !item.auxiliary && item.socket?.readyState === 1) return true;
       return false;
     },
     isBookLive(key: string): boolean {
@@ -711,7 +842,10 @@ export function createPerpetualFeed({
     liveFundingQuotes(): PerpetualQuote[] {
       const online = new Set<string>(), active = new Set<number>();
       for (const item of connections) {
-        if (!item.closed && item.socket?.readyState === 1) { online.add(item.exchange); active.add(item.id); }
+        if (!item.closed && item.socket?.readyState === 1) {
+          if (!item.auxiliary) online.add(item.exchange);
+          active.add(item.id);
+        }
       }
       const out: PerpetualQuote[] = [];
       for (const [key, quote] of quotes) {
@@ -735,7 +869,10 @@ export function createPerpetualFeed({
     fundingView() {
       const online = new Set<string>(), active = new Set<number>();
       for (const item of connections) {
-        if (item.socket?.readyState === 1) { online.add(item.exchange); active.add(item.id); }
+        if (item.socket?.readyState === 1) {
+          if (!item.auxiliary) online.add(item.exchange);
+          active.add(item.id);
+        }
       }
       return Array.from(states.values(), state => ({
         id: state.id, name: state.name, online: online.has(state.id), failed: state.error !== null,

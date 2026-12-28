@@ -491,6 +491,8 @@ test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳
   socket.emit('message', frame());
   tick(3000);
   assert.equal(socket.sent.length, 4);
+  const isAux = (s: typeof socket) => s.sent.some(m => String((m as { channel?: string }).channel ?? '').startsWith('ticker/'));
+  const mainSockets = () => sockets.filter(s => !isAux(s));
   const closed = { data: null, code: 1008, reason: 'arbitrary details' };
   socket.listeners.get('close')![0]!(closed);
   assert.match(String(error), /关闭码 1008/);
@@ -498,10 +500,11 @@ test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳
   assert.equal(feed.isFundingLive('lighter:ETH'), false);
   tick(30);
   assert.equal(socket.sent.length, 4, '旧连接的重订任务已清理');
-  assert.equal(sockets.length, 2);
+  assert.equal(mainSockets().length, 2);
+  assert.equal(sockets.filter(isAux).length, 1, '辅助 ticker 分片仅建立一条独立连接且不干扰主通道重连');
   socket.emit('message', frame());
   assert.equal(feed.isFundingLive('lighter:ETH'), false);
-  const retry = sockets[1]!;
+  const retry = mainSockets()[1]!;
   retry.emit('message', frame());
   assert.ok(feed.isFundingLive('lighter:ETH'));
   const failed = { data: null, message: 'WebSocket 握手失败：HTTP 400 more' };
@@ -509,13 +512,13 @@ test('Lighter 只读行情等待有效快照，慢首包、重复回执和心跳
   assert.match(String(error), /HTTP 400/);
   assert.doesNotMatch(String(error), /more/);
   tick(40);
-  const silent = sockets[2]!;
+  const silent = mainSockets()[2]!;
   tick(40_000);
   silent.emit('message', { type: 'pong' });
   tick(10_000);
   assert.ok(silent.closed, '只有心跳仍须超时重连');
   tick(100);
-  const partial = sockets[3]!;
+  const partial = mainSockets()[3]!;
   partial.emit('message', frame());
   tick(3000);
   tick(10);

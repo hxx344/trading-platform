@@ -431,9 +431,9 @@ test('P1-4: cross-currency (CrossEx + Hyperliquid) pairs match in funding mode a
 test('P1-5: depthVerifyPairs and qualityPairs prevent head-of-line blocking, match REST_DEPTH_EXCHANGES and keep client cache stable', () => {
   assert.deepEqual([...AUTO_DEPTH_VERIFY_EXCHANGES].sort(), [...REST_DEPTH_EXCHANGES].sort());
 
-  // Build 18 rows: #0 is WS-only (lighter), #1..#12 are REST but insufficient in cooldown, #13 is verified, #14..#17 are unobserved REST.
+  // Build 18 rows: #0 is WS-only (kraken), #1..#12 are REST but insufficient in cooldown, #13 is verified, #14..#17 are unobserved REST.
   const rows = [
-    makeRow('WS0', { long: { exchange: 'lighter', symbol: 'WS0', quoteCurrency: 'USDC' } }),
+    makeRow('WS0', { long: { exchange: 'kraken', symbol: 'PF_WS0USD', quoteCurrency: 'USD' } }),
     ...Array.from({ length: 17 }, (_, idx) => makeRow(`C${idx + 1}`)),
   ];
   const depthItems = {};
@@ -654,6 +654,8 @@ test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPer
   const ethRow = makeRow('ETH');
   const microRow = makeRow('MICRO');
   const lighterRow = makeRow('ETH', { short: { exchange: 'lighter', symbol: 'ETH', quoteCurrency: 'USDC' } });
+  const lighterMissingOiRow = makeRow('ETH', { short: { exchange: 'lighter', symbol: 'ETH_NO_OI', quoteCurrency: 'USDC' } });
+  const hlSpotRow = makeRow('ETH', { long: { exchange: 'hl-spot', symbol: 'UETH/USDC', quoteCurrency: 'USDC' } });
   const equityRow = makeRow('NVDA', { long: { assetClass: 'equity' }, short: { assetClass: 'equity' } });
   const rwaRow = makeRow('XAUT', { long: { assetClass: 'rwa' }, short: { assetClass: 'rwa' } });
 
@@ -668,7 +670,9 @@ test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPer
     metrics: {
       'binance:ETHUSDT': { volume24hUsd: 80e6, volume24hAt: NOW, openInterestUsd: 50e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
       'bybit:ETHUSDT': { volume24hUsd: 40e6, volume24hAt: NOW, openInterestUsd: 30e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
-      'lighter:ETH': { volume24hUsd: 8e6, volume24hAt: NOW, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
+      'lighter:ETH': { volume24hUsd: 8e6, volume24hAt: NOW, openInterestUsd: 6e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
+      'lighter:ETH_NO_OI': { volume24hUsd: 8e6, volume24hAt: NOW, openInterestUsd: null, openInterestAt: null, oiSupported: true, source: 'metrics' },
+      'hl-spot:UETH/USDC': { volume24hUsd: 8e6, volume24hAt: NOW, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
       'binance:NVDAUSDT': { volume24hUsd: 10e6, volume24hAt: NOW, openInterestUsd: 8e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
       'bybit:NVDAUSDT': { volume24hUsd: 9e6, volume24hAt: NOW, openInterestUsd: 7e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
       'binance:XAUTUSDT': { volume24hUsd: 12e6, volume24hAt: NOW, openInterestUsd: 10e6, openInterestAt: NOW, oiSupported: true, source: 'metrics' },
@@ -763,11 +767,15 @@ test('curated two-stage pre-filter, OI-unsupported volume fallback, maxStdAnnPer
   assert.deepEqual(evaluateCuratedPreFilter(varRow, curatedTruth, screenMeta, partialVarMetrics, NOW), { state: 'match', needsMetricsFetch: false });
   assert.equal(evaluateCuratedLiquidity(varRow, curatedTruth, { screenMeta, metrics: partialVarMetrics, fx: fxUsdc, now: NOW }).state, 'missing');
 
-  // Stage 2: Lighter (OI-unsupported) passes via 24h volume fallback with oiFallback=true, and fails when allowUnsupportedOiByVolume=false.
+  // Stage 2: Lighter now reports real OI (no volume fallback); missing OI on Lighter fails closed; only synthetic spot (hl-spot) uses OI-unsupported volume fallback.
   const lighterPass = evaluateCuratedLiquidity(lighterRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });
-  assert.deepEqual(lighterPass, { state: 'match', oiFallback: true });
-  const lighterStrict = evaluateCuratedLiquidity(lighterRow, { ...curatedTruth, allowUnsupportedOiByVolume: false }, { screenMeta, metrics: undefined, fx: null, now: NOW });
-  assert.equal(lighterStrict.state, 'reject');
+  assert.deepEqual(lighterPass, { state: 'match', oiFallback: false });
+  const lighterMissing = evaluateCuratedLiquidity(lighterMissingOiRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });
+  assert.equal(lighterMissing.state, 'pending');
+  const hlSpotPass = evaluateCuratedLiquidity(hlSpotRow, curatedTruth, { screenMeta, metrics: undefined, fx: null, now: NOW });
+  assert.deepEqual(hlSpotPass, { state: 'match', oiFallback: true });
+  const hlSpotStrict = evaluateCuratedLiquidity(hlSpotRow, { ...curatedTruth, allowUnsupportedOiByVolume: false }, { screenMeta, metrics: undefined, fx: null, now: NOW });
+  assert.equal(hlSpotStrict.state, 'reject');
 
   // maxStdAnnPercent enforces <= 10% annualized volatility ceiling on 30d settled stability.
   const pairKey = JSON.stringify(['ETH', 'binance:ETHUSDT', 'bybit:ETHUSDT']);

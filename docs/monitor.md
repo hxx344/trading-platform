@@ -1,5 +1,17 @@
 # Monitor 模块：实施方案 v1.0
 
+## 永续监控数据完备性与防限流补齐（2026-12-29，R2，回滚版本 v0.404.1）
+
+针对「稳定资金费排行」与三板块精选筛选中出现的 OI 未披露、结算倒计时缺失、主流加密货币类型显示 `?`、部分合约公开费率缺项、Lighter/rh-Lighter 无法后台自动验深度与一档挂单量为空 6 类信息缺口，在不改实盘下单、凭据边界与 SQLite 表结构的前提下一次补齐：
+
+1. **Lighter / rh-Lighter / Aster 单边持仓量（OI）**：`src/vendor/perpetual-metrics-reader.mjs` 复用 `orderBookDetails` 输出 `open_interest × (mark_price ?? last_trade_price)`（不重乘 `multiplier`，`lighter` 按 `USDC`、`rh-lighter` 按 `USDG`）；Aster 接入 `GET /fapi/v1/openInterest?symbol=<SYM>`（5 分钟桶缓存），以全量批量 `GET /fapi/v1/premiumIndex` `markPrice` 为主、`ticker/24hr` `lastPrice` 降级回退，观测时间取 OI 与价格的较早者防返青，且缓存淘汰优先清除过期项（默认容量提至 1200）。`src/vendor/perpetual-curated.ts` 的 `OI_UNSUPPORTED_VENUES` 缩减为仅保留无合约 OI 的现货合成腿 `hl-spot`、`hl-staked`（保留 `allowUnsupportedOiByVolume` 契约兼容）。
+2. **`rh-Lighter` 与 `Entropy` 整点倒计时**：`src/vendor/perpetual-additional-exchanges.mjs` 在携带有效资金费率时补齐整点 `nextFundingAt`（`rh-lighter` 按消息时间、`entropy` 按接收时间），费率置空时同步清空倒计时。
+3. **主流加密货币类型识别（`C` 而非 `?`）**：在 `discoverMarkets` / `discoverLinearContracts` / `discoverAdditionalMarkets` 按各所官方字段严格 fail-closed 输出 `identityVerified: true`（Bybit 按 `symbolType` 且排除 `marketRegion`/`underlyingTicker`/`isPreListing`，Gate 按 `contract_type` 与 `is_pre_market === false`，OKX 按 `instCategory` 1/2 与 `ruleType === 'normal'`，Bitget 按 `isRwa === 'NO'`，Aster 按 `underlyingType === 'COIN'` 且 `symbolType !== 1`，Hyperliquid 原生宇宙，Lighter 按 `funding_premium_multiplier === 100`，rh-Lighter 按白名单加密且不与乘数冲突，Kraken 收紧为 `!isolated`），并由 `ROW_META_KEYS` 与 `additional-exchanges.quote()` 透传；RWA/股票/Pre-market/未核实/隔离合约保持 `false`。
+4. **公开 Taker 费率补齐**：`src/vendor/perpetual-fees.ts` 新增 Binance `USD1` 永续公开活动费率 `0.04%`（保持非币种独立合约返回缺失）；`src/vendor/perpetual-contracts.mjs` 对 Bybit `stock`/`ETF` 线性永续返回 VIP0 `0.055%`（`innovation` 维持 `0.11%`，其他未知类别仍为 `null`，账户覆盖仍最高优先）。
+5. **Lighter / rh-Lighter 后台自动深度复核**：`REST_DEPTH_EXCHANGES` 与 `AUTO_DEPTH_VERIFY_EXCHANGES` 纳入 `lighter`、`rh-lighter`。后台自动车道走 `GET /api/v1/orderBookOrders?market_id=<id>&limit=250` 并聚合至 50 档（校验 `market_index`、空盘/交叉盘、显式时间戳有效性；上游省略时间戳时回退 `receivedAt`）；手动单次估算仍保留短连 WS `order_book/<id>` 且不复用 250 单后台缓存以保证大额估算完整度。
+6. **Lighter / rh-Lighter 一档挂单量（节流隔离）**：主连接保持纯 `market_stats/all`（`rh-lighter` 补齐 `afterSnapshot: 'subscribed/market_stats'`）；`ticker/<market_id>` 独立运行于 `auxiliary: true` 辅助分片连接（仅订阅 `comparable !== false` 合约，主流币优先；`lighter` 40/片 × 最多 5 片、`250ms`/条，`rh-lighter` 40/片 × 最多 3 片、`300ms`/条，串行错峰 `startDelayMs` 零突发；静默不断线、不计入主在线/错误、遇 429/20558/1008 触发主机级 120s–300s 退避、断线清空陈旧 `bidSize`/`askSize`；活跃加密币防 1.5s 内滞后 `market_stats` 覆盖，股票合约仅同价补量不改 `equityEvidence`）。
+- **回滚**：无配置与存储结构变更，可直接回滚至 [v0.404.1](https://github.com/hxx344/trading-platform/releases/tag/v0.404.1)（`f4bd47c0`）。
+
 ## 合约价差与资金费率排行精选默认筛选（2026-12-29，R2，回滚版本 v0.402.0）
 
 为使「合约价差」（`#/monitor?monitor=perpetual`）与「资金费率排行」（`#/monitor?monitor=perpetual&perpView=funding-ranking`）打开即聚焦高 FDV、低波动、双腿强流动标的，复用共享契约 `src/vendor/perpetual-curated.ts` 实现统一默认精选预设与一键「全市场」切换，不改底层行情采集协议、私有下单边界或 SQLite 表结构。

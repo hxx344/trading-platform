@@ -51,6 +51,8 @@ function projectBulk(transform) {
   };
 }
 const projectBinanceTickers = projectBulk(data => projectRows(data, 'symbol', row => ({ quoteVolume: row.quoteVolume, closeTime: row.closeTime })));
+const projectAsterTickers = projectBulk(data => projectRows(data, 'symbol', row => ({ quoteVolume: row.quoteVolume, closeTime: row.closeTime, lastPrice: row.lastPrice })));
+const projectAsterPremium = projectBulk(data => projectRows(data, 'symbol', row => ({ markPrice: row.markPrice, time: row.time })));
 const projectOkxOi = projectBulk(data => {
   if (!data || typeof data !== 'object' || Array.isArray(data) || !['0', '00000', '200'].includes(String(data.code))) return null;
   return projectRows(data.data, 'instId', row => ({ oiUsd: row.oiUsd, ts: row.ts }));
@@ -88,7 +90,15 @@ const projectLighterDetails = projectBulk(data => {
   const rows = [];
   for (const item of data.order_book_details) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-    rows.push({ market_id: item.market_id, symbol: item.symbol, market_type: item.market_type, daily_quote_token_volume: item.daily_quote_token_volume });
+    rows.push({
+      market_id: item.market_id,
+      symbol: item.symbol,
+      market_type: item.market_type,
+      daily_quote_token_volume: item.daily_quote_token_volume,
+      open_interest: item.open_interest,
+      mark_price: item.mark_price,
+      last_trade_price: item.last_trade_price,
+    });
   }
   return rows;
 });
@@ -136,7 +146,7 @@ export function perpetualMetricsCacheKeys(market, now) {
   if (ex === 'kraken') return ['kraken:tickers'];
   if (ex === 'hyperliquid' || ex === 'entropy') return [`hyperliquid:${ex === 'entropy' ? 'io' : ''}`];
   if (Object.hasOwn(LIGHTER_HOSTS, ex)) return [`${ex}:details`];
-  if (ex === 'aster') return ['aster:tickers'];
+  if (ex === 'aster') return ['aster:tickers', 'aster:premium', `aster:oi:${market.symbol}:${bucket}`];
   return [];
 }
 
@@ -152,7 +162,7 @@ export function perpetualMetricsCacheKeys(market, now) {
  * Lighter: https://github.com/elliottech/lighter-python/blob/main/docs/PerpsOrderBookDetail.md
  * Aster: https://asterdex.github.io/aster-api-website/futures/market-data/
  */
-export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.now, cacheMs = PERPETUAL_MARKET_METRICS_REFRESH_MS, cacheLimit = 800, maxConcurrent = 3, hostSpacingMs = 150 } = {}) {
+export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.now, cacheMs = PERPETUAL_MARKET_METRICS_REFRESH_MS, cacheLimit = 1200, maxConcurrent = 3, hostSpacingMs = 150 } = {}) {
   const cache = new Map(), queue = [], activeHosts = new Set(), hostUntil = new Map(), rateLimitUntil = new Map(), candleCache = new Map();
   let active = 0, timer;
   const observed = (value, fallback) => {
@@ -212,6 +222,10 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
     if (entry && !entry.promise && clock() >= entry.expires) { cache.delete(key); entry = null; }
     if (entry?.controller.signal.aborted) { cache.delete(key); entry = null; }
     if (!entry) {
+      if (cache.size >= cacheLimit) {
+        const now = clock();
+        for (const [oldKey, old] of cache) { if (!old.promise && now >= old.expires) cache.delete(oldKey); }
+      }
       for (const [oldKey, old] of cache) { if (cache.size < cacheLimit) break; if (!old.promise) cache.delete(oldKey); }
       if (cache.size >= cacheLimit) return Promise.reject(Error('指标共享缓存繁忙'));
       entry = { controller: new AbortController(), users: 0, expires: Infinity, promise: null };
@@ -363,12 +377,61 @@ export function createPerpetualMetricsReader({ fetchImpl = fetch, clock = Date.n
       const found = rows.filter(item => object(item).market_id === market.marketId);
       if (found.length !== 1 || found[0].symbol !== symbol || found[0].market_type !== 'perp') throw Error('Lighter 指标合约标识不匹配');
       row = found[0];
-      return { volume24h: metric(row.daily_quote_token_volume, currency, fetched.fetchedAt, `${ex} daily_quote_token_volume；时间为接口接收时刻`), openInterest: missing('官方 REST open_interest 未明确币量或金额单位，暂不换算', `${ex} orderBookDetails：持仓金额口径待核实`) };
+      const markPrice = positive(row.mark_price), lastPrice = positive(row.last_trade_price);
+      const oiPrice = markPrice ?? lastPrice;
+      const oiSource = markPrice !== null
+        ? `${ex} open_interest（单边币量）× 同次快照 mark_price；时间为接口接收时刻`
+        : `${ex} open_interest（单边币量）× 同次快照 last_trade_price；时间为接口接收时刻`;
+      return {
+        volume24h: metric(row.daily_quote_token_volume, currency, fetched.fetchedAt, `${ex} daily_quote_token_volume；时间为接口接收时刻`),
+        openInterest: metric(multiply(row.open_interest, oiPrice), currency, fetched.fetchedAt, oiSource, '缺少有效持仓币量或标记/最新价格'),
+      };
     }
-    fetched = await get('aster:tickers', 'https://fapi.asterdex.com/fapi/v1/ticker/24hr', signal, cacheMs, projectBinanceTickers);
-    row = fetched.projected ? fetched.data.get(symbol) : indexRows(fetched.data, 'symbol').get(symbol);
-    if (!row) throw Error('Aster 批量接口未返回该合约');
-    return { volume24h: metric(row.quoteVolume, currency, observed(row.closeTime, fetched.fetchedAt), 'Aster 24h ticker quoteVolume'), openInterest: missing('Aster 官方市场接口文档尚无可核实的持仓金额字段', 'Aster 官方市场数据接口') };
+    const results = await Promise.allSettled([
+      get('aster:tickers', 'https://fapi.asterdex.com/fapi/v1/ticker/24hr', signal, cacheMs, projectAsterTickers),
+      get(`aster:oi:${symbol}:${sourceBucket()}`, `https://fapi.asterdex.com/fapi/v1/openInterest?${new URLSearchParams({ symbol })}`, signal, STEP),
+      get('aster:premium', 'https://fapi.asterdex.com/fapi/v1/premiumIndex', signal, cacheMs, projectAsterPremium),
+    ]);
+    signal?.throwIfAborted();
+    if (results[0].status === 'rejected' && results[1].status === 'rejected') throw results[0].reason;
+    let volume24h = missing('Aster 成交额读取失败'), openInterest = missing('Aster 持仓金额读取失败');
+    let lastPrice = null, lastPriceAt = null;
+    if (results[0].status === 'fulfilled') {
+      const { data, fetchedAt, projected } = results[0].value;
+      const tickerRow = projected ? data.get(symbol) : indexRows(data, 'symbol').get(symbol);
+      if (tickerRow) {
+        const tickerAt = observed(tickerRow.closeTime, fetchedAt);
+        volume24h = metric(tickerRow.quoteVolume, currency, tickerAt, 'Aster 24h ticker quoteVolume');
+        lastPrice = positive(tickerRow.lastPrice);
+        lastPriceAt = tickerAt;
+      } else {
+        volume24h = missing('批量接口未返回该合约成交额');
+      }
+    }
+    let markPrice = null, markPriceAt = null;
+    if (results[2].status === 'fulfilled') {
+      const { data, fetchedAt, projected } = results[2].value;
+      const premiumRow = projected ? data.get(symbol) : indexRows(data, 'symbol').get(symbol);
+      if (premiumRow) {
+        markPrice = positive(premiumRow.markPrice);
+        markPriceAt = observed(premiumRow.time, fetchedAt);
+      }
+    }
+    if (results[1].status === 'fulfilled') {
+      const oiFetched = results[1].value;
+      const oiData = object(oiFetched.data);
+      if (oiData.symbol !== symbol) throw Error('Aster 持仓响应合约不匹配');
+      const oiAt = observed(oiData.time, oiFetched.fetchedAt);
+      const useMark = markPrice !== null && markPriceAt !== null;
+      const oiPrice = useMark ? markPrice : lastPrice;
+      const priceAt = useMark ? markPriceAt : lastPriceAt;
+      const combinedAt = oiAt === null || priceAt === null ? null : Math.min(oiAt, priceAt);
+      const oiSource = useMark
+        ? 'Aster openInterest（单边币量）× premiumIndex markPrice'
+        : 'Aster openInterest（单边币量）× 24h ticker lastPrice';
+      openInterest = metric(multiply(oiData.openInterest, oiPrice), currency, combinedAt, oiSource, '缺少有效持仓币量或标记/最新价格');
+    }
+    return { volume24h, openInterest };
   };
   // Only already settled responses qualify for the collector's bounded fast
   // path. A cold per-contract request still uses the ordinary host queue.

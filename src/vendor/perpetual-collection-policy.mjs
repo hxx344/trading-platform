@@ -13,3 +13,15 @@ export const AUXILIARY_BOOK_POLL_MS = 30_000;
 export const BULK_BOOK_CONFIRM_MS = 5_000;
 export const LIGHTER_BOOK_CONFIRM_MS = 3_000;
 export const RH_LIGHTER_BOOK_CONFIRM_MS = 10_000;
+
+// Bounded, serially staggered auxiliary ticker/<market_id> shards for Lighter deployments (L1 bidSize/askSize).
+// Kept strictly separate from market_stats/all so rate limits or quiet markets never disrupt primary feeds.
+export const LIGHTER_TICKER_SHARD_SIZE = 40;
+export const LIGHTER_TICKER_MAX_SHARDS = 5;
+export const LIGHTER_TICKER_SEND_MS = 250;
+export const RH_LIGHTER_TICKER_SHARD_SIZE = 40;
+export const RH_LIGHTER_TICKER_MAX_SHARDS = 3;
+export const RH_LIGHTER_TICKER_SEND_MS = 300;
+export const LIGHTER_TICKER_START_DELAY_MS = 2_000;
+export const LIGHTER_TICKER_SHARD_GAP_MS = 2_000;
+export const LIGHTER_TICKER_RECONNECT_BASE_MS = 15_000;

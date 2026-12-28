@@ -558,7 +558,7 @@ test('资金费率排行默认精选排除低FDV与Kraken、标注Lighter按量�
           'binance:MICROUSDT': { volume24hUsd: 20e6, volume24hAt: now, openInterestUsd: 10e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
           'kraken:PF_XBTUSD': { volume24hUsd: 20e6, volume24hAt: now, openInterestUsd: 10e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
           'binance:BTCUSDT': { volume24hUsd: 500e6, volume24hAt: now, openInterestUsd: 300e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
-          'lighter:ETH': { volume24hUsd: 9e6, volume24hAt: now, openInterestUsd: null, openInterestAt: null, oiSupported: false, source: 'metrics' },
+          'lighter:ETH': { volume24hUsd: 9e6, volume24hAt: now, openInterestUsd: 8e6, openInterestAt: now, oiSupported: true, source: 'metrics' },
         },
       }),
     },
@@ -583,7 +583,9 @@ test('资金费率排行默认精选排除低FDV与Kraken、标注Lighter按量�
   assert.equal(await region.getByRole('button', { name: '精选：高FDV强流动', exact: true }).getAttribute('aria-pressed'), 'true');
   assert.equal(await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).count(), 0);
   assert.equal(await region.locator('tbody tr').filter({ hasText: 'PF_XBTUSD' }).count(), 0);
-  await region.locator('tbody tr').filter({ hasText: 'Lighter' }).getByText('OI 未披露 · 按量核验').waitFor();
+  const lighterRow = region.locator('tbody tr').filter({ hasText: 'Lighter' });
+  await lighterRow.getByText('$8.00M').waitFor();
+  assert.equal(await lighterRow.getByText(/未披露/).count(), 0);
 
   await region.getByRole('button', { name: '全市场', exact: true }).click();
   await region.locator('tbody tr').filter({ hasText: 'MICROUSDT' }).first().waitFor();

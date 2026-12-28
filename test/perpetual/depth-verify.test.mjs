@@ -154,7 +154,7 @@ test('insufficient cooldown, error exponential backoff, unsupported WS venues, o
   const quotes = new Map([
     ['binance:SOLUSDT', quote('binance', 'SOL', now, { fundingRate: 0.0001 })],
     ['bybit:SOLUSDT', quote('bybit', 'SOL', now, { fundingRate: 0.0005 })],
-    ['lighter:SOLUSDC', quote('lighter', 'SOL', now, { quoteCurrency: 'USDC' })],
+    ['kraken:PF_SOLUSD', quote('kraken', 'SOL', now, { symbol: 'PF_SOLUSD', quoteCurrency: 'USD' })],
   ]);
 
   const service = createPerpetualDepthVerifyService({
@@ -180,7 +180,7 @@ test('insufficient cooldown, error exponential backoff, unsupported WS venues, o
   service.start();
   try {
     const solPair = { base: 'SOL', longKey: 'binance:SOLUSDT', shortKey: 'bybit:SOLUSDT' };
-    const wsPair = { base: 'SOL', longKey: 'lighter:SOLUSDC', shortKey: 'bybit:SOLUSDT' };
+    const wsPair = { base: 'SOL', longKey: 'kraken:PF_SOLUSD', shortKey: 'bybit:SOLUSDT' };
     const solKey = JSON.stringify(['SOL', solPair.longKey, solPair.shortKey]);
     const wsKey = JSON.stringify(['SOL', wsPair.longKey, wsPair.shortKey]);
 
@@ -251,7 +251,7 @@ test('execution service dual-lane budget isolation, shared cache, catalog contra
   const quotes = [
     quote('gate', 'BTC', now, { symbol: 'BTC_USDT' }),
     quote('okx', 'BTC', now, { symbol: 'BTC-USDT-SWAP' }),
-    quote('lighter', 'BTC', now, { symbol: 'BTC', quoteCurrency: 'USDC' }),
+    quote('kraken', 'BTC', now, { symbol: 'PF_XBTUSD', quoteCurrency: 'USD' }),
     quote('bybit', 'ETH', now, { symbol: 'ETHUSDT' }),
   ];
   const markets = new Map([
@@ -309,9 +309,9 @@ test('execution service dual-lane budget isolation, shared cache, catalog contra
     assert.equal(manualEth[0].exchange, 'bybit');
     assert.equal(depthCalls, 3);
 
-    // 4. Background refuses WS-only venue (lighter) without opening socket.
+    // 4. Background refuses WS-only venue (kraken) without opening socket.
     const wsRefused = await service.backgroundBooks([
-      { exchange: 'lighter', symbol: 'BTC', identity: quotes[2].historyIdentity },
+      { exchange: 'kraken', symbol: 'PF_XBTUSD', identity: quotes[2].historyIdentity },
     ]);
     assert.match(wsRefused[0].reason, /手动/);
 
@@ -339,7 +339,7 @@ test('P1-3/P2-1/P2-2: dynamic takerOverrides projection on cache hit, WS-only no
   const quotes = new Map([
     ['binance:BTCUSDT', quote('binance', 'BTC', now, { fundingRate: 0.0001, takerFeeSource: 'binance-standard', takerFeeRate: 0.0005, takerFeeAt: now })],
     ['bybit:BTCUSDT', quote('bybit', 'BTC', now, { fundingRate: 0.0008, takerFeeSource: 'bybit-standard', takerFeeRate: 0.00055, takerFeeAt: now })],
-    ['lighter:BTCUSDC', quote('lighter', 'BTC', now, { quoteCurrency: 'USDC' })],
+    ['kraken:PF_XBTUSD', quote('kraken', 'BTC', now, { symbol: 'PF_XBTUSD', quoteCurrency: 'USD' })],
   ]);
 
   const service = createPerpetualDepthVerifyService({
@@ -361,7 +361,7 @@ test('P1-3/P2-1/P2-2: dynamic takerOverrides projection on cache hit, WS-only no
   service.start();
   try {
     const btcPair = { base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' };
-    const wsPair = { base: 'BTC', longKey: 'lighter:BTCUSDC', shortKey: 'bybit:BTCUSDT' };
+    const wsPair = { base: 'BTC', longKey: 'kraken:PF_XBTUSD', shortKey: 'bybit:BTCUSDT' };
     const btcKey = JSON.stringify(['BTC', btcPair.longKey, btcPair.shortKey]);
     const wsKey = JSON.stringify(['BTC', wsPair.longKey, wsPair.shortKey]);
 

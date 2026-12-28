@@ -10,7 +10,8 @@ const metadata = (exchange, source, rate, patch = {}) => quote(exchange, { taker
 test('public taker selection respects quote currencies, native namespaces and Gate ordinary-account scope', () => {
   for (const [row, expected] of [
     [quote('binance'), 0.05], [quote('binance', { quoteCurrency: 'USDC' }), 0.04],
-    [quote('binance', { quoteCurrency: 'USD1' }), null], [quote('binance', { base: 'BINANCE:RWA:BTC' }), null],
+    [quote('binance', { quoteCurrency: 'USD1' }), 0.04], [quote('binance', { base: 'EQUITY:SPCX', quoteCurrency: 'USD1' }), null],
+    [quote('binance', { base: 'BINANCE:RWA:BTC', quoteCurrency: 'USD1' }), null], [quote('binance', { base: 'BINANCE:RWA:BTC' }), null],
     [quote('gate', { takerFeeRate: 0.00075 }), 0.05], [quote('gate', { base: 'GATE:PREMARKET:BTC' }), null],
     [quote('hyperliquid', { symbol: 'BTC', quoteCurrency: 'USDC' }), 0.045],
     [quote('hyperliquid', { symbol: 'BTC', quoteCurrency: 'USDT' }), 0.045],

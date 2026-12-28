@@ -18,7 +18,7 @@ export const DEFAULT_TARGET_NOTIONAL = 20_000;
 export const CROSSEX_CORE_VENUES = ['binance', 'bybit', 'okx', 'gate'] as const;
 export const CROSSEX_ALL_VENUES = ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'] as const;
 /** Venues supported by the isolated background REST depth lane (mirrors REST_DEPTH_EXCHANGES without pulling Node-only WS modules into the browser bundle). */
-export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy']);
+export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy', 'lighter', 'rh-lighter']);
 
 export type TruthPresetId = 'curated-high-fdv-low-vol' | 'crossex-funding-20k' | 'crossex-spread-20k' | 'funding-20k';
 
@@ -86,7 +86,7 @@ export interface PerpetualTruthPreferences {
   minWeakVolume24hUsd: number | null;
   /** Minimum weak-leg open interest in USD (OI-unsupported venues may verify via volume when enabled). */
   minWeakOiUsd: number | null;
-  /** Allow OI-unsupported venues (Lighter / rh-Lighter / Aster) to pass weak-leg OI via 24h volume >= max(minVol, minOi). */
+  /** Allow venues without perp OI (e.g. synthetic spot legs) to pass weak-leg OI via 24h volume >= max(minVol, minOi). */
   allowUnsupportedOiByVolume: boolean;
   fundingStability: FundingStabilityFilter;
 }

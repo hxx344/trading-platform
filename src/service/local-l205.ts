@@ -1,5 +1,6 @@
 // Shared local executor SQLite L205 exclusion reader (contract locks + active native_spread_rules).
 // Fail-closed on corrupt/malformed lock or rule rows so shared accounts never bypass L205 isolation.
+import { nativeAdlClaims } from '../legs/native-adl-claims.ts';
 import { normalizeL205AccountKey, normalizeL205Symbol, normalizeL205Venue } from './l205-arbiter.ts';
 
 export type LocalL205Venue = 'binance' | 'bitget' | 'gate';
@@ -132,6 +133,10 @@ export function readLocalVenueL205(
     if (parsed.venue !== venue) continue;
     if (targetKey !== '*' && parsed.accountKey !== '*' && parsed.accountKey !== targetKey) continue;
     blocked.set(parsed.symbol, '执行器合约锁占用（含在途或待人工处理任务）');
+  }
+  for (const claim of nativeAdlClaims(db)) {
+    if (claim.venue !== venue || (targetKey !== '*' && normalizeL205AccountKey(venue, claim.accountKey) !== targetKey)) continue;
+    blocked.set(normalizeL205Symbol(claim.symbol, venue), '原生跨所 ADL 未结清，双腿合约占用');
   }
   const hasNativeTable = stmts.nativeTableKnownTrue || Boolean(stmts.hasNative.get());
   if (hasNativeTable) {

@@ -612,3 +612,21 @@ test('分时预览期间动态限额与开仓最小额变化自动重算完成�
   };
   await assert.rejects(h.ex.nativePreview(ticket('open', { totalQuantity: '0.008', maxQuantity: '0.004' }), SESSION), { code: 'native_instrument' });
 }));
+
+test('有底仓的分时开仓未成交时按规则身份监控，触发只减并暂停原规则', () => fixture(async h => {
+  seed(h, '0.03', '0.03');
+  quote(h, 'open', false);
+  await start(h, 'open');
+  await h.ex.tickNative();
+  const initial = await h.ex.refreshNativePortfolio();
+  const pair = initial.portfolio.pairs[0]!;
+  assert.equal(pair.ruleId, rule(h).id);
+  assert.equal(rule(h).held, '0');
+  assert.equal(pair.adlStatus, 'monitoring');
+  assert.equal(pair.increaseBaselineId, undefined);
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0.02', '80000');
+  const updated = await h.ex.refreshNativePortfolio();
+  assert.equal(updated.adl.incidents[0]?.pausedRuleId, pair.ruleId);
+  assert.equal(rule(h).phase, 'review');
+  assert.deepEqual(positions(h), ['0.02', '0.02']);
+}));

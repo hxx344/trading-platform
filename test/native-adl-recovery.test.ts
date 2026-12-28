@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { VenueError, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
+import { VarTerminalConflict, VenueError, type OrderLookupOptions, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ACCOUNT_MODES, accountKey, VENUE_SETTLE_ASSET, type AccountBinding, type Venue } from '../src/contracts.ts';
 import { isZero, sub } from '../src/decimal.ts';
 import { WriterLostError } from '../src/legs/executor.ts';
@@ -19,7 +19,7 @@ function venueFake(venue: Venue, now: () => number) {
   const state = {
     binding, long: '0', short: '0', bid: '3000', calls: [] as string[], placed: [] as OrderRequest[],
     onPlace: null as null | ((request: OrderRequest) => OrderReport),
-    onQuery: (_request: OrderRequest): OrderReport | null => null,
+    onQuery: (_request: OrderRequest, _options: OrderLookupOptions): OrderReport | null => null,
   };
   const connector = {
     venue,
@@ -50,9 +50,9 @@ function venueFake(venue: Venue, now: () => number) {
       state[request.positionSide] = sub(state[request.positionSide], request.quantity);
       return report(request, 'filled', request.quantity, now());
     },
-    query: async (_b: AccountBinding, request: OrderRequest) => {
+    query: async (_b: AccountBinding, request: OrderRequest, opts: OrderLookupOptions) => {
       state.calls.push(`query:${request.clientOrderId}`);
-      return state.onQuery(request);
+      return state.onQuery(request, opts);
     },
   } as unknown as VenueConnector;
   return { state, connector };
@@ -65,17 +65,17 @@ function report(request: OrderRequest, status: 'filled' | 'canceled', filled: st
   };
 }
 
-function harness() {
+function harness(shortVenue: Venue = SHORT) {
   const clock = { now: START };
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE locks(resource TEXT); CREATE TABLE jobs(id TEXT, final INTEGER, updated_at INTEGER, json TEXT);
     CREATE TABLE operations(client_order_id TEXT, json TEXT);
     CREATE TABLE native_manual_positions(account_key TEXT, venue_symbol TEXT, side TEXT, quantity TEXT);`);
-  const long = venueFake(LONG, () => clock.now), short = venueFake(SHORT, () => clock.now);
+  const long = venueFake(LONG, () => clock.now), short = venueFake(shortVenue, () => clock.now);
   let writer = true;
   const start = () => createNativeAdlGuard({
     db, connectors: [long.connector, short.connector],
-    boundAccount: venue => venue === LONG ? long.state.binding : venue === SHORT ? short.state.binding : undefined,
+    boundAccount: venue => venue === LONG ? long.state.binding : venue === shortVenue ? short.state.binding : undefined,
     assertWriter: () => { if (!writer) throw new WriterLostError('写权已失去'); },
     fence: work => { if (!writer) throw new WriterLostError('写权已失去'); return work(); },
     now: () => clock.now,
@@ -394,4 +394,146 @@ test('买空保护价按卖一和合约面值计算，最小一张也不越过�
   assert.deepEqual([plan.quantity, plan.orderQuantity, plan.limitPrice, plan.side], ['0.6', '6', '2505', 'buy']);
   assert.equal(planNativeAdlReduction({ ...input, sweepWorstAsk: '2504' }).ok, false);
   assert.equal(planNativeAdlReduction({ ...input, quote: { bid: '120000', ask: '120001' } }).ok, false);
+});
+
+function portfolioCase(source: 'long' | 'short', initialTarget = '10') {
+  const h = harness(), guard = h.start(), target = source === 'long' ? 'short' : 'long';
+  h[source].state[source] = '10';
+  h[target].state[target] = initialTarget;
+  const inspect = (observed = h[source].state[source], patch: Record<string, string | null> = {}, observedTarget = h[target].state[target]) =>
+    guard.inspectPortfolio(([source, target] as const).map(side => {
+      const quantity = side === source ? observed : observedTarget;
+      return { binding: h[side].state.binding, positions: { data: isZero(quantity) ? [] : [{
+        symbol: 'ETHUSDT', tradableNative: true, side, quantity, contractSize: '1', unrealizedPnl: '100',
+        entryPrice: '3000', markPrice: side === 'long' ? '3100' : '2900', ...(side === source ? patch : {}),
+      }], receivedAt: h.clock.now, error: null } };
+    }) as unknown as Parameters<typeof guard.inspectPortfolio>[0]);
+  return { ...h, inspect, guard, position: (q: string) => { h[source].state[source] = q; }, target: h[target].state };
+}
+
+for (const side of ['long', 'short'] as const) {
+  test('ADL ' + side + ' 断档后整腿消失不沿用旧盈利，当前亏损不拼接旧字段', async () => {
+    for (const [quantity, patch] of [
+      ['0', {}], ['8', { unrealizedPnl: '-16', markPrice: null }], ['8', { unrealizedPnl: '-16' }],
+      ['8', { unrealizedPnl: null, markPrice: side === 'long' ? '2900' : '3100' }],
+    ] as const) {
+      const h = portfolioCase(side);
+      await h.inspect();
+      h.clock.now += quantity === '0' ? 60_000 : 100;
+      h.position(quantity);
+      await h.inspect(quantity, patch);
+      assert.equal(h.target.placed.length, 0);
+      assert.equal(h.guard.view().incidents.length, 0);
+      h.db.close();
+    }
+  });
+
+  test('ADL ' + side + ' 二读又下降，下一次新快照只补后续缺口，双方均不回打', async () => {
+    const h = portfolioCase(side);
+    await h.inspect();
+    h.position('5');
+    await h.inspect('8');
+    assert.deepEqual(h.target.placed.map(o => o.quantity), ['2']);
+    h.clock.now += 100;
+    await h.inspect();
+    await h.inspect();
+    assert.deepEqual(h.target.placed.map(o => o.quantity), ['2', '3']);
+    assert.equal(h[side].state.placed.length, 0);
+    h.db.close();
+  });
+
+  test('ADL ' + side + ' 两次下降伴随对侧同步下降，额外底仓贯穿两个事件', async () => {
+    const h = portfolioCase(side, '12');
+    await h.inspect();
+    h.position('5');
+    h.target[side === 'long' ? 'short' : 'long'] = '10';
+    await h.inspect('8', {}, '12');
+    await h.inspect();
+    await h.inspect();
+    assert.deepEqual(h.target.placed.map(o => o.quantity), ['2', '1']);
+    assert.equal(h.target[side === 'long' ? 'short' : 'long'], '7');
+    h.db.close();
+  });
+
+  test('ADL ' + side + ' 交错读取，二读已同步减少时保留原先未配对余量', async () => {
+    const h = portfolioCase(side, '12');
+    await h.inspect();
+    h.position('8');
+    h.target[side === 'long' ? 'short' : 'long'] = '10';
+    await h.inspect('8', {}, '12');
+    await h.inspect();
+    assert.equal(h.target.placed.length, 0);
+    h.db.close();
+  });
+}
+
+test('ADL 原号部成下限跨重启，旧撤单零成交或错误原号不得授权重发', async () => {
+  const h = harness();
+  h.long.state.long = '8'; h.short.state.short = '10';
+  const short = h.short.state;
+  short.onPlace = req => ({ ...report(req, 'canceled', '0', START), terminal: false, status: 'acknowledged' });
+  short.onQuery = req => ({ ...report(req, 'canceled', '0.5', START + 1), terminal: false, status: 'partially-filled' });
+  const item = (await h.start().evaluateAndGuard(longDrop)).incident!;
+  assert.equal(h.read(item.id).attempts[0]?.evidence?.filledQuantity, '0.5');
+  assert.equal(item.reducedQuantity, '0');
+  short.onPlace = null;
+  short.onQuery = req => report(req, 'canceled', '0', START);
+  const next = await h.start().reconcileIncident(item.id);
+  assert.equal(next?.status, 'awaiting_reconcile');
+  assert.equal(short.placed.length, 1);
+  short.onQuery = req => report(req, 'canceled', '0.5', START + 2);
+  assert.equal((await h.start().reconcileIncident(item.id))?.status, 'completed');
+  assert.deepEqual(short.placed.map(o => o.quantity), ['2', '1.5']);
+  h.db.close();
+
+  const b = harness(), id = await crashAfterAccept(b);
+  b.long.state.onQuery = req => ({ ...report(req, 'canceled', '0.5', START), terminal: false, status: 'partially-filled' });
+  await b.start().reconcileIncident(id);
+  assert.ok(b.read(id).attempts[0]?.remoteId);
+  b.long.state.onQuery = req => ({ ...report(req, 'canceled', '0.5', START), remoteId: 'another' });
+  await b.start().reconcileIncident(id);
+  assert.equal((await b.start().reconcileIncident(id))?.status, 'manual_review');
+  assert.equal(b.long.state.placed.length, 0);
+  b.db.close();
+});
+
+test('Variational 受理后按原号字段续查，原号与成交下限持久化但不透传页面', async () => {
+  const h = harness('variational');
+  h.long.state.long = '8'; h.short.state.short = '10';
+  Object.assign(h.short.connector.capabilities, { queryByClientOrderId: false, clientOrderId: false });
+  const identity = { source: 'rfq_id' as const, rfq_id: 'rfq-12' };
+  const typed = (req: OrderRequest, qty: string) => ({
+    ...report(req, 'canceled', qty, START), remoteId: identity.rfq_id, varOrderIdentity: identity,
+  });
+  h.short.state.onPlace = req => ({ ...typed(req, '0'), terminal: false, status: 'acknowledged' });
+  const lookups: OrderLookupOptions[] = [];
+  h.short.state.onQuery = (req, opts) => {
+    lookups.push(opts);
+    return lookups.length === 1 ? { ...typed(req, '0.5'), terminal: false, status: 'fill-observed' } : typed(req, '2');
+  };
+  const guard = h.start();
+  const item = (await guard.evaluateAndGuard({ ...longDrop, shortVenue: 'variational' })).incident!;
+  assert.equal(item.status, 'awaiting_reconcile');
+  assert.deepEqual(lookups[0]?.varOrderIdentity, identity);
+  assert.ok(!JSON.stringify(guard.view()).includes('rfq_id'));
+  assert.equal((await h.start().reconcileIncident(item.id))?.status, 'completed');
+  assert.deepEqual(lookups[1]?.varOrderIdentity, identity);
+  assert.deepEqual(lookups[1]?.varPersistedFill, { filledQuantity: '0.5', averagePrice: '2995' });
+  assert.equal(h.short.state.placed.length, 1);
+  h.db.close();
+});
+
+test('Variational 原单终态冲突后停在人工确认，不采信后到的零成交', async () => {
+  const h = harness('variational');
+  h.long.state.long = '8'; h.short.state.short = '10';
+  const identity = { source: 'rfq_id' as const, rfq_id: 'rfq-13' };
+  h.short.state.onPlace = req => ({ ...report(req, 'canceled', '0', START), remoteId: identity.rfq_id,
+    varOrderIdentity: identity, terminal: false, status: 'acknowledged' });
+  h.short.state.onQuery = () => { throw new VarTerminalConflict(identity, '1', '成交量冲突'); };
+  const item = (await h.start().evaluateAndGuard({ ...longDrop, shortVenue: 'variational' })).incident!;
+  assert.equal(item.status, 'manual_review');
+  h.short.state.onQuery = req => report(req, 'canceled', '0', START);
+  await h.start().inspectPortfolio([]);
+  assert.equal(h.short.state.placed.length, 1);
+  h.db.close();
 });

@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { anySignal } from '../any-signal.mjs';
-import { parseOrderReport, VenueError, type NativePositionRow, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
-import { accountKey, checkQuoteFresh, ContractError, exactKeys, isExecutionRequestId, parseAccountSnapshot, parseInstrument, parseQuote, positionOf, reject, text, UUID, VENUE_NAMES, type AccountBinding, type Instrument, type PositionSide, type Quote, type Venue } from '../contracts.ts';
+import { meetsCancelEvidence, mergeCancelEvidence, type CancelEvidence, OrderOwnerConflict, VarTerminalConflict, parseOrderReport, VenueError, type NativePositionRow, type OrderReport, type OrderRequest, type VenueConnector } from '../connector.ts';
+import { sameVarOrder, type VarOrderIdentity, accountKey, checkQuoteFresh, ContractError, exactKeys, isExecutionRequestId, parseAccountSnapshot, parseInstrument, parseQuote, positionOf, reject, text, UUID, VENUE_NAMES, type AccountBinding, type Instrument, type PositionSide, type Quote, type Venue } from '../contracts.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
-import { maskAccountId, type NativeReadSlot, type NativeSpreadPositionPair } from '../dual-leg/native-portfolio.ts';
+import { matchesNativePositionSize, maskAccountId, type NativeReadSlot, type NativeSpreadPositionPair } from '../dual-leg/native-portfolio.ts';
 import { WriterLostError } from '../legs/executor.ts';
 import { hyperliquidPriceValid, hyperliquidTick } from '../live/hyperliquid-market.ts';
 import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
@@ -123,7 +123,7 @@ export function classifyExternalAdlEvent(input: ExternalAdlSignalInput): Externa
   const mark = fromLong ? input.longMarkPrice : input.shortMarkPrice;
   const profitable = (fromLong ? input.longProfitable : input.shortProfitable) === true
     || (pnl != null && cmp(pnl, '0') > 0)
-    || (entry != null && mark != null && cmp(entry, '0') > 0 && cmp(mark, '0') > 0 && (fromLong ? cmp(mark, entry) > 0 : cmp(mark, entry) < 0));
+    || ((pnl == null || isZero(pnl)) && entry != null && mark != null && cmp(entry, '0') > 0 && cmp(mark, '0') > 0 && (fromLong ? cmp(mark, entry) > 0 : cmp(mark, entry) < 0));
   if (!tagMatched && !profitable) {
     return { ...zero, confirmedDropQuantity, unhedgedQuantity, tagMatched, profitable, excludedBy: 'not_profitable_or_tagged' };
   }
@@ -251,6 +251,10 @@ export interface NativeAdlAttemptRecord {
   tier: 1 | 2 | 3;
   clientOrderId: string;
   remoteId: string | null;
+  varOrderIdentity?: VarOrderIdentity;
+  /** 原单单位的已见成交下限，未核清前不计入基础币已减量。 */
+  evidence?: CancelEvidence;
+  evidencePrice?: string | null;
   quantity: string;
   orderQuantity?: string;
   limitPrice: string;
@@ -292,6 +296,9 @@ export interface NativeAdlIncident {
   longGateSpec?: Instrument;
   previousShortQuantity: string;
   confirmedShortQuantity: string;
+  /** 触发前就不属于配对的对侧底仓。即使稍后取消手动标记，本事件也无权减掉。 */
+  protectedTargetQuantity?: string;
+  naturalPair?: true;
   targetReduceQuantity: string;
   reducedQuantity: string;
   remainingQuantity: string;
@@ -517,6 +524,7 @@ export interface NativeAdlGuardDeps {
   maxSendAttempts?: number;
   maxRefusals?: number;
   maxReconcileChecks?: number;
+  currentPositions?: () => readonly NativeBoundPositionsSlot[];
   checkConflict?: (symbol: string, venues: readonly Venue[]) => void;
   maxAgeMs?: number;
   futureToleranceMs?: number;
@@ -562,6 +570,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   const maxReconcileChecks = deps.maxReconcileChecks ?? NATIVE_ADL_DEFAULT_MAX_RECONCILE_CHECKS;
   const byVenue = new Map(deps.connectors.map(item => [item.venue, item]));
   const baselines = new Map<string, BaselineSlot>();
+  const pendingBaselines = new Map<string, BaselineSlot>();
   let tableReady = false;
   let legacyRecovered = false;
   let advanceCursor = 0;
@@ -908,6 +917,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   }
 
   const excess = (a: string, b: string) => cmp(a, b) > 0 ? sub(a, b) : '0';
+  const larger = (a: string, b: string) => cmp(a, b) > 0 ? a : b;
   const maxAge = deps.maxAgeMs ?? 10_000;
   const tolerance = deps.futureToleranceMs ?? 1_000;
   const fresh = (at: number | null, ttl = maxAge) => at !== null && at <= now() + tolerance && now() - at <= ttl;
@@ -935,6 +945,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       venueSymbol: buy ? item.shortVenueSymbol : item.longVenueSymbol,
       sourceVenue: buy ? item.longVenue : item.shortVenue,
       sourceKey: buy ? item.longAccountKey : item.shortAccountKey,
+      sourceGateSpec: buy ? item.longGateSpec : item.shortGateSpec,
       sourceMode: buy ? item.longPositionMode : item.shortPositionMode,
       sourceAccountMode: buy ? item.longAccountMode : item.shortAccountMode,
       sourceSize: buy ? item.longContractSize : item.shortContractSize,
@@ -962,10 +973,32 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const rawContracts = positionOf(snapshot, symbol, side);
     const baseQuantity = mul(rawContracts, instrument.contractSize);
     const hasOpenOrders = snapshot.openOrders.some(order => order.symbol === symbol);
-    if (!fresh(snapshot.receivedAt) || (positionMode === 'one-way' && !isZero(positionOf(snapshot, symbol, side === 'long' ? 'short' : 'long')))) {
-      throw new Error('持仓快照已过期或单向仓位方向不符');
+    if (!fresh(snapshot.receivedAt) || !isZero(positionOf(snapshot, symbol, side === 'long' ? 'short' : 'long'))) {
+      throw new Error('持仓快照已过期或存在反向仓位');
     }
     return { baseQuantity, rawContracts, positionMode, instrument, hasOpenOrders, receivedAt: snapshot.receivedAt };
+  }
+
+  function sameGateSpec(inst: Instrument, saved?: Instrument) {
+    return inst.venue !== 'gate' || (cmp(inst.contractSize, '1') === 0 && (!saved
+      || (cmp(inst.quantityStep, saved.quantityStep) === 0 && cmp(inst.tickSize, saved.tickSize) === 0)));
+  }
+
+  // 收到非终态或回退的终态，只保存可验证的原号和成交下限。未决下限不能用来授权重发。
+  function observeReport(op: NativeAdlAttemptRecord, report: OrderReport, size: string): boolean {
+    if (op.varOrderIdentity && (!report.varOrderIdentity || report.varOrderIdentity.source !== op.varOrderIdentity.source
+      || !sameVarOrder(op.varOrderIdentity, report.varOrderIdentity))) throw new Error('Variational 原号归属冲突');
+    const valid = report.terminal && meetsCancelEvidence(op.evidence, report)
+      && cmp(mul(report.filledQuantity, size), op.filledQuantity) >= 0
+      && (report.status !== 'filled' || cmp(report.filledQuantity, report.quantity) === 0)
+      && (report.status !== 'rejected' || isZero(report.filledQuantity));
+    op.remoteId = report.remoteId;
+    if (report.varOrderIdentity) op.varOrderIdentity = { ...op.varOrderIdentity, ...report.varOrderIdentity };
+    if (report.status !== 'acknowledged') {
+      if (!op.evidence || cmp(report.filledQuantity, op.evidence.filledQuantity) > 0) op.evidencePrice = report.averagePrice;
+      op.evidence = mergeCancelEvidence(op.evidence, report);
+    }
+    return valid;
   }
 
   /** 按原客户订单号有界复查未决的只减仓委托，并在最后一次查询后重读现场持仓（L039 / L091）。 */
@@ -1002,24 +1035,39 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     };
     let report: OrderReport | null = null;
     let queryError: string | null = null;
+    let confirmed = false;
     try {
       if (connector.capabilities.queryByClientOrderId !== false || op.remoteId !== null) {
         const raw = await withTimeout(signal => connector.query(binding, request, {
           signal,
           remoteId: op.remoteId,
+          ...(op.varOrderIdentity ? { varOrderIdentity: op.varOrderIdentity, varPersistedFill: {
+            filledQuantity: op.evidence?.filledQuantity ?? '0', averagePrice: op.evidencePrice ?? null,
+          } } : {}),
           ...(current.assetClass ? { expectedAssetClass: current.assetClass } : {}),
           ...(target.mode ? { positionMode: target.mode } : {}),
           ...(target.venue === 'gate' && target.gateSpec ? { expectedGateSpec: target.gateSpec } : {}),
         }));
-        if (raw) report = parseOrderReport(raw, request, op.remoteId);
+        if (raw) {
+          report = parseOrderReport(raw, request, op.remoteId);
+          confirmed = observeReport(op, report, target.size ?? '1');
+          if (report.terminal && !confirmed) queryError = '终态与已观察到的原单成交或时间不符';
+        }
       } else {
         queryError = `${VENUE_NAMES[target.venue]} 不支持按自编号查单且无交易所订单号`;
       }
     } catch (error) {
       queryError = error instanceof Error ? error.message.slice(0, 140) : '查单失败';
+      if (error instanceof VarTerminalConflict || error instanceof OrderOwnerConflict) {
+        const halted = stepNativeAdlIncident(current, {
+          type: 'halt_manual', liveTargetQuantity: null, note: '原单归属或终态冲突，停止续发，请人工核对。' + queryError, at: now(),
+        });
+        fence(() => saveIncident(halted));
+        return halted;
+      }
     }
 
-    if (report && report.terminal) {
+    if (report && confirmed) {
       const orderStatus = report.status === 'filled' ? 'filled' : report.status === 'rejected' ? 'rejected' : 'canceled';
       const filledBase = mul(report.filledQuantity, target.size ?? '1');
       const updated = stepNativeAdlIncident(current, {
@@ -1038,7 +1086,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       return updated;
     }
 
-    const queryable = connector.capabilities.queryByClientOrderId !== false;
+    const queryable = connector.capabilities.queryByClientOrderId !== false || op.remoteId !== null;
     const checksDone = queryable ? op.reconcileChecks + 1 : maxReconcileChecks;
     // 一笔查到上限后先核完其余原单，否则更早的成交会一直漏记。
     if (checksDone < maxReconcileChecks || open.some(item => item !== op && item.reconcileChecks < maxReconcileChecks)) {
@@ -1054,6 +1102,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     }
 
     // L091：原号有界复查耗尽后，重读对侧账户最新现场持仓，绝不盲目重发，停在 manual_review 交人工确认。
+    if (report) fence(() => saveIncident(current));
     let liveTarget: string | null = null;
     try { liveTarget = (await readLiveLeg(connector, binding, current.symbol, target.positionSide)).baseQuantity; }
     catch { liveTarget = null; }
@@ -1114,9 +1163,11 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         assertWriter();
         checkFree(current, current.shortAccountKey, current.longAccountKey);
         checkQuoteFresh(quote, now(), maxAge, tolerance);
-        if (!sameBinding(binding) || !sameBinding(source) || !fresh(live.receivedAt) || !fresh(origin.receivedAt)
+        if (connector.quoteCurrent?.(quote) === false || !sameBinding(binding) || !sameBinding(source) || !fresh(live.receivedAt) || !fresh(origin.receivedAt)
           || live.hasOpenOrders || origin.hasOpenOrders || (target.mode && target.mode !== live.positionMode)
           || (target.sourceMode && target.sourceMode !== origin.positionMode)
+          || !sameGateSpec(live.instrument, target.gateSpec) || !sameGateSpec(origin.instrument, target.sourceGateSpec)
+          || (current.naturalPair && deps.currentPositions && !uniquePair(current, deps.currentPositions(), true))
           || (target.size && cmp(target.size, live.instrument.contractSize) !== 0)
           || (target.sourceSize && cmp(target.sourceSize, origin.instrument.contractSize) !== 0)
           || (origin.instrument.assetClass ?? 'crypto') !== (live.instrument.assetClass ?? 'crypto')
@@ -1154,7 +1205,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       }
 
       const { instrument, positionMode } = live;
-      const available = excess(live.baseQuantity, manual);
+      const reserve = larger(manual, current.protectedTargetQuantity ?? '0');
+      const available = excess(live.baseQuantity, reserve);
       const keep = cmp(target.confirmed, origin.baseQuantity) > 0 ? target.confirmed : origin.baseQuantity;
       const effectiveRemaining = min(current.remainingQuantity, excess(available, keep));
       const evidence = target.positionSide === 'long'
@@ -1165,7 +1217,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (isZero(effectiveRemaining)) {
         const done: NativeAdlIncident = {
           ...current, ...evidence, remainingQuantity: '0', status: 'completed',
-          reason: `现场可减仓位 ${available}（总量 ${live.baseQuantity}，手动保护 ${manual}）未超过需保留的 ${keep}，无需继续减仓`,
+          reason: `现场可减仓位 ${available}（总量 ${live.baseQuantity}，保留底仓 ${reserve}）未超过需保留的 ${keep}，无需继续减仓`,
           updatedAt: now(),
         };
         fence(() => saveIncident(done));
@@ -1245,17 +1297,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         }));
 
         const report = parseOrderReport(raw, request);
-        if (!report.terminal) {
-          // 如 Hyperliquid / Bybit / OKX 返回 acknowledged，立即按原号查单确认实成量。
-          fence(() => saveIncident({
-            ...preparedIncident,
-            attempts: preparedIncident.attempts.map(item => item.clientOrderId === clientOrderId ? { ...item, remoteId: report.remoteId } : item),
-          }));
-          const uncertain = stepNativeAdlIncident(readIncident(id) ?? preparedIncident, {
+        if (!observeReport(attemptRecord, report, instrument.contractSize)) {
+          const uncertain = stepNativeAdlIncident(preparedIncident, {
             type: 'order_uncertain',
             clientOrderId,
             remoteId: report.remoteId,
-            note: `收到非终态受理回报 ${report.status}`,
+            note: `收到待核回报 ${report.status}`,
             at: now(),
           });
           fence(() => saveIncident(uncertain));
@@ -1279,6 +1326,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         if (progressed.status !== 'reducing') return progressed;
       } catch (error) {
         if (error instanceof WriterLostError) throw error;
+        // 已获得交易所原号后，本地落盘失败不能走发送拒绝或查无路径。
+        if (attemptRecord.remoteId !== null) throw error;
         if (error instanceof VenueError && error.kind === 'not-sent') {
           const notSent = stepNativeAdlIncident(preparedIncident, {
             type: 'order_not_sent',
@@ -1326,7 +1375,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
    * 2. 实时重读两所账户持仓核实盈利腿真实被动减仓与对侧未配平敞口（L054）；
    * 3. 暂停同配对自动规则并立即启动三档递进保护限价 `reduceOnly` IOC 同步削减对侧敞口。
    */
-  async function evaluateAndGuardInternal(trigger: NativeAdlTriggerInput, expected?: BaselineSlot): Promise<{
+  async function evaluateAndGuardInternal(trigger: NativeAdlTriggerInput, sample?: { prev: BaselineSlot; sourceNow: string; observedAt: number }): Promise<{
     triggered: boolean;
     excludedBy?: AdlExclusionReason | 'missing_account' | 'incident_active' | 'read_failed';
     incident: NativeAdlIncident | null;
@@ -1346,6 +1395,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     if (existing) {
       if (existing.status === 'awaiting_reconcile') {
         const next = await reconcileIncidentInternal(existing.id);
+        if (next) settleBaseline(next);
         return { triggered: false, excludedBy: 'incident_active', incident: next };
       }
       return { triggered: false, excludedBy: 'incident_active', incident: existing };
@@ -1354,7 +1404,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const pKey = pairKeyOf(trigger.symbol, trigger.longVenue, trigger.shortVenue);
     const cached = baselines.get(pKey);
     const baseSlot = cached?.shortAccountKey === shortKey && cached.longAccountKey === longKey ? cached : undefined;
-    if (expected && expected !== baseSlot) return { triggered: false, excludedBy: 'missing_account', incident: null };
+    if (sample && (sample.prev !== baseSlot || !fresh(sample.prev.observedAt, portfolioTtl) || !fresh(sample.observedAt, portfolioTtl))) return { triggered: false, excludedBy: 'missing_account', incident: null };
     const fromLong = trigger.triggerSide === 'long';
     const previousShortQuantity = trigger.previousShortQuantity ?? baseSlot?.rawShortQuantity ?? '0';
     const previousLongQuantity = trigger.previousLongQuantity ?? baseSlot?.rawLongQuantity ?? '0';
@@ -1373,34 +1423,41 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (!sameBinding(shortBinding) || !sameBinding(longBinding) || !fresh(shortLeg.receivedAt) || !fresh(longLeg.receivedAt)
         || (longLeg.instrument.assetClass ?? 'crypto') !== (shortLeg.instrument.assetClass ?? 'crypto')
         || (baseSlot && (baseSlot.assetClass !== (longLeg.instrument.assetClass ?? 'crypto')
-          || cmp(baseSlot.longContractSize, longLeg.instrument.contractSize) !== 0 || cmp(baseSlot.shortContractSize, shortLeg.instrument.contractSize) !== 0
+          || !matchesNativePositionSize(longLeg.instrument, baseSlot.longContractSize) || !matchesNativePositionSize(shortLeg.instrument, baseSlot.shortContractSize)
           || longBinding.accountMode !== baseSlot.longAccountMode || shortBinding.accountMode !== baseSlot.shortAccountMode))) {
         return { triggered: false, excludedBy: 'read_failed', incident: null };
       }
       manual = fromLong
         ? readManualQuantity(shortKey, trigger.shortVenue, trigger.symbol, 'short', baseSlot?.shortVenueSymbol)
         : readManualQuantity(longKey, trigger.longVenue, trigger.symbol, 'long', baseSlot?.longVenueSymbol);
+      if (sample) {
+        const owners = [...readActiveRulePairOwners().values()].flat().filter(rule => sameNativePair(rule, trigger));
+        if (sample.prev.owner ? owners.length !== 1 || owners[0]?.id !== sample.prev.owner
+          || owners[0].longAccountKey !== longKey || owners[0].shortAccountKey !== shortKey
+          : owners.length || (deps.currentPositions && !uniquePair(trigger, deps.currentPositions(), true))) {
+          return { triggered: false, excludedBy: 'read_failed', incident: null };
+        }
+      }
       deps.checkConflict?.(trigger.symbol, [trigger.longVenue, trigger.shortVenue]);
     } catch {
       return { triggered: false, excludedBy: 'read_failed', incident: null };
     }
     // 现场变化、同腿活动单或核仓期间本机任务刚结清时不接管。
-    if (shortLeg.hasOpenOrders || longLeg.hasOpenOrders || (expected && expected !== baselines.get(pKey))
+    if (sample && (sample.prev !== baselines.get(pKey) || !fresh(sample.prev.observedAt, portfolioTtl) || !fresh(sample.observedAt, portfolioTtl))) {
+      return { triggered: false, excludedBy: 'read_failed', incident: null };
+    }
+    if (shortLeg.hasOpenOrders || longLeg.hasOpenOrders
       || (baseSlot && hasLocalSettledJobSince(trigger.symbol, shortKey, longKey, baseSlot.observedAt))) {
       return { triggered: false, excludedBy: 'local_inflight', incident: null };
     }
     const recheck = hasLocalExecutorActivity(trigger.symbol, shortKey, longKey, trigger.eventClientOrderId, trigger.eventRemoteId);
     const liveShortQuantity = shortLeg.baseQuantity, liveLongQuantity = longLeg.baseQuantity;
+    const protectedTargetQuantity = baseSlot
+      ? larger(manual, excess(fromLong ? baseSlot.rawShortQuantity : baseSlot.rawLongQuantity, baseSlot.pairedQuantity)) : manual;
     const classified = classifyExternalAdlEvent({
       ...trigger, previousShortQuantity, previousLongQuantity,
-      liveShortQuantity: fromLong ? excess(liveShortQuantity, manual) : liveShortQuantity,
-      liveLongQuantity: fromLong ? liveLongQuantity : excess(liveLongQuantity, manual),
-      longUnrealizedPnl: trigger.longUnrealizedPnl ?? baseSlot?.longUnrealizedPnl,
-      longEntryPrice: trigger.longEntryPrice ?? baseSlot?.longEntryPrice,
-      longMarkPrice: trigger.longMarkPrice ?? baseSlot?.longMarkPrice,
-      shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? baseSlot?.shortUnrealizedPnl,
-      shortEntryPrice: trigger.shortEntryPrice ?? baseSlot?.shortEntryPrice,
-      shortMarkPrice: trigger.shortMarkPrice ?? baseSlot?.shortMarkPrice,
+      liveShortQuantity: fromLong ? excess(liveShortQuantity, protectedTargetQuantity) : liveShortQuantity,
+      liveLongQuantity: fromLong ? liveLongQuantity : excess(liveLongQuantity, protectedTargetQuantity),
       hasLocalInFlightJob: recheck.hasJob, hasLocalSymbolLock: recheck.hasLock,
       knownLocalClientOrderIds: recheck.knownClientIds, knownLocalRemoteIds: recheck.knownRemoteIds,
     });
@@ -1442,6 +1499,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         ...(trigger.longVenue === 'gate' ? { longGateSpec: longLeg.instrument } : {}),
         previousShortQuantity,
         confirmedShortQuantity: liveShortQuantity,
+        protectedTargetQuantity,
+        ...(sample?.prev.owner === null ? { naturalPair: true } : {}),
         targetReduceQuantity: classified.targetReduceQuantity,
         reducedQuantity: '0',
         remainingQuantity: classified.targetReduceQuantity,
@@ -1464,17 +1523,34 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       return record;
     });
     baselines.delete(pKey);
-    const settled = await driveReduction(incident.id);
-    // 按原号确认的本次成交扣减交易腿，不能把自己的成交当成反向 ADL。
-    if (baseSlot && settled?.status === 'completed') {
-      const rawLongQuantity = fromLong ? liveLongQuantity : excess(liveLongQuantity, settled.reducedQuantity);
-      const rawShortQuantity = fromLong ? excess(liveShortQuantity, settled.reducedQuantity) : liveShortQuantity;
-      const pairedQuantity = min(rawLongQuantity, rawShortQuantity);
-      if (!isZero(pairedQuantity)) baselines.set(pKey, {
-        ...baseSlot, id: randomUUID(), rawLongQuantity, rawShortQuantity, pairedQuantity, observedAt: now(),
+    if (sample) {
+      // 二读可能又少了一笔。只消耗首次观察到的下降，额外缺口留到下一份新鲜快照独立核实。
+      pendingBaselines.set(incident.id, {
+        ...sample.prev, id: randomUUID(), observedAt: sample.observedAt,
+        rawLongQuantity: fromLong ? larger(sample.sourceNow, liveLongQuantity) : liveLongQuantity,
+        rawShortQuantity: fromLong ? liveShortQuantity : larger(sample.sourceNow, liveShortQuantity),
+        longUnrealizedPnl: trigger.longUnrealizedPnl ?? null, longEntryPrice: trigger.longEntryPrice ?? null,
+        longMarkPrice: trigger.longMarkPrice ?? null, shortUnrealizedPnl: trigger.shortUnrealizedPnl ?? null,
+        shortEntryPrice: trigger.shortEntryPrice ?? null, shortMarkPrice: trigger.shortMarkPrice ?? null,
       });
     }
+    const settled = await driveReduction(incident.id);
+    if (settled) settleBaseline(settled);
     return { triggered: true, incident: settled ?? incident };
+  }
+
+  function settleBaseline(item: NativeAdlIncident) {
+    const slot = pendingBaselines.get(item.id);
+    if (!slot || item.status === 'awaiting_reconcile' || item.status === 'reducing') return;
+    pendingBaselines.delete(item.id);
+    if (item.status !== 'completed' || !fresh(slot.observedAt, portfolioTtl)) return;
+    const fromLong = item.triggerSide === 'long';
+    // 扣掉本事件已核实的只减成交，防下一轮把它当成反向 ADL。
+    const rawLongQuantity = fromLong ? slot.rawLongQuantity : excess(slot.rawLongQuantity, item.reducedQuantity);
+    const rawShortQuantity = fromLong ? excess(slot.rawShortQuantity, item.reducedQuantity) : slot.rawShortQuantity;
+    const targetLeft = excess(fromLong ? rawShortQuantity : rawLongQuantity, item.protectedTargetQuantity ?? '0');
+    const pairedQuantity = min(slot.pairedQuantity, min(fromLong ? rawLongQuantity : rawShortQuantity, targetLeft));
+    if (!isZero(pairedQuantity)) baselines.set(item.pairKey, { ...slot, rawLongQuantity, rawShortQuantity, pairedQuantity });
   }
 
   /**
@@ -1495,8 +1571,9 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     for (const id of nextAdvanceBatch()) {
       try {
         const item = readIncident(id);
-        if (item?.status === 'awaiting_reconcile') await reconcileIncidentInternal(id);
-        else if (item?.status === 'reducing') await driveReduction(id);
+        const updated = item?.status === 'awaiting_reconcile' ? await reconcileIncidentInternal(id)
+          : item?.status === 'reducing' ? await driveReduction(id) : item;
+        if (updated) settleBaseline(updated);
       } catch (error) {
         if (error instanceof WriterLostError) throw error;
         advanceError ??= error;
@@ -1524,24 +1601,24 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (!hasRules) return map;
       const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as { json?: unknown }[];
       for (const row of rows) {
-        if (typeof row.json !== 'string') continue;
+        if (typeof row.json !== 'string') throw new Error('规则记录缺失');
         const parsed = JSON.parse(row.json) as {
-          id?: string; held?: unknown;
+          id?: string;
           ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown; firstLegMaker?: unknown; makerLeadSide?: unknown };
           principals?: readonly { accountKey?: unknown }[];
         };
         const t = parsed.ticket;
-        if (!t || typeof t.symbol !== 'string' || typeof t.longVenue !== 'string' || typeof t.shortVenue !== 'string') continue;
-        if (typeof parsed.held === 'string' && cmp(parsed.held, '0') <= 0) continue;
-        if (!Array.isArray(parsed.principals) || parsed.principals.length < 2) continue;
+        if (!t || typeof t.symbol !== 'string' || typeof t.longVenue !== 'string' || typeof t.shortVenue !== 'string') throw new Error('规则配对缺失');
+        // 分时开仓尚未成交时 held=0，已有配对底仓仍在该规则的 offset 中。
+        if (!Array.isArray(parsed.principals) || parsed.principals.length !== 2) throw new Error('规则账户缺失');
         const p0 = typeof parsed.principals[0]?.accountKey === 'string' ? parsed.principals[0].accountKey : '';
         const p1 = typeof parsed.principals[1]?.accountKey === 'string' ? parsed.principals[1].accountKey : '';
-        if (!p0 || !p1) continue;
+        if (!p0 || !p1) throw new Error('规则账户缺失');
         const longVenue = t.longVenue as Venue;
         const shortVenue = t.shortVenue as Venue;
         const longAccountKey = p0.startsWith(`${longVenue}:`) ? p0 : (p1.startsWith(`${longVenue}:`) ? p1 : '');
         const shortAccountKey = p1.startsWith(`${shortVenue}:`) ? p1 : (p0.startsWith(`${shortVenue}:`) ? p0 : '');
-        if (!longAccountKey || !shortAccountKey) continue;
+        if (!longAccountKey || !shortAccountKey) throw new Error('规则账户与配对不符');
         const pKey = pairKeyOf(t.symbol, longVenue, shortVenue);
         const bucket = map.get(pKey) ?? [];
         bucket.push({ id: parsed.id ?? pKey, pairKey: pKey, symbol: t.symbol, longVenue, shortVenue, longAccountKey, shortAccountKey });
@@ -1560,6 +1637,19 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       && fresh(positions.receivedAt, portfolioTtl));
   }
 
+  function uniquePair(pair: NativePair, bound = deps.currentPositions?.() ?? [], allowMissing = false) {
+    if (!portfolioReady(bound)) return false;
+    const seen = new Set<Venue>();
+    for (const { binding, positions } of bound) {
+      for (const row of positions.data!) {
+        if (row.symbol !== pair.symbol || cmp(row.quantity, '0') <= 0) continue;
+        if (seen.has(binding.venue) || binding.venue !== pair[`${row.side}Venue`] || !eligible({ binding, row })) return false;
+        seen.add(binding.venue);
+      }
+    }
+    return allowMissing || seen.size === 2;
+  }
+
   function eligible({ binding, row }: ObservedLeg) {
     return row.tradableNative && (row.assetClass === 'crypto' || row.assetClass === 'equity' || row.assetClass === undefined)
       && !(binding.venue === 'okx' && row.marginMode && row.marginMode !== binding.accountMode)
@@ -1576,7 +1666,9 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
   async function inspectBaselines(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
     if (!portfolioReady(bound)) return;
-    const owners = readActiveRulePairOwners();
+    let owners: ReturnType<typeof readActiveRulePairOwners>;
+    try { owners = readActiveRulePairOwners(); }
+    catch (error) { baselines.clear(); throw error; }
     const bySymbol = new Map<string, ObservedLeg[]>();
     for (const { binding, positions } of bound) {
       for (const row of positions.data!) {
@@ -1613,8 +1705,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const relevant = rows.filter(leg => leg.binding.venue === longVenue || leg.binding.venue === shortVenue);
       const l = relevant.find(leg => leg.binding.venue === longVenue && leg.row.side === 'long');
       const r = relevant.find(leg => leg.binding.venue === shortVenue && leg.row.side === 'short');
-      const conflict = group.length > 1 || (owner ? owner.longAccountKey !== longKey || owner.shortAccountKey !== shortKey
-        : rows.length !== relevant.length || [...owners.values()].some(list => list.some(rule => sameNativePair(rule, pair))));
+      const conflict = group.length > 1 || [...owners.values()].some(list => list.some(rule => rule !== owner && sameNativePair(rule, pair)))
+        || (owner ? owner.longAccountKey !== longKey || owner.shortAccountKey !== shortKey : rows.length !== relevant.length);
       if (conflict || relevant.some(leg => (leg !== l && leg !== r) || !eligible(leg))
         || !sameBinding(long) || !sameBinding(short) || open.some(item => sameNativePair(item, pair))
         || (l && r && (l.row.assetClass ?? 'crypto') !== (r.row.assetClass ?? 'crypto'))) {
@@ -1624,7 +1716,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const local = hasLocalExecutorActivity(symbol, shortKey, longKey);
       if (local.hasJob || local.hasLock) { baselines.delete(key); continue; }
       const observedAt = Math.min(longSlot.positions.receivedAt!, shortSlot.positions.receivedAt!, now());
-      const continuous = prev && prev.owner === (owner?.id ?? null)
+      const continuous = prev && fresh(prev.observedAt, portfolioTtl) && prev.owner === (owner?.id ?? null)
         && prev.shortAccountKey === shortKey && prev.longAccountKey === longKey
         && prev.shortAccountMode === short.accountMode && prev.longAccountMode === long.accountMode
         && prev.shortCredentialVersion === short.credentialVersion && prev.longCredentialVersion === long.credentialVersion
@@ -1647,9 +1739,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         if (!isZero(cap)) {
           const result = await evaluateAndGuardInternal({
             symbol, longVenue, shortVenue, triggerSide: fromLong ? 'long' : 'short', eventQuantity: cap,
-            longUnrealizedPnl: l?.row.unrealizedPnl, longEntryPrice: l?.row.entryPrice, longMarkPrice: l?.row.markPrice,
-            shortUnrealizedPnl: r?.row.unrealizedPnl, shortEntryPrice: r?.row.entryPrice, shortMarkPrice: r?.row.markPrice,
-          }, prev);
+            // 同一条持仓记录整体提供盈利证据。仅整腿消失时允许使用上次仍有效的完整记录。
+            longUnrealizedPnl: l ? l.row.unrealizedPnl : prev.longUnrealizedPnl,
+            longEntryPrice: l ? l.row.entryPrice : prev.longEntryPrice, longMarkPrice: l ? l.row.markPrice : prev.longMarkPrice,
+            shortUnrealizedPnl: r ? r.row.unrealizedPnl : prev.shortUnrealizedPnl,
+            shortEntryPrice: r ? r.row.entryPrice : prev.shortEntryPrice, shortMarkPrice: r ? r.row.markPrice : prev.shortMarkPrice,
+          }, { prev, sourceNow, observedAt });
           if (result.triggered || result.excludedBy !== 'not_profitable_or_tagged') continue;
         }
       }
@@ -1688,7 +1783,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
           && accountKey(slot.binding) === prev[`${side}AccountKey`] && slot.binding.accountMode === prev[`${side}AccountMode`]
           && slot.binding.credentialVersion === prev[`${side}CredentialVersion`] && sameBinding(slot.binding);
       };
-      if (!matches('long') || !matches('short')) continue;
+      if (!matches('long') || !matches('short') || (!prev.owner && !uniquePair(pair, bound))) continue;
       const local = hasLocalExecutorActivity(pair.symbol, prev.shortAccountKey, prev.longAccountKey);
       if (local.hasJob || local.hasLock) continue;
       pair.adlStatus = 'monitoring';
@@ -1736,7 +1831,9 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const recent = listIncidents(20);
     const open = listOpenIncidents();
     const openIds = new Set(open.map(item => item.id));
-    const incidents = [...open.slice(0, 100), ...recent.filter(item => !openIds.has(item.id))].map(({ shortAccountKey: _sk, longAccountKey: _lk, ...publicRow }) => publicRow);
+    const incidents = [...open.slice(0, 100), ...recent.filter(item => !openIds.has(item.id))].map(({ shortAccountKey: _sk, longAccountKey: _lk, ...publicRow }) => ({
+      ...publicRow, attempts: publicRow.attempts.map(({ varOrderIdentity: _id, evidence: _e, evidencePrice: _p, ...op }) => op),
+    }));
     return {
       enabled: tableReady,
       pendingReviewCount: open.length,
@@ -1754,8 +1851,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         throw error;
       }
     }),
-    reconcileIncident: (id: string) => runExclusive(() => reconcileIncidentInternal(id)),
-    describePairs,
+    reconcileIncident: (id: string) => runExclusive(async () => {
+      const next = await reconcileIncidentInternal(id);
+      if (next) settleBaseline(next);
+      return next;
+    }),
+    describePairs, uniquePair,
     noteLocalJobSettled,
     acknowledge,
     guardPair,

@@ -1,4 +1,4 @@
-import { accountKey, VENUES, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
+import { accountKey, VENUES, VENUE_NAMES, type AccountBinding, type Instrument, type Venue } from '../contracts.ts';
 import type { AccountBalanceSnapshot, NativePositionAssetClass, NativePositionRow, VenueConnector } from '../connector.ts';
 import { add, cmp, fromUnits, min, sub, units } from '../decimal.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -8,6 +8,13 @@ import { isNativeSymbol, nativeBaseOf, verifiedEquityBase } from '../live/native
 export { NATIVE_PORTFOLIO_READ_MS };
 export const NATIVE_PORTFOLIO_TIMEOUT_MS = 10_000;
 export const NATIVE_MANUAL_REFRESH_MIN_MS = 2_000;
+
+// Gate 下单与账户核仓都用基础币，持仓行则另带每张对应的基础币数量。
+export function matchesNativePositionSize(instrument: Instrument, size: string): boolean {
+  return instrument.venue === 'gate'
+    ? cmp(instrument.contractSize, '1') === 0 && cmp(instrument.quantityStep, size) === 0
+    : cmp(instrument.contractSize, size) === 0;
+}
 
 export type PositionQuoteCurrency = 'USDT' | 'USDC' | 'USDG';
 export type BalanceCurrency = 'USDT' | 'USD' | 'USDC' | 'USDG';
@@ -588,6 +595,8 @@ export function createNativePortfolio({
   const lifecycle = new AbortController();
   let readAt: number | null = null;
   let lastFinishedAt = -Infinity;
+  let generation = 0, readGeneration = -1;
+  function invalidatePositions() { generation++; }
   let inFlight: Promise<void> | null = null;
 
   const slotKey = (binding: AccountBinding): string => `${accountKey(binding)}:${binding.credentialVersion}:${binding.accountMode}`;
@@ -657,10 +666,12 @@ export function createNativePortfolio({
     const targets = syncSlots();
     const hasUnread = hasUnreadSlot(targets);
     if (minIntervalMs > 0 && !hasUnread && now() - lastFinishedAt < minIntervalMs) return;
+    const started = generation;
     const run = (async () => {
       await Promise.all(targets.map(refreshAccount));
       if (!lifecycle.signal.aborted) {
         const finished = now();
+        readGeneration = started;
         readAt = finished;
         lastFinishedAt = finished;
       }
@@ -686,7 +697,10 @@ export function createNativePortfolio({
 
   /** Positions keyed by the unmasked account key, for server-side bookkeeping only (never sent to pages). */
   function boundPositions(): { binding: AccountBinding; positions: NativeReadSlot<NativePositionRow[]> }[] {
-    return syncSlots().map(slot => ({ binding: slot.binding, positions: slot.positions }));
+    // 各账户独立更新。整轮读完前、或读取跨越本机结算时，禁止混合不同轮次的数据授权交易。
+    const valid = !inFlight && generation === readGeneration;
+    return syncSlots().map(slot => ({ binding: slot.binding,
+      positions: valid ? slot.positions : { ...slot.positions, data: null, error: '等待完整持仓刷新' } }));
   }
 
   function close(): void {
@@ -694,5 +708,5 @@ export function createNativePortfolio({
     slots.clear();
   }
 
-  return { refresh, accountsSnapshot, view, boundPositions, close };
+  return { refresh, accountsSnapshot, view, boundPositions, invalidatePositions, close };
 }

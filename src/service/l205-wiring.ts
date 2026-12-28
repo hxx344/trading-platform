@@ -1,6 +1,7 @@
 // 平台级 L205 仲裁器 7 域装配层（docs/l205-arbiter.md）。
 // 将 oil/hynix/goldoil、native-spread、apyx、exdiv-arb、crossex、options、fundingbook
 // 统一接入 L205Arbiter，保持 main.ts 极简接线并 100% 保留原有细粒度 L205 语义与错误码兼容。
+import { nativeAdlClaims } from '../legs/native-adl-claims.ts';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import type { ApyxL205QuotaCheckInput, ApyxL205QuotaCheckResult } from '../apyx/l205-coordinator.ts';
@@ -535,6 +536,9 @@ export function wireL205Arbiter(
       for (const [venue, accKey] of readAccountKeys(db)) {
         push(venue, accKey);
       }
+      try {
+        for (const claim of nativeAdlClaims(db)) push(claim.venue, claim.accountKey);
+      } catch { /* read() 统一报告损坏的 ADL 记录 */ }
       if (hasTable(db, 'native_spread_rules')) {
         try {
           const cache = stmtCacheFor(db);
@@ -578,6 +582,10 @@ export function wireL205Arbiter(
           kind: 'lock',
           reason: '原生跨所执行任务合约锁占用（L205 隔离）',
         });
+      }
+      for (const claim of nativeAdlClaims(db)) {
+        claims.push({ ...claim, symbol: normalizeL205Symbol(claim.symbol, claim.venue), kind: 'lock',
+          reason: '原生跨所 ADL 未结清，双腿合约占用（L205 隔离）' });
       }
       if (hasTable(db, 'native_spread_rules')) {
         const cache = stmtCacheFor(db);

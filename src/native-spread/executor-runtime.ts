@@ -2,7 +2,7 @@ import { accountKey, ContractError, exactKeys, oneOf, reject, text, UUID, VENUES
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import { add, cmp, mul } from '../decimal.ts';
-import { createNativePortfolio, emptyNativePortfolioView, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
+import { createNativePortfolio, emptyNativePortfolioView, matchesNativePositionSize, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { WriterLostError, type createExecutorCore, type FourLegPreview, type PairPreview, type Preview, type Job } from '../legs/executor.ts';
@@ -216,6 +216,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       callTimeoutMs: executor.budgets.callTimeoutMs,
       maxAgeMs: executor.budgets.sendQuoteMaxAgeMs,
       futureToleranceMs: executor.budgets.futureToleranceMs,
+      currentPositions: () => nativePortfolio!.boundPositions(),
       checkConflict: (symbol, venues) => checkExternalNativeConflict?.(symbol, venues, 'close'),
       pauseOwnedRule: (pair, reason) => nativeRules?.pauseForAdl(pair, reason) ?? null,
     });
@@ -310,7 +311,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       && p.longVenue === ticket.longVenue && p.shortVenue === ticket.shortVenue);
     if (!pair || cmp(pair.matchedQuantity, held) !== 0 || plan.legs.some(leg =>
       cmp(mul(leg.baseline, leg.instrument.contractSize), held) !== 0 || (leg.instrument.assetClass ?? 'crypto') !== pair.assetClass
-      || cmp(leg.instrument.contractSize, pair[leg.side].contractSize) !== 0)) {
+      || !matchesNativePositionSize(leg.instrument, pair[leg.side].contractSize))) {
       reject('native_increase_changed', '配对账户、持仓或监控状态已变化，请刷新持仓后重新带入加仓', 409);
     }
   }
@@ -563,6 +564,13 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   };
   return {
     api,
+    checkIncreaseOwnership(legs: PairPreview['legs']) {
+      if (!legs[0].nativeIncrease) return;
+      const long = legs[0].side === 'long' ? legs[0] : legs[1], short = legs[0] === long ? legs[1] : legs[0];
+      if (!adlGuard?.uniquePair({ symbol: long.symbol, longVenue: long.venue, shortVenue: short.venue })) {
+        reject('native_increase_changed', '配对持仓归属已变化或正在刷新，请重新核仓后再加仓', 409);
+      }
+    },
     checkManualOwnership(plan: PairPreview, session: string) {
       const ticket = plan.intent.native;
       if (!ticket) return;
@@ -575,6 +583,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     accountChanged() { nativePortfolioDirty = true; },
     jobFinalized(job: Job) {
       if (job.market !== 'native') return;
+      nativePortfolio?.invalidatePositions();
       adlGuard?.noteLocalJobSettled(job.legs.map(leg => ({ accountKey: leg.accountKey, symbol: leg.symbol })));
       nativePortfolioDirty = true;
       if (listening && job.legs[0].nativeLead?.automatic) rulesWake.push(job.id);

@@ -4388,3 +4388,24 @@ test('无盈利证据、同步减仓及任务自身平仓均不触发反向 ADL'
   assert.equal((await settle(h, h.ex.confirm(confirm(close.id), SESSION).job.id)).status, 'completed');
   assert.equal((await h.ex.refreshNativePortfolio()).adl.incidents.length, 0);
 }));
+
+test('双向仓出现反向持仓时，加仓在预览、首腿以及 ADL 二读均拒绝', () => fixture(async h => {
+  h.bybit.setPositionMode(SIM_ACCOUNTS.bybit, manual.symbol, 'hedge');
+  h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', '0.03', '80000');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'short', '0.03');
+  const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+  const ticket = { ...manual, increase: { baselineId: pair.increaseBaselineId!, held: '0.03' } };
+  const opposite = (qty: string) => h.bybit.setPosition(SIM_ACCOUNTS.bybit, manual.symbol, 'long', qty);
+  opposite('0.01');
+  await assert.rejects(h.ex.nativePreview(ticket, SESSION), { code: 'native_increase_changed' });
+  opposite('0');
+  const preview = await h.ex.nativePreview(ticket, SESSION);
+  const id = h.ex.confirm(confirm(preview.id), SESSION).job.id;
+  opposite('0.01');
+  assert.equal((await settle(h, id)).status, 'failed');
+  h.binance.setPosition(SIM_ACCOUNTS.binance, manual.symbol, 'long', '0.02', '80000');
+  const result = await h.ex.evaluateNativeAdl({ symbol: manual.symbol, longVenue: 'binance', shortVenue: 'bybit',
+    triggerSide: 'long', previousLongQuantity: '0.03', longProfitable: true });
+  assert.equal(result.excludedBy, 'read_failed');
+  assert.equal(h.bybit.arrived.place + h.binance.arrived.place, 0);
+}));

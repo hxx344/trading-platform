@@ -25,6 +25,7 @@ import {
   advanceNegativeFundingStreak, detectFundingLegSwitch, evaluateFundingPayback,
   evaluateSettlementCloseFreeze, fundingSignal, POST_SETTLEMENT_FREEZE_WINDOW_MS, type FundingQuoteRow,
 } from '../src/native-spread/funding-guard.ts';
+import { nativeSpreadExecution } from '../src/service/executor-capabilities.ts';
 import { nativeSpreadHttp } from '../src/native-spread/module-http.ts';
 import { decodeRule, encodeRule, type Rule } from '../src/native-spread/records.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
@@ -1195,6 +1196,15 @@ test('策略 5B：adl-guard 纯状态机/算价与双腿监控（L205 本机在�
     assert.equal(first.incident?.status, 'awaiting_reconcile', '第 1 次查无后保持 awaiting_reconcile，禁止重发第 2 笔');
     assert.equal(aster.placed.length, 1);
 
+    const http = nativeSpreadHttp(nativeSpreadExecution(hFail.ex), undefined);
+    const ackRoute = http.routes.find(r => r.path === '/api/native-spread/adl/acknowledge')!;
+    assert.ok(ackRoute);
+    await assert.rejects(async () => ackRoute.handle({
+      access: 'session', sessionId: SESSION, method: 'POST', params: [],
+      url: new URL('http://127.0.0.1/api/native-spread/adl/acknowledge'),
+      signal: new AbortController().signal,
+      readJson: async () => ({ id: first.incident!.id, requestId: 'exec-v1-' + randomUUID() }), guardReply: check => check(),
+    }), { code: 'adl_incident_active' });
     const readsBeforeFinal = aster.accountReads;
     const second = await guard.reconcileIncident(first.incident!.id);
     assert.equal(second?.status, 'manual_review', '有界原号复查耗尽后停在 manual_review');
@@ -1204,19 +1214,7 @@ test('策略 5B：adl-guard 纯状态机/算价与双腿监控（L205 本机在�
     assert.throws(() => guard.guardPair('ETHUSDT', ['aster', 'hyperliquid']), /未结清或待人工确认的 ADL/);
 
     // 验证 HTTP /api/native-spread/adl/acknowledge 强制要求登录会话鉴权，确认后释放拦截
-    const http = nativeSpreadHttp({
-      nativeConfigured: () => true,
-      nativeRequestStatus: () => ({ state: 'unknown' }),
-      nativeState: () => ({ adl: guard.view() }),
-      refreshNativePortfolio: async () => ({}),
-      markNativeManual: () => ({}),
-      nativePreview: async () => ({}),
-      startNative: () => ({}),
-      stopNative: () => ({}),
-      acknowledgeNativeAdl: body => { guard.acknowledge(body); return { adl: guard.view() }; },
-    }, undefined);
-    const ackRoute = http.routes.find(r => r.path === '/api/native-spread/adl/acknowledge')!;
-    assert.ok(ackRoute);
+
     await assert.rejects(
       async () => ackRoute.handle({
         access: 'read-token',
@@ -1834,4 +1832,66 @@ test('R3 P0-3 / P2 回归：双向持仓 hedge + OKX 张数折算 ADL 减仓、j
   } finally {
     h5.dispose();
   }
+});
+
+test('Gate 用真实乘数核仓、基础币加仓，双向 ADL 只发基础币数量，步长漂移时停发', async () => {
+  for (const side of ['long', 'short'] as const) {
+    const h = makeDexExecutorHarness(['gate', 'hyperliquid']);
+    try {
+      const gate = h.venues.get('gate')!, hl = h.venues.get('hyperliquid')!;
+      const positionRead = gate.connector.nativePositions!.bind(gate.connector);
+      gate.connector.nativePositions = async (...args) => {
+        const snapshot = await positionRead(...args);
+        return { ...snapshot, positions: snapshot.positions.map(row => ({
+          ...row, contractSize: '0.01', contracts: mul(row.quantity, '100'), venueSymbol: 'ETH_USDT',
+        })) };
+      };
+      gate[side === 'long' ? 'longQty' : 'shortQty'] = '1';
+      hl[side === 'long' ? 'shortQty' : 'longQty'] = '1';
+      hl.shortUnrealizedPnl = '100'; hl.bid = '3100'; hl.ask = '3101';
+      const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+      assert.ok(pair.increaseBaselineId);
+      const ticket = { symbol: 'ETHUSDT', longVenue: pair.longVenue, shortVenue: pair.shortVenue,
+        action: 'open', slippageBps: 10, quantity: '0.1', increase: { held: '1', baselineId: pair.increaseBaselineId } };
+      const plan = await h.ex.nativePreview(ticket, SESSION);
+      assert.deepEqual(plan.legs.map(leg => leg.quantity), ['0.1', '0.1']);
+      gate.quantityStep = '0.02';
+      await assert.rejects(h.ex.nativePreview(ticket, SESSION), { code: 'native_increase_changed' });
+      hl[side === 'long' ? 'shortQty' : 'longQty'] = '0.8';
+      await h.ex.refreshNativePortfolio();
+      assert.equal(gate.placed.length, 0);
+      gate.quantityStep = '0.01';
+      const incident = (await h.ex.refreshNativePortfolio()).adl.incidents[0]!;
+      assert.equal(incident.status, 'completed');
+      assert.deepEqual(gate.placed.map(p => [p.request.positionSide, p.request.quantity, p.request.reduceOnly, p.options.expectedGateSpec?.quantityStep]),
+        [[side, '0.2', true, '0.01']]);
+    } finally { h.dispose(); }
+  }
+});
+
+test('加仓刷新中或第三所同标的共腿时撤销入口，已受理未发送也会拦截首腿', async () => {
+  const h = makeDexExecutorHarness(['aster', 'hyperliquid', 'lighter']);
+  try {
+    const a = h.venues.get('aster')!, b = h.venues.get('hyperliquid')!, c = h.venues.get('lighter')!;
+    a.longQty = b.shortQty = '1';
+    const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+    const ticket = { symbol: 'ETHUSDT', longVenue: 'aster', shortVenue: 'hyperliquid', action: 'open',
+      quantity: '0.1', slippageBps: 10, increase: { held: '1', baselineId: pair.increaseBaselineId! } };
+    const plan = await h.ex.nativePreview(ticket, SESSION);
+    c.shortQty = '1';
+    const refreshing = h.ex.refreshNativePortfolio();
+    assert.equal(h.ex.nativeState().portfolio.pairs[0]?.increaseBaselineId, undefined);
+    assert.throws(() => h.ex.confirm(confirm(plan.id), SESSION), { code: 'native_increase_changed' });
+    await refreshing;
+    await assert.rejects(h.ex.nativePreview(ticket, SESSION), { code: 'native_increase_changed' });
+    c.shortQty = '0';
+    ticket.increase.baselineId = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!.increaseBaselineId!;
+    const again = await h.ex.nativePreview(ticket, SESSION);
+    h.ex.confirm(confirm(again.id), SESSION);
+    c.shortQty = '1';
+    await h.ex.refreshNativePortfolio();
+    await h.step(3);
+    assert.equal(h.ex.nativeState().jobs[0]?.status, 'failed');
+    assert.equal(a.placed.length + b.placed.length + c.placed.length, 0);
+  } finally { h.dispose(); }
 });

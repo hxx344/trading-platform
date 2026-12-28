@@ -1,4 +1,5 @@
 // Owns the execution ledger, leases and account locks, and advances accepted orders.
+import { nativeAdlClaims } from './native-adl-claims.ts';
 import { randomUUID } from 'node:crypto';
 import { add, bandEdge, cmp, DecimalError, floorToStep, isMultiple, isZero, mul, sub, units, fromUnits } from '../decimal.ts';
 import { expectSqliteEnum, expectSqliteNumber, expectSqliteString, queryRows, type SqliteRow } from '../core/sqlite-base.ts';
@@ -94,6 +95,8 @@ export type OpState = 'prepared' | 'sending' | 'open' | 'unknown' | 'filled' | '
 const SETTLED = new Set<OpState>(['filled', 'canceled', 'rejected', 'not-sent', 'not-created']);
 
 export interface PlannedLeg {
+  /** 仅由原生配对加仓预览写入。双向仓模式也要求所选两条腿没有反向仓。 */
+  nativeIncrease?: true;
   index: 0 | 1;
   venue: Venue;
   symbol: string;
@@ -870,7 +873,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   interface AccountRow { account_key: string; venue: Venue; environment: Environment; account_id: string; account_mode: string; credential_version: number }
   const accountFor = (venue: Venue): AccountRow | undefined => db.prepare('SELECT * FROM accounts WHERE venue = ? AND environment = ?').get(venue, environment) as AccountRow | undefined;
   const bindingOf = (row: AccountRow): AccountBinding => ({ venue: row.venue, environment: row.environment, accountId: row.account_id, accountMode: row.account_mode, credentialVersion: row.credential_version });
-  const lockedBy = (key: string): boolean => !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(key.length + 1, `${key}:`);
+  const lockedBy = (key: string): boolean => nativeAdlClaims(db).some(claim => claim.accountKey === key) || !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(key.length + 1, `${key}:`);
   const activeRuleUsesAccount = (venue: Venue, key: string): boolean => {
     const hasRules = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_spread_rules'").get();
     if (!hasRules) return false;
@@ -1045,12 +1048,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // ---- preview -----------------------------------------------------------------
-  function checkLegAccount(leg: Pick<PlannedLeg, 'venue' | 'symbol' | 'side' | 'quantity'>, snapshot: AccountSnapshot, action: Action, own: readonly Operation[] = []): { baseline: string; positionMode: 'one-way' | 'hedge' } {
+  function checkLegAccount(leg: Pick<PlannedLeg, 'venue' | 'symbol' | 'side' | 'quantity' | 'nativeIncrease'>, snapshot: AccountSnapshot, action: Action, own: readonly Operation[] = []): { baseline: string; positionMode: 'one-way' | 'hedge' } {
     const name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
     const positionMode = snapshot.positionModes[leg.symbol] ?? reject('position_mode', `${name} 持仓模式无法确认，禁止下单`, 409);
     const baseline = positionOf(snapshot, leg.symbol, leg.side);
     if (action === 'close' && cmp(leg.quantity, baseline) > 0) reject('close_exceeds_position', `${name} 可平数量不足（持仓 ${baseline}）`, 409);
     const opposite = positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long');
+    if (action === 'open' && leg.nativeIncrease && cmp(opposite, '0') > 0) reject('native_increase_changed', name + ' 出现反向仓位，请重新核对配对', 409);
     if (action === 'open' && positionMode === 'one-way' && cmp(opposite, '0') > 0) reject('implicit_reduce', `${name} 单向模式已有反向仓位，开仓会变成隐式减仓`, 409);
     if (snapshot.openOrders.length > 0) {
       const needClientId = hasClientOrderId(leg.venue);
@@ -1208,7 +1212,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const price = posting ? (orderSide === 'buy' ? quote.bid : quote.ask) : (orderSide === 'buy' ? quote.ask : quote.bid);
         if (orderSide === 'buy' ? cmp(price, priceBound) > 0 : cmp(price, priceBound) < 0) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格界限 ${priceBound}`, 409);
       }
-      const planned = { venue: leg.venue, symbol: leg.symbol, side: leg.side, quantity: quantities[index]!, orderType: leg.orderType, limitPrice: leg.limitPrice };
+      const planned = { ...(intent.native?.increase ? { nativeIncrease: true as const } : {}), venue: leg.venue, symbol: leg.symbol, side: leg.side, quantity: quantities[index]!, orderType: leg.orderType, limitPrice: leg.limitPrice };
       checkQuantity({ ...planned, index: index as 0 | 1 }, instrument, quote, intent.action);
       // A marketable limit beyond the band would fill past the protection the plan promises (L100); a chase bound may only be tighter.
       if (planned.limitPrice !== null && (orderSide === 'buy' ? cmp(planned.limitPrice, priceBound) > 0 : cmp(planned.limitPrice, priceBound) < 0)) reject('limit_beyond_bound', `${VENUE_NAMES[leg.venue]} ${leg.symbol} ${leg.orderType === 'local-chase' ? '追价界限' : '限价'} ${planned.limitPrice} 越过价格保护界限 ${priceBound}`, 409);

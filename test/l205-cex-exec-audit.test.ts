@@ -700,3 +700,32 @@ test('Infra P1-4：disabledModules 关闭 oil 时透传 configuredOilAccounts �
     (err: unknown) => err instanceof ContractError && err.status === 409,
   );
 });
+
+test('ADL 双腿在途、待核和未确认人工事件按原 UID 互斥，确认后释放', t => {
+  const h = createHarness({ nativeSpread: true });
+  bindAccounts(h.ex);
+  const dir = mkdtempSync(join(tmpdir(), 'tp-adl-claims-'));
+  const wired = wireL205Arbiter(makeNoopWiringSources({ executorDb: () => h.store.db }), { dir });
+  t.after(() => { wired.close(); h.ex.close(); h.dispose(); rmSync(dir, { recursive: true, force: true }); });
+  const id = randomUUID(), symbol = 'BTCUSDT';
+  const longAccountKey = 'binance:simulated:' + SIM_ACCOUNTS.binance;
+  const shortAccountKey = 'bybit:simulated:' + SIM_ACCOUNTS.bybit;
+  const conflict = (venue: string, key: string, sym = symbol) => wired.arbiter.checkSymbolConflict('fundingbook', venue, key, sym);
+  for (const status of ['reducing', 'awaiting_reconcile', 'manual_review']) {
+    h.store.db.prepare('INSERT OR REPLACE INTO native_adl_incidents VALUES (?,?,?,?,?,?)').run(id, 'pair', status, 1, 1,
+      JSON.stringify({ id, status, symbol, pairKey: 'pair', createdAt: 1, updatedAt: 1, longVenue: 'binance', longAccountKey, shortVenue: 'bybit', shortAccountKey,
+        attempts: [], acknowledgedAt: null }));
+    assert.equal(conflict('binance', longAccountKey).blockerModule, 'native-spread');
+    assert.equal(conflict('bybit', shortAccountKey).blockerModule, 'native-spread');
+    assert.equal(conflict('binance', 'binance:simulated:other').ok, true);
+    assert.equal(conflict('binance', longAccountKey, 'ETHUSDT').ok, true);
+    assert.equal(readLocalBinanceL205(h.store.db, longAccountKey).has(symbol), true);
+    assert.equal(readLocalBinanceL205(h.store.db, 'binance:simulated:other').has(symbol), false);
+    assert.equal(h.ex.unregisterAccount('binance'), false);
+  }
+  h.ex.acknowledgeNativeAdl({ id, requestId: 'exec-v1-' + randomUUID() });
+  assert.equal(conflict('binance', longAccountKey).ok, true);
+  assert.equal(conflict('bybit', shortAccountKey).ok, true);
+  assert.equal(readLocalBinanceL205(h.store.db, longAccountKey).has(symbol), false);
+  assert.equal(h.ex.unregisterAccount('binance'), true);
+});

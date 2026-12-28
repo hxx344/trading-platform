@@ -23,7 +23,12 @@ export function createNativeExecutionModule({ store, connectors, environment }: 
       orders: {
         ...nativePairPolicy.orders!,
         executionQuote: nativeDepth?.read, ownsQuote: nativeDepth?.owns, verifyQuote: nativeDepth?.verify, latestQuote: nativeDepth?.latest,
-        checkExecution: (job, books) => protectedExecution(job, books, nativeDepth),
+        checkExecution: (job, books) => {
+          native.checkIncreaseOwnership(job.legs);
+          const execution = protectedExecution(job, books, nativeDepth);
+          if (!execution || !job.legs[0].nativeIncrease) return execution;
+          return { ...execution, verify() { native.checkIncreaseOwnership(job.legs); execution.verify(); } };
+        },
       },
       checkManualOwnership: (plan, session) => native.checkManualOwnership(plan, session),
     },

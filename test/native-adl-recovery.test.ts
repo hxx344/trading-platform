@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { VarTerminalConflict, VenueError, type OrderLookupOptions, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ACCOUNT_MODES, accountKey, VENUE_SETTLE_ASSET, type AccountBinding, type Venue } from '../src/contracts.ts';
 import { isZero, sub } from '../src/decimal.ts';
+import { nativeAdlClaims } from '../src/legs/native-adl-claims.ts';
 import { WriterLostError } from '../src/legs/executor.ts';
 import { adlClientOrderId, createNativeAdlGuard, planNativeAdlReduction, type NativeAdlAttemptRecord, type NativeAdlIncident } from '../src/native-spread/adl-guard.ts';
 
@@ -184,11 +185,17 @@ test('旧库已完成却带未决原单的事件只核对，不自动续发', as
   h.put({ ...partial, attempts: [h.attempt(partial.id, 0)] });
   const acked = h.incident({ symbol: 'BTCUSDT', status: 'manual_review', acknowledgedAt: START });
   h.put({ ...acked, attempts: [h.attempt(acked.id, 0)] });
+  assert.throws(() => guard.guardPair('ETHUSDT', [LONG, SHORT]), { code: 'native_adl_active' });
+  assert.doesNotThrow(() => guard.guardPair('BTCUSDT', [LONG, SHORT]));
+  assert.deepEqual(nativeAdlClaims(h.db).map(c => c.accountKey), [partial.longAccountKey, partial.shortAccountKey]);
   h.long.state.onQuery = request => report(request, 'canceled', '0.5', h.clock.now);
   await guard.inspectPortfolio([]);
   assert.deepEqual(h.long.state.calls, [`query:${adlClientOrderId(partial.id, 0)}`]);
   assert.deepEqual([h.read(partial.id).status, h.read(partial.id).reducedQuantity], ['manual_review', '0.5']);
   assert.deepEqual([h.read(acked.id).status, h.read(acked.id).acknowledgedAt], ['manual_review', START]);
+  assert.equal(nativeAdlClaims(h.db).length, 2);
+  guard.acknowledge({ id: partial.id, requestId: 'exec-v1-' + randomUUID() });
+  assert.deepEqual(nativeAdlClaims(h.db), []);
 });
 
 test('一条旧待核加 20 条新完成，重启后仍会核对并显示', async () => {
@@ -400,10 +407,10 @@ function portfolioCase(source: 'long' | 'short', initialTarget = '10') {
   const h = harness(), guard = h.start(), target = source === 'long' ? 'short' : 'long';
   h[source].state[source] = '10';
   h[target].state[target] = initialTarget;
-  const inspect = (observed = h[source].state[source], patch: Record<string, string | null> = {}, observedTarget = h[target].state[target]) =>
+  const inspect = (observed = h[source].state[source], patch: Record<string, string | null> = {}, observedTarget = h[target].state[target], startedAt = h.clock.now) =>
     guard.inspectPortfolio(([source, target] as const).map(side => {
       const quantity = side === source ? observed : observedTarget;
-      return { binding: h[side].state.binding, positions: { data: isZero(quantity) ? [] : [{
+      return { binding: h[side].state.binding, startedAt, positions: { data: isZero(quantity) ? [] : [{
         symbol: 'ETHUSDT', tradableNative: true, side, quantity, contractSize: '1', unrealizedPnl: '100',
         entryPrice: '3000', markPrice: side === 'long' ? '3100' : '2900', ...(side === source ? patch : {}),
       }], receivedAt: h.clock.now, error: null } };
@@ -442,12 +449,39 @@ for (const side of ['long', 'short'] as const) {
     h.db.close();
   });
 
+  test('ADL ' + side + ' 原单刚核清时跳过缓存和未反映成交的快照，再减只补后续差额', async () => {
+    const h = portfolioCase(side);
+    await h.inspect();
+    h.position('5');
+    h.target.onPlace = req => ({ ...report(req, 'canceled', '0', START), terminal: false, status: 'acknowledged' });
+    await h.inspect('8');
+    assert.equal(h.guard.view().incidents[0]?.status, 'awaiting_reconcile');
+    h.target.onPlace = null;
+    h.target.onQuery = req => report(req, 'filled', '2', h.clock.now);
+    h.clock.now += 100;
+    await h.inspect('8'); // 先读到旧持仓，再按原号确认第一笔 2 已成交
+    assert.equal(h.guard.view().incidents[0]?.status, 'completed');
+    await h.inspect('8'); // 重复使用同一轮
+    h.clock.now += 100;
+    await h.inspect('6', {}, '8', START); // 查询前已发起、原号确认后才返回
+    await h.inspect('8'); // 两所又读了一次，目标腿仍滞后
+    assert.equal(h.target.placed.length, 1);
+    h.target[side === 'long' ? 'short' : 'long'] = '8';
+    h.clock.now += 100;
+    await h.inspect();
+    await h.inspect();
+    assert.deepEqual(h.target.placed.map(o => o.quantity), ['2', '3']);
+    assert.equal(h[side].state.placed.length, 0);
+    h.db.close();
+  });
+
   test('ADL ' + side + ' 两次下降伴随对侧同步下降，额外底仓贯穿两个事件', async () => {
     const h = portfolioCase(side, '12');
     await h.inspect();
     h.position('5');
     h.target[side === 'long' ? 'short' : 'long'] = '10';
     await h.inspect('8', {}, '12');
+    h.clock.now += 100;
     await h.inspect();
     await h.inspect();
     assert.deepEqual(h.target.placed.map(o => o.quantity), ['2', '1']);

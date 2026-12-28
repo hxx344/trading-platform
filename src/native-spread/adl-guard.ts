@@ -5,6 +5,7 @@ import { meetsCancelEvidence, mergeCancelEvidence, type CancelEvidence, OrderOwn
 import { sameVarOrder, type VarOrderIdentity, accountKey, checkQuoteFresh, ContractError, exactKeys, isExecutionRequestId, parseAccountSnapshot, parseInstrument, parseQuote, positionOf, reject, text, UUID, VENUE_NAMES, type AccountBinding, type Instrument, type PositionSide, type Quote, type Venue } from '../contracts.ts';
 import { add, cmp, floorToStep, fromUnits, isZero, min, mul, sub, units } from '../decimal.ts';
 import { matchesNativePositionSize, maskAccountId, type NativeReadSlot, type NativeSpreadPositionPair } from '../dual-leg/native-portfolio.ts';
+import { nativeAdlRecoveryFinished, openNativeAdlRows } from '../legs/native-adl-claims.ts';
 import { WriterLostError } from '../legs/executor.ts';
 import { hyperliquidPriceValid, hyperliquidTick } from '../live/hyperliquid-market.ts';
 import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
@@ -533,10 +534,12 @@ export interface NativeAdlGuardDeps {
 }
 
 export interface NativeBoundPositionsSlot {
+  readonly startedAt?: number;
   readonly binding: AccountBinding;
   readonly positions: NativeReadSlot<readonly NativePositionRow[]>;
 }
 interface BaselineSlot extends NativePair {
+  awaitingReflection?: { at: number; side: PositionSide };
   id: string;
   longCredentialVersion: number;
   shortCredentialVersion: number;
@@ -634,10 +637,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       try { item = JSON.parse(row.json) as NativeAdlIncident; }
       catch (error) { failure ??= error; continue; }
       const open = unresolvedAttempts(item);
-      const stranded = item.status === 'completed'
-        ? open.length > 0
-        : item.acknowledgedAt === null && open.some(attempt => attempt.state === 'sending');
-      if (!stranded) continue;
+      if (!awaitsLegacyQuery(item)) continue;
       fence(() => saveIncident({
         ...item,
         status: 'awaiting_reconcile',
@@ -649,15 +649,26 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     }
     // 坏记录不再重试，写库失败会在上面抛出并于下一轮重来。
     legacyRecovered = true;
+    nativeAdlRecoveryFinished(db);
     if (failure !== null) throw failure;
+  }
+
+  function awaitsLegacyQuery(item: NativeAdlIncident) {
+    return (item.status === 'completed' && unresolvedAttempts(item).length > 0)
+      || (!legacyRecovered && item.status === 'manual_review' && item.acknowledgedAt === null
+        && item.attempts.some(attempt => attempt.state === 'sending'));
   }
 
   function listOpenIncidents(): NativeAdlIncident[] {
     if (!tableReady) return [];
-    const rows = db.prepare("SELECT json FROM native_adl_incidents WHERE status IN ('reducing','awaiting_reconcile','manual_review') ORDER BY updated_at DESC, rowid DESC").all() as { json: string }[];
-    return rows
-      .map(row => JSON.parse(row.json) as NativeAdlIncident)
-      .filter(item => item.status !== 'manual_review' || item.acknowledgedAt === null);
+    return openNativeAdlRows(db).map(({ json }) => {
+      const item = JSON.parse(json) as NativeAdlIncident;
+      if (awaitsLegacyQuery(item)) {
+        item.status = 'awaiting_reconcile';
+        item.reason = '历史事件仍有原单待核，等待按原号复查';
+      }
+      return item;
+    }).filter(item => item.status !== 'manual_review' || item.acknowledgedAt === null);
   }
 
   function activeIncidentForPair(symbol: string, venues: readonly Venue[]): NativeAdlIncident | null {
@@ -1550,7 +1561,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const rawShortQuantity = fromLong ? excess(slot.rawShortQuantity, item.reducedQuantity) : slot.rawShortQuantity;
     const targetLeft = excess(fromLong ? rawShortQuantity : rawLongQuantity, item.protectedTargetQuantity ?? '0');
     const pairedQuantity = min(slot.pairedQuantity, min(fromLong ? rawLongQuantity : rawShortQuantity, targetLeft));
-    if (!isZero(pairedQuantity)) baselines.set(item.pairKey, { ...slot, rawLongQuantity, rawShortQuantity, pairedQuantity });
+    if (!isZero(pairedQuantity)) baselines.set(item.pairKey, {
+      ...slot, rawLongQuantity, rawShortQuantity, pairedQuantity,
+      awaitingReflection: isZero(item.reducedQuantity) ? undefined : { at: now(), side: fromLong ? 'short' : 'long' },
+    });
   }
 
   /**
@@ -1724,6 +1738,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         && !hasLocalSettledJobSince(symbol, shortKey, longKey, prev.observedAt);
       if (prev && observedAt < prev.observedAt) continue;
       const rawLong = l?.row.quantity ?? '0', rawShort = r?.row.quantity ?? '0';
+      // 查单可能晚于本轮读仓。缓存复用或目标所尚未反映成交时保留合成基线，防止把本机成交误算为同步下降。
+      if (continuous && prev.awaitingReflection) {
+        const { at, side } = prev.awaitingReflection;
+        const startedAt = Math.min(longSlot.startedAt ?? observedAt, shortSlot.startedAt ?? observedAt, observedAt);
+        if (startedAt <= at || (side === 'short' ? cmp(rawShort, prev.rawShortQuantity) : cmp(rawLong, prev.rawLongQuantity)) > 0) continue;
+      }
       const manualLong = readManualQuantity(longKey, longVenue, symbol, 'long', l?.row.venueSymbol ?? prev?.longVenueSymbol);
       const manualShort = readManualQuantity(shortKey, shortVenue, symbol, 'short', r?.row.venueSymbol ?? prev?.shortVenueSymbol);
       const availableLong = excess(rawLong, manualLong), availableShort = excess(rawShort, manualShort);
@@ -1774,7 +1794,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (!tableReady || !pair.tradableNative) { pair.adlStatus = 'unavailable'; continue; }
       pair.adlStatus = 'waiting';
       const prev = baselines.get(pairKeyOf(pair.symbol, pair.longVenue, pair.shortVenue));
-      if (!ready || !prev || !fresh(prev.observedAt, portfolioTtl) || pair.assetClass !== prev.assetClass
+      if (!ready || !prev || prev.awaitingReflection || !fresh(prev.observedAt, portfolioTtl) || pair.assetClass !== prev.assetClass
         || pair.ruleId !== prev.owner || pair.long.venueSymbol !== prev.longVenueSymbol || pair.short.venueSymbol !== prev.shortVenueSymbol
         || cmp(pair.long.totalQuantity, prev.rawLongQuantity) !== 0 || cmp(pair.short.totalQuantity, prev.rawShortQuantity) !== 0) continue;
       const matches = (side: PositionSide) => {
@@ -1803,7 +1823,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     }
     const current = readIncident(id);
     if (!current) reject('adl_incident_missing', '找不到该 ADL 同步减仓记录', 404);
-    if (current!.status === 'reducing' || current!.status === 'awaiting_reconcile') {
+    if (current!.status === 'reducing' || current!.status === 'awaiting_reconcile' || awaitsLegacyQuery(current!)) {
       reject('adl_incident_active', 'ADL 同步减仓仍在执行或核对原单，暂不可确认结清', 409);
     }
     if (current!.acknowledgedAt !== null) return current!;

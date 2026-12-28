@@ -711,10 +711,14 @@ test('ADL 双腿在途、待核和未确认人工事件按原 UID 互斥，确�
   const longAccountKey = 'binance:simulated:' + SIM_ACCOUNTS.binance;
   const shortAccountKey = 'bybit:simulated:' + SIM_ACCOUNTS.bybit;
   const conflict = (venue: string, key: string, sym = symbol) => wired.arbiter.checkSymbolConflict('fundingbook', venue, key, sym);
-  for (const status of ['reducing', 'awaiting_reconcile', 'manual_review']) {
+  for (const status of ['completed', 'reducing', 'awaiting_reconcile', 'manual_review']) {
     h.store.db.prepare('INSERT OR REPLACE INTO native_adl_incidents VALUES (?,?,?,?,?,?)').run(id, 'pair', status, 1, 1,
       JSON.stringify({ id, status, symbol, pairKey: 'pair', createdAt: 1, updatedAt: 1, longVenue: 'binance', longAccountKey, shortVenue: 'bybit', shortAccountKey,
-        attempts: [], acknowledgedAt: null }));
+        attempts: status === 'completed' ? [{ state: 'sending' }] : [], acknowledgedAt: null }));
+    if (status === 'completed') {
+      assert.equal(h.ex.nativeState().adl.incidents[0]?.status, 'awaiting_reconcile');
+      assert.throws(() => h.ex.acknowledgeNativeAdl({ id, requestId: 'exec-v1-' + randomUUID() }), { code: 'adl_incident_active' });
+    }
     assert.equal(conflict('binance', longAccountKey).blockerModule, 'native-spread');
     assert.equal(conflict('bybit', shortAccountKey).blockerModule, 'native-spread');
     assert.equal(conflict('binance', 'binance:simulated:other').ok, true);

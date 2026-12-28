@@ -595,7 +595,7 @@ export function createNativePortfolio({
   const lifecycle = new AbortController();
   let readAt: number | null = null;
   let lastFinishedAt = -Infinity;
-  let generation = 0, readGeneration = -1;
+  let generation = 0, readGeneration = -1, readStartedAt = -Infinity;
   function invalidatePositions() { generation++; }
   let inFlight: Promise<void> | null = null;
 
@@ -666,12 +666,13 @@ export function createNativePortfolio({
     const targets = syncSlots();
     const hasUnread = hasUnreadSlot(targets);
     if (minIntervalMs > 0 && !hasUnread && now() - lastFinishedAt < minIntervalMs) return;
-    const started = generation;
+    const started = generation, startedAt = now();
     const run = (async () => {
       await Promise.all(targets.map(refreshAccount));
       if (!lifecycle.signal.aborted) {
         const finished = now();
         readGeneration = started;
+        readStartedAt = startedAt;
         readAt = finished;
         lastFinishedAt = finished;
       }
@@ -696,10 +697,10 @@ export function createNativePortfolio({
   }
 
   /** Positions keyed by the unmasked account key, for server-side bookkeeping only (never sent to pages). */
-  function boundPositions(): { binding: AccountBinding; positions: NativeReadSlot<NativePositionRow[]> }[] {
+  function boundPositions(): { binding: AccountBinding; startedAt: number; positions: NativeReadSlot<NativePositionRow[]> }[] {
     // 各账户独立更新。整轮读完前、或读取跨越本机结算时，禁止混合不同轮次的数据授权交易。
     const valid = !inFlight && generation === readGeneration;
-    return syncSlots().map(slot => ({ binding: slot.binding,
+    return syncSlots().map(slot => ({ binding: slot.binding, startedAt: readStartedAt,
       positions: valid ? slot.positions : { ...slot.positions, data: null, error: '等待完整持仓刷新' } }));
   }
 

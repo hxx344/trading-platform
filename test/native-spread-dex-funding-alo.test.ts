@@ -1895,3 +1895,28 @@ test('加仓刷新中或第三所同标的共腿时撤销入口，已受理未�
     assert.equal(a.placed.length + b.placed.length + c.placed.length, 0);
   } finally { h.dispose(); }
 });
+
+test('配对加仓签名期间才出现第三所共腿，发送前最后一道检查拒绝首腿', async () => {
+  const h = makeDexExecutorHarness(['aster', 'hyperliquid', 'lighter']);
+  try {
+    const a = h.venues.get('aster')!, b = h.venues.get('hyperliquid')!, c = h.venues.get('lighter')!;
+    a.longQty = b.shortQty = '1';
+    const pair = (await h.ex.refreshNativePortfolio()).portfolio.pairs[0]!;
+    const plan = await h.ex.nativePreview({ symbol: 'ETHUSDT', longVenue: 'aster', shortVenue: 'hyperliquid',
+      action: 'open', quantity: '0.1', slippageBps: 10, increase: { held: '1', baselineId: pair.increaseBaselineId! } }, SESSION);
+    const lead = h.venues.get(plan.legs[0].venue)!;
+    const place = lead.connector.place.bind(lead.connector);
+    let signing = false;
+    lead.connector.place = async (...args) => {
+      signing = true;
+      c.shortQty = '1';
+      await h.ex.refreshNativePortfolio();
+      return place(...args); // 内部先校验 beforeSend，再写入 placed。
+    };
+    h.ex.confirm(confirm(plan.id), SESSION);
+    await h.step(3);
+    assert.equal(signing, true);
+    assert.equal(h.ex.nativeState().jobs[0]?.status, 'failed');
+    assert.equal(a.placed.length + b.placed.length + c.placed.length, 0);
+  } finally { h.dispose(); }
+});

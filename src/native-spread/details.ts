@@ -204,6 +204,7 @@ export interface NativeVenueMarket {
   contract(symbol: string, signal: AbortSignal, maxAgeMs?: number): Promise<{
     markPrice: string | null; indexPrice: string | null;
     fundingRate: string | null; fundingIntervalHours: number | null; nextFundingAt: number | null;
+    fundingAt?: number;
   }>;
   book(symbol: string, signal: AbortSignal): Promise<{
     bids: readonly { price: string; quantity: string }[];

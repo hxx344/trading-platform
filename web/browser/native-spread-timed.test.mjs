@@ -685,7 +685,7 @@ test('配对分时加仓在两种宽度共用费率区间，确认按新增总�
   assert.match(await form.innerText(), /-0.1400%/);
   assert.match(await table.innerText(), /-7.30%/);
   assert.equal(historyRequests.length, 1);
-  assert.deepEqual(historyRequests[0].pairs, [{ base: 'BTC', longKey: 'bybit:BTCUSDT', shortKey: 'binance:BTCUSDT' }]);
+  assert.deepEqual(historyRequests[0].pairs, [{ base: 'BTC', longKey: 'binance:BTCUSDT', shortKey: 'bybit:BTCUSDT' }]);
   const venue = form.getByLabel('首腿挂单交易所');
   assert.equal(await venue.locator('option[value="long"]').getAttribute('disabled'), '');
   await venue.selectOption('short');

@@ -201,6 +201,8 @@ interface JobBase {
    * is withdrawn first, so no further fill lands unhedged, and the job ends once it settles.
    */
   leadWithdraw?: string | null;
+  /** Confirmed conflict on an increase. Never post again, but settle fills already received. */
+  nativeIncreaseConflict?: string;
   /** A job of a four-leg group; absent on every other job and in older rows. */
   group?: JobGroup;
   /**
@@ -1940,10 +1942,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
       if (!posting && bound !== null && (leg.orderSide === 'buy' ? cmp(price, bound) > 0 : cmp(price, bound) < 0)) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格保护界限 ${bound}，未发送`, 409);
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
-      if (cmp(baseline, expectedPosition(job, leg.index)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，请重新预览`, 409);
+      if (cmp(baseline, expectedPosition(job, leg.index, own)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，请重新预览`, 409);
     }
     const books = checks.map(check => check.quote);
-    const execution = protectedPair ? orderRules?.checkExecution?.(job, [books[0]!, books[1]!]) : undefined;
+    const increasePosition = (index: 0 | 1) => {
+      const fills = own.filter(op => op.leg === index && !isZero(op.filledQuantity));
+      return { quantity: expectedPosition(job, index, own),
+        lastFillAt: fills.length ? Math.max(...fills.map(op => op.lastCheckedAt ?? op.sentAt ?? op.preparedAt)) : null };
+    };
+    const increase = job.legs[0].nativeIncrease ? [increasePosition(0), increasePosition(1)] as const : undefined;
+    const execution = protectedPair ? orderRules?.checkExecution?.(job, [books[0]!, books[1]!], increase) : undefined;
     const capacity = risk && binance
       ? await ensureCapacity(job, binance, checks[binance.index]!.snapshot, books[binance.index]!, risk) : undefined;
     return {
@@ -1961,7 +1969,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }), quote);
           }
           if (binance) capacity?.verifyAsk(latest[binance.index]!.ask);
-          const revised = orderRules?.checkExecution?.(job, [latest[0]!, latest[1]!]);
+          const revised = orderRules?.checkExecution?.(job, [latest[0]!, latest[1]!], increase);
           if (!revised || (job.action === 'open'
             ? cmp(execution.limit, revised.limit) > 0 || cmp(execution.limit, revised.worst) < 0
             : cmp(execution.limit, revised.limit) < 0 || cmp(execution.limit, revised.worst) > 0)) {
@@ -2110,8 +2118,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     let report: OrderReport | null = null, strategyId: string | null = null, failure: unknown = null;
     // Connectors wrap guard errors. Preserve a pre-send reason only if they confirm no write was sent.
     let beforeSendReason: VenueError['reasonCode'] | undefined;
+    let increaseConflict: string | undefined;
     const beforeSend = () => {
       beforeSendReason = undefined;
+      increaseConflict = undefined;
       assertWriter();
       if (draining && index === 0) {
         if (job.market === 'native') beforeSendReason = 'pre_send_transient';
@@ -2155,6 +2165,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             if (pairs.native.orders?.leadEndCode(error.code) === 'native_quote') beforeSendReason = 'quote_unavailable';
             if (error.code === 'price_moved') beforeSendReason = 'price_moved';
             if (error.code === 'native_budget') beforeSendReason = 'pre_send_transient';
+            if (current.legs[0].nativeIncrease) {
+              if (error.code === 'native_increase_changed') increaseConflict = error.message;
+              if (error.code === 'venue_read_failed' && current.legs[0].nativeLead?.automatic) beforeSendReason = 'pre_send_transient';
+            }
           }
           throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效');
         }
@@ -2183,6 +2197,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
       else if (failure instanceof VenueError && failure.kind === 'not-sent') {
         const reasonCode = beforeSendReason ?? failure.reasonCode;
+        if (increaseConflict) {
+          const blocked = readJob(job.id);
+          blocked.nativeIncreaseConflict = increaseConflict;
+          saveJob(blocked);
+        }
         Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(reasonCode ? { reasonCode } : {}) });
       }
       else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, {
@@ -2651,7 +2670,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const pastDeadline = now() >= job.deadlineAt;
     // After a takeover nothing new is sent, so resting orders are withdrawn instead of waiting for the deadline; so too when the hedge cannot go on.
     const unsafe = nativeQuantityIssue(job, reconciled);
-    const withdraw = !!unsafe || stop || pastDeadline || job.holdNewSends || !!job.leadWithdraw || !!job.peerHalt;
+    const withdraw = !!unsafe || stop || pastDeadline || job.holdNewSends || !!job.leadWithdraw || !!job.peerHalt || !!job.nativeIncreaseConflict;
     const continueNativeCancel = job.market === 'native';
     const withdrawals = reconciled.filter(item => item.state === 'open' && wantsStop(item, withdraw, continueNativeCancel) && canCancel(item));
     for (const op of withdrawals) {
@@ -2907,6 +2926,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (error instanceof WriterLostError) throw error;
         if (finishEmptyRetry(error)) return;
         if (error instanceof ContractError && error.code === 'binance_adjusting') return;
+        if (job.legs[0].nativeIncrease && error instanceof ContractError && ['position_changed', 'native_increase_changed'].includes(error.code)) {
+          write(() => { const current = readJob(job.id); current.nativeIncreaseConflict = error.message; saveJob(current); });
+          return;
+        }
         if (error instanceof ContractError && ['binding_changed', 'binance_capacity'].includes(error.code)) { write(() => settleJob(readJob(job.id), error.message.slice(0, 120))); return; }
         // The lead's fills are hedged here (but for a local chase's small reserve), so a later send waits for books and accounts until the deadline ends the job.
         const reason = `首腿等待发送：${error instanceof Error ? error.message.slice(0, 160) : '发送前检查失败'}`;
@@ -3115,6 +3138,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (!isPair(job)) { settleRebalance(job); return; }
     const ops = opsOf(job.id), filled = (index: 0 | 1) => add('0', ...ops.filter(item => item.leg === index).map(item => item.filledQuantity));
     const leadExposure = exposure(filled(0), job.legs[0].instrument), hedgeExposure = exposure(filled(1), job.legs[1].instrument);
+    if (job.nativeIncreaseConflict) {
+      finish(job, isZero(leadExposure) && isZero(hedgeExposure) ? 'failed' : 'attention', job.nativeIncreaseConflict);
+      return;
+    }
     const allLeads = ops.filter(item => item.leg === 0), lead = [...allLeads].sort((a, b) => attemptOf(a) - attemptOf(b)).at(-1);
     const leadsOf = allLeads.filter(item => item === lead || !limitRefusal(job, item));
     const refused = ops.filter(item => item.leg === 1).sort((a, b) => attemptOf(a) - attemptOf(b)).at(-1);

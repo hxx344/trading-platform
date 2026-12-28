@@ -302,14 +302,17 @@ export function createHyperliquidXyzVenueMarket(
       fundingRate: string | null;
       fundingIntervalHours: number | null;
       nextFundingAt: number | null;
+      fundingAt: number;
     }> {
       const item = await market.xyzContract(symbol, signal, maxAgeMs);
+      const nextFundingAt = (Math.floor(item.receivedAt / 3_600_000) + 1) * 3_600_000;
       return {
         markPrice: item.markPrice,
         indexPrice: item.oraclePrice,
-        fundingRate: item.fundingRate,
+        fundingRate: now() < nextFundingAt ? item.fundingRate : null,
         fundingIntervalHours: 1,
-        nextFundingAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000,
+        fundingAt: item.receivedAt,
+        nextFundingAt,
       };
     },
     async book(symbol: string, signal: AbortSignal): Promise<{

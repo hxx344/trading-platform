@@ -5,6 +5,7 @@ import type { Job, PairJob, PairPreview, PlannedLeg } from './executor.ts';
 import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './sizing.ts';
 
 export type Pair<T> = readonly [T, T];
+export interface IncreasePosition { quantity: string; lastFillAt: number | null }
 type SizingRead = { instrument: Readonly<Instrument>; quote: Readonly<Pick<Quote, 'bid' | 'ask'>> };
 type BatchLeg = Readonly<Pick<Instrument, 'symbol' | 'venue'>> & { readonly quantity: string; readonly instrument: Readonly<Instrument> };
 export interface PairBatch { quantities: Pair<string>; description: string }
@@ -22,7 +23,7 @@ interface PairOrderRules {
   ownsQuote?(book: Quote): boolean;
   verifyQuote?(book: Quote): void;
   latestQuote?(book: Quote): Quote;
-  checkExecution?(job: PairJob, books: Pair<Quote>): { limit: string; worst: string; verify(): void; detail?: Record<string, unknown> } | undefined;
+  checkExecution?(job: PairJob, books: Pair<Quote>, increase?: Pair<IncreasePosition>): { limit: string; worst: string; verify(): void; detail?: Record<string, unknown> } | undefined;
   checkInstrument(job: PairJob, leg: PlannedLeg, reads: LegRuleReads, options?: { hedgeQuantity?: string; basisOnly?: boolean }): Promise<void>;
   checkLeadBudget(job: PairJob, leg: PlannedLeg, notional: () => string, quote: Quote): void;
   leadEndCode(code: string): Job['endCode'];

@@ -844,7 +844,7 @@ test('hl-xyz 合约映射与市场适配器：仅认已核对 xyz: 股票，拒�
   await assert.rejects(badCollateral.xyzContract('TSLAUSDT', signal()), /保证金不是 USDC/);
 
   // createHyperliquidXyzVenueMarket 契约验证。
-  const nowMs = 1_800_001_234_567;
+  const nowMs = venue.clock + 1_000;
   const venueMarket = createHyperliquidXyzVenueMarket(market, () => nowMs);
   const details = await venueMarket.contract('TSLAUSDT', signal());
   assert.deepEqual(details, {
@@ -852,7 +852,8 @@ test('hl-xyz 合约映射与市场适配器：仅认已核对 xyz: 股票，拒�
     indexPrice: '250.4',
     fundingRate: '0.0000125',
     fundingIntervalHours: 1,
-    nextFundingAt: (Math.floor(nowMs / 3_600_000) + 1) * 3_600_000,
+    fundingAt: tsla.receivedAt,
+    nextFundingAt: (Math.floor(tsla.receivedAt / 3_600_000) + 1) * 3_600_000,
   });
   const book = await venueMarket.book('TSLAUSDT', signal());
   assert.deepEqual([book.bids[0]!.price, book.asks[0]!.price, book.sourceTime], ['250.3', '250.5', venue.clock - 250]);

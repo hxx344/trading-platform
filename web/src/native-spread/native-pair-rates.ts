@@ -2,7 +2,7 @@ import type { NativeSpreadPositionPair } from '../../../src/dual-leg/native-port
 import type { NativePairFunding } from '../../../src/native-spread/funding.ts';
 import { nativeVenueSymbol } from '../../../src/live/native-symbols.ts';
 import { fundingTotalIsFresh } from '../../../src/vendor/perpetual-funding-history.ts';
-import { scannerDataHistoryForPair, type PerpetualScannerDataReport, type ScannerDataPair } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { canonicalScannerDataPair, scannerDataHistoryForPair, scannerDataPairKey, type PerpetualScannerDataReport, type ScannerDataPair } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { nativeFundingKey, VENUE_SETTLE } from './native-spread-form.ts';
 
 export const windows = { '24': '24 小时', '168': '7 天', '720': '30 天' } as const;
@@ -21,6 +21,16 @@ export function nativeHistoryPair(pair: NativeSpreadPositionPair): ScannerDataPa
   };
   const longKey = key('long'), shortKey = key('short');
   return longKey && shortKey ? { base: pair.assetClass === 'equity' ? 'EQUITY:' + pair.base : pair.base, longKey, shortKey } : null;
+}
+
+// The scanner registers canonical keys. Keep the original position direction for reads.
+export function nativeHistoryRequests(pairs: readonly NativeSpreadPositionPair[]) {
+  const unique = new Map<string, ScannerDataPair>();
+  for (const pair of pairs) {
+    const request = nativeHistoryPair(pair);
+    if (request) unique.set(scannerDataPairKey(request), canonicalScannerDataPair(request));
+  }
+  return [...unique.values()];
 }
 
 const unavailable = (reason: string) => ({ net: null, annualized: null, asOf: null, reason });

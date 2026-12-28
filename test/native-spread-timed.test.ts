@@ -751,6 +751,93 @@ test('加仓首批后持仓与底仓加已成数量不符，后续批次转人�
   assert.equal(h.binance.arrived.place, 1);
 }));
 
+for (const maker of [false, true]) {
+  test('分时加仓签名期间两侧同量改仓禁止发单和重挂 ' + (maker ? 'Maker' : 'IOC'), () => fixture(async h => {
+    const input = await increaseTicket(h);
+    const plan = await h.ex.nativePreview({ ...input, ...(maker ? { firstLegMaker: true, makerLeadSide: 'long' } : {}) }, SESSION);
+    h.ex.startNative(command(plan.id), SESSION);
+    const id = await accept(h, 'open');
+    const place = h.binance.place.bind(h.binance);
+    h.binance.place = async (...args) => {
+      seed(h, '0.04', '0.04');
+      await h.ex.refreshNativePortfolio();
+      try { return await place(...args); }
+      finally {
+        seed(h, '0.03', '0.03');
+        await h.ex.refreshNativePortfolio();
+      }
+    };
+    await reconcile(h, id, 'failed');
+    progress(h, 'review', '0', 0, 1);
+    assert.match(h.ex.jobView(id).reason ?? '', /加仓.*持仓/);
+    assert.deepEqual([h.binance.calls.place, h.binance.arrived.place, h.bybit.arrived.place], [1, 0, 0]);
+  }));
+}
+
+for (const change of [false, true]) {
+  test('挂单加仓追价按前单已核清成交核仓，' + (change ? '签名期间外部减回底仓不再追挂' : '旧轮快照不阻拦剩余量'), () => fixture(async h => {
+    const input = { ...await increaseTicket(h), firstLegMaker: true, makerLeadSide: 'long' };
+    const plan = await h.ex.nativePreview(input, SESSION);
+    h.ex.startNative(command(plan.id), SESSION);
+    const id = await accept(h, 'open');
+    await h.ex.tickJobs();
+    h.advance(3_000);
+    h.binance.fillResting([...h.binance.orders.values()][0]!.request.clientOrderId, '0.002');
+    h.binance.setBook(symbol, { bid: '99998', ask: '100000' });
+    const place = h.binance.place.bind(h.binance);
+    h.binance.place = async (...args) => {
+      if (change) {
+        h.advance(1);
+        seed(h, '0.03', '0.03');
+        await h.ex.refreshNativePortfolio();
+      }
+      return place(...args);
+    };
+    for (let i = 0; i < 10 && h.binance.calls.place < 2; i++) { await h.ex.tickJobs(); h.advance(500); }
+    assert.equal(h.binance.calls.place, 2, h.ex.jobView(id).reason ?? '');
+    assert.equal(h.bybit.arrived.place, 1);
+    if (change) {
+      await reconcile(h, id, 'attention');
+      assert.equal(h.binance.arrived.place, 1);
+      assert.equal(h.bybit.arrived.place, 1);
+      assert.equal(rule(h).phase, 'review');
+    } else {
+      const next = [...h.binance.orders.values()][1]!.request;
+      assert.equal(next.quantity, '0.002');
+      h.binance.fillResting(next.clientOrderId, '0.002');
+      await reconcile(h, id);
+      assert.deepEqual(positions(h), ['0.034', '0.034']);
+      progress(h, 'waiting', '0.004', 1, 1);
+    }
+  }));
+}
+
+test('分时加仓签名时刷新尚未完成，明确未发送才回到等待，按原增量续跑', () => fixture(async h => {
+  const plan = await h.ex.nativePreview(await increaseTicket(h), SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const id = await accept(h, 'open');
+  const place = h.binance.place.bind(h.binance);
+  h.binance.place = async (...args) => {
+    h.binance.place = place;
+    const read = h.bybit.nativePositions.bind(h.bybit);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    h.bybit.nativePositions = async (...params) => { await gate; return read(...params); };
+    const refresh = h.ex.refreshNativePortfolio();
+    try { return await place(...args); }
+    finally { release(); await refresh; h.bybit.nativePositions = read; }
+  };
+  await reconcile(h, id, 'failed');
+  assert.equal(h.ex.jobView(id).endCode, 'native_pre_send');
+  progress(h, 'waiting', '0', 0, 1);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+  h.advance(15_000);
+  await h.ex.refreshNativePortfolio();
+  await reconcile(h, await accept(h, 'open'));
+  progress(h, 'waiting', '0.004', 1, 2);
+  assert.deepEqual(positions(h), ['0.034', '0.034']);
+}));
+
 test('配对分时挂单临发价差不足，即使被动价达标也不发送，零成交保留全部增量', () => fixture(async h => {
   const input = { ...await increaseTicket(h), firstLegMaker: true, makerLeadSide: 'long' };
   const plan = await h.ex.nativePreview(input, SESSION);

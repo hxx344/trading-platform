@@ -5,6 +5,7 @@ import { add, cmp, mul } from '../decimal.ts';
 import { createNativePortfolio, emptyNativePortfolioView, matchesNativePositionSize, maskAccountId, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
 import { commandResolution, commandDigest as digest, readCommandReceipt } from '../legs/command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
+import type { IncreasePosition, Pair } from '../legs/pair-policy.ts';
 import { WriterLostError, type createExecutorCore, type FourLegPreview, type PairPreview, type Preview, type Job } from '../legs/executor.ts';
 import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import type { Store } from '../store.ts';
@@ -580,14 +581,29 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   };
   return {
     api,
-    checkIncreaseOwnership(legs: PairPreview['legs']) {
+    checkIncreaseOwnership(legs: PairPreview['legs'], increase?: Pair<IncreasePosition>) {
       if (!legs[0].nativeIncrease) return;
-      if (legs[0].nativeLead?.automatic && !adlGuard?.portfolioReady()) {
+      const bound = nativePortfolio?.boundPositions();
+      if (legs[0].nativeLead?.automatic && !adlGuard?.portfolioReady(bound)) {
         reject('venue_read_failed', '等待完整持仓刷新，再核对配对加仓', 409);
       }
       const long = legs[0].side === 'long' ? legs[0] : legs[1], short = legs[0] === long ? legs[1] : legs[0];
-      if (!adlGuard?.uniquePair({ symbol: long.symbol, longVenue: long.venue, shortVenue: short.venue })) {
-        reject('native_increase_changed', '配对持仓归属已变化或正在刷新，请重新核仓后再加仓', 409);
+      if (!increase || !bound || !adlGuard?.uniquePair({ symbol: long.symbol, longVenue: long.venue, shortVenue: short.venue }, bound)) {
+        return reject('native_increase_changed', '配对持仓归属已变化或正在刷新，请重新核仓后再加仓', 409);
+      }
+      for (const leg of legs) {
+        const slot = bound.find(item => accountKey(item.binding) === leg.accountKey);
+        const row = slot?.positions.data?.find(p => p.symbol === leg.symbol && p.side === leg.side && cmp(p.quantity, '0') > 0);
+        const { quantity, lastFillAt } = increase[leg.index];
+        const expected = mul(quantity, leg.instrument.contractSize);
+        // A portfolio poll that began before our own fill may still show the previous
+        // amount. The separate per-leg account read must always match exactly.
+        const beforeFill = lastFillAt !== null && slot && slot.startedAt < lastFillAt;
+        if (!row || !matchesNativePositionSize(leg.instrument, row.contractSize)
+          || (row.assetClass ?? 'crypto') !== (leg.instrument.assetClass ?? 'crypto')
+          || cmp(row.quantity, expected) > 0 || cmp(row.quantity, beforeFill ? mul(leg.baseline, leg.instrument.contractSize) : expected) < 0) {
+          reject('native_increase_changed', '加仓前持仓数量或合约已变化，请核对两腿', 409);
+        }
       }
     },
     checkManualOwnership(plan: PairPreview, session: string) {

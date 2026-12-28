@@ -9,7 +9,7 @@ import { ContractError } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createBinanceConnector } from '../src/live/binance.ts';
 import { createHyperliquidConnector } from '../src/live/hyperliquid.ts';
-import { createHyperliquidMarket } from '../src/live/hyperliquid-market.ts';
+import { createHyperliquidMarket, createHyperliquidXyzVenueMarket } from '../src/live/hyperliquid-market.ts';
 import { nativeVenueSymbol } from '../src/live/native-symbols.ts';
 import { createVariationalSession } from '../src/monitor/variational-session.ts';
 import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
@@ -28,12 +28,13 @@ function hyperliquid(now: () => number, overrides: { failBook?: boolean; failMet
   const universe: Record<string, { name: string; szDecimals: number; onlyIsolated?: boolean }[]> = {
     '': [{ name: 'BTC', szDecimals: 5 }, { name: 'KAITO', szDecimals: 0 }],
     io: [{ name: 'io:NVDA', szDecimals: 3, onlyIsolated: true }],
+    xyz: [{ name: 'xyz:NVDA', szDecimals: 3, onlyIsolated: true }],
   };
   const fetchImpl = async (url: string, init: RequestInit) => {
     assert.equal(url, 'https://api.hyperliquid.xyz/info');
     const body = JSON.parse(init.body as string) as Record<string, unknown>, dex = typeof body.dex === 'string' ? body.dex : '';
     calls.push(`${body.type}:${body.coin ?? dex}`);
-    if (body.type === 'perpDexs') return json([null, { name: 'io' }]);
+    if (body.type === 'perpDexs') return json([null, { name: 'io' }, { name: 'xyz' }]);
     if (body.type === 'metaAndAssetCtxs') {
       if (overrides.failMeta) return json({}, 500);
       return json([{ universe: universe[dex], collateralToken: 0 }, universe[dex]!.map(row => ({ markPx: row.name === 'KAITO' ? '2.0505' : '130.15', oraclePx: row.name === 'KAITO' ? '2.05' : '130.1', funding: '0.0000125', openInterest: '5' }))]);
@@ -135,6 +136,28 @@ test('资金费差：Hyperliquid 腿每小时结算，费率折成 8 小时与�
   const absent = createNativeSpreadFunding({ fetchImpl: publicFetch as never, variationalFetch: (async () => json({}, 500)) as never, now: () => now });
   assert.equal((await absent({ pairs: 'KAITOUSDT:binance:hyperliquid' })).pairs[0]!.short.rate8h, null);
 });
+
+for (const venue of ['hyperliquid', 'hl-xyz'] as const) {
+  test(venue + ' 资金费以共享快照时间为准，跨整点不复用上期费率', async () => {
+    const hour = Date.UTC(2026, 11, 7, 8);
+    let now = hour - 4_000;
+    const { market } = hyperliquid(() => now);
+    const xyz = createHyperliquidXyzVenueMarket(market, () => now);
+    await (venue === 'hl-xyz' ? xyz : market).contract('NVDAUSDT', new AbortController().signal);
+    const read = createNativeSpreadFunding({ fetchImpl: async () => json({}, 500),
+      variationalFetch: async () => json({}, 500), hyperliquidMarket: market, venueMarkets: { 'hl-xyz': xyz }, now: () => now });
+    const leg = async () => (await read({ pairs: 'NVDAUSDT:' + venue + ':binance' })).pairs[0]!.long;
+    now = hour + 2_000;
+    assert.equal((await leg()).rate, null);
+    now = hour + 32_000;
+    await (venue === 'hl-xyz' ? xyz : market).contract('NVDAUSDT', new AbortController().signal, 0);
+    now += 10_000;
+    const fresh = await leg();
+    close(fresh.rate, 0.0000125);
+    assert.equal(fresh.nextAt, hour + HOUR);
+    assert.equal(fresh.validUntil, hour + 32_000 + 120_000);
+  });
+}
 
 test('HTTP Hyperliquid 账户：登录保护、写请求须带会话头，保存与移除只回视图，账户正忙回 409', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-ns-hl-http-'));

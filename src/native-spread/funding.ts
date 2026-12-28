@@ -195,19 +195,24 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
   }
 
   /** Hyperliquid 每小时结算一次，费率取合约上下文里的当前值；下次结算在下一个整点。 */
-  async function readHyperliquid(symbol: string, signal: AbortSignal): Promise<LegFundingDetail> {
+  async function readHyperliquid(symbol: string, signal: AbortSignal): Promise<PairLegRate> {
     if (!deps.hyperliquidMarket || !hyperliquidCoinOf(symbol)) return NO_FUNDING;
     const contract = await deps.hyperliquidMarket.contract(symbol, anySignal([signal], timeoutMs), 30_000);
-    return { ...fundingNumbers(contract.fundingRate === null ? null : finiteNumber(contract.fundingRate), 1), nextAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000, source: 'rest' };
+    if (contract.receivedAt > now() + 5_000) return NO_FUNDING;
+    return { ...fundingNumbers(finiteNumber(contract.fundingRate), 1), source: 'rest',
+      nextAt: (Math.floor(contract.receivedAt / 3_600_000) + 1) * 3_600_000,
+      validUntil: contract.receivedAt + MONITOR_FUNDING_MAX_AGE_MS };
   }
 
   /** 非三家主 CEX：行情监控里没有可用的资金费时读各所的公开接口；周期读不到时不猜。 */
-  async function readVenueMarket(venue: ExternalMarketVenue, symbol: string, signal: AbortSignal): Promise<LegFundingDetail> {
+  async function readVenueMarket(venue: ExternalMarketVenue, symbol: string, signal: AbortSignal): Promise<PairLegRate> {
     const market = deps.venueMarkets?.[venue];
     if (!market) return NO_FUNDING;
     const contract = await market.contract(symbol, anySignal([signal], timeoutMs), 30_000);
     if (contract.fundingRate === null || contract.fundingIntervalHours === null) return NO_FUNDING;
-    return { ...fundingNumbers(finiteNumber(contract.fundingRate), contract.fundingIntervalHours), nextAt: contract.nextFundingAt, source: 'rest' };
+    if (contract.fundingAt !== undefined && contract.fundingAt > now() + 5_000) return NO_FUNDING;
+    return { ...fundingNumbers(finiteNumber(contract.fundingRate), contract.fundingIntervalHours), nextAt: contract.nextFundingAt, source: 'rest',
+      ...(contract.fundingAt !== undefined ? { validUntil: contract.fundingAt + MONITOR_FUNDING_MAX_AGE_MS } : {}) };
   }
 
   function intervalHoursOf(seconds: number | null | undefined): number {

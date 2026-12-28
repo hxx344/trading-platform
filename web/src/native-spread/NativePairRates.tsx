@@ -6,7 +6,7 @@ import { usePerpetualScannerData } from '../monitor-perpetual/use-perpetual-scan
 import { useLiveResource } from '../use-live-resource.ts';
 import { Choice } from '../dual-leg/trading-shared.tsx';
 import { formatFundingRate, nativeFundingKey, nativeFundingPath } from './native-spread-form.ts';
-import { currentRateStatus, nativeHistoryPair, realizedRates, windows, type RateWindow } from './native-pair-rates.ts';
+import { currentRateStatus, nativeHistoryPair, nativeHistoryRequests, realizedRates, windows, type RateWindow } from './native-pair-rates.ts';
 
 const requirements: ScannerDataRequirements = { metrics: false, historyHours: [24, 168, 720] };
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -17,7 +17,7 @@ export function useNativePairRates(pairs: readonly NativeSpreadPositionPair[], o
   const current = useLiveResource<NativeSpreadFunding>(path ?? '/api/native-spread/funding', {
     intervalMs: 30_000, timeoutMs: 20_000, enabled: !!path, onExpired,
   });
-  const requests = useMemo(() => pairs.flatMap(pair => nativeHistoryPair(pair) ?? []), [pairs]);
+  const requests = useMemo(() => nativeHistoryRequests(pairs), [pairs]);
   const history = usePerpetualScannerData(requests, requirements, requests.length > 0, onExpired);
   const byKey = useMemo(() => new Map((current.data?.pairs ?? []).map(item => [
     `${item.symbol}:${item.longVenue}:${item.shortVenue}`, item,

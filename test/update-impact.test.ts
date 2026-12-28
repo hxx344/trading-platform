@@ -76,7 +76,7 @@ test('合并并发附件请求，每次重读本机状态，缺失、未完成�
   const read = () => preview.read(root, version);
   assert.deepEqual(await Promise.all([read(), read()]), [{ services: unchanged }, { services: unchanged }]);
   writeFileSync(join(app, '.restarting-executor'), '');
-  writeFileSync(join(old, '.market-sha256'), sha('out of sync'));
+  writeFileSync(join(old, '.market-sha256'), sha('out of sync') + '\n');
   unlinkSync(join(app, 'dex'));
   assert.deepEqual(await read(), { services: { ...unchanged, executor: 'restart', market: 'unknown', dex: 'unlinked' }, reason: 'local' });
   writeFileSync(join(root, '.installer-sha256'), sha('previous installer') + '\n');

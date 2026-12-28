@@ -95,7 +95,7 @@ check '发布包含 DEX 价差服务、探针、复制工具、单元和独立�
 check '发布包含独立 MEV Worker 服务、单元和组件摘要' '[[ $(grep -Exc "trading-platform/(src/mev-worker/main\.ts|deploy/trading-platform-mev-worker\.service|\.mev-worker-sha256)" "$tmp/a.list") == 3 ]]'
 # Component fingerprints (docs/dexspread.md 11.3): a DEX-only change moves only the DEX digest; an executor import of
 # src/varlighter fails the packaging. A worker-only change moves only the mev-worker digest.
-for fp in fp1 fp2 fp3 fp4; do mkdir -p "$tmp/$fp" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/$fp/"; done
+for fp in fp1 fp2 fp3 fp4 fp-preview; do mkdir -p "$tmp/$fp" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/$fp/"; done
 printf '\n// 指纹测试\n' >>"$tmp/fp2/src/varlighter/engine.ts"
 sed -i "1i import '../varlighter/model.ts';" "$tmp/fp3/src/service/main.ts"
 printf '\n// worker 指纹测试\n' >>"$tmp/fp4/src/mev-worker/server.ts"
@@ -104,6 +104,14 @@ same_digests() { local n; for n in executor control market mev-worker; do cmp -s
 same_worker_digests() { local n; for n in executor control market dex; do cmp -s "$tmp/fp1/.$n-sha256" "$tmp/fp4/.$n-sha256" || return 1; done; ! cmp -s "$tmp/fp1/.mev-worker-sha256" "$tmp/fp4/.mev-worker-sha256"; }
 check '只改 src/varlighter/ 时执行面、控制面、行情、MEV Worker 指纹不变，只有 DEX 的变' 'same_digests'
 check '只改 src/mev-worker/server.ts 时主平台各组件指纹不变，只有 mev-worker 的变' 'same_worker_digests'
+printf '\n// 更新预览指纹测试\n' >>"$tmp/fp-preview/src/service/update-request.ts"
+node "$root/deploy/component-digests.mjs" "$tmp/fp-preview" >/dev/null
+preview_digests() {
+  local n
+  for n in executor market dex mev-worker; do cmp -s "$tmp/fp1/.$n-sha256" "$tmp/fp-preview/.$n-sha256" || return 1; done
+  ! cmp -s "$tmp/fp1/.control-sha256" "$tmp/fp-preview/.control-sha256"
+}
+check '只改更新预览请求校验时只有控制面指纹变化' 'preview_digests'
 check '执行面导入 src/varlighter 时打包失败并说明原因' '! node "$root/deploy/component-digests.mjs" "$tmp/fp3" >"$tmp/fp3.out" 2>&1 && grep -Fq "执行面不得导入 DEX 价差引擎" "$tmp/fp3.out"'
 mkdir -p "$tmp/fp5" && cp -R "$root/src" "$root/scripts" "$root/package.json" "$tmp/fp5/"
 sed -i "1i import '../mev-worker/server.ts';" "$tmp/fp5/src/service/main.ts"

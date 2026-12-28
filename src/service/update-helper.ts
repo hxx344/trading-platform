@@ -19,8 +19,9 @@ import { parseArgs } from 'node:util';
 import { assertNonRootOwner, sweepStaleTaken, takeHandoff, type SweepStaleTakenOptions } from './take-handoff.ts';
 import {
   UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
-  compareVersions, parseUpdateRequest, readInstalledVersion, writeHandoff,
+  compareVersions, readInstalledVersion, writeHandoff,
 } from './update-handoff.ts';
+import { parseUpdateRequest } from './update-request.ts';
 import { UPDATE_RESULT_FILE, readUpdateResult } from './update-legacy.ts';
 import type { UpdateRequest, UpdateResult } from './update-types.ts';
 import { RELEASE_BASE, RELEASE_MANIFEST_MAX_BYTES, RELEASE_SIGNATURE_DOWNLOAD_MAX_BYTES, verifyRelease } from './update-manifest.ts';

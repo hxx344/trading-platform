@@ -11,8 +11,9 @@ import { readBounded } from './handoff-file.ts';
 import { isVersion, readUpdateResult, updateJob } from './update-legacy.ts';
 import {
   RELEASE_REPO, UPDATE_REQUEST_FIELDS, UPDATE_REQUEST_FILE, UPDATE_REQUEST_MAX_BYTES, UPDATE_REQUEST_STALE_MS,
-  compareVersions, parseUpdateRequest as parseHandoffRequest, readInstalledVersion, writeHandoff,
+  compareVersions, readInstalledVersion, writeHandoff,
 } from './update-handoff.ts';
+import { parseUpdateRequest as parseHandoffRequest } from './update-request.ts';
 import { anySignal } from '../any-signal.mjs';
 export {
   RELEASE_REPO, UPDATE_REQUEST_FILE, UPDATE_REQUEST_STALE_MS,

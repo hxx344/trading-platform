@@ -75,6 +75,8 @@ test('更新交接沿用旧入口的结构错误和 root 助手的回执消息',
   const cases = [
     [[], 'invalid_shape', '参数必须是对象'],
     [{ ...valid, extra: true }, 'unknown_field', '不支持的字段：extra'],
+    [{ ...valid, from: 'v0.49.1', extra: true }, 'unknown_field', '不支持的字段：extra'],
+    [{ id: valid.id, at: valid.at, from: 'v0.49.1' }, 'missing_field', '缺少字段：version'],
     [{ id: valid.id, at: valid.at }, 'missing_field', '缺少字段：version'],
   ] as const;
   for (const [request, code, message] of cases) {
@@ -85,6 +87,8 @@ test('更新交接沿用旧入口的结构错误和 root 助手的回执消息',
   }
   assert.deepEqual(parseUpdateRequest(valid), valid);
   assert.throws(() => parseUpdateRequest({ ...valid, from: 'latest' }), /起始版本无效/);
+  writeFileSync(join(dir, UPDATE_REQUEST_FILE), JSON.stringify({ ...valid, from: null }));
+  assert.deepEqual(takeUpdateRequest(dir, owner), { invalid: '起始版本无效' });
   assert.deepEqual(parseUpdateRequest({ ...valid, from: 'v0.49.1' }), { ...valid, from: 'v0.49.1' });
 });
 

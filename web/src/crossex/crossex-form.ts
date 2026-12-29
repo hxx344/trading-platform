@@ -1441,7 +1441,7 @@ export function legFundingInfo(
   venue: Venue,
   signedQty: string,
   detailMark: string | undefined,
-  quote: Pick<Quote, 'mark' | 'markAt' | 'funding' | 'nextFunding'> | null,
+  quote: Pick<Quote, 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec' | 'fundingAt' | 'intervalHours'> | null,
   now: number,
 ): LegFundingInfo {
   if (!quote) {
@@ -1450,7 +1450,9 @@ export function legFundingInfo(
       estimatedFee: null, tone: undefined, note: '切至 ' + VENUE[venue] + ' 查看',
     };
   }
-  if (!Number.isFinite(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000 || now - quote.markAt >= 12000) {
+  const staleOkx = venue === 'OKX' && quote.nextFunding !== null && quote.nextFunding > now
+    && quoteView({ ...quote, venue }, now).next === null;
+  if (staleOkx || !Number.isFinite(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000 || now - quote.markAt >= 12000) {
     return {
       venue, status: 'stale', rate: null, rateText: '—', nextFunding: null, countdown: null,
       estimatedFee: null, tone: undefined, note: '行情过期',

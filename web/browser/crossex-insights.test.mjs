@@ -82,6 +82,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await table.getByText('未归属').waitFor();
   const warning = card.getByText(/历史持仓未能完整核实/);
   await warning.waitFor();
+  assert.match(await warning.innerText(), /仅展示已读部分/);
   await card.getByText(/本组已实现资金费 · 已核小计/).waitFor();
   await button('刷新账单').click();
   await warning.waitFor({ state: 'hidden' });

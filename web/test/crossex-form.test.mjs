@@ -2083,6 +2083,13 @@ test('OKX 分钟费率与标记分别计时，过期、跨期和未来时刻不�
     assert.equal(view.rate, '0.00346%');
     assert.equal(view.next, q.nextFunding);
   }
+  assert.equal(legFundingInfo('OKX', '-1', '123', q, now).estimatedFee, '0.0042558');
+  for (const extra of [{ intervalHours: 1, nextFunding: now + 3590000 }, { fundingAt: now - 120000 }]) {
+    const leg = legFundingInfo('OKX', '-1', '123', { ...q, ...extra }, now);
+    assert.equal(leg.status, 'stale');
+    assert.equal(leg.nextFunding, null);
+    assert.equal(leg.estimatedFee, null);
+  }
   for (const update of [{ fundingAt: now - 120_000 }, { fundingAt: now + 1001 }, { nextFunding: now },
     { intervalHours: 1 }, { markAt: now - 12_000 }, { bookSpec: { at: now - 30_000 } }, { venue: 'LIGHTER' }, { venue: 'BINANCE' }]) {
     const view = quoteView({ ...q, ...update }, now);

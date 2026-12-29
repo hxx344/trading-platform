@@ -91,7 +91,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
     ? 'warning' : status === 'completed' ? 'success' : status === 'running' ? 'running' : 'quiet';
   const residual = isLegacyPair ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : new Decimal(0);
   const ownedRes = isLegacyPair ? residualSummary(state.owned, plan.short) : { kind: 'matched' as const, pairedQty: '0', shortVenue: null };
-  const canResume = paused ? resumeScope(state, vm.now) : null;
+  const canResume = paused && !vm.mainBlocked ? resumeScope(state, vm.now) : null;
   const editable = paused && editScope(state, vm.now);
   const [editing, updateEditing] = useState<{ key: string; values: PausedDraft } | null>(() =>
     state.portfolio ? vm.pausedDrafts.get(vm.activeKey) ?? null : null);

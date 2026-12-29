@@ -1,3 +1,4 @@
+import type { Result } from './public-adapter.ts';
 import type { BookSpec, Quote, Rule } from './market.ts';
 
 export function sameSpec(a: BookSpec, b: BookSpec) {
@@ -66,48 +67,58 @@ export function createSpecHistory() {
 // 主盘的面值、下架状态和限额不都在 BookSpec 里。复核规则时同时撤销排队中的旧授权，
 // 但不影响独立的只读盘口。相同规则允许续期，失效后恢复也不会复活旧报价。
 export function createHyperliquidRuleHistory() {
-  type State = { order: number; key: string | null; revision: number; times: number[] };
+  type Source = 'contract' | 'tiers' | 'native';
+  type Proof = { order: number; high: number; key: string | null; since: number };
+  type State = { revision: number; proofs: Partial<Record<Source, Proof>> };
   const states = new Map<string, State>();
   const revisions = new WeakMap<Rule, number>();
   const seen = new WeakMap<object, number>();
   let serial = 0;
   function begin(symbol: string) {
     const order = ++serial;
-    return (parsed: { rule: Rule | null; ruleAt: number }, sources: ({ data: unknown; at: number } | null)[]) => {
-      const times = sources.map(source => source?.at ?? 0);
-      // 同一毫秒也可能有多个请求。缓存沿用原响应对象，不能因调用顺序靠后而变成新证据。
-      const origins = sources.map(source => {
-        const obj = source?.data;
-        if (!obj || typeof obj !== 'object') return order;
-        const first = Math.min(order, seen.get(obj) ?? order);
-        seen.set(obj, first);
-        return first;
-      });
-      const prior = states.get(symbol);
-      const key = parsed.rule?.hlMaxNotional ? JSON.stringify(parsed.rule) : null;
-      const matches = prior && prior.key === key;
-      const rejected = { rule: null, ruleAt: 0 };
-      // 三份证据可独立命中缓存。迟到响应及旧缓存不得覆盖已确认的冲突或收紧的限额。
-      if (prior && !matches && (order < prior.order ||
-          (key && times.some((at, i) => at < prior.times[i] || origins[i] < prior.revision)))) {
-        // 遇到逆序冲突，仅可撤销，等待下一次独立确认。
-        prior.key = null;
-        prior.order = prior.revision = Math.max(prior.order, order);
-        return rejected;
+    const state: State = states.get(symbol) ?? { revision: 0, proofs: {} };
+    states.set(symbol, state);
+    const received = new Map<Source, Proof>();
+    // 每路响应独立撤销，不能等另一条慢请求。只有三路版本仍一致才签发新规则。
+    async function watch(source: Source, read: Promise<Result | null> | null, signature: (data: unknown) => string) {
+      const result = await read;
+      const data = result?.data;
+      const at = result?.at ?? 0;
+      let key: string | null = null;
+      let origin = order;
+      if (data && typeof data === 'object') {
+        origin = Math.min(order, seen.get(data) ?? order);
+        seen.set(data, origin);
+        try { key = signature(data); } catch { /* 无效响应撤销旧版。 */ }
       }
-      const revision = matches ? prior.revision : order;
-      states.set(symbol, {
-        order: Math.max(order, prior?.order ?? 0), key, revision,
-        times: times.map((at, i) => Math.max(at, prior?.times[i] ?? 0)),
-      });
-      if (key && parsed.rule) revisions.set(parsed.rule, revision);
+      let proof = state.proofs[source];
+      if (!proof || key !== proof.key) {
+        // 不同入口可能复用同毫秒的旧响应。迟到的冲突只能撤销，不能复活旧证据。
+        if (proof && (order < proof.order || at < proof.high || origin < proof.since)) key = null;
+        const since = Math.max(order, proof?.order ?? 0);
+        state.proofs[source] = proof = { order: since, high: Math.max(at, proof?.high ?? 0), key, since };
+        state.revision++;
+      } else {
+        proof.order = Math.max(order, proof.order);
+        proof.high = Math.max(at, proof.high);
+      }
+      if (proof.key && order >= proof.since) received.set(source, proof);
+      return result;
+    }
+    function verify(parsed: { rule: Rule | null; ruleAt: number }) {
+      if (!parsed.rule?.hlMaxNotional) return parsed;
+      if (received.size !== 3 || [...received].some(([source, proof]) => proof !== state.proofs[source])) {
+        return { rule: null, ruleAt: 0 };
+      }
+      revisions.set(parsed.rule, state.revision);
       return parsed;
-    };
+    }
+    return { watch, verify };
   }
   function current(q: Pick<Quote, 'rule' | 'symbol'>) {
     if (!q.rule?.hlMaxNotional) return true;
     const state = q.symbol && states.get(q.symbol);
-    return !!state && !!state.key && revisions.get(q.rule) === state.revision;
+    return !!state && revisions.get(q.rule) === state.revision;
   }
   return { begin, current };
 }

@@ -482,14 +482,25 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   const specs = createSpecHistory();
   const mainRules = createHyperliquidRuleHistory();
   // 规则先于盘口、容量和另一腿独立生效。三条读取路径共享同一撤销边界。
-  function observedRule(symbol: string, venue: Venue | undefined) {
+  function observedRule(symbol: string, venue: Venue | undefined, contracts: Promise<Result | null>, risks: Promise<Result | null>) {
     const record = venue === 'HYPERLIQUID' ? mainRules.begin(symbol) : null;
-    return async (contracts: Promise<Result | null>, risks: Promise<Result | null>,
-      native: Promise<Result | null> | null, spec: Promise<BookSpec | undefined> | BookSpec | undefined) => {
-      const [catalog, tiers, meta, bookSpec] = await Promise.all([contracts, risks, native, spec]);
+    const contract = record ? record.watch('contract', contracts, data => {
+      const info = liveContract(symbol, data);
+      requireData(info.tag === '');
+      return JSON.stringify(info, ['contract_size', 'support_cross', 'lot_size', 'tick_size', 'min_size',
+        'min_notional', 'max_limit_size', 'default_leverage']);
+    }) : contracts;
+    const limits = record ? record.watch('tiers', risks, data =>
+      JSON.stringify(parseTiers(unique(data, item => item.symbol === symbol).tiers))) : risks;
+    return async (native: Promise<Result | null> | null, spec: Promise<BookSpec | undefined> | BookSpec | undefined) => {
+      const asset = record ? record.watch('native', native, data => {
+        const coin = parseSymbolInfo(symbol)?.base;
+        const item = unique(row(data).universe, entry => entry.name === coin);
+        return JSON.stringify(item, ['name', 'isDelisted', 'onlyIsolated', 'szDecimals', 'maxLeverage']);
+      }) : native;
+      const [catalog, tiers, meta, bookSpec] = await Promise.all([contract, limits, asset, spec]);
       const parsed = parseRule(symbol, catalog, tiers, meta, bookSpec);
-      const checked = record ? record(parsed, [catalog, tiers, meta]) : parsed;
-      return { ...checked, bookSpec };
+      return { ...(record ? record.verify(parsed) : parsed), bookSpec };
     };
   }
   function checkedRule(symbol: string, result: ReturnType<typeof parseRule>) {
@@ -635,7 +646,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         ]),
       ]);
     } else if (venue === 'HYPERLIQUID') {
-      const observe = observedRule(targetSymbol, venue);
+      const observe = observedRule(targetSymbol, venue, contracts, risks);
       q.bookSpec = await observeSpec(targetSymbol, null, contracts);
       catalog = await contracts;
       const coin = q.bookSpec?.native;
@@ -643,7 +654,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const marks = coin ? load(HL, ttl, { type: 'metaAndAssetCtxs', dex }) : Promise.resolve(null);
       const native = marks.then(res => res && Array.isArray(res.data) ? { at: res.at, data: res.data[0] } : null);
       [mainRule, cap, book, mark] = await Promise.all([
-        observe(contracts, risks, native, q.bookSpec), capacity,
+        observe(native, q.bookSpec), capacity,
         wantBook && coin ? load(HL, ttl, { type: 'l2Book', coin }) : null, marks,
       ]);
       if (q.bookSpec && Date.now() - q.bookSpec.at >= 30_000) q.bookSpec = undefined;
@@ -703,7 +714,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const contracts = get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`);
     const risks = get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`);
     function legRule(leg: PairConfig['legA']) {
-      return observedRule(leg.symbol, leg.venue)(contracts, risks,
+      return observedRule(leg.symbol, leg.venue, contracts, risks)(
         leg.venue === 'HYPERLIQUID' ? get(fetchImpl, HL, { type: 'meta' }) : null,
         observeSpec(leg.symbol, instrument(leg), contracts, url => get(fetchImpl, url)));
     }
@@ -823,8 +834,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const ruleTtl = fresh ? 0 : 15_000;
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
       const venue = parseSymbolInfo(targetSymbol)?.venue;
-      const result = await observedRule(targetSymbol, venue)(contracts,
-        load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl),
+      const result = await observedRule(targetSymbol, venue, contracts,
+        load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl))(
         venue === 'HYPERLIQUID' ? load(HL, ruleTtl, { type: 'meta' }) : null,
         venue === 'LIGHTER' || venue === 'HYPERLIQUID'
           ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : undefined);

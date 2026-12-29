@@ -177,20 +177,27 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     const confirm = await page.getByRole('dialog').innerText();
     assert.match(confirm, /HL PUMP.*USDC/);
     assert.match(confirm, /Gate PUMP.*USDT/);
-    if (!reverse) {
-      const writes = [];
-      page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/crossex/start')) writes.push(req.url()); });
-      const push = native => {
-        const at = Date.now();
-        books.push('BINANCE', {
-          now: at, gate: null, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: 0 },
-          hedge: { at, native, bids: [['0.003001', '100000']], asks: [['0.003002', '100000']] },
-          specs: { hedge: { at, native, value: '1', step: '1', tick: '0.000001' } },
-        }, { legASymbol: gate, legBSymbol: hl });
-      };
+    const writes = [];
+    page.on('request', req => {
+      if (req.method() === 'POST' && /\/write\/crossex\/(start|control|rebalance-config)$/.test(req.url())) {
+        writes.push(req.postDataJSON()?.action ?? req.url().split('/').at(-1));
+      }
+    });
+    const push = native => {
+      const at = Date.now();
+      books.push('BINANCE', {
+        now: at, gate: null, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: 0 },
+        hedge: { at, native, bids: [['0.003001', '100000']], asks: [['0.003002', '100000']] },
+        specs: { hedge: { at, native, value: '1', step: '1', tick: '0.000001' } },
+      }, { legASymbol: gate, legBSymbol: hl });
+    };
+    const conflict = async () => {
       push('xyz:PUMP');
       await page.getByText(/暂时无法确认 Hyperliquid 主盘/).waitFor({ timeout: 5000 });
       await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 3000 });
+    };
+    if (!reverse) {
+      await conflict();
       assert.equal(await ticket.count(), 0);
       push('PUMP');
       await btn('预览实盘开仓').waitFor({ timeout: 5000 });
@@ -203,12 +210,59 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     assert.equal(orders.length, 0);
     await btn('确认发送实盘委托').click();
     await page.locator('.cx-progress').waitFor({ timeout: 5000 });
+    if (!reverse) {
+      const progress = page.locator('.cx-progress');
+      await progress.getByRole('button', { name: '暂停', exact: true }).click({ timeout: 5000 });
+      await btn('确认暂停').click();
+      await btn('继续执行').click({ timeout: 5000 });
+      await btn('确认继续实盘').waitFor({ timeout: 3000 });
+      await conflict();
+      assert.equal(await btn('继续执行').isDisabled(), true);
+      push('PUMP');
+      await ticket.waitFor({ timeout: 5000 });
+      assert.equal(writes.includes('resume'), false);
+      await btn('继续执行').click({ timeout: 5000 });
+      await btn('确认继续实盘').click();
+      await progress.getByRole('button', { name: '暂停', exact: true }).waitFor({ timeout: 5000 });
+      assert.equal(writes.filter(action => action === 'resume').length, 1);
+    }
     await service.tick();
     await btn('刷新').click();
     assert.deepEqual(orders.map(o => [o.symbol, o.side, o.tif, o.qty, o.reduceOnly]), [
       [symbols[0], 'BUY', 'POC', '10000', false], [symbols[1], 'SELL', 'IOC', '10000', false],
     ], service.readonlyState().job?.message);
     await page.locator('.cx-progress').getByText('已完成', { exact: true }).waitFor({ timeout: 5000 });
+    if (!reverse) {
+      if (await btn('展开详情').isVisible()) await btn('展开详情').click();
+      const toggle = page.locator('.cx-rebalance-actions input[type="checkbox"]');
+      await toggle.click({ timeout: 5000 });
+      await btn('确认开启自动调仓').waitFor({ timeout: 3000 });
+      await conflict();
+      push('PUMP');
+      await toggle.waitFor({ timeout: 5000 });
+      assert.equal(await toggle.isChecked(), false);
+      assert.equal(writes.includes('rebalance-config'), false);
+      // 模拟已保存的启用状态，核对错盘后不能用旧确认修改生效中的规则。
+      const stateUrl = '**/api/crossex/state?*';
+      const enabled = async route => {
+        const data = await (await route.fetch()).json();
+        data.rebalance.config.enabled = true;
+        await route.fulfill({ json: data });
+      };
+      await page.route(stateUrl, enabled);
+      await btn('刷新').click();
+      await page.locator('.cx-rebalance-actions input:checked').waitFor({ timeout: 5000 });
+      await page.locator('.cx-rebalance details.cx-advanced > summary').click({ timeout: 3000 });
+      await page.getByLabel('最小偏离 (%)').fill('4.25');
+      await btn('保存规则').click();
+      await btn('确认保存规则').waitFor({ timeout: 3000 });
+      await conflict();
+      await page.unroute(stateUrl, enabled);
+      push('PUMP');
+      await btn('刷新').click();
+      await page.locator('.cx-rebalance-actions input:not(:checked)').waitFor({ timeout: 5000 });
+      assert.equal(writes.includes('rebalance-config'), false);
+    }
     await btn('只减平仓').click();
     assert.equal(await ticket.getByLabel('主腿总数量').inputValue(), '10000');
     await btn('预览实盘平仓').click();

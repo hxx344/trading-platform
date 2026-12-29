@@ -105,7 +105,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const mainBlocked = hyperliquidUnavailable || (!!mainSymbol && conflictKey === activeKey);
   const marketOnly = !isTradingPair(activePair) || mainBlocked || portfolioFull;
   // 身份冲突同时取消待确认写入和在途预览。停止与未决核对不依赖该盘口。
-  const tradeDialog = useDialogGuard(mainLeg && !mainBlocked ? activeKey : undefined);
+  const mainSymbolKey = mainLeg?.symbol;
+  const tradeScope = useMemo(() => mainSymbolKey && !mainBlocked ? { activeKey } : undefined,
+    [activeKey, mainBlocked, mainSymbolKey]);
+  const tradeDialog = useDialogGuard(tradeScope?.activeKey);
   useLayoutEffect(() => {
     if (!mainBlocked) return;
     revision.current++;
@@ -272,9 +275,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const currentView = { state, activeKey, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  const currentView = { state, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
   const latest = useRef(currentView);
   latest.current = currentView;
+  // 冲突后恢复到同一合约也须重新确认，旧闭包不能复用恢复后的盘口。
+  const tradeInvalid = () => mainBlocked || latest.current.mainBlocked || latest.current.tradeScope !== tradeScope;
 
   // A delayed start/resume response must not block a known job's pause/stop or repaint its newer receipt.
   async function perform(work: () => Promise<void>, stopping = false) {
@@ -410,7 +415,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     ].join('\n');
     if (!await tradeDialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
+    if (tradeInvalid() || current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
@@ -560,7 +565,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   }, change.action === 'pause-opens' || change.action === 'halt');
 
   const getRebalancePreview = (pair: PairConfig, repair?: 'reduce' | 'hedge') => perform(async () => {
-    if (!state || !account || unavailable || !isTradingPair(pair)) return;
+    if (!state || !account || unavailable || tradeInvalid() || !isTradingPair(pair)) return;
     setRebalancePreview(null);
     const token = revision.current;
     const res = await api<RebalancePreview>('/api/crossex/rebalance-preview', {
@@ -588,7 +593,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     ].join('\n');
     if (!await tradeDialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || current.rebalancePreview?.previewId !== rp.previewId ||
+    if (tradeInvalid() || current.unavailable || current.rebalancePreview?.previewId !== rp.previewId ||
         current.state?.bindingVersion !== state.bindingVersion || current.state?.sessionScope !== state.sessionScope ||
         current.state?.account?.uid !== account.uid || current.state?.revision !== rp.revision || rp.expiresAt <= current.serverNow()) {
       setRebalancePreview(null);
@@ -601,7 +606,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const saveRebalanceConfig = async (config: RebalanceConfig, pair: PairConfig): Promise<boolean> => {
     let saved = false;
     await perform(async () => {
-      if (!state || !account || unavailable || !isTradingPair(pair)) return;
+      if (!state || !account || unavailable || !isTradingPair(pair) || (config.enabled && tradeInvalid())) return;
       await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...config,
         maxEwyUsd: config.maxEwyUsd ?? null, maxDailyAddUsd: config.maxDailyAddUsd ?? null,
         minAvailableUsd: config.minAvailableUsd ?? null, maxCarryBps: config.maxCarryBps ?? null },
@@ -632,7 +637,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!await (enable ? tradeDialog : dialog).confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+    if ((enable && tradeInvalid()) || current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
         current.state.revision !== state.revision || (enable && (!current.state.adl?.canArm || !positionVersion ||
         current.state.account?.positionVersion !== positionVersion))) throw new Error('持仓或任务已变化，请重新确认');
     await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision,
@@ -646,7 +651,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const leverage = async (venue: Venue, value: string, symbol?: string): Promise<boolean> => {
     let submitted = false;
     await perform(async () => {
-      if (!state || !account || unavailable) return;
+      if (!state || !account || unavailable || tradeInvalid()) return;
       const { request, error, detail } = leverageDraft(state, venue, value, serverNow(), symbol);
       if (!request) throw new Error(error ?? '请核对最新账户和杠杆');
       const displaySym = symbol ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : venue);
@@ -660,7 +665,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       if (!await tradeDialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
       const current = latest.current;
       const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow(), symbol);
-      if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+      if (tradeInvalid() || current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
           fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
           fresh.request.positionVersion !== request.positionVersion ||
           fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
@@ -761,6 +766,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       await write('control', { action, jobId: job.id, pendingText });
       return;
     }
+    if (action === 'resume' && tradeInvalid()) return;
     const resume = action === 'resume' && state ? resumeScope(state, serverNow()) : null;
     if (action === 'resume' && !resume) throw new Error('请重新核实账户和剩余数量');
     const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, serverNow()) : null;
@@ -793,7 +799,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
             : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
-    const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
+    const confirm = (original?: string) => (resume ? tradeDialog : dialog).confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + (groupHandoff ? '本组外部平仓交接' : label),
       confirmLabel: groupHandoff ? '确认仅交接本组' : action === 'handoff' ? '确认已全平并交接' : '确认' + label,
       tone: action === 'resume' || action === 'resume-hedge' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
@@ -816,7 +822,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         (groupHandoff && !handoffReady(current.state, activeKey)))) throw new Error('组合或账户已变化，请重新核对');
       if (resume) {
         const fresh = resumeScope(current.state, current.serverNow());
-        if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
+        if (tradeInvalid() || current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
             resume.remaining !== fresh.remaining || resume.revision !== fresh.revision ||
             resume.mode !== fresh.mode || resume.makerLeg !== fresh.makerLeg) {
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
@@ -906,7 +912,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   return {
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
-    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

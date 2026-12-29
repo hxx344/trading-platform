@@ -280,7 +280,7 @@ export function computePairPricing(
   const quoteCoinB = quoteCoinOf(legB.symbol);
   const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
-  if ((!fxAStr || !fxBStr) && hyperliquidSpreadNeedsFx(pair)) {
+  if (makerMode && (!fxAStr || !fxBStr) && hyperliquidSpreadNeedsFx(pair)) {
     result.errors.push(MISSING_SPREAD_FX);
     return result;
   }

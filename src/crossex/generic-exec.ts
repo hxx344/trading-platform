@@ -795,6 +795,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     };
 
     let reprice = false, streamLost = false;
+    // 任一腿主盘授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
+    const mainRevoked = () => makerMode && [freshMarket.gate, freshMarket.short].some(q =>
+      q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional && market.isBookCurrent?.(q) === false);
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
     const observing = () => !streamLost && !!link && link === runtime.link && link.ws.alive &&
       link.job === jobId && link.binding === book.state.bindingVersion && link.ws.uid === book.state.binding?.uid &&
@@ -845,6 +848,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (event === 'disconnect') { streamLost = true; wakePending(); return; }
         if ((event !== firstLeg.venue && (korea || event !== secondLeg.venue)) ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive) return;
+        if (mainRevoked()) { wakePending(); return; }
         const snap = link.prices.snapshot(job.plan);
         if (!snap) return;
         if (!korea) {
@@ -900,7 +904,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         },
         firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
           maxA: pricing.next, targetB: pricing.nextB! } : undefined,
-        shouldStop: () => notRunning() || reprice || streamLost,
+        shouldStop: () => notRunning() || reprice || streamLost || mainRevoked(),
         sleep: sleepInterruptible,
       });
     } catch (error) {

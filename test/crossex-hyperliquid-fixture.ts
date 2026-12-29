@@ -14,7 +14,7 @@ export function pumpPair(reverse = false): PairConfig {
   };
 }
 
-export function pumpFeed(beforeMeta?: () => Promise<void>) {
+export function pumpFeed(beforeMeta?: () => Promise<void>, beforeRisk?: () => Promise<void>) {
   const contract: Row = { symbol: hl, exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', state: 'live', tag: '',
     lot_size: '1', tick_size: '0.000001', min_size: '1', min_notional: '10', delist_time: '0',
     max_market_size: null, max_limit_size: null, contract_size: null, support_cross: 'true', support_rpi: 'false', default_leverage: '5' };
@@ -28,7 +28,7 @@ export function pumpFeed(beforeMeta?: () => Promise<void>) {
     const url = new URL(String(input));
     switch (url.pathname.split('/').at(-1)) {
       case 'symbols': return Response.json([contract, other]);
-      case 'risk_limits': return Response.json([hl, gate].map(symbol => ({ symbol, tiers: [tier] })));
+      case 'risk_limits': await beforeRisk?.(); return Response.json([hl, gate].map(symbol => ({ symbol, tiers: [tier] })));
       case 'open_capacity': return Response.json(caps);
       case 'PUMP_USDT': return Response.json({ name: 'PUMP_USDT', mark_price: '0.003', type: 'direct',
         status: 'trading', in_delisting: false, quanto_multiplier: '1000', enable_decimal: false });

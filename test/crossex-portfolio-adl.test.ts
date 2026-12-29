@@ -314,9 +314,8 @@ test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原�
   }
 });
 
-function pumpFixture(t: TestContext, maker: 'A' | 'B') {
+function pumpFixture(t: TestContext, maker: 'A' | 'B', market = pumpFeed()) {
   const f = fixture(t, pumpPair());
-  const market = pumpFeed();
   t.mock.method(Date, 'now', () => f.a.runtime.now());
   f.a.runtime.market = market.feed;
   f.generic(maker);
@@ -334,15 +333,23 @@ function pumpFixture(t: TestContext, maker: 'A' | 'B') {
 }
 
 test('排队中主盘数量收紧，Gate 首腿在发送前拒绝，不能留下实仓', async t => {
-  const { f, market } = pumpFixture(t, 'A');
-  let checks = 0;
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const { f, market } = pumpFixture(t, 'A', pumpFeed(() => wait));
+  let pending: ReturnType<NonNullable<typeof market.feed.readRuleBySymbol>> | undefined;
+  let rejection = '';
+  const create = f.a.runtime.client;
+  f.a.runtime.client = guard => create(() => {
+    try { guard!(); } catch (e) { rejection = (e as Error).message; throw e; }
+  });
   f.flags.beforeSend = async () => {
-    checks++;
     market.contract.max_limit_size = '4500';
-    assert.equal((await market.feed.readRuleBySymbol!(hl, true)).rule?.maxLimit, '4500');
+    pending = market.feed.readRuleBySymbol!(hl, true);
+    await new Promise(resolve => setImmediate(resolve));
   };
-  await executePairBatch(f.a.runtime);
-  assert.equal(checks, 1, f.a.book.state.job?.message);
+  try { await executePairBatch(f.a.runtime); } finally { release(); }
+  assert.equal((await pending)?.rule?.maxLimit, '4500');
+  assert.match(rejection, /首腿发送条件失效/);
   assert.equal(f.orders.length, 0);
   assert.equal(ownedQtyFor(f.a.book.state, gate), '0');
   assert.equal(ownedQtyFor(f.b.book.state, gate), '10');
@@ -761,6 +768,31 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
   return { f, runtime, book, sent, get update() { return update; }, get cancelled() { return cancelled; },
     get tracked() { return data; } };
 }
+
+test('已挂 Gate 时主盘规则冲突即撤查原号，空快照或没有下一帧也不能等到超时', async t => {
+  const pair: PairConfig = { ...lighterPair, legA: { venue: 'GATE', symbol: 'GATE_FUTURE_TRUMP_USDT', side: 'LONG' },
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  for (const update of [false, true]) {
+    const setup = await repricingFixture(t, 1, pair);
+    const { runtime, f, book } = setup;
+    let revoked = false, cancelledAt = 0;
+    const cancel = runtime.cancelMaker;
+    runtime.cancelMaker = async (...args) => { cancelledAt = runtime.now(); return cancel(...args); };
+    runtime.market.isBookCurrent = q => !revoked || q.venue !== 'HYPERLIQUID';
+    f.flags.onPlace = o => {
+      Object.assign(o, { status: 'OPEN', terminal: false });
+      revoked = true;
+      runtime.link!.prices.snapshot = () => undefined;
+      if (update) setup.update!('GATE');
+    };
+    const start = runtime.now();
+    await executePairBatch(runtime);
+    assert.equal(setup.cancelled, 1, book.state.job?.message);
+    assert.ok(cancelledAt - start < 1500, String(cancelledAt - start));
+    assert.deepEqual(setup.sent, ['POC']);
+    assert.equal(book.state.job!.pending, null);
+  }
+});
 
 test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核实零成后重挂并经同一连接发 IOC', async t => {
   const setup = await repricingFixture(t, 1);

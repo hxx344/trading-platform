@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import Decimal from '../src/vendor/decimal.mjs';
 import { computePairPricing } from '../src/crossex/pair-pricing.ts';
-import { parsePlan } from '../src/crossex/guards.ts';
+import { emptyEvidence, type Ledger } from '../src/crossex/ledger.ts';
+import { parsePlan, requirePlan } from '../src/crossex/guards.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from '../src/crossex/limit-orders.ts';
 import type { Plan, Account } from '../src/crossex/types.ts';
 import { gate, hl, pumpFeed, pumpPair } from './crossex-hyperliquid-fixture.ts';
@@ -151,4 +152,49 @@ test('同毫秒缓存不能越过主盘撤销或恢复已收紧的数量上限',
   assert.equal(next.rule?.maxLimit, '4500');
   assert.equal(feed.isBookCurrent!(next), true);
   assert.equal(feed.isBookCurrent!(first), false);
+});
+
+test('限额、面值、下架证据先返回时立即撤销旧报价，不等另一数据源', async () => {
+  for (const field of ['max', 'value', 'native']) {
+    let release!: () => void;
+    let delayed = false;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const wait = async () => { if (delayed) await hold; };
+    const { feed, contract, native } = field === 'native' ? pumpFeed(undefined, wait) : pumpFeed(wait);
+    const previous = (await feed.readPair!(pumpPair(), true)).short;
+    delayed = true;
+    if (field === 'max') contract.max_limit_size = '4500';
+    if (field === 'value') contract.contract_size = '1000';
+    if (field === 'native') native.isDelisted = true;
+    const pending = feed.readRuleBySymbol!(hl, true);
+    await new Promise(resolve => setImmediate(resolve));
+    const current = feed.isBookCurrent!(previous);
+    release();
+    const updated = await pending;
+    assert.equal(current, false, field);
+    assert.equal(updated.rule?.maxLimit, field === 'max' ? '4500' : undefined);
+  }
+});
+
+test('专用 xyz 除息 C 只减双 FOK 按实仓退出，不依赖跨币 Maker 报价', async () => {
+  const pair = pumpPair(true);
+  pair.id = 'exdiv';
+  pair.legA.side = 'SHORT';
+  pair.legB.side = 'LONG';
+  const m = await pumpFeed().feed.readPair!(pair, true);
+  m.gate.bookSpec!.native = 'xyz:PUMP';
+  const close: Plan = { ...plan, mode: 'fok', pair, action: 'close', spreadBps: '-10000',
+    dividendMandate: { nativeA: 'xyz:PUMP', eventId: 'test', route: 'C', terms: 'test', revision: 1, binding: 'test',
+      balance: false, parentId: null, deadline: Date.now() + 10000, exitAt: Date.now(), budget: 0, cumulative: 0 } };
+  const positionsBySymbol = { [hl]: '-10000', [gate]: '10000' };
+  const acct = { ...account(), assetPrices: {}, positionsBySymbol };
+  const state: Ledger = { ...emptyEvidence(), owned: acct.positions, ownedBySymbol: positionsBySymbol, activePair: pair,
+    binding: { uid: acct.uid, fingerprint: 'fixture' }, bindingVersion: 'test', leverage: null, notice: null, job: null,
+    inBatch: false, pendingAt: null };
+  requirePlan(state, acct, close, Date.now());
+  const price = computePairPricing(m, close, acct, positionsBySymbol, Date.now());
+  assert.deepEqual(price.errors, []);
+  assert.ok(price.gateLimit && price.shortLimit);
+  assert.equal(price.waitForSpread, false);
+  assert.deepEqual([price.open, price.close, price.roundTripPnl], [null, null, null]);
 });

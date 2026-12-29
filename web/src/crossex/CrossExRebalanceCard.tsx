@@ -52,7 +52,7 @@ export function CrossExRebalanceCard({
   persistedDraft?: RebalanceDraftEnvelope | null;
   onPersistedDraftChange?: (next: RebalanceDraftEnvelope | null) => void;
 }) {
-  const dialog = useDialogGuard();
+  const dialog = useDialogGuard(vm.tradeScope?.activeKey);
   const reb = state.rebalance;
   const metrics = vm.marketOnly ? null : reb?.metrics ?? null;
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
@@ -83,7 +83,7 @@ export function CrossExRebalanceCard({
     cfgSig,
     pair,
     busy: vm.busy,
-    unavailable: vm.unavailable,
+    unavailable: vm.unavailable || vm.mainBlocked,
     configured: state.configured,
   });
   latestRef.current = {
@@ -91,7 +91,7 @@ export function CrossExRebalanceCard({
     cfgSig,
     pair,
     busy: vm.busy,
-    unavailable: vm.unavailable,
+    unavailable: vm.unavailable || vm.mainBlocked,
     configured: state.configured,
   };
 
@@ -164,7 +164,7 @@ export function CrossExRebalanceCard({
 
   // P2-2 / #85 P2-5 / #103 P2-1：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认并校验弹窗期间零漂移（L091），命中漂移时在折叠区外可见提示并弹窗告警。
   async function toggleEnabled(nextEnabled: boolean) {
-    if (vm.busy || vm.unavailable || !state.configured) return;
+    if (vm.busy || vm.unavailable || (nextEnabled && vm.mainBlocked) || !state.configured) return;
     setToggleError(null);
     const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     if (nextEnabled) {
@@ -198,7 +198,7 @@ export function CrossExRebalanceCard({
   }
 
   async function saveDraftRules() {
-    if (vm.busy || vm.unavailable || !state.configured) return;
+    if (vm.busy || vm.unavailable || vm.mainBlocked || !state.configured) return;
     setToggleError(null);
     const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     const parsed = parseRebalanceConfigDraft(draft, snap.cfg, snap.cfg.enabled);

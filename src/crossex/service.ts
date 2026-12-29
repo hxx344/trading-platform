@@ -30,6 +30,7 @@ import { mainHyperliquidQuote } from './limit-orders.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, buildCrossExLocalHistory, historyRowKey, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
+import { hedgeQuality } from './hedge-quality.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
@@ -884,7 +885,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
       ...(recentExecs && historyLoaded && !blocked()
-        ? { historyRepairBatches: repairs(recentExecs.groups, orders) } : {}),
+        ? { historyRepairBatches: repairs(recentExecs.groups, orders),
+            hedgeQuality: hedgeQuality(recentExecs, bindingVersion, s.bindingExecFloor) } : {}),
       owned: s.owned, ownedBySymbol: ownedMap,
       ...(pnlCalibrations ? { pnlCalibrations } : {}),
       activePair: viewPair, ownedPair: s.activePair,

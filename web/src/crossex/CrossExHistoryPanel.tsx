@@ -7,9 +7,32 @@ import { canReadOpeningHistory } from '../../../src/crossex/pair.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, TableEmpty } from '../StateViews.tsx';
 import { CrossExHistorySummary, recentHistoryLimitText } from './CrossExHistorySummary.tsx';
-import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
+import { HistoryMetric, OrderRows, TradeRows } from './CrossExOrderRows.tsx';
+import { formatDecimal } from './crossex-form.ts';
 
 const CrossExAllTrades = lazy(() => import('./CrossExAllTrades.tsx').then(m => ({ default: m.CrossExAllTrades })));
+
+function HedgeSummary({ quality: q }: { quality: NonNullable<State['hedgeQuality']> }) {
+  if (!q.batches) return <small className="muted">本机暂无当前账户的通用双腿对冲样本。</small>;
+  const rate = (count: number) => formatDecimal(100 * count / q.batches, 1) + '%';
+  const bps = (v: string | null) => v === null ? '—' : formatDecimal(v, 2, { signed: true }) + ' bp';
+  return <section aria-label="对冲执行质量" className="cx-history-trades">
+    <div className="cx-line cx-subhead"><b>通用双腿对冲</b>
+      <span>本账户 · {q.limited ? '最近' : '共'} {q.batches} 批</span></div>
+    <div className="cx-metrics cx-history-metrics">
+      <HistoryMetric name="首单成功率" value={rate(q.firstFilled)} note={q.firstFilled + ' 批首单足量'} />
+      <HistoryMetric name="累计成功率" value={rate(q.filled)} note={'含后续补齐 ' + (q.filled - q.firstFilled) + ' 批'} />
+      <HistoryMetric name="平均对冲滑点" value={bps(q.meanBps)} note={q.priced ? q.priced + ' 批有价格基准' : '缺少成交或参考价'} />
+      <HistoryMetric name="最大对冲滑点" value={bps(q.worstBps)} note="正值为损耗，负值为改善" />
+    </div>
+    <details className="cx-notes">
+      <summary>统计口径 · 未足量或待核 {q.batches - q.filled} 批</summary>
+      <p>含回退 {q.rollback} 批、缺少对冲单或记录待核 {q.unverified} 批。只取当前绑定后本机连续记录中首腿有成交的最近 100 批。</p>
+      <p>以每批首张已入账的对冲委托量为目标，后续同批补齐计入累计成功率。手动平衡和只减回退不算补齐，实际仓位以持仓核对为准。</p>
+      <p>买入用发单时的卖一价，卖出用买一价，与实际成交均价比较。同批分片按参考成交额加权，价格完整的批次等权统计。</p>
+    </details>
+  </section>;
+}
 
 export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpired: () => void }) {
   const [{ tab }, changeHistory] = useListFilters('crossex.history', { tab: ['open', 'orders', 'trades', 'all'] });
@@ -38,6 +61,9 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   return <div className="panel-body">
     <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
       <button key={key} type="button" aria-pressed={tab === key} onClick={() => changeHistory({ tab: key })}>{labels[key]}</button>)}</div>
+    {tab === 'trades' && state.configured && state.historyLoaded && !state.historyError &&
+      (state.hedgeQuality ? <HedgeSummary quality={state.hedgeQuality} />
+        : <small className="muted">账户或本地账本归属待核，暂不统计对冲成功率。</small>)}
     {tab === 'trades' && state.job && canReadOpeningHistory(state.job) && <div className="cx-line">
       <span>近期成交仅展示账户最近 100 条。本次开仓会按原单自动补查。</span>
       <button type="button" className="button secondary" onClick={() => {

@@ -934,6 +934,21 @@ test('跨组合并发开仓使用一个 UID 锁，原号独立，两组可分别
   assert.ok(f.orders.slice(4).every(o => o.reduceOnly));
 });
 
+test('账户记录按当前绑定聚合已入账对冲，跨组合可见，收起时不统计且重启不重复', async t => {
+  const f = await fixture(t);
+  await f.launch(btc);
+  await f.svc.tick();
+  const quick = await f.svc.state('BINANCE', 'mock', { pair: btc, history: false });
+  assert.equal(quick.hedgeQuality, undefined);
+  const q = (await f.state(eth)).hedgeQuality!;
+  assert.equal(q.batches, 1);
+  assert.equal(q.firstFilled, 1);
+  assert.equal(q.filled, 1);
+  f.restart();
+  assert.deepEqual((await f.state(btc)).hedgeQuality, q);
+  assert.equal(f.orders.length, 2);
+});
+
 test('组合只读状态用同绑定终态取实收费率，无需历史请求，未选中行也显示独占资金费', async t => {
   const f = await fixture(t);
   f.flags.fee = '0.01';

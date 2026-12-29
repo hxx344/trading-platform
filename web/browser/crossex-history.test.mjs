@@ -10,6 +10,52 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 import { quote, mockBooks, layout, tradingSite } from './crossex-fixture.mjs';
 
+test('CrossEx 近期成交单列本机对冲批次、补齐与滑点覆盖，缺失不能显示零滑点', async t => {
+  const { site, service } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'history-hedge-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  let priced = true, verified = true;
+  await page.route('**/api/crossex/state?*', async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    if (!verified) delete state.hedgeQuality;
+    else if (state.historyLoaded) state.hedgeQuality = { batches: 20, firstFilled: 15, filled: 18, rollback: 1,
+      unverified: 1, limited: true, priced: priced ? 12 : 0,
+      meanBps: priced ? '-0.2100' : null, worstBps: priced ? '1.5500' : null };
+    await route.fulfill({ response, json: state });
+  });
+  await page.goto(site.origin + '/#/crossex/detail');
+  const history = page.locator('.cx-history');
+  await history.locator('summary').first().click();
+  await history.getByRole('button', { name: '近期成交', exact: true }).click();
+  const panel = history.getByRole('region', { name: '对冲执行质量' });
+  await panel.getByText('75%', { exact: true }).waitFor();
+  await panel.getByText('90%', { exact: true }).waitFor();
+  await panel.locator('summary').click();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    const text = await panel.innerText();
+    for (const expected of ['最近 20 批', '含后续补齐 3 批', '12 批有价格基准', '-0.21 bp', '+1.55 bp', '回退 1 批']) {
+      assert.ok(text.includes(expected), expected);
+    }
+    await layout(page, 'quality-' + size.width);
+    if (process.env.TP_CROSSEX_SCREENSHOTS) await panel.screenshot({ path: `output/playwright/quality-${size.width}.png`, caret: 'initial' });
+  }
+  priced = false;
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await panel.getByText('缺少成交或参考价').waitFor();
+  assert.equal(await panel.getByText('—', { exact: true }).count(), 2);
+  verified = false;
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await history.getByText(/账户或本地账本归属待核/).waitFor();
+  assert.equal(await panel.count(), 0);
+});
+
 test('CrossEx 近期成交截断时，历史成本范围和实仓残腿分别展示', async t => {
   const { site, service } = await tradingSite(t);
   await service.command('setup', {

@@ -161,8 +161,8 @@
 .cx-fees[open] summary,.cx-rules[open] summary{margin-bottom:var(--space-sm)}
 .cx-fees p{margin:var(--space-xs) 0 0}
 .cx-rules{margin-top:var(--space-sm)}
-.cx-dividend summary::after,.cx-history summary::after{content:"＋";color:var(--accent)}
-.cx-dividend[open] summary::after,.cx-history[open] summary::after{content:"−"}
+.cx-dividend summary::after,.cx-history>summary::after{content:"＋";color:var(--accent)}
+.cx-dividend[open] summary::after,.cx-history[open]>summary::after{content:"−"}
 .cx-dividend summary strong,.cx-history summary small{margin-left:auto}
 .cx-history-trades{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md);min-width:0}
 .cx-history-metrics,.cx-positions-metrics{border:1px solid var(--border);border-radius:var(--radius-md);background:var(--cx-raised)}

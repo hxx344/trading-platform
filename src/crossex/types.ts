@@ -804,6 +804,7 @@ export interface State {
   historyError: string | null;
   historyLoaded?: boolean;
   historyRepairBatches?: Record<string, string>;
+  hedgeQuality?: import('./hedge-quality.ts').HedgeQuality;
   orders: Order[];
   trades: Trade[];
   ordersTruncated?: boolean;

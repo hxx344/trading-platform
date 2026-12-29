@@ -564,6 +564,8 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';
   const ethA = 'BINANCE_FUTURE_ETH_USDT', ethB = 'BYBIT_FUTURE_ETH_USDT';
   const solA = 'BINANCE_FUTURE_SOL_USDT', solB = 'BYBIT_FUTURE_SOL_USDT';
+  const dogeA = 'BINANCE_FUTURE_DOGE_USDT', dogeB = 'BYBIT_FUTURE_DOGE_USDT';
+  const xrpA = 'BINANCE_FUTURE_XRP_USDT', xrpB = 'BYBIT_FUTURE_XRP_USDT';
   flags.readPair = pair => {
     const book = ({ venue, symbol }) => {
       const q = quote(venue, Date.now());
@@ -572,8 +574,9 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
     return { gate: book(pair.legA), short: book(pair.legB) };
   };
 
-  let pepeCalls = 0, ethCalls = 0, solCalls = 0;
-  let releasePepeRetry;
+  let pepeCalls = 0, ethCalls = 0, solCalls = 0, dogeCalls = 0, xrpCalls = 0;
+  let releasePepeRetry, markPepeRetryStarted;
+  const pepeRetryStarted = new Promise(resolve => { markPepeRetryStarted = resolve; });
   const pepeRetryGate = new Promise(resolve => { releasePepeRetry = resolve; });
   await page.route('**/api/crossex/catalog?*', async route => {
     const url = new URL(route.request().url());
@@ -584,6 +587,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
       if (pepeCalls === 1) {
         return route.fulfill({ status: 503, json: { code: 'catalog_unavailable', message: 'CrossEx 合约目录暂不可用，请稍后重试' } });
       }
+      if (pepeCalls === 2) markPepeRetryStarted();
       await pepeRetryGate;
       return route.fulfill({
         json: {
@@ -614,10 +618,43 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
       solCalls++;
       return route.fulfill({ status: 400, json: { code: 'invalid_param', message: 'symbols 参数无效' } });
     }
+    if (syms === `${dogeA},${dogeB}`) {
+      dogeCalls++;
+      if (dogeCalls === 1) {
+        return route.fulfill({ status: 503, json: { code: 'catalog_unavailable', message: 'CrossEx 合约目录暂不可用，请稍后重试' } });
+      }
+      return route.fulfill({
+        json: {
+          stale: false, error: null,
+          items: [
+            { venue: 'BINANCE', symbol: dogeA, base: 'DOGE', quote: 'USDT', supportCross: true },
+            { venue: 'BYBIT', symbol: dogeB, base: 'DOGE', quote: 'USDT', supportCross: true },
+          ],
+        },
+      });
+    }
+    if (syms === `${xrpA},${xrpB}`) {
+      xrpCalls++;
+      if (xrpCalls === 1) {
+        return route.fulfill({ json: { stale: true, error: null, items: [] } });
+      }
+      if (xrpCalls === 2) {
+        return route.fulfill({ status: 503, json: { code: 'catalog_unavailable', message: 'CrossEx 合约目录暂不可用，请稍后重试' } });
+      }
+      return route.fulfill({
+        json: {
+          stale: false, error: null,
+          items: [
+            { venue: 'BINANCE', symbol: xrpA, base: 'XRP', quote: 'USDT', supportCross: true },
+            { venue: 'BYBIT', symbol: xrpB, base: 'XRP', quote: 'USDT', supportCross: true },
+          ],
+        },
+      });
+    }
     return route.fulfill({ json: { stale: false, error: null, items: [] } });
   });
 
-  // 1) 首包 503：展示自动重试加载态（不闪烁错误页），验证 1280/390 无溢出，随后无需点击自动恢复
+  // 1) 首包 503：展示自动重试加载态，在途重试期间切后台再切回不提前消耗重试次数、不跳转 2/3，最终自动恢复
   await page.goto(`${site.origin}/#/crossex/${pepeA}/${pepeB}`);
   await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
   assert.equal(await page.getByText('无法带入 CrossEx 组合').count(), 0);
@@ -627,12 +664,38 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   await page.setViewportSize(viewport);
+  await pepeRetryStarted;
+  await hidden(page, true);
+  await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
+  assert.equal(await page.getByText(/2\/3/).count(), 0);
+  assert.equal(await page.getByText('无法带入 CrossEx 组合').count(), 0);
   releasePepeRetry();
+  await hidden(page, false);
   await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
   await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
-  assert.equal(pepeCalls, 2);
+  assert.equal(pepeCalls, 3); // 首包 503 + 后台打断的重试 #1 + 回前台续跑的重试 #1
 
-  // 2) 连续 4 次 503（初始 + 3 次自动重试）落错误页且不显示“执行器内部错误”，手动重试恢复
+  // 2) 等待重试期间点击「立即重试」立刻恢复并取消原定时器（无多余请求）
+  await page.goto(`${site.origin}/#/crossex/${dogeA}/${dogeB}`);
+  await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
+  await page.getByRole('button', { name: '立即重试', exact: true }).click();
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  await page.waitForTimeout(1_700);
+  assert.equal(dogeCalls, 2);
+
+  // 3) 首包 HTTP 200 stale 不自动重试；手动点「重试」遇 503 清空旧目录并自动重试恢复
+  await page.goto(`${site.origin}/#/crossex/${xrpA}/${xrpB}`);
+  await page.getByText('无法带入 CrossEx 组合').waitFor();
+  await page.getByText('合约目录不可用或已过期').waitFor();
+  assert.equal(xrpCalls, 1);
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  assert.equal(xrpCalls, 3);
+
+  // 4) 连续 4 次 503（初始 + 3 次自动重试）落错误页且不显示“执行器内部错误”，手动重试恢复
   await page.goto(`${site.origin}/#/crossex/${ethA}/${ethB}`);
   await page.getByText('无法带入 CrossEx 组合').waitFor({ timeout: 25_000 });
   assert.equal(ethCalls, 4);
@@ -648,7 +711,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
   assert.equal(ethCalls, 5);
 
-  // 3) 400 非瞬态错误立即落错误页且不自动重试
+  // 5) 400 非瞬态错误立即落错误页且不自动重试
   await page.goto(`${site.origin}/#/crossex/${solA}/${solB}`);
   await page.getByText('无法带入 CrossEx 组合').waitFor();
   await page.getByText('symbols 参数无效').waitFor();

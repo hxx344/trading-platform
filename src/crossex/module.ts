@@ -46,6 +46,9 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           const { service: active } = session(request);
           const params = request.url.searchParams;
           const rawQ = params.get('q');
+          if (rawQ !== null && rawQ.length > 128) {
+            throw new ContractError(400, 'invalid_param', 'q 参数长度不能超过 128 个字符');
+          }
           const q = rawQ ?? undefined;
           const rawVenue = params.get('venue');
           const venue = !rawVenue || rawVenue === 'ALL'
@@ -55,7 +58,7 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           let symbols: string[] | undefined;
           if (rawSymbols !== null) {
             const parts = rawSymbols.split(',');
-            if (!rawSymbols || parts.length > 4 || parts.some(part => !isValidCrossExSymbol(part))) {
+            if (!rawSymbols || rawSymbols.length > 256 || parts.length > 4 || parts.some(part => part.length > 80 || !isValidCrossExSymbol(part))) {
               throw new ContractError(400, 'invalid_param', 'symbols 须为 1 至 4 个有效 CrossEx 合约代码');
             }
             if ((rawQ !== null && rawQ.trim() !== '') || venue !== 'ALL') {

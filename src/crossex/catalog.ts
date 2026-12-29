@@ -206,7 +206,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch, options: CatalogO
           await pause(opts.retryDelayMs);
           continue;
         }
-        log?.(`crossex catalog(${opts.mode}) failed after ${attempt} attempt(s): ${sanitizeLogReason(err)}`);
+        log?.(`crossex catalog(${opts.mode.slice(0, 120)}) failed after ${attempt} attempt(s): ${sanitizeLogReason(err)}`);
         throw err;
       }
     }
@@ -254,23 +254,24 @@ export function createCatalog(fetchImpl: typeof fetch = fetch, options: CatalogO
   async function loadTargeted(requested: readonly string[], force = false, signal?: AbortSignal): Promise<CatalogSnapshot> {
     const symbolSet = new Set(requested);
     const now = Date.now();
-    if (!force && isFresh(cached, now)) {
-      return { at: cached.at, items: cached.items.filter(item => symbolSet.has(item.symbol)) };
-    }
-    const cacheKey = [...symbolSet].sort().join(',');
+    const sortedSymbols = [...symbolSet].sort();
+    const cacheKey = sortedSymbols.join(',');
     const hit = targetedCache.get(cacheKey);
-    if (!force && hit) {
-      if (isFresh(hit, now)) {
-        targetedCache.delete(cacheKey);
-        targetedCache.set(cacheKey, hit);
-        return hit;
-      }
+    const freshFull = !force && isFresh(cached, now) ? cached : null;
+    const freshTargeted = !force && isFresh(hit, now) ? hit : null;
+    if (hit && !freshTargeted && !force) targetedCache.delete(cacheKey);
+    if (freshTargeted && (!freshFull || freshTargeted.at >= freshFull.at)) {
       targetedCache.delete(cacheKey);
+      targetedCache.set(cacheKey, freshTargeted);
+      return freshTargeted;
+    }
+    if (freshFull) {
+      return { at: freshFull.at, items: freshFull.items.filter(item => symbolSet.has(item.symbol)) };
     }
     if (signal?.aborted) throw abortReason(signal);
     let pending = targetedInFlight.get(cacheKey);
     if (!pending) {
-      const url = `${CATALOG_URL}?symbols=${encodeURIComponent(cacheKey)}`;
+      const url = `${CATALOG_URL}?symbols=${sortedSymbols.map(encodeURIComponent).join(',')}`;
       pending = (async () => {
         const items = (await fetchCatalogWithRetry(url, {
           mode: `symbols:${cacheKey}`,
@@ -295,7 +296,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch, options: CatalogO
       : 80;
 
     if (query.symbols !== undefined) {
-      const requested = [...new Set(query.symbols.filter(isValidCrossExSymbol))];
+      const requested = [...new Set(query.symbols.filter(s => s.length <= 80 && isValidCrossExSymbol(s)))];
       if (requested.length === 0) {
         return {
           updatedAt: cached?.at ?? Date.now(),

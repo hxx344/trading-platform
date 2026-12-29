@@ -301,89 +301,94 @@ function HistorySection({
 
 type PageProps = { onExpired: () => void; retired: boolean };
 
+// 稳定引用，避免 useLiveResource 重复订阅；手动重试遇 5xx 时清空旧无效目录，避免旧错误遮蔽新故障。
+const CLEAR_CATALOG_ON_ERROR = () => true;
+
+type EntryRetryState = { path: string; attempts: number; triggeredError: Error | null };
+
 export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
   const symbols = contracts ? entrySymbols(contracts) : null;
   const catalogPath = symbols ? catalogEntryPath(symbols) : '';
   const catalog = useLiveResource<CatalogResponse>(catalogPath, {
-    enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
+    enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, clearOnError: CLEAR_CATALOG_ON_ERROR, onExpired: props.onExpired,
   });
-  const [retry, setRetry] = useState<{ path: string; attempts: number }>({ path: catalogPath, attempts: 0 });
+  const [retry, setRetry] = useState<EntryRetryState>({ path: catalogPath, attempts: 0, triggeredError: null });
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const scheduledError = useRef<Error | null>(null);
-  const attempts = retry.path === catalogPath ? retry.attempts : 0;
+  const samePath = retry.path === catalogPath;
+  const attempts = samePath ? retry.attempts : 0;
+  const triggeredError = samePath ? retry.triggeredError : null;
   const maxRetries = CATALOG_ENTRY_RETRY_DELAYS_MS.length;
-  const retryableError = Boolean(
-    symbols && !catalog.data && catalog.status === 'error' && isRetryableCatalogError(catalog.error),
-  );
-  const canAutoRetry = retryableError && attempts < maxRetries;
   const { status: catalogStatus, error: catalogError, data: catalogData, refresh: refreshCatalog } = catalog;
+  const retryableError = Boolean(
+    symbols && !catalogData && catalogStatus === 'error' && isRetryableCatalogError(catalogError),
+  );
+  const alreadyTriggered = Boolean(catalogError && triggeredError === catalogError);
+  const waitingNextRetry = retryableError && !alreadyTriggered && attempts < maxRetries;
+  const resumingInterruptedRetry = retryableError && alreadyTriggered && attempts > 0;
 
   useEffect(() => {
-    scheduledError.current = null;
-  }, [catalogPath]);
-
-  useEffect(() => {
-    if (catalogStatus === 'loading' || catalogData) {
-      scheduledError.current = null;
-    }
-  }, [catalogStatus, catalogData]);
-
-  useEffect(() => {
-    if (!canAutoRetry || !catalogError || scheduledError.current === catalogError) return undefined;
+    if (!waitingNextRetry || !catalogError) return undefined;
     const delay = CATALOG_ENTRY_RETRY_DELAYS_MS[attempts];
     if (delay === undefined) return undefined;
     let disposed = false;
-    let waitingResume = false;
+    let waitingVisible = false;
     const fire = () => {
       if (disposed) return;
-      if ((typeof document !== 'undefined' && document.hidden) || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-        waitingResume = true;
+      if (typeof document !== 'undefined' && document.hidden) {
+        waitingVisible = true;
         return;
       }
       retryTimer.current = undefined;
-      scheduledError.current = catalogError;
-      setRetry({ path: catalogPath, attempts: attempts + 1 });
+      setRetry({ path: catalogPath, attempts: attempts + 1, triggeredError: catalogError });
       void refreshCatalog();
     };
-    const onWake = () => {
-      if (!waitingResume) return;
-      if ((typeof document !== 'undefined' && document.hidden) || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
-      waitingResume = false;
+    const onVisibility = () => {
+      if (!waitingVisible || (typeof document !== 'undefined' && document.hidden)) return;
+      waitingVisible = false;
       fire();
     };
     const timer = setTimeout(fire, delay);
     retryTimer.current = timer;
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
-    if (typeof window !== 'undefined') window.addEventListener('online', onWake);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     return () => {
       disposed = true;
       clearTimeout(timer);
       if (retryTimer.current === timer) retryTimer.current = undefined;
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
-      if (typeof window !== 'undefined') window.removeEventListener('online', onWake);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [canAutoRetry, catalogPath, catalogError, attempts, refreshCatalog]);
+  }, [waitingNextRetry, catalogPath, catalogError, attempts, refreshCatalog]);
 
   function retryNow() {
     if (retryTimer.current !== undefined) {
       clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
     }
-    scheduledError.current = null;
-    setRetry({ path: catalogPath, attempts: 0 });
+    setRetry({ path: catalogPath, attempts: 0, triggeredError: null });
     void refreshCatalog();
   }
 
   if (!contracts) return <CrossExDesk {...props} />;
-  let detail = catalog.error?.message;
-  if (symbols && catalog.data) {
+  let detail = catalogError?.message;
+  if (symbols && catalogData && !catalogError) {
     try {
-      const pair = resolveEntry(symbols, catalog.data);
+      const pair = resolveEntry(symbols, catalogData);
       return <CrossExDesk {...props} initialPair={pair} />;
     } catch (error) { detail = (error as Error).message; }
   }
-  if (symbols && (catalog.status === 'loading' || canAutoRetry)) {
-    const retryStep = canAutoRetry ? attempts + 1 : attempts;
+  if (symbols && !catalogData && catalogStatus === 'offline') {
+    return <StatePanel
+      kind="loading"
+      title="网络离线，恢复连接后自动核对 CrossEx 组合…"
+      detail="当前浏览器处于离线状态，恢复联网后将自动继续核对两腿合约。"
+    >
+      <div className="toolbar">
+        <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+        <a className="button secondary" href="#/crossex">打开默认组合</a>
+      </div>
+    </StatePanel>;
+  }
+  if (symbols && (catalogStatus === 'loading' || (!catalogError && catalogStatus === 'paused') || waitingNextRetry || resumingInterruptedRetry)) {
+    const retryStep = waitingNextRetry ? attempts + 1 : attempts;
     const retrying = retryStep > 0;
     return <StatePanel
       kind="loading"
@@ -391,7 +396,12 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       detail={retrying ? `合约目录暂时不可用，正在第 ${retryStep}/${maxRetries} 次自动重试…` : undefined}
     >
       {retrying && <div className="toolbar">
-        <button type="button" className="button secondary" disabled={catalog.status === 'loading'} onClick={retryNow}>立即重试</button>
+        <button
+          type="button"
+          className="button secondary"
+          disabled={catalogStatus === 'loading' || resumingInterruptedRetry}
+          onClick={retryNow}
+        >立即重试</button>
         <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
         <a className="button secondary" href="#/crossex">打开默认组合</a>
       </div>}

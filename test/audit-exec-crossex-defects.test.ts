@@ -1426,33 +1426,103 @@ test('CrossEx catalog 定向 symbols 查询、热缓存直出、重试与 503/50
     symbols: ['OKX_FUTURE_PEPE_USDT', 'BINANCE_FUTURE_1000PEPE_USDT'],
   });
   assert.equal(targetedCalls, 2); // 502 瞬态重试 1 次后成功
-  assert.equal(urls[0], 'https://api.gateio.ws/api/v4/crossex/rule/symbols?symbols=BINANCE_FUTURE_1000PEPE_USDT%2COKX_FUTURE_PEPE_USDT');
+  assert.equal(urls[0], 'https://api.gateio.ws/api/v4/crossex/rule/symbols?symbols=BINANCE_FUTURE_1000PEPE_USDT,OKX_FUTURE_PEPE_USDT');
   assert.equal(targeted.stale, false);
   assert.equal(targeted.error, null);
   assert.deepEqual(targeted.items.map(i => i.symbol).sort(), ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT']);
   assert.equal(catalog.peek(), null); // 定向结果绝不污染全量 peek()
   assert.equal(logs.length, 0);
 
+  // 1b) 定向查询显式请求 HL 非主盘（保留 tag: 'xyz' 供入口拒绝）与下架合约（经 filterCatalogRows 剔除）
+  const filteredTargeted = await catalog.search({
+    symbols: ['HYPERLIQUID_FUTURE_BTC_USDC', 'GATE_FUTURE_SOL_USDT'],
+  });
+  assert.equal(targetedCalls, 3);
+  assert.equal(filteredTargeted.items.length, 1);
+  assert.equal(filteredTargeted.items[0]?.symbol, 'HYPERLIQUID_FUTURE_BTC_USDC');
+  assert.equal(filteredTargeted.items[0]?.tag, 'xyz');
+
   // 定向缓存命中不触发上游
   await catalog.search({ symbols: ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'] });
-  assert.equal(targetedCalls, 2);
+  assert.equal(targetedCalls, 3);
 
   // 时钟回拨使定向缓存失效
   clock -= 1_000;
   await catalog.search({ symbols: ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'] });
-  assert.equal(targetedCalls, 3);
+  assert.equal(targetedCalls, 4);
 
   // 拉取全量后，定向查询直接命中全量热缓存（0 上游请求）
   const full = await catalog.search({ q: 'BTC' });
   assert.equal(full.items.length, 1);
   assert.ok(catalog.peek() !== null);
   const fromWarm = await catalog.search({ symbols: ['BINANCE_FUTURE_BTC_USDT'] });
-  assert.equal(targetedCalls, 3);
+  assert.equal(targetedCalls, 4);
   assert.deepEqual(fromWarm.items.map(i => i.symbol), ['BINANCE_FUTURE_BTC_USDT']);
 
-  // refresh=1 强制跳过全量热缓存重新定向拉取
-  await catalog.search({ symbols: ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'], refresh: true });
-  assert.equal(targetedCalls, 4);
+  // refresh=1 强制跳过全量热缓存重新定向拉取，且后续普通定向查询优先使用更新的定向快照
+  clock += 5_000;
+  const refreshed = await catalog.search({ symbols: ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'], refresh: true });
+  assert.equal(targetedCalls, 5);
+  assert.equal(refreshed.updatedAt, clock);
+  const afterRefresh = await catalog.search({ symbols: ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'] });
+  assert.equal(targetedCalls, 5);
+  assert.equal(afterRefresh.updatedAt, refreshed.updatedAt);
+
+  // 1c) 已有过期全量缓存与过期定向缓存时，定向查询失败绝不回落陈旧 200，必须抛错并映射为 503
+  let expireFail = false;
+  const expiring = createCatalog(async () => {
+    if (expireFail) return new Response('upstream down', { status: 503 });
+    return Response.json([rawRow('BINANCE_FUTURE_ETH_USDT')]);
+  }, { pause: async () => {} });
+  await expiring.search({ q: 'ETH' });
+  await expiring.search({ symbols: ['BINANCE_FUTURE_ETH_USDT'], refresh: true });
+  clock += 11 * 60_000; // 全量与定向缓存同时过期
+  expireFail = true;
+  const expiringMod = crossExModule({
+    catalog: async (q: CatalogQuery, signal?: AbortSignal) => await expiring.search(q, signal),
+  } as unknown as CrossExService);
+  const expiringRoute = expiringMod.http!.routes.find(r => r.path === '/api/crossex/catalog')!;
+  await assert.rejects(
+    async () => await expiringRoute.handle(makeModuleRequest({
+      method: 'GET', access: 'session', url: 'http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_ETH_USDT',
+    })),
+    isContractError('catalog_unavailable', 503),
+  );
+  // 全量查询在已有旧缓存且调用方主动 Abort 时返回 504，不回落陈旧 200
+  const abortedFull = new AbortController();
+  abortedFull.abort(new DOMException('timeout', 'TimeoutError'));
+  await assert.rejects(
+    async () => await expiringRoute.handle(makeModuleRequest({
+      method: 'GET', access: 'session', url: 'http://localhost/api/crossex/catalog?q=ETH', signal: abortedFull.signal,
+    })),
+    isContractError('catalog_timeout', 504),
+  );
+
+  // 1d) 全量冷启动瞬态 502 重试 1 次成功；格式错误（非数组）与 response_limit 不重试
+  let fullRetryCalls = 0;
+  const fullRetryCat = createCatalog(async () => {
+    fullRetryCalls++;
+    if (fullRetryCalls === 1) return new Response('bad gateway', { status: 502 });
+    return Response.json([rawRow('BINANCE_FUTURE_BTC_USDT')]);
+  }, { pause: async () => {} });
+  assert.equal((await fullRetryCat.search({ q: 'BTC' })).items.length, 1);
+  assert.equal(fullRetryCalls, 2);
+
+  let badFmtCalls = 0;
+  const badFmtCat = createCatalog(async () => {
+    badFmtCalls++;
+    return Response.json({ not: 'an-array' });
+  }, { pause: async () => {} });
+  await assert.rejects(() => badFmtCat.search({ q: 'BTC' }), /格式无效/);
+  assert.equal(badFmtCalls, 1);
+
+  let limitErrCalls = 0;
+  const limitErrCat = createCatalog(async () => {
+    limitErrCalls++;
+    throw new Error('response_limit exceeded');
+  }, { pause: async () => {} });
+  await assert.rejects(() => limitErrCat.search({ symbols: ['BINANCE_FUTURE_BTC_USDT'] }), /response_limit/);
+  assert.equal(limitErrCalls, 1);
 
   // 2) 定向缓存上限 64 条有界淘汰，不无限增长
   let capCalls = 0;
@@ -1506,14 +1576,16 @@ test('CrossEx catalog 定向 symbols 查询、热缓存直出、重试与 503/50
   );
   assert.equal(fail503Calls, 2); // 初始 1 次 + 重试 1 次
 
-  // 4) 参数边界：非法 symbols、超 4 个、空项、与 q 或 venue 共存均返回 400 invalid_param
+  // 4) 参数边界：非法 symbols、超长、超 4 个、空项、与 q 或 venue 共存、超长 q 均返回 400 invalid_param
   for (const badUrl of [
     'http://localhost/api/crossex/catalog?symbols=',
     'http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_BTC_USDT,',
     'http://localhost/api/crossex/catalog?symbols=NOT_A_SYMBOL',
+    `http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_${'A'.repeat(80)}_USDT`,
     'http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_A_USDT,BINANCE_FUTURE_B_USDT,BINANCE_FUTURE_C_USDT,BINANCE_FUTURE_D_USDT,BINANCE_FUTURE_E_USDT',
     'http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_BTC_USDT&q=BTC',
     'http://localhost/api/crossex/catalog?symbols=BINANCE_FUTURE_BTC_USDT&venue=BINANCE',
+    `http://localhost/api/crossex/catalog?q=${'B'.repeat(129)}`,
   ]) {
     await assert.rejects(
       async () => await route.handle(makeModuleRequest({ method: 'GET', access: 'session', url: badUrl })),

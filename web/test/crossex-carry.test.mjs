@@ -33,7 +33,8 @@ function history(req = request) {
     return { key, exchange, symbol, identity, status: 'ready', error: '', coverage: { from: records[0].time, to: end },
       records, schedule: { interval, anchor: end + interval }, fetchedAt: now, backfillComplete: true };
   }
-  const long = leg(req.long, 8 * hour, 0.0001), short = leg(req.short, 4 * hour, 0.00015);
+  const long = leg(req.long, req.long.key.startsWith('hyperliquid:') ? hour : 8 * hour, 0.0001);
+  const short = leg(req.short, req.short.key.startsWith('lighter:') ? hour : 4 * hour, 0.00015);
   const raw = { schemaVersion: 1, generatedAt: now, legs: { [long.key]: long, [short.key]: short } };
   return { raw, long, short, read: (time = now) => readCarryHistory(raw, req, time) };
 }
@@ -153,22 +154,53 @@ test('原生键、标的、报价币、市场号、倍率与结算币必须匹�
   assert.equal(carryRequest(pair, snapshot(legacyKoruPair('OKX')).market, now), null);
 });
 
-test('Hyperliquid 主盘与 Lighter 区分报价币、结算币和市场号，目录变化不复用旧历史', () => {
+function hourlyPair() {
   const p = { ...pair, legA: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', side: 'LONG' },
     legB: { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_BTC_USDC', side: 'SHORT' } };
   const { market } = snapshot(p);
   market.gate.bookSpec = { at: now, native: 'BTC' };
   market.short.bookSpec = { at: now, native: 'BTC:1' };
+  return { p, market };
+}
+
+test('Hyperliquid 主盘与 Lighter 区分报价币、结算币和市场号，目录变化不复用旧历史', () => {
+  const { p, market } = hourlyPair();
   const req = carryRequest(p, market, now);
   assert.equal(req.long.quote, 'USDT');
   assert.equal(req.long.collateral, 'USDC');
   assert.equal(req.short.marketId, 1);
   const { raw, read } = history(req);
-  near(read().dayPercent, 0.06);
+  near(read().dayPercent, 0.12);
   market.short.bookSpec.native = 'BTC:2';
   assert.equal(typeof readCarryHistory(raw, carryRequest(p, market, now), now), 'string');
   market.gate.bookSpec.native = 'xyz:BTC';
   assert.equal(carryRequest(p, market, now), null);
+});
+
+test('固定逐小时结算不能把连续隔小时缺笔当成改频，等笔数也要核对小时槽', () => {
+  const { p, market } = hourlyPair();
+  const req = carryRequest(p, market, now);
+  for (const side of ['long', 'short']) {
+    const sample = history(req);
+    const before = sample.read();
+    assert.equal(before.month.validDays, 30);
+    near(before.month.meanDayPercent, 0.12);
+    const leg = sample[side];
+    leg.records = leg.records.filter(r => ![1, 3, 5].includes((end - r.time) / hour));
+    const d = sample.read();
+    assert.equal(d.month.validDays, 29);
+    assert.equal(d.month.status, 'partial');
+    assert.equal(d.rows.at(-1).netPercent, undefined);
+    for (const v of [d.dayPercent, d.weekPercent, d.month.total.netPercent, d.month.positiveRatio,
+      d.month.longestNegativeDays, d.month.meanDayPercent]) assert.equal(v, null);
+    assert.equal(carryCosts(snapshot(), pair, books(), '10', d.month.meanDayPercent).days, null);
+  }
+  const { long, read } = history(req);
+  long.records.at(-250).time = long.records.at(-251).time + 5000;
+  const older = read();
+  assert.equal(older.month.meanDayPercent, null);
+  near(older.dayPercent, 0.12);
+  near(older.weekPercent, 0.84);
 });
 
 const book = (bid = '99.99', ask = '100.01', size = '10') => ({ at: now, bids: [[bid, size]], asks: [[ask, size]] });

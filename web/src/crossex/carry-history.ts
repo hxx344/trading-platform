@@ -66,7 +66,27 @@ function settled(leg: PerpetualFundingLeg, end: number) {
 
 export type CarryPoint = { time: number; netPercent?: number };
 
-function curve(report: FundingStabilityReport): CarryPoint[] {
+// 这两所固定按 UTC 整点结算。通用算法允许变频，连续漏掉奇数小时可能被解释成改为两小时一期。
+// 同一小时多条也不能填补别的小时。保留原始毫秒归属，只检验本窗口中每个应结槽位。
+function hourlyCoverage(leg: PerpetualFundingLeg) {
+  if (leg.exchange !== 'hyperliquid' && leg.exchange !== 'lighter') return () => true;
+  const hour = 3_600_000;
+  const slots = new Map<number, number>();
+  for (const { time } of leg.records) {
+    const index = Math.floor(time / hour);
+    slots.set(index, slots.has(index) ? Infinity : time);
+  }
+  return (to: number, count: number) => {
+    if (count !== 24) return false;
+    const last = Math.floor(to / hour);
+    for (let i = 0; i < 24; i++) {
+      if ((slots.get(last - i) ?? Infinity) > to) return false;
+    }
+    return true;
+  };
+}
+
+function curve(report: Pick<FundingStabilityReport, 'daily' | 'cumulative'>): CarryPoint[] {
   if (report.cumulative.length) {
     // 两腿同秒结算有毫秒抖动。汇总仍按原始时刻，图上只在较晚一笔落点，避免虚假尖峰。
     return report.cumulative.filter((p, i, rows) => !i || i === rows.length - 1 ||
@@ -105,11 +125,26 @@ export function readCarryHistory(raw: unknown, request: CarryRequest, now: numbe
   if (end > now) return '历史截止时间超前，等待重新核对';
   const buy = settled(long, end), sell = settled(short, end);
   if (!buy || !sell) return '结算频次、同秒记录或末期结算待核';
-  const month = analyzeFundingStability(buy, sell, 30, now);
-  const week = analyzeFundingStability(buy, sell, 7, now);
+  const report = analyzeFundingStability(buy, sell, 30, now);
+  const longCovered = hourlyCoverage(buy), shortCovered = hourlyCoverage(sell);
+  const daily = report.daily.map(day => longCovered(day.to, day.longCount) && shortCovered(day.to, day.shortCount)
+    ? day : { ...day, netPercent: null });
+  const validDays = daily.filter(day => day.netPercent !== null).length;
+  const complete = validDays === 30;
+  const month = {
+    from: report.from, status: validDays < report.validDays ? 'partial' : report.status,
+    reason: validDays < report.validDays ? '逐小时结算记录缺失或重复' : report.reason,
+    validDays, daily, total: { longCount: report.total.longCount, shortCount: report.total.shortCount,
+      netPercent: complete ? report.total.netPercent : null },
+    positiveRatio: complete ? report.positiveRatio : null, positiveDays: complete ? report.positiveDays : null,
+    longestNegativeDays: complete ? report.longestNegativeDays : null,
+    meanDayPercent: complete ? report.meanDayPercent : null,
+  };
+  const weekPercent = daily.slice(-7).every(day => day.netPercent !== null)
+    ? analyzeFundingStability(buy, sell, 7, now).total.netPercent : null;
   return {
-    end, freshUntil: fundingFreshUntil(buy, sell), month, rows: curve(month),
-    dayPercent: month.daily.at(-1)?.netPercent ?? null, weekPercent: week.total.netPercent,
+    end, freshUntil: fundingFreshUntil(buy, sell), month, rows: curve({ daily, cumulative: complete ? report.cumulative : [] }),
+    dayPercent: daily.at(-1)?.netPercent ?? null, weekPercent,
     backfilling: legs.some(l => l.backfillComplete === false),
   };
 }

@@ -51,7 +51,9 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   });
   await page.route('**/api/monitor/perpetual/funding-history', route => {
     calls.push(route.request().postDataJSON());
-    return route.fulfill({ json: fundingReport(calls.length > 1) });
+    if (calls.length === 2) return route.fulfill({ status: 503, json: { message: '采集暂不可用' } });
+    if (calls.length === 5) return route.fulfill({ status: 409, json: { message: '合约身份已变化' } });
+    return route.fulfill({ json: fundingReport(calls.length === 4) });
   });
 
   await page.goto(site.origin + '/#/crossex/detail');
@@ -74,9 +76,20 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   assert.equal(await days.count(), 0);
   await qty.fill('10');
   await days.waitFor();
-  await panel.getByRole('button', { name: '刷新历史' }).click();
+  const refresh = panel.getByRole('button', { name: '刷新历史' });
+  await refresh.click();
+  await panel.getByText(/采集暂不可用.*历史已过期/).waitFor();
+  assert.equal(await days.count(), 0);
+  assert.equal(await panel.locator('.svg-plot').count(), 1);
+  await refresh.click();
+  await qty.fill('10');
+  await days.filter({ hasText: '约 2.00 天' }).waitFor();
+  await refresh.click();
   await panel.getByText(/历史已过期/).waitFor();
   assert.equal(await days.count(), 0);
-  assert.equal(calls.length, 2);
+  await refresh.click();
+  await panel.getByText(/合约身份已变化/).waitFor();
+  assert.equal(await panel.locator('.svg-plot').count(), 0);
+  assert.equal(calls.length, 5);
   assert.equal(orders.length, 0);
 });

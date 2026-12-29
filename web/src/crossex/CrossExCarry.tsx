@@ -1,7 +1,8 @@
 import { memo, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { baseCoinOf } from '../../../src/crossex/pair.ts';
 import type { PairConfig, State } from '../../../src/crossex/types.ts';
-import { api } from '../api.ts';
+import { api, ApiError } from '../api.ts';
+import { readAccessDenied } from '../live-resource.ts';
 import { Callout } from '../StateViews.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
@@ -14,7 +15,8 @@ import type { CrossExVM } from './use-crossex.ts';
 import './crossex-carry.css';
 
 const path = '/api/monitor/perpetual/funding-history';
-const clearOnError = () => true;
+const clearOnError = (error: unknown) => readAccessDenied(error) ||
+  error instanceof ApiError && (error.status === 400 || error.status === 409);
 const percent = (n?: number | null) => n == null ? '—' : formatDecimal(n, 5, { signed: true }) + '%';
 const utc = (time: number) => new Date(time).toISOString().slice(0, 19).replace('T', ' ');
 const usd = (v: { toFixed(): string }) => formatDecimal(v.toFixed(), 5);
@@ -80,14 +82,16 @@ function History({ vm, state, onExpired, scope, requestKey }: Props & { scope: s
   const { data, error, refresh, status } = useLiveResource(path + scope, { read, intervalMs: interval, clearOnError, onExpired });
   const pending = typeof data === 'string' ? data.startsWith('正在采集') : data?.backfilling;
   const now = Math.max(vm.now, Date.now() + clock.current);
-  const stale = !!data && typeof data !== 'string' && (now > data.freshUntil || data.month.status === 'stale');
+  const stale = !!data && typeof data !== 'string' && now > data.freshUntil;
   useEffect(() => {
-    setIntervalMs(error ? null : pending ? 5000 : stale || typeof data === 'string' ? 60_000 : 300_000);
+    setIntervalMs(error ? (clearOnError(error) ? null : 60_000) : pending ? 5000 : stale || typeof data === 'string' ? 60_000 : 300_000);
   }, [error, pending, stale, data]);
-  const warning = status === 'offline' ? '当前离线' : error?.message || (typeof data === 'string' ? data :
-    data && data.end > now ? '历史截止时间超前，等待重新核对' : null);
-  if (!data || typeof data === 'string' || warning) return <Callout role="status" tone={warning && !pending ? 'warning' : 'info'}
-    action={warning ? { label: '重试', onClick: () => void refresh() } : undefined}>{warning || '正在读取历史结算…'}</Callout>;
+  const failure = status === 'offline' ? '当前离线' : error?.message;
+  if (!data || typeof data === 'string' || data.end > now) {
+    const warning = failure || (typeof data === 'string' ? data : data ? '历史截止时间超前，等待重新核对' : null);
+    return <Callout role="status" tone={warning && !pending ? 'warning' : 'info'}
+      action={warning ? { label: '重试', onClick: () => void refresh() } : undefined}>{warning || '正在读取历史结算…'}</Callout>;
+  }
   const { month } = data;
   const complete = month.status === 'ready' && month.validDays === 30;
   const stats = [
@@ -101,7 +105,7 @@ function History({ vm, state, onExpired, scope, requestKey }: Props & { scope: s
       <small>等单腿名义 · 空收减多付 · 截至 {utc(data.end)} UTC</small>
       <button type="button" className="button secondary" disabled={status === 'loading'} onClick={() => void refresh()}>刷新历史</button>
     </div>
-    {stale && <strong className="cx-warn" role="status">历史已过期，仅展示上次记录，暂停回本试算。</strong>}
+    {(stale || failure) && <strong className="cx-warn" role="status">{failure && failure + ' · '}历史已过期，仅展示上次记录，暂停回本试算。</strong>}
     <dl className="cx-carry-stats">{stats.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
     <div className="cx-line">
       <b>累计净费差 · {month.validDays === 30 ? '逐期结算' : '按完整日分段'}</b>
@@ -109,7 +113,7 @@ function History({ vm, state, onExpired, scope, requestKey }: Props & { scope: s
     </div>
     {month.validDays < 30 && <small className="cx-warn">{month.reason}。缺日断线，各段从零起算。</small>}
     <CarryPlot data={data} />
-    {!stale && <Payback pair={vm.activePair} state={state} mean={complete ? month.meanDayPercent : null}
+    {!stale && !failure && <Payback pair={vm.activePair} state={state} mean={complete ? month.meanDayPercent : null}
       waiting={vm.unavailable || status !== 'ready'} />}
   </>;
 }

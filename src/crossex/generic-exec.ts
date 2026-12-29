@@ -5,7 +5,8 @@ import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orde
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { cleanMakerReport, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, pushedOrder, ReadFailure } from './client.ts';
+import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
+import { InvalidOpenProtection } from './market.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -73,6 +74,125 @@ const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
 const GENERIC_REPOST_MS = 500;
 export const MAX_GENERIC_REPRICES = 8;
+const STRICT_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
+const STRICT_NONNEG = /^\d{1,30}(?:\.\d{1,36})?$/;
+const STRICT_STAMP = /^\d{13}$/;
+
+// Only a complete, fresh, unchanged position push for one of this pair's two
+// legs can be ignored while resting. Any missing, malformed, changed or foreign
+// frame fails closed and triggers cancellation + full account verification.
+function isHarmlessGenericPositionPush(
+  data: Record<string, unknown>,
+  account: Account,
+  pair: PairConfig,
+  ownedMap: Readonly<Record<string, string>>,
+  uid: string | undefined,
+  now: number,
+): boolean {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
+  if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
+  if (typeof data.symbol !== 'string') return false;
+  const leg = data.symbol === pair.legA.symbol ? pair.legA : data.symbol === pair.legB.symbol ? pair.legB : undefined;
+  if (!leg) return false;
+  if (data.exchange_type != null && data.exchange_type !== leg.venue) return false;
+  if (data.business_type != null && data.business_type !== 'FUTURE') return false;
+  if (data.margin_mode !== 'CROSS' || data.position_side !== 'NONE') return false;
+  if (data.position_mode != null && data.position_mode !== 'SINGLE') return false;
+  if (data.isolated_margin != null && (typeof data.isolated_margin !== 'string' ||
+      !STRICT_DECIMAL.test(data.isolated_margin) || !new D(data.isolated_margin).isZero())) return false;
+  const expectedLev = accountLevFor(account, leg.symbol);
+  if (!expectedLev || typeof data.leverage !== 'string' || !STRICT_NONNEG.test(data.leverage) ||
+      !new D(data.leverage).eq(expectedLev)) return false;
+  if (typeof data.max_leverage !== 'string' || !STRICT_NONNEG.test(data.max_leverage)) return false;
+  const maxLev = new D(data.max_leverage);
+  if (maxLev.lt(expectedLev)) return false;
+  const knownMaxLev = accountMaxLevFor(account, leg.symbol);
+  if (knownMaxLev === null || (knownMaxLev !== undefined && maxLev.lt(knownMaxLev))) return false;
+  if (typeof data.position_qty !== 'string' || !STRICT_DECIMAL.test(data.position_qty)) return false;
+  const qty = new D(data.position_qty);
+  if (!qty.eq(ownedMap[leg.symbol] ?? '0')) return false;
+  if (typeof data.update_time !== 'string' || !STRICT_STAMP.test(data.update_time)) return false;
+  if (typeof data.create_time !== 'string' || !STRICT_STAMP.test(data.create_time)) return false;
+  const updateAt = Number(data.update_time), createdAt = Number(data.create_time);
+  if (createdAt > updateAt || updateAt > now + 1000 || now - updateAt >= 6000) return false;
+  if (qty.isZero()) {
+    return typeof data.position_value === 'string' && STRICT_DECIMAL.test(data.position_value) &&
+      new D(data.position_value).isZero();
+  }
+  const idPair = makerBase(account)?.positionsBySymbol[leg.symbol];
+  return Boolean(idPair?.[0] && idPair?.[1]) && typeof data.position_id === 'string' &&
+    data.position_id === idPair![0] && data.create_time === idPair![1];
+}
+
+function isHarmlessGenericAssetPush(
+  data: Record<string, unknown>,
+  account: Account,
+  pair: PairConfig,
+  requiredMargin: string | null | undefined,
+  uid: string | undefined,
+): boolean {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
+  if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
+  const meta = makerBase(account);
+  if (data.coin === 'USDT') {
+    if (data.exchange_type != null && data.exchange_type !== 'CROSSEX') return false;
+    if (pooledRow(data) || primaryAssetLimits(data).conflicts.length) return false;
+    if (data.price != null && (typeof data.price !== 'string' || !STRICT_NONNEG.test(data.price) || !new D(data.price).eq(1))) {
+      return false;
+    }
+    if (typeof data.available_balance !== 'string' || !STRICT_NONNEG.test(data.available_balance)) return false;
+    const rawUsdtAvail = meta?.assets.get('CROSSEX/USDT')?.available;
+    if (!rawUsdtAvail && Object.keys(account.peerPositionsBySymbol ?? {}).length > 0) return false;
+    // Preserve other portfolio groups' reserved margin debit when checking raw WS USDT balance.
+    const debitOffset = rawUsdtAvail !== undefined ? D.max(0, new D(rawUsdtAvail).minus(account.available)) : new D(0);
+    const effectiveAvail = new D(data.available_balance).minus(debitOffset);
+    const need = new D(requiredMargin ?? 0);
+    if (effectiveAvail.lte(0) || effectiveAvail.lt(need)) return false;
+    if (data.equity != null) {
+      if (typeof data.equity !== 'string' || !STRICT_DECIMAL.test(data.equity)) return false;
+      const equity = new D(data.equity);
+      if (equity.lte(0)) return false;
+      if (data.futures_initial_margin != null) {
+        if (typeof data.futures_initial_margin !== 'string' || !STRICT_NONNEG.test(data.futures_initial_margin)) return false;
+        const free = equity.minus(data.futures_initial_margin).minus(debitOffset);
+        if (free.lte(0) || free.lt(need)) return false;
+      }
+      if (data.futures_maintenance_margin != null) {
+        if (typeof data.futures_maintenance_margin !== 'string' || !STRICT_NONNEG.test(data.futures_maintenance_margin)) return false;
+        if (equity.lte(data.futures_maintenance_margin)) return false;
+      }
+    }
+    return true;
+  }
+  if (typeof data.coin !== 'string') return false;
+  if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
+  if (!meta?.singleUsdt) return false;
+  return inspectAuxiliary(data, uid) === undefined;
+}
+
+function isHarmlessSettledOrderEcho(
+  data: Record<string, unknown>,
+  job: Job,
+  uid: string | undefined,
+  now: number,
+): boolean {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || data.user_id !== uid) return false;
+  if (typeof data.order_id !== 'string' || !data.order_id) return false;
+  const prior = job.lastOrders.find(o => o.terminal && o.id === data.order_id &&
+    (data.text == null || data.text === o.text) &&
+    (data.client_order_id == null || data.client_order_id === '' || data.client_order_id === o.text));
+  if (!prior || prior.filled !== '0' || prior.status !== 'CANCELLED') return false;
+  if (data.symbol !== intentSymbol(prior) || data.side !== prior.side) return false;
+  try {
+    const watch = { uid, intent: prior, orderId: prior.id, record() {} };
+    const pushed = pushedOrder(data, watch);
+    return cleanMakerReport(pushed) && pushed.terminal && pushed.status === 'CANCELLED' &&
+      pushed.filled === '0' && pushed.average === null && pushed.at <= prior.at &&
+      pushed.at <= now + 1000 && now - pushed.at < 6000;
+  } catch {
+    return false;
+  }
+}
 
 // Written with the first intent. The starting positions and confirmed fills
 // are independent of the display tail and survive lost replies and restarts.
@@ -259,6 +379,7 @@ async function resolvePendingOrder(
   opts?: {
     waitMs?: number;
     cancelBy?: number;
+    refreshCancelBy?: () => Promise<number | null>;
     cancelNow?: boolean;
     repricing?: () => boolean;
     shouldStop?: () => boolean;
@@ -310,14 +431,28 @@ async function resolvePendingOrder(
   };
   if (waitMs > 0) {
     const from = !opts?.cancelNow && (book.state.job?.hedgeCheck || runtime.link) ? book.state.pendingAt ?? now() : now();
-    const deadline = Math.min(from + waitMs, opts?.cancelBy ?? Infinity);
+    const hardDeadline = from + waitMs;
+    let liveCancelBy = opts?.cancelBy ?? Infinity;
+    const currentDeadline = () => Math.min(hardDeadline, liveCancelBy);
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
+    let nextRefreshAt = 0;
     let resting: Order | undefined;
     const korea = book.state.job && koreaPair(resolvePair(book.state.job.plan));
     const streamed = korea || !!runtime.link;
     while (true) {
+      if (opts?.refreshCancelBy && liveCancelBy < hardDeadline && resting && !cancelAttempts &&
+          !book.evidence.pendingPositive && !book.evidence.pendingIdentityConflict && !book.evidence.pendingConflict &&
+          !opts?.cancelNow && !runtime.stopping() && !opts?.shouldStop?.() && !book.state.job?.stopRequested &&
+          book.state.job?.status === 'running' && canExpedite() && now() >= liveCancelBy - 2000 && now() >= nextRefreshAt) {
+        nextRefreshAt = now() + 1000;
+        const extended = await opts.refreshCancelBy();
+        if (extended !== null && extended > liveCancelBy) {
+          liveCancelBy = Math.min(extended, hardDeadline);
+        }
+      }
+      const deadline = currentDeadline();
       // 成交推送可能领先查询。仅按已绑定的原号撤余，仍等终态核账后才对冲。
       const known = book.evidence.pendingId;
       // A clean full fill needs a lookup before a redundant cancellation.
@@ -468,7 +603,7 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; cancelBy?: number; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
+  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: () => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
     reduction?: boolean; repricing?: () => boolean },
 ): Promise<Order> {
@@ -616,6 +751,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     let initialLink: Runtime['link'];
     let initialVersion: number | undefined;
+    const prePushes: Array<{ channel: string; data: Record<string, unknown>; at: number }> = [];
+    let preLost = false;
+    let preOverflow = false;
     let api: CrossExClient;
     let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
     let account: Account;
@@ -625,6 +763,20 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         await runtime.prepareMaker?.();
         initialLink = runtime.link;
         initialVersion = initialLink?.version;
+        // Buffer private WS pushes during readBatchInputs so harmless routine
+        // position/asset ticks do not bump link.version and false-pause the batch.
+        if (initialLink && !initialLink.notify) {
+          const capturedLink = initialLink;
+          capturedLink.notify = (channel, data, at) => {
+            if (prePushes.length >= 64) { preOverflow = true; return; }
+            prePushes.push({ channel, data, at });
+          };
+          capturedLink.lost = () => { preLost = true; };
+          detach = () => {
+            if (capturedLink.notify) capturedLink.notify = undefined;
+            if (capturedLink.lost) capturedLink.lost = undefined;
+          };
+        }
       }
       api = client();
       [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)), book.state);
@@ -794,11 +946,34 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       text: makerMode ? `cx-${job.plan.mode === 'rpi' ? 'r' : 'm'}-${batchId}` : `cx-f-${batchId}`,
     };
 
-    let reprice = false, streamLost = false;
+    let reprice = false, streamLost = preLost;
+    let currentAccount = account;
+    let currentPricing = pricing;
+    let liveCancelBy = opening && (korea ? plan.korea : (makerMode && !plan.dividendMandate ? runtime.link : undefined))
+      ? pricing.expiresAt : Infinity;
     // 任一腿主盘授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
     const mainRevoked = () => makerMode && [freshMarket.gate, freshMarket.short].some(q =>
       q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional && market.isBookCurrent?.(q) === false);
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
+    if (link && (preOverflow || prePushes.length > 0)) {
+      const uid = book.state.binding?.uid;
+      const pushNow = now();
+      const preDirty = preOverflow || prePushes.some(({ channel, data }) => {
+        if (channel === 'position') {
+          return !isHarmlessGenericPositionPush(data, currentAccount, pair, ownedMap, uid, pushNow);
+        }
+        if (channel === 'asset') {
+          return opening
+            ? !isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
+            : (data.attribute === 'ADL' || !cleanMakerFields(data));
+        }
+        if (channel === 'order') {
+          return !isHarmlessSettledOrderEcho(data, job, uid, pushNow);
+        }
+        return true;
+      });
+      if (preDirty) link.version++;
+    }
     const observing = () => !streamLost && !!link && link === runtime.link && link.ws.alive &&
       link.job === jobId && link.binding === book.state.bindingVersion && link.ws.uid === book.state.binding?.uid &&
       link.version === initialVersion;
@@ -815,11 +990,17 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (!book.state.job.pending) return;
         const pending = book.state.job.pending;
         if (channel === 'position' || channel === 'asset') {
-          if (pending.text === intentFirst.text && (channel === 'position' || (opening &&
-              (typeof data.available_balance !== 'string' || !/^[0-9]+(?:\.[0-9]+)?$/.test(data.available_balance) ||
-              new D(data.available_balance).lt(pricing.requiredMargin ?? 0))))) {
-            reprice = true;
-            wakePending();
+          if (pending.text === intentFirst.text) {
+            const uid = book.state.binding?.uid;
+            const harmless = channel === 'position'
+              ? isHarmlessGenericPositionPush(data, currentAccount, pair, ownedMap, uid, now())
+              : opening
+                ? isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
+                : (data.attribute !== 'ADL' && cleanMakerFields(data));
+            if (!harmless) {
+              reprice = true;
+              wakePending();
+            }
           }
           return;
         }
@@ -854,7 +1035,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (!korea) {
           // The quote may be clamped by the opposite leg's spread target.
           // Recompute that bound instead of blindly chasing the raw top.
-          const current = computePairPricing(snap, plan, account, ownedMap, now(), job.done);
+          const current = computePairPricing(snap, plan, currentAccount, ownedMap, now(), job.done);
           const limit = makerLeg === 'A' ? current.gateLimit : current.shortLimit;
           if (current.errors.length || current.waitForSpread || !limit || !new D(limit).eq(firstLimit)) {
             reprice = true;
@@ -868,6 +1049,110 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       });
       detach = () => { unsubscribe(); link.notify = undefined; link.lost = undefined; };
     }
+    const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
+      ? async (): Promise<number | null> => {
+        if (!live() || reprice || notRunning() || mainRevoked() ||
+            book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
+            book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
+          return null;
+        }
+        let ok: boolean;
+        let nextAcc: Account;
+        try {
+          [ok, nextAcc] = await Promise.all([
+            link.prices.refreshProtection(market, plan),
+            api.account(undefined, openReadCheck(runtime)),
+          ]);
+        } catch (error) {
+          if (error instanceof InvalidOpenProtection || error instanceof AccountDataError || error instanceof ContractError) {
+            reprice = true;
+            wakePending();
+          }
+          return null;
+        }
+        if (!ok || !live() || reprice || notRunning() || mainRevoked() ||
+            book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
+            book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
+          return null;
+        }
+        const t = now();
+        if (nextAcc.uid !== book.state.binding?.uid || nextAcc.openBlocked ||
+            !Number.isSafeInteger(nextAcc.at) || t - nextAcc.at < 0 || t - nextAcc.at >= 6000) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        // 挂单已离场（成交或撤单）时不延长有效期也不抢发多余撤单，直接交给紧随其后的 lookup 读取终态。
+        if (nextAcc.openOrders.length === 0) return null;
+        if (!sameSymbolPositions(nextAcc, ownedMap) || nextAcc.positionVersion !== currentAccount.positionVersion) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        if (!completeOpenOrderList(nextAcc.openOrders)) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        const own = nextAcc.openOrders.length === 1 ? nextAcc.openOrders[0]! : undefined;
+        const sameOwn = Boolean(
+          own && book.evidence.pendingId && own.id === book.evidence.pendingId &&
+          own.text === intentFirst.text && intentSymbol(own) === firstLeg.symbol && own.venue === firstLeg.venue &&
+          own.side === intentFirst.side && own.tif === intentFirst.tif && own.reduceOnly === intentFirst.reduceOnly &&
+          (own.orderType ?? 'LIMIT') === 'LIMIT' && new D(own.price).eq(intentFirst.price) &&
+          new D(own.qty).eq(intentFirst.qty) && own.filled === '0' && own.average === null &&
+          !own.rejection && !own.rejectionCode && !own.terminal && ['NEW', 'OPEN'].includes(own.status),
+        );
+        if (!sameOwn) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        const cleanAcc: Account = { ...nextAcc, openOrders: [] };
+        try {
+          projectAccountEvidence(nextAcc, cleanAcc);
+          requireJobWindow(book.state.job!, t);
+          requirePlan(book.state, cleanAcc, plan, t, job.done, job.startOwned ?? '0');
+        } catch {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        if (accountMaxLevFor(cleanAcc, legA.symbol) === null || accountMaxLevFor(cleanAcc, legB.symbol) === null) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        const nextSnap = link.prices.snapshot(plan);
+        if (!nextSnap) return null;
+        if (market.isBookCurrent?.(nextSnap.gate) === false || market.isBookCurrent?.(nextSnap.short) === false) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        const nextPricing = computePairPricing(nextSnap, plan, cleanAcc, ownedMap, t, job.done);
+        const nextLimit = makerLeg === 'A' ? nextPricing.gateLimit : nextPricing.shortLimit;
+        if (nextPricing.errors.length || nextPricing.waitForSpread || !nextLimit ||
+            !new D(nextLimit).eq(firstLimit) || nextPricing.next !== pricing.next ||
+            nextPricing.nextB !== pricing.nextB) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        try {
+          runtime.priceRisk?.(nextPricing, nextSnap, cleanAcc);
+        } catch {
+          reprice = true;
+          wakePending();
+          return null;
+        }
+        if (nextPricing.expiresAt <= liveCancelBy) return null;
+        currentAccount = cleanAcc;
+        currentPricing = nextPricing;
+        liveCancelBy = nextPricing.expiresAt;
+        return nextPricing.expiresAt;
+      }
+      : undefined;
     if (korea && closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) {
       book.update(s => { s.job!.exitTriggered = true; });
     }
@@ -898,8 +1183,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         } : undefined,
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
         cancelBy: opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
+        refreshCancelBy,
         repricing: () => {
-          if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= pricing.expiresAt) reprice = true;
+          if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= liveCancelBy) reprice = true;
           return reprice;
         },
         firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
@@ -1546,7 +1832,50 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const canAutoCancel = isMakerTif(book.state.job.pending.tif)
       && !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict;
-    const order = await resolvePendingOrder(runtime, api, canAutoCancel ? { waitMs: 5000, cancelNow: true } : undefined);
+    const jobId = book.state.job.id;
+    const pendingText = book.state.job.pending.text;
+    const link = runtime.link && !runtime.link.notify && runtime.link.ws.alive &&
+      runtime.link.job === jobId && runtime.link.binding === book.state.bindingVersion &&
+      runtime.link.ws.uid === book.state.binding?.uid && !book.state.job.plan.dividendMandate
+      ? runtime.link : undefined;
+    let streamLost = false;
+    let detach: (() => void) | undefined;
+    let events: OrderEvents | undefined;
+    if (link) {
+      const live = () => !streamLost && link === runtime.link && link.ws.alive &&
+        link.job === jobId && link.binding === book.state.bindingVersion &&
+        link.ws.uid === book.state.binding?.uid && book.state.job?.id === jobId &&
+        book.state.job?.pending?.text === pendingText;
+      events = { live };
+      link.notify = (channel, data) => {
+        if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
+        if (book.state.job.pending?.text !== pendingText) return;
+        if (channel !== 'usertrades' && channel !== 'order') return;
+        try { capturePush(book, data, channel === 'usertrades'); }
+        catch { streamLost = true; return; }
+        if (channel === 'order' && data.order_id === book.evidence.pendingId &&
+            events!.terminal?.text !== pendingText && live() && !book.evidence.pendingConflict) {
+          try {
+            const pushed = pushedOrder(data, watchEvidence(book)!);
+            if (pushed.terminal && cleanMakerReport(pushed) && book.state.pendingAt !== null &&
+                pushed.at >= book.state.pendingAt - 1000 && pushed.at <= now() + 1000 && now() - pushed.at < 6000) {
+              events!.terminal = pushed;
+              events!.wake?.();
+            }
+          } catch { /* Incomplete frames still count as evidence, never as fast confirmation. */ }
+        }
+      };
+      link.lost = () => { streamLost = true; };
+      detach = () => { link.notify = undefined; link.lost = undefined; };
+    }
+    let order: Order;
+    try {
+      order = await resolvePendingOrder(runtime, api, canAutoCancel
+        ? { waitMs: 5000, cancelNow: true, events }
+        : events ? { events } : undefined);
+    } finally {
+      detach?.();
+    }
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;

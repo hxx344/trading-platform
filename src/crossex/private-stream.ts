@@ -30,7 +30,7 @@ export interface PrivateSocket {
   close(): void;
   // undefined is the ONLY safe fallback. Once send is entered even a synchronous
   // error is ambiguous. A timeout retires this connection before reconciliation.
-  request(channel: 'place_order' | 'cancel_order', payload: Row | string, guard: () => void): Promise<Row> | undefined;
+  request(channel: 'place_order' | 'cancel_order', payload: Row | string, guard: () => void, timeoutMs?: number): Promise<Row> | undefined;
 }
 
 export async function subscribePrivate(credentials: Credentials, uid: string, symbols: string[],
@@ -71,13 +71,14 @@ export function openPrivate({ key, secret }: Credentials, uid: string, symbols: 
       uid, close,
       get alive() { return ready && !closed && ws.readyState === 1; },
       get failure() { return failure; },
-      request(channel, payload, guard) {
+      request(channel, payload, guard, timeoutMs = 750) {
         if (trading !== true || !session.alive || ws.bufferedAmount > 0) return;
+        const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 750;
         const request_id = randomUUID();
         const frame = JSON.stringify({ time: seconds(), event: 'api', channel, request_id, payload });
         guard();
         return new Promise<Row>((accept, refuse) => {
-          const timer = setTimeout(() => fail('timeout'), 750);
+          const timer = setTimeout(() => fail('timeout'), waitMs);
           pending.set(request_id, { channel, finish(reply) {
             clearTimeout(timer);
             pending.delete(request_id);

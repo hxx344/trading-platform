@@ -1,5 +1,12 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## 通用双腿挂单降频与自动恢复提速（2026-12-30，R3，回滚版本 v0.414.1）
+
+- **用户可见行为**　通用双腿普通 Maker + IOC（含 `1000PEPE / PEPE` 等分批开平仓）在已有持仓或平静盘口期间，不再被无变化的例行持仓推送、零余额无关币种资产推送或 6 秒固定预发快照到期频繁撤单并打入「自动恢复中」；具备有效自动续跑授权的通用任务出现未决原单或零成交暂停时，由自动恢复链路统一按原号快速核清并在同轮复用已核实账户直接切回运行，不再落入「已核清委托（成交 0）→ 干等 2–300 秒 → 重复查账与重建 WS」的慢循环。跨所路由的私有 WS 写回执超时从 750ms 放宽至 1500ms（仍小于 2000ms 单腿查询上限），减少跨所抖动引发的误断链。
+- **影响面与待改文件**　修改 `src/crossex/{service,auto-resume,generic-exec,maker-market,private-stream,client}.ts` 及对应 `test/crossex-*` 隔离测试与审查记录。具体包括：（1）`service.ts` 区分普通调度与停机排空，普通调度下 `needsGenericPendingRecovery()` 不抢占持有有效 `autoResume` 的任务（停机 `drain` 保留原独立撤查语义），`retireIdleLink()` 在通用任务自动恢复期间保留健康 `runtime.link`，非自动恢复在途查单取消持锁 30 秒首轮硬钳并叠加 `readBackoff()`；（2）`auto-resume.ts` 将通用任务无残腿清态恢复对齐 `PENDING_DELAYS`（首轮 0ms，仍保留 40 次上限、300s 尾部退避、24h 期限与 429 退避）；（3）`generic-exec.ts` 与 `maker-market.ts` 为批前读账窗口与挂单等待期补齐严格全字段无害 `position`/`asset`/已结清零成回声过滤、非 Korea 通用开仓 Maker 的 `refreshProtection` + `api.account()` 原地保活刷新（仅在盘口、容量、杠杆、仓位身份、唯一本单挂单与额度全部一致时延长截止，且不超 `MAKER_TTL_MS`），并为 `reconcileGenericAccount` 接入存活 WS 的单次终态唤醒提示；（4）`private-stream.ts` 与 `client.ts` 对非 Gate 跨所写请求使用 1500ms WS 回执超时（Gate 保持 750ms）。不改账本表结构、API 与前端页面。
+- **失败路径与回滚版本**　推送不能替代 REST 终态，WS 终态仅每单至多唤醒一次 REST 原号复查。任一 `position`/`asset` 推送字段缺失、畸形、数量/杠杆/上限/持仓身份变化、逐仓、非本组外仓、共享合约冲突、ADL 或可用额/负债异常一律 fail-closed 立即撤单核仓。原地保活刷新遇外部挂单、仓位身份变化、余额/容量/盘口不符或主盘撤销立即撤单；读取瞬时失败或 429 限频时不延长截止，按原 6 秒兜底撤单。WS 断链、写超时、人工暂停/停止/急停/换绑、冲突或耗尽 40 次立即销毁连接并撤销自动恢复，绝不跨断链复用旧流。查无与回执不明仍置 `receipts.uncertain`，保留 `MAX_ATTEMPTS = 40`、`MAX_REDUCES = 3`、`TRIES_PER_STRATEGY = 3`、`HEDGE_MIN_MS = 3000`、`MAX_GENERIC_REPRICES = 8` 与同 `done` 防 ping-pong 退避收敛。回滚前暂停所有 CrossEx 任务，按原号核清在途委托、两腿实仓与残腿归属，备份账本后可直接回退至 [v0.414.1](https://github.com/hxx344/trading-platform/releases/tag/v0.414.1)，无需数据迁移。
+- **范围外事项**　不改前端页面/文案/交互、`web/` 构建、账本持久化结构、HTTP 接口、`open-retry.ts`、legacy Gate 主挂 KORU 执行器（`rpi.ts`/`execution.ts`）、除息专用路径、KORU/EWY 名义条件、ADL/调仓策略、用户配置的 `intervalSec` 与 `GENERIC_REPOST_MS = 500`；不连接真实账户或部署服务器。
+
 ## 页面字号与任务提示（2026-12-29，R2）
 
 组合、盘口、委托、任务、账户和历史共用四档字号。默认字号下，注释 12 px、正文 13 px、标题 15 px、关键数字 18 px，手机端关键数字 16 px。任务数量用千分位分隔，保留合约单位和小数精度。配比和价格沿用原口径。

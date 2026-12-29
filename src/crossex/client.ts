@@ -1905,10 +1905,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     payload: Row | string, watch?: EvidenceWatch) {
     if (!ws) return;
     check(ws.uid === uid && watch && watch.uid === uid && beforeSubmit);
-    const writing = ws.request(channel, payload, () => {
+    const guard = () => {
       try { check(beforeSubmit() === undefined); }
       catch { throw new OrderRejected('CrossEx 临发校验失效，委托未发送'); }
-    });
+    };
+    // Gate 本地路由维持 750ms；跨所代理（Binance/OKX/Bybit/HL/Lighter）容忍至 1500ms（仍小于 2000ms 单腿上限）。
+    const writing = watch.intent.venue === 'GATE'
+      ? ws.request(channel, payload, guard)
+      : ws.request(channel, payload, guard, 1500);
     if (!writing) return;
     return writing.then(reply => {
       const result = reply.result, data = reply.payload;

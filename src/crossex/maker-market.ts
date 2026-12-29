@@ -205,6 +205,30 @@ export function executionPrices(
       return !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
         Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500));
     },
+    // Refresh only protection metadata (rules, specs, opening capacity) in place
+    // while keeping independent live WS depth and mark streams intact.
+    async refreshProtection(feed: MarketFeed, plan: Plan): Promise<boolean> {
+      const opening = plan.action === 'open';
+      const pair = resolvePair(plan);
+      if (closed || isLegacyKoruPair(pair) || !feed.protectionPair || !protection ||
+          keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol) {
+        return false;
+      }
+      const ticket = ++generation;
+      isBookCurrent = feed.isBookCurrent;
+      connect();
+      const refreshed = await feed.protectionPair(pair, opening);
+      if (closed || ticket !== generation) return false;
+      if (refreshed.gate.capacityUnavailable || refreshed.short.capacityUnavailable) return false;
+      if (refreshed.gate.error || refreshed.short.error ||
+          (opening && (refreshed.gate.capacityError || refreshed.short.capacityError))) {
+        throw new InvalidOpenProtection('保护数据刷新返回异常，请核对合约和开仓限制');
+      }
+      checkProtection(refreshed.gate, protection.gate, pair.legA.symbol);
+      checkProtection(refreshed.short, protection.short, pair.legB.symbol);
+      protection = refreshed;
+      return true;
+    },
     latest(m: Market, plan: Plan) {
       const opening = plan.action === 'open';
       return { gate: latest(m.gate, opening), short: latest(m.short, opening) };

@@ -689,8 +689,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const recovering = job && autoResumeJob(book.state) && !matched(book.state.owned, job.plan.short) &&
       ((link.assetFeed && usesKoruOpenRecovery(job.plan) && splitKoruOpen(job.plan)) ||
         (link.closeFeed && closeRestoreGrant(job, bindingVersion)));
+    // Generic split Maker jobs keep a healthy WS across transient auto-resume
+    // checks so recovery can reuse live terminal pushes without cold reconnects.
+    const genericRecovering = Boolean(
+      job && !isLegacyExecution(job.plan) && autoResumeJob(book.state) &&
+      link.ws.alive && !job.pendingHedge,
+    );
     if (stopping || !job || job.id !== link.job || bindingVersion !== link.binding || blocked() ||
-        (!recovering && (job.status !== 'running' || job.pendingHedge || (!link.ws.alive && !usesKoruOpenRecovery(job.plan))))) {
+        (!recovering && !genericRecovering && (job.status !== 'running' || job.pendingHedge || (!link.ws.alive && !usesKoruOpenRecovery(job.plan))))) {
       link.close();
       runtime.link = undefined;
     }
@@ -2135,8 +2141,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             genericRecoveryAttempts = 0;
           } catch (error) { recordRecoveryFailure('双腿原号恢复核对', error); }
         }
-        const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, genericRecoveryAttempts - 1))));
-        nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
+        let clientBackoff = 0;
+        try { clientBackoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
+        const backoff = Math.min(30_000, 1000 * (2 ** Math.min(5, Math.max(0, genericRecoveryAttempts - 1))));
+        nextCheck = now() + Math.max(backoff, clientBackoff);
       } else if (adl.delay() === 0) {
         await adl.execute();
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
@@ -2303,7 +2311,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const pendingText = book.state.job?.pending?.text ?? '';
     return genericRecoveryText !== pendingText || genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS;
   }
-  function needsGenericPendingRecovery() {
+  function hasGenericPendingForDrain() {
     const job = book.state.job;
     const e = book.evidence;
     return Boolean(
@@ -2312,6 +2320,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       !e.pendingConflict && !e.pendingIdentityConflict &&
       hasGenericRecoveryBudget(),
     );
+  }
+  function needsGenericPendingRecovery() {
+    // 持有有效自动续跑授权的通用任务统一交由 runAutoResume 在同轮核清并续跑，
+    // 避免此处提前核零后置 paused 丢弃已核实账户并切入慢退避。
+    return hasGenericPendingForDrain() && !autoResumeJob(book.state);
   }
   function hasRebalanceRecoveryBudget() {
     const p = book.state.rebalance?.pending;
@@ -3277,7 +3290,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const drainRuntime: Runtime = pause ? runtime : { ...runtime, pause: realPause };
       if (needsLegacyRecovery() && !commanding && !working) {
         try { await acquireRecoveryLock(true); await recoverMaker(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
-      } else if (needsGenericPendingRecovery() && !commanding && !working) {
+      } else if (hasGenericPendingForDrain() && !commanding && !working) {
         try { await acquireRecoveryLock(true); await reconcileGenericPending(drainRuntime); } catch { /* Original IDs survive into the next lease. */ }
       } else if (needsRebalanceRecovery() && !commanding && !working) {
         try {

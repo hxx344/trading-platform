@@ -69,7 +69,8 @@ const used = (s: Ledger) => {
 };
 
 const delayMs = (s: Ledger, attempts: number) => {
-  const delays = hasResidual(s) ? URGENT_DELAYS : s.job?.pending || s.job?.ioc ? PENDING_DELAYS : DELAYS;
+  const delays = hasResidual(s) ? URGENT_DELAYS
+    : (s.job?.pending || s.job?.ioc || s.job?.autoResume?.generic) ? PENDING_DELAYS : DELAYS;
   return delays[Math.min(attempts, delays.length - 1)]! * 1000;
 };
 

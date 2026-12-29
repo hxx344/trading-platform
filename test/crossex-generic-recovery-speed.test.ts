@@ -1,0 +1,1208 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { createClient, ReadFailure } from '../src/crossex/client.ts';
+import { privateReads } from '../src/crossex/evidence.ts';
+import type { Runtime } from '../src/crossex/execution.ts';
+import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
+import { D } from '../src/crossex/guards.ts';
+import { flat, openLedger } from '../src/crossex/ledger.ts';
+import { executionPrices } from '../src/crossex/maker-market.ts';
+import { connectMaker } from '../src/crossex/maker-state.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
+import { portfolioClient } from '../src/crossex/portfolio-account.ts';
+import { openPrivate } from '../src/crossex/private-stream.ts';
+import { openCrossEx } from '../src/crossex/service.ts';
+import type { Account, CrossExClient, Job, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
+
+type Row = Record<string, unknown>;
+
+const UID = '456789';
+const CREDS = { key: 'k-0123456789', secret: 's-0123456789' };
+const PEPE_PAIR: PairConfig = {
+  id: 'bn-1000pepe-okx-pepe',
+  ratioMode: 'qty',
+  ratio: '1000',
+  legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+  legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
+};
+const SYM_A = PEPE_PAIR.legA.symbol;
+const SYM_B = PEPE_PAIR.legB.symbol;
+
+class FakeSocket {
+  readyState = 1;
+  bufferedAmount = 0;
+  onopen: (() => void) | null = null;
+  onclose: ((event?: { code?: number }) => void) | null = null;
+  onerror: ((event?: unknown) => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  sent: string[] = [];
+  onSend?: (data: string) => void;
+  send(data: string) {
+    this.sent.push(data);
+    this.onSend?.(data);
+  }
+  push(row: object | string) {
+    this.onmessage?.({ data: typeof row === 'string' ? row : JSON.stringify(row) });
+  }
+  close(code = 1000) {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
+}
+
+function pepeQuote(leg: LegSpec, at: number, opts?: {
+  bid?: string;
+  ask?: string;
+  mark?: string;
+  capacity?: string | null;
+  capacityError?: string | null;
+  capacityUnavailable?: boolean;
+  error?: string | null;
+  tick?: string;
+  step?: string;
+}): Quote {
+  const isA = leg.symbol === SYM_A;
+  const bid = opts?.bid ?? (isA ? '0.010000' : '0.000010010');
+  const ask = opts?.ask ?? (isA ? '0.010001' : '0.000010011');
+  const mark = opts?.mark ?? bid;
+  const size = isA ? '500000' : '500000000';
+  return {
+    venue: leg.venue,
+    symbol: leg.symbol,
+    at,
+    mark,
+    markAt: at,
+    bid,
+    ask,
+    bids: [[bid, size]],
+    asks: [[ask, size]],
+    funding: null,
+    nextFunding: null,
+    ruleAt: at,
+    capacityAt: at,
+    capacity: opts && 'capacity' in opts ? opts.capacity! : '500000',
+    capacityError: opts?.capacityError ?? null,
+    ...(opts?.capacityUnavailable ? { capacityUnavailable: true } : {}),
+    ...(!isA ? { bookSpec: { at, value: '1', decimalSize: false } } : {}),
+    error: opts?.error ?? null,
+    rule: {
+      tick: opts?.tick ?? (isA ? '0.000001' : '0.000000001'),
+      min: isA ? '1' : '1000',
+      step: opts?.step ?? (isA ? '1' : '1000'),
+      minNotional: '5',
+      maxLimit: isA ? '1000000' : '1000000000',
+      maxMarket: isA ? '1000000' : '1000000000',
+      defaultLeverage: '5',
+      supportRpi: false,
+      tiers: [{ min: '0', max: '10000000', leverage: '20', maintenance: '0.01', deduction: '0' }],
+    },
+  };
+}
+
+function makePepePlan(overrides: Partial<Job['plan']> = {}): Job['plan'] {
+  return {
+    pair: PEPE_PAIR,
+    mode: 'maker',
+    action: 'open',
+    short: 'OKX',
+    qty: '100000',
+    slice: '10000',
+    intervalSec: 1,
+    spreadBps: '-20',
+    slippageBps: '30',
+    capital: '150000',
+    gateLeverage: '5',
+    shortLeverage: '5',
+    legALeverage: '5',
+    legBLeverage: '5',
+    feeBps: '5',
+    dividend: '0',
+    ...overrides,
+  };
+}
+
+function makeRealPepeHarness(t: TestContext, opts?: {
+  ownedA?: string;
+  ownedB?: string;
+  done?: string;
+  available?: string;
+  portfolioDebit?: string;
+  planOverrides?: Partial<Job['plan']>;
+}) {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-speed-'));
+  const now = () => Date.now();
+  const created = String(now() - 30_000);
+  const ownedA = opts?.ownedA ?? '40330';
+  const ownedB = opts?.ownedB ?? '-40330000';
+  const done = opts?.done ?? '40330';
+  const qtyBySym: Record<string, string> = { [SYM_A]: ownedA, [SYM_B]: ownedB };
+  const posIdBySym: Record<string, string> = { [SYM_A]: '7001', [SYM_B]: '7002' };
+  const posCreatedBySym: Record<string, string> = { [SYM_A]: created, [SYM_B]: created };
+  const orders: Array<Row & { order_id: string; text: string; symbol: string; side: string; qty: string; price: string; state: string; executed_qty: string; executed_avg_price: string; update_time: string }> = [];
+  const state = {
+    available: opts?.available ?? '50000',
+    equity: '60000',
+    initialMargin: '1000',
+    maintenanceMargin: '200',
+    leverageA: '5',
+    leverageB: '5',
+    maxLevA: '20',
+    maxLevB: '20',
+    openBlocked: false,
+    extraOpenOrders: [] as Row[],
+    extraAssets: [] as Row[],
+    cancelCalls: 0,
+    placeCalls: 0,
+    accountCalls: 0,
+    protectionCalls: 0,
+    readBackoffMs: 0,
+    hideOrders: false,
+    accountError: null as Error | null,
+    protectionError: null as Error | null,
+    protectionCapacity: '500000' as string | null,
+    protectionCapacityError: null as string | null,
+    protectionCapacityUnavailable: false,
+    quoteBidA: '0.010000',
+    quoteAskA: '0.010001',
+    quoteBidB: '0.000010010',
+    quoteAskB: '0.000010011',
+    onPlaceOrder: (_o: (typeof orders)[number]) => {},
+    onAccountRead: () => {},
+    onCancelOrder: (o: (typeof orders)[number]) => {
+      o.state = 'CANCELLED';
+      o.update_time = String(now());
+    },
+  };
+
+  let privateWs!: FakeSocket;
+  let publicWs!: FakeSocket;
+  const pushPrivate = (channel: string, payload: object) => {
+    privateWs.push({ channel, event: 'subscribe', time_ms: now(), result: { code: '100000' }, payload });
+  };
+  const publishPublic = (at = now()) => {
+    publicWs.push({
+      event: 'update', channel: 'order_book_20',
+      result: { s: SYM_A, ts: at, b: [[state.quoteBidA, '500000']], a: [[state.quoteAskA, '500000']] },
+    });
+    publicWs.push({ event: 'update', channel: 'mark_price', time_ms: at, result: { s: SYM_A, mp: state.quoteBidA } });
+    publicWs.push({
+      event: 'update', channel: 'order_book_5',
+      result: { s: SYM_B, ts: at, b: [[state.quoteBidB, '500000000']], a: [[state.quoteAskB, '500000000']] },
+    });
+    publicWs.push({ event: 'update', channel: 'mark_price', time_ms: at, result: { s: SYM_B, mp: state.quoteBidB } });
+  };
+
+  const positionFrame = (sym: string, overrides: Row = {}): Row => ({
+    user_id: UID,
+    symbol: sym,
+    exchange_type: sym === SYM_A ? 'BINANCE' : 'OKX',
+    business_type: 'FUTURE',
+    position_id: posIdBySym[sym],
+    position_side: 'NONE',
+    position_mode: 'SINGLE',
+    position_qty: qtyBySym[sym],
+    position_value: new D(qtyBySym[sym] ?? '0').abs().times(sym === SYM_A ? state.quoteBidA : state.quoteBidB).toFixed(),
+    margin_mode: 'CROSS',
+    isolated_margin: '0',
+    leverage: sym === SYM_A ? state.leverageA : state.leverageB,
+    max_leverage: sym === SYM_A ? state.maxLevA : state.maxLevB,
+    create_time: posCreatedBySym[sym],
+    update_time: String(now()),
+    ...overrides,
+  });
+
+  const usdtAssetFrame = (overrides: Row = {}): Row => ({
+    user_id: UID,
+    coin: 'USDT',
+    exchange_type: 'CROSSEX',
+    price: '1',
+    equity: state.equity,
+    futures_initial_margin: state.initialMargin,
+    futures_maintenance_margin: state.maintenanceMargin,
+    borrowing_initial_margin: '0',
+    borrowing_maintenance_margin: '0',
+    available_balance: state.available,
+    liability: '0',
+    ...overrides,
+  });
+
+  const auxZeroAssetFrame = (coin: string, overrides: Row = {}): Row => ({
+    user_id: UID,
+    coin,
+    exchange_type: 'CROSSEX',
+    price: '10',
+    balance: '0',
+    upnl: '0',
+    equity: '0',
+    available_balance: '0',
+    borrowing_initial_margin: '0',
+    borrowing_maintenance_margin: '0',
+    ...overrides,
+  });
+
+  const fillOrder = (o: (typeof orders)[number], filled: string) => {
+    const prev = new D(o.executed_qty);
+    const delta = new D(filled).minus(prev).times(o.side === 'BUY' ? 1 : -1);
+    qtyBySym[o.symbol] = new D(qtyBySym[o.symbol] ?? '0').plus(delta).toFixed();
+    o.executed_qty = filled;
+    o.executed_avg_price = o.price;
+    o.state = new D(filled).eq(o.qty) ? 'FILLED' : 'PARTIALLY_FILLED';
+    o.update_time = String(now());
+  };
+
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const path = url.pathname.replace(/^.*\/crossex\//, '');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && path === 'accounts') {
+      state.accountCalls++;
+      state.onAccountRead();
+      if (state.accountError) throw state.accountError;
+      return json({
+        user_id: UID,
+        position_mode: 'SINGLE',
+        account_mode: 'CROSS_EXCHANGE',
+        margin_balance: state.equity,
+        initial_margin: state.initialMargin,
+        maintenance_margin: state.maintenanceMargin,
+        initial_margin_rate: state.openBlocked ? '0.9' : '20',
+        maintenance_margin_rate: '50',
+        available_margin: state.available,
+        assets: [usdtAssetFrame(), ...state.extraAssets],
+      });
+    }
+    if (method === 'GET' && path === 'positions') {
+      return json([positionFrame(SYM_A), positionFrame(SYM_B)]);
+    }
+    if (method === 'GET' && path === 'open_orders') {
+      const live = orders.filter(o => !['FILLED', 'CANCELLED', 'REJECT'].includes(o.state));
+      return json([...live, ...state.extraOpenOrders]);
+    }
+    if (method === 'GET' && path === 'positions/leverage') {
+      return json({
+        [SYM_A]: state.leverageA,
+        [SYM_B]: state.leverageB,
+        GATE_FUTURE_KORU_USDT: '5',
+        BINANCE_FUTURE_KORU_USDT: '5',
+        OKX_FUTURE_KORU_USDT: '5',
+      });
+    }
+    if (method === 'GET' && path.startsWith('orders/')) {
+      const key = decodeURIComponent(path.slice('orders/'.length));
+      if (state.hideOrders) return json({ label: 'ORDER_NOT_FOUND' }, 404);
+      const found = orders.find(o => o.order_id === key || o.text === key);
+      if (!found) return json({ label: 'ORDER_NOT_FOUND' }, 404);
+      return json({ ...found });
+    }
+    if (method === 'GET' && path === 'history_orders') {
+      if (state.hideOrders) return json([]);
+      const text = url.searchParams.get('text');
+      const orderId = url.searchParams.get('order_id');
+      const found = orders.filter(o => (!text || o.text === text) && (!orderId || o.order_id === orderId));
+      return json(found.map(o => ({ ...o })));
+    }
+    if (method === 'POST' && path === 'orders') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Row;
+      state.placeCalls++;
+      const order = {
+        ...body,
+        user_id: UID,
+        order_id: String(2249225362479870 + orders.length + 1),
+        text: String(body.text),
+        symbol: String(body.symbol),
+        side: String(body.side),
+        type: String(body.type ?? 'LIMIT'),
+        time_in_force: String(body.time_in_force ?? 'POC'),
+        exchange_type: String(body.symbol) === SYM_A ? 'BINANCE' : 'OKX',
+        business_type: 'FUTURE',
+        attribute: 'COMMON',
+        position_side: 'NONE',
+        position_mode: 'SINGLE',
+        reduce_only: String(body.reduce_only),
+        price: String(body.price),
+        qty: String(body.qty),
+        state: 'OPEN',
+        executed_qty: '0',
+        executed_avg_price: '0',
+        update_time: String(now()),
+      };
+      orders.push(order);
+      state.onPlaceOrder(order);
+      return json({ ...order });
+    }
+    if (method === 'DELETE' && path.startsWith('orders/')) {
+      const orderId = decodeURIComponent(path.slice('orders/'.length));
+      const found = orders.find(o => o.order_id === orderId);
+      state.cancelCalls++;
+      if (!found) return json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, 404);
+      state.onCancelOrder(found);
+      return json({ ...found });
+    }
+    return json({ label: 'UNEXPECTED_PATH', path }, 500);
+  };
+
+  const socketFactory = (url: string): WebSocket => {
+    const ws = new FakeSocket();
+    if (url.includes('/public')) {
+      publicWs = ws;
+      ws.onSend = raw => {
+        if (raw === 'ping') { ws.push('pong'); return; }
+        const msg = JSON.parse(raw) as Row;
+        if (msg.channel === 'mark_price') publishPublic();
+      };
+    } else {
+      privateWs = ws;
+      ws.onSend = raw => {
+        const msg = JSON.parse(raw) as Row;
+        const { event, channel, payload, request_id } = msg;
+        if (event === 'ping') { ws.push({ event, channel: 'crossex.pong' }); return; }
+        if (event === 'login') {
+          const sign = createHmac('sha512', CREDS.secret).update('channel=&event=login&time=' + String(msg.time)).digest('hex');
+          const p = payload as Row;
+          assert.equal(p.sign, sign);
+          ws.push({ event: 'login', result: { code: '100000' }, payload: { conn_id: 'c1', user_id: UID } });
+          return;
+        }
+        if (event === 'subscribe') {
+          ws.push({ event: 'subscribe', channel, result: { code: '100000' }, payload });
+          return;
+        }
+        if (event === 'api' && channel === 'place_order') {
+          const p = payload as Row;
+          state.placeCalls++;
+          const order = {
+            ...p,
+            user_id: UID,
+            order_id: String(2249225362479870 + orders.length + 1),
+            text: String(p.text),
+            symbol: String(p.symbol),
+            side: String(p.side),
+            type: String(p.type ?? 'LIMIT'),
+            time_in_force: String(p.time_in_force ?? 'POC'),
+            exchange_type: String(p.symbol) === SYM_A ? 'BINANCE' : 'OKX',
+            business_type: 'FUTURE',
+            attribute: 'COMMON',
+            position_side: 'NONE',
+            position_mode: 'SINGLE',
+            reduce_only: String(p.reduce_only),
+            price: String(p.price),
+            qty: String(p.qty),
+            state: 'OPEN',
+            executed_qty: '0',
+            executed_avg_price: '0',
+            update_time: String(now()),
+          };
+          orders.push(order);
+          state.onPlaceOrder(order);
+          ws.push({ time: msg.time, time_ms: now(), channel, event: 'api', request_id, result: { code: '100000' }, payload: { ...order } });
+          return;
+        }
+        if (event === 'api' && channel === 'cancel_order') {
+          const orderId = String(payload);
+          const found = orders.find(o => o.order_id === orderId)!;
+          state.cancelCalls++;
+          state.onCancelOrder(found);
+          ws.push({ time: msg.time, time_ms: now(), channel, event: 'api', request_id, result: { code: '100000' }, payload: { ...found } });
+        }
+      };
+    }
+    queueMicrotask(() => ws.onopen?.());
+    return ws as unknown as WebSocket;
+  };
+
+  const book = openLedger(dir, () => {}, undefined, now);
+  const plan = makePepePlan(opts?.planOverrides);
+  const t0 = now();
+  book.update(s => {
+    s.binding = { uid: UID, fingerprint: 'fp-pepe' };
+    s.activePair = PEPE_PAIR;
+    setOwnedSymbol(s, SYM_A, ownedA);
+    setOwnedSymbol(s, SYM_B, ownedB);
+    s.job = {
+      id: 'job-pepe',
+      status: 'running',
+      message: '',
+      done,
+      startOwned: '0',
+      batches: 4,
+      nextAt: t0,
+      createdAt: t0 - 60_000,
+      updatedAt: t0,
+      validUntil: t0 + 86_400_000,
+      pending: null,
+      lastOrders: [],
+      plan,
+    };
+    grantAutoResume(s.job);
+    s.job.autoResume!.continuousRepriceUntil = s.job.validUntil;
+  });
+
+  const makeApi = (guard?: () => void): CrossExClient => {
+    const raw = createClient(CREDS, fetchMock, guard, UID, socketFactory, () => [SYM_A, SYM_B]);
+    const wrapped: CrossExClient = {
+      ...raw,
+      readBackoff: () => state.readBackoffMs,
+      account: raw.account.bind(raw),
+      history: raw.history.bind(raw),
+      place: raw.place.bind(raw),
+      cancel: raw.cancel?.bind(raw),
+      lookup: raw.lookup.bind(raw),
+      proveMissing: raw.proveMissing.bind(raw),
+      setLeverage: raw.setLeverage.bind(raw),
+      openMaker: raw.openMaker?.bind(raw),
+    };
+    if (!opts?.portfolioDebit) return wrapped;
+    return portfolioClient(wrapped, {
+      self: () => book.state,
+      peers: () => [],
+      availableDebit: () => opts.portfolioDebit!,
+      observe() {},
+    });
+  };
+
+  const readPair = async () => ({
+    gate: pepeQuote(PEPE_PAIR.legA, now(), { bid: state.quoteBidA, ask: state.quoteAskA }),
+    short: pepeQuote(PEPE_PAIR.legB, now(), { bid: state.quoteBidB, ask: state.quoteAskB }),
+  });
+
+  const protectionPair = async () => {
+    state.protectionCalls++;
+    if (state.protectionError) throw state.protectionError;
+    return {
+      gate: pepeQuote(PEPE_PAIR.legA, now(), {
+        bid: state.quoteBidA, ask: state.quoteAskA,
+        capacity: state.protectionCapacity,
+        capacityError: state.protectionCapacityError,
+        capacityUnavailable: state.protectionCapacityUnavailable,
+      }),
+      short: pepeQuote(PEPE_PAIR.legB, now(), {
+        bid: state.quoteBidB, ask: state.quoteAskB,
+        capacity: state.protectionCapacity,
+        capacityError: state.protectionCapacityError,
+        capacityUnavailable: state.protectionCapacityUnavailable,
+      }),
+    };
+  };
+
+  const runtime: Runtime = {
+    book,
+    reads: privateReads(book),
+    now,
+    pause: async ms => { t.mock.timers.tick(ms); },
+    stopping: () => false,
+    market: { read: readPair, readPair, protectionPair },
+    client: makeApi,
+    async prepareMaker() {
+      const cur = runtime.link;
+      if (cur?.ws.alive && cur.job === book.state.job!.id && cur.binding === book.state.bindingVersion) return;
+      cur?.close();
+      const api = makeApi();
+      // Prime UID on raw client before openMaker
+      await api.account();
+      runtime.link = await connectMaker(
+        (notify, lost) => api.openMaker!(notify, lost),
+        book.state.job!.id,
+        book.state.bindingVersion,
+        undefined,
+        undefined,
+        now,
+      );
+    },
+    async cancelMaker(intent, orderId) {
+      const api = makeApi(() => {});
+      const link = runtime.link;
+      const ws = link?.ws.alive && link.job === book.state.job?.id && link.binding === book.state.bindingVersion ? link.ws : undefined;
+      await api.cancel!(intent, orderId, { uid: UID, intent, orderId, record() {} }, ws);
+    },
+    checkL205BeforeOpen() {},
+  };
+  t.after(() => {
+    runtime.link?.close();
+    book.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  return {
+    book,
+    runtime,
+    state,
+    orders,
+    qtyBySym,
+    posIdBySym,
+    posCreatedBySym,
+    pushPrivate,
+    publishPublic,
+    positionFrame,
+    usdtAssetFrame,
+    auxZeroAssetFrame,
+    fillOrder,
+    get privateWs() { return privateWs; },
+    get publicWs() { return publicWs; },
+  };
+}
+
+test('1000PEPE/PEPE 40.33% 持仓：批前读账窗口与挂单等待期无害 position/asset 推送零误撤，异常帧全 fail-closed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  t.after(() => t.mock.timers.reset());
+
+  // 1. 正向：批前读账窗口 + 挂单等待期持续推送无变化双腿 position、零余额附属 GT 资产、充足 USDT 资产及已结清零成回声 -> 0 次撤单、直达成交对冲
+  {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    const priorClosed: Order = {
+      venue: 'BINANCE', symbol: SYM_A, side: 'BUY', tif: 'POC', reduceOnly: false,
+      text: 'cx-m-prior-zero', id: '2249225362479800', price: '0.010000', qty: '10000',
+      filled: '0', average: null, status: 'CANCELLED', terminal: true, at: Date.now() - 500, makerZero: 'cancel',
+    };
+    h.book.update(s => { s.job!.lastOrders = [priorClosed]; });
+    let pushedPre = false;
+    h.state.onAccountRead = () => {
+      if (pushedPre) return;
+      pushedPre = true;
+      h.pushPrivate('position', h.positionFrame(SYM_A));
+      h.pushPrivate('position', h.positionFrame(SYM_B));
+      h.pushPrivate('asset', h.auxZeroAssetFrame('GT'));
+      h.pushPrivate('asset', h.usdtAssetFrame());
+      h.pushPrivate('order', {
+        user_id: UID, symbol: SYM_A, order_id: priorClosed.id, text: priorClosed.text, side: 'BUY',
+        type: 'LIMIT', time_in_force: 'POC', business_type: 'FUTURE', exchange_type: 'BINANCE',
+        attribute: 'COMMON', position_side: 'NONE', reduce_only: 'false', state: 'CANCELLED',
+        price: priorClosed.price, qty: priorClosed.qty, executed_qty: '0', executed_avg_price: '0',
+        update_time: String(priorClosed.at),
+      });
+    };
+    let polls = 0;
+    const origPause = h.runtime.pause;
+    h.runtime.pause = async ms => {
+      await origPause(ms);
+      const maker = h.orders[0];
+      if (!maker || maker.state !== 'OPEN') return;
+      polls++;
+      if (polls <= 3) {
+        // 挂单期间高频推送无害双腿持仓、零余额附属币与充足 USDT
+        h.pushPrivate('position', h.positionFrame(SYM_A));
+        h.pushPrivate('position', h.positionFrame(SYM_B));
+        h.pushPrivate('asset', h.auxZeroAssetFrame('GT'));
+        h.pushPrivate('asset', h.usdtAssetFrame());
+      } else {
+        h.fillOrder(maker, maker.qty);
+      }
+    };
+    h.state.onPlaceOrder = o => {
+      if (o.time_in_force === 'IOC') h.fillOrder(o, o.qty);
+    };
+
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.cancelCalls, 0, '无害推送不应触发任何撤单');
+    assert.equal(h.orders.length, 2, h.book.state.job?.message);
+    assert.equal(h.book.state.job!.status, 'running');
+    assert.equal(h.book.state.job!.done, '50330');
+    assert.equal(h.qtyBySym[SYM_A], '50330');
+    assert.equal(h.qtyBySym[SYM_B], '-50330000');
+  }
+
+  // 2. 负向 fail-closed 矩阵（挂单等待期任一异常推送必须立即触发撤单）
+  const badPushes: Array<{ name: string; channel: 'position' | 'asset'; frame: (h: ReturnType<typeof makeRealPepeHarness>) => Row; debit?: string }> = [
+    { name: 'qty-changed', channel: 'position', frame: h => h.positionFrame(SYM_A, { position_qty: '40331' }) },
+    { name: 'position-id-changed', channel: 'position', frame: h => h.positionFrame(SYM_A, { position_id: '9999' }) },
+    { name: 'create-time-changed', channel: 'position', frame: h => h.positionFrame(SYM_A, { create_time: String(Date.now() - 1000) }) },
+    { name: 'leverage-changed', channel: 'position', frame: h => h.positionFrame(SYM_A, { leverage: '3' }) },
+    { name: 'max-lev-dropped', channel: 'position', frame: h => h.positionFrame(SYM_A, { max_leverage: '10' }) },
+    { name: 'isolated-mode', channel: 'position', frame: h => h.positionFrame(SYM_A, { margin_mode: 'ISOLATED' }) },
+    { name: 'foreign-symbol', channel: 'position', frame: h => h.positionFrame(SYM_A, { symbol: 'BINANCE_FUTURE_BTC_USDT', position_qty: '1' }) },
+    { name: 'adl-flag', channel: 'position', frame: h => h.positionFrame(SYM_A, { attribute: 'ADL' }) },
+    { name: 'empty-position', channel: 'position', frame: () => ({}) },
+    { name: 'usdt-low-available', channel: 'asset', frame: h => h.usdtAssetFrame({ available_balance: '1' }) },
+    { name: 'usdt-liability', channel: 'asset', frame: h => h.usdtAssetFrame({ liability: '5', borrowing_initial_margin: '1', borrowing_maintenance_margin: '1' }) },
+    { name: 'aux-nonzero-gt', channel: 'asset', frame: h => h.auxZeroAssetFrame('GT', { balance: '5', equity: '5', available_balance: '5' }) },
+    { name: 'portfolio-debit-tightens-usdt', channel: 'asset', debit: '49000', frame: h => h.usdtAssetFrame({ available_balance: '49100' }) },
+  ];
+
+  for (const tc of badPushes) {
+    const h = makeRealPepeHarness(t, tc.debit ? { portfolioDebit: tc.debit } : undefined);
+    await h.runtime.prepareMaker!();
+    let pushed = false;
+    const origPause = h.runtime.pause;
+    h.runtime.pause = async ms => {
+      if (!pushed && h.orders[0]?.state === 'OPEN') {
+        pushed = true;
+        h.pushPrivate(tc.channel, tc.frame(h));
+        return;
+      }
+      await origPause(ms);
+    };
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.placeCalls, 1, `异常推送 ${tc.name} 前必须已成功发单`);
+    assert.equal(h.state.cancelCalls, 1, `异常推送 ${tc.name} 必须立即触发撤单`);
+    assert.equal(h.orders.length, 1, tc.name);
+    assert.equal(h.book.state.job!.pending, null, tc.name);
+  }
+
+  // 3. 批前读账窗口收到真实异常推送（变仓）必须递增 link.version 并拦下发单（零委托）
+  {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    let injected = false;
+    h.state.onAccountRead = () => {
+      if (injected) return;
+      injected = true;
+      h.pushPrivate('position', h.positionFrame(SYM_A, { position_qty: '40331' }));
+    };
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.placeCalls, 0, '批前异常推送不得继续发单');
+    assert.equal(h.book.state.job!.status, 'paused');
+  }
+});
+
+test('通用开仓 Maker 跨过 6 秒原地保活刷新（不撤单、不丢排队位），风控/外单/价格/限频失败全 fail-closed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_200_000 });
+  t.after(() => t.mock.timers.reset());
+
+  // 1. 正向：平静盘口跨过 16 秒（连续 3 次刷新保护数据 + 账户）不撤单，随后成交对冲
+  {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    const start = Date.now();
+    const origPause = h.runtime.pause;
+    h.runtime.pause = async ms => {
+      await origPause(ms);
+      h.publishPublic(Date.now());
+      const maker = h.orders[0];
+      if (maker && maker.state === 'OPEN' && Date.now() - start >= 16_000) {
+        h.fillOrder(maker, maker.qty);
+      }
+    };
+    h.state.onPlaceOrder = o => {
+      if (o.time_in_force === 'IOC') h.fillOrder(o, o.qty);
+    };
+
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.cancelCalls, 0, '16 秒平静盘口内不应撤单');
+    assert.ok(h.state.protectionCalls >= 3, `应原地刷新保护数据至少 3 次，实际 ${h.state.protectionCalls}`);
+    assert.equal(h.orders.length, 2);
+    assert.equal(h.book.state.job!.status, 'running');
+    assert.equal(h.book.state.job!.done, '50330');
+  }
+
+  // 2. 负向矩阵：刷新时出现外单、持仓身份变化、余额不足、容量异常、盘口移动、主盘撤销、429 限频或挂单消失
+  const failModes = [
+    'external-order',
+    'position-id',
+    'low-available',
+    'capacity-error',
+    'price-moved',
+    'book-revoked',
+    'rate-limited',
+    'transient-read',
+    'open-empty',
+  ] as const;
+
+  for (const mode of failModes) {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    let bookValid = true;
+    h.runtime.market.isBookCurrent = () => bookValid;
+    const start = Date.now();
+    let triggered = false;
+    const origPause = h.runtime.pause;
+    h.runtime.pause = async ms => {
+      await origPause(ms);
+      const elapsed = Date.now() - start;
+      if (!triggered && elapsed >= 3500) {
+        triggered = true;
+        if (mode === 'external-order') {
+          h.state.extraOpenOrders.push({
+            user_id: UID, order_id: '9999999', text: 'external-manual', symbol: SYM_A, side: 'BUY',
+            type: 'LIMIT', time_in_force: 'POC', exchange_type: 'BINANCE', business_type: 'FUTURE',
+            attribute: 'COMMON', position_side: 'NONE', reduce_only: 'false', price: '0.010000',
+            qty: '100', state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Date.now()),
+          });
+        } else if (mode === 'position-id') {
+          h.posIdBySym[SYM_A] = '8888';
+        } else if (mode === 'low-available') {
+          h.state.available = '1';
+        } else if (mode === 'capacity-error') {
+          h.state.protectionCapacityError = '容量接口异常';
+        } else if (mode === 'price-moved') {
+          h.state.quoteBidA = '0.010005';
+          h.state.quoteAskA = '0.010006';
+        } else if (mode === 'book-revoked') {
+          bookValid = false;
+        } else if (mode === 'rate-limited') {
+          h.state.readBackoffMs = 5000;
+        } else if (mode === 'transient-read') {
+          h.state.accountError = new ReadFailure('temporary', true, false, 'accounts', 'network');
+        } else if (mode === 'open-empty') {
+          // 模拟刚被交易所撤单或成交但尚未被本次 refresh 延长，应不延长并在后续查单或到期兜底处理
+          h.orders[0]!.state = 'CANCELLED';
+          h.orders[0]!.update_time = String(Date.now());
+        }
+      }
+      h.publishPublic(Date.now());
+    };
+
+    await executePairBatch(h.runtime);
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 10_000, `${mode} 不得越过 6s 无限延长（实际 ${elapsed}ms）`);
+    if (mode !== 'open-empty') {
+      assert.equal(h.state.cancelCalls, 1, `${mode} 必须撤单`);
+    }
+    assert.equal(h.book.state.job!.pending, null, mode);
+    assert.equal(h.orders.length, 1, mode);
+  }
+});
+
+test('截图场景复现：needsGenericPendingRecovery 不抢占 autoResume，同轮单次核账直接续跑并保留健康 WS，非自动恢复与 drain 仍兜底', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-svc-'));
+  let clock = 1_800_000_300_000;
+  let openMakerCalls = 0;
+  let wsCloseCalls = 0;
+  let accountReads = 0;
+  let cancelCalls = 0;
+  let failLookupOnce = true;
+  let storedOrder: Order | null = null;
+  let readBackoff = 0;
+
+  const makeWs = () => {
+    let alive = true;
+    return {
+      uid: UID,
+      get alive() { return alive; },
+      close() { if (alive) { alive = false; wsCloseCalls++; } },
+      request: () => undefined,
+    };
+  };
+
+  const svc = openCrossEx({
+    dir,
+    assertWriter() {},
+    now: () => clock,
+    pause: async ms => { clock += ms; },
+    holdLocks: async () => ({ release() {} }),
+    market: {
+      async read() { return { gate: pepeQuote(PEPE_PAIR.legA, clock), short: pepeQuote(PEPE_PAIR.legB, clock) }; },
+      async readPair() { return { gate: pepeQuote(PEPE_PAIR.legA, clock), short: pepeQuote(PEPE_PAIR.legB, clock) }; },
+    },
+    clientFactory: (_creds, _fetch, guard) => ({
+      readBackoff: () => readBackoff,
+      async account(): Promise<Account> {
+        accountReads++;
+        return {
+          at: clock, uid: UID, equity: '60000', initialMargin: '1000', maintenanceMargin: '200',
+          available: '50000', openBlocked: null, openOrders: [],
+          leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+          leverageBySymbol: { [SYM_A]: '5', [SYM_B]: '5' },
+          positions: flat(),
+          positionsBySymbol: { [SYM_A]: '0', [SYM_B]: '0' },
+          risks: {},
+        };
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async openMaker() {
+        openMakerCalls++;
+        return {
+          ws: makeWs(),
+          prices: executionPrices(() => new FakeSocket() as unknown as WebSocket, [SYM_A, SYM_B]),
+        };
+      },
+      async place(intent) {
+        guard?.();
+        storedOrder = { ...intent, id: '2249225362479872', at: clock, terminal: false, filled: '0', average: null, status: 'OPEN' };
+        if (failLookupOnce) {
+          failLookupOnce = false;
+          throw new Error('drop-reply');
+        }
+        return storedOrder.id;
+      },
+      async cancel(_intent, orderId) {
+        cancelCalls++;
+        if (storedOrder && storedOrder.id === orderId) {
+          storedOrder = { ...storedOrder, status: 'CANCELLED', terminal: true, makerZero: 'cancel', at: clock };
+        }
+      },
+      async lookup(intent) {
+        // 首次批内查单故意全部查无导致留 pending 进 review，复现挂单遗留场景
+        if (cancelCalls === 0 && storedOrder && storedOrder.text === intent.text) return null;
+        return storedOrder && storedOrder.text === intent.text ? storedOrder : null;
+      },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  await svc.command('setup', {
+    confirm: true, requestId: 'pepe-setup', bindingVersion: (await svc.state('OKX')).bindingVersion, credentials: CREDS,
+  }, 'tester');
+  const prev = await svc.preview(makePepePlan({ intervalSec: 2 }), 'tester');
+  await svc.command('start', { confirm: true, requestId: 'pepe-start', previewId: prev.previewId, mode: 'maker' }, 'tester');
+
+  // 第 1 轮 tick：挂单后查无超时 -> 留 pending 进 review（带有效 autoResume）
+  await svc.tick();
+  const afterFail = svc.readonlyState().job!;
+  assert.equal(afterFail.status, 'review');
+  assert.ok(afterFail.pending);
+  assert.ok(afterFail.autoResume?.generic);
+  assert.equal(openMakerCalls, 1);
+  assert.equal(wsCloseCalls, 0, '通用任务进入自动恢复时不得销毁健康 WS');
+
+  // 第 2 轮 tick：即使立即调用 tick()，也由 runAutoResume 在 0ms 同轮核清并直接切回 running，绝不落入截图 paused 文案
+  const readsBeforeRecover = accountReads;
+  // 让 lookup 能查到终态
+  storedOrder = { ...storedOrder!, status: 'CANCELLED', terminal: true, makerZero: 'cancel', at: clock };
+  cancelCalls = 1;
+  await svc.tick();
+  const afterRecover = svc.readonlyState().job!;
+  assert.equal(afterRecover.status, 'running', afterRecover.message);
+  assert.doesNotMatch(afterRecover.message, /请核对两腿持仓后决定继续或对齐/);
+  assert.equal(afterRecover.pending, null);
+  assert.equal(accountReads - readsBeforeRecover, 1, '同轮自动恢复只读一次账户');
+  assert.equal(wsCloseCalls, 0, '恢复后继续复用同一条健康 WS');
+  assert.equal(openMakerCalls, 1);
+
+  // 人工暂停必须立即撤销 autoResume 并销毁 WS
+  await svc.command('control', { confirm: true, requestId: 'pepe-pause', jobId: afterRecover.id, action: 'pause' }, 'tester');
+  assert.equal(wsCloseCalls, 1, '人工暂停必须立即释放 WS');
+  assert.equal(svc.readonlyState().job!.autoResume, undefined);
+
+  // 对照 1：无 autoResume 的挂单遗留时，needsGenericPendingRecovery 仍自动撤查且首轮退避为 1s（不再被 30s 硬钳）并尊重 readBackoff
+  await svc.command('control', { confirm: true, requestId: 'pepe-stop', jobId: afterRecover.id, action: 'stop' }, 'tester');
+  failLookupOnce = true;
+  cancelCalls = 0;
+  storedOrder = null;
+  const prevSingle = await svc.preview(makePepePlan({ qty: '10000', slice: '10000' }), 'tester');
+  await svc.command('start', { confirm: true, requestId: 'pepe-single-start', previewId: prevSingle.previewId, mode: 'maker' }, 'tester');
+  await svc.tick();
+  const revJob = svc.readonlyState().job!;
+  assert.equal(revJob.status, 'review');
+  assert.ok(revJob.pending);
+  if (revJob.autoResume) {
+    // 人工点「暂停」退出自动恢复（截图按钮场景），验证立即释放 WS 且改由 needsGenericPendingRecovery 兜底
+    await svc.command('control', { confirm: true, requestId: 'pepe-exit-auto', jobId: revJob.id, action: 'pause' }, 'tester');
+    assert.equal(svc.readonlyState().job!.autoResume, undefined);
+    assert.equal(wsCloseCalls, 2, '在 review 退出自动恢复也必须立即释放 WS');
+  }
+  // 首轮触发 needsGenericPendingRecovery 但查单仍返回 null（记录 attempt=1，退避 1000ms，而非旧版 30000ms）
+  await svc.tick();
+  assert.ok(svc.readonlyState().job!.pending);
+  // 若按旧版 30s 硬钳，推进 1000ms 时不会触发恢复；新版 1000ms 后应立即触发核清
+  clock += 1000;
+  storedOrder = { ...storedOrder!, status: 'CANCELLED', terminal: true, makerZero: 'cancel', at: clock };
+  cancelCalls = 1;
+  await svc.tick();
+  assert.equal(svc.readonlyState().job!.pending, null, '1000ms 后必须允许 needsGenericPendingRecovery 复核');
+  assert.equal(svc.readonlyState().job!.status, 'paused');
+
+  // 对照 2：SIGTERM drain 即使在通用任务持有 autoResume 时，也必须走 hasGenericPendingForDrain 撤查核清且不自动恢复到 running
+  await svc.command('control', { confirm: true, requestId: 'pepe-stop-2', jobId: svc.readonlyState().job!.id, action: 'stop' }, 'tester');
+  failLookupOnce = true;
+  cancelCalls = 0;
+  storedOrder = null;
+  const prevDrain = await svc.preview(makePepePlan({ intervalSec: 2 }), 'tester');
+  await svc.command('start', { confirm: true, requestId: 'pepe-drain-start', previewId: prevDrain.previewId, mode: 'maker' }, 'tester');
+  await svc.tick();
+  assert.equal(svc.readonlyState().job!.status, 'review');
+  assert.ok(svc.readonlyState().job!.autoResume?.generic);
+  assert.ok(svc.readonlyState().job!.pending);
+  storedOrder = { ...storedOrder!, status: 'CANCELLED', terminal: true, makerZero: 'cancel', at: clock };
+  cancelCalls = 1;
+  await svc.run({ stopped: () => true, notReady: () => '', pause: async () => {} });
+  assert.equal(svc.readonlyState().job!.pending, null, 'drain 必须在停机前核清待核挂单');
+  assert.equal(svc.readonlyState().job!.status, 'paused', 'drain 只核清不自动续跑');
+});
+
+test('reconcileGenericAccount 复用存活 WS 单次提前唤醒，限频/断线/冲突回退 250ms 且 finally 必清理', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_400_000 });
+  t.after(() => t.mock.timers.reset());
+
+  for (const mode of ['fast-wake', 'limited', 'disconnected', 'repeat-once'] as const) {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    const textSuffix = mode === 'fast-wake' ? '1' : mode === 'limited' ? '2' : mode === 'disconnected' ? '3' : '4';
+    const intent = {
+      venue: 'BINANCE' as const, symbol: SYM_A, side: 'BUY' as const, qty: '10000',
+      price: '0.010000', reduceOnly: false, orderType: 'LIMIT' as const, tif: 'POC' as const,
+      text: `cx-m-11111111-1111-4111-8111-11111111111${textSuffix}`,
+    };
+    const orderId = '2249225362479991';
+    const orderRow = {
+      user_id: UID, order_id: orderId, text: intent.text, symbol: SYM_A, side: 'BUY',
+      type: 'LIMIT', time_in_force: 'POC', exchange_type: 'BINANCE', business_type: 'FUTURE',
+      attribute: 'COMMON', position_side: 'NONE', position_mode: 'SINGLE', reduce_only: 'false',
+      price: intent.price, qty: intent.qty, state: 'OPEN', executed_qty: '0',
+      executed_avg_price: '0', update_time: String(Date.now()),
+    };
+    h.orders.push(orderRow);
+    h.book.update(s => {
+      s.inBatch = true;
+      s.job!.status = 'review';
+      s.job!.pending = intent;
+      s.pendingAt = Date.now();
+      s.pendingId = orderId;
+    });
+
+    if (mode === 'limited') h.state.readBackoffMs = 200;
+    if (mode === 'disconnected') h.privateWs.close(1006);
+    // 模拟真实滞后撤单：cancel_order 回执尚未落终态，随后终态经 WS 或稍后 REST 到达
+    h.state.onCancelOrder = () => {};
+
+    const start = Date.now();
+    const lookupTimes: number[] = [];
+    const baseClient = h.runtime.client;
+    let lookupCount = 0;
+    h.runtime.client = guard => {
+      const api = baseClient(guard);
+      const origLookup = api.lookup.bind(api);
+      api.lookup = async (...args) => {
+        lookupTimes.push(Date.now() - start);
+        lookupCount++;
+        if (lookupCount === 1) {
+          // 首次查单看到活单，撤单后立即进入第 2 次查单
+          return origLookup(...args);
+        }
+        if (lookupCount === 2) {
+          // 撤单后立即查单仍返回滞后 OPEN，随后在 pause 期间推送 WS 终态
+          return origLookup(...args);
+        }
+        if (mode === 'repeat-once' && lookupCount === 3) {
+          // 模拟唤醒后的复查仍滞后，再次推送重复终态不应二次零延迟唤醒
+          return { ...intent, id: orderId, status: 'OPEN', terminal: false, filled: '0', average: null, at: Date.now() };
+        }
+        orderRow.state = 'CANCELLED';
+        orderRow.update_time = String(Date.now());
+        return origLookup(...args);
+      };
+      return api;
+    };
+
+    let pushed = 0;
+    let doneReconcile = false;
+    let activeTimer: ReturnType<typeof setTimeout> | undefined;
+    t.after(() => { if (activeTimer) clearTimeout(activeTimer); });
+    h.runtime.pause = async ms => {
+      if (activeTimer) { clearTimeout(activeTimer); activeTimer = undefined; }
+      let cancelled = false;
+      const myLookup = lookupCount;
+      if (ms === 250 && pushed === 0) {
+        pushed++;
+        if (mode !== 'disconnected') {
+          orderRow.state = 'CANCELLED';
+          orderRow.update_time = String(Date.now());
+          const termFrame = { ...orderRow };
+          queueMicrotask(() => {
+            h.pushPrivate('order', termFrame);
+            if (mode === 'repeat-once') h.pushPrivate('order', termFrame);
+          });
+        }
+      }
+      await new Promise<void>(resolve => {
+        activeTimer = setTimeout(() => {
+          activeTimer = undefined;
+          if (!doneReconcile && !cancelled && lookupCount === myLookup) t.mock.timers.tick(ms);
+          resolve();
+        }, 5);
+      });
+      cancelled = true;
+    };
+
+    const res = await reconcileGenericAccount(h.runtime);
+    doneReconcile = true;
+    assert.equal(h.book.state.job!.pending, null, mode);
+    assert.equal(h.runtime.link!.notify, undefined, `${mode} finally 必须解绑 link.notify`);
+    assert.equal(h.runtime.link!.lost, undefined, `${mode} finally 必须解绑 link.lost`);
+    assert.ok(res.account);
+
+    if (mode === 'fast-wake') {
+      assert.deepEqual(lookupTimes, [0, 0, 0], 'WS 终态应 0ms 唤醒复查');
+    } else if (mode === 'repeat-once') {
+      assert.deepEqual(lookupTimes, [0, 0, 0, 250], '重复推送只唤醒一次，后续仍走 250ms 退避');
+    } else {
+      assert.ok(lookupTimes.at(-1)! >= 250, `${mode} 必须回退到 250ms 轮询，实际 ${JSON.stringify(lookupTimes)}`);
+    }
+  }
+});
+
+test('通用无残腿 paused 首轮 0ms 触发、持久故障按 PENDING_DELAYS 退避并于 40 次停止', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-generic-delay-'));
+  let clock = 1_800_000_500_000;
+  const book = openLedger(dir, () => {}, undefined, () => clock);
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  book.update(s => {
+    s.binding = { uid: UID, fingerprint: 'fp' };
+    s.activePair = PEPE_PAIR;
+    s.job = {
+      id: 'job-delay',
+      status: 'paused',
+      message: 'WS 中断，已核清撤单，请重新确认',
+      done: '40330',
+      startOwned: '0',
+      batches: 4,
+      nextAt: null,
+      createdAt: clock - 10_000,
+      updatedAt: clock,
+      validUntil: clock + 86_400_000,
+      pending: null,
+      lastOrders: [],
+      plan: makePepePlan(),
+    };
+    grantAutoResume(s.job);
+  });
+
+  // 第 0 次：通用任务无残腿 paused 立即（0ms）恢复，而非旧版 2000ms
+  assert.equal(autoResumeAt(book.state), clock);
+
+  // 模拟持久账户故障：验证退避阶梯与 40 次硬限
+  const runtime: Runtime = {
+    book,
+    reads: privateReads(book),
+    now: () => clock,
+    pause: async ms => { clock += ms; },
+    cancelMaker: async () => {},
+    stopping: () => false,
+    market: {
+      async read() { return { gate: pepeQuote(PEPE_PAIR.legA, clock), short: pepeQuote(PEPE_PAIR.legB, clock) }; },
+      async readPair() { return { gate: pepeQuote(PEPE_PAIR.legA, clock), short: pepeQuote(PEPE_PAIR.legB, clock) }; },
+    },
+    client: () => ({
+      async account() { throw new ReadFailure('offline', true, false, 'accounts', 'network'); },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { throw new Error('no'); },
+      async lookup() { return null; },
+      async proveMissing() {},
+      async setLeverage() {},
+    }),
+  };
+
+  const waits: number[] = [];
+  for (let i = 0; i < 42; i++) {
+    const due = autoResumeAt(book.state);
+    if (due === null) break;
+    waits.push(due - clock);
+    clock = due;
+    await runAutoResume({ runtime, lock: async () => {}, checkLock() {}, guardL205() {} });
+  }
+  assert.equal(waits[0], 0);
+  assert.equal(waits[1], 100);
+  assert.equal(waits[2], 250);
+  assert.equal(waits[3], 500);
+  assert.equal(waits[4], 1000);
+  assert.equal(waits.at(-1), 300_000);
+  assert.equal(book.state.job!.autoResume, undefined);
+  assert.match(book.state.job!.message, /40 次仍未通过，已停止自动恢复/);
+});
+
+test('跨所路由 WS 写超时分档：Gate 维持 750ms，Binance/OKX 容忍 1000ms 回执并于 1500ms 超时断链', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_600_000 });
+  t.after(() => t.mock.timers.reset());
+
+  async function openTestPrivate(onApi: (ws: FakeSocket, msg: Row) => void) {
+    let sock!: FakeSocket;
+    let lostCount = 0;
+    const p = openPrivate(CREDS, UID, [SYM_A, 'GATE_FUTURE_KORU_USDT'], () => {}, () => { lostCount++; }, () => {
+      sock = new FakeSocket();
+      sock.onSend = raw => {
+        const msg = JSON.parse(raw) as Row;
+        if (msg.event === 'login') sock.push({ event: 'login', result: { code: '100000' }, payload: { conn_id: 'c', user_id: UID } });
+        else if (msg.event === 'subscribe') sock.push({ event: 'subscribe', channel: msg.channel, result: { code: '100000' }, payload: msg.payload });
+        else if (msg.event === 'api') onApi(sock, msg);
+      };
+      queueMicrotask(() => sock.onopen?.());
+      return sock as unknown as WebSocket;
+    });
+    const session = await p;
+    t.after(() => session.close());
+    return { session, get lostCount() { return lostCount; } };
+  }
+
+  // 1. Gate 默认 750ms 超时退役连接
+  {
+    const { session, lostCount: _ } = await openTestPrivate(() => {});
+    const req = session.request('place_order', { symbol: 'GATE_FUTURE_KORU_USDT' }, () => {})!;
+    let settled = false;
+    const caught = req.then(() => { settled = true; }, () => { settled = true; });
+    t.mock.timers.tick(749);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(session.alive, true);
+    t.mock.timers.tick(1);
+    await caught;
+    assert.equal(settled, true);
+    assert.equal(session.alive, false);
+    assert.equal(session.failure, 'timeout');
+    void _;
+  }
+
+  // 2. Binance 1000PEPE 通过 client.place 传 1500ms：1000ms 回执成功不误断链
+  {
+    let pendingReply: (() => void) | undefined;
+    const { session } = await openTestPrivate((ws, msg) => {
+      pendingReply = () => {
+        const payload = msg.payload as Row;
+        ws.push({
+          time: msg.time, time_ms: Date.now(), channel: msg.channel, event: 'api', request_id: msg.request_id,
+          result: { code: '100000' },
+          payload: {
+            ...payload, user_id: UID, order_id: '555001', exchange_type: 'BINANCE', business_type: 'FUTURE',
+            attribute: 'COMMON', state: 'OPEN', executed_qty: '0', executed_avg_price: '0',
+            update_time: String(Date.now()), reduce_only: 'false',
+          },
+        });
+      };
+    });
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    const fetchMock: typeof fetch = async input => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname.endsWith('/accounts')) {
+        return json({
+          user_id: UID, position_mode: 'SINGLE', account_mode: 'CROSS_EXCHANGE',
+          margin_balance: '10000', initial_margin: '0', maintenance_margin: '0',
+          initial_margin_rate: '20', maintenance_margin_rate: '50', available_margin: '10000', assets: [],
+        });
+      }
+      if (url.pathname.endsWith('/positions/leverage')) {
+        return json({ [SYM_A]: '5', [SYM_B]: '5', GATE_FUTURE_KORU_USDT: '5', BINANCE_FUTURE_KORU_USDT: '5', OKX_FUTURE_KORU_USDT: '5' });
+      }
+      return json([]);
+    };
+    const api = createClient(CREDS, fetchMock, () => {}, UID, undefined, () => [SYM_A, SYM_B]);
+    await api.account();
+    const intent = {
+      venue: 'BINANCE' as const, symbol: SYM_A, side: 'BUY' as const, qty: '10000', price: '0.010000',
+      reduceOnly: false, orderType: 'LIMIT' as const, tif: 'POC' as const, text: 'cx-m-22222222-2222-4222-8222-222222222222',
+    };
+    const placePromise = api.place(intent, { uid: UID, intent, orderId: null, record() {} }, session);
+    t.mock.timers.tick(1000);
+    assert.equal(session.alive, true, '跨所请求在 1000ms 不应被 750ms 误杀');
+    pendingReply!();
+    const id = await placePromise;
+    assert.equal(id, '555001');
+    assert.equal(session.alive, true);
+  }
+
+  // 3. Binance 1000PEPE 满 1500ms 仍无回执则 timeout 退役连接
+  {
+    const { session } = await openTestPrivate(() => {});
+    const req = session.request('cancel_order', '555001', () => {}, 1500)!;
+    let failed = false;
+    const done = req.catch(() => { failed = true; });
+    t.mock.timers.tick(1499);
+    await Promise.resolve();
+    assert.equal(failed, false);
+    assert.equal(session.alive, true);
+    t.mock.timers.tick(1);
+    await done;
+    assert.equal(failed, true);
+    assert.equal(session.alive, false);
+    assert.equal(session.failure, 'timeout');
+  }
+});

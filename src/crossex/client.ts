@@ -2222,6 +2222,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       try {
         account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev,
           allowTerminalRisk, !!portfolio, closeAudit === 'reduce');
+        // 单组也必须在原始列表上取证，不能把截断的空页当作无挂单或空仓。
+        if (opts?.requireComplete) check(completeOpenOrderList(account.openOrders) &&
+          Array.isArray(positions) && !truncatedPositions.has(positions), 'CrossEx 列表不完整或格式异常');
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
           if (watch) capturedLists.set(error.openOrders, watch);

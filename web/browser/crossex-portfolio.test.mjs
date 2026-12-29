@@ -148,6 +148,14 @@ test('配对杠杆展示最高档范围，一次确认按两腿不同上限提�
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'hidden' });
   assert.equal(writes.length, 0);
+  await button('两腿调至上限').click();
+  await dialog.getByText(/3× → 25×/).waitFor();
+  flags.positionVersion = 'new-position';
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state') &&
+    (await r.json()).account?.positionVersion === flags.positionVersion);
+  await confirm('确认调整两腿杠杆');
+  await page.getByText('账户、配对、持仓或上限已变化，请重新确认').waitFor();
+  assert.equal(writes.length, 0);
   await button('账户与杠杆').click();
   await page.setViewportSize(mobile);
   await page.locator('.cx-setup .cx-pair-leverage').waitFor();

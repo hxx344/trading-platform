@@ -5,6 +5,7 @@ import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageRe
 import { hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
+import { otherLegResult } from './pair-leverage.ts';
 import type { MarketFeed } from './market.ts';
 import { canAutoResume, accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
@@ -667,7 +668,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
   const observed = input.observed;
   if (typeof observed !== 'string' || !/^[1-9]\d{0,2}$/.test(observed)) throw conflict('请先核对实际杠杆');
   const verify = async () => {
-    const account = await client().account();
+    const account = await client().account(undefined, undefined, leverage.pairProgress ? { requireComplete: true } : undefined);
     requireLeverageReady(book.state, account, now());
     const levSymbol = leverage.symbol ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
     const actualLev = levSymbol ? accountLevFor(account, levSymbol) : undefined;
@@ -675,13 +676,14 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
         account.at < requestedAt + SETTLEMENT_DELAY || !actualLev || !new D(actualLev).eq(observed)) {
       throw conflict('实际杠杆已变化，请重新核对');
     }
-    return account.at;
+    return { at: account.at, other: leverage.pairProgress && otherLegResult(leverage.pairProgress, account) };
   };
   const first = await verify();
   await pause(3000);
   const second = await verify();
-  if (second - first < 3000) throw conflict('两次杠杆回读间隔不足');
-  return '杠杆请求 ' + requestId + ' 已人工核实，' + (leverage.symbol ?? venue) + ' 当前 ' + observed + ' 倍，未重发。两次回读 ' + first + ' / ' + second;
+  if (second.at - first.at < 3000) throw conflict('两次杠杆回读间隔不足');
+  return '杠杆请求 ' + requestId + ' 已人工核实，' + (leverage.symbol ?? venue) + ' 当前 ' + observed +
+    ' 倍，未重发。两次回读 ' + first.at + ' / ' + second.at + (second.other ? '。' + second.other : '');
 }
 
 // Delayed position snapshots can be empty immediately after a fill. A regular reconciliation

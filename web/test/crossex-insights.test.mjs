@@ -51,6 +51,12 @@ test('本组在仓累计净收付与下期净年化分开，按实仓各自周�
   assert.equal(view.annual.toFixed(), '3.723');
   assert.equal(read({ funding: '-0.001' }).annual.toFixed(), '-3.504');
   assert.equal(read({ funding: '0.001', mark: '100', intervalHours: 8 }).annual.toFixed(), '0');
+  const crossed = read({ intervalHours: 1 / 12, nextFunding: gate.nextFunding, fundingAt: now - 1 });
+  assert.equal(crossed.b.next, null);
+  assert.equal(crossed.next, null);
+  assert.equal(crossed.annual, null);
+  assert.equal(crossed.paid.toFixed(), '-0.1');
+  assert.equal(read({ intervalHours: undefined, nextFunding: gate.nextFunding }).next.toFixed(), '0.24');
   for (const stale of [{ intervalUntil: now }, { intervalHours: 0 }, { intervalHours: undefined },
     { fundingAt: now - 20000 }, { fundingAt: now - 15000, nextFunding: now + 14400000 }, { nextFunding: now },
     { funding: null }, { symbol: 'BINANCE_FUTURE_OTHER_USDT' }]) {

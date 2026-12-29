@@ -3212,7 +3212,7 @@ test('普通配对的 Binance 费率周期复用例外表，展示不拖慢账�
     if (String(url).includes('fundingInfo')) {
       calls++;
       await delayed;
-      return Response.json([{ symbol: 'KORUUSDT', fundingIntervalHours: '4' }]);
+      return Response.json([{ symbol: 'KORUUSDT', fundingIntervalHours: calls === 1 ? '4' : '1' }]);
     }
     return Response.json(String(url).includes('premiumIndex') ? { symbol: 'KORUUSDT', markPrice: '100',
       time: Date.now(), lastFundingRate: '0.001', nextFundingTime: Date.now() + 1800000 } : []);
@@ -3227,6 +3227,18 @@ test('普通配对的 Binance 费率周期复用例外表，展示不拖慢账�
   assert.ok(q.intervalUntil! > Date.now());
   assert.equal(calls, 1);
   assert.equal((await feed.read('BINANCE', true)).short.intervalHours, undefined);
+  const market = await feed.readPair!(EWY_PAIR, true);
+  assert.equal(calls, 2);
+  assert.equal(market.gate.intervalHours, 1);
+  const now = Date.now();
+  Object.assign(market.gate, { funding: '-0.0001' });
+  Object.assign(market.short, { mark: '50', markAt: now, intervalHours: 8, funding: '0', fundingAt: now, nextFunding: now + 1800000 });
+  const plan = basePlan({ korea: { maxCarryBps: 10 } });
+  const account = accountOf(now);
+  const price = computePairPricing(market, plan, account, {}, now);
+  assert.equal(koreaView(market, now, account, '0', '0')?.carry?.toFixed(), '24');
+  assert.equal(koreaCondition(market, plan, price, account, {}, now), '等待日净资金费达标');
+  assert.equal((await feed.read('BINANCE', false)).short.intervalHours, 4);
 });
 
 test('KORU/EWY 周期源过期或格式异常不参与授权，收益门槛不使用舍入后的展示费用', async () => {

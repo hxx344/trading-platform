@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { canonical, createPortfolio, type EngineHooks } from './portfolio.ts';
 import { executePairLeverage } from './pair-leverage-command.ts';
+import { otherLegResult } from './pair-leverage.ts';
 import { applyPortfolioStop } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
@@ -413,6 +414,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const rebPending = book.state.rebalance?.pending;
       const extras = [
         ...(book.state.leverage?.symbol ? [book.state.leverage.symbol] : []),
+        ...(book.state.leverage?.pairProgress ? [book.state.leverage.pairProgress.symbol] : []),
         ...(rebPending ? [rebPending.pair.legA.symbol, rebPending.pair.legB.symbol, intentSymbol(rebPending.intent)] : []),
         ...(book.state.job?.pending ? [intentSymbol(book.state.job.pending)] : []),
         ...(book.state.job?.ioc ? [intentSymbol(book.state.job.ioc)] : []),
@@ -1038,7 +1040,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   async function refreshLeverage() {
     const pending = book.state.leverage;
     if (!pending) return;
-    const account = await client().account();
+    const account = await client().account(undefined, undefined, pending.pairProgress ? { requireComplete: true } : undefined);
     requireLeverageReady(book.state, account, now());
     const targetSym = pending.symbol ?? (isLegacyVenue(pending.venue) ? legacyKoruSymbol(pending.venue) : undefined);
     const liveLev = targetSym ? accountLevFor(account, targetSym) : (isLegacyVenue(pending.venue) ? account.leverage[pending.venue] : undefined);
@@ -1046,7 +1048,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         liveLev !== undefined && new D(liveLev).eq(pending.target)) {
       const levLabel = !pending.symbol && isLegacyVenue(pending.venue) ? pending.venue : (targetSym ?? pending.venue);
       if (pending.pairProgress) {
-        book.progressLeverage(pending.requestId, levLabel + ' ' + pending.target + '× 已核实，' + pending.pairProgress, null);
+        book.progressLeverage(pending.requestId,
+          levLabel + ' ' + pending.target + '× 已核实，' + otherLegResult(pending.pairProgress, account), null);
         return;
       }
       book.update(s => {
@@ -1853,8 +1856,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           book, hooks, market, now, client, accept,
           checkActive() { assertActive(); assertNotPreempted(); },
           progress(receipt) { accepted = receipt; },
-          reject(message) {
-            book.rejectAccepted(cmd.requestId, message, draft => { draft.leverage = null; draft.notice = message; });
+          reject(message, notice) {
+            book.rejectAccepted(cmd.requestId, message, draft => { draft.leverage = null; draft.notice = notice; });
             accepted = undefined;
             alreadyRecorded = true;
             throw conflict(message);

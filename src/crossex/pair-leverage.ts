@@ -2,12 +2,12 @@ import Decimal from '../vendor/decimal.mjs';
 import { mainHyperliquidQuote } from './limit-orders.ts';
 import type { Quote } from './market.ts';
 import {
-  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, fxRateForCoin, isLegacyVenue,
-  isTradingSymbol, legacyKoruSymbol, parseSymbolInfo,
+  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, fxRateForCoin, isLegacyKoruPair,
+  isTradingSymbol, parseSymbolInfo,
 } from './pair.ts';
 import { pickTierForNotional } from './pair-pricing.ts';
 import { riskHeld } from './pricing.ts';
-import type { Account, LegSpec } from './types.ts';
+import type { Account, PairConfig } from './types.ts';
 
 const D = Decimal.clone({ precision: 160 });
 const fresh = (at: number, now: number, ttl: number) =>
@@ -25,20 +25,23 @@ export const pairLeverageErrors = {
 } as const;
 
 // 只锁定确认时的合约、持仓、档位与目标。标记价浮动时重算数量，不扩大已确认的名义限额。
-export function legLeverageLimit(leg: LegSpec, q: Quote, account: Account | null, now: number) {
-  const { venue, symbol } = leg;
+export function legLeverageLimit(pair: PairConfig, side: 'A' | 'B', q: Quote, account: Account | null, now: number) {
+  const { venue, symbol } = side === 'A' ? pair.legA : pair.legB;
   const info = parseSymbolInfo(symbol);
   const fail = (error: string) => ({ error, limit: null });
-  const legacy = isLegacyVenue(venue) && symbol === legacyKoruSymbol(venue);
   if (!info || !isTradingSymbol(venue, symbol) || q.venue !== venue || q.symbol !== symbol ||
+      q.halted || (q.error && !q.bookUnavailable) ||
+      (q.bookSpec && (!fresh(q.bookSpec.at, now, 30_000) || q.markAt <= (q.bookSpec.validAfter ?? 0))) ||
       (q.quoteCoin !== undefined && q.quoteCoin !== info.quote) || !q.rule || !fresh(q.ruleAt, now, 30_000) ||
       (venue === 'HYPERLIQUID' && !mainHyperliquidQuote(q)) ||
       (venue === 'LIGHTER' && !q.bookSpec?.lighter)) return fail(pairLeverageErrors.rules);
   if (account && (!fresh(account.at, now, 6000) || account.at > now)) return fail('账户现场已过期，请重新核对');
   try {
-    const fx = legacy ? '1' : fxRateForCoin(info.quote, account?.assetPrices);
+    const fx = fxRateForCoin(info.quote, account?.assetPrices);
     if (!fx || !q.mark || !fresh(q.markAt, now, 12_000)) return fail(pairLeverageErrors.price);
-    const price = new D(q.mark).times(fx);
+    // 等量 KORU 可切换传统/通用执行，取约束更严的估值。混合配对一律按通用 USD 口径。
+    const native = isLegacyKoruPair(pair) && new D(fx).lte(1);
+    const price = new D(q.mark).times(native ? 1 : fx);
     if (!price.isFinite() || !price.gt(0)) return fail(pairLeverageErrors.price);
     const step = new D(q.rule.step);
     if (!step.isFinite() || !step.gt(0)) return fail(pairLeverageErrors.rules);
@@ -63,10 +66,10 @@ export function legLeverageLimit(leg: LegSpec, q: Quote, account: Account | null
     const expectedLeverage = account ? accountLevFor(account, symbol) ?? '' : '';
     const approval = {
       symbol, expectedLeverage, expectedPosition, leverage: leverage.toFixed(), step: step.toFixed(),
-      tier: picked.tier, lastTier: end, maxNotional: max.toFixed(), specific: !!specific,
+      tier: picked.tier, lastTier: end, maxNotional: max.toFixed(), unit: native ? 'USDT' : 'USD', specific: !!specific,
     };
     const limit = {
-      approval, unit: legacy ? 'USDT' : 'USD', base: info.base, qty: quantity(max),
+      approval, unit: approval.unit, base: info.base, qty: quantity(max),
       remaining: quantity(max.minus(value)), held: held.toFixed(), mark: q.mark,
     };
     const error = !account ? null : !/^[1-9]\d{0,2}$/.test(expectedLeverage) ? pairLeverageErrors.invalid
@@ -78,3 +81,16 @@ export function legLeverageLimit(leg: LegSpec, q: Quote, account: Account | null
 }
 
 export type LegLeverageLimit = NonNullable<ReturnType<typeof legLeverageLimit>['limit']>;
+
+export interface PairLeverageProgress {
+  symbol: string;
+  target: string;
+  status: 'unsent' | 'skipped' | 'verified';
+}
+
+export function otherLegResult(other: PairLeverageProgress, account: Account) {
+  const { symbol, target, status } = other;
+  if (status === 'unsent') return symbol + ' 未派发';
+  if (accountLevFor(account, symbol) !== target) return symbol + ' 杠杆已变化或无法核实，请重新核对';
+  return symbol + ' ' + target + '× ' + (status === 'skipped' ? '已达标，跳过' : '已核实');
+}

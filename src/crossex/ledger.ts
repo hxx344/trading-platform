@@ -9,6 +9,7 @@ import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, makerBatch, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
+import type { PairLeverageProgress } from './pair-leverage.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
@@ -66,8 +67,8 @@ export interface Ledger extends PendingEvidence {
   /** 本次降杠杆可能新增的初始保证金，原号核清前不能再分给其他组合。 */
   leverage: (NonNullable<State['pendingLeverage']> & {
     additionalMargin?: string;
-    /** 只保留另一腿的已核结果或未派发提示，恢复时没有继续派发的授权。 */
-    pairProgress?: string;
+    /** 只供复核另一腿，恢复时没有继续派发的授权。 */
+    pairProgress?: PairLeverageProgress;
   }) | null;
   notice: string | null;
   owned: Record<LegacyVenue, string>;
@@ -479,6 +480,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       }
       if ((commits + 1) % 64 === 0) {
         const pendingIds = [...next.values()].flatMap(({ state }) => state.leverage ? [state.leverage.requestId] : []);
+        if (decisionChange) pendingIds.push(decisionChange.requestId);
         s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? decisionChange?.requestId ?? null);
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
@@ -506,7 +508,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
     assertOpen();
     if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
-    commit(change, result, order);
+    // 人工核实既有自己的命令号，也要把原配对请求的待核实回执一起结清。
+    const resolved = result?.operation === 'settle-leverage' && result.receipt && state.leverage?.pairProgress
+      ? { requestId: state.leverage.requestId, receipt: result.receipt } : undefined;
+    commit(change, result, order, resolved);
   }
   function rejectAccepted(requestId: string, rejection: string, change: (draft: Ledger) => void) {
     assertOpen();

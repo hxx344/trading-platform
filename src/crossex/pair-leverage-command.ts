@@ -3,7 +3,7 @@ import { requireLeverageReady, requireTradingPair } from './guards.ts';
 import { conflict, type Book, type Ledger } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import { accountLevFor, isLegacyKoruPair, pairKey } from './pair.ts';
-import { legLeverageLimit, pairLeverageErrors as errors, type LegLeverageLimit } from './pair-leverage.ts';
+import { legLeverageLimit, otherLegResult, pairLeverageErrors as errors, type LegLeverageLimit, type PairLeverageProgress } from './pair-leverage.ts';
 import { canonical, type EngineHooks } from './portfolio.ts';
 import { unsettled } from './portfolio-risk.ts';
 import type { Account, CrossExClient, Receipt } from './types.ts';
@@ -19,7 +19,7 @@ interface Context {
   checkActive(): void;
   accept(receipt: Receipt, change: (s: Ledger) => void): Receipt;
   progress(receipt: Receipt): void;
-  reject(message: string): never;
+  reject(message: string, notice: string): never;
 }
 
 // 一次确认、一个原号、至多一个未决目标。仅本次调用可在回读成功后接续下一腿。
@@ -36,7 +36,7 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
   const readMarket = () => isLegacyKoruPair(pair)
     ? market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true)
     : market.readPair!(pair, true);
-  const readAccount = () => client(undefined, symbols).account();
+  const readAccount = () => client(undefined, symbols).account(undefined, undefined, { requireComplete: true });
   const check = (quotes: Market, account: Account, expected: unknown, writes: number) => {
     ctx.checkActive();
     hooks.validate('leverage', body, false);
@@ -53,7 +53,7 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
           ((leg.venue === 'HYPERLIQUID' || leg.venue === 'LIGHTER') && market.isBookCurrent?.(q) === false)) {
         throw conflict(errors.rules);
       }
-      const { limit, error } = legLeverageLimit(leg, q, account, at);
+      const { limit, error } = legLeverageLimit(pair, i ? 'B' : 'A', q, account, at);
       if (!limit || error) throw conflict(error ?? errors.rules);
       if (account.openBlocked && limit.held !== '0') throw conflict(errors.margin);
       return limit.approval;
@@ -61,7 +61,9 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
     if (canonical(plan) !== canonical(expected)) throw conflict(errors.changed);
     return plan;
   };
-  const [quotes, account] = await Promise.all([readMarket(), readAccount()]);
+  // 取价期间可能有同量换仓或新增挂单。账户核查必须最后发起。
+  const quotes = await readMarket();
+  const account = await readAccount();
   const plan = check(quotes, account, body.maxPair, 0);
   const changes = plan.filter(leg => leg.expectedLeverage !== leg.leverage);
   if (!changes.length) return ctx.accept({ message: '已核实两腿均为上限杠杆，无需调整' }, () => {});
@@ -77,10 +79,11 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
     const { symbol, leverage: target } = leg;
     const venue = legs.find(l => l.symbol === symbol)!.venue;
     const other = plan.find(p => p.symbol !== symbol)!;
-    const pairProgress = other.expectedLeverage === other.leverage ? describe(other) + ' 已达标，跳过'
-      : index ? describe(other) + ' 已核实' : other.symbol + ' 未派发';
+    const pairProgress: PairLeverageProgress = { symbol: other.symbol, target: other.leverage,
+      status: other.expectedLeverage === other.leverage ? 'skipped' : index ? 'verified' : 'unsent' };
+    const otherResult = otherLegResult(pairProgress, snapshot.account);
     const pending: Pending = { venue, symbol, target, requestId, requestedAt: now(), additionalMargin: '0', pairProgress };
-    const message = describe(leg) + ' 待核实，' + pairProgress;
+    const message = describe(leg) + ' 待核实，' + otherResult;
     const receipt = index ? progress(message, pending) : ctx.accept({ message }, draft => {
       if (!draft.activePair && !draft.job) draft.activePair = pair;
       draft.leverage = pending;
@@ -93,12 +96,17 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
       }, symbols).setLeverage(venue, target, symbol);
     } catch (error) {
       if (!(error instanceof OrderRejected)) return receipt;
-      if (!index) return ctx.reject('CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金');
-      return progress(pairProgress + '，' + symbol + ' 调整被拒绝，请核对风险档位和可用保证金');
+      const reason = error.message === 'CrossEx 发送前检查未通过，请求未发出' ||
+        error.message === 'CrossEx 拒绝授权，请检查密钥、交易权限与时间'
+        ? error.message : 'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金';
+      const notice = symbol + ' 杠杆未调整，' + reason + '。' + otherResult;
+      if (!index) return ctx.reject(reason, notice);
+      return progress(notice);
     }
     // 发送回执不能证明实际倍数。重新读取两腿实仓和倍数，下一腿还须有本轮新规则。
     const next = changes[index + 1];
-    const [after, refreshed] = await Promise.all([readAccount(), next ? readMarket().catch(() => null) : null]);
+    const refreshed = next ? await readMarket().catch(() => null) : null;
+    const after = await readAccount();
     requireLeverageReady(book.state, after, now());
     if (after.at < pending.requestedAt || accountLevFor(after, symbol) !== target ||
         book.state.leverage?.requestId !== requestId || book.state.leverage.symbol !== symbol) return receipt;

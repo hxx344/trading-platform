@@ -44,10 +44,10 @@ function legForecast(state: State, pair: PairConfig, i: number, now: number, acc
   if (!view.next || view.rate === '—' || !mark?.gt(0) || !rate || !fx) return null;
   const hours = q.venue === 'LIGHTER' ? 1 : q.intervalHours;
   const valid = hours !== undefined && Number.isFinite(hours) && hours >= 1 / 60 && hours <= 24 &&
-    (q.intervalUntil === undefined || (Number.isSafeInteger(q.intervalUntil) && q.intervalUntil > now)) &&
-    q.fundingAt !== undefined && q.fundingAt > 0 && q.fundingAt >= view.next - hours * 3600000 &&
-    q.fundingAt < view.next;
-  return { at: view.next, price: mark.times(fx), rate, hours: valid ? hours : null };
+    (q.intervalUntil === undefined || (Number.isSafeInteger(q.intervalUntil) && q.intervalUntil > now));
+  if (q.fundingAt !== undefined && (q.fundingAt <= 0 || q.fundingAt >= view.next ||
+      (valid && q.fundingAt < view.next - hours * 3600000))) return null;
+  return { at: view.next, price: mark.times(fx), rate, hours: valid && q.fundingAt !== undefined ? hours : null };
 }
 
 // 统一折成每小时现金流，再按主腿名义折单利年化。错期也只外推各自的一期费率。

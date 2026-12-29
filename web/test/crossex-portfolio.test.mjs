@@ -40,11 +40,38 @@ test('配对上限按合约与全户持仓选档，换汇、交界、同倍数�
   delete account.positionMaxLeverageBySymbol;
   delete account.assetPrices.USDC;
   assert.equal(build().error, pairLeverageErrors.price);
-  assert.equal(legLeverageLimit(legB, gate, account, now).limit, null);
-  assert.equal(legLeverageLimit(legB, { ...short, markAt: now - 12000 }, account, now).limit, null);
-  assert.equal(legLeverageLimit(legB, { ...short, ruleAt: now - 30000 }, account, now).limit, null);
-  assert.equal(legLeverageLimit(legB, short, account, now + 6000).limit, null);
+  assert.equal(legLeverageLimit(pair, 'B', gate, account, now).limit, null);
+  assert.equal(legLeverageLimit(pair, 'B', { ...short, markAt: now - 12000 }, account, now).limit, null);
+  assert.equal(legLeverageLimit(pair, 'B', { ...short, ruleAt: now - 30000 }, account, now).limit, null);
+  assert.equal(legLeverageLimit(pair, 'B', short, account, now + 6000).limit, null);
   for (const reason of Object.values(pairLeverageErrors)) assert.ok(refusalHint(409, 'precondition_failed', reason));
+});
+
+test('混合 KORU 按 USD 换档，等量传统组合取较严估值，规格撤销时不展示旧数量或开放确认', () => {
+  const now = 123456;
+  const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  const tiers = [{ min: '0', max: '1000', leverage: '20' }, { min: '1000', max: '2000', leverage: '10' }];
+  const quote = leg => ({ ...leg, mark: '100', markAt: now, ruleAt: now, rule: { step: '1', tiers } });
+  const account = { at: now, positions: { BINANCE: '-10', GATE: '0' }, leverage: { BINANCE: '5', GATE: '5' }, risks: {},
+    assetPrices: { USDT: '1.01' } };
+  const gate = quote(pair.legA), short = quote(pair.legB);
+  const mixed = () => legLeverageLimit(pair, 'A', gate, account, now).limit;
+  assert.deepEqual([mixed().unit, mixed().approval.leverage, mixed().qty], ['USD', '10', '19']);
+  const traditional = PAIR_PRESETS.find(p => p.legA.symbol === 'GATE_FUTURE_KORU_USDT' && p.legB.symbol === gate.symbol);
+  const conservative = () => legLeverageLimit(traditional, 'B', gate, account, now).limit;
+  assert.equal(conservative().approval.leverage, '10');
+  account.assetPrices.USDT = '0.99';
+  assert.equal(mixed().unit, 'USD');
+  assert.equal(conservative().unit, 'USDT');
+  assert.equal(conservative().qty, '10');
+  const state = { configured: true, activePair: pair, bindingVersion: 'v', market: { gate, short }, account };
+  const build = patch => pairLeverageDraft({ ...state, market: { gate, short: { ...short, ...patch } } }, pair, now);
+  for (const invalid of [{ halted: true }, { error: '盘口或合约乘数不可用' }, { bookSpec: { at: now - 30000 } },
+    { bookSpec: { at: now, validAfter: now } }]) {
+    assert.equal(build(invalid).rows[1].limit, null);
+    assert.equal(build(invalid).request, null);
+  }
+  assert.ok(build({ bookSpec: { at: now, validAfter: now - 1 } }).rows[1].limit);
 });
 
 test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {

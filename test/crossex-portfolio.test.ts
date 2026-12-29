@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey, parseSymbolInfo } from '../src/crossex/pair.ts';
 import { flat, openLedger, ledgerStore, digest } from '../src/crossex/ledger.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
-import { OrderRejected, ReadFailure } from '../src/crossex/client.ts';
+import { createClient, OrderRejected, ReadFailure } from '../src/crossex/client.ts';
 import { legLeverageLimit } from '../src/crossex/pair-leverage.ts';
 import { ContractError } from '../src/contracts.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
@@ -53,7 +53,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
-    adjust: undefined as CrossExClient['setLeverage'] | undefined,
+    adjust: undefined as CrossExClient['setLeverage'] | undefined, readAccount: undefined as CrossExClient['account'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
@@ -83,7 +83,8 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
           return {account,positions};
         },
       }),
-      account: async () => { await flags.onRead?.(); return structuredClone(a); }, history: async () => ({ orders, trades: [] }),
+      account: async (...args) => { await flags.onRead?.(); return flags.readAccount ? flags.readAccount(...args) : structuredClone(a); },
+      history: async () => ({ orders, trades: [] }),
       historyPage: (async (kind, _v, _page, symbol) => {
         flags.reads.push(kind + ':' + symbol);
         await flags.onHistory?.();
@@ -543,8 +544,8 @@ async function maxRequest(f: Fixture, p: PairConfig) {
   const s = await f.state(p);
   return { uid: s.account!.uid, portfolioKey: pairKey(p), bindingVersion: s.bindingVersion, revision: s.revision,
     ...(s.account!.positionVersion && { positionVersion: s.account!.positionVersion }),
-    maxPair: [p.legA, p.legB].map((leg, i) =>
-      legLeverageLimit(leg, i ? s.market.short : s.market.gate, s.account, s.now).limit!.approval) };
+    maxPair: (['A', 'B'] as const).map(side =>
+      legLeverageLimit(p, side, side === 'A' ? s.market.gate : s.market.short, s.account, s.now).limit!.approval) };
 }
 
 test('上限杠杆按实仓专属档逐腿回读，原号重放不再发送，嵌套参数受原号保护', async t => {
@@ -606,13 +607,108 @@ test('首腿达标跳过，明确拒绝与第二腿部分完成分开返回，�
   };
   const req = await maxRequest(f, btc);
   const partial = await f.command('leverage', req, 'partial');
-  assert.match(partial.message, /GATE_FUTURE_BTC_USDT 25× 已核实.*BINANCE_FUTURE_BTC_USDT 调整被拒绝/);
+  assert.match(partial.message, /BINANCE_FUTURE_BTC_USDT 杠杆未调整.*拒绝调整杠杆.*GATE_FUTURE_BTC_USDT 25× 已核实/);
   assert.deepEqual(await f.command('leverage', req, 'partial'), partial);
   assert.equal((await f.state(btc)).pendingLeverage, null);
   f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; };
   await f.command('leverage', await maxRequest(f, btc));
   await f.command('leverage', await maxRequest(f, btc));
   assert.deepEqual(f.flags.targets, [btc.legA.symbol, btc.legA.symbol, btc.legB.symbol, btc.legB.symbol]);
+});
+
+test('上限杠杆在每次取价后才核账户，等待期间同量换仓不续发', async t => {
+  for (const n of [1, 2]) {
+    const f = await fixture(t);
+    const req = await maxRequest(f, btc);
+    f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; };
+    let reads = 0;
+    f.flags.onMarket = async () => {
+      if (++reads !== n) return;
+      await new Promise(resolve => setImmediate(resolve));
+      f.a.positionVersion = 'replaced-during-quote';
+    };
+    const result = f.command('leverage', req);
+    if (n === 1) await assert.rejects(result, /重新确认/);
+    else assert.match((await result).message, /已核实.*未派发/);
+    assert.deepEqual(f.flags.targets, n === 1 ? [] : [btc.legA.symbol]);
+  }
+});
+
+test('上限杠杆拒绝单组合真实解析中的截断空页，首发、续发、自动与人工核实都要完整列表', async t => {
+  for (const endpoint of ['positions', 'open_orders']) for (const afterFirst of [false, true]) {
+    const f = await fixture(t);
+    const req = await maxRequest(f, btc);
+    const uid = f.a.uid;
+    const funds = { user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+      initial_margin: '0', maintenance_margin: '0', maintenance_margin_rate: '0', initial_margin_rate: '0',
+      available_margin: '10000', margin_balance: '10000' };
+    let truncated = !afterFirst;
+    const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
+      const path = new URL(String(url)).pathname.split('crossex/')[1];
+      const data = path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'accounts' ? funds : [];
+      return Response.json(data, { headers: path === endpoint && truncated ? { 'x-pagination-total': '1' } : {} });
+    }, undefined, uid, undefined, () => Object.keys(f.a.leverageBySymbol!));
+    f.flags.readAccount = async (...args) => ({ ...await api.account(...args), at: f.a.at });
+    f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; truncated = true; };
+    const change = f.command('leverage', req, 'max-truncated');
+    if (!afterFirst) {
+      await assert.rejects(change, /列表不完整/);
+      assert.deepEqual(f.flags.targets, []);
+      continue;
+    }
+    assert.match((await change).message, /待核实/);
+    f.a.at += 121000;
+    await f.svc.tick();
+    const current = await f.state(btc);
+    assert.equal(current.pendingLeverage?.requestId, 'max-truncated');
+    const settle = { pendingRequestId: 'max-truncated', portfolioKey: pairKey(btc), uid, revision: current.revision, observed: '25' };
+    await assert.rejects(f.command('settle-leverage', settle), /列表不完整/);
+    truncated = false;
+    await f.command('settle-leverage', settle);
+    assert.equal((await f.state(btc)).pendingLeverage, null);
+    assert.deepEqual(f.flags.targets, [btc.legA.symbol]);
+  }
+});
+
+test('上限杠杆临发拦截、授权与风险拒绝区分固定文案，首次未调保留合约和另一腿状态', async t => {
+  for (const message of ['CrossEx 发送前检查未通过，请求未发出', 'CrossEx 拒绝授权，请检查密钥、交易权限与时间']) {
+    const f = await fixture(t);
+    f.flags.adjust = async () => { throw new OrderRejected(message); };
+    await assert.rejects(f.command('leverage', await maxRequest(f, btc)), new RegExp(message));
+    assert.equal((await f.state(btc)).notice, btc.legA.symbol + ' 杠杆未调整，' + message + '。' + btc.legB.symbol + ' 未派发');
+    assert.deepEqual(f.flags.targets, [btc.legA.symbol]);
+  }
+});
+
+test('上限杠杆恢复重核另一腿，人工结清同步更新原号和状态，重启不续发', async t => {
+  for (const mode of ['manual-first', 'manual-second', 'auto-second']) {
+    const f = await fixture(t);
+    const req = await maxRequest(f, btc);
+    f.flags.adjust = async (_, target, symbol) => {
+      if (mode === 'manual-first') throw new Error('lost');
+      f.a.leverageBySymbol![symbol!] = target;
+      if (symbol === btc.legB.symbol) throw new Error('lost');
+    };
+    assert.match((await f.command('leverage', req, mode)).message, /待核实/);
+    f.restart();
+    f.a.leverageBySymbol![btc.legA.symbol] = '5';
+    f.a.at += 121000;
+    if (mode === 'auto-second') await f.svc.tick();
+    else {
+      const posted = await f.command('settle-leverage', { pendingRequestId: mode, portfolioKey: pairKey(btc),
+        uid: f.a.uid, revision: (await f.state(btc)).revision, observed: mode === 'manual-first' ? '5' : '25' });
+      assert.match(posted.message, /已人工核实/);
+    }
+    f.restart();
+    assert.equal((await f.state(btc)).pendingLeverage, null);
+    const replay = await f.command('leverage', req, mode);
+    assert.doesNotMatch(replay.message, /待核实|GATE_FUTURE_BTC_USDT 25× 已核实/);
+    assert.match(replay.message, mode === 'manual-first' ? /BINANCE_FUTURE_BTC_USDT 未派发/ : /GATE_FUTURE_BTC_USDT 杠杆已变化/);
+    const status = f.svc.status('leverage', mode, 'mock');
+    assert.ok(status.state === 'accepted' && status.result?.state === 'available');
+    assert.deepEqual(status.result.value, replay);
+    assert.equal(f.flags.changes, mode === 'manual-first' ? 1 : 2);
+  }
 });
 
 test('两腿调整时第一腿未回读、丢回执或第二腿超时均保留原号，重启只核实不续发', async t => {

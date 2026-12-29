@@ -786,7 +786,7 @@ export function pairLeverageDraft(state: State, pair: PairConfig, now: number) {
   const { account, market, bindingVersion, revision, leverageConflicts } = state;
   const legs = [pair.legA, pair.legB];
   const rows = legs.map((leg, i) => ({
-    leg, ...legLeverageLimit(leg, i ? market.short : market.gate, account, now),
+    leg, ...legLeverageLimit(pair, i ? 'B' : 'A', i ? market.short : market.gate, account, now),
   }));
   const [a, b] = rows.map(r => r.limit?.approval);
   const conflicts = legs.some(leg => leverageConflicts?.[leg.symbol]?.length || leverageConflicts?.['*']?.length);

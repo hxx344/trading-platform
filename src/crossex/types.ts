@@ -528,7 +528,7 @@ export interface CrossExClient {
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
     closeAudit?: 'reduce' | 'restore';
-  }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean }): Promise<Account>;
+  }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean; requireComplete?: boolean }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

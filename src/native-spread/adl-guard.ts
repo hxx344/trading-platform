@@ -1911,7 +1911,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       if (next) settleBaseline(next);
       return next;
     }),
-    describePairs, uniquePair, portfolioReady,
+    describePairs, uniquePair, portfolioReady, get enabled() { return tableReady; },
     noteLocalJobSettled,
     acknowledge,
     guardPair,

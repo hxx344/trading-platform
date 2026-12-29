@@ -679,7 +679,7 @@ test('配对分时加仓在启动事务重新核实原基线，拒绝换仓或�
   assert.equal(h.ex.nativeState().rules.length, 0);
 }));
 
-test('配对加仓可明确指定两所中的挂单腿，不支持的场所和普通分时不可借用该授权', () => {
+test('配对加仓和普通分时开仓可指定挂单腿，不支持的场所、平仓和普通单次开仓不可借用该授权', () => {
   const increase = { baselineId: randomUUID(), held: '1' };
   const input = { ...ticket('open'), increase, shortVenue: 'okx', firstLegMaker: true };
   for (const makerLeadSide of ['long', 'short']) {
@@ -688,12 +688,77 @@ test('配对加仓可明确指定两所中的挂单腿，不支持的场所和�
     assert.deepEqual([lead.side, lead.orderType, lead.priceBound, hedge.priceBound],
       [makerLeadSide, 'local-chase', makerLeadSide === 'short' ? '20' : '10', makerLeadSide === 'short' ? '10' : '20']);
   }
-  for (const changes of [{ shortVenue: 'bybit' }, { firstLegMaker: false }, { increase: undefined }]) {
+  for (const changes of [{ shortVenue: 'bybit' }, { firstLegMaker: false },
+    { increase: undefined, quantity: '1', automation: undefined }, { increase: undefined, ...ticket('close'), shortVenue: 'okx' }]) {
     assert.throws(() => parseNativeTicket({ ...input, makerLeadSide: 'short', ...changes }), { code: 'native_maker' });
   }
   assert.throws(() => parseNativeTicket({ ...ticket('open'), firstLegMaker: true }), { code: 'native_maker' });
   assert.throws(() => parseNativeTicket({ ...ticket('close'), increase }), { code: 'native_increase' });
 });
+
+test('分时开仓显式选择空腿，降级不续跑，重启保留挂单腿，部分成交先对冲已成量', () => fixture(async h => {
+  h.binance.setBook(symbol, { bid: '110000', ask: '110001' });
+  h.bybit.setBook(symbol, { bid: '99999', ask: '100000' });
+  const input = { ...ticket('open', { totalQuantity: '0.004' }), longVenue: 'bybit', shortVenue: 'binance',
+    firstLegMaker: true, makerLeadSide: 'short' };
+  const plan = await h.ex.nativePreview(input, SESSION);
+  assert.deepEqual(plan.legs.map(l => [l.venue, l.side]), [['binance', 'short'], ['bybit', 'long']]);
+  h.ex.startNative(command(plan.id), SESSION);
+  const raw = JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules').get()!.json));
+  assert.deepEqual([raw.phase, raw.timedPlan, raw.increasePlan, raw.ticket.firstLegMaker], ['review', undefined, undefined, undefined]);
+  assert.equal(raw.passiveTimedPlan.makerLeadSide, 'short');
+  for (const broken of [{ makerLeadSide: undefined }, { makerLeadSide: 'long' }, { firstLegMaker: false }, { action: 'close' }]) {
+    const record = { ...raw, passiveTimedPlan: { ...raw.passiveTimedPlan, ...broken } };
+    assert.equal(decodeRule(JSON.stringify(record), 0, null).phase, 'review');
+  }
+  for (const change of [{ principals: [...raw.principals].reverse() }, { timedPlan: raw.passiveTimedPlan }, { passiveTimedPlan: undefined }]) {
+    assert.equal(decodeRule(JSON.stringify({ ...raw, ...change }), 0, null).phase, 'review');
+  }
+  restart(h);
+  assert.equal(rule(h).ticket.makerLeadSide, 'short');
+  const job = await accept(h, 'open');
+  await h.ex.tickJobs();
+  const lead = [...h.binance.orders.values()][0]!.request;
+  assert.deepEqual([lead.side, lead.timeInForce, h.bybit.arrived.place], ['sell', 'gtx', 0]);
+  h.binance.fillResting(lead.clientOrderId, '0.002');
+  h.advance(1_000);
+  await h.ex.tickJobs();
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, symbol, 'long'), '0.002');
+  h.binance.fillResting(lead.clientOrderId, '0.002');
+  await reconcile(h, job);
+  progress(h, 'ended', '0.004', 1, 1);
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, symbol, 'long'), '0.004');
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, symbol, 'short'), '0.004');
+}));
+
+test('分时开仓临发毛价差低于阈值，即使被动价达标也不挂单', () => fixture(async h => {
+  quote(h, 'open', true);
+  const plan = await h.ex.nativePreview({ ...ticket('open'), firstLegMaker: true, makerLeadSide: 'long' }, SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const id = await accept(h, 'open');
+  quote(h, 'open', false);
+  await reconcile(h, id, 'failed');
+  progress(h, 'waiting', '0', 0, 1);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+}));
+
+test('普通分时重挂前重算两腿价差，原单已撤而价差回落时不再发单', () => fixture(async h => {
+  quote(h, 'open', true);
+  const plan = await h.ex.nativePreview({ ...ticket('open'), firstLegMaker: true, makerLeadSide: 'long' }, SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const id = await accept(h, 'open');
+  await h.ex.tickJobs();
+  assert.equal(h.binance.arrived.place, 1);
+  h.advance(2_100);
+  quote(h, 'open', false);
+  h.binance.setBook(symbol, { bid: '99998', ask: '100000' });
+  const waiting = await settle(h, id, { ticks: 5 });
+  assert.equal(waiting.status, 'running');
+  assert.match(waiting.reason ?? '', /价差已越过阈值/);
+  assert.equal(h.binance.arrived.cancel, 1);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [1, 0]);
+  assert.equal(rule(h).held, '0');
+}));
 
 test('空腿挂单的分时加仓跨重启按多空分别核对最低名义额，成交前不对冲，异常底仓或首腿禁止续跑', () => fixture(async h => {
   h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.03');

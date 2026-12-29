@@ -383,7 +383,7 @@ function requireArmable(s: Ledger, account: Account, now: number) {
   const job = s.job!;
   const allowed = stoppedOpen(job) || (!job.stopRequested && (job.status === 'running' || job.status === 'completed' ||
     (job.status === 'paused' && job.plan.action === 'open' && !autoResumeJob(s))));
-  if (!allowed || s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') {
+  if ((job.plan.exit && job.status === 'running') || !allowed || s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') {
     throw conflict('请先核清原单和两腿归属持仓');
   }
   requireOwned(s, account, now);

@@ -1,4 +1,5 @@
 import { currentAsterQuote } from '../../../src/crossex/aster-rules.ts';
+import { parseExit } from '../../../src/crossex/exit-conditions.ts';
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
@@ -183,6 +184,10 @@ for (const message of [
   '请重新确认执行模式', '请重新确认持续追价条件', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
+  '条件退出只适用于普通配对的只减平仓', '请先停止条件退出，再开启 ADL 保护',
+  '条件退出不可修改或续期，请停止后重新预览', '请重新确认条件退出期限及只减授权',
+  '条件退出与 ADL 保护冲突，请先核实并手动处理 ADL', '条件退出前请先停用自动调仓并核清调仓与杠杆变更',
+  '条件退出需要当前组合独占、身份完整且已核实的双腿持仓', '无法核实本轮双腿持仓起点与原单归属，不能授权条件退出',
   '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
   'GATE 剩余开仓容量不足', 'BINANCE 剩余开仓容量不足', 'OKX 剩余开仓容量不足',
   'GATE 杠杆或委托名义额超出风险档位上限', 'BINANCE 杠杆或委托名义额超出风险档位上限', 'OKX 杠杆或委托名义额超出风险档位上限',
@@ -480,7 +485,8 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
   return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
     ? error.message + hint : null;
 }
-export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
+export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea' | 'exit'> & {
+  exit?: { days: 1 | 3 | 7; closeSpreadBps?: string; netProfitUsd?: string; negativePeriods?: string };
   closeBasis?: { pct: 25 | 50 | 100; fingerprint: string; positionVersion?: string | null };
   addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & {
     uid: string; jobId?: string; restored: boolean;
@@ -1816,7 +1822,7 @@ export function pausedChanges(job: Job, draft: PausedDraft) {
 
 export function resumeScope(state: State, now: number) {
   const { job, account } = state;
-  if (!job || job.status !== 'paused' || job.pending || job.ioc || !account?.uid || state.accountError ||
+  if (!job || job.plan.exit || job.conditionalExit || job.status !== 'paused' || job.pending || job.ioc || !account?.uid || state.accountError ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
@@ -2094,6 +2100,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   const { pair, isLegacy, error } = marketMatchesDraft(draft, market);
   if (error) throw new Error(error);
   const amountMode = action === 'open' && draft.unit === 'amount';
+  if (draft.exit && (action !== 'close' || isLegacy)) throw new Error('条件退出只适用于普通配对的只减平仓');
   if (isLegacy) {
     const qty = amountMode
       ? qtyForAmount(market, field(draft.amount, '每腿参考金额', 0))
@@ -2121,6 +2128,12 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   const slice = resolveSlice(draft, market, pair, false, account, amountMode, qty);
   const spread = spreadTerms({ ...draft, pair });
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
+  const exit = draft.exit && parseExit({
+    days: draft.exit.days,
+    ...(draft.exit.closeSpreadBps && { closeSpreadBps: draft.exit.closeSpreadBps }),
+    ...(draft.exit.netProfitUsd && { netProfitUsd: draft.exit.netProfitUsd }),
+    ...(draft.exit.negativePeriods && { negativePeriods: /^[2-7]$/.test(draft.exit.negativePeriods) ? Number(draft.exit.negativePeriods) : NaN }),
+  }, pair);
   const rules = koreaPair(pair) && draft.conditions ? parseKoreaRules(Object.fromEntries(
     Object.entries(draft.conditions).filter(([, value]) => value.trim() !== '').map(([key, value]) => {
       if (!/^\d{1,11}(?:\.\d{1,6})?$/.test(value)) throw new Error('组合条件请填写有效非负数字');
@@ -2133,6 +2146,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     short: pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
     pair,
     ...(rules && Object.keys(rules).length ? { korea: rules } : {}),
+    ...(exit && { exit }),
     ...confirmMode(draft),
     qty,
     slice,
@@ -2390,8 +2404,24 @@ export function makerRepriceHint(plan?: Plan | null, job?: Job) {
   return continuous ? '，确认撤单且零成交后，在 24 小时授权内持续追价' : '，核实零成交后最多追价 8 次';
 }
 
+export function exitSummary(plan: Plan, exitUntil?: number) {
+  const rules = plan.exit;
+  if (!rules) return [];
+  const terms = [
+    rules.closeSpreadBps !== undefined && '首批可成交平仓价差 ≥ ' + rules.closeSpreadBps + ' bp',
+    rules.netProfitUsd !== undefined && '整组估算净收益 ≥ ' + rules.netProfitUsd + ' USD',
+    rules.negativePeriods && '双腿已结算净资金费连续 ' + rules.negativePeriods + ' 期为负',
+  ].filter(Boolean);
+  return [
+    '条件退出 · 任一满足即触发，余批不再等条件。' + terms.join('，或'),
+    ...(rules.netProfitUsd !== undefined ? ['按本轮整组持仓的可成交深度估算，计入已收付资金费和实际手续费，平仓按每腿 ' + plan.feeBps + ' bp 估费。实际成交收益可能不同。'] : []),
+    '授权 ' + rules.days + ' 天' + (exitUntil ? '，截至 ' + new Date(exitUntil).toLocaleString() : '') +
+      '。触发后最多执行 24 小时且不超过授权期限。暂停或重启后须重新预览。已成交部分仍尝试只减对冲，残腿转人工。',
+  ];
+}
+
 export function summary(plan: Plan, exitTriggered = false,
-  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job }: { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job } = {}) {
+  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job, exitUntil }: { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job; exitUntil?: number } = {}) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   if (!isLegacyExecution(plan)) {
@@ -2410,6 +2440,7 @@ export function summary(plan: Plan, exitTriggered = false,
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
       `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
+      ...exitSummary(plan, exitUntil ?? job?.conditionalExit?.until),
       ...(spread?.hint ? [spread.hint] : []),
       ...recoverySummary(plan, recovery),
     ].join('\n');

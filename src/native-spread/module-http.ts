@@ -41,6 +41,9 @@ export interface NativeSpreadHttpExecution {
   markNativeManual(input: unknown, session: string): unknown;
   nativePreview(input: unknown, session: string, signal?: AbortSignal): Promise<unknown>;
   startNative(input: unknown, session: string): unknown;
+  pauseNative(input: unknown, session: string): unknown;
+  previewNativeControl(input: unknown, session: string): unknown;
+  confirmNativeControl(input: unknown, session: string): unknown;
   stopNative(id: string, request?: { requestId: string; session: string; closeOnly?: true }): unknown;
   acknowledgeNativeAdl?(input: unknown, session: string): unknown;
 }
@@ -133,6 +136,12 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
         ok(await execution.nativePreview(await request.readJson(), session(request), request.signal)) },
       { method: 'POST', path: '/api/native-spread/start', handle: async request =>
         ok(execution.startNative(await request.readJson(), session(request))) },
+      { method: 'POST', path: '/api/native-spread/pause', handle: async request =>
+        ok(execution.pauseNative(await request.readJson(), session(request))) },
+      { method: 'POST', path: '/api/native-spread/rule-preview', handle: async request =>
+        ok(execution.previewNativeControl(await request.readJson(), session(request))) },
+      { method: 'POST', path: '/api/native-spread/rule-control', handle: async request =>
+        ok(execution.confirmNativeControl(await request.readJson(), session(request))) },
       { method: 'POST', path: '/api/native-spread/stop', handle: async request => {
         const body = exactKeys(await request.readJson(), ['id', 'requestId'], ['closeOnly']);
         if (typeof body.id !== 'string' || !UUID.test(body.id) || !isExecutionRequestId(body.requestId) ||

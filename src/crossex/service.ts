@@ -31,6 +31,8 @@ import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './hi
 import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
+import { EXIT_DAY } from './exit-conditions.ts';
+import { requireExitOwnership } from './conditional-exit.ts';
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
@@ -512,7 +514,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         return;
       }
       const restore = !!closeRestoreGrant(job!, bindingVersion);
-      const makerClose = job!.plan.action === 'close' && continuousRepriceScope(job!.plan);
+      const makerClose = job!.plan.action === 'close' && (continuousRepriceScope(job!.plan) ||
+        (job!.plan.exit && job!.plan.mode === 'maker'));
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
@@ -535,10 +538,17 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
           adl.pushed(row);
         } else if (row.attribute === 'ADL' && row.user_id === binding?.uid && book.state.job?.id === job!.id &&
-            (book.state.job.autoResume || book.state.job.singleCloseRepriceUntil !== undefined)) {
+            (book.state.job.autoResume || book.state.job.singleCloseRepriceUntil !== undefined ||
+              (book.state.job.plan.exit && book.state.job.status === 'running'))) {
           // 逐笔或持仓先带 ADL 标记时，减仓委托可能尚未推送，不能续跑。
-          try { book.update(s => { delete s.job!.autoResume; delete s.job!.singleCloseRepriceUntil; }); }
-          catch { halted = true; }
+          try {
+            book.update(s => {
+              delete s.job!.autoResume;
+              delete s.job!.singleCloseRepriceUntil;
+              if (s.job!.plan.exit) transition(s, 'paused', '发现 ADL 推送，条件退出授权结束，请核对两腿持仓', now());
+            });
+            if (job!.plan.exit) runtime.stopMaker?.();
+          } catch { halted = true; }
         }
         notify(channel, row, at);
       }, lost), job!.id, bindingVersion, auditUid, prior, now, restore);
@@ -573,6 +583,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     pause: pause ?? (ms => (context && !stopping && !context.stopped()) ? context.pause(ms) : realPause(ms)),
     stopping: () => stopping || Boolean(context?.stopped()),
     killFence: () => killFence,
+    portfolioScope: hooks.id,
     priceRisk: hooks.priceRisk,
     checkL205BeforeOpen: (plan, notionalUsd, reserve = true, singleMargin, purpose) =>
       guardL205Open(plan.short, notionalUsd, reserve, resolvePair(plan), singleMargin, purpose),
@@ -897,6 +908,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       checkDividend(plan, quotes, account);
     }
     requirePlan(book.state, account, plan, now());
+    if (plan.exit) requireExitOwnership(book, hooks.id, pair, account);
     plan.capital = account.available;
     if (plan.action === 'close') {
       if (isLegacyPair) {
@@ -920,7 +932,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (fence !== killFence || ((plan.action === 'open' || canRestoreClose(plan)) && pauseFence !== openPauseFence)) {
       throw conflict('账户或任务有变更，请重新预览');
     }
-    const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
+    const previewAt = now();
+    const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: previewAt + 30_000,
+      ...(plan.exit && { exitUntil: previewAt + plan.exit.days * EXIT_DAY }) };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
     // 规则版本按原对象核对，只保存在服务内，预览返回值不携带该引用。
@@ -1126,7 +1140,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
-    const grants = operation === 'start' || (operation === 'control' && action === 'resume') ? ['restoreClose', 'continuousReprice'] : [];
+    const grants = operation === 'start' ? ['restoreClose', 'continuousReprice', 'exitUntil'] :
+      action === 'resume' ? ['restoreClose', 'continuousReprice'] : [];
     const maxPair = operation === 'leverage' && !!raw && typeof raw === 'object' && Object.hasOwn(raw, 'maxPair');
     const body = maxPair
       ? exactSecretKeys(raw, ['requestId', 'confirm', 'uid', 'portfolioKey', 'bindingVersion', 'revision', 'maxPair'], ['sessionScope', 'positionVersion'])
@@ -1289,6 +1304,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             throw error;
           }
         }
+        if (s.job?.plan.exit && s.job.status === 'running') throw conflict('请先停止条件退出，再开启 ADL 保护');
         if (working || idleGrant || s.adl?.arm) throw conflict('请先等待当前批次完成');
         const requireMonitoring = () => {
           const checked = adl.view()?.checkedAt;
@@ -1343,6 +1359,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return await reads.settle(s.rebalance!.pending!.intent.text, () => accept({ message }, change));
         }
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
+        if ((job.plan.exit || job.conditionalExit) && (action === 'edit-plan' || action === 'resume' || action === 'resume-hedge')) {
+          throw conflict('条件退出不可修改或续期，请停止后重新预览');
+        }
         // An earlier request can arrive after a late fill has already revoked the job.
         // Only the revision seen while reviewing that conflict may discharge it.
         const requireCloseReview = () => {
@@ -1809,6 +1828,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           throw conflict('预览失效，请重新核对账户和计划');
         }
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
+        const { exitUntil } = item.view;
+        const exit = item.view.plan.exit;
+        if (exitUntil !== body.exitUntil || (exit && (!exitUntil || exitUntil <= now() || !item.view.account.positionVersion ||
+            body.restoreClose !== undefined || body.continuousReprice !== undefined))) {
+          throw conflict('请重新确认条件退出期限及只减授权');
+        }
         const mandate = item.view.plan.dividendMandate;
         const owner = dividendPosition(s)?.dividendMandate;
         if (owner && item.view.plan.action === 'open' && (!mandate?.token || owner.token !== mandate.token))
@@ -1834,6 +1859,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             if (current.positionVersion !== item.view.account.positionVersion) throw conflict('持仓状态已变化，请重新预览');
             hooks.validate(operation, body, false);
             requirePlan(book.state, current, item.view.plan, now());
+            if (exit) requireExitOwnership(book, hooks.id, pair, current);
           } finally {
             previews.delete(item.view.previewId);
           }
@@ -1890,7 +1916,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             }
           }
           draft.activePair = pair;
-          disarmAdl(draft, '任务已更换，请人工核查 ADL');
+          if (!exit) disarmAdl(draft, '任务已更换，请人工核查 ADL');
           const baseOwned = isLegacy ? draft.owned.GATE : new D(ownedQtyFor(draft, pair.legA.symbol)).abs().toFixed();
           const startOwned = item.view.plan.action === 'open' && !new D(baseOwned).isZero()
             ? baseOwned : undefined;
@@ -1900,7 +1926,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
             done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };
-          allowAutoResume(draft, body);
+          if (exit && exitUntil) {
+            draft.job.validUntil = exitUntil;
+            draft.job.conditionalExit = { binding: draft.bindingVersion, pair: pairKey(pair), until: exitUntil,
+              positionVersion: item.view.account.positionVersion!, baseA: baseOwned,
+              baseB: new D(ownedQtyFor(draft, pair.legB.symbol)).abs().toFixed() };
+            draft.job.message = '等待条件退出，未授权开仓或回补';
+          } else allowAutoResume(draft, body);
         });
       }
       if (s.leverage) throw conflict('上次杠杆变更结果待核实，暂不能解绑或再次调整');
@@ -2083,6 +2115,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (stopPending) { book.clearPortfolioStop(); stopPending = false; }
         automaticCheck = false;
         halted = false;
+      } else if (job?.status === 'running' && job.plan.exit && !job.pending && !job.ioc && !book.state.inBatch && now() >= job.validUntil) {
+        book.update(s => transition(s, 'stopped', '条件退出已到期，授权结束，请重新预览', now()));
       } else if (automaticCheck && job?.status === 'review') {
         automaticCheck = false;
         nextCheck = now() + 5000;
@@ -2426,6 +2460,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (automaticCheck && job?.status === 'review') return 0;
     let delay = Math.min(60_000, adl.delay());
     if (job?.status === 'running') {
+      if (job.plan.exit) delay = Math.min(delay, Math.max(0, job.validUntil - now()));
       if (job.pendingHedge && !job.pending && !job.ioc) {
         const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
         delay = Math.min(delay, Math.max(0, due - now()));

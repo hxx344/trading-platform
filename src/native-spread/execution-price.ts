@@ -34,7 +34,9 @@ export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quo
     if (threshold !== undefined && !meetsThreshold(plan.intent.action, longShortBooks, threshold)) {
       reject('price_moved', '重新预览时毛价差已越过阈值，等待新盘口', 409);
     }
-    lead.nativeLead = { tif: 'gtx', automatic, ...(threshold !== undefined ? { threshold } : {}) };
+    const timedMaker = automatic && plan.intent.native?.makerLeadSide && !plan.intent.native.increase;
+    if (timedMaker && threshold === undefined) reject('native_threshold', '分时挂单缺少价差保护，未发送', 409);
+    lead.nativeLead = { tif: 'gtx', automatic, ...(threshold !== undefined ? { threshold } : {}), ...(timedMaker ? { timedMaker: true } : {}) };
     const makerMode = lead.venue === 'hyperliquid' || lead.venue === 'hl-xyz' ? 'Alo 被动只挂单' : 'Post-Only 被动只挂单';
     plan.notes.push(`首腿采用 ${makerMode} 挂在己方盘口，确认实际成交后仅按新增净成交差额发对冲腿 IOC。`);
     if (mismatch) {
@@ -62,9 +64,11 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   if (!policy) return;
   const open = job.action === 'open';
   const makerLead = policy.tif === 'gtx' || lead.orderType === 'local-chase';
-  if (makerLead && lead.nativeIncrease && policy.threshold !== undefined
+  const pinMaker = makerLead && (lead.nativeIncrease || policy.timedMaker);
+  if (policy.timedMaker && policy.threshold === undefined) reject('native_threshold', '分时挂单缺少价差保护，未发送', 409);
+  if (pinMaker && policy.threshold !== undefined
     && !meetsThreshold(job.action, lead.side === 'long' ? books : [books[1], books[0]], policy.threshold)) {
-    reject('price_moved', '分时加仓毛价差已越过阈值，未发送首腿挂单', 409);
+    reject('price_moved', (lead.nativeIncrease ? '分时加仓' : '分时开仓') + '毛价差已越过阈值，未发送首腿挂单', 409);
   }
   const quote = (leg: PlannedLeg) => {
     const top = books[leg.index];
@@ -109,11 +113,11 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
       }
     }
   }
-  // For a passive increase the signed price is the resting quote. Pin the
+  // For a timed maker or passive increase the signed price is the resting quote. Pin the
   // send guard to it so a depth update rechecks that price on either side.
-  if (makerLead && lead.nativeIncrease) {
+  if (pinMaker) {
     if (lead.chaseCeiling && cmp(a.worst, lead.chaseCeiling) > 0) {
-      reject('price_moved', '卖一已超过加仓挂单上限，未发送', 409);
+      reject('price_moved', (lead.nativeIncrease ? '卖一已超过加仓挂单上限，未发送' : '卖一已超过开仓挂单上限，未发送'), 409);
     }
     limit = a.worst;
   }

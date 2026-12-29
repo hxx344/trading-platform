@@ -49,13 +49,17 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const quotes = async (p: PairConfig) => {
     await flags.onMarket?.(p);
-    return { gate: quote(p.legA), short: quote(p.legB) };
+    const result = { gate: quote(p.legA), short: quote(p.legB) };
+    flags.editQuotes?.(result);
+    return result;
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
     adjust: undefined as CrossExClient['setLeverage'] | undefined, readAccount: undefined as CrossExClient['account'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
+    editQuotes: undefined as undefined | ((m: {gate: Quote; short: Quote}) => void),
+    fundingPage: undefined as CrossExClient['fundingPage'],
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
     openMaker: undefined as CrossExClient['openMaker'], resting: undefined as undefined | ((o: Order) => void),
     loseQuota: false, renewals: 0, released: 0, fee: undefined as string | undefined };
@@ -71,7 +75,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
       return Object.assign(() => { flags.released++; }, {renew() { flags.renewals++; return !flags.loseQuota; }});
     },
     clientFactory: (_c, _f, guard) => ({
-      openMaker: flags.openMaker,
+      openMaker: flags.openMaker, fundingPage: flags.fundingPage,
       ...(onAdlRead && {
         adlOrders: async () => [],
         adlRank: async () => null,
@@ -146,6 +150,269 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   return { dir, a, flags, orders, command, launch, state, manage, get svc() { return svc; },
     restart() { svc.close(); svc = openCrossEx(opts); } };
 }
+
+async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, secondary = false) {
+  const f = await fixture(t, onAdlRead);
+  f.flags.fee = '0.01';
+  if (secondary) { await f.launch(eth); await f.svc.tick(); }
+  await f.launch(btc);
+  await f.svc.tick();
+  const {uid} = f.a;
+  const position = { id: '701', from: f.a.at - 1000, fundingA: '0', fundingB: '0' };
+  const portfolioKey = pairKey(btc);
+  const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
+    const path = new URL(String(url)).pathname.split('crossex/')[1];
+    const rows = Object.entries(f.a.positionsBySymbol!).map(([symbol, qty], i) => ({
+      symbol, position_qty: qty, user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
+      position_id: symbol === btc.legA.symbol ? position.id : symbol === btc.legB.symbol ? '702' : String(800 + i),
+      create_time: String(position.from), update_time: String(f.a.at), leverage: '5', max_leverage: '25',
+      mark_price: symbol === btc.legA.symbol ? '20' : '5', funding_fee: symbol === btc.legA.symbol ? position.fundingA : position.fundingB,
+    })).filter(p => p.position_qty !== '0');
+    return Response.json(path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'positions' ? rows :
+      path === 'accounts' ? { user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+        initial_margin: '0', maintenance_margin: '0', maintenance_margin_rate: '0', initial_margin_rate: '0',
+        available_margin: '10000', margin_balance: '10000' } : []);
+  }, undefined, uid, undefined, () => Object.keys(f.a.leverageBySymbol!));
+  f.flags.readAccount = async (...args) => Object.assign(await api.account(...args), { at: f.a.at });
+  const preview = (rules: NonNullable<Plan['exit']>, patch: Partial<Plan> = {}) =>
+    f.svc.preview({ ...plan(btc, 'close'), slice: '5', ...patch, exit: rules }, 'mock');
+  const start = async (rules: NonNullable<Plan['exit']>, patch: Partial<Plan> = {}) => {
+    const {previewId, exitUntil} = await preview(rules, patch);
+    await f.command('start', { previewId, exitUntil, portfolioKey, mode: patch.mode ?? 'fok' });
+    return exitUntil!;
+  };
+  const job = async () => (await f.state(btc)).job!;
+  return { f, position, preview, start, job, portfolioKey };
+}
+
+test('条件退出要确认绝对期限，1/3/7 天仅限等待，撤权和暂停禁止续期或修改', async t => {
+  const { f, preview, job, portfolioKey } = await exitFixture(t);
+  const {previewId, exitUntil} = await preview({ days: 3, closeSpreadBps: '10' });
+  assert.equal(exitUntil, f.a.at + 3 * 86400000);
+  for (const patch of [{}, { exitUntil: exitUntil! + 1 }, { exitUntil, restoreClose: true }, { exitUntil, continuousReprice: true }]) {
+    await assert.rejects(f.command('start', {previewId, portfolioKey, ...patch}), /只减授权/);
+  }
+  await f.command('start', { previewId, exitUntil, portfolioKey });
+  await f.svc.tick();
+  f.a.at += 86400001;
+  await f.svc.tick();
+  const j = await job();
+  assert.equal(j.status, 'running', j.message);
+  assert.equal(j.conditionalExit?.trigger, undefined);
+  assert.equal(j.autoResume, undefined);
+  assert.equal(f.orders.length, 2);
+  await f.command('control', { action: 'pause', jobId: j.id });
+  const s = await f.state(btc);
+  const args = { jobId: j.id, uid: f.a.uid, remaining: '10', revision: s.revision };
+  await assert.rejects(f.command('control', { ...args, action: 'resume' }), /不可修改或续期/);
+  await assert.rejects(f.command('control', { ...args, action: 'edit-plan', bindingVersion: s.bindingVersion,
+    qty: '9', slice: '1', intervalSec: 10, spreadBps: '0', slippageBps: '5' }), /不可修改或续期/);
+  await f.command('control', { jobId: j.id, action: 'stop' });
+  assert.equal((await job()).status, 'stopped');
+  assert.equal(f.orders.length, 2);
+});
+
+test('条件退出价差按卖多买空的首批深度锁存，24 小时后仍能触发，余批遵守原计划且仅减', async t => {
+  const { f, start, job } = await exitFixture(t);
+  const until = await start({days: 7, closeSpreadBps: '-29', negativePeriods: 2});
+  await f.svc.tick();
+  assert.equal((await job()).conditionalExit?.trigger, undefined);
+  f.a.at += 2 * 86400000;
+  f.flags.editQuotes = ({ gate }) => { gate.bid = '9.994'; gate.bids = [['9.994','1'],['9.990','100']]; };
+  await f.svc.tick();
+  assert.equal(f.orders.length, 2, '仅一档达标不启动');
+  f.a.at += 11000;
+  f.flags.editQuotes = ({ gate }) => { gate.bid = '9.994'; gate.bids = [['9.994','100']]; };
+  const at = f.a.at;
+  await f.svc.tick();
+  const partial = await job();
+  assert.equal(partial.done, '5', partial.message);
+  assert.match(partial.conditionalExit!.trigger!.reason, /首批可成交平仓价差/);
+  assert.equal(partial.conditionalExit?.until, until);
+  assert.equal(partial.validUntil, at + 86400000);
+  f.flags.editQuotes = undefined;
+  f.a.at += 11000;
+  await f.svc.tick();
+  assert.equal((await job()).status, 'completed', (await job()).message);
+  assert.deepEqual(f.orders.slice(2).map(o=>[o.side, o.qty, o.reduceOnly]),
+    [['SELL','5',true],['BUY','5',true],['SELL','5',true],['BUY','5',true]]);
+});
+
+test('条件退出净收益不采信标记价，整仓深度、双腿费用或资金费证据缺失不触发', async t => {
+  const { f, position, start, job } = await exitFixture(t);
+  await start({days: 1, netProfitUsd: '1'});
+  await f.svc.tick();
+  assert.equal(f.orders.length, 2);
+  position.fundingA = '1.25';
+  f.a.at += 11000;
+  await f.svc.tick();
+  assert.equal(f.orders.length, 2);
+  f.a.at += 11000;
+  position.fundingA = '10';
+  position.fundingB = '';
+  await f.svc.tick();
+  assert.equal(f.orders.length, 2);
+  f.a.at += 11000;
+  position.fundingB = '-0.1';
+  f.flags.editQuotes = ({gate}) => { gate.bids = [['9.99','5']]; };
+  await f.svc.tick();
+  assert.equal(f.orders.length, 2);
+  f.a.at += 11000;
+  f.flags.editQuotes = undefined;
+  await f.svc.tick();
+  const j = await job();
+  assert.equal(j.done, '5', j.message);
+  assert.match(j.conditionalExit!.trigger!.reason, /整组估算净收益/);
+});
+
+test('条件退出到期或同量换仓禁发，预览后换号、在途身份改变均中止', async t => {
+  for (const mode of ['expiry', 'before', 'after', 'hedge']) {
+    const { f, preview, job, position, portfolioKey } = await exitFixture(t);
+    const {previewId, exitUntil} = await preview({days: 1, closeSpreadBps: '-40'});
+    const launch = () => f.command('start', { previewId, exitUntil, portfolioKey });
+    if (mode === 'before') {
+      position.id = '711';
+      await assert.rejects(launch(), /持仓状态已变化/);
+    } else {
+      await launch();
+      if (mode === 'expiry') f.a.at = exitUntil!;
+      if (mode === 'after') position.id = '711';
+      if (mode === 'hedge') f.flags.before = async () => { position.id = '711'; };
+      await f.svc.tick();
+      const j = await job();
+      assert.equal(j.status, mode === 'expiry' ? 'stopped' : mode === 'after' ? 'paused' : 'review', j.message);
+    }
+    assert.equal(f.orders.length, mode === 'hedge' ? 3 : 2);
+  }
+});
+
+test('条件退出重启和降级不续跑，主组和次组均持久化停止，原号未决只核单不重发', async t => {
+  for (const mode of ['primary', 'secondary', 'pending']) {
+    const {f, start, job} = await exitFixture(t, undefined, mode === 'secondary');
+    if (mode === 'pending') f.flags.lost = btc.legA.symbol;
+    await start({days: 1, closeSpreadBps: mode === 'pending' ? '-40' : '5'});
+    await f.svc.tick();
+    const original = await job();
+    const count = f.orders.length;
+    if (mode === 'pending') assert.ok(original.pending);
+    else assert.equal(original.status, 'running', original.message);
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'), { readOnly: true });
+    try {
+      const root = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+      const states = [root, ...Object.values<{state: typeof root}>(root._portfolio?.groups ?? {}).map(r => r.state)];
+      const stored = states.find(r => r.job?.id === original.id).job;
+      assert.equal(stored.stopRequested, true);
+      assert.equal(stored.status, mode === 'pending' ? 'review' : 'stopped');
+      assert.equal(stored.autoResume, undefined);
+    } finally { db.close(); }
+    f.restart();
+    f.a.at += 11000;
+    await f.svc.tick();
+    const j = await job();
+    assert.equal(j.status, mode === 'pending' ? 'review' : 'stopped', j.message);
+    assert.equal(j.pending?.text, original.pending?.text);
+    assert.equal(f.orders.length, count);
+  }
+});
+
+test('条件退出仅用最近同周期双腿净额，单腿缺失、错期、重复流水、未结算和分页不全均不触发', async t => {
+  const {f, start, job} = await exitFixture(t);
+  const hour = 3600000;
+  f.a.at += 3 * hour;
+  const last = Math.floor(f.a.at / hour) * hour;
+  let mode = 'single', reads = 0;
+  f.flags.editQuotes = m => {
+    for (const q of [m.gate, m.short]) Object.assign(q, {
+      intervalHours: mode === 'interval' && q === m.gate ? 8 : 1, fundingAt: f.a.at, nextFunding: last + hour,
+    });
+  };
+  f.flags.fundingPage = async () => {
+    reads++;
+    const rows = [last, last - hour].flatMap((at, i) =>
+      [btc.legA, btc.legB].map(({venue, symbol}, n) => ({
+        id: String(10 + i * 2 + n), statement_type: 'FUNDING_FEE', user_id: f.a.uid, exchange_type: venue, symbol,
+        business_id: String(701 + n) + (mode === 'booking' ? '' : '_' + String(at - (mode === 'gap' && i ? hour : 0))),
+        create_time: String(at + 1000), coin: 'USDT', change: n ? '1' : mode === 'positive' && i ? '0' : '-2',
+      })));
+    if (mode === 'single') rows.pop();
+    if (mode === 'duplicate') rows.push({...rows[0]!, id: '99'});
+    if (mode === 'repeat') rows.push(rows[0]!);
+    return {rows, headers: { total: rows.length, offset: 0, limit: 100, headerInvalid: mode === 'page', hasContentRange: false }};
+  };
+  await start({ days: 1, negativePeriods: 2 });
+  for (const sample of ['single','gap','duplicate','repeat','booking','positive','page','interval']) {
+    mode = sample;
+    await f.svc.tick();
+    const j = await job();
+    assert.equal(j.status, 'running', j.message);
+    assert.equal(j.conditionalExit?.trigger, undefined, mode);
+    assert.equal(f.orders.length, 2);
+    f.a.at += 61000;
+  }
+  assert.equal(reads, 7);
+  mode = 'both';
+  await f.svc.tick();
+  const j = await job();
+  assert.equal(j.done, '5', j.message);
+  assert.match(j.conditionalExit!.trigger!.reason, /净资金费连续 2 期为负/);
+});
+
+test('条件退出拒绝共享归属和已有 ADL 保护，不撤销原授权', async t => {
+  const { f, portfolioKey, preview } = await exitFixture(t, async () => {});
+  await f.svc.pollAdl();
+  const s = await f.state(btc);
+  f.a.positionVersion = s.account!.positionVersion;
+  await f.command('rebalance-config', { portfolioKey, bindingVersion: s.bindingVersion,
+    revision: s.revision, authorizationEpoch: s.portfolio!.authorizationEpoch,
+    config:{adl: true, pair: portfolioKey, positionVersion: f.a.positionVersion}});
+  await assert.rejects(preview({days: 1, closeSpreadBps: '-40'}), /ADL 保护冲突/);
+  assert.equal((await f.state(btc)).adl?.enabled, true);
+  assert.equal(f.orders.length, 2);
+
+  const second = await exitFixture(t);
+  const sibling = pair('BTC', 'OKX');
+  second.f.a.leverageBySymbol![sibling.legB.symbol] = '5';
+  const read = second.f.flags.readAccount;
+  second.f.flags.readAccount = undefined;
+  await second.f.launch(sibling);
+  await second.f.svc.tick();
+  second.f.flags.readAccount = read;
+  await assert.rejects(second.preview({days: 1, closeSpreadBps: '-40'}), /独占/);
+});
+
+test('条件退出 Maker 等待期遇 ADL、原号核零后迟到成交或到期即停发，核零单撤余', async t => {
+  for (const mode of ['adl', 'late', 'deadline']) {
+    const {f, start, job} = await exitFixture(t);
+    let push!: PrivatePush;
+    f.flags.openMaker = async notify => {
+      push = notify;
+      return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
+        prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
+    };
+    f.flags.resting = o => {
+      if (mode !== 'deadline') push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
+    };
+    const until = await start({ days: 1, closeSpreadBps: mode === 'adl' ? '100' : '-40' }, {mode: 'maker'});
+    if (mode === 'deadline') f.a.at = until - 1000;
+    await f.svc.tick();
+    if (mode === 'adl') {
+      assert.equal(f.orders.length, 2);
+      push('position', {user_id: f.a.uid, symbol: btc.legA.symbol, attribute: 'ADL'}, f.a.at);
+    } else {
+      assert.equal(f.orders.length, 3, (await job()).message);
+      const o = f.orders[2]!;
+      assert.equal(o.reduceOnly, true);
+      assert.equal(o.status, 'CANCELLED');
+      if (mode === 'late') push('usertrades', {user_id: f.a.uid, text: o.text, qty: '1'}, f.a.at);
+      else assert.ok(o.at <= until + 1000, '跨越授权截止后禁止继续常驻');
+    }
+    f.a.at += 20000;
+    await f.svc.tick();
+    const j = await job();
+    assert.equal(j.status, mode === 'adl' ? 'paused' : mode === 'late' ? 'review' : 'stopped', j.message);
+    assert.equal(f.orders.length, mode === 'adl' ? 2 : 3);
+  }
+});
 
 test('开仓仅普通 Maker 分批任务的启动或继续确认可授予持续追价，旧命令重放不扩大授权', async t => {
   const f = await fixture(t);

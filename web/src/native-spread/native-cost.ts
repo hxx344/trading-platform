@@ -4,9 +4,10 @@ import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio
 import { verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { nativeMakerLeadIsShort, supportsFirstLegMaker } from '../../../src/native-contracts.ts';
 import type { NativeLegDetail, NativeSpreadDetails } from '../../../src/native-spread/details.ts';
+import { timedQuantity } from '../../../src/native-spread/timed.ts';
 import { contractFeeMaxAgeMs, publicFeeCheckedAt } from '../../../src/vendor/perpetual-fees.ts';
 import { nativeMarketMatches, nativeSizingMarket, recent } from './native-amount.ts';
-import { nativeLegLive, type NativeForm } from './native-spread-form.ts';
+import { makeNativeTicket, nativeLegLive, type NativeForm } from './native-spread-form.ts';
 import type { NativePreview } from './native-spread-requests.ts';
 
 type Side = 'long' | 'short';
@@ -16,15 +17,17 @@ const bps = units('10000');
 const percent = units('100');
 
 export function nativeMakerSuggestion(form: NativeForm, quantity: string | null, details: NativeSpreadDetails | null, now: number) {
-  if (!quantity || (form.timed && !form.increase) || (form.mode === 'auto' && form.sizingMode === 'ladder')) return null;
+  if (!quantity || (form.timed && form.mode !== 'open') || (form.mode === 'auto' && form.sizingMode === 'ladder')) return null;
   try {
-    const { data, minimum, step, sizing, bps: band } = nativeSizingMarket(form, details, now);
-    const qty = units(decimal(quantity.trim(), 'positive'));
+    const { data, minimum, step, sizing, books, bps: band } = nativeSizingMarket(form, details, now);
+    const timed = form.timed ? makeNativeTicket(form).automation?.timed : undefined;
+    const batch = timed ? timedQuantity(timed, sizing, timed.totalQuantity, books) : decimal(quantity.trim(), 'positive');
+    const qty = units(batch);
     if (qty % step || qty > units(sizing.maxQuantity) || qty < (form.mode === 'close' ? units(sizing.minQuantity) : minimum)) return null;
     const defaultSide = nativeMakerLeadIsShort({ ...form, firstLegMaker: true, makerLeadSide: undefined }) ? 'short' : 'long';
     const candidates = sides.flatMap(side => {
-      // Only a paired increase can override the default lead. Never offer an unavailable execution path.
-      if ((!form.increase && side !== defaultSide) || !supportsFirstLegMaker(data[side].venue)) return [];
+      // Only offer sides selectable in the current ticket.
+      if ((!form.increase && !timed && side !== defaultSide) || !supportsFirstLegMaker(data[side].venue)) return [];
       const maker = data[side], hedge = data[side === 'long' ? 'short' : 'long'];
       const buy = (form.mode !== 'close') === (side === 'long');
       const own = units(buy ? maker.bid! : maker.ask!);
@@ -46,7 +49,7 @@ export function nativeMakerSuggestion(form: NativeForm, quantity: string | null,
       const hedgeMinimum = side === 'long' ? sizing.shortMinimum : sizing.longMinimum;
       if (form.mode !== 'close' && qty * last < units(hedgeMinimum) * scale) return [];
       const score = buy ? cash - own * qty : own * qty - cash;
-      return [{ side, buy, score, price: fromUnits(own), hedge: hedge.venue, vwap: fromUnits(cash / qty) }];
+      return [{ side, buy, score, batch, price: fromUnits(own), hedge: hedge.venue, vwap: fromUnits(cash / qty) }];
     });
     return candidates.sort((a, b) => a.score === b.score ? 0 : a.score > b.score ? -1 : 1)[0] ?? null;
   } catch { return null; }

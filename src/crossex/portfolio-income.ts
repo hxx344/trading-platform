@@ -83,12 +83,12 @@ export function recentFeeSamples(groups: Executions, floor: number | undefined, 
 // 每腿从交易所本轮创建时点复核到当前。卖出回款 − 买入支出 + 带符号余仓市值
 // 已经包含部分平仓的已实现毛利，不能再叠加累计账本或交易所 closed_pnl。
 function legCycle(list: Fill[], floor: number, scope: string, leg: PairConfig['legA'], account: Account,
-  identity?: [string, string]) {
+  identity?: [string, string], exitValue?: string) {
   if (!identity?.[0] || !/^[1-9]\d{12}$/.test(identity[1])) return;
   const from = Number(identity[1]), { symbol } = leg;
   const mark = decimal(accountDetailFor(account, symbol)?.markPrice);
   const fx = fxRateForCoin(quoteCoinOf(symbol), account.assetPrices);
-  if (!mark?.gt(0) || !fx) return;
+  if ((!exitValue && !mark?.gt(0)) || !fx) return;
   const ids = new Set<string>();
   let opening: Fill | undefined;
   let rebalanceRow = Infinity, rebalanceAt = Infinity;
@@ -115,11 +115,13 @@ function legCycle(list: Fill[], floor: number, scope: string, leg: PairConfig['l
     fees = fees.plus(fee.times(feeFx));
   }
   if (!opening || !qty.eq(accountPosFor(account, symbol))) return;
-  return { opening, rebalanceRow, rebalanceAt, from, gross: cash.plus(mark.times(qty)).times(fx), fees };
+  const valuation = exitValue ? new D(exitValue).times(signedFactor(leg.side)) : mark!.times(qty);
+  return { opening, rebalanceRow, rebalanceAt, from, gross: cash.plus(valuation).times(fx), fees };
 }
 
-export function holdingIncome(row: PortfolioRow, s: Ledger, scope: string, account: Account,
-  groups: Executions, positions?: Positions): PortfolioRow['holding'] {
+type HoldingRow = Pick<PortfolioRow, 'pair' | 'key' | 'pending' | 'pendingLeverage' | 'residual' | 'job' | 'ownedA' | 'ownedB'>;
+export function holdingIncome(row: HoldingRow, s: Ledger, scope: string, account: Account,
+  groups: Executions, positions?: Positions, exitValues?: Record<string, string>): PortfolioRow['holding'] {
   const { pair } = row;
   if (s.binding?.uid !== account.uid || row.key !== pairKey(pair) || row.pending || row.pendingLeverage ||
       row.residual || row.job?.status === 'review' || s.costs?.maker) return;
@@ -139,7 +141,7 @@ export function holdingIncome(row: PortfolioRow, s: Ledger, scope: string, accou
   if (floor === undefined || !positions) return view;
   const { symbols, first } = indexOf(groups);
   const [a, b] = [pair.legA, pair.legB].map(leg =>
-    legCycle(symbols.get(leg.symbol) ?? [], floor, scope, leg, account, positions[leg.symbol]));
+    legCycle(symbols.get(leg.symbol) ?? [], floor, scope, leg, account, positions[leg.symbol], exitValues?.[leg.symbol]));
   if (!first || !a || !b || a.opening.jobId !== b.opening.jobId ||
       Math.min(a.rebalanceRow, b.rebalanceRow) <= Math.max(a.opening.rowid, b.opening.rowid) ||
       Math.min(a.rebalanceAt, b.rebalanceAt) < Math.max(a.opening.order.at, b.opening.order.at)) return view;

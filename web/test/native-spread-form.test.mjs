@@ -796,6 +796,26 @@ test('挂单建议按开平买卖方向、允许的首腿、整批对冲深度�
   assert.equal(nativeMakerSuggestion(none.form, '2', none.data, NOW), null);
 });
 
+test('普通分时开仓双边选挂，按首批数量和对冲档建议，变回单次或平仓不携带旧授权', () => {
+  const { form, data } = nativeCostFixture();
+  const timed = setNativeTimed({ ...form, quantity: '2', firstLegMaker: true }, true);
+  assert.equal(timed.firstLegMaker, undefined);
+  Object.assign(timed.timed, { maxQuantity: '3', spreadPercent: '0.6', maxLegUsdt: '300' });
+  data.short.topBids[0].quantity = '0.7';
+  const pick = nativeMakerSuggestion(timed, '3', data, NOW);
+  assert.deepEqual([pick.side, pick.batch], ['short', '2']);
+  const maker = { ...timed, firstLegMaker: true, makerLeadSide: pick.side };
+  const sent = makeNativeTicket(maker);
+  assert.equal(sent.makerLeadSide, 'short');
+  assert.equal(sent.increase, undefined);
+  assert.throws(() => checkNativePreview(sent, { ...sent, quantity: '2', makerLeadSide: 'long' }), /不一致/);
+  const single = setNativeTimed(maker, false);
+  assert.deepEqual([single.makerLeadSide, single.firstLegMaker, single.timed], [undefined, undefined, undefined]);
+  assert.throws(() => makeNativeTicket({ ...maker, mode: 'close' }), /挂单/);
+  assert.throws(() => makeNativeTicket({ ...maker, shortVenue: 'bybit' }), /挂单/);
+  assert.equal(nativeMakerSuggestion({ ...maker, mode: 'close' }, '2', data, NOW), null);
+});
+
 test('挂单建议按整批对冲最差档核对开仓最小名义额，等于门槛可用，平仓不套开仓门槛', () => {
   const { form, data } = nativeCostFixture('binance', 'bybit');
   data.long.bid = data.long.topBids[0].price = '98';

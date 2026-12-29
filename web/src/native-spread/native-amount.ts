@@ -70,7 +70,7 @@ export function nativeSizingMarket(form: NativeForm, data: NativeSpreadDetails |
     const quantity = (units(item.minNotional) * scale + cost - 1n) / cost * step;
     if (quantity > minimum) minimum = quantity;
   }
-  return { data, sizing, minimum, step, bps };
+  return { data, sizing, books, minimum, step, bps };
 }
 
 export function nativeOpenAmount(form: NativeForm, details: NativeSpreadDetails | null, now: number) {

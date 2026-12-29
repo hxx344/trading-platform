@@ -31,6 +31,10 @@ export function createNativeExecutionModule({ store, connectors, environment }: 
         },
       },
       checkManualOwnership: (plan, session) => native.checkManualOwnership(plan, session),
+      single: {
+        confirm: (leg, plan) => native.single.confirm(leg, plan),
+        guard: (leg, plan, id) => native.single.guard(leg, plan, id),
+      },
     },
     lifecycle: {
       accountChanged: () => native.accountChanged(),
@@ -43,8 +47,8 @@ export function createNativeExecutionModule({ store, connectors, environment }: 
       native = createNativeExecution({ db: store.db, connectors, environment, executor, pairExecution, createNativeRules: nativeRules, nativeDepth, checkExternalNativeConflict });
       const { api } = native;
       const tradeRequests: TradeRequestStatusReader = {
-        writePaths: ['/api/native-spread/start', '/api/native-spread/stop'],
-        operations: ['native-start', 'native-stop'],
+        writePaths: ['/api/native-spread/start', '/api/native-spread/stop', '/api/native-spread/pause', '/api/native-spread/rule-control'],
+        operations: ['native-start', 'native-stop', 'native-pause', 'native-rule-control'],
         read({ operation, requestId }, { subject }) {
           return api.nativeTradeRequestStatus(operation, requestId, subject);
         },

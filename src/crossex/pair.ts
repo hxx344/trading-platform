@@ -227,10 +227,10 @@ export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | '
 }
 
 export const canAutoResume = (plan: Plan) =>
-  !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
+  !plan.exit && !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
 
 export function continuousRepriceScope(plan: Plan) {
-  if (plan.mode !== 'maker' || isLegacyExecution(plan) || !quantityPlan(plan)) return;
+  if (plan.exit || plan.mode !== 'maker' || isLegacyExecution(plan) || !quantityPlan(plan)) return;
   if (canAutoResume(plan)) return 'split';
   if (plan.action === 'close' && new D(plan.qty).eq(plan.slice)) return 'singleClose';
 }

@@ -443,12 +443,23 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       }
     }
     const main = next.get('primary')!;
-    const saved: StoredRoot = { ...main.state };
+    // 条件授权仅在本进程有效。所有组对旧版也必须是停发状态，未决原号和进度原样保留。
+    const persist = (row: Entry): Entry => {
+      const { state } = row, job = state.job;
+      if (!job?.plan.exit && !job?.conditionalExit) return row;
+      const pending = (state.inBatch && !state.rebalance?.pending) || job.pending || job.ioc || job.pendingHedge;
+      if (job.status === 'completed' && !pending) return row;
+      const status = pending || job.status === 'review' ? 'review' : 'stopped';
+      const message = job.status === 'running' ? '服务已重启，条件授权已结束，请核清原单后重新预览' : job.message;
+      return { ...row, state: { ...state, job: { ...job, message, status, stopRequested: true,
+        autoResume: undefined, singleCloseRepriceUntil: undefined, nextAt: null } } };
+    };
+    const saved: StoredRoot = { ...persist(main).state };
     if (Object.keys(budgets).length) saved._rebalanceBudgets = budgets;
     // Keep the upgraded-writer guard even after the last secondary exits.
     if (next.size > 1 || main.state.portfolio || (store.portfolioActive && main.state.binding)) {
       saved._portfolio = { primaryRevision: main.revision, sequence: store.sequence + 1,
-        groups: Object.fromEntries([...next].filter(([key]) => key !== 'primary')) };
+        groups: Object.fromEntries([...next].filter(([key]) => key !== 'primary').map(([key, row]) => [key, persist(row)])) };
     }
     assertWriter();
     const { db: handle, stmts: s } = ensureDb();

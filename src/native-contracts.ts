@@ -48,7 +48,7 @@ export interface NativeTicket extends NativePair {
   quantity: string;
   slippageBps: number;
   firstLegMaker?: true;
-  /** 配对加仓选择挂单场所，不改变原多空方向。 */
+  /** 分时开仓或配对加仓选择挂单场所，不改变原多空方向。 */
   makerLeadSide?: 'long' | 'short';
   emergencyClose?: true;
   /** 绑定服务端已核实的双腿底仓，单次或分时数量均只计新增。 */
@@ -132,7 +132,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
     ticket.increase = { baselineId: text(increase.baselineId, '配对基线', UUID), held: decimalField(increase.held, '每腿现有数量') };
   }
   if (row.makerLeadSide !== undefined) {
-    if (!ticket.increase || !firstLegMaker) reject('native_maker', '仅配对加仓的被动挂单可指定首腿');
+    if (!firstLegMaker || action !== 'open' || (!ticket.increase && !isTimed)) reject('native_maker', '仅分时开仓或配对加仓的被动挂单可指定首腿');
     const side = oneOf(row.makerLeadSide, ['long', 'short'] as const, '首腿挂单交易所');
     if (!supportsFirstLegMaker(side === 'short' ? shortVenue : longVenue)) reject('native_maker', '所选首腿不支持被动只挂单');
     ticket.makerLeadSide = side;
@@ -141,7 +141,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   }
   if (row.automation === undefined) return ticket;
   if (isTimed) {
-    if (firstLegMaker && !ticket.increase) reject('native_maker', '分时委托仅配对加仓支持首腿被动挂单');
+    if (firstLegMaker && (action !== 'open' || !ticket.makerLeadSide)) reject('native_maker', '分时只挂单仅限开仓，并须指定挂单腿');
     const rule = exactKeys(row.automation, ['timed']);
     const params = exactKeys(rule.timed, ['totalQuantity', 'maxQuantity', 'intervalSec', 'spreadPercent',
       ...(action === 'open' ? ['maxLegUsdt'] : [])]);

@@ -77,7 +77,7 @@ export interface MarketFeed {
   isBookCurrent?(quote: Quote): boolean;
   isMarkCurrent?(quote: Quote): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
-  readPair?(pair: PairConfig, fresh: boolean): Promise<Market>;
+  readPair?(pair: PairConfig, fresh: boolean, fundingIntervals?: boolean): Promise<Market>;
   readAdlPair?(pair: PairConfig, targetLeg: 'legA' | 'legB', needBothMarks: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
   protectionPair?(pair: PairConfig, opening: boolean): Promise<Market>;
@@ -790,7 +790,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       ]);
       return { gate, short: other };
     },
-    async readPair(pair, fresh) {
+    async readPair(pair, fresh, fundingIntervals = false) {
       const ttl = fresh ? 0 : 1000;
       const ruleTtl = fresh ? 0 : 15_000;
       const syms = ruleQuery([pair.legA.symbol, pair.legB.symbol]);
@@ -799,8 +799,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
       const capacity = trading ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       const [legA, legB] = await Promise.all([
-        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, koreaPair(pair) || pair.id === 'exdiv'),
-        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, pair.id === 'exdiv'),
+        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, fundingIntervals || koreaPair(pair) || pair.id === 'exdiv'),
+        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, fundingIntervals || pair.id === 'exdiv'),
       ]);
       return { gate: legA, short: legB };
     },

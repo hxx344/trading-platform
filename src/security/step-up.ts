@@ -56,6 +56,8 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/confirm',
   '/api/four-leg/confirm',
   '/api/native-spread/start',
+  '/api/native-spread/rule-preview',
+  '/api/native-spread/rule-control',
   '/api/apyx/reset-vault-rate-peak',
   '/api/apyx/exec/start',
   '/api/apyx/exec/config',
@@ -145,6 +147,7 @@ const EXACT_FORCE_UNWIND = new Set<string>([
 
 const EXACT_EMERGENCY_STOP = new Set<string>([
   '/api/native-spread/stop',
+  '/api/native-spread/pause',
   '/api/options/rfq/cancel',
   '/api/apyx/exec/pause',
   '/api/apyx/exec/stop',

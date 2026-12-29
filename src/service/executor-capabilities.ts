@@ -3,8 +3,10 @@ import type { nativeSpreadModule } from '../native-spread/module.ts';
 type NativeExecution = Parameters<typeof nativeSpreadModule>[0];
 
 export function nativeSpreadExecution(executor: NativeExecution): NativeExecution {
-  const { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, acknowledgeNativeAdl, markNativeManual, nativePreview, startNative, stopNative, nativeLoop } = executor;
-  return { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, acknowledgeNativeAdl, markNativeManual, nativePreview, startNative, stopNative, nativeLoop };
+  const { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, acknowledgeNativeAdl, markNativeManual, nativePreview,
+    startNative, pauseNative, previewNativeControl, confirmNativeControl, stopNative, nativeLoop } = executor;
+  return { nativeConfigured, nativeRequestStatus, nativeState, refreshNativePortfolio, acknowledgeNativeAdl, markNativeManual, nativePreview,
+    startNative, pauseNative, previewNativeControl, confirmNativeControl, stopNative, nativeLoop };
 }
 
 /** Validate the actual capabilities crossing the factory boundary using the canonical projection. */

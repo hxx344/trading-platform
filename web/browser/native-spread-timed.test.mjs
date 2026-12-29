@@ -800,6 +800,56 @@ test('配对加仓与双向 ADL 自动平衡，双视口经原生 HTTP 执行和
   await layout(page, '1280-adl', history);
 });
 
+test('普通分时开仓选择空腿挂单，切回单次清空，在手机确认前不建规则', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  let h;
+  const site = await serve(t, async harness => {
+    h = harness;
+    bindAccounts(h.ex);
+    h.binance.setBook(symbol, { bid: '101000', ask: '101001' });
+    await h.ex.refreshNativePortfolio();
+    return {};
+  }, { nativeSpread: true });
+  const page = await openPage(t, browser, site, viewport);
+  await page.clock.setFixedTime(new Date(h.clock.now));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  const button = name => page.getByRole('button', { name, exact: true });
+  const form = page.locator('#native-ticket');
+  const venue = form.getByLabel('首腿挂单交易所');
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/bybit/binance');
+  await button('分时').click();
+  assert.equal(await venue.locator('option[value="long"]').getAttribute('disabled'), '');
+  await venue.selectOption('short');
+  await button('单次').click();
+  assert.equal(await venue.count(), 0);
+  await button('分时').click();
+  assert.equal(await venue.inputValue(), '');
+  await venue.selectOption('short');
+  await page.getByLabel('每腿总量').fill('0.01');
+  await page.getByLabel('每批上限').fill('0.006');
+  await page.getByLabel('最短间隔').fill('15');
+  await page.getByLabel('开仓价差 ≥').fill('0.5');
+  await page.getByLabel('每腿开仓额度').fill('1500');
+  await layout(page, '1280-timed-maker');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-timed-maker');
+  await button('预览分时开仓').click();
+  const review = page.getByRole('region', { name: '原生交易预览' });
+  await review.getByText(/首批预估 0.006 BTC/).waitFor();
+  assert.match(await review.innerText(), /空腿 · 首腿被动挂单 · Binance/);
+  await button('确认启动分时开仓').click();
+  assert.match(await page.getByRole('dialog').innerText(), /首腿 Binance Post-Only/);
+  assert.equal(h.ex.nativeState().rules.length, 0);
+  await button('确定发送').click();
+  await page.locator('#native-rules').getByText(/首腿挂单 Binance/).waitFor();
+  const [rule] = h.ex.nativeState().rules;
+  assert.deepEqual([rule.ticket.action, rule.ticket.makerLeadSide, rule.ticket.increase], ['open', 'short', undefined]);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+});
+
 test('配对分时加仓在两种宽度共用费率区间，确认按新增总量，空腿先挂再对冲', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| 原生规则暂停改参、批量暂停开仓、分时挂单、未配平单腿，CrossEx 通用条件退出 | [原生跨所](native-spread.md)、[CrossEx](crossex.md)、[回退预览](update.md) |
 | 原生开平价差、金额折算、净收益与规则复制，CrossEx 费率、组合收益和行内操作，双腿参数模板 | [原生跨所](native-spread.md)、[CrossEx](crossex.md) · [审查与验证](reviews/2026-12-30-dual-desk-insights.md) |
 | CrossEx 拒单原因与首腿连续不明拒单暂停 | [CrossEx](crossex.md#拒单原因与连续拒单暂停2026-12-30r3) · [审查与验收](reviews/2026-12-30-crossex-reject.md) |
 | Alpha 老币二次窒息洗盘补充池（`>180d`，<=20 槽、K 线先行短路）与非 EVM（Sui/Solana）轻量晋级标注「非 EVM 需人工复核」（R2，回滚 `v0.414.1`） | [docs/token-regime.md](token-regime.md#alpha-老币二次窒息洗盘补充池与非-evm-轻量晋级2026-12-30r2回滚版本-v04141) · [审查与验收](reviews/2026-12-30-alpha-control-old-nonevm.md) |

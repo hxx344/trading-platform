@@ -9,6 +9,26 @@ import { canHandoffConflict, canSettleLeverage, DEFAULT_DRAFT, jobRecovery, leve
 import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
   sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
 
+test('普通只减条件退出共用服务端语法，授权复述阈值、估费和执行边界，隔离手动与 KORU', () => {
+  const pair = { id: 'custom', legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' },
+    legB: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' }, ratioMode: 'qty', ratio: '1' };
+  const draft = { ...DEFAULT_DRAFT, action: 'close', qty: '5', unit: 'quantity', timed: false, pair };
+  const build = exit => toPlan({ ...draft, exit }, {gate: pair.legA, short: pair.legB}, null, true);
+  assert.equal(build(undefined).exit, undefined);
+  const plan = build({ days: 7, closeSpreadBps: '-3.0', netProfitUsd: '0', negativePeriods: '2' });
+  assert.deepEqual(plan.exit, { days: 7, closeSpreadBps: '-3', netProfitUsd: '0', negativePeriods: 2 });
+  const description = summary(plan, false, {exitUntil: Date.now() + 7 * 86400000});
+  assert.match(description, /任一满足.*≥ -3 bp.*≥ 0 USD.*连续 2 期/);
+  assert.match(description, /每腿 7.5 bp 估费/);
+  assert.match(description, /授权 7 天，截至/);
+  assert.doesNotMatch(description, /重启后同样续跑|重新开多/);
+  for (const exit of [{days: 1}, {days: 2, closeSpreadBps: '1'}, {days: 1, negativePeriods: '1'},
+    {days: 1, netProfitUsd: '-1'}, {days: 1, closeSpreadBps: '1e2'}]) assert.throws(() => build(exit));
+  assert.throws(() => toPlan({ ...draft, action: 'open', exit: plan.exit }, {gate: pair.legA, short: pair.legB}, null));
+  assert.throws(() => toPlan({ ...draft, pair: PAIR_PRESETS[0], exit: plan.exit },
+    {gate: PAIR_PRESETS[0].legA, short: PAIR_PRESETS[0].legB}, null));
+});
+
 test('配对上限按合约与全户持仓选档，换汇、交界、同倍数连续档和步长均向下核算', () => {
   const now = 123456;
   const legA = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDC', side: 'LONG' };

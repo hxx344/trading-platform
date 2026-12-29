@@ -2,6 +2,7 @@ import './crossex.css';
 import { flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
+import { supportsExit, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -30,7 +31,7 @@ const CrossExAccountPanel = lazy(() => import('./CrossExAccountPanel.tsx').then(
 const CrossExProgressPanel = lazy(() => import('./CrossExProgressPanel.tsx').then(m => ({ default: m.CrossExProgressPanel })));
 const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 
-type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
+type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'exit' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
 
 function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings: boolean }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
@@ -226,6 +227,36 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
           }) })} />
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {koreaPair(activePair) && <KoreaConditions vm={vm} state={state} />}
+        {!opening && supportsExit(activePair) && <>
+          <div className="cx-line">
+            <b>平仓方式</b>
+            <div className="cx-seg" role="group" aria-label="平仓方式">
+              <button type="button" aria-pressed={!draft.exit} onClick={() => edit({ exit: undefined })}>普通平仓</button>
+              <button type="button" aria-pressed={!!draft.exit} onClick={() => !draft.exit && edit({ exit: { days: 1 } })}>条件退出</button>
+            </div>
+          </div>
+          {draft.exit && <div className="cx-advanced cx-advanced-body">
+            <small>任一满足即触发，留空不启用。触发后余批仍受下方执行保护限制。</small>
+            <div className="cx-two">
+              {supportsExitSpread(activePair) && <label>平仓价差 ≥（bp）
+                <input maxLength={15} placeholder="未设置" value={draft.exit.closeSpreadBps ?? ''}
+                  onChange={e => edit({ exit: { ...draft.exit!, closeSpreadBps: e.target.value } })} /></label>}
+              <label>估算净收益 ≥（USD）
+                <input inputMode="decimal" maxLength={21} placeholder="未设置" value={draft.exit.netProfitUsd ?? ''}
+                  onChange={e => edit({ exit: { ...draft.exit!, netProfitUsd: e.target.value } })} /></label>
+              <label>净资金费连续为负（期）
+                <input inputMode="numeric" maxLength={2} placeholder="2–7 期" value={draft.exit.negativePeriods ?? ''}
+                  onChange={e => edit({ exit: { ...draft.exit!, negativePeriods: e.target.value } })} /></label>
+              <label>授权有效期
+                <select value={draft.exit.days} onChange={e => edit({ exit: { ...draft.exit!, days: Number(e.target.value) as 1 | 3 | 7 } })}>
+                  <option value={1}>1 天</option><option value={3}>3 天</option><option value={7}>7 天</option>
+                </select></label>
+            </div>
+            {supportsExitSpread(activePair) && <small className="muted">按首批深度算平仓价差，卖出多腿均价 ÷ 买回空腿均价 − 1。</small>}
+            <small className="muted">净收益按整组平仓深度、已收付资金费、实际手续费及每腿 {draft.feeBps || '—'} bp 平仓费估算。资金费只看两腿同期、同间隔的连续结算。缺数据时对应条件不触发。</small>
+            <small className="muted">触发后最多执行 24 小时且不超授权期限。暂停或服务重启后须重新预览。</small>
+          </div>}
+        </>}
         {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
         {spread?.admissionOnly && !preview && <small className="muted">门槛只限挂单。成交后重算 IOC 限价，实际成交价差可能低于门槛。</small>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
@@ -251,12 +282,12 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
       {!preview && (!settings || !live) && <PairLeverage vm={vm} state={state} />}
       {opening && !emptyAmount && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
       <ImpactTable state={state} vm={vm} />
-      {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
+      {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。{draft.exit ? '触发条件后仍须满足执行门槛。' : '启动后按间隔复查，满 24 小时仍未达时暂停。'}</Callout>}
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !vm.reviewing && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
         <b>{adding ? '实盘加仓预览' : '实盘预览'} · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
-        <p className="cx-pre">{summary(preview.plan, false, { portfolio: state.portfolio })}</p>
+        <p className="cx-pre">{summary(preview.plan, false, { portfolio: state.portfolio, exitUntil: preview.exitUntil })}</p>
         {opening && vm.existingQty && <p>{isLegacyPair ? '当前持仓' : '当前主腿持仓'} {vm.existingQty} {sizeUnit}，本次{adding ? '加仓' : '开仓'} {preview.plan.qty} {sizeUnit}，完成后{isLegacyPair ? '每腿' : '主腿'}合计 {new D(vm.existingQty).plus(preview.plan.qty).toFixed()} {sizeUnit}。</p>}
         <p>{previewLimits(preview)}</p>
         {isMakerMode(preview.plan.mode) && <p>

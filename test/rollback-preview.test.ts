@@ -258,11 +258,26 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['exdiv-bitget-koru', 'funding-history-blocks', 'crossex-aster', 'crossex-lighter', 'crossex-portfolio', 'exdiv-okx-koru', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'security-totp-2fa', 'security-audit-db', 'l205-arbiter-quotas', 'risk-control-kill-switch', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'exdiv-arb-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-rule-maintenance', 'crossex-conditional-exit', 'exdiv-bitget-koru', 'funding-history-blocks', 'crossex-aster', 'crossex-lighter', 'crossex-portfolio', 'exdiv-okx-koru', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'security-totp-2fa', 'security-audit-db', 'l205-arbiter-quotas', 'risk-control-kill-switch', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'exdiv-arb-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+});
+
+test('回退到第三批之前按模块提醒核清原单，未发布的 v0.417.0 不可选', () => {
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.419.0');
+  const state = facts({ nativeConfigured: true, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
+  for (const target of ['v0.418.0', 'v0.417.2', 'v0.417.1', 'v0.416.1']) {
+    const answer = report('v0.419.0', target, state);
+    for (const id of ['native-rule-maintenance', 'crossex-conditional-exit']) {
+      const warning = item(answer, id);
+      assert.equal(warning.verdict, 'unknown');
+      assert.match(warning.steps.join(' '), /原号.*对冲/);
+      assert.equal(item(report('v0.419.0', target), id).verdict, 'compatible');
+    }
+  }
+  assert.equal(evaluateRollback({ current: 'v0.419.0', target: 'v0.417.0', facts: state, now: 123 }).supported, false);
+  assert.equal(report('v0.418.0', 'v0.417.2', state).items.some(row => row.id === 'native-rule-maintenance'), false);
 });
 
 test('CrossEx 回退至 Aster 只读版本须核清原号和空仓收藏，未发布的标签仍不可选', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.416.0');
   const known = facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
   const warning = item(report('v0.416.0', 'v0.415.0', known), 'crossex-aster');
   assert.equal(warning.verdict, 'unknown');

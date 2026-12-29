@@ -167,6 +167,10 @@ function describePairJob(summary: JobSummary | null, jobId: string, status: stri
   if (summary?.market === 'hynix') return describeHynixJob(summary, jobId, status, reason);
   if (summary?.market === 'goldoil') return describeGoldOilJob(summary, jobId, status, reason);
   const tail = reason ? `：${clip(reason, 240)}` : '';
+  if (summary?.market === 'native' && summary.preset === 'rebalance' && summary.legs.length === 1) {
+    const leg = summary.legs[0]!, title = (JOB_TITLES[status] ?? status).replace('原油', '原生跨所');
+    return `【${title}】${leg.symbol} ${summary.action === 'open' ? '单腿补齐' : '单腿只减'} · ${VENUE_TEXT[leg.venue] ?? leg.venue} ${leg.side === 'long' ? '多' : '空'} ${clip(leg.filledBarrels, 24)} / ${clip(leg.plannedBarrels, 24)} ${leg.symbol.slice(0, -4)} · 任务 ${short(jobId)}${tail}`;
+  }
   // Without the job's details its market is unknown: the title names no product rather than a wrong one.
   if (!summary || summary.legs.length !== 2) return `【${(JOB_TITLES[status] ?? `原油任务${status}`).replace(/^原油/, '')}】任务 ${short(jobId)}（详情读取失败）${tail}`;
   const title = JOB_TITLES[status] ?? `原油任务${status}`;

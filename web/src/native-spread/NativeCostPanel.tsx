@@ -16,8 +16,8 @@ export function NativeMakerHint({ form, quantity, details, now }: {
   return <div className="ns-span-all ns-sized">
     {pick ? <>
       <strong>挂单建议 · {VENUE_NAMES[form[`${pick.side}Venue`]]} {pick.side === 'long' ? '多腿' : '空腿'}{pick.buy ? '挂买一' : '挂卖一'} {pick.price}</strong>
-      <small>{VENUE_NAMES[pick.hedge]} 在保护范围内的前十档可{pick.buy ? '卖' : '买'} {formatNativeQty(quantity)} {details!.base}，估算均价 {pick.vwap}。
-        {form.increase ? '按可选首腿的双腿毛价比较。' : '仅考察当前可用首腿。'}不计排队和手续费，选择需手动确认。</small>
+      <small>{VENUE_NAMES[pick.hedge]} 在保护范围内的前十档可{pick.buy ? '卖' : '买'} {formatNativeQty(pick.batch)} {details!.base}，估算均价 {pick.vwap}。
+        {form.timed ? '按首批预估量比较可选挂单腿。' : form.increase ? '按可选首腿的双腿毛价比较。' : '仅考察当前可用首腿。'}不计排队和手续费，选择需手动确认。</small>
     </> : <small>暂无挂单建议。需同币结算、有效数量和新鲜双边盘口，对冲腿前十档须在保护范围内覆盖整批。</small>}
   </div>;
 }

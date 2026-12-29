@@ -132,6 +132,8 @@ export function observeRule(db: DatabaseSync, fence: Fence, rule: Rule, now: () 
       event = { kind: 'recovered', since: prior.since, cause: prior.cause };
     }
     fence(() => {
+      if (!db.prepare("SELECT 1 FROM native_spread_rules WHERE id=? AND ended=0 AND coalesce(json_extract(json,'$.revision'),0)=?")
+        .get(rule.id, rule.revision ?? 0)) return;
       if (event) append(db, at, rule.id, rule.ticket, event);
       // Preserve the exact execution envelope, including legacy downgrade guards.
       if (next) db.prepare("UPDATE native_spread_rules SET json=json_set(json,'$.alert',json(?)) WHERE id=? AND ended=0").run(JSON.stringify(next), rule.id);

@@ -9,6 +9,7 @@ export function copyRule(ticket: NativeTicket): NativeForm {
   const base = { symbol, longVenue, shortVenue, quantity: '', slippage: String(ticket.slippageBps),
     open: '', close: '', budget: '', rounds: '1' };
   if (a.timed) return { ...base, mode: ticket.action,
+    ...(ticket.firstLegMaker ? { firstLegMaker: true, makerLeadSide: ticket.makerLeadSide } : {}),
     timed: { totalQuantity: a.timed.totalQuantity, maxQuantity: a.timed.maxQuantity,
       spreadPercent: a.timed.spreadPercent, intervalSec: String(a.timed.intervalSec), maxLegUsdt: a.timed.maxLegUsdt ?? '' } };
   const { ladder, funding } = a;

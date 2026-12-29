@@ -24,5 +24,12 @@
 ## 复审结论与合并门槛
 
 - P0：0；P1：0；P2：全部已修复（含复审发现的 `coinMissing` `makerLeg === 'B'` 取腿修正）。
-- **已运行（Windows 原生，禁 WSL）**：`pnpm check`、`pnpm build:web`、`test/crossex-multi-pair.test.ts`、`test/crossex-auto-resume.test.ts`、`test/crossex-generic-recovery-speed.test.ts`、`test/crossex-r3-hardening.test.ts`、`test/crossex-history.test.ts`、`test/crossex-portfolio.test.ts`、`test/crossex-client.test.ts`、`test/crossex-execution.test.ts`、`test/read-token.test.ts`、`test/mcp-readonly.test.ts`、`web/test/crossex-form.test.mjs`、`web/browser/crossex-balance.test.mjs`（1280/390 含 MAGMA 1:1 通用一键平衡）。
+- **已运行（Windows 原生，禁 WSL）**：`pnpm check`、`pnpm build:web`、`test/architecture.test.ts`、`test/crossex-portfolio-adl.test.ts`、`test/crossex-multi-pair.test.ts`、`test/crossex-auto-resume.test.ts`、`test/crossex-generic-recovery-speed.test.ts`、`test/crossex-r3-hardening.test.ts`、`test/crossex-history.test.ts`、`test/crossex-portfolio.test.ts`、`test/crossex-client.test.ts`、`test/crossex-execution.test.ts`、`test/read-token.test.ts`、`test/mcp-readonly.test.ts`、`web/test/crossex-form.test.mjs`、`web/browser/crossex-balance.test.mjs`（1280/390 含 MAGMA 1:1 通用一键平衡）。
 - **未运行**：真实交易所账户下单验收、服务器部署（交由发布后主线 CI 全量回归及用户自行更新服务器）。
+
+## v0.420.1 CI 修复补充（`dbbf6a37` → `v0.420.1`）
+
+- `v0.420.0`（`dbbf6a37`）主线 CI（`52610528297`）拦截到两处兼容问题，已按最小修复闭环并重新发版 `v0.420.1`（不移动已推送标签 `v0.420.0`）：
+  - `src/read-projections.ts`：移除对 `src/crossex/pair.ts` 的运行时导入（改用 `src/vendor/decimal.mjs` 内联 `formatPairKey`，与 `pairKey` 精度 64 口径一致），满足 `test/architecture.test.ts` 对 `src/http.ts` 公用能力边界的约束。
+  - `test/crossex-portfolio-adl.test.ts`：按新语义更新 7 条旧断言与夹具——残腿补齐统一为 `IOC`（非 `FOK`）；深度不足用例改为低于步长可成交量的 `0.09`；移除已被取消的开仓 `spreadBps` 硬卡断言；仅对首轮 `cx-i-` 对冲模拟部分成交 `3`（不误截获后续修复 `cx-i-`）；在测试夹具 `account()` 补齐基线 `positionVersion: 'fixture-v1'` 以匹配生产 `client.ts` 与 L205 fail-closed 要求（未放宽 `samePairPositionIdentity`）。
+- 复核级别：R2 边界/测试修正（未改动生产交易风控语义），自审并重跑 `pnpm check`、`test/architecture.test.ts`、`test/read-token.test.ts`、`test/mcp-readonly.test.ts` 与 `test/crossex-portfolio-adl.test.ts` 全绿；回滚版本仍为 `v0.419.0`（`f8c04d47`）。

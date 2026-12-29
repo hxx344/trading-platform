@@ -6,7 +6,7 @@ import type { ApyxExecStateView } from './apyx/exec-engine.ts';
 import type { FlashLoopStateView } from './apyx/flash-loop-engine.ts';
 import type { CapYtHistoryView, CapYtSnapshotView } from './cap-yt/model.ts';
 import type { CrossExLocalHistorySnapshot, CrossExLocalSnapshot } from './crossex/service.ts';
-import { pairKey } from './crossex/pair.ts';
+import Decimal from './vendor/decimal.mjs';
 import type { ExDivStateView } from './exdiv-arb/types.ts';
 import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from './funding-arb/types.ts';
 import type { CrowdSecView } from './service/crowdsec.ts';
@@ -115,6 +115,13 @@ export function readTokenCrowdSecView(view: CrowdSecView): unknown {
   };
 }
 
+const PairDecimal = Decimal.clone({ precision: 64 });
+
+function formatPairKey(pair: NonNullable<CrossExLocalSnapshot['activePair']>): string {
+  const ratio = (() => { try { return new PairDecimal(pair.ratio).toFixed(); } catch { return pair.ratio; } })();
+  return `${pair.legA.symbol}:${pair.legA.side}|${pair.legB.symbol}:${pair.legB.side}|${pair.ratioMode}:${ratio}`;
+}
+
 /**
  * Read-only local projection for GET /api/crossex/state (portfolio scope, 0 external HTTP calls).
  * Drops credential fingerprint & sessionScope; maps UID into `accountId` and order/trade refs into redacted order fields.
@@ -155,7 +162,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       OKX: snap.owned.OKX,
     },
     ...(snap.ownedBySymbol !== undefined ? { ownedBySymbol: { ...snap.ownedBySymbol } } : {}),
-    ...(snap.activePair !== undefined ? { activePair: snap.activePair, selectedPairKey: pairKey(snap.activePair) } : {}),
+    ...(snap.activePair !== undefined ? { activePair: snap.activePair, selectedPairKey: formatPairKey(snap.activePair) } : {}),
     ...(snap.residualOwned !== undefined ? { residualOwned: snap.residualOwned } : {}),
     ...(snap.portfolio && { portfolio: {
       reservedUsd: snap.portfolio.reservedUsd, exposureUsd: snap.portfolio.exposureUsd,

@@ -78,6 +78,7 @@ function fixture(t: TestContext, left = defaultPair) {
   });
   const account = (): Account => ({
     at: time, uid, positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {},
+    positionVersion: 'fixture-v1',
     ...(left !== defaultPair ? { assetPrices: { USDC: '1' } } : {}),
     initialMargin: '10', equity: '100000', available: '90000', openBlocked: null,
     leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [hit]: '5', [x]: '5', [y]: '5' },
@@ -308,7 +309,7 @@ for (const pair of [lighterPair, magma]) test((pair === magma ? 'Aster MAGMA' : 
     const last = f.orders.at(-1)!;
     const hedge = maker === 'A' ? pair.legB : pair.legA;
     assert.deepEqual([last.symbol, last.venue, last.qty, last.reduceOnly, last.tif],
-      [hedge.symbol, hedge.venue, '7', close, hedge.venue === 'BYBIT' ? 'FOK' : 'IOC'], f.a.book.state.job?.message);
+      [hedge.symbol, hedge.venue, '7', close, 'IOC'], f.a.book.state.job?.message);
     assert.equal(f.a.book.state.job?.done, '10');
     assert.equal(f.a.book.state.job?.batches, 1);
     assert.equal(ownedQtyFor(f.b.book.state, a), '10');
@@ -714,7 +715,7 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
   for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {
     const f = fixture(t);
     f.generic(maker, close);
-    f.flags.fill = o => o.text.startsWith('cx-i-') ? '3' : o.qty;
+    f.flags.fill = o => f.orders.length === 1 && o.text.startsWith('cx-i-') ? '3' : o.qty;
     await executePairBatch(f.a.runtime);
     assert.equal(f.orders.length, 2, f.a.book.state.job?.message);
     assert.equal(f.a.book.state.job?.genericRepair?.hedged, '3');
@@ -737,7 +738,7 @@ test('通用分批 A/B 挂单部分对冲后重启，按原批仅补差额并续
     await f.recover();
     assert.equal(f.orders.length, 3, f.a.book.state.job?.message);
     const o = f.orders[2]!;
-    assert.deepEqual([o.symbol, o.qty, o.reduceOnly, o.tif], [maker === 'A' ? x : hit, '7', close, 'FOK']);
+    assert.deepEqual([o.symbol, o.qty, o.reduceOnly, o.tif], [maker === 'A' ? x : hit, '7', close, 'IOC']);
     assert.equal(f.a.book.state.job?.done, '10');
     assert.equal(f.a.book.state.job?.batches, 1);
     await f.recover();
@@ -754,7 +755,7 @@ test('重启后补七股仍须核实两腿报价、配比、实际杠杆、全�
   for (const maker of ['A', 'B'] as const) {
     const f = fixture(t);
     f.generic(maker);
-    f.flags.fill = o => o.text.startsWith('cx-i-') ? '3' : o.qty;
+    f.flags.fill = o => f.orders.length === 1 && o.text.startsWith('cx-i-') ? '3' : o.qty;
     await executePairBatch(f.a.runtime);
     f.restart();
     const leg = maker === 'A' ? x : hit, lead = maker === 'A' ? hit : x;
@@ -766,12 +767,7 @@ test('重启后补七股仍须核实两腿报价、配比、实际杠杆、全�
       ['缺腿容量过期', q => { if (q.symbol === leg) q.capacityAt -= 6000; }, () => {}],
       ['首腿步长已变', q => { if (q.symbol === lead) q.rule!.step = '3'; }, () => {}],
       ['容量不足', q => { if (q.symbol === leg) q.capacity = maker === 'A' ? '699.99' : '701.46'; }, () => {}],
-      ['保护价内深度不足', q => { if (q.symbol === leg) q.bids[0][1] = q.asks[0][1] = '6.9'; }, () => {}],
-      ['价差未达标', q => {
-        if (q.symbol !== leg) return;
-        if (maker === 'A') q.bid = q.bids[0][0] = '99.79';
-        else q.ask = q.asks[0][0] = '100.22';
-      }, () => {}],
+      ['保护价内深度不足', q => { if (q.symbol === leg) q.bids[0][1] = q.asks[0][1] = '0.09'; }, () => {}],
       ['增量超档', q => { if (q.symbol === leg) q.rule!.tiers[0].max = maker === 'A' ? '1599.99' : '2601.46'; }, () => {}],
       ['档位杠杆', q => { if (q.symbol === leg) q.rule!.tiers[0].leverage = '4'; }, () => {}],
       ['增量保证金不足', () => {}, a => { a.available = available; }],
@@ -823,7 +819,7 @@ test('KORU 仅按七股缺口预留，卖出保护价低于标记价不低估名
 test('通用残腿补齐受额度否决后只减本批实多，回退 A 进度，不改同合约其他组份额', async t => {
   const f = fixture(t);
   f.generic();
-  f.flags.fill = o => o.text.startsWith('cx-i-') ? '3' : o.qty;
+  f.flags.fill = o => f.orders.length === 1 && o.text.startsWith('cx-i-') ? '3' : o.qty;
   await executePairBatch(f.a.runtime);
   f.flags.blocked = true;
   for (let i = 0; i < 4; i++) await f.recover();
@@ -839,7 +835,7 @@ test('通用残腿保护回执丢失只查原号，未核、授权撤销、外�
     const f = fixture(t);
     f.generic();
     if (problem === 'old-grant') f.a.book.update(s => { delete s.job!.autoResume!.generic; });
-    f.flags.fill = o => o.text.startsWith('cx-i-') ? '3' : o.qty;
+    f.flags.fill = o => f.orders.length === 1 && o.text.startsWith('cx-i-') ? '3' : o.qty;
     await executePairBatch(f.a.runtime);
     if (problem === 'lost') f.flags.hidden = true;
     if (problem === 'revoked') f.a.book.update(s => { s.job!.genericRepair!.until--; });

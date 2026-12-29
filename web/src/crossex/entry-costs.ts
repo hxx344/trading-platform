@@ -1,13 +1,47 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
 import { closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
-import { pricePlan } from '../../../src/crossex/pricing.ts';
-import type { MakerLeg, PairConfig, State } from '../../../src/crossex/types.ts';
+import { pricePlan, type Pricing } from '../../../src/crossex/pricing.ts';
+import { FEE_SAMPLE_TTL, type Account, type MakerLeg, type PairConfig, type Plan, type State } from '../../../src/crossex/types.ts';
+import { currentTaskAccount } from './crossex-display.ts';
 import { matchedBase, toPlan, type Draft } from './crossex-form.ts';
 import type { MakerBooks } from './maker-advice.ts';
 
 export type CostRates = { maker: string; taker: string; rpi: string };
 type Mode = { mode: 'maker' | 'rpi' | 'fok'; makerLeg: MakerLeg };
+
+// 单独的只读假设，不回写 plan.feeBps、价差门槛和下单保证金。
+export function feeRates(state: State, pair: PairConfig, plan: Pick<Plan, 'mode' | 'makerLeg' | 'feeBps'>,
+  now: number, rates?: CostRates) {
+  const history = state.feeSamples;
+  const entries = state.configured && currentTaskAccount(state, now) && history &&
+    history.bindingVersion === state.bindingVersion ? history.entries : [];
+  return [pair.legA, pair.legB].map((leg, i) => {
+    const role = (plan.mode === 'maker' || plan.mode === 'rpi') && (plan.makerLeg ?? 'A') === (i ? 'B' : 'A')
+      ? plan.mode : 'taker';
+    const override = rates?.[role].trim();
+    const coin = quoteCoinOf(leg.symbol);
+    const sample = !override && entries.find(e => e.symbol === leg.symbol && e.role === role && e.coin === coin &&
+      Number.isSafeInteger(e.at) && e.at > 0 && e.at <= now && now - e.at < FEE_SAMPLE_TTL &&
+      /^-?\d{1,5}(\.\d{1,8})?$/.test(e.bps) && new D(e.bps).abs().lte(10000));
+    const text = override || (sample && sample.bps) || plan.feeBps.trim();
+    const bps = /^-?\d{1,5}(\.\d{1,8})?$/.test(text) && new D(text).abs().lte(10000) ? new D(text) : null;
+    return { role, coin, bps, source: override ? '模拟' : sample ? '实收' : '假设', at: sample ? sample.at : null };
+  });
+}
+
+export function previewFees(state: State, pair: PairConfig, plan: Plan, pricing: Pricing, account: Account, now: number) {
+  const rates = feeRates(state, pair, plan, now);
+  const trade = pricing[plan.action];
+  const costs = rates.map(({ role, bps, coin }, i) => {
+    const fx = fxRateForCoin(coin, account.assetPrices);
+    const price = role === 'taker' ? (i ? trade?.shortVwap : trade?.gateVwap) : (i ? pricing.shortLimit : pricing.gateLimit);
+    const qty = i && !isLegacyExecution(plan) ? pricing.nextB : pricing.next;
+    return fx && bps && price && qty && new D(price).gt(0) && new D(qty).gt(0)
+      ? new D(price).times(qty).times(fx).times(bps).div(10000) : null;
+  });
+  return { rates, total: costs[0] && costs[1] ? costs[0].plus(costs[1]) : null };
+}
 
 function quote(q: Quote, book: Book | null, now: number) {
   if (!book || !Number.isSafeInteger(book.at) || book.at > now + 1000 || now - book.at >= 6000 ||
@@ -33,11 +67,6 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
   }
   if (b.rule?.supportRpi && !limitOnlyVenue(pair.legB.venue)) choices.push({ mode: 'rpi', makerLeg: 'B' });
   const sideOf = draft.action === 'open' ? openOrderSide : closeOrderSide;
-  const rate = (key: keyof CostRates) => {
-    const text = rates[key].trim() || draft.feeBps.trim();
-    if (!/^-?\d{1,5}(\.\d{1,8})?$/.test(text) || new D(text).abs().gt(10000)) throw new Error('费率假设无效');
-    return new D(text).div(10000);
-  };
   function estimate(choice: Mode) {
     const { mode, makerLeg } = choice;
     const plan = toPlan({ ...draft, ...choice }, market, account, !!state.portfolio);
@@ -48,6 +77,7 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
     if (priced.errors.length && !priced.waitForSpread) return priced.errors[0];
     let fee = new D(0), impact = new D(0);
     const sizes = [priced.next, legacy ? priced.next : priced.nextB];
+    const applied = feeRates(state, pair, plan, now, rates);
     for (const i of [0, 1]) {
       const q = i ? b! : a!, leg = i ? pair.legB : pair.legA;
       const fx = fxRateForCoin(quoteCoinOf(leg.symbol), account?.assetPrices);
@@ -63,9 +93,11 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
       const value = passive && limit ? qty.times(limit) : fill?.value;
       if (!value?.gt(0)) return '无法覆盖首批';
       impact = impact.plus(value.minus(mid.times(qty)).times(buy ? 1 : -1).times(fx));
-      fee = fee.plus(value.times(fx).times(rate(passive ? mode : 'taker')));
+      const bps = applied[i]?.bps;
+      if (!bps) return '请核对费率假设';
+      fee = fee.plus(value.times(fx).times(bps).div(10000));
     }
-    return { fee, impact, total: fee.plus(impact), sizes: sizes.join(' / '), waiting: priced.waitForSpread };
+    return { fee, rates: applied, impact, total: fee.plus(impact), sizes: sizes.join(' / '), waiting: priced.waitForSpread };
   }
   const rows = choices.map(choice => {
     try { return { ...choice, value: estimate(choice) }; }

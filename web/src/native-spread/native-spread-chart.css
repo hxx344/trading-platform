@@ -1,0 +1,22 @@
+.ns-desk .ns-spread-chart, .ns-desk .ns-quantiles {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-sm);
+  font-size: .75rem; color: var(--text-secondary); font-variant-numeric: tabular-nums;
+  line-height: 1.5; min-width: 0; overflow-wrap: anywhere;
+}
+.ns-desk .ns-spread-chart { margin-inline: var(--ns-pad); }
+.ns-desk .ns-quantiles { grid-column: 1 / -1; gap: var(--space-xs); }
+.ns-desk .ns-quantiles div > span { display: block; }
+.ns-desk :is(.ns-quantiles, .ns-spread-chart) strong { color: var(--text-primary); font-size: .8125rem; }
+.ns-desk :is(.ns-quantiles, .ns-spread-chart) small { font-size: .6875rem; }
+.ns-chart-line { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-sm); }
+.ns-chart-line > :last-child { margin-left: auto; }
+.ns-chart-line [role="group"] { display: flex; gap: var(--space-xs); }
+.ns-chart-line .ns-chip { min-height: 2rem; }
+.ns-chart-open { color: var(--info); }
+.ns-chart-close { color: var(--warning); }
+.ns-chart-open::before, .ns-chart-close::before {
+  content: ''; display: inline-block; width: 1rem; border-top: 2px solid; margin-inline-end: var(--space-xs); vertical-align: middle;
+}
+.ns-chart-close::before { border-top-style: dashed; }
+.ns-spread-plot { height: 166px; min-width: 0; }
+.ns-spread-plot .svg-plot-tooltip { color: var(--text-primary); }

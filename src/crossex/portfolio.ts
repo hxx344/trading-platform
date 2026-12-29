@@ -2,7 +2,7 @@ import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { disarmAdl } from './adl-outcome.ts';
-import { OrderRejected } from './client.ts';
+import { makerBase, OrderRejected } from './client.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
@@ -13,6 +13,7 @@ import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
   legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
 import { registerPortfolioAdl } from './portfolio-adl.ts';
 import { portfolioClient } from './portfolio-account.ts';
+import { holdingIncome, recentFeeSamples } from './portfolio-income.ts';
 import { portfolioErrors as error } from './portfolio-policy.ts';
 import { currentPair, legs, occupied, portfolioRisk, unsettled } from './portfolio-risk.ts';
 import type { Pricing } from './pricing.ts';
@@ -309,6 +310,21 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict ||
         engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
     result.portfolio = risk.view();
+    // 只复用本次状态读取已经核验的全户实仓和近期入账缓存，绝不为展示增加私有请求。
+    const raw = risk.latest(), recent = store.recent;
+    if (raw && raw.uid === root().binding?.uid && raw.uid === result.account?.uid &&
+        raw.at === result.account.at && !result.accountError && recent && !store.blocked.get(idOf(engine))?.()) {
+      try {
+        if (result.activePair) result.feeSamples = { bindingVersion: binding,
+          entries: recentFeeSamples(recent.groups, root().bindingExecFloor, result.activePair, result.now) };
+        const pairs = new Map(result.portfolio.pairs.map(row => [row.key, row]));
+        for (const [scope, { state: s }] of store.rows) {
+          const p = currentPair(s), row = p && pairs.get(pairKey(p));
+          if (!row || s.bindingVersion !== binding || store.blocked.get(scope)?.()) continue;
+          row.holding = holdingIncome(row, s, scope, raw, recent.groups, makerBase(raw)?.positionsBySymbol);
+        }
+      } catch { /* 可选费用凭证损坏时保持可查单，页面将缺项标记为待核。 */ }
+    }
     return result;
   }
   async function preview(raw: unknown, subject: string) {

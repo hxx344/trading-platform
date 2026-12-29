@@ -17,6 +17,7 @@ import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../
 
 import { nativePair, nativeSpreadHref } from '../native-pair-route.ts';
 import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
+import { nativeOpenAmount } from './native-amount.ts';
 
 export {
   DEX_FUNDING_RULE_VENUES, FIRST_LEG_MAKER_VENUES, FUNDING_RULE_VENUES,
@@ -285,6 +286,7 @@ export interface NativeFundingDraft {
   settlementFreeze?: boolean;
 }
 export interface NativeForm extends NativePair {
+  openAmount?: string;
   closePortion?: { percent: number; matched: string };
   increase?: NativeTicket['increase'];
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
@@ -325,12 +327,19 @@ export function setNativeTimed(form: NativeForm, enable: boolean): NativeForm {
     delete next.timed;
     return next;
   }
-  return { ...form, quantity: '', timed: {
+  const { openAmount: _amount, ...base } = form;
+  return { ...base, quantity: '', timed: {
     totalQuantity: form.quantity, maxQuantity: '', intervalSec: '60', spreadPercent: '', maxLegUsdt: '',
   } };
 }
 
-export function makeNativeTicket(form: NativeForm) {
+export function makeNativeTicket(form: NativeForm, details: NativeSpreadDetails | null = null, now = NaN) {
+  if (form.openAmount !== undefined) {
+    const sized = nativeOpenAmount(form, details, now);
+    if (!sized.quantity) throw new Error(sized.issue);
+    const { openAmount: _amount, ...base } = form;
+    form = { ...base, quantity: sized.quantity };
+  }
   const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
   if (form.funding && (draft || form.mode !== 'auto')) throw new Error('资金费条件仅适用于固定数量自动规则。');
   const trimmedSlippage = form.slippage.trim();
@@ -620,7 +629,7 @@ export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
 ): NativeForm {
-  const { funding: _dropFunding, closePortion: _dropPortion, ...base } = setNativeTimed(exitNativeIncrease(prev), false);
+  const { funding: _dropFunding, closePortion: _dropPortion, openAmount: _amount, ...base } = setNativeTimed(exitNativeIncrease(prev), false);
   return { ...base, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
 }
 

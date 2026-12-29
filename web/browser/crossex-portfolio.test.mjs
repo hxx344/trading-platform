@@ -337,6 +337,74 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板不覆盖总额，1280 / 390', { timeout: 45000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders } = await desk(t);
+  const plan = { action: 'open', short: 'OKX', pair: okx, qty: '20', slice: '20', intervalSec: 17,
+    spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25', shortLeverage: '12', feeBps: '3.5', dividend: '0' };
+  async function start(requestId) {
+    const { previewId } = await service.preview(plan, 'fixture');
+    await service.command('start', { confirm: true, requestId, previewId, portfolioKey: pairKey(okx) }, 'fixture');
+    return (await service.state('OKX', 'fixture', { pair: okx })).job;
+  }
+  const job = await start('row-open-1');
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/write/crossex/')) writes.push(req.postDataJSON()); });
+  await open();
+  await panel.getByRole('button', { name: '暂停本组' }).waitFor();
+  const ticket = page.locator('.cx-ticket');
+  assert.equal(await button('Binance').getAttribute('aria-pressed'), 'true');
+  const amount = ticket.getByLabel('每腿参考金额');
+  await amount.fill('1234');
+  await ticket.getByLabel('每批上限').fill('110');
+  await ticket.getByText('常用参数模板').click();
+  await ticket.getByRole('button', { name: '保存模板' }).click();
+  await ticket.getByLabel('每批上限').fill('220');
+  await amount.fill('4321');
+  await ticket.getByRole('button', { name: '套用模板' }).click();
+  assert.equal(await ticket.getByLabel('每批上限').inputValue(), '110');
+  assert.equal(await amount.inputValue(), '4321');
+  await layout(page, '1280-template');
+  let replaced = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const response = await route.fetch(), state = await response.json();
+    const row = state.portfolio.pairs.find(r => r.key === pairKey(okx));
+    if (replaced && row?.job) row.job.id = 'replacement';
+    await route.fulfill({ response, json: state });
+  });
+  await panel.getByRole('button', { name: '暂停本组' }).click();
+  const prompt = page.getByRole('dialog');
+  await prompt.getByText(new RegExp(job.id)).first().waitFor();
+  await prompt.getByRole('button', { name: '取消' }).click();
+  assert.deepEqual(writes, []);
+  await panel.getByRole('button', { name: '暂停本组' }).click();
+  await prompt.waitFor();
+  replaced = true;
+  await confirm('确认暂停');
+  await page.getByText(/停发目标已变化/).first().waitFor();
+  assert.deepEqual(writes, []);
+  replaced = false;
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await panel.getByRole('button', { name: '暂停本组' }).click();
+  await confirm('确认暂停');
+  await panel.getByText(/已暂停/).first().waitFor();
+  assert.equal(writes.length, 1);
+  assert.deepEqual([writes[0].action, writes[0].portfolioKey, writes[0].jobId], ['pause', pairKey(okx), job.id]);
+  assert.equal(orders.length, 0);
+  assert.equal(await button('Binance').getAttribute('aria-pressed'), 'true');
+  await service.command('control', { action: 'stop', jobId: job.id, portfolioKey: pairKey(okx), confirm: true, requestId: 'row-stop-1' }, 'fixture');
+  await start('row-open-2');
+  await service.tick();
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.setViewportSize(mobile);
+  await panel.getByRole('button', { name: /^平仓 · / }).click();
+  await ticket.getByRole('button', { name: '全部可平 20 股' }).waitFor();
+  assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '20');
+  assert.equal(await button('OKX').getAttribute('aria-pressed'), 'true');
+  assert.equal(writes.length, 1);
+  assert.equal(orders.length, 2);
+  await layout(page, '390-row-close');
+});
+
 test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只发送确认增量，1280 / 390', { timeout: 40000 }, async t => {
   const { page, panel, button, confirm, open, service, orders, flags } = await desk(t);
   const submit = async (action, qty, spreadBps, slippageBps) => {

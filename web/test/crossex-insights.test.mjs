@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
-import { flatFundingRate, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
+import { flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
+import { feeRates, previewFees } from '../src/crossex/entry-costs.ts';
 
 const pair = legacyKoruPair('BINANCE'), now = 123000;
 const row = { pair, key: pairKey(pair), ownedA: '2', ownedB: '-2', pnlUsd: '1',
@@ -14,6 +15,47 @@ const account = { at: now, assetPrices: { USDC: '0.9' }, available: '142.34',
 const quote = { venue: 'GATE', markAt: now, mark: '100', funding: '0.001', nextFunding: now + 300000 };
 const market = { gate: quote, short: { ...quote, venue: 'BINANCE', funding: '0.002' } };
 const state = { account, activePair: pair, market, owned: account.positions };
+
+test('列表与详情按同一轮毛利、手续费与资金费合计，不混入累计账本或下期预估', () => {
+  const holding = { at: now, fundingUsd: '-0.1', cycle: { from: 50000, grossUsd: '3', feesUsd: '-0.05' } };
+  const current = { ...row, holding };
+  assert.equal(holdingResult(state, current, now).net.toFixed(), '2.95');
+  assert.equal(holdingResult(state, { ...current, realizedByCoin: null }, now).net.toFixed(), '2.95');
+  assert.equal(holdingResult(state, current, now + 6000), null);
+  assert.equal(holdingResult(state, { ...current, pending: true }, now), null);
+  assert.equal(holdingResult(state, { ...current, holding: { ...holding, at: now - 1 } }, now), null);
+  for (const cycle of [undefined, { from: 1, grossUsd: '3' }, { ...holding.cycle, from: now + 1 }]) {
+    const incomplete = holdingResult(state, { ...current, holding: { ...holding, cycle } }, now);
+    assert.equal(incomplete.net, null);
+    assert.equal(incomplete.funding.toFixed(), '-0.1');
+  }
+});
+
+test('预览按真实挂单腿与角色逐腿选取实收，未命中显示委托假设，过期换绑和缺汇率不沿用', () => {
+  const plan = { mode: 'maker', makerLeg: 'B', action: 'open', pair, short: 'BINANCE', feeBps: '7.5' };
+  const pricing = { next: '10', nextB: '12', shortLimit: '100', open: { gateVwap: '90', shortVwap: '101' } };
+  const feeSamples = { bindingVersion: 'bound', entries: [
+    { symbol: pair.legA.symbol, role: 'taker', coin: 'USDT', at: now, bps: '2' },
+    { symbol: pair.legB.symbol, role: 'maker', coin: 'USDT', at: now, bps: '-1' },
+    { symbol: pair.legA.symbol, role: 'maker', coin: 'USDC', at: now, bps: '1' },
+    { symbol: pair.legB.symbol, role: 'taker', coin: 'USDT', at: now + 1, bps: '1' },
+  ] };
+  const snapshot = { ...state, configured: true, bindingVersion: 'bound', feeSamples };
+  const preview = previewFees(snapshot, pair, plan, pricing, account, now);
+  assert.equal(preview.total.toFixed(), '0.06');
+  assert.deepEqual(preview.rates.map(r => [r.role, r.source]), [['taker', '实收'], ['maker', '实收']]);
+  const values = rates => rates.map(r => [r.source, r.bps.toFixed()]);
+  const fallback = [['假设', '7.5'], ['假设', '7.5']];
+  assert.deepEqual(values(feeRates(snapshot, pair, { ...plan, makerLeg: 'A' }, now)), fallback);
+  assert.deepEqual(values(feeRates(snapshot, pair, { ...plan, mode: 'rpi' }, now)), [['实收', '2'], ['假设', '7.5']]);
+  assert.deepEqual(values(feeRates(snapshot, pair, plan, now, { maker: '0', taker: '', rpi: '' })), [['实收', '2'], ['模拟', '0']]);
+  assert.deepEqual(values(feeRates({ ...snapshot, bindingVersion: 'new' }, pair, plan, now)), fallback);
+  assert.deepEqual(values(feeRates(snapshot, pair, plan, now + 6000)), fallback);
+  const next = now + 86400000;
+  assert.deepEqual(values(feeRates({ ...snapshot, account: { ...account, at: next } }, pair, plan, next)), fallback);
+  assert.equal(previewFees(snapshot, pair, plan, pricing, { ...account, assetPrices: { USDT: '0' } }, now).total, null);
+  assert.equal(plan.feeBps, '7.5');
+});
 
 test('组合净额减手续费含返佣，缺凭证、无汇率和未决不臆算，未混入持仓累计资金费', () => {
   assert.equal(tradeResult(row, account).net.toFixed(), '8.09');

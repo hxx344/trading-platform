@@ -308,6 +308,10 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     await layout(page, (reverse ? '390' : '1280') + '-pump-hl');
     await btn('预览实盘开仓').click();
     await ticket.locator('.cx-preview').waitFor({ timeout: 5000 });
+    const fees = ticket.getByRole('region', { name: '下单前后对照' });
+    await fees.getByText('首批手续费参考').waitFor({ timeout: 5000 });
+    await fees.getByText(/Maker 假设 7.5 bp/).waitFor({ timeout: 5000 });
+    await fees.getByText(/Taker 假设 7.5 bp/).waitFor({ timeout: 5000 });
     await btn('确认实盘计划').click();
     const confirm = await page.getByRole('dialog').innerText();
     assert.match(confirm, /HL PUMP.*USDC/);

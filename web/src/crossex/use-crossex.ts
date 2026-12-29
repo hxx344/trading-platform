@@ -19,7 +19,7 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
-  activePairOfDraft, additionDraft, closeQuickAmounts, closeFingerprint, availableToCloseForPair, balanceBarrier, canAddToPair, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, additionDraft, closeQuickAmounts, closeFingerprint, rowCloseDraft, availableToCloseForPair, balanceBarrier, canAddToPair, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
   leverageDraft, matchedBase, matchesAddition, num, ownershipError, pairLeverageDraft, previewLimits, refusalHint, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
@@ -252,6 +252,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const next = additionDraft(row, freshAccount.uid, row.key === activeKey ? freshAccount.positionVersion ?? null : undefined);
     if (next) selectPair(row.pair, next);
   }
+  function fillClose(row: PortfolioRow) {
+    if (!state || !freshAccount || unavailable || busy) return;
+    const next = rowCloseDraft(state, row);
+    if (next) selectPair(row.pair, next);
+  }
   const addition = draft.addition;
   const awaitingPosition = !!addition && addition.positionVersion === undefined;
   const additionChanged = !!addition && !switchingPair && !awaitingPosition &&
@@ -354,13 +359,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
   }
 
-  async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop) {
+  async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop, pauseRow?: PortfolioRow) {
     if (!dialog.isAlive()) return;
     if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
     const scoped = !!state?.portfolio && operation !== 'setup' && operation !== 'portfolio';
     const authorizationEpoch = operation === 'rebalance-config' ? state?.portfolio?.authorizationEpoch : undefined;
     const checkScope = () => {
       const { state: current, activeKey: selected } = latest.current;
+      if (pauseRow && (!scoped || operation !== 'control' || body.action !== 'pause' || body.jobId !== pauseRow.job?.id ||
+          !current?.portfolio?.pairs.some(r => sameRunningRow(r, pauseRow)))) throw new Error('暂停目标已变化，请重新核对组合和任务');
       if (operation === 'rebalance-config' && current?.portfolio?.authorizationEpoch !== authorizationEpoch) {
         throw new Error('自动保护授权已变化，请刷新后重新确认');
       }
@@ -380,7 +387,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {
-          ...body, ...(scoped ? pairScope : {}), ...(authorizationEpoch !== undefined && { authorizationEpoch }),
+          ...body, ...(pauseRow ? { portfolioKey: pauseRow.key } : scoped ? pairScope : {}), ...(authorizationEpoch !== undefined && { authorizationEpoch }),
           requestId, sessionScope, confirm: true,
         }, { timeoutMs: 30000 });
       } catch (error) {
@@ -836,7 +843,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     await write('control', { action: 'edit-plan', ...scope, ...fields });
   });
 
-  const control = (action: Exclude<Control, 'edit-plan' | 'resolve-conflict' | 'handoff-conflict'>) => perform(async () => {
+  const sameRunningRow = (row: PortfolioRow, target: PortfolioRow) => row.key === target.key && samePair(row.pair, target.pair) &&
+    row.job?.status === 'running' && row.job.id === target.job?.id && samePair(resolvePair(row.job.plan), target.pair);
+  const control = (action: Exclude<Control, 'edit-plan' | 'resolve-conflict' | 'handoff-conflict'>, pauseRow?: PortfolioRow) => perform(async () => {
+    if (pauseRow && (action !== 'pause' || !state?.portfolio?.pairs.includes(pauseRow) || !sameRunningRow(pauseRow, pauseRow))) return;
+    const job = pauseRow ? pauseRow.job : switchingPair ? null : state?.job;
     if (!job) return;
     if (action === 'archive-missing') {
       if (unavailable || !state || !job.pending || !canArchiveMissing(state, serverNow())) return;
@@ -885,22 +896,25 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
             : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
-    const confirm = (original?: string) => (resume ? tradeDialog : dialog).confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
+    const confirm = (original?: string) => (resume ? tradeDialog : dialog).confirm(scopedStopQuestion(original, (pauseRow ? formatPairLabel(pauseRow.pair) + '\n' : '') + '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + (groupHandoff ? '本组外部平仓交接' : label),
       confirmLabel: groupHandoff ? '确认仅交接本组' : action === 'handoff' ? '确认已全平并交接' : '确认' + label,
       tone: action === 'resume' || action === 'resume-hedge' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
     });
     // 自动恢复会在确认期间切换任务状态。暂停和停止对这几种状态的含义相同，由服务端复核。
-    const same = (current: State | null) => dialog.isAlive() && current?.job?.id === job.id &&
+    const same = (current: State | null) => pauseRow
+      ? dialog.isAlive() && current?.sessionScope === sessionScope && current?.bindingVersion === state?.bindingVersion &&
+        !!current?.portfolio?.pairs.some(r => sameRunningRow(r, pauseRow))
+      : dialog.isAlive() && current?.job?.id === job.id &&
       current.bindingVersion === state?.bindingVersion && current.sessionScope === sessionScope && matchesPortfolio(current, activeKey) &&
       (!reviewClose || current.revision === state?.revision) &&
       (current.job.status === job.status || (Boolean(job.autoResume) && (action === 'pause' || action === 'stop') &&
         ['running', 'paused', 'review'].includes(current.job.status)));
     if (action === 'stop' || action === 'pause') {
       await write('control', body, {
-        target: action + '/' + job.id + (reviewClose ? '/review/' + state!.revision : ''), confirmFirst: true, confirm,
+        target: action + '/' + job.id + (reviewClose ? '/review/' + state!.revision : ''), confirmFirst: true, checkFirst: !!pauseRow, confirm,
         visible: () => same(latest.current.state), current: async () => same(await api<State>(latest.current.path)),
-      });
+      }, pauseRow);
     } else if (await confirm()) {
       const current = latest.current;
       if (current.unavailable || !current.state || !same(current.state)) throw new Error('任务状态已变化，请重新核对');
@@ -997,7 +1011,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
-    additionRow, additionDisabled, fillAddition, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
+    additionRow, additionDisabled, fillAddition, fillClose, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
     toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,

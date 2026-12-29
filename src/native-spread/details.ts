@@ -14,6 +14,7 @@ import { variationalProbeQty } from '../live/variational.ts';
 import { ShapeError, amount, describe, list, record } from '../live/values.ts';
 import type { VariationalSession } from '../monitor/variational-session.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
+import { resolveTakerFee, type TakerFee } from '../vendor/perpetual-fees.ts';
 import {
   VAR_STATS_V2_URL, parseVarStatsWithQuotes, type VarListingQuotes, type VarQuoteTier, type VarStatsListing,
 } from '../vendor/variational-stats.ts';
@@ -45,6 +46,7 @@ export interface DepthImpactEstimate {
 }
 
 export interface LegFundingDetail {
+  observedAt?: number | null;
   rate: number | null;
   intervalHours: number | null;
   rate8h: number | null;
@@ -54,6 +56,10 @@ export interface LegFundingDetail {
 }
 
 export interface LegSpecDetail {
+  /** Only the executable instrument directory supplies these limits. */
+  catalogVersion?: string;
+  minNotional?: string;
+  maxMarketQuantity?: string;
   settleAsset: SettleAsset;
   contractSize: string | null;
   quantityStep: string | null;
@@ -97,6 +103,7 @@ export interface VarIndicativeDetail {
 }
 
 export interface NativeLegDetail {
+  takerFee?: TakerFee;
   side: 'long' | 'short';
   venue: Venue;
   venueName: string;
@@ -177,6 +184,9 @@ export interface NativeSpreadDetails {
 }
 
 export interface PerpetualQuoteSnapshot {
+  takerFeeRate?: number | null;
+  takerFeeSource?: string | null;
+  takerFeeAt?: number | null;
   exchange: string;
   symbol: string;
   base: string;
@@ -885,6 +895,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const venueSymbol = nativeVenueSymbol(venue, symbol);
     const warnings: string[] = [];
     const monitor = monitorQuoteOf(venue, venueSymbol, base);
+    const startedAt = now();
 
     const [instrument, posResult, bookAndFund] = await Promise.all([
       getInstrumentCached(venue, symbol, signal, warnings),
@@ -905,6 +916,12 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     let quoteSource: string | null = null;
     const settleAsset = VENUE_SETTLE_ASSET[venue];
     let spec: LegSpecDetail = {
+      ...(instrument && instrument.venue === venue && instrument.symbol === symbol && instrument.settleAsset === settleAsset
+        && (venue !== 'gate' || instrument.contractSize === '1') ? {
+          catalogVersion: instrument.catalogVersion,
+          minNotional: instrument.minNotional,
+          maxMarketQuantity: instrument.maxMarketQuantity,
+        } : {}),
       settleAsset,
       // Gate depth is already in base units. Show its wire contract face value
       // separately without applying it to book levels a second time.
@@ -941,7 +958,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         // 周期读不到时不按 8 小时猜：该腿的资金费留空。
         const nums = contract.fundingRate === null || contract.fundingIntervalHours === null
           ? null : fundingNumbers(finiteNumber(contract.fundingRate), contract.fundingIntervalHours);
-        if (nums && nums.rate !== null) funding = { ...nums, nextAt: contract.nextFundingAt, source: 'rest' };
+        if (nums && nums.rate !== null) funding = { ...nums, nextAt: contract.nextFundingAt, source: 'rest', observedAt: contract.fundingAt ?? startedAt };
       } else {
         warnings.push(`${name} 标记价与资金费读取失败：${describe(bookAndFund.contractRes.reason)}`);
       }
@@ -961,7 +978,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         indexPrice = contract.oraclePrice;
         // 每小时结算一次；下次结算在下一个整点。
         const nums = fundingNumbers(contract.fundingRate === null ? null : finiteNumber(contract.fundingRate), 1);
-        if (nums.rate !== null) funding = { ...nums, nextAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000, source: 'rest' };
+        if (nums.rate !== null) funding = { ...nums, nextAt: (Math.floor(contract.receivedAt / 3_600_000) + 1) * 3_600_000, source: 'rest', observedAt: contract.receivedAt };
         if (contract.onlyIsolated) warnings.push('Hyperliquid 该合约只支持逐仓保证金');
       } else {
         warnings.push(`Hyperliquid 标记价与资金费读取失败：${describe(bookAndFund.contractRes.reason)}`);
@@ -997,7 +1014,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           const hours = (bookAndFund.intervalRes.status === 'fulfilled' ? bookAndFund.intervalRes.value : null) ?? freshMonitorHours;
           const nums = fundingNumbers(fr, hours);
           if (nums.rate !== null) {
-            funding = { ...nums, nextAt: nt, source: 'rest' };
+            funding = { ...nums, nextAt: nt, source: 'rest', observedAt: normalizeTimestampMs(p.time) ?? startedAt };
           } else if (fr !== null && hours === null) {
             warnings.push('Binance 资金费结算周期暂不可用，已省略年化换算');
           }
@@ -1059,7 +1076,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             const nt = normalizeTimestampMs(row.nextFundingTime);
             const nums = fundingNumbers(fr, hours);
             if (nums.rate !== null) {
-              funding = { ...nums, nextAt: nt, source: 'rest' };
+              funding = { ...nums, nextAt: nt, source: 'rest', observedAt: normalizeTimestampMs(root.time) ?? startedAt };
             } else if (fr !== null && hours === null) {
               warnings.push('Bybit 资金费结算周期暂不可用，已省略年化换算');
             }
@@ -1078,6 +1095,10 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       const meta = bookAndFund.metaRes.status === 'fulfilled' ? bookAndFund.metaRes.value : null;
       if (meta) {
         contractSize = meta.contractSize;
+        if (instrument && cmp(instrument.contractSize, meta.contractSize) !== 0) {
+          delete spec.catalogVersion;
+          warnings.push('OKX 盘口与执行目录面值不一致，暂不按金额折算');
+        }
         if (!instrument) {
           spec = {
             settleAsset: 'USDT',
@@ -1126,7 +1147,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             hours = hours ?? freshMonitorHours;
             const nums = fundingNumbers(fr, hours);
             if (nums.rate !== null) {
-              funding = { ...nums, nextAt: ft ?? nt, source: 'rest' };
+              funding = { ...nums, nextAt: ft ?? nt, source: 'rest', observedAt: normalizeTimestampMs(row.ts) ?? startedAt };
             } else if (fr !== null && hours === null) {
               warnings.push('OKX 资金费结算周期暂不可用，已省略年化换算');
             }
@@ -1260,9 +1281,18 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const quoteStale = quoteTime === null || !Number.isFinite(quoteTime)
       ? true
       : (quoteTime > currentNow + 5_000 || currentNow - quoteTime > CEX_STALE_MS);
+    // The display fallback can match by base. Never borrow another listing's fee metadata.
+    const listed = monitor && monitor.symbol === venueSymbol && (monitor.base === base || monitor.base === `EQUITY:${base}`)
+      && (monitor.multiplier ?? 1) === (scaled ? 1000 : 1) && monitor.contractKind !== 'quanto'
+      && (monitor.quoteCurrency === settleAsset || (venue === 'hyperliquid' && monitor.quoteCurrency === 'USDT')) ? monitor : null;
+    if (funding.source === 'monitor') funding.observedAt = listed?.fundingAt ?? listed?.receivedAt ?? null;
+    const takerFee = resolveTakerFee(listed ?? {
+      exchange: venue, symbol: venueSymbol, base: instrument?.assetClass === 'equity' ? `EQUITY:${base}` : base, quoteCurrency: settleAsset,
+    }, {}, currentNow);
 
     return {
       side,
+      takerFee,
       venue,
       venueName: VENUE_NAMES[venue],
       venueSymbol,
@@ -1371,7 +1401,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
           const nextAt = normalizeTimestampMs(body?.next_funding_time ?? body?.next_funding_at ?? body?.next_settlement_time ?? root?.next_funding_time);
           const nums = fundingNumbers(rate, intervalHours);
           if (nums.rate !== null) {
-            const result: LegFundingDetail = { ...nums, nextAt, source: 'rest' };
+            const result: LegFundingDetail = { ...nums, nextAt, source: 'rest', observedAt: time };
             varFundingCache.set(cacheKey, { funding: result, expiresAt: now() + VAR_FUNDING_TTL_MS });
             return result;
           }

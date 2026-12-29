@@ -58,7 +58,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
     openMaker: undefined as CrossExClient['openMaker'], resting: undefined as undefined | ((o: Order) => void),
-    loseQuota: false, renewals: 0, released: 0 };
+    loseQuota: false, renewals: 0, released: 0, fee: undefined as string | undefined };
   const opts: ServiceOptions = {
     dir, now: () => a.at, assertWriter() {}, holdLocks: async () => {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
@@ -105,7 +105,8 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
           flags.resting(o);
           return id;
         }
-        orders.push({ ...intent, id, at: a.at, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price || '10' });
+        orders.push({ ...intent, id, at: a.at, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price || '10',
+          ...(flags.fee && { fee: flags.fee, feeCoin: 'USDT' }) });
         a.positionsBySymbol![sym] = String(Number(a.positionsBySymbol![sym] ?? 0) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
         if (sym.includes('_KORU_')) a.positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX'] = a.positionsBySymbol![sym]!;
         if (sym === flags.lost) throw new Error('lost');
@@ -457,6 +458,31 @@ test('跨组合并发开仓使用一个 UID 锁，原号独立，两组可分别
   assert.equal(f.a.positionsBySymbol![eth.legA.symbol], '10');
   assert.equal(f.orders.length, 6);
   assert.ok(f.orders.slice(4).every(o => o.reduceOnly));
+});
+
+test('组合只读状态用同绑定终态取实收费率，无需历史请求，未选中行也显示独占资金费', async t => {
+  const f = await fixture(t);
+  f.flags.fee = '0.01';
+  await f.launch(btc);
+  await f.svc.tick();
+  const symbols = [btc.legA.symbol, btc.legB.symbol];
+  f.a.positionDetailsBySymbol = {
+    [symbols[0]!]: { qty: '10', markPrice: '10', fundingFee: '0.08' },
+    [symbols[1]!]: { qty: '-10', markPrice: '10', fundingFee: '-0.03' },
+  };
+  f.restart();
+  const state = (pair: PairConfig) => f.svc.state('BINANCE', 'mock', { pair, history: false });
+  const s = await state(btc);
+  assert.equal(s.historyLoaded, false);
+  assert.equal(s.feeSamples?.bindingVersion, s.bindingVersion);
+  assert.deepEqual(s.feeSamples?.entries.map(e => e.symbol), symbols);
+  assert.ok(s.feeSamples?.entries.every(e => e.role === 'taker' && e.coin === 'USDT' && Number(e.bps) > 0));
+  const other = await state(eth);
+  assert.deepEqual(other.feeSamples?.entries, []);
+  const held = other.portfolio!.pairs.find(r => r.key === pairKey(btc))!;
+  assert.equal(held.holding?.fundingUsd, '0.05');
+  assert.equal(held.holding?.cycle, undefined, '没有持仓周期证据，不能填入累计交易收益');
+  assert.equal(f.orders.length, 2);
 });
 
 test('先持有 BTC 再开旧 KORU，平 BTC 时 KORU 仍配平，重启不串组', async t => {

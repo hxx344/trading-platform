@@ -1,0 +1,5 @@
+.order-preset{min-width:0;grid-column:1/-1;color:var(--text-muted);font-size:var(--text-sm)}
+.order-preset summary{cursor:pointer;color:var(--info);width:fit-content;padding-block:var(--space-xs)}
+.order-preset-row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-xs);margin-block:var(--space-xs)}
+.order-preset .order-preset-row select{width:auto;max-width:100%}
+.order-preset small{display:block;overflow-wrap:anywhere;line-height:1.6}

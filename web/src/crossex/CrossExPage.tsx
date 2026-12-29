@@ -15,6 +15,7 @@ import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
+import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { closeQuickAmounts, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
@@ -217,6 +218,12 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
         {adding && vm.additionRow?.adl && <Callout tone="warning">启动加仓后本组 ADL 保护会解除，需重新核对开启。</Callout>}
         {!emptyAmount && amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
         {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
+        <OrderPreset scope={{ desk: 'crossex', pair: vm.activeKey, action: draft.action,
+          unit: amount ? isLegacyExec ? 'USDT' : 'USD' : sizeUnit, timed: draft.timed, sizing: amount ? 'amount' : 'quantity' }}
+          values={{ slippage: draft.slippageBps, batch: amount ? draft.sliceAmount : draft.slice, interval: draft.intervalSec }}
+          apply={p => edit({ slippageBps: p.slippage, ...(p.batch && p.interval && {
+            intervalSec: p.interval, ...(amount ? { sliceAmount: p.batch } : { slice: p.batch }),
+          }) })} />
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {koreaPair(activePair) && <KoreaConditions vm={vm} state={state} />}
         {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}

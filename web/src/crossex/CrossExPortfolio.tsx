@@ -10,7 +10,7 @@ import { canAddToPair, formatDecimal, sizeLabel, VENUE } from './crossex-form.ts
 import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
-import { PairEarnings } from './CrossExInsights.tsx';
+import { PairEarnings, PairNetSummary } from './CrossExInsights.tsx';
 import { tradeResult } from './desk-insights.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-portfolio.css';
@@ -118,6 +118,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
     <td className="num" data-label="预留保证金 · USD">
       <b>{usd(row.reservedUsd)}</b>
       <small>{protection || '—'}</small>
+      <PairNetSummary row={row} vm={vm} />
     </td>
     <td className="cx-portfolio-job">
       <span className={attention(row) ? 'cx-warn' : job?.status === 'running' ? 'cx-portfolio-running' : undefined}>
@@ -141,8 +142,14 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
           vm.fillAddition(row);
           jump('.cx-ticket', row.key);
         }}>加仓</button>}
-      {selected && !vm.switchingPair && job?.status === 'running' && <button type="button" className="button secondary"
-        disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停本组</button>}
+      {canAddToPair(row) && <button type="button" className="button secondary"
+        disabled={!fresh || vm.busy || vm.unavailable || (selected && vm.marketOnly)}
+        aria-label={'平仓 · ' + title} title={'填入只减平仓计划 · ' + title} onClick={() => {
+          vm.fillClose(row);
+          jump('.cx-ticket', row.key);
+        }}>平仓</button>}
+      {!vm.switchingPair && job?.status === 'running' && <button type="button" className="button secondary"
+        disabled={vm.stopBusy} aria-label={selected ? '暂停本组' : '暂停本组 · ' + title} title={'暂停 · ' + title} onClick={() => void vm.control('pause', selected ? undefined : row)}>暂停本组</button>}
     </td>
   </tr>;
 }
@@ -197,7 +204,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
       : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
     {pairs.length > 0 && <div className="cx-portfolio-note">
       <small className={!account || portfolio.exposureUsd == null ? 'cx-warn' : 'muted'}>
-        {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示 · 交易净额不含资金费
+        {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示 · 交易净额按账本累计，不含资金费 · 综合收益按本轮持仓计
       </small>
       {(pairs.length > 4 || filter !== 'all') && <div className="cx-seg" role="group" aria-label="筛选组合">
         {([['all', '全部'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>

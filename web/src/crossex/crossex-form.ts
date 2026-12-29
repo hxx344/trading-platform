@@ -826,10 +826,19 @@ export function ownershipError(state: State, plan: Pick<Plan, 'short' | 'pair' |
   return null;
 }
 
-export function closeFingerprint(state: State, pair: PairConfig) {
+export function closeFingerprint(state: State, pair: PairConfig, row?: PortfolioRow) {
+  if (row) return JSON.stringify([pairKey(pair), state.account?.uid, state.bindingVersion, row.revision, row.job?.id, row.ownedA, row.ownedB]);
   const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
   return JSON.stringify([pairKey(pair), state.account?.uid, state.bindingVersion, state.revision, state.job?.id,
     owned[pair.legA.symbol], owned[pair.legB.symbol]]);
+}
+
+// A row is a draft source, never a substitute for the selected pair's live position and rules.
+export function rowCloseDraft(state: State, row: PortfolioRow): Draft | null {
+  if (!state.portfolio?.pairs.includes(row) || !state.account?.uid || !canAddToPair(row)) return null;
+  const qty = new D(row.ownedA).abs().toFixed();
+  return { ...entryDraft(row.pair), action: 'close', unit: 'quantity', qty, slice: qty, timed: false,
+    closeBasis: { pct: 100, fingerprint: closeFingerprint(state, row.pair, row) } };
 }
 
 // 快捷比例只填主腿计划。名义组合平仓按两腿实际归属比例折回对冲腿，不能用当前标记价反算。

@@ -403,7 +403,7 @@ export function App() {
       case 'funding-arb': return state?.modules.fundingArb === false
         ? <DisabledModulePanel label="资金费套利" />
         : <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
-      case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
+      case 'native-spread': return <NativeSpreadPage hasPerpetualMonitor={hasPerpetualMonitor} key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'apyx': return state?.modules.apyx === false

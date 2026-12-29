@@ -21,10 +21,16 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
     s.activePair = s.ownedPair = pair;
+    s.feeSamples = { bindingVersion: s.bindingVersion, entries: [
+      { symbol: pair.legA.symbol, role: 'taker', coin: 'USDT', bps: '2.5', at: s.now - 60000 },
+      { symbol: pair.legB.symbol, role: 'rpi', coin: 'USDT', bps: '-0.4', at: s.now - 30000 },
+    ] };
     if (rotated) s.bindingVersion += 'v2';
     s.portfolio = { ...s.portfolio, activeKey: key, pairs: [{ pair, key, revision: 2, saved: true,
       ownedA: '10', ownedB: '-10', pending: false, job: null, residual: false, adl: false, rebalance: false,
       pnlUsd: '5', realizedByCoin: { USDT: '20' }, feesByCoin: { USDT: '1' },
+      holding: { at: s.account.at, fundingUsd: '0.1',
+        ...(!rotated && { cycle: { from: s.now - 70000, grossUsd: '5.3', feesUsd: '-0.02' } }) },
       spreadBps: null, at: null, reservedUsd: '0', exposureUsd: '200' }] };
     s.owned = s.account.positions = { GATE: '10', BINANCE: '-10', OKX: '0' };
     Object.assign(s.market.gate, { intervalHours: 8, fundingAt: s.now });
@@ -57,6 +63,11 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   assert.equal(await page.locator('.cx-history').isVisible(), false);
   const card = page.getByRole('region', { name: '当前组合收益' });
   await card.getByText('+24', { exact: true }).waitFor();
+  await card.getByText('+5.42', { exact: true }).waitFor();
+  const list = page.getByRole('table', { name: '组合持仓与任务' });
+  await list.getByText('+5.42', { exact: true }).waitFor();
+  await list.getByText('+0.1', { exact: true }).waitFor();
+  await list.getByText('实收手续费 -0.02').waitFor();
   await card.getByText('+0.1', { exact: true }).waitFor();
   await card.getByText('+32.85%', { exact: true }).waitFor();
   assert.equal(calls.length, 0);
@@ -87,6 +98,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await qty.fill('50');
   await page.getByLabel('每批上限').fill('15');
   const costs = page.getByRole('region', { name: '首批成本比较' });
+  await costs.getByText(/Taker 实收 2.5 bp · USDT/).first().waitFor();
+  await costs.getByText(/Taker 假设 7.5 bp/).first().waitFor();
   await costs.locator('summary').click();
   await costs.getByLabel('Maker (bp)').fill('-1');
   await costs.getByLabel('Maker (bp)').press('Enter');
@@ -101,6 +114,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await table.getByText('+0.76 USDT').waitFor();
   rotated = true;
   await table.waitFor({ state: 'hidden' });
+  await list.getByText(/综合净收益.*待核/).waitFor();
+  await card.getByText(/本轮综合净收益.*待核/).waitFor();
   assert.equal(await card.getByText('+0.76 USDT').count(), 0);
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);

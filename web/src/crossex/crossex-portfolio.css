@@ -85,6 +85,8 @@
   .cx-portfolio-table tbody tr>th.cx-portfolio-name{padding-right:6rem}
   .cx-portfolio-action .button{display:block;margin-left:auto}
   .cx-portfolio-action .button+.button{margin-left:auto}
+  .cx-portfolio-table tr[data-selected=true] .cx-portfolio-action:has(.button + .button) .button:first-child{display:none}
+  .cx-portfolio-action .button:first-child + .button{margin-top:0}
   .cx-portfolio-job{grid-column:1/-1;grid-row:2}
   .cx-portfolio-job small{display:inline;margin-right:var(--space-xs)}
   .cx-portfolio-scroll{max-height:clamp(16rem,43vh,23rem)}

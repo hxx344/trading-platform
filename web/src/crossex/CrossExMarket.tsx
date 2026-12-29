@@ -161,7 +161,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
           {showRpiA && !bbo && <small>含 RPI <b>{spread(inclusive[side]?.spreadBps)}</b></small>}
         </div>;
       })}
-      {!bbo && <div><span>即开即平净额</span><strong>{value(pnl)}</strong><small>{currency} · 已扣手续费</small></div>}
+      {!bbo && <div><span>即开即平净额</span><strong>{value(pnl)}</strong><small>{currency} · 每腿假设 {feeBps ?? '—'} bp</small></div>}
     </div>}
     {marketOnly && cards}
     <div className="panel-body">

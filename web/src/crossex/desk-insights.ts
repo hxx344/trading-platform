@@ -33,6 +33,20 @@ export function tradeResult(row: PortfolioRow, account: Account | null) {
   return { floating, realized, fees, net };
 }
 
+// 组合列表使用全户快照。选中组合的账户已投影过其他组的份额，不能拿来给其他行分摊。
+export function holdingResult(state: State, row: PortfolioRow, now: number) {
+  const account = currentTaskAccount(state, now);
+  if (!account || row.key !== pairKey(row.pair) || row.residual || row.pending ||
+      row.pendingLeverage || row.job?.status === 'review' || !row.holding ||
+      row.holding.at !== account.at || row.ownedA === '0' || row.ownedB === '0') return null;
+  const { cycle } = row.holding;
+  const funding = amount(row.holding.fundingUsd);
+  const gross = amount(cycle?.grossUsd), fees = amount(cycle?.feesUsd);
+  const net = cycle && Number.isSafeInteger(cycle.from) && cycle.from > 0 && cycle.from <= account.at &&
+    gross && fees && funding ? gross.minus(fees).plus(funding) : null;
+  return { funding, gross, fees, net, from: cycle?.from };
+}
+
 function legForecast(state: State, pair: PairConfig, i: number, now: number, account: Account | null) {
   const leg = i ? pair.legB : pair.legA;
   const q = i ? state.market.short : state.market.gate;

@@ -240,6 +240,22 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
     return range.getClientRects().length === 1;
   })), '手机端保护价不能拆行');
   await layout(page, '390-empty', batch);
+  await closing.getByRole('button', { name: '复制为新规则' }).click();
+  await ticket.getByLabel('每腿总量').waitFor();
+  assert.equal(await ticket.getByLabel('每腿总量').inputValue(), '0.03');
+  assert.equal(await ticket.getByLabel('平仓价差 ≤').inputValue(), '-0.01');
+  await ticket.getByText('常用参数模板').click();
+  await ticket.getByRole('button', { name: '保存模板' }).click();
+  await ticket.getByLabel('每批上限').fill('0.02');
+  await ticket.getByLabel('最短间隔').fill('120');
+  await ticket.getByLabel('每腿总量').fill('0.025');
+  await ticket.getByRole('button', { name: '套用模板' }).click();
+  assert.equal(await ticket.getByLabel('每批上限').inputValue(), '0.01');
+  assert.equal(await ticket.getByLabel('最短间隔').inputValue(), '60');
+  assert.equal(await ticket.getByLabel('每腿总量').inputValue(), '0.025');
+  assert.equal(writes.length, 3);
+  assert.equal(previews.length, 2);
+  await layout(page, '390-template');
 });
 
 test('原生跨所切换站内标签保留草稿，关闭标签或显式带入组合重新填写', async t => {
@@ -509,6 +525,75 @@ test('原生跨所断网保留旧价差，等恢复请求返回再显示正常�
   }
   await check('每 5 秒更新', false, '+0.2000%');
   await layout(page, 'offline-recovered', panel);
+});
+
+test('原生按金额开仓仅预览绝对数量，挂单和费用假设不改委托，换向及过期撤下折算', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  let stale = false;
+  const previews = [], writes = [];
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => {
+    const market = details();
+    for (const leg of [market.long, market.short]) {
+      Object.assign(leg, { depthKind: 'clob', quoteStale: stale });
+      Object.assign(leg.spec, { settleAsset: 'USDT', tickSize: '0.1', catalogVersion: 'btc', maxQuantity: '5',
+        maxMarketQuantity: '3', minNotional: '5' });
+      Object.assign(leg.funding, { rate8h: leg.side === 'long' ? 0 : 0.0002, source: 'rest',
+        observedAt: Date.now(), nextAt: Date.now() + 3_600_000 });
+    }
+    return json(route, market);
+  });
+  await page.route('**/api/native-spread/preview', route => {
+    const native = route.request().postDataJSON();
+    previews.push(native);
+    return json(route, { id: randomUUID(), expiresAt: Date.now() + 45_000, intent: { native }, notional: '600.61',
+      legs: venues.map((venue, i) => ({ venue, symbol, side: i ? 'short' : 'long', accountId: '***1234',
+        orderSide: i ? 'sell' : 'buy', reduceOnly: false, quantity: native.quantity,
+        instrument: { contractSize: '1' }, priceBound: i ? '59999' : '60060', quote: { ...books[i], receivedAt: Date.now() } })) });
+  });
+  await page.route('**/api/trade-requests/v1/write/**', route => {
+    writes.push(route.request().url());
+    return json(route, {}, 400);
+  });
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  const ticket = page.locator('#native-ticket');
+  const button = name => ticket.getByRole('button', { name, exact: true });
+  await button('按金额').click();
+  await ticket.getByLabel('每腿目标金额').fill('601');
+  await ticket.getByText('折算每腿 0.01 BTC').waitFor();
+  await ticket.getByText(/挂单建议 · Binance 多腿挂买一/).waitFor();
+  await button('预览双腿委托').click();
+  const panel = ticket.getByRole('region', { name: '首批成本测算' });
+  await panel.getByText(/请补齐或修正/).waitFor();
+  assert.deepEqual(previews, [{ symbol, longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 }]);
+  const net = panel.locator('div').filter({ has: page.getByText('预计净收益', { exact: true }) }).locator('dd');
+  assert.equal(await net.innerText(), '—');
+  await panel.getByLabel('多腿吃单费').fill('5');
+  await panel.getByLabel('空腿吃单费').fill('5.5');
+  assert.match(await net.innerText(), /^-.*USDT$/);
+  await layout(page, '1280-cost', panel);
+  await page.setViewportSize(mobile);
+  await layout(page, '390-cost', panel);
+  await button('确认双腿委托').click();
+  await page.getByRole('dialog').getByText(/每腿 0.01 BTC/).waitFor();
+  stale = true;
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '刷新详情' }).click();
+  await ticket.getByText(/双腿盘口缺失或已过期/).waitFor();
+  assert.equal(await button('确认双腿委托').isDisabled(), true);
+  await button('返回修改').click();
+  assert.equal(await button('预览双腿委托').isDisabled(), true);
+  await button('互换多空交易所方向').click();
+  assert.equal(await ticket.getByLabel('每腿数量').inputValue(), '');
+  assert.equal(await ticket.getByLabel('每腿目标金额').count(), 0);
+  assert.equal(writes.length, 0);
+  assert.equal(previews.length, 1);
 });
 
 test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击自动回切清空、dd.mono 保持等宽、预览 1s 倒计时与过期禁用', async t => {

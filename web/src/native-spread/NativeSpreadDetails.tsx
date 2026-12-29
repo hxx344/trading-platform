@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { NativeSpreadChart } from './NativeSpreadChart.tsx';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { ArrowDownRight, ArrowUpRight, ChevronsDown } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
@@ -314,6 +315,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
         <span>{data.pair.settlementNote}</span>
       </div>
 
+      <NativeSpreadChart />
       <div className="ns-legs-grid">
         <LegDetailCard leg={data.long} base={data.base} />
         <LegDetailCard leg={data.short} base={data.base} />

@@ -8,6 +8,10 @@ import {
 } from '../src/native-spread/native-spread-form.ts';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
 import { parseRoute } from '../src/route-parse.ts';
+import { nativeAmountIssue, nativeOpenAmount } from '../src/native-spread/native-amount.ts';
+import { nativeCost, nativeMakerSuggestion } from '../src/native-spread/native-cost.ts';
+import { fromUnits, units } from '../../src/decimal.ts';
+import { nativeVenueSymbol } from '../../src/live/native-symbols.ts';
 
 const NOW = 1_800_000_000_000;
 const options = { connected: true, now: NOW, staleAfterMs: 30_000, priceMode: 'book', opportunityKind: 'spread' };
@@ -690,4 +694,156 @@ test('资金费条件按采样桶确认，冻结窗口为每小时整点后前�
   assert.match(summary, /连续 3 次采样确认.*60 秒/);
   assert.match(summary, /每小时整点后前 4 分钟/);
   assert.doesNotMatch(summary, /L084|00:00–04:00|连续 3 期/);
+});
+
+function nativeCostFixture(longVenue = 'binance', shortVenue = 'okx', base = 'BTC') {
+  const symbol = base + 'USDT';
+  const form = { symbol, longVenue, shortVenue, mode: 'open', slippage: '10', openAmount: '204', quantity: '', rounds: '1' };
+  const data = { symbol, base, longVenue, shortVenue, fetchedAt: NOW };
+  const preview = { intent: { native: { symbol, longVenue, shortVenue, quantity: '2', slippageBps: 10, action: 'open' } },
+    legs: [], notional: '204', expiresAt: NOW + 60_000 };
+  for (const side of ['long', 'short']) {
+    const long = side === 'long', venue = long ? longVenue : shortVenue;
+    const bid = long ? '99' : '101', ask = long ? '100' : '102';
+    const spec = { settleAsset: 'USDT', quantityStep: '0.01', minQuantity: '0.01', contractSize: '1', tickSize: '0.01',
+      minNotional: '0', maxQuantity: '5000000', maxMarketQuantity: '4000000', catalogVersion: 'test' };
+    data[side] = { venue, side, bound: true, venueSymbol: nativeVenueSymbol(venue, symbol), bid, ask, depthKind: 'clob',
+      quoteTime: NOW, quoteStale: false, settleAsset: 'USDT', spec,
+      takerFee: { basis: 'public', percent: 0.05, checkedAt: NOW },
+      funding: { source: 'monitor', observedAt: NOW, nextAt: NOW + 3_600_000, rate8h: long ? 0.0001 : 0.0003, intervalHours: 8 },
+      topBids: [{ price: bid, quantity: '2' }], topAsks: [{ price: ask, quantity: '2' }] };
+    preview.legs.push({ side, venue, orderSide: long ? 'buy' : 'sell', quote: { bid, ask, receivedAt: NOW },
+      quantity: '2', priceBound: long ? '100.1' : '100.9', instrument: { contractSize: '1' } });
+  }
+  return { form, data, preview, portfolio: { now: NOW, accounts: [], legs: [] } };
+}
+
+test('普通金额按双腿共同步长、逐腿最小名义和多腿保护价折算，Gate 基础币不再乘面值', () => {
+  const { form, data } = nativeCostFixture('gate');
+  Object.assign(data.long.spec, { contractSize: '0.002', quantityStep: '0.002', minQuantity: '0.004', minNotional: '1' });
+  Object.assign(data.short.spec, { contractSize: '0.01', quantityStep: '0.3', minQuantity: '0.6' });
+  const calc = nativeOpenAmount(form, data, NOW);
+  assert.deepEqual(calc, { issue: '', quantity: '1.998', minimum: '0.012', step: '0.006', price: '102' });
+  assert.equal(nativeOpenAmount({ ...form, slippage: '500' }, data, NOW).price, '105');
+  assert.deepEqual(makeNativeTicket(form, data, NOW), { action: 'open', longVenue: 'gate', shortVenue: 'okx',
+    symbol: 'BTCUSDT', slippageBps: 10, quantity: '1.998' });
+  for (const patch of [{ quantity: '1' }, { mode: 'close' }, { mode: 'auto' }, { timed: {} }, { increase: {} },
+    { openAmount: '1.223999999999999999' }, { openAmount: '1e4' }, { openAmount: '0' }, { openAmount: '-1' },
+    { longVenue: 'okx', shortVenue: 'gate' }]) assert.throws(() => makeNativeTicket({ ...form, ...patch }, data, NOW));
+  assert.equal(nativeOpenAmount({ ...form, openAmount: '1.224' }, data, NOW).quantity, '0.012');
+  assert.equal(setNativeTimed(form, true).openAmount, undefined);
+  assert.equal(prefillNativeClose(form, { ...form, matchedQuantity: '5' }).openAmount, undefined);
+  assert.throws(() => makeNativeTicket(form));
+  for (const change of [{ quoteStale: true }, { bound: false }, { quoteTime: NOW - 5001 }, { quoteTime: NOW + 5001 },
+    { venueSymbol: 'BTCUSDT' }, { settleAsset: 'USDC' }, { depthKind: 'olp_tiers' }, { side: 'short' }, { topBids: [] },
+    ...[{ contractSize: '1' }, { minNotional: null }, { minQuantity: null }, { catalogVersion: undefined }, { quantityStep: '0' },
+      { maxMarketQuantity: '1' }].map(spec => ({ spec: { ...data.long.spec, ...spec } }))]) {
+    const market = { ...data, long: { ...data.long, ...change } };
+    assert.equal(nativeOpenAmount(form, market, NOW).quantity, null);
+  }
+});
+
+test('Binance 1000PEPE 与 OKX 按币价格和张数面值双向换算，拒绝倍率错配', () => {
+  for (const reversed of [true, false]) {
+    const { form, data } = nativeCostFixture(reversed ? 'okx' : 'binance', reversed ? 'binance' : 'okx', 'PEPE');
+    form.openAmount = '0.95';
+    for (const leg of [data.long, data.short]) {
+      const bid = '0.000009', ask = '0.00001';
+      Object.assign(leg, { bid, ask, topBids: [{ price: bid, quantity: '500000' }], topAsks: [{ price: ask, quantity: '500000' }] });
+      Object.assign(leg.spec, { contractSize: leg.venue === 'binance' ? '1000' : '10000', quantityStep: '1', minQuantity: '1', tickSize: '0.00000001' });
+    }
+    assert.equal(makeNativeTicket(form, data, NOW).quantity, '90000');
+    data[reversed ? 'short' : 'long'].spec.contractSize = '1';
+    assert.throws(() => makeNativeTicket(form, data, NOW));
+  }
+});
+
+test('金额预览后复核同向计价、绝对数量及最新上限，过期、改向和超额拒绝确认', () => {
+  const { form, data, preview } = nativeCostFixture();
+  assert.equal(nativeAmountIssue(form, data, NOW, preview), '');
+  assert.ok(nativeAmountIssue(form, data, NOW + 30_001, preview));
+  assert.ok(nativeAmountIssue(form, null, NOW, preview));
+  assert.ok(nativeAmountIssue(form, data, NOW, { ...preview, notional: '204.000000000000000001' }));
+  assert.ok(nativeAmountIssue(form, data, NOW, { ...preview, intent: { native: { ...preview.intent.native, shortVenue: 'gate' } } }));
+  for (const change of [{ quantity: '1' }, { instrument: { contractSize: '1000' } }, { priceBound: '102.01' },
+    { quote: { ...preview.legs[0].quote, receivedAt: NOW - 30_001 } }]) {
+    assert.ok(nativeAmountIssue(form, data, NOW, { ...preview, legs: [{ ...preview.legs[0], ...change }, preview.legs[1]] }));
+  }
+  data.short.ask = data.short.topAsks[0].price = '103';
+  assert.match(nativeAmountIssue(form, data, NOW, preview), /数量/);
+});
+
+test('挂单建议按开平买卖方向、允许的首腿、整批对冲深度和价格保护判断', () => {
+  const { form, data } = nativeCostFixture();
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW).price, '99');
+  assert.equal(nativeMakerSuggestion({ ...form, mode: 'close' }, '2', data, NOW).price, '100');
+  data.short.topBids[0].quantity = '1.999999999999999999';
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW), null, '普通委托不能擅自改选空腿');
+  assert.equal(nativeMakerSuggestion({ ...form, increase: {} }, '2', data, NOW).side, 'short');
+  data.short.topBids.push({ price: '100.89', quantity: '1' });
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW), null);
+  data.short.topBids[1].price = '100.9';
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW).side, 'long');
+  data.long.quoteStale = true;
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW), null);
+  const short = nativeCostFixture('bybit', 'binance');
+  assert.equal(nativeMakerSuggestion(short.form, '2', short.data, NOW).side, 'short');
+  const passive = nativeOpenAmount({ ...short.form, firstLegMaker: true }, short.data, NOW);
+  assert.equal(passive.price, '102.1', '空腿先挂单时留出追挂上限');
+  assert.equal(passive.quantity, '1.99');
+  const none = nativeCostFixture('bybit', 'bitget');
+  assert.equal(nativeMakerSuggestion(none.form, '2', none.data, NOW), null);
+});
+
+test('首批双腿测算按实际基础币数量、逐腿名义和 8 小时资金费区分净收益、回本和退出平衡点', () => {
+  const { preview, portfolio, data } = nativeCostFixture();
+  const calc = draft => nativeCost(preview, data, portfolio, draft, false);
+  const result = calc({ longLeverage: '2', shortLeverage: '4' });
+  assert.equal(fromUnits(result.margin), '150.5');
+  assert.equal(fromUnits(result.fees), '0.201');
+  assert.equal(fromUnits(result.slippage), '0.402');
+  assert.equal(fromUnits(result.netSpread), '0.6985');
+  assert.equal(fromUnits(result.outcome.exitFees), '0.198');
+  assert.equal(fromUnits(result.outcome.exitSlippage), '0.396');
+  assert.equal(fromUnits(result.outcome.carry), '0.0406');
+  assert.equal(fromUnits(result.outcome.net), '0.8436');
+  assert.equal(result.outcome.payback, 0n);
+  const atBreakEven = calc({ exit: fromUnits(result.outcome.breakEven) });
+  assert.ok(atBreakEven.outcome.net < 10n && atBreakEven.outcome.net > -10n);
+  assert.ok(calc({ exit: '1' }).outcome.payback > units('8'));
+  assert.equal(calc({ exit: '1', shortRate: '-1' }).outcome.payback, null);
+  assert.equal(calc({ shortFee: '', slip: '0' }).outcome, null);
+  assert.equal(calc({ slip: '1e3' }).outcome, null);
+  assert.equal(calc({ longLeverage: '0' }).margin, null);
+  data.long.funding.nextAt = NOW;
+  assert.equal(calc({}).outcome.net, null);
+  assert.equal(calc({ hours: '0' }).outcome.net, units('0.803'));
+  data.long.funding.nextAt = NOW + 3_600_000;
+  data.long.funding.observedAt = NOW - 120_001;
+  assert.equal(calc({}).outcome.net, null);
+  data.short.takerFee.checkedAt = NOW - 900_001;
+  assert.equal(calc({}).netSpread, null);
+  assert.equal(calc({ shortFee: '5', longRate: '0.01' }).outcome.net, units('0.8436'));
+  assert.equal(nativeCost(preview, data, portfolio, {}, true), null);
+  preview.legs[0].quote.receivedAt = NOW - 30_001;
+  assert.equal(calc({}), null);
+});
+
+test('首批挂单费缺失与跨币不猜测，平仓只计当前手续费和滑点', () => {
+  const { preview, portfolio, data } = nativeCostFixture();
+  preview.legs[0].tif = 'gtx';
+  assert.equal(nativeCost(preview, data, portfolio, {}, false).outcome, null);
+  const maker = nativeCost(preview, data, portfolio, { maker: '0' }, false);
+  assert.equal(maker.legs[0].price, '99');
+  assert.equal(maker.legs[0].slippage, 0n);
+  preview.intent.native.action = 'close';
+  preview.legs[0].orderSide = 'sell';
+  preview.legs[1].orderSide = 'buy';
+  const close = nativeCost(preview, data, portfolio, { maker: '0' }, false);
+  assert.equal(close.legs[0].price, '100');
+  assert.equal(close.netSpread, units('2.153'));
+  assert.equal(close.outcome, null);
+  assert.equal(close.margin, null);
+  preview.intent.native.shortVenue = 'hyperliquid';
+  assert.equal(nativeCost(preview, data, portfolio, { maker: '0', shortFee: '5' }, false).currency, null);
 });

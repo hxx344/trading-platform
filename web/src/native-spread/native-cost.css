@@ -1,0 +1,35 @@
+/* 原生跨所委托，复用 native-desk 的双腿对照与窄屏网格。 */
+.ns-desk :is(.ns-sized, .ns-cost) {
+  min-width: 0;
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+  font-size: .8125rem;
+  overflow-wrap: anywhere;
+}
+.ns-desk .ns-cost { gap: var(--space-md); }
+.ns-desk :is(.ns-sized small, .ns-cost small, .ns-cost dt, .ns-cost header span) {
+  font-size: .75rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.ns-desk .ns-cost header { display: flex; flex-wrap: wrap; gap: var(--space-xs) var(--space-md); align-items: baseline; }
+.ns-desk .ns-cost-summary,
+.ns-desk .ns-cost-legs,
+.ns-desk .ns-cost-fields {
+  display: grid;
+  gap: var(--space-sm) var(--space-md);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  margin: 0;
+}
+.ns-desk .ns-cost-summary { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
+.ns-desk .ns-cost-summary dd { font-size: .9375rem; font-weight: 600; margin: var(--space-xs) 0 0; }
+.ns-desk .ns-cost-legs > div { display: grid; gap: var(--space-xs); }
+.ns-desk .ns-cost :is(.ns-cost-legs, details) { padding-top: var(--space-sm); border-top: 1px solid var(--border); }
+.ns-desk .ns-cost summary { color: var(--accent); cursor: pointer; padding-block: var(--space-xs); }
+.ns-desk .ns-cost-fields { margin-block: var(--space-sm); }
+.ns-desk .ns-cost-fields input[aria-invalid="true"] { border-color: var(--warning); }
+.ns-desk .ns-cost details p { color: var(--text-secondary); margin-block: var(--space-sm); }

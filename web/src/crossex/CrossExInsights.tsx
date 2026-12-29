@@ -10,8 +10,8 @@ import { Callout } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { currentTaskAccount } from './crossex-display.ts';
 import { formatDecimal, marginLegLabels } from './crossex-form.ts';
-import { flatFundingRate, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
-import { entryCosts, type CostRates } from './entry-costs.ts';
+import { flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
+import { entryCosts, previewFees, type CostRates, type feeRates } from './entry-costs.ts';
 import { MakerBookContext } from './CrossExMakerAdvice.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -99,6 +99,16 @@ function fundingValues(row: PortfolioRow | undefined, vm: CrossExVM, state: Stat
   return { view, flat, annual: view?.annual ?? estimate };
 }
 
+export function PairNetSummary({ row, vm }: { row: PortfolioRow; vm: CrossExVM }) {
+  if (row.ownedA === '0' && row.ownedB === '0') return null;
+  const value = vm.state && !vm.unavailable && !vm.switchingShort ? holdingResult(vm.state, row, vm.now) : null;
+  return <>
+    <small>资金费净额 <b className={tone(value?.funding)}>{money(value?.funding, true, 4)}</b></small>
+    <small>综合净收益 <b className={tone(value?.net)}>{value?.net ? money(value.net, true, 4) : '待核'}</b></small>
+    {value?.net && <small>实收手续费 {money(value.fees, false, 4)}</small>}
+  </>;
+}
+
 export function PairFundingSummary({ row, vm, state }: { row?: PortfolioRow; vm: CrossExVM; state: State }) {
   const { view, flat, annual } = fundingValues(row, vm, state);
   return <div className="cx-pair-funding" aria-label="配对资金费">
@@ -123,17 +133,24 @@ export function PairEarnings({ row, vm, state, onExpired }: {
   const waiting = !trading || (active && !view);
   const balance = waiting ? '归属待核' : row.residual ? '待配平' : active ? '已配平' : '已空仓';
   const net = waiting ? null : trading.net;
+  const income = !waiting && active ? holdingResult(state, row, vm.now) : null;
   return <section className="cx-earnings" aria-label="当前组合收益">
     <div className="cx-line">
       <h3><WalletCards size={16} aria-hidden="true" />{a} / {b}
         <small className={waiting || row.residual ? 'cx-warn' : 'muted'}>{balance}</small></h3>
       <small>本组 · USD</small>
     </div>
+    {active && <div className="cx-line">
+      <span>本轮综合净收益 <b className={tone(income?.net)}>{income?.net ? money(income.net, true, 4) : '待核'}</b> USD</span>
+      <small>{income?.net
+        ? '自 ' + stamp(income.from) + ' · 本轮毛盈亏 ' + money(income.gross, true, 4) + '　实收手续费 ' + money(income.fees, false, 4)
+        : '两腿须独占，按本轮成交、手续费及资金费核对'}</small>
+    </div>}
     <dl className="cx-earning-values">
       <div><dt>累计交易损益</dt><dd className={tone(net)}>{money(net, true)}</dd><small>扣手续费，未含资金费</small></div>
       <div><dt>持仓浮盈</dt><dd className={tone(view?.floating)}>{money(view?.floating, true)}</dd>
         <small>已实现毛利 {money(trading?.realized, true)}　费用 {money(trading?.fees)}</small></div>
-      <div><dt>在仓累计资金费</dt><dd className={tone(view?.paid)}>{money(view?.paid, true, 4)}</dd>
+      <div><dt>在仓累计资金费</dt><dd className={tone(income?.funding ?? view?.paid)}>{money(income?.funding ?? view?.paid, true, 4)}</dd>
         <small>{view?.shared ? '共享腿不分摊' : '当前仓位周期'}</small></div>
       <div><dt>下期资金费预估</dt><dd className={tone(view?.next)}>{view?.separate ? '分期结算' : money(view?.next, true, 4)}</dd>
         <small>{view?.next ? stamp(view.a.next?.at) : '按两腿结算时间核对'}</small></div>
@@ -147,6 +164,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
           在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)} · 周期 {leg.next?.hours ?? '—'} 小时</p>)}
         <p>累计资金费按当前持仓周期汇总，正收负付。下期净年化按各腿预估收付分别除以结算小时数，合计乘 8,760，再除以主腿名义金额。周期缺失或过期时不折算。</p>
         <p>交易损益 = 已实现毛盈亏 + 浮盈 − 手续费，按账户汇率折算。两腿结算相差不超过 60 秒才汇总下期预估。缺数据或汇率时显示 —。</p>
+        <p>综合净收益 = 本轮已实现毛利 + 浮盈 − 本轮实收手续费 + 在仓资金费净额。按当前标记价和账户汇率估值，不含预计平仓成本、下期预估及以往轮次。负手续费为返佣。</p>
       </details>
       <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && waiting}
         onClick={() => setExpanded(!expanded)}>历史已实现资金费 <ChevronDown size={14} aria-hidden="true" /></button>
@@ -154,6 +172,12 @@ export function PairEarnings({ row, vm, state, onExpired }: {
     {expanded && (waiting ? <small className="cx-warn">账户或归属待核，暂停展示账单。</small>
       : <FundingLedger row={row} state={state} onExpired={onExpired} />)}
   </section>;
+}
+
+function rateLabel(r: ReturnType<typeof feeRates>[number]) {
+  const role = r.role === 'maker' ? 'Maker' : r.role === 'rpi' ? 'RPI' : 'Taker';
+  return role + ' ' + r.source + ' ' + money(r.bps, false, 6) + ' bp' +
+    (r.at ? ' · ' + r.coin + ' ' + stamp(r.at) : '');
 }
 
 export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
@@ -165,12 +189,19 @@ export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
   const view = orderImpact(source.plan, source.pricing, account);
   if (!view) return null;
   const batched = source.pricing.next !== source.plan.qty;
+  const preview = vm.preview && vm.preview.account.uid === state.account?.uid
+    ? previewFees(state, vm.activePair, vm.preview.plan, vm.preview.pricing, vm.preview.account, vm.now) : null;
   return <section className="cx-impact" aria-label="下单前后对照">
     <h3>{vm.preview ? '预览快照' : '持仓试算'} · {batched ? '首批成交后' : '全部成交后'}</h3>
     <table className="cx-compare"><thead><tr><th>本组仓位</th><th>当前</th><th>变动</th><th>预计</th></tr></thead>
       <tbody>{view.rows.map(r => <tr key={r.name}><th>{r.name}</th><td>{money(r.before, true, 8)}</td>
         <td className={tone(r.delta)}>{money(r.delta, true, 8)}</td><td><b>{money(r.after, true, 8)}</b></td></tr>)}</tbody>
     </table>
+    {preview && <>
+      <div className="cx-line"><span>首批手续费参考</span><b>{money(preview.total, false, 4)} USD</b></div>
+      {preview.rates.map((r, i) => <small key={i}>{view.rows[i]?.name} · {rateLabel(r)}</small>)}
+      <small>优先取近 24 小时同合约同角色实收，负数为返佣。委托费率假设仍为每腿 {source.plan.feeBps} bp。</small>
+    </>}
     {view.buffer ? <div className="cx-line"><span>整笔预留后可用 · {view.unit}</span>
       <span>{money(view.available)} − {money(view.required)} → <b className={view.buffer.lt(0) ? 'cx-down' : ''}>{money(view.buffer)}</b></span>
     </div> : source.plan.action === 'close' && <small>只减仓，释放保证金以成交后账户回报为准。</small>}
@@ -189,6 +220,7 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
   if (typeof result === 'string') return <small className="muted">首批成本 · {result}</small>;
   const first = result.rows[0]?.value;
   const commonError = typeof first === 'string' && result.rows.every(row => row.value === first) ? first : null;
+  const selected = result.rows.find(r => r.mode === draft.mode && (r.mode === 'fok' || r.makerLeg === draft.makerLeg))?.value;
   return <section className="cx-costs" aria-label="首批成本比较">
     <div className="cx-line">
       <h3><Scale size={15} aria-hidden="true" />首批成本 · USD</h3>
@@ -208,7 +240,9 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
         </tr>;
       })}</tbody>
     </table>}
-    <details><summary>模拟费率与数量 · {Object.values(rates).some(Boolean) ? '自定义' : draft.feeBps + ' bp / 腿'}</summary>
+    {selected && typeof selected !== 'string' && selected.rates.map((r, i) =>
+      <small key={i}>{labels[i]} · {rateLabel(r)}</small>)}
+    <details><summary>模拟费率与数量 · {Object.values(rates).some(Boolean) ? '自定义' : '近 24 小时实收优先，缺失按 ' + draft.feeBps + ' bp'}</summary>
       <div className="cx-cost-rates">
         {(['maker', 'taker', 'rpi'] as const).map(k => <label key={k}>{k === 'rpi' ? 'RPI' : k === 'maker' ? 'Maker' : 'Taker'} (bp)
           <input inputMode="decimal" value={rates[k]} maxLength={15} placeholder={draft.feeBps}
@@ -216,8 +250,10 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
             onChange={e => setRates({ ...rates, [k]: e.target.value })} /></label>)}
       </div>
       {result.rows.map(r => typeof r.value !== 'string' && <p key={r.mode + r.makerLeg}>
-        {r.mode === 'fok' ? '双 FOK' : r.mode + ' ' + labels[r.makerLeg === 'A' ? 0 : 1]}　A / B　{r.value.sizes}</p>)}
-      <p>按普通盘口中价衡量双腿成交偏离，负值为改善。假设挂单按试算价成交，未计等待期间变化。各模式按各自首批量试算，仅同量比较节省。费率留空沿用委托假设，仅用于此表。</p>
+        {r.mode === 'fok' ? '双 FOK' : r.mode + ' ' + labels[r.makerLeg === 'A' ? 0 : 1]}　A / B　{r.value.sizes}
+        <br />{r.value.rates.map(rateLabel).join(' / ')}</p>)}
+      <p>费率留空时取本账户近 24 小时同合约、同角色最近结清订单的手续费 ÷ 成交额，缺失用委托假设。正数为扣费，负数为返佣。自定义仅用于此表，不更改委托或保证金。</p>
+      <p>按普通盘口中价衡量双腿成交偏离，负值为改善。假设挂单按试算价成交，未计等待期间变化。各模式按各自首批量试算，仅同量比较节省。</p>
     </details>
   </section>;
 }

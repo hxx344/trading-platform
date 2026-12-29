@@ -690,6 +690,15 @@ export interface Job {
   lastOrders: Order[];
 }
 export interface PortfolioLimits { concurrency: number; maxTotalUsd: string; maxPairUsd: string }
+/** 仅供页面试算。已结清委托实收，正数为扣费，负数为返佣。 */
+export interface FeeSample {
+  symbol: string;
+  role: MakerMode | 'taker';
+  coin: string;
+  bps: string;
+  at: number;
+}
+export const FEE_SAMPLE_TTL = 24 * 3600_000;
 export interface PortfolioRow {
   dividendOwned?: boolean;
   pendingLeverage?: boolean;
@@ -709,6 +718,12 @@ export interface PortfolioRow {
   pnlUsd: string | null;
   realizedByCoin?: Record<string, string> | null;
   feesByCoin?: Record<string, string> | null;
+  /** 独占持仓的本轮数据，不能与跨轮次的累计交易损益相加。 */
+  holding?: {
+    at: number;
+    fundingUsd: string;
+    cycle?: { from: number; grossUsd: string; feesUsd: string };
+  };
   spreadBps: string | null;
   at: number | null;
   notice: string | null;
@@ -727,6 +742,7 @@ export interface State {
   /** 仅供已登录页面的跨组冲突交接，不能替代实盘读数。 */
   conflictUid?: string;
   portfolio?: PortfolioView;
+  feeSamples?: { bindingVersion: string; entries: FeeSample[] };
   adl?: AdlView;
   now: number;
   sessionScope: string;

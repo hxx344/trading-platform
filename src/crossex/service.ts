@@ -22,7 +22,7 @@ import { AccountDataError, createClient, makerBase, OrderRejected, ReadFailure }
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
-import { capturePush, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
+import { capturePush, checkLateRouterEvidence, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
@@ -471,7 +471,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       checkL205?.({ action: 'open', purpose, uid, venues: vs, symbol: syms[0] ?? 'KORUUSDT', symbols: syms, notionalUsd, reserve }), singleMargin);
   };
   const realPause = (ms: number) => (ms > 0 ? new Promise<void>(resolve => setTimeout(resolve, ms)) : Promise.resolve());
-  const reads = privateReads(book);
+  function holdRouterReview() {
+    halted = stopPending = true;
+    book.holdPortfolioStop();
+    runtime.stopMaker?.();
+  }
+  const reads = privateReads(book, now, holdRouterReview);
   function checkDividend(plan: Job['plan'], quotes?: import('./market.ts').Market, account?: Account) {
     if (!plan.dividendMandate) return;
     const desk = dividendDesk?.();
@@ -533,6 +538,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
+        if ((channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
+            book.state.job?.id === job!.id && book.state.job.genericRepair) {
+          try {
+            const trade = channel === 'usertrades';
+            checkLateRouterEvidence(book, row, trade, now());
+            // Repair and idle reconciliation have no batch listener of their own.
+            if (!runtime.link?.notify && book.state.job?.pending?.text.startsWith('cx-i-')) capturePush(book, row, trade);
+          } catch { holdRouterReview(); }
+        }
         if (makerClose && (channel === 'order' || channel === 'usertrades') &&
             book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
           try {

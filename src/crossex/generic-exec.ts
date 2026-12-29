@@ -9,12 +9,12 @@ import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orde
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
-import { InvalidOpenProtection, type Tier } from './market.ts';
+import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRouterFailure, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
+import { InvalidOpenProtection, type Quote, type Tier } from './market.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
-import { capturePush, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, hasPrivateRead, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matchedPairPositions, requireCurrent, requireJobWindow, requireOwned, requirePlan, requireTradingPair } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -35,6 +35,7 @@ import {
   pairModeIssue,
   koreaPair,
   isLegacyKoruPair,
+  isLegacyExecution,
   splitOpenPlan,
   openOrderSide,
   ownedQtyFor,
@@ -82,9 +83,23 @@ const MAX_CANCEL_ATTEMPTS = 3;
 const GENERIC_REPOST_MS = 500;
 export const MAX_GENERIC_REPRICES = 8;
 export const MAX_GENERIC_REPAIR_SLICES = 6;
+export const MAX_ROUTER_FAILURES = 3;
 const STRICT_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_NONNEG = /^\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_STAMP = /^\d{13}$/;
+
+// Capture the same book used to decide the limit. A mismatched or incomplete
+// quote only omits this statistic, never changes an intent or its guard.
+function hedgeReference(intent: Intent, q: Quote, now: number) {
+  if (!isGenericHedgeText(intent.text) || q.symbol !== intent.symbol || q.venue !== intent.venue ||
+      q.halted || q.error || !Number.isSafeInteger(q.at) || now < q.at || now - q.at >= 6000 ||
+      typeof q.ask !== 'string' || typeof q.bid !== 'string' || !STRICT_NONNEG.test(q.ask) || !STRICT_NONNEG.test(q.bid) ||
+      !new D(q.ask).gt(q.bid) || !new D(q.bid).gt(0)) return;
+  const buy = intent.side === 'BUY', px = buy ? q.ask : q.bid;
+  const top = (buy ? q.asks : q.bids)[0];
+  if (top && STRICT_NONNEG.test(top[0]) && STRICT_NONNEG.test(top[1]) &&
+      new D(top[0]).eq(px) && new D(top[1]).gt(0)) return { text: intent.text, px };
+}
 
 // Only a complete, fresh, unchanged position push for one of this pair's two
 // legs can be ignored while resting. Any missing, malformed, changed or foreign
@@ -410,6 +425,9 @@ export interface GenericRepair {
   reductions: number;
   priorReductions: number;
   slices?: number;
+  /** 核零拒单按本批累计，进度变化和重启均不退款。每笔只允许下一张对冲消耗一次。 */
+  routerRejects?: { text: string; id: string; qty: string; hedged: string }[];
+  shrinkNext?: true;
 }
 
 function sameSymbolPositions(
@@ -533,7 +551,18 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
       }
     } else if (repairHedge) {
       repair.hedged = new D(repair.hedged).plus(filled).toFixed();
-      if (partialRepair) repair.slices = (repair.slices ?? 0) + 1;
+      if (confirmedRouterFailure(order) && s.pendingRouterOutcome === 'busy' &&
+          job.autoResume?.generic && job.autoResume.until === repair.until && job.validUntil === repair.until &&
+          now < repair.until && !job.stopRequested && !job.conditionalExit && canAutoResume(job.plan) &&
+          !isLegacyExecution(job.plan) && repair.binding === s.bindingVersion && new D(repair.reduced).isZero()) {
+        (repair.routerRejects ??= []).push({ text: order.text, id: order.id, qty: order.qty, hedged: repair.hedged });
+        repair.shrinkNext = true;
+      }
+      // A fully filled child can still leave this batch short. Charge it
+      // exactly once, including on a restart that only resolves the old ID.
+      if (partialRepair || (filled.gt(0) && repair.target && new D(repair.hedged).lt(repair.target))) {
+        repair.slices = (repair.slices ?? 0) + 1;
+      }
     } else if (/^cx-b[rh]-/.test(order.text) && filled.isZero()) {
       // Zero-fill manual balance keeps existing genericRepair batch context intact.
     } else {
@@ -805,9 +834,20 @@ async function resolvePendingOrder(
     rememberEvidence(watch, [order]);
     if (order.terminal) {
       await runtime.reads.settle(watch.intent.text, () => {
+        const s = book.state, repair = s.job?.genericRepair;
+        if (repair && isGenericHedgeText(order.text) &&
+            (book.hasBatchHedgeId(repair.batch, order) ||
+              (confirmedRouterFailure(order) && (s.pendingRouterOutcome !== 'busy' || s.pendingAt === null ||
+                order.at < s.pendingAt - 1000 || order.at > now() + 1000 || s.pendingIdentityConflict ||
+                s.pendingOrderRegressed || s.pendingPositive)))) {
+          watch.record([{ conflict: true }]);
+        }
         validateReport(book, order);
         opts?.onBeforeSettle?.(book.evidence.pendingTrades, order);
-        book.update(s => applyGenericTerminal(s, order, now()), undefined, order);
+        const ref = book.state.hedgeReference;
+        const execution = ref?.text === order.text && isGenericHedgeText(order.text)
+          ? { ...order, hedgeReferencePx: ref.px } : order;
+        book.update(s => applyGenericTerminal(s, order, now()), undefined, execution);
       });
       return order;
     }
@@ -822,7 +862,7 @@ async function submitAndWait(
   guard: () => void,
   opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: () => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
-    reduction?: boolean; repricing?: () => boolean;
+    reduction?: boolean; repricing?: () => boolean; hedgeQuote?: Quote;
     onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void },
 ): Promise<Order> {
   const { book, now, client } = runtime;
@@ -836,15 +876,18 @@ async function submitAndWait(
   };
   const placeApi = client(guarded);
   guard();
+  const shrinking = intent.text.startsWith('cx-i-') && book.state.job?.genericRepair?.shrinkNext;
   book.update(s => {
     s.inBatch = true;
     s.job!.pending = intent;
     s.job!.updatedAt = now();
     Object.assign(s, emptyEvidence());
     s.pendingAt = now();
+    if (opts?.hedgeQuote) s.hedgeReference = hedgeReference(intent, opts.hedgeQuote, s.pendingAt);
     if (opts?.start) s.job!.genericRepair = opts.start;
     else if (isGenericFirstText(intent.text)) delete s.job!.genericRepair;
     if (s.job!.genericRepair) {
+      delete s.job!.genericRepair.shrinkNext;
       if (opts?.secondTarget) s.job!.genericRepair.target = opts.secondTarget;
       if (opts?.reduction) s.job!.genericRepair.reductions++;
     }
@@ -875,6 +918,15 @@ async function submitAndWait(
           s.job!.pending = null;
           if (opts?.firstCheck) delete s.job!.hedgeCheck;
           if (opts?.start) delete s.job!.genericRepair;
+          if (shrinking) {
+            // No verified new exchange order exists to derive another size.
+            // Never silently re-expand to the original amount on the next tick.
+            const j = s.job!;
+            delete j.autoResume;
+            j.status = 'review';
+            j.nextAt = null;
+            j.message = '缩量补差未获受理，已停止自动恢复，请核对原单及持仓';
+          }
           pauseLighterLimit(s.job!, error.code);
           Object.assign(s, emptyEvidence());
           s.pendingAt = null;
@@ -2090,7 +2142,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (abortReason) {
         throw conflict(`对冲前行情或账户已过期（${abortReason}），${recoveryHint}`);
       }
-    }, { secondTarget: qtySecond.toFixed(), events });
+    }, { secondTarget: qtySecond.toFixed(), events, hedgeQuote: qSecondAfter });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);
     requireOwned(book.state, afterAcc, now());
@@ -2177,6 +2229,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const { book, client, market, now } = runtime;
   const s = book.state, job = s.job, batch = job?.genericRepair, first = batch?.first;
   if (job?.autoResume?.generic !== true || !batch || !first?.terminal || !s.activePair || !s.binding ||
+      job.stopRequested || job.conditionalExit || isLegacyExecution(job.plan) || runtime.stopping() ||
       !canAutoResume(job.plan) || batch.binding !== s.bindingVersion || batch.until !== job.validUntil ||
       job.autoResume.until !== batch.until || batch.pair !== pairKey(s.activePair) || s.inBatch ||
       job.pending || job.ioc || job.pendingHedge || job.hedgeCheck || s.rebalance?.pending || s.dividendPosition ||
@@ -2214,6 +2267,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     : batch.target ? new D(batch.target) : filled.eq(firstMax) ? maxOther : null;
   const rollback = opening && (reduce || !remaining.eq(filled));
   const add = opening && !rollback;
+  const rejects = batch.routerRejects;
+  if (!rollback && (rejects?.length ?? 0) >= MAX_ROUTER_FAILURES) return;
   if (add && pepeOpeningIssue(pair)) return;
   if ((!add && batch.reductions >= maxReductions) || (opening && batch.priorReductions >= maxReductions)) return;
   if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) {
@@ -2223,13 +2278,31 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;
   }
-  const qty = rollback ? (hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!))) : target!.minus(hedged);
+  const gap = rollback ? (hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!))) : target!.minus(hedged);
   const leg = rollback ? lead : other;
-  if (!qty.gt(0) || (!add && qty.gt(new D(ownedQtyFor(s, leg.symbol)).abs())) ||
-      (!rollback && leg.symbol === legA.symbol && new D(job.done).plus(qty).gt(plan.qty)) ||
-      (rollback && !hedged.isZero() && !remaining.minus(qty).times(target!).eq(filled.times(hedged)))) return;
+  if (!gap.gt(0) || (!add && gap.gt(new D(ownedQtyFor(s, leg.symbol)).abs())) ||
+      (!rollback && leg.symbol === legA.symbol && new D(job.done).plus(gap).gt(plan.qty)) ||
+      (rollback && !hedged.isZero() && !remaining.minus(gap).times(target!).eq(filled.times(hedged)))) return;
   if (add && (target!.gt(maxOther) || s.leverage)) throw conflict('自动补齐超出原批次或杠杆待核对');
+  const side = add ? openOrderSide(leg.side) : closeOrderSide(leg.side);
+  let rejected: Order | undefined;
+  if (!rollback && batch.shrinkNext) {
+    const prev = rejects?.at(-1);
+    // Read by the full original text, job, scope and binding, not lastOrders.
+    // A repair has to leave room for a final legal order under both limits.
+    if (!prev || !batch.target || !target!.eq(batch.target) || target!.gt(maxOther) || s.leverage ||
+        !hedged.eq(prev.hedged) || (batch.slices ?? 0) + 1 >= MAX_GENERIC_REPAIR_SLICES ||
+        (!opening && batch.reductions + 1 >= maxReductions)) return;
+    rejected = book.currentMakerExecution('text', prev.text);
+    if (!rejected || rejected.id !== prev.id || rejected.text !== prev.text || !isGenericHedgeText(prev.text) ||
+        !prev.text.slice(5).startsWith(batch.batch + '-') || rejected.status !== 'FAIL' || !rejected.terminal ||
+        rejected.filled !== '0' || rejected.average !== null || rejected.qty !== prev.qty || gap.lt(prev.qty) ||
+        rejected.side !== side || rejected.venue !== leg.venue || intentSymbol(rejected) !== leg.symbol ||
+        rejected.reduceOnly !== !add || (rejected.orderType ?? 'LIMIT') !== 'LIMIT' ||
+        (rejected.tif ?? 'FOK') !== (prev.text.startsWith('cx-i-') ? 'IOC' : 'FOK')) return;
+  }
   const api = client(), revision = book.revision;
+  if (rejects?.length && hasPrivateRead(book)) await runtime.reads.settleJob(job.id, authorize);
   authorize();
   const [quotes, account] = await Promise.all([
     market.readPair ? market.readPair(pair, true) : market.read(plan.short, true), api.account(),
@@ -2239,12 +2312,11 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   requireOwned(s, account, now());
   const q = leg.symbol === legA.symbol ? quotes.gate : quotes.short;
   if (q.symbol !== leg.symbol || q.venue !== leg.venue) return;
-  const side = add ? openOrderSide(leg.side) : closeOrderSide(leg.side);
   const buy = side === 'BUY';
   const rule = q.rule;
   if (!rule || q.halted || quoteErrors(q, now(), add).length ||
       !new D(q.ask!).gt(q.bid!) || !new D(q.bid!).gt(0) || !new D(q.mark!).gt(0) ||
-      qty.lt(rule.min) || qty.gt(rule.maxLimit) || !qty.mod(rule.step).isZero()) {
+      gap.lt(rule.min) || gap.gt(rule.maxLimit) || !gap.mod(rule.step).isZero()) {
     throw conflict('自动修复的合约、行情或数量规则不符');
   }
   const slip = new D(plan.slippageBps).div(10_000);
@@ -2255,6 +2327,14 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     limit = pepeSecondLimit(sizes, aFirst, first, buy, plan.spreadBps, rule.tick, limit);
   }
   limit = inwardPrice(q, limit, buy);
+  const qty = rejected ? down(new D(rejected.qty).div(2), rule.step) : gap;
+  if (rejected) {
+    const minPx = D.min(limit, buy ? q.ask! : q.bid!);
+    if (!qty.gt(0) || !qty.lt(rejected.qty) || [qty, gap.minus(qty)].some(size =>
+      size.lt(rule.min) || size.gt(rule.maxLimit) || !size.mod(rule.step).isZero() ||
+      (add && rule.minNotional !== null && size.times(minPx).lt(rule.minNotional)) ||
+      limitOrderIssue(q, size.toFixed(), limit.toFixed(), !add, side))) return;
+  }
   let expires = account.at + 6000;
   let reserve: number | undefined;
   let singleMargin: string | undefined;
@@ -2354,6 +2434,11 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       const cur = book.state;
       if (cur.job?.genericRepair?.batch !== batch.batch || cur.job.id !== job.id || cur.bindingVersion !== batch.binding ||
           cur.job.validUntil !== batch.until || cur.job.autoResume?.until !== batch.until || cur.job.autoResume.generic !== true ||
+          (rejects?.length && hasPrivateRead(book)) ||
+          (rejected && (cur.leverage || cur.job.genericRepair.hedged !== batch.hedged ||
+            cur.job.genericRepair.reduced !== batch.reduced || cur.job.genericRepair.target !== batch.target ||
+            cur.job.genericRepair.slices !== batch.slices || cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text ||
+            cur.pendingId || cur.pendingPositive || cur.pendingConflict || cur.pendingIdentityConflict)) ||
           (cur.job.pending && cur.job.pending.text !== intent.text) || cur.job.ioc || cur.rebalance?.pending ||
           now() >= expires || (api.readBackoff?.() ?? 0) > 0 || quoteErrors(q, now(), add).length ||
           (add ? [quotes.gate, quotes.short] : [q]).some(v => market.isBookCurrent?.(v) === false || market.isMarkCurrent?.(v) === false)) {
@@ -2361,14 +2446,14 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       }
       requireJobWindow(cur.job, now());
       requireOwned(cur, account, now());
-    }, { secondTarget: rollback ? undefined : target!.toFixed(), reduction: !add });
+    }, { secondTarget: rollback ? undefined : target!.toFixed(), reduction: !add, hedgeQuote: rollback ? undefined : q });
     const after = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }],
       ownedSymbolMap(s.owned, s.ownedBySymbol));
     authorize();
     requireOwned(book.state, after, now());
     book.update(d => { d.inBatch = false; });
     if (!new D(order.filled).gt(0)) throw conflict('自动修复委托未成交，继续复核');
-    if (!new D(order.filled).eq(qty)) {
+    if (!new D(order.filled).eq(gap)) {
       return rollback ? 'partial_reduced' as const : 'partial_hedged' as const;
     }
     return rollback ? 'reduced' as const : 'hedged' as const;
@@ -2528,6 +2613,21 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
 export async function reconcileGenericAccount(runtime: Runtime) {
   const { book, client, now } = runtime;
   const api = client();
+  const wasGranted = book.state.job?.autoResume?.generic;
+  // The last fill can balance the batch. Retain the rejected IDs until
+  // overlapping private history has finished and a subsequent account read
+  // still agrees. A newly started read or revoked grant defers finalization.
+  const routerFence = () => {
+    const job = book.state.job, revision = book.revision;
+    if (!job?.genericRepair?.routerRejects?.length) return;
+    const check = () => {
+      if (book.blocked || book.revision !== revision || hasPrivateRead(book) ||
+          (wasGranted && !book.state.job?.autoResume?.generic)) {
+        throw conflict('自动修复期间账本已变化');
+      }
+    };
+    return { jobId: job.id, check };
+  };
   if (book.state.job?.pending) {
     const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const canAutoCancel = isMakerTif(book.state.job.pending.tif)
@@ -2576,7 +2676,10 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     } finally {
       detach?.();
     }
+    const fence = routerFence();
+    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
+    fence?.check();
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
     const isMatched = !pair || isPairCleanlyMatched(book.state, pair, order);
@@ -2605,7 +2708,10 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     });
     return { message: `已核清 ${order.id}`, account: acc, revision: book.revision };
   }
+  const fence = routerFence();
+  if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
   const acc = await api.account();
+  fence?.check();
   requireOwned(book.state, acc, now());
   const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
   const isMatched = !pair || isPairCleanlyMatched(book.state, pair);

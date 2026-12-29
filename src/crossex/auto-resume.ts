@@ -4,7 +4,7 @@ import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck } from './entry-rejects.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
+import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
@@ -693,7 +693,25 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         };
         const repairState = book.state.job!.genericRepair;
         const inRollback = Boolean(repairState?.first && new D(repairState.reduced).gt(0));
-        const reduce = plan.action === 'close' || inRollback || (book.state.job!.autoResume!.tries ?? 0) >= TRIES_PER_STRATEGY;
+        const auto = book.state.job!.autoResume!;
+        const exhausted = (repairState?.routerRejects?.length ?? 0) >= MAX_ROUTER_FAILURES;
+        if (exhausted && plan.action === 'open' && !inRollback) {
+          // Exact refusals can arrive faster than countTry's minimum exposure
+          // window. Wait out the same window without sending another hedge.
+          const key = residualKey(book.state), at = now();
+          const since = auto.residual === key && auto.residualAt !== undefined ? auto.residualAt : at;
+          if (at - since < HEDGE_MIN_MS) {
+            book.update(s => {
+              const j = s.job!, grant = j.autoResume!;
+              grant.residual = key;
+              grant.residualAt = since;
+              grant.nextAt = Math.min(grant.until, since + HEDGE_MIN_MS);
+              j.message = '本批路由拒单已达上限，等待原只减回退窗口后复核持仓';
+            });
+            return;
+          }
+        }
+        const reduce = plan.action === 'close' || inRollback || (auto.tries ?? 0) >= TRIES_PER_STRATEGY || exhausted;
         try {
           const result = await repairGenericResidual(runtime, allow, reduce, MAX_REDUCES);
           if (!result) return giveUp('当前组合存在单腿，合约归属、原批次或剩余修复额度无法确认');

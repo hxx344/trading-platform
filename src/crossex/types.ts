@@ -294,6 +294,8 @@ export interface Intent {
   text: string;
 }
 export interface Order extends Intent {
+  /** 本地发单决策时的最优对手价，仅供对冲成交统计。 */
+  hedgeReferencePx?: string;
   /** Only populated by exact FOK lookup, never inferred from a missing refusal message. */
   confirmedFokMiss?: true;
   makerZero?: 'touch' | 'cancel';
@@ -368,6 +370,8 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
+  /** 通用对冲终态之间的冲突检查。推送和列表不能授予缩量。 */
+  routerOutcome?: 'busy' | 'other';
   identityConflict?: boolean;
   /** Only set locally for a clean, same-ID Gate order report contradicting a full fill. */
   makerReportConflict?: boolean;

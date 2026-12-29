@@ -6,7 +6,7 @@ import type { ExecutionRecord, RecentExecutions } from '../src/crossex/ledger.ts
 import type { Order } from '../src/crossex/types.ts';
 
 function record(rowid: number, kind: 'm' | 'r' | 'f' | 'h' | 'i' | 'br',
-  changes: Partial<Order> & { hedgeReferencePx?: string } = {}, batch = 1): ExecutionRecord {
+  changes: Partial<Order> = {}, batch = 1): ExecutionRecord {
   const hedge = kind === 'h' || kind === 'i';
   const id = String(batch).padStart(8, '0') + '-1234-4321-9876-0123456789ab';
   return { binding: 'bound', jobId: 'job', rowid, order: {

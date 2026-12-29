@@ -8,7 +8,7 @@ import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
-import { ownedSymbolMap } from './pair.ts';
+import { intentSymbol, ownedSymbolMap } from './pair.ts';
 import type { PairLeverageProgress } from './pair-leverage.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
@@ -25,6 +25,7 @@ export const digest = (text: string) => createHash('sha256').update(text).digest
 export type FillSample = { first: number; last: number; average: string | null };
 
 export interface PendingEvidence {
+  pendingRouterOutcome?: Observation['routerOutcome'];
   pendingId: string | null;
   pendingFill: string;
   pendingUpdate: number;
@@ -49,10 +50,12 @@ export interface PendingEvidence {
 export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
-  pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined,
+  pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
+  /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
+  hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;
   sharedSymbols?: string[];
   portfolioStopEpoch?: number;
@@ -352,6 +355,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const previous = state;
     const draft = structuredClone(state);
     change(draft);
+    if (draft.hedgeReference && draft.hedgeReference.text !== draft.job?.pending?.text) delete draft.hedgeReference;
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
     if (!draft.inBatch && !makerCloseReview(draft.closeReview)) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
@@ -851,6 +855,22 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
       return { orders, owned, pending, gap };
+    },
+    // All settled hedges count, including fills before a restart or upgrade.
+    // Order IDs can legitimately be reused on a different contract.
+    hasBatchHedgeId(batch: string, report: Order) {
+      assertOpen();
+      if (!db || !state.job) return true;
+      // Two fixed prefixes let SQLite seek on the text primary key even when
+      // one long-running job owns many thousands of prior batches.
+      const rows = db.prepare('SELECT jobId, payload FROM executions WHERE text GLOB ? OR text GLOB ?')
+        .all('cx-i-' + batch + '-*', 'cx-h-' + batch + '-*');
+      return rows.some(row => {
+        if (row.jobId !== state.job!.id) return false;
+        const { order, binding, scope } = readExecution(String(row.payload));
+        return binding === state.bindingVersion && scope === id && order.id === report.id && order.venue === report.venue &&
+          intentSymbol(order) === intentSymbol(report);
+      });
     },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
     currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {

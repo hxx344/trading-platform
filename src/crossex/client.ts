@@ -434,6 +434,29 @@ function exactMissReason(reason: unknown, tif: unknown) {
   return isRecord(reason) ? plainMiss(reason, tif) : marketMiss(reason, tif);
 }
 
+// Gate documents a JSON reason for CrossEx FAIL. REJECT and diagnostic strings
+// come from the venue and cannot grant another order, even on a literal match.
+function routerFailure(row: Row) {
+  if (row.state !== 'FAIL' || !absent(row.label) || !absent(row.error) || !absent(row.transaction_id)) return false;
+  let reason = row.reason;
+  if (typeof reason === 'string') {
+    if (reason.length > 4096 || !reason.trimStart().startsWith('{')) return false;
+    // JSON.parse keeps the last duplicate key. Count the members outside
+    // quoted strings as well, so an earlier conflicting label cannot be lost.
+    const members = reason.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length - 1;
+    try { reason = JSON.parse(reason); } catch { return false; }
+    if (!isRecord(reason) || Object.keys(reason).length !== members) return false;
+  }
+  return isRecord(reason) && reason.label === 'NOT_BEST_ACCOUNT_ROUTER' &&
+    (reason.message === undefined || typeof reason.message === 'string') &&
+    Object.keys(reason).every(k => k === 'label' || k === 'message');
+}
+
+// Only the original lookup below can add a report. A WS hint, a projected
+// history item or the display-only rejectionCode cannot mint this proof.
+const routerFailures = new WeakSet<Order>();
+export const confirmedRouterFailure = (order: Order) => routerFailures.has(order);
+
 // Preserve protocol vetoes from the actual response, including open_orders
 // and delayed duplicates. Never persist exchange payloads or error text.
 const cleanReports = new WeakSet<Order>();
@@ -1507,12 +1530,14 @@ function observation(row: Row, trade: boolean): Observation {
 
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
+  const genericHedge = /^cx-[ih]-/.test(intent.text);
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       (row.symbol != null && row.symbol !== intentSymbol(intent)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-      (inc && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      ((inc || genericHedge) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      (genericHedge && !absent(row.attribute) && row.attribute !== 'COMMON') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;
@@ -1552,6 +1577,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     if (candidate) candidates.add(candidate);
   }
   const known = orderId ?? (candidates.size === 1 ? [...candidates][0] : candidates.size ? null : fallbackId);
+  const genericHedge = /^cx-[ih]-/.test(intent.text);
   for (const { row, trade } of lines) {
     if (!sameUid(row)) { other = true; continue; }
     if (!byText(row) && (!known || row.order_id !== known)) {
@@ -1559,15 +1585,34 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     const inc = isIncrementalOrder(intent);
+    // Exchange IDs are scoped to a contract. An exact text, unlike a bare
+    // matching ID from another contract, must retain parameter conflicts.
+    if (genericHedge && !byText(row) && !kind && ((row.symbol != null && row.symbol !== intentSymbol(intent)) ||
+        (row.exchange_type != null && row.exchange_type !== intent.venue))) continue;
     if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
-      seen.push(inc ? { conflict: true, identityConflict: true } : {});
+      seen.push(inc || genericHedge ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
     }
     const fact = observation(row, trade);
+    if (!trade && genericHedge) {
+      if (typeof row.state === 'string' && FINISHED.has(row.state)) {
+        fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
+      }
+      // A malformed quantity in an OPEN, partial or stateless frame can
+      // contradict a later router zero just as much as one in a FAIL frame.
+      for (const key of ['executed_qty', ...EXECUTION_FIELDS]) {
+        if (absent(row[key])) continue;
+        const n = usable(() => amount(row[key], key === 'fee' ? 'any' : 'nonnegative'));
+        if (n === undefined || ((row.state === 'FAIL' || row.state === 'REJECT') && n !== '0')) {
+          fact.conflict = conflict = true;
+          break;
+        }
+      }
+    }
     // A malformed explicit ID on the matching text is not a missing ID. Reject
     // it before binding too, when there may be no later copy of this row.
-    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : inc && !fact.orderId);
+    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : (inc || genericHedge) && !fact.orderId);
     if (idConflict) {
       seen.push({ conflict: true, ...(inc ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
       conflict = true;
@@ -1594,7 +1639,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 // parameters match the intent. Neither claims a fill until the ID binds.
 export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
   const aliases: Observation[] = [];
-  const inc = isIncrementalOrder(watch.intent);
+  const inc = isIncrementalOrder(watch.intent) || watch.intent.text.startsWith('cx-h-');
   for (const line of lines) {
     const { row, trade } = line;
     if ((row.user_id != null && row.user_id !== watch.uid) ||
@@ -2479,7 +2524,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (history.length !== 1) throw new OrderEvidence();
         data = history[0];
       }
-      try { return matchOrder(data, intent, uid, orderId); }
+      try {
+        const order = matchOrder(data, intent, uid, orderId);
+        if (uid && isRecord(data) && /^cx-[ih]-/.test(intent.text) && order.terminal && order.filled === '0' &&
+            data.type === 'LIMIT' && (data.time_in_force === 'IOC' || data.time_in_force === 'FOK') &&
+            (data.attribute == null || data.attribute === 'COMMON') && (absent(data.position_mode) || data.position_mode === 'SINGLE') &&
+            !paramConflict(data, intent, false) && routerFailure(data)) routerFailures.add(order);
+        return order;
+      }
       catch { throw new OrderEvidence(); }
     },
     async proveMissing(intent, sentAt, watch) {

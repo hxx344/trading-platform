@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import Decimal from '../src/vendor/decimal.mjs';
-import { createClient, OrderRejected, projectAccountEvidence } from '../src/crossex/client.ts';
+import { confirmedRouterFailure, createClient, OrderRejected, projectAccountEvidence } from '../src/crossex/client.ts';
+import { hedgeQuality } from '../src/crossex/hedge-quality.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { computePairPricing, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
@@ -542,6 +543,7 @@ test('阶段一与阶段二：client.ts 识别价格保护带拒单码、放行�
       orderType: 'MARKET', tif: 'IOC', text: `cx-i-${uuid}-abcdef0123456789`,
     };
     let postedBody: Record<string, unknown> | undefined;
+    let routerBusy = false;
     const client = createClient({ key: 'k-0123456789', secret: 's-0123456789' }, async (url, init) => {
       if (init?.method === 'POST') {
         postedBody = JSON.parse(String(init.body));
@@ -553,6 +555,8 @@ test('阶段一与阶段二：client.ts 识别价格保护带拒单码、放行�
         position_side: 'NONE', side: 'SELL', reduce_only: 'false', type: 'MARKET',
         time_in_force: 'IOC', qty: '100', price: '0.4985', state: 'FILLED',
         executed_qty: '100', executed_avg_price: '0.4970', update_time: String(now),
+        ...(routerBusy && { state: 'FAIL', executed_qty: '0', executed_avg_price: '0',
+          reason: JSON.stringify({ label: 'NOT_BEST_ACCOUNT_ROUTER', message: 'busy' }) }),
       }), { status: 200 });
     }, () => {}, '1001');
     const id = await client.place(intent);
@@ -565,6 +569,10 @@ test('阶段一与阶段二：client.ts 识别价格保护带拒单码、放行�
     assert.equal(settled.orderType, 'MARKET');
     assert.equal(settled.price, '', 'L233：非零参考价归一为空串');
     assert.equal(settled.average, '0.497');
+    routerBusy = true;
+    const failure = await client.lookup(intent, '900101');
+    assert.equal(failure?.status, 'FAIL');
+    assert.equal(confirmedRouterFailure(failure!), false, '市价原单无权触发限价缩量');
   }
 
   // 3. 禁止 Hyperliquid / Lighter / Aster 及 legacy OKX 发 MARKET 单
@@ -772,6 +780,10 @@ test('阶段二：通用双腿市价对冲完整执行（双向开仓+200bp不�
     assert.equal(placed[1].tif, 'IOC');
     assert.equal(placed[1].price, '');
     assert.equal(book.state.job!.status, 'completed', book.state.job!.message);
+    assert.ok(!Object.hasOwn(placed[1], 'hedgeReferencePx'));
+    assert.equal(book.currentExecutions(10).at(-1)!.hedgeReferencePx, makerLeg === 'A' ? '0.4879' : '0.5131');
+    const q = hedgeQuality(book.recentExecutions(10_000), book.state.bindingVersion, 0)!;
+    assert.deepEqual([q.batches, q.filled, q.priced, q.meanBps], [1, 1, 1, '0.0000']);
   }
 
   // 3. 失败路径：可见深度不足、RISK_CHECK_MARKET_FORBIDDEN、发单超时未知原号恢复

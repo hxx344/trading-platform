@@ -2,7 +2,7 @@ import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, col
 import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
-import { intentSymbol } from './pair.ts';
+import { intentSymbol, resolveMakerLeg, resolvePair, resolveRoleSpecs } from './pair.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
@@ -12,6 +12,7 @@ const intentFor = (book: Book, slot: Slot) =>
 const evidence = (book: Book, slot: Slot) =>
   slot === 'rebalance' ? book.rebalanceEvidence : slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
+export const hasPrivateRead = (book: Book) => Boolean(inFlight.get(book)?.size);
 const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
 let activeRowAvgs: Map<string, Set<string>> | undefined;
@@ -69,6 +70,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
+  let routerOutcome = old.pendingRouterOutcome;
   // Never infer the cause of an existing conflict from later clean rows. Older
   // ledgers have no provenance and may have discarded an incompatible trade.
   let recheck = old.pendingMakerRecheck;
@@ -92,6 +94,10 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     if (row.conflict) dispute(slot === 'pending' && row.makerReportConflict === true);
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
+    if (row.routerOutcome && book.state.job?.genericRepair) {
+      if (routerOutcome && routerOutcome !== row.routerOutcome) dispute();
+      routerOutcome ??= row.routerOutcome;
+    }
     if (row.at && Number.isSafeInteger(row.at)) latest = Math.max(latest, row.at);
     if (row.filled && new D(row.filled).gt(limit)) {
       dispute();
@@ -143,6 +149,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
+    pendingRouterOutcome: routerOutcome,
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingOrderRegressed: orderRegressed,
@@ -152,7 +159,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed ||
+  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || routerOutcome !== old.pendingRouterOutcome ||
       next.orderEvidence !== old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
@@ -184,6 +191,35 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
     slots[slot] = { binding, job: job.id, text, id, status, at, note: conflict ? '' : note };
     rejectHints.set(book, slots);
   } catch { /* Incomplete frames do not supply display text. */ }
+}
+
+// The next slice may already be pending when contrary evidence arrives for a
+// settled router refusal. Preserve both originals and revoke automatic action.
+export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
+  const { binding, job } = book.state;
+  const rejects = job?.genericRepair?.routerRejects;
+  if (!binding || !job?.autoResume?.generic || !rejects?.length || (row.user_id != null && row.user_id !== binding.uid)) return;
+  const pair = resolvePair(job.plan);
+  const { hedgeSpec } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
+  const prior = rejects.find(r => row.text === r.text || row.client_order_id === r.text ||
+    (row.order_id === r.id && (row.symbol == null || row.symbol === hedgeSpec.symbol) &&
+      (row.exchange_type == null || row.exchange_type === hedgeSpec.venue)));
+  if (!prior) return;
+  const order = book.currentMakerExecution('text', prior.text);
+  if (order && order.id === prior.id) {
+    const watch = { uid: binding.uid, intent: order, orderId: order.id, record() {} };
+    const result = classify(watch, [{ row, trade }]);
+    if (!result.conflict && !result.seen.some(o => o.positive || o.routerOutcome === 'other' ||
+        (o.at && o.at > order.at && row.state !== 'FAIL'))) return;
+  }
+  book.update(s => {
+    const j = s.job!;
+    delete j.autoResume;
+    j.status = 'review';
+    j.nextAt = null;
+    j.updatedAt = now;
+    j.message = '对冲原号迟到回报与路由拒单记录冲突，已停止自动恢复，请人工核对原单及持仓';
+  });
 }
 
 export function capturePush(book: Book, data: unknown, trade: boolean) {
@@ -263,14 +299,14 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
 // One registration spans only the parallel private calls, never public prices or
 // a recursive state refresh. FOK keeps the request-scoped replay buffer to detect
 // ambiguous IDs across parallel responses while persisting textless candidates.
-export function privateReads(book: Book) {
+export function privateReads(book: Book, now = Date.now, onRouterError?: () => void) {
   const active = inFlight.get(book) ?? new Map<Promise<void>, ActiveRead>();
   inFlight.set(book, active);
   let closing = false;
 
   function beginSlot(slot: Slot) {
     if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
-    const { binding, job } = book.state;
+    const { binding, bindingVersion, job } = book.state;
     if (!binding || (!job && slot !== 'rebalance')) return;
     const uid = binding.uid, jobId = slot === 'rebalance' ? undefined : job!.id;
     const initialId = evidence(book, slot)?.pendingId ?? null;
@@ -302,6 +338,15 @@ export function privateReads(book: Book) {
       openOrdersDone() { openDone = true; if (historyDone) finish(); },
       capture(data, trade) {
         if (!active.has(wait)) return;
+        // A reviewed job still receives history with no pending intent, or
+        // with a different one. Check prior IDs before filtering on current().
+        const live = book.state;
+        if (slot === 'pending' && live.job?.id === jobId && live.binding?.uid === uid &&
+            live.bindingVersion === bindingVersion && live.job?.genericRepair?.routerRejects?.length) {
+          try {
+            for (const { row } of evidenceRows(data, trade)) checkLateRouterEvidence(book, row, trade, now());
+          } catch (error) { onRouterError?.(); throw error; }
+        }
         const target = current();
         if (!target) return;
         const rows = evidenceRows(data, trade);

@@ -61,7 +61,7 @@ function measure(batch: Batch) {
     seen.add(o.id);
     if (new D(o.filled).isZero()) continue;
     qty = qty.plus(o.filled);
-    const ref = positive('hedgeReferencePx' in o && o.hedgeReferencePx);
+    const ref = positive(o.hedgeReferencePx);
     const px = positive(o.average);
     if (!ref || !px) { complete = false; continue; }
     reference = reference.plus(ref.times(o.filled));

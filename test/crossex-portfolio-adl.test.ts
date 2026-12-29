@@ -5,14 +5,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, pushedOrder } from '../src/crossex/client.ts';
+import { confirmedRouterFailure, createClient, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, pushedOrder } from '../src/crossex/client.ts';
 import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
 import { autoResumeAt, checkLateMakerClosePush, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
-import { privateReads } from '../src/crossex/evidence.ts';
+import { capturePush, checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
-import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
+import { hedgeQuality } from '../src/crossex/hedge-quality.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { portfolioClient } from '../src/crossex/portfolio-account.ts';
@@ -60,6 +61,7 @@ function fixture(t: TestContext, left = defaultPair) {
   const orders: Order[] = [], events: AdlOrder[] = [], lookups: string[] = [];
   const reservations: [number | null, string | undefined][] = [], purposes: (string | undefined)[] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
+    detail: (_o: Order): Record<string, unknown> | undefined => undefined,
     changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account) => {},
     beforeSend: async () => {}, onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
   const quote = (leg: LegSpec): Quote => ({
@@ -151,7 +153,14 @@ function fixture(t: TestContext, left = defaultPair) {
               if (flags.hidden) throw new Error('reply lost');
               return o.id;
             },
-            async lookup(intent) { lookups.push(intent.text); return flags.hidden ? null : orders.find(o => o.text === intent.text) ?? null; },
+            async lookup(intent, id, watch) {
+              lookups.push(intent.text);
+              const order = flags.hidden ? undefined : orders.find(o => o.text === intent.text);
+              const detail = order && flags.detail(order);
+              if (!detail) return order ?? null;
+              return createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(detail), undefined, uid)
+                .lookup(intent, id, watch);
+            },
             async history() { return { orders: [], trades: [] }; },
             async proveMissing() { assert.fail('查无不得归档保护单'); }, async setLeverage() { assert.fail(); },
           };
@@ -708,6 +717,472 @@ test('Lighter 规格、汇率或容量失效不得发首单，对冲前新限额
       assert.equal(f.a.book.state.job?.status, 'review');
       assert.equal(f.a.book.state.job?.genericRepair?.first?.filled, '10');
     }
+  }
+});
+
+const routerLabel = 'NOT_BEST_ACCOUNT_ROUTER';
+const routerReason = JSON.stringify({ label: routerLabel, message: 'route: busy' });
+function routerFixture(t: TestContext, maker: 'A' | 'B' = 'B', close = false, slice = '0.1') {
+  const f = fixture(t);
+  f.generic(maker, close);
+  f.a.book.update(s => { s.job!.plan.slice = slice; });
+  f.flags.changeQuote = q => Object.assign(q.rule!, { min: '0.01', step: '0.01', minNotional: '1' });
+  f.flags.fill = o => f.orders.length === 1 ? '0' : o.qty;
+  f.flags.onPlace = o => {
+    assert.ok(!Object.hasOwn(o, 'hedgeReferencePx'));
+    if (o.filled === '0') o.status = 'FAIL';
+  };
+  f.flags.detail = o => o.status === 'FAIL' ? { ...orderFrame(o), reason: routerReason } : undefined;
+  return f;
+}
+
+test('路由拒单核零后仅缩下一张 IOC，0.1 → 0.05 全成仍补余 0.05，开平和两种方向均按原批落账', async t => {
+  for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {
+    const f = routerFixture(t, maker, close);
+    // 本例从空账本建仓。统计直接读重启后的本地执行记录。
+    const quality = () => hedgeQuality(f.a.book.recentExecutions(10_000), f.a.book.state.bindingVersion, 0)!;
+    await executePairBatch(f.a.runtime);
+    const current = () => f.a.book.state.job!;
+    assert.equal(current().genericRepair?.shrinkNext, true, current().message);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    await f.recover();
+    const j = current();
+    assert.equal(j.genericRepair?.target, '0.1', j.message);
+    assert.equal(j.genericRepair?.hedged, '0.05', j.message);
+    assert.equal(quality().filled, 0);
+    assert.equal(j.genericRepair?.slices, 1);
+    assert.equal(j.genericRepair?.shrinkNext, undefined);
+    assert.match(j.message, /继续补齐剩余量/);
+    assert.equal(j.status, 'review');
+    f.restart();
+    await f.recover();
+    assert.equal(current().genericRepair?.hedged, '0.1', current().message);
+    await f.recover();
+    assert.deepEqual(f.orders.map(o => o.qty), ['0.1', '0.1', '0.05', '0.05']);
+    assert.equal(new Set(f.orders.map(o => o.text)).size, 4);
+    const hedge = f.orders[1]!;
+    for (const o of f.orders.slice(1)) {
+      assert.ok(o.text.startsWith('cx-i-' + j.genericRepair!.batch + '-'));
+      assert.deepEqual([o.symbol, o.side, o.price, o.tif, o.orderType, o.reduceOnly],
+        [hedge.symbol, hedge.side, hedge.price, 'IOC', 'LIMIT', close]);
+    }
+    assert.equal(current().status, 'running', current().message);
+    assert.equal(current().batches, 1);
+    assert.equal(current().done, '0.1');
+    assert.equal(current().genericRepair, undefined);
+    assert.equal(ownedQtyFor(f.b.book.state, hit), '10');
+    const px = hedge.side === 'BUY' ? '100.01' : '99.99';
+    assert.deepEqual(f.a.book.currentExecutions(10).map(o => o.hedgeReferencePx), [undefined, px, px, px]);
+    const q = quality();
+    assert.deepEqual([q.batches, q.firstFilled, q.filled, q.unverified, q.priced], [1, 0, 1, 0, 1]);
+    assert.equal(q.meanBps, q.worstBps);
+    assert.ok(q.meanBps !== null && Number.isFinite(Number(q.meanBps)));
+    assert.equal(f.a.book.state.hedgeReference, undefined);
+    assert.deepEqual(f.purposes, close ? [] : [undefined, 'hedge', 'hedge']);
+  }
+});
+
+test('路由连续拒单跨重启不重置，第三次后开仓只减原首腿、平仓交接，回退无对手价', async t => {
+  for (const close of [false, true]) {
+    const f = routerFixture(t, 'B', close, '0.12');
+    f.flags.fill = o => o.text.startsWith('cx-i-') ? '0' : o.qty;
+    await executePairBatch(f.a.runtime);
+    for (let n = 1; n <= 3; n++) {
+      f.restart();
+      assert.equal(f.a.book.state.job?.genericRepair?.routerRejects?.length, n);
+      await f.recover();
+    }
+    assert.deepEqual(f.orders.slice(0, 4).map(o => o.qty), ['0.12', '0.12', '0.06', '0.03']);
+    if (close) {
+      assert.equal(f.orders.length, 4);
+      assert.equal(f.a.book.state.job!.autoResume, undefined);
+      assert.equal(f.a.book.state.job!.status, 'review');
+    } else {
+      const last = f.orders[4]!;
+      assert.match(last.text, /^cx-br-/);
+      assert.deepEqual([last.symbol, last.qty, last.reduceOnly, last.tif], [x, '0.12', true, 'IOC']);
+      assert.equal(f.a.book.currentExecutions(10).at(-1)!.hedgeReferencePx, undefined);
+    }
+  }
+});
+
+test('路由拒单快速达到上限后跨重启等满三秒再只减，等待期不追加补差', async t => {
+  const f = routerFixture(t, 'A', false, '0.12');
+  f.flags.fill = o => o.text.startsWith('cx-i-') ? '0' : o.qty;
+  await executePairBatch(f.a.runtime);
+  const tick = () => runAutoResume({ runtime: f.a.runtime, lock: async () => {}, checkLock() {}, guardL205() {} });
+  const start = f.a.runtime.now();
+  await tick();
+  await f.a.runtime.pause(100);
+  await tick();
+  await f.a.runtime.pause(250);
+  await tick();
+  assert.deepEqual(f.orders.map(o => o.qty), ['0.12', '0.12', '0.06', '0.03']);
+  assert.equal(autoResumeAt(f.a.book.state), start + 3000);
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  await f.a.runtime.pause(2649);
+  await tick();
+  assert.equal(f.orders.length, 4);
+  await f.a.runtime.pause(1);
+  await tick();
+  assert.equal(f.orders.length, 5);
+  assert.match(f.orders[4]!.text, /^cx-br-/);
+  assert.equal(f.orders[4]!.reduceOnly, true);
+  assert.equal(f.orders[4]!.qty, '0.12');
+});
+
+test('路由拒单遇奇数步长向下取整，缩量单丢回执只查原号，部分成后按实际缺口补齐', async t => {
+  const f = routerFixture(t, 'A', false, '0.11');
+  await executePairBatch(f.a.runtime);
+  f.flags.fill = o => f.orders.length === 2 ? '0.02' : o.qty;
+  f.flags.hidden = true;
+  await f.recover();
+  const pending = f.a.book.state.job!.pending!;
+  assert.equal(pending.qty, '0.05');
+  assert.equal(f.a.book.state.job!.genericRepair?.shrinkNext, undefined);
+  assert.ok(!Object.hasOwn(pending, 'hedgeReferencePx'));
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  await f.recover();
+  assert.equal(f.orders.length, 3);
+  assert.equal(f.a.book.state.job!.pending?.text, pending.text);
+  f.flags.hidden = false;
+  const adjust = f.flags.changeQuote;
+  f.flags.changeQuote = q => { adjust(q); q.bid = q.bids[0]![0] = '99.98'; };
+  await f.recover();
+  assert.deepEqual(f.orders.map(o => o.qty), ['0.11', '0.11', '0.05', '0.09']);
+  const j = f.a.book.state.job!;
+  assert.equal(j.genericRepair?.hedged, '0.11');
+  assert.equal(j.genericRepair?.slices, 1);
+  assert.equal(j.batches, 1);
+  assert.deepEqual(f.a.book.currentExecutions(10).map(o => o.hedgeReferencePx), [undefined, '99.99', '99.99', '99.98']);
+});
+
+test('路由拒单必须是结构化原号 FAIL，展示文字和混合信号不授权缩量', async t => {
+  const f = routerFixture(t);
+  f.flags.detail = o => o.status === 'FAIL' ? { ...orderFrame(o), reason: routerLabel } : undefined;
+  await executePairBatch(f.a.runtime);
+  assert.equal(f.a.book.state.job!.lastOrders[0]!.rejectionCode, routerLabel);
+  assert.equal(f.a.book.state.job!.genericRepair?.shrinkNext, undefined);
+  await f.recover();
+  assert.equal(f.orders[2]!.qty, '0.1');
+  const o = f.orders[1]!;
+  const base = { ...orderFrame(o), reason: routerReason };
+  for (const invalid of [
+    { state: 'REJECT' }, { reason: 'label: ' + routerLabel }, { reason: { label: routerLabel + ' ' } },
+    { reason: { label: routerLabel, code: 100 } }, { reason: { message: routerLabel } },
+    { reason: JSON.stringify({ label: routerLabel.toLowerCase() }) }, { reason: '{"label":"OTHER","label":"' + routerLabel + '"}' },
+    { reason: { label: routerLabel, message: { label: routerLabel } } }, { error: 'busy' }, { label: routerLabel },
+    { transaction_id: '1' }, { state: 'CANCELLED' },
+  ]) {
+    const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json({ ...base, ...invalid }), undefined, uid);
+    assert.equal(confirmedRouterFailure((await api.lookup(o, o.id))!), false, JSON.stringify(invalid));
+  }
+  const watch = { uid, intent: o, orderId: o.id, record() {} };
+  assert.equal(confirmedRouterFailure(pushedOrder(base, watch)), false);
+  for (const invalid of [{ executed_qty: '0.01', executed_avg_price: '100' }, { fee: '0.01' }, { user_id: '101' },
+    { side: 'SELL' }, { symbol: y }, { text: 'other' }, { order_id: '101' }, { reduce_only: 'true' }]) {
+    const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json({ ...base, ...invalid }), undefined, uid);
+    await assert.rejects(api.lookup(o, o.id), OrderEvidence);
+  }
+});
+
+test('路由拒单原号跨时间窗或同合约同受理号对应第二张委托，保留原号禁止继续', async t => {
+  for (const mode of ['old', 'future', 'duplicate'] as const) {
+    const f = routerFixture(t);
+    const { runtime, book } = f.a;
+    f.flags.onPlace = o => {
+      if (o.filled === '0') {
+        o.status = 'FAIL';
+        if (mode !== 'duplicate') o.at += mode === 'old' ? -5000 : 5000;
+      }
+      if (f.orders.length === 3) o.id = f.orders[1]!.id;
+    };
+    await executePairBatch(runtime);
+    if (mode === 'duplicate') await f.recover();
+    assert.equal(book.state.job!.pending?.text, f.orders.at(-1)!.text);
+    assert.equal(book.state.pendingConflict, true);
+    assert.equal(book.state.job!.genericRepair?.hedged, '0');
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    assert.equal(autoResumeAt(f.a.book.state), null);
+  }
+});
+
+test('路由拒单推送和原号冲突不清在途，迟到成交或另一终态撤权，不能触发下一笔', async t => {
+  for (const mode of ['trade', 'reason', 'id', 'late-trade', 'late-reject'] as const) {
+    const f = routerFixture(t);
+    const { book, runtime } = f.a;
+    f.flags.onPlace = o => {
+      if (o.filled !== '0') return;
+      o.status = 'FAIL';
+      if (mode === 'trade') capturePush(book, { ...orderFrame(o), qty: '0.01', transaction_id: '101' }, true);
+      if (mode === 'reason') capturePush(book, { ...orderFrame(o), reason: { label: 'OTHER' } }, false);
+      if (mode === 'id') capturePush(book, { ...orderFrame(o), order_id: '888' }, false);
+    };
+    await executePairBatch(runtime);
+    const o = f.orders[1]!;
+    if (mode.startsWith('late')) {
+      assert.equal(book.state.job!.genericRepair?.shrinkNext, true);
+      const trade = mode === 'late-trade';
+      checkLateRouterEvidence(book, { ...orderFrame(o), reason: routerReason }, false, runtime.now());
+      assert.ok(book.state.job!.autoResume);
+      checkLateRouterEvidence(book, trade ? { ...orderFrame(o), qty: '0.01', transaction_id: '102' } :
+        { ...orderFrame(o), state: 'REJECT' }, trade, runtime.now());
+      assert.equal(book.state.job!.autoResume, undefined);
+    } else {
+      assert.equal(book.state.job!.pending?.text, o.text, mode);
+      assert.equal(book.state.job!.genericRepair?.shrinkNext, undefined);
+      await f.recover();
+      assert.equal(book.state.job!.pending?.text, o.text);
+    }
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('路由核零前保留双 FOK 同号错向、仓位模式及不可读成交反证，重启不按后到净零缩量', async t => {
+  for (const mode of ['side', 'attribute', 'dual', 'malformed', 'fee', 'last', 'early', 'ioc', 'open', 'no-state'] as const) {
+    const f = routerFixture(t, 'A');
+    const { runtime, book } = f.a;
+    if (mode !== 'ioc') book.update(s => { s.job!.plan.mode = 'fok'; });
+    f.flags.onPlace = o => {
+      if (o.filled !== '0') return;
+      o.status = 'FAIL';
+      const row: Record<string, unknown> = { ...orderFrame(o), reason: routerReason };
+      if (mode === 'attribute') row.attribute = 'ADL';
+      if (mode === 'dual') row.position_mode = 'DUAL';
+      if (mode === 'malformed' || mode === 'ioc') row.executed_qty = 0.02;
+      if (mode === 'open') Object.assign(row, { state: 'OPEN', executed_qty: 0.02 });
+      if (mode === 'no-state') { delete row.state; row.fee = 0.03; }
+      if (mode === 'fee') row.fee = 0.03;
+      if (mode === 'last') row.last_executed_qty = '1e-3';
+      if (mode === 'side' || mode === 'early') Object.assign(row, { side: 'BUY', state: 'FILLED', executed_qty: o.qty });
+      if (mode === 'early') delete row.text;
+      const read = runtime.reads.begin()!;
+      read.watch.capture(row, false);
+      read.finish();
+    };
+    await executePairBatch(runtime);
+    assert.equal(book.state.job!.pending?.text, f.orders[1]!.text, mode);
+    assert.equal(book.state.pendingConflict, true, mode);
+    f.restart();
+    markRestart(f.a.book, runtime.now());
+    assert.equal(autoResumeAt(f.a.book.state), null, mode);
+    assert.equal(f.a.book.state.job!.genericRepair!.shrinkNext, undefined, mode);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('已核零的路由单出现迟到历史反证时撤权，保留新在途，别的合约同号不串单', async t => {
+  for (const mode of ['filled', 'trade', 'pending', 'overlap', 'other', 'malformed', 'open', 'no-state'] as const) {
+    const f = routerFixture(t, 'A');
+    if (mode === 'trade') f.a.book.update(s => { s.job!.plan.mode = 'fok'; });
+    await executePairBatch(f.a.runtime);
+    f.restart();
+    const { runtime, book } = f.a;
+    const o = f.orders[1]!;
+    if (mode === 'pending') {
+      f.flags.hidden = true;
+      await f.recover();
+      assert.equal(book.state.job!.pending?.text, f.orders[2]!.text);
+    }
+    const read = runtime.reads.begin()!;
+    const waiting = mode === 'overlap' ? f.recover() : undefined;
+    if (waiting) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(f.orders.length, 2);
+    }
+    const row = { ...orderFrame(o), state: 'FILLED', executed_qty: o.qty, executed_avg_price: '99.99' };
+    if (mode === 'other') Object.assign(row, { text: undefined, symbol: y, exchange_type: 'BYBIT' });
+    if (mode === 'malformed') Object.assign(row, { state: 'FAIL', executed_qty: 0.02, executed_avg_price: null, reason: routerReason });
+    if (mode === 'open' || mode === 'no-state') Object.assign(row, {
+      state: mode === 'open' ? 'OPEN' : undefined, executed_qty: 0.02, executed_avg_price: null,
+    });
+    if (mode === 'trade') read.watch.capture([{ symbol: o.symbol, order_id: o.id, qty: '0.01', transaction_id: '123' }], true);
+    else read.watch.capture([row], false);
+    read.finish();
+    await waiting;
+    if (mode === 'other') {
+      await f.recover();
+      assert.equal(f.orders[2]?.qty, '0.05');
+    } else {
+      assert.equal(book.state.job!.autoResume, undefined, mode);
+      assert.equal(book.state.job!.status, 'review');
+      assert.equal(book.state.job!.pending?.text, mode === 'pending' ? f.orders[2]!.text : undefined);
+      assert.equal(f.orders.length, mode === 'pending' ? 3 : 2);
+      f.restart();
+      markRestart(f.a.book, runtime.now());
+      assert.equal(autoResumeAt(f.a.book.state), null);
+    }
+  }
+});
+
+test('路由补齐最后一片后，等并行历史核清才能结束本批，核仓中又开始读取也保留反证索引', async t => {
+  for (const mode of ['clean', 'early', 'pending', 'account', 'pending-account'] as const) {
+    const f = routerFixture(t, 'A');
+    const { runtime, book } = f.a;
+    await executePairBatch(runtime);
+    await f.recover();
+    f.flags.hidden = mode.startsWith('pending');
+    await f.recover();
+    assert.equal(f.orders.length, 4);
+    assert.equal(Boolean(book.state.job!.pending), f.flags.hidden);
+    f.flags.hidden = false;
+    const o = f.orders[1]!;
+    const fill = { ...orderFrame(o), state: 'FILLED', executed_qty: o.qty, executed_avg_price: '99.99' };
+    let read: ReturnType<typeof runtime.reads.begin>;
+    let accounts = 0;
+    f.flags.changeAccount = () => {
+      accounts++;
+      if (mode.endsWith('account')) read ??= runtime.reads.begin();
+    };
+    if (mode.endsWith('account')) {
+      await f.recover();
+      assert.equal(accounts, 1);
+      assert.equal(book.state.job!.status, 'review');
+      assert.ok(book.state.job!.genericRepair?.routerRejects);
+      read!.watch.capture([fill], false);
+      read!.finish();
+    } else {
+      read = runtime.reads.begin()!;
+      const resolving = f.recover();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(accounts, 0);
+      assert.ok(book.state.job!.genericRepair?.routerRejects);
+      if (mode !== 'clean') read.watch.capture([fill], false);
+      read.finish();
+      await resolving;
+    }
+    assert.equal(f.orders.length, 4);
+    if (mode === 'clean') {
+      assert.equal(accounts, 1);
+      assert.equal(book.state.job!.status, 'running');
+      assert.equal(book.state.job!.genericRepair, undefined);
+    } else {
+      assert.equal(book.state.job!.status, 'review', mode);
+      assert.equal(book.state.job!.autoResume, undefined, mode);
+      assert.ok(book.state.job!.genericRepair?.routerRejects, mode);
+    }
+  }
+});
+
+test('路由拒单和已成交对冲复用同合约受理号均不入账，重启保持原号待核', async t => {
+  for (const mode of ['partial', 'full', 'duplicate-fill'] as const) {
+    const f = routerFixture(t, 'A');
+    f.flags.fill = o => {
+      if (f.orders.length === 1) return mode === 'partial' ? '0.02' : '0';
+      if (f.orders.length === (mode === 'partial' ? 2 : 3) && mode !== 'duplicate-fill') return '0';
+      return o.qty;
+    };
+    const count = mode === 'partial' ? 3 : 4;
+    f.flags.onPlace = o => {
+      if (o.filled === '0') o.status = 'FAIL';
+      if (f.orders.length === count) o.id = f.orders.at(-2)!.id;
+    };
+    await executePairBatch(f.a.runtime);
+    if (mode !== 'partial') await f.recover();
+    f.restart();
+    await f.recover();
+    const book = f.a.book;
+    assert.equal(book.state.pendingConflict, true, mode);
+    assert.equal(book.state.job!.pending?.text, f.orders.at(-1)!.text);
+    assert.equal(book.state.job!.genericRepair!.hedged, mode === 'partial' ? '0.02' : '0.05');
+    assert.equal(book.currentExecutions(10).length, count - 1);
+    assert.equal(autoResumeAt(book.state), null);
+  }
+});
+
+test('路由缩量临发明确未受理时撤权交接，恢复后不得放回原量', async t => {
+  const f = routerFixture(t);
+  await executePairBatch(f.a.runtime);
+  f.flags.beforeSend = async () => { throw new OrderRejected('临发时盘口已被撤销'); };
+  await f.recover();
+  assert.equal(f.a.book.state.job!.pending, null);
+  assert.equal(f.a.book.state.job!.autoResume, undefined);
+  assert.equal(f.a.book.state.hedgeReference, undefined);
+  assert.match(f.a.book.state.job!.message, /停止自动恢复/);
+  f.restart();
+  markRestart(f.a.book, f.a.runtime.now());
+  assert.equal(autoResumeAt(f.a.book.state), null);
+  assert.equal(f.orders.length, 2);
+});
+
+test('路由拒单遇最小量、名义额、余额、权限、身份或预算不足不缩量，不另开原量', async t => {
+  for (const mode of ['min', 'notional', 'stale', 'depth', 'step', 'balance', 'leverage', 'uid', 'quota', 'expired',
+    'revoked', 'id', 'scope', 'target', 'slices', 'last-slice', 'close-limit', 'position', 'preflight'] as const) {
+    const f = routerFixture(t, 'B', mode === 'close-limit');
+    const { book, runtime } = f.a;
+    await executePairBatch(runtime);
+    const adjust = f.flags.changeQuote;
+    f.flags.changeQuote = q => {
+      adjust(q);
+      if (mode === 'min') q.rule!.min = '0.06';
+      if (mode === 'notional') q.rule!.minNotional = '6';
+      if (mode === 'depth') q.asks[0]![1] = '0.001';
+      if (mode === 'step') q.rule!.step = '0.03';
+    };
+    if (mode === 'stale') f.flags.stale = true;
+    if (mode === 'position') f.positions[x] = '-6';
+    if (mode === 'quota') f.flags.blocked = true;
+    if (mode === 'balance') f.flags.changeAccount = a => { a.available = '0'; };
+    if (mode === 'leverage') f.flags.changeAccount = a => { a.leverageBySymbol![hit] = '2'; };
+    if (mode === 'uid') f.flags.changeAccount = a => { a.uid = '123'; };
+    if (mode === 'expired') await runtime.pause(86_400_000);
+    if (mode === 'preflight') f.flags.beforeSend = async () => { book.update(s => { delete s.job!.autoResume; }); };
+    book.update(s => {
+      const b = s.job!.genericRepair!;
+      if (mode === 'revoked') delete s.job!.autoResume!.generic;
+      if (mode === 'id') b.routerRejects![0]!.id = '999';
+      if (mode === 'scope') b.binding = 'other';
+      if (mode === 'target') b.target = '0.11';
+      if (mode === 'slices') b.slices = MAX_GENERIC_REPAIR_SLICES;
+      if (mode === 'last-slice') b.slices = MAX_GENERIC_REPAIR_SLICES - 1;
+      if (mode === 'close-limit') b.reductions = 2;
+    });
+    await f.recover();
+    assert.equal(f.orders.length, 2, mode);
+    assert.equal(book.state.job!.genericRepair!.hedged, '0', mode);
+    if (['id', 'scope', 'target', 'slices', 'last-slice', 'expired', 'close-limit', 'preflight'].includes(mode)) {
+      assert.equal(book.state.job!.autoResume, undefined, mode);
+    }
+  }
+});
+
+test('首轮双 FOK 原量受理后才允许按路由拒单修复，首腿和无恢复授权的 IOC 无缩量', async t => {
+  for (const mode of ['fok', 'first', 'single'] as const) {
+    const f = routerFixture(t, 'A');
+    const { runtime, book } = f.a;
+    if (mode === 'fok') book.update(s => { s.job!.plan.mode = 'fok'; });
+    if (mode === 'single') book.update(s => { s.job!.plan.qty = '0.1'; grantAutoResume(s.job!); });
+    if (mode === 'first') f.flags.fill = () => '0';
+    await executePairBatch(runtime);
+    if (mode === 'fok') {
+      await f.recover();
+      assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['FOK', '0.1'], ['FOK', '0.1'], ['IOC', '0.05']]);
+      assert.equal(book.currentExecutions(10)[1]!.hedgeReferencePx, '99.99');
+    } else {
+      assert.equal(book.state.job!.genericRepair, undefined);
+      assert.equal(f.orders.length, mode === 'first' ? 1 : 2);
+      if (mode === 'single') assert.equal(autoResumeAt(book.state), null);
+    }
+  }
+});
+
+test('双 FOK 首轮对冲保存决策时买一，盘口一档不一致时不补造参考价', async t => {
+  for (const reliable of [true, false]) {
+    const f = fixture(t);
+    f.generic('A');
+    f.a.book.update(s => { s.job!.plan.mode = 'fok'; });
+    if (!reliable) f.flags.changeQuote = q => { if (q.symbol === x) q.bids[0]![0] = '99.98'; };
+    await executePairBatch(f.a.runtime);
+    const orders = f.a.book.currentExecutions(10);
+    assert.equal(orders.length, 2, f.a.book.state.job!.message);
+    assert.match(orders[1]!.text, /^cx-h-/);
+    assert.equal(orders[1]!.hedgeReferencePx, reliable ? '99.99' : undefined);
+    assert.equal(orders[0]!.hedgeReferencePx, undefined);
+    assert.ok(f.orders.every(o => !Object.hasOwn(o, 'hedgeReferencePx')));
   }
 });
 

@@ -944,6 +944,8 @@ test('账户记录按当前绑定聚合已入账对冲，跨组合可见，收�
   assert.equal(q.batches, 1);
   assert.equal(q.firstFilled, 1);
   assert.equal(q.filled, 1);
+  assert.equal(q.priced, 1);
+  assert.ok(q.meanBps !== null && Number.isFinite(Number(q.meanBps)));
   f.restart();
   assert.deepEqual((await f.state(btc)).hedgeQuality, q);
   assert.equal(f.orders.length, 2);

@@ -499,7 +499,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
       metrics: { pair, repair, ready: true, needsRebalance: true, orderQty: '15', targetSymbol: pair.legB.symbol,
         orderSide: 'BUY', action: 'add', reduceOnly: false, limitPrice: '130', estimatedNotionalUsd: '1950', driftPct: '100' } } });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.getByRole('button', { name: '切换组合' }).click();
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   const repair = page.getByRole('button', { name: '补齐缺腿' });

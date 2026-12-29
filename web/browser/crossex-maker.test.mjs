@@ -15,7 +15,7 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   const page = await openPage(t, browser, site, viewport);
   const ticket = page.locator('.cx-ticket'), dialog = page.getByRole('dialog');
   const click = name => page.getByRole('button', { name, exact: true }).click();
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await click('普通 Maker 挂单 + 市价 对冲');
   assert.equal(await ticket.getByLabel('最低价差').count(), 1);
   await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
@@ -83,7 +83,7 @@ test('CrossEx 旧版普通 Maker 执行参数保留 8 次，手动继续确认�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const progress = page.locator('.cx-progress');
   await click('执行参数');
@@ -207,7 +207,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   const preview = page.locator('.cx-preview'), progress = page.locator('.cx-progress');
   const dialog = page.getByRole('dialog'), maker = '普通 Maker 挂单 + 市价 对冲';
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await click('按股数');
   await page.getByLabel('每腿总股数').fill('5');
   await page.getByLabel('每批上限').fill('3');
@@ -382,7 +382,7 @@ test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate
   const page = await openPage(t, browser, site, mobile);
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const progress = page.locator('.cx-progress');
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await click('继续等价差补对冲');
   await click('确认继续等价差补对冲');
   await progress.getByText('待补对冲', { exact: true }).waitFor();
@@ -423,7 +423,7 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
     await progress.getByText('执行中', { exact: true }).waitFor();
     assert.match(await progress.locator('h2').innerText(), /Gate \/ OKX · RPI \+ IOC/);
   };
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   assert.equal(await button('双 FOK').getAttribute('aria-pressed'), 'true');
   await click('按股数');
   await page.getByLabel('每腿总股数').fill('5');

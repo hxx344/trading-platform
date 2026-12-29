@@ -56,7 +56,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
           a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
       ] } });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const stateRead = withHistory => page.waitForResponse(r => r.url().includes('/api/crossex/state?') &&
     r.url().includes('history=0') !== withHistory && r.ok());
   await Promise.all([stateRead(true), button('账户记录').click()]);
@@ -178,7 +178,7 @@ test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价
     await route.fulfill({ json: s });
   });
 
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await button('组合收益').click();
   const card = page.getByRole('region', { name: '当前组合收益' });
   const basis = card.locator('.cx-entry-basis');

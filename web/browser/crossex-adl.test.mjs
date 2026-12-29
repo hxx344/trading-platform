@@ -232,7 +232,7 @@ test('CrossEx 单腿后一键平衡未实现盈亏精准校准、原值对照与
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site2, viewport);
   page.setDefaultTimeout(6500);
-  await page.goto(site2.origin + '/#/crossex');
+  await page.goto(site2.origin + '/#/crossex/detail');
 
   const posPanel = page.locator('.cx-positions-panel');
   // 校验顶部总浮盈卡片已展示精准负浮盈约 -15.777x USDT，并注明已剔除 1 笔单腿平衡偏移及交易所原值 +61.8614 USDT

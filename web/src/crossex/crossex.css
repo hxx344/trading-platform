@@ -208,6 +208,13 @@
 .cx-control{position:relative}
 .cx-control span{position:absolute;right:var(--space-sm);top:50%;transform:translateY(-50%);font-size:var(--cx-note);color:var(--text-tertiary);pointer-events:none}
 .cx-control input{padding-right:3rem;font-family:var(--font-number)}
+.cx-state{display:inline-flex;align-items:center;gap:var(--space-xs);padding:0 var(--space-sm);font-size:var(--cx-note);
+  font-weight:500;line-height:1.8;border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-secondary);white-space:nowrap}
+.cx-state::before{content:"";border-radius:var(--radius-circle);width:6px;height:6px;background:currentColor}
+.cx-state[data-tone="running"]{background:var(--info-soft);color:var(--info)}
+.cx-state[data-tone="warning"]{background:var(--warning-soft);color:var(--warning)}
+.cx-state[data-tone="success"]{background:var(--emerald-soft);color:var(--emerald)}
+.cx-state[data-tone="error"]{background:var(--error-soft);color:var(--error)}
 .cx-seg{display:flex;padding:3px;border-radius:var(--radius-md);background:var(--cx-raised);gap:2px}
 .cx-seg-wrap{flex-wrap:wrap}
 .cx-seg button{background:transparent;border:1px solid transparent;flex:1;padding:var(--space-xs) var(--space-sm);

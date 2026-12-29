@@ -9,7 +9,9 @@ import { Callout } from '../StateViews.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { formatDecimal, VENUE } from './crossex-form.ts';
-import { hourlySpread, LIVE_WINDOW, readSpreadHistory, recordSpread, spreadUnit, type spreadPair, type SpreadPoint, type Trail } from './spread-series.ts';
+import { createPortal } from 'react-dom';
+import { WorkbenchTrend } from './WorkbenchTrend.tsx';
+import { extendOpenSeries, hourlySpread, LIVE_WINDOW, readSpreadHistory, recordSpread, spreadUnit, type spreadPair, type SpreadPoint, type Trail } from './spread-series.ts';
 
 type Pair = NonNullable<ReturnType<typeof spreadPair>>;
 const ranges = [0, 3, 7, 30] as const;
@@ -124,17 +126,24 @@ function sameSpreadPoint(a?: SpreadPoint, b?: SpreadPoint): boolean {
     && a.secondAsk === b.secondAsk;
 }
 
-export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b, now, paused, onExpired }: {
+export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b, now, paused, onExpired, chartHost }: {
+  chartHost?: HTMLDivElement | null;
   pair: Pair; a: Book | null; b: Book | null; now: number; paused: boolean; onExpired: () => void;
 }) {
   const [{ days, byPrice }, changeChart] = useListFilters('crossex.spread', { days: ranges, byPrice: false });
   const [trail, setTrail] = useState<Trail>({ rows: EMPTY_SPREAD_ROWS, gap: true });
+  const [longRows, setLongRows] = useState<SpreadPoint[]>(EMPTY_SPREAD_ROWS);
   const trailRef = useRef<Trail>(trail);
   const seenRef = useRef<{ seenA?: number; seenB?: number }>({});
   const { reverse, history } = pair;
   const raw = !history;
   useEffect(() => {
     const next = recordSpread({ ...trailRef.current, ...seenRef.current }, a, b, reverse, raw, paused, history);
+    const point = next.rows.at(-1);
+    if (history && point?.open != null && next.rows !== trailRef.current.rows) {
+      const gap = next.rows.length > 1 && next.rows.at(-2)?.open == null;
+      setLongRows(rows => extendOpenSeries(rows, point, gap || !!(rows.length && point.time - rows.at(-1)!.time > LIVE_WINDOW)));
+    }
     seenRef.current = { seenA: next.seenA, seenB: next.seenB };
     setTrail(previous => {
       if (next.rows === previous.rows && next.gap === previous.gap && sameSpreadPoint(next.last, previous.last)) {
@@ -162,6 +171,13 @@ export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b,
     const filtered = trail.rows.filter(p => p.time > horizon);
     return filtered.length === 0 ? EMPTY_SPREAD_ROWS : filtered;
   }, [trail.rows, horizon]);
+  if (chartHost && history) return createPortal(<>
+    <div className="cxw-metric cxw-spread"><span>开仓价差</span>
+      <strong>{stopped ? '—' : signed(latest?.open)}</strong></div>
+    <WorkbenchTrend rows={rows} longRows={longRows} latest={latest} now={now} stopped={stopped} label={label}
+      unit={first.quote + (history.base === 'PEPE' ? '/PEPE' : '')}
+      long={VENUE[first.venue]} short={VENUE[second.venue]} />
+  </>, chartHost);
   return <section className="cx-trend" aria-label="双腿价差走势">
     <div className="cx-line"><h3>{raw ? '中间价差' : '价差走势'}</h3>
       {history && <div role="group" aria-label="价差时间范围" className="cx-seg">

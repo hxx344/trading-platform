@@ -123,7 +123,7 @@ async function desk(t, leverage) {
     await page.unrouteAll({ behavior: 'wait' });
     await page.close();
   });
-  const { site, service, orders, changes, flags } = await tradingSite(t, leverage);
+  const { site, service, orders, changes, flags, books } = await tradingSite(t, leverage);
   await service.command('setup', {
     confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -134,7 +134,8 @@ async function desk(t, leverage) {
   const panel = page.getByRole('region', { name: '组合工作台' });
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
-  return { service, orders, changes, flags, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
+  return { service, orders, changes, flags, books, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex/detail'),
+    openWorkbench: () => page.goto(site.origin + '/#/crossex') };
 }
 
 test('配对杠杆展示最高档范围，一次确认按两腿不同上限提交，取消不写入，1280 / 390', { timeout: 35000 }, async t => {
@@ -426,6 +427,9 @@ test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发
   await button('确认实盘计划').click();
   await confirm('确认发送实盘委托');
   await page.locator('.cx-progress').getByText('等待条件退出', {exact: true}).waitFor();
+  await page.locator('.cx-route').getByRole('button', { name: '组合工作台' }).click();
+  await page.locator('.cxw-task').getByText('等待条件退出', { exact: true }).waitFor();
+  await button('详细面板').click();
   await service.tick();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].exitUntil, view.exitUntil);
@@ -692,10 +696,115 @@ test('CrossEx 共享 Gate 的两组计划独立启动和暂停，全部停发与
   await row(okx).getByText('开仓 · 已暂停').waitFor();
   await button('全部急停').click();
   await confirm('确认全部急停');
-  await row(okx).getByText('开仓 · 已停止').waitFor();
+  await progress.getByText('已停止', { exact: true }).waitFor();
+  await panel.getByText(/暂无当前组合/).waitFor();
+  assert.equal(await rows.count(), 0);
+  await button('历史组合 2').click();
+  const past = page.getByRole('group', { name: '历史组合' });
+  await past.getByRole('button', { name: /OKX/ }).click();
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await progress.getByText('已停止', { exact: true }).waitFor();
   const jobs = (await service.state('BINANCE')).portfolio.pairs.map(row => row.job);
   assert.equal(new Set(jobs.map(job => job.id)).size, 2);
   assert.ok(jobs.every(job => job.status === 'stopped' && !job.autoResume));
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 当前组合只显示在途进度，空仓终态转历史，筛选、切组和待核不丢失，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, panel, button, open, orders } = await desk(t);
+  const leg = (venue, base, side) => ({ venue, symbol: venue + '_FUTURE_' + base + '_USDT', side });
+  const pair = (a, b, base) => ({ legA: leg(a, base, 'LONG'), legB: leg(b, base, 'SHORT'), ratioMode: 'qty', ratio: '1' });
+  const power = pair('GATE', 'BINANCE', 'POWER');
+  const pepe = { ...pair('BINANCE', 'OKX', 'PEPE'), legA: leg('BINANCE', '1000PEPE', 'LONG'), ratio: '1000' };
+  const magma = pair('BYBIT', 'BINANCE', 'MAGMA');
+  let finished = false;
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/write/crossex/')) writes.push(req.url()); });
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const now = s.now;
+    function row(p, status, patch = {}) {
+      const plan = { pair: p, short: 'BINANCE', action: status === 'completed' ? 'close' : 'open', qty: '900', slice: '10', intervalSec: 60,
+        capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '7.5', dividend: '0' };
+      const job = { id: 'test-' + p.legA.symbol, status, message: '替身任务', pending: null, done: status === 'completed' ? '900' : '10',
+        batches: 1, nextAt: null, createdAt: now - 20000, updatedAt: now, validUntil: now + 60000, lastOrders: [], plan };
+      return { pair: p, key: pairKey(p), saved: false, revision: 5, job, ownedA: '0', ownedB: '0', reservedUsd: '0',
+        exposureUsd: '0', pnlUsd: '0', pending: false, residual: false, adl: false, rebalance: false,
+        at: now, spreadBps: '12.6', notice: null, ...patch };
+    }
+    const pairs = [
+      row(power, 'completed'),
+      row(pepe, 'stopped', { ownedA: '2000000', ownedB: '-2000000000', exposureUsd: '14947.42', pnlUsd: '-0.59',
+        realizedByCoin: { USDT: '-2' }, feesByCoin: { USDT: '0.57' }, spreadBps: '0.54', holding: { at: s.account.at, fundingUsd: '0.0772' } }),
+      row(magma, 'paused', { ownedA: '172', ownedB: '-172', exposureUsd: '1160.05', pnlUsd: '-0.74', spreadBps: '17.33' }),
+      row(ewy, 'completed', { residual: true, ownedB: '0.001', notice: '剩余单腿待核' }),
+      row(binance, finished ? 'completed' : 'running', { saved: true }),
+      row(okx, 'stopped', { saved: true }),
+    ];
+    s.activePair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
+    s.portfolio = { ...s.portfolio, pairs };
+    s.job = pairs.find(r => r.key === pairKey(s.activePair))?.job ?? null;
+    await route.fulfill({ json: s });
+  });
+  await open();
+  const list = panel.locator('.cx-portfolio-list');
+  const rows = list.locator('tbody tr');
+  const filters = list.getByRole('group', { name: '筛选组合' });
+  const filter = name => filters.getByRole('button', { name, exact: true });
+  await filter('当前 4').waitFor();
+  assert.equal(await rows.count(), 4);
+  assert.equal(await rows.getByRole('progressbar').count(), 2);
+  assert.doesNotMatch(await list.innerText(), /POWER|已完成|已停止|100%/);
+  const held = rows.filter({ hasText: '1000PEPE' });
+  await held.getByText('持仓中').waitFor();
+  await held.getByRole('button', { name: '加仓' }).waitFor();
+  await held.getByRole('button', { name: /平仓/ }).waitFor();
+  await held.getByText(/2,000,000 \/ -2,000,000,000/).waitFor();
+  await rows.getByText('开仓 · 已暂停').waitFor();
+  await rows.getByText('剩余单腿待核').waitFor();
+  for (const size of [{ width: 2394, height: 1080 }, viewport, mobile]) {
+    await page.setViewportSize(size);
+    await layout(page, 'current-' + size.width);
+    assert.ok(await list.evaluate(el => [...el.querySelectorAll('table, th, td')].every(cell => cell.scrollWidth <= cell.clientWidth + 1)));
+    assert.ok(await held.locator('.cx-portfolio-action').evaluate(cell =>
+      new Set([...cell.querySelectorAll('button')].map(button => button.offsetTop)).size === 1));
+    if (process.env.TP_CROSSEX_SCREENSHOTS) await list.screenshot({ path: 'output/playwright/crossex-current-list-' + size.width + '.png', caret: 'initial' });
+  }
+  await filter('有仓 3').click();
+  const search = list.getByRole('searchbox');
+  await search.fill('pepe');
+  assert.equal(await rows.count(), 1);
+  await search.fill('bybit');
+  await rows.getByText('开仓 · 已暂停').waitFor();
+  await search.fill('power');
+  await button('清除筛选').click();
+  await filter('需关注 1').click();
+  await rows.getByText('剩余单腿待核').waitFor();
+  assert.equal(await rows.count(), 1);
+  await filter('运行中 1').click();
+  await rows.getByText('开仓 · 执行中').waitFor();
+  finished = true;
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await filter('运行中 0').waitFor();
+  assert.equal(await rows.count(), 0);
+  await filter('当前 3').click();
+  assert.equal(await rows.getByRole('progressbar').count(), 1);
+  await button('组合收益').click();
+  assert.equal(await page.locator('.cx-progress').isVisible(), false);
+  assert.ok(await button('移除组合').isEnabled());
+  await rows.filter({ hasText: '剩余单腿待核' }).getByRole('button', { name: '切换', exact: true }).click();
+  await page.locator('.cx-progress h2 strong').filter({ hasText: 'EWY' }).waitFor();
+  assert.ok(await page.locator('.cx-progress').isVisible());
+  await button('历史组合 3').click();
+  const history = page.getByRole('group', { name: '历史组合' });
+  await history.getByRole('button', { name: /POWER/ }).waitFor();
+  await layout(page, 'past-390');
+  await history.getByRole('button', { name: /OKX/ }).click();
+  await page.locator('.cx-instrument').getByText(/OKX/).waitFor();
+  await button('任务监控').click();
+  await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();
+  assert.equal(await rows.count(), 3);
+  assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
 });
 
@@ -818,5 +927,176 @@ test('CrossEx 多组合状态与草稿隔离、迟到回包、逐组控制、全
   assert.deepEqual(writes.map(w => w.op), ['control', 'start', 'portfolio', 'portfolio']);
   assert.deepEqual(writes.slice(2).map(w => [w.action, w.version]), [['pause-opens', 5], ['halt', 5]]);
   assert.equal(new Set(writes.map(w => w.requestId)).size, writes.length);
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，历史可查，1280 / 390', { timeout: 60000 }, async t => {
+  const { page, books, openWorkbench, orders, confirm } = await desk(t);
+  const leg = (venue, base, side) => ({ venue, symbol: venue + '_FUTURE_' + base + '_USDT', side });
+  const pair = (a, b, base) => ({ legA: leg(a, base, 'LONG'), legB: leg(b, base, 'SHORT'), ratioMode: 'qty', ratio: '1' });
+  const magma = pair('BYBIT', 'BINANCE', 'MAGMA');
+  const pepe = { ...pair('BINANCE', 'OKX', 'PEPE'), legA: leg('BINANCE', '1000PEPE', 'LONG'), ratio: '1000' };
+  const sol = pair('GATE', 'BYBIT', 'SOL'), eth = pair('OKX', 'BINANCE', 'ETH');
+  const power = pair('GATE', 'BINANCE', 'POWER');
+  const writes = [];
+  let complete = false;
+  page.on('request', r => { if (r.url().includes('/write/crossex/')) writes.push(r.url()); });
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const now = s.now;
+    const row = (p, status, spreadBps, ownedA = '0', ownedB = '0') => ({
+      pair: p, key: pairKey(p), saved: false, revision: 5, ownedA, ownedB, reservedUsd: '0', spreadBps, at: now,
+      exposureUsd: '1160.05', pnlUsd: '-0.74', holding: { at: s.account.at, fundingUsd: '3.0966' },
+      residual: p === eth, adl: false, rebalance: false, pending: false, notice: null,
+      job: { id: 'demo-' + p.legA.symbol, status, message: '', pending: null, startOwned: '162',
+        done: status === 'completed' ? '900' : '10', batches: 1, nextAt: null, createdAt: now - 20000,
+        updatedAt: now, validUntil: now + 60000, lastOrders: [],
+        plan: { pair: p, short: 'BINANCE', action: 'open', qty: '900', slice: '10', mode: 'maker', intervalSec: 30,
+          capital: '50000', gateLeverage: '5', shortLeverage: '5', spreadBps: '15', slippageBps: '10', feeBps: '7.5', dividend: '0' } },
+    });
+    const pairs = [
+      row(power, 'completed', '12.6'), row(magma, complete ? 'completed' : 'paused', '17.33', '172', '-172'),
+      row(pepe, 'stopped', '0.54', '2000000', '-2000000000'), row(sol, 'running', '4.86'),
+      row(eth, 'completed', '2.16', '1'), row(okx, 'stopped', '1'),
+    ];
+    s.activePair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
+    s.portfolio = { ...s.portfolio, pairs, reservedUsd: '320' };
+    const chosen = pairs.find(r => r.key === pairKey(s.activePair));
+    s.job = chosen?.job ?? null;
+    s.account.equity = '50000';
+    s.account.available = '36820.20';
+    if (chosen) {
+      const { legA: a, legB: b } = chosen.pair;
+      s.ownedPair = chosen.pair;
+      s.revision = chosen.revision;
+      s.ownedBySymbol = s.account.positionsBySymbol = { [a.symbol]: chosen.ownedA, [b.symbol]: chosen.ownedB };
+      s.account.positionDetailsBySymbol = {
+        [a.symbol]: { qty: chosen.ownedA, notional: '580.10', unrealizedPnl: '1.24' },
+        [b.symbol]: { qty: chosen.ownedB, notional: '579.95', unrealizedPnl: '-1.98' },
+      };
+      for (const [quote, leg, price] of [[s.market.gate, a, '3.37000'], [s.market.short, b, '3.37584']]) {
+        Object.assign(quote, { venue: leg.venue, symbol: leg.symbol, bid: price, ask: price,
+          bids: [[price, '10000']], asks: [[price, '10000']], mark: price, at: now, markAt: now });
+      }
+    }
+    await route.fulfill({ json: s });
+  });
+  const board = page.locator('.cx-workbench');
+  const button = name => board.getByRole('button', { name, exact: true });
+  const chart = board.locator('.cxw-chart');
+  const legend = chart.locator('.cxw-legend');
+  const items = board.locator('.cxw-summary');
+  const ready = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('MAGMA') && r.ok());
+  await Promise.all([openWorkbench(), ready]);
+  await legend.getByText('3.37000', { exact: true }).waitFor();
+  await legend.getByText('3.37584', { exact: true }).waitFor();
+  await board.locator('.cxw-spread').getByText('+17.33 bp').waitFor();
+  assert.equal(await items.count(), 4);
+  assert.doesNotMatch(await board.innerText(), /POWER|已完成|已停止|100%/);
+  await board.getByText('两腿已配平').waitFor();
+  await board.getByText('+3.0966 USD').waitFor();
+  await board.getByText('10 / 900 MAGMA').waitFor();
+  const start = Date.now() + 1500;
+  const send = async (i, ask, bid, skew = 0) => {
+    const at = start + 4000 * i;
+    const book = (price, time) => ({ at: time, bids: [[price, '10000']], asks: [[price, '10000']] });
+    books.push('BINANCE', { now: at, rpi: null, gate: book(ask, at), hedge: book(bid, at - skew) },
+      { legASymbol: magma.legA.symbol, legBSymbol: magma.legB.symbol });
+    if (skew) await chart.getByText(/采样暂停/).waitFor();
+    else await legend.getByText(ask, { exact: true }).waitFor();
+  };
+  const count = process.env.TP_CROSSEX_SCREENSHOTS ? 210 : 6;
+  for (let i = 1; i < count; i++) {
+    const wave = Math.sin(i / 12) * 0.003 + Math.cos(i / 3) * 0.001 + Math.sin(i * 0.74) * 0.0008;
+    const px = 3.370 + wave + Math.sin(i / count * Math.PI) * 0.005;
+    const bp = 16.4 + wave * 360 + Math.sin(i / count * Math.PI) * 1.1;
+    await send(i, px.toFixed(5), (px * (1 + bp / 10000)).toFixed(5));
+  }
+  await send(count, '3.37000', '3.37584');
+  for (const series of ['ask', 'bid', 'open']) {
+    const path = await chart.locator('g[data-series="' + series + '"] path').getAttribute('d');
+    assert.match(path, /L/);
+  }
+  for (const size of [{ width: 1680, height: 1080 }, viewport, mobile]) {
+    await page.setViewportSize(size);
+    await page.locator('.cx-workbench[data-compact="' + (size === mobile) + '"]').waitFor();
+    await legend.getByText('3.37584').waitFor();
+    await layout(page, 'workbench-' + size.width);
+    if (process.env.TP_CROSSEX_SCREENSHOTS) {
+      // 加高截图视口，避免平台固定底栏遮挡长卡片。上面的 layout 已检查真实手机高度。
+      if (size === mobile) await page.setViewportSize({ width: size.width, height: 1800 });
+      await board.screenshot({ path: 'output/playwright/crossex-desk-' + size.width + '.png', caret: 'initial' });
+      if (size === mobile) await page.setViewportSize(size);
+    }
+  }
+  await chart.locator('svg').last().focus();
+  await page.keyboard.press('End');
+  const tooltip = chart.locator('.svg-plot-tooltip');
+  await tooltip.getByText(/开仓价差 \+17.33 bp/).waitFor();
+  assert.match(await tooltip.innerText(), /3\.37000[\s\S]*3\.37584/);
+  assert.equal(await chart.locator('svg g[aria-hidden=true] line').count(), 2);
+  await button('15分').click();
+  await send(count + 1, '3.34', '3.36', 2500);
+  assert.doesNotMatch(await legend.innerText(), /3\.37/);
+  await send(count + 2, '3.38', '3.39');
+  assert.ok((await chart.locator('g[data-series=ask] path').getAttribute('d')).split('M').length >= 3);
+  await button('全部急停').click();
+  await confirm('取消');
+  await button('停止任务').click();
+  await confirm('取消');
+  complete = true;
+  await button('刷新').click();
+  await board.getByText('暂无进行中任务').waitFor();
+  assert.equal(await board.getByRole('progressbar').count(), 0);
+  assert.doesNotMatch(await board.innerText(), /已完成|已停止|100%/);
+  await items.filter({ hasText: 'ETH' }).click();
+  await board.locator('.cxw-task').getByText(/残腿/).waitFor();
+  await button('历史组合').click();
+  await board.getByRole('button', { name: /POWER/ }).waitFor();
+  await button('当前组合').click();
+  await button('新建组合').click();
+  await board.locator('.cx-custom-panel').waitFor();
+  await button('取消').click();
+  await button('详细面板').click();
+  await page.locator('.cx-route').getByRole('button', { name: '组合工作台' }).click();
+  await board.waitFor();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 三栏工作台通过原确认流程暂停、续跑与停止，空仓后切到历史不重新发单', { timeout: 35000 }, async t => {
+  const { page, service, openWorkbench, confirm, orders } = await desk(t);
+  const plan = { action: 'open', short: 'OKX', pair: okx, qty: '20', slice: '10', intervalSec: 17,
+    spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25', shortLeverage: '12', feeBps: '3.5', dividend: '0' };
+  const { previewId } = await service.preview(plan, 'fixture');
+  const portfolioKey = pairKey(okx);
+  await service.command('start', { confirm: true, requestId: 'board-setup', previewId, portfolioKey }, 'fixture');
+  const id = (await service.state('OKX', 'fixture', { pair: okx })).job.id;
+  const writes = [];
+  page.on('request', r => { if (r.url().includes('/write/crossex/')) writes.push(r.postDataJSON()); });
+  await openWorkbench();
+  const board = page.locator('.cx-workbench');
+  const button = name => board.getByRole('button', { name, exact: true });
+  await board.locator('.cxw-pair').getByText('OKX').waitFor();
+  await button('暂停任务').click();
+  await confirm('确认暂停');
+  await button('继续执行').click();
+  await confirm('取消');
+  assert.equal(writes.length, 1);
+  await button('修改参数').click();
+  await page.locator('.cx-progress').getByRole('button', { name: '取消修改' }).click();
+  await page.locator('.cx-route').getByRole('button', { name: '组合工作台' }).click();
+  await button('继续执行').click();
+  await confirm('确认继续实盘');
+  await button('暂停任务').waitFor();
+  await button('停止任务').click();
+  await confirm('确认停止任务');
+  await board.locator('.cxw-list').getByText('暂无当前组合').waitFor();
+  assert.equal(await board.locator('.cxw-task').count(), 0);
+  await button('历史组合').click();
+  await board.getByRole('button', { name: /OKX/ }).click();
+  await page.locator('.cx-portfolio').waitFor();
+  assert.deepEqual(writes.map(w => w.action), ['pause', 'resume', 'stop']);
+  assert.ok(writes.every(w => w.jobId === id && w.portfolioKey === portfolioKey && w.requestId));
   assert.deepEqual(orders, []);
 });

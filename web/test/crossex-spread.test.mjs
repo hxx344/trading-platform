@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { PAIR_PRESETS, legacyKoruPair } from '../../src/crossex/pair.ts';
 import { displayBook } from '../src/crossex/use-crossex-books.ts';
 import { PRICE_HOUR_MS as hour, perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
-import { LIVE_WINDOW, hourlySpread, readSpreadHistory, recordSpread, spreadPair, spreadUnit, topSpread } from '../src/crossex/spread-series.ts';
+import { LIVE_WINDOW, extendOpenSeries, hourlySpread, readSpreadHistory, recordSpread, spreadPair, spreadUnit, topSpread } from '../src/crossex/spread-series.ts';
 
 const bn = legacyKoruPair('BINANCE');
 const book = (at, bid, ask) => ({ at, bids: [[bid, '1']], asks: [[ask, '1']] });
@@ -155,4 +155,22 @@ test('历史拒绝过期身份、倍率、计价币、错误场所、未来记�
     assert.deepEqual(rows.slice(-3).map(p => spreadUnit(p, 'USDT').difference), [-1, undefined, 2]);
     assert.equal(rows.at(-1).time, now);
   }
+});
+
+test('工作台长窗口价格、价差按同一点取样，间断不接线且只保留一天', () => {
+  const point = time => ({ time, open: 17.33, first: '3.37000', second: '3.37584' });
+  const rows = extendOpenSeries([], point(15000), false);
+  assert.deepEqual(rows, [point(15000)]);
+  assert.equal(extendOpenSeries(rows, point(18000), false), rows);
+  assert.equal(extendOpenSeries(rows, point(10000), false), rows);
+  const gap = extendOpenSeries(rows, point(20000), true);
+  assert.deepEqual(gap, [{ time: 15000 }]);
+  assert.equal(extendOpenSeries(gap, point(22000), false), gap);
+  assert.deepEqual(extendOpenSeries(gap, point(32000), false), [{ time: 15000 }, point(32000)]);
+  assert.deepEqual(extendOpenSeries(rows, point(45000), true), [point(15000), { time: 30000 }, point(45000)]);
+  const day = Array.from({ length: 5760 }, (_, i) => point(i * 15000));
+  const next = extendOpenSeries(day, point(86400000), false);
+  assert.equal(next.length, 5760);
+  assert.equal(next[0].time, 15000);
+  assert.equal(next.at(-1).time, 86400000);
 });

@@ -51,7 +51,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   const key = 'tp:pending-trade:v1:/:crossex';
   const current = () => page.evaluate(key => sessionStorage.getItem(key), key);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await click('连接账户');
   await page.evaluate(() => sessionStorage.setItem('tp:pending-trade:v1:/:apyx', 'keep'));
   const fill = async () => {
@@ -257,7 +257,7 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   let startPosts = 0;
   page.on('request', r => { if (r.url().includes('/crossex/start')) startPosts++; });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   await click('账户与杠杆');
   await page.getByText('Gate CrossEx · UID 7788').waitFor();

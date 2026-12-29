@@ -33,7 +33,7 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const posPanel = page.locator('.cx-positions-panel');
   const thermo = posPanel.locator('.cx-risk-thermo');
   const refresh = async () => {
@@ -161,7 +161,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
       }),
     });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
 
   await page.getByLabel('双腿组合切换').waitFor();
   await page.getByRole('button', { name: '切换组合' }).click();
@@ -353,7 +353,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     return { gate: get(pair.legA), short: get(pair.legB) };
   };
   const btn = name => page.getByRole('button', { name, exact: true });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await btn('自定义').click();
   for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
     await page.getByLabel(title + ' 交易所').selectOption(items[i].venue);
@@ -537,7 +537,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     else if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
   }
   const btn = name => page.getByRole('button', { name, exact: true });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.locator('.cx-ticket').waitFor();
   const posts = [];
   page.on('request', request => {
@@ -643,7 +643,7 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.getByLabel('双腿组合切换').waitFor();
 
   // 1. 传统 KORU 组合：默认 Gate Maker + 市价，切到 BN KORU 空做 Maker 后角标变为 + IOC 且确认文案反映反向挂单

@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
+import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../src/crossex/pair-leverage.ts';
 import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
 import { leverageConflicts, pendingPeerLeverage } from '../../src/crossex/leverage-conflicts.ts';
 import { canHandoffConflict, canSettleLeverage, DEFAULT_DRAFT, jobRecovery, leverageDraft, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
-import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
-  sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
+import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioLists, portfolioOccupied, portfolioQuote,
+  sameHandoff, settledTask, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
 
 test('普通只减条件退出共用服务端语法，授权复述阈值、估费和执行边界，隔离手动与 KORU', () => {
   const pair = { id: 'custom', legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' },
@@ -233,6 +235,36 @@ test('CrossEx 分组 KORU 只平本组已确认数量，拒绝残留的其他合
   }
 });
 
+test('组合列表按任务终态和精确归属分组，历史保留原行，不按进度和账户净仓隐藏', () => {
+  const idle = { ownedA: '0.000', ownedB: '-0', reservedUsd: '0', job: null, saved: true };
+  const active = ['running', 'paused', 'review'].map(status => ({ ...idle, job: { status, done: '1', plan: { qty: '1' } } }));
+  const { current, history } = portfolioLists([idle, ...active]);
+  assert.deepEqual(history, []);
+  assert.deepEqual(current.map(item => item.job?.status), [undefined, 'running', 'paused', 'review']);
+  assert.deepEqual(current.map(item => item.attention), [false, false, false, true]);
+  for (const status of ['completed', 'stopped']) {
+    const flat = { ...idle, job: { status } };
+    const held = [{ ownedA: '0.00000000000001' }, { ownedB: '-12' }, { ownedA: '5', ownedB: '-5' }];
+    const blocked = [{ pendingLeverage: true }, { pending: true }, { residual: true },
+      ...['pending', 'ioc', 'pendingHedge', 'hedgeCheck'].map(key => ({ job: { status, [key]: {} } }))];
+    const others = [{ dividendOwned: true }, { adl: true }, { rebalance: true }, { reservedUsd: '0.00001' }];
+    const rows = [...held, ...blocked, ...others].map(patch => ({ ...flat, ...patch }));
+    const result = portfolioLists([flat, ...rows, { ...flat, saved: false }]);
+    assert.deepEqual(result.history, [flat, { ...flat, saved: false }]);
+    assert.equal(result.history[0], flat);
+    assert.equal(settledTask(flat.job), true);
+    for (const patch of blocked.filter(patch => patch.job)) assert.equal(settledTask(patch.job), false);
+    assert.equal(result.current.length, rows.length);
+    result.current.forEach((item, index) => {
+      assert.equal(item.row, rows[index]);
+      assert.equal(item.row.job.status, status);
+      assert.equal(item.job, null);
+      assert.equal(item.held, index < held.length);
+      assert.equal(item.attention, index >= held.length && index < held.length + blocked.length);
+    });
+  }
+});
+
 test('CrossEx 收藏组合只有空闲且空仓才可移除，过期或无时刻的价差不可用', () => {
   const row = { ownedA: '0', ownedB: '0', reservedUsd: '0', spreadBps: '0', at: 20000 };
   assert.equal(portfolioOccupied(row), false);
@@ -401,4 +433,36 @@ test('Hyperliquid 主盘带仓调杠杆按目标 USDC 估值，缺价不可退�
   state.account.assetPrices = {};
   assert.equal(change().request, null);
   assert.match(change().error, /USDC/);
+});
+
+test('工作台区分当前持仓与已完成任务，过期、共享或切组不套用整腿盈亏', () => {
+  assert.deepEqual(parseRoute('#/crossex/detail'), { page: 'crossex', detail: true });
+  assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });
+  const pair = PAIR_PRESETS[0];
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  const owned = { [a]: '172', [b]: '-172' };
+  const account = { at: 12345, positionsBySymbol: owned, positionDetailsBySymbol: {
+    [a]: { qty: '172', notional: '580.1', unrealizedPnl: '1.24' },
+    [b]: { qty: '-172', notional: '-579.95', unrealizedPnl: '-1.98' },
+  } };
+  const state = { activePair: pair, account, ownedBySymbol: owned, owned: {}, market: { gate: {}, short: {} } };
+  const row = { pair, key: pairKey(pair), ownedA: '172', ownedB: '-172', job: { status: 'completed' },
+    reservedUsd: '0', holding: { at: account.at, fundingUsd: '3.0966' } };
+  const [item] = portfolioLists([row]).current;
+  const view = (s = state, now = account.at) => workbenchPosition(s, item, now, false);
+  assert.equal(pairName(pair), 'KORU/USDT');
+  assert.equal(itemStatus(item), '持仓中');
+  assert.equal(item.job, null);
+  assert.equal(view().status, '两腿已配平');
+  assert.equal(view().funding, '3.0966');
+  assert.deepEqual(view().legs.map(l => [l.notional, l.pnl]), [['580.1', '1.24'], ['579.95', '-1.98']]);
+  for (const stale of [view(state, account.at + 6000), view({ ...state, activePair: PAIR_PRESETS[1] }),
+    view({ ...state, ownedPair: PAIR_PRESETS[1] }),
+    view({ ...state, account: { ...account, peerPositionsBySymbol: { [a]: '10' } } }),
+    view({ ...state, account: { ...account, positionsBySymbol: { ...owned, [a]: '10' } } })]) {
+    assert.notEqual(stale.status, '两腿已配平');
+    assert.equal(stale.funding, undefined);
+    assert.equal(stale.legs[0].pnl, null);
+    assert.equal(stale.legs[0].notional, null);
+  }
 });

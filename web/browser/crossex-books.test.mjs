@@ -32,7 +32,7 @@ test('CrossEx 双腿价差走势跟随 KORU 空腿，一档采样、过期断线
     return route.fulfill({ json: { schemaVersion: 1, generatedAt: now, intervalMs: hour,
       legs: { [longKey]: leg(longKey), [shortKey]: leg(shortKey) } } });
   });
-  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
+  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex/detail')]);
   await chart.getByText('KORU · 多 Gate / 空 Binance', { exact: true }).waitFor();
   const key = chart.locator('.cx-trend-key');
   await key.getByText('+10 bp', { exact: true }).waitFor();
@@ -143,7 +143,7 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     gate: { ...book('9.98', '10'), asks: [['10', '75.9'], ['10.02', '75.9']] },
     rpi: book('9.995', '10'), hedge: book('10.03', '10.04'),
   });
-  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
+  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex/detail')]);
   await page.getByLabel('每批上限').fill('1518');
   const hold = Promise.withResolvers();
   // 只阻塞替身的 REST 读取。浏览器可以自行取消过期轮询，不会在解锁时二次处理已取消的 route。
@@ -291,7 +291,7 @@ test('#253 Gate / OKX 规格切换后，跳帧、重连和时间更新的旧规�
     }
     await route.fulfill({ json: body });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await Promise.all([subscribed(), page.getByRole('button', { name: 'OKX', exact: true }).click()]);
   await page.getByLabel('每批上限').fill('100');
   await panel.getByText('本批开仓价差').waitFor();
@@ -379,7 +379,7 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     }
     await route.fulfill({ json: body });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const progress = page.locator('.cx-progress'), ticket = page.locator('.cx-ticket');
   const jobMargin = progress.getByRole('group', { name: '预计占用保证金' });
   const draftMargin = ticket.getByRole('group', { name: '预计占用保证金' });

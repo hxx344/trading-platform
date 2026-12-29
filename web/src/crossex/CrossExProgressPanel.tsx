@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-task.css';
-import { ChevronDown, Info, Pause, Square } from 'lucide-react';
+import { ChevronDown, CirclePause, Info, Pause, Pencil, Play, Square } from 'lucide-react';
 import type { Job, State } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
@@ -20,7 +21,7 @@ import {
 import { OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { routineMaker, taskMessage, taskQuantity } from './crossex-display.ts';
+import { routineMaker, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
 import { handoffReady, heldRows } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -61,7 +62,9 @@ function MakerProgress({ job, state }: { job: Job; state: State }) {
   </>;
 }
 
-export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossExVM; job: Job; state: State; onExpired: () => void }) {
+export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
+  vm: CrossExVM; job: Job; state: State; onExpired: () => void; taskHost?: HTMLDivElement | null;
+}) {
   const jump = useDeskJump();
   const { plan, status, pending } = job;
   const pair = resolvePair(plan);
@@ -149,19 +152,62 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   function jumpBalance() {
     jump('.cx-balance');
   }
+  const title = plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
+    : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓';
+  const statusText = recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status];
+  const mode = modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair);
+  const progress = taskPercent(job.done, plan.qty);
+  const editPlan = () => setEditing({ key: editKey, values: pausedDraft(job) });
+  const resume = paused && !plan.exit && !showResumeHedge && !draft;
   return <section className="panel cx-progress" tabIndex={-1} aria-label="任务监控">
+    {taskHost && (status === 'running' || status === 'paused' || status === 'review') && createPortal(<>
+      <div className="cxw-line">
+        <button className="cxw-task-title" type="button" onClick={() => jump('.cx-progress')} title="查看任务详情">{plan.exit ? '条件退出' : title}</button>
+        <span className={paused || tone === 'warning' || review ? 'cx-warn' : 'cx-up'}>
+          {paused && <CirclePause size={17} aria-hidden="true" />} {statusText}
+        </span>
+      </div>
+      <div className="cxw-completion">
+        <span>本次进度</span>
+        <div className="cxw-line"><strong>{taskQuantity(job.done)} / {taskQuantity(plan.qty)} {unit}</strong><b>{progress.label}</b></div>
+        <progress aria-label="本次进度" value={progress.value} max={100} aria-valuetext={progress.label} />
+      </div>
+      <dl className="cxw-params">
+        <div><dt>剩余数量</dt><dd>{taskQuantity(new Decimal(plan.qty).minus(job.done).toFixed())} {unit}</dd></div>
+        <div><dt>每批上限</dt><dd>{taskQuantity(plan.slice)} {unit}</dd></div>
+        {plan.qty !== plan.slice && <div><dt>批次间隔</dt><dd>{plan.intervalSec} 秒</dd></div>}
+        <div><dt>执行方式</dt><dd>{mode}</dd></div>
+        {spread && <div title={spread.hint}><dt>{spread.label}</dt><dd className="cx-up">{formatDecimal(plan.spreadBps, 2, { signed: true })} bp</dd></div>}
+      </dl>
+      {plan.exit && <small>{job.conditionalExit?.trigger ? '已触发 · ' + job.conditionalExit.trigger.reason
+        : paused ? '授权已结束，停止任务后可重新预览。' : '等待条件退出'}</small>}
+      {(conflict || review || recovering || waitingHedge || (unsettled && !routine) || showResumeHedge || (resume && !canResume)) &&
+        <button className="cx-warn" type="button" onClick={() => jump('.cx-progress')}>
+          {conflict ? '委托冲突' : recovering ? '自动恢复中' : waitingHedge || showResumeHedge ? '待补对冲' : '请核对委托与持仓'} · 查看详情
+        </button>}
+      {resume ? <button type="button" className="cxw-link" disabled={locked || !editable}
+        onClick={() => { editPlan(); jump('.cx-progress'); }}><Pencil size={15} aria-hidden="true" />修改参数</button>
+        : <button type="button" className="cxw-link" onClick={() => jump('.cx-progress')}>{draft ? '继续修改参数' : '任务详情'}</button>}
+      <div className="cxw-controls">
+        {resume && <button type="button" className="cxw-primary" disabled={locked || !canResume}
+          onClick={() => void vm.control('resume')}><Play size={15} fill="currentColor" aria-hidden="true" />继续执行</button>}
+        {(status === 'running' || recovering) && <button type="button" className="cxw-primary" disabled={vm.stopBusy}
+          onClick={() => void vm.control('pause')}><Pause size={15} fill="currentColor" aria-hidden="true" />暂停任务</button>}
+        {(status === 'running' || status === 'paused') && <button type="button" className="cxw-outline" disabled={vm.stopBusy}
+          onClick={() => void vm.control('stop')}><Square size={15} aria-hidden="true" />停止任务</button>}
+      </div>
+    </>, taskHost)}
     <div className="panel-heading">
       <h2><strong>{base === otherBase ? base : base + ' / ' + otherBase}</strong>
-        <span>{plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
-          : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓'}</span>
-        <span className="cx-state" data-tone={tone}>{recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status]}</span>
-        {!routine && <small>{isLegacyPair && `Gate / ${VENUE[plan.short]} · `}{modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)}</small>}
+        <span>{title}</span>
+        <span className="cx-state" data-tone={tone}>{statusText}</span>
+        {!routine && <small>{isLegacyPair && `Gate / ${VENUE[plan.short]} · `}{mode}</small>}
       </h2>
       <div className="toolbar">
         {(status === 'running' || recovering) && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
-        {paused && !plan.exit && !showResumeHedge && !draft && <>
+        {resume && <>
           <button type="button" className="button secondary" disabled={locked || !editable}
-            onClick={() => setEditing({ key: editKey, values: pausedDraft(job) })}>修改参数</button>
+            onClick={editPlan}>修改参数</button>
           <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
         </>}
         {showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}

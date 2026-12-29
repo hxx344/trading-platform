@@ -1,4 +1,4 @@
-import { accountPosFor, isLegacyExecution, pairKey, resolvePair } from '../../../src/crossex/pair.ts';
+import { accountPosFor, baseCoinOf, isLegacyExecution, pairKey, quoteCoinOf, resolvePair, VENUE_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, PortfolioLimits, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 
@@ -37,8 +37,37 @@ export function portfolioOccupied(row: PortfolioRow) {
     [row.ownedA, row.ownedB, row.reservedUsd].some(q => !new Decimal(q).isZero());
 }
 
-export const heldRows = (state: State) => state.portfolio?.pairs.filter(row =>
-  !new Decimal(row.ownedA).isZero() || !new Decimal(row.ownedB).isZero()) ?? [];
+const hasPosition = (row: PortfolioRow) => !new Decimal(row.ownedA).isZero() || !new Decimal(row.ownedB).isZero();
+export const heldRows = (state: State) => state.portfolio?.pairs.filter(hasPosition) ?? [];
+
+export function portfolioTitle(pair: PairConfig) {
+  const legs = [pair.legA, pair.legB].map(leg =>
+    VENUE_NAME[leg.venue] + ' ' + baseCoinOf(leg.symbol) + '/' + quoteCoinOf(leg.symbol) + (leg.side === 'LONG' ? ' 多' : ' 空'));
+  return legs.join('、') + (pair.ratioMode === 'qty' ? ' 数量' : ' 名义') + ' 1:' + pair.ratio;
+}
+
+const endedTask = (job: PortfolioRow['job']) => job?.status === 'completed' || job?.status === 'stopped';
+const pendingTask = (job: PortfolioRow['job']) => !!(job?.pending || job?.ioc || job?.pendingHedge || job?.hedgeCheck);
+export const settledTask = (job: PortfolioRow['job']) => endedTask(job) && !pendingTask(job);
+
+// 仅供页面分组。保留后端原行和任务，切换、移除、平仓及全部停发仍核对完整快照。
+function portfolioItem(row: PortfolioRow) {
+  const job = endedTask(row.job) ? null : row.job;
+  const pending = row.pending || pendingTask(row.job);
+  const issue = [row.pendingLeverage && '杠杆未决', pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
+  return { row, job, held: hasPosition(row), issue, attention: !!issue || job?.status === 'review' };
+}
+
+export type PortfolioItem = ReturnType<typeof portfolioItem>;
+
+export function portfolioLists(pairs: PortfolioRow[]) {
+  const current: PortfolioItem[] = [], history: PortfolioRow[] = [];
+  for (const row of pairs) {
+    if (settledTask(row.job) && !portfolioOccupied(row) && !row.dividendOwned) history.push(row);
+    else current.push(portfolioItem(row));
+  }
+  return { current, history };
+}
 
 export function handoffReady(state: State, target?: string) {
   let waiting = false;

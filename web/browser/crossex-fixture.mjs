@@ -202,7 +202,7 @@ async function adlSite(t, qty = '1000') {
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   page.setDefaultTimeout(6500);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const panel = page.locator('.cx-adl');
   const button = name => page.getByRole('button', { name, exact: true });
   return { page, service, flags, orders, positions, panel, button };

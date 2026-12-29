@@ -13,7 +13,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.getByLabel('双腿组合切换').waitFor();
 
   const ticket = page.locator('.cx-ticket');
@@ -223,7 +223,7 @@ test('#85 P2-5：CrossEx 空仓收起/展开持仓详情保留未保存调仓草
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
 
   const compactPanel = page.locator('[data-positions-compact="true"]');
   await compactPanel.waitFor();
@@ -257,7 +257,7 @@ test('#103 P2-1：CrossEx 自动调仓规则折叠态下开启弹窗期间漂移
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
 
   const compactPanel = page.locator('[data-positions-compact="true"]');
   await compactPanel.waitFor();

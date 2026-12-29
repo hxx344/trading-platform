@@ -71,6 +71,26 @@ export function spreadUnit(p: SpreadPoint, unit: string): SpreadPoint {
 }
 export type Trail = { rows: SpreadPoint[]; last?: SpreadPoint; gap: boolean; seenA?: number; seenB?: number };
 
+// 工作台长窗口保留时间、两腿开仓价、价差和断点，每 15 秒一格，最多 5760 格。
+// 格内发生断流时保留空格，不能用恢复后的样本抹去缺口。
+export function extendOpenSeries(rows: SpreadPoint[], point: SpreadPoint, interrupted: boolean) {
+  const bin = (time: number) => Math.floor(time / 15_000);
+  const last = rows.at(-1);
+  if (last && point.time <= last.time) return rows;
+  if (last && bin(last.time) === bin(point.time)) {
+    if (!interrupted || last.open == null) return rows;
+    return [...rows.slice(0, -1), { time: last.time }];
+  }
+  const next = rows.filter(p => bin(point.time) - bin(p.time) < 5760);
+  if (last && interrupted && last.open != null && bin(point.time) > bin(last.time) + 1) {
+    next.push({ time: (bin(point.time) - 1) * 15_000 });
+  } else if (last && interrupted && last.open != null && next.length) {
+    next[next.length - 1] = { time: last.time };
+  }
+  next.push({ time: point.time, open: point.open, first: point.first, second: point.second });
+  return next;
+}
+
 // 调用方先经 displayBook 核对规格、撤盘和时效。以两腿中较新的源时刻落点，
 // 每秒保留首个有效样本。只重绘页面、改变委托量或收到同一盘口时不增加样本。
 export function recordSpread(previous: Trail, a: Book | null, b: Book | null, reverse: boolean, raw: boolean, paused = false, history?: HistoryPair | null): Trail {

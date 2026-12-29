@@ -6,13 +6,6 @@
 .cx-progress h2 strong{font-size:var(--cx-key);font-weight:600;line-height:1.3}
 .cx-progress h2 small{color:var(--text-tertiary);font-weight:400}
 .cx-job-message{color:var(--text-secondary);line-height:1.55}
-.cx-state{display:inline-flex;align-items:center;gap:var(--space-xs);padding:0 var(--space-sm);font-size:var(--cx-note);
-  font-weight:500;line-height:1.8;border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-secondary);white-space:nowrap}
-.cx-state::before{content:"";border-radius:var(--radius-circle);width:6px;height:6px;background:currentColor}
-.cx-state[data-tone="running"]{background:var(--info-soft);color:var(--info)}
-.cx-state[data-tone="warning"]{background:var(--warning-soft);color:var(--warning)}
-.cx-state[data-tone="success"]{background:var(--emerald-soft);color:var(--emerald)}
-.cx-state[data-tone="error"]{background:var(--error-soft);color:var(--error)}
 .cx-progress .toolbar svg{fill:currentColor}
 
 /* 进度占主列，数量、配比和保证金沿同一基线。 */

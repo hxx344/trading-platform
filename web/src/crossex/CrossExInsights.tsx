@@ -104,8 +104,8 @@ export function PairNetSummary({ row, vm }: { row: PortfolioRow; vm: CrossExVM }
   if (row.ownedA === '0' && row.ownedB === '0') return null;
   const value = vm.state && !vm.unavailable && !vm.switchingShort ? holdingResult(vm.state, row, vm.now) : null;
   return <>
-    <small>资金费净额 <b className={tone(value?.funding)}>{money(value?.funding, true, 4)}</b></small>
     <small>综合净收益 <b className={tone(value?.net)}>{value?.net ? money(value.net, true, 4) : '待核'}</b></small>
+    <small>资金费净额 <b className={tone(value?.funding)}>{money(value?.funding, true, 4)}</b></small>
     {value?.net && <small>实收手续费 {money(value.fees, false, 4)}</small>}
   </>;
 }

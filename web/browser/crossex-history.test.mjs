@@ -40,7 +40,7 @@ test('CrossEx 近期成交截断时，历史成本范围和实仓残腿分别展
     }
     await route.fulfill({ response, json: state });
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const positions = page.locator('.cx-positions-panel');
   const history = page.locator('.cx-history');
   await positions.getByText(/已配对 1,?000 股/).waitFor();
@@ -209,7 +209,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   mode = 'full';
 
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.getByRole('button', { name: '账户与杠杆', exact: true }).click();
   await page.getByText('Gate CrossEx · UID 8899').waitFor();
   await page.locator('.cx-history > summary').click();
@@ -468,7 +468,7 @@ test('CrossEx 全部成交按需加载、多页翻页、筛选、子视图、继
   }, 'all-session');
 
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.locator('.cx-history > summary').click();
   await page.getByRole('button', { name: '近期委托', exact: true }).click();
   await page.getByRole('button', { name: '近期成交', exact: true }).click();
@@ -623,7 +623,7 @@ test('CrossEx 开仓完成自动补齐本次成交和费用，无需打开账户
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.locator('.cx-progress h2').waitFor();
   assert.equal(calls, 0);
   const historyRequests = [];

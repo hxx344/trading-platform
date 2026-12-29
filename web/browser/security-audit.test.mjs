@@ -50,7 +50,7 @@ for (const size of [viewport, mobile]) {
         writes.push({ op: body.action ?? path.split('/').at(-1), id: body.requestId, token: request.headers()['x-pa-stepup-token'] });
       }
     });
-    await page.goto(site.origin + '/#/crossex');
+    await page.goto(site.origin + '/#/crossex/detail');
     await click('账户与杠杆');
     await page.getByText('Gate CrossEx · UID 31415').waitFor();
     await page.getByLabel('调整实盘杠杆').selectOption('GATE');

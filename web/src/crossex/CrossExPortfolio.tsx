@@ -1,13 +1,13 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useState } from 'react';
-import { CircleStop, Layers3, Pause, Settings2, Star } from 'lucide-react';
-import { baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf } from '../../../src/crossex/pair.ts';
-import type { PortfolioLimits, PortfolioRow, PortfolioView, State } from '../../../src/crossex/types.ts';
+import { CircleStop, Layers3, Pause, Search, Settings2, Star } from 'lucide-react';
+import { baseCoinOf, isLegacyExecution, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import type { PortfolioLimits, PortfolioView, State } from '../../../src/crossex/types.ts';
 import { clock } from '../labels.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { currentTaskAccount, taskPercent, taskQuantity } from './crossex-display.ts';
 import { canAddToPair, formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
-import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
+import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, portfolioTitle, showAccountHandoff, type LimitsDraft, type PortfolioItem } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
 import { PairEarnings, PairNetSummary } from './CrossExInsights.tsx';
@@ -15,8 +15,6 @@ import { entryBasisView, tradeResult } from './desk-insights.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-portfolio.css';
 
-const statusText = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
-const attention = (row: PortfolioRow) => row.pendingLeverage || row.residual || row.pending || row.job?.status === 'review';
 const usd = (value: string | null | undefined) => formatDecimal(value, 2);
 const cap = (value: string) => Number(value) === 0 ? '未另设' : usd(value);
 
@@ -67,23 +65,27 @@ function coins(amounts: Record<string, string> | null | undefined) {
   return Object.entries(amounts).map(([coin, value]) => formatDecimal(value, 8, {signed: true}) + ' ' + coin).join('、') || '—';
 }
 
-function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: boolean }) {
+function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fresh: boolean }) {
   const jump = useDeskJump();
-  const { job, pair } = row;
+  const { row, job, held, attention, issue } = item;
+  const { pair } = row;
   const net = tradeResult(row, fresh && vm.state ? vm.state.account : null)?.net;
   const entry = entryBasisView(row, fresh);
   const selected = row.key === vm.activeKey;
+  const canAdd = canAddToPair(row);
   const quote = portfolioQuote(row, vm.now);
   const pct = job && taskPercent(job.done, job.plan.qty);
   const waiting = job?.status === 'running' && !row.pending && !row.residual && job.nextAt && job.nextAt > vm.now;
-  const title = [pair.legA, pair.legB].map(leg => formatLegShort(leg) + '/' + quoteCoinOf(leg.symbol)).join('、') +
-    ' ' + (pair.ratioMode === 'qty' ? '数量' : '名义') + ' 1:' + pair.ratio;
+  const title = portfolioTitle(pair);
   const protection = [row.adl && 'ADL', row.rebalance && '自动调仓'].filter(Boolean).join(' · ');
-  const issue = [row.pendingLeverage && '杠杆未决', row.pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
+  const phase = job?.status === 'running' ? '执行中' : job?.status === 'paused' ? '已暂停' : '待核对';
+  const status = job ? (job.plan.action === 'open' ? '开仓' : '平仓') + ' · ' + phase
+    : issue || (held ? '持仓中' : protection ? '保护中' : row.saved ? '已收藏' : '空仓');
+  const tone = attention ? 'warning' : job?.status === 'running' ? 'running' : job?.status === 'paused' ? 'paused' : 'quiet';
   const stale = vm.unavailable || quote === 'stale';
   function inspect() {
     if (!selected) return vm.selectPair(pair);
-    const selector = job ? '.cx-progress' : row.pending || row.residual ? '.cx-positions-panel' : '.cx-books-area';
+    const selector = job || (row.job && attention) ? '.cx-progress' : held || attention ? '.cx-positions-panel' : '.cx-books-area';
     jump(selector);
   }
   return <tr data-selected={selected} data-pair={row.key}>
@@ -95,6 +97,17 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
         </span>)}
       </button>
     </th>
+    <td className="cx-portfolio-job">
+      <span className="cx-state" data-tone={tone}>{status}</span>
+      {job && issue && <small className="cx-warn">{issue}</small>}
+      {job && pct && <>
+        <progress aria-label={title + ' 进度'} value={pct.value} max={100} aria-valuetext={pct.label} />
+        <small>{isLegacyExecution(job.plan) ? '配对' : '主腿'} {taskQuantity(job.done)} / {taskQuantity(job.plan.qty)} {sizeLabel(baseCoinOf(pair.legA.symbol) ?? '')} · {pct.label}</small>
+      </>}
+      {waiting && <small>下次检查 {clock(job.nextAt!)}</small>}
+      {protection && <small>{protection}</small>}
+      {row.notice && attention && <small className="cx-warn">{row.notice}</small>}
+    </td>
     <td className="num" data-label="本组 A / B">
       <b>{formatDecimal(row.ownedA, 8, { signed: true })} / {formatDecimal(row.ownedB, 8, { signed: true })}</b>
       <small>{pair.ratioMode === 'qty' ? '数量' : '名义'} 1:{pair.ratio}</small>
@@ -105,47 +118,34 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
       <small className={stale ? 'cx-warn' : undefined}>{stale ? '待刷新' : quote === 'fresh' ? clock(row.at!) : '暂无报价'}</small>
       {entry?.spreadCompact && <small className={entry.spreadTone || undefined}>实成 {entry.spreadCompact}</small>}
     </td>
-    <td className="num" data-label="名义 / 浮盈 · USD">
+    <td className="num" data-label="名义 · USD">
       <b>{fresh ? usd(row.exposureUsd) : '—'}</b>
-      <small className={fresh && row.pnlUsd && Number(row.pnlUsd) ? Number(row.pnlUsd) > 0 ? 'cx-up' : 'cx-down' : undefined}>
+      <small>预留保证金 {usd(row.reservedUsd)}</small>
+      <small>浮盈 <b className={fresh && row.pnlUsd && Number(row.pnlUsd) ? Number(row.pnlUsd) > 0 ? 'cx-up' : 'cx-down' : undefined}>
         {fresh ? formatDecimal(row.pnlUsd, 2, { signed: true }) : '—'}
-      </small>
-      {net && <small>交易净额 {formatDecimal(net.toFixed(), 2, { signed: true })}</small>}
+      </b></small>
+    </td>
+    <td className="num" data-label="收益 · USD">
+      {held && <PairNetSummary row={row} vm={vm} />}
       {fresh && row.realizedByCoin !== undefined && <details>
-        <summary>本组累计</summary>
+        <summary>累计交易净额 {net ? formatDecimal(net.toFixed(), 2, { signed: true }) : '待核'}</summary>
         <small>已实现毛盈亏 {coins(row.realizedByCoin)}</small>
         <small>手续费 {coins(row.feesByCoin)}</small>
         <small>按成交币种，未计资金费</small>
       </details>}
+      {!held && (!fresh || row.realizedByCoin === undefined) && '—'}
     </td>
-    <td className="num" data-label="预留保证金 · USD">
-      <b>{usd(row.reservedUsd)}</b>
-      <small>{protection || '—'}</small>
-      <PairNetSummary row={row} vm={vm} />
-    </td>
-    <td className="cx-portfolio-job">
-      <span className={attention(row) ? 'cx-warn' : job?.status === 'running' ? 'cx-portfolio-running' : undefined}>
-        {job ? (job.plan.action === 'open' ? '开仓' : '平仓') + ' · ' + statusText[job.status] : '无任务'}
-        {issue && ' · ' + issue}
-      </span>
-      {job && pct && <>
-        <progress aria-label={title + ' 进度'} value={pct.value} max={100} aria-valuetext={pct.label} />
-        <small>{isLegacyExecution(job.plan) ? '配对' : '主腿'} {taskQuantity(job.done)} / {taskQuantity(job.plan.qty)} {sizeLabel(baseCoinOf(pair.legA.symbol) ?? '')} · {pct.label}</small>
-      </>}
-      {waiting && <small>下次检查 {clock(job.nextAt!)}</small>}
-      {row.notice && attention(row) && <small className="cx-warn">{row.notice}</small>}
-    </td>
-    <td className="cx-portfolio-action">
+    <td className="cx-portfolio-action"><div>
       <button type="button" className="button secondary" onClick={inspect} disabled={!selected && vm.busy}>
         {selected ? (vm.switchingPair ? '切换中' : '当前组合') : '切换'}
       </button>
-      {canAddToPair(row) && <button type="button" className="button primary"
+      {canAdd && <button type="button" className="button primary"
         disabled={vm.additionDisabled || (selected && vm.marketOnly)}
         title={'填入加仓计划 · ' + title} onClick={() => {
           vm.fillAddition(row);
           jump('.cx-ticket', row.key);
         }}>加仓</button>}
-      {canAddToPair(row) && <button type="button" className="button secondary"
+      {canAdd && <button type="button" className="button secondary"
         disabled={!fresh || vm.busy || vm.unavailable || (selected && vm.marketOnly)}
         aria-label={'平仓 · ' + title} title={'填入只减平仓计划 · ' + title} onClick={() => {
           vm.fillClose(row);
@@ -153,29 +153,35 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
         }}>平仓</button>}
       {!vm.switchingPair && job?.status === 'running' && <button type="button" className="button secondary"
         disabled={vm.stopBusy} aria-label={selected ? '暂停本组' : '暂停本组 · ' + title} title={'暂停 · ' + title} onClick={() => void vm.control('pause', selected ? undefined : row)}>暂停本组</button>}
-    </td>
+    </div></td>
   </tr>;
 }
 
-export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
-  state: State; portfolio: PortfolioView; vm: CrossExVM; onExpired: () => void;
+export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired }: {
+  state: State; portfolio: PortfolioView; currentPairs: PortfolioItem[]; vm: CrossExVM; onExpired: () => void;
 }) {
   const [settings, setSettings] = useState(false);
-  const [{ filter }, changeFilters] = useListFilters('crossex.portfolio', { filter: ['all', 'running', 'attention'] });
+  const [search, setSearch] = useState('');
+  const [{ filter }, changeFilters] = useListFilters('crossex.portfolio', { filter: ['all', 'held', 'running', 'attention'] });
   const { pairs, limits } = portfolio;
   const current = pairs.find(row => row.key === vm.activeKey);
   const account = vm.unavailable ? null : currentTaskAccount(state, vm.now);
-  const running = pairs.filter(row => row.job?.status === 'running');
-  const alerts = pairs.filter(attention);
-  const items = filter === 'running' ? running : filter === 'attention' ? alerts : pairs;
+  const groups = {
+    all: currentPairs,
+    held: currentPairs.filter(item => item.held),
+    running: currentPairs.filter(item => item.job?.status === 'running'),
+    attention: currentPairs.filter(item => item.attention),
+  };
+  const query = search.trim().toLowerCase();
+  const items = groups[filter].filter(({ row }) => !query || portfolioTitle(row.pair).toLowerCase().includes(query));
   const occupied = current && portfolioOccupied(current);
   const remove = current?.saved || (portfolio.full && current && current.revision > 0 && !occupied);
   const locked = vm.busy || vm.unavailable;
   return <section className="panel cx-portfolio" tabIndex={-1} aria-label="组合工作台">
     <div className="panel-heading">
       <h2><Layers3 size={17} aria-hidden="true" />组合工作台
-        <small>{pairs.length ? `${pairs.length} 组 · 运行 ${running.length}` : '暂无组合'}</small>
-        {alerts.length > 0 && <small className="cx-warn">需关注 {alerts.length}</small>}
+        <small>{pairs.length ? `当前 ${currentPairs.length} 组 · 运行 ${groups.running.length}` : '暂无组合'}</small>
+        {groups.attention.length > 0 && <small className="cx-warn">需关注 {groups.attention.length}</small>}
       </h2>
       <div className="toolbar">
         {(!vm.marketOnly || remove) && <button type="button" className="button secondary" disabled={locked || !!(remove && occupied)}
@@ -202,24 +208,37 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
       <div><dt>发单并发上限</dt><dd>{limits.concurrency} 组</dd></div>
     </dl>
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
+    {pairs.length > 0 && <div className="cx-portfolio-list">
+      {currentPairs.length > 0 && <div className="cx-portfolio-note">
+        <div className="cx-seg" role="group" aria-label="筛选组合">
+          {([['all', '当前'], ['held', '有仓'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>
+            <button type="button" key={key} aria-pressed={filter === key} onClick={() => changeFilters({ filter: key })}>
+              {label} {groups[key].length}
+            </button>)}
+        </div>
+        <label className="cx-portfolio-search">
+          <Search size={15} aria-hidden="true" />
+          <input type="search" aria-label="搜索组合" placeholder="币种或交易所" value={search} onChange={e => setSearch(e.target.value)} />
+        </label>
+      </div>}
+      {!currentPairs.length ? <TableEmpty>暂无当前组合，可从顶部「历史组合」切换查看。</TableEmpty>
+        : items.length > 0 ? <div className="cx-portfolio-scroll">
+          <table className="cx-portfolio-table" aria-label="组合持仓与任务">
+            <thead><tr><th>组合 · A / B</th><th>状态与进度</th><th className="num">本组持仓 · A / B</th><th className="num">开仓一档</th>
+              <th className="num">名义 · USD</th><th className="num">收益 · USD</th><th>操作</th></tr></thead>
+            <tbody>{items.map(item => <PairRow key={item.row.key} vm={vm} item={item} fresh={!!account} />)}</tbody>
+          </table>
+        </div> : <TableEmpty>没有符合条件的组合 <button type="button" className="button secondary"
+          onClick={() => { setSearch(''); changeFilters({ filter: 'all' }); }}>清除筛选</button></TableEmpty>}
+      <small className="cx-portfolio-help">
+        <span className={!account || portfolio.exposureUsd == null ? 'cx-warn' : undefined}>
+          {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'}
+        </span>
+        {items.length > 0 && ' · 持仓按本组入账数量列示 · 综合净收益按本轮持仓计 · 累计交易净额不含资金费'}
+      </small>
+    </div>}
     {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
       ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
       : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
-    {pairs.length > 0 && <div className="cx-portfolio-note">
-      <small className={!account || portfolio.exposureUsd == null ? 'cx-warn' : 'muted'}>
-        {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示 · 交易净额按账本累计，不含资金费 · 综合收益按本轮持仓计
-      </small>
-      {(pairs.length > 4 || filter !== 'all') && <div className="cx-seg" role="group" aria-label="筛选组合">
-        {([['all', '全部'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>
-          <button type="button" key={key} aria-pressed={filter === key} onClick={() => changeFilters({ filter: key })}>{label}</button>)}
-      </div>}
-    </div>}
-    {items.length > 0 ? <div className="cx-portfolio-scroll">
-      <table className="cx-portfolio-table" aria-label="组合持仓与任务">
-        <thead><tr><th>组合 · A / B</th><th className="num">本组持仓 · A / B</th><th className="num">开仓一档</th><th className="num">名义 / 浮盈 · USD</th>
-          <th className="num">预留保证金 · USD</th><th>任务与进度</th><th>操作</th></tr></thead>
-        <tbody>{items.map(row => <PairRow key={row.key} vm={vm} row={row} fresh={!!account} />)}</tbody>
-      </table>
-    </div> : pairs.length > 0 && <TableEmpty>没有符合条件的组合</TableEmpty>}
   </section>;
 }

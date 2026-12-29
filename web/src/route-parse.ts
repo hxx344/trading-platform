@@ -7,7 +7,7 @@ import type { ApyxTab } from './apyx-exec-form.ts';
 import type { CapYtTab } from './cap-yt/cap-yt-form.ts';
 import type { ExDivTab } from './exdiv-arb/exdiv-arb-form.ts';
 import { nativePair } from './native-pair-route.ts';
-export type Route = { page: 'overview' } | { page: 'analytics' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'replay' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'perpetual' } | { page: 'asset'; tab?: AssetSubTab } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt'; tab: CapYtTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex'; contracts?: string } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'overview' } | { page: 'analytics' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'replay' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'perpetual' } | { page: 'asset'; tab?: AssetSubTab } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt'; tab: CapYtTab } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex'; contracts?: string; detail?: boolean } | { page: 'exdiv-arb'; tab: ExDivTab };
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings', 'bitget-koru'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
 const CAP_YT_ROUTE_TABS: readonly CapYtTab[] = ['hedge', 'market', 'dump', 'alerts'];
@@ -70,6 +70,7 @@ export function parseRoute(hash: string): Route {
     return { page: 'native-accounts', venue: nativeAccount[1] as Venue };
   }
   if (hash === '#/chain-arb') return { page: 'chain-arb' };
+  if (hash === '#/crossex/detail') return { page: 'crossex', detail: true };
   if (hash === '#/crossex') return { page: 'crossex' };
   const crossEx = /^#\/crossex\/([A-Z]{2,16}_FUTURE_[A-Z0-9]{1,30}_USD[CT]?\/[A-Z]{2,16}_FUTURE_[A-Z0-9]{1,30}_USD[CT]?)$/.exec(hash);
   if (crossEx) return { page: 'crossex', contracts: crossEx[1] };

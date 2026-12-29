@@ -1,4 +1,5 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
+import { createPortal } from 'react-dom';
 import { memo, useLayoutEffect, useMemo, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
@@ -48,7 +49,8 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children }: {
+export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children, chartHost }: {
+  chartHost?: HTMLDivElement | null;
   children?: ReactNode;
   onExpired: () => void;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
@@ -146,6 +148,17 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   // 只向委托区的建议组件传递已核实的普通盘。推送不触发整张委托表单重新试算。
   const books = switching || retired || status === '已暂停' ? null : { a: gate.book, b: hedge.book, time };
   return <><section className="panel cx-quotes">
+    {chartHost && !trend?.history && createPortal(<section className="cxw-chart cxw-raw" aria-label="双腿一档价格">
+      <h3>双腿一档价格</h3>
+      {[selected.legA, selected.legB].map((leg, i) => {
+        const book = i ? books?.b : books?.a;
+        return <div key={leg.symbol}>
+          <b>{VENUE[leg.venue]} {baseCoinOf(leg.symbol)}/{quoteCoinOf(leg.symbol)}</b>
+          <span>买一 {book?.bids[0]?.[0] ?? '—'}</span><span>卖一 {book?.asks[0]?.[0] ?? '—'}</span>
+        </div>;
+      })}
+      <small>两腿标的、计价币或配比不可直接比较，开仓价差不可用。</small>
+    </section>, chartHost)}
     <div className="panel-heading"><h2>双腿盘口</h2>
       <small className={status && status !== '连接中' ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
       {!marketOnly && <div className="cx-seg cx-levels" role="group" aria-label="显示档位">
@@ -200,7 +213,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 的深度已包含普通盘。实盘只按普通盘复核。</small>}
     </div>
-    {trend && !retired && <CrossExSpreadChart key={trendKey} pair={trend} a={gate.book} b={hedge.book}
+    {trend && !retired && <CrossExSpreadChart key={trendKey} pair={trend} a={gate.book} b={hedge.book} chartHost={chartHost}
       now={time} paused={switching || status === '已暂停'} onExpired={onExpired} />}
     {!marketOnly && cards}
     {showSpreadRows && <details className="cx-fees">

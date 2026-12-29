@@ -123,7 +123,7 @@ test('CrossEx 同所 BTC 双多在挂单按钮、推荐和两条买入行区分 
     };
     return { gate: book(pair.legA, '10.03'), short: book(pair.legB, '10.02') };
   };
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.getByRole('button', { name: '自定义' }).click();
   for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
     await page.getByLabel(title + ' 交易所').selectOption('BYBIT');

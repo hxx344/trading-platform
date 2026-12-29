@@ -28,7 +28,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const button = name => page.getByRole('button', { name, exact: true });
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
@@ -121,7 +121,7 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
   const refresh = async () => {
@@ -235,7 +235,7 @@ test('CrossEx 分批任务单腿时显示自动恢复中，可暂停退出，放
   };
 
   await singleLeg('auto-start');
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await badge('自动恢复中');
   await progress.getByText(/当前有多头单腿 100 股，先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉/).waitFor();
   for (const name of ['继续执行', '修改参数', '去一键平衡', '核对订单与持仓', '已在外部全平', '继续等价差补对冲']) {
@@ -378,7 +378,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   seedConflict('e3db1e95-8382-4297-9519-21559c5d9ef5', now, { GATE: '185.8', BINANCE: '-175.8', OKX: '0' });
 
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
   const refresh = async () => {

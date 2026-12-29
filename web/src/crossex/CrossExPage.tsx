@@ -13,11 +13,13 @@ import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
+import { CrossExWorkbench } from './CrossExWorkbench.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
+import { portfolioLists, settledTask } from './portfolio-form.ts';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
-import { closeQuickAmounts, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
 import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
@@ -350,7 +352,7 @@ function HistorySection({
   </details>;
 }
 
-type PageProps = { onExpired: () => void; retired: boolean };
+type PageProps = { onExpired: () => void; retired: boolean; detail?: boolean };
 
 // 稳定引用，避免 useLiveResource 重复订阅；手动重试遇 5xx 时清空旧无效目录，避免旧错误遮蔽新故障。
 const CLEAR_CATALOG_ON_ERROR = () => true;
@@ -475,16 +477,28 @@ function jumpTo(selector: string) {
   target?.scrollIntoView({ block: selector === '.cx-balance' ? 'center' : 'start' });
 }
 
-type Pane = 'all' | 'earnings' | 'trade' | 'risk' | 'history';
+type Pane = 'board' | 'all' | 'earnings' | 'trade' | 'risk' | 'history';
 
-function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
+function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { initialPair?: PairConfig }) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [selected, setSelected] = useState<Pane>('all');
+  const startPane = detail || initialPair ? 'all' : 'board';
+  const [selected, setSelected] = useState<Pane>(startPane);
+  const [chartHost, setChartHost] = useState<HTMLDivElement | null>(null);
+  const [taskHost, setTaskHost] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => { setSelected(startPane); }, [startPane]);
   const showHistory = historyOpen && (selected === 'all' || selected === 'history');
   const vm = useCrossEx(onExpired, retired, showHistory, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
   const [pendingTicket, setPendingTicket] = useState<string>();
+  const initialBoard = useRef(startPane === 'board');
+  useLayoutEffect(() => {
+    if (!initialBoard.current || !state?.configured || !state.portfolio || vm.unavailable) return;
+    initialBoard.current = false;
+    if (selected !== 'board' || vm.busy || vm.draft !== DEFAULT_DRAFT) return;
+    const { current } = portfolioLists(state.portfolio.pairs);
+    if (current.length && !current.some(item => item.row.key === vm.activeKey)) vm.selectPair(current[0].row.pair);
+  }, [state, selected, vm]);
   useLayoutEffect(() => {
     if (!pendingTicket || vm.switchingPair) return;
     setPendingTicket(undefined);
@@ -503,11 +517,14 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
   const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} settings={settings} />;
-  const pane = !state.configured || (!state.portfolio && selected === 'earnings') ? 'all' : selected;
+  const pane = !state.configured || (!state.portfolio && (selected === 'earnings' || selected === 'board')) ? 'all' : selected;
+  const board = pane === 'board';
   const account = vm.unavailable ? null : currentTaskAccount(state, now);
   const risk = account && positionRiskThermometer(account);
   const row = state.portfolio?.pairs.find(item => item.key === vm.activeKey);
+  const { current, history } = portfolioLists(state.portfolio?.pairs ?? []);
   const attention = row?.residual || row?.pending || row?.pendingLeverage || state.job?.status === 'review' || state.accountError;
+  const settled = settledTask(state.job) && !attention && !state.autoRecovering && !state.pendingConflict && !state.iocConflict;
   function show(next: Pane, selector: string, ticketKey?: string) {
     flushSync(() => {
       setSelected(next);
@@ -517,12 +534,13 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     if (!ticketKey) jumpTo(selector);
   }
   const jump = (selector: string, ticketKey?: string) => show('all', selector, ticketKey);
-  return <DeskJump.Provider value={jump}><div className="cx-desk" data-pane={pane} data-attention={!!attention}>
-    <div className="cx-route">
+  return <DeskJump.Provider value={jump}><div className="cx-desk" data-pane={pane} data-attention={!!attention} data-settled={settled}>
+    <div className="cx-route" hidden={board}>
       <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M2 6h5c8 0 9 16 17 16h6l-4-5" /><path d="M2 22h5C15 22 16 6 24 6h6l-4 5" />
       </svg>CrossEx</strong>
       <nav aria-label="CrossEx 区域定位">
+        {state.configured && state.portfolio && <button type="button" onClick={() => show('board', '.cx-workbench')}>组合工作台</button>}
         {state.configured && <button type="button" aria-pressed={pane === 'all'} onClick={() => jump('.cx-header')}>全部</button>}
         {state.configured && state.portfolio && <button type="button" aria-pressed={pane === 'earnings'} onClick={() => show('earnings', '.cx-portfolio')}>组合收益</button>}
         <button type="button" aria-pressed={pane === 'trade'} onClick={() => show('trade', '.cx-books-area')}><Rows3 size={15} aria-hidden="true" />{vm.marketOnly ? '双腿盘口' : '盘口与委托'}</button>
@@ -543,7 +561,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         <p>{state.notice}</p>
       </details>}
     </div>
-    <CrossExPairBar pair={vm.activePair} disabled={busy || (vm.busyJob && !state.portfolio)} onSelect={vm.selectPair}>
+    {!board && <CrossExPairBar pair={vm.activePair} history={history} disabled={busy || (vm.busyJob && !state.portfolio)} onSelect={vm.selectPair}>
       <div className="toolbar cx-account-tools">
         {vm.switchingShort ? <small role="status">切换中…</small>
           : vm.loadingHistory ? <small role="status">读取记录…</small> : null}
@@ -554,8 +572,8 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
           <KeyRound size={14} aria-hidden="true" />{state.configured ? '账户与杠杆' : '连接账户'}
         </button>
       </div>
-    </CrossExPairBar>
-    {!vm.marketOnly && !vm.switchingShort && pane !== 'history' &&
+    </CrossExPairBar>}
+    {!board && !vm.marketOnly && !vm.switchingShort && pane !== 'history' &&
       (pane === 'trade' || pane === 'risk' || !row || !(row.revision > 0 || row.job || row.realizedByCoin !== undefined)) &&
       <PairFundingSummary row={row} vm={vm} state={state} />}
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
@@ -565,12 +583,20 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
+    {board && verified && <details className="cx-receipt"><summary>操作记录</summary><p>{state.notice}</p></details>}
     {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' :
       state.notice.startsWith('两腿杠杆已核实，') ? 'info' : 'warning'}>{state.notice}</Callout>}
     {!vm.switchingPair && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
-    {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} onExpired={onExpired} />}
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
+    {board && state.portfolio && <CrossExWorkbench key={bindingKey} state={state} vm={vm} portfolio={state.portfolio}
+      current={current} history={history} setChartHost={setChartHost} setTaskHost={setTaskHost}
+      onSettings={() => { setSettings(true); show('trade', '.cx-header'); }}
+      onHistory={() => show('history', '.cx-history summary')}
+      onEarnings={() => show('earnings', '.cx-portfolio')} onRisk={() => show('risk', '.cx-positions-panel')}
+      onTrade={() => show('trade', '.cx-books-area')} onDetails={() => show('all', '.cx-header')} />}
+    <div className="cx-detail-panels" hidden={board}>
+    {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} currentPairs={current} onExpired={onExpired} />}
     {settings && (
       <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err" onDismiss={() => setSettings(false)} dismissLabel="关闭">
         <Suspense fallback={<StatePanel kind="loading" title="正在加载账户与杠杆设置…" />}>
@@ -581,14 +607,14 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {!vm.switchingPair && state.job && (
       <LazyBoundary what="CrossEx 执行进度" className="panel-note err">
         <Suspense fallback={<StatePanel kind="loading" title="正在加载任务进度…" />}>
-          <CrossExProgressPanel key={state.job.id} vm={vm} job={state.job} state={state} onExpired={onExpired} />
+          <CrossExProgressPanel taskHost={board ? taskHost : null} key={state.job.id} vm={vm} job={state.job} state={state} onExpired={onExpired} />
         </Suspense>
       </LazyBoundary>
     )}
     {koreaPair(vm.activePair) && !vm.switchingShort && <KoreaPanel key={state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />}
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
       {vm.switchingPair ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
-        : <Quotes mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
+        : <Quotes chartHost={board && !vm.switchingShort ? chartHost : null} mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
           short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>{ticket}</Quotes>}
       {!vm.marketOnly && <>
         {!vm.switchingPair && <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />}
@@ -597,5 +623,6 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     </div>
     {!vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />}
     {!vm.switchingPair && state.configured && <HistorySection state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
+    </div>
   </div></DeskJump.Provider>;
 }

@@ -24,7 +24,7 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     if (r.url().includes('/api/crossex/state?')) stateUrls.push(r.url());
     if (r.url().includes('/write/crossex/setup')) setupPosts++;
   });
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   assert.ok(stateUrls.some(u => u.includes('short=BINANCE') && u.includes('history=0')));
   assert.ok(await button('预览实盘开仓').isDisabled());
@@ -279,7 +279,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex');
+  await page.goto(site.origin + '/#/crossex/detail');
   const button = name => page.getByRole('button', { name, exact: true });
   await button('账户与杠杆').click();
   await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');

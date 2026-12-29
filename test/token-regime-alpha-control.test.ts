@@ -2072,7 +2072,13 @@ test('升级 1：老币二次窒息洗盘补充池不挤占 80 槽核心池、K 
       const magmaAfterNullKline = store.getAlphaControlSnapshot(magmaOld.alphaKey)!;
       assert.equal(magmaAfterNullKline.deepScannedAt, magmaDeepAtBefore, '日线瞬时失败复用旧快照时不得推进 deepScannedAt');
       assert.equal(magmaAfterNullKline.verdict, 'candidate', '瞬时日线断网不得抹除既有候选');
-      // 30m 退避期间常规批量不再立刻重打该币；但 deepScanBatchSize=1 且核心池有待扫时 old_washout 得 0 槽
+      // 同一实例 30m 退避期内不得立刻重打 magmaOld；推进 >30m 后重新纳入待扫
+      const withinBackoff = await nullKlineScanner.runDeepScanBatch();
+      assert.equal(withinBackoff.includes(magmaOld.alphaKey), false, '30m 退避期内应跳过 magmaOld');
+      clock += 31 * 60_000;
+      const afterBackoff = await nullKlineScanner.runDeepScanBatch();
+      assert.equal(afterBackoff.includes(magmaOld.alphaKey), true, '超过 30m 退避后应恢复重扫 magmaOld');
+      // 验证 deepScanBatchSize=1 且核心池有待扫时 old_washout 得 0 槽
       const oneSlotScanner = createAlphaControlScanner({
         store,
         now: () => clock,

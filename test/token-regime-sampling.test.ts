@@ -5,6 +5,7 @@ import test from 'node:test';
 import { registerModuleHttp, type ModuleRequest } from '../src/module-routes.ts';
 import { openTokenRegime } from '../src/service/token-regime.ts';
 import { createTokenRegimeClients, type TokenRegimeClients } from '../src/token-regime/clients.ts';
+import type { AlphaControlClients } from '../src/token-regime/alpha-control-clients.ts';
 import { TOKEN_REGIME_DB_FILE } from '../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
 import { tokenRegimeHttp, type TokenRegimeViews } from '../src/token-regime/http.ts';
@@ -349,4 +350,187 @@ test('采样配置不可读时保持暂停，无法写入时拒绝恢复', async
       feed.close();
     }
   });
+});
+
+test('Alpha 扫描接线：注入替身 clients 默认静默零外网；显式 alphaClients 支持 30s 冷却、暂停中止与 HTTP 校验', async t => {
+  let now = clock;
+  const alphaCalls: string[] = [];
+  const addr = '0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa';
+  const alphaKey = `bsc:${addr}`;
+
+  // 1) 未显式传入 alphaClients 且注入了 clients 替身 -> 强制 silent 零外网
+  const silentFeed = createTokenRegimeFeed({ clients: mockClients([]), now: () => now });
+  t.after(() => silentFeed.close());
+  const silentRes = await silentFeed.refreshAlphaControl();
+  assert.equal(silentRes.refreshed, false);
+  assert.equal(silentRes.state.counts.total, 0);
+
+  // 2) 显式传入 alphaClients -> 支持手动刷新、30s 冷却、暂停中止丢弃与 HTTP 参数校验
+  let releaseHolders: (() => void) | null = null;
+  let blockDiscovery = false;
+  let releaseDiscovery!: () => void;
+  const discoveryStarted = new Promise<void>(resolve => { releaseHolders = resolve; });
+  const discoveryGate = new Promise<void>(resolve => { releaseDiscovery = resolve; });
+
+  const alphaClients: AlphaControlClients = {
+    async fetchDiscoveryBulk(signal) {
+      alphaCalls.push('discovery');
+      if (blockDiscovery) {
+        releaseHolders?.();
+        await discoveryGate;
+        if (signal?.aborted) throw new Error('aborted');
+      }
+      return {
+        alphaTokens: [{
+          alphaKey,
+          alphaId: 'ALPHA_778',
+          tokenId: 't-778',
+          symbol: 'BTW',
+          name: 'Bitway',
+          chainIdRaw: '56',
+          chainName: 'BSC',
+          chainNorm: 'bsc',
+          evmChainId: 56,
+          contractAddress: addr,
+          decimals: 18,
+          listingTime: now - 60 * 86_400_000,
+          onlineTge: true,
+          onlineAirdrop: false,
+          listingCex: false,
+          cexCoinName: null,
+          offline: false,
+          offsell: false,
+          fullyDelisted: false,
+          stockState: false,
+          rwaInfo: null,
+          alphaStatus: 'ACTIVE',
+          priceUsd: 0.012,
+          marketCapUsd: 24_000_000,
+          fdvUsd: 120_000_000,
+          liquidityUsd: 420_000,
+          volume24hUsd: 800_000,
+          holdersCount: 40_000,
+          totalSupply: 10_000_000_000,
+          circulatingSupply: 2_000_000_000,
+        }],
+        bnSpotPriceByBase: new Map(),
+        bnMonitoringAssets: new Set(),
+        bnTagsByBase: new Map(),
+        bitgetPerpsByBase: new Map([['BTW', {
+          symbol: 'BTWUSDT', base: 'BTW', priceUsd: 0.012, oiCoin: 400_000_000, oiUsd: 4_800_000,
+          volume24hUsd: 12_000_000, fundingRateRaw: -0.0005, fundingIntervalHours: 8, fundingRate8h: -0.0005,
+        }]]),
+        bithumbKrwByBase: new Map(),
+        bithumbUsdtKrw: 1400,
+        upbitKrwMetaByBase: new Map(),
+        alphaListOk: true,
+        bnSpotOk: true,
+        sources: [],
+      };
+    },
+    fetchUpbitTickers: async () => new Map(),
+    fetchBinanceOpenInterest: async () => null,
+    fetchGoPlusSecurity: async () => {
+      alphaCalls.push('goplus');
+      return {
+        ok: true,
+        security: {
+          verdict: 'CLEAN', supported: true, source: 'goplus_evm', isMintable: false, isHoneypot: false,
+          canTakeBackOwnership: false, transferPausable: false, isBlacklisted: false, selfdestruct: false,
+          slippageModifiable: false, isProxy: false, isOpenSource: true, buyTaxPct: 0, sellTaxPct: 0, transferTaxPct: 0,
+          holderCount: 40_000, criticalReasons: [], cautionReasons: [], checkedAt: now,
+        },
+        fallbackHolders: [],
+        error: null,
+      };
+    },
+    fetchOkxWeb3Holders: async () => ({
+      ok: true,
+      supported: true,
+      holderCount: 40_000,
+      holders: [
+        { address: '0x76d7753100000000000000000000000000000001', pct: 92.0, amount: 9_200_000_000, label: 'Vault' },
+        { address: '0x7d45571300000000000000000000000000000003', pct: 6.5, amount: 650_000_000 },
+      ],
+      error: null,
+    }),
+    fetchEvmAddressProfiles: async () => ({
+      ok: true,
+      profiles: new Map([
+        ['0x76d7753100000000000000000000000000000001', { isContract: true, nonce: 1 }],
+        ['0x7d45571300000000000000000000000000000003', { isContract: false, nonce: 0 }],
+      ]),
+      endpointLabel: 'mock-rpc',
+      error: null,
+    }),
+    fetchDailyKlines: async () => null,
+    getSourceStatuses: () => [],
+    getCooldownSnapshot: () => ({}),
+    close: async () => {},
+  };
+
+  const store = createTokenRegimeStore();
+  const manager = openTokenRegime(':memory:', {
+    store,
+    clients: mockClients([]),
+    alphaClients,
+    now: () => now,
+  }, { log: () => {} });
+  t.after(() => manager.close());
+
+  const routes = registerModuleHttp([tokenRegimeHttp(manager.views)]);
+  const callRoute = async (method: 'GET' | 'POST', pathAndQuery: string, body?: unknown, readOnly = false) => {
+    const url = new URL(pathAndQuery, 'http://fixture.invalid');
+    const route = routes.match(method, url.pathname);
+    assert.ok(route, `路由未注册：${method} ${url.pathname}`);
+    const request: ModuleRequest = {
+      method, url, params: route.params, signal: new AbortController().signal,
+      readJson: async () => body ?? {}, guardReply: () => {},
+      ...(readOnly ? { access: 'read-token' as const } : { access: 'session' as const, sessionId: 'fixture' }),
+    };
+    const res = await route.handle(request);
+    assert.ok('status' in res);
+    return res;
+  };
+
+  // 首次通过 POST /alpha-control/refresh（兼容 requestId 与 alphaKey）
+  const r1 = await callRoute('POST', '/api/token-regime/alpha-control/refresh', {
+    requestId: '12345678-1234-4123-8123-123456789abc',
+  });
+  assert.equal(r1.status, 200);
+  assert.equal((r1.body as { refreshed: boolean }).refreshed, true);
+  assert.equal(manager.views.state().kpis.alphaCandidate45_90Count, 1);
+
+  // 30s 冷却内再次调用返回 refreshed: false 且 cooldownRemainingMs > 0
+  now += 5_000;
+  const r2 = await callRoute('POST', '/api/token-regime/alpha-control/refresh', { alphaKey });
+  assert.equal(r2.status, 200);
+  assert.equal((r2.body as { refreshed: boolean; cooldownRemainingMs: number }).refreshed, false);
+  assert.ok((r2.body as { cooldownRemainingMs: number }).cooldownRemainingMs > 0);
+
+  // 只读令牌调用 POST /alpha-control/refresh -> 403
+  await assert.rejects(callRoute('POST', '/api/token-regime/alpha-control/refresh', {}, true), { status: 403 });
+
+  // GET /alpha-control 参数校验与查询过滤
+  assert.equal((await callRoute('GET', '/api/token-regime/alpha-control?minAgeDays=90&maxAgeDays=45')).status, 400);
+  assert.equal((await callRoute('GET', '/api/token-regime/alpha-control?verdict=invalid')).status, 400);
+  const filtered = await callRoute('GET', '/api/token-regime/alpha-control?minAgeDays=45&maxAgeDays=90&verdict=candidate');
+  assert.equal(filtered.status, 200);
+  assert.equal((filtered.body as { items: unknown[] }).items.length, 1);
+
+  // 暂停采样中止在途 Alpha 扫描，且暂停态 refresh 返回 refreshed: false 零请求
+  now += 35_000;
+  blockDiscovery = true;
+  const inflight = manager.views.refreshAlphaControl!({});
+  await discoveryStarted;
+  await manager.views.refresh({ samplingEnabled: false });
+  releaseDiscovery();
+  const abortedRes = await inflight;
+  assert.equal(abortedRes.refreshed, false);
+
+  const callsBeforePaused = alphaCalls.length;
+  const pausedRefresh = await callRoute('POST', '/api/token-regime/alpha-control/refresh', {});
+  assert.equal(pausedRefresh.status, 200);
+  assert.equal((pausedRefresh.body as { refreshed: boolean }).refreshed, false);
+  assert.equal(alphaCalls.length, callsBeforePaused, '暂停态不得发起任何 Alpha 外部请求');
 });

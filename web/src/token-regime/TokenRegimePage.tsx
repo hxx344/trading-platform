@@ -19,15 +19,20 @@ import { readFailure } from '../live-resource.ts';
 import { RequestIds } from '../shared/request-ids.ts';
 import { StatePanel } from '../StateViews.tsx';
 import { TokenRegimeAlertsPanel } from './TokenRegimeAlertsPanel.tsx';
+import { TokenRegimeAlphaControlPanel } from './TokenRegimeAlphaControlPanel.tsx';
 import {
+  alphaRowToWatchlistDraft,
   EMPTY_ADDRESS_TAG_DRAFT,
   EMPTY_UNLOCK_DRAFT,
   EMPTY_WATCHLIST_DRAFT,
   parseAddressTagDraft,
+  parseAlphaControlState,
   parseTokenRegimeDetail,
   parseTokenRegimeState,
   parseUnlockDraft,
   parseWatchlistDraft,
+  TOKEN_REGIME_ALPHA_CONTROL_PATH,
+  TOKEN_REGIME_ALPHA_CONTROL_POLL_MS,
   TOKEN_REGIME_DETAIL_PATH,
   TOKEN_REGIME_DETAIL_POLL_MS,
   TOKEN_REGIME_POLL_MS,
@@ -44,6 +49,8 @@ import {
   TOKEN_REGIME_WATCHLIST_SAVE_PATH,
   TOKEN_REGIME_WRITE_TIMEOUT_MS,
   type AddressTagDraft,
+  type AlphaControlRecord,
+  type AlphaControlStateView,
   type UnlockEventDraft,
   type WatchlistDraft,
 } from './token-regime-form.ts';
@@ -99,6 +106,14 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   const detailFailure = readFailure(detailRes);
   const detailStale = detailRes.status !== 'ready' || detailFailure !== null || !!detailRes.cached;
 
+  // Binance Alpha 45–90 天高控盘追踪独立只读订阅
+  const alphaRes = useLiveResource<AlphaControlStateView>(TOKEN_REGIME_ALPHA_CONTROL_PATH, {
+    intervalMs: TOKEN_REGIME_ALPHA_CONTROL_POLL_MS,
+    timeoutMs: TOKEN_REGIME_READ_TIMEOUT_MS,
+    parse: parseAlphaControlState,
+    onExpired,
+  });
+
   // 刷新控制
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
@@ -116,6 +131,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   const [addFormOpen, setAddFormOpen] = useState(false);
   const [watchDraft, setWatchDraft] = useState<WatchlistDraft>(EMPTY_WATCHLIST_DRAFT);
   const [extraChains, setExtraChains] = useState<TokenChainBinding[]>([]);
+  const [alphaVerifiedBanner, setAlphaVerifiedBanner] = useState<{ tone: 'success' | 'info'; text: string } | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<SearchCandidateResult | null>(null);
   const searchSeqRef = useRef(0);
@@ -210,6 +226,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         }));
       stateRes.commit(parseTokenRegimeState(next));
       if (activeTokenId) void detailRes.refresh();
+      void alphaRes.refresh();
       if (tokenId !== undefined) {
         setRefreshNote('已更新单币采样设置。若有采样正在进行，本轮会中断，未完成的任务将在下一轮按新设置重试。');
       } else if (enabled) setRefreshNote('已恢复采样，将从下一轮续采。');
@@ -273,11 +290,22 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       displayName: row.symbol,
     });
     setExtraChains([]);
+    setAlphaVerifiedBanner(null);
     setSearchResult(null);
     setWatchNotice(null);
     setAddFormOpen(true);
     void handleSearchCandidates(row.symbol);
   }, [handleSearchCandidates]);
+
+  const openQuickAddFromAlpha = useCallback((row: AlphaControlRecord) => {
+    const prepared = alphaRowToWatchlistDraft(row);
+    setWatchDraft(prepared.draft);
+    setExtraChains([]);
+    setSearchResult(null);
+    setWatchNotice(null);
+    setAlphaVerifiedBanner({ tone: prepared.bannerTone, text: prepared.bannerText });
+    setAddFormOpen(true);
+  }, []);
 
   const handleSaveWatchlist = useCallback(async (event: FormEvent) => {
     event.preventDefault();
@@ -297,9 +325,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       if (found) selectToken(found.id);
       setWatchDraft(EMPTY_WATCHLIST_DRAFT);
       setExtraChains([]);
+      setAlphaVerifiedBanner(null);
       setSearchResult(null);
       setWatchNotice({ tone: 'info', text: `已将 ${addedSym} 加入深度观察池。` });
       setAddFormOpen(false);
+      void alphaRes.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setWatchNotice({ tone: 'error', text: error instanceof Error ? error.message : '保存观察币失败' });
@@ -320,6 +350,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         const nextId = nextState.watchlist[0]?.id ?? null;
         setSelectedId(nextId);
       }
+      void alphaRes.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setWatchNotice({ tone: 'error', text: error instanceof Error ? error.message : '移除观察币失败' });
@@ -385,6 +416,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     try {
       await saveState(TOKEN_REGIME_UNLOCKS_SAVE_PATH, parsed.body);
       void detailRes.refresh();
+      void alphaRes.refresh();
       setUnlockDraft(EMPTY_UNLOCK_DRAFT);
       setUnlockNotice({ tone: 'info', text: '解锁事件已保存并更新真/假抛压统计。' });
     } catch (error) {
@@ -404,6 +436,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     try {
       await saveState(TOKEN_REGIME_UNLOCKS_DELETE_PATH, { id });
       void detailRes.refresh();
+      void alphaRes.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setUnlockNotice({ tone: 'error', text: error instanceof Error ? error.message : '删除解锁事件失败' });
@@ -432,6 +465,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     <div className="token-regime-page">
       <TokenRegimeHeader
         data={data}
+        alphaCandidateCount={alphaRes.data?.counts.candidateInDefaultWindow ?? null}
         stateStale={stateStale}
         resuming={!!stateRes.resuming}
         stateFailure={stateFailure}
@@ -451,6 +485,15 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         onQuickAdd={openQuickAddFromRadar}
       />
 
+      <TokenRegimeAlphaControlPanel
+        resource={alphaRes}
+        parentSamplingEnabled={data.samplingEnabled}
+        parentStorageAvailable={data.storageAvailable}
+        onSelectToken={selectToken}
+        onVerifiedQuickAdd={openQuickAddFromAlpha}
+        onExpired={onExpired}
+      />
+
       <TokenRegimeWatchlistPanel
         data={data}
         activeTokenId={activeTokenId}
@@ -458,10 +501,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         savingSampling={savingSampling}
         searchDisabled={searchDisabled}
         addFormOpen={addFormOpen}
-        onToggleAddForm={() => setAddFormOpen(v => !v)}
-        onCloseAddForm={() => { setAddFormOpen(false); setWatchNotice(null); }}
+        onToggleAddForm={() => setAddFormOpen(v => { if (v) setAlphaVerifiedBanner(null); return !v; })}
+        onCloseAddForm={() => { setAddFormOpen(false); setAlphaVerifiedBanner(null); setWatchNotice(null); }}
         watchDraft={watchDraft}
         onChangeWatchDraft={setWatchDraft}
+        alphaVerifiedBanner={alphaVerifiedBanner}
         searching={searching}
         searchResult={searchResult}
         watchSaving={watchSaving}

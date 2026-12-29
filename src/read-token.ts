@@ -22,6 +22,7 @@ export {
   readTokenFundingArbBackfillView,
   readTokenFundingArbDetailView,
   readTokenFundingArbStateView,
+  readTokenTokenRegimeAlphaControlView,
   readTokenTokenRegimeDetailView,
   readTokenTokenRegimeStateView,
 } from './read-projections.ts';
@@ -557,6 +558,7 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // 币种阶段与见顶见底研判（public 范围，touch: false，0 外网请求；/api/token-regime/search 需外网故继续 403）。
   { path: '/api/token-regime/state', scope: 'public', query: [] },
   { path: '/api/token-regime/detail', scope: 'public', query: ['id', 'range', 'interval'] },
+  { path: '/api/token-regime/alpha-control', scope: 'public', query: ['minAgeDays', 'maxAgeDays', 'verdict'] },
   // CrowdSec 本机只读拦截统计（system 范围，仅读本机统计文件，0 外网请求；攻击源 IP 经 address 规则打码）。
   { path: '/api/crowdsec', scope: 'system', query: [] },
   // docs/mcp.md 9：资产账本仅开放实时持仓只读查询（受 TTL、3 路并发与只读权限校验约束）；其余 /api/asset/* 仍 403。

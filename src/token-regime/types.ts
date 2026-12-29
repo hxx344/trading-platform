@@ -431,6 +431,7 @@ export interface TokenRegimeStateView {
     watchedLimit: number;
     highRiskOrSqueezeCount: number;
     alerts24hCount: number;
+    alphaCandidate45_90Count?: number;
   };
   radar: RadarRowView[];
   watchlist: WatchedTokenSummaryView[];

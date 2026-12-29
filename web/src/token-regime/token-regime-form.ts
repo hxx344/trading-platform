@@ -11,6 +11,36 @@ import {
   type TokenRegimeAlertsView,
 } from '../../../src/token-regime/alerts.ts';
 import {
+  ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
+  ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
+  ALPHA_CONTROL_PENETRATION_STATUSES,
+  ALPHA_CONTROL_VERDICTS,
+  ALPHA_CONTROL_WINDOW_STAGES,
+  ALPHA_LISTING_STATUSES,
+  compareAlphaControlRecords,
+  createEmptyAlphaBuckets,
+  createUnknownAlphaSecurity,
+  type AlphaControlBuckets,
+  type AlphaControlCycle,
+  type AlphaControlEvidence,
+  type AlphaControlKrwSummary,
+  type AlphaControlMetaRecord,
+  type AlphaControlPerpSummary,
+  type AlphaControlRecord,
+  type AlphaControlRefreshResult,
+  type AlphaControlSecurity,
+  type AlphaControlStateView,
+  type AlphaControlTier,
+  type AlphaControlUnlockLinkage,
+  type AlphaControlVerdict,
+  type AlphaHolderBucket,
+  type AlphaHolderPreviewItem,
+  type AlphaListingStatus,
+  type AlphaPenetrationStatus,
+  type AlphaSecurityVerdict,
+  type AlphaWindowStage,
+} from '../../../src/token-regime/alpha-control-rules.ts';
+import {
   ADDRESS_TAG_LABELS,
   isSupportedChainId,
   isValidAddressTagType,
@@ -19,6 +49,7 @@ import {
   isValidUnlockCategory,
   normalizeEvmAddress,
   normalizeSymbol,
+  shortHex,
   TOKEN_REGIME_CHAIN_META,
   UNLOCK_CATEGORY_LABELS,
   validBlockscoutUrl,
@@ -33,6 +64,7 @@ import {
   type PerpHistoryInterval,
   type RadarRowView,
   type RadarTag,
+  type SourceHealthItem,
   type TokenChainBinding,
   type TokenRegimeDetailView,
   type TokenRegimePhase,
@@ -41,6 +73,8 @@ import {
 
 export const TOKEN_REGIME_STATE_PATH = '/api/token-regime/state';
 export const TOKEN_REGIME_DETAIL_PATH = '/api/token-regime/detail';
+export const TOKEN_REGIME_ALPHA_CONTROL_PATH = '/api/token-regime/alpha-control';
+export const TOKEN_REGIME_ALPHA_CONTROL_REFRESH_PATH = '/api/token-regime/alpha-control/refresh';
 export const TOKEN_REGIME_SEARCH_PATH = '/api/token-regime/search';
 export const TOKEN_REGIME_REFRESH_PATH = '/api/token-regime/refresh';
 export const TOKEN_REGIME_SAMPLING_PATH = '/api/token-regime/sampling';
@@ -56,6 +90,7 @@ export const TOKEN_REGIME_ALERTS_TEST_PATH = '/api/token-regime/alerts/test';
 
 export const TOKEN_REGIME_POLL_MS = 30_000;
 export const TOKEN_REGIME_DETAIL_POLL_MS = 30_000;
+export const TOKEN_REGIME_ALPHA_CONTROL_POLL_MS = 60_000;
 export const TOKEN_REGIME_ALERTS_POLL_MS = 30_000;
 export const TOKEN_REGIME_READ_TIMEOUT_MS = 12_000;
 export const TOKEN_REGIME_WRITE_TIMEOUT_MS = 15_000;
@@ -422,6 +457,14 @@ export function parseUnlockDraft(
   };
 }
 
+export type TokenRegimeAlertConfigCompat = TokenRegimeAlertConfig & {
+  alphaControlCandidateEnabled?: boolean;
+};
+
+export type TokenRegimeAlertConfigWithAlpha = TokenRegimeAlertConfig & {
+  alphaControlCandidateEnabled: boolean;
+};
+
 export interface TokenRegimeAlertDraft {
   enabled: boolean;
   regimeSwitchEnabled: boolean;
@@ -434,9 +477,10 @@ export interface TokenRegimeAlertDraft {
   fundingCollapseHigh8hPct: string;
   fundingCollapseDrop8hPct: string;
   cooldownMinutes: string;
+  alphaControlCandidateEnabled: boolean;
 }
 
-export function alertConfigToDraft(config: TokenRegimeAlertConfig): TokenRegimeAlertDraft {
+export function alertConfigToDraft(config: TokenRegimeAlertConfigCompat): TokenRegimeAlertDraft {
   return {
     enabled: config.enabled,
     regimeSwitchEnabled: config.regimeSwitchEnabled,
@@ -449,6 +493,7 @@ export function alertConfigToDraft(config: TokenRegimeAlertConfig): TokenRegimeA
     fundingCollapseHigh8hPct: String(config.fundingCollapseHigh8hPct),
     fundingCollapseDrop8hPct: String(config.fundingCollapseDrop8hPct),
     cooldownMinutes: String(config.cooldownMinutes),
+    alphaControlCandidateEnabled: config.alphaControlCandidateEnabled === true,
   };
 }
 
@@ -463,7 +508,7 @@ function parseNullableNum(raw: string, integer = false): number | null | 'invali
 
 export function alertDraftToConfig(
   draft: TokenRegimeAlertDraft,
-): { config: TokenRegimeAlertConfig } | { error: string } {
+): { config: TokenRegimeAlertConfigWithAlpha } | { error: string } {
   const sUsd = parseNullableNum(draft.cexInflowSingleMinUsd, true);
   const hUsd = parseNullableNum(draft.cexInflow1hNetMinUsd, true);
   const oi1 = parseNullableNum(draft.oiDrop1hPct);
@@ -474,8 +519,9 @@ export function alertDraftToConfig(
   if (sUsd === 'invalid' || hUsd === 'invalid' || oi1 === 'invalid' || oi4 === 'invalid' || fh === 'invalid' || fh === null || fd === 'invalid' || fd === null || cd === 'invalid' || cd === null) {
     return { error: '请检查数值门槛输入格式' };
   }
+  const alphaEnabled = draft.alphaControlCandidateEnabled === true;
   try {
-    const config = parseTokenRegimeAlertConfig({
+    const parsed = parseTokenRegimeAlertConfig({
       enabled: draft.enabled,
       regimeSwitchEnabled: draft.regimeSwitchEnabled,
       watchRegimes: draft.watchRegimes,
@@ -487,25 +533,28 @@ export function alertDraftToConfig(
       fundingCollapseHigh8hPct: fh,
       fundingCollapseDrop8hPct: fd,
       cooldownMinutes: cd,
-    });
-    return { config };
+      alphaControlCandidateEnabled: alphaEnabled,
+    }, { allowUnknown: true });
+    return { config: { ...parsed, alphaControlCandidateEnabled: alphaEnabled } };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-export function alertDraftDirty(draft: TokenRegimeAlertDraft, base: TokenRegimeAlertConfig): boolean {
+export function alertDraftDirty(draft: TokenRegimeAlertDraft, base: TokenRegimeAlertConfigCompat): boolean {
   const baseDraft = alertConfigToDraft(base);
   return JSON.stringify({ ...draft, watchRegimes: [...draft.watchRegimes].sort() })
     !== JSON.stringify({ ...baseDraft, watchRegimes: [...baseDraft.watchRegimes].sort() });
 }
 
-export function alertKindLabel(kind: TokenRegimeAlertKind): string {
+export function alertKindLabel(kind: TokenRegimeAlertKind | string): string {
   switch (kind) {
     case 'regime_switch': return '阶段切换';
     case 'cex_inflow_large': return '大额充所';
     case 'oi_sharp_drop': return 'OI 骤降';
     case 'funding_collapse': return '费率坍塌';
+    case 'alpha_control_candidate': return 'Alpha 高控盘候选';
+    default: return kind;
   }
 }
 
@@ -877,12 +926,867 @@ export function transferFlowBadge(tx: OnchainTransferRecord): { text: string; to
   return { text: '链上大额', tone: 'muted' };
 }
 
+// ==================== Binance Alpha 45–90 天高控盘追踪纯函数 ====================
+
+export const ALPHA_AGE_PRESETS = ['45_90', '30_120', '0_45', '90_180', 'all', 'custom'] as const;
+export type AlphaAgePreset = (typeof ALPHA_AGE_PRESETS)[number];
+
+export const ALPHA_AGE_PRESET_SPECS: ReadonlyArray<{
+  key: Exclude<AlphaAgePreset, 'custom'>;
+  label: string;
+  minAgeDays: number | null;
+  maxAgeDays: number | null;
+}> = [
+  { key: '45_90', label: '45–90天 (默认)', minAgeDays: ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS, maxAgeDays: ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS },
+  { key: '30_120', label: '30–120天', minAgeDays: 30, maxAgeDays: 120 },
+  { key: '0_45', label: '0–45天', minAgeDays: 0, maxAgeDays: 45 },
+  { key: '90_180', label: '90–180天', minAgeDays: 90, maxAgeDays: 180 },
+  { key: 'all', label: '全部追踪', minAgeDays: null, maxAgeDays: null },
+];
+
+export const ALPHA_VERDICT_FILTERS = ['candidate', 'watch', 'rejected', 'all'] as const;
+export type AlphaVerdictFilter = (typeof ALPHA_VERDICT_FILTERS)[number];
+
+export const ALPHA_WINDOW_STAGE_FILTERS = ['all', 'window_b', 'window_a_perp', 'window_a_alpha_only'] as const;
+export type AlphaWindowStageFilter = (typeof ALPHA_WINDOW_STAGE_FILTERS)[number];
+
+export interface AlphaControlFilterOptions {
+  agePreset: AlphaAgePreset;
+  minAgeDays: string;
+  maxAgeDays: string;
+  verdict: AlphaVerdictFilter;
+  windowStage: AlphaWindowStageFilter;
+  preTgeOnly: boolean;
+  query: string;
+}
+
+export interface AlphaControlFilterResult {
+  windowItems: AlphaControlRecord[];
+  items: AlphaControlRecord[];
+  counts: {
+    candidate: number;
+    watch: number;
+    rejected: number;
+    all: number;
+  };
+  effectiveMinAgeDays: number | null;
+  effectiveMaxAgeDays: number | null;
+  rangeInvalid: boolean;
+}
+
+const ALPHA_HOLDER_BUCKETS: ReadonlySet<string> = new Set<AlphaHolderBucket>([
+  'burn',
+  'hard_lock_contract',
+  'controlled_eoa',
+  'korean_cex',
+  'bridge_suspected',
+  'global_cex_custody',
+  'dex_lp',
+  'unclassified',
+]);
+
+const ALPHA_SECURITY_VERDICTS: ReadonlySet<string> = new Set<AlphaSecurityVerdict>([
+  'CLEAN',
+  'CAUTION',
+  'CRITICAL_TRAP',
+  'UNKNOWN',
+]);
+
+const ALPHA_VERDICT_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_VERDICTS);
+const ALPHA_WINDOW_STAGE_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_WINDOW_STAGES);
+const ALPHA_PENETRATION_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_PENETRATION_STATUSES);
+const ALPHA_LISTING_STATUS_SET: ReadonlySet<string> = new Set(ALPHA_LISTING_STATUSES);
+
+function asRecordObj(raw: unknown): Record<string, unknown> | null {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+}
+
+function finiteOrNull(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+function finiteOr(raw: unknown, fallback: number): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+}
+
+function boolOrNull(raw: unknown): boolean | null {
+  return typeof raw === 'boolean' ? raw : null;
+}
+
+function strOrNull(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function strArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === 'string');
+}
+
+function normalizeHolderPreview(raw: unknown): AlphaHolderPreviewItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AlphaHolderPreviewItem[] = [];
+  for (const item of raw) {
+    const obj = asRecordObj(item);
+    if (!obj) continue;
+    const address = typeof obj.address === 'string' ? obj.address.trim() : '';
+    const shortAddress = strOrNull(obj.shortAddress)
+      ?? strOrNull(obj.holderShort)
+      ?? (address ? shortHex(address) : '—');
+    const pct = finiteOr(obj.pct, 0);
+    const rawPct = finiteOr(obj.rawPct, pct);
+    const bucket = typeof obj.bucket === 'string' && ALPHA_HOLDER_BUCKETS.has(obj.bucket)
+      ? obj.bucket as AlphaHolderBucket
+      : 'unclassified';
+    out.push({
+      address,
+      shortAddress,
+      pct,
+      rawPct,
+      bucket,
+      isContract: boolOrNull(obj.isContract),
+      nonce: finiteOrNull(obj.nonce),
+      label: strOrNull(obj.label),
+      fundingSource: strOrNull(obj.fundingSource),
+      ...(obj.isSyncRoundZeroNonceCluster === true ? { isSyncRoundZeroNonceCluster: true } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeAlphaBuckets(raw: unknown, fallbackStatus: AlphaPenetrationStatus): AlphaControlBuckets {
+  const base = createEmptyAlphaBuckets(fallbackStatus, 'none', null);
+  const obj = asRecordObj(raw);
+  if (!obj) return base;
+  const status = typeof obj.penetrationStatus === 'string' && ALPHA_PENETRATION_SET.has(obj.penetrationStatus)
+    ? obj.penetrationStatus as AlphaPenetrationStatus
+    : fallbackStatus;
+  const source = obj.source === 'okx_web3_rpc' || obj.source === 'okx_web3' || obj.source === 'goplus_fallback' || obj.source === 'none'
+    ? obj.source
+    : base.source;
+  return {
+    penetrationStatus: status,
+    source,
+    holderCount: finiteOrNull(obj.holderCount),
+    rowsAnalyzed: finiteOr(obj.rowsAnalyzed, 0),
+    rpcVerifiedCount: finiteOr(obj.rpcVerifiedCount, 0),
+    burnPct: finiteOr(obj.burnPct, 0),
+    dataAnomalous: obj.dataAnomalous === true,
+    top10LivePct: finiteOrNull(obj.top10LivePct),
+    top20LivePct: finiteOrNull(obj.top20LivePct),
+    top50LivePct: finiteOrNull(obj.top50LivePct),
+    top100LivePct: finiteOrNull(obj.top100LivePct),
+    hardLockContractPct: finiteOrNull(obj.hardLockContractPct),
+    controlledEoaPct: finiteOrNull(obj.controlledEoaPct),
+    zeroNonceEoaPct: finiteOrNull(obj.zeroNonceEoaPct),
+    syncRoundZeroNonceClusterPct: finiteOrNull(obj.syncRoundZeroNonceClusterPct),
+    syncRoundZeroNonceClusterCount: finiteOr(obj.syncRoundZeroNonceClusterCount, 0),
+    koreanCexPct: finiteOrNull(obj.koreanCexPct),
+    bridgeSuspectedPct: finiteOrNull(obj.bridgeSuspectedPct),
+    globalCexCustodyPct: finiteOrNull(obj.globalCexCustodyPct),
+    retailGlobalCexPct: finiteOrNull(obj.retailGlobalCexPct),
+    nonRetailGlobalCexPct: finiteOrNull(obj.nonRetailGlobalCexPct),
+    dexLpPct: finiteOrNull(obj.dexLpPct),
+    tailOutsideTop50Pct: finiteOrNull(obj.tailOutsideTop50Pct),
+    retailOnchainAndDexPct: finiteOrNull(obj.retailOnchainAndDexPct),
+    unclassifiedTop50Pct: finiteOrNull(obj.unclassifiedTop50Pct),
+    effectiveControlMinPct: finiteOrNull(obj.effectiveControlMinPct),
+    effectiveControlMaxPct: finiteOrNull(obj.effectiveControlMaxPct),
+    trueFloatMinPct: finiteOrNull(obj.trueFloatMinPct),
+    trueFloatMaxPct: finiteOrNull(obj.trueFloatMaxPct),
+    trueFloatMinUsd: finiteOrNull(obj.trueFloatMinUsd),
+    trueFloatMaxUsd: finiteOrNull(obj.trueFloatMaxUsd),
+    hiddenKoreanColdWalletSuspected: obj.hiddenKoreanColdWalletSuspected === true,
+    t2BareEoaRisk: obj.t2BareEoaRisk === true,
+  };
+}
+
+function normalizeAlphaSecurity(raw: unknown): AlphaControlSecurity {
+  const base = createUnknownAlphaSecurity();
+  const obj = asRecordObj(raw);
+  if (!obj) return base;
+  const verdict = typeof obj.verdict === 'string' && ALPHA_SECURITY_VERDICTS.has(obj.verdict)
+    ? obj.verdict as AlphaSecurityVerdict
+    : 'UNKNOWN';
+  const source = obj.source === 'goplus_evm' || obj.source === 'goplus_solana' || obj.source === 'goplus_sui' || obj.source === 'none'
+    ? obj.source
+    : 'none';
+  return {
+    verdict,
+    supported: obj.supported === true,
+    source,
+    isMintable: boolOrNull(obj.isMintable),
+    isHoneypot: boolOrNull(obj.isHoneypot),
+    canTakeBackOwnership: boolOrNull(obj.canTakeBackOwnership),
+    transferPausable: boolOrNull(obj.transferPausable),
+    isBlacklisted: boolOrNull(obj.isBlacklisted),
+    selfdestruct: boolOrNull(obj.selfdestruct),
+    slippageModifiable: boolOrNull(obj.slippageModifiable),
+    isProxy: boolOrNull(obj.isProxy),
+    isOpenSource: boolOrNull(obj.isOpenSource),
+    buyTaxPct: finiteOrNull(obj.buyTaxPct),
+    sellTaxPct: finiteOrNull(obj.sellTaxPct),
+    transferTaxPct: finiteOrNull(obj.transferTaxPct),
+    holderCount: finiteOrNull(obj.holderCount),
+    criticalReasons: strArray(obj.criticalReasons),
+    cautionReasons: strArray(obj.cautionReasons),
+    checkedAt: finiteOrNull(obj.checkedAt),
+  };
+}
+
+function normalizeAlphaPerp(raw: unknown, fallbackStage: AlphaWindowStage): AlphaControlPerpSummary {
+  const obj = asRecordObj(raw);
+  const windowStage = obj && typeof obj.windowStage === 'string' && ALPHA_WINDOW_STAGE_SET.has(obj.windowStage)
+    ? obj.windowStage as AlphaWindowStage
+    : fallbackStage;
+  const venueQuotes = Array.isArray(obj?.venueQuotes)
+    ? obj.venueQuotes
+        .map(v => asRecordObj(v))
+        .filter((v): v is Record<string, unknown> => v !== null)
+        .map(v => ({
+          venue: strOrNull(v.venue) ?? 'unknown',
+          symbol: strOrNull(v.symbol) ?? '',
+          price: finiteOrNull(v.price),
+          oiUsd: finiteOrNull(v.oiUsd),
+          volume24hUsd: finiteOrNull(v.volume24hUsd),
+          fundingRate8h: finiteOrNull(v.fundingRate8h),
+          fundingIntervalHours: finiteOrNull(v.fundingIntervalHours),
+          compressed1h: v.compressed1h === true,
+        }))
+    : [];
+  return {
+    windowStage,
+    hasBinancePerp: obj?.hasBinancePerp === true || windowStage === 'window_b',
+    perpVenues: strArray(obj?.perpVenues),
+    totalOiUsd: finiteOr(obj?.totalOiUsd, 0),
+    totalPerpVol24hUsd: finiteOr(obj?.totalPerpVol24hUsd, 0),
+    oiToMcPct: finiteOrNull(obj?.oiToMcPct),
+    oiToFdvPct: finiteOrNull(obj?.oiToFdvPct),
+    minFunding8h: finiteOrNull(obj?.minFunding8h),
+    maxFunding8h: finiteOrNull(obj?.maxFunding8h),
+    compressed1hVenues: strArray(obj?.compressed1hVenues),
+    perpCollisionIgnored: obj?.perpCollisionIgnored === true,
+    gateInDelisting: obj?.gateInDelisting === true,
+    venueQuotes,
+  };
+}
+
+function normalizeAlphaKrw(raw: unknown): AlphaControlKrwSummary {
+  const obj = asRecordObj(raw);
+  const venues = Array.isArray(obj?.venues)
+    ? obj.venues
+        .map(v => asRecordObj(v))
+        .filter((v): v is Record<string, unknown> => v !== null && (v.venue === 'upbit' || v.venue === 'bithumb'))
+        .map(v => ({
+          venue: v.venue as 'upbit' | 'bithumb',
+          priceUsd: finiteOrNull(v.priceUsd),
+          volume24hUsd: finiteOr(v.volume24hUsd, 0),
+          warning: v.warning === true,
+        }))
+    : [];
+  return {
+    krwSpotVol24hUsd: finiteOr(obj?.krwSpotVol24hUsd, 0),
+    krwSpotSharePct: finiteOrNull(obj?.krwSpotSharePct),
+    krwTotalVolSharePct: finiteOrNull(obj?.krwTotalVolSharePct),
+    krwPremiumPct: finiteOrNull(obj?.krwPremiumPct),
+    upbitWarning: obj?.upbitWarning === true,
+    krwCollisionIgnored: obj?.krwCollisionIgnored === true,
+    venues,
+  };
+}
+
+function normalizeAlphaCycle(raw: unknown): AlphaControlCycle | null {
+  const obj = asRecordObj(raw);
+  if (!obj) return null;
+  return {
+    source: strOrNull(obj.source),
+    days: finiteOr(obj.days, 0),
+    firstDate: strOrNull(obj.firstDate),
+    ath: finiteOrNull(obj.ath),
+    athDate: strOrNull(obj.athDate),
+    atl: finiteOrNull(obj.atl),
+    atlDate: strOrNull(obj.atlDate),
+    rawMaxPumpX: finiteOrNull(obj.rawMaxPumpX),
+    cleanMaxPumpX: finiteOrNull(obj.cleanMaxPumpX),
+    closeMaxPumpX: finiteOrNull(obj.closeMaxPumpX),
+    closeLowDate: strOrNull(obj.closeLowDate),
+    closeHighDate: strOrNull(obj.closeHighDate),
+    runupFrom180dLowX: finiteOrNull(obj.runupFrom180dLowX),
+    athDrawdownPct: finiteOrNull(obj.athDrawdownPct),
+    pricePos30dPct: finiteOrNull(obj.pricePos30dPct),
+    volRatio7dToPeakPct: finiteOrNull(obj.volRatio7dToPeakPct),
+    isGraveyard: obj.isGraveyard === true,
+    isExtended180d: obj.isExtended180d === true,
+    isSuffocatedWashout: obj.isSuffocatedWashout === true,
+  };
+}
+
+function normalizeAlphaUnlockLinkage(raw: unknown, fallbackWatchedId: string | null): AlphaControlUnlockLinkage {
+  const obj = asRecordObj(raw);
+  return {
+    watchedTokenId: strOrNull(obj?.watchedTokenId) ?? fallbackWatchedId,
+    externalReal30dPct: finiteOrNull(obj?.externalReal30dPct),
+    externalReal90dPct: finiteOrNull(obj?.externalReal90dPct),
+    externalReal90dTokens: finiteOr(obj?.externalReal90dTokens, 0),
+    nominal90dTokens: finiteOr(obj?.nominal90dTokens, 0),
+    nextRealUnlockAt: finiteOrNull(obj?.nextRealUnlockAt),
+  };
+}
+
+function normalizeAlphaEvidences(raw: unknown): AlphaControlEvidence[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AlphaControlEvidence[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const obj = asRecordObj(raw[i]);
+    if (!obj || typeof obj.summary !== 'string') continue;
+    const dim = obj.dimension;
+    const dimension: AlphaControlEvidence['dimension'] =
+      dim === 'discovery' || dim === 'control' || dim === 'security' || dim === 'perp'
+      || dim === 'krw' || dim === 'cycle' || dim === 'unlock'
+        ? dim
+        : 'control';
+    const st = obj.stance;
+    const stance: AlphaControlEvidence['stance'] =
+      st === 'supporting' || st === 'conflicting' || st === 'veto' || st === 'neutral'
+        ? st
+        : 'neutral';
+    out.push({
+      id: strOrNull(obj.id) ?? `ev-${i}`,
+      dimension,
+      stance,
+      summary: obj.summary,
+      measuredAt: finiteOr(obj.measuredAt, 0),
+    });
+  }
+  return out;
+}
+
+function normalizeAlphaRecord(raw: unknown): AlphaControlRecord | null {
+  const obj = asRecordObj(raw);
+  if (!obj) return null;
+  const alphaKey = strOrNull(obj.alphaKey);
+  const symbol = strOrNull(obj.symbol);
+  if (!alphaKey || !symbol) return null;
+
+  const verdict: AlphaControlVerdict = typeof obj.verdict === 'string' && ALPHA_VERDICT_SET.has(obj.verdict)
+    ? obj.verdict as AlphaControlVerdict
+    : 'watch';
+  const tier: AlphaControlTier = obj.tier === 'btw_micro' || obj.tier === 'strong_swing' ? obj.tier : null;
+  const windowStage: AlphaWindowStage = typeof obj.windowStage === 'string' && ALPHA_WINDOW_STAGE_SET.has(obj.windowStage)
+    ? obj.windowStage as AlphaWindowStage
+    : 'window_a_alpha_only';
+  const penetrationStatus: AlphaPenetrationStatus =
+    typeof obj.penetrationStatus === 'string' && ALPHA_PENETRATION_SET.has(obj.penetrationStatus)
+      ? obj.penetrationStatus as AlphaPenetrationStatus
+      : 'unpenetrated';
+  const alphaStatus: AlphaListingStatus =
+    typeof obj.alphaStatus === 'string' && ALPHA_LISTING_STATUS_SET.has(obj.alphaStatus)
+      ? obj.alphaStatus as AlphaListingStatus
+      : 'ACTIVE';
+
+  const contractAddress = strOrNull(obj.contractAddress);
+  const contractShort = strOrNull(obj.contractShort) ?? (contractAddress ? shortHex(contractAddress) : null);
+  const evmChainId = isSupportedChainId(obj.evmChainId) ? obj.evmChainId : null;
+  const watchedTokenId = strOrNull(obj.watchedTokenId);
+  const buckets = normalizeAlphaBuckets(obj.buckets, penetrationStatus);
+  const perp = normalizeAlphaPerp(obj.perp, windowStage);
+  const evidences = normalizeAlphaEvidences(obj.evidences);
+  const primaryEvidence = strOrNull(obj.primaryEvidence) ?? evidences[0]?.summary ?? '等待深扫取证';
+  const ageDays = finiteOrNull(obj.ageDays);
+  const inDefaultWindow = typeof obj.inDefaultWindow === 'boolean'
+    ? obj.inDefaultWindow
+    : (ageDays !== null && ageDays >= ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS && ageDays <= ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS);
+
+  return {
+    alphaKey,
+    alphaId: strOrNull(obj.alphaId),
+    symbol,
+    name: strOrNull(obj.name) ?? symbol,
+    chainNorm: strOrNull(obj.chainNorm) ?? 'unknown',
+    chainIdRaw: strOrNull(obj.chainIdRaw) ?? '',
+    evmChainId,
+    contractAddress,
+    contractShort,
+    decimals: finiteOrNull(obj.decimals),
+    listingTime: finiteOrNull(obj.listingTime),
+    ageDays,
+    inDefaultWindow,
+    onlineTge: obj.onlineTge === true,
+    onlineAirdrop: obj.onlineAirdrop === true,
+    alphaStatus,
+    listingCex: obj.listingCex === true,
+    cexCoinName: strOrNull(obj.cexCoinName),
+    hasPriceMatchedBnSpot: obj.hasPriceMatchedBnSpot === true,
+    bnTags: strArray(obj.bnTags),
+
+    priceUsd: finiteOrNull(obj.priceUsd),
+    marketCapUsd: finiteOrNull(obj.marketCapUsd),
+    fdvUsd: finiteOrNull(obj.fdvUsd),
+    circulatingSupply: finiteOrNull(obj.circulatingSupply),
+    totalSupply: finiteOrNull(obj.totalSupply),
+    alphaLiquidityUsd: finiteOrNull(obj.alphaLiquidityUsd),
+    alphaVolume24hUsd: finiteOrNull(obj.alphaVolume24hUsd),
+    dexLiquidityUsd: finiteOrNull(obj.dexLiquidityUsd),
+    dexVolume24hUsd: finiteOrNull(obj.dexVolume24hUsd),
+    dexTurnoverToLiq24h: finiteOrNull(obj.dexTurnoverToLiq24h),
+    totalSpotVol24hUsd: finiteOr(obj.totalSpotVol24hUsd, 0),
+    totalVol24hUsd: finiteOr(obj.totalVol24hUsd, 0),
+    holdersCount: finiteOrNull(obj.holdersCount),
+
+    verdict,
+    tier,
+    windowStage: perp.windowStage,
+    penetrationStatus: buckets.penetrationStatus,
+    vetoCodes: strArray(obj.vetoCodes) as AlphaControlRecord['vetoCodes'],
+    failedGates: strArray(obj.failedGates) as AlphaControlRecord['failedGates'],
+    effectiveControlMinPct: finiteOrNull(obj.effectiveControlMinPct) ?? buckets.effectiveControlMinPct,
+    effectiveControlMaxPct: finiteOrNull(obj.effectiveControlMaxPct) ?? buckets.effectiveControlMaxPct,
+    trueFloatMinUsd: finiteOrNull(obj.trueFloatMinUsd) ?? buckets.trueFloatMinUsd,
+    trueFloatMaxUsd: finiteOrNull(obj.trueFloatMaxUsd) ?? buckets.trueFloatMaxUsd,
+
+    buckets,
+    security: normalizeAlphaSecurity(obj.security),
+    perp,
+    krw: normalizeAlphaKrw(obj.krw),
+    cycle: normalizeAlphaCycle(obj.cycle),
+    unlockLinkage: normalizeAlphaUnlockLinkage(obj.unlockLinkage, watchedTokenId),
+    topHoldersPreview: normalizeHolderPreview(obj.topHoldersPreview),
+
+    primaryEvidence,
+    evidences,
+
+    watchedTokenId,
+    discoveredAt: finiteOr(obj.discoveredAt, 0),
+    deepScannedAt: finiteOrNull(obj.deepScannedAt),
+    updatedAt: finiteOr(obj.updatedAt, 0),
+  };
+}
+
+function normalizeSourceHealth(raw: unknown): SourceHealthItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SourceHealthItem[] = [];
+  for (const item of raw) {
+    const obj = asRecordObj(item);
+    if (!obj || typeof obj.key !== 'string') continue;
+    out.push({
+      key: obj.key,
+      label: strOrNull(obj.label) ?? obj.key,
+      ok: obj.ok !== false,
+      degraded: obj.degraded === true,
+      at: finiteOrNull(obj.at),
+      cooldownUntil: finiteOrNull(obj.cooldownUntil),
+      detail: typeof obj.detail === 'string' ? obj.detail : '',
+      error: strOrNull(obj.error),
+    });
+  }
+  return out;
+}
+
+/**
+ * 解析并容错归一 GET /api/token-regime/alpha-control 响应。
+ * 兼容会话完整响应与只读令牌脱敏投影（contractAddress 缺失仅留 contractShort、holderShort 替代 address）。
+ */
+export function parseAlphaControlState(raw: unknown): AlphaControlStateView {
+  const obj = asRecordObj(raw);
+  if (!obj) throw new Error('Alpha 高控盘追踪响应无效');
+  if (typeof obj.samplingEnabled !== 'boolean') throw new Error('Alpha 高控盘追踪响应缺少采样状态');
+  if (!Array.isArray(obj.items)) throw new Error('Alpha 高控盘追踪响应缺少 items 列表');
+
+  const items: AlphaControlRecord[] = [];
+  for (const item of obj.items) {
+    const parsed = normalizeAlphaRecord(item);
+    if (parsed) items.push(parsed);
+  }
+
+  const defWinObj = asRecordObj(obj.defaultWindow);
+  const defaultWindow = {
+    minAgeDays: finiteOr(defWinObj?.minAgeDays, ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS),
+    maxAgeDays: finiteOr(defWinObj?.maxAgeDays, ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS),
+  };
+
+  const sources = normalizeSourceHealth(obj.sources);
+  const metaObj = asRecordObj(obj.meta);
+  const meta: AlphaControlMetaRecord = {
+    lastDiscoveryAt: finiteOrNull(metaObj?.lastDiscoveryAt),
+    lastDeepScanAt: finiteOrNull(metaObj?.lastDeepScanAt),
+    universeTotal: finiteOr(metaObj?.universeTotal, items.length),
+    inWindow45_90Count: finiteOr(metaObj?.inWindow45_90Count, items.filter(i => i.inDefaultWindow).length),
+    sources: normalizeSourceHealth(metaObj?.sources ?? sources),
+    updatedAt: finiteOr(metaObj?.updatedAt, finiteOr(obj.generatedAt, 0)),
+    ...(finiteOrNull(metaObj?.trackedCount) !== null ? { trackedCount: finiteOr(metaObj?.trackedCount, items.length) } : {}),
+    ...(finiteOrNull(metaObj?.deepScannedCount) !== null ? { deepScannedCount: finiteOr(metaObj?.deepScannedCount, 0) } : {}),
+    ...(finiteOrNull(metaObj?.pendingDeepScanCount) !== null ? { pendingDeepScanCount: finiteOr(metaObj?.pendingDeepScanCount, 0) } : {}),
+  };
+
+  const countsObj = asRecordObj(obj.counts);
+  const counts = {
+    total: finiteOr(countsObj?.total, items.length),
+    inDefaultWindow: finiteOr(countsObj?.inDefaultWindow, items.filter(i => i.inDefaultWindow).length),
+    candidate: finiteOr(countsObj?.candidate, items.filter(i => i.verdict === 'candidate').length),
+    candidateInDefaultWindow: finiteOr(
+      countsObj?.candidateInDefaultWindow,
+      items.filter(i => i.verdict === 'candidate' && i.inDefaultWindow).length,
+    ),
+    watch: finiteOr(countsObj?.watch, items.filter(i => i.verdict === 'watch').length),
+    rejected: finiteOr(countsObj?.rejected, items.filter(i => i.verdict === 'rejected').length),
+  };
+
+  return {
+    generatedAt: finiteOr(obj.generatedAt, 0),
+    samplingEnabled: obj.samplingEnabled,
+    storageAvailable: obj.storageAvailable !== false,
+    storageError: strOrNull(obj.storageError),
+    defaultWindow,
+    meta,
+    sources,
+    counts,
+    items,
+  };
+}
+
+/** 判定当前 Alpha 状态是否来自只读令牌短地址投影（contractAddress 被脱敏省略而保留 contractShort）。 */
+export function isAlphaControlReadOnlyProjection(view: AlphaControlStateView): boolean {
+  for (const item of view.items) {
+    if (item.contractAddress === null && item.contractShort !== null) return true;
+    for (const holder of item.topHoldersPreview) {
+      if (holder.address === '' && holder.shortAddress !== '—') return true;
+    }
+  }
+  return false;
+}
+
+export function resolveAlphaAgeRange(
+  agePreset: AlphaAgePreset,
+  minAgeDaysInput: string,
+  maxAgeDaysInput: string,
+): { minAgeDays: number | null; maxAgeDays: number | null; invalid: boolean } {
+  if (agePreset !== 'custom') {
+    const spec = ALPHA_AGE_PRESET_SPECS.find(s => s.key === agePreset) ?? ALPHA_AGE_PRESET_SPECS[0]!;
+    return { minAgeDays: spec.minAgeDays, maxAgeDays: spec.maxAgeDays, invalid: false };
+  }
+  const parseBound = (raw: string): number | null | 'invalid' => {
+    const t = raw.trim();
+    if (t === '') return null;
+    const n = Number(t);
+    if (!Number.isFinite(n) || n < 0 || n > 3650) return 'invalid';
+    return n;
+  };
+  const minVal = parseBound(minAgeDaysInput);
+  const maxVal = parseBound(maxAgeDaysInput);
+  if (minVal === 'invalid' || maxVal === 'invalid') {
+    return { minAgeDays: null, maxAgeDays: null, invalid: true };
+  }
+  if (minVal !== null && maxVal !== null && minVal > maxVal) {
+    return { minAgeDays: minVal, maxAgeDays: maxVal, invalid: true };
+  }
+  return { minAgeDays: minVal, maxAgeDays: maxVal, invalid: false };
+}
+
+/**
+ * 按上线天数窗口、永续窗口、Pre-TGE、币种搜索与三栏裁决过滤 Alpha 高控盘追踪列表，
+ * 并按零黑盒分数的确定性比较器 compareAlphaControlRecords 排序。
+ */
+export function filterAlphaControlItems(
+  rows: readonly AlphaControlRecord[],
+  opts: AlphaControlFilterOptions,
+): AlphaControlFilterResult {
+  const { minAgeDays, maxAgeDays, invalid } = resolveAlphaAgeRange(opts.agePreset, opts.minAgeDays, opts.maxAgeDays);
+  if (invalid) {
+    return {
+      windowItems: [],
+      items: [],
+      counts: { candidate: 0, watch: 0, rejected: 0, all: 0 },
+      effectiveMinAgeDays: minAgeDays,
+      effectiveMaxAgeDays: maxAgeDays,
+      rangeInvalid: true,
+    };
+  }
+
+  const q = opts.query.trim().toLowerCase();
+  const hasQ = q.length > 0;
+  const hasAgeBound = minAgeDays !== null || maxAgeDays !== null;
+
+  const windowItems: AlphaControlRecord[] = [];
+  let candidate = 0;
+  let watch = 0;
+  let rejected = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (hasAgeBound) {
+      if (row.ageDays === null || !Number.isFinite(row.ageDays)) continue;
+      if (minAgeDays !== null && row.ageDays < minAgeDays) continue;
+      if (maxAgeDays !== null && row.ageDays > maxAgeDays) continue;
+    }
+    if (opts.windowStage !== 'all' && row.windowStage !== opts.windowStage) continue;
+    if (opts.preTgeOnly && !row.onlineTge) continue;
+    if (hasQ) {
+      const hit = row.symbol.toLowerCase().includes(q)
+        || row.name.toLowerCase().includes(q)
+        || row.chainNorm.toLowerCase().includes(q)
+        || (row.contractShort !== null && row.contractShort.toLowerCase().includes(q))
+        || (row.contractAddress !== null && row.contractAddress.toLowerCase().includes(q));
+      if (!hit) continue;
+    }
+    windowItems.push(row);
+    if (row.verdict === 'candidate') candidate++;
+    else if (row.verdict === 'watch') watch++;
+    else rejected++;
+  }
+
+  const verdictMatched = opts.verdict === 'all'
+    ? [...windowItems]
+    : windowItems.filter(row => row.verdict === opts.verdict);
+  verdictMatched.sort(compareAlphaControlRecords);
+
+  return {
+    windowItems,
+    items: verdictMatched,
+    counts: { candidate, watch, rejected, all: windowItems.length },
+    effectiveMinAgeDays: minAgeDays,
+    effectiveMaxAgeDays: maxAgeDays,
+    rangeInvalid: false,
+  };
+}
+
+export interface AlphaWatchlistDraftResult {
+  draft: WatchlistDraft;
+  mode: 'verified_evm' | 'perp_only';
+  skipDexSearch: boolean;
+  bannerTone: 'success' | 'info';
+  bannerText: string;
+}
+
+function resolveSupportedEvmChainId(row: AlphaControlRecord): TokenRegimeChainId | null {
+  if (row.chainNorm === 'ethereum') return 1;
+  if (row.chainNorm === 'bsc') return 56;
+  if (row.chainNorm === 'base') return 8453;
+  if (row.evmChainId !== null && isSupportedChainId(row.evmChainId)) return row.evmChainId;
+  return null;
+}
+
+/**
+ * 将 Alpha 高控盘追踪行安全转换为深度观察池草稿：
+ * - ETH/BSC/Base 且具备有效 0x 合约地址：预填官方合约并跳过 DexScreener 模糊搜索（防同名假币）；
+ * - 非 ETH/BSC/Base 链或无完整 EVM 合约：清空 EVM 合约字段并明示纯衍生品模式入池；
+ * - 始终交由用户人工核对后点击「确认加入观察池」。
+ */
+export function alphaRowToWatchlistDraft(row: AlphaControlRecord): AlphaWatchlistDraftResult {
+  const symbol = normalizeSymbol(row.symbol);
+  const displayName = (row.name || symbol).trim().slice(0, 48);
+  const totalSupply = typeof row.totalSupply === 'number' && Number.isFinite(row.totalSupply) && row.totalSupply > 0 && row.totalSupply <= 1e18
+    ? String(row.totalSupply)
+    : '';
+  const ageText = fmtAlphaAgeDays(row.ageDays);
+  const ctrlText = fmtAlphaControlRange(row.effectiveControlMinPct, row.effectiveControlMaxPct, row.penetrationStatus);
+  const floatText = fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus);
+
+  const supportedChainId = resolveSupportedEvmChainId(row);
+  const hasValidEvmContract = supportedChainId !== null
+    && typeof row.contractAddress === 'string'
+    && isValidEvmAddress(row.contractAddress);
+
+  if (hasValidEvmContract) {
+    const normalizedAddr = normalizeEvmAddress(row.contractAddress!);
+    const decimals = typeof row.decimals === 'number' && Number.isInteger(row.decimals) && row.decimals >= 0 && row.decimals <= 36
+      ? String(row.decimals)
+      : '18';
+    const notes = `Alpha 核验入池(${alphaChainLabel(row.chainNorm)}, ${ageText}, 控盘 ${ctrlText}, 游离 ${floatText})`.slice(0, 200);
+    const goPlusChecked = row.security.verdict === 'CLEAN' || row.security.verdict === 'CAUTION';
+    return {
+      draft: {
+        ...EMPTY_WATCHLIST_DRAFT,
+        symbol,
+        displayName,
+        totalSupply,
+        notes,
+        chainId: String(supportedChainId),
+        tokenAddress: normalizedAddr,
+        decimals,
+      },
+      mode: 'verified_evm',
+      skipDexSearch: true,
+      bannerTone: 'success',
+      bannerText: goPlusChecked
+        ? '合约来自 Binance Alpha 官方列表并已完成 GoPlus/价格校验（已跳过 DexScreener 模糊搜索防同名假币），请人工核对后点击确认加入。'
+        : '合约来自 Binance Alpha 官方列表（已跳过 DexScreener 模糊搜索防同名假币；GoPlus 安全待复核），请人工核对后点击确认加入。',
+    };
+  }
+
+  const shortAddr = row.contractShort ?? (row.contractAddress ? shortHex(row.contractAddress) : null);
+  const notes = `Alpha 原链 ${alphaChainLabel(row.chainNorm)}${shortAddr ? `(${shortAddr})` : ''}，纯衍生品模式入池(${ageText}, 控盘 ${ctrlText})`.slice(0, 200);
+  return {
+    draft: {
+      ...EMPTY_WATCHLIST_DRAFT,
+      symbol,
+      displayName,
+      totalSupply,
+      notes,
+      chainId: '1',
+      tokenAddress: '',
+      decimals: '18',
+    },
+    mode: 'perp_only',
+    skipDexSearch: true,
+    bannerTone: 'info',
+    bannerText: `当前标的原始链为 ${alphaChainLabel(row.chainNorm)}${shortAddr ? `（${shortAddr}）` : ''}，已清空 EVM 合约字段，暂以纯衍生品模式加入深度观察池，请人工核对后点击确认加入。`,
+  };
+}
+
+export function buildAlphaControlRefreshBody(
+  options?: { alphaKey?: string | null; requestId?: string | null },
+): { alphaKey?: string; requestId?: string } {
+  const body: { alphaKey?: string; requestId?: string } = {};
+  const alphaKey = typeof options?.alphaKey === 'string' ? options.alphaKey.trim() : '';
+  if (alphaKey) body.alphaKey = alphaKey;
+  const requestId = typeof options?.requestId === 'string' ? options.requestId.trim() : '';
+  if (requestId) body.requestId = requestId;
+  return body;
+}
+
+export function readAlphaCandidate45_90Count(
+  kpis: TokenRegimeStateView['kpis'] & { alphaCandidate45_90Count?: number },
+): number | null {
+  const v = kpis.alphaCandidate45_90Count;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null;
+}
+
+export function alphaChainLabel(chainNorm: string): string {
+  switch (chainNorm.toLowerCase()) {
+    case 'ethereum': return 'ETH';
+    case 'bsc': return 'BSC';
+    case 'base': return 'Base';
+    case 'arbitrum': return 'Arb';
+    case 'optimism': return 'OP';
+    case 'polygon': return 'Polygon';
+    case 'avalanche': return 'Avax';
+    case 'linea': return 'Linea';
+    case 'sonic': return 'Sonic';
+    case 'solana': return 'Solana';
+    case 'sui': return 'Sui';
+    case 'tron': return 'TRON';
+    default: return chainNorm ? chainNorm.toUpperCase() : '未知链';
+  }
+}
+
+export function alphaVerdictBadge(
+  verdict: AlphaControlVerdict,
+  tier: AlphaControlTier,
+): { text: string; tone: 'ok' | 'accent' | 'warning' | 'danger' | 'muted' } {
+  if (verdict === 'candidate') {
+    if (tier === 'btw_micro') return { text: '超轻极控 <$3M', tone: 'ok' };
+    return { text: '强控波段', tone: 'accent' };
+  }
+  if (verdict === 'watch') return { text: '观察待过考', tone: 'warning' };
+  return { text: '排雷淘汰', tone: 'danger' };
+}
+
+export function alphaPenetrationBadge(
+  status: AlphaPenetrationStatus,
+): { text: string; tone: 'ok' | 'warning' | 'muted' } {
+  switch (status) {
+    case 'full': return { text: '已穿透', tone: 'ok' };
+    case 'partial': return { text: '部分穿透', tone: 'warning' };
+    case 'unpenetrated': return { text: '未穿透', tone: 'muted' };
+  }
+}
+
+export function alphaWindowStageLabel(stage: AlphaWindowStage): string {
+  switch (stage) {
+    case 'window_b': return 'Window B · BN永续';
+    case 'window_a_perp': return 'Window A · 外所永续';
+    case 'window_a_alpha_only': return '仅 Alpha';
+  }
+}
+
+export function alphaSecurityBadge(
+  verdict: AlphaSecurityVerdict,
+): { text: string; tone: 'ok' | 'warning' | 'danger' | 'muted' } {
+  switch (verdict) {
+    case 'CLEAN': return { text: '安全通过', tone: 'ok' };
+    case 'CAUTION': return { text: '代理/提醒', tone: 'warning' };
+    case 'CRITICAL_TRAP': return { text: '高危后门', tone: 'danger' };
+    case 'UNKNOWN': return { text: '未核验', tone: 'muted' };
+  }
+}
+
+export function alphaHolderBucketBadge(
+  bucket: AlphaHolderBucket,
+): { text: string; tone: 'ok' | 'accent' | 'warning' | 'danger' | 'muted' } {
+  switch (bucket) {
+    case 'hard_lock_contract': return { text: '桶1·硬合约锁', tone: 'ok' };
+    case 'controlled_eoa': return { text: '桶2·裸EOA', tone: 'accent' };
+    case 'korean_cex': return { text: '桶3A·韩所托管', tone: 'danger' };
+    case 'bridge_suspected': return { text: '跨链桥假象', tone: 'danger' };
+    case 'global_cex_custody': return { text: '桶3B·国际所托管', tone: 'warning' };
+    case 'dex_lp': return { text: '桶4·DEX池', tone: 'muted' };
+    case 'burn': return { text: '黑洞销毁', tone: 'muted' };
+    case 'unclassified': return { text: '未区分', tone: 'muted' };
+  }
+}
+
+export function alphaEvidenceStanceBadge(
+  stance: AlphaControlEvidence['stance'],
+): { text: string; tone: 'ok' | 'warning' | 'danger' | 'muted' } {
+  switch (stance) {
+    case 'veto': return { text: '排雷红线', tone: 'danger' };
+    case 'supporting': return { text: '支持证据', tone: 'ok' };
+    case 'conflicting': return { text: '冲突/闸门', tone: 'warning' };
+    case 'neutral': return { text: '中性提示', tone: 'muted' };
+  }
+}
+
+export function fmtAlphaPct(v: number | null | undefined, digits = 1): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  return `${v.toFixed(digits)}%`;
+}
+
+export function fmtAlphaAgeDays(ageDays: number | null | undefined): string {
+  if (ageDays === null || ageDays === undefined || !Number.isFinite(ageDays)) return '上线日未知';
+  if (ageDays < 1) return '<1天';
+  return `${Math.round(ageDays)}天`;
+}
+
+export function fmtAlphaControlRange(
+  minPct: number | null | undefined,
+  maxPct: number | null | undefined,
+  penetrationStatus: AlphaPenetrationStatus,
+): string {
+  if (penetrationStatus === 'unpenetrated' || minPct === null || minPct === undefined || !Number.isFinite(minPct)) {
+    return '未穿透';
+  }
+  if (maxPct !== null && maxPct !== undefined && Number.isFinite(maxPct) && Math.abs(maxPct - minPct) >= 0.05) {
+    return `${minPct.toFixed(1)}%–${maxPct.toFixed(1)}%`;
+  }
+  return `${minPct.toFixed(1)}%`;
+}
+
+export function fmtAlphaFloatRangeUsd(
+  minUsd: number | null | undefined,
+  maxUsd: number | null | undefined,
+  penetrationStatus: AlphaPenetrationStatus,
+): string {
+  if (penetrationStatus === 'unpenetrated' || maxUsd === null || maxUsd === undefined || !Number.isFinite(maxUsd)) {
+    return '未穿透';
+  }
+  if (minUsd !== null && minUsd !== undefined && Number.isFinite(minUsd) && Math.abs(maxUsd - minUsd) >= 1_000) {
+    return `${fmtCompactUsd(minUsd)}–${fmtCompactUsd(maxUsd)}`;
+  }
+  return fmtCompactUsd(maxUsd);
+}
+
 export {
   ADDRESS_TAG_LABELS,
+  ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
+  ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
   REGIME_PHASE_META,
   TOKEN_REGIME_ALERT_BOUNDS,
   UNLOCK_CATEGORY_LABELS,
+  type AlphaControlRecord,
+  type AlphaControlRefreshResult,
+  type AlphaControlStateView,
   type DetailTimeRange,
   type PerpHistoryInterval,
 };

@@ -15,9 +15,18 @@ import { createServiceLifecycle } from '../src/service/lifecycle.ts';
 import { createSummary } from '../src/service/summary.ts';
 import { openTokenRegime } from '../src/service/token-regime.ts';
 import {
+  ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS,
   createTokenRegimeAlertEngine,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
+  parseTokenRegimeAlertConfig,
 } from '../src/token-regime/alerts.ts';
+import {
+  classifyAlphaHolderBuckets,
+  evaluateAlphaControlToken,
+  type AlphaControlRecord,
+  type AlphaRawHolderInput,
+} from '../src/token-regime/alpha-control-rules.ts';
+import type { AlphaControlClients } from '../src/token-regime/alpha-control-clients.ts';
 import { createTokenRegimeStore } from '../src/token-regime/store.ts';
 import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
 import { TOKEN_REGIME_DB_FILE } from '../src/token-regime/contracts.ts';
@@ -425,4 +434,419 @@ test('测试卡片直发与 60 秒冷却', async () => {
   assert.equal(r2.ok, true);
   assert.equal(sentTests.length, 2);
   store.close();
+});
+
+function makeAlphaCandidateRecord(now: number, overrides: Partial<{
+  alphaKey: string;
+  symbol: string;
+  contractAddress: string;
+  ageDays: number;
+  fdvUsd: number;
+  mintable: boolean;
+}> = {}): AlphaControlRecord {
+  const contractAddress = overrides.contractAddress ?? '0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa';
+  const symbol = overrides.symbol ?? 'BTW';
+  const alphaKey = overrides.alphaKey ?? `bsc:${contractAddress}`;
+  const ageDays = overrides.ageDays ?? 62;
+  const fdvUsd = overrides.fdvUsd ?? 120_000_000;
+  const holders: AlphaRawHolderInput[] = [
+    { address: '0x76d7753100000000000000000000000000000001', pct: 80.0, amount: 8_000_000_000, isContract: true, nonce: 1, label: 'ETH Vesting Vault' },
+    { address: '0xcd3e5e5c00000000000000000000000000000002', pct: 12.1, amount: 1_210_000_000, isContract: true, nonce: 1, label: 'Gnosis Safe' },
+    { address: '0x7d45571300000000000000000000000000000003', pct: 6.4, amount: 640_000_000, isContract: false, nonce: 0, createTimeMs: now - 30 * 86_400_000 },
+    { address: '0x543714f349970cd3b02d6dc6a85ac8641f2bb3a3', pct: 1.0, amount: 100_000_000, isContract: false, nonce: 60 },
+  ];
+  const { buckets, topHoldersPreview } = classifyAlphaHolderBuckets({
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    holders,
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 44_000,
+    fdvUsd,
+  });
+  return evaluateAlphaControlToken({
+    now,
+    alphaKey,
+    alphaId: 'ALPHA_778',
+    symbol,
+    name: `${symbol} Token`,
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress,
+    decimals: 18,
+    listingTime: now - ageDays * 86_400_000,
+    onlineTge: true,
+    onlineAirdrop: true,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.012,
+    marketCapUsd: 24_000_000,
+    fdvUsd,
+    circulatingSupply: 2_000_000_000,
+    totalSupply: 10_000_000_000,
+    alphaLiquidityUsd: 400_000,
+    alphaVolume24hUsd: 800_000,
+    dexLiquidityUsd: 160_000,
+    dexVolume24hUsd: 200_000,
+    dexTurnoverToLiq24h: 1.25,
+    totalSpotVol24hUsd: 1_000_000,
+    totalVol24hUsd: 25_000_000,
+    holdersCount: 44_000,
+    buckets,
+    topHoldersPreview,
+    security: {
+      verdict: overrides.mintable ? 'CRITICAL_TRAP' : 'CLEAN',
+      supported: true,
+      source: 'goplus_evm',
+      isMintable: Boolean(overrides.mintable),
+      isHoneypot: false,
+      canTakeBackOwnership: false,
+      transferPausable: false,
+      isBlacklisted: false,
+      selfdestruct: false,
+      slippageModifiable: false,
+      isProxy: false,
+      isOpenSource: true,
+      buyTaxPct: 0,
+      sellTaxPct: 0,
+      transferTaxPct: 0,
+      holderCount: 44_000,
+      criticalReasons: overrides.mintable ? ['可任意增发'] : [],
+      cautionReasons: [],
+      checkedAt: now,
+    },
+    perp: {
+      windowStage: 'window_b',
+      hasBinancePerp: true,
+      perpVenues: ['Binance', 'Bybit'],
+      totalOiUsd: 8_500_000,
+      totalPerpVol24hUsd: 24_000_000,
+      oiToMcPct: 35.4,
+      oiToFdvPct: 7.1,
+      minFunding8h: -0.0007,
+      maxFunding8h: -0.0002,
+      compressed1hVenues: [],
+      perpCollisionIgnored: false,
+      gateInDelisting: false,
+      venueQuotes: [
+        { venue: 'Binance', symbol: `${symbol}USDT`, price: 0.012, oiUsd: 5_500_000, volume24hUsd: 16_000_000, fundingRate8h: -0.0007, fundingIntervalHours: 8, compressed1h: false },
+        { venue: 'Bybit', symbol: `${symbol}USDT`, price: 0.012, oiUsd: 3_000_000, volume24hUsd: 8_000_000, fundingRate8h: -0.0002, fundingIntervalHours: 8, compressed1h: false },
+      ],
+    },
+    krw: {
+      krwSpotVol24hUsd: 0,
+      krwSpotSharePct: 0,
+      krwTotalVolSharePct: 0,
+      krwPremiumPct: null,
+      upbitWarning: false,
+      krwCollisionIgnored: false,
+      venues: [],
+    },
+    cycle: {
+      source: 'Binance-Perp',
+      days: ageDays,
+      firstDate: '2026-10-28',
+      ath: 0.032,
+      athDate: '2026-11-02',
+      atl: 0.011,
+      atlDate: '2026-12-20',
+      rawMaxPumpX: 2.9,
+      cleanMaxPumpX: 2.4,
+      closeMaxPumpX: 2.1,
+      closeLowDate: '2026-10-29',
+      closeHighDate: '2026-11-02',
+      runupFrom180dLowX: 1.1,
+      athDrawdownPct: -61.5,
+      pricePos30dPct: 14.0,
+      volRatio7dToPeakPct: 8.5,
+      isGraveyard: false,
+      isExtended180d: false,
+      isSuffocatedWashout: true,
+    },
+    unlockLinkage: {
+      watchedTokenId: null,
+      externalReal30dPct: null,
+      externalReal90dPct: null,
+      externalReal90dTokens: 0,
+      nominal90dTokens: 0,
+      nextRealUnlockAt: null,
+    },
+    discoveredAt: now,
+    deepScannedAt: now,
+  });
+}
+
+test('Alpha 45–90d 高控盘候选入池飞书告警：默认关闭、旧库兼容、24h 持久化冷却、暂停不发、命中 token-regime-progress 路由', async () => {
+  await withTempDir('tp-alpha-alerts-', async dir => {
+    let clock = Date.UTC(2026, 11, 29, 10, 0, 0);
+    const fullAddr = '0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa';
+
+    // 1) 验证旧库反序列化缺失 alphaControlCandidateEnabled 键时平滑回落 false，且接口缺失该键同样兼容
+    {
+      const initStore = createTokenRegimeStore({ dir });
+      initStore.close();
+      const rawDb = new DatabaseSync(join(dir, TOKEN_REGIME_DB_FILE));
+      try {
+        const legacyConfig = { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG };
+        delete (legacyConfig as Partial<typeof legacyConfig>).alphaControlCandidateEnabled;
+        rawDb.prepare('INSERT INTO alert_config (id, revision, json, updated_at) VALUES (1, 1, ?, ?)').run(
+          JSON.stringify(legacyConfig),
+          clock,
+        );
+      } finally {
+        rawDb.close();
+      }
+    }
+
+    const legacyParsed = parseTokenRegimeAlertConfig({
+      enabled: true,
+      regimeSwitchEnabled: true,
+      watchRegimes: ['distribution_warning'],
+      cexInflowSingleMinUsd: 50_000,
+      cexInflow1hNetMinUsd: 150_000,
+      oiDrop1hPct: 15,
+      oiDrop4hPct: 22,
+      fundingCollapseEnabled: true,
+      fundingCollapseHigh8hPct: 0.04,
+      fundingCollapseDrop8hPct: 0.05,
+      cooldownMinutes: 30,
+    });
+    assert.equal(legacyParsed.alphaControlCandidateEnabled, false);
+
+    const openStack = () => {
+      const store = createTokenRegimeStore({ dir });
+      const sent: Array<{ text: string; card?: FeishuCard }> = [];
+      const engine = createTokenRegimeAlertEngine({
+        store,
+        robotName: '行情监控机器人',
+        notify: (text, card) => {
+          sent.push({ text, card });
+          return true;
+        },
+        now: () => clock,
+      });
+      return { store, engine, sent };
+    };
+
+    const s1 = openStack();
+    try {
+      assert.equal(s1.engine.view().config.alphaControlCandidateEnabled, false, '旧库缺键必须默认关闭');
+      const rec = makeAlphaCandidateRecord(clock, { contractAddress: fullAddr });
+      assert.equal(rec.verdict, 'candidate');
+      assert.equal(rec.inDefaultWindow, true);
+
+      // 总开关开但子开关默认关闭 -> 不发
+      s1.engine.saveConfig({
+        expectedRevision: 1,
+        config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true, alphaControlCandidateEnabled: false },
+      });
+      assert.equal(s1.engine.evaluateAlphaCandidate(rec, clock), null);
+      assert.equal(s1.sent.length, 0);
+
+      // 开启子开关，但暂停采样 -> 不发
+      s1.engine.saveConfig({
+        expectedRevision: 2,
+        config: { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG, enabled: true, alphaControlCandidateEnabled: true },
+      });
+      s1.store.saveSampling({ samplingEnabled: false }, clock);
+      assert.equal(s1.engine.evaluateAlphaCandidate(rec, clock), null);
+      assert.equal(s1.sent.length, 0);
+
+      // 恢复采样，但窗口外 (30d) 或非 candidate (rejected) -> 不发
+      s1.store.saveSampling({ samplingEnabled: true }, clock);
+      const outOfWindow = makeAlphaCandidateRecord(clock, { ageDays: 30, alphaKey: 'bsc:0x1111000000000000000000000000000000000001' });
+      const rejected = makeAlphaCandidateRecord(clock, { mintable: true, alphaKey: 'bsc:0x2222000000000000000000000000000000000002' });
+      assert.equal(outOfWindow.inDefaultWindow, false);
+      assert.equal(rejected.verdict, 'rejected');
+      assert.equal(s1.engine.evaluateAlphaCandidate(outOfWindow, clock), null);
+      assert.equal(s1.engine.evaluateAlphaCandidate(rejected, clock), null);
+      assert.equal(s1.sent.length, 0);
+
+      // 45–90d candidate 首次命中 -> 触发飞书 Card 2.0 通知
+      const row1 = s1.engine.evaluateAlphaCandidate(rec, clock);
+      assert.ok(row1);
+      assert.equal(row1.kind, 'alpha_control_candidate');
+      assert.equal(row1.delivered, 'sent');
+      assert.equal(s1.sent.length, 1);
+
+      const { text, card } = s1.sent[0]!;
+      assert.ok(card);
+      assert.equal(card.schema, '2.0');
+      const cardHeader = card.header as { template: string; title: { content: string } };
+      assert.equal(cardHeader.template, 'turquoise');
+      assert.match(cardHeader.title.content, /^【币种阶段研判·高控盘候选入池】\[BTW\]/);
+      assert.equal(tokenRegimeCategory(text, card), 'token-regime-progress', '标题必须命中既有 token-regime-progress 路由');
+      assert.equal(text.includes(fullAddr), false, '纯文本不得含完整 42 位合约地址');
+      assert.equal(JSON.stringify(card).includes(fullAddr), false, '卡片不得含完整 42 位合约地址');
+      assert.ok(text.includes('0x4440…acaa'), '应展示 shortHex 短地址');
+
+      // 持久化状态键必须严格为 alpha_control_candidate:${alphaKey}
+      const stateKey = `alpha_control_candidate:${rec.alphaKey}`;
+      assert.equal(s1.store.getAlertStates().get(stateKey)?.lastTriggeredAt, clock);
+
+      // 同进程 12 小时内重复扫描 -> 冷却拦截
+      clock += 12 * 3_600_000;
+      assert.equal(s1.engine.evaluateAlphaCandidate(rec, clock), null);
+      assert.equal(s1.sent.length, 1);
+    } finally {
+      s1.store.close();
+    }
+
+    // 2) 重启后仍在 24 小时冷却内（已过 18 小时）-> 持久化冷却继续拦截
+    clock += 6 * 3_600_000;
+    const s2 = openStack();
+    try {
+      const rec = makeAlphaCandidateRecord(clock, { contractAddress: fullAddr });
+      assert.equal(s2.engine.evaluateAlphaCandidate(rec, clock), null, '重启后 24h 冷却必须持久化生效');
+      assert.equal(s2.sent.length, 0);
+
+      // 越过 24 小时冷却（再进 6h + 1m）-> 允许再次提醒
+      clock += 6 * 3_600_000 + 60_000;
+      assert.ok(ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS === 24 * 3_600_000);
+      const row2 = s2.engine.evaluateAlphaCandidate(rec, clock);
+      assert.ok(row2);
+      assert.equal(s2.sent.length, 1);
+    } finally {
+      s2.store.close();
+    }
+
+    // 3) 经 feed.ts 端到端接线验证：深扫命中 candidate 自动回调 alerts.evaluateAlphaCandidate
+    const sentViaFeed: Array<{ text: string; card?: FeishuCard }> = [];
+    const alphaAddr2 = '0x555045b0ee1ee319a660a5e3d604ca0ffa355555';
+    const alphaClients: AlphaControlClients = {
+      async fetchDiscoveryBulk() {
+        return {
+          alphaTokens: [{
+            alphaKey: `bsc:${alphaAddr2}`,
+            alphaId: 'ALPHA_999',
+            tokenId: 'tok-999',
+            symbol: 'BTW2',
+            name: 'Bitway Two',
+            chainIdRaw: '56',
+            chainName: 'BSC',
+            chainNorm: 'bsc',
+            evmChainId: 56,
+            contractAddress: alphaAddr2,
+            decimals: 18,
+            listingTime: clock - 60 * 86_400_000,
+            onlineTge: true,
+            onlineAirdrop: false,
+            listingCex: false,
+            cexCoinName: null,
+            offline: false,
+            offsell: false,
+            fullyDelisted: false,
+            stockState: false,
+            rwaInfo: null,
+            alphaStatus: 'ACTIVE',
+            priceUsd: 0.012,
+            marketCapUsd: 24_000_000,
+            fdvUsd: 120_000_000,
+            liquidityUsd: 420_000,
+            volume24hUsd: 800_000,
+            holdersCount: 40_000,
+            totalSupply: 10_000_000_000,
+            circulatingSupply: 2_000_000_000,
+          }],
+          bnSpotPriceByBase: new Map(),
+          bnMonitoringAssets: new Set(),
+          bnTagsByBase: new Map(),
+          bitgetPerpsByBase: new Map([['BTW2', {
+            symbol: 'BTW2USDT',
+            base: 'BTW2',
+            priceUsd: 0.012,
+            oiCoin: 400_000_000,
+            oiUsd: 4_800_000,
+            volume24hUsd: 12_000_000,
+            fundingRateRaw: -0.0005,
+            fundingIntervalHours: 8,
+            fundingRate8h: -0.0005,
+          }]]),
+          bithumbKrwByBase: new Map(),
+          bithumbUsdtKrw: 1400,
+          upbitKrwMetaByBase: new Map(),
+          alphaListOk: true,
+          bnSpotOk: true,
+          sources: [],
+        };
+      },
+      fetchUpbitTickers: async () => new Map(),
+      fetchBinanceOpenInterest: async () => null,
+      fetchGoPlusSecurity: async () => ({
+        ok: true,
+        security: {
+          verdict: 'CLEAN',
+          supported: true,
+          source: 'goplus_evm',
+          isMintable: false,
+          isHoneypot: false,
+          canTakeBackOwnership: false,
+          transferPausable: false,
+          isBlacklisted: false,
+          selfdestruct: false,
+          slippageModifiable: false,
+          isProxy: false,
+          isOpenSource: true,
+          buyTaxPct: 0,
+          sellTaxPct: 0,
+          transferTaxPct: 0,
+          holderCount: 40_000,
+          criticalReasons: [],
+          cautionReasons: [],
+          checkedAt: clock,
+        },
+        fallbackHolders: [],
+        error: null,
+      }),
+      fetchOkxWeb3Holders: async () => ({
+        ok: true,
+        supported: true,
+        holderCount: 40_000,
+        holders: [
+          { address: '0x76d7753100000000000000000000000000000001', pct: 92.0, amount: 9_200_000_000, label: 'ETH Vesting Vault' },
+          { address: '0x7d45571300000000000000000000000000000003', pct: 6.5, amount: 650_000_000 },
+        ],
+        error: null,
+      }),
+      fetchEvmAddressProfiles: async () => ({
+        ok: true,
+        profiles: new Map([
+          ['0x76d7753100000000000000000000000000000001', { isContract: true, nonce: 1 }],
+          ['0x7d45571300000000000000000000000000000003', { isContract: false, nonce: 0 }],
+        ]),
+        endpointLabel: 'mock-rpc',
+        error: null,
+      }),
+      fetchDailyKlines: async () => null,
+      getSourceStatuses: () => [],
+      getCooldownSnapshot: () => ({}),
+      close: async () => {},
+    };
+    const feed = createTokenRegimeFeed({
+      dir,
+      clients: switchClients(() => clock, () => 1),
+      alphaClients,
+      now: () => clock,
+      alertRobotName: '行情监控机器人',
+      alertNotify: (text, card) => {
+        sentViaFeed.push({ text, card });
+        return true;
+      },
+    });
+    try {
+      const res = await feed.refreshAlphaControl();
+      assert.equal(res.refreshed, true);
+      assert.equal(res.state.counts.candidateInDefaultWindow, 1);
+      assert.equal(feed.stateView().kpis.alphaCandidate45_90Count, 1);
+      assert.equal(sentViaFeed.length, 1);
+      assert.equal(tokenRegimeCategory(sentViaFeed[0]!.text, sentViaFeed[0]!.card), 'token-regime-progress');
+    } finally {
+      feed.close();
+    }
+  });
 });

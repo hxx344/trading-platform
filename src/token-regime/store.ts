@@ -47,6 +47,10 @@ import {
   type TokenRegimeChainId,
   type UnlockCategory,
 } from './contracts.ts';
+import type {
+  AlphaControlMetaRecord,
+  AlphaControlRecord,
+} from './alpha-control-rules.ts';
 import {
   TOKEN_REGIME_PHASES,
   type AddressTagRecord,
@@ -60,6 +64,7 @@ import {
   type PerpHistoryInterval,
   type RegimeEvidence,
   type RegimeHistoryRecord,
+  type SourceHealthItem,
   type TokenChainBinding,
   type TokenRegimePhase,
   type TokenRegimeSamplingChange,
@@ -75,6 +80,7 @@ const RETENTION_PERP_1H_4H_MS = 180 * 86_400_000;
 const RETENTION_TRANSFERS_MS = 30 * 86_400_000;
 const RETENTION_DEX_MS = 30 * 86_400_000;
 const RETENTION_VALUATION_MS = 90 * 86_400_000;
+const RETENTION_ALPHA_CONTROL_MS = 7 * 86_400_000;
 
 function validOi(value: number | null): number | null {
   return value !== null && value >= 0 && Number.isFinite(value) ? value : null;
@@ -289,6 +295,12 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
     pending?: { price: number | null; prevDurationMs: number | null },
   ): RegimeHistoryRecord | null;
   listRegimeHistory(tokenId: string, limit?: number): RegimeHistoryRecord[];
+
+  listAlphaControlSnapshots(): AlphaControlRecord[];
+  getAlphaControlSnapshot(alphaKey: string): AlphaControlRecord | null;
+  upsertAlphaControlSnapshots(records: readonly AlphaControlRecord[]): void;
+  getAlphaControlMeta(): AlphaControlMetaRecord | null;
+  saveAlphaControlMeta(meta: AlphaControlMetaRecord): void;
 
   pruneAndCheckpoint(now: number): void;
   close(): void;
@@ -587,6 +599,43 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         delivered TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_alert_history_at ON alert_history (at DESC);
+
+      CREATE TABLE IF NOT EXISTS alpha_control_snapshots (
+        alpha_key TEXT PRIMARY KEY,
+        alpha_id TEXT,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        chain_norm TEXT NOT NULL,
+        chain_id_raw TEXT NOT NULL,
+        contract_address TEXT,
+        decimals INTEGER,
+        listing_time INTEGER,
+        online_tge INTEGER NOT NULL DEFAULT 0,
+        verdict TEXT NOT NULL,
+        tier TEXT,
+        window_stage TEXT NOT NULL,
+        penetration_status TEXT NOT NULL,
+        effective_control_min_pct REAL,
+        effective_control_max_pct REAL,
+        true_float_min_usd REAL,
+        true_float_max_usd REAL,
+        deep_scanned_at INTEGER,
+        discovered_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_alpha_control_verdict ON alpha_control_snapshots (verdict, listing_time DESC);
+      CREATE INDEX IF NOT EXISTS idx_alpha_control_updated ON alpha_control_snapshots (updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS alpha_control_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_discovery_at INTEGER,
+        last_deep_scan_at INTEGER,
+        universe_total INTEGER NOT NULL DEFAULT 0,
+        in_window_45_90_count INTEGER NOT NULL DEFAULT 0,
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL
+      );
       `,
     });
     db = managed.db;
@@ -2041,6 +2090,171 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       }
     },
 
+    listAlphaControlSnapshots() {
+      if (!db || degraded || closed) return [];
+      try {
+        const rows = db.prepare(
+          'SELECT payload_json FROM alpha_control_snapshots ORDER BY updated_at DESC, alpha_key ASC',
+        ).all() as Array<{ payload_json: string }>;
+        const out: AlphaControlRecord[] = [];
+        for (const row of rows) {
+          const parsed = safeJsonParse<AlphaControlRecord | null>(row.payload_json, null);
+          if (parsed && typeof parsed.alphaKey === 'string' && typeof parsed.symbol === 'string') {
+            out.push(parsed);
+          }
+        }
+        return out;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取 Alpha 高控盘快照失败');
+        return [];
+      }
+    },
+
+    getAlphaControlSnapshot(alphaKey: string) {
+      if (!db || degraded || closed) return null;
+      try {
+        const row = db.prepare(
+          'SELECT payload_json FROM alpha_control_snapshots WHERE alpha_key = ?',
+        ).get(alphaKey) as { payload_json: string } | undefined;
+        if (!row) return null;
+        const parsed = safeJsonParse<AlphaControlRecord | null>(row.payload_json, null);
+        return parsed && typeof parsed.alphaKey === 'string' && typeof parsed.symbol === 'string' ? parsed : null;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取单条 Alpha 高控盘快照失败');
+        return null;
+      }
+    },
+
+    upsertAlphaControlSnapshots(records) {
+      if (!db || degraded || closed || records.length === 0) return;
+      const handle = db;
+      try {
+        withImmediateTransaction(handle, () => {
+          const stmt = handle.prepare(
+            `INSERT INTO alpha_control_snapshots (
+               alpha_key, alpha_id, symbol, name, chain_norm, chain_id_raw,
+               contract_address, decimals, listing_time, online_tge,
+               verdict, tier, window_stage, penetration_status,
+               effective_control_min_pct, effective_control_max_pct,
+               true_float_min_usd, true_float_max_usd,
+               deep_scanned_at, discovered_at, updated_at, payload_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(alpha_key) DO UPDATE SET
+               alpha_id = excluded.alpha_id,
+               symbol = excluded.symbol,
+               name = excluded.name,
+               chain_norm = excluded.chain_norm,
+               chain_id_raw = excluded.chain_id_raw,
+               contract_address = excluded.contract_address,
+               decimals = excluded.decimals,
+               listing_time = excluded.listing_time,
+               online_tge = excluded.online_tge,
+               verdict = excluded.verdict,
+               tier = excluded.tier,
+               window_stage = excluded.window_stage,
+               penetration_status = excluded.penetration_status,
+               effective_control_min_pct = excluded.effective_control_min_pct,
+               effective_control_max_pct = excluded.effective_control_max_pct,
+               true_float_min_usd = excluded.true_float_min_usd,
+               true_float_max_usd = excluded.true_float_max_usd,
+               deep_scanned_at = excluded.deep_scanned_at,
+               discovered_at = excluded.discovered_at,
+               updated_at = excluded.updated_at,
+               payload_json = excluded.payload_json`,
+          );
+          for (const rec of records) {
+            stmt.run(
+              rec.alphaKey,
+              rec.alphaId,
+              rec.symbol,
+              rec.name,
+              rec.chainNorm,
+              rec.chainIdRaw,
+              rec.contractAddress,
+              rec.decimals,
+              rec.listingTime,
+              rec.onlineTge ? 1 : 0,
+              rec.verdict,
+              rec.tier,
+              rec.windowStage,
+              rec.penetrationStatus,
+              rec.effectiveControlMinPct,
+              rec.effectiveControlMaxPct,
+              rec.trueFloatMinUsd,
+              rec.trueFloatMaxUsd,
+              rec.deepScannedAt,
+              rec.discoveredAt,
+              rec.updatedAt,
+              JSON.stringify(rec),
+            );
+          }
+        });
+        lastError = null;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '写入 Alpha 高控盘快照失败');
+      }
+    },
+
+    getAlphaControlMeta() {
+      if (!db || degraded || closed) return null;
+      try {
+        const row = db.prepare(
+          `SELECT last_discovery_at, last_deep_scan_at, universe_total, in_window_45_90_count, sources_json, updated_at
+           FROM alpha_control_meta WHERE id = 1`,
+        ).get() as
+          | {
+              last_discovery_at: number | null;
+              last_deep_scan_at: number | null;
+              universe_total: number;
+              in_window_45_90_count: number;
+              sources_json: string;
+              updated_at: number;
+            }
+          | undefined;
+        if (!row) return null;
+        const sources = safeJsonParse<SourceHealthItem[]>(row.sources_json, []);
+        return {
+          lastDiscoveryAt: typeof row.last_discovery_at === 'number' && Number.isFinite(row.last_discovery_at) ? row.last_discovery_at : null,
+          lastDeepScanAt: typeof row.last_deep_scan_at === 'number' && Number.isFinite(row.last_deep_scan_at) ? row.last_deep_scan_at : null,
+          universeTotal: Number.isFinite(row.universe_total) ? row.universe_total : 0,
+          inWindow45_90Count: Number.isFinite(row.in_window_45_90_count) ? row.in_window_45_90_count : 0,
+          sources: Array.isArray(sources) ? sources : [],
+          updatedAt: Number.isFinite(row.updated_at) ? row.updated_at : 0,
+        };
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '读取 Alpha 高控盘元数据失败');
+        return null;
+      }
+    },
+
+    saveAlphaControlMeta(meta) {
+      if (!db || degraded || closed) return;
+      try {
+        db.prepare(
+          `INSERT INTO alpha_control_meta (
+             id, last_discovery_at, last_deep_scan_at, universe_total, in_window_45_90_count, sources_json, updated_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             last_discovery_at = excluded.last_discovery_at,
+             last_deep_scan_at = excluded.last_deep_scan_at,
+             universe_total = excluded.universe_total,
+             in_window_45_90_count = excluded.in_window_45_90_count,
+             sources_json = excluded.sources_json,
+             updated_at = excluded.updated_at`,
+        ).run(
+          meta.lastDiscoveryAt,
+          meta.lastDeepScanAt,
+          meta.universeTotal,
+          meta.inWindow45_90Count,
+          JSON.stringify(meta.sources),
+          meta.updatedAt,
+        );
+        lastError = null;
+      } catch (error) {
+        lastError = sanitizeTokenRegimeError(error, '保存 Alpha 高控盘元数据失败');
+      }
+    },
+
     pruneAndCheckpoint(now) {
       if (!db || !managed || degraded || closed) return;
       try {
@@ -2054,6 +2268,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         db.prepare('DELETE FROM onchain_holder_snapshots WHERE captured_at < ?').run(now - RETENTION_TRANSFERS_MS);
         db.prepare('DELETE FROM dex_samples WHERE bucket_at < ?').run(now - RETENTION_DEX_MS);
         db.prepare('DELETE FROM valuation_samples WHERE bucket_at < ?').run(now - RETENTION_VALUATION_MS);
+        db.prepare('DELETE FROM alpha_control_snapshots WHERE discovered_at < ?').run(now - RETENTION_ALPHA_CONTROL_MS);
         const res = managed.checkpointPassive();
         if (dbPath !== ':memory:' && res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
           try {

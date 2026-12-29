@@ -104,12 +104,34 @@
 .aster-desk .token-regime-alerts-history h3{margin:0;font-size:.86rem;color:var(--text-primary)}
 .aster-desk .token-regime-x-btn{margin-left:4px;border:0;background:transparent;color:var(--text-secondary);cursor:pointer;padding:0 3px;font-size:.85rem}
 .aster-desk .token-regime-x-btn:hover{color:var(--error)}
+/* Binance Alpha 45–90 天高控盘追踪面板（TokenRegimeAlphaControlPanel.tsx） */
+.aster-desk .token-regime-kpis.has-alpha{grid-template-columns:repeat(5,minmax(0,1fr))}
+.aster-desk .token-regime-alpha-toolbar{justify-content:flex-start}
+.aster-desk .token-regime-alpha-custom-age{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.aster-desk .token-regime-alpha-day-input{width:68px;min-width:0;height:30px;padding:3px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-size:.78rem;font-variant-numeric:tabular-nums}
+.aster-desk .token-regime-alpha-refresh-btn{margin-left:auto}
+.aster-desk .token-regime-alpha-table{min-width:960px}
+.aster-desk .token-regime-alpha-sym-line{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.aster-desk .token-regime-alpha-sub-truncate{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aster-desk .token-regime-alpha-flags{margin-top:4px}
+.aster-desk .token-regime-alpha-ev-actions{margin-top:6px}
+.aster-desk .token-regime-alpha-row-actions{flex-wrap:wrap}
+.aster-desk .token-regime-alpha-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:10px 6px}
+.aster-desk .token-regime-alpha-detail-row>td{background:var(--surface-1);padding:12px 14px;white-space:normal}
+.aster-desk .token-regime-alpha-drawer{display:flex;flex-direction:column;gap:10px;min-width:0}
+.aster-desk .token-regime-alpha-drawer-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;min-width:0}
+.aster-desk .token-regime-alpha-kv{padding:10px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-2)}
+.aster-desk .token-regime-alpha-holders{display:flex;flex-direction:column;gap:6px;min-width:0}
+.aster-desk .token-regime-alpha-holders-table{min-width:480px}
+.aster-desk .token-regime-alpha-inline-badge{margin-left:5px}
+.aster-desk .token-regime-alpha-verified-callout{margin:0}
 @media (max-width:1040px){
-  .aster-desk .token-regime-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .aster-desk .token-regime-two-col,.aster-desk .token-regime-alerts-grid{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .token-regime-kpis,.aster-desk .token-regime-kpis.has-alpha{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .aster-desk .token-regime-two-col,.aster-desk .token-regime-alerts-grid,.aster-desk .token-regime-alpha-drawer-grid{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:640px){
-  .aster-desk .token-regime-kpis,.aster-desk .token-regime-form-grid,.aster-desk .token-regime-alerts-grid{grid-template-columns:minmax(0,1fr)}
+  .aster-desk .token-regime-kpis,.aster-desk .token-regime-kpis.has-alpha,.aster-desk .token-regime-form-grid,.aster-desk .token-regime-alerts-grid{grid-template-columns:minmax(0,1fr)}
   .aster-desk .token-regime-head-actions{width:100%}
-  .aster-desk .token-regime-field input,.aster-desk .token-regime-field select,.aster-desk .token-regime-search-input{font-size:16px}
+  .aster-desk .token-regime-alpha-refresh-btn{margin-left:0}
+  .aster-desk .token-regime-field input,.aster-desk .token-regime-field select,.aster-desk .token-regime-search-input,.aster-desk .token-regime-alpha-day-input{font-size:16px}
 }

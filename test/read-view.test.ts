@@ -11,6 +11,11 @@ import { isImmutableView, markImmutableView, readViewReply } from '../src/read-v
 import { createPerpetualMonitor, PERPETUAL_SNAPSHOT_CACHE_TTL_MS } from '../src/monitor/perpetual.ts';
 import type { FeedEvent } from '../src/monitor/perpetual-feed.ts';
 import { PERPETUAL_STALE_MS } from '../src/vendor/perpetual-stream.mjs';
+import { classifyAlphaHolderBuckets, evaluateAlphaControlToken } from '../src/token-regime/alpha-control-rules.ts';
+import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
+import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
+import { tokenRegimeHttp } from '../src/token-regime/http.ts';
+import { createTokenRegimeStore } from '../src/token-regime/store.ts';
 import { api, ApiError } from '../web/src/api.ts';
 import { createHarness } from './harness.ts';
 
@@ -40,7 +45,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
   for (const path of ['/api/asset/positions', '/api/asset/fills', '/api/asset/cash-flows', '/api/oil/pnl', '/api/options/performance', '/api/options/iv',
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history',
     '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history', '/api/cap-yt', '/api/cap-yt/history',
-    '/api/token-regime/state', '/api/token-regime/detail',
+    '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/alpha-control',
     '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/multi-leg',
     '/api/metrics/history', '/api/metrics/runtime',
     '/api/analytics/overview', '/api/analytics/attribution', '/api/analytics/execution',
@@ -70,7 +75,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }
-  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh', '/api/cap-yt/refresh', '/api/token-regime/refresh', '/api/funding-arb/refresh', '/api/funding-arb/watchlist/save', '/api/funding-arb/watchlist/delete', '/api/funding-arb/alerts/config', '/api/funding-arb/alerts/test']) {
+  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh', '/api/cap-yt/refresh', '/api/token-regime/refresh', '/api/token-regime/alpha-control/refresh', '/api/funding-arb/refresh', '/api/funding-arb/watchlist/save', '/api/funding-arb/watchlist/delete', '/api/funding-arb/alerts/config', '/api/funding-arb/alerts/test']) {
     assert.equal(isDisplayRead('POST', path), false, path);
   }
 });
@@ -1084,4 +1089,147 @@ test('perpetual quote 快照在修订号未变且 <1,000ms 内复用 markImmutab
   assert.notStrictEqual(sAfter1s, sUpdated);
   assert.equal(sAfter1s.generatedAt, now);
   assert.equal(sAfter1s.quotes[0]!.sourceTime, nextSourceTime);
+});
+
+test('/api/token-regime/alpha-control 支持 ReadViewCache 204、READ_BASE 增量与 writeEpoch 立即失效', async t => {
+  let clock = Date.UTC(2026, 11, 29, 10, 0, 0);
+  const contractAddr = '0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa';
+  const trStore = createTokenRegimeStore();
+  const { buckets, topHoldersPreview } = classifyAlphaHolderBuckets({
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    holders: [
+      { address: '0x76d7753100000000000000000000000000000001', pct: 91.0, amount: 9_100_000_000, isContract: true, nonce: 1, label: 'Vault' },
+      { address: '0x7d45571300000000000000000000000000000003', pct: 7.0, amount: 700_000_000, isContract: false, nonce: 0, createTimeMs: clock - 20 * 86_400_000 },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 30_000,
+    fdvUsd: 100_000_000,
+  });
+  const seed = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: `bsc:${contractAddr}`,
+    alphaId: 'ALPHA_778',
+    symbol: 'BTW',
+    name: 'Bitway',
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress: contractAddr,
+    decimals: 18,
+    listingTime: clock - 60 * 86_400_000,
+    onlineTge: true,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.01,
+    marketCapUsd: 20_000_000,
+    fdvUsd: 100_000_000,
+    circulatingSupply: 2_000_000_000,
+    totalSupply: 10_000_000_000,
+    alphaLiquidityUsd: 400_000,
+    alphaVolume24hUsd: 800_000,
+    dexLiquidityUsd: 150_000,
+    dexVolume24hUsd: 200_000,
+    dexTurnoverToLiq24h: 1.33,
+    totalSpotVol24hUsd: 1_000_000,
+    totalVol24hUsd: 20_000_000,
+    holdersCount: 30_000,
+    buckets,
+    topHoldersPreview,
+    security: {
+      verdict: 'CLEAN', supported: true, source: 'goplus_evm', isMintable: false, isHoneypot: false,
+      canTakeBackOwnership: false, transferPausable: false, isBlacklisted: false, selfdestruct: false,
+      slippageModifiable: false, isProxy: false, isOpenSource: true, buyTaxPct: 0, sellTaxPct: 0, transferTaxPct: 0,
+      holderCount: 30_000, criticalReasons: [], cautionReasons: [], checkedAt: clock,
+    },
+    perp: {
+      windowStage: 'window_b', hasBinancePerp: true, perpVenues: ['Binance'], totalOiUsd: 6_000_000, totalPerpVol24hUsd: 19_000_000,
+      oiToMcPct: 30, oiToFdvPct: 6, minFunding8h: -0.0006, maxFunding8h: -0.0002, compressed1hVenues: [],
+      perpCollisionIgnored: false, gateInDelisting: false, venueQuotes: [],
+    },
+    krw: { krwSpotVol24hUsd: 0, krwSpotSharePct: 0, krwTotalVolSharePct: 0, krwPremiumPct: null, upbitWarning: false, krwCollisionIgnored: false, venues: [] },
+    cycle: null,
+    unlockLinkage: { watchedTokenId: null, externalReal30dPct: null, externalReal90dPct: null, externalReal90dTokens: 0, nominal90dTokens: 0, nextRealUnlockAt: null },
+    discoveredAt: clock,
+    deepScannedAt: clock,
+  });
+  trStore.upsertAlphaControlSnapshots([seed]);
+  const feed = createTokenRegimeFeed({
+    store: trStore,
+    clients: createTokenRegimeClients({ fetchImpl: async () => { throw new Error('offline'); } }),
+    now: () => clock,
+  });
+  const harness = createHarness();
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'alpha-read-view-token',
+    moduleHttp: registerModuleHttp([tokenRegimeHttp({
+      state: opts => feed.stateView(opts),
+      detail: (id, r, iv, opts) => feed.detailView(id, r, iv, opts),
+      alphaControl: (q, opts) => feed.alphaControlView(q, opts),
+      refreshAlphaControl: (inp, sig) => feed.refreshAlphaControl(inp, sig),
+      search: (q, sig) => feed.searchCandidates(q, sig),
+      refresh: (tid, sig) => feed.refreshNow(tid, sig),
+      saveWatchedToken: inp => feed.saveWatchedToken(inp),
+      deleteWatchedToken: id => feed.deleteWatchedToken(id),
+      saveAddressTag: inp => feed.saveAddressTag(inp),
+      deleteAddressTag: (cid, addr, tid) => feed.deleteAddressTag(cid, addr, tid),
+      saveUnlockEvent: inp => feed.saveUnlockEvent(inp),
+      deleteUnlockEvent: id => feed.deleteUnlockEvent(id),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+  });
+
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const login = await rawHttp(base + '/login?token=alpha-read-view-token');
+  const rawSetCookie = login.headers['set-cookie'];
+  const cookie = (Array.isArray(rawSetCookie) ? rawSetCookie[0]! : String(rawSetCookie ?? '')).split(';')[0]!;
+
+  // 1) 首次读取拿到不可变视图与 READ_VERSION
+  const v0 = feed.alphaControlView();
+  assert.equal(isImmutableView(v0), true);
+  const r1 = await rawHttp(base + '/api/token-regime/alpha-control', { headers: { cookie, [READ_CACHE]: '1' } });
+  assert.equal(r1.status, 200);
+  const ver1 = String(r1.headers[READ_VERSION] ?? '');
+  assert.ok(ver1);
+  const text1 = r1.body.toString('utf8');
+
+  // 2) 未变更且 60s 内再次读取复用同一不可变对象并命中 204
+  clock += 5_000;
+  assert.strictEqual(feed.alphaControlView(), v0);
+  const r2 = await rawHttp(base + '/api/token-regime/alpha-control', { headers: { cookie, [READ_CACHE]: ver1 } });
+  assert.equal(r2.status, 204);
+
+  // 3) 写入观察池递增 writeEpoch 立即失效缓存，返回 READ_BASE 增量并精准联结 watchedTokenId
+  feed.saveWatchedToken({
+    id: 'btw',
+    symbol: 'BTW',
+    chains: [{ chainId: 56, tokenAddress: contractAddr, decimals: 18, blockscoutBaseUrl: null }],
+  });
+  const vAfterWrite = feed.alphaControlView();
+  assert.notStrictEqual(vAfterWrite, v0, 'writeEpoch 变更须立即失效 cachedAlphaControlView');
+  assert.equal(vAfterWrite.items[0]!.watchedTokenId, 'btw');
+
+  const r3 = await rawHttp(base + '/api/token-regime/alpha-control', { headers: { cookie, [READ_CACHE]: ver1 } });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers[READ_BASE], ver1, '小幅变更应返回 READ_BASE 增量补丁');
+  const ver3 = String(r3.headers[READ_VERSION] ?? '');
+  const restored = JSON.parse(restoreView(text1, JSON.parse(r3.body.toString('utf8')), versionLength(ver3))) as {
+    items: Array<{ watchedTokenId: string | null }>;
+  };
+  assert.equal(restored.items[0]!.watchedTokenId, 'btw');
 });

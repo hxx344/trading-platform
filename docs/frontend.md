@@ -34,7 +34,7 @@
 | 工作区 | 保存的条件 |
 | --- | --- |
 | 总览与资产 | [总览](global-risk.md)仅看异常。[绩效归因](analytics.md)总览与外部统计窗口、外部页签、策略与执行质量各自的显示范围和排序、资金效率两种口径的独立排序。[资产与持仓](asset.md)走势区间、维护方式、只读持仓列表的交易所、账户筛选、币种搜索和仅看有仓位 |
-| 市场与机会 | [行情监控](monitor.md)分市场记住图表指标、区间、比较腿和资金费统计区间。[Var](var-screener.md)显示全部、展开后的外所与曲线窗口。[币种阶段研判](token-regime.md)详情区间、粒度、OI 口径和叠加开关 |
+| 市场与机会 | [行情监控](monitor.md)分市场记住图表指标、区间、比较腿和资金费统计区间。[Var](var-screener.md)显示全部、展开后的外所与曲线窗口。[币种阶段研判](token-regime.md)详情区间、粒度、OI 口径、叠加开关与 Alpha 高控盘追踪窗口/三栏/辅助筛选（`tokenAlphaControl`） |
 | 交易中心 | 合约价差图手选的稳定度窗口、Var 详情曲线。[原油](oil.md)盈亏区间。[原生跨所](native-spread.md)已实现费率区间、两腿各自的订单簿档数。[CrossEx](crossex.md)组合状态、图表窗口和单位、盘口档数、资金费天数、记录页签及全部成交的视图、场所与每页条数。[DEX](dexspread.md)走势区间、分场所的账户图表、候选范围、预测挂单遥测窗口与配对、Entropy 成本分类和时段 |
 | 策略与风险 | [资金费套利](funding-arb.md)复盘持有时长与成交口径、可用的回补不足原因、详情时间窗及只读测算口径。机会榜明确带入的参数在当次优先，详情里的手动选择分别保存 |
 | 期权 | [期权链与收益统计](options.md)盘口精简或完整、收益结算币种 |
@@ -1553,6 +1553,10 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - **区域三（单币四维详情与三联同步叠图复盘）**：顶部 6 阶段结论与支持/冲突/中性人话证据列表 + 阶段切换时间线；三联同步 `SvgPlot`（共享 `HoverStore`：上层价格+阶段背景色带+大额充所/提币锚点、中层同集合或分所按币 OI、下层多所 8h 资金费率+0% 虚线）；2×2 四维明细卡片含地址手动打标签（写后即时重算 CEX 净流入并剔除内部归集）与真/假解锁日历区分；
   - **区域四（飞书监控告警折叠面板）**：4 类告警开关与门槛、关注目标阶段多选、`expectedRevision` 乐观锁（409 冲突载入最新）、测试卡片直发（60s 冷却）与近 100 条触发历史。
 - **本地预览、验证与回滚**：离线替身 `pnpm build:web; node scripts/dev-token-regime.ts [--port 4743]`；无 DOM 表单与叠图投影单测在 `web/test/token-regime-form.test.mjs`，真实无头 Chrome 双视口验收在 `web/browser/token-regime.test.mjs`（覆盖 `1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.266.0`（独立库 `token-regime.sqlite` 留存磁盘无害）。
+- **Binance Alpha 45–90 天高控盘追踪（2026-12-29，R2，回滚版本 `v0.411.2`）**：
+  - 静态新增子组件 `web/src/token-regime/TokenRegimeAlphaControlPanel.tsx`（不新增 lazy chunk），挂载于「区域一 · 全市场初筛雷达」与「区域二 · 深度观察池总览」之间，原有 4 大区块标题与雷达 `+ 加入观察池` 交互保持不变；样式收敛在 `web/src/token-regime/token-regime.css` 末尾 `.token-regime-alpha-*`（全用 `tokens.css` 设计令牌、零内联 `style=`、零 `<script>`、零外域 `<img>`，主表与展开持有者表均套 `.table-wrap` 内部横向滚动，满足 `1280×800` 与 `390×844` 零横向溢出）；
+  - 独立 `useLiveResource` 轮询 `GET /api/token-regime/alpha-control`（纳入 `isTokenRegimeKey` 统一失效），遵循标签页恢复 `resuming` 静默核对（保留筛选与展开明细）及离线/失联 `Callout`（标注上次快照 `MM-DD HH:mm`）；筛选状态通过 `useListFilters('tokenAlphaControl', ...)` 本地记忆（默认 `45–90天` 与 `高控盘候选` 页签，候选为空提供一键切至「观察待过考」）；手动刷新与单币重扫走 `RequestIds` + `x-pa-executor: 1`；兼容只读令牌短地址投影（`contractAddress` 缺失时安全展示 `contractShort` 并隐藏/禁用写按钮）；
+  - `+ 核验加入观察池` 经无 DOM 纯函数 `alphaRowToWatchlistDraft` 将 ETH/BSC/Base 官方合约安全预填到观察池表单并展示绿色已核验提示条（跳过 DexScreener 模糊搜索、保留人工最终点击确认），非支持链清空 EVM 合约字段并明示纯衍生品模式入池；页头 KPI 兼容展示 `alphaCandidate45_90Count`；区域四告警面板新增默认关闭的 `alphaControlCandidateEnabled` 勾选框并复用乐观锁与脏检查。详见 [token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04112)。
 
 ## 交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）
 

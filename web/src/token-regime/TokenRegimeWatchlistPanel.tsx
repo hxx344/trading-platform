@@ -3,7 +3,7 @@ import { Plus, Search, Trash2 } from 'lucide-react';
 import type { FormEvent } from 'react';
 import { shortHex, TOKEN_REGIME_SUPPORTED_CHAINS } from '../../../src/token-regime/contracts.ts';
 import type { SearchCandidateResult, TokenRegimeStateView } from '../../../src/token-regime/types.ts';
-import { TableEmpty } from '../StateViews.tsx';
+import { Callout, TableEmpty } from '../StateViews.tsx';
 import {
   chainShortName,
   fmtCompactUsd,
@@ -25,6 +25,7 @@ interface Props {
   onCloseAddForm: () => void;
   watchDraft: WatchlistDraft;
   onChangeWatchDraft: (next: WatchlistDraft | ((prev: WatchlistDraft) => WatchlistDraft)) => void;
+  alphaVerifiedBanner?: { tone: 'success' | 'info'; text: string } | null;
   searching: boolean;
   searchResult: SearchCandidateResult | null;
   watchSaving: boolean;
@@ -48,6 +49,7 @@ export function TokenRegimeWatchlistPanel({
   onCloseAddForm,
   watchDraft,
   onChangeWatchDraft,
+  alphaVerifiedBanner = null,
   searching,
   searchResult,
   watchSaving,
@@ -95,6 +97,12 @@ export function TokenRegimeWatchlistPanel({
               <span>{searching ? '检索中…' : '检索 DexScreener 候选合约 & DefiLlama'}</span>
             </button>
           </div>
+
+          {alphaVerifiedBanner ? (
+            <Callout tone={alphaVerifiedBanner.tone} className="token-regime-alpha-verified-callout">
+              {alphaVerifiedBanner.text}
+            </Callout>
+          ) : null}
 
           <div className="token-regime-form-grid">
             <label className="token-regime-field">

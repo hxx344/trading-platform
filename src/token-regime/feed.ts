@@ -17,6 +17,12 @@ import {
   type TokenRegimeAlertEvalInput,
   type TokenRegimeAlertsView,
 } from './alerts.ts';
+import type { AlphaControlClients } from './alpha-control-clients.ts';
+import type { AlphaControlRefreshResult, AlphaControlStateView } from './alpha-control-rules.ts';
+import {
+  createAlphaControlScanner,
+  type AlphaControlStateQuery,
+} from './alpha-control-scanner.ts';
 import {
   createTokenRegimeClients,
   dexBindingKey,
@@ -94,6 +100,11 @@ export interface TokenRegimeLoopContext {
 export interface TokenRegimeFeedOptions {
   dir?: string;
   clients?: TokenRegimeClients;
+  alphaClients?: AlphaControlClients | null;
+  alphaSilent?: boolean;
+  alphaDiscoveryIntervalMs?: number;
+  alphaDeepScanIntervalMs?: number;
+  alphaManualRefreshCooldownMs?: number;
   store?: TokenRegimeStore;
   perpetualQuotes?: () => readonly PerpetualQuote[];
   alertRobotName?: string | null;
@@ -137,6 +148,8 @@ export interface TokenRegimeFeed {
   overviewStatus(): TokenRegimeOverviewStatus;
   peekMarketMetrics(at?: number): TokenRegimeMarketMetricsSnapshot;
   detailView(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
+  alphaControlView(query?: AlphaControlStateQuery, options?: { touch?: boolean }): AlphaControlStateView;
+  refreshAlphaControl(input?: { alphaKey?: string | null }, signal?: AbortSignal): Promise<AlphaControlRefreshResult>;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   refreshNow(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
   pollOnce(signal?: AbortSignal, options?: { targetTokenId?: string | null; forceSlow?: boolean }): Promise<TokenRegimeStateView>;
@@ -359,6 +372,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     validUntil: number;
     value: TokenRegimeStateView;
   } | null = null;
+  const cachedAlphaControlViews = new Map<string, {
+    builtAt: number;
+    validUntil: number;
+    value: AlphaControlStateView;
+  }>();
+  let cachedAlphaBaseKey = '';
+  let alphaBgTask: Promise<void> | null = null;
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
   let lastPruneAt = 0;
@@ -386,6 +406,64 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   const radarSettlements = new WeakMap<RadarRowView, { rate: number; expiresAt: number }[]>();
   let sourceHealth: SourceHealthItem[] = [];
   const runtimeByTokenId = new Map<string, TokenRuntimeState>();
+
+  // 测试隔离护栏：调用方注入自定义 clients 替身且未显式提供 alphaClients 时静默零外网，零破坏既有离线单测。
+  const alphaSilent = options.alphaSilent === true
+    || options.alphaClients === null
+    || (options.clients !== undefined && options.alphaClients === undefined);
+  const alphaScanner = createAlphaControlScanner({
+    store,
+    clients: options.alphaClients,
+    silent: alphaSilent,
+    getPerpSnapshot: () => ({
+      bulkRowsByBase,
+      livePerpQuotes: options.perpetualQuotes?.() ?? [],
+    }),
+    getWatchedLinkage: () => ({
+      watchedTokens: store.listWatchedTokens(),
+      unlockEvents: store.listUnlockEvents(),
+    }),
+    onCandidateDiscovered: (record, at) => {
+      alerts.evaluateAlphaCandidate(record, at);
+    },
+    now,
+    log,
+    ...(options.alphaDiscoveryIntervalMs !== undefined ? { discoveryIntervalMs: options.alphaDiscoveryIntervalMs } : {}),
+    ...(options.alphaDeepScanIntervalMs !== undefined ? { deepScanIntervalMs: options.alphaDeepScanIntervalMs } : {}),
+    ...(options.alphaManualRefreshCooldownMs !== undefined ? { manualRefreshCooldownMs: options.alphaManualRefreshCooldownMs } : {}),
+  });
+
+  function buildAlphaControlView(query: AlphaControlStateQuery | undefined, at: number): AlphaControlStateView {
+    const st = store.status();
+    const samplingEnabled = store.samplingEnabled();
+    const baseKey = `${alphaScanner.version()}|${writeEpoch}|${store.revision()}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}`;
+    if (baseKey !== cachedAlphaBaseKey) {
+      cachedAlphaControlViews.clear();
+      cachedAlphaBaseKey = baseKey;
+    }
+    const minAge = typeof query?.minAgeDays === 'number' && Number.isFinite(query.minAgeDays) ? query.minAgeDays : null;
+    const maxAge = typeof query?.maxAgeDays === 'number' && Number.isFinite(query.maxAgeDays) ? query.maxAgeDays : null;
+    const verdict = query?.verdict ?? null;
+    const queryKey = `${minAge ?? ''}|${maxAge ?? ''}|${verdict ?? ''}`;
+    const hit = cachedAlphaControlViews.get(queryKey);
+    if (hit && at >= hit.builtAt && at <= hit.validUntil) {
+      return hit.value;
+    }
+    const raw = alphaScanner.stateView(query);
+    const view = markImmutableView<AlphaControlStateView>(raw);
+    let validUntil = at + 60_000;
+    for (const s of raw.sources) {
+      if (s.cooldownUntil !== null && s.cooldownUntil > at && s.cooldownUntil - 1 < validUntil) {
+        validUntil = s.cooldownUntil - 1;
+      }
+    }
+    if (cachedAlphaControlViews.size >= 16) {
+      const oldest = cachedAlphaControlViews.keys().next().value;
+      if (oldest !== undefined) cachedAlphaControlViews.delete(oldest);
+    }
+    cachedAlphaControlViews.set(queryKey, { builtAt: at, validUntil, value: view });
+    return view;
+  }
 
   function getOrInitRuntime(tokenId: string, symbol: string): TokenRuntimeState {
     let rt = runtimeByTokenId.get(tokenId);
@@ -1073,7 +1151,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const st = store.status();
     const samplingEnabled = store.samplingEnabled();
     const alertSummary = alerts.summary();
-    const cacheKey = `${writeEpoch}|${stateVersion}|${store.revision()}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}|${perpSourceMode}|${lastPollAt ?? ''}|${alertSummary.enabled ? 1 : 0}|${alertSummary.activeRuleCount}|${alertSummary.recent24hCount}`;
+    const cacheKey = `${writeEpoch}|${stateVersion}|${alphaScanner.version()}|${store.revision()}|${samplingEnabled ? 1 : 0}|${st.degraded ? 1 : 0}|${st.error ?? ''}|${perpSourceMode}|${lastPollAt ?? ''}|${alertSummary.enabled ? 1 : 0}|${alertSummary.activeRuleCount}|${alertSummary.recent24hCount}`;
     if (
       cachedStateView
       && cachedStateView.key === cacheKey
@@ -1180,6 +1258,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       if (samplingEnabled && options.perpetualQuotes) boundExpiry(at + 1_000);
     }
 
+    const alphaView = buildAlphaControlView(undefined, at);
+    if (alphaView.counts.total > 0) boundExpiry(at + 60_000);
+
     const view = markImmutableView<TokenRegimeStateView>({
       generatedAt: at,
       lastPollAt,
@@ -1194,6 +1275,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         watchedLimit: 20,
         highRiskOrSqueezeCount,
         alerts24hCount: alertSummary.recent24hCount,
+        alphaCandidate45_90Count: alphaView.counts.candidateInDefaultWindow,
       },
       radar: currentRadar.slice(0, 120),
       watchlist: summaries,
@@ -1635,6 +1717,31 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       return buildStateView(at);
     },
 
+    alphaControlView(query, opts) {
+      const at = now();
+      if (opts?.touch) lastViewerAt = at;
+      return buildAlphaControlView(query, at);
+    },
+
+    async refreshAlphaControl(input, signal) {
+      const at = now();
+      lastViewerAt = at;
+      const targetAlphaKey = input?.alphaKey?.trim() || null;
+      if (!store.samplingEnabled() || stopped) {
+        return {
+          refreshed: false,
+          cooldownRemainingMs: 0,
+          targetAlphaKey,
+          state: buildAlphaControlView(undefined, at),
+        };
+      }
+      const res = await alphaScanner.refreshNow({ alphaKey: targetAlphaKey, signal });
+      return {
+        ...res,
+        state: buildAlphaControlView(undefined, now()),
+      };
+    },
+
     radarUsage() {
       let points = 0, bytes = 0;
       for (const ring of ringBySymbol.values()) {
@@ -1973,6 +2080,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         if (store.saveSampling(target, at)) {
           writeEpoch++;
           interruptSampling(target.tokenId);
+          if (target.tokenId === undefined) alphaScanner.notifySamplingChanged(target.samplingEnabled);
+          else alphaScanner.notifyWriteEpochChanged();
         }
         return { refreshed: false, cooldownRemainingMs: 0, state: buildStateView(at) };
       }
@@ -2011,6 +2120,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         if (rt) rt.lastHolderAt = 0;
       }
       writeEpoch++;
+      alphaScanner.notifyWriteEpochChanged();
       if (input.enabled === false) interruptSampling(saved.id);
       return buildStateView(at);
     },
@@ -2020,6 +2130,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       writeEpoch++;
       store.deleteWatchedToken(id);
       runtimeByTokenId.delete(id);
+      alphaScanner.notifyWriteEpochChanged();
       return buildStateView(at);
     },
 
@@ -2030,6 +2141,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       writeEpoch++;
       store.editAddressTags(() => store.saveAddressTag(input, at), input.tokenId, reclassifyAfterTagChange);
+      alphaScanner.notifyWriteEpochChanged();
       return buildStateView(at);
     },
 
@@ -2037,6 +2149,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       writeEpoch++;
       store.editAddressTags(() => store.deleteAddressTag(chainId, address, tokenId), tokenId, reclassifyAfterTagChange);
+      alphaScanner.notifyWriteEpochChanged();
       return buildStateView(at);
     },
 
@@ -2047,6 +2160,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       writeEpoch++;
       store.saveUnlockEvent(input, at);
+      alphaScanner.notifyWriteEpochChanged();
       return buildStateView(at);
     },
 
@@ -2054,6 +2168,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const at = now();
       writeEpoch++;
       store.deleteUnlockEvent(id);
+      alphaScanner.notifyWriteEpochChanged();
       return buildStateView(at);
     },
 
@@ -2085,6 +2200,20 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           }
         }
         if (stopped || context.stopped()) break;
+        // 独立慢速分层调度（L049）：不占用 runPoll 45s 预算，受 sampling.enabled 与停机信号控制
+        if (store.samplingEnabled() && !alphaScanner.isSilent() && !alphaBgTask) {
+          const task = alphaScanner.tick(stopController.signal)
+            .then(() => undefined)
+            .catch(error => {
+              if (!stopped && !context.stopped() && !stopController.signal.aborted) {
+                log?.(`token-regime/alpha-control: 后台扫描失败：${sanitizeTokenRegimeError(error)}`);
+              }
+            })
+            .finally(() => {
+              if (alphaBgTask === task) alphaBgTask = null;
+            });
+          alphaBgTask = task;
+        }
         const active = now() - lastViewerAt < activeViewerTtlMs;
         const targetInterval = active ? activePollMs : idlePollMs;
         // L049：扣除本轮请求耗时，保证稳定周期
@@ -2100,6 +2229,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     shutdown() {
       if (stopped) return;
       stopped = true;
+      alphaScanner.shutdown();
       stopController.abort(new Error('token-regime shutdown'));
     },
 
@@ -2109,6 +2239,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       this.shutdown();
       store.close();
       void clients.close().catch(() => {});
+      void alphaScanner.close().catch(() => {});
     },
   };
 }

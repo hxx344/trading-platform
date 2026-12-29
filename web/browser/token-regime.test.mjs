@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import {
+  classifyAlphaHolderBuckets,
+  createEmptyAlphaBuckets,
+  evaluateAlphaControlToken,
+} from '../../src/token-regime/alpha-control-rules.ts';
 import { BUILTIN_CEX_SEEDS } from '../../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../../src/token-regime/feed.ts';
 import { tokenRegimeHttp } from '../../src/token-regime/http.ts';
@@ -10,9 +15,568 @@ import { createTokenRegimeStore } from '../../src/token-regime/store.ts';
 import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const ONDO_ADDR = '0xfaba6f8e4a5e8ab82f62fe7c39859fa577269be3';
+const BTW_ADDR = '0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa';
 const MM_ADDR = '0x111111111111111111111111111111111111abcd';
 const BN_HOT = BUILTIN_CEX_SEEDS[0].address;
 const BN_HOT2 = BUILTIN_CEX_SEEDS[1].address;
+
+function seedAlphaControlFixtures(store, clock) {
+  const DAY_MS = 86_400_000;
+  const clusterTs = clock - 35 * DAY_MS;
+  const emptyUnlock = {
+    watchedTokenId: null,
+    externalReal30dPct: null,
+    externalReal90dPct: null,
+    externalReal90dTokens: 0,
+    nominal90dTokens: 0,
+    nextRealUnlockAt: null,
+  };
+  const cleanSec = (overrides = {}) => ({
+    verdict: 'CLEAN',
+    supported: true,
+    source: 'goplus_evm',
+    isMintable: false,
+    isHoneypot: false,
+    canTakeBackOwnership: false,
+    transferPausable: false,
+    isBlacklisted: false,
+    selfdestruct: false,
+    slippageModifiable: false,
+    isProxy: false,
+    isOpenSource: true,
+    buyTaxPct: 0,
+    sellTaxPct: 0,
+    transferTaxPct: 0,
+    holderCount: 18_500,
+    criticalReasons: [],
+    cautionReasons: [],
+    checkedAt: clock - 300_000,
+    ...overrides,
+  });
+  const basePerp = (overrides = {}) => ({
+    windowStage: 'window_b',
+    hasBinancePerp: true,
+    perpVenues: ['Binance', 'Bybit', 'Gate'],
+    totalOiUsd: 8_600_000,
+    totalPerpVol24hUsd: 24_500_000,
+    oiToMcPct: 35.8,
+    oiToFdvPct: 7.0,
+    minFunding8h: -0.0008,
+    maxFunding8h: -0.0002,
+    compressed1hVenues: [],
+    perpCollisionIgnored: false,
+    gateInDelisting: false,
+    venueQuotes: [],
+    ...overrides,
+  });
+  const baseKrw = (overrides = {}) => ({
+    krwSpotVol24hUsd: 0,
+    krwSpotSharePct: 0,
+    krwTotalVolSharePct: 0,
+    krwPremiumPct: null,
+    upbitWarning: false,
+    krwCollisionIgnored: false,
+    venues: [],
+    ...overrides,
+  });
+  const baseCycle = (overrides = {}) => ({
+    source: 'Binance-Perp',
+    days: 62,
+    firstDate: '2026-10-10',
+    ath: 0.032,
+    athDate: '2026-10-18',
+    atl: 0.011,
+    atlDate: '2026-12-01',
+    rawMaxPumpX: 2.9,
+    cleanMaxPumpX: 2.4,
+    closeMaxPumpX: 2.1,
+    closeLowDate: '2026-10-11',
+    closeHighDate: '2026-10-18',
+    runupFrom180dLowX: 1.12,
+    athDrawdownPct: -61.5,
+    pricePos30dPct: 14.2,
+    volRatio7dToPeakPct: 8.4,
+    isGraveyard: false,
+    isExtended180d: false,
+    isSuffocatedWashout: true,
+    ...overrides,
+  });
+
+  const btwBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    holders: [
+      { address: '0x76d7753100000000000000000000000000000001', pct: 80.0, amount: 8_000_000_000, isContract: true, nonce: 1, label: 'BSC Vesting Vault' },
+      { address: '0xcd3e5e5c00000000000000000000000000000002', pct: 12.1, amount: 1_210_000_000, isContract: true, nonce: 1, label: 'Gnosis Safe 4/6' },
+      { address: '0xbd53000000000000000000000000000000000010', pct: 3.1, amount: 310_000_000, isContract: false, nonce: 0, createTimeMs: clusterTs },
+      { address: '0x9948000000000000000000000000000000000011', pct: 2.9, amount: 290_000_000, isContract: false, nonce: 0, createTimeMs: clusterTs + 120_000 },
+      { address: '0x543714f349970cd3b02d6dc6a85ac8641f2bb3a3', pct: 1.0, amount: 100_000_000, isContract: false, nonce: 60 },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 44_865,
+    fdvUsd: 120_000_000,
+    krwSpotSharePct: 0,
+    krwSpotVol24hUsd: 0,
+  });
+  const recBtw = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: `bsc:${BTW_ADDR}`,
+    alphaId: 'ALPHA_778',
+    symbol: 'BTW',
+    name: 'Bitway',
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress: BTW_ADDR,
+    decimals: 18,
+    listingTime: clock - 62 * DAY_MS,
+    onlineTge: true,
+    onlineAirdrop: true,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.0123,
+    marketCapUsd: 24_000_000,
+    fdvUsd: 120_000_000,
+    circulatingSupply: 2_000_000_000,
+    totalSupply: 10_000_000_000,
+    alphaLiquidityUsd: 420_000,
+    alphaVolume24hUsd: 800_000,
+    dexLiquidityUsd: 150_000,
+    dexVolume24hUsd: 200_000,
+    dexTurnoverToLiq24h: 1.33,
+    totalSpotVol24hUsd: 1_000_000,
+    totalVol24hUsd: 25_500_000,
+    holdersCount: 44_865,
+    buckets: btwBuckets.buckets,
+    topHoldersPreview: btwBuckets.topHoldersPreview,
+    security: cleanSec({ holderCount: 44_865 }),
+    perp: basePerp(),
+    krw: baseKrw(),
+    cycle: baseCycle(),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const naorisBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'base',
+    evmChainId: 8453,
+    holders: [
+      { address: '0x2222000000000000000000000000000000000001', pct: 74.5, amount: 745_000_000, isContract: true, nonce: 1, label: 'Treasury Timelock' },
+      { address: '0x2222000000000000000000000000000000000002', pct: 15.0, amount: 150_000_000, isContract: false, nonce: 0, createTimeMs: clusterTs },
+      { address: '0x543714f349970cd3b02d6dc6a85ac8641f2bb3a3', pct: 6.2, amount: 62_000_000, isContract: false, nonce: 80 },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 19_200,
+    fdvUsd: 95_000_000,
+  });
+  const recNaoris = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'base:0x222245b0ee1ee319a660a5e3d604ca0ffa352222',
+    alphaId: 'ALPHA_785',
+    symbol: 'NAORIS',
+    name: 'Naoris Protocol',
+    chainNorm: 'base',
+    chainIdRaw: '8453',
+    evmChainId: 8453,
+    contractAddress: '0x222245b0ee1ee319a660a5e3d604ca0ffa352222',
+    decimals: 18,
+    listingTime: clock - 74 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: true,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.095,
+    marketCapUsd: 22_000_000,
+    fdvUsd: 95_000_000,
+    circulatingSupply: 231_500_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 380_000,
+    alphaVolume24hUsd: 640_000,
+    dexLiquidityUsd: 410_000,
+    dexVolume24hUsd: 520_000,
+    dexTurnoverToLiq24h: 1.27,
+    totalSpotVol24hUsd: 1_160_000,
+    totalVol24hUsd: 13_960_000,
+    holdersCount: 19_200,
+    buckets: naorisBuckets.buckets,
+    topHoldersPreview: naorisBuckets.topHoldersPreview,
+    security: cleanSec({ verdict: 'CAUTION', isProxy: true, cautionReasons: ['可升级代理合约(Proxy)'] }),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit', 'OKX'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 74 }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const bareBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    holders: [
+      { address: '0x3333000000000000000000000000000000000001', pct: 1.8, amount: 18_000_000, isContract: true, nonce: 1 },
+      { address: '0x3333000000000000000000000000000000000002', pct: 55.0, amount: 550_000_000, isContract: false, nonce: 14 },
+      { address: '0x3333000000000000000000000000000000000003', pct: 34.0, amount: 340_000_000, isContract: false, nonce: 9 },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 11_400,
+    fdvUsd: 68_000_000,
+  });
+  const recBare = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'bsc:0x333345b0ee1ee319a660a5e3d604ca0ffa353333',
+    alphaId: 'ALPHA_791',
+    symbol: 'BARE',
+    name: 'Bare EOA Labs',
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress: '0x333345b0ee1ee319a660a5e3d604ca0ffa353333',
+    decimals: 18,
+    listingTime: clock - 58 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.068,
+    marketCapUsd: 16_000_000,
+    fdvUsd: 68_000_000,
+    circulatingSupply: 235_000_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 290_000,
+    alphaVolume24hUsd: 450_000,
+    dexLiquidityUsd: 120_000,
+    dexVolume24hUsd: 190_000,
+    dexTurnoverToLiq24h: 1.58,
+    totalSpotVol24hUsd: 640_000,
+    totalVol24hUsd: 5_240_000,
+    holdersCount: 11_400,
+    buckets: bareBuckets.buckets,
+    topHoldersPreview: bareBuckets.topHoldersPreview,
+    security: cleanSec(),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 58, isSuffocatedWashout: false }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const recUnpen = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'citrea:0x555545b0ee1ee319a660a5e3d604ca0ffa355555',
+    alphaId: 'ALPHA_809',
+    symbol: 'CITRX',
+    name: 'Citrea L2 Token',
+    chainNorm: 'citrea',
+    chainIdRaw: '5115',
+    evmChainId: null,
+    contractAddress: '0x555545b0ee1ee319a660a5e3d604ca0ffa355555',
+    decimals: 18,
+    listingTime: clock - 66 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.42,
+    marketCapUsd: 32_000_000,
+    fdvUsd: 160_000_000,
+    circulatingSupply: 76_000_000,
+    totalSupply: 380_000_000,
+    alphaLiquidityUsd: 350_000,
+    alphaVolume24hUsd: 540_000,
+    dexLiquidityUsd: null,
+    dexVolume24hUsd: null,
+    dexTurnoverToLiq24h: null,
+    totalSpotVol24hUsd: 540_000,
+    totalVol24hUsd: 6_240_000,
+    holdersCount: 8_200,
+    buckets: createEmptyAlphaBuckets('unpenetrated', 'none', 8_200),
+    topHoldersPreview: [],
+    security: cleanSec({ verdict: 'UNKNOWN', supported: false, source: 'none', checkedAt: null }),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 66, isSuffocatedWashout: false }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const recSol = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'solana:So11111111111111111111111111111111111111112',
+    alphaId: 'ALPHA_810',
+    symbol: 'SOLX',
+    name: 'Solana Alpha Coin',
+    chainNorm: 'solana',
+    chainIdRaw: 'CT_501',
+    evmChainId: null,
+    contractAddress: 'So11111111111111111111111111111111111111112',
+    decimals: 9,
+    listingTime: clock - 60 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.15,
+    marketCapUsd: 18_000_000,
+    fdvUsd: 75_000_000,
+    circulatingSupply: 120_000_000,
+    totalSupply: 500_000_000,
+    alphaLiquidityUsd: 350_000,
+    alphaVolume24hUsd: 620_000,
+    dexLiquidityUsd: 240_000,
+    dexVolume24hUsd: 400_000,
+    dexTurnoverToLiq24h: 1.67,
+    totalSpotVol24hUsd: 1_020_000,
+    totalVol24hUsd: 7_200_000,
+    holdersCount: 15_000,
+    buckets: createEmptyAlphaBuckets('partial', 'okx_web3', 15_000),
+    topHoldersPreview: [],
+    security: cleanSec({ source: 'goplus_solana' }),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 60, isSuffocatedWashout: false }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const axisBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'ethereum',
+    evmChainId: 1,
+    holders: [
+      { address: '0x6666000000000000000000000000000000000001', pct: 65.0, amount: 650_000_000, isContract: true, nonce: 1, label: 'Foundation Lock' },
+      { address: '0x6666000000000000000000000000000000000002', pct: 28.0, amount: 280_000_000, isContract: false, nonce: 12 },
+      { address: '0xe1ccd4e89cd4f838c7f79853a25197ec8b78dd76', pct: 0.4, amount: 4_000_000, isContract: false, nonce: 42 },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 14_300,
+    fdvUsd: 140_000_000,
+    krwSpotSharePct: 58.6,
+    krwSpotVol24hUsd: 1_240_000,
+  });
+  const recAxis = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'ethereum:0x666645b0ee1ee319a660a5e3d604ca0ffa356666',
+    alphaId: 'ALPHA_811',
+    symbol: 'AXIS',
+    name: 'Axis KRW Sample',
+    chainNorm: 'ethereum',
+    chainIdRaw: '1',
+    evmChainId: 1,
+    contractAddress: '0x666645b0ee1ee319a660a5e3d604ca0ffa356666',
+    decimals: 18,
+    listingTime: clock - 68 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.14,
+    marketCapUsd: 42_000_000,
+    fdvUsd: 140_000_000,
+    circulatingSupply: 300_000_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 320_000,
+    alphaVolume24hUsd: 875_000,
+    dexLiquidityUsd: 180_000,
+    dexVolume24hUsd: 0,
+    dexTurnoverToLiq24h: 0,
+    totalSpotVol24hUsd: 2_115_000,
+    totalVol24hUsd: 5_915_000,
+    holdersCount: 14_300,
+    buckets: axisBuckets.buckets,
+    topHoldersPreview: axisBuckets.topHoldersPreview,
+    security: cleanSec(),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw({ krwSpotVol24hUsd: 1_240_000, krwSpotSharePct: 58.6, krwTotalVolSharePct: 21.0 }),
+    cycle: baseCycle({ days: 68, isSuffocatedWashout: false }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const crossBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    holders: [
+      { address: '0x7777000000000000000000000000000000000001', pct: 91.5, amount: 915_000_000, isContract: true, nonce: 1, label: 'LayerZero OFT Bridge Escrow' },
+      { address: '0x7777000000000000000000000000000000000002', pct: 4.5, amount: 45_000_000, isContract: true, nonce: 1, label: 'Ecosystem Lock' },
+    ],
+    penetrationSource: 'okx_web3_rpc',
+    rpcAttempted: true,
+    rpcSucceeded: true,
+    holderCount: 9_800,
+    fdvUsd: 80_000_000,
+  });
+  const recCross = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'bsc:0x777745b0ee1ee319a660a5e3d604ca0ffa357777',
+    alphaId: 'ALPHA_814',
+    symbol: 'CROSS',
+    name: 'Cross Bridge L1',
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress: '0x777745b0ee1ee319a660a5e3d604ca0ffa357777',
+    decimals: 18,
+    listingTime: clock - 55 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.08,
+    marketCapUsd: 21_000_000,
+    fdvUsd: 80_000_000,
+    circulatingSupply: 262_500_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 260_000,
+    alphaVolume24hUsd: 480_000,
+    dexLiquidityUsd: 160_000,
+    dexVolume24hUsd: 240_000,
+    dexTurnoverToLiq24h: 1.5,
+    totalSpotVol24hUsd: 720_000,
+    totalVol24hUsd: 4_120_000,
+    holdersCount: 9_800,
+    buckets: crossBuckets.buckets,
+    topHoldersPreview: crossBuckets.topHoldersPreview,
+    security: cleanSec(),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 55, isSuffocatedWashout: false }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const recNew30 = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'base:0xaaaa45b0ee1ee319a660a5e3d604ca0ffa35aaaa',
+    alphaId: 'ALPHA_850',
+    symbol: 'NEW30',
+    name: 'Fresh 30d Alpha',
+    chainNorm: 'base',
+    chainIdRaw: '8453',
+    evmChainId: 8453,
+    contractAddress: '0xaaaa45b0ee1ee319a660a5e3d604ca0ffa35aaaa',
+    decimals: 18,
+    listingTime: clock - 30 * DAY_MS,
+    onlineTge: true,
+    onlineAirdrop: true,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.045,
+    marketCapUsd: 12_000_000,
+    fdvUsd: 45_000_000,
+    circulatingSupply: 266_000_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 360_000,
+    alphaVolume24hUsd: 690_000,
+    dexLiquidityUsd: 210_000,
+    dexVolume24hUsd: 290_000,
+    dexTurnoverToLiq24h: 1.38,
+    totalSpotVol24hUsd: 980_000,
+    totalVol24hUsd: 9_480_000,
+    holdersCount: 16_800,
+    buckets: btwBuckets.buckets,
+    topHoldersPreview: btwBuckets.topHoldersPreview,
+    security: cleanSec(),
+    perp: basePerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit'] }),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 30 }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const recOld120 = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'ethereum:0xbbbb45b0ee1ee319a660a5e3d604ca0ffa35bbbb',
+    alphaId: 'ALPHA_710',
+    symbol: 'OLD120',
+    name: 'Mature 120d Alpha',
+    chainNorm: 'ethereum',
+    chainIdRaw: '1',
+    evmChainId: 1,
+    contractAddress: '0xbbbb45b0ee1ee319a660a5e3d604ca0ffa35bbbb',
+    decimals: 18,
+    listingTime: clock - 120 * DAY_MS,
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.095,
+    marketCapUsd: 28_000_000,
+    fdvUsd: 95_000_000,
+    circulatingSupply: 294_000_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 390_000,
+    alphaVolume24hUsd: 510_000,
+    dexLiquidityUsd: 320_000,
+    dexVolume24hUsd: 430_000,
+    dexTurnoverToLiq24h: 1.34,
+    totalSpotVol24hUsd: 940_000,
+    totalVol24hUsd: 11_440_000,
+    holdersCount: 27_400,
+    buckets: naorisBuckets.buckets,
+    topHoldersPreview: naorisBuckets.topHoldersPreview,
+    security: cleanSec(),
+    perp: basePerp(),
+    krw: baseKrw(),
+    cycle: baseCycle({ days: 120 }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const records = [recBtw, recNaoris, recBare, recUnpen, recSol, recAxis, recCross, recNew30, recOld120];
+  store.upsertAlphaControlSnapshots(records);
+  store.saveAlphaControlMeta({
+    lastDiscoveryAt: clock - 600_000,
+    lastDeepScanAt: clock - 300_000,
+    universeTotal: 420,
+    inWindow45_90Count: records.filter(r => r.inDefaultWindow).length,
+    sources: [
+      { key: 'alpha_list', label: 'Binance Alpha 列表', ok: true, degraded: false, at: clock - 600_000, cooldownUntil: null, detail: '浏览器验收样本', error: null },
+    ],
+    updatedAt: clock - 300_000,
+  });
+}
 
 let browser;
 before(async () => {
@@ -67,6 +631,8 @@ async function startTokenRegimePage(t, size, { alertOutboxAvailable = true } = {
       recipientAddress: null,
       note: '生态多签留存',
     }, clock - 3_600_000);
+
+    seedAlphaControlFixtures(store, clock);
 
     const hour = 3_600_000;
     const baseTs = Math.floor(clock / hour) * hour;
@@ -225,6 +791,8 @@ async function startTokenRegimePage(t, size, { alertOutboxAvailable = true } = {
       moduleHttp: registerModuleHttp([tokenRegimeHttp({
         state: opts => feed.stateView(opts),
         detail: (id, r, iv, opts) => feed.detailView(id, r, iv, opts),
+        alphaControl: (q, opts) => feed.alphaControlView(q, opts),
+        refreshAlphaControl: (inp, sig) => feed.refreshAlphaControl(inp, sig),
         search: (q, sig) => feed.searchCandidates(q, sig),
         refresh: (tid, sig) => feed.refreshNow(tid, sig),
         saveWatchedToken: inp => feed.saveWatchedToken(inp),
@@ -442,5 +1010,99 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     assert.equal(layout.inlineStyles, 0, '移动端不允许内联 style');
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `移动端零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `移动端零控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
+  });
+
+  for (const size of [viewport, mobile]) test(`Alpha 高控盘猎手 ${size.width}：默认 45–90d、窗口记忆、三栏与四桶展开、安全核验入池、告警开关与零溢出/CSP`, async t => {
+    const { page, consoleErrors, failedUrls } = await startTokenRegimePage(t, size);
+    const alphaPanel = page.locator('.token-regime-alpha-panel');
+    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币）').waitFor();
+
+    // 页头 KPI 展示 Alpha 45–90d 高控盘计数
+    const kpis = page.locator('.token-regime-kpis');
+    await kpis.getByText('Alpha 45–90d 高控盘').waitFor();
+
+    // 默认 45–90 天窗口 + 高控盘候选页签（BTW 与 NAORIS，不含 30d NEW30 / 120d OLD120）
+    const defaultAgeBtn = alphaPanel.getByRole('button', { name: '45–90天 (默认)' });
+    assert.equal(await defaultAgeBtn.getAttribute('aria-pressed'), 'true');
+    const candTab = alphaPanel.getByRole('button', { name: '高控盘候选 (2)' });
+    assert.equal(await candTab.getAttribute('aria-pressed'), 'true');
+    await alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first().waitFor();
+    await alphaPanel.locator('tbody tr', { hasText: 'NAORIS' }).first().waitFor();
+    assert.equal(await alphaPanel.locator('tbody tr', { hasText: 'NEW30' }).count(), 0);
+    assert.equal(await alphaPanel.locator('tbody tr', { hasText: 'OLD120' }).count(), 0);
+
+    // 展开 BTW 明细：展示完整支持人话证据与 Top 持有者四桶短地址
+    const btwRow = alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first();
+    await btwRow.getByRole('button', { name: /明细/ }).click();
+    await alphaPanel.getByText('完整确定性人话证据').waitFor();
+    await alphaPanel.getByText('Top 持有者四桶短地址预览').waitFor();
+    await alphaPanel.getByText('BSC Vesting Vault').waitFor();
+
+    // 切换至「观察待过考 (3)」：核验 T2 裸 EOA 风险、不可穿透链诚实标「未穿透」、Solana 非 EVM
+    await alphaPanel.getByRole('button', { name: '观察待过考 (3)' }).click();
+    await alphaPanel.locator('tbody tr', { hasText: 'BARE' }).first().waitFor();
+    const unpenRow = alphaPanel.locator('tbody tr', { hasText: 'CITRX' }).first();
+    await unpenRow.waitFor();
+    assert.match(await unpenRow.innerText(), /未穿透/);
+
+    // 非 EVM 链（SOLX / Solana）点击「+ 核验加入观察池」：清空 EVM 合约并明示纯衍生品模式
+    let searchCalls = 0;
+    page.on('request', req => {
+      if (req.url().includes('/api/token-regime/search')) searchCalls++;
+    });
+    const solRow = alphaPanel.locator('tbody tr', { hasText: 'SOLX' }).first();
+    await solRow.getByRole('button', { name: '+ 核验加入观察池' }).click();
+    const watchForm = page.locator('form.token-regime-form-box');
+    await watchForm.getByText(/已清空 EVM 合约字段，暂以纯衍生品模式加入深度观察池/).waitFor();
+    assert.equal(await watchForm.getByPlaceholder('0x...').inputValue(), '');
+    assert.equal(searchCalls, 0, 'Alpha 非 EVM 核验入池不得发起 DexScreener 模糊搜索');
+
+    // 切换至「排雷淘汰 (2)」：展开 AXIS 核验隐藏韩所冷仓警示与 CROSS 跨链桥假象
+    await alphaPanel.getByRole('button', { name: '排雷淘汰 (2)' }).click();
+    await alphaPanel.locator('tbody tr', { hasText: 'CROSS' }).first().waitFor();
+    const axisRow = alphaPanel.locator('tbody tr', { hasText: 'AXIS' }).first();
+    await axisRow.getByRole('button', { name: /明细/ }).click();
+    await alphaPanel.getByText(/隐藏韩所冷钱包预警/).waitFor();
+
+    // 切换至「30–120天」并重载页面：验证窗口与页签筛选记忆生效
+    await alphaPanel.getByRole('button', { name: '30–120天' }).click();
+    await alphaPanel.getByRole('button', { name: '高控盘候选 (4)' }).click();
+    await alphaPanel.locator('tbody tr', { hasText: 'NEW30' }).first().waitFor();
+    await alphaPanel.locator('tbody tr', { hasText: 'OLD120' }).first().waitFor();
+    await page.reload();
+    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币）').waitFor();
+    assert.equal(await alphaPanel.getByRole('button', { name: '30–120天' }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await alphaPanel.getByRole('button', { name: '高控盘候选 (4)' }).getAttribute('aria-pressed'), 'true');
+
+    // 切回 45–90 天默认窗并点击 BTW「+ 核验加入观察池」：跳过模糊搜、绿色校验条、安全预填 BSC 合约、人工确认入池
+    await alphaPanel.getByRole('button', { name: '45–90天 (默认)' }).click();
+    const btwRow2 = alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first();
+    await btwRow2.getByRole('button', { name: '+ 核验加入观察池' }).click();
+    await watchForm.getByText(/合约来自 Binance Alpha 官方列表并已完成 GoPlus\/价格校验/).waitFor();
+    assert.equal(await watchForm.getByPlaceholder('0x...').inputValue(), BTW_ADDR);
+    assert.equal(searchCalls, 0, 'Alpha 已核验 EVM 合约入池须跳过 DexScreener 模糊搜索');
+    await watchForm.getByRole('button', { name: '确认加入观察池' }).click();
+    await page.getByText('已将 BTW 加入深度观察池').waitFor();
+    await alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first().getByRole('button', { name: '查看详情' }).waitFor();
+
+    // 区域四飞书告警面板：验证 Alpha 高控盘候选提醒开关默认关闭并可保存持久化
+    await page.locator('.token-regime-alerts-summary').click();
+    const alertsPanel = page.locator('.token-regime-alerts-panel');
+    const alphaAlertCheck = alertsPanel.getByLabel(/Alpha 新币（45–90d）首次入高控盘候选提醒/);
+    assert.equal(await alphaAlertCheck.isChecked(), false);
+    await alphaAlertCheck.check();
+    await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertsPanel.getByText(/已保存告警配置/).waitFor();
+
+    // 零横向溢出、零非图表内联 [style]、零 CSP/控制台错误
+    const layout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.token-regime-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(layout.overflow <= 1, `${size.width}px 横向溢出 ${layout.overflow}px`);
+    assert.equal(layout.inlineStyles, 0, `${size.width}px 不允许业务内联 style`);
+    assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `Alpha 场景零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
+    assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `Alpha 场景零控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });
 });

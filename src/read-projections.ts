@@ -9,7 +9,8 @@ import type { CrossExLocalSnapshot } from './crossex/service.ts';
 import type { ExDivStateView } from './exdiv-arb/types.ts';
 import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from './funding-arb/types.ts';
 import type { CrowdSecView } from './service/crowdsec.ts';
-import type { TokenRegimeDetailView, TokenRegimeStateView, WatchedTokenSummaryView } from './token-regime/types.ts';
+import type { AlphaControlStateView } from './token-regime/alpha-control-rules.ts';
+import type { SourceHealthItem, TokenRegimeDetailView, TokenRegimeStateView, WatchedTokenSummaryView } from './token-regime/types.ts';
 
 function shortHex(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -19,6 +20,28 @@ function shortHex(raw: string | null | undefined): string | null {
     return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
   }
   return trimmed.slice(0, 16);
+}
+
+const PUBLIC_LONG_HEX_RE = /0x[0-9a-fA-F]{32,}/g;
+const PUBLIC_URL_RE = /https?:\/\/[^\s"'<>]+/g;
+
+function shortenPublicHex(raw: string): string {
+  return raw
+    .replace(PUBLIC_URL_RE, '[url]')
+    .replace(PUBLIC_LONG_HEX_RE, m => shortHex(m) ?? m.slice(0, 10));
+}
+
+function projectAlphaSources(sources: readonly SourceHealthItem[]): unknown[] {
+  return sources.map(s => ({
+    key: s.key,
+    label: s.label,
+    ok: s.ok,
+    degraded: s.degraded,
+    at: s.at,
+    cooldownUntil: s.cooldownUntil,
+    detail: shortenPublicHex(s.detail),
+    error: s.error ? shortenPublicHex(s.error) : null,
+  }));
 }
 
 /** Read-only projection for GET /api/crowdsec (system scope). Attacker IPs are aliased by `address` in `createRedactor`. */
@@ -685,9 +708,249 @@ export function readTokenTokenRegimeStateView(view: TokenRegimeStateView): unkno
     storageError: view.storageError,
     perpSourceMode: view.perpSourceMode,
     sources: view.sources,
-    kpis: view.kpis,
+    kpis: {
+      radarCandidateCount: view.kpis.radarCandidateCount,
+      watchedCount: view.kpis.watchedCount,
+      watchedLimit: view.kpis.watchedLimit,
+      highRiskOrSqueezeCount: view.kpis.highRiskOrSqueezeCount,
+      alerts24hCount: view.kpis.alerts24hCount,
+      ...(view.kpis.alphaCandidate45_90Count !== undefined
+        ? { alphaCandidate45_90Count: view.kpis.alphaCandidate45_90Count }
+        : {}),
+    },
     radar: view.radar,
     watchlist: view.watchlist.map(projectWatchedTokenSummary),
+  };
+}
+
+/**
+ * Read-only projection for GET /api/token-regime/alpha-control (public scope, 0 network calls).
+ * Explicit whitelist only; all public contract & top-holder addresses are emitted solely via `shortHex`
+ * under non-identifier keys (`contractShort` / `holderShort`) and embedded 32+ hex strings are shortened
+ * so public reads record 0 aliases in the shared `read-token.json` lookup table (`MAX_ALIASES = 5000`).
+ */
+export function readTokenTokenRegimeAlphaControlView(view: AlphaControlStateView): unknown {
+  return {
+    generatedAt: view.generatedAt,
+    samplingEnabled: view.samplingEnabled,
+    storageAvailable: view.storageAvailable,
+    storageError: view.storageError ? shortenPublicHex(view.storageError) : null,
+    defaultWindow: {
+      minAgeDays: view.defaultWindow.minAgeDays,
+      maxAgeDays: view.defaultWindow.maxAgeDays,
+    },
+    meta: {
+      lastDiscoveryAt: view.meta.lastDiscoveryAt,
+      lastDeepScanAt: view.meta.lastDeepScanAt,
+      universeTotal: view.meta.universeTotal,
+      inWindow45_90Count: view.meta.inWindow45_90Count,
+      sources: projectAlphaSources(view.meta.sources),
+      updatedAt: view.meta.updatedAt,
+      ...(view.meta.trackedCount !== undefined ? { trackedCount: view.meta.trackedCount } : {}),
+      ...(view.meta.deepScannedCount !== undefined ? { deepScannedCount: view.meta.deepScannedCount } : {}),
+      ...(view.meta.pendingDeepScanCount !== undefined ? { pendingDeepScanCount: view.meta.pendingDeepScanCount } : {}),
+    },
+    sources: projectAlphaSources(view.sources),
+    counts: {
+      total: view.counts.total,
+      inDefaultWindow: view.counts.inDefaultWindow,
+      candidate: view.counts.candidate,
+      candidateInDefaultWindow: view.counts.candidateInDefaultWindow,
+      watch: view.counts.watch,
+      rejected: view.counts.rejected,
+    },
+    items: view.items.map(rec => ({
+      alphaKey: shortenPublicHex(rec.alphaKey),
+      alphaId: rec.alphaId ? shortenPublicHex(rec.alphaId) : null,
+      symbol: rec.symbol,
+      name: shortenPublicHex(rec.name),
+      chainNorm: rec.chainNorm,
+      chainIdRaw: rec.chainIdRaw,
+      evmChainId: rec.evmChainId,
+      contractShort: shortHex(rec.contractAddress) ?? shortHex(rec.contractShort),
+      decimals: rec.decimals,
+      listingTime: rec.listingTime,
+      ageDays: rec.ageDays,
+      inDefaultWindow: rec.inDefaultWindow,
+      onlineTge: rec.onlineTge,
+      onlineAirdrop: rec.onlineAirdrop,
+      alphaStatus: rec.alphaStatus,
+      listingCex: rec.listingCex,
+      cexCoinName: rec.cexCoinName,
+      hasPriceMatchedBnSpot: rec.hasPriceMatchedBnSpot,
+      bnTags: [...rec.bnTags],
+      priceUsd: rec.priceUsd,
+      marketCapUsd: rec.marketCapUsd,
+      fdvUsd: rec.fdvUsd,
+      circulatingSupply: rec.circulatingSupply,
+      totalSupply: rec.totalSupply,
+      alphaLiquidityUsd: rec.alphaLiquidityUsd,
+      alphaVolume24hUsd: rec.alphaVolume24hUsd,
+      dexLiquidityUsd: rec.dexLiquidityUsd,
+      dexVolume24hUsd: rec.dexVolume24hUsd,
+      dexTurnoverToLiq24h: rec.dexTurnoverToLiq24h,
+      totalSpotVol24hUsd: rec.totalSpotVol24hUsd,
+      totalVol24hUsd: rec.totalVol24hUsd,
+      holdersCount: rec.holdersCount,
+      verdict: rec.verdict,
+      tier: rec.tier,
+      windowStage: rec.windowStage,
+      penetrationStatus: rec.penetrationStatus,
+      vetoCodes: [...rec.vetoCodes],
+      failedGates: [...rec.failedGates],
+      effectiveControlMinPct: rec.effectiveControlMinPct,
+      effectiveControlMaxPct: rec.effectiveControlMaxPct,
+      trueFloatMinUsd: rec.trueFloatMinUsd,
+      trueFloatMaxUsd: rec.trueFloatMaxUsd,
+      buckets: {
+        penetrationStatus: rec.buckets.penetrationStatus,
+        source: rec.buckets.source,
+        holderCount: rec.buckets.holderCount,
+        rowsAnalyzed: rec.buckets.rowsAnalyzed,
+        rpcVerifiedCount: rec.buckets.rpcVerifiedCount,
+        burnPct: rec.buckets.burnPct,
+        dataAnomalous: rec.buckets.dataAnomalous,
+        top10LivePct: rec.buckets.top10LivePct,
+        top20LivePct: rec.buckets.top20LivePct,
+        top50LivePct: rec.buckets.top50LivePct,
+        top100LivePct: rec.buckets.top100LivePct,
+        hardLockContractPct: rec.buckets.hardLockContractPct,
+        controlledEoaPct: rec.buckets.controlledEoaPct,
+        zeroNonceEoaPct: rec.buckets.zeroNonceEoaPct,
+        syncRoundZeroNonceClusterPct: rec.buckets.syncRoundZeroNonceClusterPct,
+        syncRoundZeroNonceClusterCount: rec.buckets.syncRoundZeroNonceClusterCount,
+        koreanCexPct: rec.buckets.koreanCexPct,
+        bridgeSuspectedPct: rec.buckets.bridgeSuspectedPct,
+        globalCexCustodyPct: rec.buckets.globalCexCustodyPct,
+        retailGlobalCexPct: rec.buckets.retailGlobalCexPct,
+        nonRetailGlobalCexPct: rec.buckets.nonRetailGlobalCexPct,
+        dexLpPct: rec.buckets.dexLpPct,
+        tailOutsideTop50Pct: rec.buckets.tailOutsideTop50Pct,
+        retailOnchainAndDexPct: rec.buckets.retailOnchainAndDexPct,
+        unclassifiedTop50Pct: rec.buckets.unclassifiedTop50Pct,
+        effectiveControlMinPct: rec.buckets.effectiveControlMinPct,
+        effectiveControlMaxPct: rec.buckets.effectiveControlMaxPct,
+        trueFloatMinPct: rec.buckets.trueFloatMinPct,
+        trueFloatMaxPct: rec.buckets.trueFloatMaxPct,
+        trueFloatMinUsd: rec.buckets.trueFloatMinUsd,
+        trueFloatMaxUsd: rec.buckets.trueFloatMaxUsd,
+        hiddenKoreanColdWalletSuspected: rec.buckets.hiddenKoreanColdWalletSuspected,
+        t2BareEoaRisk: rec.buckets.t2BareEoaRisk,
+      },
+      security: {
+        verdict: rec.security.verdict,
+        supported: rec.security.supported,
+        source: rec.security.source,
+        isMintable: rec.security.isMintable,
+        isHoneypot: rec.security.isHoneypot,
+        canTakeBackOwnership: rec.security.canTakeBackOwnership,
+        transferPausable: rec.security.transferPausable,
+        isBlacklisted: rec.security.isBlacklisted,
+        selfdestruct: rec.security.selfdestruct,
+        slippageModifiable: rec.security.slippageModifiable,
+        isProxy: rec.security.isProxy,
+        isOpenSource: rec.security.isOpenSource,
+        buyTaxPct: rec.security.buyTaxPct,
+        sellTaxPct: rec.security.sellTaxPct,
+        transferTaxPct: rec.security.transferTaxPct,
+        holderCount: rec.security.holderCount,
+        criticalReasons: rec.security.criticalReasons.map(shortenPublicHex),
+        cautionReasons: rec.security.cautionReasons.map(shortenPublicHex),
+        checkedAt: rec.security.checkedAt,
+      },
+      perp: {
+        windowStage: rec.perp.windowStage,
+        hasBinancePerp: rec.perp.hasBinancePerp,
+        perpVenues: [...rec.perp.perpVenues],
+        totalOiUsd: rec.perp.totalOiUsd,
+        totalPerpVol24hUsd: rec.perp.totalPerpVol24hUsd,
+        oiToMcPct: rec.perp.oiToMcPct,
+        oiToFdvPct: rec.perp.oiToFdvPct,
+        minFunding8h: rec.perp.minFunding8h,
+        maxFunding8h: rec.perp.maxFunding8h,
+        compressed1hVenues: [...rec.perp.compressed1hVenues],
+        perpCollisionIgnored: rec.perp.perpCollisionIgnored,
+        gateInDelisting: rec.perp.gateInDelisting,
+        venueQuotes: rec.perp.venueQuotes.map(q => ({
+          venue: q.venue,
+          symbol: q.symbol,
+          price: q.price,
+          oiUsd: q.oiUsd,
+          volume24hUsd: q.volume24hUsd,
+          fundingRate8h: q.fundingRate8h,
+          fundingIntervalHours: q.fundingIntervalHours,
+          compressed1h: q.compressed1h,
+        })),
+      },
+      krw: {
+        krwSpotVol24hUsd: rec.krw.krwSpotVol24hUsd,
+        krwSpotSharePct: rec.krw.krwSpotSharePct,
+        krwTotalVolSharePct: rec.krw.krwTotalVolSharePct,
+        krwPremiumPct: rec.krw.krwPremiumPct,
+        upbitWarning: rec.krw.upbitWarning,
+        krwCollisionIgnored: rec.krw.krwCollisionIgnored,
+        venues: rec.krw.venues.map(v => ({
+          venue: v.venue,
+          priceUsd: v.priceUsd,
+          volume24hUsd: v.volume24hUsd,
+          warning: v.warning,
+        })),
+      },
+      cycle: rec.cycle === null ? null : {
+        source: rec.cycle.source,
+        days: rec.cycle.days,
+        firstDate: rec.cycle.firstDate,
+        ath: rec.cycle.ath,
+        athDate: rec.cycle.athDate,
+        atl: rec.cycle.atl,
+        atlDate: rec.cycle.atlDate,
+        rawMaxPumpX: rec.cycle.rawMaxPumpX,
+        cleanMaxPumpX: rec.cycle.cleanMaxPumpX,
+        closeMaxPumpX: rec.cycle.closeMaxPumpX,
+        closeLowDate: rec.cycle.closeLowDate,
+        closeHighDate: rec.cycle.closeHighDate,
+        runupFrom180dLowX: rec.cycle.runupFrom180dLowX,
+        athDrawdownPct: rec.cycle.athDrawdownPct,
+        pricePos30dPct: rec.cycle.pricePos30dPct,
+        volRatio7dToPeakPct: rec.cycle.volRatio7dToPeakPct,
+        isGraveyard: rec.cycle.isGraveyard,
+        isExtended180d: rec.cycle.isExtended180d,
+        isSuffocatedWashout: rec.cycle.isSuffocatedWashout,
+      },
+      unlockLinkage: {
+        watchedTokenId: rec.unlockLinkage.watchedTokenId,
+        externalReal30dPct: rec.unlockLinkage.externalReal30dPct,
+        externalReal90dPct: rec.unlockLinkage.externalReal90dPct,
+        externalReal90dTokens: rec.unlockLinkage.externalReal90dTokens,
+        nominal90dTokens: rec.unlockLinkage.nominal90dTokens,
+        nextRealUnlockAt: rec.unlockLinkage.nextRealUnlockAt,
+      },
+      topHoldersPreview: rec.topHoldersPreview.slice(0, 20).map(h => ({
+        holderShort: shortHex(h.address) ?? shortHex(h.shortAddress),
+        pct: h.pct,
+        rawPct: h.rawPct,
+        bucket: h.bucket,
+        isContract: h.isContract,
+        nonce: h.nonce,
+        label: h.label ? shortenPublicHex(h.label) : null,
+        fundingSource: h.fundingSource ? shortenPublicHex(h.fundingSource) : null,
+        ...(h.isSyncRoundZeroNonceCluster !== undefined
+          ? { isSyncRoundZeroNonceCluster: h.isSyncRoundZeroNonceCluster }
+          : {}),
+      })),
+      primaryEvidence: shortenPublicHex(rec.primaryEvidence),
+      evidences: rec.evidences.map(e => ({
+        id: e.id,
+        dimension: e.dimension,
+        stance: e.stance,
+        summary: shortenPublicHex(e.summary),
+        measuredAt: e.measuredAt,
+      })),
+      watchedTokenId: rec.watchedTokenId,
+      discoveredAt: rec.discoveredAt,
+      deepScannedAt: rec.deepScannedAt,
+      updatedAt: rec.updatedAt,
+    })),
   };
 }
 

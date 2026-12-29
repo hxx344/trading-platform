@@ -3,8 +3,19 @@
 // - /api/token-regime/search（联网）、/api/token-regime/alerts* 与全部写操作仅限已登录网页会话（只读令牌返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
-import { readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView } from '../read-token.ts';
+import {
+  readTokenTokenRegimeAlphaControlView,
+  readTokenTokenRegimeDetailView,
+  readTokenTokenRegimeStateView,
+} from '../read-token.ts';
 import type { TokenRegimeAlertsView } from './alerts.ts';
+import {
+  ALPHA_CONTROL_VERDICTS,
+  type AlphaControlRefreshResult,
+  type AlphaControlStateView,
+  type AlphaControlVerdict,
+} from './alpha-control-rules.ts';
+import type { AlphaControlStateQuery } from './alpha-control-scanner.ts';
 import {
   isSupportedChainId,
   isValidAddressTagType,
@@ -37,6 +48,8 @@ export interface TokenRegimeViews {
   state(options?: { touch?: boolean }): TokenRegimeStateView;
   overviewStatus?(): { storageAvailable: boolean; samplingEnabled: boolean; kpis: { watchedCount: number } };
   detail(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
+  alphaControl?(query?: AlphaControlStateQuery, options?: { touch?: boolean }): AlphaControlStateView;
+  refreshAlphaControl?(input?: { alphaKey?: string | null }, signal?: AbortSignal): Promise<AlphaControlRefreshResult>;
   search(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   refresh(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
   saveWatchedToken(input: SaveWatchedTokenInput): TokenRegimeStateView;
@@ -52,6 +65,14 @@ export interface TokenRegimeViews {
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SLUG_RE = /^[a-z0-9-]{1,80}$/;
+const ALPHA_KEY_RE = /^[a-zA-Z0-9_:.-]{1,160}$/;
+
+function parseOptionalAgeDays(raw: string | null): { ok: true; value: number | null } | { ok: false } {
+  if (raw === null || raw.trim() === '') return { ok: true, value: null };
+  const num = Number(raw.trim());
+  if (!Number.isFinite(num) || num < 0 || num > 3650) return { ok: false };
+  return { ok: true, value: num };
+}
 
 function requireSession(request: ModuleRequest): void {
   if (request.access !== 'session') {
@@ -318,6 +339,70 @@ export function tokenRegimeHttp(views: TokenRegimeViews | undefined): ModuleHttp
             return { status: 200, body: readTokenTokenRegimeDetailView(views.detail(id, rawRange, rawInterval, { touch: false })) };
           }
           return { status: 200, body: views.detail(id, rawRange, rawInterval, { touch: true }) };
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/token-regime/alpha-control',
+        handle(request) {
+          if (!views?.alphaControl) return missing();
+          const minAge = parseOptionalAgeDays(request.url.searchParams.get('minAgeDays'));
+          if (!minAge.ok) {
+            return { status: 400, body: { code: 'invalid_input', message: 'minAgeDays 须为 0–3650 之间的有限数字' } };
+          }
+          const maxAge = parseOptionalAgeDays(request.url.searchParams.get('maxAgeDays'));
+          if (!maxAge.ok) {
+            return { status: 400, body: { code: 'invalid_input', message: 'maxAgeDays 须为 0–3650 之间的有限数字' } };
+          }
+          if (minAge.value !== null && maxAge.value !== null && minAge.value > maxAge.value) {
+            return { status: 400, body: { code: 'invalid_input', message: 'minAgeDays 不能大于 maxAgeDays' } };
+          }
+          const rawVerdict = request.url.searchParams.get('verdict')?.trim() ?? '';
+          let verdict: AlphaControlVerdict | null = null;
+          if (rawVerdict) {
+            if (!(ALPHA_CONTROL_VERDICTS as readonly string[]).includes(rawVerdict)) {
+              return { status: 400, body: { code: 'invalid_input', message: 'verdict 仅支持 candidate、watch、rejected' } };
+            }
+            verdict = rawVerdict as AlphaControlVerdict;
+          }
+          const query: AlphaControlStateQuery = {
+            ...(minAge.value !== null ? { minAgeDays: minAge.value } : {}),
+            ...(maxAge.value !== null ? { maxAgeDays: maxAge.value } : {}),
+            ...(verdict !== null ? { verdict } : {}),
+          };
+          if (request.access === 'read-token') {
+            return { status: 200, body: readTokenTokenRegimeAlphaControlView(views.alphaControl(query, { touch: false })) };
+          }
+          return { status: 200, body: views.alphaControl(query, { touch: true }) };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/token-regime/alpha-control/refresh',
+        timeoutMs: 30_000,
+        async handle(request) {
+          requireSession(request);
+          if (!views?.refreshAlphaControl) return missing();
+          const body = exactKeys(await request.readJson(), [], ['alphaKey', 'requestId']);
+          if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !ID_RE.test(body.requestId))) {
+            throw new ContractError(400, 'invalid_input', 'requestId 无效');
+          }
+          let alphaKey: string | null = null;
+          if (body.alphaKey !== undefined && body.alphaKey !== null && body.alphaKey !== '') {
+            if (typeof body.alphaKey !== 'string' || !ALPHA_KEY_RE.test(body.alphaKey.trim())) {
+              throw new ContractError(400, 'invalid_input', 'alphaKey 无效');
+            }
+            alphaKey = body.alphaKey.trim();
+          }
+          try {
+            return { status: 200, body: await views.refreshAlphaControl({ alphaKey }, request.signal) };
+          } catch (error) {
+            if (error instanceof ContractError) throw error;
+            if (request.signal.aborted) {
+              return { status: 504, body: { code: 'timeout', message: 'Alpha 高控盘手动刷新超时或已取消' } };
+            }
+            return { status: 500, body: { code: 'internal', message: sanitizeTokenRegimeError(error, 'Alpha 高控盘手动刷新失败') } };
+          }
         },
       },
       {

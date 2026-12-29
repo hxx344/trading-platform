@@ -13,6 +13,7 @@ import {
   type FeishuCardTemplate,
 } from '../service/feishu-card.ts';
 import { sanitizeTokenRegimeError, shortHex } from './contracts.ts';
+import type { AlphaControlRecord } from './alpha-control-rules.ts';
 import {
   compareSameVenueOi,
   REGIME_PHASE_META,
@@ -26,7 +27,8 @@ export type TokenRegimeAlertKind =
   | 'regime_switch'
   | 'cex_inflow_large'
   | 'oi_sharp_drop'
-  | 'funding_collapse';
+  | 'funding_collapse'
+  | 'alpha_control_candidate';
 
 export type TokenRegimeAlertSeverity = 'critical' | 'warning' | 'opportunity' | 'info';
 export type TokenRegimeAlertDelivered = 'sent' | 'no_robot' | 'failed';
@@ -53,6 +55,8 @@ export interface TokenRegimeAlertConfig {
   fundingCollapseDrop8hPct: number;
   /** 同币同类状态告警冷却时间（分钟）。 */
   cooldownMinutes: number;
+  /** Binance Alpha 45–90 天新币首次命中高控盘候选时推送飞书（默认关闭，24h 同币冷却）。 */
+  alphaControlCandidateEnabled: boolean;
 }
 
 export interface TokenRegimeAlertConfigRecord {
@@ -107,7 +111,9 @@ export interface TokenRegimeAlertPersistence {
 
 export const TOKEN_REGIME_ALERT_HISTORY_MAX = 200;
 export const TOKEN_REGIME_ALERT_TEST_COOLDOWN_MS = 60_000;
+export const ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS = 24 * 60 * 60_000;
 const META_REPORTED_TX_KEYS = 'meta:reported_inflow_txs';
+const LONG_HEX_IN_TEXT_RE = /0x[0-9a-fA-F]{40,}/g;
 
 export const WATCHABLE_ALERT_REGIMES: readonly TokenRegimePhase[] = [
   'distribution_warning',
@@ -140,6 +146,7 @@ export const DEFAULT_TOKEN_REGIME_ALERT_CONFIG: TokenRegimeAlertConfig = {
   fundingCollapseHigh8hPct: 0.04,
   fundingCollapseDrop8hPct: 0.05,
   cooldownMinutes: 30,
+  alphaControlCandidateEnabled: false,
 };
 
 const REQUIRED_KEYS = [
@@ -156,7 +163,11 @@ const REQUIRED_KEYS = [
   'cooldownMinutes',
 ] as const;
 
-const ALLOWED_KEYS = new Set<string>(REQUIRED_KEYS);
+const OPTIONAL_KEYS = [
+  'alphaControlCandidateEnabled',
+] as const;
+
+const ALLOWED_KEYS = new Set<string>([...REQUIRED_KEYS, ...OPTIONAL_KEYS]);
 
 function roundDigits(value: number, digits: number): number {
   const f = 10 ** digits;
@@ -207,10 +218,13 @@ export function parseTokenRegimeAlertConfig(
     if (unknown.length > 0) options.onUnknownKeys?.(unknown);
     candidate = cleaned;
   }
-  const input = exactKeys(candidate, [...REQUIRED_KEYS]);
+  const input = exactKeys(candidate, [...REQUIRED_KEYS], [...OPTIONAL_KEYS]);
   if (typeof input.enabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'enabled 须为布尔值');
   if (typeof input.regimeSwitchEnabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'regimeSwitchEnabled 须为布尔值');
   if (typeof input.fundingCollapseEnabled !== 'boolean') throw new ContractError(400, 'invalid_value', 'fundingCollapseEnabled 须为布尔值');
+  if (input.alphaControlCandidateEnabled !== undefined && typeof input.alphaControlCandidateEnabled !== 'boolean') {
+    throw new ContractError(400, 'invalid_value', 'alphaControlCandidateEnabled 须为布尔值');
+  }
 
   if (!Array.isArray(input.watchRegimes)) {
     throw new ContractError(400, 'invalid_value', 'watchRegimes 须为阶段数组');
@@ -250,6 +264,7 @@ export function parseTokenRegimeAlertConfig(
     fundingCollapseHigh8hPct,
     fundingCollapseDrop8hPct,
     cooldownMinutes,
+    alphaControlCandidateEnabled: (input.alphaControlCandidateEnabled as boolean | undefined) ?? false,
   };
 }
 
@@ -259,6 +274,7 @@ export function countActiveTokenRegimeAlertRules(config: TokenRegimeAlertConfig)
   if (config.cexInflowSingleMinUsd !== null || config.cexInflow1hNetMinUsd !== null) count++;
   if (config.oiDrop1hPct !== null || config.oiDrop4hPct !== null) count++;
   if (config.fundingCollapseEnabled) count++;
+  if (config.alphaControlCandidateEnabled) count++;
   return count;
 }
 
@@ -318,6 +334,7 @@ export interface TokenRegimeAlertEngine {
   saveConfig(body: unknown): TokenRegimeAlertsView;
   sendTestCard(): Promise<{ ok: true; robot: string; sentAt: number }>;
   evaluateToken(input: TokenRegimeAlertEvalInput): TokenRegimeAlertHistoryRow[];
+  evaluateAlphaCandidate(record: AlphaControlRecord, at?: number): TokenRegimeAlertHistoryRow | null;
 }
 
 function fmtUsd(value: number): string {
@@ -398,7 +415,8 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
         log?.(`token-regime: 告警入队失败（${symbol}/${kind}）：${sanitizeTokenRegimeError(error)}`);
       }
     }
-    const entry = { at, tokenId, symbol, kind, severity, message: truncateUtf8(`${title} — ${plainText}`, 600), delivered };
+    const msg = plainText.startsWith(title) ? plainText : `${title} — ${plainText}`;
+    const entry = { at, tokenId, symbol, kind, severity, message: truncateUtf8(msg, 600), delivered };
     // 有持久事件键的阶段切换由 commitRegimeSwitchAlert 同时确认历史、冷却及待交付标记。
     const stored = switchKey ? null : store.appendAlertHistory(entry, TOKEN_REGIME_ALERT_HISTORY_MAX);
     return stored ?? { id: 0, ...entry };
@@ -480,7 +498,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
           cardColumns([
             cardMetric('告警配置', rec.config.enabled ? '已开启' : '未开启'),
             cardMetric('后台采样', sampling),
-            cardMetric('激活规则', `${countActiveTokenRegimeAlertRules(rec.config)} / 4 类`),
+            cardMetric('激活规则', `${countActiveTokenRegimeAlertRules(rec.config)} / 5 类`),
           ]),
           cardDivider(),
           cardText('本卡片仅用于验证飞书监控机器人连通性，不含任何账户凭据或完整链上地址。', 'notation', 'grey'),
@@ -716,6 +734,76 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       }
 
       return emitted;
+    },
+    evaluateAlphaCandidate(record: AlphaControlRecord, at = now()): TokenRegimeAlertHistoryRow | null {
+      if (!store.samplingEnabled()) return null;
+      const { config } = store.getAlertConfig();
+      if (!config.enabled || !config.alphaControlCandidateEnabled) return null;
+      if (record.verdict !== 'candidate' || !record.inDefaultWindow) return null;
+
+      const states = store.getAlertStates();
+      const ruleKey = `alpha_control_candidate:${record.alphaKey}`;
+      if (!checkCooldown(states, ruleKey, ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS, at)) return null;
+
+      const tierLabel = record.tier === 'btw_micro'
+        ? '超轻极控 (<$3M)'
+        : record.tier === 'strong_swing'
+          ? '强控波段 ($3M–$15M)'
+          : '高控盘候选';
+      const windowLabel = record.windowStage === 'window_b'
+        ? 'Window B · BN 永续'
+        : record.windowStage === 'window_a_perp'
+          ? 'Window A · 外所永续'
+          : '仅 Alpha';
+      const ageText = record.ageDays !== null && Number.isFinite(record.ageDays)
+        ? `${record.ageDays.toFixed(1)} 天`
+        : '45–90 天';
+      const ctrlText = record.effectiveControlMinPct !== null
+        ? `${record.effectiveControlMinPct.toFixed(1)}%${record.effectiveControlMaxPct !== null ? `–${record.effectiveControlMaxPct.toFixed(1)}%` : ''}`
+        : '—';
+      const floatText = record.trueFloatMaxUsd !== null
+        ? (record.trueFloatMinUsd !== null
+          ? `${fmtUsd(record.trueFloatMinUsd)}–${fmtUsd(record.trueFloatMaxUsd)}`
+          : fmtUsd(record.trueFloatMaxUsd))
+        : '—';
+      const contractText = record.contractAddress
+        ? shortHex(record.contractAddress)
+        : (record.contractShort ? shortHex(record.contractShort) : '无合约');
+      const maskHex = (text: string): string => text.replace(LONG_HEX_IN_TEXT_RE, m => shortHex(m));
+      const topEvidences = record.evidences.slice(0, 3).map(e => `• ${maskHex(e.summary)}`);
+      const evidenceLines = topEvidences.length > 0 ? topEvidences : ['• 已通过 45–90 天高控盘硬门槛'];
+
+      // 标题与正文前缀严格匹配 feishu-alerts.ts 中 tokenRegimeCategory 的 token-regime-progress 路由，零改 feishu-alerts.ts。
+      const title = `【币种阶段研判·高控盘候选入池】[${record.symbol}] ${tierLabel}`;
+      const plain = `${title}：上线 ${ageText}，有效控盘 ${ctrlText}，真实游离 ${floatText}，${windowLabel}，链 ${record.chainNorm.toUpperCase()} (${contractText})。${evidenceLines.join(' ')}`;
+      const card = buildFeishuCard({
+        template: 'turquoise',
+        title,
+        subtitle: `${formatFeishuStamp(at)} · Binance Alpha 45–90 天高控盘追踪`,
+        summary: plain,
+        elements: [
+          cardColumns([
+            cardMetric('有效控盘区间', ctrlText, {
+              color: 'blue',
+              sub: `上线 ${ageText} · ${windowLabel}`,
+            }),
+            cardMetric('真实外部游离', floatText, {
+              sub: `${record.chainNorm.toUpperCase()} · ${contractText}`,
+            }),
+          ]),
+          cardDivider(),
+          ...evidenceLines.map(line => cardText(line, 'normal', 'default')),
+          cardText('本卡片仅含公开研判摘要与短地址，请人工核对合约与未来 90d VC 解锁悬崖后再决定是否加入观察池。', 'notation', 'grey'),
+        ],
+      });
+
+      const historyTokenId = record.watchedTokenId
+        ?? (record.alphaId ? `alpha:${record.alphaId}` : `alpha:${record.chainNorm}:${record.symbol.toLowerCase()}`);
+      const row = deliver(historyTokenId, record.symbol, 'alpha_control_candidate', 'opportunity', title, plain, card, at);
+      if (row.delivered !== 'failed') {
+        markTriggered(states, ruleKey, at, record.tier ?? 'candidate');
+      }
+      return row;
     },
   };
 }

@@ -5,15 +5,24 @@ import {
   alertConfigToDraft,
   alertDraftDirty,
   alertDraftToConfig,
+  alertKindLabel,
+  alphaRowToWatchlistDraft,
+  buildAlphaControlRefreshBody,
   buildTokenRegimeOverlayData,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
   EMPTY_ADDRESS_TAG_DRAFT,
   EMPTY_UNLOCK_DRAFT,
   EMPTY_WATCHLIST_DRAFT,
+  filterAlphaControlItems,
   filterAndSortRadar,
+  fmtAlphaControlRange,
+  fmtAlphaFloatRangeUsd,
+  isAlphaControlReadOnlyProjection,
   parseAddressTagDraft,
+  parseAlphaControlState,
   parseUnlockDraft,
   parseWatchlistDraft,
+  readAlphaCandidate45_90Count,
 } from '../src/token-regime/token-regime-form.ts';
 
 test('初筛雷达筛选与排序：支持资产口径、标签、交易所与搜索过滤', () => {
@@ -93,17 +102,26 @@ test('观察币表单、地址标签与解锁日历校验与前后端边界对�
   }, 'ondo');
   assert.equal(unlockOk.ok, true);
 
-  // 告警草稿转换与脏检查
+  // 告警草稿转换与脏检查（含 alphaControlCandidateEnabled 缺省默认 false）
   const draft = alertConfigToDraft(DEFAULT_TOKEN_REGIME_ALERT_CONFIG);
+  assert.equal(draft.alphaControlCandidateEnabled, false);
   assert.equal(alertDraftDirty(draft, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), false);
-  const edited = { ...draft, enabled: true, oiDrop1hPct: '12.5' };
+
+  const legacyMissingAlpha = { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG };
+  delete legacyMissingAlpha.alphaControlCandidateEnabled;
+  assert.equal(alertConfigToDraft(legacyMissingAlpha).alphaControlCandidateEnabled, false);
+
+  const edited = { ...draft, enabled: true, oiDrop1hPct: '12.5', alphaControlCandidateEnabled: true };
   assert.equal(alertDraftDirty(edited, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), true);
+  assert.equal(alertDraftDirty({ ...draft, alphaControlCandidateEnabled: true }, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), true);
   const parsedCfg = alertDraftToConfig(edited);
   assert.ok('config' in parsedCfg);
   if ('config' in parsedCfg) {
     assert.equal(parsedCfg.config.enabled, true);
     assert.equal(parsedCfg.config.oiDrop1hPct, 12.5);
+    assert.equal(parsedCfg.config.alphaControlCandidateEnabled, true);
   }
+  assert.equal(alertKindLabel('alpha_control_candidate'), 'Alpha 高控盘候选');
 });
 
 test('三联叠图投影：生成阶段背景色带、OI 归一化曲线，且大额锚点剔除 internal_cex_rebalance', () => {
@@ -151,4 +169,493 @@ test('三联叠图投影：生成阶段背景色带、OI 归一化曲线，且�
   const fundingOnly = buildTokenRegimeOverlayData(detail, 'same_set');
   assert.ok(fundingOnly.fundingVenueKeys.includes('bybit'), '费率图保留缺 OI 的来源');
   assert.equal(fundingOnly.rows[1].fr_bybit, null, '费率缺失处断线');
+});
+
+function makeAlphaItem(overrides = {}) {
+  const base = {
+    alphaKey: 'bsc:0x1111111111111111111111111111111111111111',
+    alphaId: 'ALPHA_778',
+    symbol: 'BTW',
+    name: 'Bitway',
+    chainNorm: 'bsc',
+    chainIdRaw: '56',
+    evmChainId: 56,
+    contractAddress: '0x1111111111111111111111111111111111111111',
+    contractShort: '0x1111…1111',
+    decimals: 18,
+    listingTime: 1_772_438_400_000,
+    ageDays: 62,
+    inDefaultWindow: true,
+    onlineTge: true,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.05,
+    marketCapUsd: 12_000_000,
+    fdvUsd: 50_000_000,
+    circulatingSupply: 240_000_000,
+    totalSupply: 1_000_000_000,
+    alphaLiquidityUsd: 1_200_000,
+    alphaVolume24hUsd: 2_500_000,
+    dexLiquidityUsd: 1_100_000,
+    dexVolume24hUsd: 2_000_000,
+    dexTurnoverToLiq24h: 1.8,
+    totalSpotVol24hUsd: 4_500_000,
+    totalVol24hUsd: 18_000_000,
+    holdersCount: 18_500,
+    verdict: 'candidate',
+    tier: 'btw_micro',
+    windowStage: 'window_b',
+    penetrationStatus: 'full',
+    vetoCodes: [],
+    failedGates: [],
+    effectiveControlMinPct: 92.4,
+    effectiveControlMaxPct: 95.8,
+    trueFloatMinUsd: 2_100_000,
+    trueFloatMaxUsd: 3_800_000,
+    buckets: {
+      penetrationStatus: 'full',
+      source: 'okx_web3_rpc',
+      holderCount: 18_500,
+      rowsAnalyzed: 100,
+      rpcVerifiedCount: 15,
+      burnPct: 0,
+      dataAnomalous: false,
+      top10LivePct: 86.2,
+      top20LivePct: 93.1,
+      top50LivePct: 96.4,
+      top100LivePct: 97.9,
+      hardLockContractPct: 72.1,
+      controlledEoaPct: 20.3,
+      zeroNonceEoaPct: 8.5,
+      syncRoundZeroNonceClusterPct: 4.2,
+      syncRoundZeroNonceClusterCount: 4,
+      koreanCexPct: 0,
+      bridgeSuspectedPct: 0,
+      globalCexCustodyPct: 3.1,
+      retailGlobalCexPct: 0,
+      nonRetailGlobalCexPct: 3.1,
+      dexLpPct: 0.9,
+      tailOutsideTop50Pct: 3.6,
+      retailOnchainAndDexPct: 4.5,
+      unclassifiedTop50Pct: 0,
+      effectiveControlMinPct: 92.4,
+      effectiveControlMaxPct: 95.8,
+      trueFloatMinPct: 4.2,
+      trueFloatMaxPct: 7.6,
+      trueFloatMinUsd: 2_100_000,
+      trueFloatMaxUsd: 2_800_000,
+      hiddenKoreanColdWalletSuspected: false,
+      t2BareEoaRisk: false,
+    },
+    security: {
+      verdict: 'CLEAN',
+      supported: true,
+      source: 'goplus_evm',
+      isMintable: false,
+      isHoneypot: false,
+      canTakeBackOwnership: false,
+      transferPausable: false,
+      isBlacklisted: false,
+      selfdestruct: false,
+      slippageModifiable: false,
+      isProxy: false,
+      isOpenSource: true,
+      buyTaxPct: 0,
+      sellTaxPct: 0,
+      transferTaxPct: 0,
+      holderCount: 18_500,
+      criticalReasons: [],
+      cautionReasons: [],
+      checkedAt: 1_777_800_000_000,
+    },
+    perp: {
+      windowStage: 'window_b',
+      hasBinancePerp: true,
+      perpVenues: ['binance', 'bybit', 'bitget'],
+      totalOiUsd: 6_400_000,
+      totalPerpVol24hUsd: 13_500_000,
+      oiToMcPct: 53.3,
+      oiToFdvPct: 12.8,
+      minFunding8h: -0.00062,
+      maxFunding8h: 0.00005,
+      compressed1hVenues: [],
+      perpCollisionIgnored: false,
+      gateInDelisting: false,
+      venueQuotes: [],
+    },
+    krw: {
+      krwSpotVol24hUsd: 0,
+      krwSpotSharePct: 0,
+      krwTotalVolSharePct: 0,
+      krwPremiumPct: null,
+      upbitWarning: false,
+      krwCollisionIgnored: false,
+      venues: [],
+    },
+    cycle: {
+      source: 'binance_perp',
+      days: 60,
+      firstDate: '2026-10-30',
+      ath: 0.12,
+      athDate: '2026-11-12',
+      atl: 0.04,
+      atlDate: '2026-12-20',
+      rawMaxPumpX: 3.1,
+      cleanMaxPumpX: 2.8,
+      closeMaxPumpX: 2.6,
+      closeLowDate: '2026-11-01',
+      closeHighDate: '2026-11-12',
+      runupFrom180dLowX: 1.25,
+      athDrawdownPct: -58.3,
+      pricePos30dPct: 18.2,
+      volRatio7dToPeakPct: 14.5,
+      isGraveyard: false,
+      isExtended180d: false,
+      isSuffocatedWashout: true,
+    },
+    unlockLinkage: {
+      watchedTokenId: null,
+      externalReal30dPct: null,
+      externalReal90dPct: null,
+      externalReal90dTokens: 0,
+      nominal90dTokens: 0,
+      nextRealUnlockAt: null,
+    },
+    topHoldersPreview: [
+      {
+        address: '0x2222222222222222222222222222222222222222',
+        shortAddress: '0x2222…2222',
+        pct: 48.2,
+        rawPct: 48.2,
+        bucket: 'hard_lock_contract',
+        isContract: true,
+        nonce: null,
+        label: 'Vesting Vault',
+        fundingSource: null,
+      },
+    ],
+    primaryEvidence: '[控盘·支持] 真实有效控盘区间 92.4%–95.8%',
+    evidences: [
+      { id: 'ev-1', dimension: 'control', stance: 'supporting', summary: '[控盘·支持] 真实有效控盘区间 92.4%–95.8%', measuredAt: 1_777_800_000_000 },
+    ],
+    watchedTokenId: null,
+    discoveredAt: 1_777_700_000_000,
+    deepScannedAt: 1_777_800_000_000,
+    updatedAt: 1_777_800_000_000,
+  };
+  return { ...base, ...overrides };
+}
+
+test('Alpha 高控盘追踪：窗口过滤、自定义范围、三栏计数、辅助过滤与确定性排序', () => {
+  const btw = makeAlphaItem({
+    alphaKey: 'bsc:0x1111111111111111111111111111111111111111',
+    symbol: 'BTW',
+    ageDays: 62,
+    verdict: 'candidate',
+    tier: 'btw_micro',
+    windowStage: 'window_b',
+    onlineTge: true,
+    effectiveControlMinPct: 92.4,
+    trueFloatMaxUsd: 2_800_000,
+  });
+  const swing = makeAlphaItem({
+    alphaKey: 'base:0x2222222222222222222222222222222222222222',
+    symbol: 'SWING',
+    name: 'Swing Protocol',
+    chainNorm: 'base',
+    evmChainId: 8453,
+    contractAddress: '0x2222222222222222222222222222222222222222',
+    contractShort: '0x2222…2222',
+    ageDays: 55,
+    verdict: 'candidate',
+    tier: 'strong_swing',
+    windowStage: 'window_a_perp',
+    onlineTge: false,
+    effectiveControlMinPct: 88.5,
+    trueFloatMaxUsd: 8_200_000,
+  });
+  const strn = makeAlphaItem({
+    alphaKey: 'bsc:0x3333333333333333333333333333333333333333',
+    symbol: 'STRN',
+    ageDays: 70,
+    verdict: 'watch',
+    tier: null,
+    penetrationStatus: 'full',
+    effectiveControlMinPct: 89.0,
+  });
+  const unpen = makeAlphaItem({
+    alphaKey: 'sui:0xabc',
+    symbol: 'UNPEN',
+    chainNorm: 'sui',
+    evmChainId: null,
+    contractAddress: '0xabc::unpen::UNPEN',
+    contractShort: '0xabc…UNPEN',
+    ageDays: 65,
+    verdict: 'watch',
+    tier: null,
+    windowStage: 'window_a_alpha_only',
+    penetrationStatus: 'unpenetrated',
+    effectiveControlMinPct: null,
+    trueFloatMaxUsd: null,
+  });
+  const cross = makeAlphaItem({
+    alphaKey: 'ethereum:0x4444444444444444444444444444444444444444',
+    symbol: 'CROSS',
+    ageDays: 50,
+    verdict: 'rejected',
+    tier: null,
+    listingTime: 1_773_000_000_000,
+  });
+  const early = makeAlphaItem({
+    alphaKey: 'bsc:0x5555555555555555555555555555555555555555',
+    symbol: 'EARLY',
+    ageDays: 20,
+    inDefaultWindow: false,
+    verdict: 'candidate',
+    tier: 'btw_micro',
+  });
+  const old = makeAlphaItem({
+    alphaKey: 'bsc:0x6666666666666666666666666666666666666666',
+    symbol: 'OLD',
+    ageDays: 115,
+    inDefaultWindow: false,
+    verdict: 'watch',
+    tier: null,
+  });
+  const noAge = makeAlphaItem({
+    alphaKey: 'alpha:ALPHA_NOAGE',
+    symbol: 'NOAGE',
+    ageDays: null,
+    listingTime: null,
+    inDefaultWindow: false,
+    verdict: 'watch',
+    tier: null,
+  });
+  const allRows = [swing, btw, unpen, strn, cross, early, old, noAge];
+
+  // 默认 45–90 天窗口 + candidate 页签
+  const def = filterAlphaControlItems(allRows, {
+    agePreset: '45_90',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'candidate',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.equal(def.rangeInvalid, false);
+  assert.deepEqual(def.counts, { candidate: 2, watch: 2, rejected: 1, all: 5 });
+  assert.deepEqual(def.items.map(r => r.symbol), ['BTW', 'SWING'], 'btw_micro 应排在 strong_swing 之前');
+
+  // 切到 watch 页签：同窗口计数不变，已穿透优先于未穿透
+  const watchRes = filterAlphaControlItems(allRows, {
+    agePreset: '45_90',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'watch',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.deepEqual(watchRes.counts, { candidate: 2, watch: 2, rejected: 1, all: 5 });
+  assert.deepEqual(watchRes.items.map(r => r.symbol), ['STRN', 'UNPEN']);
+
+  // 切到 30–120 天窗口（包含 OLD）
+  const wide = filterAlphaControlItems(allRows, {
+    agePreset: '30_120',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'all',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.equal(wide.counts.all, 6);
+  assert.ok(wide.items.some(r => r.symbol === 'OLD'));
+  assert.ok(!wide.items.some(r => r.symbol === 'EARLY' || r.symbol === 'NOAGE'));
+
+  // 切到 全部追踪（包含无上市日标的）
+  const allTracked = filterAlphaControlItems(allRows, {
+    agePreset: 'all',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'all',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.equal(allTracked.counts.all, 8);
+  assert.ok(allTracked.items.some(r => r.symbol === 'NOAGE'));
+
+  // 自定义区间与非法区间检测
+  const custom = filterAlphaControlItems(allRows, {
+    agePreset: 'custom',
+    minAgeDays: '50',
+    maxAgeDays: '62',
+    verdict: 'all',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.deepEqual(custom.items.map(r => r.symbol).sort(), ['BTW', 'CROSS', 'SWING']);
+
+  const badCustom = filterAlphaControlItems(allRows, {
+    agePreset: 'custom',
+    minAgeDays: '100',
+    maxAgeDays: '40',
+    verdict: 'all',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.equal(badCustom.rangeInvalid, true);
+  assert.equal(badCustom.items.length, 0);
+
+  // 辅助过滤：永续窗口 + 仅 Pre-TGE + 搜索（支持短合约与链名）
+  const aux = filterAlphaControlItems(allRows, {
+    agePreset: '45_90',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'all',
+    windowStage: 'window_a_perp',
+    preTgeOnly: false,
+    query: '0x2222',
+  });
+  assert.deepEqual(aux.items.map(r => r.symbol), ['SWING']);
+
+  const preTge = filterAlphaControlItems(allRows, {
+    agePreset: '45_90',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'candidate',
+    windowStage: 'all',
+    preTgeOnly: true,
+    query: '',
+  });
+  assert.deepEqual(preTge.items.map(r => r.symbol), ['BTW']);
+});
+
+test('Alpha 只读令牌投影容错：缺失 contractAddress 与 holderShort 替代 address 时正常解析并标记只读', () => {
+  assert.throws(() => parseAlphaControlState(null));
+  assert.throws(() => parseAlphaControlState({ samplingEnabled: true }));
+
+  const projected = parseAlphaControlState({
+    generatedAt: 1_777_800_000_000,
+    samplingEnabled: true,
+    storageAvailable: true,
+    items: [
+      {
+        alphaKey: 'bsc:0x1111…1111',
+        symbol: 'BTW',
+        name: 'Bitway',
+        chainNorm: 'bsc',
+        chainIdRaw: '56',
+        evmChainId: 56,
+        contractShort: '0x1111…1111',
+        ageDays: 62,
+        verdict: 'candidate',
+        tier: 'btw_micro',
+        windowStage: 'window_b',
+        penetrationStatus: 'full',
+        effectiveControlMinPct: 92.4,
+        effectiveControlMaxPct: 95.8,
+        trueFloatMinUsd: 2_100_000,
+        trueFloatMaxUsd: 2_800_000,
+        topHoldersPreview: [
+          { holderShort: '0x2222…2222', pct: 48.2, bucket: 'hard_lock_contract', isContract: true, label: 'Vault' },
+        ],
+        primaryEvidence: '[控盘·支持] 已穿透',
+      },
+    ],
+  });
+
+  assert.equal(projected.items.length, 1);
+  assert.equal(projected.items[0].contractAddress, null);
+  assert.equal(projected.items[0].contractShort, '0x1111…1111');
+  assert.equal(projected.items[0].topHoldersPreview[0].shortAddress, '0x2222…2222');
+  assert.equal(projected.items[0].topHoldersPreview[0].address, '');
+  assert.equal(isAlphaControlReadOnlyProjection(projected), true);
+  assert.equal(projected.counts.candidateInDefaultWindow, 1);
+
+  // 未穿透诚实展示「未穿透」，绝不伪造百分比
+  assert.equal(fmtAlphaControlRange(null, null, 'unpenetrated'), '未穿透');
+  assert.equal(fmtAlphaFloatRangeUsd(null, null, 'unpenetrated'), '未穿透');
+  assert.equal(fmtAlphaControlRange(92.4, 95.8, 'full'), '92.4%–95.8%');
+  assert.equal(readAlphaCandidate45_90Count({ radarCandidateCount: 1, watchedCount: 1, watchedLimit: 20, highRiskOrSqueezeCount: 0, alerts24hCount: 0 }), null);
+  assert.equal(readAlphaCandidate45_90Count({ radarCandidateCount: 1, watchedCount: 1, watchedLimit: 20, highRiskOrSqueezeCount: 0, alerts24hCount: 0, alphaCandidate45_90Count: 3 }), 3);
+  assert.deepEqual(buildAlphaControlRefreshBody({ alphaKey: '  bsc:0x1111  ', requestId: 'req-1' }), { alphaKey: 'bsc:0x1111', requestId: 'req-1' });
+  assert.deepEqual(buildAlphaControlRefreshBody({ alphaKey: '', requestId: 'req-2' }), { requestId: 'req-2' });
+});
+
+test('alphaRowToWatchlistDraft：ETH/BSC/Base 安全预填跳过模糊搜，非 EVM 链清合约并明示纯衍生品模式', () => {
+  // 1. BSC 有效 EVM 合约 -> 安全预填 + 跳过 DexScreener 模糊搜索 + 通过 parseWatchlistDraft 校验
+  const bscRow = makeAlphaItem({
+    symbol: 'btw',
+    name: 'Bitway Token',
+    chainNorm: 'bsc',
+    evmChainId: 56,
+    contractAddress: '0xAbCdEf0123456789012345678901234567890123',
+    decimals: 18,
+    totalSupply: 1_000_000_000,
+  });
+  const evmRes = alphaRowToWatchlistDraft(bscRow);
+  assert.equal(evmRes.mode, 'verified_evm');
+  assert.equal(evmRes.skipDexSearch, true);
+  assert.equal(evmRes.bannerTone, 'success');
+  assert.equal(evmRes.draft.symbol, 'BTW');
+  assert.equal(evmRes.draft.chainId, '56');
+  assert.equal(evmRes.draft.tokenAddress, '0xabcdef0123456789012345678901234567890123');
+  assert.equal(evmRes.draft.decimals, '18');
+  assert.match(evmRes.bannerText, /Binance Alpha 官方列表/);
+  const validatedEvm = parseWatchlistDraft(evmRes.draft);
+  assert.equal(validatedEvm.ok, true);
+  if (validatedEvm.ok) {
+    assert.equal(validatedEvm.body.chains.length, 1);
+    assert.equal(validatedEvm.body.chains[0].chainId, 56);
+    assert.equal(validatedEvm.body.chains[0].tokenAddress, '0xabcdef0123456789012345678901234567890123');
+  }
+
+  // 2. Solana 非 EVM 链 -> 清空 EVM 合约字段并明示纯衍生品模式
+  const solRow = makeAlphaItem({
+    alphaKey: 'solana:So11111111111111111111111111111111111111112',
+    symbol: 'SOLNEW',
+    name: 'Solana Alpha Coin',
+    chainNorm: 'solana',
+    chainIdRaw: 'CT_501',
+    evmChainId: null,
+    contractAddress: 'So11111111111111111111111111111111111111112',
+    contractShort: 'So1111…1112',
+    penetrationStatus: 'partial',
+  });
+  const solRes = alphaRowToWatchlistDraft(solRow);
+  assert.equal(solRes.mode, 'perp_only');
+  assert.equal(solRes.skipDexSearch, true);
+  assert.equal(solRes.bannerTone, 'info');
+  assert.equal(solRes.draft.tokenAddress, '');
+  assert.match(solRes.bannerText, /纯衍生品模式/);
+  assert.match(solRes.draft.notes, /Solana/);
+  const validatedSol = parseWatchlistDraft(solRes.draft);
+  assert.equal(validatedSol.ok, true);
+  if (validatedSol.ok) {
+    assert.deepEqual(validatedSol.body.chains, []);
+  }
+
+  // 3. Arbitrum（非观察池支持的 1/56/8453 链）-> 清空 EVM 合约字段并走纯衍生品模式
+  const arbRow = makeAlphaItem({
+    alphaKey: 'arbitrum:0x9999999999999999999999999999999999999999',
+    symbol: 'ARBNEW',
+    chainNorm: 'arbitrum',
+    chainIdRaw: '42161',
+    evmChainId: null,
+    contractAddress: '0x9999999999999999999999999999999999999999',
+    contractShort: '0x9999…9999',
+  });
+  const arbRes = alphaRowToWatchlistDraft(arbRow);
+  assert.equal(arbRes.mode, 'perp_only');
+  assert.equal(arbRes.draft.tokenAddress, '');
+  assert.equal(parseWatchlistDraft(arbRes.draft).ok, true);
 });

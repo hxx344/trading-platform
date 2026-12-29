@@ -49,6 +49,8 @@ export function openTokenRegime(
       state: opts => feed.stateView(opts),
       overviewStatus: () => feed.overviewStatus(),
       detail: (id, range, interval, opts) => feed.detailView(id, range, interval, opts),
+      alphaControl: (query, opts) => feed.alphaControlView(query, opts),
+      refreshAlphaControl: (input, signal) => feed.refreshAlphaControl(input, signal),
       search: (query, signal) => feed.searchCandidates(query, signal),
       refresh: (tokenId, signal) => feed.refreshNow(tokenId, signal),
       saveWatchedToken: input => feed.saveWatchedToken(input),

@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.411.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04112)、[docs/frontend.md](frontend.md) |
 | CrossEx 字号、任务卡、委托预览与风险提示 | [CrossEx](crossex.md#页面字号与任务提示2026-12-29r2) · [审查与验收](reviews/2026-12-29-crossex-display.md) |
 | CrossEx 当前持仓明细、归属差异与资费摘要 | [CrossEx](crossex.md#当前持仓只列非零实仓2026-12-29r2) |
 | CrossEx 已有配对加仓、开仓参数回填和部分平仓后复用（R3） | [CrossEx](crossex.md#已有配对加仓与参数回填2026-12-29r3) · [审查与验证](reviews/2026-12-29-crossex-add.md) |
@@ -81,7 +82,7 @@
 | 链上折价套利（链上买入对 Gate 现货或永续） | [docs/chain-arb.md](chain-arb.md) |
 | EQN 快讯、行情监控「异动行情」页签 | [docs/news.md](news.md) |
 | Var 标的筛选（OI 与点差双低扫描、WS 实时状态与标记价） | [docs/var-screener.md](var-screener.md) |
-| 币种阶段与见顶见底研判（初筛雷达、四维持续追踪、6 阶段可解释状态机、三联同步叠图与飞书异动告警） | [docs/token-regime.md](token-regime.md) |
+| 币种阶段与见顶见底研判（初筛雷达、Alpha 45–90 天高控盘追踪、四维持续追踪、6 阶段可解释状态机、三联同步叠图与飞书异动告警） | [docs/token-regime.md](token-regime.md) |
 | 资产账本 | [docs/asset.md](asset.md) |
 | 共享账户与双腿在途开仓额度 | [docs/l205-arbiter.md](l205-arbiter.md)、[docs/executor.md](executor.md) |
 | 离线录制、回放、延迟撮合与残仓估值 | [docs/replay-sim.md](replay-sim.md) |

@@ -9,7 +9,9 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeAlphaControlView, readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView, type ReadScope } from '../src/read-token.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { tokenRegimeHttp } from '../src/token-regime/http.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -154,7 +156,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/exdiv-arb/state', '/api/exdiv-arb/events',
       '/api/cap-yt', '/api/cap-yt/history', '/api/cap-yt/alerts',
       '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/backfill', '/api/funding-arb/alerts',
-      '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/search', '/api/token-regime/alerts',
+      '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/alpha-control', '/api/token-regime/alpha-control/refresh', '/api/token-regime/search', '/api/token-regime/alerts',
       '/api/crowdsec',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef',
       '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export',
@@ -171,7 +173,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
         assert.equal((await response.json() as { code: string }).code, 'read_only', path);
       }
     }
-    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend', '/api/analytics/external-arb/sync', '/api/analytics/external-arb/wallets', '/api/analytics/external-arb/wallets/update', '/api/analytics/external-arb/wallets/delete', '/api/credential-reuse', '/api/risk/kill-switch', '/api/risk/loss-breaker/config', '/api/risk/loss-breaker/release']) {
+    for (const path of ['/api/status', '/api/read-token/generate', '/api/read-token/revoke', '/api/read-token/lookup', '/api/summary/send', '/api/confirm', '/api/update/check', '/api/apyx/refresh', '/api/token-regime/alpha-control/refresh', '/api/varlighter/live/settings', '/api/varlighter/entropy-cost/sync', '/api/varlighter/accounts/refresh', '/api/cex-wick/setup', '/api/cex-wick/setup/reset', '/api/options/ai/refresh', '/api/options/ai/cancel', '/api/options/ai/settings', '/api/options/ai/proposals/0123456789abcdef/ignore', '/api/daily-report/run', '/api/daily-report/cancel', '/api/daily-report/settings', '/api/daily-report/robot', '/api/daily-report/robot/test', '/api/daily-report/robot/remove', '/api/daily-report/reports/0123456789abcdef/resend', '/api/analytics/external-arb/sync', '/api/analytics/external-arb/wallets', '/api/analytics/external-arb/wallets/update', '/api/analytics/external-arb/wallets/delete', '/api/credential-reuse', '/api/risk/kill-switch', '/api/risk/loss-breaker/config', '/api/risk/loss-breaker/release']) {
       const response = await s.read(token, path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pa-executor': '1' }, body: '{}' });
       assert.equal(response.status, 403, path);
     }
@@ -253,6 +255,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/funding-arb/alerts', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/token-regime/state', 'http://x')), 'public');
     assert.equal(readTokenScope(new URL('/api/token-regime/detail?id=tok1&range=7d&interval=1h', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/token-regime/alpha-control', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/token-regime/alpha-control?minAgeDays=45&maxAgeDays=90&verdict=candidate', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/token-regime/alpha-control?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/token-regime/alpha-control/refresh', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/token-regime/detail?tokenId=tok1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/token-regime/search?q=BTC', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/token-regime/alerts', 'http://x')), false);
@@ -1994,6 +2000,133 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
   assert.equal(publicAliases.length, 0, `token-regime-detail 公开链上实体不得写入全局别名表，实际写入: ${JSON.stringify(publicAliases)}`);
   assert.equal(publicMaskedDetail.includes('0xab12…ab12'), true, '应保留可读短哈希/短地址');
 
+  // 6b) Token-regime state & alpha-control: explicit whitelist, shortHex contract/holders, 0 shared alias table pollution
+  const projectedTrState = readTokenTokenRegimeStateView({
+    generatedAt: 1, samplingEnabled: true, storageAvailable: true, storageError: null, perpSourceMode: 'monitor_perpetual',
+    sources: [], kpis: { radarCandidateCount: 2, watchedCount: 1, watchedLimit: 20, highRiskOrSqueezeCount: 0, alerts24hCount: 0, alphaCandidate45_90Count: 3, extra: PRIVATE_SECRET },
+    radar: [], watchlist: [], alerts: { enabled: true, robotAvailable: true, robotName: 'PRIVATE-ROBOT', activeRuleCount: 1, recent24hCount: 0 },
+    extra: PRIVATE_SECRET,
+  } as never) as { kpis: { alphaCandidate45_90Count?: number } };
+  CHECK('token-regime-state', projectedTrState, ['PRIVATE-ROBOT']);
+  assert.equal(projectedTrState.kpis.alphaCandidate45_90Count, 3);
+
+  const alphaControlInput = {
+    generatedAt: 1,
+    samplingEnabled: true,
+    storageAvailable: true,
+    storageError: null,
+    defaultWindow: { minAgeDays: 45, maxAgeDays: 90 },
+    meta: {
+      lastDiscoveryAt: 1, lastDeepScanAt: 1, universeTotal: 20, inWindow45_90Count: 5,
+      sources: [{ key: 'evm_rpc', label: 'EVM RPC', ok: true, degraded: false, at: 1, cooldownUntil: null, detail: `ok https://private-rpc.local/secret ${ADDRESS}`, error: null }],
+      updatedAt: 1, trackedCount: 1, deepScannedCount: 1, pendingDeepScanCount: 0, extra: PRIVATE_SECRET,
+    },
+    sources: [{ key: 'evm_rpc', label: 'EVM RPC', ok: true, degraded: false, at: 1, cooldownUntil: null, detail: `ok https://private-rpc.local/secret ${ADDRESS}`, error: null }],
+    counts: { total: 1, inDefaultWindow: 1, candidate: 1, candidateInDefaultWindow: 1, watch: 0, rejected: 0 },
+    items: [{
+      alphaKey: `bsc:${ADDRESS}`,
+      alphaId: 'ALPHA_778',
+      symbol: 'BTW',
+      name: 'Bitway',
+      chainNorm: 'bsc',
+      chainIdRaw: '56',
+      evmChainId: 56,
+      contractAddress: ADDRESS,
+      contractShort: '0xab12…ab12',
+      decimals: 18,
+      listingTime: 1,
+      ageDays: 62,
+      inDefaultWindow: true,
+      onlineTge: true,
+      onlineAirdrop: true,
+      alphaStatus: 'ACTIVE',
+      listingCex: false,
+      cexCoinName: null,
+      hasPriceMatchedBnSpot: false,
+      bnTags: [],
+      priceUsd: 0.012,
+      marketCapUsd: 24_000_000,
+      fdvUsd: 120_000_000,
+      circulatingSupply: 2_000_000_000,
+      totalSupply: 10_000_000_000,
+      alphaLiquidityUsd: 400_000,
+      alphaVolume24hUsd: 800_000,
+      dexLiquidityUsd: 150_000,
+      dexVolume24hUsd: 200_000,
+      dexTurnoverToLiq24h: 1.33,
+      totalSpotVol24hUsd: 1_000_000,
+      totalVol24hUsd: 25_000_000,
+      holdersCount: 44_000,
+      verdict: 'candidate',
+      tier: 'btw_micro',
+      windowStage: 'window_b',
+      penetrationStatus: 'full',
+      vetoCodes: [],
+      failedGates: [],
+      effectiveControlMinPct: 97.5,
+      effectiveControlMaxPct: 98.1,
+      trueFloatMinUsd: 2_200_000,
+      trueFloatMaxUsd: 3_000_000,
+      buckets: {
+        penetrationStatus: 'full', source: 'okx_web3_rpc', holderCount: 44_000, rowsAnalyzed: 50, rpcVerifiedCount: 15,
+        burnPct: 0, dataAnomalous: false, top10LivePct: 98, top20LivePct: 99, top50LivePct: 99.5, top100LivePct: 99.8,
+        hardLockContractPct: 92, controlledEoaPct: 5.5, zeroNonceEoaPct: 2.1, syncRoundZeroNonceClusterPct: 1.5, syncRoundZeroNonceClusterCount: 5,
+        koreanCexPct: 0, bridgeSuspectedPct: 0, globalCexCustodyPct: 1.5, retailGlobalCexPct: 0, nonRetailGlobalCexPct: 1.5,
+        dexLpPct: 0.1, tailOutsideTop50Pct: 0.5, retailOnchainAndDexPct: 0.6, unclassifiedTop50Pct: 0,
+        effectiveControlMinPct: 97.5, effectiveControlMaxPct: 98.1, trueFloatMinPct: 1.9, trueFloatMaxPct: 2.5,
+        trueFloatMinUsd: 2_200_000, trueFloatMaxUsd: 3_000_000, hiddenKoreanColdWalletSuspected: false, t2BareEoaRisk: false,
+      },
+      security: {
+        verdict: 'CLEAN', supported: true, source: 'goplus_evm', isMintable: false, isHoneypot: false,
+        canTakeBackOwnership: false, transferPausable: false, isBlacklisted: false, selfdestruct: false,
+        slippageModifiable: false, isProxy: false, isOpenSource: true, buyTaxPct: 0, sellTaxPct: 0, transferTaxPct: 0,
+        holderCount: 44_000, criticalReasons: [], cautionReasons: [], checkedAt: 1,
+      },
+      perp: {
+        windowStage: 'window_b', hasBinancePerp: true, perpVenues: ['Binance'], totalOiUsd: 8_000_000, totalPerpVol24hUsd: 24_000_000,
+        oiToMcPct: 33, oiToFdvPct: 6.7, minFunding8h: -0.0008, maxFunding8h: -0.0002, compressed1hVenues: [],
+        perpCollisionIgnored: false, gateInDelisting: false, venueQuotes: [],
+      },
+      krw: { krwSpotVol24hUsd: 0, krwSpotSharePct: 0, krwTotalVolSharePct: 0, krwPremiumPct: null, upbitWarning: false, krwCollisionIgnored: false, venues: [] },
+      cycle: null,
+      unlockLinkage: { watchedTokenId: null, externalReal30dPct: null, externalReal90dPct: null, externalReal90dTokens: 0, nominal90dTokens: 0, nextRealUnlockAt: null },
+      topHoldersPreview: [{
+        address: ADDRESS_UPPER,
+        shortAddress: '0xAB12…AB12',
+        pct: 80,
+        rawPct: 80,
+        bucket: 'hard_lock_contract',
+        isContract: true,
+        nonce: 1,
+        label: `Vesting ${ADDRESS}`,
+        fundingSource: ADDRESS_UPPER,
+        isSyncRoundZeroNonceCluster: false,
+        extra: PRIVATE_SECRET,
+      }],
+      primaryEvidence: `控盘极高 ${ADDRESS}`,
+      evidences: [{ id: 'e1', dimension: 'control', stance: 'supporting', summary: `硬锁仓 ${ADDRESS}`, measuredAt: 1 }],
+      watchedTokenId: null,
+      discoveredAt: 1,
+      deepScannedAt: 1,
+      updatedAt: 1,
+      extra: PRIVATE_SECRET,
+    }],
+    extra: PRIVATE_SECRET,
+  };
+  const alphaProjected = readTokenTokenRegimeAlphaControlView(alphaControlInput as never) as {
+    items: Array<{ contractShort: string; contractAddress?: unknown; topHoldersPreview: Array<{ holderShort: string; address?: unknown }> }>;
+  };
+  CHECK('token-regime-alpha-control', alphaProjected, ['https://private-rpc.local/secret', 'contractAddress']);
+  assert.equal('contractAddress' in alphaProjected.items[0]!, false);
+  assert.equal(alphaProjected.items[0]!.contractShort, '0xab12…ab12');
+  assert.equal('address' in alphaProjected.items[0]!.topHoldersPreview[0]!, false);
+  assert.equal(alphaProjected.items[0]!.topHoldersPreview[0]!.holderShort, '0xAB12…AB12');
+  const alphaAliases: Array<[string, string]> = [];
+  const alphaAliasRedactor = createRedactor(Buffer.alloc(32, 0x5a), (alias, orig) => { alphaAliases.push([alias, orig]); });
+  const alphaMasked = JSON.stringify(alphaAliasRedactor(alphaProjected, '/api/token-regime/alpha-control'));
+  assert.doesNotMatch(alphaMasked, HEX_RUN, 'token-regime-alpha-control 公开链上实体不得残留完整 40+ hex');
+  assert.equal(alphaAliases.length, 0, `token-regime-alpha-control 不得污染共享别名表，实际写入: ${JSON.stringify(alphaAliases)}`);
+
   // 7) Apyx exec & flash-loop: custom rpcUrls/builderEndpoints stripped, addresses/orderUid/txHash/rpcHost masked
   CHECK('apyx-exec', readTokenApyxExecView({
     available: true, mode: 'live', status: 'running', bootRecovered: true, bootRecoveryError: null, haltReason: null, blockReason: null,
@@ -2301,5 +2434,149 @@ test('#153 readTokenApyxExecView 只读令牌白名单绝不放宽：不暴露 r
     '123456789000000000000',
   ]) {
     assert.equal(serialized.includes(forbidden), false, `readTokenApyxExecView 不得放宽白名单透出：${forbidden}`);
+  }
+});
+
+test('只读令牌 HTTP：GET /api/token-regime/alpha-control 允许 public 零别名污染读取，POST /refresh 返回 403 read_only', async () => {
+  clock.now = Date.UTC(2026, 11, 29, 10, 0, 0);
+  let touchObserved: boolean | undefined;
+  let refreshCalls = 0;
+  const s = await start({
+    extra: {
+      moduleHttp: registerModuleHttp([tokenRegimeHttp({
+        state: () => ({} as never),
+        detail: () => ({} as never),
+        alphaControl: (_query, opts) => {
+          touchObserved = opts?.touch;
+          return {
+            generatedAt: clock.now,
+            samplingEnabled: true,
+            storageAvailable: true,
+            storageError: null,
+            defaultWindow: { minAgeDays: 45, maxAgeDays: 90 },
+            meta: { lastDiscoveryAt: clock.now, lastDeepScanAt: clock.now, universeTotal: 1, inWindow45_90Count: 1, sources: [], updatedAt: clock.now },
+            sources: [],
+            counts: { total: 1, inDefaultWindow: 1, candidate: 1, candidateInDefaultWindow: 1, watch: 0, rejected: 0 },
+            items: [{
+              alphaKey: `bsc:${ADDRESS}`,
+              alphaId: 'ALPHA_778',
+              symbol: 'BTW',
+              name: 'Bitway',
+              chainNorm: 'bsc',
+              chainIdRaw: '56',
+              evmChainId: 56,
+              contractAddress: ADDRESS,
+              contractShort: '0xab12…ab12',
+              decimals: 18,
+              listingTime: clock.now - 60 * 86_400_000,
+              ageDays: 60,
+              inDefaultWindow: true,
+              onlineTge: true,
+              onlineAirdrop: false,
+              alphaStatus: 'ACTIVE',
+              listingCex: false,
+              cexCoinName: null,
+              hasPriceMatchedBnSpot: false,
+              bnTags: [],
+              priceUsd: 0.012,
+              marketCapUsd: 24_000_000,
+              fdvUsd: 120_000_000,
+              circulatingSupply: 2_000_000_000,
+              totalSupply: 10_000_000_000,
+              alphaLiquidityUsd: 400_000,
+              alphaVolume24hUsd: 800_000,
+              dexLiquidityUsd: 150_000,
+              dexVolume24hUsd: 200_000,
+              dexTurnoverToLiq24h: 1.33,
+              totalSpotVol24hUsd: 1_000_000,
+              totalVol24hUsd: 25_000_000,
+              holdersCount: 44_000,
+              verdict: 'candidate',
+              tier: 'btw_micro',
+              windowStage: 'window_b',
+              penetrationStatus: 'full',
+              vetoCodes: [],
+              failedGates: [],
+              effectiveControlMinPct: 97.5,
+              effectiveControlMaxPct: 98.1,
+              trueFloatMinUsd: 2_200_000,
+              trueFloatMaxUsd: 3_000_000,
+              buckets: {
+                penetrationStatus: 'full', source: 'okx_web3_rpc', holderCount: 44_000, rowsAnalyzed: 10, rpcVerifiedCount: 5,
+                burnPct: 0, dataAnomalous: false, top10LivePct: 98, top20LivePct: 99, top50LivePct: 99.5, top100LivePct: 99.8,
+                hardLockContractPct: 92, controlledEoaPct: 5.5, zeroNonceEoaPct: 2.1, syncRoundZeroNonceClusterPct: 1.5, syncRoundZeroNonceClusterCount: 5,
+                koreanCexPct: 0, bridgeSuspectedPct: 0, globalCexCustodyPct: 1.5, retailGlobalCexPct: 0, nonRetailGlobalCexPct: 1.5,
+                dexLpPct: 0.1, tailOutsideTop50Pct: 0.5, retailOnchainAndDexPct: 0.6, unclassifiedTop50Pct: 0,
+                effectiveControlMinPct: 97.5, effectiveControlMaxPct: 98.1, trueFloatMinPct: 1.9, trueFloatMaxPct: 2.5,
+                trueFloatMinUsd: 2_200_000, trueFloatMaxUsd: 3_000_000, hiddenKoreanColdWalletSuspected: false, t2BareEoaRisk: false,
+              },
+              security: {
+                verdict: 'CLEAN', supported: true, source: 'goplus_evm', isMintable: false, isHoneypot: false,
+                canTakeBackOwnership: false, transferPausable: false, isBlacklisted: false, selfdestruct: false,
+                slippageModifiable: false, isProxy: false, isOpenSource: true, buyTaxPct: 0, sellTaxPct: 0, transferTaxPct: 0,
+                holderCount: 44_000, criticalReasons: [], cautionReasons: [], checkedAt: clock.now,
+              },
+              perp: {
+                windowStage: 'window_b', hasBinancePerp: true, perpVenues: ['Binance'], totalOiUsd: 8_000_000, totalPerpVol24hUsd: 24_000_000,
+                oiToMcPct: 33, oiToFdvPct: 6.7, minFunding8h: -0.0008, maxFunding8h: -0.0002, compressed1hVenues: [],
+                perpCollisionIgnored: false, gateInDelisting: false, venueQuotes: [],
+              },
+              krw: { krwSpotVol24hUsd: 0, krwSpotSharePct: 0, krwTotalVolSharePct: 0, krwPremiumPct: null, upbitWarning: false, krwCollisionIgnored: false, venues: [] },
+              cycle: null,
+              unlockLinkage: { watchedTokenId: null, externalReal30dPct: null, externalReal90dPct: null, externalReal90dTokens: 0, nominal90dTokens: 0, nextRealUnlockAt: null },
+              topHoldersPreview: [{ address: ADDRESS_UPPER, shortAddress: '0xAB12…AB12', pct: 80, rawPct: 80, bucket: 'hard_lock_contract', isContract: true, nonce: 1, label: 'Vault', fundingSource: null }],
+              primaryEvidence: '高控盘候选',
+              evidences: [],
+              watchedTokenId: null,
+              discoveredAt: clock.now,
+              deepScannedAt: clock.now,
+              updatedAt: clock.now,
+            }],
+          };
+        },
+        refreshAlphaControl: async () => {
+          refreshCalls += 1;
+          return { refreshed: true, cooldownRemainingMs: 0, targetAlphaKey: null, state: {} as never };
+        },
+        search: async () => ({ query: '', contracts: [], protocols: [], errors: [] }),
+        refresh: async () => ({ refreshed: false, cooldownRemainingMs: 0, state: {} as never }),
+        saveWatchedToken: () => ({} as never),
+        deleteWatchedToken: () => ({} as never),
+        saveAddressTag: () => ({} as never),
+        deleteAddressTag: () => ({} as never),
+        saveUnlockEvent: () => ({} as never),
+        deleteUnlockEvent: () => ({} as never),
+        alertsView: () => ({} as never),
+        saveAlerts: () => ({} as never),
+        testAlert: async () => ({ ok: true, robot: 'r', sentAt: clock.now }),
+      })]),
+    },
+  });
+  try {
+    const pub = await s.generate(['public'], 'alpha-pub');
+    const getRes = await s.read(pub, '/api/token-regime/alpha-control?minAgeDays=45&maxAgeDays=90&verdict=candidate');
+    assert.equal(getRes.status, 200);
+    assert.equal(touchObserved, false, '只读令牌访问必须 touch: false');
+    const text = await getRes.text();
+    assert.doesNotMatch(text, HEX_RUN, 'HTTP 响应不得残留 40+ hex');
+    assert.equal(text.includes('0xab12…ab12'), true);
+    assert.equal(text.includes('0xAB12…AB12'), true);
+
+    // 确认未向 read-token.json 写入任何地址别名
+    s.tokens!.flush();
+    const stored = JSON.parse(readFileSync(join(s.dir, READ_TOKEN_FILE), 'utf8')) as { aliases: unknown[] };
+    assert.equal(stored.aliases.length, 0, '公开 Alpha 视图读取不得写入共享别名表');
+
+    // 只读令牌调用 POST /api/token-regime/alpha-control/refresh 必须返回 403 read_only 且不触发刷新
+    const postRes = await s.read(pub, '/api/token-regime/alpha-control/refresh', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ alphaKey: 'bsc:0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa' }),
+    });
+    assert.equal(postRes.status, 403);
+    assert.equal((await postRes.json() as { code: string }).code, 'read_only');
+    assert.equal(refreshCalls, 0);
+  } finally {
+    await s.close();
   }
 });

@@ -41,7 +41,11 @@ export const isNewsKey = (key: string) =>
 export const isFundingBookKey = (key: string) =>
   key === '/api/fundingbook/state';
 export const isTokenRegimeKey = (key: string) =>
-  key === '/api/token-regime/state' || key === '/api/token-regime/detail' || key.startsWith('/api/token-regime/detail?');
+  key === '/api/token-regime/state'
+  || key === '/api/token-regime/detail'
+  || key.startsWith('/api/token-regime/detail?')
+  || key === '/api/token-regime/alpha-control'
+  || key.startsWith('/api/token-regime/alpha-control?');
 export const isFundingArbKey = (key: string) =>
   key === '/api/funding-arb/state'
   || key.startsWith('/api/funding-arb/state?')

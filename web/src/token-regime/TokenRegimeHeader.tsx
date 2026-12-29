@@ -2,10 +2,11 @@
 import { RefreshCw } from 'lucide-react';
 import type { TokenRegimeStateView } from '../../../src/token-regime/types.ts';
 import { Callout } from '../StateViews.tsx';
-import { fmtDateTime } from './token-regime-form.ts';
+import { fmtDateTime, readAlphaCandidate45_90Count } from './token-regime-form.ts';
 
 interface Props {
   data: TokenRegimeStateView;
+  alphaCandidateCount?: number | null;
   stateStale: boolean;
   resuming: boolean;
   stateFailure: string | null;
@@ -20,6 +21,7 @@ interface Props {
 
 export function TokenRegimeHeader({
   data,
+  alphaCandidateCount = null,
   stateStale,
   resuming,
   stateFailure,
@@ -35,6 +37,7 @@ export function TokenRegimeHeader({
   const awaitingPoll = !data.sources.some(s => s.key === 'bulk_perp');
   const samplingStatus = !data.samplingEnabled ? '后台采样已暂停' : awaitingPoll ? '等待首轮采样' : null;
   const pendingStatus = stateStale ? '总览待核实' : detailFailure !== null ? '详情待核实' : samplingStatus;
+  const resolvedAlphaCount = readAlphaCandidate45_90Count(data.kpis) ?? alphaCandidateCount;
 
   return (
     <>
@@ -104,12 +107,21 @@ export function TokenRegimeHeader({
       ) : null}
       {refreshNote && !stateStale ? <p className="token-regime-meta" role="status">{refreshNote}</p> : null}
 
-      <section className="token-regime-kpis" aria-label="研判总览指标">
+      <section className={`token-regime-kpis${resolvedAlphaCount !== null ? ' has-alpha' : ''}`} aria-label="研判总览指标">
         <div className="panel token-regime-kpi">
           <span className="token-regime-kpi-label">全市场雷达候选</span>
           <strong className="token-regime-kpi-val">{data.kpis.radarCandidateCount}</strong>
           <span className="token-regime-kpi-sub">扫描覆盖 {data.radar.length} 个永续标的</span>
         </div>
+        {resolvedAlphaCount !== null ? (
+          <div className="panel token-regime-kpi">
+            <span className="token-regime-kpi-label">Alpha 45–90d 高控盘</span>
+            <strong className="token-regime-kpi-val">{resolvedAlphaCount}</strong>
+            <span className="token-regime-kpi-sub">
+              {stateStale ? '状态待核实' : !data.samplingEnabled ? '后台追踪已暂停' : '黄金窗四桶已穿透候选'}
+            </span>
+          </div>
+        ) : null}
         <div className="panel token-regime-kpi">
           <span className="token-regime-kpi-label">深度观察池币种</span>
           <strong className="token-regime-kpi-val">{data.kpis.watchedCount} / {data.kpis.watchedLimit}</strong>

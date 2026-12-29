@@ -499,6 +499,25 @@ test('单腿修复污染严格拦截（含回滚、平仓回补、全减再开�
     evalEntry(koruBn, s5, recentOf('primary', [o1, o2, adlA, adlRebB].map(order => ({ order })))),
     { entryBasis: { avgPriceA: '100', avgPriceB: '101', spreadBps: '100' } },
   );
+  // L054: even if cost.at stayed at NOW - 3900, an account snapshot older than adlA.at / adlRebB.at must fail-closed!
+  assert.deepEqual(
+    evalEntry(koruBn, s5, recentOf('primary', [o1, o2, adlA, adlRebB].map(order => ({ order }))), {
+      account: makeAccount({ [koruBn.legA.symbol]: '7', [koruBn.legB.symbol]: '-7' }, { at: NOW - 2500 }),
+    }),
+    { entryBasis: null, entryBasisUnavailableReason: 'unverified' },
+  );
+
+  // 5b. Spread-comparable pair with non-ADL cx-reb- (even when matching an open/close imbalance) -> repair-adjusted!
+  let s5b = makeLedger(koruBn);
+  const rebOpenB = makeOrder(koruBn, 'B', {
+    qty: '10', average: '102', text: 'cx-reb-33333333-3333-4333-8333-333333333333', at: NOW - 3800,
+  });
+  s5b = applyFill(s5b, aOpen);
+  s5b = applyFill(s5b, rebOpenB, { rebalance: true });
+  assert.deepEqual(
+    evalEntry(koruBn, s5b, recentOf('primary', [aOpen, rebOpenB].map(order => ({ order })))),
+    { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' },
+  );
 
   // 6. Nominal pair still blocks cx-br- and post-reduce cx-bh-
   let s6 = makeLedger(koreaNotional);
@@ -666,10 +685,26 @@ test('SQLite 重开持久化、共享合约隔离（L205）与 pruneExecs 中间
   }
 
   // Close and reopen SQLite from disk -> entryBasis persists identically!
+  assert.equal(primary.readRecent(Number.NaN), null);
+  assert.equal(primary.readRecent(1.5), null);
+  assert.equal(primary.readRecent(0), null);
   secondary.close();
+  assert.equal(secondary.readRecent(), null);
   primary.close();
+  assert.equal(store.recent, undefined);
+  assert.equal(primary.readRecent(), null);
   store = ledgerStore();
   primary = openLedger(dir, () => {}, undefined, () => NOW, undefined, store, 'primary');
+  // Transient readRecent() throw in portfolioRisk.view() degrades to history-truncated instead of throwing
+  const origReadRecent = store.readRecent;
+  store.readRecent = () => { throw new Error('SQLITE_BUSY'); };
+  const busyRisk = portfolioRisk(store, () => NOW);
+  busyRisk.observe('primary', sharedAccount);
+  for (const r of busyRisk.view().pairs) {
+    assert.equal(r.entryBasis, null);
+    assert.equal(r.entryBasisUnavailableReason, 'history-truncated');
+  }
+  store.readRecent = origReadRecent;
   risk = portfolioRisk(store, () => NOW);
   risk.observe('primary', sharedAccount);
   rows = risk.view().pairs;

@@ -69,8 +69,9 @@ export interface EntryBasisView {
   note: string | null;
 }
 
-function entryPriceDigits(pair: PairConfig, symbol: string) {
-  return pepeHedge(pair) || /PEPE/.test(baseCoinOf(symbol) ?? '') ? 12 : 6;
+function entryPriceDigits(pair: PairConfig, symbol: string, value: InstanceType<typeof D>) {
+  if (pepeHedge(pair) || /PEPE/.test(baseCoinOf(symbol) ?? '') || value.lt('0.001')) return 12;
+  return value.lt('0.1') ? 8 : 6;
 }
 
 export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisView | null {
@@ -97,8 +98,8 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
       note: reason ? ENTRY_UNAVAILABLE_TEXT[reason] : '暂无已核实开仓均价',
     };
   }
-  const formattedA = formatDecimal(rawA.toFixed(), entryPriceDigits(row.pair, row.pair.legA.symbol));
-  const formattedB = formatDecimal(rawB.toFixed(), entryPriceDigits(row.pair, row.pair.legB.symbol));
+  const formattedA = formatDecimal(rawA.toFixed(), entryPriceDigits(row.pair, row.pair.legA.symbol, rawA));
+  const formattedB = formatDecimal(rawB.toFixed(), entryPriceDigits(row.pair, row.pair.legB.symbol, rawB));
   const avgPriceA = crossQuote ? `${formattedA} ${quoteA}` : formattedA;
   const avgPriceB = crossQuote ? `${formattedB} ${quoteB}` : formattedB;
   const avgPairText = `${avgPriceA} / ${avgPriceB}`;

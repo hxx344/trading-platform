@@ -232,6 +232,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       store.blocked.delete(id);
     }
     if (primary) {
+      store.recent = undefined;
       if (managed) managed.close();
       else handle?.close();
     }
@@ -641,7 +642,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     unsavedRebalance = undefined;
   }
   function readRecentSnapshot(limit = 10_000): RecentExecutions | null {
-    if (closed || !db || limit <= 0) return null;
+    if (closed || !db || !Number.isSafeInteger(limit) || limit <= 0) return null;
     if (store.recent?.limit !== limit) {
       const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
         .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
@@ -853,6 +854,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         .all(state.job.id, limit).map(row => readExecution(String(row.payload)).order);
     },
     readRecent(limit = 10_000) {
+      if (closed) return null;
       return primary ? readRecentSnapshot(limit) : (store.readRecent?.(limit) ?? null);
     },
     recentExecutions(limit: number) {

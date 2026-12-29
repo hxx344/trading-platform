@@ -1,5 +1,5 @@
 import { Activity, Bell, ChevronDown, RefreshCw } from 'lucide-react';
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 // perpetual.css first: the detail components' own styles load after it, as in the workbench (they are lazy chunks there).
 import './perpetual.css';
 import { LazyBoundary } from '../LazyBoundary.tsx';
@@ -241,22 +241,23 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       setInspection(null);
     }
   }, [paused, inspection, varModeActive]);
+  const activeSearchRef = useRef(location.search);
   useEffect(() => {
-    let activeSearch = location.search;
+    activeSearchRef.current = location.search;
     const restore = () => {
       const params = new URL(window.location.href).searchParams;
       const selection = opportunityOverrides(params);
       const view = params.get('perpView');
       if (parseRoute(location.hash).page !== 'perpetual') {
         // 站内导航只改 hash，清掉新页面继承的临时条件。后退仍能回到原链接。
-        if (view === 'new-chart' || (location.search === activeSearch && (view === 'chart' || view === 'positions' || view === 'funding-ranking'))) {
+        if (view === 'new-chart' || (location.search === activeSearchRef.current && (view === 'chart' || view === 'positions' || view === 'funding-ranking'))) {
           history.replaceState(history.state, '', withoutMonitorLink(location.href));
-        } else if (location.search === activeSearch && (selection.search || selection.pair)) {
+        } else if (location.search === activeSearchRef.current && (selection.search || selection.pair)) {
           history.replaceState(history.state, '', withoutOpportunityLink(location.href));
         }
         return;
       }
-      activeSearch = location.search;
+      activeSearchRef.current = location.search;
       setOverrides(selection);
       const chart = readPerpetualChartSelection(params);
       if (view === 'chart' || view === 'new-chart') {
@@ -712,7 +713,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   // pushState 不触发 popstate。新工作区只继承普通参数，后退仍能恢复原链接。
   function pushWorkspace(url: string) {
     setOverrides({});
-    if (url !== window.location.href) window.history.pushState(window.history.state, "", url);
+    if (url !== window.location.href) {
+      window.history.pushState(window.history.state, "", url);
+      activeSearchRef.current = location.search;
+    }
   }
   function selectChart(selection: PerpetualChartSelection) {
     // Build the URL first: a rejected selection must not leave chart state and
@@ -782,7 +786,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       return next;
     });
     const href = withoutOpportunityLink(location.href);
-    if (href !== location.href) history.replaceState(history.state, '', href);
+    if (href !== location.href) {
+      history.replaceState(history.state, '', href);
+      activeSearchRef.current = location.search;
+    }
   }
   function updateFilters(update: Partial<PerpetualFilters>, preset = false) {
     if (!preset && (Object.hasOwn(update, 'exchanges') || Object.hasOwn(update, 'crossCurrency'))) {

@@ -298,7 +298,11 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     const readRecent = () => {
       if (!recentLoaded) {
         recentLoaded = true;
-        recentCache = store.readRecent?.(10_000) ?? null;
+        try {
+          recentCache = store.readRecent?.(10_000) ?? null;
+        } catch {
+          recentCache = null;
+        }
       }
       return recentCache;
     };

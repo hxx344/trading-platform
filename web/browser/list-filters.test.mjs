@@ -72,6 +72,13 @@ for (const size of [viewport, mobile]) {
     const funding = nav.getByRole('button', { name: '资金费率排行', exact: true });
     await funding.click();
     for (const key of ['monitor', 'symbol', 'longExchange', 'shortExchange']) assert.equal(new URL(page.url()).searchParams.has(key), false, key);
+    assert.equal(new URL(page.url()).searchParams.get('perpView'), 'funding-ranking');
+    // 从 pushState 切入的工作区跳往 #/monitor 时清空 perpView，后退仍恢复资金费率排行。
+    await hash(page, '/monitor');
+    await page.waitForFunction(() => location.hash === '#/monitor' && !new URL(location.href).searchParams.has('perpView'));
+    assert.equal(new URL(page.url()).searchParams.has('perpView'), false);
+    await page.goBack();
+    await page.waitForFunction(() => location.hash === '#/perpetual' && new URL(location.href).searchParams.get('perpView') === 'funding-ranking');
     await page.goBack();
     assert.equal(await search.inputValue(), 'BTC');
     assert.equal(page.url(), linked.href);

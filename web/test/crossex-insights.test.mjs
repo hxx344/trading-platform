@@ -199,6 +199,26 @@ test('开仓均价与实际价差视图覆盖正常、负价差、PEPE 精度、
   assert.equal(pepe.avgPriceB, '0.000008135456');
   assert.equal(pepe.spreadText, '+14.77 bp');
 
+  const flokiPair = {
+    id: 'floki', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_FLOKI_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_FLOKI_USDT', side: 'SHORT' },
+  };
+  const floki = entryBasisView({
+    ...row, pair: flokiPair, key: pairKey(flokiPair),
+    entryBasis: { avgPriceA: '0.00001588', avgPriceB: '0.00001592', spreadBps: '25.18891688' },
+  }, true);
+  assert.equal(floki.avgPriceA, '0.00001588');
+  assert.equal(floki.avgPriceB, '0.00001592');
+  assert.equal(floki.spreadText, '+25.19 bp');
+
+  const subDime = entryBasisView({
+    ...row, pair: flokiPair, key: pairKey(flokiPair),
+    entryBasis: { avgPriceA: '0.05123456', avgPriceB: '0.05134567', spreadBps: '21.68653351' },
+  }, true);
+  assert.equal(subDime.avgPriceA, '0.05123456');
+  assert.equal(subDime.avgPriceB, '0.05134567');
+
   const crossPair = {
     id: 'cross', ratioMode: 'qty', ratio: '1',
     legA: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' },

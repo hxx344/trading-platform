@@ -119,10 +119,11 @@ function checkRepairContamination(
     const isNonAdlReb = !isAdlReb && REBALANCE.test(text);
     const isAdl = ADL_EVENT.test(text);
 
-    if (isBr || (isNonAdlReb && ev.reduceOnly)) {
+    if (isNonAdlReb) return false;
+    if (isBr) {
       if (!ev.reduceOnly || unhedgedOpen[leg].gt(0) || unhedgedClose[other].lt(qty)) return false;
       unhedgedClose[other] = unhedgedClose[other].minus(qty);
-    } else if (isBh || (isNonAdlReb && !ev.reduceOnly)) {
+    } else if (isBh) {
       if (ev.reduceOnly || unhedgedClose[leg].gt(0) || unhedgedOpen[other].lt(qty)) return false;
       unhedgedOpen[other] = unhedgedOpen[other].minus(qty);
     } else if (isAdl || isAdlReb || ev.reduceOnly) {
@@ -227,7 +228,6 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
   ) {
     return fail('missing-basis');
   }
-  if (account.at < costAtA || account.at < costAtB) return fail('unverified');
 
   const recent = input.recent !== undefined ? input.recent : (input.readRecent?.() ?? null);
   if (!recent) return fail('history-truncated');
@@ -252,6 +252,10 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     const filled = safeDec(order.filled);
     if (!filled || filled.lt(0)) return fail('missing-basis');
     if (filled.isZero()) continue;
+    // L054: a snapshot predating any fill in the active cycle (e.g. ADL reduce keeping older cost.at) cannot verify it.
+    if (Number.isSafeInteger(order.at) && order.at > 0 && account.at < order.at) {
+      return fail('unverified');
+    }
     if (!order.terminal || (order.side !== 'BUY' && order.side !== 'SELL') || typeof order.reduceOnly !== 'boolean') {
       return fail('missing-basis');
     }

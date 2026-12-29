@@ -99,7 +99,7 @@ export const nativePairPolicy: PairExecutionPolicy = {
     },
     leadEndCode: code => code === 'native_budget' ? code
       : ['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window'].includes(code) ? 'native_quote'
-      : ['deadline', 'venue_read_failed', 'quantity_range', 'min_notional', 'price_step'].includes(code) ? 'native_pre_send' : undefined,
+      : ['native_rule_paused', 'deadline', 'venue_read_failed', 'quantity_range', 'min_notional', 'price_step'].includes(code) ? 'native_pre_send' : undefined,
     hedgeWaitReason: code => ['quote_stale', 'quote_incomplete', 'quote_future'].includes(code) ? '合约最小名义额的新盘口' : undefined,
   },
 };

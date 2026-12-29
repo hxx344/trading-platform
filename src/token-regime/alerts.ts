@@ -13,7 +13,7 @@ import {
   type FeishuCardTemplate,
 } from '../service/feishu-card.ts';
 import { sanitizeTokenRegimeError, shortHex } from './contracts.ts';
-import type { AlphaControlRecord } from './alpha-control-rules.ts';
+import { isOldWashoutAlphaRecord, type AlphaControlRecord } from './alpha-control-types.ts';
 import {
   compareSameVenueOi,
   REGIME_PHASE_META,
@@ -445,6 +445,100 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
     store.upsertAlertState(next);
   }
 
+  function emitAlphaControlCard(
+    record: AlphaControlRecord,
+    at: number,
+    mode: 'candidate' | 'old_washout',
+  ): TokenRegimeAlertHistoryRow | null {
+    const states = store.getAlertStates();
+    const kind: TokenRegimeAlertKind = mode === 'old_washout' ? 'alpha_control_old_washout' : 'alpha_control_candidate';
+    const ruleKey = `${kind}:${record.alphaKey}`;
+    if (!checkCooldown(states, ruleKey, ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS, at)) return null;
+
+    const isOldMode = mode === 'old_washout';
+    const tierLabel = record.tier === 'btw_micro'
+      ? '超轻极控 (<$3M)'
+      : record.tier === 'strong_swing'
+        ? '强控波段 ($3M–$15M)'
+        : (isOldMode ? '老币洗盘候选' : '高控盘候选');
+    const windowLabel = record.windowStage === 'window_b'
+      ? 'Window B · BN 永续'
+      : record.windowStage === 'window_a_perp'
+        ? 'Window A · 外所永续'
+        : '仅 Alpha';
+    const ageText = record.ageDays !== null && Number.isFinite(record.ageDays)
+      ? `${record.ageDays.toFixed(isOldMode ? 0 : 1)} 天`
+      : (isOldMode ? '>180 天' : '45–90 天');
+    const isNonEvmReview = record.nonEvmManualReview === true || record.penetrationStatus === 'non_evm_light';
+    const ctrlLabel = isNonEvmReview ? 'Top50 集中度 (未拆合约/EOA)' : '有效控盘区间';
+    const ctrlText = isNonEvmReview
+      ? (record.buckets.top50LivePct !== null ? `${record.buckets.top50LivePct.toFixed(1)}%` : '—')
+      : (record.effectiveControlMinPct !== null
+        ? `${record.effectiveControlMinPct.toFixed(1)}%${record.effectiveControlMaxPct !== null ? `–${record.effectiveControlMaxPct.toFixed(1)}%` : ''}`
+        : '—');
+    const floatLabel = isNonEvmReview ? '保守估算游离上限' : '真实外部游离';
+    const floatText = isNonEvmReview
+      ? (record.buckets.estimatedExternalFloatMaxUsd != null ? `≤ ${fmtUsd(record.buckets.estimatedExternalFloatMaxUsd)}` : '—')
+      : (record.trueFloatMaxUsd !== null
+        ? (record.trueFloatMinUsd !== null
+          ? `${fmtUsd(record.trueFloatMinUsd)}–${fmtUsd(record.trueFloatMaxUsd)}`
+          : fmtUsd(record.trueFloatMaxUsd))
+        : '—');
+    const contractText = record.contractAddress
+      ? shortHex(record.contractAddress)
+      : (record.contractShort ? shortHex(record.contractShort) : '无合约');
+    const cycleText = isOldMode
+      ? (record.cycle
+          ? `回撤 ${record.cycle.athDrawdownPct !== null ? `${record.cycle.athDrawdownPct.toFixed(1)}%` : '—'} · 7d缩量 ${record.cycle.volRatio7dToPeakPct !== null ? `${record.cycle.volRatio7dToPeakPct.toFixed(1)}%` : '—'} · 覆盖 ${record.cycle.days}d`
+          : '日线覆盖待补充')
+      : null;
+    const maskHex = (text: string): string => text.replace(LONG_HEX_IN_TEXT_RE, m => shortHex(m));
+    const topEvidences = record.evidences.slice(0, 3).map(e => `• ${maskHex(e.summary)}`);
+    const evidenceLines = topEvidences.length > 0 ? topEvidences : [isOldMode ? `• ${cycleText}` : '• 已通过 45–90 天高控盘硬门槛'];
+    const reviewTag = isNonEvmReview ? '【非EVM需人工复核】' : '';
+    const krwSeedNote = record.chainNorm === 'sui' ? '且暂缺 Sui 内置韩所冷仓种子' : '且韩所冷仓种子覆盖有限';
+    const footnote = isNonEvmReview
+      ? `非 EVM 需人工复核：${isOldMode ? '老币二次洗盘且' : ''}未执行 EVM RPC 合约/EOA 精确拆分，${krwSeedNote}；请人工核查${isOldMode ? '早期完整历史高点、' : ''}锁仓合约权限、DEX LP、隐藏韩所冷仓与 90d VC 解锁悬崖。`
+      : (isOldMode
+          ? '老币补充池仅含公开研判摘要与短地址，请人工复核早期历史周期、解锁悬崖后再决定是否加入观察池。'
+          : '本卡片仅含公开研判摘要与短地址，请人工核对合约与未来 90d VC 解锁悬崖后再决定是否加入观察池。');
+
+    // 标题与正文前缀严格匹配 feishu-alerts.ts 中 tokenRegimeCategory 的 token-regime-progress 路由，零改 feishu-alerts.ts。
+    const titlePrefix = isOldMode ? '【币种阶段研判·老币二次洗盘入池】' : '【币种阶段研判·高控盘候选入池】';
+    const title = `${titlePrefix}[${record.symbol}] ${tierLabel}${reviewTag}`;
+    const plain = `${title}：上线 ${ageText}，${ctrlLabel} ${ctrlText}，${floatLabel} ${floatText}，${windowLabel}，${cycleText ? `${cycleText}，` : ''}链 ${record.chainNorm.toUpperCase()} (${contractText})。${evidenceLines.join(' ')}`;
+    const subtitleScope = isOldMode ? 'Binance Alpha >180 天老币二次窒息洗盘' : 'Binance Alpha 45–90 天高控盘追踪';
+    const card = buildFeishuCard({
+      template: 'turquoise',
+      title,
+      subtitle: `${formatFeishuStamp(at)} · ${subtitleScope}${isNonEvmReview ? ' · 非 EVM 轻穿透（需人工复核）' : ''}`,
+      summary: plain,
+      elements: [
+        cardColumns([
+          cardMetric(ctrlLabel, ctrlText, {
+            color: isNonEvmReview ? 'orange' : 'blue',
+            sub: `上线 ${ageText} · ${windowLabel}`,
+          }),
+          cardMetric(floatLabel, floatText, {
+            sub: `${record.chainNorm.toUpperCase()} · ${contractText}`,
+          }),
+        ]),
+        cardDivider(),
+        ...(cycleText ? [cardText(`周期：${cycleText}`, 'normal', 'default')] : []),
+        ...evidenceLines.map(line => cardText(line, 'normal', 'default')),
+        cardText(footnote, 'notation', 'grey'),
+      ],
+    });
+
+    const historyTokenId = record.watchedTokenId
+      ?? (record.alphaId ? `alpha:${record.alphaId}` : `alpha:${record.chainNorm}:${record.symbol.toLowerCase()}`);
+    const row = deliver(historyTokenId, record.symbol, kind, 'opportunity', title, plain, card, at);
+    if (row.delivered !== 'failed') {
+      markTriggered(states, ruleKey, at, record.tier ?? (isOldMode ? 'old_washout' : 'candidate'));
+    }
+    return row;
+  }
+
   return {
     view(): TokenRegimeAlertsView {
       const rec = store.getAlertConfig();
@@ -751,168 +845,14 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       const { config } = store.getAlertConfig();
       if (!config.enabled || !config.alphaControlCandidateEnabled) return null;
       if (record.verdict !== 'candidate' || !record.inDefaultWindow) return null;
-
-      const states = store.getAlertStates();
-      const ruleKey = `alpha_control_candidate:${record.alphaKey}`;
-      if (!checkCooldown(states, ruleKey, ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS, at)) return null;
-
-      const tierLabel = record.tier === 'btw_micro'
-        ? '超轻极控 (<$3M)'
-        : record.tier === 'strong_swing'
-          ? '强控波段 ($3M–$15M)'
-          : '高控盘候选';
-      const windowLabel = record.windowStage === 'window_b'
-        ? 'Window B · BN 永续'
-        : record.windowStage === 'window_a_perp'
-          ? 'Window A · 外所永续'
-          : '仅 Alpha';
-      const ageText = record.ageDays !== null && Number.isFinite(record.ageDays)
-        ? `${record.ageDays.toFixed(1)} 天`
-        : '45–90 天';
-      const isNonEvmReview = record.nonEvmManualReview === true || record.penetrationStatus === 'non_evm_light';
-      const ctrlLabel = isNonEvmReview ? 'Top50 集中度 (未拆合约/EOA)' : '有效控盘区间';
-      const ctrlText = isNonEvmReview
-        ? (record.buckets.top50LivePct !== null ? `${record.buckets.top50LivePct.toFixed(1)}%` : '—')
-        : (record.effectiveControlMinPct !== null
-          ? `${record.effectiveControlMinPct.toFixed(1)}%${record.effectiveControlMaxPct !== null ? `–${record.effectiveControlMaxPct.toFixed(1)}%` : ''}`
-          : '—');
-      const floatLabel = isNonEvmReview ? '保守估算游离上限' : '真实外部游离';
-      const floatText = isNonEvmReview
-        ? (record.buckets.estimatedExternalFloatMaxUsd != null ? `≤ ${fmtUsd(record.buckets.estimatedExternalFloatMaxUsd)}` : '—')
-        : (record.trueFloatMaxUsd !== null
-          ? (record.trueFloatMinUsd !== null
-            ? `${fmtUsd(record.trueFloatMinUsd)}–${fmtUsd(record.trueFloatMaxUsd)}`
-            : fmtUsd(record.trueFloatMaxUsd))
-          : '—');
-      const contractText = record.contractAddress
-        ? shortHex(record.contractAddress)
-        : (record.contractShort ? shortHex(record.contractShort) : '无合约');
-      const maskHex = (text: string): string => text.replace(LONG_HEX_IN_TEXT_RE, m => shortHex(m));
-      const topEvidences = record.evidences.slice(0, 3).map(e => `• ${maskHex(e.summary)}`);
-      const evidenceLines = topEvidences.length > 0 ? topEvidences : ['• 已通过 45–90 天高控盘硬门槛'];
-      const reviewTag = isNonEvmReview ? '【非EVM需人工复核】' : '';
-      const footnote = isNonEvmReview
-        ? '非 EVM 需人工复核：未执行 EVM RPC 合约/EOA 精确拆分，且暂缺 Sui 内置韩所冷仓种子；请人工复核锁仓合约、DEX LP、隐藏韩所冷仓与 90d VC 解锁悬崖。'
-        : '本卡片仅含公开研判摘要与短地址，请人工核对合约与未来 90d VC 解锁悬崖后再决定是否加入观察池。';
-
-      // 标题与正文前缀严格匹配 feishu-alerts.ts 中 tokenRegimeCategory 的 token-regime-progress 路由，零改 feishu-alerts.ts。
-      const title = `【币种阶段研判·高控盘候选入池】[${record.symbol}] ${tierLabel}${reviewTag}`;
-      const plain = `${title}：上线 ${ageText}，${ctrlLabel} ${ctrlText}，${floatLabel} ${floatText}，${windowLabel}，链 ${record.chainNorm.toUpperCase()} (${contractText})。${evidenceLines.join(' ')}`;
-      const card = buildFeishuCard({
-        template: 'turquoise',
-        title,
-        subtitle: `${formatFeishuStamp(at)} · Binance Alpha 45–90 天高控盘追踪${isNonEvmReview ? ' · 非 EVM 轻穿透（需人工复核）' : ''}`,
-        summary: plain,
-        elements: [
-          cardColumns([
-            cardMetric(ctrlLabel, ctrlText, {
-              color: isNonEvmReview ? 'orange' : 'blue',
-              sub: `上线 ${ageText} · ${windowLabel}`,
-            }),
-            cardMetric(floatLabel, floatText, {
-              sub: `${record.chainNorm.toUpperCase()} · ${contractText}`,
-            }),
-          ]),
-          cardDivider(),
-          ...evidenceLines.map(line => cardText(line, 'normal', 'default')),
-          cardText(footnote, 'notation', 'grey'),
-        ],
-      });
-
-      const historyTokenId = record.watchedTokenId
-        ?? (record.alphaId ? `alpha:${record.alphaId}` : `alpha:${record.chainNorm}:${record.symbol.toLowerCase()}`);
-      const row = deliver(historyTokenId, record.symbol, 'alpha_control_candidate', 'opportunity', title, plain, card, at);
-      if (row.delivered !== 'failed') {
-        markTriggered(states, ruleKey, at, record.tier ?? 'candidate');
-      }
-      return row;
+      return emitAlphaControlCard(record, at, 'candidate');
     },
     evaluateAlphaOldWashout(record: AlphaControlRecord, at = now()): TokenRegimeAlertHistoryRow | null {
       if (!store.samplingEnabled()) return null;
       const { config } = store.getAlertConfig();
       if (!config.enabled || !config.alphaControlOldWashoutEnabled) return null;
-      if (record.verdict !== 'candidate') return null;
-      const isOld = record.trackPool === 'old_washout'
-        || (record.trackPool === undefined && record.ageDays !== null && Number.isFinite(record.ageDays) && record.ageDays > 180);
-      if (!isOld) return null;
-
-      const states = store.getAlertStates();
-      const ruleKey = `alpha_control_old_washout:${record.alphaKey}`;
-      if (!checkCooldown(states, ruleKey, ALPHA_CONTROL_CANDIDATE_COOLDOWN_MS, at)) return null;
-
-      const tierLabel = record.tier === 'btw_micro'
-        ? '超轻极控 (<$3M)'
-        : record.tier === 'strong_swing'
-          ? '强控波段 ($3M–$15M)'
-          : '老币洗盘候选';
-      const windowLabel = record.windowStage === 'window_b'
-        ? 'Window B · BN 永续'
-        : record.windowStage === 'window_a_perp'
-          ? 'Window A · 外所永续'
-          : '仅 Alpha';
-      const ageText = record.ageDays !== null && Number.isFinite(record.ageDays)
-        ? `${record.ageDays.toFixed(0)} 天`
-        : '>180 天';
-      const isNonEvmReview = record.nonEvmManualReview === true || record.penetrationStatus === 'non_evm_light';
-      const ctrlLabel = isNonEvmReview ? 'Top50 集中度 (未拆合约/EOA)' : '有效控盘区间';
-      const ctrlText = isNonEvmReview
-        ? (record.buckets.top50LivePct !== null ? `${record.buckets.top50LivePct.toFixed(1)}%` : '—')
-        : (record.effectiveControlMinPct !== null
-          ? `${record.effectiveControlMinPct.toFixed(1)}%${record.effectiveControlMaxPct !== null ? `–${record.effectiveControlMaxPct.toFixed(1)}%` : ''}`
-          : '—');
-      const floatLabel = isNonEvmReview ? '保守估算游离上限' : '真实外部游离';
-      const floatText = isNonEvmReview
-        ? (record.buckets.estimatedExternalFloatMaxUsd != null ? `≤ ${fmtUsd(record.buckets.estimatedExternalFloatMaxUsd)}` : '—')
-        : (record.trueFloatMaxUsd !== null
-          ? (record.trueFloatMinUsd !== null
-            ? `${fmtUsd(record.trueFloatMinUsd)}–${fmtUsd(record.trueFloatMaxUsd)}`
-            : fmtUsd(record.trueFloatMaxUsd))
-          : '—');
-      const contractText = record.contractAddress
-        ? shortHex(record.contractAddress)
-        : (record.contractShort ? shortHex(record.contractShort) : '无合约');
-      const cycleText = record.cycle
-        ? `回撤 ${record.cycle.athDrawdownPct !== null ? `${record.cycle.athDrawdownPct.toFixed(1)}%` : '—'} · 7d缩量 ${record.cycle.volRatio7dToPeakPct !== null ? `${record.cycle.volRatio7dToPeakPct.toFixed(1)}%` : '—'} · 覆盖 ${record.cycle.days}d`
-        : '日线覆盖待补充';
-      const maskHex = (text: string): string => text.replace(LONG_HEX_IN_TEXT_RE, m => shortHex(m));
-      const topEvidences = record.evidences.slice(0, 3).map(e => `• ${maskHex(e.summary)}`);
-      const evidenceLines = topEvidences.length > 0 ? topEvidences : [`• ${cycleText}`];
-      const reviewTag = isNonEvmReview ? '【非EVM需人工复核】' : '';
-      const footnote = isNonEvmReview
-        ? '非 EVM 需人工复核：老币二次洗盘且未执行 EVM RPC 合约/EOA 精确拆分，请核查早期完整历史高点、锁仓合约权限、DEX LP 与隐藏韩所冷仓。'
-        : '老币补充池仅含公开研判摘要与短地址，请人工复核早期历史周期、解锁悬崖后再决定是否加入观察池。';
-
-      const title = `【币种阶段研判·老币二次洗盘入池】[${record.symbol}] ${tierLabel}${reviewTag}`;
-      const plain = `${title}：上线 ${ageText}，${ctrlLabel} ${ctrlText}，${floatLabel} ${floatText}，${windowLabel}，${cycleText}，链 ${record.chainNorm.toUpperCase()} (${contractText})。${evidenceLines.join(' ')}`;
-      const card = buildFeishuCard({
-        template: 'turquoise',
-        title,
-        subtitle: `${formatFeishuStamp(at)} · Binance Alpha >180 天老币二次窒息洗盘${isNonEvmReview ? ' · 非 EVM 轻穿透（需人工复核）' : ''}`,
-        summary: plain,
-        elements: [
-          cardColumns([
-            cardMetric(ctrlLabel, ctrlText, {
-              color: isNonEvmReview ? 'orange' : 'blue',
-              sub: `上线 ${ageText} · ${windowLabel}`,
-            }),
-            cardMetric(floatLabel, floatText, {
-              sub: `${record.chainNorm.toUpperCase()} · ${contractText}`,
-            }),
-          ]),
-          cardDivider(),
-          cardText(`周期：${cycleText}`, 'normal', 'default'),
-          ...evidenceLines.map(line => cardText(line, 'normal', 'default')),
-          cardText(footnote, 'notation', 'grey'),
-        ],
-      });
-
-      const historyTokenId = record.watchedTokenId
-        ?? (record.alphaId ? `alpha:${record.alphaId}` : `alpha:${record.chainNorm}:${record.symbol.toLowerCase()}`);
-      const row = deliver(historyTokenId, record.symbol, 'alpha_control_old_washout', 'opportunity', title, plain, card, at);
-      if (row.delivered !== 'failed') {
-        markTriggered(states, ruleKey, at, record.tier ?? 'old_washout');
-      }
-      return row;
+      if (record.verdict !== 'candidate' || !isOldWashoutAlphaRecord(record)) return null;
+      return emitAlphaControlCard(record, at, 'old_washout');
     },
   };
 }

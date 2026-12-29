@@ -575,6 +575,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
   let cachedUpbitTickersOk = false;
   let trackedCoreKeys: string[] = [];
   let trackedOldKeys: string[] = [];
+  const oldWashoutKlineRetryAt = new Map<string, number>();
 
   let activeDiscoveryPromise: Promise<boolean> | null = null;
   let activeDeepBatchPromise: Promise<string[]> | null = null;
@@ -884,7 +885,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
           prev !== null
           && prev.deepScannedAt !== null
           && prev.cycle !== null
-          && (prev.cycle.isGraveyard || prev.cycle.isExtended180d)
+          && (prev.cycle.isGraveyard || prev.cycle.isExtended180d || !prev.cycle.isSuffocatedWashout)
           && at - prev.deepScannedAt < ALPHA_OLD_WASHOUT_REJECT_TTL_MS,
         );
         p3Candidates.push({ entry, prev, perp, inRejectCooldown });
@@ -994,19 +995,20 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       );
 
       // 保留已有深扫结果并随最新 FDV/韩所占比同步游离 USD（若无则以 unpenetrated / UNKNOWN / null 诚实落盘，绝不伪造控盘率）
+      const validFdv = raw.fdvUsd !== null && Number.isFinite(raw.fdvUsd) && raw.fdvUsd > 0 ? raw.fdvUsd : null;
       const buckets = prev?.deepScannedAt !== null && prev
         ? {
             ...prev.buckets,
-            trueFloatMinUsd: raw.fdvUsd !== null && prev.buckets.trueFloatMinPct !== null
-              ? round2((raw.fdvUsd * prev.buckets.trueFloatMinPct) / 100)
+            trueFloatMinUsd: validFdv !== null && prev.buckets.trueFloatMinPct !== null
+              ? round2((validFdv * prev.buckets.trueFloatMinPct) / 100)
               : prev.buckets.trueFloatMinUsd,
-            trueFloatMaxUsd: raw.fdvUsd !== null && prev.buckets.trueFloatMaxPct !== null
-              ? round2((raw.fdvUsd * prev.buckets.trueFloatMaxPct) / 100)
+            trueFloatMaxUsd: validFdv !== null && prev.buckets.trueFloatMaxPct !== null
+              ? round2((validFdv * prev.buckets.trueFloatMaxPct) / 100)
               : prev.buckets.trueFloatMaxUsd,
-            estimatedExternalFloatMaxUsd: raw.fdvUsd !== null
+            estimatedExternalFloatMaxUsd: validFdv !== null
               && prev.buckets.estimatedExternalFloatMaxPct !== null
               && prev.buckets.estimatedExternalFloatMaxPct !== undefined
-              ? round2((raw.fdvUsd * prev.buckets.estimatedExternalFloatMaxPct) / 100)
+              ? round2((validFdv * prev.buckets.estimatedExternalFloatMaxPct) / 100)
               : prev.buckets.estimatedExternalFloatMaxUsd,
             hiddenKoreanColdWalletSuspected: prev.buckets.koreanCexPct !== null
               ? (krw.krwSpotSharePct !== null && krw.krwSpotSharePct >= 35 && krw.krwSpotVol24hUsd >= 200_000 && prev.buckets.koreanCexPct < 1)
@@ -1089,6 +1091,9 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     const candidates = active.filter(rec => {
       // 不浪费深扫配额给早期已确定的 G1 币安现货或 Alpha 下线/禁卖币
       if (isEarlyDeterministicReject(rec)) return false;
+      if (isOldWashoutAlphaRecord(rec) && (oldWashoutKlineRetryAt.get(rec.alphaKey) ?? 0) > at) {
+        return false;
+      }
       const ttl = isOldWashoutAlphaRecord(rec)
         ? (rec.cycle !== null && (rec.cycle.isGraveyard || rec.cycle.isExtended180d || !rec.cycle.isSuffocatedWashout)
             ? ALPHA_OLD_WASHOUT_REJECT_TTL_MS
@@ -1252,9 +1257,12 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       if (!canCommit(myEpoch, effSignal) || tokenSignal.aborted) return null;
 
       if (cycle === null) {
-        // 日线暂不可用：若已有旧快照则保留旧周期与链上结果（避免瞬时断网抹除），否则短路不耗 GoPlus/OKX/RPC
+        // 日线暂不可用：若已有旧快照则保留旧周期、链上结果与原 deepScannedAt（设 30m 重试退避），否则短路不耗 GoPlus/OKX/RPC
         reusePriorHoldersAndSecurity = seed.deepScannedAt !== null && seed.cycle !== null;
-        if (reusePriorHoldersAndSecurity) cycle = seed.cycle;
+        if (reusePriorHoldersAndSecurity) {
+          cycle = seed.cycle;
+          oldWashoutKlineRetryAt.set(seed.alphaKey, now() + 30 * 60_000);
+        }
         goplusRes = {
           ok: false,
           security: reusePriorHoldersAndSecurity ? seed.security : createUnknownAlphaSecurity(),
@@ -1263,10 +1271,12 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         };
         okxRes = { ok: false, supported: false, holderCount: seed.holdersCount, holders: [], error: null };
       } else if (cycle.isGraveyard || cycle.isExtended180d || !cycle.isSuffocatedWashout) {
+        oldWashoutKlineRetryAt.delete(seed.alphaKey);
         // 明确触及坟场/过热或未处窒息洗盘：短路跳过 GoPlus/OKX/RPC 并重置旧持仓/安全防过期候选残留
         goplusRes = { ok: false, security: createUnknownAlphaSecurity(), fallbackHolders: [], error: null };
         okxRes = { ok: false, supported: false, holderCount: seed.holdersCount, holders: [], error: null };
       } else {
+        oldWashoutKlineRetryAt.delete(seed.alphaKey);
         [goplusRes, okxRes] = await fetchOnchainAndSecurity();
       }
     } else {
@@ -1393,7 +1403,15 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     });
 
     const { buckets, topHoldersPreview } = reusePriorHoldersAndSecurity
-      ? { buckets: seed.buckets, topHoldersPreview: seed.topHoldersPreview }
+      ? {
+          buckets: {
+            ...seed.buckets,
+            hiddenKoreanColdWalletSuspected: seed.buckets.koreanCexPct !== null
+              ? (krw.krwSpotSharePct !== null && krw.krwSpotSharePct >= 35 && krw.krwSpotVol24hUsd >= 200_000 && seed.buckets.koreanCexPct < 1)
+              : seed.buckets.hiddenKoreanColdWalletSuspected,
+          },
+          topHoldersPreview: seed.topHoldersPreview,
+        }
       : classifyAlphaHolderBuckets({
           chainNorm: seed.chainNorm,
           evmChainId: seed.evmChainId,
@@ -1451,7 +1469,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       cycle,
       unlockLinkage,
       discoveredAt: seed.discoveredAt,
-      deepScannedAt: at,
+      deepScannedAt: reusePriorHoldersAndSecurity ? seed.deepScannedAt : at,
     });
 
     if (!canCommit(myEpoch, effSignal)) return null;

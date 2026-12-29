@@ -1557,12 +1557,13 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
     const sym = params.symbol.trim().toUpperCase();
     if (!sym) return null;
 
-    // 严格有界：优先选择已知上线的交易所日线源，最多尝试 2 条非冷却来源；老币洗盘优先现货源以覆盖早期首浪
+    // 严格有界：优先选择已知上线的交易所日线源，最多尝试 2 条非冷却来源；老币洗盘第 1 槽优先现货覆盖早期首浪，第 2 槽优先 BN 永续兜底避免两槽均耗在无现货对上
     const order: Array<'bn_fut' | 'bitget_spot' | 'gate_spot' | 'gate_fut' | 'bybit_lin'> = [];
     if (params.preferFullHistory) {
       if (params.hasBitget) order.push('bitget_spot');
-      if (params.hasGate) order.push('gate_spot');
+      else if (params.hasGate) order.push('gate_spot');
       if (params.hasBinancePerp) order.push('bn_fut');
+      if (params.hasGate) order.push('gate_spot');
       if (params.hasBybit) order.push('bybit_lin');
       if (params.hasGate) order.push('gate_fut');
     } else {

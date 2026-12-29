@@ -249,9 +249,9 @@ export function TokenRegimeAlphaControlPanel({
               <span className={`token-regime-pill ${filtered.counts.candidate > 0 ? 'ok' : 'muted'}`}>
                 当前窗候选 {filtered.counts.candidate} / 共 {filtered.counts.all} 枚
               </span>
-              {(data.counts.oldWashoutTotal ?? 0) > 0 ? (
+              {(data.meta.oldWashoutTrackedCount ?? data.counts.oldWashoutTotal ?? 0) > 0 ? (
                 <span className="token-regime-pill muted">
-                  老币池 {data.counts.candidateInOldWashout ?? 0}/{data.counts.oldWashoutTotal ?? 0}
+                  老币池 {data.counts.candidateInOldWashout ?? 0}/{data.meta.oldWashoutTrackedCount ?? data.counts.oldWashoutTotal ?? 0}
                 </span>
               ) : null}
               <span className="token-regime-pill muted">
@@ -456,7 +456,7 @@ export function TokenRegimeAlphaControlPanel({
                           {filters.verdict === 'candidate' && filtered.counts.watch > 0 ? (
                             <>
                               <TableEmpty>
-                                当前窗口内暂无同时通过 H1–H6 全部硬门槛的高控盘候选（观察待过考有 {filtered.counts.watch} 枚）。
+                                当前窗口内暂无同时通过 {filters.agePreset === 'old_washout' ? 'H1–H7' : 'H1–H6'} 全部硬门槛的高控盘候选（观察待过考有 {filtered.counts.watch} 枚）。
                               </TableEmpty>
                               <button
                                 type="button"
@@ -697,7 +697,7 @@ export function TokenRegimeAlphaControlPanel({
                                 <div className="token-regime-alpha-drawer">
                                   {isNonEvmLight ? (
                                     <Callout tone="warning">
-                                      非 EVM 需人工复核：当前标的（{alphaChainLabel(row.chainNorm)}）经 OKX Web3 Top100 完整覆盖 + Top50 ≥ 95% + GoPlus 对应链 CLEAN + 主流永续与窒息洗盘共振轻量晋级。未执行 EVM RPC 合约/EOA 精确拆分，且暂缺 Sui 内置韩所冷仓种子；外部游离（{fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus, row.buckets.estimatedExternalFloatMaxUsd)}，≤{fmtAlphaPct(row.buckets.estimatedExternalFloatMaxPct)}）为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。
+                                      非 EVM 需人工复核：当前标的（{alphaChainLabel(row.chainNorm)}）经 OKX Web3 Top100 完整覆盖 + Top50 ≥ 95% + GoPlus 对应链 CLEAN + 主流永续与窒息洗盘共振轻量晋级。未执行 EVM RPC 合约/EOA 精确拆分{row.chainNorm === 'sui' ? '，且暂缺 Sui 内置韩所冷仓种子' : '，且韩所冷仓种子覆盖有限'}；外部游离（{fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus, row.buckets.estimatedExternalFloatMaxUsd)}，≤{fmtAlphaPct(row.buckets.estimatedExternalFloatMaxPct)}）为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。
                                     </Callout>
                                   ) : null}
                                   {isOldWashout && row.cycle ? (

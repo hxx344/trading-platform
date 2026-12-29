@@ -119,7 +119,7 @@ export const KRW_CEX_TAG_REGEX = /\b(upbit|bithumb|coinone|korbit|gopax)\b/i;
 export const BRIDGE_TAG_REGEX = /\b(bridge|wormhole|layerzero|oft|portal|lockbox|ccip|gateway|escrow|omni|hyperlane|stargate|axelar)\b/i;
 export const RETAIL_GLOBAL_CEX_TAG_REGEX = /\b(robinhood|coinbase|kraken|btcturk|bitvavo)\b/i;
 export const GLOBAL_CEX_TAG_REGEX = /\b(binance|okx|okex|bybit|bitget|gate\.io|gateio|gate|kucoin|mexc|htx|huobi|coinbase|kraken|robinhood|btcturk|bitvavo|crypto\.com|whitebit|lbank|bingx|poloniex)\b/i;
-export const DEX_LP_TAG_REGEX = /\b(uniswap|pancake|pancakeswap|aerodrome|raydium|orca|meteora|curve|sushi|sushiswap|camelot|velodrome|cetus|turbos|bluefin|aftermath|flowx|deepbook|kriya|jupiter|pumpfun|pool|liquidity)\b/i;
+export const DEX_LP_TAG_REGEX = /\b(uniswap|pancake|pancakeswap|aerodrome|raydium|orca|meteora|curve|sushi|sushiswap|camelot|velodrome|cetus|turbos|bluefin|aftermath|flowx|deepbook|kriya|jupiter|pump\.?fun|pool|liquidity)\b/i;
 export const BURN_TAG_REGEX = /\b(burn|dead|null)\b/i;
 const ROBINHOOD_RE = /robinhood/i;
 const ZERO_BURN_EVM_RE = /^0x0{36}[0-9a-f]{4}$/i;
@@ -1239,7 +1239,7 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
       'non-evm-manual-review',
       'control',
       'conflicting',
-      `[复核·提示] 非 EVM 需人工复核：${input.chainNorm.toUpperCase()} 未执行 EVM RPC 合约/EOA 精确拆分，且暂缺 Sui 内置韩所冷仓地址种子；外部游离为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。`,
+      `[复核·提示] 非 EVM 需人工复核：${input.chainNorm.toUpperCase()} 未执行 EVM RPC 合约/EOA 精确拆分${input.chainNorm === 'sui' ? '，且暂缺 Sui 内置韩所冷仓地址种子' : '，且韩所冷仓种子覆盖有限'}；外部游离为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。`,
     );
   } else if (effectivePenetrationStatus !== 'full') {
     failedGates.push('H1_FULL_PENETRATION');
@@ -1260,6 +1260,9 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
       if (!nonEvmFloatOk) reasons.push(`保守游离 ${estFloatPct !== null ? `${fmtPctText(estFloatPct, 1)}` : '—'} / ${fmtUsdCompact(estFloatUsd)} 超限或缺失 FDV`);
       if (!nonEvmSecurityClean) reasons.push('GoPlus 对应链未干净通过或关键权限字段缺失');
       if (!cycleWashoutClean) reasons.push('未通过窒息洗盘/非坟场日线验证');
+      if (!krwCleanForLight) reasons.push('韩所托管或现货占比未通过 H5');
+      if (!perpGateOk) reasons.push('永续窗口或成交/OI 未通过 H6');
+      if (!unlock90dOk) reasons.push('90d 真外部解锁未通过 T5');
       detail = `当前非 EVM 链（${input.chainNorm}）未满足轻量版晋级全部条件（${reasons.join('；') || '待补齐核验'}），停留在部分穿透观察态`;
     } else if (effectivePenetrationStatus === 'partial') {
       detail = `当前链（${input.chainNorm}）仅部分穿透（缺全量链上 RPC 合约/EOA 实证），严禁按纸面集中度升级候选`;
@@ -1373,7 +1376,7 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
       'krw-clean',
       'krw',
       'supporting',
-      `[韩所·支持] 韩所托管洁净（链上已标 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)}，现货占比 ${fmtPctText(krw.krwSpotSharePct ?? 0, 1)}）${effectivePenetrationStatus === 'non_evm_light' ? '（注意：Sui 无内置韩所冷仓种子，仍需人工复核）' : '，无韩国散户抛压包袱'}。`,
+      `[韩所·支持] 韩所托管洁净（链上已标 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)}，现货占比 ${fmtPctText(krw.krwSpotSharePct ?? 0, 1)}）${effectivePenetrationStatus === 'non_evm_light' ? `（注意：${input.chainNorm === 'sui' ? 'Sui 无内置韩所冷仓种子' : '非 EVM 韩所冷仓种子覆盖有限'}，仍需人工复核）` : '，无韩国散户抛压包袱'}。`,
     );
   }
 

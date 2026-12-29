@@ -1767,11 +1767,29 @@ test('升级 2：MAGMA（Sui 295d）与 Solana 轻量晋级，严禁伪造 EVM �
   assert.ok(magma.evidences.some(e => e.id === 'non-evm-manual-review' && e.summary.includes('非 EVM 需人工复核')));
   assert.equal(magma.topHoldersPreview.every(h => h.isContract === null && h.nonce === null), true);
 
-  // 2. Solana 45–90d 同样满足全部条件时允许轻量晋级
-  const { rec: solOk } = makeNonEvmEval({ chain: 'solana', ageDays: 60 });
+  // 2. Solana 45–90d 同样满足全部条件时允许轻量晋级（含 Pump.fun DEX 识别）
+  const { rec: solOk } = makeNonEvmEval({
+    chain: 'solana',
+    ageDays: 60,
+    holders: makeNonEvmTop100Holders({ chain: 'solana', dexLabel: 'Pump.fun Pool', dexPct: 1.8, injectIsContract: true }),
+  });
   assert.equal(solOk.verdict, 'candidate');
   assert.equal(solOk.penetrationStatus, 'non_evm_light');
   assert.equal(solOk.nonEvmManualReview, true);
+  assert.equal(solOk.buckets.dexLpPct, 1.8, 'Pump.fun 须正确归入 dex_lp 桶');
+  assert.equal(makeNonEvmEval({ ageDays: 180 }).rec.trackPool, 'core_0_180', 'ageDays=180 严格归核心池而非 old_washout');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 79 }) }).rec.verdict, 'watch', '79 行未达 Top100 完整阈值');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 80 }) }).rec.verdict, 'candidate', '80 行达 Top100 完整阈值');
+  assert.equal(
+    makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 100 }).map(h => ({ ...h, pct: h.pct * 1.0499 })) }).rec.buckets.dataAnomalous,
+    false,
+    '活仓总和 <=105% 允许通过',
+  );
+  assert.equal(
+    makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 100 }).map(h => ({ ...h, pct: h.pct * 1.051 })) }).rec.buckets.dataAnomalous,
+    true,
+    '活仓总和 >105% 判异常',
+  );
 
   // 3. 反例护栏（任意单一条件失效均禁止晋级 candidate）
   const partialRows = makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 20 }) }).rec;
@@ -1823,7 +1841,7 @@ test('升级 2：MAGMA（Sui 295d）与 Solana 轻量晋级，严禁伪造 EVM �
   assert.equal(solMissing.security.verdict, 'UNKNOWN', 'Solana GoPlus 缺 closable/non_transferable 不得判 CLEAN');
   await clients.close();
 
-  // 5. 老币日线优先现货源并按覆盖天数择优（<=2 GET）
+  // 5. 老币日线第 1 槽优先现货覆盖早期首浪，第 2 槽优先 BN 永续兜底避免两槽耗在无现货对（<=2 GET）
   const klineCalls: string[] = [];
   const klineClients = createAlphaControlClients({
     now: () => NOW,
@@ -1835,9 +1853,9 @@ test('升级 2：MAGMA（Sui 295d）与 Solana 轻量晋级，严禁伪造 EVM �
           data: Array.from({ length: 120 }, (_, i) => [NOW - (120 - i) * DAY_MS, '0.2', '0.25', '0.18', '0.2', '100', '1000000', '1000000']),
         });
       }
-      if (url.includes('gateio.ws/api/v4/spot/candlesticks')) {
+      if (url.includes('fapi.binance.com/fapi/v1/klines')) {
         return jsonResponse(
-          Array.from({ length: 295 }, (_, i) => [Math.floor((NOW - (295 - i) * DAY_MS) / 1000), '1000000', '0.2', '0.25', '0.18', '0.2']),
+          Array.from({ length: 295 }, (_, i) => [NOW - (295 - i) * DAY_MS, '0.2', '0.25', '0.18', '0.2', '100', NOW, '1000000']),
         );
       }
       return jsonResponse([], 200);
@@ -1852,7 +1870,8 @@ test('升级 2：MAGMA（Sui 295d）与 Solana 轻量晋级，严禁伪造 EVM �
     minExpectedDays: 295,
   });
   assert.equal(klineCalls.length, 2);
-  assert.ok(klineCalls[0]!.includes('bitget.com'), 'old_washout 应优先现货源覆盖首浪');
+  assert.ok(klineCalls[0]!.includes('bitget.com'), 'old_washout 第 1 槽应优先现货源覆盖首浪');
+  assert.ok(klineCalls[1]!.includes('fapi.binance.com'), 'old_washout 第 2 槽应优先 BN 永续兜底避免无现货连撞');
   assert.equal(bestCycle?.days, 295, '首个源覆盖不足时应择优取天数更长的源');
   await klineClients.close();
 });
@@ -2031,6 +2050,40 @@ test('升级 1：老币二次窒息洗盘补充池不挤占 80 槽核心池、K 
       const rv = restarted.stateView();
       assert.equal(rv.items.filter(i => i.trackPool !== 'old_washout').length, 80);
       assert.equal(rv.counts.oldWashoutTotal, 2);
+
+      // 验证 P2-2：old_washout 已有旧深扫且日线瞬时返回 null 时，保留原 deepScannedAt（不虚标刚刷新）并进入 30m 重试退避
+      const magmaDeepAtBefore = magmaSnap.deepScannedAt!;
+      clock += 4 * 60 * 60_000 + 60_000;
+      const nullKlineScanner = createAlphaControlScanner({
+        store,
+        now: () => clock,
+        deepScanBatchSize: 3,
+        clients: {
+          ...clients,
+          async fetchDailyKlines() { return null; },
+        },
+        getPerpSnapshot: () => ({
+          bulkRowsByBase: new Map([
+            ['MAGMA', [{ exchange: 'binance', symbol: 'MAGMAUSDT', base: 'MAGMA', price: 0.2, change24hPct: 0, fundingRate8h: 0.0001, fundingAnnualizedPct: 10.95, oiCoin: 15_000_000, oiUsd: 3_000_000, volume24hUsd: 2_000_000, updatedAt: clock }]],
+          ]),
+        }),
+      });
+      await nullKlineScanner.refreshNow({ alphaKey: magmaOld.alphaKey });
+      const magmaAfterNullKline = store.getAlphaControlSnapshot(magmaOld.alphaKey)!;
+      assert.equal(magmaAfterNullKline.deepScannedAt, magmaDeepAtBefore, '日线瞬时失败复用旧快照时不得推进 deepScannedAt');
+      assert.equal(magmaAfterNullKline.verdict, 'candidate', '瞬时日线断网不得抹除既有候选');
+      // 30m 退避期间常规批量不再立刻重打该币；但 deepScanBatchSize=1 且核心池有待扫时 old_washout 得 0 槽
+      const oneSlotScanner = createAlphaControlScanner({
+        store,
+        now: () => clock,
+        deepScanBatchSize: 1,
+        clients,
+      });
+      const oneBatch = await oneSlotScanner.runDeepScanBatch();
+      assert.equal(oneBatch.includes(magmaOld.alphaKey), false);
+      assert.equal(oneBatch.includes(graveOld.alphaKey), false);
+      await nullKlineScanner.close();
+      await oneSlotScanner.close();
     } finally {
       await restarted?.close();
       await scanner.close();

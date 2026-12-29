@@ -320,7 +320,6 @@ export interface AlphaControlMetaRecord {
   sources: SourceHealthItem[];
   updatedAt: number;
   trackedCount?: number;
-  oldWashoutPoolCount?: number;
   oldWashoutTrackedCount?: number;
   deepScannedCount?: number;
   pendingDeepScanCount?: number;

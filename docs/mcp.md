@@ -503,7 +503,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 - `snapshot` 与 `platform_status` 默认 compact，传 false 恢复详细字段。快照所有来源结束后统一判龄，组内省略的时间与组时间相同。快照可复用同一连接的 1 秒内同路径读数，直接查询仍向平台核验。按来源数与每分钟预算复用快照 5–20 秒。近期请求超过预算的 85% 时增加复用时间，常规与批量独立计数。429 遵守 Retry-After，冷却期本地拒绝并给出剩余秒数。
 - 已知权限只展示可用工具及其模块、视图、分组和参数，按模块与视图拒绝无关条件。401 使权限、ETag、快照、比较基线和旧在途请求失效，后续重新核验。旧版 `/self` 返回 403 read_only 仍兼容，未知权限由服务端强制限制。令牌文件换新后需重启本机进程。
 
-## 13 CrossEx 按组合诊断与本地脱敏历史（2026-12-30，R2，回滚版本 `v0.418.0`）
+## 13 CrossEx 按组合诊断与本地脱敏历史（2026-12-30，R2，回滚版本 `v0.419.0`）
 
 - **白名单与零外网约束**：
   - `GET /api/crossex/state`（`portfolio` 范围）允许可选 `pair`（`pairKey` 格式，`/^[A-Za-z0-9_:|.-]{1,180}$/`）：匹配已加载/已保存组合并返回该组的任务状态、报错、`genericRepair`、`autoResume`、残腿、`ownedBySymbol` 与近期委托摘要；未知 `pair` 返回 `404 pair_not_found`，不创建新引擎、不发起外网请求。投影补齐 `selectedPairKey`、`portfolio.pairs[].pairKey`/`message` 与 `lastOrders[].symbol`/`rejectionReason`，不输出 `genericRepair.batch` 或原始 `first.id`/`first.text`。
@@ -512,4 +512,4 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 - **MCP 用法**：
   - `module_state {"module":"crossex","view":"state","pair":"BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1"}`
   - `module_state {"module":"crossex","view":"history","pair":"...","historyView":"failures","limit":30,"page":1}`（`historyView` 默认 `failures`，结果按 90 KiB 预算裁剪）。
-- **回滚**：无数据库迁移，回退至 `v0.418.0` 并重启本机 MCP stdio 进程即可恢复旧行为。
+- **回滚**：无数据库迁移，回退至 `v0.419.0` 并重启本机 MCP stdio 进程即可恢复旧行为。

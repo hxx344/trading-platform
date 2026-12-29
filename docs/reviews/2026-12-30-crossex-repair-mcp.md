@@ -1,11 +1,11 @@
 # CrossEx 残腿自动修复、通用双腿一键平衡与只读 MCP 诊断审查记录（2026-12-30）
 
-- **范围**：`origin/main`（`a836d5e5` / `v0.418.0`）起，分支 `feat/crossex-repair-mcp`（工作树 `D:\trading-platform-cx-repair-mcp`）
+- **范围**：`origin/main`（`f8c04d47` / `v0.419.0`）起，分支 `feat/crossex-repair-mcp`（工作树 `D:\trading-platform-cx-repair-mcp`）
   - 功能基线提交 `R1_SHA`：`23105d40`
   - 修复增量提交 `FIX1_SHA`：`e75082ca`
   - 复审后 1 行修复 `FIX2_SHA`：修复 `src/crossex/generic-exec.ts` `coinMissing` 在 `makerLeg === 'B'` 时的腿规则映射（`firstLeg.symbol` → `pair.legA.symbol`）
 - **定级与审查方式**：R3（任务一涉及残腿自动补齐/回退、首轮对冲守卫与通用双腿一键平衡）+ R2（任务二涉及只读令牌白名单、本地零外网历史与 L215 脱敏）。隔离作者上下文执行首轮只读高深度审查（`23105d40`），修复后新开只读子代理执行增量复审（`23105d40..e75082ca`）。
-- **回滚版本**：`v0.418.0`（`a836d5e5`）。无 SQLite 表结构变更；回滚前暂停任务并按原号核清在途委托与残腿，保留账本即可直接回退。
+- **回滚版本**：`v0.419.0`（`f8c04d47`）。无 SQLite 表结构变更；回滚前暂停任务并按原号核清在途委托与残腿，保留账本即可直接回退。
 
 ## 首轮审查与闭环清单
 

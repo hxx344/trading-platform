@@ -1103,6 +1103,11 @@ test('Aster 同一拒单在查单、推送和历史展示脱敏诊断，文本�
     const report = pushedOrder({ ...raw, reason }, watch);
     assert.doesNotMatch(JSON.stringify(report), /123456/);
   }
+  for (const reason of ['110123 is your verification code', '110123: 验证码', '51008: account id',
+    '110123 账户编号', 'code: 110123, message: OTP', '110123: order rejected for account']) {
+    const report = pushedOrder({ ...raw, reason }, watch);
+    assert.doesNotMatch(JSON.stringify(report), /110123|51008/);
+  }
 });
 
 test('CrossEx Aster 只发本合约限价单，查撤按原号和专户，中文合约查询签名按实际请求编码', async () => {
@@ -1710,21 +1715,25 @@ test('拒因仅在私有推送出现时，原号、状态、时间与账户核�
   const pending: Intent = { ...ordinary, venue: 'ASTER', symbol, side: 'SELL', text: 'cx-m-' + uuid, qty: '5', price: '3.10492' };
   const row = { ...order, symbol, text: pending.text, exchange_type: 'ASTER', business_type: 'FUTURE', attribute: 'COMMON',
     time_in_force: 'POC', qty: pending.qty, price: pending.price, side: pending.side, executed_qty: '0', executed_avg_price: '0', state: 'REJECT' };
-  for (const kind of ['匹配', '异时', '换连接', '异状态', '原号已有', '推送矛盾', '明确标签']) {
+  for (const kind of ['匹配', '异时', '换连接', '异状态', '原号已有', '推送矛盾', '明确标签', '迟到旧帧', '矛盾后重放']) {
     const book = rpiBook({ ...emptyEvidence(), pendingId: row.order_id });
     book.state.job!.pending = pending;
     book.state.job!.plan.mode = 'maker';
     const push = { ...row, reason: kind === '明确标签' ? 'ORDER_POC_IMMEDIATE' : 'Margin is insufficient.' };
     capturePush(book, push, false);
     if (kind === '换连接') book.state.bindingVersion = 'rotated';
-    if (kind === '推送矛盾') capturePush(book, { ...row, reason: 'Order rejected' }, false);
+    if (kind === '推送矛盾' || kind === '矛盾后重放') capturePush(book, { ...row, reason: 'Order rejected' }, false);
+    if (kind === '迟到旧帧' || kind === '矛盾后重放') {
+      capturePush(book, { ...row, update_time: String(Number(stamp) - 1), reason: 'Price too low' }, false);
+      if (kind === '矛盾后重放') capturePush(book, push, false);
+    }
     const reply = { ...row, reason: kind === '原号已有' ? 'Price too high' : '',
       state: kind === '异状态' ? 'FAIL' : 'REJECT',
       update_time: kind === '异时' ? String(Number(stamp) + 1) : stamp };
     const result = await fixture({ [byId]: reply }, () => {}, '19').client.lookup(pending, row.order_id);
     assert.ok(result);
     validateReport(book, result);
-    assert.equal(result.rejectionReason, kind === '匹配' ? push.reason : kind === '原号已有' ? reply.reason :
+    assert.equal(result.rejectionReason, kind === '匹配' || kind === '迟到旧帧' ? push.reason : kind === '原号已有' ? reply.reason :
       kind === '明确标签' ? 'ORDER_POC_IMMEDIATE · ' + POST_ONLY_REJECTION : '交易所未提供拒单原因', kind);
     assert.equal(result.rejection, undefined);
     assert.equal(result.rejectionCode, undefined);

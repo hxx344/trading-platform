@@ -12,7 +12,7 @@ import {
 import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
-import { needsRejectCheck } from './entry-rejects.ts';
+import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
@@ -2088,8 +2088,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         nextCheck = now() + 5000;
         try { await acquireRecoveryLock(); await reconcile(runtime); }
         catch (error) {
-          recordRecoveryFailure('重启后核对', error);
-          book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now()));
+          const current = book.state.job;
+          const rejected = current && rejectPause(current);
+          recordRecoveryFailure(rejected ? '连续拒单后核对' : '重启后核对', error);
+          book.update(s => transition(s, 'review', rejected ? REJECT_REVIEW : '重启后未能结清，请核对委托和残腿', now()));
         }
       } else if ((autoResumeAt(book.state) ?? Infinity) <= now()) {
         const autoFence = killFence;

@@ -2,6 +2,7 @@ import type { Job, Order } from './types.ts';
 import type { Ledger } from './ledger.ts';
 
 const LIMIT = 3;
+export const REJECT_REVIEW = `首腿连续 ${LIMIT} 笔 REJECT，已停止自动重试，两腿持仓仍待核对`;
 
 export function rejectPause(job: Job) {
   const streak = job.unknownRejects;
@@ -38,5 +39,5 @@ export function recordFirstLegResult(job: Job, order: Order) {
   // Restart may grant a running job a fresh authorization. Keep review/stop fences intact.
   if (job.status === 'running') job.status = 'paused';
   if (job.status === 'paused') job.message = message;
-  if (job.status === 'review') job.message = `首腿连续 ${LIMIT} 笔 REJECT，已停止自动重试，两腿持仓仍待核对`;
+  if (job.status === 'review') job.message = REJECT_REVIEW;
 }

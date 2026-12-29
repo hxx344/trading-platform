@@ -179,6 +179,10 @@ for (const late of [false, true]) test('普通 Maker 连续未知拒单暂停，
     f.flags.postLost = false;
   }
   assert.equal(f.orders.length, 3, (await f.state()).job!.message);
+  const settled = (await f.state()).job!;
+  assert.equal(settled.status, 'paused', settled.message);
+  assert.equal(settled.autoResume, undefined);
+  assert.match(settled.message, /连续 3 笔 REJECT/);
   f.restart();
   const state = await f.tick(10000);
   assert.equal(f.orders.length, 3);
@@ -189,6 +193,37 @@ for (const late of [false, true]) test('普通 Maker 连续未知拒单暂停，
   const next = await f.tick();
   assert.equal(f.orders.length, 4);
   assert.equal(next.job!.unknownRejects?.count, 1);
+});
+
+for (const mismatch of [false, true]) test('普通 Maker 迟到第三笔在用户退出自动恢复后只核仓' + (mismatch ? '（仓位异常）' : ''), async t => {
+  const f = await fixture(t);
+  f.flags.placing = o => {
+    Object.assign(o, { terminal: true, status: 'REJECT' });
+    if (f.orders.length === 3) f.flags.postLost = f.flags.noDetail = true;
+  };
+  await f.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
+  for (let i = 0; i < 12 && f.orders.length < 3; i++) await f.tick(3000);
+  const pending = (await f.state()).job!;
+  assert.equal(pending.status, 'review', pending.message);
+  assert.equal(pending.pending?.text, f.orders[2]!.text);
+  assert.equal(pending.unknownRejects?.count, 2);
+  await f.control('pause');
+  f.flags.noDetail = f.flags.postLost = false;
+  const waiting = (await f.tick(3000)).job!;
+  assert.equal(waiting.status, 'review', waiting.message);
+  assert.equal(waiting.unknownRejects?.count, 3);
+  assert.ok(!waiting.pending && !waiting.autoResume);
+  if (mismatch) f.a.positions.GATE = '1';
+  const checked = (await f.tick()).job!;
+  assert.equal(checked.status, mismatch ? 'review' : 'paused', checked.message);
+  assert.match(checked.message, /连续 3 笔 REJECT/);
+  if (mismatch) {
+    assert.match(checked.message, /持仓仍待核对/);
+    assert.match(checked.pushChecks?.[0]?.reason ?? '', /连续拒单后核对/);
+  }
+  assert.equal(checked.autoResume, undefined);
+  await f.tick(30000);
+  assert.equal(f.orders.length, 3);
 });
 
 for (const paired of ['0', '5']) test('普通 Maker 静盘按本批对冲进度回到积极价，已配对 ' + paired, async t => {

@@ -66,12 +66,15 @@ export function rejectionReason(raw: unknown, label?: string): string | undefine
     message = raw.msg ?? raw.message;
     code = raw.code;
   } else if (typeof raw === 'string') {
+    // A leading account number or verification code is not a typed error code.
+    // Check the whole string before splitting, even if the tail would be redacted.
+    if (sensitive.test(raw)) return hidden;
     const detail = /^(?:code|label):\s*(-?\d{3,6}|[A-Z_]+),\s*(?:msg|message):\s*(.+)$/i.exec(raw.trim());
     if (detail) {
       code = detail[1];
       message = detail[2];
     } else {
-      const prefixed = /^(-?\d{4,6})[:\s]+(.+)$/.exec(raw.trim());
+      const prefixed = /^(-\d{4})[:\s]+(.+)$/.exec(raw.trim());
       if (prefixed && bareCode.test(prefixed[1]!)) {
         code = prefixed[1];
         message = prefixed[2];

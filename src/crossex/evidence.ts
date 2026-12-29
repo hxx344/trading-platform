@@ -178,8 +178,9 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
     const slots = rejectHints.get(book) ?? {};
     const { text, id, status, at } = order;
     const old = slots[slot];
-    const conflict = old && old.binding === binding && old.job === job.id && old.text === text &&
-      old.id === id && old.status === status && old.at === at && old.note !== note;
+    const same = old && old.binding === binding && old.job === job.id && old.text === text && old.id === id;
+    if (same && old.at > at) return;
+    const conflict = same && old.at === at && (old.status !== status || old.note !== note);
     slots[slot] = { binding, job: job.id, text, id, status, at, note: conflict ? '' : note };
     rejectHints.set(book, slots);
   } catch { /* Incomplete frames do not supply display text. */ }

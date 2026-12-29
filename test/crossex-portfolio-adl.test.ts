@@ -632,7 +632,10 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
       assert.equal(m.gate.symbol, pair.legA.symbol);
       assert.equal(m.short.symbol, pair.legB.symbol);
     },
-    snapshot: () => ({ gate: { ...data.gate, bid: '99.50' }, short: data.short }),
+    snapshot: (plan: Job['plan']) => plan.action === 'close'
+      ? { gate: { ...data.gate, ask: '100.05', asks: [['100.05', '200']] },
+          short: { ...data.short, bid: '99.95', bids: [['99.95', '200']] } }
+      : { gate: { ...data.gate, bid: '99.50' }, short: data.short },
     onUpdate(fn: typeof update) { update = fn; return () => { update = undefined; }; },
   } as unknown as NonNullable<Runtime['link']>['prices'];
   runtime.prepareMaker = async () => {
@@ -1219,6 +1222,91 @@ test('普通 Maker 分批开仓连续核零 24 次后部分成交，只按实际
   assert.deepEqual(f.positions, { [hit]: '19', [x]: '-9', [y]: '-10' });
 });
 
+async function closingRepriceFixture(t: TestContext, zeroFills: number, single: boolean, maker: 'A' | 'B' = 'A') {
+  const setup = await repricingFixture(t, zeroFills, left, maker);
+  setup.f.generic(maker, true);
+  setup.book.update(s => {
+    const j = s.job!;
+    if (single) {
+      j.plan.slice = j.plan.qty;
+      grantAutoResume(j);
+      j.singleCloseRepriceUntil = j.validUntil;
+    } else j.autoResume!.continuousRepriceUntil = j.validUntil;
+  });
+  return setup;
+}
+
+test('普通 Maker 单批与分批只减平仓均可连续核零 24 次，部成只对冲实成量且不动共享仓', async t => {
+  for (const single of [false, true]) for (const maker of ['A', 'B'] as const) {
+    const setup = await closingRepriceFixture(t, 24, single, maker);
+    const { f, runtime, book } = setup;
+    const until = book.state.job!.validUntil;
+    for (let i = 1; i <= 24; i++) {
+      await executePairBatch(runtime);
+      const j = book.state.job!;
+      assert.equal(j.status, 'running', j.message);
+      assert.equal(j.chaseCount, 0, j.message);
+      assert.equal(j.nextAt, runtime.now() + 500);
+      assert.equal(j.validUntil, until);
+      assert.equal(j.pending, null);
+      assert.equal(j.genericRepair, undefined);
+      assert.equal(j.done, '0');
+      assert.equal(j.batches, 0);
+      assert.equal(setup.cancelled, i);
+      assert.equal(f.orders.length, i);
+      await runtime.pause(500);
+    }
+    f.flags.fill = o => o.tif === 'POC' ? '3' : o.qty;
+    await executePairBatch(runtime);
+    assert.equal(f.orders.length, 26, book.state.job!.message);
+    assert.equal(new Set(f.orders.map(o => o.text)).size, 26);
+    assert.ok(f.orders.every(o => o.reduceOnly));
+    assert.deepEqual(f.orders.slice(-2).map(o => [o.tif, o.qty, o.filled, o.side]), [
+      ['POC', single ? '20' : '10', '3', maker === 'A' ? 'SELL' : 'BUY'],
+      ['IOC', '3', '3', maker === 'A' ? 'BUY' : 'SELL'],
+    ]);
+    assert.equal(book.state.job!.done, '3');
+    assert.equal(book.state.job!.batches, 1);
+    assert.equal(book.state.job!.status, 'running');
+    assert.deepEqual(f.positions, { [hit]: '27', [x]: '-17', [y]: '-10' });
+    f.flags.fill = o => o.qty;
+    await runtime.pause(1000);
+    await executePairBatch(runtime);
+    assert.equal(f.orders[26]!.qty, single ? '17' : '10');
+    assert.equal(book.state.job!.status, single ? 'completed' : 'running');
+    if (single) assert.deepEqual(f.positions, { [hit]: '10', [x]: '0', [y]: '-10' });
+  }
+});
+
+test('只减平仓持续追价遇未决、撤单不明、失联、暂停、仓位变化或到期不得直接重挂', async t => {
+  for (const reason of ['unknown', 'uncertain', 'disconnect', 'pause', 'position', 'expiry'] as const) {
+    const { f, runtime, book } = await closingRepriceFixture(t, 1, true);
+    const cancel = runtime.cancelMaker!;
+    runtime.cancelMaker = async (intent, id) => {
+      await cancel(intent, id);
+      if (reason === 'unknown') f.flags.hidden = true;
+      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'disconnect') runtime.link!.lost!();
+      if (reason === 'pause') runtime.stopMaker!();
+    };
+    await executePairBatch(runtime);
+    if (reason === 'position' || reason === 'expiry') {
+      assert.equal(book.state.job!.status, 'running');
+      if (reason === 'position') f.positions[hit] = '29';
+      await runtime.pause(reason === 'expiry' ? 86_400_000 : 500);
+      await executePairBatch(runtime);
+    }
+    const j = book.state.job!;
+    assert.equal(j.status, reason === 'unknown' ? 'review' : 'paused', reason + ' ' + j.message);
+    assert.equal(j.pending?.text, reason === 'unknown' ? f.orders[0]!.text : undefined);
+    assert.equal(j.singleCloseRepriceUntil, undefined);
+    assert.equal(j.autoResume, undefined);
+    assert.equal(j.nextAt, null);
+    assert.equal(j.done, '0');
+    assert.equal(f.orders.length, 1);
+  }
+});
+
 test('持续追价仅豁免完整撤单证据，原号未核、失联、手停及额度或期限变化都不直接重挂', async t => {
   for (const reason of ['unknown', 'uncertain', 'missing-reason', 'disconnect', 'pause', 'stop', 'quota', 'expiry'] as const) {
     const { f, runtime, book } = await continuousFixture(t, 1);
@@ -1252,20 +1340,21 @@ test('持续追价仅豁免完整撤单证据，原号未核、失联、手停�
 });
 
 test('持续追价授权只适用本次确认和正常原号撤单，重启保留有效授权及异常追价上限', async t => {
-  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'disconnect', 'rpi', 'single', 'close'] as const) {
+  for (const reason of ['restart', 'stale', 'uncertain', 'missing-receipt', 'disconnect', 'rpi', 'single', 'close', 'old-close', 'uncertain-close'] as const) {
     const { f, runtime, book } = await continuousFixture(t, 1);
-    if (reason === 'close') f.generic('A', true);
+    if (reason.endsWith('close')) f.generic('A', true);
     book.update(s => {
       const job = s.job!;
       job.chaseCount = 8;
       job.autoResume!.continuousRepriceUntil = job.validUntil - (reason === 'stale' ? 1 : 0);
+      if (reason === 'old-close') delete job.autoResume!.continuousRepriceUntil;
       if (reason === 'rpi') job.plan.mode = 'rpi';
       if (reason === 'single') job.plan.slice = job.plan.qty;
     });
     const cancel = runtime.cancelMaker!;
     runtime.cancelMaker = async (intent, id) => {
       await cancel(intent, id);
-      if (reason === 'uncertain') throw new Error('cancel reply lost');
+      if (reason === 'uncertain' || reason === 'uncertain-close') throw new Error('cancel reply lost');
       if (reason === 'missing-receipt') delete f.orders[0]!.makerZero;
       if (reason === 'disconnect') runtime.link!.lost!();
     };
@@ -1274,7 +1363,7 @@ test('持续追价授权只适用本次确认和正常原号撤单，重启保�
       f.flags.onPlace = o => { placed(o); runtime.link!.notify!('position', {}, runtime.now()); };
     }
     await executePairBatch(runtime);
-    const eligible = reason === 'restart';
+    const eligible = reason === 'restart' || reason === 'close';
     assert.equal(book.state.job!.status, eligible ? 'running' : 'paused', reason + ' ' + book.state.job!.message);
     assert.equal(book.state.job!.chaseCount, eligible ? 0 : 9, reason);
     if (!eligible) {

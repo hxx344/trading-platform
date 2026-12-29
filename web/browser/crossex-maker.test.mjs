@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pairKey } from '../../src/crossex/pair.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -96,6 +97,69 @@ test('CrossEx 旧版普通 Maker 执行参数保留 8 次，手动继续确认�
   await progress.getByText(/在 24 小时授权内持续追价/).waitFor();
   assert.doesNotMatch(await progress.innerText(), /最多追价 8 次/);
   assert.equal(orders.length, 0);
+});
+
+test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已平进度，1280 / 390', async t => {
+  const { site, service, flags, orders } = await tradingSite(t);
+  const pair = { id: 'custom', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_POWER_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_POWER_USDT', side: 'SHORT' } };
+  const portfolioKey = pairKey(pair);
+  flags.positionsBySymbol = { [pair.legA.symbol]: '0', [pair.legB.symbol]: '0' };
+  flags.wideSpread = false;
+  const send = (op, data) => service.command(op, { confirm: true, requestId: 'power-' + op + orders.length, ...data }, 'fixture');
+  await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
+  for (const action of ['open', 'close']) {
+    const mode = action === 'open' ? 'fok' : 'maker';
+    const { previewId } = await service.preview({ action, mode, pair, short: 'BINANCE', qty: '20000',
+      slice: action === 'open' ? '20000' : '7820', intervalSec: 60, spreadBps: '-50', slippageBps: '30',
+      capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0' }, 'fixture');
+    await send('start', { previewId, mode, portfolioKey });
+    await service.tick();
+  }
+  const state = () => service.state('BINANCE', 'fixture', { pair });
+  const old = (await state()).job;
+  assert.equal(old.done, '7820', old.message);
+  assert.equal(old.autoResume.continuousRepriceUntil, undefined);
+  await send('control', { action: 'pause', portfolioKey, jobId: old.id });
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const progress = page.locator('.cx-progress'), dialog = page.getByRole('dialog');
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false,
+    items: [pair.legA, pair.legB].map(({ venue, symbol }) => ({ venue, symbol, base: 'POWER', quote: 'USDT', supportCross: true })) } }));
+  await page.goto(site.origin + '/#/crossex/' + pair.legA.symbol + '/' + pair.legB.symbol);
+  await click('继续执行');
+  assert.match(await dialog.innerText(), /主腿剩余 12180 POWER[\s\S]*只减平仓[\s\S]*持续追价[\s\S]*平仓补差只减仓/);
+  assert.doesNotMatch(await dialog.innerText(), /最多追价 8 次|重新开多/);
+  await layout(page, '1280-power-reprice');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-power-reprice');
+  await click('确认继续实盘');
+  await progress.getByRole('button', { name: '暂停', exact: true }).waitFor();
+  await click('执行参数');
+  await progress.getByText(/在 24 小时授权内持续追价/).waitFor();
+  const resumed = (await state()).job;
+  assert.equal(resumed.id, old.id);
+  assert.equal(resumed.done, '7820');
+  assert.equal(resumed.autoResume.continuousRepriceUntil, resumed.validUntil);
+  await click('停止任务');
+  await click('确认停止任务');
+  await progress.getByRole('button', { name: '填入平仓计划' }).click();
+  await click('单次');
+  await click('预览实盘平仓');
+  await page.locator('.cx-preview').getByText(/持续追价/).waitFor();
+  await click('确认实盘计划');
+  assert.match(await dialog.innerText(), /只减平仓[\s\S]*持续追价[\s\S]*主腿 12180 POWER/);
+  assert.doesNotMatch(await dialog.innerText(), /最多追价 8 次|自动继续|平仓补差/);
+  await click('确认发送实盘委托');
+  await progress.getByRole('button', { name: '暂停', exact: true }).waitFor();
+  const single = (await state()).job;
+  assert.equal(single.singleCloseRepriceUntil, single.validUntil);
+  assert.equal(single.autoResume, undefined);
+  assert.equal(orders.length, 4);
 });
 
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {

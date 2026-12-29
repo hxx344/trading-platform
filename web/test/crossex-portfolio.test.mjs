@@ -85,7 +85,7 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
   const approved = { ...job, autoResume: { ...job.autoResume, continuousRepriceUntil: job.validUntil } };
   assert.match(summary(plan, false, { portfolio, job: approved }), /持续追价/);
   assert.match(summary(plan, false, { portfolio, job: { ...approved, validUntil: 20001 } }), /最多追价 8 次/);
-  for (const patch of [{ mode: 'rpi' }, { action: 'close' }, { slice: '10' }, { pair: PAIR_PRESETS[2] }]) {
+  for (const patch of [{ mode: 'rpi' }, { action: 'close', mode: 'rpi' }, { slice: '10' }, { pair: PAIR_PRESETS[2] }]) {
     assert.match(summary({ ...plan, ...patch }, false, { portfolio }), /核实零成交后最多追价 8 次/);
   }
   assert.doesNotMatch(summary({ ...plan, makerLeg: 'A' }, false, { portfolio }), /持续追价/);
@@ -94,7 +94,9 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
   assert.doesNotMatch(summary(plan, false, { portfolio, recovery: 'none' }), /补差|自动继续/);
   const close = summary({ ...plan, action: 'close' }, false, { portfolio });
   const pausedClose = { ...job, plan: { ...plan, action: 'close' }, status: 'paused', autoResume: undefined };
-  assert.match(summary(pausedClose.plan, false, { portfolio, job: pausedClose }), /最多追价 8 次/);
+  assert.doesNotMatch(summary(pausedClose.plan, false, { portfolio, job: pausedClose }), /追价/);
+  assert.match(close, /持续追价/);
+  assert.doesNotMatch(close, /最多追价 8 次/);
   assert.match(close, /平仓补差只减仓/);
   assert.doesNotMatch(close, /优先补差/);
   for (const patch of [{ slice: '10' }, { pair: PAIR_PRESETS[2] }, { dividendMandate: {} }]) {
@@ -102,6 +104,19 @@ test('CrossEx 通用分批本批残腿规则区分原授权、当前授权、已
     assert.doesNotMatch(summary({ ...plan, ...patch }, false, { portfolio }), /优先补差/);
   }
   assert.doesNotMatch(summary({ ...plan, dividendMandate: {} }, false, { portfolio }), /追价/);
+});
+
+test('CrossEx 单批只减平仓按当次授权显示持续追价，不显示自动恢复或补差授权', () => {
+  const plan = { ...DEFAULT_DRAFT, action: 'close', pair: PAIR_PRESETS[0], mode: 'maker', makerLeg: 'B', qty: '10', slice: '10' };
+  const show = job => summary(plan, false, { portfolio: {}, job });
+  const job = { plan, status: 'running', validUntil: 20000, singleCloseRepriceUntil: 20000 };
+  for (const text of [show(), show(job)]) {
+    assert.match(text, /在 24 小时授权内持续追价/);
+    assert.doesNotMatch(text, /最多追价 8 次|自动继续|补差|重新开多/);
+  }
+  assert.match(show({ ...job, singleCloseRepriceUntil: undefined }), /最多追价 8 次/);
+  assert.match(show({ ...job, validUntil: 20001 }), /最多追价 8 次/);
+  assert.doesNotMatch(show({ ...job, status: 'paused' }), /持续追价/);
 });
 
 test('CrossEx 分组 KORU 只平本组已确认数量，拒绝残留的其他合约、实仓和错误归属', () => {

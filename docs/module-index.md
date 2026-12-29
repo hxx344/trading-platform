@@ -27,6 +27,7 @@
 | CrossEx 通用双腿挂撤、查单、对冲与自动复核提速 | [docs/crossex.md](crossex.md#通用双腿挂撤查单对冲与自动复核提速2026-12-28r3回滚版本-v03980) |
 | CrossEx 挂单腿建议、对冲买卖点差与滑点内首批深度 | [docs/crossex.md](crossex.md#挂单腿建议2026-12-28r2) |
 | CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03950) |
+| CrossEx 普通 Maker 单批与分批只减平仓零成交后持续追价 | [CrossEx](crossex.md#普通-maker-只减平仓持续追价2026-12-29r3) |
 | CrossEx Maker 批次截止、通用组合价差准入与总览估值 | [docs/crossex.md](crossex.md) |
 | 币种雷达回拨、分所 OI 回补与阶段告警重试，资金费混合卡去重 | [docs/token-regime.md](token-regime.md)、[docs/funding-arb.md](funding-arb.md) |
 | 领先测速事件截断与 Morpho 空池手动刷新 | [docs/dexspread.md](dexspread.md)、[docs/apyx.md](apyx.md) |

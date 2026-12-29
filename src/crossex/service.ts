@@ -38,7 +38,7 @@ import {
   activeOwnedSymbols,
   baseCoinOf,
   canReadOpeningHistory,
-  canRepriceContinuously,
+  continuousRepriceScope,
   closeOrderSide,
   collectRequiredSymbols,
   collectTrackedSymbols,
@@ -269,12 +269,13 @@ export function openCrossEx(options: ServiceOptions) {
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
   const allowAutoResume = (draft: Ledger, { restoreClose, continuousReprice }: Record<string, unknown> = {}) => {
     const job = draft.job!;
+    delete job.singleCloseRepriceUntil;
     if (autoResume) grantAutoResume(job);
     if (continuousReprice !== undefined) {
-      if (continuousReprice !== true || !job.autoResume?.generic || !canRepriceContinuously(job.plan)) {
-        throw conflict('请重新确认持续追价条件');
-      }
-      job.autoResume.continuousRepriceUntil = job.validUntil;
+      const scope = continuousReprice === true && autoResume && continuousRepriceScope(job.plan);
+      if (scope === 'singleClose' && !job.autoResume) job.singleCloseRepriceUntil = job.validUntil;
+      else if (scope === 'split' && job.autoResume?.generic) job.autoResume.continuousRepriceUntil = job.validUntil;
+      else throw conflict('请重新确认持续追价条件');
     }
     if (restoreClose === undefined) return;
     if (restoreClose !== true || !canRestoreClose(job.plan) || !matched(draft.owned, job.plan.short) ||
@@ -511,9 +512,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (channel === 'order' && row.attribute === 'ADL' && row.user_id === binding?.uid &&
             book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
           adl.pushed(row);
-        } else if (row.attribute === 'ADL' && row.user_id === binding?.uid && book.state.job?.id === job!.id && book.state.job.autoResume) {
+        } else if (row.attribute === 'ADL' && row.user_id === binding?.uid && book.state.job?.id === job!.id &&
+            (book.state.job.autoResume || book.state.job.singleCloseRepriceUntil !== undefined)) {
           // 逐笔或持仓先带 ADL 标记时，减仓委托可能尚未推送，不能续跑。
-          try { book.update(s => { delete s.job!.autoResume; }); }
+          try { book.update(s => { delete s.job!.autoResume; delete s.job!.singleCloseRepriceUntil; }); }
           catch { halted = true; }
         }
         notify(channel, row, at);

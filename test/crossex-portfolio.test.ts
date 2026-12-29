@@ -53,7 +53,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
-    loseQuota: false, renewals: 0, released: 0 };
+    openMaker: undefined as CrossExClient['openMaker'], loseQuota: false, renewals: 0, released: 0 };
   const opts: ServiceOptions = {
     dir, now: () => a.at, assertWriter() {}, holdLocks: async () => {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
@@ -66,6 +66,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
       return Object.assign(() => { flags.released++; }, {renew() { flags.renewals++; return !flags.loseQuota; }});
     },
     clientFactory: (_c, _f, guard) => ({
+      openMaker: flags.openMaker,
       ...(onAdlRead && {
         adlOrders: async () => [],
         adlRank: async () => null,
@@ -124,7 +125,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     restart() { svc.close(); svc = openCrossEx(opts); } };
 }
 
-test('仅普通 Maker 分批开仓的启动或继续确认可授予持续追价，旧命令重放不扩大授权', async t => {
+test('开仓仅普通 Maker 分批任务的启动或继续确认可授予持续追价，旧命令重放不扩大授权', async t => {
   const f = await fixture(t);
   const portfolioKey = pairKey(btc);
   const p = { ...plan(btc), mode: 'maker' as const, slice: '2' };
@@ -154,6 +155,86 @@ test('仅普通 Maker 分批开仓的启动或继续确认可授予持续追价�
   assert.equal(saved.status, 'paused');
   assert.equal(saved.autoResume, undefined);
   assert.equal(f.orders.length, 0);
+});
+
+test('只减平仓在启动或继续时确认持续追价，单批不授予自动恢复，旧命令不继承', async t => {
+  for (const single of [true, false]) {
+    const f = await fixture(t);
+    await f.launch(btc);
+    await f.svc.tick();
+    const portfolioKey = pairKey(btc);
+    const p = { ...plan(btc, 'close'), mode: 'maker' as const, slice: single ? '10' : '2' };
+    const { previewId } = await f.svc.preview(p, 'mock');
+    const start = { previewId, portfolioKey, mode: p.mode, continuousReprice: true };
+    const { jobId } = await f.command('start', start);
+    const approved = async () => {
+      const j = (await f.state(btc)).job!;
+      assert.equal(j.status, 'running');
+      assert.equal(j.singleCloseRepriceUntil, single ? j.validUntil : undefined);
+      assert.equal(j.autoResume?.continuousRepriceUntil, single ? undefined : j.validUntil);
+      assert.equal(j.autoResume?.restoreClose, undefined);
+      if (single) assert.equal(j.autoResume, undefined);
+    };
+    await approved();
+    const pause = async () => {
+      await f.command('control', { action: 'pause', jobId, portfolioKey });
+      const paused = await f.state(btc);
+      assert.equal(paused.job!.autoResume, undefined);
+      assert.equal(paused.job!.singleCloseRepriceUntil, undefined);
+      return { action: 'resume', jobId, portfolioKey, mode: p.mode, uid: f.a.uid, remaining: p.qty, revision: paused.revision };
+    };
+    const resume = await pause();
+    await f.command('control', resume, 'old-close-resume');
+    await assert.rejects(f.command('control', { ...resume, continuousReprice: true }, 'old-close-resume'), /请求编号/);
+    const old = (await f.state(btc)).job!;
+    assert.equal(old.singleCloseRepriceUntil, undefined);
+    assert.equal(old.autoResume?.continuousRepriceUntil, undefined);
+    await f.command('control', { ...await pause(), continuousReprice: true });
+    await approved();
+    f.restart();
+    const saved = (await f.state(btc)).job!;
+    assert.equal(saved.status, 'paused');
+    assert.equal(saved.singleCloseRepriceUntil, undefined);
+    assert.equal(saved.autoResume?.continuousRepriceUntil, single ? undefined : saved.validUntil);
+    if (single) assert.equal(saved.autoResume, undefined);
+    assert.equal(f.orders.length, 2);
+  }
+});
+
+test('单批只减的追价授权在 ADL 持仓推送或全户急停时撤销', async t => {
+  const f = await fixture(t);
+  await f.launch(btc);
+  await f.launch(eth);
+  await f.svc.tick();
+  for (const p of [btc, eth]) {
+    const { previewId } = await f.svc.preview({ ...plan(p, 'close'), mode: 'maker' }, 'mock');
+    await f.command('start', { previewId, portfolioKey: pairKey(p), mode: 'maker', continuousReprice: true });
+    assert.ok((await f.state(p)).job!.singleCloseRepriceUntil);
+  }
+  let revoked = false;
+  f.flags.openMaker = async notify => {
+    notify('position', { user_id: f.a.uid, symbol: btc.legA.symbol, attribute: 'ADL' }, f.a.at);
+    revoked = f.svc.readonlyState().portfolio!.pairs.some(r => r.job?.status === 'running' && !r.job.singleCloseRepriceUntil);
+    throw new ReadFailure('推送后中断');
+  };
+  await f.svc.tick();
+  assert.equal(revoked, true);
+  for (const p of [btc, eth]) {
+    const s = await f.state(p);
+    assert.equal(s.job!.singleCloseRepriceUntil, undefined);
+    await f.command('control', { action: 'resume', jobId: s.job!.id, portfolioKey: pairKey(p), mode: 'maker',
+      remaining: '10', revision: s.revision, uid: f.a.uid, continuousReprice: true });
+    assert.ok((await f.state(p)).job!.singleCloseRepriceUntil);
+  }
+  f.svc.haltPortfolio('stop-close-reprice', 'mock');
+  f.restart();
+  for (const p of [btc, eth]) {
+    const saved = (await f.state(p)).job!;
+    assert.equal(saved.status, 'stopped');
+    assert.equal(saved.singleCloseRepriceUntil, undefined);
+    assert.equal(saved.autoResume, undefined);
+  }
+  assert.equal(f.orders.length, 4);
 });
 
 test('跨组合并发开仓使用一个 UID 锁，原号独立，两组可分别核仓和退出', async t => {

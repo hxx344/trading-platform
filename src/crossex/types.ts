@@ -660,6 +660,8 @@ export interface Job {
         id?: string; filled?: string; gateAt?: number; shortAt?: number };
     };
   };
+  /** 单批只减平仓的追价确认。仅当前运行有效，不允许自动续跑或修复残腿。 */
+  singleCloseRepriceUntil?: number;
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

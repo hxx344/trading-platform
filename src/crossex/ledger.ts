@@ -371,6 +371,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const old = store.rows.get(key);
       if (old === row) continue;
       const before = key === id ? previous : old!.state;
+      // Include portfolio-wide pauses and binding changes in the same revocation transaction.
+      const job = row.state.job;
+      if (job?.singleCloseRepriceUntil !== undefined &&
+          (job.status !== 'running' || job.stopRequested || row.state.bindingVersion !== before.bindingVersion)) {
+        delete job.singleCloseRepriceUntil;
+      }
       syncBudget(budgets, row.state, date, before);
       if (JSON.stringify(before.owned) !== JSON.stringify(row.state.owned) ||
           JSON.stringify(before.ownedBySymbol) !== JSON.stringify(row.state.ownedBySymbol)) positionsChanged = true;

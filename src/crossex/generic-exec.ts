@@ -868,7 +868,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
     let orderFirst: Order;
     let quoteExpired = false;
-    const receipts: MakerReceipts | undefined = makerMode && splitOpenPlan(job.plan) ? { live } : undefined;
+    const receipts: MakerReceipts | undefined = makerMode && (splitOpenPlan(job.plan) || hasContinuousReprice(job))
+      ? { live } : undefined;
     try {
       orderFirst = await submitAndWait(runtime, intentFirst, () => {
         if (notRunning() || streamLost || reprice || (link && (link !== initialLink || runtime.link !== link ||

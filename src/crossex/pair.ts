@@ -161,10 +161,13 @@ export function splitKoruOpen(plan: Plan) {
     isLegacyKoruPair(resolvePair(plan)) && new D(plan.qty).gt(plan.slice);
 }
 
-export function splitOpenPlan(plan: Plan) {
+function quantityPlan(plan: Plan) {
   const pair = resolvePair(plan);
-  return plan.action === 'open' && !plan.dividendMandate && !plan.korea &&
-    pair.ratioMode === 'qty' && isTradingPair(pair) && new D(plan.qty).gt(plan.slice);
+  return !plan.dividendMandate && !plan.korea && pair.ratioMode === 'qty' && isTradingPair(pair);
+}
+
+export function splitOpenPlan(plan: Plan) {
+  return plan.action === 'open' && quantityPlan(plan) && new D(plan.qty).gt(plan.slice);
 }
 
 export function isLegacyKoruPair(pair: PairConfig): boolean {
@@ -203,15 +206,27 @@ export function isLegacyExecution(plan: Pick<Plan, 'pair' | 'short' | 'mode' | '
   return isLegacyKoruPair(resolvePair(plan)) && resolveMakerLeg(plan) === 'A';
 }
 
-export const canRepriceContinuously = (plan: Plan) =>
-  plan.mode === 'maker' && !isLegacyExecution(plan) && splitOpenPlan(plan);
-
-export const hasContinuousReprice = (job: Job) =>
-  job.autoResume?.generic === true && job.autoResume.until === job.validUntil &&
-  job.autoResume.continuousRepriceUntil === job.validUntil && canRepriceContinuously(job.plan);
-
 export const canAutoResume = (plan: Plan) =>
   !plan.dividendMandate && !plan.korea && !koreaPair(resolvePair(plan)) && new Decimal(plan.qty).gt(plan.slice);
+
+export function continuousRepriceScope(plan: Plan) {
+  if (plan.mode !== 'maker' || isLegacyExecution(plan) || !quantityPlan(plan)) return;
+  if (canAutoResume(plan)) return 'split';
+  if (plan.action === 'close' && new D(plan.qty).eq(plan.slice)) return 'singleClose';
+}
+
+export const canRepriceContinuously = (plan: Plan) => continuousRepriceScope(plan) !== undefined;
+
+export function hasContinuousReprice(job: Job) {
+  if (!Number.isSafeInteger(job.validUntil)) return false;
+  const scope = continuousRepriceScope(job.plan);
+  if (scope === 'singleClose') {
+    return job.status === 'running' && !job.stopRequested && !job.autoResume &&
+      job.singleCloseRepriceUntil === job.validUntil;
+  }
+  return scope === 'split' && job.autoResume?.generic === true && job.autoResume.until === job.validUntil &&
+    job.autoResume.continuousRepriceUntil === job.validUntil;
+}
 
 export const canRestoreClose = (plan: Plan) =>
   plan.action === 'close' && usesQueuePricing(plan) && isLegacyExecution(plan) && canAutoResume(plan);

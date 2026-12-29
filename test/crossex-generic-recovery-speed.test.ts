@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { createSpecHistory } from '../src/crossex/book-spec.ts';
 import { createClient, ReadFailure } from '../src/crossex/client.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import type { Runtime } from '../src/crossex/execution.ts';
@@ -475,28 +476,45 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     });
   };
 
-  const readPair = async () => ({
-    gate: pepeQuote(PEPE_PAIR.legA, now(), { bid: state.quoteBidA, ask: state.quoteAskA }),
-    short: pepeQuote(PEPE_PAIR.legB, now(), { bid: state.quoteBidB, ask: state.quoteAskB }),
-  });
+  const specs = createSpecHistory();
+  const makeSpecB = (at: number) => {
+    const raw = state.protectionBookSpecB
+      ? { ...state.protectionBookSpecB, at }
+      : { at, value: '1', decimalSize: false };
+    return specs.begin(SYM_B)(raw);
+  };
+  const revokeSpecB = () => { specs.begin(SYM_B)(undefined); };
 
+  const readPair = async () => {
+    const at = now();
+    return {
+      gate: pepeQuote(PEPE_PAIR.legA, at, { bid: state.quoteBidA, ask: state.quoteAskA }),
+      short: pepeQuote(PEPE_PAIR.legB, at, { bid: state.quoteBidB, ask: state.quoteAskB, bookSpec: makeSpecB(at) }),
+    };
+  };
+
+  // 对齐真实 createMarket().protectionPair() 契约：返回 at: 0, markAt: 0（不含盘口与标记价，须由 live WS 注入）
   const protectionPair = async () => {
     state.protectionCalls++;
     if (state.protectionError) throw state.protectionError;
+    const at = now();
+    const specB = makeSpecB(at);
+    const gateBase = pepeQuote(PEPE_PAIR.legA, at, {
+      bid: state.quoteBidA, ask: state.quoteAskA,
+      capacity: state.protectionCapacity,
+      capacityError: state.protectionCapacityError,
+      capacityUnavailable: state.protectionCapacityUnavailable,
+    });
+    const shortBase = pepeQuote(PEPE_PAIR.legB, at, {
+      bid: state.quoteBidB, ask: state.quoteAskB,
+      capacity: state.protectionCapacity,
+      capacityError: state.protectionCapacityError,
+      capacityUnavailable: state.protectionCapacityUnavailable,
+      bookSpec: specB,
+    });
     return {
-      gate: pepeQuote(PEPE_PAIR.legA, now(), {
-        bid: state.quoteBidA, ask: state.quoteAskA,
-        capacity: state.protectionCapacity,
-        capacityError: state.protectionCapacityError,
-        capacityUnavailable: state.protectionCapacityUnavailable,
-      }),
-      short: pepeQuote(PEPE_PAIR.legB, now(), {
-        bid: state.quoteBidB, ask: state.quoteAskB,
-        capacity: state.protectionCapacity,
-        capacityError: state.protectionCapacityError,
-        capacityUnavailable: state.protectionCapacityUnavailable,
-        bookSpec: state.protectionBookSpecB,
-      }),
+      gate: { ...gateBase, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0 },
+      short: { ...shortBase, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0 },
     };
   };
 
@@ -506,7 +524,12 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     now,
     pause: async ms => { t.mock.timers.tick(ms); },
     stopping: () => false,
-    market: { read: readPair, readPair, protectionPair },
+    market: {
+      read: readPair,
+      readPair,
+      protectionPair,
+      isBookCurrent: q => specs.current(q),
+    },
     client: makeApi,
     async prepareMaker() {
       const cur = runtime.link;
@@ -554,6 +577,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     usdtAssetFrame,
     auxZeroAssetFrame,
     fillOrder,
+    revokeSpecB,
     get privateWs() { return privateWs; },
     get publicWs() { return publicWs; },
   };
@@ -888,6 +912,168 @@ test('1000PEPE/PEPE 40.33% 持仓：批前读账窗口与挂单等待期无害 p
     assert.equal(hlCancelCalls, 1, 'Hyperliquid 跨币种平仓期间收到 USDC 资产推送必须 fail-closed 立即撤单');
     assert.equal(hlBook.state.job!.pending, null);
   }
+
+  // 6. 非 Hyperliquid 跨币种 qty 平仓（GATE USDT + OKX USDC）：计价币 USDC 资产推送影响 FX 折算，同样必须 fail-closed 立即撤单
+  {
+    const crossPair: PairConfig = {
+      id: 'gate-btc-okx-btc-usdc',
+      ratioMode: 'qty',
+      ratio: '1',
+      legA: { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' },
+      legB: { venue: 'OKX', symbol: 'OKX_FUTURE_BTC_USDC', side: 'SHORT' },
+    };
+    const dir = mkdtempSync(join(tmpdir(), 'cx-cross-quote-close-'));
+    const cNow = () => Date.now();
+    const created = String(cNow() - 30_000);
+    const cOrders: Array<Row & { order_id: string; text: string; state: string; update_time: string }> = [];
+    let cCancelCalls = 0;
+    let cPrivateWs!: FakeSocket;
+    const cJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const cFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      const path = url.pathname.replace(/^.*\/crossex\//, '');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && path === 'accounts') {
+        return cJson({
+          user_id: UID, position_mode: 'SINGLE', account_mode: 'CROSS_EXCHANGE',
+          margin_balance: '60000', initial_margin: '1000', maintenance_margin: '200',
+          initial_margin_rate: '20', maintenance_margin_rate: '50', available_margin: '50000',
+          assets: [
+            { user_id: UID, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: '60000',
+              futures_initial_margin: '1000', futures_maintenance_margin: '200',
+              borrowing_initial_margin: '0', borrowing_maintenance_margin: '0', available_balance: '50000', liability: '0' },
+            { user_id: UID, coin: 'USDC', exchange_type: 'CROSSEX', price: '1', balance: '0', upnl: '0',
+              equity: '0', available_balance: '0', borrowing_initial_margin: '0', borrowing_maintenance_margin: '0' },
+          ],
+        });
+      }
+      if (method === 'GET' && path === 'positions') {
+        return cJson([
+          { user_id: UID, symbol: crossPair.legA.symbol, exchange_type: 'GATE', business_type: 'FUTURE',
+            position_id: '9001', position_side: 'NONE', position_mode: 'SINGLE', position_qty: '1',
+            position_value: '50000', margin_mode: 'CROSS', isolated_margin: '0', leverage: '5', max_leverage: '20',
+            create_time: created, update_time: String(cNow()) },
+          { user_id: UID, symbol: crossPair.legB.symbol, exchange_type: 'OKX', business_type: 'FUTURE',
+            position_id: '9002', position_side: 'NONE', position_mode: 'SINGLE', position_qty: '-1',
+            position_value: '50000', margin_mode: 'CROSS', isolated_margin: '0', leverage: '5', max_leverage: '20',
+            create_time: created, update_time: String(cNow()) },
+        ]);
+      }
+      if (method === 'GET' && path === 'open_orders') {
+        return cJson(cOrders.filter(o => !['FILLED', 'CANCELLED', 'REJECT'].includes(o.state)));
+      }
+      if (method === 'GET' && path === 'positions/leverage') {
+        return cJson({ [crossPair.legA.symbol]: '5', [crossPair.legB.symbol]: '5' });
+      }
+      if (method === 'GET' && path.startsWith('orders/')) {
+        const key = decodeURIComponent(path.slice('orders/'.length));
+        const found = cOrders.find(o => o.order_id === key || o.text === key);
+        return found ? cJson({ ...found }) : cJson({ label: 'ORDER_NOT_FOUND' }, 404);
+      }
+      if (method === 'GET' && path === 'history_orders') return cJson(cOrders.map(o => ({ ...o })));
+      return cJson([], 200);
+    };
+    const cSocket = (url: string): WebSocket => {
+      const ws = new FakeSocket();
+      if (!url.includes('/public')) {
+        cPrivateWs = ws;
+        ws.onSend = raw => {
+          const msg = JSON.parse(raw) as Row;
+          if (msg.event === 'login') ws.push({ event: 'login', result: { code: '100000' }, payload: { conn_id: 'c', user_id: UID } });
+          else if (msg.event === 'subscribe') ws.push({ event: 'subscribe', channel: msg.channel, result: { code: '100000' }, payload: msg.payload });
+          else if (msg.event === 'api' && msg.channel === 'place_order') {
+            const p = msg.payload as Row;
+            const o = {
+              ...p, user_id: UID, order_id: '999001', text: String(p.text), symbol: String(p.symbol), side: String(p.side),
+              type: 'LIMIT', time_in_force: 'POC', exchange_type: 'GATE', business_type: 'FUTURE', attribute: 'COMMON',
+              position_side: 'NONE', position_mode: 'SINGLE', reduce_only: 'true', price: String(p.price), qty: String(p.qty),
+              state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(cNow()),
+            };
+            cOrders.push(o);
+            ws.push({ time: msg.time, time_ms: cNow(), channel: msg.channel, event: 'api', request_id: msg.request_id, result: { code: '100000' }, payload: { ...o } });
+          } else if (msg.event === 'api' && msg.channel === 'cancel_order') {
+            cCancelCalls++;
+            const o = cOrders.find(x => x.order_id === String(msg.payload))!;
+            o.state = 'CANCELLED';
+            o.update_time = String(cNow());
+            ws.push({ time: msg.time, time_ms: cNow(), channel: msg.channel, event: 'api', request_id: msg.request_id, result: { code: '100000' }, payload: { ...o } });
+          }
+        };
+      }
+      queueMicrotask(() => ws.onopen?.());
+      return ws as unknown as WebSocket;
+    };
+    const cBook = openLedger(dir, () => {}, undefined, cNow);
+    const cPlan: Job['plan'] = {
+      pair: crossPair, mode: 'maker', action: 'close', short: 'OKX', qty: '1', slice: '0.5',
+      intervalSec: 1, spreadBps: '-50', slippageBps: '30', capital: '150000',
+      gateLeverage: '5', shortLeverage: '5', legALeverage: '5', legBLeverage: '5', feeBps: '5', dividend: '0',
+    };
+    const cT0 = cNow();
+    cBook.update(s => {
+      s.binding = { uid: UID, fingerprint: 'fp-cq' };
+      s.activePair = crossPair;
+      setOwnedSymbol(s, crossPair.legA.symbol, '1');
+      setOwnedSymbol(s, crossPair.legB.symbol, '-1');
+      s.job = {
+        id: 'job-cq-close', status: 'running', message: '', done: '0', startOwned: '1', batches: 0,
+        nextAt: cT0, createdAt: cT0 - 10_000, updatedAt: cT0, validUntil: cT0 + 86_400_000,
+        pending: null, lastOrders: [], plan: cPlan,
+      };
+      grantAutoResume(s.job);
+    });
+    const cApi = (guard?: () => void) => createClient(CREDS, cFetch, guard, UID, cSocket, () => [crossPair.legA.symbol, crossPair.legB.symbol]);
+    const cQuote = (leg: LegSpec, at: number): Quote => ({
+      venue: leg.venue, symbol: leg.symbol, at, mark: '50000', markAt: at, bid: '50000', ask: '50001',
+      bids: [['50000', '100']], asks: [['50001', '100']], funding: null, nextFunding: null,
+      ruleAt: at, capacityAt: at, capacity: '100', capacityError: null, error: null,
+      quoteCoin: leg.venue === 'OKX' ? 'USDC' : 'USDT',
+      bookSpec: { at, value: '1', decimalSize: false },
+      rule: {
+        tick: '1', min: '0.1', step: '0.1', minNotional: '10', maxLimit: '1000', maxMarket: '1000',
+        defaultLeverage: '5', supportRpi: false,
+        tiers: [{ min: '0', max: '10000000', leverage: '20', maintenance: '0.01', deduction: '0' }],
+      },
+    });
+    let cPushed = false;
+    const cRuntime: Runtime = {
+      book: cBook,
+      reads: privateReads(cBook),
+      now: cNow,
+      pause: async ms => {
+        if (!cPushed && cOrders[0]?.state === 'OPEN') {
+          cPushed = true;
+          cPrivateWs.push({
+            channel: 'asset', event: 'subscribe', time_ms: cNow(), result: { code: '100000' },
+            payload: { user_id: UID, coin: 'USDC', exchange_type: 'CROSSEX', price: '0.994', balance: '0', equity: '0', available_balance: '0' },
+          });
+          return;
+        }
+        t.mock.timers.tick(ms);
+      },
+      stopping: () => false,
+      market: {
+        read: async () => ({ gate: cQuote(crossPair.legA, cNow()), short: cQuote(crossPair.legB, cNow()) }),
+        readPair: async () => ({ gate: cQuote(crossPair.legA, cNow()), short: cQuote(crossPair.legB, cNow()) }),
+      },
+      client: cApi,
+      async prepareMaker() {
+        const api = cApi();
+        await api.account();
+        cRuntime.link = await connectMaker((n, l) => api.openMaker!(n, l), 'job-cq-close', cBook.state.bindingVersion, undefined, undefined, cNow);
+      },
+      async cancelMaker(intent, orderId) {
+        const api = cApi(() => {});
+        await api.cancel!(intent, orderId, { uid: UID, intent, orderId, record() {} }, cRuntime.link?.ws);
+      },
+    };
+    t.after(() => { cRuntime.link?.close(); cBook.close(); rmSync(dir, { recursive: true, force: true }); });
+    await cRuntime.prepareMaker!();
+    await executePairBatch(cRuntime);
+    assert.equal(cCancelCalls, 1, '非 Hyperliquid 跨币种 qty 平仓收到 USDC 资产推送必须 fail-closed 立即撤单');
+    assert.equal(cBook.state.job!.pending, null);
+  }
 });
 
 test('通用开仓 Maker 跨过 6 秒原地保活刷新（不撤单、不丢排队位），风控/外单/价格/限频失败全 fail-closed', async t => {
@@ -977,8 +1163,6 @@ test('通用开仓 Maker 跨过 6 秒原地保活刷新（不撤单、不丢排�
   for (const mode of failModes) {
     const h = makeRealPepeHarness(t);
     await h.runtime.prepareMaker!();
-    let bookValid = true;
-    h.runtime.market.isBookCurrent = () => bookValid;
     const start = Date.now();
     let triggered = false;
     const origPause = h.runtime.pause;
@@ -1004,7 +1188,8 @@ test('通用开仓 Maker 跨过 6 秒原地保活刷新（不撤单、不丢排�
           h.state.quoteBidA = '0.010005';
           h.state.quoteAskA = '0.010006';
         } else if (mode === 'book-revoked') {
-          bookValid = false;
+          // 通过真实 createSpecHistory 撤销 OKX 规格，随后 protectionPair 刷新时 depth.at <= state.after 必须立即触发撤单
+          h.revokeSpecB();
         } else if (mode === 'l205-breaker') {
           h.state.checkL205Error = new Error('L205 熔断已触发');
         } else if (mode === 'spec-changed') {

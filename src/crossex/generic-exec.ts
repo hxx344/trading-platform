@@ -196,9 +196,15 @@ function isHarmlessGenericAssetPush(
   return inspectAuxiliary(data, uid) === undefined;
 }
 
-function isHarmlessGenericCloseAssetPush(data: Record<string, unknown>, pair: PairConfig): boolean {
-  if (data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
-  if (hyperliquidSpreadNeedsFx(pair)) {
+function isHarmlessGenericCloseAssetPush(
+  data: Record<string, unknown>,
+  account: Account,
+  pair: PairConfig,
+  uid: string | undefined,
+): boolean {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
+  if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
+  if (hyperliquidSpreadNeedsFx(pair) || quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol)) {
     if (typeof data.coin !== 'string') return false;
     if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
   }
@@ -986,11 +992,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     let reprice = false, streamLost = preLost;
     let currentAccount = account;
+    let currentMarket = freshMarket;
     let currentPricing = pricing;
     let liveCancelBy = opening && (korea ? plan.korea : (makerMode && !plan.dividendMandate ? runtime.link : undefined))
       ? pricing.expiresAt : Infinity;
     // 任一腿主盘授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
-    const mainRevoked = () => makerMode && [freshMarket.gate, freshMarket.short].some(q =>
+    const mainRevoked = () => makerMode && [currentMarket.gate, currentMarket.short].some(q =>
       q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional && market.isBookCurrent?.(q) === false);
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
     preFlushed = true;
@@ -1004,7 +1011,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (channel === 'asset') {
           return opening
             ? !isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
-            : !isHarmlessGenericCloseAssetPush(data, pair);
+            : !isHarmlessGenericCloseAssetPush(data, currentAccount, pair, uid);
         }
         if (channel === 'order') {
           return !isHarmlessSettledOrderEcho(data, job, uid, pushNow);
@@ -1035,7 +1042,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
               ? isHarmlessGenericPositionPush(data, currentAccount, pair, ownedMap, uid, now())
               : opening
                 ? isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
-                : isHarmlessGenericCloseAssetPush(data, pair);
+                : isHarmlessGenericCloseAssetPush(data, currentAccount, pair, uid);
             if (!harmless) {
               reprice = true;
               wakePending();
@@ -1162,11 +1169,6 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           wakePending();
           return null;
         }
-        if (market.isBookCurrent?.(freshMarket.gate) === false || market.isBookCurrent?.(freshMarket.short) === false) {
-          reprice = true;
-          wakePending();
-          return null;
-        }
         const nextSnap = link.prices.snapshot(plan);
         if (!nextSnap) return null;
         if (market.isBookCurrent?.(nextSnap.gate) === false || market.isBookCurrent?.(nextSnap.short) === false) {
@@ -1195,6 +1197,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
         if (nextDeadline <= liveCancelBy) return null;
         currentAccount = cleanAcc;
+        currentMarket = nextSnap;
         currentPricing = nextPricing;
         liveCancelBy = nextDeadline;
         return nextDeadline;

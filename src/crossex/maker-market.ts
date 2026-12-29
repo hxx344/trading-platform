@@ -229,8 +229,13 @@ export function executionPrices(
       }
       checkProtection(refreshed.gate, protection.gate, pair.legA.symbol);
       checkProtection(refreshed.short, protection.short, pair.legB.symbol);
-      if (isBookCurrent?.(refreshed.gate) === false || isBookCurrent?.(refreshed.short) === false) {
-        throw new InvalidOpenProtection('主盘规格已撤销，请重新核对');
+      for (const q of [refreshed.gate, refreshed.short]) {
+        const key = keyOf(q);
+        const depth = books.get(key), mark = marks.get(key);
+        if (!depth || !mark) return false;
+        if (isBookCurrent?.({ ...q, at: depth.at, markAt: mark.markAt }) === false) {
+          throw new InvalidOpenProtection('主盘规格已撤销，请重新核对');
+        }
       }
       protection = refreshed;
       return true;

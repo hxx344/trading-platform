@@ -99,7 +99,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
   function fillClose(percent: 25 | 50 | 100) {
     const qty = closeAmounts?.[percent];
     if (!qty) return;
-    vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty });
+    vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty }, percent);
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
   return <section className="panel cx-korea">

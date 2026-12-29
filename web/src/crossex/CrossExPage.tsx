@@ -29,7 +29,7 @@ const CrossExAccountPanel = lazy(() => import('./CrossExAccountPanel.tsx').then(
 const CrossExProgressPanel = lazy(() => import('./CrossExProgressPanel.tsx').then(m => ({ default: m.CrossExProgressPanel })));
 const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 
-type TextField = Exclude<keyof Draft, 'addition' | 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
+type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
 
 function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings: boolean }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
@@ -191,7 +191,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
             <button type="button" aria-pressed={!amount} onClick={() => { if (amount) edit(switchToQuantityPatch(draft, state.market, state.account, preview)); }}>{equityUnits ? '按股数' : '按数量'}</button>
-          </div> : <button type="button" className="button secondary" disabled={!canClose} title={!canClose ? '当前无可平持仓' : undefined} onClick={() => edit({ qty: canClose })}>全部可平 {canClose || '—'} {sizeUnit}</button>}
+          </div> : <button type="button" className="button secondary" disabled={!canClose} title={!canClose ? '当前无可平持仓' : undefined} onClick={() => edit({ qty: canClose }, 100)}>全部可平 {canClose || '—'} {sizeUnit}</button>}
           <div className="cx-seg">
             <button type="button" aria-pressed={!draft.timed} onClick={() => edit({ timed: false })}>单次</button>
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
@@ -204,7 +204,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
               const qty = closeAmounts?.[pct];
               return <button type="button" key={pct} disabled={!qty}
                 title={qty ? '填入 ' + qty + ' ' + sizeUnit : !closeAmounts ? '请先核对本组持仓、委托和合约规则' : '按步长取整后数量或余仓不符合规则'}
-                onClick={() => { if (qty) edit({ qty }); }}>{pct}%</button>;
+                onClick={() => { if (qty) edit({ qty }, pct); }}>{pct}%</button>;
             })}
           </div>
         </div>}

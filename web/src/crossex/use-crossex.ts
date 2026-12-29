@@ -19,7 +19,7 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
-  activePairOfDraft, additionDraft, availableToCloseForPair, balanceBarrier, canAddToPair, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, additionDraft, closeQuickAmounts, closeFingerprint, availableToCloseForPair, balanceBarrier, canAddToPair, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
   leverageDraft, matchedBase, matchesAddition, num, ownershipError, pairLeverageDraft, previewLimits, refusalHint, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
@@ -177,10 +177,26 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
   }, [unavailable, reviewing, loadingHistory, stale]);
 
-  function edit(patch: Partial<Draft>) {
+  useLayoutEffect(() => {
+    const base = draft.closeBasis;
+    if (!base || !state || switchingPair || unavailable) return;
+    if (draft.action === 'close' && base.fingerprint === closeFingerprint(state, activePair) &&
+        closeQuickAmounts(state, activePair, now)?.[base.pct] === draft.qty) return;
+    setPreview(null);
+    updateDraft(current => current.closeBasis === base ? { ...current, closeBasis: undefined, qty: '' } : current);
+    setBanner({ tone: 'info', text: '持仓归属或规格已更新，请重新选择平仓比例或手填数量。' });
+  }, [draft, state, activePair, now, unavailable, switchingPair]);
+
+  function edit(patch: Partial<Draft>, pct?: 25 | 50 | 100) {
     if (lock.current || stopLock.current) return;
     setPreview(null);
     revision.current++;
+    if (pct && state) {
+      const qty = !unavailable && closeQuickAmounts(state, activePair, now)?.[pct];
+      patch = { ...patch, qty: qty || '', closeBasis: qty ? { pct, fingerprint: closeFingerprint(state, activePair) } : undefined };
+    } else if ('qty' in patch || patch.action || patch.pair || patch.short) {
+      patch = { ...patch, closeBasis: undefined };
+    }
     updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, addition: undefined } : {}), ...patch }));
   }
 
@@ -313,7 +329,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const currentView = { state, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  const currentView = { state, closeBasis: draft.closeBasis, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
   const latest = useRef(currentView);
   latest.current = currentView;
   // 冲突后恢复到同一合约也须重新确认，旧闭包不能复用恢复后的盘口。
@@ -411,7 +427,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (deny || !estimate?.plan || !account) return;
     const token = revision.current;
     const response = await api<Preview>('/api/crossex/preview', { body: { plan: estimate.plan }, timeoutMs: 25000 });
-    if (token !== revision.current || latest.current.unavailable) return;
+    if (token !== revision.current || latest.current.unavailable || draft.closeBasis !== latest.current.closeBasis) return;
     if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
         latest.current.state?.bindingVersion !== state?.bindingVersion ||
         latest.current.state?.revision !== state?.revision || latest.current.activeKey !== activeKey ||

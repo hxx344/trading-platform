@@ -16,11 +16,16 @@ const injectFailure = `CREATE TEMP TRIGGER no_alert BEFORE INSERT ON events WHEN
 
 function fixture(t: TestContext) {
   let failure: Error | null = null;
+  let previewFailure: Error | null = null;
   const h = createHarness({
     nativeSpread: (db, hooks) => createNativeRules(db, {
       ...hooks, async books(...args) {
         if (failure) throw failure;
         return hooks.books(...args);
+      },
+      async preview(...args) {
+        if (previewFailure) throw previewFailure;
+        return hooks.preview(...args);
       },
     }),
   });
@@ -42,7 +47,11 @@ function fixture(t: TestContext) {
     h.bybit.setPosition(SIM_ACCOUNTS.bybit, pair.symbol, 'short', '0.03', '120000');
     return h.ex.evaluateNativeAdl({ ...pair, triggerSide: 'long', previousLongQuantity: '0.03', longProfitable: true, eventTag: 'ADL' });
   }
-  return { h, events, alerts, kinds, restart, start, adl, fail: (error: Error | null) => { failure = error; } };
+  return {
+    h, events, alerts, kinds, restart, start, adl,
+    fail: (error: Error | null) => { failure = error; },
+    failPreview: (error: Error | null) => { previewFailure = error; },
+  };
 }
 
 test('原生规则只报连续异常受阻，跨重启去重，正常等价差不告警，恢复后可再报', async t => {
@@ -85,6 +94,34 @@ test('原生规则只报连续异常受阻，跨重启去重，正常等价差�
   await h.ex.tickNative();
   assert.equal(h.ex.nativeState().rules[0]?.phase, 'working');
   assert.deepEqual(kinds(), ['blocked', 'recovered', 'blocked', 'recovered']);
+});
+
+test('行情受阻已告警后预览再遇账户冲突，重启后不能仅凭恢复行情解除，实际受理后只报一次恢复', async t => {
+  const { h, start, restart, fail, failPreview, kinds } = fixture(t);
+  await start();
+  h.binance.setBook(pair.symbol, { bid: '100000', ask: '100010' });
+  h.bybit.setBook(pair.symbol, { bid: '101100', ask: '101110' });
+  fail(new ContractError(409, 'quote_stale', '行情过期'));
+  await h.ex.tickNative();
+  h.advance(60_000);
+  await h.ex.tickNative();
+  assert.deepEqual(kinds(), ['blocked']);
+  fail(null);
+  failPreview(new ContractError(409, 'l205_conflict', '共享账户冲突'));
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]?.note, '共享账户冲突');
+  assert.deepEqual(kinds(), ['blocked']);
+  restart();
+  failPreview(null);
+  h.bybit.setBook(pair.symbol, { bid: '100000', ask: '100010' });
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().jobs.length, 0);
+  assert.deepEqual(kinds(), ['blocked'], '价差不够，尚未重新核验账户冲突');
+  h.bybit.setBook(pair.symbol, { bid: '101100', ask: '101110' });
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]?.phase, 'working');
+  await h.ex.tickNative();
+  assert.deepEqual(kinds(), ['blocked', 'recovered']);
 });
 
 test('通知写入回滚不改变规则待核，重启补报一次，不转发错误原文', async t => {

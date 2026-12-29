@@ -1244,3 +1244,12 @@ test('P1-8 & P2-13 Hyperliquid / hl-xyz：cancel() 在 BTC l2Book 500、合约�
   assert.equal(snap.receivedAt, entryAt);
   assert.ok(slowVenue.clock >= entryAt + 8_000);
 });
+
+test('主盘与子市场合计保证金，任一未披露不得视为零', async () => {
+  const { venue, connector } = setup();
+  delete venue.states.io!.crossMaintenanceMarginUsed;
+  venue.states['']!.marginSummary = { accountValue: '400' };
+  const balance = await connector.accountBalance!(binding(), { signal: signal() });
+  assert.equal(balance.initialMargin, null);
+  assert.equal(balance.maintMargin, null);
+});

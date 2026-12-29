@@ -473,13 +473,15 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const key = credentialsOf(binding, false);
-      let equity = '0', unrealizedPnl = '0', initialMargin = '0', maintMargin = '0', available: string | null = null;
+      let equity = '0', unrealizedPnl = '0', initialMargin: string | null = '0', maintMargin: string | null = '0', available: string | null = null;
       for (const dex of profile.dexes) {
         const { state, positions } = await clearinghouse(key, dex, signal);
         const summary = record(state.marginSummary, '保证金汇总');
         equity = add(equity, cashAmount(summary.accountValue, '账户权益'));
-        initialMargin = add(initialMargin, optionalCash(summary.totalMarginUsed, '已用保证金') ?? '0');
-        maintMargin = add(maintMargin, optionalCash(state.crossMaintenanceMarginUsed, '维持保证金') ?? '0');
+        const im = optionalCash(summary.totalMarginUsed, '已用保证金');
+        const mm = optionalCash(state.crossMaintenanceMarginUsed, '维持保证金');
+        initialMargin = initialMargin !== null && im !== null ? add(initialMargin, im) : null;
+        maintMargin = maintMargin !== null && mm !== null ? add(maintMargin, mm) : null;
         for (const position of positions) unrealizedPnl = add(unrealizedPnl, optionalCash(position.unrealizedPnl, '未实现盈亏') ?? '0');
         if (profile.includeWithdrawable(dex)) available = optionalCash(state.withdrawable, '可提金额');
       }

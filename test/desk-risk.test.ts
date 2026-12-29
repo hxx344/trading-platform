@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDeskRisk } from '../src/service/desk-risk.ts';
 import { marginRisk, distance } from '../src/dual-leg/margin-risk.ts';
+import { createNativePortfolio } from '../src/dual-leg/native-portfolio.ts';
+import type { VenueConnector } from '../src/connector.ts';
+import type { AccountBinding } from '../src/contracts.ts';
 import type { NativeAccountPortfolioView } from '../src/dual-leg/native-portfolio.ts';
 import type { MarginSnapshot } from '../src/crossex/types.ts';
 
@@ -27,7 +30,7 @@ test('原生分腿、分账户锁存，失效单报，旧快照和缺价不能�
     positions: { receivedAt: now, data: [{ symbol: 'ETHUSDT', markPrice: '100', liquidationPrice: '105', side: 'short' }] },
   } as NativeAccountPortfolioView;
   let identity = 'private-user-key';
-  const risk = createDeskRisk({ now: () => now, native: () => ({ accounts: [account], identities: [{ venue: 'bybit', identity }] }),
+  const risk = createDeskRisk({ now: () => now, native: () => [{ account, identity }],
     send(t, c) { assert.equal(c, 'native-margin'); messages.push(t); } });
   const poll = () => risk.inspectNative();
   function fresh() { account.positions.receivedAt = account.balance.receivedAt = ++now; poll(); }
@@ -58,12 +61,27 @@ test('原生分腿、分账户锁存，失效单报，旧快照和缺价不能�
   assert.equal(messages.filter(t => t.includes('持仓风险恢复')).length, 2);
 });
 
+test('迟到的旧读数不能跨过最新滞回区间报恢复', () => {
+  let at = 100;
+  const data = { initialMargin: '85', equity: '100', currency: 'USD' };
+  const messages: string[] = [];
+  const risk = createDeskRisk({ now: () => 130, native: () => [{ identity: 'a', account: {
+    venue: 'bybit', accountId: '***1', balance: { receivedAt: at, data }, positions: { receivedAt: at, data: [] },
+  } as unknown as NativeAccountPortfolioView }], send(t) { messages.push(t); } });
+  risk.inspectNative();
+  at = 120; data.initialMargin = '67'; risk.inspectNative();
+  at = 110; data.initialMargin = '60'; risk.inspectNative();
+  assert.equal(messages.length, 1);
+  at = 130; risk.inspectNative();
+  assert.match(messages.at(-1)!, /持仓风险恢复/);
+});
+
 test('CrossEx 无页面时按全户告警，换绑中丢弃旧读取，持仓不全不判空，通知异常下轮重试', async () => {
   let now = 200_000, binding = 'a', throws = true;
   const messages: string[] = [];
   const snapshot: MarginSnapshot = { at: now, equity: '100', initialMargin: '0', maintenanceMargin: '60',
     positions: { GATE_FUTURE_ETH_USDT: { qty: '1', markPrice: '100', liqPrice: '91' } } };
-  const risk = createDeskRisk({ now: () => now, native: () => ({ accounts: [], identities: [] }),
+  const risk = createDeskRisk({ now: () => now, native: () => [],
     cross: { riskBinding: () => binding, marginSnapshot: async () => snapshot },
     send(t, c) { if (throws) throw Error(); assert.equal(c, 'crossex-margin'); messages.push(t); } });
   const pending = risk.inspectCross();
@@ -81,4 +99,66 @@ test('CrossEx 无页面时按全户告警，换绑中丢弃旧读取，持仓不
   snapshot.at = ++now;
   await risk.inspectCross();
   assert.match(messages.at(-1)!, /持仓风险恢复.*ETH/);
+});
+
+test('已实报初始占用缺项时估算值不解除，补齐实报才恢复', () => {
+  let now = 1_000_000;
+  const messages: string[] = [];
+  const balance = { equity: '100', initialMargin: '90' as string | null, maintMargin: '1', available: '95', currency: 'USDT' };
+  const risk = createDeskRisk({ now: () => now, native: () => [{ identity: 'a', account: {
+    venue: 'bitget', accountId: '***1', balance: { receivedAt: now, data: balance }, positions: { receivedAt: now, data: [] },
+  } as unknown as NativeAccountPortfolioView }], send(t) { messages.push(t); } });
+  risk.inspectNative();
+  balance.initialMargin = null;
+  now++; risk.inspectNative();
+  now += 45_000; risk.inspectNative();
+  assert.deepEqual(messages.map(t => t.slice(0, t.indexOf('】'))), ['【持仓高危', '【风险数据失效']);
+  balance.initialMargin = '65';
+  now++; risk.inspectNative();
+  assert.match(messages.at(-1)!, /持仓风险恢复/);
+});
+
+test('同合约同向全仓和逐仓分开，浮点边界 10% 提醒和 5% 高危', () => {
+  for (const reverse of [true, false]) {
+    let now = 100_000;
+    const messages: string[] = [];
+    const legs = ['cross', 'isolated'].map(mode => ({ symbol: 'X', marginMode: mode, side: 'long',
+      markPrice: '0.1', liquidationPrice: mode === 'cross' ? '0.09' : '0.095' }));
+    if (reverse) legs.reverse();
+    const risk = createDeskRisk({ now: () => now, native: () => [{ identity: 'a', account: {
+      venue: 'okx', accountId: '***', balance: { data: null }, positions: { receivedAt: now, data: legs },
+    } as unknown as NativeAccountPortfolioView }], send(t) { messages.push(t); } });
+    risk.inspectNative();
+    assert.ok(messages.some(t => /持仓预警.*全仓/.test(t)));
+    assert.ok(messages.some(t => /持仓高危.*逐仓/.test(t)));
+    legs.splice(legs.findIndex(l => l.marginMode === 'cross'), 1);
+    now++; risk.inspectNative();
+    assert.equal(messages.length, 3);
+    assert.match(messages.at(-1)!, /恢复.*全仓/);
+  }
+});
+
+test('持仓读取跨成交作废，已绑定账户断开时只报告失效，恢复后核清', async t => {
+  let now = 900_000, available = true, flat = false;
+  const binding: AccountBinding = { venue: 'bitget', accountId: 'test-id', accountMode: 'cross', environment: 'mainnet', credentialVersion: 1 };
+  const portfolio = createNativePortfolio({ accounts: () => available ? [binding] : [], now: () => now, connectors: [{
+    venue: 'bitget', nativePositions: async () => ({ venue: 'bitget', accountId: binding.accountId, receivedAt: now,
+      positions: flat ? [] : [{ symbol: 'X', side: 'long', markPrice: '100', liquidationPrice: '97' }] }),
+    accountBalance: async () => ({ venue: 'bitget', accountId: binding.accountId, receivedAt: now,
+      currency: 'USDT', equity: '100', initialMargin: flat ? '10' : '95', maintMargin: '4' }),
+  } as unknown as VenueConnector] });
+  t.after(portfolio.close);
+  const messages: string[] = [];
+  const risk = createDeskRisk({ now: () => now, native: () => portfolio.riskAccounts([binding]), send(t) { messages.push(t); } });
+  await portfolio.refresh(); risk.inspectNative();
+  assert.equal(messages.length, 2);
+  flat = true; now++;
+  const pending = portfolio.refresh();
+  portfolio.invalidatePositions(); await pending;
+  risk.inspectNative();
+  available = false; now += 46_000; risk.inspectNative();
+  assert.ok(messages.some(t => t.includes('数据失效')));
+  assert.ok(!messages.some(t => t.includes('恢复')));
+  available = true; now++; await portfolio.refresh(); risk.inspectNative();
+  assert.equal(messages.filter(t => t.includes('持仓风险恢复')).length, 2);
 });

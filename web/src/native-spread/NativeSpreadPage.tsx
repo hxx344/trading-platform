@@ -20,10 +20,10 @@ import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts'
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from '../shared/trade-request-client.ts';
 import { confirmPendingStop } from '../dual-leg/order-confirm.ts';
 import { StatePanel } from '../StateViews.tsx';
-import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
+import { startCoarseClock, useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { PREVIEW_EXPIRED_TITLE, previewCountdown } from '../dual-leg/dual-leg-form-shared.ts';
 import {
-  balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
+  advanceNativePortfolio, balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
   nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
@@ -1051,7 +1051,7 @@ function Ticket({
               {[25, 50, 100].map(percent => {
                 const quantity = portions.options?.find(option => option.percent === percent)?.quantity;
                 return <button key={percent} type="button" className="button secondary" disabled={!quantity}
-                  title={quantity ? `每腿 ${quantity} ${base}` : portions.issue || '不足一个共同步长'}
+                  title={quantity ? `每腿 ${quantity} ${base}` : portions.issue || '本次数量或剩余数量低于可平下限'}
                   onClick={() => {
                     if (!quantity || !portions.matched) return;
                     const closePortion = { percent, matched: portions.matched };
@@ -1062,7 +1062,7 @@ function Ticket({
                   }}>{percent}%</button>;
               })}
             </div>
-            <small className="muted">{portions.issue || `配对量 ${portions.matched} ${base}，按共同步长 ${portions.step} 向下取整。仅回填每腿${timed ? '总量' : '数量'}，仍需预览和确认。`}</small>
+            <small className="muted">{portions.issue || `配对量 ${portions.matched} ${base}，按共同步长 ${portions.step} 向下取整，最小可平量 ${portions.minimum} ${base}。仅回填每腿${timed ? '总量' : '数量'}，仍需预览和确认。`}</small>
           </div>}
           {form.increase ? <label className="execution-choice ns-span-all">首腿挂单交易所
             <select value={form.makerLeadSide ?? ''} onChange={event => {
@@ -1215,7 +1215,10 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   });
   const dialog = useDialogGuard();
   const refresh = desk.refresh;
-  const staleStatus = !desk.data || !!desk.resuming || !!desk.error || desk.status === 'offline' || desk.status === 'paused';
+  const localNow = useCoarseNow(1_000, desk.receivedAt);
+  const portfolio = useMemo(() => advanceNativePortfolio(desk.data?.portfolio ?? emptyPortfolio, desk.receivedAt, localNow),
+    [desk.data?.portfolio, desk.receivedAt, localNow]);
+  const staleStatus = !desk.data || desk.status !== 'ready' || !!desk.resuming || !!desk.error || !Number.isFinite(desk.receivedAt);
   const accepted = useCallback((id: string | null) => {
     if (id === null) setForm(prev => exitNativeIncrease(setNativeTimed(resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev), false)));
     else setForm(exitNativeIncrease);
@@ -1224,15 +1227,14 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   }, [refresh, setForm]);
 
   const triggerPrefill = useCallback((target: NativeSpreadPositionPair, action: 'increase' | 'close') => {
-    if (formLocked || !desk.data?.portfolio || nativeCloseIssue(desk.data.portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
+    if (formLocked || nativeCloseIssue(portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
     setFormSynced(prev => action === 'increase' ? prefillNativeIncrease(prev, target) : prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
-  }, [formLocked, desk.data, staleStatus, setFormSynced]);
+  }, [formLocked, portfolio, staleStatus, setFormSynced]);
 
   const rates = useNativePairRates(desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs, sessionExpired);
   if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
-  const state = desk.data, stale = staleStatus;
-  const portfolio = state.portfolio ?? emptyPortfolio;
+  const state = { ...desk.data, portfolio }, stale = staleStatus;
   const now = portfolio.now;
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;

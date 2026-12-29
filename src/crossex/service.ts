@@ -3187,6 +3187,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const binding = book.state.binding;
       if (!binding || book.state.bindingVersion !== version) return null;
       const api = clientFactory(connected(), undefined, undefined, binding.uid);
+      if ((api.readBackoff?.() ?? 0) > 0) return null;
       const snapshot = await api.marginSnapshot?.();
       assertActive();
       if (!snapshot || book.state.bindingVersion !== version || book.state.binding?.uid !== binding.uid) return null;

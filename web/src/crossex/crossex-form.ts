@@ -229,7 +229,7 @@ for (const message of [
   '执行账本已由其他实例接手', '未找到待更新的命令记录', '委托证据尚未落盘，暂停变更',
   '接管时账户已变化，停止核对', '服务正在停止，禁止追加委托',
   '请重新核对 CrossEx 专用凭据，连接已失效',
-  'CrossEx 请求失败，请核对账户、权限与网络', 'CrossEx 读取超时或连接异常', 'CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单',
+  'CrossEx 请求失败，请核对账户、权限与网络', '全户巡检等待限频结束', 'CrossEx 读取超时或连接异常', 'CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单',
   'CrossEx 查询失败，请检查账户与权限', 'CrossEx 未能明确核实委托状态', 'CrossEx 挂单与终态矛盾', 'CrossEx 返回数据缺失或异常，无法确认结果',
   '已结清委托仍滞留在 CrossEx 挂单列表，请核对挂单与持仓',
   '请先停止计划并查清全部在途委托', '两次空仓现场间隔不足',
@@ -481,6 +481,7 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
     ? error.message + hint : null;
 }
 export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
+  closeBasis?: { pct: 25 | 50 | 100; fingerprint: string };
   addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & {
     uid: string; jobId?: string; restored: boolean;
     // 跨组时先等目标组快照。null 表示首次快照就没有交易所持仓标识。
@@ -823,6 +824,12 @@ export function ownershipError(state: State, plan: Pick<Plan, 'short' | 'pair' |
   }
   if (!base || new Decimal(plan.qty).gt(base)) return '超出本模块可平股数';
   return null;
+}
+
+export function closeFingerprint(state: State, pair: PairConfig) {
+  const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  return JSON.stringify([pairKey(pair), state.account?.uid, state.bindingVersion, state.revision, state.job?.id,
+    owned[pair.legA.symbol], owned[pair.legB.symbol]]);
 }
 
 // 快捷比例只填主腿计划。名义组合平仓按两腿实际归属比例折回对冲腿，不能用当前标记价反算。

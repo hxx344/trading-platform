@@ -32,7 +32,7 @@ function details() {
     venueSymbol: symbol, settleAsset: 'USDT', bound: true, quoteTime: Date.now(), quoteSource: '模拟盘口',
     mid: i ? '60060.5' : '59999.5', markPrice: '60000', bidAskDiff: '1', bidAskPct: 0.0017, bidAskBps: 0.17,
     funding: { intervalHours: 8, rate: null, rate8h: null, annualized: null, nextAt: null },
-    spec: { contractSize: '1', quantityStep: '0.001' }, warnings: [], impacts: [],
+    spec: { contractSize: '1', quantityStep: '0.001', minQuantity: '0.001' }, warnings: [], impacts: [],
     topBids: [{ price: books[i].bid, quantity: '1' }], topAsks: [{ price: books[i].ask, quantity: '1' }],
     bidDepth5Usd: null, askDepth5Usd: null, bidDepth10Usd: null, askDepth10Usd: null,
   });
@@ -516,14 +516,12 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
   const page = await openPage(t, browser, site, viewport);
   await freeze(page, new Date(now).toISOString());
-  let expiredPortfolio = false;
+  let portfolioAge = 0;
   await page.route('**/api/native-spread/state', route => {
     const current = portfolio('0.05', []);
     current.pairs[0].adlStatus = 'monitoring';
-    if (expiredPortfolio) {
-      current.accounts[0].positions.receivedAt -= 60_000;
-      current.accounts[0].balance.receivedAt -= 60_000;
-    }
+    current.accounts[0].positions.receivedAt -= portfolioAge;
+    current.accounts[0].balance.receivedAt -= portfolioAge;
     return json(route, { venues, rules: [], portfolio: current, jobs: [], transport: 'live', error: null });
   });
   await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
@@ -576,7 +574,7 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
 
   const portion = percent => page.getByRole('group', { name: '按可平配对量回填' }).getByRole('button', { name: percent, exact: true });
   const writes = [];
-  page.on('request', request => { if (request.method() === 'POST') writes.push(new URL(request.url()).pathname); });
+  page.on('request', request => { if (request.method() === 'POST' && new URL(request.url()).pathname !== '/api/monitor/perpetual/scanner-data') writes.push(new URL(request.url()).pathname); });
   for (const [percent, quantity] of [['25%', '0.012'], ['50%', '0.025'], ['100%', '0.05']]) {
     await portion(percent).click();
     assert.equal(await page.getByLabel('每腿数量（BTC）').inputValue(), quantity);
@@ -586,17 +584,46 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   await page.setViewportSize(mobile);
   await layout(page, '390-close-portions');
   await page.setViewportSize(viewport);
-  expiredPortfolio = true;
+  portfolioAge = 60_000;
   await page.clock.fastForward(3_100);
   await pairTable.getByText(/距强平待核/).waitFor();
   assert.ok(await portion('50%').isDisabled());
   assert.ok(await prefillBtn.isDisabled());
   assert.ok(await page.getByRole('button', { name: '预览双腿委托' }).isDisabled());
   assert.match(await assets.innerText(), /保证金占用率与权益缺口待核/);
-  expiredPortfolio = false;
+  portfolioAge = 0;
   await page.clock.fastForward(3_100);
   await pairTable.getByText(/距强平 5.00%/).waitFor();
   await portion('50%').click();
+
+  const checkBlocked = async () => {
+    await pairTable.getByText(/距强平待核/).first().waitFor();
+    assert.ok(await portion('50%').isDisabled());
+    assert.ok(await prefillBtn.isDisabled());
+    assert.ok(await page.getByRole('button', { name: '预览双腿委托' }).isDisabled());
+    assert.match(await assets.innerText(), /保证金占用率与权益缺口待核/);
+    assert.doesNotMatch(await page.locator('.native-overview').innerText(), /已核对双边实时持仓/);
+  };
+  await page.context().setOffline(true);
+  await checkBlocked();
+  const resume = await nextRequest(page, '**/api/native-spread/state');
+  await page.context().setOffline(false);
+  const pending = await resume.taken;
+  await page.locator('#native-details').getByText('每 5 秒更新').waitFor();
+  await checkBlocked(); // 已重新联网，状态请求还在 loading，旧快照不能恢复为实时。
+  portfolioAge = 35_000;
+  await pending.fallback();
+  await pairTable.getByText(/距强平 5.00%/).waitFor();
+  const poll = await nextRequest(page, '**/api/native-spread/state');
+  await page.clock.fastForward(3_100);
+  const stalled = await poll.taken;
+  await page.clock.fastForward(3_000); // 普通轮询仍在等待，旧仓位已经超过 40 秒。
+  await checkBlocked();
+  portfolioAge = 0;
+  await stalled.fallback();
+  await pairTable.getByText(/距强平 5.00%/).waitFor();
+  await portion('50%').click();
+  assert.deepEqual(writes, []);
 
   // P1-3：预览 1s 倒计时、<=5s 琥珀色告警与过期禁用 title
   await page.getByRole('button', { name: '预览双腿委托' }).click();

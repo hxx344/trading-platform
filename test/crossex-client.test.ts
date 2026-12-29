@@ -3250,3 +3250,22 @@ test('CrossEx ADL 极速客户端：adlOrders 按合约并发与二分分页、�
     assert.equal(seenUrls.some(u => u.includes('open_capacity') || u.includes('fundingInfo') || u.includes('order_book')), false);
   }
 });
+
+test('CrossEx 巡检遵守同 key 限频，退避期结束才重读', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let calls = 0, limited = true;
+  const api = () => createClient({ key: 'risk-read-budget', secret: 's' }, async url => {
+    calls++;
+    return limited ? new Response('', { status: 429, headers: { 'retry-after': '30' } }) :
+      Response.json(String(url).endsWith('/accounts') ? account : []);
+  }, undefined, '19');
+  await assert.rejects(api().marginSnapshot!());
+  assert.equal(calls, 2);
+  limited = false;
+  t.mock.timers.tick(15_000);
+  await assert.rejects(api().marginSnapshot!(), /限频/);
+  assert.equal(calls, 2);
+  t.mock.timers.tick(15_001);
+  assert.equal((await api().marginSnapshot!()).equity, account.margin_balance);
+  assert.equal(calls, 4);
+});

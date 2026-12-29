@@ -16,7 +16,9 @@ const causes = {
   journal: '在途任务的执行记录暂时无法核对',
 };
 type Cause = keyof typeof causes;
-export type RuleAlertState = { reviewed: true } | { since: number; cause: Cause; reported: boolean; requiresPreview: boolean };
+export type RuleAlertState = { reviewed: true } | {
+  since: number; cause: Cause; reported: boolean; requiresPreview: boolean; requiresFunding?: boolean;
+};
 export interface RuleChecks { funding: boolean; preview: boolean }
 
 export function ruleBlockCause(code: string): Cause | undefined {
@@ -108,6 +110,7 @@ export function observeRule(db: DatabaseSync, fence: Fence, rule: Rule, now: () 
   if (!review && !prior && !cause) return;
   try {
     const at = now();
+    const priorFunding = prior?.requiresFunding ?? (prior?.cause === 'funding');
     let next: RuleAlertState | undefined;
     let event: Record<string, unknown> | undefined;
     if (review) {
@@ -115,13 +118,17 @@ export function observeRule(db: DatabaseSync, fence: Fence, rule: Rule, now: () 
       event = { kind: 'review' };
     } else if (cause) {
       const since = prior?.since ?? at;
-      const reported = at - since >= blockedMs;
-      if (prior && (prior.reported || !reported)) return;
-      next = { since, cause, reported, requiresPreview: cause === 'conflict' || !!checks?.preview };
-      if (reported) event = { kind: 'blocked', since, cause };
+      // Deduplicate the notification, not the evidence required to clear it.
+      // A later failed quote read must not erase an earlier account conflict.
+      const reported = prior?.reported || at - since >= blockedMs;
+      const requiresPreview = prior?.requiresPreview || cause === 'conflict' || !!checks?.preview;
+      const requiresFunding = priorFunding || cause === 'funding';
+      if (prior && prior.reported === reported && prior.requiresPreview === requiresPreview && priorFunding === requiresFunding) return;
+      next = { since, cause, reported, requiresPreview, requiresFunding };
+      if (reported && !prior?.reported) event = { kind: 'blocked', since, cause };
     } else if (prior?.reported) {
       // Waiting for a spread does not recheck a previous account conflict or limit.
-      if ((prior.requiresPreview && rule.phase !== 'working') || (prior.cause === 'funding' && !checks?.funding)) return;
+      if ((prior.requiresPreview && rule.phase !== 'working') || (priorFunding && !checks?.funding)) return;
       event = { kind: 'recovered', since: prior.since, cause: prior.cause };
     }
     fence(() => {

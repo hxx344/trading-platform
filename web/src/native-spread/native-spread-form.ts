@@ -544,6 +544,12 @@ export function exitNativeIncrease(form: NativeForm): NativeForm {
   return { ...base, quantity: '' };
 }
 
+// 交易所快照按服务端时间判龄，浏览器只提供自收到本次状态起的增量。
+export function advanceNativePortfolio(portfolio: NativePortfolioView, receivedAt: number | null, localNow: number): NativePortfolioView {
+  const elapsed = receivedAt === null ? NaN : Math.max(0, localNow - receivedAt);
+  return { ...portfolio, now: portfolio.now + elapsed };
+}
+
 export function nativeLegLive(portfolio: NativePortfolioView, leg: { venue: Venue; accountId: string; accountMode: string }, stale: boolean) {
   const accounts = portfolio.accounts.filter(account => account.venue === leg.venue);
   const account = accounts[0];
@@ -578,27 +584,36 @@ export function nativeClosePortions(form: NativePair, portfolio: NativePortfolio
   }
   try {
     const scale = units('1');
-    const step = (side: 'long' | 'short') => {
-      const leg = pair[side], detail = details[side], { quantityStep, contractSize } = detail.spec;
+    const limits = (side: 'long' | 'short') => {
+      const leg = pair[side], detail = details[side], { quantityStep, contractSize, minQuantity } = detail.spec;
       if (!detail.bound || detail.side !== side || detail.venue !== leg.venue || detail.venue !== pair[`${side}Venue`]
         || detail.venueSymbol !== leg.venueSymbol || !quantityStep || !contractSize || cmp(contractSize, leg.contractSize) !== 0
-        || units(quantityStep) <= 0n || units(contractSize) <= 0n) return 0n;
-      if (leg.venue === 'gate') return units(quantityStep) === units(contractSize) ? units(quantityStep) : 0n;
-      const product = units(quantityStep) * units(contractSize);
-      return product % scale ? 0n : product / scale;
+        || units(quantityStep) <= 0n || units(contractSize) <= 0n) return null;
+      if (leg.venue === 'gate' && cmp(quantityStep, contractSize) !== 0) return null;
+      // Gate 的最小量、步长已换算成基础币。其余场所都按合约面值换算。
+      const size = leg.venue === 'gate' ? scale : units(contractSize);
+      const product = units(quantityStep) * size;
+      const minimum = units(minQuantity ?? quantityStep) * size;
+      if (product % scale || minimum < 0n) return null;
+      return { step: product / scale, minimum: (minimum + scale - 1n) / scale, total: units(leg.totalQuantity) };
     };
-    const long = step('long'), short = step('short');
-    if (!long || !short) return { issue: '两腿合约或数量步长待核' };
-    let a = long, b = short;
+    const long = limits('long'), short = limits('short');
+    if (!long || !short) return { issue: '两腿合约或数量限制待核' };
+    let a = long.step, b = short.step;
     while (b) [a, b] = [b, a % b];
-    const grid = long / a * short;
+    const grid = long.step / a * short.step;
+    const rawMin = long.minimum > short.minimum ? long.minimum : short.minimum;
+    const minimum = rawMin <= grid ? grid : (rawMin + grid - 1n) / grid * grid;
     const matched = units(pair.matchedQuantity);
     const options = [25, 50, 100].map(percent => {
       const quantity = matched * BigInt(percent) / 100n / grid * grid;
-      return { percent, quantity: quantity > 0n ? fromUnits(quantity) : null };
+      const remainder = matched - quantity;
+      const tooSmall = quantity < minimum || (remainder > 0n && remainder < minimum)
+        || [long, short].some(leg => leg.total > quantity && leg.total - quantity < leg.minimum);
+      return { percent, quantity: tooSmall ? null : fromUnits(quantity) };
     });
-    return { issue: '', matched: pair.matchedQuantity, step: fromUnits(grid), options };
-  } catch { return { issue: '两腿合约或数量步长无效' }; }
+    return { issue: '', matched: pair.matchedQuantity, step: fromUnits(grid), minimum: fromUnits(minimum), options };
+  } catch { return { issue: '两腿合约或数量限制无效' }; }
 }
 
 export function prefillNativeClose(

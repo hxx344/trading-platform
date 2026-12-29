@@ -2,13 +2,13 @@ import type { RunContext } from '../executor-module.ts';
 import { distance, marginRisk, type MarginNumbers, type RiskLevel } from '../dual-leg/margin-risk.ts';
 import type { NativeAccountPortfolioView } from '../dual-leg/native-portfolio.ts';
 import type { MarginSnapshot } from '../crossex/types.ts';
-import { VENUE_NAMES, type Venue } from '../contracts.ts';
+import { VENUE_NAMES } from '../contracts.ts';
 
 type Category = 'native-margin' | 'crossex-margin';
-type Alarm = { level: RiskLevel; sent: number; seen: number; invalidSince?: number; stale?: boolean; title: string };
-type Leg = { symbol: string; markPrice?: string | null; liquidationPrice?: string | null; side: 'long' | 'short' };
+type Alarm = { measured?: boolean; level: RiskLevel; sent: number; seen: number; invalidSince?: number; stale?: boolean; title: string };
+type Leg = { symbol: string; marginMode?: 'cross' | 'isolated' | null; markPrice?: string | null; liquidationPrice?: string | null; side: 'long' | 'short' };
 type Source = {
-  native(): { accounts: NativeAccountPortfolioView[]; identities: { venue: Venue; identity: string }[] };
+  native(): { identity: string; account: NativeAccountPortfolioView }[];
   cross?: { riskBinding(): string | null; marginSnapshot(version: string): Promise<MarginSnapshot | null> };
   send(text: string, category: Category): void;
   now?: () => number;
@@ -39,11 +39,11 @@ export function createDeskRisk({ native, cross, send, now = Date.now }: Source) 
       }
       return;
     }
-    if (at <= item.seen) return;
+    if (at <= item.seen || (item.invalidSince !== undefined && at < item.invalidSince)) return;
     if (item.stale && !tell('风险数据恢复', detail)) return;
     item.stale = false;
     delete item.invalidSince;
-    if (level === 'normal' && item.level !== 'normal' && !recovered) return;
+    if (level === 'normal' && item.level !== 'normal' && !recovered) { item.seen = at; return; }
     if (level !== item.level || (level !== 'normal' && time - item.sent >= reminder)) {
       if (!tell(level === 'danger' ? '持仓高危' : level === 'warn' ? '持仓预警' : '持仓风险恢复', detail)) return;
       item.level = level;
@@ -61,9 +61,15 @@ export function createDeskRisk({ native, cross, send, now = Date.now }: Source) 
       ['im', '初始保证金', m?.im, 70, 85, 65], ['mm', '维持保证金', m?.mm, 55, 75, 50],
     ] as const) {
       const key = id + '/' + name;
+      // Once actual IM is seen, a balance-derived estimate cannot replace it.
+      if (name === 'im' && m.estimated && states.get(key)?.measured) {
+        record(category, key, title + ' · 实报初始保证金', at, null);
+        continue;
+      }
       if (v == null && !states.has(key)) continue;
       record(category, key, title + ' · ' + label, at, v == null ? null : v >= high ? 'danger' : v >= warn ? 'warn' : 'normal',
         v != null && v <= clear, m?.text);
+      if (name === 'im' && !m.estimated && v != null) states.get(key)!.measured = true;
     }
   }
   function positions(category: Category, id: string, title: string, at: number | null, legs: Leg[] | null) {
@@ -73,11 +79,12 @@ export function createDeskRisk({ native, cross, send, now = Date.now }: Source) 
     const prefix = id + '/leg/';
     const present = new Set<string>();
     for (const leg of legs) {
-      const key = prefix + leg.symbol + '/' + leg.side;
+      const key = prefix + JSON.stringify([leg.symbol, leg.side, leg.marginMode ?? null]);
       present.add(key);
       const d = distance(leg.markPrice, leg.liquidationPrice, leg.side);
       if (d === null && !states.has(key)) continue; // not disclosed by every venue
-      const name = title + ' · ' + safe(leg.symbol) + (leg.side === 'short' ? ' 空腿' : ' 多腿');
+      const name = title + ' · ' + safe(leg.symbol) + (leg.side === 'short' ? ' 空腿' : ' 多腿') +
+        (leg.marginMode === 'isolated' ? ' · 逐仓' : leg.marginMode === 'cross' ? ' · 全仓' : '');
       record(category, key, name, at, d === null ? null : d <= 5 ? 'danger' : d <= 10 ? 'warn' : 'normal',
         d !== null && d >= 12, d === null ? '' : '距强平参考价 ' + d.toFixed(2) + '% · 标记价 ' + leg.markPrice + ' · 强平参考价 ' + leg.liquidationPrice);
     }
@@ -88,11 +95,9 @@ export function createDeskRisk({ native, cross, send, now = Date.now }: Source) 
     }
   }
   function inspectNative() {
-    const { accounts, identities } = native();
+    const accounts = native();
     const ids = new Set<string>();
-    for (const { venue, accountId, balance, positions: pos } of accounts) {
-      const identity = identities.find(i => i.venue === venue)?.identity;
-      if (!identity) continue;
+    for (const { identity, account: { venue, accountId, balance, positions: pos } } of accounts) {
       const id = 'n/' + JSON.stringify([venue, identity]);
       ids.add(id);
       const title = '原生跨所 · ' + VENUE_NAMES[venue] + ' ' + safe(accountId);

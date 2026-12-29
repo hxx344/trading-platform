@@ -157,11 +157,13 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByLabel('每腿参考金额').fill('100');
   await sliceInput.fill('500');
   await ticket.getByText(/当前每批上限折算每腿 10 股 KORU（已按总量封顶，等效单次）。/).waitFor();
+  let otherTerminal = false;
   const stateGlob = '**/api/crossex/state?*';
   await page.route(stateGlob, async route => {
     const resp = await route.fetch();
     const json = await resp.json();
     json.job = null;
+    if (otherTerminal) json.revision++;
     json.owned = { GATE: '200', BINANCE: '-200', OKX: '0' };
     json.ownedPair = json.activePair;
     json.account.positions = json.owned;
@@ -197,6 +199,11 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
     assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '100');
     assert.deepEqual(writes, []);
     await layout(page, '390-close-percent');
+    otherTerminal = true;
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.getByText(/请重新选择平仓比例或手填数量/).first().waitFor();
+    assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '');
+    assert.deepEqual(writes, []);
   } finally {
     await page.unroute(stateGlob);
   }

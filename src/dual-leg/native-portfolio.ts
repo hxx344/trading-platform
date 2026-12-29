@@ -619,6 +619,9 @@ export function createNativePortfolio({
   let readAt: number | null = null;
   let lastFinishedAt = -Infinity;
   let generation = 0, readGeneration = -1, readStartedAt = -Infinity;
+  // Per-account completed reads only. During a refresh a slot can already hold one
+  // new response and one old response. Never use that mixture as risk evidence.
+  const completed = new WeakMap<AccountSlotState, Pick<AccountSlotState, 'positions' | 'balance'>>();
   function invalidatePositions() { generation++; }
   let inFlight: Promise<void> | null = null;
 
@@ -695,6 +698,9 @@ export function createNativePortfolio({
       if (!lifecycle.signal.aborted) {
         const finished = now();
         readGeneration = started;
+        if (started === generation) {
+          for (const slot of targets) completed.set(slot, { positions: slot.positions, balance: slot.balance });
+        }
         readStartedAt = startedAt;
         readAt = finished;
         lastFinishedAt = finished;
@@ -702,6 +708,20 @@ export function createNativePortfolio({
     })().finally(() => { if (inFlight === run) inFlight = null; });
     inFlight = run;
     await run;
+  }
+
+  function riskAccounts(bound: readonly AccountBinding[]) {
+    syncSlots();
+    return bound.map(binding => {
+      const identity = slotKey(binding);
+      const slot = slots.get(identity);
+      const last = slot && generation === readGeneration ? completed.get(slot) : undefined;
+      return { identity, account: {
+        venue: binding.venue, accountId: maskAccountId(binding.accountId), accountMode: binding.accountMode,
+        balance: last?.balance ?? emptySlot<NativeBalanceView>(),
+        positions: last?.positions ?? emptySlot<NativePositionRow[]>(),
+      } };
+    });
   }
 
   function accountsSnapshot(): NativePortfolioAccountsSnapshot {
@@ -732,5 +752,5 @@ export function createNativePortfolio({
     slots.clear();
   }
 
-  return { refresh, accountsSnapshot, view, boundPositions, invalidatePositions, close };
+  return { refresh, accountsSnapshot, view, boundPositions, riskAccounts, invalidatePositions, close };
 }

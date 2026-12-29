@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
+  advanceNativePortfolio, balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath, nativeClosePortions, nativeCloseIssue, nativeFundingSummary,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prefillNativeIncrease, exitNativeIncrease, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
@@ -628,14 +628,36 @@ test('平仓比例只用已核对的配对量，按两腿基础币步长的最�
   pair.adlStatus = 'monitoring';
   const details = {
     ...form, fetchedAt: NOW,
-    long: { side: 'long', venue: 'gate', venueSymbol: 'BTC_USDT', bound: true, spec: { contractSize: '0.002', quantityStep: '0.002' } },
-    short: { side: 'short', venue: 'okx', venueSymbol: 'BTC-USDT-SWAP', bound: true, spec: { contractSize: '0.01', quantityStep: '0.3' } },
+    long: { side: 'long', venue: 'gate', venueSymbol: 'BTC_USDT', bound: true, spec: { contractSize: '0.002', quantityStep: '0.002', minQuantity: '0.002' } },
+    short: { side: 'short', venue: 'okx', venueSymbol: 'BTC-USDT-SWAP', bound: true, spec: { contractSize: '0.01', quantityStep: '0.3', minQuantity: '0.3' } },
   };
   const calculate = (d = details, stale = false) => nativeClosePortions(form, portfolio, d, stale);
   const portions = calculate();
   assert.equal(portions.step, '0.006');
   assert.equal(portions.matched, '0.057');
-  assert.deepEqual(portions.options.map(item => item.quantity), ['0.012', '0.024', '0.054']);
+  assert.deepEqual(portions.options.map(item => item.quantity), ['0.012', '0.024', null], '100% 向下取整将只剩 0.003，无法再平一个共同步长');
+  const limits = (gate, okx) => calculate({
+    ...details, long: { ...details.long, spec: { ...details.long.spec, minQuantity: gate } },
+    short: { ...details.short, spec: { ...details.short.spec, minQuantity: okx } },
+  });
+  assert.equal(limits('0.014', '0.3').minimum, '0.018', 'Gate 最小量已经是基础币');
+  assert.equal(limits('0.002', '1.5').minimum, '0.018', 'OKX 按合约面值换算再对齐共同步长');
+  assert.deepEqual(limits('0.002', '1.5').options.map(item => item.quantity), [null, '0.024', null]);
+  assert.equal(limits('invalid', '0.3').options, undefined);
+  const aligned = { ...pair, matchedQuantity: '0.054', short: { ...pair.short, totalQuantity: '0.054' } };
+  const full = nativeClosePortions(form, { ...portfolio, pairs: [aligned] }, details, false);
+  assert.equal(full.options.at(-1).quantity, '0.054', '完整平仓后无余量');
+  const nearEnd = { ...aligned, long: { ...pair.long, totalQuantity: '0.056' } };
+  const constrained = { ...details, long: { ...details.long, spec: { ...details.long.spec, minQuantity: '0.004' } } };
+  assert.equal(nativeClosePortions(form, { ...portfolio, pairs: [nearEnd] }, constrained, false).options.at(-1).quantity, null,
+    '平掉配对量会使多腿的未配平量小于交易所最小量');
+  const moved = advanceNativePortfolio(portfolio, 1_000, 41_001);
+  assert.equal(moved.now, NOW + 40_001, '仅使用客户端经过时间，不依赖本机与服务端绝对时钟对齐');
+  assert.match(nativeCloseIssue(moved, pair, false), /过期/);
+  assert.match(nativeClosePortions(form, moved, details, false).issue, /过期/);
+  assert.match(nativeCloseIssue(advanceNativePortfolio(portfolio, null, 1_000), pair, false), /过期/);
+  assert.equal(advanceNativePortfolio(portfolio, 1_000, 900).now, NOW);
+  assert.equal(portfolio.now, NOW, '原始服务端时间保持不变');
   const ticket = makeNativeTicket({ ...form, quantity: '0.012', closePortion: { matched: '0.057', percent: 25 } });
   assert.equal(ticket.quantity, '0.012');
   assert.equal(ticket.action, 'close');

@@ -1,3 +1,4 @@
+import Decimal from '../vendor/decimal.mjs';
 import type { NativeBalanceView } from './native-portfolio.ts';
 
 type Value = string | number | null | undefined;
@@ -9,7 +10,8 @@ const pct = (x: number | null) => x === null ? '待核' : x.toFixed(2) + '%';
 export function distance(mark: Value, liquidation: Value, side: Side) {
   const m = number(mark), l = number(liquidation);
   if (m === null || l === null || m <= 0 || l <= 0) return null;
-  return 100 * (side === 'long' ? m - l : l - m) / m;
+  return new Decimal(side === 'long' ? mark! : liquidation!).minus(side === 'long' ? liquidation! : mark!)
+    .times(100).div(mark!).toNumber();
 }
 
 export function distanceText(mark: Value, liquidation: Value, side: Side) {
@@ -33,11 +35,12 @@ export function marginRisk(input: MarginNumbers) {
     if (margin === null || margin < 0 || eq === null) return null;
     if (margin === 0) return 0;
     const rate = number(reciprocal);
-    return Math.max(eq > 0 ? margin * 100 / eq : 100, rate === null ? 0 : rate > 0 ? 100 / rate : 100);
+    return Math.max(eq > 0 ? new Decimal(margin).times(100).div(eq).toNumber() : 100,
+      rate === null ? 0 : rate > 0 ? new Decimal(100).div(rate).toNumber() : 100);
   };
   const available = number(input.available);
   const estimated = initial === null && eq !== null && available !== null;
-  const im = usage(estimated ? Math.max(0, eq - available) : initial, input.initialRate);
+  const im = usage(estimated ? Math.max(0, new Decimal(eq).minus(available).toNumber()) : initial, input.initialRate);
   const mm = usage(maintenance, input.maintenanceRate);
   const level: RiskLevel = (im ?? 0) >= 85 || (mm ?? 0) >= 75 ? 'danger'
     : (im ?? 0) >= 70 || (mm ?? 0) >= 55 ? 'warn' : 'normal';
@@ -46,7 +49,7 @@ export function marginRisk(input: MarginNumbers) {
   const text = (estimated ? '按可用额估算占用 ' : '初始占用 ') + pct(im) + ' · 维持占用 ' + pct(mm) + (gap === null
     ? ' · 权益缺口待核' : gap > 0 ? ' · 按当前仓位降至 65% / 50% 估需增加有效权益 ' +
       (Math.ceil(gap * 100) / 100).toFixed(2) + ' ' + input.currency : '');
-  return { im, mm, level, gap, text };
+  return { im, mm, level, gap, text, estimated };
 }
 
 export function nativeRiskText(balance: NativeBalanceView) {

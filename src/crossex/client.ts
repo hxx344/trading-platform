@@ -1976,6 +1976,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   const adlOrder = (row: Row) => parseAdlOrder(row, id(uid));
   return {
     async marginSnapshot() {
+      if ((this.readBackoff?.() ?? 0) > 0) throw new ReadFailure('全户巡检等待限频结束', false, true);
       check(!!uid, '缺少绑定账户');
       const at = Date.now();
       const [funds, holdings] = await Promise.allSettled([readBalance(false), readPositions(true)]);

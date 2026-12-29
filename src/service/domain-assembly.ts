@@ -635,9 +635,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
     credentialReuse,
     deskRisk: createDeskRisk({
-      native: () => executor.nativeConfigured()
-        ? { accounts: executor.nativeOverviewState().portfolio.accounts, identities: executor.nativeRiskAccounts() }
-        : { accounts: [], identities: [] },
+      native: () => executor.nativeRiskAccounts(),
       cross: crossEx, send: (text, category) => { notifier.notify(text, category); },
     }),
     gateMarginCache,

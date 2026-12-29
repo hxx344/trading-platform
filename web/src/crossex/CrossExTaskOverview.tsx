@@ -1,9 +1,9 @@
 import {
   accountPosFor, baseCoinOf, intentSymbol, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  ownedSymbolMap, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs,
+  ownedSymbolMap, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import {
-  isJobFok, isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge, type Intent, type Job, type State,
+  isJobFok, isMakerMode, isMarketOrder, MAKER_MODES, type Intent, type Job, type State,
 } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
@@ -78,7 +78,7 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
     <div className="cx-legs">
       {[pair.legA, pair.legB].map((leg, index) => {
         const isMaker = maker && makerSpec.symbol === leg.symbol;
-        const planned = !maker ? 'FOK' : isMaker ? maker : usesMarketHedge(plan) ? '市价对冲' : 'IOC 对冲';
+        const planned = !maker ? 'FOK' : isMaker ? maker : usesAnyMarketHedge(plan) ? '市价对冲' : 'IOC 对冲';
         const long = leg.side === 'LONG';
         const legBase = baseCoinOf(leg.symbol) ?? leg.symbol;
         const legUnit = sizeLabel(legBase);

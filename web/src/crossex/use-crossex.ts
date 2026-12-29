@@ -6,8 +6,8 @@ import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairCo
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing, D } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, canUseGenericMarketHedge, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, usesGenericMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -206,7 +206,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     } else if ('qty' in patch || patch.action || patch.pair || patch.short) {
       patch = { ...patch, closeBasis: undefined };
     }
-    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, exit: undefined, addition: undefined } : {}), ...patch }));
+    updateDraft(current => {
+      const next: Draft = {
+        ...current,
+        ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, exit: undefined, addition: undefined } : {}),
+        ...patch,
+      };
+      if (next.hedgeOrderType === 'market' && !canUseGenericMarketHedge(activePairOfDraft(next), next.mode, next.makerLeg)) {
+        next.hedgeOrderType = undefined;
+      }
+      return next;
+    });
   }
 
   function selectPair(nextPair: PairConfig, replacement?: Draft) {
@@ -236,6 +246,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           pair: nextPair,
           short,
           makerLeg: 'A',
+          hedgeOrderType: undefined,
           shortLeverage: short === 'BINANCE' ? '20' : '12',
           gateLeverage: '25',
           ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
@@ -246,6 +257,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         pair: nextPair, conditions: undefined, exit: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
+        hedgeOrderType: undefined,
         mode: hasLimitOnlyLeg(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
         ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
       };
@@ -291,7 +303,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
     preview.plan.action === draft.action &&
     (preview.plan.mode ?? 'fok') === draft.mode &&
-    resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ? preview : null;
+    resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') &&
+    (preview.plan.hedgeOrderType ?? 'ioc') === (draft.hedgeOrderType === 'market' && canUseGenericMarketHedge(activePair, draft.mode, draft.makerLeg) ? 'market' : 'ioc') ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
     && (!balancePreview?.pair || samePair(balancePreview.pair, activePair))
     ? balancePreview : null;
@@ -502,7 +515,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
             ? '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单并对冲。Gate 成交后 Binance 立即发送市价对冲（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
             : '盘口变化时批内自动撤单核实并追价重挂，单批可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
           : koreaPair(planPair) ? '部分成交后撤余单，按原号核清后限价 IOC 对冲，未足额可能留下残腿。'
-          : '单笔挂单最长 45 秒，超时或停止时撤余核单。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
+          : usesGenericMarketHedge(plan)
+            ? '单笔挂单最长 45 秒，超时或停止时撤余核单。首腿成交后对冲腿立即发送市价单（无保护限价），成交价随盘口波动；未足额成交、深度不足或零头不足起订时，可能留下单腿敞口。'
+            : '单笔挂单最长 45 秒，超时或停止时撤余核单。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
       plan.exit ? '关闭页面不会停止条件退出。到期不发新批次。' : '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
@@ -966,7 +981,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         const fresh = resumeScope(current.state, current.serverNow());
         if (tradeInvalid() || current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
             resume.remaining !== fresh.remaining || resume.revision !== fresh.revision ||
-            resume.mode !== fresh.mode || resume.makerLeg !== fresh.makerLeg) {
+            resume.mode !== fresh.mode || resume.makerLeg !== fresh.makerLeg ||
+            resume.hedgeOrderType !== fresh.hedgeOrderType) {
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }

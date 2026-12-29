@@ -4,7 +4,7 @@ import { validAsterQuote } from './aster-rules.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
-import { hasLimitOnlyLeg, limitOnlyVenue, makerSpreadNeedsFx, requiresSpreadValuation, MISSING_SPREAD_FX, pairModeIssue, koreaPair } from './pair.ts';
+import { hasLimitOnlyLeg, limitOnlyVenue, makerSpreadNeedsFx, requiresSpreadValuation, MISSING_SPREAD_FX, pairModeIssue, koreaPair, usesGenericMarketHedge } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
@@ -96,6 +96,43 @@ export function requiredMarginForGenericLeg(params: {
   const posIM = mark.times(new D(1).div(params.leverage).plus(RESERVE_RATE));
   const fee = order.times(D.max(RESERVE_RATE, new D(params.feeBps).div(10_000)));
   const loss = D.max(0, params.side === 'BUY' ? order.minus(mark) : mark.minus(order));
+  return D.max(orderIM, D.max(posIM, additionalMM).plus(fee)).plus(loss);
+}
+
+/** 通用市价对冲腿保证金估算（BUY/SELL 对称支持：高价侧计入 IM/费用，低价或超买侧叠加滑点浮亏缓冲）。 */
+export function requiredMarginForGenericMarketLeg(params: {
+  side: 'BUY' | 'SELL';
+  markUsd: Decimal;
+  bestUsd: Decimal;
+  refUsd: Decimal;
+  shares: Decimal;
+  held: Decimal;
+  leverage: Decimal;
+  tiers: readonly Tier[];
+  feeBps: string;
+  slippageBps: string;
+}): Decimal | null {
+  if (!params.tiers.length || !params.leverage.gt(0) || params.shares.lt(0) || params.held.lt(0)) return null;
+  const prior = params.held.times(params.markUsd);
+  const mark = params.shares.times(params.markUsd);
+  const total = prior.plus(mark);
+  const prevTier = pickTierForNotional(params.tiers, prior);
+  const currTier = pickTierForNotional(params.tiers, total);
+  if (!prevTier || !currTier) return null;
+  const posMM = (val: Decimal, t: { maintenance: string; deduction: string }) =>
+    D.max(0, val.times(new D(t.maintenance).plus(RESERVE_RATE)).minus(t.deduction));
+  const additionalMM = D.max(0, posMM(total, currTier).minus(posMM(prior, prevTier)));
+  const slip = new D(params.slippageBps).div(10_000);
+  const highPxUsd = params.side === 'BUY'
+    ? D.max(params.markUsd, params.bestUsd, params.refUsd.times(new D(1).plus(slip)))
+    : D.max(params.markUsd, params.bestUsd, params.refUsd);
+  const high = params.shares.times(highPxUsd);
+  const orderIM = high.times(new D(1).div(params.leverage).plus(RESERVE_RATE.times(2)));
+  const posIM = mark.times(new D(1).div(params.leverage).plus(RESERVE_RATE));
+  const fee = high.times(D.max(RESERVE_RATE, new D(params.feeBps).div(10_000)));
+  const loss = params.side === 'BUY'
+    ? D.max(0, high.minus(mark))
+    : D.max(0, mark.minus(params.shares.times(D.max(0, params.refUsd.times(new D(1).minus(slip))))));
   return D.max(orderIM, D.max(posIM, additionalMM).plus(fee)).plus(loss);
 }
 
@@ -260,8 +297,11 @@ export function computePairPricing(
     roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
   };
 
-  const modeIssue = pairModeIssue(pair, plan.mode, plan.makerLeg, plan.dividendMandate);
+  const modeIssue = pairModeIssue(pair, plan.mode, plan.makerLeg, plan.dividendMandate, plan.hedgeOrderType);
   if (modeIssue) result.errors.push(modeIssue);
+  const marketHedge = usesGenericMarketHedge(plan);
+  const marketHedgeA = marketHedge && makerLeg === 'B';
+  const marketHedgeB = marketHedge && makerLeg === 'A';
   const unitIssue = opening && pepeOpeningIssue(pair);
   if (unitIssue) result.errors.push(unitIssue);
   if ((sizes || hasLimitOnlyLeg(pair)) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
@@ -380,8 +420,12 @@ export function computePairPricing(
   }
   preClampedMakerA = inwardPrice(qA, preClampedMakerA, sideA === 'BUY');
   preClampedMakerB = inwardPrice(qB, preClampedMakerB, sideB === 'BUY');
-  const takerMinPxA = sideA === 'BUY' ? D.min(limitA, new D(qA.ask)) : limitA;
-  const takerMinPxB = sideB === 'BUY' ? D.min(limitB, new D(qB.ask)) : limitB;
+  const takerMinPxA = marketHedgeA
+    ? D.min(new D(qA.mark), refPriceA, limitA)
+    : (sideA === 'BUY' ? D.min(limitA, new D(qA.ask)) : limitA);
+  const takerMinPxB = marketHedgeB
+    ? D.min(new D(qB.mark), refPriceB, limitB)
+    : (sideB === 'BUY' ? D.min(limitB, new D(qB.ask)) : limitB);
   const effMinPriceA = opening
     ? (makerMode && makerLeg === 'A'
       ? (preClampedMakerA.gt(0) ? D.min(refPriceA, preClampedMakerA) : refPriceA)
@@ -450,7 +494,13 @@ export function computePairPricing(
   }
   result.batches = count.toNumber();
   result.next = nextA.toFixed();
-  if (nextA.gt(qA.rule.maxLimit)) {
+  if (marketHedgeA) {
+    if (!new D(qA.rule.maxMarket).gt(0)) {
+      result.errors.push(`${labelA} 当前合约不支持市价单或缺少市价上限`);
+    } else if (nextA.gt(qA.rule.maxMarket)) {
+      result.errors.push(`${labelA} 单笔超过市价上限 ${qA.rule.maxMarket}，请调低每批数量`);
+    }
+  } else if (nextA.gt(qA.rule.maxLimit)) {
     result.errors.push(`主腿单笔超过限价上限 ${qA.rule.maxLimit}`);
   }
 
@@ -478,7 +528,13 @@ export function computePairPricing(
   if (nextB.lt(minBRaw)) {
     result.errors.push(`${labelB} 计算量 ${nextB.toFixed()} 低于最小下单量 ${minBRaw.toFixed()}，请适当增大本批金额`);
   }
-  if (nextB.gt(qB.rule.maxLimit)) {
+  if (marketHedgeB) {
+    if (!new D(qB.rule.maxMarket).gt(0)) {
+      result.errors.push(`${labelB} 当前合约不支持市价单或缺少市价上限`);
+    } else if (nextB.gt(qB.rule.maxMarket)) {
+      result.errors.push(`${labelB} 单笔超过市价上限 ${qB.rule.maxMarket}，请调低每批数量`);
+    }
+  } else if (nextB.gt(qB.rule.maxLimit)) {
     result.errors.push(`${labelB} 单笔超过限价上限 ${qB.rule.maxLimit}，请调低每批数量`);
   }
 
@@ -515,10 +571,10 @@ export function computePairPricing(
     } else {
       result.errors.push(`${labelA} 无法计算安全 Maker 挂单价`);
     }
-    result.shortLimit = limitB.toFixed();
+    result.shortLimit = marketHedgeB ? null : limitB.toFixed();
     result.shortEstimate = fillB?.last.toFixed() ?? null;
   } else if (makerMode && makerLeg === 'B') {
-    result.gateLimit = limitA.toFixed();
+    result.gateLimit = marketHedgeA ? null : limitA.toFixed();
     if (finalMakerPxB.gt(0)) {
       result.shortLimit = finalMakerPxB.toFixed();
       const finalMinB = up(minQty(qB.rule, D.min(refPriceB, finalMakerPxB), opening), qB.rule.step);
@@ -680,10 +736,16 @@ export function computePairPricing(
   const addNotB = opening ? remainingB.times(qB.mark).times(effFxB) : new D(0);
   const totalNotA = (opening ? existingA.plus(remaining) : D.max(0, existingA.minus(remaining))).times(qA.mark).times(effFxA);
   const totalNotB = (opening ? existingB.plus(remainingB) : D.max(0, existingB.minus(remainingB))).times(qB.mark).times(effFxB);
-  const limPxA = new D(result.gateLimit ?? qA.mark);
-  const limPxB = new D(result.shortLimit ?? qB.mark);
-  const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
-  const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');
+  const refPxA = fillA?.last ?? refPriceA;
+  const refPxB = fillB?.last ?? refPriceB;
+  const limPxA = marketHedgeA
+    ? D.max(qA.mark, refPriceA, refPxA)
+    : new D(result.gateLimit ?? qA.mark);
+  const limPxB = marketHedgeB
+    ? D.max(qB.mark, refPriceB, refPxB)
+    : new D(result.shortLimit ?? qB.mark);
+  const worstPxA = marketHedgeA ? limPxA : D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
+  const worstPxB = marketHedgeB ? limPxB : D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');
   const limNotA = opening ? remaining.times(limPxA).times(effFxA) : new D(0);
   const limNotB = opening ? remainingB.times(limPxB).times(effFxB) : new D(0);
 
@@ -705,16 +767,26 @@ export function computePairPricing(
     const posIM = new D(mA.positionIM).plus(mB.positionIM);
     const posMM = new D(mA.positionMM).plus(mB.positionMM);
     const needA = opening
-      ? requiredMarginForGenericLeg({
-        side: sideA, markUsd: new D(qA.mark).times(effFxA), limitUsd: limPxA.times(effFxA),
-        shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps,
-      })
+      ? (marketHedgeA
+        ? requiredMarginForGenericMarketLeg({
+          side: sideA, markUsd: new D(qA.mark).times(effFxA), bestUsd: refPriceA.times(effFxA), refUsd: refPxA.times(effFxA),
+          shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps, slippageBps: plan.slippageBps,
+        })
+        : requiredMarginForGenericLeg({
+          side: sideA, markUsd: new D(qA.mark).times(effFxA), limitUsd: limPxA.times(effFxA),
+          shares: remaining, held: existingA, leverage: new D(levA), tiers: tiersA, feeBps: plan.feeBps,
+        }))
       : new D(0);
     const needB = opening
-      ? requiredMarginForGenericLeg({
-        side: sideB, markUsd: new D(qB.mark).times(effFxB), limitUsd: limPxB.times(effFxB),
-        shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps,
-      })
+      ? (marketHedgeB
+        ? requiredMarginForGenericMarketLeg({
+          side: sideB, markUsd: new D(qB.mark).times(effFxB), bestUsd: refPriceB.times(effFxB), refUsd: refPxB.times(effFxB),
+          shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps, slippageBps: plan.slippageBps,
+        })
+        : requiredMarginForGenericLeg({
+          side: sideB, markUsd: new D(qB.mark).times(effFxB), limitUsd: limPxB.times(effFxB),
+          shares: remainingB, held: existingB, leverage: new D(levB), tiers: tiersB, feeBps: plan.feeBps,
+        }))
       : new D(0);
     const reqMargin = opening && needA && needB ? needA.plus(needB) : new D(0);
     result.orderIM = orderIM.toFixed(4);
@@ -802,7 +874,9 @@ export function pairWaitRisk(
   }
   const makerLeg = resolveMakerLeg(plan);
   const qMaker = makerLeg === 'A' ? qA : qB;
+  const qHedge = makerLeg === 'A' ? qB : qA;
   if (plan.mode === 'rpi' && qMaker.rule?.supportRpi !== true) return '挂单腿未确认支持 RPI';
+  if (usesGenericMarketHedge(plan) && !new D(qHedge.rule!.maxMarket).gt(0)) return '对冲腿不支持市价单或缺少市价上限';
   const quoteCoinA = quoteCoinOf(legA.symbol), quoteCoinB = quoteCoinOf(legB.symbol);
   const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);

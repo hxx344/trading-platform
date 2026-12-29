@@ -290,9 +290,9 @@ export function openCrossEx(options: ServiceOptions) {
 function previousOpening(job: Job | null, pair: PairConfig): Job['previousOpen'] {
   if (!job || job.plan.dividendMandate || pairKey(resolvePair(job.plan)) !== pairKey(pair)) return;
   if (job.plan.action === 'close') return job.previousOpen;
-  const { mode, makerLeg, qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend, korea } = job.plan;
+  const { mode, makerLeg, hedgeOrderType, qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend, korea } = job.plan;
   return { qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend,
-    ...(mode && { mode }), ...(makerLeg && { makerLeg }), ...(korea && { korea }) };
+    ...(mode && { mode }), ...(makerLeg && { makerLeg }), ...(hedgeOrderType === 'market' && { hedgeOrderType }), ...(korea && { korea }) };
 }
 
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
@@ -1231,7 +1231,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
           : action === 'resolve-conflict' ? ['positionVersion']
             : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
-    const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
+    const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg', 'hedgeOrderType'] : [];
     const grants = operation === 'start' ? ['restoreClose', 'continuousReprice', 'exitUntil'] :
       action === 'resume' ? ['restoreClose', 'continuousReprice'] : [];
     const maxPair = operation === 'leverage' && !!raw && typeof raw === 'object' && Object.hasOwn(raw, 'maxPair');
@@ -1261,6 +1261,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const expected = resolveMakerLeg(plan);
       if (expected === 'B' ? body.makerLeg !== 'B' : (body.makerLeg !== undefined && body.makerLeg !== 'A')) {
         throw conflict('请重新确认挂单腿');
+      }
+    };
+    const confirmHedgeOrderType = (plan: Preview['plan']) => {
+      const expected = plan.hedgeOrderType === 'market' ? 'market' : 'ioc';
+      if (expected === 'market' ? body.hedgeOrderType !== 'market' : (body.hedgeOrderType !== undefined && body.hedgeOrderType !== 'ioc')) {
+        throw conflict('请重新确认对冲方式');
       }
     };
     assertActive();
@@ -1480,6 +1486,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           requirePaused();
           confirmMode(job.plan.mode);
           confirmMakerLeg(job.plan);
+          confirmHedgeOrderType(job.plan);
           const { qty, slice, intervalSec, spreadBps, slippageBps } = body;
           // 本金来自账户回报，可能超出表单精度。只采纳本次允许编辑的五个字段。
           const parsed = parsePlan({ ...job.plan, capital: '0', qty, slice, intervalSec, spreadBps, slippageBps });
@@ -1504,7 +1511,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             : computePairPricing(quotes, plan, account, ownedSymbolMap(s.owned, s.ownedBySymbol), at, job.done);
           if (pricing.errors.length && !pricing.waitForSpread) throw conflict(pricing.errors.join('；'));
           if (plan.action === 'open') {
-            const amount = estimatePairBatchUsd(pair, pricing.next, pricing.gateLimit,
+            const amount = estimatePairBatchUsd(pair, pricing.next, pricing.gateLimit ?? pricing.shortEstimate,
               pricing.shortLimit ?? pricing.shortEstimate, fxRateForCoin(quoteCoinOf(pair.legA.symbol), account.assetPrices),
               fxRateForCoin(quoteCoinOf(pair.legB.symbol), account.assetPrices));
             guardL205Open(plan.short, amount, false, pair);
@@ -1567,6 +1574,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             throw conflict('当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理');
           }
           confirmMode(job.plan.mode);
+          confirmHedgeOrderType(job.plan);
           const account = await client().account();
           assertNotPreempted();
           requireOwned(s, account, now());
@@ -1637,6 +1645,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (resume) {
           confirmMode(job.plan.mode);
           confirmMakerLeg(job.plan);
+          confirmHedgeOrderType(job.plan);
           const pair = resolvePair(job.plan);
           const aster = hasAsterLeg(pair);
           const quotes = aster ? await market.readPair?.(pair, true) : undefined;
@@ -2072,6 +2081,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         checkDividend(item.view.plan);
         confirmMode(item.view.plan.mode);
         confirmMakerLeg(item.view.plan);
+        confirmHedgeOrderType(item.view.plan);
         connected();
         const pair = resolvePair(item.view.plan);
         requireTradingPair(pair);
@@ -2112,7 +2122,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             ? (item.view.pricing.gateLimit && fxA
               ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).times(fxA).toFixed(2))
               : null)
-            : estimatePairBatchUsd(pair, item.view.plan.slice, item.view.pricing.gateLimit, item.view.pricing.shortLimit, fxA, fxB);
+            : estimatePairBatchUsd(pair, item.view.plan.slice,
+              item.view.pricing.gateLimit ?? item.view.pricing.shortEstimate,
+              item.view.pricing.shortLimit ?? item.view.pricing.shortEstimate, fxA, fxB);
           guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair);
         }
         if (aster) {

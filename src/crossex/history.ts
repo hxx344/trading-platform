@@ -1,6 +1,6 @@
 import Decimal from '../vendor/decimal.mjs';
 import { baseCoinOf, intentSymbol, quoteCoinOf } from './pair.ts';
-import { incremental, iocBatch, isMarketOrder, makerBatch, type MakerMode, type Order, type OrderType, type Trade, type Venue } from './types.ts';
+import { incremental, iocBatch, isMarketOrder, isMarketOrderVenue, makerBatch, type MakerMode, type Order, type OrderType, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
 type Dec = InstanceType<typeof D>;
@@ -670,7 +670,8 @@ function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | 
     if (!hedgeSym || baseCoinOf(hedgeSym) !== makerBase || quoteCoinOf(hedgeSym) !== makerQuote) return true;
     if (isMarketOrder(hedgeOrder)) {
       sawMarket = true;
-      return !maker || h.venue !== 'BINANCE' || hedgeOrder?.tif !== 'IOC' || iocBatch(h.text ?? '') !== id;
+      const okVenue = isGenericBatch ? isMarketOrderVenue(h.venue) : h.venue === 'BINANCE';
+      return !maker || !okVenue || hedgeOrder?.tif !== 'IOC' || iocBatch(h.text ?? '') !== id;
     }
     const hedgeTif = hedgeOrder?.tif ?? 'FOK';
     if (hedgeTif === 'IOC') {

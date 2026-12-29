@@ -4,10 +4,10 @@ import { useDeskJump } from './desk-navigation.ts';
 import './crossex-task.css';
 import { ChevronDown, CirclePause, Info, Pause, Pencil, Play, Square } from 'lucide-react';
 import type { Job, State } from '../../../src/crossex/types.ts';
-import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
+import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES } from '../../../src/crossex/types.ts';
 import {
-  baseCoinOf, canReadOpeningHistory, formatLegShort, isLegacyExecution, isLegacyKoruPair,
-  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs,
+  baseCoinOf, canReadOpeningHistory, canUseGenericMarketHedge, formatLegShort, isLegacyExecution, isLegacyKoruPair,
+  ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { stamp } from '../labels.ts';
@@ -141,6 +141,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
       ...(isLegacyPair ? { pair: undefined, short: plan.short } : { pair, short: plan.short }),
       mode: plan.mode ?? 'fok',
       makerLeg,
+      hedgeOrderType: plan.hedgeOrderType === 'market' && canUseGenericMarketHedge(pair, plan.mode, makerLeg) ? 'market' : undefined,
       timed: plan.qty !== plan.slice,
       slice: plan.slice,
       intervalSec: String(plan.intervalSec),
@@ -155,7 +156,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
   const title = plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
     : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓';
   const statusText = recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status];
-  const mode = modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair);
+  const mode = modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair, plan.hedgeOrderType);
   const progress = taskPercent(job.done, plan.qty);
   const editPlan = () => setEditing({ key: editKey, values: pausedDraft(job) });
   const resume = paused && !plan.exit && !showResumeHedge && !draft;
@@ -240,7 +241,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           <div className="cx-two">{parameter('slice', '每批上限', unit)}{parameter('intervalSec', '批次间隔', '秒')}</div>
           <div className="cx-two">
             {spread ? parameter('spreadBps', spread.label, 'bp') : <span>最低价差不适用</span>}
-            {parameter('slippageBps', usesMarketHedge(plan) ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}
+            {parameter('slippageBps', usesAnyMarketHedge(plan) ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}
           </div>
           {spread?.hint && <small className="muted">{spread.hint}</small>}
         </fieldset>
@@ -325,7 +326,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           <span>{plan.action === 'open' ? '单腿优先补差' : '平仓补差只减仓'}</span>}
         {status === 'running' && <span className="cx-task-deadline">{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
-      {!routine && detail !== 'plan' && <div className="cx-line">每批最多 {taskQuantity(plan.slice)} {unit} · 间隔 {plan.intervalSec} 秒{spread ? ` · ${spread.label} ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
+      {!routine && detail !== 'plan' && <div className="cx-line">每批最多 {taskQuantity(plan.slice)} {unit} · 间隔 {plan.intervalSec} 秒{spread ? ` · ${spread.label} ${plan.spreadBps} bp` : ''} · {usesAnyMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
       <div className="cx-task-footer">
         {([['order', '委托详情'], ['plan', '执行参数'], ['log', '任务记录']] as const).map(([key, label]) =>
           <button type="button" key={key} aria-expanded={detail === key} onClick={() => setDetail(detail === key ? null : key)}>

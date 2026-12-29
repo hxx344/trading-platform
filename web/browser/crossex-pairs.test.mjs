@@ -735,3 +735,89 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   assert.equal(solCalls, 1);
   assert.deepEqual(writes, []);
 });
+
+test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认与不支持场所禁用，1280 / 390', async t => {
+  const { site, service, flags } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'mk-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const bybitSym = 'BYBIT_FUTURE_MAGMA_USDT';
+  const bnSym = 'BINANCE_FUTURE_MAGMA_USDT';
+  const items = [
+    { venue: 'BYBIT', symbol: bybitSym, base: 'MAGMA', quote: 'USDT', supportCross: true },
+    { venue: 'BINANCE', symbol: bnSym, base: 'MAGMA', quote: 'USDT', supportCross: true },
+  ];
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  flags.readPair = pair => {
+    const mk = ({ venue, symbol }, bid, ask) => {
+      const q = quote(venue, Date.now());
+      return {
+        ...q, symbol, bid, ask, mark: ask,
+        bids: [[bid, '50000']], asks: [[ask, '50000']],
+        rule: { ...q.rule, step: '1', min: '1', tick: '0.0001', maxLimit: '100000', maxMarket: '50000', supportCross: true },
+      };
+    };
+    return { gate: mk(pair.legA, '0.4999', '0.5001'), short: mk(pair.legB, '0.5009', '0.5011') };
+  };
+  flags.positionsBySymbol = { [bybitSym]: '0', [bnSym]: '0' };
+
+  await page.goto(`${site.origin}/#/crossex/${bybitSym}/${bnSym}`);
+  await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Binance').waitFor();
+  await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
+  const hedgeGroup = page.getByRole('group', { name: '对冲方式' });
+  const iocBtn = hedgeGroup.getByRole('button', { name: '限价 IOC', exact: true });
+  const marketBtn = hedgeGroup.getByRole('button', { name: '市价（无保护限价）', exact: true });
+  assert.equal(await iocBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(await marketBtn.getAttribute('aria-pressed'), 'false');
+
+  await marketBtn.click();
+  assert.equal(await marketBtn.getAttribute('aria-pressed'), 'true');
+  await page.getByText(/市价对冲不设保护限价/).waitFor();
+  await page.getByLabel('挂单前对冲滑点上限').waitFor();
+  await page.getByLabel('主腿参考金额').fill('50');
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await layout(page, size.width + '-generic-market-hedge');
+  }
+  await page.setViewportSize(viewport);
+
+  const previewReq = page.waitForRequest(req => req.url().includes('/api/crossex/preview') && req.method() === 'POST');
+  await page.getByRole('button', { name: /预览|获取实盘预览/ }).first().click();
+  const previewBody = (await previewReq).postDataJSON();
+  assert.equal(previewBody.plan.hedgeOrderType, 'market');
+  await page.locator('.cx-preview').getByText(/市价立即对冲.*无保护限价/).waitFor();
+
+  const startReq = page.waitForRequest(req => req.url().endsWith('/crossex/start') && req.method() === 'POST');
+  await page.locator('.cx-preview').getByRole('button', { name: /确认发送|确认实盘/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/立即发送市价单（无保护限价）/).waitFor();
+  await dialog.getByRole('button', { name: '确认发送实盘委托', exact: true }).click();
+  const startBody = (await startReq).postDataJSON();
+  assert.equal(startBody.hedgeOrderType, 'market');
+  await page.locator('.cx-progress').getByText('普通 Maker + 市价', { exact: true }).waitFor();
+  await page.locator('.cx-progress').getByText('市价对冲', { exact: true }).waitFor();
+  const activePair = {
+    id: 'custom', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'BYBIT', symbol: bybitSym, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: bnSym, side: 'SHORT' },
+  };
+  assert.equal((await service.state('BINANCE', 'fixture', { pair: activePair })).job?.plan.hedgeOrderType, 'market');
+
+  // 切到不支持市价对冲的组合（PEPE 跨单位）时，市价按钮自动禁用且显示明确提示
+  const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';
+  items.push(
+    { venue: 'BINANCE', symbol: pepeA, base: '1000PEPE', quote: 'USDT', supportCross: true },
+    { venue: 'OKX', symbol: pepeB, base: 'PEPE', quote: 'USDT', supportCross: true },
+  );
+  await page.goto(`${site.origin}/#/crossex/${pepeA}/${pepeB}`);
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
+  const disabledMarket = page.getByRole('group', { name: '对冲方式' }).getByRole('button', { name: '市价（无保护限价）', exact: true });
+  assert.equal(await disabledMarket.isDisabled(), true);
+  assert.match((await disabledMarket.getAttribute('title')) ?? '', /PEPE/);
+});

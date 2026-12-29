@@ -5,16 +5,16 @@ import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
 import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
-import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PortfolioRow, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, AdlRank, BalanceStrategy, HedgeOrderType, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PortfolioRow, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, REST_FUNDING_MAX_AGE_MS, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pairStep, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountDetailFor, accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
-  baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
+  baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, canUseGenericMarketHedge, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLimitOnlyLeg, isTradingSymbol, pairKey, pairModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
-  REBALANCE_LIMITS, residualInfoForPair, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
+  REBALANCE_LIMITS, residualInfoForPair, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, usesAnyMarketHedge, usesGenericMarketHedge, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
@@ -50,6 +50,16 @@ const refusalHints = new Map([
     'Lighter 不支持双 FOK，请使用 Maker + IOC', 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
     'Lighter 低于开仓最低名义额', 'Lighter 单笔限额不可用', 'Lighter 当前仅允许减仓', 'Lighter 限价或数量超出合约规格',
     '等待收盘净值', '收盘净值已变化', '除息授权不可用或已执行',
+    '对冲方式仅支持限价 IOC 或市价', '请重新确认对冲方式', '仅普通 Maker 或 RPI 模式支持市价对冲',
+    '除息任务暂不支持通用市价对冲，请使用限价 IOC',
+    '旧版 Gate/Binance KORU 已默认市价对冲，无需单独开启', '旧版 Gate/OKX KORU 维持限价 IOC 对冲',
+    'KORU/EWY 名义组合暂不支持市价对冲，请使用限价 IOC', 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲',
+    'Hyperliquid 不支持市价对冲，请使用限价 IOC', 'Lighter 不支持市价对冲，请使用限价 IOC',
+    'Aster 不支持市价对冲，请使用限价 IOC', 'Deribit 不支持市价对冲，请使用限价 IOC',
+    'Kraken 不支持市价对冲，请使用限价 IOC',
+    '委托价超出交易所价格保护带（PERCENT_PRICE），委托已拒绝',
+    '委托限价超出交易所价格保护带（-4016），委托已拒绝', '委托限价超出交易所价格保护带（-4024），委托已拒绝',
+    '盘口对手价超出交易所价格保护带（-4131），市价委托已拒绝',
   ].map((s): [string, string] => [s, s + '。']),
   [READ_ONLY_MARKET, '当前组合仅供查看行情，未开放交易。'],
   ['对冲条件已变化', '对冲条件已变化，请重新核对盘口与剩余持仓。'],
@@ -555,9 +565,11 @@ export function additionDraft(row: PortfolioRow, uid: string, positionVersion?: 
     addition: { uid, key, revision, ownedA, ownedB, jobId: job?.id, restored: !!source, positionVersion },
   };
   if (!source) return draft;
-  const { qty, slice, intervalSec, mode, spreadBps, slippageBps, feeBps, dividend, korea } = source;
+  const { qty, slice, intervalSec, mode, hedgeOrderType, spreadBps, slippageBps, feeBps, dividend, korea } = source;
+  const resolvedMakerLeg = resolveMakerLeg(source);
   return {
-    ...draft, mode: mode ?? 'fok', makerLeg: resolveMakerLeg(source), qty, slice,
+    ...draft, mode: mode ?? 'fok', makerLeg: resolvedMakerLeg, qty, slice,
+    ...(hedgeOrderType === 'market' && canUseGenericMarketHedge(pair, mode, resolvedMakerLeg) ? { hedgeOrderType: 'market' as const } : {}),
     timed: new D(qty).gt(slice) || intervalSec > 1, intervalSec: String(intervalSec),
     spreadBps, slippageBps, feeBps, dividend,
     ...(korea && koreaPair(pair) && { conditions: Object.fromEntries(Object.entries(korea).map(([k, v]) => [k, String(v)])) }),
@@ -1882,10 +1894,18 @@ export function resumeScope(state: State, now: number) {
 }
 
 // Preserve the original request and receipt shape for FOK, including plans from earlier versions.
-export function confirmMode(plan: Pick<Plan, 'mode' | 'makerLeg'>) {
+export function confirmMode(plan: Pick<Plan, 'mode' | 'makerLeg' | 'hedgeOrderType'>): {
+  mode?: 'maker' | 'rpi';
+  makerLeg?: 'B';
+  hedgeOrderType?: 'market';
+} {
   if (isFokMode(plan.mode)) return {};
   if (!isMakerMode(plan.mode)) throw new Error('委托模式无效，请重新核对');
-  return plan.makerLeg === 'B' ? { mode: plan.mode, makerLeg: 'B' as const } : { mode: plan.mode };
+  return {
+    mode: plan.mode,
+    ...(plan.makerLeg === 'B' ? { makerLeg: 'B' as const } : {}),
+    ...(plan.hedgeOrderType === 'market' ? { hedgeOrderType: 'market' as const } : {}),
+  };
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {
@@ -1910,13 +1930,13 @@ function quantityField(draft: Draft, key: 'qty' | 'slice', title: string) {
 }
 
 function marketMatchesDraft(
-  draft: Pick<Draft, 'short' | 'pair' | 'mode' | 'makerLeg'>,
+  draft: Pick<Draft, 'short' | 'pair' | 'mode' | 'makerLeg' | 'hedgeOrderType'>,
   market: State['market'],
 ): { pair: PairConfig; isLegacy: boolean; error: string | null } {
   const pair = activePairOfDraft(draft);
   const isLegacy = isLegacyExecution({ pair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   if (!isTradingPair(pair)) return { pair, isLegacy, error: READ_ONLY_MARKET };
-  const modeIssue = pairModeIssue(pair, draft.mode, draft.makerLeg);
+  const modeIssue = pairModeIssue(pair, draft.mode, draft.makerLeg, undefined, isLegacy ? undefined : draft.hedgeOrderType);
   if (modeIssue) return { pair, isLegacy, error: modeIssue };
   if (isLegacy) {
     if (market.short.venue !== draft.short || market.gate.venue !== 'GATE' ||
@@ -2150,7 +2170,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     const slice = resolveSlice(draft, market, pair, true, account, amountMode, qty);
     const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
     return {
-      action, short, ...(explicitPair ? { pair } : {}), ...confirmMode(draft), qty, slice, intervalSec,
+      action, short, ...(explicitPair ? { pair } : {}), ...confirmMode({ mode: draft.mode, makerLeg: draft.makerLeg }), qty, slice, intervalSec,
       spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
       slippageBps: field(draft.slippageBps, usesMarketHedge(draft) ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
       capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
@@ -2182,18 +2202,19 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
     })), action) : undefined;
   const levA = (account ? accountLevFor(account, pair.legA.symbol) : undefined) ?? field(draft.gateLeverage, '主腿杠杆', 1, undefined, true);
   const levB = (account ? accountLevFor(account, pair.legB.symbol) : undefined) ?? field(draft.shortLeverage, '对冲腿杠杆', 1, undefined, true);
+  const marketHedge = usesGenericMarketHedge({ ...draft, pair });
   return {
     action,
     short: pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
     pair,
     ...(rules && Object.keys(rules).length ? { korea: rules } : {}),
     ...(exit && { exit }),
-    ...confirmMode(draft),
+    ...confirmMode({ mode: draft.mode, makerLeg: draft.makerLeg, ...(marketHedge ? { hedgeOrderType: 'market' as const } : {}) }),
     qty,
     slice,
     intervalSec,
     spreadBps: spread ? field(draft.spreadBps, spread.label, -10000, 10000) : '0',
-    slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
+    slippageBps: field(draft.slippageBps, marketHedge ? '挂单前对冲滑点上限' : isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: levA,
     shortLeverage: levB,
@@ -2383,9 +2404,17 @@ export function spreadTone(value: string | null | undefined): 'up' | 'down' | un
   } catch { return undefined; }
 }
 
-export function modeLabel(mode: Plan['mode'], short?: ShortVenue, hedgeOrderType?: OrderType, makerLeg?: MakerLeg, pair?: PairConfig) {
+export function modeLabel(
+  mode: Plan['mode'],
+  short?: ShortVenue,
+  hedgeOrderType?: OrderType,
+  makerLeg?: MakerLeg,
+  pair?: PairConfig,
+  planHedgeType?: HedgeOrderType,
+) {
   if (isMakerMode(mode)) {
-    const market = hedgeOrderType === 'MARKET' || (hedgeOrderType === undefined && usesMarketHedge({ mode, short: short ?? 'BINANCE', pair, makerLeg }));
+    const market = hedgeOrderType === 'MARKET'
+      || (hedgeOrderType === undefined && usesAnyMarketHedge({ mode, short: short ?? 'BINANCE', pair, makerLeg, hedgeOrderType: planHedgeType }));
     return MAKER_MODES[mode].label + (market ? ' + 市价' : ' + IOC');
   }
   return isFokMode(mode) ? '双 FOK' : '未知模式';
@@ -2432,11 +2461,18 @@ function recoverySummary(plan: Plan, mode: RecoveryMode) {
   return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
 }
 
-export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerLeg'>) {
+export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerLeg' | 'hedgeOrderType' | 'dividendMandate'>) {
   if (!supportsMinSpread(resolvePair(plan))) return null;
-  return isMakerMode(plan.mode) && !isLegacyExecution(plan)
-    ? { label: '挂单准入价差', admissionOnly: true, hint: '价差门槛仅用于挂单定价。首腿成交后按最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛。' }
-    : { label: '最低价差', admissionOnly: false, hint: '' };
+  if (isMakerMode(plan.mode) && !isLegacyExecution(plan)) {
+    return {
+      label: '挂单准入价差',
+      admissionOnly: true,
+      hint: usesGenericMarketHedge(plan)
+        ? '价差门槛与挂单前滑点上限仅用于挂单定价。首腿成交后直接市价对冲（无保护限价），实际成交价差可能低于门槛。'
+        : '价差门槛仅用于挂单定价。首腿成交后按最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛。',
+    };
+  }
+  return { label: '最低价差', admissionOnly: false, hint: '' };
 }
 
 export function makerRepriceHint(plan?: Plan | null, job?: Job) {
@@ -2472,16 +2508,17 @@ export function summary(plan: Plan, exitTriggered = false,
     const makerLeg = resolveMakerLeg(plan);
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
+    const marketHedge = usesGenericMarketHedge(plan);
     const chase = !plan.dividendMandate && (koreaPair(p) || portfolio)
       ? `（私有 WS 监测成交，撤余核清后对冲${makerRepriceHint(plan, job)}）` : '（单笔最长 45 秒）';
     return [
       `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
       maker
-        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} 按实际成交限价 IOC 对冲${chase}`
+        ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} ${marketHedge ? '按实际成交立即市价对冲（无保护限价）' : '按实际成交限价 IOC 对冲'}${chase}`
         : '双腿限价 FOK',
       `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
       ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，滑点上限 ${plan.slippageBps} bp`,
+      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，${marketHedge ? `挂单前对冲滑点上限 ${plan.slippageBps} bp（市价单不设限价）` : `滑点上限 ${plan.slippageBps} bp`}`,
       ...exitSummary(plan, exitUntil ?? job?.conditionalExit?.until),
       ...(spread?.hint ? [spread.hint] : []),
       ...recoverySummary(plan, recovery),
@@ -2516,6 +2553,9 @@ export function previewLimits({ plan, pricing }: Preview) {
       const qHedge = quoteCoinOf(hedgeSpec.symbol) ?? 'USD';
       const makerQty = makerLeg === 'A' ? pricing.next : (pricing.nextB ?? '—');
       const makerPx = makerLeg === 'A' ? (pricing.gateLimit ?? '—') : (pricing.shortLimit ?? '—');
+      if (usesGenericMarketHedge(plan)) {
+        return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} 市价立即对冲（当前吃单末档 ${pricing.shortEstimate ?? '—'} ${qHedge}，无保护限价）。`;
+      }
       const hedgePx = makerLeg === 'A' ? (pricing.shortLimit ?? '—') : (pricing.gateLimit ?? '—');
       const limitLabel = spreadTerms(plan)?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价';
       return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} ${limitLabel} ${hedgePx} ${qHedge}。`;

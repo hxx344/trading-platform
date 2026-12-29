@@ -2370,3 +2370,68 @@ test('balanceBarrier 支持通用数量配比组合并拦阻名义配比/PEPE开
   const pepeBadState = { ...pepeState, ownedBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1' }, account: { ...pepeState.account, positionsBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1' } } };
   assert.match(balanceBarrier(pepeBadState, now, 'hedge', 'OKX', pepeBadPair) ?? '', /仅支持只减平仓/);
 });
+
+test('通用双腿可选市价对冲：toPlan / confirmMode / modeLabel / summary / previewLimits 与 409 提示完整一致', () => {
+  const magmaPair = {
+    id: 'bybit-bn-magma-1x',
+    label: 'Bybit MAGMA 多 + BN MAGMA 空 (1:1)',
+    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  const now = 1798000600000;
+  const quote = (venue, symbol, px) => ({
+    venue, symbol, quoteCoin: 'USDT', at: now, bid: px, ask: String(Number(px) + 0.0002), mark: px, markAt: now,
+    funding: '0.0001', nextFunding: now + 3600_000,
+    bids: [[px, '5000']], asks: [[String(Number(px) + 0.0002), '5000']],
+    ruleAt: now, capacity: null, capacityAt: now, error: null, capacityError: null,
+    rule: {
+      min: '1', step: '1', minNotional: '5', tick: '0.0001', maxLimit: '100000', maxMarket: '50000',
+      defaultLeverage: '5', supportRpi: false, supportCross: true,
+      tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: '20' }],
+    },
+  });
+  const mkt = {
+    gate: quote('BYBIT', magmaPair.legA.symbol, '0.5000'),
+    short: quote('BINANCE', magmaPair.legB.symbol, '0.5010'),
+  };
+  const iocPlan = toPlan({
+    ...DEFAULT_DRAFT, pair: magmaPair, short: 'BINANCE', mode: 'maker', makerLeg: 'A',
+    unit: 'quantity', qty: '100', slice: '100', timed: false, slippageBps: '200',
+  }, mkt, null);
+  assert.equal('hedgeOrderType' in iocPlan, false);
+  assert.deepEqual(confirmMode(iocPlan), { mode: 'maker' });
+  assert.equal(modeLabel(iocPlan.mode, iocPlan.short, undefined, iocPlan.makerLeg, magmaPair, iocPlan.hedgeOrderType), '普通 Maker + IOC');
+
+  const mkPlan = toPlan({
+    ...DEFAULT_DRAFT, pair: magmaPair, short: 'BINANCE', mode: 'maker', makerLeg: 'A', hedgeOrderType: 'market',
+    unit: 'quantity', qty: '100', slice: '100', timed: false, slippageBps: '200',
+  }, mkt, null);
+  assert.equal(mkPlan.hedgeOrderType, 'market');
+  assert.deepEqual(confirmMode(mkPlan), { mode: 'maker', hedgeOrderType: 'market' });
+  assert.equal(modeLabel(mkPlan.mode, mkPlan.short, undefined, mkPlan.makerLeg, magmaPair, mkPlan.hedgeOrderType), '普通 Maker + 市价');
+  assert.match(summary(mkPlan), /立即市价对冲（无保护限价）/);
+  assert.match(summary(mkPlan), /挂单前对冲滑点上限 200 bp/);
+  const limitsText = previewLimits({
+    previewId: 'p-1', expiresAt: now + 30_000, plan: mkPlan, account: null,
+    pricing: {
+      errors: [], waitForSpread: false, expiresAt: now + 6000, next: '100', nextB: '100', batches: 1, step: '1',
+      gateLimit: '0.5000', shortLimit: null, shortEstimate: '0.5010', worstBps: '20',
+      open: null, close: null, gate: null, short: null, orderIM: null, positionIM: null, positionMM: null,
+      requiredMargin: null, roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
+    },
+  });
+  assert.match(limitsText, /市价立即对冲（当前吃单末档 0\.5010 USDT，无保护限价）/);
+
+  // 409 新增拒单文案全覆盖
+  for (const msg of [
+    '请重新确认对冲方式',
+    'Aster 不支持市价对冲，请使用限价 IOC',
+    'Hyperliquid 不支持市价对冲，请使用限价 IOC',
+    '委托限价超出交易所价格保护带（-4016），委托已拒绝',
+    '盘口对手价超出交易所价格保护带（-4131），市价委托已拒绝',
+  ]) {
+    assert.equal(refusalHint(409, 'precondition_failed', msg), msg + '。');
+  }
+});

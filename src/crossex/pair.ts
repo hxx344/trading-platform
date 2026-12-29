@@ -5,12 +5,16 @@ import Decimal from '../vendor/decimal.mjs';
 import {
   ALL_VENUES,
   LEGACY_VENUES,
+  MARKET_ORDER_VENUES,
   MARKET_SUPPORTED_VENUES,
   isMakerMode,
+  isMarketOrderVenue,
   isTradingVenue,
   isMarketSupportedVenue,
+  usesMarketHedge,
   usesQueuePricing,
   type Account,
+  type HedgeOrderType,
   type Intent,
   type Job,
   type LegacyVenue,
@@ -23,7 +27,7 @@ import {
   type ShortVenue,
   type Venue,
 } from './types.ts';
-export { MARKET_SUPPORTED_VENUES, isMarketSupportedVenue };
+export { MARKET_ORDER_VENUES, MARKET_SUPPORTED_VENUES, isMarketOrderVenue, isMarketSupportedVenue };
 import type { Tier } from './market.ts';
 
 const D = Decimal.clone({ precision: 64 });
@@ -77,7 +81,57 @@ export function makerSpreadNeedsFx(pair: PairConfig) {
 
 export const MISSING_SPREAD_FX = '跨币挂单缺少 USDC 或 USDT 折 USD 实时估值，请刷新账户后重新预览';
 
-export function pairModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: MakerLeg, mandate?: Plan['dividendMandate']) {
+export function genericMarketHedgeIssue(
+  pair: PairConfig,
+  mode: Plan['mode'],
+  makerLeg?: MakerLeg,
+  mandate?: Plan['dividendMandate'],
+): string | undefined {
+  if (!isMakerMode(mode)) return '仅普通 Maker 或 RPI 模式支持市价对冲';
+  if (mandate) return '除息任务暂不支持通用市价对冲，请使用限价 IOC';
+  if (isLegacyKoruPair(pair) && (makerLeg ?? 'A') === 'A') {
+    return pair.legB.venue === 'BINANCE'
+      ? '旧版 Gate/Binance KORU 已默认市价对冲，无需单独开启'
+      : '旧版 Gate/OKX KORU 维持限价 IOC 对冲';
+  }
+  if (koreaPair(pair)) return 'KORU/EWY 名义组合暂不支持市价对冲，请使用限价 IOC';
+  if (pepeHedge(pair)) return 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲';
+  const { hedgeSpec } = resolveRoleSpecs(pair, makerLeg === 'B' ? 'B' : 'A');
+  if (!isMarketOrderVenue(hedgeSpec.venue)) {
+    return `${VENUE_NAME[hedgeSpec.venue]} 不支持市价对冲，请使用限价 IOC`;
+  }
+  return undefined;
+}
+
+export function canUseGenericMarketHedge(
+  pair: PairConfig,
+  mode: Plan['mode'],
+  makerLeg?: MakerLeg,
+  mandate?: Plan['dividendMandate'],
+): boolean {
+  return genericMarketHedgeIssue(pair, mode, makerLeg, mandate) === undefined;
+}
+
+export function usesGenericMarketHedge(
+  plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'makerLeg' | 'hedgeOrderType' | 'dividendMandate'>,
+): boolean {
+  if (plan.hedgeOrderType !== 'market') return false;
+  return canUseGenericMarketHedge(resolvePair(plan), plan.mode, plan.makerLeg, plan.dividendMandate);
+}
+
+export function usesAnyMarketHedge(
+  plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'makerLeg' | 'hedgeOrderType' | 'dividendMandate'>,
+): boolean {
+  return usesMarketHedge(plan) || usesGenericMarketHedge(plan);
+}
+
+export function pairModeIssue(
+  pair: PairConfig,
+  mode: Plan['mode'],
+  makerLeg?: MakerLeg,
+  mandate?: Plan['dividendMandate'],
+  hedgeOrderType?: HedgeOrderType,
+) {
   // 除息专用 xyz 授权由服务端单独核对。普通组合和 URL 不能提供授权。
   const restricted = (leg: LegSpec) => limitOnlyVenue(leg.venue) &&
     !(leg === pair.legA && leg.venue === 'HYPERLIQUID' && mandate?.nativeA === 'xyz:' + baseCoinOf(leg.symbol));
@@ -89,6 +143,10 @@ export function pairModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: M
   const maker = makerLeg === 'B' ? pair.legB : pair.legA;
   if (mode === 'rpi' && restricted(maker)) {
     return label(maker) + ' 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿';
+  }
+  if (hedgeOrderType === 'market') {
+    const marketIssue = genericMarketHedgeIssue(pair, mode, makerLeg, mandate);
+    if (marketIssue) return marketIssue;
   }
 }
 

@@ -13,7 +13,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
-import { ALL_VENUES, isAdlRebalanceOrderText, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -323,6 +323,33 @@ const RISK_FORBIDDEN_LABELS = new Set([
   'TRADE_DELIST_OPEN_PROHIBITED_ERROR', 'TRADE_LEVERAGE_MARGIN_OPEN_ERROR',
   'TRADE_NOT_SUPPORT_SYMBOLS_ERROR',
 ]);
+const PRICE_BAND_LABELS = new Set([
+  'PERCENT_PRICE', 'PRICE_HIGHER_THAN_MULTIPLIER_UP', 'PRICE_LOWER_THAN_MULTIPLIER_DOWN',
+  'MARKET_ORDER_REJECT', 'TRADE_PRICE_DEVIATION', 'TRADE_PRICE_LIMIT_ERROR',
+  'TRADE_ORDER_PRICE_LIMIT_ERROR', 'TRADE_ORDER_PRICE_EXCEED_LIMIT',
+]);
+
+function extractPriceBandCode(reason: unknown): '-4016' | '-4024' | '-4131' | undefined {
+  let raw = reason;
+  if (typeof raw === 'string' && raw.length <= 4096 && raw.trimStart().startsWith('{')) {
+    try { raw = JSON.parse(raw); } catch { /* keep original string */ }
+  }
+  const checkCode = (v: unknown): '-4016' | '-4024' | '-4131' | undefined => {
+    const s = typeof v === 'number' || typeof v === 'string' ? String(v).trim() : '';
+    return s === '-4016' || s === '-4024' || s === '-4131' ? s : undefined;
+  };
+  if (isRecord(raw)) {
+    const direct = checkCode(raw.code);
+    if (direct) return direct;
+    const msg = typeof raw.msg === 'string' ? raw.msg : typeof raw.message === 'string' ? raw.message : undefined;
+    if (msg) raw = msg;
+    else return;
+  }
+  if (typeof raw !== 'string' || raw.length > 4096) return;
+  const trimmed = raw.trim();
+  const match = /^(?:code\s*:\s*)?(-4016|-4024|-4131)(?:[:,\s]|$)/i.exec(trimmed);
+  return checkCode(match?.[1]);
+}
 
 // Both a synchronous refusal and an accepted request that fails at the venue can
 // carry a structured error label. Never expose the exchange's raw reason or message.
@@ -354,6 +381,7 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
   if (MARGIN_LABELS.has(label)) return { message: '可用保证金不足，委托已拒绝', fatal: true, code: label };
   if (NOTIONAL_LABELS.has(label)) return { message: '超出合约名义额或风险档位上限，委托已拒绝', fatal: true, code: label };
   if (RULE_LABELS.has(label)) return { message: '委托价格或数量不符合合约规则，委托已拒绝', fatal: true, code: label };
+  if (PRICE_BAND_LABELS.has(label)) return { message: '委托价超出交易所价格保护带（PERCENT_PRICE），委托已拒绝', fatal: true, code: label };
   if (REDUCE_ONLY_LABELS.has(label)) return { message: '只减平仓数量、方向或价格不符，委托已拒绝', fatal: true, code: label };
   if (label === 'RISK_CHECK_MARKET_FORBIDDEN') return { message: '当前合约或账户禁止市价委托，委托已拒绝', fatal: true, code: label };
   if (RISK_FORBIDDEN_LABELS.has(label)) return { message: '合约或账户风控禁止开仓，委托已拒绝', fatal: true, code: label };
@@ -362,12 +390,25 @@ function classifyLabel(label: string, tif: unknown): { message: string; fatal: b
 
 function orderRefusal(reason: unknown, tif: unknown, allowPrefix = false): { message: string; fatal: boolean; code: string } | undefined {
   const label = extractReasonLabel(reason);
-  if (!label) return;
-  const direct = classifyLabel(label, tif);
-  if (direct) return direct;
+  if (label) {
+    const direct = classifyLabel(label, tif);
+    if (direct) return direct;
+    if (allowPrefix) {
+      const prefix = label.match(/^([A-Z][A-Z0-9_]{1,63})(?:[:\s])/)?.[1];
+      const byPrefix = prefix ? classifyLabel(prefix, tif) : undefined;
+      if (byPrefix) return byPrefix;
+    }
+  }
   if (!allowPrefix) return;
-  const prefix = label.match(/^([A-Z][A-Z0-9_]{1,63})(?:[:\s])/)?.[1];
-  return prefix ? classifyLabel(prefix, tif) : undefined;
+  const bandCode = extractPriceBandCode(reason);
+  if (!bandCode) return;
+  return {
+    message: bandCode === '-4131'
+      ? '盘口对手价超出交易所价格保护带（-4131），市价委托已拒绝'
+      : `委托限价超出交易所价格保护带（${bandCode}），委托已拒绝`,
+    fatal: true,
+    code: bandCode,
+  };
 }
 
 export function isFatalOrderRejection(rejection?: string): boolean {
@@ -1320,7 +1361,10 @@ function validIntent(intent: Intent): void {
     else if (intent.tif === 'IOC') check(intent.venue !== 'GATE');
   }
   if (isMarketOrder(intent)) {
-    check(intent.venue === 'BINANCE' && intent.tif === 'IOC' && iocBatch(intent.text) && intent.price === '');
+    const okVenue = intent.text.startsWith('cx-i-')
+      ? isMarketOrderVenue(intent.venue)
+      : intent.venue === 'BINANCE';
+    check(okVenue && intent.tif === 'IOC' && iocBatch(intent.text) && intent.price === '');
     amount(intent.qty, 'positive');
     return;
   }

@@ -10,7 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
-import { InvalidOpenProtection } from './market.ts';
+import { InvalidOpenProtection, type Tier } from './market.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -46,6 +46,7 @@ import {
   resolveRoleSpecs,
   setOwnedSymbol,
   signedFactor,
+  usesGenericMarketHedge,
 } from './pair.ts';
 import {
   computeLegATargetQty,
@@ -56,6 +57,7 @@ import {
   pickTierForNotional,
   qtyForPairAmount,
   requiredMarginForGenericLeg,
+  requiredMarginForGenericMarketLeg,
   walkBook,
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
@@ -216,28 +218,64 @@ function isHarmlessGenericCloseAssetPush(
   return true;
 }
 
+function sameTiers(a?: readonly Tier[], b?: readonly Tier[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!;
+    if (x.min !== y.min || x.max !== y.max || x.leverage !== y.leverage ||
+        x.maintenance !== y.maintenance || x.deduction !== y.deduction) return false;
+  }
+  return true;
+}
+
 function isHarmlessSettledOrderEcho(
   data: Record<string, unknown>,
   job: Job,
   uid: string | undefined,
   now: number,
+  settledFirst?: Order,
 ): boolean {
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || data.user_id !== uid) return false;
   if (typeof data.order_id !== 'string' || !data.order_id) return false;
-  const prior = job.lastOrders.find(o => o.terminal && o.id === data.order_id &&
+  const matchRef = (o: Order) => o.terminal && o.id === data.order_id &&
     (data.text == null || data.text === o.text) &&
-    (data.client_order_id == null || data.client_order_id === '' || data.client_order_id === o.text));
-  if (!prior || prior.filled !== '0' || prior.status !== 'CANCELLED') return false;
+    (data.client_order_id == null || data.client_order_id === '' || data.client_order_id === o.text);
+  const firstMatch = settledFirst && matchRef(settledFirst) ? settledFirst : undefined;
+  const prior = firstMatch ?? job.lastOrders.find(matchRef);
+  if (!prior) return false;
+  if (!firstMatch && (prior.filled !== '0' || prior.status !== 'CANCELLED')) return false;
   if (data.symbol !== intentSymbol(prior) || data.side !== prior.side) return false;
   try {
     const watch = { uid, intent: prior, orderId: prior.id, record() {} };
     const pushed = pushedOrder(data, watch);
-    return cleanMakerReport(pushed) && pushed.terminal && pushed.status === 'CANCELLED' &&
-      pushed.filled === '0' && pushed.average === null && pushed.at <= prior.at &&
+    const sameAvg = (pushed.average == null && prior.average == null) ||
+      (pushed.average != null && prior.average != null && new D(pushed.average).eq(prior.average));
+    return cleanMakerReport(pushed) && pushed.terminal && pushed.status === prior.status &&
+      new D(pushed.filled).eq(prior.filled) && sameAvg && pushed.at <= prior.at &&
       pushed.at <= now + 1000 && now - pushed.at < 6000;
   } catch {
     return false;
   }
+}
+
+function isHarmlessSettledTradeEcho(
+  data: Record<string, unknown>,
+  settledFirst: Order,
+  uid: string | undefined,
+  now: number,
+): boolean {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || data.user_id !== uid) return false;
+  if (typeof data.order_id !== 'string' || data.order_id !== settledFirst.id) return false;
+  if (data.text != null && data.text !== settledFirst.text) return false;
+  if (data.client_order_id != null && data.client_order_id !== '' && data.client_order_id !== settledFirst.text) return false;
+  if (data.symbol !== intentSymbol(settledFirst) || data.side !== settledFirst.side) return false;
+  if (typeof data.qty !== 'string' || !STRICT_NONNEG.test(data.qty)) return false;
+  const tradeQty = new D(data.qty);
+  if (!tradeQty.gt(0) || tradeQty.gt(settledFirst.filled)) return false;
+  if (typeof data.create_time !== 'string' || !STRICT_STAMP.test(data.create_time)) return false;
+  const createAt = Number(data.create_time);
+  return createAt <= settledFirst.at && createAt <= now + 1000 && now - createAt < 6000;
 }
 
 function fillableWithinLimit(levels: readonly [string, string][], limit: Decimal, buy: boolean): Decimal {
@@ -249,6 +287,13 @@ function fillableWithinLimit(levels: readonly [string, string][], limit: Decimal
   return total;
 }
 
+type HedgeGuardContext = {
+  account: Account | null;
+  ownedMap: Readonly<Record<string, string>>;
+  firstOrder: Order;
+  requiredMargin: string | null;
+};
+
 function classifyPostFirstPush(
   channel: string,
   data: Record<string, unknown>,
@@ -257,19 +302,41 @@ function classifyPostFirstPush(
   uid: string | undefined,
   closing: boolean,
   requiredMargin: string | null | undefined,
+  pushNow: number,
+  ctx?: HedgeGuardContext | null,
+  job?: Job | null,
 ): 'critical' | 'foreign' | 'harmless' {
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || typeof data.user_id !== 'string' || data.user_id !== uid) {
     return 'critical';
   }
-  if (channel === 'position' || channel === 'order' || channel === 'usertrades') {
+  if (channel === 'order') {
     if (typeof data.symbol !== 'string' || !data.symbol) return 'critical';
-    if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) return 'critical';
+    if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) {
+      return ctx && job && isHarmlessSettledOrderEcho(data, job, uid, pushNow, ctx.firstOrder) ? 'harmless' : 'critical';
+    }
+    return 'foreign';
+  }
+  if (channel === 'usertrades') {
+    if (typeof data.symbol !== 'string' || !data.symbol) return 'critical';
+    if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) {
+      return ctx && isHarmlessSettledTradeEcho(data, ctx.firstOrder, uid, pushNow) ? 'harmless' : 'critical';
+    }
+    return 'foreign';
+  }
+  if (channel === 'position') {
+    if (typeof data.symbol !== 'string' || !data.symbol) return 'critical';
+    if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) {
+      return ctx?.account && isHarmlessGenericPositionPush(data, ctx.account, pair, ctx.ownedMap, uid, pushNow)
+        ? 'harmless' : 'critical';
+    }
     return 'foreign';
   }
   if (channel === 'asset') {
+    const acc = ctx?.account ?? account;
+    const req = ctx?.requiredMargin ?? requiredMargin;
     const harmless = closing
-      ? isHarmlessGenericCloseAssetPush(data, account, pair, uid)
-      : isHarmlessGenericAssetPush(data, account, pair, requiredMargin, uid);
+      ? isHarmlessGenericCloseAssetPush(data, acc, pair, uid)
+      : isHarmlessGenericAssetPush(data, acc, pair, req, uid);
     return harmless ? 'harmless' : 'critical';
   }
   return 'critical';
@@ -1072,7 +1139,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       });
       return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
     }
-    if (pricing.errors.length || !pricing.gateLimit || !pricing.shortLimit) {
+    const makerMode = isMakerMode(job.plan.mode);
+    const makerLeg = resolveMakerLeg(job.plan);
+    const marketHedge = usesGenericMarketHedge(plan);
+    const readyFirstLimit = makerLeg === 'A' ? pricing.gateLimit : pricing.shortLimit;
+    const readySecondQuote = marketHedge
+      ? pricing.shortEstimate
+      : (makerLeg === 'A' ? pricing.shortLimit : pricing.gateLimit);
+    if (pricing.errors.length || !readyFirstLimit || !readySecondQuote) {
       const risk = splitOpenPlan(plan) && onlyMarketIssues(pricing)
         ? (legacyPair
           ? koruWaitRisk(freshMarket, plan, account, job.done, job.startOwned)
@@ -1123,8 +1197,6 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
 
     const batchId = randomUUID();
-    const makerMode = isMakerMode(job.plan.mode);
-    const makerLeg = resolveMakerLeg(job.plan);
     const { makerSpec: firstLeg, hedgeSpec: secondLeg } = resolveRoleSpecs(pair, makerLeg);
     const firstQty = makerLeg === 'A' ? pricing.next : pricing.nextB!;
     const plannedFirst = new D(firstQty);
@@ -1132,7 +1204,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const preOwnedMap = { ...ownedMap };
     const preOwnedFirst = new D(preOwnedMap[firstLeg.symbol] ?? '0').abs();
     const preOwnedSecond = new D(preOwnedMap[secondLeg.symbol] ?? '0').abs();
-    const firstLimit = makerLeg === 'A' ? pricing.gateLimit : pricing.shortLimit;
+    const firstLimit = readyFirstLimit;
     const firstSide = opening ? openOrderSide(firstLeg.side) : closeOrderSide(firstLeg.side);
     const secondSide = opening ? openOrderSide(secondLeg.side) : closeOrderSide(secondLeg.side);
     const firstLabel = formatLegShort(firstLeg);
@@ -1186,14 +1258,29 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const events: OrderEvents | undefined = link ? { live } : undefined;
     let accountChanges = 0;
     let foreignAccountChanges = 0;
+    let hedgeGuardCtx: HedgeGuardContext | null = null;
     if (link) {
       link.prices.track(market, job.plan, freshMarket);
       link.notify = (channel, data) => {
         if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
-        if (book.state.job.pending?.text !== intentFirst.text) {
-          const kind = classifyPostFirstPush(channel, data, currentAccount, pair, book.state.binding?.uid, closing, currentPricing.requiredMargin);
-          if (kind === 'critical') accountChanges++;
-          else if (kind === 'foreign') foreignAccountChanges++;
+        const activePending = book.state.job.pending;
+        if (activePending?.text !== intentFirst.text) {
+          const refsPending = !!activePending && (
+            !isGenericHedgeText(activePending.text) ||
+            data.text === activePending.text ||
+            data.client_order_id === activePending.text ||
+            (book.evidence.pendingId != null && data.order_id === book.evidence.pendingId)
+          );
+          if (refsPending) {
+            accountChanges++;
+          } else {
+            const kind = classifyPostFirstPush(
+              channel, data, currentAccount, pair, book.state.binding?.uid, closing,
+              currentPricing.requiredMargin, now(), hedgeGuardCtx, book.state.job,
+            );
+            if (kind === 'critical') accountChanges++;
+            else if (kind === 'foreign') foreignAccountChanges++;
+          }
         }
         if (!book.state.job.pending) return;
         const pending = book.state.job.pending;
@@ -1484,6 +1571,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     firstLegFilled = true;
     const settledFirst: SettledOrder = { order: orderFirst, settledAt: now() };
+    const postFirstOwnedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+    hedgeGuardCtx = {
+      account: null,
+      ownedMap: postFirstOwnedMap,
+      firstOrder: orderFirst,
+      requiredMargin: currentPricing.requiredMargin,
+    };
 
     // 首腿/挂单腿已成交 -> 实时读取最新盘口与汇率，复用 L234/L054 滞后重试，严格校验时效、限额、杠杆、档位与保证金后计算对冲腿数量
     const staleAt = (at: number, ref: number, ttl: number) =>
@@ -1502,11 +1596,15 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let hedgeMarket = prices.value;
     let hedgeAcc = owner.value;
     let hedgeMeta = makerBase(hedgeAcc);
+    hedgeGuardCtx.account = hedgeAcc;
+    let verifiedChanges = accountChanges;
+    let verifiedForeign = foreignAccountChanges;
     const recheckAccount = async () => {
-      // Re-read after the quote, retaining the stricter limits from both reads.
+      // Re-read after the quote, retaining the stricter available margin while refreshing the verified snapshot clock.
       requireOwned(book.state, hedgeAcc, now());
       if ((api.readBackoff?.() ?? 0) > 0) throw conflict('接口限频，等待复核对冲前账户');
       const version = accountChanges;
+      const seenForeign = foreignAccountChanges;
       const watching = observing();
       const next = await api.account(undefined, openReadCheck(runtime));
       const nextMeta = makerBase(next);
@@ -1514,7 +1612,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         accountLevFor(next, key) !== accountLevFor(hedgeAcc, key)
         || accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key)
         || next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key]
-        || JSON.stringify(accountRisksFor(next, key)) !== JSON.stringify(accountRisksFor(hedgeAcc, key)));
+        || !sameTiers(accountRisksFor(next, key), accountRisksFor(hedgeAcc, key)));
       const fxChanged = opening && [firstLeg, secondLeg].some(leg => {
         const coin = quoteCoinOf(leg.symbol);
         const prevFx = fxRateForCoin(coin, hedgeAcc.assetPrices);
@@ -1532,30 +1630,37 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
       requireOwned(book.state, next, now());
       hedgeMeta = nextMeta;
-      hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
-      if (conditional) projectAccountEvidence(next, hedgeAcc);
+      const tightened: Account = {
+        ...next,
+        at: next.at,
+        available: D.min(next.available, hedgeAcc.available).toFixed(),
+      };
+      projectAccountEvidence(next, tightened);
+      hedgeAcc = tightened;
+      verifiedChanges = version;
+      verifiedForeign = seenForeign;
+      if (hedgeGuardCtx) hedgeGuardCtx.account = hedgeAcc;
     };
     // With no private stream the account must follow the *last* quote.
     // Coalesce a disconnect and an already due refresh into one account read.
-    const verifiedChanges = accountChanges;
-    let verifiedForeign = foreignAccountChanges;
     const observed = observing();
     const refreshFirst = !observed && now() - marketReadAt > 2000;
     if (!refreshFirst && (beforeReads !== verifiedChanges || (opening && beforeForeign !== verifiedForeign) || (parallel && !observed))) {
       await recheckAccount();
-      verifiedForeign = foreignAccountChanges;
     }
     if (refreshFirst || now() - marketReadAt > 2000) {
       hedgeMarket = await readPairMarket();
       if (!observed) {
         await recheckAccount();
-        verifiedForeign = foreignAccountChanges;
       }
     }
     const tCheck = now();
-    const failHedge = (msg: string) => {
+    const failHedge = (msg: string, targetQty?: Decimal) => {
       book.update(s => {
         s.inBatch = false;
+        if (targetQty?.gt(0) && s.job?.genericRepair && !s.job.genericRepair.target) {
+          s.job.genericRepair.target = targetQty.toFixed();
+        }
         s.job!.status = 'review';
         s.job!.message = msg;
         s.job!.nextAt = null;
@@ -1652,154 +1757,278 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
     }
 
-    const slip = new D(job.plan.slippageBps).div(10_000);
-    let limitSecond = secondSide === 'BUY'
-      ? down(new D(qSecondAfter.ask).times(new D(1).plus(slip)), ruleSecond.tick)
-      : up(new D(qSecondAfter.bid).times(new D(1).minus(slip)), ruleSecond.tick);
-    if (opening && plan.dividendMandate) {
-      if (filledFirst.eq(plannedFirst) && !qtySecond.eq(plannedSecond)) {
-        return failHedge('对冲数量与本批预览不符，首腿已成交，请人工核对');
-      }
-      const bound = plan.dividendMandate.confirmed;
-      if (bound && qtySecond.gt(bound.qtyB)) return failHedge('对冲数量超过确认预览，首腿已成交，请人工核对');
-      const price = pricing.shortLimit!;
-      limitSecond = secondSide === 'BUY' ? D.min(limitSecond, price) : D.max(limitSecond, price);
-      if (!limitSecond.mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
-    }
-    if (sizes && !makerMode) {
-      const bound = makerLeg === 'A' ? pricing.shortLimit : pricing.gateLimit;
-      if (!bound || !new D(bound).mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对');
-      limitSecond = secondSide === 'BUY' ? D.min(limitSecond, bound) : D.max(limitSecond, bound);
-      limitSecond = pepeSecondLimit(sizes, makerLeg === 'A', orderFirst, secondSide === 'BUY', plan.spreadBps, ruleSecond.tick, limitSecond);
-    }
-    if (firstLeg.venue === 'HYPERLIQUID' && !plan.dividendMandate && !mainHyperliquidQuote(qFirstAfter)) {
-      return failHedge('首腿已成交，Hyperliquid 主盘交易规格不可用，请核对持仓');
-    }
-    if (firstLeg.venue === 'ASTER' && !validAsterQuote(qFirstAfter)) {
-      return failHedge('首腿已成交，Aster 交易规格不可用，请核对持仓');
-    }
-    limitSecond = inwardPrice(qSecondAfter, limitSecond, secondSide === 'BUY');
-    const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
-    const limitIssue = limitOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing, secondSide);
-    if (limitIssue) return failHedge(`${firstLabel} 已成交，${limitIssue}，请核对持仓`);
-    const minSecond = opening && ruleSecond.minNotional !== null
-      ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
-      : new D(ruleSecond.min);
-    if (!qtySecond.gt(0) || qtySecond.lt(minSecond) || qtySecond.gt(ruleSecond.maxLimit) || !qtySecond.mod(ruleSecond.step).isZero()) {
-      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿目标量 ${qtySecond.toFixed()} 不符合规则（最小 ${minSecond.toFixed()}，上限 ${ruleSecond.maxLimit}，步长 ${ruleSecond.step}），请人工核对`);
-    }
-
-    // P0-5: 开仓对冲腿补齐与 computePairPricing 同口径的 liveLev / tiers / positionMaxLeverage / capacity / available 校验
-    const checkSecondLegRisk = (acc: Account): string | null => {
-      if (!opening) return null;
-      const liveFxSecond = fxRateForCoin(quoteCoinOf(secondLeg.symbol), acc.assetPrices);
-      if (!liveFxSecond) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿计价币折 USD 汇率缺失，${recoveryHint}`;
-      }
-      const expectedLevSecond = makerLeg === 'A'
-        ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
-        : (job.plan.legALeverage ?? job.plan.gateLeverage);
-      const liveLevSecond = accountLevFor(acc, secondLeg.symbol);
-      if (!liveLevSecond || !new D(liveLevSecond).gt(0) || !new D(liveLevSecond).eq(expectedLevSecond)) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`;
-      }
-      const tiersSecond = accountRisksFor(acc, secondLeg.symbol) ?? ruleSecond.tiers;
-      if (!tiersSecond?.length) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`;
-      }
-      const existingSecond = riskHeld(acc, secondLeg.symbol, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
-      const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(acc, secondLeg.symbol) : undefined;
-      if (posMaxSecond === null) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`;
-      }
-      const markSecondDec = new D(markSecond);
-      const fxSecondDec = new D(liveFxSecond);
-      const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid!) : new D(0));
-      const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
-      const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
-      const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
-      const tierWorst = pickTierForNotional(tiersSecond, worstNotionalUsd);
-      if (!tierBase || !tierWorst) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`;
-      }
-      const maxLevSecond = posMaxSecond
-        ? D.min(tierBase.maxLeverage, tierWorst.maxLeverage, posMaxSecond)
-        : D.min(tierBase.maxLeverage, tierWorst.maxLeverage);
-      if (new D(liveLevSecond).gt(maxLevSecond)) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`;
-      }
-      if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`;
-      }
-      const needSecond = requiredMarginForGenericLeg({
-        side: secondSide,
-        markUsd: markSecondDec.times(fxSecondDec),
-        limitUsd: limitSecond.times(fxSecondDec),
-        shares: qtySecond,
-        held: existingSecond,
-        leverage: new D(liveLevSecond),
-        tiers: tiersSecond,
-        feeBps: job.plan.feeBps,
-      });
-      if (!needSecond || new D(acc.available).lt(needSecond)) {
-        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}，当前 ${new D(acc.available).toFixed(2)}），${recoveryHint}`;
-      }
-      return null;
-    };
-    const riskIssue = checkSecondLegRisk(hedgeAcc);
-    if (riskIssue) return failHedge(riskIssue);
-
     const levelsSecond = secondSide === 'BUY' ? qSecondAfter.asks : qSecondAfter.bids;
-    let remSecond = qtySecond, worstSecond: Decimal | null = null;
-    for (const [px, sz] of levelsSecond) {
-      const take = D.min(remSecond, sz);
-      remSecond = remSecond.minus(take);
-      if (remSecond.isZero()) { worstSecond = new D(px); break; }
+    const bestPxSecond = new D(secondSide === 'BUY' ? qSecondAfter.ask : qSecondAfter.bid);
+    let intentSecond: Intent;
+    let checkSecondLegRisk: (acc: Account) => string | null = () => null;
+
+    if (marketHedge) {
+      if (firstLeg.venue === 'HYPERLIQUID' && !plan.dividendMandate && !mainHyperliquidQuote(qFirstAfter)) {
+        return failHedge('首腿已成交，Hyperliquid 主盘交易规格不可用，请核对持仓', qtySecond);
+      }
+      if (firstLeg.venue === 'ASTER' && !validAsterQuote(qFirstAfter)) {
+        return failHedge('首腿已成交，Aster 交易规格不可用，请核对持仓', qtySecond);
+      }
+      if (!new D(ruleSecond.maxMarket).gt(0)) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿不支持市价单或缺少市价上限，请人工核对`, qtySecond);
+      }
+      const depthSecond = walkBook(levelsSecond, qtySecond);
+      if (!depthSecond) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可见盘口深度不足以覆盖市价对冲 ${qtySecond.toFixed()}，${recoveryHint}`, qtySecond);
+      }
+      const estLastSecond = depthSecond.last;
+      const minPxSecond = D.min(new D(markSecond), bestPxSecond, estLastSecond);
+      const minSecond = opening && ruleSecond.minNotional !== null
+        ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
+        : new D(ruleSecond.min);
+      if (!qtySecond.gt(0) || qtySecond.lt(minSecond) || qtySecond.gt(ruleSecond.maxMarket) || !qtySecond.mod(ruleSecond.step).isZero()) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿市价目标量 ${qtySecond.toFixed()} 不符合规则（最小 ${minSecond.toFixed()}，市价上限 ${ruleSecond.maxMarket}，步长 ${ruleSecond.step}），请人工核对`, qtySecond);
+      }
+      checkSecondLegRisk = (acc: Account): string | null => {
+        if (!opening) return null;
+        const liveFxSecond = fxRateForCoin(quoteCoinOf(secondLeg.symbol), acc.assetPrices);
+        if (!liveFxSecond) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿计价币折 USD 汇率缺失，${recoveryHint}`;
+        }
+        const expectedLevSecond = makerLeg === 'A'
+          ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
+          : (job.plan.legALeverage ?? job.plan.gateLeverage);
+        const liveLevSecond = accountLevFor(acc, secondLeg.symbol);
+        if (!liveLevSecond || !new D(liveLevSecond).gt(0) || !new D(liveLevSecond).eq(expectedLevSecond)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`;
+        }
+        const tiersSecond = accountRisksFor(acc, secondLeg.symbol) ?? ruleSecond.tiers;
+        if (!tiersSecond?.length) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`;
+        }
+        const existingSecond = riskHeld(acc, secondLeg.symbol, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
+        const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(acc, secondLeg.symbol) : undefined;
+        if (posMaxSecond === null) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`;
+        }
+        const markSecondDec = new D(markSecond);
+        const fxSecondDec = new D(liveFxSecond);
+        const worstPxSecond = D.max(markSecondDec, bestPxSecond, estLastSecond);
+        const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
+        const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
+        const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
+        const tierWorst = pickTierForNotional(tiersSecond, worstNotionalUsd);
+        if (!tierBase || !tierWorst) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`;
+        }
+        const maxLevSecond = posMaxSecond
+          ? D.min(tierBase.maxLeverage, tierWorst.maxLeverage, posMaxSecond)
+          : D.min(tierBase.maxLeverage, tierWorst.maxLeverage);
+        if (new D(liveLevSecond).gt(maxLevSecond)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`;
+        }
+        if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`;
+        }
+        // 市价单不传限价：实发保证金基于吃单末档额外保留不超过 50 bp 冲击缓冲，避免 200 bp 挂单前容限虚增保证金误拦。
+        const postMarketSlipBps = D.min(job.plan.slippageBps, '50').toFixed();
+        const needSecond = requiredMarginForGenericMarketLeg({
+          side: secondSide,
+          markUsd: markSecondDec.times(fxSecondDec),
+          bestUsd: bestPxSecond.times(fxSecondDec),
+          refUsd: estLastSecond.times(fxSecondDec),
+          shares: qtySecond,
+          held: existingSecond,
+          leverage: new D(liveLevSecond),
+          tiers: tiersSecond,
+          feeBps: job.plan.feeBps,
+          slippageBps: postMarketSlipBps,
+        });
+        if (hedgeGuardCtx && needSecond) hedgeGuardCtx.requiredMargin = needSecond.toFixed();
+        if (!needSecond || new D(acc.available).lt(needSecond)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿市价开仓可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}，当前 ${new D(acc.available).toFixed(2)}），${recoveryHint}`;
+        }
+        return null;
+      };
+      const riskIssue = checkSecondLegRisk(hedgeAcc);
+      if (riskIssue) return failHedge(riskIssue, qtySecond);
+      intentSecond = {
+        venue: secondLeg.venue,
+        symbol: secondLeg.symbol,
+        side: secondSide,
+        qty: qtySecond.toFixed(),
+        price: '',
+        reduceOnly: closing,
+        orderType: 'MARKET',
+        tif: 'IOC',
+        text: `cx-i-${batchId}-${randomBytes(8).toString('hex')}`,
+      };
+    } else {
+      const slip = new D(job.plan.slippageBps).div(10_000);
+      let limitSecond = secondSide === 'BUY'
+        ? down(new D(qSecondAfter.ask).times(new D(1).plus(slip)), ruleSecond.tick)
+        : up(new D(qSecondAfter.bid).times(new D(1).minus(slip)), ruleSecond.tick);
+      if (opening && plan.dividendMandate) {
+        if (filledFirst.eq(plannedFirst) && !qtySecond.eq(plannedSecond)) {
+          return failHedge('对冲数量与本批预览不符，首腿已成交，请人工核对', qtySecond);
+        }
+        const bound = plan.dividendMandate.confirmed;
+        if (bound && qtySecond.gt(bound.qtyB)) return failHedge('对冲数量超过确认预览，首腿已成交，请人工核对', qtySecond);
+        const price = pricing.shortLimit!;
+        limitSecond = secondSide === 'BUY' ? D.min(limitSecond, price) : D.max(limitSecond, price);
+        if (!limitSecond.mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对', qtySecond);
+      }
+      if (sizes && !makerMode) {
+        const bound = makerLeg === 'A' ? pricing.shortLimit : pricing.gateLimit;
+        if (!bound || !new D(bound).mod(ruleSecond.tick).isZero()) return failHedge('对冲价格步长变化，首腿已成交，请人工核对', qtySecond);
+        limitSecond = secondSide === 'BUY' ? D.min(limitSecond, bound) : D.max(limitSecond, bound);
+        limitSecond = pepeSecondLimit(sizes, makerLeg === 'A', orderFirst, secondSide === 'BUY', plan.spreadBps, ruleSecond.tick, limitSecond);
+      }
+      if (firstLeg.venue === 'HYPERLIQUID' && !plan.dividendMandate && !mainHyperliquidQuote(qFirstAfter)) {
+        return failHedge('首腿已成交，Hyperliquid 主盘交易规格不可用，请核对持仓', qtySecond);
+      }
+      if (firstLeg.venue === 'ASTER' && !validAsterQuote(qFirstAfter)) {
+        return failHedge('首腿已成交，Aster 交易规格不可用，请核对持仓', qtySecond);
+      }
+      limitSecond = inwardPrice(qSecondAfter, limitSecond, secondSide === 'BUY');
+      const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
+      const limitIssue = limitOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing, secondSide);
+      if (limitIssue) return failHedge(`${firstLabel} 已成交，${limitIssue}，请核对持仓`, qtySecond);
+      const minSecond = opening && ruleSecond.minNotional !== null
+        ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
+        : new D(ruleSecond.min);
+      if (!qtySecond.gt(0) || qtySecond.lt(minSecond) || qtySecond.gt(ruleSecond.maxLimit) || !qtySecond.mod(ruleSecond.step).isZero()) {
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿目标量 ${qtySecond.toFixed()} 不符合规则（最小 ${minSecond.toFixed()}，上限 ${ruleSecond.maxLimit}，步长 ${ruleSecond.step}），请人工核对`, qtySecond);
+      }
+
+      // P0-5: 开仓对冲腿补齐与 computePairPricing 同口径的 liveLev / tiers / positionMaxLeverage / capacity / available 校验
+      checkSecondLegRisk = (acc: Account): string | null => {
+        if (!opening) return null;
+        const liveFxSecond = fxRateForCoin(quoteCoinOf(secondLeg.symbol), acc.assetPrices);
+        if (!liveFxSecond) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿计价币折 USD 汇率缺失，${recoveryHint}`;
+        }
+        const expectedLevSecond = makerLeg === 'A'
+          ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
+          : (job.plan.legALeverage ?? job.plan.gateLeverage);
+        const liveLevSecond = accountLevFor(acc, secondLeg.symbol);
+        if (!liveLevSecond || !new D(liveLevSecond).gt(0) || !new D(liveLevSecond).eq(expectedLevSecond)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`;
+        }
+        const tiersSecond = accountRisksFor(acc, secondLeg.symbol) ?? ruleSecond.tiers;
+        if (!tiersSecond?.length) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`;
+        }
+        const existingSecond = riskHeld(acc, secondLeg.symbol, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
+        const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(acc, secondLeg.symbol) : undefined;
+        if (posMaxSecond === null) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`;
+        }
+        const markSecondDec = new D(markSecond);
+        const fxSecondDec = new D(liveFxSecond);
+        const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid!) : new D(0));
+        const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
+        const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
+        const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
+        const tierWorst = pickTierForNotional(tiersSecond, worstNotionalUsd);
+        if (!tierBase || !tierWorst) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`;
+        }
+        const maxLevSecond = posMaxSecond
+          ? D.min(tierBase.maxLeverage, tierWorst.maxLeverage, posMaxSecond)
+          : D.min(tierBase.maxLeverage, tierWorst.maxLeverage);
+        if (new D(liveLevSecond).gt(maxLevSecond)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`;
+        }
+        if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`;
+        }
+        const needSecond = requiredMarginForGenericLeg({
+          side: secondSide,
+          markUsd: markSecondDec.times(fxSecondDec),
+          limitUsd: limitSecond.times(fxSecondDec),
+          shares: qtySecond,
+          held: existingSecond,
+          leverage: new D(liveLevSecond),
+          tiers: tiersSecond,
+          feeBps: job.plan.feeBps,
+        });
+        if (hedgeGuardCtx && needSecond) hedgeGuardCtx.requiredMargin = needSecond.toFixed();
+        if (!needSecond || new D(acc.available).lt(needSecond)) {
+          const slipNote = new D(job.plan.slippageBps).gt(0) ? `，含 ${job.plan.slippageBps} bp 限价缓冲` : '';
+          return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}${slipNote}，当前 ${new D(acc.available).toFixed(2)}），${recoveryHint}`;
+        }
+        return null;
+      };
+      const riskIssue = checkSecondLegRisk(hedgeAcc);
+      if (riskIssue) return failHedge(riskIssue, qtySecond);
+
+      let remSecond = qtySecond, worstSecond: Decimal | null = null;
+      let visibleWithinLimit = new D(0);
+      const topWithinLimit = secondSide === 'BUY' ? bestPxSecond.lte(limitSecond) : bestPxSecond.gte(limitSecond);
+      for (const [px, sz] of levelsSecond) {
+        const pxDec = new D(px);
+        if (secondSide === 'BUY' ? pxDec.lte(limitSecond) : pxDec.gte(limitSecond)) {
+          visibleWithinLimit = visibleWithinLimit.plus(sz);
+        }
+        if (!remSecond.isZero()) {
+          const take = D.min(remSecond, sz);
+          remSecond = remSecond.minus(take);
+          if (remSecond.isZero()) worstSecond = pxDec;
+        }
+      }
+      const fullWithinLimit = Boolean(worstSecond && (secondSide === 'BUY' ? worstSecond.lte(limitSecond) : worstSecond.gte(limitSecond)));
+      // 普通 Maker/RPI 的 LIMIT/IOC 受交易所限价保护且支持部分成交，对手一档未越界且保护价内至少覆盖最小量时允许先吃可见深度降敞口。
+      const allowPartialIoc = makerMode && !sizes && !plan.dividendMandate && !korea;
+      if (!fullWithinLimit && (!allowPartialIoc || !topWithinLimit || visibleWithinLimit.lt(minSecond))) {
+        const detail = !topWithinLimit
+          ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（对手一档 ${bestPxSecond.toFixed()} 已越界）`
+          : !worstSecond
+            ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（可见 ${visibleWithinLimit.toFixed()} / 需 ${qtySecond.toFixed()}）`
+            : `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（末档 ${worstSecond.toFixed()} 越界）`;
+        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`, qtySecond);
+      }
+      intentSecond = {
+        venue: secondLeg.venue,
+        symbol: secondLeg.symbol,
+        side: secondSide,
+        qty: qtySecond.toFixed(),
+        price: limitSecond.toFixed(),
+        reduceOnly: closing,
+        orderType: 'LIMIT',
+        tif: makerMode ? 'IOC' : 'FOK',
+        text: `${makerMode ? 'cx-i-' : 'cx-h-'}${batchId}-${randomBytes(8).toString('hex')}`,
+      };
     }
-    if (!worstSecond || (secondSide === 'BUY' ? worstSecond.gt(limitSecond) : worstSecond.lt(limitSecond))) {
-      return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足，${recoveryHint}`);
-    }
-    const intentSecond: Intent = {
-      venue: secondLeg.venue,
-      symbol: secondLeg.symbol,
-      side: secondSide,
-      qty: qtySecond.toFixed(),
-      price: limitSecond.toFixed(),
-      reduceOnly: closing,
-      orderType: 'LIMIT',
-      tif: makerMode ? 'IOC' : 'FOK',
-      text: `${makerMode ? 'cx-i-' : 'cx-h-'}${batchId}-${randomBytes(8).toString('hex')}`,
-    };
 
     const beforeSecondOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     // 首腿成交后只用本轮对冲所需的新证据。无关合约推送在开仓时有界复核账户，平仓直接忽略。
-    let hedgeExpiresAt = Math.min(
+    const computeHedgeExpiresAt = () => Math.min(
       hedgeAcc.at + 6000, qFirstAfter.markAt + 12_000, qSecondAfter.markAt + 12_000,
       qSecondAfter.at + 6000, qSecondAfter.ruleAt + 30_000, opening ? qSecondAfter.capacityAt + 6000 : Infinity,
     );
+    let hedgeExpiresAt = computeHedgeExpiresAt();
     if (opening && accountChanges === verifiedChanges && foreignAccountChanges !== verifiedForeign) {
       for (let retry = 0; retry < 2 && accountChanges === verifiedChanges && foreignAccountChanges !== verifiedForeign; retry++) {
         if (now() >= hedgeExpiresAt || (observed && !observing())) break;
-        const seenForeign = foreignAccountChanges;
         try {
           await recheckAccount();
         } catch (error) {
           const detail = error instanceof ContractError ? error.message : '对冲前账户复核失败';
-          return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`);
+          return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`, qtySecond);
         }
-        verifiedForeign = seenForeign;
-        hedgeExpiresAt = Math.min(hedgeExpiresAt, hedgeAcc.at + 6000);
+        hedgeExpiresAt = computeHedgeExpiresAt();
         const refreshedIssue = checkSecondLegRisk(hedgeAcc);
-        if (refreshedIssue) return failHedge(refreshedIssue);
+        if (refreshedIssue) return failHedge(refreshedIssue, qtySecond);
       }
     }
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (conditional) requireRemainingIdentity(book.state, pair, account, hedgeAcc);
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
-      if (accountChanges !== verifiedChanges || (opening && foreignAccountChanges !== verifiedForeign) || (observed && !observing()) ||
-          now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
-        || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
-        throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
+      const abortReason = accountChanges !== verifiedChanges ? '对冲前收到未预期账户或委托推送'
+        : (opening && foreignAccountChanges !== verifiedForeign) ? '对冲前收到无关合约推送且复核未完成'
+        : (observed && !observing()) ? '私有 WS 流已中断'
+        : now() >= hedgeExpiresAt ? '对冲前行情或账户快照已超时'
+        : market.isBookCurrent?.(qSecondAfter) === false ? '对冲腿盘口或交易规格已撤销'
+        : (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false) ? '首腿标记价规格已撤销'
+        : null;
+      if (abortReason) {
+        throw conflict(`对冲前行情或账户已过期（${abortReason}），${recoveryHint}`);
       }
     }, { secondTarget: qtySecond.toFixed(), events });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };

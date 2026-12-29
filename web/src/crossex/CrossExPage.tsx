@@ -7,7 +7,7 @@ import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
@@ -33,7 +33,7 @@ const CrossExAccountPanel = lazy(() => import('./CrossExAccountPanel.tsx').then(
 const CrossExProgressPanel = lazy(() => import('./CrossExProgressPanel.tsx').then(m => ({ default: m.CrossExProgressPanel })));
 const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 
-type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'exit' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
+type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'exit' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg' | 'hedgeOrderType'>;
 
 function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings: boolean }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
@@ -46,10 +46,15 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
   const [labelA, labelB] = marginLegLabels(activePair);
   const [makerLabel, hedgeLabel] = makerLeg === 'A' ? [labelA, labelB] : [labelB, labelA];
-  const marketHedge = isLegacyExec && usesMarketHedge(draft);
+  const genericMarketIssue = !isLegacyExec && maker
+    ? genericMarketHedgeIssue(activePair, draft.mode, makerLeg)
+    : undefined;
+  const canGenericMarket = !isLegacyExec && maker && !genericMarketIssue;
+  const genericMarketHedge = canGenericMarket && draft.hedgeOrderType === 'market';
+  const marketHedge = (isLegacyExec && usesMarketHedge(draft)) || genericMarketHedge;
   const wsMaker = !isLegacyExec && (!!state.portfolio || koreaPair(activePair));
-  const spread = spreadTerms({ ...draft, pair: activePair });
-  const hedgeTag = isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A' ? '市价' : 'IOC';
+  const spread = spreadTerms({ ...draft, pair: activePair, ...(genericMarketHedge ? { hedgeOrderType: 'market' as const } : { hedgeOrderType: undefined }) });
+  const hedgeTag = (isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A') || genericMarketHedge ? '市价' : 'IOC';
   const rpiSupportedA = isLegacyPair
     ? state.market.gate.rule?.supportRpi !== false
     : !limitOnlyVenue(activePair.legA.venue) && state.market.gate.rule?.supportRpi === true;
@@ -118,7 +123,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
     <div className="panel-heading">
       <h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2>
       <small className="cx-ticket-mode">
-        {maker && modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair)}
+        {maker && modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair, genericMarketHedge ? 'market' : undefined)}
         <span className={live ? 'cx-live' : 'muted'}>{live ? '实盘' : '公开试算'}</span>
       </small>
     </div>
@@ -183,6 +188,27 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
             >{labelB}</button>
           </div>
         </div>}
+        {maker && !isLegacyExec && <div className="cx-line">
+          <b>对冲方式</b>
+          <div className="cx-seg" role="group" aria-label="对冲方式">
+            <button
+              type="button"
+              aria-pressed={!genericMarketHedge}
+              onClick={() => edit({ hedgeOrderType: undefined })}
+            >限价 IOC</button>
+            <button
+              type="button"
+              aria-pressed={genericMarketHedge}
+              disabled={!canGenericMarket}
+              title={genericMarketIssue}
+              onClick={() => edit({ hedgeOrderType: 'market' })}
+            >市价（无保护限价）</button>
+          </div>
+        </div>}
+        {maker && !isLegacyExec && genericMarketHedge && !preview && <Callout tone="warning">
+          市价对冲不设保护限价，极端行情或薄盘口下成交价可能显著偏离；挂单前仍按「挂单前对冲滑点上限」检验深度与单笔市价上限。
+          {hedgeSpec.venue !== 'BINANCE' ? ` ${VENUE[hedgeSpec.venue]} 通用市价回显建议先以最小量验证。` : ''}
+        </Callout>}
         {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
           <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
         {maker && !preview && <div className="cx-maker-guide">
@@ -279,7 +305,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
         <span>{notionalPair ? '配比偏差' : spread?.admissionOnly ? '挂单时预估价差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
       {maker && !preview && previewMakerPx && previewHedgePx && p && p.expiresAt > now && !p.errors.length && (!vm.unavailable || vm.reviewing) &&
-        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
+        <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{isLegacyExec ? VENUE[draft.short] : hedgeLabel} 市价对冲（末档参考 <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
       {!preview && (!settings || !live) && <PairLeverage vm={vm} state={state} />}
@@ -298,8 +324,8 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
           {koreaPair(activePair) ? '部分成交撤余，确认终态后按净成交对冲。' : isLegacyExecution(preview.plan)
             ? `挂单最长 ${MAKER_TTL_MS / 1000} 秒，零头最多累计 ${MAKER_DUST_MS / 1000} 秒。每次重新挂单前按最新盘口定价。`
             : `单笔挂单最长 ${MAKER_TTL_MS / 1000} 秒，超时或停止时撤余核单。`}
-          单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan)
-            ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。'
+          单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesAnyMarketHedge(preview.plan)
+            ? `${VENUE[resolveRoleSpecs(resolvePair(preview.plan), resolveMakerLeg(preview.plan)).hedgeSpec.venue]} 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。`
             : 'IOC 部分成交或零头不足起订时可能留下残腿。'}
         </p>}
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>

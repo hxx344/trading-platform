@@ -1,5 +1,5 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
-import { closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import { canUseGenericMarketHedge, closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
 import { pricePlan, type Pricing } from '../../../src/crossex/pricing.ts';
 import { FEE_SAMPLE_TTL, type Account, type MakerLeg, type PairConfig, type Plan, type State } from '../../../src/crossex/types.ts';
@@ -71,7 +71,9 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
   const sideOf = draft.action === 'open' ? openOrderSide : closeOrderSide;
   function estimate(choice: Mode) {
     const { mode, makerLeg } = choice;
-    const plan = toPlan({ ...draft, ...choice }, market, account, !!state.portfolio);
+    const hedgeOrderType = draft.hedgeOrderType === 'market' && canUseGenericMarketHedge(pair, mode, makerLeg)
+      ? 'market' as const : undefined;
+    const plan = toPlan({ ...draft, ...choice, hedgeOrderType }, market, account, !!state.portfolio);
     const legacy = isLegacyExecution(plan);
     const priced = legacy ? pricePlan(market, plan, now, account, '0', account && plan.action === 'open' ? matchedBase(owned, plan.short) ?? '0' : '0')
       : computePairPricing(market, plan, account, ownedSymbolMap(owned, ownedBySymbol), now);

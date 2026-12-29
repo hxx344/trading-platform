@@ -10,12 +10,18 @@ export const ALL_VENUES = [
 export const MARKET_SUPPORTED_VENUES = ALL_VENUES;
 // 新增行情源不能自动获得实盘权限。
 const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER', 'ASTER'] as const;
+// 支持 CrossEx 市价对冲（MARKET/IOC）的场所白名单，与行情列表 MARKET_SUPPORTED_VENUES 严格分离。
+export const MARKET_ORDER_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
 /** 原生 REST 资金费率的源时间上限。标记价、盘口和交易条件另行校验。 */
 export const REST_FUNDING_MAX_AGE_MS = 120_000;
 export type TradingVenue = typeof TRADING_VENUES[number];
+export type MarketOrderVenue = typeof MARKET_ORDER_VENUES[number];
 export const isTradingVenue = (raw: unknown): raw is TradingVenue => TRADING_VENUES.some(v => v === raw);
+export const isMarketOrderVenue = (raw: unknown): raw is MarketOrderVenue =>
+  typeof raw === 'string' && MARKET_ORDER_VENUES.some(v => v === raw);
+export type HedgeOrderType = 'ioc' | 'market';
 export type MarketSupportedVenue = typeof MARKET_SUPPORTED_VENUES[number];
 export type LegacyVenue = typeof LEGACY_VENUES[number];
 const MARKET_SUPPORTED_SET: ReadonlySet<string> = new Set(MARKET_SUPPORTED_VENUES);
@@ -590,6 +596,8 @@ export interface Plan {
   korea?: KoreaRules;
   mode?: 'fok' | MakerMode;
   makerLeg?: MakerLeg;
+  /** 仅通用 Maker/RPI 组合显式开启市价对冲时落盘为 'market'；缺省即限价 IOC，保持旧计划与摘要兼容。 */
+  hedgeOrderType?: HedgeOrderType;
   action: 'open' | 'close';
   short: ShortVenue;
   pair?: PairConfig;
@@ -661,7 +669,7 @@ export interface Job {
     until: number; fundingCheckAt?: number; trigger?: { at: number; reason: string };
   };
   /** 仅供仍有持仓的组合回填委托。平仓任务替换开仓任务时保留，不能作为授权或进度。 */
-  previousOpen?: Pick<Plan, 'mode' | 'makerLeg' | 'qty' | 'slice' | 'intervalSec' | 'spreadBps' |
+  previousOpen?: Pick<Plan, 'mode' | 'makerLeg' | 'hedgeOrderType' | 'qty' | 'slice' | 'intervalSec' | 'spreadBps' |
     'slippageBps' | 'feeBps' | 'dividend' | 'korea'>;
   genericRepair?: import('./generic-exec.ts').GenericRepair;
   /** Display only. Never used to authorize execution or reconcile an order. */

@@ -74,12 +74,14 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     quotes.delete(id);
     if (!pair) return;
     record(pair, m);
-    if (!p.requiredMargin || !p.next || !p.gateLimit || !(p.shortLimit ?? p.shortEstimate ?? m.short.mark)) return;
+    const leftPx = p.gateLimit ?? p.shortEstimate ?? m.gate.mark;
+    const rightPx = p.shortLimit ?? p.shortEstimate ?? m.short.mark;
+    if (!p.requiredMargin || !p.next || !leftPx || !rightPx) return;
     const a = fxRateForCoin(quoteCoinOf(pair.legA.symbol), account.assetPrices);
     const b = fxRateForCoin(quoteCoinOf(pair.legB.symbol), account.assetPrices);
     if (!a || !b) return;
-    const left = new D(p.next).times(D.max(p.gateLimit, m.gate.mark ?? '0')).times(a);
-    const right = new D(p.nextB ?? p.next).times(D.max(p.shortLimit ?? p.shortEstimate ?? '0', m.short.mark ?? '0')).times(b);
+    const left = new D(p.next).times(D.max(leftPx, m.gate.mark ?? '0')).times(a);
+    const right = new D(p.nextB ?? p.next).times(D.max(rightPx, m.short.mark ?? '0')).times(b);
     quotes.set(id, { at: account.at, margin: new D(p.requiredMargin), gross: left.plus(right), available: new D(account.available) });
   }
   function mark(symbol: string, p: PairConfig) {

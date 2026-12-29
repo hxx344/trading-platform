@@ -1,12 +1,13 @@
 import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../../src/contracts.ts';
-import { cmp } from '../../../src/decimal.ts';
+import { cmp, fromUnits, units } from '../../../src/decimal.ts';
 import {
   DEX_FUNDING_RULE_VENUES, FIRST_LEG_MAKER_VENUES, FUNDING_RULE_VENUES, NATIVE_FUNDING_MAX_PAIRS,
   nativeMakerLeadIsShort, parseNativeTicket, supportsFirstLegMaker,
   type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket,
 } from '../../../src/native-contracts.ts';
+import type { NativeSpreadDetails } from '../../../src/native-spread/details.ts';
 import type { NativePositionAssetClass } from '../../../src/connector.ts';
-import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
+import type { BalanceCurrency, NativePortfolioView, NativeReadSlot, NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, isVenueExcludedTicker, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { verifiedPepePair } from '../../../src/live/pepe-units.ts';
 import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
@@ -284,6 +285,7 @@ export interface NativeFundingDraft {
   settlementFreeze?: boolean;
 }
 export interface NativeForm extends NativePair {
+  closePortion?: { percent: number; matched: string };
   increase?: NativeTicket['increase'];
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
   firstLegMaker?: boolean;
@@ -302,8 +304,8 @@ export function nativeFundingSummary(rule: NonNullable<NativeTicket['automation'
   const payback = trigger.maxPaybackHours !== undefined
     ? `，最大回本周期 ≤ ${trigger.maxPaybackHours} 小时${trigger.roundTripFeeBps ? `（往返摩擦 ${trigger.roundTripFeeBps} bp）` : ''}`
     : '';
-  const periods = trigger.negativeExitPeriods !== undefined ? `（连续 ${trigger.negativeExitPeriods} 期确认）` : '';
-  const freeze = trigger.settlementFreeze ? '；整点 00:00–04:00 UTC 冻结主动 Taker 平仓（急停/强平/ADL 豁免）' : '';
+  const periods = trigger.negativeExitPeriods !== undefined ? `（连续 ${trigger.negativeExitPeriods} 次采样确认，每 60 秒一桶）` : '';
+  const freeze = trigger.settlementFreeze ? '；每小时整点后前 4 分钟暂停主动 Taker 平仓（含第 4 分钟整，急停、强平及 ADL 豁免）' : '';
   return `开仓须价差 ≥ ${rule.openPercent}% 且实时净年化费差 ≥ ${trigger.openAnnPct}%${hold}${payback}。平仓条件为价差 ≤ ${rule.closePercent}%，或实时净年化费差 ≤ ${trigger.closeAnnPct}%${periods} 且价差 ≤ ${trigger.exitSpreadCapPercent}%${freeze}`;
 }
 
@@ -369,7 +371,7 @@ export function makeNativeTicket(form: NativeForm) {
   const funding = form.funding && (() => {
     const maxPaybackHours = optionalNumber(form.funding.maxPaybackHours, /^\d+(?:\.\d+)?$/, '最大回本周期须填写 0.01 至 720 小时。');
     const roundTripFeeBps = optionalNumber(form.funding.roundTripFeeBps, /^\d+(?:\.\d+)?$/, '往返摩擦费率须填写 0 至 500 bp。');
-    const negativeExitPeriods = optionalNumber(form.funding.negativeExitPeriods, /^\d+$/, '连续退出确认期数须填写 2 至 6 的整数。');
+    const negativeExitPeriods = optionalNumber(form.funding.negativeExitPeriods, /^\d+$/, '连续退出采样次数须填写 2 至 6 的整数。');
     return {
       openAnnPct: percent(form.funding.openAnnPct),
       closeAnnPct: percent(form.funding.closeAnnPct),
@@ -424,9 +426,10 @@ export function nativeReadState(
   maxAgeMs: number,
 ): NativeSlotState {
   if (!slot) return 'loading';
-  if (slot.error !== null && (slot.receivedAt === null || (slot.failedAt !== null && slot.failedAt >= slot.receivedAt))) return 'error';
-  if (slot.receivedAt === null || slot.data === null) return 'loading';
-  if (stale || now - slot.receivedAt > maxAgeMs) return 'stale';
+  if (slot.error && (slot.receivedAt === null || slot.failedAt == null || slot.failedAt >= slot.receivedAt)) return 'error';
+  if (slot.receivedAt === null || slot.data == null) return 'loading';
+  if (stale || !Number.isFinite(now) || !Number.isFinite(slot.receivedAt) || !Number.isFinite(maxAgeMs)
+    || slot.receivedAt <= 0 || slot.receivedAt > now + 5_000 || now - slot.receivedAt > maxAgeMs) return 'stale';
   return 'live';
 }
 
@@ -541,11 +544,68 @@ export function exitNativeIncrease(form: NativeForm): NativeForm {
   return { ...base, quantity: '' };
 }
 
+export function nativeLegLive(portfolio: NativePortfolioView, leg: { venue: Venue; accountId: string; accountMode: string }, stale: boolean) {
+  const accounts = portfolio.accounts.filter(account => account.venue === leg.venue);
+  const account = accounts[0];
+  return accounts.length === 1 && account?.accountId === leg.accountId && account.accountMode === leg.accountMode
+    && nativeReadState(account.positions, stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs) === 'live';
+}
+
+export function nativeCloseIssue(portfolio: NativePortfolioView, pair: NativeSpreadPositionPair, stale: boolean) {
+  if (!pair.canCloseManually || pair.ruleId || pair.manualConflict || !pair.tradableNative) return '持仓归属或手动底仓待核';
+  if (pair.adlStatus === 'pending') return 'ADL 自动平衡尚未结清，请先核对事件';
+  if (!nativeLegLive(portfolio, pair.long, stale) || !nativeLegLive(portfolio, pair.short, stale)) return '两腿持仓尚未同步或已过期';
+  try {
+    const matched = units(pair.matchedQuantity);
+    if (matched <= 0n || [pair.long, pair.short].some(leg => units(leg.totalQuantity) < matched)) return '配对数量无效';
+  } catch { return '配对数量无效'; }
+  return '';
+}
+
+/** 仅根据同方向、已核清的配对量计算。Gate 步长已是基础币，其余合约须乘面值。 */
+export function nativeClosePortions(form: NativePair, portfolio: NativePortfolioView, details: NativeSpreadDetails | null, stale: boolean) {
+  const symbol = normalizeNativeSymbol(form.symbol);
+  const pairs = portfolio.pairs.filter(pair => pair.symbol === symbol && pair.longVenue === form.longVenue && pair.shortVenue === form.shortVenue);
+  const pair = pairs[0];
+  if (!pair || pairs.length !== 1) return { issue: '没有唯一可平配对' };
+  const issue = nativeCloseIssue(portfolio, pair, stale);
+  if (issue) return { issue };
+  // 执行端仅在同一账户、唯一配对且无在途任务时建立手动配对的双向监控基线。
+  if (pair.adlStatus !== 'monitoring') return { issue: '请等待持仓归属与在途委托核清' };
+  if (!details || details.symbol !== symbol || details.longVenue !== form.longVenue || details.shortVenue !== form.shortVenue
+    || !Number.isFinite(details.fetchedAt) || Math.abs(portfolio.now - details.fetchedAt) > 2 * portfolio.readEveryMs + portfolio.timeoutMs) {
+    return { issue: '等待两腿合约规格更新' };
+  }
+  try {
+    const scale = units('1');
+    const step = (side: 'long' | 'short') => {
+      const leg = pair[side], detail = details[side], { quantityStep, contractSize } = detail.spec;
+      if (!detail.bound || detail.side !== side || detail.venue !== leg.venue || detail.venue !== pair[`${side}Venue`]
+        || detail.venueSymbol !== leg.venueSymbol || !quantityStep || !contractSize || cmp(contractSize, leg.contractSize) !== 0
+        || units(quantityStep) <= 0n || units(contractSize) <= 0n) return 0n;
+      if (leg.venue === 'gate') return units(quantityStep) === units(contractSize) ? units(quantityStep) : 0n;
+      const product = units(quantityStep) * units(contractSize);
+      return product % scale ? 0n : product / scale;
+    };
+    const long = step('long'), short = step('short');
+    if (!long || !short) return { issue: '两腿合约或数量步长待核' };
+    let a = long, b = short;
+    while (b) [a, b] = [b, a % b];
+    const grid = long / a * short;
+    const matched = units(pair.matchedQuantity);
+    const options = [25, 50, 100].map(percent => {
+      const quantity = matched * BigInt(percent) / 100n / grid * grid;
+      return { percent, quantity: quantity > 0n ? fromUnits(quantity) : null };
+    });
+    return { issue: '', matched: pair.matchedQuantity, step: fromUnits(grid), options };
+  } catch { return { issue: '两腿合约或数量步长无效' }; }
+}
+
 export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
 ): NativeForm {
-  const { funding: _dropFunding, ...base } = setNativeTimed(exitNativeIncrease(prev), false);
+  const { funding: _dropFunding, closePortion: _dropPortion, ...base } = setNativeTimed(exitNativeIncrease(prev), false);
   return { ...base, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
 }
 

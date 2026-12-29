@@ -226,7 +226,7 @@ export function evaluateSettlementCloseFreeze({
     exempt: false,
     offsetInHourMs,
     remainingMs,
-    reason: `整点结算后 00:00–04:00 UTC 暂停主动市价/Taker 平仓防踩踏（剩余约 ${remainSec} 秒；急停/强平/ADL 豁免）`,
+    reason: `每小时整点后前 4 分钟暂停主动市价/Taker 平仓（含第 4 分钟整，剩余约 ${remainSec} 秒，急停、强平和 ADL 豁免）`,
   };
 }
 

@@ -1,5 +1,6 @@
 import type { AdlStopReason } from './adl.ts';
 import type { Ledger } from './ledger.ts';
+import type { CrossExNotify } from './task-alerts.ts';
 import type { AdlView } from './types.ts';
 
 type Incident = NonNullable<AdlView['incident']>;
@@ -41,7 +42,7 @@ export function settleAdlStatus(before: Ledger, draft: Ledger, now: number) {
 }
 
 // Dispatch only after commit. A pending notice must never consume the terminal notification key.
-export function reportAdlTransition(before: Ledger, state: Ledger, notify: (key: string, message: string) => void) {
+export function reportAdlTransition(before: Ledger, state: Ledger, notify: CrossExNotify) {
   const adl = state.adl, incident = adl?.incident, previous = before.adl?.incident;
   if (!incident || !adl?.event || before.adl?.event?.id !== adl.event.id || !previous) return;
   const manual = incident.status === 'review' || (incident.status === 'pending' && !adl.arm);
@@ -51,5 +52,6 @@ export function reportAdlTransition(before: Ledger, state: Ledger, notify: (key:
   const key = 'cx-adl-' + state.bindingVersion + '-' + adl.event.id + (done ? '-done' : '-manual');
   const progress = incident.target ? ' · ' + incident.target + ' 已核减 ' +
     (incident.reduced ?? '待核') + ' / ' + (incident.requested ?? '待核') + ' · ' + (incident.batches ?? 0) + ' 批' : '';
-  notify(key, '【CrossEx ADL】' + (done ? '核实完成' : '需人工接管') + ' · ' + incident.symbol + ' · ' + incident.message + progress);
+  notify(key, '【CrossEx ADL】' + (done ? '核实完成' : '需人工接管') + ' · ' + incident.symbol + ' · ' + incident.message + progress,
+    done ? 'crossex-progress' : 'crossex-fault');
 }

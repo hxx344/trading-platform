@@ -623,7 +623,7 @@ test('策略 2B：进场基差 + 费率回本期门禁（maxPaybackHours）、[0
     await h.step();
     ruleState = h.ex.nativeState().rules.find(r => r.id === started.id)!;
     assert.equal(ruleState.phase, 'holding');
-    assert.match(ruleState.note, /00:00–04:00 UTC 暂停主动市价\/Taker 平仓/);
+    assert.match(ruleState.note, /每小时整点后前 4 分钟暂停主动市价\/Taker 平仓/);
     assert.equal(hl.placed.length, placedBeforeFreezeCheck, '整点后 4 分钟窗口内禁止主动 Taker 抢跑平仓');
 
     // 出冻结窗（03:05:00 UTC），恢复常规价差（>-0.5% 但 <=0.3% exitSpreadCapPercent），检验单期负费率毛刺不会误平仓
@@ -635,7 +635,7 @@ test('策略 2B：进场基差 + 费率回本期门禁（maxPaybackHours）、[0
     ruleState = h.ex.nativeState().rules.find(r => r.id === started.id)!;
     assert.equal(ruleState.phase, 'holding', '仅 1 期负费率不得触发退出');
     assert.equal(ruleState.fundingExitStreak?.count, 1);
-    assert.match(ruleState.note, /连续 1\/2 期/);
+    assert.match(ruleState.note, /连续 1\/2 次采样确认/);
 
     // 同一采样周期内再次轮询不会重复累加期数
     h.advance(5_000);
@@ -1294,8 +1294,8 @@ test('前后端表单校验、预览一致性与 v0.385.0 回滚降级存储安�
   checkNativePreview(ticket, structuredClone(ticket));
   const summary = nativeFundingSummary(ticket.automation!);
   assert.match(summary, /最大回本周期 ≤ 16 小时/);
-  assert.match(summary, /连续 3 期确认/);
-  assert.match(summary, /00:00–04:00 UTC 冻结主动 Taker 平仓/);
+  assert.match(summary, /连续 3 次采样确认/);
+  assert.match(summary, /每小时整点后前 4 分钟/);
 
   // 前端 nativePreview 校验支持空腿首腿 Alo (tif: 'gtx') + 多腿 Lighter IOC 顺序
   const previewParsed = nativePreview({

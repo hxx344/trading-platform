@@ -188,10 +188,10 @@ export function parseNativeTicket(input: unknown): NativeTicket {
       return reject('native_funding', '往返手续费须为 0 至 500 bp');
     }
     if (negativeExitPeriods !== undefined && (typeof negativeExitPeriods !== 'number' || !Number.isSafeInteger(negativeExitPeriods) || negativeExitPeriods < 2 || negativeExitPeriods > 6)) {
-      return reject('native_funding', '连续退出确认期数须为 2 至 6 的整数');
+      return reject('native_funding', '连续退出采样次数须为 2 至 6 的整数');
     }
     if (settlementFreeze !== undefined && typeof settlementFreeze !== 'boolean') {
-      return reject('native_funding', '整点结算平仓防踩踏参数无效');
+      return reject('native_funding', '每小时整点暂停主动平仓设置无效');
     }
     funding = {
       openAnnPct, closeAnnPct, exitSpreadCapPercent,

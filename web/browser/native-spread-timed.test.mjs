@@ -16,10 +16,10 @@ function portfolio(quantity, rules) {
   const slot = data => ({ data, receivedAt: now, failedAt: null, error: null });
   const accounts = venues.map((venue, i) => ({
     venue, accountId: '***1234', accountMode: 'standard',
-    balance: slot({ currency: 'USDT', equity: '8000', available: '7400', usdt: null }),
+    balance: slot({ currency: 'USDT', equity: '8000', available: '7400', initialMargin: '6000', maintMargin: '800', usdt: null }),
     positions: slot(quantity === '0' ? [] : [{
       symbol, side: i ? 'short' : 'long', quantity, contractSize: '1', contracts: quantity,
-      entryPrice: '60000', markPrice: '60000', notional: String(Number(quantity) * 60000),
+      entryPrice: '60000', markPrice: '60000', liquidationPrice: i ? '66000' : '57000', notional: String(Number(quantity) * 60000),
       unrealizedPnl: '0', quoteCurrency: 'USDT', marginMode: 'cross',
     }]),
   }));
@@ -36,7 +36,7 @@ function details() {
     topBids: [{ price: books[i].bid, quantity: '1' }], topAsks: [{ price: books[i].ask, quantity: '1' }],
     bidDepth5Usd: null, askDepth5Usd: null, bidDepth10Usd: null, askDepth10Usd: null,
   });
-  return { base: 'BTC', fetchedAt: Date.now(), long: leg(0), short: leg(1),
+  return { symbol, longVenue: venues[0], shortVenue: venues[1], base: 'BTC', fetchedAt: Date.now(), long: leg(0), short: leg(1),
     pair: { openSpreadPct: '0.1', openSpreadBps: 10, closeSpreadPct: '0.1033', closeSpreadBps: 10.33,
       midSpreadPct: '0.1017', funding: { netAnnualized: null, net8h: null }, combinedBidAskBps: 0.34 } };
 }
@@ -516,9 +516,16 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
   const page = await openPage(t, browser, site, viewport);
   await freeze(page, new Date(now).toISOString());
-  await page.route('**/api/native-spread/state', route => json(route, {
-    venues, rules: [], portfolio: portfolio('0.05', []), jobs: [], transport: 'live', error: null,
-  }));
+  let expiredPortfolio = false;
+  await page.route('**/api/native-spread/state', route => {
+    const current = portfolio('0.05', []);
+    current.pairs[0].adlStatus = 'monitoring';
+    if (expiredPortfolio) {
+      current.accounts[0].positions.receivedAt -= 60_000;
+      current.accounts[0].balance.receivedAt -= 60_000;
+    }
+    return json(route, { venues, rules: [], portfolio: current, jobs: [], transport: 'live', error: null });
+  });
   await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
   await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
   await page.route('**/api/native-spread/details*', route => json(route, details()));
@@ -551,6 +558,13 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   const fundingCheck = page.getByLabel(/同时使用资金费条件/);
   await fundingCheck.check();
   await page.getByLabel(/开仓年化费差/).fill('25');
+  assert.match(await page.locator('#native-ticket').innerText(), /每小时整点后前 4 分钟/);
+  assert.match(await page.locator('#native-ticket').innerText(), /60 秒划分一个采样桶/);
+  const pairTable = page.getByRole('table', { name: '跨所套利配对仓位' });
+  assert.match(await pairTable.innerText(), /距强平 5.00%/);
+  assert.match(await pairTable.innerText(), /距强平 10.00%/);
+  const assets = page.locator('#native-assets');
+  assert.match(await assets.innerText(), /初始占用 75.00%.*增加有效权益 1230.77 USDT/);
   const prefillBtn = page.getByRole('button', { name: '带入平仓' });
   assert.equal(await prefillBtn.isDisabled(), false, '勾选资金费条件未预览时不应误锁带入平仓');
   assert.equal(await prefillBtn.getAttribute('title'), null);
@@ -559,6 +573,30 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   assert.equal(await page.getByRole('button', { name: '手动平仓' }).getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByLabel(/开仓年化费差/).count(), 0, '点击带入平仓后应清空资金费条件表单');
   assert.equal(await page.getByLabel('每腿数量（BTC）').inputValue(), '0.05');
+
+  const portion = percent => page.getByRole('group', { name: '按可平配对量回填' }).getByRole('button', { name: percent, exact: true });
+  const writes = [];
+  page.on('request', request => { if (request.method() === 'POST') writes.push(new URL(request.url()).pathname); });
+  for (const [percent, quantity] of [['25%', '0.012'], ['50%', '0.025'], ['100%', '0.05']]) {
+    await portion(percent).click();
+    assert.equal(await page.getByLabel('每腿数量（BTC）').inputValue(), quantity);
+  }
+  assert.deepEqual(writes, []);
+  await layout(page, '1280-close-portions');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-close-portions');
+  await page.setViewportSize(viewport);
+  expiredPortfolio = true;
+  await page.clock.fastForward(3_100);
+  await pairTable.getByText(/距强平待核/).waitFor();
+  assert.ok(await portion('50%').isDisabled());
+  assert.ok(await prefillBtn.isDisabled());
+  assert.ok(await page.getByRole('button', { name: '预览双腿委托' }).isDisabled());
+  assert.match(await assets.innerText(), /保证金占用率与权益缺口待核/);
+  expiredPortfolio = false;
+  await page.clock.fastForward(3_100);
+  await pairTable.getByText(/距强平 5.00%/).waitFor();
+  await portion('50%').click();
 
   // P1-3：预览 1s 倒计时、<=5s 琥珀色告警与过期禁用 title
   await page.getByRole('button', { name: '预览双腿委托' }).click();

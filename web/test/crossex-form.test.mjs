@@ -8,7 +8,7 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
   activePairOfDraft, additionDraft, matchesAddition, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
-  checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
+  checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeQuickAmounts, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, entryDraft, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
   ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, calibratedLegView, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
@@ -471,6 +471,58 @@ test('平仓使用本模块等股数量，残腿和外部持仓均不可用作�
   for (const change of [{ GATE: '4' }, { OKX: '1' }, { GATE: '0', BINANCE: '0' }]) {
     assert.equal(availableToClose({ owned: { ...owned, ...change } }, 'BINANCE'), '');
   }
+});
+
+test('按配对归属比例向下取整，检查双腿共同步长、对冲腿最小量和整组快照', () => {
+  const now = 1800000000000;
+  const pair = PAIR_PRESETS[0];
+  const owned = { GATE: '7.5', BINANCE: '-7.5', OKX: '0' };
+  const account = { at: now, uid: '42', positions: owned, openOrders: [] };
+  const gate = { ...market.gate, ruleAt: now, rule: { step: '0.1', min: '0.1' } };
+  const short = { ...market.short, ruleAt: now, rule: { step: '0.25', min: '0.25' } };
+  const row = { key: pairKey(pair), revision: 5, pair, job: null, ownedA: '7.5', ownedB: '-7.5' };
+  const state = { owned, account, market: { gate, short }, activePair: pair, ownedPair: pair, revision: 5, portfolio: { pairs: [row] } };
+  const amounts = (patch = {}) => closeQuickAmounts({ ...state, ...patch }, pair, now);
+  assert.deepEqual(amounts(), { 25: '1.5', 50: '3.5', 100: '7.5' });
+  assert.deepEqual(amounts({ market: { gate, short: { ...short, rule: { ...short.rule, min: '2' } } } }),
+    { 25: '', 50: '3.5', 100: '7.5' });
+  for (const patch of [{ account: null }, { account: { ...account, at: now - 6000 } }, { account: { ...account, at: now + 1 } },
+    { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...owned, BINANCE: '-7' } } },
+    { accountError: 'offline' }, { pendingConflict: true }, { pendingLeverage: {} }, { rebalance: { pending: {} } },
+    { revision: 4 }, { activePair: PAIR_PRESETS[1] }, { ownedPair: PAIR_PRESETS[2] }, { portfolio: { pairs: [] } },
+    { market: { gate, short: { ...short, ruleAt: now - 30000 } } }, { market: { gate, short: { ...short, rule: null } } },
+    { market: { gate: { ...gate, rule: { step: '0', min: '1' } }, short } },
+    { market: { gate, short: { ...short, symbol: 'BINANCE_FUTURE_EWY_USDT' } } }]) assert.equal(amounts(patch), null);
+  for (const change of [{ ownedB: '-9' }, { pending: true }, { residual: true }, { dividendOwned: true }, { revision: 6 }]) {
+    assert.equal(amounts({ portfolio: { pairs: [{ ...row, ...change }] } }), null);
+  }
+});
+
+test('比例平仓使用合约原生数量，1000PEPE 与 PEPE 双向换算，名义配对按实际持仓退出', () => {
+  const now = 1800000000000;
+  const fromPair = (pair, a, b, stepA, stepB, minB = stepB) => {
+    const owned = { GATE: '0', BINANCE: pair.ratioMode === 'notional' ? a : '0', OKX: '0' };
+    const ownedBySymbol = { [pair.legA.symbol]: a, [pair.legB.symbol]: b };
+    const account = { at: now, uid: '42', openOrders: [], positions: owned, positionsBySymbol: ownedBySymbol };
+    const gate = { ...pair.legA, ruleAt: now, rule: { step: stepA, min: stepA } };
+    const short = { ...pair.legB, ruleAt: now, rule: { step: stepB, min: minB } };
+    return closeQuickAmounts({ owned, ownedBySymbol, account, activePair: pair, market: { gate, short } }, pair, now);
+  };
+  const legA = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' };
+  const legB = { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' };
+  const pair = { id: 'custom', ratioMode: 'qty', ratio: '1000', legA, legB };
+  assert.deepEqual(fromPair(pair, '19', '-19000', '1', '500'), { 25: '4', 50: '9', 100: '19' });
+  assert.deepEqual(fromPair({ ...pair, legA: legB, legB: legA, ratio: '0.001' }, '-19000', '19', '500', '1'),
+    { 25: '4000', 50: '9000', 100: '19000' });
+  for (const b of ['-18000', '19000', '0', 'NaN', 'bad']) assert.equal(fromPair(pair, '19', b, '1', '500'), null);
+  assert.deepEqual(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', '0.1', '0.1'), { 25: '', 50: '50.1', 100: '100.3' });
+  assert.deepEqual(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', '0.1', '0.1', '0.2'), { 25: '', 50: '', 100: '100.3' });
+  const tiny = '0.000000000000000000000001';
+  const amounts = fromPair(pair, '0.000000000000000000000004', '-0.000000000000000000004', tiny, tiny);
+  assert.equal(amounts[25], tiny);
+  const close = { ...entryDraft(pair), action: 'close', unit: 'quantity', qty: amounts[25], timed: false };
+  assert.equal(parsePlan(toPlan(close, { gate: legA, short: legB }, null)).qty, tiny);
+  assert.throws(() => toPlan({ ...close, qty: tiny + '1' }, { gate: legA, short: legB }, null), /请填写有效/);
 });
 
 test('杠杆确认绑定账本版本和该腿有符号股数，检查专属上限和降杠杆增量，不借用其他空腿行情', () => {

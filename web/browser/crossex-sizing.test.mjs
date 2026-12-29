@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pairKey } from '../../src/crossex/pair.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -162,7 +163,12 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
     const json = await resp.json();
     json.job = null;
     json.owned = { GATE: '200', BINANCE: '-200', OKX: '0' };
-    if (json.account) json.account.positions = { GATE: '200', BINANCE: '-200', OKX: '0' };
+    json.ownedPair = json.activePair;
+    json.account.positions = json.owned;
+    json.account.positionsBySymbol = json.ownedBySymbol = { GATE_FUTURE_KORU_USDT: '200', BINANCE_FUTURE_KORU_USDT: '-200' };
+    json.portfolio.pairs = [{ key: pairKey(json.activePair), pair: json.activePair, revision: json.revision, saved: false,
+      ownedA: '200', ownedB: '-200', residual: false, pending: false, job: null, adl: false, rebalance: false,
+      reservedUsd: '0', exposureUsd: null, pnlUsd: null, spreadBps: null, at: null, notice: null }];
     await route.fulfill({ response: resp, json });
   });
   try {
@@ -175,6 +181,22 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
     assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '200');
     assert.equal(await sliceInput.inputValue(), '50');
     assert.equal(await sliceLabel.locator('.cx-control span').innerText(), '股');
+    const quick = ticket.getByRole('group', { name: '平仓比例' });
+    const writes = [];
+    page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/crossex/')) writes.push(r.url()); });
+    for (const [pct, qty] of [[25, '50'], [50, '100'], [100, '200'], [25, '50']]) {
+      await quick.getByRole('button', { name: pct + '%', exact: true }).click();
+      assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), qty);
+      assert.equal(await sliceInput.inputValue(), '50');
+    }
+    await ticket.getByRole('button', { name: /全部可平 200 股/ }).click();
+    assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '200');
+    await layout(page, '1280-close-percent');
+    await page.setViewportSize(mobile);
+    await quick.getByRole('button', { name: '50%', exact: true }).click();
+    assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '100');
+    assert.deepEqual(writes, []);
+    await layout(page, '390-close-percent');
   } finally {
     await page.unroute(stateGlob);
   }

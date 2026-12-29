@@ -2,6 +2,7 @@
 // events that need a person into messages; the messages wait in an outbox of their own database (notify.sqlite), so a
 // slow or failing robot never touches the executor's database or holds up a job. Delivery is at
 // least once: the cursor and the queued messages move in one transaction, and a send whose answer is lost is retried.
+import { nativeAlertMessage } from '../native-spread/alerts.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { createHmac } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
@@ -298,6 +299,7 @@ function describeRebalanceJob(summary: JobSummary, jobId: string, status: string
  * (transfer-*, adl-*) left with the pairs (docs/pair-removal.md): an old log row of theirs makes no message.
  */
 export const EVENT_CATEGORIES: Readonly<Record<string, AlertCategory>> = {
+  'native-alert': 'native-rule-fault',
   'job-accepted': 'job-fault', 'job-finished': 'job-fault',
   'four-leg-unbalanced': 'job-fault', 'operation-mismatch': 'job-fault', 'strategy-identity-mismatch': 'job-fault', 'four-leg-deviation': 'job-fault', 'four-leg-halted': 'job-fault',
 };
@@ -342,6 +344,7 @@ function eventMessage(row: EventRow, job?: (id: string) => JobSummary | null): {
   let detail: Record<string, unknown>;
   try { detail = JSON.parse(row.json) as Record<string, unknown>; } catch { detail = {}; }
   switch (row.type) {
+    case 'native-alert': return nativeAlertMessage(detail);
     case 'job-accepted':
     case 'job-finished': {
       if (!job || typeof row.jobId !== 'string') return null;

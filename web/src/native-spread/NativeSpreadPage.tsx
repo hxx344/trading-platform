@@ -4,6 +4,8 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { VENUES, VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
 import { add, sub } from '../../../src/decimal.ts';
 import { NATIVE_PORTFOLIO_READ_MS, meetsThreshold, spreadPercent, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
+import { distanceText, nativeRiskText } from '../../../src/dual-leg/margin-risk.ts';
+import type { NativeSpreadDetails as DetailsView } from '../../../src/native-spread/details.ts';
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair, NativeUnmatchedPosition } from '../../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
@@ -22,7 +24,7 @@ import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import { PREVIEW_EXPIRED_TITLE, previewCountdown } from '../dual-leg/dual-leg-form-shared.ts';
 import {
   balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
+  nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
 import { nativePairSupported } from '../../../src/live/pepe-units.ts';
@@ -201,7 +203,7 @@ function orderText(ticket: NativeTicket) {
   const makerLine = makerLeadVenue
     ? `执行模式：首腿 ${VENUE_NAMES[makerLeadVenue]} ${makerLeadVenue === 'hyperliquid' || makerLeadVenue === 'hl-xyz' ? 'Alo' : 'Post-Only'} 被动挂单 + 对冲腿 IOC。\n`
     : '';
-  const emergencyLine = ticket.emergencyClose ? '紧急减险平仓：按 L084 豁免整点 00:00–04:00 UTC 平仓防踩踏冻结。\n' : '';
+  const emergencyLine = ticket.emergencyClose ? '紧急减险平仓：豁免每小时整点后前 4 分钟的主动平仓冻结。\n' : '';
   if (ticket.increase && !rule?.timed) {
     const { held } = ticket.increase;
     return `${ticket.symbol} · ${VENUE_NAMES[ticket.longVenue]} 多 / ${VENUE_NAMES[ticket.shortVenue]} 空。\n`
@@ -253,8 +255,11 @@ function TimedProgress({ rule, base }: { rule: RuleView; base: string }) {
   </>;
 }
 
-const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
-  const { summary } = portfolio;
+const OverviewStrip = memo(function OverviewStrip({ portfolio, stale }: { portfolio: NativePortfolioView; stale: boolean }) {
+  const { summary, accounts } = portfolio;
+  const live = (slot: 'positions' | 'balance') => accounts.every(account =>
+    nativeReadState(account[slot], stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs) === 'live');
+  const positionsLive = summary.complete && live('positions');
   const currencySummary = summary.byCurrency.map(item =>
     `${balanceCurrencyLabel(item.currency)} 权益 ${formatNativeMoney(item.equity)}${item.available !== null ? ` · 可用 ${formatNativeMoney(item.available)}` : ''}`
   ).join(' / ');
@@ -263,7 +268,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: Na
         <div className="native-summary-card">
           <span>已绑定执行账户</span>
           <strong>{summary.configuredAccounts} 个</strong>
-          <small>{currencySummary || '等待首次读取账户余额'}{summary.byCurrency.length > 0 && !summary.balanceComplete ? '（部分未同步）' : ''}</small>
+          <small>{currencySummary || '等待首次读取账户余额'}{summary.byCurrency.length > 0 && (!summary.balanceComplete || !live('balance')) ? '（部分未同步）' : ''}</small>
         </div>
         <div className="native-summary-card">
           <span>持仓名义汇总（分币种）</span>
@@ -272,7 +277,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: Na
               {moneyWithCurrency(item.notional, item.currency)}
             </span>)}
           </strong> : <strong>0</strong>}
-          <small>{summary.complete ? '全部加密与股票/ETF 永续合计' : '部分账户持仓未同步，可能不完整'}</small>
+          <small>{positionsLive ? '全部加密与股票/ETF 永续合计' : '部分账户持仓未同步，可能不完整'}</small>
         </div>
         <div className="native-summary-card">
           <span>持仓未实现盈亏（分币种）</span>
@@ -286,7 +291,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: Na
         <div className="native-summary-card">
           <span>跨所配对与敞口</span>
           <strong>{summary.pairCount} 组配对 / {summary.unmatchedCount} 条单腿</strong>
-          <small>{summary.complete ? '已核对双边实时持仓' : '等待全部执行账户同步'}{summary.manualCount ? ` · 另有 ${summary.manualCount} 条已标记手动` : ''}</small>
+          <small>{positionsLive ? '已核对双边实时持仓' : '等待全部执行账户同步'}{summary.manualCount ? ` · 另有 ${summary.manualCount} 条已标记手动` : ''}</small>
         </div>
       </div>
   </section>;
@@ -358,9 +363,12 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
                 </div> : '—'}
               </td>
               <td data-label="保证金占用">
-                {bal && (bal.initialMargin !== null || bal.maintMargin !== null)
-                  ? `${formatNativeMoney(bal.initialMargin)} / ${formatNativeMoney(bal.maintMargin)} ${bal.currency}`
-                  : '—'}
+                <div className="native-cell-stack">
+                  <span>{bal && (bal.initialMargin !== null || bal.maintMargin !== null)
+                    ? `${formatNativeMoney(bal.initialMargin)} / ${formatNativeMoney(bal.maintMargin)} ${bal.currency}`
+                    : '—'}</span>
+                  <small className="ns-margin-risk">{read === 'live' && bal ? nativeRiskText(bal) : '保证金占用率与权益缺口待核'}</small>
+                </div>
               </td>
               <td data-label="读取时间 / 状态" className="native-wide-col">
                 {account.balance.error
@@ -414,6 +422,8 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
       {account.positions.error ? <p className="trading-warning">持仓读取失败：{account.positions.error}{account.positions.receivedAt ? '（以下为上次读取快照）' : ''}</p> : null}
     </div>;
   };
+  const distance = (leg: NativeSpreadPositionPair['long'] | NativeUnmatchedPosition | NativePortfolioView['legs'][number], side: 'long' | 'short') =>
+    nativeLegLive(portfolio, leg, stale) ? distanceText(leg.markPrice, leg.liquidationPrice, side) : '距强平待核';
   const pairDisplayTitle = (symbol: string, base: string, assetClass: 'crypto' | 'equity' | 'other') =>
     assetClass === 'crypto' ? symbol : base;
   const legMetaLine = (leg: { venueSymbol: string; quoteCurrency: string; marginMode: 'cross' | 'isolated' | null; accountMode: string; leverage: string | null; liquidationPrice: string | null }, compareSymbol: string) => {
@@ -463,14 +473,15 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
               const unbalanced = pair.netQuantity !== '0';
               const okxMismatch = hasOkxMarginMismatch(pair.long.venue, pair.long.accountMode, pair.long.marginMode)
                 || hasOkxMarginMismatch(pair.short.venue, pair.short.accountMode, pair.short.marginMode);
-              const adl = stale ? 'waiting' : pair.adlStatus;
+              const livePair = nativeLegLive(portfolio, pair.long, stale) && nativeLegLive(portfolio, pair.short, stale);
+              const adl = livePair || pair.adlStatus === 'pending' ? pair.adlStatus : 'waiting';
               const pending = adl === 'pending';
               const disabledReason = pending ? 'ADL 自动平衡尚未结清，请先核对事件' : !pair.canCloseManually
                 ? !pair.tradableNative ? '非已核对 1:1 可交易原生永续合约（如非同名股票或其它品类）仅展示持仓，暂不支持在此带入平仓'
                   : okxMismatch ? 'OKX 持仓保证金模式与账户配置不一致，请先到交易所核对'
                   : pair.ruleId ? '自动规则管理中，请先停止规则后再手动管理' : '同币同所存在运行中的自动规则或缺少账户绑定'
                 : stale ? '执行状态已过期，请等待连接恢复'
-                : formLocked ? '双腿委托表单正在预览或核对原请求，请先完成或返回修改' : undefined;
+                : formLocked ? '双腿委托表单正在预览或核对原请求，请先完成或返回修改' : nativeCloseIssue(portfolio, pair, stale) || undefined;
               const increaseReason = disabledReason ?? (!pair.increaseBaselineId
                 ? unbalanced ? '双腿持仓不等量，请先核实敞口' : '需要持仓新鲜、归属唯一、无在途任务的等量配对'
                 : undefined);
@@ -484,6 +495,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                   </span>
                   <small>均价 {formatNativePrice(leg.entryPrice)} · 标记 {formatNativePrice(leg.markPrice)}</small>
                   {meta ? <small>{meta}</small> : null}
+                  <small>{leg.accountId} · {distance(leg, side)}</small>
                 </div>;
               };
               return <tr key={pair.id}>
@@ -599,6 +611,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                   <div className="native-cell-stack">
                     <span>{item.leverage ? `${formatNativeQty(item.leverage)}×` : '—'}</span>
                     <small>{item.liquidationPrice ? `强平 ${formatNativePrice(item.liquidationPrice)}` : '强平 —'}</small>
+                    <small>{distance(item, item.side)}</small>
                   </div>
                 </td>
                 <td data-label="敞口名义">{moneyWithCurrency(item.notional, item.quoteCurrency)}</td>
@@ -678,6 +691,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                   <div className="native-cell-stack">
                     <span>{leg.leverage ? `${formatNativeQty(leg.leverage)}×` : '—'}</span>
                     <small>{leg.liquidationPrice ? `强平 ${formatNativePrice(leg.liquidationPrice)}` : '强平 —'}</small>
+                    <small>{distance(leg, leg.side)}</small>
                   </div>
                 </td>
                 <td data-label="名义价值">{moneyWithCurrency(leg.notional, leg.quoteCurrency)}</td>
@@ -694,6 +708,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
 
 function Ticket({
   form,
+  details,
   rates,
   setForm,
   availableSymbols,
@@ -705,6 +720,7 @@ function Ticket({
   onExpired,
 }: {
   form: NativeForm;
+  details: DetailsView | null;
   rates: PairRates;
   setForm: Dispatch<SetStateAction<NativeForm>>;
   availableSymbols: readonly string[];
@@ -762,7 +778,13 @@ function Ticket({
   const missingManagedCex = missingVenues.filter(venue => venue === 'binance' || venue === 'bybit');
   const pepe = base === 'PEPE' && selectedVenues.includes('binance');
   const unsupported = !nativePairSupported(form.symbol, form.longVenue, form.shortVenue);
-  const unavailable = state.error || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
+  const portions = form.mode === 'close' ? nativeClosePortions(form, state.portfolio ?? emptyPortfolio, details, stale || !!state.error) : null;
+  const portion = form.closePortion;
+  const portionChanged = !!portion && (portions?.matched !== portion.matched
+    || portions?.options?.find(item => item.percent === portion.percent)?.quantity !== (form.timed?.totalQuantity ?? form.quantity));
+  const portionBlocked = useRef(false);
+  portionBlocked.current = !!portion && (portionChanged || stale);
+  const unavailable = state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
     ? (missingVenues.length === 1
       ? `所选方向包含 ${VENUE_NAMES[missingVenues[0]!]}，尚未绑定可用的 ${VENUE_NAMES[missingVenues[0]!]} 账户。`
       : state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' : '所选组合有交易所尚未绑定执行账户。')
@@ -837,6 +859,10 @@ function Ticket({
     if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket) + '\n' + protectionText(current),
     { title: ticket.automation?.timed ? `启动${timedName(ticket)}` : ticket.increase ? '确认配对加仓' : auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
     if (!here(epoch) || sending.current || planRef.current?.id !== current.id) return;
+    if (portionBlocked.current) {
+      setMessage({ tone: 'err', text: '配对数量或状态已变化，请返回修改后重新核对。' });
+      return;
+    }
     if (current.expiresAt <= Date.now()) {
       setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
       return;
@@ -921,7 +947,7 @@ function Ticket({
   const planName = !planTicket ? '' : timedPlan ? timedName(planTicket) : planTicket.increase ? '配对加仓' : modes[planTicket.automation ? 'auto' : planTicket.action];
   const increasePair = form.increase && state.portfolio?.pairs.find(pair => pair.increaseBaselineId === form.increase!.baselineId);
   const increaseChanged = !!form.increase && !increasePair;
-  const planUnavailable = increaseChanged || !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
+  const planUnavailable = portionChanged || increaseChanged || !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
   const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
   const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
   const includesLighter = form.longVenue === 'lighter' || form.shortVenue === 'lighter' || form.longVenue === 'rh-lighter' || form.shortVenue === 'rh-lighter';
@@ -1019,6 +1045,25 @@ function Ticket({
               {form.mode === 'open' && timedInput('maxLegUsdt', form.increase ? '每腿新增额度（U）' : '每腿开仓额度（U）')}
             </> : input('quantity', form.increase ? `每腿新增数量（${base}）` : validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}
           {input('slippage', '价格保护（bp）')}
+          {portions && <div className="ns-span-all" role="group" aria-label="按可平配对量回填">
+            <div className="execution-actions">
+              <strong>平仓比例</strong>
+              {[25, 50, 100].map(percent => {
+                const quantity = portions.options?.find(option => option.percent === percent)?.quantity;
+                return <button key={percent} type="button" className="button secondary" disabled={!quantity}
+                  title={quantity ? `每腿 ${quantity} ${base}` : portions.issue || '不足一个共同步长'}
+                  onClick={() => {
+                    if (!quantity || !portions.matched) return;
+                    const closePortion = { percent, matched: portions.matched };
+                    setForm(prev => prev.timed
+                      ? { ...prev, closePortion, timed: { ...prev.timed, totalQuantity: quantity } }
+                      : { ...prev, closePortion, quantity });
+                    setMessage(null);
+                  }}>{percent}%</button>;
+              })}
+            </div>
+            <small className="muted">{portions.issue || `配对量 ${portions.matched} ${base}，按共同步长 ${portions.step} 向下取整。仅回填每腿${timed ? '总量' : '数量'}，仍需预览和确认。`}</small>
+          </div>}
           {form.increase ? <label className="execution-choice ns-span-all">首腿挂单交易所
             <select value={form.makerLeadSide ?? ''} onChange={event => {
               const side = event.target.value;
@@ -1041,7 +1086,7 @@ function Ticket({
           </label>}
           {form.mode === 'close' && !timed && <label className="ns-checkbox-line ns-span-all">
             <input type="checkbox" checked={Boolean(form.emergencyClose)} onChange={event => set('emergencyClose', event.target.checked || undefined)} />
-            <span>紧急减险平仓（按 L084 豁免整点 00:00–04:00 UTC 平仓防踩踏冻结）</span>
+            <span>紧急减险平仓（豁免每小时整点后前 4 分钟的主动平仓冻结）</span>
           </label>}
           {form.mode === 'auto' && !ladder && <>{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（U）')}</>}
           {form.mode === 'auto' && !ladder?.repeat && input('rounds', '完整开平轮数')}
@@ -1057,13 +1102,14 @@ function Ticket({
             {fundingInput('exitSpreadCapPercent', '费差退出价差上限（%）')}
             {fundingInput('maxPaybackHours', '最大回本周期 ≤（小时，选填）', false)}
             {fundingInput('roundTripFeeBps', '往返摩擦费率（bp，选填）', false)}
-            {fundingInput('negativeExitPeriods', '连续退出确认期数（2–6 期）', false, true)}
+            {fundingInput('negativeExitPeriods', '连续退出采样次数（2–6 次）', false, true)}
+            <small className="muted ns-span-all">每 60 秒划分一个采样桶，同一结算时点组合在桶内只计一次。次数按采样统计，与资金费结算期数无关。</small>
             <label className="ns-checkbox-line ns-span-all">
               <input type="checkbox" checked={Boolean(form.funding.settlementFreeze)}
                 onChange={event => set('funding', { ...form.funding!, settlementFreeze: event.target.checked })} />
-              <span>整点结算后 00:00–04:00 UTC 冻结主动 Taker 平仓防踩踏（急停 / 强平 / ADL 100% 豁免）</span>
+              <span>每小时整点后前 4 分钟暂停主动 Taker 平仓（含第 4 分钟整，急停、强平及 ADL 豁免）</span>
             </label>
-            <p className="muted ns-span-all">支持 Hyperliquid、HL-XYZ、Lighter、Lighter RH、Variational、Aster 六大 DEX 与五大 CEX 的 1:1 加密及已核对股票/ETF 永续。正基差与正净费率共振直接放行，逆向基差加摩擦须在最大回本周期内回本；多期确认避免单期费率毛刺误平仓。</p>
+            <p className="muted ns-span-all">支持 Hyperliquid、HL-XYZ、Lighter、Lighter RH、Variational、Aster 六大 DEX 与五大 CEX 的 1:1 加密及已核对股票/ETF 永续。正基差与正净费率共振直接放行，逆向基差加摩擦须在最大回本周期内回本。连续采样确认可减少费率短时波动引起的误平仓。</p>
           </>}
         </div>
         {timed && <p className="muted">
@@ -1095,7 +1141,7 @@ function Ticket({
         <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
       <p>{protectionText(plan)}</p>
-      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || confirmBlockedByExpiry || stale || planUnavailable || typeof record === 'string'} title={confirmBlockedByExpiry ? PREVIEW_EXPIRED_TITLE : busy ? '正在提交确认请求，请稍候' : lookup ? '正在查询原请求结果，请稍候' : stale ? '执行状态已过期，请等待连接恢复' : planUnavailable ? '所选组合存在未绑定或异常的执行账户' : typeof record === 'string' ? '请先处理此标签页的确认记录状态' : undefined} onClick={() => void confirm(plan)}>{confirmBlockedByExpiry ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : planTicket?.increase ? '确认配对加仓' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
+      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || confirmBlockedByExpiry || stale || planUnavailable || typeof record === 'string'} title={confirmBlockedByExpiry ? PREVIEW_EXPIRED_TITLE : portionChanged ? '配对量或状态已变化，请返回修改后重新核对' : busy ? '正在提交确认请求，请稍候' : lookup ? '正在查询原请求结果，请稍候' : stale ? '执行状态已过期，请等待连接恢复' : planUnavailable ? '所选组合存在未绑定或异常的执行账户' : typeof record === 'string' ? '请先处理此标签页的确认记录状态' : undefined} onClick={() => void confirm(plan)}>{confirmBlockedByExpiry ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : planTicket?.increase ? '确认配对加仓' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
         {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}
     {message && <p role="status" className={message.tone === 'err' ? 'execution-message warning' : 'execution-message'}>{message.text}</p>}
@@ -1135,6 +1181,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
 
+  const [details, setDetails] = useState<DetailsView | null>(null);
   const [form, setForm] = useTicketDraft(pair, desk.data, desk.error);
   const setFormSynced: typeof setForm = useCallback(updater => {
     setForm(prev => {
@@ -1142,6 +1189,13 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       const changedVenues = next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue;
       let cleaned = changedVenues || next.symbol !== prev.symbol || next.mode !== prev.mode || next.sizingMode !== prev.sizingMode
         ? resetNativeRepeat(setNativeTimed(next, false)) : next;
+      if (cleaned.closePortion && cleaned.closePortion === prev.closePortion) {
+        const switched = changedVenues || cleaned.symbol !== prev.symbol || cleaned.mode !== prev.mode;
+        if (switched || (cleaned.timed?.totalQuantity ?? cleaned.quantity) !== (prev.timed?.totalQuantity ?? prev.quantity)) {
+          const { closePortion: _drop, ...rest } = cleaned;
+          cleaned = switched ? { ...rest, quantity: '' } : rest;
+        }
+      }
       if (cleaned.firstLegMaker && ((cleaned.timed && !cleaned.increase) || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
         || (!supportsFirstLegMaker(cleaned.longVenue) && !supportsFirstLegMaker(cleaned.shortVenue)))) {
         const { firstLegMaker: _drop, makerLeadSide: _side, ...rest } = cleaned;
@@ -1161,7 +1215,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   });
   const dialog = useDialogGuard();
   const refresh = desk.refresh;
-  const staleStatus = !desk.data || !!desk.error || desk.status === 'offline' || desk.status === 'paused';
+  const staleStatus = !desk.data || !!desk.resuming || !!desk.error || desk.status === 'offline' || desk.status === 'paused';
   const accepted = useCallback((id: string | null) => {
     if (id === null) setForm(prev => exitNativeIncrease(setNativeTimed(resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev), false)));
     else setForm(exitNativeIncrease);
@@ -1170,10 +1224,10 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   }, [refresh, setForm]);
 
   const triggerPrefill = useCallback((target: NativeSpreadPositionPair, action: 'increase' | 'close') => {
-    if (formLocked || staleStatus || !target.canCloseManually || (action === 'increase' && !target.increaseBaselineId)) return;
+    if (formLocked || !desk.data?.portfolio || nativeCloseIssue(desk.data.portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
     setFormSynced(prev => action === 'increase' ? prefillNativeIncrease(prev, target) : prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
-  }, [formLocked, staleStatus, setFormSynced]);
+  }, [formLocked, desk.data, staleStatus, setFormSynced]);
 
   const rates = useNativePairRates(desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs, sessionExpired);
   if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
@@ -1297,7 +1351,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         </a>
       </div>
     </section>
-    {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} /> : null}
+    {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} stale={stale} /> : null}
     {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" aria-label="待人工处理提醒">
       <div className="ns-attention-bar">
         <div className="ns-attention-summary">
@@ -1321,6 +1375,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     <div className="ns-workspace-box"><div className="ns-workspace">
       <Ticket
         form={form}
+        details={details}
         rates={rates}
         setForm={setFormSynced}
         availableSymbols={availableSymbols}
@@ -1337,6 +1392,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         shortVenue={form.shortVenue}
         quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
         refreshTrigger={0}
+        onDetails={setDetails}
         onExpired={sessionExpired}
       />
     </div></div>
@@ -1363,7 +1419,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
                 : `${VENUE_NAMES[inc.shortVenue]} 空腿被减 → ${VENUE_NAMES[inc.longVenue]} 卖出多仓`}</h3>
               <p>
                 <span className={`native-tag ${inc.status === 'completed' ? 'accent' : 'warn'}`}>{statusLabel}</span>
-                {' '}<span className="native-tag">L084 豁免整点冻结</span>
+                {' '}<span className="native-tag">紧急减仓豁免整点冻结</span>
                 {' '}{inc.reason}
               </p>
             </div>
@@ -1399,7 +1455,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
             <NativeLadderSummary ladder={ladder} base={rBase} />
           </> : <p>{spec?.funding ? nativeFundingSummary(spec) : `开仓 ≥ ${spec?.openPercent}%${spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ ${spec?.closePercent}%`} · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
           {!spec?.timed && <p>{rule.ticket.firstLegMaker ? '首腿 Alo / Post-Only 被动挂单 + 对冲腿 IOC · ' : ''}{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>}
-          {spec?.funding?.negativeExitPeriods && (rule.fundingExitStreak?.count ?? 0) > 0 && <p>连续负费率退出确认：{rule.fundingExitStreak!.count} / {spec.funding.negativeExitPeriods} 期</p>}
+          {spec?.funding?.negativeExitPeriods && (rule.fundingExitStreak?.count ?? 0) > 0 && <p>连续退出采样 {rule.fundingExitStreak!.count} / {spec.funding.negativeExitPeriods} 次（每 60 秒一桶）</p>}
           {rule.fundingSwitch && <p className="ns-switch-hint">{rule.fundingSwitch.note}</p>}
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
           {rule.jobId && <button type="button" className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}

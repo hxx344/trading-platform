@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { pairKey } from '../../src/crossex/pair.ts';
 import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { pumpFeed, gate, hl } from '../../test/crossex-hyperliquid-fixture.ts';
 import { layout, quote, tradingSite } from './crossex-fixture.mjs';
@@ -474,6 +475,9 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
       body.ownedPair = kind === 'other' ? { ...body.activePair, ratio: '1' } : body.activePair;
       body.account.positions = body.owned = { GATE: '0', BINANCE: a, OKX: '0' };
       body.account.positionsBySymbol = body.ownedBySymbol = { BINANCE_FUTURE_KORU_USDT: a, GATE_FUTURE_EWY_USDT: b };
+      body.portfolio.pairs = [{ key: pairKey(body.ownedPair), pair: body.ownedPair, revision, saved: false,
+        ownedA: a, ownedB: b, residual: kind !== 'both', pending: false, job: null, adl: false, rebalance: false,
+        reservedUsd: '0', exposureUsd: null, pnlUsd: null, spreadBps: null, at: null, notice: null }];
     }
     await route.fulfill({ json: body });
   });
@@ -501,6 +505,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   assert.equal(await rows.count(), 1);
   assert.equal(await page.locator('.cx-funding-strip').count(), 0);
   await page.locator('.cx-rebalance .cx-preview').getByText(/开仓/).waitFor();
+  assert.ok(await page.getByRole('button', { name: '平仓 25%' }).isDisabled());
   await page.getByRole('button', { name: '只减风险' }).click();
   await page.locator('.cx-rebalance .cx-preview').waitFor({ state: 'detached' });
   kind = 'both';
@@ -511,8 +516,9 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   const profit = page.getByLabel('组合净浮盈止盈 USD');
   await profit.fill('120');
   await page.getByLabel('单批首腿风险上限 USD').fill('5000');
-  for (const name of ['平仓 50%', '全部退出', '平仓 25%']) {
+  for (const [name, qty] of [['平仓 50%', '50'], ['全部退出', '100'], ['平仓 25%', '25']]) {
     await page.getByRole('button', { name }).click();
+    assert.equal(await page.getByLabel('主腿总股数').inputValue(), qty);
     assert.equal(await profit.inputValue(), '120');
     assert.equal(await page.getByLabel('单批首腿风险上限 USD').inputValue(), '5000');
   }

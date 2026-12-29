@@ -227,8 +227,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       },
     };
     engine = make({ ...options, market, now, ...(id === PRIMARY ? {} : {
-      notifyOnce: options.notifyOnce ? (key: string, message: string) => options.notifyOnce!(
-        'cx-' + id.slice(0, 16) + '-' + key, pair!.legA.symbol + ' / ' + pair!.legB.symbol + ' · ' + message) : undefined,
+      notifyOnce: options.notifyOnce ? (key, message, category) => options.notifyOnce!(
+        'cx-' + id.slice(0, 16) + '-' + key, pair!.legA.symbol + ' / ' + pair!.legB.symbol + ' · ' + message, category) : undefined,
       holdLocks: async targets => {
         await primary.ready;
         if (engines.has(id) && !primary.lockReady(targets[0]!.accountId)) await primary.acquireRecoveryLock(stopping);
@@ -629,6 +629,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     command, seal, status(operation: string, request: string, subject: string) {
       return inflight.has(request) ? {state: 'unknown'} as const : primary.status(operation, request, subject);
     },
+    riskBinding: primary.riskBinding, marginSnapshot: primary.marginSnapshot,
     latestAccount, readCredentialsForReuse: primary.readCredentialsForReuse,
     performanceOrders() {
       const original = primary.performanceOrders(), s = readonlyState();

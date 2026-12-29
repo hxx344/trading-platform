@@ -6,6 +6,7 @@ import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand,
 import { meetsThreshold, nativeMakerLeadIsShort, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativeBooks, type NativePair, type NativeTimed } from '../native-contracts.ts';
 import { knownEquityTickerOf } from '../live/native-symbols.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
+import { observeRule, ruleBlockCause, type RuleChecks } from './alerts.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { advanceNegativeFundingStreak, detectFundingLegSwitchFromSignal, evaluateFundingPayback, evaluateSettlementCloseFreeze } from './funding-guard.ts';
 import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
@@ -135,7 +136,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const monotonicAt = monotonicNow();
     return { wallAt: hooks.now(), monotonicAt };
   };
-  const view = ({ principals: _principals, fundingIdentity: _identity, timedGrid: _grid, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
+  const view = ({ principals: _principals, fundingIdentity: _identity, timedGrid: _grid, pending, renewContinuation: _renewContinuation, alert: _alert, ...rule }: Rule) => ({
     ...rule, positionVerified: rule.positionVerified && !inFlight(rule.phase), jobId: pending?.jobId ?? rule.lastJob, observation: observations.get(rule.id) ?? null,
   });
   /** Called again inside the executor's confirm transaction, including for manual previews issued before the rule started. */
@@ -234,6 +235,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   function review(rule: Rule, reason: string) {
     rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
     save(rule);
+    observeRule(db, hooks.fence, rule, hooks.now);
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
     previewAfter.delete(rule.id);
@@ -415,9 +417,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return now.wallAt;
     };
   }
-  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean, targeted: boolean, scheduled: boolean) {
-    if (inFlight(rule.phase)) { reconcile(rule); return; }
-    if (rule.phase === 'review') return;
+  async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean, targeted: boolean, scheduled: boolean, checks: RuleChecks) {
+    // Only an actual evaluation can clear a blockage. Throttled, skipped and stale
+    // passes below provide no evidence of recovery.
+    if (inFlight(rule.phase)) { reconcile(rule); return true; }
+    if (rule.phase === 'review') { observeRule(db, hooks.fence, rule, hooks.now); return; }
     const venues = [rule.ticket.longVenue, rule.ticket.shortVenue];
     const throttle = scheduled && !strategy.needsContinuity && venues.includes('binance') && venues.includes('bybit');
     if (throttle && monotonicNow() < (previewAfter.get(rule.id) ?? 0)) return;
@@ -525,7 +529,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         const action = rule.held === '0' ? 'open' : 'close';
         observations.set(rule.id, action === 'open' ? { percent: spreadPercent(action, incoming), at: hooks.now(), action }
           : { percent: spreadPercent(action, closeBooks), at: closeObservedAt, action });
-        return;
+        return true;
       }
     }
     const action = timed ? rule.ticket.action : move?.action ?? (rule.phase === 'holding' ? 'close' : 'open');
@@ -538,7 +542,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (timed && !meetsThreshold(action, books, timed.spreadPercent)) {
       const note = timedWaiting(action);
       if (rule.note !== note) { rule.note = note; save(rule); }
-      return;
+      return true;
     }
     const guard = spec.funding;
     const fundingExit = !!guard && action === 'close' && !meetsThreshold(action, books, level.closePercent);
@@ -575,11 +579,12 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         if (!fundingExit) return;
       }
       const signal = hooks.funding?.(rule.ticket);
-      if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('quote_incomplete', '等待双腿新鲜资金费与结算时间', 409);
+      if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('funding_missing', '等待双腿新鲜资金费与结算时间', 409);
       if (signal.identity !== rule.fundingIdentity) return reject('native_binding', '资金费合约身份已变化，请核对持仓', 409);
+      checks.funding = true;
       if (action === 'open') {
         if (signal.gapPct < guard.openAnnPct) {
-          return reject('quote_incomplete', '等待开仓资金费差达标', 409);
+          return reject('funding_wait', '等待开仓资金费差达标', 409);
         }
         if (guard.maxPaybackHours !== undefined) {
           const payback = evaluateFundingPayback({
@@ -614,10 +619,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         updateFundingStreak(streak.state, switchInfo);
       }
       if (!streak.belowExitThreshold) {
-        return reject('quote_incomplete', '等待平仓价差或退出费差达标', 409);
+        return reject('funding_wait', '等待平仓价差或退出费差达标', 409);
       }
       if (!streak.shouldExit) {
-        return reject('funding_exit_confirming', `净年化费差 ${signal.gapPct.toFixed(2)}% 低于退出阈值（连续 ${streak.state.count}/${streak.requiredPeriods} 期），继续确认防单期毛刺`, 409);
+        return reject('funding_exit_confirming', `净年化费差 ${signal.gapPct.toFixed(2)}% 低于退出阈值（连续 ${streak.state.count}/${streak.requiredPeriods} 次采样确认），等待下一次有效采样`, 409);
       }
     };
     let bounds: [string, string];
@@ -630,7 +635,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         openChecks.set(rule.id, activeCheck);
       }
       const intent = activeCheck.check({ ...timing, books, advanced, generations: [books[0].connectionGeneration, books[1].connectionGeneration] });
-      if (!intent) return;
+      if (!intent) return true;
       openChecks.delete(rule.id);
       bounds = intent.bounds;
     } else {
@@ -657,7 +662,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
             updateFundingStreak(streak.state);
           }
         }
-        return;
+        return true;
       }
       checkFunding(true);
       bounds = spreadPrices(action, books);
@@ -674,6 +679,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
     const openCap = action === 'close' ? undefined : timed ? timedOpenCap(timed, ticket.quantity, add(rule.held, ticket.quantity)) : move?.openCap ?? spec.maxLegUsdt;
     if (throttle) previewAfter.set(rule.id, monotonicNow() + 1_000);
+    checks.preview = true;
     const plan = await hooks.preview(ticket, session, bounds, openCap ? {
       cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt,
       ...(rule.principals.some(p => p.binanceAutoLower === true) ? { binanceAutoLower: true } : {}),
@@ -693,7 +699,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       plan.quoteEvidence.some(quote => units(quote.bid) * units(ticket.quantity) < units(ladder.minOrderUsdt) * units('1')))) {
       reject('native_budget', '最新盘口下的梯度委托超出单笔金额范围或累计额度，等待下一次报价', 409);
     }
-    hooks.fence(() => {
+    return hooks.fence(() => {
       if (!current()) return;
       checkFunding();
       const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
@@ -708,6 +714,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       rule.phase = 'working'; rule.note = (move ? `第 ${move.index + 1} 档 · ${move.quantity} · ` : '') + (action === 'open' ? '开仓执行中' : fundingExit ? '费差收窄，平仓执行中' : '平仓执行中');
       // A job cannot survive without its owning rule's progress, or vice versa.
       update(rule);
+      return true;
     });
   }
   async function pass(selected: ReadonlySet<string> | undefined, scheduled: boolean) {
@@ -718,10 +725,15 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       if (!running()) return;
       const rule = read(row.id);
       if (rule.phase === 'ended') continue;
+      const checks = { funding: false, preview: false };
       try {
         const { automation } = parseNativeTicket(rule.ticket);
         if (!automation) throw new ContractError(409, 'native_preview', '原生规则缺少自动开平仓参数');
-        await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running, !!selected, scheduled);
+        const observed = await evaluate(rule, nativeOpenStrategy(automation.openStrategy), running, !!selected, scheduled, checks);
+        if (observed && rule.alert && rule.phase !== 'review' && running()) {
+          try { observeRule(db, hooks.fence, read(rule.id), hooks.now, undefined, checks); }
+          catch { /* A concurrent stop or an unreadable snapshot is not recovery evidence. */ }
+        }
       } catch (error) {
         if (!running()) return;
         // Lost single-writer lease: abort pass immediately without mutating memory maps or writing review state.
@@ -742,6 +754,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           if (inFlight(latest.phase)) {
             // Journal reads may themselves be unavailable. Keep the accepted job ID for the next pass.
             if (latest.note !== note) { latest.note = note; save(latest); }
+            observeRule(db, hooks.fence, latest, hooks.now, 'journal');
             continue;
           }
           const transient = error instanceof ContractError && ([
@@ -749,12 +762,15 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
             'quantity_range', 'price_step', 'min_notional', 'preview_invalid', 'preview_generation', 'shutting_down', 'native_preview_timeout',
             'l205_quota_exceeded', 'l205_store_unavailable', 'l205_conflict', 'apyx_busy', 'exdiv_arb_busy', 'symbol_locked',
             'loss_breaker_open', 'loss_breaker_unknown',
-            'funding_payback', 'funding_exit_confirming', 'settlement_freeze',
+            'funding_wait', 'funding_missing', 'funding_payback', 'funding_exit_confirming', 'settlement_freeze',
           ].includes(error.code)
             || (!!latest.ticket.automation.ladder && (error.code === 'notional_total_cap'
               || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
           if (!transient) review(latest, note);
-          else if (latest.note !== note) { latest.note = note; save(latest); }
+          else {
+            if (latest.note !== note) { latest.note = note; save(latest); }
+            if (error.code !== 'shutting_down') observeRule(db, hooks.fence, latest, hooks.now, ruleBlockCause(error.code), checks);
+          }
         } catch (writeError) {
           if (writeError instanceof ContractError && writeError.code === 'writer_lost') return;
           throw writeError;

@@ -81,6 +81,16 @@ function fixture(replies: Record<string, unknown> = {}, guard?: () => void, uid?
   return { calls, client };
 }
 
+test('全户风险只读账户与持仓，校验绑定，不将异户列表或读取异常看作空仓', async () => {
+  const { client, calls } = fixture({ positions: [{ ...position, mark_price: '10', liq_price: '9.5' }] }, undefined, '19');
+  const value = await client.marginSnapshot!();
+  assert.equal(value.equity, '100000');
+  assert.equal(value.positions?.[gate]?.liqPrice, '9.5');
+  assert.deepEqual(calls.map(c => c.method + ' ' + c.path).sort(), ['GET accounts', 'GET positions']);
+  assert.equal((await fixture({ positions: [{ ...position, user_id: '18' }] }, undefined, '19').client.marginSnapshot!()).positions, null);
+  await assert.rejects(fixture({}, undefined, '18').client.marginSnapshot!());
+});
+
 test('资金费独占在仓从私有持仓编号核对，当前整仓与本组不符则不归属', async () => {
   const pair = legacyKoruPair('BINANCE'), at = Number(stamp);
   const { client, calls } = fixture({

@@ -1975,6 +1975,25 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
 
   const adlOrder = (row: Row) => parseAdlOrder(row, id(uid));
   return {
+    async marginSnapshot() {
+      check(!!uid, '缺少绑定账户');
+      const at = Date.now();
+      const [funds, holdings] = await Promise.allSettled([readBalance(false), readPositions(true)]);
+      if (funds.status !== 'fulfilled') throw funds.reason;
+      checkAccount(isRecord(funds.value), 'CrossEx 账户读取失败');
+      const { user, initial, maintenance, imRate, mmRate, equity } = parseBalance(funds.value, uid);
+      const snapshot = { at, equity, initialMargin: initial, maintenanceMargin: maintenance,
+        initialMarginRate: imRate, maintenanceMarginRate: mmRate };
+      if (holdings.status !== 'fulfilled') return { ...snapshot, positions: null };
+      const fields: PositionFields = {
+        positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {}, risksBySymbol: {}, risks: {},
+        leverage: { GATE: '', BINANCE: '', OKX: '' },
+      };
+      try {
+        parsePositions(fields, holdings.value, user, new Set(['*']), {}, false, true);
+        return { ...snapshot, positions: fields.positionDetailsBySymbol ?? {} };
+      } catch { return { ...snapshot, positions: null }; }
+    },
     async adlRank(sym) {
       const info = parseSymbolInfo(sym);
       check(info && resolveTracked().includes(sym));

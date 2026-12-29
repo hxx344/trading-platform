@@ -217,7 +217,7 @@ export interface ServiceOptions {
     check(plan: Job['plan'], quotes?: import('./market.ts').Market, account?: Account): void;
     reset(plan: Job['plan']): string;
   } | undefined;
-  notifyOnce?: (key: string, text: string) => void;
+  notifyOnce?: import('./task-alerts.ts').CrossExNotify;
   log?: (line: string) => void;
   dir: string;
   assertWriter: () => void;
@@ -3179,6 +3179,19 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         stopPending = halted = false;
       } catch { /* 未落盘证据恢复时再原子停用，重启由停止标记接管。 */ }
       wake();
+    },
+    riskBinding: () => book.state.binding ? book.state.bindingVersion : null,
+    async marginSnapshot(version: string) {
+      await ready;
+      assertActive();
+      const binding = book.state.binding;
+      if (!binding || book.state.bindingVersion !== version) return null;
+      const api = clientFactory(connected(), undefined, undefined, binding.uid);
+      const snapshot = await api.marginSnapshot?.();
+      assertActive();
+      if (!snapshot || book.state.bindingVersion !== version || book.state.binding?.uid !== binding.uid) return null;
+      connected();
+      return snapshot;
     },
     handoffAccount: async () => {
       await ready;

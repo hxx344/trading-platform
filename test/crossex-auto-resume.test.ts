@@ -26,6 +26,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
   };
   const orders: Order[] = [], notices: string[] = [], noticeKeys = new Set<string>();
+  const transitions: { text: string; category?: string }[] = [];
   let sent = 0, locked = false;
   const flags = {
     now: Date.now(), shortBid: '10.01', hidden: false, lost: false, limited: 0,
@@ -49,7 +50,12 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     async pause(ms) { flags.now += ms; },
     holdLocks: async () => { assert.equal(locked, false); locked = true; return { release() { locked = false; } }; },
     market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
-    notifyOnce: (key, text) => { if (!noticeKeys.has(key)) { noticeKeys.add(key); notices.push(text); } },
+    notifyOnce: (key, text, category) => {
+      if (noticeKeys.has(key)) return;
+      noticeKeys.add(key);
+      if (key.includes('cx-task-')) transitions.push({ text, category });
+      else notices.push(text);
+    },
     clientFactory: (_credentials, _fetch, guard) => ({
       readBackoff: () => flags.limited,
       async account() { return structuredClone({ ...a, at: flags.now }); },
@@ -91,7 +97,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials: { key: 'fictional-key', secret: 'fictional-secret' } });
   const job = async () => (await state()).job!;
   return {
-    a, flags, orders, notices, state, job, command,
+    a, flags, orders, notices, transitions, state, job, command,
     get sent() { return sent; },
     get service() { return service; },
     restart(edit?: (s: Ledger) => void) {
@@ -143,6 +149,9 @@ test('分批开仓对冲被拒后自动补齐缺失腿并续跑到完成，无�
   assert.equal((await f.job()).done, '45');
   assert.equal(texts(f, 'koru-br-').length, 0);
   assert.equal(new Set(f.orders.map(o => o.text)).size, f.orders.length);
+  assert.ok(f.transitions.some(n => n.category === 'crossex-fault' && n.text.includes('待核对')));
+  assert.ok(f.transitions.some(n => n.category === 'crossex-progress' && n.text.includes('已恢复')));
+  assert.ok(f.transitions.some(n => n.category === 'crossex-progress' && n.text.includes('已完成')));
   assert.deepEqual(f.notices, []);
 });
 

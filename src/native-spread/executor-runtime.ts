@@ -426,6 +426,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,
     nativeState: () => nativeStateView(),
+    // Private identity for background latches only. Never include in a view or HTTP response.
+    nativeRiskAccounts: () => nativePortfolio?.boundPositions().map(({ binding }) =>
+      ({ venue: binding.venue, identity: accountKey(binding) })) ?? [],
     nativeOverviewState: () => nativeOverviewStateView(),
     nativePortfolioAccounts: (): NativePortfolioAccountsSnapshot => nativePortfolio
       ? nativePortfolio.accountsSnapshot()

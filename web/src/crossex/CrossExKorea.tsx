@@ -8,7 +8,7 @@ import { koreaPair, ownedSymbolMap } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { useLiveResource } from '../use-live-resource.ts';
 import { stamp } from '../labels.ts';
-import { closeSwitchPatch, num } from './crossex-form.ts';
+import { closeQuickAmounts, closeSwitchPatch, num } from './crossex-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
 type Props = { vm: CrossExVM; state: State };
@@ -95,12 +95,10 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
   const cost = pricing && plan && pricing.expiresAt > now ? koreaCost(pricing) : null;
   const edge = cost && plan?.action === 'open' && plan.korea?.dividendBps != null && v.discount && v.premium
     ? new Decimal(plan.korea.dividendBps).minus(v.discount).minus(v.premium.mul(3)).minus(cost).minus(new Decimal(plan.feeBps).mul(4)) : null;
-  function fillClose(percent: number) {
-    const step = state.market.gate.rule?.step;
-    if (!step) return;
-    const stepDec = new Decimal(step);
-    if (!stepDec.isFinite() || stepDec.lte(0)) return;
-    const qty = new Decimal(owned[KORU] ?? '0').abs().mul(percent).div(100).div(stepDec).floor().mul(stepDec).toFixed();
+  const closeAmounts = locked || vm.switchingShort ? null : closeQuickAmounts(state, activePair, now);
+  function fillClose(percent: 25 | 50 | 100) {
+    const qty = closeAmounts?.[percent];
+    if (!qty) return;
     vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
@@ -121,7 +119,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
       {held && <div className="toolbar">
         <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.getRebalancePreview(activePair, 'hedge')}>补齐缺腿</button>
         <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.getRebalancePreview(activePair, 'reduce')}>只减风险</button>
-        {[25, 50, 100].map(n => <button type="button" key={n} className="button secondary" disabled={locked || !v.na.gt(0) || !v.nb.gt(0)} onClick={() => fillClose(n)}>
+        {([25, 50, 100] as const).map(n => <button type="button" key={n} className="button secondary" disabled={!closeAmounts?.[n]} onClick={() => fillClose(n)}>
           {n === 100 ? '全部退出' : '平仓 ' + n + '%'}
         </button>)}
       </div>}

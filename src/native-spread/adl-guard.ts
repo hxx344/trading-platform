@@ -12,6 +12,7 @@ import { manualBaseQuantity, nativePairSupported } from '../live/pepe-units.ts';
 import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
 import { NATIVE_PORTFOLIO_READ_MS, sameNativePair, type NativePair } from '../native-contracts.ts';
 import { evaluateSettlementCloseFreeze } from './funding-guard.ts';
+import { publishAdlNotices, type AdlNotices } from './alerts.ts';
 
 /**
  * 策略 5B — 双腿监控 ADL 被动减仓识别与对侧极速三档递进保护限价 `reduceOnly` IOC 同步减仓。
@@ -271,6 +272,8 @@ export interface NativeAdlAttemptRecord {
 }
 
 export interface NativeAdlIncident {
+  notices?: AdlNotices;
+  reconciliationAnnounced?: true;
   id: string;
   pairKey: string;
   symbol: string;
@@ -579,9 +582,24 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   let legacyRecovered = false;
   let advanceCursor = 0;
   let serialQueue: Promise<unknown> = Promise.resolve();
+  const pendingNotices = new Set<string>();
+
+  // Read back committed snapshots only. A broken alert sink cannot roll back a
+  // reduction or skip reconciliation. Rotate failed entries so newer ones can pass.
+  function flushNotice(id: string) {
+    pendingNotices.delete(id);
+    try {
+      const item = readIncident(id);
+      if (item) publishAdlNotices(db, fence, item);
+    } catch { pendingNotices.add(id); }
+  }
+  function flushNotices() {
+    const count = Math.min(20, pendingNotices.size);
+    for (let i = 0; i < count; i++) flushNotice(pendingNotices.values().next().value!);
+  }
 
   function runExclusive<T>(work: () => Promise<T>): Promise<T> {
-    const next = serialQueue.then(work, work);
+    const next = serialQueue.then(work, work).finally(flushNotices);
     serialQueue = next.catch(() => undefined);
     return next;
   }
@@ -637,6 +655,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       let item: NativeAdlIncident;
       try { item = JSON.parse(row.json) as NativeAdlIncident; }
       catch (error) { failure ??= error; continue; }
+      if (item.notices) pendingNotices.add(item.id);
       const open = unresolvedAttempts(item);
       if (!awaitsLegacyQuery(item)) continue;
       fence(() => saveIncident({
@@ -682,6 +701,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
   function saveIncident(incident: NativeAdlIncident): void {
     if (!tableReady) return;
+    if (incident.acknowledgedAt === null && (incident.status === 'completed' || incident.status === 'manual_review')) {
+      incident.notices = { ...incident.notices, outcome: incident.status };
+    }
+    if (incident.notices) pendingNotices.add(incident.id);
     db.prepare(`INSERT INTO native_adl_incidents(id, pair_key, status, created_at, updated_at, json)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at, json=excluded.json`)
@@ -1021,6 +1044,12 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const open = unresolvedAttempts(current).reverse();
     const op = open.find(item => item.reconcileChecks < maxReconcileChecks) ?? open[0];
     if (!op) return current;
+    // A routine sending checkpoint is not an uncertain result. Announce only
+    // when we actually have to query, including a sending record after restart.
+    if (!current.reconciliationAnnounced) {
+      current.notices = { ...current.notices, reconcile: true };
+      current.reconciliationAnnounced = true;
+    }
     const target = reductionRoute(current);
     const binding = boundAccount(target.venue);
     const connector = byVenue.get(target.venue);
@@ -1491,6 +1520,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       }, pauseNote) ?? null;
       const record: NativeAdlIncident = {
         id,
+        notices: { start: classified.targetReduceQuantity },
         pairKey: pKey,
         symbol: trigger.symbol,
         shortVenue: trigger.shortVenue,
@@ -1546,6 +1576,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         shortEntryPrice: trigger.shortEntryPrice ?? null, shortMarkPrice: trigger.shortMarkPrice ?? null,
       });
     }
+    flushNotice(incident.id);
     const settled = await driveReduction(incident.id);
     if (settled) settleBaseline(settled);
     return { triggered: true, incident: settled ?? incident };
@@ -1586,6 +1617,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     for (const id of nextAdvanceBatch()) {
       try {
         const item = readIncident(id);
+        if (item?.notices) pendingNotices.add(id);
         const updated = item?.status === 'awaiting_reconcile' ? await reconcileIncidentInternal(id)
           : item?.status === 'reducing' ? await driveReduction(id) : item;
         if (updated) settleBaseline(updated);
@@ -1853,7 +1885,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     const recent = listIncidents(20);
     const open = listOpenIncidents();
     const openIds = new Set(open.map(item => item.id));
-    const incidents = [...open.slice(0, 100), ...recent.filter(item => !openIds.has(item.id))].map(({ shortAccountKey: _sk, longAccountKey: _lk, ...publicRow }) => ({
+    const incidents = [...open.slice(0, 100), ...recent.filter(item => !openIds.has(item.id))].map(({ shortAccountKey: _sk, longAccountKey: _lk,
+      notices: _notices, reconciliationAnnounced: _announced, ...publicRow }) => ({
       ...publicRow, attempts: publicRow.attempts.map(({ varOrderIdentity: _id, evidence: _e, evidencePrice: _p, ...op }) => op),
     }));
     return {

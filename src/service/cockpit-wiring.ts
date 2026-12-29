@@ -156,6 +156,7 @@ export interface CockpitWiringInput {
   tokenRegimeState?: () => unknown;
   alerts?: GlobalRiskCollectors['alerts'];
   credentialReuse?: CredentialReuseManager | null;
+  deskRisk?: Pick<ReturnType<typeof import('./desk-risk.ts').createDeskRisk>, 'run' | 'stop'>;
   gateMarginCache?: GateMarginCache | null;
   nativeGateUidHash?: () => string | null;
   readL205?: (() => unknown) | null;
@@ -1316,10 +1317,8 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     views,
     module: {
       http: cockpitHttp(views),
-      run: input.gateMarginCache
-        ? ctx => input.gateMarginCache!.run(ctx)
-        : async () => undefined,
-      beginStop: () => { input.gateMarginCache?.beginStop(); },
+      run: async ctx => { await Promise.all([input.gateMarginCache?.run(ctx), input.deskRisk?.run(ctx)]); },
+      beginStop: () => { input.deskRisk?.stop(); input.gateMarginCache?.beginStop(); },
     },
     invalidateOverview,
     close: () => {
@@ -1328,6 +1327,7 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
       if (dexTimer) { clearInterval(dexTimer); dexTimer = null; }
       dexRefreshAbort?.abort();
       shutdownAbort.abort();
+      input.deskRisk?.stop();
       input.gateMarginCache?.close();
       controller.close();
     },

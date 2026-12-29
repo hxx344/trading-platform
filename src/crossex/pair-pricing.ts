@@ -201,7 +201,7 @@ export function estimatePairBatchUsd(
 }
 
 // 主腿步长 × 配比与对冲腿步长的最小公倍数，再折回主腿单位。
-function pairStep(pair: PairConfig, a: string, b?: string) {
+export function pairStep(pair: PairConfig, a: string, b?: string) {
   if (pair.ratioMode !== 'qty' || !b) return a;
   let x = new D(a).times(pair.ratio), y = new D(b);
   while (y.gt(0)) [x, y] = [y, x.mod(y)];

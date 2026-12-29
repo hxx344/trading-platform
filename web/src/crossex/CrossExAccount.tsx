@@ -1,3 +1,4 @@
+import { distanceText, marginRisk } from '../../../src/dual-leg/margin-risk.ts';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
@@ -515,6 +516,11 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
           /></>}
         </div>
         {thermo && <RiskThermometer thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
+        {account && !vm.unavailable && account.at <= vm.now && vm.now - account.at < 6000 && <small className="muted">
+          全户共享 · {marginRisk({ equity: account.equity, initialMargin: account.initialMargin,
+            maintMargin: account.maintenanceMargin, initialRate: account.initialMarginRate,
+            maintenanceRate: account.maintenanceMarginRate, currency: 'USD' }).text} · 各腿强平距离仅供参考
+        </small>}
         {held.length > 0 ? <>
           <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
           <div className="table-wrap"><table className="data cx-pos-table">
@@ -559,7 +565,8 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
                       ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
                       : null}
                 </td>
-                <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, priceDigits) : '—'}</td>
+                <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, priceDigits) : '—'}<small>{account && !vm.unavailable && account.at <= vm.now && vm.now - account.at < 6000
+                    ? distanceText(detail?.markPrice, detail?.liqPrice, new Decimal(posQty).gt(0) ? 'long' : 'short') : '距强平待核'}</small></td>
                 {fund ? <td>
                   {fund.rateText}
                   {settleText && <small className="cx-cell-note">{settleText}</small>}

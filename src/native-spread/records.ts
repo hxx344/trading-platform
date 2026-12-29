@@ -2,6 +2,7 @@ import type { Action } from '../contracts.ts';
 import { cmp, isMultiple } from '../decimal.ts';
 import { nativeMakerLeadIsShort, parseNativeTicket, type NativeAutomation, type NativeLadder, type NativeOpenStrategyId, type NativeTicket, type NativeTimed } from '../native-contracts.ts';
 import type { TimedGrid } from './timed.ts';
+import type { RuleAlertState } from './alerts.ts';
 
 export type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
 export interface Principal {
@@ -13,6 +14,7 @@ export interface Principal {
 }
 export type RuleTicket = NativeTicket & { automation: NativeAutomation };
 export interface Rule {
+  alert?: RuleAlertState;
   fundingIdentity?: string;
   fundingExitStreak?: { count: number; lastPeriodKey: string | null };
   fundingSwitch?: { longVenue: string; shortVenue: string; gapPct: number; note: string; at: number } | null;

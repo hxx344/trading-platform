@@ -148,3 +148,5 @@
 .ns-desk .ns-increase-rates dd { margin: 0; font-weight: 600; }
 .ns-desk .ns-increase-rates small { color: var(--text-secondary); }
 .ns-desk .ns-details-panel > .ns-settle.ns-warning-note { margin-inline: var(--ns-pad); }
+
+.ns-desk .native-cell-stack .ns-margin-risk { max-width: 34ch; white-space: normal; line-height: 1.5; }

@@ -510,7 +510,12 @@ export interface AdlView {
     discoveredAt?: number; firstSentAt?: number; completedAt?: number; slippageBps?: string;
   };
 }
+/** 全户只读巡检，无委托、可用额度或下单凭证。 */
+export type MarginSnapshot = Pick<Account, 'at' | 'equity' | 'initialMargin' | 'maintenanceMargin' |
+  'initialMarginRate' | 'maintenanceMarginRate'> & { positions: Record<string, PositionDetail> | null };
+
 export interface CrossExClient {
+  marginSnapshot?(): Promise<MarginSnapshot>;
   fundingPage?(from: number, to: number, page: number, closedSymbol?: string): Promise<{
     rows: Record<string, unknown>[]; headers: HistoryPageHeaders;
   }>;

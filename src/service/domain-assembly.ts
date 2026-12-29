@@ -28,6 +28,7 @@ import { createCredentialReuseManager, hashGateUid } from './credential-reuse.ts
 import { readCrowdSec } from './crowdsec.ts';
 import { buildDailyReportCollectors } from './daily-report-wiring.ts';
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
+import { createDeskRisk } from './desk-risk.ts';
 import { createDexLink } from './dex.ts';
 import { openExDivArb, type ExDivArbManager, type ExDivArbServiceOptions } from './exdiv-arb.ts';
 import { capYtCategory, fundingArbCategory, healthCategory, mevCategory, tokenRegimeCategory } from './feishu-alerts.ts';
@@ -507,7 +508,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   const crossEx = config.crossExKoru !== false
     ? openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck,
       dividendDesk: () => refs.exdivArb?.engine?.cross,
-      notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'crossex-fault'); },
+      notifyOnce: (key, text, category) => { notifier.notifyOnce(key, text, category ?? 'crossex-fault'); },
       log,
     })
     : undefined;
@@ -633,6 +634,12 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     ...(tokenRegime ? { tokenRegimeState: () => (tokenRegime.views.overviewStatus ? tokenRegime.views.overviewStatus() : tokenRegime.views.state({ touch: false })) } : {}),
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
     credentialReuse,
+    deskRisk: createDeskRisk({
+      native: () => executor.nativeConfigured()
+        ? { accounts: executor.nativeOverviewState().portfolio.accounts, identities: executor.nativeRiskAccounts() }
+        : { accounts: [], identities: [] },
+      cross: crossEx, send: (text, category) => { notifier.notify(text, category); },
+    }),
     gateMarginCache,
     nativeGateUidHash: () => hashGateUid(venues.gateAccount.credentials()?.userId),
     readL205: () => l205.httpViews.snapshot(),

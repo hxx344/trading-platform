@@ -46,6 +46,7 @@ const P0_CATEGORIES = new Set<AlertCategory>([
   'dex-live',
   'mev-fault',
   'crossex-fault',
+  'native-adl-fault', 'native-rule-fault',
 ]);
 
 export function resolveAlertSeverity(text: string, category?: AlertCategory): AlertSeverity {

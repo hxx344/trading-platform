@@ -84,6 +84,7 @@ export interface NativeSpreadPositionPair {
   ruleId: string | null;
   rulePhase: string | null;
   canCloseManually: boolean;
+  manualConflict?: boolean;
   adlStatus?: 'monitoring' | 'pending' | 'waiting' | 'unavailable';
   increaseBaselineId?: string;
 }
@@ -474,6 +475,8 @@ export function summarizeNativePortfolio(
 
   // Recompute remaining unmatched quantities directly from the exact matched MutableLeg references (immune to masked accountId or split-row key collisions).
   for (const { pair, long, short } of pairLegRefs) {
+    // 常规 1:1 自然配对可能覆盖已标记的手动底仓，不能用展示量替用户填单。
+    if ([long, short].some(leg => cmp(manualMark(leg) ?? '0', leg.rem) > 0)) pair.manualConflict = true;
     pair.long.unmatchedQuantity = long.rem;
     pair.short.unmatchedQuantity = short.rem;
     pair.netQuantity = sub(pair.long.unmatchedQuantity, pair.short.unmatchedQuantity);

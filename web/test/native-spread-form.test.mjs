@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
-  matchNativeSymbols, nativeFundingKey, nativeFundingPath,
+  matchNativeSymbols, nativeFundingKey, nativeFundingPath, nativeClosePortions, nativeCloseIssue, nativeFundingSummary,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prefillNativeIncrease, exitNativeIncrease, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
 } from '../src/native-spread/native-spread-form.ts';
+import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
 const NOW = 1_800_000_000_000;
@@ -608,4 +609,63 @@ test('带入加仓清空上次委托的数量和条件，锁定配对基线，�
   const clean = exitNativeIncrease(split);
   assert.deepEqual([clean.increase, clean.timed, clean.firstLegMaker, clean.makerLeadSide, clean.quantity], [undefined, undefined, undefined, undefined, '']);
   assert.equal(setNativeTimed(split, false).quantity, '');
+});
+
+test('平仓比例只用已核对的配对量，按两腿基础币步长的最小公倍数向下取整，保留预览确认', () => {
+  const form = { symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'okx', mode: 'close', slippage: '20', rounds: '1' };
+  const slot = data => ({ data, receivedAt: NOW, failedAt: null, error: null });
+  const accounts = ['gate', 'okx'].map((venue, i) => ({
+    venue, accountMode: 'cross', accountId: '***1234', balance: slot(null),
+    positions: slot([{
+      symbol: 'BTCUSDT', venueSymbol: i ? 'BTC-USDT-SWAP' : 'BTC_USDT', side: i ? 'short' : 'long', quantity: i ? '0.057' : '0.08',
+      contractSize: i ? '0.01' : '0.002', contracts: i ? '5.7' : '40',
+      entryPrice: null, markPrice: null, notional: null, unrealizedPnl: null, quoteCurrency: 'USDT', marginMode: 'cross',
+    }]),
+  }));
+  const view = marks => summarizeNativePortfolio(accounts, [], ['gate', 'okx'], NOW, 10_000, NOW, marks);
+  const portfolio = view();
+  const pair = portfolio.pairs[0];
+  pair.adlStatus = 'monitoring';
+  const details = {
+    ...form, fetchedAt: NOW,
+    long: { side: 'long', venue: 'gate', venueSymbol: 'BTC_USDT', bound: true, spec: { contractSize: '0.002', quantityStep: '0.002' } },
+    short: { side: 'short', venue: 'okx', venueSymbol: 'BTC-USDT-SWAP', bound: true, spec: { contractSize: '0.01', quantityStep: '0.3' } },
+  };
+  const calculate = (d = details, stale = false) => nativeClosePortions(form, portfolio, d, stale);
+  const portions = calculate();
+  assert.equal(portions.step, '0.006');
+  assert.equal(portions.matched, '0.057');
+  assert.deepEqual(portions.options.map(item => item.quantity), ['0.012', '0.024', '0.054']);
+  const ticket = makeNativeTicket({ ...form, quantity: '0.012', closePortion: { matched: '0.057', percent: 25 } });
+  assert.equal(ticket.quantity, '0.012');
+  assert.equal(ticket.action, 'close');
+  assert.ok(!('closePortion' in ticket));
+  for (const d of [null, { ...details, symbol: 'ETHUSDT' }, { ...details, fetchedAt: NOW - 41_000 },
+    { ...details, long: { ...details.long, venueSymbol: 'ETHUSDT' } },
+    { ...details, long: { ...details.long, spec: { contractSize: '0.002', quantityStep: null } } },
+    { ...details, short: { ...details.short, spec: { contractSize: '1', quantityStep: '0.3' } } }]) {
+    assert.equal(calculate(d).options, undefined);
+  }
+  assert.equal(calculate(details, true).options, undefined);
+  for (const change of [{ adlStatus: 'waiting' }, { adlStatus: 'pending' }, { canCloseManually: false }, { ruleId: 'rule' },
+    { matchedQuantity: '-0.1' }, { matchedQuantity: 'invalid' }, { matchedQuantity: '0.08' }]) {
+    assert.equal(nativeClosePortions(form, { ...portfolio, pairs: [{ ...pair, ...change }] }, details, false).options, undefined);
+  }
+  const tiny = nativeClosePortions(form, { ...portfolio, pairs: [{ ...pair, matchedQuantity: '0.006' }] }, details, false);
+  assert.deepEqual(tiny.options.map(item => item.quantity), [null, null, '0.006']);
+  const marked = view(new Map([['gate:***1234:BTC_USDT:long:cross', '0.03']]));
+  assert.match(nativeCloseIssue(marked, marked.pairs[0], false), /手动底仓/);
+  accounts[0].positions.receivedAt = NOW - 41_000;
+  assert.match(calculate().issue, /过期/);
+  accounts[0].positions = { ...slot([]), error: '读取失败', failedAt: NOW };
+  assert.match(calculate().issue, /同步/);
+});
+
+test('资金费条件按采样桶确认，冻结窗口为每小时整点后前四分钟', () => {
+  const summary = nativeFundingSummary({ openPercent: '1', closePercent: '0', funding: {
+    openAnnPct: 30, closeAnnPct: -5, exitSpreadCapPercent: 3, negativeExitPeriods: 3, settlementFreeze: true,
+  } });
+  assert.match(summary, /连续 3 次采样确认.*60 秒/);
+  assert.match(summary, /每小时整点后前 4 分钟/);
+  assert.doesNotMatch(summary, /L084|00:00–04:00|连续 3 期/);
 });

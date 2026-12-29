@@ -15,7 +15,7 @@ import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
-import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { closeQuickAmounts, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
 import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
@@ -64,7 +64,8 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
   const live = !!state.account;
   const p = estimate?.pricing;
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - now) / 1000)) : 0;
-  const canClose = vm.switchingPair ? '' : availableToCloseForPair(state, activePair);
+  const closeAmounts = opening || switchingShort || vm.unavailable ? null : closeQuickAmounts(state, activePair, now);
+  const canClose = closeAmounts?.[100];
   const errors = p?.waitForSpread || vm.busyJob ? [] : [...new Set(p?.errors ?? [])];
   const legABase = baseCoinOf(activePair.legA.symbol) ?? 'KORU';
   const equityUnits = shareUnit(legABase);
@@ -82,7 +83,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
     : null;
   function field(key: TextField, label: string, unit: string) {
     return <label>{label}<span className="cx-control">
-      <input maxLength={adding && (key === 'qty' || key === 'slice') ? 43 : 22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} placeholder={key === 'amount' ? '输入金额' : undefined} onChange={event => edit({ [key]: event.target.value })} />
+      <input maxLength={(adding || !opening) && (key === 'qty' || key === 'slice') ? 43 : 22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} placeholder={key === 'amount' ? '输入金额' : undefined} onChange={event => edit({ [key]: event.target.value })} />
       <span>{unit}</span>
     </span></label>;
   }
@@ -196,6 +197,17 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
           </div>
         </div>
+        {!opening && <div className="cx-line">
+          <b>平仓比例</b>
+          <div className="cx-seg" role="group" aria-label="平仓比例">
+            {([25, 50, 100] as const).map(pct => {
+              const qty = closeAmounts?.[pct];
+              return <button type="button" key={pct} disabled={!qty}
+                title={qty ? '填入 ' + qty + ' ' + sizeUnit : !closeAmounts ? '请先核对本组持仓、委托和合约规则' : '按步长取整后数量或余仓不符合规则'}
+                onClick={() => { if (qty) edit({ qty }); }}>{pct}%</button>;
+            })}
+          </div>
+        </div>}
         {amount ? field('amount', adding ? '本次加仓参考金额' : isLegacyExec ? '每腿参考金额' : '主腿参考金额', isLegacyExec ? 'USDT' : 'USD')
           : field('qty', adding ? (isLegacyPair ? '每腿加仓股数' : '主腿加仓数量') : isLegacyExec ? '每腿总股数' : equityUnits ? '主腿总股数' : '主腿总数量', legABase)}
         {adding && !preview && vm.existingQty && <small className="muted">

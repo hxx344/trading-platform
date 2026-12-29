@@ -7,7 +7,7 @@ import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, History
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
-import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
+import { computeLegBTargetQty, D, estimatePairBatchUsd, pairStep, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountDetailFor, accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
@@ -788,7 +788,7 @@ export function availableToClose(state: Pick<State, 'owned'>, short: ShortVenue)
   return base && new Decimal(base).gt(0) ? base : '';
 }
 
-export function ownershipError(state: State, plan: Plan) {
+export function ownershipError(state: State, plan: Pick<Plan, 'short' | 'pair' | 'action' | 'qty'>) {
   const pair = resolvePair(plan);
   if (state.portfolio) {
     if (!state.activePair || !samePair(state.activePair, pair) || (state.ownedPair && !samePair(state.ownedPair, pair))) {
@@ -823,6 +823,46 @@ export function ownershipError(state: State, plan: Plan) {
   }
   if (!base || new Decimal(plan.qty).gt(base)) return '超出本模块可平股数';
   return null;
+}
+
+// 快捷比例只填主腿计划。名义组合平仓按两腿实际归属比例折回对冲腿，不能用当前标记价反算。
+export function closeQuickAmounts(state: State, pair: PairConfig, now: number) {
+  const { account, job, market: { gate, short } } = state;
+  if (!account?.uid || state.accountError || !Number.isSafeInteger(account.at) || !(account.at <= now && now < account.at + 6000) ||
+      !Array.isArray(account.openOrders) || account.openOrders.length || state.pendingLeverage || state.rebalance?.pending || state.autoRecovering ||
+      state.pendingConflict || state.iocConflict || !isTradingPair(pair) ||
+      (state.ownedPair && !samePair(state.ownedPair, pair)) || (state.activePair && !samePair(state.activePair, pair)) ||
+      (job && (job.plan.dividendMandate || job.pending || job.ioc || job.pendingHedge || job.hedgeCheck ||
+        (job.status !== 'completed' && job.status !== 'stopped')))) return null;
+  const legacy = isLegacyKoruPair(pair);
+  const current = (q: Quote, leg: PairConfig['legA']) => q.venue === leg.venue &&
+    (q.symbol === leg.symbol || (legacy && !q.symbol)) && Number.isSafeInteger(q.ruleAt) && q.ruleAt <= now && now < q.ruleAt + 30_000;
+  if (!gate.rule || !short.rule || !current(gate, pair.legA) || !current(short, pair.legB)) return null;
+  try {
+    const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
+    const a = new D(owned[pair.legA.symbol] ?? '0').times(signedFactor(pair.legA.side));
+    const b = new D(owned[pair.legB.symbol] ?? '0').times(signedFactor(pair.legB.side));
+    const minA = new D(gate.rule.min), minB = new D(short.rule.min);
+    const stepA = new D(gate.rule.step), stepB = new D(short.rule.step);
+    if (![a, b, minA, minB, stepA, stepB, new D(pair.ratio)].every(n => n.isFinite() && n.gt(0)) ||
+        !a.mod(stepA).isZero() || !b.mod(stepB).isZero() || (pair.ratioMode === 'qty' && !a.times(pair.ratio).eq(b))) return null;
+    if (ownershipError(state, { action: 'close', pair, short: pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', qty: a.toFixed() })) return null;
+    if (state.portfolio) {
+      const row = state.portfolio.pairs.find(r => r.key === pairKey(pair));
+      if (!row || !samePair(row.pair, pair) || row.revision !== state.revision || row.job?.id !== job?.id ||
+          row.residual || row.pending || row.pendingLeverage || row.dividendOwned ||
+          !new D(row.ownedA).eq(owned[pair.legA.symbol]!) || !new D(row.ownedB).eq(owned[pair.legB.symbol]!)) return null;
+    }
+    const step = pairStep(pair, gate.rule.step, short.rule.step);
+    const amount = (pct: number) => {
+      const qa = a.times(pct).div(100).div(step).floor().times(step);
+      const qb = qa.eq(a) ? b : b.times(qa).div(a).div(stepB).floor().times(stepB);
+      if (qa.gt(1e12) || qa.dp() > 24 || qa.lt(minA) || qb.lt(minB) ||
+          (qa.lt(a) && (a.minus(qa).lt(minA) || b.minus(qb).lt(minB)))) return '';
+      return qa.toFixed();
+    };
+    return { 25: amount(25), 50: amount(50), 100: amount(100) };
+  } catch { return null; }
 }
 
 export function leverageBarrier(state: State, now: number) {
@@ -1797,9 +1837,9 @@ function field(text: string, title: string, low: number, high?: number, integer 
   return value;
 }
 
-// 金额折算后的数量可能超过普通手填框的位数。加仓按 parsePlan 的数量格式和上限核对。
+// 归属持仓和金额折算后的数量可能超过普通手填框的位数。加仓和平仓沿用 parsePlan 数量范围。
 function quantityField(draft: Draft, key: 'qty' | 'slice', title: string) {
-  if (!draft.addition) return field(draft[key], title, 0);
+  if (!draft.addition && draft.action !== 'close') return field(draft[key], title, 0);
   const value = draft[key].trim();
   if (!/^\d{1,18}(?:\.\d{1,24})?$/.test(value) || new D(value).gt(1e12)) throw new Error('请填写有效的' + title);
   return value;

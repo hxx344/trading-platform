@@ -13,6 +13,7 @@ import type { PairLeverageProgress } from './pair-leverage.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
+import { alertPair, reportTaskTransition, type CrossExNotify } from './task-alerts.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -139,6 +140,7 @@ export function ledgerStore() {
     budgets: {} as DailyBudgets,
     rows: new Map<string, Entry>(),
     listeners: new Map<string, (entry: Entry) => void>(),
+    notify: undefined as CrossExNotify | undefined,
     blocked: new Map<string, () => boolean>(),
     reservations: new Map<string, NonNullable<Ledger['reservation']>>(),
     recent: undefined as undefined | { limit: number; groups: Map<string, ExecutionRecord[]>; truncated: boolean },
@@ -148,7 +150,7 @@ export function ledgerStore() {
 export type LedgerStore = ReturnType<typeof ledgerStore>;
 
 export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void, now = Date.now,
-  notify?: (key: string, message: string) => void, store = ledgerStore(), id = 'primary', pair?: PairConfig) {
+  notify?: CrossExNotify, store = ledgerStore(), id = 'primary', pair?: PairConfig) {
   assertWriter();
   const dbPath = join(dir, 'crossex-koru.sqlite');
   let revision = 0;
@@ -167,6 +169,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let db: DatabaseSync | null = null;
   let stmts: PreparedStatements | null = null;
   const primary = id === 'primary';
+  if (primary) store.notify = notify;
   const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
   const closeMarker = () => marker(JSON.stringify(['maker-close', state.bindingVersion, id, state.job?.id]));
   // Only the generated order reference is stored. A missing or partial reference
@@ -430,8 +433,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       }
     }
     const extraExecs: { scope: string; binding: string; order: Order; scopeSuffixId?: boolean }[] = [];
+    const send = store.notify ?? notify;
+    const changes: { scope: string; before: Ledger; after: Ledger }[] = [];
     for (const [key, row] of next) {
       if (store.rows.get(key) === row) continue;
+      if (send) changes.push({ scope: key, before: key === id ? previous : store.rows.get(key)!.state, after: row.state });
       for (const item of joblessExecs.get(row.state) ?? []) {
         extraExecs.push({ scope: key, binding: row.state.bindingVersion, order: item.order, scopeSuffixId: item.scopeSuffixId });
       }
@@ -501,8 +507,23 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       try { if (handle.isTransaction) handle.exec('ROLLBACK'); } catch { /* ignore */ }
       throw error;
     }
-    if (notify && state.adl?.incident) {
-      try { reportAdlTransition(previous, state, notify); } catch { /* A committed result survives notification failure. */ }
+    // updateAll 可能同时改变多组。全部提交并同步内存后，用根通知通道逐组派发，不能套用发起方的组合名。
+    if (!send) return;
+    const sequence = store.sequence;
+    for (const { scope, before, after } of changes) {
+      const prefix = scope === 'primary' ? '' : 'cx-' + scope.slice(0, 16) + '-';
+      const dispatch: CrossExNotify = (key, text, category) => {
+        void Promise.resolve(send(prefix + key, text, category)).catch(() => {});
+      };
+      try {
+        reportTaskTransition(before, after, result?.operation, 'cx-task-' + after.bindingVersion + '-' + sequence, dispatch);
+      } catch { /* 通知故障不改变已提交的任务或其他组合的通知。 */ }
+      if (after.adl?.incident) {
+        try {
+          reportAdlTransition(before, after, (key, text, category) =>
+            dispatch(key, alertPair(after.activePair) + ' · ' + text, category));
+        } catch { /* 同一笔提交的任务与 ADL 独立派发。 */ }
+      }
     }
   }
   function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {

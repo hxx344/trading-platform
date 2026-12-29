@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { ArrowDownRight, ArrowUpRight, ChevronsDown } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
@@ -203,6 +203,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   shortVenue,
   quantity,
   refreshTrigger,
+  onDetails,
   onExpired,
 }: {
   symbol: string;
@@ -210,6 +211,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   shortVenue: Venue;
   quantity: string;
   refreshTrigger: number;
+  onDetails: (data: NativeSpreadDetailsView | null) => void;
   onExpired: () => void;
 }) {
   const [debouncedQty, setDebouncedQty] = useState('');
@@ -252,6 +254,9 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   // 输入有防抖期，此时不能把上一合约的价差挂在新标题下。
   const switching = normalizedSym !== activeSym;
   const data = switching ? null : res.data;
+  // 与平仓比例共用同一份合约规格，切腿或断流后立即撤下旧规格。
+  const current = res.status === 'ready' && !res.error && !res.resuming ? data : null;
+  useLayoutEffect(() => { onDetails(current); }, [current, onDetails]);
   const oldQuotes = data && (data.long.quoteStale || data.short.quoteStale);
   if (!validQuery) {
     return <section className="trading-panel execution-panel ns-details-panel" id="native-details" tabIndex={-1}>

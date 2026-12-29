@@ -1441,7 +1441,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       });
       const coinMissing = opening && [firstLeg, secondLeg].some(leg => {
         const coin = quoteCoinOf(leg.symbol);
-        const rule = leg.symbol === firstLeg.symbol ? hedgeMarket.gate.rule : hedgeMarket.short.rule;
+        const rule = leg.symbol === pair.legA.symbol ? hedgeMarket.gate.rule : hedgeMarket.short.rule;
         return coin && coin !== 'USDT' && rule?.supportCross === false && next.assetCoins?.length && !next.assetCoins.includes(coin);
       });
       if (version !== accountChanges || (watching && !observing()) || !samePairPositionIdentity(nextMeta, hedgeMeta, next, hedgeAcc, pair) ||

@@ -1,11 +1,51 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
+import { legLeverageLimit, pairLeverageErrors } from '../../src/crossex/pair-leverage.ts';
 import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
 import { leverageConflicts, pendingPeerLeverage } from '../../src/crossex/leverage-conflicts.ts';
 import { canHandoffConflict, canSettleLeverage, DEFAULT_DRAFT, jobRecovery, leverageDraft, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
 import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
   sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
+
+test('配对上限按合约与全户持仓选档，换汇、交界、同倍数连续档和步长均向下核算', () => {
+  const now = 123456;
+  const legA = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDC', side: 'LONG' };
+  const legB = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDT', side: 'SHORT' };
+  const pair = { legA, legB, ratioMode: 'notional', ratio: '1' };
+  const tiers = [{ min: '0', max: '100', leverage: '22.5' }, { min: '100', max: '222', leverage: '10' },
+    { min: '222', max: '500', leverage: '10' }, { min: '500', max: '1000', leverage: '5' }];
+  const account = { uid: '27', at: now, assetPrices: { USDC: '0.8' }, positions: {},
+    leverageBySymbol: { [legA.symbol]: '2', [legB.symbol]: '7' }, positionsBySymbol: { [legA.symbol]: '10', [legB.symbol]: '-2' },
+    risksBySymbol: { [legA.symbol]: tiers } };
+  const gate = { ...legA, mark: '12.5', markAt: now, ruleAt: now,
+    rule: { step: '0.3', maxLimit: '1', tiers: [{ min: '0', max: '2000', leverage: '55' }] } };
+  const short = { ...legB, mark: '50', markAt: now, ruleAt: now, rule: { step: '1', tiers } };
+  const state = { configured: true, bindingVersion: 'v1', revision: 1, account, market: { gate, short },
+    activePair: pair, leverageBlocked: null };
+  const build = () => pairLeverageDraft(state, pair, now);
+  assert.deepEqual(build().request.maxPair.map(p => [p.symbol, p.leverage, p.maxNotional]),
+    [[legA.symbol, '22', '100'], [legB.symbol, '22', '100']]);
+  account.positionMaxLeverageBySymbol = { [legA.symbol]: '10' };
+  const limit = build().rows[0].limit;
+  assert.deepEqual([limit.approval.maxNotional, limit.qty, limit.remaining], ['500', '49.8', '39.9']);
+  account.peerPositionsBySymbol = { [legA.symbol]: '1' };
+  assert.equal(build().request.maxPair[0].tier, 2);
+  state.leverageConflicts = { [legB.symbol]: ['其他组合占用'] };
+  assert.equal(build().request, null);
+  delete state.leverageConflicts;
+  account.positionMaxLeverageBySymbol[legA.symbol] = null;
+  assert.equal(build().error, pairLeverageErrors.position);
+  delete account.positionMaxLeverageBySymbol;
+  delete account.assetPrices.USDC;
+  assert.equal(build().error, pairLeverageErrors.price);
+  assert.equal(legLeverageLimit(legB, gate, account, now).limit, null);
+  assert.equal(legLeverageLimit(legB, { ...short, markAt: now - 12000 }, account, now).limit, null);
+  assert.equal(legLeverageLimit(legB, { ...short, ruleAt: now - 30000 }, account, now).limit, null);
+  assert.equal(legLeverageLimit(legB, short, account, now + 6000).limit, null);
+  for (const reason of Object.values(pairLeverageErrors)) assert.ok(refusalHint(409, 'precondition_failed', reason));
+});
 
 test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {
   const draft = { concurrency: '8', maxTotalUsd: '1000000000000.00', maxPairUsd: '0.00' };

@@ -20,7 +20,7 @@ import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
   activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
-  leverageDraft, matchedBase, num, ownershipError, previewLimits, refusalHint, resolveConflictTarget,
+  leverageDraft, matchedBase, num, ownershipError, pairLeverageDraft, previewLimits, refusalHint, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import {
@@ -677,6 +677,30 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     return submitted;
   };
 
+  const maxLeverage = () => perform(async () => {
+    if (!state || marketOnly || unavailable || switchingShort || tradeInvalid()) return;
+    const { request, error, rows } = pairLeverageDraft(state, activePair, serverNow());
+    if (!request) throw new Error(error ?? '请核对两腿杠杆');
+    const details = rows.map(({ leg, limit }) => {
+      const { approval: a, unit, qty, base } = limit!;
+      const change = a.expectedLeverage === a.leverage ? a.leverage + '× 已达标，跳过'
+        : a.expectedLeverage + '× → ' + a.leverage + '×';
+      return [VENUE[leg.venue] + ' · ' + a.symbol + ' · ' + (leg.side === 'LONG' ? '多' : '空'),
+        '实仓 ' + a.expectedPosition + '，' + change,
+        '最大总持仓约 ' + qty + ' ' + base + '，名义上限 ' + a.maxNotional + ' ' + unit].join('\n');
+    });
+    const question = ['CrossEx 账户 ' + request.uid, ...details,
+      '按当前标记价估算数量。只调整杠杆，持仓数量不变。逐腿核实后再继续，失败时已生效的调整会保留。'].join('\n\n');
+    if (!await tradeDialog.confirm(question, { title: '两腿调至上限杠杆', confirmLabel: '确认调整两腿杠杆', tone: 'danger' })) return;
+    const current = latest.current;
+    const fresh = current.state && pairLeverageDraft(current.state, activePair, current.serverNow());
+    if (tradeInvalid() || current.unavailable || current.activeKey !== activeKey ||
+        JSON.stringify(fresh?.request) !== JSON.stringify(request)) {
+      throw new Error(fresh?.error || '账户、配对、持仓或上限已变化，请重新确认');
+    }
+    await write('leverage', request);
+  });
+
   const settleLeverage = () => perform(async () => {
     const pending = state?.pendingLeverage;
     if (unavailable || !pending || !account || !canSettleLeverage(state, serverNow())) return;
@@ -915,7 +939,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
-    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,
+    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, maxLeverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };
 }

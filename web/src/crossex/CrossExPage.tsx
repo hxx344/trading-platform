@@ -1,7 +1,7 @@
 import './crossex.css';
 import { flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
-import { ImpactTable, CostComparison } from './CrossExInsights.tsx';
+import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -14,6 +14,7 @@ import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
+import { PairLeverage } from './PairLeverage.tsx';
 import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { pepeUnits } from '../../../src/crossex/pepe.ts';
@@ -31,7 +32,7 @@ const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m
 
 type TextField = Exclude<keyof Draft, 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
 
-function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
+function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings: boolean }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
   const limitVenues = [...new Set([activePair.legA.venue, activePair.legB.venue].filter(limitOnlyVenue))];
@@ -211,6 +212,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
+      {!preview && (!settings || !live) && <PairLeverage vm={vm} state={state} />}
       {opening && !emptyAmount && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
       <ImpactTable state={state} vm={vm} />
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
@@ -333,7 +335,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const verified = !vm.switchingPair && verifiedLeverageNotice(state);
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
-  const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} />;
+  const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} settings={settings} />;
   const pane = !state.configured || (!state.portfolio && selected === 'earnings') ? 'all' : selected;
   const account = vm.unavailable ? null : currentTaskAccount(state, now);
   const risk = account && positionRiskThermometer(account);
@@ -385,6 +387,9 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         </button>
       </div>
     </CrossExPairBar>
+    {!vm.marketOnly && !vm.switchingShort && pane !== 'history' &&
+      (pane === 'trade' || pane === 'risk' || !row || !(row.revision > 0 || row.job || row.realizedByCoin !== undefined)) &&
+      <PairFundingSummary row={row} vm={vm} state={state} />}
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
       : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
       : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调杠杆和调仓。已有调仓设置不变。</Callout>}
@@ -392,7 +397,8 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
     {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
-    {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{state.notice}</Callout>}
+    {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' :
+      state.notice.startsWith('两腿杠杆已核实，') ? 'info' : 'warning'}>{state.notice}</Callout>}
     {!vm.switchingPair && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
     {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} onExpired={onExpired} />}
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}

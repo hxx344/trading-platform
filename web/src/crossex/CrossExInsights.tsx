@@ -10,13 +10,14 @@ import { Callout } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { currentTaskAccount } from './crossex-display.ts';
 import { formatDecimal, marginLegLabels } from './crossex-form.ts';
-import { holdingView, orderImpact, tradeResult } from './desk-insights.ts';
+import { flatFundingRate, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
 import { entryCosts, type CostRates } from './entry-costs.ts';
 import { MakerBookContext } from './CrossExMakerAdvice.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
 const money = (n?: Decimal | null, signed = false, places = 2) => formatDecimal(n?.toFixed(), places, { signed });
 const tone = (n?: Decimal | null) => !n || n.isZero() ? '' : n.gt(0) ? 'cx-up' : 'cx-down';
+const annualText = (rate?: Decimal | null) => rate ? money(rate.times(100), true, 2) + '%' : '—';
 const amounts = (values: Record<string, string>) => Object.entries(values)
   .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
 const discard = () => true;
@@ -89,12 +90,33 @@ function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: St
   </div>;
 }
 
+function fundingValues(row: PortfolioRow | undefined, vm: CrossExVM, state: State) {
+  const ready = !vm.unavailable && !vm.switchingShort;
+  const view = ready && row ? holdingView(state, row, vm.now) : null;
+  const flat = !row || (row.ownedA === '0' && row.ownedB === '0');
+  const estimate = ready && flat && !row?.pending && !row?.pendingLeverage && row?.job?.status !== 'review'
+    ? flatFundingRate(state, vm.activePair, vm.now) : null;
+  return { view, flat, annual: view?.annual ?? estimate };
+}
+
+export function PairFundingSummary({ row, vm, state }: { row?: PortfolioRow; vm: CrossExVM; state: State }) {
+  const { view, flat, annual } = fundingValues(row, vm, state);
+  return <div className="cx-pair-funding" aria-label="配对资金费">
+    {!flat && <>
+      <span>在仓累计资金费 <b className={tone(view?.paid)}>{money(view?.paid, true, 4)} USD</b></span>
+      <span>下期预估 <b className={tone(view?.next)}>{view?.separate ? '分期结算' : money(view?.next, true, 4) + ' USD'}</b></span>
+    </>}
+    <span>下期净年化 <b className={tone(annual)}>{annualText(annual)}</b></span>
+    <small>{flat ? '空仓按配比试算' : '按本组实仓'} · 以主腿名义计，未乘杠杆{view?.shared && ' · 共享腿累计不分摊'}</small>
+  </div>;
+}
+
 export function PairEarnings({ row, vm, state, onExpired }: {
   row: PortfolioRow; vm: CrossExVM; state: State; onExpired: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const account = vm.unavailable || vm.switchingShort ? null : currentTaskAccount(state, vm.now);
-  const view = account && holdingView(state, row, vm.now);
+  const { view, annual, flat } = fundingValues(row, vm, state);
   const trading = tradeResult(row, account);
   const [a, b] = marginLegLabels(row.pair);
   const active = Number(row.ownedA) !== 0 || Number(row.ownedB) !== 0;
@@ -115,12 +137,15 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         <small>{view?.shared ? '共享腿不分摊' : '当前仓位周期'}</small></div>
       <div><dt>下期资金费预估</dt><dd className={tone(view?.next)}>{view?.separate ? '分期结算' : money(view?.next, true, 4)}</dd>
         <small>{view?.next ? stamp(view.a.next?.at) : '按两腿结算时间核对'}</small></div>
+      <div><dt>下期净年化</dt><dd className={tone(annual)}>{annualText(annual)}</dd>
+        <small>{flat ? '空仓按配比试算' : '按主腿名义 · 未乘杠杆'}</small></div>
       <div><dt>在仓初始保证金</dt><dd>{money(view?.im)}</dd><small>任务预留 {formatDecimal(row.reservedUsd, 2)}</small></div>
     </dl>
     <div className="cx-line">
       <details><summary>逐腿收支与口径</summary>
         {view && [view.a, view.b].map(leg => <p key={leg.name}>{leg.name}　本组 {money(leg.qty, true, 8)}　
-          在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)}</p>)}
+          在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)} · 周期 {leg.next?.hours ?? '—'} 小时</p>)}
+        <p>累计资金费按当前持仓周期汇总，正收负付。下期净年化按各腿预估收付分别除以结算小时数，合计乘 8,760，再除以主腿名义金额。周期缺失或过期时不折算。</p>
         <p>交易损益 = 已实现毛盈亏 + 浮盈 − 手续费，按账户汇率折算。两腿结算相差不超过 60 秒才汇总下期预估。缺数据或汇率时显示 —。</p>
       </details>
       <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && waiting}

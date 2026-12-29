@@ -114,8 +114,8 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
   assert.deepEqual(orders, []);
 });
 
-async function desk(t) {
-  const { site, service, orders, changes, flags } = await tradingSite(t);
+async function desk(t, leverage) {
+  const { site, service, orders, changes, flags } = await tradingSite(t, leverage);
   await service.command('setup', {
     confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -128,6 +128,42 @@ async function desk(t) {
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
   return { service, orders, changes, flags, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
 }
+
+test('配对杠杆展示最高档范围，一次确认按两腿不同上限提交，取消不写入，1280 / 390', { timeout: 35000 }, async t => {
+  const { page, button, confirm, open, changes, flags, orders } = await desk(t, { GATE: '3', BINANCE: '4', OKX: '12' });
+  flags.adlSymbols = true;
+  const writes = [];
+  page.on('request', r => {
+    if (r.method() === 'POST' && r.url().endsWith('/write/crossex/leverage')) writes.push(r.postDataJSON());
+  });
+  await open();
+  const card = page.getByRole('region', { name: '配对杠杆与持仓上限' });
+  await card.getByText('Gate KORU/USDT 多').waitFor();
+  assert.equal(await card.getByText('1,000,000', { exact: true }).count(), 2);
+  assert.equal(await card.getByText('100,000', { exact: true }).count(), 2);
+  await layout(page, 'pair-max-1280');
+  await button('两腿调至上限').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/3× → 25×[\s\S]*4× → 20×/).waitFor();
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(writes.length, 0);
+  await button('账户与杠杆').click();
+  await page.setViewportSize(mobile);
+  await page.locator('.cx-setup .cx-pair-leverage').waitFor();
+  await layout(page, 'pair-max-390');
+  await button('两腿调至上限').click();
+  await dialog.getByText(/最大总持仓约 100000 KORU/).waitFor();
+  await layout(page, 'pair-max-confirm-390');
+  await confirm('确认调整两腿杠杆');
+  await button('两腿均已达上限').waitFor();
+  assert.ok(await button('两腿均已达上限').isDisabled());
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].portfolioKey, pairKey(binance));
+  assert.deepEqual(writes[0].maxPair.map(l => l.leverage), ['25', '20']);
+  assert.deepEqual(changes, [['GATE','25'], ['BINANCE','20']]);
+  assert.deepEqual(orders, []);
+});
 
 test('CrossEx 调杠杆逐腿提示冲突组合和原因，另一腿可确认并单独修改，1280 / 390', { timeout: 30000 }, async t => {
   const { page, button, confirm, open, service, orders, changes, flags } = await desk(t);
@@ -143,6 +179,7 @@ test('CrossEx 调杠杆逐腿提示冲突组合和原因，另一腿可确认并
   const issue = page.locator('.cx-setup').getByText(/Gate KORU\/USDT 暂不能调杠杆.*Gate KORU\/USDT 多.*OKX KORU\/USDT 空.*开仓任务执行中/);
   await target.fill('15');
   await issue.waitFor();
+  assert.ok(await button('两腿调至上限').isDisabled());
   assert.ok(await button('修改杠杆').isDisabled());
   await layout(page, 'leverage-conflict-1280');
   await page.setViewportSize(mobile);

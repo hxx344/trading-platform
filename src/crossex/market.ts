@@ -478,6 +478,8 @@ export function marketLoader(fetchImpl: typeof fetch) {
 
 export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   const load = marketLoader(fetchImpl);
+  // 普通配对只为展示读取 Binance 的周期例外表。慢响应留给下次快照，不能拖慢盘口和实盘检查。
+  let displayIntervals: Result | null = null;
   const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
   const mainRules = createHyperliquidRuleHistory();
@@ -617,12 +619,15 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       ]);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
+      const display = !korea && ttl > 0 && wantFunding;
+      if (display) void load(`${BN}/fundingInfo`, 60_000).then(result => { displayIntervals = result; });
       [catalog, tiers, cap, book, mark, funding] = await Promise.all([
         contracts, risks, capacity,
         wantBook ? depthOrCapacity(`${BN}/depth?symbol=${native}&limit=100`, ttl) : null,
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
         korea && wantFunding ? load(`${BN}/fundingInfo`, 60_000) : null,
       ]);
+      if (display) funding = displayIntervals;
     } else if (venue === 'OKX') {
       const xperp = quoteCoin === 'USDC';
       const instruments = load(okxUrl(base, quoteCoin), ruleTtl);

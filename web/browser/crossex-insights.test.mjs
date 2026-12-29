@@ -27,6 +27,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
       pnlUsd: '5', realizedByCoin: { USDT: '20' }, feesByCoin: { USDT: '1' },
       spreadBps: null, at: null, reservedUsd: '0', exposureUsd: '200' }] };
     s.owned = s.account.positions = { GATE: '10', BINANCE: '-10', OKX: '0' };
+    Object.assign(s.market.gate, { intervalHours: 8, fundingAt: s.now });
+    Object.assign(s.market.short, { intervalHours: 4, fundingAt: s.now });
     s.ownedBySymbol = s.account.positionsBySymbol = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-10' };
     s.account.positionDetails = {
       GATE: { qty: '10', fundingFee: '-0.2', initialMargin: '4' },
@@ -55,6 +57,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   assert.equal(await page.locator('.cx-history').isVisible(), false);
   const card = page.getByRole('region', { name: '当前组合收益' });
   await card.getByText('+24', { exact: true }).waitFor();
+  await card.getByText('+0.1', { exact: true }).waitFor();
+  await card.getByText('+32.85%', { exact: true }).waitFor();
   assert.equal(calls.length, 0);
   await button('历史已实现资金费').click();
   const table = card.getByRole('table');
@@ -76,6 +80,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await layout(page, '390-earnings');
   assert.equal(await table.evaluate(node => node.scrollWidth <= node.parentElement.clientWidth), true);
   await button('盘口与委托').click();
+  await page.locator('.cx-pair-funding').getByText('+32.85%', { exact: true }).waitFor();
+  await page.locator('.cx-pair-funding').getByText('+0.1 USD', { exact: true }).waitFor();
   await button('按股数').click();
   const qty = page.getByLabel('每腿总股数');
   await qty.fill('50');

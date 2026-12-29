@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createPortfolio, type EngineHooks } from './portfolio.ts';
+import { canonical, createPortfolio, type EngineHooks } from './portfolio.ts';
+import { executePairLeverage } from './pair-leverage-command.ts';
 import { applyPortfolioStop } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
@@ -1044,6 +1045,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (book.state.leverage?.requestId === pending.requestId && account.at >= pending.requestedAt &&
         liveLev !== undefined && new D(liveLev).eq(pending.target)) {
       const levLabel = !pending.symbol && isLegacyVenue(pending.venue) ? pending.venue : (targetSym ?? pending.venue);
+      if (pending.pairProgress) {
+        book.progressLeverage(pending.requestId, levLabel + ' ' + pending.target + '× 已核实，' + pending.pairProgress, null);
+        return;
+      }
       book.update(s => {
         s.leverage = null;
         s.notice = levLabel + ' 杠杆已核实为 ' + pending.target + ' 倍，其他合约未调整';
@@ -1101,14 +1106,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg'] : [];
     const grants = operation === 'start' || (operation === 'control' && action === 'resume') ? ['restoreClose', 'continuousReprice'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...grants]);
+    const maxPair = operation === 'leverage' && !!raw && typeof raw === 'object' && Object.hasOwn(raw, 'maxPair');
+    const body = maxPair
+      ? exactSecretKeys(raw, ['requestId', 'confirm', 'uid', 'portfolioKey', 'bindingVersion', 'revision', 'maxPair'], ['sessionScope', 'positionVersion'])
+      : exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...grants]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
     // 调仓确认包含嵌套的限额与两条腿，顶层键白名单会把这些字段排除在幂等校验外。
-    const payload = operation === 'rebalance-config' ? JSON.stringify(body, (_, value) =>
-      value && typeof value === 'object' && !Array.isArray(value)
-        ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value) : JSON.stringify(body, fields);
+    const payload = operation === 'rebalance-config' || maxPair ? canonical(body) : JSON.stringify(body, fields);
     const cmd: Command = { requestId: body.requestId, subject: digest(subject), hash: digest(payload), operation };
     if (commanding?.requestId === cmd.requestId) {
       if (commanding.operation !== cmd.operation || commanding.subject !== cmd.subject || commanding.hash !== cmd.hash) {
@@ -1841,6 +1847,19 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         requireCurrent(account, now());
         if (!isFlat(account.positions, account.positionsBySymbol)) throw conflict('专用账户须无未平 CrossEx 持仓');
         return await bind(account.uid, credentials);
+      }
+      if (maxPair) {
+        return await executePairLeverage({
+          book, hooks, market, now, client, accept,
+          checkActive() { assertActive(); assertNotPreempted(); },
+          progress(receipt) { accepted = receipt; },
+          reject(message) {
+            book.rejectAccepted(cmd.requestId, message, draft => { draft.leverage = null; draft.notice = message; });
+            accepted = undefined;
+            alreadyRecorded = true;
+            throw conflict(message);
+          },
+        }, body, cmd.requestId);
       }
       const venue = isVenue(body.venue) ? body.venue : undefined;
       if (venue && !isTradingVenue(venue)) throw conflict(READ_ONLY_MARKET);

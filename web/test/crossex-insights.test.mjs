@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
-import { holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
+import { flatFundingRate, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
 
 const pair = legacyKoruPair('BINANCE'), now = 123000;
 const row = { pair, key: pairKey(pair), ownedA: '2', ownedB: '-2', pnlUsd: '1',
@@ -38,6 +38,44 @@ test('下期资金费按方向和时点，错期、共享、旧价与账户切�
   assert.equal(holdingView(state, row, now + 6000), null);
   assert.equal(holdingView({ ...state, activePair: legacyKoruPair('OKX') }, row, now), null);
   assert.equal(holdingView(state, { ...row, ownedB: '-1' }, now), null);
+});
+
+test('本组在仓累计净收付与下期净年化分开，按实仓各自周期、方向和换汇折算', () => {
+  const gate = { ...market.gate, intervalHours: 8, fundingAt: now };
+  const short = { ...market.short, mark: '110', intervalHours: 4, fundingAt: now,
+    intervalUntil: now + 1000, nextFunding: now + 720000 };
+  const read = (overrides = {}) => holdingView({ ...state, market: { gate, short: { ...short, ...overrides } } }, row, now);
+  const view = read();
+  assert.equal(view.paid.toFixed(), '-0.1');
+  assert.equal(view.next, null);
+  assert.equal(view.annual.toFixed(), '3.723');
+  assert.equal(read({ funding: '-0.001' }).annual.toFixed(), '-3.504');
+  assert.equal(read({ funding: '0.001', mark: '100', intervalHours: 8 }).annual.toFixed(), '0');
+  for (const stale of [{ intervalUntil: now }, { intervalHours: 0 }, { intervalHours: undefined },
+    { fundingAt: now - 20000 }, { fundingAt: now - 15000, nextFunding: now + 14400000 }, { nextFunding: now },
+    { funding: null }, { symbol: 'BINANCE_FUTURE_OTHER_USDT' }]) {
+    assert.equal(read(stale).annual, null);
+    assert.equal(read(stale).paid.toFixed(), '-0.1');
+  }
+  assert.equal(holdingView({ ...state, market: { gate, short } }, { ...row, residual: true }, now).annual, null);
+  const legB = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_KORU_USDC', side: 'SHORT' };
+  const custom = { ...pair, legB, ratioMode: 'notional', ratio: '3' };
+  const positions = { ...account.positions, BINANCE: '0' };
+  const positionsBySymbol = { [legB.symbol]: '-4' };
+  const customState = { ...state, activePair: custom, owned: positions, ownedBySymbol: positionsBySymbol,
+    market: { gate: { ...gate, symbol: pair.legA.symbol }, short: { ...short, ...legB, mark: '100' } },
+    account: { ...account, positions, positionsBySymbol, positionDetailsBySymbol: { [legB.symbol]: { qty: '-4', fundingFee: '1' } } } };
+  const customRow = { ...row, pair: custom, key: pairKey(custom), ownedB: '-4' };
+  const held = holdingView(customState, customRow, now);
+  assert.equal(held.paid.toFixed(), '0.7');
+  assert.equal(held.annual.toFixed(), '30.441');
+  assert.equal(flatFundingRate(customState, custom, now), null);
+  customState.account.assetPrices = {};
+  assert.equal(holdingView(customState, customRow, now).annual, null);
+  assert.equal(holdingView(customState, customRow, now).paid, null);
+  const empty = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const flat = { ...customState, owned: empty, ownedBySymbol: {}, account: { ...account, positions: empty } };
+  assert.equal(flatFundingRate(flat, custom, now).toFixed(), '51.465');
 });
 
 test('下单前后按首批带符号数量，开仓预留计整笔，减仓不预报保证金释放', () => {

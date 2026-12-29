@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey, parseSymbolInfo } from '../src/crossex/pair.ts';
 import { flat, openLedger, ledgerStore, digest } from '../src/crossex/ledger.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
-import { ReadFailure } from '../src/crossex/client.ts';
+import { OrderRejected, ReadFailure } from '../src/crossex/client.ts';
+import { legLeverageLimit } from '../src/crossex/pair-leverage.ts';
 import { ContractError } from '../src/contracts.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { readTokenAllows, readTokenCrossExStateView } from '../src/read-token.ts';
@@ -52,6 +53,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
+    adjust: undefined as CrossExClient['setLeverage'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
@@ -118,7 +120,9 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
       async lookup(intent) { return intentSymbol(intent) === flags.lost ? null : orders.find(o => o.text === intent.text) ?? null; },
       async proveMissing() { throw new Error('未获得完整查无证据'); },
       async setLeverage(_venue, _target, symbol) {
-        guard!(); flags.changes++; flags.targets.push(symbol!); throw new Error('lost leverage reply');
+        guard!(); flags.changes++; flags.targets.push(symbol!);
+        if (flags.adjust) return flags.adjust(_venue, _target, symbol);
+        throw new Error('lost leverage reply');
       },
     }),
   };
@@ -532,6 +536,127 @@ test('旧版已混合的额外持仓不能由 KORU 开仓或平仓命令认领',
   f.restart();
   await assert.rejects(f.launch(koru), /两腿持仓不匹配/);
   await assert.rejects(f.launch(koru,'close'), /两腿持仓不匹配/);
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+async function maxRequest(f: Fixture, p: PairConfig) {
+  const s = await f.state(p);
+  return { uid: s.account!.uid, portfolioKey: pairKey(p), bindingVersion: s.bindingVersion, revision: s.revision,
+    ...(s.account!.positionVersion && { positionVersion: s.account!.positionVersion }),
+    maxPair: [p.legA, p.legB].map((leg, i) =>
+      legLeverageLimit(leg, i ? s.market.short : s.market.gate, s.account, s.now).limit!.approval) };
+}
+
+test('上限杠杆按实仓专属档逐腿回读，原号重放不再发送，嵌套参数受原号保护', async t => {
+  const f = await fixture(t);
+  await f.launch(btc); await f.svc.tick();
+  f.a.positionVersion = 'same-position';
+  f.a.positionMaxLeverageBySymbol = { [btc.legA.symbol]: '12' };
+  f.a.risksBySymbol = { [btc.legB.symbol]: [
+    { min: '0', max: '90', leverage: '50', maintenance: '0.005', deduction: '0' },
+    { min: '90', max: '400', leverage: '15', maintenance: '0.01', deduction: '0' },
+  ] };
+  const payload = await maxRequest(f, btc);
+  assert.deepEqual(payload.maxPair.map(a => [a.expectedPosition, a.leverage, a.maxNotional]),
+    [['10', '12', '999999'], ['-10', '15', '400']]);
+  const seen: string[] = [];
+  f.flags.adjust = async (_, target, symbol) => {
+    const ledger = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'), { readOnly: true });
+    try {
+      const raw = ledger.prepare('SELECT payload FROM ledger').get()!;
+      seen.push(JSON.parse(String(raw.payload)).leverage.symbol);
+    } finally { ledger.close(); }
+    f.a.leverageBySymbol![symbol!] = target;
+  };
+  const receipt = await f.command('leverage', payload, 'pair-max');
+  assert.match(receipt.message, /两腿杠杆已核实.*12×.*15×/);
+  assert.deepEqual(seen, [btc.legA.symbol, btc.legB.symbol]);
+  assert.equal((await f.state(btc)).pendingLeverage, null);
+  f.restart();
+  assert.deepEqual(await f.command('leverage', payload, 'pair-max'), receipt);
+  payload.maxPair[1]!.leverage = '8';
+  await assert.rejects(f.command('leverage', payload, 'pair-max'), /请求编号/);
+  assert.deepEqual(f.flags.targets, seen);
+  assert.equal(f.orders.length, 2);
+});
+
+test('第二腿上限、绑定或同量换仓漂移均在首发前拦截，过期确认不能改成单腿执行', async t => {
+  const f = await fixture(t);
+  const payload = await maxRequest(f, btc);
+  await assert.rejects(f.command('leverage', { ...payload, bindingVersion: 'old' }), /重新确认/);
+  await assert.rejects(f.command('leverage', { ...payload, maxPair: payload.maxPair.slice(0, 1) }), /重新确认/);
+  f.a.positionVersion = 'replaced';
+  await assert.rejects(f.command('leverage', payload), /重新确认/);
+  delete f.a.positionVersion;
+  payload.maxPair[1]!.maxNotional = '8888';
+  await assert.rejects(f.command('leverage', payload), /重新确认/);
+  await f.launch(trxGate);
+  await assert.rejects(f.command('leverage', await maxRequest(f, trx)), /OKX TRX.*开仓任务执行中/);
+  assert.deepEqual(f.flags.targets, []);
+});
+
+test('首腿达标跳过，明确拒绝与第二腿部分完成分开返回，重试只改未达标合约', async t => {
+  const f = await fixture(t);
+  f.flags.adjust = async () => { throw new OrderRejected('rejected'); };
+  await assert.rejects(f.command('leverage', await maxRequest(f, btc), 'deny'), /拒绝调整/);
+  assert.equal(f.svc.status('leverage', 'deny', 'mock').state, 'rejected');
+  f.flags.adjust = async (_, target, symbol) => {
+    if (symbol === btc.legB.symbol) throw new OrderRejected('rejected');
+    f.a.leverageBySymbol![symbol!] = target;
+  };
+  const req = await maxRequest(f, btc);
+  const partial = await f.command('leverage', req, 'partial');
+  assert.match(partial.message, /GATE_FUTURE_BTC_USDT 25× 已核实.*BINANCE_FUTURE_BTC_USDT 调整被拒绝/);
+  assert.deepEqual(await f.command('leverage', req, 'partial'), partial);
+  assert.equal((await f.state(btc)).pendingLeverage, null);
+  f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; };
+  await f.command('leverage', await maxRequest(f, btc));
+  await f.command('leverage', await maxRequest(f, btc));
+  assert.deepEqual(f.flags.targets, [btc.legA.symbol, btc.legA.symbol, btc.legB.symbol, btc.legB.symbol]);
+});
+
+test('两腿调整时第一腿未回读、丢回执或第二腿超时均保留原号，重启只核实不续发', async t => {
+  for (const mode of ['lag', 'lost-first', 'lost-second']) {
+    const f = await fixture(t);
+    const req = await maxRequest(f, btc);
+    f.flags.adjust = async (_, target, symbol) => {
+      if (mode === 'lag') return;
+      f.a.leverageBySymbol![symbol!] = target;
+      if (mode === 'lost-first' || f.flags.changes === 2) throw new Error('timeout');
+    };
+    const n = mode === 'lost-second' ? 2 : 1;
+    const receipt = await f.command('leverage', req, mode);
+    assert.match(receipt.message, /待核实/);
+    assert.equal(f.flags.changes, n);
+    f.restart();
+    const pending = (await f.state(btc)).pendingLeverage!;
+    assert.equal(pending.requestId, mode);
+    assert.equal(pending.symbol, req.maxPair[n - 1]!.symbol);
+    assert.deepEqual(await f.command('leverage', req, mode), receipt);
+    f.a.leverageBySymbol![pending.symbol!] = '25';
+    f.a.at += 31000; await f.svc.tick();
+    assert.equal((await f.state(btc)).pendingLeverage, null);
+    const recovered = await f.command('leverage', req, mode);
+    assert.match(recovered.message, n === 1 ? /未派发/ : /已核实/);
+    assert.equal(f.flags.changes, n);
+  }
+});
+
+test('第一腿回读中持仓身份、另一腿档位或急停代次变化，均不再发送', async t => {
+  for (const mode of ['position', 'tier', 'stop']) {
+    const f = await fixture(t);
+    const req = await maxRequest(f, btc);
+    f.flags.adjust = async (_, target, symbol) => {
+      f.a.leverageBySymbol![symbol!] = target;
+      if (mode === 'position') f.a.positionVersion = 'changed';
+      if (mode === 'tier') f.a.risksBySymbol = { [btc.legB.symbol]: [
+        { min: '0', max: '200', leverage: '20', maintenance: '0.01', deduction: '0' }] };
+      if (mode === 'stop') f.svc.preemptInFlight();
+    };
+    const receipt = await f.command('leverage', req);
+    assert.match(receipt.message, /未派发/);
+    assert.deepEqual(f.flags.targets, [btc.legA.symbol]);
+  }
 });
 
 test('TRX 只阻止另一组合占用的 OKX 腿，Bybit 腿可调，启动和暂停均给出组合及原因', async t => {

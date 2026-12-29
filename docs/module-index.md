@@ -23,9 +23,10 @@
 | 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、配比、保守净额、达标筛选、五维评分与单所波动减震，R2，回滚 `v0.397.0`） | [docs/funding-arb.md](funding-arb.md#多腿求解的配比和达标筛选)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |
 | 五大中性套利升级（RWA 休市日历/1:1 映射/`onlyIsolated` 逐仓护栏，资金费 `dualPositive`/`varZeroRwa`/`91-9` 期现腿/`50-50` 双所分仓，原生跨所 DEX `automation.funding`/首腿 `Alo-PostOnly+IOC`/`:00..:04` 防踩踏，DEX M2 泛化 HL `Alo` + Lighter `1..4` 子号 `160 tx/min` + BBO 微切片 + `:58:30–:01:30` 防毒 + `litLease` 双 Maker 反马丁硬帽，双端 ADL 极速只减、HyperEVM `HyperLend` E-Mode + `Spot USDC` 热备盾双层告警与 `external-arb` 期现校准/全子号合并/马丁标注/Variational `SettlementPool` 自动发现；R3，回滚 `v0.385.0`） | [docs/dexspread.md](dexspread.md#95-中性套利微观执行升级rwa-休市日历与逐仓护栏m2-泛化-hl-alo--lighter-多子号分片整点防毒护盾litlease-双-maker-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/funding-arb.md](funding-arb.md#双边正费率var-0-rwa-专筛919-期现合成腿与双-dex-5050-抗-adl-分仓2026-12-25r3回滚版本-v03850)、[docs/native-spread.md](native-spread.md#dex-自动资金费规则整点防踩踏首腿-alopost-onlyioc-与-adl-极速只减2026-12-25r3回滚版本-v03850)、[docs/asset.md](asset.md#hyperevm-hyperlend-e-mode-健康度与-spot-usdc-热备盾双层告警2026-12-25r3回滚版本-v03850)、[docs/analytics.md](analytics.md#外部套利期现净利校准全子号树合并马丁挂单标注与-variational-结算池自动发现2026-12-25r3回滚版本-v03850) |
 | 四腿经典账户增仓保证金、双组对冲额度、核单释放与 Hyperliquid 成交页完整性 | [docs/exdiv-arb.md](exdiv-arb.md) |
+| CrossEx 当前配对两腿一键调整、上限杠杆与最大持仓数量和金额 | [docs/crossex.md](crossex.md#当前配对两腿调至杠杆上限2026-12-29r3) |
 | CrossEx 分组合约杠杆调整与冲突提示 | [docs/crossex.md](crossex.md#按合约核对跨组合杠杆冲突2026-12-29r3) |
 | CrossEx 多配对在线、分仓与共享腿、全户额度、原号恢复及急停 | [docs/crossex.md](crossex.md#同-uid-多配对持仓并发执行与共享合约r32026-12-26) |
-| CrossEx 组合收益、配对逐期资金费、首批成本和委托前后对照 | [模块说明](crossex.md#组合收益首批成本与委托对照2026-12-28r2) · [账单口径](crossex.md#配对历史资金费) · [审查与验证](reviews/2026-12-28-crossex-insights.md) |
+| CrossEx 组合收益、配对逐期资金费、首批成本和委托前后对照 | [模块说明](crossex.md#组合收益首批成本与委托对照2026-12-28r2) · [累计资金费与下期年化](crossex.md#当前配对两腿调至杠杆上限2026-12-29r3) · [账单口径](crossex.md#配对历史资金费) · [审查与验证](reviews/2026-12-28-crossex-insights.md) |
 | CrossEx 通用双腿挂撤、查单、对冲与自动复核提速 | [docs/crossex.md](crossex.md#通用双腿挂撤查单对冲与自动复核提速2026-12-28r3回滚版本-v03980) |
 | CrossEx 挂单腿建议、对冲买卖点差与滑点内首批深度 | [docs/crossex.md](crossex.md#挂单腿建议2026-12-28r2) |
 | CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03950) |

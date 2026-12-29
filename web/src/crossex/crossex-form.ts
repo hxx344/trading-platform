@@ -1,5 +1,6 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
+import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
 import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
 import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
@@ -9,7 +10,7 @@ import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qty
 import {
   accountDetailFor, accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  hasLimitOnlyLeg, isTradingSymbol, pairModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
+  hasLimitOnlyLeg, isTradingSymbol, pairKey, pairModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
@@ -34,6 +35,7 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig,
 // until submitDomainTrade resolves this specific original as rejected.
 const refusalHints = new Map([
   ...[
+    ...Object.values(pairLeverageErrors),
     '除息实仓不能与普通任务混合开仓', '除息服务不可用', '除息任务归属已变化', '净值配平仅能由除息计划授权', '收盘配平授权或时段失效',
     '跨币挂单缺少 USDC 或 USDT 折 USD 实时估值，请刷新账户后重新预览',
     'Hyperliquid 不支持双 FOK，请使用 Maker + IOC', 'Hyperliquid 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
@@ -780,6 +782,30 @@ export function leverageBarrier(state: State, now: number) {
   return null;
 }
 
+export function pairLeverageDraft(state: State, pair: PairConfig, now: number) {
+  const { account, market, bindingVersion, revision, leverageConflicts } = state;
+  const legs = [pair.legA, pair.legB];
+  const rows = legs.map((leg, i) => ({
+    leg, ...legLeverageLimit(leg, i ? market.short : market.gate, account, now),
+  }));
+  const [a, b] = rows.map(r => r.limit?.approval);
+  const conflicts = legs.some(leg => leverageConflicts?.[leg.symbol]?.length || leverageConflicts?.['*']?.length);
+  const error = !isTradingPair(pair) ? READ_ONLY_MARKET :
+    !state.activePair || !samePair(pair, state.activePair) || !bindingVersion || !state.configured
+      ? pairLeverageErrors.changed :
+    state.pendingLeverage ? '请先核实上次杠杆调整' :
+    conflicts ? '其他组合占用本配对合约，请在账户与杠杆中核对' :
+    leverageBarrier(state, now) || rows.find(r => r.error)?.error ||
+    (account?.openBlocked && account.openBlocked !== pendingPeerLeverage && rows.some(r => r.limit?.held !== '0')
+      ? pairLeverageErrors.margin : null);
+  const done = !!a && !!b && [a, b].every(leg => leg.expectedLeverage === leg.leverage);
+  const request = !error && !done && account && a && b ? {
+    uid: account.uid, portfolioKey: pairKey(pair), bindingVersion, revision, maxPair: [a, b],
+    ...(account.positionVersion && { positionVersion: account.positionVersion }),
+  } : null;
+  return { rows, error, done, request };
+}
+
 export function leverageDraft(state: State, venue: Venue, target: string, now: number, symbol?: string) {
   if (!isTradingVenue(venue) || (symbol !== undefined && !isTradingSymbol(venue, symbol))) {
     return { error: '该合约不支持调整杠杆', detail: '', request: null };
@@ -1350,7 +1376,7 @@ export function summarizeLegFunding(
   });
   const suffix = [
     hasMismatch ? '当前实仓与本模块有差异，资费按实仓估算' : null,
-    '周期未拉取，不折算年化；已结累计资金费暂未接入',
+    '本配对累计资金费与下期年化见组合收益',
   ].filter(Boolean).join(' · ');
   if (activeLegs.length === 0) {
     return {

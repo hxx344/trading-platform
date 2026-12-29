@@ -3204,6 +3204,31 @@ test('KORU/EWY 半日市调仓 10/60 后冷却，按核实缺口续调，复核�
   assert.equal(due(), false);
 });
 
+test('普通配对的 Binance 费率周期复用例外表，展示不拖慢账户且独立于实盘读取', async () => {
+  let calls = 0;
+  let ready!: () => void;
+  const delayed = new Promise<void>(resolve => { ready = resolve; });
+  const feed = createMarket(async url => {
+    if (String(url).includes('fundingInfo')) {
+      calls++;
+      await delayed;
+      return Response.json([{ symbol: 'KORUUSDT', fundingIntervalHours: '4' }]);
+    }
+    return Response.json(String(url).includes('premiumIndex') ? { symbol: 'KORUUSDT', markPrice: '100',
+      time: Date.now(), lastFundingRate: '0.001', nextFundingTime: Date.now() + 1800000 } : []);
+  });
+  assert.equal((await feed.read('BINANCE', true)).short.intervalHours, undefined);
+  assert.equal(calls, 0);
+  assert.equal((await feed.read('BINANCE', false)).short.intervalHours, undefined);
+  ready();
+  await new Promise(resolve => setImmediate(resolve));
+  const q = (await feed.read('BINANCE', false)).short;
+  assert.equal(q.intervalHours, 4);
+  assert.ok(q.intervalUntil! > Date.now());
+  assert.equal(calls, 1);
+  assert.equal((await feed.read('BINANCE', true)).short.intervalHours, undefined);
+});
+
 test('KORU/EWY 周期源过期或格式异常不参与授权，收益门槛不使用舍入后的展示费用', async () => {
   const pair = EWY_PAIR, now = Date.now();
   for (const [value, age, expected, symbol] of [[8,0,8],['4',0,4],[true,0,undefined],[[1],0,undefined],[1,86400,undefined],

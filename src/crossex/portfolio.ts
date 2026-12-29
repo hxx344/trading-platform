@@ -58,7 +58,7 @@ function parsePair(raw: unknown) {
 function record(raw: unknown): Record<string, unknown> {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
 }
-function canonical(raw: unknown) {
+export function canonical(raw: unknown) {
   return JSON.stringify(raw, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
 }
@@ -208,10 +208,13 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
           if ((owner && owner !== engine) || (id !== PRIMARY && owner !== engine)) throw conflict(error.changed);
         }
         if (op === 'leverage') {
-          const symbol = leverageTarget(body);
           const conflicts = leverageConflicts(risk.peers(id).map(([,r]) => r.state));
-          const reason = conflicts['*'] ?? (Object.hasOwn(conflicts, symbol) ? conflicts[symbol] : undefined);
-          if (reason) throw conflict(conflictSummary(reason));
+          const pair = selected(engine);
+          const targets = body.maxPair !== undefined && pair ? legs(pair).map(l => l.symbol) : [leverageTarget(body)];
+          for (const symbol of targets) {
+            const reason = conflicts['*'] ?? (Object.hasOwn(conflicts, symbol) ? conflicts[symbol] : undefined);
+            if (reason) throw conflict(conflictSummary(reason));
+          }
         }
         if (op === 'setup') {
           for (const e of all()) {

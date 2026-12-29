@@ -64,7 +64,11 @@ export interface Ledger extends PendingEvidence {
   bindingVersion: string;
   bindingExecFloor?: number;
   /** 本次降杠杆可能新增的初始保证金，原号核清前不能再分给其他组合。 */
-  leverage: (NonNullable<State['pendingLeverage']> & { additionalMargin?: string }) | null;
+  leverage: (NonNullable<State['pendingLeverage']> & {
+    additionalMargin?: string;
+    /** 只保留另一腿的已核结果或未派发提示，恢复时没有继续派发的授权。 */
+    pairProgress?: string;
+  }) | null;
   notice: string | null;
   owned: Record<LegacyVenue, string>;
   ownedBySymbol?: Record<string, string>;
@@ -112,6 +116,7 @@ interface PreparedStatements {
   selectCmd: Stmt;
   insertCmd: Stmt;
   updateCmdReject: Stmt;
+  updateLeverageReceipt: Stmt;
   updateLedger: Stmt;
   insertExec: Stmt;
   maxExecRowid: Stmt;
@@ -257,6 +262,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         selectCmd: handle.prepare('SELECT * FROM commands WHERE requestId=?'),
         insertCmd: handle.prepare('INSERT INTO commands VALUES(?,?,?,?,?,?,?)'),
         updateCmdReject: handle.prepare('UPDATE commands SET receipt=NULL, rejection=? WHERE requestId=?'),
+        updateLeverageReceipt: handle.prepare("UPDATE commands SET receipt=? WHERE requestId=? AND operation='leverage' AND rejection IS NULL AND receipt IS NOT NULL"),
         updateLedger: handle.prepare('UPDATE ledger SET payload=?, revision=revision+1 WHERE id=1 AND revision=?'),
         insertExec: handle.prepare('INSERT INTO executions VALUES(?,?,?)'),
         maxExecRowid: handle.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM executions'),
@@ -322,7 +328,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     change: (draft: Ledger) => void,
     result?: Decision,
     order?: Order,
-    reject?: { requestId: string; rejection: string },
+    decisionChange?: { requestId: string; rejection: string } | { requestId: string; receipt: Receipt },
     changeAll?: ChangeAll,
     forceRevisions = false,
   ) {
@@ -454,8 +460,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         result.requestId, result.operation, result.subject, result.hash, result.at,
         result.receipt ? JSON.stringify(result.receipt) : null, result.rejection,
       );
-      if (reject && s.updateCmdReject.run(reject.rejection, reject.requestId).changes !== 1) {
-        throw conflict('未找到待更新的命令记录');
+      if (decisionChange) {
+        const updated = 'receipt' in decisionChange
+          ? s.updateLeverageReceipt.run(JSON.stringify(decisionChange.receipt), decisionChange.requestId)
+          : s.updateCmdReject.run(decisionChange.rejection, decisionChange.requestId);
+        if (updated.changes !== 1) throw conflict('未找到待更新的命令记录');
       }
       if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion, ...(!primary && { _scope: id }) }));
       for (const extra of extraExecs) {
@@ -470,7 +479,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       }
       if ((commits + 1) % 64 === 0) {
         const pendingIds = [...next.values()].flatMap(({ state }) => state.leverage ? [state.leverage.requestId] : []);
-        s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? reject?.requestId ?? null);
+        s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? decisionChange?.requestId ?? null);
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');
@@ -503,6 +512,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     assertOpen();
     if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
     commit(change, undefined, undefined, { requestId, rejection });
+  }
+  // 只有当前待核腿可以推进原号。下一腿意图、回执和账户提示同事务更新。
+  function progressLeverage(requestId: string, message: string, next: Ledger['leverage']) {
+    assertOpen();
+    if (blocked() || state.leverage?.requestId !== requestId || !state.leverage.pairProgress ||
+        (next && next.requestId !== requestId)) throw conflict('未找到待更新的命令记录');
+    const receipt = { message };
+    commit(draft => { draft.leverage = next; draft.notice = message; }, undefined, undefined, { requestId, receipt });
+    return receipt;
   }
   // Keep one source of truth in the existing rebalance record, including on upgrades.
   function rebalanceEvidence(): PendingEvidence | undefined {
@@ -794,7 +812,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
-    saveEvidence, recover, rejectAccepted, holdCloseReview, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
+    saveEvidence, recover, rejectAccepted, progressLeverage, holdCloseReview, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
     replay, status, decision, refuse, update, close,
   };
 }

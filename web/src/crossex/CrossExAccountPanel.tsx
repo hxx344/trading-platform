@@ -7,6 +7,7 @@ import Decimal from '../../../src/vendor/decimal.mjs';
 import { stamp } from '../labels.ts';
 import { credentialsInputError, leverageDraft, num, VENUE } from './crossex-form.ts';
 import { Metric } from './CrossExMarket.tsx';
+import { PairLeverage } from './PairLeverage.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
 const VENUES: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
@@ -95,6 +96,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
           })}
         </div>}
+        <PairLeverage vm={vm} state={state} />
         {!vm.marketOnly && <><form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;

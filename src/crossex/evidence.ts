@@ -12,13 +12,22 @@ const intentFor = (book: Book, slot: Slot) =>
 const evidence = (book: Book, slot: Slot) =>
   slot === 'rebalance' ? book.rebalanceEvidence : slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
-export const hasPrivateRead = (book: Book) => Boolean(inFlight.get(book)?.size);
-type PrivateRead = { watch: ReadBatch; finish(): void; historyDone(): void };
 type RouterObserver = {
-  begin(): PrivateRead | undefined;
-  capture(data: unknown, trade: boolean): void;
+  capture(data: unknown, trade: boolean, aliases: boolean): void;
 };
 const routerObservers = new WeakMap<Book, RouterObserver>();
+// 按当前绑定查询所有已开始的近期读取。它们可能早于首腿意图，不能在读起点固定观察者。
+// 只在已有路由拒单时加入修复和关账的等待，首腿和普通结算不额外等待别组。
+function routerReads(book: Book) {
+  const { binding, bindingVersion, job } = book.state;
+  const waits: Promise<void>[] = [];
+  if (!binding || !job?.genericRepair?.routerRejects?.length) return waits;
+  for (const [wait, read] of book.accountReads) {
+    if (read.uid === binding.uid && read.bindingVersion === bindingVersion) waits.push(wait);
+  }
+  return waits;
+}
+export const hasPrivateRead = (book: Book) => Boolean(inFlight.get(book)?.size || routerReads(book).length);
 const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
 let activeRowAvgs: Map<string, Set<string>> | undefined;
@@ -204,7 +213,7 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
   const { binding, job } = book.state;
   const rejects = job?.genericRepair?.routerRejects;
-  if (!binding || !job?.autoResume?.generic || !rejects?.length || (row.user_id != null && row.user_id !== binding.uid)) return;
+  if (!binding || !job || !rejects?.length || (row.user_id != null && row.user_id !== binding.uid)) return;
   const pair = resolvePair(job.plan);
   const { hedgeSpec } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
   const prior = rejects.find(r => row.text === r.text || row.client_order_id === r.text ||
@@ -218,9 +227,11 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
     if (!result.conflict && !result.seen.some(o => o.positive || o.routerOutcome === 'other' ||
         (o.at && o.at > order.at && row.state !== 'FAIL'))) return;
   }
+  if (!job.autoResume?.generic && (!order || order.id !== prior.id || book.hedgeDisputed(prior.text))) return;
   book.update(s => {
     const j = s.job!;
     markDisputedHedge(s, prior);
+    if (!j.autoResume?.generic) return;
     delete j.autoResume;
     j.status = 'review';
     j.nextAt = null;
@@ -312,26 +323,32 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   let closing = false;
 
   // 另一个组合看到的账户行只能否决。不能为本组绑定受理号、确认拒单或入账成交。
-  function veto(data: unknown, trade: boolean) {
+  function veto(data: unknown, trade: boolean, keepAliases: boolean) {
     const job = book.state.job;
-    if (!job?.autoResume?.generic || !job.genericRepair) return;
+    if (!job?.genericRepair) return;
     try {
       const rows = evidenceRows(data, trade);
       if (job.genericRepair.routerRejects?.length) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
-      if (!job.pending || !/^cx-[ih]-/.test(job.pending.text)) return;
+      if (!book.state.job?.autoResume?.generic || !job.pending || !/^cx-[ih]-/.test(job.pending.text)) return;
       const target = watchEvidence(book);
       if (!target) return;
       const { seen, conflict: disputed } = classify(target, rows);
       const positive = seen.some(o => o.positive);
       const other = seen.some(o => o.routerOutcome === 'other');
-      if (disputed || positive || other) target.record([{ conflict: disputed, positive,
-        ...(other && { routerOutcome: 'other' as const }) }]);
+      // 无客户号的线索先按候选受理号保留，只在本组后续独立确认相同受理号时否决。
+      // 不传入成交量、成交价、交易流水号或任何可授权重发的原因。
+      const aliases: Observation[] = keepAliases && !target.orderId ? candidateAliases(target, rows).flatMap(o =>
+        o.positive || o.conflict || o.routerOutcome === 'other'
+          ? [{ orderId: o.orderId, at: o.at, positive: o.positive, conflict: o.conflict, identityConflict: o.identityConflict,
+              ...(o.routerOutcome === 'other' && { routerOutcome: 'other' as const }) }] : []) : [];
+      if (disputed || positive || other || aliases.length) target.record(disputed || positive || other
+        ? [{ conflict: disputed, positive, ...(other && { routerOutcome: 'other' as const }) }] : [], aliases);
     } catch (error) { onRouterError?.(); throw error; }
   }
 
-  function beginSlot(slot: Slot, vetoOnly = false) {
+  function beginSlot(slot: Slot, share = false) {
     if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
     const { binding, bindingVersion, job } = book.state;
     if (!binding || (!job && slot !== 'rebalance')) return;
@@ -348,6 +365,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       text ??= intent.text;
       return intent.text === text ? watchEvidence(book, slot) : undefined;
     }
+    if (share) book.accountReads.set(wait, { uid, bindingVersion });
     active.set(wait, {
       uid, jobId, slot,
       aliases(orderId) {
@@ -365,10 +383,10 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       openOrdersDone() { openDone = true; if (historyDone) finish(); },
       capture(data, trade) {
         if (!active.has(wait)) return;
-        if (vetoOnly) {
-          const live = book.state;
-          if (live.binding?.uid === uid && live.bindingVersion === bindingVersion && live.job?.id === jobId) veto(data, trade);
-          return;
+        if (share && book.state.binding?.uid === uid && book.state.bindingVersion === bindingVersion) {
+          try { routerVeto(data, trade); }
+          catch { /* 对应组合已停发，本组仍需采集当前委托证据。 */ }
+          if (slot !== 'pending' || book.state.job?.id !== jobId) veto(data, trade, true);
         }
         // A reviewed job still receives history with no pending intent, or
         // with a different one. Check prior IDs before filtering on current().
@@ -410,6 +428,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     };
     function finish() {
       if (!active.delete(wait)) return;
+      if (share) book.accountReads.delete(wait);
       try {
         const target = current();
         if (!target || !lines.length) return;
@@ -430,12 +449,12 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     };
   }
 
-  function beginLocal() {
+  function begin() {
     // A rebalance can start without a job, or while the last completed job is
     // still displayed. Cover reads already in flight when the intent is saved.
     const { job, rebalance } = book.state;
-    if (!job || rebalance?.pending) return beginSlot('rebalance');
-    const first = beginSlot('pending');
+    if (!job || rebalance?.pending) return beginSlot('rebalance', true);
+    const first = beginSlot('pending', true);
     if (!first) return;
     const second = isMakerMode(job.plan.mode) ? beginSlot('ioc') : undefined;
     const reb = !job.pending && !job.ioc ? beginSlot('rebalance') : undefined;
@@ -454,57 +473,26 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     return { watch, finish() { each(r => r.finish()); }, historyDone() { each(r => r.historyDone()); } };
   }
 
-  routerObservers.set(book, { begin: () => beginSlot('pending', true), capture: veto });
+  routerObservers.set(book, { capture: veto });
   function observers() {
     const { binding, bindingVersion } = book.state;
     if (!binding) return [];
     return peers().flatMap(peer => {
       const s = peer.state;
       if (peer === book || s.binding?.uid !== binding.uid || s.bindingVersion !== bindingVersion ||
-          !s.job?.autoResume?.generic || !s.job.genericRepair) return [];
+          !s.job?.genericRepair) return [];
       const observer = routerObservers.get(peer);
       return observer ? [observer] : [];
     });
   }
 
   // 已返回的分页和别组推送只核反证，不占用分页期间的普通委托读取槽。
-  function routerVeto(data: unknown, trade: boolean, includeSelf = false) {
+  function routerVeto(data: unknown, trade: boolean, page = false) {
     let failure: unknown;
-    for (const observer of includeSelf ? [routerObservers.get(book)!, ...observers()] : observers()) {
-      try { observer.capture(data, trade); } catch (error) { failure = error; }
+    for (const observer of page ? [routerObservers.get(book)!, ...observers()] : observers()) {
+      try { observer.capture(data, trade, !page); } catch (error) { failure = error; }
     }
     if (failure) throw failure;
-  }
-
-  function begin() {
-    const own = beginLocal();
-    if (!own) return;
-    const others: PrivateRead[] = [];
-    try {
-      for (const observer of observers()) {
-        const read = observer.begin();
-        if (read) others.push(read);
-      }
-    } catch (error) {
-      for (const read of others) read.finish();
-      own.finish();
-      throw error;
-    }
-    if (!others.length) return own;
-    const each = (fn: (read: PrivateRead) => void) => {
-      let failure: unknown;
-      for (const read of others) {
-        try { fn(read); } catch (error) { failure = error; }
-      }
-      fn(own);
-      if (failure) throw failure;
-    };
-    const watch: ReadBatch = {
-      uid: own.watch.uid, record: own.watch.record,
-      openOrdersDone() { each(r => r.watch.openOrdersDone()); },
-      capture(data, trade) { each(r => r.watch.capture(data, trade)); },
-    };
-    return { watch, finish() { each(r => r.finish()); }, historyDone() { each(r => r.historyDone()); } };
   }
 
   async function settle<T>(text: string, commit: () => T): Promise<T> {
@@ -541,13 +529,15 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const pending = [...active].filter(([, read]) => read.jobId === jobId).map(([wait]) => wait);
+      pending.push(...routerReads(book));
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || book.evidence.pendingReads || book.iocEvidence?.pendingReads || book.state.job?.id !== jobId) {
+      if (book.blocked || book.evidence.pendingReads || book.iocEvidence?.pendingReads || book.state.job?.id !== jobId ||
+          routerReads(book).length) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }
       return commit();

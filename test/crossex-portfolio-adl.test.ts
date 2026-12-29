@@ -1039,6 +1039,77 @@ test('已核零的路由单出现迟到历史反证时撤权，保留新在途�
   }
 });
 
+test('别组先开始读历史，首腿后才创建的修复批次也须等待读取并接收反证', async t => {
+  for (const late of [true, false]) {
+    const f = routerFixture(t, 'A');
+    const read = f.b.runtime.reads.begin()!;
+    await executePairBatch(f.a.runtime);
+    assert.equal(f.orders.length, 2);
+    assert.ok(f.a.book.state.job!.genericRepair?.shrinkNext);
+    const o = f.orders[1]!;
+    const waiting = f.recover();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(f.orders.length, 2);
+    if (late) read.watch.capture([{ ...orderFrame(o), state: 'FILLED', executed_qty: o.qty, executed_avg_price: '99.99' }], false);
+    read.finish();
+    await waiting;
+    if (late) {
+      assert.equal(f.a.book.state.job!.autoResume, undefined);
+      assert.equal(f.orders.length, 2);
+    } else {
+      assert.equal(f.orders[2]?.qty, '0.05');
+    }
+  }
+});
+
+test('别组先读到无客户号逐笔，确认同一受理号后只能阻止核零，异号不影响补差', async t => {
+  for (const same of [true, false]) {
+    const f = routerFixture(t, 'A');
+    f.flags.onPlace = o => {
+      if (o.filled !== '0') return;
+      o.status = 'FAIL';
+      const r = f.b.runtime.reads.begin()!;
+      r.watch.capture([{ order_id: same ? o.id : '88888', symbol: o.symbol, qty: '0.01', transaction_id: '123' }], true);
+      r.finish();
+      assert.equal(f.a.book.state.pendingId, null);
+    };
+    await executePairBatch(f.a.runtime);
+    const job = f.a.book.state.job!;
+    if (same) {
+      assert.equal(job.genericRepair?.shrinkNext, undefined);
+      assert.equal(job.pending?.text, f.orders[1]!.text);
+      assert.equal(f.a.book.currentExecutions(10).length, 1);
+      f.restart();
+      await f.recover();
+      assert.equal(f.orders.length, 2);
+    } else assert.equal(job.genericRepair?.shrinkNext, true);
+  }
+});
+
+test('已手动撤权后才收到矛盾成交仍撤下对冲统计，任务与原单保持不变', async t => {
+  const f = routerFixture(t, 'A');
+  await executePairBatch(f.a.runtime);
+  await f.recover();
+  await f.recover();
+  const { book, runtime } = f.a;
+  const q = () => hedgeQuality(f.a.book.recentExecutions(10_000), f.a.book.state.bindingVersion, 0)!;
+  assert.equal(q().filled, 1);
+  const read = runtime.reads.begin()!;
+  book.update(s => { delete s.job!.autoResume; });
+  const saved = structuredClone(book.state.job);
+  const old = f.orders[1]!;
+  const fill = { ...orderFrame(old), state: 'FILLED', executed_qty: old.qty, executed_avg_price: '99.99' };
+  read.watch.capture([fill], false);
+  read.finish();
+  assert.equal(q().unverified, 1);
+  const rev = book.revision;
+  f.b.runtime.reads.routerVeto(fill, false);
+  assert.equal(book.revision, rev);
+  assert.deepEqual(book.state.job, saved);
+  f.restart();
+  assert.deepEqual([q().filled, q().priced, q().unverified], [0, 0, 1]);
+});
+
 test('同绑定另一组合读取全户历史，撤销迟到反证对应的自动补差，不能给原单增加成交或授权', async t => {
   for (const mode of ['trade', 'order', 'during', 'closing', 'foreign', 'other', 'duplicate'] as const) {
     const f = routerFixture(t, 'A');

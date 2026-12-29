@@ -157,6 +157,8 @@ export function ledgerStore() {
     portfolioActive: false,
     budgets: {} as DailyBudgets,
     rows: new Map<string, Entry>(),
+    // 同一账户所有近期私有读取的等待句柄。独立于发起读取的组合生命周期，不持久化。
+    accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string }>(),
     listeners: new Map<string, (entry: Entry) => void>(),
     notify: undefined as CrossExNotify | undefined,
     blocked: new Map<string, () => boolean>(),
@@ -831,6 +833,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     },
     rebalanceDaily(pair: PairConfig) { return readBudget(store.budgets, state.binding?.uid, pair, nyDateYmd(now())); },
     get state() { return state; }, get revision() { return revision; },
+    accountReads: store.accountReads,
     performanceOrders() {
       assertOpen();
       const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);
@@ -887,6 +890,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         return binding === state.bindingVersion && scope === id && order.id === report.id && order.venue === report.venue &&
           intentSymbol(order) === intentSymbol(report);
       });
+    },
+    // 仅在已按原号确认当前任务、绑定和组合后查询，重复反证不产生新的写入。
+    hedgeDisputed(text: string) {
+      assertOpen();
+      return Boolean(db && state.job && db.prepare(`SELECT 1 FROM executions
+        WHERE text=? AND jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(text, state.job.id));
     },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
     currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {

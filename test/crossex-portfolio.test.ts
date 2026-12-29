@@ -634,25 +634,34 @@ test('上限杠杆在每次取价后才核账户，等待期间同量换仓不�
   }
 });
 
-test('上限杠杆拒绝单组合真实解析中的截断空页，首发、续发、自动与人工核实都要完整列表', async t => {
-  for (const endpoint of ['positions', 'open_orders']) for (const afterFirst of [false, true]) {
+test('上限杠杆拒绝单组合真实解析中的截断空页和未跟踪外仓，首发、续发、自动与人工核实都要完整列表', async t => {
+  for (const endpoint of ['positions', 'open_orders', 'external', 'unknown', 'malformed']) for (const afterFirst of [false, true]) {
     const f = await fixture(t);
     const req = await maxRequest(f, btc);
     const uid = f.a.uid;
     const funds = { user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
       initial_margin: '0', maintenance_margin: '0', maintenance_margin_rate: '0', initial_margin_rate: '0',
       available_margin: '10000', margin_balance: '10000' };
-    let truncated = !afterFirst;
+    let incomplete = !afterFirst;
+    const pagination = endpoint === 'positions' || endpoint === 'open_orders';
+    const external = { user_id: uid, position_side: 'LONG', position_qty: endpoint === 'malformed' ? 'bad' : '1',
+      symbol: endpoint === 'external' ? 'BINANCE_FUTURE_SOL_USDT' : 'OTHER_FUTURE_SOL_USDT' };
+    const refusal = endpoint === 'external' ? /实际持仓.*SOL.*禁止操作外部仓位/ :
+      endpoint === 'malformed' ? /CrossEx 返回的金额、价格或数量无效/ : /CrossEx 返回数据缺失或异常/;
     const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
       const path = new URL(String(url)).pathname.split('crossex/')[1];
-      const data = path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'accounts' ? funds : [];
-      return Response.json(data, { headers: path === endpoint && truncated ? { 'x-pagination-total': '1' } : {} });
+      const data = path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'accounts' ? funds :
+        path === 'positions' && incomplete && !pagination ? [external] : [];
+      return Response.json(data, { headers: path === endpoint && incomplete ? { 'x-pagination-total': '1' } : {} });
     }, undefined, uid, undefined, () => Object.keys(f.a.leverageBySymbol!));
     f.flags.readAccount = async (...args) => ({ ...await api.account(...args), at: f.a.at });
-    f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; truncated = true; };
+    f.flags.adjust = async (_, target, symbol) => { f.a.leverageBySymbol![symbol!] = target; incomplete = true; };
+    if (!afterFirst && pagination) {
+      await assert.rejects(api.account(undefined, undefined, { requireComplete: true }), { detail: 'CrossEx 挂单或持仓列表不完整，无法核实组合归属' });
+    }
     const change = f.command('leverage', req, 'max-truncated');
     if (!afterFirst) {
-      await assert.rejects(change, /列表不完整/);
+      await assert.rejects(change, refusal);
       assert.deepEqual(f.flags.targets, []);
       continue;
     }
@@ -662,8 +671,8 @@ test('上限杠杆拒绝单组合真实解析中的截断空页，首发、续�
     const current = await f.state(btc);
     assert.equal(current.pendingLeverage?.requestId, 'max-truncated');
     const settle = { pendingRequestId: 'max-truncated', portfolioKey: pairKey(btc), uid, revision: current.revision, observed: '25' };
-    await assert.rejects(f.command('settle-leverage', settle), /列表不完整/);
-    truncated = false;
+    await assert.rejects(f.command('settle-leverage', settle), refusal);
+    incomplete = false;
     await f.command('settle-leverage', settle);
     assert.equal((await f.state(btc)).pendingLeverage, null);
     assert.deepEqual(f.flags.targets, [btc.legA.symbol]);
@@ -708,6 +717,32 @@ test('上限杠杆恢复重核另一腿，人工结清同步更新原号和状�
     assert.ok(status.state === 'accepted' && status.result?.state === 'available');
     assert.deepEqual(status.result.value, replay);
     assert.equal(f.flags.changes, mode === 'manual-first' ? 1 : 2);
+  }
+});
+
+test('上限杠杆待核时已跳过或已核实的另一腿只说明派发前状态，重启与轮询不误报当前倍数', async t => {
+  for (const skipped of [true, false]) {
+    const f = await fixture(t);
+    if (skipped) f.a.leverageBySymbol![btc.legA.symbol] = '25';
+    const req = await maxRequest(f, btc);
+    f.flags.adjust = async (_, target, symbol) => {
+      f.a.leverageBySymbol![btc.legA.symbol] = symbol === btc.legB.symbol ? '5' : target;
+    };
+    const id = 'pending-history';
+    const receipt = await f.command('leverage', req, id);
+    assert.match(receipt.message, /BINANCE_FUTURE_BTC_USDT 25× 待核实，.*派发前 GATE_FUTURE_BTC_USDT 25× .*当前倍数请复核/);
+    assert.match(receipt.message, skipped ? /已达标，跳过/ : /已核实/);
+    f.restart();
+    f.a.at += 31000;
+    await f.svc.tick();
+    const current = await f.state(btc);
+    assert.equal(current.pendingLeverage?.requestId, id);
+    assert.equal(current.notice, receipt.message);
+    const status = f.svc.status('leverage', id, 'mock');
+    assert.ok(status.state === 'accepted' && status.result?.state === 'available');
+    assert.deepEqual(status.result.value, receipt);
+    assert.deepEqual(await f.command('leverage', req, id), receipt);
+    assert.equal(f.flags.changes, skipped ? 1 : 2);
   }
 });
 

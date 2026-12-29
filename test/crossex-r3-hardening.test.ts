@@ -3241,6 +3241,44 @@ test('普通配对的 Binance 费率周期复用例外表，展示不拖慢账�
   assert.equal((await feed.read('BINANCE', false)).short.intervalHours, 4);
 });
 
+test('KORU/EWY 整点前展示与交易周期表分开，整点后切换新周期并撤销跨界在途结果', async t => {
+  const boundary = Date.parse('2026-12-28T04:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: boundary - 1000 });
+  let calls = 0;
+  let crossing = false;
+  const fetcher: typeof fetch = async url => {
+    if (String(url).includes('fundingInfo')) {
+      calls++;
+      const hours = Date.now() < boundary ? '4' : '1';
+      if (crossing) t.mock.timers.tick(2000);
+      return Response.json([{ symbol: 'KORUUSDT', fundingIntervalHours: hours }]);
+    }
+    return Response.json(String(url).includes('premiumIndex') ? { symbol: 'KORUUSDT', markPrice: '100',
+      time: Date.now(), lastFundingRate: '-0.0001', nextFundingTime: Date.now() < boundary ? boundary : boundary + 3600000 } : []);
+  };
+  const feed = createMarket(fetcher);
+  for (const fresh of [false, true]) {
+    const { gate } = await feed.readPair!(EWY_PAIR, fresh);
+    assert.equal(gate.intervalHours, 4);
+    assert.equal(gate.intervalUntil, boundary);
+  }
+  assert.equal(calls, 2);
+  crossing = true;
+  const late = await createMarket(fetcher).readPair!(EWY_PAIR, true);
+  assert.equal(late.gate.intervalHours, undefined);
+  crossing = false;
+  const market = await feed.readPair!(EWY_PAIR, true);
+  assert.equal(market.gate.intervalHours, 1);
+  assert.equal((await feed.readPair!(EWY_PAIR, false)).gate.intervalHours, 1);
+  const now = Date.now();
+  Object.assign(market.short, { mark: '50', markAt: now, intervalHours: 8, funding: '0', fundingAt: now, nextFunding: now + 1800000 });
+  const plan = basePlan({ korea: { maxCarryBps: 10 } });
+  const account = accountOf(now);
+  const price = computePairPricing(market, plan, account, {}, now);
+  assert.equal(koreaView(market, now, account, '0', '0')?.carry?.toFixed(), '24');
+  assert.equal(koreaCondition(market, plan, price, account, {}, now), '等待日净资金费达标');
+});
+
 test('KORU/EWY 周期源过期或格式异常不参与授权，收益门槛不使用舍入后的展示费用', async () => {
   const pair = EWY_PAIR, now = Date.now();
   for (const [value, age, expected, symbol] of [[8,0,8],['4',0,4],[true,0,undefined],[[1],0,undefined],[1,86400,undefined],

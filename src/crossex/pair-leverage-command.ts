@@ -81,7 +81,8 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
     const other = plan.find(p => p.symbol !== symbol)!;
     const pairProgress: PairLeverageProgress = { symbol: other.symbol, target: other.leverage,
       status: other.expectedLeverage === other.leverage ? 'skipped' : index ? 'verified' : 'unsent' };
-    const otherResult = otherLegResult(pairProgress, snapshot.account);
+    const otherResult = pairProgress.status === 'unsent' ? other.symbol + ' 未派发'
+      : '本腿派发前 ' + otherLegResult(pairProgress, snapshot.account) + '，当前倍数请复核';
     const pending: Pending = { venue, symbol, target, requestId, requestedAt: now(), additionalMargin: '0', pairProgress };
     const message = describe(leg) + ' 待核实，' + otherResult;
     const receipt = index ? progress(message, pending) : ctx.accept({ message }, draft => {

@@ -52,7 +52,8 @@ test('混合 KORU 按 USD 换档，等量传统组合取较严估值，规格撤
   const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
   const tiers = [{ min: '0', max: '1000', leverage: '20' }, { min: '1000', max: '2000', leverage: '10' }];
   const quote = leg => ({ ...leg, mark: '100', markAt: now, ruleAt: now, rule: { step: '1', tiers } });
-  const account = { at: now, positions: { BINANCE: '-10', GATE: '0' }, leverage: { BINANCE: '5', GATE: '5' }, risks: {},
+  const account = { uid: '17', at: now, positions: { BINANCE: '-10', GATE: '0' }, leverage: { BINANCE: '5', GATE: '5' }, risks: {},
+    leverageBySymbol: { [pair.legA.symbol]: '5', [pair.legB.symbol]: '5' },
     assetPrices: { USDT: '1.01' } };
   const gate = quote(pair.legA), short = quote(pair.legB);
   const mixed = () => legLeverageLimit(pair, 'A', gate, account, now).limit;
@@ -60,18 +61,21 @@ test('混合 KORU 按 USD 换档，等量传统组合取较严估值，规格撤
   const traditional = PAIR_PRESETS.find(p => p.legA.symbol === 'GATE_FUTURE_KORU_USDT' && p.legB.symbol === gate.symbol);
   const conservative = () => legLeverageLimit(traditional, 'B', gate, account, now).limit;
   assert.equal(conservative().approval.leverage, '10');
+  assert.equal(conservative().approval.unit, 'USD');
   account.assetPrices.USDT = '0.99';
   assert.equal(mixed().unit, 'USD');
   assert.equal(conservative().unit, 'USDT');
   assert.equal(conservative().qty, '10');
-  const state = { configured: true, activePair: pair, bindingVersion: 'v', market: { gate, short }, account };
+  assert.equal(conservative().approval.unit, 'USDT');
+  const state = { configured: true, activePair: pair, bindingVersion: 'v', revision: 1, leverageBlocked: null, account };
   const build = patch => pairLeverageDraft({ ...state, market: { gate, short: { ...short, ...patch } } }, pair, now);
+  assert.equal(build({}).request.maxPair[1].unit, 'USD');
   for (const invalid of [{ halted: true }, { error: '盘口或合约乘数不可用' }, { bookSpec: { at: now - 30000 } },
     { bookSpec: { at: now, validAfter: now } }]) {
     assert.equal(build(invalid).rows[1].limit, null);
     assert.equal(build(invalid).request, null);
   }
-  assert.ok(build({ bookSpec: { at: now, validAfter: now - 1 } }).rows[1].limit);
+  assert.ok(build({ bookSpec: { at: now, validAfter: now - 1 } }).request);
 });
 
 test('CrossEx 全户和单组限额均要求明确的非负金额，拒绝多余精度及越界并发数', () => {

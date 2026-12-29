@@ -2090,7 +2090,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const allowTerminalRisk = Boolean(opts?.allowTerminalRisk && !expected);
       const leverageSyms = resolveTracked();
       const requiredLevs = resolveRequired();
-      const trackedSet = new Set(portfolio || isWildcardTracked() ? ['*'] : leverageSyms);
+      // 单组配对核实也须读取完整原始列表，不能在核对归属前过滤掉其他合约。
+      // 仅有明确组合上下文时才投影其他组的份额，完整读取本身不授权扣减。
+      const fullAccount = !!portfolio || opts?.requireComplete === true;
+      const trackedSet = new Set(fullAccount || isWildcardTracked() ? ['*'] : leverageSyms);
       const candidate = watch && !uid;
       const orders = candidate ? undefined : openList(watch, auditMaker);
       const funds = candidate ? undefined : readBalance(auditMaker);
@@ -2221,10 +2224,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       let account: Account;
       try {
         account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev,
-          allowTerminalRisk, !!portfolio, closeAudit === 'reduce');
-        // 单组也必须在原始列表上取证，不能把截断的空页当作无挂单或空仓。
-        if (opts?.requireComplete) check(completeOpenOrderList(account.openOrders) &&
-          Array.isArray(positions) && !truncatedPositions.has(positions), 'CrossEx 列表不完整或格式异常');
+          allowTerminalRisk, fullAccount, closeAudit === 'reduce');
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
           if (watch) capturedLists.set(error.openOrders, watch);

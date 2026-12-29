@@ -398,8 +398,10 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
     const integer = (v: unknown) => typeof v === 'number' || (typeof v === 'string' && /^[0-9]{1,5}$/.test(v)) ? Number(v) : NaN;
     const sec = integer(info.funding_interval);
     if (parsed.venue === 'GATE' && Number.isSafeInteger(sec) && sec >= 60 && sec <= 86400) q.intervalHours = sec / 3600;
+    const now = Date.now();
+    const hourEnd = (Math.floor(now / 3600000) + 1) * 3600000;
     if (parsed.venue === 'BINANCE' && funding && Array.isArray(funding.data) && funding.data.length &&
-        funding.at <= Date.now() + 1000 && funding.at + 60000 > Date.now() &&
+        funding.at >= hourEnd - 3600000 && funding.at <= now + 1000 && funding.at + 60000 > now &&
         funding.data.every(r => {
           const h = integer(r?.fundingIntervalHours);
           return typeof r?.symbol === 'string' && /^[\p{L}\p{N}_.-]+$/u.test(r.symbol) &&
@@ -408,7 +410,7 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
       const matches = funding.data.filter(r => r.symbol === info.symbol);
       if (matches.length <= 1) {
         q.intervalHours = matches.length ? integer(matches[0].fundingIntervalHours) : 8;
-        q.intervalUntil = funding.at + 60000;
+        q.intervalUntil = Math.min(funding.at + 60000, hourEnd);
       }
     }
   }
@@ -622,20 +624,17 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       ]);
     } else if (venue === 'BINANCE') {
       const native = `${base}${quoteCoin}`;
-      const display = !korea && ttl > 0 && wantFunding;
-      // 与条件交易隔离。整点可能切换周期，跨界响应和上个小时的例外表均不用。
-      const hourEnd = (Math.floor(Date.now() / 3600000) + 1) * 3600000;
-      if (display) void displayLoad(`${BN}/fundingInfo`, Math.max(1, Math.min(60_000, hourEnd - Date.now())))
-        .then(result => { displayIntervals = result; });
+      // 包括 KORU/EWY 在内，页面不预热交易缓存。整点前的在途响应由 readMark 再核对。
+      const display = ttl > 0 && wantFunding;
+      const intervals = () => (display ? displayLoad : load)(`${BN}/fundingInfo`, Math.min(60_000, 3600000 - Date.now() % 3600000));
+      if (display && !korea) void intervals().then(result => { displayIntervals = result; });
       [catalog, tiers, cap, book, mark, funding] = await Promise.all([
         contracts, risks, capacity,
         wantBook ? depthOrCapacity(`${BN}/depth?symbol=${native}&limit=100`, ttl) : null,
         load(`${BN}/premiumIndex?symbol=${native}`, ttl),
-        korea && wantFunding ? load(`${BN}/fundingInfo`, 60_000) : null,
+        korea && wantFunding ? intervals() : null,
       ]);
-      if (display && displayIntervals && displayIntervals.at >= hourEnd - 3600000 && Date.now() < hourEnd) {
-        funding = displayIntervals;
-      }
+      if (display && !korea) funding = displayIntervals;
     } else if (venue === 'OKX') {
       const xperp = quoteCoin === 'USDC';
       const instruments = load(okxUrl(base, quoteCoin), ruleTtl);
@@ -689,12 +688,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     if (capacity !== null) readCapacity(q, targetSymbol, side, cap);
     if (isTradingVenue(venue)) {
       let missingMark = false;
-      try {
-        readMark(q, targetSymbol, mark, funding);
-        if (venue === 'BINANCE' && !korea && funding && q.intervalUntil) {
-          q.intervalUntil = Math.min(q.intervalUntil, (Math.floor(funding.at / 3600000) + 1) * 3600000);
-        }
-      }
+      try { readMark(q, targetSymbol, mark, funding); }
       catch { missingMark = true; }
       if (wantBook) {
         try {

@@ -35,6 +35,11 @@ test('Gate × Hyperliquid PUMP 双向开平按共同步长下单，三类读取�
       assert.deepEqual(price.errors, []);
       assert.equal(price.step, '1000');
       assert.equal(price.next, '5000');
+      if (!reverse && makerLeg === 'A') {
+        assert.equal(price.gateLimit, '0.002997');
+        const par = computePairPricing(m, order, { ...account(), assetPrices: { USDC: '1' } }, {}, Date.now());
+        assert.equal(par.gateLimit, '0.002999');
+      }
       const closed = computePairPricing(m, { ...order, action: 'close' }, account(),
         { [pair.legA.symbol]: '10000', [pair.legB.symbol]: '-10000' }, Date.now());
       assert.deepEqual(closed.errors, []);
@@ -44,6 +49,12 @@ test('Gate × Hyperliquid PUMP 双向开平按共同步长下单，三类读取�
     assert.deepEqual(computePairPricing(m, { ...plan, pair, mode: 'rpi', makerLeg: reverse ? 'B' : 'A' }, account(), {}, Date.now()).errors, []);
     const badFx = computePairPricing(m, { ...plan, pair }, { ...account(), assetPrices: {} }, {}, Date.now());
     assert.match(badFx.errors.join(), /USDC/);
+    for (const makerLeg of ['A', 'B'] as const) {
+      const closed = computePairPricing(m, { ...plan, pair, makerLeg, action: 'close' }, { ...account(), assetPrices: {} },
+        { [pair.legA.symbol]: '10000', [pair.legB.symbol]: '-10000' }, Date.now());
+      assert.match(closed.errors.join(), /跨币.*实时估值/);
+      assert.deepEqual([closed.open, closed.close, closed.gateLimit, closed.shortLimit, closed.roundTripPnl], [null, null, null, null, null]);
+    }
     assert.ok(computePairPricing(m, { ...plan, pair, slice: '5100' }, account(), {}, Date.now()).errors.length);
     assert.ok(computePairPricing(m, { ...plan, pair, slice: '3000' }, account(), {}, Date.now()).errors.length);
   }
@@ -85,4 +96,59 @@ test('主盘缺规格、改分市场、错步长、超金额一律不放行，�
   const limited = await feed.readPair!(pumpPair(), true);
   assert.equal(limited.short.rule?.maxLimit, '4500');
   assert.match(limitOrderIssue(limited.short, '4501', '0.003', true)!, /规格/);
+});
+
+test('共享行情源在排队中收到主盘下架、面值冲突或限额收紧，三条读取路径都撤销旧报价', async () => {
+  for (const path of ['rule', 'protection', 'quote']) for (const field of ['contract', 'native', 'cap']) {
+    const { feed, native, contract } = pumpFeed();
+    const previous = (await feed.readPair!(pumpPair(), true)).short;
+    assert.equal(feed.isBookCurrent!(previous), true);
+    if (field === 'contract') contract.contract_size = '1000';
+    if (field === 'native') native.isDelisted = true;
+    if (field === 'cap') contract.max_limit_size = '4500';
+    if (path === 'rule') await feed.readRuleBySymbol!(hl, true);
+    if (path === 'quote') await feed.readPair!(pumpPair(), true);
+    if (path === 'protection') {
+      const latest = feed.protectionPair!(pumpPair(), true);
+      if (field === 'cap') await latest;
+      else await assert.rejects(latest);
+    }
+    assert.equal(feed.isBookCurrent!(previous), false, path + '-' + field);
+    assert.equal(feed.isMarkCurrent!(previous), false);
+  }
+});
+
+test('先发慢回的有效规则不能复活后发请求已撤销的主盘，重新确认只对新报价生效', async () => {
+  let started!: () => void, release!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const { feed, native } = pumpFeed(async () => { started(); await wait; });
+  const first = (await feed.readPair!(pumpPair(), true)).short;
+  const delayed = feed.readRuleBySymbol!(hl, true);
+  await ready;
+  native.isDelisted = true;
+  assert.equal((await feed.readPair!(pumpPair(), true)).short.rule, null);
+  release();
+  assert.equal((await delayed).rule, null);
+  assert.equal(feed.isBookCurrent!(first), false);
+  native.isDelisted = false;
+  const next = (await feed.readPair!(pumpPair(), true)).short;
+  assert.equal(feed.isBookCurrent!(next), true);
+  assert.equal(feed.isBookCurrent!(first), false);
+});
+
+test('同毫秒缓存不能越过主盘撤销或恢复已收紧的数量上限', async t => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { feed, contract } = pumpFeed();
+  const first = (await feed.readPair!(pumpPair(), false)).short;
+  contract.max_limit_size = '4500';
+  assert.equal((await feed.readRuleBySymbol!(hl, true)).rule?.maxLimit, '4500');
+  assert.equal(feed.isBookCurrent!(first), false);
+  const cached = (await feed.readPair!(pumpPair(), false)).short;
+  assert.equal(cached.rule, null);
+  const next = (await feed.readPair!(pumpPair(), true)).short;
+  assert.equal(next.rule?.maxLimit, '4500');
+  assert.equal(feed.isBookCurrent!(next), true);
+  assert.equal(feed.isBookCurrent!(first), false);
 });

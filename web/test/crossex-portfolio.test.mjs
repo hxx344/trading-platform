@@ -285,3 +285,21 @@ test('带仓调杠杆从两腿精确选取 KORU 行情，同交易所 EWY 不能
   assert.equal(change().request, null);
   assert.match(change().error, /保证金率不足/);
 });
+
+test('Hyperliquid 主盘带仓调杠杆按目标 USDC 估值，缺价不可退回首档', () => {
+  const symbol = 'HYPERLIQUID_FUTURE_PUMP_USDC', now = Date.now();
+  const short = { symbol, venue: 'HYPERLIQUID', mark: '0.003', markAt: now,
+    rule: { tiers: [{ min: '0', max: '1000000', leverage: '10' }] } };
+  const state = { revision: 1, leverageBlocked: null, market: { gate: {}, short },
+    account: { at: now, uid: '19', risks: {}, available: '1000', assetPrices: { USDC: '0.999' },
+      positionsBySymbol: { [symbol]: '-10000' }, leverageBySymbol: { [symbol]: '5' } } };
+  const change = () => leverageDraft(state, 'HYPERLIQUID', '2', now, symbol);
+  assert.equal(change().request.symbol, symbol);
+  assert.match(change().detail, /8.991 USD/);
+  short.mark = null;
+  assert.equal(change().request, null);
+  short.mark = '0.003';
+  state.account.assetPrices = {};
+  assert.equal(change().request, null);
+  assert.match(change().error, /USDC/);
+});

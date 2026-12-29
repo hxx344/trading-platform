@@ -1,4 +1,4 @@
-import type { BookSpec, Quote } from './market.ts';
+import type { BookSpec, Quote, Rule } from './market.ts';
 
 export function sameSpec(a: BookSpec, b: BookSpec) {
   return a.value === b.value && a.native === b.native && a.decimalSize === b.decimalSize
@@ -59,6 +59,55 @@ export function createSpecHistory() {
     if (!state?.spec || !spec || !sameSpec(spec, state.spec) || spec.validAfter !== state.after
       || now - spec.at >= 30_000 || (!markOnly && q.at <= state.after) || (q.markAt && q.markAt <= state.after)) return false;
     return true;
+  }
+  return { begin, current };
+}
+
+// 主盘的面值、下架状态和限额不都在 BookSpec 里。复核规则时同时撤销排队中的旧授权，
+// 但不影响独立的只读盘口。相同规则允许续期，失效后恢复也不会复活旧报价。
+export function createHyperliquidRuleHistory() {
+  type State = { order: number; key: string | null; revision: number; times: number[] };
+  const states = new Map<string, State>();
+  const revisions = new WeakMap<Rule, number>();
+  const seen = new WeakMap<object, number>();
+  let serial = 0;
+  function begin(symbol: string) {
+    const order = ++serial;
+    return (parsed: { rule: Rule | null; ruleAt: number }, sources: ({ data: unknown; at: number } | null)[]) => {
+      const times = sources.map(source => source?.at ?? 0);
+      // 同一毫秒也可能有多个请求。缓存沿用原响应对象，不能因调用顺序靠后而变成新证据。
+      const origins = sources.map(source => {
+        const obj = source?.data;
+        if (!obj || typeof obj !== 'object') return order;
+        const first = Math.min(order, seen.get(obj) ?? order);
+        seen.set(obj, first);
+        return first;
+      });
+      const prior = states.get(symbol);
+      const key = parsed.rule?.hlMaxNotional ? JSON.stringify(parsed.rule) : null;
+      const matches = prior && prior.key === key;
+      const rejected = { rule: null, ruleAt: 0 };
+      // 三份证据可独立命中缓存。迟到响应及旧缓存不得覆盖已确认的冲突或收紧的限额。
+      if (prior && !matches && (order < prior.order ||
+          (key && times.some((at, i) => at < prior.times[i] || origins[i] < prior.revision)))) {
+        // 遇到逆序冲突，仅可撤销，等待下一次独立确认。
+        prior.key = null;
+        prior.order = prior.revision = Math.max(prior.order, order);
+        return rejected;
+      }
+      const revision = matches ? prior.revision : order;
+      states.set(symbol, {
+        order: Math.max(order, prior?.order ?? 0), key, revision,
+        times: times.map((at, i) => Math.max(at, prior?.times[i] ?? 0)),
+      });
+      if (key && parsed.rule) revisions.set(parsed.rule, revision);
+      return parsed;
+    };
+  }
+  function current(q: Pick<Quote, 'rule' | 'symbol'>) {
+    if (!q.rule?.hlMaxNotional) return true;
+    const state = q.symbol && states.get(q.symbol);
+    return !!state && !!state.key && revisions.get(q.rule) === state.revision;
   }
   return { begin, current };
 }

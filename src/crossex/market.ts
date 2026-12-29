@@ -1,5 +1,5 @@
 // Gate CrossEx 规则支持 9 家永续所全仓合约；原生 Gate / OKX 深度按张数乘数换算。
-import { createSpecHistory, needsBookSpec } from './book-spec.ts';
+import { createHyperliquidRuleHistory, createSpecHistory, needsBookSpec } from './book-spec.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
@@ -480,6 +480,21 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   const load = marketLoader(fetchImpl);
   const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
+  const mainRules = createHyperliquidRuleHistory();
+  // 规则先于盘口、容量和另一腿独立生效。三条读取路径共享同一撤销边界。
+  function observedRule(symbol: string, venue: Venue | undefined) {
+    const record = venue === 'HYPERLIQUID' ? mainRules.begin(symbol) : null;
+    return async (contracts: Promise<Result | null>, risks: Promise<Result | null>,
+      native: Promise<Result | null> | null, spec: Promise<BookSpec | undefined> | BookSpec | undefined) => {
+      const [catalog, tiers, meta, bookSpec] = await Promise.all([contracts, risks, native, spec]);
+      const parsed = parseRule(symbol, catalog, tiers, meta, bookSpec);
+      const checked = record ? record(parsed, [catalog, tiers, meta]) : parsed;
+      return { ...checked, bookSpec };
+    };
+  }
+  function checkedRule(symbol: string, result: ReturnType<typeof parseRule>) {
+    return mainRules.current({ symbol, rule: result.rule }) ? result : { rule: null, ruleAt: 0 };
+  }
   async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>, specLoad: Load = load) {
     const parsed = parseSymbolInfo(symbol);
     if (!parsed || !needsBookSpec(parsed.venue)) return;
@@ -579,6 +594,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     let catalog: Result | null = null;
     let tiers: Result | null = null;
     let cap: Result | null = null;
+    let mainRule: ReturnType<typeof parseRule> | undefined;
 
     if (venue === 'GATE') {
       const native = `${base}_${quoteCoin}`;
@@ -619,23 +635,24 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         ]),
       ]);
     } else if (venue === 'HYPERLIQUID') {
+      const observe = observedRule(targetSymbol, venue);
       q.bookSpec = await observeSpec(targetSymbol, null, contracts);
       catalog = await contracts;
       const coin = q.bookSpec?.native;
       const dex = coin?.includes(':') ? coin.split(':')[0] : undefined;
-      [tiers, cap, book, mark] = await Promise.all([
-        risks, capacity,
-        wantBook && coin ? load(HL, ttl, { type: 'l2Book', coin }) : null,
-        coin ? load(HL, ttl, { type: 'metaAndAssetCtxs', dex }) : null,
+      const marks = coin ? load(HL, ttl, { type: 'metaAndAssetCtxs', dex }) : Promise.resolve(null);
+      const native = marks.then(res => res && Array.isArray(res.data) ? { at: res.at, data: res.data[0] } : null);
+      [mainRule, cap, book, mark] = await Promise.all([
+        observe(contracts, risks, native, q.bookSpec), capacity,
+        wantBook && coin ? load(HL, ttl, { type: 'l2Book', coin }) : null, marks,
       ]);
       if (q.bookSpec && Date.now() - q.bookSpec.at >= 30_000) q.bookSpec = undefined;
     } else {
       [catalog, tiers, cap] = await Promise.all([contracts, risks, capacity]);
     }
 
-    const hl = venue === 'HYPERLIQUID';
-    const hlMeta = hl && mark && Array.isArray(mark.data) ? { at: mark.at, data: mark.data[0] } : null;
-    const parsedRule = parseRule(targetSymbol, catalog, tiers, hl ? hlMeta : venue === 'GATE' ? mark : meta, hl ? q.bookSpec : undefined);
+    const parsedRule = mainRule ? checkedRule(targetSymbol, mainRule)
+      : parseRule(targetSymbol, catalog, tiers, venue === 'GATE' ? mark : meta);
     if (parsedRule.rule) {
       q.rule = parsedRule.rule;
       q.ruleAt = parsedRule.ruleAt;
@@ -684,17 +701,18 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       return null;
     }
     const contracts = get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`);
-    const [catalog, tiers, cap, a, b, hlMeta] = await Promise.all([
-      contracts,
-      get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`),
+    const risks = get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`);
+    function legRule(leg: PairConfig['legA']) {
+      return observedRule(leg.symbol, leg.venue)(contracts, risks,
+        leg.venue === 'HYPERLIQUID' ? get(fetchImpl, HL, { type: 'meta' }) : null,
+        observeSpec(leg.symbol, instrument(leg), contracts, url => get(fetchImpl, url)));
+    }
+    const [first, second, cap] = await Promise.all([
+      legRule(pair.legA), legRule(pair.legB),
       opening ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, 0) : null,
-      observeSpec(pair.legA.symbol, instrument(pair.legA), contracts, url => get(fetchImpl, url)),
-      observeSpec(pair.legB.symbol, instrument(pair.legB), contracts, url => get(fetchImpl, url)),
-      [pair.legA, pair.legB].some(leg => leg.venue === 'HYPERLIQUID') ? get(fetchImpl, HL, { type: 'meta' }) : null,
     ]);
-    // Check both legs before either can short-circuit on a transient capacity read.
-    const gateRule = parseRule(pair.legA.symbol, catalog, tiers, pair.legA.venue === 'HYPERLIQUID' ? hlMeta : null, a);
-    const shortRule = parseRule(pair.legB.symbol, catalog, tiers, pair.legB.venue === 'HYPERLIQUID' ? hlMeta : null, b);
+    const gateRule = checkedRule(pair.legA.symbol, first);
+    const shortRule = checkedRule(pair.legB.symbol, second);
     if (!gateRule.rule || !shortRule.rule) throw new InvalidOpenProtection('全仓合约规则或风险档位不可用');
     function base(leg: PairConfig['legA'], rule: ReturnType<typeof parseRule>, bookSpec?: BookSpec): Quote {
       let capacity: string | null = null;
@@ -714,12 +732,12 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
         error: needsBookSpec(leg.venue) && !bookSpec ? '盘口或合约乘数不可用' : null,
       };
     }
-    return { gate: base(pair.legA, gateRule, a), short: base(pair.legB, shortRule, b) };
+    return { gate: base(pair.legA, gateRule, first.bookSpec), short: base(pair.legB, shortRule, second.bookSpec) };
   }
 
   return {
-    isBookCurrent: q => isTradingVenue(q.venue) && specs.current(q),
-    isMarkCurrent: q => isTradingVenue(q.venue) && specs.current(q, true),
+    isBookCurrent: q => isTradingVenue(q.venue) && mainRules.current(q) && specs.current(q),
+    isMarkCurrent: q => isTradingVenue(q.venue) && mainRules.current(q) && specs.current(q, true),
     protection: (short, opening) => protection(legacyKoruPair(short), opening, symbols),
     protectionPair: protection,
     async read(short, fresh) {
@@ -805,14 +823,13 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const ruleTtl = fresh ? 0 : 15_000;
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
       const venue = parseSymbolInfo(targetSymbol)?.venue;
-      const [catalog, tiers, spec, hlMeta] = await Promise.all([
-        contracts,
+      const result = await observedRule(targetSymbol, venue)(contracts,
         load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl),
-        venue === 'LIGHTER' || venue === 'HYPERLIQUID'
-          ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : null,
         venue === 'HYPERLIQUID' ? load(HL, ruleTtl, { type: 'meta' }) : null,
-      ]);
-      return parseRule(targetSymbol, catalog, tiers, hlMeta, spec ?? undefined);
+        venue === 'LIGHTER' || venue === 'HYPERLIQUID'
+          ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : undefined);
+      const { rule, ruleAt } = checkedRule(targetSymbol, result);
+      return { rule, ruleAt };
     },
   };
 }

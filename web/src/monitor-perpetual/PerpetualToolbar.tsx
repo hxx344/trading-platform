@@ -158,8 +158,8 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         <div className="scanner-preset-list">
           <button type="button" className={truthPrefs.activePreset === 'curated-high-fdv-low-vol' ? 'is-selected' : ''} onClick={() => onApplyPreset('curated-high-fdv-low-vol')}>精选：高FDV低波强流动<small>Top100 / FDV≥$1B · 弱腿量/OI≥$5M · σ≤10% · 排除 Kraken</small></button>
           {crossExAvailable ? <>
-            <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 稳定资金费<small>4 所全执行 · 30天稳健 + 过滤宽点差 / 下架 / 短闪</small></button>
-            <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>4 所净价差 · 过滤宽点差与偏离</small></button>
+            <button type="button" className={truthPrefs.activePreset === 'crossex-funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-funding-20k')}>CrossEx · {notionalTag} 稳定资金费<small>{truthPrefs.includeHyperliquidInCrossEx ? 5 : 4} 所全执行 · 30天稳健 + 过滤宽点差 / 下架 / 短闪</small></button>
+            <button type="button" className={truthPrefs.activePreset === 'crossex-spread-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('crossex-spread-20k')}>CrossEx · {notionalTag} 价差<small>{truthPrefs.includeHyperliquidInCrossEx ? 5 : 4} 所净价差 · 过滤宽点差与偏离</small></button>
             <label className="scanner-preset-toggle"><input type="checkbox" checked={truthPrefs.includeHyperliquidInCrossEx} onChange={event => onToggleCrossExHyperliquid(event.target.checked)}/><span>含 Hyperliquid<small>主盘限价交易 · 启用跨币换算</small></span></label>
           </> : null}
           <button type="button" className={truthPrefs.activePreset === 'funding-20k' ? 'is-selected' : ''} onClick={() => onApplyPreset('funding-20k')}>全所 · {notionalTag} 稳定资金费<small>全交易所 30天稳健 · 排除下架与闪现</small></button>

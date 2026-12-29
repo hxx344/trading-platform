@@ -65,6 +65,15 @@ export function isTradingPair(pair: PairConfig): boolean {
 export const limitOnlyVenue = (venue: Venue) => venue === 'LIGHTER' || venue === 'HYPERLIQUID';
 export const hasLimitOnlyLeg = (pair: PairConfig) => limitOnlyVenue(pair.legA.venue) || limitOnlyVenue(pair.legB.venue);
 
+// 跨币等量多空的 Maker 报价依赖两侧实时估值，平仓也不能用 1 代替未知汇率。
+export function hyperliquidSpreadNeedsFx(pair: PairConfig) {
+  return (pair.legA.venue === 'HYPERLIQUID' || pair.legB.venue === 'HYPERLIQUID') &&
+    pair.ratioMode === 'qty' && pair.legA.side !== pair.legB.side &&
+    quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol);
+}
+
+export const MISSING_SPREAD_FX = '跨币挂单缺少 USDC 或 USDT 折 USD 实时估值，请刷新账户后重新预览';
+
 export function pairModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: MakerLeg, mandate?: Plan['dividendMandate']) {
   // 除息专用 xyz 授权由服务端单独核对。普通组合和 URL 不能提供授权。
   const restricted = (leg: LegSpec) => limitOnlyVenue(leg.venue) &&

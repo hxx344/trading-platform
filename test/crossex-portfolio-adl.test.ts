@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { gate, hl, pumpFeed, pumpPair } from './crossex-hyperliquid-fixture.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,7 +60,7 @@ function fixture(t: TestContext, left = defaultPair) {
   const reservations: [number | null, string | undefined][] = [], purposes: (string | undefined)[] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
     changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account) => {},
-    onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
+    beforeSend: async () => {}, onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
   const quote = (leg: LegSpec): Quote => ({
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
     ask: '100.01', bid: '99.99', asks: [['100.01', '200']], bids: [['99.99', '200']], funding: null,
@@ -132,6 +133,7 @@ function fixture(t: TestContext, left = defaultPair) {
               [hit]: { identity: 'same', updated: time }, [pair.legB.symbol]: { identity: 'short', updated: time },
             } }),
             async place(intent) {
+              await flags.beforeSend();
               guard!();
               assert.equal(book.state.rebalance?.pending?.intent.text ?? book.state.job!.pending?.text, intent.text);
               const o: Order = { ...intent, id: String(orders.length + 10), terminal: true, at: time,
@@ -312,9 +314,69 @@ test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原�
   }
 });
 
+function pumpFixture(t: TestContext, maker: 'A' | 'B') {
+  const f = fixture(t, pumpPair());
+  const market = pumpFeed();
+  t.mock.method(Date, 'now', () => f.a.runtime.now());
+  f.a.runtime.market = market.feed;
+  f.generic(maker);
+  f.a.book.update(s => {
+    setOwnedSymbol(s, gate, '0');
+    setOwnedSymbol(s, hl, '0');
+    s.job!.startOwned = '0';
+    s.job!.plan.qty = '20000';
+    s.job!.plan.slice = '10000';
+    grantAutoResume(s.job!);
+  });
+  f.positions[gate] = '10'; // 另一组份额
+  f.positions[hl] = '0';
+  return { f, market };
+}
+
+test('排队中主盘数量收紧，Gate 首腿在发送前拒绝，不能留下实仓', async t => {
+  const { f, market } = pumpFixture(t, 'A');
+  let checks = 0;
+  f.flags.beforeSend = async () => {
+    checks++;
+    market.contract.max_limit_size = '4500';
+    assert.equal((await market.feed.readRuleBySymbol!(hl, true)).rule?.maxLimit, '4500');
+  };
+  await executePairBatch(f.a.runtime);
+  assert.equal(checks, 1, f.a.book.state.job?.message);
+  assert.equal(f.orders.length, 0);
+  assert.equal(ownedQtyFor(f.a.book.state, gate), '0');
+  assert.equal(ownedQtyFor(f.b.book.state, gate), '10');
+});
+
+test('PUMP 主盘 Maker 成交 4501，Gate 步长 1000，只对冲 4000，重启不重复下单', async t => {
+  const { f, market } = pumpFixture(t, 'B');
+  f.flags.fill = o => o.tif === 'POC' ? '4501' : o.qty;
+  await executePairBatch(f.a.runtime);
+  assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.filled]), [
+    ['HYPERLIQUID', 'POC', '4501'], ['GATE', 'IOC', '4000'],
+  ], f.a.book.state.job?.message);
+  f.restart();
+  f.a.runtime.market = market.feed;
+  await f.recover();
+  await f.recover();
+  assert.equal(f.orders.length, 2, f.a.book.state.job?.message);
+  assert.equal(ownedQtyFor(f.a.book.state, gate), '4000');
+  assert.equal(ownedQtyFor(f.a.book.state, hl), '-4501');
+  assert.equal(f.a.book.state.job?.status, 'review');
+  assert.equal(ownedQtyFor(f.b.book.state, gate), '10');
+});
+
 test('Gate 与 Hyperliquid 主盘跨币开平，IOC 部分成交后重启只补原批差额，遇换盘拒绝补仓', async t => {
   const pair: PairConfig = { ...lighterPair, legA: { venue: 'GATE', symbol: 'GATE_FUTURE_TRUMP_USDT', side: 'LONG' },
     legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  for (const maker of ['A', 'B'] as const) {
+    const f = fixture(t, pair);
+    f.generic(maker, true);
+    f.flags.changeAccount = acc => { delete acc.assetPrices; };
+    await executePairBatch(f.a.runtime);
+    assert.equal(f.orders.length, 0, '跨币平仓缺价不得挂出首单');
+    assert.match(f.a.book.state.job?.message ?? '', /跨币.*实时估值/);
+  }
   for (const close of [false, true]) for (const changed of [false, true]) {
     const f = fixture(t, pair);
     f.generic('A', close);

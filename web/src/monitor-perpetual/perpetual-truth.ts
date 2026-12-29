@@ -502,6 +502,19 @@ export function mergeTruthIntoFilters(filters: PerpetualFilters, truth: Perpetua
   };
 }
 
+export function isCrossExPreset(preset: TruthPresetId | null) {
+  return preset === 'crossex-funding-20k' || preset === 'crossex-spread-20k';
+}
+
+// 场所与跨币开关可独立恢复。手选范围优先，旧标签不能授权再次覆盖筛选。
+export function matchingTruthPreset(prefs: PerpetualTruthPreferences, filters: Pick<PerpetualFilters, 'exchanges' | 'crossCurrency'>) {
+  if (!isCrossExPreset(prefs.activePreset)) return prefs;
+  const expected = crossExPresetVenues(prefs.includeHyperliquidInCrossEx);
+  const actual = filters.exchanges;
+  return actual?.length === expected.length && expected.every(venue => actual.includes(venue))
+    && filters.crossCurrency === prefs.includeHyperliquidInCrossEx ? prefs : { ...prefs, activePreset: null };
+}
+
 export function crossExPresetVenues(includeHyperliquid: boolean): string[] {
   return includeHyperliquid ? [...CROSSEX_ALL_VENUES] : [...CROSSEX_CORE_VENUES];
 }

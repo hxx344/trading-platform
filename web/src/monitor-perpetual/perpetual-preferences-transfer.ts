@@ -5,7 +5,7 @@ import { parseManualPairs } from './perpetual-manual-pairs.ts';
 import { parseScannerPreferences, parseScannerPrincipal } from './perpetual-scanner.ts';
 import { parseScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { parseScannerSort } from './perpetual-scanner-sort.ts';
-import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY } from './perpetual-truth.ts';
+import { matchingTruthPreset, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY } from './perpetual-truth.ts';
 
 const workbenchLabels = {
   'market-monitor:perpetual:v1': '自选、屏蔽组合与交易所筛选',
@@ -103,10 +103,14 @@ export function previewPreferences(text: string, storage: LocalStore): Preferenc
   if (!record(payload) || payload.format !== format || !record(payload.entries) || Object.keys(payload).some(k => k !== 'format' && k !== 'entries')) throw new Error('无法识别合约价差偏好备份');
   const items = Object.entries(payload.entries);
   if (!items.length || items.some(([key, data]) => !Object.hasOwn(labels, key) || typeof data !== 'string')) throw new Error('备份为空，或包含不属于合约价差的键');
+  const filters = payload.entries['market-monitor:perpetual:v1'];
   return items.map(([name, raw]) => {
     const key = name as Key;
     let after: string;
     try { after = normalized(key, raw as string); } catch { throw new Error(`${labels[key]}格式无效，请重新导出`); }
+    if (key === PERPETUAL_TRUTH_PREFS_KEY && typeof filters === 'string') {
+      after = JSON.stringify(matchingTruthPreset(parsePerpetualTruthPreferences(after), parsePerpetualPreferences(filters)));
+    }
     const before = storage.getItem(key);
     let same = before === after;
     if (!same && before !== null) { try { same = normalized(key, before) === after; } catch { /* A damaged local value is shown as a conflict. */ } }

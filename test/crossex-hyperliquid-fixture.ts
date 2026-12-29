@@ -14,7 +14,7 @@ export function pumpPair(reverse = false): PairConfig {
   };
 }
 
-export function pumpFeed() {
+export function pumpFeed(beforeMeta?: () => Promise<void>) {
   const contract: Row = { symbol: hl, exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', state: 'live', tag: '',
     lot_size: '1', tick_size: '0.000001', min_size: '1', min_notional: '10', delist_time: '0',
     max_market_size: null, max_limit_size: null, contract_size: null, support_cross: 'true', support_rpi: 'false', default_leverage: '5' };
@@ -38,7 +38,11 @@ export function pumpFeed() {
         if (request.type === 'l2Book') return Response.json({ coin: request.coin, time: Date.now(),
           levels: [[{ px: '0.003001', sz: '1000000' }], [{ px: '0.003002', sz: '1000000' }]] });
         const meta = { universe: [native] };
-        if (request.type === 'meta') return Response.json(meta);
+        if (request.type === 'meta') {
+          const result = Response.json(meta);
+          await beforeMeta?.();
+          return result;
+        }
         if (request.type === 'metaAndAssetCtxs') return Response.json([meta, [{ markPx: '0.003001', funding: '0.0001' }]]);
       }
     }

@@ -1,5 +1,5 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { memo, useMemo, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useMemo, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
@@ -48,10 +48,10 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onExpired, children }: {
+export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children }: {
   children?: ReactNode;
   onExpired: () => void;
-  emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string;
+  emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
   market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
 }) {
   const isLegacy = !pair || isLegacyKoruPair(pair);
@@ -93,16 +93,16 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   );
   const selected = useMemo(() => (isLegacy || !pair ? legacyKoruPair(short) : pair), [isLegacy, pair, short]);
   const selectedTrend = useMemo(() => spreadPair(selected), [selected]);
-  if (mainSymbol) {
-    const first = symA === mainSymbol;
-    const quote = first ? market.gate : market.short;
-    const ws = first ? frame?.gate : frame?.hedge;
-    const spec = quote.bookSpec;
-    const base = baseCoinOf(mainSymbol);
-    if (mismatched || !spec || spec.native !== base || !(spec.at <= time + 1000 && time - spec.at < 30_000)
-      || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)) {
-      return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
-    }
+  const first = symA === mainSymbol;
+  const spec = (first ? market.gate : market.short).bookSpec;
+  const ws = first ? frame?.gate : frame?.hedge;
+  const base = mainSymbol && baseCoinOf(mainSymbol);
+  const conflict = Boolean(mainSymbol && (switching || !spec || spec.native !== base
+    || !(spec.at <= time + 1000 && time - spec.at < 30_000)
+    || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)));
+  useLayoutEffect(() => { onMainConflict(conflict); }, [onMainConflict, conflict]);
+  if (conflict) {
+    return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
   }
   const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${quoteCoinOf(pair.legA.symbol) ?? 'USD'}` : 'Gate 普通';
   const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${quoteCoinOf(pair.legB.symbol) ?? 'USD'}` : VENUE[short];

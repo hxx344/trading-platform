@@ -53,8 +53,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const activePair = activePairOfDraft(draft);
   const activeKey = pairKey(activePair);
   const entryMain = initialPair && [initialPair.legA, initialPair.legB].find(leg => leg.venue === 'HYPERLIQUID');
-  const mainSymbol = entryMain && [activePair.legA, activePair.legB].some(leg => leg.symbol === entryMain.symbol)
-    ? entryMain.symbol : undefined;
+  const mainLeg = [activePair.legA, activePair.legB].find(leg => leg.venue === 'HYPERLIQUID');
+  const [conflictKey, setConflictKey] = useState<string | null>(null);
+  const onMainConflict = useCallback((blocked: boolean) => setConflictKey(blocked ? activeKey : null), [activeKey]);
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair, true);
@@ -100,7 +101,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const quote = index ? state?.market.short : state?.market.gate;
     return !quote || quote.symbol !== leg.symbol || !mainHyperliquidQuote(quote);
   });
-  const marketOnly = !isTradingPair(activePair) || hyperliquidUnavailable || portfolioFull;
+  const mainSymbol = mainLeg && (!hyperliquidUnavailable || entryMain?.symbol === mainLeg.symbol) ? mainLeg.symbol : undefined;
+  const mainBlocked = hyperliquidUnavailable || (!!mainSymbol && conflictKey === activeKey);
+  const marketOnly = !isTradingPair(activePair) || mainBlocked || portfolioFull;
+  // 身份冲突同时取消待确认写入和在途预览。停止与未决核对不依赖该盘口。
+  const tradeDialog = useDialogGuard(mainLeg && !mainBlocked ? activeKey : undefined);
+  useLayoutEffect(() => {
+    if (!mainBlocked) return;
+    revision.current++;
+    setPreview(null);
+    setRebalancePreview(null);
+  }, [mainBlocked]);
   const pairScope = state?.portfolio ? { portfolioKey: activeKey } : {};
   const account = state?.account ?? null;
   const job = switchingPair ? null : state?.job;
@@ -397,7 +408,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
-    if (!await dialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
+    if (!await tradeDialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
     if (current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
       setPreview(null);
@@ -575,7 +586,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} 股${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
       `预计名义 $${num(rp.metrics.estimatedNotionalUsd, 0)}，当前偏离 ${num(rp.metrics.driftPct, 2)}%`,
     ].join('\n');
-    if (!await dialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
+    if (!await tradeDialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
     const current = latest.current;
     if (current.unavailable || current.rebalancePreview?.previewId !== rp.previewId ||
         current.state?.bindingVersion !== state.bindingVersion || current.state?.sessionScope !== state.sessionScope ||
@@ -618,7 +629,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       enable ? '空闲保护重启超过 30 秒也会复核。账户、历史委托和双腿持仓一致后自动恢复授权。停机期间发现新 ADL 转人工。正在处理的 ADL 仅在重启间隔 ≤30 秒、续接 ≤2 次且核实无冲突时继续。' : '',
       enable ? '深度不足或 IOC 未成交时自动升档或缩批，满成后回落 1 档控制滑点。订单 WS 断线重连，短暂的行情滞后、挂单滞留或部分成交将按原号核清后续跑。双侧 ADL、冲突证据、外部挂单、致命拒单、急停或超恢复预算时停下转人工。不会补仓或重启原任务。' : '',
     ].filter(Boolean).join('\n');
-    if (!await dialog.confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
+    if (!await (enable ? tradeDialog : dialog).confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
     const current = latest.current;
     if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
@@ -646,7 +657,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         detail, '当前可用保证金 ' + num(account.available, 4) + (isLegacyLev ? ' USDT。' : ' USD。'),
         '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
       ].filter(Boolean).join('\n');
-      if (!await dialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
+      if (!await tradeDialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
       const current = latest.current;
       const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow(), symbol);
       if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
@@ -895,7 +906,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   return {
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
-    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

@@ -178,7 +178,7 @@ test('结算证据随 SSE 增量撤回与恢复，目录刷新不能续鲜', () 
     assert.equal(received.settlementCurrency ?? null, settlementCurrency ?? null);
     assert.equal(received.bidAskAt, now);
     assert.equal(received.receivedAt, now);
-    assert.equal(prepare({ short: received }).marketOnly, false);
+    assert.equal(!!prepare({ short: received }).href, settlementCurrency === 'USDC');
   }
   assert.equal(prepare({ long: quote, short }, { now: now + 11_000 }).reason, '多腿报价无效或已过期');
 });

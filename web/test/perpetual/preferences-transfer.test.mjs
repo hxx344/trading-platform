@@ -130,3 +130,23 @@ test('v5/v6 显示列与 v2/v3 稳健精选偏好可完整导入导出与迁移�
   assert.equal(rtTruth.fundingStability.allowVarSampled, true);
   assert.equal(JSON.parse(dst2.data.get(scannerKey)).version, 6);
 });
+
+test('恢复 CrossEx 预设只在四所或五所及跨币选项一致时保留标签，手选范围优先', () => {
+  const core = ['binance', 'okx', 'bybit', 'gate'];
+  const all = [...core, 'hyperliquid'];
+  for (const activePreset of ['crossex-funding-20k', 'crossex-spread-20k']) {
+    for (const [exchanges, crossCurrency, includeHyperliquidInCrossEx, matches] of [
+      [core, false, false, true], [all, true, true, true], [all, true, false, false],
+      [core, true, false, false], [['gate', 'hyperliquid'], true, true, false],
+    ]) {
+      const src = store({
+        [prefix + ':v1']: json({ version: 2, exchanges, crossCurrency }),
+        [prefix + '-truth:v1']: json({ version: 3, activePreset, includeHyperliquidInCrossEx }),
+      });
+      const dst = store();
+      importPreferences(previewPreferences(exportPreferences(src), dst), false, dst);
+      assert.equal(JSON.parse(dst.data.get(prefix + '-truth:v1')).activePreset, matches ? activePreset : null);
+      assert.deepEqual(JSON.parse(dst.data.get(prefix + ':v1')).exchanges, exchanges);
+    }
+  }
+});

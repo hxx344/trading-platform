@@ -296,6 +296,10 @@ test('catalog 保留原五所与扩展行情，过滤不支持的报价币、保
   assert.equal(filtered[3].supportCross, false);
   assert.equal(filtered[3].tag, 'xyz');
   assert.equal(filterCatalogRows([{ ...sample[0], tag: '' }])[0]?.tag, '');
+  assert.equal(filterCatalogRows([{ ...sample[0], tag: '', max_limit_size: null }])[0]?.maxLimit, null);
+  for (const max_limit_size of [undefined, '', {}, 'Infinity', '1e3', '0', '-1']) {
+    assert.deepEqual(filterCatalogRows([{ ...sample[0], tag: '', max_limit_size }]), []);
+  }
 
   let calls = 0;
   let fail = false;

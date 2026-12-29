@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { parseCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { CURATED_PERPETUAL_EXCHANGES } from '../../../src/vendor/perpetual-curated.ts';
 import { parseQualityBudget } from '../../../src/vendor/perpetual-fees.ts';
@@ -8,7 +8,7 @@ import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-sc
 import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
 import { parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
 import { parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
-import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
+import { matchingTruthPreset, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';
@@ -152,11 +152,15 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     onRestore: resetInspection,
   });
 
-  const [truthPrefs, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
+  const [savedTruth, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
     key: PERPETUAL_TRUTH_PREFS_KEY,
     parse: raw => parsePerpetualTruthPreferences(raw, { freshUser: freshBrowser }),
     onRestore: resetInspectionAndPage,
   });
+
+  const truthPrefs = useMemo(() => matchingTruthPreset(savedTruth, {
+    exchanges: filters.exchanges, crossCurrency: filters.crossCurrency,
+  }), [savedTruth, filters.exchanges, filters.crossCurrency]);
 
   return {
     varPrefs, setVarPrefs,

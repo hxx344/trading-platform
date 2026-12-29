@@ -35,6 +35,7 @@ export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig,
 const refusalHints = new Map([
   ...[
     '除息实仓不能与普通任务混合开仓', '除息服务不可用', '除息任务归属已变化', '净值配平仅能由除息计划授权', '收盘配平授权或时段失效',
+    '跨币挂单缺少 USDC 或 USDT 折 USD 实时估值，请刷新账户后重新预览',
     'Hyperliquid 不支持双 FOK，请使用 Maker + IOC', 'Hyperliquid 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
     'Hyperliquid 主盘交易规格不可用', 'Hyperliquid 限价或数量超出合约规格',
     'Hyperliquid 超过单笔限价委托金额上限', 'Hyperliquid 低于开仓最低名义额',
@@ -813,7 +814,8 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
         const fx = fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices);
         if (fx) notUsd = shares.times(q.mark).times(fx);
       }
-      const picked = pickTierForNotional(tiers, notUsd);
+      if (venue === 'HYPERLIQUID' && !shares.isZero() && !notUsd.gt(0)) tierErr = '缺少主盘标记价或 USDC 估值，请刷新后核对杠杆';
+      const picked = tierErr ? null : pickTierForNotional(tiers, notUsd);
       const posMax = !shares.isZero() ? accountMaxLevFor(account, effectiveSymbol) : undefined;
       if (picked) {
         const cap = posMax ? Decimal.min(picked.maxLeverage, posMax) : new Decimal(picked.maxLeverage);

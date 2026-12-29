@@ -1730,16 +1730,38 @@ test('CrossEx 逐仓受限对比与无外部估值/非 CrossEx 场所诚实降�
     maxMarket: venue === 'HYPERLIQUID' ? null : '1000', defaultLeverage: '10', supportCross: true,
   })));
   const submarket = { at: evalNow, items: items.map(item => ({ ...item, tag: 'xyz' })) };
-  for (const crossExCatalog of [undefined, { at: evalNow, items }, submarket]) {
+  const malformed = [undefined, 'Infinity', '1e3', '', '0'].map(maxLimit => ({ at: evalNow,
+    items: items.map(item => item.venue === 'HYPERLIQUID' ? { ...item, maxLimit: maxLimit as string } : item) }));
+  const live = { at: evalNow, items };
+  for (const crossExCatalog of [undefined, live, submarket, ...malformed]) {
     const view = solveMultiLegFundingArb(native, { legCount: 4, window: '24h' }, {
       now: evalNow, crossExCatalog,
       getLegSeries: (ak, v) => crSeries.get(ak + '\0' + (v === 'hyperliquid' ? 'gate' : v)) ?? null,
     });
     assert.equal(view.rows.length, 1);
     assert.equal(view.rows[0]!.utilization.crossExSource, crossExCatalog ? 'live_catalog' : 'static_fallback');
-    assert.equal(view.rows[0]!.utilization.crossExMode === 'none', crossExCatalog === submarket);
-    assert.equal(view.rows[0]!.utilization.crossExEffectiveLeverage === null, crossExCatalog === submarket);
+    assert.equal(view.rows[0]!.utilization.crossExMode === 'none', !!crossExCatalog && crossExCatalog !== live);
+    assert.equal(view.rows[0]!.utilization.crossExEffectiveLeverage === null, !!crossExCatalog && crossExCatalog !== live);
   }
+
+  const byTicker = (symbols: readonly string[]) => ({ at: evalNow, items: items.map(item => ({
+    ...item, base: symbols[crSymbols.indexOf(item.base)]!, venue: item.venue === 'BINANCE' ? 'GATE' : item.venue,
+  })) });
+  const eqOnly = solveMultiLegFundingArb(eqSnap, { legCount: 4, window: '24h' }, {
+    now: evalNow, crossExCatalog: byTicker(eqSymbols),
+    getLegSeries: (ak, v) => eqSeries.get(ak + '\0' + v) ?? null,
+  });
+  assert.equal(eqOnly.rows[0]!.utilization.crossExMode, 'none', '主盘代币不能补齐股票跨所对标');
+  const collisions = ['PURR', 'AAPL'];
+  const tokens = makeSnapshot(collisions.flatMap((symbol, i) => (['binance', 'hyperliquid'] as const).map(venue => makeLeg({
+    assetKey: 'crypto:' + symbol, symbol, category: 'crypto', venue, now: evalNow, midPrice: crPrices[i]!,
+    annualized: (i === 0 ? venue === 'hyperliquid' : venue === 'binance') ? 0.18 : -0.03, spreadBps: 1, takerFeeBps: 3,
+  }))), evalNow);
+  const tokenOnly = solveMultiLegFundingArb(tokens, { legCount: 4, window: '24h' }, {
+    now: evalNow, crossExCatalog: byTicker(collisions),
+    getLegSeries: (ak, v) => crSeries.get('crypto:' + crSymbols[collisions.indexOf(ak.slice(7))] + '\0' + (v === 'hyperliquid' ? 'gate' : v)) ?? null,
+  });
+  assert.equal(tokenOnly.rows[0]!.utilization.crossExMode, 'none', '同名股票不能补齐主盘代币对标');
 
   // 3) 部分腿缺失单腿 OI / 成交额（如仅 OKX 有 OI 而 Lighter 为 null）：严禁把单侧已知大所长板当作单对/组合木桶短板
   const partialLiqSnap = makeSnapshot(

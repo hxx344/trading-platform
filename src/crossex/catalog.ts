@@ -39,6 +39,9 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
     if (!supportsQuote(parsed)) continue;
     if (parsed.venue === 'HYPERLIQUID') {
       if (!isHyperliquidTag(row.tag)) continue;
+      // 仅显式 null 表示主盘没有独立数量上限，不能把缺项、空串或畸形值折叠成 null。
+      if (row.tag === '' && row.max_limit_size !== null &&
+          (!maxLimit || !/^\d{1,18}(?:\.\d{1,24})?$/.test(maxLimit) || !(Number(maxLimit) > 0))) continue;
     } else if (parsed.venue !== 'LIGHTER' && isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket)) continue;
     items.push({
       symbol: parsed.symbol,

@@ -30,7 +30,7 @@ import { classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRa
 import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { defaultScannerPreferences, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
 import {
-  buildTruthPreset, countActiveTruthGuards, crossExPresetVenues, defaultDisabledFundingStabilityFilter,
+  buildTruthPreset, countActiveTruthGuards, crossExPresetVenues, isCrossExPreset, defaultDisabledFundingStabilityFilter,
   defaultPerpetualTruthPreferences, evaluateCuratedLiquidity, evaluateCuratedPreFilter,
   evaluateFundingStabilityFilter, evaluateRowTruthState, hasCuratedFdvGuard, hasCuratedLiquidityGuard,
   isCuratedPresetActive, mergeTruthIntoFilters, selectDepthVerifyPairs, selectQualityPairs,
@@ -784,7 +784,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     const href = withoutOpportunityLink(location.href);
     if (href !== location.href) history.replaceState(history.state, '', href);
   }
-  function updateFilters(update: Partial<PerpetualFilters>) {
+  function updateFilters(update: Partial<PerpetualFilters>, preset = false) {
+    if (!preset && (Object.hasOwn(update, 'exchanges') || Object.hasOwn(update, 'crossCurrency'))) {
+      setTruthPrefs(previous => isCrossExPreset(previous.activePreset) ? { ...previous, activePreset: null } : previous);
+    }
     if (Object.hasOwn(update, 'search')) releaseOverrides('search', 'pair');
     if (Object.hasOwn(update, 'favoritesOnly')) releaseOverrides('favoritesOnly');
     setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
@@ -860,7 +863,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         stabilityFilter: 'medium_plus',
       });
     }
-    updateFilters(built.filtersPatch);
+    updateFilters(built.filtersPatch, true);
   }
   function switchToAllMarket() {
     setInspection(null);
@@ -912,9 +915,9 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   function toggleCrossExHyperliquid(checked: boolean) {
     setInspection(null);
     setPage(1);
-    setTruthPrefs(previous => ({ ...previous, includeHyperliquidInCrossEx: checked }));
-    if (truthPrefs.activePreset === 'crossex-funding-20k' || truthPrefs.activePreset === 'crossex-spread-20k') {
-      updateFilters({ exchanges: crossExPresetVenues(checked), crossCurrency: checked });
+    setTruthPrefs(previous => ({ ...previous, activePreset: truthPrefs.activePreset, includeHyperliquidInCrossEx: checked }));
+    if (isCrossExPreset(truthPrefs.activePreset)) {
+      updateFilters({ exchanges: crossExPresetVenues(checked), crossCurrency: checked }, true);
     }
   }
   function changePage(next: number) { setInspection(null); setOpenGroup(null); setPage(next); }

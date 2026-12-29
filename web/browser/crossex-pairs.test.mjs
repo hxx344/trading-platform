@@ -143,7 +143,7 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   for (const reverse of [false, true]) {
-    const { site, service, flags, orders } = await tradingSite(t, { GATE: '5', BINANCE: '5', OKX: '5' });
+    const { site, service, flags, orders, books } = await tradingSite(t, { GATE: '5', BINANCE: '5', OKX: '5' });
     await service.command('setup', {
       confirm: true, requestId: 'pump-hl-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
       credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -177,6 +177,29 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     const confirm = await page.getByRole('dialog').innerText();
     assert.match(confirm, /HL PUMP.*USDC/);
     assert.match(confirm, /Gate PUMP.*USDT/);
+    if (!reverse) {
+      const writes = [];
+      page.on('request', req => { if (req.method() === 'POST' && req.url().endsWith('/crossex/start')) writes.push(req.url()); });
+      const push = native => {
+        const at = Date.now();
+        books.push('BINANCE', {
+          now: at, gate: null, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: 0 },
+          hedge: { at, native, bids: [['0.003001', '100000']], asks: [['0.003002', '100000']] },
+          specs: { hedge: { at, native, value: '1', step: '1', tick: '0.000001' } },
+        }, { legASymbol: gate, legBSymbol: hl });
+      };
+      push('xyz:PUMP');
+      await page.getByText(/暂时无法确认 Hyperliquid 主盘/).waitFor({ timeout: 5000 });
+      await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 3000 });
+      assert.equal(await ticket.count(), 0);
+      push('PUMP');
+      await btn('预览实盘开仓').waitFor({ timeout: 5000 });
+      assert.equal(await ticket.locator('.cx-preview').count(), 0);
+      assert.deepEqual(writes, []);
+      assert.equal(orders.length, 0);
+      await btn('预览实盘开仓').click();
+      await btn('确认实盘计划').click();
+    }
     assert.equal(orders.length, 0);
     await btn('确认发送实盘委托').click();
     await page.locator('.cx-progress').waitFor({ timeout: 5000 });

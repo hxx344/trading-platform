@@ -5,6 +5,7 @@
 // 2) 使用 K 标的共同有效 15m 时间点半正定协方差矩阵，通过 4 腿解析极值 + 1D 精搜、6/8 腿 Float64Array O(1) 增量坐标优化
 //    压降各所 1d 组合波动 σ_e < σ_{e,raw} 并最大化风险调整保证金净年化 ROE；
 // 3) 严格执行 L208 时效、L230 同源历史结算对齐、[0.5, 2.0] 中价防护、crypto/equity 命名空间隔离与磨损缺项显式降级。
+import { verifiedEquityTicker } from '../vendor/perpetual-equities.mjs';
 import {
   evaluateLegLiquidity,
   matchesHighFdv,
@@ -258,7 +259,8 @@ function buildCrossExBenchmarkContext(
       // 主盘允许明确为空的数量上限，实际执行另按委托金额和原生精度校验。
       if (venue === 'hyperliquid') {
         if (item.tag !== '' || item.quote !== 'USDC' || !/^[A-Z0-9]+$/.test(item.base) ||
-            (item.maxLimit !== null && !(Number(item.maxLimit) > 0))) continue;
+            (item.maxLimit !== null && (typeof item.maxLimit !== 'string' ||
+              !/^\d{1,18}(?:\.\d{1,24})?$/.test(item.maxLimit) || !(Number(item.maxLimit) > 0)))) continue;
       } else if (!item.maxLimit || !item.maxMarket) continue;
       const mappedVenue = CROSSEX_BENCHMARK_VENUES.find(id => id === venue);
       if (!mappedVenue) continue;
@@ -270,10 +272,17 @@ function buildCrossExBenchmarkContext(
       const explicitMaxLeverage = Number.isFinite(rawMax) && rawMax >= 1 ? rawMax : null;
       const normBase = item.base.replace(/^[A-Z0-9]+:/i, '').trim().toUpperCase();
       if (!normBase) continue;
-      let list = byBase.get(normBase);
+      // 同名的 Hyperliquid 主盘代币与其他场所股票（如 PURR）不能组成对标组合。
+      const quote = item.quote ?? 'USDT';
+      const native = venue === 'gate' ? normBase + '_' + quote
+        : venue === 'okx' ? normBase + '-' + quote + '-SWAP'
+        : venue === 'bybit' && quote === 'USDC' ? normBase + 'PERP' : normBase + quote;
+      const equity = verifiedEquityTicker(venue, native);
+      const key = equity ? 'equity:' + equity : 'crypto:' + normBase;
+      let list = byBase.get(key);
       if (!list) {
         list = [];
-        byBase.set(normBase, list);
+        byBase.set(key, list);
       }
       list.push({
         venue: mappedVenue,
@@ -286,7 +295,7 @@ function buildCrossExBenchmarkContext(
     for (let idx = 0; idx < universe.profiles.length; idx++) {
       const p = universe.profiles[idx]!;
       const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
-      const matches = byBase.get(p.symbol.toUpperCase()) ?? [];
+      const matches = byBase.get(p.category + ':' + p.symbol.toUpperCase()) ?? [];
       for (const entry of matches) {
         const prev = map.get(entry.venue);
         if (
@@ -307,6 +316,7 @@ function buildCrossExBenchmarkContext(
     const map = new Map<FundingArbVenueId, CrossExVenueEntry>();
     for (const leg of p.legs) {
       if (!CROSSEX_BENCHMARK_VENUES.some(id => id === leg.venue)) continue;
+      if (leg.venue === 'hyperliquid' && p.category !== 'crypto') continue;
       map.set(leg.venue, {
         venue: leg.venue,
         supportCross: true,

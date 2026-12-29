@@ -101,6 +101,52 @@ test('Hyperliquid 双向导入 CrossEx 交易，价格榜与资金费详情沿�
   assert.deepEqual(requests, Array(2).fill(['GET', '/api/crossex/catalog']));
 });
 
+test('CrossEx 五所预设保留主盘，手动全选后开关和旧筛选不覆盖手选', async t => {
+  const { page, row } = await openRanking(t, { crossEx: true, hyperliquid: true });
+  await page.evaluate(() => {
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2, sortBy: 'gross',
+      exchanges: ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'], crossCurrency: true, search: 'ETH' }));
+    localStorage.setItem('market-monitor:perpetual-truth:v1', JSON.stringify({ version: 3,
+      activePreset: 'crossex-spread-20k', includeHyperliquidInCrossEx: true }));
+  });
+  await page.reload();
+  const summary = page.locator('.scanner-preset-menu summary');
+  await summary.filter({ hasText: /CrossEx 2万U 价差/ }).waitFor();
+  const menu = page.locator('.scanner-exchange-menu');
+  await menu.locator('summary').click();
+  const hl = menu.getByRole('checkbox', { name: /Hyperliquid/ });
+  assert.equal(await hl.isChecked(), true);
+  assert.equal(await page.getByLabel('搜索币种', { exact: true }).inputValue(), 'ETH');
+  const filters = await page.evaluate(() => JSON.parse(localStorage.getItem('market-monitor:perpetual:v1')));
+  assert.deepEqual(filters.exchanges, ['binance', 'bybit', 'okx', 'gate', 'hyperliquid']);
+  assert.equal(filters.crossCurrency, true);
+  await menu.getByRole('button', { name: '全选', exact: true }).click();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
+  await page.reload();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
+  await summary.click();
+  await page.locator('.scanner-preset-toggle input[type="checkbox"]').uncheck();
+  await summary.click();
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('market-monitor:perpetual:v1')).exchanges), null);
+  // 旧版手动更改场所后仍可能带着预设名，刷新时保留手选范围并撤下错误标签。
+  await page.evaluate(() => {
+    localStorage.setItem('market-monitor:perpetual:v1', JSON.stringify({ version: 2,
+      exchanges: ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'], crossCurrency: true }));
+    localStorage.setItem('market-monitor:perpetual-truth:v1', JSON.stringify({ version: 3,
+      activePreset: 'crossex-funding-20k', includeHyperliquidInCrossEx: false }));
+  });
+  await page.reload();
+  await summary.waitFor();
+  const manual = await page.evaluate(() => JSON.parse(localStorage.getItem('market-monitor:perpetual:v1')));
+  assert.deepEqual(manual.exchanges, ['binance', 'bybit', 'okx', 'gate', 'hyperliquid']);
+  assert.equal(manual.crossCurrency, true);
+  await row.getByRole('button', { name: /展开 ETH，做多 Binance .*做空 Hyperliquid/ }).waitFor();
+  assert.doesNotMatch(await summary.innerText(), /CrossEx/);
+});
+
 test('未启用 CrossEx 时合约价差保留原生入口', async t => {
   const { page, row } = await openRanking(t);
   await row.getByRole('button', { name: /导入原生套利/ }).waitFor();

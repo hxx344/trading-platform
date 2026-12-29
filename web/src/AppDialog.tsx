@@ -15,8 +15,8 @@ import {
 export { alertDialog, confirmDialog };
 export type { AlertDialogOptions, ConfirmDialogOptions };
 
-/** 绑定当前组件生命周期：卸载或路由跳转时自动取消待确认对话框并告知调用方不再执行后续写入。 */
-export function useDialogGuard() {
+/** 绑定当前组件生命周期：卸载、作用域变化或路由跳转时自动取消待确认对话框并告知调用方不再执行后续写入。 */
+export function useDialogGuard(scope?: string) {
   const controllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   if (!controllerRef.current) controllerRef.current = new AbortController();
@@ -27,7 +27,7 @@ export function useDialogGuard() {
       mountedRef.current = false;
       controllerRef.current?.abort();
     };
-  }, []);
+  }, [scope]);
   const confirm = useCallback((message: string, options?: Omit<ConfirmDialogOptions, 'signal'>) =>
     confirmDialog(message, { ...options, signal: controllerRef.current?.signal }), []);
   const alert = useCallback((message: string, options?: Omit<AlertDialogOptions, 'signal'>) =>

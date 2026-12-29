@@ -21,6 +21,7 @@
 | 首轮前端 `8e16662a..30005ebd`，修复于 `a1c3ac9b`（变基 `ca3101e8`） | P2 | ① 三份文档中回滚基线滞后为 `v0.411.2`，已统一同步至最新已发布签名的 `v0.412.2` 与对应标题锚点。② `web/browser/token-regime.test.mjs` 补齐 Alpha 面板 503/断网保留快照与展开行、`visibilitychange` `resuming` 静默核对、自定义 `min > max` 报错及 `POST /refresh` 429/200(即时 KPI 同步)/403 只读降级用例。 |
 | 首轮前端 | P3 | ① `TokenRegimeAlphaControlPanel` 新增 `onAlphaMutated` 回调并在 `TokenRegimePage` 经 `headerData` 即时同步页头 KPI，消除刷新后最多 30s 滞后；② `onToggleAddForm` 移出 setter 内嵌套 setter 的非纯写法。 |
 | 二轮增量 `30005ebd..a1c3ac9b` | 已通过 | 8/8 修复闭环，全部新增回归测试反事实成立（撤回修复断言必败、无假绿），无边界回归、无需升级深审；剩余 P0、P1、P2、P3 均为 0。 |
+| `v0.414.0` CI 门禁补修 `3fdf2944..7637cdc2` | 已通过 | `v0.414.0` 主线 CI 检出两项门禁：`test/security-audit.test.ts`（`POST /api/token-regime/alpha-control/refresh` 未登记至 `EXEMPT_WRITE_ROUTES`）与 `test/cap-yt-dump.test.ts`（`token-regime-form.ts` 引入 `alpha-control-rules.ts` 导致 `BUILTIN_CEX_SEEDS` 进入前端产物）。已拆出零地址共享契约 `src/token-regime/alpha-control-types.ts` 并在 `src/security/write-route-policy.ts` 补齐 `readonly_refresh` 豁免；三轮隔离只读复核 P0/P1/P2/P3 均为 0。 |
 
 ## 验证及限制
 
@@ -28,6 +29,7 @@
   - `30005ebd`（基线）：`pnpm check`（5/5）、`pnpm lint:ts`（0 违规）、`pnpm build:web`、13 份受影响前后端单测（`test/token-regime-{alpha-control,onchain,sampling,alerts,perps,dex}.test.ts`、`test/token-regime.test.ts`、`test/read-{token,view}.test.ts`、`test/{architecture,any-signal,web-css}.test.ts`、`web/test/token-regime-form.test.mjs`）及无头 Chrome `web/browser/token-regime.test.mjs`（10/10，1280×800 与 390×844）全部通过。
   - `a1c3ac9b`（修复）：`pnpm check`（5/5）、`pnpm lint:ts`（0 违规）、`pnpm build:web`、上述 13 份受影响单测（含新增回归用例）及 `web/browser/token-regime.test.mjs`（11/11，含新增失败路径与刷新同步用例）与 `git diff --check` 全部通过。
   - `ca3101e8`（变基对齐 `b62feb15` 后）：复跑 `pnpm check`、`pnpm lint:ts`、`pnpm build:web` 与 `git diff --check` 确认在最新主线上零回归。
+  - `7637cdc2`（`v0.414.1` 补修）：`pnpm check`（5/5）、`pnpm lint:ts`（0 违规）、`pnpm build:web`（`TokenRegimePage-*.js` 零追踪地址且体积缩减）、`test/security-audit.test.ts`、`test/cap-yt-dump.test.ts`、`test/token-regime-alpha-control.test.ts`、`web/test/token-regime-form.test.mjs` 与 `git diff --check` 全部通过。
 - **未运行与待观察项**：
   - 全量 `pnpm test`、全量浏览器分片与 Linux 平台专项验收交由主线 GitHub Actions CI（`ci.yml`）与签名发布工作流（`release.yml`）执行。
   - 未在本地向真实外网 Binance Alpha / GoPlus / OKX Web3 / Bitget / Upbit / Bithumb / 公共 RPC 发起实盘抓取（全部通过离线替身与失败路径单测覆盖）；服务器升级后建议观察首次 15 分钟发现与 2 分钟分批穿透耗时及各公共源限流冷却频率。

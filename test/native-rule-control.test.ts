@@ -6,6 +6,7 @@ import type { NativeRuleHooks } from '../src/native-spread/execution.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { stepUpScope } from '../src/security/step-up-scope.ts';
 import { tradeRequestWritePath } from '../src/trade-request.ts';
+import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
 const base = { symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 };
@@ -13,6 +14,7 @@ const fixed = { ...base, automation: { openPercent: '1', closePercent: '0.2', ma
 const timed = { ...base, quantity: '0', automation: { timed: {
   spreadPercent: '1', totalQuantity: '0.009', maxQuantity: '0.004', intervalSec: 10, maxLegUsdt: '1500',
 } } };
+const maker = { ...timed, firstLegMaker: true, makerLeadSide: 'long' };
 const changes = { openPercent: '0.8', closePercent: '0.1', maxLegUsdt: '1200', quantity: '0.008', slippageBps: 9 };
 const cmd = (previewId: string) => ({ previewId, requestId: randomUUID(), confirmLive: true });
 const current = (h: Harness) => h.ex.nativeState().rules[0]!;
@@ -49,6 +51,7 @@ test('仅主动暂停可改参和继续，预览绑定修订号、会话和时�
   restart(h);
   assert.equal(current(h).paused, 'all');
   await h.ex.tickNative();
+  const renewedRevision = current(h).revision;
   assert.equal(h.ex.nativeState().jobs.length, 0);
   await assert.rejects(h.ex.nativePreview(fixed, SESSION), { code: 'native_owned' });
   for (const extra of [{ longVenue: 'okx' }, { rounds: 5 }, { accountKey: 'abc' }, { funding: {} }, { held: '0' }]) {
@@ -63,7 +66,7 @@ test('仅主动暂停可改参和继续，预览绑定修订号、会话和时�
   assert.throws(() => h.ex.confirmNativeControl(cmd(edit.previewId), 'another-session'), { code: 'preview_invalid' });
   h.ex.confirmNativeControl(edit, SESSION);
   assert.equal(current(h).paused, 'all');
-  assert.equal(current(h).revision, 2);
+  assert.equal(current(h).revision, renewedRevision + 1);
   assert.equal(current(h).ticket.quantity, '0.008');
   assert.equal(current(h).ticket.automation.rounds, 2);
   assert.throws(() => h.ex.confirmNativeControl(concurrent, SESSION), { code: 'native_revision' });
@@ -74,7 +77,7 @@ test('仅主动暂停可改参和继续，预览绑定修订号、会话和时�
   h.ex.pauseNative(body, SESSION);
   assert.equal(current(h).paused, undefined);
   h.ex.confirmNativeControl(edit, SESSION);
-  assert.equal(current(h).revision, 3);
+  assert.equal(current(h).revision, renewedRevision + 2);
   assert.equal(h.ex.nativeTradeRequestStatus('native-pause', body.requestId, SESSION).state, 'accepted');
   assert.equal(h.ex.nativeTradeRequestStatus('native-rule-control', edit.requestId, SESSION).state, 'accepted');
   assert.equal(h.ex.nativeTradeRequestStatus('native-rule-control', edit.requestId, 'another-session').state, 'unknown');
@@ -112,6 +115,180 @@ for (const failure of [true, false]) test('暂停并继续后丢弃迟到预览'
   await h.ex.tickNative();
   assert.equal(current(h).phase, 'working');
 }));
+
+for (const when of ['accepted', 'checking', 'signing', 'restart'] as const) {
+  test(`暂停拦截已受理的开仓首腿且不误转待核 · ${when}`, () => setup(async h => {
+    await h.ex.tickNative();
+    const id = current(h).jobId!;
+    assert.equal(h.ex.jobView(id).status, 'accepted');
+    if (when === 'checking') {
+      const read = h.binance.account.bind(h.binance);
+      h.binance.account = async (...args) => {
+        const snapshot = await read(...args);
+        h.binance.account = read;
+        pause(h);
+        return snapshot;
+      };
+    } else if (when === 'signing') {
+      const place = h.binance.place.bind(h.binance);
+      h.binance.place = async (...args) => {
+        pause(h);
+        return place(...args);
+      };
+    } else pause(h, when === 'restart' ? 'open' : 'all');
+    if (when === 'restart') restart(h);
+    await h.ex.tickJobs();
+    const job = h.ex.jobView(id);
+    assert.equal(job.nativeRulePaused, true);
+    assert.equal(job.stopRequested, false);
+    assert.equal(job.holdNewSends, true);
+    if (when === 'signing') assert.equal(job.legs[0]!.operation?.state, 'not-sent');
+    else assert.equal(job.legs[0]!.operation, null);
+    assert.equal((await settle(h, id)).endCode, 'native_pre_send');
+    await h.ex.tickNative();
+    assert.equal(current(h).phase, 'waiting');
+    assert.equal(current(h).paused, when === 'restart' ? 'open' : 'all');
+    assert.equal(current(h).held, '0');
+    assert.equal(current(h).completed, 0);
+    assert.equal(h.binance.arrived.place + h.bybit.arrived.place, 0);
+    assert.match(current(h).note, /暂停/);
+    assert.ok(preview(h));
+  }));
+}
+
+test('首腿回报丢失期间暂停不能当作未发出，重启后按原号核清并仅对冲一次', () => setup(async h => {
+  await h.ex.tickNative();
+  const id = current(h).jobId!;
+  h.binance.inject({ operation: 'place', mode: 'lost-response' });
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).legs[0]!.operation?.state, 'unknown');
+  pause(h);
+  restart(h);
+  await h.ex.tickNative();
+  assert.throws(() => preview(h), { code: 'native_revision' });
+  assert.equal((await settle(h, id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(current(h).held, '0.01');
+  assert.equal(current(h).paused, 'all');
+  assert.equal(h.binance.arrived.place, 1);
+  assert.equal(h.bybit.arrived.place, 1);
+}));
+
+for (const takeover of [false, true]) test(`挂单暂停后撤单期间迟到成交，只对冲相对已成量的增量，不追挂 · ${takeover ? '重启' : '当前进程'}`, () => setup(async h => {
+  await h.ex.tickNative();
+  const id = current(h).jobId!;
+  await h.ex.tickJobs();
+  const lead = [...h.binance.orders.values()][0]!.request;
+  assert.equal(lead.timeInForce, 'gtx');
+  h.binance.fillResting(lead.clientOrderId, '0.002');
+  h.advance(1_000);
+  await h.ex.tickJobs();
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, base.symbol, 'short'), '0.002');
+  const cancel = h.binance.cancel.bind(h.binance);
+  h.binance.cancel = async (...args) => {
+    h.binance.fillResting(lead.clientOrderId, '0.001');
+    return cancel(...args);
+  };
+  pause(h, 'open');
+  if (takeover) restart(h);
+  assert.throws(() => preview(h), { code: 'native_revision' });
+  const job = await settle(h, id);
+  assert.equal(job.status, 'completed', job.reason ?? '');
+  assert.equal(job.stopRequested, false);
+  assert.equal(h.binance.arrived.cancel, 1);
+  assert.equal(h.binance.arrived.place, 1);
+  assert.deepEqual([...h.bybit.orders.values()].map(order => order.request.quantity), ['0.002', '0.001']);
+  await h.ex.tickNative();
+  h.advance(30_000);
+  await h.ex.tickNative();
+  assert.equal(current(h).held, '0.003');
+  assert.equal(current(h).paused, 'open');
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+}, maker));
+
+test('仅暂停开仓不拦截已受理的双腿平仓', () => setup(async h => {
+  await h.ex.tickNative();
+  assert.equal((await settle(h, current(h).jobId!)).status, 'completed');
+  await h.ex.tickNative();
+  h.bybit.setBook(base.symbol, { bid: '99990', ask: '99991' });
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const id = current(h).jobId!;
+  const before = h.ex.jobView(id);
+  assert.equal(before.action, 'close');
+  assert.equal(before.status, 'accepted');
+  pause(h, 'open');
+  assert.deepEqual(h.ex.jobView(id), before);
+  assert.equal((await settle(h, id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(current(h).held, '0');
+  assert.equal(current(h).paused, 'open');
+  assert.equal(current(h).completed, 1);
+}));
+
+test('两笔已受理开仓同事务暂停，任一规则写失败回滚任务、暂停事件和请求号', () => setup(async h => {
+  for (const venue of [h.binance, h.bybit]) {
+    const symbol = 'ETHUSDT';
+    venue.listInstrument({ ...venue.instruments.get(base.symbol)!, symbol }, venue === h.binance ?
+      { bid: '9999', ask: '10000' } : { bid: '10100', ask: '10101' });
+    venue.setPositionMode(venue === h.binance ? SIM_ACCOUNTS.binance : SIM_ACCOUNTS.bybit, symbol, 'one-way');
+  }
+  const plan = await h.ex.nativePreview({ ...fixed, symbol: 'ETHUSDT' }, SESSION);
+  h.ex.startNative(cmd(plan.id), SESSION);
+  await h.ex.tickNative();
+  const before = h.ex.nativeState();
+  assert.deepEqual(before.jobs.map(j => j.status), ['accepted', 'accepted']);
+  const body = { mode: 'open', requestId: randomUUID(), rules: before.rules.map(({ id, revision }) => ({ id, revision })) };
+  h.store.db.exec(`CREATE TEMP TRIGGER fail_second_pause BEFORE UPDATE ON native_spread_rules
+    WHEN json_extract(NEW.json,'$.ticket.symbol')='ETHUSDT'
+    BEGIN SELECT RAISE(ABORT,'模拟第二条规则暂停失败'); END`);
+  assert.throws(() => h.ex.pauseNative(body, SESSION), /第二条规则暂停失败/);
+  assert.deepEqual(h.ex.nativeState().jobs, before.jobs);
+  assert.deepEqual(h.ex.nativeState().rules, before.rules);
+  assert.equal(h.ex.nativeTradeRequestStatus('native-pause', body.requestId, SESSION).state, 'unknown');
+  h.store.db.exec('DROP TRIGGER fail_second_pause');
+  h.ex.pauseNative(body, SESSION);
+  assert.ok(h.ex.nativeState().jobs.every(job => job.holdNewSends && job.nativeRulePaused));
+  await h.ex.tickJobs();
+  assert.equal(h.binance.arrived.place + h.bybit.arrived.place, 0);
+}));
+
+test('核对原任务身份和方向，拒绝暂停错单且不触碰已结清任务', () => setup(async h => {
+  await h.ex.tickNative();
+  const id = current(h).jobId!;
+  h.store.db.exec("UPDATE native_spread_rules SET json=json_set(json,'$.pending.action','close')");
+  assert.throws(() => pause(h, 'open'), { code: 'native_binding' });
+  assert.equal(h.ex.jobView(id).holdNewSends, false);
+  h.store.db.exec("UPDATE native_spread_rules SET json=json_set(json,'$.pending.action','open')");
+  const final = await settle(h, id);
+  assert.equal(final.status, 'completed');
+  pause(h);
+  assert.deepEqual(h.ex.jobView(id), final);
+  await h.ex.tickNative();
+  assert.equal(current(h).phase, 'holding');
+  assert.equal(current(h).paused, 'all');
+}));
+
+test('GTX 零成交规则由等待到暂停再继续，任务卡状态与当前规则同步', () => setup(async h => {
+  await h.ex.tickNative();
+  const id = current(h).jobId!;
+  h.bybit.setBook(base.symbol, { bid: '99990', ask: '99991' });
+  const final = await settle(h, id);
+  assert.equal(final.status, 'failed');
+  assert.equal(final.nativeLead?.tif, 'gtx');
+  await h.ex.tickNative();
+  const waiting = () => {
+    const job = h.ex.nativeState().jobs[0]!;
+    return 'ruleWaiting' in job && job.ruleWaiting;
+  };
+  assert.equal(waiting(), true);
+  pause(h, 'open');
+  assert.equal(waiting(), false);
+  pause(h);
+  assert.equal(waiting(), false);
+  apply(h);
+  assert.equal(waiting(), true);
+}, maker));
 
 test('在途分时暂停后重启继续核对与对冲，已完成量不重算，缩小批量并延长首批等待', () => setup(async h => {
   await h.ex.tickNative();

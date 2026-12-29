@@ -29,7 +29,7 @@ interface Book { bid: string; ask: string; ageMs: number; complete: boolean; seq
 interface SimOrder { request: OrderRequest; accountId: string; positionMode: 'one-way' | 'hedge'; remoteId: string; filled: string; notional: string; status: OrderReport['status']; updatedAt: number }
 interface SimStrategy { id: string; accountId: string; request: StrategyRequest; filled: string; notional: string; status: StrategyStatus; childrenSettled: boolean; lagQueries: number; createdAt: number; updatedAt: number }
 /** costs: the entry value (quantity × entry price) of each position, for the PnL reads; ledger: its fills' realized PnL and fees, and injected funding. */
-interface SimAccount { accountId: string; positionModes: Record<string, 'one-way' | 'hedge'>; positions: Map<string, string>; costs: Map<string, string>; ledger: LedgerEntry[]; foreignOrders: { symbol: string; remoteId: string }[]; walletBalance: string }
+interface SimAccount { accountId: string; positionModes: Record<string, 'one-way' | 'hedge'>; positions: Map<string, string>; positionTimes: Map<string, number>; costs: Map<string, string>; ledger: LedgerEntry[]; foreignOrders: { symbol: string; remoteId: string }[]; walletBalance: string }
 /** The simulated taker fee, charged on every fill (5 bp of its value). */
 const SIM_FEE_RATE = '0.0005';
 
@@ -76,7 +76,7 @@ export class SimulatedVenue implements VenueConnector {
     Object.assign(book, change); book.sequence++;
   }
   openAccount(accountId: string, positionModes: Record<string, 'one-way' | 'hedge'>, walletBalance = '10000'): void {
-    this.accounts.set(accountId, { accountId, positionModes, positions: new Map(), costs: new Map(), ledger: [], foreignOrders: [], walletBalance });
+    this.accounts.set(accountId, { accountId, positionModes, positions: new Map(), positionTimes: new Map(), costs: new Map(), ledger: [], foreignOrders: [], walletBalance });
   }
   setPositionMode(accountId: string, symbol: string, mode: 'one-way' | 'hedge'): void {
     this.requireAccount(accountId).positionModes[symbol] = mode;
@@ -85,6 +85,7 @@ export class SimulatedVenue implements VenueConnector {
   setPosition(accountId: string, symbol: string, side: PositionSide, quantity: string, entryPrice?: string): void {
     const account = this.requireAccount(accountId), key = `${symbol}:${side}`;
     account.positions.set(key, quantity);
+    account.positionTimes.set(key, this.clock());
     if (entryPrice !== undefined) account.costs.set(key, cmp(quantity, '0') > 0 ? mul(quantity, entryPrice) : '0');
   }
   position(accountId: string, symbol: string, side: PositionSide): string { return this.requireAccount(accountId).positions.get(`${symbol}:${side}`) ?? '0'; }
@@ -159,6 +160,7 @@ export class SimulatedVenue implements VenueConnector {
   /** Moves the position's entry value and books the fill's fee and, on a close, its realized PnL at the average entry. */
   private book(account: SimAccount, symbol: string, side: PositionSide, opening: boolean, current: string, quantity: string, price: string): void {
     const key = `${symbol}:${side}`, cost = account.costs.get(key) ?? '0', value = mul(quantity, price), time = this.clock();
+    account.positionTimes.set(key, time);
     account.ledger.push({ id: `sim-${this.nextRemote++}`, time, symbol, kind: 'fee', amount: sub('0', mul(value, SIM_FEE_RATE)) });
     if (opening) { account.costs.set(key, add(cost, value)); return; }
     const entryValue = cmp(current, '0') > 0 ? mul(averagePrice(cost, current), quantity) : '0';
@@ -269,7 +271,7 @@ export class SimulatedVenue implements VenueConnector {
         unrealizedPnl: mark === null || cmp(cost, '0') <= 0 ? '0' : side === 'long' ? sub(value, entryCost) : sub(entryCost, value),
         leverage: null,
         liquidationPrice: null,
-        updatedAt: this.clock(),
+        updatedAt: account.positionTimes.get(key) ?? null,
         quoteCurrency,
         marginMode,
       }];

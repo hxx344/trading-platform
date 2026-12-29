@@ -87,6 +87,20 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
     return { worst, sweep };
   };
   const a = quote(lead), b = quote(hedge);
+  if (policy.timedMaker) {
+    // The spread trigger uses the active side of *both* books. A passive
+    // resting price must not hide a thin or adverse level on the lead.
+    const sweep = depth?.sweep(books[0], lead.orderSide, lead.quantity);
+    const buy = lead.orderSide === 'buy';
+    const active = sweep?.worst ?? (buy ? books[0].ask : books[0].bid);
+    if (!open || !makerLead || !lead.priceBound || (buy ? cmp(active, lead.priceBound) > 0 : cmp(active, lead.priceBound) < 0)) {
+      reject('price_moved', '分时首腿在保护价内的可成交深度不足，未发送', 409);
+    }
+    const long = buy ? active : b.worst, short = buy ? b.worst : active;
+    if (!meetsThreshold('open', [{ bid: long, ask: long }, { bid: short, ask: short }], policy.threshold!)) {
+      reject('price_moved', '分时开仓两腿整批可成交价差未达到阈值，未发送', 409);
+    }
+  }
   if (open && units(hedge.quantity) * units(hedge.instrument.contractSize) * units(b.worst) < units(hedge.instrument.minNotional) * scale ** 2n) {
     reject('min_notional', '整批对冲金额不足交易所下限，未发送', 409);
   }

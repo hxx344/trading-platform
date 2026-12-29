@@ -1,5 +1,5 @@
 import { currentAsterQuote } from '../../../src/crossex/aster-rules.ts';
-import { parseExit } from '../../../src/crossex/exit-conditions.ts';
+import { EXIT_FUNDING_UNAVAILABLE, parseExit } from '../../../src/crossex/exit-conditions.ts';
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
@@ -184,10 +184,11 @@ for (const message of [
   '请重新确认执行模式', '请重新确认持续追价条件', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
-  '条件退出只适用于普通配对的只减平仓', '请先停止条件退出，再开启 ADL 保护',
+  '条件退出只适用于普通配对的只减平仓', '条件退出任务运行、暂停、停止或待核时，均不能开启 ADL 自动只减',
+  EXIT_FUNDING_UNAVAILABLE,
   '条件退出不可修改或续期，请停止后重新预览', '请重新确认条件退出期限及只减授权',
   '条件退出与 ADL 保护冲突，请先核实并手动处理 ADL', '条件退出前请先停用自动调仓并核清调仓与杠杆变更',
-  '条件退出需要当前组合独占、身份完整且已核实的双腿持仓', '无法核实本轮双腿持仓起点与原单归属，不能授权条件退出',
+  '跨币条件退出缺少有效汇率，请核对后重新预览', '条件退出需要当前组合独占、身份完整且已核实的双腿持仓', '无法核实本轮双腿持仓起点与原单归属，不能授权条件退出',
   '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
   'GATE 剩余开仓容量不足', 'BINANCE 剩余开仓容量不足', 'OKX 剩余开仓容量不足',
   'GATE 杠杆或委托名义额超出风险档位上限', 'BINANCE 杠杆或委托名义额超出风险档位上限', 'OKX 杠杆或委托名义额超出风险档位上限',
@@ -2415,6 +2416,7 @@ export function exitSummary(plan: Plan, exitUntil?: number) {
   return [
     '条件退出 · 任一满足即触发，余批不再等条件。' + terms.join('，或'),
     ...(rules.netProfitUsd !== undefined ? ['按本轮整组持仓的可成交深度估算，计入已收付资金费和实际手续费，平仓按每腿 ' + plan.feeBps + ' bp 估费。实际成交收益可能不同。'] : []),
+    '条件退出任务运行、暂停、停止或待核时，均不能开启 ADL 自动只减。正常完成后须重新核实剩余持仓和开启资格。',
     '授权 ' + rules.days + ' 天' + (exitUntil ? '，截至 ' + new Date(exitUntil).toLocaleString() : '') +
       '。触发后最多执行 24 小时且不超过授权期限。暂停或重启后须重新预览。已成交部分仍尝试只减对冲，残腿转人工。',
   ];

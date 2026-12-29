@@ -11,7 +11,7 @@ import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watch
 import { executionReason, logCheck } from './open-retry.ts';
 import { canAutoResume, closeRestoreGrant, intentSymbol, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
-import { makerBatch, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type Order, type PairConfig, type ShortVenue } from './types.ts';
+import { isMakerMode, makerBatch, MAKER_MODES, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type Order, type PairConfig, type ShortVenue } from './types.ts';
 
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 // 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
@@ -90,11 +90,12 @@ export function autoResumeAt(s: Ledger) {
 // 通用平仓原号已经按零成交记入 executions，迟到的反证只撤权，不改写成交或覆盖下一单。
 export function checkLateMakerClosePush(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
   const { binding, job, closeReview } = book.state;
-  if (!binding || !job || closeReview || row.user_id !== binding.uid) return false;
+  if (!binding || !job || closeReview || row.user_id !== binding.uid || !isMakerMode(job.plan.mode)) return false;
+  const { cxPrefix, tif } = MAKER_MODES[job.plan.mode];
   const pending = job.pending;
   let prior: Order | undefined;
   for (const text of [row.text, row.client_order_id]) {
-    if (typeof text !== 'string' || !text.startsWith('cx-m-') || text === pending?.text) continue;
+    if (typeof text !== 'string' || !text.startsWith(cxPrefix) || text === pending?.text) continue;
     prior = book.currentMakerExecution('text', text);
     if (prior) break;
   }
@@ -109,8 +110,8 @@ export function checkLateMakerClosePush(book: Book, row: Record<string, unknown>
     if (prior && ((row.symbol != null && row.symbol !== intentSymbol(prior)) ||
         (row.exchange_type != null && row.exchange_type !== prior.venue))) return false;
   }
-  if (!prior || prior.tif !== 'POC' || !prior.reduceOnly || !prior.terminal ||
-      prior.status !== 'CANCELLED' || prior.filled !== '0') return false;
+  if (!prior || prior.tif !== tif || !prior.reduceOnly || !prior.terminal || prior.filled !== '0' ||
+      (!job.plan.exit && prior.status !== 'CANCELLED')) return false;
   const watch = { uid: binding.uid, intent: prior, orderId: prior.id, record() {} };
   const result = classify(watch, [{ row, trade }]);
   if (!result.conflict && !result.seen.some(o => o.positive)) return false;

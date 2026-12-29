@@ -4,7 +4,9 @@ import { test } from 'node:test';
 import { accountKey } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { describeJob } from '../src/service/feishu.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
+import { SimulatedVenue } from '../src/sim-venue.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
@@ -132,6 +134,7 @@ test('等待全部账户，不用不完整快照授权。只减临发前重查�
 test('同量换仓、第三账户缺快照或间隙内规则已接管时，旧预览不能确认', () => fixture(async (h, id) => {
   const previous = await h.ex.nativePreview(request(id), SESSION);
   h.advance(1);
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0.03');
   await h.ex.refreshNativePortfolio();
   assert.throws(() => h.ex.confirm(cmd(previous.id), SESSION), /已变化/);
   const latest = h.ex.nativeState().portfolio.unmatched[0]!.single!.baselineId;
@@ -147,6 +150,87 @@ test('同量换仓、第三账户缺快照或间隙内规则已接管时，旧�
   h.ex.startNative(cmd(auto.id), SESSION);
   assert.throws(() => h.ex.confirm(cmd(after.id), SESSION), /已变化/);
   assert.equal(h.bybit.calls.place, 0);
+}));
+
+test('不刷新页面，确认只减后同量换仓仅入场价变化，临发和旧基线预览均拒绝', () => fixture(async (h, id) => {
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0.03', '80000');
+  const row = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  const order = request(row.single!.baselineId, 'reduce');
+  assert.notEqual(row.single!.baselineId, id);
+  const plan = await h.ex.nativePreview(order, SESSION);
+  const job = h.ex.confirm(cmd(plan.id), SESSION).job;
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0.03', '81000');
+  assert.equal((await settle(h, job.id)).status, 'failed');
+  assert.equal(h.binance.calls.place, 0);
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, symbol, 'long'), '0.03');
+  await assert.rejects(h.ex.nativePreview(order, SESSION), { code: 'native_single_changed' });
+}));
+
+test('不刷新页面，预览和临发均核对第三所，第三所已补空不再向目标开空', () => fixture(async h => {
+  h.ex.close();
+  const now = () => h.clock.now, aster = new SimulatedVenue('aster', now);
+  aster.openAccount('AS3333', { [symbol]: 'one-way' });
+  const ex = h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, aster], nativeRules: createNativeRules, now });
+  assert.ok(ex.acquire());
+  ex.registerAccount({ venue: 'aster', environment: 'simulated', accountId: 'AS3333', accountMode: 'one-way', credentialVersion: 1 });
+  const row = (await ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  const order = request(row.single!.baselineId, 'add', '0.03');
+  aster.setPosition('AS3333', symbol, 'short', '0.03');
+  await assert.rejects(ex.nativePreview(order, SESSION), { code: 'native_single_changed' });
+  aster.setPosition('AS3333', symbol, 'short', '0');
+  const plan = await ex.nativePreview(order, SESSION);
+  const job = ex.confirm(cmd(plan.id), SESSION).job;
+  aster.setPosition('AS3333', symbol, 'short', '0.03');
+  assert.equal((await settle(h, job.id)).status, 'failed');
+  assert.equal(h.bybit.calls.place + h.binance.calls.place + aster.calls.place, 0);
+}, '0'));
+
+test('原生直读拒绝错账户、过期与未来时间，签名期间持仓刷新未完成不用旧快照', () => fixture(async (h, id) => {
+  const read = h.bybit.nativePositions.bind(h.bybit);
+  for (const [patch, code] of [
+    [{ accountId: 'OTHER' }, 'account_identity'],
+    [{ receivedAt: h.clock.now - 60_000 }, 'venue_read_failed'],
+    [{ receivedAt: h.clock.now + 60_000 }, 'venue_read_failed'],
+  ] as const) {
+    h.bybit.nativePositions = async (...args) => ({ ...await read(...args), ...patch });
+    await assert.rejects(h.ex.nativePreview(request(id), SESSION), { code });
+  }
+  h.bybit.nativePositions = read;
+  const plan = await h.ex.nativePreview(request(id), SESSION);
+  const job = h.ex.confirm(cmd(plan.id), SESSION).job;
+  const place = h.bybit.place.bind(h.bybit);
+  let refresh: Promise<unknown> | undefined;
+  h.bybit.place = async (...args) => {
+    refresh = h.ex.refreshNativePortfolio();
+    return place(...args);
+  };
+  const result = await settle(h, job.id);
+  assert.ok(refresh);
+  await refresh;
+  assert.equal(result.status, 'failed');
+  assert.equal(h.bybit.arrived.place, 0);
+}));
+
+for (const method of ['add', 'reduce'] as const) test('单腿' + method + '结清使旧 ADL 基线失效，完整重读后重建，飞书按单腿报告', () => fixture(async (h, id) => {
+  assert.equal(h.ex.nativeState().portfolio.pairs[0]!.adlStatus, 'monitoring');
+  h.advance(25);
+  const plan = await h.ex.nativePreview(request(id, method), SESSION);
+  const { job } = h.ex.confirm(cmd(plan.id), SESSION);
+  const done = await settle(h, job.id);
+  assert.equal(done.status, 'completed');
+  const notice = describeJob(done, job.id, done.status, done.reason);
+  assert.match(notice, method === 'add' ? /原生跨所任务完成】BTCUSDT 单腿补齐 · Bybit 空 0.02 \/ 0.02 BTC/ : /原生跨所任务完成】BTCUSDT 单腿只减 · Binance 多 0.02 \/ 0.02 BTC/);
+  assert.ok(notice.endsWith(job.id.slice(0, 8)));
+  const old = h.ex.nativeState().portfolio.pairs[0]!;
+  assert.equal(old.adlStatus, 'waiting');
+  assert.equal(old.increaseBaselineId, undefined);
+  h.advance(500);
+  const after = (await h.ex.refreshNativePortfolio()).portfolio;
+  assert.equal(after.unmatched.length, 0);
+  assert.equal(after.pairs[0]!.matchedQuantity, method === 'add' ? '0.03' : '0.01');
+  assert.equal(after.pairs[0]!.adlStatus, 'monitoring');
+  assert.ok(after.pairs[0]!.increaseBaselineId);
+  assert.equal(h.bybit.arrived.place + h.binance.arrived.place, 1);
 }));
 
 test('回执丢失重启按原号核实，查无不能解除两端锁或触发重发', () => fixture(async (h, id) => {

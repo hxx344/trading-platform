@@ -103,6 +103,21 @@ function accountOf(now: number, extra: Partial<Account> = {}): Account {
   };
 }
 
+test('条件退出拒绝 LIGHTER 或 ASTER 任一腿的连续负资金费条件，保留价差、收益和手动平仓', () => {
+  for (const venue of ['LIGHTER', 'ASTER']) for (const inverse of [true, false]) {
+    const a = {venue, symbol: venue + '_FUTURE_ETH_' + (venue === 'LIGHTER' ? 'USDC' : 'USDT'), side: 'LONG'};
+    const b = {venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'SHORT'};
+    const pair = {id: 'custom', ratio: '1', ratioMode: 'qty', legA: inverse ? b : a, legB: inverse ? a : b};
+    const raw = {action: 'close', mode: 'maker', pair, short: 'BINANCE', qty: '5', slice: '5', intervalSec: 10,
+      spreadBps: '-50', slippageBps: '5', capital: '10000', gateLeverage: '5', shortLeverage: '5',
+      legALeverage: '5', legBLeverage: '5', feeBps: '5', dividend: '0'};
+    const exit = {days: 3, closeSpreadBps: '1', netProfitUsd: '2'};
+    assert.equal(parsePlan(raw).exit, undefined);
+    assert.deepEqual(parsePlan({...raw, exit}).exit, exit);
+    assert.throws(() => parsePlan({...raw, exit: {...exit, negativePeriods: 2}}), /缺少可核实的资金费结算周期/);
+  }
+});
+
 test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Maker 保护价使用一致单位', async t => {
   const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
   let clock = 1797759445000;

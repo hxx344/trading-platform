@@ -35,7 +35,7 @@ import { EXIT_DAY } from './exit-conditions.ts';
 import { requireExitOwnership } from './conditional-exit.ts';
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
-import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
+import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
 import { createMarket, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor,
@@ -515,7 +515,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       }
       const restore = !!closeRestoreGrant(job!, bindingVersion);
       const makerClose = job!.plan.action === 'close' && (continuousRepriceScope(job!.plan) ||
-        (job!.plan.exit && job!.plan.mode === 'maker'));
+        (job!.plan.exit && isMakerMode(job!.plan.mode)));
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
@@ -1304,7 +1304,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             throw error;
           }
         }
-        if (s.job?.plan.exit && s.job.status === 'running') throw conflict('请先停止条件退出，再开启 ADL 保护');
+        if (s.job?.plan?.exit && (s.job.status !== 'completed' || s.job.stopRequested)) {
+          throw conflict('条件退出任务运行、暂停、停止或待核时，均不能开启 ADL 自动只减');
+        }
         if (working || idleGrant || s.adl?.arm) throw conflict('请先等待当前批次完成');
         const requireMonitoring = () => {
           const checked = adl.view()?.checkedAt;
@@ -1365,7 +1367,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         // An earlier request can arrive after a late fill has already revoked the job.
         // Only the revision seen while reviewing that conflict may discharge it.
         const requireCloseReview = () => {
-          if ((s.closeReview?.startsWith('cx-m-') || book.state.closeReview?.startsWith('cx-m-')) &&
+          if ((makerCloseReview(s.closeReview) || makerCloseReview(book.state.closeReview)) &&
               (body.revision !== book.revision || book.state.job?.id !== jobId || s.closeReview !== book.state.closeReview)) {
             throw conflict('账户或任务状态已变化，请刷新后重新确认');
           }

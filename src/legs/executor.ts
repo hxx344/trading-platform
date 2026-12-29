@@ -206,8 +206,9 @@ interface JobBase {
   previewId: string;
   requestId: string;
   action: Action;
-  /** Set by takeover recovery: reconcile what was sent, never send anything new for this job. */
+  /** Takeover or native rule pause: withdraw the lead and hedge only confirmed fills. */
   holdNewSends: boolean;
+  nativeRulePaused?: true;
   /** attention keeps its symbol locks until a person acknowledges the remaining exposure. */
   acknowledgedAt: number | null;
   /** First failed hedge-side account read; bounded by unresolvedGraceMs. Absent in rows written before it existed. */
@@ -1047,6 +1048,20 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (snapshot.receivedAt > now() + budgets.futureToleranceMs) reject('venue_read_failed', `${VENUE_NAMES[binding.venue]} 账户快照时间超出容差，未使用`, 409);
     // A connector may combine several requests and report when the last one finished.
     return { ...snapshot, receivedAt: Math.min(startedAt, snapshot.receivedAt) };
+  }
+  async function readNativePositions(binding: AccountBinding, parentSignal?: AbortSignal) {
+    const venue = connectorFor(binding.venue), startedAt = now();
+    if (!venue.nativePositions) return reject('native_unavailable', '无法读取账户的全部原生持仓', 409);
+    try {
+      const snapshot = await callVenue('read', signal => venue.nativePositions!(binding, { signal }), undefined, parentSignal);
+      if (snapshot.venue !== binding.venue || snapshot.accountId !== binding.accountId) {
+        reject('account_identity', `${VENUE_NAMES[binding.venue]} 原生持仓账户与绑定不一致`, 409);
+      }
+      if (!Array.isArray(snapshot.positions) || !Number.isFinite(snapshot.receivedAt) || snapshot.receivedAt > now() + budgets.futureToleranceMs) {
+        reject('venue_read_failed', '原生持仓快照数据或时间异常', 409);
+      }
+      return { ...snapshot, receivedAt: Math.min(startedAt, snapshot.receivedAt) };
+    } catch (error) { return readFailure(error); }
   }
   function accountSnapshotFresh(snapshot: AccountSnapshot, at: number, maxAgeMs: number): boolean {
     const age = at - snapshot.receivedAt;
@@ -2162,6 +2177,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       const current = readJob(job.id);
       if (stopRequested(job.id) || FINAL_JOB.has(current.status)) throw new VenueError('not-sent', '任务已停止或结束，不再发出新委托');
+      if (index === 0 && current.nativeRulePaused) {
+        beforeSendReason = 'pre_send_transient';
+        throw new VenueError('not-sent', '原生规则暂停，未发送首腿委托');
+      }
       if (evidence) {
         const at = now();
         if (index === 0 && at >= current.deadlineAt && !current.holdNewSends && !current.peerHalt && !current.leadWithdraw) {
@@ -2784,7 +2803,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (leads.length === 0) {
       if (stop) { write(() => finish(readJob(job.id), 'stopped', '已停止，未发送任何委托')); return; }
       if (job.peerHalt) { write(() => finish(readJob(job.id), 'stopped', `四腿联动停止（${job.peerHalt}），未发送任何委托`)); return; }
-      if (job.holdNewSends) { write(() => finish(readJob(job.id), 'failed', '服务恢复后不再发送新委托')); return; }
+      if (job.holdNewSends) {
+        write(() => finish(readJob(job.id), 'failed', job.nativeRulePaused ? '规则已暂停，未发送首腿委托' : '服务恢复后不再发送新委托',
+          job.nativeRulePaused ? 'native_pre_send' : undefined));
+        return;
+      }
       // Four legs: the other venue's job is checked alongside (in parallel, so this one's quote stays fresh for the send).
       let evidence: SendEvidence;
       try { evidence = await groupLeadEvidence(job); }
@@ -2802,6 +2825,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       try { await sendLead(job, evidence, 0, 0); }
       catch (error) {
+        if (error instanceof ContractError && error.code === 'send_superseded' && readJob(job.id).nativeRulePaused) return;
         if (!(error instanceof ContractError) || error.code !== 'price_moved') throw error;
         write(() => finish(readJob(job.id), 'failed', error.message.slice(0, 200), 'price_moved')); return;
       }
@@ -2973,6 +2997,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
       try { await sendLead(job, evidence, next.batch, leads.length, next.quantity); }
       catch (error) {
+        if (error instanceof ContractError && error.code === 'send_superseded' && readJob(job.id).nativeRulePaused) return;
         if (!(error instanceof ContractError) || error.code !== 'price_moved') throw error;
         if (finishEmptyRetry(error)) return;
         write(() => { const current = readJob(job.id); current.reason = `首腿等待发送：${error.message.slice(0, 160)}`; saveJob(current); });
@@ -3433,9 +3458,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       ? ['旧版 Gate 任务，历史配平结果未核实，请按交易所实际成交复核', job.reason].filter(Boolean).join('。')
       : latePriceReject ? [job.reason, '原单后续已核实为价格保护拒单，首腿零成交。已转人工，不自动重发'].filter(Boolean).join('。') : job.reason;
     return {
-      id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead && job.legs[0].nativeLead.tif !== 'gtx' ? { nativeLead: { ...job.legs[0].nativeLead, tif: job.legs[0].nativeLead.tif } } : {}), market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
+      id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead ? { nativeLead: { ...job.legs[0].nativeLead } } : {}),
+      market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
       rebalance: job.rebalance ? { method: job.rebalance.method } : null, group: job.group ?? null, peerHalt: job.peerHalt ?? null, leadSkipped: job.leadSkipped ? groupLegs?.[0].skipped ?? skippedOf(job) : null, leadDeviation: job.leadDeviation ?? null, action: job.action, status: job.status, reason, stopRequested: stopRequested(id), createdAt: job.createdAt, deadlineAt: job.deadlineAt, holdNewSends: job.holdNewSends,
       locked: !!lockOfJobStmt.get(id), acknowledgedAt: job.acknowledgedAt,
+      ...(job.nativeRulePaused ? { nativeRulePaused: true as const } : {}),
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
       strategyPending: ops.some(isOrphanStrategy),
       /** current: the batch of the latest lead order (0 before the first), 1-based. */
@@ -3613,6 +3640,23 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   // The composition entry can lend these operations to a domain that journals intents on the same connection.
   const pairExecution = {
+    // The native rule's fenced command checks every target before committing
+    // any holds. The returned change must run in that same transaction.
+    prepareNativePause(jobId: string, action: Action, session: string, mode: 'all' | 'open') {
+      const job = readJob(jobId);
+      if (job.id !== jobId || job.market !== 'native' || !isPair(job) || job.group || !job.legs[0].nativeLead?.automatic ||
+        job.action !== action || confirmedJob(job.requestId, job.previewId, session) !== jobId) {
+        reject('native_binding', '在途任务与原生规则的受理记录或方向不符，请核对', 409);
+      }
+      return () => {
+        if (FINAL_JOB.has(job.status) || job.nativeRulePaused || (mode === 'open' && action === 'close')) return;
+        job.holdNewSends = true;
+        job.nativeRulePaused = true;
+        saveJob(job);
+        event(job.id, 'job-held', { reason: 'native-rule-paused' });
+        wakeNative(job);
+      };
+    },
     onNativeDispatch(listener?: (id: string) => void) { dispatch = listener; },
     advanceNative: (id: string) => runSerialized(async () => {
       if (!held || closed || retired || draining) return;
@@ -3621,7 +3665,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (job.market === 'native' && job.legs[0].nativeLead && !FINAL_JOB.has(job.status)) await progress(job);
     }),
     now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks, readInstrument, readQuote, readExecutionQuote,
-    singleOrderChecks: { readPairAccount, readBinanceCapacity, checkBook, checkAccountFresh, checkLegAccount, checkQuantity, checkNotional, checkExternalConflict, clientIdLength: CLIENT_ORDER_ID_LENGTH },
+    singleOrderChecks: { readPairAccount, readNativePositions, readBinanceCapacity, checkBook, checkAccountFresh, checkLegAccount, checkQuantity, checkNotional, checkExternalConflict, clientIdLength: CLIENT_ORDER_ID_LENGTH },
     venueAvailable,
     recordedMarket: (id: string) => readJob(id).market,
     boundAccount(venue: Venue): AccountBinding | undefined {

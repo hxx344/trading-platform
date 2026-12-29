@@ -30,7 +30,7 @@ export interface Rule {
 }
 
 interface SustainedOpen {
-  resume?: { phase: 'waiting' | 'holding'; note: string; positionVerified: boolean };
+  resume?: { phase: 'waiting' | 'holding'; note: string; positionVerified: boolean; generation?: number };
   continuing?: { jobId: string; generation: number };
   firstLegMaker?: true;
 }
@@ -99,7 +99,8 @@ export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: R
     authorization = stored.maintenance;
   }
   if (rule.phase === 'waiting' || rule.phase === 'holding') {
-    authorization.resume = { phase: rule.phase, note: rule.note, positionVerified: rule.positionVerified };
+    authorization.resume = { phase: rule.phase, note: rule.note, positionVerified: rule.positionVerified,
+      ...(stored.maintenance || stored.passiveTimedPlan ? { generation: writerGeneration } : {}) };
     stored.phase = 'review';
     stored.note = timed ? timedReviewNote : funding ? fundingReviewNote : ladder ? ladderReviewNote : openStrategy === 'sustained-30s' ? legacyReviewNote : makerReviewNote;
     if (stored.maintenance) stored.note = maintenanceReviewNote;
@@ -165,6 +166,14 @@ function restoreRule(json: string, ended: number, writerGeneration: number | nul
       rule.note = '分时计划的参数或进度异常，请核对原任务和持仓';
       return rule;
     }
+  }
+  if (passiveTimedPlan && rule.alert && 'reviewed' in rule.alert && !ended) {
+    // A legacy reader can flag this record for review without rewriting its resume envelope.
+    if (rule.phase !== 'working') rule.phase = 'review';
+    rule.stopping = rule.phase === 'working';
+    rule.positionVerified = false;
+    rule.note = '分时挂单已进入人工核对，不能按旧授权恢复';
+    return rule;
   }
   if (maintenance || rule.revision !== undefined || rule.paused !== undefined) {
     if (!maintenance || !Number.isSafeInteger(maintenance.revision) || maintenance.revision < 1 ||
@@ -246,6 +255,16 @@ function restoreRule(json: string, ended: number, writerGeneration: number | nul
   const expectedReviewNote = maintenance ? maintenanceReviewNote : timedPlan ? timedReviewNote : fundingGuard ? fundingReviewNote : amountLadder ? ladderReviewNote : sustainedOpen ? legacyReviewNote : makerReviewNote;
   if (rule.phase === 'review' && rule.note === expectedReviewNote && !rule.stopping && !rule.pending && resume &&
     resume.phase === expectedPhase && (!maintenance || resume.positionVerified === true)) {
+    if (maintenance || passiveTimedPlan) {
+      const skipped = Number.isSafeInteger(resume.generation) && writerGeneration !== null
+        ? writerGeneration - resume.generation! : Infinity;
+      if (skipped !== 0 && skipped !== 1) {
+        rule.note = '无法确认上一版规则授权，需人工核对';
+        rule.positionVerified = false;
+        return rule;
+      }
+      if (skipped === 1) rule.renewContinuation = true;
+    }
     rule.phase = resume.phase;
     rule.note = resume.note;
     rule.positionVerified = resume.positionVerified;

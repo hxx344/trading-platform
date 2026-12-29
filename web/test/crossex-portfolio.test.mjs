@@ -21,6 +21,14 @@ test('普通只减条件退出共用服务端语法，授权复述阈值、估�
   assert.match(description, /任一满足.*≥ -3 bp.*≥ 0 USD.*连续 2 期/);
   assert.match(description, /每腿 7.5 bp 估费/);
   assert.match(description, /授权 7 天，截至/);
+  assert.match(description, /暂停、停止或待核时，均不能开启 ADL 自动只减/);
+  for (const venue of ['LIGHTER', 'ASTER']) {
+    const p = {...pair, legA: {...pair.legA, venue, symbol: venue + '_FUTURE_ETH_' + (venue === 'LIGHTER' ? 'USDC' : 'USDT')}};
+    const buildRestricted = exit => toPlan({...draft, pair: p, mode: 'maker', exit}, {gate:p.legA, short:p.legB}, null, true);
+    const exit = {days: 1, closeSpreadBps: '0', netProfitUsd: '3'};
+    assert.deepEqual(buildRestricted(exit).exit, exit);
+    assert.throws(() => buildRestricted({...exit, negativePeriods: '2'}), /缺少可核实的资金费结算周期/);
+  }
   assert.doesNotMatch(description, /重启后同样续跑|重新开多/);
   for (const exit of [{days: 1}, {days: 2, closeSpreadBps: '1'}, {days: 1, negativePeriods: '1'},
     {days: 1, netProfitUsd: '-1'}, {days: 1, closeSpreadBps: '1e2'}]) assert.throws(() => build(exit));

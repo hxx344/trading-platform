@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { makeSingleOrder, singleIssue, verifySingle } from '../src/native-spread/single-order-form.ts';
+import { makeSingleOrder, singleDescription, singleIssue, verifySingle } from '../src/native-spread/single-order-form.ts';
 
 const baselineId = 'a'.repeat(64);
-const row = { venue: 'binance', accountId: '***1001', accountMode: 'standard', symbol: 'BTCUSDT', side: 'short', quantity: '0.05',
+const row = { venue: 'binance', accountId: '***1001', accountMode: 'standard', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', side: 'short', quantity: '0.05',
   tradableNative: true, single: { baselineId, reduce: true, targets: ['okx'] } };
 const draft = { row, method: 'add' };
 const now = 1_800_000_000_000;
@@ -36,4 +36,17 @@ test('按委托张数和面值重算标的数量，错误场所、错向、改�
     assert.throws(() => verifySingle({ ...plan, legs: [{ ...leg, ...change }] }, single, row, leg.accountId));
   }
   assert.throws(() => verifySingle({ ...plan, legs: [leg, leg] }, single, row, leg.accountId));
+});
+
+test('跨币补齐同时说明来源和目标结算币，保护限价和名义金额用 USDC，不换汇', () => {
+  const source = { ...row, single: { ...row.single, targets: ['hyperliquid'] } };
+  const { single } = makeSingleOrder({ ...draft, row: source }, 'hyperliquid', '0.02', '20');
+  const leg = { venue: 'hyperliquid', symbol: row.symbol, side: 'long', orderSide: 'buy', reduceOnly: false, quantity: '0.02',
+    accountId: '***7777', priceBound: '60000', nativeLead: { tif: 'ioc' }, instrument: { contractSize: '1', settleAsset: 'USDC' } };
+  const plan = { id: randomUUID(), expiresAt: now + 30_000, intent: { preset: 'single', single }, notional: '1200', legs: [leg] };
+  const text = singleDescription(verifySingle(plan, single, source, leg.accountId), source);
+  assert.match(text, /原仓以 USDT 结算，补齐仓以 USDC 结算，按标的数量补齐，不换汇/);
+  assert.match(text, /保护限价 60000 USDC，预计名义金额 1200 USDC/);
+  leg.instrument.settleAsset = 'USDT';
+  assert.throws(() => verifySingle(plan, single, source, leg.accountId));
 });

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { bindAccounts, settle } from '../../test/harness.ts';
-import { SIM_ACCOUNTS } from '../../src/simulation.ts';
+import { createExecutor } from '../../src/executor.ts';
+import { createNativeRules } from '../../src/native-spread/rules.ts';
+import { SimulatedVenue } from '../../src/sim-venue.ts';
+import { SIM_ACCOUNTS, SIM_BINDINGS } from '../../src/simulation.ts';
 import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 test('原生未配平单腿只回填，桌面补齐和手机只减均先预览再确认，保留人工标记', async t => {
@@ -62,4 +65,49 @@ test('原生未配平单腿只回填，桌面补齐和手机只减均先预览�
   await button('取消标记').waitFor();
   assert.equal(await button('带入补齐').isDisabled(), true);
   assert.equal(await button('带入减仓').isDisabled(), true);
+});
+
+test('原生跨币单腿补齐在确认前提示不换汇，手机任务卡以 USDC 标明成交价和保护价', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  let h;
+  const symbol = 'BTCUSDT';
+  const site = await serve(t, async harness => {
+    h = harness;
+    h.ex.close();
+    const now = () => h.clock.now, hl = new SimulatedVenue('hyperliquid', now);
+    hl.listInstrument({ ...h.binance.instruments.get(symbol), settleAsset: 'USDC' }, { bid: '99000', ask: '99001' });
+    hl.openAccount('HL3333', { [symbol]: 'one-way' });
+    h.ex = createExecutor({ store: h.store, now, nativeRules: createNativeRules, connectors: [h.binance, hl] });
+    assert.ok(h.ex.acquire());
+    h.ex.registerAccount(SIM_BINDINGS[0]);
+    h.ex.registerAccount({ venue: 'hyperliquid', environment: 'simulated', accountId: 'HL3333', accountMode: 'one-way', credentialVersion: 1 });
+    h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', '0.02', '80000');
+    await h.ex.refreshNativePortfolio();
+    return { executor: h.ex };
+  }, { nativeSpread: true });
+  const page = await openPage(t, browser, site, mobile);
+  await page.clock.setFixedTime(new Date(h.clock.now));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(site.origin + '/#/native-spread');
+  await button('带入补齐').click();
+  const panel = page.getByRole('region', { name: '单腿补齐' });
+  await panel.getByText(/跨币补齐.*不换汇/).waitFor();
+  await button('预览单腿补齐').click();
+  await panel.getByText(/保护限价 98802 USDC/).waitFor();
+  await button('确认单腿补齐').click();
+  assert.match(await page.getByRole('dialog').innerText(), /原仓以 USDT 结算，补齐仓以 USDC 结算.*不换汇/);
+  await button('确定发送').click();
+  await panel.getByText(/已受理/).waitFor();
+  const job = h.ex.nativeState().jobs[0];
+  assert.equal((await settle(h, job.id)).status, 'completed');
+  await page.reload();
+  await page.locator('#oilHistory > summary').click();
+  const card = page.locator('[data-oil-job="' + job.id + '"]');
+  assert.equal(await card.locator('[data-label="成交均价"]').innerText(), '99000 USDC');
+  assert.equal(await card.locator('[data-label="价格保护界限"]').innerText(), '98802 USDC');
+  assert.doesNotMatch(await card.innerText(), /ADR|海力士/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 });

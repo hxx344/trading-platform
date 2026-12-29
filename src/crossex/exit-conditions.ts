@@ -10,6 +10,12 @@ export function supportsExit(pair: PairConfig) {
   return !isLegacyKoruPair(pair) && !koreaPair(pair) && pair.id !== 'exdiv' && !pair.navQtyRatio && !pair.indexQtyRatio;
 }
 
+export const EXIT_FUNDING_UNAVAILABLE = 'LIGHTER 和 ASTER 缺少可核实的资金费结算周期，含任一场所的组合不支持净资金费连续为负条件';
+
+export function supportsExitFunding(pair: PairConfig) {
+  return [pair.legA, pair.legB].every(leg => leg.venue !== 'LIGHTER' && leg.venue !== 'ASTER');
+}
+
 export function supportsExitSpread(pair: PairConfig) {
   if (pepeHedge(pair)) return true;
   if (pair.ratioMode !== 'qty' || pair.legA.side === pair.legB.side || !new Decimal(pair.ratio).eq(1)) return false;
@@ -41,6 +47,7 @@ export function parseExit(raw: unknown, pair: PairConfig): ExitConditions {
     result.netProfitUsd = new Decimal(netProfitUsd).toFixed();
   }
   if (negativePeriods !== undefined) {
+    if (!supportsExitFunding(pair)) throw new Error(EXIT_FUNDING_UNAVAILABLE);
     if (!Number.isInteger(negativePeriods) || negativePeriods < 2 || negativePeriods > 7) throw new Error('资金费须连续 2 至 7 期');
     result.negativePeriods = negativePeriods;
   }

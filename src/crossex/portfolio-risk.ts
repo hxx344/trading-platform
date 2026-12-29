@@ -40,7 +40,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   const config = () => primary().portfolio ?? { version: 0, limits: defaultLimits, saved: [] };
   // 同一任务推进批次不改变停发目标。外部交接另行绑定每一组的严格版本。
   const version = () => Number.parseInt(digest(JSON.stringify([config().version, primary().portfolioStopEpoch,
-    [...store.rows].map(([id, {state:s}]) => [id, s.job?.id, s.job?.validUntil,
+    [...store.rows].map(([id, {state:s}]) => [id, s.job?.id, s.job?.conditionalExit?.until ?? s.job?.validUntil,
       !!s.rebalance?.config.enabled, s.adl?.arm?.since]).sort()])).slice(0, 12), 16);
   const handoffVersion = () => Number.parseInt(digest(JSON.stringify([config().version,
     [...store.rows].map(([id, row]) => [id, row.revision]).sort()])).slice(0, 12), 16);

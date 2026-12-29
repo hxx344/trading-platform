@@ -20,6 +20,10 @@ export function matchesNativePositionSize(instrument: Instrument, size: string):
 export type PositionQuoteCurrency = 'USDT' | 'USDC' | 'USDG';
 export type BalanceCurrency = 'USDT' | 'USD' | 'USDC' | 'USDG';
 
+export function nativePositionBase(row: NativePositionRow) {
+  return row.canonicalBase ?? ((row.assetClass ?? 'crypto') === 'crypto' ? nativeBaseOf(row.symbol) : null) ?? row.symbol.replace(/USDT$/, '');
+}
+
 export interface NativeRuleSummary {
   id: string;
   phase: string;
@@ -274,7 +278,7 @@ export function summarizeNativePortfolio(
     for (const row of account.positions.data) {
       if (cmp(row.quantity, '0') <= 0) continue;
       const assetClass: NativePositionAssetClass = row.assetClass ?? 'crypto';
-      const base = row.canonicalBase ?? (assetClass === 'crypto' ? nativeBaseOf(row.symbol) : null) ?? row.symbol.replace(/USDT$/, '');
+      const base = nativePositionBase(row);
       const venueSymbol = row.venueSymbol ?? row.symbol;
       const tradableNative = row.tradableNative ?? (assetClass === 'crypto' && isNativeSymbol(row.symbol));
       rawLegs.push({

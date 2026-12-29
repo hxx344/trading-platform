@@ -64,11 +64,12 @@ function editedTicket(rule: Rule, input: unknown): RuleTicket {
 
 interface Controls {
   read(id: string): Rule;
+  ruleSession(id: string): string;
   update(rule: Rule, control: boolean): void;
   invalidate(id: string, delaySec?: number): void;
   monotonicNow(): number;
 }
-export function createRuleControls(db: DatabaseSync, hooks: NativeRuleHooks, { read, update, invalidate, monotonicNow }: Controls) {
+export function createRuleControls(db: DatabaseSync, hooks: NativeRuleHooks, { read, ruleSession, update, invalidate, monotonicNow }: Controls) {
   const previews = new Map<string, { preview: Preview; session: string; generation: number; deadline: number; snapshot: string }>();
   const generation = () => (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number }).generation;
   const find = (ref: Revision) => {
@@ -153,10 +154,13 @@ export function createRuleControls(db: DatabaseSync, hooks: NativeRuleHooks, { r
     const requestId = row.requestId, kind = 'native-pause', digest = commandDigest({ kind, mode, refs });
     const receipt = { requestId, ids: refs.map(ref => ref.id) };
     let rules: Rule[] = [];
+    const holds: (() => void)[] = [];
     const result = applyStopCommand(db, hooks.fence, { requestId, kind, digest, target: requestId, session, acceptedAt: hooks.now() }, () => {
+      for (const hold of holds) hold();
       for (const rule of rules) {
         rule.paused = mode;
         if (rule.phase !== 'working') rule.note = mode === 'all' ? '已暂停自动触发' : '已暂停开仓，保留平仓';
+        else if (mode === 'all' || rule.pending?.action === 'open') rule.note = '首腿停发，等待原单核对、撤单和已成交量对冲';
         update(rule, true);
       }
       return receipt;
@@ -165,6 +169,13 @@ export function createRuleControls(db: DatabaseSync, hooks: NativeRuleHooks, { r
         rules = refs.map(ref => {
           const rule = find(ref);
           if (rule.paused === 'all' || (mode === 'open' && (rule.paused || rule.closeOnly || rule.ticket.action === 'close'))) changed();
+          if ((rule.phase === 'working') !== !!rule.pending) changed();
+          if (rule.pending) {
+            const { jobId, action } = rule.pending;
+            if (jobId !== rule.lastJob || (action !== 'open' && action !== 'close')) changed();
+            if (!hooks.prepareNativePause) return reject('native_unavailable', '执行器无法安全暂停在途任务', 409);
+            holds.push(hooks.prepareNativePause(jobId, action, ruleSession(rule.id), mode));
+          }
           return rule;
         });
       } catch (error) { if (error instanceof ContractError) return error; throw error; }

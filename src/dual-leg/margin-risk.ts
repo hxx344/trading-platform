@@ -26,6 +26,7 @@ export interface MarginNumbers {
   maintenanceRate?: Value;
   currency: string;
   available?: Value;
+  availableScope?: 'main';
 }
 
 // 估算静态敞口下恢复到 IM 65%、MM 50% 所缺的有效权益。全户只算一次，不分摊到组合。
@@ -39,7 +40,7 @@ export function marginRisk(input: MarginNumbers) {
       rate === null ? 0 : rate > 0 ? new Decimal(100).div(rate).toNumber() : 100);
   };
   const available = number(input.available);
-  const estimated = initial === null && eq !== null && available !== null;
+  const estimated = input.availableScope !== 'main' && initial === null && eq !== null && available !== null;
   const im = usage(estimated ? Math.max(0, new Decimal(eq).minus(available).toNumber()) : initial, input.initialRate);
   const mm = usage(maintenance, input.maintenanceRate);
   const level: RiskLevel = (im ?? 0) >= 85 || (mm ?? 0) >= 75 ? 'danger'

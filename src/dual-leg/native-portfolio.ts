@@ -118,6 +118,7 @@ export interface NativeUnmatchedPosition {
 }
 
 export interface NativeBalanceView {
+  availableScope?: 'main';
   currency: BalanceCurrency;
   equity: string;
   available: string | null;
@@ -591,6 +592,8 @@ async function boundedCall<T>(work: (signal: AbortSignal) => Promise<T>, timeout
 
 function toBalanceView(snapshot: AccountBalanceSnapshot): NativeBalanceView {
   return {
+    // 主盘可提与包含子市场的总权益口径不同。
+    ...(snapshot.venue === 'hyperliquid' ? { availableScope: 'main' as const } : {}),
     currency: snapshot.currency,
     equity: snapshot.equity,
     available: snapshot.available,

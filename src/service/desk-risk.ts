@@ -90,7 +90,16 @@ export function createDeskRisk({ native, cross, send, now = Date.now }: Source) 
     }
     for (const [key, item] of states) {
       if (!key.startsWith(prefix) || present.has(key) || at! <= item.seen) continue;
-      record(category, key, item.title, at, 'normal', true, '最新完整持仓中已无该方向仓位');
+      // A missing margin mode is not evidence of a closed position. A previously
+      // unspecified mode can only clear if all current candidates are verifiably safe.
+      const [symbol, side, mode] = JSON.parse(key.slice(prefix.length)) as [string, Leg['side'], Leg['marginMode']];
+      const possible = legs.filter(p => p.symbol === symbol && p.side === side && (mode == null || p.marginMode == null));
+      if (possible.length && (mode != null || !possible.every(p => (distance(p.markPrice, p.liquidationPrice, p.side) ?? -Infinity) >= 12))) {
+        record(category, key, item.title, at, null);
+        continue;
+      }
+      record(category, key, item.title, at, 'normal', true, possible.length
+        ? '同向仓位强平距离均已恢复' : '最新完整快照中已无该模式的同向仓位');
       if (item.level === 'normal' && !item.stale) states.delete(key);
     }
   }

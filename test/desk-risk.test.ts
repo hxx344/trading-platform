@@ -138,6 +138,47 @@ test('同合约同向全仓和逐仓分开，浮点边界 10% 提醒和 5% 高�
   }
 });
 
+test('保证金模式未知与明确相互切换不等于已平仓', () => {
+  for (const initial of ['cross', null]) {
+    let now = 100_000;
+    const legs = [{ symbol: 'X', marginMode: initial, side: 'long', markPrice: '100', liquidationPrice: '97' as string | null }];
+    const messages: string[] = [];
+    const risk = createDeskRisk({ now: () => now, native: () => [{ identity: 'a', account: {
+      venue: 'hyperliquid', accountId: '***', balance: { data: null }, positions: { receivedAt: now, data: legs },
+    } as unknown as NativeAccountPortfolioView }], send(t) { messages.push(t); } });
+    risk.inspectNative();
+    legs[0]!.marginMode = initial ? null : 'isolated';
+    legs[0]!.liquidationPrice = null;
+    now++; risk.inspectNative();
+    now += 46_000; risk.inspectNative();
+    assert.equal(messages.filter(t => t.includes('持仓风险恢复')).length, 0);
+    assert.ok(messages.some(t => /失效.*X 多腿/.test(t)));
+    if (initial) legs.length = 0;
+    else legs[0]!.liquidationPrice = '80';
+    now++; risk.inspectNative();
+    assert.equal(messages.filter(t => t.includes('持仓风险恢复')).length, 1);
+  }
+});
+
+test('Hyperliquid 首次缺 IM 不用全市场权益减主盘可提估算，保留实际可提额', async t => {
+  const now = 200_000;
+  const binding: AccountBinding = { venue: 'hyperliquid', accountId: 'test-id', accountMode: 'cross', environment: 'mainnet', credentialVersion: 1 };
+  const portfolio = createNativePortfolio({ accounts: () => [binding], now: () => now, connectors: [{
+    venue: binding.venue, nativePositions: async () => ({ venue: binding.venue, accountId: binding.accountId, receivedAt: now, positions: [] }),
+    accountBalance: async () => ({ venue: binding.venue, accountId: binding.accountId, receivedAt: now,
+      currency: 'USDC', equity: '1000', available: '100', initialMargin: null, maintMargin: '0' }),
+  } as unknown as VenueConnector] });
+  t.after(() => portfolio.close());
+  const messages: string[] = [];
+  const risk = createDeskRisk({ now: () => now, native: () => portfolio.riskAccounts([binding]), send(t) { messages.push(t); } });
+  await portfolio.refresh();
+  const value = portfolio.accountsSnapshot().accounts[0]!.balance.data!;
+  assert.equal(value.available, '100');
+  assert.equal(marginRisk(value).im, null);
+  risk.inspectNative();
+  assert.deepEqual(messages, []);
+});
+
 test('持仓读取跨成交作废，已绑定账户断开时只报告失效，恢复后核清', async t => {
   let now = 900_000, available = true, flat = false;
   const binding: AccountBinding = { venue: 'bitget', accountId: 'test-id', accountMode: 'cross', environment: 'mainnet', credentialVersion: 1 };

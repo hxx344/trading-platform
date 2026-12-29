@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { observeRule } from '../src/native-spread/alerts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
 import { createNotifier, describeEvent } from '../src/service/feishu.ts';
 import { readExecutorEventRows } from '../src/service/alerts-assembly.ts';
@@ -121,6 +122,25 @@ test('行情受阻已告警后预览再遇账户冲突，重启后不能仅凭�
   await h.ex.tickNative();
   assert.equal(h.ex.nativeState().rules[0]?.phase, 'working');
   await h.ex.tickNative();
+  assert.deepEqual(kinds(), ['blocked', 'recovered']);
+});
+
+test('已报告受阻后资金费读取又失败，跨重启仍需资金费核验才能报恢复', async t => {
+  const { h, start, restart, kinds } = fixture(t);
+  await start();
+  function check(cause?: 'funding' | 'book', funding = false) {
+    const row = h.store.db.prepare('SELECT json FROM native_spread_rules WHERE ended=0').get()!;
+    observeRule(h.store.db, work => work(), JSON.parse(String(row.json)), () => h.clock.now, cause, { funding, preview: false });
+  }
+  check('book');
+  h.advance(60_000);
+  check('book');
+  check('funding');
+  restart();
+  check('book');
+  check();
+  assert.deepEqual(kinds(), ['blocked']);
+  check(undefined, true);
   assert.deepEqual(kinds(), ['blocked', 'recovered']);
 });
 

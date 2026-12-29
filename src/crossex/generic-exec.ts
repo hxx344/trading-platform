@@ -24,6 +24,7 @@ import {
   formatLegShort,
   fxRateForCoin,
   hasContinuousReprice,
+  hyperliquidSpreadNeedsFx,
   intentSymbol,
   hasLimitOnlyLeg,
   limitOnlyVenue,
@@ -134,40 +135,74 @@ function isHarmlessGenericAssetPush(
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
   if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
   const meta = makerBase(account);
+  if (!meta?.genericSingleUsdt) return false;
   if (data.coin === 'USDT') {
+    if (requiredMargin == null || !STRICT_NONNEG.test(requiredMargin)) return false;
     if (data.exchange_type != null && data.exchange_type !== 'CROSSEX') return false;
-    if (pooledRow(data) || primaryAssetLimits(data).conflicts.length) return false;
-    if (data.price != null && (typeof data.price !== 'string' || !STRICT_NONNEG.test(data.price) || !new D(data.price).eq(1))) {
-      return false;
+    if (pooledRow(data)) return false;
+    const readDec = (field: string): Decimal | undefined | null => {
+      if (data[field] == null) return undefined;
+      if (typeof data[field] !== 'string' || !STRICT_DECIMAL.test(data[field])) return null;
+      return new D(data[field]);
+    };
+    const readNonNeg = (field: string): Decimal | undefined | null => {
+      if (data[field] == null) return undefined;
+      if (typeof data[field] !== 'string' || !STRICT_NONNEG.test(data[field])) return null;
+      return new D(data[field]);
+    };
+    const price = readNonNeg('price');
+    if (price === null || (price !== undefined && !price.eq(1))) return false;
+    for (const field of ['liability', 'borrowing_initial_margin', 'borrowing_maintenance_margin'] as const) {
+      const value = readNonNeg(field);
+      if (value === null || (value !== undefined && !value.isZero())) return false;
     }
-    if (typeof data.available_balance !== 'string' || !STRICT_NONNEG.test(data.available_balance)) return false;
-    const rawUsdtAvail = meta?.assets.get('CROSSEX/USDT')?.available;
-    if (!rawUsdtAvail && Object.keys(account.peerPositionsBySymbol ?? {}).length > 0) return false;
-    // Preserve other portfolio groups' reserved margin debit when checking raw WS USDT balance.
-    const debitOffset = rawUsdtAvail !== undefined ? D.max(0, new D(rawUsdtAvail).minus(account.available)) : new D(0);
-    const effectiveAvail = new D(data.available_balance).minus(debitOffset);
-    const need = new D(requiredMargin ?? 0);
+    const { conflicts, balanceLimit, equityLimit } = primaryAssetLimits(data);
+    if (conflicts.length) return false;
+    const avail = readNonNeg('available_balance');
+    if (!avail) return false;
+    // Preserve other portfolio groups' reserved margin debit and account ceiling when checking raw WS USDT balance.
+    const portfolioDebit = D.max(0, new D(meta.rawAvailable).minus(account.available));
+    const rawUsdtAvail = meta.assets.get('CROSSEX/USDT')?.available;
+    const availOffset = rawUsdtAvail !== undefined
+      ? D.max(portfolioDebit, new D(rawUsdtAvail).minus(account.available))
+      : portfolioDebit;
+    const need = new D(requiredMargin);
+    const effectiveAvail = avail.minus(availOffset);
     if (effectiveAvail.lte(0) || effectiveAvail.lt(need)) return false;
-    if (data.equity != null) {
-      if (typeof data.equity !== 'string' || !STRICT_DECIMAL.test(data.equity)) return false;
-      const equity = new D(data.equity);
-      if (equity.lte(0)) return false;
-      if (data.futures_initial_margin != null) {
-        if (typeof data.futures_initial_margin !== 'string' || !STRICT_NONNEG.test(data.futures_initial_margin)) return false;
-        const free = equity.minus(data.futures_initial_margin).minus(debitOffset);
-        if (free.lte(0) || free.lt(need)) return false;
-      }
-      if (data.futures_maintenance_margin != null) {
-        if (typeof data.futures_maintenance_margin !== 'string' || !STRICT_NONNEG.test(data.futures_maintenance_margin)) return false;
-        if (equity.lte(data.futures_maintenance_margin)) return false;
-      }
+    if (balanceLimit !== undefined) {
+      const effectiveBal = new D(balanceLimit).minus(availOffset);
+      if (effectiveBal.lte(0) || effectiveBal.lt(need)) return false;
     }
+    const eqRaw = readDec('equity');
+    if (eqRaw === null) return false;
+    const effectiveEquity = eqRaw ?? (equityLimit !== undefined ? new D(equityLimit) : undefined);
+    if (data.upnl != null && effectiveEquity === undefined) return false;
+    if (effectiveEquity !== undefined && effectiveEquity.lte(0)) return false;
+    const im = readNonNeg('futures_initial_margin');
+    const mm = readNonNeg('futures_maintenance_margin');
+    if (im === null || mm === null) return false;
+    if (im !== undefined && mm !== undefined && mm.gt(im)) return false;
+    const eqFloor = effectiveEquity ?? new D(meta.equityLimit);
+    if (eqFloor.lte(0)) return false;
+    const effectiveIm = im ?? new D(account.initialMargin);
+    const effectiveMm = mm ?? new D(meta.maintenanceFloor);
+    if (eqFloor.lte(effectiveMm)) return false;
+    const free = eqFloor.minus(effectiveIm).minus(portfolioDebit);
+    if (free.lte(0) || free.lt(need)) return false;
     return true;
   }
   if (typeof data.coin !== 'string') return false;
   if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
-  if (!meta?.singleUsdt) return false;
   return inspectAuxiliary(data, uid) === undefined;
+}
+
+function isHarmlessGenericCloseAssetPush(data: Record<string, unknown>, pair: PairConfig): boolean {
+  if (data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
+  if (hyperliquidSpreadNeedsFx(pair)) {
+    if (typeof data.coin !== 'string') return false;
+    if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
+  }
+  return true;
 }
 
 function isHarmlessSettledOrderEcho(
@@ -448,8 +483,9 @@ async function resolvePendingOrder(
           book.state.job?.status === 'running' && canExpedite() && now() >= liveCancelBy - 2000 && now() >= nextRefreshAt) {
         nextRefreshAt = now() + 1000;
         const extended = await opts.refreshCancelBy();
+        const maxUntil = book.state.job?.validUntil ?? Infinity;
         if (extended !== null && extended > liveCancelBy) {
-          liveCancelBy = Math.min(extended, hardDeadline);
+          liveCancelBy = Math.min(extended, hardDeadline, maxUntil);
         }
       }
       const deadline = currentDeadline();
@@ -754,6 +790,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const prePushes: Array<{ channel: string; data: Record<string, unknown>; at: number }> = [];
     let preLost = false;
     let preOverflow = false;
+    let preFlushed = false;
     let api: CrossExClient;
     let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
     let account: Account;
@@ -773,6 +810,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           };
           capturedLink.lost = () => { preLost = true; };
           detach = () => {
+            if (!preFlushed && (preOverflow || prePushes.length > 0)) capturedLink.version++;
             if (capturedLink.notify) capturedLink.notify = undefined;
             if (capturedLink.lost) capturedLink.lost = undefined;
           };
@@ -955,6 +993,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const mainRevoked = () => makerMode && [freshMarket.gate, freshMarket.short].some(q =>
       q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional && market.isBookCurrent?.(q) === false);
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
+    preFlushed = true;
     if (link && (preOverflow || prePushes.length > 0)) {
       const uid = book.state.binding?.uid;
       const pushNow = now();
@@ -965,7 +1004,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (channel === 'asset') {
           return opening
             ? !isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
-            : (data.attribute === 'ADL' || !cleanMakerFields(data));
+            : !isHarmlessGenericCloseAssetPush(data, pair);
         }
         if (channel === 'order') {
           return !isHarmlessSettledOrderEcho(data, job, uid, pushNow);
@@ -996,7 +1035,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
               ? isHarmlessGenericPositionPush(data, currentAccount, pair, ownedMap, uid, now())
               : opening
                 ? isHarmlessGenericAssetPush(data, currentAccount, pair, currentPricing.requiredMargin, uid)
-                : (data.attribute !== 'ADL' && cleanMakerFields(data));
+                : isHarmlessGenericCloseAssetPush(data, pair);
             if (!harmless) {
               reprice = true;
               wakePending();
@@ -1082,6 +1121,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           wakePending();
           return null;
         }
+        if (!completeOpenOrderList(nextAcc.openOrders)) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
         // 挂单已离场（成交或撤单）时不延长有效期也不抢发多余撤单，直接交给紧随其后的 lookup 读取终态。
         if (nextAcc.openOrders.length === 0) return null;
         if (!sameSymbolPositions(nextAcc, ownedMap) || nextAcc.positionVersion !== currentAccount.positionVersion) {
@@ -1089,14 +1133,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           wakePending();
           return null;
         }
-        if (!completeOpenOrderList(nextAcc.openOrders)) {
-          reprice = true;
-          wakePending();
-          return null;
-        }
         const own = nextAcc.openOrders.length === 1 ? nextAcc.openOrders[0]! : undefined;
         const sameOwn = Boolean(
-          own && book.evidence.pendingId && own.id === book.evidence.pendingId &&
+          own && cleanMakerReport(own) && book.evidence.pendingId && own.id === book.evidence.pendingId &&
           own.text === intentFirst.text && intentSymbol(own) === firstLeg.symbol && own.venue === firstLeg.venue &&
           own.side === intentFirst.side && own.tif === intentFirst.tif && own.reduceOnly === intentFirst.reduceOnly &&
           (own.orderType ?? 'LIMIT') === 'LIMIT' && new D(own.price).eq(intentFirst.price) &&
@@ -1123,6 +1162,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           wakePending();
           return null;
         }
+        if (market.isBookCurrent?.(freshMarket.gate) === false || market.isBookCurrent?.(freshMarket.short) === false) {
+          reprice = true;
+          wakePending();
+          return null;
+        }
         const nextSnap = link.prices.snapshot(plan);
         if (!nextSnap) return null;
         if (market.isBookCurrent?.(nextSnap.gate) === false || market.isBookCurrent?.(nextSnap.short) === false) {
@@ -1134,23 +1178,26 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         const nextLimit = makerLeg === 'A' ? nextPricing.gateLimit : nextPricing.shortLimit;
         if (nextPricing.errors.length || nextPricing.waitForSpread || !nextLimit ||
             !new D(nextLimit).eq(firstLimit) || nextPricing.next !== pricing.next ||
-            nextPricing.nextB !== pricing.nextB) {
+            nextPricing.nextB !== pricing.nextB || !nextPricing.requiredMargin ||
+            (pricing.requiredMargin && new D(nextPricing.requiredMargin).gt(pricing.requiredMargin))) {
           reprice = true;
           wakePending();
           return null;
         }
         try {
           runtime.priceRisk?.(nextPricing, nextSnap, cleanAcc);
+          runtime.checkL205BeforeOpen?.(plan, null, false);
         } catch {
           reprice = true;
           wakePending();
           return null;
         }
-        if (nextPricing.expiresAt <= liveCancelBy) return null;
+        const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
+        if (nextDeadline <= liveCancelBy) return null;
         currentAccount = cleanAcc;
         currentPricing = nextPricing;
-        liveCancelBy = nextPricing.expiresAt;
-        return nextPricing.expiresAt;
+        liveCancelBy = nextDeadline;
+        return nextDeadline;
       }
       : undefined;
     if (korea && closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) {

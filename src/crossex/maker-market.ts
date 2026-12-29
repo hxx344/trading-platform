@@ -2,7 +2,7 @@
 // 页面盘口和增量帧不进入此路径。
 import { isRecord } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
-import { needsBookSpec } from './book-spec.ts';
+import { needsBookSpec, sameSpec } from './book-spec.ts';
 import { bookDepth, InvalidOpenProtection, type Book, type Market, type MarketFeed, type Quote } from './market.ts';
 import { isLegacyKoruPair, legacyKoruSymbol, parseSymbolInfo, resolvePair, splitOpenPlan } from './pair.ts';
 import { freshHedgeQuote } from './pricing.ts';
@@ -14,9 +14,12 @@ const DEFAULT_SYMBOLS = ['GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_KORU_USDT', 'O
 export class MarketMoved extends Error {}
 
 function checkProtection(fresh: Quote, prior: Quote, expected: string) {
+  const specMismatch = (prior.bookSpec || fresh.bookSpec)
+    ? (!prior.bookSpec || !fresh.bookSpec || !sameSpec(prior.bookSpec, fresh.bookSpec))
+    : false;
   if (prior.error || (prior.capacityError && !prior.capacityUnavailable) || prior.symbol !== expected || fresh.symbol !== expected ||
       prior.venue !== fresh.venue || !prior.rule || JSON.stringify(prior.rule) !== JSON.stringify(fresh.rule) ||
-      prior.bookSpec?.value !== fresh.bookSpec?.value || prior.bookSpec?.decimalSize !== fresh.bookSpec?.decimalSize) {
+      specMismatch) {
     throw new InvalidOpenProtection('回退盘口与本轮保护数据不一致，请核对合约和开仓限制');
   }
 }
@@ -226,6 +229,9 @@ export function executionPrices(
       }
       checkProtection(refreshed.gate, protection.gate, pair.legA.symbol);
       checkProtection(refreshed.short, protection.short, pair.legB.symbol);
+      if (isBookCurrent?.(refreshed.gate) === false || isBookCurrent?.(refreshed.short) === false) {
+        throw new InvalidOpenProtection('主盘规格已撤销，请重新核对');
+      }
       protection = refreshed;
       return true;
     },

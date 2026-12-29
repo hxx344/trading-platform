@@ -598,8 +598,9 @@ const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
 const truncatedPositions = new WeakSet<readonly unknown[]>();
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
-  auditMaker: boolean; singleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
+  auditMaker: boolean; singleUsdt: boolean; genericSingleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
   assets: Map<string, AssetEvidence>;
+  rawAvailable: string;
   equityLimit: string; maintenanceFloor: string;
   positionUpdates: Partial<Record<LegacyVenue, number>>;
   positionsBySymbol: Record<string, [string, string]>;
@@ -1072,16 +1073,19 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
   budget?: { available?: string }) {
   const rows = new Map<string, AssetEvidence>();
   const assets = account.assets;
-  const pooled = !!budget && Array.isArray(assets) && assets.length <= 128 && assets.some(a => isRecord(a) && pooledRow(a));
+  const anyPooled = Array.isArray(assets) && assets.length <= 128 && assets.some(a => isRecord(a) && pooledRow(a));
+  const pooled = !!budget && anyPooled;
   let equityLimit = equity, maintenanceFloor = maintenance;
   const seen = new Set<string>(), conflicts: string[] = [], missing: string[] = [];
+  let genericSingleUsdt = false;
+  let primaryRow: Row | undefined;
   function result() {
     // Cap diagnostics only after inspecting every row, prioritising vetoes.
     const errors = [...conflicts, ...missing];
     const rest = errors.length > 6 ? '，另有 ' + (errors.length - 6) + ' 项异常' : '';
     const reason = (pooled ? '跨所保证金' : '单一 USDT') + ' 核验失败，accounts.assets ' + errors.slice(0, 6).join('，') + rest;
     const assetIssue = errors.length ? { reason, retryable: !conflicts.length } : undefined;
-    return { singleUsdt: !pooled && !assetIssue, assetIssue, assets: rows, equityLimit, maintenanceFloor };
+    return { singleUsdt: !pooled && !assetIssue, genericSingleUsdt, assetIssue, assets: rows, equityLimit, maintenanceFloor };
   }
 
   // A complete read, an order-list risk snapshot and the surviving leg of
@@ -1120,6 +1124,7 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
       seen.add(coin);
     }
     const primary = coin === 'USDT' || (coin == null && assets.length === 1);
+    if (primary) primaryRow = asset;
     const inactive = !primary && !pooledRow(asset);
     const issue = pooled && !inactive ? inspectPoolRow(asset, user) :
       primary ? inspectPrimary(asset, user, equity, initial, maintenance, tighten) : inspectAuxiliary(asset, user);
@@ -1145,6 +1150,16 @@ function inspectAccountAssets(account: Row, user: string, equity: string, initia
     tighten(conflicts.length ? '0' : free.toFixed());
   }
   if (!pooled && !seen.has('USDT')) missing.push('USDT 主行缺失');
+  genericSingleUsdt = (() => {
+    if (anyPooled || conflicts.length || missing.length || !primaryRow || !seen.has('USDT')) return false;
+    if (new AssetDecimal(equity).minus(initial).lte(0) || cmp(equity, maintenance) <= 0) return false;
+    if (primaryAssetLimits(primaryRow, equity).conflicts.length) return false;
+    if (primaryRow.available_balance != null) {
+      const av = usable(() => amount(primaryRow.available_balance));
+      if (av === undefined || cmp(av, '0') <= 0) return false;
+    }
+    return true;
+  })();
   if (!budget && assets.length > 1) conflicts.push('当前模式不使用多条资产记录');
   return result();
 }
@@ -1267,7 +1282,7 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
     }
   }
   const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker || collectLimits ? result : undefined);
-  makerBases.set(result, { ...assets, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
+  makerBases.set(result, { ...assets, rawAvailable: result.available, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
 }

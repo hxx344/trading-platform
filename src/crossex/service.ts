@@ -2343,7 +2343,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     return Boolean(p && !p.conflict && hasRebalanceRecoveryBudget());
   }
   function needsRecovery() {
-    return needsLegacyRecovery() || needsGenericPendingRecovery() || needsRebalanceRecovery();
+    return needsLegacyRecovery() || hasGenericPendingForDrain() || needsRebalanceRecovery();
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.

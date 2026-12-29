@@ -424,6 +424,16 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     await assert.rejects(arm('aster-no-cross-adl', true), /全仓/);
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
     contract.support_cross = 'true';
+    other.support_cross = 'false';
+    await assert.rejects(arm('aster-peer-isolated', true), /全仓/);
+    other.support_cross = 'true';
+    flags.beforeAdlAccount = async () => {
+      flags.isBookCurrent = q => q.symbol !== items[0].symbol && feed.isBookCurrent(q);
+    };
+    await assert.rejects(arm('aster-peer-revoked', true), /合约规则或风险档位缺失或过期/);
+    flags.beforeAdlAccount = null;
+    flags.isBookCurrent = q => feed.isBookCurrent(q);
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
     await arm('aster-activate-adl', true);
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, true);
     contract.max_limit_size = null;

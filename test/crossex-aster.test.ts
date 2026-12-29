@@ -128,6 +128,20 @@ test('Aster 首次缓存后迟到的目录收紧限额，ADL 不可复用旧上�
   assert.equal((await feed.readPair!(magma, true)).short.rule?.maxLimit, '8');
 });
 
+test('Bybit 单腿 ADL 收到双腿目录时及时撤销已收紧的 Aster 报价，不追加原生读取', async () => {
+  const { feed, contract, flags } = magmaFeed();
+  const initial = (await feed.readPair!(magma, true)).short;
+  contract.max_limit_size = '8';
+  let nativeReads = 0;
+  flags.beforeNative = async () => { nativeReads++; };
+  const single = await feed.readAdlPair!(magma, 'legA', false);
+  assert.ok(single.gate.rule);
+  assert.equal(single.short.rule, null);
+  assert.equal(nativeReads, 0);
+  assert.equal(feed.isBookCurrent!(initial), false);
+  assert.equal((await feed.readAdlPair!(magma, 'legB', false)).short.rule?.maxLimit, '8');
+});
+
 for (const tighten of ['目录', '风险档'] as const) test('只查 Bybit 的 ADL 缓存不能重签 Aster 已收紧的' + tighten, async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
   const { feed, contract, tier, flags } = magmaFeed();

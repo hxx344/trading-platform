@@ -1257,8 +1257,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         for (const quotes of markets) {
           for (const [leg, q] of [[pair.legA, quotes?.gate], [pair.legB, quotes?.short]] as const) {
-            if (leg.venue === 'ASTER' && (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false)) {
-              throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+            if (leg.venue === 'ASTER') {
+              if (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false) {
+                throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+              }
+            } else if (adlConfig?.adl === true && (!q?.rule || q.symbol !== leg.symbol || q.venue !== leg.venue ||
+                q.halted || q.error || !(q.ruleAt <= now() + 1000 && now() - q.ruleAt < 30_000) || market.isBookCurrent?.(q) === false)) {
+              throw conflict('合约规则或风险档位缺失或过期');
             }
           }
         }

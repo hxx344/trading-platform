@@ -814,6 +814,10 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl, undefined, false);
       const trading = isTradingVenue(target.venue) || (needBothMarks && isTradingVenue(other.venue));
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl, undefined, false) : Promise.resolve(null);
+      // 单腿只减也收到了双腿目录和风险档，立即观察对侧的撤销证据，不请求对侧盘口或签发规则。
+      if (!needBothMarks && trading && (other.venue === 'ASTER' || other.venue === 'HYPERLIQUID')) {
+        observedRule(other.symbol, other.venue, contracts, risks);
+      }
       const isKorea = koreaPair(pair) || pair.id === 'exdiv';
       const emptyOther = (): Quote => ({
         venue: other.venue, symbol: other.symbol, quoteCoin: parseSymbolInfo(other.symbol)?.quote ?? 'USDT',

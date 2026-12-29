@@ -168,6 +168,7 @@ test('工作台长窗口价格、价差按同一点取样，间断不接线且�
   assert.equal(extendOpenSeries(gap, point(22000), false), gap);
   assert.deepEqual(extendOpenSeries(gap, point(32000), false), [{ time: 15000 }, point(32000)]);
   assert.deepEqual(extendOpenSeries(rows, point(45000), true), [point(15000), { time: 30000 }, point(45000)]);
+  assert.deepEqual(extendOpenSeries(rows, point(915000), false), [point(15000), { time: 900000 }, point(915000)]);
   const day = Array.from({ length: 5760 }, (_, i) => point(i * 15000));
   const next = extendOpenSeries(day, point(86400000), false);
   assert.equal(next.length, 5760);

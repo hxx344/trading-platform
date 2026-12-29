@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
+import { currentSpread, workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
@@ -266,7 +266,7 @@ test('组合列表按任务终态和精确归属分组，历史保留原行，�
 });
 
 test('CrossEx 收藏组合只有空闲且空仓才可移除，过期或无时刻的价差不可用', () => {
-  const row = { ownedA: '0', ownedB: '0', reservedUsd: '0', spreadBps: '0', at: 20000 };
+  const row = { pair: PAIR_PRESETS[0], ownedA: '0', ownedB: '0', reservedUsd: '0', spreadBps: '0', at: 20000 };
   assert.equal(portfolioOccupied(row), false);
   assert.equal(portfolioOccupied({ ...row, job: { status: 'stopped' } }), false);
   for (const patch of [{ ownedA: '0.00001' }, { ownedB: '-5' }, { reservedUsd: '1' }, { adl: true }, { rebalance: true },
@@ -455,6 +455,17 @@ test('工作台区分当前持仓与已完成任务，过期、共享或切组�
   assert.equal(item.job, null);
   assert.equal(view().status, '两腿已配平');
   assert.equal(view().funding, '3.0966');
+  row.pnlUsd = '-0.74';
+  const adjusted = view({ ...state, pnlCalibrations: { [a]: { status: 'adjusted', entryPrice: '3', unrealizedPnl: '2.65' } } });
+  assert.equal(adjusted.pnl, '0.67');
+  assert.equal(adjusted.pnlNote, '已校准');
+  assert.equal(adjusted.legs[0].pnlNote, '已校准');
+  const raw = view({ ...state, pnlCalibrations: { [a]: { status: 'unavailable' } } });
+  assert.equal(raw.pnl, '-0.74');
+  assert.equal(raw.pnlNote, '校准不可用');
+  const partial = view({ ...state, account: { ...account, positionDetailsBySymbol: {} } });
+  assert.equal(partial.pnl, '-0.74');
+  assert.equal(partial.pnlNote, '组合记录');
   assert.deepEqual(view().legs.map(l => [l.notional, l.pnl]), [['580.1', '1.24'], ['579.95', '-1.98']]);
   for (const stale of [view(state, account.at + 6000), view({ ...state, activePair: PAIR_PRESETS[1] }),
     view({ ...state, ownedPair: PAIR_PRESETS[1] }),
@@ -465,4 +476,38 @@ test('工作台区分当前持仓与已完成任务，过期、共享或切组�
     assert.equal(stale.legs[0].pnl, null);
     assert.equal(stale.legs[0].notional, null);
   }
+});
+
+test('工作台数量配比按实仓精确核对，名义组合偏离、缺少或错组指标不宣称已配平', () => {
+  const status = (pair, metrics) => {
+    const owned = { [pair.legA.symbol]: '-10', [pair.legB.symbol]: '15' };
+    const row = { pair, key: pairKey(pair), ownedA: '-10', ownedB: '15', reservedUsd: '0' };
+    const state = { activePair: pair, account: { at: 100, positionsBySymbol: owned }, ownedBySymbol: owned, owned: {},
+      market: { gate: {}, short: {} }, rebalance: { metrics } };
+    return workbenchPosition(state, portfolioLists([row]).current[0], 100, false).status;
+  };
+  const pair = PAIR_PRESETS[2];
+  const metrics = { pair, ready: true, needsRebalance: true, legAQty: '-10', legBQty: '15' };
+  assert.equal(status(pair, metrics), '配比偏离');
+  assert.equal(status(pair, null), '双腿持仓');
+  assert.equal(status(pair, { ...metrics, ready: false }), '双腿持仓');
+  assert.equal(status(pair, { ...metrics, pair: PAIR_PRESETS[3] }), '双腿持仓');
+  assert.equal(status(pair, { ...metrics, legAQty: '-11' }), '双腿持仓');
+  assert.equal(status({ ...pair, ratioMode: 'qty' }), '数量配比偏离');
+  assert.equal(status({ ...pair, ratioMode: 'qty', ratio: '1.5' }), '两腿已配平');
+});
+
+test('工作台列表与行情图统一排除异标的及非等量比率，保留每个 PEPE 同单位价差', () => {
+  const left = { venue: 'GATE', symbol: 'GATE_FUTURE_BTC_USDT', side: 'LONG' };
+  const right = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' };
+  const row = pair => ({ at: 5000, spreadBps: '17.33', pair });
+  for (const pair of [{ legA: left, legB: right, ratioMode: 'qty', ratio: '1' }, { ...PAIR_PRESETS[0], ratio: '2' }]) {
+    assert.equal(portfolioQuote(row(pair), 5000), 'missing');
+    assert.equal(currentSpread(row(pair), 5000, false), null);
+  }
+  const pepe = { legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' }, ratioMode: 'qty', ratio: '1000' };
+  assert.equal(portfolioQuote(row(pepe), 5000), 'fresh');
+  assert.equal(currentSpread(row(pepe), 5000, false), '17.33');
+  assert.equal(currentSpread(row(pepe), 11000, false), null);
 });

@@ -142,7 +142,7 @@ export const CrossExSpreadChart = memo(function CrossExSpreadChart({ pair, a, b,
     const point = next.rows.at(-1);
     if (history && point?.open != null && next.rows !== trailRef.current.rows) {
       const gap = next.rows.length > 1 && next.rows.at(-2)?.open == null;
-      setLongRows(rows => extendOpenSeries(rows, point, gap || !!(rows.length && point.time - rows.at(-1)!.time > LIVE_WINDOW)));
+      setLongRows(rows => extendOpenSeries(rows, point, gap));
     }
     seenRef.current = { seenA: next.seenA, seenB: next.seenB };
     setTrail(previous => {

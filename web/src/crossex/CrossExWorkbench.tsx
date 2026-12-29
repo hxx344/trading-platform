@@ -86,7 +86,7 @@ function Instrument({ state, item, vm, setChartHost, onRisk, onEarnings, onTrade
   const { pair } = row;
   const unavailable = vm.unavailable || vm.switchingShort;
   const fresh = !unavailable && currentTaskAccount(state, vm.now);
-  const { legs, status, funding, confirmed } = workbenchPosition(state, item, vm.now, unavailable);
+  const { legs, status, funding, confirmed, pnl, pnlNote } = workbenchPosition(state, item, vm.now, unavailable);
   const same = baseCoinOf(pair.legA.symbol) === baseCoinOf(pair.legB.symbol);
   return <section className="cxw-instrument" aria-label="组合行情与持仓">
     <div className="cxw-line cxw-title">
@@ -99,8 +99,8 @@ function Instrument({ state, item, vm, setChartHost, onRisk, onEarnings, onTrade
     <div className="cxw-market" ref={setChartHost}>
       <div className="cxw-metric cxw-placeholder"><span>开仓价差</span><strong>—</strong></div>
       <div className="cxw-metric cxw-notional"><span>持仓名义 (USD)</span><strong>{fresh ? amount(row.exposureUsd) : '—'}</strong></div>
-      <div className="cxw-metric cxw-pnl"><span>浮动盈亏 (USD)</span>
-        <strong className={fresh ? tone(row.pnlUsd) : ''}>{fresh ? signed(row.pnlUsd) : '—'}</strong></div>
+      <div className="cxw-metric cxw-pnl"><span>浮动盈亏 (USD){pnlNote && ' · ' + pnlNote}</span>
+        <strong className={tone(pnl)}>{signed(pnl)}</strong></div>
       <div className="cxw-wait muted">等待所选组合的行情与持仓…</div>
     </div>
     <div className="cxw-positions">
@@ -109,14 +109,14 @@ function Instrument({ state, item, vm, setChartHost, onRisk, onEarnings, onTrade
       </div>
       <table aria-label="双腿持仓">
         <thead><tr><th>交易所</th><th>方向</th><th>数量{same && ' (' + baseCoinOf(pair.legA.symbol) + ')'}</th><th>名义 (USD)</th><th>浮盈 (USD)</th></tr></thead>
-        <tbody>{legs.map(({ leg, qty, shared, notional, pnl }) => <tr key={leg.symbol}>
+        <tbody>{legs.map(({ leg, qty, shared, notional, pnl, pnlNote }) => <tr key={leg.symbol}>
           <th scope="row"><Exchange venue={leg.venue} />{shared && <small>共享</small>}</th>
           <td><Direction leg={leg} /></td><td>{signed(qty, 18)}{!same && ' ' + baseCoinOf(leg.symbol)}</td>
-          <td>{amount(notional)}</td><td className={tone(pnl)}>{signed(pnl)}</td>
+          <td>{amount(notional)}</td><td className={tone(pnl)}>{signed(pnl)}{pnlNote && <small> · {pnlNote}</small>}</td>
         </tr>)}</tbody>
       </table>
       <div className="cxw-line cxw-balance">
-        <span className={!confirmed ? 'cx-warn' : status === '两腿已配平' ? 'cx-up' : ''}>
+        <span className={!confirmed || status.endsWith('偏离') ? 'cx-warn' : status === '两腿已配平' ? 'cx-up' : ''}>
           {status === '两腿已配平' && <Check size={17} aria-hidden="true" />}{status}</span>
         <button type="button" onClick={onEarnings} title="查看组合收益、开仓均价与实际价差">
           资金费净额 <b className={tone(funding)}>{signed(funding, 4)} USD</b></button>

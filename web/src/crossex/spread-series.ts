@@ -77,6 +77,8 @@ export function extendOpenSeries(rows: SpreadPoint[], point: SpreadPoint, interr
   const bin = (time: number) => Math.floor(time / 15_000);
   const last = rows.at(-1);
   if (last && point.time <= last.time) return rows;
+  // 短窗口恰好清空时，无法从上一格读取断点。
+  if (last && point.time - last.time >= LIVE_WINDOW) interrupted = true;
   if (last && bin(last.time) === bin(point.time)) {
     if (!interrupted || last.open == null) return rows;
     return [...rows.slice(0, -1), { time: last.time }];

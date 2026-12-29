@@ -1310,6 +1310,28 @@ test('共享仓第九张只减核零刚提交就收到同号成交，批尾和�
   assert.deepEqual(f.positions, { [hit]: '30', [x]: '-20', [y]: '-10' });
 });
 
+test('先停止再收到旧单迟到成交，新挂单按原号恢复为零也不得解除旧单待核', async t => {
+  const { f, runtime, book } = await closingRepriceFixture(t, 2, false);
+  await executePairBatch(runtime);
+  await runtime.pause(500);
+  const first = f.orders[0]!;
+  f.flags.onPlace = o => {
+    Object.assign(o, { status: 'OPEN', terminal: false });
+    book.update(s => { s.job!.stopRequested = true; s.job!.status = 'stopped'; delete s.job!.autoResume; });
+    checkLateMakerClosePush(book, { user_id: uid, text: first.text, qty: '1' }, true, runtime.now());
+    runtime.stopMaker?.();
+    f.flags.hidden = true;
+  };
+  await executePairBatch(runtime);
+  assert.equal(book.state.job!.pending?.text, f.orders[1]!.text);
+  f.flags.hidden = false;
+  await reconcileGenericPending(runtime);
+  assert.equal(book.state.job!.pending, null);
+  assert.equal(book.state.job!.status, 'review');
+  assert.equal(book.state.closeReview, first.text);
+  assert.equal(f.orders.length, 2);
+});
+
 test('单批只减平仓的原号明确触价拒单不会按正常撤单重挂或自动恢复', async t => {
   const { f, runtime, book } = await closingRepriceFixture(t, 1, true);
   f.flags.onPlace = o => { Object.assign(o, { status: 'REJECT', makerZero: 'touch' }); };

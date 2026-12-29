@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { isIncrementalOrder, isMakerMode, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
+import { isIncrementalOrder, isMakerMode, makerBatch, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
@@ -153,7 +153,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let unsaved: PendingEvidence | undefined;
   let unsavedIoc: PendingEvidence | undefined;
   let unsavedRebalance: PendingEvidence | undefined;
-  const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance);
+  let unsavedCloseReview: string | undefined;
+  const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance || unsavedCloseReview);
   let closed = false;
   let commits = 0;
   let managedDb: ManagedSqlite | null = null;
@@ -161,6 +162,19 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let stmts: PreparedStatements | null = null;
   const primary = id === 'primary';
   const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
+  const closeMarker = () => marker(JSON.stringify(['maker-close', state.bindingVersion, id, state.job?.id]));
+  // Only the generated order reference is stored. A missing or partial reference
+  // still fences the entire job if the database or the lookup failed.
+  function holdCloseReview(text = 'cx-m-') {
+    if (closed || !state.job || unsavedCloseReview) return;
+    const firstBlock = !blocked();
+    unsavedCloseReview = text;
+    try {
+      assertWriter();
+      writeFileSync(closeMarker(), text, { flag: 'wx', mode: 0o600, flush: true });
+    } catch { /* The runtime stays blocked even if neither write succeeded. */ }
+    if (firstBlock) onBlock?.();
+  }
   const stopMarker = () => marker(JSON.stringify(['portfolio-stop', state.bindingVersion, id]));
   function holdPortfolioStop() {
     try {
@@ -230,6 +244,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
         CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_executions_jobId ON executions(jobId);
+        CREATE INDEX IF NOT EXISTS idx_executions_maker_id ON executions(jobId, json_extract(payload,'$.id'))
+          WHERE text GLOB 'cx-m-*';
         CREATE TRIGGER IF NOT EXISTS portfolio_writer_guard BEFORE UPDATE ON ledger
         WHEN json_type(OLD.payload, '$._portfolio') IS NOT NULL AND
           (json_type(NEW.payload, '$.binding') IS NOT 'null' OR json_type(NEW.payload, '$._portfolio') IS NOT NULL) AND
@@ -379,13 +395,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const prior = row.state.closeReview;
       if (job && prior?.startsWith('cx-m-')) {
         delete job.autoResume;
-        if (job.status === 'stopped' && !row.state.inBatch && !job.pending && !job.ioc) {
-          delete row.state.closeReview;
-        } else {
-          job.status = 'review';
-          job.nextAt = null;
-          job.message = '平仓原号 ' + prior + ' 的迟到推送与核零记录冲突，请人工核对原单及持仓后停止或交接';
-        }
+        job.status = 'review';
+        job.nextAt = null;
+        job.message = prior === 'cx-m-'
+          ? '平仓原号核对中断，请人工核对本任务全部挂单及持仓后停止或交接'
+          : '平仓原号 ' + prior + ' 的迟到推送与核零记录冲突，请人工核对原单及持仓后停止或交接';
       }
       if (job?.singleCloseRepriceUntil !== undefined &&
           (job.status !== 'running' || job.stopRequested || row.state.bindingVersion !== before.bindingVersion)) {
@@ -549,12 +563,17 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   function recover(change: (draft: Ledger) => void) {
     const adlStop = adlMarker();
+    const closeStop = unsavedCloseReview && closeMarker();
     const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text,
       unsavedRebalance && state.rebalance?.pending?.intent.text];
     commit(draft => {
       if (unsaved) Object.assign(draft, unsaved);
       if (unsavedIoc) draft.iocEvidence = unsavedIoc;
       if (unsavedRebalance) applyRebalanceEvidence(draft, unsavedRebalance);
+      if (unsavedCloseReview) {
+        draft.closeReview = unsavedCloseReview;
+        draft.job!.updatedAt = now();
+      }
       change(draft);
     });
     for (const text of texts) if (text) {
@@ -563,6 +582,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (adlStop && !state.adl?.arm) {
       try { unlinkSync(adlStop); } catch { /* Only this grant is fenced. */ }
     }
+    if (closeStop) {
+      try { unlinkSync(closeStop); } catch { /* A surviving marker keeps the job in review. */ }
+    }
+    unsavedCloseReview = undefined;
     unsaved = undefined;
     unsavedIoc = undefined;
     unsavedRebalance = undefined;
@@ -612,6 +635,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
       if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
+      if (state.job?.plan.action === 'close' && state.job.plan.mode === 'maker') {
+        const path = closeMarker();
+        const file = lstatSync(path, { throwIfNoEntry: false });
+        if (file) {
+          const text = file.isFile() && file.size <= 64 ? readFileSync(path, 'utf8') : '';
+          unsavedCloseReview = makerBatch(text, 'POC')?.prefix === 'cx' ? text : 'cx-m-';
+          recover(() => {});
+        }
+      }
       if (lstatSync(stopMarker(), { throwIfNoEntry: false })) {
         update(draft => applyPortfolioStop(draft, now(), primary));
         clearPortfolioStop();
@@ -762,7 +794,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
-    saveEvidence, recover, rejectAccepted, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
+    saveEvidence, recover, rejectAccepted, holdCloseReview, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
     replay, status, decision, refuse, update, close,
   };
 }

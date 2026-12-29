@@ -687,7 +687,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
 // Delayed position snapshots can be empty immediately after a fill. A regular reconciliation
 // never erases ownership. Only an explicit handoff with two independent, flat reads may do so.
 export async function verifyHandoff({ book, now, client, pause }: Runtime) {
-  const { job, owned, ownedBySymbol, binding } = book.state;
+  const { job, owned, ownedBySymbol, binding, closeReview } = book.state;
   if (!job || job.pending || job.ioc || book.state.rebalance?.pending || job.status === 'running' || isFlat(owned, ownedBySymbol)) throw conflict('请先停止计划并查清全部在途委托');
   const api = client();
   const flatRead = async () => {
@@ -704,6 +704,8 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   const second = await flatRead();
   if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
   return (s: Ledger) => {
+    if (s.closeReview !== closeReview) throw conflict('核实期间委托或账本已变化，请重新核对');
+    delete s.closeReview;
     s.inBatch = false;
     s.owned = flat();
     s.ownedBySymbol = {};

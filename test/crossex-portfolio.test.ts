@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createL205Arbiter, normalizeL205AccountKey, type L205ExecutorQuota } from '../src/service/l205-arbiter.ts';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey, parseSymbolInfo } from '../src/crossex/pair.ts';
@@ -217,21 +217,27 @@ test('只减平仓在启动或继续时确认持续追价，单批不授予自�
   }
 });
 
+async function restingClose(t: TestContext, single: boolean) {
+  const f = await fixture(t);
+  await f.launch(btc);
+  await f.svc.tick();
+  let push!: PrivatePush;
+  f.flags.openMaker = async notify => {
+    push = notify;
+    return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
+      prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
+  };
+  f.flags.resting = o => push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
+  const { previewId } = await f.svc.preview({ ...plan(btc, 'close'), mode: 'maker', slice: single ? '10' : '2' }, 'mock');
+  const portfolioKey = pairKey(btc);
+  const { jobId } = await f.command('start', { previewId, portfolioKey, mode: 'maker', continuousReprice: true });
+  const emit: PrivatePush = (...args) => push(...args);
+  return { f, push: emit, jobId, portfolioKey };
+}
+
 test('只减核零后原号迟到成交或身份冲突阻止按滞后仓位重挂，保留新单撤查和人工交接', async t => {
   for (const single of [true, false]) for (const timing of ['idle', 'active', 'disputed'] as const) {
-    const f = await fixture(t);
-    await f.launch(btc);
-    await f.svc.tick();
-    let push!: PrivatePush;
-    f.flags.openMaker = async notify => {
-      push = notify;
-      return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
-        prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
-    };
-    f.flags.resting = o => push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
-    const { previewId } = await f.svc.preview({ ...plan(btc, 'close'), mode: 'maker', slice: single ? '10' : '2' }, 'mock');
-    const portfolioKey = pairKey(btc);
-    const { jobId } = await f.command('start', { previewId, portfolioKey, mode: 'maker', continuousReprice: true });
+    const { f, push, jobId, portfolioKey } = await restingClose(t, single);
     const n = timing === 'disputed' ? 9 : 24;
     for (let i = 1; i <= n; i++) {
       await f.svc.tick();
@@ -276,6 +282,58 @@ test('只减核零后原号迟到成交或身份冲突阻止按滞后仓位重�
     assert.equal(f.orders.length, count);
     assert.ok(f.orders.slice(2).every(o => o.status === 'CANCELLED' && o.filled === '0'));
     await f.command('control', { action: 'stop', jobId, portfolioKey });
+    assert.equal((await f.state(btc)).job!.status, 'stopped');
+  }
+});
+
+test('停机排空后仍保留上一张核零原单的迟到反证，只能核清后人工停止', async t => {
+  const { f, push, jobId, portfolioKey } = await restingClose(t, false);
+  await f.svc.tick();
+  const first = f.orders[2]!;
+  f.a.at += 500;
+  f.flags.resting = () => {
+    push('usertrades', { user_id: f.a.uid, text: first.text, qty: '1' }, f.a.at);
+    f.svc.beginStop();
+  };
+  await f.svc.tick();
+  assert.equal(f.orders.at(-1)!.status, 'CANCELLED');
+  f.restart();
+  const j = (await f.state(btc)).job!;
+  assert.equal(j.status, 'review', j.message);
+  assert.ok(j.message.includes(first.text));
+  assert.equal(j.autoResume, undefined);
+  assert.equal(f.orders.length, 4);
+  await f.command('control', { action: 'stop', jobId, portfolioKey });
+  assert.equal((await f.state(btc)).job!.status, 'stopped');
+});
+
+test('迟到成交与核零冲突写库失败，同进程恢复或直接重启均拦截，双读空仓后可人工交接', async t => {
+  for (const mode of ['recover', 'restart', 'partial'] as const) {
+    const { f, push } = await restingClose(t, false);
+    await f.svc.tick();
+    const o = f.orders[2]!;
+    const lock = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      push('usertrades', { user_id: f.a.uid, text: o.text, qty: '1' }, f.a.at);
+    } finally { lock.close(); }
+    const markers = () => readdirSync(f.dir).filter(name => name.endsWith('.hold'));
+    assert.equal(markers().length, 1);
+    if (mode === 'partial') truncateSync(join(f.dir, markers()[0]!));
+    if (mode === 'recover') await f.svc.tick();
+    f.restart();
+    assert.equal(markers().length, 0);
+    f.a.at += 12000;
+    await f.svc.tick();
+    const j = (await f.state(btc)).job!;
+    assert.equal(j.status, 'review', j.message);
+    assert.ok(j.message.includes(mode === 'partial' ? '全部挂单' : o.text), j.message);
+    assert.equal(j.autoResume, undefined);
+    assert.equal(f.orders.length, 3);
+    await assert.rejects(f.manage('handoff-flat'));
+    assert.equal((await f.state(btc)).job!.status, 'review');
+    f.a.positionsBySymbol = {};
+    await f.manage('handoff-flat');
     assert.equal((await f.state(btc)).job!.status, 'stopped');
   }
 });

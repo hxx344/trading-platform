@@ -107,11 +107,16 @@ export function checkLateMakerClosePush(book: Book, row: Record<string, unknown>
   const watch = { uid: binding.uid, intent: prior, orderId: prior.id, record() {} };
   const result = classify(watch, [{ row, trade }]);
   if (!result.conflict && !result.seen.some(o => o.positive)) return false;
-  book.update(s => {
-    s.closeReview = prior.text;
-    s.job!.updatedAt = now;
-    logCheck(s.job!, now, '平仓原号 ' + prior.text + ' 的迟到推送与核零记录冲突', '已停止自动恢复，请核对原单及持仓');
-  });
+  try {
+    book.update(s => {
+      s.closeReview = prior.text;
+      s.job!.updatedAt = now;
+      logCheck(s.job!, now, '平仓原号 ' + prior.text + ' 的迟到推送与核零记录冲突', '已停止自动恢复，请核对原单及持仓');
+    });
+  } catch (error) {
+    book.holdCloseReview(prior.text);
+    throw error;
+  }
   return true;
 }
 

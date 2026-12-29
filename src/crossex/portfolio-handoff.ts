@@ -185,6 +185,7 @@ export async function verifyPortfolioHandoff(input: {
       s.owned = flat();
       s.ownedBySymbol = {};
       s.inBatch = false;
+      delete s.closeReview;
       s.job!.pendingHedge = null;
       delete s.reservation;
       delete s.dividendPosition;

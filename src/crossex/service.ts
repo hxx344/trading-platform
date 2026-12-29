@@ -505,7 +505,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
           try {
             if (checkLateMakerClosePush(book, row, channel === 'usertrades', now())) runtime.stopMaker?.();
-          } catch { halted = true; runtime.stopMaker?.(); }
+          } catch { halted = true; book.holdCloseReview(); runtime.stopMaker?.(); }
         }
         if (restore && (channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
             book.state.job?.id === job!.id) {
@@ -1445,7 +1445,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const account = await client().account();
           assertNotPreempted();
           const cur = book.state;
-          if (cur.job?.id !== job.id || cur.job.status !== 'review' || cur.inBatch || cur.job.pending || cur.job.ioc || cur.rebalance?.pending) {
+          if (cur.job?.id !== job.id || cur.job.status !== 'review' || cur.closeReview !== s.closeReview ||
+              cur.inBatch || cur.job.pending || cur.job.ioc || cur.rebalance?.pending) {
             throw conflict('任务已变化，请刷新');
           }
           requireOwned(cur, account, now());
@@ -1477,6 +1478,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const receipt = accept({ message, jobId: job.id }, draft => {
           if (!resume) disarmAdl(draft, '任务已暂停或停止，请人工核查 ADL');
           if (action === 'stop') {
+            if (genericReviewStop && status === 'stopped') delete draft.closeReview;
             draft.job!.stopRequested = true;
             if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
           }

@@ -157,8 +157,9 @@ function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fres
   </tr>;
 }
 
-export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired }: {
+export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired, carryRef }: {
   state: State; portfolio: PortfolioView; currentPairs: PortfolioItem[]; vm: CrossExVM; onExpired: () => void;
+  carryRef?: (node: HTMLDivElement | null) => void;
 }) {
   const [settings, setSettings] = useState(false);
   const [search, setSearch] = useState('');
@@ -240,5 +241,6 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
     {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
       ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
       : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
+    {carryRef && <div ref={carryRef} />}
   </section>;
 }

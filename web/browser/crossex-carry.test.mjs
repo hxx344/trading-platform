@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
+import { perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
+import { launchBrowser, openPage, viewport } from './fixture.mjs';
+import { layout, tradingSite } from './crossex-fixture.mjs';
+
+const history = { base: 'EQUITY:KORU', longKey: 'gate:KORU_USDT', shortKey: 'binance:KORUUSDT' };
+
+function fundingReport(stale) {
+  const generatedAt = Date.now(), to = generatedAt - (stale ? 86_400_000 : 10_000);
+  const from = to - 32 * 86_400_000;
+  function leg(key, hours, rate) {
+    const [exchange, symbol] = key.split(':');
+    const identity = perpetualPriceIdentity({ exchange, symbol, base: history.base, quoteCurrency: 'USDT',
+      contractUnit: '每股', collateralCurrency: exchange === 'binance' ? 'USDT' : undefined });
+    const interval = hours * 3_600_000, records = [];
+    for (let time = Math.ceil(from / interval) * interval; time <= to; time += interval) records.push({ time, rate });
+    const anchor = records.at(-1).time + interval;
+    return { key, exchange, symbol, identity, status: 'ready', error: '', fetchedAt: to, coverage: { from, to },
+      schedule: { interval, anchor }, records, backfillComplete: true, freshUntil: anchor + 60_000 };
+  }
+  return { schemaVersion: 1, generatedAt, legs: {
+    [history.longKey]: leg(history.longKey, 8, 0.0001), [history.shortKey]: leg(history.shortKey, 4, 0.00015),
+  } };
+}
+
+test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深度不足或历史过期撤下天数', async t => {
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'carry-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const pair = legacyKoruPair('BINANCE'), calls = [];
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.activePair = pair;
+    s.portfolio.pairs = [{ pair, key: pairKey(pair), saved: true, revision: 1, ownedA: '0', ownedB: '0',
+      job: null, pending: false, residual: false, adl: false, rebalance: false, exposureUsd: '0', reservedUsd: '0',
+      pnlUsd: '0', spreadBps: null, at: null, notice: null }];
+    s.account.assetPrices = { USDT: '1' };
+    s.feeSamples = { bindingVersion: s.bindingVersion, entries: [pair.legA, pair.legB].map(({ symbol }) =>
+      ({ symbol, role: 'taker', coin: 'USDT', bps: '2', at: s.now - 60_000 })) };
+    for (const q of [s.market.gate, s.market.short]) Object.assign(q, {
+      bid: '99.99', ask: '100.01', mark: '100', bids: [['99.99', '1000']], asks: [['100.01', '1000']],
+    });
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/monitor/perpetual/funding-history', route => {
+    calls.push(route.request().postDataJSON());
+    if (calls.length === 2) return route.fulfill({ status: 503, json: { message: '采集暂不可用' } });
+    if (calls.length === 5) return route.fulfill({ status: 409, json: { message: '合约身份已变化' } });
+    return route.fulfill({ json: fundingReport(calls.length === 4) });
+  });
+
+  await page.goto(site.origin + '/#/crossex/detail');
+  await page.getByRole('button', { name: '组合收益', exact: true }).click();
+  await page.locator('.cx-earnings').getByText('已空仓', { exact: true }).waitFor();
+  const panel = page.locator('.cx-portfolio details.cx-carry');
+  await panel.waitFor();
+  assert.equal(calls.length, 0);
+  await panel.locator('summary').click();
+  await panel.locator('.cx-carry-stats').getByText('+1.8%', { exact: true }).waitFor();
+  assert.deepEqual(calls, [{ pairs: [history] }]);
+  // 两腿各 1000 USD，四笔费用 0.8 加盘口损耗 0.4，日均净收 1000 × (6 × 0.015% − 3 × 0.01%)。
+  const qty = panel.getByLabel('A 腿数量 · KORU');
+  const days = panel.locator('output');
+  await qty.fill('10');
+  await days.filter({ hasText: '约 2.00 天' }).waitFor();
+  await layout(page, '1280-carry');
+  await qty.fill('1001');
+  await panel.getByText(/双向深度不足/).waitFor();
+  assert.equal(await days.count(), 0);
+  await qty.fill('10');
+  await days.waitFor();
+  const refresh = panel.getByRole('button', { name: '刷新历史' });
+  await refresh.click();
+  await panel.getByText(/采集暂不可用.*历史已过期/).waitFor();
+  assert.equal(await days.count(), 0);
+  assert.equal(await panel.locator('.svg-plot').count(), 1);
+  await refresh.click();
+  await qty.fill('10');
+  await days.filter({ hasText: '约 2.00 天' }).waitFor();
+  await refresh.click();
+  await panel.getByText(/历史已过期/).waitFor();
+  assert.equal(await days.count(), 0);
+  await refresh.click();
+  await panel.getByText(/合约身份已变化/).waitFor();
+  assert.equal(await panel.locator('.svg-plot').count(), 0);
+  assert.equal(calls.length, 5);
+  assert.equal(orders.length, 0);
+});

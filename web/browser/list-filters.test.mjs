@@ -43,30 +43,35 @@ for (const size of [viewport, mobile]) {
     };
     await hash(page, '/status');
     await search.waitFor({ state: 'detached' });
-    await hash(page, '/monitor');
+    await hash(page, '/perpetual');
     await restored();
     await page.reload();
     await restored();
     await checkLayout(page, 'spread');
 
+    // 旧书签 ?monitor=perpetual&symbol=BTC#/monitor 无痕重定向到 #/perpetual 并保留 symbol 覆盖。
     await page.goto(new URL('/?monitor=perpetual&symbol=BTC#/monitor', home).href);
+    assert.equal(new URL(page.url()).hash, '#/perpetual');
+    assert.equal(new URL(page.url()).searchParams.has('monitor'), false);
     assert.equal(await search.inputValue(), 'BTC');
     assert.equal(await quotes.getAttribute('aria-pressed'), 'false');
     assert.equal(await spread.inputValue(), '0');
     await hash(page, '/status');
     await search.waitFor({ state: 'detached' });
-    await hash(page, '/monitor');
+    await hash(page, '/perpetual');
     await restored();
     assert.equal(new URL(page.url()).searchParams.has('symbol'), false);
 
-    // 工作区按钮走 pushState，切换后不应把临时标的或方向带回发现机会。
-    const linked = new URL('/?monitor=perpetual&symbol=BTC&longExchange=bybit&shortExchange=binance#/monitor', home);
-    await page.goto(linked.href);
+    // 工作区按钮走 pushState，切换后不应把临时标的或方向带回发现机会；且不写 monitor=perpetual 避免切回 #/monitor 弹回。
+    const legacyLinked = new URL('/?monitor=perpetual&symbol=BTC&longExchange=bybit&shortExchange=binance#/monitor', home);
+    const linked = new URL('/?symbol=BTC&longExchange=bybit&shortExchange=binance#/perpetual', home);
+    await page.goto(legacyLinked.href);
+    assert.equal(page.url(), linked.href);
     assert.equal(await search.inputValue(), 'BTC');
     const nav = page.getByRole('navigation', { name: '合约价差工作区' });
     const funding = nav.getByRole('button', { name: '资金费率排行', exact: true });
     await funding.click();
-    for (const key of ['symbol', 'longExchange', 'shortExchange']) assert.equal(new URL(page.url()).searchParams.has(key), false, key);
+    for (const key of ['monitor', 'symbol', 'longExchange', 'shortExchange']) assert.equal(new URL(page.url()).searchParams.has(key), false, key);
     await page.goBack();
     assert.equal(await search.inputValue(), 'BTC');
     assert.equal(page.url(), linked.href);
@@ -74,6 +79,13 @@ for (const size of [viewport, mobile]) {
     const choosePair = page.getByRole('button', { name: '选择套利组合', exact: true });
     await choosePair.waitFor();
     assert.equal(new URL(page.url()).searchParams.has('symbol'), false);
+    assert.equal(new URL(page.url()).searchParams.has('monitor'), false);
+    // 从合约价差工作区切到 #/monitor 不应被旧重定向弹回 #/perpetual。
+    await hash(page, '/monitor');
+    await page.waitForFunction(() => location.hash === '#/monitor');
+    assert.equal(new URL(page.url()).hash, '#/monitor');
+    await page.goBack();
+    await choosePair.waitFor();
     await page.goBack();
     assert.equal(await search.inputValue(), 'BTC');
     await page.goForward();
@@ -86,7 +98,7 @@ for (const size of [viewport, mobile]) {
     await restored();
     await hash(page, '/status');
     await search.waitFor({ state: 'detached' });
-    await hash(page, '/monitor');
+    await hash(page, '/perpetual');
     await restored();
 
     await page.goto(linked.href);

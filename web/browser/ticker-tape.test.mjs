@@ -144,16 +144,19 @@ describe('ticker tape', { concurrency: 2 }, () => {
     const oilLink = page.locator('[data-ticker-id="oil:brent"] a.ticker-link');
     await oilLink.waitFor();
     assert.equal(await oilLink.getAttribute('href'), '#/oil');
+    const perpLink = page.locator('[data-ticker-id="perp:BTC"] a.ticker-link');
+    assert.equal(await perpLink.getAttribute('href'), '#/perpetual');
     await oilLink.click();
     await page.waitForURL('**/#/oil');
 
-    // 关闭 oil 模块但保留 monitor -> 原油条目回退到 #/monitor，期权未启呈静态
+    // 关闭 oil 模块但保留 monitor -> 原油条目回退到 #/monitor，永续直达 #/perpetual，期权未启呈静态
     shellState = {
       modules: { oil: false, optionsIv: false },
       monitor: { perpetual: { enabled: true, revision: 2 }, oil: { enabled: true, revision: 2 } },
     };
     await page.goto(site.origin + '/#/logs');
     await page.waitForFunction(() => document.querySelector('[data-ticker-id="oil:brent"] a.ticker-link')?.getAttribute('href') === '#/monitor');
+    assert.equal(await page.locator('[data-ticker-id="perp:BTC"] a.ticker-link').getAttribute('href'), '#/perpetual');
     assert.equal(await page.locator('[data-ticker-id="iv:BTC"] span.ticker-static').count(), 1);
     assert.equal(await page.locator('[data-ticker-id="iv:BTC"] a').count(), 0);
   });

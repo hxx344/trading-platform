@@ -14,7 +14,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'overview' | 'analytics' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'overview' | 'analytics' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'perpetual' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -28,6 +28,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // AI 每日汇报（docs/daily-report.md）：全平台每日汇总、资产净值日变动与独立飞书日报机器人；总是显示。
   'daily-report': { workspace: 'overview', text: 'AI 每日汇报', href: '#/daily-report' },
   monitor: { workspace: 'market', text: '行情监控', href: '#/monitor' },
+  // 合约价差（docs/monitor.md）：原行情监控内永续子页签独立入口；服务接入 perpetual 监控时显示。
+  perpetual: { workspace: 'market', text: '合约价差', href: '#/perpetual' },
   // EQN 快讯（docs/news.md）：/api/news 有应答时显示（config.json 写了 "news": false 时没有）。
   news: { workspace: 'market', text: '快讯', href: '#/news' },
   // Var 标的筛选（docs/var-screener.md）：/api/var-screener 有应答时显示（config.json 写了 "varScreener": false 时没有）。

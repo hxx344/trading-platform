@@ -114,7 +114,7 @@ async function openRanking(t, { settlementGap = false, listedAt, crossEx = false
     pair.spread.lastAt = at - 60_000;
     await route.fulfill({ json: report });
   });
-  await page.goto(site.origin + '/#/monitor');
+  await page.goto(site.origin + '/#/perpetual');
   await waitForMarketContent(page, 'perpetual', 'nonempty');
   const preview = page.getByRole('complementary', { name: '组合快速查看' });
   const table = page.locator('.scanner-table-wrap');

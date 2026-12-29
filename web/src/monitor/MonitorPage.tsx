@@ -1,30 +1,28 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { Activity, ArrowDownRight, ArrowUpRight, ChevronDown, Clock3, Info, MoveRight, RefreshCw } from 'lucide-react';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { ANTHROPIC_COMPARISON_LEGS, ANTHROPIC_LEGS, anthropicPremium, anthropicSharesPerUnit, perShare, type AnthropicShares } from '../../../src/vendor/anthropic-market.mjs';
-import { api, ApiError } from '../api.ts';
 import { ANTHROPIC_WARMUP_DAYS, anthropicChartConfig, anthropicPoints, anthropicQuote, dailyPoints, ranges, selectRange, type AnthropicQuote, type Point } from './monitor-history.ts';
 import { candleReadDenied } from './monitor-candle-cache.ts';
 import { anthropicCandles, useMonitorCandles } from './use-monitor-candles.ts';
 import { SpreadChart, date, stamp } from './MonitorChart.tsx';
-import { disabledNotice, parseControl, parseControls, switchFailure, switchLabel, toggleBody, type MonitorControl, type MonitorControls } from './monitor-control.ts';
+import { disabledNotice, switchLabel, type MonitorControl } from './monitor-control.ts';
 import { DetailLayout, RelatedPositions } from './MonitorRelated.tsx';
 import { linkedMonitorTab, withoutMonitorLink } from './monitor-link.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { StatePanel } from '../StateViews.tsx';
 import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
-import { shellMarkets, type MonitorScopes, type ShellView } from '../../../src/shell-view.ts';
+import type { MonitorScopes, ShellView } from '../../../src/shell-view.ts';
 import { mainQuoteDisplay, mainQuoteRetention, monitorReadError } from './monitor-display.ts';
+import { MONITOR_MARKETS, MONITOR_READ_TIMEOUT_MS, MONITOR_STATE_PATH, parseMonitorState, useMonitorControlState, type MonitorState } from './monitor-state.ts';
 import './monitor.css';
 
-// One market shows at a time, so each of the other panels loads when its tab is first opened. The scanner and the moves
-// list take only onExpired and keep their own clocks, so they are memoized against this page's re-renders (the shell read
-// re-renders it twice every two seconds); the other panels age their quotes while rendering and are left as they were.
+// One market shows at a time, so each of the other panels loads when its tab is first opened. The moves list takes
+// only onExpired and keeps its own clock, so it is memoized against this page's re-renders (the shell read re-renders
+// it twice every two seconds); the other panels age their quotes while rendering and are left as they were.
 const HynixPanel = lazy(() => import('./MonitorHynix.tsx').then(m => ({ default: m.HynixPanel })));
 const OilPanel = lazy(() => import('./MonitorOil.tsx').then(m => ({ default: m.OilPanel })));
 const GoldOilMonitorPanel = lazy(() => import('./MonitorGoldOil.tsx').then(m => ({ default: m.GoldOilMonitorPanel })));
-const loadPerpetual = () => import('../monitor-perpetual/MonitorPerpetual.tsx');
-const PerpetualPanel = lazy(() => loadPerpetual().then(m => ({ default: memo(m.PerpetualPanel) })));
 const MovesPanel = lazy(() => import('./MonitorMoves.tsx').then(m => ({ default: memo(m.MovesPanel) })));
 
 // The market monitor page, laid out as the workbench's Anthropic detail (modules/monitor/app/anthropic-panel.tsx and
@@ -32,24 +30,9 @@ const MovesPanel = lazy(() => import('./MonitorMoves.tsx').then(m => ({ default:
 // out: the fills on the chart, the shares synced from the trading centre (the service's config gives them). The asset
 // ledger's related positions sit in the right column as in the hub (MonitorRelated.tsx), without the ANT pair totals.
 // Every read goes through useLiveResource; the service collects in the background, the page only reads what it saved.
-export const MONITOR_STATE_PATH = '/api/monitor/state';
-export const MONITOR_READ_TIMEOUT_MS = 10_000;
+export { MONITOR_READ_TIMEOUT_MS, MONITOR_STATE_PATH, parseMonitorState, type MonitorState };
 const QUOTE_PATH = '/api/monitor/anthropic/quote';
-const STATE_MS = 60_000, CONTROL_TIMEOUT_MS = 15_000, QUOTE_MS = 10_000;
-
-// controls is null from a service older than M-3c (no run switch): the page then shows the markets as before.
-export type MonitorState = { markets: string[]; anthropic: { shares: AnthropicShares } | null; controls: MonitorControls | null };
-
-const positive = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0;
-export function parseMonitorState(raw: unknown): MonitorState {
-  const value = raw as { markets?: unknown; anthropic?: { shares?: { outstanding?: unknown; diluted?: unknown } }; controls?: unknown } | null;
-  if (!value || !Array.isArray(value.markets) || !value.markets.every(market => typeof market === 'string')) throw new Error('行情监控状态格式不正确');
-  const controls = parseControls(value.controls, value.markets);
-  if (!value.markets.includes('anthropic')) return { markets: value.markets, anthropic: null, controls };
-  const shares = value.anthropic?.shares;
-  if (!shares || !positive(shares.outstanding) || !positive(shares.diluted)) throw new Error('行情监控状态缺少 Anthropic 股数');
-  return { markets: value.markets, anthropic: { shares: { outstanding: shares.outstanding, diluted: shares.diluted } }, controls };
-}
+const QUOTE_MS = 10_000;
 
 const EMPTY_POINTS: Point[] = [];
 const usd = (v: number | null | undefined) => v == null ? '—' : `$${v.toFixed(2)}`;
@@ -58,65 +41,23 @@ const signed = (v: number | null | undefined, suffix = '%') => v == null ? '—'
 const fundingText = (v: number | null | undefined) => v == null ? '—' : `${v >= 0 ? '' : '−'}${Math.abs(v * 100).toFixed(4)}%`;
 const legName = (key: string) => ANTHROPIC_LEGS[key as keyof typeof ANTHROPIC_LEGS]?.name ?? key;
 
-const MARKET_TABS: Record<string, string> = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差', moves: '异动行情' };
+const MARKET_TABS: Record<string, string> = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', moves: '异动行情' };
 /** EQN 异动行情（docs/news.md）：不是服务端的监控市场，没有运行开关；/api/news 有应答时排在最后。 */
 const MOVES_TAB = 'moves';
 const TAB_KEY = 'monitor:market:v1';
 const savedTab = () => { try { return localStorage.getItem(TAB_KEY); } catch { return null; } };
-// M-5c: a pair-chart link opens its market over the saved tab, also on back / forward (monitor-link.ts).
 
 export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   shell: LiveResource<ShellView>; scopes: MonitorScopes | null; onControlChanged: (market: string, control: MonitorControl) => Promise<void>; onExpired: () => void;
 }) {
-  // The first full snapshot must be read after the shell establishes the collector generations.
-  const state = useLiveResource<MonitorState>(MONITOR_STATE_PATH, { intervalMs: STATE_MS, timeoutMs: MONITOR_READ_TIMEOUT_MS, parse: parseMonitorState, enabled: scopes !== null, onExpired });
+  const { state, pending, switchError, toggle } = useMonitorControlState({ scopes, onControlChanged, onExpired });
   const [chosen, setChosen] = useState<string | null>(() => linkedMonitorTab(location.href) ?? savedTab());
-  const [pending, setPending] = useState<string | null>(null);
-  const [switchError, setSwitchError] = useState<{ market: string; text: string } | null>(null);
-  const pendingRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
   const { data: current, refresh } = state;
-  // Preload only the code on another market tab. No background UI, user
-  // account requests, stream, or trading subscriptions.
-  const preload = scopes?.perpetual?.enabled && chosen !== 'perpetual' && current?.markets.includes('perpetual');
-  useEffect(() => {
-    if (!preload) return;
-    const timer = setTimeout(() => {
-      if (!document.hidden && navigator.onLine) void loadPerpetual().catch(() => undefined);
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [preload]);
   useEffect(() => {
     const follow = () => { const linked = linkedMonitorTab(location.href); if (linked) setChosen(linked); };
     window.addEventListener('popstate', follow);
     return () => window.removeEventListener('popstate', follow);
   }, []);
-  const toggle = useCallback(async (market: string) => {
-    const control = current?.controls?.[market];
-    if (!current || !control || pendingRef.current !== null || pending) return;
-    pendingRef.current = market;
-    setPending(market); setSwitchError(null);
-    try {
-      const view = parseControl(await api<unknown>(`/api/monitor/${market}/control`, { body: toggleBody(control), timeoutMs: CONTROL_TIMEOUT_MS }));
-      await onControlChanged(market, view);
-    } catch (error) {
-      if (!mountedRef.current) return;
-      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
-      const answered = error instanceof ApiError;
-      setSwitchError({ market, text: switchFailure(answered ? error.status : null, answered ? error.code : undefined, answered ? error.message : null) });
-      // A conflict or an unknown outcome: read the switch again so the page shows what the service has.
-      if (!answered || error.code === 'control_conflict') void refresh();
-    } finally {
-      pendingRef.current = null;
-      if (mountedRef.current) setPending(null);
-    }
-  }, [current, pending, refresh, onControlChanged, onExpired]);
   if (!shell.data && (shell.error || shell.status === 'offline')) return <StatePanel kind="error" title="读取行情监控失败" detail={shell.error?.message ?? '网络离线'} />;
   if (shell.data?.monitor === null) return <StatePanel kind="empty" title="本服务没有启用行情监控" />;
   if (candleReadDenied(state.error) || (!state.data && (state.status === 'error' || state.status === 'offline')))
@@ -124,23 +65,25 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
   if (!current) return <StatePanel kind="loading" title="加载中…" />;
   const readFailure = state.error?.message ?? shell.error?.message;
   const checking = <StatePanel kind={readFailure ? 'error' : 'loading'} title={readFailure ? '行情开关状态待核对' : '正在核对行情开关…'} detail={readFailure}>{readFailure && <button type="button" onClick={() => { void refresh(); void shell.refresh(); }}>重新读取</button>}</StatePanel>;
-  // Markets this page can show, in the service's order; a market a newer service adds stays hidden here.
-  const sharedMarkets = current.markets.filter(market => scopes && Object.hasOwn(scopes, market));
+  // Markets this page can show, in the service's order; perpetual lives on its own route (#/perpetual).
+  const sharedMarkets = current.markets.filter(market => (MONITOR_MARKETS as readonly string[]).includes(market) && scopes && Object.hasOwn(scopes, market));
   const movesAvailable = shell.data?.modules.news;
   if (!sharedMarkets.length && !(movesAvailable && chosen === MOVES_TAB)
-    && shellMarkets.some(market => scopes?.[market] || current.markets.includes(market))) return checking;
+    && MONITOR_MARKETS.some(market => scopes?.[market] || current.markets.includes(market))) return checking;
   const markets = movesAvailable ? [...sharedMarkets, MOVES_TAB] : sharedMarkets;
-  if (!markets.length) return <StatePanel kind="empty" title="本服务没有启用行情监控" />;
+  if (!markets.length) {
+    return scopes?.perpetual
+      ? <StatePanel kind="empty" title="本服务未启用其他行情监控" detail="合约价差已移至独立的「合约价差」页面。"><a className="button secondary" href="#/perpetual">打开合约价差</a></StatePanel>
+      : <StatePanel kind="empty" title="本服务没有启用行情监控" />;
+  }
   const active = chosen && markets.includes(chosen) ? chosen : markets[0];
   const choose = (market: string) => {
     setChosen(market); try { localStorage.setItem(TAB_KEY, market); } catch { /* the choice only lasts this visit */ }
-    if (market !== 'perpetual' && (active === 'perpetual' || linkedMonitorTab(location.href))) {
-      history.replaceState(history.state, '', withoutMonitorLink(location.href));
-    }
+    if (linkedMonitorTab(location.href)) history.replaceState(history.state, '', withoutMonitorLink(location.href));
   };
   const shares = current.anthropic?.shares;
   const control = current.controls?.[active];
-  const market = shellMarkets.find(item => item === active);
+  const market = MONITOR_MARKETS.find(item => item === active);
   const scope = market && scopes?.[market];
   // Either read can arrive first. Only mount this market after its cached generation and full view agree.
   const confirmed = active === MOVES_TAB || (!!scope && scope.enabled === (control?.enabled ?? true) && scope.revision === (control?.revision ?? null));
@@ -156,10 +99,10 @@ export function MonitorPage({ shell, scopes, onControlChanged, onExpired }: {
       {confirmed && control?.error && <p className="hub-control-notice" role="alert">{control.error}</p>}
       {!confirmed ? checking
         : off ? <p className="notice" role="status">{disabledNotice(active)}</p>
-        : active !== MOVES_TAB && active !== 'oil' && active !== 'goldoil' && active !== 'hynix' && active !== 'perpetual' ? shares && <AnthropicPanel outstanding={shares.outstanding} diluted={shares.diluted} onExpired={onExpired} />
+        : active === 'anthropic' ? shares && <AnthropicPanel outstanding={shares.outstanding} diluted={shares.diluted} onExpired={onExpired} />
         : <LazyBoundary key={active} what={MARKET_TABS[active]!} className="notice">
           <Suspense fallback={<StatePanel kind="loading" title="加载中…" />}>
-            {active === MOVES_TAB ? <MovesPanel onExpired={onExpired} /> : active === 'oil' ? <OilPanel onExpired={onExpired} /> : active === 'goldoil' ? <GoldOilMonitorPanel onExpired={onExpired} /> : active === 'hynix' ? <HynixPanel onExpired={onExpired} /> : <PerpetualPanel cacheRevision={control?.revision ?? null} crossExAvailable={shell.data?.modules.crossExKoru === true} nativeSpreadAvailable={shell.data?.modules.nativeSpread === true || shell.data?.modules.oil === true} varScreenerAvailable={shell.data?.modules.varScreener === true} onExpired={onExpired} />}
+            {active === MOVES_TAB ? <MovesPanel onExpired={onExpired} /> : active === 'oil' ? <OilPanel onExpired={onExpired} /> : active === 'goldoil' ? <GoldOilMonitorPanel onExpired={onExpired} /> : <HynixPanel onExpired={onExpired} />}
           </Suspense>
         </LazyBoundary>}
     </div></div>

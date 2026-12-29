@@ -106,7 +106,7 @@ export function stepText(step: PlanStep): string {
 export function notice(state: Pick<StateView, 'running' | 'settings' | 'collect' | 'roundError' | 'round'>): { tone: 'info' | 'warning' | 'error'; text: string } | null {
   if (state.roundError) return { tone: 'error', text: `本轮规划不可用。${state.roundError}` };
   if (!state.settings.enabled) return { tone: 'info', text: '模块还没有启用。在「设置」页签核对账户、标的与参数后打开「启用」，之后只采集公开行情、求解并记模拟盘，不读账户、不下单。' };
-  if (!state.running) return { tone: 'warning', text: '合约价差监控没有运行，本模块不采集也不规划。到「行情监控」页打开合约价差后自动继续。' };
+  if (!state.running) return { tone: 'warning', text: '合约价差监控没有运行，本模块不采集也不规划。到「合约价差」页开启「运行监控」后自动继续。' };
   if (!state.round && state.collect.total > 0 && state.collect.done < state.collect.total) return { tone: 'info', text: `正在回补资金费与价格历史：${state.collect.done} / ${state.collect.total} 条序列已补齐，补齐后开始第一轮规划。` };
   return null;
 }
@@ -225,7 +225,7 @@ export function planBlocker(
   if (view.recovery.settings) reasons.push('参数记录异常，请先在「设置」页签核对并保存恢复参数');
   if (view.recovery.book) reasons.push('模拟账本不可读，请先在「模拟盘」页签重置模拟盘');
   if (!view.settings.enabled) reasons.push('模块尚未启用，请先在「设置」页签开启启用并保存');
-  if (!view.running) reasons.push('合约价差监控未运行，请先到「行情监控」页开启合约价差');
+  if (!view.running) reasons.push('合约价差监控未运行，请先到「合约价差」页开启运行监控');
   return reasons.length ? reasons.join('；') : null;
 }
 

@@ -24,8 +24,9 @@ import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-ma
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 import { pendingScannerSortCount, nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { normalizeCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
-import { perpetualChartUrl, readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
-import { opportunityLink, perpetualWorkspaceLink, withoutMonitorLink, withoutOpportunityLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
+import { readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
+import { opportunityLink, perpetualChartLink, perpetualWorkspaceLink, withoutMonitorLink, withoutOpportunityLink, type PerpetualWorkspace } from '../monitor/monitor-link.ts';
+import { parseRoute } from '../route-parse.ts';
 import { classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRankingSelector, defaultPerpetualFilters, normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { defaultScannerPreferences, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
@@ -246,9 +247,9 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       const params = new URL(window.location.href).searchParams;
       const selection = opportunityOverrides(params);
       const view = params.get('perpView');
-      if (location.hash !== '#/monitor') {
+      if (parseRoute(location.hash).page !== 'perpetual') {
         // 站内导航只改 hash，清掉新页面继承的临时条件。后退仍能回到原链接。
-        if (view === 'new-chart') {
+        if (view === 'new-chart' || (location.search === activeSearch && (view === 'chart' || view === 'positions' || view === 'funding-ranking'))) {
           history.replaceState(history.state, '', withoutMonitorLink(location.href));
         } else if (location.search === activeSearch && (selection.search || selection.pair)) {
           history.replaceState(history.state, '', withoutOpportunityLink(location.href));
@@ -718,10 +719,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     // the address bar describing different contracts.
     const href = withoutOpportunityLink(window.location.href);
     let next: string;
-    try { next = perpetualChartUrl(href, selection); }
+    try { next = perpetualChartLink(href, selection); }
     catch {
       setInspection(null); setChartSelection(null); setChartLinkError("该组合的合约代码无法生成图表链接，请从套利组合重新选择。"); setWorkspace("chart");
-      pushWorkspace(perpetualChartUrl(href, null));
+      pushWorkspace(perpetualChartLink(href, null));
       return;
     }
     setInspection(null); setChartSelection(selection); setChartLinkError(""); setWorkspace("chart");
@@ -734,7 +735,6 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   function openChartWorkspace() {
     if (chartSelection) return selectChart(chartSelection);
     const url = new URL(withoutMonitorLink(location.href));
-    url.searchParams.set('monitor', 'perpetual');
     url.searchParams.set('perpView', 'new-chart');
     setInspection(null); setChartLinkError(''); setWorkspace('chart');
     pushWorkspace(url.href);

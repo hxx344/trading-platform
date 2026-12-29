@@ -6,7 +6,8 @@ import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 import { usePerpetualPriceHistory } from './use-perpetual-price-history.ts';
 import { analyzeFundingStability, type FundingStabilityDay, type FundingStabilityReport } from './perpetual-funding-stability.ts';
 import { fundingFreshUntil, type FundingHistoryPairRequest } from '../../../src/vendor/perpetual-funding-history.ts';
-import { perpetualChartUrl, type PerpetualChartSelection } from './perpetual-chart-state.ts';
+import { type PerpetualChartSelection } from './perpetual-chart-state.ts';
+import { perpetualChartLink } from '../monitor/monitor-link.ts';
 import { perpetualPriceIdentity, PRICE_HOUR_MS, PRICE_HISTORY_STALE_MS, type PerpetualPriceLeg } from '../../../src/vendor/perpetual-price-history.ts';
 import { quoteIsFresh, quotePrice, quotePriceTime } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
@@ -236,7 +237,7 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
   const names = [selection.longKey, selection.shortKey].map(key => snapshot?.exchanges.find(exchange => exchange.id === key.split(':')[0])?.name ?? key.split(':')[0]);
   const selectionKey = JSON.stringify(selection);
   const copy = async () => {
-    try { await navigator.clipboard.writeText(perpetualChartUrl(window.location.href, selection)); setCopied({ key: selectionKey, message: '链接已复制' }); }
+    try { await navigator.clipboard.writeText(perpetualChartLink(window.location.href, selection)); setCopied({ key: selectionKey, message: '链接已复制' }); }
     catch { setCopied({ key: selectionKey, message: '复制失败，请复制地址栏链接' }); }
   };
   const rawRows = useMemo(() => {

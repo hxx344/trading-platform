@@ -243,6 +243,9 @@ test('页面地址：#/overview、#/status 与 #/settings 分别打开总览驾�
   assert.deepEqual(parseRoute('#/hynix'), { page: 'hynix' });
   assert.deepEqual(parseRoute('#/monitor'), { page: 'monitor' });
   assert.deepEqual(parseRoute('#/monitor/x'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/perpetual'), { page: 'perpetual' });
+  assert.deepEqual(parseRoute('#/perpetual/'), { page: 'perpetual' });
+  assert.deepEqual(parseRoute('#/perpetual/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/asset'), { page: 'asset' });
   assert.deepEqual(parseRoute('#/asset/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/positions'), { page: 'positions' });
@@ -428,6 +431,8 @@ test('构建产物分包：目标页面静态依赖不包含已拆出的懒加�
   checkIsolation('GoldOilPage-', ['OilPage-']);
   checkIsolation('OilPage-', ['OilRules-', 'OilPnl-']);
   checkIsolation('OptionsPage-', ['crypto-', 'OptionsRfq-', 'OptionsIv-', 'OptionsPerformance-']);
+  checkIsolation('MonitorPage-', ['MonitorPerpetual-']);
+  checkIsolation('PerpetualPage-', ['MonitorPage-', 'MonitorChart-', 'PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('MonitorPerpetual-', ['PerpetualManualPairs-', 'PerpetualFeeSettings-', 'PerpetualPreferencesTransfer-', 'PerpetualExecution-', 'PerpetualExit-', 'PerpetualQuality-']);
   checkIsolation('AssetPage-', ['AssetConnections-', 'AssetImport-', 'MonitorVariationalSession-']);
   checkIsolation('CrossExPage-', ['CrossExAccountPanel-', 'CrossExProgressPanel-', 'CrossExHistoryPanel-', 'CrossExAllTrades-', 'CrossExRebalanceCard-', 'CrossExCustomPairPanel-']);

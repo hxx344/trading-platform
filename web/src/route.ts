@@ -1,12 +1,21 @@
 import { useEffect, useState } from 'react';
-import { parseRoute, type Route } from './route-parse.ts';
+import { legacyPerpetualRedirect, parseRoute, type Route } from './route-parse.ts';
 
 export type { Route } from './route-parse.ts';
 
+function resolveCurrentRoute(): Route {
+  const redirect = legacyPerpetualRedirect(location.href);
+  if (redirect) {
+    history.replaceState(history.state, '', redirect);
+    return { page: 'perpetual' };
+  }
+  return parseRoute(location.hash);
+}
+
 export function useRoute(): Route {
-  const [route, setRoute] = useState(() => parseRoute(location.hash));
+  const [route, setRoute] = useState(resolveCurrentRoute);
   useEffect(() => {
-    const changed = () => setRoute(parseRoute(location.hash));
+    const changed = () => setRoute(resolveCurrentRoute());
     addEventListener('hashchange', changed);
     // A history entry can change both the Monitor query and the page hash.
     addEventListener('popstate', changed);

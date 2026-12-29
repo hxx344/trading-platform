@@ -2,7 +2,7 @@
 // (#/monitor). The workbench keeps ?monitor= as its hub tab; here the tab is saved locally, so the parameter only marks a
 // chart link: it opens its market over the saved tab, and is dropped with the chart parameters when the chart is left or
 // another market is chosen. The hash is kept as it is.
-import { perpetualWorkspaceUrl } from '../monitor-perpetual/perpetual-chart-state.ts';
+import { perpetualChartUrl, perpetualWorkspaceUrl, type PerpetualChartSelection } from '../monitor-perpetual/perpetual-chart-state.ts';
 
 const opportunityKeys = ['symbol', 'longExchange', 'shortExchange'] as const;
 export const MONITOR_LINK_PARAMS = ['monitor', 'perpView', 'chartBase', 'chartLong', 'chartShort', 'chartDays', ...opportunityKeys] as const;
@@ -38,11 +38,17 @@ export function withoutMonitorLink(href: string): string {
 
 export type PerpetualWorkspace = 'opportunities' | 'positions' | 'funding-ranking';
 
-/** Explicit workspaces carry ?monitor=perpetual so bookmarked links open the right market. */
+/** 独立 #/perpetual 页上的图表深链不再写 ?monitor=perpetual，避免切回 #/monitor 时被旧链重定向弹回。 */
+export function perpetualChartLink(href: string, selection: PerpetualChartSelection | null): string {
+  const url = new URL(perpetualChartUrl(href, selection));
+  url.searchParams.delete('monitor');
+  return url.href;
+}
+
+/** 独立 #/perpetual 页的工作区链接，清理旧 monitor 参数并按需写 perpView。 */
 export function perpetualWorkspaceLink(href: string, workspace: PerpetualWorkspace): string {
   const url = new URL(perpetualWorkspaceUrl(href, workspace === 'positions' ? 'positions' : 'opportunities'));
-  if (workspace === 'opportunities') url.searchParams.delete('monitor');
-  else url.searchParams.set('monitor', 'perpetual');
+  url.searchParams.delete('monitor');
   if (workspace === 'funding-ranking') url.searchParams.set('perpView', workspace);
   return url.href;
 }

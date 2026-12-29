@@ -403,7 +403,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       detail="当前浏览器处于离线状态，恢复联网后将自动继续核对两腿合约。"
     >
       <div className="toolbar">
-        <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+        <a className="button secondary" href="#/perpetual">返回合约价差</a>
         <a className="button secondary" href="#/crossex">打开默认组合</a>
       </div>
     </StatePanel>;
@@ -423,7 +423,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
           disabled={catalogStatus === 'loading' || resumingInterruptedRetry}
           onClick={retryNow}
         >立即重试</button>
-        <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+        <a className="button secondary" href="#/perpetual">返回合约价差</a>
         <a className="button secondary" href="#/crossex">打开默认组合</a>
       </div>}
     </StatePanel>;
@@ -431,7 +431,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
   return <StatePanel kind="error" title="无法带入 CrossEx 组合" detail={detail ?? '请核对两腿的交易所、标的和计价币'}>
     <div className="toolbar">
       {symbols && <button type="button" className="button secondary" onClick={retryNow}>重试</button>}
-      <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+      <a className="button secondary" href="#/perpetual">返回合约价差</a>
       <a className="button secondary" href="#/crossex">打开默认组合</a>
     </div>
   </StatePanel>;

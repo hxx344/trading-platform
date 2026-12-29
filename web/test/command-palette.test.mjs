@@ -5,12 +5,16 @@ import { buildCommandItems, filterCommandItems, isEditableTarget } from '../src/
 import { isAbnormalStrategy, sortStrategiesByRisk, strategyRiskRank } from '../src/overview/overview-model.ts';
 
 test('UX-3：命令面板构建仅包含可用模块与急停动作，支持中英文别名多词搜索与排序', () => {
-  const available = new Set(['overview', 'crossex', 'oil', 'apyx', 'logs', 'audit']);
+  const available = new Set(['overview', 'monitor', 'perpetual', 'crossex', 'oil', 'apyx', 'logs', 'audit']);
   const items = buildCommandItems(available, { hasKillSwitch: true, currentPage: 'overview' });
-  assert.equal(items.length, 7);
+  assert.equal(items.length, 9);
   assert.equal(items.find(it => it.page === 'overview')?.badge, '当前');
   assert.equal(items.find(it => it.action === 'kill-switch')?.badge, '高危');
   assert.equal(items.find(it => it.page === 'mev'), undefined, '未启用的模块不应出现在命令面板');
+
+  assert.equal(filterCommandItems(items, '合约价差')[0]?.page, 'perpetual');
+  assert.equal(filterCommandItems(items, 'perpetual')[0]?.page, 'perpetual');
+  assert.equal(filterCommandItems(items, '行情监控')[0]?.page, 'monitor');
 
   assert.equal(filterCommandItems(items, 'crossex')[0]?.page, 'crossex');
   assert.equal(filterCommandItems(items, 'koru')[0]?.page, 'crossex');

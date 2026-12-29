@@ -2045,7 +2045,7 @@ export async function collectGlobalRiskOverview(
     strategies.push({
       key: 'monitor',
       label: '行情监控',
-      href: '#/monitor',
+      href: perp ? '#/perpetual' : '#/monitor',
       enabled: true,
       state: err ? 'error' : running ? 'running' : 'stopped',
       level: err ? 'danger' : degraded > 0 ? 'warn' : 'normal',

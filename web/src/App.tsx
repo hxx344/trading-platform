@@ -41,6 +41,7 @@ const AnalyticsPage = lazy(() => import('./analytics/AnalyticsPage.tsx').then(m 
 const AssetPage = lazy(() => import('./asset/AssetPage.tsx').then(m => ({ default: m.AssetPage })));
 const AssetPositions = lazy(() => import('./asset/AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
 const MonitorPage = lazy(() => import('./monitor/MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
+const PerpetualPage = lazy(() => import('./monitor-perpetual/PerpetualPage.tsx').then(m => ({ default: m.PerpetualPage })));
 const NewsPage = lazy(() => import('./news/NewsPage.tsx').then(m => ({ default: memo(m.NewsPage) })));
 const VarScreenerPage = lazy(() => import('./var-screener/VarScreenerPage.tsx').then(m => ({ default: memo(m.VarScreenerPage) })));
 const TokenRegimePage = lazy(() => import('./token-regime/TokenRegimePage.tsx').then(m => ({ default: memo(m.TokenRegimePage) })));
@@ -305,7 +306,8 @@ export function App() {
   const optionsAi = useOptionsAiNotice(Boolean(state?.modules.options), onExpired);
   const optionsNotice = optionsAiNoticeText(optionsAi.data);
   const modules = state?.modules;
-  const hasMonitor = state ? state.monitor !== null : false;
+  const hasOtherMonitor = Boolean(state?.monitor && (['anthropic', 'oil', 'goldoil', 'hynix'] as const).some(m => state.monitor?.[m]));
+  const hasMonitor = Boolean(state?.monitor && (hasOtherMonitor || modules?.news));
   const hasPerpetualMonitor = Boolean(state?.monitor?.perpetual);
   const available = useMemo(() => {
     const next = new Set<NavEntry>(ALWAYS);
@@ -328,6 +330,7 @@ export function App() {
       if (modules.asset) next.add('positions');
       if (modules.nativeSpread || modules.oil || modules.varScreener || hasPerpetualMonitor) next.add('native-spread');
       if (hasMonitor) next.add('monitor');
+      if (hasPerpetualMonitor) next.add('perpetual');
     }
     return next;
   }, [
@@ -388,6 +391,7 @@ export function App() {
         ? <DisabledModulePanel label="币种阶段研判" />
         : <TokenRegimePage tokenId={route.tokenId} onExpired={onExpired} />;
       case 'monitor': return <MonitorPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
+      case 'perpetual': return <PerpetualPage shell={shell} scopes={appliedScopes} onControlChanged={controlChanged} onExpired={onExpired} />;
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
       case 'asset': return <AssetPage tab={route.tab} onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;

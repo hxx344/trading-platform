@@ -1,7 +1,7 @@
 // M-5c: the workbench's chart URL next to this page's hash route (web/src/monitor-link.ts and perpetual-chart-state.ts).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { linkedMonitorTab, perpetualWorkspaceLink, withoutMonitorLink } from '../../src/monitor/monitor-link.ts';
+import { linkedMonitorTab, perpetualChartLink, perpetualWorkspaceLink, withoutMonitorLink } from '../../src/monitor/monitor-link.ts';
 import { perpetualChartUrl, readPerpetualChartSelection } from '../../src/monitor-perpetual/perpetual-chart-state.ts';
 
 const selected = { base: 'ETH', longKey: 'binance:ETHUSDT', shortKey: 'bybit:ETHUSDT', days: 7 };
@@ -36,15 +36,28 @@ test('无效链接：窗口或合约不合规时读不出组合（页面显示�
   assert.equal(linkedMonitorTab('not a url'), null);
 });
 
-test('M-5e1 持仓跟踪：带 monitor=perpetual 与 perpView=positions，去掉图表参数；回到发现机会全部去掉，hash 与其它参数保留', () => {
-  const chart = perpetualChartUrl('https://tp.local/?lang=zh#/monitor', selected);
+test('独立合约价差页图表链接：去掉 monitor 参数并保留图表参数与 #/perpetual hash', () => {
+  const href = perpetualChartLink('https://tp.local/?lang=zh&monitor=perpetual#/perpetual', selected);
+  const url = new URL(href);
+  assert.equal(url.hash, '#/perpetual');
+  assert.equal(url.searchParams.get('lang'), 'zh');
+  assert.equal(url.searchParams.get('monitor'), null);
+  assert.deepEqual(readPerpetualChartSelection(url.searchParams), selected);
+  assert.equal(perpetualChartLink(href, null), 'https://tp.local/?lang=zh#/perpetual');
+});
+
+test('M-5e1 持仓跟踪与资金费排行：在 #/perpetual 上只保留 perpView、不写 monitor=perpetual；回到发现机会全部去掉', () => {
+  const chart = perpetualChartUrl('https://tp.local/?lang=zh#/perpetual', selected);
   const positions = new URL(perpetualWorkspaceLink(chart, 'positions'));
-  assert.equal(positions.searchParams.get('monitor'), 'perpetual');
+  assert.equal(positions.searchParams.get('monitor'), null);
   assert.equal(positions.searchParams.get('perpView'), 'positions');
   assert.equal(readPerpetualChartSelection(positions.searchParams), null);
-  assert.equal(positions.hash, '#/monitor');
-  assert.equal(linkedMonitorTab(positions.href), 'perpetual');
-  assert.equal(perpetualWorkspaceLink(positions.href, 'opportunities'), 'https://tp.local/?lang=zh#/monitor');
+  assert.equal(positions.hash, '#/perpetual');
+  assert.equal(linkedMonitorTab(positions.href), null);
+  const ranking = new URL(perpetualWorkspaceLink(positions.href, 'funding-ranking'));
+  assert.equal(ranking.searchParams.get('monitor'), null);
+  assert.equal(ranking.searchParams.get('perpView'), 'funding-ranking');
+  assert.equal(perpetualWorkspaceLink(ranking.href, 'opportunities'), 'https://tp.local/?lang=zh#/perpetual');
 });
 
 test('#104 P2 & P3: createPerpetualDisplay.takePending 取消隐藏期待发定时器并保留缓存帧；粘性列阴影令牌与 Apyx 部署局部 LazyBoundary 对齐', async () => {

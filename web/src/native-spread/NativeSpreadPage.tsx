@@ -1386,7 +1386,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           {refreshing ? '正在刷新…' : '刷新持仓与资产'}
         </button>
         {hasVarScreener ? <a className="button secondary" href="#/var-screener">Var 标的筛选</a> : null}
-        <a className="button secondary" href="?monitor=perpetual#/monitor">合约价差机会</a>
+        <a className="button secondary" href="#/perpetual">合约价差机会</a>
       </div>
     </header>
     {stale && <p className="notice" role="status">执行状态可能已过期 · {desk.error?.message ?? '等待读取恢复'}</p>}

@@ -193,8 +193,8 @@ export function ChainArbPage({ shell, onExpired }: { shell: ResourceSnapshot<She
     detail="在设置的「从工作台导入」中点「读取工作台」，勾选「启用行情监控」并导入。服务重启后回到这里即可设置扫描。">
     <a className="button secondary" href="#/settings">打开设置</a></StatePanel></div>;
   if (!scope.enabled) return <div className="wb-page chain-arb-page">{CHAIN_ARB_HEADING}<StatePanel kind="empty" title="合约价差监控已关闭"
-    detail="打开行情监控的「合约价差」页签，开启「运行监控」，即可在这里查看报价和配置扫描。">
-    <a className="button secondary" href="#/monitor">打开合约价差监控</a></StatePanel></div>;
+    detail="打开「合约价差」页面，开启「运行监控」，即可在这里查看报价和配置扫描。">
+    <a className="button secondary" href="#/perpetual">打开合约价差监控</a></StatePanel></div>;
   return <ChainArbWorkspace shell={shell as ResourceSnapshot<ShellView> & { data: ShellView }} scope={scope} onExpired={onExpired} />;
 }
 

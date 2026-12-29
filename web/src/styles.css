@@ -157,9 +157,12 @@ table.data.module-switch-table{min-width:0}
 table.data.module-switch-table td{white-space:nowrap;vertical-align:middle}
 table.data.module-switch-table td.module-switch-name{white-space:normal;overflow-wrap:anywhere;width:100%}
 table.data.module-switch-table td.module-switch-name>small{display:block;margin-top:var(--space-xs);color:var(--text-tertiary);font-size:.6875rem;line-height:1.5}
-/* 研究室加入后，31 模块在 1280×900 等中短桌面展开八个工作区时保持两列无需纵向滚动或底部裁切。 */
+/* 32 模块在 1280×800/1280×900 等中短桌面展开八个工作区时保持两列无需纵向滚动或底部裁切。 */
 @media(min-width:761px) and (max-height:940px){
-  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-item{min-height:24px;padding-block:2px}
+  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)){padding-block:4px 6px}
+  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-group{gap:1px var(--space-xs);margin-top:2px}
+  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-label{margin-bottom:1px;line-height:1.25}
+  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-item{min-height:23px;padding-block:1px}
 }
 /* 统一未决交易回执条（UX-5）：三套恢复面板共用 .callout 视觉、一键复制原号与核对指引。 */
 .tp-receipt-stack{display:flex;flex-direction:column;gap:var(--space-sm);min-width:0}

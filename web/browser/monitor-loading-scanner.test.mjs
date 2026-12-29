@@ -63,7 +63,7 @@ async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit'
     localStorage.setItem('market-monitor:perpetual-scanner-sort:v1', JSON.stringify({ column: 'roc', direction: 'desc' }));
     localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' }, shortVolume: { min: '1' } }));
   });
-  await page.goto(site.origin + '/#/monitor');
+  await page.goto(site.origin + '/#/perpetual');
   return { page, reads, snapshot, replace() {
     amount = 1000;
     for (const [key, market] of catalog) catalog.set(key, { ...market, contractSize: 10 });
@@ -215,7 +215,7 @@ test('合约价差切回沿用当前采集代次的筛选和汇率，换代会�
   for (const reset of [false, true]) {
     await hash(page, '/'); await page.locator('.perpetual-panel').waitFor({ state: 'detached' });
     if (reset) generation = 'two';
-    await hash(page, '/monitor'); await lead.waitFor({ timeout: 8000 });
+    await hash(page, '/perpetual'); await lead.waitFor({ timeout: 8000 });
     assert.deepEqual([snapshots, queries, fx], reset ? [3, 2, 2] : [2, 1, 1]);
     assert.match(await lead.innerText(), /BNB/);
   }

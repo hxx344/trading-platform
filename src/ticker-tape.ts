@@ -468,9 +468,10 @@ export function tickerSpeedBand(renderedCount: number): TickerSpeedBand {
  * 原油 / 金油 / 海力士未开启执行模块时，若行情监控页可用则回退到 #/monitor。
  */
 export function resolveTickerHref(
-  item: Pick<TickerTapeItem, 'targetPage' | 'href'>,
+  item: Pick<TickerTapeItem, 'targetPage' | 'href'> & { source?: TickerSourceId },
   available: ReadonlySet<string>,
 ): string | null {
+  if (item.source === 'perpetual' && available.has('perpetual')) return '#/perpetual';
   if (available.has(item.targetPage)) return item.href;
   if ((item.targetPage === 'oil' || item.targetPage === 'goldoil' || item.targetPage === 'hynix') && available.has('monitor')) {
     return '#/monitor';

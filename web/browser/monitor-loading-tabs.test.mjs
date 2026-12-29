@@ -63,8 +63,16 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
       for (const [key, name] of Object.entries(labels)) {
         const before = await page.evaluate(() => ({ at: performance.now(), commits: window.reactCommits }));
         const from = requests.length;
-        if (pass === 'first' && key === 'anthropic') await hash(page, '/monitor');
-        else await page.getByRole('tab', { name, exact: true }).click();
+        if (key === 'perpetual') {
+          await hash(page, '/perpetual');
+        } else if (pass === 'first' && key === 'anthropic') {
+          await hash(page, '/monitor');
+        } else if (key === 'moves') {
+          await hash(page, '/monitor');
+          await page.getByRole('tab', { name, exact: true }).click();
+        } else {
+          await page.getByRole('tab', { name, exact: true }).click();
+        }
         await waitForMarketContent(page, key, dataset);
         const metrics = await page.evaluate(before => ({ ms: performance.now() - before.at, commits: window.reactCommits - before.commits }), before);
         switches.push({ pass, key, ...metrics, requests: requests.slice(from) });

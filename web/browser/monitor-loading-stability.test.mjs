@@ -237,7 +237,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
     await page.addInitScript(() => localStorage.setItem('market-monitor:perpetual-scanner-ranges:v1', JSON.stringify({ longVolume: { min: '1' } })));
   }
   await page.addInitScript(() => { window.EventSource = class { close() {} }; });
-  await page.goto(site.origin + '/#/monitor');
+  await page.goto(site.origin + '/#/perpetual');
   return { page, requests, catalog, rotate: () => { streamId += '-new'; }, removeCarry() {
     fundingLegs.get('bybit:STEADYUSDT').records = fundingLegs.get('binance:STEADYUSDT').records;
   }, stall() {

@@ -146,9 +146,13 @@ test('tickerSpeedBand、resolveTickerHref 与 isTickerTapeKey', () => {
   assert.equal(tickerSpeedBand(18), 'lg');
   assert.equal(tickerSpeedBand(19), 'xl');
 
-  const full = new Set(['monitor', 'oil', 'goldoil', 'hynix', 'options', 'var-screener']);
+  const full = new Set(['monitor', 'perpetual', 'oil', 'goldoil', 'hynix', 'options', 'var-screener']);
   assert.equal(resolveTickerHref({ targetPage: 'oil', href: '#/oil' }, full), '#/oil');
   assert.equal(resolveTickerHref({ targetPage: 'options', href: '#/options/iv' }, full), '#/options/iv');
+  assert.equal(resolveTickerHref({ source: 'perpetual', targetPage: 'monitor', href: '#/monitor' }, full), '#/perpetual');
+  assert.equal(resolveTickerHref({ source: 'perpetual', targetPage: 'monitor', href: '#/monitor' }, new Set(['perpetual'])), '#/perpetual');
+  assert.equal(resolveTickerHref({ source: 'perpetual', targetPage: 'monitor', href: '#/monitor' }, new Set(['monitor'])), '#/monitor');
+  assert.equal(resolveTickerHref({ source: 'perpetual', targetPage: 'monitor', href: '#/monitor' }, new Set()), null);
 
   const monitorOnly = new Set(['monitor']);
   assert.equal(resolveTickerHref({ targetPage: 'oil', href: '#/oil' }, monitorOnly), '#/monitor');

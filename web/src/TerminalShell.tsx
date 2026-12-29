@@ -12,7 +12,7 @@ import { UpdateStatus } from './operations/UpdateStatus.tsx';
 import { TickerTape } from './TickerTape.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
-const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, analytics: BarChart3, 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, replay: History, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, analytics: BarChart3, 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, perpetual: TrendingUp, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, replay: History, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
 
 const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
   overview: ['总览', Gauge], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],
@@ -150,7 +150,7 @@ const TerminalSidebar = memo(function TerminalSidebar({
         const [sectionName, SectionIcon] = RAIL[group.id];
         const single = group.entries.length === 1 ? group.entries[0] : null;
         const Icon = single ? ICONS[single] : SectionIcon;
-        const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
+        const label = single === 'daily-report' ? '日报' : single === 'perpetual' ? '价差' : single === 'news' ? '快讯'
           : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
         const dotNotice = group.id === 'system' ? tokenNotice : group.id === 'options' ? optionsNotice : null;
         const contents = <><Icon size={21} aria-hidden="true" />{label}{dotNotice && <span className="nav-dot" data-nav-dot={group.id} role="img" aria-label={dotNotice} />}</>;
@@ -207,7 +207,7 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
   return <nav className="mobile-quick" aria-label="快捷导航">
     {shortLink('overview', '总览')}
     {shortLink('asset', '资产')}
-    {shortLink('monitor', '行情')}
+    {shortLink('monitor', '行情') ?? shortLink('perpetual', '价差')}
     <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
     {onOpenKillSwitch && <button type="button" className="mobile-kill-switch" data-kill-switch-trigger="mobile" aria-label="全局急停" onClick={onOpenKillSwitch}><OctagonAlert size={19} aria-hidden="true" />急停</button>}
     <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} aria-hidden="true" />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" role="img" aria-label={[tokenNotice, optionsNotice].filter(Boolean).join(' · ') || '有待处理提示'} />}</button>

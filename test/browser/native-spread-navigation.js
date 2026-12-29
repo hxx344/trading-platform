@@ -3,9 +3,11 @@ async page => {
   const origin = new URL(page.url()).origin;
   if (new URL(origin).hostname !== '127.0.0.1') throw new Error('Requires the loopback monitor fixture');
   const monitor = origin + '/?monitor=perpetual&keep=fixture#/monitor';
+  const perpetual = origin + '/?keep=fixture#/perpetual';
   await page.goto(monitor);
   const link = page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('link', { name: '原生跨所套利' });
   await link.waitFor();
+  if (page.url() !== perpetual) throw new Error('Expected redirect to ' + perpetual + ', got ' + page.url());
   for (const [type, init] of [
     ['auxclick', { button: 1 }], ['click', { button: 1 }], ['click', { ctrlKey: true }],
     ['click', { metaKey: true }], ['click', { shiftKey: true }], ['click', { altKey: true }],
@@ -16,7 +18,7 @@ async page => {
       event.preventDefault();
     }, { once: true }), type);
     await link.dispatchEvent(type, { bubbles: true, cancelable: true, ...init });
-    if (await page.locator('html').getAttribute('data-native-prevented') !== 'false' || page.url() !== monitor)
+    if (await page.locator('html').getAttribute('data-native-prevented') !== 'false' || page.url() !== perpetual)
       throw new Error('Modified or middle click consumed: ' + JSON.stringify(init));
   }
   await link.click();

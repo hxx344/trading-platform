@@ -161,7 +161,8 @@
 | 总览与资产 | 资产 | `#/asset` | 已配置资产账本（`modules.asset`），账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
 | 总览与资产 | 持仓 | `#/positions` | 同资产（`modules.asset`） | 《持仓页与成交标记（Asset A-5）》 |
 | 总览与资产 | AI 每日汇报 | `#/daily-report` | 总是显示 | 《AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.210.0）》，做法见 [daily-report.md](daily-report.md) |
-| 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控（`state.monitor !== null`） | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
+| 市场与机会 | 行情监控 | `#/monitor` | 服务已接入非永续行情监控（Anthropic / 原油 / 金油比 / 海力士）或启用快讯「异动行情」（`state.monitor !== null` 且有可用项） | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
+| 市场与机会 | 合约价差 | `#/perpetual`（兼容旧链 `?monitor=perpetual...#/monitor` 无痕重定向） | 服务已接入永续行情监控（`state.monitor?.perpetual` 存在，开关关闭时仍显示入口便于开启） | 《合约价差独立入口（`#/perpetual`，R2，回滚版本 `v0.417.1`）》，详见 [monitor.md](monitor.md) |
 | 市场与机会 | 快讯 | `#/news` | 已启用快讯（`modules.news`，默认开启，`"news": false` 关闭），后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
 | 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（`modules.varScreener`，默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
 | 市场与机会 | 币种阶段研判 | `#/token-regime`（单币详情 `#/token-regime/<id>`） | 命令行入口默认启用（`modules.tokenRegime` 为真时显示） | 《币种阶段与见顶见底研判页（`#/token-regime`，R2，回滚版本 v0.266.0）》，做法见 [token-regime.md](token-regime.md) |
@@ -1701,3 +1702,9 @@ web/src 的 eth-browser-wallet 保持异步发现前后的钱包选择，apyx-va
   - **总览 / 归因 / 资产 / 日报 / 机会 / 回放 / 运维与设置**：`OverviewPage` 统一两位小数 USD 金额并将双列断点调至 `1040px`；`AnalyticsPage` 开启悬停激活点与列头双向排序，底栏合计将完整闭环模块与局部记账模块分列展示以保持 `毛利 + 资金费 − 手续费 = 净收益` 恒等；`AssetPage` 固定页头与子页签栏、支持 `#/asset/<tab>` 路由并将后台同步与用户写锁解耦，`AssetPositions` 增加组合 KPI、搜索/非空筛选、窄屏首列 `sticky` 与失败账户快速定位；`DailyReportPage` 补折叠箭头、历史查看回顶与盈亏着色；`MonitorPerpetual` 合并重复类别控件并在分栏模式右缘固定 `交易入口` 列；`NewsPage` 与 `MonitorMoves` 补手动刷新与 `useCoarseNow` 相对时间推进；`VarScreenerPage` 补全列双向排序 + `aria-sort`；`TokenRegimeTriplePlot` 收敛为真实采集的 `1h / 4h` 粒度；`ReplayPage` `xTick` 统一本地时区并默认收拢低频高级参数；`LogsPage` / `AuditLogPage` 切换筛选时自动提交未回车草稿，`StatusPage` 顶栏刷新联动全页子面板，`SettingsPage` / `FeishuAlertsPage` 顶部补充页面内快速跳转条。
 - **前端包体、只读缓存与隐藏页零轮询（`perf(web)`）**：
   - `MonitorPage.tsx` 剥离顶层 `../monitor-perpetual/perpetual*.css` 静态导入，仅随 `MonitorPerpetual` 懒加载按需拉取；`use-live-resource.ts` `isFundingArbKey` 纳入 `/api/funding-arb/multi-leg`；`read-view-client.ts` 缓存已解析只读快照引用，在 `HTTP 204` 版本未变时零 `JSON.parse` 原引用返回；`App.tsx` 在 `/api/shell` 结构未变时复用原引用并隔离 `TerminalShell` 重绘；`use-perpetual-depth-verify.ts` 与 `use-perpetual-feed.ts` 在 `document.hidden` 时暂停后台深度校验与超时 SSE，切回可见立即恢复。
+
+## 合约价差独立入口（`#/perpetual`，2026-12-30，R2，回滚版本 `v0.417.1`）
+
+- **导航与路由**：在「市场与机会」（`market`）工作区将「合约价差」从「行情监控」（`#/monitor`）子页签拆为独立一级入口 `#/perpetual`（紧随「行情监控」，图标复用 `TrendingUp`，不增加首屏包体与入口分块）。「行情监控」仅承载 Anthropic、原油、金油比、海力士与异动行情，且仅在至少有一项可用时显示侧栏入口；服务只启 `perpetual` 时隐藏「行情监控」，直访 `#/monitor` 显示空态引导链接至 `#/perpetual`（旧 `localStorage['monitor:market:v1'] === 'perpetual'` 自动回退至首市场）。移动端底栏快捷入口在仅启 `perpetual` 时由「行情」自动回退为「价差」。
+- **共享开关状态与懒加载隔离**：抽离 `web/src/monitor/monitor-state.ts` 供 `MonitorPage.tsx` 与独立懒加载页 `web/src/monitor-perpetual/PerpetualPage.tsx` 复用同一 `/api/monitor/state` 读取与「运行监控」开关状态机（代次核对、`control_conflict`/未知结果自动重读、关闭态卸载面板、401 登出与防双击锁）。`PerpetualPage.tsx` 静态导入 `monitor.css` 再懒加载 `MonitorPerpetual.tsx`，保持原有样式层叠顺序且开关开启时与状态请求并行预取分块。
+- **旧深链与站内链接兼容**：`web/src/route-parse.ts` 提供 `legacyPerpetualRedirect`，由 `route.ts` 在组件挂载前同步将 `?monitor=perpetual...#/monitor` 与 `#/monitor?monitor=perpetual...` 无痕规范化至 `#/perpetual` 并保留全部 `perpView`、`chart*`、`symbol`/`longExchange`/`shortExchange` 与无关查询参数。`#/perpetual` 内的图表/持仓/资金费排行链接不再写入 `monitor=perpetual`，避免切回 `#/monitor` 被弹回。同步更新 `ChainArbPage`、`CrossExPage`、`NativeSpreadPage`、`fundingbook-form.ts`、行情滚动条永续项跳转（`src/ticker-tape.ts`）与总览驾驶舱永续监控卡片链接（`src/service/global-risk.ts`）。不改动后端 HTTP 接口、配置与存储结构，回退至 `v0.417.1` 无需迁移。

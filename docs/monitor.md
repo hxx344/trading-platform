@@ -1,5 +1,9 @@
 # Monitor 模块：实施方案 v1.0
 
+## 合约价差独立入口（2026-12-30，R2，回滚版本 v0.417.1）
+
+「合约价差」已从「行情监控」（`#/monitor`）的子页签拆为左侧栏「市场与机会」下的独立入口 `#/perpetual`（见 [frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04171)）。独立页复用相同的 `/api/monitor/state` 与 `/api/monitor/perpetual/control`「运行监控」开关状态机及代次核对逻辑，不改动后端接口与采集器；旧书签及站外深链 `?monitor=perpetual...#/monitor`、`#/monitor?monitor=perpetual...`（含图表、持仓跟踪与资金费率排行参数）在路由层无痕规范化至 `#/perpetual`。回滚至 `v0.417.1` 无需配置或数据迁移。
+
 ## PEPE 排行交易入口（2026-12-29，R3）
 
 合约价差和稳定资金费排行复用同一组双向导入校验。仅在 Binance 1000PEPE 和 OKX PEPE 的原始代码、币名、计价、倍率与时效匹配时带入[原生套利](native-spread.md#pepe-交易单位2026-12-29r3)或 [CrossEx](crossex.md#pepe-配比与价差2026-12-29r3)。榜单只传合约和方向，交易页自行核对目录、账户和盘口。缺失或冲突时保留禁用原因。采集、排名和历史窗口不变。回滚按两个交易模块的流程核清后退至 `v0.408.1`。

@@ -172,10 +172,12 @@ test('#67 市场整体替换、失败重试、空市场与异动选择、401 后
   assert.equal(calls.filter(path => path.startsWith('/api/monitor/')).length, count);
 });
 
-test('#67 注册表每个市场的开关只有在完整状态与导航代次一致时才可用', async t => {
+test('#67 注册表每个市场的开关只有在完整状态与导航代次一致时才可用；合约价差在独立 #/perpetual 核对', async t => {
   const controls = Object.fromEntries(shellMarkets.map(market => [market, control(1, false)]));
   const { page, model, tick, checking } = await monitor(t, controls);
-  for (const market of shellMarkets) {
+  const monitorOnly = shellMarkets.filter(market => market !== 'perpetual');
+  assert.equal(await page.getByRole('tab', { name: '合约价差', exact: true }).count(), 0);
+  for (const market of monitorOnly) {
     await page.getByRole('tab', { name: labels[market], exact: true }).click();
     await page.getByRole('switch', { checked: false }).waitFor();
     model.controls = { ...model.scopes, [market]: control(2, false) };
@@ -186,5 +188,30 @@ test('#67 注册表每个市场的开关只有在完整状态与导航代次一�
     await tick('/api/shell', 2_000);
     await page.getByRole('switch', { checked: false }).waitFor();
   }
+  await hash(page, '/perpetual');
+  await page.getByRole('switch', { name: '合约价差运行监控', checked: false }).waitFor();
+  model.controls = { ...model.scopes, perpetual: control(2, false) };
+  await tick('/api/monitor/state', 60_000);
+  await checking.waitFor();
+  assert.equal(await page.getByRole('switch').count(), 0, 'perpetual');
+  model.scopes = model.controls;
+  await tick('/api/shell', 2_000);
+  await page.getByRole('switch', { name: '合约价差运行监控', checked: false }).waitFor();
+});
+
+test('旧 localStorage 存 perpetual 回退首市场；仅启永续时隐藏行情监控并给出空态引导', async t => {
+  const { page, model, tick, checking } = await monitor(t, { oil: control(1), perpetual: control(1, false) });
+  await page.evaluate(() => localStorage.setItem('monitor:market:v1', 'perpetual'));
+  await page.reload();
+  await page.locator('[data-monitor="oil"]').waitFor();
+  assert.equal(await page.getByRole('tab', { name: '合约价差', exact: true }).count(), 0);
+
+  model.scopes = model.controls = { perpetual: control(2, false) };
+  await tick('/api/shell', 2_000);
+  await page.getByText('本服务未启用其他行情监控').waitFor();
+  assert.equal(await checking.count(), 0);
+  await page.getByRole('link', { name: '打开合约价差' }).click();
+  await page.waitForURL('**/#/perpetual');
+  await page.getByRole('switch', { name: '合约价差运行监控', checked: false }).waitFor();
 });
 });

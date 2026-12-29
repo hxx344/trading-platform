@@ -2,14 +2,14 @@
 // unified platform plan's order and leave out workspaces with no entry.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRoute } from '../web/src/route-parse.ts';
+import { legacyPerpetualRedirect, parseRoute } from '../web/src/route-parse.ts';
 import { breadcrumbOf, entryOf, navEntries, tabHref, workspaceGroups, type NavEntry } from '../web/src/workspace-nav.ts';
 
 test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
     // 默认首页为全平台总览驾驶舱 (#/overview)：#/, 空地址与未知地址（含已下线的 ASTER 配对与 aster-wick）均落于此。
     ['', 'overview', '总览与资产'], ['#/', 'overview', '总览与资产'], ['#/overview', 'overview', '总览与资产'], ['#/analytics', 'analytics', '总览与资产'], ['#/analytics/', 'analytics', '总览与资产'], ['#/pair/xau', 'overview', '总览与资产'], ['#/pair/', 'overview', '总览与资产'],
-    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/token-regime', 'token-regime', '市场与机会'], ['#/token-regime/ondo', 'token-regime', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
+    ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/perpetual', 'perpetual', '市场与机会'], ['#/perpetual/', 'perpetual', '市场与机会'], ['#/perpetual/x', 'overview', '总览与资产'], ['#/token-regime', 'token-regime', '市场与机会'], ['#/token-regime/ondo', 'token-regime', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
     ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/rh-lighter', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
     ['#/native-accounts', 'native-accounts', '交易中心'], ['#/native-accounts/okx', 'native-accounts', '交易中心'], ['#/native-accounts/rh-lighter', 'native-accounts', '交易中心'], ['#/native-accounts/unknown', 'overview', '总览与资产'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
@@ -45,6 +45,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['overview', 'analytics', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为绩效归因、资产、持仓与 AI 每日汇报');
+  assert.deepEqual(all.find(group => group.id === 'market')!.entries, ['monitor', 'perpetual', 'news', 'var-screener', 'token-regime'], '市场与机会下合约价差紧随行情监控');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
@@ -58,10 +59,41 @@ test('已打开页面保留已解析的子路由，不复制查询参数或未�
     '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo',
     '#/funding-arb', '#/funding-arb/crypto/CAP',
     '#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/dump', '#/cap-yt/alerts',
-    '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/replay', '#/settings', '#/unknown',
+    '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/perpetual', '#/replay', '#/settings', '#/unknown',
   ]) {
     const route = parseRoute(hash), href = tabHref(route);
     assert.deepEqual(parseRoute(href), route);
     assert.ok(!href.includes('?') && !href.includes('unknown'));
+  }
+});
+
+test('旧合约价差深链（?monitor=perpetual#/monitor 及 #/monitor?monitor=perpetual）规范化至 #/perpetual 并保留查询参数', () => {
+  assert.equal(legacyPerpetualRedirect('https://tp.local/?monitor=perpetual#/monitor'), 'https://tp.local/#/perpetual');
+  assert.equal(legacyPerpetualRedirect('https://tp.local/?monitor=perpetual#/monitor/'), 'https://tp.local/#/perpetual');
+  assert.equal(
+    legacyPerpetualRedirect('https://tp.local/?lang=zh&monitor=perpetual&perpView=chart&chartBase=BTC&chartLong=binance%3ABTCUSDT&chartShort=bybit%3ABTCUSDT&chartDays=7#/monitor'),
+    'https://tp.local/?lang=zh&perpView=chart&chartBase=BTC&chartLong=binance%3ABTCUSDT&chartShort=bybit%3ABTCUSDT&chartDays=7#/perpetual',
+  );
+  assert.equal(
+    legacyPerpetualRedirect('https://tp.local/?monitor=perpetual&perpView=positions&symbol=ETH#/monitor'),
+    'https://tp.local/?perpView=positions&symbol=ETH#/perpetual',
+  );
+  assert.equal(
+    legacyPerpetualRedirect('https://tp.local/#/monitor?monitor=perpetual&perpView=funding-ranking'),
+    'https://tp.local/?perpView=funding-ranking#/perpetual',
+  );
+  assert.equal(
+    legacyPerpetualRedirect('https://tp.local/?monitor=perpetual&perpView=positions#/perpetual'),
+    'https://tp.local/?perpView=positions#/perpetual',
+  );
+  for (const unchanged of [
+    'https://tp.local/#/monitor',
+    'https://tp.local/?monitor=oil#/monitor',
+    'https://tp.local/?perpView=chart#/monitor',
+    'https://tp.local/?perpView=positions#/perpetual',
+    'https://tp.local/#/monitor?monitor=oil',
+    'not-a-valid-url',
+  ]) {
+    assert.equal(legacyPerpetualRedirect(unchanged), null, unchanged);
   }
 });

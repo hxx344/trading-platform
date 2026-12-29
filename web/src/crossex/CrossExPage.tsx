@@ -30,11 +30,12 @@ const CrossExAccountPanel = lazy(() => import('./CrossExAccountPanel.tsx').then(
 const CrossExProgressPanel = lazy(() => import('./CrossExProgressPanel.tsx').then(m => ({ default: m.CrossExProgressPanel })));
 const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 
-type TextField = Exclude<keyof Draft, 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
+type TextField = Exclude<keyof Draft, 'addition' | 'conditions' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg'>;
 
 function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings: boolean }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
+  const adding = draft.addition;
   const limitVenues = [...new Set([activePair.legA.venue, activePair.legB.venue].filter(limitOnlyVenue))];
   const limitLabel = limitVenues.map(v => v === 'LIGHTER' ? 'Lighter' : 'Hyperliquid').join(' 和 ');
   const maker = isMakerMode(draft.mode);
@@ -132,11 +133,22 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
     >
       <fieldset disabled={busy || vm.switchingPair} aria-label="委托参数">
         <div className="cx-seg cx-action">
-          <button type="button" aria-pressed={opening} onClick={() => { if (!opening) edit({ action: 'open', unit: 'amount', qty: '' }); }}>开仓</button>
+          <button type="button" aria-pressed={opening} disabled={!opening && !!vm.additionRow && vm.additionDisabled} onClick={() => {
+            if (opening) return;
+            if (vm.additionRow) vm.fillAddition();
+            else edit({ action: 'open', unit: 'amount', qty: '' });
+          }}>{adding || (!opening && vm.additionRow) ? '加仓' : '开仓'}</button>
           <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>
             {marketHedge && draft.mode === 'maker' ? '平仓' : '只减平仓'}
           </button>
         </div>
+        {opening && !adding && vm.additionRow && <button type="button" className="button secondary" disabled={vm.additionDisabled}
+          onClick={() => vm.fillAddition()}>{vm.additionRow.job?.plan.action === 'open' || vm.additionRow.job?.previousOpen
+            ? '沿用上次开仓参数加仓' : '按当前配对加仓'}</button>}
+        {adding && <div className="cx-line">
+          <small>{adding.restored ? '已按上次开仓计划填入，可修改本次增量。' : '未找到本组开仓参数，请填写本次增量并核对执行设置。'}</small>
+          <button type="button" className="button secondary" onClick={vm.cancelAddition}>取消加仓</button>
+        </div>}
         {isLegacyPair && <div className="cx-line"><b>空腿交易所</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
             <button key={v} type="button" aria-pressed={draft.short === v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
@@ -185,7 +197,13 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
             <button type="button" aria-pressed={draft.timed} onClick={() => edit({ timed: true })}>分时</button>
           </div>
         </div>
-        {amount ? field('amount', isLegacyExec ? '每腿参考金额' : '主腿参考金额', isLegacyExec ? 'USDT' : 'USD') : field('qty', isLegacyExec ? '每腿总股数' : equityUnits ? '主腿总股数' : '主腿总数量', legABase)}
+        {amount ? field('amount', adding ? '本次加仓参考金额' : isLegacyExec ? '每腿参考金额' : '主腿参考金额', isLegacyExec ? 'USDT' : 'USD')
+          : field('qty', adding ? (isLegacyPair ? '每腿加仓股数' : '主腿加仓数量') : isLegacyExec ? '每腿总股数' : equityUnits ? '主腿总股数' : '主腿总数量', legABase)}
+        {adding && !preview && vm.existingQty && <small className="muted">
+          {isLegacyPair ? '每腿' : '主腿'}现有 <b>{vm.existingQty}</b> {sizeUnit}
+          {estimate?.plan && <>，本次新增 <b>{estimate.plan.qty}</b> {sizeUnit}，完成后合计 <b>{new Decimal(vm.existingQty).plus(estimate.plan.qty).toFixed()}</b> {sizeUnit}</>}
+        </small>}
+        {adding && vm.additionRow?.adl && <Callout tone="warning">启动加仓后本组 ADL 保护会解除，需重新核对开启。</Callout>}
         {!emptyAmount && amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
         {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
@@ -219,11 +237,9 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !vm.reviewing && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
-        <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
+        <b>{adding ? '实盘加仓预览' : '实盘预览'} · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan, false, { portfolio: state.portfolio })}</p>
-        {opening && vm.existingQty && <p>{isLegacyPair
-          ? `当前持仓 ${vm.existingQty} 股，本次开仓 ${preview.plan.qty} 股，完成后每腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。`
-          : `当前主腿持仓 ${vm.existingQty} ${sizeUnit}，本次开仓 ${preview.plan.qty} ${sizeUnit}，完成后主腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} ${sizeUnit}。`}</p>}
+        {opening && vm.existingQty && <p>{isLegacyPair ? '当前持仓' : '当前主腿持仓'} {vm.existingQty} {sizeUnit}，本次{adding ? '加仓' : '开仓'} {preview.plan.qty} {sizeUnit}，完成后{isLegacyPair ? '每腿' : '主腿'}合计 {new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} {sizeUnit}。</p>}
         <p>{previewLimits(preview)}</p>
         {isMakerMode(preview.plan.mode) && <p>
           {preview.plan.mode === 'rpi' ? '需 RPI 做市权限' : '无需 RPI 权限'}，拒单不换模式。
@@ -252,7 +268,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
         disabled={busy || !!deny}
         title={busy ? '请求处理中，请稍候' : deny ?? undefined}
       >
-        预览实盘{opening ? '开仓' : '平仓'}
+        预览实盘{adding ? '加仓' : opening ? '开仓' : '平仓'}
       </button>}
     </form>
   </section>;

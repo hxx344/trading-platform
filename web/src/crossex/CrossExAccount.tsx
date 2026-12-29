@@ -457,6 +457,8 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             <ChevronUp size={14} aria-hidden="true" />
           </button>
         )}
+        {vm.additionRow && <button type="button" className="button secondary" disabled={vm.additionDisabled}
+          onClick={() => { vm.fillAddition(); jump('.cx-ticket'); }}>本组加仓</button>}
         {canFillClose && <button type="button" className="button primary" disabled={vm.busy || vm.unavailable} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>

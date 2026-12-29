@@ -2,7 +2,7 @@ import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
 import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
-import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PortfolioRow, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
@@ -477,6 +477,7 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
     ? error.message + hint : null;
 }
 export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
+  addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & { uid: string; jobId?: string; restored: boolean };
   conditions?: Partial<Record<keyof NonNullable<Plan['korea']>, string>>;
   mode: NonNullable<Plan['mode']>;
   makerLeg: MakerLeg;
@@ -506,6 +507,50 @@ export function entryDraft(pair?: PairConfig): Draft {
 
 export function activePairOfDraft(draft: Pick<Draft, 'pair' | 'short'>): PairConfig {
   return draft.pair && !isLegacyKoruPair(draft.pair) ? draft.pair : legacyKoruPair(draft.short);
+}
+
+export function canAddToPair(row: PortfolioRow): boolean {
+  const { pair, job } = row;
+  if (!isTradingPair(pair) || pairKey(pair) !== row.key || row.pending || row.residual || row.pendingLeverage ||
+      row.dividendOwned || (job && (job.plan.dividendMandate || !samePair(resolvePair(job.plan), pair) ||
+        (job.status !== 'completed' && job.status !== 'stopped') || job.pending || job.ioc || job.pendingHedge || job.hedgeCheck))) return false;
+  const a = new D(row.ownedA).times(signedFactor(pair.legA.side));
+  const b = new D(row.ownedB).times(signedFactor(pair.legB.side));
+  return a.gt(0) && b.gt(0) && (pair.ratioMode !== 'qty' || a.times(pair.ratio).eq(b));
+}
+
+// 从已受理的数量计划重建表单。旧金额已经折算，不能按今天的价格反推或复用上一组的输入。
+export function additionDraft(row: PortfolioRow, uid: string): Draft | null {
+  if (!canAddToPair(row)) return null;
+  const { job, pair, key, revision, ownedA, ownedB } = row;
+  const source = job?.plan.action === 'open' ? job.plan : job?.previousOpen;
+  const draft: Draft = {
+    ...entryDraft(pair), unit: 'quantity', timed: false, sliceAmount: '',
+    addition: { uid, key, revision, ownedA, ownedB, jobId: job?.id, restored: !!source },
+  };
+  if (!source) return draft;
+  const { qty, slice, intervalSec, mode, spreadBps, slippageBps, feeBps, dividend, korea } = source;
+  return {
+    ...draft, mode: mode ?? 'fok', makerLeg: resolveMakerLeg(source), qty, slice,
+    timed: new D(qty).gt(slice) || intervalSec > 1, intervalSec: String(intervalSec),
+    spreadBps, slippageBps, feeBps, dividend,
+    ...(korea && koreaPair(pair) && { conditions: Object.fromEntries(Object.entries(korea).map(([k, v]) => [k, String(v)])) }),
+  };
+}
+
+export function matchesAddition(draft: Draft, state: State, account: Account): boolean {
+  const base = draft.addition;
+  if (!base) return true;
+  const pair = activePairOfDraft(draft);
+  const row = state.portfolio?.pairs.find(r => r.key === base.key);
+  return draft.action === 'open' && account.uid === base.uid && pairKey(pair) === base.key &&
+    !!state.activePair && samePair(state.activePair, pair) && (!state.ownedPair || samePair(state.ownedPair, pair)) &&
+    !!row && canAddToPair(row) && row.revision === base.revision && row.job?.id === base.jobId &&
+    state.revision === base.revision && state.job?.id === base.jobId && !state.rebalance?.pending &&
+    !state.pendingLeverage && !state.pendingConflict && !state.iocConflict && !state.autoRecovering &&
+    row.ownedA === base.ownedA && row.ownedB === base.ownedB &&
+    new D(accountPosFor(account, pair.legA.symbol)).eq(base.ownedA) &&
+    new D(accountPosFor(account, pair.legB.symbol)).eq(base.ownedB);
 }
 
 /**

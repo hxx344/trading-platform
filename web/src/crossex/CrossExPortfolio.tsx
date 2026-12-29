@@ -6,7 +6,7 @@ import type { PortfolioLimits, PortfolioRow, PortfolioView, State } from '../../
 import { clock } from '../labels.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { currentTaskAccount, taskPercent, taskQuantity } from './crossex-display.ts';
-import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
+import { canAddToPair, formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
 import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
@@ -135,6 +135,12 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
       <button type="button" className="button secondary" onClick={inspect} disabled={!selected && vm.busy}>
         {selected ? (vm.switchingPair ? '切换中' : '当前组合') : '切换'}
       </button>
+      {canAddToPair(row) && <button type="button" className="button primary"
+        disabled={vm.additionDisabled || (selected && vm.marketOnly)}
+        title={'填入加仓计划 · ' + title} onClick={() => {
+          vm.fillAddition(row);
+          jump('.cx-ticket');
+        }}>加仓</button>}
       {selected && !vm.switchingPair && job?.status === 'running' && <button type="button" className="button secondary"
         disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停本组</button>}
     </td>

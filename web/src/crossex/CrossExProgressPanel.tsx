@@ -172,6 +172,8 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger"
           disabled={locked || (multiHeld && !handoffReady(state, vm.activeKey))} onClick={() => void vm.control('handoff')}>
           {multiHeld ? '本组已在外部平仓' : '已在外部全平'}</button>}
+        {vm.additionRow && <button type="button" className="button secondary" disabled={vm.additionDisabled}
+          onClick={() => { vm.fillAddition(); jump('.cx-ticket'); }}>填入加仓计划</button>}
         {canClose && <button type="button" className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>

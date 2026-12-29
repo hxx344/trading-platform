@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { DEFAULT_REBALANCE_CONFIG, pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
-  activePairOfDraft, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, additionDraft, matchesAddition, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   checkRebalanceConfirmDrift, checkRemainingMargin, classifyRiskLevel, closeSwitchPatch, computeRemainingMargin, conflictResolveBarrier, confirmedRefusal, confirmMode, costTone,
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, entryDraft, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
@@ -86,6 +86,64 @@ const market = {
   gate: { venue: 'GATE', mark: '10', rule: { step: '0.1' } },
   short: { venue: 'BINANCE', mark: '10.01', rule: { step: '0.01' } },
 };
+
+test('加仓按开仓计划回填双腿、增量和条件，不带入原进度、实盘杠杆与授权', () => {
+  const pair = PAIR_PRESETS[2];
+  const korea = { maxDiscountBps: 0, maxPremiumBps: 3.5, maxNakedSec: 8 };
+  const plan = { pair, action: 'open', mode: 'maker', makerLeg: 'B', qty: '7.5', slice: '2', intervalSec: 23,
+    spreadBps: '0', slippageBps: '17', feeBps: '3.1', dividend: '0.05', korea, short: 'BINANCE',
+    capital: '4532', legALeverage: '50', legBLeverage: '25', gateLeverage: '50', shortLeverage: '25' };
+  const job = { id: 'a', plan, status: 'stopped', done: '6', startOwned: '4', autoResume: { until: 20000 } };
+  const row = { key: pairKey(pair), revision: 5, pair, job, ownedA: '-10', ownedB: '27' };
+  const draft = additionDraft(row, '42');
+  assert.equal(draft.unit, 'quantity');
+  assert.equal(draft.amount, '');
+  assert.equal(draft.timed, true);
+  assert.equal(draft.intervalSec, '23');
+  assert.deepEqual(draft.conditions, { maxDiscountBps: '0', maxPremiumBps: '3.5', maxNakedSec: '8' });
+  const account = { uid: '42', leverage: { BINANCE: '8' }, leverageBySymbol: { [pair.legB.symbol]: '4' },
+    positionsBySymbol: { [pair.legA.symbol]: '-10', [pair.legB.symbol]: '27' } };
+  const quotes = { gate: { ...market.gate, ...pair.legA }, short: { ...market.short, ...pair.legB } };
+  assert.deepEqual(toPlan(draft, quotes, account, true), { ...plan, capital: DEFAULT_DRAFT.capital,
+    gateLeverage: '8', shortLeverage: '4', legALeverage: '8', legBLeverage: '4' });
+  for (const key of ['startOwned', 'done', 'autoResume', 'previewId', 'requestId']) assert.ok(!(key in draft));
+  const state = { portfolio: { pairs: [row] }, activePair: pair, revision: 5, job };
+  assert.ok(matchesAddition(draft, state, account));
+  for (const patch of [{ revision: 6 }, { job: { ...job, id: 'b' } }, { autoRecovering: true },
+    { rebalance: { pending: {} } }, { pendingConflict: true }, { portfolio: { pairs: [] } }]) {
+    assert.equal(matchesAddition(draft, { ...state, ...patch }, account), false);
+  }
+  assert.equal(matchesAddition(draft, state, { ...account, uid: '99' }), false);
+  assert.equal(matchesAddition(draft, state, { ...account, positionsBySymbol: { ...account.positionsBySymbol, [pair.legB.symbol]: '28' } }), false);
+});
+
+test('部分平仓后加仓只取本组开仓参数，旧账缺参数时留空，残腿、未决和除息仓不放行', () => {
+  const pair = PAIR_PRESETS[1];
+  const previousOpen = { mode: 'rpi', qty: '120', slice: '30', intervalSec: 24, spreadBps: '-2.8', slippageBps: '11', feeBps: '2', dividend: '0' };
+  const plan = { ...previousOpen, action: 'close', short: 'OKX', mode: 'fok', qty: '3', slice: '3', spreadBps: '14' };
+  const job = { id: 'closed', status: 'completed', plan };
+  const row = { key: pairKey(pair), pair, ownedA: '117', ownedB: '-117', revision: 5, job };
+  const restored = additionDraft({ ...row, job: { ...job, previousOpen } }, '42');
+  assert.equal(restored.short, 'OKX');
+  assert.equal(restored.mode, 'rpi');
+  assert.equal(restored.qty, '120');
+  assert.equal(restored.spreadBps, '-2.8');
+  for (const source of [job, null]) {
+    const empty = additionDraft({ ...row, job: source }, '42');
+    assert.equal(empty.addition.restored, false);
+    assert.equal(empty.qty, '');
+    assert.equal(empty.amount, '');
+    assert.throws(() => toPlan(empty, { ...market, short: { ...market.short, venue: 'OKX' } }, null), /股数/);
+  }
+  for (const patch of [{ pending: true }, { pendingLeverage: true }, { residual: true }, { dividendOwned: true },
+    { ownedA: '0', ownedB: '0' }, { ownedA: '118' }, { ownedA: '-117' }, { key: pairKey(PAIR_PRESETS[0]) }]) {
+    assert.equal(additionDraft({ ...row, ...patch }, '42'), null);
+  }
+  for (const patch of [{ status: 'paused' }, { status: 'running' }, { status: 'review' }, { pending: {} }, { ioc: {} },
+    { pendingHedge: {} }, { hedgeCheck: {} }, { plan: { ...plan, pair: PAIR_PRESETS[0] } }, { plan: { ...plan, dividendMandate: {} } }]) {
+    assert.equal(additionDraft({ ...row, job: { ...job, ...patch } }, '42'), null);
+  }
+});
 
 test('Lighter 从价差或自定义进入默认普通挂单，双 FOK 和 Lighter RPI 不能生成委托', () => {
   const a = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC', side: 'LONG' };

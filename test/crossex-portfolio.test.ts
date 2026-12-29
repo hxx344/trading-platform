@@ -492,6 +492,58 @@ test('共用 Gate 多仓分组持有，交集排队且只平本组，单向账�
   await assert.rejects(f.launch(koru,'close'));
 });
 
+test('共享腿部分平仓后保留本组开仓参数，重启后加仓只发增量并重验底仓和限额', async t => {
+  const f = await fixture(t);
+  const sibling = pair('BTC', 'OKX');
+  f.a.leverageBySymbol![sibling.legB.symbol] = '5';
+  for (const p of [btc, sibling]) {
+    await f.launch(p, 'open', { spreadBps: p === btc ? '-31' : '-25', intervalSec: 17, feeBps: '2.6' });
+    await f.svc.tick();
+  }
+  for (const qty of ['2', '1']) {
+    await f.launch(btc, 'close', { qty, slice: qty, slippageBps: '12' });
+    await f.svc.tick();
+  }
+  const saved = (await f.state(btc)).job?.previousOpen;
+  f.restart();
+  const before = await f.state(btc);
+  assert.equal(before.job?.status, 'completed');
+  assert.deepEqual(before.job?.previousOpen, saved);
+  assert.deepEqual(before.job?.previousOpen, {
+    mode: 'fok', qty: '10', slice: '10', intervalSec: 17, spreadBps: '-31', slippageBps: '5', feeBps: '2.6', dividend: '0',
+  });
+  assert.equal(before.account?.positionsBySymbol?.[btc.legA.symbol], '7');
+  assert.equal(f.orders.length, 8);
+  const add = { qty: '3', slice: '3' };
+  f.a.positionsBySymbol![btc.legA.symbol] = '18';
+  await assert.rejects(f.launch(btc, 'open', add), /持仓|归属|仓位/);
+  f.a.positionsBySymbol![btc.legA.symbol] = '17';
+  assert.equal(f.orders.length, 8);
+  await f.launch(btc, 'open', add);
+  const started = (await f.state(btc)).job!;
+  assert.equal(started.startOwned, '7');
+  assert.equal(started.done, '0');
+  assert.equal(started.previousOpen, undefined);
+  await assert.rejects(f.launch(btc, 'open', add));
+  await f.svc.tick();
+  assert.deepEqual(f.orders.slice(8).map(o => [intentSymbol(o), o.qty, o.side]), [
+    [btc.legA.symbol, '3', 'BUY'], [btc.legB.symbol, '3', 'SELL'],
+  ]);
+  const after = await f.state(btc);
+  assert.equal(after.job?.status, 'completed');
+  assert.equal(after.job?.done, '3');
+  assert.equal(after.account?.positionsBySymbol?.[btc.legA.symbol], '10');
+  assert.equal(f.a.positionsBySymbol![btc.legA.symbol], '20');
+  assert.equal((await f.state(sibling)).job?.plan.spreadBps, '-25');
+  assert.equal((await f.state(sibling)).account?.positionsBySymbol?.[sibling.legB.symbol], '-10');
+  // 额度在每批发送前按两腿底仓加本批名义预留。
+  await f.manage('limits', { limits: { concurrency: 3, maxPairUsd: '240', maxTotalUsd: '0' } });
+  await f.launch(btc, 'open', add);
+  await f.svc.tick();
+  assert.match((await f.state(btc)).job!.message, /限额/);
+  assert.equal(f.orders.length, 10);
+});
+
 test('保存、独立暂停、急停与限额持久化，过期全局命令和未知委托不能放行', async t => {
   const f = await fixture(t);
   const initial = f.svc.readonlyState();

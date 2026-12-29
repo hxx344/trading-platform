@@ -330,6 +330,113 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只发送确认增量，1280 / 390', { timeout: 40000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders } = await desk(t);
+  const submit = async (action, qty, spreadBps, slippageBps) => {
+    const { previewId } = await service.preview({
+      action, short: 'OKX', pair: okx, qty, slice: qty, intervalSec: 17,
+      spreadBps, slippageBps, capital: '100000', gateLeverage: '25', shortLeverage: '12', feeBps: '3.5', dividend: '0',
+    }, 'fixture');
+    await service.command('start', { confirm: true, requestId: 'existing-' + action, previewId, portfolioKey: pairKey(okx) }, 'fixture');
+    await service.tick();
+    assert.equal((await service.state('OKX', 'fixture', { pair: okx })).job.status, 'completed');
+  };
+  await submit('open', '20', '-31', '14');
+  const writes = [];
+  page.on('request', req => {
+    if (req.url().includes('/write/crossex/start')) writes.push(req.postDataJSON());
+  });
+  await open();
+  const ticket = page.locator('.cx-ticket');
+  const add = panel.getByRole('button', { name: '加仓', exact: true });
+  const qty = ticket.getByLabel('每腿加仓股数');
+  const preview = button('预览实盘加仓');
+  await ticket.getByLabel('每腿参考金额').fill('1234');
+  await button('组合收益').click();
+  await add.click();
+  await ticket.getByText(/每腿现有 20 股，本次新增 20 股，完成后合计 40 股/).waitFor();
+  assert.equal(await button('OKX').getAttribute('aria-pressed'), 'true');
+  assert.equal(await qty.inputValue(), '20');
+  assert.equal(await ticket.getByLabel('每批上限').inputValue(), '20');
+  assert.equal(await ticket.getByLabel('批次间隔').inputValue(), '17');
+  assert.equal(await ticket.getByLabel('最低价差').inputValue(), '-31');
+  assert.equal(await ticket.getByLabel('单腿滑点上限').inputValue(), '14');
+  await qty.fill('5');
+  await ticket.getByText(/每腿现有 20 股，本次新增 5 股，完成后合计 25 股/).waitFor();
+  await layout(page, 'add-1280');
+  assert.equal(orders.length, 2);
+  await page.route('**/api/crossex/preview', async route => {
+    const response = await (await route.fetch()).json();
+    response.plan.qty = '25';
+    await route.fulfill({ json: response });
+  }, { times: 1 });
+  await preview.click();
+  await page.getByText(/加仓预览与当前持仓或本次增量不一致/).waitFor();
+  assert.equal(await ticket.locator('.cx-preview').count(), 0);
+  assert.equal(writes.length, 0);
+  await preview.click();
+  await ticket.locator('.cx-preview').getByText(/本次加仓 5 股，完成后每腿合计 25 股/).waitFor();
+  await button('确认实盘计划').click();
+  await page.getByRole('dialog').getByText(/本次加仓 5 股/).waitFor();
+  await confirm('取消');
+  await button('Binance').click();
+  assert.equal(await ticket.getByLabel('每腿参考金额').inputValue(), '1234');
+  await button('OKX').click();
+  await ticket.getByText(/每腿现有 20 股/).waitFor();
+  assert.equal(await qty.inputValue(), '5');
+  assert.equal(await ticket.locator('.cx-preview').count(), 0);
+  await preview.click();
+  await ticket.locator('.cx-preview').waitFor();
+  await submit('close', '3', '-150', '24');
+  await ticket.getByText(/加仓前的持仓或任务已变化/).waitFor();
+  assert.equal(await ticket.locator('.cx-preview').count(), 0);
+  assert.ok(await preview.isDisabled());
+  assert.equal(writes.length, 0);
+  await page.setViewportSize(mobile);
+  await button('持仓风险').click();
+  await button('本组加仓').click();
+  assert.equal(await qty.inputValue(), '20');
+  await button('取消加仓').click();
+  assert.equal(await ticket.getByLabel('每腿参考金额').inputValue(), '');
+  await button('沿用上次开仓参数加仓').click();
+  assert.equal(await qty.inputValue(), '20');
+  await qty.fill('9');
+  await button('填入加仓计划').click();
+  assert.equal(await qty.inputValue(), '20');
+  assert.equal(await ticket.getByLabel('最低价差').inputValue(), '-31');
+  assert.equal(await ticket.getByLabel('单腿滑点上限').inputValue(), '14');
+  await button('只减平仓').click();
+  assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '17');
+  await ticket.getByRole('button', { name: '加仓', exact: true }).click();
+  assert.equal(await qty.inputValue(), '20');
+  await qty.fill('4');
+  await ticket.getByText(/每腿现有 17 股，本次新增 4 股，完成后合计 21 股/).waitFor();
+  await layout(page, 'add-390');
+  const request = page.waitForRequest('**/api/crossex/preview');
+  await preview.click();
+  const { plan } = (await request).postDataJSON();
+  assert.equal(pairKey(plan.pair), pairKey(okx));
+  assert.equal(plan.action, 'open');
+  assert.equal(plan.qty, '4');
+  assert.equal(plan.slice, '4');
+  assert.equal(plan.feeBps, '3.5');
+  assert.equal(plan.addition, undefined);
+  await button('确认实盘计划').click();
+  await page.getByRole('dialog').getByText(/当前持仓 17 股，完成后每腿合计 21 股/).waitFor();
+  assert.equal(writes.length, 0);
+  await confirm('确认发送实盘委托');
+  await panel.getByText('开仓 · 执行中').waitFor();
+  assert.equal(await add.count(), 0);
+  assert.equal(await qty.count(), 0);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].portfolioKey, pairKey(okx));
+  await service.tick();
+  assert.deepEqual(orders.slice(4).map(o => [o.venue, o.qty, o.reduceOnly]), [['GATE', '4', false], ['OKX', '4', false]]);
+  const after = await service.state('OKX', 'fixture', { pair: okx });
+  assert.equal(after.job.startOwned, '17');
+  assert.deepEqual(after.owned, { GATE: '21', OKX: '-21', BINANCE: '0' });
+});
+
 test('CrossEx 共享 Gate 的两组计划独立启动和暂停，全部停发与急停经原路由生效', { timeout: 30000 }, async t => {
   const { page, panel, button, confirm, open, service, orders } = await desk(t);
   const rows = panel.locator('tbody tr');

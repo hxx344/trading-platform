@@ -635,6 +635,9 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  /** 仅供仍有持仓的组合回填委托。平仓任务替换开仓任务时保留，不能作为授权或进度。 */
+  previousOpen?: Pick<Plan, 'mode' | 'makerLeg' | 'qty' | 'slice' | 'intervalSec' | 'spreadBps' |
+    'slippageBps' | 'feeBps' | 'dividend' | 'korea'>;
   genericRepair?: import('./generic-exec.ts').GenericRepair;
   /** Display only. Never used to authorize execution or reconcile an order. */
   pushChecks?: { at: number; reason: string; result: string; count?: number }[];
@@ -679,6 +682,7 @@ export interface Job {
 }
 export interface PortfolioLimits { concurrency: number; maxTotalUsd: string; maxPairUsd: string }
 export interface PortfolioRow {
+  dividendOwned?: boolean;
   pendingLeverage?: boolean;
   key: string;
   pair: PairConfig;

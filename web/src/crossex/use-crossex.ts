@@ -1,6 +1,6 @@
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, PortfolioRow, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
@@ -18,9 +18,9 @@ import {
 import { readAccessDenied } from '../live-resource.ts';
 import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import {
-  activePairOfDraft, availableToCloseForPair, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
+  activePairOfDraft, additionDraft, availableToCloseForPair, balanceBarrier, canAddToPair, canArchiveMissing, canHandoffConflict, canSettleLeverage,
   confirmedRefusal, confirmMode, conflictResolveBarrier, DEFAULT_DRAFT, entryDraft, type ConflictSlot, type Draft, type RebalanceDraftEnvelope,
-  leverageDraft, matchedBase, num, ownershipError, pairLeverageDraft, previewLimits, refusalHint, resolveConflictTarget,
+  leverageDraft, matchedBase, matchesAddition, num, ownershipError, pairLeverageDraft, previewLimits, refusalHint, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import {
@@ -28,6 +28,7 @@ import {
   type StepUpFailure,
 } from './crossex-write.ts';
 import type { CalloutTone } from '../StateViews.tsx';
+import { currentTaskAccount } from './crossex-display.ts';
 import { handoffReady, handoffVersion, heldRows, matchesPortfolio, portfolioOccupied, sameHandoff, showAccountHandoff, type PortfolioChange } from './portfolio-form.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
@@ -174,19 +175,20 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (lock.current || stopLock.current) return;
     setPreview(null);
     revision.current++;
-    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined } : {}), ...patch }));
+    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, addition: undefined } : {}), ...patch }));
   }
 
-  function selectPair(nextPair: PairConfig) {
+  function selectPair(nextPair: PairConfig, replacement?: Draft) {
     if (lock.current || stopLock.current) return;
-    if (state?.portfolio && samePair(nextPair, activePair)) return;
+    if (!replacement && state?.portfolio && samePair(nextPair, activePair)) return;
     revision.current++;
     setBanner(null);
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
     if (state?.portfolio) {
-      drafts.current.set(activeKey, draft);
+      if (!samePair(nextPair, activePair)) drafts.current.set(activeKey, draft);
+      if (replacement) return updateDraft(replacement);
       const saved = drafts.current.get(pairKey(nextPair));
       const next = saved ?? entryDraft(nextPair);
       // 没有操作过的初始试算保留既有默认值。手填金额、数量和条件只属于原组合。
@@ -219,8 +221,23 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     });
   }
 
+  const activeRow = state?.portfolio?.pairs.find(row => row.key === activeKey);
+  const additionRow = activeRow && !marketOnly && canAddToPair(activeRow) ? activeRow : undefined;
+  const freshAccount = state && currentTaskAccount(state, now);
+  const additionDisabled = busy || unavailable || !freshAccount || !!freshAccount.openBlocked || !!state?.pendingLeverage;
+  function fillAddition(row: PortfolioRow | undefined = additionRow) {
+    if (!row || additionDisabled || !freshAccount || !state?.portfolio?.pairs.includes(row)) return;
+    const next = additionDraft(row, freshAccount.uid);
+    if (next) selectPair(row.pair, next);
+  }
+  const additionChanged = !!draft.addition && !switchingPair &&
+    (!state || !account || !matchesAddition(draft, state, account));
+  useEffect(() => {
+    if (additionChanged) setPreview(null);
+  }, [additionChanged]);
+
   // A changing mark must not resize a plan that is already waiting for confirmation.
-  const livePreview = !marketOnly && preview && preview.account.uid === accountId &&
+  const livePreview = !marketOnly && !additionChanged && preview && preview.account.uid === accountId &&
     samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
     preview.plan.action === draft.action &&
     (preview.plan.mode ?? 'fok') === draft.mode &&
@@ -272,6 +289,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           : !state?.configured ? '连接专用账户后可预览实盘'
             : !account || state.accountError ? '等待有效的账户快照'
               : busyJob ? '已有任务，请在上方查看进度'
+                : additionChanged ? '加仓前的持仓或任务已变化，请核对后重新填入'
+                : draft.addition && !freshAccount ? '等待最新账户快照'
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
@@ -346,6 +365,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const result = await submitDomainTrade<Receipt>('crossex', operation, send,
         { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
       if (token === revision.current && result.state !== 'cancelled') {
+        if (operation === 'start' && draft.addition && result.state === 'submitted') {
+          updateDraft(entryDraft(activePair));
+        }
         // A newer ledger notice or maker task state supersedes even a delayed acceptance receipt.
         const makerChange = operation === 'start' ? isMakerMode(body.mode)
           : operation === 'control' && isMakerMode(job?.plan.mode) &&
@@ -381,6 +403,10 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         !Number.isFinite(response.expiresAt)) {
       throw new Error('预览与当前账户、组合、挂单腿或执行模式不一致，请重新预览');
     }
+    if (draft.addition && (!latest.current.state || latest.current.deny ||
+        !matchesAddition(draft, latest.current.state, response.account) || !new Decimal(response.plan.qty).eq(estimate.plan.qty))) {
+      throw new Error('加仓预览与当前持仓或本次增量不一致，请重新核对');
+    }
     if (response.pricing.errors.length && !response.pricing.waitForSpread) throw new Error(response.pricing.errors.join(' · '));
     setPreview(response);
   });
@@ -401,6 +427,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
       summary(plan, false, { portfolio: state?.portfolio }),
+      ...(draft.addition ? ['本次加仓 ' + plan.qty + ' ' + unit + '。' + (activeRow?.adl ? '启动后本组 ADL 保护会解除，需重新核对开启。' : '')] : []),
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' ' + unit + (isLegacyKoruPair(planPair) ? '，完成后每腿合计 ' : '，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' ' + unit + '。'] : []),
       previewLimits(livePreview),
       isMakerMode(plan.mode)
@@ -413,7 +440,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : '两腿依次发送，可能只成交一腿。',
       '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
-    if (!await tradeDialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
+    if (!await tradeDialog.confirm(message, { title: '确认实盘' + (draft.addition ? '加仓' : plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
     if (tradeInvalid() || current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
       setPreview(null);
@@ -935,6 +962,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
+    additionRow, additionDisabled, fillAddition, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
     toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,

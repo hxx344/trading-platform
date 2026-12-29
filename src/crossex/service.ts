@@ -269,6 +269,15 @@ export function openCrossEx(options: ServiceOptions) {
   return createPortfolio(options, openEngine);
 }
 
+// 连续部分平仓只保留同一组的普通开仓参数，不复制执行授权、账户读数或历史任务链。
+function previousOpening(job: Job | null, pair: PairConfig): Job['previousOpen'] {
+  if (!job || job.plan.dividendMandate || pairKey(resolvePair(job.plan)) !== pairKey(pair)) return;
+  if (job.plan.action === 'close') return job.previousOpen;
+  const { mode, makerLeg, qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend, korea } = job.plan;
+  return { qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend,
+    ...(mode && { mode }), ...(makerLeg && { makerLeg }), ...(korea && { korea }) };
+}
+
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
   const allowAutoResume = (draft: Ledger, { restoreClose, continuousReprice }: Record<string, unknown> = {}) => {
     const job = draft.job!;
@@ -1814,7 +1823,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const baseOwned = isLegacy ? draft.owned.GATE : new D(ownedQtyFor(draft, pair.legA.symbol)).abs().toFixed();
           const startOwned = item.view.plan.action === 'open' && !new D(baseOwned).isZero()
             ? baseOwned : undefined;
+          const previousOpen = item.view.plan.action === 'close' && !owner && !mandate && previousOpening(draft.job, pair);
           draft.job = {
+            ...(previousOpen && { previousOpen }),
             id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
             done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };

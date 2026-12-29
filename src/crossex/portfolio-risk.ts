@@ -312,6 +312,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       }
       pairs.push({ key, pair, saved: saved.some(p => pairKey(p) === key), revision: row?.[1].revision ?? 0,
         ownedA, ownedB, job: s?.job ?? null, residual: !!s && !isPairCleanlyMatched(s, pair), pending: !!s && unsettled(s),
+        ...(s?.dividendPosition && !isFlat(s.owned, s.ownedBySymbol) && { dividendOwned: true }),
         pendingLeverage: !!s?.leverage,
         adl: !!s?.adl?.arm, rebalance: !!s?.rebalance?.config.enabled, reservedUsd: row ? reservedMargin(row[0]).toFixed() : '0',
         exposureUsd: s ? exposure(s)?.toFixed(2) ?? null : '0', pnlUsd: pnl?.toFixed(2) ?? null, spreadBps, at,

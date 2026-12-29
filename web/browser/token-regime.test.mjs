@@ -564,7 +564,79 @@ function seedAlphaControlFixtures(store, clock) {
     deepScannedAt: clock - 300_000,
   });
 
-  const records = [recBtw, recNaoris, recBare, recUnpen, recSol, recAxis, recCross, recNew30, recOld120];
+  const magmaHolders = [
+    { address: `0x${'1'.padStart(64, 'a')}`, pct: 2.2, label: 'Binance Custody' },
+    { address: `0x${'2'.padStart(64, 'a')}`, pct: 1.8, label: 'Cetus LP Pool' },
+    ...Array.from({ length: 48 }, (_, i) => ({
+      address: `0x${String(i + 3).padStart(64, 'a')}`,
+      pct: 93.2 / 48,
+    })),
+    ...Array.from({ length: 50 }, (_, i) => ({
+      address: `0x${String(i + 51).padStart(64, 'a')}`,
+      pct: 2.8 / 50,
+    })),
+  ];
+  const magmaBuckets = classifyAlphaHolderBuckets({
+    chainNorm: 'sui',
+    evmChainId: null,
+    holders: magmaHolders,
+    penetrationSource: 'okx_web3',
+    rpcAttempted: false,
+    rpcSucceeded: false,
+    holderCount: 18_500,
+    fdvUsd: 100_000_000,
+  });
+  const recMagma = evaluateAlphaControlToken({
+    now: clock,
+    alphaKey: 'sui:0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA',
+    alphaId: 'ALPHA_498',
+    symbol: 'MAGMA',
+    name: 'Magma Finance',
+    chainNorm: 'sui',
+    chainIdRaw: 'CT_784',
+    evmChainId: null,
+    contractAddress: '0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA',
+    decimals: 9,
+    listingTime: clock - 295 * DAY_MS,
+    trackPool: 'old_washout',
+    onlineTge: false,
+    onlineAirdrop: false,
+    alphaStatus: 'ACTIVE',
+    listingCex: false,
+    cexCoinName: null,
+    hasPriceMatchedBnSpot: false,
+    bnTags: [],
+    priceUsd: 0.20,
+    marketCapUsd: 24_000_000,
+    fdvUsd: 100_000_000,
+    circulatingSupply: 120_000_000,
+    totalSupply: 500_000_000,
+    alphaLiquidityUsd: 380_000,
+    alphaVolume24hUsd: 420_000,
+    dexLiquidityUsd: 260_000,
+    dexVolume24hUsd: 280_000,
+    dexTurnoverToLiq24h: 1.08,
+    totalSpotVol24hUsd: 700_000,
+    totalVol24hUsd: 2_800_000,
+    holdersCount: 18_500,
+    buckets: magmaBuckets.buckets,
+    topHoldersPreview: magmaBuckets.topHoldersPreview,
+    security: cleanSec({ source: 'goplus_sui', isMintable: false, isBlacklisted: false }),
+    perp: basePerp({
+      windowStage: 'window_b',
+      hasBinancePerp: true,
+      perpVenues: ['Binance', 'Bybit', 'Bitget', 'Gate'],
+      totalOiUsd: 6_200_000,
+      totalPerpVol24hUsd: 2_100_000,
+    }),
+    krw: baseKrw(),
+    cycle: baseCycle({ source: 'Bitget-Spot', days: 295, closeMaxPumpX: 9.64, athDrawdownPct: -76.0, volRatio7dToPeakPct: 13.5, isGraveyard: false, isSuffocatedWashout: true }),
+    unlockLinkage: emptyUnlock,
+    discoveredAt: clock - 600_000,
+    deepScannedAt: clock - 300_000,
+  });
+
+  const records = [recBtw, recNaoris, recBare, recUnpen, recSol, recAxis, recCross, recNew30, recOld120, recMagma];
   store.upsertAlphaControlSnapshots(records);
   store.saveAlphaControlMeta({
     lastDiscoveryAt: clock - 600_000,
@@ -1015,11 +1087,12 @@ describe('token-regime browser', { concurrency: 2 }, () => {
   for (const size of [viewport, mobile]) test(`Alpha 高控盘猎手 ${size.width}：默认 45–90d、窗口记忆、三栏与四桶展开、安全核验入池、告警开关与零溢出/CSP`, async t => {
     const { page, consoleErrors, failedUrls } = await startTokenRegimePage(t, size);
     const alphaPanel = page.locator('.token-regime-alpha-panel');
-    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币）').waitFor();
+    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币 + 老币洗盘补充池）').waitFor();
 
-    // 页头 KPI 展示 Alpha 45–90d 高控盘计数
+    // 页头 KPI 展示 Alpha 45–90d 高控盘计数（不含 >180d 老币洗盘候选）
     const kpis = page.locator('.token-regime-kpis');
     await kpis.getByText('Alpha 45–90d 高控盘').waitFor();
+    await kpis.getByText(/另有老币洗盘候选 1/).waitFor();
 
     // 默认 45–90 天窗口 + 高控盘候选页签（BTW 与 NAORIS，不含 30d NEW30 / 120d OLD120）
     const defaultAgeBtn = alphaPanel.getByRole('button', { name: '45–90天 (默认)' });
@@ -1064,13 +1137,28 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     await axisRow.getByRole('button', { name: /明细/ }).click();
     await alphaPanel.getByText(/隐藏韩所冷钱包预警/).waitFor();
 
+    // 切换至「老币洗盘 (>180天)」：核验 MAGMA（Sui 295d）非 EVM 轻穿透、人工复核徽章/提示与零伪造硬锁
+    await alphaPanel.getByRole('button', { name: '老币洗盘 (>180天)' }).click();
+    await alphaPanel.getByRole('button', { name: '高控盘候选 (1)' }).click();
+    const magmaRow = alphaPanel.locator('tbody tr', { hasText: 'MAGMA' }).first();
+    await magmaRow.waitFor();
+    const magmaText = await magmaRow.innerText();
+    assert.match(magmaText, /老币洗盘/);
+    assert.match(magmaText, /非 EVM 轻穿透/);
+    assert.match(magmaText, /非 EVM 需人工复核/);
+    assert.match(magmaText, /Top50/);
+    assert.match(magmaText, /估算 ≤/);
+    await magmaRow.getByRole('button', { name: /明细/ }).click();
+    await alphaPanel.getByText(/未执行 EVM RPC 合约\/EOA 精确拆分/).first().waitFor();
+    await alphaPanel.getByText(/老币二次窒息洗盘补充池（上线 295天）/).waitFor();
+
     // 切换至「30–120天」并重载页面：验证窗口与页签筛选记忆生效
     await alphaPanel.getByRole('button', { name: '30–120天' }).click();
     await alphaPanel.getByRole('button', { name: '高控盘候选 (4)' }).click();
     await alphaPanel.locator('tbody tr', { hasText: 'NEW30' }).first().waitFor();
     await alphaPanel.locator('tbody tr', { hasText: 'OLD120' }).first().waitFor();
     await page.reload();
-    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币）').waitFor();
+    await alphaPanel.getByText('Alpha 高控盘猎手（45–90 天新币 + 老币洗盘补充池）').waitFor();
     assert.equal(await alphaPanel.getByRole('button', { name: '30–120天' }).getAttribute('aria-pressed'), 'true');
     assert.equal(await alphaPanel.getByRole('button', { name: '高控盘候选 (4)' }).getAttribute('aria-pressed'), 'true');
 
@@ -1085,12 +1173,15 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     await page.getByText('已将 BTW 加入深度观察池').waitFor();
     await alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first().getByRole('button', { name: '查看详情' }).waitFor();
 
-    // 区域四飞书告警面板：验证 Alpha 高控盘候选提醒开关默认关闭并可保存持久化
+    // 区域四飞书告警面板：验证 Alpha 新币与老币洗盘提醒开关默认关闭并可保存持久化
     await page.locator('.token-regime-alerts-summary').click();
     const alertsPanel = page.locator('.token-regime-alerts-panel');
     const alphaAlertCheck = alertsPanel.getByLabel(/Alpha 新币（45–90d）首次入高控盘候选提醒/);
+    const oldWashoutAlertCheck = alertsPanel.getByLabel(/Alpha 老币（>180d）二次窒息洗盘入池提醒/);
     assert.equal(await alphaAlertCheck.isChecked(), false);
+    assert.equal(await oldWashoutAlertCheck.isChecked(), false);
     await alphaAlertCheck.check();
+    await oldWashoutAlertCheck.check();
     await alertsPanel.getByRole('button', { name: '保存告警设置' }).click();
     await alertsPanel.getByText(/已保存告警配置/).waitFor();
 

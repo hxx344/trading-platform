@@ -11,6 +11,7 @@ import {
 import {
   ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
   ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
+  ALPHA_CONTROL_TRACK_MAX_AGE_DAYS,
   createEmptyAlphaBuckets,
   createUnknownAlphaSecurity,
   type AlphaControlBuckets,
@@ -31,6 +32,7 @@ import {
   type AlphaListingStatus,
   type AlphaPenetrationStatus,
   type AlphaSecurityVerdict,
+  type AlphaTrackPool,
   type AlphaVetoCode,
   type AlphaWindowStage,
 } from './alpha-control-types.ts';
@@ -117,7 +119,7 @@ export const KRW_CEX_TAG_REGEX = /\b(upbit|bithumb|coinone|korbit|gopax)\b/i;
 export const BRIDGE_TAG_REGEX = /\b(bridge|wormhole|layerzero|oft|portal|lockbox|ccip|gateway|escrow|omni|hyperlane|stargate|axelar)\b/i;
 export const RETAIL_GLOBAL_CEX_TAG_REGEX = /\b(robinhood|coinbase|kraken|btcturk|bitvavo)\b/i;
 export const GLOBAL_CEX_TAG_REGEX = /\b(binance|okx|okex|bybit|bitget|gate\.io|gateio|gate|kucoin|mexc|htx|huobi|coinbase|kraken|robinhood|btcturk|bitvavo|crypto\.com|whitebit|lbank|bingx|poloniex)\b/i;
-export const DEX_LP_TAG_REGEX = /\b(uniswap|pancake|pancakeswap|aerodrome|raydium|orca|meteora|curve|sushi|sushiswap|camelot|velodrome|pool|liquidity)\b/i;
+export const DEX_LP_TAG_REGEX = /\b(uniswap|pancake|pancakeswap|aerodrome|raydium|orca|meteora|curve|sushi|sushiswap|camelot|velodrome|cetus|turbos|bluefin|aftermath|flowx|deepbook|kriya|jupiter|pumpfun|pool|liquidity)\b/i;
 export const BURN_TAG_REGEX = /\b(burn|dead|null)\b/i;
 const ROBINHOOD_RE = /robinhood/i;
 const ZERO_BURN_EVM_RE = /^0x0{36}[0-9a-f]{4}$/i;
@@ -184,6 +186,7 @@ export interface EvaluateAlphaControlInput {
   contractAddress: string | null;
   decimals: number | null;
   listingTime: number | null;
+  trackPool?: AlphaTrackPool;
   onlineTge: boolean;
   onlineAirdrop: boolean;
   alphaStatus: AlphaListingStatus;
@@ -340,6 +343,29 @@ export function isInAlphaDefaultWindow(ageDays: number | null): boolean {
     && Number.isFinite(ageDays)
     && ageDays >= ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS
     && ageDays <= ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS;
+}
+
+export function isNonEvmLightEligibleChain(
+  chainNorm: string,
+  evmChainId: TokenRegimeChainId | null,
+): boolean {
+  if (evmChainId !== null) return false;
+  const norm = chainNorm.trim().toLowerCase();
+  return norm === 'sui' || norm === 'solana';
+}
+
+export function resolveAlphaTrackPool(
+  ageDays: number | null,
+  explicitPool?: AlphaTrackPool,
+): AlphaTrackPool {
+  if (explicitPool === 'core_45_90' || explicitPool === 'core_0_180' || explicitPool === 'old_washout') {
+    return explicitPool;
+  }
+  if (isInAlphaDefaultWindow(ageDays)) return 'core_45_90';
+  if (ageDays !== null && Number.isFinite(ageDays) && ageDays > ALPHA_CONTROL_TRACK_MAX_AGE_DAYS) {
+    return 'old_washout';
+  }
+  return 'core_0_180';
 }
 
 /** G0 前置过滤：剔除彻底下架、股票/RWA、Robinhood 4663 映射币与稳定币/主流封装币。 */
@@ -501,10 +527,28 @@ export function classifyAlphaHolderBuckets(
   }
 
   const liveRatio = burnPct > 0 ? (100 - burnPct) / 100 : 1;
-  const hasTop50Coverage = input.penetrationSource === 'okx_web3_rpc'
-    || input.penetrationSource === 'okx_web3'
-    || liveHolders.length >= 50
-    || (holderCount !== null && liveHolders.length >= holderCount);
+  const rawTop100LiveSum = liveHolders.slice(0, 100).reduce((sum, h) => sum + h.pct / liveRatio, 0);
+  if (rawTop100LiveSum > 105) {
+    const anomalous = createEmptyAlphaBuckets('unpenetrated', input.penetrationSource, holderCount);
+    anomalous.rowsAnalyzed = sorted.length;
+    anomalous.burnPct = burnPct;
+    anomalous.dataAnomalous = true;
+    return { buckets: anomalous, topHoldersPreview: [] };
+  }
+
+  const isNonEvmLightChain = isNonEvmLightEligibleChain(input.chainNorm, input.evmChainId);
+  const top100CoverageComplete = input.penetrationSource === 'okx_web3'
+    && liveHolders.length > 0
+    && (sorted.length >= 80 || (holderCount !== null && holderCount > 0 && sorted.length >= holderCount));
+
+  const hasTop50Coverage = isNonEvmLightChain
+    ? top100CoverageComplete
+    : (
+        input.penetrationSource === 'okx_web3_rpc'
+        || input.penetrationSource === 'okx_web3'
+        || liveHolders.length >= 50
+        || (holderCount !== null && liveHolders.length >= holderCount)
+      );
 
   const sumLivePct = (n: number): number =>
     roundTo(clamp(liveHolders.slice(0, n).reduce((sum, h) => sum + h.pct / liveRatio, 0), 0, 100), 2);
@@ -591,13 +635,13 @@ export function classifyAlphaHolderBuckets(
       bucket = 'dex_lp';
       dexLp += livePct;
     }
-    // 6. 桶 1 · 确认合约硬锁
-    else if (h.isContract === true) {
+    // 6. 桶 1 · 确认合约硬锁（非 EVM 链严禁采信未实证的 isContract 提示伪造合约/EOA 拆分）
+    else if (!isNonEvmLightChain && h.isContract === true) {
       bucket = 'hard_lock_contract';
       hardLock += livePct;
     }
     // 7. 桶 2 · 疑似可控裸 EOA
-    else if (h.isContract === false) {
+    else if (!isNonEvmLightChain && h.isContract === false) {
       bucket = 'controlled_eoa';
       controlledEoa += livePct;
       if (h.nonce === 0) zeroNonceEoa += livePct;
@@ -674,10 +718,12 @@ export function classifyAlphaHolderBuckets(
     ? roundTo(clamp(dexLpPct + tailOutsideTop50Pct, 0, 100), 2)
     : null;
 
-  // 仅在已完成合约/EOA 实证（或至少存在已区分的桶 1/2 且非完全盲区）时计算有效控盘区间，避免对无 RPC 链伪造 0% 或虚高控盘
-  const hasContractEoaEvidence = penetrationStatus === 'full'
+  // 仅在已完成 EVM 合约/EOA 实证（或至少存在已区分的桶 1/2 且非完全盲区）时计算有效控盘区间，避免对无 RPC 链伪造 0% 或虚高控盘
+  const hasContractEoaEvidence = !isNonEvmLightChain && (
+    penetrationStatus === 'full'
     || (hardLockPct + controlledEoaPct > 0)
-    || unclassifiedTop50Pct === 0;
+    || unclassifiedTop50Pct === 0
+  );
 
   const effectiveControlMinPct = hasContractEoaEvidence
     ? roundTo(clamp(hardLockPct + controlledEoaPct, 0, 100), 2)
@@ -702,6 +748,14 @@ export function classifyAlphaHolderBuckets(
     ? roundTo((fdvUsd * trueFloatMaxPct) / 100, 2)
     : null;
 
+  // 非 EVM 轻量保守估算外部游离上限 = Top50外尾盘 + 韩所 + 国际所 + 跨链桥 + DEX LP = 100 - unclassifiedTop50Pct
+  const estimatedExternalFloatMaxPct = isNonEvmLightChain && top50LivePct !== null
+    ? roundTo(clamp(100 - unclassifiedTop50Pct, 0, 100), 2)
+    : null;
+  const estimatedExternalFloatMaxUsd = isNonEvmLightChain && fdvUsd !== null && estimatedExternalFloatMaxPct !== null
+    ? roundTo((fdvUsd * estimatedExternalFloatMaxPct) / 100, 2)
+    : null;
+
   // 隐藏韩所冷钱包隐身红灯：韩所现货占比 >= 35% 且 24h 量 >= $200K，但 Top20 韩所标签 < 1%
   const krwShare = input.krwSpotSharePct ?? null;
   const krwVol = input.krwSpotVol24hUsd ?? 0;
@@ -719,8 +773,8 @@ export function classifyAlphaHolderBuckets(
     pct: roundTo(e.livePct, 3),
     rawPct: roundTo(e.holder.pct, 3),
     bucket: e.bucket,
-    isContract: e.holder.isContract ?? null,
-    nonce: e.holder.nonce ?? null,
+    isContract: isNonEvmLightChain ? null : (e.holder.isContract ?? null),
+    nonce: isNonEvmLightChain ? null : (e.holder.nonce ?? null),
     label: e.displayLabel,
     fundingSource: e.holder.fundingSource ?? e.holder.fundingSourceAddress ?? null,
     ...(e.isSyncCluster ? { isSyncRoundZeroNonceCluster: true } : {}),
@@ -732,7 +786,7 @@ export function classifyAlphaHolderBuckets(
       source: input.penetrationSource,
       holderCount,
       rowsAnalyzed: sorted.length,
-      rpcVerifiedCount,
+      rpcVerifiedCount: isNonEvmLightChain ? 0 : rpcVerifiedCount,
       burnPct,
       dataAnomalous: false,
       top10LivePct,
@@ -743,7 +797,7 @@ export function classifyAlphaHolderBuckets(
       controlledEoaPct: hasContractEoaEvidence ? controlledEoaPct : null,
       zeroNonceEoaPct: hasContractEoaEvidence ? zeroNonceEoaPct : null,
       syncRoundZeroNonceClusterPct: hasContractEoaEvidence ? syncClusterPct : null,
-      syncRoundZeroNonceClusterCount: clusterSet.size,
+      syncRoundZeroNonceClusterCount: isNonEvmLightChain ? 0 : clusterSet.size,
       koreanCexPct,
       bridgeSuspectedPct,
       globalCexCustodyPct,
@@ -759,6 +813,9 @@ export function classifyAlphaHolderBuckets(
       trueFloatMaxPct,
       trueFloatMinUsd,
       trueFloatMaxUsd,
+      top100CoverageComplete,
+      estimatedExternalFloatMaxPct,
+      estimatedExternalFloatMaxUsd,
       hiddenKoreanColdWalletSuspected,
       t2BareEoaRisk,
     },
@@ -906,6 +963,8 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
   const { now, buckets, security, perp, krw, cycle, unlockLinkage } = input;
   const ageDays = computeAlphaAgeDays(input.listingTime, now);
   const inDefaultWindow = isInAlphaDefaultWindow(ageDays);
+  const trackPool = resolveAlphaTrackPool(ageDays, input.trackPool);
+  const isOldWashoutPool = trackPool === 'old_washout';
 
   const vetoCodes: AlphaVetoCode[] = [];
   const failedGates: AlphaGateCode[] = [];
@@ -1091,21 +1150,135 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     );
   }
 
-  // ==================== 二、6 条高控盘候选硬门槛 + T5 解锁联动 ====================
+  // ==================== 二、6 条高控盘候选硬门槛 + 非 EVM 轻量晋级 + 老币洗盘闸门 + T5 解锁联动 ====================
 
-  // H1_FULL_PENETRATION
-  if (buckets.penetrationStatus !== 'full') {
+  const isNonEvmChain = isNonEvmLightEligibleChain(input.chainNorm, input.evmChainId);
+  const expectedNonEvmGoPlusSource = input.chainNorm === 'sui' ? 'goplus_sui' : 'goplus_solana';
+  const nonEvmSecurityClean = security.supported
+    && security.source === expectedNonEvmGoPlusSource
+    && security.verdict === 'CLEAN'
+    && (input.chainNorm === 'sui'
+      ? (security.isMintable === false && security.isBlacklisted === false)
+      : (security.isMintable === false && security.transferPausable === false && security.canTakeBackOwnership === false && security.isHoneypot === false));
+  const nonEvmCoverageOk = buckets.source === 'okx_web3'
+    && buckets.top100CoverageComplete === true
+    && !buckets.dataAnomalous;
+  const nonEvmTop50Ok = buckets.top50LivePct !== null && buckets.top50LivePct >= 95;
+  const nonEvmBucketsClean = buckets.koreanCexPct !== null && buckets.koreanCexPct < 1
+    && buckets.globalCexCustodyPct !== null && buckets.globalCexCustodyPct < 5
+    && buckets.bridgeSuspectedPct !== null && buckets.bridgeSuspectedPct < 5
+    && buckets.dexLpPct !== null && buckets.dexLpPct < 5;
+  const estFloatPct = buckets.estimatedExternalFloatMaxPct ?? null;
+  const estFloatUsd = buckets.estimatedExternalFloatMaxUsd ?? null;
+  const nonEvmFloatOk = estFloatPct !== null && estFloatPct <= 15
+    && input.fdvUsd !== null && input.fdvUsd > 0
+    && estFloatUsd !== null && estFloatUsd <= 15_000_000;
+  const krwPctTooHigh = buckets.koreanCexPct !== null && buckets.koreanCexPct >= 5;
+  const krwShareTooHigh = krw.krwSpotSharePct !== null && krw.krwSpotSharePct >= 35;
+  const krwCleanForLight = !krwPctTooHigh && !krwShareTooHigh && !buckets.hiddenKoreanColdWalletSuspected;
+  const cycleWashoutClean = cycle !== null
+    && cycle.isSuffocatedWashout === true
+    && !isGraveyard
+    && !isExtended180d;
+  const perpAliveForGate = input.totalVol24hUsd >= 250_000 || perp.totalOiUsd >= 500_000;
+  const perpGateOk = isOldWashoutPool
+    ? ((perp.hasBinancePerp || perp.perpVenues.length >= 2) && perpAliveForGate)
+    : (perp.windowStage !== 'window_a_alpha_only' && perpAliveForGate);
+  const unlock90dOk = !(
+    unlockLinkage.watchedTokenId !== null
+    && unlockLinkage.externalReal90dPct !== null
+    && unlockLinkage.externalReal90dPct >= 10
+  );
+
+  const nonEvmLightQualified = isNonEvmChain
+    && vetoCodes.length === 0
+    && nonEvmCoverageOk
+    && nonEvmTop50Ok
+    && nonEvmBucketsClean
+    && nonEvmFloatOk
+    && nonEvmSecurityClean
+    && krwCleanForLight
+    && perpGateOk
+    && cycleWashoutClean
+    && unlock90dOk;
+
+  const effectivePenetrationStatus: AlphaPenetrationStatus = nonEvmLightQualified
+    ? 'non_evm_light'
+    : (buckets.penetrationStatus === 'non_evm_light' ? 'partial' : buckets.penetrationStatus);
+  const nonEvmManualReview = effectivePenetrationStatus === 'non_evm_light';
+  const effectiveBuckets: AlphaControlBuckets = nonEvmLightQualified
+    ? {
+        ...buckets,
+        penetrationStatus: 'non_evm_light',
+        hardLockContractPct: null,
+        controlledEoaPct: null,
+        zeroNonceEoaPct: null,
+        syncRoundZeroNonceClusterPct: null,
+        syncRoundZeroNonceClusterCount: 0,
+        effectiveControlMinPct: null,
+        effectiveControlMaxPct: null,
+        trueFloatMinPct: null,
+        trueFloatMaxPct: null,
+        trueFloatMinUsd: null,
+        trueFloatMaxUsd: null,
+        t2BareEoaRisk: false,
+      }
+    : (buckets.penetrationStatus === 'non_evm_light'
+        ? { ...buckets, penetrationStatus: 'partial' }
+        : buckets);
+
+  // H1_FULL_PENETRATION（非 EVM 链在满足全部轻量护栏时放行至 non_evm_light，但显式标人工复核）
+  if (effectivePenetrationStatus === 'non_evm_light') {
+    pushEv(
+      'ctrl-non-evm-light',
+      'control',
+      'supporting',
+      `[控盘·支持] 非 EVM 轻穿透（需人工复核）：OKX Web3 Top100 完整（${effectiveBuckets.rowsAnalyzed} 条），Top50 集中度 ${fmtPctText(effectiveBuckets.top50LivePct, 2)}，韩所 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)} / 国际所 ${fmtPctText(effectiveBuckets.globalCexCustodyPct, 2)} / 桥 ${fmtPctText(effectiveBuckets.bridgeSuspectedPct, 2)} / DEX ${fmtPctText(effectiveBuckets.dexLpPct, 2)}，保守估算外部游离 ≤ ${fmtUsdCompact(estFloatUsd)}（≤${fmtPctText(estFloatPct, 1)}）。`,
+    );
+    pushEv(
+      'non-evm-manual-review',
+      'control',
+      'conflicting',
+      `[复核·提示] 非 EVM 需人工复核：${input.chainNorm.toUpperCase()} 未执行 EVM RPC 合约/EOA 精确拆分，且暂缺 Sui 内置韩所冷仓地址种子；外部游离为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。`,
+    );
+  } else if (effectivePenetrationStatus !== 'full') {
     failedGates.push('H1_FULL_PENETRATION');
-    const detail = buckets.dataAnomalous
-      ? `黑洞销毁占比异常（${fmtPctText(buckets.burnPct, 2)}），无法确认有效控盘`
-      : buckets.penetrationStatus === 'partial'
-        ? `当前链（${input.chainNorm}）仅部分穿透（缺全量链上 RPC 合约/EOA 实证），严禁按纸面集中度升级候选`
-        : `当前链（${input.chainNorm}）暂未穿透 Top50 持仓数据，诚实标为未穿透，严禁编造控盘率`;
+    let detail: string;
+    if (effectiveBuckets.dataAnomalous) {
+      detail = effectiveBuckets.burnPct >= 99.5
+        ? `黑洞销毁占比异常（${fmtPctText(effectiveBuckets.burnPct, 2)}），无法确认有效控盘`
+        : 'OKX Web3 持仓百分比总和异常（>105%），拒绝轻穿透晋级';
+    } else if (isNonEvmChain && effectiveBuckets.source === 'okx_web3' && effectiveBuckets.top100CoverageComplete !== true) {
+      detail = `非 EVM 链（${input.chainNorm}）OKX Web3 Top100 覆盖不完整（仅 ${effectiveBuckets.rowsAnalyzed} 条），严禁轻穿透晋级`;
+    } else if (isNonEvmChain && effectiveBuckets.penetrationStatus === 'partial') {
+      const reasons: string[] = [];
+      if (!nonEvmTop50Ok) reasons.push(`Top50 ${fmtPctText(effectiveBuckets.top50LivePct, 1)} < 95%`);
+      if (effectiveBuckets.koreanCexPct !== null && effectiveBuckets.koreanCexPct >= 1) reasons.push(`韩所 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)} ≥ 1%`);
+      if (effectiveBuckets.globalCexCustodyPct !== null && effectiveBuckets.globalCexCustodyPct >= 5) reasons.push(`国际所 ${fmtPctText(effectiveBuckets.globalCexCustodyPct, 2)} ≥ 5%`);
+      if (effectiveBuckets.bridgeSuspectedPct !== null && effectiveBuckets.bridgeSuspectedPct >= 5) reasons.push(`跨链桥 ${fmtPctText(effectiveBuckets.bridgeSuspectedPct, 2)} ≥ 5%`);
+      if (effectiveBuckets.dexLpPct !== null && effectiveBuckets.dexLpPct >= 5) reasons.push(`DEX池 ${fmtPctText(effectiveBuckets.dexLpPct, 2)} ≥ 5%`);
+      if (!nonEvmFloatOk) reasons.push(`保守游离 ${estFloatPct !== null ? `${fmtPctText(estFloatPct, 1)}` : '—'} / ${fmtUsdCompact(estFloatUsd)} 超限或缺失 FDV`);
+      if (!nonEvmSecurityClean) reasons.push('GoPlus 对应链未干净通过或关键权限字段缺失');
+      if (!cycleWashoutClean) reasons.push('未通过窒息洗盘/非坟场日线验证');
+      detail = `当前非 EVM 链（${input.chainNorm}）未满足轻量版晋级全部条件（${reasons.join('；') || '待补齐核验'}），停留在部分穿透观察态`;
+    } else if (effectivePenetrationStatus === 'partial') {
+      detail = `当前链（${input.chainNorm}）仅部分穿透（缺全量链上 RPC 合约/EOA 实证），严禁按纸面集中度升级候选`;
+    } else {
+      detail = `当前链（${input.chainNorm}）暂未穿透 Top50 持仓数据，诚实标为未穿透，严禁编造控盘率`;
+    }
     pushEv('gate-h1-penetration', 'control', 'conflicting', `[控盘·闸门] ${detail}。`);
   }
 
   // H2_SECURITY_VERIFIED
-  if (!security.supported || (security.verdict !== 'CLEAN' && security.verdict !== 'CAUTION')) {
+  if (isNonEvmChain && effectivePenetrationStatus !== 'full' && !nonEvmSecurityClean) {
+    failedGates.push('H2_SECURITY_VERIFIED');
+    if (!t4Hit) {
+      const msg = !security.supported || security.source !== expectedNonEvmGoPlusSource || security.verdict === 'UNKNOWN'
+        ? `[安全·闸门] GoPlus ${input.chainNorm.toUpperCase()} 安全检查未完成或关键权限字段缺失，拒绝非 EVM 轻量晋级。`
+        : '[安全·闸门] 非 EVM 轻量晋级要求 GoPlus 零提醒 CLEAN 通过，当前含 CAUTION 提醒项，留待观察复核。';
+      pushEv('gate-h2-security-non-evm', 'security', 'conflicting', msg);
+    }
+  } else if (!security.supported || (security.verdict !== 'CLEAN' && security.verdict !== 'CAUTION')) {
     failedGates.push('H2_SECURITY_VERIFIED');
     if (!t4Hit) {
       pushEv('gate-h2-security-unknown', 'security', 'conflicting', '[安全·闸门] GoPlus 合约安全尚未完成核验，暂留观察待过考。');
@@ -1122,23 +1295,25 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     pushEv('sec-clean', 'security', 'supporting', '[安全·支持] GoPlus 合约审计通过：无增发、无蜜罐、无暂停/黑名单且无高税。');
   }
 
-  // H3_EFFECTIVE_CONTROL (+ T2 纯裸 EOA 降级)
-  if (buckets.t2BareEoaRisk) {
+  // H3_EFFECTIVE_CONTROL (+ T2 纯裸 EOA 降级；non_evm_light 改为严格校验 Top50 >= 95% 且不伪造合约/EOA 拆分)
+  if (effectivePenetrationStatus === 'non_evm_light') {
+    // 已通过上方 nonEvmTop50Ok（>=95%）与 nonEvmBucketsClean，不重复写入 EVM 硬锁/EOA 虚假证据
+  } else if (effectiveBuckets.t2BareEoaRisk) {
     failedGates.push('H3_EFFECTIVE_CONTROL');
     pushEv(
       'gate-h3-t2-bare-eoa',
       'control',
       'conflicting',
-      `[控盘·冲突保留] 触发 T2 纯裸 EOA 警报：硬合约锁仓仅 ${fmtPctText(buckets.hardLockContractPct, 2)}（<10%），裸 EOA 占 ${fmtPctText(buckets.controlledEoaPct, 2)}（≥50%），缺乏链上合约硬锁，存在裸 EOA 突袭砸盘风险。`,
+      `[控盘·冲突保留] 触发 T2 纯裸 EOA 警报：硬合约锁仓仅 ${fmtPctText(effectiveBuckets.hardLockContractPct, 2)}（<10%），裸 EOA 占 ${fmtPctText(effectiveBuckets.controlledEoaPct, 2)}（≥50%），缺乏链上合约硬锁，存在裸 EOA 突袭砸盘风险。`,
     );
-  } else if (buckets.effectiveControlMinPct === null || buckets.effectiveControlMinPct < 85) {
+  } else if (effectiveBuckets.effectiveControlMinPct === null || effectiveBuckets.effectiveControlMinPct < 85) {
     failedGates.push('H3_EFFECTIVE_CONTROL');
-    if (buckets.effectiveControlMinPct !== null) {
+    if (effectiveBuckets.effectiveControlMinPct !== null) {
       pushEv(
         'gate-h3-control-low',
         'control',
         'conflicting',
-        `[控盘·闸门] 真实有效控盘区间 ${fmtPctText(buckets.effectiveControlMinPct, 2)}–${fmtPctText(buckets.effectiveControlMaxPct, 2)}（下限未达 85% 门槛；硬锁 ${fmtPctText(buckets.hardLockContractPct, 2)} + EOA ${fmtPctText(buckets.controlledEoaPct, 2)}）。`,
+        `[控盘·闸门] 真实有效控盘区间 ${fmtPctText(effectiveBuckets.effectiveControlMinPct, 2)}–${fmtPctText(effectiveBuckets.effectiveControlMaxPct, 2)}（下限未达 85% 门槛；硬锁 ${fmtPctText(effectiveBuckets.hardLockContractPct, 2)} + EOA ${fmtPctText(effectiveBuckets.controlledEoaPct, 2)}）。`,
       );
     }
   } else {
@@ -1146,64 +1321,71 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
       'ctrl-strong',
       'control',
       'supporting',
-      `[控盘·支持] 真实有效控盘区间 ${fmtPctText(buckets.effectiveControlMinPct, 2)}–${fmtPctText(buckets.effectiveControlMaxPct, 2)}（硬合约锁 ${fmtPctText(buckets.hardLockContractPct, 2)} + 可控 EOA ${fmtPctText(buckets.controlledEoaPct, 2)}，Top50 外散户尾盘仅 ${fmtPctText(buckets.tailOutsideTop50Pct, 2)}）。`,
+      `[控盘·支持] 真实有效控盘区间 ${fmtPctText(effectiveBuckets.effectiveControlMinPct, 2)}–${fmtPctText(effectiveBuckets.effectiveControlMaxPct, 2)}（硬合约锁 ${fmtPctText(effectiveBuckets.hardLockContractPct, 2)} + 可控 EOA ${fmtPctText(effectiveBuckets.controlledEoaPct, 2)}，Top50 外散户尾盘仅 ${fmtPctText(effectiveBuckets.tailOutsideTop50Pct, 2)}）。`,
     );
   }
 
-  // H4_TRUE_FLOAT_CAP
-  if (buckets.trueFloatMaxUsd === null || buckets.trueFloatMaxUsd > 15_000_000) {
+  // H4_TRUE_FLOAT_CAP（non_evm_light 使用保守估算游离上限 <= 15% 且 <= $15M）
+  if (effectivePenetrationStatus === 'non_evm_light') {
+    const floatTag = (estFloatUsd ?? Infinity) <= 3_000_000 ? '超轻极控（<$3M，估算）' : '强控波段（$3M–$15M，估算）';
+    pushEv(
+      'ctrl-light-float-non-evm',
+      'control',
+      'supporting',
+      `[控盘·支持] 非 EVM 保守估算外部游离盘 ≤ ${fmtUsdCompact(estFloatUsd)}（≤ ${fmtPctText(estFloatPct, 1)}），达 ${floatTag} 标尺（未拆合约/EOA，需人工复核）。`,
+    );
+  } else if (effectiveBuckets.trueFloatMaxUsd === null || effectiveBuckets.trueFloatMaxUsd > 15_000_000) {
     failedGates.push('H4_TRUE_FLOAT_CAP');
-    if (buckets.trueFloatMaxUsd !== null) {
+    if (effectiveBuckets.trueFloatMaxUsd !== null) {
       pushEv(
         'gate-h4-float-heavy',
         'control',
         'conflicting',
-        `[控盘·闸门] 真实外部散户游离盘上限 ${fmtUsdCompact(buckets.trueFloatMaxUsd)}（超过 $15M 硬门槛，拉升接盘成本偏重）。`,
+        `[控盘·闸门] 真实外部散户游离盘上限 ${fmtUsdCompact(effectiveBuckets.trueFloatMaxUsd)}（超过 $15M 硬门槛，拉升接盘成本偏重）。`,
       );
-    } else if (buckets.penetrationStatus === 'full') {
+    } else if (effectivePenetrationStatus === 'full') {
       pushEv('gate-h4-no-fdv', 'control', 'conflicting', '[控盘·闸门] 缺少有效 FDV 数据，无法核定真实外部散户美元游离盘上限。');
     }
   } else {
-    const floatTag = buckets.trueFloatMaxUsd <= 3_000_000 ? '超轻极控（<$3M）' : '强控波段（$3M–$15M）';
+    const floatTag = effectiveBuckets.trueFloatMaxUsd <= 3_000_000 ? '超轻极控（<$3M）' : '强控波段（$3M–$15M）';
     pushEv(
       'ctrl-light-float',
       'control',
       'supporting',
-      `[控盘·支持] 真实外部散户游离盘仅 ${fmtUsdCompact(buckets.trueFloatMinUsd)}–${fmtUsdCompact(buckets.trueFloatMaxUsd)}（${fmtPctText(buckets.trueFloatMinPct, 2)}–${fmtPctText(buckets.trueFloatMaxPct, 2)}），达 ${floatTag} 标尺。`,
+      `[控盘·支持] 真实外部散户游离盘仅 ${fmtUsdCompact(effectiveBuckets.trueFloatMinUsd)}–${fmtUsdCompact(effectiveBuckets.trueFloatMaxUsd)}（${fmtPctText(effectiveBuckets.trueFloatMinPct, 2)}–${fmtPctText(effectiveBuckets.trueFloatMaxPct, 2)}），达 ${floatTag} 标尺。`,
     );
   }
 
   // H5_KRW_CLEAN
-  const krwPctTooHigh = buckets.koreanCexPct !== null && buckets.koreanCexPct >= 5;
-  const krwShareTooHigh = krw.krwSpotSharePct !== null && krw.krwSpotSharePct >= 35;
-  if (krwPctTooHigh || krwShareTooHigh || buckets.hiddenKoreanColdWalletSuspected) {
+  if (!krwCleanForLight) {
     failedGates.push('H5_KRW_CLEAN');
     if (!vetoCodes.includes('T3_CEX_KRW_TRAP')) {
       const parts: string[] = [];
-      if (krwPctTooHigh) parts.push(`链上韩所托管 ${fmtPctText(buckets.koreanCexPct, 2)}（≥5%）`);
+      if (krwPctTooHigh) parts.push(`链上韩所托管 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)}（≥5%）`);
       if (krwShareTooHigh) parts.push(`韩所现货占比 ${fmtPctText(krw.krwSpotSharePct, 1)}（≥35%）`);
-      if (buckets.hiddenKoreanColdWalletSuspected) {
+      if (effectiveBuckets.hiddenKoreanColdWalletSuspected) {
         parts.push('韩所高占比但 Top20 未见韩所标签，高度疑似存在未打标隐藏韩所冷钱包');
       }
       pushEv('gate-h5-krw', 'krw', 'conflicting', `[韩所·闸门] ${parts.join('；')}，强制留在观察池。`);
     }
-  } else if (buckets.penetrationStatus === 'full') {
+  } else if (effectivePenetrationStatus === 'full' || effectivePenetrationStatus === 'non_evm_light') {
     pushEv(
       'krw-clean',
       'krw',
       'supporting',
-      `[韩所·支持] 韩所托管洁净（链上 ${fmtPctText(buckets.koreanCexPct, 2)}，现货占比 ${fmtPctText(krw.krwSpotSharePct ?? 0, 1)}），无韩国散户抛压包袱。`,
+      `[韩所·支持] 韩所托管洁净（链上已标 ${fmtPctText(effectiveBuckets.koreanCexPct, 2)}，现货占比 ${fmtPctText(krw.krwSpotSharePct ?? 0, 1)}）${effectivePenetrationStatus === 'non_evm_light' ? '（注意：Sui 无内置韩所冷仓种子，仍需人工复核）' : '，无韩国散户抛压包袱'}。`,
     );
   }
 
-  // H6_PERP_AMPLIFIER
-  const perpAlive = input.totalVol24hUsd >= 250_000 || perp.totalOiUsd >= 500_000;
-  if (perp.windowStage === 'window_a_alpha_only' || !perpAlive) {
+  // H6_PERP_AMPLIFIER（老币洗盘补充池须具备 BN 永续或 ≥2 家主流永续）
+  if (!perpGateOk) {
     failedGates.push('H6_PERP_AMPLIFIER');
     if (!vetoCodes.includes('T1_NO_EXIT_OR_DEAD')) {
-      const msg = perp.windowStage === 'window_a_alpha_only'
-        ? '仅在 Binance Alpha 在轨、缺主流永续放大器，待上线主流永续催化'
-        : `盘面成交（${fmtUsdCompact(input.totalVol24hUsd)}）与 6 所单边 OI（${fmtUsdCompact(perp.totalOiUsd)}）偏低`;
+      const msg = isOldWashoutPool && perp.perpVenues.length > 0 && !perp.hasBinancePerp && perp.perpVenues.length < 2
+        ? `老币洗盘补充池要求币安永续或 ≥2 家主流永续（当前仅 ${perp.perpVenues.join('/')}），降级观察过滤噪声`
+        : perp.windowStage === 'window_a_alpha_only'
+          ? '仅在 Binance Alpha 在轨、缺主流永续放大器，待上线主流永续催化'
+          : `盘面成交（${fmtUsdCompact(input.totalVol24hUsd)}）与 6 所单边 OI（${fmtUsdCompact(perp.totalOiUsd)}）偏低`;
       pushEv('gate-h6-perp', 'perp', 'conflicting', `[衍生品·闸门] ${msg}。`);
     }
   } else {
@@ -1216,12 +1398,19 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     );
   }
 
+  // H7_OLD_WASHOUT_CYCLE（>180d 老币补充池强制要求日线窒息洗盘且未触 15x 坟场/180d 过热）
+  if (isOldWashoutPool && !cycleWashoutClean) {
+    failedGates.push('H7_OLD_WASHOUT_CYCLE');
+    if (!vetoCodes.includes('T6_100X_GRAVEYARD')) {
+      const detail = cycle === null
+        ? '缺少可用大所日线，无法核验老币是否处于二次窒息洗盘'
+        : `未满足老币二次窒息洗盘条件（回撤 ${fmtPctText(cycle.athDrawdownPct, 1)} 须 ≤-40%，7d 缩量比 ${fmtPctText(cycle.volRatio7dToPeakPct, 1)} 须 ≤20%；日线覆盖 ${cycle.days}d${ageDays !== null ? ` / 上线 ${Math.round(ageDays)}d` : ''}）`;
+      pushEv('gate-h7-old-washout', 'cycle', 'conflicting', `[周期·闸门] ${detail}。`);
+    }
+  }
+
   // T5_UNLOCK_LINKAGE（观察池 90d 真外部解锁联动）
-  if (
-    unlockLinkage.watchedTokenId !== null
-    && unlockLinkage.externalReal90dPct !== null
-    && unlockLinkage.externalReal90dPct >= 10
-  ) {
+  if (!unlock90dOk) {
     failedGates.push('T5_UNLOCK_LINKAGE');
     if (!vetoCodes.includes('T5_IMMINENT_EXTERNAL_UNLOCK')) {
       pushEv(
@@ -1330,7 +1519,10 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     verdict = 'rejected';
   } else if (failedGates.length === 0) {
     verdict = 'candidate';
-    tier = buckets.trueFloatMaxUsd !== null && buckets.trueFloatMaxUsd <= 3_000_000
+    const tierFloatUsd = effectivePenetrationStatus === 'non_evm_light'
+      ? estFloatUsd
+      : effectiveBuckets.trueFloatMaxUsd;
+    tier = tierFloatUsd !== null && tierFloatUsd <= 3_000_000
       ? 'btw_micro'
       : 'strong_swing';
   } else {
@@ -1359,6 +1551,8 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     listingTime: input.listingTime,
     ageDays,
     inDefaultWindow,
+    trackPool,
+    nonEvmManualReview,
     onlineTge: input.onlineTge,
     onlineAirdrop: input.onlineAirdrop,
     alphaStatus: input.alphaStatus,
@@ -1384,15 +1578,15 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     verdict,
     tier,
     windowStage: perp.windowStage,
-    penetrationStatus: buckets.penetrationStatus,
+    penetrationStatus: effectivePenetrationStatus,
     vetoCodes,
     failedGates,
-    effectiveControlMinPct: buckets.effectiveControlMinPct,
-    effectiveControlMaxPct: buckets.effectiveControlMaxPct,
-    trueFloatMinUsd: buckets.trueFloatMinUsd,
-    trueFloatMaxUsd: buckets.trueFloatMaxUsd,
+    effectiveControlMinPct: effectiveBuckets.effectiveControlMinPct,
+    effectiveControlMaxPct: effectiveBuckets.effectiveControlMaxPct,
+    trueFloatMinUsd: effectiveBuckets.trueFloatMinUsd,
+    trueFloatMaxUsd: effectiveBuckets.trueFloatMaxUsd,
 
-    buckets,
+    buckets: effectiveBuckets,
     security,
     perp,
     krw,
@@ -1428,6 +1622,7 @@ export function reevaluateAlphaRecordWithLinkage(
     contractAddress: record.contractAddress,
     decimals: record.decimals,
     listingTime: record.listingTime,
+    trackPool: record.trackPool,
     onlineTge: record.onlineTge,
     onlineAirdrop: record.onlineAirdrop,
     alphaStatus: record.alphaStatus,

@@ -6,6 +6,7 @@ import {
   alertDraftDirty,
   alertDraftToConfig,
   alertKindLabel,
+  alphaPenetrationBadge,
   alphaRowToWatchlistDraft,
   buildAlphaControlRefreshBody,
   buildTokenRegimeOverlayData,
@@ -102,26 +103,33 @@ test('观察币表单、地址标签与解锁日历校验与前后端边界对�
   }, 'ondo');
   assert.equal(unlockOk.ok, true);
 
-  // 告警草稿转换与脏检查（含 alphaControlCandidateEnabled 缺省默认 false）
+  // 告警草稿转换与脏检查（含 alphaControlCandidateEnabled / alphaControlOldWashoutEnabled 缺省默认 false）
   const draft = alertConfigToDraft(DEFAULT_TOKEN_REGIME_ALERT_CONFIG);
   assert.equal(draft.alphaControlCandidateEnabled, false);
+  assert.equal(draft.alphaControlOldWashoutEnabled, false);
   assert.equal(alertDraftDirty(draft, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), false);
 
   const legacyMissingAlpha = { ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG };
   delete legacyMissingAlpha.alphaControlCandidateEnabled;
-  assert.equal(alertConfigToDraft(legacyMissingAlpha).alphaControlCandidateEnabled, false);
+  delete legacyMissingAlpha.alphaControlOldWashoutEnabled;
+  const legacyDraft = alertConfigToDraft(legacyMissingAlpha);
+  assert.equal(legacyDraft.alphaControlCandidateEnabled, false);
+  assert.equal(legacyDraft.alphaControlOldWashoutEnabled, false);
 
-  const edited = { ...draft, enabled: true, oiDrop1hPct: '12.5', alphaControlCandidateEnabled: true };
+  const edited = { ...draft, enabled: true, oiDrop1hPct: '12.5', alphaControlCandidateEnabled: true, alphaControlOldWashoutEnabled: true };
   assert.equal(alertDraftDirty(edited, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), true);
   assert.equal(alertDraftDirty({ ...draft, alphaControlCandidateEnabled: true }, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), true);
+  assert.equal(alertDraftDirty({ ...draft, alphaControlOldWashoutEnabled: true }, DEFAULT_TOKEN_REGIME_ALERT_CONFIG), true);
   const parsedCfg = alertDraftToConfig(edited);
   assert.ok('config' in parsedCfg);
   if ('config' in parsedCfg) {
     assert.equal(parsedCfg.config.enabled, true);
     assert.equal(parsedCfg.config.oiDrop1hPct, 12.5);
     assert.equal(parsedCfg.config.alphaControlCandidateEnabled, true);
+    assert.equal(parsedCfg.config.alphaControlOldWashoutEnabled, true);
   }
   assert.equal(alertKindLabel('alpha_control_candidate'), 'Alpha 高控盘候选');
+  assert.equal(alertKindLabel('alpha_control_old_washout'), '老币二次洗盘候选');
 });
 
 test('三联叠图投影：生成阶段背景色带、OI 归一化曲线，且大额锚点剔除 internal_cex_rebalance', () => {
@@ -585,6 +593,78 @@ test('Alpha 只读令牌投影容错：缺失 contractAddress 与 holderShort �
   assert.equal(fmtAlphaControlRange(null, null, 'unpenetrated'), '未穿透');
   assert.equal(fmtAlphaFloatRangeUsd(null, null, 'unpenetrated'), '未穿透');
   assert.equal(fmtAlphaControlRange(92.4, 95.8, 'full'), '92.4%–95.8%');
+  assert.equal(fmtAlphaControlRange(null, null, 'non_evm_light', 97.2), 'Top50 97.2%');
+  assert.equal(fmtAlphaFloatRangeUsd(null, null, 'non_evm_light', 6_800_000), '估算 ≤ $6.80M');
+  assert.deepEqual(alphaPenetrationBadge('non_evm_light'), { text: '非 EVM 轻穿透', tone: 'warning' });
+
+  // 老币洗盘 (>180天) 筛选页签严格仅命中 old_washout 或 ageDays > 180
+  const oldMagma = makeAlphaItem({
+    alphaKey: 'sui:0x9999::magma::MAGMA',
+    symbol: 'MAGMA',
+    chainNorm: 'sui',
+    evmChainId: null,
+    ageDays: 295,
+    inDefaultWindow: false,
+    trackPool: 'old_washout',
+    verdict: 'candidate',
+    penetrationStatus: 'non_evm_light',
+    nonEvmManualReview: true,
+    effectiveControlMinPct: null,
+    effectiveControlMaxPct: null,
+    trueFloatMinUsd: null,
+    trueFloatMaxUsd: null,
+    buckets: {
+      ...makeAlphaItem().buckets,
+      penetrationStatus: 'non_evm_light',
+      top50LivePct: 97.2,
+      top100CoverageComplete: true,
+      estimatedExternalFloatMaxPct: 6.8,
+      estimatedExternalFloatMaxUsd: 6_800_000,
+    },
+  });
+  const edge180 = makeAlphaItem({
+    alphaKey: 'bsc:0x8888000000000000000000000000000000000180',
+    symbol: 'EDGE180',
+    ageDays: 180,
+    inDefaultWindow: false,
+    trackPool: 'core_0_180',
+    verdict: 'candidate',
+  });
+  const oldFiltered = filterAlphaControlItems([oldMagma, edge180], {
+    agePreset: 'old_washout',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'candidate',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.deepEqual(oldFiltered.items.map(r => r.symbol), ['MAGMA']);
+
+  // parseAlphaControlState 兼容新字段并按 full 优先于 non_evm_light 排序
+  const parsedLight = parseAlphaControlState({
+    generatedAt: 1_777_800_000_000,
+    samplingEnabled: true,
+    storageAvailable: true,
+    counts: { total: 2, inDefaultWindow: 0, candidate: 2, candidateInDefaultWindow: 0, watch: 0, rejected: 0, oldWashoutTotal: 1, oldWashoutCandidate: 1, candidateInOldWashout: 1 },
+    items: [
+      { ...oldMagma, contractAddress: null, contractShort: '0x9999…AGMA' },
+      { ...edge180, contractAddress: null, contractShort: '0x8888…0180' },
+    ],
+  });
+  assert.equal(parsedLight.counts.candidateInOldWashout, 1);
+  assert.equal(parsedLight.items[0].nonEvmManualReview, true);
+  assert.equal(parsedLight.items[0].buckets.estimatedExternalFloatMaxUsd, 6_800_000);
+  const fullVsLight = filterAlphaControlItems([oldMagma, edge180], {
+    agePreset: 'all',
+    minAgeDays: '',
+    maxAgeDays: '',
+    verdict: 'candidate',
+    windowStage: 'all',
+    preTgeOnly: false,
+    query: '',
+  });
+  assert.deepEqual(fullVsLight.items.map(r => r.symbol), ['EDGE180', 'MAGMA']);
   assert.equal(readAlphaCandidate45_90Count({ radarCandidateCount: 1, watchedCount: 1, watchedLimit: 20, highRiskOrSqueezeCount: 0, alerts24hCount: 0 }), null);
   assert.equal(readAlphaCandidate45_90Count({ radarCandidateCount: 1, watchedCount: 1, watchedLimit: 20, highRiskOrSqueezeCount: 0, alerts24hCount: 0, alphaCandidate45_90Count: 3 }), 3);
   assert.deepEqual(buildAlphaControlRefreshBody({ alphaKey: '  bsc:0x1111  ', requestId: 'req-1' }), { alphaKey: 'bsc:0x1111', requestId: 'req-1' });

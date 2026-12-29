@@ -146,6 +146,8 @@ export interface AlphaControlClients {
     hasBitget?: boolean;
     hasGate?: boolean;
     hasBybit?: boolean;
+    preferFullHistory?: boolean;
+    minExpectedDays?: number;
     signal?: AbortSignal;
   }): Promise<AlphaControlCycle | null>;
   getSourceStatuses(): SourceHealthItem[];
@@ -509,11 +511,17 @@ function parseGoPlusSolanaPayload(raw: Record<string, unknown>, checkedAt: numbe
   if (statusOf(raw.metadata_mutable)) cautionReasons.push('元数据可修改');
   if (transferTaxPct > 0.5 && transferTaxPct <= 5) cautionReasons.push(`转账税(${transferTaxPct.toFixed(1)}%)`);
 
+  const missingCritical = isMintable === null
+    || transferPausable === null
+    || canTakeBackOwnership === null
+    || isHoneypot === null;
   const verdict = criticalReasons.length > 0
     ? 'CRITICAL_TRAP'
-    : cautionReasons.length > 0
-      ? 'CAUTION'
-      : 'CLEAN';
+    : missingCritical
+      ? 'UNKNOWN'
+      : cautionReasons.length > 0
+        ? 'CAUTION'
+        : 'CLEAN';
 
   const fallbackHolders: AlphaRawHolderInput[] = [];
   if (Array.isArray(raw.holders)) {
@@ -578,9 +586,10 @@ function parseGoPlusSuiPayload(raw: Record<string, unknown>, checkedAt: number):
   if (isMintable) criticalReasons.push('可增发(Sui)');
   if (isBlacklisted) criticalReasons.push('存在黑名单(Sui)');
 
+  const missingCritical = isMintable === null || isBlacklisted === null;
   return {
     security: {
-      verdict: criticalReasons.length > 0 ? 'CRITICAL_TRAP' : 'CLEAN',
+      verdict: criticalReasons.length > 0 ? 'CRITICAL_TRAP' : missingCritical ? 'UNKNOWN' : 'CLEAN',
       supported: true,
       source: 'goplus_sui',
       isMintable,
@@ -1541,26 +1550,45 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
     hasBitget?: boolean;
     hasGate?: boolean;
     hasBybit?: boolean;
+    preferFullHistory?: boolean;
+    minExpectedDays?: number;
     signal?: AbortSignal;
   }): Promise<AlphaControlCycle | null> {
     const sym = params.symbol.trim().toUpperCase();
     if (!sym) return null;
 
-    // 严格有界：优先选择已知上线的交易所日线源，最多尝试 2 条非冷却来源
+    // 严格有界：优先选择已知上线的交易所日线源，最多尝试 2 条非冷却来源；老币洗盘优先现货源以覆盖早期首浪
     const order: Array<'bn_fut' | 'bitget_spot' | 'gate_spot' | 'gate_fut' | 'bybit_lin'> = [];
-    if (params.hasBinancePerp) order.push('bn_fut');
-    if (params.hasBitget) order.push('bitget_spot');
-    if (params.hasGate) order.push('gate_spot', 'gate_fut');
-    if (params.hasBybit) order.push('bybit_lin');
+    if (params.preferFullHistory) {
+      if (params.hasBitget) order.push('bitget_spot');
+      if (params.hasGate) order.push('gate_spot');
+      if (params.hasBinancePerp) order.push('bn_fut');
+      if (params.hasBybit) order.push('bybit_lin');
+      if (params.hasGate) order.push('gate_fut');
+    } else {
+      if (params.hasBinancePerp) order.push('bn_fut');
+      if (params.hasBitget) order.push('bitget_spot');
+      if (params.hasGate) order.push('gate_spot', 'gate_fut');
+      if (params.hasBybit) order.push('bybit_lin');
+    }
     order.push('bitget_spot', 'gate_spot');
 
     const deduped = [...new Set(order)].filter(v => !isCooling(`kline:${v}`)).slice(0, 2);
+    const minNeededDays = typeof params.minExpectedDays === 'number' && Number.isFinite(params.minExpectedDays)
+      ? Math.min(params.minExpectedDays * 0.85, 360)
+      : 0;
+    let best: AlphaControlCycle | null = null;
     for (const venue of deduped) {
-      if (params.signal?.aborted) return null;
+      if (params.signal?.aborted) return best;
       const res = await fetchSingleVenueDailyKline(venue, sym, params.signal);
-      if (res) return res;
+      if (res) {
+        if (!best || res.days > best.days) best = res;
+        if (!params.preferFullHistory || minNeededDays <= 0 || res.days >= minNeededDays) {
+          return best;
+        }
+      }
     }
-    return null;
+    return best;
   }
 
   function getSourceStatuses(): SourceHealthItem[] {

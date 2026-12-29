@@ -426,6 +426,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     onCandidateDiscovered: (record, at) => {
       alerts.evaluateAlphaCandidate(record, at);
     },
+    onOldWashoutDiscovered: (record, at) => {
+      alerts.evaluateAlphaOldWashout(record, at);
+    },
     now,
     log,
     ...(options.alphaDiscoveryIntervalMs !== undefined ? { discoveryIntervalMs: options.alphaDiscoveryIntervalMs } : {}),

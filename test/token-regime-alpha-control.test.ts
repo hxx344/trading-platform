@@ -22,6 +22,7 @@ import {
   type AlphaControlCycle,
   type AlphaControlKrwSummary,
   type AlphaControlPerpSummary,
+  type AlphaControlRecord,
   type AlphaControlSecurity,
   type AlphaControlUnlockLinkage,
   type AlphaDailyCandle,
@@ -1137,12 +1138,20 @@ test('SQLite 持久化：旧库无损升级、revision() 语义、7 天过期清
       alphaKey: 'bsc:0x444045b0ee1ee319a660a5e3d604ca0ffa35acaa',
       discoveredAt: NOW,
     }));
-    const expiredRec = evaluateAlphaControlToken(makeBaseEvalInput({
-      alphaKey: 'bsc:0x0000000000000000000000000000000000009999',
-      symbol: 'OLD',
+    const activeOldDiscoveredRec = evaluateAlphaControlToken(makeBaseEvalInput({
+      alphaKey: 'bsc:0x444045b0ee1ee319a660a5e3d604ca0ffa35acbb',
+      symbol: 'ACTV',
       discoveredAt: NOW - 8 * DAY_MS,
     }));
-    store.upsertAlphaControlSnapshots([freshRec, expiredRec]);
+    const expiredRec = {
+      ...evaluateAlphaControlToken(makeBaseEvalInput({
+        alphaKey: 'bsc:0x0000000000000000000000000000000000009999',
+        symbol: 'OLD',
+        discoveredAt: NOW - 8 * DAY_MS,
+      })),
+      updatedAt: NOW - 8 * DAY_MS,
+    };
+    store.upsertAlphaControlSnapshots([freshRec, activeOldDiscoveredRec, expiredRec]);
     store.saveAlphaControlMeta({
       lastDiscoveryAt: NOW,
       lastDeepScanAt: NOW,
@@ -1152,14 +1161,15 @@ test('SQLite 持久化：旧库无损升级、revision() 语义、7 天过期清
       updatedAt: NOW,
     });
     assert.ok(store.revision() > revBefore, '写入新表应正常推进 revision()');
-    assert.equal(store.listAlphaControlSnapshots().length, 2);
+    assert.equal(store.listAlphaControlSnapshots().length, 3);
     assert.equal(store.getAlphaControlSnapshot(freshRec.alphaKey)?.verdict, 'candidate');
     assert.equal(store.getAlphaControlMeta()?.inWindow45_90Count, 42);
 
-    // 7 天过期清理仅清理过期快照，保留新快照
+    // 7 天过期清理仅清理 discoveredAt 与 updatedAt 均超过 7 天的停更快照，保留活跃刷新快照
     store.pruneAndCheckpoint(NOW);
-    assert.equal(store.listAlphaControlSnapshots().length, 1);
+    assert.equal(store.listAlphaControlSnapshots().length, 2);
     assert.equal(store.getAlphaControlSnapshot(expiredRec.alphaKey), null);
+    assert.ok(store.getAlphaControlSnapshot(activeOldDiscoveredRec.alphaKey) !== null);
     assert.ok(store.getAlphaControlSnapshot(freshRec.alphaKey) !== null);
     store.close();
   });
@@ -1565,5 +1575,466 @@ test('回归 [P1 & P3]：重启未跑 Discovery 直接深扫/单币刷新与单�
     assert.equal(viewAfterRestart.meta.trackedCount, 80);
     await scanner3.close();
     store.close();
+  });
+});
+
+function makeNonEvmTop100Holders(opts: {
+  count?: number;
+  top50TotalPct?: number;
+  koreanPct?: number;
+  globalCexPct?: number;
+  bridgePct?: number;
+  dexPct?: number;
+  dexLabel?: string;
+  injectIsContract?: boolean;
+  chain?: 'sui' | 'solana';
+} = {}): AlphaRawHolderInput[] {
+  const count = opts.count ?? 100;
+  const top50Total = opts.top50TotalPct ?? 97.2;
+  const koreanPct = opts.koreanPct ?? 0;
+  const globalCexPct = opts.globalCexPct ?? 2.2;
+  const bridgePct = opts.bridgePct ?? 0;
+  const dexPct = opts.dexPct ?? 1.8;
+  const dexLabel = opts.dexLabel ?? 'Cetus LP Pool';
+  const chain = opts.chain ?? 'sui';
+  const mkAddr = (i: number) => (chain === 'sui'
+    ? `0x${String(i).padStart(64, 'a')}`
+    : `SoHolder${String(i).padStart(36, 'X')}`);
+
+  const out: AlphaRawHolderInput[] = [];
+  let idx = 1;
+  let used = 0;
+  if (koreanPct > 0) {
+    out.push({ address: mkAddr(idx++), pct: koreanPct, label: 'Upbit Cold Wallet' });
+    used += koreanPct;
+  }
+  if (globalCexPct > 0) {
+    out.push({ address: mkAddr(idx++), pct: globalCexPct, label: 'Binance Custody' });
+    used += globalCexPct;
+  }
+  if (bridgePct > 0) {
+    out.push({ address: mkAddr(idx++), pct: bridgePct, label: 'Wormhole Bridge Escrow' });
+    used += bridgePct;
+  }
+  if (dexPct > 0) {
+    out.push({ address: mkAddr(idx++), pct: dexPct, label: dexLabel });
+    used += dexPct;
+  }
+  const restTop50Slots = Math.max(1, 50 - out.length);
+  const restTop50Total = Math.max(0, top50Total - used);
+  const eachTop50 = restTop50Total / restTop50Slots;
+  for (let i = 0; i < restTop50Slots; i++) {
+    out.push({
+      address: mkAddr(idx++),
+      pct: eachTop50,
+      ...(opts.injectIsContract ? { isContract: i % 2 === 0, nonce: 0 } : {}),
+    });
+  }
+  const tailSlots = Math.max(0, count - out.length);
+  if (tailSlots > 0) {
+    const eachTail = (100 - top50Total) / tailSlots;
+    for (let i = 0; i < tailSlots; i++) {
+      out.push({ address: mkAddr(idx++), pct: eachTail });
+    }
+  }
+  return out;
+}
+
+function makeMagmaWashoutCycle(overrides: Partial<AlphaControlCycle> = {}): AlphaControlCycle {
+  return {
+    source: 'Bitget-Spot',
+    days: 295,
+    firstDate: '2026-03-06',
+    ath: 0.90,
+    athDate: '2026-08-15',
+    atl: 0.09,
+    atlDate: '2026-04-01',
+    rawMaxPumpX: 10.2,
+    cleanMaxPumpX: 9.8,
+    closeMaxPumpX: 9.64,
+    closeLowDate: '2026-04-03',
+    closeHighDate: '2026-08-15',
+    runupFrom180dLowX: 1.15,
+    athDrawdownPct: -76.0,
+    pricePos30dPct: 18.0,
+    volRatio7dToPeakPct: 13.5,
+    isGraveyard: false,
+    isExtended180d: false,
+    isSuffocatedWashout: true,
+    ...overrides,
+  };
+}
+
+function makeNonEvmEval(params: {
+  chain?: 'sui' | 'solana' | 'arbitrum' | 'tron';
+  ageDays?: number;
+  holders?: AlphaRawHolderInput[];
+  penetrationSource?: 'okx_web3' | 'goplus_fallback' | 'none';
+  holderCount?: number | null;
+  fdvUsd?: number;
+  security?: AlphaControlSecurity;
+  cycle?: AlphaControlCycle | null;
+  krw?: AlphaControlKrwSummary;
+  perp?: AlphaControlPerpSummary;
+  listingCex?: boolean;
+  unlockLinkage?: AlphaControlUnlockLinkage;
+} = {}) {
+  const chain = params.chain ?? 'sui';
+  const ageDays = params.ageDays ?? 295;
+  const fdvUsd = params.fdvUsd ?? 100_000_000;
+  const krw = params.krw ?? defaultKrw();
+  const classified = classifyAlphaHolderBuckets({
+    chainNorm: chain,
+    evmChainId: null,
+    holders: params.holders ?? makeNonEvmTop100Holders({ chain: chain === 'solana' ? 'solana' : 'sui', injectIsContract: true }),
+    penetrationSource: params.penetrationSource ?? 'okx_web3',
+    rpcAttempted: false,
+    rpcSucceeded: false,
+    holderCount: params.holderCount !== undefined ? params.holderCount : 18_500,
+    fdvUsd,
+    krwSpotSharePct: krw.krwSpotSharePct,
+    krwSpotVol24hUsd: krw.krwSpotVol24hUsd,
+  });
+  const security = params.security ?? cleanSecurity({
+    source: chain === 'solana' ? 'goplus_solana' : 'goplus_sui',
+    isMintable: false,
+    isBlacklisted: false,
+    transferPausable: false,
+    canTakeBackOwnership: false,
+    isHoneypot: false,
+  });
+  const perp = params.perp ?? defaultPerp({
+    windowStage: 'window_b',
+    hasBinancePerp: true,
+    perpVenues: ['Binance', 'Bybit', 'Bitget', 'Gate'],
+    totalOiUsd: 6_200_000,
+    totalPerpVol24hUsd: 2_100_000,
+    venueQuotes: [
+      { venue: 'Binance', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 2_800_000, volume24hUsd: 1_500_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+      { venue: 'Bybit', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_200_000, volume24hUsd: 300_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+      { venue: 'Bitget', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_200_000, volume24hUsd: 200_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+      { venue: 'Gate', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_000_000, volume24hUsd: 100_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+    ],
+  });
+  const rec = evaluateAlphaControlToken(makeBaseEvalInput({
+    alphaKey: chain === 'sui'
+      ? 'sui:0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA'
+      : chain === 'solana'
+        ? 'solana:So11111111111111111111111111111111111111112'
+        : `${chain}:0x7777000000000000000000000000000000000001`,
+    alphaId: 'ALPHA_498',
+    symbol: chain === 'sui' ? 'MAGMA' : 'SOLMAG',
+    name: chain === 'sui' ? 'Magma Finance' : 'Solana Magma',
+    chainNorm: chain,
+    chainIdRaw: chain === 'sui' ? 'CT_784' : chain === 'solana' ? 'CT_501' : '42161',
+    evmChainId: null,
+    contractAddress: chain === 'sui'
+      ? '0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA'
+      : 'So11111111111111111111111111111111111111112',
+    listingTime: NOW - ageDays * DAY_MS,
+    fdvUsd,
+    listingCex: params.listingCex ?? false,
+    totalSpotVol24hUsd: 400_000,
+    totalVol24hUsd: 2_500_000,
+    buckets: classified.buckets,
+    topHoldersPreview: classified.topHoldersPreview,
+    security,
+    perp,
+    krw,
+    cycle: params.cycle !== undefined ? params.cycle : makeMagmaWashoutCycle(),
+    unlockLinkage: params.unlockLinkage ?? defaultUnlock(),
+  }));
+  return { rec, classified };
+}
+
+test('升级 2：MAGMA（Sui 295d）与 Solana 轻量晋级，严禁伪造 EVM 拆分，并拦截全部反例护栏', async () => {
+  // 1. MAGMA（Sui 295d 二次窒息洗盘 + OKX Top100 完整 + GoPlus Sui CLEAN + 4 家永续无 BN 现货）
+  const { rec: magma } = makeNonEvmEval({ chain: 'sui', ageDays: 295 });
+  assert.equal(magma.trackPool, 'old_washout');
+  assert.equal(magma.inDefaultWindow, false);
+  assert.equal(magma.verdict, 'candidate');
+  assert.equal(magma.penetrationStatus, 'non_evm_light');
+  assert.equal(magma.nonEvmManualReview, true);
+  assert.equal(magma.buckets.hardLockContractPct, null, '严禁伪造 EVM 硬锁合约百分比');
+  assert.equal(magma.buckets.controlledEoaPct, null, '严禁伪造 EVM 裸 EOA 百分比');
+  assert.equal(magma.buckets.zeroNonceEoaPct, null);
+  assert.equal(magma.effectiveControlMinPct, null);
+  assert.equal(magma.effectiveControlMaxPct, null);
+  assert.equal(magma.trueFloatMinUsd, null);
+  assert.equal(magma.trueFloatMaxUsd, null);
+  assert.ok(magma.buckets.estimatedExternalFloatMaxPct !== null && magma.buckets.estimatedExternalFloatMaxPct! <= 15);
+  assert.ok(magma.buckets.estimatedExternalFloatMaxUsd !== null && magma.buckets.estimatedExternalFloatMaxUsd! <= 15_000_000);
+  assert.ok(magma.evidences.some(e => e.id === 'non-evm-manual-review' && e.summary.includes('非 EVM 需人工复核')));
+  assert.equal(magma.topHoldersPreview.every(h => h.isContract === null && h.nonce === null), true);
+
+  // 2. Solana 45–90d 同样满足全部条件时允许轻量晋级
+  const { rec: solOk } = makeNonEvmEval({ chain: 'solana', ageDays: 60 });
+  assert.equal(solOk.verdict, 'candidate');
+  assert.equal(solOk.penetrationStatus, 'non_evm_light');
+  assert.equal(solOk.nonEvmManualReview, true);
+
+  // 3. 反例护栏（任意单一条件失效均禁止晋级 candidate）
+  const partialRows = makeNonEvmEval({ holders: makeNonEvmTop100Holders({ count: 20 }) }).rec;
+  assert.equal(partialRows.verdict, 'watch');
+  assert.equal(partialRows.penetrationStatus, 'partial');
+
+  const anomalousSum = makeNonEvmEval({
+    holders: makeNonEvmTop100Holders({ count: 100 }).map(h => ({ ...h, pct: h.pct * 1.2 })),
+  }).rec;
+  assert.equal(anomalousSum.verdict, 'watch');
+  assert.equal(anomalousSum.penetrationStatus, 'unpenetrated');
+  assert.equal(anomalousSum.buckets.dataAnomalous, true);
+
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ top50TotalPct: 94.9 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ koreanPct: 1.2 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ globalCexPct: 5.5 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ bridgePct: 5.2 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ holders: makeNonEvmTop100Holders({ dexPct: 5.2, dexLabel: 'Turbos Pool' }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ fdvUsd: 300_000_000 }).rec.verdict, 'watch', '保守估算游离 >$15M 不得晋级');
+  assert.equal(makeNonEvmEval({ cycle: makeMagmaWashoutCycle({ isSuffocatedWashout: false, volRatio7dToPeakPct: 45 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ cycle: null }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ security: cleanSecurity({ source: 'goplus_sui', verdict: 'CAUTION', isMintable: false, isBlacklisted: false }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ security: cleanSecurity({ source: 'goplus_sui', verdict: 'UNKNOWN', isMintable: null, isBlacklisted: false }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ cycle: makeMagmaWashoutCycle({ closeMaxPumpX: 16, athDrawdownPct: -86, isGraveyard: true }) }).rec.verdict, 'rejected');
+  assert.equal(makeNonEvmEval({ cycle: makeMagmaWashoutCycle({ runupFrom180dLowX: 12, isExtended180d: true }) }).rec.verdict, 'rejected');
+  assert.equal(makeNonEvmEval({ listingCex: true }).rec.verdict, 'rejected');
+  assert.equal(makeNonEvmEval({ krw: defaultKrw({ krwSpotSharePct: 40, krwSpotVol24hUsd: 300_000 }) }).rec.verdict, 'watch');
+  assert.equal(makeNonEvmEval({ chain: 'arbitrum' }).rec.verdict, 'watch', '无 RPC 的 EVM L2 不走非 EVM 轻量晋级');
+  assert.equal(makeNonEvmEval({ chain: 'tron' }).rec.verdict, 'watch', 'tron 不走非 EVM 轻量晋级');
+
+  // 4. 客户端 GoPlus Sui/Solana 缺关键字段不得默认为 CLEAN
+  const clients = createAlphaControlClients({
+    now: () => NOW,
+    goplusMinIntervalMs: 0,
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.includes('/sui/token_security')) {
+        return jsonResponse({ code: 1, result: { '0xabc::m::M': { mintable: { value: false } } } });
+      }
+      if (url.includes('/solana/token_security')) {
+        return jsonResponse({ code: 1, result: { SoMint: { mintable: { status: '0' }, freezable: { status: '0' } } } });
+      }
+      return jsonResponse({}, 404);
+    },
+  });
+  const suiMissing = await clients.fetchGoPlusSecurity('sui', '0xabc::m::M');
+  assert.equal(suiMissing.security.verdict, 'UNKNOWN', 'Sui GoPlus 缺 blacklist 字段不得判 CLEAN');
+  const solMissing = await clients.fetchGoPlusSecurity('solana', 'SoMint');
+  assert.equal(solMissing.security.verdict, 'UNKNOWN', 'Solana GoPlus 缺 closable/non_transferable 不得判 CLEAN');
+  await clients.close();
+
+  // 5. 老币日线优先现货源并按覆盖天数择优（<=2 GET）
+  const klineCalls: string[] = [];
+  const klineClients = createAlphaControlClients({
+    now: () => NOW,
+    fetchImpl: async (input) => {
+      const url = String(input);
+      klineCalls.push(url);
+      if (url.includes('bitget.com/api/v2/spot/market/candles')) {
+        return jsonResponse({
+          data: Array.from({ length: 120 }, (_, i) => [NOW - (120 - i) * DAY_MS, '0.2', '0.25', '0.18', '0.2', '100', '1000000', '1000000']),
+        });
+      }
+      if (url.includes('gateio.ws/api/v4/spot/candlesticks')) {
+        return jsonResponse(
+          Array.from({ length: 295 }, (_, i) => [Math.floor((NOW - (295 - i) * DAY_MS) / 1000), '1000000', '0.2', '0.25', '0.18', '0.2']),
+        );
+      }
+      return jsonResponse([], 200);
+    },
+  });
+  const bestCycle = await klineClients.fetchDailyKlines({
+    symbol: 'MAGMA',
+    hasBinancePerp: true,
+    hasBitget: true,
+    hasGate: true,
+    preferFullHistory: true,
+    minExpectedDays: 295,
+  });
+  assert.equal(klineCalls.length, 2);
+  assert.ok(klineCalls[0]!.includes('bitget.com'), 'old_washout 应优先现货源覆盖首浪');
+  assert.equal(bestCycle?.days, 295, '首个源覆盖不足时应择优取天数更长的源');
+  await klineClients.close();
+});
+
+test('升级 1：老币二次窒息洗盘补充池不挤占 80 槽核心池、K 线先行短路与 45–90d 优先调度', async () => {
+  await withTempDir('alpha-old-washout-pool', async (dir) => {
+    const store = createTokenRegimeStore({ dir, log: () => {} });
+    let clock = NOW;
+    const goplusCalled: string[] = [];
+    const okxCalled: string[] = [];
+    const rpcCalled: string[] = [];
+    const klineCalled: string[] = [];
+    const newAlerts: string[] = [];
+    const oldAlerts: string[] = [];
+
+    const mkToken = (sym: string, ageDays: number, chain: 'bsc' | 'sui', contract: string, overrides: Partial<AlphaControlRecord> = {}) => ({
+      alphaKey: `${chain}:${contract}`,
+      alphaId: `ALPHA_${sym}`,
+      tokenId: null,
+      symbol: sym,
+      name: `${sym} Token`,
+      chainIdRaw: chain === 'sui' ? 'CT_784' : '56',
+      chainName: chain === 'sui' ? 'Sui' : 'BSC',
+      chainNorm: chain,
+      evmChainId: (chain === 'sui' ? null : 56) as 56 | null,
+      contractAddress: contract,
+      decimals: 18,
+      listingTime: clock - ageDays * DAY_MS,
+      onlineTge: false,
+      onlineAirdrop: false,
+      listingCex: Boolean(overrides.listingCex),
+      cexCoinName: null,
+      offline: false,
+      offsell: false,
+      fullyDelisted: false,
+      stockState: false,
+      rwaInfo: null,
+      alphaStatus: 'ACTIVE' as const,
+      priceUsd: 0.2,
+      marketCapUsd: 20_000_000,
+      fdvUsd: 100_000_000,
+      liquidityUsd: 400_000,
+      volume24hUsd: 600_000,
+      holdersCount: 15_000,
+      totalSupply: 500_000_000,
+      circulatingSupply: 100_000_000,
+    });
+
+    const coreNew = mkToken('CORE60', 60, 'bsc', '0x1111000000000000000000000000000000000001');
+    const coreFillers = Array.from({ length: 82 }, (_, i) =>
+      mkToken(`FILL${i}`, 100 + (i % 50), 'bsc', `0x2222${String(i).padStart(36, '0')}`),
+    );
+    const magmaOld = mkToken('MAGMA', 295, 'sui', '0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA');
+    const graveOld = mkToken('GRAVE', 260, 'sui', '0x8888000000000000000000000000000000000000000000000000000000000260::grave::GRAVE');
+    const spotOld = mkToken('BNSPOT', 300, 'bsc', '0x3333000000000000000000000000000000000003', { listingCex: true });
+    const singlePerpOld = mkToken('ONEPERP', 240, 'bsc', '0x4444000000000000000000000000000000000004');
+    const monOld = mkToken('MONOLD', 250, 'bsc', '0x5555000000000000000000000000000000000005');
+
+    const clients: AlphaControlClients = {
+      async fetchDiscoveryBulk() {
+        return {
+          alphaTokens: [coreNew, ...coreFillers, magmaOld, graveOld, spotOld, singlePerpOld, monOld],
+          bnSpotPriceByBase: new Map(),
+          bnMonitoringAssets: new Set(['MONOLD']),
+          bnTagsByBase: new Map(),
+          bitgetPerpsByBase: new Map([
+            ['MAGMA', { symbol: 'MAGMAUSDT', base: 'MAGMA', priceUsd: 0.2, oiCoin: 10_000_000, oiUsd: 2_000_000, volume24hUsd: 1_500_000, fundingRateRaw: 0.0001, fundingIntervalHours: 8, fundingRate8h: 0.0001 }],
+            ['GRAVE', { symbol: 'GRAVEUSDT', base: 'GRAVE', priceUsd: 0.2, oiCoin: 10_000_000, oiUsd: 2_000_000, volume24hUsd: 1_500_000, fundingRateRaw: 0.0001, fundingIntervalHours: 8, fundingRate8h: 0.0001 }],
+            ['ONEPERP', { symbol: 'ONEPERPUSDT', base: 'ONEPERP', priceUsd: 0.2, oiCoin: 5_000_000, oiUsd: 1_000_000, volume24hUsd: 800_000, fundingRateRaw: 0.0001, fundingIntervalHours: 8, fundingRate8h: 0.0001 }],
+            ['MONOLD', { symbol: 'MONOLDUSDT', base: 'MONOLD', priceUsd: 0.2, oiCoin: 5_000_000, oiUsd: 1_000_000, volume24hUsd: 800_000, fundingRateRaw: 0.0001, fundingIntervalHours: 8, fundingRate8h: 0.0001 }],
+          ]),
+          bithumbKrwByBase: new Map(),
+          bithumbUsdtKrw: 1400,
+          upbitKrwMetaByBase: new Map(),
+          alphaListOk: true,
+          bnSpotOk: true,
+          bitgetOk: true,
+          bithumbOk: true,
+          upbitOk: true,
+          sources: [],
+        };
+      },
+      async fetchUpbitTickers() { return new Map(); },
+      async fetchBinanceOpenInterest() { return null; },
+      async fetchGoPlusSecurity(chainNorm, addr) {
+        goplusCalled.push(`${chainNorm}:${addr}`);
+        if (chainNorm === 'sui') {
+          return { ok: true, security: cleanSecurity({ source: 'goplus_sui', isMintable: false, isBlacklisted: false }), fallbackHolders: [], error: null };
+        }
+        return { ok: true, security: cleanSecurity({ source: 'goplus_evm' }), fallbackHolders: [], error: null };
+      },
+      async fetchOkxWeb3Holders(chainNorm, addr) {
+        okxCalled.push(`${chainNorm}:${addr}`);
+        if (chainNorm === 'sui') {
+          return { ok: true, supported: true, holderCount: 15_000, holders: makeNonEvmTop100Holders({ chain: 'sui' }), error: null };
+        }
+        return { ok: true, supported: true, holderCount: 15_000, holders: [], error: null };
+      },
+      async fetchEvmAddressProfiles(_cid, addrs) {
+        rpcCalled.push(...addrs);
+        return { ok: true, profiles: new Map(), endpointLabel: 'mock', error: null };
+      },
+      async fetchDailyKlines(params) {
+        klineCalled.push(`${params.symbol}:${params.preferFullHistory ? 'full' : 'std'}`);
+        if (params.symbol === 'GRAVE') {
+          return makeMagmaWashoutCycle({ closeMaxPumpX: 25, athDrawdownPct: -88, isGraveyard: true, isSuffocatedWashout: true });
+        }
+        return makeMagmaWashoutCycle();
+      },
+      getSourceStatuses() { return []; },
+      getCooldownSnapshot() { return {}; },
+      async close() { /* noop */ },
+    };
+
+    const scanner = createAlphaControlScanner({
+      store,
+      clients,
+      now: () => clock,
+      deepScanBatchSize: 3,
+      getPerpSnapshot: () => ({
+        bulkRowsByBase: new Map([
+          ['MAGMA', [{ exchange: 'binance', symbol: 'MAGMAUSDT', base: 'MAGMA', price: 0.2, change24hPct: 0, fundingRate8h: 0.0001, fundingAnnualizedPct: 10.95, oiCoin: 15_000_000, oiUsd: 3_000_000, volume24hUsd: 2_000_000, updatedAt: clock }]],
+          ['GRAVE', [{ exchange: 'binance', symbol: 'GRAVEUSDT', base: 'GRAVE', price: 0.2, change24hPct: 0, fundingRate8h: 0.0001, fundingAnnualizedPct: 10.95, oiCoin: 15_000_000, oiUsd: 3_000_000, volume24hUsd: 2_000_000, updatedAt: clock }]],
+          ['MONOLD', [{ exchange: 'binance', symbol: 'MONOLDUSDT', base: 'MONOLD', price: 0.2, change24hPct: 0, fundingRate8h: 0.0001, fundingAnnualizedPct: 10.95, oiCoin: 15_000_000, oiUsd: 3_000_000, volume24hUsd: 2_000_000, updatedAt: clock }]],
+        ]),
+      }),
+      onCandidateDiscovered: rec => newAlerts.push(rec.symbol),
+      onOldWashoutDiscovered: rec => oldAlerts.push(rec.symbol),
+    });
+
+    let restarted: ReturnType<typeof createAlphaControlScanner> | null = null;
+    try {
+      // Round 1：核心 80 槽全满 + 老币补充池仅纳入合格的 MAGMA 与 GRAVE（排除 BNSPOT/ONEPERP/MONOLD）
+      await scanner.runDiscovery();
+      const afterDisc = scanner.stateView();
+      assert.equal(afterDisc.items.filter(i => i.trackPool !== 'old_washout').length, 80);
+      assert.equal(afterDisc.counts.oldWashoutTotal, 2);
+      assert.ok(afterDisc.items.some(i => i.symbol === 'MAGMA' && i.trackPool === 'old_washout'));
+      assert.ok(afterDisc.items.some(i => i.symbol === 'GRAVE' && i.trackPool === 'old_washout'));
+      assert.ok(!afterDisc.items.some(i => i.symbol === 'BNSPOT'));
+      assert.ok(!afterDisc.items.some(i => i.symbol === 'ONEPERP'));
+      assert.ok(!afterDisc.items.some(i => i.symbol === 'MONOLD'));
+
+      // Round 1 深扫：因 45–90d CORE60 待扫，old_washout 本批得 0 槽！
+      const batch1 = await scanner.runDeepScanBatch();
+      assert.ok(batch1.includes(coreNew.alphaKey));
+      assert.ok(!batch1.includes(magmaOld.alphaKey) && !batch1.includes(graveOld.alphaKey), '45–90d 待扫时 old_washout 必须得 0 槽');
+
+      // Round 2 深扫：45–90d 已扫完，old_washout 每批最多占 1 槽
+      klineCalled.length = 0; goplusCalled.length = 0; okxCalled.length = 0; rpcCalled.length = 0;
+      const batch2 = await scanner.runDeepScanBatch();
+      assert.equal(batch2.filter(k => k === magmaOld.alphaKey || k === graveOld.alphaKey).length, 1, 'old_washout 每批上限 1 槽');
+      const batch3 = await scanner.runDeepScanBatch();
+      assert.equal(batch3.filter(k => k === magmaOld.alphaKey || k === graveOld.alphaKey).length, 1);
+
+      // 验证 GRAVE 命中 K 线先行短路：0 次 GoPlus、0 次 OKX Web3、0 次 EVM RPC
+      assert.ok(!goplusCalled.some(k => k.includes('grave')), 'GRAVE 必须走 K 线短路跳过 GoPlus');
+      assert.ok(!okxCalled.some(k => k.includes('grave')), 'GRAVE 必须走 K 线短路跳过 OKX Web3');
+      // 验证 MAGMA 晋级 non_evm_light + candidate，且触发 onOldWashoutDiscovered 而非 onCandidateDiscovered
+      assert.ok(klineCalled.some(k => k === 'MAGMA:full'));
+      assert.equal(rpcCalled.length, 0, 'Sui 非 EVM 不得调用 EVM RPC');
+      const magmaSnap = store.getAlphaControlSnapshot(magmaOld.alphaKey)!;
+      assert.equal(magmaSnap.verdict, 'candidate');
+      assert.equal(magmaSnap.penetrationStatus, 'non_evm_light');
+      assert.equal(magmaSnap.nonEvmManualReview, true);
+      const graveSnap = store.getAlphaControlSnapshot(graveOld.alphaKey)!;
+      assert.equal(graveSnap.verdict, 'rejected');
+      assert.ok(graveSnap.vetoCodes.includes('T6_100X_GRAVEYARD'));
+      assert.deepEqual(oldAlerts, ['MAGMA']);
+      assert.deepEqual(newAlerts, []);
+      assert.equal(scanner.stateView().counts.candidateInDefaultWindow, 0, '老币候选绝不得混入 45–90d KPI');
+      assert.equal(scanner.stateView().counts.candidateInOldWashout, 1);
+
+      // 重启后不跑 Discovery，两池独立裁剪依然 <=80 / <=20
+      restarted = createAlphaControlScanner({ store, silent: true, now: () => clock });
+      const rv = restarted.stateView();
+      assert.equal(rv.items.filter(i => i.trackPool !== 'old_washout').length, 80);
+      assert.equal(rv.counts.oldWashoutTotal, 2);
+    } finally {
+      await restarted?.close();
+      await scanner.close();
+      store.close();
+    }
   });
 });

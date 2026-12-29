@@ -1,5 +1,18 @@
 # 币种阶段与见顶见底研判（`tokenRegime`）
 
+## Alpha 老币二次窒息洗盘补充池与非 EVM 轻量晋级（2026-12-30，R2，回滚版本 `v0.414.1`）
+
+- **老币二次窒息洗盘补充池（放开 180 天截断，不挤占主队列）**：
+  - 保留 `ALPHA_CONTROL_MAX_TRACKED = 80` 专供 `0–180d` 核心池（`45–90d` 优先），新增独立补充池 `ALPHA_CONTROL_OLD_WASHOUT_MAX_TRACKED = 20`（`trackPool: 'core_45_90' | 'core_0_180' | 'old_washout'`），总活跃上限 100；
+  - Discovery 零额外请求预筛：`ageDays > 180`、`alphaStatus === 'ACTIVE'`、无币安现货（G1）、无 Monitoring/DAXA 警示（C3）、具备价格一致的币安永续或 `>=2` 家主流永续且盘面存活（24h 量 `>= $250K` 或 OI `>= $500K`）、未触韩所现货主导红线；
+  - DeepScan 非饥饿调度：`45–90d` 有待扫时补充池得 0 槽，追平后每批最多 1 槽（常规 TTL 4h；坟场/过热/非窒息冷却 24h）；补充池执行 **K 线先行短路**（`preferFullHistory: true` 优先现货源对比覆盖天数，`<=2` 次 GET），未处窒息洗盘或触 15x 坟场/180d≥10x 过热时跳过 GoPlus、OKX Web3 与 EVM RPC，仅当日线缺失且已有旧快照时保留旧周期与链上结果；
+  - 规则层新增 `H7_OLD_WASHOUT_CYCLE` 闸门；`pruneAndCheckpoint` 改为 `discovered_at < ? AND updated_at < ?` 避免活跃追踪满 7 天丢失深扫历史；页头 KPI `alphaCandidate45_90Count` 严守仅计 `45–90d` 候选（副文案轻量注明另有老币洗盘候选数）；新增默认关闭开关 `alphaControlOldWashoutEnabled` 与 `alpha_control_old_washout` 告警（24h 冷却，标题匹配既有 `token-regime-progress` 路由）。
+- **非 EVM 链（Sui / Solana）轻量版晋级路径（严禁伪造 EVM 拆分）**：
+  - 新增穿透状态 `non_evm_light`（排在 EVM `full` 之后、`partial` 之前）与 `nonEvmManualReview: true`，严格限定 `sui` / `solana`；
+  - 须同时满足：OKX Web3 Top100 拉取成功且覆盖完整（`>=80` 条或覆盖 `holderCount`，且未 clamp 前活仓总和 `<=105%`）、`top50LivePct >= 95%`、韩所 `<1%`、国际所 `<5%`、跨链桥 `<5%`、DEX LP（已扩充 Cetus/Turbos/Bluefin/Aftermath/FlowX/DeepBook/Kriya/Jupiter/Pumpfun）`<5%`、保守估算外部游离 `<=15%` 且 `<= $15M`（`estimatedExternalFloatMaxPct/Usd = 100 - unclassifiedTop50Pct`）、GoPlus 对应链 `CLEAN`（修复缺关键权限字段误判 `CLEAN` 的漏洞，缺失改标 `UNKNOWN` 且不接受 `CAUTION`）、零否决红线与隐藏韩所冷仓、主流永续存活及窒息洗盘非坟场共振；
+  - `hardLockContractPct` / `controlledEoaPct` / `effectiveControlMinPct` / `trueFloatMaxUsd` 等 EVM RPC 专属字段在非 EVM 链强制保持 `null`（并拒绝注入未实证的 GoPlus `isContract` 提示）；列表、展开抽屉 Callout 与飞书卡片均显式标注「**非 EVM 需人工复核**」并提示 Sui 无内置韩所冷仓种子。
+- **回滚与兼容**：不修改 `token-regime.sqlite` 表结构、`read-token.ts` 查询白名单、`write-route-policy.ts` 或 `feishu-alerts.ts`；新增字段均为可选标量/布尔，`alpha-control-types.ts` 保持零 `node:*`、零地址字面量。回滚基线 **`v0.414.1`**，旧版忽略新增 JSON 键并将未知穿透状态安全降级为 `unpenetrated`。
+
 ## Binance Alpha 45–90 天高控盘追踪（2026-12-29，R2，回滚版本 `v0.412.2`）
 
 - **用户可见行为**：在 `#/token-regime`「区域一 · 全市场初筛雷达」与「区域二 · 深度观察池总览」之间新增「**Alpha 高控盘猎手（45–90 天新币）**」板块。默认聚焦上线 `45–90 天` 黄金洗盘窗（支持一键切换 `30–120天`/`0–45天`/`90–180天`/`全部追踪` 及自定义最小/最大天数，筛选条件经 `tp.filters.tokenAlphaControl.v1` 本地记忆），提供「高控盘候选」「观察待过考」「排雷淘汰」「全部」三栏带计数页签、永续窗口/仅 Pre-TGE/搜索过滤、8 列四桶控盘宽表与行内「明细」展开（完整支持/冲突/排雷人话证据 + Top 持有者四桶短地址 + 隐藏韩所冷仓/跨链桥假象/T2 裸 EOA 警示）。点击「`+ 核验加入观察池`」将 ETH/BSC/Base 的 Alpha 官方合约安全预填至观察池表单并跳过 DexScreener 模糊搜索（非支持链自动清空 EVM 合约字段并以纯衍生品模式预填），保留人工最终点击确认；区域四告警面板新增默认关闭的「Alpha 新币（45–90d）首次入高控盘候选提醒（24h 冷却）」开关；页头 KPI 兼容显示 `alphaCandidate45_90Count`。

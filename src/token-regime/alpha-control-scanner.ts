@@ -22,6 +22,7 @@ import {
   ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
   ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
   ALPHA_CONTROL_MAX_TRACKED,
+  ALPHA_CONTROL_OLD_WASHOUT_MAX_TRACKED,
   ALPHA_CONTROL_TRACK_MAX_AGE_DAYS,
   classifyAlphaHolderBuckets,
   compareAlphaControlRecords,
@@ -30,9 +31,12 @@ import {
   createUnknownAlphaSecurity,
   evaluateAlphaControlToken,
   isInAlphaDefaultWindow,
+  isNonEvmLightEligibleChain,
+  isOldWashoutAlphaRecord,
   isPriceConsistent,
   preclassifyKnownHolderBucket,
   reevaluateAlphaRecordWithLinkage,
+  resolveAlphaTrackPool,
   shouldExcludeAlphaTokenG0,
   type AlphaControlKrwSummary,
   type AlphaControlMetaRecord,
@@ -45,12 +49,16 @@ import {
   type AlphaKrwVenueQuote,
   type AlphaPerpVenueQuote,
   type AlphaRawHolderInput,
+  type AlphaTrackPool,
   type AlphaWindowStage,
 } from './alpha-control-rules.ts';
 
 export const ALPHA_DISCOVERY_INTERVAL_MS = 15 * 60_000;
 export const ALPHA_DEEP_SCAN_INTERVAL_MS = 2 * 60_000;
 export const ALPHA_DEEP_SCAN_TTL_MS = 60 * 60_000;
+export const ALPHA_OLD_WASHOUT_DEEP_SCAN_TTL_MS = 4 * 60 * 60_000;
+export const ALPHA_OLD_WASHOUT_REJECT_TTL_MS = 24 * 60 * 60_000;
+export const ALPHA_OLD_WASHOUT_BATCH_CAP = 1;
 export const ALPHA_DEEP_SCAN_BATCH_SIZE = 3;
 export const ALPHA_MANUAL_REFRESH_COOLDOWN_MS = 30_000;
 export const ALPHA_PER_TOKEN_BUDGET_MS = 18_000;
@@ -84,6 +92,8 @@ export interface AlphaControlScannerOptions {
   getWatchedLinkage?: () => AlphaWatchedLinkageInput;
   /** 当 45–90 天黄金窗标的经深扫首次/再次确认 candidate 时通知下游（供包 B 飞书候选告警接线）。 */
   onCandidateDiscovered?: (record: AlphaControlRecord, now: number) => void;
+  /** 当 >180 天老币二次窒息洗盘补充池标的经深扫确认 candidate 时通知下游（独立默认关闭开关）。 */
+  onOldWashoutDiscovered?: (record: AlphaControlRecord, now: number) => void;
   now?: () => number;
   log?: (line: string) => void;
   discoveryIntervalMs?: number;
@@ -93,6 +103,7 @@ export interface AlphaControlScannerOptions {
   manualRefreshCooldownMs?: number;
   perTokenBudgetMs?: number;
   maxTracked?: number;
+  maxOldWashoutTracked?: number;
 }
 
 export interface AlphaControlScanner {
@@ -537,6 +548,10 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
   const manualRefreshCooldownMs = options.manualRefreshCooldownMs ?? ALPHA_MANUAL_REFRESH_COOLDOWN_MS;
   const perTokenBudgetMs = options.perTokenBudgetMs ?? ALPHA_PER_TOKEN_BUDGET_MS;
   const maxTracked = Math.max(1, Math.min(ALPHA_CONTROL_MAX_TRACKED, Math.trunc(options.maxTracked ?? ALPHA_CONTROL_MAX_TRACKED)));
+  const maxOldWashoutTracked = Math.max(
+    0,
+    Math.min(ALPHA_CONTROL_OLD_WASHOUT_MAX_TRACKED, Math.trunc(options.maxOldWashoutTracked ?? ALPHA_CONTROL_OLD_WASHOUT_MAX_TRACKED)),
+  );
 
   const getPerpSnapshot: () => AlphaPerpSnapshotInput = options.getPerpSnapshot ?? (() => ({}));
   const getWatchedLinkage: () => AlphaWatchedLinkageInput = options.getWatchedLinkage ?? (() => ({
@@ -558,7 +573,8 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
   let cachedDiscovery: AlphaDiscoveryBatchResult | null = null;
   let cachedUpbitTickers = new Map<string, { priceUsd: number | null; volume24hUsd: number }>();
   let cachedUpbitTickersOk = false;
-  let trackedKeysOrder: string[] = [];
+  let trackedCoreKeys: string[] = [];
+  let trackedOldKeys: string[] = [];
 
   let activeDiscoveryPromise: Promise<boolean> | null = null;
   let activeDeepBatchPromise: Promise<string[]> | null = null;
@@ -573,15 +589,15 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     return anySignal([parentSignal, stopController.signal, samplingAbortController.signal]);
   }
 
-  /** 按当前活跃追踪集约束读出快照，确保追踪轮替挤出前 80 或超 180 天后不漂移超过 maxTracked。 */
+  /** 按核心池（<=80）与老币补充池（<=20）独立约束读出快照，确保重启与轮替时两池互不挤占。 */
   function selectActiveSnapshots(
     rawSnapshots: readonly AlphaControlRecord[],
     storedMeta: AlphaControlMetaRecord | null,
     at: number,
   ): AlphaControlRecord[] {
     if (rawSnapshots.length === 0) return [];
-    if (trackedKeysOrder.length > 0) {
-      const trackedSet = new Set(trackedKeysOrder);
+    if (trackedCoreKeys.length > 0 || trackedOldKeys.length > 0) {
+      const trackedSet = new Set([...trackedCoreKeys, ...trackedOldKeys]);
       return rawSnapshots.filter(r => trackedSet.has(r.alphaKey));
     }
     let active: AlphaControlRecord[] = [...rawSnapshots];
@@ -589,18 +605,38 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       const fromLatest = active.filter(r => r.updatedAt >= storedMeta.lastDiscoveryAt!);
       if (fromLatest.length > 0) active = fromLatest;
     }
-    if (active.length <= maxTracked) return active;
-    return active
-      .sort((a, b) => {
-        const inA = isInAlphaDefaultWindow(computeAlphaAgeDays(a.listingTime, at)) ? 1 : 0;
-        const inB = isInAlphaDefaultWindow(computeAlphaAgeDays(b.listingTime, at)) ? 1 : 0;
-        if (inA !== inB) return inB - inA;
-        if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
-        const tgeDiff = (b.onlineTge ? 1 : 0) - (a.onlineTge ? 1 : 0);
-        if (tgeDiff !== 0) return tgeDiff;
-        return (b.totalVol24hUsd - a.totalVol24hUsd) || a.alphaKey.localeCompare(b.alphaKey);
-      })
-      .slice(0, maxTracked);
+    const core = active.filter(r => !isOldWashoutAlphaRecord(r));
+    const oldPool = active.filter(r => isOldWashoutAlphaRecord(r));
+    const croppedCore = core.length <= maxTracked
+      ? core
+      : core
+          .sort((a, b) => {
+            const inA = isInAlphaDefaultWindow(computeAlphaAgeDays(a.listingTime, at)) ? 1 : 0;
+            const inB = isInAlphaDefaultWindow(computeAlphaAgeDays(b.listingTime, at)) ? 1 : 0;
+            if (inA !== inB) return inB - inA;
+            if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+            const tgeDiff = (b.onlineTge ? 1 : 0) - (a.onlineTge ? 1 : 0);
+            if (tgeDiff !== 0) return tgeDiff;
+            return (b.totalVol24hUsd - a.totalVol24hUsd) || a.alphaKey.localeCompare(b.alphaKey);
+          })
+          .slice(0, maxTracked);
+    const croppedOld = maxOldWashoutTracked === 0
+      ? []
+      : oldPool.length <= maxOldWashoutTracked
+        ? oldPool
+        : oldPool
+            .sort((a, b) => {
+              const sA = a.cycle?.isSuffocatedWashout ? 1 : 0;
+              const sB = b.cycle?.isSuffocatedWashout ? 1 : 0;
+              if (sA !== sB) return sB - sA;
+              const bA = a.perp.hasBinancePerp ? 1 : 0;
+              const bB = b.perp.hasBinancePerp ? 1 : 0;
+              if (bA !== bB) return bB - bA;
+              if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+              return (b.perp.totalOiUsd - a.perp.totalOiUsd) || a.alphaKey.localeCompare(b.alphaKey);
+            })
+            .slice(0, maxOldWashoutTracked);
+    return [...croppedCore, ...croppedOld];
   }
 
   function buildStateView(query: AlphaControlStateQuery = {}): AlphaControlStateView {
@@ -633,6 +669,9 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       candidateInDefaultWindow: liveRecords.filter(r => r.inDefaultWindow && r.verdict === 'candidate').length,
       watch: ageFiltered.filter(r => r.verdict === 'watch').length,
       rejected: ageFiltered.filter(r => r.verdict === 'rejected').length,
+      oldWashoutTotal: ageFiltered.filter(r => isOldWashoutAlphaRecord(r)).length,
+      oldWashoutCandidate: ageFiltered.filter(r => isOldWashoutAlphaRecord(r) && r.verdict === 'candidate').length,
+      candidateInOldWashout: liveRecords.filter(r => isOldWashoutAlphaRecord(r) && r.verdict === 'candidate').length,
     };
 
     const items = (verdictFilter ? ageFiltered.filter(r => r.verdict === verdictFilter) : ageFiltered)
@@ -641,9 +680,16 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     const liveSources = clients.getSourceStatuses();
     const sources: SourceHealthItem[] = liveSources.length > 0 ? liveSources : (storedMeta?.sources ?? []);
     const deepScannedCount = liveRecords.filter(r => r.deepScannedAt !== null).length;
-    const pendingDeepScanCount = liveRecords.filter(
-      r => !isEarlyDeterministicReject(r) && (r.deepScannedAt === null || at - r.deepScannedAt >= deepScanTtlMs),
-    ).length;
+    const oldWashoutTrackedCount = liveRecords.filter(r => isOldWashoutAlphaRecord(r)).length;
+    const pendingDeepScanCount = liveRecords.filter(r => {
+      if (isEarlyDeterministicReject(r)) return false;
+      const ttl = isOldWashoutAlphaRecord(r)
+        ? (r.cycle !== null && (r.cycle.isGraveyard || r.cycle.isExtended180d || !r.cycle.isSuffocatedWashout)
+            ? ALPHA_OLD_WASHOUT_REJECT_TTL_MS
+            : ALPHA_OLD_WASHOUT_DEEP_SCAN_TTL_MS)
+        : deepScanTtlMs;
+      return r.deepScannedAt === null || at - r.deepScannedAt >= ttl;
+    }).length;
 
     const meta: AlphaControlMetaRecord = {
       lastDiscoveryAt: storedMeta?.lastDiscoveryAt ?? null,
@@ -653,6 +699,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       sources,
       updatedAt: storedMeta?.updatedAt ?? at,
       trackedCount: liveRecords.length,
+      oldWashoutTrackedCount,
       deepScannedCount,
       pendingDeepScanCount,
     };
@@ -745,7 +792,12 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     const inWindow45_90All = eligible.filter(e => e.inDefault);
     const inWindow45_90Count = inWindow45_90All.length;
 
-    // 2. 有界队列选择（<= 80 枚）：P1 优先全量纳入 45–90d，剩余配额分配给 0–44d / 91–180d
+    const bitgetOk = bulk.bitgetOk !== false;
+    const bithumbOk = bulk.bithumbOk !== false;
+    const upbitListOk = bulk.upbitOk !== false;
+    const existingByKey = new Map(store.listAlphaControlSnapshots().map(r => [r.alphaKey, r]));
+
+    // 2. 有界核心队列（<= 80 枚）：P1 优先全量纳入 45–90d，剩余配额分配给 0–44d / 91–180d
     const scorePriority = (entry: { raw: RawAlphaTokenEntry }) => {
       const sym = entry.raw.symbol;
       const hasPerp = bulk.bitgetPerpsByBase.has(sym)
@@ -774,16 +826,95 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         .slice(0, remainingSlots)
       : [];
 
-    const selected = [...p1, ...p2];
-    trackedKeysOrder = selected.map(s => s.raw.alphaKey);
+    // 2B. 独立「老币二次窒息洗盘」补充池（>180d，<= 20 枚，零额外请求预筛，绝不挤占 0–180d 主队列）
+    const p3Candidates: Array<{
+      entry: { raw: RawAlphaTokenEntry; ageDays: number | null; inDefault: boolean };
+      prev: AlphaControlRecord | null;
+      perp: AlphaControlPerpSummary;
+      inRejectCooldown: boolean;
+    }> = [];
+    if (maxOldWashoutTracked > 0) {
+      for (const entry of eligible) {
+        if (entry.ageDays === null || entry.ageDays <= ALPHA_CONTROL_TRACK_MAX_AGE_DAYS) continue;
+        const { raw } = entry;
+        if (raw.alphaStatus !== 'ACTIVE') continue;
+        const prev = existingByKey.get(raw.alphaKey) ?? null;
+        const bnSpot = bulk.bnSpotPriceByBase.get(raw.symbol) ?? null;
+        const hasBnSpot = bnSpot !== null && (raw.priceUsd === null || isPriceConsistent(bnSpot.priceUsd, raw.priceUsd, 'bn_spot'));
+        if (raw.listingCex || Boolean(raw.cexCoinName?.trim()) || hasBnSpot) continue;
+        if (bulk.bnMonitoringAssets.has(raw.symbol)) continue;
+        const upbitWarn = upbitListOk
+          ? Boolean(bulk.upbitKrwMetaByBase.get(raw.symbol)?.warning)
+          : Boolean(prev?.krw.upbitWarning);
+        if (upbitWarn) continue;
 
-    const bitgetOk = bulk.bitgetOk !== false;
-    const bithumbOk = bulk.bithumbOk !== false;
-    const upbitListOk = bulk.upbitOk !== false;
+        const bitgetPerp = bitgetOk
+          ? (bulk.bitgetPerpsByBase.get(raw.symbol) ?? null)
+          : extractPrevBitgetPerp(prev, raw.symbol);
+        const perp = buildPerpSummary({
+          symbol: raw.symbol,
+          anchorPrice: raw.priceUsd,
+          marketCapUsd: raw.marketCapUsd,
+          fdvUsd: raw.fdvUsd,
+          perpSnapshot,
+          bitgetPerp,
+        });
+        if (!perp.hasBinancePerp && perp.perpVenues.length < 2) continue;
+        const prelimTotalVol = (raw.volume24hUsd ?? 0) + (prev?.dexVolume24hUsd ?? 0) + perp.totalPerpVol24hUsd;
+        if (prelimTotalVol < 250_000 && perp.totalOiUsd < 500_000) continue;
+
+        // 零额外请求韩所红线预筛（采用已拉取的 Bithumb 或上轮快照）
+        const prelimKrwVol = bithumbOk
+          ? (() => {
+              const bt = bulk.bithumbKrwByBase.get(raw.symbol);
+              if (!bt || (bt.priceUsd !== null && raw.priceUsd !== null && !isPriceConsistent(bt.priceUsd, raw.priceUsd, 'krw_spot'))) {
+                return 0;
+              }
+              return bt.volume24hUsd;
+            })()
+          : (prev?.krw.krwSpotVol24hUsd ?? 0);
+        const prelimSpotVol = (raw.volume24hUsd ?? 0) + (prev?.dexVolume24hUsd ?? 0) + prelimKrwVol;
+        const prelimKrwShare = prelimSpotVol > 0 ? (prelimKrwVol / prelimSpotVol) * 100 : 0;
+        const prelimKrwTotalShare = (prelimSpotVol + perp.totalPerpVol24hUsd) > 0
+          ? (prelimKrwVol / (prelimSpotVol + perp.totalPerpVol24hUsd)) * 100
+          : 0;
+        if (prelimKrwShare >= 50 && (prelimKrwVol >= 400_000 || prelimKrwTotalShare >= 15)) continue;
+
+        const inRejectCooldown = Boolean(
+          prev !== null
+          && prev.deepScannedAt !== null
+          && prev.cycle !== null
+          && (prev.cycle.isGraveyard || prev.cycle.isExtended180d)
+          && at - prev.deepScannedAt < ALPHA_OLD_WASHOUT_REJECT_TTL_MS,
+        );
+        p3Candidates.push({ entry, prev, perp, inRejectCooldown });
+      }
+      p3Candidates.sort((a, b) => {
+        if (a.inRejectCooldown !== b.inRejectCooldown) return a.inRejectCooldown ? 1 : -1;
+        const sA = a.prev?.cycle?.isSuffocatedWashout ? 1 : 0;
+        const sB = b.prev?.cycle?.isSuffocatedWashout ? 1 : 0;
+        if (sA !== sB) return sB - sA;
+        const bA = a.perp.hasBinancePerp ? 1 : 0;
+        const bB = b.perp.hasBinancePerp ? 1 : 0;
+        if (bA !== bB) return bB - bA;
+        if (a.perp.perpVenues.length !== b.perp.perpVenues.length) return b.perp.perpVenues.length - a.perp.perpVenues.length;
+        if (a.perp.totalOiUsd !== b.perp.totalOiUsd) return b.perp.totalOiUsd - a.perp.totalOiUsd;
+        return a.entry.raw.alphaKey.localeCompare(b.entry.raw.alphaKey);
+      });
+    }
+    const p3 = p3Candidates.slice(0, maxOldWashoutTracked).map(item => item.entry);
+
+    const selectedWithPool: Array<{ raw: RawAlphaTokenEntry; ageDays: number | null; inDefault: boolean; trackPool: AlphaTrackPool }> = [
+      ...p1.map(e => ({ ...e, trackPool: 'core_45_90' as const })),
+      ...p2.map(e => ({ ...e, trackPool: 'core_0_180' as const })),
+      ...p3.map(e => ({ ...e, trackPool: 'old_washout' as const })),
+    ];
+    trackedCoreKeys = [...p1, ...p2].map(s => s.raw.alphaKey);
+    trackedOldKeys = p3.map(s => s.raw.alphaKey);
 
     // 3. 批量拉取命中追踪集合的 Upbit KRW 实时成交（仅 1 次批量 GET）
     const upbitBases = upbitListOk
-      ? [...new Set(selected.map(s => s.raw.symbol).filter(sym => bulk.upbitKrwMetaByBase.has(sym)))]
+      ? [...new Set(selectedWithPool.map(s => s.raw.symbol).filter(sym => bulk.upbitKrwMetaByBase.has(sym)))]
       : [];
     let upbitTickersOk = upbitListOk;
     if (upbitListOk) {
@@ -810,10 +941,9 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     if (!canCommit(myEpoch, effSignal)) return false;
 
     const linkage = getWatchedLinkage();
-    const existingByKey = new Map(store.listAlphaControlSnapshots().map(r => [r.alphaKey, r]));
     const updatedRecords: AlphaControlRecord[] = [];
 
-    for (const { raw } of selected) {
+    for (const { raw, trackPool } of selectedWithPool) {
       const prev = existingByKey.get(raw.alphaKey) ?? null;
       const bnSpot = bulk.bnSpotPriceByBase.get(raw.symbol) ?? null;
       const hasPriceMatchedBnSpot = bnSpot !== null
@@ -873,6 +1003,11 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
             trueFloatMaxUsd: raw.fdvUsd !== null && prev.buckets.trueFloatMaxPct !== null
               ? round2((raw.fdvUsd * prev.buckets.trueFloatMaxPct) / 100)
               : prev.buckets.trueFloatMaxUsd,
+            estimatedExternalFloatMaxUsd: raw.fdvUsd !== null
+              && prev.buckets.estimatedExternalFloatMaxPct !== null
+              && prev.buckets.estimatedExternalFloatMaxPct !== undefined
+              ? round2((raw.fdvUsd * prev.buckets.estimatedExternalFloatMaxPct) / 100)
+              : prev.buckets.estimatedExternalFloatMaxUsd,
             hiddenKoreanColdWalletSuspected: prev.buckets.koreanCexPct !== null
               ? (krw.krwSpotSharePct !== null && krw.krwSpotSharePct >= 35 && krw.krwSpotVol24hUsd >= 200_000 && prev.buckets.koreanCexPct < 1)
               : prev.buckets.hiddenKoreanColdWalletSuspected,
@@ -894,6 +1029,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         contractAddress: raw.contractAddress,
         decimals: raw.decimals,
         listingTime: raw.listingTime,
+        trackPool,
         onlineTge: raw.onlineTge,
         onlineAirdrop: raw.onlineAirdrop,
         alphaStatus: raw.alphaStatus,
@@ -953,10 +1089,16 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     const candidates = active.filter(rec => {
       // 不浪费深扫配额给早期已确定的 G1 币安现货或 Alpha 下线/禁卖币
       if (isEarlyDeterministicReject(rec)) return false;
-      return rec.deepScannedAt === null || at - rec.deepScannedAt >= deepScanTtlMs;
+      const ttl = isOldWashoutAlphaRecord(rec)
+        ? (rec.cycle !== null && (rec.cycle.isGraveyard || rec.cycle.isExtended180d || !rec.cycle.isSuffocatedWashout)
+            ? ALPHA_OLD_WASHOUT_REJECT_TTL_MS
+            : ALPHA_OLD_WASHOUT_DEEP_SCAN_TTL_MS)
+        : deepScanTtlMs;
+      return rec.deepScannedAt === null || at - rec.deepScannedAt >= ttl;
     });
 
     const priorityTier = (rec: AlphaControlRecord): number => {
+      if (isOldWashoutAlphaRecord(rec)) return 4;
       const age = computeAlphaAgeDays(rec.listingTime, at);
       const in45_90 = isInAlphaDefaultWindow(age);
       const never = rec.deepScannedAt === null;
@@ -966,7 +1108,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       return 3;
     };
 
-    candidates.sort((a, b) => {
+    const sortCore = (a: AlphaControlRecord, b: AlphaControlRecord): number => {
       const ta = priorityTier(a);
       const tb = priorityTier(b);
       if (ta !== tb) return ta - tb;
@@ -978,9 +1120,36 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       const perpDiff = (b.perp.perpVenues.length > 0 ? 1 : 0) - (a.perp.perpVenues.length > 0 ? 1 : 0);
       if (perpDiff !== 0) return perpDiff;
       return (b.totalVol24hUsd - a.totalVol24hUsd) || a.alphaKey.localeCompare(b.alphaKey);
+    };
+
+    const core01 = candidates.filter(r => { const t = priorityTier(r); return t === 0 || t === 1; }).sort(sortCore);
+    const core23 = candidates.filter(r => { const t = priorityTier(r); return t === 2 || t === 3; }).sort(sortCore);
+    const oldPool = candidates.filter(r => priorityTier(r) === 4).sort((a, b) => {
+      const neverA = a.deepScannedAt === null ? 1 : 0;
+      const neverB = b.deepScannedAt === null ? 1 : 0;
+      if (neverA !== neverB) return neverB - neverA;
+      if (a.deepScannedAt !== null && b.deepScannedAt !== null && a.deepScannedAt !== b.deepScannedAt) {
+        return a.deepScannedAt - b.deepScannedAt;
+      }
+      const bnA = a.perp.hasBinancePerp ? 1 : 0;
+      const bnB = b.perp.hasBinancePerp ? 1 : 0;
+      if (bnA !== bnB) return bnB - bnA;
+      return (b.perp.totalOiUsd - a.perp.totalOiUsd) || a.alphaKey.localeCompare(b.alphaKey);
     });
 
-    return candidates.slice(0, deepScanBatchSize);
+    // 45–90d 主队列有任何待扫时，old_washout 本批得 0 槽；追平后每批最多占 1 槽
+    if (core01.length > 0) {
+      return [...core01, ...core23].slice(0, deepScanBatchSize);
+    }
+    if (oldPool.length === 0) {
+      return core23.slice(0, deepScanBatchSize);
+    }
+    const oldCap = deepScanBatchSize === 1 && core23.length > 0
+      ? 0
+      : Math.min(ALPHA_OLD_WASHOUT_BATCH_CAP, deepScanBatchSize);
+    const pickedOld = oldPool.slice(0, oldCap);
+    const pickedCore = core23.slice(0, Math.max(0, deepScanBatchSize - pickedOld.length));
+    return [...pickedCore, ...pickedOld];
   }
 
   async function deepScanOneToken(
@@ -1022,8 +1191,22 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
 
     if (!canCommit(myEpoch, effSignal) || tokenSignal.aborted) return null;
 
-    // ② GoPlus 合约安全 + ③ OKX Web3 Top100 + ④ 500d 日线 K 线并发（单币严格有界）
-    const [goplusRes, okxRes, cycle] = await Promise.all([
+    const ageDaysNow = computeAlphaAgeDays(seed.listingTime, now());
+    const trackPool = resolveAlphaTrackPool(ageDaysNow, seed.trackPool);
+    const isOldWashout = trackPool === 'old_washout';
+    const isNonEvmTarget = isNonEvmLightEligibleChain(seed.chainNorm, seed.evmChainId);
+
+    // 对老币洗盘补充池执行 K 线先行短路：未处窒息洗盘/触及 15x 坟场或 180d>=10x 过热时，完全跳过 GoPlus/OKX/RPC
+    let cycle: Awaited<ReturnType<AlphaControlClients['fetchDailyKlines']>> = null;
+    let goplusRes: Awaited<ReturnType<AlphaControlClients['fetchGoPlusSecurity']>>;
+    let okxRes: Awaited<ReturnType<AlphaControlClients['fetchOkxWeb3Holders']>>;
+    let rawHolders: AlphaRawHolderInput[] = [];
+    let penetrationSource: 'okx_web3_rpc' | 'okx_web3' | 'goplus_fallback' | 'none' = 'none';
+    let rpcAttempted = false;
+    let rpcSucceeded = false;
+    let reusePriorHoldersAndSecurity = false;
+
+    const fetchOnchainAndSecurity = () => Promise.all([
       seed.contractAddress
         ? clients.fetchGoPlusSecurity(seed.chainNorm, seed.contractAddress, tokenSignal).catch(() => ({
             ok: false,
@@ -1052,95 +1235,136 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
             holders: [] as AlphaRawHolderInput[],
             error: null,
           }),
-      clients.fetchDailyKlines({
+    ]);
+
+    if (isOldWashout) {
+      cycle = await clients.fetchDailyKlines({
         symbol: seed.symbol,
         hasBinancePerp: perp.hasBinancePerp,
         hasBitget: perp.perpVenues.includes('Bitget'),
         hasGate: perp.perpVenues.includes('Gate'),
         hasBybit: perp.perpVenues.includes('Bybit'),
+        preferFullHistory: true,
+        minExpectedDays: ageDaysNow ?? undefined,
         signal: tokenSignal,
-      }).catch(() => null),
-    ]);
+      }).catch(() => null);
+
+      if (!canCommit(myEpoch, effSignal) || tokenSignal.aborted) return null;
+
+      if (cycle === null) {
+        // 日线暂不可用：若已有旧快照则保留旧周期与链上结果（避免瞬时断网抹除），否则短路不耗 GoPlus/OKX/RPC
+        reusePriorHoldersAndSecurity = seed.deepScannedAt !== null && seed.cycle !== null;
+        if (reusePriorHoldersAndSecurity) cycle = seed.cycle;
+        goplusRes = {
+          ok: false,
+          security: reusePriorHoldersAndSecurity ? seed.security : createUnknownAlphaSecurity(),
+          fallbackHolders: [],
+          error: null,
+        };
+        okxRes = { ok: false, supported: false, holderCount: seed.holdersCount, holders: [], error: null };
+      } else if (cycle.isGraveyard || cycle.isExtended180d || !cycle.isSuffocatedWashout) {
+        // 明确触及坟场/过热或未处窒息洗盘：短路跳过 GoPlus/OKX/RPC 并重置旧持仓/安全防过期候选残留
+        goplusRes = { ok: false, security: createUnknownAlphaSecurity(), fallbackHolders: [], error: null };
+        okxRes = { ok: false, supported: false, holderCount: seed.holdersCount, holders: [], error: null };
+      } else {
+        [goplusRes, okxRes] = await fetchOnchainAndSecurity();
+      }
+    } else {
+      // ② GoPlus 合约安全 + ③ OKX Web3 Top100 + ④ 500d 日线 K 线并发（单币严格有界）
+      const [[gp, ox], cyc] = await Promise.all([
+        fetchOnchainAndSecurity(),
+        clients.fetchDailyKlines({
+          symbol: seed.symbol,
+          hasBinancePerp: perp.hasBinancePerp,
+          hasBitget: perp.perpVenues.includes('Bitget'),
+          hasGate: perp.perpVenues.includes('Gate'),
+          hasBybit: perp.perpVenues.includes('Bybit'),
+          signal: tokenSignal,
+        }).catch(() => null),
+      ]);
+      goplusRes = gp;
+      okxRes = ox;
+      cycle = cyc;
+    }
 
     if (!canCommit(myEpoch, effSignal) || tokenSignal.aborted) return null;
 
-    // 合并 GoPlus fallback isContract 提示映射
-    const holderAddrKey = (addr: string): string => {
-      const trimmed = addr.trim();
-      return EVM_ADDRESS_RE.test(trimmed) ? normalizeEvmAddress(trimmed) : trimmed;
-    };
-    const gpContractByAddr = new Map<string, boolean>();
-    for (const h of goplusRes.fallbackHolders) {
-      if (typeof h.isContract === 'boolean') {
-        gpContractByAddr.set(holderAddrKey(h.address), h.isContract);
-      }
-    }
-
-    let rawHolders: AlphaRawHolderInput[] = [];
-    let penetrationSource: 'okx_web3_rpc' | 'okx_web3' | 'goplus_fallback' | 'none' = 'none';
-    let rpcAttempted = false;
-    let rpcSucceeded = false;
-
-    if (okxRes.ok && okxRes.holders.length > 0) {
-      rawHolders = okxRes.holders.map(h => ({ ...h }));
-      penetrationSource = 'okx_web3';
-    } else if (goplusRes.fallbackHolders.length > 0) {
-      rawHolders = goplusRes.fallbackHolders.map(h => ({ ...h }));
-      penetrationSource = 'goplus_fallback';
-    }
-
-    // ③-B 对 ETH(1)/BSC(56)/Base(8453) Top 15 非已知标签地址执行批量 JSON-RPC eth_getCode/nonce 实证
-    if (seed.evmChainId !== null && penetrationSource === 'okx_web3' && rawHolders.length > 0) {
-      const sortedForRpc = [...rawHolders].sort((a, b) => b.pct - a.pct);
-      const unknownEvmAddrs: string[] = [];
-      for (const h of sortedForRpc) {
-        if (preclassifyKnownHolderBucket(h) !== null) continue;
-        if (!isValidEvmAddress(h.address)) continue;
-        unknownEvmAddrs.push(normalizeEvmAddress(h.address));
-        if (unknownEvmAddrs.length >= 15) break;
+    if (!reusePriorHoldersAndSecurity) {
+      // 合并 GoPlus fallback isContract 提示映射（仅限 EVM 链，严禁给非 EVM 链注入未实证合约/EOA 标记）
+      const holderAddrKey = (addr: string): string => {
+        const trimmed = addr.trim();
+        return EVM_ADDRESS_RE.test(trimmed) ? normalizeEvmAddress(trimmed) : trimmed;
+      };
+      const gpContractByAddr = new Map<string, boolean>();
+      if (!isNonEvmTarget) {
+        for (const h of goplusRes.fallbackHolders) {
+          if (typeof h.isContract === 'boolean') {
+            gpContractByAddr.set(holderAddrKey(h.address), h.isContract);
+          }
+        }
       }
 
-      if (unknownEvmAddrs.length > 0) {
-        rpcAttempted = true;
-        const rpcRes = await clients.fetchEvmAddressProfiles(seed.evmChainId, unknownEvmAddrs, tokenSignal).catch(() => ({
-          ok: false,
-          profiles: new Map<string, { isContract: boolean; nonce: number }>(),
-          endpointLabel: null,
-          error: 'RPC 异常',
-        }));
-        if (rpcRes.ok) {
-          rpcSucceeded = true;
-          penetrationSource = 'okx_web3_rpc';
-          for (const h of rawHolders) {
-            if (!isValidEvmAddress(h.address)) continue;
-            const norm = normalizeEvmAddress(h.address);
-            const prof = rpcRes.profiles.get(norm);
-            if (prof) {
-              h.isContract = prof.isContract;
-              h.nonce = prof.nonce;
-            } else if (h.isContract === undefined || h.isContract === null) {
-              const gpFlag = gpContractByAddr.get(norm);
+      if (okxRes.ok && okxRes.holders.length > 0) {
+        rawHolders = okxRes.holders.map(h => ({ ...h }));
+        penetrationSource = 'okx_web3';
+      } else if (goplusRes.fallbackHolders.length > 0) {
+        rawHolders = goplusRes.fallbackHolders.map(h => ({ ...h }));
+        penetrationSource = 'goplus_fallback';
+      }
+
+      // ③-B 对 ETH(1)/BSC(56)/Base(8453) Top 15 非已知标签地址执行批量 JSON-RPC eth_getCode/nonce 实证
+      if (seed.evmChainId !== null && penetrationSource === 'okx_web3' && rawHolders.length > 0) {
+        const sortedForRpc = [...rawHolders].sort((a, b) => b.pct - a.pct);
+        const unknownEvmAddrs: string[] = [];
+        for (const h of sortedForRpc) {
+          if (preclassifyKnownHolderBucket(h) !== null) continue;
+          if (!isValidEvmAddress(h.address)) continue;
+          unknownEvmAddrs.push(normalizeEvmAddress(h.address));
+          if (unknownEvmAddrs.length >= 15) break;
+        }
+
+        if (unknownEvmAddrs.length > 0) {
+          rpcAttempted = true;
+          const rpcRes = await clients.fetchEvmAddressProfiles(seed.evmChainId, unknownEvmAddrs, tokenSignal).catch(() => ({
+            ok: false,
+            profiles: new Map<string, { isContract: boolean; nonce: number }>(),
+            endpointLabel: null,
+            error: 'RPC 异常',
+          }));
+          if (rpcRes.ok) {
+            rpcSucceeded = true;
+            penetrationSource = 'okx_web3_rpc';
+            for (const h of rawHolders) {
+              if (!isValidEvmAddress(h.address)) continue;
+              const norm = normalizeEvmAddress(h.address);
+              const prof = rpcRes.profiles.get(norm);
+              if (prof) {
+                h.isContract = prof.isContract;
+                h.nonce = prof.nonce;
+              } else if (h.isContract === undefined || h.isContract === null) {
+                const gpFlag = gpContractByAddr.get(norm);
+                if (gpFlag !== undefined) h.isContract = gpFlag;
+              }
+            }
+          } else {
+            // RPC 失败降级使用 GoPlus holders[].is_contract 并标注 partial
+            for (const h of rawHolders) {
+              const gpFlag = gpContractByAddr.get(holderAddrKey(h.address));
               if (gpFlag !== undefined) h.isContract = gpFlag;
             }
           }
         } else {
-          // RPC 失败降级使用 GoPlus holders[].is_contract 并标注 partial
-          for (const h of rawHolders) {
-            const gpFlag = gpContractByAddr.get(holderAddrKey(h.address));
-            if (gpFlag !== undefined) h.isContract = gpFlag;
-          }
+          // 全部 Top 地址均已由已知标签桶覆蓋，无需发 RPC 即达 full
+          rpcAttempted = true;
+          rpcSucceeded = true;
+          penetrationSource = 'okx_web3_rpc';
         }
-      } else {
-        // 全部 Top 地址均已由已知标签桶覆蓋，无需发 RPC 即达 full
-        rpcAttempted = true;
-        rpcSucceeded = true;
-        penetrationSource = 'okx_web3_rpc';
-      }
-    } else if (rawHolders.length > 0) {
-      for (const h of rawHolders) {
-        if (h.isContract !== undefined && h.isContract !== null) continue;
-        const gpFlag = gpContractByAddr.get(holderAddrKey(h.address));
-        if (gpFlag !== undefined) h.isContract = gpFlag;
+      } else if (!isNonEvmTarget && rawHolders.length > 0) {
+        for (const h of rawHolders) {
+          if (h.isContract !== undefined && h.isContract !== null) continue;
+          const gpFlag = gpContractByAddr.get(holderAddrKey(h.address));
+          if (gpFlag !== undefined) h.isContract = gpFlag;
+        }
       }
     }
 
@@ -1168,18 +1392,20 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       prevKrw: seed.krw,
     });
 
-    const { buckets, topHoldersPreview } = classifyAlphaHolderBuckets({
-      chainNorm: seed.chainNorm,
-      evmChainId: seed.evmChainId,
-      holders: rawHolders,
-      penetrationSource,
-      rpcAttempted,
-      rpcSucceeded,
-      holderCount: okxRes.holderCount ?? goplusRes.security.holderCount ?? seed.holdersCount,
-      fdvUsd: seed.fdvUsd,
-      krwSpotSharePct: krw.krwSpotSharePct,
-      krwSpotVol24hUsd: krw.krwSpotVol24hUsd,
-    });
+    const { buckets, topHoldersPreview } = reusePriorHoldersAndSecurity
+      ? { buckets: seed.buckets, topHoldersPreview: seed.topHoldersPreview }
+      : classifyAlphaHolderBuckets({
+          chainNorm: seed.chainNorm,
+          evmChainId: seed.evmChainId,
+          holders: rawHolders,
+          penetrationSource,
+          rpcAttempted,
+          rpcSucceeded,
+          holderCount: okxRes.holderCount ?? goplusRes.security.holderCount ?? seed.holdersCount,
+          fdvUsd: seed.fdvUsd,
+          krwSpotSharePct: krw.krwSpotSharePct,
+          krwSpotVol24hUsd: krw.krwSpotVol24hUsd,
+        });
 
     const linkage = getWatchedLinkage();
     const unlockLinkage = resolveWatchedLinkageForToken(seed, linkage, at);
@@ -1196,6 +1422,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       contractAddress: seed.contractAddress,
       decimals: seed.decimals,
       listingTime: seed.listingTime,
+      trackPool,
       onlineTge: seed.onlineTge,
       onlineAirdrop: seed.onlineAirdrop,
       alphaStatus: seed.alphaStatus,
@@ -1237,6 +1464,12 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         options.onCandidateDiscovered?.(record, at);
       } catch (error) {
         log?.(`token-regime/alpha-control: 候选回调异常：${sanitizeTokenRegimeError(error)}`);
+      }
+    } else if (record.trackPool === 'old_washout' && record.verdict === 'candidate') {
+      try {
+        options.onOldWashoutDiscovered?.(record, at);
+      } catch (error) {
+        log?.(`token-regime/alpha-control: 老币洗盘候选回调异常：${sanitizeTokenRegimeError(error)}`);
       }
     }
     return record;

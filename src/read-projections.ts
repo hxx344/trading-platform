@@ -747,6 +747,7 @@ export function readTokenTokenRegimeAlphaControlView(view: AlphaControlStateView
       sources: projectAlphaSources(view.meta.sources),
       updatedAt: view.meta.updatedAt,
       ...(view.meta.trackedCount !== undefined ? { trackedCount: view.meta.trackedCount } : {}),
+      ...(view.meta.oldWashoutTrackedCount !== undefined ? { oldWashoutTrackedCount: view.meta.oldWashoutTrackedCount } : {}),
       ...(view.meta.deepScannedCount !== undefined ? { deepScannedCount: view.meta.deepScannedCount } : {}),
       ...(view.meta.pendingDeepScanCount !== undefined ? { pendingDeepScanCount: view.meta.pendingDeepScanCount } : {}),
     },
@@ -758,6 +759,9 @@ export function readTokenTokenRegimeAlphaControlView(view: AlphaControlStateView
       candidateInDefaultWindow: view.counts.candidateInDefaultWindow,
       watch: view.counts.watch,
       rejected: view.counts.rejected,
+      ...(view.counts.oldWashoutTotal !== undefined ? { oldWashoutTotal: view.counts.oldWashoutTotal } : {}),
+      ...(view.counts.oldWashoutCandidate !== undefined ? { oldWashoutCandidate: view.counts.oldWashoutCandidate } : {}),
+      ...(view.counts.candidateInOldWashout !== undefined ? { candidateInOldWashout: view.counts.candidateInOldWashout } : {}),
     },
     items: view.items.map(rec => ({
       alphaKey: shortenPublicHex(rec.alphaKey),
@@ -772,6 +776,8 @@ export function readTokenTokenRegimeAlphaControlView(view: AlphaControlStateView
       listingTime: rec.listingTime,
       ageDays: rec.ageDays,
       inDefaultWindow: rec.inDefaultWindow,
+      ...(rec.trackPool !== undefined ? { trackPool: rec.trackPool } : {}),
+      ...(rec.nonEvmManualReview !== undefined ? { nonEvmManualReview: rec.nonEvmManualReview } : {}),
       onlineTge: rec.onlineTge,
       onlineAirdrop: rec.onlineAirdrop,
       alphaStatus: rec.alphaStatus,
@@ -834,6 +840,15 @@ export function readTokenTokenRegimeAlphaControlView(view: AlphaControlStateView
         trueFloatMaxPct: rec.buckets.trueFloatMaxPct,
         trueFloatMinUsd: rec.buckets.trueFloatMinUsd,
         trueFloatMaxUsd: rec.buckets.trueFloatMaxUsd,
+        ...(rec.buckets.top100CoverageComplete !== undefined
+          ? { top100CoverageComplete: rec.buckets.top100CoverageComplete }
+          : {}),
+        ...(rec.buckets.estimatedExternalFloatMaxPct !== undefined
+          ? { estimatedExternalFloatMaxPct: rec.buckets.estimatedExternalFloatMaxPct }
+          : {}),
+        ...(rec.buckets.estimatedExternalFloatMaxUsd !== undefined
+          ? { estimatedExternalFloatMaxUsd: rec.buckets.estimatedExternalFloatMaxUsd }
+          : {}),
         hiddenKoreanColdWalletSuspected: rec.buckets.hiddenKoreanColdWalletSuspected,
         t2BareEoaRisk: rec.buckets.t2BareEoaRisk,
       },

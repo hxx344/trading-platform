@@ -214,7 +214,7 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
           <ChevronDown size={15} className="token-regime-chevron" aria-hidden="true" />
           <div className="token-regime-alerts-title">
             <strong>区域四 · 飞书监控与异动告警</strong>
-            <small>阶段切换、大额充所（剔除 CEX 内部归集）、同集合按币 OI 骤降、高位资金费率坍塌与 Alpha 45–90d 高控盘候选提醒</small>
+            <small>阶段切换、大额充所（剔除 CEX 内部归集）、同集合按币 OI 骤降、高位资金费率坍塌、Alpha 新币与老币洗盘入池提醒</small>
           </div>
         </div>
         <div className="token-regime-alerts-summary-right">
@@ -278,6 +278,15 @@ export function TokenRegimeAlertsPanel({ summary, onExpired, onSaved }: Props) {
                   onChange={e => setDraft({ ...draft, alphaControlCandidateEnabled: e.target.checked })}
                 />
                 <span>Alpha 新币（45–90d）首次入高控盘候选提醒（24h 冷却，默认关闭）</span>
+              </label>
+              <label className="token-regime-check">
+                <input
+                  type="checkbox"
+                  disabled={inputsDisabled}
+                  checked={draft.alphaControlOldWashoutEnabled}
+                  onChange={e => setDraft({ ...draft, alphaControlOldWashoutEnabled: e.target.checked })}
+                />
+                <span>Alpha 老币（&gt;180d）二次窒息洗盘入池提醒（24h 冷却，默认关闭）</span>
               </label>
             </div>
 

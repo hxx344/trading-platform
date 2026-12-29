@@ -2113,12 +2113,42 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     }],
     extra: PRIVATE_SECRET,
   };
-  const alphaProjected = readTokenTokenRegimeAlphaControlView(alphaControlInput as never) as {
-    items: Array<{ contractShort: string; contractAddress?: unknown; topHoldersPreview: Array<{ holderShort: string; address?: unknown }> }>;
+  const alphaProjected = readTokenTokenRegimeAlphaControlView({
+    ...alphaControlInput,
+    meta: { ...alphaControlInput.meta, oldWashoutTrackedCount: 2 },
+    counts: { ...alphaControlInput.counts, oldWashoutTotal: 2, oldWashoutCandidate: 1, candidateInOldWashout: 1 },
+    items: alphaControlInput.items.map(it => ({
+      ...it,
+      trackPool: 'old_washout',
+      nonEvmManualReview: true,
+      buckets: {
+        ...it.buckets,
+        top100CoverageComplete: true,
+        estimatedExternalFloatMaxPct: 6.8,
+        estimatedExternalFloatMaxUsd: 6_800_000,
+      },
+    })),
+  } as never) as {
+    meta: { oldWashoutTrackedCount?: number };
+    counts: { oldWashoutTotal?: number; candidateInOldWashout?: number };
+    items: Array<{
+      trackPool?: string;
+      nonEvmManualReview?: boolean;
+      buckets: { estimatedExternalFloatMaxUsd?: number; top100CoverageComplete?: boolean };
+      contractShort: string;
+      contractAddress?: unknown;
+      topHoldersPreview: Array<{ holderShort: string; address?: unknown }>;
+    }>;
   };
   CHECK('token-regime-alpha-control', alphaProjected, ['https://private-rpc.local/secret', 'contractAddress']);
   assert.equal('contractAddress' in alphaProjected.items[0]!, false);
   assert.equal(alphaProjected.items[0]!.contractShort, '0xab12…ab12');
+  assert.equal(alphaProjected.items[0]!.trackPool, 'old_washout');
+  assert.equal(alphaProjected.items[0]!.nonEvmManualReview, true);
+  assert.equal(alphaProjected.items[0]!.buckets.top100CoverageComplete, true);
+  assert.equal(alphaProjected.items[0]!.buckets.estimatedExternalFloatMaxUsd, 6_800_000);
+  assert.equal(alphaProjected.meta.oldWashoutTrackedCount, 2);
+  assert.equal(alphaProjected.counts.candidateInOldWashout, 1);
   assert.equal('address' in alphaProjected.items[0]!.topHoldersPreview[0]!, false);
   assert.equal(alphaProjected.items[0]!.topHoldersPreview[0]!.holderShort, '0xAB12…AB12');
   const alphaAliases: Array<[string, string]> = [];

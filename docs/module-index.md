@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| Alpha 老币二次窒息洗盘补充池（`>180d`，<=20 槽、K 线先行短路）与非 EVM（Sui/Solana）轻量晋级标注「非 EVM 需人工复核」（R2，回滚 `v0.414.1`） | [docs/token-regime.md](token-regime.md#alpha-老币二次窒息洗盘补充池与非-evm-轻量晋级2026-12-30r2回滚版本-v04141) · [审查与验收](reviews/2026-12-30-alpha-control-old-nonevm.md) |
 | CrossEx 通用双腿普通 Maker 挂单降频、原地保活与自动恢复提速（R3，回滚 `v0.414.1`） | [CrossEx](crossex.md#通用双腿挂单降频与自动恢复提速2026-12-30r3回滚版本-v04141) · [审查与验收](reviews/2026-12-30-crossex-generic-recovery-speed.md) |
 | Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.412.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04122)、[docs/frontend.md](frontend.md) |
 | CrossEx 字号、任务卡、委托预览与风险提示 | [CrossEx](crossex.md#页面字号与任务提示2026-12-29r2) · [审查与验收](reviews/2026-12-29-crossex-display.md) |

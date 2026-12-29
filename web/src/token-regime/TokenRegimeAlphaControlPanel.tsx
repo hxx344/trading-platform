@@ -31,6 +31,7 @@ import {
   fmtDateTime,
   fmtFunding8h,
   isAlphaControlReadOnlyProjection,
+  isOldWashoutAlphaRecord,
   parseAlphaControlState,
   TOKEN_REGIME_ALPHA_CONTROL_REFRESH_PATH,
   type AlphaAgePreset,
@@ -235,8 +236,8 @@ export function TokenRegimeAlphaControlPanel({
         <div className="token-regime-alerts-summary-left">
           <ChevronDown size={15} className="token-regime-chevron" aria-hidden="true" />
           <div>
-            <strong>Alpha 高控盘猎手（45–90 天新币）</strong>
-            <small>四桶控盘穿透 + 真实外部游离盘 + 7 条确定性排雷红线（零黑盒打分；不可穿透链诚实标未穿透）</small>
+            <strong>Alpha 高控盘猎手（45–90 天新币 + 老币洗盘补充池）</strong>
+            <small>四桶控盘穿透 + 老币二次窒息洗盘补充池（&gt;180d，不占主队列）+ 非 EVM 轻穿透标注（需人工复核）</small>
           </div>
         </div>
         <div className="token-regime-alerts-summary-right">
@@ -248,6 +249,11 @@ export function TokenRegimeAlphaControlPanel({
               <span className={`token-regime-pill ${filtered.counts.candidate > 0 ? 'ok' : 'muted'}`}>
                 当前窗候选 {filtered.counts.candidate} / 共 {filtered.counts.all} 枚
               </span>
+              {(data.counts.oldWashoutTotal ?? 0) > 0 ? (
+                <span className="token-regime-pill muted">
+                  老币池 {data.counts.candidateInOldWashout ?? 0}/{data.counts.oldWashoutTotal ?? 0}
+                </span>
+              ) : null}
               <span className="token-regime-pill muted">
                 深扫 {data.meta.deepScannedCount ?? data.items.filter(i => i.deepScannedAt !== null).length}/{data.items.length}
                 {data.meta.lastDeepScanAt ? ` · ${fmtDateTime(data.meta.lastDeepScanAt)}` : ''}
@@ -489,12 +495,14 @@ export function TokenRegimeAlphaControlPanel({
                       const rowShortAddr = row.contractShort ?? (row.contractAddress ? shortHex(row.contractAddress) : null);
                       const rowReadOnly = readOnlyProjection || (row.contractAddress === null && row.contractShort !== null);
                       const unpenetrated = row.penetrationStatus === 'unpenetrated';
+                      const isNonEvmLight = row.penetrationStatus === 'non_evm_light' || row.nonEvmManualReview === true;
+                      const isOldWashout = isOldWashoutAlphaRecord(row);
                       const rescanBusy = refreshingTarget === row.alphaKey;
 
                       return (
                         <Fragment key={row.alphaKey}>
                           <tr className={expanded ? 'token-regime-row-active' : undefined}>
-                            {/* 1. 币种 / 链 / 上线天数 / [Pre-TGE] */}
+                            {/* 1. 币种 / 链 / 上线天数 / [Pre-TGE] / [老币洗盘] */}
                             <td>
                               <div className="token-regime-alpha-sym-line">
                                 <strong>{row.symbol}</strong>
@@ -502,6 +510,9 @@ export function TokenRegimeAlphaControlPanel({
                                 <span className={`token-regime-badge ${row.inDefaultWindow ? 'accent' : 'muted'}`}>
                                   {fmtAlphaAgeDays(row.ageDays)}
                                 </span>
+                                {isOldWashout ? (
+                                  <span className="token-regime-badge info">老币洗盘</span>
+                                ) : null}
                                 {row.onlineTge ? (
                                   <span className="token-regime-badge info">Pre-TGE</span>
                                 ) : null}
@@ -522,8 +533,11 @@ export function TokenRegimeAlphaControlPanel({
                                 <span className={`token-regime-badge ${vBadge.tone}`}>{vBadge.text}</span>
                                 <span className={`token-regime-badge ${pBadge.tone}`}>{pBadge.text}</span>
                               </div>
-                              {row.buckets.t2BareEoaRisk || row.buckets.hiddenKoreanColdWalletSuspected || (row.buckets.bridgeSuspectedPct !== null && row.buckets.bridgeSuspectedPct >= 40) ? (
+                              {isNonEvmLight || row.buckets.t2BareEoaRisk || row.buckets.hiddenKoreanColdWalletSuspected || (row.buckets.bridgeSuspectedPct !== null && row.buckets.bridgeSuspectedPct >= 40) ? (
                                 <div className="token-regime-tag-list token-regime-alpha-flags">
+                                  {isNonEvmLight ? (
+                                    <span className="token-regime-badge warning">非 EVM 需人工复核</span>
+                                  ) : null}
                                   {row.buckets.t2BareEoaRisk ? (
                                     <span className="token-regime-badge warning">T2 裸EOA风险</span>
                                   ) : null}
@@ -540,10 +554,17 @@ export function TokenRegimeAlphaControlPanel({
                             {/* 3. 真实有效控盘区间 & 四桶速览 */}
                             <td className="mono">
                               <strong>
-                                {fmtAlphaControlRange(row.effectiveControlMinPct, row.effectiveControlMaxPct, row.penetrationStatus)}
+                                {fmtAlphaControlRange(row.effectiveControlMinPct, row.effectiveControlMaxPct, row.penetrationStatus, row.buckets.top50LivePct)}
                               </strong>
                               {unpenetrated ? (
                                 <small className="token-regime-cell-sub">缺 Top50 持仓穿透</small>
+                              ) : isNonEvmLight ? (
+                                <>
+                                  <small className="token-regime-cell-sub">未拆合约/EOA · 轻穿透</small>
+                                  <small className="token-regime-cell-sub">
+                                    韩所 {fmtAlphaPct(row.buckets.koreanCexPct)} · 国际所 {fmtAlphaPct(row.buckets.globalCexCustodyPct)} · DEX {fmtAlphaPct(row.buckets.dexLpPct)}
+                                  </small>
+                                </>
                               ) : (
                                 <>
                                   <small className="token-regime-cell-sub">
@@ -562,8 +583,13 @@ export function TokenRegimeAlphaControlPanel({
                             {/* 4. 真实外部游离盘 USD & Top50 外尾盘% */}
                             <td className="mono">
                               <strong>
-                                {fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus)}
+                                {fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus, row.buckets.estimatedExternalFloatMaxUsd)}
                               </strong>
+                              {isNonEvmLight ? (
+                                <small className="token-regime-cell-sub">
+                                  保守估算（≤{fmtAlphaPct(row.buckets.estimatedExternalFloatMaxPct)} · 需人工复核）
+                                </small>
+                              ) : null}
                               <small className="token-regime-cell-sub">
                                 FDV {fmtCompactUsd(row.fdvUsd)}
                               </small>
@@ -669,6 +695,17 @@ export function TokenRegimeAlphaControlPanel({
                             <tr className="token-regime-alpha-detail-row">
                               <td colSpan={8}>
                                 <div className="token-regime-alpha-drawer">
+                                  {isNonEvmLight ? (
+                                    <Callout tone="warning">
+                                      非 EVM 需人工复核：当前标的（{alphaChainLabel(row.chainNorm)}）经 OKX Web3 Top100 完整覆盖 + Top50 ≥ 95% + GoPlus 对应链 CLEAN + 主流永续与窒息洗盘共振轻量晋级。未执行 EVM RPC 合约/EOA 精确拆分，且暂缺 Sui 内置韩所冷仓种子；外部游离（{fmtAlphaFloatRangeUsd(row.trueFloatMinUsd, row.trueFloatMaxUsd, row.penetrationStatus, row.buckets.estimatedExternalFloatMaxUsd)}，≤{fmtAlphaPct(row.buckets.estimatedExternalFloatMaxPct)}）为保守估算上限，请人工核查锁仓合约权限、DEX LP 与隐藏韩所冷仓。
+                                    </Callout>
+                                  ) : null}
+                                  {isOldWashout && row.cycle ? (
+                                    <Callout tone="info">
+                                      老币二次窒息洗盘补充池（上线 {fmtAlphaAgeDays(row.ageDays)}）：当前日线覆盖 {row.cycle.days}d{row.cycle.source ? `（${row.cycle.source}）` : ''}，距高点回撤 {fmtAlphaPct(row.cycle.athDrawdownPct, 1)}、近 7d 缩量比 {fmtAlphaPct(row.cycle.volRatio7dToPeakPct, 1)}
+                                      {row.ageDays !== null && row.cycle.days < row.ageDays * 0.85 ? '。注意：日线覆盖短于上线天数，请人工核查更早期首浪高点是否触及 15x 坟场线。' : '。'}
+                                    </Callout>
+                                  ) : null}
                                   {row.buckets.hiddenKoreanColdWalletSuspected ? (
                                     <Callout tone="error">
                                       隐藏韩所冷钱包预警：韩所现货占比达 {fmtAlphaPct(row.krw.krwSpotSharePct)}（24h 量 {fmtCompactUsd(row.krw.krwSpotVol24hUsd)}），但链上 Top20 已识别韩所托管不足 1%，高度疑似存在未打标隐藏韩所冷仓。
@@ -721,13 +758,13 @@ export function TokenRegimeAlphaControlPanel({
                                         <div>
                                           <dt>桶1 硬合约锁 / 桶2 裸EOA</dt>
                                           <dd className="mono">
-                                            {unpenetrated ? '未穿透' : `${fmtAlphaPct(row.buckets.hardLockContractPct, 2)} / ${fmtAlphaPct(row.buckets.controlledEoaPct, 2)}`}
+                                            {unpenetrated ? '未穿透' : isNonEvmLight ? '未拆分（非 EVM 轻穿透）' : `${fmtAlphaPct(row.buckets.hardLockContractPct, 2)} / ${fmtAlphaPct(row.buckets.controlledEoaPct, 2)}`}
                                           </dd>
                                         </div>
                                         <div>
                                           <dt>nonce=0 静态冷仓 / 同步集群</dt>
                                           <dd className="mono">
-                                            {unpenetrated ? '未穿透' : `${fmtAlphaPct(row.buckets.zeroNonceEoaPct, 2)} / ${row.buckets.syncRoundZeroNonceClusterCount} 址 (${fmtAlphaPct(row.buckets.syncRoundZeroNonceClusterPct, 2)})`}
+                                            {unpenetrated ? '未穿透' : isNonEvmLight ? '不适用（非 EVM）' : `${fmtAlphaPct(row.buckets.zeroNonceEoaPct, 2)} / ${row.buckets.syncRoundZeroNonceClusterCount} 址 (${fmtAlphaPct(row.buckets.syncRoundZeroNonceClusterPct, 2)})`}
                                           </dd>
                                         </div>
                                         <div>

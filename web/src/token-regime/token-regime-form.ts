@@ -14,12 +14,15 @@ import {
   ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
   ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
   ALPHA_CONTROL_PENETRATION_STATUSES,
+  ALPHA_CONTROL_TRACK_MAX_AGE_DAYS,
+  ALPHA_CONTROL_TRACK_POOLS,
   ALPHA_CONTROL_VERDICTS,
   ALPHA_CONTROL_WINDOW_STAGES,
   ALPHA_LISTING_STATUSES,
   compareAlphaControlRecords,
   createEmptyAlphaBuckets,
   createUnknownAlphaSecurity,
+  isOldWashoutAlphaRecord,
   type AlphaControlBuckets,
   type AlphaControlCycle,
   type AlphaControlEvidence,
@@ -38,6 +41,7 @@ import {
   type AlphaListingStatus,
   type AlphaPenetrationStatus,
   type AlphaSecurityVerdict,
+  type AlphaTrackPool,
   type AlphaWindowStage,
 } from '../../../src/token-regime/alpha-control-types.ts';
 import {
@@ -459,10 +463,12 @@ export function parseUnlockDraft(
 
 export type TokenRegimeAlertConfigCompat = TokenRegimeAlertConfig & {
   alphaControlCandidateEnabled?: boolean;
+  alphaControlOldWashoutEnabled?: boolean;
 };
 
 export type TokenRegimeAlertConfigWithAlpha = TokenRegimeAlertConfig & {
   alphaControlCandidateEnabled: boolean;
+  alphaControlOldWashoutEnabled: boolean;
 };
 
 export interface TokenRegimeAlertDraft {
@@ -478,6 +484,7 @@ export interface TokenRegimeAlertDraft {
   fundingCollapseDrop8hPct: string;
   cooldownMinutes: string;
   alphaControlCandidateEnabled: boolean;
+  alphaControlOldWashoutEnabled: boolean;
 }
 
 export function alertConfigToDraft(config: TokenRegimeAlertConfigCompat): TokenRegimeAlertDraft {
@@ -494,6 +501,7 @@ export function alertConfigToDraft(config: TokenRegimeAlertConfigCompat): TokenR
     fundingCollapseDrop8hPct: String(config.fundingCollapseDrop8hPct),
     cooldownMinutes: String(config.cooldownMinutes),
     alphaControlCandidateEnabled: config.alphaControlCandidateEnabled === true,
+    alphaControlOldWashoutEnabled: config.alphaControlOldWashoutEnabled === true,
   };
 }
 
@@ -520,6 +528,7 @@ export function alertDraftToConfig(
     return { error: '请检查数值门槛输入格式' };
   }
   const alphaEnabled = draft.alphaControlCandidateEnabled === true;
+  const oldWashoutEnabled = draft.alphaControlOldWashoutEnabled === true;
   try {
     const parsed = parseTokenRegimeAlertConfig({
       enabled: draft.enabled,
@@ -534,8 +543,15 @@ export function alertDraftToConfig(
       fundingCollapseDrop8hPct: fd,
       cooldownMinutes: cd,
       alphaControlCandidateEnabled: alphaEnabled,
+      alphaControlOldWashoutEnabled: oldWashoutEnabled,
     }, { allowUnknown: true });
-    return { config: { ...parsed, alphaControlCandidateEnabled: alphaEnabled } };
+    return {
+      config: {
+        ...parsed,
+        alphaControlCandidateEnabled: alphaEnabled,
+        alphaControlOldWashoutEnabled: oldWashoutEnabled,
+      },
+    };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }
@@ -554,6 +570,7 @@ export function alertKindLabel(kind: TokenRegimeAlertKind | string): string {
     case 'oi_sharp_drop': return 'OI 骤降';
     case 'funding_collapse': return '费率坍塌';
     case 'alpha_control_candidate': return 'Alpha 高控盘候选';
+    case 'alpha_control_old_washout': return '老币二次洗盘候选';
     default: return kind;
   }
 }
@@ -928,7 +945,7 @@ export function transferFlowBadge(tx: OnchainTransferRecord): { text: string; to
 
 // ==================== Binance Alpha 45–90 天高控盘追踪纯函数 ====================
 
-export const ALPHA_AGE_PRESETS = ['45_90', '30_120', '0_45', '90_180', 'all', 'custom'] as const;
+export const ALPHA_AGE_PRESETS = ['45_90', '30_120', '0_45', '90_180', 'old_washout', 'all', 'custom'] as const;
 export type AlphaAgePreset = (typeof ALPHA_AGE_PRESETS)[number];
 
 export const ALPHA_AGE_PRESET_SPECS: ReadonlyArray<{
@@ -941,6 +958,7 @@ export const ALPHA_AGE_PRESET_SPECS: ReadonlyArray<{
   { key: '30_120', label: '30–120天', minAgeDays: 30, maxAgeDays: 120 },
   { key: '0_45', label: '0–45天', minAgeDays: 0, maxAgeDays: 45 },
   { key: '90_180', label: '90–180天', minAgeDays: 90, maxAgeDays: 180 },
+  { key: 'old_washout', label: '老币洗盘 (>180天)', minAgeDays: ALPHA_CONTROL_TRACK_MAX_AGE_DAYS, maxAgeDays: null },
   { key: 'all', label: '全部追踪', minAgeDays: null, maxAgeDays: null },
 ];
 
@@ -995,6 +1013,7 @@ const ALPHA_SECURITY_VERDICTS: ReadonlySet<string> = new Set<AlphaSecurityVerdic
 const ALPHA_VERDICT_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_VERDICTS);
 const ALPHA_WINDOW_STAGE_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_WINDOW_STAGES);
 const ALPHA_PENETRATION_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_PENETRATION_STATUSES);
+const ALPHA_TRACK_POOL_SET: ReadonlySet<string> = new Set(ALPHA_CONTROL_TRACK_POOLS);
 const ALPHA_LISTING_STATUS_SET: ReadonlySet<string> = new Set(ALPHA_LISTING_STATUSES);
 
 function asRecordObj(raw: unknown): Record<string, unknown> | null {
@@ -1097,6 +1116,9 @@ function normalizeAlphaBuckets(raw: unknown, fallbackStatus: AlphaPenetrationSta
     trueFloatMaxPct: finiteOrNull(obj.trueFloatMaxPct),
     trueFloatMinUsd: finiteOrNull(obj.trueFloatMinUsd),
     trueFloatMaxUsd: finiteOrNull(obj.trueFloatMaxUsd),
+    top100CoverageComplete: obj.top100CoverageComplete === true,
+    estimatedExternalFloatMaxPct: finiteOrNull(obj.estimatedExternalFloatMaxPct),
+    estimatedExternalFloatMaxUsd: finiteOrNull(obj.estimatedExternalFloatMaxUsd),
     hiddenKoreanColdWalletSuspected: obj.hiddenKoreanColdWalletSuspected === true,
     t2BareEoaRisk: obj.t2BareEoaRisk === true,
   };
@@ -1297,6 +1319,10 @@ function normalizeAlphaRecord(raw: unknown): AlphaControlRecord | null {
   const inDefaultWindow = typeof obj.inDefaultWindow === 'boolean'
     ? obj.inDefaultWindow
     : (ageDays !== null && ageDays >= ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS && ageDays <= ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS);
+  const trackPool: AlphaTrackPool | undefined = typeof obj.trackPool === 'string' && ALPHA_TRACK_POOL_SET.has(obj.trackPool)
+    ? obj.trackPool as AlphaTrackPool
+    : undefined;
+  const nonEvmManualReview = obj.nonEvmManualReview === true || buckets.penetrationStatus === 'non_evm_light';
 
   return {
     alphaKey,
@@ -1312,6 +1338,8 @@ function normalizeAlphaRecord(raw: unknown): AlphaControlRecord | null {
     listingTime: finiteOrNull(obj.listingTime),
     ageDays,
     inDefaultWindow,
+    ...(trackPool !== undefined ? { trackPool } : {}),
+    ...(nonEvmManualReview ? { nonEvmManualReview: true } : {}),
     onlineTge: obj.onlineTge === true,
     onlineAirdrop: obj.onlineAirdrop === true,
     alphaStatus,
@@ -1415,6 +1443,9 @@ export function parseAlphaControlState(raw: unknown): AlphaControlStateView {
     sources: normalizeSourceHealth(metaObj?.sources ?? sources),
     updatedAt: finiteOr(metaObj?.updatedAt, finiteOr(obj.generatedAt, 0)),
     ...(finiteOrNull(metaObj?.trackedCount) !== null ? { trackedCount: finiteOr(metaObj?.trackedCount, items.length) } : {}),
+    ...(finiteOrNull(metaObj?.oldWashoutTrackedCount) !== null
+      ? { oldWashoutTrackedCount: finiteOr(metaObj?.oldWashoutTrackedCount, 0) }
+      : {}),
     ...(finiteOrNull(metaObj?.deepScannedCount) !== null ? { deepScannedCount: finiteOr(metaObj?.deepScannedCount, 0) } : {}),
     ...(finiteOrNull(metaObj?.pendingDeepScanCount) !== null ? { pendingDeepScanCount: finiteOr(metaObj?.pendingDeepScanCount, 0) } : {}),
   };
@@ -1430,6 +1461,15 @@ export function parseAlphaControlState(raw: unknown): AlphaControlStateView {
     ),
     watch: finiteOr(countsObj?.watch, items.filter(i => i.verdict === 'watch').length),
     rejected: finiteOr(countsObj?.rejected, items.filter(i => i.verdict === 'rejected').length),
+    oldWashoutTotal: finiteOr(countsObj?.oldWashoutTotal, items.filter(i => isOldWashoutAlphaRecord(i)).length),
+    oldWashoutCandidate: finiteOr(
+      countsObj?.oldWashoutCandidate,
+      items.filter(i => isOldWashoutAlphaRecord(i) && i.verdict === 'candidate').length,
+    ),
+    candidateInOldWashout: finiteOr(
+      countsObj?.candidateInOldWashout,
+      items.filter(i => isOldWashoutAlphaRecord(i) && i.verdict === 'candidate').length,
+    ),
   };
 
   return {
@@ -1514,7 +1554,9 @@ export function filterAlphaControlItems(
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    if (hasAgeBound) {
+    if (opts.agePreset === 'old_washout') {
+      if (!isOldWashoutAlphaRecord(row)) continue;
+    } else if (hasAgeBound) {
       if (row.ageDays === null || !Number.isFinite(row.ageDays)) continue;
       if (minAgeDays !== null && row.ageDays < minAgeDays) continue;
       if (maxAgeDays !== null && row.ageDays > maxAgeDays) continue;
@@ -1687,6 +1729,7 @@ export function alphaPenetrationBadge(
 ): { text: string; tone: 'ok' | 'warning' | 'muted' } {
   switch (status) {
     case 'full': return { text: '已穿透', tone: 'ok' };
+    case 'non_evm_light': return { text: '非 EVM 轻穿透', tone: 'warning' };
     case 'partial': return { text: '部分穿透', tone: 'warning' };
     case 'unpenetrated': return { text: '未穿透', tone: 'muted' };
   }
@@ -1752,7 +1795,13 @@ export function fmtAlphaControlRange(
   minPct: number | null | undefined,
   maxPct: number | null | undefined,
   penetrationStatus: AlphaPenetrationStatus,
+  top50LivePct?: number | null,
 ): string {
+  if (penetrationStatus === 'non_evm_light') {
+    return typeof top50LivePct === 'number' && Number.isFinite(top50LivePct)
+      ? `Top50 ${top50LivePct.toFixed(1)}%`
+      : '轻穿透待核';
+  }
   if (penetrationStatus === 'unpenetrated' || minPct === null || minPct === undefined || !Number.isFinite(minPct)) {
     return '未穿透';
   }
@@ -1766,7 +1815,13 @@ export function fmtAlphaFloatRangeUsd(
   minUsd: number | null | undefined,
   maxUsd: number | null | undefined,
   penetrationStatus: AlphaPenetrationStatus,
+  estimatedMaxUsd?: number | null,
 ): string {
+  if (penetrationStatus === 'non_evm_light') {
+    return typeof estimatedMaxUsd === 'number' && Number.isFinite(estimatedMaxUsd)
+      ? `估算 ≤ ${fmtCompactUsd(estimatedMaxUsd)}`
+      : '需人工估算';
+  }
   if (penetrationStatus === 'unpenetrated' || maxUsd === null || maxUsd === undefined || !Number.isFinite(maxUsd)) {
     return '未穿透';
   }
@@ -1781,6 +1836,7 @@ export {
   ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS,
   ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS,
   DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
+  isOldWashoutAlphaRecord,
   REGIME_PHASE_META,
   TOKEN_REGIME_ALERT_BOUNDS,
   UNLOCK_CATEGORY_LABELS,

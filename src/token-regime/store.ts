@@ -2268,7 +2268,8 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         db.prepare('DELETE FROM onchain_holder_snapshots WHERE captured_at < ?').run(now - RETENTION_TRANSFERS_MS);
         db.prepare('DELETE FROM dex_samples WHERE bucket_at < ?').run(now - RETENTION_DEX_MS);
         db.prepare('DELETE FROM valuation_samples WHERE bucket_at < ?').run(now - RETENTION_VALUATION_MS);
-        db.prepare('DELETE FROM alpha_control_snapshots WHERE discovered_at < ?').run(now - RETENTION_ALPHA_CONTROL_MS);
+        db.prepare('DELETE FROM alpha_control_snapshots WHERE discovered_at < ? AND updated_at < ?')
+          .run(now - RETENTION_ALPHA_CONTROL_MS, now - RETENTION_ALPHA_CONTROL_MS);
         const res = managed.checkpointPassive();
         if (dbPath !== ':memory:' && res.ok && !res.skipped && res.busy === 0 && res.logFrames > 0 && res.checkpointedFrames === res.logFrames) {
           try {

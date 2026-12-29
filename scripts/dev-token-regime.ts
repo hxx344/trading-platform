@@ -949,7 +949,156 @@ function buildSyntheticAlphaSamples(): AlphaControlRecord[] {
     deepScannedAt: now - 300_000,
   });
 
-  return [recBtw, recNaoris, recBare, recWait, recUnpen, recAxis, recCross, recMint, recCoai, recNew30, recOld120];
+  const recMagma = (() => {
+    const magmaHolders: AlphaRawHolderInput[] = [
+      { address: `0x${'1'.padStart(64, 'a')}`, pct: 2.2, label: 'Binance Custody' },
+      { address: `0x${'2'.padStart(64, 'a')}`, pct: 1.8, label: 'Cetus LP Pool' },
+      ...Array.from({ length: 48 }, (_, i) => ({
+        address: `0x${String(i + 3).padStart(64, 'a')}`,
+        pct: 93.2 / 48,
+      })),
+      ...Array.from({ length: 50 }, (_, i) => ({
+        address: `0x${String(i + 51).padStart(64, 'a')}`,
+        pct: 2.8 / 50,
+      })),
+    ];
+    const magmaBuckets = classifyAlphaHolderBuckets({
+      chainNorm: 'sui',
+      evmChainId: null,
+      holders: magmaHolders,
+      penetrationSource: 'okx_web3',
+      rpcAttempted: false,
+      rpcSucceeded: false,
+      holderCount: 18_500,
+      fdvUsd: 100_000_000,
+    });
+    return evaluateAlphaControlToken({
+      now,
+      alphaKey: 'sui:0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA',
+      alphaId: 'ALPHA_498',
+      symbol: 'MAGMA',
+      name: 'Magma Finance',
+      chainNorm: 'sui',
+      chainIdRaw: 'CT_784',
+      evmChainId: null,
+      contractAddress: '0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA',
+      decimals: 9,
+      listingTime: now - 295 * DAY_MS,
+      trackPool: 'old_washout',
+      onlineTge: false,
+      onlineAirdrop: false,
+      alphaStatus: 'ACTIVE',
+      listingCex: false,
+      cexCoinName: null,
+      hasPriceMatchedBnSpot: false,
+      bnTags: [],
+      priceUsd: 0.20,
+      marketCapUsd: 24_000_000,
+      fdvUsd: 100_000_000,
+      circulatingSupply: 120_000_000,
+      totalSupply: 500_000_000,
+      alphaLiquidityUsd: 380_000,
+      alphaVolume24hUsd: 420_000,
+      dexLiquidityUsd: 260_000,
+      dexVolume24hUsd: 280_000,
+      dexTurnoverToLiq24h: 1.08,
+      totalSpotVol24hUsd: 700_000,
+      totalVol24hUsd: 2_800_000,
+      holdersCount: 18_500,
+      buckets: magmaBuckets.buckets,
+      topHoldersPreview: magmaBuckets.topHoldersPreview,
+      security: makeAlphaSecurity({ source: 'goplus_sui', isMintable: false, isBlacklisted: false, holderCount: 18_500 }),
+      perp: makeAlphaPerp({
+        windowStage: 'window_b',
+        hasBinancePerp: true,
+        perpVenues: ['Binance', 'Bybit', 'Bitget', 'Gate'],
+        totalOiUsd: 6_200_000,
+        totalPerpVol24hUsd: 2_100_000,
+        oiToMcPct: 25.8,
+        oiToFdvPct: 6.2,
+        venueQuotes: [
+          { venue: 'Binance', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 2_800_000, volume24hUsd: 1_500_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+          { venue: 'Bybit', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_200_000, volume24hUsd: 300_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+          { venue: 'Bitget', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_200_000, volume24hUsd: 200_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+          { venue: 'Gate', symbol: 'MAGMAUSDT', price: 0.20, oiUsd: 1_000_000, volume24hUsd: 100_000, fundingRate8h: 0.0001, fundingIntervalHours: 8, compressed1h: false },
+        ],
+      }),
+      krw: makeAlphaKrw(),
+      cycle: makeWashoutCycle({ source: 'Bitget-Spot', days: 295, closeMaxPumpX: 9.64, athDrawdownPct: -76.0, volRatio7dToPeakPct: 13.5, isGraveyard: false, isSuffocatedWashout: true }),
+      unlockLinkage: EMPTY_UNLOCK,
+      discoveredAt: now - 600_000,
+      deepScannedAt: now - 300_000,
+    });
+  })();
+
+  const recSuiWatch = (() => {
+    const holders: AlphaRawHolderInput[] = [
+      { address: `0x${'1'.padStart(64, 'b')}`, pct: 7.5, label: 'Turbos Pool' },
+      ...Array.from({ length: 49 }, (_, i) => ({
+        address: `0x${String(i + 2).padStart(64, 'b')}`,
+        pct: 89.0 / 49,
+      })),
+      ...Array.from({ length: 50 }, (_, i) => ({
+        address: `0x${String(i + 51).padStart(64, 'b')}`,
+        pct: 3.5 / 50,
+      })),
+    ];
+    const buckets = classifyAlphaHolderBuckets({
+      chainNorm: 'sui',
+      evmChainId: null,
+      holders,
+      penetrationSource: 'okx_web3',
+      rpcAttempted: false,
+      rpcSucceeded: false,
+      holderCount: 12_000,
+      fdvUsd: 60_000_000,
+    });
+    return evaluateAlphaControlToken({
+      now,
+      alphaKey: 'sui:0x8888000000000000000000000000000000000000000000000000000000000240::suiw::SUIW',
+      alphaId: 'ALPHA_510',
+      symbol: 'SUIW',
+      name: 'Sui Dex Heavy Watch',
+      chainNorm: 'sui',
+      chainIdRaw: 'CT_784',
+      evmChainId: null,
+      contractAddress: '0x8888000000000000000000000000000000000000000000000000000000000240::suiw::SUIW',
+      decimals: 9,
+      listingTime: now - 240 * DAY_MS,
+      trackPool: 'old_washout',
+      onlineTge: false,
+      onlineAirdrop: false,
+      alphaStatus: 'ACTIVE',
+      listingCex: false,
+      cexCoinName: null,
+      hasPriceMatchedBnSpot: false,
+      bnTags: [],
+      priceUsd: 0.08,
+      marketCapUsd: 16_000_000,
+      fdvUsd: 60_000_000,
+      circulatingSupply: 200_000_000,
+      totalSupply: 750_000_000,
+      alphaLiquidityUsd: 350_000,
+      alphaVolume24hUsd: 400_000,
+      dexLiquidityUsd: 500_000,
+      dexVolume24hUsd: 550_000,
+      dexTurnoverToLiq24h: 1.1,
+      totalSpotVol24hUsd: 950_000,
+      totalVol24hUsd: 3_450_000,
+      holdersCount: 12_000,
+      buckets: buckets.buckets,
+      topHoldersPreview: buckets.topHoldersPreview,
+      security: makeAlphaSecurity({ source: 'goplus_sui', isMintable: false, isBlacklisted: false }),
+      perp: makeAlphaPerp({ windowStage: 'window_a_perp', hasBinancePerp: false, perpVenues: ['Bybit', 'Gate'], totalOiUsd: 1_800_000, totalPerpVol24hUsd: 2_500_000 }),
+      krw: makeAlphaKrw(),
+      cycle: makeWashoutCycle({ source: 'Gate-Spot', days: 240, closeMaxPumpX: 7.2, athDrawdownPct: -68.0, volRatio7dToPeakPct: 16.0, isGraveyard: false, isSuffocatedWashout: true }),
+      unlockLinkage: EMPTY_UNLOCK,
+      discoveredAt: now - 600_000,
+      deepScannedAt: now - 300_000,
+    });
+  })();
+
+  return [recBtw, recNaoris, recBare, recWait, recUnpen, recAxis, recCross, recMint, recCoai, recNew30, recOld120, recMagma, recSuiWatch];
 }
 
 const syntheticAlphaRecords = buildSyntheticAlphaSamples();

@@ -7,6 +7,14 @@ export const ALPHA_CONTROL_DEFAULT_MIN_AGE_DAYS = 45;
 export const ALPHA_CONTROL_DEFAULT_MAX_AGE_DAYS = 90;
 export const ALPHA_CONTROL_TRACK_MAX_AGE_DAYS = 180;
 export const ALPHA_CONTROL_MAX_TRACKED = 80;
+export const ALPHA_CONTROL_OLD_WASHOUT_MAX_TRACKED = 20;
+
+export const ALPHA_CONTROL_TRACK_POOLS = [
+  'core_45_90',
+  'core_0_180',
+  'old_washout',
+] as const;
+export type AlphaTrackPool = (typeof ALPHA_CONTROL_TRACK_POOLS)[number];
 
 export const ALPHA_CONTROL_VERDICTS = ['candidate', 'watch', 'rejected'] as const;
 export type AlphaControlVerdict = (typeof ALPHA_CONTROL_VERDICTS)[number];
@@ -22,6 +30,7 @@ export type AlphaWindowStage = (typeof ALPHA_CONTROL_WINDOW_STAGES)[number];
 
 export const ALPHA_CONTROL_PENETRATION_STATUSES = [
   'full',
+  'non_evm_light',
   'partial',
   'unpenetrated',
 ] as const;
@@ -77,6 +86,7 @@ export type AlphaGateCode =
   | 'H4_TRUE_FLOAT_CAP'
   | 'H5_KRW_CLEAN'
   | 'H6_PERP_AMPLIFIER'
+  | 'H7_OLD_WASHOUT_CYCLE'
   | 'T5_UNLOCK_LINKAGE';
 
 export interface AlphaHolderPreviewItem {
@@ -124,6 +134,9 @@ export interface AlphaControlBuckets {
   trueFloatMaxPct: number | null;
   trueFloatMinUsd: number | null;
   trueFloatMaxUsd: number | null;
+  top100CoverageComplete?: boolean;
+  estimatedExternalFloatMaxPct?: number | null;
+  estimatedExternalFloatMaxUsd?: number | null;
   hiddenKoreanColdWalletSuspected: boolean;
   t2BareEoaRisk: boolean;
 }
@@ -247,6 +260,8 @@ export interface AlphaControlRecord {
   listingTime: number | null;
   ageDays: number | null;
   inDefaultWindow: boolean;
+  trackPool?: AlphaTrackPool;
+  nonEvmManualReview?: boolean;
   onlineTge: boolean;
   onlineAirdrop: boolean;
   alphaStatus: AlphaListingStatus;
@@ -305,6 +320,8 @@ export interface AlphaControlMetaRecord {
   sources: SourceHealthItem[];
   updatedAt: number;
   trackedCount?: number;
+  oldWashoutPoolCount?: number;
+  oldWashoutTrackedCount?: number;
   deepScannedCount?: number;
   pendingDeepScanCount?: number;
 }
@@ -324,6 +341,9 @@ export interface AlphaControlStateView {
     candidateInDefaultWindow: number;
     watch: number;
     rejected: number;
+    oldWashoutTotal?: number;
+    oldWashoutCandidate?: number;
+    candidateInOldWashout?: number;
   };
   items: AlphaControlRecord[];
 }
@@ -372,6 +392,9 @@ export function createEmptyAlphaBuckets(
     trueFloatMaxPct: null,
     trueFloatMinUsd: null,
     trueFloatMaxUsd: null,
+    top100CoverageComplete: false,
+    estimatedExternalFloatMaxPct: null,
+    estimatedExternalFloatMaxUsd: null,
     hiddenKoreanColdWalletSuspected: false,
     t2BareEoaRisk: false,
   };
@@ -409,8 +432,9 @@ function verdictRank(v: AlphaControlVerdict): number {
 
 function penetrationRank(p: AlphaPenetrationStatus): number {
   if (p === 'full') return 0;
-  if (p === 'partial') return 1;
-  return 2;
+  if (p === 'non_evm_light') return 1;
+  if (p === 'partial') return 2;
+  return 3;
 }
 
 function compareDescNullable(a: number | null, b: number | null): number {
@@ -427,9 +451,21 @@ function compareAscNullable(a: number | null, b: number | null): number {
   return a - b;
 }
 
+export function isOldWashoutAlphaRecord(
+  record: Pick<AlphaControlRecord, 'trackPool' | 'ageDays'>,
+): boolean {
+  if (record.trackPool === 'old_washout') return true;
+  if (record.trackPool === 'core_45_90' || record.trackPool === 'core_0_180') return false;
+  return record.ageDays !== null && Number.isFinite(record.ageDays) && record.ageDays > ALPHA_CONTROL_TRACK_MAX_AGE_DAYS;
+}
+
+function effectiveCandidateFloatUsd(a: AlphaControlRecord): number | null {
+  return a.trueFloatMaxUsd ?? a.buckets.estimatedExternalFloatMaxUsd ?? null;
+}
+
 /**
  * 确定性排序比较器（零黑盒分数，alpha-control-plan.md 第 3.4 节）：
- * - candidate：btw_micro 优先 -> window_b 优先 -> effectiveControlMinPct 降序 -> trueFloatMaxUsd 升序；
+ * - candidate：btw_micro 优先 -> window_b 优先 -> full 优先于 non_evm_light -> effectiveControlMinPct 降序 -> 游离 USD 升序 -> top50LivePct 降序；
  * - watch：45–90d 黄金窗优先 -> penetrationStatus 完整优先 -> effectiveControlMinPct 降序 -> listingTime 降序；
  * - rejected：listingTime 降序（最新淘汰新币置顶）。
  */
@@ -444,10 +480,14 @@ export function compareAlphaControlRecords(a: AlphaControlRecord, b: AlphaContro
     const wa = a.windowStage === 'window_b' ? 0 : 1;
     const wb = b.windowStage === 'window_b' ? 0 : 1;
     if (wa !== wb) return wa - wb;
+    const pr = penetrationRank(a.penetrationStatus) - penetrationRank(b.penetrationStatus);
+    if (pr !== 0) return pr;
     const ctrl = compareDescNullable(a.effectiveControlMinPct, b.effectiveControlMinPct);
     if (ctrl !== 0) return ctrl;
-    const flt = compareAscNullable(a.trueFloatMaxUsd, b.trueFloatMaxUsd);
+    const flt = compareAscNullable(effectiveCandidateFloatUsd(a), effectiveCandidateFloatUsd(b));
     if (flt !== 0) return flt;
+    const top50 = compareDescNullable(a.buckets.top50LivePct, b.buckets.top50LivePct);
+    if (top50 !== 0) return top50;
     return a.alphaKey.localeCompare(b.alphaKey);
   }
 

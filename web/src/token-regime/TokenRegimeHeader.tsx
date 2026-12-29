@@ -7,6 +7,7 @@ import { fmtDateTime, readAlphaCandidate45_90Count } from './token-regime-form.t
 interface Props {
   data: TokenRegimeStateView;
   alphaCandidateCount?: number | null;
+  alphaOldWashoutCandidateCount?: number | null;
   stateStale: boolean;
   resuming: boolean;
   stateFailure: string | null;
@@ -22,6 +23,7 @@ interface Props {
 export function TokenRegimeHeader({
   data,
   alphaCandidateCount = null,
+  alphaOldWashoutCandidateCount = null,
   stateStale,
   resuming,
   stateFailure,
@@ -118,7 +120,13 @@ export function TokenRegimeHeader({
             <span className="token-regime-kpi-label">Alpha 45–90d 高控盘</span>
             <strong className="token-regime-kpi-val">{resolvedAlphaCount}</strong>
             <span className="token-regime-kpi-sub">
-              {stateStale ? '状态待核实' : !data.samplingEnabled ? '后台追踪已暂停' : '黄金窗四桶已穿透候选'}
+              {stateStale
+                ? '状态待核实'
+                : !data.samplingEnabled
+                  ? '后台追踪已暂停'
+                  : alphaOldWashoutCandidateCount && alphaOldWashoutCandidateCount > 0
+                    ? `黄金窗四桶候选 · 另有老币洗盘候选 ${alphaOldWashoutCandidateCount}`
+                    : '黄金窗四桶已穿透候选'}
             </span>
           </div>
         ) : null}

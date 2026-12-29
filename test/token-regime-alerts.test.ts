@@ -674,6 +674,66 @@ test('Alpha 45–90d 高控盘候选入池飞书告警：默认关闭、旧库�
       assert.equal(row1.delivered, 'sent');
       assert.equal(s1.sent.length, 1);
 
+      // 非 EVM 轻量晋级（45–90d）与 >180d 老币二次洗盘均须显式标注「非 EVM 需人工复核」且独立开关控制
+      const nonEvm45 = makeAlphaCandidateRecord(clock, {
+        alphaKey: 'solana:So11111111111111111111111111111111111111112',
+        symbol: 'SOL45',
+        contractAddress: 'So11111111111111111111111111111111111111112',
+      });
+      const nonEvm45Light = {
+        ...nonEvm45,
+        chainNorm: 'solana',
+        evmChainId: null,
+        penetrationStatus: 'non_evm_light' as const,
+        nonEvmManualReview: true,
+        buckets: {
+          ...nonEvm45.buckets,
+          penetrationStatus: 'non_evm_light' as const,
+          top50LivePct: 97.4,
+          estimatedExternalFloatMaxPct: 6.5,
+          estimatedExternalFloatMaxUsd: 6_500_000,
+        },
+      };
+      const rowNonEvm = s1.engine.evaluateAlphaCandidate(nonEvm45Light, clock);
+      assert.ok(rowNonEvm);
+      assert.match((s1.sent[1]!.card!.header as { title: { content: string } }).title.content, /【非EVM需人工复核】/);
+      assert.equal(tokenRegimeCategory(s1.sent[1]!.text, s1.sent[1]!.card), 'token-regime-progress');
+      assert.equal(s1.sent.length, 2);
+
+      // alphaControlOldWashoutEnabled 默认关闭 -> 不触发老币告警
+      assert.equal(s1.engine.view().config.alphaControlOldWashoutEnabled, false);
+      const magmaOld = {
+        ...nonEvm45Light,
+        alphaKey: 'sui:0x9999000000000000000000000000000000000000000000000000000000000498::magma::MAGMA',
+        symbol: 'MAGMA',
+        chainNorm: 'sui',
+        ageDays: 295,
+        inDefaultWindow: false,
+        trackPool: 'old_washout' as const,
+      };
+      assert.equal(s1.engine.evaluateAlphaOldWashout(magmaOld, clock), null);
+      assert.equal(s1.sent.length, 2);
+
+      // 开启老币洗盘告警 -> 触发并命中 token-regime-progress + 非 EVM 需人工复核 + 24h 冷却
+      s1.engine.saveConfig({
+        expectedRevision: 3,
+        config: {
+          ...DEFAULT_TOKEN_REGIME_ALERT_CONFIG,
+          enabled: true,
+          alphaControlCandidateEnabled: true,
+          alphaControlOldWashoutEnabled: true,
+        },
+      });
+      const oldRow = s1.engine.evaluateAlphaOldWashout(magmaOld, clock);
+      assert.ok(oldRow);
+      assert.equal(oldRow.kind, 'alpha_control_old_washout');
+      assert.equal(tokenRegimeCategory(s1.sent[2]!.text, s1.sent[2]!.card), 'token-regime-progress');
+      assert.match((s1.sent[2]!.card!.header as { title: { content: string } }).title.content, /^【币种阶段研判·老币二次洗盘入池】\[MAGMA\].*【非EVM需人工复核】$/);
+      assert.equal(s1.engine.evaluateAlphaOldWashout(magmaOld, clock + 1000), null, '老币洗盘告警须 24h 冷却');
+      assert.equal(s1.sent.length, 3);
+      // 还原 sent 数组计数便于后续断言
+      s1.sent.splice(1, 2);
+
       const { text, card } = s1.sent[0]!;
       assert.ok(card);
       assert.equal(card.schema, '2.0');

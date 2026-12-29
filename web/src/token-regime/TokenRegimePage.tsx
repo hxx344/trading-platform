@@ -483,6 +483,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       <TokenRegimeHeader
         data={headerData ?? data}
         alphaCandidateCount={alphaRes.data?.counts.candidateInDefaultWindow ?? null}
+        alphaOldWashoutCandidateCount={alphaRes.data?.counts.candidateInOldWashout ?? null}
         stateStale={stateStale}
         resuming={!!stateRes.resuming}
         stateFailure={stateFailure}

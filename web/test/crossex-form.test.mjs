@@ -1006,6 +1006,31 @@ test('持仓表按本组非零实仓去重，保留原合约单位，账户快�
   assert.deepEqual(legacy.held.map(row => row.symbol), ['OKX_FUTURE_KORU_USDT']);
 });
 
+test('持仓名义摘要随明细撤下过期行情，已有账户标记价或名义金额优先', () => {
+  const now = 100_000;
+  const owned = { GATE: '2', BINANCE: '-2', OKX: '0' };
+  const market = {
+    gate: { venue: 'GATE', mark: '10', markAt: now },
+    short: { venue: 'BINANCE', mark: '25', markAt: now - 11_999 },
+  };
+  const state = { now, owned, market, account: { positions: owned } };
+  const at = time => positionMetrics(state, 'BINANCE', time);
+  assert.equal(at(now).totalNotional, '70');
+  assert.equal(quoteView(market.short, now + 1).expired, true);
+  assert.equal(at(now + 1).totalNotional, '20');
+  assert.equal(at(now + 1).notionalPartial, true);
+  assert.equal(at(now + 12_000).totalNotional, null);
+  market.short.bookSpec = { at: now - 30_000, value: '1' };
+  assert.equal(at(now).totalNotional, '20');
+  delete market.short.bookSpec;
+  state.account.positionDetailsBySymbol = { BINANCE_FUTURE_KORU_USDT: { qty: '-2', markPrice: '11' } };
+  state.account.positionDetails = { GATE: { qty: '2', markPrice: '12', notional: '23.99' } };
+  for (const time of [now, now + 12_000]) {
+    assert.equal(at(time).totalNotional, '45.99');
+    assert.equal(at(time).notionalPartial, false);
+  }
+});
+
 test('统一账户风险温度计：截图口径、空仓占位、负权益、保守取大、超过 100%、脏值与 openBlocked', () => {
   // 截图真实数值验证：901.61 / 370.84 / 127.96 (IMR 2.431, MMR 7.046) -> 保守取大 MMR 14.19%, IMR 41.14%
   const shot = positionRiskThermometer({

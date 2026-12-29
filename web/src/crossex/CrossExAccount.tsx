@@ -9,7 +9,7 @@ import {
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   adlPhaseLabel, adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canHandoffConflict, canSettleLeverage, closeSwitchPatch,
-  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, positionRows, quoteView,
+  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, positionRows, positionValuation,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
@@ -321,7 +321,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     state.portfolio ? vm.rebalanceDrafts.get(vm.activeKey) ?? null : null);
   const [expanded, setExpanded] = useState(!!rebalanceDraft?.dirty);
   const prevFlatQuietRef = useRef<boolean | null>(null);
-  const metrics = useMemo(() => positionMetrics(state, vm.draft.short), [state, vm.draft.short]);
+  const metrics = useMemo(() => positionMetrics(state, vm.draft.short, vm.now), [state, vm.draft.short, vm.now]);
   const thermo = useMemo(() => account ? positionRiskThermometer(account) : null, [account]);
   const {
     residual, accountResidual, hasMismatch, totalUnrealizedPnl, rawTotalUnrealizedPnl,
@@ -510,9 +510,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
               const quote = vm.marketOnly && sym === vm.mainSymbol ? null
                 : legacyVenue ? koruQuote(state.market, legacyVenue)
                 : [state.market.gate, state.market.short].find(q => q.symbol === sym);
-              const view = quote && quoteView(quote, vm.now);
-              const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
-              const notional = detail?.notional ?? (mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
+              const { view, mark, notional } = positionValuation(posQty, detail, quote, vm.now);
               const uTone = spreadTone(leg.unrealizedPnl);
               const qCoin = parsed?.quote ?? 'USD';
               const legCalTitle = leg.calibrated

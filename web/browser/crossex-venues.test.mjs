@@ -119,6 +119,17 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').waitFor();
   assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('结算中').count(), 1);
   assert.equal(await thermo.locator('.cx-funding-net').count(), 0);
+
+  // 5. 账户没有明细，过期的 Binance 行情既不能补明细，也不能算入顶部名义合计。
+  positions.GATE = '2';
+  positions.BINANCE = '-2';
+  flags.positionDetails = undefined;
+  flags.funding = { GATE: { mark: '10' }, BINANCE: { mark: '25', markAt: Date.now() - 13_000 } };
+  await refresh();
+  await rows.nth(1).getByText('行情过期').waitFor();
+  assert.deepEqual((await rows.nth(1).locator('td').allTextContents()).slice(4, 6), ['—', '—']);
+  await rows.nth(0).getByText('20 USDT', { exact: true }).waitFor();
+  await posPanel.locator('.cx-positions-metrics').getByText(/名义 20 USDT（部分腿缺名义）/).waitFor();
 });
 
 test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与自动调仓卡片，1280 / 390', { timeout: 30000 }, async t => {

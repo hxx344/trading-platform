@@ -7,7 +7,7 @@ import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
-  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
+  accountDetailFor, accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLimitOnlyLeg, isTradingSymbol, pairModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
   REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
@@ -1459,7 +1459,15 @@ export function positionRows({ account, owned, ownedBySymbol }: Pick<State, 'acc
   return { held, unconfirmed };
 }
 
-export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
+// 明细和摘要共用账户读数。账户缺字段时，只用仍有效的本合约行情补估。
+export function positionValuation(qty: string, detail: PositionDetail | undefined, quote: Quote | null | undefined, now: number) {
+  const view = quote && quoteView(quote, now);
+  const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
+  const notional = detail?.notional ?? (mark ? new Decimal(qty).abs().times(mark).toFixed() : null);
+  return { view, mark, notional };
+}
+
+export function positionMetrics(state: State, fallbackShort?: ShortVenue, now = state.now) {
   const { account, owned, market, job } = state;
   const shortHint = job?.plan.short ?? fallbackShort;
   const residual = residualSummary(owned, shortHint);
@@ -1475,11 +1483,12 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
   let calibrationUnavailableReason: string | null = null;
   let notionalSum = new Decimal(0), notionalCount = 0;
   for (const v of venuesList) {
-    const qty = new Decimal(account ? account.positions[v] : owned[v]);
-    if (qty.isZero()) continue;
+    const qty = account ? account.positions[v] : owned[v];
+    if (new Decimal(qty).isZero()) continue;
     activeCount++;
-    const detail = account?.positionDetails?.[v];
-    const cal = state.pnlCalibrations?.[legacyKoruSymbol(v)];
+    const symbol = legacyKoruSymbol(v);
+    const detail = account ? accountDetailFor(account, symbol) : undefined;
+    const cal = state.pnlCalibrations?.[symbol];
     const leg = calibratedLegView(detail, cal);
     if (leg.unrealizedPnl !== undefined) {
       try {
@@ -1510,8 +1519,7 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
     } else if (leg.unavailableReason && !calibrationUnavailableReason) {
       calibrationUnavailableReason = leg.unavailableReason;
     }
-    const mark = detail?.markPrice ?? koruQuote(market, v)?.mark;
-    const legNotional = detail?.notional ?? (mark ? qty.abs().times(mark).toFixed() : null);
+    const { notional: legNotional } = positionValuation(qty, detail, koruQuote(market, v), now);
     if (legNotional !== null) {
       try {
         const n = new Decimal(legNotional);

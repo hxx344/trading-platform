@@ -778,6 +778,8 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
   await marketBtn.click();
   assert.equal(await marketBtn.getAttribute('aria-pressed'), 'true');
   await page.getByText(/市价对冲不设保护限价/).waitFor();
+  await page.getByText(/直接市价对冲（无保护限价）/).waitFor();
+  assert.equal(await page.getByRole('button', { name: '只减平仓', exact: true }).count(), 1);
   await page.getByLabel('挂单前对冲滑点上限').waitFor();
   await page.getByLabel('主腿参考金额').fill('50');
   for (const size of [viewport, mobile]) {
@@ -785,6 +787,20 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
     await layout(page, size.width + '-generic-market-hedge');
   }
   await page.setViewportSize(viewport);
+
+  // P1-4：预览返回 hedgeOrderType 与前端不一致时，必须明确报错而不静默吞掉预览
+  let interceptMismatch = true;
+  await page.route('**/api/crossex/preview', async route => {
+    if (!interceptMismatch) return route.continue();
+    interceptMismatch = false;
+    const res = await route.fetch();
+    const body = await res.json();
+    delete body.plan.hedgeOrderType;
+    await route.fulfill({ status: res.status(), json: body });
+  });
+  await page.getByRole('button', { name: /预览|获取实盘预览/ }).first().click();
+  await page.getByText(/对冲方式或执行模式不一致/).waitFor();
+  assert.equal(await page.locator('.cx-preview').count(), 0);
 
   const previewReq = page.waitForRequest(req => req.url().includes('/api/crossex/preview') && req.method() === 'POST');
   await page.getByRole('button', { name: /预览|获取实盘预览/ }).first().click();
@@ -807,6 +823,12 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
     legB: { venue: 'BINANCE', symbol: bnSym, side: 'SHORT' },
   };
   assert.equal((await service.state('BINANCE', 'fixture', { pair: activePair })).job?.plan.hedgeOrderType, 'market');
+
+  // P1-5：暂停通用市价对冲任务时，确认弹窗必须明示「触发市价对冲」而非「IOC 对冲」
+  await page.locator('.cx-progress').getByRole('button', { name: '暂停', exact: true }).click();
+  await dialog.getByText(/触发市价对冲/).waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /触发 IOC 对冲/);
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
 
   // 切到不支持市价对冲的组合（PEPE 跨单位）时，市价按钮自动禁用且显示明确提示
   const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';

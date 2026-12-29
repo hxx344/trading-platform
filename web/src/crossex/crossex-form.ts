@@ -53,7 +53,7 @@ const refusalHints = new Map([
     '对冲方式仅支持限价 IOC 或市价', '请重新确认对冲方式', '仅普通 Maker 或 RPI 模式支持市价对冲',
     '除息任务暂不支持通用市价对冲，请使用限价 IOC',
     '旧版 Gate/Binance KORU 已默认市价对冲，无需单独开启', '旧版 Gate/OKX KORU 维持限价 IOC 对冲',
-    'KORU/EWY 名义组合暂不支持市价对冲，请使用限价 IOC', 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲',
+    '名义配比或 KORU/EWY 组合暂不支持市价对冲，请使用限价 IOC', 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲',
     'Hyperliquid 不支持市价对冲，请使用限价 IOC', 'Lighter 不支持市价对冲，请使用限价 IOC',
     'Aster 不支持市价对冲，请使用限价 IOC', 'Deribit 不支持市价对冲，请使用限价 IOC',
     'Kraken 不支持市价对冲，请使用限价 IOC',

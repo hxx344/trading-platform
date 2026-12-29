@@ -4,7 +4,7 @@ import { memo, useLayoutEffect, useMemo, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
-import type { PairConfig, Preview, ShortVenue, Venue } from '../../../src/crossex/types.ts';
+import { isMarketOrderVenue, type PairConfig, type Preview, type ShortVenue, type Venue } from '../../../src/crossex/types.ts';
 import { pepeHedge, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { entrySymbols } from './crossex-entry.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
@@ -252,7 +252,7 @@ export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, ex
     ['持仓 IM / MM', q => num(risk(q)?.positionIM, 2) + ' / ' + num(risk(q)?.positionMM, 2)],
     ['可开额度', q => capacity(q, now)],
     ['单笔限价上限 · ' + unit, q => num(q.rule?.maxLimit, 8)],
-    ['单笔市价上限 · ' + unit, q => q.venue === 'LIGHTER' || q.venue === 'ASTER' ? '不支持' : num(q.rule?.maxMarket, 8)],
+    ['单笔市价上限 · ' + unit, q => !isMarketOrderVenue(q.venue) ? '不支持' : num(q.rule?.maxMarket, 8)],
     ['最小数量 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + (q.symbol === OK_PEPE_CONTRACT ? formatDecimal(q.rule?.tick, 12) : num(q.rule?.tick, 8))],
   ];
@@ -276,7 +276,7 @@ export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, ex
           <thead><tr><th>CrossEx 规则</th><th>{labelA}</th><th>{labelB}</th></tr></thead>
           <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>
         </table>
-        <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2（Binance 市价对冲腿按标记价、买一价与吃单末档较高者估算），持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
+        <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2（市价对冲腿按标记价、对手一档与吃单末档较高者估算），持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
       </details>
     </div>
   </section>;

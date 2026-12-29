@@ -738,11 +738,12 @@ export function computePairPricing(
   const totalNotB = (opening ? existingB.plus(remainingB) : D.max(0, existingB.minus(remainingB))).times(qB.mark).times(effFxB);
   const refPxA = fillA?.last ?? refPriceA;
   const refPxB = fillB?.last ?? refPriceB;
+  const marketBuySlip = new D(1).plus(new D(plan.slippageBps).div(10_000));
   const limPxA = marketHedgeA
-    ? D.max(qA.mark, refPriceA, refPxA)
+    ? D.max(qA.mark, refPriceA, sideA === 'BUY' ? refPxA.times(marketBuySlip) : refPxA)
     : new D(result.gateLimit ?? qA.mark);
   const limPxB = marketHedgeB
-    ? D.max(qB.mark, refPriceB, refPxB)
+    ? D.max(qB.mark, refPriceB, sideB === 'BUY' ? refPxB.times(marketBuySlip) : refPxB)
     : new D(result.shortLimit ?? qB.mark);
   const worstPxA = marketHedgeA ? limPxA : D.max(qA.mark, limPxA, sideA === 'SELL' ? qA.bid : '0');
   const worstPxB = marketHedgeB ? limPxB : D.max(qB.mark, limPxB, sideB === 'SELL' ? qB.bid : '0');

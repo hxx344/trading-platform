@@ -1504,7 +1504,7 @@ function observation(row: Row, trade: boolean): Observation {
   return out;
 }
 
-function paramConflict(row: Row, intent: Intent, trade: boolean) {
+export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||

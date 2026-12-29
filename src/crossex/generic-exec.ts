@@ -9,7 +9,7 @@ import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orde
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
+import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
 import { InvalidOpenProtection, type Tier } from './market.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
@@ -62,7 +62,7 @@ import {
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
-import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
@@ -259,23 +259,45 @@ function isHarmlessSettledOrderEcho(
   }
 }
 
+type SeenTradeFact = { filled: string; price: string; at: number };
+const STRICT_TRADE_ID = /^[A-Za-z0-9_.:-]{1,64}$/;
+
 function isHarmlessSettledTradeEcho(
   data: Record<string, unknown>,
   settledFirst: Order,
   uid: string | undefined,
   now: number,
+  seenTrades: Map<string, SeenTradeFact>,
+  incompleteTrades: boolean,
 ): boolean {
+  if (incompleteTrades) return false;
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || data.user_id !== uid) return false;
   if (typeof data.order_id !== 'string' || data.order_id !== settledFirst.id) return false;
-  if (data.text != null && data.text !== settledFirst.text) return false;
-  if (data.client_order_id != null && data.client_order_id !== '' && data.client_order_id !== settledFirst.text) return false;
   if (data.symbol !== intentSymbol(settledFirst) || data.side !== settledFirst.side) return false;
+  if (data.position_mode != null && data.position_mode !== '' && data.position_mode !== 'SINGLE') return false;
+  if (paramConflict(data, settledFirst, true)) return false;
+  if (typeof data.transaction_id !== 'string' || !STRICT_TRADE_ID.test(data.transaction_id)) return false;
+  if (typeof data.price !== 'string' || !STRICT_NONNEG.test(data.price)) return false;
+  const tradePrice = new D(data.price);
+  if (!tradePrice.gt(0)) return false;
+  if (!isMarketOrder(settledFirst)) {
+    if (settledFirst.side === 'BUY' ? tradePrice.gt(settledFirst.price) : tradePrice.lt(settledFirst.price)) return false;
+  }
   if (typeof data.qty !== 'string' || !STRICT_NONNEG.test(data.qty)) return false;
   const tradeQty = new D(data.qty);
   if (!tradeQty.gt(0) || tradeQty.gt(settledFirst.filled)) return false;
   if (typeof data.create_time !== 'string' || !STRICT_STAMP.test(data.create_time)) return false;
   const createAt = Number(data.create_time);
-  return createAt <= settledFirst.at && createAt <= now + 1000 && now - createAt < 6000;
+  if (createAt > settledFirst.at || createAt > now + 1000 || now - createAt >= 6000) return false;
+  const existing = seenTrades.get(data.transaction_id);
+  if (existing) {
+    return new D(existing.filled).eq(tradeQty) && new D(existing.price).eq(tradePrice) && existing.at === createAt;
+  }
+  let total = tradeQty;
+  for (const fact of seenTrades.values()) total = total.plus(fact.filled);
+  if (total.gt(settledFirst.filled)) return false;
+  seenTrades.set(data.transaction_id, { filled: tradeQty.toFixed(), price: tradePrice.toFixed(), at: createAt });
+  return true;
 }
 
 function fillableWithinLimit(levels: readonly [string, string][], limit: Decimal, buy: boolean): Decimal {
@@ -292,6 +314,8 @@ type HedgeGuardContext = {
   ownedMap: Readonly<Record<string, string>>;
   firstOrder: Order;
   requiredMargin: string | null;
+  seenTrades: Map<string, SeenTradeFact>;
+  incompleteTrades: boolean;
 };
 
 function classifyPostFirstPush(
@@ -319,7 +343,8 @@ function classifyPostFirstPush(
   if (channel === 'usertrades') {
     if (typeof data.symbol !== 'string' || !data.symbol) return 'critical';
     if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) {
-      return ctx && isHarmlessSettledTradeEcho(data, ctx.firstOrder, uid, pushNow) ? 'harmless' : 'critical';
+      return ctx && isHarmlessSettledTradeEcho(data, ctx.firstOrder, uid, pushNow, ctx.seenTrades, ctx.incompleteTrades)
+        ? 'harmless' : 'critical';
     }
     return 'foreign';
   }
@@ -575,6 +600,7 @@ async function resolvePendingOrder(
     pollSleep?: (ms: number) => Promise<void>;
     receipts?: MakerReceipts;
     events?: OrderEvents;
+    onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void;
   },
 ): Promise<Order> {
   const { book, now } = runtime;
@@ -678,6 +704,7 @@ async function resolvePendingOrder(
             const terminal = order;
             await runtime.reads.settle(watch.intent.text, () => {
               validateReport(book, terminal);
+              opts?.onBeforeSettle?.(book.evidence.pendingTrades, terminal);
               // A recovered maker has lost the in-memory reason for its cancellation.
               const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
               book.update(s => applyGenericTerminal(s, terminal, now(), repricing, opts?.receipts), undefined, terminal);
@@ -779,6 +806,7 @@ async function resolvePendingOrder(
     if (order.terminal) {
       await runtime.reads.settle(watch.intent.text, () => {
         validateReport(book, order);
+        opts?.onBeforeSettle?.(book.evidence.pendingTrades, order);
         book.update(s => applyGenericTerminal(s, order, now()), undefined, order);
       });
       return order;
@@ -794,7 +822,8 @@ async function submitAndWait(
   guard: () => void,
   opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: () => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
-    reduction?: boolean; repricing?: () => boolean },
+    reduction?: boolean; repricing?: () => boolean;
+    onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void },
 ): Promise<Order> {
   const { book, now, client } = runtime;
   // P2-28: 先校验连接与构造客户端再落盘 pending，避免凭据/锁失效造成确定未发单被误留 pending。
@@ -1457,6 +1486,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
     let orderFirst: Order;
     let quoteExpired = false;
+    const seenFirstTrades = new Map<string, SeenTradeFact>();
+    let incompleteFirstTrades = false;
     const receipts: MakerReceipts | undefined = makerMode && (splitOpenPlan(job.plan) || hasContinuousReprice(job))
       ? { live } : undefined;
     try {
@@ -1475,6 +1506,23 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           || market.isBookCurrent?.(freshMarket.short) === false) throw conflict('首腿发送条件失效');
       }, {
         receipts, events,
+        onBeforeSettle(pendingTrades, terminal) {
+          for (const fact of Object.values(pendingTrades)) {
+            if (!fact.tradeId || !STRICT_TRADE_ID.test(fact.tradeId) || !fact.filled || !fact.tradePrice ||
+                fact.at == null || (fact.orderId && fact.orderId !== terminal.id)) {
+              incompleteFirstTrades = true;
+              continue;
+            }
+            const prev = seenFirstTrades.get(fact.tradeId);
+            if (prev) {
+              if (!new D(prev.filled).eq(fact.filled) || !new D(prev.price).eq(fact.tradePrice) || prev.at !== fact.at) {
+                incompleteFirstTrades = true;
+              }
+            } else {
+              seenFirstTrades.set(fact.tradeId, { filled: fact.filled, price: fact.tradePrice, at: fact.at });
+            }
+          }
+        },
         start: job.autoResume?.generic === true && job.autoResume.until === job.validUntil && canAutoResume(plan) ? {
           batch: batchId, binding: book.state.bindingVersion, until: job.validUntil, pair: pairKey(pair),
           beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0', beforeDone: job.done,
@@ -1577,6 +1625,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       ownedMap: postFirstOwnedMap,
       firstOrder: orderFirst,
       requiredMargin: currentPricing.requiredMargin,
+      seenTrades: seenFirstTrades,
+      incompleteTrades: incompleteFirstTrades,
     };
 
     // 首腿/挂单腿已成交 -> 实时读取最新盘口与汇率，复用 L234/L054 滞后重试，严格校验时效、限额、杠杆、档位与保证金后计算对冲腿数量
@@ -1597,7 +1647,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let hedgeAcc = owner.value;
     let hedgeMeta = makerBase(hedgeAcc);
     hedgeGuardCtx.account = hedgeAcc;
-    let verifiedChanges = accountChanges;
+    const verifiedChanges = accountChanges;
     let verifiedForeign = foreignAccountChanges;
     const recheckAccount = async () => {
       // Re-read after the quote, retaining the stricter available margin while refreshing the verified snapshot clock.
@@ -1606,6 +1656,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const version = accountChanges;
       const seenForeign = foreignAccountChanges;
       const watching = observing();
+      if (version !== verifiedChanges) throw conflict('对冲前账户或风险条件变化，请复核持仓');
       const next = await api.account(undefined, openReadCheck(runtime));
       const nextMeta = makerBase(next);
       const legCheckChanged = [firstLeg.symbol, secondLeg.symbol].some(key =>
@@ -1637,7 +1688,6 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       };
       projectAccountEvidence(next, tightened);
       hedgeAcc = tightened;
-      verifiedChanges = version;
       verifiedForeign = seenForeign;
       if (hedgeGuardCtx) hedgeGuardCtx.account = hedgeAcc;
     };
@@ -1808,7 +1858,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         const markSecondDec = new D(markSecond);
         const fxSecondDec = new D(liveFxSecond);
-        const worstPxSecond = D.max(markSecondDec, bestPxSecond, estLastSecond);
+        // 市价单不传限价：实发保证金与 BUY 侧档位/容量基于吃单末档额外保留不超过 50 bp 冲击缓冲，避免 200 bp 挂单前容限虚增保证金误拦。
+        const postMarketSlipBps = D.min(job.plan.slippageBps, '50');
+        const worstPxSecond = D.max(
+          markSecondDec,
+          bestPxSecond,
+          secondSide === 'BUY' ? estLastSecond.times(new D(1).plus(postMarketSlipBps.div(10_000))) : estLastSecond,
+        );
         const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
         const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
         const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
@@ -1825,8 +1881,6 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
           return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`;
         }
-        // 市价单不传限价：实发保证金基于吃单末档额外保留不超过 50 bp 冲击缓冲，避免 200 bp 挂单前容限虚增保证金误拦。
-        const postMarketSlipBps = D.min(job.plan.slippageBps, '50').toFixed();
         const needSecond = requiredMarginForGenericMarketLeg({
           side: secondSide,
           markUsd: markSecondDec.times(fxSecondDec),
@@ -1837,7 +1891,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           leverage: new D(liveLevSecond),
           tiers: tiersSecond,
           feeBps: job.plan.feeBps,
-          slippageBps: postMarketSlipBps,
+          slippageBps: postMarketSlipBps.toFixed(),
         });
         if (hedgeGuardCtx && needSecond) hedgeGuardCtx.requiredMargin = needSecond.toFixed();
         if (!needSecond || new D(acc.available).lt(needSecond)) {
@@ -1960,7 +2014,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
       let remSecond = qtySecond, worstSecond: Decimal | null = null;
       let visibleWithinLimit = new D(0);
-      const topWithinLimit = secondSide === 'BUY' ? bestPxSecond.lte(limitSecond) : bestPxSecond.gte(limitSecond);
+      const topBookPx = levelsSecond[0]?.[0] ? new D(levelsSecond[0][0]) : null;
+      const topWithinLimit = !!topBookPx && (secondSide === 'BUY'
+        ? bestPxSecond.lte(limitSecond) && topBookPx.lte(limitSecond)
+        : bestPxSecond.gte(limitSecond) && topBookPx.gte(limitSecond));
       for (const [px, sz] of levelsSecond) {
         const pxDec = new D(px);
         if (secondSide === 'BUY' ? pxDec.lte(limitSecond) : pxDec.gte(limitSecond)) {
@@ -1973,9 +2030,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
       }
       const fullWithinLimit = Boolean(worstSecond && (secondSide === 'BUY' ? worstSecond.lte(limitSecond) : worstSecond.gte(limitSecond)));
-      // 普通 Maker/RPI 的 LIMIT/IOC 受交易所限价保护且支持部分成交，对手一档未越界且保护价内至少覆盖最小量时允许先吃可见深度降敞口。
-      const allowPartialIoc = makerMode && !sizes && !plan.dividendMandate && !korea;
-      if (!fullWithinLimit && (!allowPartialIoc || !topWithinLimit || visibleWithinLimit.lt(minSecond))) {
+      // 普通 Maker/RPI 数量配比的 LIMIT/IOC 受交易所限价保护且支持部分成交，对手一档未越界且按步长取整后的可见深度覆盖最小量时允许先吃可见深度降敞口。
+      const allowPartialIoc = makerMode && pair.ratioMode === 'qty' && !sizes && !plan.dividendMandate && !korea;
+      if (!fullWithinLimit && (!allowPartialIoc || !topWithinLimit || down(visibleWithinLimit, ruleSecond.step).lt(up(minSecond, ruleSecond.step)))) {
         const detail = !topWithinLimit
           ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（对手一档 ${bestPxSecond.toFixed()} 已越界）`
           : !worstSecond

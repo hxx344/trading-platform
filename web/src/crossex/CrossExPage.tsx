@@ -148,7 +148,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
             else edit({ action: 'open', unit: 'amount', qty: '' });
           }}>{adding || (!opening && vm.additionRow) ? '加仓' : '开仓'}</button>
           <button type="button" aria-pressed={!opening} onClick={() => { if (opening) edit(closeSwitchPatch(state, draft, activePair)); }}>
-            {marketHedge && draft.mode === 'maker' ? '平仓' : '只减平仓'}
+            {isLegacyExec && usesMarketHedge(draft) && draft.mode === 'maker' ? '平仓' : '只减平仓'}
           </button>
         </div>
         {opening && !adding && vm.additionRow && <button type="button" className="button secondary" disabled={vm.additionDisabled}
@@ -286,8 +286,8 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
             <small className="muted">触发后最多执行 24 小时且不超授权期限。暂停或服务重启后须重新预览。条件退出期间及暂停、停止后均不能开启 ADL 自动只减。</small>
           </div>}
         </>}
-        {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
-        {spread?.admissionOnly && !preview && <small className="muted">门槛只限挂单。成交后重算 IOC 限价，实际成交价差可能低于门槛。</small>}
+        {!spread ? field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {spread?.admissionOnly && !preview && <small className="muted">{spread.hint}</small>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
           <summary>费率{!live || isLegacyExec ? '与模拟参数' : '假设'}</summary>

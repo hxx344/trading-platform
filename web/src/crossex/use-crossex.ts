@@ -7,7 +7,7 @@ import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../
 import { computePairPricing, D } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, canUseGenericMarketHedge, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, usesGenericMarketHedge,
+  hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, usesAnyMarketHedge, usesGenericMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -476,8 +476,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           !new D(response.plan.qty).eq(estimate.plan.qty) || !new D(response.plan.slice).eq(estimate.plan.slice))) ||
         (response.plan.mode ?? 'fok') !== draft.mode ||
         resolveMakerLeg(response.plan) !== (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ||
+        (response.plan.hedgeOrderType ?? 'ioc') !== (estimate.plan.hedgeOrderType ?? 'ioc') ||
         !Number.isFinite(response.expiresAt)) {
-      throw new Error('预览与当前账户、组合、挂单腿或执行模式不一致，请重新预览');
+      throw new Error('预览与当前账户、组合、挂单腿、对冲方式或执行模式不一致，请重新预览');
     }
     if (draft.action === 'close' && (response.account.positionVersion !== latest.current.state?.account?.positionVersion ||
         (draft.closeBasis && (draft.closeBasis.positionVersion !== (response.account.positionVersion ?? null) ||
@@ -951,7 +952,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : groupHandoff ? formatPairLabel(jobPair) + '\n仅在已人工平掉本组份额、全部任务停稳满 10 秒且没有挂单后确认。共享合约请保留其他组的持仓。服务将间隔 3 秒核对两次全户实仓，仅清除本组归属并终止本组计划。不会下单。'
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
-            : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
+            : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesAnyMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
               '已有仓位不会自动平仓。' + (job.plan.exit ? '条件退出授权结束，须重新预览。' : action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => (resume ? tradeDialog : dialog).confirm(scopedStopQuestion(original, (pauseRow ? formatPairLabel(pauseRow.pair) + '\n' : '') + '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + (groupHandoff ? '本组外部平仓交接' : label),

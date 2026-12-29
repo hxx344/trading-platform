@@ -87,6 +87,7 @@ export function genericMarketHedgeIssue(
   makerLeg?: MakerLeg,
   mandate?: Plan['dividendMandate'],
 ): string | undefined {
+  if (!isTradingPair(pair)) return READ_ONLY_MARKET;
   if (!isMakerMode(mode)) return '仅普通 Maker 或 RPI 模式支持市价对冲';
   if (mandate) return '除息任务暂不支持通用市价对冲，请使用限价 IOC';
   if (isLegacyKoruPair(pair) && (makerLeg ?? 'A') === 'A') {
@@ -94,7 +95,7 @@ export function genericMarketHedgeIssue(
       ? '旧版 Gate/Binance KORU 已默认市价对冲，无需单独开启'
       : '旧版 Gate/OKX KORU 维持限价 IOC 对冲';
   }
-  if (koreaPair(pair)) return 'KORU/EWY 名义组合暂不支持市价对冲，请使用限价 IOC';
+  if (koreaPair(pair) || pair.ratioMode !== 'qty') return '名义配比或 KORU/EWY 组合暂不支持市价对冲，请使用限价 IOC';
   if (pepeHedge(pair)) return 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲';
   const { hedgeSpec } = resolveRoleSpecs(pair, makerLeg === 'B' ? 'B' : 'A');
   if (!isMarketOrderVenue(hedgeSpec.venue)) {

@@ -182,12 +182,14 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
   assert.equal(writes[0].revision, revision);
   await click('核实归属并停止');
   assert.match(await dialog.innerText(), /迟到推送与核零记录冲突[\s\S]*按原号核对成交和两腿实仓/);
-  const request = page.waitForRequest('**/api/trade-requests/v1/write/crossex/control');
+  const reply = page.waitForResponse('**/api/trade-requests/v1/write/crossex/control');
   await click('确认核实归属并停止');
-  const confirmed = (await request).postDataJSON();
+  const confirmed = (await reply).request().postDataJSON();
   assert.equal(confirmed.jobId, single.id);
   assert.equal(confirmed.action, 'stop');
   assert.equal(confirmed.revision, revision);
+  await page.unrouteAll({ behavior: 'wait' });
+  await page.close();
 });
 
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {

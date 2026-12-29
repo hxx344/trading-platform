@@ -64,3 +64,11 @@ test('行内平仓只复制本行实有量，拒绝在途、残腿、方向不�
     assert.equal(rowCloseDraft({ ...state, portfolio: { pairs: [r] } }, r), null);
   }
 });
+
+test('复制普通分时挂单保留明确首腿，不携带批次进度、授权或加仓基线', () => {
+  const ticket = { symbol: 'BTCUSDT', longVenue: 'bybit', shortVenue: 'binance', action: 'open',
+    slippageBps: 10, quantity: '0.003', firstLegMaker: true, makerLeadSide: 'short', automation: {
+      timed: { totalQuantity: '0.03', maxQuantity: '0.004', spreadPercent: '0', intervalSec: 60, maxLegUsdt: '3000' },
+    } };
+  assert.deepEqual(makeNativeTicket(copyRule({ ...ticket, jobId: 'other' })), { ...ticket, quantity: '0' });
+});

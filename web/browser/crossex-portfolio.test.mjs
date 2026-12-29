@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createClient } from '../../src/crossex/client.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { lateReply, launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
@@ -335,6 +336,72 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
     assert.match(body.sessionScope, /^[a-f0-9]{64}$/);
   }
   assert.deepEqual(orders, []);
+});
+
+test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发，1280 / 390', { timeout: 40000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders, flags } = await desk(t);
+  const pair = { id: 'custom', ratioMode: 'qty', ratio: '1',
+    legA: { symbol: 'GATE_FUTURE_ETH_USDT', venue: 'GATE', side: 'LONG' },
+    legB: { symbol: 'BINANCE_FUTURE_ETH_USDT', venue: 'BINANCE', side: 'SHORT' } };
+  const symbols = [pair.legA.symbol, pair.legB.symbol];
+  flags.positionsBySymbol = Object.fromEntries(symbols.map(s => [s, '0']));
+  const created = Date.now() - 1000;
+  const { previewId } = await service.preview({ action: 'open', short: 'BINANCE', pair, qty: '20', slice: '20',
+    intervalSec: 10, spreadBps: '-20', slippageBps: '10', capital: '100000', gateLeverage: '25',
+    shortLeverage: '20', feeBps: '3.5', dividend: '0' }, 'fixture');
+  await service.command('start', { confirm: true, requestId: 'exit-open', previewId, portfolioKey: pairKey(pair) }, 'fixture');
+  await service.tick();
+  assert.equal(orders.length, 2);
+  const api = createClient({ key: 'test-key', secret: 'test-secret' }, async url => {
+    const path = new URL(String(url)).pathname.split('crossex/')[1];
+    return Response.json(path === 'positions/leverage' ? { [symbols[0]]: '25', [symbols[1]]: '20' } :
+      path === 'positions' ? symbols.map((symbol, i) => ({ symbol, user_id: '31415', position_side: 'NONE', margin_mode: 'CROSS',
+        position_qty: flags.positionsBySymbol[symbol], position_id: String(i + 31), create_time: String(created),
+        update_time: String(Date.now()), leverage: i ? '20' : '25', max_leverage: '25' })) :
+      path === 'accounts' ? { user_id: '31415', account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+        initial_margin: '0', maintenance_margin: '0', maintenance_margin_rate: '0', initial_margin_rate: '0',
+        available_margin: '10000', margin_balance: '10000' } : []);
+  }, undefined, '31415', undefined, () => symbols);
+  flags.readAccount = () => api.account();
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/write/crossex/')) writes.push(req.postDataJSON()); });
+  await open();
+  await panel.getByRole('button', { name: /^平仓 · / }).click();
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: '全部可平 20 ETH' }).waitFor();
+  await button('条件退出').click();
+  const preview = button('预览实盘平仓');
+  assert.ok(await preview.isDisabled());
+  await ticket.getByLabel('平仓价差 ≥').fill('25');
+  await ticket.getByLabel('估算净收益 ≥').fill('1');
+  await ticket.getByLabel('净资金费连续为负').fill('2');
+  await ticket.getByLabel('授权有效期').selectOption('3');
+  await layout(page, '1280-conditional-exit');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-conditional-exit');
+  const response = page.waitForResponse(r => r.url().endsWith('/api/crossex/preview'));
+  await preview.click();
+  const view = await (await response).json();
+  assert.deepEqual(view.plan.exit, { days: 3, closeSpreadBps: '25', netProfitUsd: '1', negativePeriods: 2 });
+  await button('确认实盘计划').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/任一满足.*25 bp.*1 USD.*2 期/).waitFor();
+  assert.match(await dialog.innerText(), /授权 3 天，截至/);
+  await confirm('取消');
+  assert.deepEqual(writes, []);
+  await button('确认实盘计划').click();
+  await confirm('确认发送实盘委托');
+  await page.locator('.cx-progress').getByText('等待条件退出', {exact: true}).waitFor();
+  await service.tick();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].exitUntil, view.exitUntil);
+  assert.equal(writes[0].restoreClose, undefined);
+  assert.equal(orders.length, 2);
+  await button('停止任务').click();
+  await confirm('确认停止任务');
+  await page.locator('.cx-progress').getByText('条件退出未触发', {exact: true}).waitFor();
+  assert.equal(writes[1].action, 'stop');
+  assert.equal(orders.length, 2);
 });
 
 test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板不覆盖总额，1280 / 390', { timeout: 45000 }, async t => {

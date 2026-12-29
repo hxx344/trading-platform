@@ -17,6 +17,7 @@ export function singleUse(scope: StepUpTokenScope): boolean {
 // 只放宽日常交易指令。持久化策略设置、密钥、金库（包括紧急暂停）和人工结清等仍需短时验证。
 const trades = new Set([
   '/api/confirm', '/api/four-leg/confirm', '/api/native-spread/start', '/api/native-spread/stop',
+  '/api/native-spread/pause',
   '/api/apyx/exec/start', '/api/apyx/exec/pause', '/api/apyx/exec/stop',
   '/api/apyx/exec/emergency-cancel', '/api/apyx/exec/cancel-kyber-orders',
   '/api/apyx/flash-loop/start', '/api/apyx/flash-loop/pause', '/api/apyx/flash-loop/stop',
@@ -31,6 +32,8 @@ const trades = new Set([
 ]);
 
 export function stepUpScope(path: string, controlAction?: unknown): StepUpScope {
+  // 修改后续委托与重新授权不能复用日常交易或暂停令牌。
+  if (path === '/api/native-spread/rule-preview' || path === '/api/native-spread/rule-control') return 'standard';
   if (path === UPDATE_PATH) return 'update';
   if (path === '/api/crossex/control') {
     return controlAction === 'pause' || controlAction === 'stop' || controlAction === 'resume' || controlAction === 'resume-hedge'

@@ -737,9 +737,9 @@ test('Defect #10 [P1] src/oil/module-http.ts & src/oil/pnl.ts: rejects invalid r
 });
 
 // ---------------------------------------------------------------------------
-// Defect #11: src/oil/module-http.ts, src/hynix/module-http.ts, src/native-spread/module-http.ts — session auth on 6 POST routes
+// Defect #11: src/oil/module-http.ts, src/hynix/module-http.ts, src/native-spread/module-http.ts — session auth on POST routes
 // ---------------------------------------------------------------------------
-test('Defect #11 [P1] oil/hynix/native-spread module-http: all 6 write POST routes reject read-token requests with 401 session', async () => {
+test('Defect #11 [P1] oil/hynix/native-spread module-http: write POST routes reject read-token requests with 401 session', async () => {
   const oil = oilHttp({
     market: () => ({}),
     state: () => ({}),
@@ -766,6 +766,9 @@ test('Defect #11 [P1] oil/hynix/native-spread module-http: all 6 write POST rout
     markNativeManual: () => ({}),
     nativePreview: async () => ({}),
     startNative: () => ({}),
+    pauseNative: () => ({}),
+    previewNativeControl: () => ({}),
+    confirmNativeControl: () => ({}),
     stopNative: () => ({}),
   };
   const ns = nativeSpreadHttp(execStub, {
@@ -776,6 +779,9 @@ test('Defect #11 [P1] oil/hynix/native-spread module-http: all 6 write POST rout
     '/api/native-spread/var-session/refresh',
     '/api/native-spread/var-session/remove',
     '/api/native-spread/refresh',
+    '/api/native-spread/pause',
+    '/api/native-spread/rule-preview',
+    '/api/native-spread/rule-control',
   ]) {
     const route = ns.routes.find(r => r.method === 'POST' && r.path === path)!;
     await assert.rejects(

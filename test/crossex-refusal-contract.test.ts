@@ -66,6 +66,9 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     '急停已生效，计划暂停',
     '执行模式无效',
     '首腿发送条件失效',
+    '条件退出授权已到期或失效，请停止后重新预览',
+    '条件退出绑定的持仓身份或数量已变化，请重新预览',
+    '条件退出剩余腿身份或归属已变化，请人工核对',
     'Gate 全成或撤单异常部分成交，请核对残腿',
   ]);
 
@@ -73,6 +76,7 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
   const backendMessages = new Set<string>();
   for (const file of [
     'src/crossex/guards.ts',
+    'src/crossex/conditional-exit.ts',
     'src/crossex/service.ts',
     'src/crossex/opening-history.ts',
     'src/crossex/rebalance.ts',
@@ -151,6 +155,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
   // 静态扫描确保未出现未登记到下方样本表的新增反引号 conflict/invalid_rebalance_config 模板
   const templateFiles = [
     'src/crossex/guards.ts',
+    'src/crossex/conditional-exit.ts',
     'src/crossex/service.ts',
     'src/crossex/opening-history.ts',
     'src/crossex/rebalance.ts',

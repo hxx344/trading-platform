@@ -1,3 +1,4 @@
+import { EXIT_DAY } from '../../../src/crossex/exit-conditions.ts';
 import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -205,7 +206,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     } else if ('qty' in patch || patch.action || patch.pair || patch.short) {
       patch = { ...patch, closeBasis: undefined };
     }
-    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, addition: undefined } : {}), ...patch }));
+    updateDraft(current => ({ ...current, ...((patch.action && patch.action !== current.action) || patch.pair ? { conditions: undefined, exit: undefined, addition: undefined } : {}), ...patch }));
   }
 
   function selectPair(nextPair: PairConfig, replacement?: Draft) {
@@ -242,7 +243,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       }
       return {
         ...current,
-        pair: nextPair, conditions: undefined,
+        pair: nextPair, conditions: undefined, exit: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
         mode: hasLimitOnlyLeg(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
@@ -341,6 +342,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
               : draft.closeBasis && (draft.closeBasis.positionVersion === undefined || draft.closeBasis.positionVersion !== (account.positionVersion ?? null))
                 ? '等待核对本组平仓持仓身份'
               : busyJob ? '已有任务，请在上方查看进度'
+                : draft.exit && activeRow?.adl ? '条件退出与 ADL 保护冲突，请先核实并手动处理 ADL'
+                : draft.exit && activeRow?.rebalance ? '条件退出前请先停用本组自动调仓'
+                : draft.exit && !account.positionVersion ? '等待核实条件退出的双腿持仓身份'
                 : additionChanged ? '加仓前的持仓或任务已变化，请核对后重新填入'
                 : draft.addition && (awaitingPosition || !freshAccount) ? '等待最新账户快照'
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
@@ -452,6 +456,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         latest.current.state?.revision !== state?.revision || latest.current.activeKey !== activeKey ||
         !samePair(response.plan.pair ?? activePairOfDraft({ short: response.plan.short }), activePair) ||
         response.plan.action !== draft.action ||
+        JSON.stringify(response.plan.exit) !== JSON.stringify(estimate.plan.exit) ||
+        (response.plan.exit && (!Number.isSafeInteger(response.exitUntil) ||
+          response.exitUntil !== response.expiresAt - 30_000 + response.plan.exit.days * EXIT_DAY ||
+          !response.account.positionVersion || !new D(response.plan.feeBps).eq(estimate.plan.feeBps) ||
+          !new D(response.plan.qty).eq(estimate.plan.qty) || !new D(response.plan.slice).eq(estimate.plan.slice))) ||
         (response.plan.mode ?? 'fok') !== draft.mode ||
         resolveMakerLeg(response.plan) !== (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ||
         !Number.isFinite(response.expiresAt)) {
@@ -483,7 +492,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const unit = sizeLabel(baseCoinOf(planPair.legA.symbol) ?? '标的单位');
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,
-      summary(plan, false, { portfolio: state?.portfolio }),
+      summary(plan, false, { portfolio: state?.portfolio, exitUntil: livePreview.exitUntil }),
       ...(draft.addition ? ['本次加仓 ' + plan.qty + ' ' + unit + '。' + (activeRow?.adl ? '启动后本组 ADL 保护会解除，需重新核对开启。' : '')] : []),
       ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' ' + unit + (isLegacyKoruPair(planPair) ? '，完成后每腿合计 ' : '，完成后主腿合计 ') + base.plus(plan.qty).toFixed() + ' ' + unit + '。'] : []),
       previewLimits(livePreview),
@@ -495,7 +504,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
           : koreaPair(planPair) ? '部分成交后撤余单，按原号核清后限价 IOC 对冲，未足额可能留下残腿。'
           : '单笔挂单最长 45 秒，超时或停止时撤余核单。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。')
         : '两腿依次发送，可能只成交一腿。',
-      '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
+      plan.exit ? '关闭页面不会停止条件退出。到期不发新批次。' : '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
     if (!await tradeDialog.confirm(message, { title: '确认实盘' + (draft.addition ? '加仓' : plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
@@ -503,7 +512,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
-    await write('start', { previewId, ...confirmMode(plan), ...executionGrants(plan) });
+    await write('start', { previewId, ...confirmMode(plan), ...executionGrants(plan), ...(plan.exit && { exitUntil: livePreview.exitUntil }) });
   });
 
   const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
@@ -928,7 +937,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : action === 'handoff' ? '仅在已人工平掉全部归属合约仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (maker ? '如本任务仍有 ' + jobMakerLabel + ' ' + maker + ' 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
             : '停止追加新批次。' + (maker ? '将尝试撤销 ' + jobMakerLabel + ' ' + maker + ' 余单，撤单期间仍可能成交并触发' + (usesMarketHedge(job.plan) ? '市价' : ' IOC ') + '对冲。' : '当前批次可能继续发出对冲腿。') +
-              '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
+              '已有仓位不会自动平仓。' + (job.plan.exit ? '条件退出授权结束，须重新预览。' : action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => (resume ? tradeDialog : dialog).confirm(scopedStopQuestion(original, (pauseRow ? formatPairLabel(pauseRow.pair) + '\n' : '') + '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + (groupHandoff ? '本组外部平仓交接' : label),
       confirmLabel: groupHandoff ? '确认仅交接本组' : action === 'handoff' ? '确认已全平并交接' : '确认' + label,

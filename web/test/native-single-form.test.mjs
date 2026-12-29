@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import { makeSingleOrder, singleIssue, verifySingle } from '../src/native-spread/single-order-form.ts';
+
+const baselineId = 'a'.repeat(64);
+const row = { venue: 'binance', accountId: '***1001', accountMode: 'standard', symbol: 'BTCUSDT', side: 'short', quantity: '0.05',
+  tradableNative: true, single: { baselineId, reduce: true, targets: ['okx'] } };
+const draft = { row, method: 'add' };
+const now = 1_800_000_000_000;
+const accounts = [row, { venue: 'okx', accountId: '***7777', accountMode: 'cross' }].map(a => ({ ...a, positions: { receivedAt: now, data: [] } }));
+const portfolio = { now, accounts, readEveryMs: 15000, timeoutMs: 10000, summary: { complete: true }, unmatched: [row] };
+
+test('未配平空仓只带入可用方向和基线，过期、缺失、手动或超量拒绝', () => {
+  assert.equal(singleIssue(draft, portfolio, false), '');
+  assert.ok(singleIssue(draft, { ...portfolio, now: now + 41000 }, false));
+  assert.ok(singleIssue(draft, { ...portfolio, unmatched: [] }, false));
+  assert.ok(singleIssue(draft, { ...portfolio, unmatched: [{ ...row, manualStale: true }] }, false));
+  assert.throws(() => makeSingleOrder(draft, 'okx', '0.051', '20'));
+  assert.throws(() => makeSingleOrder(draft, 'binance', '0.01', '20'));
+  assert.throws(() => makeSingleOrder({ ...draft, method: 'reduce' }, 'okx', '0.01', '20'));
+  assert.throws(() => makeSingleOrder({ ...draft, row: { ...row, manual: true } }, 'okx', '0.01', '20'));
+  assert.throws(() => makeSingleOrder(draft, 'okx', '0.01', '0'));
+  assert.deepEqual(makeSingleOrder(draft, 'okx', '0.020', '20'), {
+    single: { method: 'add', source: 'binance', target: 'okx', baselineId, quantity: '0.02', slippageBps: 20 },
+  });
+});
+
+test('按委托张数和面值重算标的数量，错误场所、错向、改价与伪造双腿预览均无效', () => {
+  const { single } = makeSingleOrder(draft, 'okx', '0.02', '20');
+  const leg = { venue: 'okx', symbol: row.symbol, side: 'long', orderSide: 'buy', reduceOnly: false, quantity: '2',
+    accountId: '***7777', priceBound: '60000', nativeLead: { tif: 'ioc' }, instrument: { contractSize: '0.01', settleAsset: 'USDT' } };
+  const plan = { id: randomUUID(), expiresAt: now + 30_000, intent: { preset: 'single', single }, notional: '1200', legs: [leg] };
+  assert.equal(verifySingle(plan, single, row, leg.accountId), plan);
+  for (const change of [{ quantity: '3' }, { venue: 'bybit' }, { side: 'short' }, { orderSide: 'sell' }, { priceBound: '-1' }, { reduceOnly: true }, { accountId: '***8888' }]) {
+    assert.throws(() => verifySingle({ ...plan, legs: [{ ...leg, ...change }] }, single, row, leg.accountId));
+  }
+  assert.throws(() => verifySingle({ ...plan, legs: [leg, leg] }, single, row, leg.accountId));
+});

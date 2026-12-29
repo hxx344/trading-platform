@@ -1,7 +1,7 @@
 import { quantityForBarrels, splitBarrels } from '../barrels.ts';
 import { VENUE_NAMES, reject, type Action, type Instrument, type Market, type PairIntent, type Quote, type Venue } from '../contracts.ts';
 import { add, cmp, mul, sub } from '../decimal.ts';
-import type { Job, PairJob, PairPreview, PlannedLeg } from './executor.ts';
+import type { Job, PairJob, PairPreview, PlannedLeg, NativeSinglePlan, SendEvidence } from './executor.ts';
 import { midOf, proportionalHedge, quantityForNotional, splitSteps } from './sizing.ts';
 
 export type Pair<T> = readonly [T, T];
@@ -36,6 +36,10 @@ export interface PairExecutionPolicy {
   quoteQuantity?(intent: PairIntent): string | undefined;
   checkPreview?(intent: PairIntent, result: Pick<PairPreview, 'legs' | 'notional'>): void;
   checkManualOwnership?(plan: PairPreview, session: string): void;
+  single?: {
+    confirm(leg: PlannedLeg, plan: NativeSinglePlan): void;
+    guard(leg: PlannedLeg, plan: NativeSinglePlan, jobId: string): Promise<SendEvidence>;
+  };
   /** Used for accepted jobs as well as jobs recovered from the ledger. */
   orders?: PairOrderRules;
   split: SplitPairBatches;

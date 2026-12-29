@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { commandDigest, recordCommand, replayedCommand } from './command-receipts.ts';
 import { reject, VENUE_NAMES, type Action, type Confirm, type Venue } from '../contracts.ts';
-import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, RebalanceCounter } from './executor.ts';
+import type { FourLegPreview, Job, JobGroup, PlannedLeg, Preview, NativeSinglePlan, RebalanceCounter } from './executor.ts';
 import type { RebalanceMethod } from './pair-balance.ts';
 import type { RebalanceHeldLeg } from './rebalance-policy.ts';
 import type { PairJobRecords } from './job-history.ts';
@@ -13,8 +13,16 @@ type ConfirmKind = 'confirm' | 'confirm-four-leg';
 interface PreviewRow { session: string; expires_at: number; consumed_job: string | null; json: string }
 
 /** Every symbol a job or preview holds on its account: its legs, and a rebalance's other leg too. */
-export const lockResources = (value: { legs: readonly PlannedLeg[]; rebalance?: { counter: Pick<RebalanceCounter, 'symbol'> } }): string[] =>
-  [...value.legs.map(leg => `${leg.accountKey}:${leg.symbol}`), ...(value.rebalance && value.legs[0] ? [`${value.legs[0].accountKey}:${value.rebalance.counter.symbol}`] : [])];
+export function lockResources(value: { legs: readonly PlannedLeg[]; rebalance?: { counter: Pick<RebalanceCounter, 'symbol'> } | NativeSinglePlan }): string[] {
+  const resources = value.legs.map(leg => `${leg.accountKey}:${leg.symbol}`);
+  const first = value.legs[0], plan = value.rebalance;
+  if (first && plan) {
+    if ('single' in plan) {
+      if (plan.peer) resources.push(`${plan.peer.accountKey}:${first.symbol}`);
+    } else resources.push(`${first.accountKey}:${plan.counter.symbol}`);
+  }
+  return resources;
+}
 
 /** Confirmation methods run inside the caller's fenced write on this SQLite connection. */
 export function createAcceptance<View>({
@@ -83,7 +91,7 @@ export function createAcceptance<View>({
     }
     // A rebalance also holds its other leg, which no leg of the plan names.
     for (const resource of lockResources(plan).slice(plan.legs.length)) if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(resource)) reject('symbol_locked', '另一腿合约已有未结束任务', 409);
-    if (plan.rebalance) {
+    if (plan.rebalance && !('single' in plan.rebalance)) {
       const target = plan.legs[0], counter = plan.rebalance.counter;
       requireRebalanceAuthority(target.venue, target.accountKey, [
         { symbol: target.symbol, long: target.side === 'long' ? target.baseline : '0', short: target.side === 'short' ? target.baseline : '0', contractSize: target.instrument.contractSize },
@@ -91,7 +99,7 @@ export function createAcceptance<View>({
           symbol: counter.symbol,
           long: counter.side === 'long' ? counter.quantity : '0',
           short: counter.side === 'short' ? counter.quantity : '0',
-          ...(plan.counterContractSize ? { contractSize: plan.counterContractSize } : {}),
+          ...('counterContractSize' in plan && plan.counterContractSize ? { contractSize: plan.counterContractSize } : {}),
         },
       ]);
     }
@@ -105,7 +113,7 @@ export function createAcceptance<View>({
     const acceptedAt = sampleAcceptanceTime?.();
     const base = { id, ...fields, status: 'accepted' as const, reason: null, createdAt: acceptedAt ?? now(), deadlineAt: (acceptedAt ?? now()) + plan.intent.timeoutMs, previewId, requestId, action, holdNewSends: false, acknowledgedAt: null, hedgeWaitSince: null };
     const job: Job = plan.rebalance
-      ? { ...base, legs: plan.legs, rebalance: { method: plan.rebalance.method, counter: plan.rebalance.counter } }
+      ? { ...base, legs: plan.legs, rebalance: 'single' in plan.rebalance ? plan.rebalance : { method: plan.rebalance.method, counter: plan.rebalance.counter } }
       : { ...base, legs: plan.legs, ...(plan.batches && plan.intent.batches ? { batches: plan.batches, batchIntervalMs: plan.intent.batches.intervalMs, batchDoneAt: null } : {}), ...(group ? { group: { id: group.id, index: group.index, peer: group.peer }, peerHalt: null } : {}) };
     insert.run(job.id, job.status, job.createdAt, job.createdAt, JSON.stringify(job));
     for (const resource of lockResources(job)) db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(resource, job.id);

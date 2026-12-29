@@ -159,7 +159,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       </h2>
       <div className="toolbar">
         {(status === 'running' || recovering) && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
-        {paused && !showResumeHedge && !draft && <>
+        {paused && !plan.exit && !showResumeHedge && !draft && <>
           <button type="button" className="button secondary" disabled={locked || !editable}
             onClick={() => setEditing({ key: editKey, values: pausedDraft(job) })}>修改参数</button>
           <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
@@ -266,6 +266,11 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         key={state.sessionScope + ':' + state.bindingVersion + ':' + job.id}
         state={state} jobId={job.id} onExpired={onExpired} />}
       <CrossExTaskOverview job={job} state={state} vm={vm} routine={routine} />
+      {plan.exit && <p className="cx-job-message">
+        {job.conditionalExit?.trigger ? '已触发 · ' + job.conditionalExit.trigger.reason + ' · ' + stamp(job.conditionalExit.trigger.at)
+          : status === 'running' ? '等待条件退出' : '条件退出未触发'}
+        {paused && '。本次授权已结束，停止任务后可重新预览。'}
+      </p>}
       {remaining && <p className="cx-job-message">本任务剩余 {taskQuantity(remaining.qty)} {unit}，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <div className="cx-task-info">
         {routine && <span className="cx-task-caution"><Info size={14} aria-hidden="true" />实际敞口待核，请勿重复下单。</span>}

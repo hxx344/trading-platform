@@ -33,10 +33,13 @@ import { NativeTabContext, type NativeTab } from './native-tab-draft.ts';
 import { readAccessDenied } from '../live-resource.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { copyRule } from './rule-copy.ts';
+import { PauseRules, RuleMaintenance } from './NativeRuleControls.tsx';
 import { NativeHistoryProvider, NativeQuantiles } from './NativeSpreadChart.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
+import { NativeSingleOrder } from './NativeSingleOrder.tsx';
+import { singleIssue, type SingleDraft } from './single-order-form.ts';
 import { NativeCostPanel, NativeMakerHint } from './NativeCostPanel.tsx';
 import { nativeAmountIssue, nativeOpenAmount } from './native-amount.ts';
 import { ladderLines, NativeLadderEditor, NativeLadderSummary } from './NativeLadder.tsx';
@@ -58,6 +61,8 @@ const moneyWithCurrency = (value: string | null | undefined, currency: string | 
   return formatted === '—' || !currency ? formatted : `${formatted} ${currency}`;
 };
 interface RuleView {
+  revision?: number;
+  paused?: 'all' | 'open';
   closeOnly?: boolean;
   nextAt?: number;
   fundingExitStreak?: { count: number; lastPeriodKey: string | null };
@@ -251,8 +256,8 @@ function TimedProgress({ rule, base }: { rule: RuleView; base: string }) {
   const other = sub(timed.totalQuantity, rule.held);
   const [filled, remaining] = open ? [rule.held, other] : [other, rule.held];
   return <>
-    {rule.ticket.increase && <p>每腿原有 {rule.ticket.increase.held} {base} · 加完后目标 {add(rule.ticket.increase.held, timed.totalQuantity)} {base}
-      {rule.ticket.firstLegMaker && ` · 首腿挂单 ${VENUE_NAMES[nativeMakerLeadIsShort(rule.ticket) ? rule.ticket.shortVenue : rule.ticket.longVenue]}`}</p>}
+    {rule.ticket.increase && <p>每腿原有 {rule.ticket.increase.held} {base} · 加完后目标 {add(rule.ticket.increase.held, timed.totalQuantity)} {base}</p>}
+    {rule.ticket.firstLegMaker && <p>首腿挂单 {VENUE_NAMES[nativeMakerLeadIsShort(rule.ticket) ? rule.ticket.shortVenue : rule.ticket.longVenue]} · 按实际成交量对冲</p>}
     <p className="ns-progress-line">每腿已{rule.ticket.increase ? '加' : open ? '开' : '平'} <strong>{filled} / {timed.totalQuantity} {base}</strong> · 剩余 {remaining} {base} · 已成交 {rule.completed} 批{!rule.positionVerified && ' · 实际持仓待核对'}</p>
     <p>毛价差 {open ? '≥' : '≤'} {timed.spreadPercent}% · 每批最多 {timed.maxQuantity} {base} · 最短间隔 {timed.intervalSec} 秒 · 价格保护 {rule.ticket.slippageBps} bp{open && ` · 本计划每腿开仓额度 ${timed.maxLegUsdt} U`}</p>
     {rule.nextAt !== undefined && rule.nextAt > Date.now() && !rule.stopping && (rule.phase === 'waiting' || rule.phase === 'holding') &&
@@ -389,11 +394,12 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
   </section>;
 });
 
-const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, onPrefill, onExpired, onRefresh }: {
-  portfolio: NativePortfolioView; rates: PairRates; stale: boolean; now: number; formLocked: boolean;
+const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh }: {
+  portfolio: NativePortfolioView; rates: PairRates; stale: boolean; now: number; formLocked: boolean; live: boolean;
   onPrefill: (pair: NativeSpreadPositionPair, action: 'increase' | 'close') => void; onExpired: () => void; onRefresh: () => Promise<unknown> | void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [single, setSingle] = useState<SingleDraft | null>(null);
   const guard = useDialogGuard();
   const manualLock = useRef(false);
   const [manualPending, setManualPending] = useState<string | null>(null), [manualError, setManualError] = useState('');
@@ -578,6 +584,13 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 : manualPending ? '正在提交上一条标记' : undefined;
               const clearStaleDisabled = stale ? '执行状态已过期，请等待连接恢复'
                 : manualPending ? '正在提交上一条标记' : undefined;
+              const singleButton = (method: SingleDraft['method']) => {
+                const draft = { method, row: item };
+                const reason = single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
+                  : singleIssue(draft, portfolio, stale);
+                return <button type="button" className="button secondary" title={reason || undefined} disabled={!!reason}
+                  onClick={() => setSingle(draft)}>{method === 'add' ? '带入补齐' : '带入减仓'}</button>;
+              };
               return <tr key={rowKey}>
                 <th scope="row" className="trading-leg-name">
                   <strong>{VENUE_NAMES[item.venue]}</strong>
@@ -623,11 +636,12 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 <td data-label="未实现盈亏" className={polarity(item.unrealizedPnl)}>{moneyWithCurrency(item.unrealizedPnl, item.quoteCurrency, true)}</td>
                 <td data-label="操作" className="native-wide-col">
                   <div className="native-cell-tags">
-                    <button type="button" className="button secondary" disabled={!!manualDisabled} title={manualDisabled}
+                    {singleButton('add')}{singleButton('reduce')}
+                    <button type="button" className="button secondary" disabled={!!manualDisabled || !!single} title={single ? '请先关闭当前单腿操作' : manualDisabled}
                       onClick={() => void setManual(item, rowKey, !item.manual)}>
                       {manualPending === rowKey ? '提交中…' : item.manual ? '取消标记' : item.manualStale ? '按当前数量重新确认' : '标记为手动'}
                     </button>
-                    {item.manualStale ? <button type="button" className="button secondary" disabled={!!clearStaleDisabled} title={clearStaleDisabled}
+                    {item.manualStale ? <button type="button" className="button secondary" disabled={!!clearStaleDisabled || !!single} title={single ? '请先关闭当前单腿操作' : clearStaleDisabled}
                       onClick={() => void setManual(item, `${rowKey}:clear`, false)}>
                       {manualPending === `${rowKey}:clear` ? '提交中…' : '取消标记'}
                     </button> : null}
@@ -639,6 +653,8 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
         </div>
       </> : null}
 
+      {single && <NativeSingleOrder draft={single} portfolio={portfolio} stale={stale || formLocked} live={live}
+        onClose={() => setSingle(null)} onRefresh={onRefresh} onExpired={onExpired} />}
       {legs.length ? <details className="native-raw-details" open={detailsOpen} onToggle={e => setDetailsOpen(e.currentTarget.open)}>
         <summary><ChevronDown size={15} aria-hidden="true" /><span>各账户持仓明细（{legs.length} 条 · OKX 张数已按合约面值换算）</span></summary>
         {detailsOpen ? <div className="trading-position-scroll">
@@ -1109,7 +1125,7 @@ function Ticket({
             </div>
             <small className="muted">{portions.issue || `配对量 ${portions.matched} ${base}，按共同步长 ${portions.step} 向下取整，最小可平量 ${portions.minimum} ${base}。仅回填每腿${timed ? '总量' : '数量'}，仍需预览和确认。`}</small>
           </div>}
-          {form.increase ? <label className="execution-choice ns-span-all">首腿挂单交易所
+          {form.increase || (timed && form.mode === 'open') ? <label className="execution-choice ns-span-all">首腿挂单交易所
             <select value={form.makerLeadSide ?? ''} onChange={event => {
               const side = event.target.value;
               const makerLeadSide = side === 'long' || side === 'short' ? side : undefined;
@@ -1129,8 +1145,8 @@ function Ticket({
             <input type="checkbox" checked={Boolean(form.firstLegMaker)} onChange={event => set('firstLegMaker', event.target.checked || undefined)} />
             <span>首腿被动只挂单（HL Alo / Aster &amp; CEX Post-Only）+ 对冲腿 IOC{makerLeadPreviewVenue ? ` · 首腿 ${VENUE_NAMES[makerLeadPreviewVenue]}` : ''}</span>
           </label>}
-          {!plan && !unavailable && (canUseFirstLegMaker || form.increase) && <NativeMakerHint form={form}
-            quantity={amount ? amount.quantity : form.timed ? null : form.quantity} details={stale ? null : details} now={marketNow} />}
+          {!plan && !unavailable && (canUseFirstLegMaker || form.increase || (timed && form.mode === 'open')) && <NativeMakerHint form={form}
+            quantity={amount ? amount.quantity : form.timed?.maxQuantity ?? form.quantity} details={stale ? null : details} now={marketNow} />}
           {form.mode === 'close' && !timed && <label className="ns-checkbox-line ns-span-all">
             <input type="checkbox" checked={Boolean(form.emergencyClose)} onChange={event => set('emergencyClose', event.target.checked || undefined)} />
             <span>紧急减险平仓（豁免每小时整点后前 4 分钟的主动平仓冻结）</span>
@@ -1247,7 +1263,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           cleaned = switched ? { ...rest, quantity: '' } : rest;
         }
       }
-      if (cleaned.firstLegMaker && ((cleaned.timed && !cleaned.increase) || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
+      if (cleaned.firstLegMaker && ((cleaned.timed && cleaned.mode !== 'open') || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
         || (!supportsFirstLegMaker(cleaned.longVenue) && !supportsFirstLegMaker(cleaned.shortVenue)))) {
         const { firstLegMaker: _drop, makerLeadSide: _side, ...rest } = cleaned;
         cleaned = rest;
@@ -1290,6 +1306,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   const rates = useNativePairRates(desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs, sessionExpired);
   if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = { ...desk.data, portfolio }, stale = staleStatus;
+  const ruleControls = { stale, refresh, sessionExpired, notify: setError };
   const now = portfolio.now;
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;
@@ -1496,18 +1513,21 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       })}
     </section> : null}
 
-    <PositionsPanel portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
+    <PositionsPanel portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
-    <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2></header>
+    <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2>
+      <PauseRules rules={state.rules} batch {...ruleControls} /></header>
       {state.rules.length === 0 && <p className="execution-message">暂无自动规则</p>}
       {state.rules.map(rule => {
         const rBase = baseOfSymbol(rule.ticket.symbol);
         const spec = rule.ticket.automation, ladder = spec?.ladder;
         const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
         return <article key={rule.id} className="execution-job"><header><div><h3>{spec?.timed && `${timedName(rule.ticket)} · `}{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
-          <p><span className="ns-phase" data-phase={rule.phase}>{ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase]}</span> {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
-            {ladder && !rule.closeOnly && rule.phase !== 'review' && <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
+          <p><span className="ns-phase" data-phase={rule.phase}>{rule.paused === 'all' ? '已暂停' : rule.paused === 'open' ? '开仓已暂停'
+            : ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase]}</span> {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
+            <PauseRules key={rule.revision} rules={[rule]} {...ruleControls} />
+            {ladder && !rule.closeOnly && rule.phase !== 'review' && rule.paused !== 'all' && <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
             <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>{spec?.timed ? '停止计划' : '停止规则'}</button></div>}</header>
           <div className="ns-rule-body">
           {spec?.timed ? <TimedProgress rule={rule} base={rBase} /> : ladder ? <>
@@ -1518,6 +1538,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           {spec?.funding?.negativeExitPeriods && (rule.fundingExitStreak?.count ?? 0) > 0 && <p>连续退出采样 {rule.fundingExitStreak!.count} / {spec.funding.negativeExitPeriods} 次（每 60 秒一桶）</p>}
           {rule.fundingSwitch && <p className="ns-switch-hint">{rule.fundingSwitch.note}</p>}
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
+          <RuleMaintenance key={rule.revision} rule={rule} base={rBase} {...ruleControls} />
           {spec && !rule.ticket.increase && <button type="button" className="button secondary" disabled={formLocked || stale}
             title="只填入参数，循环重置为单轮，需重新预览并确认" onClick={() => {
               if (stale || formLocked) return;

@@ -1,3 +1,4 @@
+import { parseExit } from './exit-conditions.ts';
 import { pepeOpeningIssue } from './pepe.ts';
 import { koreaPair } from './pair.ts';
 import { parseKoreaRules } from './korea.ts';
@@ -284,7 +285,7 @@ export function parseShort(raw: unknown): ShortVenue {
 }
 export function parsePlan(raw: unknown, mandate?: Plan['dividendMandate']): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
-    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage', 'korea']);
+    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage', 'korea', 'exit']);
   if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
   if (p.makerLeg !== undefined && p.makerLeg !== 'A' && p.makerLeg !== 'B') throw conflict('挂单腿仅支持主腿（A）或对冲腿（B）');
   if (p.makerLeg === 'B' && !isMakerMode(p.mode)) throw conflict('仅 Maker 或 RPI 模式支持切换挂单腿');
@@ -312,6 +313,12 @@ export function parsePlan(raw: unknown, mandate?: Plan['dividendMandate']): Plan
   if (issue) throw conflict(issue);
   const modeIssue = pairModeIssue(resolvedPair, p.mode, p.makerLeg, mandate);
   if (modeIssue) throw conflict(modeIssue);
+  let exit: Plan['exit'];
+  if (p.exit !== undefined) {
+    if (p.action !== 'close' || !pair || p.korea || mandate) throw conflict('条件退出只适用于普通配对的只减平仓');
+    try { exit = parseExit(p.exit, pair); }
+    catch (err) { throw conflict((err as Error).message); }
+  }
   let korea: Plan['korea'];
   if (p.korea !== undefined) {
     if (!koreaPair(resolvedPair)) throw conflict('条件仅限 Binance KORU 空与 Gate EWY 多 1:3');
@@ -329,6 +336,7 @@ export function parsePlan(raw: unknown, mandate?: Plan['dividendMandate']): Plan
     short: isLegacyKoruPair(resolvedPair) ? (resolvedPair.legB.venue as ShortVenue) : short,
     ...(pair ? { pair } : {}),
     ...(korea ? { korea } : {}),
+    ...(exit ? { exit } : {}),
     qty, slice, intervalSec: p.intervalSec,
     spreadBps: numeric('spreadBps', -10000, 10000), slippageBps: numeric('slippageBps', 0, 500),
     capital: numeric('capital', -1e18, 1e18),

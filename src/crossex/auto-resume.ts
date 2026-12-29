@@ -50,7 +50,7 @@ export function grantAutoResume(job: Job, enabled = true) {
  */
 export function autoResumeJob(s: Ledger): Job | undefined {
   const job = s.job, io = s.iocEvidence, adl = s.adl?.incident?.status;
-  if (!job?.autoResume || job.autoResume.until !== job.validUntil ||
+  if (!job?.autoResume || job.plan.exit || job.conditionalExit || job.autoResume.until !== job.validUntil ||
       ((job.chaseCount ?? 0) > MAX_GENERIC_REPRICES && !job.pending && !job.ioc) ||
       !['paused', 'review'].includes(job.status) || job.stopRequested ||
       (s.pendingConflict && !canCheckMakerConflict(s)) || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||

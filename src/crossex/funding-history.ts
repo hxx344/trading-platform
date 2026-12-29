@@ -15,6 +15,7 @@ export interface FundingHistory {
   periods: FundingPeriod[]; total: Money; unassigned: number; unmapped: number;
 }
 interface Source {
+  currentSettlementsOnly?: boolean;
   api: CrossExClient; pair: PairConfig; ledger: Ledger; scope: string; account: Account | null;
   executions: Map<string, ExecutionRecord[]>; from: number; to: number; observedAt: number; check: () => void;
 }
@@ -29,7 +30,18 @@ function add(values: Money, coin: string, value: string) {
 
 // 根组空仓后可换配对。只接受当前绑定下、两腿成交能对应到同一任务的仓位生命周期。
 // 同一持仓编号曾由多组共用时，历史实收不能按今天的数量比例分摊。
-function ownership(s: Source) {
+type Holdings = Pick<Source, 'pair' | 'ledger' | 'scope' | 'account' | 'executions'>;
+export function verifiedCurrentHoldings(s: Holdings) {
+  const identities = s.account && makerBase(s.account)?.positionsBySymbol;
+  if (!identities || identities[s.pair.legA.symbol]?.[0] === identities[s.pair.legB.symbol]?.[0]) return false;
+  const owns = ownership(s);
+  return [s.pair.legA, s.pair.legB].every(({ symbol }) => {
+    const entry = identities[symbol];
+    return entry && valid(entry[0]) && ms(entry[1]) > 0 && ms(entry[1]) <= s.account!.at &&
+      owns({ symbol, from: ms(entry[1]) });
+  });
+}
+function ownership(s: Holdings) {
   const floor = s.ledger.bindingExecFloor;
   const fills = new Map<string, { scope: string; rec: ExecutionRecord }[]>();
   const jobs = new Map<string, Set<string>>();
@@ -153,6 +165,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   });
 
   for (const { symbol, venue } of legs) {
+    if (s.currentSettlementsOnly) break;
     const missing = [...bills.values()].filter(b => b.pid && b.venue === venue && (!b.symbol || b.symbol === symbol) && !positions.has(b.pid));
     if (!missing.length) continue;
     const positionFrom = missing.reduce((earliest, b) => Math.min(earliest, b.settled || b.created), from);
@@ -175,6 +188,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     }, symbol, positionFrom);
   }
   const groups = new Map<string, FundingPeriod>();
+  const settled = new Set<string>();
   for (const bill of bills.values()) {
     const position = positions.get(bill.pid);
     // 已知持仓号必须先核对合约，不能把矛盾的流水当成其他组合的无关记录跳过。
@@ -191,6 +205,11 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     const at = bill.settled || bill.created;
     // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。
     const verified = !!position && at >= position.from && at <= (position.end ?? to) && !!known.get(bill.pid);
+    if (s.currentSettlementsOnly) {
+      const key = bill.pid + '/' + at;
+      if (!verified || !bill.settled || settled.has(key)) result.complete = false;
+      settled.add(key);
+    }
     if (!verified) result.unassigned++;
     const key = [at, verified, !!bill.settled].join('/');
     const entry: FundingPeriod = groups.get(key) ?? { at, settlement: !!bill.settled, recordedAt: bill.created,

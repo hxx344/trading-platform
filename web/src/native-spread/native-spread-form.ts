@@ -325,9 +325,17 @@ export function setNativeTimed(form: NativeForm, enable: boolean): NativeForm {
     if (!form.timed) return form;
     const next = { ...form };
     delete next.timed;
+    if (!next.increase) {
+      delete next.firstLegMaker;
+      delete next.makerLeadSide;
+    }
     return next;
   }
   const { openAmount: _amount, ...base } = form;
+  if (!base.increase) {
+    delete base.firstLegMaker;
+    delete base.makerLeadSide;
+  }
   return { ...base, quantity: '', timed: {
     totalQuantity: form.quantity, maxQuantity: '', intervalSec: '60', spreadPercent: '', maxLegUsdt: '',
   } };
@@ -357,7 +365,6 @@ export function makeNativeTicket(form: NativeForm, details: NativeSpreadDetails 
   };
   if (form.timed) {
     if (form.mode === 'auto') throw new Error('分时计划只能选择一个开平仓方向。');
-    if (form.firstLegMaker && !form.increase) throw new Error('分时委托仅配对加仓支持首腿被动挂单。');
     const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = form.timed;
     if (!/^\d+$/.test(intervalSec.trim())) throw new Error('最短间隔须为 1 至 86400 秒的整数。');
     return parseNativeTicket({ ...common, quantity: '0', automation: { timed: {

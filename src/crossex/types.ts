@@ -575,7 +575,14 @@ export interface DividendMandate {
   budget: number;
   cumulative: number;
 }
+export interface ExitConditions {
+  days: 1 | 3 | 7;
+  closeSpreadBps?: string;
+  netProfitUsd?: string;
+  negativePeriods?: number;
+}
 export interface Plan {
+  exit?: ExitConditions;
   dividendMandate?: DividendMandate;
   korea?: KoreaRules;
   mode?: 'fok' | MakerMode;
@@ -597,6 +604,7 @@ export interface Plan {
   dividend: string;
 }
 export interface Preview {
+  exitUntil?: number;
   previewId: string;
   expiresAt: number;
   plan: Plan;
@@ -643,6 +651,11 @@ export interface BalancePreview {
   account: Account;
 }
 export interface Job {
+  /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */
+  conditionalExit?: {
+    binding: string; pair: string; positionVersion: string; baseA: string; baseB: string;
+    until: number; fundingCheckAt?: number; trigger?: { at: number; reason: string };
+  };
   /** 仅供仍有持仓的组合回填委托。平仓任务替换开仓任务时保留，不能作为授权或进度。 */
   previousOpen?: Pick<Plan, 'mode' | 'makerLeg' | 'qty' | 'slice' | 'intervalSec' | 'spreadBps' |
     'slippageBps' | 'feeBps' | 'dividend' | 'korea'>;

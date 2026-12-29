@@ -1,5 +1,6 @@
 import { reject, type Action, type Confirm, type Instrument, type Quote, type Venue } from '../contracts.ts';
 import type { NativePair, NativeTicket } from '../native-contracts.ts';
+import type { Rule } from './records.ts';
 
 interface NativeRulePlanLeg {
   binanceAutoLower?: true;
@@ -48,6 +49,7 @@ export interface NativeRuleExecution {
 export type NativeRuleBooks = readonly [Quote, Quote];
 
 export interface NativeRuleHooks extends NativeRuleExecution {
+  checkMaintenance?(rule: Rule): void;
   funding?(pair: NativePair): import('./funding-guard.ts').FundingSignal | null;
   fundingSwitch?(pair: NativePair, currentGapPct: number): import('./funding-guard.ts').FundingSwitchSignal | null;
   boundVenues?(): readonly Venue[];

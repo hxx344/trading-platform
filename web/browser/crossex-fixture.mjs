@@ -121,6 +121,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
         },
         async account() {
+          if (flags.readAccount) return flags.readAccount();
           if (flags.accountOffline) throw new Error('offline');
           const syms = trackedSymbols ? [...trackedSymbols()] : [];
           const leverageBySymbol = Object.fromEntries(syms.map(s => [s, s.includes('GATE') ? leverage.GATE : s.includes('OKX') ? leverage.OKX : leverage.BINANCE]));

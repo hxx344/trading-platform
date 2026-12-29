@@ -855,6 +855,26 @@ test('策略 2B：Hyperliquid / HL-XYZ 实盘连接器 Alo 挂撤单与 Aster GT
   );
 });
 
+test('DEX 普通分时选空腿 Alo，签单前卖一仍够但卖出可成交价差缩小时不送单', async () => {
+  const h = makeDexExecutorHarness(['lighter', 'hyperliquid']);
+  try {
+    const lt = h.venues.get('lighter')!;
+    const hl = h.venues.get('hyperliquid')!;
+    lt.bid = '2999.5'; lt.ask = '3000';
+    hl.bid = '3006'; hl.ask = '3006.5';
+    const plan = await h.ex.nativePreview({ symbol: 'ETHUSDT', longVenue: 'lighter', shortVenue: 'hyperliquid',
+      action: 'open', quantity: '0', slippageBps: 25, firstLegMaker: true, makerLeadSide: 'short',
+      automation: { timed: { totalQuantity: '2', maxQuantity: '1', intervalSec: 60, spreadPercent: '0.2', maxLegUsdt: '7000' } } }, SESSION);
+    h.ex.startNative(confirm(plan.id), SESSION);
+    await h.ex.tickNative();
+    assert.equal(h.ex.nativeState().rules[0]?.phase, 'working');
+    hl.bid = '3005.5';
+    await h.ex.tickJobs();
+    assert.deepEqual([hl.placed.length, lt.placed.length], [0, 0]);
+    assert.match(h.ex.nativeState().jobs[0]?.reason ?? '', /价差/);
+  } finally { h.dispose(); }
+});
+
 test('策略 2B R3 执行链路：首腿 Alo + 对冲腿 Lighter 0bp IOC（含空腿首腿路由、触盘拒单、撤单期满成/部成净差额幂等对冲、撤单查无重读转待核锁仓）', async () => {
   // 场景 A：做多 Lighter（无只挂单）+ 做空 Hyperliquid（Alo 首腿）=> 自动路由 Hyperliquid 空腿为首腿，撤单期间分两段成交仅按净差额对冲！
   const h1 = makeDexExecutorHarness(['lighter', 'hyperliquid']);

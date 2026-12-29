@@ -75,7 +75,7 @@ export const DEFAULT_LEG_BUDGETS: Readonly<LegBudgets> = Object.freeze({
 export class WriterLostError extends ContractError { constructor(message: string) { super(503, 'writer_lost', message); } }
 
 type WriterLeaseRow = { owner: string; generation: number; expires_at: number };
-type SendEvidence = { books: readonly Quote[]; execution?: { limit: string; verify(): void; detail?: Record<string, unknown> }; accountsValidUntil?: number; recovery?: true };
+export type SendEvidence = { books: readonly Quote[]; execution?: { limit: string; verify(): void; detail?: Record<string, unknown> }; accountsValidUntil?: number; recovery?: true };
 
 /** Match the Beijing time shown to the operator, including milliseconds at the expiry boundary. */
 function leaseTime(ms: number): string {
@@ -119,7 +119,7 @@ export interface PlannedLeg {
   /** Worst acceptable book price for this leg's side, fixed at preview. The lead sends it as an IOC limit (a chase lead as its maxChasePrice); the hedge only checks it before the lead goes out. Absent in rows written before it existed. */
   priceBound?: string | null;
   /** Server-selected protection for a newly planned native lead. Older jobs keep their original requests. */
-  nativeLead?: { tif: 'ioc' | 'fok' | 'gtx'; threshold?: string; automatic: boolean };
+  nativeLead?: { tif: 'ioc' | 'fok' | 'gtx'; threshold?: string; automatic: boolean; timedMaker?: true };
   /** Local chase sell only: the highest price it posts at, the preview ask moved up by the protection band; the notional caps count it. */
   chaseCeiling?: string | null;
   /** Chasing hedge only: how long one unhedged gap may chase before the rest goes to market (docs/oil.md 13). */
@@ -130,6 +130,22 @@ type PairLegs = [PlannedLeg, PlannedLeg];
 /** The other hynix leg of a rebalance: never traded by the job, but locked and required to stay as the preview read it. */
 export interface RebalanceCounter { symbol: string; side: PositionSide; quantity: string; positionMode: 'one-way' | 'hedge' }
 export interface RebalancePlan { method: RebalanceMethod; counter: RebalanceCounter }
+/** A single native IOC uses the one-order lifecycle, with its own authorization and cross-account reference. */
+export interface NativeSingleOrder {
+  baselineId: string;
+  source: Venue;
+  target: Venue;
+  method: RebalanceMethod;
+  quantity: string;
+  slippageBps: number;
+}
+export interface NativeSinglePlan {
+  method: RebalanceMethod;
+  counter?: never;
+  single: NativeSingleOrder;
+  binance?: { leverage: number; isolated: boolean };
+  peer?: { accountKey: string; positionMode: PlannedLeg['positionMode']; instrument: Instrument };
+}
 interface PreviewBase {
   id: string;
   expiresAt: number;
@@ -155,7 +171,12 @@ export interface RebalancePreview extends PreviewBase {
     after: { gap: string; netSide: PositionSide | null };
   };
 }
-export type Preview = PairPreview | RebalancePreview;
+export interface NativeSinglePreview extends PreviewBase {
+  intent: { market: 'native'; preset: 'single'; timeoutMs: number; single: NativeSingleOrder };
+  legs: [PlannedLeg];
+  rebalance: NativeSinglePlan;
+}
+export type Preview = PairPreview | RebalancePreview | NativeSinglePreview;
 /**
  * Four legs (docs/oil.md 11): one same-exchange plan per venue, stored as one preview that only the four-leg confirm takes.
  * notional is the two plans' sum; barrels (oil) is per leg, equal on all four.
@@ -224,8 +245,8 @@ interface JobBase {
 }
 /** A lead and its hedge (oil, hynix). */
 export interface PairJob extends JobBase { legs: PairLegs; rebalance?: undefined }
-/** One hynix order that levels the two legs' notional; action is that order's (close for reduce, open for add). */
-export interface RebalanceJob extends JobBase { legs: [PlannedLeg]; rebalance: RebalancePlan }
+/** One IOC to level a Hynix notional or an unmatched native position. */
+export interface RebalanceJob extends JobBase { legs: [PlannedLeg]; rebalance: RebalancePlan | NativeSinglePlan }
 export type Job = PairJob | RebalanceJob;
 const isPair = (job: Job): job is PairJob => job.legs.length === 2;
 /** A leg by its operation index; a rebalance job only has leg 0, which every path of its own uses. */
@@ -1130,7 +1151,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   /** The caps with what is used; null without caps. */
   const notionalView = () => limits ? { perJob: limits.perJob, totalOpen: limits.totalOpen, openUsed: openNotionalUsed() } : null;
 
-  async function preview(input: unknown, session: string): Promise<Preview> {
+  async function preview(input: unknown, session: string): Promise<PairPreview | RebalancePreview> {
     if (typeof session !== 'string' || !/^[\x21-\x7e]{8,128}$/.test(session)) reject('session', '会话无效', 401);
     const intent = parseIntent(input);
     assertWriter();
@@ -1395,7 +1416,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       checkNotional(notionalStr, action);
       const notionalNum = Number(notionalStr);
       const release = checkExternalConflict?.({
-        market: plan.rebalance ? 'hynix' : plan.intent.market,
+        market: plan.intent.market,
         action,
         stage: 'confirm',
         jobId,
@@ -1409,6 +1430,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     },
     checkPairOwnership(plan, session) {
       if (!plan.rebalance) pairs[plan.intent.market].checkManualOwnership?.(plan, session);
+      else if ('single' in plan.rebalance) {
+        if (plan.intent.market !== 'native' || !pairs.native.single) return reject('native_unavailable', '单腿执行服务未启用', 409);
+        pairs.native.single.confirm(plan.legs[0], plan.rebalance);
+      }
     },
     jobFields: records.jobFields,
     readJob, jobView,
@@ -1699,6 +1724,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   /** Page and API view of a preview: account principals are masked like everywhere else. */
   const publicPreview = (value: Preview) => {
     const { counterContractSize: _counterContractSize, ...rest } = value as Preview & { counterContractSize?: string };
+    if (rest.rebalance && 'single' in rest.rebalance) {
+      const { peer: _peer, ...details } = rest.rebalance;
+      rest.rebalance = details;
+    }
     return {
       ...rest,
       legs: value.legs.map(({ accountKey: _key, accountId, binanceOpposite: _other, binanceAutoLower: _lower, ...leg }) => ({ ...leg, accountId: maskId(accountId) })),
@@ -1722,13 +1751,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       && op.remoteId === null && op.venueStatus === null && op.averagePrice === null
       && op.identityMismatchAt == null && op.sentAt !== null && boundedFill(op) === 0n && originalOrder(job, op);
   }
-  function capacityAccess(leg: PlannedLeg) {
+  function capacityAccess(leg: Pick<PlannedLeg, 'venue'>) {
     return connectorFor(leg.venue).binanceLeverage ?? reject('binance_capacity', 'Binance 无法核实该合约的杠杆与持仓上限', 409);
   }
   async function readCapacity(leg: PlannedLeg) {
-    const api = capacityAccess(leg), binding = bindingStillValid(leg), at = now();
+    return readBinanceCapacity(bindingStillValid(leg), leg.symbol);
+  }
+  async function readBinanceCapacity(binding: AccountBinding, symbol: string, parentSignal?: AbortSignal) {
+    const api = capacityAccess(binding), at = now();
     try {
-      const config = await callVenue('read', signal => api.read(binding, leg.symbol, { signal }));
+      const config = await callVenue('read', signal => api.read(binding, symbol, { signal }), undefined, parentSignal);
       return { config, at };
     } catch (error) { return readFailure(error); }
   }
@@ -1987,6 +2019,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    */
   async function guardRebalance(job: RebalanceJob): Promise<Quote[]> {
     if (now() >= job.deadlineAt) reject('deadline', '任务已超过最长执行时间，未发送', 409);
+    if ('single' in job.rebalance || job.market === 'native') return reject('rebalance_target', '调平任务归属不符', 409);
     const leg = job.legs[0], counter = job.rebalance.counter, binding = bindingStillValid(leg);
     const [quote, otherQuote, targetRules, counterRules, snapshot, counterSnapshot] = await Promise.all([
       readQuote(leg.venue, leg.symbol), readQuote(leg.venue, counter.symbol), readInstrument(leg.venue, leg.symbol), readInstrument(leg.venue, counter.symbol),
@@ -2962,18 +2995,45 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (orders.length === 0) {
       if (stop) { write(() => finish(readJob(job.id), 'stopped', '已停止，未发送任何委托')); return; }
       if (job.holdNewSends) { write(() => finish(readJob(job.id), 'failed', '服务恢复后不再发送新委托')); return; }
-      let quote: Quote[];
-      try { quote = await guardRebalance(job); }
+      let evidence: SendEvidence;
+      try {
+        if ('single' in job.rebalance) {
+          if (job.market !== 'native' || !pairs.native.single) return reject('native_unavailable', '单腿执行服务未启用', 409);
+          if (now() >= job.deadlineAt) reject('deadline', '任务已到期，未发送', 409);
+          evidence = await pairs.native.single.guard(job.legs[0], job.rebalance, job.id);
+        } else evidence = { books: await guardRebalance(job) };
+      }
       catch (error) {
         const reason = error instanceof Error ? error.message.slice(0, 200) : '发送前检查失败';
         const retry = error instanceof ContractError && error.code === 'venue_read_failed';
         if (retry && now() < job.deadlineAt) { write(() => { const current = readJob(job.id); current.reason = reason; saveJob(current); }); return; }
         write(() => finish(readJob(job.id), 'failed', reason)); return;
       }
-      await sendLead(job, { books: quote }, 0, 0);
+      await sendLead(job, evidence, 0, 0);
       return;
     }
     if (orders.some(item => !SETTLED.has(item.state))) return;
+    if ('single' in job.rebalance && orders.some(item => !isZero(item.filledQuantity))) {
+      // Don't release the source and target on a stale pre-fill snapshot. A restart only verifies the original fill.
+      const leg = job.legs[0], at = now();
+      try {
+        const snapshot = await readPairAccount(bindingStillValid(leg), leg.symbol, undefined, true);
+        checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
+        const actual = checkLegAccount({ ...leg, quantity: '0' }, snapshot, job.action);
+        if (snapshot.receivedAt < at || actual.positionMode !== leg.positionMode || !isZero(positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long'))
+          || cmp(actual.baseline, expectedPosition(job, 0, orders)) !== 0) reject('position_changed', '单腿持仓尚未反映已核实成交', 409);
+      } catch (error) {
+        if (error instanceof WriterLostError) throw error;
+        write(() => {
+          const current = readJob(job.id);
+          current.hedgeWaitSince ??= at;
+          current.reason = '单腿成交已确认，等待账户持仓与原单一致，不再发单';
+          if (now() >= current.hedgeWaitSince + budgets.unresolvedGraceMs) finish(current, 'attention', '单腿成交后持仓未核清，请人工核对原单与实仓');
+          else saveJob(current);
+        });
+        return;
+      }
+    }
     write(() => settleJob(readJob(job.id)));
   }
 
@@ -3561,6 +3621,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (job.market === 'native' && job.legs[0].nativeLead && !FINAL_JOB.has(job.status)) await progress(job);
     }),
     now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks, readInstrument, readQuote, readExecutionQuote,
+    singleOrderChecks: { readPairAccount, readBinanceCapacity, checkBook, checkAccountFresh, checkLegAccount, checkQuantity, checkNotional, checkExternalConflict, clientIdLength: CLIENT_ORDER_ID_LENGTH },
     venueAvailable,
     recordedMarket: (id: string) => readJob(id).market,
     boundAccount(venue: Venue): AccountBinding | undefined {

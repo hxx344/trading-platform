@@ -82,6 +82,7 @@ test('原生规则能力与 Variational 续期单独登记，断开会话后同�
   const { nativeRequestStatus, nativeState, refreshNativePortfolio, markNativeManual, nativePreview, startNative, stopNative } = h.ex;
   const execution = {
     nativeRequestStatus, nativeState, refreshNativePortfolio, markNativeManual, nativePreview, startNative, stopNative,
+    pauseNative: h.ex.pauseNative, previewNativeControl: h.ex.previewNativeControl, confirmNativeControl: h.ex.confirmNativeControl,
     nativeConfigured: () => configured, async nativeLoop() { events.push('native'); },
   };
   const body = { version: 1 };

@@ -9,7 +9,7 @@ import { commandResolution, commandDigest as digest, readCommandReceipt } from '
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { IncreasePosition, Pair } from '../legs/pair-policy.ts';
 import { WriterLostError, type createExecutorCore, type FourLegPreview, type PairPreview, type Preview, type Job } from '../legs/executor.ts';
-import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
+import { nativeIntent, nativeMakerLeadIsShort, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
 import type { NativeOpenBudget } from './execution.ts';
@@ -20,6 +20,7 @@ import { mailbox, type LoopContext } from './wakeup.ts';
 import type { NativeDepth } from './execution-depth.ts';
 import { dynamicPair, protectNativePlan, protectedExecution, triggerBands } from './execution-price.ts';
 import { createNativeAdlGuard, type NativeAdlTriggerInput } from './adl-guard.ts';
+import { createNativeSingleOrder } from './single-order.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
 const VAR_PREVIEW_TIMEOUT_MS = 55_000;
@@ -61,7 +62,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
     const automation = ticket.automation;
-    const jointThreshold = bounds && (dynamicPair(ticket) || (ticket.increase && ticket.firstLegMaker)) ? threshold : undefined;
+    const jointThreshold = bounds && (dynamicPair(ticket) || (ticket.firstLegMaker && (ticket.increase || ticket.makerLeadSide))) ? threshold : undefined;
     if (bounds && jointThreshold !== undefined && dynamicPair(ticket)) bounds = triggerBands(ticket, bounds, budget?.cap);
     let pair!: Awaited<ReturnType<typeof planPair>>;
     if (automation?.ladder) {
@@ -175,6 +176,21 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const hooks = {
         now, fence: pairExecution.fence, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkPairBooks,
         boundVenues: () => activeNativeBindings().map(binding => binding.venue),
+        checkMaintenance({ ticket, principals }: Rule) {
+          if (pairExecution.draining || pairExecution.closed) reject('shutting_down', '服务正在停止', 503);
+          const venues = [ticket.longVenue, ticket.shortVenue];
+          checkExternalNativeConflict?.(ticket.symbol, venues, ticket.action);
+          adlGuard?.guardPair(ticket.symbol, venues);
+          checkPepeManual(ticket);
+          if (nativeMakerLeadIsShort(ticket)) venues.reverse();
+          for (const [index, venue] of venues.entries()) {
+            const binding = pairExecution.boundAccount(venue), original = principals[index];
+            if (!binding || !original || !pairExecution.venueAvailable(venue) || accountKey(binding) !== original.accountKey ||
+              binding.credentialVersion < original.credentialVersion || binding.accountMode !== original.accountMode) {
+              reject('native_binding', '原生规则的原账户未连接或绑定已变化，请核对', 409);
+            }
+          }
+        },
         async preview(...args: Parameters<typeof prepareNative>) {
           const { plan, quoteEvidence } = await prepareNative(...args);
           return { ...plan, quoteEvidence };
@@ -301,10 +317,21 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       throw error;
     }
   }
+  const single = createNativeSingleOrder({
+    db, executor, pair: pairExecution, connectors: byVenue, depth: nativeDepth,
+    view: () => portfolioView(requireNative().view(), activeNativeBindings().map(binding => binding.venue)),
+    positions: () => nativePortfolio?.boundPositions() ?? [],
+    ready: bound => !!(manualTable && adlGuard?.enabled && adlGuard.portfolioReady(bound)),
+    checkOwnership(symbol, venues, action) {
+      checkExternalNativeConflict?.(symbol, venues, action);
+      adlGuard?.guardPair(symbol, venues);
+    },
+  });
   function portfolioView(rules: ReturnType<ReturnType<typeof CreateNativeRules>['view']>, activeVenues: Venue[]) {
     if (!nativePortfolio) return emptyNativePortfolioView(now());
     const view = nativePortfolio.view(rules, activeVenues, manualMarks());
     adlGuard?.describePairs(nativePortfolio.boundPositions(), view.pairs);
+    single.describe(view, nativePortfolio.boundPositions(), new Set(rules.filter(r => r.phase !== 'ended').map(r => r.ticket.symbol)));
     return view;
   }
 
@@ -409,7 +436,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     const row = db.prepare('SELECT session,expires_at,consumed_job,json FROM previews WHERE id=?').get(previewId);
     if (!row || row.session !== session || row.consumed_job) return { state: 'unknown' };
     const plan: Preview | FourLegPreview = JSON.parse(String(row.json));
-    if ('fourLeg' in plan || plan.rebalance || !plan.intent.native || !!plan.intent.native.automation !== (body.kind === 'auto')) return { state: 'unknown' };
+    if ('fourLeg' in plan || (plan.rebalance ? !('single' in plan.rebalance) || body.kind !== 'manual'
+      : !plan.intent.native || !!plan.intent.native.automation !== (body.kind === 'auto'))) return { state: 'unknown' };
     // A restart may follow an independent journal restore. A missing acceptance from another writer cannot prove refusal.
     if (plan.writerGeneration !== executor.generation) return { state: 'unknown' };
     if (Number(row.expires_at) <= now()) return { state: 'expired' };
@@ -419,6 +447,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     const prior = readCommandReceipt(db, requestId, { kind: operation, session });
     if (!prior && nativeError) return { state: 'unavailable' };
     if (!prior) return { state: 'unknown' };
+    if (operation === 'native-pause' || operation === 'native-rule-control') {
+      return commandResolution(prior, operation, () => ({ accepted: true, requestId }));
+    }
     return commandResolution(prior, 'native-rule', () => nativeRules?.readPublic(prior.job_id));
   }
   const api = {
@@ -484,6 +515,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       return nativeStateView();
     },
     async nativePreview(input: unknown, session: string, requestSignal?: AbortSignal) {
+      if (input && typeof input === 'object' && Object.hasOwn(input, 'single')) {
+        return publicPreview(await single.preview(input, session, requestSignal));
+      }
       const ticket = parseNativeTicket(input);
       const hasVar = ticket.longVenue === 'variational' || ticket.shortVenue === 'variational';
       const deadline = hasVar ? new AbortController() : null;
@@ -501,6 +535,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       }
     },
     startNative,
+    pauseNative: (input: unknown, session: string) => requireNative().pause(input, session),
+    previewNativeControl: (input: unknown, session: string) => requireNative().previewControl(input, session),
+    confirmNativeControl: (input: unknown, session: string) => requireNative().confirmControl(input, session),
     stopNative: (id: string, request?: { requestId: string; session: string; closeOnly?: true }) => requireNative().stop(id, request),
     evaluateNativeAdl: async (trigger: NativeAdlTriggerInput) => {
       assertWriter();
@@ -603,6 +640,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   };
   return {
     api,
+    single,
     checkIncreaseOwnership(legs: PairPreview['legs'], increase?: Pair<IncreasePosition>) {
       if (!legs[0].nativeIncrease) return;
       const bound = nativePortfolio?.boundPositions();

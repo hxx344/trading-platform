@@ -1,5 +1,7 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
+import { evaluateExit, requireExitWindow, requireRemainingIdentity } from './conditional-exit.ts';
+import { EXIT_DAY } from './exit-conditions.ts';
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { validAsterQuote } from './aster-rules.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
@@ -733,6 +735,7 @@ async function submitAndWait(
   const guarded = () => {
     const cur = book.state.job;
     if (!cur || cur.pending?.text !== intent.text) throw conflict('委托状态已变化，拒绝发单');
+    if ((cur.plan.exit || cur.conditionalExit) && !intent.reduceOnly) throw conflict('条件退出仅允许只减委托');
     guard();
   };
   const placeApi = client(guarded);
@@ -851,12 +854,25 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     waitForOpen(runtime, job, entryFence, reason, settled);
   const korea = koreaPair(pair);
   let detach: (() => void) | undefined;
+  const conditional = !!(job.plan.exit || job.conditionalExit);
+  const checkWindow = (account?: Account) => conditional
+    ? requireExitWindow(book.state, now(), account) : requireJobWindow(book.state.job!, now());
+  const waitForExit = (message: string, fundingCheckAt?: number) => {
+    if (notRunning()) return;
+    book.update(s => {
+      const current = s.job!, at = now();
+      current.message = message;
+      current.updatedAt = at;
+      current.nextAt = Math.min(current.validUntil, at + Math.max(5000, current.plan.intervalSec * 1000));
+      if (fundingCheckAt) current.conditionalExit!.fundingCheckAt = fundingCheckAt;
+    });
+  };
   const recoveryHint = legacyPair ? '请核对并使用一键平衡' : '请核对持仓并改用调仓对齐或手动平仓';
 
   try {
     try {
       requireTradingPair(pair);
-      requireJobWindow(job, now());
+      checkWindow();
     } catch (error) {
       book.update(s => {
         s.inBatch = false;
@@ -878,7 +894,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let api: CrossExClient;
     let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
     let account: Account;
-    const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(job.plan.short, true);
+    const readPairMarket = () => market.readPair ? market.readPair(pair, true,
+      !!job.plan.exit?.negativePeriods && !job.conditionalExit?.trigger && !firstLegFilled) : market.read(job.plan.short, true);
     try {
       if (!job.plan.dividendMandate && isMakerMode(job.plan.mode)) {
         await runtime.prepareMaker?.();
@@ -903,6 +920,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       api = client();
       [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)), book.state);
     } catch (error) {
+      if (conditional && !job.conditionalExit?.trigger && error instanceof ReadFailure && error.transient) {
+        waitForExit('等待条件退出 · 账户或行情暂不可用');
+        return {};
+      }
       if (error instanceof ReadFailure && error.transient && waitForMarket(executionReason(error, '账户或行情读取暂时失败'))) return {};
       if (book.state.job?.id === jobId) {
         book.update(s => {
@@ -939,7 +960,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
 
     try {
-      requireJobWindow(book.state.job, now());
+      checkWindow(account);
       requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
       if (job.plan.dividendMandate) {
         if (!runtime.checkDividend || (opening && !new D(job.done).isZero())) throw conflict('除息授权不可用或已执行');
@@ -962,7 +983,43 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const plan = job.exitTriggered && closing ? { ...job.plan, korea: { maxNakedUsd: job.plan.korea?.maxNakedUsd } } : job.plan;
     const pricing = computePairPricing(freshMarket, plan, account, ownedMap, now(), job.done);
     try {
-      requireJobWindow(book.state.job!, now());
+      checkWindow(account);
+      if (conditional && [freshMarket.gate, freshMarket.short].some((q, i) => {
+        const leg = i ? legB : legA;
+        return q.symbol !== leg.symbol || q.venue !== leg.venue || q.halted;
+      })) throw conflict('条件退出行情与所选合约不符');
+      if (conditional && !job.conditionalExit?.trigger) {
+        if (onlyMarketIssues(pricing) && !pricing.waitForSpread) {
+          waitForExit('等待条件退出 · ' + pricing.errors[0]);
+          return {};
+        }
+        if (!pricing.errors.length || pricing.waitForSpread) {
+          if (!runtime.portfolioScope || !job.plan.exit || !job.conditionalExit) throw conflict('条件退出授权缺失');
+          const revision = book.revision;
+          const check = () => {
+            if (book.revision !== revision || notRunning() || book.blocked || now() >= pricing.expiresAt ||
+                market.isBookCurrent?.(freshMarket.gate) === false || market.isBookCurrent?.(freshMarket.short) === false) {
+              throw conflict('条件退出核对期间账户或盘口已变化');
+            }
+          };
+          const decision = await evaluateExit(book, runtime.portfolioScope, account, freshMarket, pricing, api, now, check);
+          if (notRunning() || book.revision !== revision) return {};
+          checkWindow(account);
+          if (!decision.reason || now() >= pricing.expiresAt) {
+            waitForExit(decision.message ?? '条件退出核对时盘口已过期，等待新报价', decision.fundingCheckAt);
+            return {};
+          }
+          check();
+          const at = now(), reason = decision.reason;
+          book.update(s => {
+            const current = s.job!, grant = current.conditionalExit!;
+            grant.trigger = { at, reason };
+            current.validUntil = Math.min(grant.until, at + EXIT_DAY);
+            current.updatedAt = at;
+            current.message = '条件退出已触发 · ' + reason;
+          });
+        }
+      }
     } catch (error) {
       book.update(s => {
         s.inBatch = false;
@@ -1298,6 +1355,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
             link.ws.uid !== book.state.binding?.uid)) || (initialLink && !link)) {
           throw conflict('任务已暂停、停止或被急停抢占，取消发单');
         }
+        if (conditional) requireExitWindow(book.state, now(), account, true);
         requireJobWindow(book.state.job!, now());
         requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
         if (job.plan.dividendMandate) runtime.checkDividend!(job.plan, freshMarket, account);
@@ -1313,7 +1371,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           priorReductions: job.autoResume.done === job.done ? job.autoResume.reduces ?? 0 : 0,
         } : undefined,
         ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
-        cancelBy: opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
+        cancelBy: conditional ? book.state.job!.validUntil : opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
         refreshCancelBy,
         repricing: () => {
           if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= liveCancelBy) reprice = true;
@@ -1451,6 +1509,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       requireOwned(book.state, next, now());
       hedgeMeta = nextMeta;
       hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
+      if (conditional) projectAccountEvidence(next, hedgeAcc);
     };
     // With no private stream the account must follow the *last* quote.
     // Coalesce a disconnect and an already due refresh into one account read.
@@ -1483,6 +1542,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     try {
       requireCurrent(hedgeAcc, tCheck);
       requireOwned(book.state, hedgeAcc, tCheck);
+      if (conditional) requireRemainingIdentity(book.state, pair, account, hedgeAcc);
     } catch (error) {
       const detail = error instanceof ContractError ? error.message : '对冲前账户快照已过期或持仓不符';
       return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`);
@@ -1499,7 +1559,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const markFirst = qFirstAfter.mark;
     const markSecond = qSecondAfter.mark;
     const sizes = pepeHedge(pair);
-    if ((sizes || hasLimitOnlyLeg(pair)) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
+    if ((conditional || sizes || hasLimitOnlyLeg(pair)) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
         qFirstAfter.symbol !== firstLeg.symbol || qFirstAfter.venue !== firstLeg.venue || qSecondAfter.error || qSecondAfter.halted)) {
       return failHedge('首腿已成交，对冲盘口或合约不可用，请核对持仓');
     }
@@ -1710,6 +1770,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
     }
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
+      if (conditional) requireRemainingIdentity(book.state, pair, account, hedgeAcc);
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
       if (accountChanges !== verifiedChanges || (opening && foreignAccountChanges !== verifiedForeign) || (observed && !observing()) ||
           now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
@@ -1720,6 +1781,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);
     requireOwned(book.state, afterAcc, now());
+    if (conditional) requireRemainingIdentity(book.state, pair, account, afterAcc);
 
     const doneAfter = new D(book.state.job!.done);
     const bothFlatAfterClose = closing

@@ -115,6 +115,8 @@ export interface NativeUnmatchedPosition {
   manual: boolean;
   /** A manual mark exists but the remainder grew past it; it must be confirmed again. */
   manualStale: boolean;
+  /** Short-lived server-side identity. Never derived from the displayed account suffix. */
+  single?: { baselineId: string; targets: Venue[]; reduce: boolean; reason?: string };
 }
 
 export interface NativeBalanceView {

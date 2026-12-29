@@ -291,6 +291,8 @@ export interface Order extends Intent {
   makerZero?: 'touch' | 'cancel';
   rejection?: string;
   rejectionCode?: string;
+  /** 仅供页面展示的脱敏交易所诊断，不能用于判断是否重试。 */
+  rejectionReason?: string;
   id: string;
   status: string;
   terminal: boolean;
@@ -665,6 +667,8 @@ export interface Job {
   };
   /** 单批只减平仓的追价确认。仅当前运行有效，不允许自动续跑或修复残腿。 */
   singleCloseRepriceUntil?: number;
+  /** 同一进度已按原号结清的连续首腿未知拒单。核仓与重启不重置。 */
+  unknownRejects?: { done: string; count: number };
   chaseCount?: number;
   exitTriggered?: boolean;
   id: string;

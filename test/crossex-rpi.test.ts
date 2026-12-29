@@ -153,6 +153,25 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   };
 }
 
+test('普通 Maker 连续未知拒单暂停，后台和重启不再发单，明确继续后重新计数', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.placing = o => Object.assign(o, { terminal: true, status: 'REJECT', rejectionReason: 'Order rejected' });
+  await f.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
+  for (let i = 0; i < 12; i++) await f.tick(3000);
+  assert.equal(f.orders.length, 3, (await f.state()).job!.message);
+  f.restart();
+  const state = await f.tick(10000);
+  assert.equal(f.orders.length, 3);
+  assert.equal(state.job!.status, 'paused');
+  assert.equal(state.job!.autoResume, undefined);
+  assert.match(state.job!.message, /连续 3 笔 REJECT/);
+  await f.control('resume', { uid: '42', remaining: '20', revision: state.revision, mode: 'maker' });
+  const next = await f.tick();
+  assert.equal(f.orders.length, 4);
+  assert.equal(next.job!.unknownRejects?.count, 1);
+});
+
 for (const paired of ['0', '5']) test('普通 Maker 静盘按本批对冲进度回到积极价，已配对 ' + paired, async t => {
   const f = await fixture(t);
   await f.start({ mode: 'maker' });

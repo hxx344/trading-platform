@@ -7,6 +7,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { historyRowKey } from './history.ts';
+import { diagnosticLabel, rejectionReason } from './rejection-reason.ts';
 import { HL_MAX_NOTIONAL } from './limit-orders.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
@@ -272,7 +273,6 @@ const POST_ONLY_LABELS = new Set([
   'TRADE_ORDER_POC_FAILED', 'TRADE_ORDER_POC_IMMEDIATE', 'TRADE_ORDER_POC_REJECT',
   'TRADE_ORDER_POC_CANCELLED', 'TRADE_POST_ONLY_REJECT',
 ]);
-const SAFE_REJECTION_CODE = /^[A-Z]+(?:_[A-Z]+){1,7}$/;
 // Gate may wrap its POC label in plain text. Only the leading label is
 // authoritative. Never search the diagnostic text for a retryable substring.
 function gatePocReason(reason: unknown): unknown {
@@ -334,11 +334,6 @@ function extractReasonLabel(reason: unknown): string | undefined {
   if (typeof label !== 'string') return;
   const trimmed = label.trim();
   return trimmed || undefined;
-}
-
-function safeRejectionCode(reason: unknown): string | undefined {
-  const label = extractReasonLabel(reason);
-  return label && label.length <= 64 && SAFE_REJECTION_CODE.test(label) ? label : undefined;
 }
 
 function classifyLabel(label: string, tif: unknown): { message: string; fatal: boolean; code: string } | undefined {
@@ -458,7 +453,8 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
     ? gatePocReason(row.reason) : row.reason;
   const refusal = failedOrder ? orderRefusal(reason, market ? undefined : tif, true) : undefined;
   const rejection = refusal?.message;
-  const rejectionCode = failedOrder ? (refusal?.code ?? safeRejectionCode(row.reason)) : undefined;
+  const rejectionCode = failedOrder ? (refusal?.code ?? diagnosticLabel(extractReasonLabel(row.reason))) : undefined;
+  const detail = failedOrder ? rejectionReason(row.reason, rejectionCode) : undefined;
   const resolvedSym = sym ?? (typeof row.symbol === 'string' ? row.symbol : undefined);
   const includeSym = resolvedSym && !isLegacySym(resolvedSym);
   const order: Order = {
@@ -470,6 +466,7 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
     ...(verifiedLimit ? { tif } : verifiedMarket ? { tif: 'IOC' as const } : {}),
     ...(rejection ? { rejection } : {}),
     ...(rejectionCode ? { rejectionCode } : {}),
+    ...(detail ? { rejectionReason: detail } : {}),
     ...(executedAmount !== undefined ? { executedAmount } : {}),
     ...(fee !== undefined ? { fee } : {}),
     ...(feeCoin !== undefined ? { feeCoin } : {}),

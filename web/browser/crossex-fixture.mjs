@@ -146,6 +146,11 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           guard();
           if (flags.rejectHedge && intent.venue !== 'GATE') throw new OrderRejected('交易所拒绝');
           const id = String(orders.length + 1);
+          if (flags.rejectionReason) {
+            orders.push({ ...intent, id, filled: '0', average: null, at: Date.now(),
+              status: 'REJECT', rejectionReason: flags.rejectionReason, terminal: true });
+            return id;
+          }
           const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' :
             intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
           const execPrice = intent.price || (intent.side === 'SELL' ? '10.01' : '10.02');

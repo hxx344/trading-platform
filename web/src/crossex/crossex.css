@@ -169,6 +169,8 @@
 .cx-positions-metrics:has(> :nth-child(2):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}
 .cx-subhead{margin-top:var(--space-xs)}
 .cx-cell-note{display:block;font-size:var(--cx-note);color:var(--text-secondary);font-weight:400}
+.cx-rejection-note{width:clamp(13rem,32vw,27rem);white-space:normal;overflow-wrap:anywhere;line-height:1.5}
+.cx-last-rejection{color:var(--warning);overflow-wrap:anywhere;line-height:1.55}
 .cx-up,.cx-metric strong.cx-up,.cx-desk table.data td.cx-up{color:var(--emerald)}
 .cx-down,.cx-metric strong.cx-down,.cx-desk table.data td.cx-down{color:var(--error)}
 .cx-warn,.cx-metric strong.cx-warn,.cx-desk table.data td.cx-warn{color:var(--warning)}

@@ -228,6 +228,51 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await layout(page, '390-multi-pair-custom');
 });
 
+test('CrossEx Aster 连续拒单后任务卡和委托详情显示拒因，重查不自动下单，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, flags, orders } = await tradingSite(t, { GATE: '2', BINANCE: '2', OKX: '2' });
+  const { feed, contract, other } = magmaFeed();
+  const subject = 'aster-reject';
+  await service.command('setup', { confirm: true, requestId: 'aster-reject-setup',
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } }, subject);
+  flags.positionsBySymbol = { [magma.legA.symbol]: '0', [magma.legB.symbol]: '0' };
+  flags.readPair = pair => feed.readPair(pair, true);
+  flags.rejectionReason = '-5022 · Due to the order could not be executed as maker, the Post Only order will be rejected. The order will not be recorded in the order history';
+  const { previewId } = await service.preview({ pair: magma, mode: 'maker', makerLeg: 'B', action: 'open', short: 'BINANCE',
+    qty: '100', slice: '5', intervalSec: 1, spreadBps: '-20', slippageBps: '20', capital: '1000',
+    gateLeverage: '2', shortLeverage: '2', feeBps: '5', dividend: '0' }, subject);
+  await service.command('start', { confirm: true, requestId: 'aster-reject-start', previewId, mode: 'maker', makerLeg: 'B' }, subject);
+  for (let i = 0; i < 10 && orders.length < 3; i++) {
+    const job = service.readonlyState().job;
+    // Recovery has its own short delay, separate from the next batch time.
+    const next = job.nextAt ?? job.autoResume?.nextAt ?? job.updatedAt + 150;
+    if (next > Date.now()) await new Promise(resolve => setTimeout(resolve, next - Date.now() + 5));
+    await service.tick();
+  }
+  const job = service.readonlyState().job;
+  assert.equal(orders.length, 3, job.message);
+  assert.equal(job.status, 'paused');
+  assert.equal(job.autoResume, undefined);
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const items = [other, contract].flatMap(row => filterCatalogRows([row]));
+  await page.route('**/api/crossex/catalog*', route => route.fulfill({ json: { items, stale: false, updatedAt: Date.now() } }));
+  await page.goto(site.origin + '/#/crossex/' + magma.legA.symbol + '/' + magma.legB.symbol);
+  const progress = page.locator('.cx-progress');
+  await progress.getByText(/连续 3 笔 REJECT.*暂停自动重试/).first().waitFor();
+  assert.match(await progress.locator('.cx-last-rejection').innerText(), /Aster REJECT.*-5022.*Post Only/);
+  await progress.getByRole('button', { name: '委托详情' }).click();
+  assert.deepEqual(await progress.locator('.cx-rejection-note').allTextContents(), Array(3).fill(flags.rejectionReason));
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    assert.ok(await progress.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await layout(page, size.width + '-aster-reject');
+  }
+  await service.tick();
+  assert.equal(orders.length, 3);
+});
+
 test('Aster 规则变动或停牌后拒绝旧预览与继续，暂停、停机始终可用', async t => {
   const { service, flags, orders } = await tradingSite(t, { GATE: '2', BINANCE: '2', OKX: '2' });
   const { feed, contract } = magmaFeed();

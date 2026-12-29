@@ -1060,6 +1060,43 @@ test('Hyperliquid 主盘新单只接受 USDC 限价 POC/IOC，原号、数量、
   assert.equal(calls.length, 0);
 });
 
+test('Aster 同一拒单在查单、推送和历史展示脱敏诊断，文本不授予自动触价重挂', async () => {
+  const symbol = 'ASTER_FUTURE_MAGMA_USDT';
+  const target: Intent = { ...ordinary, venue: 'ASTER', symbol, side: 'SELL', text: 'cx-m-' + uuid, qty: '5', price: '3.10492' };
+  const raw = { ...order, symbol, text: target.text, exchange_type: 'ASTER', business_type: 'FUTURE', attribute: 'COMMON',
+    time_in_force: 'POC', qty: target.qty, price: target.price, side: target.side, executed_qty: '0', executed_avg_price: '0', state: 'REJECT' };
+  const watch: EvidenceWatch = { uid: raw.user_id, orderId: raw.order_id, intent: target, record() {} };
+  const msg = 'Due to the order could not be executed as maker, the Post Only order will be rejected. The order will not be recorded in the order history';
+  for (const [reason, expected] of [
+    [msg, msg], [JSON.stringify({ code: -5022, msg, extra: creds.secret }), '-5022 · ' + msg],
+    ['Post only order would have immediately matched, bbo was 3.10634', 'Post only order would have immediately matched, bbo was 3.10634'],
+    ['EC_PostOnlyWillTakeLiquidity', 'EC_PostOnlyWillTakeLiquidity'],
+    [{ code: -2019, msg: 'Margin is insufficient.' }, '-2019 · Margin is insufficient.'],
+    ['-5022', '-5022'],
+    ['label: PRICE_TOO_DEVIATED, message: order price 3.1 while mark price 3.9', 'PRICE_TOO_DEVIATED · order price 3.1 while mark price 3.9'],
+    ['可用保证金不足', '可用保证金不足'], ['', '交易所未提供拒单原因'],
+  ] as const) {
+    const row = { ...raw, reason };
+    const { client } = fixture({ [byId]: row, history_orders: [row] }, () => {}, '19');
+    for (const parsed of [pushedOrder(row, watch), await client.lookup(target, ack.order_id),
+      (await client.historyPage!('orders', 'ASTER', 1, symbol)).rows[0]]) {
+      assert.equal(parsed?.rejectionReason, expected);
+      assert.equal(parsed?.rejection, undefined);
+      assert.equal(parsed?.makerZero, undefined);
+      assert.ok(!JSON.stringify(parsed).includes(creds.secret));
+    }
+  }
+  for (const reason of ['Order rejected ' + creds.secret, 'token=abc', 'Order rejected 0xF0DEA123ABC1234',
+    'order rejected user_id 123456', 'order rejected account 123456', 'order rejected https://example.org/', 'order rejected\nhello', '{bad-json',
+    'API_KEY_VALUE', { code: 'API_SECRET', message: creds.secret },
+    'order failed <script>', '订单'.repeat(3000), { message: 'Authorization: Bearer abc', extra: creds.secret }]) {
+    const report = pushedOrder({ ...raw, reason }, watch);
+    assert.ok(['交易所返回的原因无法安全显示', 'Order rejected …'].includes(report.rejectionReason!));
+    assert.equal(report.rejectionCode, undefined);
+    assert.ok(!JSON.stringify(report).includes(creds.secret));
+  }
+});
+
 test('CrossEx Aster 只发本合约限价单，查撤按原号和专户，中文合约查询签名按实际请求编码', async () => {
   const symbol = 'ASTER_FUTURE_MAGMA_USDT', rollback = 'cx-br-' + uuid + '-0123456789abcdef';
   const target: Intent = { ...ordinary, venue: 'ASTER', symbol, text: 'cx-m-' + uuid, qty: '10', price: '1' };

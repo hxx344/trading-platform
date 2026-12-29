@@ -524,6 +524,84 @@ test('Lighter ADL 可减估算和真实减量共用 USDC 上限，缺少规格�
   assert.equal(view(), undefined);
 });
 
+for (const lost of [false, true]) test('Aster MAGMA 连续三笔首腿未知拒单后撤销续跑，重启不发第四笔' + (lost ? '（第三笔迟到）' : ''), async t => {
+  const f = fixture(t, magma);
+  f.generic('B');
+  f.a.book.update(s => { s.job!.plan.slice = '5'; });
+  f.flags.fill = () => '0';
+  f.flags.onPlace = o => {
+    Object.assign(o, { status: 'REJECT', rejectionCode: 'TRADE_NEW_ERROR', rejectionReason: 'Order rejected' });
+    if (lost && f.orders.length === 3) f.flags.hidden = true;
+  };
+  for (const count of [1, 2]) {
+    await executePairBatch(f.a.runtime);
+    const j = f.a.book.state.job!;
+    assert.equal(j.unknownRejects?.count, count, j.message);
+    assert.ok(j.autoResume);
+    assert.equal(j.lastOrders[0]?.rejectionReason, 'Order rejected');
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    await f.recover();
+    assert.equal(f.a.book.state.job!.status, 'running', f.a.book.state.job!.message);
+  }
+  await executePairBatch(f.a.runtime);
+  if (lost) {
+    const j = f.a.book.state.job!;
+    assert.equal(j.pending?.text, f.orders[2]!.text);
+    assert.equal(j.unknownRejects?.count, 2);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    await f.recover();
+    assert.equal(f.a.book.state.job!.unknownRejects?.count, 2);
+    assert.equal(f.a.book.state.job!.pending?.text, f.orders[2]!.text);
+    f.flags.hidden = false;
+    await f.recover();
+  }
+  for (const restart of [false, true]) {
+    if (restart) {
+      f.restart();
+      markRestart(f.a.book, f.a.runtime.now());
+    }
+    const j = f.a.book.state.job!;
+    assert.equal(j.status, 'paused', j.message);
+    assert.equal(j.unknownRejects?.count, 3);
+    assert.equal(j.pending, null);
+    assert.equal(j.autoResume, undefined);
+    assert.equal(j.nextAt, null);
+    assert.equal(autoResumeAt(f.a.book.state), null);
+    assert.equal(j.done, '0');
+    assert.match(j.message, /连续 3 笔 REJECT.*暂停自动重试/);
+    assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.tif, o.qty, o.filled]), Array(3).fill(['ASTER', 'SELL', 'POC', '5', '0']));
+  }
+  f.a.book.update(s => { grantAutoResume(s.job!); s.job!.status = 'running'; });
+  await executePairBatch(f.a.runtime);
+  assert.equal(f.a.book.state.job!.unknownRejects?.count, 1);
+  assert.ok(f.a.book.state.job!.autoResume);
+});
+
+test('首腿成交、撤单或已识别拒单中断连续计数，IOC 拒单保留残腿恢复', async t => {
+  for (const kind of ['成交', '撤单', '明确拒单', '触价']) {
+    const f = fixture(t, magma);
+    f.generic('B', true);
+    f.a.book.update(s => { s.job!.unknownRejects = { done: '0', count: 2 }; });
+    f.flags.fill = o => kind === '成交' && o.tif === 'POC' ? o.qty : '0';
+    f.flags.onPlace = o => {
+      if (o.tif === 'IOC') o.status = 'REJECT';
+      else if (kind === '明确拒单') Object.assign(o, { status: 'REJECT', rejection: '保证金不足' });
+      else if (kind === '触价') Object.assign(o, { status: 'REJECT', makerZero: 'touch' });
+    };
+    await executePairBatch(f.a.runtime);
+    const j = f.a.book.state.job!;
+    assert.equal(j.unknownRejects, undefined, j.message);
+    assert.ok(j.autoResume, j.message);
+    if (kind === '成交') {
+      assert.equal(f.orders.length, 2);
+      assert.equal(j.status, 'review');
+      assert.ok(j.genericRepair?.first);
+    }
+  }
+});
+
 test('Lighter 明确额度拒绝后单批和分批均停发，重启不重挂', async t => {
   for (const closing of [false, true]) for (const kind of ['REJECT', 'FAIL', 'sync'] as const) {
     const f = fixture(t, lighterPair);

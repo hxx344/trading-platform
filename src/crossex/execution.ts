@@ -4,6 +4,7 @@ import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderReje
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
+import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
 import type { MarketFeed } from './market.ts';
@@ -149,6 +150,7 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
   job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  if (DUAL_FOK_FIRST.test(order.text)) recordFirstLegResult(job, order);
   job.updatedAt = now;
   const isBalanceReduce = BALANCE_REDUCE.test(order.text);
   const isBalanceHedge = BALANCE_HEDGE.test(order.text);
@@ -349,7 +351,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
     if (s.job!.status === 'review') {
-      transition(s, postMatchedStatus(s.job!, s.owned), '两腿与委托已核实，未追加委托', now());
+      transition(s, postMatchedStatus(s.job!, s.owned), rejectPause(s.job!) ?? '两腿与委托已核实，未追加委托', now());
     }
   };
 }
@@ -1280,7 +1282,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
           delete current.openRetry;
           transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
         } else if (current.status !== 'running') {
-          transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
+          transition(s, current.status, rejectPause(current) ?? '余单与两腿已核实，不再追加委托', now());
         } else if (runtime.stopping() || runtime.killFence?.() !== fence || current.stopRequested) {
           const stopped = Boolean(current.stopRequested);
           transition(s, stopped ? 'stopped' : 'paused',

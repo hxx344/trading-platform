@@ -132,6 +132,21 @@ const status = (f: Fixture, value: string) => async () => (await f.job()).status
 const net = (f: Fixture) => new D(f.a.positions.GATE).plus(f.a.positions.BINANCE).toFixed();
 const texts = (f: Fixture, prefix: string) => f.orders.filter(o => o.text.startsWith(prefix));
 
+test('双 FOK 的未知首腿拒单只允许连续三笔，不能随自动核仓重置', async t => {
+  const f = await fixture(t);
+  f.flags.place = () => '0';
+  f.flags.onPlaced = o => { o.status = 'REJECT'; };
+  await f.start();
+  await f.run(60);
+  const job = await f.job();
+  assert.equal(f.sent, 3, job.message);
+  assert.equal(job.status, 'paused');
+  assert.match(job.message, /连续 3 笔 REJECT/);
+  assert.equal(job.autoResume, undefined);
+  assert.equal(job.nextAt, null);
+  assert.equal(net(f), '0');
+});
+
 test('分批开仓对冲被拒后自动补齐缺失腿并续跑到完成，无需人工命令', async t => {
   const f = await fixture(t);
   let refused = 0;

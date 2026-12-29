@@ -32,6 +32,7 @@ const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
 export function grantAutoResume(job: Job) {
+  delete job.unknownRejects;
   if (job.chaseCount !== undefined) job.chaseCount = 0;
   if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil,
     ...(!isLegacyExecution(job.plan) && { generic: true as const }) };

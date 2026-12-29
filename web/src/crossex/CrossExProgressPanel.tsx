@@ -17,7 +17,7 @@ import {
   inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, spreadTerms, summary, VENUE,
   editScope, genericResidualRule, jobRecovery, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
-import { OrderRows } from './CrossExOrderRows.tsx';
+import { OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
 import { routineMaker, taskMessage, taskQuantity } from './crossex-display.ts';
@@ -83,6 +83,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const [detail, setDetail] = useState<'order' | 'plan' | 'log' | null>(null);
   const routine = routineMaker(job, state, vm.unavailable || vm.stopBusy, vm.now);
   const message = taskMessage(job, routine);
+  const last = job.lastOrders[0];
   const conflict = state.pendingConflict || state.iocConflict;
   const unit = sizeLabel(baseCoinOf(pair.legA.symbol) ?? '标的单位');
   const pendingUnit = pending?.symbol ? sizeLabel(baseCoinOf(pending.symbol) ?? '标的单位') : unit;
@@ -179,6 +180,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
     </div>
     <div className="panel-body">
       {message && <p className={review ? 'err' : 'cx-job-message'} role="status">{message}</p>}
+      {last && (last.status === 'REJECT' || last.status === 'FAIL') && <p className="cx-last-rejection">
+        上笔委托 · {VENUE[last.venue]} {last.status} · {rejectionNote(last)}
+      </p>}
       {draft && <form className="cx-ticket-form" aria-label="修改暂停任务" onSubmit={e => {
         e.preventDefault();
         if (!locked && editable) void vm.savePlan(draft);

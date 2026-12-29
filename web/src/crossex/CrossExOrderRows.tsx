@@ -8,6 +8,11 @@ import { formatFee, formatFeeSummary, sizeLabel, VENUE } from './crossex-form.ts
 
 const SIDE_LABEL = { BUY: '买', SELL: '卖' } as const;
 
+export function rejectionNote(o: Order) {
+  const note = [o.rejection, o.rejectionReason, o.rejectionCode && '代码：' + o.rejectionCode].filter(Boolean).join(' · ');
+  return note || (o.status === 'REJECT' || o.status === 'FAIL' ? '未记录拒单原因' : '');
+}
+
 export function HistoryMetric({ name, value, note, tone }: { name: string; value: ReactNode; note?: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
   return <div className="cx-metric">
     <span>{name}</span>
@@ -38,11 +43,11 @@ export function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<st
       const resolved = fees?.get(key) ?? fees?.get(o.id);
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       const market = isMarketOrder(o);
-      const note = [o.rejection, o.rejectionCode ? '代码：' + o.rejectionCode : ''].filter(Boolean).join(' · ');
+      const note = rejectionNote(o);
       const rebTag = isRebalanceOrderText(o.text) ? ' · 调仓' : '';
       return <tr key={key}>
         <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}{o.symbol && <small className="cx-cell-note">{o.symbol}</small>}</td><td>{SIDE_LABEL[o.side]}{o.reduceOnly ? ' · 只减' : ''}{market ? ' · 市价' : o.tif && ' · ' + o.tif}{rebTag}</td>
-        <td>{o.qty} / {o.filled} {o.symbol ? sizeLabel(baseCoinOf(o.symbol) ?? '标的单位') : '股'}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
+        <td>{o.qty} / {o.filled} {o.symbol ? sizeLabel(baseCoinOf(o.symbol) ?? '标的单位') : '股'}</td><td>{market ? '市价' : (o.price || '—')} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}{note ? <small className="cx-cell-note cx-rejection-note">{note}</small> : null}</td><td>{o.id} / {o.text}</td>
       </tr>;
     })}</tbody>
   </table></div>;

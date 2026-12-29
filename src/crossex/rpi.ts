@@ -5,6 +5,7 @@ import {
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
+import { recordFirstLegResult } from './entry-rejects.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
@@ -181,6 +182,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
     job.message = message ?? (isMarketOrder(order) ? '市价对冲' : 'IOC') + ' 已核实，继续核对 Gate 成交';
   }
   job.lastOrders = pushLastOrder(job.lastOrders, order);
+  if (maker) recordFirstLegResult(job, order);
   clearIntent(s, slot);
 }
 

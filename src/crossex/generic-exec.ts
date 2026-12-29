@@ -2,6 +2,7 @@
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { validAsterQuote } from './aster-rules.ts';
+import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
@@ -396,6 +397,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
   job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  if (isGenericFirstText(order.text)) recordFirstLegResult(job, order);
   if (filled.isZero()) pauseLighterLimit(job, order.rejectionCode);
   job.updatedAt = now;
 }
@@ -1306,6 +1308,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         else if (reprice && nextStatus === 'paused' && (s.job!.chaseCount ?? 0) > MAX_GENERIC_REPRICES) {
           s.job!.message = '连续追价已达上限，请复核';
         }
+        if (nextStatus === 'paused') s.job!.message = rejectPause(s.job!) ?? s.job!.message;
         const at = now();
         let delay = reprice ? GENERIC_REPOST_MS : job.plan.intervalSec * 1000;
         if (reprice && normalCancel && receipts?.acceptedAt !== undefined && receipts.live() && hasContinuousReprice(s.job!)) {
@@ -1954,6 +1957,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
             ? `已核清委托 ${order.id}（成交 ${order.filled}），任务已停止`
             : `已核清委托 ${order.id}（成交 ${order.filled}），请核对两腿持仓后决定继续或对齐`)
           : `已核清委托 ${order.id}（成交 ${order.filled}），当前存在残腿，请对齐或平仓`;
+      if (s.job!.status === 'paused') s.job!.message = rejectPause(s.job!) ?? s.job!.message;
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
     });
@@ -1981,6 +1985,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
         : isMatched
           ? (keepStopped ? '实仓与账本一致，任务已停止' : '实仓与账本一致，已解除待核状态')
           : '实仓与账本一致，但存在残腿，请对齐或平仓';
+      if (s.job.status === 'paused') s.job.message = rejectPause(s.job) ?? s.job.message;
       s.job.nextAt = null;
       s.job.updatedAt = now();
     }

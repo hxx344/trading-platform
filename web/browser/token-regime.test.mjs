@@ -1105,4 +1105,144 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `Alpha 场景零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `Alpha 场景零控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });
+
+  test('Alpha 失败路径与交互：503/断网/resuming 保留筛选与展开行、非法自定义区间、429/403 与刷新同步页头 KPI', async t => {
+    const { page } = await startTokenRegimePage(t, viewport);
+    const alphaPanel = page.locator('.token-regime-alpha-panel');
+    const alphaKpiVal = page.locator('.token-regime-kpi', { hasText: 'Alpha 45–90d 高控盘' }).locator('.token-regime-kpi-val');
+    const refreshBtn = alphaPanel.locator('button.token-regime-alpha-refresh-btn');
+    const lostAlpha = alphaPanel.getByRole('alert').filter({ hasText: /Alpha 追踪失联.*上次快照 \d\d-\d\d \d\d:\d\d/ });
+
+    await alphaPanel.locator('tbody tr', { hasText: 'BTW' }).first().waitFor();
+    assert.equal((await alphaKpiVal.innerText()).trim(), '2');
+
+    // (a) 选定筛选 + 展开行明细：验证 resuming、503、断网与恢复全过程保留快照、筛选与已展开行
+    const watchTab = alphaPanel.getByRole('button', { name: /观察待过考/ });
+    const searchInput = alphaPanel.getByLabel('搜索 Alpha 币种');
+    await watchTab.click();
+    await searchInput.fill('BARE');
+    const bareRow = alphaPanel.locator('tbody tr', { hasText: 'BARE' }).first();
+    await bareRow.waitFor();
+    await bareRow.getByRole('button', { name: /明细/ }).click();
+    const drawerWarning = alphaPanel.getByText(/T2 纯裸 EOA 假锁警示/);
+    await drawerWarning.waitFor();
+
+    // visibilitychange resuming 静默核对：不弹错、不折叠已展开行、核对期间禁用刷新
+    await hidden(page, true);
+    const alphaResume = await nextRequest(page, '**/api/token-regime/alpha-control');
+    await hidden(page, false);
+    const alphaRead = await alphaResume.taken;
+    assert.ok(await refreshBtn.isDisabled());
+    assert.equal(await lostAlpha.count(), 0);
+    assert.equal(await alphaPanel.getByText(/正在核对 Alpha 快照/).count(), 0);
+    assert.ok(await drawerWarning.isVisible());
+    assert.equal(await watchTab.getAttribute('aria-pressed'), 'true');
+    assert.equal(await searchInput.inputValue(), 'BARE');
+    await alphaRead.fallback();
+    await alphaPanel.locator('button.token-regime-alpha-refresh-btn:not([disabled])').waitFor();
+    assert.ok(await drawerWarning.isVisible());
+
+    // 503 降级：保留缓存快照、当前筛选与已展开行，展示重试 Callout 并禁用刷新；点击重读恢复
+    await page.route('**/api/token-regime/alpha-control', route => json(route, { message: 'Alpha 快照服务暂时不可用' }, 503), { times: 1 });
+    await hidden(page, true);
+    await hidden(page, false);
+    await lostAlpha.waitFor();
+    assert.ok(await refreshBtn.isDisabled());
+    assert.ok(await bareRow.isVisible());
+    assert.ok(await drawerWarning.isVisible());
+    assert.equal(await watchTab.getAttribute('aria-pressed'), 'true');
+    assert.equal(await searchInput.inputValue(), 'BARE');
+    await alphaPanel.getByRole('button', { name: '重读 Alpha 快照' }).click();
+    await lostAlpha.waitFor({ state: 'hidden' });
+    await alphaPanel.locator('button.token-regime-alpha-refresh-btn:not([disabled])').waitFor();
+    assert.ok(await drawerWarning.isVisible());
+
+    // 断网降级：展示网络离线提示、保留缓存快照与展开行，联网后自动恢复不折叠
+    await page.context().setOffline(true);
+    await lostAlpha.filter({ hasText: '网络离线' }).waitFor();
+    assert.ok(await refreshBtn.isDisabled());
+    assert.ok(await drawerWarning.isVisible());
+    assert.equal(await searchInput.inputValue(), 'BARE');
+    await page.context().setOffline(false);
+    await lostAlpha.waitFor({ state: 'hidden' });
+    await alphaPanel.locator('button.token-regime-alpha-refresh-btn:not([disabled])').waitFor();
+    assert.ok(await drawerWarning.isVisible());
+
+    // (b) 自定义天数 min > max 展示非法区间提示，恢复预设后清除提示
+    await searchInput.fill('');
+    await alphaPanel.getByRole('button', { name: /高控盘候选/ }).click();
+    await alphaPanel.getByLabel('自定义最小上线天数').fill('100');
+    await alphaPanel.getByLabel('自定义最大上线天数').fill('40');
+    const rangeErr = alphaPanel.getByText(/自定义上线天数范围无效/);
+    await rangeErr.waitFor();
+    await alphaPanel.getByRole('button', { name: '高控盘候选 (0)' }).waitFor();
+    await alphaPanel.getByRole('button', { name: '45–90天 (默认)' }).click();
+    await rangeErr.waitFor({ state: 'hidden' });
+    await alphaPanel.getByRole('button', { name: '高控盘候选 (2)' }).waitFor();
+
+    // (c1) POST /api/token-regime/alpha-control/refresh 返回 429 冷却提示
+    await page.route(
+      '**/api/token-regime/alpha-control/refresh',
+      route => json(route, { code: 'cooldown', message: 'Alpha 刷新冷却中，请 24 秒后再试' }, 429),
+      { times: 1 },
+    );
+    await refreshBtn.click();
+    await alphaPanel.getByText(/Alpha 刷新冷却中，请 24 秒后再试/).waitFor();
+
+    // (c2) 手动刷新成功返回新候选计数（3）：页头 KPI 立即同步且触发 state 重读
+    const baselineAlpha = await page.evaluate(async () => {
+      const res = await fetch('/api/token-regime/alpha-control', { credentials: 'same-origin' });
+      return res.json();
+    });
+    const extraCandidate = {
+      ...baselineAlpha.items.find(item => item.symbol === 'BTW'),
+      alphaKey: 'bsc:0xcccc45b0ee1ee319a660a5e3d604ca0ffa35cccc',
+      alphaId: 'ALPHA_999',
+      symbol: 'NEWCAND',
+      name: 'New Candidate Alpha',
+      contractAddress: '0xcccc45b0ee1ee319a660a5e3d604ca0ffa35cccc',
+      contractShort: '0xcccc…cccc',
+    };
+    const refreshedAlphaState = {
+      ...baselineAlpha,
+      generatedAt: baselineAlpha.generatedAt + 60_000,
+      counts: {
+        ...baselineAlpha.counts,
+        total: baselineAlpha.counts.total + 1,
+        inDefaultWindow: baselineAlpha.counts.inDefaultWindow + 1,
+        candidate: baselineAlpha.counts.candidate + 1,
+        candidateInDefaultWindow: baselineAlpha.counts.candidateInDefaultWindow + 1,
+      },
+      items: [extraCandidate, ...baselineAlpha.items],
+    };
+    const stateReloadPromise = page.waitForResponse(
+      res => new URL(res.url()).pathname === '/api/token-regime/state',
+    );
+    await page.route(
+      '**/api/token-regime/alpha-control/refresh',
+      route => json(route, {
+        refreshed: true,
+        cooldownRemainingMs: 0,
+        targetAlphaKey: null,
+        state: refreshedAlphaState,
+      }, 200),
+      { times: 1 },
+    );
+    await refreshBtn.click();
+    await alphaPanel.getByText('已触发 Alpha 发现与深扫批次刷新。').waitFor();
+    await alphaPanel.getByRole('button', { name: '高控盘候选 (3)' }).waitFor();
+    await stateReloadPromise;
+    assert.equal((await alphaKpiVal.innerText()).trim(), '3', '刷新返回新候选数后页头 KPI 须立即同步为 3');
+
+    // (c3) POST /api/token-regime/alpha-control/refresh 返回 403 read_only：展示提示并切入只读禁用态
+    await page.route(
+      '**/api/token-regime/alpha-control/refresh',
+      route => json(route, { code: 'read_only', message: '币种阶段研判接口暂不对只读令牌开放' }, 403),
+      { times: 1 },
+    );
+    await refreshBtn.click();
+    await alphaPanel.getByText(/当前为只读令牌访问，Alpha 手动刷新与写操作已禁用/).waitFor();
+    await alphaPanel.getByText('只读投影').waitFor();
+    assert.equal(await refreshBtn.count(), 0);
+  });
 });

@@ -47,6 +47,7 @@ interface Props {
   parentStorageAvailable: boolean;
   onSelectToken: (tokenId: string) => void;
   onVerifiedQuickAdd: (row: AlphaControlRecord) => void;
+  onAlphaMutated?: () => void;
   onExpired: () => void;
 }
 
@@ -86,6 +87,7 @@ export function TokenRegimeAlphaControlPanel({
   parentStorageAvailable,
   onSelectToken,
   onVerifiedQuickAdd,
+  onAlphaMutated,
   onExpired,
 }: Props) {
   const [panelOpen, setPanelOpen] = useState(true);
@@ -165,8 +167,10 @@ export function TokenRegimeAlphaControlPanel({
       if (ctrl.signal.aborted || !mountedRef.current) return;
       if (res.state) {
         resource.commit(parseAlphaControlState(res.state));
+        onAlphaMutated?.();
       } else {
         void resource.refresh();
+        if (res.refreshed) onAlphaMutated?.();
       }
       if (!res.refreshed && res.cooldownRemainingMs > 0) {
         const sec = Math.max(1, Math.ceil(res.cooldownRemainingMs / 1000));
@@ -190,6 +194,10 @@ export function TokenRegimeAlphaControlPanel({
         setRefreshNote({ tone: 'error', text: '当前为只读令牌访问，Alpha 手动刷新与写操作已禁用。' });
         return;
       }
+      if (error instanceof ApiError && error.status === 429) {
+        setRefreshNote({ tone: 'error', text: error.message || 'Alpha 刷新冷却中，请稍后再试。' });
+        return;
+      }
       setRefreshNote({ tone: 'error', text: error instanceof Error ? error.message : 'Alpha 手动刷新失败' });
     } finally {
       if (abortRef.current === ctrl) {
@@ -198,7 +206,7 @@ export function TokenRegimeAlphaControlPanel({
         if (mountedRef.current) setRefreshingTarget(null);
       }
     }
-  }, [alphaStale, effectiveSamplingEnabled, readOnlyProjection, refreshIds, resource, onExpired]);
+  }, [alphaStale, effectiveSamplingEnabled, readOnlyProjection, refreshIds, resource, onAlphaMutated, onExpired]);
 
   const degradedSources = useMemo(
     () => (data?.sources ?? []).filter(s => s.degraded || !s.ok),

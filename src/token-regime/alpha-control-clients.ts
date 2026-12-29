@@ -84,6 +84,9 @@ export interface AlphaDiscoveryBatchResult {
   upbitKrwMetaByBase: Map<string, { market: string; warning: boolean }>;
   alphaListOk: boolean;
   bnSpotOk: boolean;
+  bitgetOk?: boolean;
+  bithumbOk?: boolean;
+  upbitOk?: boolean;
   sources: SourceHealthItem[];
 }
 
@@ -695,6 +698,9 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
     let alphaListOk = false;
     let bnSpotPriceByBase = new Map<string, { priceUsd: number; quoteVolume24hUsd: number }>();
     let bnSpotOk = false;
+    let bitgetOk = false;
+    let bithumbOk = false;
+    let upbitOk = false;
     let bnMonitoringAssets = new Set<string>();
     let bnTagsByBase = new Map<string, string[]>();
     const bitgetPerpsByBase = new Map<string, AlphaBitgetPerpRow>();
@@ -916,6 +922,9 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
               data?: Array<{ symbol?: string; fundingRate?: string; fundingRateInterval?: string }>;
             }>('https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=USDT-FUTURES', {}, defaultTimeoutMs, signal).catch(() => null),
           ]);
+          if (tickersResp?.code !== undefined && tickersResp.code !== '00000') {
+            throw new Error(`Bitget 永续返回状态 ${tickersResp.code}`);
+          }
           const fundBySym = new Map<string, { rate: number | null; intervalHours: number }>();
           for (const f of Array.isArray(fundResp?.data) ? fundResp.data : []) {
             if (!f?.symbol) continue;
@@ -952,6 +961,7 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
               fundingRate8h,
             });
           }
+          bitgetOk = true;
           recordSource('bitget_perp', true, `${bitgetPerpsByBase.size} 个 USDT 永续`);
         } catch (error) {
           if (signal?.aborted) return;
@@ -979,19 +989,21 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
           }
           const usdtObj = isRecord(data.USDT) ? data.USDT : null;
           bithumbUsdtKrw = parsePositiveNum(usdtObj?.closing_price);
-          if (bithumbUsdtKrw !== null) {
-            for (const [k, v] of Object.entries(data)) {
-              if (k === 'date' || k === 'USDT' || !isRecord(v)) continue;
-              const base = k.trim().toUpperCase();
-              const closeKrw = parsePositiveNum(v.closing_price);
-              const volKrw = parseNonNegNum(v.acc_trade_value_24H);
-              if (volKrw === null && closeKrw === null) continue;
-              bithumbKrwByBase.set(base, {
-                priceUsd: closeKrw !== null ? closeKrw / bithumbUsdtKrw : null,
-                volume24hUsd: volKrw !== null ? volKrw / bithumbUsdtKrw : 0,
-              });
-            }
+          if (bithumbUsdtKrw === null) {
+            throw new Error('Bithumb 缺少有效 USDT/KRW 汇率');
           }
+          for (const [k, v] of Object.entries(data)) {
+            if (k === 'date' || k === 'USDT' || !isRecord(v)) continue;
+            const base = k.trim().toUpperCase();
+            const closeKrw = parsePositiveNum(v.closing_price);
+            const volKrw = parseNonNegNum(v.acc_trade_value_24H);
+            if (volKrw === null && closeKrw === null) continue;
+            bithumbKrwByBase.set(base, {
+              priceUsd: closeKrw !== null ? closeKrw / bithumbUsdtKrw : null,
+              volume24hUsd: volKrw !== null ? volKrw / bithumbUsdtKrw : 0,
+            });
+          }
+          bithumbOk = true;
           recordSource('bithumb_krw', true, `${bithumbKrwByBase.size} 个 KRW 现货`);
         } catch (error) {
           if (signal?.aborted) return;
@@ -1022,6 +1034,7 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
               warning: Boolean(row.market_event?.warning),
             });
           }
+          upbitOk = true;
           recordSource('upbit_krw', true, `${upbitKrwMetaByBase.size} 个 KRW 市场`);
         } catch (error) {
           if (signal?.aborted) return;
@@ -1042,6 +1055,9 @@ export function createAlphaControlClients(options: AlphaControlClientOptions = {
       upbitKrwMetaByBase,
       alphaListOk,
       bnSpotOk,
+      bitgetOk,
+      bithumbOk,
+      upbitOk,
       sources: getSourceStatuses(),
     };
   }
@@ -1602,6 +1618,9 @@ export function createSilentAlphaControlClients(): AlphaControlClients {
         upbitKrwMetaByBase: new Map(),
         alphaListOk: false,
         bnSpotOk: false,
+        bitgetOk: false,
+        bithumbOk: false,
+        upbitOk: false,
         sources: [],
       };
     },

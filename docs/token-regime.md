@@ -1,6 +1,6 @@
 # 币种阶段与见顶见底研判（`tokenRegime`）
 
-## Binance Alpha 45–90 天高控盘追踪（2026-12-29，R2，回滚版本 `v0.411.2`）
+## Binance Alpha 45–90 天高控盘追踪（2026-12-29，R2，回滚版本 `v0.412.2`）
 
 - **用户可见行为**：在 `#/token-regime`「区域一 · 全市场初筛雷达」与「区域二 · 深度观察池总览」之间新增「**Alpha 高控盘猎手（45–90 天新币）**」板块。默认聚焦上线 `45–90 天` 黄金洗盘窗（支持一键切换 `30–120天`/`0–45天`/`90–180天`/`全部追踪` 及自定义最小/最大天数，筛选条件经 `tp.filters.tokenAlphaControl.v1` 本地记忆），提供「高控盘候选」「观察待过考」「排雷淘汰」「全部」三栏带计数页签、永续窗口/仅 Pre-TGE/搜索过滤、8 列四桶控盘宽表与行内「明细」展开（完整支持/冲突/排雷人话证据 + Top 持有者四桶短地址 + 隐藏韩所冷仓/跨链桥假象/T2 裸 EOA 警示）。点击「`+ 核验加入观察池`」将 ETH/BSC/Base 的 Alpha 官方合约安全预填至观察池表单并跳过 DexScreener 模糊搜索（非支持链自动清空 EVM 合约字段并以纯衍生品模式预填），保留人工最终点击确认；区域四告警面板新增默认关闭的「Alpha 新币（45–90d）首次入高控盘候选提醒（24h 冷却）」开关；页头 KPI 兼容显示 `alphaCandidate45_90Count`。
 - **四桶控盘穿透与确定性排雷口径**：
@@ -11,7 +11,7 @@
 - **影响面与接口**：
   - 后端：`src/token-regime/alpha-control-{rules,clients,scanner}.ts`、`store.ts`（仅只加不改新增 `alpha_control_snapshots` / `alpha_control_meta` 两张独立表）、`alerts.ts`（`alphaControlCandidateEnabled` 默认 `false`、24h 同币冷却，标题命中既有 `token-regime-progress` 路由、零改 `feishu-alerts.ts`）、`feed.ts`（L089 `writeEpoch` 联动与静默零外网测试替身）、`http.ts`（`GET /api/token-regime/alpha-control` 与会话专用 `POST /api/token-regime/alpha-control/refresh`）、`read-view.ts`、`read-token.ts` 与 `read-projections.ts`（`public` 只读令牌短地址投影，0 共享别名表污染）；
   - 前端：`web/src/token-regime/{TokenRegimeAlphaControlPanel,TokenRegimePage,TokenRegimeHeader,TokenRegimeWatchlistPanel,TokenRegimeAlertsPanel}.tsx`、`token-regime-form.ts`、`token-regime.css` 与 `web/src/use-live-resource.ts`。
-- **失败降级与回滚版本**：SQLite 异常降级内存只读态；全局采样暂停时中止在途请求并保留已落盘快照；单公开源 429/451/超时独立冷却且不影响现有雷达/观察池；只读令牌脱敏投影下隐藏/禁用写按钮；标签页切回 `resuming` 保留筛选与展开行静默核对，失联显示上次快照时间。回滚基线 **`v0.411.2`**，无需数据库迁移或配置清理（旧版忽略新增表与 `alert_config` 新增键）。
+- **失败降级与回滚版本**：SQLite 异常降级内存只读态；全局采样暂停时中止在途请求并保留已落盘快照；单公开源 429/451/超时独立冷却且不影响现有雷达/观察池；只读令牌脱敏投影下隐藏/禁用写按钮；标签页切回 `resuming` 保留筛选与展开行静默核对，失联显示上次快照时间。回滚基线 **`v0.412.2`**，无需数据库迁移或配置清理（旧版忽略新增表与 `alert_config` 新增键）。
 
 ## 资金费率跨期（2026-12-28，R2）
 

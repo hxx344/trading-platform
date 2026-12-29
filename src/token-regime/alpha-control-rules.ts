@@ -1214,7 +1214,8 @@ export function analyzeDailyWashoutAndGraveyard(
   }
 
   const last = valid[valid.length - 1]!;
-  const last180 = valid.slice(-180);
+  // 与 cleanMaxPumpX / closeMaxPumpX 一致：剔除首日上线开盘瞬间下插针，防 45–90 天新币被误杀为 T6
+  const last180 = valid.slice(1).slice(-180);
   const low180d = Math.min(...last180.map(k => k.low));
   const last30 = valid.slice(-30);
   const low30d = Math.min(...last30.map(k => k.low));
@@ -1394,13 +1395,25 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
     pushEv('veto-t3-krw-cex', 'krw', 'veto', `[韩所/托管·排雷] ${t3Reasons.join('；')}。`);
   }
 
-  // 6. T1_NO_EXIT_OR_DEAD：无永续且死水盘 / 极薄流动性 / 刷量假池
+  // 6. T1_NO_EXIT_OR_DEAD：无永续且死水盘 / 极薄流动性 / 刷量假池（缺 DEX 换手口径时以 Alpha 24h 换手/流动性兜底）
+  const dexWashHit = input.dexTurnoverToLiq24h !== null && input.dexTurnoverToLiq24h >= 30;
+  const alphaTurnoverToLiq24h = input.dexTurnoverToLiq24h === null
+    && input.alphaLiquidityUsd !== null
+    && Number.isFinite(input.alphaLiquidityUsd)
+    && input.alphaLiquidityUsd > 0
+    && input.alphaVolume24hUsd !== null
+    && Number.isFinite(input.alphaVolume24hUsd)
+    ? input.alphaVolume24hUsd / input.alphaLiquidityUsd
+    : null;
+  const alphaWashHit = alphaTurnoverToLiq24h !== null && alphaTurnoverToLiq24h >= 30;
+
   if (
     perp.perpVenues.length === 0
     && (
       input.totalVol24hUsd < 250_000
       || ((input.dexLiquidityUsd ?? 0) < 50_000 && (input.alphaLiquidityUsd ?? 0) < 100_000)
-      || (input.dexTurnoverToLiq24h !== null && input.dexTurnoverToLiq24h >= 30)
+      || dexWashHit
+      || alphaWashHit
     )
   ) {
     vetoCodes.push('T1_NO_EXIT_OR_DEAD');
@@ -1411,8 +1424,10 @@ export function evaluateAlphaControlToken(input: EvaluateAlphaControlInput): Alp
         `DEX 深度 ${fmtUsdCompact(input.dexLiquidityUsd)} / Alpha 流动性 ${fmtUsdCompact(input.alphaLiquidityUsd)} 过薄`,
       );
     }
-    if (input.dexTurnoverToLiq24h !== null && input.dexTurnoverToLiq24h >= 30) {
-      reasonParts.push(`DEX 24h 换手/深度高达 ${input.dexTurnoverToLiq24h.toFixed(1)}x（疑似刷量假池）`);
+    if (dexWashHit) {
+      reasonParts.push(`DEX 24h 换手/深度高达 ${input.dexTurnoverToLiq24h!.toFixed(1)}x（疑似刷量假池）`);
+    } else if (alphaWashHit) {
+      reasonParts.push(`Alpha 24h 换手/流动性高达 ${alphaTurnoverToLiq24h!.toFixed(1)}x（疑似刷量假池）`);
     }
     pushEv('veto-t1-dead', 'perp', 'veto', `[流动性·排雷] ${reasonParts.join('，')}，存在无对手盘砸盘/死水陷阱。`);
   }

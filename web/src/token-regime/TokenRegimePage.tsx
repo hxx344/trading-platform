@@ -114,6 +114,23 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     onExpired,
   });
 
+  const handleAlphaMutated = useCallback(() => {
+    void stateRes.refresh();
+  }, [stateRes]);
+
+  const headerData = useMemo(() => {
+    if (!data || !alphaRes.data || alphaRes.status !== 'ready') return data;
+    const nextCount = alphaRes.data.counts.candidateInDefaultWindow;
+    if (data.kpis.alphaCandidate45_90Count === nextCount) return data;
+    if (alphaRes.data.generatedAt >= data.generatedAt) {
+      return {
+        ...data,
+        kpis: { ...data.kpis, alphaCandidate45_90Count: nextCount },
+      };
+    }
+    return data;
+  }, [data, alphaRes.data, alphaRes.status]);
+
   // 刷新控制
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
@@ -464,7 +481,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   return (
     <div className="token-regime-page">
       <TokenRegimeHeader
-        data={data}
+        data={headerData ?? data}
         alphaCandidateCount={alphaRes.data?.counts.candidateInDefaultWindow ?? null}
         stateStale={stateStale}
         resuming={!!stateRes.resuming}
@@ -491,6 +508,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         parentStorageAvailable={data.storageAvailable}
         onSelectToken={selectToken}
         onVerifiedQuickAdd={openQuickAddFromAlpha}
+        onAlphaMutated={handleAlphaMutated}
         onExpired={onExpired}
       />
 
@@ -501,7 +519,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         savingSampling={savingSampling}
         searchDisabled={searchDisabled}
         addFormOpen={addFormOpen}
-        onToggleAddForm={() => setAddFormOpen(v => { if (v) setAlphaVerifiedBanner(null); return !v; })}
+        onToggleAddForm={() => {
+          const nextOpen = !addFormOpen;
+          setAddFormOpen(nextOpen);
+          if (!nextOpen) setAlphaVerifiedBanner(null);
+        }}
         onCloseAddForm={() => { setAddFormOpen(false); setAlphaVerifiedBanner(null); setWatchNotice(null); }}
         watchDraft={watchDraft}
         onChangeWatchDraft={setWatchDraft}

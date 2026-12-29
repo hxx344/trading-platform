@@ -374,15 +374,37 @@ function buildPerpSummary(params: {
   };
 }
 
+function extractPrevBitgetPerp(prev: AlphaControlRecord | null, symbol: string): AlphaBitgetPerpRow | null {
+  if (!prev) return null;
+  const q = prev.perp.venueQuotes.find(v => v.venue.toLowerCase() === 'bitget');
+  if (!q) return null;
+  const interval = q.fundingIntervalHours !== null && q.fundingIntervalHours > 0 ? q.fundingIntervalHours : 8;
+  const oiCoin = q.oiUsd !== null && q.price !== null && q.price > 0 ? q.oiUsd / q.price : null;
+  return {
+    symbol: q.symbol,
+    base: symbol.trim().toUpperCase(),
+    priceUsd: q.price,
+    oiCoin,
+    oiUsd: q.oiUsd,
+    volume24hUsd: q.volume24hUsd,
+    fundingRateRaw: q.fundingRate8h !== null ? q.fundingRate8h * (interval / 8) : null,
+    fundingIntervalHours: interval,
+    fundingRate8h: q.fundingRate8h,
+  };
+}
+
 function buildKrwSummary(params: {
   symbol: string;
   refPrice: number | null;
   alphaVol24hUsd: number;
   dexVol24hUsd: number;
   totalPerpVol24hUsd: number;
+  upbitFresh: boolean;
+  bithumbFresh: boolean;
   upbitMeta: { market: string; warning: boolean } | null;
   upbitTicker: { priceUsd: number | null; volume24hUsd: number } | null;
   bithumbTicker: { priceUsd: number | null; volume24hUsd: number } | null;
+  prevKrw?: AlphaControlKrwSummary | null;
 }): { krw: AlphaControlKrwSummary; totalSpotVol24hUsd: number; totalVol24hUsd: number } {
   const venues: AlphaKrwVenueQuote[] = [];
   let krwSpotVol24hUsd = 0;
@@ -390,50 +412,88 @@ function buildKrwSummary(params: {
   let upbitWarning = false;
   let weightedPxNum = 0;
   let weightedPxDen = 0;
+  const prevKrw = params.prevKrw ?? null;
 
-  if (params.upbitMeta) {
-    const px = params.upbitTicker?.priceUsd ?? null;
-    const vol = params.upbitTicker?.volume24hUsd ?? 0;
-    const consistent = px === null || params.refPrice === null || isPriceConsistent(px, params.refPrice, 'krw_spot');
-    if (!consistent) {
-      krwCollisionIgnored = true;
-    } else {
-      if (params.upbitMeta.warning) upbitWarning = true;
-      if (vol > 0 || px !== null) {
+  if (params.upbitFresh) {
+    if (params.upbitMeta) {
+      const px = params.upbitTicker?.priceUsd ?? null;
+      const vol = params.upbitTicker?.volume24hUsd ?? 0;
+      const consistent = px === null || params.refPrice === null || isPriceConsistent(px, params.refPrice, 'krw_spot');
+      if (!consistent) {
+        krwCollisionIgnored = true;
+      } else {
+        if (params.upbitMeta.warning) upbitWarning = true;
+        if (vol > 0 || px !== null) {
+          krwSpotVol24hUsd += vol;
+          if (px !== null && vol > 0) {
+            weightedPxNum += px * vol;
+            weightedPxDen += vol;
+          }
+          venues.push({
+            venue: 'upbit',
+            priceUsd: px,
+            volume24hUsd: round2(vol),
+            warning: params.upbitMeta.warning,
+          });
+        }
+      }
+    }
+  } else if (prevKrw) {
+    const prevUpbit = prevKrw.venues.find(v => v.venue === 'upbit') ?? null;
+    if (prevKrw.upbitWarning || prevUpbit?.warning || params.upbitMeta?.warning) upbitWarning = true;
+    if (prevKrw.krwCollisionIgnored) krwCollisionIgnored = true;
+    if (prevUpbit) {
+      krwSpotVol24hUsd += prevUpbit.volume24hUsd;
+      if (prevUpbit.priceUsd !== null && prevUpbit.volume24hUsd > 0) {
+        weightedPxNum += prevUpbit.priceUsd * prevUpbit.volume24hUsd;
+        weightedPxDen += prevUpbit.volume24hUsd;
+      }
+      venues.push({
+        ...prevUpbit,
+        warning: prevUpbit.warning || Boolean(params.upbitMeta?.warning),
+      });
+    }
+  } else if (params.upbitMeta?.warning) {
+    upbitWarning = true;
+  }
+
+  if (params.bithumbFresh) {
+    if (params.bithumbTicker) {
+      const px = params.bithumbTicker.priceUsd;
+      const vol = params.bithumbTicker.volume24hUsd;
+      const consistent = px === null || params.refPrice === null || isPriceConsistent(px, params.refPrice, 'krw_spot');
+      if (!consistent) {
+        krwCollisionIgnored = true;
+      } else if (vol > 0 || px !== null) {
         krwSpotVol24hUsd += vol;
         if (px !== null && vol > 0) {
           weightedPxNum += px * vol;
           weightedPxDen += vol;
         }
         venues.push({
-          venue: 'upbit',
+          venue: 'bithumb',
           priceUsd: px,
           volume24hUsd: round2(vol),
-          warning: params.upbitMeta.warning,
+          warning: false,
         });
       }
     }
+  } else if (prevKrw) {
+    const prevBithumb = prevKrw.venues.find(v => v.venue === 'bithumb') ?? null;
+    if (prevKrw.krwCollisionIgnored) krwCollisionIgnored = true;
+    if (prevBithumb) {
+      krwSpotVol24hUsd += prevBithumb.volume24hUsd;
+      if (prevBithumb.priceUsd !== null && prevBithumb.volume24hUsd > 0) {
+        weightedPxNum += prevBithumb.priceUsd * prevBithumb.volume24hUsd;
+        weightedPxDen += prevBithumb.volume24hUsd;
+      }
+      venues.push({ ...prevBithumb });
+    }
   }
 
-  if (params.bithumbTicker) {
-    const px = params.bithumbTicker.priceUsd;
-    const vol = params.bithumbTicker.volume24hUsd;
-    const consistent = px === null || params.refPrice === null || isPriceConsistent(px, params.refPrice, 'krw_spot');
-    if (!consistent) {
-      krwCollisionIgnored = true;
-    } else if (vol > 0 || px !== null) {
-      krwSpotVol24hUsd += vol;
-      if (px !== null && vol > 0) {
-        weightedPxNum += px * vol;
-        weightedPxDen += vol;
-      }
-      venues.push({
-        venue: 'bithumb',
-        priceUsd: px,
-        volume24hUsd: round2(vol),
-        warning: false,
-      });
-    }
+  // 双源均未刷新且旧快照仅有汇总成交额（无分所明细）时，保留原汇总成交额不写零
+  if (!params.upbitFresh && !params.bithumbFresh && venues.length === 0 && prevKrw && prevKrw.krwSpotVol24hUsd > 0) {
+    krwSpotVol24hUsd = prevKrw.krwSpotVol24hUsd;
   }
 
   const totalSpotVol24hUsd = round2(params.alphaVol24hUsd + params.dexVol24hUsd + krwSpotVol24hUsd);
@@ -443,7 +503,7 @@ function buildKrwSummary(params: {
   const avgKrwPx = weightedPxDen > 0 ? weightedPxNum / weightedPxDen : null;
   const krwPremiumPct = avgKrwPx !== null && params.refPrice !== null && params.refPrice > 0
     ? round2(((avgKrwPx - params.refPrice) / params.refPrice) * 100)
-    : null;
+    : (!params.upbitFresh && !params.bithumbFresh ? (prevKrw?.krwPremiumPct ?? null) : null);
 
   return {
     krw: {
@@ -497,6 +557,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
 
   let cachedDiscovery: AlphaDiscoveryBatchResult | null = null;
   let cachedUpbitTickers = new Map<string, { priceUsd: number | null; volume24hUsd: number }>();
+  let cachedUpbitTickersOk = false;
   let trackedKeysOrder: string[] = [];
 
   let activeDiscoveryPromise: Promise<boolean> | null = null;
@@ -512,14 +573,45 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     return anySignal([parentSignal, stopController.signal, samplingAbortController.signal]);
   }
 
+  /** 按当前活跃追踪集约束读出快照，确保追踪轮替挤出前 80 或超 180 天后不漂移超过 maxTracked。 */
+  function selectActiveSnapshots(
+    rawSnapshots: readonly AlphaControlRecord[],
+    storedMeta: AlphaControlMetaRecord | null,
+    at: number,
+  ): AlphaControlRecord[] {
+    if (rawSnapshots.length === 0) return [];
+    if (trackedKeysOrder.length > 0) {
+      const trackedSet = new Set(trackedKeysOrder);
+      return rawSnapshots.filter(r => trackedSet.has(r.alphaKey));
+    }
+    let active: AlphaControlRecord[] = [...rawSnapshots];
+    if (storedMeta?.lastDiscoveryAt !== null && storedMeta?.lastDiscoveryAt !== undefined) {
+      const fromLatest = active.filter(r => r.updatedAt >= storedMeta.lastDiscoveryAt!);
+      if (fromLatest.length > 0) active = fromLatest;
+    }
+    if (active.length <= maxTracked) return active;
+    return active
+      .sort((a, b) => {
+        const inA = isInAlphaDefaultWindow(computeAlphaAgeDays(a.listingTime, at)) ? 1 : 0;
+        const inB = isInAlphaDefaultWindow(computeAlphaAgeDays(b.listingTime, at)) ? 1 : 0;
+        if (inA !== inB) return inB - inA;
+        if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+        const tgeDiff = (b.onlineTge ? 1 : 0) - (a.onlineTge ? 1 : 0);
+        if (tgeDiff !== 0) return tgeDiff;
+        return (b.totalVol24hUsd - a.totalVol24hUsd) || a.alphaKey.localeCompare(b.alphaKey);
+      })
+      .slice(0, maxTracked);
+  }
+
   function buildStateView(query: AlphaControlStateQuery = {}): AlphaControlStateView {
     const at = now();
     const storageStatus = store.status();
     const rawSnapshots = store.listAlphaControlSnapshots();
     const storedMeta = store.getAlphaControlMeta();
+    const activeSnapshots = selectActiveSnapshots(rawSnapshots, storedMeta, at);
     const linkage = getWatchedLinkage();
 
-    const liveRecords: AlphaControlRecord[] = rawSnapshots.map(rec => {
+    const liveRecords: AlphaControlRecord[] = activeSnapshots.map(rec => {
       const unlock = resolveWatchedLinkageForToken(rec, linkage, at);
       return reevaluateAlphaRecordWithLinkage(rec, at, unlock);
     });
@@ -685,17 +777,35 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
     const selected = [...p1, ...p2];
     trackedKeysOrder = selected.map(s => s.raw.alphaKey);
 
+    const bitgetOk = bulk.bitgetOk !== false;
+    const bithumbOk = bulk.bithumbOk !== false;
+    const upbitListOk = bulk.upbitOk !== false;
+
     // 3. 批量拉取命中追踪集合的 Upbit KRW 实时成交（仅 1 次批量 GET）
-    const upbitBases = [...new Set(selected.map(s => s.raw.symbol).filter(sym => bulk.upbitKrwMetaByBase.has(sym)))];
-    if (upbitBases.length > 0) {
-      try {
-        const fetchedUpbit = await clients.fetchUpbitTickers(upbitBases, bulk.bithumbUsdtKrw, effSignal);
-        if (fetchedUpbit.size > 0) cachedUpbitTickers = fetchedUpbit;
-      } catch (error) {
-        if (effSignal.aborted) return false;
-        log?.(`token-regime/alpha-control: Upbit 批量行情异常：${sanitizeTokenRegimeError(error)}`);
+    const upbitBases = upbitListOk
+      ? [...new Set(selected.map(s => s.raw.symbol).filter(sym => bulk.upbitKrwMetaByBase.has(sym)))]
+      : [];
+    let upbitTickersOk = upbitListOk;
+    if (upbitListOk) {
+      if (upbitBases.length > 0) {
+        try {
+          const fetchedUpbit = await clients.fetchUpbitTickers(upbitBases, bulk.bithumbUsdtKrw, effSignal);
+          const upbitCooling = (clients.getCooldownSnapshot().upbit_krw ?? 0) > now();
+          if (upbitCooling || fetchedUpbit.size === 0) {
+            upbitTickersOk = false;
+          } else {
+            cachedUpbitTickers = fetchedUpbit;
+          }
+        } catch (error) {
+          upbitTickersOk = false;
+          if (effSignal.aborted) return false;
+          log?.(`token-regime/alpha-control: Upbit 批量行情异常：${sanitizeTokenRegimeError(error)}`);
+        }
+      } else {
+        cachedUpbitTickers = new Map();
       }
     }
+    cachedUpbitTickersOk = upbitTickersOk;
 
     if (!canCommit(myEpoch, effSignal)) return false;
 
@@ -709,7 +819,9 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       const hasPriceMatchedBnSpot = bnSpot !== null
         && (raw.priceUsd === null || isPriceConsistent(bnSpot.priceUsd, raw.priceUsd, 'bn_spot'));
 
-      const bitgetPerp = bulk.bitgetPerpsByBase.get(raw.symbol) ?? null;
+      const bitgetPerp = bitgetOk
+        ? (bulk.bitgetPerpsByBase.get(raw.symbol) ?? null)
+        : extractPrevBitgetPerp(prev, raw.symbol);
       const perp = buildPerpSummary({
         symbol: raw.symbol,
         anchorPrice: raw.priceUsd,
@@ -731,9 +843,12 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         alphaVol24hUsd: raw.volume24hUsd ?? 0,
         dexVol24hUsd: prev?.dexVolume24hUsd ?? 0,
         totalPerpVol24hUsd: perp.totalPerpVol24hUsd,
-        upbitMeta: bulk.upbitKrwMetaByBase.get(raw.symbol) ?? null,
-        upbitTicker: cachedUpbitTickers.get(raw.symbol) ?? null,
-        bithumbTicker: bulk.bithumbKrwByBase.get(raw.symbol) ?? null,
+        upbitFresh: upbitListOk && upbitTickersOk,
+        bithumbFresh: bithumbOk,
+        upbitMeta: upbitListOk ? (bulk.upbitKrwMetaByBase.get(raw.symbol) ?? null) : null,
+        upbitTicker: upbitTickersOk ? (cachedUpbitTickers.get(raw.symbol) ?? null) : null,
+        bithumbTicker: bithumbOk ? (bulk.bithumbKrwByBase.get(raw.symbol) ?? null) : null,
+        prevKrw: prev?.krw ?? null,
       });
 
       const bnTags = bulk.bnTagsByBase.get(raw.symbol) ?? (bulk.bnMonitoringAssets.has(raw.symbol) ? ['Monitoring'] : []);
@@ -806,7 +921,7 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
         krw,
         cycle,
         unlockLinkage,
-        discoveredAt: at,
+        discoveredAt: prev?.discoveredAt ?? at,
         deepScannedAt: prev?.deepScannedAt ?? null,
       });
       updatedRecords.push(record);
@@ -834,9 +949,8 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       return hit ? [hit] : [];
     }
 
-    const trackedSet = trackedKeysOrder.length > 0 ? new Set(trackedKeysOrder) : null;
-    const candidates = snapshots.filter(rec => {
-      if (trackedSet && !trackedSet.has(rec.alphaKey)) return false;
+    const active = selectActiveSnapshots(snapshots, store.getAlphaControlMeta(), at);
+    const candidates = active.filter(rec => {
       // 不浪费深扫配额给早期已确定的 G1 币安现货或 Alpha 下线/禁卖币
       if (isEarlyDeterministicReject(rec)) return false;
       return rec.deepScannedAt === null || at - rec.deepScannedAt >= deepScanTtlMs;
@@ -876,7 +990,10 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
   ): Promise<AlphaControlRecord | null> {
     const tokenSignal = anySignal([effSignal], perTokenBudgetMs);
     const perpSnapshot = getPerpSnapshot();
-    const bitgetPerp = cachedDiscovery?.bitgetPerpsByBase.get(seed.symbol) ?? null;
+    const bitgetFresh = cachedDiscovery !== null && cachedDiscovery.bitgetOk !== false;
+    const bitgetPerp = bitgetFresh
+      ? (cachedDiscovery!.bitgetPerpsByBase.get(seed.symbol) ?? null)
+      : extractPrevBitgetPerp(seed, seed.symbol);
 
     // ① 先算一次永续窗口以确定是否 Window B 需要单飞补查 Binance OI
     let perp = buildPerpSummary({
@@ -1034,15 +1151,21 @@ export function createAlphaControlScanner(options: AlphaControlScannerOptions): 
       seed.priceUsd,
       ...perp.venueQuotes.map(v => v.price),
     ]);
+    const upbitListOk = cachedDiscovery !== null && cachedDiscovery.upbitOk !== false;
+    const upbitFresh = upbitListOk && cachedUpbitTickersOk;
+    const bithumbFresh = cachedDiscovery !== null && cachedDiscovery.bithumbOk !== false;
     const { krw, totalSpotVol24hUsd, totalVol24hUsd } = buildKrwSummary({
       symbol: seed.symbol,
       refPrice,
       alphaVol24hUsd: seed.alphaVolume24hUsd ?? 0,
       dexVol24hUsd: seed.dexVolume24hUsd ?? 0,
       totalPerpVol24hUsd: perp.totalPerpVol24hUsd,
-      upbitMeta: cachedDiscovery?.upbitKrwMetaByBase.get(seed.symbol) ?? null,
-      upbitTicker: cachedUpbitTickers.get(seed.symbol) ?? null,
-      bithumbTicker: cachedDiscovery?.bithumbKrwByBase.get(seed.symbol) ?? null,
+      upbitFresh,
+      bithumbFresh,
+      upbitMeta: upbitListOk ? (cachedDiscovery!.upbitKrwMetaByBase.get(seed.symbol) ?? null) : null,
+      upbitTicker: upbitFresh ? (cachedUpbitTickers.get(seed.symbol) ?? null) : null,
+      bithumbTicker: bithumbFresh ? (cachedDiscovery!.bithumbKrwByBase.get(seed.symbol) ?? null) : null,
+      prevKrw: seed.krw,
     });
 
     const { buckets, topHoldersPreview } = classifyAlphaHolderBuckets({

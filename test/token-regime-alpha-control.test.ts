@@ -1187,3 +1187,383 @@ test('SQLite 持久化：旧库无损升级、revision() 语义、7 天过期清
     store.close();
   });
 });
+
+test('回归 [P2]：首日低点插针不误杀 45–90 天洗盘新币为 T6，且无 DEX 换手时 Alpha 24h 换手/流动性>=30x 兜底触发 T1', () => {
+  // 1. 首日开盘下插针（low=0.0005）但第 2 日起在 0.02..0.045 平稳洗盘，收于 0.025（若未排除首日低点会被误算 50x 触发 T6）
+  const launchWickCandles: AlphaDailyCandle[] = [
+    { tsMs: NOW - 60 * DAY_MS, open: 0.04, high: 0.08, low: 0.0005, close: 0.04, quoteVolume: 20_000_000 },
+  ];
+  for (let i = 1; i <= 59; i++) {
+    const close = i < 20 ? 0.04 - (i * 0.0008) : 0.025;
+    launchWickCandles.push({
+      tsMs: NOW - (60 - i) * DAY_MS,
+      open: close,
+      high: close * 1.08,
+      low: Math.max(0.02, close * 0.92),
+      close,
+      quoteVolume: i > 45 ? 1_000_000 : 8_000_000,
+    });
+  }
+  const cycle = analyzeDailyWashoutAndGraveyard(launchWickCandles, 'Binance-Perp');
+  assert.ok(cycle !== null);
+  assert.ok(cycle.runupFrom180dLowX !== null && cycle.runupFrom180dLowX <= 1.3, `预期 <=1.3x，实际 ${cycle.runupFrom180dLowX}`);
+  assert.equal(cycle.isExtended180d, false);
+  assert.equal(cycle.isGraveyard, false);
+
+  const safeNewCoin = evaluateAlphaControlToken(makeBaseEvalInput({ symbol: 'NEWWASH', cycle }));
+  assert.equal(safeNewCoin.verdict, 'candidate');
+  assert.ok(!safeNewCoin.vetoCodes.includes('T6_100X_GRAVEYARD'));
+
+  // 2. T1 刷量假池在线兜底：无主流永续、dexTurnoverToLiq24h=null，Alpha 24h 换手/流动性 = 5.4M / 150K = 36.0x >= 30x
+  const alphaWash = evaluateAlphaControlToken(makeBaseEvalInput({
+    symbol: 'ALPHAWASH',
+    perp: defaultPerp({ windowStage: 'window_a_alpha_only', hasBinancePerp: false, perpVenues: [], totalOiUsd: 0, totalPerpVol24hUsd: 0 }),
+    dexLiquidityUsd: null,
+    dexVolume24hUsd: null,
+    dexTurnoverToLiq24h: null,
+    alphaLiquidityUsd: 150_000,
+    alphaVolume24hUsd: 5_400_000,
+    totalSpotVol24hUsd: 5_400_000,
+    totalVol24hUsd: 5_400_000,
+  }));
+  assert.equal(alphaWash.verdict, 'rejected');
+  assert.ok(alphaWash.vetoCodes.includes('T1_NO_EXIT_OR_DEAD'));
+  assert.ok(alphaWash.evidences.some(e => e.id === 'veto-t1-dead' && e.summary.includes('Alpha 24h 换手/流动性高达 36.0x')));
+
+  // 正常 Alpha 换手（<30x）不被 T1 误杀，仅因缺永续留在 watch
+  const alphaNormal = evaluateAlphaControlToken(makeBaseEvalInput({
+    symbol: 'ALPHANORM',
+    perp: defaultPerp({ windowStage: 'window_a_alpha_only', hasBinancePerp: false, perpVenues: [], totalOiUsd: 0, totalPerpVol24hUsd: 0 }),
+    dexLiquidityUsd: null,
+    dexVolume24hUsd: null,
+    dexTurnoverToLiq24h: null,
+    alphaLiquidityUsd: 400_000,
+    alphaVolume24hUsd: 800_000,
+    totalSpotVol24hUsd: 800_000,
+    totalVol24hUsd: 800_000,
+  }));
+  assert.equal(alphaNormal.verdict, 'watch');
+  assert.ok(!alphaNormal.vetoCodes.includes('T1_NO_EXIT_OR_DEAD'));
+});
+
+test('回归 [P1 & P3]：重启未跑 Discovery 直接深扫/单币刷新与单源冷却保留既有 KRW/Bitget 结论；轮替超 80 枚保持 discoveredAt 与 trackedCount<=80', async () => {
+  await withTempDir('alpha-p1-p3-regression', async (dir) => {
+    let clock = NOW;
+    const store = createTokenRegimeStore({ dir });
+
+    let failBitget = false;
+    let failBithumb = false;
+    let failUpbit = false;
+    let includeRotatedNewWave = false;
+
+    const krwWarnAddr = '0x111100000000000000000000000000000000aa01';
+    const bgOnlyAddr = '0x222200000000000000000000000000000000bb02';
+    const krwWarnKey = `bsc:${krwWarnAddr}`;
+    const bgOnlyKey = `bsc:${bgOnlyAddr}`;
+
+    const buildAlphaList = () => {
+      const base = [
+        {
+          alphaId: 'ALPHA_KRW',
+          symbol: 'KRWWARN',
+          name: 'Krw Warn Token',
+          chainId: '56',
+          chainName: 'BSC',
+          contractAddress: krwWarnAddr,
+          decimals: 18,
+          listingTime: NOW - 60 * DAY_MS,
+          onlineTge: true,
+          onlineAirdrop: false,
+          listingCex: false,
+          cexCoinName: '',
+          offline: false,
+          offsell: false,
+          fullyDelisted: false,
+          stockState: false,
+          price: '0.1',
+          marketCap: '15000000',
+          fdv: '60000000',
+          liquidity: '400000',
+          volume24h: '500000',
+          holders: '12000',
+          totalSupply: '600000000',
+          circulatingSupply: '150000000',
+        },
+        {
+          alphaId: 'ALPHA_BG',
+          symbol: 'BGFUT',
+          name: 'Bitget Only Perp Token',
+          chainId: '56',
+          chainName: 'BSC',
+          contractAddress: bgOnlyAddr,
+          decimals: 18,
+          listingTime: NOW - 62 * DAY_MS,
+          onlineTge: true,
+          onlineAirdrop: false,
+          listingCex: false,
+          cexCoinName: '',
+          offline: false,
+          offsell: false,
+          fullyDelisted: false,
+          stockState: false,
+          price: '0.05',
+          marketCap: '12000000',
+          fdv: '50000000',
+          liquidity: '350000',
+          volume24h: '600000',
+          holders: '18000',
+          totalSupply: '1000000000',
+          circulatingSupply: '240000000',
+        },
+      ];
+      const wave1 = Array.from({ length: 85 }, (_, idx) => ({
+        alphaId: `ALPHA_W1_${idx}`,
+        symbol: `W1T${idx}`,
+        name: `Wave1 Token ${idx}`,
+        chainId: '56',
+        chainName: 'BSC',
+        contractAddress: `0x300000000000000000000000000000000000${String(idx + 1000)}`,
+        decimals: 18,
+        listingTime: NOW - (10 + (idx % 20)) * DAY_MS,
+        onlineTge: false,
+        onlineAirdrop: false,
+        listingCex: false,
+        cexCoinName: '',
+        offline: false,
+        offsell: false,
+        fullyDelisted: false,
+        stockState: false,
+        price: '0.2',
+        marketCap: '8000000',
+        fdv: '30000000',
+        liquidity: '200000',
+        volume24h: String(300_000 + idx * 100),
+        holders: '2000',
+      }));
+      const wave2 = includeRotatedNewWave
+        ? Array.from({ length: 15 }, (_, idx) => ({
+            alphaId: `ALPHA_W2_${idx}`,
+            symbol: `W2T${idx}`,
+            name: `Wave2 Hot Token ${idx}`,
+            chainId: '56',
+            chainName: 'BSC',
+            contractAddress: `0x400000000000000000000000000000000000${String(idx + 2000)}`,
+            decimals: 18,
+            listingTime: NOW - 15 * DAY_MS,
+            onlineTge: true,
+            onlineAirdrop: false,
+            listingCex: false,
+            cexCoinName: '',
+            offline: false,
+            offsell: false,
+            fullyDelisted: false,
+            stockState: false,
+            price: '0.3',
+            marketCap: '10000000',
+            fdv: '40000000',
+            liquidity: '300000',
+            volume24h: String(5_000_000 + idx * 10_000),
+            holders: '4000',
+          }))
+        : [];
+      return { data: [...base, ...wave1, ...wave2] };
+    };
+
+    const mockFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+      if (url.includes('/alpha/all/token/list')) return jsonResponse(buildAlphaList());
+      if (url.includes('api.binance.com/api/v3/ticker/24hr')) return jsonResponse([]);
+      if (url.includes('get-products')) return jsonResponse({ data: [] });
+      if (url.includes('api.bitget.com/api/v2/mix/market/tickers')) {
+        if (failBitget) return jsonResponse({ msg: 'rate limit' }, 429);
+        return jsonResponse({
+          code: '00000',
+          data: [
+            { symbol: 'BGFUTUSDT', markPrice: '0.05', holdingAmount: '60000000', usdtVolume: '8000000' },
+            { symbol: 'KRWWARNUSDT', markPrice: '0.1', holdingAmount: '20000000', usdtVolume: '3000000' },
+          ],
+        });
+      }
+      if (url.includes('api.bitget.com/api/v2/mix/market/current-fund-rate')) {
+        if (failBitget) return jsonResponse({ msg: 'rate limit' }, 429);
+        return jsonResponse({
+          code: '00000',
+          data: [
+            { symbol: 'BGFUTUSDT', fundingRate: '-0.0005', fundingRateInterval: '8' },
+            { symbol: 'KRWWARNUSDT', fundingRate: '-0.0002', fundingRateInterval: '8' },
+          ],
+        });
+      }
+      if (url.includes('api.bithumb.com/public/ticker/ALL_KRW')) {
+        if (failBithumb) return jsonResponse({ msg: 'service unavailable' }, 503);
+        return jsonResponse({
+          status: '0000',
+          data: {
+            USDT: { closing_price: '1400' },
+            // KRWWARN 价格 $0.10（与 Alpha 价一致），Bithumb 24h 量 = $2.5M（占现货 >80%）
+            KRWWARN: { closing_price: '140', acc_trade_value_24H: '3500000000' },
+          },
+        });
+      }
+      if (url.includes('api.upbit.com/v1/market/all')) {
+        if (failUpbit) return jsonResponse({ msg: 'rate limit' }, 429);
+        return jsonResponse([{ market: 'KRW-KRWWARN', market_event: { warning: true } }]);
+      }
+      if (url.includes('api.upbit.com/v1/ticker')) {
+        if (failUpbit) return jsonResponse({ msg: 'rate limit' }, 429);
+        return jsonResponse([
+          { market: 'KRW-USDT', trade_price: 1400, acc_trade_price_24h: 10_000_000_000 },
+          { market: 'KRW-KRWWARN', trade_price: 141, acc_trade_price_24h: 980_000_000 },
+        ]);
+      }
+      if (url.includes('api.gopluslabs.io/api/v1/token_security/56')) {
+        const match = /contract_addresses=([^&]+)/.exec(url);
+        const addr = decodeURIComponent(match?.[1] ?? '').toLowerCase();
+        return jsonResponse({
+          result: {
+            [addr]: {
+              is_mintable: '0', is_honeypot: '0', can_take_back_ownership: '0',
+              transfer_pausable: '0', is_blacklisted: '0', is_proxy: '0', is_open_source: '1',
+              buy_tax: '0', sell_tax: '0', holder_count: '15000',
+            },
+          },
+        });
+      }
+      if (url.includes('web3.okx.com/priapi/v1/dx/market/v2/holders/ranking-list')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            summaryVO: { totalHolderAmount: 15000 },
+            holderRankingList: [
+              { holderWalletAddress: '0x76d7753100000000000000000000000000000001', holdAmountPercentage: '92.0', holdAmount: '920000000' },
+              { holderWalletAddress: '0x7d45571300000000000000000000000000000003', holdAmountPercentage: '6.5', holdAmount: '65000000' },
+            ],
+          },
+        });
+      }
+      if (url.startsWith('https://rpc-bsc.example') && typeof init.body === 'string') {
+        const batch = JSON.parse(init.body) as Array<{ id: number; method: string; params: string[] }>;
+        return jsonResponse(batch.map(item => ({
+          jsonrpc: '2.0',
+          id: item.id,
+          result: item.method === 'eth_getCode'
+            ? (item.params[0].endsWith('1') ? '0x60806040' : '0x')
+            : '0x0',
+        })));
+      }
+      if (url.includes('api.bitget.com/api/v2/spot/market/candles')) {
+        return jsonResponse({
+          data: [
+            [NOW - 20 * DAY_MS, '0.1', '0.12', '0.09', '0.11', '100', '1000000', '1000000'],
+            [NOW - 1 * DAY_MS, '0.05', '0.055', '0.048', '0.05', '50', '500000', '500000'],
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const clients1 = createAlphaControlClients({
+      fetchImpl: mockFetch,
+      now: () => clock,
+      goplusMinIntervalMs: 0,
+      rpcUrls: { 56: ['https://rpc-bsc.example'] },
+    });
+    const scanner1 = createAlphaControlScanner({ store, clients: clients1, now: () => clock, deepScanBatchSize: 2 });
+
+    // Round 1：正常 Discovery + 深扫 KRWWARN 与 BGFUT
+    await scanner1.tick();
+    const discTime1 = clock;
+    const krwBefore = store.getAlphaControlSnapshot(krwWarnKey)!;
+    const bgBefore = store.getAlphaControlSnapshot(bgOnlyKey)!;
+    assert.equal(krwBefore.verdict, 'rejected');
+    assert.equal(krwBefore.krw.upbitWarning, true);
+    assert.ok(krwBefore.krw.krwSpotVol24hUsd >= 3_000_000);
+    assert.ok(krwBefore.vetoCodes.includes('C3_EXCHANGE_RISK'));
+    assert.ok(krwBefore.vetoCodes.includes('T3_CEX_KRW_TRAP'));
+    assert.equal(bgBefore.verdict, 'candidate');
+    assert.equal(bgBefore.windowStage, 'window_a_perp');
+    assert.deepEqual(bgBefore.perp.perpVenues, ['Bitget']);
+    assert.equal(bgBefore.discoveredAt, discTime1);
+    await scanner1.close();
+    await clients1.close();
+
+    // (a) 模拟服务重启：新 scanner 实例（cachedDiscovery=null），仅过 5 分钟（<15m Discovery 周期）
+    // 直接执行单币 refreshNow(alphaKey) 与 runDeepScanBatch -> 绝不清空既有 KRW 警示/成交与 Bitget 永续腿！
+    clock += 5 * 60_000;
+    const restartedAlerts: string[] = [];
+    const clients2 = createAlphaControlClients({
+      fetchImpl: mockFetch,
+      now: () => clock,
+      goplusMinIntervalMs: 0,
+      rpcUrls: { 56: ['https://rpc-bsc.example'] },
+    });
+    const scanner2 = createAlphaControlScanner({
+      store,
+      clients: clients2,
+      now: () => clock,
+      deepScanBatchSize: 2,
+      onCandidateDiscovered: rec => restartedAlerts.push(rec.symbol),
+    });
+
+    const singleKrw = await scanner2.refreshNow({ alphaKey: krwWarnKey });
+    assert.equal(singleKrw.refreshed, true);
+    const krwAfterRestart = store.getAlphaControlSnapshot(krwWarnKey)!;
+    assert.equal(krwAfterRestart.verdict, 'rejected', '重启未跑 Discovery 直接单币深扫绝不可误升 candidate');
+    assert.equal(krwAfterRestart.krw.upbitWarning, true);
+    assert.ok(krwAfterRestart.krw.krwSpotVol24hUsd >= 3_000_000);
+    assert.ok(krwAfterRestart.vetoCodes.includes('C3_EXCHANGE_RISK'));
+    assert.ok(krwAfterRestart.vetoCodes.includes('T3_CEX_KRW_TRAP'));
+    assert.ok(!restartedAlerts.includes('KRWWARN'));
+
+    // 越过 30s 手动刷新冷却，直接对仅 Bitget 永续币做单币深扫（cachedDiscovery 仍为 null）
+    clock += 35_000;
+    const singleBg = await scanner2.refreshNow({ alphaKey: bgOnlyKey });
+    assert.equal(singleBg.refreshed, true);
+    const bgAfterRestart = store.getAlphaControlSnapshot(bgOnlyKey)!;
+    assert.equal(bgAfterRestart.verdict, 'candidate', '重启未跑 Discovery 直接深扫必须保留 Bitget 永续腿，绝不误触 T1/H6');
+    assert.equal(bgAfterRestart.windowStage, 'window_a_perp');
+    assert.deepEqual(bgAfterRestart.perp.perpVenues, ['Bitget']);
+
+    // (b) Discovery 期间 Bitget / Bithumb / Upbit 三源全部失败冷却，同时新增 15 枚高优先级币轮替挤出旧币（SQLite 总行将 > 80）
+    clock += 20 * 60_000;
+    failBitget = true;
+    failBithumb = true;
+    failUpbit = true;
+    includeRotatedNewWave = true;
+
+    const discOk = await scanner2.runDiscovery();
+    assert.equal(discOk, true);
+    const discTime2 = clock;
+
+    const krwAfterOutage = store.getAlphaControlSnapshot(krwWarnKey)!;
+    assert.equal(krwAfterOutage.verdict, 'rejected', 'Upbit/Bithumb 冷却失败期间必须保留旧韩所警示与成交占比');
+    assert.equal(krwAfterOutage.krw.upbitWarning, true);
+    assert.ok(krwAfterOutage.krw.krwSpotVol24hUsd >= 3_000_000);
+    assert.equal(krwAfterOutage.discoveredAt, discTime1, '重复 Discovery 应保留原 discoveredAt');
+    assert.equal(krwAfterOutage.updatedAt, discTime2, '重复 Discovery 应刷新 updatedAt');
+
+    const bgAfterOutage = store.getAlphaControlSnapshot(bgOnlyKey)!;
+    assert.equal(bgAfterOutage.verdict, 'candidate', 'Bitget 冷却失败期间必须保留旧 Bitget 永续腿');
+    assert.equal(bgAfterOutage.windowStage, 'window_a_perp');
+    assert.deepEqual(bgAfterOutage.perp.perpVenues, ['Bitget']);
+    assert.equal(bgAfterOutage.discoveredAt, discTime1);
+    assert.equal(bgAfterOutage.updatedAt, discTime2);
+
+    // 验证 SQLite 已超过 80 行（轮替残留），但活跃视图与 trackedCount 严格 <= 80（进程内 + 重启后均一致）
+    assert.ok(store.listAlphaControlSnapshots().length > 80, '底层库应含轮替前的残留行');
+    const viewInProc = scanner2.stateView();
+    assert.equal(viewInProc.items.length, 80);
+    assert.equal(viewInProc.meta.trackedCount, 80);
+    assert.ok(viewInProc.items.some(i => i.symbol === 'W2T0'), '新进入前 80 的高优先级标的应在活跃视图中');
+
+    await scanner2.close();
+    await clients2.close();
+
+    // 重启后不跑 Discovery，直接读 stateView 也严格以最新活跃追踪集为界（<=80）
+    const scanner3 = createAlphaControlScanner({ store, silent: true, now: () => clock });
+    const viewAfterRestart = scanner3.stateView();
+    assert.equal(viewAfterRestart.items.length, 80);
+    assert.equal(viewAfterRestart.meta.trackedCount, 80);
+    await scanner3.close();
+    store.close();
+  });
+});

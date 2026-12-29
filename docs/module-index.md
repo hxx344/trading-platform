@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.411.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04112)、[docs/frontend.md](frontend.md) |
+| Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.412.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04122)、[docs/frontend.md](frontend.md) |
 | CrossEx 字号、任务卡、委托预览与风险提示 | [CrossEx](crossex.md#页面字号与任务提示2026-12-29r2) · [审查与验收](reviews/2026-12-29-crossex-display.md) |
 | CrossEx 当前持仓明细、归属差异与资费摘要 | [CrossEx](crossex.md#当前持仓只列非零实仓2026-12-29r2) |
 | CrossEx 已有配对加仓、开仓参数回填和部分平仓后复用（R3） | [CrossEx](crossex.md#已有配对加仓与参数回填2026-12-29r3) · [审查与验证](reviews/2026-12-29-crossex-add.md) |

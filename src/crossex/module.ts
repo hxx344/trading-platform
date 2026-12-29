@@ -56,7 +56,7 @@ export function crossExModule(service?: CrossExService, books = createBookStream
           }
           const limit = rawLimit !== null ? Number(rawLimit) : 80;
           const refresh = params.get('refresh') === '1';
-          return { status: 200, body: await active.catalog({ q, venue, limit, refresh, forPairSelection: true }) };
+          return { status: 200, body: await active.catalog({ q, venue, limit, refresh }) };
         },
       },
       {

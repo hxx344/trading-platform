@@ -20,23 +20,6 @@ function store(entries = {}) {
   return { data, reads, getItem(key) { reads.push(key); return data.get(key) ?? null; }, setItem(key, value) { data.set(key, value); }, removeItem(key) { data.delete(key); } };
 }
 
-test('导入旧备份只迁移专用开关自动追加的 Hyperliquid，不覆盖相同的手选五所', () => {
-  const core = ['binance', 'bybit', 'okx', 'gate'];
-  const exchanges = [...core, 'hyperliquid'];
-  for (const flag of [true, false, undefined]) {
-    const backup = exportPreferences(store({
-      [prefix + ':v1']: json({ version: 2, exchanges, crossCurrency: true }),
-      [prefix + '-truth:v1']: json({ version: 3, activePreset: 'crossex-spread-20k', includeHyperliquidInCrossEx: flag }),
-    }));
-    const target = store();
-    importPreferences(previewPreferences(backup, target), false, target);
-    const filters = JSON.parse(target.getItem(prefix + ':v1'));
-    assert.deepEqual(filters.exchanges, flag ? core : exchanges);
-    assert.equal(filters.crossCurrency, !flag);
-    assert.ok(previewPreferences(backup, target).every(item => item.same));
-  }
-});
-
 test('旧工作台只读导出与本站导出兼容，八项偏好立即可按原有格式恢复', () => {
   const old = store({ ...saved, secret: 'outside' });
   let backup;

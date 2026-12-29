@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { parseCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { CURATED_PERPETUAL_EXCHANGES } from '../../../src/vendor/perpetual-curated.ts';
 import { parseQualityBudget } from '../../../src/vendor/perpetual-fees.ts';
@@ -8,10 +8,7 @@ import { parseScannerRangeInputs, type ScannerRangeInputs } from './perpetual-sc
 import { parseScannerSort, type ScannerSort } from './perpetual-scanner-sort.ts';
 import { parseScannerPreferences, parseScannerPrincipal, type ScannerPreferences } from './perpetual-scanner.ts';
 import { parseVarFundingPreferences, PERPETUAL_VAR_PREFS_KEY, type VarFundingPreferences } from './perpetual-variational.ts';
-import {
-  CROSSEX_CORE_VENUES, isCrossExPreset, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY,
-  restorePresetFilters, type PerpetualTruthPreferences,
-} from './perpetual-truth.ts';
+import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, type PerpetualTruthPreferences } from './perpetual-truth.ts';
 
 const scannerPreferencesKey = 'market-monitor:perpetual-scanner:v1';
 const scannerRangesKey = 'market-monitor:perpetual-scanner-ranges:v1';
@@ -143,7 +140,7 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     key: preferencesKey,
     parse: raw => raw === null
       ? (freshBrowser ? freshFilterDefault() : { ...defaultPerpetualFilters, sortBy: 'funding' })
-      : rankingBasis(restorePresetFilters(parsePerpetualPreferences(raw), storedValue(PERPETUAL_TRUTH_PREFS_KEY))),
+      : rankingBasis(parsePerpetualPreferences(raw)),
     serialize: value => JSON.stringify({ version: 2, ...value }),
     onRestore: resetInspection,
   });
@@ -155,18 +152,11 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
     onRestore: resetInspection,
   });
 
-  const [savedTruth, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
+  const [truthPrefs, setTruthPrefs] = useStoredPreference<PerpetualTruthPreferences>({
     key: PERPETUAL_TRUTH_PREFS_KEY,
     parse: raw => parsePerpetualTruthPreferences(raw, { freshUser: freshBrowser }),
     onRestore: resetInspectionAndPage,
   });
-  // 旧版手动改所后仍会留下预设名。保留手选范围，避免把它标为 CrossEx。
-  const truthPrefs = useMemo(() => {
-    const venues = filters.exchanges;
-    if (isCrossExPreset(savedTruth.activePreset) && (venues?.length !== CROSSEX_CORE_VENUES.length
-      || !CROSSEX_CORE_VENUES.every(id => venues.includes(id)))) return { ...savedTruth, activePreset: null };
-    return savedTruth;
-  }, [filters.exchanges, savedTruth]);
 
   return {
     varPrefs, setVarPrefs,

@@ -9,7 +9,7 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | PEPE 跨所导入、1000PEPE 份数与基础币、双向配比和手动仓（R3） | [监控](monitor.md#pepe-排行交易入口2026-12-29r3)、[原生套利](native-spread.md#pepe-交易单位2026-12-29r3)、[CrossEx](crossex.md#pepe-配比与价差2026-12-29r3) |
-| CrossEx 通用双腿可选场所、Hyperliquid 旧链接、价差预设与资金利用率对比 | [CrossEx](crossex.md#通用双腿可选场所2026-12-29r2) · [合约价差](monitor.md#crossex-交易入口) · [资金费多腿](funding-arb.md#多腿求解的-crossex-对比范围2026-12-29r2回滚-v04080) |
+| CrossEx Hyperliquid 主盘跨所交易、限价与名义上限、双向选腿、价差预设与资金利用率对比（R3） | [CrossEx](crossex.md#hyperliquid-主盘跨所交易2026-12-29r3) · [合约价差](monitor.md#crossex-交易入口) · [资金费多腿](funding-arb.md#多腿求解的-crossex-对比范围2026-12-29r3) |
 | 永续监控 6 项数据完备性补齐（Lighter/rh-Lighter/Aster 单边 OI、rh-Lighter/Entropy 整点倒计时、全所加密 `identityVerified`、Binance `USD1`/Bybit TradFi 费率、Lighter 后台 REST 盘口、防限流辅助 `ticker/<id>` 分片，R2，回滚 `v0.404.1`） | [docs/monitor.md](monitor.md#永续监控数据完备性与防限流补齐2026-12-29r2回滚版本-v04041)、[docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020) |
 | 跨所套利三板块精选筛选（`#/funding-arb` 机会榜与多腿求解、合约价差、资金费率排行默认高 FDV / 低波动 / 双腿强流动预设、`screen-meta`、OI 未披露按量核验、Variational 7d 采样降级与一键全市场切换，R2，回滚 `v0.402.0`） | [docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020)、[docs/monitor.md](monitor.md#合约价差与资金费率排行精选默认筛选2026-12-29r2回滚版本-v04020) |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |

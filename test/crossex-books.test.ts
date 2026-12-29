@@ -602,7 +602,7 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订�
         symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', exchange_type: 'HYPERLIQUID', business_type: 'FUTURE', tag: '',
         state: 'live', delist_time: '0', support_cross: 'true', support_rpi: 'false',
         lot_size: '0.01', tick_size: '0.1', min_size: '0.01', min_notional: '10',
-        max_limit_size: '100', max_market_size: '50', default_leverage: '20',
+        contract_size: null, max_limit_size: '100', max_market_size: '50', default_leverage: '20',
       }]);
     }
     if (url.includes('/crossex/rule/risk_limits')) {
@@ -633,7 +633,7 @@ test('P1-19/P1-11 回归：HL fresh 绕过 1s mark 缓存、按合约目录订�
         if (body.dex === 'xyz') {
           return Response.json([{ universe: [{ name: 'xyz:EWY' }] }, [{ markPx: '50', funding: '0' }]]);
         }
-        return Response.json([{ universe: [{ name: 'BTC' }] }, [{ markPx, funding: '0.0001' }]]);
+        return Response.json([{ universe: [{ name: 'BTC', szDecimals: 2 }] }, [{ markPx, funding: '0.0001' }]]);
       }
     }
     return new Response('not found', { status: 404 });

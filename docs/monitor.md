@@ -1438,13 +1438,13 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 
 ## CrossEx 交易入口
 
-启用 CrossEx 后，合约价差工作区显示直达入口。价格套利、资金费套利的机会表和组合详情可将已核对的同标的等量合约按当前多空方向带入 [CrossEx](crossex.md)。只读场所标注「CrossEx 行情」。自 2026-12-29 起，任一腿为 Hyperliquid 时不显示 CrossEx 导入按钮，保留独立行情和原生入口。点击其他组合时重查行情时效，到达后复核合约目录。监控金额、费率、目标价和账户信息不随链接传递。
+启用 CrossEx 后，合约价差工作区显示直达入口。价格套利、资金费套利的机会表和组合详情可将已核对的同标的等量合约按当前多空方向带入 [CrossEx](crossex.md)。只读场所标注「CrossEx 行情」。Hyperliquid 主盘可作多腿或空腿，按 USDC 结算币还原跨所合约。点击组合时重查行情时效，到达后复核合约目录。监控金额、费率、目标价和账户信息不随链接传递。
 
-CrossEx 稳定资金费与价差预设固定选择 Binance、Bybit、OKX 和 Gate，默认仅比较相同计价币。刷新或导入偏好时，只有旧版专用开关明确开启、仍处于这两种预设之一、正好选择这四所和 Hyperliquid 并开启跨币换算时，才恢复为四所同币比较。手选的相同五所不变。保留搜索和自选。手动改选交易所会退出 CrossEx 预设，仍可在全市场查看 Hyperliquid。
+CrossEx 稳定资金费与价差预设默认选择 Binance、Bybit、OKX 和 Gate。在预设菜单勾选「含 Hyperliquid」可将主盘加入这两种预设，并启用跨币换算。保留手选范围、搜索、自选和原生跨所入口。
 
 ### 主盘合约结算身份（2026-12-24，R3）
 
-- **行为**　Hyperliquid 主盘的 INIT 等合约按监控目录保留计价币和 USDC 结算币。当时开放的 CrossEx 行情导入已于 2026-12-29 关闭。Kraken 等场所的原生币名、结算币、对手币和合约类型也随目录传给入口核对。
+- **行为**　Hyperliquid 主盘的 INIT 等合约按监控目录保留计价币和 USDC 结算币。经 CrossEx 在售目录复核后可导入主盘双腿交易。Kraken 等场所的原生币名、结算币、对手币和合约类型也随目录传给入口核对。
 - **范围**　修改 `src/vendor/perpetual-stream.mjs` 及类型声明、`src/monitor/perpetual-feed.ts` 的目录换代处理，覆盖采集、增量帧、导入及浏览器测试。沿用原页面、行情时钟、历史价格键和目录复核。
 - **失败与回滚**　身份变更撤下旧报价，等待新行情。缺少 Hyperliquid 结算证据、分市场、错标的、倍率不符或报价过期时拒绝带入。无需迁移数据，核清在途任务后可退回已发布的 `v0.369.0`。
 - **范围外**　不增加交易场所或交易权限，不改账户、委托、自动规则、跨币折算或采集频率。
@@ -1524,7 +1524,7 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
   - `createPerpetualPersistence` 维护有界 1 秒环（最多 300 对 × 180 秒，纯内存无落盘），随 `broadcastTimer` 观测并严格遵守断连/陈旧/超 5 秒偏斜/缺拍/合约换代即断连（L100），通过 `/api/monitor/perpetual/quality` 的 `shortTerm` 暴露给前端。
   - `evaluateFundingReadiness` 综合目标规模往返深度、秒级持续性、微观盘口健康度及 24h/7d 已实现费差并标注疑似单期脉冲。
 - **前端预设、真实性防线与优先核对（`web/src/monitor-perpetual/`）**：
-  - 新增 `market-monitor:perpetual-truth:v1` 偏好（第 9 项，兼容旧 8 项工作台导入导出）、紧凑预设菜单（`CrossEx · 2万U 资金费/价差` 默认 4 所，旧版 `含 Hyperliquid` 选项已于 2026-12-29 移除，未启用 CrossEx 时零泄露并保留 `全所 · 2万U 资金费`）、筛选面板内「真实性与流动性防线」、`深度 / 回本` 列（v3→v4 迁移）与排序、详情页 2 万 U 默认与往返摩擦卡片，以及桌面表格详情区 `overflow-y: auto` 纵向滚动修复。
+  - 新增 `market-monitor:perpetual-truth:v1` 偏好（第 9 项，兼容旧 8 项工作台导入导出）、紧凑预设菜单（`CrossEx · 2万U 资金费/价差` 默认 4 所，可勾选 `含 Hyperliquid` 联动跨币换算，未启用 CrossEx 时零泄露并保留 `全所 · 2万U 资金费`）、筛选面板内「真实性与流动性防线」、`深度 / 回本` 列（v3→v4 迁移）与排序、详情页 2 万 U 默认与往返摩擦卡片，以及桌面表格详情区 `overflow-y: auto` 纵向滚动修复。
 - **审查与回滚**：详见 [审查记录](reviews/2026-12-25-perpetual-opportunity-truth.md)。零配置与数据库结构迁移，回滚直接执行 `sudo bash install.sh --version v0.383.0`。
 
 ## 合约价差聚焦 30 天稳健资金费套利（R2，2026-12-25，回滚基线 `v0.384.0`）

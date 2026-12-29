@@ -13,7 +13,7 @@ import {
   isLegacyKoruPair,
   isLegacyVenue,
   legacyKoruPair,
-  lighterModeIssue,
+  pairModeIssue,
   legacyKoruSymbol,
   ownedQtyFor,
   ownedSymbolMap,
@@ -114,7 +114,7 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
   requireOwned(state, account, now);
   const pair = resolvePair(plan);
   requireTradingPair(pair);
-  const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
+  const modeIssue = pairModeIssue(pair, plan.mode, plan.makerLeg, plan.dividendMandate);
   if (modeIssue) throw conflict(modeIssue);
   const legacy = isLegacyKoruPair(pair);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
@@ -253,7 +253,7 @@ export function parseShort(raw: unknown): ShortVenue {
   if (raw !== 'BINANCE' && raw !== 'OKX') throw conflict('空腿仅支持 Binance 或 OKX');
   return raw;
 }
-export function parsePlan(raw: unknown): Plan {
+export function parsePlan(raw: unknown, mandate?: Plan['dividendMandate']): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
     'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode', 'makerLeg', 'pair', 'legALeverage', 'legBLeverage', 'korea']);
   if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker 或 RPI');
@@ -281,7 +281,7 @@ export function parsePlan(raw: unknown): Plan {
   requireTradingPair(resolvedPair);
   const issue = p.action === 'open' && pepeOpeningIssue(resolvedPair);
   if (issue) throw conflict(issue);
-  const modeIssue = lighterModeIssue(resolvedPair, p.mode, p.makerLeg);
+  const modeIssue = pairModeIssue(resolvedPair, p.mode, p.makerLeg, mandate);
   if (modeIssue) throw conflict(modeIssue);
   let korea: Plan['korea'];
   if (p.korea !== undefined) {

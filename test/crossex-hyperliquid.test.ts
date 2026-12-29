@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Decimal from '../src/vendor/decimal.mjs';
+import { computePairPricing } from '../src/crossex/pair-pricing.ts';
+import { parsePlan } from '../src/crossex/guards.ts';
+import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from '../src/crossex/limit-orders.ts';
+import type { Plan, Account } from '../src/crossex/types.ts';
+import { gate, hl, pumpFeed, pumpPair } from './crossex-hyperliquid-fixture.ts';
+
+const plan: Plan = { pair: pumpPair(), mode: 'maker', action: 'open', short: 'BINANCE', qty: '10000', slice: '5000',
+  intervalSec: 1, spreadBps: '0', slippageBps: '20', capital: '1000', gateLeverage: '5', shortLeverage: '5',
+  feeBps: '5', dividend: '0' };
+const account = (): Account => ({ uid: '19', at: Date.now(), available: '1000', equity: '1000', initialMargin: '0', risks: {},
+  positions: { GATE: '0', BINANCE: '0', OKX: '0' }, openOrders: [], openBlocked: null, assetPrices: { USDC: '0.999' },
+  leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, leverageBySymbol: { [hl]: '5', [gate]: '5' } });
+
+test('Gate × Hyperliquid PUMP 双向开平按共同步长下单，三类读取均核对主盘，跨币开仓不能缺价', async () => {
+  const { feed, caps } = pumpFeed();
+  for (const reverse of [false, true]) {
+    const pair = pumpPair(reverse);
+    const m = await feed.readPair!(pair, true);
+    const h = reverse ? m.gate : m.short;
+    assert.equal(h.error, null);
+    assert.equal(mainHyperliquidQuote(h), true);
+    assert.equal(h.rule?.maxMarket, '0');
+    assert.equal(h.rule?.supportRpi, false);
+    assert.equal(h.bids[0]?.[1], '1000000');
+    assert.equal((reverse ? m.short : m.gate).bids[0]?.[1], '1000000');
+    const protectedPair = await feed.protectionPair!(pair, true);
+    assert.deepEqual((reverse ? protectedPair.gate : protectedPair.short).rule, h.rule);
+    assert.deepEqual((await feed.readRuleBySymbol!(hl, true)).rule, h.rule);
+    for (const makerLeg of ['A', 'B'] as const) {
+      const order = { ...plan, pair, makerLeg };
+      const price = computePairPricing(m, order, account(), {}, Date.now());
+      assert.deepEqual(price.errors, []);
+      assert.equal(price.step, '1000');
+      assert.equal(price.next, '5000');
+      const closed = computePairPricing(m, { ...order, action: 'close' }, account(),
+        { [pair.legA.symbol]: '10000', [pair.legB.symbol]: '-10000' }, Date.now());
+      assert.deepEqual(closed.errors, []);
+    }
+    assert.throws(() => parsePlan({ ...plan, pair, mode: 'fok' }), /Hyperliquid 不支持双 FOK/);
+    assert.throws(() => parsePlan({ ...plan, pair, mode: 'rpi', makerLeg: reverse ? 'A' : 'B' }), /Hyperliquid 不支持 RPI/);
+    assert.deepEqual(computePairPricing(m, { ...plan, pair, mode: 'rpi', makerLeg: reverse ? 'B' : 'A' }, account(), {}, Date.now()).errors, []);
+    const badFx = computePairPricing(m, { ...plan, pair }, { ...account(), assetPrices: {} }, {}, Date.now());
+    assert.match(badFx.errors.join(), /USDC/);
+    assert.ok(computePairPricing(m, { ...plan, pair, slice: '5100' }, account(), {}, Date.now()).errors.length);
+    assert.ok(computePairPricing(m, { ...plan, pair, slice: '3000' }, account(), {}, Date.now()).errors.length);
+  }
+  caps.push({ symbol: hl, position_side: 'SHORT', available_to_open_notional: '0' });
+  const m = await feed.readPair!(pumpPair(), true);
+  assert.equal(m.short.capacity, '0');
+  assert.ok(computePairPricing(m, plan, account(), {}, Date.now()).errors.length);
+});
+
+test('主盘缺规格、改分市场、错步长、超金额一律不放行，明确更小的 Gate 数量上限优先', async () => {
+  for (const change of [{ tag: 'xyz' }, { max_limit_size: '0' }, { max_limit_size: undefined },
+    { contract_size: '1000' }, { lot_size: '0.1' }, { tick_size: '0.0000001' }, { tick_size: '0.000003' }]) {
+    const { feed, contract } = pumpFeed();
+    Object.assign(contract, change);
+    assert.equal((await feed.readRuleBySymbol!(hl, true)).rule, null, JSON.stringify(change));
+    assert.equal((await feed.readPair!(pumpPair(), true)).short.rule, null);
+    await assert.rejects(feed.protectionPair!(pumpPair(), true));
+  }
+  for (const change of [{ name: 'xyz:PUMP' }, { szDecimals: undefined }, { szDecimals: 2 }, { isDelisted: true }, { onlyIsolated: true }]) {
+    const { native, feed } = pumpFeed();
+    Object.assign(native, change);
+    assert.equal((await feed.readPair!(pumpPair(), true)).short.rule, null);
+    await assert.rejects(feed.protectionPair!(pumpPair(), true));
+  }
+  const { feed, contract } = pumpFeed();
+  const q = (await feed.readPair!(pumpPair(), true)).short;
+  assert.equal(limitOrderIssue(q, '5000', '0.003', false), undefined);
+  assert.match(limitOrderIssue(q, '2000', '0.003', false)!, /最低名义/);
+  assert.equal(limitOrderIssue(q, '2000', '0.003', true), undefined);
+  assert.match(limitOrderIssue(q, '5000001', '1', true)!, /金额上限/);
+  assert.match(limitOrderIssue(q, '5000.1', '0.003', true)!, /规格/);
+  assert.match(limitOrderIssue(q, '5', '123.456', false)!, /规格/);
+  for (const [px, buy, sell] of [['123.456', '123.45', '123.46'], ['9999.99', '9999.9', '10000'],
+    ['10001.1', '10001', '10002'], ['123456', '123456', '123456']]) {
+    assert.equal(inwardPrice(q, new Decimal(px!), true).toFixed(), buy);
+    assert.equal(inwardPrice(q, new Decimal(px!), false).toFixed(), sell);
+  }
+  contract.max_limit_size = '4500';
+  const limited = await feed.readPair!(pumpPair(), true);
+  assert.equal(limited.short.rule?.maxLimit, '4500');
+  assert.match(limitOrderIssue(limited.short, '4501', '0.003', true)!, /规格/);
+});

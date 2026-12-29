@@ -5,7 +5,7 @@ import { parseManualPairs } from './perpetual-manual-pairs.ts';
 import { parseScannerPreferences, parseScannerPrincipal } from './perpetual-scanner.ts';
 import { parseScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { parseScannerSort } from './perpetual-scanner-sort.ts';
-import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY, restorePresetFilters } from './perpetual-truth.ts';
+import { parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PREFS_KEY } from './perpetual-truth.ts';
 
 const workbenchLabels = {
   'market-monitor:perpetual:v1': '自选、屏蔽组合与交易所筛选',
@@ -30,7 +30,7 @@ type LocalStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 export interface PreferenceChange { key: Key; label: string; before: string | null; after: string; same: boolean }
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-function normalized(key: Key, raw: string, rawTruth: string | null = null): string {
+function normalized(key: Key, raw: string): string {
   const data: unknown = JSON.parse(raw);
   if (key === 'market-monitor:perpetual-scanner-sort:v1') {
     const sort = parseScannerSort(data);
@@ -41,7 +41,7 @@ function normalized(key: Key, raw: string, rawTruth: string | null = null): stri
   switch (key) {
     case 'market-monitor:perpetual:v1':
       if (data.version !== 1 && data.version !== 2) break;
-      return JSON.stringify({ version: 2, ...restorePresetFilters(parsePerpetualPreferences(raw), rawTruth) });
+      return JSON.stringify({ version: 2, ...parsePerpetualPreferences(raw) });
     case 'market-monitor:perpetual-manual-pairs:v1': {
       if (data.version !== 1 || !Array.isArray(data.pairs)) break;
       const pairs = parseManualPairs(raw);
@@ -102,13 +102,11 @@ export function previewPreferences(text: string, storage: LocalStore): Preferenc
   try { payload = JSON.parse(text); } catch { throw new Error('请输入完整的 JSON 备份'); }
   if (!record(payload) || payload.format !== format || !record(payload.entries) || Object.keys(payload).some(k => k !== 'format' && k !== 'entries')) throw new Error('无法识别合约价差偏好备份');
   const items = Object.entries(payload.entries);
-  const rawTruth = payload.entries[PERPETUAL_TRUTH_PREFS_KEY];
   if (!items.length || items.some(([key, data]) => !Object.hasOwn(labels, key) || typeof data !== 'string')) throw new Error('备份为空，或包含不属于合约价差的键');
   return items.map(([name, raw]) => {
     const key = name as Key;
     let after: string;
-    try { after = normalized(key, raw as string, typeof rawTruth === 'string' ? rawTruth : null); }
-    catch { throw new Error(`${labels[key]}格式无效，请重新导出`); }
+    try { after = normalized(key, raw as string); } catch { throw new Error(`${labels[key]}格式无效，请重新导出`); }
     const before = storage.getItem(key);
     let same = before === after;
     if (!same && before !== null) { try { same = normalized(key, before) === after; } catch { /* A damaged local value is shown as a conflict. */ } }

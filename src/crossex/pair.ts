@@ -62,13 +62,21 @@ export function isTradingPair(pair: PairConfig): boolean {
   return [pair.legA, pair.legB].every(leg => isTradingSymbol(leg.venue, leg.symbol));
 }
 
-export const hasLighter = (pair: PairConfig) => pair.legA.venue === 'LIGHTER' || pair.legB.venue === 'LIGHTER';
+export const limitOnlyVenue = (venue: Venue) => venue === 'LIGHTER' || venue === 'HYPERLIQUID';
+export const hasLimitOnlyLeg = (pair: PairConfig) => limitOnlyVenue(pair.legA.venue) || limitOnlyVenue(pair.legB.venue);
 
-export function lighterModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: MakerLeg) {
-  if (!hasLighter(pair)) return;
-  if (!isMakerMode(mode)) return 'Lighter 不支持双 FOK，请使用 Maker + IOC';
-  if (mode === 'rpi' && (makerLeg === 'B' ? pair.legB : pair.legA).venue === 'LIGHTER') {
-    return 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿';
+export function pairModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: MakerLeg, mandate?: Plan['dividendMandate']) {
+  // 除息专用 xyz 授权由服务端单独核对。普通组合和 URL 不能提供授权。
+  const restricted = (leg: LegSpec) => limitOnlyVenue(leg.venue) &&
+    !(leg === pair.legA && leg.venue === 'HYPERLIQUID' && mandate?.nativeA === 'xyz:' + baseCoinOf(leg.symbol));
+  const label = (leg: LegSpec) => leg.venue === 'LIGHTER' ? 'Lighter' : 'Hyperliquid';
+  if (!isMakerMode(mode)) {
+    const leg = [pair.legA, pair.legB].find(restricted);
+    if (leg) return label(leg) + ' 不支持双 FOK，请使用 Maker + IOC';
+  }
+  const maker = makerLeg === 'B' ? pair.legB : pair.legA;
+  if (mode === 'rpi' && restricted(maker)) {
+    return label(maker) + ' 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿';
   }
 }
 

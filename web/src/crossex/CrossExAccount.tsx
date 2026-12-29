@@ -341,10 +341,10 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     ]);
     // 只读合约不加入账户追踪。没有账户证据时不能把未读取的持仓显示成零。
     if (!isLegacyPair) for (const leg of [pair.legA, pair.legB]) {
-      if (isTradingVenue(leg.venue) && leg.symbol !== vm.mainSymbol) all.add(leg.symbol);
+      if (isTradingVenue(leg.venue) && (!vm.marketOnly || leg.symbol !== vm.mainSymbol)) all.add(leg.symbol);
     }
     return [...all].filter(s => !legacy.has(s)).sort();
-  }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair, vm.mainSymbol]);
+  }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair, vm.mainSymbol, vm.marketOnly]);
   const showBalance = isLegacyPair && (residual.kind === 'residual' || accountResidual?.kind === 'residual');
 
   // UX-1：空仓且无在途任务/残腿/待核调仓/挂单/禁开仓时，默认收敛为单行紧凑状态条，把实时盘口与下单区拉入首屏。
@@ -569,7 +569,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             const detail = accountDetailFor(account, sym);
             const leg = calibratedLegView(detail, state.pnlCalibrations?.[sym]);
             const lev = accountLevFor(account, sym) ?? '—';
-            const quote = sym === vm.mainSymbol ? null : state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
+            const quote = vm.marketOnly && sym === vm.mainSymbol ? null : state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
             const view = quote && quoteView(quote, vm.now);
             const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
             const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);

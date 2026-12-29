@@ -1,10 +1,11 @@
+import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  hasLighter, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
+  hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -94,7 +95,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const switchingPair = !!state && !matchesPortfolio(state, activeKey);
   const portfolioFull = !switchingPair && !!state?.portfolio?.full &&
     !state.portfolio.pairs.some(row => row.key === activeKey && row.revision > 0);
-  const marketOnly = !isTradingPair(activePair) || !!mainSymbol || portfolioFull;
+  const hyperliquidUnavailable = [activePair.legA, activePair.legB].some((leg, index) => {
+    if (leg.venue !== 'HYPERLIQUID') return false;
+    const quote = index ? state?.market.short : state?.market.gate;
+    return !quote || quote.symbol !== leg.symbol || !mainHyperliquidQuote(quote);
+  });
+  const marketOnly = !isTradingPair(activePair) || hyperliquidUnavailable || portfolioFull;
   const pairScope = state?.portfolio ? { portfolioKey: activeKey } : {};
   const account = state?.account ?? null;
   const job = switchingPair ? null : state?.job;
@@ -170,7 +176,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const saved = drafts.current.get(pairKey(nextPair));
       const next = saved ?? entryDraft(nextPair);
       // 没有操作过的初始试算保留既有默认值。手填金额、数量和条件只属于原组合。
-      if (!saved && !hasLighter(nextPair) && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
+      if (!saved && !hasLimitOnlyLeg(nextPair) && draft === DEFAULT_DRAFT && !state.portfolio.pairs.length) next.amount = DEFAULT_DRAFT.amount;
       if (!saved && isLegacyPair && isLegacyKoruPair(nextPair)) next.mode = draft.mode;
       updateDraft(next);
       return;
@@ -193,7 +199,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         pair: nextPair, conditions: undefined,
         short: nextPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
         makerLeg: 'A',
-        mode: hasLighter(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
+        mode: hasLimitOnlyLeg(nextPair) ? 'maker' : current.mode === 'rpi' ? 'fok' : current.mode,
         ...(current.action === 'close' && state ? { qty: availableToCloseForPair(state, nextPair) } : {}),
       };
     });
@@ -889,7 +895,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   return {
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
-    toggleAdl, reviewing, draft, activePair, marketOnly, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

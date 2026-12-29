@@ -608,7 +608,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       return value;
     },
     preview, async previewDividend(...args: Parameters<Engine['previewDividend']>) {
-      const pair = resolvePair(parsePlan(args[0]));
+      const pair = resolvePair(parsePlan(args[0], args[2]));
       const e = select(pair, true);
       risk.canShare(idOf(e), pair, true);
       return e.previewDividend(...args);

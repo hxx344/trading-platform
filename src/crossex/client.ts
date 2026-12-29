@@ -7,6 +7,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { historyRowKey } from './history.ts';
+import { HL_MAX_NOTIONAL } from './limit-orders.ts';
 import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
@@ -2304,10 +2305,20 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const ws = await openPrivate({ key, secret }, owner, tracked, notify, lost, socket);
       return { ws, prices: executionPrices(socket, tracked) };
     },
-    async place(intent, watch, ws) {
+    async place(intent, watch, ws, dividendNative) {
       try {
         check(isTradingVenue(intent.venue));
         validIntent(intent);
+        // 仅限制新单。旧版委托仍能按原号查询和撤单，除息专用原生标识来自服务端授权。
+        if (intent.venue === 'HYPERLIQUID') {
+          const info = parseSymbolInfo(intentSymbol(intent));
+          check(info?.quote === 'USDC' && !isMarketOrder(intent) && intent.text.startsWith('cx-'));
+          if (dividendNative !== 'xyz:' + info.base) {
+            const px = new Decimal(intent.price);
+            check((intent.tif === 'IOC' || intent.tif === 'POC') && (px.isInteger() || px.sd() <= 5)
+              && px.dp() <= 6 && px.mul(intent.qty).lte(HL_MAX_NOTIONAL));
+          }
+        }
         if (isIncrementalOrder(intent)) check(id(uid) && beforeSubmit);
       } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
       bound(watch, intent);

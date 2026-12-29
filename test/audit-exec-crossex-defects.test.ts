@@ -1266,7 +1266,8 @@ test('Defect #19 [P1] src/crossex/rebalance.ts: repairMetrics and addRisk resolv
   };
   const usdcMkt: Market = {
     gate: cxQuote('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
-    short: cxQuote('HYPERLIQUID', 'HYPERLIQUID_FUTURE_EWY_USDC', '50', now),
+    short: { ...cxQuote('HYPERLIQUID', 'HYPERLIQUID_FUTURE_EWY_USDC', '50', now, cxRule({ hlMaxNotional: '5000000' })),
+      bookSpec: { native: 'EWY', at: now, value: '1', step: '0.1', tick: '0.01' } },
   };
   const missingFx = computeRebalanceMetrics({
     pair: usdcPair,
@@ -1297,34 +1298,16 @@ test('Defect #19 [P1] src/crossex/rebalance.ts: repairMetrics and addRisk resolv
       leverageBySymbol: { BINANCE_FUTURE_KORU_USDT: '20', HYPERLIQUID_FUTURE_EWY_USDC: '20' },
     }),
     market: usdcMkt,
-    config: { ...DEFAULT_REBALANCE_CONFIG, indexTarget: false, maxCarryBps: undefined, maxEwyUsd: undefined, maxDailyAddUsd: undefined },
+    config: { ...DEFAULT_REBALANCE_CONFIG, indexTarget: false, slippageBps: 10, maxCarryBps: undefined, maxEwyUsd: undefined, maxDailyAddUsd: undefined },
     now,
   });
   assert.equal(distinctUsdc.ready, true, `Expected ready=true, got blockedReason=${distinctUsdc.blockedReason}`);
   assert.equal(distinctUsdc.targetSymbol, 'HYPERLIQUID_FUTURE_EWY_USDC');
   assert.equal(distinctUsdc.orderQty, '50');
-  assert.equal(distinctUsdc.estimatedNotionalUsd, '2000.00');
+  assert.equal(distinctUsdc.estimatedNotionalUsd, '2002.40');
 });
 
 // ---------------------------------------------------------------------------
-test('CrossEx 页面目录在计数与截断前排除 Hyperliquid 主盘和分市场，内部目录仍可识别', async () => {
-  const row = { business_type: 'FUTURE', state: 'live', lot_size: '1', tick_size: '0.1', min_size: '1',
-    max_limit_size: '100', max_market_size: '50', default_leverage: '5', support_cross: true };
-  const catalog = createCatalog(async () => Response.json([
-    { ...row, symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', exchange_type: 'HYPERLIQUID', tag: '' },
-    { ...row, symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', exchange_type: 'HYPERLIQUID', tag: 'xyz' },
-    { ...row, symbol: 'GATE_FUTURE_PUMP_USDT', exchange_type: 'GATE' },
-  ]));
-  const mod = crossExModule({ catalog: catalog.search } as unknown as CrossExService);
-  const route = mod.http!.routes.find(r => r.path === '/api/crossex/catalog')!;
-  const response = await route.handle(makeModuleRequest({ method: 'GET', access: 'session',
-    url: 'http://localhost/api/crossex/catalog?limit=1&forPairSelection=false' }));
-  assert.ok('body' in response);
-  const body = response.body as Awaited<ReturnType<typeof catalog.search>>;
-  assert.deepEqual([body.totalCrossPerps, body.totalMatches, body.items.map(i => i.symbol)], [1, 1, ['GATE_FUTURE_PUMP_USDT']]);
-  assert.deepEqual((await catalog.search({ venue: 'HYPERLIQUID' })).items.map(item => item.tag), ['xyz', '']);
-});
-
 // Defect #20: src/crossex/catalog.ts & src/crossex/module.ts — NaN limit guard, backward clock-jump reload, HTTP 400 invalid_param
 // ---------------------------------------------------------------------------
 test('Defect #20 [P2] src/crossex/catalog.ts & module.ts: search({ limit: NaN }) preserves 80-item default, backward clock reloads, and HTTP rejects bad limit', async t => {

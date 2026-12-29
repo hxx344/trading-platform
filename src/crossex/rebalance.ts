@@ -9,7 +9,7 @@ import { beforeRebalanceWindow, cleanMakerReport, isFatalOrderRejection, makerBa
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
-import { lighterOrderIssue } from './lighter-rules.ts';
+import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { requiredMarginForGenericLeg } from './pair-pricing.ts';
 import { riskHeld } from './pricing.ts';
 import { recordRebalanceCost } from './portfolio-cost.ts';
@@ -25,7 +25,7 @@ import {
   closeOrderSide,
   DEFAULT_REBALANCE_CONFIG,
   fxRateForCoin,
-  hasLighter,
+  hasLimitOnlyLeg,
   intentSymbol,
   koreaPair, isLegacyKoruPair,
   openOrderSide,
@@ -193,7 +193,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const metrics = rebalanceMetrics(input);
   if (metrics.ready && metrics.orderQty && metrics.limitPrice && input.market && metrics.targetLeg) {
     const quote = metrics.targetLeg === 'legA' ? input.market.gate : input.market.short;
-    const issue = lighterOrderIssue(quote, metrics.orderQty, metrics.limitPrice, metrics.reduceOnly);
+    const issue = limitOrderIssue(quote, metrics.orderQty, metrics.limitPrice, metrics.reduceOnly);
     if (issue) return { ...metrics, ready: false, blockedReason: issue };
   }
   return metrics;
@@ -239,6 +239,10 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     inCloseWindow,
   };
 
+  if (market && [pair.legA, pair.legB].some((leg, i) => {
+    const q = i ? market.short : market.gate;
+    return leg.venue === 'HYPERLIQUID' && (leg.symbol !== q.symbol || !mainHyperliquidQuote(q));
+  })) return { ...base, blockedReason: 'Hyperliquid 主盘交易规格不可用' };
   const unitIssue = pepeOpeningIssue(pair);
   if (unitIssue) return { ...base, blockedReason: unitIssue };
   const absA = new D(legAQty).abs();
@@ -330,9 +334,9 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     if (orderQty.lt(ruleB.min)) {
       return { ...filled, needsRebalance: false, blockedReason: `建议减仓量 ${orderQty.toFixed()} 低于最小下单量 ${ruleB.min}` };
     }
-    const px = side === 'BUY'
+    const px = inwardPrice(market.short, side === 'BUY'
       ? down(new D(market.short.ask).times(new D(1).plus(slip)), ruleB.tick)
-      : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick);
+      : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick), side === 'BUY');
     const depth = checkBookDepthWithinLimit(market.short, orderQty, side, px);
     if (!depth.ok) {
       return { ...filled, ready: false, blockedReason: `对冲腿盘口在滑点保护价 ${px.toFixed()} 内深度不足（可成交 ${depth.fillable.toFixed()} / 需 ${orderQty.toFixed()}）` };
@@ -413,9 +417,9 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     if (orderQty.lt(ruleA.min)) {
       return { ...filled, needsRebalance: false, cappedByRisk: true, cappedReason: `${cappedReason ?? '触及风险红线'}，且锚腿可减量不足起订量` };
     }
-    const px = side === 'BUY'
+    const px = inwardPrice(market.gate, side === 'BUY'
       ? down(new D(market.gate.ask).times(new D(1).plus(slip)), ruleA.tick)
-      : up(new D(market.gate.bid).times(new D(1).minus(slip)), ruleA.tick);
+      : up(new D(market.gate.bid).times(new D(1).minus(slip)), ruleA.tick), side === 'BUY');
     const depth = checkBookDepthWithinLimit(market.gate, orderQty, side, px);
     if (!depth.ok) {
       return { ...filled, ready: false, cappedByRisk: true, cappedReason, blockedReason: `锚腿盘口在滑点保护价 ${px.toFixed()} 内深度不足（可成交 ${depth.fillable.toFixed()} / 需 ${orderQty.toFixed()}）` };
@@ -448,17 +452,17 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     return { ...filled, ready: false, blockedReason: market.short.capacityError ?? '对冲腿开仓容量已过期' };
   }
   const side = openOrderSide(pair.legB.side);
-  const px = side === 'BUY'
+  const px = inwardPrice(market.short, side === 'BUY'
     ? down(new D(market.short.ask).times(new D(1).plus(slip)), ruleB.tick)
-    : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick);
+    : up(new D(market.short.bid).times(new D(1).minus(slip)), ruleB.tick), side === 'BUY');
   const shared = !accountBNotional.eq(legBNotional);
-  const lighter = hasLighter(pair);
-  const unit = pair.navQtyRatio || shared || lighter ? D.max(markB, px, market.short.bid) : korea ? D.max(markB, px) : markB;
+  const limitOnly = hasLimitOnlyLeg(pair);
+  const unit = pair.navQtyRatio || shared || limitOnly ? D.max(markB, px, market.short.bid) : korea ? D.max(markB, px) : markB;
   const targetQty = absDelta.div(markB.times(fxB));
-  const room = korea || pair.navQtyRatio || lighter ? D.max(0, D.min(ewyRoom, tierHeadroom, marginCapUsd, market.short.capacity ?? Infinity,
+  const room = korea || pair.navQtyRatio || limitOnly ? D.max(0, D.min(ewyRoom, tierHeadroom, marginCapUsd, market.short.capacity ?? Infinity,
     account.openBlocked ? 0 : Infinity)) : maxSafeAddUsd;
   const rawQty = D.min(targetQty, room.div(unit.times(fxB)));
-  if ((korea || pair.navQtyRatio || shared || lighter) && rawQty.lt(targetQty) && !cappedByRisk) {
+  if ((korea || pair.navQtyRatio || shared || limitOnly) && rawQty.lt(targetQty) && !cappedByRisk) {
     cappedByRisk = true;
     cappedReason = '已按保护价和可用额度封顶';
   }
@@ -477,7 +481,7 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
       cappedReason: cappedReason ?? `封顶后可加量 ${orderQty.toFixed()} 低于最小下单量 ${minB.toFixed()}`,
     };
   }
-  if (korea || pair.navQtyRatio || shared || lighter) {
+  if (korea || pair.navQtyRatio || shared || limitOnly) {
     const issue = addRisk(input, market.short, orderQty, px, absB, side, korea);
     if (issue) return { ...filled, ready: false, blockedReason: issue };
   }
@@ -493,7 +497,7 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     orderSide: side,
     reduceOnly: false,
     orderQty: orderQty.toFixed(),
-    estimatedNotionalUsd: orderQty.times(pair.navQtyRatio || lighter ? unit : markB).times(fxB).toFixed(2, D.ROUND_CEIL),
+    estimatedNotionalUsd: orderQty.times(pair.navQtyRatio || limitOnly ? unit : markB).times(fxB).toFixed(2, D.ROUND_CEIL),
     limitPrice: px.toFixed(),
     cappedByRisk,
     cappedReason,
@@ -511,7 +515,7 @@ function addRisk(input: ComputeRebalanceInput, q: Quote, qty: Decimal, limit: De
   const quoteCoin = quoteCoinOf(q.symbol);
   const rate = fxRateForCoin(quoteCoin, account.assetPrices);
   if (!rate) return `缺少 ${quoteCoin ?? '计价币'} 估值`;
-  if (hasLighter(input.pair) && q.rule.supportCross === false && quoteCoin && quoteCoin !== 'USDT' &&
+  if (hasLimitOnlyLeg(input.pair) && q.rule.supportCross === false && quoteCoin && quoteCoin !== 'USDT' &&
       !account.assetCoins?.includes(quoteCoin)) {
     const label = `${q.venue} ${baseCoinOf(q.symbol) ?? q.symbol}`;
     return `${label} 仅支持逐仓模式，账户未检测到对应保证金币种 ${quoteCoin}`;
@@ -545,7 +549,7 @@ function repairMetrics(input: ComputeRebalanceInput, base: RebalanceMetrics, rep
   if (!rule || !q.bid || !q.ask || !q.mark || q.error || stale(q.at, now, 6000) || stale(q.ruleAt, now, 30000)) return fail('修复盘口或规则不可用');
   const side = reduceOnly ? closeOrderSide(target.side) : openOrderSide(target.side);
   const slip = new D(config.slippageBps).div(10000);
-  const px = side === 'BUY' ? down(new D(q.ask).mul(slip.plus(1)), rule.tick) : up(new D(q.bid).mul(new D(1).minus(slip)), rule.tick);
+  const px = inwardPrice(q, side === 'BUY' ? down(new D(q.ask).mul(slip.plus(1)), rule.tick) : up(new D(q.bid).mul(new D(1).minus(slip)), rule.tick), side === 'BUY');
   const held = useA ? a : b;
   const other = useA ? b : a;
   const max = reduceOnly ? (other.isZero() ? held : D.max(0, held.minus(rule.min))) : new D(rule.maxLimit);
@@ -1342,9 +1346,9 @@ export async function executeRebalance(
       limitPriceStr = tightenedLimit.toFixed();
     }
 
-    const issue = lighterOrderIssue(targetQuote, orderQtyStr, limitPriceStr, metrics.reduceOnly);
+    const issue = limitOrderIssue(targetQuote, orderQtyStr, limitPriceStr, metrics.reduceOnly);
     if (issue) throw conflict(issue);
-    if (hasLighter(pair) && !metrics.reduceOnly) {
+    if (hasLimitOnlyLeg(pair) && !metrics.reduceOnly) {
       const risk = addRisk({ pair, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol,
         account, market: freshMarket, config: currentReb.config, now: now() }, targetQuote,
         new D(orderQtyStr), new D(limitPriceStr), new D(ownedQtyFor(book.state, metrics.targetSymbol)).abs(),
@@ -1356,7 +1360,7 @@ export async function executeRebalance(
       const targetMark = targetQuote.mark;
       const targetFx = fxRateForCoin(quoteCoinOf(metrics.targetSymbol), account.assetPrices);
       const estUsd = targetMark && targetFx
-        ? Number(new D(orderQtyStr).times(pair.navQtyRatio || hasLighter(pair) ? D.max(targetMark, limitPriceStr, targetQuote.bid ?? 0) : koreaPair(pair) ? D.max(targetMark, limitPriceStr, freshMarket.gate.bid && metrics.targetLeg === 'legA' ? freshMarket.gate.bid : 0) : targetMark).times(targetFx).toFixed(2, D.ROUND_CEIL))
+        ? Number(new D(orderQtyStr).times(pair.navQtyRatio || hasLimitOnlyLeg(pair) ? D.max(targetMark, limitPriceStr, targetQuote.bid ?? 0) : koreaPair(pair) ? D.max(targetMark, limitPriceStr, freshMarket.gate.bid && metrics.targetLeg === 'legA' ? freshMarket.gate.bid : 0) : targetMark).times(targetFx).toFixed(2, D.ROUND_CEIL))
         : (metrics.estimatedNotionalUsd ? Number(metrics.estimatedNotionalUsd) : null);
       releaseQuota = opts.checkL205(estUsd !== null && Number.isFinite(estUsd) && estUsd > 0 ? estUsd : null, true, pair);
     }

@@ -1032,6 +1032,24 @@ const makerRow = { ...order, text: maker.text, time_in_force: 'RPI', state: 'PAR
 const ack = { text: maker.text, order_id: order.order_id };
 const byId = 'orders/' + ack.order_id;
 
+test('Hyperliquid 主盘新单只接受 USDC 限价 POC/IOC，原号、数量、价格和只减标记不变', async () => {
+  const symbol = 'HYPERLIQUID_FUTURE_PUMP_USDC';
+  const target: Intent = { ...ordinary, venue: 'HYPERLIQUID', symbol, text: 'cx-m-' + uuid, price: '0.003', qty: '10000' };
+  for (const next of [target, { ...target, tif: 'IOC' as const, text: 'cx-i-' + uuid + '-0123456789abcdef', reduceOnly: true }]) {
+    const { client, calls } = fixture({ orders: { ...ack, text: next.text } }, () => {}, '19');
+    assert.equal(await client.place(next), ack.order_id);
+    assert.deepEqual(JSON.parse(calls[0].body), { symbol, text: next.text, side: next.side, qty: next.qty,
+      price: next.price, type: 'LIMIT', time_in_force: next.tif, position_side: 'NONE', reduce_only: String(next.reduceOnly) });
+  }
+  const { client, calls } = fixture({}, () => {}, '19');
+  for (const patch of [{ symbol: 'HYPERLIQUID_FUTURE_PUMP_USDT' }, { price: '0.123456' }, { price: '0.0000001' },
+    { price: '501' }, { tif: 'FOK', text: 'cx-f-' + uuid }, { tif: undefined, text: 'cx-f-' + uuid },
+    { tif: 'RPI', text: 'cx-r-' + uuid }, { orderType: 'MARKET', price: '', tif: 'IOC' }] as const) {
+    await assert.rejects(client.place({ ...target, ...patch }), OrderRejected);
+  }
+  assert.equal(calls.length, 0);
+});
+
 test('CrossEx Lighter 只发同合约 POC 和限价 IOC，回退须只减，拒单不自动切模式', async () => {
   const symbol = 'LIGHTER_FUTURE_TRUMP_USDC';
   const target: Intent = { ...ordinary, venue: 'LIGHTER', symbol, text: 'cx-m-' + uuid, price: '0.751', qty: '100' };
@@ -2871,12 +2889,17 @@ test('ADL 市价只减 cx-reb-adl-* 校验、回显参考价兼容、RISK_CHECK_
       orderType: 'MARKET', tif: 'IOC', text: adlText,
     };
     const { client, calls } = fixture({ orders: { order_id: '9001', text: adlText } }, () => {}, '19');
-    assert.equal(await client.place(intent), '9001');
-    const body = JSON.parse(calls[0]!.body) as Record<string, unknown>;
-    assert.equal(body.type, 'MARKET');
-    assert.equal(body.time_in_force, 'IOC');
-    assert.equal(body.reduce_only, 'true');
-    assert.equal('price' in body, false);
+    if (venue === 'HYPERLIQUID') {
+      await assert.rejects(client.place(intent), OrderRejected);
+      assert.equal(calls.length, 0);
+    } else {
+      assert.equal(await client.place(intent), '9001');
+      const body = JSON.parse(calls[0]!.body) as Record<string, unknown>;
+      assert.equal(body.type, 'MARKET');
+      assert.equal(body.time_in_force, 'IOC');
+      assert.equal(body.reduce_only, 'true');
+      assert.equal('price' in body, false);
+    }
 
     // lookup 回显参考价仍匹配并规范化为空串
     const echoed = await fixture({

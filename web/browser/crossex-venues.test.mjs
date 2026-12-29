@@ -134,12 +134,11 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
         updatedAt: Date.now(),
         stale: false,
         error: null,
-        totalCrossPerps: 3,
-        totalMatches: 3,
+        totalCrossPerps: 2,
+        totalMatches: 2,
         items: [
           { symbol: 'GATE_FUTURE_EWY_USDT', venue: 'GATE', base: 'EWY', quote: 'USDT', step: '0.1', tick: '0.01', min: '0.1', minNotional: '5', maxLimit: '50000', maxMarket: '10000', defaultLeverage: '25', supportRpi: true, supportCross: true },
-          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: null, maxMarket: null, defaultLeverage: '20', supportRpi: false, supportCross: false },
-          { symbol: 'BYBIT_FUTURE_EWY_USDC', venue: 'BYBIT', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: '500', maxMarket: '100', defaultLeverage: '20', supportRpi: false, supportCross: false },
+          { symbol: 'HYPERLIQUID_FUTURE_EWY_USDC', tag: 'xyz', venue: 'HYPERLIQUID', base: 'EWY', quote: 'USDC', step: '0.001', tick: '0.01', min: '0.001', minNotional: '10', maxLimit: null, maxMarket: null, defaultLeverage: '20', supportRpi: false, supportCross: false },
         ],
       }),
     });
@@ -193,19 +192,13 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await page.setViewportSize(viewport);
   await page.locator('.cx-korea-conditions summary').click();
 
-  // 即便旧目录含 Hyperliquid，两腿均不可选择。其他场所的逐仓提示保留。
+  // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
   await page.getByRole('button', { name: /自定义/ }).click();
-  await page.getByText(/可选 8 家交易所/).waitFor();
-  for (const label of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）']) {
-    const venues = page.getByLabel(label + ' 交易所');
-    assert.equal(await venues.locator('option').count(), 8);
-    assert.equal(await venues.locator('option[value="HYPERLIQUID"]').count(), 0);
-  }
-  await page.getByLabel('对冲腿 B（自动配平腿） 交易所').selectOption('BYBIT');
+  await page.getByLabel('对冲腿 B（自动配平腿） 交易所').selectOption('HYPERLIQUID');
   const legBSelect = page.getByLabel('对冲腿 B（自动配平腿） 合约');
-  await legBSelect.selectOption('BYBIT_FUTURE_EWY_USDC');
-  assert.equal(await page.locator('.cx-picker option[value^="HYPERLIQUID_"]').count(), 0);
-  assert.match(await legBSelect.locator('option:checked').innerText(), /仅逐仓/);
+  await legBSelect.locator('option[value="HYPERLIQUID_FUTURE_EWY_USDC"]').waitFor({ state: 'attached' });
+  await legBSelect.selectOption('HYPERLIQUID_FUTURE_EWY_USDC');
+  assert.match(await legBSelect.locator('option:checked').innerText(), /分市场仅供查看行情/);
   await page.getByText('仅逐仓，不与全仓互抵保证金').waitFor();
   await layout(page, '1280-multi-pair-custom');
 

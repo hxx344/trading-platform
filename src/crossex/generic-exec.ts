@@ -1,7 +1,7 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
-import { lighterOrderIssue } from './lighter-rules.ts';
+import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
@@ -24,8 +24,9 @@ import {
   fxRateForCoin,
   hasContinuousReprice,
   intentSymbol,
-  hasLighter,
-  lighterModeIssue,
+  hasLimitOnlyLeg,
+  limitOnlyVenue,
+  pairModeIssue,
   koreaPair,
   isLegacyKoruPair,
   splitOpenPlan,
@@ -501,7 +502,7 @@ async function submitAndWait(
     const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
       && link.ws.uid === book.state.binding?.uid && !book.state.job?.plan.dividendMandate &&
       (isMakerTif(intent.tif) || intent.tif === 'IOC') ? link.ws : undefined;
-    const orderId = await placeApi.place(intent, watch, ws);
+    const orderId = await placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
     watch.record([{ orderId }]);
     if (opts?.receipts) {
       opts.receipts.accepted = orderId;
@@ -1055,7 +1056,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const markFirst = qFirstAfter.mark;
     const markSecond = qSecondAfter.mark;
     const sizes = pepeHedge(pair);
-    if ((sizes || hasLighter(pair)) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
+    if ((sizes || hasLimitOnlyLeg(pair)) && (qSecondAfter.symbol !== secondLeg.symbol || qSecondAfter.venue !== secondLeg.venue ||
         qFirstAfter.symbol !== firstLeg.symbol || qFirstAfter.venue !== firstLeg.venue || qSecondAfter.error || qSecondAfter.halted)) {
       return failHedge('首腿已成交，对冲盘口或合约不可用，请核对持仓');
     }
@@ -1144,8 +1145,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       limitSecond = secondSide === 'BUY' ? D.min(limitSecond, bound) : D.max(limitSecond, bound);
       limitSecond = pepeSecondLimit(sizes, makerLeg === 'A', orderFirst, secondSide === 'BUY', plan.spreadBps, ruleSecond.tick, limitSecond);
     }
+    if (firstLeg.venue === 'HYPERLIQUID' && !plan.dividendMandate && !mainHyperliquidQuote(qFirstAfter)) {
+      return failHedge('首腿已成交，Hyperliquid 主盘交易规格不可用，请核对持仓');
+    }
+    limitSecond = inwardPrice(qSecondAfter, limitSecond, secondSide === 'BUY');
     const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
-    const limitIssue = lighterOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing);
+    const limitIssue = limitOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing);
     if (limitIssue) return failHedge(`${firstLabel} 已成交，${limitIssue}，请核对持仓`);
     const minSecond = opening && ruleSecond.minNotional !== null
       ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
@@ -1334,7 +1339,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') return;
   const { plan } = job, pair = resolvePair(plan);
   requireTradingPair(pair);
-  if (lighterModeIssue(pair, plan.mode, plan.makerLeg)) return;
+  if (pairModeIssue(pair, plan.mode, plan.makerLeg)) return;
   const opening = plan.action === 'open', maker = resolveMakerLeg(plan), aFirst = maker === 'A';
   const { makerSpec: lead, hedgeSpec: other } = resolveRoleSpecs(pair, maker);
   const { legA, legB } = pair;
@@ -1401,6 +1406,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (sizes && !rollback && (add || !isMakerMode(plan.mode))) {
     limit = pepeSecondLimit(sizes, aFirst, first, buy, plan.spreadBps, rule.tick, limit);
   }
+  limit = inwardPrice(q, limit, buy);
   let expires = account.at + 6000;
   let reserve: number | undefined;
   let singleMargin: string | undefined;
@@ -1408,7 +1414,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     // Current holdings already include the first fill and any partial hedge.
     // Verify the original ratio, but price only the missing increment.
     const leadQuote = aFirst ? quotes.gate : quotes.short;
-    if (account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
+    if ((lead.venue === 'HYPERLIQUID' && !mainHyperliquidQuote(leadQuote)) ||
+        account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
         quotes.gate.venue !== legA.venue || quotes.short.venue !== legB.venue ||
         !leadQuote.rule || leadQuote.halted || quoteErrors(leadQuote, now(), false).length ||
         !new D(leadQuote.mark!).gt(0) || !new D(leadQuote.ask!).gt(leadQuote.bid!) || !new D(leadQuote.bid!).gt(0) ||
@@ -1446,6 +1453,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       if (!anchor.gt(0) || !ratio.gt(0)) throw conflict('首腿成交价或价差无效');
       limit = buy ? D.min(limit, down(anchor.div(ratio), rule.tick)) : D.max(limit, up(anchor.times(ratio), rule.tick));
     }
+    limit = inwardPrice(q, limit, buy);
     if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
       throw conflict('自动补齐数量低于最小名义额');
     }
@@ -1484,10 +1492,10 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (!limit.gt(0) || !depth || (buy ? depth.last.gt(limit) : depth.last.lt(limit))) {
     throw conflict('自动修复保护价内深度不足');
   }
-  const issue = lighterOrderIssue(q, qty.toFixed(), limit.toFixed(), !add);
+  const issue = limitOrderIssue(q, qty.toFixed(), limit.toFixed(), !add);
   if (issue) throw conflict(issue);
   // IOC 可部分成交。补差沿用 cx-i 归入已对冲量，回退保留 cx-br 并单独累计已减量。
-  const ioc = leg.venue === 'LIGHTER' || (hasLighter(pair) && leg.venue === 'HYPERLIQUID');
+  const ioc = limitOnlyVenue(leg.venue);
   const intent: Intent = {
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
     orderType: 'LIMIT', tif: ioc ? 'IOC' : 'FOK',

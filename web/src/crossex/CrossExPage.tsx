@@ -5,8 +5,8 @@ import { ImpactTable, CostComparison } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
-import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, UNSUPPORTED_HYPERLIQUID_PAIR, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, hasLighter, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
+import { accountLevFor, baseCoinOf, limitOnlyVenue, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
@@ -34,7 +34,8 @@ type TextField = Exclude<keyof Draft, 'conditions' | 'timed' | 'unit' | 'action'
 function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const { preview, draft, edit, estimate, busy, deny, now, activePair, isLegacyPair, isLegacyExec, switchingShort } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
-  const lighter = hasLighter(activePair);
+  const limitVenues = [...new Set([activePair.legA.venue, activePair.legB.venue].filter(limitOnlyVenue))];
+  const limitLabel = limitVenues.map(v => v === 'LIGHTER' ? 'Lighter' : 'Hyperliquid').join(' 和 ');
   const maker = isMakerMode(draft.mode);
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);
@@ -46,8 +47,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const hedgeTag = isLegacyPair && draft.short === 'BINANCE' && makerLeg === 'A' ? '市价' : 'IOC';
   const rpiSupportedA = isLegacyPair
     ? state.market.gate.rule?.supportRpi !== false
-    : activePair.legA.venue !== 'LIGHTER' && state.market.gate.rule?.supportRpi === true;
-  const rpiSupportedB = activePair.legB.venue !== 'LIGHTER' && state.market.short.rule?.supportRpi === true;
+    : !limitOnlyVenue(activePair.legA.venue) && state.market.gate.rule?.supportRpi === true;
+  const rpiSupportedB = !limitOnlyVenue(activePair.legB.venue) && state.market.short.rule?.supportRpi === true;
   const anyRpiSupported = isLegacyPair || rpiSupportedA || rpiSupportedB;
   const makerRpiSupported = makerLeg === 'A' ? rpiSupportedA : rpiSupportedB;
   const rpiHint = !anyRpiSupported
@@ -97,7 +98,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   function selectRpi() {
     if (switchingShort || !anyRpiSupported) return;
     let nextMakerLeg = draft.makerLeg;
-    if (nextMakerLeg === 'A' && (isLegacyPair ? !rpiSupportedA : state.market.gate.rule?.supportRpi !== true) && rpiSupportedB) nextMakerLeg = 'B';
+    if (nextMakerLeg === 'A' && !rpiSupportedA && rpiSupportedB) nextMakerLeg = 'B';
     else if (nextMakerLeg === 'B' && !rpiSupportedB && (isLegacyPair || rpiSupportedA)) nextMakerLeg = 'A';
     edit({ mode: 'rpi', makerLeg: nextMakerLeg });
   }
@@ -135,11 +136,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         </div>}
         {isolatedLeg && <Callout tone="warning">所选组合含逐仓合约，仅逐仓、不与全仓互抵保证金。</Callout>}
         <div className="cx-seg cx-modes" role="group" aria-label="执行模式">
-          <button type="button" aria-pressed={draft.mode === 'fok'} disabled={lighter} title={lighter ? 'Lighter 永续不支持 FOK' : undefined} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
+          <button type="button" aria-pressed={draft.mode === 'fok'} disabled={!!limitLabel} title={limitLabel ? limitLabel + ' 永续不支持 FOK' : undefined} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
           <button type="button" aria-pressed={draft.mode === 'maker'} aria-label={'普通 Maker 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'maker' })}>Maker + {hedgeTag}</button>
           <button type="button" aria-pressed={draft.mode === 'rpi'} disabled={!anyRpiSupported} title={anyRpiSupported ? undefined : '当前组合两条腿均不支持 RPI 挂单'} aria-label={'RPI 挂单 + ' + hedgeTag + ' 对冲'} onClick={selectRpi}>RPI + {hedgeTag}</button>
         </div>
-        {lighter && <small className="muted">Lighter 永续支持普通挂单和限价 IOC 对冲，不支持双 FOK。</small>}
+        {limitLabel && <small className="muted">{limitLabel} 永续支持普通挂单和限价 IOC 对冲，不支持双 FOK。</small>}
         {maker && <div className="cx-line">
           <b>挂单腿（Maker）</b>
           <div className="cx-seg" role="group" aria-label="挂单腿">
@@ -272,7 +273,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
   });
   if (!contracts) return <CrossExDesk {...props} />;
-  let detail = contracts.includes('HYPERLIQUID_FUTURE_') ? UNSUPPORTED_HYPERLIQUID_PAIR : catalog.error?.message;
+  let detail = catalog.error?.message;
   if (symbols && catalog.data) {
     try {
       const pair = resolveEntry(symbols, catalog.data);
@@ -367,6 +368,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       </div>
     </CrossExPairBar>
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
+      : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
       : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调整杠杆和调仓。切换行情不会更改已保存的自动调仓设置。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />

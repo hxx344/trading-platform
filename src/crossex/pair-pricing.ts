@@ -2,8 +2,8 @@
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
-import { lighterOrderIssue } from './lighter-rules.ts';
-import { hasLighter, lighterModeIssue, koreaPair } from './pair.ts';
+import { inwardPrice, limitOrderIssue } from './limit-orders.ts';
+import { hasLimitOnlyLeg, pairModeIssue, koreaPair } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
@@ -258,11 +258,11 @@ export function computePairPricing(
     roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
   };
 
-  const modeIssue = lighterModeIssue(pair, plan.mode, plan.makerLeg);
+  const modeIssue = pairModeIssue(pair, plan.mode, plan.makerLeg, plan.dividendMandate);
   if (modeIssue) result.errors.push(modeIssue);
   const unitIssue = opening && pepeOpeningIssue(pair);
   if (unitIssue) result.errors.push(unitIssue);
-  if ((sizes || hasLighter(pair)) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
+  if ((sizes || hasLimitOnlyLeg(pair)) && (qA.symbol !== legA.symbol || qA.venue !== legA.venue ||
       qB.symbol !== legB.symbol || qB.venue !== legB.venue)) result.errors.push('盘口与所选合约不匹配');
   if (plan.dividendMandate?.nativeA && qA.bookSpec?.native !== plan.dividendMandate.nativeA)
     result.errors.push('原生合约与除息授权不一致');
@@ -325,6 +325,8 @@ export function computePairPricing(
     if (!limitA.mod(qA.rule.tick).isZero() || !limitB.mod(qB.rule.tick).isZero())
       result.errors.push('确认后价格步长已变更');
   }
+  limitA = inwardPrice(qA, limitA, sideA === 'BUY');
+  limitB = inwardPrice(qB, limitB, sideB === 'BUY');
   if ((!makerMode || makerLeg === 'B') && !limitA.gt(0)) {
     result.errors.push(`${labelA} 无法按当前滑点生成有效限价`);
     return result;
@@ -370,6 +372,8 @@ export function computePairPricing(
       preClampedMakerB = clampMakerPx(sideB, passiveMakerB, qB.rule.tick, sideA, estOppLastA, qA.rule.tick, effFxA, effFxB);
     }
   }
+  preClampedMakerA = inwardPrice(qA, preClampedMakerA, sideA === 'BUY');
+  preClampedMakerB = inwardPrice(qB, preClampedMakerB, sideB === 'BUY');
   const takerMinPxA = sideA === 'BUY' ? D.min(limitA, new D(qA.ask)) : limitA;
   const takerMinPxB = sideB === 'BUY' ? D.min(limitB, new D(qB.ask)) : limitB;
   const effMinPriceA = opening
@@ -492,6 +496,8 @@ export function computePairPricing(
     }
   }
 
+  finalMakerPxA = inwardPrice(qA, finalMakerPxA, sideA === 'BUY');
+  finalMakerPxB = inwardPrice(qB, finalMakerPxB, sideB === 'BUY');
   if (makerMode && makerLeg === 'A') {
     if (finalMakerPxA.gt(0)) {
       result.gateLimit = finalMakerPxA.toFixed();
@@ -543,8 +549,8 @@ export function computePairPricing(
   }
 
   for (const [q, qty, limit] of [[qA, nextA, result.gateLimit], [qB, nextB, result.shortLimit]] as const) {
-    if (limit && q.venue === 'LIGHTER') {
-      const issue = lighterOrderIssue(q, qty.toFixed(), limit, !opening);
+    if (limit && !(q === qA && plan.dividendMandate?.nativeA && q.bookSpec?.native === plan.dividendMandate.nativeA && plan.dividendMandate.nativeA.startsWith('xyz:'))) {
+      const issue = limitOrderIssue(q, qty.toFixed(), limit, !opening);
       if (issue) result.errors.push(issue);
     }
   }

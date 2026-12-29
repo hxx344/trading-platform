@@ -19,7 +19,7 @@ import {
   checkAdlStep, hasAdlShares, observePortfolioAdl, outstandingAdlTime, portfolioAdlHistory, reportPortfolioAdl, sameAdlOrder as sameOrder,
   type AdlObservation,
 } from './portfolio-adl.ts';
-import { lighterOrderIssue } from './lighter-rules.ts';
+import { inwardPrice, limitOrderIssue } from './limit-orders.ts';
 import { isMarketOrder, isTradingVenue, type Account, type AdlOrder, type AdlPhase, type AdlRank, type AdlSnapshot, type AdlView, type Intent, type Job, type Order, type PairConfig, type Venue } from './types.ts';
 
 // Use integer step counts. Never round a quotient up through the neutral point.
@@ -598,10 +598,11 @@ function adlBatchSize(
       limitPrice = D.max(buffered, bestCap, markCap).div(tick).ceil().mul(tick);
       if (limitPrice.gt(worst)) limitPrice = worst;
     }
-    if (!limitPrice.gt(0) || !limitPrice.mod(tick).isZero()) {
+    limitPrice = inwardPrice(q, limitPrice, side === 'BUY');
+    if (!limitPrice.gt(0) || !limitPrice.mod(tick).isZero() || (side === 'BUY' ? limitPrice.lt(worst) : limitPrice.gt(worst))) {
       throw new AdlRetryError('book', '保护限价计算无效，等待盘口刷新', 'waiting-book');
     }
-    const issue = lighterOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true);
+    const issue = limitOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true);
     if (issue) throw new AdlStopError('unsupported', issue);
     return { side, qty, worst, best, limitPrice, tier: cfg.tier, depthShrunk, minOrder };
   }

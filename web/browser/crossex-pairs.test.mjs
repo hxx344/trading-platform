@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { pairKey } from '../../src/crossex/pair.ts';
 import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
+import { pumpFeed, gate, hl } from '../../test/crossex-hyperliquid-fixture.ts';
 import { layout, quote, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
@@ -139,72 +139,104 @@ test('CrossEx 导入 KORU 后双向切换空腿，Maker 保护价与滑点提示
   }
 });
 
-test('CrossEx 拒绝 Gate 与 Hyperliquid 的双向 PUMP 旧链接，不发目录、盘口、状态或交易请求', async t => {
-  const { site } = await tradingSite(t);
+test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后只减平仓，1280 / 390', { timeout: 55000 }, async t => {
   const browser = await launchBrowser();
   t.after(async () => browser.close());
-  const page = await openPage(t, browser, site);
-  const paths = [];
-  await page.route('**/api/crossex/**', route => {
-    paths.push(new URL(route.request().url()).pathname);
-    return route.abort();
-  });
-  const legs = ['GATE_FUTURE_PUMP_USDT', 'HYPERLIQUID_FUTURE_PUMP_USDC'];
-  for (const size of [viewport, mobile]) {
-    await page.setViewportSize(size);
-    await page.goto(site.origin + '/#/crossex/' + legs.join('/'));
-    await page.getByText('CrossEx 双腿组合不支持 Hyperliquid').waitFor();
-    assert.equal(await page.locator('.cx-desk, .cx-quotes, .cx-ticket').count(), 0);
-    assert.equal(await page.getByRole('link', { name: '打开默认组合' }).getAttribute('href'), '#/crossex');
-    await layout(page, size.width + '-hl-unsupported');
-    legs.reverse();
+  for (const reverse of [false, true]) {
+    const { site, service, flags, orders } = await tradingSite(t, { GATE: '5', BINANCE: '5', OKX: '5' });
+    await service.command('setup', {
+      confirm: true, requestId: 'pump-hl-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+      credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    }, 'fixture');
+    const page = await openPage(t, browser, site, reverse ? mobile : viewport);
+    const { feed } = pumpFeed();
+    flags.positionsBySymbol = { [gate]: '0', [hl]: '0' };
+    flags.assetPrices = { USDC: '0.999' };
+    flags.readPair = pair => feed.readPair(pair, true);
+    const symbols = reverse ? [hl, gate] : [gate, hl];
+    const items = symbols.map(symbol => ({ symbol, base: 'PUMP', venue: symbol.split('_')[0],
+      quote: symbol === gate ? 'USDT' : 'USDC', tag: '', supportCross: true,
+      maxLimit: symbol === gate ? '230000000' : null, maxMarket: symbol === gate ? '230000000' : null }));
+    await page.route('**/api/crossex/catalog*', route => route.fulfill({ json: { stale: false, items } }));
+    await page.goto(site.origin + '/#/crossex/' + symbols.join('/'));
+    const btn = name => page.getByRole('button', { name, exact: true });
+    const ticket = page.locator('.cx-ticket');
+    await ticket.getByText(/Hyperliquid 永续支持普通挂单/).waitFor({ timeout: 5000 });
+    assert.equal(await page.getByLabel('主腿参考金额').inputValue(), '');
+    assert.equal(await btn('双 FOK').isDisabled(), true);
+    assert.equal(await btn('普通 Maker 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.getByText(/当前组合仅供查看行情/).count(), 0);
+    await btn('按数量').click();
+    await btn('单次').click();
+    await ticket.getByLabel('主腿总数量').fill('10000');
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await layout(page, (reverse ? '390' : '1280') + '-pump-hl');
+    await btn('预览实盘开仓').click();
+    await ticket.locator('.cx-preview').waitFor({ timeout: 5000 });
+    await btn('确认实盘计划').click();
+    const confirm = await page.getByRole('dialog').innerText();
+    assert.match(confirm, /HL PUMP.*USDC/);
+    assert.match(confirm, /Gate PUMP.*USDT/);
+    assert.equal(orders.length, 0);
+    await btn('确认发送实盘委托').click();
+    await page.locator('.cx-progress').waitFor({ timeout: 5000 });
+    await service.tick();
+    await btn('刷新').click();
+    assert.deepEqual(orders.map(o => [o.symbol, o.side, o.tif, o.qty, o.reduceOnly]), [
+      [symbols[0], 'BUY', 'POC', '10000', false], [symbols[1], 'SELL', 'IOC', '10000', false],
+    ], service.readonlyState().job?.message);
+    await page.locator('.cx-progress').getByText('已完成', { exact: true }).waitFor({ timeout: 5000 });
+    await btn('只减平仓').click();
+    assert.equal(await ticket.getByLabel('主腿总数量').inputValue(), '10000');
+    await btn('预览实盘平仓').click();
+    await ticket.locator('.cx-preview').waitFor({ timeout: 5000 });
+    await btn('确认实盘计划').click();
+    assert.match(await page.getByRole('dialog').innerText(), /只减/);
+    assert.equal(orders.length, 2);
+    await btn('确认发送实盘委托').click();
+    await page.locator('.cx-progress').getByText('已完成', { exact: true }).waitFor({ state: 'hidden', timeout: 5000 });
+    await service.tick();
+    assert.deepEqual(orders.slice(2).map(o => [o.symbol, o.side, o.tif, o.qty, o.reduceOnly]), [
+      [symbols[0], 'SELL', 'POC', '10000', true], [symbols[1], 'BUY', 'IOC', '10000', true],
+    ], service.readonlyState().job?.message);
+    assert.deepEqual(flags.positionsBySymbol, { [gate]: '0', [hl]: '0' });
   }
-  assert.deepEqual(paths, []);
 });
 
-test('存量 Hyperliquid 同币组合保留开平价差，打开自定义时仅清空旧腿且不可原样应用', async t => {
-  const { site, service } = await tradingSite(t);
-  await service.command('setup', {
-    confirm: true, requestId: 'saved-hl-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
-    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
-  }, 'fixture');
+test('CrossEx 导入 Hyperliquid 主盘，现盘分市场冲突或无规格时隐藏报价', async t => {
+  const { site, flags } = await tradingSite(t);
+  let native = 'xyz:BTC';
+  flags.readPair = pair => {
+    const at = Date.now();
+    return {
+      gate: { ...quote('HYPERLIQUID', at), rule: null, symbol: pair.legA.symbol, bookSpec: native ? { native, at, value: '1' } : undefined },
+      short: { ...quote('BYBIT', at), symbol: pair.legB.symbol },
+    };
+  };
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site);
-  const pair = {
-    id: 'saved', ratioMode: 'qty', ratio: '1',
-    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'LONG' },
-    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_BTC_USDC', side: 'SHORT' },
-  };
-  await page.route('**/api/crossex/state?*', async route => {
-    const state = await (await route.fetch()).json();
-    state.portfolio = { ...state.portfolio, pairs: [{ key: pairKey(pair), pair, revision: 1, saved: true,
-      ownedA: '0', ownedB: '0', reservedUsd: '0', exposureUsd: '0', job: null, pnlUsd: null }] };
-    await route.fulfill({ json: state });
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
+    stale: false, items: ['HYPERLIQUID', 'BYBIT'].map(venue =>
+      ({ venue, symbol: venue + '_FUTURE_BTC_USDC', base: 'BTC', quote: 'USDC', tag: '', maxLimit: null, maxMarket: null })),
+  } }));
+  const writes = [];
+  page.on('request', req => {
+    if (req.url().includes('/api/crossex/') && req.method() !== 'GET') writes.push(req.url());
   });
-  const venues = [];
-  await page.route('**/api/crossex/catalog?*', route => {
-    venues.push(new URL(route.request().url()).searchParams.get('venue'));
-    return route.fulfill({ json: { items: [], stale: false, error: null } });
-  });
-  await page.goto(site.origin + '/#/crossex');
-  await page.getByRole('button', { name: /查看 Bybit BTC 多.*HL BTC 空/ }).click();
-  await page.locator('.cx-instrument').getByText('空 Hyperliquid').waitFor();
-  for (const side of ['open', 'close']) {
-    const row = page.locator('.cx-spreads [data-spread=' + side + ']');
-    await row.getByText('0 bp', { exact: true }).waitFor();
+  await page.goto(site.origin + '/#/crossex/HYPERLIQUID_FUTURE_BTC_USDC/BYBIT_FUTURE_BTC_USDC');
+  await page.getByText(/当前组合仅供查看行情/).waitFor();
+  const warning = page.getByText(/暂时无法确认 Hyperliquid 主盘/);
+  await warning.waitFor();
+  assert.equal(await page.locator('.cx-quotes, .cx-ticket, .cx-risk, .cx-dividend').count(), 0);
+  for (const next of ['BTC', null]) {
+    native = next;
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    if (next) await page.locator('.cx-depth').getByText('买五').waitFor();
+    else await warning.waitFor();
+    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend').count(), 0);
   }
-  const refreshed = page.waitForResponse(r => r.url().includes('/api/crossex/catalog?venue=BYBIT') && r.ok());
-  await page.getByRole('button', { name: '自定义' }).click();
-  await refreshed;
-  const panel = page.locator('.cx-picker');
-  assert.equal(await panel.getByLabel('主腿 A（先发/挂单腿） 合约').inputValue(), pair.legA.symbol);
-  assert.equal(await panel.getByLabel('对冲腿 B（自动配平腿） 交易所').inputValue(), '');
-  assert.equal(await panel.getByLabel('对冲腿 B（自动配平腿） 合约').inputValue(), '');
-  await panel.getByRole('button', { name: '应用组合' }).click();
-  await panel.getByText('请先为两条腿各选一个合约').waitFor();
-  assert.equal(await panel.locator('option[value^="HYPERLIQUID"]').count(), 0);
-  assert.deepEqual([...new Set(venues)], ['BYBIT']);
+  assert.deepEqual(writes, []);
 });
 
 test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换修复失败清除旧确认', { timeout: 30000 }, async t => {

@@ -64,9 +64,11 @@ function fixture(t: TestContext, left = defaultPair) {
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
     ask: '100.01', bid: '99.99', asks: [['100.01', '200']], bids: [['99.99', '200']], funding: null,
     nextFunding: null, ruleAt: time, capacityAt: time, capacity: null, capacityError: null, error: null,
+    ...(leg.venue === 'HYPERLIQUID' ? { quoteCoin: 'USDC', bookSpec: { at: time, native: leg.symbol.split('_')[2], value: '1', tick: '0.01', step: '0.1' } } : {}),
     ...(leg.venue === 'LIGHTER' ? { bookSpec: { at: time, native: 'TRUMP:15', value: '1',
       lighter: { minQuote: '10', maxQuote: '2000', maxPrice: '100000', maxBase: '1000', reduceOnly: false } } } : {}),
-    rule: { tick: '0.01', min: '0.1', step: flags.invalidStep && leg.symbol === hit ? '3' : '0.1',
+    rule: { ...(leg.venue === 'HYPERLIQUID' ? { hlMaxNotional: '5000000' } : {}),
+      tick: '0.01', min: '0.1', step: flags.invalidStep && leg.symbol === hit ? '3' : '0.1',
       minNotional: '5', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '5', supportRpi: true,
       tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.01', deduction: '0' }] },
   });
@@ -307,6 +309,32 @@ test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原�
     await f.recover();
     assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
     assert.equal(f.orders.length, 3);
+  }
+});
+
+test('Gate 与 Hyperliquid 主盘跨币开平，IOC 部分成交后重启只补原批差额，遇换盘拒绝补仓', async t => {
+  const pair: PairConfig = { ...lighterPair, legA: { venue: 'GATE', symbol: 'GATE_FUTURE_TRUMP_USDT', side: 'LONG' },
+    legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
+  for (const close of [false, true]) for (const changed of [false, true]) {
+    const f = fixture(t, pair);
+    f.generic('A', close);
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    await executePairBatch(f.a.runtime);
+    assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.filled, o.reduceOnly]), [
+      ['GATE', 'POC', '10', close], ['HYPERLIQUID', 'IOC', '3', close],
+    ], f.a.book.state.job?.message);
+    f.restart();
+    f.flags.fill = o => o.qty;
+    if (changed) f.flags.changeQuote = q => { if (q.venue === 'HYPERLIQUID') q.bookSpec!.native = 'xyz:TRUMP'; };
+    await f.recover();
+    assert.equal(f.orders.length, changed ? 2 : 3, f.a.book.state.job?.message);
+    if (!changed) {
+      const o = f.orders[2]!;
+      assert.deepEqual([o.symbol, o.tif, o.qty, o.reduceOnly], [pair.legB.symbol, 'IOC', '7', close]);
+      await f.recover();
+      assert.equal(f.orders.length, 3);
+    }
+    assert.equal(ownedQtyFor(f.b.book.state, pair.legA.symbol), '10');
   }
 });
 

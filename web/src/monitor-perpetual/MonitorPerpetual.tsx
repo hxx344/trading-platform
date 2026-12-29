@@ -30,7 +30,7 @@ import { classifyPerpetualQuote, createPerpetualQuoteSelector, createPerpetualRa
 import type { PerpetualQuote, PerpetualSnapshot } from '../../../src/vendor/perpetual-types.ts';
 import { defaultScannerPreferences, SCANNER_GROUP_PAGE_SIZE, SCANNER_ROW_BUDGET, scannerPairCategory, scannerQuoteCategory, type ScannerCategoryId, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
 import {
-  buildTruthPreset, countActiveTruthGuards, isCrossExPreset, defaultDisabledFundingStabilityFilter,
+  buildTruthPreset, countActiveTruthGuards, crossExPresetVenues, defaultDisabledFundingStabilityFilter,
   defaultPerpetualTruthPreferences, evaluateCuratedLiquidity, evaluateCuratedPreFilter,
   evaluateFundingStabilityFilter, evaluateRowTruthState, hasCuratedFdvGuard, hasCuratedLiquidityGuard,
   isCuratedPresetActive, mergeTruthIntoFilters, selectDepthVerifyPairs, selectQualityPairs,
@@ -785,9 +785,6 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     if (href !== location.href) history.replaceState(history.state, '', href);
   }
   function updateFilters(update: Partial<PerpetualFilters>) {
-    if (Object.hasOwn(update, 'exchanges')) {
-      setTruthPrefs(previous => isCrossExPreset(previous.activePreset) ? { ...previous, activePreset: null } : previous);
-    }
     if (Object.hasOwn(update, 'search')) releaseOverrides('search', 'pair');
     if (Object.hasOwn(update, 'favoritesOnly')) releaseOverrides('favoritesOnly');
     setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
@@ -848,12 +845,12 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   function applyTruthPreset(preset: TruthPresetId) {
     const built = buildTruthPreset(preset, {
       targetNotional: truthPrefs.targetNotional,
+      includeHyperliquid: truthPrefs.includeHyperliquidInCrossEx,
       fundingMode: fundingSort,
     });
     changeView("rank");
     releaseOverrides('spreadMin', 'spreadMax');
     setRangeInputs(built.rangeInputs);
-    updateFilters(built.filtersPatch);
     setTruthPrefs(previous => ({ ...previous, ...built.truthPatch }));
     if (preset === 'curated-high-fdv-low-vol' && fundingSort && varScreenerAvailable) {
       updateVarPrefs({
@@ -863,6 +860,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         stabilityFilter: 'medium_plus',
       });
     }
+    updateFilters(built.filtersPatch);
   }
   function switchToAllMarket() {
     setInspection(null);
@@ -872,6 +870,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setTruthPrefs(previous => ({
       ...defaultPerpetualTruthPreferences,
       targetNotional: previous.targetNotional,
+      includeHyperliquidInCrossEx: previous.includeHyperliquidInCrossEx,
       fundingStability: { ...defaultDisabledFundingStabilityFilter },
     }));
     updateFilters({
@@ -888,6 +887,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setTruthPrefs(previous => ({
       ...defaultPerpetualTruthPreferences,
       targetNotional: previous.targetNotional,
+      includeHyperliquidInCrossEx: previous.includeHyperliquidInCrossEx,
       fundingStability: { ...defaultDisabledFundingStabilityFilter },
     }));
   }
@@ -908,6 +908,14 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       activePreset: null,
       fundingStability: { ...previous.fundingStability, enabled: false },
     }));
+  }
+  function toggleCrossExHyperliquid(checked: boolean) {
+    setInspection(null);
+    setPage(1);
+    setTruthPrefs(previous => ({ ...previous, includeHyperliquidInCrossEx: checked }));
+    if (truthPrefs.activePreset === 'crossex-funding-20k' || truthPrefs.activePreset === 'crossex-spread-20k') {
+      updateFilters({ exchanges: crossExPresetVenues(checked), crossCurrency: checked });
+    }
   }
   function changePage(next: number) { setInspection(null); setOpenGroup(null); setPage(next); }
   function toggleGrouping() { setInspection(null); setPage(1); setOpenGroup(null); setScanner(previous => ({ ...previous, groupByBase: !previous.groupByBase })); }
@@ -934,6 +942,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     setTruthPrefs(previous => ({
       ...defaultPerpetualTruthPreferences,
       targetNotional: previous.targetNotional,
+      includeHyperliquidInCrossEx: previous.includeHyperliquidInCrossEx,
       fundingStability: { ...defaultDisabledFundingStabilityFilter },
     }));
     updateFilters({
@@ -1067,6 +1076,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       onSwitchToAllMarket={switchToAllMarket}
       onClearTruthGuards={clearTruthGuards}
       onUpdateTruthPrefs={updateTruthPrefs}
+      onToggleCrossExHyperliquid={toggleCrossExHyperliquid}
       onToggleFundingStability={toggleFundingStability}
     />
     {cachedRanking ? <CachedRanking preview={cachedRanking} interrupted={!!error || connection === 'error'}/> : <>

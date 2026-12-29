@@ -16,6 +16,7 @@ import type { VarPairMeta } from './perpetual-variational.ts';
 export const PERPETUAL_TRUTH_PREFS_KEY = 'market-monitor:perpetual-truth:v1';
 export const DEFAULT_TARGET_NOTIONAL = 20_000;
 export const CROSSEX_CORE_VENUES = ['binance', 'bybit', 'okx', 'gate'] as const;
+export const CROSSEX_ALL_VENUES = ['binance', 'bybit', 'okx', 'gate', 'hyperliquid'] as const;
 /** Venues supported by the isolated background REST depth lane (mirrors REST_DEPTH_EXCHANGES without pulling Node-only WS modules into the browser bundle). */
 export const AUTO_DEPTH_VERIFY_EXCHANGES = new Set(['binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'entropy', 'lighter', 'rh-lighter']);
 
@@ -69,6 +70,8 @@ export interface PerpetualTruthPreferences {
   /** Target single-leg notional in USDT for auto-depth & manual execution checks. */
   targetNotional: number;
   activePreset: TruthPresetId | null;
+  /** Include Hyperliquid USDC perpetuals when applying CrossEx presets. */
+  includeHyperliquidInCrossEx: boolean;
   excludeDelisting: boolean;
   maxLegSpreadPercent: number | null;
   maxMarkDeviationPercent: number | null;
@@ -92,6 +95,7 @@ export const defaultPerpetualTruthPreferences: PerpetualTruthPreferences = {
   version: 3,
   targetNotional: DEFAULT_TARGET_NOTIONAL,
   activePreset: null,
+  includeHyperliquidInCrossEx: false,
   excludeDelisting: false,
   maxLegSpreadPercent: null,
   maxMarkDeviationPercent: null,
@@ -186,6 +190,7 @@ export function parsePerpetualTruthPreferences(
       version: 3,
       targetNotional: normalizeTargetNotional(saved.targetNotional),
       activePreset: typeof saved.activePreset === 'string' && PRESET_IDS.has(saved.activePreset) ? saved.activePreset as TruthPresetId : null,
+      includeHyperliquidInCrossEx: saved.includeHyperliquidInCrossEx === true,
       excludeDelisting: saved.excludeDelisting === true,
       maxLegSpreadPercent: parseOptionalNumber(saved.maxLegSpreadPercent, 0, 50),
       maxMarkDeviationPercent: parseOptionalNumber(saved.maxMarkDeviationPercent, 0, 50),
@@ -497,31 +502,20 @@ export function mergeTruthIntoFilters(filters: PerpetualFilters, truth: Perpetua
   };
 }
 
-export function isCrossExPreset(preset: TruthPresetId | null) {
-  return preset === 'crossex-funding-20k' || preset === 'crossex-spread-20k';
-}
-
-// 两个筛选键分开保存。手选也能组成同样的五所，须从迁移前的原文确认专用开关。
-export function restorePresetFilters(filters: PerpetualFilters, rawTruth: string | null): PerpetualFilters {
-  const venues = filters.exchanges;
-  if (!rawTruth || !filters.crossCurrency || venues?.length !== CROSSEX_CORE_VENUES.length + 1
-    || !venues.includes('hyperliquid') || !CROSSEX_CORE_VENUES.every(id => venues.includes(id))) return filters;
-  try {
-    const saved = JSON.parse(rawTruth);
-    if (saved?.includeHyperliquidInCrossEx !== true || !isCrossExPreset(saved.activePreset)) return filters;
-  } catch { return filters; }
-  return { ...filters, exchanges: [...CROSSEX_CORE_VENUES], crossCurrency: false };
+export function crossExPresetVenues(includeHyperliquid: boolean): string[] {
+  return includeHyperliquid ? [...CROSSEX_ALL_VENUES] : [...CROSSEX_CORE_VENUES];
 }
 
 export function buildTruthPreset(
   preset: TruthPresetId,
-  options: { targetNotional?: number; fundingMode?: boolean } = {},
+  options: { targetNotional?: number; includeHyperliquid?: boolean; fundingMode?: boolean } = {},
 ): {
   filtersPatch: Partial<PerpetualFilters>;
   rangeInputs: ScannerRangeInputs;
   truthPatch: Partial<PerpetualTruthPreferences>;
 } {
   const targetNotional = normalizeTargetNotional(options.targetNotional);
+  const includeHyperliquid = options.includeHyperliquid === true;
   if (preset === 'curated-high-fdv-low-vol') {
     const fundingMode = options.fundingMode ?? true;
     return {
@@ -555,10 +549,10 @@ export function buildTruthPreset(
   if (preset === 'crossex-funding-20k') {
     return {
       filtersPatch: {
-        exchanges: [...CROSSEX_CORE_VENUES],
+        exchanges: crossExPresetVenues(includeHyperliquid),
         pairMode: 'all',
         priceMode: 'book',
-        crossCurrency: false,
+        crossCurrency: includeHyperliquid,
         sortBy: 'funding',
         favoritesOnly: false,
       },
@@ -566,6 +560,7 @@ export function buildTruthPreset(
       truthPatch: {
         activePreset: preset,
         targetNotional,
+        includeHyperliquidInCrossEx: includeHyperliquid,
         excludeDelisting: true,
         maxLegSpreadPercent: 0.25,
         maxMarkDeviationPercent: 0.6,
@@ -583,10 +578,10 @@ export function buildTruthPreset(
   if (preset === 'crossex-spread-20k') {
     return {
       filtersPatch: {
-        exchanges: [...CROSSEX_CORE_VENUES],
+        exchanges: crossExPresetVenues(includeHyperliquid),
         pairMode: 'all',
         priceMode: 'book',
-        crossCurrency: false,
+        crossCurrency: includeHyperliquid,
         sortBy: 'net',
         favoritesOnly: false,
       },
@@ -594,6 +589,7 @@ export function buildTruthPreset(
       truthPatch: {
         activePreset: preset,
         targetNotional,
+        includeHyperliquidInCrossEx: includeHyperliquid,
         excludeDelisting: true,
         maxLegSpreadPercent: 0.2,
         maxMarkDeviationPercent: 0.5,

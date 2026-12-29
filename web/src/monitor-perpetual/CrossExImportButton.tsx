@@ -13,7 +13,6 @@ export function CrossExImportButton({ row, pairLabel, options, readNow }: {
   const reasonId = useId();
   const [failure, setFailure] = useState<{ at: number; reason: string } | null>(null);
   const selection = prepareCrossExImport(row, options);
-  if (selection.href === null && selection.hidden) return null;
   const reason = selection.reason ?? (failure && options.now < failure.at ? failure.reason : null);
   const label = selection.marketOnly ? 'CrossEx 行情' : 'CrossEx';
   return <div className="scanner-native-import scanner-crossex">

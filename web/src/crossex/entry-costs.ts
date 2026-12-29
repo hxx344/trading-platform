@@ -1,5 +1,5 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
-import { closeOrderSide, fxRateForCoin, hasLighter, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import { closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
 import { pricePlan } from '../../../src/crossex/pricing.ts';
 import type { MakerLeg, PairConfig, State } from '../../../src/crossex/types.ts';
@@ -27,11 +27,11 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
   if (state.configured && (!account || state.accountError || account.at > now || now - account.at >= 6000)) return '等待账户更新';
   const market = { gate: a, short: b };
   const choices: Mode[] = [{ mode: 'maker', makerLeg: 'A' }, { mode: 'maker', makerLeg: 'B' }];
-  if (!hasLighter(pair)) choices.push({ mode: 'fok', makerLeg: 'A' });
-  if (isLegacyKoruPair(pair) ? a.rule?.supportRpi !== false : a.rule?.supportRpi && pair.legA.venue !== 'LIGHTER') {
+  if (!hasLimitOnlyLeg(pair)) choices.push({ mode: 'fok', makerLeg: 'A' });
+  if (isLegacyKoruPair(pair) ? a.rule?.supportRpi !== false : a.rule?.supportRpi && !limitOnlyVenue(pair.legA.venue)) {
     choices.push({ mode: 'rpi', makerLeg: 'A' });
   }
-  if (b.rule?.supportRpi && pair.legB.venue !== 'LIGHTER') choices.push({ mode: 'rpi', makerLeg: 'B' });
+  if (b.rule?.supportRpi && !limitOnlyVenue(pair.legB.venue)) choices.push({ mode: 'rpi', makerLeg: 'B' });
   const sideOf = draft.action === 'open' ? openOrderSide : closeOrderSide;
   const rate = (key: keyof CostRates) => {
     const text = rates[key].trim() || draft.feeBps.trim();

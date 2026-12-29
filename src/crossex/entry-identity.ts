@@ -26,7 +26,7 @@ export function entryIdentity(venue: Venue, base: string, quote: string) {
   return equity && equity !== base ? null : { native, equity };
 }
 
-// 存量仓位估值也使用原生合约映射。能识别不代表可以带入新组合。
+// 监控按原生身份映射。下单前还须核对在售目录和交易规则。
 export function crossExContract(leg: PerpetualQuote, base: string, venue: Venue): string | null {
   const quote = leg.quoteCurrency;
   const settle = venue === 'HYPERLIQUID' ? 'USDC' : quote;

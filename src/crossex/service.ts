@@ -21,6 +21,7 @@ import { readCredentials, saveCredentials, validateCredentials } from './credent
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { capturePush, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
+import { mainHyperliquidQuote } from './limit-orders.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
@@ -855,7 +856,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const pauseFence = openPauseFence;
     await ready;
     if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
-    const revision = book.revision, plan = parsePlan(raw);
+    const revision = book.revision, plan = parsePlan(raw, mandate);
     const pair = resolvePair(plan);
     if (mandate) {
       plan.dividendMandate = mandate;
@@ -1884,6 +1885,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const q = 'short' in targetQuote ? (venue === 'GATE' ? targetQuote.gate : targetQuote.short) : targetQuote;
           if (account.at > at || at >= account.at + 6000) throw conflict('账户现场已过期，请重新核对');
           if (!q.rule || q.ruleAt > at + 1000 || at >= q.ruleAt + 30_000 ||
+              (venue === 'HYPERLIQUID' && (q.symbol !== requestedSymbol || !mainHyperliquidQuote(q) || market.isBookCurrent?.(q) === false)) ||
               (venue === 'LIGHTER' && (q.symbol !== requestedSymbol || q.venue !== venue || !q.bookSpec?.lighter ||
                 market.isBookCurrent?.(q) === false))) throw conflict('合约规则或风险档位缺失或过期');
           const shares = new D(livePos).abs();

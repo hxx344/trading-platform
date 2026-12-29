@@ -1720,23 +1720,25 @@ test('CrossEx 逐仓受限对比与无外部估值/非 CrossEx 场所诚实降�
   assert.equal(crRow.utilization.belowCrossEx, false);
   assert.ok((crRow.utilization.vsCrossExRatio ?? 0) > 1.5, `CrossEx 受限逐仓 3x 时原生多腿应显著占优，实际比值 ${crRow.utilization.vsCrossExRatio}`);
 
-  // 原生 Binance + Hyperliquid 仍可求解。仅这两所时，实时目录和静态回退均无 CrossEx 对标组合。
+  // 原生 Binance + Hyperliquid 仍可求解。主盘限价合约可作对标，不能把同名分市场当主盘。
   const native = makeSnapshot(crSymbols.flatMap((symbol, i) => (['binance', 'hyperliquid'] as const).map(venue => makeLeg({
     assetKey: 'crypto:' + symbol, symbol, category: 'crypto', venue, now: evalNow, midPrice: crPrices[i]!,
     annualized: (i === 0 ? venue === 'hyperliquid' : venue === 'binance') ? 0.18 : -0.03, spreadBps: 1, takerFeeBps: 3,
   }))), evalNow);
   const items = crSymbols.flatMap(base => ['BINANCE', 'HYPERLIQUID'].map(venue => ({
-    base, venue, tag: '', maxLimit: '1000', maxMarket: '1000', defaultLeverage: '10', supportCross: true,
+    base, venue, tag: '', quote: venue === 'HYPERLIQUID' ? 'USDC' : 'USDT', maxLimit: venue === 'HYPERLIQUID' ? null : '1000',
+    maxMarket: venue === 'HYPERLIQUID' ? null : '1000', defaultLeverage: '10', supportCross: true,
   })));
-  for (const crossExCatalog of [undefined, { at: evalNow, items }]) {
+  const submarket = { at: evalNow, items: items.map(item => ({ ...item, tag: 'xyz' })) };
+  for (const crossExCatalog of [undefined, { at: evalNow, items }, submarket]) {
     const view = solveMultiLegFundingArb(native, { legCount: 4, window: '24h' }, {
       now: evalNow, crossExCatalog,
       getLegSeries: (ak, v) => crSeries.get(ak + '\0' + (v === 'hyperliquid' ? 'gate' : v)) ?? null,
     });
     assert.equal(view.rows.length, 1);
     assert.equal(view.rows[0]!.utilization.crossExSource, crossExCatalog ? 'live_catalog' : 'static_fallback');
-    assert.equal(view.rows[0]!.utilization.crossExMode, 'none');
-    assert.equal(view.rows[0]!.utilization.crossExEffectiveLeverage, null);
+    assert.equal(view.rows[0]!.utilization.crossExMode === 'none', crossExCatalog === submarket);
+    assert.equal(view.rows[0]!.utilization.crossExEffectiveLeverage === null, crossExCatalog === submarket);
   }
 
   // 3) 部分腿缺失单腿 OI / 成交额（如仅 OKX 有 OI 而 Lighter 为 null）：严禁把单侧已知大所长板当作单对/组合木桶短板

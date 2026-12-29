@@ -2,7 +2,7 @@
 // 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需搜索。
 import { readJsonResponse } from '../vendor/response.mjs';
 import { isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo, supportsQuote } from './pair.ts';
-import { isPairSelectionVenue, isTradingVenue, UNSUPPORTED_HYPERLIQUID_PAIR, type CatalogItem, type CatalogResponse, type Venue } from './types.ts';
+import { isTradingVenue, type CatalogItem, type CatalogResponse, type Venue } from './types.ts';
 
 const CATALOG_URL = 'https://api.gateio.ws/api/v4/crossex/rule/symbols';
 const CATALOG_TTL_MS = 10 * 60_000;
@@ -53,7 +53,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
       maxLimit,
       maxMarket,
       defaultLeverage,
-      supportRpi: parsed.venue !== 'LIGHTER' && isTrue(row.support_rpi),
+      supportRpi: parsed.venue !== 'LIGHTER' && parsed.venue !== 'HYPERLIQUID' && isTrue(row.support_rpi),
       supportCross: isTrue(row.support_cross),
     });
   }
@@ -69,7 +69,6 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
 }
 
 export interface CatalogQuery {
-  forPairSelection?: boolean;
   q?: string;
   venue?: Venue | 'ALL';
   limit?: number;
@@ -123,13 +122,12 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
 
   async function search(query: CatalogQuery = {}): Promise<CatalogResponse> {
     const venueFilter = query.venue && query.venue !== 'ALL' ? query.venue : null;
-    const eligible = query.forPairSelection ? isPairSelectionVenue : isMarketSupportedVenue;
-    if (venueFilter && !eligible(venueFilter)) {
+    if (venueFilter && !isMarketSupportedVenue(venueFilter)) {
       return {
         updatedAt: cached?.at ?? Date.now(),
         stale: false,
-        error: venueFilter === 'HYPERLIQUID' ? UNSUPPORTED_HYPERLIQUID_PAIR : `${venueFilter} 暂未接入公开盘口行情，暂不支持选择或交易`,
-        totalCrossPerps: cached?.items.filter(item => eligible(item.venue)).length ?? 0,
+        error: `${venueFilter} 暂未接入公开盘口行情，暂不支持选择或交易`,
+        totalCrossPerps: cached?.items.length ?? 0,
         totalMatches: 0,
         items: [],
       };
@@ -143,10 +141,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
       : 80;
 
     const filtered: CatalogItem[] = [];
-    let totalCrossPerps = 0;
     for (const item of items) {
-      if (!eligible(item.venue)) continue;
-      totalCrossPerps++;
       if (venueFilter && item.venue !== venueFilter) continue;
       if (tokens.length > 0) {
         const haystack = `${item.symbol} ${item.venue} ${item.base} ${item.quote}`;
@@ -170,7 +165,7 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
       updatedAt: at,
       stale,
       error: stale ? lastError : null,
-      totalCrossPerps,
+      totalCrossPerps: items.length,
       totalMatches,
       items: filtered.slice(0, limit),
     };

@@ -1665,7 +1665,8 @@ test('P2-21~P2-30: 首批读盘异常不误熔断、对冲拒单不误清 inBatc
 
     const isoMkt: Market = {
       gate: quoteOf('BINANCE', 'BINANCE_FUTURE_KORU_USDT', '100', now),
-      short: quoteOf('HYPERLIQUID', 'HYPERLIQUID_FUTURE_EWY_USDC', '50', now, ruleOf({ supportCross: false })),
+      short: quoteOf('HYPERLIQUID', 'HYPERLIQUID_FUTURE_EWY_USDC', '50', now, ruleOf({ supportCross: false, hlMaxNotional: '5000000' }),
+        { bookSpec: { native: 'EWY', at: now, value: '1', step: '0.1', tick: '0.01' } }),
     };
     const isoPair: PairConfig = {
       id: 'bn-koru-hl-ewy-3x', label: 'HL ISO',
@@ -1675,7 +1676,7 @@ test('P2-21~P2-30: 首批读盘异常不误熔断、对冲拒单不误清 inBatc
     };
     const isoNoCoin = computePairPricing(
       isoMkt,
-      basePlan({ pair: isoPair, qty: '10', slice: '10' }),
+      basePlan({ pair: isoPair, mode: 'maker', qty: '10', slice: '10' }),
       accountOf(now, { assetCoins: ['USDT'] }),
       {},
       now,

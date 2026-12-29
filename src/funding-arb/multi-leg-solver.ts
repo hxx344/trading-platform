@@ -98,7 +98,7 @@ const CROSSEX_CATALOG_STALE_MS = 30 * 60_000;
 /** CrossEx 保证金预留率（与 src/crossex/pair-pricing.ts RESERVE_RATE = 0.00075 即 0.075% 对齐）。 */
 const CROSSEX_RESERVE_RATE = 0.00075;
 /** 实时目录和静态回退使用同一组 CrossEx 对标场所，独立于原生多腿的候选范围。 */
-const CROSSEX_BENCHMARK_VENUES = ['gate', 'binance', 'okx', 'bybit'] as const;
+const CROSSEX_BENCHMARK_VENUES = ['gate', 'binance', 'okx', 'bybit', 'hyperliquid'] as const;
 
 const BLUECHIP_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set(['BTC', 'ETH']);
 const LARGE_CRYPTO_SYMBOLS: ReadonlySet<string> = new Set([
@@ -254,8 +254,12 @@ function buildCrossExBenchmarkContext(
   if (hasLive && rawCat) {
     const byBase = new Map<string, CrossExVenueEntry[]>();
     for (const item of rawCat.items) {
-      if (!item.maxLimit || !item.maxMarket) continue;
       const venue = item.venue.trim().toLowerCase();
+      // 主盘允许明确为空的数量上限，实际执行另按委托金额和原生精度校验。
+      if (venue === 'hyperliquid') {
+        if (item.tag !== '' || item.quote !== 'USDC' || !/^[A-Z0-9]+$/.test(item.base) ||
+            (item.maxLimit !== null && !(Number(item.maxLimit) > 0))) continue;
+      } else if (!item.maxLimit || !item.maxMarket) continue;
       const mappedVenue = CROSSEX_BENCHMARK_VENUES.find(id => id === venue);
       if (!mappedVenue) continue;
       const defLev = Number(item.defaultLeverage);

@@ -11,7 +11,7 @@
 | Alpha 老币二次窒息洗盘补充池（`>180d`，<=20 槽、K 线先行短路）与非 EVM（Sui/Solana）轻量晋级标注「非 EVM 需人工复核」（R2，回滚 `v0.414.1`） | [docs/token-regime.md](token-regime.md#alpha-老币二次窒息洗盘补充池与非-evm-轻量晋级2026-12-30r2回滚版本-v04141) · [审查与验收](reviews/2026-12-30-alpha-control-old-nonevm.md) |
 | CrossEx 通用双腿普通 Maker 挂单降频、原地保活与自动恢复提速（R3，回滚 `v0.414.1`） | [CrossEx](crossex.md#通用双腿挂单降频与自动恢复提速2026-12-30r3回滚版本-v04141) · [审查与验收](reviews/2026-12-30-crossex-generic-recovery-speed.md) |
 | Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.412.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04122)、[docs/frontend.md](frontend.md) |
-| CrossEx Aster USDT 永续、Bybit 双向挂单与 IOC 对冲（R3） | [CrossEx](crossex.md#aster-usdt-永续双腿交易2026-12-30r3) |
+| CrossEx Aster USDT 永续、Bybit 双向挂单与 IOC 对冲（R3，回滚 `v0.415.0`） | [CrossEx](crossex.md#aster-usdt-永续双腿交易2026-12-30r3) · [审查与验收](reviews/2026-12-30-crossex-aster.md) |
 | CrossEx 字号、任务卡、委托预览与风险提示 | [CrossEx](crossex.md#页面字号与任务提示2026-12-29r2) · [审查与验收](reviews/2026-12-29-crossex-display.md) |
 | CrossEx 当前持仓明细、归属差异与资费摘要 | [CrossEx](crossex.md#当前持仓只列非零实仓2026-12-29r2) |
 | CrossEx 已有配对加仓、开仓参数回填和部分平仓后复用（R3） | [CrossEx](crossex.md#已有配对加仓与参数回填2026-12-29r3) · [审查与验证](reviews/2026-12-29-crossex-add.md) |
@@ -152,4 +152,4 @@
 | 跟踪核仓时尚未结清的撤单、已结清委托 `open_orders` 索引滞留识别、有界重试与独立重试预算、专户缺失和并发反证、多行资产和全币种推送、跨所全户保证金与折算风险、分批核仓遇资产更新与持仓滞后 | L234 |
 | 批量行情请求、正文大小、单项失败隔离和跨批告警 | L235 |
 | 执行器停下后自动核清续跑、自动补齐或减仓、授权撤销与降级再升级 | L236 |
-| 合约价差带入 CrossEx、原生币名、计价币与结算币、行情目录换约、主盘规则冲突与在途撤查 | L237 |
+| 合约价差带入 CrossEx、原生币名、计价币与结算币、行情目录换约、主盘规则冲突、Aster 首次缓存与在途撤查 | L237 |

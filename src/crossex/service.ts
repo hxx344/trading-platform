@@ -23,7 +23,7 @@ import { readCredentials, saveCredentials, validateCredentials } from './credent
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { capturePush, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
-import { validAsterQuote } from './aster-rules.ts';
+import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
 import { mainHyperliquidQuote } from './limit-orders.ts';
 import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
@@ -1245,6 +1245,21 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       assertNotPreempted();
       hooks.validate(operation, body, authorizesAutomation);
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
+      // 新授权必须等到当前合约规格核实。停用、核单不依赖行情。
+      const confirmAsterRules = async (pair: PairConfig) => {
+        const fresh = await market.readPair?.(pair, true);
+        assertActive();
+        assertNotPreempted();
+        hooks.validate(operation, body, authorizesAutomation);
+        if (blocked() || body.bindingVersion !== book.state.bindingVersion || body.revision !== book.revision) {
+          throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
+        }
+        for (const [leg, q] of [[pair.legA, fresh?.gate], [pair.legB, fresh?.short]] as const) {
+          if (leg.venue === 'ASTER' && (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false)) {
+            throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+          }
+        }
+      };
       if (adlConfig) {
         const { adl: enable, pair, positionVersion, restoreIdle } = adlConfig;
         if (!s.binding || !s.activePair || body.activePair !== undefined || body.bindingVersion !== s.bindingVersion ||
@@ -1272,6 +1287,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return checked;
         };
         requireMonitoring();
+        if (hasAsterLeg(s.activePair)) await confirmAsterRules(s.activePair);
         const snapshot = await client().adlAccount!();
         const checkedAt = requireMonitoring();
         hooks.validate(operation, body, authorizesAutomation);
@@ -1689,13 +1705,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           if (nextConfig.enabled || nextPair && pairKey(nextPair) !== pairKey(currentActivePair())) throw conflict('净值配平仅能由除息计划授权');
           nextPair = undefined;
         }
-        if (nextPair || nextConfig.enabled) requireTradingPair(nextPair ?? currentActivePair());
-        const versioned = hooks.id !== 'primary' || body.portfolioKey !== undefined || !!s.portfolioStopEpoch ||
+        const chosen = nextPair ?? currentActivePair();
+        if (nextPair || nextConfig.enabled) requireTradingPair(chosen);
+        const versioned = hasAsterLeg(chosen) || hooks.id !== 'primary' || body.portfolioKey !== undefined || !!s.portfolioStopEpoch ||
           body.revision !== undefined || body.bindingVersion !== undefined;
         if (nextConfig.enabled && (versioned || s.adl || koreaPair(nextPair ?? currentActivePair())) &&
             (!s.binding || !nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
+        if (nextConfig.enabled && hasAsterLeg(chosen)) await confirmAsterRules(chosen);
         const indexChanged = !!s.adl?.arm && koreaPair(currentActivePair()) && s.adl.arm.index !== !!nextConfig.indexTarget;
         const msg = (nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
@@ -1941,7 +1959,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           if (account.at > at || at >= account.at + 6000) throw conflict('账户现场已过期，请重新核对');
           if (!q.rule || q.ruleAt > at + 1000 || at >= q.ruleAt + 30_000 ||
               (venue === 'HYPERLIQUID' && (q.symbol !== requestedSymbol || !mainHyperliquidQuote(q) || market.isBookCurrent?.(q) === false)) ||
-              (venue === 'ASTER' && (q.symbol !== requestedSymbol || !validAsterQuote(q) || market.isBookCurrent?.(q) === false)) ||
+              (venue === 'ASTER' && (!currentAsterQuote(q, requestedSymbol, at) || market.isBookCurrent?.(q) === false)) ||
               (venue === 'LIGHTER' && (q.symbol !== requestedSymbol || q.venue !== venue || !q.bookSpec?.lighter ||
                 market.isBookCurrent?.(q) === false))) throw conflict('合约规则或风险档位缺失或过期');
           const shares = new D(livePos).abs();

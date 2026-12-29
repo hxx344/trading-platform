@@ -262,13 +262,13 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
 });
 
 test('CrossEx 回退至 Aster 只读版本须核清原号和空仓收藏，未发布的标签仍不可选', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.415.0');
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.416.0');
   const known = facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
-  const warning = item(report('v0.415.0', 'v0.414.1', known), 'crossex-aster');
+  const warning = item(report('v0.416.0', 'v0.415.0', known), 'crossex-aster');
   assert.equal(warning.verdict, 'unknown');
   assert.match(warning.steps.join(' '), /原号.*空仓.*收藏/);
-  assert.equal(item(report('v0.415.0', 'v0.413.1'), 'crossex-aster').verdict, 'compatible');
-  assert.equal(evaluateRollback({ current: 'v0.415.0', target: 'v0.414.0', facts: facts(), now: 123 }).supported, false);
+  assert.equal(item(report('v0.416.0', 'v0.413.1'), 'crossex-aster').verdict, 'compatible');
+  assert.equal(evaluateRollback({ current: 'v0.416.0', target: 'v0.414.0', facts: facts(), now: 123 }).supported, false);
 });
 
 test('CrossEx 回退至 Lighter 只读版本时核对交易与空仓收藏，不接受未发布的标签', () => {

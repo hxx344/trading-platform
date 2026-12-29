@@ -48,7 +48,7 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
         {inactiveOpen && current && !a.enabled && !a.restoring && !canArm && !vm.marketOnly &&
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
-      {!vm.marketOnly && state.ownedPair && (a.enabled || a.symbols.length > 0) &&
+      {(!vm.marketOnly || vm.canDisarmAdl) && state.ownedPair && (a.enabled || a.restoring || a.symbols.length > 0) &&
         <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !a.restoring && !canArm)}
           onClick={() => void vm.toggleAdl()}>{a.enabled || a.restoring ? '停用' : '开启'} ADL 自动只减</button>}
     </div>

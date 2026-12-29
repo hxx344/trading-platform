@@ -1,3 +1,4 @@
+import { currentAsterQuote } from '../../../src/crossex/aster-rules.ts';
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
@@ -164,7 +165,7 @@ const refusalHints = new Map([
 ]);
 for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
-  '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
+  'Aster 交易规格或行情不可用，请刷新后重新确认', '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
   '目标杠杆须为 1 至 999 的整数', '当前杠杆无效，请重新核对', '目标杠杆超过当前风险档位上限', '可用保证金不足以降低杠杆',
   '持仓杠杆上限无效，请刷新后核对',
   '请先核清在途批次、未决委托和残腿', '请先完成或停止当前任务，待核对任务须先核实', '两腿持仓不匹配，请先处理残腿',
@@ -885,6 +886,22 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
     let tierErr: string | null = valid ? null : '目标杠杆须为 1 至 999 的整数';
     const q = market.gate.symbol === effectiveSymbol ? market.gate : market.short.symbol === effectiveSymbol ? market.short : null;
     const tiers = accountRisksFor(account, effectiveSymbol) ?? q?.rule?.tiers;
+    if (venue === 'ASTER') {
+      const fail = (error: string) => ({ error, detail: '', request: null });
+      if (!currentAsterQuote(q, effectiveSymbol, now) || !tiers?.length) return fail(pairLeverageErrors.rules);
+      if (!/^[1-9]\d{0,2}$/.test(expectedLeverage)) return fail(pairLeverageErrors.invalid);
+      if (!new D(expectedPosition).isZero()) {
+        if (!q.mark || !Number.isSafeInteger(q.markAt) || q.markAt <= (q.bookSpec?.validAfter ?? 0) ||
+            q.markAt > now + 1000 || now - q.markAt >= 12_000 || !fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices)) {
+          return fail(pairLeverageErrors.price);
+        }
+        try {
+          const mark = new D(q.mark);
+          if (!mark.isFinite() || !mark.gt(0)) return fail(pairLeverageErrors.price);
+        } catch { return fail(pairLeverageErrors.price); }
+        if (accountMaxLevFor(account, effectiveSymbol) === null) return fail(pairLeverageErrors.position);
+      }
+    }
     if (!tierErr && tiers?.length) {
       const shares = new Decimal(expectedPosition).abs();
       let notUsd = new Decimal(0);
@@ -895,6 +912,9 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
       if (venue === 'HYPERLIQUID' && !shares.isZero() && !notUsd.gt(0)) tierErr = '缺少主盘标记价或 USDC 估值，请刷新后核对杠杆';
       const picked = tierErr ? null : pickTierForNotional(tiers, notUsd);
       const posMax = !shares.isZero() ? accountMaxLevFor(account, effectiveSymbol) : undefined;
+      if (venue === 'ASTER' && (!picked || notUsd.lt(tiers[picked.tier - 1]!.min))) {
+        return { error: pairLeverageErrors.tier, detail: '', request: null };
+      }
       if (picked) {
         const cap = posMax ? Decimal.min(picked.maxLeverage, posMax) : new Decimal(picked.maxLeverage);
         maxLev = cap.toFixed();

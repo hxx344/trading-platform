@@ -1,3 +1,4 @@
+import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, PortfolioRow, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
@@ -103,10 +104,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     return !quote || quote.symbol !== leg.symbol || !mainHyperliquidQuote(quote);
   });
   const mainSymbol = mainLeg && (!hyperliquidUnavailable || entryMain?.symbol === mainLeg.symbol) ? mainLeg.symbol : undefined;
-  const mainBlocked = hyperliquidUnavailable || (!!mainSymbol && conflictKey === activeKey);
+  const asterSelected = isTradingPair(activePair) && hasAsterLeg(activePair);
+  const asterUnavailable = asterSelected && (conflictKey === activeKey || [activePair.legA, activePair.legB].some((leg, i) =>
+    leg.venue === 'ASTER' && !currentAsterQuote(i ? state?.market.short : state?.market.gate, leg.symbol, now)));
+  const mainBlocked = asterUnavailable || hyperliquidUnavailable || (!!mainSymbol && conflictKey === activeKey);
+  const canDisarmAdl = asterUnavailable && !!state?.ownedPair && samePair(state.ownedPair, activePair)
+    && !!(state.adl?.enabled || state.adl?.restoring);
   const marketOnly = !isTradingPair(activePair) || mainBlocked || portfolioFull;
   // 身份冲突同时取消待确认写入和在途预览。停止与未决核对不依赖该盘口。
-  const mainSymbolKey = mainLeg?.symbol;
+  const mainSymbolKey = mainLeg?.symbol ?? (asterSelected ? activeKey : undefined);
   const tradeScope = useMemo(() => mainSymbolKey && !mainBlocked ? { activeKey } : undefined,
     [activeKey, mainBlocked, mainSymbolKey]);
   const tradeDialog = useDialogGuard(tradeScope?.activeKey);
@@ -628,7 +634,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       `CrossEx 账户 ${account.uid} · 一键调仓对齐`,
       `组合：${formatPairLabel(rp.metrics.pair)}`,
-      `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} 股${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
+      `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} ${baseCoinOf(rp.metrics.targetSymbol) ?? '股'}${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
       `预计名义 $${num(rp.metrics.estimatedNotionalUsd, 0)}，当前偏离 ${num(rp.metrics.driftPct, 2)}%`,
     ].join('\n');
     if (!await tradeDialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
@@ -658,7 +664,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   const toggleAdl = () => perform(async () => {
     const pair = state?.ownedPair;
-    if (!state?.adl || !pair || unavailable || marketOnly) return;
+    if (!state?.adl || !pair || unavailable || (marketOnly && !canDisarmAdl)) return;
     const enable = !state.adl.enabled && !state.adl.restoring;
     const positionVersion = account?.positionVersion;
     const message = [
@@ -698,9 +704,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const isLegacyLev = isLegacyVenue(venue) && displaySym === legacyKoruSymbol(venue);
       const question = [
         'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' ' + displaySym,
-        '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + (request.expectedLeverage || '—') + '× 调至 ' + value + '×。',
+        '实仓 ' + request.expectedPosition + ' ' + (isLegacyLev ? '股' : baseCoinOf(displaySym)) + '，杠杆从 ' + (request.expectedLeverage || '—') + '× 调至 ' + value + '×。',
         detail, '当前可用保证金 ' + num(account.available, 4) + (isLegacyLev ? ' USDT。' : ' USD。'),
-        '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
+        '只修改该合约的交易所杠杆，不改变持仓数量。实际保证金以交易所回读为准。',
       ].filter(Boolean).join('\n');
       if (!await tradeDialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
       const current = latest.current;
@@ -977,7 +983,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   return {
     additionRow, additionDisabled, fillAddition, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
-    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null), getBalancePreview, executeBalance,
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null), getRebalancePreview, executeRebalance, saveRebalanceConfig, reconcileRebalance,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, maxLeverage, settleLeverage, control, savePlan, resolveConflict, handoffConflict, seal,

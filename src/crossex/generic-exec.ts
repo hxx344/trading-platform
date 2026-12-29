@@ -25,7 +25,7 @@ import {
   formatLegShort,
   fxRateForCoin,
   hasContinuousReprice,
-  hyperliquidSpreadNeedsFx,
+  makerSpreadNeedsFx,
   intentSymbol,
   hasLimitOnlyLeg,
   limitOnlyVenue,
@@ -205,7 +205,7 @@ function isHarmlessGenericCloseAssetPush(
 ): boolean {
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
   if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
-  if (hyperliquidSpreadNeedsFx(pair) || quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol)) {
+  if (makerSpreadNeedsFx(pair) || quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol)) {
     if (typeof data.coin !== 'string') return false;
     if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
   }

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { magmaFeed, magma, aster } from '../../test/crossex-aster-fixture.ts';
 import { parsePlan } from '../../src/crossex/guards.ts';
 import { DEFAULT_REBALANCE_CONFIG, pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
@@ -495,6 +496,34 @@ test('杠杆确认绑定账本版本和该腿有符号股数，检查专属上�
     { revision: undefined }, { account: { ...account, at: now - 6000 } }, { accountError: 'offline' },
   ]) assert.equal(draft('20', patch).request, null);
   for (const target of ['0', '5', '1e1', '1.2', '21', '1000']) assert.equal(draft(target).request, null);
+});
+
+test('Aster 带仓调杠杆按现价取档，拒绝缺价、错合约、过期标记和无效估值', async () => {
+  const { feed, tier } = magmaFeed();
+  tier.leverage_max = '10';
+  const market = await feed.readPair(magma, true);
+  const now = Date.now();
+  const short = market.short;
+  const [first] = short.rule.tiers;
+  short.rule.tiers = [{ ...first, max: '50' }, { ...first, min: '50', leverage: '5' }];
+  const account = { uid: '42', at: now, openOrders: [], available: '100', positionsBySymbol: { [aster]: '-100' },
+    leverageBySymbol: { [aster]: '5' } };
+  const draft = (quote, patch = {}) => leverageDraft({ revision: 9, leverageBlocked: null,
+    market: { ...market, short: quote }, account: { ...account, ...patch } }, 'ASTER', '2', now, aster);
+  const ok = draft(short);
+  assert.equal(ok.request?.expectedPosition, '-100');
+  assert.match(ok.detail, /上限 5×.*30 USD/);
+  for (const patch of [{ mark: null }, { mark: '0' }, { mark: 'NaN' }, { markAt: now - 12000 }, { markAt: now + 1001 },
+    { symbol: magma.legA.symbol }, { rule: null }, { bookSpec: undefined }, { ruleAt: now - 30000 },
+    { bookSpec: { ...short.bookSpec, validAfter: short.markAt } }]) {
+    const blocked = draft({ ...short, ...patch });
+    assert.equal(blocked.request, null);
+    assert.equal(blocked.detail, '');
+    assert.ok(blocked.error);
+  }
+  assert.equal(draft(short, { assetPrices: { USDT: '0' } }).request, null);
+  assert.equal(draft(short, { positionMaxLeverageBySymbol: { [aster]: null } }).request, null);
+  assert.equal(draft(short, { available: '29' }).request, null);
 });
 
 test('人工核实未决杠杆允许已核对的持仓，查无委托仍须空仓，24 小时后不能归档', () => {

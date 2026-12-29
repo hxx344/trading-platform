@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { magmaFeed } from '../../test/crossex-aster-fixture.ts';
+import { DEFAULT_REBALANCE_CONFIG } from '../../src/crossex/pair.ts';
+import { magma, magmaFeed } from '../../test/crossex-aster-fixture.ts';
 import { filterCatalogRows } from '../../src/crossex/catalog.ts';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -230,7 +231,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
 for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 Aster 空' : 'Lighter 多与 Bybit 空') +
   '，限价预览、挂单方切换及逐腿确认，1280 / 390', { timeout: 35000 }, async t => {
   const leverage = isAster ? '2' : '5';
-  const { site, service, flags, orders } = await tradingSite(t, { GATE: leverage, BINANCE: leverage, OKX: leverage });
+  const { site, service, flags, orders, books } = await tradingSite(t, { GATE: leverage, BINANCE: leverage, OKX: leverage });
   await service.command('setup', {
     confirm: true, requestId: isAster ? 'aster-magma-setup' : 'lighter-trump-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -298,6 +299,25 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
   const confirm = await page.getByRole('dialog').innerText();
   assert.match(confirm, isAster ? /Aster/ : /Lighter/);
   assert.match(confirm, /Bybit/);
+  if (isAster) {
+    const push = async native => {
+      const at = Date.now();
+      const { short } = await feed.readPair(magma, true);
+      books.push('BINANCE', { now: at, gate: null, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: 0 },
+        hedge: { at, native, bids: short.bids, asks: short.asks },
+        specs: { hedge: { ...short.bookSpec, at, native } },
+      }, { legASymbol: items[0].symbol, legBSymbol: items[1].symbol });
+    };
+    await push('OTHERUSDT');
+    await page.getByText(/Aster 交易规格待确认/).waitFor({ timeout: 5000 });
+    await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 3000 });
+    assert.equal(await ticket.count(), 0);
+    await push('MAGMAUSDT');
+    await btn('预览实盘开仓').waitFor({ timeout: 5000 });
+    assert.equal(await ticket.locator('.cx-preview').count(), 0);
+    await btn('预览实盘开仓').click();
+    await btn('确认实盘计划').click();
+  }
   assert.equal(orders.length, 0);
   await btn('确认发送实盘委托').click();
   await page.locator('.cx-progress').waitFor();
@@ -309,6 +329,27 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
   assert.deepEqual(orders.map(o => [o.symbol, o.side, o.tif, o.qty]), [
     [items[0].symbol, 'BUY', 'POC', '100'], [items[1].symbol, 'SELL', 'IOC', '100'],
   ]);
+  if (isAster) {
+    const state = await service.state('BINANCE', 'fixture', { pair: magma });
+    const authorize = { confirm: true, revision: state.revision, bindingVersion: state.bindingVersion,
+      activePair: magma, config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true } };
+    const max = contract.max_limit_size;
+    contract.max_limit_size = null;
+    await assert.rejects(service.command('rebalance-config', { ...authorize, requestId: 'aster-deny-auto' }, 'fixture'),
+      /Aster 交易规格/);
+    await btn('刷新').click();
+    await page.getByText(/Aster 交易规格待确认/).waitFor({ timeout: 5000 });
+    assert.equal(await ticket.count(), 0);
+    contract.max_limit_size = max;
+    await service.command('rebalance-config', { ...authorize, requestId: 'aster-arm-auto' }, 'fixture');
+    contract.max_limit_size = null;
+    await btn('刷新').click();
+    if (await btn('展开详情').isVisible()) await btn('展开详情').click();
+    await btn('关闭自动调仓').click({ timeout: 5000 });
+    await btn('关闭自动调仓').waitFor({ state: 'hidden', timeout: 5000 });
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).rebalance.config.enabled, false);
+    assert.equal(orders.length, 2);
+  }
 });
 
 test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复，只读组合无交易入口，1280 / 390', { timeout: 30000 }, async t => {

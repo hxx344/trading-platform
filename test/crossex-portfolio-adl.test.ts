@@ -839,8 +839,9 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
     get tracked() { return data; } };
 }
 
-test('已挂 Gate 时主盘规则冲突即撤查原号，空快照或没有下一帧也不能等到超时', async t => {
-  const pair: PairConfig = { ...lighterPair, legA: { venue: 'GATE', symbol: 'GATE_FUTURE_TRUMP_USDT', side: 'LONG' },
+for (const isAster of [false, true]) test((isAster ? '已挂 Bybit 时 Aster ' : '已挂 Gate 时主盘') +
+  '规则冲突即撤查原号，空快照或没有下一帧也不能等到超时', async t => {
+  const pair: PairConfig = isAster ? magma : { ...lighterPair, legA: { venue: 'GATE', symbol: 'GATE_FUTURE_TRUMP_USDT', side: 'LONG' },
     legB: { venue: 'HYPERLIQUID', symbol: 'HYPERLIQUID_FUTURE_TRUMP_USDC', side: 'SHORT' } };
   for (const update of [false, true]) {
     const setup = await repricingFixture(t, 1, pair);
@@ -848,7 +849,15 @@ test('已挂 Gate 时主盘规则冲突即撤查原号，空快照或没有下�
     let revoked = false, cancelledAt = 0;
     const cancel = runtime.cancelMaker;
     runtime.cancelMaker = async (...args) => { cancelledAt = runtime.now(); return cancel(...args); };
-    runtime.market.isBookCurrent = q => !revoked || q.venue !== 'HYPERLIQUID';
+    if (isAster) {
+      t.mock.method(Date, 'now', () => runtime.now());
+      runtime.market = magmaFeed().feed;
+      book.update(s => { s.job!.plan.gateLeverage = s.job!.plan.shortLeverage = '2'; });
+      f.flags.changeAccount = account => {
+        account.leverageBySymbol = { [magma.legA.symbol]: '2', [magma.legB.symbol]: '2' };
+      };
+    }
+    runtime.market.isBookCurrent = q => !revoked || q.venue !== pair.legB.venue;
     f.flags.onPlace = o => {
       Object.assign(o, { status: 'OPEN', terminal: false });
       revoked = true;

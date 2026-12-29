@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import type { PairConfig } from './types.ts';
 import type { BookSpec, Quote } from './market.ts';
 import { decimal, requireData, unique, type Row } from './public-adapter.ts';
 
@@ -40,6 +41,14 @@ export function validAsterQuote(q: Quote) {
   return q.venue === 'ASTER' && q.quoteCoin === 'USDT' && !!q.rule && !!spec?.aster &&
     !!spec.native?.endsWith('USDT') && q.symbol === 'ASTER_FUTURE_' + spec.native.slice(0, -4) + '_USDT' &&
     spec.value === '1' && q.rule.tick === spec.tick && q.rule.step === spec.step && q.rule.min === spec.aster.minQty;
+}
+
+export const hasAsterLeg = (pair: PairConfig) => pair.legA.venue === 'ASTER' || pair.legB.venue === 'ASTER';
+
+export function currentAsterQuote(q: Quote | null | undefined, symbol: string, now: number): q is Quote {
+  const fresh = (at: number) => at > 0 && at <= now + 1000 && now - at < 30_000;
+  return !!q && q.symbol === symbol && !q.halted && validAsterQuote(q) && fresh(q.ruleAt)
+    && !!q.bookSpec && fresh(q.bookSpec.at) && (q.bookSpec.validAfter ?? 0) < now;
 }
 
 export function asterOrderIssue(q: Quote, qty: string, price: string, reduceOnly: boolean, side?: 'BUY' | 'SELL') {

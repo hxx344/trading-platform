@@ -100,7 +100,9 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const conflict = Boolean(mainSymbol && (switching || !spec || spec.native !== base
     || !(spec.at <= time + 1000 && time - spec.at < 30_000)
     || (ws && ws.native !== base) || (specs[mainSymbol] && specs[mainSymbol].native !== base)));
-  useLayoutEffect(() => { onMainConflict(conflict); }, [onMainConflict, conflict]);
+  const aster = legAVenue === 'ASTER' || legBVenue === 'ASTER';
+  const blocked = conflict || (aster && switching);
+  useLayoutEffect(() => { onMainConflict(blocked); }, [onMainConflict, blocked]);
   if (conflict) {
     return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
   }
@@ -184,7 +186,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
             {!marketOnly && !bbo && (['buyVwap', 'sellVwap'] as const).map(side =>
               <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
                 {columns.map(({ name, depth, qty }) => <td key={name}>
-                  {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], sizes ? 12 : 6)}
+                  {depth && qty !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], sizes || aster ? 12 : 6)}
                 </td>)}
               </tr>)}
             {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>

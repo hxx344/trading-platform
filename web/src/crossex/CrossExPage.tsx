@@ -417,6 +417,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       <PairFundingSummary row={row} vm={vm} state={state} />}
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
       : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
+      : vm.asterUnavailable ? <Callout tone="warning">Aster 交易规格待确认，当前仅供查看行情。请刷新后重新预览。已有调仓设置不变。</Callout>
       : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调杠杆和调仓。已有调仓设置不变。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />

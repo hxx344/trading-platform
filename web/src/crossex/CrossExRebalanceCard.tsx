@@ -247,6 +247,9 @@ export function CrossExRebalanceCard({
   }
 
   return <div className="cx-rebalance">
+    {vm.asterUnavailable && cfg.enabled && reb?.authorizedPair === pairKey(pair) &&
+      <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable}
+        onClick={() => void toggleEnabled(false)}>关闭自动调仓</button>}
     {vm.marketOnly ? <small className="muted">当前组合只读。已保存组合的自动调仓{cfg.enabled ? '已开启' : '已关闭'}。</small>
       : <div className="cx-rebalance-head">
       <div>

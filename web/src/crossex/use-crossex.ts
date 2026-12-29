@@ -749,6 +749,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const resumeHedge = action === 'resume-hedge' && state ? resumeHedgeScope(state, serverNow()) : null;
     if (action === 'resume-hedge' && !resumeHedge) throw new Error('请重新核实账户、残腿股数与杠杆状态');
     const groupHandoff = action === 'handoff' && state?.portfolio && heldRows(state).length > 1;
+    const reviewClose = job.status === 'review' && job.plan.action === 'close' && job.plan.mode === 'maker' &&
+      !isLegacyExecution(job.plan) && (action === 'handoff' || action === 'stop');
     if (groupHandoff && !handoffReady(state!, activeKey)) throw new Error('请先停止全部任务，关闭自动保护并核清原单、杠杆和在途委托');
     const body = groupHandoff
       ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
@@ -756,16 +758,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       ? { action, jobId: job.id, ...resume, ...executionGrants(job.plan) }
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
-        : { action, jobId: job.id };
+        : { action, jobId: job.id, ...(reviewClose && { revision: state!.revision }) };
     const label = {
       pause: '暂停', resume: '继续实盘', 'resume-hedge': '继续等价差补对冲',
-      stop: '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
+      stop: reviewClose ? '核实归属并停止' : '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
     }[action];
     const maker = isMakerMode(job.plan.mode) && MAKER_MODES[job.plan.mode].label;
     const jobPair = resolvePair(job.plan);
     const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
     const what = job.autoResume && action === 'pause' && job.status !== 'running' ? '停止自动恢复。未决委托和单腿须人工核对，核清后可继续。'
+      : reviewClose && action === 'stop' ? job.message + '\n请先按原号核对成交和两腿实仓。确认后系统将核实本组持仓归属并停止任务，保留现有仓位。'
       : resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered, { portfolio: state?.portfolio })
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (canAutoResume(job.plan) ? '补齐并核清后自动继续剩余批次。' : maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
         : groupHandoff ? formatPairLabel(jobPair) + '\n仅在已人工平掉本组份额、全部任务停稳满 10 秒且没有挂单后确认。共享合约请保留其他组的持仓。服务将间隔 3 秒核对两次全户实仓，仅清除本组归属并终止本组计划。不会下单。'
@@ -781,11 +784,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     // 自动恢复会在确认期间切换任务状态。暂停和停止对这几种状态的含义相同，由服务端复核。
     const same = (current: State | null) => dialog.isAlive() && current?.job?.id === job.id &&
       current.bindingVersion === state?.bindingVersion && current.sessionScope === sessionScope && matchesPortfolio(current, activeKey) &&
+      (!reviewClose || current.revision === state?.revision) &&
       (current.job.status === job.status || (Boolean(job.autoResume) && (action === 'pause' || action === 'stop') &&
         ['running', 'paused', 'review'].includes(current.job.status)));
     if (action === 'stop' || action === 'pause') {
       await write('control', body, {
-        target: action + '/' + job.id, confirmFirst: true, confirm,
+        target: action + '/' + job.id + (reviewClose ? '/review/' + state!.revision : ''), confirmFirst: true, confirm,
         visible: () => same(latest.current.state), current: async () => same(await api<State>(latest.current.path)),
       });
     } else if (await confirm()) {

@@ -1093,6 +1093,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             : action === 'handoff-conflict' ? ['uid', 'revision'] : [];
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion', 'symbol']
+      : action === 'handoff' || action === 'stop' ? ['revision']
       : operation === 'settle-leverage' ? ['revision', 'positionVersion']
         : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
           : action === 'resolve-conflict' ? ['positionVersion']
@@ -1285,6 +1286,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return await reads.settle(s.rebalance!.pending!.intent.text, () => accept({ message }, change));
         }
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
+        // An earlier request can arrive after a late fill has already revoked the job.
+        // Only the revision seen while reviewing that conflict may discharge it.
+        const requireCloseReview = () => {
+          if ((s.closeReview?.startsWith('cx-m-') || book.state.closeReview?.startsWith('cx-m-')) &&
+              (body.revision !== book.revision || book.state.job?.id !== jobId || s.closeReview !== book.state.closeReview)) {
+            throw conflict('账户或任务状态已变化，请刷新后重新确认');
+          }
+        };
         if (action === 'edit-plan') {
           const requirePaused = () => {
             const cur = book.state;
@@ -1346,8 +1355,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (action === 'handoff') {
           if (working) throw conflict('等待当前批次完成');
+          requireCloseReview();
           await acquireRecoveryLock();
+          requireCloseReview();
           const change = await verifyHandoff(runtime);
+          requireCloseReview();
           return accept({ message: '已记录人工交接并停止原计划', jobId: job.id }, change);
         }
         if (action === 'reconcile') {
@@ -1439,14 +1451,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           : action === 'pause' ? job.status !== 'running'
             : action !== 'stop' || (!['running', 'paused'].includes(job.status) && !genericReviewStop)) throw conflict('当前状态不能执行此操作');
         if (genericReviewStop) {
+          requireCloseReview();
           if (working || s.inBatch || job.pending || job.ioc || s.rebalance?.pending) {
             throw conflict('请先核清在途批次、未决委托和残腿');
           }
           const account = await client().account();
           assertNotPreempted();
+          requireCloseReview();
           const cur = book.state;
-          if (cur.job?.id !== job.id || cur.job.status !== 'review' || cur.closeReview !== s.closeReview ||
-              cur.inBatch || cur.job.pending || cur.job.ioc || cur.rebalance?.pending) {
+          if (cur.job?.id !== job.id || cur.job.status !== 'review' || cur.inBatch || cur.job.pending || cur.job.ioc || cur.rebalance?.pending) {
             throw conflict('任务已变化，请刷新');
           }
           requireOwned(cur, account, now());

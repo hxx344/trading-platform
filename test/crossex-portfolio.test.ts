@@ -281,9 +281,38 @@ test('只减核零后原号迟到成交或身份冲突阻止按滞后仓位重�
     assert.equal(j.singleCloseRepriceUntil, undefined);
     assert.equal(f.orders.length, count);
     assert.ok(f.orders.slice(2).every(o => o.status === 'CANCELLED' && o.filled === '0'));
-    await f.command('control', { action: 'stop', jobId, portfolioKey });
+    const revision = (await f.state(btc)).revision;
+    const stop = { action: 'stop', jobId, portfolioKey, revision };
+    await assert.rejects(f.command('control', { ...stop, revision: revision - 1 }), /账户或任务状态已变化/);
+    const stopped = await f.command('control', stop, 'checked-close');
+    assert.deepEqual(await f.command('control', stop, 'checked-close'), stopped);
+    await assert.rejects(f.command('control', { ...stop, revision: revision + 1 }, 'checked-close'), /请求编号/);
     assert.equal((await f.state(btc)).job!.status, 'stopped');
   }
+});
+
+test('旧停止先发后收到冲突不能解除待核，单组交接须确认新版本并双读空仓', async t => {
+  const { f, push, jobId, portfolioKey } = await restingClose(t, false);
+  await f.svc.tick();
+  const before = await f.state(btc);
+  const stop = { action: 'stop', jobId, portfolioKey };
+  const early = f.command('control', stop, 'before-late-close');
+  push('usertrades', { user_id: f.a.uid, text: f.orders[2]!.text, qty: '1' }, f.a.at);
+  await assert.rejects(early, /账户或任务状态已变化/);
+  const held = await f.state(btc);
+  assert.equal(held.job!.status, 'review');
+  assert.equal(held.job!.autoResume, undefined);
+  assert.ok(held.revision > before.revision);
+  f.a.at += 12_000;
+  f.a.positionsBySymbol = {};
+  const handoff = { action: 'handoff', jobId, portfolioKey };
+  await assert.rejects(f.command('control', handoff), /账户或任务状态已变化/);
+  await assert.rejects(f.command('control', { ...handoff, revision: before.revision }), /账户或任务状态已变化/);
+  const at = f.a.at;
+  await f.command('control', { ...handoff, revision: held.revision });
+  assert.ok(f.a.at >= at + 3000);
+  assert.equal((await f.state(btc)).job!.status, 'stopped');
+  assert.equal(f.orders.length, 3);
 });
 
 test('停机排空后仍保留上一张核零原单的迟到反证，只能核清后人工停止', async t => {
@@ -303,7 +332,7 @@ test('停机排空后仍保留上一张核零原单的迟到反证，只能核�
   assert.ok(j.message.includes(first.text));
   assert.equal(j.autoResume, undefined);
   assert.equal(f.orders.length, 4);
-  await f.command('control', { action: 'stop', jobId, portfolioKey });
+  await f.command('control', { action: 'stop', jobId, portfolioKey, revision: (await f.state(btc)).revision });
   assert.equal((await f.state(btc)).job!.status, 'stopped');
 });
 
@@ -320,7 +349,15 @@ test('迟到成交与核零冲突写库失败，同进程恢复或直接重启�
     const markers = () => readdirSync(f.dir).filter(name => name.endsWith('.hold'));
     assert.equal(markers().length, 1);
     if (mode === 'partial') truncateSync(join(f.dir, markers()[0]!));
-    if (mode === 'recover') await f.svc.tick();
+    if (mode === 'recover') {
+      await f.svc.tick();
+      const recovered = (await f.state(btc)).job!;
+      assert.equal(markers().length, 0);
+      assert.equal(recovered.status, 'review');
+      assert.ok(recovered.message.includes(o.text));
+      assert.equal(recovered.autoResume, undefined);
+      assert.equal(f.orders.length, 3);
+    }
     f.restart();
     assert.equal(markers().length, 0);
     f.a.at += 12000;

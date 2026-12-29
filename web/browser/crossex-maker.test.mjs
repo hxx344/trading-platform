@@ -160,6 +160,34 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
   assert.equal(single.singleCloseRepriceUntil, single.validUntil);
   assert.equal(single.autoResume, undefined);
   assert.equal(orders.length, 4);
+
+  // Simulate the later review snapshot without placing another order.
+  const revision = (await state()).revision + 1;
+  const writes = [];
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...body, revision, job: { ...body.job, status: 'review',
+      nextAt: null, singleCloseRepriceUntil: undefined, message: '平仓原号的迟到推送与核零记录冲突' } } });
+  });
+  await page.route('**/api/trade-requests/v1/write/crossex/control', async route => {
+    writes.push(route.request().postDataJSON());
+    await route.fulfill({ json: { message: '已确认替身操作' } });
+  });
+  await page.reload();
+  await progress.getByText(/迟到推送与核零记录冲突/).waitFor();
+  await click('已在外部全平');
+  await click('确认已全平并交接');
+  await page.getByText('已确认替身操作', { exact: true }).first().waitFor();
+  assert.equal(writes[0].action, 'handoff');
+  assert.equal(writes[0].revision, revision);
+  await click('核实归属并停止');
+  assert.match(await dialog.innerText(), /迟到推送与核零记录冲突[\s\S]*按原号核对成交和两腿实仓/);
+  const request = page.waitForRequest('**/api/trade-requests/v1/write/crossex/control');
+  await click('确认核实归属并停止');
+  const confirmed = (await request).postDataJSON();
+  assert.equal(confirmed.jobId, single.id);
+  assert.equal(confirmed.action, 'stop');
+  assert.equal(confirmed.revision, revision);
 });
 
 test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {

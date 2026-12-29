@@ -1,4 +1,5 @@
-import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, pushedOrder, type EvidenceRow } from './client.ts';
+import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol } from './pair.ts';
@@ -162,12 +163,38 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
 }
 
 // The socket validates the UID and subscribed symbols before delivery.
+// At most one display hint per active slot. Neither the WS frame nor its classification
+// can settle an order, authorize a repost or substitute for a fresh lookup.
+type RejectHint = { binding: string; job: string; text: string; id: string; status: string; at: number; note: string };
+const rejectHints = new WeakMap<Book, Partial<Record<'pending' | 'ioc', RejectHint>>>();
+function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: EvidenceWatch, row: EvidenceRow['row']) {
+  const { bindingVersion: binding, job } = book.state;
+  if (!row.reason || (row.state !== 'REJECT' && row.state !== 'FAIL') || !watch.orderId ||
+      row.order_id !== watch.orderId || !job || row.label || row.error) return;
+  try {
+    const order = pushedOrder(row, watch);
+    const note = [order.rejectionCode, order.rejectionReason ?? order.rejection].filter(Boolean).join(' · ');
+    if (!note || order.filled !== '0') return;
+    const slots = rejectHints.get(book) ?? {};
+    const { text, id, status, at } = order;
+    const old = slots[slot];
+    const conflict = old && old.binding === binding && old.job === job.id && old.text === text &&
+      old.id === id && old.status === status && old.at === at && old.note !== note;
+    slots[slot] = { binding, job: job.id, text, id, status, at, note: conflict ? '' : note };
+    rejectHints.set(book, slots);
+  } catch { /* Incomplete frames do not supply display text. */ }
+}
+
 export function capturePush(book: Book, data: unknown, trade: boolean) {
   const rows = evidenceRows(data, trade);
   withOrderAvgs(rows, () => {
     for (const slot of ['pending', 'ioc', 'rebalance'] as const) {
       const watch = watchEvidence(book, slot);
-      if (watch) collectEvidence(watch, rows);
+      if (!watch) continue;
+      collectEvidence(watch, rows);
+      if (!trade && slot !== 'rebalance') {
+        for (const { row } of rows) rememberRejectHint(book, slot, watch, row);
+      }
     }
   });
 }
@@ -438,5 +465,12 @@ export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc'
     || (!lagging && (!new D(order.filled).gte(current.pendingFill)
       || (current.pendingPositive && !new D(order.filled).gt(0)) || !timeOk))) {
     throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
+  }
+  if (!allowConflict && order.terminal && order.filled === '0' && order.rejectionReason === MISSING_REASON) {
+    const hint = rejectHints.get(book)?.[slot];
+    if (hint?.note && hint.binding === book.state.bindingVersion && hint.job === book.state.job?.id &&
+        hint.id === order.id && hint.text === order.text && hint.at === order.at && hint.status === order.status) {
+      order.rejectionReason = hint.note;
+    }
   }
 }

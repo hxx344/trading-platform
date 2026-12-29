@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
+import { needsRejectCheck } from './entry-rejects.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
 import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
@@ -31,8 +32,12 @@ const URGENT_NOTICE_AT = 10;
 const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
-export function grantAutoResume(job: Job) {
+export function grantAutoResume(job: Job, enabled = true) {
   delete job.unknownRejects;
+  if (!enabled) {
+    delete job.autoResume;
+    return;
+  }
   if (job.chaseCount !== undefined) job.chaseCount = 0;
   if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil,
     ...(!isLegacyExecution(job.plan) && { generic: true as const }) };
@@ -310,11 +315,12 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
   const { book, now, market, client } = runtime;
   const job = book.state.job!, { plan } = job;
   const fence = runtime.killFence?.(), binding = book.state.bindingVersion;
-  const authorized = () => {
+  const sameTask = () => {
     const s = book.state;
-    return s.job?.id === job.id && Boolean(s.job.autoResume) && !s.job.stopRequested && s.bindingVersion === binding &&
+    return s.job?.id === job.id && !s.job.stopRequested && s.bindingVersion === binding &&
       runtime.killFence?.() === fence && !runtime.stopping() && !book.blocked;
   };
+  const authorized = () => sameTask() && Boolean(book.state.job?.autoResume);
   const alive = () => authorized() && Boolean(autoResumeJob(book.state));
   const limitedMs = () => {
     try { return client().readBackoff?.() ?? 0; }
@@ -662,7 +668,15 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         catch (error) {
           if (!alive() || !hasResidual(book.state)) throw error;
         }
-        if (!alive()) return;
+        if (!alive()) {
+          // The original order may have revoked renewal during verification. Commit
+          // only the verified flat/matched result, never resume or repair on this path.
+          if (change && sameTask() && needsRejectCheck(book.state, job)) {
+            checkLock();
+            book.update(change);
+          }
+          return;
+        }
       }
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);

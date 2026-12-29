@@ -1,4 +1,5 @@
 import type { Job, Order } from './types.ts';
+import type { Ledger } from './ledger.ts';
 
 const LIMIT = 3;
 
@@ -7,6 +8,15 @@ export function rejectPause(job: Job) {
   if (streak && streak.done === job.done && streak.count >= LIMIT && !job.stopRequested) {
     return `首腿连续 ${LIMIT} 笔 REJECT，拒单原因未自动归类。已暂停自动重试，请核对委托详情后再继续`;
   }
+}
+
+// Only the original pending order may finish its post-settlement account check.
+// This grants neither permission to send nor permission to clear any other work.
+export function needsRejectCheck(s: Ledger, previous: Job | null) {
+  const job = s.job;
+  return Boolean(previous?.pending && job && job.id === previous.id && job.status === 'review' &&
+    !job.autoResume && !job.pending && !job.ioc && !job.pendingHedge && !s.closeReview && !s.rebalance?.pending &&
+    job.lastOrders[0]?.text === previous.pending.text && rejectPause(job));
 }
 
 // Only the original order's terminal settlement calls this, in the same transaction
@@ -28,4 +38,5 @@ export function recordFirstLegResult(job: Job, order: Order) {
   // Restart may grant a running job a fresh authorization. Keep review/stop fences intact.
   if (job.status === 'running') job.status = 'paused';
   if (job.status === 'paused') job.message = message;
+  if (job.status === 'review') job.message = `首腿连续 ${LIMIT} 笔 REJECT，已停止自动重试，两腿持仓仍待核对`;
 }

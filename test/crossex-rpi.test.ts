@@ -153,12 +153,31 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   };
 }
 
-test('普通 Maker 连续未知拒单暂停，后台和重启不再发单，明确继续后重新计数', async t => {
+test('关闭自动续跑时用户手动继续也重新计算连续拒单，保持不授权', async t => {
+  const f = await fixture(t, { autoResume: false });
+  f.flags.placing = o => Object.assign(o, { terminal: true, status: 'REJECT' });
+  await f.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
+  for (let n = 0; n < 3; n++) {
+    if (n) await f.control('resume', { uid: '42', remaining: '20', revision: (await f.state()).revision, mode: 'maker' });
+    const s = await f.tick();
+    assert.equal(s.job!.status, 'paused', s.job!.message);
+    assert.equal(s.job!.unknownRejects?.count, 1);
+    assert.equal(s.job!.autoResume, undefined);
+  }
+});
+
+for (const late of [false, true]) test('普通 Maker 连续未知拒单暂停，后台和重启不再发单，明确继续后重新计数' + (late ? '（迟到）' : ''), async t => {
   const f = await fixture(t);
   f.flags.supportRpi = false;
-  f.flags.placing = o => Object.assign(o, { terminal: true, status: 'REJECT', rejectionReason: 'Order rejected' });
+  f.flags.placing = o => {
+    Object.assign(o, { terminal: true, status: 'REJECT', rejectionReason: 'Order rejected' });
+    if (late && f.orders.length === 3) f.flags.postLost = true;
+  };
   await f.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 1 });
-  for (let i = 0; i < 12; i++) await f.tick(3000);
+  for (let i = 0; i < 12; i++) {
+    await f.tick(3000);
+    f.flags.postLost = false;
+  }
   assert.equal(f.orders.length, 3, (await f.state()).job!.message);
   f.restart();
   const state = await f.tick(10000);

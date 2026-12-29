@@ -25,7 +25,12 @@ const words = new Set((
 ).split(' '));
 const chinese = /委托|订单|下单|挂单|买入|卖出|买|卖|最优|对手价|价格|价|超出|超过|限制|最低|最高|上限|下限|数量|金额|名义|精度|步长|不符合|不足|不支持|仅支持|不可用|拒绝|失败|触发|风控|风险|限额|保证金|可用|余额|资金|账户|交易|合约|杠杆|模式|方向|仓位|持仓|平仓|开仓|只减仓|立即|成交|会|无法|当前|暂时|系统|繁忙|请|稍后|重试|权限|无|的|为|已|被|不能|不|允许|高于|低于|小于|大于/gu;
 const hidden = '交易所返回的原因无法安全显示';
-const sensitive = /key|secret|sign|pass(?:word|phrase)|bearer|token|cookie|authorization|\buid|user[_ -]?id|密钥|签名|令牌|密码/iu;
+const sensitive = /key|secret|sign|pass(?:word|phrase)|bearer|token|cookie|authorization|\buid|user[_ -]?id|otp|pin\b|verification|authenticator|密钥|签名|令牌|密码|验证码|口令/iu;
+export const MISSING_REASON = '交易所未提供拒单原因';
+// Only numbers following a trading unit or field can be echoed inside free text.
+// Codes in the dedicated exchange code field are handled separately.
+const valuePrefix = /(?:\b(?:price|bbo|bid|ask|qty|quantity|amount|limit|size|value|notional|minimum|maximum|tick|step|leverage|margin)|价格|买价|卖价|数量|金额|限额|上限|下限|步长|杠杆|保证金)(?:\s+(?:is|was|of|at|must be|cannot be|can't be|greater|less|lower|higher|smaller|larger|than|no|not|below|above)){0,6}[\s:：$（(]*$/iu;
+const bareCode = /^(?:-[1-5]\d{3}|5\d{4}|1[01]\d{4})$/;
 
 export function diagnosticLabel(value: unknown) {
   return typeof value === 'string' && value.length <= 64 && /^[A-Z]+(?:_[A-Z]+){1,7}$/.test(value) &&
@@ -36,12 +41,13 @@ function safeMessage(value: string) {
   if (value.length > 320 || sensitive.test(value) || /[\p{Cc}\p{Cf}<>{}@=\\]|:\/\/|\d+\.\d+\.\d+/u.test(value) ||
       /(?:user|account|wallet|address|client|(?:^|\W)id|账户|地址|账号|编号)[\s_:#-]*(?:id[\s_:#-]*)?\d/i.test(value)) return;
   let seen = 0, masked = false;
-  const projected = value.replace(/[a-z0-9_\u2019'-]+(?:\.[0-9]+)?|[\p{Script=Han}]+|[^\s]/giu, token => {
+  const projected = value.replace(/[a-z0-9_\u2019'-]+(?:\.[0-9]+)?|[\p{Script=Han}]+|[^\s]/giu, (token, offset: number) => {
     if (words.has(token.toLowerCase()) || token.replace(chinese, '') === '') {
       seen++;
       return token;
     }
-    if (/^[.,:;!?%$()，。：、（）！]$/.test(token) || /^-?\d{1,8}(?:\.\d{1,12})?$/.test(token)) return token;
+    if (/^[.,:;!?%$()，。：、（）！]$/.test(token)) return token;
+    if (/^\d{1,8}(?:\.\d{1,12})?$/.test(token) && valuePrefix.test(value.slice(0, offset))) return token;
     masked = true;
     return '…';
   });
@@ -49,9 +55,9 @@ function safeMessage(value: string) {
 }
 
 export function rejectionReason(raw: unknown, label?: string): string | undefined {
-  if (raw == null || (typeof raw === 'string' && !raw.trim())) return '交易所未提供拒单原因';
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) return MISSING_REASON;
   if (typeof raw === 'string' && raw.length > 4096) return hidden;
-  if (typeof raw === 'string' && /^-\d{3,6}$/.test(raw.trim())) return raw.trim();
+  if ((typeof raw === 'string' || typeof raw === 'number') && bareCode.test(String(raw).trim())) return String(raw).trim();
   if (typeof raw === 'string' && raw.trimStart().startsWith('{')) {
     try { raw = JSON.parse(raw); } catch { return hidden; }
   }
@@ -64,6 +70,12 @@ export function rejectionReason(raw: unknown, label?: string): string | undefine
     if (detail) {
       code = detail[1];
       message = detail[2];
+    } else {
+      const prefixed = /^(-?\d{4,6})[:\s]+(.+)$/.exec(raw.trim());
+      if (prefixed && bareCode.test(prefixed[1]!)) {
+        code = prefixed[1];
+        message = prefixed[2];
+      }
     }
   }
   const displayCode = (typeof code === 'string' || typeof code === 'number') && /^-?\d{3,6}$/.test(String(code))

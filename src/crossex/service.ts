@@ -12,6 +12,7 @@ import {
 import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
+import { needsRejectCheck } from './entry-rejects.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
@@ -283,7 +284,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   const allowAutoResume = (draft: Ledger, { restoreClose, continuousReprice }: Record<string, unknown> = {}) => {
     const job = draft.job!;
     delete job.singleCloseRepriceUntil;
-    if (autoResume) grantAutoResume(job);
+    grantAutoResume(job, autoResume);
     if (continuousReprice !== undefined) {
       const scope = continuousReprice === true && autoResume && continuousRepriceScope(job.plan);
       if (scope === 'singleClose' && !job.autoResume) job.singleCloseRepriceUntil = job.validUntil;
@@ -2169,7 +2170,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
         }
       } else if (needsLegacyRecovery() && now() >= nextCheck) {
-        try { await acquireRecoveryLock(); await recoverMaker(runtime); }
+        try {
+          await acquireRecoveryLock();
+          await recoverMaker(runtime);
+          if (needsRejectCheck(book.state, job)) {
+            // One ordinary account check under the UID lock. No dispatch authorization.
+            automaticCheck = true;
+          }
+        }
         catch (error) { recordRecoveryFailure('挂单或对冲原号恢复核对', error); }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (needsGenericPendingRecovery() && now() >= nextCheck) {

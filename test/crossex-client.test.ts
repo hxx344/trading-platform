@@ -1072,7 +1072,8 @@ test('Aster 同一拒单在查单、推送和历史展示脱敏诊断，文本�
     ['Post only order would have immediately matched, bbo was 3.10634', 'Post only order would have immediately matched, bbo was 3.10634'],
     ['EC_PostOnlyWillTakeLiquidity', 'EC_PostOnlyWillTakeLiquidity'],
     [{ code: -2019, msg: 'Margin is insufficient.' }, '-2019 · Margin is insufficient.'],
-    ['-5022', '-5022'],
+    ['-5022', '-5022'], [-5022, '-5022'], ['51008', '51008'], [51008, '51008'],
+    ['-5022: Order rejected', '-5022 · Order rejected'],
     ['label: PRICE_TOO_DEVIATED, message: order price 3.1 while mark price 3.9', 'PRICE_TOO_DEVIATED · order price 3.1 while mark price 3.9'],
     ['可用保证金不足', '可用保证金不足'], ['', '交易所未提供拒单原因'],
   ] as const) {
@@ -1094,6 +1095,13 @@ test('Aster 同一拒单在查单、推送和历史展示脱敏诊断，文本�
     assert.ok(['交易所返回的原因无法安全显示', 'Order rejected …'].includes(report.rejectionReason!));
     assert.equal(report.rejectionCode, undefined);
     assert.ok(!JSON.stringify(report).includes(creds.secret));
+  }
+  for (const reason of ['Order rejected for account (12345678)', 'Order rejected, OTP: 123456',
+    '订单拒绝，账户：12345678', 'Order rejected: 12345678', 'Order rejected: user number #12345678',
+    { code: -2019, msg: 'Margin is insufficient, OTP: 123456' }, 'Order rejected for wallet 123456',
+    'Order rejected 123456', '12345678', '账户余额不足，编号 12345678']) {
+    const report = pushedOrder({ ...raw, reason }, watch);
+    assert.doesNotMatch(JSON.stringify(report), /123456/);
   }
 });
 
@@ -1696,6 +1704,34 @@ function rpiBook(evidence = emptyEvidence(), iocEvidence?: PendingEvidence) {
     },
   } as unknown as Book;
 }
+
+test('拒因仅在私有推送出现时，原号、状态、时间与账户核清一致才补展示，不授权重挂', async () => {
+  const symbol = 'ASTER_FUTURE_MAGMA_USDT';
+  const pending: Intent = { ...ordinary, venue: 'ASTER', symbol, side: 'SELL', text: 'cx-m-' + uuid, qty: '5', price: '3.10492' };
+  const row = { ...order, symbol, text: pending.text, exchange_type: 'ASTER', business_type: 'FUTURE', attribute: 'COMMON',
+    time_in_force: 'POC', qty: pending.qty, price: pending.price, side: pending.side, executed_qty: '0', executed_avg_price: '0', state: 'REJECT' };
+  for (const kind of ['匹配', '异时', '换连接', '异状态', '原号已有', '推送矛盾', '明确标签']) {
+    const book = rpiBook({ ...emptyEvidence(), pendingId: row.order_id });
+    book.state.job!.pending = pending;
+    book.state.job!.plan.mode = 'maker';
+    const push = { ...row, reason: kind === '明确标签' ? 'ORDER_POC_IMMEDIATE' : 'Margin is insufficient.' };
+    capturePush(book, push, false);
+    if (kind === '换连接') book.state.bindingVersion = 'rotated';
+    if (kind === '推送矛盾') capturePush(book, { ...row, reason: 'Order rejected' }, false);
+    const reply = { ...row, reason: kind === '原号已有' ? 'Price too high' : '',
+      state: kind === '异状态' ? 'FAIL' : 'REJECT',
+      update_time: kind === '异时' ? String(Number(stamp) + 1) : stamp };
+    const result = await fixture({ [byId]: reply }, () => {}, '19').client.lookup(pending, row.order_id);
+    assert.ok(result);
+    validateReport(book, result);
+    assert.equal(result.rejectionReason, kind === '匹配' ? push.reason : kind === '原号已有' ? reply.reason :
+      kind === '明确标签' ? 'ORDER_POC_IMMEDIATE · ' + POST_ONLY_REJECTION : '交易所未提供拒单原因', kind);
+    assert.equal(result.rejection, undefined);
+    assert.equal(result.rejectionCode, undefined);
+    assert.equal(result.makerZero, undefined);
+    assert.equal(book.state.job!.pending, pending);
+  }
+});
 
 test('已置冲突时再次收到反证，即使成交下限未变也必须阻断自动结清', () => {
   const book = rpiBook();

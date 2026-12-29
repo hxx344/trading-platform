@@ -132,19 +132,30 @@ const status = (f: Fixture, value: string) => async () => (await f.job()).status
 const net = (f: Fixture) => new D(f.a.positions.GATE).plus(f.a.positions.BINANCE).toFixed();
 const texts = (f: Fixture, prefix: string) => f.orders.filter(o => o.text.startsWith(prefix));
 
-test('双 FOK 的未知首腿拒单只允许连续三笔，不能随自动核仓重置', async t => {
+for (const late of ['正常', '核清', '重启', '仓位异常']) test('双 FOK 连续三笔未知拒单停止续跑，第三笔回执' + late, async t => {
   const f = await fixture(t);
   f.flags.place = () => '0';
-  f.flags.onPlaced = o => { o.status = 'REJECT'; };
+  f.flags.onPlaced = o => {
+    o.status = 'REJECT';
+    if (late !== '正常' && f.sent === 3) f.flags.hidden = true;
+  };
   await f.start();
+  if (late !== '正常') {
+    await f.run(60, async () => f.sent === 3 && (await f.job()).status === 'review');
+    assert.equal((await f.job()).unknownRejects?.count, 2);
+    if (late === '重启') f.restart();
+    if (late === '仓位异常') f.a.positions.GATE = '1';
+    f.flags.hidden = false;
+  }
   await f.run(60);
   const job = await f.job();
   assert.equal(f.sent, 3, job.message);
-  assert.equal(job.status, 'paused');
+  assert.equal(job.status, late === '仓位异常' ? 'review' : 'paused', job.message);
+  f.restart(s => { assert.equal(s.inBatch, late === '仓位异常'); });
   assert.match(job.message, /连续 3 笔 REJECT/);
   assert.equal(job.autoResume, undefined);
   assert.equal(job.nextAt, null);
-  assert.equal(net(f), '0');
+  assert.equal(net(f), late === '仓位异常' ? '1' : '0');
 });
 
 test('分批开仓对冲被拒后自动补齐缺失腿并续跑到完成，无需人工命令', async t => {

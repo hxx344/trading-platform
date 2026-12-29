@@ -101,7 +101,12 @@ function readExecution(payload: string) {
   delete parsed._performanceBinding;
   return { order: parsed as Order, binding, scope };
 }
-export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order }
+export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string }
+export interface RecentExecutions {
+  groups: Map<string, ExecutionRecord[]>;
+  truncated: boolean;
+  contiguousFrom: number;
+}
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
 export const conflict = (message: string) => new ContractError(409, 'precondition_failed', message);
 
@@ -143,7 +148,8 @@ export function ledgerStore() {
     notify: undefined as CrossExNotify | undefined,
     blocked: new Map<string, () => boolean>(),
     reservations: new Map<string, NonNullable<Ledger['reservation']>>(),
-    recent: undefined as undefined | { limit: number; groups: Map<string, ExecutionRecord[]>; truncated: boolean },
+    recent: undefined as undefined | ({ limit: number } & RecentExecutions),
+    readRecent: undefined as undefined | ((limit?: number) => RecentExecutions | null),
     open: undefined as undefined | (() => { db: DatabaseSync; stmts: PreparedStatements }),
   };
 }
@@ -634,7 +640,36 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     unsavedIoc = undefined;
     unsavedRebalance = undefined;
   }
-  if (primary) store.open = ensureDb;
+  function readRecentSnapshot(limit = 10_000): RecentExecutions | null {
+    if (closed || !db || limit <= 0) return null;
+    if (store.recent?.limit !== limit) {
+      const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
+        .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
+      const slice = raw.slice(0, limit).reverse();
+      const groups = new Map<string, ExecutionRecord[]>();
+      for (const row of slice) {
+        const { scope, order, binding } = readExecution(row.payload);
+        const entries = groups.get(scope) ?? [];
+        entries.push({ rowid: Number(row.rowid), jobId: row.jobId, order, ...(binding !== undefined && { binding }) });
+        groups.set(scope, entries);
+      }
+      let contiguousFrom = 0;
+      if (slice.length > 0) {
+        let idx = slice.length - 1;
+        while (idx > 0 && Number(slice[idx]!.rowid) === Number(slice[idx - 1]!.rowid) + 1) {
+          idx--;
+        }
+        contiguousFrom = Number(slice[idx]!.rowid);
+      }
+      store.recent = { limit, groups, truncated: raw.length > limit, contiguousFrom };
+    }
+    const { groups, truncated, contiguousFrom } = store.recent;
+    return { groups, truncated, contiguousFrom };
+  }
+  if (primary) {
+    store.open = ensureDb;
+    store.readRecent = readRecentSnapshot;
+  }
   store.listeners.set(id, entry => { state = entry.state; revision = entry.revision; });
   store.blocked.set(id, blocked);
   if (!primary || existsSync(dbPath)) {
@@ -817,23 +852,15 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       return db.prepare('SELECT payload FROM executions WHERE jobId=? ORDER BY rowid LIMIT ?')
         .all(state.job.id, limit).map(row => readExecution(String(row.payload)).order);
     },
+    readRecent(limit = 10_000) {
+      return primary ? readRecentSnapshot(limit) : (store.readRecent?.(limit) ?? null);
+    },
     recentExecutions(limit: number) {
       assertOpen();
-      if (!db || limit <= 0) return { rows: [], groups: new Map<string, ExecutionRecord[]>(), truncated: false };
-      if (store.recent?.limit !== limit) {
-        const raw = db.prepare('SELECT rowid, jobId, payload FROM executions ORDER BY rowid DESC LIMIT ?')
-          .all(limit + 1) as { rowid: number; jobId: string | null; payload: string }[];
-        const groups = new Map<string, ExecutionRecord[]>();
-        for (const row of raw.slice(0, limit).reverse()) {
-          const { scope, order } = readExecution(row.payload);
-          const entries = groups.get(scope) ?? [];
-          entries.push({ rowid: Number(row.rowid), jobId: row.jobId, order });
-          groups.set(scope, entries);
-        }
-        store.recent = { limit, groups, truncated: raw.length > limit };
-      }
-      const { groups, truncated } = store.recent;
-      return { rows: groups.get(id) ?? [], groups, truncated };
+      const snapshot = primary ? readRecentSnapshot(limit) : (store.readRecent?.(limit) ?? null);
+      if (!snapshot) return { rows: [], groups: new Map<string, ExecutionRecord[]>(), truncated: false, contiguousFrom: 0 };
+      const { groups, truncated, contiguousFrom } = snapshot;
+      return { rows: groups.get(id) ?? [], groups, truncated, contiguousFrom };
     },
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },

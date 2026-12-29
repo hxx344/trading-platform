@@ -3,10 +3,11 @@ import {
   isLegacyKoruPair, openOrderSide, ownedSymbolMap, pairKey, quoteCoinOf, resolvePair, signedFactor,
 } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
 import type { Pricing } from '../../../src/crossex/pricing.ts';
-import type { Account, PairConfig, Plan, PortfolioRow, State } from '../../../src/crossex/types.ts';
+import type { Account, EntryBasisUnavailableReason, PairConfig, Plan, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import { currentTaskAccount } from './crossex-display.ts';
-import { marginLegLabels, quoteView } from './crossex-form.ts';
+import { formatDecimal, marginLegLabels, quoteView } from './crossex-form.ts';
 
 function amount(value: string | null | undefined) {
   return value && /^-?\d+(?:\.\d+)?$/.test(value) ? new D(value) : null;
@@ -45,6 +46,80 @@ export function holdingResult(state: State, row: PortfolioRow, now: number) {
   const net = cycle && Number.isSafeInteger(cycle.from) && cycle.from > 0 && cycle.from <= account.at &&
     gross && fees && funding ? gross.minus(fees).plus(funding) : null;
   return { funding, gross, fees, net, from: cycle?.from };
+}
+
+const ENTRY_UNAVAILABLE_TEXT: Record<EntryBasisUnavailableReason, string> = {
+  unverified: '待核实实仓或未决委托',
+  'missing-basis': '缺少完整成本或均价凭证',
+  'history-truncated': '本地成交记录已截断',
+  'repair-adjusted': '含单腿修复或调仓调整',
+};
+
+export interface EntryBasisView {
+  available: boolean;
+  avgPriceA: string;
+  avgPriceB: string;
+  avgPairText: string | null;
+  quoteA: string;
+  quoteB: string;
+  crossQuote: boolean;
+  spreadText: string;
+  spreadCompact: string | null;
+  spreadTone: 'cx-up' | 'cx-down' | '';
+  note: string | null;
+}
+
+function entryPriceDigits(pair: PairConfig, symbol: string) {
+  return pepeHedge(pair) || /PEPE/.test(baseCoinOf(symbol) ?? '') ? 12 : 6;
+}
+
+export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisView | null {
+  const qtyA = amount(row.ownedA), qtyB = amount(row.ownedB);
+  const hasPosition = Boolean((qtyA && !qtyA.isZero()) || (qtyB && !qtyB.isZero()));
+  if (!hasPosition) return null;
+  const quoteA = quoteCoinOf(row.pair.legA.symbol) ?? '';
+  const quoteB = quoteCoinOf(row.pair.legB.symbol) ?? '';
+  const crossQuote = Boolean(quoteA && quoteB && quoteA !== quoteB);
+  if (!fresh) {
+    return {
+      available: false, avgPriceA: '—', avgPriceB: '—', avgPairText: null,
+      quoteA, quoteB, crossQuote, spreadText: '—', spreadCompact: null, spreadTone: '',
+      note: '账户待刷新',
+    };
+  }
+  const basis = row.entryBasis;
+  const rawA = amount(basis?.avgPriceA), rawB = amount(basis?.avgPriceB);
+  if (!basis || !rawA || !rawA.gt(0) || !rawB || !rawB.gt(0)) {
+    const reason = row.entryBasisUnavailableReason;
+    return {
+      available: false, avgPriceA: '—', avgPriceB: '—', avgPairText: null,
+      quoteA, quoteB, crossQuote, spreadText: '—', spreadCompact: null, spreadTone: '',
+      note: reason ? ENTRY_UNAVAILABLE_TEXT[reason] : '暂无已核实开仓均价',
+    };
+  }
+  const formattedA = formatDecimal(rawA.toFixed(), entryPriceDigits(row.pair, row.pair.legA.symbol));
+  const formattedB = formatDecimal(rawB.toFixed(), entryPriceDigits(row.pair, row.pair.legB.symbol));
+  const avgPriceA = crossQuote ? `${formattedA} ${quoteA}` : formattedA;
+  const avgPriceB = crossQuote ? `${formattedB} ${quoteB}` : formattedB;
+  const avgPairText = `${avgPriceA} / ${avgPriceB}`;
+  const spread = amount(basis.spreadBps);
+  if (spread) {
+    const formattedSpread = formatDecimal(spread.toFixed(), 2, { signed: true }) + ' bp';
+    const spreadTone: EntryBasisView['spreadTone'] = spread.isZero() ? '' : spread.gt(0) ? 'cx-up' : 'cx-down';
+    return {
+      available: true, avgPriceA, avgPriceB, avgPairText, quoteA, quoteB, crossQuote,
+      spreadText: formattedSpread, spreadCompact: formattedSpread, spreadTone, note: null,
+    };
+  }
+  const spreadNote = basis.spreadUnavailableReason === 'cross-quote'
+    ? '跨计价币，不直接折算价差'
+    : basis.spreadUnavailableReason === 'non-spread-pair'
+      ? '非等量同标的价差组合'
+      : '当前组合不适用价差折算';
+  return {
+    available: true, avgPriceA, avgPriceB, avgPairText, quoteA, quoteB, crossQuote,
+    spreadText: '—', spreadCompact: null, spreadTone: '', note: spreadNote,
+  };
 }
 
 function legForecast(state: State, pair: PairConfig, i: number, now: number, account: Account | null) {

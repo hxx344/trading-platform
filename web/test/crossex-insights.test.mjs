@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
-import { flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
+import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../src/crossex/pepe.ts';
+import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
 import { feeRates, previewFees } from '../src/crossex/entry-costs.ts';
 
 const pair = legacyKoruPair('BINANCE'), now = 123000;
@@ -153,4 +154,101 @@ test('下单前后按首批带符号数量，开仓预留计整笔，减仓不�
   assert.deepEqual(reduce.rows.map(r => r.after.toFixed()), ['0.5', '-0.5']);
   assert.equal(reduce.buffer, null);
   assert.equal(orderImpact(close, { next: '2.1' }, account), null);
+});
+
+test('开仓均价与实际价差视图覆盖正常、负价差、PEPE 精度、跨币种、非价差、陈旧账户与全部降级原因', () => {
+  assert.equal(entryBasisView({ ...row, ownedA: '0', ownedB: '0' }, true), null);
+
+  const ok = entryBasisView({
+    ...row,
+    entryBasis: { avgPriceA: '100.1234567', avgPriceB: '100.3734567', spreadBps: '24.96918' },
+  }, true);
+  assert.equal(ok.available, true);
+  assert.equal(ok.avgPriceA, '100.123457');
+  assert.equal(ok.avgPriceB, '100.373457');
+  assert.equal(ok.avgPairText, '100.123457 / 100.373457');
+  assert.equal(ok.spreadText, '+24.97 bp');
+  assert.equal(ok.spreadCompact, '+24.97 bp');
+  assert.equal(ok.spreadTone, 'cx-up');
+  assert.equal(ok.note, null);
+
+  const neg = entryBasisView({
+    ...row,
+    entryBasis: { avgPriceA: '100.5', avgPriceB: '100', spreadBps: '-49.75124378' },
+  }, true);
+  assert.equal(neg.spreadText, '-49.75 bp');
+  assert.equal(neg.spreadTone, 'cx-down');
+
+  const zero = entryBasisView({
+    ...row,
+    entryBasis: { avgPriceA: '100', avgPriceB: '100', spreadBps: '0' },
+  }, true);
+  assert.equal(zero.spreadText, '0 bp');
+  assert.equal(zero.spreadTone, '');
+
+  const pepePair = {
+    id: 'pepe', ratioMode: 'qty', ratio: '1000',
+    legA: { venue: 'BINANCE', symbol: BN_PEPE_CONTRACT, side: 'LONG' },
+    legB: { venue: 'OKX', symbol: OK_PEPE_CONTRACT, side: 'SHORT' },
+  };
+  const pepe = entryBasisView({
+    ...row, pair: pepePair, key: pairKey(pepePair), ownedA: '3', ownedB: '-3000',
+    entryBasis: { avgPriceA: '0.008123456', avgPriceB: '0.000008135456', spreadBps: '14.77204185' },
+  }, true);
+  assert.equal(pepe.avgPriceA, '0.008123456');
+  assert.equal(pepe.avgPriceB, '0.000008135456');
+  assert.equal(pepe.spreadText, '+14.77 bp');
+
+  const crossPair = {
+    id: 'cross', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' },
+    legB: { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_ETH_USDC', side: 'SHORT' },
+  };
+  const cross = entryBasisView({
+    ...row, pair: crossPair, key: pairKey(crossPair),
+    entryBasis: { avgPriceA: '3200.5', avgPriceB: '3205.25', spreadBps: null, spreadUnavailableReason: 'cross-quote' },
+  }, true);
+  assert.equal(cross.available, true);
+  assert.equal(cross.crossQuote, true);
+  assert.equal(cross.avgPriceA, '3,200.5 USDT');
+  assert.equal(cross.avgPriceB, '3,205.25 USDC');
+  assert.equal(cross.avgPairText, '3,200.5 USDT / 3,205.25 USDC');
+  assert.equal(cross.spreadText, '—');
+  assert.equal(cross.spreadCompact, null);
+  assert.match(cross.note, /跨计价币/);
+
+  const nonSpread = entryBasisView({
+    ...row,
+    entryBasis: { avgPriceA: '100', avgPriceB: '50', spreadBps: null, spreadUnavailableReason: 'non-spread-pair' },
+  }, true);
+  assert.equal(nonSpread.available, true);
+  assert.equal(nonSpread.spreadText, '—');
+  assert.equal(nonSpread.spreadCompact, null);
+  assert.match(nonSpread.note, /非等量同标的/);
+
+  const stale = entryBasisView({
+    ...row,
+    entryBasis: { avgPriceA: '100', avgPriceB: '101', spreadBps: '100' },
+  }, false);
+  assert.equal(stale.available, false);
+  assert.equal(stale.avgPairText, null);
+  assert.equal(stale.spreadCompact, null);
+  assert.equal(stale.note, '账户待刷新');
+
+  for (const [reason, expected] of [
+    ['unverified', /待核实实仓或未决委托/],
+    ['missing-basis', /缺少完整成本或均价凭证/],
+    ['history-truncated', /本地成交记录已截断/],
+    ['repair-adjusted', /含单腿修复或调仓调整/],
+  ]) {
+    const degraded = entryBasisView({ ...row, entryBasis: null, entryBasisUnavailableReason: reason }, true);
+    assert.equal(degraded.available, false);
+    assert.equal(degraded.avgPriceA, '—');
+    assert.equal(degraded.avgPriceB, '—');
+    assert.equal(degraded.avgPairText, null);
+    assert.equal(degraded.spreadText, '—');
+    assert.equal(degraded.spreadCompact, null);
+    assert.match(degraded.note, expected);
+  }
+  assert.match(entryBasisView({ ...row }, true).note, /暂无已核实开仓均价/);
 });

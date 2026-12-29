@@ -689,6 +689,13 @@ export interface Job {
   stopRequested?: boolean;
   lastOrders: Order[];
 }
+export type EntryBasisUnavailableReason = 'unverified' | 'missing-basis' | 'history-truncated' | 'repair-adjusted';
+export interface PortfolioEntryBasis {
+  avgPriceA: string;
+  avgPriceB: string;
+  spreadBps: string | null;
+  spreadUnavailableReason?: 'cross-quote' | 'non-spread-pair';
+}
 export interface PortfolioLimits { concurrency: number; maxTotalUsd: string; maxPairUsd: string }
 /** 仅供页面试算。已结清委托实收，正数为扣费，负数为返佣。 */
 export interface FeeSample {
@@ -724,6 +731,8 @@ export interface PortfolioRow {
     fundingUsd: string;
     cycle?: { from: number; grossUsd: string; feesUsd: string };
   };
+  entryBasis?: PortfolioEntryBasis | null;
+  entryBasisUnavailableReason?: EntryBasisUnavailableReason;
   spreadBps: string | null;
   at: number | null;
   notice: string | null;

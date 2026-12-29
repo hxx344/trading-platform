@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
+import { entryBasisView } from '../src/crossex/desk-insights.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -119,4 +120,76 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   assert.equal(await card.getByText('+0.76 USDT').count(), 0);
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
+});
+
+test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价与实际价差，降级态隐藏表格均价且 1280 / 390 无溢出', { timeout: 60000 }, async t => {
+  const { site, service, orders } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { confirm: true, requestId: id, ...data }, 'entry-browser');
+  await send('setup', {
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'entry-setup');
+
+  // Batch 1: open 10 @ slippageBps 0 (Gate 10, Binance 10.01)
+  const p1 = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60,
+    spreadBps: '-50', slippageBps: '0', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0',
+  }, 'entry-browser');
+  await send('start', { previewId: p1.previewId }, 'entry-open-1');
+  await service.tick();
+
+  // Batch 2: add 10 @ slippageBps 20 (Gate 10.02, Binance 9.989)
+  const p2 = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60,
+    spreadBps: '-50', slippageBps: '20', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0',
+  }, 'entry-browser');
+  await send('start', { previewId: p2.previewId }, 'entry-open-2');
+  await service.tick();
+
+  assert.equal(orders.length, 4);
+  const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
+  const live = await service.state('BINANCE');
+  const liveRow = live.portfolio?.pairs.find(p => p.key === key);
+  assert.ok(liveRow?.entryBasis?.spreadBps, 'real multi-batch open should populate entryBasis');
+  const expected = entryBasisView(liveRow, true);
+  assert.equal(expected.available, true);
+  assert.ok(expected.avgPairText && expected.spreadCompact);
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  const button = name => page.getByRole('button', { name, exact: true });
+  let degraded = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    if (degraded && s.portfolio?.pairs) {
+      s.portfolio.pairs = s.portfolio.pairs.map(r => r.key === key
+        ? { ...r, entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' } : r);
+    }
+    await route.fulfill({ json: s });
+  });
+
+  await page.goto(site.origin + '/#/crossex');
+  await button('组合收益').click();
+  const card = page.getByRole('region', { name: '当前组合收益' });
+  const basis = card.locator('.cx-entry-basis');
+  await basis.getByText(expected.spreadText, { exact: true }).waitFor();
+  await basis.getByText(expected.avgPriceA, { exact: true }).waitFor();
+  await basis.getByText(expected.avgPriceB, { exact: true }).waitFor();
+
+  const row = page.locator(`.cx-portfolio-table tbody tr[data-pair="${key}"]`);
+  await row.getByText('均价 ' + expected.avgPairText, { exact: true }).waitFor();
+  await row.getByText('实成 ' + expected.spreadCompact, { exact: true }).waitFor();
+  await layout(page, '1280-entry-basis');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-entry-basis');
+  assert.ok(await row.evaluate(el => el.clientHeight < 340), 'mobile portfolio row height must stay < 340px');
+
+  // Degraded state: PairEarnings shows precise short reason, table hides compact avg/spread lines
+  degraded = true;
+  await basis.getByText('含单腿修复或调仓调整', { exact: true }).waitFor();
+  assert.equal(await row.locator('.cx-entry-avg').count(), 0);
+  assert.equal(await row.getByText(/^实成 /).count(), 0);
+  await layout(page, '390-entry-degraded');
 });

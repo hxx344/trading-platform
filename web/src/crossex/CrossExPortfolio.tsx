@@ -11,7 +11,7 @@ import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHan
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
 import { PairEarnings, PairNetSummary } from './CrossExInsights.tsx';
-import { tradeResult } from './desk-insights.ts';
+import { entryBasisView, tradeResult } from './desk-insights.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-portfolio.css';
 
@@ -71,6 +71,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
   const jump = useDeskJump();
   const { job, pair } = row;
   const net = tradeResult(row, fresh && vm.state ? vm.state.account : null)?.net;
+  const entry = entryBasisView(row, fresh);
   const selected = row.key === vm.activeKey;
   const quote = portfolioQuote(row, vm.now);
   const pct = job && taskPercent(job.done, job.plan.qty);
@@ -97,10 +98,12 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
     <td className="num" data-label="本组 A / B">
       <b>{formatDecimal(row.ownedA, 8, { signed: true })} / {formatDecimal(row.ownedB, 8, { signed: true })}</b>
       <small>{pair.ratioMode === 'qty' ? '数量' : '名义'} 1:{pair.ratio}</small>
+      {entry?.avgPairText && <small className="cx-entry-avg">均价 {entry.avgPairText}</small>}
     </td>
     <td className="num" data-label="开仓一档">
       <b>{!stale && quote === 'fresh' ? formatDecimal(row.spreadBps, 2, { signed: true }) + ' bp' : '—'}</b>
       <small className={stale ? 'cx-warn' : undefined}>{stale ? '待刷新' : quote === 'fresh' ? clock(row.at!) : '暂无报价'}</small>
+      {entry?.spreadCompact && <small className={entry.spreadTone || undefined}>实成 {entry.spreadCompact}</small>}
     </td>
     <td className="num" data-label="名义 / 浮盈 · USD">
       <b>{fresh ? usd(row.exposureUsd) : '—'}</b>
@@ -199,7 +202,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
       <div><dt>发单并发上限</dt><dd>{limits.concurrency} 组</dd></div>
     </dl>
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
-    {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined)
+    {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
       ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
       : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
     {pairs.length > 0 && <div className="cx-portfolio-note">

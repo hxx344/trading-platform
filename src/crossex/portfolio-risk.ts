@@ -1,6 +1,6 @@
 import { pepeHedge } from './pepe.ts';
 import { active, D, isFlat } from './guards.ts';
-import { conflict, digest, type Ledger, type LedgerStore } from './ledger.ts';
+import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
 import { leverageConflictMessage, leverageReserveConflict, leverageSymbol } from './leverage-conflicts.ts';
 import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
   pairKey, quoteCoinOf, resolvePair, signedFactor, supportsMinSpread } from './pair.ts';
@@ -10,6 +10,7 @@ import type { Market } from './market.ts';
 import type { Pricing } from './pricing.ts';
 import { isPairCleanlyMatched } from './generic-exec.ts';
 import { groupPnlUsd } from './portfolio-cost.ts';
+import { computePortfolioEntryBasis } from './portfolio-entry.ts';
 
 export const currentPair = (s: Ledger) => s.activePair ?? (s.job ? resolvePair(s.job.plan) : undefined);
 export const unsettled = (s: Ledger) => Boolean(s.inBatch || s.job?.pending || s.job?.ioc || s.job?.pendingHedge ||
@@ -281,6 +282,26 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       const p = currentPair(state);
       if (p) groups.set(pairKey(p), p);
     }
+    const nowAt = now();
+    const heldCache = new Map<string, Amount>();
+    const heldFor = (sym: string) => {
+      let sum = heldCache.get(sym);
+      if (!sum) {
+        sum = new D(0);
+        for (const { state } of store.rows.values()) sum = sum.plus(ownedQtyFor(state, sym));
+        heldCache.set(sym, sum);
+      }
+      return sum;
+    };
+    let recentLoaded = false;
+    let recentCache: RecentExecutions | null = null;
+    const readRecent = () => {
+      if (!recentLoaded) {
+        recentLoaded = true;
+        recentCache = store.readRecent?.(10_000) ?? null;
+      }
+      return recentCache;
+    };
     const pairs: PortfolioRow[] = [];
     for (const [key, pair] of groups) {
       const row = [...store.rows].find(([,r]) => currentPair(r.state) && pairKey(currentPair(r.state)!) === key);
@@ -288,7 +309,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       const m = prices.get(key);
       const at = m && Math.abs(m.gate.at - m.short.at) <= 2000 ? Math.min(m.gate.at, m.short.at) : null;
       let spreadBps: string | null = null;
-      if (m && at && fresh(at, now()) && fresh(m.gate.at, now()) && fresh(m.short.at, now()) && supportsMinSpread(pair) &&
+      if (m && at && fresh(at, nowAt) && fresh(m.gate.at, nowAt) && fresh(m.short.at, nowAt) && supportsMinSpread(pair) &&
           quoteCoinOf(pair.legA.symbol) === quoteCoinOf(pair.legB.symbol)) {
         const buy = pair.legA.side === 'LONG' ? m.gate.ask : m.short.ask;
         const sell = pair.legA.side === 'SHORT' ? m.gate.bid : m.short.bid;
@@ -304,12 +325,25 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       for (const l of legs(pair)) {
         const qty = l === pair.legA ? ownedA : ownedB;
         if (!+qty) continue;
-        const held = [...store.rows.values()].reduce((sum, row) => sum.plus(ownedQtyFor(row.state, l.symbol)), new D(0));
-        const part = s && last && fresh(last.at, now()) && held.eq(accountPosFor(last, l.symbol))
+        const held = heldFor(l.symbol);
+        const part = s && last && fresh(last.at, nowAt) && held.eq(accountPosFor(last, l.symbol))
           ? groupPnlUsd(s, last, l.symbol) : null;
         if (part == null) { pnl = null; break; }
         pnl = pnl.plus(part);
       }
+      const entry = computePortfolioEntryBasis({
+        pair,
+        state: s,
+        scope: row?.[0],
+        ownedA,
+        ownedB,
+        heldA: heldFor(pair.legA.symbol),
+        heldB: heldFor(pair.legB.symbol),
+        account: last,
+        now: nowAt,
+        blocked: row ? Boolean(store.blocked.get(row[0])?.()) : false,
+        readRecent,
+      });
       pairs.push({ key, pair, saved: saved.some(p => pairKey(p) === key), revision: row?.[1].revision ?? 0,
         ownedA, ownedB, job: s?.job ?? null, residual: !!s && !isPairCleanlyMatched(s, pair), pending: !!s && unsettled(s),
         ...(s?.dividendPosition && !isFlat(s.owned, s.ownedBySymbol) && { dividendOwned: true }),
@@ -318,6 +352,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
         exposureUsd: s ? exposure(s)?.toFixed(2) ?? null : '0', pnlUsd: pnl?.toFixed(2) ?? null, spreadBps, at,
         ...(s?.costs && { realizedByCoin: s.costs.incompleteRealized ? null : s.costs.realizedByCoin,
           feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
+        ...entry,
         notice: s?.notice ?? null });
     }
     return { version: version(), handoffVersion: handoffVersion(), authorizationEpoch: primary().portfolioStopEpoch ?? 0,

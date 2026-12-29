@@ -21,15 +21,29 @@
 .cx-portfolio-note{justify-content:space-between;padding:var(--space-sm) var(--space-lg)}
 .cx-portfolio-scroll{max-height:clamp(14rem,37vh,26rem);overflow:auto;scroll-padding-top:2.25rem}
 .cx-portfolio-table{border-spacing:0;table-layout:fixed;width:100%;text-align:left;font-size:var(--cx-body)}
-.cx-portfolio-table :is(td,th){padding:var(--space-sm);text-align:left;border-top:1px solid var(--border);font-weight:400}
+.cx-portfolio-table :is(td,th){padding:var(--space-sm);text-align:left;border-top:1px solid var(--border);font-weight:400;overflow-wrap:anywhere}
 .cx-portfolio-table td.num{font-family:var(--font-number);font-variant-numeric:tabular-nums}
 @container cx-portfolio (width > 960px){
   .cx-portfolio-table :is(th,td).num{text-align:right}
   .cx-portfolio-table tr>:first-child{padding-left:var(--space-lg);width:20%}
-  .cx-portfolio-table tr>:nth-child(3){width:10%}
-  .cx-portfolio-table tr>:nth-child(6){width:19%}
+  .cx-portfolio-table tr>:nth-child(3){width:11%}
+  .cx-portfolio-table tr>:nth-child(6){width:18%}
   .cx-portfolio-table tr>:last-child{width:12%;text-align:right;padding-right:var(--space-lg)}
 }
+.cx-entry-basis{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-md);margin:0;
+  padding:var(--space-sm) var(--space-md);border:1px solid var(--border);
+  border-radius:var(--radius-md);background:var(--surface-3);font-variant-numeric:tabular-nums
+}
+.cx-entry-basis>div{min-width:0;overflow-wrap:anywhere}
+.cx-entry-basis dt{font-size:var(--cx-note);color:var(--text-secondary);text-align:left}
+.cx-entry-basis dd{
+  margin:var(--space-xs) 0;font-size:var(--cx-title);font-weight:600;
+  font-family:var(--font-number);color:var(--text-primary);overflow-wrap:anywhere
+}
+.cx-entry-basis dd.cx-up{color:var(--up)}
+.cx-entry-basis dd.cx-down{color:var(--down)}
+.cx-entry-basis small{display:block}
 .cx-portfolio-table thead th{
   position:sticky;top:0;z-index:1;color:var(--text-secondary);background:var(--cx-raised);font-size:var(--cx-note)
 }
@@ -77,6 +91,9 @@
     display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-sm);width:100%
   }
   .cx-portfolio-totals,.cx-portfolio-limits,.cx-portfolio-note,.cx-portfolio-table tbody tr{padding-inline:var(--space-md)}
+  .cx-portfolio-table tbody tr{padding-block:var(--space-sm);gap:var(--space-xs) var(--space-sm)}
+  .cx-portfolio-table td[data-label]::before{margin-bottom:2px}
+  .cx-portfolio-table td small{line-height:1.25}
   .cx-portfolio-totals dd{margin-top:0}
   .cx-portfolio .button{white-space:normal;min-height:40px}
   .cx-portfolio-limits input{font-size:1rem}
@@ -90,4 +107,6 @@
   .cx-portfolio-job{grid-column:1/-1;grid-row:2}
   .cx-portfolio-job small{display:inline;margin-right:var(--space-xs)}
   .cx-portfolio-scroll{max-height:clamp(16rem,43vh,23rem)}
+  .cx-entry-basis{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-sm);padding:var(--space-sm)}
+  .cx-entry-basis>div:first-child{grid-column:1/-1}
 }

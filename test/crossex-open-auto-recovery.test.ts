@@ -193,6 +193,9 @@ async function exchange(t: TestContext, extraOptions?: Partial<ServiceOptions>) 
       return json({ ...depth('BINANCE'), T: now });
     }
     if (path.endsWith('/premiumIndex')) return json({ symbol: 'KORUUSDT', markPrice: '10', time: now });
+    if (method === 'GET' && url.href === 'https://fapi.binance.com/fapi/v1/fundingInfo') {
+      return json([{ symbol: 'KORUUSDT', fundingIntervalHours: 4 }]);
+    }
     if (path.startsWith('/api/v5/')) return json({ code: '0', data: [{ ...depth('OKX'), instId: 'KORU-USDT-SWAP',
       ts: String(now), ctType: 'linear', ctValCcy: 'KORU', state: 'live', ctVal: '1', markPx: '10' }] });
     if (path === 'accounts') {

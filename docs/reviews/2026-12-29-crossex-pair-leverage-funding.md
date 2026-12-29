@@ -35,3 +35,4 @@
 - `b1b556f9` 的 [v0.412.0 主线检查](https://github.com/hxx344/trading-platform/actions/runs/52506632296) 未通过。保留原标签，不作为回退版本。前三个失败分片的日志显示，WebSocket 替身把新增的公开周期查询记为未知请求，定价替身缺响应导致失败缓存提前重试。
 - R1 自审仅补 `test/crossex-ws-fixture.ts`、`test/crossex-pricing.test.ts` 的 Binance 周期表响应与断言。保留未知请求、调用次数、发送时限和状态断言，另验证普通刷新只读一次周期表，强制刷新未复用展示数据。业务代码和前端产物不变。
 - Windows 原生 `pnpm check` 通过。`node --test --test-concurrency=2` 运行定价、自动冲突、WS 撤单和 WS 对冲 4 个文件，263 项中 258 项首次通过。5 项时序敏感的对冲场景串行复跑通过 3 项，剩余 2 项改用独立临时目录串行复跑通过。全量以新发布提交的 Linux CI 为准。
+- `8e16662a` 的[主线检查](https://github.com/hxx344/trading-platform/actions/runs/52508177356)中，先前报错的三个分片通过。等待第五分片期间，逐一检查独立替身，本地复现 `test/crossex-open-auto-recovery.test.ts` 的未知请求断言。该套件单独模拟交易所，未复用 WS 替身。R1 补充同一公开 GET 的固定响应，未放宽断言。修复前批间恢复场景因 `fundingInfo` 失败，修复后 `node --test --test-concurrency=1 test/crossex-open-auto-recovery.test.ts` 全部 4 项及 `pnpm check` 通过。保留 v0.412.1 标签，正式版使用后续经完整 CI 验证的新提交。

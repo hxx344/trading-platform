@@ -507,7 +507,7 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 
 - **白名单与零外网约束**：
   - `GET /api/crossex/state`（`portfolio` 范围）允许可选 `pair`（`pairKey` 格式，`/^[A-Za-z0-9_:|.-]{1,180}$/`）：匹配已加载/已保存组合并返回该组的任务状态、报错、`genericRepair`、`autoResume`、残腿、`ownedBySymbol` 与近期委托摘要；未知 `pair` 返回 `404 pair_not_found`，不创建新引擎、不发起外网请求。投影补齐 `selectedPairKey`、`portfolio.pairs[].pairKey`/`message` 与 `lastOrders[].symbol`/`rejectionReason`，不输出 `genericRepair.batch` 或原始 `first.id`/`first.text`。
-  - 新增 `GET /api/crossex/local-history`（`portfolio` 范围，支持 `pair`、`view=failures|orders|pairs|all`、`status=FILLED|CANCELLED|REJECT|FAIL|PARTIALLY_FILLED`、`limit=1..100`、`page=1..1000`）：仅读取本机 SQLite `executions`（最多 5000 条）与 `job.lastOrders`，明确标明 `source: "local_ledger"` 与 `complete: false`（不含交易所手工委托与逐笔成交流水）。**保留** `GET /api/crossex/history` 对只读令牌返回 `403`。
+  - 新增 `GET /api/crossex/local-history`（`portfolio` 范围，支持 `pair`、`view=failures|orders|pairs|all`、`status=FILLED|CANCELLED|REJECT|FAIL|PARTIALLY_FILLED`、`limit=1..100`、`page=1..1000`；MCP `module_state` 侧 `limit` 为 `10..100`、`all` 视图同时返回 `ordersTotal`/`pairsTotal` 并按预算各占一半防互相挤压）：仅读取本机 SQLite `executions`（最多 5000 条）与 `job.lastOrders`，明确标明 `source: "local_ledger"` 与 `complete: false`（不含交易所手工委托与逐笔成交流水）。**保留** `GET /api/crossex/history` 对只读令牌返回 `403`。
 - **L215 脱敏边界**：`src/read-redact.ts` 扩展 `CROSSEX_ORDER_TEXT` / `ORDER_TEXT_CANDIDATE` 覆盖 UUID 锚定的 `cx-*` 委托号（不误伤 `crossex-*` 文件名），`DIAGNOSTIC_FIELD` 补齐 `rejectionReason`；`readTokenCrossExLocalHistoryView` 显式白名单复制字段并将订单号/客户端单号映射为 `orderId`/`clientOrderId`（与 `/api/crossex/state` 共享 HMAC 别名），不输出 UID、凭据指纹、`requestId`、内部 `batch` 或配对原始 `id`。
 - **MCP 用法**：
   - `module_state {"module":"crossex","view":"state","pair":"BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1"}`

@@ -690,7 +690,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           checkLock();
           if (!alive()) throw conflict('自动修复期间任务、账户或授权已变化');
         };
-        const reduce = plan.action === 'close' || (book.state.job!.autoResume!.tries ?? 0) >= TRIES_PER_STRATEGY;
+        const repairState = book.state.job!.genericRepair;
+        const inRollback = Boolean(repairState?.first && new D(repairState.reduced).gt(0));
+        const reduce = plan.action === 'close' || inRollback || (book.state.job!.autoResume!.tries ?? 0) >= TRIES_PER_STRATEGY;
         try {
           const result = await repairGenericResidual(runtime, allow, reduce, MAX_REDUCES);
           if (!result) return giveUp('当前组合存在单腿，合约归属、原批次或剩余修复额度无法确认');
@@ -710,6 +712,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           });
           return;
         } catch (error) {
+          if (error instanceof ContractError && error.code === 'repair_slices_exhausted') {
+            return giveUp(error.message);
+          }
           if (!reduce && alive() && !book.state.job!.pending) countTry();
           throw error;
         }

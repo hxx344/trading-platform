@@ -1401,11 +1401,16 @@ export const TOOLS: readonly Tool[] = [
         const raw = await optional(get, `/api/crossex/local-history?${qs.toString()}`);
         if (isPlainObject(raw)) {
           let fitted: Record<string, unknown> = raw;
-          if (Array.isArray(fitted.orders)) {
+          if (Array.isArray(fitted.orders) && Array.isArray(fitted.pairs)) {
+            const { orders, pairs, ...meta } = fitted;
+            const halfBudget = Math.floor(BUDGET_BYTES / 2);
+            const fittedPairs = fitArrayBudget({ ...meta, orders: [] }, 'pairs', pairs, halfBudget) as Record<string, unknown>;
+            const { orders: _placeholder, ...pairsAndMeta } = fittedPairs;
+            fitted = fitArrayBudget(pairsAndMeta, 'orders', orders, BUDGET_BYTES) as Record<string, unknown>;
+          } else if (Array.isArray(fitted.orders)) {
             const { orders, ...rest } = fitted;
             fitted = fitArrayBudget(rest, 'orders', orders, BUDGET_BYTES) as Record<string, unknown>;
-          }
-          if (Array.isArray(fitted.pairs)) {
+          } else if (Array.isArray(fitted.pairs)) {
             const { pairs, ...rest } = fitted;
             fitted = fitArrayBudget(rest, 'pairs', pairs, BUDGET_BYTES) as Record<string, unknown>;
           }

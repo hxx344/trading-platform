@@ -9,8 +9,10 @@ import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
 import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { runAutoResume } from '../src/crossex/auto-resume.ts';
+import { HL_MAX_NOTIONAL } from '../src/crossex/limit-orders.ts';
 import { computeLegATargetQty, computePairPricing } from '../src/crossex/pair-pricing.ts';
-import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
+import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, pairKey, residualInfoForPair, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { verifyResolveConflict } from '../src/crossex/execution.ts';
 import { usesMarketHedge } from '../src/crossex/types.ts';
@@ -2693,4 +2695,332 @@ test('R3: 通用数量配比双腿一键平衡（MAGMA 1:1 只减/补齐/防重�
     () => svc.command('balance', { confirm: true, requestId: 'gb-bal-replay', previewId: bpReduce.previewId }, 'tester'),
     /预览失效/,
   );
+});
+
+test('R3 复核补测：通用一键平衡 hedge(L205/保证金/杠杆变化)、HL IOC(部分/零成交保现场/收紧深度/拒单/回执不明) 与非1:1配比', async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const magmaPair: PairConfig = {
+    id: 'magma-hedge-bal',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  const magmaRule = ruleOf({ step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000' });
+  const dir = mkdtempSync(join(tmpdir(), 'cx-generic-hedge-'));
+  let clock = Date.parse('2026-12-30T03:00:00Z');
+  const positions: Record<string, string> = { [bybit]: '0', [binance]: '0' };
+  const orders = new Map<string, Order>();
+  const placed: Intent[] = [];
+  let failSecond = false;
+  let available = '400000';
+  let bnLev = '5';
+  let l205Reject = false;
+  let l205Released = 0;
+  let l205Calls = 0;
+
+  const svc = openCrossEx({
+    dir,
+    assertWriter() {},
+    now: () => clock,
+    pause: async ms => { clock += ms; },
+    holdLocks: async () => ({ release() {} }),
+    checkL205(_req) {
+      l205Calls++;
+      if (l205Reject) throw new ContractError(409, 'l205_limit', 'L205 额度已满');
+      return () => { l205Released++; };
+    },
+    market: {
+      read: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] },
+        short: { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+      }),
+      readPair: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] },
+        short: { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+      }),
+      readQuoteBySymbol: async (sym) => sym === bybit
+        ? { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] }
+        : { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+    },
+    clientFactory: (_c, _f, guard) => ({
+      async account() {
+        return accountOf(clock, { uid: '4002', available, positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: bnLev }, positionVersion: 'pv-h-1' });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        placed.push(intent);
+        if (failSecond && intent.symbol === binance) {
+          failSecond = false;
+          throw new OrderRejected('模拟对冲拒单');
+        }
+        const id = `ord-h-${placed.length}`;
+        orders.set(intent.text, { ...intent, id, at: clock, filled: intent.qty, average: intent.price, terminal: true, status: 'FILLED' });
+        positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(intent.side === 'BUY' ? intent.qty : '-' + intent.qty).toFixed();
+        return id;
+      },
+      async lookup(intent) { return orders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  await svc.command('setup', {
+    confirm: true, requestId: 'gh-setup', bindingVersion: (await svc.state('BINANCE', 'tester', { pair: magmaPair })).bindingVersion,
+    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+  }, 'tester');
+  failSecond = true;
+  const p = await svc.preview({
+    mode: 'fok', action: 'open', short: 'BINANCE', pair: magmaPair,
+    qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '50',
+    capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  }, 'tester');
+  await svc.command('start', { confirm: true, requestId: 'gh-start', previewId: p.previewId, mode: 'fok' }, 'tester');
+  await svc.tick(); // 10 / 0
+
+  // 保证金不足拒绝补齐
+  available = '0.5';
+  await assert.rejects(() => svc.balancePreview({ strategy: 'hedge', slippageBps: '50', pair: magmaPair }, 'tester'), /保证金不足/);
+  available = '400000';
+
+  // L205 拒绝补齐且不发单
+  l205Reject = true;
+  await assert.rejects(() => svc.balancePreview({ strategy: 'hedge', slippageBps: '50', pair: magmaPair }, 'tester'), /L205/);
+  l205Reject = false;
+
+  // 杠杆变化拒绝执行
+  const bpLev = await svc.balancePreview({ strategy: 'hedge', slippageBps: '50', pair: magmaPair }, 'tester');
+  bnLev = '10';
+  await assert.rejects(() => svc.command('balance', { confirm: true, requestId: 'gh-lev', previewId: bpLev.previewId }, 'tester'), /杠杆已变化/);
+  bnLev = '5';
+
+  // 正常补齐并核销 L205 配额
+  const bpOk = await svc.balancePreview({ strategy: 'hedge', slippageBps: '50', pair: magmaPair }, 'tester');
+  const beforeRelease = l205Released;
+  const res = await svc.command('balance', { confirm: true, requestId: 'gh-ok', previewId: bpOk.previewId }, 'tester');
+  assert.match(res.message, /已一键平衡/);
+  assert.ok(placed.at(-1)!.text.startsWith('cx-bh-'));
+  assert.equal(placed.at(-1)!.reduceOnly, false);
+  assert.ok(l205Calls > 0);
+  assert.ok(l205Released > beforeRelease, '补齐完成后须释放 L205 预留');
+  assert.deepEqual(positions, { [bybit]: '10', [binance]: '-10' });
+
+  // 非 1:1 配比 (1:3) residualInfoForPair 检查
+  const ratioPair: PairConfig = {
+    id: 'r-1-3',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '3',
+  };
+  const rInfo = residualInfoForPair({ [bybit]: '2', [binance]: '-5' }, ratioPair);
+  assert.equal(rInfo.kind, 'residual');
+  if (rInfo.kind === 'residual') {
+    assert.equal(rInfo.hedgeOrder.qty, '1');
+    assert.equal(rInfo.hedgeOrder.symbol, binance);
+    assert.equal(rInfo.reduceOrder.symbol, bybit);
+  }
+
+  // Hyperliquid IOC 一键平衡：部分成交 / 零成交保留 genericRepair / 收紧深度拒绝 / 拒单 / 回执不明
+  const hl = 'HYPERLIQUID_FUTURE_ETH_USDC';
+  const bnEth = 'BINANCE_FUTURE_ETH_USDC';
+  const hlPair: PairConfig = {
+    id: 'hl-eth', legA: { venue: 'HYPERLIQUID', symbol: hl, side: 'LONG' }, legB: { venue: 'BINANCE', symbol: bnEth, side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1',
+  };
+  const hlRule = ruleOf({ step: '0.1', tick: '0.01', min: '0.1', minNotional: '10', maxLimit: '100', hlMaxNotional: HL_MAX_NOTIONAL });
+  const hlBookSpec = { native: 'ETH', value: '1', step: '0.1', tick: '0.01', base: 'ETH', quote: 'USDC', source: 'ws' as const, at: clock };
+  const hlQuote = () => ({ ...quoteOf('HYPERLIQUID', hl, '100', clock, hlRule), bookSpec: hlBookSpec, bid: hlBid, ask: '100.10', bids: hlBids, asks: [['100.10', '5']] as [string, string][] });
+  const bnQuote = () => ({ ...quoteOf('BINANCE', bnEth, '100', clock, hlRule), bid: '100.00', ask: '100.10', bids: [['100.00', '5']] as [string, string][], asks: [['100.10', '5']] as [string, string][] });
+  const dirHl = mkdtempSync(join(tmpdir(), 'cx-hl-bal-'));
+  const hlPositions: Record<string, string> = { [hl]: '0', [bnEth]: '0' };
+  const hlOrders = new Map<string, Order>();
+  let hlBid = '100.00';
+  let hlBids: [string, string][] = [['100.00', '2']];
+  let hlMode: 'partial' | 'zero' | 'reject' | 'evidence' = 'zero';
+  const hlSvc = openCrossEx({
+    dir: dirHl, assertWriter() {}, now: () => clock, pause: async ms => { clock += ms; }, holdLocks: async () => ({ release() {} }),
+    market: {
+      read: async () => ({ gate: hlQuote(), short: bnQuote() }),
+      readPair: async () => ({ gate: hlQuote(), short: bnQuote() }),
+      readQuoteBySymbol: async (sym) => sym === hl ? hlQuote() : bnQuote(),
+    },
+    clientFactory: () => ({
+      async account() {
+        return accountOf(clock, { uid: '4003', positionsBySymbol: { ...hlPositions }, leverageBySymbol: { [hl]: '5', [bnEth]: '5' }, positionVersion: 'pv-hl-1' });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        if (hlMode === 'reject') throw new OrderRejected('模拟 HL 拒单');
+        if (hlMode === 'evidence') throw new OrderEvidence();
+        const id = `ord-hl-${hlOrders.size + 1}`;
+        const filled = hlMode === 'zero' ? '0' : '0.8';
+        hlOrders.set(intent.text, { ...intent, id, at: clock, filled, average: filled === '0' ? null : intent.price, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
+        if (filled !== '0') {
+          hlPositions[intent.symbol!] = new D(hlPositions[intent.symbol!]!).plus(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
+        }
+        return id;
+      },
+      async lookup(intent) { return hlOrders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+  t.after(() => { hlSvc.close(); });
+  // 通过账本注入带 genericRepair 的 HL 残腿（2 vs 0）
+  await hlSvc.command('setup', {
+    confirm: true, requestId: 'hl-setup', bindingVersion: (await hlSvc.state('BINANCE', 'tester', { pair: hlPair })).bindingVersion,
+    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+  }, 'tester');
+  hlPositions[hl] = '2';
+  const hlBook = openLedger(dirHl, () => {});
+  const batchHl = '22222222-3333-4444-8555-666666666666';
+  const firstHl: Order = {
+    venue: 'HYPERLIQUID', symbol: hl, side: 'BUY', qty: '2', price: '100', reduceOnly: false, orderType: 'LIMIT', tif: 'POC',
+    text: `cx-m-${batchHl}`, id: 'hl-first', at: clock - 1000, filled: '2', average: '100', terminal: true, status: 'FILLED',
+  };
+  hlBook.update(s => {
+    s.activePair = hlPair;
+    setOwnedSymbol(s, hl, '2');
+    s.job = {
+      id: 'job-hl', plan: { mode: 'maker', action: 'open', short: 'BINANCE', pair: hlPair, qty: '4', slice: '2', intervalSec: 10, spreadBps: '0', slippageBps: '50', capital: '1000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+      status: 'review', message: '', done: '2', startOwned: '0', batches: 0, nextAt: null, createdAt: clock - 1000, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [firstHl],
+      genericRepair: { batch: batchHl, binding: s.bindingVersion, until: clock + 86_400_000, pair: pairKey(hlPair), beforeA: '0', beforeB: '0', beforeDone: '0', maxA: '2', maxB: '2', first: firstHl, target: '2', hedged: '0', reduced: '0', reductions: 0, priorReductions: 0 },
+    };
+  });
+  hlBook.close();
+  // 重新打开服务以读入注入账本
+  const hlSvc2 = openCrossEx({
+    dir: dirHl, assertWriter() {}, now: () => clock, pause: async ms => { clock += ms; }, holdLocks: async () => ({ release() {} }),
+    market: {
+      read: async () => ({ gate: hlQuote(), short: bnQuote() }),
+      readPair: async () => ({ gate: hlQuote(), short: bnQuote() }),
+      readQuoteBySymbol: async (sym) => sym === hl ? hlQuote() : bnQuote(),
+    },
+    clientFactory: () => ({
+      async account() {
+        return accountOf(clock, { uid: '4003', positionsBySymbol: { ...hlPositions }, leverageBySymbol: { [hl]: '5', [bnEth]: '5' }, positionVersion: 'pv-hl-1' });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        if (hlMode === 'reject') throw new OrderRejected('模拟 HL 拒单');
+        if (hlMode === 'evidence') throw new OrderEvidence();
+        const id = `ord-hl-${hlOrders.size + 1}`;
+        const filled = hlMode === 'zero' ? '0' : '0.8';
+        hlOrders.set(intent.text, { ...intent, id, at: clock, filled, average: filled === '0' ? null : intent.price, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
+        if (filled !== '0') {
+          hlPositions[intent.symbol!] = new D(hlPositions[intent.symbol!]!).plus(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
+        }
+        return id;
+      },
+      async lookup(intent) { return hlOrders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+  t.after(() => { hlSvc2.close(); rmSync(dirHl, { recursive: true, force: true }); });
+  hlSvc.close();
+
+  // 收紧深度检查：预览 100.00 限价 99.50；确认时买一跌至 99.00（完全在 99.50 外） -> 拒发
+  const bpHlTight = await hlSvc2.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: hlPair }, 'tester');
+  assert.equal(bpHlTight.tif, 'IOC');
+  hlBid = '99.00'; hlBids = [['99.00', '2']];
+  await assert.rejects(() => hlSvc2.command('balance', { confirm: true, requestId: 'hl-tight', previewId: bpHlTight.previewId }, 'tester'), /超出预览保护价/);
+  hlBid = '100.00'; hlBids = [['100.00', '2']];
+
+  // IOC 零成交保留 genericRepair
+  hlMode = 'zero';
+  const bpZero = await hlSvc2.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: hlPair }, 'tester');
+  const zRes = await hlSvc2.command('balance', { confirm: true, requestId: 'hl-zero', previewId: bpZero.previewId }, 'tester');
+  assert.match(zRes.message, /IOC 未成交/);
+  assert.ok((await hlSvc2.state('BINANCE', 'tester', { pair: hlPair })).job?.genericRepair, '零成交手动平衡不得清空 genericRepair');
+
+  // IOC 拒单
+  hlMode = 'reject';
+  const bpRej = await hlSvc2.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: hlPair }, 'tester');
+  await assert.rejects(() => hlSvc2.command('balance', { confirm: true, requestId: 'hl-rej', previewId: bpRej.previewId }, 'tester'), /模拟 HL 拒单/);
+
+  // IOC 部分成交 -> 剩余 1.2
+  hlMode = 'partial';
+  const bpPart = await hlSvc2.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: hlPair }, 'tester');
+  const pRes = await hlSvc2.command('balance', { confirm: true, requestId: 'hl-part', previewId: bpPart.previewId }, 'tester');
+  assert.match(pRes.message, /仍有剩余残腿/);
+  assert.equal(hlPositions[hl], '1.2');
+
+  // 回执不明 -> 保留 pending 原号
+  hlMode = 'evidence';
+  const bpEv = await hlSvc2.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: hlPair }, 'tester');
+  const evRes = await hlSvc2.command('balance', { confirm: true, requestId: 'hl-ev', previewId: bpEv.previewId }, 'tester');
+  assert.match(evRes.message, /无法匹配|保留原号/);
+  assert.ok((await hlSvc2.state('BINANCE', 'tester', { pair: hlPair })).job?.pending?.text.startsWith('cx-br-'));
+});
+
+test('R3 复核补测：runAutoResume 驱动 partial_hedged/partial_reduced 与分片耗尽立即放弃', async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const magmaPair: PairConfig = {
+    id: 'magma-ar', legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' }, legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1',
+  };
+  const magmaRule = ruleOf({ step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000' });
+  const batchId = '33333333-4444-4555-8666-777777777777';
+  const dir = mkdtempSync(join(tmpdir(), 'cx-ar-slices-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  let clock = Date.parse('2026-12-30T04:00:00Z');
+  const first: Order = {
+    venue: 'BYBIT', symbol: bybit, side: 'BUY', qty: '20', price: '1.0000', reduceOnly: false, orderType: 'LIMIT', tif: 'POC',
+    text: `cx-m-${batchId}`, id: 'ar-m-1', at: clock - 1000, filled: '20', average: '1.0000', terminal: true, status: 'FILLED',
+  };
+  book.update(s => {
+    s.binding = { uid: '4004', fingerprint: 'fp-ar' };
+    s.activePair = magmaPair;
+    setOwnedSymbol(s, bybit, '20');
+    setOwnedSymbol(s, binance, '0');
+    s.job = {
+      id: 'job-ar', plan: { mode: 'maker', makerLeg: 'A', action: 'open', short: 'BINANCE', pair: magmaPair, qty: '40', slice: '20', intervalSec: 10, spreadBps: '80', slippageBps: '200', capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+      status: 'review', message: '', done: '20', startOwned: '0', batches: 0, nextAt: clock - 1, createdAt: clock - 2000, validUntil: clock + 86_400_000, updatedAt: clock - 1000,
+      pending: null, lastOrders: [first],
+      autoResume: { attempts: 0, until: clock + 86_400_000, generic: true, tries: 0, reduces: 0, done: '20' },
+      genericRepair: {
+        batch: batchId, binding: s.bindingVersion, until: clock + 86_400_000, pair: pairKey(magmaPair),
+        beforeA: '0', beforeB: '0', beforeDone: '0', maxA: '20', maxB: '20', first, target: '20', hedged: '0', reduced: '8', reductions: 0, priorReductions: 0, slices: 1,
+      },
+    };
+  });
+  const orders = new Map<string, Order>([[first.text, first]]);
+  const runtime = {
+    book, now: () => clock, pause: async (ms: number) => { clock += ms; }, stopping: () => false, reads: privateReads(book), cancelMaker: async () => {},
+    checkL205BeforeOpen: () => () => {},
+    market: {
+      read: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9995', ask: '1.0005', bids: [['0.9500', '20']] as [string, string][], asks: [['1.0005', '20']] as [string, string][] },
+        short: { ...quoteOf('BINANCE', binance, '1', clock, magmaRule), bid: '0.9990', ask: '1.0000', bids: [['0.9990', '20']] as [string, string][], asks: [['1.0000', '20']] as [string, string][] },
+      }),
+      readPair: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9995', ask: '1.0005', bids: [['0.9500', '20']] as [string, string][], asks: [['1.0005', '20']] as [string, string][] },
+        short: { ...quoteOf('BINANCE', binance, '1', clock, magmaRule), bid: '0.9990', ask: '1.0000', bids: [['0.9990', '20']] as [string, string][], asks: [['1.0000', '20']] as [string, string][] },
+      }),
+    },
+    client: (): CrossExClient => ({
+      async account() { return accountOf(clock, { uid: '4004', positionsBySymbol: { [bybit]: '12', [binance]: '0' }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } }); },
+      async history() { return { orders: [], trades: [] }; },
+      async place() { throw new Error('should not place'); },
+      async lookup(intent) { return orders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  };
+  // 1) partial_reduced 后遇盘口无深度：reduced > 0 锁定 reduce=true，不误增 tries
+  book.update(s => { setOwnedSymbol(s, bybit, '12'); s.job!.done = '12'; });
+  await runAutoResume({ runtime, lock: async () => {}, checkLock: () => {}, guardL205: () => {} });
+  assert.equal(book.state.job!.autoResume?.tries ?? 0, 0, 'partial_reduced 后遇深度不足不得误累加 tries');
+
+  // 2) 分片次数耗尽立即 giveUp（撤销 autoResume，不空转 40 次）
+  book.update(s => {
+    s.job!.genericRepair!.slices = MAX_GENERIC_REPAIR_SLICES;
+    s.job!.autoResume!.attempts = 0;
+    s.job!.autoResume!.nextAt = clock - 1;
+  });
+  await runAutoResume({ runtime, lock: async () => {}, checkLock: () => {}, guardL205: () => {} });
+  assert.equal(book.state.job!.autoResume, undefined, 'repair_slices_exhausted 须立即放弃自动续跑: ' + book.state.job!.message);
+  assert.match(book.state.job!.message, /分片次数已达上限/);
 });

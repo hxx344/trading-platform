@@ -1710,7 +1710,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
           assertNotPreempted();
           if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
-          if (view.account.positionVersion && account.positionVersion !== view.account.positionVersion) {
+          if (view.account.positionVersion !== account.positionVersion) {
             throw conflict('持仓身份已变化，请重新预览一键平衡');
           }
           const info = requirePairBalanceReady(book.state, account, now(), view.strategy, view.pair);
@@ -1738,6 +1738,24 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             ? new D(freshPricing.worstPrice).gt(actualLimit)
             : new D(freshPricing.worstPrice).lt(actualLimit);
           if (view.tif === 'FOK' && priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+          if (view.tif === 'IOC' && targetQuote.rule) {
+            const buying = view.side === 'BUY';
+            const levels = buying ? targetQuote.asks : targetQuote.bids;
+            const limDec = new D(actualLimit);
+            let fillable = new D(0);
+            for (const [px, sz] of levels) {
+              if (buying ? new D(px).gt(limDec) : new D(px).lt(limDec)) break;
+              fillable = fillable.plus(sz);
+            }
+            const usable = fillable.div(targetQuote.rule.step).floor().times(targetQuote.rule.step);
+            const minRaw = !view.reduceOnly && targetQuote.rule.minNotional !== null && targetQuote.ask
+              ? D.max(targetQuote.rule.min, new D(targetQuote.rule.minNotional).div(buying ? D.min(limDec, targetQuote.ask) : limDec))
+              : new D(targetQuote.rule.min);
+            const minOrder = minRaw.div(targetQuote.rule.step).ceil().times(targetQuote.rule.step);
+            if (!usable.gt(0) || usable.lt(D.min(view.qty, minOrder))) {
+              throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+            }
+          }
           let releaseL205Quota: (() => void) | undefined;
           if (!view.reduceOnly) {
             const fx = fxRateForCoin(quoteCoinOf(view.symbol) ?? 'USDT', account.assetPrices);

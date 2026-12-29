@@ -2350,9 +2350,11 @@ test('MCP module_state(crossex)：按组合查 state、local-history 参数校�
   }, async () => ['portfolio']);
   assert.equal(histRes.result?.isError, undefined);
   assert.ok(seen.some(p => p === `/api/crossex/local-history?pair=${encodeURIComponent(pair)}&view=failures&status=CANCELLED&limit=100&page=2`));
-  const parsed = JSON.parse(histRes.result!.content[0]!.text) as { orders: unknown[]; trimmed?: boolean };
+  const parsed = JSON.parse(histRes.result!.content[0]!.text) as { orders: unknown[]; ordersShown?: number; ordersTrimmedForSize?: number };
   assert.ok(parsed.orders.length < 200);
-  assert.ok(Buffer.byteLength(histRes.result!.content[0]!.text, 'utf8') <= 100 * 1024);
+  assert.equal(parsed.ordersShown, parsed.orders.length);
+  assert.equal(parsed.ordersTrimmedForSize, 200);
+  assert.ok(Buffer.byteLength(histRes.result!.content[0]!.text, 'utf8') <= 90 * 1024);
   // invalid history params rejected
   assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history', limit: 150 }, async () => ['portfolio'])).result?.isError, true);
   assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history', historyView: 'bad' }, async () => ['portfolio'])).result?.isError, true);

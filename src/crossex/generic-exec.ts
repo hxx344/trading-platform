@@ -208,7 +208,7 @@ function isHarmlessGenericCloseAssetPush(
   if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data)) return false;
   if (typeof data.user_id !== 'string' || data.user_id !== uid || account.uid !== uid) return false;
   if (makerSpreadNeedsFx(pair) || quoteCoinOf(pair.legA.symbol) !== quoteCoinOf(pair.legB.symbol)) {
-    if (typeof data.coin !== 'string') return false;
+    if (typeof data.coin !== 'string' || !/^[A-Z0-9]{1,20}$/.test(data.coin)) return false;
     if (data.coin === quoteCoinOf(pair.legA.symbol) || data.coin === quoteCoinOf(pair.legB.symbol)) return false;
   }
   return true;
@@ -273,13 +273,25 @@ function classifyPostFirstPush(
   return 'critical';
 }
 
-function samePairPositionIdentity(next: Account, prev: Account, pair: PairConfig): boolean {
-  const nextMeta = makerBase(next);
-  const prevMeta = makerBase(prev);
-  if (!nextMeta || !prevMeta) return next.positionVersion === prev.positionVersion;
+function samePairPositionIdentity(
+  nextMeta: ReturnType<typeof makerBase>,
+  prevMeta: ReturnType<typeof makerBase>,
+  next: Account,
+  prev: Account,
+  pair: PairConfig,
+): boolean {
+  if (!nextMeta || !prevMeta) {
+    const anyHeld = [pair.legA, pair.legB].some(leg =>
+      !new D(accountPosFor(prev, leg.symbol)).isZero() || !new D(accountPosFor(next, leg.symbol)).isZero());
+    if (anyHeld && (!prev.positionVersion || !next.positionVersion)) return false;
+    return next.positionVersion === prev.positionVersion;
+  }
   for (const leg of [pair.legA, pair.legB]) {
+    const prevHeld = !new D(accountPosFor(prev, leg.symbol)).isZero();
+    const nextHeld = !new D(accountPosFor(next, leg.symbol)).isZero();
     const a = prevMeta.positionsBySymbol[leg.symbol] ?? null;
     const b = nextMeta.positionsBySymbol[leg.symbol] ?? null;
+    if ((prevHeld && (!a?.[0] || !a?.[1])) || (nextHeld && (!b?.[0] || !b?.[1]))) return false;
     if ((a?.[0] ?? null) !== (b?.[0] ?? null) || (a?.[1] ?? null) !== (b?.[1] ?? null)) return false;
   }
   return true;
@@ -428,6 +440,8 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     } else if (repairHedge) {
       repair.hedged = new D(repair.hedged).plus(filled).toFixed();
       if (partialRepair) repair.slices = (repair.slices ?? 0) + 1;
+    } else if (/^cx-b[rh]-/.test(order.text) && filled.isZero()) {
+      // Zero-fill manual balance keeps existing genericRepair batch context intact.
     } else {
       // Another workflow settled this position. It cannot grant a new repair.
       delete job.genericRepair;
@@ -1405,6 +1419,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (prices.status === 'rejected') throw prices.reason;
     let hedgeMarket = prices.value;
     let hedgeAcc = owner.value;
+    let hedgeMeta = makerBase(hedgeAcc);
     const recheckAccount = async () => {
       // Re-read after the quote, retaining the stricter limits from both reads.
       requireOwned(book.state, hedgeAcc, now());
@@ -1412,15 +1427,29 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const version = accountChanges;
       const watching = observing();
       const next = await api.account(undefined, openReadCheck(runtime));
-      const key = secondLeg.symbol;
-      if (version !== accountChanges || (watching && !observing()) || !samePairPositionIdentity(next, hedgeAcc, pair) ||
-          (opening && (hedgeAcc.openBlocked || next.openBlocked || accountLevFor(next, key) !== accountLevFor(hedgeAcc, key) ||
-            accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key) ||
-            next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key] ||
-            JSON.stringify(accountRisksFor(next, key)) !== JSON.stringify(accountRisksFor(hedgeAcc, key))))) {
+      const nextMeta = makerBase(next);
+      const legCheckChanged = [firstLeg.symbol, secondLeg.symbol].some(key =>
+        accountLevFor(next, key) !== accountLevFor(hedgeAcc, key)
+        || accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key)
+        || next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key]
+        || JSON.stringify(accountRisksFor(next, key)) !== JSON.stringify(accountRisksFor(hedgeAcc, key)));
+      const fxChanged = opening && [firstLeg, secondLeg].some(leg => {
+        const coin = quoteCoinOf(leg.symbol);
+        const prevFx = fxRateForCoin(coin, hedgeAcc.assetPrices);
+        const nextFx = fxRateForCoin(coin, next.assetPrices);
+        return !prevFx || !nextFx || !new D(prevFx).eq(nextFx);
+      });
+      const coinMissing = opening && [firstLeg, secondLeg].some(leg => {
+        const coin = quoteCoinOf(leg.symbol);
+        const rule = leg.symbol === firstLeg.symbol ? hedgeMarket.gate.rule : hedgeMarket.short.rule;
+        return coin && coin !== 'USDT' && rule?.supportCross === false && next.assetCoins?.length && !next.assetCoins.includes(coin);
+      });
+      if (version !== accountChanges || (watching && !observing()) || !samePairPositionIdentity(nextMeta, hedgeMeta, next, hedgeAcc, pair) ||
+          (opening && (hedgeAcc.openBlocked || next.openBlocked || legCheckChanged || fxChanged || coinMissing))) {
         throw conflict('对冲前账户或风险条件变化，请复核持仓');
       }
       requireOwned(book.state, next, now());
+      hedgeMeta = nextMeta;
       hedgeAcc = { ...next, at: Math.min(next.at, hedgeAcc.at), available: D.min(next.available, hedgeAcc.available).toFixed() };
     };
     // With no private stream the account must follow the *last* quote.
@@ -1578,7 +1607,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
 
     // P0-5: 开仓对冲腿补齐与 computePairPricing 同口径的 liveLev / tiers / positionMaxLeverage / capacity / available 校验
     const checkSecondLegRisk = (acc: Account): string | null => {
-      if (!opening || !fxSecond) return null;
+      if (!opening) return null;
+      const liveFxSecond = fxRateForCoin(quoteCoinOf(secondLeg.symbol), acc.assetPrices);
+      if (!liveFxSecond) {
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿计价币折 USD 汇率缺失，${recoveryHint}`;
+      }
       const expectedLevSecond = makerLeg === 'A'
         ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
         : (job.plan.legALeverage ?? job.plan.gateLeverage);
@@ -1596,7 +1629,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`;
       }
       const markSecondDec = new D(markSecond);
-      const fxSecondDec = new D(fxSecond);
+      const fxSecondDec = new D(liveFxSecond);
       const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid!) : new D(0));
       const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
       const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
@@ -1808,7 +1841,9 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const add = opening && !rollback;
   if (add && pepeOpeningIssue(pair)) return;
   if ((!add && batch.reductions >= maxReductions) || (opening && batch.priorReductions >= maxReductions)) return;
-  if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) throw conflict('自动修复分片次数已达上限，请复核持仓');
+  if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) {
+    throw new ContractError(409, 'repair_slices_exhausted', '自动修复分片次数已达上限，请复核持仓');
+  }
   if (!target?.gt(0) && !(rollback && hedged.isZero())) {
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;

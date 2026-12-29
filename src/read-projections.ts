@@ -323,6 +323,8 @@ export function readTokenCrossExLocalHistoryView(snap: CrossExLocalHistorySnapsh
     page: snap.page,
     limit: snap.limit,
     total: snap.total,
+    ...(snap.ordersTotal !== undefined ? { ordersTotal: snap.ordersTotal } : {}),
+    ...(snap.pairsTotal !== undefined ? { pairsTotal: snap.pairsTotal } : {}),
     summary: {
       totalOrders: snap.summary.totalOrders,
       pairedCount: snap.summary.pairedCount,

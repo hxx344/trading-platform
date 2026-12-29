@@ -2623,6 +2623,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   const cxIoc = 'cx-i-12345678-1234-4123-8123-123456789abc-deadbeef01234567';
   const cxBr = 'cx-br-87654321-4321-4321-8321-cba987654321';
   const cxRebAdl = 'cx-reb-adl-abcdef01-2345-4678-9abc-def012345678';
+  const cxAdl = 'cx-adl-fedcba98-7654-4321-89ab-0123456789ab';
   const stateProj = readTokenCrossExStateView({
     now: 1000, revision: 2, configured: true, bindingVersion: 'bv-1', accountUid: '99887766',
     ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
@@ -2635,7 +2636,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     },
     residualOwned: true,
     job: {
-      id: 'job-1', status: 'review', message: `补差 ${cxIoc} 与回退 ${cxBr}，文件 crossex-koru-credentials.json`,
+      id: 'job-1', status: 'review', message: `补差 ${cxIoc} 与回退 ${cxBr} 与 ADL ${cxAdl}，文件 crossex-koru-credentials.json`,
       done: '10', batches: 0, nextAt: null, createdAt: 1, validUntil: 99999, updatedAt: 1000,
       plan: { action: 'open', short: 'BINANCE', mode: 'maker', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
       pending: null,
@@ -2667,7 +2668,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   const sOut = redact(stateProj, '/api/crossex/state') as Record<string, any>;
   const hOut = redact(histProj, '/api/crossex/local-history') as Record<string, any>;
   const dump = JSON.stringify({ sOut, hOut });
-  for (const raw of [cxMaker, cxIoc, cxBr, cxRebAdl, 'ext-ord-77', 'first-raw-id', '99887766', '12345678-1234-4123-8123-123456789abc']) {
+  for (const raw of [cxMaker, cxIoc, cxBr, cxRebAdl, cxAdl, 'ext-ord-77', 'first-raw-id', '99887766', '12345678-1234-4123-8123-123456789abc']) {
     assert.equal(dump.includes(raw), false, `不得泄露原文: ${raw}`);
   }
   assert.ok(sOut.job.message.includes('crossex-koru-credentials.json'));

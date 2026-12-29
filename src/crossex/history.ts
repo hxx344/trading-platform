@@ -1395,6 +1395,8 @@ export interface CrossExLocalHistorySnapshot {
   readonly page: number;
   readonly limit: number;
   readonly total: number;
+  readonly ordersTotal?: number;
+  readonly pairsTotal?: number;
   readonly summary: {
     readonly totalOrders: number;
     readonly pairedCount: number;
@@ -1462,6 +1464,7 @@ export function buildCrossExLocalHistory(
     page,
     limit,
     total,
+    ...(query.view === 'all' ? { ordersTotal: filteredOrders.length, pairsTotal: sortedPairs.length } : {}),
     summary: {
       totalOrders: allOrders.length,
       pairedCount: analysis.summary.pairedCount,

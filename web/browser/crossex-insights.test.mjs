@@ -48,7 +48,8 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     calls.push(q);
     const to = Number(q.before || Date.now()), from = to - Number(q.days) * 86400000 + 1;
     await route.fulfill({ json: { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
-      total: { USDT: '0.76' }, complete: true, unassigned: 1, unmapped: 0, periods: [
+      total: { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
+      unassigned: 1, unmapped: 0, periods: [
         { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: true,
           a: { USDT: '-0.24' }, b: { USDT: '1' }, net: { USDT: '0.76' } },
         { at: to - 3600000, recordedAt: to - 3500000, settlement: true, verified: false,
@@ -79,6 +80,13 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   assert.equal(calls[0].pairKey, key);
   assert.equal(await page.locator('.cx-ticket').isVisible(), false);
   await table.getByText('未归属').waitFor();
+  const warning = card.getByText(/历史持仓未能完整核实/);
+  await warning.waitFor();
+  await card.getByText(/本组已实现资金费 · 已核小计/).waitFor();
+  await button('刷新账单').click();
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(calls.length, 2);
+  await table.getByText('+0.76 USDT').waitFor();
   await page.evaluate(() => window.scrollTo(0, 0));
   await layout(page, '1280-earnings');
   await page.setViewportSize(mobile);

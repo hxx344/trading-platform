@@ -12,6 +12,8 @@ export const MARKET_SUPPORTED_VENUES = ALL_VENUES;
 const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER', 'ASTER'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
+/** 原生 REST 资金费率的源时间上限。标记价、盘口和交易条件另行校验。 */
+export const REST_FUNDING_MAX_AGE_MS = 120_000;
 export type TradingVenue = typeof TRADING_VENUES[number];
 export const isTradingVenue = (raw: unknown): raw is TradingVenue => TRADING_VENUES.some(v => v === raw);
 export type MarketSupportedVenue = typeof MARKET_SUPPORTED_VENUES[number];

@@ -665,6 +665,26 @@ test('资金费按组只读查询，拒绝错误绑定、只读令牌和查询�
   await assert.rejects(async () => get(), /变化/);
 });
 
+test('资金费查询区分账单异常、网络和鉴权，错误信息不带上游内容', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const { bindingVersion } = await f.read();
+  const read = () => f.service.fundingHistory(pairKey(legacyKoruPair('BINANCE')), bindingVersion, 30);
+  for (const [error, message] of [
+    [new ReadFailure('private', false, true), /暂时不可用/],
+    [new ReadFailure('private', true), /鉴权/],
+    [new ReadFailure('private', false, false, undefined, 'http'), /拒绝/],
+  ] as const) {
+    f.flags.reads.fundingPage = async () => { throw error; };
+    await assert.rejects(read(), e => e instanceof ContractError && message.test(e.message) && !e.message.includes('private'));
+  }
+  f.flags.reads.fundingPage = async () => ({ rows: [{ user_id: '42', id: 'private' }],
+    headers: { total: 1, offset: 0, limit: 1000, hasContentRange: false, headerInvalid: false } });
+  await assert.rejects(read(), e => e instanceof ContractError && /流水/.test(e.message) && !e.message.includes('private'));
+  assert.equal(f.orders.length, 2);
+});
+
 test('资金费翻窗经真实组合账本核对已平双腿，保留原任务和订单', async t => {
   const f = await fixture(t);
   const pair = legacyKoruPair('BINANCE'), legs = [pair.legA, pair.legB];

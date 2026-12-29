@@ -2074,6 +2074,23 @@ test('Deribit 和 Aster 撤盘或断线后，时间更新但序号较旧的 REST
   }
 });
 
+test('OKX 分钟费率与标记分别计时，过期、跨期和未来时刻不展示', () => {
+  const now = 1_798_576_811_000;
+  const q = { venue: 'OKX', mark: '0.0000037263', markAt: now, funding: '0.0000346',
+    fundingAt: now - 22_000, nextFunding: now + 3600000 };
+  for (const age of [20_000, 22_000, 60_000, 119_999]) {
+    const view = quoteView({ ...q, fundingAt: now - age }, now);
+    assert.equal(view.rate, '0.00346%');
+    assert.equal(view.next, q.nextFunding);
+  }
+  for (const update of [{ fundingAt: now - 120_000 }, { fundingAt: now + 1001 }, { nextFunding: now },
+    { intervalHours: 1 }, { markAt: now - 12_000 }, { bookSpec: { at: now - 30_000 } }, { venue: 'LIGHTER' }, { venue: 'BINANCE' }]) {
+    const view = quoteView({ ...q, ...update }, now);
+    assert.equal(view.rate, '—');
+    assert.equal(view.next, null);
+  }
+});
+
 test('Lighter 新标记不能延长旧 WS 预估有效期', () => {
   const q = { venue: 'LIGHTER', mark: '100', markAt: 39_500, funding: '0.000123', fundingAt: 20_000, nextFunding: 60_000 };
   assert.equal(quoteView(q, 39_999).rate, '0.0123%');

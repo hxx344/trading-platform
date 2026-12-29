@@ -174,7 +174,7 @@ const cmp = (x: string, y: string) => new Decimal(x).cmp(y);
 
 // Fail-soft display-only parsers. Malformed optional fee/role fields must never break
 // live order settlement (lookup/matchOrder) or missing-order trade exclusion (proveMissing).
-function optionalDecimal(value: unknown): string | undefined {
+export function optionalDecimal(value: unknown): string | undefined {
   if (absent(value) || typeof value !== 'string') return undefined;
   if (!/^-?\d{1,30}(?:\.\d{1,36})?(?:[eE][+-]?\d{1,2})?$/.test(value)) return undefined;
   try {
@@ -1685,6 +1685,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }, timeoutMs, {
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
+        // 流水与平仓历史可能用 JSON 整数传长编号，解析时即保留原文，仅用于这两个只读接口。
+        ...(!write && (path === 'account_book' || path === 'history_positions') && {
+          idKeys: ['id', 'user_id', 'business_id', 'position_id', 'create_time', 'update_time'],
+        }),
         ...(!write && allowUnparsed ? { allowUnparsed: true } : {}),
       }, {
         signal: new AbortController().signal,
@@ -2308,7 +2312,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         `&from=${from}&to=${to}&page=${page}&limit=1000`;
       const reply = await request('GET', closedSymbol ? 'history_positions' : 'account_book', query, undefined, 4000);
       const list = rows(dataOf(reply), 1000);
-      for (const row of list) check(id(row.user_id) === uid);
+      for (const row of list) {
+        // 历史持仓的 user_id 为可选字段，缺失的行由归属校验明确排除。资金流水必须有同户凭证。
+        if (closedSymbol && row.user_id == null) continue;
+        check(id(row.user_id) === uid);
+      }
       return { rows: list, headers: parsePageHeaders(reply.headers) };
     },
     async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number, symbolOverride?: string) {

@@ -7,7 +7,7 @@ import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-
 import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
 import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PortfolioRow, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
-import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, REST_FUNDING_MAX_AGE_MS, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pairStep, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
@@ -1405,14 +1405,18 @@ export interface LegFundingInfo {
 }
 
 // 只显示本合约可核对的标记和费率。Deribit 以 8 小时为报价口径，连续计费。
-export function quoteView(quote: Pick<Quote, 'venue' | 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec' | 'fundingAt'>, now: number) {
+export function quoteView(quote: Pick<Quote, 'venue' | 'mark' | 'markAt' | 'funding' | 'nextFunding' | 'bookSpec' | 'fundingAt' | 'intervalHours'>, now: number) {
   const spec = quote.bookSpec;
   const expired = !Number.isSafeInteger(quote.markAt) || quote.markAt <= 0 || quote.markAt > now + 1000
     || now - quote.markAt >= 12000 || Boolean(spec && (now - spec.at >= 30_000 || quote.markAt <= (spec.validAfter ?? 0)));
   const continuous = quote.venue === 'DERIBIT';
   const hourly = quote.venue === 'KRAKEN' || quote.venue === 'LIGHTER';
+  // OKX 的费率按分钟计算，独立于秒级标记价，沿用 readMark 的源时间上限。
+  const maxAge = quote.venue === 'OKX' ? REST_FUNDING_MAX_AGE_MS : 20_000;
+  const priorPeriod = quote.venue === 'OKX' && quote.intervalHours && quote.nextFunding && quote.fundingAt !== undefined
+    && quote.fundingAt < quote.nextFunding - quote.intervalHours * 3600000;
   const fundingCurrent = quote.fundingAt === undefined || (Number.isSafeInteger(quote.fundingAt)
-    && quote.fundingAt <= now + 1000 && now - quote.fundingAt < 20_000);
+    && quote.fundingAt > 0 && quote.fundingAt <= now + 1000 && now - quote.fundingAt < maxAge && !priorPeriod);
   const next = !expired && fundingCurrent && !continuous && quote.nextFunding && Number.isSafeInteger(quote.nextFunding) && quote.nextFunding > now
     ? quote.nextFunding : null;
   const rate = !expired && quote.funding && /^-?\d+(?:\.\d+)?$/.test(quote.funding) && (continuous || next !== null)

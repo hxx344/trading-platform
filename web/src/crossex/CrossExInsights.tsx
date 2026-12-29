@@ -62,7 +62,7 @@ function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: St
         <small>入账范围 {stamp(data.from)} 至 {stamp(data.to)}</small>
       </div>
       {(!data.complete || data.unassigned > 0 || data.unmapped > 0) && <small className="cx-warn">
-        {!data.complete && '分页不完整，仅展示已读部分。'}
+        {data.positionsIncomplete ? '历史持仓未能完整核实，仅汇总已确认归属的流水。' : !data.complete && '分页不完整，仅展示已读部分。'}
         {data.unassigned > 0 && `两合约有 ${data.unassigned} 笔归属待核，未计入本组。`}
         {data.unmapped > 0 && `同场所另有 ${data.unmapped} 笔缺少合约映射。`}
       </small>}

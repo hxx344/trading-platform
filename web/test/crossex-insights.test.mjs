@@ -96,6 +96,30 @@ test('下期资金费按方向和时点，错期、共享、旧价与账户切�
   assert.equal(holdingView(state, { ...row, ownedB: '-1' }, now), null);
 });
 
+test('PEPE 配对的 OKX 分钟报价参与下期测算，到期只撤预估，不影响在仓资金费', () => {
+  const pair = { id: 'pepe', ratioMode: 'qty', ratio: '1000',
+    legA: { venue: 'BINANCE', symbol: BN_PEPE_CONTRACT, side: 'LONG' },
+    legB: { venue: 'OKX', symbol: OK_PEPE_CONTRACT, side: 'SHORT' } };
+  const owned = { [BN_PEPE_CONTRACT]: '2000000', [OK_PEPE_CONTRACT]: '-2000000000' };
+  const account = { ...state.account, positionsBySymbol: owned, positionDetailsBySymbol: {
+    [BN_PEPE_CONTRACT]: { qty: owned[BN_PEPE_CONTRACT], fundingFee: '0.0761' },
+    [OK_PEPE_CONTRACT]: { qty: owned[OK_PEPE_CONTRACT], fundingFee: '0.0011' },
+  } };
+  const current = { ...row, pair, key: pairKey(pair), ownedA: owned[BN_PEPE_CONTRACT], ownedB: owned[OK_PEPE_CONTRACT] };
+  const gate = { ...quote, ...pair.legA, mark: '0.00375', funding: '-0.0002', intervalHours: 8, fundingAt: now };
+  const short = { ...quote, ...pair.legB, mark: '0.00000375', funding: '0.00004', intervalHours: 8, fundingAt: now - 55_000 };
+  const read = update => holdingView({ ...state, activePair: pair, account, ownedBySymbol: owned,
+    market: { gate, short: { ...short, ...update } } }, current, now);
+  assert.equal(read({}).next.toFixed(), '1.8');
+  assert.ok(read({}).annual.gt(0));
+  for (const update of [{ fundingAt: now - 120_000 }, { nextFunding: now }, { funding: null }]) {
+    const view = read(update);
+    assert.equal(view.next, null);
+    assert.equal(view.annual, null);
+    assert.equal(view.paid.toFixed(), '0.0772');
+  }
+});
+
 test('本组在仓累计净收付与下期净年化分开，按实仓各自周期、方向和换汇折算', () => {
   const gate = { ...market.gate, intervalHours: 8, fundingAt: now };
   const short = { ...market.short, mark: '110', intervalHours: 4, fundingAt: now,

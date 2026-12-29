@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ReadFailure } from '../src/crossex/client.ts';
 import { readFundingHistory } from '../src/crossex/funding-history.ts';
 import { legacyKoruPair, pairKey } from '../src/crossex/pair.ts';
 
@@ -31,9 +32,80 @@ function example(bills: Record<string, unknown>[]) {
   } };
   const read = (from = start + 200, to = start + 1000000) =>
     readFundingHistory({ api, pair, ledger, scope: 'primary', account: null,
-      executions, from, to, observedAt: start + 1000000, check() {} } as unknown as Parameters<typeof readFundingHistory>[0]);
-  return { records, closed, executions, ledger, headers, calls, read };
+      executions, from, to, observedAt: start + 1000000,
+      check() { if (ledger.binding.uid !== uid) throw new Error('账户变化'); } } as unknown as Parameters<typeof readFundingHistory>[0]);
+  return { records, closed, executions, ledger, headers, calls, read, api };
 }
+
+test('混合账单兼容带场所前缀的原币、字符串流水号、微小金额和秒或毫秒结算时间', async () => {
+  const a = bill('cx_100-1', 0, '7.61E-2');
+  const b = { ...bill('cx_100-2', 1, '0.0011'), business_id: '102:' + period / 1000 };
+  const other = { ...bill('abc-99', 0, '-0.01'), symbol: 'KRAKEN_FUTURE_ETH_USD',
+    exchange_type: 'KRAKEN', coin: 'KRAKEN_USD', business_id: '666' };
+  const f = example([other, a, b, { ...bill('4', 1, '1e-7'), coin: 'HYPERLIQUID_USDC' }]);
+  const history = await f.read();
+  assert.equal(history.complete, true);
+  assert.equal(history.periods.length, 1);
+  assert.deepEqual(history.total, { USDT: '0.0772', HYPERLIQUID_USDC: '0.0000001' });
+  assert.equal(history.periods[0]!.at, period);
+  assert.doesNotMatch(JSON.stringify(history), /cx_100|abc-99|KRAKEN_USD/);
+  await assert.rejects(example([a, { ...a, change: '1' }]).read(), /流水编号冲突/);
+  await assert.rejects(example([{ ...a, change: '1e999999' }]).read());
+});
+
+test('资金费账单限频期间不发请求，不以空账单代替', async () => {
+  const f = example([]);
+  Object.assign(f.api, { readBackoff: () => 500 });
+  await assert.rejects(f.read(), /限频/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('账单连接中断仅原范围原页补读一次，失败、限频和账户变化不能续读', async () => {
+  for (const mode of ['success', 'fail', 'limited', 'changed']) {
+    const f = example([bill('1', 0, '0.01')]);
+    const read = f.api.fundingPage, attempts: Parameters<typeof read>[] = [];
+    Object.assign(f.api, { readBackoff: () => mode === 'limited' && attempts.length ? 200 : 0 });
+    f.api.fundingPage = async (...args) => {
+      if (!args[3]) {
+        attempts.push(args);
+        if (mode === 'changed') f.ledger.binding.uid = '765';
+        if (attempts.length === 1 || mode === 'fail') throw new ReadFailure('offline', false, true, undefined, 'network');
+      }
+      return read(...args);
+    };
+    if (mode === 'success') assert.deepEqual((await f.read()).total, { USDT: '0.01' });
+    else await assert.rejects(f.read(), mode === 'limited' ? /限频/ : mode === 'changed' ? /账户/ : /offline/);
+    assert.equal(attempts.length, mode === 'limited' || mode === 'changed' ? 1 : 2);
+    if (attempts.length === 2) assert.deepEqual(attempts[0], attempts[1]);
+  }
+});
+
+test('补查平仓缺 UID 或临时不可用，保留独立核实的流水，缺证腿不归属', async () => {
+  for (const missing of ['uid', 'timeout']) {
+    const f = example([bill('1', 0, '0.0761'), bill('2', 1, '0.0011')]);
+    const get = f.api.fundingPage;
+    f.api.fundingPage = async (...args) => {
+      if (args[3] === pair.legB.symbol && missing === 'timeout') throw new ReadFailure('private response', false, true);
+      return get(...args);
+    };
+    if (missing === 'uid') Reflect.deleteProperty(f.closed[1]!, 'user_id');
+    const history = await f.read();
+    assert.equal(history.complete, false);
+    assert.equal(history.positionsIncomplete, true);
+    assert.deepEqual(history.total, { USDT: '0.0761' });
+    assert.equal(history.unassigned, 1);
+    assert.deepEqual(history.periods.find(p => !p.verified)?.b, { USDT: '0.0011' });
+  }
+  const f = example([bill('1', 0, '1')]);
+  f.closed[0]!.user_id = '999';
+  await assert.rejects(f.read(), /账户/);
+  const get = f.api.fundingPage;
+  f.api.fundingPage = async (...args) => {
+    if (args[3]) throw new ReadFailure('auth', true);
+    return get(...args);
+  };
+  await assert.rejects(f.read(), e => e instanceof ReadFailure && e.auth);
+});
 
 test('翻到旧区间时可核对随后平仓的持仓号，提前结算的款项只按入账时间计入', async () => {
   const f = example([bill('1', 0, '1.23')]);

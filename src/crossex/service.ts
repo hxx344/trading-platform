@@ -18,7 +18,7 @@ import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { validTradeRequestId } from '../trade-request.ts';
-import { createClient, makerBase, OrderRejected, ReadFailure } from './client.ts';
+import { AccountDataError, createClient, makerBase, OrderRejected, ReadFailure } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
@@ -2901,7 +2901,16 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         throw new ContractError(502, 'crossex_auth_failed', 'CrossEx 鉴权失败，请核对连接');
       }
       if (error instanceof ContractError) throw error;
-      throw new ContractError(502, 'funding_history_failed', '资金费账单读取失败或记录不一致，请稍后重试');
+      if (error instanceof ReadFailure && error.transient) {
+        throw new ContractError(502, 'funding_history_unavailable', '交易所资金费账单暂时不可用，请稍后刷新账单');
+      }
+      if (error instanceof ReadFailure && error.reason === 'http') {
+        throw new ContractError(502, 'funding_history_rejected', '交易所拒绝资金费查询，请核对查询区间与账户权限');
+      }
+      if (error instanceof AccountDataError || error instanceof ReadFailure) {
+        throw new ContractError(502, 'funding_history_invalid', '资金费流水或历史持仓的账户、响应格式无法核对');
+      }
+      throw new ContractError(502, 'funding_history_failed', '资金费账单核对失败，请稍后刷新账单');
     } finally {
       fundingBusy = false;
     }

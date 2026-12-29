@@ -1,4 +1,5 @@
-import { makerBase } from './client.ts';
+import { ContractError } from '../contracts.ts';
+import { makerBase, optionalDecimal, ReadFailure } from './client.ts';
 import type { ExecutionRecord, Ledger } from './ledger.ts';
 import { accountPosFor, intentSymbol, openOrderSide, ownedQtyFor, pairKey } from './pair.ts';
 import { D } from './pair-pricing.ts';
@@ -13,6 +14,7 @@ export interface FundingPeriod {
 export interface FundingHistory {
   key: string; bindingVersion: string; from: number; to: number; complete: boolean;
   periods: FundingPeriod[]; total: Money; unassigned: number; unmapped: number;
+  positionsIncomplete?: boolean;
 }
 interface Source {
   currentSettlementsOnly?: boolean;
@@ -21,6 +23,10 @@ interface Source {
 }
 interface Position { symbol: string; from: number; end?: number; closed?: string; side?: string }
 const valid = (x: unknown): x is string => typeof x === 'string' && /^[1-9]\d{0,39}$/.test(x);
+// 流水号只作不透明的去重键，持仓编号仍须单独核对。
+const billId = (x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$/.test(x);
+const invalid = (message: string) => new ContractError(502, 'funding_history_invalid', message);
+const limited = () => new ContractError(429, 'funding_rate_limited', '资金费账单查询已限频，请稍后刷新账单');
 function ms(value: unknown) {
   return valid(value) && value.length === 13 ? Number(value) : 0;
 }
@@ -110,7 +116,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   const known = new Map<string, boolean>();
   function remember(id: string, position: Position) {
     const prior = positions.get(id);
-    if (prior && JSON.stringify(prior) !== JSON.stringify(position)) throw new Error('持仓编号冲突');
+    if (prior && JSON.stringify(prior) !== JSON.stringify(position)) throw invalid('历史持仓编号冲突，请核对交易所持仓记录');
     positions.set(id, position);
   }
   for (const { symbol } of legs) {
@@ -118,24 +124,55 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     if (identity && valid(identity[0]) && ms(identity[1])) remember(identity[0], { symbol, from: ms(identity[1]) });
   }
 
+  // 主账单仅对未收到响应的连接故障补读一次，固定原页和区间。限频、鉴权或内容异常均不重试。
+  let retried = false;
+  const readPage = async (page: number, symbol: string | undefined, start: number) => {
+    if (!api.fundingPage) throw invalid('当前连接不支持资金费账单查询');
+    for (;;) {
+      s.check();
+      if (api.readBackoff?.()) {
+        if (symbol) return null;
+        throw limited();
+      }
+      try {
+        return symbol
+          ? await api.fundingPage(start, observedAt, page, symbol)
+          : await api.fundingPage(from, to, page);
+      } catch (error) {
+        if (!(error instanceof ReadFailure) || error.auth || !error.transient) throw error;
+        if (symbol) return null;
+        if (api.readBackoff?.()) throw limited();
+        if (retried || error.reason !== 'network') throw error;
+        retried = true;
+      }
+    }
+  };
   // 固定查询终点，检查跨页总量和偏移。截断时只提供已读小计。
   const scan = async (accept: (row: Row) => boolean, symbol?: string, positionFrom = from) => {
     let received = 0, total: number | null = null;
     for (let page = 1; page <= 8; page++) {
-      s.check();
-      if (!api.fundingPage || api.readBackoff?.()) throw new Error('读取受限');
       // 账单按所选入账区间读取。为核对已平仓持仓号，需覆盖结算早于入账、平仓晚于区间的情况。
-      const { rows, headers: h } = symbol
-        ? await api.fundingPage(positionFrom, observedAt, page, symbol)
-        : await api.fundingPage(from, to, page);
+      const reply = await readPage(page, symbol, positionFrom);
       s.check();
+      if (!reply) {
+        // 已核实同户流水，补查暂不可用时缺少持仓证据的记录只能列为未归属。
+        result.complete = false;
+        result.positionsIncomplete = true;
+        return;
+      }
+      const { rows, headers: h } = reply;
       if (h.headerInvalid || h.hasContentRange || (h.offset !== null && h.offset !== received) ||
           (h.limit !== null && (h.limit > 1000 || rows.length > h.limit)) ||
           (page > 1 && total !== h.total)) result.complete = false;
       total = h.total;
       let added = 0;
       for (const r of rows) {
-        if (r.user_id !== ledger.binding?.uid) throw new Error('账户不符');
+        if (symbol && r.user_id == null) {
+          result.complete = false;
+          result.positionsIncomplete = true;
+          continue;
+        }
+        if (!ledger.binding || r.user_id !== ledger.binding.uid) throw invalid('资金费账单账户不符，请核对连接');
         if (accept(r)) added++;
       }
       received += rows.length;
@@ -149,17 +186,21 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     symbol: string | null; venue: string; value: string }>();
   await scan(row => {
     const created = ms(row.create_time);
-    if (!valid(row.id) || row.statement_type !== 'FUNDING_FEE' || created < from || created > to ||
-        typeof row.coin !== 'string' || !/^[A-Z0-9]{1,16}$/.test(row.coin) ||
-        typeof row.change !== 'string' || !/^-?\d+(\.\d+)?$/.test(row.change) ||
-        typeof row.exchange_type !== 'string') throw new Error('资金费流水无效');
-    const ref = typeof row.business_id === 'string' && /^([1-9]\d{0,39})_(\d{10}|\d{13})$/.exec(row.business_id);
+    if (!billId(row.id) || row.statement_type !== 'FUNDING_FEE' || !created || created < from || created > to) {
+      throw invalid('资金费流水编号、类型或入账时间异常，请核对交易所账单');
+    }
+    const value = optionalDecimal(row.change);
+    if (typeof row.coin !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{0,31}$/.test(row.coin) ||
+        value === undefined || typeof row.exchange_type !== 'string' || !row.exchange_type) {
+      throw invalid('资金费流水金额、币种或场所异常，请核对交易所账单');
+    }
+    const ref = typeof row.business_id === 'string' && /^([1-9]\d{0,39})[_:](\d{10}|\d{13})$/.exec(row.business_id);
     const settled = ref ? Number(ref[2]) * (ref[2].length === 10 ? 1000 : 1) : 0;
-    if (settled > created) throw new Error('结算时间异常');
+    if (settled > created) throw invalid('资金费结算时间晚于入账时间，请核对交易所账单');
     const bill = { pid: ref ? ref[1] : valid(row.business_id) ? row.business_id : '', settled, created, coin: row.coin,
-      symbol: typeof row.symbol === 'string' && row.symbol ? row.symbol : null, venue: row.exchange_type, value: row.change };
+      symbol: typeof row.symbol === 'string' && row.symbol ? row.symbol : null, venue: row.exchange_type, value };
     const prior = bills.get(row.id);
-    if (prior && JSON.stringify(prior) !== JSON.stringify(bill)) throw new Error('流水编号冲突');
+    if (prior && JSON.stringify(prior) !== JSON.stringify(bill)) throw invalid('资金费流水编号冲突，请核对交易所账单');
     bills.set(row.id, bill);
     return !prior;
   });
@@ -170,7 +211,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     if (!missing.length) continue;
     const positionFrom = missing.reduce((earliest, b) => Math.min(earliest, b.settled || b.created), from);
     await scan(row => {
-      if (row.symbol !== symbol || !valid(row.position_id)) throw new Error('历史持仓不符');
+      if (row.symbol !== symbol || !valid(row.position_id)) throw invalid('历史持仓合约或编号不符，请核对交易所持仓记录');
       if (row.closed_type === 'PARTIAL_CLOSED') return true;
       const start = ms(row.create_time), end = ms(row.update_time);
       // 单向模式若只回 NONE，仍须由同任务两腿开平终态、方向、完整平仓量共同证明。
@@ -192,7 +233,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   for (const bill of bills.values()) {
     const position = positions.get(bill.pid);
     // 已知持仓号必须先核对合约，不能把矛盾的流水当成其他组合的无关记录跳过。
-    if (position && bill.symbol && position.symbol !== bill.symbol) throw new Error('资金费合约冲突');
+    if (position && bill.symbol && position.symbol !== bill.symbol) throw invalid('资金费合约冲突，请核对持仓与流水');
     const symbol = bill.symbol ?? position?.symbol;
     if (!symbol) {
       if (legs.some(l => l.venue === bill.venue)) result.unmapped++;
@@ -200,7 +241,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
     }
     const leg = legs.find(l => l.symbol === symbol);
     if (!leg) continue;
-    if (leg.venue !== bill.venue) throw new Error('资金费合约冲突');
+    if (leg.venue !== bill.venue) throw invalid('资金费合约冲突，请核对持仓与流水');
     if (position && !known.has(bill.pid)) known.set(bill.pid, owns(position));
     const at = bill.settled || bill.created;
     // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。

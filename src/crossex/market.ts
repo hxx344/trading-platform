@@ -3,7 +3,7 @@ import { createTradingRuleHistory, createSpecHistory, needsBookSpec } from './bo
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
-import { isTradingVenue, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
+import { isTradingVenue, REST_FUNDING_MAX_AGE_MS, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
 import { asterRule, type asterLimits } from './aster-rules.ts';
 import { aster, ASTER_INFO, asterInstrument, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
@@ -426,7 +426,7 @@ function readMark(q: Quote, targetSymbol: string, res: Result | null, funding: R
       const rate = decimal(parsed.venue === 'GATE' ? f.funding_rate : parsed.venue === 'BINANCE' ? f.lastFundingRate : f.fundingRate, 'signed');
       const at = parsed.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
       const now = Date.now();
-      if (at <= now + 1000 && now - at < 120_000 && next > now) {
+      if (at <= now + 1000 && now - at < REST_FUNDING_MAX_AGE_MS && next > now) {
         if (parsed.venue === 'OKX') {
           const hours = (Number(f.nextFundingTime) - next) / 3_600_000;
           if (Number.isInteger(hours) && hours >= 1 && hours <= 24) q.intervalHours = hours;

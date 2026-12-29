@@ -110,6 +110,19 @@ test('资金费独占在仓从私有持仓编号核对，当前整仓与本组�
   assert.equal(calls.some(c => c.path === 'history_positions'), false);
 });
 
+test('资金费两类查询保留数字型长编号原文，仍检查账户，历史持仓缺 UID 不作归属凭证', async () => {
+  const rows = new Response('[{"id":9007199254740993,"user_id":19,"business_id":9007199254740995,"create_time":1798560000123}]');
+  const closed = new Response('[{"user_id":19,"position_id":9007199254740995,"create_time":1798550000000,"update_time":1798560200000},{"position_id":"77"}]');
+  const f = fixture({ account_book: rows, history_positions: closed }, undefined, '19');
+  const read = (symbol?: string) => f.client.fundingPage!(1798500000000, 1798560400000, 1, symbol);
+  assert.deepEqual((await read()).rows, [{ id: '9007199254740993', user_id: '19', business_id: '9007199254740995', create_time: '1798560000123' }]);
+  assert.deepEqual((await read(gate)).rows, [{ user_id: '19', position_id: '9007199254740995',
+    create_time: '1798550000000', update_time: '1798560200000' }, { position_id: '77' }]);
+  const other = fixture({ history_positions: [{ user_id: '20' }] }, undefined, '19');
+  await assert.rejects(other.client.fundingPage!(1798500000000, 1798560400000, 1, gate));
+  await assert.rejects(fixture({ account_book: [{}] }, undefined, '19').client.fundingPage!(1798500000000, 1798560400000, 1));
+});
+
 test('资金费账单只签固定 GET、毫秒范围及指定合约，跨 UID 或鉴权失效拒绝整页', async () => {
   const f = fixture({ account_book: [{ user_id: '19' }], history_positions: [] }, undefined, '19');
   const read = (api: typeof f.client, symbol?: string) => api.fundingPage!(1700000000000, 1700086400000, 1, symbol);
